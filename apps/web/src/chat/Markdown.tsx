@@ -17,8 +17,10 @@ import { rehypeListMarkers } from "./list-markers.js";
 import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
-import type { TextRange } from "@agentlee/shared";
-import { CITATION_MISSING_MARK } from "@agentlee/shared";
+import type { CalloutType, TextRange } from "@agentlee/shared";
+import { CITATION_MISSING_MARK, isVisualLang } from "@agentlee/shared";
+import { remarkCallouts } from "./visual/callout.js";
+import { Callout, VisualFence } from "./visual/VisualBlock.js";
 import { rehypeCitationMarkers, rehypeMissingMarks } from "../citations/markdown.js";
 import { markEffect } from "../citations/marks.js";
 import "katex/dist/katex.min.css";
@@ -40,6 +42,12 @@ type HastNode = {
 
 /** The markdown of the block being rendered: a code block reads its own source (fences included) from it. */
 const BlockText = createContext("");
+/**
+ * Charts, cards and callouts (#265, R7): drawn only where they belong — an assistant's answer and a markdown artifact
+ * (`on`); a user's message and a code artifact keep the code block. `live`: this block is the growing end of a reply
+ * still being written (R5) — an unfinished visual block there is a placeholder, anywhere else it is code with a reason.
+ */
+const VisualMode = createContext<{ on: boolean; live: boolean }>({ on: false, live: false });
 type MdNode = { type: string; value?: string; children?: MdNode[] };
 
 /** remark plugin: raw HTML nodes become plain text, so `<img onerror=…>` is shown, not parsed. */
@@ -71,7 +79,16 @@ function hastText(node: HastNode | undefined): string {
   return (node.children ?? []).map(hastText).join("");
 }
 
-function CodeBlock({ children, node }: { children?: ReactNode; node: HastNode | undefined }) {
+function CodeBlock({
+  children,
+  node,
+  mark,
+}: {
+  children?: ReactNode;
+  node: HastNode | undefined;
+  /** A missing-citation mark on this block (`rehypeMissingMarks`: a drawn chart or card, #265 R2). */
+  mark?: { className?: string; target?: string } | undefined;
+}) {
   const code = node?.children?.find((c) => c.tagName === "code") as
     (HastNode & { properties?: { className?: unknown } }) | undefined;
   const classes = code?.properties?.className;
@@ -81,6 +98,24 @@ function CodeBlock({ children, node }: { children?: ReactNode; node: HastNode | 
     ?.slice("language-".length);
   const text = hastText(code).replace(/\n$/, "");
   const block = useContext(BlockText);
+  const visual = useContext(VisualMode);
+  if (visual.on && isVisualLang(lang)) {
+    const at = node?.position;
+    const md =
+      at?.start.offset !== undefined && at.end.offset !== undefined
+        ? block.slice(at.start.offset, at.end.offset)
+        : "";
+    return (
+      <VisualFence
+        lang={lang}
+        source={text}
+        closed={fenceClosed(md, text)}
+        live={visual.live}
+        code={children}
+        mark={mark}
+      />
+    );
+  }
   if (lang === "mermaid") {
     // Drawn only once the closing fence has arrived (a streaming reply shows the code until then, #182).
     const at = node?.position;
@@ -118,7 +153,37 @@ const components: Components = {
     ) : (
       <span className="badlink">🖼 {alt || "그림"}</span>
     ),
-  pre: ({ node, children }) => <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>,
+  pre: ({ node, children, ...props }) => {
+    const p = props as Record<string, unknown>;
+    const target = p["data-cite-missing"];
+    return (
+      <CodeBlock
+        node={node as HastNode | undefined}
+        mark={
+          typeof p.className === "string"
+            ? { className: p.className, ...(typeof target === "string" ? { target } : {}) }
+            : undefined
+        }
+      >
+        {children}
+      </CodeBlock>
+    );
+  },
+  // A callout (#265, `remarkCallouts` — only where visual blocks are on): icon and title, then its content.
+  aside: ({ node, children, ...props }) => {
+    void node;
+    const p = props as Record<string, unknown>;
+    const type = p["data-callout"];
+    const { className, ...rest } = p;
+    void className;
+    return typeof type === "string" ? (
+      <Callout type={type as CalloutType} rest={rest}>
+        {children}
+      </Callout>
+    ) : (
+      <aside>{children}</aside>
+    );
+  },
   table: ({ children, ...props }) => {
     // A table without a citation (#202, `rehypeMissingMarks`): marked as a whole, the ⚠️ above it when it is
     // its range's focus target (a table continuing a range from an earlier part only gets the bar).
@@ -158,6 +223,10 @@ const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
   remarkMath,
   remarkHtmlAsText,
 ];
+const remarkVisualPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  ...remarkPlugins!,
+  remarkCallouts,
+];
 const rehypePlugins: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
   [rehypeKatex, { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" }],
   [rehypeHighlight, { detect: false }],
@@ -184,11 +253,17 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   text,
   cite,
   offset = 0,
+  visual = false,
+  live = false,
 }: {
   text: string;
   cite?: MarkdownCite;
   /** Where this block starts in the answer text (the note's ranges point into it). */
   offset?: number;
+  /** Charts, cards and callouts drawn (#265: answers and markdown artifacts only). */
+  visual?: boolean;
+  /** The growing end of a reply being written (#265 R5). */
+  live?: boolean;
 }) {
   const withCite = useMemo(
     () =>
@@ -225,17 +300,20 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   // Its marks are drawn — or gone again (review 2차): the answer's summary line checks for them either way.
   const marked = !!(cite?.missing?.length && cite.markId);
   useEffect(() => markEffect(marked), [marked, withCite]);
+  const mode = useMemo(() => ({ on: visual, live }), [visual, live]);
   return (
     <BlockText.Provider value={text}>
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={withCite?.rehype ?? rehypePlugins}
-        components={withCite?.components ?? components}
-        urlTransform={safeUrl}
-        skipHtml={false}
-      >
-        {text}
-      </ReactMarkdown>
+      <VisualMode.Provider value={mode}>
+        <ReactMarkdown
+          remarkPlugins={visual ? remarkVisualPlugins : remarkPlugins}
+          rehypePlugins={withCite?.rehype ?? rehypePlugins}
+          components={withCite?.components ?? components}
+          urlTransform={safeUrl}
+          skipHtml={false}
+        >
+          {text}
+        </ReactMarkdown>
+      </VisualMode.Provider>
     </BlockText.Provider>
   );
 });
@@ -244,11 +322,17 @@ const Markdown = memo(function Markdown({
   text,
   cite,
   offset = 0,
+  visual = false,
+  live = false,
 }: {
   text: string;
   cite?: MarkdownCite;
   /** Where this text starts in the answer text (text parts joined, #202). */
   offset?: number;
+  /** Charts, cards and callouts drawn (#265, R7). */
+  visual?: boolean;
+  /** This text is still growing (the last text part of a streaming reply): its last block is live (R5). */
+  live?: boolean;
 }) {
   const blocks = splitBlocks(text);
   // Where each block starts in the answer text: one pass.
@@ -257,7 +341,14 @@ const Markdown = memo(function Markdown({
   return (
     <div className="md">
       {blocks.map((b, i) => (
-        <MarkdownBlock key={i} text={b} offset={starts[i]!} {...(cite ? { cite } : {})} />
+        <MarkdownBlock
+          key={i}
+          text={b}
+          offset={starts[i]!}
+          visual={visual}
+          live={live && i === blocks.length - 1}
+          {...(cite ? { cite } : {})}
+        />
       ))}
     </div>
   );

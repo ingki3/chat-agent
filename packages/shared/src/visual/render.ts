@@ -1,0 +1,170 @@
+import { formatNumber, withUnit } from "./format.js";
+import { CHART_FONT, percent, type ChartLayout, type Paint, type VzArea, type VzShape } from "./layout.js";
+import { chartColors, diagramPalette, inkOn, CHART_SERIES_MAX } from "./palette.js";
+import type { InlineChart } from "./spec.js";
+
+/** The halfway colour of two `#rrggbb` colours. */
+const mix = (a: string, b: string) =>
+  `#${[1, 3, 5]
+    .map((i) =>
+      Math.round((parseInt(a.slice(i, i + 2), 16) + parseInt(b.slice(i, i + 2), 16)) / 2)
+        .toString(16)
+        .padStart(2, "0"),
+    )
+    .join("")}`;
+
+/** Every colour role of a chart in one theme (`Paint` → `#rrggbb`). */
+export function chartPaints(dark: boolean): Record<Paint, string> {
+  const p = diagramPalette(dark);
+  const series = chartColors(dark);
+  const out: Record<string, string> = {
+    fg: p.fg,
+    muted: p.muted,
+    grid: dark ? p.line : mix(p.line, p.panel),
+    axis: mix(p.line, p.muted),
+    panel: p.panel,
+    hover: p.chip,
+  };
+  for (let i = 0; i < CHART_SERIES_MAX; i++) {
+    out[`s${i}`] = series[i]!;
+    out[`on${i}`] = inkOn(series[i]!);
+  }
+  return out as Record<Paint, string>;
+}
+
+export const escapeXml = (s: string) =>
+  s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+/** A number as an attribute value: finite, at most one decimal (never `NaN` — a unit test checks every shape). */
+const num = (v: number) => (Number.isFinite(v) ? String(Math.round(v * 10) / 10) : "0");
+
+/** One shape as SVG markup; `paint` turns a role into a CSS colour (a `#hex`, or `var(--…)` on the server's pages). */
+export function shapeMarkup(s: VzShape, paint: (p: Paint) => string): string {
+  switch (s.k) {
+    case "path": {
+      const style = [
+        `fill:${s.fill ? paint(s.fill) : "none"}`,
+        ...(s.fo !== undefined ? [`fill-opacity:${s.fo}`] : []),
+        ...(s.stroke
+          ? [
+              `stroke:${paint(s.stroke)}`,
+              `stroke-width:${s.sw ?? 1}`,
+              "stroke-linejoin:round",
+              "stroke-linecap:round",
+            ]
+          : []),
+      ].join(";");
+      return `<path d="${escapeXml(s.d)}" style="${style}"/>`;
+    }
+    case "line":
+      return `<line x1="${num(s.x1)}" y1="${num(s.y1)}" x2="${num(s.x2)}" y2="${num(s.y2)}" style="stroke:${paint(s.stroke)};stroke-width:${s.sw}" shape-rendering="crispEdges"/>`;
+    case "circle":
+      return `<circle cx="${num(s.cx)}" cy="${num(s.cy)}" r="${num(s.r)}" style="fill:${paint(s.fill)}${s.ring ? `;stroke:${paint("panel")};stroke-width:${s.ring}` : ""}"/>`;
+    case "text":
+      return `<text x="${num(s.x)}" y="${num(s.y)}" font-size="${s.size}" text-anchor="${s.anchor}"${s.weight ? ` font-weight="${s.weight}"` : ""} style="fill:${paint(s.fill)}">${escapeXml(s.t)}</text>`;
+  }
+}
+
+const areaMarkup = (a: VzArea, inner: string) =>
+  a.k === "rect"
+    ? `<rect x="${num(a.x)}" y="${num(a.y)}" width="${num(a.w)}" height="${num(a.h)}" style="fill:transparent">${inner}</rect>`
+    : a.k === "circle"
+      ? `<circle cx="${num(a.cx)}" cy="${num(a.cy)}" r="${num(a.r)}" style="fill:transparent">${inner}</circle>`
+      : `<path d="${escapeXml(a.d)}" style="fill:transparent">${inner}</path>`;
+
+export type SvgOptions = {
+  /** A rectangle of this colour under everything (a saved file: its theme's panel colour). */
+  background?: string;
+  /** Width 100%, the height following the viewBox (the server's pages). */
+  fluid?: boolean;
+  /** Each hover target with its tooltip as an SVG `<title>` (the server's pages: the browser's own tooltip). */
+  titles?: boolean;
+  className?: string;
+};
+
+/** The chart as a standalone SVG document — every text escaped, no script, no external reference. */
+export function svgMarkup(layout: ChartLayout, paint: (p: Paint) => string, o: SvgOptions = {}): string {
+  const { width: w, height: h } = layout;
+  const size = o.fluid ? `width="100%"` : `width="${w}" height="${h}"`;
+  const body = [
+    `<title>${escapeXml(layout.label)}</title>`,
+    ...(o.background ? [`<rect width="${w}" height="${h}" style="fill:${o.background}"/>`] : []),
+    ...layout.shapes.map((s) => shapeMarkup(s, paint)),
+    ...(o.titles
+      ? layout.hits.map((hit) =>
+          areaMarkup(
+            hit.area,
+            `<title>${escapeXml([hit.tip.title, ...hit.tip.rows.map((r) => `${r.name}: ${r.value}`)].join("\n"))}</title>`,
+          ),
+        )
+      : []),
+  ].join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" ${size} role="img" aria-label="${escapeXml(layout.label)}"${o.className ? ` class="${escapeXml(o.className)}"` : ""} font-family="${escapeXml(CHART_FONT)}">${body}</svg>`;
+}
+
+export type Cell = string | number | null;
+/** A chart's values as a table (the "표로 보기" view and the CSV): columns and raw cells (numbers stay numbers). */
+export type ChartTable = { columns: string[]; rows: Cell[][]; numeric: boolean[] };
+
+const head = (name: string, unit: string | undefined) => (unit ? `${name} (${unit})` : name);
+
+/** The values behind a chart, as they were written (no rounding): what "표로 보기" and "CSV 저장" show. */
+export function chartTable(spec: InlineChart): ChartTable {
+  if (spec.type === "scatter") {
+    const many = spec.series.length > 1;
+    return {
+      columns: [
+        ...(many ? ["계열"] : []),
+        "이름",
+        head(spec.xLabel ?? "x", spec.xUnit),
+        head(spec.yLabel ?? "y", spec.unit),
+      ],
+      rows: spec.series.flatMap((s) =>
+        s.points.map((p) => [...(many ? [s.name] : []), p.label ?? null, p.x, p.y]),
+      ),
+      numeric: [...(many ? [false] : []), false, true, true],
+    };
+  }
+  if (spec.type === "pie" || spec.type === "donut") {
+    const s = spec.series[0]!;
+    const total = s.values.reduce<number>((a, v) => a + (v ?? 0), 0);
+    return {
+      columns: ["항목", head(s.name, spec.unit), "비율"],
+      rows: spec.labels.map((l, i) => [
+        l,
+        s.values[i] ?? null,
+        s.values[i] ? percent(s.values[i]!, total) : null,
+      ]),
+      numeric: [false, true, true],
+    };
+  }
+  const c = spec as Exclude<InlineChart, { type: "pie" | "donut" | "scatter" }>;
+  const unitOf = (s: (typeof c.series)[number]) =>
+    c.type === "combo" && "axis" in s && s.axis === "right" ? c.unit2 : c.unit;
+  return {
+    columns: [c.xLabel ?? "항목", ...c.series.map((s) => head(s.name, unitOf(s)))],
+    rows: c.labels.map((l, i) => [l, ...c.series.map((s) => s.values[i] ?? null)]),
+    numeric: [false, ...c.series.map(() => true)],
+  };
+}
+
+/** A cell as the table view shows it: numbers in full (Korean separators), a missing value as "—". */
+export const cellText = (v: Cell): string => (v === null ? "—" : typeof v === "number" ? formatNumber(v) : v);
+
+/** `withUnit` again for callers that only import the renderer. */
+export { withUnit };
+
+/**
+ * CSV (RFC 4180) with a BOM so spreadsheet apps read UTF-8 (Korean). A text cell starting with `= + - @` or a tab/CR
+ * is prefixed with `'` so a spreadsheet does not run it as a formula (CSV injection); numbers — negative ones too —
+ * are written as numbers; an empty cell is empty.
+ */
+export function csvText(columns: readonly string[], rows: readonly (readonly Cell[])[]): string {
+  const cell = (v: Cell) => {
+    if (v === null) return "";
+    let s = String(v);
+    if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return `\uFEFF${[columns, ...rows].map((r) => r.map(cell).join(",")).join("\r\n")}\r\n`;
+}

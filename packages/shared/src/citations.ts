@@ -8,6 +8,14 @@ import { z } from "zod";
 import { splitBlocks } from "./blocks.js";
 import { FINANCE_DISCLAIMER } from "./finance.js";
 import { FileLocator } from "./locators.js";
+import { calloutMarkerLength, calloutType } from "./visual/callout.js";
+import {
+  fenceClosed,
+  isVisualLang,
+  parseVisualBlock,
+  visibleSentences,
+  type VisualLang,
+} from "./visual/spec.js";
 
 /**
  * Web citations (#25, PRD FR-5.1–5.5, G2, 수용 기준 3·11). The model cites with the `cite` tool (`{ sourceId,
@@ -149,10 +157,13 @@ export const CitationNotePart = z.object({
   unbacked: z.literal(true).optional(),
   /**
    * How `missing` was computed (#202 review 4차): `2` — from the blocks the screen renders (`citationUnits`), so the
-   * screen marks each range in the answer and moves to it. Absent on notes stored before: their ranges came from the
-   * old line-based split and are only counted ("출처 표시 없는 문단 N개" as text), never marked.
+   * screen marks each range in the answer and moves to it; `3` (#265) — the same, with charts and cards drawn from
+   * visual blocks as units of their own (a range may be a whole ```chart … ``` block: the screen marks the drawing)
+   * and a callout's marker line left out. Absent on notes stored before #202: their ranges came from the old
+   * line-based split and are only counted ("출처 표시 없는 문단 N개" as text), never marked. A stored note keeps the
+   * version it was computed with — old answers are never re-checked.
    */
-  units: z.literal(2).optional(),
+  units: z.union([z.literal(2), z.literal(3)]).optional(),
 });
 export type CitationNotePart = z.infer<typeof CitationNotePart>;
 
@@ -177,6 +188,16 @@ export type CitationUnitKind = "body" | "heading" | "lead_in" | "disclaimer" | "
 export type CitationUnit = TextRange & {
   kind: CitationUnitKind;
   table?: true;
+  /**
+   * A visual block the screen draws (#265 R1): a closed ```chart|stats|steps|compare|timeline block whose spec is
+   * valid. Still `code` for markers (an `[1]` in its JSON is never a citation), but checked like a table — cited by
+   * the sentence right before it or a `출처: …` line right after it. A block that is not drawn is ordinary code.
+   */
+  visual?: VisualLang;
+  /** A drawn ```steps block's shown words (R6): what the opinion rule reads, never its JSON. */
+  shown?: string;
+  /** A callout's first paragraph (R6): the characters of its marker line (`[!NOTE]`), not shown, at its start. */
+  lead?: number;
   footnote?: true;
   inline?: true;
   before?: TextRange;
@@ -245,6 +266,16 @@ const endOf = (n: Nodes) => n.position?.end.offset;
  */
 type Unit = CitationUnit & { para?: true; item?: true; leadIn?: true; note?: string };
 
+/** A fenced block the screen draws as a chart or card (#265): closed, a visual language, a valid spec. */
+function drawnVisual(block: string, n: Nodes & { type: "code" }): { lang: VisualLang; shown: string } | null {
+  const s = startOf(n);
+  const e = endOf(n);
+  if (s === undefined || e === undefined || !isVisualLang(n.lang)) return null;
+  if (!fenceClosed(block.slice(s, e), n.value)) return null;
+  const r = parseVisualBlock(n.lang, n.value);
+  return r.ok ? { lang: n.lang, shown: visibleSentences(r.block).join("\n") } : null;
+}
+
 /** The units of one block, at `base` in the answer text. */
 function blockUnits(block: string, base: number): Unit[] {
   const out: Unit[] = [];
@@ -293,7 +324,15 @@ function blockUnits(block: string, base: number): Unit[] {
     kind: CitationUnitKind,
     start: number | undefined,
     end: number | undefined,
-    o: { table?: boolean; para?: boolean; note?: string | undefined; item?: boolean; leadIn?: boolean } = {},
+    o: {
+      table?: boolean;
+      para?: boolean;
+      note?: string | undefined;
+      item?: boolean;
+      leadIn?: boolean;
+      visual?: { lang: VisualLang; shown: string };
+      lead?: number;
+    } = {},
   ) => {
     if (start === undefined || end === undefined || end <= start) return;
     out.push({
@@ -305,15 +344,17 @@ function blockUnits(block: string, base: number): Unit[] {
       ...(o.note !== undefined ? { footnote: true as const, note: o.note } : {}),
       ...(o.item ? { item: true as const } : {}),
       ...(o.leadIn ? { leadIn: true as const } : {}),
+      ...(o.visual ? { visual: o.visual.lang, ...(o.visual.shown ? { shown: o.visual.shown } : {}) } : {}),
+      ...(o.lead ? { lead: o.lead } : {}),
     });
   };
   const paragraph = (
     start: number | undefined,
     end: number | undefined,
-    o: { para?: boolean; note?: string | undefined; item?: boolean },
+    o: { para?: boolean; note?: string | undefined; item?: boolean; lead?: number },
   ) => {
     if (start === undefined || end === undefined) return;
-    const t = block.slice(start, end).trim();
+    const t = block.slice(start + (o.lead ?? 0), end).trim();
     if (!/[\r\n]/.test(t) && BOLD_LINE.test(t)) return add("heading", start, end, o);
     if (isDisclaimer(t)) return add("disclaimer", start, end, o);
     const leadIn = LEAD_IN.test(t) && !/[\r\n]/.test(t) && t.length <= 120;
@@ -330,7 +371,10 @@ function blockUnits(block: string, base: number): Unit[] {
           return add("heading", startOf(n), endOf(n), o);
         case "thematicBreak":
           return add("rule", startOf(n), endOf(n), o);
-        case "code":
+        case "code": {
+          const visual = drawnVisual(block, n);
+          return add("code", startOf(n), endOf(n), visual ? { ...o, visual } : o);
+        }
         case "math":
           return add("code", startOf(n), endOf(n), o);
         case "html":
@@ -347,8 +391,23 @@ function blockUnits(block: string, base: number): Unit[] {
             } else blocks(item, note);
           }
           return;
-        case "blockquote":
+        case "blockquote": {
+          // A callout (#265, R6): its marker line is not shown — a first paragraph that is only the marker is no
+          // unit of text, and one that goes on is read without it (its range still starts at the marker).
+          const at = startOf(n);
+          const first = n.children[0];
+          if (at !== undefined && calloutType(block.slice(at)) && first?.type === "paragraph") {
+            const markEnd = at + calloutMarkerLength(block.slice(at));
+            const ps = startOf(first);
+            const pe = endOf(first);
+            if (ps !== undefined && pe !== undefined) {
+              if (pe <= markEnd || !block.slice(markEnd, pe).trim()) add("heading", ps, pe, o);
+              else paragraph(ps, pe, { ...o, para: false, lead: markEnd - ps });
+              return blocks({ ...n, children: n.children.slice(1) } as Parents, note);
+            }
+          }
           return blocks(n, note);
+        }
         case "footnoteDefinition":
           return; // checked below, once, if the screen shows it — never where it is written
 
@@ -432,6 +491,9 @@ export function citationUnits(
     ...(u.inline ? { inline: true as const } : {}),
     ...(u.before ? { before: u.before } : {}),
     ...(u.after ? { after: u.after } : {}),
+    ...(u.visual ? { visual: u.visual } : {}),
+    ...(u.shown ? { shown: u.shown } : {}),
+    ...(u.lead ? { lead: u.lead } : {}),
   }));
 }
 
@@ -455,8 +517,9 @@ function neighbours(text: string, units: Unit[]): void {
     g.forEach((u, i) => {
       const prev = g[i - 1];
       const next = g[i + 1];
-      if (u.leadIn && u.kind === "body" && !u.item && (next?.item || next?.table)) u.kind = "lead_in";
-      if (!u.table) return;
+      if (u.leadIn && u.kind === "body" && !u.item && (next?.item || next?.table || next?.visual))
+        u.kind = "lead_in";
+      if (!u.table && !u.visual) return;
       if (prev && prev.kind !== "code" && prev.kind !== "rule" && !prev.table)
         u.before = lastSentence(text, prev);
       if (next && next.kind !== "code" && next.kind !== "rule")
@@ -789,8 +852,10 @@ export function uncitedUnits(
   };
   return blocks
     .filter((u) => {
+      // A drawn chart or card (#265 R1): one unit, cited like a table; a steps block of opinion only, as a paragraph.
+      if (u.visual) return !tableCited(u) && !(u.shown && isFramedOpinion(u.shown));
       if (u.kind !== "body" || cited(u)) return false;
-      const t = text.slice(u.start, u.end);
+      const t = text.slice(u.start + (u.lead ?? 0), u.end);
       if (u.table) return !tableCited(u);
       return !isFramedOpinion(t);
     })

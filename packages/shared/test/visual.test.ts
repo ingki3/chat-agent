@@ -1,0 +1,568 @@
+import { describe, expect, it } from "vitest";
+import {
+  CHART_SERIES,
+  CHART_SERIES_MAX,
+  CHART_TYPES,
+  DIAGRAM_PALETTE,
+  VISUAL_LIMITS,
+  alignedTicks,
+  axisFormatter,
+  calloutType,
+  chartLayout,
+  chartPaints,
+  chartTable,
+  citationMarkers,
+  citationUnits,
+  contrastRatio,
+  csvText,
+  fenceClosed,
+  formatCompact,
+  formatNumber,
+  niceTicks,
+  parseVisualBlock,
+  svgMarkup,
+  uncitedUnits,
+  withUnit,
+  type ChartLayout,
+  type InlineChart,
+  type VzShape,
+} from "../src/index.js";
+
+/** The spec of a valid chart (the test fails on a reason). */
+function chart(spec: unknown): InlineChart {
+  const r = parseVisualBlock("chart", JSON.stringify(spec));
+  if (!r.ok) throw new Error(r.reason);
+  return r.block.spec as InlineChart;
+}
+const reason = (lang: Parameters<typeof parseVisualBlock>[0], spec: unknown) => {
+  const r = parseVisualBlock(lang, typeof spec === "string" ? spec : JSON.stringify(spec));
+  return r.ok ? "ok" : r.reason;
+};
+
+const BAR = {
+  type: "bar",
+  labels: ["1월", "2월", "3월"],
+  series: [{ name: "매출", values: [120, -20, null] }],
+  unit: "억 원",
+};
+
+/** Every number of every shape and hit — finite (no `NaN` coordinate anywhere, R9). */
+function numbersOf(l: ChartLayout): number[] {
+  const out: number[] = [l.width, l.height];
+  const fromPath = (d: string) => (d.match(/-?\d+(?:\.\d+)?(?:e-?\d+)?/g) ?? []).map(Number);
+  for (const s of l.shapes) {
+    if (s.k === "path") {
+      expect(s.d, "path data").not.toMatch(/NaN|Infinity|undefined/);
+      out.push(...fromPath(s.d));
+    } else out.push(...Object.values(s).filter((v): v is number => typeof v === "number"));
+  }
+  for (const h of l.hits) {
+    if (h.area.k === "path") out.push(...fromPath(h.area.d));
+    else out.push(...Object.values(h.area).filter((v): v is number => typeof v === "number"));
+    out.push(h.at.x, h.at.y);
+  }
+  return out;
+}
+
+const SPECS: Record<string, unknown> = {
+  bar: BAR,
+  hbar: {
+    type: "hbar",
+    labels: ["배송", "가격", "품질"],
+    series: [{ name: "점수", values: [4.6, -0.5, null] }],
+  },
+  stacked: {
+    type: "stacked",
+    labels: ["1분기", "2분기"],
+    series: [
+      { name: "가", values: [30, 32] },
+      { name: "나", values: [-5, null] },
+      { name: "다", values: [15, 18] },
+    ],
+  },
+  line: {
+    type: "line",
+    labels: ["a", "b", "c", "d"],
+    series: [
+      { name: "한국", values: [1, null, 3, 2.5] },
+      { name: "미국", values: [0.25, 4.5, 5.5, 4] },
+    ],
+  },
+  area: { type: "area", labels: ["a", "b", "c"], series: [{ name: "방문", values: [12000, 18000, 15000] }] },
+  pie: { type: "pie", labels: ["주거", "식비", "기타"], series: [{ name: "지출", values: [120, 80, null] }] },
+  donut: { type: "donut", labels: ["하나"], series: [{ name: "전부", values: [5] }] },
+  scatter: {
+    type: "scatter",
+    series: [
+      {
+        name: "A",
+        points: [
+          { x: 1, y: 2, label: "가" },
+          { x: 1, y: 2 },
+        ],
+      },
+    ],
+  },
+  combo: {
+    type: "combo",
+    labels: ["2024", "2025"],
+    series: [
+      { name: "매출", values: [1200, 1500], mark: "bar" },
+      { name: "이익률", values: [-2.5, 11.3], mark: "line", axis: "right" },
+    ],
+    unit: "억 원",
+    unit2: "%",
+  },
+};
+
+describe("visual blocks: schemas and limits (#265, R9)", () => {
+  it("accepts every chart type and the four cards", () => {
+    expect(Object.keys(SPECS).sort()).toEqual([...CHART_TYPES].sort());
+    for (const [k, v] of Object.entries(SPECS)) expect(reason("chart", v), k).toBe("ok");
+    expect(
+      reason("stats", {
+        items: [{ label: "매출", value: 1720, unit: "억 원", delta: "+3%", trend: "up", tone: "good" }],
+      }),
+    ).toBe("ok");
+    expect(reason("steps", { steps: [{ title: "설치", detail: "앱을 받아요" }] })).toBe("ok");
+    expect(
+      reason("compare", {
+        columns: [
+          { title: "A", pros: ["싸다"] },
+          { title: "B", cons: ["비싸다"] },
+        ],
+      }),
+    ).toBe("ok");
+    expect(reason("timeline", { events: [{ date: "2026-03", title: "출시" }] })).toBe("ok");
+  });
+
+  it("says in one Korean line why a block is not drawn", () => {
+    expect(reason("chart", "{oops")).toBe("JSON 문법 오류예요 (1번째 줄)");
+    expect(reason("chart", '{\n  "type": "bar"\n  "labels": []\n}')).toBe("JSON 문법 오류예요 (3번째 줄)");
+    // Where the engine names no position, no line.
+    expect(reason("chart", '{"labels": [1,]}')).toBe("JSON 문법 오류예요");
+    expect(reason("chart", "")).toBe("내용이 비어 있어요");
+    expect(reason("chart", "[1,2]")).toBe("JSON 객체({ … })가 아니에요");
+    expect(reason("chart", { labels: [] })).toMatch(/^차트 종류\(type\)가 없어요/);
+    expect(reason("chart", { type: "radar" })).toMatch(/^지원하지 않는 차트 종류예요: "radar" — bar, hbar/);
+    expect(reason("chart", { ...BAR, colors: ["red"] })).toBe("(전체): 쓸 수 없는 항목이 있어요 — colors");
+    expect(reason("chart", { ...BAR, labels: undefined })).toBe("labels: 꼭 있어야 하는 항목이 없어요");
+    expect(reason("chart", { ...BAR, series: [{ name: "a", values: ["1", 2, 3] }] })).toBe(
+      "series[0].values[0]: 형식이 맞지 않아요 (숫자 필요)",
+    );
+    expect(reason("chart", { ...BAR, series: [{ name: "a", values: [1, 2] }] })).toBe(
+      "series[0].values: 값이 2개인데 labels는 3개예요 — 개수가 같아야 해요",
+    );
+    expect(reason("chart", { ...BAR, series: [{ name: "a", values: [null, null, null] }] })).toBe(
+      "series[0].values: 값이 모두 비어 있어요(null)",
+    );
+    expect(reason("chart", { ...BAR, labels: Array.from({ length: 61 }, (_, i) => `${i}`) })).toBe(
+      "labels: 최대 60개까지예요",
+    );
+    expect(
+      reason("chart", {
+        ...BAR,
+        series: Array.from({ length: 9 }, () => ({ name: "a", values: [1, 2, 3] })),
+      }),
+    ).toBe("series: 최대 8개까지예요");
+    expect(reason("chart", { ...BAR, title: "가".repeat(101) })).toBe("title: 최대 100자까지예요");
+    expect(reason("chart", { ...BAR, series: [{ name: "a", values: [1, 2, 1e16] }] })).toMatch(
+      /^series\[0\]\.values\[2\]: 값이 너무 커요/,
+    );
+    // JSON's 1e400 is Infinity: refused like any number out of range.
+    expect(reason("chart", '{"type":"bar","labels":["a"],"series":[{"name":"a","values":[1e400]}]}')).toMatch(
+      /^series\[0\]\.values\[0\]: /,
+    );
+    expect(reason("chart", "x".repeat(VISUAL_LIMITS.source + 1))).toBe(
+      "너무 길어요 (원본 20,001자, 최대 20,000자)",
+    );
+    expect(reason("stats", { items: [] })).toBe("items: 1개 이상 있어야 해요");
+    expect(reason("stats", { items: Array.from({ length: 7 }, () => ({ label: "a", value: 1 })) })).toBe(
+      "items: 최대 6개까지예요",
+    );
+    expect(reason("compare", { columns: [{ title: "혼자" }] })).toBe("columns: 2개 이상 있어야 해요");
+    expect(reason("steps", { steps: [{ title: "" }] })).toBe("steps[0].title: 비어 있어요");
+    expect(reason("stats", { items: [{ label: "a", value: 1, trend: "sideways" }] })).toBe(
+      "items[0].trend: 값이 맞지 않아요 (up, down, flat 중 하나)",
+    );
+  });
+
+  it("per type: what each type needs and refuses", () => {
+    // Pie and donut: one series, no negatives, a total above 0, at most 8 slices.
+    expect(reason("chart", { ...(SPECS.pie as object), series: [{ name: "a", values: [1, -1, 2] }] })).toBe(
+      "series[0].values[1]: 원·도넛 차트에는 음수를 쓸 수 없어요",
+    );
+    expect(reason("chart", { ...(SPECS.pie as object), series: [{ name: "a", values: [0, 0, null] }] })).toBe(
+      "원·도넛 차트의 합계가 0이에요",
+    );
+    expect(
+      reason("chart", {
+        ...(SPECS.pie as object),
+        series: [
+          { name: "a", values: [1, 2, 3] },
+          { name: "b", values: [1, 2, 3] },
+        ],
+      }),
+    ).toBe("원·도넛 차트는 계열(series)이 하나여야 해요 (지금 2개)");
+    expect(
+      reason("chart", {
+        type: "pie",
+        labels: Array.from({ length: CHART_SERIES_MAX + 1 }, (_, i) => `${i}`),
+        series: [{ name: "a", values: Array(9).fill(1) }],
+      }),
+    ).toBe("labels: 최대 8개까지예요");
+    // Scatter: points only, never categories.
+    expect(
+      reason("chart", { type: "scatter", labels: ["a"], series: [{ name: "a", points: [{ x: 1, y: 1 }] }] }),
+    ).toBe("(전체): 쓸 수 없는 항목이 있어요 — labels");
+    expect(reason("chart", { type: "scatter", series: [{ name: "a", values: [1] }] })).toBe(
+      "series[0].points: 꼭 있어야 하는 항목이 없어요",
+    );
+    expect(
+      reason("chart", { type: "scatter", series: [{ name: "a", values: [1], points: [{ x: 1, y: 1 }] }] }),
+    ).toBe("series[0]: 쓸 수 없는 항목이 있어요 — values");
+    expect(
+      reason("chart", {
+        type: "scatter",
+        series: [
+          { name: "a", points: Array.from({ length: 300 }, (_, i) => ({ x: i, y: i })) },
+          { name: "b", points: Array.from({ length: 201 }, (_, i) => ({ x: i, y: i })) },
+        ],
+      }),
+    ).toBe("점은 모두 합쳐 500개까지예요 (지금 501개)");
+    // Combo: both marks and both axes really used; a bar chart has no marks or axes.
+    const combo = SPECS.combo as { series: object[] };
+    expect(
+      reason("chart", {
+        ...combo,
+        series: [
+          { name: "a", values: [1, 2], mark: "bar" },
+          { name: "b", values: [1, 2], mark: "bar", axis: "right" },
+        ],
+      }),
+    ).toMatch(/^콤보 차트에는 막대\(mark: "bar"\) 계열과 선/);
+    expect(
+      reason("chart", {
+        ...combo,
+        series: [
+          { name: "a", values: [1, 2], mark: "bar" },
+          { name: "b", values: [1, 2], mark: "line" },
+        ],
+      }),
+    ).toMatch(/^콤보 차트는 왼쪽\(axis: "left"\) 축과 오른쪽/);
+    expect(reason("chart", { ...combo, series: [{ name: "a", values: [1, 2], mark: "bar" }] })).toBe(
+      "series: 2개 이상 있어야 해요",
+    );
+    expect(reason("chart", { ...BAR, series: [{ name: "a", values: [1, 2, 3], mark: "bar" }] })).toBe(
+      "series[0]: 쓸 수 없는 항목이 있어요 — mark",
+    );
+    expect(reason("chart", { ...BAR, unit2: "%" })).toBe("(전체): 쓸 수 없는 항목이 있어요 — unit2");
+  });
+});
+
+describe("numbers: Korean formatting and round ticks", () => {
+  it("formats values, units and compact axes", () => {
+    expect(formatNumber(1234.567)).toBe("1,234.57");
+    expect(formatNumber(-42)).toBe("-42");
+    expect(formatNumber(0.012345)).toBe("0.0123");
+    expect(formatCompact(35000)).toBe("3.5만");
+    expect(formatCompact(-120000000)).toBe("-1.2억");
+    expect(withUnit("12", "억 원")).toBe("12억 원");
+    expect(withUnit("35", "%")).toBe("35%");
+    expect(withUnit("12", "kg")).toBe("12 kg");
+    // One divisor per axis, and never a second magnitude on a unit that has one.
+    expect(niceTicks(0, 19600, 4).ticks.map(axisFormatter(niceTicks(0, 19600, 4).ticks))).toEqual([
+      "0",
+      "0.5만",
+      "1만",
+      "1.5만",
+      "2만",
+    ]);
+    expect(axisFormatter([0, 20000], "만 원")(20000)).toBe("20,000");
+    expect(axisFormatter([0, 5000])(5000)).toBe("5,000");
+  });
+
+  it("round ticks cover the data; zero is in for bars; a flat range is widened; a second axis has as many", () => {
+    expect(niceTicks(0, 172, 5)).toMatchObject({ lo: 0, hi: 200, step: 50 });
+    expect(niceTicks(-20, 172, 5).ticks).toEqual([-50, 0, 50, 100, 150, 200]);
+    expect(niceTicks(5, 9, 4, true).lo).toBe(0);
+    expect(niceTicks(0.1, 0.35, 5).ticks).toEqual([0.1, 0.15, 0.2, 0.25, 0.3, 0.35]);
+    const flat = niceTicks(7, 7, 4);
+    expect(flat.lo).toBeLessThan(7);
+    expect(flat.hi).toBeGreaterThan(7);
+    const r = alignedTicks(-2.5, 11.3, 4);
+    expect(r.ticks).toHaveLength(5);
+    expect(r.lo).toBeLessThanOrEqual(-2.5);
+    expect(r.hi).toBeGreaterThanOrEqual(11.3);
+  });
+});
+
+describe("chart layout (#265): one pure function for the app, the server and the saved file", () => {
+  it("every type at 280–760px: finite coordinates, inside the drawing, a hover target per category or point", () => {
+    for (const [k, v] of Object.entries(SPECS))
+      for (const w of [280, 358, 640, 760]) {
+        const l = chartLayout(chart(v), w);
+        for (const n of numbersOf(l)) expect(Number.isFinite(n), `${k} ${w}`).toBe(true);
+        expect(l.width).toBe(w);
+        for (const s of l.shapes)
+          if (s.k === "text") {
+            expect(s.x, `${k} ${s.t}`).toBeGreaterThanOrEqual(0);
+            expect(s.x).toBeLessThanOrEqual(w);
+            expect(s.y).toBeLessThanOrEqual(l.height);
+          }
+        expect(l.label).toMatch(/ 차트, /);
+      }
+    expect(chartLayout(chart(BAR), 640).hits).toHaveLength(3);
+    expect(chartLayout(chart(SPECS.scatter), 640).hits).toHaveLength(2);
+    expect(chartLayout(chart(SPECS.pie), 640).hits).toHaveLength(2); // the null slice is not drawn
+  });
+
+  it("bars: grow from 0 (negatives down), a missing value draws nothing, a value on each cap, at most 24px", () => {
+    const l = chartLayout(chart(BAR), 640);
+    const bars = l.shapes.filter(
+      (s): s is Extract<VzShape, { k: "path" }> => s.k === "path" && s.fill === "s0",
+    );
+    expect(bars).toHaveLength(2);
+    const zero = l.shapes.find((s) => s.k === "line" && s.stroke === "axis") as Extract<
+      VzShape,
+      { k: "line" }
+    >;
+    const ys = (d: string) => [...d.matchAll(/[MVA][^MVAHZ]*?(-?\d+(?:\.\d+)?)(?=[A-Z])/g)].length;
+    expect(ys(bars[0]!.d)).toBeGreaterThan(0);
+    // Both bars start at the zero line: up for 120, down for −20.
+    expect(bars[0]!.d.startsWith(`M`)).toBe(true);
+    expect(bars.every((b) => b.d.includes(` ${zero.y1}V`))).toBe(true);
+    const first = Number(/V(-?[\d.]+)A/.exec(bars[0]!.d)![1]);
+    const second = Number(/V(-?[\d.]+)A/.exec(bars[1]!.d)![1]);
+    expect(first).toBeLessThan(zero.y1);
+    expect(second).toBeGreaterThan(zero.y1);
+    // 4px rounded data end, ≤ 24px wide.
+    expect(bars[0]!.d).toMatch(/A4 4 /);
+    const xs = [...bars[0]!.d.matchAll(/(?:M|H)(-?[\d.]+)/g)].map((m) => Number(m[1]));
+    expect(Math.max(...xs) - Math.min(...xs)).toBeLessThanOrEqual(24.1);
+    expect(l.shapes.filter((s) => s.k === "text").map((s) => (s as { t: string }).t)).toEqual(
+      expect.arrayContaining(["120", "-20"]),
+    );
+    // The tooltip says the value with its unit, and a missing one as such.
+    expect(l.hits.map((h) => h.tip.rows[0]!.value)).toEqual(["120억 원", "-20억 원", "값 없음"]);
+  });
+
+  it("stacked: positive and negative sums apart, a total in the tooltip", () => {
+    const l = chartLayout(chart(SPECS.stacked), 640);
+    expect(l.hits[0]!.tip.rows.at(-1)).toEqual({ name: "합계", value: "40" });
+    expect(l.hits[1]!.tip.rows.map((r) => r.value)).toEqual(["32", "값 없음", "18", "50"]);
+  });
+
+  it("lines break at a missing value; areas are a wash; the legend only with two series", () => {
+    const l = chartLayout(chart(SPECS.line), 640);
+    const lines = l.shapes.filter((s) => s.k === "path" && s.stroke === "s0");
+    // 1, null, 3, 2.5: one segment of two points, the lone first point a dot.
+    expect(lines).toHaveLength(1);
+    expect(l.shapes.filter((s) => s.k === "circle" && s.fill === "s0")).toHaveLength(3 + 1); // three dots + its legend key
+    const one = chartLayout(chart(SPECS.area), 640);
+    expect(one.shapes.some((s) => s.k === "path" && s.fo === 0.12)).toBe(true);
+    expect(one.shapes.some((s) => s.k === "line" && s.y1 === s.y2 && s.x2 - s.x1 === 14)).toBe(false); // no legend key
+  });
+
+  it("combo: the right axis has as many ticks as the left and its own unit in the tooltip", () => {
+    const l = chartLayout(chart(SPECS.combo), 640);
+    const tick = (s: VzShape) => s.k === "text" && /^-?[\d.,]+(?:만|억)?$/.test(s.t);
+    const left = l.shapes.filter((s) => tick(s) && s.k === "text" && s.anchor === "end");
+    const right = l.shapes.filter((s) => tick(s) && s.k === "text" && s.anchor === "start" && s.x > 500);
+    expect(left.length).toBeGreaterThanOrEqual(3);
+    expect(right.length).toBe(left.length);
+    expect(l.hits[0]!.tip.rows).toEqual([
+      { name: "매출", value: "1,200억 원", paint: "s0" },
+      { name: "이익률", value: "-2.5%", paint: "s1" },
+    ]);
+    expect(l.shapes.some((s) => s.k === "text" && s.t === "매출 · 왼쪽 축")).toBe(true);
+    expect(l.shapes.some((s) => s.k === "text" && s.t === "이익률 · 오른쪽 축")).toBe(true);
+  });
+
+  it("pie and donut: the slices go round once; shares in the legend; a single slice is a whole ring", () => {
+    const spec = chart({ type: "pie", labels: ["a", "b", "c"], series: [{ name: "x", values: [1, 2, 1] }] });
+    const l = chartLayout(spec, 640);
+    expect(l.hits.map((h) => h.tip.rows[0]!.value)).toEqual(["1 · 25%", "2 · 50%", "1 · 25%"]);
+    // The last slice ends where the first began (12 o'clock).
+    const d = (l.hits[2]!.area as { d: string }).d;
+    const first = (l.hits[0]!.area as { d: string }).d;
+    const end = /A[\d.]+ [\d.]+ 0 [01] 1 ([\d.]+) ([\d.]+)Z$/.exec(d)!;
+    const start = /L([\d.]+) ([\d.]+)A/.exec(first)!;
+    expect(Number(end[1])).toBeCloseTo(Number(start[1]), 0);
+    expect(Number(end[2])).toBeCloseTo(Number(start[2]), 0);
+    expect(l.shapes.filter((s) => s.k === "text" && s.t === "50%").length).toBeGreaterThanOrEqual(1);
+    const ring = chartLayout(chart(SPECS.donut), 400);
+    const slices = ring.shapes.filter((s) => s.k === "path" && s.stroke === "panel");
+    expect(slices).toHaveLength(1);
+    expect((slices[0] as { d: string }).d.match(/A/g)).toHaveLength(4); // two halves outside, two inside
+    expect(ring.shapes.some((s) => s.k === "text" && s.t === "합계")).toBe(true);
+  });
+
+  it("scatter: both axes fit the points with room around them; the same point twice has two targets", () => {
+    const l = chartLayout(
+      chart({
+        type: "scatter",
+        xLabel: "광고비",
+        series: [
+          {
+            name: "a",
+            points: [
+              { x: 0, y: 10 },
+              { x: 5, y: 25 },
+            ],
+          },
+        ],
+      }),
+      640,
+    );
+    expect(l.hits[1]!.tip.rows).toEqual([
+      { name: "광고비", value: "5" },
+      { name: "y", value: "25" },
+    ]);
+    const dots = l.shapes.filter(
+      (s): s is Extract<VzShape, { k: "circle" }> => s.k === "circle" && s.ring === 2,
+    );
+    expect(dots).toHaveLength(2);
+    const grid = l.shapes.filter((s): s is Extract<VzShape, { k: "line" }> => s.k === "line");
+    const top = Math.min(...grid.map((g) => Math.min(g.y1, g.y2)));
+    expect(Math.min(...dots.map((d) => d.cy))).toBeGreaterThan(top);
+  });
+});
+
+describe("chart table, CSV and the SVG file", () => {
+  it("the table holds the values as written; the CSV keeps negatives, empties, quotes and defuses formulas", () => {
+    const spec = chart({
+      type: "bar",
+      labels: ['=HYPERLINK("x")', '쉼표, "따옴표"', "빈 값"],
+      series: [{ name: "매출", values: [-1.5, 1234567.891, null] }],
+      unit: "억 원",
+    });
+    const t = chartTable(spec);
+    expect(t.columns).toEqual(["항목", "매출 (억 원)"]);
+    expect(t.rows).toEqual([
+      ['=HYPERLINK("x")', -1.5],
+      ['쉼표, "따옴표"', 1234567.891],
+      ["빈 값", null],
+    ]);
+    expect(csvText(t.columns, t.rows)).toBe(
+      '﻿항목,매출 (억 원)\r\n"\'=HYPERLINK(""x"")",-1.5\r\n"쉼표, ""따옴표""",1234567.891\r\n빈 값,\r\n',
+    );
+    expect(chartTable(chart(SPECS.scatter)).columns).toEqual(["이름", "x", "y"]);
+    expect(chartTable(chart(SPECS.pie)).rows[2]).toEqual(["기타", null, null]);
+  });
+
+  it("the SVG escapes every text, has no script or event attribute, and carries its background", () => {
+    const spec = chart({
+      type: "bar",
+      title: '<script>alert(1)</script> & "q"',
+      labels: ["<img src=x onerror=alert(1)>", "b"],
+      series: [{ name: "a'b", values: [1, 2] }],
+    });
+    const p = chartPaints(false);
+    const svg = svgMarkup(chartLayout(spec, 640), (x) => p[x], { background: "#ffffff", titles: true });
+    // Hostile text is text: no element of it, no event attribute on any tag.
+    expect(svg).not.toMatch(/<script|<img|javascript:/i);
+    expect(svg).not.toMatch(/<[^>]*\son\w+\s*=/i);
+    expect(svg).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(svg).toContain("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;q&quot;");
+    expect(svg).toContain('<rect width="640"');
+    expect(svg).toContain("fill:#ffffff");
+    expect(svg).not.toMatch(/NaN|undefined/);
+  });
+
+  it("chart colours: eight per theme, distinct, at least 3:1 on the panel", () => {
+    for (const [mode, colours] of Object.entries(CHART_SERIES)) {
+      const panel = DIAGRAM_PALETTE[mode as "light" | "dark"].panel;
+      expect(colours).toHaveLength(CHART_SERIES_MAX);
+      expect(new Set(colours).size).toBe(CHART_SERIES_MAX);
+      for (const c of colours) expect(contrastRatio(c, panel), `${mode} ${c}`).toBeGreaterThanOrEqual(3);
+      // Text inside a slice (white or near-black) reads at 4.5:1 or more… or 3:1 for the bold 11px share labels.
+      const paints = chartPaints(mode === "dark");
+      for (let i = 0; i < CHART_SERIES_MAX; i++)
+        expect(contrastRatio(paints[`on${i}`], paints[`s${i}`])).toBeGreaterThanOrEqual(3);
+    }
+  });
+});
+
+describe("callouts and fences", () => {
+  it("a callout is a quote whose first line is a marker alone", () => {
+    expect(calloutType("> [!NOTE]\n> 내용")).toBe("note");
+    expect(calloutType(">[!warning]  \n> 내용")).toBe("warning");
+    expect(calloutType("> [!CAUTION]")).toBe("caution");
+    expect(calloutType("> [!NOTE] 같은 줄의 글")).toBeNull();
+    expect(calloutType("> 인용 [!NOTE]")).toBeNull();
+    expect(calloutType("> [!DANGER]\n> x")).toBeNull();
+    expect(calloutType("> > [!NOTE]")).toBeNull();
+  });
+
+  it("a fence is closed only with its closing line", () => {
+    expect(fenceClosed("```chart\n{}\n```", "{}")).toBe(true);
+    expect(fenceClosed("```chart\n{}", "{}")).toBe(false);
+  });
+});
+
+describe("citation units of visual blocks (#265 R1, R6)", () => {
+  const fence = (lang: string, spec: unknown) => `\`\`\`${lang}\n${JSON.stringify(spec)}\n\`\`\``;
+  const units = (t: string) => citationUnits(t);
+  const missing = (t: string) => uncitedUnits(t).map((r) => t.slice(r.start, r.end));
+
+  it("a drawn block is one unit, still code for markers: an [n] in its JSON is never a citation", () => {
+    const block = fence("chart", { ...BAR, title: "매출 [1]" });
+    const t = `매출은 이래요.\n\n${block}`;
+    const u = units(t).find((x) => x.visual);
+    expect(u).toMatchObject({ kind: "code", visual: "chart" });
+    expect(t.slice(u!.start, u!.end)).toBe(block);
+    expect(citationMarkers(t)).toEqual([]);
+    expect(missing(t)).toEqual(["매출은 이래요.", block]);
+  });
+
+  it("cited like a table: by the sentence right before it or a 출처 line right after it", () => {
+    const block = fence("stats", { items: [{ label: "매출", value: 1720 }] });
+    expect(missing(`첫 문장이에요. 매출은 이래요[1].\n\n${block}`)).toEqual([]);
+    expect(missing(`매출 정리:\n\n${block}\n\n출처: 가나다 신문[1]`)).toEqual([]);
+    // Not cited: the sentence before has no marker, the line after is no caption.
+    expect(missing(`매출은 이래요[1]. 그 밖의 이야기예요.\n\n${block}`)).toEqual([block]);
+    expect(missing(`매출은 이래요[1].\n\n${block}\n\n이건 출처 줄이 아니에요[1].`)).toEqual([]);
+  });
+
+  it("a block that is not drawn (invalid, unclosed, another language) is ordinary code — never flagged", () => {
+    for (const t of [
+      `${fence("chart", { type: "radar" })}`,
+      '```chart\n{"type":"bar"',
+      fence("json", BAR),
+      fence("stats", { items: [] }),
+    ]) {
+      expect(
+        units(t).some((u) => u.visual),
+        t,
+      ).toBe(false);
+      expect(missing(t), t).toEqual([]);
+    }
+  });
+
+  it("steps: its shown words go to the opinion rule — framed in every sentence, not flagged", () => {
+    const opinion = fence("steps", {
+      steps: [{ title: "제 판단으로는 먼저 예약하는 게 좋아요" }, { title: "제 생각에는 그다음 결제예요" }],
+    });
+    expect(missing(opinion)).toEqual([]);
+    const fact = fence("steps", { steps: [{ title: "예약해요" }] });
+    expect(missing(fact)).toEqual([fact]);
+    expect(units(fact).find((u) => u.visual)!.shown).toBe("예약해요");
+  });
+
+  it("callouts: the marker line is not read; a marker alone is no paragraph; an ordinary quote is unchanged", () => {
+    expect(missing("> [!NOTE]\n> 제 생각에는 먼저 확인하는 게 좋아요.")).toEqual([]);
+    expect(missing("> [!NOTE]\n>\n> 제 판단으로는 괜찮아요.")).toEqual([]);
+    const t = "> [!WARNING]\n> 마감은 금요일이에요.";
+    const u = units(t).find((x) => x.kind === "body")!;
+    expect(u.lead).toBe("[!WARNING]\n".length);
+    expect(missing(t)).toEqual(["[!WARNING]\n> 마감은 금요일이에요."]);
+    expect(missing("> 그냥 인용이에요.")).toEqual(["그냥 인용이에요."]);
+  });
+
+  it("a lead-in right before a drawn block is a lead-in (not flagged) and cites it", () => {
+    const block = fence("timeline", { events: [{ date: "2026", title: "출시" }] });
+    expect(missing(`연혁은 이래요[1]:\n\n${block}`)).toEqual([]);
+    expect(units(`연혁:\n\n${block}`)[0]!.kind).toBe("lead_in");
+  });
+});

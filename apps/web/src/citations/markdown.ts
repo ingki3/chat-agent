@@ -93,7 +93,7 @@ export const markerNumbers = (note: CitationNotePart): ReadonlySet<number> =>
   new Set(note.markers.map((m) => m.n));
 
 /** The elements a paragraph of the answer becomes: what a missing-citation range marks (#202). */
-const MARKABLE = new Set(["p", "li", "table", "blockquote"]);
+const MARKABLE = new Set(["p", "li", "table", "blockquote", "pre"]);
 const NESTED = new Set(["ul", "ol", "table", "blockquote", "pre", "div"]);
 
 /** The small ⚠️ at the end of a marked paragraph. */
@@ -145,7 +145,8 @@ export function rehypeMissingMarks(
     props.className = [...(Array.isArray(cls) ? (cls as unknown[]) : cls ? [cls] : []), "cite-missing-block"];
     if (!isOurs(i)) return; // the bar only: the range's target is where it starts
     targetProps(props);
-    if (el.tagName === "table") return;
+    // A table's ⚠️ is drawn by the table component; a code block's (a drawn chart or card, #265) by the drawing.
+    if (el.tagName === "table" || el.tagName === "pre") return;
     const kids = (el.children ??= []);
     // The ⚠️ at the end of the element's own text: the last paragraph of this range before any nested block, or
     // right before the nested block.

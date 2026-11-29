@@ -1,0 +1,939 @@
+import {
+  alignedTicks,
+  axisFormatter,
+  fitText,
+  formatShort,
+  formatNumber,
+  formatValue,
+  niceTicks,
+  textWidth,
+  withUnit,
+  wrapText,
+  type Ticks,
+} from "./format.js";
+import { DIAGRAM_FONT } from "./palette.js";
+import {
+  CHART_TYPE_NAME,
+  type BarLikeChart,
+  type ComboChart,
+  type InlineChart,
+  type PieChart,
+  type ScatterChart,
+} from "./spec.js";
+
+/**
+ * The one layout of an answer chart (#265): a pure function from a validated spec and a width to the shapes of the
+ * drawing — the app turns them into React SVG (with hover), the server into an escaped SVG string (public links, PDF),
+ * and "SVG 저장" into a file. Colours are named roles (`Paint`), resolved by whoever draws: the app's palette of the
+ * current theme, or CSS variables on the server page. Every coordinate is a finite number (a unit test checks).
+ *
+ * The look follows the chart rules the app keeps to: thin bars (at most 24px) with a 4px rounded data end and a square
+ * base, 2px lines with round joins, 8px+ dots with a ring in the panel colour, an area as a 12% wash, hairline grid,
+ * a legend only for two series or more, values in text colours (never the series colour), sparing direct labels.
+ */
+
+export type Paint = "fg" | "muted" | "grid" | "axis" | "panel" | "hover" | `s${number}` | `on${number}`;
+
+export type VzShape =
+  | {
+      k: "path";
+      d: string;
+      fill?: Paint;
+      /** Fill opacity (an area's wash). */
+      fo?: number;
+      stroke?: Paint;
+      sw?: number;
+    }
+  | { k: "line"; x1: number; y1: number; x2: number; y2: number; stroke: Paint; sw: number }
+  | { k: "circle"; cx: number; cy: number; r: number; fill: Paint; ring?: number }
+  | {
+      k: "text";
+      x: number;
+      y: number;
+      t: string;
+      size: number;
+      fill: Paint;
+      anchor: "start" | "middle" | "end";
+      weight?: 600;
+    };
+
+export type VzTip = { title: string; rows: { name: string; value: string; paint?: Paint }[] };
+export type VzArea =
+  | { k: "rect"; x: number; y: number; w: number; h: number }
+  | { k: "path"; d: string }
+  | { k: "circle"; cx: number; cy: number; r: number };
+/** A hover target: where it is, what the tooltip says, and what is drawn while it is hovered. */
+export type VzHit = {
+  area: VzArea;
+  tip: VzTip;
+  /** A crosshair (lines, areas). */
+  guide?: { x1: number; y1: number; x2: number; y2: number };
+  /** A soft band behind the hovered category (bars). */
+  band?: { x: number; y: number; w: number; h: number };
+  /** Where the tooltip points. */
+  at: { x: number; y: number };
+};
+
+export type ChartLayout = {
+  width: number;
+  height: number;
+  shapes: VzShape[];
+  hits: VzHit[];
+  /** The drawing's accessible name. */
+  label: string;
+};
+
+/** The fonts of a drawing (system fonts with Korean glyphs — an SVG file or image cannot use the page's web fonts). */
+export const CHART_FONT = DIAGRAM_FONT;
+
+const PAD = 12;
+const TICK = 11;
+const LEGEND = 12;
+const TITLE = 15;
+
+/** One decimal is plenty for a coordinate. */
+const n1 = (v: number) => Math.round(v * 10) / 10;
+const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
+
+/** A vertical bar from `y0` (the baseline, square) to `y1` (the data end, rounded 4px). */
+function vbar(x: number, w: number, y0: number, y1: number): string {
+  const h = Math.abs(y1 - y0);
+  const r = n1(Math.min(4, w / 2, h));
+  const up = y1 < y0;
+  const [X, W, Y0, Y1] = [n1(x), n1(w), n1(y0), n1(y1)];
+  return up
+    ? `M${X} ${Y0}V${n1(Y1 + r)}A${r} ${r} 0 0 1 ${n1(X + r)} ${Y1}H${n1(X + W - r)}A${r} ${r} 0 0 1 ${n1(X + W)} ${n1(Y1 + r)}V${Y0}Z`
+    : `M${X} ${Y0}V${n1(Y1 - r)}A${r} ${r} 0 0 0 ${n1(X + r)} ${Y1}H${n1(X + W - r)}A${r} ${r} 0 0 0 ${n1(X + W)} ${n1(Y1 - r)}V${Y0}Z`;
+}
+/** A horizontal bar from `x0` (the baseline) to `x1` (the data end, rounded). */
+function hbar(y: number, h: number, x0: number, x1: number): string {
+  const w = Math.abs(x1 - x0);
+  const r = n1(Math.min(4, h / 2, w));
+  const right = x1 > x0;
+  const [Y, H, X0, X1] = [n1(y), n1(h), n1(x0), n1(x1)];
+  return right
+    ? `M${X0} ${Y}H${n1(X1 - r)}A${r} ${r} 0 0 1 ${X1} ${n1(Y + r)}V${n1(Y + H - r)}A${r} ${r} 0 0 1 ${n1(X1 - r)} ${n1(Y + H)}H${X0}Z`
+    : `M${X0} ${Y}H${n1(X1 + r)}A${r} ${r} 0 0 0 ${X1} ${n1(Y + r)}V${n1(Y + H - r)}A${r} ${r} 0 0 0 ${n1(X1 + r)} ${n1(Y + H)}H${X0}Z`;
+}
+
+type LegendItem = { name: string; paint: Paint; mark: "bar" | "line" | "dot" };
+
+/** Title (up to two lines) and legend rows at the top; returns where the plot may start. */
+function header(
+  shapes: VzShape[],
+  width: number,
+  title: string | undefined,
+  legend: readonly LegendItem[],
+): number {
+  let y = PAD;
+  if (title) {
+    for (const line of wrapText(title, TITLE, width - 2 * PAD, 2)) {
+      shapes.push({
+        k: "text",
+        x: PAD,
+        y: n1(y + TITLE),
+        t: line,
+        size: TITLE,
+        fill: "fg",
+        anchor: "start",
+        weight: 600,
+      });
+      y += 21;
+    }
+    y += 4;
+  }
+  if (legend.length) {
+    let x = PAD;
+    const rowH = 18;
+    let rowTop = y;
+    for (const it of legend) {
+      const label = fitText(it.name, LEGEND, width - 2 * PAD - 22);
+      const w = 18 + textWidth(label, LEGEND) + 14;
+      if (x > PAD && x + w > width - PAD) {
+        x = PAD;
+        rowTop += rowH;
+      }
+      const cy = rowTop + 9;
+      if (it.mark === "line") {
+        shapes.push({ k: "line", x1: x, y1: cy, x2: x + 14, y2: cy, stroke: it.paint, sw: 2 });
+        shapes.push({ k: "circle", cx: x + 7, cy, r: 3, fill: it.paint });
+      } else if (it.mark === "dot") shapes.push({ k: "circle", cx: x + 6, cy, r: 4, fill: it.paint });
+      else
+        shapes.push({
+          k: "path",
+          d: `M${x} ${cy - 5}h10v10h-10Z`,
+          fill: it.paint,
+        });
+      shapes.push({ k: "text", x: x + 18, y: cy + 4, t: label, size: LEGEND, fill: "fg", anchor: "start" });
+      x += w;
+    }
+    y = rowTop + rowH + 6;
+  }
+  return y;
+}
+
+/** Source and note lines under the plot; returns the bottom of the drawing. */
+function footer(shapes: VzShape[], width: number, y: number, spec: InlineChart): number {
+  const lines = [
+    ...(spec.source ? wrapText(`출처: ${spec.source}`, TICK, width - 2 * PAD, 3) : []),
+    ...(spec.note ? wrapText(spec.note, TICK, width - 2 * PAD, 3) : []),
+  ];
+  if (!lines.length) return y + PAD;
+  y += 6;
+  for (const l of lines) {
+    y += 15;
+    shapes.push({ k: "text", x: PAD, y: n1(y), t: l, size: TICK, fill: "muted", anchor: "start" });
+  }
+  return y + PAD;
+}
+
+const tickCount = (px: number, per: number) => clamp(Math.round(px / per), 2, 6);
+
+function categoryLabels(labels: readonly string[], band: number): { show: boolean; text: string }[] {
+  const widest = Math.max(...labels.map((l) => textWidth(l, TICK)));
+  const want = Math.min(widest, 84) + 8;
+  let k = 1;
+  while (k < labels.length && band * k < want) k++;
+  return labels.map((l, i) => ({ show: i % k === 0, text: fitText(l, TICK, band * k - 6) }));
+}
+
+/** `(억 원)` after an axis label, or `단위: 억 원` alone. */
+const axisCaption = (label: string | undefined, unit: string | undefined) =>
+  label ? (unit ? `${label} (${unit})` : label) : unit ? `단위: ${unit}` : "";
+
+type Cat = {
+  name: string;
+  values: readonly (number | null)[];
+  mark: "bar" | "line" | "area";
+  axis: "left" | "right";
+  i: number;
+};
+
+/** Bar, stacked bar, line, area and the bar + line combo: categories along x, values up. */
+function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout {
+  const shapes: VzShape[] = [];
+  const hits: VzHit[] = [];
+  const stacked = spec.type === "stacked";
+  const combo = spec.type === "combo";
+  const series: Cat[] = spec.series.map((s, i) => ({
+    name: s.name,
+    values: s.values,
+    i,
+    mark: "mark" in s ? s.mark : spec.type === "line" ? "line" : spec.type === "area" ? "area" : "bar",
+    axis: "axis" in s && s.axis === "right" ? "right" : "left",
+  }));
+  const labels = spec.labels;
+  const n = labels.length;
+  const unitOf = (s: Cat) => (s.axis === "right" && combo ? (spec as ComboChart).unit2 : spec.unit);
+
+  const legend: LegendItem[] =
+    series.length > 1
+      ? series.map((s) => ({
+          name: combo ? `${s.name} · ${s.axis === "right" ? "오른쪽" : "왼쪽"} 축` : s.name,
+          paint: `s${s.i}`,
+          mark: s.mark === "line" ? "line" : "bar",
+        }))
+      : [];
+  const top = header(shapes, width, spec.title, legend);
+
+  // Domains: a stack's positive and negative sums apart (R9); bars and areas grow from 0.
+  const domain = (axis: "left" | "right") => {
+    const own = series.filter((s) => s.axis === axis);
+    const vs: number[] = [];
+    if (stacked)
+      for (let i = 0; i < n; i++) {
+        let pos = 0;
+        let neg = 0;
+        for (const s of own) {
+          const v = s.values[i];
+          if (v === null || v === undefined) continue;
+          if (v >= 0) pos += v;
+          else neg += v;
+        }
+        vs.push(pos, neg);
+      }
+    else for (const s of own) for (const v of s.values) if (v !== null) vs.push(v);
+    const zero = own.some((s) => s.mark !== "line");
+    return { min: Math.min(...vs), max: Math.max(...vs), zero, any: own.length > 0 };
+  };
+  const dl = domain("left");
+  const dr = combo ? domain("right") : null;
+  const plotH = clamp(Math.round(width * 0.42), 170, 300);
+  const tl: Ticks = niceTicks(dl.min, dl.max, tickCount(plotH, 55), dl.zero);
+  const tr: Ticks | null = dr ? alignedTicks(dr.min, dr.max, tl.ticks.length - 1, dr.zero) : null;
+  const fl = axisFormatter(tl.ticks, spec.unit);
+  const fr = tr ? axisFormatter(tr.ticks, (spec as ComboChart).unit2) : fl;
+  const leftW = Math.max(...tl.ticks.map((t) => textWidth(fl(t), TICK))) + 8;
+  const rightW = tr ? Math.max(...tr.ticks.map((t) => textWidth(fr(t), TICK))) + 8 : 0;
+
+  // Direct labels: the end value of each line (≤ 4 lines, not on a combo — its axes already carry them), the value on
+  // each bar's cap (one bar series, ≤ 12 bars, where it fits).
+  const lines = series.filter((s) => s.mark !== "bar");
+  const bars = stacked ? [] : series.filter((s) => s.mark === "bar");
+  const lastOf = (s: Cat) => {
+    for (let i = n - 1; i >= 0; i--) if (s.values[i] !== null && s.values[i] !== undefined) return i;
+    return -1;
+  };
+  const endLabels = !combo && lines.length > 0 && lines.length <= 4;
+  const endW = endLabels ? Math.max(...lines.map((s) => textWidth(fl(s.values[lastOf(s)]!), TICK))) + 10 : 0;
+  const plotL = PAD + leftW;
+  const plotR = width - PAD - Math.max(rightW, endW, 4);
+  const plotW = Math.max(40, plotR - plotL);
+  const band = plotW / n;
+  const capLabels = !combo && !stacked && bars.length === 1 && n <= 12;
+
+  const capL = axisCaption(spec.yLabel, spec.unit);
+  const capR = combo ? axisCaption((spec as ComboChart).y2Label, (spec as ComboChart).unit2) : "";
+  const capH = capL || capR ? 18 : 4;
+  if (capL)
+    shapes.push({
+      k: "text",
+      x: PAD,
+      y: top + 11,
+      t: fitText(capL, TICK, (width - 2 * PAD) / (capR ? 2 : 1) - 8),
+      size: TICK,
+      fill: "muted",
+      anchor: "start",
+    });
+  if (capR)
+    shapes.push({
+      k: "text",
+      x: width - PAD,
+      y: top + 11,
+      t: fitText(capR, TICK, (width - 2 * PAD) / 2 - 8),
+      size: TICK,
+      fill: "muted",
+      anchor: "end",
+    });
+  const plotTop = top + capH + (capLabels ? 14 : 6);
+  const plotBottom = plotTop + plotH;
+  const yOf = (t: Ticks) => (v: number) => plotBottom - ((v - t.lo) / (t.hi - t.lo)) * plotH;
+  const yl = yOf(tl);
+  const yr = tr ? yOf(tr) : yl;
+  const yFor = (s: Cat) => (s.axis === "right" ? yr : yl);
+  const cx = (i: number) => plotL + band * (i + 0.5);
+
+  // Grid and ticks: hairlines at the left axis' ticks (the right axis shares them), the zero line or base stronger.
+  tl.ticks.forEach((t, k) => {
+    const y = n1(yl(t));
+    const base = t === 0 || (k === 0 && tl.lo >= 0);
+    shapes.push({
+      k: "line",
+      x1: plotL,
+      y1: y,
+      x2: n1(plotL + plotW),
+      y2: y,
+      stroke: base ? "axis" : "grid",
+      sw: 1,
+    });
+    shapes.push({
+      k: "text",
+      x: n1(plotL - 6),
+      y: n1(y + 4),
+      t: fl(t),
+      size: TICK,
+      fill: "muted",
+      anchor: "end",
+    });
+    if (tr) {
+      shapes.push({
+        k: "text",
+        x: n1(plotL + plotW + 6),
+        y: n1(y + 4),
+        t: fr(tr.ticks[k]!),
+        size: TICK,
+        fill: "muted",
+        anchor: "start",
+      });
+    }
+  });
+  categoryLabels(labels, band).forEach((l, i) => {
+    if (l.show)
+      shapes.push({
+        k: "text",
+        x: n1(cx(i)),
+        y: n1(plotBottom + 16),
+        t: l.text,
+        size: TICK,
+        fill: "muted",
+        anchor: "middle",
+      });
+  });
+  let bottom = plotBottom + 22;
+  if (spec.xLabel) {
+    shapes.push({
+      k: "text",
+      x: n1(plotL + plotW / 2),
+      y: n1(bottom + 10),
+      t: fitText(spec.xLabel, TICK, plotW),
+      size: TICK,
+      fill: "muted",
+      anchor: "middle",
+    });
+    bottom += 16;
+  }
+
+  // Bars: grouped side by side (2px apart), or one stack per category (2px gaps between segments).
+  const m = stacked ? 1 : bars.length;
+  const barW = m ? Math.min(24, (band * 0.72 - (m - 1) * 2) / m) : 0;
+  const groupW = m ? barW * m + (m - 1) * 2 : 0;
+  if (stacked) {
+    for (let i = 0; i < n; i++) {
+      const x = cx(i) - barW / 2;
+      for (const dir of [1, -1]) {
+        const own = series.filter((s) => {
+          const v = s.values[i];
+          return v !== null && v !== undefined && v !== 0 && Math.sign(v) === dir;
+        });
+        let base = 0;
+        own.forEach((s, k) => {
+          const v = s.values[i]!;
+          const y0 = yl(base);
+          const y1 = yl(base + v);
+          base += v;
+          const last = k === own.length - 1;
+          // The gap: each segment after the first starts 2px further out.
+          const start = k > 0 && Math.abs(y1 - y0) > 3 ? y0 - dir * 2 : y0;
+          shapes.push({
+            k: "path",
+            d: last ? vbar(x, barW, start, y1) : `M${n1(x)} ${n1(start)}H${n1(x + barW)}V${n1(y1)}H${n1(x)}Z`,
+            fill: `s${s.i}`,
+          });
+        });
+      }
+    }
+  } else
+    bars.forEach((s, k) => {
+      s.values.forEach((v, i) => {
+        if (v === null || v === 0) return;
+        const x = cx(i) - groupW / 2 + k * (barW + 2);
+        const y = yFor(s);
+        const t = s.axis === "right" ? tr! : tl;
+        shapes.push({ k: "path", d: vbar(x, barW, y(clamp(0, t.lo, t.hi)), y(v)), fill: `s${s.i}` });
+        if (capLabels) {
+          const t = fl(v);
+          if (textWidth(t, TICK) <= band - 2)
+            shapes.push({
+              k: "text",
+              x: n1(x + barW / 2),
+              y: n1(v >= 0 ? y(v) - 5 : y(v) + 13),
+              t,
+              size: TICK,
+              fill: "muted",
+              anchor: "middle",
+            });
+        }
+      });
+    });
+
+  // Lines and areas: broken at a missing value; an area is a wash down to its base.
+  const segments = (s: Cat) => {
+    const out: { i: number; v: number }[][] = [];
+    let cur: { i: number; v: number }[] = [];
+    s.values.forEach((v, i) => {
+      if (v === null) {
+        if (cur.length) out.push(cur);
+        cur = [];
+      } else cur.push({ i, v });
+    });
+    if (cur.length) out.push(cur);
+    return out;
+  };
+  for (const s of lines.filter((l) => l.mark === "area")) {
+    const y = yFor(s);
+    const t = s.axis === "right" ? tr! : tl;
+    const base = y(clamp(0, t.lo, t.hi));
+    for (const seg of segments(s)) {
+      if (seg.length < 2) continue;
+      const d =
+        `M${n1(cx(seg[0]!.i))} ${n1(base)}` +
+        seg.map((p) => `L${n1(cx(p.i))} ${n1(y(p.v))}`).join("") +
+        `L${n1(cx(seg.at(-1)!.i))} ${n1(base)}Z`;
+      shapes.push({ k: "path", d, fill: `s${s.i}`, fo: 0.12 });
+    }
+  }
+  for (const s of lines) {
+    const y = yFor(s);
+    const segs = segments(s);
+    for (const seg of segs)
+      if (seg.length > 1)
+        shapes.push({
+          k: "path",
+          d: seg.map((p, k) => `${k ? "L" : "M"}${n1(cx(p.i))} ${n1(y(p.v))}`).join(""),
+          stroke: `s${s.i}`,
+          sw: 2,
+        });
+    const dots = n <= 16;
+    for (const seg of segs)
+      for (const p of seg)
+        if (dots || seg.length === 1 || p.i === lastOf(s))
+          shapes.push({ k: "circle", cx: n1(cx(p.i)), cy: n1(y(p.v)), r: 4, fill: `s${s.i}`, ring: 2 });
+  }
+  if (endLabels) {
+    const placed: number[] = [];
+    lines
+      .map((s) => ({ s, i: lastOf(s) }))
+      .map(({ s, i }) => ({ s, i, y: yFor(s)(s.values[i]!) }))
+      .sort((a, b) => a.y - b.y)
+      .forEach(({ s, i, y }) => {
+        if (placed.some((p) => Math.abs(p - y) < 13)) return;
+        placed.push(y);
+        shapes.push({
+          k: "text",
+          x: n1(cx(i) + 8),
+          y: n1(y + 4),
+          t: fl(s.values[i]!),
+          size: TICK,
+          fill: "fg",
+          anchor: "start",
+        });
+      });
+  }
+
+  for (let i = 0; i < n; i++) {
+    const rows: VzTip["rows"] = series.map((s) => ({
+      name: s.name,
+      value: formatValue(s.values[i], unitOf(s)),
+      paint: `s${s.i}`,
+    }));
+    if (stacked && series.length > 1) {
+      const sum = series.reduce((a, s) => a + (s.values[i] ?? 0), 0);
+      rows.push({ name: "합계", value: formatValue(sum, spec.unit) });
+    }
+    const ys = series.flatMap((s) => (s.values[i] === null ? [] : [yFor(s)(s.values[i]!)]));
+    hits.push({
+      area: { k: "rect", x: n1(plotL + band * i), y: n1(plotTop), w: n1(band), h: n1(plotH) },
+      tip: { title: labels[i]!, rows },
+      ...(lines.length
+        ? { guide: { x1: n1(cx(i)), y1: n1(plotTop), x2: n1(cx(i)), y2: n1(plotBottom) } }
+        : {}),
+      ...(m && !lines.length
+        ? { band: { x: n1(cx(i) - groupW / 2 - 4), y: n1(plotTop), w: n1(groupW + 8), h: n1(plotH) } }
+        : {}),
+      at: { x: n1(cx(i)), y: n1(ys.length ? Math.min(...ys) : plotTop) },
+    });
+  }
+  const height = footer(shapes, width, bottom, spec);
+  return {
+    width,
+    height: Math.ceil(height),
+    shapes,
+    hits,
+    label: chartLabel(spec, `항목 ${n}개, 계열 ${series.length}개`),
+  };
+}
+
+/** Horizontal bars: categories down the left, values to the right. */
+function horizontal(spec: BarLikeChart, width: number): ChartLayout {
+  const shapes: VzShape[] = [];
+  const hits: VzHit[] = [];
+  const series = spec.series;
+  const m = series.length;
+  const n = spec.labels.length;
+  const top = header(
+    shapes,
+    width,
+    spec.title,
+    m > 1 ? series.map((s, i) => ({ name: s.name, paint: `s${i}`, mark: "bar" })) : [],
+  );
+  const vs = series.flatMap((s) => s.values.filter((v): v is number => v !== null));
+  const rowH = Math.max(28, m * 14 + 12);
+  const barT = Math.min(16, (rowH - 10 - (m - 1) * 2) / m);
+  const labelW = Math.min(width * 0.34, Math.max(...spec.labels.map((l) => textWidth(l, TICK)))) + 10;
+  const ends = m === 1 && n <= 30;
+  const t0 = niceTicks(Math.min(...vs), Math.max(...vs), tickCount(width - labelW, 90), true);
+  const f = axisFormatter(t0.ticks, spec.unit);
+  const endW = ends ? Math.max(...vs.map((v) => textWidth(f(v), TICK))) + 8 : 0;
+  const plotL = PAD + labelW;
+  const plotR = width - PAD - Math.max(endW, textWidth(f(t0.hi), TICK) / 2);
+  const plotW = Math.max(40, plotR - plotL);
+  const cap = axisCaption(spec.yLabel ?? spec.xLabel, spec.unit);
+  if (cap)
+    shapes.push({
+      k: "text",
+      x: PAD,
+      y: top + 11,
+      t: fitText(cap, TICK, width - 2 * PAD),
+      size: TICK,
+      fill: "muted",
+      anchor: "start",
+    });
+  const plotTop = top + (cap ? 20 : 4);
+  const plotH = rowH * n;
+  const plotBottom = plotTop + plotH;
+  const x = (v: number) => plotL + ((v - t0.lo) / (t0.hi - t0.lo)) * plotW;
+  t0.ticks.forEach((t, k) => {
+    const X = n1(x(t));
+    shapes.push({
+      k: "line",
+      x1: X,
+      y1: n1(plotTop),
+      x2: X,
+      y2: n1(plotBottom),
+      stroke: t === 0 || (k === 0 && t0.lo >= 0) ? "axis" : "grid",
+      sw: 1,
+    });
+    shapes.push({
+      k: "text",
+      x: X,
+      y: n1(plotBottom + 15),
+      t: f(t),
+      size: TICK,
+      fill: "muted",
+      anchor: "middle",
+    });
+  });
+  const zero = x(clamp(0, t0.lo, t0.hi));
+  spec.labels.forEach((l, i) => {
+    const y0 = plotTop + rowH * i;
+    const groupH = barT * m + (m - 1) * 2;
+    shapes.push({
+      k: "text",
+      x: n1(plotL - 8),
+      y: n1(y0 + rowH / 2 + 4),
+      t: fitText(l, TICK, labelW - 10),
+      size: TICK,
+      fill: "fg",
+      anchor: "end",
+    });
+    series.forEach((s, k) => {
+      const v = s.values[i];
+      if (v === null || v === undefined || v === 0) return;
+      const y = y0 + (rowH - groupH) / 2 + k * (barT + 2);
+      shapes.push({ k: "path", d: hbar(y, barT, zero, x(v)), fill: `s${k}` });
+      if (ends)
+        shapes.push({
+          k: "text",
+          x: n1(v >= 0 ? x(v) + 5 : x(v) - 5),
+          y: n1(y + barT / 2 + 4),
+          t: f(v),
+          size: TICK,
+          fill: "muted",
+          anchor: v >= 0 ? "start" : "end",
+        });
+    });
+    hits.push({
+      area: { k: "rect", x: n1(plotL), y: n1(y0), w: n1(plotW), h: n1(rowH) },
+      tip: {
+        title: l,
+        rows: series.map((s, k) => ({
+          name: s.name,
+          value: formatValue(s.values[i], spec.unit),
+          paint: `s${k}`,
+        })),
+      },
+      band: { x: n1(plotL), y: n1(y0 + 2), w: n1(plotW), h: n1(rowH - 4) },
+      at: { x: n1(plotL + plotW / 2), y: n1(y0) },
+    });
+  });
+  let bottom = plotBottom + 22;
+  if (spec.xLabel && spec.yLabel) {
+    shapes.push({
+      k: "text",
+      x: n1(plotL + plotW / 2),
+      y: n1(bottom + 10),
+      t: fitText(spec.xLabel, TICK, plotW),
+      size: TICK,
+      fill: "muted",
+      anchor: "middle",
+    });
+    bottom += 16;
+  }
+  const height = footer(shapes, width, bottom, spec);
+  return {
+    width,
+    height: Math.ceil(height),
+    shapes,
+    hits,
+    label: chartLabel(spec, `항목 ${n}개, 계열 ${m}개`),
+  };
+}
+
+function scatter(spec: ScatterChart, width: number): ChartLayout {
+  const shapes: VzShape[] = [];
+  const hits: VzHit[] = [];
+  const many = spec.series.length > 1;
+  const top = header(
+    shapes,
+    width,
+    spec.title,
+    many ? spec.series.map((s, i) => ({ name: s.name, paint: `s${i}`, mark: "dot" })) : [],
+  );
+  const pts = spec.series.flatMap((s, si) => s.points.map((p) => ({ ...p, si })));
+  const plotH = clamp(Math.round(width * 0.5), 190, 320);
+  // A little room around the outermost points, so none sits on the plot's edge.
+  const padded = (vs: number[]) => {
+    const a = Math.min(...vs);
+    const b = Math.max(...vs);
+    const pad = (b - a || Math.abs(a) || 1) * 0.05;
+    return [a >= 0 ? Math.max(0, a - pad) : a - pad, b <= 0 ? Math.min(0, b + pad) : b + pad] as const;
+  };
+  const [y0, y1] = padded(pts.map((p) => p.y));
+  const ty = niceTicks(y0, y1, tickCount(plotH, 55));
+  const fy = axisFormatter(ty.ticks, spec.unit);
+  const leftW = Math.max(...ty.ticks.map((t) => textWidth(fy(t), TICK))) + 8;
+  const plotL = PAD + leftW;
+  const plotR = width - PAD - 10;
+  const plotW = Math.max(40, plotR - plotL);
+  const [x0, x1] = padded(pts.map((p) => p.x));
+  const tx = niceTicks(x0, x1, tickCount(plotW, 90));
+  const fx = axisFormatter(tx.ticks, spec.xUnit);
+  const cap = axisCaption(spec.yLabel, spec.unit);
+  if (cap)
+    shapes.push({
+      k: "text",
+      x: PAD,
+      y: top + 11,
+      t: fitText(cap, TICK, width - 2 * PAD),
+      size: TICK,
+      fill: "muted",
+      anchor: "start",
+    });
+  const plotTop = top + (cap ? 22 : 8);
+  const plotBottom = plotTop + plotH;
+  const X = (v: number) => plotL + ((v - tx.lo) / (tx.hi - tx.lo)) * plotW;
+  const Y = (v: number) => plotBottom - ((v - ty.lo) / (ty.hi - ty.lo)) * plotH;
+  ty.ticks.forEach((t, k) => {
+    const y = n1(Y(t));
+    shapes.push({
+      k: "line",
+      x1: n1(plotL),
+      y1: y,
+      x2: n1(plotL + plotW),
+      y2: y,
+      stroke: k === 0 || t === 0 ? "axis" : "grid",
+      sw: 1,
+    });
+    shapes.push({
+      k: "text",
+      x: n1(plotL - 6),
+      y: n1(y + 4),
+      t: fy(t),
+      size: TICK,
+      fill: "muted",
+      anchor: "end",
+    });
+  });
+  tx.ticks.forEach((t, k) => {
+    const x = n1(X(t));
+    if (k > 0)
+      shapes.push({
+        k: "line",
+        x1: x,
+        y1: n1(plotTop),
+        x2: x,
+        y2: n1(plotBottom),
+        stroke: t === 0 ? "axis" : "grid",
+        sw: 1,
+      });
+    shapes.push({
+      k: "text",
+      x,
+      y: n1(plotBottom + 16),
+      t: fx(t),
+      size: TICK,
+      fill: "muted",
+      anchor: "middle",
+    });
+  });
+  let bottom = plotBottom + 22;
+  const xcap = axisCaption(spec.xLabel, spec.xUnit);
+  if (xcap) {
+    shapes.push({
+      k: "text",
+      x: n1(plotL + plotW / 2),
+      y: n1(bottom + 10),
+      t: fitText(xcap, TICK, plotW),
+      size: TICK,
+      fill: "muted",
+      anchor: "middle",
+    });
+    bottom += 16;
+  }
+  for (const p of pts)
+    shapes.push({ k: "circle", cx: n1(X(p.x)), cy: n1(Y(p.y)), r: 4.5, fill: `s${p.si}`, ring: 2 });
+  // Point labels: only for a handful, and never on top of each other.
+  const labelled = pts.filter((p) => p.label);
+  if (labelled.length && labelled.length <= 15) {
+    const boxes: { x: number; y: number; w: number }[] = [];
+    for (const p of labelled) {
+      const t = fitText(p.label!, TICK, 120);
+      const w = textWidth(t, TICK);
+      let x = X(p.x) + 8;
+      let anchor: "start" | "end" = "start";
+      if (x + w > width - PAD) {
+        x = X(p.x) - 8;
+        anchor = "end";
+      }
+      const y = Y(p.y) + 4;
+      const x0 = anchor === "start" ? x : x - w;
+      if (boxes.some((b) => Math.abs(b.y - y) < 13 && x0 < b.x + b.w && x0 + w > b.x)) continue;
+      boxes.push({ x: x0, y, w });
+      shapes.push({ k: "text", x: n1(x), y: n1(y), t, size: TICK, fill: "fg", anchor });
+    }
+  }
+  for (const p of pts) {
+    const s = spec.series[p.si]!;
+    hits.push({
+      area: { k: "circle", cx: n1(X(p.x)), cy: n1(Y(p.y)), r: 9 },
+      tip: {
+        title: p.label ?? s.name,
+        rows: [
+          ...(many || p.label ? [{ name: "계열", value: s.name, paint: `s${p.si}` as Paint }] : []),
+          { name: spec.xLabel ?? "x", value: withUnit(formatNumber(p.x), spec.xUnit) },
+          { name: spec.yLabel ?? "y", value: withUnit(formatNumber(p.y), spec.unit) },
+        ],
+      },
+      at: { x: n1(X(p.x)), y: n1(Y(p.y)) },
+    });
+  }
+  const height = footer(shapes, width, bottom, spec);
+  return { width, height: Math.ceil(height), shapes, hits, label: chartLabel(spec, `점 ${pts.length}개`) };
+}
+
+/** `42.1%` of a share. */
+export const percent = (v: number, total: number) =>
+  `${(Math.round((v / total) * 1000) / 10).toLocaleString("ko-KR")}%`;
+
+function arc(cx: number, cy: number, r: number, a: number): [number, number] {
+  return [n1(cx + r * Math.cos(a)), n1(cy + r * Math.sin(a))];
+}
+
+/** One slice from angle `a0` to `a1` (clockwise from the top), a ring when `inner` > 0. A whole circle is two halves. */
+function slice(cx: number, cy: number, r: number, inner: number, a0: number, a1: number): string {
+  if (a1 - a0 >= Math.PI * 2 - 1e-6) {
+    const outer = `M${n1(cx)} ${n1(cy - r)}A${n1(r)} ${n1(r)} 0 1 1 ${n1(cx)} ${n1(cy + r)}A${n1(r)} ${n1(r)} 0 1 1 ${n1(cx)} ${n1(cy - r)}Z`;
+    return inner > 0
+      ? `${outer}M${n1(cx)} ${n1(cy - inner)}A${n1(inner)} ${n1(inner)} 0 1 0 ${n1(cx)} ${n1(cy + inner)}A${n1(inner)} ${n1(inner)} 0 1 0 ${n1(cx)} ${n1(cy - inner)}Z`
+      : outer;
+  }
+  const large = a1 - a0 > Math.PI ? 1 : 0;
+  const [x0, y0] = arc(cx, cy, r, a0);
+  const [x1, y1] = arc(cx, cy, r, a1);
+  if (inner <= 0) return `M${n1(cx)} ${n1(cy)}L${x0} ${y0}A${n1(r)} ${n1(r)} 0 ${large} 1 ${x1} ${y1}Z`;
+  const [i1, j1] = arc(cx, cy, inner, a1);
+  const [i0, j0] = arc(cx, cy, inner, a0);
+  return `M${x0} ${y0}A${n1(r)} ${n1(r)} 0 ${large} 1 ${x1} ${y1}L${i1} ${j1}A${n1(inner)} ${n1(inner)} 0 ${large} 0 ${i0} ${j0}Z`;
+}
+
+function pie(spec: PieChart, width: number): ChartLayout {
+  const shapes: VzShape[] = [];
+  const hits: VzHit[] = [];
+  const top = header(shapes, width, spec.title, []);
+  const s = spec.series[0]!;
+  const vals = s.values.map((v) => v ?? 0);
+  const total = vals.reduce((a, v) => a + v, 0);
+  const wide = width >= 440;
+  const R = wide ? Math.min(110, (width - 2 * PAD) * 0.22) : Math.min(100, (width - 2 * PAD) / 2 - 12);
+  const inner = spec.type === "donut" ? R * 0.6 : 0;
+  const cx = wide ? PAD + R + 8 : width / 2;
+  const cy = top + R + 6;
+  let a = -Math.PI / 2;
+  vals.forEach((v, i) => {
+    if (v <= 0) return;
+    const a1 = a + (v / total) * Math.PI * 2;
+    const d = slice(cx, cy, R, inner, a, a1);
+    shapes.push({ k: "path", d, fill: `s${i}`, stroke: "panel", sw: 2 });
+    const mid = (a + a1) / 2;
+    const pct = percent(v, total);
+    const rl = inner ? (R + inner) / 2 : R * 0.64;
+    if (a1 - a >= 0.42 && textWidth(pct, TICK) < (inner ? R - inner : R * 0.7) + 8) {
+      const [lx, ly] = arc(cx, cy, rl, mid);
+      shapes.push({
+        k: "text",
+        x: lx,
+        y: n1(ly + 4),
+        t: pct,
+        size: TICK,
+        fill: `on${i}`,
+        anchor: "middle",
+        weight: 600,
+      });
+    }
+    const [ax, ay] = arc(cx, cy, R * 0.8, mid);
+    hits.push({
+      area: { k: "path", d },
+      tip: {
+        title: spec.labels[i]!,
+        rows: [{ name: s.name, value: `${formatValue(v, spec.unit)} · ${pct}`, paint: `s${i}` }],
+      },
+      at: { x: ax, y: ay },
+    });
+    a = a1;
+  });
+  if (inner) {
+    shapes.push({
+      k: "text",
+      x: n1(cx),
+      y: n1(cy - 6),
+      t: "합계",
+      size: TICK,
+      fill: "muted",
+      anchor: "middle",
+    });
+    shapes.push({
+      k: "text",
+      x: n1(cx),
+      y: n1(cy + 14),
+      t: fitText(withUnit(formatShort(total, spec.unit), spec.unit), 16, inner * 1.7),
+      size: 16,
+      fill: "fg",
+      anchor: "middle",
+      weight: 600,
+    });
+  }
+  // The legend lists every slice with its share: identity never rests on colour alone.
+  const items = spec.labels.map((l, i) => ({ l, i, v: vals[i]! }));
+  const lx = wide ? cx + R + 28 : PAD;
+  const maxW = (wide ? width - PAD - lx : width - 2 * PAD) - 20;
+  const rowH = 20;
+  let ly = wide ? Math.max(top, cy - (items.length * rowH) / 2) : cy + R + 18;
+  for (const it of items) {
+    const pct = it.v > 0 ? percent(it.v, total) : "0%";
+    shapes.push({ k: "path", d: `M${n1(lx)} ${n1(ly + 4)}h10v10h-10Z`, fill: `s${it.i}` });
+    const t = fitText(it.l, LEGEND, maxW - textWidth(pct, LEGEND) - 12);
+    shapes.push({ k: "text", x: n1(lx + 16), y: n1(ly + 13), t, size: LEGEND, fill: "fg", anchor: "start" });
+    shapes.push({
+      k: "text",
+      x: n1(lx + 16 + textWidth(t, LEGEND) + 8),
+      y: n1(ly + 13),
+      t: pct,
+      size: LEGEND,
+      fill: "muted",
+      anchor: "start",
+    });
+    ly += rowH;
+  }
+  const bottom = Math.max(cy + R + 10, ly + 4);
+  const height = footer(shapes, width, bottom, spec);
+  return {
+    width,
+    height: Math.ceil(height),
+    shapes,
+    hits,
+    label: chartLabel(spec, `조각 ${spec.labels.length}개`),
+  };
+}
+
+function chartLabel(spec: InlineChart, what: string): string {
+  return `${spec.title ? `${spec.title} — ` : ""}${CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
+}
+
+/** Narrowest and widest drawings. */
+export const CHART_WIDTH = { min: 280, max: 760 } as const;
+
+/** The drawing of a chart at `width` px (clamped to `CHART_WIDTH`). */
+export function chartLayout(spec: InlineChart, width: number): ChartLayout {
+  const w = Math.round(clamp(width, CHART_WIDTH.min, CHART_WIDTH.max));
+  switch (spec.type) {
+    case "pie":
+    case "donut":
+      return pie(spec, w);
+    case "scatter":
+      return scatter(spec, w);
+    case "hbar":
+      return horizontal(spec, w);
+    default:
+      return cartesian(spec, w);
+  }
+}

@@ -129,7 +129,7 @@ const FOUND = /(?:것을|걸|점을|사실을|내용을)\s/u;
  * last paragraph, or followed by more text before the call — is checked.
  */
 export function isProgressNote(text: string, u: CitationUnit, toolsAt: readonly number[]): boolean {
-  if (u.table) return false;
+  if (u.table || u.visual) return false;
   const t = text.slice(u.start, u.end).trim();
   // Any decimal digit (full-width `３０` too, review 6차) — and so any `[n]`.
   if (t.length > 160 || /\p{Nd}/u.test(t)) return false;
@@ -467,6 +467,7 @@ export function citationNote(
     missing,
     markers: markers.map(({ n, start, end }) => ({ n, start, end })),
     // The ranges are the screen's blocks: it marks them in the answer (review 4차; older notes are only counted).
-    units: 2,
+    // `3` (#265): drawn charts and cards are units of their own, a callout's marker line is not read.
+    units: 3,
   };
 }

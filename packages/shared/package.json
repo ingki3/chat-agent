@@ -8,6 +8,11 @@
       "types": "./src/index.ts",
       "development": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./visual-palette": {
+      "types": "./src/visual/palette.ts",
+      "development": "./src/visual/palette.ts",
+      "default": "./dist/visual/palette.js"
     }
   },
   "scripts": {
