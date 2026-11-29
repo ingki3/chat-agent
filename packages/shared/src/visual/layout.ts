@@ -135,16 +135,16 @@ const single = (spec: InlineChart): string | undefined =>
 const valueAxis = (spec: InlineChart) => ("yLabel" in spec ? spec.yLabel?.trim() : undefined);
 
 /**
- * What the drawing shows at its top (#265 reviews 8–11): its title, and for one series (no legend) the series' name —
- * as the title when there is none, else as a line under it — so a saved or printed chart still says what is measured
- * (`매출` on an axis is the measure, `강남점` what is measured). Only a name already shown is not repeated: in the title,
- * or exactly the value axis' name.
+ * What the drawing shows at its top (#265 reviews 8–12): its title, and for one series (no legend) the series' name —
+ * as the title when there is none, else always as a line under it — so a saved or printed chart still says what is
+ * measured (`매출` on an axis is the measure, `강남점` what is measured; a title naming two places does not say which
+ * one is drawn). Only a name shown exactly so already is not repeated: the title itself, or the value axis' name.
  */
 function heading(spec: InlineChart): { title?: string; subtitle?: string } {
   const name = single(spec);
-  const shown = !name || name === valueAxis(spec) || (!!spec.title && spec.title.includes(name));
-  if (spec.title) return shown ? { title: spec.title } : { title: spec.title, subtitle: name };
-  return shown ? {} : { title: name };
+  const title = spec.title?.trim();
+  if (title) return name && name !== title ? { title: spec.title!, subtitle: name } : { title: spec.title! };
+  return !name || name === valueAxis(spec) ? {} : { title: name };
 }
 
 /** Title (up to two lines), the one series' name under it, and legend rows at the top; returns where the plot may start. */
@@ -1160,12 +1160,13 @@ function pie(spec: PieChart, width: number): ChartLayout {
 
 /**
  * The drawing's accessible name: its title and, for one series, the series' name — even where the drawing leaves it
- * out as already shown on the value axis (review 11: the name, not the axis, is what is read) — and its kind.
+ * out as already shown on the value axis (review 11: the name, not the axis, is what is read), unless it is the title
+ * exactly (review 12: a title naming it among others does not say it is the one drawn) — and its kind.
  */
 function chartLabel(spec: InlineChart, what: string): string {
   const name = single(spec);
   const title = spec.title?.trim();
-  const called = title && name && !title.includes(name) ? `${title}, ${name}` : (title ?? name);
+  const called = title && name && name !== title ? `${title}, ${name}` : (title ?? name);
   return `${called ? `${called} — ` : ""}${CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
 }
 

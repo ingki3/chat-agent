@@ -1168,3 +1168,179 @@ describe("review 11: one per-part parse for markers, chips, sentences and the li
     }
   });
 });
+
+describe("review 12: block boundaries, per-part carry-over, a single series always named, shown footnotes", () => {
+  const card = fence("stats", STAT);
+  const tool = (name = "web_fetch") =>
+    ({ type: "tool_call", id: name, name, input: {} }) as unknown as MessagePart;
+  const tx = (text: string) => ({ type: "text", text }) as MessagePart;
+  const observed = (parts: MessagePart[]) => {
+    const note = citationNote("r", parts, {
+      forRun: () => [
+        {
+          id: "r1",
+          n: 1,
+          status: "verified",
+          sourceId: "s1",
+          snippet: "통계 보고서 수치",
+          source: {
+            id: "s1",
+            title: "분기 통계",
+            site: "통계",
+            url: "https://example.org/report",
+            publishedAt: null,
+          },
+        },
+      ],
+    } as never)!;
+    const cite = {
+      numbers: new Set(note.markers.map((x) => x.n)),
+      markers: note.markers,
+      missing: note.missing,
+      markId: "r",
+      render: () => createElement("sup", { "data-chip": "yes" }),
+    };
+    let offset = 0;
+    const html = parts
+      .flatMap((p) => {
+        if (p.type !== "text") return [];
+        const x = renderToStaticMarkup(createElement(Markdown, { text: p.text, visual: true, offset, cite }));
+        offset += p.text.length;
+        return [x];
+      })
+      .join("");
+    return {
+      note,
+      chips: (html.match(/data-chip/g) ?? []).length,
+      warning: /vz vz-stats cite-missing-block/.test(html),
+      drawn: html.includes('data-visual-state="drawn"'),
+    };
+  };
+  const see = (text: string) => observed([tool(), tx(text)]);
+
+  it("the `출처:` line under a card cites it with or without a blank line before the fence, with definitions, CRLF", () => {
+    const cases = [
+      `분기별 실적입니다.\n\n${card}\n출처: 분기 보고서 [1]`,
+      `분기별 실적입니다.\n${card}\n출처: 분기 보고서 [1]`,
+      `[분기 보고서][r]입니다.\n\n${card}\n출처: 분기 보고서 [1]\n\n[r]: https://example.org/`,
+      `[분기 보고서][r]입니다.\n${card}\n출처: 분기 보고서 [1]\n\n[r]: https://example.org/`,
+      `분기별 실적입니다.\r\n${fence("stats", STAT, "\r\n")}\r\n출처: 분기 보고서 [1]`,
+      `분기별 실적입니다.\r\n\r\n${fence("stats", STAT, "\r\n")}\r\n**출처**: 분기 보고서 [1]`,
+    ];
+    for (const t of cases) {
+      const z = see(t);
+      expect(z.drawn, JSON.stringify(t)).toBe(true);
+      expect(z.chips, JSON.stringify(t)).toBe(1);
+      expect(z.warning, JSON.stringify(t)).toBe(false);
+    }
+    // Still the paragraph's own first line: a second line `출처:` does not cite it.
+    expect(see(`분기별 실적입니다.\n${card}\n참고 자료입니다.\n출처: 분기 보고서 [1]`).warning).toBe(true);
+  });
+
+  it("a carried-over file citation under a card survives a tool call and a next part", () => {
+    const previous = {
+      n: 1,
+      status: "verified",
+      fileId: "f",
+      citationId: "c1",
+      sourceId: null,
+      title: "분기 보고서.pdf",
+      site: "12쪽",
+      quote: "이전 분기 매출은 3억 원",
+      url: null,
+      publishedAt: null,
+    };
+    const row = {
+      id: "c1",
+      fileId: "f",
+      status: "verified",
+      sourceId: null,
+      snippet: previous.quote,
+      locator: null,
+      unitHash: null,
+    };
+    const store = { forRun: () => [], rowFor: () => row };
+    const carry = {
+      conversationId: "c",
+      userId: "u",
+      previous: () => [previous],
+      recheckFile: () => ({
+        status: "verified",
+        file: { name: previous.title },
+        quote: row.snippet,
+        locator: null,
+      }),
+    };
+    for (const next of ["", "(잠정 집계입니다.)", "잠정 집계입니다."]) {
+      const parts = [tx(`${card}\n출처: 분기 보고서 [1]`), tool("mcp__agentlee__artifact_create"), tx(next)];
+      const note = citationNote("next", parts, store as never, carry as never);
+      expect(note?.citations[0]?.fileId, next).toBe("f");
+      expect(note?.citations[0]?.status, next).toBe("verified");
+    }
+  });
+
+  it("one series is named under any title (a title naming both places too), and in its accessible name", () => {
+    const draw = (name: string, title: string) => {
+      const s = {
+        type: "scatter",
+        title,
+        xLabel: "방문자 수",
+        yLabel: "매출",
+        series: [
+          {
+            name,
+            points: [
+              { x: 10, y: 1 },
+              { x: 20, y: 2 },
+            ],
+          },
+        ],
+      } as unknown as InlineChart;
+      const l = chartLayout(s, 360);
+      return {
+        label: l.label,
+        texts: l.shapes.flatMap((x) => (x.k === "text" ? [x.t] : [])),
+        svg: svgMarkup(l, () => "#222"),
+      };
+    };
+    const a = draw("강남점", "강남점·성수점 방문자 수와 매출");
+    const b = draw("성수점", "강남점·성수점 방문자 수와 매출");
+    expect(a.svg).not.toBe(b.svg);
+    expect(a.texts).toContain("강남점");
+    expect(a.label).toContain("방문자 수와 매출, 강남점");
+    // The title exactly the series' name: shown once, named once.
+    const same = draw("강남점", "강남점");
+    expect(same.texts.filter((t) => t === "강남점")).toHaveLength(1);
+    expect(same.label.startsWith("강남점 — ")).toBe(true);
+  });
+
+  it("an unreferenced or second footnote definition is no marker: no chip, no number in the note", () => {
+    for (const t of [
+      "분기별 실적입니다.\n\n[^미사용]: 통계 [1].",
+      "분기별 실적입니다[^m].\n\n[^m]: 첫 설명.\n\n[^m]: 둘째 설명 [1].",
+    ]) {
+      const z = see(t);
+      expect(z.chips, t).toBe(0);
+      expect(z.note.markers, t).toEqual([]);
+      expect(z.note.citations, t).toEqual([]);
+    }
+    // A shown footnote's `[1]` is a chip and a marker.
+    const shown = see("분기별 실적입니다[^m].\n\n[^m]: 통계 [1].");
+    expect(shown.chips).toBe(1);
+    expect(shown.note.markers.map((m) => m.n)).toEqual([1]);
+  });
+
+  it("ordinary chips still map: a task item, inline math, a quote, a table cell, plain prose", () => {
+    for (const t of [
+      "- [x] 매출은 3억입니다 [1].",
+      "**매출**은 $a+b$입니다 [1].",
+      "> 실적입니다.\n> 영업이익은 2억입니다 [1].",
+      "| 항목 | 결과 |\n|---|---|\n| 액수 | 근거 [1] |",
+      "매출은 3억입니다 [1].",
+    ]) {
+      const z = see(t);
+      expect(z.chips, t).toBe(1);
+      expect(z.note.missing, t).toHaveLength(0);
+    }
+  });
+});

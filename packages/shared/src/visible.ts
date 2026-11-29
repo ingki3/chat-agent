@@ -25,17 +25,68 @@ export type Piece = {
   raw?: true;
   /** Not the source's own characters (a line between blocks, an image's `🖼`): all of it stands at `start`. */
   synthetic?: true;
+  /**
+   * The line (or cell) break between blocks, at the start of the block it comes before: what is shown of a range
+   * never begins with one (#265 review 12 — a paragraph's own first line is its first text).
+   */
+  boundary?: true;
 };
 
 const LINKISH = new Set(["link", "linkReference", "image", "imageReference"]);
 /** What begins a new line on screen. */
 const LINE = new Set(["paragraph", "heading", "listItem", "tableRow", "blockquote", "thematicBreak"]);
 
+type FootnoteDef = Nodes & { type: "footnoteDefinition" };
+
+/**
+ * The footnote definitions the screen shows (#202 reviews 4–5, as mdast-util-to-hast does), each with its id, in the
+ * order they are reached: the first definition of each id (nested ones too, in document order), and only those
+ * reached from the body — directly, or from a footnote that is itself shown. One set for the units and the markers
+ * (#265 review 12: an unreferenced or second definition's `[1]` is no chip, so no marker).
+ */
+export function shownFootnotes(tree: Nodes): Map<FootnoteDef, string> {
+  const defs = new Map<string, FootnoteDef>();
+  const index = (n: Nodes) => {
+    if (n.type === "footnoteDefinition") {
+      const id = n.identifier.toUpperCase();
+      if (!defs.has(id)) defs.set(id, n);
+    }
+    if ("children" in n) for (const c of n.children) index(c as Nodes);
+  };
+  index(tree);
+  // References of a node's own text (a definition inside it is its own: only its references when it is shown).
+  const refsOf = (n: Nodes, into: string[]) => {
+    if (n.type === "footnoteReference") into.push(n.identifier.toUpperCase());
+    if ("children" in n)
+      for (const c of n.children) if ((c as Nodes).type !== "footnoteDefinition") refsOf(c as Nodes, into);
+  };
+  const reached: string[] = [];
+  refsOf(tree, reached);
+  const shown = new Map<FootnoteDef, string>();
+  for (let k = 0; k < reached.length; k++) {
+    const id = reached[k]!;
+    const def = defs.get(id);
+    if (!def || shown.has(def)) continue;
+    shown.set(def, id);
+    for (const c of def.children) if (c.type !== "footnoteDefinition") refsOf(c as Nodes, reached);
+  }
+  return shown;
+}
+
 /** The pieces of one parsed block whose source starts at `base` in the answer text. */
 export function blockPieces(tree: Nodes, base: number): Piece[] {
   const out: Piece[] = [];
-  const mark = (at: number, value: string) =>
-    out.push({ start: at, end: at, value, link: true, code: true, synthetic: true });
+  const footnotes = shownFootnotes(tree);
+  const mark = (at: number, value: string, boundary = false) =>
+    out.push({
+      start: at,
+      end: at,
+      value,
+      link: true,
+      code: true,
+      synthetic: true,
+      ...(boundary ? { boundary: true as const } : {}),
+    });
   const walk = (n: Nodes, link: boolean, url: string | undefined) => {
     const s = n.position?.start.offset;
     const e = n.position?.end.offset;
@@ -46,12 +97,14 @@ export function blockPieces(tree: Nodes, base: number): Piece[] {
       n.type === "math"
     ) {
       // Not shown in place (a definition), or a block of its own (code, math — and drawn charts).
-      if (n.type === "footnoteDefinition") for (const c of n.children) walk(c as Nodes, link, url);
+      // A footnote the screen shows (not one never referenced, nor an id's second definition).
+      if (n.type === "footnoteDefinition" && footnotes.has(n))
+        for (const c of n.children) walk(c as Nodes, link, url);
       return;
     }
     if (s === undefined || e === undefined) return;
-    if (out.length && LINE.has(n.type)) mark(base + s, "\n");
-    if (n.type === "tableCell" && out.length && out.at(-1)!.value !== "\n") mark(base + s, " ");
+    if (out.length && LINE.has(n.type)) mark(base + s, "\n", true);
+    if (n.type === "tableCell" && out.length && out.at(-1)!.value !== "\n") mark(base + s, " ", true);
     if (n.type === "break") {
       // A hard line break shows a new line.
       out.push({ start: base + s, end: base + e, value: "\n", link, code: true });
@@ -245,6 +298,8 @@ export function visibleIn(
         : p.end <= range.start || p.start >= range.end
     )
       continue;
+    // A break before the range's first block is the boundary with what comes before it.
+    if (p.boundary && !shown) continue;
     const map = p.synthetic ? null : alignSource(text.slice(p.start, p.end), p.value, p.raw);
     const keep = p.url || (p.code && !p.synthetic);
     for (let k = 0; k < p.value.length; k++) {

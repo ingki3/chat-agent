@@ -8,7 +8,14 @@ import { z } from "zod";
 import { splitBlocks } from "./blocks.js";
 import { FINANCE_DISCLAIMER } from "./finance.js";
 import { FileLocator } from "./locators.js";
-import { blockPieces, piecesMarkers, visibleIn, type Piece, type ShownMarker } from "./visible.js";
+import {
+  blockPieces,
+  piecesMarkers,
+  shownFootnotes,
+  visibleIn,
+  type Piece,
+  type ShownMarker,
+} from "./visible.js";
 import { calloutMarkerLength, calloutType } from "./visual/callout.js";
 import {
   fenceClosed,
@@ -283,35 +290,8 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
   const tree = parseBlock(block);
   // What the block shows (#265 replan 2): a drawn chart or card is judged on it.
   if (pieces) pieces.push(...blockPieces(tree, base));
-  // Footnotes the screen shows (review 4차, as mdast-util-to-hast does): the first definition of each id, and only
-  // those reached from the body — directly, or from a footnote that is itself shown.
-  // Every definition first, nested ones too, the first of each id in document order (review 5차).
-  const defs = new Map<string, Nodes & { type: "footnoteDefinition" }>();
-  const index = (n: Nodes) => {
-    if (n.type === "footnoteDefinition") {
-      const id = n.identifier.toUpperCase();
-      if (!defs.has(id)) defs.set(id, n);
-    }
-    if ("children" in n) for (const c of n.children) index(c as Nodes);
-  };
-  index(tree);
-  // References of a node's own text (a definition inside it is its own: only its references when it is shown).
-  const refsOf = (n: Nodes, into: string[]) => {
-    if (n.type === "footnoteReference") into.push(n.identifier.toUpperCase());
-    if ("children" in n)
-      for (const c of n.children) if ((c as Nodes).type !== "footnoteDefinition") refsOf(c as Nodes, into);
-  };
-  const reached: string[] = [];
-  refsOf(tree, reached);
-  // Each definition reached from the body (directly or from a shown footnote) is checked once.
-  const shown: { id: string; def: Nodes & { type: "footnoteDefinition" } }[] = [];
-  for (let k = 0; k < reached.length; k++) {
-    const id = reached[k]!;
-    const def = defs.get(id);
-    if (!def || shown.some((x) => x.def === def)) continue;
-    shown.push({ id, def });
-    for (const c of def.children) if (c.type !== "footnoteDefinition") refsOf(c as Nodes, reached);
-  }
+  // Footnotes the screen shows (review 4차·5차, `shownFootnotes` — the markers' pieces read the same set).
+  const shown = [...shownFootnotes(tree)].map(([def, id]) => ({ id, def }));
   // Inline code and math (`a[1]`, `$a[1]$`): never markers (review 4차).
   const inline = (n: Nodes) => {
     if (
@@ -736,19 +716,31 @@ export function sentenceEndMarkers(
   partStarts: readonly number[] = [0],
 ): CitationMarker[] {
   const all = citationMarkers(text, units, partStarts);
+  // Each text part is its own text (#265 review 12): its end is a line end, and the next part's first characters are
+  // not what follows a marker (nor the part before what precedes one).
+  const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
+    (a, b) => a - b,
+  );
+  const partOf = (at: number) => {
+    let k = 0;
+    while (k + 1 < starts.length && starts[k + 1]! <= at) k++;
+    return { start: starts[k]!, end: starts[k + 1] ?? text.length };
+  };
   const out: CitationMarker[] = [];
   for (let i = 0; i < all.length;) {
     let j = i;
     while (j + 1 < all.length && all[j + 1]!.start === all[j]!.end) j++;
-    const before = text[all[i]!.start - 1] ?? "";
-    const after = text[all[j]!.end] ?? "";
-    const afterNext = text[all[j]!.end + 1] ?? "";
+    const part = partOf(all[i]!.start);
+    const own = text.slice(0, part.end);
+    const before = all[i]!.start > part.start ? (text[all[i]!.start - 1] ?? "") : "";
+    const after = own[all[j]!.end] ?? "";
+    const afterNext = own[all[j]!.end + 1] ?? "";
     // The line end may come after trailing spaces.
-    const lineRest = /^[ \t]*(\r?\n|$)/.exec(text.slice(all[j]!.end, all[j]!.end + 200));
+    const lineRest = /^[ \t]*(\r?\n|$)/.exec(own.slice(all[j]!.end, all[j]!.end + 200));
     const atEnd =
       (END.test(after) && !/[A-Za-z0-9_(]/.test(afterNext)) ||
       /[.!?。！？"”)]/u.test(before) ||
-      (lineRest !== null && before !== "" && !inExpression(text, all[i]!.start));
+      (lineRest !== null && before !== "" && !inExpression(own, all[i]!.start));
     if (atEnd) out.push(...all.slice(i, j + 1));
     i = j + 1;
   }

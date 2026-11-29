@@ -28,7 +28,8 @@ describe("visual blocks in the chat view (#265)", () => {
     expect(html).toContain('data-visual-state="drawn"');
     expect(html).toContain('data-chart="bar"');
     expect(html).toContain('data-testid="chart-svg"');
-    expect(html).toContain("월별 매출 — 세로 막대 차트");
+    // One series: its name too, even where the title says it among other words (#265 review 12).
+    expect(html).toContain("월별 매출, 매출 — 세로 막대 차트");
     for (const t of ["표로 보기", "SVG 저장", "PNG 저장", "CSV 저장"]) expect(html).toContain(t);
     expect(html).not.toContain("<pre>");
     expect(

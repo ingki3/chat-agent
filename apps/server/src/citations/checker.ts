@@ -336,7 +336,8 @@ export function citationNote(
   // No source tool and no citation: only sentence-end `[n]` can be numbers carried over (a[1], code and links are
   // text). Whether there is a note at all is decided below — by the carry-over, not by the markers.
   // No source and nothing that looks like a marker: nothing to parse (review 3차 — the common no-tool answer).
-  if (!used && !/\[\d{1,3}\](?!\()/.test(text)) return undefined;
+  // Part by part (#265 review 12: a part's last `[1]` before the next part's `(` is still a marker).
+  if (!used && !parts.some((p) => p.type === "text" && /\[\d{1,3}\](?!\()/.test(p.text))) return undefined;
   // One parse of the answer, as the screen renders it part by part, for the markers and the missing paragraphs.
   const units = citationUnits(text, textPartStarts(parts), shownBetweenParts(parts));
   // Part by part, as the screen draws its chips (#265 review 11: a part's last `[1]` before the next part's `(` is a

@@ -33,7 +33,69 @@ const plain = (md: string) =>
     ],
   });
 
+/**
+ * A strict tokenizer of the server's HTML: each start tag's name and attributes (name and decoded value — double- or
+ * single-quoted, unquoted, or none), comments skipped. Text between tags is never read as a tag.
+ */
+function htmlTags(html: string): { name: string; attrs: { name: string; value: string }[] }[] {
+  const decode = (v: string) =>
+    v.replace(/&(#\d+|#x[0-9a-f]+|lt|gt|quot|amp|#39);/gi, (_, e: string) =>
+      e[0] === "#"
+        ? String.fromCodePoint(e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1)))
+        : ({ lt: "<", gt: ">", quot: '"', amp: "&" } as Record<string, string>)[e.toLowerCase()]!,
+    );
+  const out: { name: string; attrs: { name: string; value: string }[] }[] = [];
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) break;
+    if (html.startsWith("<!--", lt)) {
+      i = html.indexOf("-->", lt) + 3;
+      continue;
+    }
+    const tag = /^<([A-Za-z][\w:-]*)/.exec(html.slice(lt));
+    if (!tag) {
+      i = lt + 1;
+      continue;
+    }
+    i = lt + tag[0].length;
+    const attrs: { name: string; value: string }[] = [];
+    for (;;) {
+      while (/\s/.test(html[i] ?? "")) i++;
+      if (html[i] === ">" || html.startsWith("/>", i) || i >= html.length) break;
+      const name = /^[^\s"'>/=]+/.exec(html.slice(i))?.[0];
+      if (!name) throw new Error(`bad attribute at ${i}`);
+      i += name.length;
+      let value = "";
+      while (/\s/.test(html[i] ?? "")) i++;
+      if (html[i] === "=") {
+        i++;
+        while (/\s/.test(html[i] ?? "")) i++;
+        const q = html[i];
+        if (q === '"' || q === "'") {
+          const end = html.indexOf(q, i + 1);
+          value = html.slice(i + 1, end);
+          i = end + 1;
+        } else {
+          const m = /^[^\s>]*/.exec(html.slice(i))![0];
+          value = m;
+          i += m.length;
+        }
+      }
+      attrs.push({ name: name.toLowerCase(), value: decode(value) });
+    }
+    out.push({ name: tag[1]!.toLowerCase(), attrs });
+  }
+  return out;
+}
+
 describe("visual blocks in the server's markdown pages (#265)", () => {
+  it("the attribute tokenizer finds an event attribute, even an empty one beside quotes in text", () => {
+    const names = (h: string) => htmlTags(h).flatMap((t) => t.attrs.map((a) => a.name));
+    expect(names('<p title="a onload=x">"x"</p><b onfocus="">"y"</b>')).toEqual(["title", "onfocus"]);
+    expect(names("<i onclick=go data-x='1'>")).toEqual(["onclick", "data-x"]);
+  });
+
   it("draws every kind: a chart as two SVGs (wide, narrow) with its values table, the four cards", () => {
     const html = markdownHtml(
       [
@@ -87,8 +149,13 @@ describe("visual blocks in the server's markdown pages (#265)", () => {
       ].join("\n\n"),
     );
     expect(html).not.toMatch(/<script|<img|<b>|<i>|<svg onload/i);
-    // No event attribute (an attribute's own escaped value may say `onload=` — the series' name in the label).
-    expect(html.replace(/"[^"]*"/g, '""')).not.toMatch(/<[^>]*\son\w+\s*=/i);
+    // No event attribute, by the tags' own attributes (#265 review 12) — an attribute's escaped value may say
+    // `onload=` (the series' name in the accessible name), and that value keeps the name as written.
+    const tags = htmlTags(html);
+    expect(tags.flatMap((t) => t.attrs.map((a) => a.name)).filter((n) => /^on/i.test(n))).toEqual([]);
+    const labels = tags.flatMap((t) => t.attrs.filter((a) => a.name === "aria-label").map((a) => a.value));
+    expect(labels.length).toBeGreaterThan(0);
+    for (const l of labels) expect(l).toContain("<svg onload=alert(1)>");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &#39;a&#39;");
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
     // `&amp;` written in the JSON is shown as the five characters "&amp;", never decoded into "&".
