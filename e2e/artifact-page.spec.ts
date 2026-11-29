@@ -233,6 +233,10 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   await page.goto("/artifacts");
   const items = page.getByTestId("artifact-item").filter({ hasText: tag });
   await expect(items).toHaveCount(2);
+  /** Each artifact's own link in the open tab of the list, by its exact title. */
+  const titleLinks = (p: Page) =>
+    made.map((m) => p.getByRole("tabpanel").getByRole("link", { name: m.title, exact: true }));
+  for (const link of titleLinks(page)) await expect(link).toHaveCount(1);
   // Newest change first, each with its conversation.
   await expect(items.nth(0)).toContainText(made[1]!.title);
   await expect(items.nth(0)).toContainText(`목록 대화 2 ${tag}`);
@@ -273,7 +277,10 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   await useAccount(son, SON);
   await son.goto("/artifacts");
   await expect(son.getByRole("tab", { name: "내가 만든 것" })).toHaveAttribute("aria-selected", "true");
-  await expect(son.getByText(tag)).toHaveCount(0);
+  // The list has loaded (SON's own artifacts, or none) before anything is said to be missing from it.
+  const panel = son.getByRole("tabpanel");
+  await expect(panel.getByTestId("artifact-list").or(panel.getByTestId("artifacts-empty"))).toBeVisible();
+  for (const link of titleLinks(son)) await expect(link).toHaveCount(0);
   const mine = await newConversation(son.request, baseURL!, `아들 ${tag}`);
   const list = (await (await page.request.get("/api/artifacts")).json()) as {
     items: { id: string; title: string }[];
