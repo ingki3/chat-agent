@@ -297,11 +297,6 @@ exports[`chat citation check is unchanged by the report's Markdown (#233) > give
     ],
     "markers": [
       {
-        "end": 57,
-        "n": 2,
-        "start": 54,
-      },
-      {
         "end": 65,
         "n": 3,
         "start": 62,

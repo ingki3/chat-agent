@@ -687,23 +687,22 @@ export function plainTextRanges(text: string, partStarts: readonly number[] = [0
   return out;
 }
 
-/** `[n]` markers of the answer, outside fenced code. Not `[n](link)` (a markdown link) and not `[^n]`. */
+/**
+ * `[n]` markers of the answer (#265 review 11 — one set everywhere): the markers a reader sees as citations, the
+ * chips (`shownMarkers`) — each text part parsed on its own as the screen renders it, in its visible text, outside
+ * links (a link's words, an autolink's address), images, references and code; an escaped `\[1]` or `&#91;1&#93;` is
+ * none. Not `[n](link)` and not `[^n]`. Every unit — a paragraph, a table, a drawn chart or card — is cited only by
+ * these. `units`' code blocks (fenced code, drawn charts) are never markers either.
+ */
 export function citationMarkers(
   text: string,
-  units: readonly CitationUnit[] = citationUnits(text),
+  units: readonly CitationUnit[] = [],
+  partStarts: readonly number[] = [0],
 ): CitationMarker[] {
   const code = units.filter((u) => u.kind === "code");
-  // Inline code spans (`a[1]`) on one line.
-  for (const m of text.matchAll(/`[^`\n]+`/g))
-    code.push({ start: m.index, end: m.index + m[0].length, kind: "code" });
-  const out: CitationMarker[] = [];
-  for (const m of text.matchAll(/\[(\d{1,3})\](?!\()/g)) {
-    const start = m.index;
-    if (code.some((c) => start >= c.start && start < c.end)) continue;
-    const n = Number(m[1]);
-    if (n >= 1) out.push({ n, start, end: start + m[0].length });
-  }
-  return out;
+  return shownMarkers(text, partStarts).filter(
+    (m) => m.n >= 1 && !code.some((c) => m.start >= c.start && m.start < c.end),
+  );
 }
 
 const END = /[.!?。！？]/u;
@@ -734,8 +733,9 @@ function inExpression(text: string, start: number): boolean {
 export function sentenceEndMarkers(
   text: string,
   units: readonly CitationUnit[] = citationUnits(text),
+  partStarts: readonly number[] = [0],
 ): CitationMarker[] {
-  const all = citationMarkers(text, units);
+  const all = citationMarkers(text, units, partStarts);
   const out: CitationMarker[] = [];
   for (let i = 0; i < all.length;) {
     let j = i;
@@ -918,29 +918,15 @@ function lastSentence(text: string, u: TextRange): TextRange {
 export function uncitedUnits(
   text: string,
   units: readonly CitationUnit[] = citationUnits(text),
+  /** The answer's markers (`citationMarkers(text, units, partStarts)` — the chips, part by part). */
   markers: readonly CitationMarker[] = citationMarkers(text, units),
-  /**
-   * The markers a reader sees as citations (`shownMarkers(text, partStarts)` — the chips); computed from the whole
-   * text when not given. A drawn chart or card is cited only by these.
-   */
-  shown?: readonly ShownMarker[],
 ): TextRange[] {
   const cited = (r: TextRange) => markers.some((m) => m.start >= r.start && m.end <= r.end);
   const blocks = units.filter((u) => !u.inline);
-  let chips: readonly ShownMarker[] | undefined = shown;
-  /**
-   * The one rule for a drawn chart or card (#265 replan 2): a chip in the sentence right before it or in the `출처:`
-   * line right under it — both found on the visible text (`shownNeighbours`).
-   */
-  const visiblyCited = (r: TextRange) => {
-    chips ??= shownMarkers(text);
-    // The chips: a marker of the answer (`markers` — the numbers the screen draws) where the reader sees one.
-    return chips.some(
-      (m) => m.start >= r.start && m.end <= r.end && markers.some((x) => x.start === m.start && x.n === m.n),
-    );
-  };
   const tableCited = (u: CitationUnit) => {
-    if (u.visual) return (!!u.before && visiblyCited(u.before)) || (!!u.after && visiblyCited(u.after));
+    // A drawn chart or card (#265 replan 2): its sentence before and its `출처:` line after, both found on the
+    // visible text (`shownNeighbours`).
+    if (u.visual) return (!!u.before && cited(u.before)) || (!!u.after && cited(u.after));
     if (u.before && cited(u.before)) return true;
     if (!u.after) return false;
     // Only the first line right under it (#265 review: a sentence that follows without a blank line is the same

@@ -87,7 +87,8 @@ describe("visual blocks in the server's markdown pages (#265)", () => {
       ].join("\n\n"),
     );
     expect(html).not.toMatch(/<script|<img|<b>|<i>|<svg onload/i);
-    expect(html).not.toMatch(/<[^>]*\son\w+\s*=/i);
+    // No event attribute (an attribute's own escaped value may say `onload=` — the series' name in the label).
+    expect(html.replace(/"[^"]*"/g, '""')).not.toMatch(/<[^>]*\son\w+\s*=/i);
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &#39;a&#39;");
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
     // `&amp;` written in the JSON is shown as the five characters "&amp;", never decoded into "&".

@@ -16,7 +16,6 @@ import {
   citationMarkers,
   sentenceEndMarkers,
   citationUnits,
-  shownMarkers,
   uncitedUnits,
   unitSentences,
   type CitationUnit,
@@ -202,13 +201,12 @@ export function missingUnits(
   text: string,
   parts: readonly MessagePart[],
   units: readonly CitationUnit[] = citationUnits(text, textPartStarts(parts), shownBetweenParts(parts)),
-  markers: readonly CitationMarker[] = citationMarkers(text, units),
+  // The markers part by part, as the screen draws its chips (#265 review 11).
+  markers: readonly CitationMarker[] = citationMarkers(text, units, textPartStarts(parts)),
 ): TextRange[] {
   const last = toolCallsAt(parts).at(-1) ?? Number.NEGATIVE_INFINITY;
   const ends = progressNoteEnds(parts);
-  // Shown markers part by part, as the screen draws them (a drawn chart or card is cited only by those, #265).
-  const shown = shownMarkers(text, textPartStarts(parts));
-  const flagged = new Set(uncitedUnits(text, units, markers, shown).map((r) => `${r.start}:${r.end}`));
+  const flagged = new Set(uncitedUnits(text, units, markers).map((r) => `${r.start}:${r.end}`));
   const uncited = units.filter(
     (u) => !u.inline && flagged.has(`${u.start}:${u.end}`) && !isProgressNote(text, u, ends),
   );
@@ -341,7 +339,10 @@ export function citationNote(
   if (!used && !/\[\d{1,3}\](?!\()/.test(text)) return undefined;
   // One parse of the answer, as the screen renders it part by part, for the markers and the missing paragraphs.
   const units = citationUnits(text, textPartStarts(parts), shownBetweenParts(parts));
-  const allMarkers = used ? citationMarkers(text, units) : sentenceEndMarkers(text, units);
+  // Part by part, as the screen draws its chips (#265 review 11: a part's last `[1]` before the next part's `(` is a
+  // marker, not a link).
+  const starts = textPartStarts(parts);
+  const allMarkers = used ? citationMarkers(text, units, starts) : sentenceEndMarkers(text, units, starts);
   const markers = allMarkers.slice(0, CITATION_LIMITS.markers);
   if (!used && !markers.length) return undefined;
   const byN = new Map(rows.map((r) => [r.n, r]));

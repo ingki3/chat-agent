@@ -16,8 +16,12 @@ type Node = {
   data?: { hName?: string; hProperties?: Record<string, unknown> };
 };
 
-/** Takes the marker line out of the first paragraph's leading text. False when it is not where it should be. */
-function dropMarker(p: Node): boolean {
+/**
+ * Takes the marker line out of the first paragraph's leading text. False when it is not where it should be. The text
+ * that goes on keeps its place: its source position moves past the marker line too (#265 review 11 — a chip is
+ * mapped through it, `&#91;2&#93;` beside a real `[1]` included).
+ */
+function dropMarker(p: Node, source: string): boolean {
   const kids = p.children ?? [];
   let k = 0;
   // The marker is plain text (`[!NOTE]`); its line ends at the first line break of a text node, or a hard break.
@@ -31,6 +35,12 @@ function dropMarker(p: Node): boolean {
     const nl = /\r\n?|\n/.exec(c.value ?? "");
     if (nl) {
       c.value = c.value!.slice(nl.index + nl[0].length);
+      const at = c.position?.start.offset;
+      if (at !== undefined) {
+        // The source line break the value's own stands for: the first one from the node's start.
+        const br = /\r\n?|\n/.exec(source.slice(at));
+        if (br) c.position!.start = { ...c.position!.start, offset: at + br.index + br[0].length };
+      }
       kids.splice(0, k);
       if (!c.value) kids.shift();
       return true;
@@ -67,7 +77,7 @@ export function remarkCallouts() {
             const end = first.position?.end.offset;
             const markEnd = at + calloutMarkerLength(source.slice(at));
             const markerOnly = end !== undefined && (end <= markEnd || !source.slice(markEnd, end).trim());
-            if (markerOnly || dropMarker(first)) {
+            if (markerOnly || dropMarker(first, source)) {
               // The title: the marker paragraph itself when it is only the marker — so a range an older note
               // (`units: 2`) stored for that paragraph still has its place to mark and move to (#265 review) — or a
               // node of its own before the paragraph that goes on.

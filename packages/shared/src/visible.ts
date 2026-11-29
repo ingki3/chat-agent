@@ -1,11 +1,12 @@
 import type { Nodes } from "mdast";
 
 /**
- * The text a reader sees, as the markdown parser makes it (#265 replan 2): what the citation check of a drawn chart or
- * card reads, and what the screen turns into citation chips — one rule for both. A *piece* is one text node of the
- * parse (an inline code or math span, a raw HTML run shown as text too) with its source span: no emphasis markers, no
- * link address or reference identifier, entities decoded. A citation marker is a `[n]` written in a piece outside any
- * link, image or definition — never in code.
+ * The text a reader sees, as the markdown parser makes it (#265 replan 2, review 11): what the citation check reads —
+ * every unit's markers, a drawn chart or card's sentence before and line after — and what the screen turns into
+ * citation chips: one rule for both. A *piece* is one text node of the parse (an inline code or math span, a raw HTML
+ * run shown as text, an image's `🖼 alt` too) with its source span: no emphasis markers, no link address or reference
+ * identifier, entities decoded. Blocks, list items and table rows begin a new line; table cells are apart. A citation
+ * marker is a `[n]` written in a piece outside any link, image or definition — never in code.
  */
 
 export type Piece = {
@@ -18,14 +19,24 @@ export type Piece = {
   link: boolean;
   /** Code or math: shown as written, never a citation. */
   code: boolean;
+  /** An address shown as the link's text (an autolink, `https://…`): its `.`, `?` end no sentence. */
+  url?: true;
+  /** Raw HTML shown as text: its entities are not decoded. */
+  raw?: true;
+  /** Not the source's own characters (a line between blocks, an image's `🖼`): all of it stands at `start`. */
+  synthetic?: true;
 };
 
 const LINKISH = new Set(["link", "linkReference", "image", "imageReference"]);
+/** What begins a new line on screen. */
+const LINE = new Set(["paragraph", "heading", "listItem", "tableRow", "blockquote", "thematicBreak"]);
 
 /** The pieces of one parsed block whose source starts at `base` in the answer text. */
 export function blockPieces(tree: Nodes, base: number): Piece[] {
   const out: Piece[] = [];
-  const walk = (n: Nodes, link: boolean) => {
+  const mark = (at: number, value: string) =>
+    out.push({ start: at, end: at, value, link: true, code: true, synthetic: true });
+  const walk = (n: Nodes, link: boolean, url: string | undefined) => {
     const s = n.position?.start.offset;
     const e = n.position?.end.offset;
     if (
@@ -35,25 +46,38 @@ export function blockPieces(tree: Nodes, base: number): Piece[] {
       n.type === "math"
     ) {
       // Not shown in place (a definition), or a block of its own (code, math — and drawn charts).
-      if (n.type === "footnoteDefinition") for (const c of n.children) walk(c as Nodes, link);
+      if (n.type === "footnoteDefinition") for (const c of n.children) walk(c as Nodes, link, url);
       return;
     }
-    if (n.type === "break" && s !== undefined && e !== undefined) {
+    if (s === undefined || e === undefined) return;
+    if (out.length && LINE.has(n.type)) mark(base + s, "\n");
+    if (n.type === "tableCell" && out.length && out.at(-1)!.value !== "\n") mark(base + s, " ");
+    if (n.type === "break") {
       // A hard line break shows a new line.
       out.push({ start: base + s, end: base + e, value: "\n", link, code: true });
       return;
     }
-    if ((n.type === "text" || n.type === "html") && s !== undefined && e !== undefined) {
-      out.push({ start: base + s, end: base + e, value: n.value, link, code: false });
+    if (n.type === "image" || n.type === "imageReference") {
+      // As the app shows it: `🖼 alt` (or `🖼 그림`).
+      mark(base + s, `🖼 ${n.alt || "그림"}`);
       return;
     }
-    if ((n.type === "inlineCode" || n.type === "inlineMath") && s !== undefined && e !== undefined) {
+    if (n.type === "text" || n.type === "html") {
+      const piece: Piece = { start: base + s, end: base + e, value: n.value, link, code: false };
+      if (n.type === "html") piece.raw = true;
+      if (url !== undefined && n.value.length > 3 && url.endsWith(n.value)) piece.url = true;
+      out.push(piece);
+      return;
+    }
+    if (n.type === "inlineCode" || n.type === "inlineMath") {
       out.push({ start: base + s, end: base + e, value: n.value, link, code: true });
       return;
     }
-    if ("children" in n) for (const c of n.children) walk(c as Nodes, link || LINKISH.has(n.type));
+    if ("children" in n)
+      for (const c of n.children)
+        walk(c as Nodes, link || LINKISH.has(n.type), n.type === "link" ? n.url : url);
   };
-  walk(tree, false);
+  walk(tree, false, undefined);
   return out.sort((a, b) => a.start - b.start);
 }
 
@@ -62,51 +86,86 @@ const ESCAPABLE = /[!-/:-@[-`{-~]/;
 
 /**
  * Where each character of a text node's `value` stands in its `source` (the node's source span): `map[j]` is the
- * source index of `value[j]`, `map[value.length]` the end. Escapes (`\[`), character references (`&#91;`, `&amp;`) and
- * what the parser drops between lines (container prefixes `> `, indentation, a CR before LF, trailing spaces) are
- * stepped over. Null when the two cannot be walked together (then no position is guessed).
+ * source index of `value[j]`, `map[value.length]` the end. A backslash escape (`\[`) stands at its backslash — so an
+ * escaped bracket is never the source's own `[`; a character reference (`&#91;`, `&amp;`) at its `&`; what the
+ * parser drops between lines (container prefixes `> `, indentation, a CR before LF, trailing spaces) is stepped over.
+ * Where a reference may decode to one character or two, or stay as written (`&amp;amp;` shows `&amp;`), each way is
+ * tried in turn (review 11). `raw` (HTML shown as text): references are as written. Null when no way walks the two
+ * together (then no position is guessed).
  */
-export function alignSource(source: string, value: string): number[] | null {
+export function alignSource(source: string, value: string, raw = false): number[] | null {
   const map: number[] = [];
+  // Choice points: where a reference could be read another way — [source index, value index, the next way to try].
+  const stack: [number, number, number][] = [];
   let i = 0;
   let j = 0;
+  let from = 0; // the way to try first at the reference at `i`
+  let steps = 0;
+  const back = (): boolean => {
+    const top = stack.pop();
+    if (!top) return false;
+    [i, j, from] = top;
+    return true;
+  };
   while (j < value.length) {
-    if (i >= source.length) return null;
-    const c = source[i]!;
-    if (c === "&") {
-      const ent = ENTITY.exec(source.slice(i));
-      if (ent && !value.startsWith(ent[0], j)) {
-        // A decoded reference: one character (two for an astral one or a few named ones) — up to the next source
-        // character the value goes on with.
-        let k: number;
+    if (++steps > 20000) return null;
+    const c = source[i];
+    if (c === undefined) {
+      if (back()) continue;
+      return null;
+    }
+    if (c === "&" && !raw) {
+      const ent = ENTITY.exec(source.slice(i, i + 40));
+      if (ent) {
+        const len = ent[0].length;
+        // The ways a reference shows: decoded to one character, to two (an astral one or a few named ones), or as
+        // written (a name the parser does not know).
+        let numeric: string | undefined;
         if (ent[0][1] === "#") {
-          const code =
-            ent[0][2] === "x" || ent[0][2] === "X"
-              ? parseInt(ent[0].slice(3), 16)
-              : parseInt(ent[0].slice(2), 10);
-          k = code > 0xffff && code <= 0x10ffff ? 2 : 1;
-        } else {
-          const after = source[i + ent[0].length];
-          k = after !== undefined && value[j + 1] !== after && value[j + 2] === after ? 2 : 1;
+          const x = ent[0][2] === "x" || ent[0][2] === "X";
+          const code = parseInt(ent[0].slice(x ? 3 : 2), x ? 16 : 10);
+          numeric =
+            code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+              ? String.fromCodePoint(code)
+              : "\uFFFD";
         }
-        for (let q = 0; q < k && j < value.length; q++) map[j++] = i;
-        i += ent[0].length;
-        continue;
+        const ways = numeric !== undefined ? [numeric.length] : [1, 2, 0];
+        let took = false;
+        for (let w = from; w < ways.length; w++) {
+          const k = ways[w]!;
+          if (k === 0) {
+            if (!value.startsWith(ent[0], j)) continue;
+          } else if (j + k > value.length) continue;
+          else if (numeric !== undefined && value.slice(j, j + k) !== numeric) continue;
+          if (w + 1 < ways.length) stack.push([i, j, w + 1]);
+          if (k === 0) for (let q = 0; q < len; q++) map[j + q] = i + q;
+          else for (let q = 0; q < k; q++) map[j + q] = i;
+          j += k === 0 ? len : k;
+          i += len;
+          took = true;
+          break;
+        }
+        from = 0;
+        if (took) continue;
+        if (back()) continue;
+        return null;
       }
+    }
+    from = 0;
+    if (c === "\\" && ESCAPABLE.test(source[i + 1] ?? "") && source[i + 1] === value[j]) {
+      map[j++] = i;
+      i += 2;
+      continue;
     }
     if (c === value[j]) {
       map[j++] = i++;
-      continue;
-    }
-    if (c === "\\" && ESCAPABLE.test(source[i + 1] ?? "") && source[i + 1] === value[j]) {
-      map[j++] = i + 1;
-      i += 2;
       continue;
     }
     if (c === " " || c === "\t" || c === ">" || c === "\r") {
       i++;
       continue;
     }
+    if (back()) continue;
     return null;
   }
   map[value.length] = i;
@@ -127,9 +186,10 @@ export type ShownMarker = { start: number; end: number; n: number };
 export function shownTokens(
   source: string,
   value: string,
+  raw = false,
 ): { index: number; start: number; end: number; n: number }[] {
   const src = [...source.matchAll(MARKER_TOKEN)].filter((m) => Number(m[1]) >= 1);
-  const map = alignSource(source, value);
+  const map = alignSource(source, value, raw);
   if (!map) {
     const shown = [...value.matchAll(MARKER_TOKEN)];
     if (src.length !== shown.length || src.some((m, k) => m[0] !== shown[k]![0])) return [];
@@ -157,7 +217,7 @@ export function piecesMarkers(text: string, pieces: readonly Piece[]): ShownMark
   return pieces.flatMap((p) =>
     p.link || p.code
       ? []
-      : shownTokens(text.slice(p.start, p.end), p.value).map((t) => ({
+      : shownTokens(text.slice(p.start, p.end), p.value, p.raw).map((t) => ({
           start: p.start + t.start,
           end: p.start + t.end,
           n: t.n,
@@ -167,9 +227,9 @@ export function piecesMarkers(text: string, pieces: readonly Piece[]): ShownMark
 
 /**
  * The visible text of the pieces within `[start, end)` and, for each of its characters, the source offset it stands
- * at — so a range found in what is shown (a sentence, a line) maps back to the source. A link's or code span's
- * sentence marks (`.`, `?`, `!`) are shown as `_` here: an address (`…/a?b=1`) or `Node.js` inside a sentence ends
- * nothing (#265 review 10).
+ * at — so a range found in what is shown (a sentence, a line) maps back to the source. An address shown as a link's
+ * text and a code span keep their sentence marks (`.`, `?`, `!`) from ending a sentence (shown as `_` here: `…/a?b=1`,
+ * `Node.js`); a link's own words keep theirs (review 11: `[확정입니다.](…)` ends its sentence).
  */
 export function visibleIn(
   text: string,
@@ -179,13 +239,18 @@ export function visibleIn(
   let shown = "";
   const at: number[] = [];
   for (const p of pieces) {
-    if (p.end <= range.start || p.start >= range.end) continue;
-    const map = alignSource(text.slice(p.start, p.end), p.value);
-    const whole = p.link || p.code;
+    if (
+      p.synthetic
+        ? p.start < range.start || p.start >= range.end
+        : p.end <= range.start || p.start >= range.end
+    )
+      continue;
+    const map = p.synthetic ? null : alignSource(text.slice(p.start, p.end), p.value, p.raw);
+    const keep = p.url || (p.code && !p.synthetic);
     for (let k = 0; k < p.value.length; k++) {
       const ch = p.value[k]!;
-      shown += whole && /[.!?。！？]/u.test(ch) ? "_" : ch;
-      at.push(p.start + (map ? map[k]! : Math.min(k, p.end - p.start - 1)));
+      shown += keep && /[.!?。！？]/u.test(ch) ? "_" : ch;
+      at.push(p.synthetic ? p.start : p.start + (map ? map[k]! : Math.min(k, p.end - p.start - 1)));
     }
   }
   return { shown, at };

@@ -12,6 +12,7 @@ import { CHAT_CITATION_CORPUS } from "./fixtures/chat-citation-corpus.js";
  * #233 review 3: the report's Markdown helpers live next to the chat's #202 check in `packages/shared`. The chat's
  * units, markers, sentence-end markers, missing ranges and plain-text ranges on a fixed corpus are kept as a
  * snapshot — checked equal to `origin/dev`'s code when it was written — so any change to the chat's results shows.
+ * #265 review 11 (one marker set — the chips): an autolink's `<https://x.test/[2]>` is no marker any more.
  */
 describe("chat citation check is unchanged by the report's Markdown (#233)", () => {
   it("gives the same units, markers and missing ranges on the corpus", () => {

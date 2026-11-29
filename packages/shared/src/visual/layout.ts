@@ -129,28 +129,33 @@ function hbar(y: number, h: number, x0: number, x1: number): string {
 
 type LegendItem = { name: string; paint: Paint; mark: "bar" | "line" | "dot" };
 
+/** The one series' name (a chart of one series has no legend), or undefined. */
+const single = (spec: InlineChart): string | undefined =>
+  spec.series.length === 1 ? spec.series[0]!.name.trim() || undefined : undefined;
+const valueAxis = (spec: InlineChart) => ("yLabel" in spec ? spec.yLabel?.trim() : undefined);
+
 /**
- * What the drawing is called: its title — or, for one series without a title, the series' name (#265 review 8: a
- * saved or printed chart must still say which measure it shows; one series has no legend). Its axes' names do not
- * replace it (review 10: `매출` on an axis is the measure, `강남점` what is measured — both are needed), unless the
- * value axis already says exactly that name.
+ * What the drawing shows at its top (#265 reviews 8–11): its title, and for one series (no legend) the series' name —
+ * as the title when there is none, else as a line under it — so a saved or printed chart still says what is measured
+ * (`매출` on an axis is the measure, `강남점` what is measured). Only a name already shown is not repeated: in the title,
+ * or exactly the value axis' name.
  */
-function heading(spec: InlineChart): string | undefined {
-  if (spec.title) return spec.title;
-  if (spec.series.length !== 1) return undefined;
-  const name = spec.series[0]!.name;
-  const axisName = "yLabel" in spec ? spec.yLabel : undefined;
-  return axisName?.trim() === name.trim() ? undefined : name;
+function heading(spec: InlineChart): { title?: string; subtitle?: string } {
+  const name = single(spec);
+  const shown = !name || name === valueAxis(spec) || (!!spec.title && spec.title.includes(name));
+  if (spec.title) return shown ? { title: spec.title } : { title: spec.title, subtitle: name };
+  return shown ? {} : { title: name };
 }
 
-/** Title (up to two lines) and legend rows at the top; returns where the plot may start. */
+/** Title (up to two lines), the one series' name under it, and legend rows at the top; returns where the plot may start. */
 function header(
   shapes: VzShape[],
   width: number,
-  title: string | undefined,
+  head: { title?: string; subtitle?: string },
   legend: readonly LegendItem[],
 ): number {
   let y = PAD;
+  const { title, subtitle } = head;
   if (title) {
     for (const line of wrapText(title, TITLE, width - 2 * PAD, 2)) {
       shapes.push({
@@ -166,6 +171,18 @@ function header(
       y += 21;
     }
     y += 4;
+  }
+  if (subtitle) {
+    shapes.push({
+      k: "text",
+      x: PAD,
+      y: n1(y + LEGEND),
+      t: fitText(subtitle, LEGEND, width - 2 * PAD),
+      size: LEGEND,
+      fill: "muted",
+      anchor: "start",
+    });
+    y += 20;
   }
   if (legend.length) {
     let x = PAD;
@@ -1141,10 +1158,15 @@ function pie(spec: PieChart, width: number): ChartLayout {
   };
 }
 
-/** The drawing's accessible name: what it is called (`heading` — a title or a single series' name) and its kind. */
+/**
+ * The drawing's accessible name: its title and, for one series, the series' name — even where the drawing leaves it
+ * out as already shown on the value axis (review 11: the name, not the axis, is what is read) — and its kind.
+ */
 function chartLabel(spec: InlineChart, what: string): string {
-  const name = heading(spec);
-  return `${name ? `${name} — ` : ""}${CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
+  const name = single(spec);
+  const title = spec.title?.trim();
+  const called = title && name && !title.includes(name) ? `${title}, ${name}` : (title ?? name);
+  return `${called ? `${called} — ` : ""}${CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
 }
 
 /** Narrowest and widest drawings. */

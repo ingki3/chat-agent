@@ -974,11 +974,9 @@ describe("review 10 (replan 2): judged on the visible text; chips and the check 
     expect(a.svg).toContain("강남점");
     expect(a.print).toContain("강남점");
     expect(a.label).toContain("강남점");
-    // A bar chart too; a value axis already saying the series' name is not repeated.
+    // A bar chart too.
     const bar = { ...chart("bar", [1, 2]), yLabel: "매출" } as InlineChart;
     expect(chartLayout(bar, 360).label).toContain("실적");
-    const same = { ...chart("bar", [1, 2]), yLabel: "실적" } as InlineChart;
-    expect(chartLayout(same, 360).label.startsWith("실적 — ")).toBe(false);
   });
 
   it("a stack's top tick covers its exact total (`20000000 + 40000000 + 1e-9`)", () => {
@@ -996,5 +994,177 @@ describe("review 10 (replan 2): judged on the visible text; chips and the check 
     expect(
       BigInt(int!) * 1000000000n + BigInt(frac.padEnd(9, "0").slice(0, 9) || "0"),
     ).toBeGreaterThanOrEqual(60000000000000001n);
+  });
+});
+
+describe("review 11: one per-part parse for markers, chips, sentences and the line after — every unit", () => {
+  const card = fence("stats", STAT);
+  const tool = (id = "t") =>
+    ({ type: "tool_call", id, name: "web_fetch", input: {} }) as unknown as MessagePart;
+  const tx = (text: string) => ({ type: "text", text }) as MessagePart;
+  const observed = (parts: MessagePart[]) => {
+    const all = answerText(parts);
+    const note = citationNote("r", parts, {
+      forRun: () => [
+        {
+          id: "r1",
+          n: 1,
+          status: "verified",
+          sourceId: "s1",
+          snippet: "통계 보고서 수치",
+          source: {
+            id: "s1",
+            title: "분기 통계",
+            site: "통계",
+            url: "https://example.org/report",
+            publishedAt: null,
+          },
+        },
+      ],
+    } as never)!;
+    const cite = {
+      numbers: new Set(note.markers.map((x) => x.n)),
+      markers: note.markers,
+      missing: note.missing,
+      markId: "r",
+      render: () => createElement("sup", { "data-chip": "yes" }),
+    };
+    let offset = 0;
+    const html = parts
+      .flatMap((p) => {
+        if (p.type !== "text") return [];
+        const x = renderToStaticMarkup(createElement(Markdown, { text: p.text, visual: true, offset, cite }));
+        offset += p.text.length;
+        return [x];
+      })
+      .join("");
+    return {
+      chips: (html.match(/data-chip/g) ?? []).length,
+      warning: /vz vz-stats cite-missing-block/.test(html),
+      targets: (html.match(/data-cite-missing="r"/g) ?? []).length,
+      missing: note.missing.map((x) => all.slice(x.start, x.end)),
+      drawn: html.includes('data-visual-state="drawn"'),
+      html,
+    };
+  };
+  const see = (text: string) => observed([tool(), tx(text)]);
+
+  it("a tool call between parts: a part's last `[1]` before the next part's `(` is a marker, not a link", () => {
+    const first = `작년 매출은 2억 원입니다[1].\n\n이번 분기 매출입니다.\n\n${card}\n출처: 분기 보고서 [1]`;
+    for (const next of ["잠정 집계입니다.", "(잠정 집계입니다.)"]) {
+      const z = observed([tool(), tx(first), tool("t2"), tx(next)]);
+      expect(z.drawn, next).toBe(true);
+      expect(z.chips, next).toBe(2);
+      expect(z.warning, next).toBe(false);
+    }
+  });
+
+  it("a paragraph or a table cited only inside a link's words: no chip, and missing (as a card's line)", () => {
+    const link = "[보고서 [1]](https://example.org)";
+    for (const t of [
+      `연매출은 3억 원입니다 ${link}.`,
+      `| 지표 | 금액 |\n|---|---|\n| 매출 | 3억 원 ${link} |`,
+    ]) {
+      const z = see(t);
+      expect(z.chips, t).toBe(0);
+      expect(z.missing, t).toHaveLength(1);
+      expect(z.targets, t).toBe(1);
+    }
+    // The same words with the marker outside the link: a chip, and cited.
+    const ok = see(`연매출은 3억 원입니다 [보고서](https://example.org) [1].`);
+    expect(ok.chips).toBe(1);
+    expect(ok.missing).toHaveLength(0);
+  });
+
+  it("a link's own words end their sentence; only an address shown as text does not", () => {
+    for (const label of ["확정입니다.", "[확정입니다.](https://example.org)"]) {
+      const z = see(`작년 집계 [1]은 ${label} 올해는 잠정치입니다.\n\n${card}`);
+      expect(z.chips, label).toBe(1);
+      expect(z.warning, label).toBe(true);
+    }
+    const url = see(`분기 집계는 https://example.org/a?b=1 에 있습니다 [1].\n\n${card}`);
+    expect(url.warning).toBe(false);
+  });
+
+  it("the line after a card is its first visible line: a table's header row, an image's `🖼` label", () => {
+    const table = see(`${card}\n\n| 출처: | 금액 |\n|---|---|\n| 별도 항목 [1] | 3억 |`);
+    expect(table.drawn).toBe(true);
+    expect(table.chips).toBe(1);
+    expect(table.warning).toBe(true);
+    const cited = see(`${card}\n\n| 출처: 분기 통계 [1] | 금액 |\n|---|---|\n| 별도 항목 | 3억 |`);
+    expect(cited.warning).toBe(false);
+    const image = see(`${card}\n![참고](/image.png) 출처: 기관 [1]`);
+    expect(image.html).toContain("imglink");
+    expect(image.chips).toBe(1);
+    expect(image.warning).toBe(true);
+  });
+
+  it("literal brackets and entities: `\\[1]` is none; a real `[1]` beside entities is a chip (callouts too)", () => {
+    const escaped = see(`${card}\n출처: 항목 \\[1]`);
+    expect(escaped.chips).toBe(0);
+    expect(escaped.warning).toBe(true);
+    const callout = see(`> [!NOTE]\n> 근거 &#91;2&#93; 보고서 [1].\n\n${card}`);
+    expect(callout.html).toContain("callout-note");
+    expect(callout.chips).toBe(1);
+    expect(callout.warning).toBe(false);
+    for (const line of [
+      "출처: &amp;amp; &#91;2&#93; 보고서 [1]",
+      "출처: &copy; &#128512; &#91;2&#93; 보고서 [1]",
+    ]) {
+      const z = see(`${card}\n${line}`);
+      expect(z.chips, line).toBe(1);
+      expect(z.warning, line).toBe(false);
+    }
+  });
+
+  it("one series' name: under a title in the drawing and its name; in the name when only the axis shows it", () => {
+    const build = (name: string) => {
+      const s = {
+        type: "scatter",
+        title: "방문자 수와 매출",
+        xLabel: "방문자 수",
+        yLabel: "매출",
+        unit: "만 원",
+        series: [
+          {
+            name,
+            points: [
+              { x: 10, y: 40 },
+              { x: 20, y: 50 },
+            ],
+          },
+        ],
+      } as unknown as InlineChart;
+      const l = chartLayout(s, 360);
+      const print = markdownHtml(fence("chart", JSON.stringify(s)))
+        .split("<details")[0]!
+        .replace(/<title>[\s\S]*?<\/title>/g, "");
+      return { svg: svgMarkup(l, () => "#222", { background: "#fff" }), print, label: l.label };
+    };
+    const a = build("강남점");
+    const b = build("성수점");
+    expect(a.svg).not.toBe(b.svg);
+    expect(a.print).not.toBe(b.print);
+    expect(a.svg).toContain("강남점");
+    expect(a.label).toContain("방문자 수와 매출");
+    expect(a.label).toContain("강남점");
+    for (const name of ["매출", "영업이익"]) {
+      const s = {
+        type: "bar",
+        labels: ["1분기", "2분기"],
+        yLabel: name,
+        series: [{ name, values: [10, 20] }],
+      };
+      const raw = JSON.stringify(s);
+      const tags = [
+        app(fence("chart", raw)),
+        markdownHtml(fence("chart", raw)),
+        svgMarkup(chartLayout(s as InlineChart, 360), () => "#777"),
+      ].map((h) => /<svg[^>]*role="img"[^>]*aria-label="([^"]+)"/.exec(h)?.[1]);
+      for (const label of tags) expect(label, name).toContain(name);
+      // Shown once in the drawing: on the axis, not again as a title.
+      const texts = chartLayout(s as InlineChart, 360).shapes.filter((x) => x.k === "text" && x.t === name);
+      expect(texts, name).toHaveLength(1);
+    }
   });
 });
