@@ -278,7 +278,8 @@ export function themeVariables(dark: boolean): Record<string, string | boolean> 
  * - an edge's label sits on the edge with a half transparent background, so the line shows through the text
  *   ("아니오" crossed out) — made opaque;
  * - a timeline's axis and event lines take the last section's label colour (the panel colour here: invisible) —
- *   given the line colour instead;
+ *   given the line colour instead; its events are drawn through a `brightness(120%)` filter, which took the white
+ *   text on the light theme's warn colour under 4.5:1 — no filter, the events in the series colours as they are;
  * - a gantt's grid lines are drawn in `currentColor` (black, whatever the theme) — given the app's border colour,
  *   faint guides as in its tables.
  */
@@ -287,6 +288,7 @@ export function themeCSS(dark: boolean): string {
   return [
     ".edgeLabel rect { opacity: 1; }",
     `.lineWrapper line { stroke: ${p.muted}; }`,
+    ".eventWrapper { filter: none; }",
     `.grid .tick line { stroke: ${p.line}; }`,
   ].join(" ");
 }

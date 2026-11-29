@@ -452,6 +452,15 @@ test("the app's colours (#200): the saved SVG's nodes and the PNG's background, 
     expect(await pngCorner(browser, await saved(page, block, "png")), `${mode} PNG background`).toBe(
       rgb(p.panel),
     );
+    // Shown on the panel colour of the theme it was drawn with — in the card and in the large view.
+    const bg = (l: Locator) => l.evaluate((e) => getComputedStyle(e).backgroundColor);
+    expect(await bg(block.getByTestId("mermaid-img")), `${mode} card image background`).toBe(rgb(p.panel));
+    await block.getByTestId("mermaid-zoom-open").click();
+    expect(await bg(page.getByTestId("mermaid-zoom").locator("img")), `${mode} zoom background`).toBe(
+      rgb(p.panel),
+    );
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("mermaid-zoom")).toHaveCount(0);
   };
   await expect(block).toHaveAttribute("data-theme", "light");
   await check("light");
@@ -466,8 +475,8 @@ test("the app's colours (#200): the saved SVG's nodes and the PNG's background, 
   await page.keyboard.press("Escape");
   await expect(zoom).toHaveCount(0);
 
-  // Switched to dark while the redraw is held: the light picture is still shown — and saved on its own (light)
-  // background, not the dark mode's.
+  // Switched to dark while the redraw is held: the light picture is still shown — on its own (light) background in
+  // the card and the large view, and saved on it, not on the dark mode's.
   await page.evaluate(() => ((window as unknown as { __hold: boolean }).__hold = true));
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(block).toHaveAttribute("data-theme", "stale");
@@ -512,38 +521,70 @@ function contrast(a: string, b: string) {
  * what the test names, and the colour of the page's pixel just inside the picture's top-left corner.
  */
 async function onWhitePage(browser: Browser, svg: string) {
-  const ctx = await browser.newContext();
+  // One CSS pixel per screenshot pixel, whatever device the project emulates (the points below are CSS pixels).
+  const ctx = await browser.newContext({
+    viewport: { width: 1400, height: 1000 },
+    deviceScaleFactor: 1,
+    isMobile: false,
+  });
   const p = await ctx.newPage();
   await p.setContent(`<!doctype html><body style="margin:20px;background:#ffffff">${svg}</body>`);
   const found = await p.evaluate(() => {
     const all = (sel: string, prop: "fill" | "stroke") =>
       [...document.querySelectorAll(sel)].map((e) => getComputedStyle(e)[prop]);
     const bgRect = document.querySelector("svg > rect[data-background]");
+    // A timeline's section, period and event boxes: a point inside each box, clear of its centred text (its pixel is read from
+    // the screenshot below, filters and all), and the colour of its text.
+    const boxes = [...document.querySelectorAll(".timeline-node")].map((w) => {
+      const r = w.querySelector(".node-bkg")!.getBoundingClientRect();
+      const t = w.querySelector("tspan") ?? w.querySelector("text")!;
+      return {
+        label: t.textContent!.trim(),
+        x: Math.round(r.x + 6),
+        y: Math.round(r.y + r.height / 2),
+        text: getComputedStyle(t).fill,
+        filter: getComputedStyle(w.closest(".eventWrapper") ?? w).filter,
+      };
+    });
     return {
       background: bgRect ? getComputedStyle(bgRect).fill : null,
       timelineLines: all(".lineWrapper line", "stroke"),
+      boxes,
       slices: all("path.pieCircle", "fill"),
       sliceText: all("text.slice", "fill"),
       pieTitle: all(".pieTitleText", "fill"),
       legend: all(".legend text", "fill"),
       vert: all(".vert", "stroke"),
       vertText: all(".vertText", "fill"),
+      vertLabels: [...document.querySelectorAll(".vertText")].map((e) => e.textContent!.trim()),
     };
   });
-  const shot = await p.screenshot({ clip: { x: 22, y: 22, width: 1, height: 1 } });
-  const corner = await p.evaluate(async (b64) => {
-    const img = new Image();
-    img.src = `data:image/png;base64,${b64}`;
-    await img.decode();
-    const c = document.createElement("canvas");
-    c.width = c.height = 1;
-    const g = c.getContext("2d")!;
-    g.drawImage(img, 0, 0);
-    const [r, gr, b] = g.getImageData(0, 0, 1, 1).data;
-    return `rgb(${r}, ${gr}, ${b})`;
-  }, shot.toString("base64"));
+  // The page as drawn: the pixel just inside the picture's corner, and one inside each timeline box.
+  const points = [{ x: 22, y: 22 }, ...found.boxes.map((b) => ({ x: b.x, y: b.y }))];
+  const shot = await p.screenshot({ fullPage: true });
+  const pixels = await p.evaluate(
+    async ({ b64, points }) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${b64}`;
+      await img.decode();
+      const c = document.createElement("canvas");
+      c.width = img.width;
+      c.height = img.height;
+      const g = c.getContext("2d")!;
+      g.drawImage(img, 0, 0);
+      return points.map(({ x, y }) => {
+        const [r, gr, b] = g.getImageData(x, y, 1, 1).data;
+        return `rgb(${r}, ${gr}, ${b})`;
+      });
+    },
+    { b64: shot.toString("base64"), points },
+  );
   await ctx.close();
-  return { ...found, corner };
+  return {
+    ...found,
+    corner: pixels[0]!,
+    boxes: found.boxes.map((b, i) => ({ ...b, under: pixels[i + 1]! })),
+  };
 }
 
 test("contrast in saved SVGs (#200 review): timeline lines, a twelve-slice pie, a gantt date marker; a dark SVG keeps its background on a white page", async ({
@@ -597,21 +638,34 @@ test("contrast in saved SVGs (#200 review): timeline lines, a twelve-slice pie, 
       expect(s.background, `${mode} background`).toBe(panel);
       expect(s.corner, `${mode} corner pixel`).toBe(panel);
     }
-    // Timeline: the axis and event lines are seen on the panel.
+    // Timeline: the axis and event lines are seen on the panel; every section, period and event box carries
+    // its text at 4.5:1 or more as drawn — no brightening filter on the events.
     expect(timeline.timelineLines.length).toBeGreaterThan(0);
+    expect(timeline.boxes.map((b) => b.label).sort()).toEqual(
+      ["초기", "최근", "2021", "2022", "2024", "2025", "이사", "입학", "차", "졸업"].sort(),
+    );
+    for (const b of timeline.boxes) {
+      expect(contrast(b.text, b.under), `${mode} ${b.label}: ${b.text} on ${b.under}`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+    }
+    for (const b of timeline.boxes) expect(b.filter, `${mode} ${b.label} filter`).toBe("none");
     for (const c of timeline.timelineLines)
       expect(contrast(c, panel), `${mode} timeline line ${c}`).toBeGreaterThanOrEqual(3);
     // Pie: twelve different slices, each label readable on its slice; title and legend readable on the background.
     expect(pie.slices).toHaveLength(12);
+    expect(pie.sliceText).toHaveLength(12);
+    expect(pie.legend).toHaveLength(12);
+    expect(pie.pieTitle).toHaveLength(1);
     expect(new Set(pie.slices).size).toBe(12);
     for (const t of new Set(pie.sliceText))
       for (const f of pie.slices)
         expect(contrast(t, f), `${mode} slice label ${t} on ${f}`).toBeGreaterThanOrEqual(4.5);
     for (const t of [...pie.pieTitle, ...pie.legend])
       expect(contrast(t, pie.background!), `${mode} title/legend ${t}`).toBeGreaterThanOrEqual(4.5);
-    expect(pie.pieTitle.length + pie.legend.length).toBeGreaterThan(1);
     // Gantt: the date marker's line and label are seen on the panel.
-    expect(gantt.vert.length).toBeGreaterThan(0);
+    expect(gantt.vert).toHaveLength(1);
+    expect(gantt.vertLabels).toEqual(["계약 마감"]);
     for (const c of gantt.vert)
       expect(contrast(c, panel), `${mode} vert line ${c}`).toBeGreaterThanOrEqual(3);
     for (const c of gantt.vertText)

@@ -373,6 +373,7 @@ describe("mermaidConfig", () => {
       expect(css).toContain(`.lineWrapper line { stroke: ${p.muted}; }`);
       expect(ratio(p.muted, p.panel)).toBeGreaterThanOrEqual(3);
       expect(css).toContain(".edgeLabel rect { opacity: 1; }");
+      expect(css).toContain(".eventWrapper { filter: none; }");
       expect(css).toContain(`.grid .tick line { stroke: ${p.line}; }`);
       expect(mermaidConfig(dark).themeCSS).toBe(css);
     }

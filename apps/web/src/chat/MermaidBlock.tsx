@@ -133,7 +133,14 @@ async function savePng(url: string, img: SvgImage, background: string): Promise<
   }
 }
 
-function Zoom({ img, onClose }: { img: SvgImage; onClose: () => void }) {
+/**
+ * The background under a shown picture (#200 review): the panel colour of the theme it was drawn with. The SVG is
+ * transparent, and right after a theme switch the old picture is still shown on the new mode's card until it is
+ * redrawn — its text would then sit on the wrong background.
+ */
+type Shown = { img: SvgImage; background: string };
+
+function Zoom({ img, background, onClose }: Shown & { onClose: () => void }) {
   const src = useSvgUrl(img.svg);
   const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -171,6 +178,7 @@ function Zoom({ img, onClose }: { img: SvgImage; onClose: () => void }) {
           alt="다이어그램 (크게)"
           width={Math.round(img.width * 1.6)}
           height={Math.round(img.height * 1.6)}
+          style={{ background }}
         />
       </div>
     </div>
@@ -178,11 +186,18 @@ function Zoom({ img, onClose }: { img: SvgImage; onClose: () => void }) {
 }
 
 /** The diagram as an image: exactly one `<img>`, its source a blob URL of the SVG. */
-function DiagramImage({ img, onZoom }: { img: SvgImage; onZoom: () => void }) {
+function DiagramImage({ img, background, onZoom }: Shown & { onZoom: () => void }) {
   const src = useSvgUrl(img.svg);
   return (
     <button type="button" className="mmd-img" onClick={onZoom} aria-label="다이어그램 크게 보기">
-      <img src={src} alt="다이어그램" width={img.width} height={img.height} data-testid="mermaid-img" />
+      <img
+        src={src}
+        alt="다이어그램"
+        width={img.width}
+        height={img.height}
+        style={{ background }}
+        data-testid="mermaid-img"
+      />
     </button>
   );
 }
@@ -335,7 +350,7 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
       )}
       {img && view === "diagram" ? (
         <div className={`mmd-view${dark ? " dark" : ""}`}>
-          <DiagramImage img={img} onZoom={() => setZoom(true)} />
+          <DiagramImage img={img} background={diagramPalette(drawnDark).panel} onZoom={() => setZoom(true)} />
         </div>
       ) : (
         codeBlock
@@ -345,7 +360,7 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
           {notice}
         </div>
       )}
-      {zoom && img && <Zoom img={img} onClose={closeZoom} />}
+      {zoom && img && <Zoom img={img} background={diagramPalette(drawnDark).panel} onClose={closeZoom} />}
     </div>
   );
 }
