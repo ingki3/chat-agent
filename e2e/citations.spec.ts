@@ -198,8 +198,9 @@ const gutterBars = (mark: Locator) =>
     };
   });
 
-test("#261: on a phone, a flagged item's bar stays outside its marker — a list continuing at 100, a nested item", async ({
+test("#261: on a phone, a flagged item's bar stays outside its marker — 100., a nested item, years; a resumed 3. keeps its place", async ({
   page,
+  isMobile,
 }) => {
   await useAccount(page, MOM);
   await page.setViewportSize({ width: 390, height: 844 });
@@ -208,32 +209,56 @@ test("#261: on a phone, a flagged item's bar stays outside its marker — a list
   await expect(marks).toHaveText([
     "업계는 내년에도 두 자릿수 증가를 예상해요⚠️",
     "미국 수출 비중이 가장 컸어요⚠️",
+    "올해도 증가가 이어질 것으로 예상돼요⚠️",
   ]);
   await expect(reply.locator('.md ol[start="100"] > li')).toHaveCount(2);
+  await expect(reply.locator('.md ol[start="2025"] > li')).toHaveCount(2);
   for (const m of await marks.all()) {
     await expect(m).toHaveJSProperty("tagName", "LI");
     await expect(gutterBars(m)).resolves.toEqual({ beforeText: true, outsideMarker: true, visible: true });
   }
-  // The flagged item's text starts where its neighbour's does; the "100." marker itself is not cut off.
   const md = reply.locator(".md");
   const x = (text: string) => md.locator("li", { hasText: text }).first().evaluate(firstGlyphX);
+  // A flagged item's text starts where its neighbour's does; the widest markers ("100.", "2025.") are not cut off.
   expect(await x("업계는 내년에도")).toBeCloseTo(await x("메모리 가격 회복이"), 1);
-  const markerInside = await md
-    .locator("li", { hasText: "메모리 가격 회복이" })
-    .first()
-    .evaluate((li) => {
-      const text = () => {
-        const r = document.createRange();
-        r.selectNodeContents(li);
-        return r.getClientRects()[0]!.left;
-      };
-      const outside = text();
-      (li as HTMLElement).style.listStylePosition = "inside";
-      const width = text() - outside;
-      (li as HTMLElement).style.listStylePosition = "";
-      return outside - width >= li.closest(".thread")!.getBoundingClientRect().left;
-    });
-  expect(markerInside).toBe(true);
+  expect(await x("올해도 증가가")).toBeCloseTo(await x("지난해 수출은"), 1);
+  for (const text of ["메모리 가격 회복이", "지난해 수출은"])
+    expect(
+      await md
+        .locator("li", { hasText: text })
+        .first()
+        .evaluate((li) => {
+          const start = () => {
+            const r = document.createRange();
+            r.selectNodeContents(li);
+            return r.getClientRects()[0]!.left;
+          };
+          const outside = start();
+          (li as HTMLElement).style.listStylePosition = "inside";
+          const width = start() - outside;
+          (li as HTMLElement).style.listStylePosition = "";
+          return outside - width >= li.closest(".thread")!.getBoundingClientRect().left;
+        }),
+      text,
+    ).toBe(true);
+  // A list resumed at "3." (one digit) keeps a short list's indent, as before #261 (22px)…
+  const mdLeft = await md.evaluate((e) => e.getBoundingClientRect().left);
+  expect((await x("생산량")) - mdLeft).toBeCloseTo(22, 0);
+  // …and its citation preview, opened, stays inside the conversation (no sideways scroll) — as it did before the
+  // indent change, for a short item near the left edge.
+  const chip = md.locator("li", { hasText: "생산량" }).getByTestId("citation-marker");
+  if (isMobile) await chip.tap();
+  else await chip.click();
+  const preview = reply.getByTestId("citation-preview");
+  await expect(preview).toBeVisible();
+  const fit = await preview.evaluate((p) => {
+    const thread = p.closest(".thread")!;
+    return {
+      inside: p.getBoundingClientRect().right <= thread.getBoundingClientRect().right + 0.5,
+      sideways: thread.scrollWidth - thread.clientWidth,
+    };
+  });
+  expect(fit).toEqual({ inside: true, sideways: 0 });
 });
 
 /** The marked paragraphs of a reply and the summary line that moves to them (#202). */

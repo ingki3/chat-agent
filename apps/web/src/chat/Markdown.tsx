@@ -13,6 +13,7 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { splitBlocks } from "./blocks.js";
+import { rehypeListMarkers } from "./list-markers.js";
 import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
@@ -160,6 +161,8 @@ const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
 const rehypePlugins: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
   [rehypeKatex, { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" }],
   [rehypeHighlight, { detect: false }],
+  // Each numbered list's marker width as a style variable (#261): only `ol` gets `--marker-digits`.
+  rehypeListMarkers,
 ];
 
 /**

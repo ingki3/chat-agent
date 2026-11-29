@@ -1224,8 +1224,10 @@ label.inline {
   padding-left: 22px;
 }
 /*
- * Room for a numbered list's marker (#261): two digits from the tenth item, three for a list that starts elsewhere
- * (a continued list, "100.") or has a hundred items. The missing-citation bar sits outside it (`citations.css`).
+ * Room for a numbered list's marker (#261): `--marker-digits` (each `ol`, `chat/list-markers.ts`) is the digits of
+ * its largest number, so the indent fits that marker exactly — a digit per `ch`, then the period and its gap — and
+ * never drops below a short list's 22px (a list of up to nine, or one resumed at "3.", keeps its place). The
+ * missing-citation bar sits just outside the indent (`citations.css`).
  */
 @media screen {
   .md ul,
@@ -1233,11 +1235,8 @@ label.inline {
     --list-indent: 22px;
     padding-left: var(--list-indent);
   }
-  .md ol:has(> li:nth-child(10)) {
-    --list-indent: 1.9em;
-  }
-  .md ol:is([start], :has(> li:nth-child(100))) {
-    --list-indent: 2.6em;
+  .md ol {
+    --list-indent: max(22px, calc(var(--marker-digits, 1) * 1ch + 0.75em));
   }
 }
 .md blockquote {
@@ -1272,9 +1271,12 @@ label.inline {
 /*
  * Inline math wider than the answer (a matrix on a phone, #261) scrolls inside itself instead of overflowing the
  * column. `baseline-source: last` keeps it on the text's baseline (a scroll container would otherwise sit on its
- * bottom edge; `first` misplaces the server's MathML; no `vertical-align` after it — that shorthand resets it); padding taken back by a negative margin holds KaTeX's overhang (superscripts, fractions — on the
- * right only, the side that scrolls), so ordinary math is neither clipped nor given a scrollbar, and the box never
- * passes the column's edge. Where `baseline-source` is unknown: as before.
+ * bottom edge; `first` misplaces the server's MathML; no `vertical-align` after it — that shorthand resets it).
+ * Padding taken back by a negative margin holds KaTeX's overhang (superscripts, fractions; horizontally on the
+ * right only, the side that scrolls), so ordinary math is neither clipped nor given a scrollbar and the box never
+ * passes the column's edge. Links stack above it, so a link on the line above or below keeps all of its hit area.
+ * Safari has no `baseline-source` (MDN): the rule is skipped there and wide inline math overflows as it always
+ * did — a known limit.
  */
 @media screen {
   @supports (baseline-source: last) {
@@ -1285,8 +1287,12 @@ label.inline {
       overflow-y: hidden;
       baseline-source: last;
       box-sizing: border-box;
-      padding: 7px 3px 7px 0;
-      margin: -7px -3px -7px 0;
+      padding: 4px 3px 4px 0;
+      margin: -4px -3px -4px 0;
+    }
+    .md a {
+      position: relative;
+      z-index: 1;
     }
   }
 }

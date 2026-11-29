@@ -35,6 +35,12 @@ const MATH = "보통 수식 $x^2 + y_1$ 과 $\\frac{a}{b}$, 합 $\\sum_{i=1}^n i
 const MATRIX =
   "행렬 $\\begin{pmatrix} 123456 & 234567 & 345678 & 456789 & 567890 & 678901 & 789012 & 890123 \\\\ " +
   "a & b & c & d & e & f & g & h \\end{pmatrix}$ 끝";
+/** A link, a short inline math and a link on lines of their own (hard breaks): each link keeps its whole hit area. */
+const LINKS = [
+  "[위쪽 링크 위쪽 링크 위쪽 링크](https://example.com/up)\\",
+  "$x^2 + \\frac{a}{b}$ 짧은 수식\\",
+  "[아래쪽 링크 아래쪽 링크 아래쪽 링크](https://example.com/down)",
+].join("\n");
 /** A long identifier in a table cell: scrolls with its table on screen, printed whole (to its `END`). */
 const PRINT_ID = `ID_${"segment_".repeat(10)}END`;
 const ID_TABLE = ["| 항목 | 값 |", "|---|---|", `| 식별자 | ${PRINT_ID} |`].join("\n");
@@ -52,6 +58,8 @@ const ANSWER = [
   MATH,
   "",
   MATRIX,
+  "",
+  LINKS,
   "",
   ID_TABLE,
 ].join("\n");
@@ -193,7 +201,8 @@ function inlineMath(md: Element, sel: string) {
   const box = md.getBoundingClientRect();
   return [...md.querySelectorAll(sel)].map((el) => {
     const e = el as HTMLElement;
-    const inner = e.querySelector(".katex-html, math") ?? e;
+    // What is drawn: KaTeX's HTML in the app (its MathML copy is hidden), the MathML on the server's page.
+    const inner = e.querySelector(".katex-html") ?? e.querySelector("math") ?? e;
     const r = e.getBoundingClientRect();
     // Against the letter just before it on its line: the whole line may move (a taller line box), never the math
     // on it.
@@ -217,6 +226,7 @@ function inlineMath(md: Element, sel: string) {
     for (const [k] of plain) e.style.removeProperty(k);
     return {
       text: (e.textContent ?? "").slice(0, 12),
+      matrix: (e.textContent ?? "").includes("123456"),
       wide: e.scrollWidth > e.clientWidth + 1,
       inside: r.left >= box.left - 0.5 && r.right <= box.right + 0.5,
       clipped: e.scrollHeight > e.clientHeight + 1,
@@ -228,18 +238,46 @@ function inlineMath(md: Element, sel: string) {
 /** Inline math at the current width: inside the answer, never clipped, on the baseline; on a phone the matrix scrolls. */
 async function checkMath(md: Locator, sel: string, phone: boolean) {
   const all = await md.evaluate(inlineMath, sel);
-  expect(all).toHaveLength(4);
+  expect(all).toHaveLength(5);
   for (const m of all) {
     expect(m.inside, m.text).toBe(true);
     expect(m.clipped, m.text).toBe(false);
   }
   // The ordinary ones: no scrollbar, on the baseline plain inline layout gives it (within the pixel an atomic
   // inline is snapped to; a scroll container on its bottom edge would be ~6px off).
-  for (const m of all.slice(0, 3)) {
+  const ordinary = all.filter((m) => !m.matrix);
+  expect(ordinary).toHaveLength(4);
+  for (const m of ordinary) {
     expect(m.wide, m.text).toBe(false);
     expect(m.shift, m.text).toBeLessThanOrEqual(1);
   }
-  expect(all[3]!.wide).toBe(phone);
+  expect(all.find((m) => m.matrix)!.wide).toBe(phone);
+  // The links on the lines above and below a short math keep all of their hit area (its box never covers them).
+  const p = md.locator("p", { hasText: "짧은 수식" });
+  await p.scrollIntoViewIfNeeded();
+  expect(await p.evaluate(linkHits)).toEqual({ links: 2, missed: [] });
+}
+
+/**
+ * In the page: points across each link of `p` (top, middle and bottom edge, where it is level with the math) —
+ * those `elementFromPoint` does not give to the link. Self-contained.
+ */
+function linkHits(p: Element): { links: number; missed: string[] } {
+  const math = p.querySelector(".katex, .math-inline")!.getBoundingClientRect();
+  const links = [...p.querySelectorAll("a")];
+  const missed: string[] = [];
+  for (const a of links)
+    for (const r of a.getClientRects()) {
+      const from = Math.max(r.left, math.left) + 1;
+      const to = Math.min(r.right, math.right) - 1;
+      for (let x = from; x <= to; x += 4)
+        for (const y of [r.top + 0.5, (r.top + r.bottom) / 2, r.bottom - 0.5]) {
+          const hit = document.elementFromPoint(x, y);
+          if (hit?.closest("a") !== a)
+            missed.push(`${a.textContent?.slice(0, 5)}@${Math.round(x)},${Math.round(y)}`);
+        }
+    }
+  return { links: links.length, missed: missed.slice(0, 5) };
 }
 
 /** In print (no scrolling there): the long identifier's cell folds, its `END` inside the table's box. */
@@ -378,14 +416,14 @@ async function runText(request: APIRequestContext, baseURL: string, conversation
 }
 
 /** A markdown artifact's checks (`.md` of the app's page or of the public frame): code wraps, a cell's does not. */
-async function checkDoc(md: Locator) {
+async function checkDoc(md: Locator, phone: boolean) {
   const para = md.locator("p", { hasText: "가계부를 한곳에" });
   expect((await para.evaluate(lineCounts, [KOREAN]))[0]).toBeGreaterThan(1);
   expect(await para.evaluate(midWordBreaks)).toEqual([]);
   expect(await para.evaluate(lineCounts, ["모으실", "스프레드시트", "조회할"])).toEqual([1, 1, 1]);
   const inPara = md.locator("p", { hasText: "예시" }).locator("code");
   const { lines, outside } = await inPara.evaluate(linesInside, await md.elementHandle());
-  expect(lines).toBeGreaterThan(1);
+  if (phone) expect(lines).toBeGreaterThan(1);
   expect(outside).toBe(0);
   const cell = md.locator("td code");
   expect(await cell.evaluate(lineCounts, [CODE])).toEqual([1]);
@@ -400,7 +438,7 @@ test("a markdown artifact, in the app and by its public link: the same wrapping 
   baseURL,
   isMobile,
 }) => {
-  test.skip(isMobile, "one viewport of 390 CSS px is set explicitly (the desktop project runs it)");
+  test.skip(isMobile, "the desktop project runs it at the desktop's width and at 390 CSS px");
   await useAccount(page, MOM);
   const tag = crypto.randomUUID().slice(0, 8);
   const conv = await newConversation(page.request, baseURL!, `줄바꿈 문서 ${tag}`);
@@ -411,16 +449,21 @@ test("a markdown artifact, in the app and by its public link: the same wrapping 
   const id = list.items[0]!.id;
 
   // In the app (the chat's renderer): the cell's code scrolls with its table, the paragraph's wraps.
-  await page.setViewportSize(PHONE);
   await page.goto(`/a/${id}`);
   const doc = page.getByTestId("artifact-text");
   const md = doc.locator(".md");
   await expect(md.locator("table")).toHaveCount(3);
-  await checkDoc(md);
-  await checkMath(md, ":not(.katex-display) > .katex", true);
-  for (const wrap of await md.locator(".tablewrap").all()) expect(await sideScroll(wrap)).toBeGreaterThan(0);
-  expect(await noSideOverflow(doc)).toBeLessThanOrEqual(0);
-  expect(await noSideOverflow(page.locator("html"))).toBeLessThanOrEqual(0);
+  for (const size of [DESKTOP, PHONE]) {
+    await page.setViewportSize(size);
+    const phone = size === PHONE;
+    await checkDoc(md, phone);
+    await checkMath(md, ":not(.katex-display) > .katex", phone);
+    if (phone)
+      for (const wrap of await md.locator(".tablewrap").all())
+        expect(await sideScroll(wrap)).toBeGreaterThan(0);
+    expect(await noSideOverflow(doc)).toBeLessThanOrEqual(0);
+    expect(await noSideOverflow(page.locator("html"))).toBeLessThanOrEqual(0);
+  }
 
   // The public link: the server's page in its frame.
   const made = await page.request.post(`/api/artifacts/${id}/public-links`, {
@@ -429,17 +472,22 @@ test("a markdown artifact, in the app and by its public link: the same wrapping 
   });
   expect(made.status()).toBe(201);
   const { path } = (await made.json()) as { path: string };
-  const ctx = await browser.newContext({ baseURL: baseURL!, viewport: PHONE });
+  const ctx = await browser.newContext({ baseURL: baseURL!, viewport: DESKTOP });
   const visitor = await ctx.newPage();
   await visitor.goto(path);
   const frame = visitor.frameLocator("[data-testid=public-frame]");
   const pmd = frame.locator("article.md");
   await expect(pmd.locator("table")).toHaveCount(3);
-  await checkDoc(pmd);
-  await checkMath(pmd, ".math-inline", true);
-  // A table is its own scroller there (`display:block`): it moves sideways, the page does not.
-  for (const t of await pmd.locator("table").all()) expect(await sideScroll(t)).toBeGreaterThan(0);
-  expect(await noSideOverflow(frame.locator("html"))).toBeLessThanOrEqual(0);
+  for (const size of [DESKTOP, PHONE]) {
+    await visitor.setViewportSize(size);
+    const phone = size === PHONE;
+    await checkDoc(pmd, phone);
+    await checkMath(pmd, ".math-inline", phone);
+    // A table is its own scroller there (`display:block`): it moves sideways, the page does not.
+    if (phone)
+      for (const t of await pmd.locator("table").all()) expect(await sideScroll(t)).toBeGreaterThan(0);
+    expect(await noSideOverflow(frame.locator("html"))).toBeLessThanOrEqual(0);
+  }
   // Print (and the PDF export): the cells as before.
   const cellWrap = () =>
     pmd

@@ -184,11 +184,12 @@ function expectScenario(name: CitationScenarioName | "reuse-fresh", r: Result, l
       ]);
       break;
     case "lists":
-      // #261: the uncited item of a list continuing at 100 and an uncited nested item.
+      // #261: the uncited items of a list continuing at 100 and of a list of years, an uncited nested item.
       expect(statuses(r), label).toEqual([[1, "verified"]]);
       expect(missingText(r), label).toEqual([
         "101. 업계는 내년에도 두 자릿수 증가를 예상해요",
         "- 미국 수출 비중이 가장 컸어요",
+        "2026. 올해도 증가가 이어질 것으로 예상돼요",
       ]);
       break;
     case "reuse":

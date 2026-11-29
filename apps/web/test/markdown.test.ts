@@ -460,3 +460,24 @@ describe("one focus target per range, whatever the shape (#202 review 1차)", ()
     expect(cut).toMatch(/<p class="cite-missing-block">뒤 문장이에요\./);
   });
 });
+
+describe("numbered lists' marker width (#261)", () => {
+  it("gives each ol the digits of the largest number it shows, nothing else changed", () => {
+    const html = render("2025. 지난해\n2026. 올해\n\n문단\n\n3. 재개\n\n문단\n\n1. 하나\n2. 둘\n\n- 글머리");
+    expect(html).toContain(
+      '<ol start="2025" style="--marker-digits:4">\n<li>지난해</li>\n<li>올해</li>\n</ol>',
+    );
+    expect(html).toContain('<ol start="3" style="--marker-digits:1">\n<li>재개</li>\n</ol>');
+    expect(html).toContain('<ol style="--marker-digits:1">\n<li>하나</li>');
+    expect(html).toContain("<ul>\n<li>글머리</li>\n</ul>");
+  });
+  it("counts from the start to the last item", async () => {
+    const { markerDigits } = await import("../src/chat/list-markers.js");
+    expect(markerDigits(undefined, 9)).toBe(1);
+    expect(markerDigits(undefined, 10)).toBe(2);
+    expect(markerDigits(95, 6)).toBe(3);
+    expect(markerDigits(100, 2)).toBe(3);
+    expect(markerDigits(2025, 2)).toBe(4);
+    expect(markerDigits(3, 1)).toBe(1);
+  });
+});
