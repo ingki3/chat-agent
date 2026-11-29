@@ -56,17 +56,39 @@ export function subscribeStaleBuild(fn: () => void): () => void {
 /**
  * Answers the page cannot read the headers of — EventSource streams, images and videos the page shows — are
  * covered by asking `/api/health` (same origin, no redirect followed: an outer login page is not this server):
- * when a stream opens or reconnects, and when the tab is shown again. One request at a time, at most one per
- * `minIntervalMs`; a failure says nothing (a restart in progress is not a new version) and is ignored.
+ * when a stream opens or reconnects, and when the tab is shown again. One request at a time (a second asker shares
+ * it), at most one per `minIntervalMs`; a failure says nothing (a restart in progress is not a new version) and is
+ * ignored. A page without a build of its own (development) has nothing to compare, so it never asks.
+ *
+ * `trailing` (stream opens): an open inside the interval is not dropped — one check follows once the interval is
+ * over, so a stream that reconnected to a new server right after a check still finds out.
  */
 let inFlight: Promise<void> | null = null;
 let lastCheck = Number.NEGATIVE_INFINITY;
+let trailingTimer: ReturnType<typeof setTimeout> | null = null;
 export const SSE_CHECK_INTERVAL_MS = 5_000;
 export const VISIBLE_CHECK_INTERVAL_MS = 60_000;
 
-export function checkBuildNow(minIntervalMs = SSE_CHECK_INTERVAL_MS, now = Date.now()): Promise<void> {
+export function checkBuildNow(
+  minIntervalMs = SSE_CHECK_INTERVAL_MS,
+  opts: { now?: number; trailing?: boolean } = {},
+): Promise<void> {
+  if (pageBuild() === undefined) return Promise.resolve();
   if (inFlight) return inFlight;
-  if (now - lastCheck < minIntervalMs) return Promise.resolve();
+  const now = opts.now ?? Date.now();
+  const wait = lastCheck + minIntervalMs - now;
+  if (wait > 0) {
+    if (opts.trailing && !trailingTimer)
+      trailingTimer = setTimeout(() => {
+        trailingTimer = null;
+        void checkBuildNow(minIntervalMs, { trailing: true });
+      }, wait);
+    return Promise.resolve();
+  }
+  if (trailingTimer) {
+    clearTimeout(trailingTimer);
+    trailingTimer = null;
+  }
   lastCheck = now;
   inFlight = (async () => {
     try {
@@ -82,7 +104,7 @@ export function checkBuildNow(minIntervalMs = SSE_CHECK_INTERVAL_MS, now = Date.
 }
 
 /** On an EventSource's `open` (also every reconnect). */
-export const onStreamOpen = () => void checkBuildNow(SSE_CHECK_INTERVAL_MS);
+export const onStreamOpen = () => void checkBuildNow(SSE_CHECK_INTERVAL_MS, { trailing: true });
 
 /** The tab shown again: the release may have happened while it was hidden. Returns the cleanup. */
 export function watchVisibleBuild(): () => void {
@@ -99,5 +121,7 @@ export function resetBuildWatchForTests(page: string | undefined): void {
   stale = false;
   inFlight = null;
   lastCheck = Number.NEGATIVE_INFINITY;
+  if (trailingTimer) clearTimeout(trailingTimer);
+  trailingTimer = null;
   listeners.clear();
 }

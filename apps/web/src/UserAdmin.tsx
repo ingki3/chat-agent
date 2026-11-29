@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import type { AccessPreview, AccessPreviewChange, AccessSync, AdminUser, Role } from "@agentlee/shared";
-import { access, admin, ApiError, errorText } from "./api.js";
+import { access, admin, ApiError, errorCode, errorText } from "./api.js";
 import { AccessPreviewView } from "./admin/AccessAdmin.js";
 
 /** Codes of a preview that refuse the change itself (nothing is saved). Any other failure: Cloudflare is unreachable. */
@@ -142,7 +142,7 @@ export function UserAdmin({ selfId }: { selfId: string }) {
       try {
         setAccessResult({ sync: await access.apply({ revision: p.revision!, final: p.final }) });
       } catch (e) {
-        setAccessResult({ error: e instanceof ApiError ? e.code : "unknown" });
+        setAccessResult({ error: errorCode(e) });
       }
     });
   };

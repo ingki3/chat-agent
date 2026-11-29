@@ -1,5 +1,5 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
-import { ADMIN, SON, newConversation, newMember, signIn, useAccount } from "./helpers.js";
+import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
+import { ADMIN, MOM, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 
 /**
  * 새 버전 안내 (#262). Every `/api` answer names the server's build (`X-App-Build`, the entry file of the served
@@ -9,6 +9,9 @@ import { ADMIN, SON, newConversation, newMember, signIn, useAccount } from "./he
  */
 
 const OLD = "index-OLDBUILD0.js";
+const STALE = "화면이 최신이 아니에요. 새로고침해 주세요.";
+/** The layout checks run at the narrowest width the app is made for (the mobile project is 412px wide). */
+const NARROW = { width: 390, height: 844 };
 const banner = (page: Page) => page.getByTestId("build-banner");
 const composer = (page: Page) => page.getByLabel("메시지 입력");
 
@@ -55,51 +58,68 @@ async function openChat(page: Page, baseURL: string, title: string) {
   return c;
 }
 
-test("an answer of another build: the banner, no reload of its own, the draft kept; its button reloads once into the server's build", async ({
-  page,
-  baseURL,
-}) => {
-  const loads = countLoads(page);
-  await openChat(page, baseURL!, "새 버전");
-  expect(loads.count).toBe(1);
-  // The server names the build this page was loaded from.
-  const entry = await pageEntry(page);
-  expect(entry).toMatch(/^index-[\w-]+\.js$/);
-  expect(await healthBuild(page)).toBe(entry);
-  await expect(banner(page)).toHaveCount(0);
+test.describe("at 390px", () => {
+  test.use({ viewport: NARROW });
 
-  await composer(page).fill("쓰는 중인 글");
-  // A release happened: the login re-check (tab shown again) is answered by another build.
-  await page.route("**/api/auth/state", (r) => asBuild(r, OLD));
-  await tabShown(page);
-  await expect(banner(page)).toBeVisible();
-  await expect(banner(page)).toHaveText(/새 버전이 있어요.*새로고침/);
-  await expect(banner(page).getByRole("button", { name: "새로고침" })).toBeVisible();
+  test("an answer of another build: the banner, no reload of its own, the draft kept; its button reloads once into the server's build", async ({
+    page,
+    baseURL,
+  }) => {
+    const loads = countLoads(page);
+    await openChat(page, baseURL!, "새 버전");
+    expect(loads.count).toBe(1);
+    // The server names the build this page was loaded from.
+    const entry = await pageEntry(page);
+    expect(entry).toMatch(/^index-[\w-]+\.js$/);
+    expect(await healthBuild(page)).toBe(entry);
+    await expect(banner(page)).toHaveCount(0);
 
-  // Nothing reloads by itself; the draft and the screen stay; the composer is still on screen below the banner.
-  await page.waitForTimeout(1500);
-  expect(loads.count).toBe(1);
-  await expect(composer(page)).toHaveValue("쓰는 중인 글");
-  await expect(composer(page)).toBeInViewport({ ratio: 1 });
-  const fit = await page.evaluate(() => ({
-    doc: document.documentElement.scrollHeight,
-    win: window.innerHeight,
-    bannerBottom: document.querySelector('[data-testid="build-banner"]')!.getBoundingClientRect().bottom,
-    appTop: document.querySelector(".app")!.getBoundingClientRect().top,
-  }));
-  expect(fit.doc).toBeLessThanOrEqual(fit.win); // the shell shrank; the document does not scroll
-  expect(fit.appTop).toBeGreaterThanOrEqual(fit.bannerBottom - 0.5); // below the banner, not under it
+    await composer(page).fill("쓰는 중인 글");
+    // A release happened: the login re-check (tab shown again) is answered by another build.
+    await page.route("**/api/auth/state", (r) => asBuild(r, OLD));
+    await tabShown(page);
+    await expect(banner(page)).toBeVisible();
+    await expect(banner(page)).toHaveText(/새 버전이 있어요.*새로고침/);
+    await expect(banner(page).getByRole("button", { name: "새로고침" })).toBeVisible();
 
-  // The button: one reload. The new document is the server's build — no banner.
-  await page.unroute("**/api/auth/state");
-  await banner(page).getByRole("button", { name: "새로고침" }).click();
-  await expect.poll(() => loads.count).toBe(2);
-  await expect(composer(page)).toBeVisible();
-  await expect(banner(page)).toHaveCount(0);
-  const after = await pageEntry(page);
-  expect(await healthBuild(page)).toBe(after);
-  await page.waitForTimeout(500);
-  expect(loads.count).toBe(2);
+    // Nothing reloads by itself; the draft and the screen stay; the composer is still on screen below the banner.
+    await page.waitForTimeout(1500);
+    expect(loads.count).toBe(1);
+    await expect(composer(page)).toHaveValue("쓰는 중인 글");
+    await expect(composer(page)).toBeInViewport({ ratio: 1 });
+    const fit = await page.evaluate(() => ({
+      doc: document.documentElement.scrollHeight,
+      win: window.innerHeight,
+      bannerBottom: document.querySelector('[data-testid="build-banner"]')!.getBoundingClientRect().bottom,
+      appTop: document.querySelector(".app")!.getBoundingClientRect().top,
+    }));
+    expect(fit.doc).toBeLessThanOrEqual(fit.win); // the shell shrank; the document does not scroll
+    expect(fit.appTop).toBeGreaterThanOrEqual(fit.bannerBottom - 0.5); // below the banner, not under it
+
+    // The button: one reload. The new document is the server's build — no banner.
+    await page.unroute("**/api/auth/state");
+    await banner(page).getByRole("button", { name: "새로고침" }).click();
+    await expect.poll(() => loads.count).toBe(2);
+    await expect(composer(page)).toBeVisible();
+    await expect(banner(page)).toHaveCount(0);
+    const after = await pageEntry(page);
+    expect(after).toMatch(/^index-[\w-]+\.js$/); // the new document has an entry file of its own
+    expect(await healthBuild(page)).toBe(after);
+    await page.waitForTimeout(500);
+    expect(loads.count).toBe(2);
+  });
+
+  test("the sign-in card shows the banner too, above it", async ({ page }) => {
+    await page.route("**/api/auth/state", (r) => asBuild(r, OLD));
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "Agent Lee", exact: true })).toBeVisible();
+    await expect(banner(page)).toBeVisible();
+    const box = await page.evaluate(() => ({
+      banner: document.querySelector('[data-testid="build-banner"]')!.getBoundingClientRect().bottom,
+      card: document.querySelector(".card")!.getBoundingClientRect().top,
+    }));
+    expect(box.card).toBeGreaterThan(box.banner);
+  });
 });
 
 test("미디어 생성 tab (#262's case): an unknown settings field reads as a fault of the same build, as 'reload' from another", async ({
@@ -129,7 +149,7 @@ test("미디어 생성 tab (#262's case): an unknown settings field reads as a f
   // The same answer from another build: reload — and the banner.
   answer.build = OLD;
   await alert.getByRole("button", { name: "다시 시도" }).click();
-  await expect(alert).toContainText("화면이 최신이 아니에요. 새로고침해 주세요.", { timeout: 10_000 });
+  await expect(alert).toContainText(STALE, { timeout: 10_000 });
   await expect(banner(page)).toBeVisible();
   expect(loads.count).toBe(1);
 
@@ -139,19 +159,81 @@ test("미디어 생성 tab (#262's case): an unknown settings field reads as a f
   await expect(page.getByRole("region", { name: "미디어 생성" })).toBeVisible();
   await expect(banner(page)).toHaveCount(0);
   expect(loads.count).toBe(2);
-  expect(await healthBuild(page)).toBe(await pageEntry(page));
+  const entry = await pageEntry(page);
+  expect(entry).toMatch(/^index-[\w-]+\.js$/);
+  expect(await healthBuild(page)).toBe(entry);
 });
 
-test("the sign-in card shows the banner too, above it", async ({ page }) => {
-  await page.route("**/api/auth/state", (r) => asBuild(r, OLD));
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Agent Lee", exact: true })).toBeVisible();
+test("the media settings save's answer alone from another build: its failure says 'reload' (the server untouched)", async ({
+  page,
+}) => {
+  await useAccount(page, ADMIN);
+  await page.goto("/admin?tab=media");
+  const form = page.getByRole("form", { name: "미디어 생성 설정" });
+  const limit = form.getByLabel("1인당 하루 비용 한도 (USD)");
+  await expect(limit).toBeEnabled();
+  await expect(banner(page)).toHaveCount(0);
+  // The save is answered here (settings are server-wide: media-admin.spec.ts writes them): today's status, as a
+  // newer server would send it — one settings field more — naming another build.
+  let saves = 0;
+  await page.route("**/api/admin/media/settings", async (route) => {
+    saves++;
+    const now = (await (await page.request.get("/api/admin/media")).json()) as {
+      settings: Record<string, unknown>;
+    };
+    now.settings.futureSwitch = true;
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "application/json", "x-app-build": OLD },
+      json: now,
+    });
+  });
+  await limit.fill("33");
+  await form.getByRole("button", { name: "확인하고 저장" }).click();
+  await expect(form.getByRole("alert")).toContainText(STALE);
+  await expect(form.getByRole("alert")).not.toContainText("오류가 났어요");
   await expect(banner(page)).toBeVisible();
-  const box = await page.evaluate(() => ({
-    banner: document.querySelector('[data-testid="build-banner"]')!.getBoundingClientRect().bottom,
-    card: document.querySelector(".card")!.getBoundingClientRect().top,
-  }));
-  expect(box.card).toBeGreaterThan(box.banner);
+  expect(saves).toBe(1);
+});
+
+/** Sends a FakeRuntime command as `request`'s user and waits until the run has ended (as artifacts.spec.ts). */
+async function runCommand(request: APIRequestContext, baseURL: string, conversationId: string, text: string) {
+  const r = await request.post(`/api/conversations/${conversationId}/messages`, {
+    data: { text },
+    headers: { ...csrf(baseURL), "Idempotency-Key": `e2e-${Date.now()}-${Math.random()}` },
+  });
+  expect(r.status()).toBe(201);
+  const { run } = (await r.json()) as { run: { id: string } };
+  await expect
+    .poll(
+      async () => ((await (await request.get(`/api/runs/${run.id}`)).json()) as { status: string }).status,
+    )
+    .toBe("done");
+}
+
+test("an artifact's read alone from another build: the page says 'reload', not 'could not load'", async ({
+  page,
+  baseURL,
+}) => {
+  await useAccount(page, MOM);
+  const conv = await newConversation(page.request, baseURL!, `배너 아티팩트 ${Date.now()}`);
+  await runCommand(page.request, baseURL!, conv.id, "/artifact markdown 배너 메모\n# 메모");
+  const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
+    items: { id: string }[];
+  };
+  const id = list.items[0]!.id;
+  // A newer server's artifact: a kind this page does not know.
+  await page.route(new RegExp(`/api/artifacts/${id}$`), async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as Record<string, unknown>;
+    const headers: Record<string, string> = { ...res.headers(), "x-app-build": OLD };
+    delete headers["content-length"];
+    await route.fulfill({ status: res.status(), headers, json: { ...body, kind: "hologram" } });
+  });
+  await page.goto(`/a/${id}`);
+  await expect(page.getByText(STALE)).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("body")).not.toContainText("불러오지 못했어요.");
+  await expect(banner(page)).toBeVisible();
 });
 
 test.describe("each way of learning the build, alone", () => {

@@ -12,7 +12,7 @@ import {
   type ArtifactExportFormat,
   SHARE_REVOKE_NOTICE,
 } from "@agentlee/shared";
-import { ApiError, artifacts, files } from "../api.js";
+import { ApiError, artifacts, errorText, files, ResponseReadError } from "../api.js";
 import { ShareButton } from "../shares/ShareDialog.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
@@ -56,6 +56,8 @@ export const MY_ARTIFACTS_KEY = ["my-artifacts"] as const;
 
 /** The refusal shown for an artifact that cannot be loaded. */
 export function artifactErrorText(error: unknown): string {
+  // An answer this page cannot read says why (another build: reload, #262).
+  if (error instanceof ResponseReadError) return errorText(error);
   const status = error instanceof ApiError ? error.status : 0;
   if (error instanceof ApiError && error.code === "artifact_redacted") return ARTIFACT_REDACTED_NOTICE;
   return status === 403

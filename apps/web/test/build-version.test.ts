@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_MEDIA_SETTINGS, type MediaAdmin } from "@agentlee/shared";
 import {
   checkBuildNow,
+  onStreamOpen,
+  SSE_CHECK_INTERVAL_MS,
   isStaleBuild,
   judgeBuild,
   noteServerBuild,
@@ -11,25 +14,39 @@ import {
 import {
   admin,
   ApiError,
+  artifacts,
+  conversations,
+  errorCode,
   errorText,
   references,
   ResponseReadError,
   setUnauthenticatedHandler,
   STALE_BUILD_TEXT,
 } from "../src/api.js";
+import { artifactErrorText } from "../src/artifacts/viewer.js";
 
 /** 새 버전 안내 (#262): the page's build against each answer's, the banner state, and what a failure says. */
 
 const PAGE = "index-PAGE1.js";
 const OTHER = "index-OTHER2.js";
 
-/** A media admin answer as the server sends it — `settings` with a field this page's schema does not know. */
-const mediaWith = (extra: Record<string, unknown> = {}) => ({
-  status: {
-    key: { source: "none", hint: null, generation: 0 },
-    settings: { ...extra },
+/** A valid media admin answer (as the server sends it today). */
+const MEDIA: MediaAdmin = {
+  key: {
+    source: "none",
+    last4: null,
+    limitUsd: null,
+    limitRemainingUsd: null,
+    usageUsd: null,
+    checkedAt: null,
+    generation: "g-1:0",
   },
-});
+  settings: DEFAULT_MEDIA_SETTINGS,
+  settingsRevision: "rev-1",
+  youthStrictModeration: true,
+};
+/** The same answer from a newer server: exactly one field in `settings` this page's (strict) schema does not know. */
+const MEDIA_NEWER = { ...MEDIA, settings: { ...MEDIA.settings, futureSwitch: true } };
 
 function answer(body: unknown, init: { status?: number; build?: string | null; type?: string } = {}) {
   const headers = new Headers({ "content-type": init.type ?? "application/json" });
@@ -59,6 +76,7 @@ async function failure(p: Promise<unknown>) {
 
 beforeEach(() => resetBuildWatchForTests(PAGE));
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   setUnauthenticatedHandler(() => {});
 });
@@ -98,28 +116,68 @@ describe("asking /api/health (streams, tab shown again)", () => {
   it("one request at a time, at most one per interval, and a failure says nothing", async () => {
     let build: string | null = PAGE;
     const fn = stubFetch(() => answer({ status: "ok" }, { build }));
-    await Promise.all([checkBuildNow(0, 1000), checkBuildNow(0, 1000)]);
+    await Promise.all([checkBuildNow(0, { now: 1000 }), checkBuildNow(0, { now: 1000 })]);
     expect(fn).toHaveBeenCalledTimes(1);
     expect(fn.mock.calls[0]![0]).toBe("/api/health");
     expect(isStaleBuild()).toBe(false);
 
     build = OTHER;
-    await checkBuildNow(VISIBLE_CHECK_INTERVAL_MS, 1000 + VISIBLE_CHECK_INTERVAL_MS - 1);
+    await checkBuildNow(VISIBLE_CHECK_INTERVAL_MS, { now: 1000 + VISIBLE_CHECK_INTERVAL_MS - 1 });
     expect(fn).toHaveBeenCalledTimes(1); // within the interval: not asked
-    await checkBuildNow(VISIBLE_CHECK_INTERVAL_MS, 1000 + VISIBLE_CHECK_INTERVAL_MS);
+    await checkBuildNow(VISIBLE_CHECK_INTERVAL_MS, { now: 1000 + VISIBLE_CHECK_INTERVAL_MS });
     expect(fn).toHaveBeenCalledTimes(2);
     expect(isStaleBuild()).toBe(true);
 
     resetBuildWatchForTests(PAGE);
     stubFetch(() => Promise.reject(new TypeError("Failed to fetch")));
-    await expect(checkBuildNow(0, 5000)).resolves.toBeUndefined();
+    await expect(checkBuildNow(0, { now: 5000 })).resolves.toBeUndefined();
     expect(isStaleBuild()).toBe(false);
   });
 });
 
+describe("asking /api/health: reconnects and development", () => {
+  it("a stream reconnecting inside the interval is checked once the interval is over", async () => {
+    vi.useFakeTimers({ now: 10_000 });
+    let build = PAGE;
+    const fn = stubFetch(() => answer({ status: "ok" }, { build }));
+    onStreamOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fn).toHaveBeenCalledTimes(1);
+    // 3 s later the stream reconnects — to a server of another build.
+    build = OTHER;
+    await vi.advanceTimersByTimeAsync(3_000);
+    onStreamOpen();
+    onStreamOpen(); // more opens inside the window: still one trailing check
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(isStaleBuild()).toBe(false);
+    await vi.advanceTimersByTimeAsync(SSE_CHECK_INTERVAL_MS - 3_000);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(isStaleBuild()).toBe(true);
+    await vi.advanceTimersByTimeAsync(SSE_CHECK_INTERVAL_MS * 3);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("never asks in development (no build of its own to compare)", async () => {
+    resetBuildWatchForTests(undefined);
+    const fn = stubFetch(() => answer({ status: "ok" }, { build: OTHER }));
+    await checkBuildNow(0, { now: 1 });
+    onStreamOpen();
+    await Promise.resolve();
+    expect(fn).not.toHaveBeenCalled();
+  });
+});
+
 describe("what a failed request says (errorText)", () => {
+  it("the fixture: today's media answer is read as it is", async () => {
+    stubFetch(() => answer(MEDIA, { build: PAGE }));
+    await expect(admin.media()).resolves.toEqual(MEDIA);
+    stubFetch(() => answer(MEDIA_NEWER, { build: PAGE }));
+    await expect(admin.media()).rejects.toBeInstanceOf(ResponseReadError);
+  });
+
   it("an answer of another build that does not fit: reload — with the banner", async () => {
-    stubFetch(() => answer(mediaWith({ composeEnabled: true }), { build: OTHER }));
+    stubFetch(() => answer(MEDIA_NEWER, { build: OTHER }));
     const e = await failure(admin.media());
     expect(e).toBeInstanceOf(ResponseReadError);
     expect((e as ResponseReadError).kind).toBe("schema");
@@ -130,7 +188,7 @@ describe("what a failed request says (errorText)", () => {
 
   it("the same build (or no header) that does not fit: what was wrong, not 'no connection'", async () => {
     for (const build of [PAGE, null]) {
-      stubFetch(() => answer(mediaWith({ composeEnabled: true }), { build }));
+      stubFetch(() => answer(MEDIA_NEWER, { build }));
       const e = await failure(admin.media());
       expect(errorText(e), String(build)).toBe("서버 응답의 형식이 예상과 달라요.");
     }
@@ -181,7 +239,7 @@ describe("what a failed request says (errorText)", () => {
     let releaseSame: () => void = () => {};
     const sameHeld = new Promise<void>((r) => (releaseSame = r));
     stubFetch(async (url) => {
-      if (url === "/api/admin/media") return answer(mediaWith({ composeEnabled: true }), { build: OTHER });
+      if (url === "/api/admin/media") return answer(MEDIA_NEWER, { build: OTHER });
       await sameHeld; // arrives after the other build's answer turned the banner on
       return answer({}, { build: PAGE });
     });
@@ -206,5 +264,94 @@ describe("the reference download's own fetch (#26)", () => {
     const e = await failure(references.download("c1", "apa", false, "txt"));
     expect((e as ApiError).code).toBe("not_found");
     expect(isStaleBuild()).toBe(true);
+  });
+});
+
+describe("bodies of any shape keep their answer's verdict", () => {
+  it("a success whose JSON is not an object (null, a number)", async () => {
+    for (const body of ["null", "42"]) {
+      stubFetch(() => answer(body, { build: OTHER }));
+      expect(errorText(await failure(admin.media())), body).toBe(STALE_BUILD_TEXT);
+      stubFetch(() => answer(body, { build: PAGE }));
+      expect(errorText(await failure(admin.media())), body).toBe("서버 응답의 형식이 예상과 달라요.");
+    }
+  });
+
+  it("the active run: `{ run: null }` is nothing running; a body that is not an object is a misfit", async () => {
+    stubFetch(() => answer({ run: null }, { build: PAGE }));
+    await expect(conversations.activeRun("c1")).resolves.toBeNull();
+    stubFetch(() => answer("null", { build: OTHER }));
+    const e = await failure(conversations.activeRun("c1"));
+    expect(e).toBeInstanceOf(ResponseReadError);
+    expect(errorText(e)).toBe(STALE_BUILD_TEXT);
+    stubFetch(() => answer("null", { build: PAGE }));
+    expect(errorText(await failure(conversations.activeRun("c1")))).toBe("서버 응답의 형식이 예상과 달라요.");
+  });
+
+  it("a refusal with a JSON null body still goes by its status code (401: re-check the login)", async () => {
+    const recheck = vi.fn();
+    setUnauthenticatedHandler(recheck);
+    stubFetch(() => answer("null", { status: 401, build: PAGE }));
+    const e = await failure(admin.media());
+    expect(e).toBeInstanceOf(ApiError);
+    expect((e as ApiError).status).toBe(401);
+    expect((e as ApiError).code).toBe("unknown");
+    expect(recheck).toHaveBeenCalledTimes(1);
+    // A non-string `error` is no code either.
+    stubFetch(() => answer({ error: 7 }, { status: 409, build: PAGE }));
+    expect(((await failure(admin.media())) as ApiError).code).toBe("unknown");
+
+    stubFetch(() => answer("null", { status: 401, build: PAGE }));
+    const d = await failure(references.download("c1", "apa", false, "txt"));
+    expect(d).toBeInstanceOf(ApiError);
+    expect((d as ApiError).status).toBe(401);
+    expect(recheck).toHaveBeenCalledTimes(2);
+  });
+
+  it("a success that is not JSON where JSON was asked for is unreadable, not done; no body (204) is done", async () => {
+    stubFetch(() => answer("<html>login</html>", { build: PAGE, type: "text/html" }));
+    const e = await failure(conversations.remove("c1"));
+    expect(e).toBeInstanceOf(ResponseReadError);
+    expect((e as ResponseReadError).kind).toBe("json");
+    expect(errorText(e)).toBe("서버 응답을 읽지 못했어요.");
+    stubFetch(() => answer("<html>login</html>", { build: OTHER, type: "text/html" }));
+    expect(errorText(await failure(conversations.remove("c1")))).toBe(STALE_BUILD_TEXT);
+
+    stubFetch(() => new Response(null, { status: 204, headers: { "X-App-Build": PAGE } }));
+    await expect(conversations.remove("c1")).resolves.toEqual({});
+    stubFetch(() => answer({ ok: true }, { build: PAGE }));
+    await expect(conversations.remove("c1")).resolves.toEqual({ ok: true });
+  });
+});
+
+describe("screens that keep a failure themselves keep its verdict", () => {
+  it("as a code (the media settings save, the Access apply): another build's misfit reads as 'reload'", async () => {
+    stubFetch(() => answer(MEDIA_NEWER, { build: OTHER }));
+    const stale = await failure(admin.saveMediaSettings(DEFAULT_MEDIA_SETTINGS, "rev-1"));
+    expect(errorCode(stale)).toBe("stale_build");
+    expect(errorText(new ApiError(0, errorCode(stale)))).toBe(STALE_BUILD_TEXT);
+
+    resetBuildWatchForTests(PAGE);
+    stubFetch(() => answer(MEDIA_NEWER, { build: PAGE }));
+    const same = await failure(admin.saveMediaSettings(DEFAULT_MEDIA_SETTINGS, "rev-1"));
+    expect(errorText(new ApiError(0, errorCode(same)))).toBe("서버 응답의 형식이 예상과 달라요.");
+    // Refusals keep their own codes and texts (the conflict notice is chosen by its code).
+    stubFetch(() => answer({ error: "media_settings_changed" }, { status: 409, build: OTHER }));
+    expect(errorCode(await failure(admin.saveMediaSettings(DEFAULT_MEDIA_SETTINGS, "rev-1")))).toBe(
+      "media_settings_changed",
+    );
+    expect(errorCode(new TypeError("Failed to fetch"))).toBe("connection_failed");
+    expect(errorText(new ApiError(0, "connection_failed"))).toBe("서버에 연결하지 못했어요.");
+  });
+
+  it("the artifact read: a misfit says why; refusals keep their texts", async () => {
+    stubFetch(() => answer({ id: "a1", futureField: 1 }, { build: OTHER }));
+    expect(artifactErrorText(await failure(artifacts.get("a1")))).toBe(STALE_BUILD_TEXT);
+    stubFetch(() => answer({ id: "a1" }, { build: PAGE }));
+    expect(artifactErrorText(await failure(artifacts.get("a1")))).toBe("서버 응답의 형식이 예상과 달라요.");
+    stubFetch(() => answer({ error: "forbidden" }, { status: 403, build: OTHER }));
+    expect(artifactErrorText(await failure(artifacts.get("a1")))).toBe("이 아티팩트를 볼 권한이 없어요.");
+    stubFetch(() => answer({ error: "not_found" }, { status: 404, build: PAGE }));
+    expect(artifactErrorText(await failure(artifacts.get("a1")))).toBe("아티팩트를 찾을 수 없어요.");
   });
 });
