@@ -12,6 +12,7 @@ import { CopyButton } from "./CopyButton.js";
 import { DiagramFixContext } from "./diagram-fix.js";
 import {
   cached,
+  diagramPalette,
   fixRequest,
   MAX_SOURCE,
   prepareSource,
@@ -103,8 +104,12 @@ function saveBlob(blob: Blob, name: string) {
 }
 
 const MAX_CANVAS = 8192;
-/** The diagram as a PNG (twice its size, on the theme's background), drawn from the image — not from the SVG text. */
-async function savePng(url: string, img: SvgImage, dark: boolean): Promise<boolean> {
+/**
+ * The diagram as a PNG (twice its size, on `background` — the panel colour of the theme the picture was drawn with,
+ * not the current one: right after a theme switch the old picture is still shown), drawn from the image — not from
+ * the SVG text.
+ */
+async function savePng(url: string, img: SvgImage, background: string): Promise<boolean> {
   try {
     const el = new Image();
     el.src = url;
@@ -115,7 +120,7 @@ async function savePng(url: string, img: SvgImage, dark: boolean): Promise<boole
     canvas.height = Math.max(1, Math.round(img.height * scale));
     const ctx = canvas.getContext("2d");
     if (!ctx) return false;
-    ctx.fillStyle = dark ? "#1d1c1a" : "#ffffff";
+    ctx.fillStyle = background;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
@@ -212,6 +217,8 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
   const r = state && want && state.text === want ? state.r : null;
   const current = r && state!.dark === dark;
   const img = r?.kind === "ok" ? r : null;
+  /** The theme the shown picture was drawn with (the old one until a switch is redrawn). */
+  const drawnDark = state?.dark ?? dark;
   const failed = current && r && r.kind !== "ok" ? r : null;
 
   const header = (extra: ReactNode) => (
@@ -302,7 +309,11 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
             <button
               type="button"
               data-testid="mermaid-save-png"
-              onClick={() => void savePng(urlFor(img.svg), img, dark).then((ok) => setPngFailed(!ok))}
+              onClick={() =>
+                void savePng(urlFor(img.svg), img, diagramPalette(drawnDark).panel).then((ok) =>
+                  setPngFailed(!ok),
+                )
+              }
             >
               {pngFailed ? "PNG 저장 실패" : "PNG 저장"}
             </button>

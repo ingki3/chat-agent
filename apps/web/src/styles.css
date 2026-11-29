@@ -1272,15 +1272,24 @@ label.inline {
     Menlo,
     monospace;
 }
-/* Mermaid diagrams (#182): the SVG is shown as an image, scrolled sideways when wider than the column. */
+/*
+ * Mermaid diagrams (#182): the SVG is shown as an image, centred on the panel colour (the diagram's own theme
+ * background, #200) and fitted to the column — the large view shows it bigger. The tools wrap onto more lines in a
+ * narrow column, right-aligned, never past the card's edge.
+ */
+.codeblk.mmd .ch {
+  gap: 8px;
+}
 .codeblk.mmd .mmd-tools {
   display: inline-flex;
+  flex: 1 1 auto;
+  min-width: 0;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 2px;
+  gap: 4px;
 }
 .mmd-view {
-  padding: 10px 12px;
+  padding: 16px;
   overflow-x: auto;
   background: var(--panel);
 }

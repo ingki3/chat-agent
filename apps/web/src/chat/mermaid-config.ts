@@ -67,22 +67,244 @@ export function errorText(e: unknown): string {
   return t.length > MAX_FIX_ERROR ? `${t.slice(0, MAX_FIX_ERROR)}…` : t;
 }
 
-/** The config every drawing uses: the app decides theme and security, never the diagram. */
+/** The colours a diagram uses, by token name (camelCase: `accentWeak` = `--accent-weak`). */
+export type DiagramPalette = Readonly<
+  Record<
+    | "bg"
+    | "panel"
+    | "line"
+    | "fg"
+    | "muted"
+    | "accent"
+    | "accentWeak"
+    | "chip"
+    | "ok"
+    | "warn"
+    | "warnWeak"
+    | "error"
+    | "errorWeak",
+    string
+  >
+>;
+
+/**
+ * The app's colours (#200), the same values as the tokens of `styles.css` (`:root` and the two dark blocks — a unit
+ * test compares them): the frame is another origin and cannot read the page's CSS variables, so they are written out
+ * here. Keys are the token names in camelCase (`accentWeak` = `--accent-weak`).
+ */
+export const DIAGRAM_PALETTE: { readonly light: DiagramPalette; readonly dark: DiagramPalette } = {
+  light: {
+    bg: "#f7f6f3",
+    panel: "#ffffff",
+    line: "#dedad2",
+    fg: "#23211d",
+    muted: "#6f6a60",
+    accent: "#2f5d8a",
+    accentWeak: "#e3ecf5",
+    chip: "#ece9e2",
+    ok: "#2e7d4f",
+    warn: "#a2581a",
+    warnWeak: "#fbeedd",
+    error: "#b3261e",
+    errorWeak: "#fbe4e2",
+  },
+  dark: {
+    bg: "#1d1c1a",
+    panel: "#262522",
+    line: "#3a3833",
+    fg: "#ecebe7",
+    muted: "#a09b90",
+    accent: "#7fb0e0",
+    accentWeak: "#24323f",
+    chip: "#33312d",
+    ok: "#6cc08f",
+    warn: "#e3a066",
+    warnWeak: "#3a2b1d",
+    error: "#f08b84",
+    errorWeak: "#3d2220",
+  },
+};
+
+/** The palette a drawing of this theme uses (the PNG background of a saved picture comes from it too). */
+export const diagramPalette = (dark: boolean): DiagramPalette =>
+  dark ? DIAGRAM_PALETTE.dark : DIAGRAM_PALETTE.light;
+
+/** The halfway colour of two `#rrggbb` colours. */
+function mix(a: string, b: string): string {
+  const ch = (h: string, i: number) => parseInt(h.slice(1 + i * 2, 3 + i * 2), 16);
+  return `#${[0, 1, 2]
+    .map((i) =>
+      Math.round((ch(a, i) + ch(b, i)) / 2)
+        .toString(16)
+        .padStart(2, "0"),
+    )
+    .join("")}`;
+}
+
+/**
+ * Eight series colours (pie slices, mindmap branches) from the app's: accent, warn, ok, error, muted and the halfway
+ * colours of three pairs of them. Strong on light (white text on them), soft on dark (dark text on them).
+ */
+export function seriesColors(p: DiagramPalette): string[] {
+  return [
+    p.accent,
+    p.warn,
+    p.ok,
+    p.error,
+    p.muted,
+    mix(p.accent, p.ok),
+    mix(p.accent, p.error),
+    mix(p.warn, p.ok),
+  ];
+}
+
+/** mermaid's `base` theme filled in with the app's colours. */
+export function themeVariables(dark: boolean): Record<string, string | boolean> {
+  const p = diagramPalette(dark);
+  const series = seriesColors(p);
+  // Text on a series colour: the panel colour (white on light, near-black on dark) reads on all eight.
+  const onSeries = p.panel;
+  const v: Record<string, string | boolean> = {
+    darkMode: dark,
+    fontFamily: DIAGRAM_FONT,
+    fontSize: "14px",
+    background: p.panel,
+    primaryColor: p.accentWeak,
+    primaryBorderColor: p.accent,
+    primaryTextColor: p.fg,
+    secondaryColor: p.chip,
+    secondaryBorderColor: p.line,
+    secondaryTextColor: p.fg,
+    tertiaryColor: p.panel,
+    tertiaryBorderColor: p.line,
+    tertiaryTextColor: p.fg,
+    lineColor: p.muted,
+    arrowheadColor: p.muted,
+    textColor: p.fg,
+    mainBkg: p.accentWeak,
+    nodeBkg: p.accentWeak,
+    nodeBorder: p.accent,
+    nodeTextColor: p.fg,
+    clusterBkg: p.bg,
+    clusterBorder: p.line,
+    edgeLabelBackground: p.panel,
+    titleColor: p.fg,
+    noteBkgColor: p.warnWeak,
+    noteBorderColor: p.warn,
+    noteTextColor: p.fg,
+    errorBkgColor: p.errorWeak,
+    errorTextColor: p.error,
+    // neo look: a soft shadow like the app's cards (mermaid's default is a light grey glow, odd on dark)
+    dropShadow: dark
+      ? "drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45))"
+      : "drop-shadow(0 1px 2px rgba(0, 0, 0, 0.1))",
+    // sequence
+    actorBkg: p.accentWeak,
+    actorBorder: p.accent,
+    actorTextColor: p.fg,
+    actorLineColor: p.muted,
+    signalColor: p.fg,
+    signalTextColor: p.fg,
+    labelBoxBkgColor: p.accentWeak,
+    labelBoxBorderColor: p.accent,
+    labelTextColor: p.fg,
+    loopTextColor: p.fg,
+    activationBkgColor: p.chip,
+    activationBorderColor: p.muted,
+    sequenceNumberColor: p.panel,
+    // state, class, ER
+    labelColor: p.fg,
+    stateBkg: p.accentWeak,
+    stateLabelColor: p.fg,
+    transitionColor: p.muted,
+    transitionLabelColor: p.fg,
+    labelBackgroundColor: p.panel,
+    compositeBackground: p.bg,
+    compositeTitleBackground: p.accentWeak,
+    compositeBorder: p.line,
+    altBackground: p.bg,
+    classText: p.fg,
+    rowOdd: p.panel,
+    rowEven: p.bg,
+    attributeBackgroundColorOdd: p.panel,
+    attributeBackgroundColorEven: p.bg,
+    relationColor: p.muted,
+    relationLabelBackground: p.panel,
+    relationLabelColor: p.fg,
+    // gantt
+    sectionBkgColor: p.accentWeak,
+    sectionBkgColor2: p.chip,
+    altSectionBkgColor: p.panel,
+    excludeBkgColor: p.bg,
+    taskBkgColor: p.accent,
+    taskBorderColor: p.accent,
+    taskTextColor: onSeries,
+    taskTextLightColor: onSeries,
+    taskTextDarkColor: p.fg,
+    taskTextOutsideColor: p.fg,
+    activeTaskBkgColor: p.accentWeak,
+    activeTaskBorderColor: p.accent,
+    doneTaskBkgColor: p.chip,
+    doneTaskBorderColor: p.muted,
+    critBkgColor: p.error,
+    critBorderColor: p.error,
+    gridColor: p.line,
+    todayLineColor: p.warn,
+    // pie
+    pieTitleTextColor: p.fg,
+    pieSectionTextColor: onSeries,
+    pieLegendTextColor: p.fg,
+    pieStrokeColor: p.panel,
+    pieOuterStrokeColor: p.line,
+    pieOpacity: "1",
+    pieTitleTextSize: "18px",
+    pieSectionTextSize: "14px",
+    pieLegendTextSize: "14px",
+  };
+  series.forEach((c, i) => (v[`pie${i + 1}`] = c));
+  // mindmap: the root (git0) in the accent, the branches (and timeline sections) in the series colours.
+  v.git0 = p.accent;
+  for (let i = 0; i < 12; i++) {
+    v[`cScale${i}`] = series[i % series.length]!;
+    v[`cScaleLabel${i}`] = onSeries;
+  }
+  return v;
+}
+
+/** The config every drawing uses: the app decides theme, look, layout and security, never the diagram. */
 export function mermaidConfig(dark: boolean): Record<string, unknown> {
   return {
     startOnLoad: false,
     securityLevel: "strict",
     htmlLabels: false,
-    flowchart: { htmlLabels: false },
+    // Flowcharts (#200): dagre — mermaid 12's default (ELK) ran the three "아니오" edges of a login flow as close
+    // parallel lines into one node, their labels on top of each other's lines; dagre keeps them apart. Rounded
+    // corners on the edges. Labels wrap at 180px (14px text): up to about 13 Korean characters stay on one line
+    // ("엑셀 내보내기 (월 1회)", "증권사 Open API (잔고 자동)"), a longer one breaks at a space; wider made a
+    // left-to-right flow shrink too much in the column. Other diagrams keep mermaid's own layout.
+    flowchart: {
+      htmlLabels: false,
+      layout: "dagre",
+      curve: "rounded",
+      nodeSpacing: 40,
+      rankSpacing: 40,
+      padding: 12,
+      wrappingWidth: 180,
+    },
     suppressErrorRendering: true,
     maxTextSize: MAX_SOURCE,
     maxEdges: 500,
     logLevel: "fatal",
-    theme: dark ? "dark" : "default",
+    theme: "base",
+    look: "neo",
+    // An edge's label sits on the edge: mermaid draws its background half transparent, so the line shows through
+    // the text ("아니오" crossed out); an opaque one keeps the label readable.
+    themeCSS: ".edgeLabel rect { opacity: 1; }",
     darkMode: dark,
     fontFamily: DIAGRAM_FONT,
-    themeVariables: { fontFamily: DIAGRAM_FONT, darkMode: dark },
-    // Keys a directive could never change, even if one slipped past prepareSource.
+    themeVariables: themeVariables(dark),
+    // Keys a directive could never change, even if one slipped past prepareSource (mermaid removes them at any
+    // depth of a directive, so a diagram's own section — `flowchart: { theme }` — cannot set them either).
     secure: [
       "secure",
       "securityLevel",
@@ -95,6 +317,9 @@ export function mermaidConfig(dark: boolean): Record<string, unknown> {
       "theme",
       "themeVariables",
       "themeCSS",
+      "look",
+      "layout",
+      "handDrawnSeed",
       "darkMode",
       "fontFamily",
       "dompurifyConfig",

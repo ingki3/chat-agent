@@ -13,12 +13,15 @@ import {
 export {
   CONFIG_REFUSED,
   DIAGRAM_FONT,
+  DIAGRAM_PALETTE,
+  diagramPalette,
   errorText,
   MAX_FIX_ERROR,
   MAX_SOURCE,
   MAX_SVG,
   mermaidConfig,
   prepareSource,
+  type DiagramPalette,
   type Prepared,
 } from "./mermaid-config.js";
 
