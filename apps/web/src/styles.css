@@ -1979,3 +1979,44 @@ fieldset.plain {
   margin: 0;
   min-width: 0;
 }
+
+/* #262 새 버전 안내 배너 */
+/* The banner and the screen below it share the window: the shell (or a sign-in card) takes what the banner leaves,
+   so it never pushes the composer off-screen. Without the banner the screen fills the window as before. */
+.app-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.app-frame > .app {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+.app-frame > .shell {
+  flex: 1 0 auto;
+  min-height: 0;
+}
+.build-banner {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 8px;
+  padding: 6px 12px;
+  background: var(--accent-weak);
+  color: var(--fg);
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+}
+.build-banner button {
+  padding: 2px 10px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--panel);
+  font-weight: 600;
+  cursor: pointer;
+}

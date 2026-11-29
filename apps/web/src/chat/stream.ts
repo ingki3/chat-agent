@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Message, MessagePart, PublicPart, Run, StreamEvent } from "@agentlee/shared";
 import { ApiError, runs } from "../api.js";
+import { onStreamOpen } from "../build-version.js";
 
 /**
  * Live state of a reply, rebuilt from the run's event stream (#12) the same way the server builds the stored
@@ -253,7 +254,11 @@ export function useRunStream(
           batcher.push(e);
           if (e.type === "done") end();
         });
-      s.onopen = () => setReconnecting(false);
+      s.onopen = () => {
+        setReconnecting(false);
+        // The stream's own headers cannot be read: its server's build is asked for at every (re)connect (#262).
+        onStreamOpen();
+      };
       s.onerror = () => {
         if (ended) return;
         failures++;
