@@ -20,6 +20,7 @@ import {
   type ModelPrice,
   ArtifactDetail,
   ArtifactVersionContent,
+  DocumentRef,
   ArtifactListResponse,
   MyArtifactsResponse,
   FILE_NAME_HEADER,
@@ -255,6 +256,13 @@ async function ask(
   // Before anything else: every answer, a refusal too, says which build the server runs (#262).
   const build = noteResponseBuild(res);
   const isJson = (res.headers.get("content-type") ?? "").includes("application/json");
+  // Our server always answers JSON; a 401/403 page that is not JSON comes from Access in front of it: reload at once
+  // so it can renew its login — never wait for that page's body (it may never finish).
+  if ((res.status === 401 || res.status === 403) && !isJson) {
+    void res.body?.cancel().catch(() => {});
+    reauthenticateOuter();
+    throw new ApiError(res.status, "unknown", {});
+  }
   let text = "";
   try {
     text = await res.text();
@@ -278,9 +286,7 @@ async function ask(
   }
   if (!res.ok) {
     const error = unreadable ? undefined : errorField(json);
-    // Our server always answers JSON; a 401/403 page that is not JSON comes from Access in front of it.
-    if ((error && OUTER_AUTH.has(error)) || ((res.status === 401 || res.status === 403) && !isJson))
-      reauthenticateOuter();
+    if (error && OUTER_AUTH.has(error)) reauthenticateOuter();
     else if (res.status === 401 && !url.startsWith("/api/auth/")) onUnauthenticated();
     throw new ApiError(res.status, error ?? "unknown", unreadable ? {} : json);
   }
@@ -911,6 +917,14 @@ export const artifacts = {
   /** One version's stored content (a `document` artifact: the generated file it names, #49). */
   version: async (id: string, version: number) =>
     read(ArtifactVersionContent, await ask("GET", `/api/artifacts/${enc(id)}/versions/${version}`)),
+  /**
+   * A `document` artifact's version (#49): the generated file it names. Its stored content (JSON) is read as part of
+   * the answer, so a misfit there keeps the answer's build verdict too (#262).
+   */
+  document: async (id: string, version: number) =>
+    readWith(await ask("GET", `/api/artifacts/${enc(id)}/versions/${version}`), (body) =>
+      DocumentRef.parse(JSON.parse(ArtifactVersionContent.parse(body).content)),
+    ),
   /** "내가 만든 것" (#28): the caller's own artifacts across conversations, one page. */
   mine: async (cursor?: string) =>
     read(

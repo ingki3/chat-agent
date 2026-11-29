@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SHARE_REVOKE_NOTICE, type Message, type Share, type ShareAudience } from "@agentlee/shared";
-import { conversations, errorText, shares, SHARES_KEY } from "../api.js";
+import { conversations, errorText, ResponseReadError, shares, SHARES_KEY } from "../api.js";
 import "./shares.css";
 
 export const MODE_LABEL = { live: "살아 있는 공유", snapshot: "이 메시지까지" } as const;
@@ -211,9 +211,11 @@ export function BoundaryPicker({
  * cached may be out of date (shared from another tab meanwhile), so it says the state cannot be confirmed.
  */
 export function shareStatusText(
-  q: { isPending: boolean; isError: boolean },
+  q: { isPending: boolean; isError: boolean; error?: unknown },
   active: readonly Share[],
 ): string {
+  // An answer this page cannot read says why (another build: reload, #262).
+  if (q.isError && q.error instanceof ResponseReadError) return errorText(q.error);
   if (q.isError) return "공유 상태를 확인할 수 없어요. 잠시 뒤 다시 열어 보세요.";
   if (q.isPending) return "불러오는 중…";
   if (!active.length) return "비공개 — 아직 아무에게도 공유하지 않았어요.";

@@ -20,10 +20,12 @@ import {
   errorText,
   references,
   ResponseReadError,
+  shares,
   setUnauthenticatedHandler,
   STALE_BUILD_TEXT,
 } from "../src/api.js";
 import { artifactErrorText } from "../src/artifacts/viewer.js";
+import { shareStatusText } from "../src/shares/ShareDialog.js";
 
 /** 새 버전 안내 (#262): the page's build against each answer's, the banner state, and what a failure says. */
 
@@ -353,5 +355,34 @@ describe("screens that keep a failure themselves keep its verdict", () => {
     expect(artifactErrorText(await failure(artifacts.get("a1")))).toBe("이 아티팩트를 볼 권한이 없어요.");
     stubFetch(() => answer({ error: "not_found" }, { status: 404, build: PAGE }));
     expect(artifactErrorText(await failure(artifacts.get("a1")))).toBe("아티팩트를 찾을 수 없어요.");
+  });
+});
+
+describe("review round 2: a document artifact's reference, the share status line", () => {
+  const REF = { fileId: "f_1", name: "보고서.docx", mimeType: "application/vnd.test+zip" };
+  const version = (content: unknown) => ({ version: 1, kind: "document", content: JSON.stringify(content) });
+
+  it("the document reference is read with its answer's verdict", async () => {
+    stubFetch(() => answer(version(REF), { build: PAGE }));
+    await expect(artifacts.document("a1", 1)).resolves.toEqual(REF);
+    // One field more in the stored reference (a newer server's): reload from another build, a misfit otherwise.
+    stubFetch(() => answer(version({ ...REF, pages: 3 }), { build: OTHER }));
+    expect(errorText(await failure(artifacts.document("a1", 1)))).toBe(STALE_BUILD_TEXT);
+    stubFetch(() => answer(version({ ...REF, pages: 3 }), { build: PAGE }));
+    expect(errorText(await failure(artifacts.document("a1", 1)))).toBe("서버 응답의 형식이 예상과 달라요.");
+    // The outer answer itself not fitting, and content that is not JSON: the same.
+    stubFetch(() => answer({ version: 1 }, { build: OTHER }));
+    expect(errorText(await failure(artifacts.document("a1", 1)))).toBe(STALE_BUILD_TEXT);
+    stubFetch(() => answer({ version: 1, kind: "document", content: "{" }, { build: PAGE }));
+    expect(errorText(await failure(artifacts.document("a1", 1)))).toBe("서버 응답의 형식이 예상과 달라요.");
+  });
+
+  it("the share status line says why an answer could not be read; other failures keep their line", async () => {
+    stubFetch(() => answer({ items: "x" }, { build: OTHER }));
+    const e = await failure(shares.ofConversation("c1"));
+    expect(shareStatusText({ isPending: false, isError: true, error: e }, [])).toBe(STALE_BUILD_TEXT);
+    expect(
+      shareStatusText({ isPending: false, isError: true, error: new ApiError(500, "internal") }, []),
+    ).toBe("공유 상태를 확인할 수 없어요. 잠시 뒤 다시 열어 보세요.");
   });
 });

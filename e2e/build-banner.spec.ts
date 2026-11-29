@@ -368,3 +368,85 @@ test.describe("what stays as it was", () => {
     await expect(banner(page)).toHaveCount(0);
   });
 });
+
+/** A markdown artifact of MOM's (FakeRuntime `/artifact`), with `versions` versions. */
+async function momArtifact(page: Page, baseURL: string, versions = 1) {
+  await useAccount(page, MOM);
+  const conv = await newConversation(page.request, baseURL, `배너 아티팩트 ${Date.now()}`);
+  await runCommand(page.request, baseURL, conv.id, "/artifact markdown 배너 메모\n# 첫 메모");
+  const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
+    items: { id: string }[];
+  };
+  const id = list.items[0]!.id;
+  for (let v = 2; v <= versions; v++)
+    await runCommand(page.request, baseURL, conv.id, `/artifact-update ${id} content\n# 메모 ${v}`);
+  return id;
+}
+
+test("an artifact revert's answer alone from another build: it says 'reload', not 'could not revert'", async ({
+  page,
+  baseURL,
+}) => {
+  const id = await momArtifact(page, baseURL!, 2);
+  await page.goto(`/a/${id}?v=1`);
+  await expect(page.getByTestId("artifact-text")).toHaveAttribute("data-version", "1");
+  // Answered here (the artifact is not really reverted): a newer server's answer this page cannot read.
+  let reverts = 0;
+  await page.route(new RegExp(`/api/artifacts/${id}/revert$`), (route) => {
+    reverts++;
+    return route.fulfill({
+      status: 200,
+      headers: { "content-type": "application/json", "x-app-build": OLD },
+      json: { id, kind: "hologram" },
+    });
+  });
+  await page.getByRole("button", { name: "이 버전으로 되돌리기" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: STALE })).toBeVisible();
+  await expect(page.getByText("되돌리지 못했어요.")).toHaveCount(0);
+  await expect(banner(page)).toBeVisible();
+  expect(reverts).toBe(1);
+});
+
+test("a document artifact's reference: a field this page does not know says why — never 'loading' for good", async ({
+  page,
+  baseURL,
+}) => {
+  const id = await momArtifact(page, baseURL!);
+  // The artifact made to look like a `document` one (#49): its detail and its version answered from here.
+  const REF = { fileId: "f_test", name: "보고서.docx", mimeType: "application/vnd.test+zip" };
+  const answers: { ref: Record<string, unknown>; build?: string } = { ref: REF };
+  await page.route(new RegExp(`/api/artifacts/${id}$`), async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as Record<string, unknown>;
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    await route.fulfill({ status: res.status(), headers, json: { ...body, kind: "document" } });
+  });
+  await page.route(new RegExp(`/api/artifacts/${id}/versions/1$`), async (route) => {
+    const res = await route.fetch();
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    if (answers.build) headers["x-app-build"] = answers.build;
+    await route.fulfill({
+      status: 200,
+      headers,
+      json: { version: 1, kind: "document", content: JSON.stringify(answers.ref) },
+    });
+  });
+  await page.goto(`/a/${id}`);
+  await expect(page.getByTestId("document-download")).toContainText("보고서.docx 내려받기");
+
+  // Same build, one field more: what was wrong.
+  answers.ref = { ...REF, pages: 3 };
+  await page.reload();
+  await expect(page.getByText("서버 응답의 형식이 예상과 달라요.")).toBeVisible();
+  await expect(page.getByText("문서를 불러오는 중이에요.")).toHaveCount(0);
+  await expect(banner(page)).toHaveCount(0);
+
+  // Another build: reload — and the banner.
+  answers.build = OLD;
+  await page.reload();
+  await expect(page.getByText(STALE)).toBeVisible();
+  await expect(page.getByText("문서를 불러오는 중이에요.")).toHaveCount(0);
+  await expect(banner(page)).toBeVisible();
+});

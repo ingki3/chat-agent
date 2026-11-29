@@ -7,7 +7,6 @@ import {
   artifactDownloadPath,
   artifactExportPath,
   artifactRawPath,
-  DocumentRef,
   type ArtifactDetail,
   type ArtifactExportFormat,
   SHARE_REVOKE_NOTICE,
@@ -377,7 +376,8 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
       )}
       {v.revert.isError && (
         <p role="alert" className="small">
-          되돌리지 못했어요.
+          {/* An answer this page cannot read is not a failed revert: it says why (another build: reload, #262). */}
+          {v.revert.error instanceof ResponseReadError ? errorText(v.revert.error) : "되돌리지 못했어요."}
         </p>
       )}
     </>
@@ -389,22 +389,29 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
  * only, never shown inline). The preview comes with the file viewer (#24).
  */
 function DocumentBody({ id, version }: { id: string; version: number }) {
+  // Its own key: the cached value is the document reference, not the version's content.
   const query = useQuery({
-    queryKey: [...artifactKey(id), "v", version],
-    queryFn: () => artifacts.version(id, version),
+    queryKey: [...artifactKey(id), "v", version, "document"],
+    queryFn: () => artifacts.document(id, version),
     retry: false,
   });
-  const ref = query.data ? DocumentRef.safeParse(parseJson(query.data.content)) : undefined;
+  const ref = query.data;
   return (
     <div className="empty">
-      {ref?.success ? (
+      {ref ? (
         <p>
-          <a href={files.url(ref.data.fileId)} download data-testid="document-download">
-            📄 {ref.data.name} 내려받기
+          <a href={files.url(ref.fileId)} download data-testid="document-download">
+            📄 {ref.name} 내려받기
           </a>
         </p>
       ) : (
-        <p>{query.isError ? "문서를 불러오지 못했어요." : "문서를 불러오는 중이에요."}</p>
+        <p>
+          {!query.isError
+            ? "문서를 불러오는 중이에요."
+            : query.error instanceof ResponseReadError
+              ? errorText(query.error) // an answer (or its document reference) this page cannot read (#262)
+              : "문서를 불러오지 못했어요."}
+        </p>
       )}
       <p className="muted small">문서 미리보기는 준비 중이에요.</p>
     </div>
@@ -468,14 +475,6 @@ function TextBody({
     </div>
   );
 }
-
-const parseJson = (t: string): unknown => {
-  try {
-    return JSON.parse(t);
-  } catch {
-    return undefined;
-  }
-};
 
 /** Whether the version on screen is redacted (#53 review: its content is never loaded). */
 const isRedactedVersion = (v: Pick<ArtifactViewer, "data" | "version">) =>
