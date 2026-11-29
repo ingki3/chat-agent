@@ -12,7 +12,7 @@ import {
   wrapText,
   type Ticks,
 } from "./format.js";
-import { exactSum, toUnits } from "./decimal.js";
+import { exactSum, toUnits, unitsNumber } from "./decimal.js";
 import { DIAGRAM_FONT } from "./palette.js";
 import {
   CHART_TYPE_NAME,
@@ -303,16 +303,13 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     const own = series.filter((s) => s.axis === axis);
     const vs: number[] = [];
     if (stacked)
+      // The stacks' ends added up exactly (#265 review 9: `0.1 + 0.2` reaches the same 0.3 as `0.15 + 0.15`).
       for (let i = 0; i < n; i++) {
-        let pos = 0;
-        let neg = 0;
-        for (const s of own) {
-          const v = s.values[i];
-          if (v === null || v === undefined) continue;
-          if (v >= 0) pos += v;
-          else neg += v;
-        }
-        vs.push(pos, neg);
+        const at = own.map((s) => s.values[i] ?? null);
+        vs.push(
+          unitsNumber(exactSum(at.filter((v) => v !== null && v >= 0)) ?? 0n),
+          unitsNumber(exactSum(at.filter((v) => v !== null && v < 0)) ?? 0n),
+        );
       }
     else for (const s of own) for (const v of s.values) if (v !== null) vs.push(v);
     const zero = own.some((s) => s.mark !== "line");
@@ -459,12 +456,12 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
           const v = s.values[i];
           return v !== null && v !== undefined && v !== 0 && Math.sign(v) === dir;
         });
-        let base = 0;
+        let base = 0n;
         own.forEach((s, k) => {
           const v = s.values[i]!;
-          const y0 = yl(base);
-          const y1 = yl(base + v);
-          base += v;
+          const y0 = yl(unitsNumber(base));
+          base += toUnits(v);
+          const y1 = yl(unitsNumber(base));
           const last = k === own.length - 1;
           // The gap: each segment after the first starts 2px further out.
           const start = k > 0 && Math.abs(y1 - y0) > 3 ? y0 - dir * 2 : y0;
@@ -1124,8 +1121,10 @@ function pie(spec: PieChart, width: number): ChartLayout {
   };
 }
 
+/** The drawing's accessible name: what it is called (`heading` — a title or a single series' name) and its kind. */
 function chartLabel(spec: InlineChart, what: string): string {
-  return `${spec.title ? `${spec.title} — ` : ""}${CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
+  const name = heading(spec);
+  return `${name ? `${name} — ` : ""}${CHART_TYPE_NAME[spec.type]} 차트, ${what}`;
 }
 
 /** Narrowest and widest drawings. */

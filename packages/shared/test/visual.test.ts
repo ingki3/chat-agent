@@ -460,7 +460,7 @@ describe("chart table, CSV and the SVG file", () => {
     expect(csvText(t.columns, t.rows)).toBe(
       '﻿항목,매출 (억 원)\r\n"\'=HYPERLINK(""x"")",-1.5\r\n"쉼표, ""따옴표""",1234567.891\r\n빈 값,\r\n',
     );
-    expect(chartTable(chart(SPECS.scatter)).columns).toEqual(["이름", "x", "y"]);
+    expect(chartTable(chart(SPECS.scatter)).columns).toEqual(["계열", "이름", "x", "y"]);
     expect(chartTable(chart(SPECS.pie)).rows[2]).toEqual(["기타", null, null]);
   });
 

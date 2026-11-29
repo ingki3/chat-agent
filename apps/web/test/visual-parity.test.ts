@@ -18,6 +18,7 @@ import {
 import Markdown from "../src/chat/Markdown.js";
 import { tipPlacement } from "../src/chat/visual/VisualBlock.js";
 import { markdownHtml } from "../../server/src/artifacts/markdown.js";
+import { answerText, missingUnits } from "../../server/src/citations/checker.js";
 
 /**
  * The same stored markdown in the app (react-markdown) and on the server's pages (micromark) — #265 review 2차: the
@@ -736,5 +737,97 @@ describe("review 8: visible source markers, a single series' name, list ancestry
     // No second bar of the card's own (an inset shadow) on screen.
     expect(vcss).not.toMatch(/cite-missing-block[^{]*\{[^}]*box-shadow/);
     expect(vcss).toMatch(/\.vz-chart \{\s*overflow: visible;/);
+  });
+});
+
+/** #265 review 9차의 회귀 사례. */
+describe("review 9: one citation rule for drawings, task items, exact stacks, names", () => {
+  const card = ["```stats", STAT, "```"].join("\n");
+  const tool = { type: "tool_call" as const, id: "t", name: "web_fetch", input: {} };
+  const tx = (text: string) => ({ type: "text" as const, text });
+  const missingOf = (parts: Parameters<typeof missingUnits>[1]) => {
+    const all = answerText(parts);
+    return missingUnits(all, parts).map((r) => all.slice(r.start, r.end));
+  };
+
+  it("a `출처:` line under a card in the text part after a tool call cites it (part boundaries as the screen's)", () => {
+    for (const lead of ["자료를 확인할게요.\n", "자료를 확인할게요."])
+      expect(
+        missingOf([tx(lead), tool, tx(`${card}\n출처: 분기 통계 [1]`)]),
+        JSON.stringify(lead),
+      ).not.toContain(card);
+  });
+
+  it("a sentence before a card with only a reference link `[분기 통계][1]` does not cite it", () => {
+    const parts = [tool, tx(`집계 근거는 [분기 통계][1].\n\n${card}\n\n[1]: https://example.org/report`)];
+    expect(missingOf(parts)).toContain(card);
+    // A visible marker there does.
+    expect(missingOf([tool, tx(`집계 근거는 분기 통계예요[1].\n\n${card}`)])).not.toContain(card);
+  });
+
+  it("streaming under list items of every kind: pending exactly when the next line would continue the fence", () => {
+    const cases = [
+      ["check box", "- [x] 집계", "  > ", "  > "],
+      ["strong", "- **집계**", "  > ", "  > "],
+      ["quote changing indentation", "  > - 집계", ">   > ", ">   > "],
+      ["tab indent", "- 집계", "\t> ", "\t> "],
+      ["extra fence indent", "-     예시", "  > ", "  > "],
+      ["blank list opening", "10.", "    > ", "    > "],
+      ["link definition first", "- [r]: https://example.org", "    > ", "  > "],
+      ["footnote", "자료[^a]\n\n[^a]: 집계", "    > ", "    > "],
+    ] as const;
+    for (const [name, first, prefix, tail] of cases) {
+      const t = [first, `${prefix}\`\`\`stats`, `${prefix}${STAT}`, tail].join("\n");
+      const closes = markdownHtml(`${t}\`\`\``).includes('class="vz vz-stats"');
+      const drawn = app(`${t}\`\`\``, true).includes('data-visual-state="drawn"');
+      expect(closes, name).toBe(drawn);
+      if (closes) expect(app(t, true), name).toContain('data-state="pending"');
+    }
+  });
+
+  it("stacks reaching the same total reach the same level (exact sums on the axis and the bars)", () => {
+    const ticks = (vals: number[]) => {
+      const spec = {
+        type: "stacked",
+        labels: ["1분기", "2분기"],
+        series: vals.map((x, i) => ({ name: `항목${i}`, values: [x, x] })),
+      };
+      const r = parseVisualBlock("chart", JSON.stringify(spec));
+      if (!r.ok) throw new Error(r.reason);
+      return chartLayout(r.block.spec as InlineChart, 360).axes[0]!.ticks;
+    };
+    expect(ticks([0.1, 0.2])).toEqual(ticks([0.15, 0.15]));
+  });
+
+  it("the accessible name says which measure a single series is; a scatter's table and CSV name its series", () => {
+    const bar = (name: string) =>
+      chartLayout(
+        {
+          type: "bar",
+          unit: "원",
+          labels: ["1분기", "2분기"],
+          series: [{ name, values: [120, 150] }],
+        } as InlineChart,
+        360,
+      ).label;
+    expect(bar("매출")).toContain("매출");
+    expect(bar("매출")).not.toBe(bar("영업이익"));
+    const csv = (name: string) => {
+      const t = chartTable({
+        type: "scatter",
+        series: [
+          {
+            name,
+            points: [
+              { x: 10, y: 40 },
+              { x: 20, y: 50 },
+            ],
+          },
+        ],
+      } as InlineChart);
+      return csvText(t.columns, t.rows);
+    };
+    expect(csv("강남점")).toContain("강남점");
+    expect(csv("강남점")).not.toBe(csv("성수점"));
   });
 });

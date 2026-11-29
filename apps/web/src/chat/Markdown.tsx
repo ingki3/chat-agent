@@ -117,23 +117,45 @@ type HastEl = {
  * `data-containers` on its `pre` (`l4,q`): what a streaming line must keep to still continue it.
  */
 export function rehypeFenceContainers() {
-  const walk = (node: HastEl, stack: string[]) => {
-    for (const c of node.children ?? []) {
-      if (c.type !== "element") continue;
-      let next = stack;
-      if (c.tagName === "li") {
-        const first = (c.children ?? []).find((k) => k.position?.start.column !== undefined);
-        const col = first?.position?.start.column;
-        if (col !== undefined) next = [...stack, `l${col - 1}`];
-      } else if (c.tagName === "blockquote" || (c.tagName === "aside" && c.properties?.dataCallout)) {
-        next = [...stack, "q"];
-      } else if (c.tagName === "pre") {
-        (c.properties ??= {}).dataContainers = stack.join(",");
+  return () => (tree: HastEl, file: { value?: unknown }) => {
+    const src = typeof file.value === "string" ? file.value : "";
+    const walk = (node: HastEl, stack: Container[]) => {
+      for (const c of node.children ?? []) {
+        if (c.type !== "element") continue;
+        let next = stack;
+        if (c.tagName === "li") {
+          const at = c.position?.start.offset;
+          if (at !== undefined) {
+            // The item's content column as markdown counts it (#265 review 9: a task item's `[x] ` is content, not
+            // indentation): its marker and the 1–4 spaces after it (one when the line goes on with more, or ends),
+            // from where its parents' content begins on its line.
+            const lineStart = Math.max(src.lastIndexOf("\n", at - 1), src.lastIndexOf("\r", at - 1)) + 1;
+            const before = src.slice(lineStart, at);
+            const parent = consumed(stack, before, false);
+            const m = /^([-*+]|\d{1,9}[.)])([ \t]*)/.exec(src.slice(at));
+            // A footnote's definition (shown as an item of the footnote list): its lines go on indented four columns.
+            if (!m && parent !== null && parent !== Infinity && /^\[\^[^\]\s]+\]:/.test(src.slice(at)))
+              next = [...stack, { kind: "list", col: before.length - parent + 4 }];
+            if (m && parent !== null && parent !== Infinity) {
+              const lead = before.length - parent; // the item's own indentation inside its parent (no tabs here)
+              const spaces = m[2]!.length;
+              const lineEnds = /^(?:[ \t]*)(?:\r|\n|$)/.test(src.slice(at + m[1]!.length));
+              const gap = lineEnds || spaces < 1 || spaces > 4 ? 1 : spaces;
+              next = [...stack, { kind: "list", col: lead + m[1]!.length + gap }];
+            }
+          }
+        } else if (c.tagName === "blockquote" || (c.tagName === "aside" && c.properties?.dataCallout)) {
+          next = [...stack, { kind: "quote" }];
+        } else if (c.tagName === "pre") {
+          (c.properties ??= {}).dataContainers = stack
+            .map((k) => (k.kind === "quote" ? "q" : `l${k.col}`))
+            .join(",");
+        }
+        walk(c, next);
       }
-      walk(c, next);
-    }
+    };
+    walk(tree, []);
   };
-  return () => (tree: HastEl) => walk(tree, []);
 }
 
 /** `data-containers` read back (`l4,q` → a list item at column 4, then a quote). */
@@ -157,8 +179,9 @@ function containerStack(prefix: string): Container[] {
     while (prefix[j] === " " && j - i < 3) j++;
     const list = /^([-*+]|\d{1,9}[.)])( {1,4}|$)/.exec(prefix.slice(j));
     if (list) {
+      // The content column relative to where this container began (its parents' content).
+      out.push({ kind: "list", col: j - i + list[0].length });
       i = j + list[0].length;
-      out.push({ kind: "list", col: i });
     } else if (prefix[j] === ">") {
       i = j + 1;
       if (prefix[i] === " ") i++;
@@ -173,25 +196,38 @@ function containerStack(prefix: string): Container[] {
  * container (a top-level `> ` after a list item's fence) or holds other text does not.
  */
 function continues(stack: readonly Container[], line: string): boolean {
+  return consumed(stack, line) !== null;
+}
+
+/**
+ * The column after `line` has passed through `stack`'s containers (a list item: its content column, counted from its
+ * parent's content, tabs to the next multiple of four; a quote: `>` after at most three spaces and one space after
+ * it) — `Infinity` when the line ends while still on them (still being written), null when it leaves one or holds
+ * other text.
+ */
+function consumed(stack: readonly Container[], line: string, rest = true): number | null {
   let i = 0;
+  let col = 0;
+  const adv = () => {
+    col = line[i] === "\t" ? col + 4 - (col % 4) : col + 1;
+    i++;
+  };
   for (const c of stack) {
+    const base = col;
     if (c.kind === "list") {
-      while (i < c.col && line[i] === " ") i++;
-      if (i === line.length) return true;
-      if (i < c.col) return false;
+      while (i < line.length && col - base < c.col && (line[i] === " " || line[i] === "\t")) adv();
+      if (i === line.length) return Infinity;
+      if (col - base < c.col) return null;
     } else {
-      let k = 0;
-      while (line[i] === " " && k < 3) {
-        i++;
-        k++;
-      }
-      if (i === line.length) return true;
-      if (line[i] !== ">") return false;
-      i++;
-      if (line[i] === " ") i++;
+      while (i < line.length && line[i] === " " && col - base < 3) adv();
+      if (i === line.length) return Infinity;
+      if (line[i] !== ">") return null;
+      adv();
+      if (line[i] === " " || line[i] === "\t") adv();
     }
   }
-  return !/\S/.test(line.slice(i));
+  if (rest && /\S/.test(line.slice(i))) return null;
+  return col;
 }
 
 function CodeBlock({

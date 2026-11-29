@@ -599,29 +599,37 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
  * `citationUnits` parses them), outside every link, link reference, image and definition — so a `[n]` there is
  * written text, not a link's label or address, an autolink (`<https://…/[1]>`) or code.
  */
-export function plainTextRanges(text: string): TextRange[] {
+export function plainTextRanges(text: string, partStarts: readonly number[] = [0]): TextRange[] {
   const out: TextRange[] = [];
-  let at = 0;
-  for (const block of splitBlocks(text)) {
-    const base = at;
-    at += block.length;
-    const walk = (n: Nodes) => {
-      if (
-        n.type === "link" ||
-        n.type === "linkReference" ||
-        n.type === "image" ||
-        n.type === "imageReference" ||
-        n.type === "definition" ||
-        n.type === "inlineCode" ||
-        n.type === "code"
-      )
-        return;
-      if (n.type === "text" && startOf(n) !== undefined && endOf(n) !== undefined)
-        out.push({ start: base + startOf(n)!, end: base + endOf(n)! });
-      if ("children" in n) for (const c of n.children) walk(c as Nodes);
-    };
-    walk(parseBlock(block));
-  }
+  // Each text part on its own, as the screen renders it (#265 review 9: a tool call between two parts is a boundary —
+  // joined, a card's fence would read as text after the first part's last line).
+  const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
+    (a, b) => a - b,
+  );
+  starts.forEach((start, k) => {
+    const part = text.slice(start, starts[k + 1] ?? text.length);
+    let at = start;
+    for (const block of splitBlocks(part)) {
+      const base = at;
+      at += block.length;
+      const walk = (n: Nodes) => {
+        if (
+          n.type === "link" ||
+          n.type === "linkReference" ||
+          n.type === "image" ||
+          n.type === "imageReference" ||
+          n.type === "definition" ||
+          n.type === "inlineCode" ||
+          n.type === "code"
+        )
+          return;
+        if (n.type === "text" && startOf(n) !== undefined && endOf(n) !== undefined)
+          out.push({ start: base + startOf(n)!, end: base + endOf(n)! });
+        if ("children" in n) for (const c of n.children) walk(c as Nodes);
+      };
+      walk(parseBlock(block));
+    }
+  });
   return out;
 }
 
@@ -857,12 +865,30 @@ export function uncitedUnits(
   text: string,
   units: readonly CitationUnit[] = citationUnits(text),
   markers: readonly CitationMarker[] = citationMarkers(text, units),
+  /**
+   * Where a marker is shown as a citation (the parser's plain text, part by part — `plainTextRanges(text,
+   * partStarts)`); computed from the whole text when not given. A drawn chart or card is cited only by these.
+   */
+  shown?: readonly TextRange[],
 ): TextRange[] {
   const cited = (r: TextRange) => markers.some((m) => m.start >= r.start && m.end <= r.end);
   const blocks = units.filter((u) => !u.inline);
-  let plain: TextRange[] | undefined;
+  let plain: readonly TextRange[] | undefined = shown;
+  /**
+   * The one rule for a drawn chart or card (#265 reviews 8–9): a marker the reader sees as a citation — in plain
+   * text, never a link's address or a reference link's label — in the sentence right before it or in the `출처:`
+   * line right under it.
+   */
+  const visiblyCited = (r: TextRange) => {
+    plain ??= plainTextRanges(text);
+    const inPlain = plain;
+    return markers.some(
+      (m) =>
+        m.start >= r.start && m.end <= r.end && inPlain.some((p) => m.start >= p.start && m.end <= p.end),
+    );
+  };
   const tableCited = (u: CitationUnit) => {
-    if (u.before && cited(u.before)) return true;
+    if (u.before && (u.visual ? visiblyCited(u.before) : cited(u.before))) return true;
     if (!u.after) return false;
     // Only the first line right under it (#265 review: a sentence that follows without a blank line is the same
     // paragraph, but not the caption).
@@ -872,19 +898,7 @@ export function uncitedUnits(
     // A chart or card's line is a `출처:` line only (#265 review 6: a `※` note under a card says something else) —
     // its whole first line, however long its links' addresses (review 7) — cited by a marker the reader sees there
     // (review 8): in its plain text, never inside a link's address or as a reference link's label (`[분기 통계][1]`).
-    if (u.visual) {
-      plain ??= plainTextRanges(text);
-      const shown = plain;
-      return (
-        SOURCE_LINE.test(t) &&
-        markers.some(
-          (m) =>
-            m.start >= range.start &&
-            m.end <= range.end &&
-            shown.some((p) => m.start >= p.start && m.end <= p.end),
-        )
-      );
-    }
+    if (u.visual) return SOURCE_LINE.test(t) && visiblyCited(range);
     // A table's caption keeps its 160-character limit.
     return t.length <= 160 && CAPTION.test(t) && cited(range);
   };

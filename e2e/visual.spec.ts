@@ -446,12 +446,26 @@ test("a tooltip taller than a short chart is shown whole: nothing around it clip
   };
   const { reply } = await answered(page, baseURL!, fence("chart", spec));
   const chart = reply.locator("[data-chart=hbar]");
+  // Text enlarged as a reader's minimum font size would (the default size leaves this tooltip a little shorter than
+  // the drawing): the tooltip must then run past the drawing, whole.
+  await page.addStyleTag({ content: ".vz-tip { font-size: 22px !important; }" });
   const hit = chart.getByTestId("chart-hit").first();
   if (isMobile) await hit.tap();
   else await hit.hover();
   const tip = chart.getByTestId("chart-tooltip");
   await expect(tip).toBeVisible();
   await expect(tip).toContainText("125,000원");
+  // The input does what it is for: the tooltip is taller than the drawing — and its own box is not capped or clipped.
+  const [tipBox, svgBox] = [
+    (await tip.boundingBox())!,
+    (await chart.getByTestId("chart-svg").boundingBox())!,
+  ];
+  expect(tipBox.height).toBeGreaterThan(svgBox.height);
+  const own = await tip.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { maxHeight: cs.maxHeight, overflowY: cs.overflowY, scroll: el.scrollHeight - el.clientHeight };
+  });
+  expect(own).toEqual({ maxHeight: "none", overflowY: "visible", scroll: 0 });
   // Every element around it in the answer that could clip (overflow other than visible) holds its last row whole.
   const clipped = await tip.evaluate((el) => {
     const row = el.lastElementChild!.getBoundingClientRect();

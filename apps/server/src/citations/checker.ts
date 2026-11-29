@@ -16,6 +16,7 @@ import {
   citationMarkers,
   sentenceEndMarkers,
   citationUnits,
+  plainTextRanges,
   uncitedUnits,
   unitSentences,
   type CitationUnit,
@@ -205,7 +206,9 @@ export function missingUnits(
 ): TextRange[] {
   const last = toolCallsAt(parts).at(-1) ?? Number.NEGATIVE_INFINITY;
   const ends = progressNoteEnds(parts);
-  const flagged = new Set(uncitedUnits(text, units, markers).map((r) => `${r.start}:${r.end}`));
+  // Shown markers part by part, as the screen draws them (a drawn chart or card is cited only by those, #265).
+  const shown = plainTextRanges(text, textPartStarts(parts));
+  const flagged = new Set(uncitedUnits(text, units, markers, shown).map((r) => `${r.start}:${r.end}`));
   const uncited = units.filter(
     (u) => !u.inline && flagged.has(`${u.start}:${u.end}`) && !isProgressNote(text, u, ends),
   );

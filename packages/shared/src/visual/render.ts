@@ -118,18 +118,11 @@ const head = (name: string, unit: string | undefined) => (unit ? `${name} (${uni
 /** The values behind a chart, as they were written (no rounding): what "표로 보기" and "CSV 저장" show. */
 export function chartTable(spec: InlineChart): ChartTable {
   if (spec.type === "scatter") {
-    const many = spec.series.length > 1;
+    // The series' name on every row, one series too (#265 review 9: a saved CSV says which group it measured).
     return {
-      columns: [
-        ...(many ? ["계열"] : []),
-        "이름",
-        head(spec.xLabel ?? "x", spec.xUnit),
-        head(spec.yLabel ?? "y", spec.unit),
-      ],
-      rows: spec.series.flatMap((s) =>
-        s.points.map((p) => [...(many ? [s.name] : []), p.label ?? null, p.x, p.y]),
-      ),
-      numeric: [...(many ? [false] : []), false, true, true],
+      columns: ["계열", "이름", head(spec.xLabel ?? "x", spec.xUnit), head(spec.yLabel ?? "y", spec.unit)],
+      rows: spec.series.flatMap((s) => s.points.map((p) => [s.name, p.label ?? null, p.x, p.y])),
+      numeric: [false, false, true, true],
     };
   }
   if (spec.type === "pie" || spec.type === "donut") {
