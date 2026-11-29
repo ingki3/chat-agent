@@ -17,6 +17,7 @@ import {
   MAX_SOURCE,
   prepareSource,
   renderDiagram,
+  svgWithBackground,
   type RenderResult,
   type SvgImage,
 } from "./mermaid.js";
@@ -302,7 +303,14 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
             <button
               type="button"
               data-testid="mermaid-save-svg"
-              onClick={() => saveBlob(new Blob([img.svg], { type: "image/svg+xml" }), "diagram.svg")}
+              onClick={() =>
+                saveBlob(
+                  new Blob([svgWithBackground(img.svg, diagramPalette(drawnDark).panel)], {
+                    type: "image/svg+xml",
+                  }),
+                  "diagram.svg",
+                )
+              }
             >
               SVG 저장
             </button>

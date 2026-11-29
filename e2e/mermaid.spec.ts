@@ -491,6 +491,135 @@ test("the app's colours (#200): the saved SVG's nodes and the PNG's background, 
   expect(problems).toEqual([]);
 });
 
+/** The contrast ratio of two `rgb(r, g, b)` colours (WCAG). */
+function contrast(a: string, b: string) {
+  const lum = (c: string) => {
+    const [r, g, bl] = c
+      .match(/[\d.]+/g)!
+      .slice(0, 3)
+      .map((v) => {
+        const x = Number(v) / 255;
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+      });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * bl!;
+  };
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x! + 0.05) / (y! + 0.05);
+}
+
+/**
+ * A saved SVG on a plain white page (as in a document): its background rectangle's colour, the computed colours of
+ * what the test names, and the colour of the page's pixel just inside the picture's top-left corner.
+ */
+async function onWhitePage(browser: Browser, svg: string) {
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  await p.setContent(`<!doctype html><body style="margin:20px;background:#ffffff">${svg}</body>`);
+  const found = await p.evaluate(() => {
+    const all = (sel: string, prop: "fill" | "stroke") =>
+      [...document.querySelectorAll(sel)].map((e) => getComputedStyle(e)[prop]);
+    const bgRect = document.querySelector("svg > rect[data-background]");
+    return {
+      background: bgRect ? getComputedStyle(bgRect).fill : null,
+      timelineLines: all(".lineWrapper line", "stroke"),
+      slices: all("path.pieCircle", "fill"),
+      sliceText: all("text.slice", "fill"),
+      pieTitle: all(".pieTitleText", "fill"),
+      legend: all(".legend text", "fill"),
+      vert: all(".vert", "stroke"),
+      vertText: all(".vertText", "fill"),
+    };
+  });
+  const shot = await p.screenshot({ clip: { x: 22, y: 22, width: 1, height: 1 } });
+  const corner = await p.evaluate(async (b64) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${b64}`;
+    await img.decode();
+    const c = document.createElement("canvas");
+    c.width = c.height = 1;
+    const g = c.getContext("2d")!;
+    g.drawImage(img, 0, 0);
+    const [r, gr, b] = g.getImageData(0, 0, 1, 1).data;
+    return `rgb(${r}, ${gr}, ${b})`;
+  }, shot.toString("base64"));
+  await ctx.close();
+  return { ...found, corner };
+}
+
+test("contrast in saved SVGs (#200 review): timeline lines, a twelve-slice pie, a gantt date marker; a dark SVG keeps its background on a white page", async ({
+  page,
+  baseURL,
+  browser,
+}) => {
+  await useAccount(page, MOM);
+  const problems = watchPage(page);
+  const conv = await newConversation(page.request, baseURL!, `대비 ${crypto.randomUUID().slice(0, 8)}`);
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto(`/c/${conv.id}`);
+  const slices = [
+    "식비",
+    "주거",
+    "교통",
+    "여가",
+    "저축",
+    "통신",
+    "보험",
+    "교육",
+    "의료",
+    "경조사",
+    "구독",
+    "기타",
+  ];
+  const sources = [
+    "timeline\n  title 연혁\n  section 초기\n    2021 : 이사\n    2022 : 입학\n  section 최근\n    2024 : 차\n    2025 : 졸업",
+    `pie title 지출\n${slices.map((s, i) => `  "${s}" : ${20 - i}`).join("\n")}`,
+    "gantt\n  title 이사\n  dateFormat YYYY-MM-DD\n  section 준비\n  짐 정리 :a1, 2026-11-01, 3d\n  계약 마감 :vert, v1, 2026-11-02, 0d\n  이삿날 :after a1, 2d",
+  ];
+  await send(page, `/mdecho\n${sources.map(fence).join("\n\n")}`);
+  const blocks = lastAssistant(page).getByTestId("mermaid");
+  await expect(blocks).toHaveCount(3);
+  for (const mode of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: mode });
+    const panel = rgb(PALETTE[mode].panel);
+    const saves = [];
+    for (let i = 0; i < 3; i++) {
+      await expect(blocks.nth(i)).toHaveAttribute("data-state", "diagram", { timeout: 15_000 });
+      await expect(blocks.nth(i)).toHaveAttribute("data-theme", mode, { timeout: 15_000 });
+      saves.push(await onWhitePage(browser, (await saved(page, blocks.nth(i), "svg")).toString("utf8")));
+    }
+    const [timeline, pie, gantt] = saves as [
+      Awaited<ReturnType<typeof onWhitePage>>,
+      Awaited<ReturnType<typeof onWhitePage>>,
+      Awaited<ReturnType<typeof onWhitePage>>,
+    ];
+    for (const s of saves) {
+      // The picture brings its own background: the drawing theme's panel colour, even on a white page.
+      expect(s.background, `${mode} background`).toBe(panel);
+      expect(s.corner, `${mode} corner pixel`).toBe(panel);
+    }
+    // Timeline: the axis and event lines are seen on the panel.
+    expect(timeline.timelineLines.length).toBeGreaterThan(0);
+    for (const c of timeline.timelineLines)
+      expect(contrast(c, panel), `${mode} timeline line ${c}`).toBeGreaterThanOrEqual(3);
+    // Pie: twelve different slices, each label readable on its slice; title and legend readable on the background.
+    expect(pie.slices).toHaveLength(12);
+    expect(new Set(pie.slices).size).toBe(12);
+    for (const t of new Set(pie.sliceText))
+      for (const f of pie.slices)
+        expect(contrast(t, f), `${mode} slice label ${t} on ${f}`).toBeGreaterThanOrEqual(4.5);
+    for (const t of [...pie.pieTitle, ...pie.legend])
+      expect(contrast(t, pie.background!), `${mode} title/legend ${t}`).toBeGreaterThanOrEqual(4.5);
+    expect(pie.pieTitle.length + pie.legend.length).toBeGreaterThan(1);
+    // Gantt: the date marker's line and label are seen on the panel.
+    expect(gantt.vert.length).toBeGreaterThan(0);
+    for (const c of gantt.vert)
+      expect(contrast(c, panel), `${mode} vert line ${c}`).toBeGreaterThanOrEqual(3);
+    for (const c of gantt.vertText)
+      expect(contrast(c, panel), `${mode} vert label ${c}`).toBeGreaterThanOrEqual(4.5);
+  }
+  expect(problems).toEqual([]);
+});
+
 test("at 390px: a wide diagram and its tools stay inside the answer and a family share's message; the share draws it without a fix button", async ({
   browser,
   baseURL,

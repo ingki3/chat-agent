@@ -142,19 +142,19 @@ function mix(a: string, b: string): string {
 }
 
 /**
- * Eight series colours (pie slices, mindmap branches) from the app's: accent, warn, ok, error, muted and the halfway
- * colours of three pairs of them. Strong on light (white text on them), soft on dark (dark text on them).
+ * Twelve series colours (pie slices — mermaid's pie uses twelve —, mindmap branches, timeline sections) from the app's:
+ * accent, warn, ok, error, muted, the halfway colours of three pairs of them, and the first four halfway to the text
+ * colour (darker on light, lighter on dark). Each one carries text in the panel colour at 4.5:1 or more (unit test).
  */
 export function seriesColors(p: DiagramPalette): string[] {
+  const base = [p.accent, p.warn, p.ok, p.error];
   return [
-    p.accent,
-    p.warn,
-    p.ok,
-    p.error,
+    ...base,
     p.muted,
     mix(p.accent, p.ok),
     mix(p.accent, p.error),
     mix(p.warn, p.ok),
+    ...base.map((c) => mix(c, p.fg)),
   ];
 }
 
@@ -162,7 +162,7 @@ export function seriesColors(p: DiagramPalette): string[] {
 export function themeVariables(dark: boolean): Record<string, string | boolean> {
   const p = diagramPalette(dark);
   const series = seriesColors(p);
-  // Text on a series colour: the panel colour (white on light, near-black on dark) reads on all eight.
+  // Text on a series colour: the panel colour (white on light, near-black on dark) reads on all twelve.
   const onSeries = p.panel;
   const v: Record<string, string | boolean> = {
     darkMode: dark,
@@ -250,6 +250,8 @@ export function themeVariables(dark: boolean): Record<string, string | boolean> 
     critBorderColor: p.error,
     gridColor: p.line,
     todayLineColor: p.warn,
+    // a date marked with `vert` (base's default is navy: invisible on the dark panel)
+    vertLineColor: p.warn,
     // pie
     pieTitleTextColor: p.fg,
     pieSectionTextColor: onSeries,
@@ -265,10 +267,28 @@ export function themeVariables(dark: boolean): Record<string, string | boolean> 
   // mindmap: the root (git0) in the accent, the branches (and timeline sections) in the series colours.
   v.git0 = p.accent;
   for (let i = 0; i < 12; i++) {
-    v[`cScale${i}`] = series[i % series.length]!;
+    v[`cScale${i}`] = series[i]!;
     v[`cScaleLabel${i}`] = onSeries;
   }
   return v;
+}
+
+/**
+ * The few things mermaid 12.3.0 draws in colours no theme variable reaches (#200 review):
+ * - an edge's label sits on the edge with a half transparent background, so the line shows through the text
+ *   ("아니오" crossed out) — made opaque;
+ * - a timeline's axis and event lines take the last section's label colour (the panel colour here: invisible) —
+ *   given the line colour instead;
+ * - a gantt's grid lines are drawn in `currentColor` (black, whatever the theme) — given the app's border colour,
+ *   faint guides as in its tables.
+ */
+export function themeCSS(dark: boolean): string {
+  const p = diagramPalette(dark);
+  return [
+    ".edgeLabel rect { opacity: 1; }",
+    `.lineWrapper line { stroke: ${p.muted}; }`,
+    `.grid .tick line { stroke: ${p.line}; }`,
+  ].join(" ");
 }
 
 /** The config every drawing uses: the app decides theme, look, layout and security, never the diagram. */
@@ -297,9 +317,7 @@ export function mermaidConfig(dark: boolean): Record<string, unknown> {
     logLevel: "fatal",
     theme: "base",
     look: "neo",
-    // An edge's label sits on the edge: mermaid draws its background half transparent, so the line shows through
-    // the text ("아니오" crossed out); an opaque one keeps the label readable.
-    themeCSS: ".edgeLabel rect { opacity: 1; }",
+    themeCSS: themeCSS(dark),
     darkMode: dark,
     fontFamily: DIAGRAM_FONT,
     themeVariables: themeVariables(dark),
