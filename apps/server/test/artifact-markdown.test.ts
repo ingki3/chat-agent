@@ -99,24 +99,10 @@ describe("markdown artifact pages", () => {
     expect(screen).toContain(".md{word-break:keep-all}");
     expect(screen).toContain(".md :is(th,td){overflow-wrap:break-word;word-break:keep-all}");
     expect(screen).toContain(".md :is(th,td) code{overflow-wrap:break-word}");
-    expect(screen).toContain(".md .nobr{white-space:nowrap}");
     // Outside the screen block (print, the PDF export): as before.
     const rest = MARKDOWN_STYLE.replace(/@media screen\{.*\}$/, "");
     expect(rest).not.toContain("keep-all");
     expect(rest).not.toContain("break-word;");
     expect(rest).toContain("overflow-wrap:anywhere}");
-  });
-
-  it("keeps hyphen-joined names in a table cell whole, never in math or outside a table (#261)", () => {
-    const html = markdownHtml(
-      "| 모델 | 값 |\n|---|---:|\n| Raon-1 mini | $a-b$ 2026-11 |\n\nRaon-1 [x-y](https://e.x/a-b) 문단",
-    );
-    expect(html).toContain('<td><span class="nobr">Raon-1</span> mini</td>');
-    expect(html).toMatch(
-      /<td align="right"><span class="math[\s\S]*<\/math><\/span><\/span> <span class="nobr">2026-11<\/span><\/td>/,
-    );
-    expect(html).toContain('<annotation encoding="application/x-tex">a-b</annotation>');
-    expect(html).toContain('<p>Raon-1 <a href="https://e.x/a-b">x-y</a> 문단</p>');
-    expect(html.match(/class="nobr"/g)).toHaveLength(2);
   });
 });

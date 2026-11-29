@@ -1408,8 +1408,8 @@ label.inline {
  * An answer's table (a markdown table, a finance table part, #261): a cell folds at word boundaries only —
  * `break-word`, unlike `anywhere`, does not shrink a cell's minimum width to one letter ("371. / 8") — so a table
  * too wide for the answer scrolls sideways in its wrapper. Numbers never fold. Inline code in a cell follows the
- * cell (a markdown artifact's code wraps `anywhere` in its paragraphs). `.nobr`: a hyphen-joined name or date
- * ("Raon-1", "2026-11"), which Chrome would otherwise break after its hyphen (`chat/table-tokens.ts`).
+ * cell (a markdown artifact's code wraps `anywhere` in its paragraphs). A break right after a hyphen ("Raon- / 1")
+ * is an ordinary word boundary (CSS only, no markup change).
  */
 .md .tablewrap :is(th, td),
 .tablewrap.table-part :is(th, td),
@@ -1418,8 +1418,7 @@ label.inline {
   word-break: keep-all;
 }
 .md .tablewrap .num,
-.tablewrap.table-part .num,
-.md .tablewrap .nobr {
+.tablewrap.table-part .num {
   white-space: nowrap;
 }
 /* A long table (a finance table part, #31) scrolls inside the answer, header kept in view. */

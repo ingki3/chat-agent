@@ -5,7 +5,8 @@ import { MOM, csrf, newConversation, newMember, sendMessage as send, signIn, use
 /**
  * Line breaking of an answer (#261): Korean breaks only at spaces (never "모으 / 실"), a run with no break at all (a
  * long URL, unspaced Korean, a code string) is cut only where it would overflow, an answer's table folds its cells
- * at words only ("371.8", "Raon-1", "mini" each on one line) and scrolls sideways when it is too wide — in the chat,
+ * at words only ("371.8", "mini" each on one line; "Raon-1" at most right after its hyphen, an ordinary break
+ * opportunity — CSS only, the markup unchanged) and scrolls sideways when it is too wide — in the chat,
  * the family share view, a markdown artifact in the app and its public link. Measured with the text's own line
  * boxes (Range rects), on a phone width of 390 CSS px and on the desktop. Answers come from the FakeRuntime's
  * `/mdecho` (the markdown as typed). Synthetic text only.
@@ -73,9 +74,47 @@ function lineCounts(el: Element, texts: string[]): number[] {
 }
 
 /**
+ * In the page: where each occurrence of each text of `texts` in `el` moves to the next line, as "before/after" of
+ * that text ("Raon-/1"); none when it stays on one line. Self-contained.
+ */
+function cutsIn(el: Element, texts: string[]): string[] {
+  const nodes: Text[] = [];
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
+  const all = nodes.map((n) => n.data).join("");
+  const at = (i: number): [Text, number] => {
+    let k = i;
+    for (const n of nodes) {
+      if (k < n.data.length) return [n, k];
+      k -= n.data.length;
+    }
+    throw new Error("out of range");
+  };
+  const top = (i: number) => {
+    const [n, k] = at(i);
+    const r = document.createRange();
+    r.setStart(n, k);
+    r.setEnd(n, k + 1);
+    return [...r.getClientRects()].find((x) => x.width > 0)?.top ?? NaN;
+  };
+  const cuts: string[] = [];
+  for (const t of texts) {
+    let found = 0;
+    for (let i = all.indexOf(t); i >= 0; i = all.indexOf(t, i + 1)) {
+      found++;
+      for (let j = 1; j < t.length; j++)
+        if (Math.abs(top(i + j) - top(i + j - 1)) > 4) cuts.push(`${t.slice(0, j)}/${t.slice(j)}`);
+    }
+    if (!found) cuts.push(`missing:${t}`);
+  }
+  return cuts;
+}
+
+/**
  * In the page: every place where `el`'s text moves to the next line between two letters or digits — a word cut in
  * the middle ("모으 / 실"). A break at a space or next to punctuation ("텍스트 / +이미지") is a word boundary; a
- * number or name with punctuation inside ("371.8", "Raon-1") is measured whole with `lineCounts`. Self-contained.
+ * number or name with punctuation inside ("371.8", "Raon-1") is measured with `lineCounts` / `cutsIn`.
+ * Self-contained.
  */
 function midWordBreaks(el: Element): string[] {
   const chars: { ch: string; top: number }[] = [];
@@ -115,6 +154,12 @@ function linesInside(el: Element, box: Element): { lines: number; outside: numbe
   };
 }
 
+/** `Raon-1`, `2026-11`, `2026-09` in `el`: on one line, or cut right after the hyphen only. */
+async function expectHyphenCutsOnly(el: Locator) {
+  const cuts = await el.evaluate(cutsIn, ["Raon-1", "2026-11", "2026-09"]);
+  expect(cuts.filter((c) => !/^[^/]*-\/[^/]+$/.test(c))).toEqual([]);
+}
+
 const noSideOverflow = (el: Locator) => el.evaluate((e) => e.scrollWidth - e.clientWidth);
 
 /** Scrolls `wrap` sideways and back: how far it went (0 when it cannot scroll). */
@@ -145,8 +190,10 @@ async function checkAnswer(md: Locator, scroller: Locator, phone: boolean) {
   }
   // The table: numbers and short English never split; too wide for a phone, it scrolls in its wrapper.
   const wrap = md.locator(".tablewrap");
-  const whole = ["371.8", "Raon-1", "mini", "402.5", "1,284.5", "2026-11", "텍스트", "이미지", "스탠더드"];
+  const whole = ["371.8", "mini", "402.5", "1,284.5", "텍스트", "이미지", "스탠더드"];
   expect(await wrap.evaluate(lineCounts, whole)).toEqual(whole.map(() => 1));
+  // Hyphen-joined: a break, if any, only right after the hyphen — never "Rao/n-1" or "202/6-11".
+  await expectHyphenCutsOnly(wrap);
   for (const cell of await wrap.locator("td, th").all())
     expect(await cell.evaluate(midWordBreaks)).toEqual([]);
   if (phone) expect(await sideScroll(wrap)).toBeGreaterThan(0);
@@ -235,7 +282,8 @@ async function checkDoc(md: Locator) {
   const cell = md.locator("td code");
   expect(await cell.evaluate(lineCounts, [CODE])).toEqual([1]);
   const tables = md.locator("table");
-  expect(await tables.first().evaluate(lineCounts, ["371.8", "Raon-1", "mini"])).toEqual([1, 1, 1]);
+  expect(await tables.first().evaluate(lineCounts, ["371.8", "mini"])).toEqual([1, 1]);
+  await expectHyphenCutsOnly(tables.first());
 }
 
 test("a markdown artifact, in the app and by its public link: the same wrapping on screen; print unchanged (#261)", async ({

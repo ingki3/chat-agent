@@ -24,44 +24,14 @@ export function markdownHtml(markdown: string): string {
     ],
   });
   // Every `<img` in the output is micromark's own (raw HTML is escaped), with its attributes escaped.
-  return nobrInCells(
-    html.replace(IMG, (_, src: string, alt: string) =>
-      src
-        ? `<a href="${src}" class="imglink">🖼 ${alt || "그림"}</a>`
-        : `<span class="badlink">🖼 ${alt || "그림"}</span>`,
-    ),
+  return html.replace(IMG, (_, src: string, alt: string) =>
+    src
+      ? `<a href="${src}" class="imglink">🖼 ${alt || "그림"}</a>`
+      : `<span class="badlink">🖼 ${alt || "그림"}</span>`,
   );
 }
 
 const IMG = /<img src="([^"]*)" alt="([^"]*)"(?: title="[^"]*")? \/>/g;
-
-/** A table cell of micromark's output (cells never nest; raw HTML is escaped, so every tag here is its own). */
-const CELL = /(<t[dh](?: [^>]*)?>)([\s\S]*?)(<\/t[dh]>)/g;
-/** Letters or digits joined by hyphens, with no space (as the app's `chat/table-tokens.ts`). */
-const HYPHEN_JOINED = /[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+/g;
-
-/**
- * Hyphen-joined names and dates in a table cell ("Raon-1", "2026-11") in a `nobr` span (#261, as in the app):
- * Chrome breaks after a hyphen even where the cell folds at words only, and no CSS turns that off. Only text
- * between tags, never math; display only (`nobr` is styled on screen).
- */
-function nobrInCells(html: string): string {
-  return html.replace(CELL, (_, open: string, inner: string, close: string) => {
-    let math = 0;
-    const text = inner
-      .split(/(<[^>]*>)/)
-      .map((seg) => {
-        if (seg.startsWith("<")) {
-          if (/^<math\b/.test(seg)) math++;
-          else if (seg === "</math>") math--;
-          return seg;
-        }
-        return math ? seg : seg.replace(HYPHEN_JOINED, '<span class="nobr">$&</span>');
-      })
-      .join("");
-    return open + text + close;
-  });
-}
 
 /** Styles of a rendered markdown page (light and dark, as the server's other pages). */
 export const MARKDOWN_STYLE =
@@ -77,7 +47,7 @@ export const MARKDOWN_STYLE =
   ".md th{position:static}.md img{max-width:100%}.md .math-display{overflow:auto;margin:0 0 12px}" +
   ".md a{color:#2f6fb0}.md hr{border:0;border-top:1px solid #8886;margin:16px 0}" +
   // On screen as in the app (#261): Korean breaks only at spaces; a table cell folds at words only (its minimum
-  // width never shrinks to one letter), so a wide table scrolls; inline code in a cell follows the cell; a
-  // hyphen-joined name stays whole. Print and the PDF export keep their layout.
+  // width never shrinks to one letter), so a wide table scrolls; inline code in a cell follows the cell.
+  // Print and the PDF export keep their layout.
   "@media screen{.md{word-break:keep-all}.md :is(th,td){overflow-wrap:break-word;word-break:keep-all}" +
-  ".md :is(th,td) code{overflow-wrap:break-word}.md .nobr{white-space:nowrap}}";
+  ".md :is(th,td) code{overflow-wrap:break-word}}";

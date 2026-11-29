@@ -13,7 +13,6 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { splitBlocks } from "./blocks.js";
-import { rehypeTableTokens } from "./table-tokens.js";
 import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
@@ -158,13 +157,10 @@ const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
   remarkMath,
   remarkHtmlAsText,
 ];
-type Rehype = NonNullable<ComponentProps<typeof ReactMarkdown>["rehypePlugins"]>;
-const baseRehype: Rehype = [
+const rehypePlugins: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
   [rehypeKatex, { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" }],
   [rehypeHighlight, { detect: false }],
 ];
-// Last (#261): it only wraps text, after everything that reads text or its source positions.
-const rehypePlugins: Rehype = [...baseRehype, rehypeTableTokens];
 
 /**
  * Citation markers of a finished answer (#25): which `[n]` are citations, and how one is drawn. Without it the
@@ -200,12 +196,11 @@ export const MarkdownBlock = memo(function MarkdownBlock({
               ...(cite.missing?.length && cite.markId
                 ? [rehypeMissingMarks(cite.missing, offset, offset + text.length, cite.markId)]
                 : []),
-              ...baseRehype,
+              ...(rehypePlugins ?? []),
               rehypeCitationMarkers(
                 cite.numbers,
                 cite.markers ? { offset, markers: cite.markers, source: text } : undefined,
               ),
-              rehypeTableTokens,
             ],
             components: {
               ...components,
