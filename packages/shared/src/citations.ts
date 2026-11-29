@@ -697,6 +697,8 @@ export function sentenceEndMarkers(
  * A line right after a table that says where it is from: `출처: …`, `(자료: …)`, `※ …`, `표 1. …`, `표 1 전형별 인원`.
  */
 const CAPTION = /^[\s*_(（[]*(?:(?:출처|자료|근거|source|표)\s*[:：.)\]]|표\s*\d+(?=[\s:：.)\]]))|^\s*※/iu;
+/** The line under a drawn chart or card that cites it: `출처: …` (or `(출처: …)`, `**출처:** …`) only. */
+const SOURCE_LINE = /^[\s*_(（[]*출처\s*[:：]/u;
 
 /**
  * Opinion framing (#202, `common@11`): a sentence that says itself it is the assistant's own judgement — it starts
@@ -742,9 +744,11 @@ export function sentenceSpans(t: string): TextRange[] {
   };
   for (let i = 0; i < t.length;) {
     const ch = t[i]!;
-    if (ch === "\n") {
+    // A line break of any kind (LF, CRLF, CR — #265 review 6) ends a sentence; offsets stay the text's own.
+    if (ch === "\n" || ch === "\r") {
       push(i);
-      start = ++i;
+      i += ch === "\r" && t[i + 1] === "\n" ? 2 : 1;
+      start = i;
       continue;
     }
     if (TERMINAL.test(ch) && !(ch === "." && WORD.test(t[i - 1] ?? "") && WORD.test(t[i + 1] ?? ""))) {
@@ -814,7 +818,7 @@ function endsPart(text: string, start: number, end: number): boolean {
  */
 export function unitSentences(t: string): string[] {
   return t
-    .split(/\r?\n/u)
+    .split(/\r\n|\r|\n/u)
     .flatMap((raw) => {
       const quoted = raw.replace(/^[\s>]+/u, "");
       const item = LIST_MARKER.exec(quoted);
@@ -863,8 +867,10 @@ export function uncitedUnits(
     // paragraph, but not the caption).
     const line = /^[^\r\n]*/.exec(text.slice(u.after.start, u.after.end))![0];
     const t = line.trim();
+    // A chart or card's line is a `출처:` line only (#265 review 6: a `※` note under a card says something else).
+    const caption = u.visual ? SOURCE_LINE : CAPTION;
     return (
-      t.length <= 160 && CAPTION.test(t) && cited({ start: u.after.start, end: u.after.start + line.length })
+      t.length <= 160 && caption.test(t) && cited({ start: u.after.start, end: u.after.start + line.length })
     );
   };
   return blocks

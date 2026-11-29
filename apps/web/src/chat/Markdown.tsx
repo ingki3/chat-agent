@@ -89,16 +89,39 @@ function hastText(node: HastNode | undefined): string {
  */
 export function openEnd(block: string, start: number, end: number): boolean {
   const lineStart = Math.max(block.lastIndexOf("\n", start - 1), block.lastIndexOf("\r", start - 1)) + 1;
-  // What every line of the fence starts with: its opening line's prefix, list markers as indentation.
-  const prefix = block.slice(lineStart, start).replace(/[-*+]|\d{1,9}[.)]/g, (m) => " ".repeat(m.length));
+  // The fence's containers, from its opening line: how many quotes deep, and the list indentation inside them.
+  const open = containers(
+    block.slice(lineStart, start).replace(/[-*+]|\d{1,9}[.)]/g, (m) => " ".repeat(m.length)),
+  );
   let parts = block.slice(end).split(/\r\n|\r|\n/);
   if (!(end > 0 && /[\r\n]/.test(block[end - 1]!))) {
     if (/\S/.test(parts[0]!)) return false; // the rest of the block's own last line
     parts = parts.slice(1);
   }
   if (parts.length > 1) return false; // a whole line after the block
-  const line = parts[0] ?? "";
-  return prefix.startsWith(line) || (line.startsWith(prefix) && !/\S/.test(line.slice(prefix.length)));
+  // The line being written: only container prefixes so far, never deeper quotes than the fence's (#265 review 6:
+  // ` > ` is the same quote — up to three spaces may come before each `>`).
+  const line = containers(parts[0] ?? "");
+  return line !== null && open !== null && line.depth <= open.depth;
+}
+
+/**
+ * A line start read as markdown containers: quote markers (`>`, each after at most three spaces, one space after it
+ * belonging to the marker) and the whitespace after them. Null when anything else is there.
+ */
+function containers(s: string): { depth: number; indent: number } | null {
+  let i = 0;
+  let depth = 0;
+  for (;;) {
+    let j = i;
+    while (j < s.length && j - i < 3 && s[j] === " ") j++;
+    if (s[j] !== ">") break;
+    depth++;
+    i = j + 1;
+    if (s[i] === " " || s[i] === "\t") i++;
+  }
+  const rest = s.slice(i);
+  return /\S/.test(rest) ? null : { depth, indent: rest.length };
 }
 
 function CodeBlock({

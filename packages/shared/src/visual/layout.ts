@@ -632,7 +632,9 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const plotL = leftOf(tl0);
   const plotR = width - PAD - Math.max(endW, textWidth(tl0.at(-1)!, TICK) / 2);
   const plotW = Math.max(40, plotR - plotL);
-  const cap = axisCaption(spec.yLabel ?? spec.xLabel, spec.unit);
+  // Above the category labels: what they are (`xLabel` — the categories, no unit); under the value ticks: the values'
+  // name and unit (`yLabel`, `unit` — #265 review 6: the unit was put on the category name).
+  const cap = spec.xLabel ?? "";
   if (cap)
     shapes.push({
       k: "text",
@@ -713,12 +715,17 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
     });
   });
   let bottom = plotBottom + 22;
-  if (spec.xLabel && spec.yLabel) {
+  const valueCap = axisCaption(spec.yLabel, spec.unit);
+  if (valueCap) {
     shapes.push({
       k: "text",
       x: n1(plotL + plotW / 2),
       y: n1(bottom + 10),
-      t: fitText(spec.xLabel, TICK, plotW),
+      t: fitText(
+        valueCap,
+        TICK,
+        Math.min(plotW, 2 * Math.min(plotL + plotW / 2, width - plotL - plotW / 2) - 4),
+      ),
       size: TICK,
       fill: "muted",
       anchor: "middle",
@@ -867,10 +874,20 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
       shapes.push({ k: "text", x: n1(x), y: n1(y), t, size: TICK, fill: "fg", anchor });
     }
   }
-  for (const p of pts) {
+  // Hover targets: 9px round each point, but never more than half the way to its nearest neighbour — so the centre of
+  // every drawn point is that point's own target (#265 review 6: a neighbour's larger target covered it).
+  const at = pts.map((p) => [X(p.x), Y(p.y)] as const);
+  const reach = at.map(([x, y], i) => {
+    let near = Infinity;
+    at.forEach(([u, v], j) => {
+      if (j !== i) near = Math.min(near, Math.hypot(u - x, v - y));
+    });
+    return Math.max(1, Math.min(9, near / 2 - 0.1));
+  });
+  for (const [i, p] of pts.entries()) {
     const s = spec.series[p.si]!;
     hits.push({
-      area: { k: "circle", cx: n1(X(p.x)), cy: n1(Y(p.y)), r: 9 },
+      area: { k: "circle", cx: n1(at[i]![0]), cy: n1(at[i]![1]), r: n1(reach[i]!) },
       tip: {
         title: p.label ?? s.name,
         rows: [

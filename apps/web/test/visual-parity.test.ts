@@ -11,6 +11,7 @@ import {
   svgMarkup,
   textWidth,
   uncitedUnits,
+  citationUnits,
   type InlineChart,
 } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
@@ -472,5 +473,100 @@ describe("review 5: near-full slices, edge labels, exact shares, list fences, un
       expect(markdownHtml(doc)).toContain("그리지 못했어요");
       expect(uncitedUnits(doc)).toHaveLength(0);
     }
+  });
+});
+
+/** #265 review 6차의 회귀 사례. */
+describe("review 6: source lines, scatter targets, indented quotes, CR sentences, hbar captions", () => {
+  const card = ["```stats", STAT, "```"].join("\n");
+  const missing = (t: string) => uncitedUnits(t).map((r) => t.slice(r.start, r.end));
+
+  it("only a `출처:` line under a card cites it — a `※` note does not", () => {
+    expect(missing(`${card}\n\n출처: 통계[1]`)).toEqual([]);
+    expect(missing(`${card}\n\n사무실은 금요일에 문을 닫습니다[1].`)).toContain(card);
+    expect(missing(`${card}\n\n※ 사무실은 금요일에 문을 닫습니다[1].`)).toContain(card);
+    // A table keeps its own captions (`※`, `표 1.` …).
+    const table = "| a | b |\n|---|---|\n| 1 | 2 |";
+    expect(missing(`${table}\n\n※ 자료: 통계[1]`)).toEqual([]);
+  });
+
+  it("the centre of every drawn scatter point is that point's own hover target (app and server)", () => {
+    const s = {
+      type: "scatter",
+      series: [
+        {
+          name: "측정",
+          points: [
+            { x: 0, y: 0 },
+            { x: 40, y: 5, label: "A" },
+            { x: 43, y: 5, label: "B" },
+            { x: 100, y: 10 },
+          ],
+        },
+      ],
+    };
+    const r = parseVisualBlock("chart", JSON.stringify(s));
+    if (!r.ok) throw new Error(r.reason);
+    const l = chartLayout(r.block.spec as InlineChart, 360);
+    for (const [i, h] of l.hits.entries()) {
+      const c = h.area as { cx: number; cy: number };
+      const covering = l.hits
+        .map((o, j) => ({ j, a: o.area as { cx: number; cy: number; r: number } }))
+        .filter(({ a }) => Math.hypot(a.cx - c.cx, a.cy - c.cy) <= a.r);
+      expect(
+        covering.map((x) => x.j),
+        `point ${i}`,
+      ).toEqual([i]);
+    }
+    const svg = svgMarkup(l, () => "#000", { titles: true });
+    const targets = [
+      ...svg.matchAll(
+        /<circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)" style="fill:transparent"><title>([^\n<]+)/g,
+      ),
+    ];
+    expect(targets.map((m) => m[4])).toEqual(["측정", "A", "B", "측정"]);
+  });
+
+  it("streaming: an indented ` > ` is the same quote — still pending until its closing fence", () => {
+    const live = ["> ```stats", `> ${STAT}`, " > "].join("\n");
+    expect(app(live, true)).toContain('data-state="pending"');
+    expect(app(`${live}\`\`\``, true)).toContain('data-visual-state="drawn"');
+    expect(markdownHtml(`${live}\`\`\``)).toContain('class="vz vz-stats"');
+    // Back out of the quote (a new top-level paragraph line has begun): ended.
+    expect(app(["> ```stats", `> ${STAT}`, "", ""].join("\n"), true)).toContain("닫히지 않았어요");
+  });
+
+  it("the sentence right before a card: LF, CRLF and CR read alike", () => {
+    for (const nl of ["\n", "\r\n", "\r"]) {
+      const block = card.replaceAll("\n", nl);
+      const t = ["지난달 결과[1]", "이번 달 매출", "", block].join(nl);
+      expect(
+        citationUnits(t).some((u) => u.visual === "stats"),
+        JSON.stringify(nl),
+      ).toBe(true);
+      expect(missing(t), JSON.stringify(nl)).toEqual([block]);
+    }
+  });
+
+  it("a horizontal bar names its categories without the value unit; the unit goes with the values", () => {
+    const s = {
+      type: "hbar",
+      labels: ["1분기", "2분기"],
+      xLabel: "분기",
+      unit: "원",
+      series: [{ name: "매출", values: [120, 150] }],
+    };
+    const r = parseVisualBlock("chart", JSON.stringify(s));
+    if (!r.ok) throw new Error(r.reason);
+    expect(chartTable(r.block.spec as InlineChart).columns).toEqual(["분기", "매출 (원)"]);
+    const texts = chartLayout(r.block.spec as InlineChart, 360)
+      .shapes.filter((x) => x.k === "text")
+      .map((x) => (x as { t: string }).t);
+    expect(texts).toContain("분기");
+    expect(texts).toContain("단위: 원");
+    expect(texts).not.toContain("분기 (원)");
+    const html = markdownHtml(fence("chart", JSON.stringify(s)));
+    expect(html).not.toContain(">분기 (원)</text>");
+    expect(html).toContain(">단위: 원</text>");
   });
 });
