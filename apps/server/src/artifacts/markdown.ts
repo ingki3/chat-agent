@@ -47,7 +47,11 @@ export const MARKDOWN_STYLE =
   ".md th{position:static}.md img{max-width:100%}.md .math-display{overflow:auto;margin:0 0 12px}" +
   ".md a{color:#2f6fb0}.md hr{border:0;border-top:1px solid #8886;margin:16px 0}" +
   // On screen as in the app (#261): Korean breaks only at spaces; a table cell folds at words only (its minimum
-  // width never shrinks to one letter), so a wide table scrolls; inline code in a cell follows the cell.
+  // width never shrinks to one letter), so a wide table scrolls; inline code in a cell follows the cell; inline
+  // math wider than the page scrolls inside itself, on the text's baseline (where `baseline-source` is known).
   // Print and the PDF export keep their layout.
   "@media screen{.md{word-break:keep-all}.md :is(th,td){overflow-wrap:break-word;word-break:keep-all}" +
-  ".md :is(th,td) code{overflow-wrap:break-word}}";
+  ".md :is(th,td) code{overflow-wrap:break-word}" +
+  "@supports (baseline-source:last){.md .math-inline{display:inline-block;max-width:100%;overflow-x:auto;" +
+  "overflow-y:hidden;baseline-source:last;box-sizing:border-box;padding:7px 3px 7px 0;" +
+  "margin:-7px -3px -7px 0}}}";

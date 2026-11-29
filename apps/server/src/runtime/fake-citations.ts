@@ -214,6 +214,37 @@ export const CITATION_SCENARIOS = {
     ].join("\n"),
   },
   /**
+   * Lists whose items are flagged (#261): a numbered list continuing at 100 (three-digit markers), a nested item,
+   * years as numbers (four digits) and a list resumed at 3 (one digit, its indent as any short list's) — the bar
+   * must stay outside each item's marker.
+   */
+  lists: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "cite", input: { sourceId: "$0.sourceId", snippet: "메모리 가격 회복이 증가를 이끌었다" } },
+    ],
+    answer: [
+      "### 이어지는 목록",
+      "",
+      "100. 메모리 가격 회복이 증가를 이끌었어요[1]",
+      "101. 업계는 내년에도 두 자릿수 증가를 예상해요",
+      "",
+      "- 증가의 배경은 메모리 가격이에요[1]",
+      "  - 미국 수출 비중이 가장 컸어요",
+      "",
+      "연도별로 보면:",
+      "",
+      "2025. 지난해 수출은 메모리 가격 회복 덕에 늘었어요[1]",
+      "2026. 올해도 증가가 이어질 것으로 예상돼요",
+      "",
+      "이어서 정리하면:",
+      "",
+      "3. 생산량도 메모리 가격 회복으로 늘었어요[1]",
+      "",
+      "※ 이 답변은 공개 보도를 바탕으로 했어요.",
+    ].join("\n"),
+  },
+  /**
    * A follow-up that cites pages fetched in an earlier answer of the same conversation (after `conflict`): found
    * with sources_list, checked again against the stored text. `[3]` was never cited in this answer.
    */

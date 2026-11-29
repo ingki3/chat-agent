@@ -99,6 +99,7 @@ describe("markdown artifact pages", () => {
     expect(screen).toContain(".md{word-break:keep-all}");
     expect(screen).toContain(".md :is(th,td){overflow-wrap:break-word;word-break:keep-all}");
     expect(screen).toContain(".md :is(th,td) code{overflow-wrap:break-word}");
+    expect(screen).toContain("@supports (baseline-source:last){.md .math-inline{display:inline-block;");
     // Outside the screen block (print, the PDF export): as before.
     const rest = MARKDOWN_STYLE.replace(/@media screen\{.*\}$/, "");
     expect(rest).not.toContain("keep-all");

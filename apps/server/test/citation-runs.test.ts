@@ -183,6 +183,14 @@ function expectScenario(name: CitationScenarioName | "reuse-fresh", r: Result, l
         "미국 수출 비중이 가장 컸어요.",
       ]);
       break;
+    case "lists":
+      // #261: the uncited item of a list continuing at 100 and an uncited nested item.
+      expect(statuses(r), label).toEqual([[1, "verified"]]);
+      expect(missingText(r), label).toEqual([
+        "101. 업계는 내년에도 두 자릿수 증가를 예상해요",
+        "- 미국 수출 비중이 가장 컸어요",
+      ]);
+      break;
     case "reuse":
       // Pages of the earlier answer, checked again; [3] was never cited in this answer.
       expect(statuses(r), label).toEqual([
@@ -237,7 +245,7 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     const c = app.conversations!.create(f.users.owner.id);
     expectScenario("conflict", await send(f.cookies.owner, c.id, "/cite conflict"));
     expectScenario("reuse", await send(f.cookies.owner, c.id, "/cite reuse"));
-    for (const name of ["insufficient", "partial", "advice"] as const) {
+    for (const name of ["insufficient", "partial", "advice", "lists"] as const) {
       const conv = app.conversations!.create(f.users.owner.id);
       expectScenario(name, await send(f.cookies.owner, conv.id, `/cite ${name}`));
     }

@@ -1182,10 +1182,15 @@ label.inline {
 /*
  * Line breaking of an answer (#261): Korean breaks only at spaces (`keep-all` — never "모으 / 실"); a run with no
  * break at all (a long URL, unspaced Korean, a code string) is cut only where it would overflow (`anywhere`).
+ * On screen only, as every #261 rule: printing keeps the layout it had (nothing there can scroll sideways).
  */
 .md {
   overflow-wrap: anywhere;
-  word-break: keep-all;
+}
+@media screen {
+  .md {
+    word-break: keep-all;
+  }
 }
 .md > :first-child > :first-child,
 .md > :first-child:is(p, ul, ol, h1, h2, h3, h4) {
@@ -1218,6 +1223,23 @@ label.inline {
 .md ol {
   padding-left: 22px;
 }
+/*
+ * Room for a numbered list's marker (#261): two digits from the tenth item, three for a list that starts elsewhere
+ * (a continued list, "100.") or has a hundred items. The missing-citation bar sits outside it (`citations.css`).
+ */
+@media screen {
+  .md ul,
+  .md ol {
+    --list-indent: 22px;
+    padding-left: var(--list-indent);
+  }
+  .md ol:has(> li:nth-child(10)) {
+    --list-indent: 1.9em;
+  }
+  .md ol:is([start], :has(> li:nth-child(100))) {
+    --list-indent: 2.6em;
+  }
+}
 .md blockquote {
   border-left: 3px solid var(--line);
   padding-left: 10px;
@@ -1246,6 +1268,27 @@ label.inline {
   overflow-x: auto;
   overflow-y: hidden;
   padding: 4px 0;
+}
+/*
+ * Inline math wider than the answer (a matrix on a phone, #261) scrolls inside itself instead of overflowing the
+ * column. `baseline-source: last` keeps it on the text's baseline (a scroll container would otherwise sit on its
+ * bottom edge; `first` misplaces the server's MathML; no `vertical-align` after it — that shorthand resets it); padding taken back by a negative margin holds KaTeX's overhang (superscripts, fractions — on the
+ * right only, the side that scrolls), so ordinary math is neither clipped nor given a scrollbar, and the box never
+ * passes the column's edge. Where `baseline-source` is unknown: as before.
+ */
+@media screen {
+  @supports (baseline-source: last) {
+    .md :not(.katex-display) > .katex {
+      display: inline-block;
+      max-width: 100%;
+      overflow-x: auto;
+      overflow-y: hidden;
+      baseline-source: last;
+      box-sizing: border-box;
+      padding: 7px 3px 7px 0;
+      margin: -7px -3px -7px 0;
+    }
+  }
 }
 .codeblk {
   border: 1px solid var(--line);
@@ -1409,17 +1452,20 @@ label.inline {
  * `break-word`, unlike `anywhere`, does not shrink a cell's minimum width to one letter ("371. / 8") — so a table
  * too wide for the answer scrolls sideways in its wrapper. Numbers never fold. Inline code in a cell follows the
  * cell (a markdown artifact's code wraps `anywhere` in its paragraphs). A break right after a hyphen ("Raon- / 1")
- * is an ordinary word boundary (CSS only, no markup change).
+ * is an ordinary word boundary (CSS only, no markup change). On screen only: a printed table cannot scroll, so it
+ * keeps folding anywhere and prints all of a long cell.
  */
-.md .tablewrap :is(th, td),
-.tablewrap.table-part :is(th, td),
-.md .tablewrap :is(th, td) code {
-  overflow-wrap: break-word;
-  word-break: keep-all;
-}
-.md .tablewrap .num,
-.tablewrap.table-part .num {
-  white-space: nowrap;
+@media screen {
+  .md .tablewrap :is(th, td),
+  .tablewrap.table-part :is(th, td),
+  .md .tablewrap :is(th, td) code {
+    overflow-wrap: break-word;
+    word-break: keep-all;
+  }
+  .md .tablewrap .num,
+  .tablewrap.table-part .num {
+    white-space: nowrap;
+  }
 }
 /* A long table (a finance table part, #31) scrolls inside the answer, header kept in view. */
 .tablewrap.tall {
@@ -1908,9 +1954,11 @@ a.btnlink:focus-visible,
   gap: 12px;
 }
 /* Grid items no wider than the page (#261): a wide answer table scrolls in its own wrapper, never the page. */
-.shared-messages,
-.shared-messages > li {
-  min-width: 0;
+@media screen {
+  .shared-messages,
+  .shared-messages > li {
+    min-width: 0;
+  }
 }
 
 /* 내 지침 (#144): the document editor, its counter, preview, versions and diff. */

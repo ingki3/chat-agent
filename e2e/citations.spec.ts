@@ -141,7 +141,7 @@ test("paragraphs without a citation are marked in the answer, counted in one lin
   expect(await x("p", "업계는 내년에도")).toBeCloseTo(await x("p", "10월 반도체 수출은"), 1);
   expect(await x("li", "미국 수출 비중이")).toBeCloseTo(await x("li", "증가의 배경은"), 1);
   for (const m of await reply.getByTestId("citation-missing").all())
-    await expect(gutterBars(m)).resolves.toEqual({ beforeText: true, outsideIndent: true, visible: true });
+    await expect(gutterBars(m)).resolves.toEqual({ beforeText: true, outsideMarker: true, visible: true });
 });
 
 /** In the page: where the first letter of `el`'s text starts on screen (its Range rect). Self-contained. */
@@ -160,22 +160,81 @@ function firstGlyphX(el: Element): number {
 }
 
 /**
- * A marked element's bar (#261): left of its text, outside a list item's indent (so never over its marker), and
- * within the conversation's scroller (never cut off).
+ * A marked element's bar (#261): left of its text, left of a list item's marker glyph (the marker's width measured
+ * by drawing it inside for a moment: the text moves right by exactly that much), and within the conversation's
+ * scroller (never cut off).
  */
 const gutterBars = (mark: Locator) =>
   mark.evaluate((e) => {
     const box = e.getBoundingClientRect();
     const left = box.left + parseFloat(getComputedStyle(e, "::before").left);
     const right = left + parseFloat(getComputedStyle(e, "::before").width);
-    const list = e.tagName === "LI" ? e.closest("ul, ol") : null;
+    const textX = () => {
+      const walker = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const t = n as Text;
+        const i = t.data.search(/\S/);
+        if (i < 0) continue;
+        const r = document.createRange();
+        r.setStart(t, i);
+        r.setEnd(t, i + 1);
+        return r.getBoundingClientRect().left;
+      }
+      return NaN;
+    };
+    let markerLeft = Infinity;
+    if (e.tagName === "LI") {
+      const outside = textX();
+      (e as HTMLElement).style.listStylePosition = "inside";
+      const inside = textX();
+      (e as HTMLElement).style.listStylePosition = "";
+      markerLeft = outside - (inside - outside);
+    }
     const scroller = e.closest(".thread, .page") ?? document.documentElement;
     return {
       beforeText: right <= box.left - 4,
-      outsideIndent: !list || right <= list.getBoundingClientRect().left,
+      outsideMarker: right <= markerLeft - 1,
       visible: left >= scroller.getBoundingClientRect().left,
     };
   });
+
+test("#261: on a phone, a flagged item's bar stays outside its marker — a list continuing at 100, a nested item", async ({
+  page,
+}) => {
+  await useAccount(page, MOM);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { reply } = await newChat(page, "/cite lists");
+  const marks = reply.getByTestId("citation-missing");
+  await expect(marks).toHaveText([
+    "업계는 내년에도 두 자릿수 증가를 예상해요⚠️",
+    "미국 수출 비중이 가장 컸어요⚠️",
+  ]);
+  await expect(reply.locator('.md ol[start="100"] > li')).toHaveCount(2);
+  for (const m of await marks.all()) {
+    await expect(m).toHaveJSProperty("tagName", "LI");
+    await expect(gutterBars(m)).resolves.toEqual({ beforeText: true, outsideMarker: true, visible: true });
+  }
+  // The flagged item's text starts where its neighbour's does; the "100." marker itself is not cut off.
+  const md = reply.locator(".md");
+  const x = (text: string) => md.locator("li", { hasText: text }).first().evaluate(firstGlyphX);
+  expect(await x("업계는 내년에도")).toBeCloseTo(await x("메모리 가격 회복이"), 1);
+  const markerInside = await md
+    .locator("li", { hasText: "메모리 가격 회복이" })
+    .first()
+    .evaluate((li) => {
+      const text = () => {
+        const r = document.createRange();
+        r.selectNodeContents(li);
+        return r.getClientRects()[0]!.left;
+      };
+      const outside = text();
+      (li as HTMLElement).style.listStylePosition = "inside";
+      const width = text() - outside;
+      (li as HTMLElement).style.listStylePosition = "";
+      return outside - width >= li.closest(".thread")!.getBoundingClientRect().left;
+    });
+  expect(markerInside).toBe(true);
+});
 
 /** The marked paragraphs of a reply and the summary line that moves to them (#202). */
 async function jumpThrough(reply: Locator, isMobile: boolean) {
@@ -232,26 +291,33 @@ test("#202 production shape: progress notes, a cited table, an opinion said so a
     });
     expect(bar).toEqual({ content: '""', width: "3px", position: "absolute", shadow: "none" });
   }
-  const colour = () => marks.nth(1).evaluate((el) => getComputedStyle(el, "::before").backgroundColor);
-  const warn = () =>
-    page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--warn"));
+  // Its colour is the theme's `--warn` itself (as RGB), light and dark.
+  const colours = () =>
+    marks.nth(1).evaluate((el) => {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--warn)";
+      el.append(probe);
+      const warn = getComputedStyle(probe).color;
+      probe.remove();
+      return { bar: getComputedStyle(el, "::before").backgroundColor, warn };
+    });
   await page.emulateMedia({ colorScheme: "light" });
-  const light = await colour();
-  expect(light).not.toMatch(/^rgba\(0, 0, 0, 0\)$/);
-  const lightWarn = await warn();
+  const light = await colours();
+  expect(light.bar).toBe(light.warn);
   await page.emulateMedia({ colorScheme: "dark" });
-  await expect.poll(colour).not.toBe(light);
-  expect(await warn()).not.toBe(lightWarn);
+  await expect.poll(async () => (await colours()).warn).not.toBe(light.warn);
+  const dark = await colours();
+  expect(dark.bar).toBe(dark.warn);
   await page.emulateMedia({ colorScheme: "light" });
-  // Not over the list's marker: the item's bar is left of the list's indent.
+  // Not over the list's marker: the item's bar is left of its marker glyph.
   await expect(gutterBars(marks.nth(0))).resolves.toEqual({
     beforeText: true,
-    outsideIndent: true,
+    outsideMarker: true,
     visible: true,
   });
   await expect(gutterBars(marks.nth(1))).resolves.toEqual({
     beforeText: true,
-    outsideIndent: true,
+    outsideMarker: true,
     visible: true,
   });
   await jumpThrough(reply, isMobile);

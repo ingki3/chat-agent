@@ -30,7 +30,31 @@ const TABLE = [
   "| Raon-1 mini | 371.8 | 텍스트+이미지 | 1,284.5 | 2026-11 | 스탠더드 | 경량 모델 |",
   "| Raon-1 | 402.5 | 텍스트+이미지+음성 | 2,031.0 | 2026-09 | 프리미엄 | 기본 모델 |",
 ].join("\n");
-const ANSWER = [KOREAN, "", ...ITEMS.map((t) => `- ${t}`), "", URL_TEXT, "", UNSPACED, "", TABLE].join("\n");
+/** Ordinary inline math, and an inline matrix wider than a phone's column (it scrolls inside itself). */
+const MATH = "보통 수식 $x^2 + y_1$ 과 $\\frac{a}{b}$, 합 $\\sum_{i=1}^n i$ 끝";
+const MATRIX =
+  "행렬 $\\begin{pmatrix} 123456 & 234567 & 345678 & 456789 & 567890 & 678901 & 789012 & 890123 \\\\ " +
+  "a & b & c & d & e & f & g & h \\end{pmatrix}$ 끝";
+/** A long identifier in a table cell: scrolls with its table on screen, printed whole (to its `END`). */
+const PRINT_ID = `ID_${"segment_".repeat(10)}END`;
+const ID_TABLE = ["| 항목 | 값 |", "|---|---|", `| 식별자 | ${PRINT_ID} |`].join("\n");
+const ANSWER = [
+  KOREAN,
+  "",
+  ...ITEMS.map((t) => `- ${t}`),
+  "",
+  URL_TEXT,
+  "",
+  UNSPACED,
+  "",
+  TABLE,
+  "",
+  MATH,
+  "",
+  MATRIX,
+  "",
+  ID_TABLE,
+].join("\n");
 /** A long code string: wrapped in a paragraph, kept on one line (the table scrolls) in a cell. */
 const CODE = `averyLongIdentifier_${"without_breaks_".repeat(5)}0123456789`;
 const DOC = [
@@ -160,6 +184,81 @@ async function expectHyphenCutsOnly(el: Locator) {
   expect(cuts.filter((c) => !/^[^/]*-\/[^/]+$/.test(c))).toEqual([]);
 }
 
+/**
+ * In the page: each inline math of `md` (`sel`: the app's `.katex`, the server's `.math-inline`) — wider than its
+ * box (it scrolls), inside the answer, clipped (taller than its box), and how far it moved against the letter
+ * before it compared with plain inline layout (the #261 rule switched off on it for a moment). Self-contained.
+ */
+function inlineMath(md: Element, sel: string) {
+  const box = md.getBoundingClientRect();
+  return [...md.querySelectorAll(sel)].map((el) => {
+    const e = el as HTMLElement;
+    const inner = e.querySelector(".katex-html, math") ?? e;
+    const r = e.getBoundingClientRect();
+    // Against the letter just before it on its line: the whole line may move (a taller line box), never the math
+    // on it.
+    const prev = e.previousSibling as Text | null;
+    const glyph = document.createRange();
+    const k = prev?.data.trimEnd().length ?? 0;
+    if (prev && k) {
+      glyph.setStart(prev, k - 1);
+      glyph.setEnd(prev, k);
+    }
+    const offset = () => inner.getBoundingClientRect().bottom - glyph.getBoundingClientRect().bottom;
+    const before = offset();
+    const plain: [string, string][] = [
+      ["display", "inline"],
+      ["overflow", "visible"],
+      ["padding", "0"],
+      ["margin", "0"],
+    ];
+    for (const [k, v] of plain) e.style.setProperty(k, v, "important");
+    const after = offset();
+    for (const [k] of plain) e.style.removeProperty(k);
+    return {
+      text: (e.textContent ?? "").slice(0, 12),
+      wide: e.scrollWidth > e.clientWidth + 1,
+      inside: r.left >= box.left - 0.5 && r.right <= box.right + 0.5,
+      clipped: e.scrollHeight > e.clientHeight + 1,
+      shift: Math.abs(before - after),
+    };
+  });
+}
+
+/** Inline math at the current width: inside the answer, never clipped, on the baseline; on a phone the matrix scrolls. */
+async function checkMath(md: Locator, sel: string, phone: boolean) {
+  const all = await md.evaluate(inlineMath, sel);
+  expect(all).toHaveLength(4);
+  for (const m of all) {
+    expect(m.inside, m.text).toBe(true);
+    expect(m.clipped, m.text).toBe(false);
+  }
+  // The ordinary ones: no scrollbar, on the baseline plain inline layout gives it (within the pixel an atomic
+  // inline is snapped to; a scroll container on its bottom edge would be ~6px off).
+  for (const m of all.slice(0, 3)) {
+    expect(m.wide, m.text).toBe(false);
+    expect(m.shift, m.text).toBeLessThanOrEqual(1);
+  }
+  expect(all[3]!.wide).toBe(phone);
+}
+
+/** In print (no scrolling there): the long identifier's cell folds, its `END` inside the table's box. */
+function printedWhole(wrap: Element, end: string): { fits: boolean; endInside: boolean } {
+  const walker = document.createTreeWalker(wrap, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const t = n as Text;
+    const i = t.data.indexOf(end);
+    if (i < 0) continue;
+    const r = document.createRange();
+    r.setStart(t, i);
+    r.setEnd(t, i + end.length);
+    const a = r.getBoundingClientRect();
+    const b = wrap.getBoundingClientRect();
+    return { fits: wrap.scrollWidth <= wrap.clientWidth, endInside: a.width > 0 && a.right <= b.right + 0.5 };
+  }
+  return { fits: false, endInside: false };
+}
+
 const noSideOverflow = (el: Locator) => el.evaluate((e) => e.scrollWidth - e.clientWidth);
 
 /** Scrolls `wrap` sideways and back: how far it went (0 when it cannot scroll). */
@@ -189,7 +288,7 @@ async function checkAnswer(md: Locator, scroller: Locator, phone: boolean) {
     expect(outside).toBe(0);
   }
   // The table: numbers and short English never split; too wide for a phone, it scrolls in its wrapper.
-  const wrap = md.locator(".tablewrap");
+  const wrap = md.locator(".tablewrap").first();
   const whole = ["371.8", "mini", "402.5", "1,284.5", "텍스트", "이미지", "스탠더드"];
   expect(await wrap.evaluate(lineCounts, whole)).toEqual(whole.map(() => 1));
   // Hyphen-joined: a break, if any, only right after the hyphen — never "Rao/n-1" or "202/6-11".
@@ -197,6 +296,7 @@ async function checkAnswer(md: Locator, scroller: Locator, phone: boolean) {
   for (const cell of await wrap.locator("td, th").all())
     expect(await cell.evaluate(midWordBreaks)).toEqual([]);
   if (phone) expect(await sideScroll(wrap)).toBeGreaterThan(0);
+  await checkMath(md, ":not(.katex-display) > .katex", phone);
   // Never the page around it.
   expect(await noSideOverflow(scroller)).toBeLessThanOrEqual(0);
 }
@@ -216,11 +316,19 @@ test("an answer keeps Korean words whole, wraps long runs inside and scrolls a w
   await send(page, `/mdecho\n${ANSWER}`);
   const reply = page.getByTestId("assistant").last();
   await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 15_000 });
-  await expect(reply.locator(".md table")).toHaveCount(1);
+  await expect(reply.locator(".md table")).toHaveCount(2);
   for (const size of sizes(isMobile)) {
     await page.setViewportSize(size);
     await checkAnswer(reply.locator(".md"), page.locator(".thread"), size === PHONE);
   }
+  // Printed (the browser's print, its PDF): the #261 rules are for the screen — the long cell folds as before and
+  // prints whole, since a printed table cannot scroll.
+  const idTable = reply.locator(".md .tablewrap").last();
+  expect(await idTable.evaluate(printedWhole, "END")).toEqual({ fits: false, endInside: false });
+  await page.emulateMedia({ media: "print" });
+  expect(await idTable.evaluate(printedWhole, "END")).toEqual({ fits: true, endInside: true });
+  expect(await reply.locator(".md").evaluate((e) => getComputedStyle(e).wordBreak)).not.toBe("keep-all");
+  await page.emulateMedia({ media: "screen" });
 });
 
 test("the family share view: the same wrapping, the wide table scrolls inside the page (#261)", async ({
@@ -246,7 +354,7 @@ test("the family share view: the same wrapping, the wide table scrolls inside th
   await vpage.goto(`/shared/${id}`);
   const view = vpage.getByTestId("shared-view");
   const md = view.getByTestId("shared-message").locator(".md").last();
-  await expect(md.locator("table")).toHaveCount(1);
+  await expect(md.locator("table")).toHaveCount(2);
   for (const size of sizes(isMobile)) {
     await vpage.setViewportSize(size);
     await checkAnswer(md, view, size === PHONE);
@@ -307,8 +415,9 @@ test("a markdown artifact, in the app and by its public link: the same wrapping 
   await page.goto(`/a/${id}`);
   const doc = page.getByTestId("artifact-text");
   const md = doc.locator(".md");
-  await expect(md.locator("table")).toHaveCount(2);
+  await expect(md.locator("table")).toHaveCount(3);
   await checkDoc(md);
+  await checkMath(md, ":not(.katex-display) > .katex", true);
   for (const wrap of await md.locator(".tablewrap").all()) expect(await sideScroll(wrap)).toBeGreaterThan(0);
   expect(await noSideOverflow(doc)).toBeLessThanOrEqual(0);
   expect(await noSideOverflow(page.locator("html"))).toBeLessThanOrEqual(0);
@@ -325,8 +434,9 @@ test("a markdown artifact, in the app and by its public link: the same wrapping 
   await visitor.goto(path);
   const frame = visitor.frameLocator("[data-testid=public-frame]");
   const pmd = frame.locator("article.md");
-  await expect(pmd.locator("table")).toHaveCount(2);
+  await expect(pmd.locator("table")).toHaveCount(3);
   await checkDoc(pmd);
+  await checkMath(pmd, ".math-inline", true);
   // A table is its own scroller there (`display:block`): it moves sideways, the page does not.
   for (const t of await pmd.locator("table").all()) expect(await sideScroll(t)).toBeGreaterThan(0);
   expect(await noSideOverflow(frame.locator("html"))).toBeLessThanOrEqual(0);
