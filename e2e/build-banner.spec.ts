@@ -532,18 +532,28 @@ test.describe("review round 3: family sharing", () => {
       await page.getByTestId("share-open").click();
       return page.getByRole("dialog");
     };
+    /** Both failures are on screen: the list's (its status line) and the family's (no prompt to pick anyone). */
+    const bothFailed = async (dialog: ReturnType<Page["getByRole"]>) => {
+      await expect(dialog.getByTestId("share-status")).toHaveText(
+        "공유 상태를 확인할 수 없어요. 잠시 뒤 다시 열어 보세요.",
+        { timeout: 10_000 },
+      );
+      await expect(dialog.getByTestId("share-no-target")).toHaveCount(0, { timeout: 10_000 });
+    };
     let dialog = await open();
-    await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1, { timeout: 10_000 });
-    await expect(dialog.getByTestId("share-no-target")).toHaveCount(0);
+    await bothFailed(dialog);
+    await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1);
 
     answers.build = OLD;
     dialog = await open();
-    await expect(dialog.getByText(STALE)).toHaveCount(1, { timeout: 10_000 });
+    await bothFailed(dialog);
+    await expect(dialog.getByText(STALE)).toHaveCount(1);
     await expect(banner(page)).toBeVisible();
 
     answers.build = undefined;
     answers.targets = "refused";
     dialog = await open();
+    await bothFailed(dialog);
     await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1, { timeout: 10_000 });
     await expect(dialog.getByTestId("share-targets-error")).toHaveText("오류가 났어요 (e2e_refused)", {
       timeout: 10_000,
