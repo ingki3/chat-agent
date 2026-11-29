@@ -20,12 +20,10 @@ import {
   errorText,
   references,
   ResponseReadError,
-  shares,
   setUnauthenticatedHandler,
   STALE_BUILD_TEXT,
 } from "../src/api.js";
 import { artifactErrorText } from "../src/artifacts/viewer.js";
-import { shareStatusText } from "../src/shares/ShareDialog.js";
 
 /** 새 버전 안내 (#262): the page's build against each answer's, the banner state, and what a failure says. */
 
@@ -358,7 +356,7 @@ describe("screens that keep a failure themselves keep its verdict", () => {
   });
 });
 
-describe("review round 2: a document artifact's reference, the share status line", () => {
+describe("review round 2: a document artifact's reference", () => {
   const REF = { fileId: "f_1", name: "보고서.docx", mimeType: "application/vnd.test+zip" };
   const version = (content: unknown) => ({ version: 1, kind: "document", content: JSON.stringify(content) });
 
@@ -376,13 +374,36 @@ describe("review round 2: a document artifact's reference, the share status line
     stubFetch(() => answer({ version: 1, kind: "document", content: "{" }, { build: PAGE }));
     expect(errorText(await failure(artifacts.document("a1", 1)))).toBe("서버 응답의 형식이 예상과 달라요.");
   });
+});
 
-  it("the share status line says why an answer could not be read; other failures keep their line", async () => {
-    stubFetch(() => answer({ items: "x" }, { build: OTHER }));
-    const e = await failure(shares.ofConversation("c1"));
-    expect(shareStatusText({ isPending: false, isError: true, error: e }, [])).toBe(STALE_BUILD_TEXT);
-    expect(
-      shareStatusText({ isPending: false, isError: true, error: new ApiError(500, "internal") }, []),
-    ).toBe("공유 상태를 확인할 수 없어요. 잠시 뒤 다시 열어 보세요.");
+describe("review round 3: a success that declares JSON and sends nothing", () => {
+  const empty = (build: string, type = "application/json", status = 200) =>
+    new Response(status === 204 ? null : "", {
+      status,
+      headers: { "content-type": type, "X-App-Build": build },
+    });
+
+  it("is unreadable with its own verdict — a delete is not taken for done", async () => {
+    stubFetch(() => empty(PAGE));
+    const same = await failure(admin.media());
+    expect((same as ResponseReadError).kind).toBe("json");
+    expect(errorText(same)).toBe("서버 응답을 읽지 못했어요.");
+    const removed = await failure(conversations.remove("c1"));
+    expect(removed).toBeInstanceOf(ResponseReadError);
+    expect(errorText(removed)).toBe("서버 응답을 읽지 못했어요.");
+    stubFetch(() => empty(OTHER));
+    expect(errorText(await failure(conversations.remove("c1")))).toBe(STALE_BUILD_TEXT);
+    expect(isStaleBuild()).toBe(true);
+  });
+
+  it("204, and an empty success that does not claim JSON, stay done", async () => {
+    stubFetch(() => empty(PAGE, "application/json", 204));
+    await expect(conversations.remove("c1")).resolves.toEqual({});
+    stubFetch(() => empty(PAGE, "text/plain"));
+    await expect(conversations.remove("c1")).resolves.toEqual({});
+    // A refusal with an empty JSON body is still the refusal (its status code).
+    stubFetch(() => new Response("", { status: 404, headers: { "content-type": "application/json" } }));
+    const e = await failure(conversations.remove("c1"));
+    expect((e as ApiError).status).toBe(404);
   });
 });

@@ -271,11 +271,15 @@ async function ask(
     // network error. A refusal is read by its status code whatever happened to its body.
     if (signal?.aborted || res.ok) throw e;
   }
-  // No body (204, an empty answer) reads as `{}`, as before. A body that is not JSON where JSON was asked for — an
-  // HTML page of something in front of the server — or broken JSON cannot be read.
+  // No body (204, an empty answer that does not claim to be JSON) reads as `{}`, as before. A body that is not JSON
+  // where JSON was asked for — an HTML page of something in front of the server — broken JSON, or a success that
+  // declares JSON and sends nothing cannot be read (never taken for "done").
   let json: unknown = {};
   let unreadable: unknown = null;
-  if (text !== "") {
+  if (text === "") {
+    if (isJson && res.ok && res.status !== 204 && res.status !== 205)
+      unreadable = new SyntaxError("empty JSON body");
+  } else {
     if (!isJson) unreadable = new Error("not json");
     else
       try {

@@ -450,3 +450,90 @@ test("a document artifact's reference: a field this page does not know says why 
   await expect(page.getByText("문서를 불러오는 중이에요.")).toHaveCount(0);
   await expect(banner(page)).toBeVisible();
 });
+
+test.describe("review round 3: family sharing", () => {
+  test("the family list unreadable: the picker says why instead of asking to pick someone", async ({
+    page,
+  }) => {
+    await useAccount(page, SON);
+    const answers: { build?: string } = {};
+    await page.route("**/api/share-targets", async (route) => {
+      const res = await route.fetch();
+      const headers: Record<string, string> = { ...res.headers() };
+      delete headers["content-length"];
+      if (answers.build) headers["x-app-build"] = answers.build;
+      await route.fulfill({ status: 200, headers, json: { items: "a newer shape" } });
+    });
+    await page.goto("/shared");
+    const picker = page.getByRole("form", { name: "가족에게 공유" }).getByTestId("share-targets");
+    await expect(picker.getByTestId("share-targets-error")).toHaveText("서버 응답의 형식이 예상과 달라요.", {
+      timeout: 10_000,
+    });
+    await expect(picker.getByTestId("share-no-target")).toHaveCount(0);
+    await expect(banner(page)).toHaveCount(0);
+
+    answers.build = OLD;
+    await page.reload();
+    await expect(picker.getByTestId("share-targets-error")).toHaveText(STALE, { timeout: 10_000 });
+    await expect(picker.getByTestId("share-no-target")).toHaveCount(0);
+    await expect(banner(page)).toBeVisible();
+  });
+
+  test("the share list unreadable: the dialog says it once", async ({ page, baseURL }) => {
+    const id = await momArtifact(page, baseURL!);
+    await page.route(new RegExp(`/api/artifacts/${id}/shares$`), async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const res = await route.fetch();
+      const headers: Record<string, string> = { ...res.headers() };
+      delete headers["content-length"];
+      await route.fulfill({ status: 200, headers, json: { items: "a newer shape" } });
+    });
+    await page.goto(`/a/${id}`);
+    await page.getByTestId("share-open").click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1, { timeout: 10_000 });
+    // The status line keeps its own words for a failed read.
+    await expect(dialog.getByTestId("share-status")).toHaveText(
+      "공유 상태를 확인할 수 없어요. 잠시 뒤 다시 열어 보세요.",
+    );
+  });
+});
+
+test("a document's refetch from another build while its link is cached: the banner says so (#262 replan: the cached link stays)", async ({
+  page,
+  baseURL,
+}) => {
+  const id = await momArtifact(page, baseURL!);
+  const REF = { fileId: "f_test", name: "보고서.docx", mimeType: "application/vnd.test+zip" };
+  const answers: { ref: Record<string, unknown>; build?: string } = { ref: REF };
+  await page.route(new RegExp(`/api/artifacts/${id}$`), async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as Record<string, unknown>;
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    await route.fulfill({ status: res.status(), headers, json: { ...body, kind: "document" } });
+  });
+  let reads = 0;
+  await page.route(new RegExp(`/api/artifacts/${id}/versions/1$`), async (route) => {
+    reads++;
+    const res = await route.fetch();
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    if (answers.build) headers["x-app-build"] = answers.build;
+    await route.fulfill({
+      status: 200,
+      headers,
+      json: { version: 1, kind: "document", content: JSON.stringify(answers.ref) },
+    });
+  });
+  await page.goto(`/a/${id}`);
+  await expect(page.getByTestId("document-download")).toBeVisible();
+  const before = reads;
+  // A release meanwhile: the next read of the same version (the tab shown again, past the 5 s stale time).
+  answers.ref = { ...REF, pages: 3 };
+  answers.build = OLD;
+  await page.waitForTimeout(5_500);
+  await tabShown(page);
+  await expect.poll(() => reads, { timeout: 10_000 }).toBeGreaterThan(before);
+  await expect(banner(page)).toBeVisible();
+});
