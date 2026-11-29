@@ -111,6 +111,33 @@ describe("visual blocks in the server's markdown pages (#265)", () => {
     );
   });
 
+  it("the code between the fences is the app's, blank lines included: the same error line, the same length limit (#265 review)", () => {
+    const web = (src: string) => {
+      const r = parseVisualBlock("chart", src);
+      return r.ok ? "ok" : r.reason;
+    };
+    // Two blank lines before a broken JSON: line 4 in the app (mdast's code value) and on the page.
+    const body = '\n\n{"type": "bar"\n "labels": []}';
+    expect(web(body)).toMatch(/\(4번째 줄\)$/);
+    expect(markdownHtml(`\`\`\`chart\n${body}\n\`\`\``)).toContain(`차트를 그리지 못했어요: ${web(body)}`);
+    // A valid spec after 20,000 blank lines: over the source limit for both.
+    const long = `${"\n".repeat(20_000)}${JSON.stringify(BAR)}`;
+    expect(web(long)).toMatch(/^너무 길어요/);
+    const html = markdownHtml(`\`\`\`chart\n${long}\n\`\`\``);
+    expect(html).toContain("차트를 그리지 못했어요: 너무 길어요");
+    expect(html).not.toContain("<figure");
+    // An empty block that is closed: empty, not unclosed — as in the app.
+    expect(markdownHtml("```stats\n\n```")).toContain("숫자 카드를 그리지 못했어요: 내용이 비어 있어요");
+    expect(markdownHtml("```stats\n```")).toContain("숫자 카드를 그리지 못했어요: 내용이 비어 있어요");
+  });
+
+  it("number cards stack in one column on a narrow screen", () => {
+    const r = serveVersion("markdown", "문서", "x")!;
+    expect(r.body).toMatch(
+      /@media screen and \(max-width:560px\)\{[^}]*\.vz-stat-grid\{grid-template-columns:minmax\(0,1fr\)\}/,
+    );
+  });
+
   it("everything else is exactly as before: ordinary code, quotes, lists, tables, math", () => {
     const doc = [
       "# 제목",

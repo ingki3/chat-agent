@@ -159,7 +159,7 @@ const calloutOpen = (type: CalloutType) =>
 /**
  * The micromark extension. One per document (it keeps the state of the block being compiled). Handlers it replaces
  * do exactly what micromark's own do (micromark 4.0.3 `lib/compile.js`), plus:
- * - fenced code: compiled into a buffer of its own while its language and code values are collected from the
+ * - fenced code: compiled into a buffer of its own while its language, fence lines and code values are collected from the
  *   tokens; at its end, a visual block that is closed and valid is written in place of the code, any other visual
  *   block as the code plus its reason, everything else unchanged;
  * - block quote: one whose own source (`markdown`, by the token's offsets) starts with a callout marker line (`calloutType`) opens an `<aside>` with icon
@@ -167,7 +167,7 @@ const calloutOpen = (type: CalloutType) =>
  *   paragraph when the marker is all it holds.
  */
 export function visualHtmlExtension(markdown: string): HtmlExtension {
-  type Fence = { lang: string; values: { line: number; text: string }[] };
+  type Fence = { lang: string; values: { line: number; text: string }[]; fences: number[] };
   let fence: Fence | null = null;
   const quotes: ({ type: CalloutType; first: boolean; skipping: boolean } | null)[] = [];
 
@@ -180,7 +180,7 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
     enter: {
       codeFenced(this: Ctx) {
         this.lineEndingIfNeeded();
-        fence = { lang: "", values: [] };
+        fence = { lang: "", values: [], fences: [] };
         this.buffer();
         this.tag("<pre><code");
         this.setData("fencesCount", 0);
@@ -215,6 +215,15 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
         this.tag(` class="language-${value}"`);
         if (fence) fence.lang = this.sliceSerialize(token);
       },
+      codeFencedFence(this: Ctx, token: Token) {
+        const count = this.getData("fencesCount") ?? 0;
+        if (!count) {
+          this.tag(">");
+          this.setData("slurpOneLineEnding", true);
+        }
+        this.setData("fencesCount", count + 1);
+        fence?.fences.push(token.start.line);
+      },
       codeFlowValue(this: Ctx, token: Token) {
         const text = this.sliceSerialize(token);
         this.raw(this.encode(text));
@@ -246,10 +255,12 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
             `<div class="vz-failed">${html}<p class="vz-reason">${esc(visualFailText(lang, reason))}</p></div>`,
           );
         if (count === undefined || count < 2) return failed(UNCLOSED_REASON);
-        const first = f.values[0]?.line ?? 0;
-        const lines: string[] = [];
-        for (const v of f.values) lines[v.line - first] = v.text;
-        const r = parseVisualBlock(lang, Array.from(lines, (l) => l ?? "").join("\n"));
+        // Every line between the two fences, blank ones too (#265 review): the same code the app and the citation
+        // check parse — the same error line, the same length.
+        const [open, close] = f.fences as [number, number];
+        const lines: string[] = Array.from({ length: Math.max(0, close - open - 1) }, () => "");
+        for (const v of f.values) if (v.line > open && v.line < close) lines[v.line - open - 1] = v.text;
+        const r = parseVisualBlock(lang, lines.join("\n"));
         if (!r.ok) return failed(r.reason);
         this.raw(visualBlockHtml(r.block));
       },
@@ -364,7 +375,7 @@ export const VISUAL_STYLE =
   ".vz-step-n{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:var(--vc-accent-weak);color:var(--vc-accent);font-weight:650;font-size:13px}" +
   ".vz-step-title{font-weight:600;padding-top:3px}.vz-step-detail,.vz-tl-detail,.vz-col-sub{font-size:13.5px;color:var(--vc-muted)}" +
   ".vz-compare-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:12px 14px 14px}.vz-compare-grid.n3{grid-template-columns:repeat(3,minmax(0,1fr))}" +
-  "@media screen and (max-width:560px){.vz-compare-grid,.vz-compare-grid.n3{grid-template-columns:minmax(0,1fr)}}" +
+  "@media screen and (max-width:560px){.vz-compare-grid,.vz-compare-grid.n3,.vz-stat-grid{grid-template-columns:minmax(0,1fr)}}" +
   ".vz-col{padding:12px;border:1px solid var(--vc-line);border-radius:10px}.vz-col-title{font-weight:650}.vz-col-sub{margin:4px 0 0!important}" +
   ".vz-list{margin-top:10px}.vz-list-title{font-size:12px;color:var(--vc-muted)}.vz-list ul{list-style:none;margin:0!important;padding:0}" +
   ".vz-list li{position:relative;padding-left:18px;font-size:13.5px}.vz-list li::before{position:absolute;left:2px;font-weight:700}" +

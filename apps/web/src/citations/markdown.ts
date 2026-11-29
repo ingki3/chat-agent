@@ -165,7 +165,9 @@ export function rehypeMissingMarks(
       for (const c of node.children ?? []) {
         if (c.type !== "element") continue;
         const at = startOf(c);
-        const i = MARKABLE.has(c.tagName ?? "") && at !== undefined ? rangeAt(offset + at) : -1;
+        // A callout's title is a paragraph too where it was one (an older note's range of `[!NOTE]`, #265).
+        const markable = MARKABLE.has(c.tagName ?? "") || c.properties?.dataCalloutTitle !== undefined;
+        const i = markable && at !== undefined ? rangeAt(offset + at) : -1;
         if (i !== -1 && !claimed.has(i)) {
           claimed.add(i);
           mark(c, i);

@@ -303,6 +303,11 @@ test("at 390px: charts are laid out for the column, compare cards stack, nothing
   const cols = reply.locator(".vz-col");
   const [a, b] = [(await cols.nth(0).boundingBox())!, (await cols.nth(1).boundingBox())!];
   expect(b.y).toBeGreaterThan(a.y + a.height - 1); // one under the other
+  // Number cards too: the second under the first, not beside it (#265 review).
+  const stats = reply.locator(".vz-stat");
+  const [s1, s2] = [(await stats.nth(0).boundingBox())!, (await stats.nth(1).boundingBox())!];
+  expect(s2.y).toBeGreaterThan(s1.y + s1.height - 1);
+  expect(Math.abs(s2.x - s1.x)).toBeLessThan(2);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
 
@@ -364,6 +369,17 @@ test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG a
     const corner = await pngPixel(browser, png.bytes, 1, 1);
     expect(corner.rgb, mode).toBe(rgb(THEME[mode].panel));
     expect(corner.width).toBeGreaterThan(400);
+    // Not only the background: the middle of the first bar is in the series colour (the PNG is the drawing at 2×).
+    const svgBox = (await chart.getByTestId("chart-svg").boundingBox())!;
+    const barBox = (await chart.getByTestId("chart-svg").locator("path").first().boundingBox())!;
+    const scale = corner.width / svgBox.width;
+    const inside = await pngPixel(
+      browser,
+      png.bytes,
+      Math.round((barBox.x + barBox.width / 2 - svgBox.x) * scale),
+      Math.round((barBox.y + barBox.height / 2 - svgBox.y) * scale),
+    );
+    expect(inside.rgb, `${mode} bar`).toBe(rgb(THEME[mode].s0));
   }
 });
 
@@ -664,6 +680,9 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
   await visitor.setViewportSize({ width: 390, height: 844 });
   await expect(frame.locator("figure[data-chart=bar] .vz-n svg")).toBeVisible();
   await expect(frame.locator("figure[data-chart=bar] .vz-w svg")).toBeHidden();
+  const cards = frame.locator(".vz-stat");
+  const [c1, c2] = [(await cards.nth(0).boundingBox())!, (await cards.nth(1).boundingBox())!];
+  expect(c2.y).toBeGreaterThan(c1.y + c1.height - 1);
   await stranger.close();
 
   if (!SERVER_RENDERS) return;

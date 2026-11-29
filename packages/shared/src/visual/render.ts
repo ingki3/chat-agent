@@ -130,11 +130,11 @@ export function chartTable(spec: InlineChart): ChartTable {
     const total = s.values.reduce<number>((a, v) => a + (v ?? 0), 0);
     return {
       columns: ["항목", head(s.name, spec.unit), "비율"],
-      rows: spec.labels.map((l, i) => [
-        l,
-        s.values[i] ?? null,
-        s.values[i] ? percent(s.values[i]!, total) : null,
-      ]),
+      rows: spec.labels.map((l, i) => {
+        // A real 0 is a 0% share; a missing value has none (empty in the CSV, "—" in the table).
+        const v = s.values[i] ?? null;
+        return [l, v, v === null ? null : percent(v, total)];
+      }),
       numeric: [false, true, true],
     };
   }

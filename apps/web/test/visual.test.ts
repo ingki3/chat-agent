@@ -89,6 +89,19 @@ describe("visual blocks in the chat view (#265)", () => {
     expect(render(`앞 문단\n\n${fence("chart", BAR)}`, { live: true })).toContain('data-testid="chart-svg"');
   });
 
+  it("closure by the closing fence: an empty closed block says it is empty, live or not; a fence left open in a quote that a heading already closed is not 'being written'", () => {
+    for (const live of [true, false]) {
+      const html = render("```stats\n\n```", { live });
+      expect(html, String(live)).toContain("숫자 카드를 그리지 못했어요: 내용이 비어 있어요");
+      expect(html).not.toContain('data-state="pending"');
+    }
+    const nested = render('> ```chart\n> {"type":\n\n# 다음 제목', { live: true });
+    expect(nested).not.toContain('data-state="pending"');
+    expect(nested).toContain("블록이 닫히지 않았어요");
+    // The same fence at the very end is still being written.
+    expect(render('> ```chart\n> {"type":', { live: true })).toContain('data-state="pending"');
+  });
+
   it("R7: off for a user's message and code — the same source stays a code block", () => {
     const html = render(fence("chart", BAR), { visual: false });
     expect(html).toContain("<pre>");
@@ -145,6 +158,42 @@ describe("missing citations on a drawing (#265 R2, R6)", () => {
   it("a cited drawing is not marked", () => {
     const html = cite(`매출은 이래요[1].\n\n${fence("chart", BAR)}`);
     expect(html).not.toContain("data-cite-missing");
+  });
+
+  it("an older note (v2) that flagged a callout's marker paragraph: still one badge and one target per range", () => {
+    // The ranges origin/dev (c72ee7d, `units: 2`) stored for these answers — the marker paragraph was a unit then.
+    const cases = [
+      {
+        text: "> [!NOTE]\n>\n> 본문이에요.",
+        missing: [
+          { start: 2, end: 9 },
+          { start: 14, end: 20 },
+        ],
+      },
+      {
+        text: "앞 문단이에요.\n\n> [!WARNING]\n>\n> 마감은 금요일이에요.",
+        missing: [
+          { start: 0, end: 8 },
+          { start: 12, end: 22 },
+          { start: 27, end: 38 },
+        ],
+      },
+    ];
+    for (const { text, missing } of cases) {
+      const html = renderToStaticMarkup(
+        createElement(Markdown, {
+          text,
+          visual: true,
+          cite: { numbers: new Set<number>(), render: (): ReactNode => null, missing, markId: "v2" },
+        }),
+      );
+      expect(html.match(/data-cite-missing="v2"/g), text).toHaveLength(missing.length);
+      expect(html.match(/cite-missing-badge/g), text).toHaveLength(missing.length);
+      // The marker's range is on the box's title, which is focusable.
+      expect(html).toMatch(
+        /<div class="callout-title cite-missing-block" data-callout-title="(note|warning)" data-cite-missing="v2"[^>]*tabindex="-1">/,
+      );
+    }
   });
 
   it("notes: v2 and v3 are marked in place, an older note only counted", () => {

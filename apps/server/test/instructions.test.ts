@@ -155,7 +155,15 @@ describe("templates", () => {
     expect(section).toContain("수치가 없으면 차트·숫자 카드를 만들지 않는다");
     expect(section).toContain("사용자가 준 수치만 있으면 그 값만 쓴다");
     expect(section).toContain("`finance_chart`");
-    expect(section).toContain("흐름·구조·관계는 그대로 mermaid로");
+    // One rule in both sections (#265 review): simple sequences and chronologies are steps / timeline, branches and
+    // dependencies mermaid.
+    expect(section).toContain("분기 없는 단순한 절차는 ` ```steps `");
+    expect(section).toContain("날짜별 연혁은 ` ```timeline `");
+    expect(section).toContain("분기·의존 관계가 있는 흐름·구조·관계는 mermaid로");
+    const diagrams = common.slice(common.indexOf("## 다이어그램"), at);
+    expect(diagrams).toContain("분기·의존 관계가 있는 흐름");
+    expect(diagrams).toContain("분기 없는 단순한 절차는 ` ```steps `, 날짜별 연혁은 ` ```timeline `");
+    expect(diagrams).not.toContain("흐름·순서·구조·일정·관계");
     // Citations: once per block, the sentence right before or a `출처:` line right after; nothing inside counts.
     expect(section).toContain("블록 **바로 앞 문장**");
     expect(section).toContain("블록 **바로 아래 `출처: …` 줄**");

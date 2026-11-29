@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { rangeTooNarrow } from "./format.js";
 import { CHART_SERIES_MAX } from "./palette.js";
 
 /**
@@ -285,11 +286,34 @@ function jsonErrorLine(source: string, e: unknown): string {
 }
 
 /** The shape rules zod's schema cannot say (R9): counts that must agree, signs, both marks and axes of a combo. */
+/** An axis whose values are too close together for its ticks (`rangeTooNarrow`): the reason, or null. */
+function narrow(values: readonly number[], zero: boolean, axis: string): string | null {
+  if (!values.length) return null;
+  const lo = Math.min(...values, ...(zero ? [0] : []));
+  const hi = Math.max(...values, ...(zero ? [0] : []));
+  return rangeTooNarrow(lo, hi)
+    ? `${axis}: 값들의 차이가 크기에 비해 너무 작아(1억분의 1 미만) 축에 나눠 그릴 수 없어요`
+    : null;
+}
+const nums = (vs: readonly (number | null)[]) => vs.filter((v): v is number => v !== null);
+
 function chartShape(c: InlineChart): string | null {
   if (c.type === "scatter") {
     const total = c.series.reduce((n, s) => n + s.points.length, 0);
     if (total > L.points) return `점은 모두 합쳐 ${fmtInt(L.points)}개까지예요 (지금 ${fmtInt(total)}개)`;
-    return null;
+    const pts = c.series.flatMap((s) => s.points);
+    return (
+      narrow(
+        pts.map((p) => p.x),
+        false,
+        "x",
+      ) ??
+      narrow(
+        pts.map((p) => p.y),
+        false,
+        "y",
+      )
+    );
   }
   for (const [i, s] of c.series.entries()) {
     if (s.values.length !== c.labels.length)
@@ -304,7 +328,30 @@ function chartShape(c: InlineChart): string | null {
     if (neg !== -1) return `series[0].values[${neg}]: 원·도넛 차트에는 음수를 쓸 수 없어요`;
     if (vs.reduce<number>((a, v) => a + (v ?? 0), 0) <= 0) return "원·도넛 차트의 합계가 0이에요";
   }
+  if (
+    c.type === "bar" ||
+    c.type === "hbar" ||
+    c.type === "line" ||
+    c.type === "area" ||
+    c.type === "stacked"
+  ) {
+    const r = narrow(
+      c.series.flatMap((s) => nums(s.values)),
+      c.type !== "line",
+      "values",
+    );
+    if (r) return r;
+  }
   if (c.type === "combo") {
+    for (const axis of ["left", "right"] as const) {
+      const own = c.series.filter((s) => (s.axis ?? "left") === axis);
+      const r = narrow(
+        own.flatMap((s) => nums(s.values)),
+        own.some((s) => s.mark === "bar"),
+        `${axis === "left" ? "왼쪽" : "오른쪽"} 축`,
+      );
+      if (r) return r;
+    }
     const marks = new Set(c.series.map((s) => s.mark));
     if (marks.size < 2)
       return '콤보 차트에는 막대(mark: "bar") 계열과 선(mark: "line") 계열이 모두 있어야 해요';
@@ -386,15 +433,22 @@ export function visibleSentences(block: VisualBlock): string[] {
 }
 
 /**
- * Whether a fenced code block is finished, judged with the markdown parser's own result: `markdown` is the code
- * node's source span (fence lines and any container prefixes included), `value` the code it holds. Without a
- * closing fence the span is the opening line plus the code's lines; with one, one line more. An indented
- * "```" or a "> ```" outside a block quote stays code content, so it never counts as closing.
+ * Whether a fenced code block is finished, by its actual closing fence (#265 review): `markdown` is the code node's
+ * source span (fence lines and any container prefixes included), `value` the code it holds. Closed when the span's last
+ * line — container prefixes (`>`, indentation) aside — is a fence of the opening's character at least as long, and it
+ * is no line of the code (the code's lines fit between the two fences; an empty block, `value` "", has only blank
+ * lines there). An indented "```" inside the code, or a "> ```" outside a block quote, stays code.
  */
 export function fenceClosed(markdown: string, value: string): boolean {
-  const span = markdown.replace(/\n$/, "").split("\n").length;
+  const lines = markdown.split("\n").map((l) => l.replace(/\r$/, ""));
+  if (lines.length < 2) return false;
+  const strip = (l: string) => l.replace(/^(?:[ \t]*>)*[ \t]*/, "");
+  const open = /^(`{3,}|~{3,})/.exec(strip(lines[0]!));
+  if (!open) return false;
+  const mark = open[1]![0] === "`" ? "`" : "~";
+  if (!new RegExp(`^${mark}{${open[1]!.length},}[ \t]*$`).test(strip(lines.at(-1)!))) return false;
   const code = value === "" ? 0 : value.split("\n").length;
-  return span === code + 2;
+  return lines.length === code + 2 || value === "";
 }
 
 /** Why an unfinished block of a finished answer is not drawn. */

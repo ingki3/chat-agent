@@ -20,7 +20,7 @@ import { MermaidBlock } from "./MermaidBlock.js";
 import type { CalloutType, TextRange } from "@agentlee/shared";
 import { CITATION_MISSING_MARK, isVisualLang } from "@agentlee/shared";
 import { remarkCallouts } from "./visual/callout.js";
-import { Callout, VisualFence } from "./visual/VisualBlock.js";
+import { Callout, CalloutTitle, VisualFence } from "./visual/VisualBlock.js";
 import { rehypeCitationMarkers, rehypeMissingMarks } from "../citations/markdown.js";
 import { markEffect } from "../citations/marks.js";
 import "katex/dist/katex.min.css";
@@ -110,7 +110,9 @@ function CodeBlock({
         lang={lang}
         source={text}
         closed={fenceClosed(md, text)}
-        live={visual.live}
+        // Live only when this block reaches the end of what has arrived (#265 review: a fence left open inside a
+        // quote that a later heading already closed is not still being written).
+        live={visual.live && at?.end.offset !== undefined && at.end.offset >= block.trimEnd().length}
         code={children}
         mark={mark}
       />
@@ -182,6 +184,19 @@ const components: Components = {
       </Callout>
     ) : (
       <aside>{children}</aside>
+    );
+  },
+  // A callout's title (#265, `remarkCallouts`).
+  header: ({ node, children, ...props }) => {
+    void node;
+    const p = props as Record<string, unknown>;
+    const type = p["data-callout-title"];
+    return typeof type === "string" ? (
+      <CalloutTitle type={type as CalloutType} rest={p}>
+        {children}
+      </CalloutTitle>
+    ) : (
+      <header>{children}</header>
     );
   },
   table: ({ children, ...props }) => {

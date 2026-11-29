@@ -98,7 +98,7 @@ const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 /** A vertical bar from `y0` (the baseline, square) to `y1` (the data end, rounded 4px). */
 function vbar(x: number, w: number, y0: number, y1: number): string {
   const h = Math.abs(y1 - y0);
-  const r = n1(Math.min(4, w / 2, h));
+  const r = n1(Math.max(0, Math.min(4, w / 2, h)));
   const up = y1 < y0;
   const [X, W, Y0, Y1] = [n1(x), n1(w), n1(y0), n1(y1)];
   return up
@@ -108,7 +108,7 @@ function vbar(x: number, w: number, y0: number, y1: number): string {
 /** A horizontal bar from `x0` (the baseline) to `x1` (the data end, rounded). */
 function hbar(y: number, h: number, x0: number, x1: number): string {
   const w = Math.abs(x1 - x0);
-  const r = n1(Math.min(4, h / 2, w));
+  const r = n1(Math.max(0, Math.min(4, h / 2, w)));
   const right = x1 > x0;
   const [Y, H, X0, X1] = [n1(y), n1(h), n1(x0), n1(x1)];
   return right
@@ -275,7 +275,10 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     return -1;
   };
   const endLabels = !combo && lines.length > 0 && lines.length <= 4;
-  const endW = endLabels ? Math.max(...lines.map((s) => textWidth(fl(s.values[lastOf(s)]!), TICK))) + 10 : 0;
+  // Direct labels show the value as written (#265 review: never the axis' shortened form).
+  const endW = endLabels
+    ? Math.max(...lines.map((s) => textWidth(formatNumber(s.values[lastOf(s)]!), TICK))) + 10
+    : 0;
   const plotL = PAD + leftW;
   const plotR = width - PAD - Math.max(rightW, endW, 4);
   const plotW = Math.max(40, plotR - plotL);
@@ -375,8 +378,12 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
 
   // Bars: grouped side by side (2px apart), or one stack per category (2px gaps between segments).
   const m = stacked ? 1 : bars.length;
-  const barW = m ? Math.min(24, (band * 0.72 - (m - 1) * 2) / m) : 0;
-  const groupW = m ? barW * m + (m - 1) * 2 : 0;
+  // The gaps shrink with the room (#265 review: 30 categories × 6 series at 360px left no room for fixed 2px gaps —
+  // a negative bar width); a bar is never narrower than nothing.
+  const avail = band * 0.72;
+  const gap = m > 1 ? Math.min(2, (avail / m) * 0.2) : 0;
+  const barW = m ? Math.min(24, Math.max(0, (avail - (m - 1) * gap) / m)) : 0;
+  const groupW = m ? barW * m + (m - 1) * gap : 0;
   if (stacked) {
     for (let i = 0; i < n; i++) {
       const x = cx(i) - barW / 2;
@@ -406,12 +413,12 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     bars.forEach((s, k) => {
       s.values.forEach((v, i) => {
         if (v === null || v === 0) return;
-        const x = cx(i) - groupW / 2 + k * (barW + 2);
+        const x = cx(i) - groupW / 2 + k * (barW + gap);
         const y = yFor(s);
         const t = s.axis === "right" ? tr! : tl;
         shapes.push({ k: "path", d: vbar(x, barW, y(clamp(0, t.lo, t.hi)), y(v)), fill: `s${s.i}` });
         if (capLabels) {
-          const t = fl(v);
+          const t = formatNumber(v);
           if (textWidth(t, TICK) <= band - 2)
             shapes.push({
               k: "text",
@@ -482,7 +489,7 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
           k: "text",
           x: n1(cx(i) + 8),
           y: n1(y + 4),
-          t: fl(s.values[i]!),
+          t: formatNumber(s.values[i]!),
           size: TICK,
           fill: "fg",
           anchor: "start",
@@ -543,7 +550,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const ends = m === 1 && n <= 30;
   const t0 = niceTicks(Math.min(...vs), Math.max(...vs), tickCount(width - labelW, 90), true);
   const f = axisFormatter(t0.ticks, spec.unit);
-  const endW = ends ? Math.max(...vs.map((v) => textWidth(f(v), TICK))) + 8 : 0;
+  const endW = ends ? Math.max(...vs.map((v) => textWidth(formatNumber(v), TICK))) + 8 : 0;
   const plotL = PAD + labelW;
   const plotR = width - PAD - Math.max(endW, textWidth(f(t0.hi), TICK) / 2);
   const plotW = Math.max(40, plotR - plotL);
@@ -606,7 +613,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
           k: "text",
           x: n1(v >= 0 ? x(v) + 5 : x(v) - 5),
           y: n1(y + barT / 2 + 4),
-          t: f(v),
+          t: formatNumber(v),
           size: TICK,
           fill: "muted",
           anchor: v >= 0 ? "start" : "end",
@@ -821,8 +828,9 @@ function pie(spec: PieChart, width: number): ChartLayout {
   const hits: VzHit[] = [];
   const top = header(shapes, width, spec.title, []);
   const s = spec.series[0]!;
-  const vals = s.values.map((v) => v ?? 0);
-  const total = vals.reduce((a, v) => a + v, 0);
+  // A missing value is no slice and no share ("값 없음"); a real 0 is a share of 0% (#265 review).
+  const vals = s.values;
+  const total = vals.reduce<number>((a, v) => a + (v ?? 0), 0);
   const wide = width >= 440;
   const R = wide ? Math.min(110, (width - 2 * PAD) * 0.22) : Math.min(100, (width - 2 * PAD) / 2 - 12);
   const inner = spec.type === "donut" ? R * 0.6 : 0;
@@ -830,7 +838,7 @@ function pie(spec: PieChart, width: number): ChartLayout {
   const cy = top + R + 6;
   let a = -Math.PI / 2;
   vals.forEach((v, i) => {
-    if (v <= 0) return;
+    if (v === null || v <= 0) return;
     const a1 = a + (v / total) * Math.PI * 2;
     const d = slice(cx, cy, R, inner, a, a1);
     shapes.push({ k: "path", d, fill: `s${i}`, stroke: "panel", sw: 2 });
@@ -883,13 +891,13 @@ function pie(spec: PieChart, width: number): ChartLayout {
     });
   }
   // The legend lists every slice with its share: identity never rests on colour alone.
-  const items = spec.labels.map((l, i) => ({ l, i, v: vals[i]! }));
+  const items = spec.labels.map((l, i) => ({ l, i, v: vals[i] ?? null }));
   const lx = wide ? cx + R + 28 : PAD;
   const maxW = (wide ? width - PAD - lx : width - 2 * PAD) - 20;
   const rowH = 20;
   let ly = wide ? Math.max(top, cy - (items.length * rowH) / 2) : cy + R + 18;
   for (const it of items) {
-    const pct = it.v > 0 ? percent(it.v, total) : "0%";
+    const pct = it.v === null ? "값 없음" : percent(it.v, total);
     shapes.push({ k: "path", d: `M${n1(lx)} ${n1(ly + 4)}h10v10h-10Z`, fill: `s${it.i}` });
     const t = fitText(it.l, LEGEND, maxW - textWidth(pct, LEGEND) - 12);
     shapes.push({ k: "text", x: n1(lx + 16), y: n1(ly + 13), t, size: LEGEND, fill: "fg", anchor: "start" });

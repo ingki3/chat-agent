@@ -219,12 +219,10 @@
   font-size: 12px;
   color: var(--muted);
 }
+/* A narrow column (a 390px phone): one card under another. */
 @container (max-width: 420px) {
   .vz-stat-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .vz-stat-grid.n1 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .vz-stat-value {
     font-size: 21px;

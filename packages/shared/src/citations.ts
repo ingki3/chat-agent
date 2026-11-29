@@ -277,7 +277,7 @@ function drawnVisual(block: string, n: Nodes & { type: "code" }): { lang: Visual
 }
 
 /** The units of one block, at `base` in the answer text. */
-function blockUnits(block: string, base: number): Unit[] {
+function blockUnits(block: string, base: number, visual = true): Unit[] {
   const out: Unit[] = [];
   const tree = parseBlock(block);
   // Footnotes the screen shows (review 4차, as mdast-util-to-hast does): the first definition of each id, and only
@@ -372,8 +372,8 @@ function blockUnits(block: string, base: number): Unit[] {
         case "thematicBreak":
           return add("rule", startOf(n), endOf(n), o);
         case "code": {
-          const visual = drawnVisual(block, n);
-          return add("code", startOf(n), endOf(n), visual ? { ...o, visual } : o);
+          const drawn = visual ? drawnVisual(block, n) : null;
+          return add("code", startOf(n), endOf(n), drawn ? { ...o, visual: drawn } : o);
         }
         case "math":
           return add("code", startOf(n), endOf(n), o);
@@ -396,7 +396,7 @@ function blockUnits(block: string, base: number): Unit[] {
           // unit of text, and one that goes on is read without it (its range still starts at the marker).
           const at = startOf(n);
           const first = n.children[0];
-          if (at !== undefined && calloutType(block.slice(at)) && first?.type === "paragraph") {
+          if (visual && at !== undefined && calloutType(block.slice(at)) && first?.type === "paragraph") {
             const markEnd = at + calloutMarkerLength(block.slice(at));
             const ps = startOf(first);
             const pe = endOf(first);
@@ -442,6 +442,11 @@ export function citationUnits(
   partStarts: readonly number[] = [0],
   /** Part starts with something shown before them (a card, a table, a divider): never joined to the part before. */
   shownBetween: ReadonlySet<number> = new Set(),
+  /**
+   * `visual: false` — the rules before #265: no drawn charts or cards, no callouts (a 깊이 조사 report's cleanup keeps
+   * them, R4: the report is not drawn with them, and its text must come out as before).
+   */
+  options: { visual?: boolean } = {},
 ): CitationUnit[] {
   const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
     (a, b) => a - b,
@@ -452,7 +457,7 @@ export function citationUnits(
     let at = start;
     const units: Unit[] = [];
     for (const block of splitBlocks(part)) {
-      units.push(...blockUnits(block, at));
+      units.push(...blockUnits(block, at, options.visual ?? true));
       at += block.length;
     }
     units.sort((a, b) => a.start - b.start);

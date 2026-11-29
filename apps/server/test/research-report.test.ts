@@ -42,6 +42,28 @@ const cite = (n: number, verified = true): [number, ReportCitation] => [
 ];
 
 describe("cleanReport", () => {
+  // #265 review (R4): callouts and chart blocks a writer might still write are cleaned exactly as before #265 — the
+  // expected bodies are origin/dev's (c72ee7d) output for the same inputs, fixed here.
+  it("callout markers and visual fences: the same cleanup as before #265", () => {
+    const cites = new Map([cite(1), cite(2, false)]);
+    const clean = (t: string) => {
+      const r = cleanReport(t, cites);
+      return { body: r.body, removed: r.removed };
+    };
+    expect(clean("## 요약\n\n> [!NOTE]\n>\n> 수출이 늘었다[1].\n\n수입은 줄었다.")).toEqual({
+      body: "## 요약\n\n> 수출이 늘었다[1].",
+      removed: 3,
+    });
+    expect(clean("> [!WARNING]\n> 확정되지 않았다[2]. 수출은 늘었다[1].")).toEqual({
+      body: "> 수출은 늘었다[1].",
+      removed: 3,
+    });
+    expect(
+      clean(
+        '본문이다[1].\n\n```chart\n{"type":"bar","labels":["a"],"series":[{"name":"x","values":[1]}]}\n```\n\n끝[2].',
+      ),
+    ).toEqual({ body: "본문이다[1].", removed: 2 });
+  });
   it("keeps only sentences with a verified marker, drops failed markers, renumbers in order", () => {
     const cites = new Map([cite(3), cite(5, false), cite(7)]);
     const r = cleanReport(

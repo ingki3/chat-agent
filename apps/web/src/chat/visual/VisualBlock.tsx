@@ -583,7 +583,7 @@ function TimelineView({ spec }: { spec: TimelineBlock }) {
 
 // ---- callouts ----
 
-/** A callout box (`remarkCallouts`): icon and title, then the quote's content. */
+/** A callout box (`remarkCallouts`): its title (`CalloutTitle`), then the quote's content. */
 export function Callout({
   type,
   children,
@@ -602,13 +602,31 @@ export function Callout({
       role="note"
       aria-label={CALLOUT_TITLE[type]}
     >
-      <div className="callout-title">
-        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" className="callout-icon">
-          <path d={CALLOUT_ICON[type]} />
-        </svg>
-        {CALLOUT_TITLE[type]}
-      </div>
       {children}
     </aside>
+  );
+}
+
+/**
+ * A callout's title: icon and word. It may be the target of a missing-citation mark (an older note's range of the
+ * marker paragraph, #265 review) — its mark props and ⚠️ come through.
+ */
+export function CalloutTitle({
+  type,
+  children,
+  rest,
+}: {
+  type: CalloutType;
+  children: ReactNode;
+  rest: Record<string, unknown>;
+}) {
+  const className = typeof rest.className === "string" ? rest.className : "callout-title";
+  return (
+    <div {...rest} className={className}>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" className="callout-icon">
+        <path d={CALLOUT_ICON[type]} />
+      </svg>
+      {children}
+    </div>
   );
 }

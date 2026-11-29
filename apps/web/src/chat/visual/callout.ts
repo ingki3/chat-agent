@@ -1,10 +1,11 @@
-import { calloutMarkerLength, calloutType } from "@agentlee/shared";
+import { CALLOUT_TITLE, calloutMarkerLength, calloutType, type CalloutType } from "@agentlee/shared";
 
 /**
  * remark plugin (#265): a block quote whose first line is a callout marker (`> [!NOTE]` … — `calloutType` on the
- * quote's own source, as the server and the citation check decide) becomes `<aside class="callout callout-note">`; the
- * marker line is taken out of its first paragraph (an empty paragraph goes). Positions stay: the aside is the quote's
- * range, the paragraph keeps its own (the citation marks find them by source position).
+ * quote's own source, as the server and the citation check decide) becomes `<aside class="callout callout-note">` with
+ * a title (`<header data-callout-title>`); the marker line is taken out of its first paragraph — a paragraph that is
+ * only the marker becomes the title. Positions stay: the aside is the quote's range, the paragraph (or the title made
+ * of it) keeps its own (the citation marks find them by source position).
  */
 
 type Node = {
@@ -41,6 +42,12 @@ function dropMarker(p: Node): boolean {
   return true;
 }
 
+/** The title of a box: `<header class="callout-title" data-callout-title>`, drawn with its icon by the renderer. */
+const titleNode = (type: CalloutType): Pick<Node, "children" | "data"> => ({
+  children: [{ type: "text", value: CALLOUT_TITLE[type] }],
+  data: { hName: "header", hProperties: { className: ["callout-title"], dataCalloutTitle: type } },
+});
+
 export function remarkCallouts() {
   return (tree: Node, file: { value?: unknown }) => {
     const source = typeof file.value === "string" ? file.value : String(file.value ?? "");
@@ -55,7 +62,11 @@ export function remarkCallouts() {
             const markEnd = at + calloutMarkerLength(source.slice(at));
             const markerOnly = end !== undefined && (end <= markEnd || !source.slice(markEnd, end).trim());
             if (markerOnly || dropMarker(first)) {
-              if (markerOnly) c.children!.shift();
+              // The title: the marker paragraph itself when it is only the marker — so a range an older note
+              // (`units: 2`) stored for that paragraph still has its place to mark and move to (#265 review) — or a
+              // node of its own before the paragraph that goes on.
+              if (markerOnly) Object.assign(first, titleNode(type));
+              else c.children!.unshift({ type: "calloutTitle", ...titleNode(type) });
               c.data = {
                 hName: "aside",
                 hProperties: { className: ["callout", `callout-${type}`], dataCallout: type },

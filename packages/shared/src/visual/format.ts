@@ -4,13 +4,37 @@
  * never measures with a DOM, so the app and the server place every label at the same spot).
  */
 
-const full = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 2 });
-const small = new Intl.NumberFormat("ko-KR", { maximumSignificantDigits: 3 });
+const SUP = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+const sup = (n: number) =>
+  String(n)
+    .replace("-", "⁻")
+    .replace(/\d/g, (d) => SUP[Number(d)]!);
+const intl = (digits: number) =>
+  new Intl.NumberFormat("ko-KR", { maximumFractionDigits: Math.max(0, Math.min(20, digits)) });
 
-/** A value in full: `1,234.5`, `0.0123`, `-42`. */
+/** Digits after the point that write `v` as given (its shortest form): `1.234` → 3, `1.5e-7` → 8, `120` → 0. */
+export function fractionDigits(v: number): number {
+  const m = /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(Math.abs(v)));
+  if (!m) return 0;
+  return Math.max(0, (m[2]?.length ?? 0) - Number(m[3] ?? 0));
+}
+
+/** `1.5×10⁻⁷`: a mantissa (up to 12 significant digits, as given) and a power of ten. */
+function scientific(v: number, exponent = Math.floor(Math.log10(Math.abs(v)))): string {
+  const m = Number((v / 10 ** exponent).toPrecision(12));
+  return `${intl(fractionDigits(m)).format(m)}×10${sup(exponent)}`;
+}
+
+/**
+ * A value as it was written (#265 review: never rounded on the way to the reader): thousands separators and every
+ * decimal it has (`1.234`, `-1,234,567.891`, `0.0005`); below 0.000001 as `1.5×10⁻⁷`. Tables, tooltips and number cards
+ * show this; only axis ticks and a donut's total are shortened.
+ */
 export function formatNumber(v: number): string {
   if (v === 0) return "0";
-  return Math.abs(v) < 1 ? small.format(v) : full.format(v);
+  const a = Math.abs(v);
+  if (a < 1e-6 || a >= 1e21) return scientific(v);
+  return intl(fractionDigits(v)).format(v);
 }
 
 const UNITS: [number, string][] = [
@@ -19,11 +43,10 @@ const UNITS: [number, string][] = [
   [1e4, "만"],
 ];
 
-/** A value with 만·억·조 (`3.5만`, `-1.2억`); under 10,000 in full. */
+/** A value with 만·억·조 (`3.5만`, `-1.2억`, two decimals at most); under 10,000 as `formatNumber`. */
 export function formatCompact(v: number): string {
   const a = Math.abs(v);
-  for (const [n, u] of UNITS)
-    if (a >= n) return `${new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 2 }).format(v / n)}${u}`;
+  for (const [n, u] of UNITS) if (a >= n) return `${intl(2).format(v / n)}${u}`;
   return formatNumber(v);
 }
 
@@ -33,7 +56,7 @@ export function withUnit(text: string, unit: string | undefined): string {
   return /^[%‰°\p{Script=Hangul}]/u.test(unit) ? `${text}${unit}` : `${text} ${unit}`;
 }
 
-/** A value as a tooltip or the table shows it: in full, with its unit; a missing one says so. */
+/** A value as a tooltip or the table shows it: as written, with its unit; a missing one says so. */
 export const formatValue = (v: number | null | undefined, unit?: string): string =>
   v === null || v === undefined ? "값 없음" : withUnit(formatNumber(v), unit);
 
@@ -46,23 +69,27 @@ function niceStep(raw: number): number {
   return Number((nf * p).toPrecision(12));
 }
 
-/** Digits after the point of a round step (`0.25` → 2, `2.5` → 1, `50` → 0). */
-function decimalsOf(step: number): number {
-  const s = String(step);
-  if (s.includes("e-"))
-    return Math.min(20, Number(s.split("e-")[1]) + (s.split("e-")[0]!.split(".")[1]?.length ?? 0));
-  const i = s.indexOf(".");
-  return i < 0 ? 0 : s.length - i - 1;
-}
-
-const round = (v: number, d: number) => {
-  const r = Number(v.toFixed(Math.min(20, d)));
+/** `v` on the grid of `step`, without float noise (`0.30000000000000004` → `0.3`, `1e-22` stays `1e-22`). */
+const snap = (v: number, step: number) => {
+  const r = Number((Math.round(v / step) * step).toPrecision(12));
   return Object.is(r, -0) ? 0 : r;
 };
 
 /**
+ * Whether values spread over `[min, max]` are too close together to draw apart (a range under one part in 10⁸ of
+ * their size — the twelve significant digits of a tick could not tell them apart). A flat range is fine: it is
+ * widened.
+ */
+export function rangeTooNarrow(min: number, max: number): boolean {
+  const spread = max - min;
+  const size = Math.max(Math.abs(min), Math.abs(max));
+  return spread > 0 && spread / size < 1e-8;
+}
+
+/**
  * Round ticks covering `[min, max]` (about `count` intervals): `0, 20, 40 …`, `-50, 0, 50`. A flat range is widened
- * around its value; `zero` takes 0 into the range (bars and areas grow from it).
+ * around its value; `zero` takes 0 into the range (bars and areas grow from it). Any magnitude: the grid is the
+ * step's own (`1e-22` stays `1e-22`). Always `hi > lo`.
  */
 export function niceTicks(min: number, max: number, count = 5, zero = false): Ticks {
   let a = Math.min(min, max);
@@ -81,11 +108,11 @@ export function niceTicks(min: number, max: number, count = 5, zero = false): Ti
     }
   }
   const step = niceStep((b - a) / Math.max(1, count));
-  const d = decimalsOf(step);
-  const lo = round(Math.floor(a / step + 1e-9) * step, d);
-  const hi = round(Math.ceil(b / step - 1e-9) * step, d);
+  const lo = snap(Math.floor(a / step + 1e-9) * step, step);
+  let hi = snap(Math.ceil(b / step - 1e-9) * step, step);
+  if (!(hi > lo)) hi = snap(lo + step, step);
   const ticks: number[] = [];
-  for (let i = 0; lo + i * step <= hi + step * 1e-6 && i < 100; i++) ticks.push(round(lo + i * step, d));
+  for (let i = 0; lo + i * step <= hi + step * 1e-6 && i < 100; i++) ticks.push(snap(lo + i * step, step));
   return { lo, hi, step, ticks };
 }
 
@@ -105,8 +132,7 @@ export function alignedTicks(min: number, max: number, intervals: number, zero =
   for (let k = 0; k < 40; k++) {
     const lo = Math.floor(a / step + 1e-9) * step;
     if (lo + intervals * step >= b - step * 1e-9) {
-      const d = decimalsOf(step);
-      const ticks = Array.from({ length: intervals + 1 }, (_, i) => round(lo + i * step, d));
+      const ticks = Array.from({ length: intervals + 1 }, (_, i) => snap(lo + i * step, step));
       return { lo: ticks[0]!, hi: ticks.at(-1)!, step, ticks };
     }
     step = niceStep(step * 1.01);
@@ -121,14 +147,27 @@ const scaledUnit = (unit: string | undefined) => !!unit && /^(?:천|만|백만|�
 export const formatShort = (v: number, unit?: string) =>
   scaledUnit(unit) ? formatNumber(v) : formatCompact(v);
 
-/** One style per axis: compact (만·억) when the axis reaches 10,000 (and its unit names no magnitude), else in full. */
+/**
+ * One style per axis, every tick told apart from its neighbours (#265 review):
+ * - tiny values (under 0.0001): one power of ten for the axis (`1×10⁻²²`, `1.5×10⁻²²`);
+ * - an axis reaching 10,000 (its unit naming no magnitude): one of 만·억·조 for the whole axis (`0.5만, 1만, 1.5만`) —
+ *   unless two ticks would read the same (`10,000` and `10,000.2` are not both "1만"): then in full;
+ * - otherwise in full, with as many decimals as the step has.
+ */
 export function axisFormatter(ticks: readonly number[], unit?: string): (v: number) => string {
   const top = Math.max(...ticks.map(Math.abs));
-  if (scaledUnit(unit) || top < 1e4) return formatNumber;
-  // One divisor for the whole axis (`0.5만, 1만, 1.5만`, never `5,000, 1만`).
+  const distinct = (f: (v: number) => string) => new Set(ticks.map(f)).size === new Set(ticks).size;
+  if (top > 0 && top < 1e-4) {
+    const e = Math.floor(Math.log10(top));
+    return (v) => (v === 0 ? "0" : scientific(v, e));
+  }
+  const plain = intl(Math.max(0, ...ticks.map(fractionDigits)));
+  const full = (v: number) => plain.format(v);
+  if (scaledUnit(unit) || top < 1e4) return full;
   const [n, u] = UNITS.find(([n]) => top >= n)!;
-  const f = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 2 });
-  return (v) => (v === 0 ? "0" : `${f.format(v / n)}${u}`);
+  const two = intl(2);
+  const compact = (v: number) => (v === 0 ? "0" : `${two.format(v / n)}${u}`);
+  return distinct(compact) ? compact : full;
 }
 
 /**
