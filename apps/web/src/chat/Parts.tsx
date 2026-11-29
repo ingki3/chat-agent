@@ -139,7 +139,7 @@ export function TableView({ t }: { t: TablePart }) {
   const toggle = (key: string) =>
     setSort((s) => (s?.key !== key ? { key, dir: 1 } : s.dir === 1 ? { key, dir: -1 } : null));
   return (
-    <div className={`tablewrap${t.rows.length > 12 ? " tall" : ""}`} data-testid="table-part">
+    <div className={`tablewrap table-part${t.rows.length > 12 ? " tall" : ""}`} data-testid="table-part">
       <table>
         <thead>
           <tr>

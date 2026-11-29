@@ -460,3 +460,30 @@ describe("one focus target per range, whatever the shape (#202 review 1차)", ()
     expect(cut).toMatch(/<p class="cite-missing-block">뒤 문장이에요\./);
   });
 });
+
+describe("hyphen-joined runs in a table cell (#261)", () => {
+  const table = "| 모델 | 출시 |\n|---|---|\n| Raon-1 mini | 2026-11 텍스트+이미지 |\n\nRaon-1 문단";
+  it("wraps each in a nobr span inside cells only, the text unchanged", () => {
+    const html = render(table);
+    expect(html).toContain('<td><span class="nobr">Raon-1</span> mini</td>');
+    expect(html).toContain('<td><span class="nobr">2026-11</span> 텍스트+이미지</td>');
+    // Outside a table: as before.
+    expect(html).toContain("<p>Raon-1 문단</p>");
+    expect(html.replace(/<[^>]+>/g, "")).toContain("Raon-1 mini2026-11 텍스트+이미지");
+  });
+  it("leaves math alone and keeps a citation chip in the same cell", () => {
+    const text = "| 값 | 근거 |\n|---|---|\n| $a-b$ | GPT-4o-mini[1] |";
+    const html = renderToStaticMarkup(
+      createElement(Markdown, {
+        text,
+        cite: {
+          numbers: new Set([1]),
+          render: () => createElement("b", { "data-chip": "1" }, "1"),
+          markers: [{ start: text.indexOf("[1]"), n: 1 }],
+        },
+      }),
+    );
+    expect(html).toContain('<span class="nobr">GPT-4o-mini</span><b data-chip="1">1</b>');
+    expect(html.match(/class="nobr"/g)).toHaveLength(1);
+  });
+});
