@@ -168,6 +168,15 @@ describe("templates", () => {
     expect(section).toContain("블록 **바로 앞 문장**");
     expect(section).toContain("블록 **바로 아래 `출처: …` 줄**");
     expect(section).toContain("인용으로 치지 않는다");
+    // The supported numbers (#265 replan) and what to do outside them.
+    for (const t of [
+      "절댓값 1,000조 이하",
+      "0이 아니면 절댓값 0.000000001 이상",
+      "소수점 아래 9자리·유효숫자 15자리까지",
+      "10억분의 1 이상",
+      "차트·숫자 카드 대신 표나 글로 쓴다",
+    ])
+      expect(section).toContain(t);
     // Every callout marker, and every example block is one the app really draws.
     for (const m of ["[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"])
       expect(section).toContain(m);

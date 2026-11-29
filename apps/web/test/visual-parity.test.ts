@@ -5,6 +5,7 @@ import {
   cellText,
   chartLayout,
   chartTable,
+  csvText,
   niceTicks,
   parseVisualBlock,
   svgMarkup,
@@ -34,6 +35,13 @@ describe("numbers (one rule set)", () => {
     // Replan: at most 9 decimals, a nonzero |v| of at least 10⁻⁹ — anything finer is refused with a reason.
     const precise = parseVisualBlock("chart", JSON.stringify(chart("bar", [1.234567890123456e-7, 1])));
     expect(precise.ok ? "" : precise.reason).toBe(
+      "값 1.234567890123456e-7: 유효숫자가 너무 많아요 (15자리까지만 그려요)",
+    );
+    const decimals = parseVisualBlock(
+      "chart",
+      '{"type":"bar","labels":["a"],"series":[{"name":"x","values":[0.0000000015]}]}',
+    );
+    expect(decimals.ok ? "" : decimals.reason).toBe(
       "series[0].values[0]: 소수점 아래가 너무 길어요 (9자리까지만 그려요)",
     );
     for (const tiny of [5e-324, 1e-22]) {
@@ -228,5 +236,112 @@ describe("review 3: exact ticks and totals, streaming in quotes, captions, refer
     const b = markdownHtml(doc);
     expect([a.includes("<aside"), a.includes('href="/details"')]).toEqual([false, true]);
     expect([b.includes("<aside"), b.includes('href="/details"')]).toEqual([false, true]);
+  });
+});
+
+/** #265 review 4차의 회귀 사례. */
+describe("review 4: exact tokens, the exact range limit, quotes while streaming, label room, totals", () => {
+  const spec = (type: string, values: string) =>
+    `{"type":"${type}","labels":["가","나"],"series":[{"name":"집계","values":[${values}]}]}`;
+  const parsed = (raw: string) => {
+    const r = parseVisualBlock("chart", raw);
+    if (!r.ok) throw new Error(r.reason);
+    return r.block.spec as InlineChart;
+  };
+
+  it("a token over 15 significant digits is refused (as written), on both sides; 15 are kept exactly", () => {
+    const raw = spec("bar", "12345678.123456781,12345678.123456782");
+    const r = parseVisualBlock("chart", raw);
+    expect(r.ok ? "" : r.reason).toBe("값 12345678.123456781: 유효숫자가 너무 많아요 (15자리까지만 그려요)");
+    expect(markdownHtml(fence("chart", raw))).toContain("유효숫자가 너무 많아요");
+    expect(app(fence("chart", raw))).toContain("유효숫자가 너무 많아요");
+    // A number inside a string is text, never counted.
+    expect(parseVisualBlock("chart", spec("bar", "1,2").replace('"집계"', '"12345678.123456781"')).ok).toBe(
+      true,
+    );
+    const ok = parsed(spec("bar", "1234567.12345678,1234567.12345679"));
+    const t = chartTable(ok);
+    expect(csvText(t.columns, t.rows)).toContain("가,1234567.12345678\r\n나,1234567.12345679");
+    expect(chartLayout(ok, 360).hits.map((h) => h.tip.rows[0]!.value)).toEqual([
+      "1,234,567.12345678",
+      "1,234,567.12345679",
+    ]);
+  });
+
+  it("a range exactly at the limit is drawn ([0.999999999, 1])", () => {
+    const r = parseVisualBlock("chart", spec("line", "0.999999999,1"));
+    expect(r.ok ? "" : r.reason).toBe("");
+  });
+
+  it("a donut's whole total: in the hole when it fits, else under the chart — and in the table", () => {
+    const c = { ...parsed(spec("donut", "1234567890,12345")), unit: "원" } as InlineChart;
+    for (const width of [360, 640]) {
+      const texts = chartLayout(c, width)
+        .shapes.filter((s) => s.k === "text")
+        .map((s) => (s as { t: string }).t);
+      expect(
+        texts.some((t) => t === "1,234,580,235원" || t === "합계 1,234,580,235원"),
+        String(width),
+      ).toBe(true);
+      expect(texts.some((t) => t.includes("…") && t.includes("1,234"))).toBe(false);
+    }
+    expect(chartTable(c).rows.at(-1)).toEqual(["합계", 1234580235, "100%"]);
+  });
+
+  it("neighbouring scatter tick labels never touch at 360px", () => {
+    const c = parsed(
+      JSON.stringify({
+        type: "scatter",
+        xUnit: "초",
+        series: [
+          {
+            name: "측정",
+            points: [
+              { x: 1800000000, y: 20 },
+              { x: 1800000010, y: 25 },
+            ],
+          },
+        ],
+      }),
+    );
+    const x = chartLayout(c, 360).axes.find((a) => a.side === "x")!;
+    const shown = x.labels.map((_, i) => i).filter((i) => x.show?.[i] ?? true);
+    for (let q = 1; q < shown.length; q++) {
+      const [i, j] = [shown[q - 1]!, shown[q]!];
+      expect(
+        x.px[j]! - x.px[i]! - (textWidth(x.labels[i]!, 11) + textWidth(x.labels[j]!, 11)) / 2,
+      ).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("streaming in a quote: the next line's prefix keeps it pending; a blank line (any line break) ends it", () => {
+    const before = `> \`\`\`stats\n> ${STAT}\n> `;
+    expect(app(`${before}\`\`\``, true)).toContain('data-visual-state="drawn"');
+    expect(app(before, true)).toContain('data-state="pending"');
+    expect(app(`> \`\`\`stats\r\n> ${STAT}\r\n> `, true)).toContain('data-state="pending"');
+    for (const nl of ["\n", "\r\n", "\r"])
+      expect(app(`> \`\`\`stats${nl}> ${STAT}${nl}${nl}`, true), JSON.stringify(nl)).toContain(
+        "닫히지 않았어요",
+      );
+  });
+
+  it("refuses each earlier out-of-range input with its reason", () => {
+    for (const [values, reason] of [
+      ["1e-22,2e-22", "작아요"],
+      ["5e-324,1e-323", "작아요"],
+      ["1800000000000,1800000000010", "좁아요"],
+      ["1.234567890123456e-7,1.234567890123457e-7", "유효숫자"],
+    ] as const) {
+      const r = parseVisualBlock("chart", spec("line", values));
+      expect(r.ok ? "" : r.reason).toContain(reason);
+    }
+  });
+
+  it("the citation check counts the LF-normalized length too", () => {
+    for (const extra of [0, 1]) {
+      const raw = `${" ".repeat(20000 - STAT.length - 1 + extra)}\r\n${STAT}`;
+      const md = ["```stats", raw, "```"].join("\r\n");
+      expect(uncitedUnits(md).length).toBe(1 - extra);
+    }
   });
 });

@@ -79,8 +79,19 @@ function hastText(node: HastNode | undefined): string {
   return (node.children ?? []).map(hastText).join("");
 }
 
-/** What follows a code block while a reply streams: nothing yet, or a line break that does not end it. */
-const openEnd = (rest: string) => !/\S/.test(rest) && !/\r?\n[ \t]*\r?\n/.test(rest);
+/**
+ * Whether what follows a code block while a reply streams leaves it open (#265 review 4): the rest of its own line
+ * blank, then at most the line being written — empty or only container prefixes (`> `, indentation: the quote's next
+ * line has begun). A complete blank line (any line break: LF, CRLF, CR) or other text has ended the quote around it.
+ */
+export function openEnd(rest: string): boolean {
+  const lines = rest.split(/\r\n|\r|\n/);
+  const prefixOnly = (l: string) => /^[ \t]*(?:>[ \t]?)*[ \t]*$/.test(l);
+  // The block may end at its last line break (the next line, `> `, already begun) or before it.
+  if (!prefixOnly(lines[0]!)) return false;
+  if (lines.length > 2) return false; // a whole line after the block's last: blank (the quote ended) or other text
+  return lines.length < 2 || prefixOnly(lines[1]!);
+}
 
 function CodeBlock({
   children,

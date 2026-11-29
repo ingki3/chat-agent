@@ -2,6 +2,13 @@ import { formatNumber, withUnit } from "./format.js";
 import { CHART_FONT, percent, type ChartLayout, type Paint, type VzArea, type VzShape } from "./layout.js";
 import { chartColors, diagramPalette, inkOn, CHART_SERIES_MAX } from "./palette.js";
 import type { InlineChart } from "./spec.js";
+import { exactSum, unitsText } from "./decimal.js";
+
+/** An exact decimal as a table cell: a number when the double is it exactly, else its text. */
+const exactCell = (u: bigint): Cell => {
+  const t = unitsText(u);
+  return String(Number(t)) === t ? Number(t) : t;
+};
 
 /** The halfway colour of two `#rrggbb` colours. */
 const mix = (a: string, b: string) =>
@@ -130,11 +137,15 @@ export function chartTable(spec: InlineChart): ChartTable {
     const total = s.values.reduce<number>((a, v) => a + (v ?? 0), 0);
     return {
       columns: ["항목", head(s.name, spec.unit), "비율"],
-      rows: spec.labels.map((l, i) => {
-        // A real 0 is a 0% share; a missing value has none (empty in the CSV, "—" in the table).
-        const v = s.values[i] ?? null;
-        return [l, v, v === null ? null : percent(v, total)];
-      }),
+      rows: [
+        ...spec.labels.map((l, i): Cell[] => {
+          // A real 0 is a 0% share; a missing value has none (empty in the CSV, "—" in the table).
+          const v = s.values[i] ?? null;
+          return [l, v, v === null ? null : percent(v, total)];
+        }),
+        // The total, computed exactly (a number while a double holds it exactly, else its exact decimal text).
+        ["합계", exactCell(exactSum(s.values) ?? 0n), "100%"],
+      ],
       numeric: [false, true, true],
     };
   }

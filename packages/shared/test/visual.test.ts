@@ -620,7 +620,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
       reason("chart", {
         type: "line",
         labels: ["a", "b"],
-        series: [{ name: "x", values: [1e14, 1e14 + 0.5] }],
+        series: [{ name: "x", values: [100000000, 100000000.05] }],
       }),
     ).toMatch(/^values: 값의 범위가 차트로 그리기에 너무 좁아요/);
     // Bars grow from 0: their axis is 0 to the top, never too narrow.
@@ -628,7 +628,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
       reason("chart", {
         type: "bar",
         labels: ["a", "b"],
-        series: [{ name: "x", values: [1e14, 1e14 + 0.5] }],
+        series: [{ name: "x", values: [100000000, 100000000.05] }],
       }),
     ).toBe("ok");
     // All equal: the 0-based axis.
@@ -650,6 +650,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
       ["a", 10, "100%"],
       ["b", null, null],
       ["c", 0, "0%"],
+      ["합계", 10, "100%"],
     ]);
     expect(l.hits).toHaveLength(1);
   });
@@ -662,10 +663,22 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
     let checked = 0;
     for (let k = 0; k < 300; k++) {
       const type = CHART_TYPES[k % CHART_TYPES.length]!;
+      // Values as decimal tokens (as a model writes them), never via a double: integer digits and up to 9 decimals.
       const d = [0, 1, 2, 3, 6, 9][int(0, 5)]!;
-      const scale = [1, 37, 1e4, 1e8, 1e12][int(0, 4)]! * (d >= 6 ? 1e-3 : 1);
-      const value = (neg: boolean) =>
-        rnd() < 0.1 ? null : Number(((neg && rnd() < 0.3 ? -1 : 1) * rnd() * scale).toFixed(d));
+      const intLen = [1, 2, 5, 9, 13][int(0, 4)]!;
+      const digits = (len: number) => Array.from({ length: len }, () => int(0, 9)).join("");
+      const token = (neg: boolean) => {
+        const ip = String(BigInt(`1${digits(intLen - 1)}`) * (rnd() < 0.2 ? 0n : 1n));
+        const fp = d ? digits(d) : "";
+        return `${neg && rnd() < 0.3 ? "-" : ""}${ip}${fp ? `.${fp}` : ""}`;
+      };
+      const tokens: string[] = [];
+      /** A placeholder for a raw token: replaced in the JSON text below. */
+      const always = (neg: boolean) => {
+        tokens.push(token(neg));
+        return `§${tokens.length - 1}§`;
+      };
+      const value = (neg: boolean) => (rnd() < 0.1 ? null : always(neg));
       const pie = type === "pie" || type === "donut";
       const n = pie ? int(1, 8) : int(1, 60);
       const m = pie ? 1 : int(type === "combo" ? 2 : 1, 8);
@@ -676,8 +689,8 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
               series: Array.from({ length: m }, (_, j) => ({
                 name: `s${j}`,
                 points: Array.from({ length: int(1, 40) }, () => ({
-                  x: value(true) ?? 1,
-                  y: value(true) ?? 2,
+                  x: always(true),
+                  y: always(true),
                 })),
               })),
             }
@@ -686,9 +699,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
               labels: Array.from({ length: n }, (_, i) => `분류 ${i + 1}`),
               series: Array.from({ length: m }, (_, j) => ({
                 name: `계열 ${j}`,
-                values: Array.from({ length: n }, (_, i) =>
-                  i === 0 ? Number(scale.toFixed(d)) || 1 : value(!pie),
-                ),
+                values: Array.from({ length: n }, (_, i) => (i === 0 ? always(false) : value(!pie))),
                 ...(type === "combo"
                   ? {
                       mark: j === 0 ? "bar" : j === 1 ? "line" : rnd() < 0.5 ? "bar" : "line",
@@ -697,12 +708,44 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
                   : {}),
               })),
             };
-      const r = parseVisualBlock("chart", JSON.stringify(spec));
-      if (!r.ok) continue; // a spec outside the supported range is refused, never laid out
+      const raw = JSON.stringify(spec).replace(/"(§(\d+)§|\d+)"/g, (_, all: string, i?: string) =>
+        i !== undefined ? tokens[Number(i)]! : all,
+      );
+      const r = parseVisualBlock("chart", raw);
+      const sig = (t: string) =>
+        t.replace(/^-/, "").replace(".", "").replace(/^0+/, "").replace(/0+$/, "").length;
+      if (!r.ok) {
+        // Refused only for a reason of the supported range — never for a token it should take.
+        if (!/유효숫자|너무 좁아요|소수점 아래|너무 작아요|합계가 0/.test(r.reason))
+          bad.push(`refused: ${r.reason}`);
+        if (/유효숫자/.test(r.reason) && !tokens.some((t) => sig(t) > 15))
+          bad.push(`refused a short token: ${r.reason}`);
+        continue;
+      }
+      if (tokens.some((t) => sig(t) > 15)) bad.push(`took a token over 15 digits`);
+      // Each value reads exactly as its token (trailing zeros of the fraction aside).
+      const c0 = r.block.spec as InlineChart;
+      if (c0.type !== "scatter") {
+        const shown = c0.series
+          .flatMap((s) => s.values)
+          .filter((v): v is number => v !== null)
+          .map(formatNumber);
+        const want = (t: string) =>
+          t
+            .replace(/(\.\d*?)0+$/, "$1")
+            .replace(/\.$/, "")
+            .replace(
+              /^(-?)(\d+)/,
+              (_m, sg: string, ip: string) => `${sg}${ip.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}`,
+            )
+            .replace(/^-0$/, "0");
+        if (shown.join("|") !== tokens.map(want).join("|"))
+          bad.push(`values read differently: ${shown.slice(0, 3)} vs ${tokens.slice(0, 3).map(want)}`);
+      }
       const c = r.block.spec as InlineChart;
       for (const width of [280, 360, 760]) {
         const l = chartLayout(c, width);
-        const where = `${type} d${d} ${scale} ${width}`;
+        const where = `${type} d${d} i${intLen} ${width}`;
         if (!numbersOf(l).every(Number.isFinite)) bad.push(`${where}: not finite`);
         for (const sh of l.shapes) {
           if (sh.k === "path")
@@ -755,6 +798,23 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
             if (a.ticks[0]! > Math.min(...vs) || a.ticks.at(-1)! < Math.max(...vs))
               bad.push(`${where}: ${side} ticks miss the data`);
           }
+        }
+        // Axis labels never touch: across along a horizontal axis, a line apart on a vertical one; inside the drawing.
+        for (const axis of l.axes) {
+          const idx = axis.labels.map((_, i) => i).filter((i) => axis.show?.[i] ?? true);
+          for (let q = 1; q < idx.length; q++) {
+            const [i, j] = [idx[q - 1]!, idx[q]!];
+            const need =
+              axis.side === "x" ? (textWidth(axis.labels[i]!, 11) + textWidth(axis.labels[j]!, 11)) / 2 : 11;
+            if (Math.abs(axis.px[j]! - axis.px[i]!) < need)
+              bad.push(`${where}: ${axis.side} labels touch (${axis.labels[i]}, ${axis.labels[j]})`);
+          }
+          if (axis.side === "x")
+            for (const i of idx) {
+              const w = textWidth(axis.labels[i]!, 11) / 2;
+              if (axis.px[i]! - w < 0 || axis.px[i]! + w > width)
+                bad.push(`${where}: x label ${axis.labels[i]} cut`);
+            }
         }
         // A combo's two axes: one pixel grid.
         if (c.type === "combo") {

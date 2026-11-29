@@ -84,7 +84,14 @@ export type ChartLayout = {
   /** The drawing's accessible name. */
   label: string;
   /** Each axis' ticks, their labels and where they are drawn (y pixels for left/right/y, x pixels for x). */
-  axes: { side: "left" | "right" | "x" | "y"; ticks: number[]; labels: string[]; px: number[] }[];
+  axes: {
+    side: "left" | "right" | "x" | "y";
+    ticks: number[];
+    labels: string[];
+    px: number[];
+    /** Which labels are drawn (a horizontal axis leaves out any that would touch). Absent: all. */
+    show?: boolean[];
+  }[];
 };
 
 /** The fonts of a drawing (system fonts with Korean glyphs — an SVG file or image cannot use the page's web fonts). */
@@ -192,6 +199,46 @@ function footer(shapes: VzShape[], width: number, y: number, spec: InlineChart):
 }
 
 const tickCount = (px: number, per: number) => clamp(Math.round(px / per), 2, 6);
+
+/** Room between two neighbouring labels of a horizontal axis. */
+const LABEL_GAP = 6;
+
+/**
+ * Ticks along a horizontal axis whose labels never touch (#265 review 4): from `count` intervals down to one, the first
+ * whose neighbouring labels (estimated widths) fit their spacing over the plot width `span(labels)` gives; if even one
+ * interval is too tight, every label that would touch the one before it is left out (`show`). Labels are never cut.
+ */
+function spreadTicks(
+  make: (count: number) => Ticks,
+  count: number,
+  unit: string | undefined,
+  span: (labels: readonly string[]) => number,
+): { t: Ticks; labels: string[]; show: boolean[] } {
+  const fits = (t: Ticks, labels: string[]) => {
+    const gap = span(labels) / Math.max(1, t.ticks.length - 1);
+    return labels.every(
+      (l, i) => i === 0 || gap >= (textWidth(l, TICK) + textWidth(labels[i - 1]!, TICK)) / 2 + LABEL_GAP,
+    );
+  };
+  let last: { t: Ticks; labels: string[] } | null = null;
+  for (let c = count; c >= 1; c--) {
+    const t = make(c);
+    const labels = axisLabels(t, unit);
+    last = { t, labels };
+    if (fits(t, labels)) return { t, labels, show: labels.map(() => true) };
+  }
+  const { t, labels } = last!;
+  const gap = span(labels) / Math.max(1, t.ticks.length - 1);
+  const show: boolean[] = [];
+  let prev = -1;
+  labels.forEach((l, i) => {
+    const ok =
+      prev < 0 || (i - prev) * gap >= (textWidth(l, TICK) + textWidth(labels[prev]!, TICK)) / 2 + LABEL_GAP;
+    show.push(ok);
+    if (ok) prev = i;
+  });
+  return { t, labels, show };
+}
 
 function categoryLabels(labels: readonly string[], band: number): { show: boolean; text: string }[] {
   const widest = Math.max(...labels.map((l) => textWidth(l, TICK)));
@@ -563,12 +610,20 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const barT = Math.min(16, (rowH - 10 - (m - 1) * 2) / m);
   const labelW = Math.min(width * 0.34, Math.max(...spec.labels.map((l) => textWidth(l, TICK)))) + 10;
   const ends = m === 1 && n <= 30;
+  const endW = ends ? Math.max(...vs.map((v) => textWidth(formatNumber(v), TICK))) + 8 : 0;
   // A negative bar's value label goes left of its end: room for it before the category labels (#265 review).
   const lo0 = Math.min(...vs);
   const roomLeft = ends && lo0 < 0 ? (Math.max(...vs, 0) - Math.min(lo0, 0)) * 0.15 : 0;
-  const t0 = niceTicks(lo0 - roomLeft, Math.max(...vs), tickCount(width - labelW, 90), true);
-  const tl0 = axisLabels(t0, spec.unit);
-  const endW = ends ? Math.max(...vs.map((v) => textWidth(formatNumber(v), TICK))) + 8 : 0;
+  const {
+    t: t0,
+    labels: tl0,
+    show: show0,
+  } = spreadTicks(
+    (count) => niceTicks(lo0 - roomLeft, Math.max(...vs), count, true),
+    tickCount(width - labelW, 90),
+    spec.unit,
+    (labels) => width - PAD - Math.max(endW, textWidth(labels.at(-1)!, TICK) / 2) - (PAD + labelW),
+  );
   const plotL = PAD + labelW;
   const plotR = width - PAD - Math.max(endW, textWidth(tl0.at(-1)!, TICK) / 2);
   const plotW = Math.max(40, plotR - plotL);
@@ -598,15 +653,16 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
       stroke: t === 0 || (k === 0 && t0.lo >= 0) ? "axis" : "grid",
       sw: 1,
     });
-    shapes.push({
-      k: "text",
-      x: X,
-      y: n1(plotBottom + 15),
-      t: tl0[k]!,
-      size: TICK,
-      fill: "muted",
-      anchor: "middle",
-    });
+    if (show0[k])
+      shapes.push({
+        k: "text",
+        x: X,
+        y: n1(plotBottom + 15),
+        t: tl0[k]!,
+        size: TICK,
+        fill: "muted",
+        anchor: "middle",
+      });
   });
   const zero = x(clamp(0, t0.lo, t0.hi));
   spec.labels.forEach((l, i) => {
@@ -671,7 +727,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
     shapes,
     hits,
     label: chartLabel(spec, `항목 ${n}개, 계열 ${m}개`),
-    axes: [{ side: "x", ticks: t0.ticks, labels: tl0, px: t0.ticks.map((t) => n1(x(t))) }],
+    axes: [{ side: "x", ticks: t0.ticks, labels: tl0, px: t0.ticks.map((t) => n1(x(t))), show: show0 }],
   };
 }
 
@@ -695,8 +751,19 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
   const leftW = Math.max(...fy.map((t) => textWidth(t, TICK))) + 8;
   // The x ticks for the width at hand; then the margins make room for half of the first and last label (centred on
   // their ticks — #265 review: a long last label was cut at 360px).
-  const tx = niceTicks(Math.min(...xs), Math.max(...xs), tickCount(width - 2 * PAD - leftW, 90), false, true);
-  const fx = axisLabels(tx, spec.xUnit);
+  const {
+    t: tx,
+    labels: fx,
+    show: showX,
+  } = spreadTicks(
+    (count) => niceTicks(Math.min(...xs), Math.max(...xs), count, false, true),
+    tickCount(width - 2 * PAD - leftW, 90),
+    spec.xUnit,
+    (labels) =>
+      width -
+      Math.max(PAD + 10, textWidth(labels.at(-1)!, TICK) / 2 + 2) -
+      Math.max(PAD + leftW, textWidth(labels[0]!, TICK) / 2 + 2),
+  );
   const plotL = Math.max(PAD + leftW, textWidth(fx[0]!, TICK) / 2 + 2);
   const plotR = width - Math.max(PAD + 10, textWidth(fx.at(-1)!, TICK) / 2 + 2);
   const plotW = Math.max(40, plotR - plotL);
@@ -748,15 +815,16 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
         stroke: t === 0 ? "axis" : "grid",
         sw: 1,
       });
-    shapes.push({
-      k: "text",
-      x,
-      y: n1(plotBottom + 16),
-      t: fx[k]!,
-      size: TICK,
-      fill: "muted",
-      anchor: "middle",
-    });
+    if (showX[k])
+      shapes.push({
+        k: "text",
+        x,
+        y: n1(plotBottom + 16),
+        t: fx[k]!,
+        size: TICK,
+        fill: "muted",
+        anchor: "middle",
+      });
   });
   let bottom = plotBottom + 22;
   const xcap = axisCaption(spec.xLabel, spec.xUnit);
@@ -817,7 +885,7 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
     hits,
     label: chartLabel(spec, `점 ${pts.length}개`),
     axes: [
-      { side: "x", ticks: tx.ticks, labels: fx, px: tx.ticks.map((t) => n1(X(t))) },
+      { side: "x", ticks: tx.ticks, labels: fx, px: tx.ticks.map((t) => n1(X(t))), show: showX },
       { side: "y", ticks: ty.ticks, labels: fy, px: ty.ticks.map((t) => n1(Y(t))) },
     ],
   };
@@ -895,6 +963,9 @@ function pie(spec: PieChart, width: number): ChartLayout {
     });
     a = a1;
   });
+  // The total, exact and whole (#265 review 4): in the hole at 16px, or smaller where that fits; else under the chart.
+  const totalText = withUnit(formatTotal(exactTotal, spec.unit), spec.unit);
+  const totalSize = inner ? [16, 13, 11].find((z) => textWidth(totalText, z) <= inner * 1.7) : undefined;
   if (inner) {
     shapes.push({
       k: "text",
@@ -905,16 +976,17 @@ function pie(spec: PieChart, width: number): ChartLayout {
       fill: "muted",
       anchor: "middle",
     });
-    shapes.push({
-      k: "text",
-      x: n1(cx),
-      y: n1(cy + 14),
-      t: fitText(withUnit(formatTotal(exactTotal, spec.unit), spec.unit), 16, inner * 1.7),
-      size: 16,
-      fill: "fg",
-      anchor: "middle",
-      weight: 600,
-    });
+    if (totalSize)
+      shapes.push({
+        k: "text",
+        x: n1(cx),
+        y: n1(cy + 14),
+        t: totalText,
+        size: totalSize,
+        fill: "fg",
+        anchor: "middle",
+        weight: 600,
+      });
   }
   // The legend lists every slice with its share: identity never rests on colour alone.
   const items = spec.labels.map((l, i) => ({ l, i, v: vals[i] ?? null }));
@@ -938,7 +1010,20 @@ function pie(spec: PieChart, width: number): ChartLayout {
     });
     ly += rowH;
   }
-  const bottom = Math.max(cy + R + 10, ly + 4);
+  let bottom = Math.max(cy + R + 10, ly + 4);
+  if (inner && !totalSize) {
+    bottom += 16;
+    shapes.push({
+      k: "text",
+      x: PAD,
+      y: n1(bottom),
+      t: fitText(`합계 ${totalText}`, LEGEND, width - 2 * PAD),
+      size: LEGEND,
+      fill: "fg",
+      anchor: "start",
+      weight: 600,
+    });
+  }
   const height = footer(shapes, width, bottom, spec);
   return {
     width,

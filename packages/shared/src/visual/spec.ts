@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { exactSum, toUnits, unitsText } from "./decimal.js";
 import { CHART_SERIES_MAX } from "./palette.js";
 
 /**
@@ -259,6 +260,39 @@ const KIND: Record<string, string> = {
   object: "객체({ … })",
 };
 
+/**
+ * The first number token of a JSON text (outside its strings) with more than 15 significant digits, as written — or
+ * null. Significant: the digits without the sign, the exponent, leading zeros and trailing zeros of the fraction.
+ */
+export function longNumber(json: string): string | null {
+  const token = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  for (let i = 0; i < json.length;) {
+    const ch = json[i]!;
+    if (ch === '"') {
+      // Skip a string, escapes included.
+      i++;
+      while (i < json.length && json[i] !== '"') i += json[i] === "\\" ? 2 : 1;
+      i++;
+      continue;
+    }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      token.lastIndex = i;
+      const m = token.exec(json);
+      if (!m) {
+        i++;
+        continue;
+      }
+      const [, int = "", frac = ""] = /^-?(\d+)(?:\.(\d+))?/.exec(m[0])!;
+      const digits = `${int}${frac.replace(/0+$/, "")}`.replace(/^0+/, "").replace(frac ? /$^/ : /0+$/, "");
+      if (digits.length > 15) return m[0];
+      i += m[0].length;
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+
 /** The first problem zod found, as one Korean line. */
 function issueText(issue: z.core.$ZodIssue): string {
   const where = pathText(issue.path);
@@ -315,9 +349,13 @@ function jsonErrorLine(source: string, e: unknown): string {
  */
 function narrow(values: readonly number[], zero: boolean, axis: string): string | null {
   if (!values.length) return null;
-  const lo = Math.min(...values, ...(zero ? [0] : []));
-  const hi = Math.max(...values, ...(zero ? [0] : []));
-  if (hi === lo || hi - lo >= Math.max(Math.abs(hi), Math.abs(lo)) * L.spread) return null;
+  // In exact decimal units (#265 review 4: `[0.999999999, 1]` is exactly at the limit — drawn).
+  const us = values.map((v) => toUnits(v));
+  if (zero) us.push(0n);
+  const lo = us.reduce((a, b) => (b < a ? b : a));
+  const hi = us.reduce((a, b) => (b > a ? b : a));
+  const size = (hi < 0n ? -hi : hi) > (lo < 0n ? -lo : lo) ? (hi < 0n ? -hi : hi) : lo < 0n ? -lo : lo;
+  if (hi === lo || (hi - lo) * 1_000_000_000n >= size) return null;
   return `${axis}: 값의 범위가 차트로 그리기에 너무 좁아요 (가장 큰 값과 작은 값의 차이가 값 크기의 10억분의 1보다 작아요)`;
 }
 const nums = (vs: readonly (number | null)[]) => vs.filter((v): v is number => v !== null);
@@ -364,10 +402,8 @@ function chartShape(c: InlineChart): string | null {
       c.type === "stacked"
         ? c.labels.flatMap((_, i) => {
             const vs = nums(c.series.map((s) => s.values[i] ?? null));
-            return [
-              vs.filter((v) => v > 0).reduce((a, v) => a + v, 0),
-              vs.filter((v) => v < 0).reduce((a, v) => a + v, 0),
-            ];
+            const sum = (xs: number[]) => Number(unitsText(exactSum(xs) ?? 0n));
+            return [sum(vs.filter((v) => v > 0)), sum(vs.filter((v) => v < 0))];
           })
         : c.series.flatMap((s) => nums(s.values));
     const r = narrow(values, c.type !== "line", "values");
@@ -415,6 +451,10 @@ export function parseVisualBlock(lang: VisualLang, raw: string): VisualParse {
       reason: `너무 길어요 (원본 ${fmtInt(source.length)}자, 최대 ${fmtInt(L.source)}자)`,
     };
   if (!source.trim()) return { ok: false, reason: "내용이 비어 있어요" };
+  // Every number as written (before JSON.parse makes it a double): at most 15 significant digits, so the double is that
+  // number exactly (#265 review 4: `12345678.123456781` and `…782` were the same double).
+  const long = longNumber(source);
+  if (long) return { ok: false, reason: `값 ${long}: 유효숫자가 너무 많아요 (15자리까지만 그려요)` };
   let data: unknown;
   try {
     data = JSON.parse(source);

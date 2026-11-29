@@ -729,6 +729,13 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
   await stranger.close();
 
   if (!SERVER_RENDERS) return;
+  // Where January's bar is when the page is laid out for print at the PDF's content width.
+  const printCtx = await browser.newContext({ viewport: { width: 717, height: 1000 } });
+  const printPage = await printCtx.newPage();
+  await printPage.emulateMedia({ media: "print", colorScheme: "light" });
+  await printPage.setContent(raw);
+  const expected = (await printPage.locator("figure[data-chart=bar] .vz-w svg path").first().boundingBox())!;
+  await printCtx.close();
   // PDFs (owner's and the public link's): drawn shapes and Korean labels on the page, in the light print colours.
   const owner = await page.request.get(`/a/${artifactId}/v/1/pdf`);
   expect(owner.status()).toBe(200);
@@ -750,6 +757,11 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
     expect(bar, `${what}: a bar in the series colour on the page`).not.toBeNull();
     expect(bar!.height, what).toBeGreaterThan(30);
     expect(bar!.width, what).toBeGreaterThan(6);
+    // …and it is where the layout puts January's bar: the same page laid out for print at the PDF's content width
+    // (A4 less 0.4in margins = 717 CSS px), its first bar's box at 72/96 scale from the 0.4in (28.8pt) margin. A bar
+    // drawn in another category's column fails this.
+    expect(Math.abs(bar!.x - (28.8 + expected.x * 0.75)), `${what}: bar x`).toBeLessThanOrEqual(3);
+    expect(Math.abs(bar!.width - expected.width * 0.75), `${what}: bar width`).toBeLessThanOrEqual(3);
     const p = await pdfPage(bytes);
     for (const t of [
       "월별매출",
