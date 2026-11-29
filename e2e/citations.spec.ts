@@ -319,10 +319,20 @@ async function previewFollowsTableScroll(page: Page, md: Locator, area: Locator)
     await chip.elementHandle(),
   );
   expect(await wrap.evaluate((w) => w.scrollLeft)).toBeGreaterThanOrEqual(120);
-  // The page brought to the preview's link (as a person scrolls down to it).
-  await preview
-    .getByRole("link", { name: /원문 열기/ })
-    .evaluate((a) => a.scrollIntoView({ block: "center", inline: "nearest" }));
+  // The conversation (or share page) scrolled down to the preview's link, as a person does — vertically only, so
+  // the table keeps its sideways scroll (the window too, where the page itself scrolls).
+  await area.evaluate(
+    (a, l) => {
+      const mid = () => {
+        const r = (l as Element).getBoundingClientRect();
+        return (r.top + r.bottom) / 2;
+      };
+      const box = a.getBoundingClientRect();
+      a.scrollTop += mid() - (box.top + box.bottom) / 2;
+      window.scrollBy(0, mid() - window.innerHeight / 2);
+    },
+    await preview.getByRole("link", { name: /원문 열기/ }).elementHandle(),
+  );
   const state = async () =>
     area.evaluate(
       (a, [w, c, p]) => {
@@ -342,6 +352,7 @@ async function previewFollowsTableScroll(page: Page, md: Locator, area: Locator)
         const lr = link?.getBoundingClientRect();
         const hit = lr && document.elementFromPoint((lr.left + lr.right) / 2, (lr.top + lr.bottom) / 2);
         return {
+          tableScrolled: (w as Element).scrollLeft >= 120,
           chipVisible: chipBox.left >= left && chipBox.right <= right,
           inside: box.left >= left - 0.5 && box.right <= right + 0.5,
           linkClickable: !!link && hit?.closest("a") === link,
@@ -349,7 +360,9 @@ async function previewFollowsTableScroll(page: Page, md: Locator, area: Locator)
       },
       [await wrap.elementHandle(), await chip.elementHandle(), await preview.elementHandle()] as const,
     );
-  await expect.poll(state).toEqual({ chipVisible: true, inside: true, linkClickable: true });
+  await expect
+    .poll(state)
+    .toEqual({ tableScrolled: true, chipVisible: true, inside: true, linkClickable: true });
   await page.keyboard.press("Escape");
   await expect(preview).toHaveCount(0);
   await wrap.evaluate((w) => (w.scrollLeft = 0));
