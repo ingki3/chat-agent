@@ -868,9 +868,13 @@ export function uncitedUnits(
     const line = /^[^\r\n]*/.exec(text.slice(u.after.start, u.after.end))![0];
     const t = line.trim();
     // A chart or card's line is a `출처:` line only (#265 review 6: a `※` note under a card says something else).
+    // Its first line is the whole of an explicit `출처:` line, however long its links' addresses (#265 review 7);
+    // a table's caption keeps its 160-character limit.
     const caption = u.visual ? SOURCE_LINE : CAPTION;
     return (
-      t.length <= 160 && caption.test(t) && cited({ start: u.after.start, end: u.after.start + line.length })
+      (u.visual || t.length <= 160) &&
+      caption.test(t) &&
+      cited({ start: u.after.start, end: u.after.start + line.length })
     );
   };
   return blocks

@@ -89,39 +89,66 @@ function hastText(node: HastNode | undefined): string {
  */
 export function openEnd(block: string, start: number, end: number): boolean {
   const lineStart = Math.max(block.lastIndexOf("\n", start - 1), block.lastIndexOf("\r", start - 1)) + 1;
-  // The fence's containers, from its opening line: how many quotes deep, and the list indentation inside them.
-  const open = containers(
-    block.slice(lineStart, start).replace(/[-*+]|\d{1,9}[.)]/g, (m) => " ".repeat(m.length)),
-  );
+  // The fence's containers, read from its opening line as markdown reads them (list items, quotes, nested).
+  const stack = containerStack(block.slice(lineStart, start));
   let parts = block.slice(end).split(/\r\n|\r|\n/);
   if (!(end > 0 && /[\r\n]/.test(block[end - 1]!))) {
     if (/\S/.test(parts[0]!)) return false; // the rest of the block's own last line
     parts = parts.slice(1);
   }
   if (parts.length > 1) return false; // a whole line after the block
-  // The line being written: only container prefixes so far, never deeper quotes than the fence's (#265 review 6:
-  // ` > ` is the same quote — up to three spaces may come before each `>`).
-  const line = containers(parts[0] ?? "");
-  return line !== null && open !== null && line.depth <= open.depth;
+  return continues(stack, parts[0] ?? "");
+}
+
+type Container = { kind: "list"; col: number } | { kind: "quote" };
+
+/**
+ * The containers an opening line's prefix opens (#265 review 7): a list item (`-`, `10.` …) whose content starts at
+ * column `col`, a quote (`>` after at most three spaces, one space after it its own) — in order, nested as written.
+ */
+function containerStack(prefix: string): Container[] {
+  const out: Container[] = [];
+  let i = 0;
+  for (;;) {
+    let j = i;
+    while (prefix[j] === " " && j - i < 3) j++;
+    const list = /^([-*+]|\d{1,9}[.)])( {1,4}|$)/.exec(prefix.slice(j));
+    if (list) {
+      i = j + list[0].length;
+      out.push({ kind: "list", col: i });
+    } else if (prefix[j] === ">") {
+      i = j + 1;
+      if (prefix[i] === " ") i++;
+      out.push({ kind: "quote" });
+    } else return out;
+  }
 }
 
 /**
- * A line start read as markdown containers: quote markers (`>`, each after at most three spaces, one space after it
- * belonging to the marker) and the whitespace after them. Null when anything else is there.
+ * Whether the line being written (`line`, possibly unfinished) still continues those containers: a list item's
+ * indentation, then each quote's `>` (after at most three spaces) — so far, with nothing else. A line that leaves a
+ * container (a top-level `> ` after a list item's fence) or holds other text does not.
  */
-function containers(s: string): { depth: number; indent: number } | null {
+function continues(stack: readonly Container[], line: string): boolean {
   let i = 0;
-  let depth = 0;
-  for (;;) {
-    let j = i;
-    while (j < s.length && j - i < 3 && s[j] === " ") j++;
-    if (s[j] !== ">") break;
-    depth++;
-    i = j + 1;
-    if (s[i] === " " || s[i] === "\t") i++;
+  for (const c of stack) {
+    if (c.kind === "list") {
+      while (i < c.col && line[i] === " ") i++;
+      if (i === line.length) return true;
+      if (i < c.col) return false;
+    } else {
+      let k = 0;
+      while (line[i] === " " && k < 3) {
+        i++;
+        k++;
+      }
+      if (i === line.length) return true;
+      if (line[i] !== ">") return false;
+      i++;
+      if (line[i] === " ") i++;
+    }
   }
-  const rest = s.slice(i);
-  return /\S/.test(rest) ? null : { depth, indent: rest.length };
+  return !/\S/.test(line.slice(i));
 }
 
 function CodeBlock({

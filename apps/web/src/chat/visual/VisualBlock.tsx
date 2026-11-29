@@ -225,6 +225,30 @@ function useWidth(ref: RefObject<HTMLElement | null>): number {
   return w;
 }
 
+/**
+ * Where a tooltip of `size` goes for a point at `at` (#265 review 7: eight series at 360px ran past the card's bottom):
+ * inside the drawing whatever it holds — above the point when there is room, else below it when there is, else
+ * wherever it fits; a tooltip taller than the drawing scrolls inside its own box (`maxH`).
+ */
+export function tipPlacement(
+  at: { x: number; y: number },
+  size: { w: number; h: number },
+  layout: { width: number; height: number },
+): { left: number; top: number; maxH: number } {
+  const maxH = Math.max(40, layout.height - 4);
+  const h = Math.min(size.h, maxH);
+  const left = Math.max(4, Math.min(layout.width - size.w - 4, at.x - size.w / 2));
+  const above = at.y - h - 10;
+  const below = at.y + 14;
+  const top =
+    above >= 2
+      ? above
+      : below + h <= layout.height - 2
+        ? below
+        : Math.max(2, Math.min(layout.height - h - 2, above));
+  return { left, top, maxH };
+}
+
 function ChartSvg({ layout, paint }: { layout: ChartLayout; paint: (p: Paint) => string }) {
   const [hover, setHover] = useState<number | null>(null);
   const hit = hover === null ? null : layout.hits[hover];
@@ -235,9 +259,9 @@ function ChartSvg({ layout, paint }: { layout: ChartLayout; paint: (p: Paint) =>
     const el = tipRef.current;
     if (el) setTipSize({ w: el.offsetWidth, h: el.offsetHeight });
   }, [hover]);
-  const left = hit ? Math.max(4, Math.min(layout.width - tipSize.w - 4, hit.at.x - tipSize.w / 2)) : 0;
-  const above = hit ? hit.at.y - tipSize.h - 10 : 0;
-  const top = hit ? (above >= 0 ? above : hit.at.y + 14) : 0;
+  const { left, top, maxH } = hit
+    ? tipPlacement(hit.at, tipSize, layout)
+    : { left: 0, top: 0, maxH: layout.height - 4 };
   // A touch shows the value until another touch: a touch pointer "leaves" as soon as the finger lifts, so only a
   // touch somewhere else on the page closes it.
   const plot = useRef<HTMLDivElement>(null);
@@ -305,7 +329,13 @@ function ChartSvg({ layout, paint }: { layout: ChartLayout; paint: (p: Paint) =>
         </g>
       </svg>
       {hit && (
-        <div ref={tipRef} className="vz-tip" role="tooltip" data-testid="chart-tooltip" style={{ left, top }}>
+        <div
+          ref={tipRef}
+          className="vz-tip"
+          role="tooltip"
+          data-testid="chart-tooltip"
+          style={{ left, top, maxHeight: maxH, overflowY: "auto" }}
+        >
           <div className="vz-tip-title">{hit.tip.title}</div>
           {hit.tip.rows.map((r, i) => (
             <div key={i} className="vz-tip-row">

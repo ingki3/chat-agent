@@ -15,6 +15,7 @@ import {
   type InlineChart,
 } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
+import { tipPlacement } from "../src/chat/visual/VisualBlock.js";
 import { markdownHtml } from "../../server/src/artifacts/markdown.js";
 
 /**
@@ -509,22 +510,15 @@ describe("review 6: source lines, scatter targets, indented quotes, CR sentences
     if (!r.ok) throw new Error(r.reason);
     const l = chartLayout(r.block.spec as InlineChart, 360);
     for (const [i, h] of l.hits.entries()) {
-      const c = h.area as { cx: number; cy: number };
-      const covering = l.hits
-        .map((o, j) => ({ j, a: o.area as { cx: number; cy: number; r: number } }))
-        .filter(({ a }) => Math.hypot(a.cx - c.cx, a.cy - c.cy) <= a.r);
+      const covering = l.hits.map((o, j) => ({ j, o })).filter(({ o }) => inTarget(o.area, h.at.x, h.at.y));
       expect(
         covering.map((x) => x.j),
         `point ${i}`,
       ).toEqual([i]);
     }
     const svg = svgMarkup(l, () => "#000", { titles: true });
-    const targets = [
-      ...svg.matchAll(
-        /<circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)" style="fill:transparent"><title>([^\n<]+)/g,
-      ),
-    ];
-    expect(targets.map((m) => m[4])).toEqual(["측정", "A", "B", "측정"]);
+    const targets = [...svg.matchAll(/<path d="[^"]+" style="fill:transparent"><title>([^\n<]+)/g)];
+    expect(targets.map((m) => m[1])).toEqual(["측정", "A", "B", "측정"]);
   });
 
   it("streaming: an indented ` > ` is the same quote — still pending until its closing fence", () => {
@@ -568,5 +562,118 @@ describe("review 6: source lines, scatter targets, indented quotes, CR sentences
     const html = markdownHtml(fence("chart", JSON.stringify(s)));
     expect(html).not.toContain(">분기 (원)</text>");
     expect(html).toContain(">단위: 원</text>");
+  });
+});
+
+/** Whether a point is inside a hover target (a circle or a polygon path). */
+function inTarget(
+  a: { k: string; cx?: number; cy?: number; r?: number; d?: string },
+  x: number,
+  y: number,
+): boolean {
+  if (a.k === "circle") return Math.hypot(a.cx! - x, a.cy! - y) <= a.r!;
+  if (a.k !== "path") return false;
+  const pts = [...a.d!.matchAll(/[ML](-?[\d.]+) (-?[\d.]+)/g)].map(
+    (m) => [Number(m[1]), Number(m[2])] as const,
+  );
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i]!;
+    const [xj, yj] = pts[j]!;
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/** #265 review 7차의 회귀 사례. */
+describe("review 7: tooltips inside the card, nearest-point targets, list + quote streaming, long source links", () => {
+  it("a tooltip with five or eight series stays inside a 360px drawing", () => {
+    for (const count of [5, 8]) {
+      const spec = {
+        type: "bar",
+        labels: ["1분기", "2분기", "3분기"],
+        series: Array.from({ length: count }, (_, i) => ({ name: `팀${i + 1}`, values: [50, 100 - i, 0] })),
+      };
+      const r = parseVisualBlock("chart", JSON.stringify(spec));
+      if (!r.ok) throw new Error(r.reason);
+      const l = chartLayout(r.block.spec as InlineChart, 360);
+      // The tooltip's height: a title and a row per series at 12px × 1.45, plus padding and border.
+      const size = { w: 130, h: Math.round((count + 1) * 12 * 1.45 + 18) };
+      for (const hit of l.hits) {
+        const p = tipPlacement(hit.at, size, l);
+        expect(p.top, `${count} top`).toBeGreaterThanOrEqual(2);
+        expect(p.top + Math.min(size.h, p.maxH), `${count} bottom`).toBeLessThanOrEqual(l.height - 2);
+        expect(p.left).toBeGreaterThanOrEqual(4);
+        expect(p.left + size.w).toBeLessThanOrEqual(l.width - 4);
+      }
+      // One taller than the drawing scrolls inside its box.
+      const tall = tipPlacement(l.hits[0]!.at, { w: 130, h: l.height * 2 }, l);
+      expect(tall.top).toBeGreaterThanOrEqual(2);
+      expect(tall.top + tall.maxH).toBeLessThanOrEqual(l.height - 2);
+    }
+  });
+
+  it("the visible part of a scatter point outside its neighbour selects it (app and public narrow SVG)", () => {
+    const spec = {
+      type: "scatter",
+      series: [
+        {
+          name: "측정",
+          points: [
+            { x: 0, y: 0 },
+            { x: 42, y: 5, label: "B" },
+            { x: 40, y: 5, label: "A" },
+            { x: 100, y: 10 },
+          ],
+        },
+      ],
+    };
+    const r = parseVisualBlock("chart", JSON.stringify(spec));
+    if (!r.ok) throw new Error(r.reason);
+    for (const width of [360, 720]) {
+      const l = chartLayout(r.block.spec as InlineChart, width);
+      const a = l.hits[2]!.at;
+      // Left of A's centre (B is to its right): on A's drawn disc, not on B's.
+      for (const dx of [-3.2, -1, 0]) {
+        const hits = l.hits.filter((h) => inTarget(h.area, a.x + dx, a.y)).map((h) => h.tip.title);
+        expect(hits, `${width} ${dx}`).toEqual(["A"]);
+      }
+      const b = l.hits[1]!.at;
+      expect(l.hits.filter((h) => inTarget(h.area, b.x, b.y)).map((h) => h.tip.title)).toEqual(["B"]);
+    }
+    const html = markdownHtml(fence("chart", JSON.stringify(spec)));
+    const narrow = html.split('<div class="vz-n">')[1]!.split("</svg>")[0]!;
+    const targets = [...narrow.matchAll(/<path d="([^"]+)" style="fill:transparent"><title>([^\n<]+)/g)];
+    const l360 = chartLayout(r.block.spec as InlineChart, 360);
+    const a = l360.hits[2]!.at;
+    expect(targets.filter((m) => inTarget({ k: "path", d: m[1]! }, a.x - 3.2, a.y)).map((m) => m[2])).toEqual(
+      ["A"],
+    );
+  });
+
+  it("streaming in a quote inside a list item: its own indentation continues; a top-level quote ends it", () => {
+    const ordered = ["10. > ```stats", `    > ${STAT}`, "    > "].join("\n");
+    expect(app(ordered, true)).toContain('data-state="pending"');
+    expect(app(`${ordered}\`\`\``, true)).toContain('data-visual-state="drawn"');
+    expect(markdownHtml(`${ordered}\`\`\``)).toContain('class="vz vz-stats"');
+    const left = ["- > ```stats", `  > ${STAT}`, "> "].join("\n");
+    expect(app(left, true)).toContain("닫히지 않았어요");
+    expect(app(`${left}\`\`\``, true)).toContain("닫히지 않았어요");
+    expect(markdownHtml(`${left}\`\`\``)).not.toContain('class="vz vz-stats"');
+    // Earlier cases still hold.
+    expect(app(["> ```stats", `> ${STAT}`, " > "].join("\n"), true)).toContain('data-state="pending"');
+    expect(app(`- \`\`\`stats\n  ${STAT}\n> `, true)).toContain("닫히지 않았어요");
+    expect(app(`- \`\`\`stats\n  ${STAT}\n  `, true)).toContain('data-state="pending"');
+  });
+
+  it("a `출처:` line under a card cites it however long its link's address", () => {
+    const card = ["```stats", STAT, "```"].join("\n");
+    for (const url of [
+      "https://example.org/report",
+      `https://example.org/reports/${encodeURIComponent("지역별 사업체 분기 매출액 조사 결과 통계표")}`,
+    ]) {
+      const t = `${card}\n출처: [분기 통계](${url}) [1]`;
+      expect(uncitedUnits(t), url.length.toString()).toEqual([]);
+    }
   });
 });

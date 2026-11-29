@@ -743,6 +743,45 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   };
 }
 
+const HIT = 9;
+
+/**
+ * The hover target of point `i` (at `x, y`) among `pts`: the 9px disc around it (a 32-gon) clipped to the points
+ * nearer it than any other (Sutherland–Hodgman against each perpendicular bisector to a neighbour within 18px). A point
+ * on the very spot of another keeps the disc only if it comes later (the one drawn on top).
+ */
+function nearestTarget(pts: readonly (readonly [number, number])[], i: number, x: number, y: number): VzArea {
+  let poly: [number, number][] = Array.from({ length: 32 }, (_, k) => {
+    const a = (k / 32) * Math.PI * 2;
+    return [x + HIT * Math.cos(a), y + HIT * Math.sin(a)];
+  });
+  pts.forEach(([u, v], j) => {
+    if (j === i || !poly.length) return;
+    const d = Math.hypot(u - x, v - y);
+    if (d >= HIT * 2) return;
+    if (d < 1e-9) {
+      if (j > i) poly = []; // the same spot: the later point (drawn on top) has it
+      return;
+    }
+    // Keep p with (p − mid) · (q − self) ≤ 0: the side of the bisector nearer this point.
+    const [mx, my] = [(x + u) / 2, (y + v) / 2];
+    const side = (p: [number, number]) => (p[0] - mx) * (u - x) + (p[1] - my) * (v - y);
+    const out: [number, number][] = [];
+    poly.forEach((p, k) => {
+      const q = poly[(k + 1) % poly.length]!;
+      const [sp, sq] = [side(p), side(q)];
+      if (sp <= 0) out.push(p);
+      if (sp < 0 !== sq < 0 && sp !== sq) {
+        const t = sp / (sp - sq);
+        out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+      }
+    });
+    poly = out;
+  });
+  if (poly.length < 3) return { k: "circle", cx: n1(x), cy: n1(y), r: 0 };
+  return { k: "path", d: `${poly.map(([a, b], k) => `${k ? "L" : "M"}${n1(a)} ${n1(b)}`).join("")}Z` };
+}
+
 function scatter(spec: ScatterChart, width: number): ChartLayout {
   const shapes: VzShape[] = [];
   const hits: VzHit[] = [];
@@ -874,20 +913,16 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
       shapes.push({ k: "text", x: n1(x), y: n1(y), t, size: TICK, fill: "fg", anchor });
     }
   }
-  // Hover targets: 9px round each point, but never more than half the way to its nearest neighbour — so the centre of
-  // every drawn point is that point's own target (#265 review 6: a neighbour's larger target covered it).
+  // Hover targets: within 9px of each point, the point nearest the pointer (#265 reviews 6–7) — a 9px disc cut by the
+  // half-planes toward every close neighbour (its Voronoi cell), so overlapping targets never cover another point's
+  // visible disc and no visible part of a point is left without its own target. The app and the server's `<title>`s
+  // use the same shapes.
   const at = pts.map((p) => [X(p.x), Y(p.y)] as const);
-  const reach = at.map(([x, y], i) => {
-    let near = Infinity;
-    at.forEach(([u, v], j) => {
-      if (j !== i) near = Math.min(near, Math.hypot(u - x, v - y));
-    });
-    return Math.max(1, Math.min(9, near / 2 - 0.1));
-  });
+  const targets = at.map(([x, y], i) => nearestTarget(at, i, x, y));
   for (const [i, p] of pts.entries()) {
     const s = spec.series[p.si]!;
     hits.push({
-      area: { k: "circle", cx: n1(at[i]![0]), cy: n1(at[i]![1]), r: n1(reach[i]!) },
+      area: targets[i]!,
       tip: {
         title: p.label ?? s.name,
         rows: [
