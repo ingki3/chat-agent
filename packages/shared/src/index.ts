@@ -34,6 +34,7 @@ export * from "./research.js";
 export * from "./media.js";
 export * from "./video.js";
 export * from "./compose.js";
+export * from "./build.js";
 
 /** Response of `GET /api/health`. Shared by server and web so both sides agree on the shape. */
 export const HealthResponse = z.object({

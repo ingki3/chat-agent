@@ -4,6 +4,7 @@ import { COMPOSE_ENDED, COMPOSE_JOB_CODE_TEXT, ComposeJob } from "@agentlee/shar
 import { ApiError, composeJobs, errorText, files } from "../api.js";
 import { canPlayMp4 } from "./video-card.js";
 import { COMPOSE_STATUS_TEXT, composePollMs, durationText, newestComposeJob } from "./compose-card.js";
+import { onStreamOpen } from "../build-version.js";
 
 const key = (id: string) => ["compose-job", id] as const;
 
@@ -25,6 +26,8 @@ function useComposeJob(id: string) {
   useEffect(() => {
     if (!live || typeof EventSource === "undefined") return;
     const es = new EventSource(composeJobs.eventsUrl(id));
+    // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+    es.addEventListener("open", onStreamOpen);
     es.addEventListener("job", (e) => {
       const parsed = ComposeJob.safeParse(JSON.parse((e as MessageEvent<string>).data));
       if (parsed.success) qc.setQueryData<ComposeJob>(key(id), (old) => newestComposeJob(old, parsed.data));

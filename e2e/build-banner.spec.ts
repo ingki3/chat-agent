@@ -1,0 +1,288 @@
+import { expect, test, type Page, type Route } from "@playwright/test";
+import { ADMIN, SON, newConversation, newMember, signIn, useAccount } from "./helpers.js";
+
+/**
+ * 새 버전 안내 (#262). Every `/api` answer names the server's build (`X-App-Build`, the entry file of the served
+ * `index.html`); a tab whose own entry script differs shows "새 버전이 있어요 · 새로고침" and never reloads by itself.
+ * "Another build" is made here by rewriting that header on one kind of answer at a time (`page.route`), the others
+ * left as the server sent them — so each way the page learns of a build is shown to work on its own.
+ */
+
+const OLD = "index-OLDBUILD0.js";
+const banner = (page: Page) => page.getByTestId("build-banner");
+const composer = (page: Page) => page.getByLabel("메시지 입력");
+
+/** Document loads of the main frame: the first page load, a reload, an intentional outer-login reload. */
+function countLoads(page: Page) {
+  const n = { count: 0 };
+  page.on("request", (r) => {
+    if (r.isNavigationRequest() && r.frame() === page.mainFrame() && r.resourceType() === "document")
+      n.count++;
+  });
+  return n;
+}
+
+/** The answer as the server sent it, but naming `build`. */
+async function asBuild(route: Route, build: string) {
+  const res = await route.fetch();
+  await route.fulfill({ response: res, headers: { ...res.headers(), "x-app-build": build } });
+}
+
+/** This document's build: its entry module script's file name. */
+const pageEntry = (page: Page) =>
+  page.evaluate(
+    () =>
+      [...document.querySelectorAll('script[type="module"][src]')]
+        .map((s) => s.getAttribute("src") ?? "")
+        .find((s) => /\/assets\/index-[\w-]+\.js$/.test(s))
+        ?.split("/")
+        .pop() ?? null,
+  );
+
+/** What the server answers `/api/health` with, asked by the page itself (no route in between). */
+const healthBuild = (page: Page) =>
+  page.evaluate(async () => (await fetch("/api/health")).headers.get("x-app-build"));
+
+/** "The tab was shown again": what the page and TanStack Query listen for. */
+const tabShown = (page: Page) =>
+  page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
+
+async function openChat(page: Page, baseURL: string, title: string) {
+  await useAccount(page, SON);
+  const c = await newConversation(page.request, baseURL, `${title} ${Date.now()}`);
+  await page.goto(`/c/${c.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(c.title);
+  return c;
+}
+
+test("an answer of another build: the banner, no reload of its own, the draft kept; its button reloads once into the server's build", async ({
+  page,
+  baseURL,
+}) => {
+  const loads = countLoads(page);
+  await openChat(page, baseURL!, "새 버전");
+  expect(loads.count).toBe(1);
+  // The server names the build this page was loaded from.
+  const entry = await pageEntry(page);
+  expect(entry).toMatch(/^index-[\w-]+\.js$/);
+  expect(await healthBuild(page)).toBe(entry);
+  await expect(banner(page)).toHaveCount(0);
+
+  await composer(page).fill("쓰는 중인 글");
+  // A release happened: the login re-check (tab shown again) is answered by another build.
+  await page.route("**/api/auth/state", (r) => asBuild(r, OLD));
+  await tabShown(page);
+  await expect(banner(page)).toBeVisible();
+  await expect(banner(page)).toHaveText(/새 버전이 있어요.*새로고침/);
+  await expect(banner(page).getByRole("button", { name: "새로고침" })).toBeVisible();
+
+  // Nothing reloads by itself; the draft and the screen stay; the composer is still on screen below the banner.
+  await page.waitForTimeout(1500);
+  expect(loads.count).toBe(1);
+  await expect(composer(page)).toHaveValue("쓰는 중인 글");
+  await expect(composer(page)).toBeInViewport({ ratio: 1 });
+  const fit = await page.evaluate(() => ({
+    doc: document.documentElement.scrollHeight,
+    win: window.innerHeight,
+    bannerBottom: document.querySelector('[data-testid="build-banner"]')!.getBoundingClientRect().bottom,
+    appTop: document.querySelector(".app")!.getBoundingClientRect().top,
+  }));
+  expect(fit.doc).toBeLessThanOrEqual(fit.win); // the shell shrank; the document does not scroll
+  expect(fit.appTop).toBeGreaterThanOrEqual(fit.bannerBottom - 0.5); // below the banner, not under it
+
+  // The button: one reload. The new document is the server's build — no banner.
+  await page.unroute("**/api/auth/state");
+  await banner(page).getByRole("button", { name: "새로고침" }).click();
+  await expect.poll(() => loads.count).toBe(2);
+  await expect(composer(page)).toBeVisible();
+  await expect(banner(page)).toHaveCount(0);
+  const after = await pageEntry(page);
+  expect(await healthBuild(page)).toBe(after);
+  await page.waitForTimeout(500);
+  expect(loads.count).toBe(2);
+});
+
+test("미디어 생성 tab (#262's case): an unknown settings field reads as a fault of the same build, as 'reload' from another", async ({
+  page,
+}) => {
+  await useAccount(page, ADMIN);
+  const answer: { build?: string } = {}; // no build: the server's own header
+  await page.route("**/api/admin/media", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const res = await route.fetch();
+    const body = (await res.json()) as { settings: Record<string, unknown> };
+    body.settings.futureSwitch = true; // a field a newer server added
+    const headers = { ...res.headers() };
+    delete headers["content-length"];
+    if (answer.build) headers["x-app-build"] = answer.build;
+    else expect(headers["x-app-build"]).toMatch(/^index-[\w-]+\.js$/);
+    await route.fulfill({ status: res.status(), headers, json: body });
+  });
+  const loads = countLoads(page);
+  await page.goto("/admin?tab=media");
+  const alert = page.getByRole("alert").filter({ hasText: "다시 시도" });
+  // Same build: what was wrong — not "no connection", no banner.
+  await expect(alert).toContainText("서버 응답의 형식이 예상과 달라요.", { timeout: 10_000 });
+  await expect(page.locator("body")).not.toContainText("서버에 연결하지 못했어요");
+  await expect(banner(page)).toHaveCount(0);
+
+  // The same answer from another build: reload — and the banner.
+  answer.build = OLD;
+  await alert.getByRole("button", { name: "다시 시도" }).click();
+  await expect(alert).toContainText("화면이 최신이 아니에요. 새로고침해 주세요.", { timeout: 10_000 });
+  await expect(banner(page)).toBeVisible();
+  expect(loads.count).toBe(1);
+
+  // The server as it is: the reload shows the tab.
+  await page.unroute("**/api/admin/media");
+  await banner(page).getByRole("button", { name: "새로고침" }).click();
+  await expect(page.getByRole("region", { name: "미디어 생성" })).toBeVisible();
+  await expect(banner(page)).toHaveCount(0);
+  expect(loads.count).toBe(2);
+  expect(await healthBuild(page)).toBe(await pageEntry(page));
+});
+
+test("the sign-in card shows the banner too, above it", async ({ page }) => {
+  await page.route("**/api/auth/state", (r) => asBuild(r, OLD));
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Agent Lee", exact: true })).toBeVisible();
+  await expect(banner(page)).toBeVisible();
+  const box = await page.evaluate(() => ({
+    banner: document.querySelector('[data-testid="build-banner"]')!.getBoundingClientRect().bottom,
+    card: document.querySelector(".card")!.getBoundingClientRect().top,
+  }));
+  expect(box.card).toBeGreaterThan(box.banner);
+});
+
+test.describe("each way of learning the build, alone", () => {
+  test("an upload's answer", async ({ page, baseURL }) => {
+    await openChat(page, baseURL!, "업로드 빌드");
+    await page.route("**/api/conversations/*/files", (r) =>
+      r.request().method() === "POST" ? asBuild(r, OLD) : r.continue(),
+    );
+    await expect(banner(page)).toHaveCount(0);
+    await page
+      .getByTestId("file-input")
+      .setInputFiles([{ name: "메모.txt", mimeType: "text/plain", buffer: Buffer.from("안녕하세요") }]);
+    await expect(banner(page)).toBeVisible();
+  });
+
+  test("a run's event stream (its headers are unreadable: /api/health when it opens)", async ({
+    page,
+    baseURL,
+  }) => {
+    await openChat(page, baseURL!, "스트림 빌드");
+    await page.route("**/api/health", (r) => asBuild(r, OLD));
+    await page.waitForTimeout(1000);
+    await expect(banner(page)).toHaveCount(0); // nothing asked /api/health yet
+    await composer(page).fill("/long 30");
+    await composer(page).press("Enter");
+    await expect(banner(page)).toBeVisible();
+    // The reply goes on below the banner: the stream is not touched.
+    const reply = page.getByTestId("assistant").last();
+    await expect(reply).toContainText("단어30", { timeout: 15_000 });
+    await expect(reply).toHaveAttribute("data-status", "complete");
+  });
+
+  test("the tab shown again (/api/health)", async ({ page, baseURL }) => {
+    await openChat(page, baseURL!, "다시 보임");
+    await page.route("**/api/health", (r) => asBuild(r, OLD));
+    await page.waitForTimeout(500);
+    await expect(banner(page)).toHaveCount(0);
+    await tabShown(page);
+    await expect(banner(page)).toBeVisible();
+  });
+
+  test("the reference download's own fetch", async ({ page, browser, baseURL }) => {
+    const son = await newMember(browser, baseURL!, "build-refs", true);
+    await signIn(page, baseURL!, son);
+    await page.goto("/");
+    await composer(page).fill("/cite conflict");
+    await page.getByRole("button", { name: "보내기" }).click();
+    await expect(page.getByTestId("source-note")).toHaveCount(1, { timeout: 15_000 });
+    await page.route(/\/references\/download\?/, (r) => asBuild(r, OLD));
+    await page.getByTestId("references-open").click();
+    const dialog = page.getByRole("dialog", { name: "참고문헌 내보내기" });
+    await expect(dialog.getByTestId("references-entry").first()).toBeVisible();
+    await expect(banner(page)).toHaveCount(0);
+    await Promise.all([page.waitForEvent("download"), dialog.getByTestId("references-txt").click()]);
+    await expect(banner(page)).toBeVisible();
+  });
+});
+
+test.describe("what stays as it was", () => {
+  test("server and /api/health both unreachable: no banner, no reload; back again, the screen recovers", async ({
+    page,
+    baseURL,
+  }) => {
+    const loads = countLoads(page);
+    await openChat(page, baseURL!, "연결 끊김");
+    await page.route("**/api/**", (r) => r.abort("connectionrefused"));
+    await tabShown(page);
+    await expect(page.getByText("서버에 연결하지 못했어요.").first()).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(1000);
+    await expect(banner(page)).toHaveCount(0);
+    expect(loads.count).toBe(1);
+    await page.unroute("**/api/**");
+    await tabShown(page);
+    await expect(composer(page)).toBeVisible({ timeout: 10_000 });
+    await expect(banner(page)).toHaveCount(0);
+    expect(loads.count).toBe(1);
+  });
+
+  test("an app 401 re-checks the login (no reload, no banner)", async ({ page, baseURL }) => {
+    const states: string[] = [];
+    page.on("request", (r) => {
+      if (new URL(r.url()).pathname === "/api/auth/state") states.push(r.url());
+    });
+    const loads = countLoads(page);
+    await useAccount(page, SON);
+    const c = await newConversation(page.request, baseURL!, `401 ${Date.now()}`);
+    // The sidebar's first list read finds the session gone (as the server would answer it, its build named).
+    let refused = 0;
+    await page.route(
+      /\/api\/conversations\?/,
+      async (r) => {
+        refused++;
+        const res = await r.fetch();
+        await r.fulfill({
+          status: 401,
+          headers: { "content-type": "application/json", "x-app-build": res.headers()["x-app-build"] ?? "" },
+          json: { error: "unauthenticated" },
+        });
+      },
+      { times: 1 },
+    );
+    await page.goto(`/c/${c.id}`);
+    await expect.poll(() => refused).toBe(1);
+    // The login is asked again (it is still valid: the screen stays).
+    await expect.poll(() => states.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+    await expect(composer(page)).toBeVisible();
+    await page.waitForTimeout(1000);
+    await expect(banner(page)).toHaveCount(0);
+    expect(loads.count).toBe(1);
+  });
+
+  test("an outer login running out still reloads once — and only once, from another build too", async ({
+    page,
+  }) => {
+    await useAccount(page, SON);
+    const loads = countLoads(page);
+    await page.route(
+      "**/api/auth/state",
+      (r) =>
+        r.fulfill({
+          status: 401,
+          headers: { "content-type": "application/json", "x-app-build": OLD },
+          json: { error: "access_denied" },
+        }),
+      { times: 1 },
+    );
+    await page.goto("/");
+    await expect.poll(() => loads.count).toBe(2);
+    await expect(composer(page)).toBeVisible();
+    await page.waitForTimeout(1500);
+    expect(loads.count).toBe(2);
+    await expect(banner(page)).toHaveCount(0);
+  });
+});

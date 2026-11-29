@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { VIDEO_ENDED, videoEndText, VideoJob, VideoJobRefusal } from "@agentlee/shared";
 import { ApiError, errorText, files, videoJobs } from "../api.js";
 import { audioText, canPlayMp4, newestJob, usdText, VIDEO_STATUS_TEXT, videoPollMs } from "./video-card.js";
+import { onStreamOpen } from "../build-version.js";
 
 const key = (id: string) => ["video-job", id] as const;
 
@@ -42,6 +43,8 @@ function useVideoJob(id: string) {
   useEffect(() => {
     if (!live || typeof EventSource === "undefined") return;
     const es = new EventSource(videoJobs.eventsUrl(id));
+    // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+    es.addEventListener("open", onStreamOpen);
     es.addEventListener("job", (e) => {
       const parsed = VideoJob.safeParse(JSON.parse((e as MessageEvent<string>).data));
       if (parsed.success) qc.setQueryData<VideoJob>(key(id), (old) => newestJob(old, parsed.data));

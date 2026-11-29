@@ -17,6 +17,7 @@ import {
 import { Parts } from "../chat/Parts.js";
 import { TopBar } from "../Shell.js";
 import { FileViewContext } from "../files/context.js";
+import { onStreamOpen } from "../build-version.js";
 
 /** "가족에게 공유" for one of my conversations: live, or "이 메시지까지" (a frozen snapshot, decision #3). */
 function ShareForm() {
@@ -250,6 +251,8 @@ export function SharedViewPage({ id }: { id: string }) {
   useEffect(() => {
     if (gone) return;
     const es = new EventSource(shares.eventsUrl(id));
+    // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+    es.addEventListener("open", onStreamOpen);
     const close = () => {
       es.close();
       setGone(true);

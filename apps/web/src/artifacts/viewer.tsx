@@ -16,6 +16,7 @@ import { ApiError, artifacts, files } from "../api.js";
 import { ShareButton } from "../shares/ShareDialog.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
+import { onStreamOpen } from "../build-version.js";
 
 /**
  * The artifact viewer of the `/a/:id` page (#27, #172): the sandboxed frame — or, for markdown and code, the chat's
@@ -187,6 +188,8 @@ export function useAccessWatch(
     if (lost || typeof EventSource === "undefined") return;
     const q = version === undefined ? "" : `?version=${version}`;
     const es = new EventSource(`/api/artifacts/${encodeURIComponent(id)}/access${q}`);
+    // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+    es.addEventListener("open", onStreamOpen);
     let owner = false;
     // Lost only means something once it was had: someone never allowed sees the page's own refusal instead.
     let had = false;

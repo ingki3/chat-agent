@@ -123,6 +123,7 @@ import {
   type MediaKind,
   type MediaSettings,
 } from "@agentlee/shared";
+import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
 
 const enc = encodeURIComponent;
 
@@ -134,6 +135,40 @@ export class ApiError extends Error {
     readonly body: unknown = undefined,
   ) {
     super(code);
+  }
+}
+
+/**
+ * An answer that arrived but could not be read (#262): a success whose JSON is broken (`json`), or whose content is not
+ * what this page expects (`schema`). `build` is that answer's own build verdict: a page older or newer than the server
+ * (`mismatch`) cannot read it — the fix is a reload, not a retry.
+ */
+export class ResponseReadError extends Error {
+  constructor(
+    readonly kind: "json" | "schema",
+    readonly build: BuildVerdict,
+    options?: { cause?: unknown },
+  ) {
+    super(`response_${kind}`, options);
+    this.name = "ResponseReadError";
+  }
+}
+
+/** The build verdict of each success answer's JSON (its root object), read when that answer fails its schema. */
+const answerBuild = new WeakMap<object, BuildVerdict>();
+
+/**
+ * `schema` read on an answer of `call` — the whole body, or its `key` property. Anything that does not fit (a missing
+ * property, a body that is not an object) is a `schema` failure carrying that answer's build verdict.
+ */
+function read<T>(schema: { parse: (v: unknown) => T }, json: unknown, key?: string): T {
+  try {
+    if (key === undefined) return schema.parse(json);
+    if (typeof json !== "object" || json === null) throw new TypeError(`no ${key}`);
+    return schema.parse((json as Record<string, unknown>)[key]);
+  } catch (e) {
+    const build = typeof json === "object" && json !== null ? answerBuild.get(json) : undefined;
+    throw new ResponseReadError("schema", build ?? "unknown", { cause: e });
   }
 }
 
@@ -164,6 +199,7 @@ function reauthenticateOuter() {
 async function checkOuterRedirect() {
   try {
     const r = await fetch("/api/health", { redirect: "manual", credentials: "same-origin" });
+    noteResponseBuild(r);
     if (r.type === "opaqueredirect" || r.status === 401) reauthenticateOuter();
   } catch {
     // really offline / server down: nothing to re-authenticate
@@ -203,16 +239,23 @@ async function call(
     if (!signal?.aborted) void checkOuterRedirect();
     throw e;
   }
+  // Before anything else: every answer, a refusal too, says which build the server runs (#262).
+  const build = noteResponseBuild(res);
   const isJson = (res.headers.get("content-type") ?? "").includes("application/json");
   const json = (
     isJson
       ? await res.json().catch((e: unknown) => {
           // A body cut off by our own deadline is that deadline, not a malformed answer (#178 round 3).
           if (signal?.aborted) throw e;
+          // A refusal is read by its status code (ApiError, the login checks below) whatever its body. A success
+          // with broken JSON is an answer this page cannot read; a body cut off by the network stays a network error.
+          if (res.ok && e instanceof SyntaxError) throw new ResponseReadError("json", build, { cause: e });
+          if (res.ok) throw e;
           return {};
         })
       : {}
   ) as { error?: string };
+  if (typeof json === "object" && json !== null) answerBuild.set(json, build);
   if (!res.ok) {
     // Our server always answers JSON; a 401/403 page that is not JSON comes from Access in front of it.
     if ((json.error && OUTER_AUTH.has(json.error)) || ((res.status === 401 || res.status === 403) && !isJson))
@@ -286,13 +329,15 @@ async function acrossTabs<T>(fn: () => Promise<T>): Promise<T> {
 
 const accessLoginOnce = () =>
   acrossTabs(async () => {
-    const now = AuthState.parse(
+    const now = read(
+      AuthState,
       await withDeadline(ACCESS_LOGIN_TIMEOUT_MS, (signal) =>
         call("GET", "/api/auth/state", undefined, {}, signal),
       ),
     );
     if (now.user) return now;
-    return AuthState.parse(
+    return read(
+      AuthState,
       await withDeadline(ACCESS_LOGIN_TIMEOUT_MS, (signal) =>
         call("POST", "/api/auth/access-login", {}, {}, signal),
       ),
@@ -300,7 +345,7 @@ const accessLoginOnce = () =>
   });
 
 export const auth = {
-  state: async () => AuthState.parse(await call("GET", "/api/auth/state")),
+  state: async () => read(AuthState, await call("GET", "/api/auth/state")),
   /**
    * Single sign-on through Cloudflare Access (#178): one call at a time in this page however many screens ask,
    * and one at a time across this browser's tabs.
@@ -310,120 +355,106 @@ export const auth = {
       accessLoginInFlight = null;
     })),
   setup: async (name: string, password: string) =>
-    AuthState.parse(await call("POST", "/api/auth/setup", { name, password })),
+    read(AuthState, await call("POST", "/api/auth/setup", { name, password })),
   login: async (email: string, password: string) =>
-    AuthState.parse(await call("POST", "/api/auth/login", { email, password })),
-  logout: async () => AuthState.parse(await call("POST", "/api/auth/logout", {})),
+    read(AuthState, await call("POST", "/api/auth/login", { email, password })),
+  logout: async () => read(AuthState, await call("POST", "/api/auth/logout", {})),
   changePassword: async (currentPassword: string, newPassword: string) =>
-    AuthState.parse(await call("POST", "/api/auth/password", { currentPassword, newPassword })),
+    read(AuthState, await call("POST", "/api/auth/password", { currentPassword, newPassword })),
 };
 
 export const admin = {
-  users: async () =>
-    AdminUser.array().parse(((await call("GET", "/api/admin/users")) as { users: unknown }).users),
+  users: async () => read(AdminUser.array(), await call("GET", "/api/admin/users"), "users"),
   create: async (name: string, email: string, role: Role, youth = false) =>
-    CreateUserResponse.parse(await call("POST", "/api/admin/users", { name, email, role, youth })),
+    read(CreateUserResponse, await call("POST", "/api/admin/users", { name, email, role, youth })),
   deactivate: async (id: string) => call("POST", `/api/admin/users/${encodeURIComponent(id)}/deactivate`, {}),
   resetPassword: async (id: string) =>
-    ResetPasswordResponse.parse(
+    read(
+      ResetPasswordResponse,
       await call("POST", `/api/admin/users/${encodeURIComponent(id)}/reset-password`, {}),
     ),
   /** Name, email, role (#35). */
   update: async (id: string, patch: { name?: string; email?: string; role?: Role }) =>
-    AdminUser.parse(((await call("PATCH", `/api/admin/users/${enc(id)}`, patch)) as { user: unknown }).user),
+    read(AdminUser, await call("PATCH", `/api/admin/users/${enc(id)}`, patch), "user"),
   setYouth: async (id: string, youth: boolean) =>
-    AdminUser.parse(
-      ((await call("PUT", `/api/admin/users/${enc(id)}/youth`, { youth })) as { user: unknown }).user,
-    ),
+    read(AdminUser, await call("PUT", `/api/admin/users/${enc(id)}/youth`, { youth }), "user"),
   /** The admin's initial defaults for a user (FR-12.4); null = the service default. */
   setInitialDefaults: async (id: string, defaults: RuntimeDefaults | null) =>
-    AdminUser.parse(
-      ((await call("PUT", `/api/admin/users/${enc(id)}/defaults`, { defaults })) as { user: unknown }).user,
-    ),
+    read(AdminUser, await call("PUT", `/api/admin/users/${enc(id)}/defaults`, { defaults }), "user"),
   policies: async (id: string) =>
-    RuntimePolicy.array().parse(
-      ((await call("GET", `/api/admin/users/${enc(id)}/runtime-policies`)) as { items: unknown }).items,
-    ),
+    read(RuntimePolicy.array(), await call("GET", `/api/admin/users/${enc(id)}/runtime-policies`), "items"),
   setPolicies: async (id: string, items: RuntimePolicy[]) =>
-    RuntimePolicy.array().parse(
-      ((await call("PUT", `/api/admin/users/${enc(id)}/runtime-policies`, { items })) as { items: unknown })
-        .items,
+    read(
+      RuntimePolicy.array(),
+      await call("PUT", `/api/admin/users/${enc(id)}/runtime-policies`, { items }),
+      "items",
     ),
   userSkills: async (id: string) =>
-    UserSkillsResponse.parse(await call("GET", `/api/admin/users/${enc(id)}/skills`)),
+    read(UserSkillsResponse, await call("GET", `/api/admin/users/${enc(id)}/skills`)),
   setUserSkill: async (id: string, name: string, enabled: boolean) =>
-    UserSkillsResponse.parse(
+    read(
+      UserSkillsResponse,
       await call("PUT", `/api/admin/users/${enc(id)}/skills/${enc(name)}`, { enabled }),
     ),
-  skills: async () => AdminSkillsResponse.parse(await call("GET", "/api/admin/skills")).skills,
+  skills: async () => read(AdminSkillsResponse, await call("GET", "/api/admin/skills")).skills,
   setServerSkill: async (name: string, enabled: boolean) =>
-    AdminSkillsResponse.parse(await call("PUT", `/api/admin/skills/${enc(name)}`, { enabled })).skills,
+    read(AdminSkillsResponse, await call("PUT", `/api/admin/skills/${enc(name)}`, { enabled })).skills,
   /** 음성 전사 (#173): the OpenRouter fallback switch. */
-  audio: async () => AudioAdmin.parse(await call("GET", "/api/admin/audio")),
+  audio: async () => read(AudioAdmin, await call("GET", "/api/admin/audio")),
   setAudioFallback: async (fallback: boolean) =>
-    AudioAdmin.parse(await call("PUT", "/api/admin/audio", { fallback })),
+    read(AudioAdmin, await call("PUT", "/api/admin/audio", { fallback })),
   /** 미디어 생성 (#238): the OpenRouter key, per-kind models and the cost limits. */
-  media: async () => MediaAdmin.parse(await call("GET", "/api/admin/media")),
+  media: async () => read(MediaAdmin, await call("GET", "/api/admin/media")),
   setMediaKey: async (key: string, expectedGeneration: string) =>
-    MediaAdmin.parse(await call("PUT", "/api/admin/media/key", { key, expectedGeneration })),
+    read(MediaAdmin, await call("PUT", "/api/admin/media/key", { key, expectedGeneration })),
   deleteMediaKey: async (expectedGeneration: string) =>
-    MediaAdmin.parse(await call("DELETE", "/api/admin/media/key", { expectedGeneration })),
+    read(MediaAdmin, await call("DELETE", "/api/admin/media/key", { expectedGeneration })),
   checkMediaKey: async (expectedGeneration: string) =>
-    MediaAdmin.parse(await call("POST", "/api/admin/media/key/check", { expectedGeneration })),
+    read(MediaAdmin, await call("POST", "/api/admin/media/key/check", { expectedGeneration })),
   /** `generation`: the screen's key generation — the server refuses a read for another one (`media_key_changed`). */
   mediaCatalog: async (kind: MediaKind, fresh = false, generation?: string) => {
     const q = new URLSearchParams();
     if (fresh) q.set("fresh", "1");
     if (generation !== undefined) q.set("generation", generation);
     const qs = q.toString();
-    return MediaCatalog.parse(
+    return read(
+      MediaCatalog,
       await call("GET", `/api/admin/media/catalog/${enc(kind)}${qs ? `?${qs}` : ""}`),
     );
   },
   saveMediaSettings: async (settings: MediaSettings, expectedRevision: string) =>
-    MediaAdmin.parse(await call("PUT", "/api/admin/media/settings", { settings, expectedRevision })),
-  runtimes: async () => AdminRuntimesResponse.parse(await call("GET", "/api/admin/runtimes")).items,
-  system: async () => SystemStatus.parse(await call("GET", "/api/admin/system")),
+    read(MediaAdmin, await call("PUT", "/api/admin/media/settings", { settings, expectedRevision })),
+  runtimes: async () => read(AdminRuntimesResponse, await call("GET", "/api/admin/runtimes")).items,
+  system: async () => read(SystemStatus, await call("GET", "/api/admin/system")),
   /** Backups (#37): list and "지금 백업". Restore is the CLI only. */
-  backups: async () => BackupsResponse.parse(await call("GET", "/api/admin/backups")),
-  backupNow: async () =>
-    BackupItem.parse(((await call("POST", "/api/admin/backups", {})) as { item: unknown }).item),
+  backups: async () => read(BackupsResponse, await call("GET", "/api/admin/backups")),
+  backupNow: async () => read(BackupItem, await call("POST", "/api/admin/backups", {}), "item"),
   /** Family shared connections (#17): API keys only. */
   sharedConnections: async () =>
-    Connection.array().parse(((await call("GET", "/api/admin/connections")) as { items: unknown }).items),
+    read(Connection.array(), await call("GET", "/api/admin/connections"), "items"),
   addShared: async (body: { runtime: RuntimeId; secret: string; label?: string }) =>
-    Connection.parse(
-      (
-        (await call("POST", "/api/admin/connections", { ...body, authType: "api_key" })) as {
-          connection: unknown;
-        }
-      ).connection,
+    read(
+      Connection,
+      await call("POST", "/api/admin/connections", { ...body, authType: "api_key" }),
+      "connection",
     ),
   testShared: async (id: string) =>
-    ConnectionTestResult.parse(
-      ((await call("POST", `/api/admin/connections/${enc(id)}/test`, {})) as { result: unknown }).result,
-    ),
+    read(ConnectionTestResult, await call("POST", `/api/admin/connections/${enc(id)}/test`, {}), "result"),
   removeShared: async (id: string) => call("DELETE", `/api/admin/connections/${enc(id)}`),
   /** A member's personal connections: list, register on their behalf (API keys), test as them, remove. */
   userConnections: async (id: string) =>
-    Connection.array().parse(
-      ((await call("GET", `/api/admin/users/${enc(id)}/connections`)) as { items: unknown }).items,
-    ),
+    read(Connection.array(), await call("GET", `/api/admin/users/${enc(id)}/connections`), "items"),
   addUserConnection: async (id: string, body: { runtime: RuntimeId; secret: string }) =>
-    Connection.parse(
-      (
-        (await call("POST", `/api/admin/users/${enc(id)}/connections`, { ...body, authType: "api_key" })) as {
-          connection: unknown;
-        }
-      ).connection,
+    read(
+      Connection,
+      await call("POST", `/api/admin/users/${enc(id)}/connections`, { ...body, authType: "api_key" }),
+      "connection",
     ),
   testUserConnection: async (id: string, connectionId: string) =>
-    ConnectionTestResult.parse(
-      (
-        (await call("POST", `/api/admin/users/${enc(id)}/connections/${enc(connectionId)}/test`, {})) as {
-          result: unknown;
-        }
-      ).result,
+    read(
+      ConnectionTestResult,
+      await call("POST", `/api/admin/users/${enc(id)}/connections/${enc(connectionId)}/test`, {}),
+      "result",
     ),
   removeUserConnection: async (id: string, connectionId: string) =>
     call("DELETE", `/api/admin/users/${enc(id)}/connections/${enc(connectionId)}`),
@@ -431,49 +462,38 @@ export const admin = {
 
 /** 관리자 → Access (#36, FR-15): registration, comparison/preview, apply, retry, manual mode, admin email change. */
 export const access = {
-  overview: async () => AccessOverview.parse(await call("GET", "/api/admin/access")),
+  overview: async () => read(AccessOverview, await call("GET", "/api/admin/access")),
   register: async (body: AccessRegisterRequest) =>
-    AccessRegistration.parse(
-      ((await call("PUT", "/api/admin/access/registration", body)) as { registration: unknown }).registration,
-    ),
-  unregister: async () => AccessOverview.parse(await call("DELETE", "/api/admin/access/registration")),
+    read(AccessRegistration, await call("PUT", "/api/admin/access/registration", body), "registration"),
+  unregister: async () => read(AccessOverview, await call("DELETE", "/api/admin/access/registration")),
   preview: async (change?: AccessPreviewChange) =>
-    AccessPreview.parse(await call("POST", "/api/admin/access/preview", change ? { change } : {})),
+    read(AccessPreview, await call("POST", "/api/admin/access/preview", change ? { change } : {})),
   apply: async (p: { revision: string; final: string[] }) =>
-    AccessSync.parse(((await call("POST", "/api/admin/access/apply", p)) as { sync: unknown }).sync),
-  retry: async () =>
-    AccessSync.parse(((await call("POST", "/api/admin/access/retry", {})) as { sync: unknown }).sync),
+    read(AccessSync, await call("POST", "/api/admin/access/apply", p), "sync"),
+  retry: async () => read(AccessSync, await call("POST", "/api/admin/access/retry", {}), "sync"),
   manualDone: async (final: string[]) =>
-    AccessSync.parse(
-      ((await call("POST", "/api/admin/access/manual-done", { final })) as { sync: unknown }).sync,
-    ),
+    read(AccessSync, await call("POST", "/api/admin/access/manual-done", { final }), "sync"),
   requestAdminEmail: async (email: string) =>
-    AdminEmailChange.parse(
-      ((await call("POST", "/api/admin/access/admin-email", { email })) as { change: unknown }).change,
-    ),
+    read(AdminEmailChange, await call("POST", "/api/admin/access/admin-email", { email }), "change"),
   cancelAdminEmail: async () =>
-    AdminEmailChange.parse(
-      ((await call("POST", "/api/admin/access/admin-email/cancel", {})) as { change: unknown }).change,
-    ),
+    read(AdminEmailChange, await call("POST", "/api/admin/access/admin-email/cancel", {}), "change"),
   /** FR-15.7 step 3, from the admin's existing session through Access with the new email. */
   confirmState: async () =>
-    AdminEmailConfirmState.parse(await call("GET", "/api/access/admin-email/confirm")),
-  confirm: async () => AuthState.parse(await call("POST", "/api/access/admin-email/confirm", {})),
+    read(AdminEmailConfirmState, await call("GET", "/api/access/admin-email/confirm")),
+  confirm: async () => read(AuthState, await call("POST", "/api/access/admin-email/confirm", {})),
 };
 
 /** 설정 → 기본 런타임·모델 (FR-12.1, #35): what the picker may show and the saved defaults. */
 export const settings = {
-  runtimes: async () =>
-    RuntimeOption.array().parse(((await call("GET", "/api/runtimes")) as { items: unknown }).items),
+  runtimes: async () => read(RuntimeOption.array(), await call("GET", "/api/runtimes"), "items"),
   /** The chip (#19): only runtimes that can answer now (allowed, with a passed connection or none needed). */
-  usableRuntimes: async () =>
-    RuntimeOption.array().parse(((await call("GET", "/api/runtimes/usable")) as { items: unknown }).items),
-  defaults: async () => DefaultsResponse.parse(await call("GET", "/api/settings/defaults")),
+  usableRuntimes: async () => read(RuntimeOption.array(), await call("GET", "/api/runtimes/usable"), "items"),
+  defaults: async () => read(DefaultsResponse, await call("GET", "/api/settings/defaults")),
   /** The new-conversation chip (#19): what `change` makes of `base`, computed by the server (403 when refused). */
   preview: async (base: ChatSettings | null, change: ChangeSettingsRequest) =>
-    ChatSettings.parse(await call("POST", "/api/settings/preview", { base, change })),
+    read(ChatSettings, await call("POST", "/api/settings/preview", { base, change })),
   setDefaults: async (defaults: RuntimeDefaults | null) =>
-    DefaultsResponse.parse(await call("PUT", "/api/settings/defaults", { defaults })),
+    read(DefaultsResponse, await call("PUT", "/api/settings/defaults", { defaults })),
 };
 
 export const conversations = {
@@ -483,32 +503,34 @@ export const conversations = {
       "GET",
       `/api/conversations?limit=50${q ? `&q=${enc(q)}` : ""}${cursor ? `&cursor=${enc(cursor)}` : ""}`,
     )) as { items: unknown[]; nextCursor: string | null };
-    return { items: Conversation.array().parse(r.items), nextCursor: r.nextCursor };
+    return { items: read(Conversation.array(), r, "items"), nextCursor: r.nextCursor };
   },
-  get: async (id: string) => Conversation.parse(await call("GET", `/api/conversations/${enc(id)}`)),
+  get: async (id: string) => read(Conversation, await call("GET", `/api/conversations/${enc(id)}`)),
   /** Starts on the defaults (FR-12.6 fallback by the server); `settings` = a chip choice made before sending. */
   create: async (settings?: ChangeSettingsRequest) =>
-    Conversation.parse(await call("POST", "/api/conversations", settings ? { settings } : {})),
+    read(Conversation, await call("POST", "/api/conversations", settings ? { settings } : {})),
   /** The chip (#19): from the next message on. */
   changeSettings: async (id: string, change: ChangeSettingsRequest) =>
-    Conversation.parse(await call("PUT", `/api/conversations/${enc(id)}/settings`, change)),
+    read(Conversation, await call("PUT", `/api/conversations/${enc(id)}/settings`, change)),
   /** Takes the fallback notice (#19): non-null only for the one caller that got it. */
   consumeFallbackNotice: async (id: string) =>
-    ConsumeFallbackNoticeResponse.parse(
+    read(
+      ConsumeFallbackNoticeResponse,
       await call("POST", `/api/conversations/${enc(id)}/fallback-notice/consume`, {}),
     ).notice,
   rename: async (id: string, title: string) =>
-    Conversation.parse(await call("PATCH", `/api/conversations/${enc(id)}`, { title })),
+    read(Conversation, await call("PATCH", `/api/conversations/${enc(id)}`, { title })),
   /** The schedule result conversation was opened (#56): its "새 결과" goes. */
   resultSeen: async (id: string, messageId?: string) =>
-    Conversation.parse(
+    read(
+      Conversation,
       await call("POST", `/api/conversations/${enc(id)}/result-seen`, messageId ? { messageId } : {}),
     ),
   pin: async (id: string, pinned: boolean) =>
-    Conversation.parse(await call("PATCH", `/api/conversations/${enc(id)}`, { pinned })),
+    read(Conversation, await call("PATCH", `/api/conversations/${enc(id)}`, { pinned })),
   /** 자료 조사 모드 (FR-5.5, #25): the next reply of this conversation gets the research instructions. */
   research: async (id: string, researchMode: boolean) =>
-    Conversation.parse(await call("PATCH", `/api/conversations/${enc(id)}`, { researchMode })),
+    read(Conversation, await call("PATCH", `/api/conversations/${enc(id)}`, { researchMode })),
   remove: async (id: string) => call("DELETE", `/api/conversations/${enc(id)}`),
   /** A page of messages, oldest → newest; `before` asks for the page older than that seq. */
   messages: async (id: string, before?: number, signal?: AbortSignal) => {
@@ -519,14 +541,15 @@ export const conversations = {
       {},
       signal,
     )) as { items: unknown[]; nextBefore: number | null };
-    return { items: Message.array().parse(r.items), nextBefore: r.nextBefore };
+    return { items: read(Message.array(), r, "items"), nextBefore: r.nextBefore };
   },
   /**
    * `choice`: runtime / model / connection for this reply (#17, #19); none = the defaults. `fileIds`: uploaded,
    * unsent files of this conversation that go with the message (#22).
    */
   send: async (id: string, text: string, choice: RunChoice = {}, fileIds: string[] = []) =>
-    StartRunResponse.parse(
+    read(
+      StartRunResponse,
       await call(
         "POST",
         `/api/conversations/${enc(id)}/messages`,
@@ -536,7 +559,8 @@ export const conversations = {
     ),
   /** "수정 후 다시 보내기": replaces a user message (and everything after it) and starts a new reply. */
   edit: async (id: string, messageId: string, text: string, choice: RunChoice = {}) =>
-    StartRunResponse.parse(
+    read(
+      StartRunResponse,
       await call(
         "POST",
         `/api/conversations/${enc(id)}/messages/${enc(messageId)}/edit`,
@@ -546,7 +570,8 @@ export const conversations = {
     ),
   /** "다시 생성": replaces an assistant reply with a new one. */
   regenerate: async (id: string, messageId: string, choice: RunChoice = {}) =>
-    StartRunResponse.parse(
+    read(
+      StartRunResponse,
       await call("POST", `/api/conversations/${enc(id)}/messages/${enc(messageId)}/regenerate`, choice, {
         "Idempotency-Key": newKey(),
       }),
@@ -555,7 +580,7 @@ export const conversations = {
     const r = (await call("GET", `/api/conversations/${enc(id)}/active-run`, undefined, {}, signal)) as {
       run: unknown;
     };
-    return r.run === null ? null : Run.parse(r.run);
+    return r.run === null ? null : read(Run, r, "run");
   },
 };
 
@@ -564,29 +589,30 @@ export const NOTIFICATIONS_KEY = ["notifications"] as const;
 
 /** Inbox (🔔) and notification settings (#34). */
 export const notifications = {
-  list: async () => NotificationList.parse(await call("GET", "/api/notifications?limit=100")),
-  unread: async () => UnreadCount.parse(await call("GET", "/api/notifications/unread")).unread,
+  list: async () => read(NotificationList, await call("GET", "/api/notifications?limit=100")),
+  unread: async () => read(UnreadCount, await call("GET", "/api/notifications/unread")).unread,
   read: async (id: string) =>
-    Notification.parse(await call("POST", `/api/notifications/${enc(id)}/read`, {})),
-  readAll: async () => UnreadCount.parse(await call("POST", "/api/notifications/read-all", {})).unread,
+    read(Notification, await call("POST", `/api/notifications/${enc(id)}/read`, {})),
+  readAll: async () => read(UnreadCount, await call("POST", "/api/notifications/read-all", {})).unread,
   test: async () => call("POST", "/api/notifications/test", {}),
-  prefs: async () => NotificationPrefs.parse(await call("GET", "/api/notifications/prefs")),
+  prefs: async () => read(NotificationPrefs, await call("GET", "/api/notifications/prefs")),
   /** Only the changed fields (the server merges them; quiet hours as a pair). */
   setPrefs: async (p: SaveNotificationPrefsRequest) =>
-    NotificationPrefs.parse(await call("PUT", "/api/notifications/prefs", p)),
+    read(NotificationPrefs, await call("PUT", "/api/notifications/prefs", p)),
 };
 
 /** Web push devices (#34). */
 export const push = {
-  key: async () => PushKey.parse(await call("GET", "/api/push/key")).publicKey,
+  key: async () => read(PushKey, await call("GET", "/api/push/key")).publicKey,
   /** The account's devices and this session's tag. */
-  devices: async () => PushDeviceList.parse(await call("GET", "/api/push/devices")),
+  devices: async () => read(PushDeviceList, await call("GET", "/api/push/devices")),
   /**
    * Registers this browser for the session tagged `sessionTag` (409 `session_changed` if the browser is now
    * signed in to another one); `replaces` = this session's older device, swapped in one server transaction.
    */
   register: async (sub: PushSubscriptionJSON, label: string, sessionTag: string, replaces?: string) =>
-    PushDeviceList.parse(
+    read(
+      PushDeviceList,
       await call("POST", "/api/push/devices", {
         ...sub,
         label,
@@ -595,34 +621,28 @@ export const push = {
       }),
     ),
   /** Removes every device of this login session ("끄기" on this device). */
-  removeCurrent: async () => PushDeviceList.parse(await call("DELETE", "/api/push/devices/current")),
-  remove: async (id: string) => PushDeviceList.parse(await call("DELETE", `/api/push/devices/${enc(id)}`)),
+  removeCurrent: async () => read(PushDeviceList, await call("DELETE", "/api/push/devices/current")),
+  remove: async (id: string) => read(PushDeviceList, await call("DELETE", `/api/push/devices/${enc(id)}`)),
   /** Is this endpoint hash the one registered by my session? (compared on the server) */
   check: async (endpointHash: string) =>
-    PushCheckResponse.parse(await call("POST", "/api/push/devices/check", { endpointHash })).match,
+    read(PushCheckResponse, await call("POST", "/api/push/devices/check", { endpointHash })).match,
 };
 
 /** 설정 → 내 런타임 연결 (#17). Credentials go up once and never come back — the list shows a hint only. */
 export const connections = {
-  list: async () =>
-    Connection.array().parse(((await call("GET", "/api/connections")) as { items: unknown }).items),
+  list: async () => read(Connection.array(), await call("GET", "/api/connections"), "items"),
   create: async (body: {
     runtime: RuntimeId;
     authType: ConnectionAuthType;
     secret: string;
     label?: string;
-  }) =>
-    Connection.parse(((await call("POST", "/api/connections", body)) as { connection: unknown }).connection),
+  }) => read(Connection, await call("POST", "/api/connections", body), "connection"),
   test: async (id: string) =>
-    ConnectionTestResult.parse(
-      ((await call("POST", `/api/connections/${enc(id)}/test`, {})) as { result: unknown }).result,
-    ),
+    read(ConnectionTestResult, await call("POST", `/api/connections/${enc(id)}/test`, {}), "result"),
   remove: async (id: string) => call("DELETE", `/api/connections/${enc(id)}`),
   /** Codex ChatGPT device-code login (#18): start, poll, cancel. `connectionId` = log in again on it. */
   startLogin: async (body: { runtime: "codex"; connectionId?: string }) =>
-    SubscriptionLogin.parse(
-      ((await call("POST", "/api/connections/logins", body)) as { login: unknown }).login,
-    ),
+    read(SubscriptionLogin, await call("POST", "/api/connections/logins", body), "login"),
   /** One poll; `signal` ends a request that hangs. */
   login: async (id: string, signal?: AbortSignal) => {
     const r = (await call("GET", `/api/connections/logins/${enc(id)}`, undefined, {}, signal)) as {
@@ -630,8 +650,8 @@ export const connections = {
       connection: unknown;
     };
     return {
-      login: SubscriptionLogin.parse(r.login),
-      connection: r.connection ? Connection.parse(r.connection) : null,
+      login: read(SubscriptionLogin, r, "login"),
+      connection: r.connection ? read(Connection, r, "connection") : null,
     };
   },
   cancelLogin: async (id: string) => call("DELETE", `/api/connections/logins/${enc(id)}`),
@@ -640,13 +660,13 @@ export const connections = {
 /** Usage (#32): my own this month (sidebar, settings) and the admin's report, price table and threshold. */
 export const USAGE_KEY = ["usage"] as const;
 export const usage = {
-  mine: async () => MyUsage.parse(await call("GET", "/api/usage/me")),
-  report: async () => AdminUsageReport.parse(await call("GET", "/api/admin/usage")),
-  prices: async () => PriceTableResponse.parse(await call("GET", "/api/admin/usage/prices")),
+  mine: async () => read(MyUsage, await call("GET", "/api/usage/me")),
+  report: async () => read(AdminUsageReport, await call("GET", "/api/admin/usage")),
+  prices: async () => read(PriceTableResponse, await call("GET", "/api/admin/usage/prices")),
   savePrices: async (prices: ModelPrice[]) =>
-    PriceTable.parse(await call("PUT", "/api/admin/usage/prices", { prices })),
+    read(PriceTable, await call("PUT", "/api/admin/usage/prices", { prices })),
   saveSettings: async (s: UsageSettings) =>
-    UsageSettings.parse(await call("PUT", "/api/admin/usage/settings", s)),
+    read(UsageSettings, await call("PUT", "/api/admin/usage/settings", s)),
 };
 
 /** 깊이 조사 (#211): start from a conversation, then the card's actions. */
@@ -656,38 +676,41 @@ export const research = {
       text,
       ...(fileIds.length ? { fileIds } : {}),
     })) as { job: unknown; message: unknown; assistant: unknown },
-  get: async (id: string) => parseResearchJob(await call("GET", `/api/research/${enc(id)}`)),
+  get: async (id: string) => read({ parse: parseResearchJob }, await call("GET", `/api/research/${enc(id)}`)),
   eventsUrl: (id: string) => `/api/research/${enc(id)}/events`,
   approve: async (id: string, subQuestions?: { question: string; scope: ResearchScope }[]) =>
-    parseResearchJob(
+    read(
+      { parse: parseResearchJob },
       await call("POST", `/api/research/${enc(id)}/approve`, subQuestions ? { subQuestions } : {}),
     ),
   clarify: async (id: string, answer: string) =>
-    parseResearchJob(await call("POST", `/api/research/${enc(id)}/clarify`, { answer })),
-  cancel: async (id: string) => parseResearchJob(await call("POST", `/api/research/${enc(id)}/cancel`, {})),
-  stop: async (id: string) => parseResearchJob(await call("POST", `/api/research/${enc(id)}/stop`, {})),
+    read({ parse: parseResearchJob }, await call("POST", `/api/research/${enc(id)}/clarify`, { answer })),
+  cancel: async (id: string) =>
+    read({ parse: parseResearchJob }, await call("POST", `/api/research/${enc(id)}/cancel`, {})),
+  stop: async (id: string) =>
+    read({ parse: parseResearchJob }, await call("POST", `/api/research/${enc(id)}/stop`, {})),
 };
 
 /** 영상 생성 (#238 stage 3): the confirmation card of a `video_generate` call, and its job. */
 export const videoJobs = {
-  get: async (id: string) => VideoJob.parse(await call("GET", `/api/video-jobs/${enc(id)}`)),
+  get: async (id: string) => read(VideoJob, await call("GET", `/api/video-jobs/${enc(id)}`)),
   eventsUrl: (id: string) => `/api/video-jobs/${enc(id)}/events`,
   approve: async (id: string, version: number) =>
-    VideoJob.parse(await call("POST", `/api/video-jobs/${enc(id)}/approve`, { version })),
+    read(VideoJob, await call("POST", `/api/video-jobs/${enc(id)}/approve`, { version })),
   dismiss: async (id: string, version: number) =>
-    VideoJob.parse(await call("POST", `/api/video-jobs/${enc(id)}/dismiss`, { version })),
+    read(VideoJob, await call("POST", `/api/video-jobs/${enc(id)}/dismiss`, { version })),
 };
 
 /** 멀티미디어 합성 (#238 stage 4): the job of a `compose_video` call, and its subtitle track. */
 export const composeJobs = {
-  get: async (id: string) => ComposeJob.parse(await call("GET", `/api/compose-jobs/${enc(id)}`)),
+  get: async (id: string) => read(ComposeJob, await call("GET", `/api/compose-jobs/${enc(id)}`)),
   eventsUrl: (id: string) => `/api/compose-jobs/${enc(id)}/events`,
   subtitlesUrl: (id: string) => `/api/compose-jobs/${enc(id)}/subtitles.vtt`,
 };
 
 export const runs = {
-  get: async (id: string) => Run.parse(await call("GET", `/api/runs/${enc(id)}`)),
-  interrupt: async (id: string) => Run.parse(await call("POST", `/api/runs/${enc(id)}/interrupt`, {})),
+  get: async (id: string) => read(Run, await call("GET", `/api/runs/${enc(id)}`)),
+  interrupt: async (id: string) => read(Run, await call("POST", `/api/runs/${enc(id)}/interrupt`, {})),
 };
 
 /** One key per user action, so a retried request (double tap, flaky network) never starts a second reply. */
@@ -778,14 +801,27 @@ const MESSAGES: Record<string, string> = {
   ...VIDEO_JOB_ERRORS,
   ...COMPOSE_JOB_ERRORS,
 };
-export const errorText = (e: unknown) =>
-  e instanceof ApiError ? (MESSAGES[e.code] ?? `오류가 났어요 (${e.code})`) : "서버에 연결하지 못했어요.";
+/** A failed answer of another build (#262): the banner above says the same — a reload fixes it. */
+export const STALE_BUILD_TEXT = "화면이 최신이 아니에요. 새로고침해 주세요.";
+/**
+ * What went wrong, by the step that failed: the server's refusal (its code), an answer this page could not read
+ * (another build: reload; the same build: what was wrong with it), or no answer at all.
+ */
+export function errorText(e: unknown): string {
+  if (e instanceof ApiError) return MESSAGES[e.code] ?? `오류가 났어요 (${e.code})`;
+  if (e instanceof ResponseReadError) {
+    if (e.build === "mismatch") return STALE_BUILD_TEXT;
+    return e.kind === "json" ? "서버 응답을 읽지 못했어요." : "서버 응답의 형식이 예상과 달라요.";
+  }
+  return "서버에 연결하지 못했어요.";
+}
 
 /** Uploads (#22): one file per request, the raw bytes as the body and the name in a header. */
 export const files = {
   /** `uploadId`: the client's id for this upload (a fresh UUID), so it can be cancelled before it is known. */
   upload: async (conversationId: string, file: File, uploadId: string) =>
-    UploadedFile.parse(
+    read(
+      UploadedFile,
       await call("POST", `/api/conversations/${enc(conversationId)}/files`, file, {
         [FILE_NAME_HEADER]: encodeURIComponent(file.name),
         [UPLOAD_ID_HEADER]: uploadId,
@@ -794,11 +830,11 @@ export const files = {
   /** Cancels an upload on the server by its upload id — under way, stored or not yet arrived (review #102 6차). */
   cancelUpload: async (uploadId: string) => call("DELETE", `/api/uploads/${enc(uploadId)}`),
   list: async (conversationId: string) =>
-    FileListResponse.parse(await call("GET", `/api/conversations/${enc(conversationId)}/files`)).items,
+    read(FileListResponse, await call("GET", `/api/conversations/${enc(conversationId)}/files`)).items,
   remove: async (id: string) => call("DELETE", `/api/files/${enc(id)}`),
   /** Its extraction's state (#48·#23): `pending`, `ok` or `failed` with a fixed code. */
   extract: async (id: string) =>
-    FileTextResponse.parse(await call("GET", `/api/files/${enc(id)}/extract?limit=1`)).extract,
+    read(FileTextResponse, await call("GET", `/api/files/${enc(id)}/extract?limit=1`)).extract,
   /**
    * The viewer's window of its text (#24): around `loc` (and how it resolved) or from `from` — scrubbed text with
    * its finer places, never the original bytes.
@@ -819,7 +855,8 @@ export const files = {
     if (opts.from !== undefined) q.set("from", String(opts.from));
     if (opts.to !== undefined) q.set("to", String(opts.to));
     const qs = q.toString();
-    return FileViewResponse.parse(
+    return read(
+      FileViewResponse,
       await call("GET", `/api/files/${enc(id)}/view${qs ? `?${qs}` : ""}`, undefined, {}, signal),
     );
   },
@@ -829,18 +866,19 @@ export const files = {
 
 /** Artifacts (#27): one with its versions, a conversation's list, and revert (a copy as the newest version). */
 export const artifacts = {
-  get: async (id: string) => ArtifactDetail.parse(await call("GET", `/api/artifacts/${enc(id)}`)),
+  get: async (id: string) => read(ArtifactDetail, await call("GET", `/api/artifacts/${enc(id)}`)),
   list: async (conversationId: string) =>
-    ArtifactListResponse.parse(await call("GET", `/api/conversations/${enc(conversationId)}/artifacts`))
+    read(ArtifactListResponse, await call("GET", `/api/conversations/${enc(conversationId)}/artifacts`))
       .items,
   revert: async (id: string, version: number) =>
-    ArtifactDetail.parse(await call("POST", `/api/artifacts/${enc(id)}/revert`, { version })),
+    read(ArtifactDetail, await call("POST", `/api/artifacts/${enc(id)}/revert`, { version })),
   /** One version's stored content (a `document` artifact: the generated file it names, #49). */
   version: async (id: string, version: number) =>
-    ArtifactVersionContent.parse(await call("GET", `/api/artifacts/${enc(id)}/versions/${version}`)),
+    read(ArtifactVersionContent, await call("GET", `/api/artifacts/${enc(id)}/versions/${version}`)),
   /** "내가 만든 것" (#28): the caller's own artifacts across conversations, one page. */
   mine: async (cursor?: string) =>
-    MyArtifactsResponse.parse(
+    read(
+      MyArtifactsResponse,
       await call("GET", `/api/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
     ),
 };
@@ -848,30 +886,31 @@ export const artifacts = {
 export const SCHEDULES_KEY = ["schedules"] as const;
 /** 예약 (#55, PRD FR-8): the caller's own schedules (owner only — the admin is refused like anyone else). */
 export const schedules = {
-  list: async () => SchedulesResponse.parse(await call("GET", "/api/schedules")).schedules,
-  get: async (id: string) => Schedule.parse(await call("GET", `/api/schedules/${enc(id)}`)),
-  create: async (body: CreateScheduleRequest) => Schedule.parse(await call("POST", "/api/schedules", body)),
+  list: async () => read(SchedulesResponse, await call("GET", "/api/schedules")).schedules,
+  get: async (id: string) => read(Schedule, await call("GET", `/api/schedules/${enc(id)}`)),
+  create: async (body: CreateScheduleRequest) => read(Schedule, await call("POST", "/api/schedules", body)),
   update: async (id: string, body: UpdateScheduleRequest) =>
-    Schedule.parse(await call("PATCH", `/api/schedules/${enc(id)}`, body)),
+    read(Schedule, await call("PATCH", `/api/schedules/${enc(id)}`, body)),
   remove: async (id: string) => call("DELETE", `/api/schedules/${enc(id)}`),
   runs: async (id: string) =>
-    ScheduleRunsResponse.parse(await call("GET", `/api/schedules/${enc(id)}/runs`)).runs,
+    read(ScheduleRunsResponse, await call("GET", `/api/schedules/${enc(id)}/runs`)).runs,
   runNow: async (id: string) =>
-    RunScheduleNowResponse.parse(await call("POST", `/api/schedules/${enc(id)}/run`, {})).run,
+    read(RunScheduleNowResponse, await call("POST", `/api/schedules/${enc(id)}/run`, {})).run,
   /** The next occurrences, computed by the server (the form never computes cron itself). */
   preview: async (body: SchedulePreviewRequest, signal?: AbortSignal) =>
-    SchedulePreviewResponse.parse(await call("POST", "/api/schedules/preview", body, {}, signal)).next,
-  options: async () => ScheduleOptionsResponse.parse(await call("GET", "/api/schedules/options")),
+    read(SchedulePreviewResponse, await call("POST", "/api/schedules/preview", body, {}, signal)).next,
+  options: async () => read(ScheduleOptionsResponse, await call("GET", "/api/schedules/options")),
   /** The confirmation card of `schedule_create` (FR-8.1). */
   proposal: async (id: string) =>
-    ScheduleProposal.parse(await call("GET", `/api/schedule-proposals/${enc(id)}`)),
+    read(ScheduleProposal, await call("GET", `/api/schedule-proposals/${enc(id)}`)),
   /** `version`: the card the user pressed; 409 `proposal_changed` (+ the card as it is now) when it is not current. */
   confirm: async (id: string, version: string) =>
-    ConfirmScheduleProposalResponse.parse(
+    read(
+      ConfirmScheduleProposalResponse,
       await call("POST", `/api/schedule-proposals/${enc(id)}/confirm`, { version }),
     ),
   dismiss: async (id: string) =>
-    ScheduleProposal.parse(await call("POST", `/api/schedule-proposals/${enc(id)}/dismiss`, {})),
+    read(ScheduleProposal, await call("POST", `/api/schedule-proposals/${enc(id)}/dismiss`, {})),
 };
 
 /** 참고문헌 내보내기 (#26): the list in one style, and a download (`.txt` / `.docx`) as a file the page saves. */
@@ -880,7 +919,7 @@ export const references = {
     `/api/conversations/${enc(id)}/references${format ? "/download" : ""}?style=${style}` +
     `${includeUnverified ? "&includeUnverified=1" : ""}${format ? `&format=${format}` : ""}`,
   list: async (id: string, style: ReferenceStyle, includeUnverified: boolean) =>
-    ReferencesResponse.parse(await call("GET", references.url(id, style, includeUnverified))),
+    read(ReferencesResponse, await call("GET", references.url(id, style, includeUnverified))),
   /** The file and its name (from `Content-Disposition`); an error answer is thrown as `ApiError`. */
   download: async (
     id: string,
@@ -899,6 +938,7 @@ export const references = {
       void checkOuterRedirect();
       throw e;
     }
+    noteResponseBuild(res);
     if (!res.ok) {
       const json = (await res.json().catch(() => ({}))) as { error?: string };
       if (res.status === 401) onUnauthenticated();
@@ -922,26 +962,29 @@ export const PUBLIC_LINKS_KEY = ["public-links"] as const;
  * links, turning one off; the admin's counts and switch-off (no title, no content).
  */
 export const publicLinks = {
-  settings: async () => PublicLinkSettings.parse(await call("GET", "/api/public-links/settings")),
+  settings: async () => read(PublicLinkSettings, await call("GET", "/api/public-links/settings")),
   /** Every open link, and a page of the expired / turned-off ones (`cursor`: the previous page's `nextCursor`). */
   mine: async (o: { artifactId?: string; cursor?: string } = {}) => {
     const q = new URLSearchParams();
     if (o.artifactId) q.set("artifactId", o.artifactId);
     if (o.cursor) q.set("cursor", o.cursor);
     const qs = q.toString();
-    return PublicLinksResponse.parse(await call("GET", `/api/public-links${qs ? `?${qs}` : ""}`));
+    return read(PublicLinksResponse, await call("GET", `/api/public-links${qs ? `?${qs}` : ""}`));
   },
   check: async (artifactId: string, version: number) =>
-    PublicLinkCheck.parse(
+    read(
+      PublicLinkCheck,
       await call("GET", `/api/artifacts/${enc(artifactId)}/public-links/check?version=${version}`),
     ),
   create: async (artifactId: string, version: number, expiresInDays: number) =>
-    CreatePublicLinkResponse.parse(
+    read(
+      CreatePublicLinkResponse,
       await call("POST", `/api/artifacts/${enc(artifactId)}/public-links`, { version, expiresInDays }),
     ),
-  disable: async (id: string) => PublicLink.parse(await call("DELETE", `/api/public-links/${enc(id)}`)),
+  disable: async (id: string) => read(PublicLink, await call("DELETE", `/api/public-links/${enc(id)}`)),
   adminList: async (cursor?: string) =>
-    AdminPublicLinksResponse.parse(
+    read(
+      AdminPublicLinksResponse,
       await call("GET", `/api/admin/public-links${cursor ? `?cursor=${enc(cursor)}` : ""}`),
     ),
   adminDisable: async (id: string) => call("POST", `/api/admin/public-links/${enc(id)}/disable`, {}),
@@ -953,31 +996,31 @@ export const SHARES_KEY = ["shares"] as const;
  * server's projection. Targets are account ids from `targets()`, never an email (FR-14.7).
  */
 export const shares = {
-  targets: async () => ShareTargetsResponse.parse(await call("GET", "/api/share-targets")).items,
+  targets: async () => read(ShareTargetsResponse, await call("GET", "/api/share-targets")).items,
   ofConversation: async (id: string) =>
-    SharesResponse.parse(await call("GET", `/api/conversations/${enc(id)}/shares`)).items,
+    read(SharesResponse, await call("GET", `/api/conversations/${enc(id)}/shares`)).items,
   shareConversation: async (
     id: string,
     body: { target: ShareAudience; mode: ShareMode; boundaryMessageId?: string },
-  ) => Share.parse(await call("POST", `/api/conversations/${enc(id)}/shares`, body)),
+  ) => read(Share, await call("POST", `/api/conversations/${enc(id)}/shares`, body)),
   ofArtifact: async (id: string) =>
-    SharesResponse.parse(await call("GET", `/api/artifacts/${enc(id)}/shares`)).items,
+    read(SharesResponse, await call("GET", `/api/artifacts/${enc(id)}/shares`)).items,
   shareArtifact: async (id: string, body: { target: ShareAudience; mode: ShareMode }) =>
-    Share.parse(await call("POST", `/api/artifacts/${enc(id)}/shares`, body)),
+    read(Share, await call("POST", `/api/artifacts/${enc(id)}/shares`, body)),
   /** "이어서 대화하기" (#52): the share copied into a new conversation of mine. */
   fork: async (id: string) =>
-    ForkResponse.parse(await call("POST", `/api/shares/${enc(id)}/fork`)).conversation,
+    read(ForkResponse, await call("POST", `/api/shares/${enc(id)}/fork`)).conversation,
   /** A viewer's "새 결과 알림 받기" for a shared schedule-result conversation (#52, FR-8.8). */
   setNotifyResults: async (id: string, notifyResults: boolean) =>
     (await call("PUT", `/api/shares/${enc(id)}/subscription`, { notifyResults })) as {
       notifyResults: boolean;
     },
   setTarget: async (id: string, target: ShareAudience) =>
-    Share.parse(await call("PATCH", `/api/shares/${enc(id)}`, { target })),
-  revoke: async (id: string) => Share.parse(await call("DELETE", `/api/shares/${enc(id)}`)),
+    read(Share, await call("PATCH", `/api/shares/${enc(id)}`, { target })),
+  revoke: async (id: string) => read(Share, await call("DELETE", `/api/shares/${enc(id)}`)),
   incoming: async (q = "") =>
-    IncomingSharesResponse.parse(await call("GET", `/api/shared-with-me${q ? `?q=${enc(q)}` : ""}`)).items,
-  view: async (id: string) => SharedView.parse(await call("GET", `/api/shares/${enc(id)}/view`)),
+    read(IncomingSharesResponse, await call("GET", `/api/shared-with-me${q ? `?q=${enc(q)}` : ""}`)).items,
+  view: async (id: string) => read(SharedView, await call("GET", `/api/shares/${enc(id)}/view`)),
   /** SSE that stays open while the share reaches me; a `revoked` event (or a refused reconnect) means it is gone. */
   eventsUrl: (id: string) => `/api/shares/${enc(id)}/events`,
 };
@@ -994,20 +1037,20 @@ export type DocApi = {
 };
 const docApi = (base: string): DocApi => ({
   save: async (content, baseVersion) =>
-    InstructionDoc.parse(await call("PUT", base, { content, baseVersion })),
-  versions: async () => DocVersionsResponse.parse(await call("GET", `${base}/versions`)).versions,
-  version: async (v) => DocVersionDetail.parse(await call("GET", `${base}/versions/${v}`)),
+    read(InstructionDoc, await call("PUT", base, { content, baseVersion })),
+  versions: async () => read(DocVersionsResponse, await call("GET", `${base}/versions`)).versions,
+  version: async (v) => read(DocVersionDetail, await call("GET", `${base}/versions/${v}`)),
   restore: async (v, baseVersion) =>
-    InstructionDoc.parse(await call("POST", `${base}/versions/${v}/restore`, { baseVersion })),
+    read(InstructionDoc, await call("POST", `${base}/versions/${v}/restore`, { baseVersion })),
 });
 export const INSTRUCTIONS_KEY = ["instructions"] as const;
 export const instructions = {
-  list: async () => InstructionsResponse.parse(await call("GET", "/api/instructions")).docs,
+  list: async () => read(InstructionsResponse, await call("GET", "/api/instructions")).docs,
   doc: (kind: string) => docApi(`/api/instructions/${enc(kind)}`),
 };
 export const ADMIN_INSTRUCTIONS_KEY = ["admin", "instructions"] as const;
 export const adminInstructions = {
-  get: async () => AdminInstructionsResponse.parse(await call("GET", "/api/admin/instructions")),
+  get: async () => read(AdminInstructionsResponse, await call("GET", "/api/admin/instructions")),
   doc: (ref: string) => docApi(`/api/admin/instructions/${enc(ref)}`),
 };
 
@@ -1020,18 +1063,18 @@ export const MEMORY_PROPOSALS_KEY = ["memory-proposal"] as const;
 export const memoryProposalKey = (id: string) => [...MEMORY_PROPOSALS_KEY, id] as const;
 export const MEMORY_PREFS_KEY = ["memory-prefs"] as const;
 export const memoryProposals = {
-  get: async (id: string) => MemoryProposal.parse(await call("GET", `/api/memory-proposals/${enc(id)}`)),
+  get: async (id: string) => read(MemoryProposal, await call("GET", `/api/memory-proposals/${enc(id)}`)),
   accept: async (id: string, indexes: number[]) =>
-    MemoryProposal.parse(await call("POST", `/api/memory-proposals/${enc(id)}/accept`, { indexes })),
+    read(MemoryProposal, await call("POST", `/api/memory-proposals/${enc(id)}/accept`, { indexes })),
   reject: async (id: string, indexes: number[]) =>
-    MemoryProposal.parse(await call("POST", `/api/memory-proposals/${enc(id)}/reject`, { indexes })),
+    read(MemoryProposal, await call("POST", `/api/memory-proposals/${enc(id)}/reject`, { indexes })),
   undo: async (id: string) =>
-    MemoryProposal.parse(await call("POST", `/api/memory-proposals/${enc(id)}/undo`, {})),
+    read(MemoryProposal, await call("POST", `/api/memory-proposals/${enc(id)}/undo`, {})),
 };
 export const memoryPrefs = {
-  get: async () => MemoryPrefs.parse(await call("GET", "/api/memory-prefs")),
+  get: async () => read(MemoryPrefs, await call("GET", "/api/memory-prefs")),
   set: async (applyMode: MemoryApplyMode) =>
-    MemoryPrefs.parse(await call("PUT", "/api/memory-prefs", { applyMode })),
+    read(MemoryPrefs, await call("PUT", "/api/memory-prefs", { applyMode })),
 };
 
 /**
@@ -1042,26 +1085,27 @@ export const memoryPrefs = {
 export const DREAMING_KEY = ["dreaming"] as const;
 export const ADMIN_DREAMING_KEY = ["admin", "dreaming"] as const;
 export const dreaming = {
-  mine: async () => MyDreaming.parse(await call("GET", "/api/dreaming")),
+  mine: async () => read(MyDreaming, await call("GET", "/api/dreaming")),
   /** Only the changed fields (the server merges them). */
   save: async (s: SaveDreamingSettingsRequest) =>
-    MyDreaming.parse(await call("PUT", "/api/dreaming/settings", s)),
+    read(MyDreaming, await call("PUT", "/api/dreaming/settings", s)),
   savePrompt: async (content: string | null) =>
-    MyDreaming.parse(await call("PUT", "/api/dreaming/prompt", { content })),
+    read(MyDreaming, await call("PUT", "/api/dreaming/prompt", { content })),
   preview: async (content?: string) =>
-    DreamingPreview.parse(
+    read(
+      DreamingPreview,
       await call("POST", "/api/dreaming/preview", content === undefined ? {} : { content }),
     ),
 };
 export const adminDreaming = {
-  get: async () => DreamingAdmin.parse(await call("GET", "/api/admin/dreaming")),
+  get: async () => read(DreamingAdmin, await call("GET", "/api/admin/dreaming")),
   /** Only the changed fields (the server merges them). */
   save: async (c: SaveDreamingConfigRequest) =>
-    DreamingAdmin.parse(await call("PUT", "/api/admin/dreaming", c)),
+    read(DreamingAdmin, await call("PUT", "/api/admin/dreaming", c)),
   /** A youth account's settings, 반영 방식 and (write-only) prompt — the admin's to set. */
   setUser: async (id: string, s: SaveYouthDreamingRequest) =>
-    DreamingUserStatus.parse(await call("PUT", `/api/admin/dreaming/users/${enc(id)}`, s)),
+    read(DreamingUserStatus, await call("PUT", `/api/admin/dreaming/users/${enc(id)}`, s)),
   /** "지금 실행" — the FakeRuntime server only (development, e2e). */
   runNow: async (id: string) =>
-    DreamingUserStatus.parse(await call("POST", `/api/admin/dreaming/users/${enc(id)}/run`, {})),
+    read(DreamingUserStatus, await call("POST", `/api/admin/dreaming/users/${enc(id)}/run`, {})),
 };
