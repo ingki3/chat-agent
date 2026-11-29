@@ -162,14 +162,16 @@ const calloutOpen = (type: CalloutType) =>
  * - fenced code: compiled into a buffer of its own while its language, fence lines and code values are collected from the
  *   tokens; at its end, a visual block that is closed and valid is written in place of the code, any other visual
  *   block as the code plus its reason, everything else unchanged;
- * - block quote: one whose own source (`markdown`, by the token's offsets) starts with a callout marker line (`calloutType`) opens an `<aside>` with icon
- *   and title, and the text of its first paragraph up to the first line ending (the marker) is dropped — the whole
- *   paragraph when the marker is all it holds.
+ * - block quote: compiled into a buffer; one whose own source (`markdown`, by the token's offsets) starts with a
+ *   callout marker line (`calloutType`) and whose first paragraph starts at that marker is written as an `<aside>`
+ *   with icon and title, the text of that paragraph up to its first line ending (the marker) dropped — the whole
+ *   paragraph when the marker is all it holds. Anything else stays a `<blockquote>`.
  */
 export function visualHtmlExtension(markdown: string): HtmlExtension {
   type Fence = { lang: string; values: { line: number; text: string }[]; fences: number[] };
   let fence: Fence | null = null;
-  const quotes: ({ type: CalloutType; first: boolean; skipping: boolean } | null)[] = [];
+  /** Each open block quote: a callout's type and where its marker is, whether it turned out to be one. */
+  const quotes: { type: CalloutType | null; markerAt: number; callout: boolean; skipping: boolean }[] = [];
 
   const tight = (ctx: Ctx) => {
     const stack = ctx.getData("tightStack");
@@ -186,22 +188,32 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
         this.setData("fencesCount", 0);
       },
       blockQuote(this: Ctx, token: Token) {
-        // Its source from the document (a container token cannot be serialized on its own): its first line decides.
-        const type = calloutType(markdown.slice(token.start.offset, token.end.offset));
-        quotes.push(type ? { type, first: true, skipping: false } : null);
+        // Its source from the document (a container token cannot be serialized on its own): its first line may be a
+        // marker. It is a callout only if a paragraph starts right at that marker (as the app and the citation check
+        // decide: `> [!WARNING]` then `> ---` is a heading, not a callout — #265 review), so the quote is compiled
+        // into a buffer and opened as a box or a quote at its end.
+        const src = markdown.slice(token.start.offset, token.end.offset);
+        const type = calloutType(src);
+        quotes.push({
+          type,
+          markerAt: type ? token.start.offset + src.indexOf("[") : -1,
+          callout: false,
+          skipping: false,
+        });
         this.getData("tightStack").push(false);
         this.lineEndingIfNeeded();
-        this.tag(type ? calloutOpen(type) : "<blockquote>");
+        this.buffer();
+        this.tag("<blockquote>");
       },
-      paragraph(this: Ctx) {
+      paragraph(this: Ctx, token: Token) {
         const q = quotes[quotes.length - 1];
-        const first = q?.first === true;
-        if (q) q.first = false;
+        const marker = !!q?.type && token.start.offset === q.markerAt;
+        if (marker) q!.callout = true;
         if (!tight(this)) {
           this.lineEndingIfNeeded();
           // The marker paragraph: everything up to its first line ending goes to a buffer that is dropped.
-          if (first && q) {
-            q.skipping = true;
+          if (marker) {
+            q!.skipping = true;
             this.buffer();
           }
           this.tag("<p>");
@@ -210,10 +222,16 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
       },
     },
     exit: {
-      codeFencedFenceInfo(this: Ctx, token: Token) {
+      codeFencedFenceInfo(this: Ctx) {
         const value = this.resume();
         this.tag(` class="language-${value}"`);
-        if (fence) fence.lang = this.sliceSerialize(token);
+        // The language as markdown reads it (character references decoded, `st&#97;ts` is `stats` — as in the app):
+        // micromark's value, its own four escapes undone.
+        if (fence)
+          fence.lang = value.replace(
+            /&(?:amp|lt|gt|quot);/g,
+            (e) => ({ "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"' })[e]!,
+          );
       },
       codeFencedFence(this: Ctx, token: Token) {
         const count = this.getData("fencesCount") ?? 0;
@@ -268,7 +286,13 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
         const q = quotes.pop();
         this.getData("tightStack").pop();
         this.lineEndingIfNeeded();
-        this.tag(q ? "</aside>" : "</blockquote>");
+        // The buffer starts with the `<blockquote>` written above: a callout's box in its place.
+        const inner = this.resume();
+        this.raw(
+          q?.callout && q.type
+            ? `${calloutOpen(q.type)}${inner.slice("<blockquote>".length)}</aside>`
+            : `${inner}</blockquote>`,
+        );
         this.setData("slurpAllLineEndings");
       },
       paragraph(this: Ctx) {

@@ -3,6 +3,7 @@ import {
   axisFormatter,
   fitText,
   formatShort,
+  formatComputed,
   formatNumber,
   formatValue,
   niceTicks,
@@ -259,7 +260,11 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
   const dl = domain("left");
   const dr = combo ? domain("right") : null;
   const plotH = clamp(Math.round(width * 0.42), 170, 300);
-  const tl: Ticks = niceTicks(dl.min, dl.max, tickCount(plotH, 55), dl.zero);
+  // Value labels on bar caps (one bar series, ≤ 12 bars): a negative bar's label goes under its end — the axis reaches
+  // a little lower so it never sits on the category labels (#265 review).
+  const capLabels = !combo && !stacked && series.filter((s) => s.mark === "bar").length === 1 && n <= 12;
+  const roomBelow = capLabels && dl.min < 0 ? (dl.max - dl.min) * 0.12 : 0;
+  const tl: Ticks = niceTicks(dl.min - roomBelow, dl.max, tickCount(plotH, 55), dl.zero);
   const tr: Ticks | null = dr ? alignedTicks(dr.min, dr.max, tl.ticks.length - 1, dr.zero) : null;
   const fl = axisFormatter(tl.ticks, spec.unit);
   const fr = tr ? axisFormatter(tr.ticks, (spec as ComboChart).unit2) : fl;
@@ -283,7 +288,6 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
   const plotR = width - PAD - Math.max(rightW, endW, 4);
   const plotW = Math.max(40, plotR - plotL);
   const band = plotW / n;
-  const capLabels = !combo && !stacked && bars.length === 1 && n <= 12;
 
   const capL = axisCaption(spec.yLabel, spec.unit);
   const capR = combo ? axisCaption((spec as ComboChart).y2Label, (spec as ComboChart).unit2) : "";
@@ -417,9 +421,10 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
         const y = yFor(s);
         const t = s.axis === "right" ? tr! : tl;
         shapes.push({ k: "path", d: vbar(x, barW, y(clamp(0, t.lo, t.hi)), y(v)), fill: `s${s.i}` });
+        // Where it fits across the bar's slot and above the category labels.
         if (capLabels) {
           const t = formatNumber(v);
-          if (textWidth(t, TICK) <= band - 2)
+          if (textWidth(t, TICK) <= band - 2 && (v >= 0 || y(v) + 15 <= plotBottom))
             shapes.push({
               k: "text",
               x: n1(x + barW / 2),
@@ -504,8 +509,12 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
       paint: `s${s.i}`,
     }));
     if (stacked && series.length > 1) {
-      const sum = series.reduce((a, s) => a + (s.values[i] ?? 0), 0);
-      rows.push({ name: "합계", value: formatValue(sum, spec.unit) });
+      // A computed value (rule 2: no float noise); nothing to add up is no total.
+      const vs = series.flatMap((s) =>
+        s.values[i] === null || s.values[i] === undefined ? [] : [s.values[i]!],
+      );
+      const sum = vs.reduce((a, v) => a + v, 0);
+      rows.push({ name: "합계", value: vs.length ? withUnit(formatComputed(sum), spec.unit) : "값 없음" });
     }
     const ys = series.flatMap((s) => (s.values[i] === null ? [] : [yFor(s)(s.values[i]!)]));
     hits.push({
@@ -548,7 +557,10 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const barT = Math.min(16, (rowH - 10 - (m - 1) * 2) / m);
   const labelW = Math.min(width * 0.34, Math.max(...spec.labels.map((l) => textWidth(l, TICK)))) + 10;
   const ends = m === 1 && n <= 30;
-  const t0 = niceTicks(Math.min(...vs), Math.max(...vs), tickCount(width - labelW, 90), true);
+  // A negative bar's value label goes left of its end: room for it before the category labels (#265 review).
+  const lo0 = Math.min(...vs);
+  const roomLeft = ends && lo0 < 0 ? (Math.max(...vs, 0) - Math.min(lo0, 0)) * 0.15 : 0;
+  const t0 = niceTicks(lo0 - roomLeft, Math.max(...vs), tickCount(width - labelW, 90), true);
   const f = axisFormatter(t0.ticks, spec.unit);
   const endW = ends ? Math.max(...vs.map((v) => textWidth(formatNumber(v), TICK))) + 8 : 0;
   const plotL = PAD + labelW;
@@ -608,7 +620,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
       if (v === null || v === undefined || v === 0) return;
       const y = y0 + (rowH - groupH) / 2 + k * (barT + 2);
       shapes.push({ k: "path", d: hbar(y, barT, zero, x(v)), fill: `s${k}` });
-      if (ends)
+      if (ends && (v >= 0 || x(v) - 5 - textWidth(formatNumber(v), TICK) >= plotL + 2))
         shapes.push({
           k: "text",
           x: n1(v >= 0 ? x(v) + 5 : x(v) - 5),

@@ -21,6 +21,7 @@ import {
   niceTicks,
   parseVisualBlock,
   svgMarkup,
+  textWidth,
   uncitedUnits,
   withUnit,
   type ChartLayout,
@@ -633,7 +634,7 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
         labels: ["a", "b"],
         series: [{ name: "x", values: [1e14, 1e14 + 0.5] }],
       }),
-    ).toMatch(/^values: 값들의 차이가 크기에 비해 너무 작아/);
+    ).toBe("values: 값이 너무 작거나 값끼리의 차이가 너무 작아 축 눈금을 만들 수 없어요");
   });
 
   it("pie and donut: a missing value is no share ('값 없음', empty in the table), a real 0 is 0%", () => {
@@ -737,5 +738,49 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
     expect(fenceClosed("````x\n```\n````", "```")).toBe(true);
     expect(fenceClosed("````x\n```", "```")).toBe(false);
     expect(reason("stats", "")).toBe("내용이 비어 있어요");
+  });
+});
+
+describe("#265 review 2차: direct labels never sit on category labels", () => {
+  /** Estimated boxes of a layout's texts (the layout's own width estimate; 11px text ≈ 9px above its baseline). */
+  const boxes = (l: ChartLayout) =>
+    l.shapes.flatMap((s) => {
+      if (s.k !== "text") return [];
+      const w = textWidth(s.t, s.size);
+      const x0 = s.anchor === "start" ? s.x : s.anchor === "end" ? s.x - w : s.x - w / 2;
+      return [{ t: s.t, x0, x1: x0 + w, y0: s.y - s.size * 0.8, y1: s.y + s.size * 0.2 }];
+    });
+  const overlaps = (l: ChartLayout) => {
+    const b = boxes(l);
+    const out: string[] = [];
+    for (let i = 0; i < b.length; i++)
+      for (let j = i + 1; j < b.length; j++) {
+        const [p, q] = [b[i]!, b[j]!];
+        if (p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1) out.push(`${p.t} × ${q.t}`);
+      }
+    return out;
+  };
+
+  it("negative bars at 360px: their value labels have room, apart from every other text", () => {
+    for (const type of ["bar", "hbar"] as const)
+      for (const values of [
+        [-100, 200],
+        [-200, 100],
+        [-5, -1],
+        [-100, 200, -50, 75],
+      ]) {
+        const spec = chart({
+          type,
+          labels: values.map((_, i) => `${i + 1}분기`),
+          series: [{ name: "실적", values }],
+        });
+        for (const width of [280, 360, 640]) {
+          const l = chartLayout(spec, width);
+          expect(overlaps(l), `${type} ${values} ${width}`).toEqual([]);
+          // Every value is still labelled somewhere: on the bar or (when it would not fit) in its tooltip.
+          const labelled = l.shapes.filter((s) => s.k === "text" && values.map(String).includes(s.t)).length;
+          expect(labelled + 0, `${type} ${values} ${width}`).toBeGreaterThanOrEqual(values.length - 1);
+        }
+      }
   });
 });

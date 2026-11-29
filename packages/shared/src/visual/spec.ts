@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { rangeTooNarrow } from "./format.js";
+import { ticksProblem } from "./format.js";
 import { CHART_SERIES_MAX } from "./palette.js";
 
 /**
@@ -286,14 +286,17 @@ function jsonErrorLine(source: string, e: unknown): string {
 }
 
 /** The shape rules zod's schema cannot say (R9): counts that must agree, signs, both marks and axes of a combo. */
-/** An axis whose values are too close together for its ticks (`rangeTooNarrow`): the reason, or null. */
-function narrow(values: readonly number[], zero: boolean, axis: string): string | null {
+/** An axis whose ticks cannot be made (`ticksProblem`): the reason, or null. */
+function narrow(
+  values: readonly number[],
+  zero: boolean,
+  axis: string,
+  unit?: string,
+  aligned = false,
+): string | null {
   if (!values.length) return null;
-  const lo = Math.min(...values, ...(zero ? [0] : []));
-  const hi = Math.max(...values, ...(zero ? [0] : []));
-  return rangeTooNarrow(lo, hi)
-    ? `${axis}: 값들의 차이가 크기에 비해 너무 작아(1억분의 1 미만) 축에 나눠 그릴 수 없어요`
-    : null;
+  const r = ticksProblem(Math.min(...values), Math.max(...values), zero, unit, aligned);
+  return r ? `${axis}: ${r}` : null;
 }
 const nums = (vs: readonly (number | null)[]) => vs.filter((v): v is number => v !== null);
 
@@ -307,11 +310,13 @@ function chartShape(c: InlineChart): string | null {
         pts.map((p) => p.x),
         false,
         "x",
+        c.xUnit,
       ) ??
       narrow(
         pts.map((p) => p.y),
         false,
         "y",
+        c.unit,
       )
     );
   }
@@ -335,11 +340,17 @@ function chartShape(c: InlineChart): string | null {
     c.type === "area" ||
     c.type === "stacked"
   ) {
-    const r = narrow(
-      c.series.flatMap((s) => nums(s.values)),
-      c.type !== "line",
-      "values",
-    );
+    const values =
+      c.type === "stacked"
+        ? c.labels.flatMap((_, i) => {
+            const vs = nums(c.series.map((s) => s.values[i] ?? null));
+            return [
+              vs.filter((v) => v > 0).reduce((a, v) => a + v, 0),
+              vs.filter((v) => v < 0).reduce((a, v) => a + v, 0),
+            ];
+          })
+        : c.series.flatMap((s) => nums(s.values));
+    const r = narrow(values, c.type !== "line", "values", c.unit);
     if (r) return r;
   }
   if (c.type === "combo") {
@@ -349,6 +360,8 @@ function chartShape(c: InlineChart): string | null {
         own.flatMap((s) => nums(s.values)),
         own.some((s) => s.mark === "bar"),
         `${axis === "left" ? "왼쪽" : "오른쪽"} 축`,
+        axis === "left" ? c.unit : c.unit2,
+        axis === "right",
       );
       if (r) return r;
     }
@@ -374,7 +387,10 @@ const SCHEMAS = {
  * type, the schema of that type, a limit, a shape rule). The same function decides for the app, the server and the
  * citation check, so all three agree on which blocks are drawn.
  */
-export function parseVisualBlock(lang: VisualLang, source: string): VisualParse {
+export function parseVisualBlock(lang: VisualLang, raw: string): VisualParse {
+  // Line breaks as LF before anything is measured (#265 review): the app reads the code as written (CRLF, CR), the
+  // server rebuilds it from its lines — both then count and parse the same text.
+  const source = raw.replace(/\r\n?/g, "\n");
   if (source.length > L.source)
     return {
       ok: false,
@@ -440,14 +456,14 @@ export function visibleSentences(block: VisualBlock): string[] {
  * lines there). An indented "```" inside the code, or a "> ```" outside a block quote, stays code.
  */
 export function fenceClosed(markdown: string, value: string): boolean {
-  const lines = markdown.split("\n").map((l) => l.replace(/\r$/, ""));
+  const lines = markdown.split(/\r\n?|\n/);
   if (lines.length < 2) return false;
   const strip = (l: string) => l.replace(/^(?:[ \t]*>)*[ \t]*/, "");
   const open = /^(`{3,}|~{3,})/.exec(strip(lines[0]!));
   if (!open) return false;
   const mark = open[1]![0] === "`" ? "`" : "~";
   if (!new RegExp(`^${mark}{${open[1]!.length},}[ \t]*$`).test(strip(lines.at(-1)!))) return false;
-  const code = value === "" ? 0 : value.split("\n").length;
+  const code = value === "" ? 0 : value.split(/\r\n?|\n/).length;
   return lines.length === code + 2 || value === "";
 }
 

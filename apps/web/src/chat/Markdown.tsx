@@ -112,7 +112,7 @@ function CodeBlock({
         closed={fenceClosed(md, text)}
         // Live only when this block reaches the end of what has arrived (#265 review: a fence left open inside a
         // quote that a later heading already closed is not still being written).
-        live={visual.live && at?.end.offset !== undefined && at.end.offset >= block.trimEnd().length}
+        live={visual.live && at?.end.offset !== undefined && at.end.offset >= block.length}
         code={children}
         mark={mark}
       />
