@@ -407,3 +407,53 @@ describe("review round 3: a success that declares JSON and sends nothing", () =>
     expect((e as ApiError).status).toBe(404);
   });
 });
+
+describe("review round 4: JSON by its media type; a stream opened during a check", () => {
+  it("a JSON declaration in any case or with parameters counts (an empty one is not a done delete)", async () => {
+    const type = "Application/JSON; charset=UTF-8";
+    stubFetch(
+      () => new Response("", { status: 200, headers: { "content-type": type, "X-App-Build": PAGE } }),
+    );
+    const e = await failure(conversations.remove("c1"));
+    expect(e).toBeInstanceOf(ResponseReadError);
+    expect((e as ResponseReadError).kind).toBe("json");
+    stubFetch(() => answer(MEDIA, { build: PAGE, type: " APPLICATION/json ;charset=utf-8" }));
+    await expect(admin.media()).resolves.toEqual(MEDIA);
+    // Not JSON: a look-alike type is not it.
+    stubFetch(() => answer(MEDIA, { build: PAGE, type: "application/json-seq" }));
+    expect((await failure(admin.media())) as ResponseReadError).toBeInstanceOf(ResponseReadError);
+  });
+
+  for (const first of ["same build", "connection error"] as const)
+    it(`a reconnect while a check is under way (that one: ${first}) gets one follow-up check`, async () => {
+      vi.useFakeTimers({ now: 50_000 });
+      let release: () => void = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      let calls = 0;
+      const fn = vi.fn(async () => {
+        calls++;
+        if (calls === 1) {
+          await held;
+          if (first === "connection error") throw new TypeError("Failed to fetch");
+          return answer({ status: "ok" }, { build: PAGE });
+        }
+        return answer({ status: "ok" }, { build: OTHER });
+      });
+      vi.stubGlobal("fetch", fn);
+      onStreamOpen(); // the check starts
+      await vi.advanceTimersByTimeAsync(1_000);
+      onStreamOpen(); // the stream reconnects — to a new server — while it is under way
+      onStreamOpen();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fn).toHaveBeenCalledTimes(1);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(isStaleBuild()).toBe(false);
+      expect(fn).toHaveBeenCalledTimes(1); // not sooner than 5 s after the first check started
+      await vi.advanceTimersByTimeAsync(SSE_CHECK_INTERVAL_MS - 2_000);
+      expect(fn).toHaveBeenCalledTimes(2);
+      expect(isStaleBuild()).toBe(true);
+      await vi.advanceTimersByTimeAsync(SSE_CHECK_INTERVAL_MS * 4);
+      expect(fn).toHaveBeenCalledTimes(2); // exactly one follow-up
+    });
+});

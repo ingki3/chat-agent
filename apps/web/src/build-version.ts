@@ -60,12 +60,14 @@ export function subscribeStaleBuild(fn: () => void): () => void {
  * it), at most one per `minIntervalMs`; a failure says nothing (a restart in progress is not a new version) and is
  * ignored. A page without a build of its own (development) has nothing to compare, so it never asks.
  *
- * `trailing` (stream opens): an open inside the interval is not dropped — one check follows once the interval is
- * over, so a stream that reconnected to a new server right after a check still finds out.
+ * `trailing` (stream opens): an open inside the interval, or while a check is under way, is not dropped — one check
+ * follows once the interval is over, so a stream that reconnected to a new server right after (or during) a check
+ * still finds out.
  */
 let inFlight: Promise<void> | null = null;
 let lastCheck = Number.NEGATIVE_INFINITY;
 let trailingTimer: ReturnType<typeof setTimeout> | null = null;
+let followUp = false;
 export const SSE_CHECK_INTERVAL_MS = 5_000;
 export const VISIBLE_CHECK_INTERVAL_MS = 60_000;
 
@@ -74,7 +76,11 @@ export function checkBuildNow(
   opts: { now?: number; trailing?: boolean } = {},
 ): Promise<void> {
   if (pageBuild() === undefined) return Promise.resolve();
-  if (inFlight) return inFlight;
+  if (inFlight) {
+    // A stream (re)opened while a check is under way — maybe to a new server: one more check after it.
+    if (opts.trailing) followUp = true;
+    return inFlight;
+  }
   const now = opts.now ?? Date.now();
   const wait = lastCheck + minIntervalMs - now;
   if (wait > 0) {
@@ -98,6 +104,11 @@ export function checkBuildNow(
       // offline / restarting: no verdict
     } finally {
       inFlight = null;
+      if (followUp) {
+        followUp = false;
+        // Not sooner than the interval after this check started (scheduled as a trailing check).
+        void checkBuildNow(SSE_CHECK_INTERVAL_MS, { trailing: true });
+      }
     }
   })();
   return inFlight;
@@ -123,5 +134,6 @@ export function resetBuildWatchForTests(page: string | undefined): void {
   lastCheck = Number.NEGATIVE_INFINITY;
   if (trailingTimer) clearTimeout(trailingTimer);
   trailingTimer = null;
+  followUp = false;
   listeners.clear();
 }

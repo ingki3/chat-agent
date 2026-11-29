@@ -10,6 +10,7 @@ import {
   MODE_LABEL,
   MyShare,
   TargetPicker,
+  TargetsError,
   targetOf,
   when,
   type TargetDraft,
@@ -75,6 +76,7 @@ function ShareForm() {
         <BoundaryPicker conversationId={conversationId} value={boundary} onChange={setBoundary} />
       )}
       <TargetPicker value={target} onChange={setTarget} />
+      <TargetsError />
       <p className="muted small">
         공유받은 가족은 읽기만 해요. 생각 과정과 도구의 원본 결과는 보이지 않아요.
       </p>

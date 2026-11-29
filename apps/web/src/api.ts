@@ -155,6 +155,10 @@ export class ResponseReadError extends Error {
   }
 }
 
+/** Whether an answer declares JSON: its media type (before any `;` parameter), case and spaces aside. */
+export const isJsonResponse = (res: Response): boolean =>
+  (res.headers.get("content-type") ?? "").split(";", 1)[0]!.trim().toLowerCase() === "application/json";
+
 /** One answer of `ask()`: its body and what it says about the server's build (#262). */
 type Answer = { body: unknown; build: BuildVerdict };
 
@@ -255,12 +259,13 @@ async function ask(
   }
   // Before anything else: every answer, a refusal too, says which build the server runs (#262).
   const build = noteResponseBuild(res);
-  const isJson = (res.headers.get("content-type") ?? "").includes("application/json");
-  // Our server always answers JSON; a 401/403 page that is not JSON comes from Access in front of it: reload at once
-  // so it can renew its login — never wait for that page's body (it may never finish).
-  if ((res.status === 401 || res.status === 403) && !isJson) {
+  const isJson = isJsonResponse(res);
+  // A refusal that is not JSON is not our server's: decided by its status code at once — never wait for its body (a
+  // proxy's error page may never finish). A 401/403 page comes from Access in front of the server: reload so it can
+  // renew its login.
+  if (!res.ok && !isJson) {
     void res.body?.cancel().catch(() => {});
-    reauthenticateOuter();
+    if (res.status === 401 || res.status === 403) reauthenticateOuter();
     throw new ApiError(res.status, "unknown", {});
   }
   let text = "";
@@ -994,7 +999,10 @@ export const references = {
     }
     noteResponseBuild(res);
     if (!res.ok) {
-      const json: unknown = await res.json().catch(() => ({}));
+      // Only a JSON refusal's body is read (its code); any other is decided by its status at once.
+      let json: unknown = {};
+      if (isJsonResponse(res)) json = await res.json().catch(() => ({}));
+      else void res.body?.cancel().catch(() => {});
       if (res.status === 401) onUnauthenticated();
       throw new ApiError(res.status, errorField(json) ?? "unknown", json);
     }

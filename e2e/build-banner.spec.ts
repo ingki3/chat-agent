@@ -465,7 +465,8 @@ test.describe("review round 3: family sharing", () => {
       await route.fulfill({ status: 200, headers, json: { items: "a newer shape" } });
     });
     await page.goto("/shared");
-    const picker = page.getByRole("form", { name: "가족에게 공유" }).getByTestId("share-targets");
+    // The page's share form says it (once on the page); its picker drops the prompt.
+    const picker = page.getByRole("form", { name: "가족에게 공유" });
     await expect(picker.getByTestId("share-targets-error")).toHaveText("서버 응답의 형식이 예상과 달라요.", {
       timeout: 10_000,
     });
@@ -477,6 +478,32 @@ test.describe("review round 3: family sharing", () => {
     await expect(picker.getByTestId("share-targets-error")).toHaveText(STALE, { timeout: 10_000 });
     await expect(picker.getByTestId("share-no-target")).toHaveCount(0);
     await expect(banner(page)).toBeVisible();
+  });
+
+  test("the family list unreadable with an active share: the dialog says it once, no picker asks", async ({
+    page,
+    baseURL,
+  }) => {
+    const id = await momArtifact(page, baseURL!);
+    const made = await page.request.post(`/api/artifacts/${id}/shares`, {
+      data: { target: { audience: "family" }, mode: "live" },
+      headers: csrf(baseURL!),
+    });
+    expect(made.ok()).toBe(true);
+    await page.route("**/api/share-targets", async (route) => {
+      const res = await route.fetch();
+      const headers: Record<string, string> = { ...res.headers() };
+      delete headers["content-length"];
+      await route.fulfill({ status: 200, headers, json: { items: "a newer shape" } });
+    });
+    await page.goto(`/a/${id}`);
+    await page.getByTestId("share-open").click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByTestId("my-share")).toHaveCount(1);
+    await expect(dialog.getByTestId("share-targets")).toHaveCount(2); // the share's picker and the new one
+    await expect(dialog.getByTestId("share-targets-error")).toHaveCount(1, { timeout: 10_000 });
+    await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1);
+    await expect(dialog.getByTestId("share-no-target")).toHaveCount(0);
   });
 
   test("the share list unreadable: the dialog says it once", async ({ page, baseURL }) => {

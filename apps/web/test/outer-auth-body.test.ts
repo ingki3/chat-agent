@@ -81,3 +81,27 @@ describe("an outer login page that never finishes", () => {
     expect(reload).not.toHaveBeenCalled();
   });
 });
+
+describe("review round 4: a refusal that is not JSON, its body stalled", () => {
+  it("is decided by its status at once (503), no reload; the reference download too", async () => {
+    const { api, reload } = await fresh();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => Promise.resolve(stalled(503, "text/html", init?.signal))),
+    );
+    const t0 = Date.now();
+    const e = await api.conversations.remove("c1").then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    expect(e).toBeInstanceOf(api.ApiError);
+    expect((e as InstanceType<typeof api.ApiError>).status).toBe(503);
+    const d = await api.references.download("c1", "apa", false, "txt").then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    expect((d as InstanceType<typeof api.ApiError>).status).toBe(503);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(reload).not.toHaveBeenCalled();
+  });
+});

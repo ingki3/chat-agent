@@ -58,19 +58,27 @@ export function TargetPicker({
           {t.name}
         </label>
       ))}
-      {/* The family could not be read: say why (another build: reload, #262) instead of asking to pick one. */}
-      {targets.isError ? (
-        <p className="notice warn small" role="alert" data-testid="share-targets-error">
-          {errorText(targets.error)}
+      {/* The family could not be read: no prompt to pick one — `TargetsError` says why, once per form. */}
+      {!targets.isError && !targetOf(value) && (
+        <p className="notice warn small" data-testid="share-no-target">
+          {NO_ONE}
         </p>
-      ) : (
-        !targetOf(value) && (
-          <p className="notice warn small" data-testid="share-no-target">
-            {NO_ONE}
-          </p>
-        )
       )}
     </fieldset>
+  );
+}
+
+/**
+ * Why the family list could not be read (another build: reload, #262) — shown once, by the one new-share form of a
+ * dialog or page; every picker (the existing shares' too) only drops its prompt.
+ */
+export function TargetsError() {
+  const targets = useQuery({ queryKey: [...SHARES_KEY, "targets"], queryFn: shares.targets });
+  if (!targets.isError) return null;
+  return (
+    <p className="notice warn small" role="alert" data-testid="share-targets-error">
+      {errorText(targets.error)}
+    </p>
   );
 }
 
@@ -277,6 +285,7 @@ function NewShare({ item }: { item: ShareItem }) {
         <BoundaryPicker conversationId={item.id} value={boundary} onChange={setBoundary} />
       )}
       <TargetPicker value={target} onChange={setTarget} />
+      <TargetsError />
       <p className="muted small">
         {conversation
           ? "공유받은 가족은 읽기만 해요. 생각 과정과 도구의 원본 결과는 보이지 않아요."
