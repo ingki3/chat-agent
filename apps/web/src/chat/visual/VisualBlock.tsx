@@ -226,18 +226,19 @@ function useWidth(ref: RefObject<HTMLElement | null>): number {
 }
 
 /**
- * Where a tooltip of `size` goes for a point at `at` (#265 review 7: eight series at 360px ran past the card's bottom):
- * inside the drawing whatever it holds — above the point when there is room, else below it when there is, else
- * wherever it fits; a tooltip taller than the drawing scrolls inside its own box (`maxH`).
+ * Where a tooltip of `size` goes for a point at `at` (#265 reviews 7–8): inside the drawing when it fits — above the
+ * point when there is room, else below it, else wherever it fits. One taller than the drawing (a short chart with a long
+ * label) starts at the drawing's top and runs on below it — the figure does not clip it — so every value row stays
+ * readable.
  */
 export function tipPlacement(
   at: { x: number; y: number },
   size: { w: number; h: number },
   layout: { width: number; height: number },
-): { left: number; top: number; maxH: number } {
-  const maxH = Math.max(40, layout.height - 4);
-  const h = Math.min(size.h, maxH);
+): { left: number; top: number } {
   const left = Math.max(4, Math.min(layout.width - size.w - 4, at.x - size.w / 2));
+  const h = size.h;
+  if (h > layout.height - 4) return { left, top: 2 };
   const above = at.y - h - 10;
   const below = at.y + 14;
   const top =
@@ -246,7 +247,7 @@ export function tipPlacement(
       : below + h <= layout.height - 2
         ? below
         : Math.max(2, Math.min(layout.height - h - 2, above));
-  return { left, top, maxH };
+  return { left, top };
 }
 
 function ChartSvg({ layout, paint }: { layout: ChartLayout; paint: (p: Paint) => string }) {
@@ -259,9 +260,7 @@ function ChartSvg({ layout, paint }: { layout: ChartLayout; paint: (p: Paint) =>
     const el = tipRef.current;
     if (el) setTipSize({ w: el.offsetWidth, h: el.offsetHeight });
   }, [hover]);
-  const { left, top, maxH } = hit
-    ? tipPlacement(hit.at, tipSize, layout)
-    : { left: 0, top: 0, maxH: layout.height - 4 };
+  const { left, top } = hit ? tipPlacement(hit.at, tipSize, layout) : { left: 0, top: 0 };
   // A touch shows the value until another touch: a touch pointer "leaves" as soon as the finger lifts, so only a
   // touch somewhere else on the page closes it.
   const plot = useRef<HTMLDivElement>(null);
@@ -329,13 +328,7 @@ function ChartSvg({ layout, paint }: { layout: ChartLayout; paint: (p: Paint) =>
         </g>
       </svg>
       {hit && (
-        <div
-          ref={tipRef}
-          className="vz-tip"
-          role="tooltip"
-          data-testid="chart-tooltip"
-          style={{ left, top, maxHeight: maxH, overflowY: "auto" }}
-        >
+        <div ref={tipRef} className="vz-tip" role="tooltip" data-testid="chart-tooltip" style={{ left, top }}>
           <div className="vz-tip-title">{hit.tip.title}</div>
           {hit.tip.rows.map((r, i) => (
             <div key={i} className="vz-tip-row">

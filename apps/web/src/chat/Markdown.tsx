@@ -87,10 +87,11 @@ function hastText(node: HastNode | undefined): string {
  * one — any line break: LF, CRLF, CR — or other text), or a line that starts another container (a new top-level
  * quote after a list item's fence), has ended it.
  */
-export function openEnd(block: string, start: number, end: number): boolean {
+export function openEnd(block: string, start: number, end: number, known?: readonly Container[]): boolean {
   const lineStart = Math.max(block.lastIndexOf("\n", start - 1), block.lastIndexOf("\r", start - 1)) + 1;
-  // The fence's containers, read from its opening line as markdown reads them (list items, quotes, nested).
-  const stack = containerStack(block.slice(lineStart, start));
+  // The fence's containers: as the parse placed it (`rehypeFenceContainers` — a list item begun on an earlier line
+  // counts, #265 review 8), else read from its opening line as markdown reads it.
+  const stack = known ?? containerStack(block.slice(lineStart, start));
   let parts = block.slice(end).split(/\r\n|\r|\n/);
   if (!(end > 0 && /[\r\n]/.test(block[end - 1]!))) {
     if (/\S/.test(parts[0]!)) return false; // the rest of the block's own last line
@@ -101,6 +102,48 @@ export function openEnd(block: string, start: number, end: number): boolean {
 }
 
 type Container = { kind: "list"; col: number } | { kind: "quote" };
+
+type HastEl = {
+  type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  children?: HastEl[];
+  position?: { start: { column?: number; offset?: number } };
+};
+
+/**
+ * rehype plugin (#265 review 8): each code block's containers from its ancestry in the parse — every list item it is
+ * in (its content column: where the item's first child starts) and every quote (a callout is one) — as
+ * `data-containers` on its `pre` (`l4,q`): what a streaming line must keep to still continue it.
+ */
+export function rehypeFenceContainers() {
+  const walk = (node: HastEl, stack: string[]) => {
+    for (const c of node.children ?? []) {
+      if (c.type !== "element") continue;
+      let next = stack;
+      if (c.tagName === "li") {
+        const first = (c.children ?? []).find((k) => k.position?.start.column !== undefined);
+        const col = first?.position?.start.column;
+        if (col !== undefined) next = [...stack, `l${col - 1}`];
+      } else if (c.tagName === "blockquote" || (c.tagName === "aside" && c.properties?.dataCallout)) {
+        next = [...stack, "q"];
+      } else if (c.tagName === "pre") {
+        (c.properties ??= {}).dataContainers = stack.join(",");
+      }
+      walk(c, next);
+    }
+  };
+  return () => (tree: HastEl) => walk(tree, []);
+}
+
+/** `data-containers` read back (`l4,q` → a list item at column 4, then a quote). */
+function parseContainers(s: unknown): Container[] | undefined {
+  if (typeof s !== "string") return undefined;
+  return s
+    .split(",")
+    .filter(Boolean)
+    .map((t): Container => (t === "q" ? { kind: "quote" } : { kind: "list", col: Number(t.slice(1)) }));
+}
 
 /**
  * The containers an opening line's prefix opens (#265 review 7): a list item (`-`, `10.` …) whose content starts at
@@ -189,7 +232,12 @@ function CodeBlock({
           visual.live &&
           at?.start.offset !== undefined &&
           at.end.offset !== undefined &&
-          openEnd(block, at.start.offset, at.end.offset)
+          openEnd(
+            block,
+            at.start.offset,
+            at.end.offset,
+            parseContainers((node as HastEl | undefined)?.properties?.dataContainers),
+          )
         }
         code={children}
         mark={mark}
@@ -321,6 +369,8 @@ const remarkVisualPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
   remarkCallouts,
 ];
 const rehypePlugins: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
+  // While every element still has its source position (#265 review 8).
+  rehypeFenceContainers(),
   [rehypeKatex, { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" }],
   [rehypeHighlight, { detect: false }],
   // Each numbered list's marker width as a style variable (#261): only `ol` gets `--marker-digits`.

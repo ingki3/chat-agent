@@ -860,6 +860,7 @@ export function uncitedUnits(
 ): TextRange[] {
   const cited = (r: TextRange) => markers.some((m) => m.start >= r.start && m.end <= r.end);
   const blocks = units.filter((u) => !u.inline);
+  let plain: TextRange[] | undefined;
   const tableCited = (u: CitationUnit) => {
     if (u.before && cited(u.before)) return true;
     if (!u.after) return false;
@@ -867,15 +868,25 @@ export function uncitedUnits(
     // paragraph, but not the caption).
     const line = /^[^\r\n]*/.exec(text.slice(u.after.start, u.after.end))![0];
     const t = line.trim();
-    // A chart or card's line is a `출처:` line only (#265 review 6: a `※` note under a card says something else).
-    // Its first line is the whole of an explicit `출처:` line, however long its links' addresses (#265 review 7);
-    // a table's caption keeps its 160-character limit.
-    const caption = u.visual ? SOURCE_LINE : CAPTION;
-    return (
-      (u.visual || t.length <= 160) &&
-      caption.test(t) &&
-      cited({ start: u.after.start, end: u.after.start + line.length })
-    );
+    const range = { start: u.after.start, end: u.after.start + line.length };
+    // A chart or card's line is a `출처:` line only (#265 review 6: a `※` note under a card says something else) —
+    // its whole first line, however long its links' addresses (review 7) — cited by a marker the reader sees there
+    // (review 8): in its plain text, never inside a link's address or as a reference link's label (`[분기 통계][1]`).
+    if (u.visual) {
+      plain ??= plainTextRanges(text);
+      const shown = plain;
+      return (
+        SOURCE_LINE.test(t) &&
+        markers.some(
+          (m) =>
+            m.start >= range.start &&
+            m.end <= range.end &&
+            shown.some((p) => m.start >= p.start && m.end <= p.end),
+        )
+      );
+    }
+    // A table's caption keeps its 160-character limit.
+    return t.length <= 160 && CAPTION.test(t) && cited(range);
   };
   return blocks
     .filter((u) => {

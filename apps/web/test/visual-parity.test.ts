@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -602,14 +603,13 @@ describe("review 7: tooltips inside the card, nearest-point targets, list + quot
       for (const hit of l.hits) {
         const p = tipPlacement(hit.at, size, l);
         expect(p.top, `${count} top`).toBeGreaterThanOrEqual(2);
-        expect(p.top + Math.min(size.h, p.maxH), `${count} bottom`).toBeLessThanOrEqual(l.height - 2);
+        expect(p.top + size.h, `${count} bottom`).toBeLessThanOrEqual(l.height - 2);
         expect(p.left).toBeGreaterThanOrEqual(4);
         expect(p.left + size.w).toBeLessThanOrEqual(l.width - 4);
       }
-      // One taller than the drawing scrolls inside its box.
+      // One taller than the drawing starts at its top and runs on below it, whole (the figure does not clip it).
       const tall = tipPlacement(l.hits[0]!.at, { w: 130, h: l.height * 2 }, l);
-      expect(tall.top).toBeGreaterThanOrEqual(2);
-      expect(tall.top + tall.maxH).toBeLessThanOrEqual(l.height - 2);
+      expect(tall.top).toBe(2);
     }
   });
 
@@ -675,5 +675,66 @@ describe("review 7: tooltips inside the card, nearest-point targets, list + quot
       const t = `${card}\n출처: [분기 통계](${url}) [1]`;
       expect(uncitedUnits(t), url.length.toString()).toEqual([]);
     }
+  });
+});
+
+/** #265 review 8차의 회귀 사례. */
+describe("review 8: visible source markers, a single series' name, list ancestry, tall tooltips, one bar", () => {
+  const card = ["```stats", STAT, "```"].join("\n");
+
+  it("a `출처:` line cites a card only by a marker the reader sees there", () => {
+    const missing = (t: string) => uncitedUnits(t).map((r) => t.slice(r.start, r.end));
+    expect(missing(`${card}\n출처: [분기 통계](https://example.org/report) [1]`)).toEqual([]);
+    // A reference link's label is a link, not a citation.
+    expect(missing(`${card}\n출처: [분기 통계][1]\n\n[1]: https://example.org/report`)).toContain(card);
+    // `[1]` only inside the link's address.
+    const url = `https://example.org/reports/[1]/${encodeURIComponent("지역별 사업체 분기 매출액 조사 결과 통계표")}`;
+    expect(missing(`${card}\n출처: [분기 통계](${url})`)).toContain(card);
+    // A visible marker at the end of a long line (a 225-character address before it).
+    const long = `https://example.org/reports/${encodeURIComponent("지역별 사업체 분기 매출액 조사 결과 통계표")}`;
+    const line = `출처: [분기 통계](${long}) [1]`;
+    expect(line.length).toBeGreaterThan(200);
+    expect(missing(`${card}\n${line}`)).toEqual([]);
+  });
+
+  it("one series without a title or a value-axis name: its name is in the drawing (saved file and server print)", () => {
+    const spec = (name: string) => ({
+      type: "bar",
+      labels: ["1분기", "2분기"],
+      unit: "원",
+      series: [{ name, values: [120, 150] }],
+    });
+    const drawn = (name: string) => {
+      const r = parseVisualBlock("chart", JSON.stringify(spec(name)));
+      if (!r.ok) throw new Error(r.reason);
+      return svgMarkup(chartLayout(r.block.spec as InlineChart, 360), () => "#222", { background: "#fff" });
+    };
+    expect(drawn("매출")).toContain(">매출</text>");
+    expect(drawn("매출")).not.toBe(drawn("영업이익"));
+    const printed = (name: string) =>
+      markdownHtml(fence("chart", JSON.stringify(spec(name))))
+        .split('<div class="vz-n">')[0]!
+        .replace(/<title>[\s\S]*?<\/title>/g, "");
+    expect(printed("매출")).toContain(">매출</text>");
+    expect(printed("매출")).not.toBe(printed("영업이익"));
+  });
+
+  it("streaming: a fence in a quote under a list item begun on an earlier line keeps the item's indentation", () => {
+    const ordered = ["10. 매출", "    > ```stats", `    > ${STAT}`, "    > "].join("\n");
+    expect(app(`${ordered}\`\`\``, true)).toContain('data-visual-state="drawn"');
+    expect(markdownHtml(`${ordered}\`\`\``)).toContain('class="vz vz-stats"');
+    expect(app(ordered, true)).toContain('data-state="pending"');
+    const bullet = ["- 매출", "  > ```stats", `  > ${STAT}`, "> "].join("\n");
+    expect(markdownHtml(`${bullet}\`\`\``)).not.toContain('class="vz vz-stats"');
+    expect(app(bullet, true)).toContain("닫히지 않았어요");
+  });
+
+  it("a marked card has one warning bar on screen (the answer's own, outside the card)", () => {
+    const vcss = fs.readFileSync(new URL("../src/chat/visual/visual.css", import.meta.url), "utf8");
+    const ccss = fs.readFileSync(new URL("../src/citations/citations.css", import.meta.url), "utf8");
+    expect(ccss).toMatch(/\.md \.cite-missing-block::before\s*\{[^}]*left: -8px;/);
+    // No second bar of the card's own (an inset shadow) on screen.
+    expect(vcss).not.toMatch(/cite-missing-block[^{]*\{[^}]*box-shadow/);
+    expect(vcss).toMatch(/\.vz-chart \{\s*overflow: visible;/);
   });
 });

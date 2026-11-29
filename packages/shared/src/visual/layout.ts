@@ -129,6 +129,17 @@ function hbar(y: number, h: number, x0: number, x1: number): string {
 
 type LegendItem = { name: string; paint: Paint; mark: "bar" | "line" | "dot" };
 
+/**
+ * What the drawing is called: its title — or, for one series with neither a title nor a name on its value axis, the
+ * series' name (#265 review 8: a saved or printed chart must still say which measure it shows; one series has no legend).
+ */
+function heading(spec: InlineChart): string | undefined {
+  if (spec.title) return spec.title;
+  if (spec.series.length !== 1) return undefined;
+  const axisName = "yLabel" in spec ? spec.yLabel : undefined;
+  return axisName ? undefined : spec.series[0]!.name;
+}
+
 /** Title (up to two lines) and legend rows at the top; returns where the plot may start. */
 function header(
   shapes: VzShape[],
@@ -285,7 +296,7 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
           mark: s.mark === "line" ? "line" : "bar",
         }))
       : [];
-  const top = header(shapes, width, spec.title, legend);
+  const top = header(shapes, width, heading(spec), legend);
 
   // Domains: a stack's positive and negative sums apart (R9); bars and areas grow from 0.
   const domain = (axis: "left" | "right") => {
@@ -604,7 +615,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const top = header(
     shapes,
     width,
-    spec.title,
+    heading(spec),
     m > 1 ? series.map((s, i) => ({ name: s.name, paint: `s${i}`, mark: "bar" })) : [],
   );
   const vs = series.flatMap((s) => s.values.filter((v): v is number => v !== null));
@@ -789,7 +800,7 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
   const top = header(
     shapes,
     width,
-    spec.title,
+    heading(spec),
     many ? spec.series.map((s, i) => ({ name: s.name, paint: `s${i}`, mark: "dot" })) : [],
   );
   const pts = spec.series.flatMap((s, si) => s.points.map((p) => ({ ...p, si })));
@@ -997,7 +1008,7 @@ function slice(cx: number, cy: number, r: number, inner: number, a0: number, a1:
 function pie(spec: PieChart, width: number): ChartLayout {
   const shapes: VzShape[] = [];
   const hits: VzHit[] = [];
-  const top = header(shapes, width, spec.title, []);
+  const top = header(shapes, width, heading(spec), []);
   const s = spec.series[0]!;
   // A missing value is no slice and no share ("값 없음"); a real 0 is a share of 0% (#265 review).
   const vals = s.values;

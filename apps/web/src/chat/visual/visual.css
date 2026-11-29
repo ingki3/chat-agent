@@ -12,8 +12,10 @@
   color: var(--fg);
   break-inside: avoid;
 }
+/* Not clipped: a tooltip taller than a short chart runs on below it (#265 review 8), and the missing-citation bar
+   sits outside the card's left edge (#261). */
 .vz-chart {
-  overflow: hidden;
+  overflow: visible;
 }
 .vz-bar {
   display: flex;
@@ -64,7 +66,7 @@
 }
 .vz-tip {
   position: absolute;
-  z-index: 3;
+  z-index: 5;
   min-width: 128px;
   max-width: 260px;
   padding: 7px 10px;
@@ -152,11 +154,14 @@
   float: right;
   margin: 8px 10px 0 0;
 }
-/* A marked drawing (#202, R2): the warning bar on the card itself. */
+/*
+ * A marked drawing (#202, R2): one warning bar — the answer's own (#261: outside the left edge on screen, an inset bar
+ * in print) — and the card's content stays where it is.
+ */
 .md .vz.cite-missing-block,
 .md .vz-failed.cite-missing-block {
   padding-left: 0;
-  box-shadow: inset 3px 0 0 var(--warn);
+  overflow: visible;
 }
 
 /* ---- cards (`.vz` first: the answer's own `.md ol` / `.md p` rules must not reach inside) ---- */

@@ -377,6 +377,12 @@ test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG a
   await point(2);
   await expect(tip).toContainText("값 없음");
   await within(tip, chart, "tooltip");
+  // …and up and down: the whole tooltip inside the chart card.
+  {
+    const [t, c] = [(await tip.boundingBox())!, (await chart.boundingBox())!];
+    expect(t.y).toBeGreaterThanOrEqual(c.y - 1);
+    expect(t.y + t.height).toBeLessThanOrEqual(c.y + c.height + 1);
+  }
 
   // The table, by keyboard: the raw values, a missing one as "—", the unit in the header.
   const toggle = chart.getByTestId("chart-table-toggle");
@@ -424,6 +430,42 @@ test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG a
     );
     expect(inside.rgb, `${mode} bar`).toBe(rgb(THEME[mode].s0));
   }
+});
+
+test("a tooltip taller than a short chart is shown whole: nothing around it clips its last row", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  const label = "서울특별시교육청산하공립 중학교방과후프로그램참여 학생가구연평균부담비용";
+  const spec = {
+    type: "hbar",
+    labels: [label],
+    series: [{ name: "연간 금액", values: [125000] }],
+    unit: "원",
+  };
+  const { reply } = await answered(page, baseURL!, fence("chart", spec));
+  const chart = reply.locator("[data-chart=hbar]");
+  const hit = chart.getByTestId("chart-hit").first();
+  if (isMobile) await hit.tap();
+  else await hit.hover();
+  const tip = chart.getByTestId("chart-tooltip");
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText("125,000원");
+  // Every element around it in the answer that could clip (overflow other than visible) holds its last row whole.
+  const clipped = await tip.evaluate((el) => {
+    const row = el.lastElementChild!.getBoundingClientRect();
+    const out: string[] = [];
+    // Up to the answer's text (the page's own scrolling is not clipping).
+    for (let a = el.parentElement; a && !a.classList.contains("md"); a = a.parentElement) {
+      const cs = getComputedStyle(a);
+      if (cs.overflowY === "visible" && cs.overflowX === "visible") continue;
+      const r = a.getBoundingClientRect();
+      if (row.top < r.top - 1 || row.bottom > r.bottom + 1) out.push(`${a.className} ${cs.overflowY}`);
+    }
+    return out;
+  });
+  expect(clipped).toEqual([]);
 });
 
 test("streaming: a placeholder while a block is open, drawn once closed; stopped or cut by a tool call, the code and why; the same after reload", async ({
