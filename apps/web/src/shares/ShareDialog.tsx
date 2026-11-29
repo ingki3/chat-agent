@@ -72,9 +72,10 @@ export function TargetPicker({
  * Why the family list could not be read (another build: reload, #262) — shown once, by the one new-share form of a
  * dialog or page; every picker (the existing shares' too) only drops its prompt.
  */
-export function TargetsError() {
+export function TargetsError({ shownAbove }: { shownAbove?: string | null | undefined }) {
   const targets = useQuery({ queryKey: [...SHARES_KEY, "targets"], queryFn: shares.targets });
-  if (!targets.isError) return null;
+  // The same sentence already said above (the share list failed the same way): once is enough.
+  if (!targets.isError || errorText(targets.error) === shownAbove) return null;
   return (
     <p className="notice warn small" role="alert" data-testid="share-targets-error">
       {errorText(targets.error)}
@@ -242,7 +243,7 @@ export function shareStatusText(
 export type ShareItem = { kind: "conversation" | "artifact"; id: string; title: string };
 
 /** A new share of the item: who, and (a conversation) how far — live, or "이 메시지까지" (decision #3). */
-function NewShare({ item }: { item: ShareItem }) {
+function NewShare({ item, shownAbove }: { item: ShareItem; shownAbove?: string | null }) {
   const qc = useQueryClient();
   const [mode, setMode] = useState<"live" | "snapshot">("live");
   const [boundary, setBoundary] = useState("");
@@ -285,7 +286,7 @@ function NewShare({ item }: { item: ShareItem }) {
         <BoundaryPicker conversationId={item.id} value={boundary} onChange={setBoundary} />
       )}
       <TargetPicker value={target} onChange={setTarget} />
-      <TargetsError />
+      <TargetsError shownAbove={shownAbove} />
       <p className="muted small">
         {conversation
           ? "공유받은 가족은 읽기만 해요. 생각 과정과 도구의 원본 결과는 보이지 않아요."
@@ -316,6 +317,7 @@ export function ShareDialog({ item, onClose }: { item: ShareItem; onClose: () =>
     queryFn: () =>
       item.kind === "conversation" ? shares.ofConversation(item.id) : shares.ofArtifact(item.id),
   });
+  const listError = list.isError ? errorText(list.error) : null;
   // Shares turned off while the dialog is open stay listed (with the notice); older ones do not.
   const [shown] = useState(() => new Set<string>());
   const items = (list.data ?? []).filter((s) => {
@@ -360,7 +362,7 @@ export function ShareDialog({ item, onClose }: { item: ShareItem; onClose: () =>
         <p className="small" data-testid="share-status">
           {shareStatusText(list, active)}
         </p>
-        {list.isError && <p className="notice warn">{errorText(list.error)}</p>}
+        {listError && <p className="notice warn">{listError}</p>}
         {items.length > 0 && (
           <ul className="share-list">
             {items.map((s) => (
@@ -368,7 +370,7 @@ export function ShareDialog({ item, onClose }: { item: ShareItem; onClose: () =>
             ))}
           </ul>
         )}
-        <NewShare item={item} />
+        <NewShare item={item} shownAbove={listError} />
       </div>
     </dialog>
   );

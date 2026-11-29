@@ -55,39 +55,41 @@ export function subscribeStaleBuild(fn: () => void): () => void {
 
 /**
  * Answers the page cannot read the headers of — EventSource streams, images and videos the page shows — are
- * covered by asking `/api/health` (same origin, no redirect followed: an outer login page is not this server):
- * when a stream opens or reconnects, and when the tab is shown again. One request at a time (a second asker shares
- * it), at most one per `minIntervalMs`; a failure says nothing (a restart in progress is not a new version) and is
- * ignored. A page without a build of its own (development) has nothing to compare, so it never asks.
- *
- * `trailing` (stream opens): an open inside the interval, or while a check is under way, is not dropped — one check
- * follows once the interval is over, so a stream that reconnected to a new server right after (or during) a check
- * still finds out.
+ * covered by asking `/api/health` (same origin, no redirect followed: an outer login page is not this server), on two
+ * triggers, each with its minimum gap from the last check's start:
+ * - `stream` — an EventSource opened or reconnected (5 s). Inside the gap it is put off to the gap's end, never
+ *   dropped: a stream that reconnected to a new server right after a check still finds out.
+ * - `visible` — the tab shown again (60 s). Inside the gap it is dropped (once a minute is enough).
+ * One request at a time. A trigger arriving while one is under way is remembered; when it ends, exactly one
+ * follow-up runs, by that trigger's own gap (a due `visible` runs at once and covers a `stream` too). A failure says
+ * nothing (a restart in progress is not a new version). A page without a build of its own (development) has nothing
+ * to compare, so it never asks.
  */
-let inFlight: Promise<void> | null = null;
-let lastCheck = Number.NEGATIVE_INFINITY;
-let trailingTimer: ReturnType<typeof setTimeout> | null = null;
-let followUp = false;
+export type BuildCheckTrigger = "stream" | "visible";
 export const SSE_CHECK_INTERVAL_MS = 5_000;
 export const VISIBLE_CHECK_INTERVAL_MS = 60_000;
+const GAP: Record<BuildCheckTrigger, number> = {
+  stream: SSE_CHECK_INTERVAL_MS,
+  visible: VISIBLE_CHECK_INTERVAL_MS,
+};
 
-export function checkBuildNow(
-  minIntervalMs = SSE_CHECK_INTERVAL_MS,
-  opts: { now?: number; trailing?: boolean } = {},
-): Promise<void> {
+let inFlight: Promise<void> | null = null;
+let lastStart = Number.NEGATIVE_INFINITY;
+let trailingTimer: ReturnType<typeof setTimeout> | null = null;
+const pending = new Set<BuildCheckTrigger>();
+
+export function checkBuildNow(trigger: BuildCheckTrigger, now = Date.now()): Promise<void> {
   if (pageBuild() === undefined) return Promise.resolve();
   if (inFlight) {
-    // A stream (re)opened while a check is under way — maybe to a new server: one more check after it.
-    if (opts.trailing) followUp = true;
+    pending.add(trigger);
     return inFlight;
   }
-  const now = opts.now ?? Date.now();
-  const wait = lastCheck + minIntervalMs - now;
+  const wait = lastStart + GAP[trigger] - now;
   if (wait > 0) {
-    if (opts.trailing && !trailingTimer)
+    if (trigger === "stream" && !trailingTimer)
       trailingTimer = setTimeout(() => {
         trailingTimer = null;
-        void checkBuildNow(minIntervalMs, { trailing: true });
+        void checkBuildNow("stream");
       }, wait);
     return Promise.resolve();
   }
@@ -95,7 +97,7 @@ export function checkBuildNow(
     clearTimeout(trailingTimer);
     trailingTimer = null;
   }
-  lastCheck = now;
+  lastStart = now;
   inFlight = (async () => {
     try {
       const res = await fetch("/api/health", { redirect: "manual", credentials: "same-origin" });
@@ -104,23 +106,22 @@ export function checkBuildNow(
       // offline / restarting: no verdict
     } finally {
       inFlight = null;
-      if (followUp) {
-        followUp = false;
-        // Not sooner than the interval after this check started (scheduled as a trailing check).
-        void checkBuildNow(SSE_CHECK_INTERVAL_MS, { trailing: true });
-      }
+      const came = new Set(pending);
+      pending.clear();
+      if (came.has("visible") && Date.now() - lastStart >= GAP.visible) void checkBuildNow("visible");
+      else if (came.has("stream")) void checkBuildNow("stream");
     }
   })();
   return inFlight;
 }
 
 /** On an EventSource's `open` (also every reconnect). */
-export const onStreamOpen = () => void checkBuildNow(SSE_CHECK_INTERVAL_MS, { trailing: true });
+export const onStreamOpen = () => void checkBuildNow("stream");
 
 /** The tab shown again: the release may have happened while it was hidden. Returns the cleanup. */
 export function watchVisibleBuild(): () => void {
   const onChange = () => {
-    if (document.visibilityState === "visible") void checkBuildNow(VISIBLE_CHECK_INTERVAL_MS);
+    if (document.visibilityState === "visible") void checkBuildNow("visible");
   };
   document.addEventListener("visibilitychange", onChange);
   return () => document.removeEventListener("visibilitychange", onChange);
@@ -131,9 +132,9 @@ export function resetBuildWatchForTests(page: string | undefined): void {
   pageBuildValue = page;
   stale = false;
   inFlight = null;
-  lastCheck = Number.NEGATIVE_INFINITY;
+  lastStart = Number.NEGATIVE_INFINITY;
   if (trailingTimer) clearTimeout(trailingTimer);
   trailingTimer = null;
-  followUp = false;
+  pending.clear();
   listeners.clear();
 }

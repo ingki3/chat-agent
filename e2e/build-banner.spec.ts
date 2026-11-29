@@ -506,6 +506,50 @@ test.describe("review round 3: family sharing", () => {
     await expect(dialog.getByTestId("share-no-target")).toHaveCount(0);
   });
 
+  test("the share list and the family list both unreadable: the same sentence once, different causes each", async ({
+    page,
+    baseURL,
+  }) => {
+    const id = await momArtifact(page, baseURL!);
+    const answers: { build?: string | undefined; targets: "misfit" | "refused" } = { targets: "misfit" };
+    const misfit = async (route: Route) => {
+      const res = await route.fetch();
+      const headers: Record<string, string> = { ...res.headers() };
+      delete headers["content-length"];
+      if (answers.build) headers["x-app-build"] = answers.build;
+      await route.fulfill({ status: 200, headers, json: { items: "a newer shape" } });
+    };
+    await page.route(new RegExp(`/api/artifacts/${id}/shares$`), (route) =>
+      route.request().method() === "GET" ? misfit(route) : route.continue(),
+    );
+    await page.route("**/api/share-targets", (route) =>
+      answers.targets === "misfit"
+        ? misfit(route)
+        : route.fulfill({ status: 500, contentType: "application/json", json: { error: "e2e_refused" } }),
+    );
+    const open = async () => {
+      await page.goto(`/a/${id}`);
+      await page.getByTestId("share-open").click();
+      return page.getByRole("dialog");
+    };
+    let dialog = await open();
+    await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1, { timeout: 10_000 });
+    await expect(dialog.getByTestId("share-no-target")).toHaveCount(0);
+
+    answers.build = OLD;
+    dialog = await open();
+    await expect(dialog.getByText(STALE)).toHaveCount(1, { timeout: 10_000 });
+    await expect(banner(page)).toBeVisible();
+
+    answers.build = undefined;
+    answers.targets = "refused";
+    dialog = await open();
+    await expect(dialog.getByText("서버 응답의 형식이 예상과 달라요.")).toHaveCount(1, { timeout: 10_000 });
+    await expect(dialog.getByTestId("share-targets-error")).toHaveText("오류가 났어요 (e2e_refused)", {
+      timeout: 10_000,
+    });
+  });
+
   test("the share list unreadable: the dialog says it once", async ({ page, baseURL }) => {
     const id = await momArtifact(page, baseURL!);
     await page.route(new RegExp(`/api/artifacts/${id}/shares$`), async (route) => {

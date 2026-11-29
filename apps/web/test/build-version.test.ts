@@ -113,25 +113,72 @@ describe("build verdict", () => {
 });
 
 describe("asking /api/health (streams, tab shown again)", () => {
-  it("one request at a time, at most one per interval, and a failure says nothing", async () => {
+  it("one request at a time; the tab's check at most once a minute; a failure says nothing", async () => {
+    vi.useFakeTimers({ now: 1_000 });
     let build: string | null = PAGE;
     const fn = stubFetch(() => answer({ status: "ok" }, { build }));
-    await Promise.all([checkBuildNow(0, { now: 1000 }), checkBuildNow(0, { now: 1000 })]);
+    // A second tab return during the request: remembered, but not due (under a minute since it started).
+    await Promise.all([checkBuildNow("visible"), checkBuildNow("visible")]);
+    await vi.advanceTimersByTimeAsync(0);
     expect(fn).toHaveBeenCalledTimes(1);
     expect(fn.mock.calls[0]![0]).toBe("/api/health");
     expect(isStaleBuild()).toBe(false);
 
     build = OTHER;
-    await checkBuildNow(VISIBLE_CHECK_INTERVAL_MS, { now: 1000 + VISIBLE_CHECK_INTERVAL_MS - 1 });
-    expect(fn).toHaveBeenCalledTimes(1); // within the interval: not asked
-    await checkBuildNow(VISIBLE_CHECK_INTERVAL_MS, { now: 1000 + VISIBLE_CHECK_INTERVAL_MS });
+    await vi.advanceTimersByTimeAsync(VISIBLE_CHECK_INTERVAL_MS - 1);
+    await checkBuildNow("visible");
+    expect(fn).toHaveBeenCalledTimes(1); // within the minute: not asked
+    await vi.advanceTimersByTimeAsync(1);
+    await checkBuildNow("visible");
     expect(fn).toHaveBeenCalledTimes(2);
     expect(isStaleBuild()).toBe(true);
 
     resetBuildWatchForTests(PAGE);
     stubFetch(() => Promise.reject(new TypeError("Failed to fetch")));
-    await expect(checkBuildNow(0, { now: 5000 })).resolves.toBeUndefined();
+    await expect(checkBuildNow("visible")).resolves.toBeUndefined();
     expect(isStaleBuild()).toBe(false);
+  });
+
+  it("the tab shown again past a minute while an old request is still under way: one follow-up at once", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const fn = vi.fn(async () => {
+      if (++calls === 1) {
+        await held; // hidden meanwhile; the old server answers late
+        return answer({ status: "ok" }, { build: PAGE });
+      }
+      return answer({ status: "ok" }, { build: OTHER });
+    });
+    vi.stubGlobal("fetch", fn);
+    void checkBuildNow("visible");
+    await vi.advanceTimersByTimeAsync(65_000);
+    void checkBuildNow("visible"); // back after 65 s: the request is still under way
+    expect(fn).toHaveBeenCalledTimes(1);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(isStaleBuild()).toBe(true);
+    await vi.advanceTimersByTimeAsync(VISIBLE_CHECK_INTERVAL_MS * 3);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("a tab return during a request that is not due by its end is dropped (the minute's throttle)", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    const fn = vi.fn(async () => {
+      await held;
+      return answer({ status: "ok" }, { build: PAGE });
+    });
+    vi.stubGlobal("fetch", fn);
+    void checkBuildNow("visible");
+    await vi.advanceTimersByTimeAsync(10_000);
+    void checkBuildNow("visible");
+    release();
+    await vi.advanceTimersByTimeAsync(VISIBLE_CHECK_INTERVAL_MS * 2);
+    expect(fn).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -161,7 +208,7 @@ describe("asking /api/health: reconnects and development", () => {
   it("never asks in development (no build of its own to compare)", async () => {
     resetBuildWatchForTests(undefined);
     const fn = stubFetch(() => answer({ status: "ok" }, { build: OTHER }));
-    await checkBuildNow(0, { now: 1 });
+    await checkBuildNow("stream", 1);
     onStreamOpen();
     await Promise.resolve();
     expect(fn).not.toHaveBeenCalled();
