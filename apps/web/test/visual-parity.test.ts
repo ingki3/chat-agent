@@ -345,3 +345,132 @@ describe("review 4: exact tokens, the exact range limit, quotes while streaming,
     }
   });
 });
+
+/** The area an SVG path encloses (M, L, circular A, Z — what slices are made of), arcs sampled finely. */
+function pathArea(d: string): number {
+  let total = 0;
+  let pts: [number, number][] = [];
+  let cur: [number, number] = [0, 0];
+  const close = () => {
+    let a = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const [x0, y0] = pts[i]!;
+      const [x1, y1] = pts[(i + 1) % pts.length]!;
+      a += x0 * y1 - x1 * y0;
+    }
+    total += a / 2;
+    pts = [];
+  };
+  for (const m of d.matchAll(/([MLAZ])([^MLAZ]*)/g)) {
+    const n = (m[2] ?? "").trim().split(/[ ,]+/).filter(Boolean).map(Number);
+    if (m[1] === "M") {
+      if (pts.length) close();
+      cur = [n[0]!, n[1]!];
+      pts.push(cur);
+    } else if (m[1] === "L") {
+      cur = [n[0]!, n[1]!];
+      pts.push(cur);
+    } else if (m[1] === "A") {
+      const [r0, , , large, sweep, x, y] = n as [number, number, number, number, number, number, number];
+      const [x0, y0] = cur;
+      if (x0 === x && y0 === y) continue; // an arc that ends where it starts is not drawn (SVG)
+      const hx = (x0 - x) / 2;
+      const hy = (y0 - y) / 2;
+      let r = r0;
+      const lam = (hx * hx + hy * hy) / (r * r);
+      if (lam > 1) r *= Math.sqrt(lam);
+      const sign = large !== sweep ? 1 : -1;
+      const k = sign * Math.sqrt(Math.max(0, (r * r - hx * hx - hy * hy) / (hx * hx + hy * hy)));
+      const cxp = k * hy;
+      const cyp = -k * hx;
+      const ccx = cxp + (x0 + x) / 2;
+      const ccy = cyp + (y0 + y) / 2;
+      const t1 = Math.atan2((hy - cyp) / r, (hx - cxp) / r);
+      let dt = Math.atan2((-hy - cyp) / r, (-hx - cxp) / r) - t1;
+      if (sweep === 0 && dt > 0) dt -= 2 * Math.PI;
+      if (sweep === 1 && dt < 0) dt += 2 * Math.PI;
+      for (let i = 1; i <= 256; i++) {
+        const t = t1 + (dt * i) / 256;
+        pts.push([ccx + r * Math.cos(t), ccy + r * Math.sin(t)]);
+      }
+      cur = [x, y];
+    } else close();
+  }
+  if (pts.length) close();
+  return Math.abs(total);
+}
+
+/** #265 review 5차의 회귀 사례. */
+describe("review 5: near-full slices, edge labels, exact shares, list fences, unreadable tokens", () => {
+  const spec = (type: string, values: string, extra: object = {}) => {
+    const r = parseVisualBlock(
+      "chart",
+      `{"type":"${type}","labels":["A","B"],"series":[{"name":"S","values":[${values}]}]}`,
+    );
+    if (!r.ok) throw new Error(r.reason);
+    return { ...r.block.spec, ...extra } as InlineChart;
+  };
+  const slices = (c: InlineChart, width: number) =>
+    chartLayout(c, width).hits.map((h) => pathArea((h.area as { d: string }).d));
+
+  it("a dominant slice keeps its area — pie and donut, near-full and full", () => {
+    for (const type of ["pie", "donut"])
+      for (const width of [360, 640]) {
+        const whole = slices(spec(type, "1,1"), width).reduce((a, b) => a + b, 0);
+        expect(whole).toBeGreaterThan(1000);
+        for (const [values, share] of [
+          ["99,1", 0.99],
+          ["20000,1", 20000 / 20001],
+          ["1234567890,12345", 1234567890 / 1234580235],
+          ["5,0", 1],
+        ] as const) {
+          const area = slices(spec(type, values), width)[0]!;
+          expect(area / whole, `${type} ${values} ${width}`).toBeCloseTo(share, 1);
+        }
+      }
+  });
+
+  it("every drawn label is inside the drawing — a long negative first tick of a horizontal bar too", () => {
+    const l = chartLayout(spec("hbar", "-100000000,100000000", { unit: "천원" }), 360);
+    const a = l.axes[0]!;
+    expect(a.px[0]! - textWidth(a.labels[0]!, 11) / 2).toBeGreaterThanOrEqual(0);
+    for (const s of l.shapes)
+      if (s.k === "text") {
+        const w = textWidth(s.t, s.size);
+        const x0 = s.anchor === "start" ? s.x : s.anchor === "end" ? s.x - w : s.x - w / 2;
+        expect(x0, s.t).toBeGreaterThanOrEqual(0);
+        expect(x0 + w, s.t).toBeLessThanOrEqual(l.width);
+      }
+  });
+
+  it("the same share whatever the scale, rounded half up (18.75% → 18.8%)", () => {
+    const share = (v: string) => chartTable(spec("pie", v)).rows[0]![2];
+    expect(share("0.15,0.65")).toBe("18.8%");
+    expect(share("15,65")).toBe("18.8%");
+  });
+
+  it("a list item's fence ends when a new top-level quote begins; its own indentation keeps it open", () => {
+    const s = `- \`\`\`stats\n  ${STAT}\n`;
+    expect(app(`${s}> `, true)).toContain("닫히지 않았어요");
+    expect(app(`${s}> \`\`\``, true)).toContain("닫히지 않았어요");
+    expect(app(`${s}  `, true)).toContain('data-state="pending"');
+    expect(app(s, true)).toContain('data-state="pending"');
+  });
+
+  it("a nonzero token a double reads as 0 (or Infinity) is refused, on every side", () => {
+    for (const [token, reason] of [
+      ["1e-400", "값이 너무 작아요"],
+      ["1e400", "값이 너무 커요"],
+    ] as const) {
+      const json = `{"type":"bar","labels":["A","B"],"series":[{"name":"S","values":[${token},1]}]}`;
+      const r = parseVisualBlock("chart", json);
+      expect(r.ok ? "" : r.reason).toBe(
+        `값 ${token}: ${reason} (${reason.includes("작") ? "0이 아니면 절댓값 0.000000001 이상만 그려요" : "절댓값 1,000조 이하만 그려요"})`,
+      );
+      const doc = fence("chart", json);
+      expect(app(doc)).toContain("그리지 못했어요");
+      expect(markdownHtml(doc)).toContain("그리지 못했어요");
+      expect(uncitedUnits(doc)).toHaveLength(0);
+    }
+  });
+});

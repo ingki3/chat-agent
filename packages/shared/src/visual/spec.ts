@@ -261,10 +261,11 @@ const KIND: Record<string, string> = {
 };
 
 /**
- * The first number token of a JSON text (outside its strings) with more than 15 significant digits, as written — or
- * null. Significant: the digits without the sign, the exponent, leading zeros and trailing zeros of the fraction.
+ * Why a number token of a JSON text (outside its strings) cannot be drawn, as written — or null: more than 15
+ * significant digits (the digits without the sign, the exponent, leading zeros and trailing zeros of the fraction), or
+ * a magnitude a double turns into 0 or Infinity. JSON.parse would change such a number silently.
  */
-export function longNumber(json: string): string | null {
+export function numberTokenProblem(json: string): string | null {
   const token = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
   for (let i = 0; i < json.length;) {
     const ch = json[i]!;
@@ -284,7 +285,12 @@ export function longNumber(json: string): string | null {
       }
       const [, int = "", frac = ""] = /^-?(\d+)(?:\.(\d+))?/.exec(m[0])!;
       const digits = `${int}${frac.replace(/0+$/, "")}`.replace(/^0+/, "").replace(frac ? /$^/ : /0+$/, "");
-      if (digits.length > 15) return m[0];
+      if (digits.length > 15) return `값 ${m[0]}: 유효숫자가 너무 많아요 (15자리까지만 그려요)`;
+      // A token a double cannot hold at all (#265 review 5): `1e-400` would read as 0, `1e400` as Infinity.
+      const v = Number(m[0]);
+      if (!Number.isFinite(v)) return `값 ${m[0]}: 값이 너무 커요 (절댓값 1,000조 이하만 그려요)`;
+      if (v === 0 && digits.length > 0)
+        return `값 ${m[0]}: 값이 너무 작아요 (0이 아니면 절댓값 0.000000001 이상만 그려요)`;
       i += m[0].length;
       continue;
     }
@@ -453,8 +459,8 @@ export function parseVisualBlock(lang: VisualLang, raw: string): VisualParse {
   if (!source.trim()) return { ok: false, reason: "내용이 비어 있어요" };
   // Every number as written (before JSON.parse makes it a double): at most 15 significant digits, so the double is that
   // number exactly (#265 review 4: `12345678.123456781` and `…782` were the same double).
-  const long = longNumber(source);
-  if (long) return { ok: false, reason: `값 ${long}: 유효숫자가 너무 많아요 (15자리까지만 그려요)` };
+  const token = numberTokenProblem(source);
+  if (token) return { ok: false, reason: token };
   let data: unknown;
   try {
     data = JSON.parse(source);

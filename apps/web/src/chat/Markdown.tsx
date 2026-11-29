@@ -80,17 +80,25 @@ function hastText(node: HastNode | undefined): string {
 }
 
 /**
- * Whether what follows a code block while a reply streams leaves it open (#265 review 4): the rest of its own line
- * blank, then at most the line being written — empty or only container prefixes (`> `, indentation: the quote's next
- * line has begun). A complete blank line (any line break: LF, CRLF, CR) or other text has ended the quote around it.
+ * Whether a code block of a streaming reply is still open at the end of what has arrived (#265 reviews 4–5):
+ * `block` the markdown block, `[start, end)` the code node's span. After its end only the line being written may
+ * follow — the rest of its own last line blank, then (at most) the start of one more line that is still the fence's
+ * own container prefix (`> ` of the same quote, a list item's indentation) so far. A complete line after it (a blank
+ * one — any line break: LF, CRLF, CR — or other text), or a line that starts another container (a new top-level
+ * quote after a list item's fence), has ended it.
  */
-export function openEnd(rest: string): boolean {
-  const lines = rest.split(/\r\n|\r|\n/);
-  const prefixOnly = (l: string) => /^[ \t]*(?:>[ \t]?)*[ \t]*$/.test(l);
-  // The block may end at its last line break (the next line, `> `, already begun) or before it.
-  if (!prefixOnly(lines[0]!)) return false;
-  if (lines.length > 2) return false; // a whole line after the block's last: blank (the quote ended) or other text
-  return lines.length < 2 || prefixOnly(lines[1]!);
+export function openEnd(block: string, start: number, end: number): boolean {
+  const lineStart = Math.max(block.lastIndexOf("\n", start - 1), block.lastIndexOf("\r", start - 1)) + 1;
+  // What every line of the fence starts with: its opening line's prefix, list markers as indentation.
+  const prefix = block.slice(lineStart, start).replace(/[-*+]|\d{1,9}[.)]/g, (m) => " ".repeat(m.length));
+  let parts = block.slice(end).split(/\r\n|\r|\n/);
+  if (!(end > 0 && /[\r\n]/.test(block[end - 1]!))) {
+    if (/\S/.test(parts[0]!)) return false; // the rest of the block's own last line
+    parts = parts.slice(1);
+  }
+  if (parts.length > 1) return false; // a whole line after the block
+  const line = parts[0] ?? "";
+  return prefix.startsWith(line) || (line.startsWith(prefix) && !/\S/.test(line.slice(prefix.length)));
 }
 
 function CodeBlock({
@@ -127,7 +135,12 @@ function CodeBlock({
         // Live only while nothing after it has ended it (#265 review): after the block's end only whitespace and no
         // blank line — a single line break inside a quote may still be followed by its next `> ` line; a blank line or
         // any other text after it means the quote (and the fence in it) is over.
-        live={visual.live && at?.end.offset !== undefined && openEnd(block.slice(at.end.offset))}
+        live={
+          visual.live &&
+          at?.start.offset !== undefined &&
+          at.end.offset !== undefined &&
+          openEnd(block, at.start.offset, at.end.offset)
+        }
         code={children}
         mark={mark}
       />

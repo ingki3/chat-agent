@@ -12,7 +12,7 @@ import {
   wrapText,
   type Ticks,
 } from "./format.js";
-import { exactSum } from "./decimal.js";
+import { exactSum, toUnits } from "./decimal.js";
 import { DIAGRAM_FONT } from "./palette.js";
 import {
   CHART_TYPE_NAME,
@@ -405,12 +405,14 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     }
   });
   categoryLabels(labels, band).forEach((l, i) => {
+    // Never past the drawing's edges (a label wider than its band is centred on it).
+    const room = 2 * Math.min(cx(i) - 2, width - cx(i) - 2);
     if (l.show)
       shapes.push({
         k: "text",
         x: n1(cx(i)),
         y: n1(plotBottom + 16),
-        t: l.text,
+        t: fitText(l.text, TICK, room),
         size: TICK,
         fill: "muted",
         anchor: "middle",
@@ -614,6 +616,9 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   // A negative bar's value label goes left of its end: room for it before the category labels (#265 review).
   const lo0 = Math.min(...vs);
   const roomLeft = ends && lo0 < 0 ? (Math.max(...vs, 0) - Math.min(lo0, 0)) * 0.15 : 0;
+  // The plot starts after the category labels — and far enough in for half the first tick label (#265 review 5: a
+  // long negative first tick lost its sign at the drawing's edge).
+  const leftOf = (labels: readonly string[]) => Math.max(PAD + labelW, textWidth(labels[0]!, TICK) / 2 + 2);
   const {
     t: t0,
     labels: tl0,
@@ -622,9 +627,9 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
     (count) => niceTicks(lo0 - roomLeft, Math.max(...vs), count, true),
     tickCount(width - labelW, 90),
     spec.unit,
-    (labels) => width - PAD - Math.max(endW, textWidth(labels.at(-1)!, TICK) / 2) - (PAD + labelW),
+    (labels) => width - PAD - Math.max(endW, textWidth(labels.at(-1)!, TICK) / 2) - leftOf(labels),
   );
-  const plotL = PAD + labelW;
+  const plotL = leftOf(tl0);
   const plotR = width - PAD - Math.max(endW, textWidth(tl0.at(-1)!, TICK) / 2);
   const plotW = Math.max(40, plotR - plotL);
   const cap = axisCaption(spec.yLabel ?? spec.xLabel, spec.unit);
@@ -892,28 +897,49 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
 }
 
 /** `42.1%` of a share. */
-export const percent = (v: number, total: number) =>
-  `${(Math.round((v / total) * 1000) / 10).toLocaleString("ko-KR")}%`;
+/**
+ * A share to 0.1%, computed in exact decimal units and rounded half up (#265 review 5: `[0.15, 0.65]` and `[15, 65]`
+ * are both 18.8%). `total` is the exact sum (`exactSum`).
+ */
+export function percent(v: number, total: bigint): string {
+  if (total <= 0n) return "0%";
+  const tenths = (toUnits(v) * 2000n + total) / (2n * total);
+  const t = tenths.toString();
+  const whole = t.length > 1 ? t.slice(0, -1) : "0";
+  const frac = t.slice(-1);
+  return `${whole}${frac === "0" ? "" : `.${frac}`}%`;
+}
 
 function arc(cx: number, cy: number, r: number, a: number): [number, number] {
   return [n1(cx + r * Math.cos(a)), n1(cy + r * Math.sin(a))];
 }
 
-/** One slice from angle `a0` to `a1` (clockwise from the top), a ring when `inner` > 0. A whole circle is two halves. */
+/**
+ * One slice from angle `a0` to `a1` (clockwise from the top), a ring when `inner` > 0. A slice the rounding of its
+ * end points would close up (all but a sliver of the circle — #265 review 5: `[20000, 1]` drew nothing) is drawn as the
+ * whole circle; any other slice over a half turn goes through its middle, so no arc ever ends where it started.
+ */
 function slice(cx: number, cy: number, r: number, inner: number, a0: number, a1: number): string {
-  if (a1 - a0 >= Math.PI * 2 - 1e-6) {
+  const [x0, y0] = arc(cx, cy, r, a0);
+  const [x1, y1] = arc(cx, cy, r, a1);
+  const closes = x0 === x1 && y0 === y1;
+  if (a1 - a0 >= Math.PI * 2 - 1e-6 || (closes && a1 - a0 > Math.PI)) {
     const outer = `M${n1(cx)} ${n1(cy - r)}A${n1(r)} ${n1(r)} 0 1 1 ${n1(cx)} ${n1(cy + r)}A${n1(r)} ${n1(r)} 0 1 1 ${n1(cx)} ${n1(cy - r)}Z`;
     return inner > 0
       ? `${outer}M${n1(cx)} ${n1(cy - inner)}A${n1(inner)} ${n1(inner)} 0 1 0 ${n1(cx)} ${n1(cy + inner)}A${n1(inner)} ${n1(inner)} 0 1 0 ${n1(cx)} ${n1(cy - inner)}Z`
       : outer;
   }
-  const large = a1 - a0 > Math.PI ? 1 : 0;
-  const [x0, y0] = arc(cx, cy, r, a0);
-  const [x1, y1] = arc(cx, cy, r, a1);
-  if (inner <= 0) return `M${n1(cx)} ${n1(cy)}L${x0} ${y0}A${n1(r)} ${n1(r)} 0 ${large} 1 ${x1} ${y1}Z`;
+  // Two arcs, each at most a half turn: through the middle of the slice.
+  const mid = (a0 + a1) / 2;
+  const [xm, ym] = arc(cx, cy, r, mid);
+  const R = n1(r);
+  const outerArcs = `A${R} ${R} 0 0 1 ${xm} ${ym}A${R} ${R} 0 0 1 ${x1} ${y1}`;
+  if (inner <= 0) return `M${n1(cx)} ${n1(cy)}L${x0} ${y0}${outerArcs}Z`;
+  const I = n1(inner);
   const [i1, j1] = arc(cx, cy, inner, a1);
+  const [im, jm] = arc(cx, cy, inner, mid);
   const [i0, j0] = arc(cx, cy, inner, a0);
-  return `M${x0} ${y0}A${n1(r)} ${n1(r)} 0 ${large} 1 ${x1} ${y1}L${i1} ${j1}A${n1(inner)} ${n1(inner)} 0 ${large} 0 ${i0} ${j0}Z`;
+  return `M${x0} ${y0}${outerArcs}L${i1} ${j1}A${I} ${I} 0 0 0 ${im} ${jm}A${I} ${I} 0 0 0 ${i0} ${j0}Z`;
 }
 
 function pie(spec: PieChart, width: number): ChartLayout {
@@ -937,7 +963,7 @@ function pie(spec: PieChart, width: number): ChartLayout {
     const d = slice(cx, cy, R, inner, a, a1);
     shapes.push({ k: "path", d, fill: `s${i}`, stroke: "panel", sw: 2 });
     const mid = (a + a1) / 2;
-    const pct = percent(v, total);
+    const pct = percent(v, exactTotal);
     const rl = inner ? (R + inner) / 2 : R * 0.64;
     if (a1 - a >= 0.42 && textWidth(pct, TICK) < (inner ? R - inner : R * 0.7) + 8) {
       const [lx, ly] = arc(cx, cy, rl, mid);
@@ -995,7 +1021,7 @@ function pie(spec: PieChart, width: number): ChartLayout {
   const rowH = 20;
   let ly = wide ? Math.max(top, cy - (items.length * rowH) / 2) : cy + R + 18;
   for (const it of items) {
-    const pct = it.v === null ? "값 없음" : percent(it.v, total);
+    const pct = it.v === null ? "값 없음" : percent(it.v, exactTotal);
     shapes.push({ k: "path", d: `M${n1(lx)} ${n1(ly + 4)}h10v10h-10Z`, fill: `s${it.i}` });
     const t = fitText(it.l, LEGEND, maxW - textWidth(pct, LEGEND) - 12);
     shapes.push({ k: "text", x: n1(lx + 16), y: n1(ly + 13), t, size: LEGEND, fill: "fg", anchor: "start" });

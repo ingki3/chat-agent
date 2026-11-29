@@ -134,7 +134,7 @@ export function chartTable(spec: InlineChart): ChartTable {
   }
   if (spec.type === "pie" || spec.type === "donut") {
     const s = spec.series[0]!;
-    const total = s.values.reduce<number>((a, v) => a + (v ?? 0), 0);
+    const total = exactSum(s.values) ?? 0n;
     return {
       columns: ["항목", head(s.name, spec.unit), "비율"],
       rows: [
@@ -144,7 +144,7 @@ export function chartTable(spec: InlineChart): ChartTable {
           return [l, v, v === null ? null : percent(v, total)];
         }),
         // The total, computed exactly (a number while a double holds it exactly, else its exact decimal text).
-        ["합계", exactCell(exactSum(s.values) ?? 0n), "100%"],
+        ["합계", exactCell(total), "100%"],
       ],
       numeric: [false, true, true],
     };

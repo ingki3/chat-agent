@@ -172,9 +172,9 @@ describe("visual blocks: schemas and limits (#265, R9)", () => {
     expect(reason("chart", { ...BAR, series: [{ name: "a", values: [1, 2, 1e16] }] })).toMatch(
       /^series\[0\]\.values\[2\]: 값이 너무 커요/,
     );
-    // JSON's 1e400 is Infinity: refused like any number out of range.
-    expect(reason("chart", '{"type":"bar","labels":["a"],"series":[{"name":"a","values":[1e400]}]}')).toMatch(
-      /^series\[0\]\.values\[0\]: /,
+    // JSON's 1e400 is Infinity: refused by its token, before JSON.parse turns it into one.
+    expect(reason("chart", '{"type":"bar","labels":["a"],"series":[{"name":"a","values":[1e400]}]}')).toBe(
+      "값 1e400: 값이 너무 커요 (절댓값 1,000조 이하만 그려요)",
     );
     expect(reason("chart", "x".repeat(VISUAL_LIMITS.source + 1))).toBe(
       "너무 길어요 (원본 20,001자, 최대 20,000자)",
@@ -816,6 +816,13 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
                 bad.push(`${where}: x label ${axis.labels[i]} cut`);
             }
         }
+        // Every text inside the drawing (estimated widths).
+        for (const sh of l.shapes)
+          if (sh.k === "text") {
+            const w = textWidth(sh.t, sh.size);
+            const x0 = sh.anchor === "start" ? sh.x : sh.anchor === "end" ? sh.x - w : sh.x - w / 2;
+            if (x0 < -0.5 || x0 + w > width + 0.5) bad.push(`${where}: text ${sh.t} outside`);
+          }
         // A combo's two axes: one pixel grid.
         if (c.type === "combo") {
           const [left, right] = [
