@@ -90,8 +90,8 @@ export function CitationMarker({ view }: { view: CitationView }) {
 const PREVIEW_GAP = 8;
 
 /**
- * What can be seen of the area `el` is shown in: its nearest scroll container (the conversation `.thread`, the
- * family share `.page`, a table's wrapper), as far as it is within the window.
+ * What can be seen of the area `el` is shown in: every scroll container around it (a table's wrapper, the
+ * conversation `.thread`, the family share `.page`) cut to what each shows, and to the window.
  */
 function visibleArea(el: HTMLElement): { left: number; right: number } {
   let left = 0;
@@ -101,16 +101,17 @@ function visibleArea(el: HTMLElement): { left: number; right: number } {
     const r = p.getBoundingClientRect();
     left = Math.max(left, r.left + p.clientLeft);
     right = Math.min(right, r.left + p.clientLeft + p.clientWidth);
-    break;
   }
   return { left, right };
 }
 
 /**
- * Keeps an open preview inside its area (#261 3차 재계획): it opens at its marker, as always; where its right edge
- * would pass the area's (a marker near the end of a line on a phone, a list indented for four-digit numbers), it
- * moves left by that much, never past the area's left edge, and is narrowed to the area when wider. Again when the
- * window is resized. Nothing moves when it fits (the desktop's placement is unchanged).
+ * Keeps an open preview inside what can be seen (#261 3차 재계획): it opens at its marker, as always; where its right
+ * edge would pass the visible area's (a marker near the end of a line on a phone, a list indented for four-digit
+ * numbers), it moves left by that much, never past the area's left edge, and is narrowed to the area when wider.
+ * Placed again when the window is resized and when anything around it scrolls (a wide table scrolled sideways under
+ * an open preview — 4차 리뷰), so both of its edges, and its "원문 열기", stay in view. Nothing moves when it fits
+ * (the desktop's placement is unchanged).
  */
 function useKeptInside(ref: { current: HTMLElement | null }) {
   useLayoutEffect(() => {
@@ -128,9 +129,23 @@ function useKeptInside(ref: { current: HTMLElement | null }) {
       if (r.left + shift < area.left + PREVIEW_GAP) shift = area.left + PREVIEW_GAP - r.left;
       if (shift) el.style.left = `${parseFloat(getComputedStyle(el).left) + shift}px`;
     };
+    let frame = 0;
+    const later = () => {
+      if (!frame)
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          place();
+        });
+    };
     place();
-    window.addEventListener("resize", place);
-    return () => window.removeEventListener("resize", place);
+    window.addEventListener("resize", later);
+    // Scroll events do not bubble: caught on the way down, from whichever container scrolls.
+    document.addEventListener("scroll", later, { capture: true, passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", later);
+      document.removeEventListener("scroll", later, { capture: true });
+    };
   }, [ref]);
 }
 

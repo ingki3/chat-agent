@@ -254,6 +254,8 @@ test("#261: on a phone, a flagged item's bar stays outside its marker — 100., 
       page.locator(".thread"),
       isMobile,
     );
+  // Opened in a wide table, it stays in view while the table scrolls sideways under it.
+  await previewFollowsTableScroll(page, md, page.locator(".thread"));
   // On the desktop a preview that fits opens where it always did: at its marker.
   if (!isMobile) {
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -293,6 +295,64 @@ async function previewStaysInside(page: Page, chip: Locator, area: Locator, isMo
   await page.keyboard.press("Escape");
   if (!isMobile) await page.mouse.move(0, 0);
   await expect(preview).toHaveCount(0);
+}
+
+/**
+ * A citation in the wide table, opened by keyboard (focus, Enter); the table then scrolled sideways under it — as
+ * the arrow keys do, by a set distance (their smooth scroll ends where it likes) — while its marker stays in view
+ * (4차 리뷰): the preview's edges stay inside what can be seen (the table's wrapper within `area`) and its "원문
+ * 열기" is what a tap at its centre reaches.
+ */
+async function previewFollowsTableScroll(page: Page, md: Locator, area: Locator) {
+  const wrap = md.locator(".tablewrap").filter({ hasText: "가격 회복" });
+  const chip = wrap.getByTestId("citation-marker").first();
+  await chip.focus();
+  await page.keyboard.press("Enter");
+  const preview = page.getByTestId("citation-preview");
+  await expect(preview).toBeVisible();
+  // Scrolled sideways as far as keeps the marker in view (30px in): a real distance, measured.
+  await wrap.evaluate(
+    (w, c) => {
+      const at = (c as Element).getBoundingClientRect().left - w.getBoundingClientRect().left;
+      w.scrollLeft += at - 30;
+    },
+    await chip.elementHandle(),
+  );
+  expect(await wrap.evaluate((w) => w.scrollLeft)).toBeGreaterThanOrEqual(120);
+  // The page brought to the preview's link (as a person scrolls down to it).
+  await preview
+    .getByRole("link", { name: /원문 열기/ })
+    .evaluate((a) => a.scrollIntoView({ block: "center", inline: "nearest" }));
+  const state = async () =>
+    area.evaluate(
+      (a, [w, c, p]) => {
+        const seen = (el: Element) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left + el.clientLeft, right: r.left + el.clientLeft + el.clientWidth };
+        };
+        const wa = seen(w as Element);
+        const aa = seen(a);
+        const left = Math.max(wa.left, aa.left, 0);
+        const right = Math.min(wa.right, aa.right, document.documentElement.clientWidth);
+        const chipBox = (c as Element).getBoundingClientRect();
+        const box = (p as Element).getBoundingClientRect();
+        const link = [...(p as Element).querySelectorAll("a")].find((x) =>
+          /원문 열기/.test(x.textContent ?? ""),
+        );
+        const lr = link?.getBoundingClientRect();
+        const hit = lr && document.elementFromPoint((lr.left + lr.right) / 2, (lr.top + lr.bottom) / 2);
+        return {
+          chipVisible: chipBox.left >= left && chipBox.right <= right,
+          inside: box.left >= left - 0.5 && box.right <= right + 0.5,
+          linkClickable: !!link && hit?.closest("a") === link,
+        };
+      },
+      [await wrap.elementHandle(), await chip.elementHandle(), await preview.elementHandle()] as const,
+    );
+  await expect.poll(state).toEqual({ chipVisible: true, inside: true, linkClickable: true });
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
+  await wrap.evaluate((w) => (w.scrollLeft = 0));
 }
 
 test("#261: on a phone, the family share view keeps every citation preview inside its page", async ({
@@ -344,6 +404,7 @@ test("#261: on a phone, the family share view keeps every citation preview insid
     md.locator("li", { hasText: "메모리 가격 회복이" }),
   ])
     await previewStaysInside(vpage, item.getByTestId("citation-marker"), view, isMobile);
+  await previewFollowsTableScroll(vpage, md, view);
   await ctx.close();
 });
 

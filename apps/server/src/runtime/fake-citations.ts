@@ -216,7 +216,8 @@ export const CITATION_SCENARIOS = {
   /**
    * Lists whose items are flagged (#261): a numbered list continuing at 100 (three-digit markers), a nested item,
    * years as numbers (four digits) and a list resumed at 3 (one digit, its indent as any short list's) — the bar
-   * must stay outside each item's marker.
+   * must stay outside each item's marker; then a wide table with a citation in every row (a preview opened in it
+   * stays in view while the table scrolls sideways).
    */
   lists: {
     calls: [
@@ -240,6 +241,13 @@ export const CITATION_SCENARIOS = {
       "이어서 정리하면:",
       "",
       "3. 생산량[1]",
+      "",
+      "| 품목 | 1월 | 2월 | 근거 | 4월 | 5월 | 6월 | 7월 | 8월 | 9월 | 10월 |",
+      "|---|---|---|---|---|---|---|---|---|---|---|",
+      ...["메모리", "시스템", "파운드리", "패키징", "장비", "소재"].map(
+        (k, i) =>
+          `| ${k} | ${100 + i}억 | ${102 + i}억 | 가격 회복[1] | 106억 | 108억 | 110억 | 112억 | 114억 | 116억 | 118억 |`,
+      ),
       "",
       "※ 이 답변은 공개 보도를 바탕으로 했어요.",
     ].join("\n"),
