@@ -43,6 +43,17 @@ test('"AAPL, 005930 6개월 비교 차트": table part, table and chart artifact
   await expect(table.getByRole("columnheader", { name: "출처", exact: true })).toBeVisible();
   await expect(table.getByRole("columnheader", { name: "기준 시각", exact: true })).toBeVisible();
   await expect(table.locator("tbody tr").first()).toContainText(/(Yahoo Finance|네이버 증권)/);
+  // Its numbers never fold (#261), each on one line even on a phone (the table scrolls instead).
+  const nums = await table.locator("td.num").evaluateAll((cells) =>
+    cells.map((c) => {
+      const r = document.createRange();
+      r.selectNodeContents(c);
+      const tops = new Set([...r.getClientRects()].filter((x) => x.width > 0).map((x) => Math.round(x.top)));
+      return `${getComputedStyle(c).whiteSpace}:${tops.size}`;
+    }),
+  );
+  expect(nums.length).toBeGreaterThan(0);
+  expect(new Set(nums)).toEqual(new Set(["nowrap:1"]));
   const ret = table.getByRole("columnheader", { name: /^수익률 원화 기준/ });
   await expect(ret).toHaveAttribute("aria-sort", "none");
   await ret.getByRole("button").click();

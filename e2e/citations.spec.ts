@@ -135,6 +135,290 @@ test("paragraphs without a citation are marked in the answer, counted in one lin
     "미국 수출 비중이 가장 컸어요⚠️",
   ]);
   await expect(reply.getByTestId("source-note")).not.toContainText("두 자릿수");
+  // Its text starts where its neighbours' does (#261: the bar is in the gutter, not between marker and text).
+  const md = reply.locator(".md");
+  const x = (sel: string, text: string) => md.locator(sel, { hasText: text }).first().evaluate(firstGlyphX);
+  expect(await x("p", "업계는 내년에도")).toBeCloseTo(await x("p", "10월 반도체 수출은"), 1);
+  expect(await x("li", "미국 수출 비중이")).toBeCloseTo(await x("li", "증가의 배경은"), 1);
+  for (const m of await reply.getByTestId("citation-missing").all())
+    await expect(gutterBars(m)).resolves.toEqual({ beforeText: true, outsideMarker: true, visible: true });
+});
+
+/** In the page: where the first letter of `el`'s text starts on screen (its Range rect). Self-contained. */
+function firstGlyphX(el: Element): number {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const t = n as Text;
+    const i = t.data.search(/\S/);
+    if (i < 0) continue;
+    const r = document.createRange();
+    r.setStart(t, i);
+    r.setEnd(t, i + 1);
+    return r.getBoundingClientRect().left;
+  }
+  return NaN;
+}
+
+/**
+ * A marked element's bar (#261): left of its text, left of a list item's marker glyph (the marker's width measured
+ * by drawing it inside for a moment: the text moves right by exactly that much), and within the conversation's
+ * scroller (never cut off).
+ */
+const gutterBars = (mark: Locator) =>
+  mark.evaluate((e) => {
+    const box = e.getBoundingClientRect();
+    const left = box.left + parseFloat(getComputedStyle(e, "::before").left);
+    const right = left + parseFloat(getComputedStyle(e, "::before").width);
+    const textX = () => {
+      const walker = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const t = n as Text;
+        const i = t.data.search(/\S/);
+        if (i < 0) continue;
+        const r = document.createRange();
+        r.setStart(t, i);
+        r.setEnd(t, i + 1);
+        return r.getBoundingClientRect().left;
+      }
+      return NaN;
+    };
+    let markerLeft = Infinity;
+    if (e.tagName === "LI") {
+      const outside = textX();
+      (e as HTMLElement).style.listStylePosition = "inside";
+      const inside = textX();
+      (e as HTMLElement).style.listStylePosition = "";
+      markerLeft = outside - (inside - outside);
+    }
+    const scroller = e.closest(".thread, .page") ?? document.documentElement;
+    return {
+      beforeText: right <= box.left - 4,
+      outsideMarker: right <= markerLeft - 1,
+      visible: left >= scroller.getBoundingClientRect().left,
+    };
+  });
+
+test("#261: on a phone, a flagged item's bar stays outside its marker — 100., a nested item, years; a resumed 3. keeps its place", async ({
+  page,
+  isMobile,
+}) => {
+  await useAccount(page, MOM);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { reply } = await newChat(page, "/cite lists");
+  const marks = reply.getByTestId("citation-missing");
+  await expect(marks).toHaveText([
+    "업계는 내년에도 두 자릿수 증가를 예상해요⚠️",
+    "미국 수출 비중이 가장 컸어요⚠️",
+    "올해도 증가가 이어질 것으로 예상돼요⚠️",
+  ]);
+  await expect(reply.locator('.md ol[start="100"] > li')).toHaveCount(2);
+  await expect(reply.locator('.md ol[start="2025"] > li')).toHaveCount(2);
+  for (const m of await marks.all()) {
+    await expect(m).toHaveJSProperty("tagName", "LI");
+    await expect(gutterBars(m)).resolves.toEqual({ beforeText: true, outsideMarker: true, visible: true });
+  }
+  const md = reply.locator(".md");
+  const li = (text: string) =>
+    text === "2025"
+      ? md.locator('ol[start="2025"] > li').first()
+      : md.locator("li", { hasText: text }).first();
+  const x = (text: string) => li(text).evaluate(firstGlyphX);
+  // A flagged item's text starts where its neighbour's does; the widest markers ("100.", "2025.") are not cut off.
+  expect(await x("업계는 내년에도")).toBeCloseTo(await x("메모리 가격 회복이"), 1);
+  expect(await x("올해도 증가가")).toBeCloseTo(await x("2025"), 1);
+  for (const text of ["메모리 가격 회복이", "2025"])
+    expect(
+      await li(text).evaluate((li) => {
+        const start = () => {
+          const r = document.createRange();
+          r.selectNodeContents(li);
+          return r.getClientRects()[0]!.left;
+        };
+        const outside = start();
+        (li as HTMLElement).style.listStylePosition = "inside";
+        const width = start() - outside;
+        (li as HTMLElement).style.listStylePosition = "";
+        return outside - width >= li.closest(".thread")!.getBoundingClientRect().left;
+      }),
+      text,
+    ).toBe(true);
+  // A list resumed at "3." (one digit) keeps a short list's indent, as before #261 (22px)…
+  const mdLeft = await md.evaluate((e) => e.getBoundingClientRect().left);
+  expect((await x("생산량")) - mdLeft).toBeCloseTo(22, 0);
+  // Each citation preview, opened, stays inside the conversation (#261 3차 재계획): a short item indented for
+  // four-digit years, the resumed "3.", a marker at the end of a long line — no sideways scroll.
+  for (const text of ["2025", "생산량", "메모리 가격 회복이"])
+    await previewStaysInside(
+      page,
+      li(text).getByTestId("citation-marker"),
+      page.locator(".thread"),
+      isMobile,
+    );
+  // Opened in a wide table, it stays in view while the table scrolls sideways under it.
+  await previewFollowsTableScroll(page, md, page.locator(".thread"));
+  // On the desktop a preview that fits opens where it always did: at its marker.
+  if (!isMobile) {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const chip = li("메모리 가격 회복이").getByTestId("citation-marker");
+    await chip.click();
+    const at = await page.getByTestId("citation-preview").evaluate((p) => ({
+      fromAnchor: Math.round(p.getBoundingClientRect().left - p.parentElement!.getBoundingClientRect().left),
+      moved: p.style.left,
+    }));
+    expect(at).toEqual({ fromAnchor: 0, moved: "" });
+    await page.keyboard.press("Escape");
+  }
+});
+
+/**
+ * Opens a marker's preview (tap on mobile, click on desktop) and checks it lies inside `area` — the conversation
+ * or the share page — which does not scroll sideways; closes it again with Esc.
+ */
+async function previewStaysInside(page: Page, chip: Locator, area: Locator, isMobile: boolean) {
+  if (isMobile) await chip.tap();
+  else await chip.click();
+  const preview = page.getByTestId("citation-preview");
+  await expect(preview).toBeVisible();
+  const fit = await area.evaluate(
+    (a, p) => {
+      const box = a.getBoundingClientRect();
+      const left = box.left + a.clientLeft;
+      const r = (p as Element).getBoundingClientRect();
+      return {
+        inside: r.left >= left - 0.5 && r.right <= left + a.clientWidth + 0.5,
+        sideways: a.scrollWidth - a.clientWidth,
+      };
+    },
+    await preview.elementHandle(),
+  );
+  expect(fit).toEqual({ inside: true, sideways: 0 });
+  await page.keyboard.press("Escape");
+  if (!isMobile) await page.mouse.move(0, 0);
+  await expect(preview).toHaveCount(0);
+}
+
+/**
+ * A citation in the wide table, opened by keyboard (focus, Enter); the table then scrolled sideways under it — as
+ * the arrow keys do, by a set distance (their smooth scroll ends where it likes) — while its marker stays in view
+ * (4차 리뷰): the preview's edges stay inside what can be seen (the table's wrapper within `area`) and its "원문
+ * 열기" is what a tap at its centre reaches.
+ */
+async function previewFollowsTableScroll(page: Page, md: Locator, area: Locator) {
+  const wrap = md.locator(".tablewrap").filter({ hasText: "가격 회복" });
+  const chip = wrap.getByTestId("citation-marker").first();
+  await chip.focus();
+  await page.keyboard.press("Enter");
+  const preview = page.getByTestId("citation-preview");
+  await expect(preview).toBeVisible();
+  // Scrolled sideways as far as keeps the marker in view (30px in): a real distance, measured.
+  await wrap.evaluate(
+    (w, c) => {
+      const at = (c as Element).getBoundingClientRect().left - w.getBoundingClientRect().left;
+      w.scrollLeft += at - 30;
+    },
+    await chip.elementHandle(),
+  );
+  expect(await wrap.evaluate((w) => w.scrollLeft)).toBeGreaterThanOrEqual(120);
+  // The conversation (or share page) scrolled down to the preview's link, as a person does — vertically only, so
+  // the table keeps its sideways scroll (the window too, where the page itself scrolls).
+  await area.evaluate(
+    (a, l) => {
+      const mid = () => {
+        const r = (l as Element).getBoundingClientRect();
+        return (r.top + r.bottom) / 2;
+      };
+      const box = a.getBoundingClientRect();
+      a.scrollTop += mid() - (box.top + box.bottom) / 2;
+      window.scrollBy(0, mid() - window.innerHeight / 2);
+    },
+    await preview.getByRole("link", { name: /원문 열기/ }).elementHandle(),
+  );
+  const state = async () =>
+    area.evaluate(
+      (a, [w, c, p]) => {
+        const seen = (el: Element) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left + el.clientLeft, right: r.left + el.clientLeft + el.clientWidth };
+        };
+        const wa = seen(w as Element);
+        const aa = seen(a);
+        const left = Math.max(wa.left, aa.left, 0);
+        const right = Math.min(wa.right, aa.right, document.documentElement.clientWidth);
+        const chipBox = (c as Element).getBoundingClientRect();
+        const box = (p as Element).getBoundingClientRect();
+        const link = [...(p as Element).querySelectorAll("a")].find((x) =>
+          /원문 열기/.test(x.textContent ?? ""),
+        );
+        const lr = link?.getBoundingClientRect();
+        const hit = lr && document.elementFromPoint((lr.left + lr.right) / 2, (lr.top + lr.bottom) / 2);
+        return {
+          tableScrolled: (w as Element).scrollLeft >= 120,
+          chipVisible: chipBox.left >= left && chipBox.right <= right,
+          inside: box.left >= left - 0.5 && box.right <= right + 0.5,
+          linkClickable: !!link && hit?.closest("a") === link,
+        };
+      },
+      [await wrap.elementHandle(), await chip.elementHandle(), await preview.elementHandle()] as const,
+    );
+  await expect
+    .poll(state)
+    .toEqual({ tableScrolled: true, chipVisible: true, inside: true, linkClickable: true });
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
+  await wrap.evaluate((w) => (w.scrollLeft = 0));
+}
+
+test("#261: on a phone, the family share view keeps every citation preview inside its page", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const owner = await newMember(browser, baseURL!, "cite261-owner");
+  const viewer = await newMember(browser, baseURL!, "cite261-viewer");
+  await signIn(page, baseURL!, owner);
+  const conv = await newConversation(page.request, baseURL!, `출처 미리보기 공유 ${Date.now()}`);
+  const sent = await page.request.post(`/api/conversations/${conv.id}/messages`, {
+    data: { text: "/cite lists" },
+    headers: csrf(baseURL!),
+  });
+  expect(sent.status()).toBe(201);
+  const { run } = (await sent.json()) as { run: { id: string } };
+  await expect
+    .poll(
+      async () =>
+        ((await (await page.request.get(`/api/runs/${run.id}`)).json()) as { endedAt: unknown }).endedAt,
+      { timeout: 15_000 },
+    )
+    .not.toBeNull();
+  const share = await page.request.post(`/api/conversations/${conv.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(share.status()).toBe(201);
+  const { id } = (await share.json()) as { id: string };
+  const use = test.info().project.use;
+  const ctx = await browser.newContext({
+    baseURL: baseURL!,
+    viewport: { width: 390, height: 844 },
+    ...(use.userAgent ? { userAgent: use.userAgent } : {}),
+    isMobile: use.isMobile ?? false,
+    hasTouch: use.hasTouch ?? false,
+  });
+  const vpage = await ctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  await vpage.goto(`/shared/${id}`);
+  const view = vpage.getByTestId("shared-view");
+  const md = view.locator(".md").filter({ hasText: "이어지는 목록" });
+  await expect(md.getByTestId("citation-missing")).toHaveCount(3);
+  for (const item of [
+    md.locator('ol[start="2025"] > li').first(),
+    md.locator("li", { hasText: "생산량" }),
+    md.locator("li", { hasText: "메모리 가격 회복이" }),
+  ])
+    await previewStaysInside(vpage, item.getByTestId("citation-marker"), view, isMobile);
+  await previewFollowsTableScroll(vpage, md, view);
+  await ctx.close();
 });
 
 /** The marked paragraphs of a reply and the summary line that moves to them (#202). */
@@ -182,14 +466,45 @@ test("#202 production shape: progress notes, a cited table, an opinion said so a
   ])
     await expect(reply.locator('[data-testid="citation-missing"]', { hasText: t })).toHaveCount(0);
   await expect(reply.getByText("원하시면 품목별로 더 자세히 정리해 드릴게요.")).toBeVisible();
-  // The bar is the theme's warning colour, light and dark.
-  const bar = () => marks.nth(1).evaluate((el) => getComputedStyle(el).boxShadow);
+  // The bar (#261: drawn in the gutter, `::before`) is 3px of the theme's warning colour, light and dark; the
+  // paragraph itself has no inset shadow or extra padding any more.
+  for (const el of [marks.nth(0), marks.nth(1)]) {
+    const bar = await el.evaluate((e) => {
+      const b = getComputedStyle(e, "::before");
+      const own = getComputedStyle(e);
+      return { content: b.content, width: b.width, position: b.position, shadow: own.boxShadow };
+    });
+    expect(bar).toEqual({ content: '""', width: "3px", position: "absolute", shadow: "none" });
+  }
+  // Its colour is the theme's `--warn` itself (as RGB), light and dark.
+  const colours = () =>
+    marks.nth(1).evaluate((el) => {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--warn)";
+      el.append(probe);
+      const warn = getComputedStyle(probe).color;
+      probe.remove();
+      return { bar: getComputedStyle(el, "::before").backgroundColor, warn };
+    });
   await page.emulateMedia({ colorScheme: "light" });
-  const light = await bar();
+  const light = await colours();
+  expect(light.bar).toBe(light.warn);
   await page.emulateMedia({ colorScheme: "dark" });
-  await expect.poll(bar).not.toBe(light);
-  expect(light).toMatch(/inset/);
+  await expect.poll(async () => (await colours()).warn).not.toBe(light.warn);
+  const dark = await colours();
+  expect(dark.bar).toBe(dark.warn);
   await page.emulateMedia({ colorScheme: "light" });
+  // Not over the list's marker: the item's bar is left of its marker glyph.
+  await expect(gutterBars(marks.nth(0))).resolves.toEqual({
+    beforeText: true,
+    outsideMarker: true,
+    visible: true,
+  });
+  await expect(gutterBars(marks.nth(1))).resolves.toEqual({
+    beforeText: true,
+    outsideMarker: true,
+    visible: true,
+  });
   await jumpThrough(reply, isMobile);
 });
 

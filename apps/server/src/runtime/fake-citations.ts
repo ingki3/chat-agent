@@ -214,6 +214,45 @@ export const CITATION_SCENARIOS = {
     ].join("\n"),
   },
   /**
+   * Lists whose items are flagged (#261): a numbered list continuing at 100 (three-digit markers), a nested item,
+   * years as numbers (four digits) and a list resumed at 3 (one digit, its indent as any short list's) — the bar
+   * must stay outside each item's marker; then a wide table with a citation in every row (a preview opened in it
+   * stays in view while the table scrolls sideways).
+   */
+  lists: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "cite", input: { sourceId: "$0.sourceId", snippet: "메모리 가격 회복이 증가를 이끌었다" } },
+    ],
+    answer: [
+      "### 이어지는 목록",
+      "",
+      "100. 메모리 가격 회복이 증가를 이끌었어요[1]",
+      "101. 업계는 내년에도 두 자릿수 증가를 예상해요",
+      "",
+      "- 증가의 배경은 메모리 가격이에요[1]",
+      "  - 미국 수출 비중이 가장 컸어요",
+      "",
+      "연도별로 보면:",
+      "",
+      "2025. 수출[1]",
+      "2026. 올해도 증가가 이어질 것으로 예상돼요",
+      "",
+      "이어서 정리하면:",
+      "",
+      "3. 생산량[1]",
+      "",
+      "| 품목 | 1월 | 2월 | 근거 | 4월 | 5월 | 6월 | 7월 | 8월 | 9월 | 10월 |",
+      "|---|---|---|---|---|---|---|---|---|---|---|",
+      ...["메모리", "시스템", "파운드리", "패키징", "장비", "소재"].map(
+        (k, i) =>
+          `| ${k} | ${100 + i}억 | ${102 + i}억 | 가격 회복[1] | 106억 | 108억 | 110억 | 112억 | 114억 | 116억 | 118억 |`,
+      ),
+      "",
+      "※ 이 답변은 공개 보도를 바탕으로 했어요.",
+    ].join("\n"),
+  },
+  /**
    * A follow-up that cites pages fetched in an earlier answer of the same conversation (after `conflict`): found
    * with sources_list, checked again against the stored text. `[3]` was never cited in this answer.
    */
