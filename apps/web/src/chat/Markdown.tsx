@@ -79,6 +79,9 @@ function hastText(node: HastNode | undefined): string {
   return (node.children ?? []).map(hastText).join("");
 }
 
+/** What follows a code block while a reply streams: nothing yet, or a line break that does not end it. */
+const openEnd = (rest: string) => !/\S/.test(rest) && !/\r?\n[ \t]*\r?\n/.test(rest);
+
 function CodeBlock({
   children,
   node,
@@ -110,9 +113,10 @@ function CodeBlock({
         lang={lang}
         source={text}
         closed={fenceClosed(md, text)}
-        // Live only when this block reaches the end of what has arrived (#265 review: a fence left open inside a
-        // quote that a later heading already closed is not still being written).
-        live={visual.live && at?.end.offset !== undefined && at.end.offset >= block.length}
+        // Live only while nothing after it has ended it (#265 review): after the block's end only whitespace and no
+        // blank line — a single line break inside a quote may still be followed by its next `> ` line; a blank line or
+        // any other text after it means the quote (and the fence in it) is over.
+        live={visual.live && at?.end.offset !== undefined && openEnd(block.slice(at.end.offset))}
         code={children}
         mark={mark}
       />

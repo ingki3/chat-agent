@@ -396,7 +396,14 @@ function blockUnits(block: string, base: number, visual = true): Unit[] {
           // unit of text, and one that goes on is read without it (its range still starts at the marker).
           const at = startOf(n);
           const first = n.children[0];
-          if (visual && at !== undefined && calloutType(block.slice(at)) && first?.type === "paragraph") {
+          // The marker must be text: with a `[!NOTE]: …` definition it is a link, and no callout (#265 review).
+          if (
+            visual &&
+            at !== undefined &&
+            calloutType(block.slice(at)) &&
+            first?.type === "paragraph" &&
+            first.children[0]?.type === "text"
+          ) {
             const markEnd = at + calloutMarkerLength(block.slice(at));
             const ps = startOf(first);
             const pe = endOf(first);
@@ -852,8 +859,13 @@ export function uncitedUnits(
   const tableCited = (u: CitationUnit) => {
     if (u.before && cited(u.before)) return true;
     if (!u.after) return false;
-    const t = text.slice(u.after.start, u.after.end).trim();
-    return !/[\r\n]/.test(t) && t.length <= 160 && CAPTION.test(t) && cited(u.after);
+    // Only the first line right under it (#265 review: a sentence that follows without a blank line is the same
+    // paragraph, but not the caption).
+    const line = /^[^\r\n]*/.exec(text.slice(u.after.start, u.after.end))![0];
+    const t = line.trim();
+    return (
+      t.length <= 160 && CAPTION.test(t) && cited({ start: u.after.start, end: u.after.start + line.length })
+    );
   };
   return blocks
     .filter((u) => {

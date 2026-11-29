@@ -8,6 +8,8 @@ import {
   niceTicks,
   parseVisualBlock,
   svgMarkup,
+  textWidth,
+  uncitedUnits,
   type InlineChart,
 } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
@@ -25,18 +27,21 @@ const fence = (lang: string, body: string, nl = "\n") => [`\`\`\`${lang}`, body,
 const STAT = '{"items":[{"label":"값","value":1}]}';
 
 describe("numbers (one rule set)", () => {
-  it("two different inputs never read the same in the table", () => {
-    const c = chart("bar", [1.234567890123456e-7, 1.234567890123457e-7]);
+  it("two different inputs never read the same in the table; inputs outside the supported range are refused", () => {
+    const c = chart("bar", [0.123456789, 0.123456788]);
     expect(parseVisualBlock("chart", JSON.stringify(c)).ok).toBe(true);
-    const [a, b] = chartTable(c).rows.map((r) => cellText(r[1]!));
-    expect(a).toBe("1.234567890123456×10⁻⁷");
-    expect(b).toBe("1.234567890123457×10⁻⁷");
-  });
-
-  it("subnormal values are refused with a reason, never drawn as NaN", () => {
-    const r = parseVisualBlock("chart", JSON.stringify(chart("line", [5e-324, 1e-323])));
-    expect(r).toMatchObject({ ok: false });
-    expect(r.ok ? "" : r.reason).toMatch(/축 눈금을 만들 수 없어요$/);
+    expect(chartTable(c).rows.map((r) => cellText(r[1]!))).toEqual(["0.123456789", "0.123456788"]);
+    // Replan: at most 9 decimals, a nonzero |v| of at least 10⁻⁹ — anything finer is refused with a reason.
+    const precise = parseVisualBlock("chart", JSON.stringify(chart("bar", [1.234567890123456e-7, 1])));
+    expect(precise.ok ? "" : precise.reason).toBe(
+      "series[0].values[0]: 소수점 아래가 너무 길어요 (9자리까지만 그려요)",
+    );
+    for (const tiny of [5e-324, 1e-22]) {
+      const r = parseVisualBlock("chart", JSON.stringify(chart("line", [tiny, 1])));
+      expect(r.ok ? "" : r.reason).toBe(
+        "series[0].values[0]: 값이 너무 작아요 (0이 아니면 절댓값 0.000000001 이상만 그려요)",
+      );
+    }
   });
 
   it("an integer range a double can step through is drawn (1,800,000,000–1,800,000,010)", () => {
@@ -110,5 +115,118 @@ describe("the same body, the same verdict in the app and on the server", () => {
     const doc = fence("st&#97;ts", STAT);
     expect(markdownHtml(doc)).toContain('class="vz vz-stats"');
     expect(app(doc)).toContain('data-visual-state="drawn"');
+  });
+});
+
+/** #265 review 3차의 회귀 사례 (재계획: 지원 범위 밖 입력은 이유와 함께 거절). */
+describe("review 3: exact ticks and totals, streaming in quotes, captions, references", () => {
+  const layout = (spec: unknown, width: number) => {
+    const r = parseVisualBlock("chart", JSON.stringify(spec));
+    if (!r.ok) throw new Error(r.reason);
+    return chartLayout(r.block.spec as InlineChart, width);
+  };
+  const category = (type: string, values: number[], labels = ["가", "나", "다"].slice(0, values.length)) => ({
+    type,
+    labels,
+    series: [{ name: "실적", values }],
+  });
+
+  it("a 10,250 input lands on the tick that names it exactly at 360px", () => {
+    const l = layout(category("line", [10000, 10250, 10700]), 360);
+    const point = l.shapes.filter((s) => s.k === "circle")[1] as { cy: number };
+    const label = l.shapes.find(
+      (s) => s.k === "text" && s.anchor === "end" && Math.abs(s.y - 4 - point.cy) < 0.11,
+    ) as { t: string } | undefined;
+    expect(["1.025만", "10,250"]).toContain(label?.t);
+  });
+
+  it("a decimal stack balancing to zero shows zero", () => {
+    const c = {
+      type: "stacked",
+      labels: ["순변동"],
+      series: [0.1, 0.2, -0.3].map((v, i) => ({ name: String(i), values: [v] })),
+    };
+    expect(layout(c, 360).hits[0]!.tip.rows.at(-1)!.value).toBe("0");
+  });
+
+  it("a donut total is the exact computed integer", () => {
+    const c = { ...category("donut", [10000, 49]), unit: "건" };
+    const shape = layout(c, 640).shapes.find((s) => s.k === "text" && s.size === 16) as { t: string };
+    expect(shape.t).toBe("10,049건");
+  });
+
+  it("a left axis spread under 10⁻⁹ of its size is refused; within range, the right axis' 100 is the bar's top", () => {
+    const narrow = {
+      type: "combo",
+      labels: ["가", "나"],
+      series: [
+        { name: "잔액", values: [1000000000047, 1000000000134], axis: "left", mark: "line" },
+        { name: "건수", values: [0, 100], axis: "right", mark: "bar" },
+      ],
+    };
+    const r = parseVisualBlock("chart", JSON.stringify(narrow));
+    expect(r.ok ? "" : r.reason).toMatch(/^왼쪽 축: 값의 범위가 차트로 그리기에 너무 좁아요/);
+    const ok = {
+      ...narrow,
+      series: [{ ...narrow.series[0], values: [1000000047, 1000000134] }, narrow.series[1]],
+    };
+    const l = layout(ok, 520);
+    const right = l.axes.find((a) => a.side === "right")!;
+    const k = right.ticks.indexOf(100);
+    expect(k).toBeGreaterThanOrEqual(0);
+    expect(right.px[k]).toBeCloseTo(l.hits[1]!.at.y, 1);
+  });
+
+  it("a quoted fence awaiting its closing line stays pending; a blank line ends it", () => {
+    const partial = `> \`\`\`stats\n> ${STAT}\n`;
+    expect(app(`${partial}> \`\`\``, true)).toContain('data-visual-state="drawn"');
+    expect(app(`${partial}\n`, true)).toContain("블록이 닫히지 않았어요");
+    expect(app(partial, true)).toContain('data-state="pending"');
+  });
+
+  it("a citation directly below counts even when a sentence follows in the same paragraph", () => {
+    const body = fence("stats", STAT);
+    const caption = "출처: 통계청 [1]";
+    expect(uncitedUnits(`${body}\n${caption}`)).toEqual([]);
+    const u = uncitedUnits(`${body}\n${caption}\n다음 항목입니다.`);
+    expect(u.some((r) => r.start === 0 && r.end === body.length)).toBe(false);
+  });
+
+  it("scatter x labels stay inside a 360px drawing", () => {
+    const c = {
+      type: "scatter",
+      xUnit: "초",
+      series: [
+        {
+          name: "측정",
+          points: [
+            { x: 1800000000, y: 20 },
+            { x: 1800000010, y: 25 },
+          ],
+        },
+      ],
+    };
+    const l = layout(c, 360);
+    const x = l.axes.find((a) => a.side === "x")!;
+    for (const [k, t] of x.labels.entries()) {
+      const w = textWidth(t, 11);
+      expect(x.px[k]! - w / 2, t).toBeGreaterThanOrEqual(0);
+      expect(x.px[k]! + w / 2, t).toBeLessThanOrEqual(l.width);
+    }
+  });
+
+  it("a CR-only callout is a box in both renders", () => {
+    const doc = "> [!WARNING]\r> 기록을 보관하세요.";
+    expect([app(doc), markdownHtml(doc)].map((h) => h.includes("<aside"))).toEqual([true, true]);
+    expect(markdownHtml(doc)).toContain("기록을 보관하세요.");
+    expect(app(doc)).toContain("기록을 보관하세요.");
+  });
+
+  it("a reference definition named like the marker makes it a link on both sides", () => {
+    const doc = "> [!NOTE]\n> 안내입니다.\n\n[!NOTE]: /details";
+    const a = app(doc);
+    const b = markdownHtml(doc);
+    expect([a.includes("<aside"), a.includes('href="/details"')]).toEqual([false, true]);
+    expect([b.includes("<aside"), b.includes('href="/details"')]).toEqual([false, true]);
   });
 });

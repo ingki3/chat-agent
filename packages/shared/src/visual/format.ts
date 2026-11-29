@@ -4,69 +4,44 @@
  * never measures with a DOM, so the app and the server place every label at the same spot).
  */
 
-/*
- * How numbers are shown (#265 review — one rule set):
- * 1. A value the spec gave (table, tooltip, number card, direct label): its shortest round-trip form — what `String(v)`
- *    writes, nothing rounded — with thousands separators; an exponent form keeps every significant digit
- *    (`1.234567890123456×10⁻⁷`). `formatNumber`.
- * 2. A value computed from them (a stack's total, a donut's total): first to 12 significant digits, so float noise
- *    goes (`0.1 + 0.2` → `0.3`), then as 1. `formatComputed`. Shares are rounded to 0.1% (`percent`).
- * 3. Axis ticks: `niceTicks` (round multiples of a round step), one style per axis (`axisFormatter`); a spec whose ticks
- *    cannot be made — not finite, not strictly increasing, two labels alike — is refused with a reason
- *    (`ticksProblem`), never drawn wrong.
- */
+import { SCALE, ceilDiv, floorDiv, toUnits, unitsNumber, unitsText } from "./decimal.js";
 
-const SUP = "⁰¹²³⁴⁵⁶⁷⁸⁹";
-const sup = (n: number) =>
-  String(n)
-    .replace("-", "⁻")
-    .replace(/\d/g, (d) => SUP[Number(d)]!);
-const intl = (digits: number) =>
-  new Intl.NumberFormat("ko-KR", { maximumFractionDigits: Math.max(0, Math.min(20, digits)) });
+/*
+ * How numbers are shown (#265 replan — one rule set over a supported range, `spec.ts`: |v| ≤ 10¹⁵, a nonzero |v| ≥ 10⁻⁹,
+ * at most 9 decimals, each axis' spread at least 10⁻⁹ of its size; anything else is refused with a reason):
+ * 1. A value the spec gave (table, tooltip, number card, direct label): its exact decimal — `String(v)`'s digits —
+ *    with thousands separators. `formatNumber`.
+ * 2. A value computed from them (a stack's total, a donut's total): added up exactly in decimal units (`decimal.ts`:
+ *    `0.1 + 0.2 - 0.3` is `0`), shown the same way. `formatUnits`.
+ * 3. Axis ticks: round multiples `k × m × 10^e` (m ∈ 1, 2, 2.5, 5) computed in decimal units — no float rounding; the
+ *    first tick at or below the smallest value, the last at or above the largest; each label the exact tick, in 만·억·조
+ *    only when that reads exactly (`10,250` → `1.025만`), else in full. `niceTicks`, `alignedTicks`, `axisLabels`.
+ */
 
 /** `1234567` → `1,234,567` (digits only, no rounding). */
 const group = (digits: string) => digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 
-/** Digits after the point of `v`'s shortest form: `1.234` → 3, `1.5e-7` → 8, `120` → 0. */
-export function fractionDigits(v: number): number {
-  const m = /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(Math.abs(v)));
-  if (!m) return 0;
-  return Math.max(0, (m[2]?.length ?? 0) - Number(m[3] ?? 0));
+/** An exact decimal text (`-1234.5`) with thousands separators (`-1,234.5`). */
+function grouped(text: string): string {
+  const m = /^(-?)(\d+)(\.\d+)?$/.exec(text);
+  return m ? `${m[1]}${group(m[2]!)}${m[3] ?? ""}` : text;
 }
 
-/**
- * A value as it was written (rule 1): `String(v)` with separators — `1.234`, `-1,234,567.891`, `0.000001`; where
- * `String` writes an exponent (below 0.000001, from 10²¹), `1.234567890123456×10⁻⁷` with every digit it has.
- */
+/** A value as it was written (rule 1). */
 export function formatNumber(v: number): string {
-  if (Object.is(v, -0) || v === 0) return "0";
-  const m = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(v));
-  if (!m) return String(v);
-  const [, sign, int, frac, exp] = m;
-  const body = `${group(int!)}${frac ? `.${frac}` : ""}`;
-  return exp ? `${sign}${body}×10${sup(Number(exp))}` : `${sign}${body}`;
+  if (v === 0) return "0";
+  const s = String(v);
+  return grouped(/e/.test(s) ? unitsText(toUnits(v)) : s);
 }
 
-/** A computed value (rule 2): to 12 significant digits, then as written. */
-export const formatComputed = (v: number): string => formatNumber(Number(v.toPrecision(12)));
-
-/** `v / 10^exponent` as a mantissa (12 significant digits) and that power of ten: one exponent for a whole axis. */
-function scientific(v: number, exponent: number): string {
-  return `${formatNumber(Number((v / 10 ** exponent).toPrecision(12)))}×10${sup(exponent)}`;
-}
+/** A computed value in decimal units (rule 2). */
+export const formatUnits = (u: bigint): string => grouped(unitsText(u));
 
 const UNITS: [number, string][] = [
   [1e12, "조"],
   [1e8, "억"],
   [1e4, "만"],
 ];
-
-/** A value with 만·억·조 (`3.5만`, `-1.2억`, two decimals at most); under 10,000 as `formatNumber`. */
-export function formatCompact(v: number): string {
-  const a = Math.abs(v);
-  for (const [n, u] of UNITS) if (a >= n) return `${intl(2).format(v / n)}${u}`;
-  return formatNumber(v);
-}
 
 /** `12억 원`, `35%`, `1,200원`, `12 kg`: no space before `%` or a unit that starts with Hangul. */
 export function withUnit(text: string, unit: string | undefined): string {
@@ -78,140 +53,130 @@ export function withUnit(text: string, unit: string | undefined): string {
 export const formatValue = (v: number | null | undefined, unit?: string): string =>
   v === null || v === undefined ? "값 없음" : withUnit(formatNumber(v), unit);
 
-export type Ticks = { lo: number; hi: number; step: number; ticks: number[] };
-
-function niceStep(raw: number): number {
-  if (!(raw > 0) || !Number.isFinite(raw)) return NaN;
-  const p = 10 ** Math.floor(Math.log10(raw));
-  const f = raw / p;
-  const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
-  return Number((nf * p).toPrecision(12));
-}
-
-/** `v` on the grid of `step`, without float noise (`0.30000000000000004` → `0.3`, `1e-22` stays `1e-22`). */
-const snap = (v: number, step: number) => {
-  const r = Number((Math.round(v / step) * step).toPrecision(12));
-  return Object.is(r, -0) ? 0 : r;
+/** Ticks in decimal units: `units[k]` exact, `ticks[k]` its number (for positions), `text[k]` its exact decimal. */
+export type Ticks = {
+  lo: number;
+  hi: number;
+  step: number;
+  ticks: number[];
+  text: string[];
+  units: bigint[];
 };
 
-/**
- * Round ticks covering `[min, max]` (about `count` intervals): `0, 20, 40 …`, `-50, 0, 50`. A flat range is widened
- * around its value; `zero` takes 0 into the range (bars and areas grow from it). Any magnitude: the grid is the
- * step's own (`1e-22` stays `1e-22`). Always `hi > lo`.
- */
-export function niceTicks(min: number, max: number, count = 5, zero = false): Ticks {
-  let a = Math.min(min, max);
-  let b = Math.max(min, max);
-  if (zero) {
-    a = Math.min(a, 0);
-    b = Math.max(b, 0);
+/** The round step for about `raw` per interval, as `int × 10^exp` (int ∈ 1, 2, 25, 5): never below one unit. */
+function niceStep(raw: number): { int: bigint; exp: number } {
+  const e = Math.floor(Math.log10(raw));
+  const f = raw / 10 ** e;
+  let int: bigint;
+  let exp = e;
+  if (f <= 1) int = 1n;
+  else if (f <= 2) int = 2n;
+  else if (f <= 2.5) {
+    int = 25n;
+    exp = e - 1;
+  } else if (f <= 5) int = 5n;
+  else {
+    int = 1n;
+    exp = e + 1;
   }
-  if (a === b) {
-    const pad = a === 0 ? 1 : Math.abs(a) * 0.1;
-    if (zero && a >= 0) b = a + pad;
-    else if (zero && a <= 0) a = a - pad;
-    else {
-      a -= pad;
-      b += pad;
-    }
+  if (exp < -SCALE) return { int: 1n, exp: -SCALE };
+  return { int, exp };
+}
+const stepUnits = (s: { int: bigint; exp: number }) => s.int * 10n ** BigInt(s.exp + SCALE);
+/** The next round step up: 1 → 2 → 2.5 → 5 → 10. */
+function nextStep(s: { int: bigint; exp: number }): { int: bigint; exp: number } {
+  if (s.int === 1n) return { int: 2n, exp: s.exp };
+  if (s.int === 2n) return { int: 25n, exp: s.exp - 1 };
+  if (s.int === 25n) return { int: 5n, exp: s.exp + 1 };
+  return { int: 1n, exp: s.exp + 1 };
+}
+
+function ticksOf(lo: bigint, step: bigint, n: number): Ticks {
+  const units = Array.from({ length: n + 1 }, (_, k) => lo + BigInt(k) * step);
+  const text = units.map(unitsText);
+  const ticks = text.map(Number);
+  return { lo: ticks[0]!, hi: ticks.at(-1)!, step: unitsNumber(step), ticks, text, units };
+}
+
+/** The domain in units: `zero` takes 0 in; a flat one becomes the 0-based axis (or 0–1 for all zeros). */
+function domain(min: number, max: number, zero: boolean): [bigint, bigint] {
+  let a = toUnits(Math.min(min, max), "floor");
+  let b = toUnits(Math.max(min, max), "ceil");
+  if (zero || a === b) {
+    if (a > 0n) a = 0n;
+    if (b < 0n) b = 0n;
   }
-  const step = niceStep((b - a) / Math.max(1, count));
-  // A hair of tolerance for float noise (`0.3 / 0.1`), but the ends always cover the values.
-  let lo = snap(Math.floor(a / step + 1e-9) * step, step);
-  if (lo > a) lo = snap(lo - step, step);
-  let hi = snap(Math.ceil(b / step - 1e-9) * step, step);
-  if (hi < b) hi = snap(hi + step, step);
-  if (!(hi > lo)) hi = snap(lo + step, step);
-  const ticks: number[] = [];
-  for (let i = 0; lo + i * step <= hi + step * 1e-6 && i < 100; i++) ticks.push(snap(lo + i * step, step));
-  return { lo, hi, step, ticks };
+  if (a === b) b = a + 10n ** BigInt(SCALE);
+  return [a, b];
 }
 
 /**
- * Ticks for a second axis with exactly as many intervals as the first (`intervals`), so both share the grid lines:
- * the smallest round step that covers `[min, max]` from a round start.
+ * Round ticks covering `[min, max]` with about `count` intervals (rule 3): `lo = ⌊min / step⌋ × step`,
+ * `hi = ⌈max / step⌉ × step`, all in decimal units.
+ */
+export function niceTicks(min: number, max: number, count = 5, zero = false, room = false): Ticks {
+  const [a, b] = domain(min, max, zero);
+  const step = stepUnits(niceStep(unitsNumber(b - a) / Math.max(1, count)));
+  let lo = floorDiv(a, step) * step;
+  let hi = ceilDiv(b, step) * step;
+  // `room`: a value right on an end tick gets one more step (a scatter's points never sit on the plot's edge).
+  if (room && lo === a && a !== 0n) lo -= step;
+  if (room && hi === b && b !== 0n) hi += step;
+  return ticksOf(lo, step, Number((hi - lo) / step));
+}
+
+/**
+ * Ticks for a second axis with exactly `intervals` intervals, so both axes share one pixel grid: the smallest round
+ * step from which `intervals` steps reach from a multiple at or below the minimum to the maximum.
  */
 export function alignedTicks(min: number, max: number, intervals: number, zero = false): Ticks {
-  let a = Math.min(min, max);
-  let b = Math.max(min, max);
-  if (zero) {
-    a = Math.min(a, 0);
-    b = Math.max(b, 0);
+  const [a, b] = domain(min, max, zero);
+  let s = niceStep(unitsNumber(b - a) / Math.max(1, intervals));
+  for (let k = 0; k < 64; k++) {
+    const step = stepUnits(s);
+    const lo = floorDiv(a, step) * step;
+    if (lo + BigInt(intervals) * step >= b) return ticksOf(lo, step, intervals);
+    s = nextStep(s);
   }
-  if (a === b) b = a + (a === 0 ? 1 : Math.abs(a) * 0.1);
-  let step = niceStep((b - a) / intervals);
-  for (let k = 0; k < 40; k++) {
-    let lo = snap(Math.floor(a / step + 1e-9) * step, step);
-    if (lo > a) lo = snap(lo - step, step);
-    if (snap(lo + intervals * step, step) >= b) {
-      const ticks = Array.from({ length: intervals + 1 }, (_, i) => snap(lo + i * step, step));
-      return { lo: ticks[0]!, hi: ticks.at(-1)!, step, ticks };
-    }
-    step = niceStep(step * 1.01);
-  }
-  return niceTicks(a, b, intervals, zero);
+  return niceTicks(min, max, intervals, zero);
 }
 
 /** A unit that already names a magnitude (`만 원`, `억 달러`): its numbers are never compacted again ("1만만 원"). */
 const scaledUnit = (unit: string | undefined) => !!unit && /^(?:천|만|백만|천만|억|조)/u.test(unit.trim());
 
-/** A total or a headline number: compact (`3.5만`) unless the unit already carries a magnitude. */
-export const formatShort = (v: number, unit?: string) => {
-  const r = Number(v.toPrecision(12));
-  return scaledUnit(unit) ? formatNumber(r) : formatCompact(r);
-};
-
-/**
- * One style per axis (rule 3), the first of these whose labels are all different:
- * - tiny values (under 0.0001): one power of ten for the axis (`1×10⁻²²`, `1.5×10⁻²²`);
- * - an axis reaching 10,000 whose unit names no magnitude: one of 만·억·조 for the whole axis (`0.5만, 1만, 1.5만`);
- * - each tick as written (`10,000.2`, `0.25`).
- */
-export function axisFormatter(ticks: readonly number[], unit?: string): (v: number) => string {
-  const finite = ticks.filter(Number.isFinite);
-  const top = finite.length ? Math.max(...finite.map(Math.abs)) : 0;
-  const distinct = (f: (v: number) => string) => new Set(ticks.map(f)).size === ticks.length;
-  if (top > 0 && top < 1e-4) {
-    const e = Math.floor(Math.log10(top));
-    const f = (v: number) => (v === 0 ? "0" : scientific(v, e));
-    if (distinct(f)) return f;
-  } else if (!scaledUnit(unit) && top >= 1e4) {
-    const [n, u] = UNITS.find(([n]) => top >= n)!;
-    const two = intl(2);
-    const f = (v: number) => (v === 0 ? "0" : `${two.format(v / n)}${u}`);
-    if (distinct(f)) return f;
-  }
-  return formatNumber;
+/** `text` (an exact decimal) divided by 10^digits, still exact: `10250`, 4 → `1.025`. */
+function shifted(text: string, digits: number): string {
+  const neg = text.startsWith("-");
+  const [int = "0", frac = ""] = (neg ? text.slice(1) : text).split(".");
+  const padded = int.padStart(digits + 1, "0");
+  const head = padded.slice(0, padded.length - digits).replace(/^0+(?=\d)/, "");
+  const tail = `${padded.slice(padded.length - digits)}${frac}`.replace(/0+$/, "");
+  const s = tail ? `${head}.${tail}` : head;
+  return neg && s !== "0" ? `-${s}` : s;
 }
 
 /**
- * Why an axis over `[min, max]` cannot be drawn, or null (rule 3): its ticks — for every tick count a layout may ask
- * for — must be finite, strictly increasing, cover the values (`hi > lo`) and read differently. Subnormal values
- * (`5e-324`) or a spread below what a double can step through fail here, and only those.
+ * Exact decimals in 만·억·조 when each reads exactly with at most 3 decimals (`10,250` → `1.025만`, `20,000` → `2만`) —
+ * all of them with one unit — or null (then in full).
  */
-export function ticksProblem(
-  min: number,
-  max: number,
-  zero: boolean,
-  unit?: string,
-  /** A second axis that shares the first one's grid (`alignedTicks`): checked for every interval count too. */
-  aligned = false,
-): string | null {
-  const lo = zero ? Math.min(min, max, 0) : Math.min(min, max);
-  const hi = zero ? Math.max(min, max, 0) : Math.max(min, max);
-  const valid = (t: Ticks) =>
-    t.ticks.length >= 2 &&
-    t.ticks.every(Number.isFinite) &&
-    t.hi > t.lo &&
-    t.lo <= lo &&
-    t.hi >= hi &&
-    t.ticks.every((v, i) => i === 0 || v > t.ticks[i - 1]!) &&
-    new Set(t.ticks.map(axisFormatter(t.ticks, unit))).size === t.ticks.length;
-  for (let n = aligned ? 1 : 2; n <= (aligned ? 8 : 6); n++)
-    if (!valid(aligned ? alignedTicks(min, max, n, zero) : niceTicks(min, max, n, zero)))
-      return "값이 너무 작거나 값끼리의 차이가 너무 작아 축 눈금을 만들 수 없어요";
-  return null;
+function compactAll(texts: readonly string[], unit: string | undefined): string[] | null {
+  if (scaledUnit(unit)) return null;
+  const top = Math.max(...texts.map((t) => Math.abs(Number(t))));
+  const u = UNITS.find(([n]) => top >= n);
+  if (!u) return null;
+  const digits = Math.round(Math.log10(u[0]));
+  const out = texts.map((t) => (Number(t) === 0 ? "0" : shifted(t, digits)));
+  if (out.some((t) => (t.split(".")[1]?.length ?? 0) > 3)) return null;
+  return out.map((t) => (t === "0" ? "0" : `${grouped(t)}${u[1]}`));
 }
+
+/** An axis' labels (rule 3): every tick exactly, in 만·억·조 for the whole axis when that is exact, else in full. */
+export const axisLabels = (t: Ticks, unit?: string): string[] =>
+  compactAll(t.text, unit) ?? t.text.map(grouped);
+
+/** A computed headline value (a donut's total): exact, in 만·억·조 only when that is exact. */
+export const formatTotal = (u: bigint, unit?: string): string =>
+  compactAll([unitsText(u)], unit)?.[0] ?? formatUnits(u);
 
 /**
  * The width of a text in a system sans font at `size` px, estimated (Hangul and CJK near a full em, Latin and digits

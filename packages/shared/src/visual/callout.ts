@@ -18,7 +18,23 @@ export const CALLOUT_TITLE: Record<CalloutType, string> = {
   caution: "경고",
 };
 
-const MARKER = /^[ \t]*>[ \t]?\[!(note|tip|important|warning|caution)\][ \t]*(?:\r?\n|$)/i;
+const MARKER = /^[ \t]*>[ \t]?\[!(note|tip|important|warning|caution)\][ \t]*(?:\r\n?|\n|$)/i;
+
+/**
+ * Whether a document defines the marker as a link reference (`[!NOTE]: /details`): then `[!NOTE]` is a link there,
+ * not a callout marker — in the app, on the server and in the citation check alike. `defined` says whether a label
+ * (as written, e.g. `!NOTE`) has a definition.
+ */
+export const markerIsLink = (type: CalloutType, defined: (label: string) => boolean) =>
+  defined(`!${type.toUpperCase()}`);
+
+/** A reference label as markdown compares them: whitespace collapsed, case folded. */
+export const normalizeLabel = (label: string) =>
+  label
+    .replace(/[\t\n\r ]+/g, " ")
+    .replace(/^ | $/g, "")
+    .toLowerCase()
+    .toUpperCase();
 
 /**
  * The callout a block quote is, from its source as written (starting at its `>`, container prefixes of later lines

@@ -3,6 +3,8 @@ import {
   CALLOUT_TITLE,
   UNCLOSED_REASON,
   calloutType,
+  markerIsLink,
+  normalizeLabel,
   cellText,
   chartLayout,
   chartPaints,
@@ -193,7 +195,12 @@ export function visualHtmlExtension(markdown: string): HtmlExtension {
         // decide: `> [!WARNING]` then `> ---` is a heading, not a callout — #265 review), so the quote is compiled
         // into a buffer and opened as a box or a quote at its end.
         const src = markdown.slice(token.start.offset, token.end.offset);
-        const type = calloutType(src);
+        const found = calloutType(src);
+        // A marker the document defines as a link reference (`[!NOTE]: /url`) is that link (micromark gathers every
+        // definition before compiling), as in the app.
+        const defs = this.getData("definitions");
+        const type =
+          found && markerIsLink(found, (l) => Object.hasOwn(defs, normalizeLabel(l))) ? null : found;
         quotes.push({
           type,
           markerAt: type ? token.start.offset + src.indexOf("[") : -1,

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -243,6 +244,48 @@ async function pngPixel(browser: Browser, png: Buffer, x: number, y: number) {
   );
   await ctx.close();
   return c;
+}
+
+/**
+ * The topmost filled run of a colour in a PNG (±16 per channel — a rendered page's colour management): from its first
+ * pixel, how far it goes down and across. Null when the colour is not there.
+ */
+async function pngColumn(browser: Browser, png: Buffer, hex: string) {
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  const want = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const r = await p.evaluate(
+    async ({ b64, want }) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${b64}`;
+      await img.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const g = canvas.getContext("2d")!;
+      g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, img.width, img.height).data;
+      const is = (x: number, y: number) => {
+        const i = (y * img.width + x) * 4;
+        return [0, 1, 2].every((c) => Math.abs(d[i + c]! - want[c]!) <= 16);
+      };
+      for (let y = 0; y < img.height; y++)
+        for (let x = 0; x < img.width; x++)
+          if (is(x, y)) {
+            // From a point a little inside the run: its height and width.
+            let h = 0;
+            while (y + h < img.height && is(x + 2, y + h)) h++;
+            const mid = y + Math.floor(h / 2);
+            let w = 0;
+            while (x + w < img.width && is(x + w, mid)) w++;
+            return { x, y, width: w, height: h };
+          }
+      return null;
+    },
+    { b64: png.toString("base64"), want },
+  );
+  await ctx.close();
+  return r;
 }
 
 async function saved(page: Page, chart: Locator, which: "svg" | "png" | "csv") {
@@ -697,7 +740,16 @@ test("a markdown artifact's public link and PDFs draw the same blocks (no script
   ] as const) {
     const bytes = await res.body();
     expect(bytes.subarray(0, 5).toString("latin1"), what).toBe("%PDF-");
-    fs.writeFileSync(test.info().outputPath(`${what}.pdf`), bytes);
+    const pdfFile = test.info().outputPath(`${what}.pdf`);
+    fs.writeFileSync(pdfFile, bytes);
+    // The first page as an image (macOS `sips`): the first bar of the bar chart ("1월", 120) — the topmost run of the
+    // light theme's series colour on the page — is a filled column of that colour, not a hairline or a blank.
+    const pngFile = test.info().outputPath(`${what}-page1.png`);
+    execFileSync("sips", ["-s", "format", "png", pdfFile, "--out", pngFile], { stdio: "ignore" });
+    const bar = await pngColumn(browser, fs.readFileSync(pngFile), THEME.light.s0);
+    expect(bar, `${what}: a bar in the series colour on the page`).not.toBeNull();
+    expect(bar!.height, what).toBeGreaterThan(30);
+    expect(bar!.width, what).toBeGreaterThan(6);
     const p = await pdfPage(bytes);
     for (const t of [
       "월별매출",

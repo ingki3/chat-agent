@@ -1,9 +1,9 @@
 import {
   alignedTicks,
-  axisFormatter,
+  axisLabels,
   fitText,
-  formatShort,
-  formatComputed,
+  formatTotal,
+  formatUnits,
   formatNumber,
   formatValue,
   niceTicks,
@@ -12,6 +12,7 @@ import {
   wrapText,
   type Ticks,
 } from "./format.js";
+import { exactSum } from "./decimal.js";
 import { DIAGRAM_FONT } from "./palette.js";
 import {
   CHART_TYPE_NAME,
@@ -82,6 +83,8 @@ export type ChartLayout = {
   hits: VzHit[];
   /** The drawing's accessible name. */
   label: string;
+  /** Each axis' ticks, their labels and where they are drawn (y pixels for left/right/y, x pixels for x). */
+  axes: { side: "left" | "right" | "x" | "y"; ticks: number[]; labels: string[]; px: number[] }[];
 };
 
 /** The fonts of a drawing (system fonts with Korean glyphs — an SVG file or image cannot use the page's web fonts). */
@@ -266,10 +269,10 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
   const roomBelow = capLabels && dl.min < 0 ? (dl.max - dl.min) * 0.12 : 0;
   const tl: Ticks = niceTicks(dl.min - roomBelow, dl.max, tickCount(plotH, 55), dl.zero);
   const tr: Ticks | null = dr ? alignedTicks(dr.min, dr.max, tl.ticks.length - 1, dr.zero) : null;
-  const fl = axisFormatter(tl.ticks, spec.unit);
-  const fr = tr ? axisFormatter(tr.ticks, (spec as ComboChart).unit2) : fl;
-  const leftW = Math.max(...tl.ticks.map((t) => textWidth(fl(t), TICK))) + 8;
-  const rightW = tr ? Math.max(...tr.ticks.map((t) => textWidth(fr(t), TICK))) + 8 : 0;
+  const ll = axisLabels(tl, spec.unit);
+  const rl = tr ? axisLabels(tr, (spec as ComboChart).unit2) : [];
+  const leftW = Math.max(...ll.map((t) => textWidth(t, TICK))) + 8;
+  const rightW = tr ? Math.max(...rl.map((t) => textWidth(t, TICK))) + 8 : 0;
 
   // Direct labels: the end value of each line (≤ 4 lines, not on a combo — its axes already carry them), the value on
   // each bar's cap (one bar series, ≤ 12 bars, where it fits).
@@ -337,7 +340,7 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
       k: "text",
       x: n1(plotL - 6),
       y: n1(y + 4),
-      t: fl(t),
+      t: ll[k]!,
       size: TICK,
       fill: "muted",
       anchor: "end",
@@ -347,7 +350,7 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
         k: "text",
         x: n1(plotL + plotW + 6),
         y: n1(y + 4),
-        t: fr(tr.ticks[k]!),
+        t: rl[k]!,
         size: TICK,
         fill: "muted",
         anchor: "start",
@@ -510,11 +513,8 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     }));
     if (stacked && series.length > 1) {
       // A computed value (rule 2: no float noise); nothing to add up is no total.
-      const vs = series.flatMap((s) =>
-        s.values[i] === null || s.values[i] === undefined ? [] : [s.values[i]!],
-      );
-      const sum = vs.reduce((a, v) => a + v, 0);
-      rows.push({ name: "합계", value: vs.length ? withUnit(formatComputed(sum), spec.unit) : "값 없음" });
+      const sum = exactSum(series.map((s) => s.values[i]));
+      rows.push({ name: "합계", value: sum === null ? "값 없음" : withUnit(formatUnits(sum), spec.unit) });
     }
     const ys = series.flatMap((s) => (s.values[i] === null ? [] : [yFor(s)(s.values[i]!)]));
     hits.push({
@@ -536,6 +536,12 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
     shapes,
     hits,
     label: chartLabel(spec, `항목 ${n}개, 계열 ${series.length}개`),
+    axes: [
+      { side: "left", ticks: tl.ticks, labels: ll, px: tl.ticks.map((t) => n1(yl(t))) },
+      ...(tr
+        ? [{ side: "right" as const, ticks: tr.ticks, labels: rl, px: tr.ticks.map((t) => n1(yr(t))) }]
+        : []),
+    ],
   };
 }
 
@@ -561,10 +567,10 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
   const lo0 = Math.min(...vs);
   const roomLeft = ends && lo0 < 0 ? (Math.max(...vs, 0) - Math.min(lo0, 0)) * 0.15 : 0;
   const t0 = niceTicks(lo0 - roomLeft, Math.max(...vs), tickCount(width - labelW, 90), true);
-  const f = axisFormatter(t0.ticks, spec.unit);
+  const tl0 = axisLabels(t0, spec.unit);
   const endW = ends ? Math.max(...vs.map((v) => textWidth(formatNumber(v), TICK))) + 8 : 0;
   const plotL = PAD + labelW;
-  const plotR = width - PAD - Math.max(endW, textWidth(f(t0.hi), TICK) / 2);
+  const plotR = width - PAD - Math.max(endW, textWidth(tl0.at(-1)!, TICK) / 2);
   const plotW = Math.max(40, plotR - plotL);
   const cap = axisCaption(spec.yLabel ?? spec.xLabel, spec.unit);
   if (cap)
@@ -596,7 +602,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
       k: "text",
       x: X,
       y: n1(plotBottom + 15),
-      t: f(t),
+      t: tl0[k]!,
       size: TICK,
       fill: "muted",
       anchor: "middle",
@@ -665,6 +671,7 @@ function horizontal(spec: BarLikeChart, width: number): ChartLayout {
     shapes,
     hits,
     label: chartLabel(spec, `항목 ${n}개, 계열 ${m}개`),
+    axes: [{ side: "x", ticks: t0.ticks, labels: tl0, px: t0.ticks.map((t) => n1(x(t))) }],
   };
 }
 
@@ -680,23 +687,19 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
   );
   const pts = spec.series.flatMap((s, si) => s.points.map((p) => ({ ...p, si })));
   const plotH = clamp(Math.round(width * 0.5), 190, 320);
-  // A little room around the outermost points, so none sits on the plot's edge.
-  const padded = (vs: number[]) => {
-    const a = Math.min(...vs);
-    const b = Math.max(...vs);
-    const pad = (b - a || Math.abs(a) || 1) * 0.05;
-    return [a >= 0 ? Math.max(0, a - pad) : a - pad, b <= 0 ? Math.min(0, b + pad) : b + pad] as const;
-  };
-  const [y0, y1] = padded(pts.map((p) => p.y));
-  const ty = niceTicks(y0, y1, tickCount(plotH, 55));
-  const fy = axisFormatter(ty.ticks, spec.unit);
-  const leftW = Math.max(...ty.ticks.map((t) => textWidth(fy(t), TICK))) + 8;
-  const plotL = PAD + leftW;
-  const plotR = width - PAD - 10;
+  // A step of room beyond a point that sits on an end tick, so none sits on the plot's edge.
+  const ys = pts.map((p) => p.y);
+  const xs = pts.map((p) => p.x);
+  const ty = niceTicks(Math.min(...ys), Math.max(...ys), tickCount(plotH, 55), false, true);
+  const fy = axisLabels(ty, spec.unit);
+  const leftW = Math.max(...fy.map((t) => textWidth(t, TICK))) + 8;
+  // The x ticks for the width at hand; then the margins make room for half of the first and last label (centred on
+  // their ticks — #265 review: a long last label was cut at 360px).
+  const tx = niceTicks(Math.min(...xs), Math.max(...xs), tickCount(width - 2 * PAD - leftW, 90), false, true);
+  const fx = axisLabels(tx, spec.xUnit);
+  const plotL = Math.max(PAD + leftW, textWidth(fx[0]!, TICK) / 2 + 2);
+  const plotR = width - Math.max(PAD + 10, textWidth(fx.at(-1)!, TICK) / 2 + 2);
   const plotW = Math.max(40, plotR - plotL);
-  const [x0, x1] = padded(pts.map((p) => p.x));
-  const tx = niceTicks(x0, x1, tickCount(plotW, 90));
-  const fx = axisFormatter(tx.ticks, spec.xUnit);
   const cap = axisCaption(spec.yLabel, spec.unit);
   if (cap)
     shapes.push({
@@ -727,7 +730,7 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
       k: "text",
       x: n1(plotL - 6),
       y: n1(y + 4),
-      t: fy(t),
+      t: fy[k]!,
       size: TICK,
       fill: "muted",
       anchor: "end",
@@ -749,7 +752,7 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
       k: "text",
       x,
       y: n1(plotBottom + 16),
-      t: fx(t),
+      t: fx[k]!,
       size: TICK,
       fill: "muted",
       anchor: "middle",
@@ -807,7 +810,17 @@ function scatter(spec: ScatterChart, width: number): ChartLayout {
     });
   }
   const height = footer(shapes, width, bottom, spec);
-  return { width, height: Math.ceil(height), shapes, hits, label: chartLabel(spec, `점 ${pts.length}개`) };
+  return {
+    width,
+    height: Math.ceil(height),
+    shapes,
+    hits,
+    label: chartLabel(spec, `점 ${pts.length}개`),
+    axes: [
+      { side: "x", ticks: tx.ticks, labels: fx, px: tx.ticks.map((t) => n1(X(t))) },
+      { side: "y", ticks: ty.ticks, labels: fy, px: ty.ticks.map((t) => n1(Y(t))) },
+    ],
+  };
 }
 
 /** `42.1%` of a share. */
@@ -843,6 +856,7 @@ function pie(spec: PieChart, width: number): ChartLayout {
   // A missing value is no slice and no share ("값 없음"); a real 0 is a share of 0% (#265 review).
   const vals = s.values;
   const total = vals.reduce<number>((a, v) => a + (v ?? 0), 0);
+  const exactTotal = exactSum(vals) ?? 0n;
   const wide = width >= 440;
   const R = wide ? Math.min(110, (width - 2 * PAD) * 0.22) : Math.min(100, (width - 2 * PAD) / 2 - 12);
   const inner = spec.type === "donut" ? R * 0.6 : 0;
@@ -895,7 +909,7 @@ function pie(spec: PieChart, width: number): ChartLayout {
       k: "text",
       x: n1(cx),
       y: n1(cy + 14),
-      t: fitText(withUnit(formatShort(total, spec.unit), spec.unit), 16, inner * 1.7),
+      t: fitText(withUnit(formatTotal(exactTotal, spec.unit), spec.unit), 16, inner * 1.7),
       size: 16,
       fill: "fg",
       anchor: "middle",
@@ -932,6 +946,7 @@ function pie(spec: PieChart, width: number): ChartLayout {
     shapes,
     hits,
     label: chartLabel(spec, `조각 ${spec.labels.length}개`),
+    axes: [],
   };
 }
 

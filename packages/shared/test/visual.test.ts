@@ -6,7 +6,10 @@ import {
   DIAGRAM_PALETTE,
   VISUAL_LIMITS,
   alignedTicks,
-  axisFormatter,
+  axisLabels,
+  exactSum,
+  formatTotal,
+  formatUnits,
   calloutType,
   chartLayout,
   chartPaints,
@@ -16,7 +19,6 @@ import {
   contrastRatio,
   csvText,
   fenceClosed,
-  formatCompact,
   formatNumber,
   niceTicks,
   parseVisualBlock,
@@ -263,43 +265,48 @@ describe("visual blocks: schemas and limits (#265, R9)", () => {
 
 describe("numbers: Korean formatting and round ticks", () => {
   it("formats values, units and compact axes", () => {
-    // As written (#265 review): every decimal kept, tiny values with a power of ten.
+    // As written (replan rule 1): the exact decimal, separators only.
     expect(formatNumber(1234.567)).toBe("1,234.567");
     expect(formatNumber(1.234)).toBe("1.234");
     expect(formatNumber(-42)).toBe("-42");
     expect(formatNumber(0.012345)).toBe("0.012345");
     expect(formatNumber(1234567.891)).toBe("1,234,567.891");
-    expect(formatNumber(1.5e-7)).toBe("1.5×10⁻⁷");
-    expect(formatNumber(2e-22)).toBe("2×10⁻²²");
-    expect(formatCompact(35000)).toBe("3.5만");
-    expect(formatCompact(-120000000)).toBe("-1.2억");
+    expect(formatNumber(1.5e-7)).toBe("0.00000015");
+    expect(formatNumber(1e-9)).toBe("0.000000001");
+    expect(formatNumber(999999999999999.9)).toBe("999,999,999,999,999.9");
     expect(withUnit("12", "억 원")).toBe("12억 원");
     expect(withUnit("35", "%")).toBe("35%");
     expect(withUnit("12", "kg")).toBe("12 kg");
-    // One divisor per axis, and never a second magnitude on a unit that has one.
-    expect(niceTicks(0, 19600, 4).ticks.map(axisFormatter(niceTicks(0, 19600, 4).ticks))).toEqual([
-      "0",
-      "0.5만",
-      "1만",
-      "1.5만",
-      "2만",
-    ]);
-    expect(axisFormatter([0, 20000], "만 원")(20000)).toBe("20,000");
-    expect(axisFormatter([0, 5000])(5000)).toBe("5,000");
+    // One unit per axis, only when exact; never a second magnitude on a unit that has one.
+    expect(axisLabels(niceTicks(0, 19600, 4))).toEqual(["0", "0.5만", "1만", "1.5만", "2만"]);
+    expect(axisLabels(niceTicks(0, 20000, 4), "만 원").at(-1)).toBe("20,000");
+    expect(axisLabels(niceTicks(0, 5000, 5)).at(-1)).toBe("5,000");
+    expect(axisLabels(niceTicks(10000, 10500, 2))).toEqual(["1만", "1.025만", "1.05만"]);
+    expect(axisLabels(niceTicks(10000, 10001, 5))).toContain("10,000.2");
+    // Computed values: exact decimal sums.
+    expect(formatUnits(exactSum([0.1, 0.2, -0.3])!)).toBe("0");
+    expect(formatUnits(exactSum([0.1, 0.2])!)).toBe("0.3");
+    expect(formatTotal(exactSum([10000, 49])!)).toBe("10,049");
+    expect(formatTotal(exactSum([10000, 250])!)).toBe("1.025만");
+    expect(exactSum([null, null])).toBeNull();
   });
 
-  it("round ticks cover the data; zero is in for bars; a flat range is widened; a second axis has as many", () => {
+  it("round ticks cover the data; zero is in for bars; a flat range is 0-based; a second axis has as many", () => {
     expect(niceTicks(0, 172, 5)).toMatchObject({ lo: 0, hi: 200, step: 50 });
     expect(niceTicks(-20, 172, 5).ticks).toEqual([-50, 0, 50, 100, 150, 200]);
     expect(niceTicks(5, 9, 4, true).lo).toBe(0);
     expect(niceTicks(0.1, 0.35, 5).ticks).toEqual([0.1, 0.15, 0.2, 0.25, 0.3, 0.35]);
-    const flat = niceTicks(7, 7, 4);
-    expect(flat.lo).toBeLessThan(7);
-    expect(flat.hi).toBeGreaterThan(7);
+    expect(niceTicks(7, 7, 4)).toMatchObject({ lo: 0 });
+    expect(niceTicks(7, 7, 4).hi).toBeGreaterThanOrEqual(7);
+    expect(niceTicks(1800000000000, 1800000000010, 4).text.at(-1)).toBe("1800000000010");
     const r = alignedTicks(-2.5, 11.3, 4);
     expect(r.ticks).toHaveLength(5);
     expect(r.lo).toBeLessThanOrEqual(-2.5);
     expect(r.hi).toBeGreaterThanOrEqual(11.3);
+    // One interval cannot cross 0 from a round start: the plain ticks instead, still covering.
+    const one = alignedTicks(-2.5, 11.3, 1);
+    expect(one.lo).toBeLessThanOrEqual(-2.5);
+    expect(one.hi).toBeGreaterThanOrEqual(11.3);
   });
 });
 
@@ -574,7 +581,7 @@ describe("citation units of visual blocks (#265 R1, R6)", () => {
 });
 
 describe("#265 review: precision, dense bars, missing slices, tiny and narrow ranges", () => {
-  it("tooltips, the table and number cards keep the value as written; neighbouring ticks never read the same", () => {
+  it("tooltips, the table and number cards keep the value as written; axis labels are the exact ticks", () => {
     const spec = chart({
       type: "line",
       labels: ["a", "b"],
@@ -586,55 +593,48 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
       ["a", 1.234],
       ["b", 10000.5],
     ]);
-    // [10000, 10001]: not "1만" three times — the axis drops 만 and shows its decimals.
     const close = chartLayout(
       chart({ type: "line", labels: ["a", "b"], series: [{ name: "x", values: [10000, 10001] }] }),
       640,
     );
-    const ticks = close.shapes
-      .filter((s) => s.k === "text" && s.anchor === "end")
-      .map((s) => (s as { t: string }).t);
-    expect(new Set(ticks).size).toBe(ticks.length);
-    expect(ticks).toContain("10,000.2");
+    const left = close.axes[0]!;
+    expect(new Set(left.labels).size).toBe(left.labels.length);
+    expect(left.labels).toContain("10,000.2");
     expect(close.shapes.some((s) => s.k === "text" && s.t === "10,001")).toBe(true); // the end label, in full
-    // A wide axis still reads 만.
-    expect(axisFormatter(niceTicks(0, 35000, 4).ticks)(20000)).toBe("2만");
   });
 
-  it("tiny magnitudes: an axis by its power of ten, finite coordinates; values too close together are refused", () => {
-    for (const type of ["line", "bar", "area"] as const) {
-      const l = chartLayout(
-        chart({ type, labels: ["a", "b"], series: [{ name: "x", values: [1e-22, 2e-22] }] }),
-        640,
-      );
-      for (const n of numbersOf(l)) expect(Number.isFinite(n), type).toBe(true);
-      const ticks = l.shapes
-        .filter((s) => s.k === "text" && s.anchor === "end")
-        .map((s) => (s as { t: string }).t);
-      expect(
-        ticks.some((t) => t.includes("×10⁻²²")),
-        type,
-      ).toBe(true);
-      expect(new Set(ticks).size).toBe(ticks.length);
-    }
-    const t = niceTicks(1e-22, 2e-22, 4);
-    expect(t.hi).toBeGreaterThan(t.lo);
-    const combo = chart({
-      type: "combo",
-      labels: ["a", "b"],
-      series: [
-        { name: "x", values: [1e-22, 2e-22], mark: "line" },
-        { name: "y", values: [1, 2], mark: "bar", axis: "right" },
-      ],
-    });
-    for (const n of numbersOf(chartLayout(combo, 360))) expect(Number.isFinite(n)).toBe(true);
+  it("the supported range: the smallest values are drawn exactly; out-of-range values and narrow axes are refused", () => {
+    const l = chartLayout(
+      chart({ type: "line", labels: ["a", "b"], series: [{ name: "x", values: [1e-9, 3e-9] }] }),
+      640,
+    );
+    for (const n of numbersOf(l)) expect(Number.isFinite(n)).toBe(true);
+    expect(l.axes[0]!.labels.every((t) => /^0(\.\d+)?$/.test(t))).toBe(true);
+    expect(
+      reason("chart", { type: "line", labels: ["a", "b"], series: [{ name: "x", values: [1e-22, 2e-22] }] }),
+    ).toBe("series[0].values[0]: 값이 너무 작아요 (0이 아니면 절댓값 0.000000001 이상만 그려요)");
+    expect(
+      reason("chart", { type: "line", labels: ["a"], series: [{ name: "x", values: [0.1234567891] }] }),
+    ).toBe("series[0].values[0]: 소수점 아래가 너무 길어요 (9자리까지만 그려요)");
     expect(
       reason("chart", {
         type: "line",
         labels: ["a", "b"],
         series: [{ name: "x", values: [1e14, 1e14 + 0.5] }],
       }),
-    ).toBe("values: 값이 너무 작거나 값끼리의 차이가 너무 작아 축 눈금을 만들 수 없어요");
+    ).toMatch(/^values: 값의 범위가 차트로 그리기에 너무 좁아요/);
+    // Bars grow from 0: their axis is 0 to the top, never too narrow.
+    expect(
+      reason("chart", {
+        type: "bar",
+        labels: ["a", "b"],
+        series: [{ name: "x", values: [1e14, 1e14 + 0.5] }],
+      }),
+    ).toBe("ok");
+    // All equal: the 0-based axis.
+    expect(
+      reason("chart", { type: "line", labels: ["a", "b"], series: [{ name: "x", values: [5, 5] }] }),
+    ).toBe("ok");
   });
 
   it("pie and donut: a missing value is no share ('값 없음', empty in the table), a real 0 is 0%", () => {
@@ -654,40 +654,41 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
     expect(l.hits).toHaveLength(1);
   });
 
-  it("geometry invariants on many random valid specs: no negative width, height or radius, every number finite", () => {
+  it("invariants on many random supported specs: geometry, exact ticks covering the data, one grid for both axes", () => {
     let seed = 265;
     const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
     const int = (a: number, b: number) => a + Math.floor(rnd() * (b - a + 1));
-    const value = (scale: number, neg: boolean) =>
-      rnd() < 0.1 ? null : Number(((neg && rnd() < 0.3 ? -1 : 1) * rnd() * scale).toPrecision(6));
-    const scales = [1e-22, 1e-6, 0.01, 1, 37, 1e4, 1e8, 1e14];
-    let checked = 0;
     const bad: string[] = [];
+    let checked = 0;
     for (let k = 0; k < 300; k++) {
       const type = CHART_TYPES[k % CHART_TYPES.length]!;
-      const scale = scales[int(0, scales.length - 1)]!;
-      const n = type === "pie" || type === "donut" ? int(1, 8) : int(1, 60);
-      const labels = Array.from({ length: n }, (_, i) => `분류 ${i + 1}`);
-      const m = type === "pie" || type === "donut" ? 1 : int(type === "combo" ? 2 : 1, 8);
-      const neg = type !== "pie" && type !== "donut";
+      const d = [0, 1, 2, 3, 6, 9][int(0, 5)]!;
+      const scale = [1, 37, 1e4, 1e8, 1e12][int(0, 4)]! * (d >= 6 ? 1e-3 : 1);
+      const value = (neg: boolean) =>
+        rnd() < 0.1 ? null : Number(((neg && rnd() < 0.3 ? -1 : 1) * rnd() * scale).toFixed(d));
+      const pie = type === "pie" || type === "donut";
+      const n = pie ? int(1, 8) : int(1, 60);
+      const m = pie ? 1 : int(type === "combo" ? 2 : 1, 8);
       const spec =
         type === "scatter"
           ? {
               type,
               series: Array.from({ length: m }, (_, j) => ({
                 name: `s${j}`,
-                points: Array.from({ length: int(1, 60) }, () => ({
-                  x: value(scale, true) ?? 1,
-                  y: value(scale, true) ?? 2,
+                points: Array.from({ length: int(1, 40) }, () => ({
+                  x: value(true) ?? 1,
+                  y: value(true) ?? 2,
                 })),
               })),
             }
           : {
               type,
-              labels,
+              labels: Array.from({ length: n }, (_, i) => `분류 ${i + 1}`),
               series: Array.from({ length: m }, (_, j) => ({
                 name: `계열 ${j}`,
-                values: Array.from({ length: n }, (_, i) => (i === 0 ? scale : value(scale, neg))),
+                values: Array.from({ length: n }, (_, i) =>
+                  i === 0 ? Number(scale.toFixed(d)) || 1 : value(!pie),
+                ),
                 ...(type === "combo"
                   ? {
                       mark: j === 0 ? "bar" : j === 1 ? "line" : rnd() < 0.5 ? "bar" : "line",
@@ -697,11 +698,11 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
               })),
             };
       const r = parseVisualBlock("chart", JSON.stringify(spec));
-      if (!r.ok) continue; // a refused spec (too narrow a range) is never laid out
+      if (!r.ok) continue; // a spec outside the supported range is refused, never laid out
+      const c = r.block.spec as InlineChart;
       for (const width of [280, 360, 760]) {
-        const l = chartLayout(r.block.spec as InlineChart, width);
-        const where = `${type} ${scale} ${width}`;
-        // Collected, then asserted once (an expect per number is slow under the full suite's load).
+        const l = chartLayout(c, width);
+        const where = `${type} d${d} ${scale} ${width}`;
         if (!numbersOf(l).every(Number.isFinite)) bad.push(`${where}: not finite`);
         for (const sh of l.shapes) {
           if (sh.k === "path")
@@ -711,11 +712,64 @@ describe("#265 review: precision, dense bars, missing slices, tiny and narrow ra
         }
         for (const h of l.hits)
           if (h.area.k === "rect" && (h.area.w < 0 || h.area.h < 0)) bad.push(`${where}: hit`);
+        for (const axis of l.axes) {
+          const t = axis.ticks;
+          if (!t.every((v, i) => i === 0 || v > t[i - 1]!))
+            bad.push(`${where}: ${axis.side} ticks not increasing`);
+          if (new Set(axis.labels).size !== axis.labels.length)
+            bad.push(`${where}: ${axis.side} labels alike`);
+          // Each label is its tick exactly.
+          axis.labels.forEach((lab, i) => {
+            const u = /(만|억|조)$/.exec(lab)?.[1];
+            const v =
+              Number(lab.replace(/[,만억조]/g, "")) *
+              (u === "만" ? 1e4 : u === "억" ? 1e8 : u === "조" ? 1e12 : 1);
+            if (Math.abs(v - t[i]!) > Math.abs(t[i]!) * 1e-12)
+              bad.push(`${where}: ${axis.side} label ${lab} ≠ ${t[i]}`);
+          });
+        }
+        // The data inside the ticks (non-stacked kinds — a stack's sums are its own).
+        if (c.type !== "stacked" && c.type !== "pie" && c.type !== "donut") {
+          const sides =
+            c.type === "scatter"
+              ? [
+                  { side: "x", vs: c.series.flatMap((s) => s.points.map((p) => p.x)) },
+                  { side: "y", vs: c.series.flatMap((s) => s.points.map((p) => p.y)) },
+                ]
+              : c.type === "combo"
+                ? (["left", "right"] as const).map((side) => ({
+                    side,
+                    vs: c.series
+                      .filter((s) => (s.axis ?? "left") === side)
+                      .flatMap((s) => s.values.filter((v): v is number => v !== null)),
+                  }))
+                : [
+                    {
+                      side: c.type === "hbar" ? "x" : "left",
+                      vs: c.series.flatMap((s) => s.values.filter((v): v is number => v !== null)),
+                    },
+                  ];
+          for (const { side, vs } of sides) {
+            const a = l.axes.find((x) => x.side === side);
+            if (!a || !vs.length) continue;
+            if (a.ticks[0]! > Math.min(...vs) || a.ticks.at(-1)! < Math.max(...vs))
+              bad.push(`${where}: ${side} ticks miss the data`);
+          }
+        }
+        // A combo's two axes: one pixel grid.
+        if (c.type === "combo") {
+          const [left, right] = [
+            l.axes.find((a) => a.side === "left")!,
+            l.axes.find((a) => a.side === "right")!,
+          ];
+          if (left.px.length !== right.px.length || left.px.some((p, i) => Math.abs(p - right.px[i]!) > 0.11))
+            bad.push(`${where}: combo grids differ`);
+        }
       }
       checked++;
     }
     expect(bad).toEqual([]);
-    expect(checked).toBeGreaterThan(200);
+    expect(checked).toBeGreaterThan(150);
     // The case the review found: 30 categories × 6 series at 360px.
     const dense = chart({
       type: "bar",

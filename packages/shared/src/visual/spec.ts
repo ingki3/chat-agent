@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { ticksProblem } from "./format.js";
 import { CHART_SERIES_MAX } from "./palette.js";
 
 /**
@@ -63,6 +62,12 @@ export const VISUAL_LIMITS = {
   points: 500,
   /** Largest absolute value. */
   value: 1e15,
+  /** Smallest nonzero absolute value. */
+  tiny: 1e-9,
+  /** Decimals of a value. */
+  decimals: 9,
+  /** Smallest spread of an axis, relative to its largest absolute value (all-equal values are fine). */
+  spread: 1e-9,
   title: 100,
   label: 40,
   name: 40,
@@ -84,7 +89,21 @@ export const VISUAL_LIMITS = {
 const L = VISUAL_LIMITS;
 
 const text = (max: number) => z.string().min(1).max(max);
-const num = z.number().refine((v) => Math.abs(v) <= L.value, { message: "too_large" });
+/** Digits after the point of a number's shortest form (`1.234` → 3, `1e-9` → 9). */
+function decimals(v: number): number {
+  const m = /^-?\d+(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(v));
+  return m ? Math.max(0, (m[1]?.length ?? 0) - Number(m[2] ?? 0)) : Infinity;
+}
+/**
+ * A number of a chart or card (#265 replan — the supported range): |v| ≤ 10¹⁵, a nonzero |v| ≥ 10⁻⁹, at most 9
+ * decimals. Every number in it is then shown and computed exactly (`decimal.ts`).
+ */
+const num = z.number().superRefine((v, ctx) => {
+  const a = Math.abs(v);
+  if (a > L.value) ctx.addIssue({ code: "custom", message: "too_large" });
+  else if (a !== 0 && a < L.tiny) ctx.addIssue({ code: "custom", message: "too_small" });
+  else if (decimals(v) > L.decimals) ctx.addIssue({ code: "custom", message: "too_precise" });
+});
 const values = z.array(num.nullable()).min(1).max(L.labels);
 const common = {
   title: text(L.title).optional(),
@@ -266,8 +285,12 @@ function issueText(issue: z.core.$ZodIssue): string {
       return `${where}: 값이 맞지 않아요 (${issue.values.map((v) => String(v)).join(", ")} 중 하나)`;
     case "custom":
       return issue.message === "too_large"
-        ? `${where}: 값이 너무 커요 (절댓값 ${L.value.toExponential(0)} 이하)`
-        : `${where}: 값이 맞지 않아요`;
+        ? `${where}: 값이 너무 커요 (절댓값 1,000조 이하만 그려요)`
+        : issue.message === "too_small"
+          ? `${where}: 값이 너무 작아요 (0이 아니면 절댓값 0.000000001 이상만 그려요)`
+          : issue.message === "too_precise"
+            ? `${where}: 소수점 아래가 너무 길어요 (9자리까지만 그려요)`
+            : `${where}: 값이 맞지 않아요`;
     case "invalid_union":
       return `${where}: 형식이 맞지 않아요`;
     default:
@@ -286,17 +309,16 @@ function jsonErrorLine(source: string, e: unknown): string {
 }
 
 /** The shape rules zod's schema cannot say (R9): counts that must agree, signs, both marks and axes of a combo. */
-/** An axis whose ticks cannot be made (`ticksProblem`): the reason, or null. */
-function narrow(
-  values: readonly number[],
-  zero: boolean,
-  axis: string,
-  unit?: string,
-  aligned = false,
-): string | null {
+/**
+ * An axis whose values are too close together for a chart (#265 replan): their spread under 10⁻⁹ of their largest
+ * absolute value (all-equal values are fine — a 0-based axis). `zero`: the axis takes 0 in (bars, areas).
+ */
+function narrow(values: readonly number[], zero: boolean, axis: string): string | null {
   if (!values.length) return null;
-  const r = ticksProblem(Math.min(...values), Math.max(...values), zero, unit, aligned);
-  return r ? `${axis}: ${r}` : null;
+  const lo = Math.min(...values, ...(zero ? [0] : []));
+  const hi = Math.max(...values, ...(zero ? [0] : []));
+  if (hi === lo || hi - lo >= Math.max(Math.abs(hi), Math.abs(lo)) * L.spread) return null;
+  return `${axis}: 값의 범위가 차트로 그리기에 너무 좁아요 (가장 큰 값과 작은 값의 차이가 값 크기의 10억분의 1보다 작아요)`;
 }
 const nums = (vs: readonly (number | null)[]) => vs.filter((v): v is number => v !== null);
 
@@ -310,13 +332,11 @@ function chartShape(c: InlineChart): string | null {
         pts.map((p) => p.x),
         false,
         "x",
-        c.xUnit,
       ) ??
       narrow(
         pts.map((p) => p.y),
         false,
         "y",
-        c.unit,
       )
     );
   }
@@ -350,7 +370,7 @@ function chartShape(c: InlineChart): string | null {
             ];
           })
         : c.series.flatMap((s) => nums(s.values));
-    const r = narrow(values, c.type !== "line", "values", c.unit);
+    const r = narrow(values, c.type !== "line", "values");
     if (r) return r;
   }
   if (c.type === "combo") {
@@ -360,8 +380,6 @@ function chartShape(c: InlineChart): string | null {
         own.flatMap((s) => nums(s.values)),
         own.some((s) => s.mark === "bar"),
         `${axis === "left" ? "왼쪽" : "오른쪽"} 축`,
-        axis === "left" ? c.unit : c.unit2,
-        axis === "right",
       );
       if (r) return r;
     }

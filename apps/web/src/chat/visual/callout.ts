@@ -28,9 +28,9 @@ function dropMarker(p: Node): boolean {
       return true;
     }
     if (c.type !== "text") return false;
-    const nl = (c.value ?? "").indexOf("\n");
-    if (nl !== -1) {
-      c.value = c.value!.slice(nl + 1);
+    const nl = /\r\n?|\n/.exec(c.value ?? "");
+    if (nl) {
+      c.value = c.value!.slice(nl.index + nl[0].length);
       kids.splice(0, k);
       if (!c.value) kids.shift();
       return true;
@@ -57,7 +57,13 @@ export function remarkCallouts() {
           const at = c.position?.start.offset;
           const type = at !== undefined ? calloutType(source.slice(at)) : null;
           const first = c.children?.[0];
-          if (type && at !== undefined && first?.type === "paragraph") {
+          // The marker must be text: with a `[!NOTE]: …` definition it is a link, and no callout (#265 review).
+          if (
+            type &&
+            at !== undefined &&
+            first?.type === "paragraph" &&
+            first.children?.[0]?.type === "text"
+          ) {
             const end = first.position?.end.offset;
             const markEnd = at + calloutMarkerLength(source.slice(at));
             const markerOnly = end !== undefined && (end <= markEnd || !source.slice(markEnd, end).trim());
