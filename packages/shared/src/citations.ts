@@ -8,6 +8,7 @@ import { z } from "zod";
 import { splitBlocks } from "./blocks.js";
 import { FINANCE_DISCLAIMER } from "./finance.js";
 import { FileLocator } from "./locators.js";
+import { blockPieces, piecesMarkers, visibleIn, type Piece, type ShownMarker } from "./visible.js";
 import { calloutMarkerLength, calloutType } from "./visual/callout.js";
 import {
   fenceClosed,
@@ -264,7 +265,7 @@ const endOf = (n: Nodes) => n.position?.end.offset;
  * a paragraph that is a lead-in if a list or table comes next (decided once the next unit is known — the screen's
  * blocks split a lead-in from its list at the blank line).
  */
-type Unit = CitationUnit & { para?: true; item?: true; leadIn?: true; note?: string };
+type Unit = CitationUnit & { para?: true; item?: true; leadIn?: true; note?: string; prev?: TextRange };
 
 /** A fenced block the screen draws as a chart or card (#265): closed, a visual language, a valid spec. */
 function drawnVisual(block: string, n: Nodes & { type: "code" }): { lang: VisualLang; shown: string } | null {
@@ -277,9 +278,11 @@ function drawnVisual(block: string, n: Nodes & { type: "code" }): { lang: Visual
 }
 
 /** The units of one block, at `base` in the answer text. */
-function blockUnits(block: string, base: number, visual = true): Unit[] {
+function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]): Unit[] {
   const out: Unit[] = [];
   const tree = parseBlock(block);
+  // What the block shows (#265 replan 2): a drawn chart or card is judged on it.
+  if (pieces) pieces.push(...blockPieces(tree, base));
   // Footnotes the screen shows (review 4차, as mdast-util-to-hast does): the first definition of each id, and only
   // those reached from the body — directly, or from a footnote that is itself shown.
   // Every definition first, nested ones too, the first of each id in document order (review 5차).
@@ -463,12 +466,14 @@ export function citationUnits(
     const part = text.slice(start, starts[k + 1] ?? text.length);
     let at = start;
     const units: Unit[] = [];
+    const pieces: Piece[] = [];
     for (const block of splitBlocks(part)) {
-      units.push(...blockUnits(block, at, options.visual ?? true));
+      units.push(...blockUnits(block, at, options.visual ?? true, pieces));
       at += block.length;
     }
     units.sort((a, b) => a.start - b.start);
     neighbours(text, units);
+    shownNeighbours(text, units, pieces);
     // A paragraph a tool call cut mid-sentence: the last one before it and the first one after it, no blank line
     // between, and the part does not end a sentence nor stop at `…`, `:`, `：` (`endsPart` — such a part is its own
     // paragraph, as the screen shows it: a progress note, #202).
@@ -532,11 +537,60 @@ function neighbours(text: string, units: Unit[]): void {
       if (u.leadIn && u.kind === "body" && !u.item && (next?.item || next?.table || next?.visual))
         u.kind = "lead_in";
       if (!u.table && !u.visual) return;
-      if (prev && prev.kind !== "code" && prev.kind !== "rule" && !prev.table)
+      if (prev && prev.kind !== "code" && prev.kind !== "rule" && !prev.table) {
         u.before = lastSentence(text, prev);
+        if (u.visual) u.prev = { start: prev.start, end: prev.end };
+      }
       if (next && next.kind !== "code" && next.kind !== "rule")
         u.after = { start: next.start, end: next.end };
     });
+}
+
+/**
+ * A drawn chart or card's neighbours as the reader sees them (#265 replan 2): `before` — the last sentence of the unit
+ * before it, cut on its visible text (a `?` in a link's address ends nothing); `after` — the first visible line of
+ * the unit under it, kept only when it reads `출처: …` (`**출처**: …` too). Both mapped back to source offsets.
+ */
+function shownNeighbours(text: string, units: Unit[], pieces: readonly Piece[]): void {
+  for (const u of units) {
+    if (!u.visual) continue;
+    if (u.prev) {
+      const { shown, at } = visibleIn(text, pieces, u.prev);
+      const last = sentenceSpans(shown).at(-1);
+      if (last) u.before = { start: at[last.start]!, end: at[last.end - 1]! + 1 };
+      else delete u.before;
+      delete u.prev;
+    }
+    if (u.after) {
+      const { shown, at } = visibleIn(text, pieces, u.after);
+      const line = /^[^\r\n]*/.exec(shown)![0];
+      const lead = line.length - line.trimStart().length;
+      const end = line.trimEnd().length;
+      if (end > lead && SOURCE_LINE.test(line)) u.after = { start: at[lead]!, end: at[end - 1]! + 1 };
+      else delete u.after;
+    }
+  }
+}
+
+/**
+ * The citation markers a reader sees as citations (#265 replan 2) — the chips: each `[n]` in the parser's visible text
+ * outside links, images, references and code, part by part as the screen renders it. The citation check of drawn
+ * charts and cards counts only these; the screen draws chips only at these (and the server's) positions.
+ */
+export function shownMarkers(text: string, partStarts: readonly number[] = [0]): ShownMarker[] {
+  const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
+    (a, b) => a - b,
+  );
+  const out: ShownMarker[] = [];
+  starts.forEach((start, k) => {
+    const part = text.slice(start, starts[k + 1] ?? text.length);
+    let at = start;
+    for (const block of splitBlocks(part)) {
+      out.push(...piecesMarkers(text, blockPieces(parseBlock(block), at)));
+      at += block.length;
+    }
+  });
+  return out;
 }
 
 export type CitationMarker = TextRange & { n: number };
@@ -705,8 +759,8 @@ export function sentenceEndMarkers(
  * A line right after a table that says where it is from: `출처: …`, `(자료: …)`, `※ …`, `표 1. …`, `표 1 전형별 인원`.
  */
 const CAPTION = /^[\s*_(（[]*(?:(?:출처|자료|근거|source|표)\s*[:：.)\]]|표\s*\d+(?=[\s:：.)\]]))|^\s*※/iu;
-/** The line under a drawn chart or card that cites it: `출처: …` (or `(출처: …)`, `**출처:** …`) only. */
-const SOURCE_LINE = /^[\s*_(（[]*출처\s*[:：]/u;
+/** The visible line under a drawn chart or card that cites it: `출처: …` (or `(출처: …)`) only. */
+const SOURCE_LINE = /^[\s(（[]*출처\s*[:：]/u;
 
 /**
  * Opinion framing (#202, `common@11`): a sentence that says itself it is the assistant's own judgement — it starts
@@ -866,39 +920,34 @@ export function uncitedUnits(
   units: readonly CitationUnit[] = citationUnits(text),
   markers: readonly CitationMarker[] = citationMarkers(text, units),
   /**
-   * Where a marker is shown as a citation (the parser's plain text, part by part — `plainTextRanges(text,
-   * partStarts)`); computed from the whole text when not given. A drawn chart or card is cited only by these.
+   * The markers a reader sees as citations (`shownMarkers(text, partStarts)` — the chips); computed from the whole
+   * text when not given. A drawn chart or card is cited only by these.
    */
-  shown?: readonly TextRange[],
+  shown?: readonly ShownMarker[],
 ): TextRange[] {
   const cited = (r: TextRange) => markers.some((m) => m.start >= r.start && m.end <= r.end);
   const blocks = units.filter((u) => !u.inline);
-  let plain: readonly TextRange[] | undefined = shown;
+  let chips: readonly ShownMarker[] | undefined = shown;
   /**
-   * The one rule for a drawn chart or card (#265 reviews 8–9): a marker the reader sees as a citation — in plain
-   * text, never a link's address or a reference link's label — in the sentence right before it or in the `출처:`
-   * line right under it.
+   * The one rule for a drawn chart or card (#265 replan 2): a chip in the sentence right before it or in the `출처:`
+   * line right under it — both found on the visible text (`shownNeighbours`).
    */
   const visiblyCited = (r: TextRange) => {
-    plain ??= plainTextRanges(text);
-    const inPlain = plain;
-    return markers.some(
-      (m) =>
-        m.start >= r.start && m.end <= r.end && inPlain.some((p) => m.start >= p.start && m.end <= p.end),
+    chips ??= shownMarkers(text);
+    // The chips: a marker of the answer (`markers` — the numbers the screen draws) where the reader sees one.
+    return chips.some(
+      (m) => m.start >= r.start && m.end <= r.end && markers.some((x) => x.start === m.start && x.n === m.n),
     );
   };
   const tableCited = (u: CitationUnit) => {
-    if (u.before && (u.visual ? visiblyCited(u.before) : cited(u.before))) return true;
+    if (u.visual) return (!!u.before && visiblyCited(u.before)) || (!!u.after && visiblyCited(u.after));
+    if (u.before && cited(u.before)) return true;
     if (!u.after) return false;
     // Only the first line right under it (#265 review: a sentence that follows without a blank line is the same
     // paragraph, but not the caption).
     const line = /^[^\r\n]*/.exec(text.slice(u.after.start, u.after.end))![0];
     const t = line.trim();
     const range = { start: u.after.start, end: u.after.start + line.length };
-    // A chart or card's line is a `출처:` line only (#265 review 6: a `※` note under a card says something else) —
-    // its whole first line, however long its links' addresses (review 7) — cited by a marker the reader sees there
-    // (review 8): in its plain text, never inside a link's address or as a reference link's label (`[분기 통계][1]`).
-    if (u.visual) return SOURCE_LINE.test(t) && visiblyCited(range);
     // A table's caption keeps its 160-character limit.
     return t.length <= 160 && CAPTION.test(t) && cited(range);
   };

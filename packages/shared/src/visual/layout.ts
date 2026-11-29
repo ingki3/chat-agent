@@ -130,14 +130,17 @@ function hbar(y: number, h: number, x0: number, x1: number): string {
 type LegendItem = { name: string; paint: Paint; mark: "bar" | "line" | "dot" };
 
 /**
- * What the drawing is called: its title — or, for one series with neither a title nor a name on its value axis, the
- * series' name (#265 review 8: a saved or printed chart must still say which measure it shows; one series has no legend).
+ * What the drawing is called: its title — or, for one series without a title, the series' name (#265 review 8: a
+ * saved or printed chart must still say which measure it shows; one series has no legend). Its axes' names do not
+ * replace it (review 10: `매출` on an axis is the measure, `강남점` what is measured — both are needed), unless the
+ * value axis already says exactly that name.
  */
 function heading(spec: InlineChart): string | undefined {
   if (spec.title) return spec.title;
   if (spec.series.length !== 1) return undefined;
+  const name = spec.series[0]!.name;
   const axisName = "yLabel" in spec ? spec.yLabel : undefined;
-  return axisName ? undefined : spec.series[0]!.name;
+  return axisName?.trim() === name.trim() ? undefined : name;
 }
 
 /** Title (up to two lines) and legend rows at the top; returns where the plot may start. */
@@ -302,18 +305,33 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
   const domain = (axis: "left" | "right") => {
     const own = series.filter((s) => s.axis === axis);
     const vs: number[] = [];
+    // A stack's ends stay exact units until the ticks are chosen (#265 review 10: `20000000 + 40000000 + 1e-9` as a
+    // number loses its last digit, and the top tick fell short of the total).
+    const us: bigint[] = [];
     if (stacked)
       // The stacks' ends added up exactly (#265 review 9: `0.1 + 0.2` reaches the same 0.3 as `0.15 + 0.15`).
       for (let i = 0; i < n; i++) {
         const at = own.map((s) => s.values[i] ?? null);
-        vs.push(
-          unitsNumber(exactSum(at.filter((v) => v !== null && v >= 0)) ?? 0n),
-          unitsNumber(exactSum(at.filter((v) => v !== null && v < 0)) ?? 0n),
+        us.push(
+          exactSum(at.filter((v) => v !== null && v >= 0)) ?? 0n,
+          exactSum(at.filter((v) => v !== null && v < 0)) ?? 0n,
         );
       }
     else for (const s of own) for (const v of s.values) if (v !== null) vs.push(v);
     const zero = own.some((s) => s.mark !== "line");
-    return { min: Math.min(...vs), max: Math.max(...vs), zero, any: own.length > 0 };
+    if (us.length) {
+      const lo = us.reduce((p, q) => (q < p ? q : p));
+      const hi = us.reduce((p, q) => (q > p ? q : p));
+      return { min: unitsNumber(lo), max: unitsNumber(hi), lo, hi, zero, any: own.length > 0 };
+    }
+    return {
+      min: Math.min(...vs),
+      max: Math.max(...vs),
+      lo: undefined,
+      hi: undefined,
+      zero,
+      any: own.length > 0,
+    };
   };
   const dl = domain("left");
   const dr = combo ? domain("right") : null;
@@ -322,8 +340,10 @@ function cartesian(spec: BarLikeChart | ComboChart, width: number): ChartLayout 
   // a little lower so it never sits on the category labels (#265 review).
   const capLabels = !combo && !stacked && series.filter((s) => s.mark === "bar").length === 1 && n <= 12;
   const roomBelow = capLabels && dl.min < 0 ? (dl.max - dl.min) * 0.12 : 0;
-  const tl: Ticks = niceTicks(dl.min - roomBelow, dl.max, tickCount(plotH, 55), dl.zero);
-  const tr: Ticks | null = dr ? alignedTicks(dr.min, dr.max, tl.ticks.length - 1, dr.zero) : null;
+  const tl: Ticks = niceTicks(dl.lo ?? dl.min - roomBelow, dl.hi ?? dl.max, tickCount(plotH, 55), dl.zero);
+  const tr: Ticks | null = dr
+    ? alignedTicks(dr.lo ?? dr.min, dr.hi ?? dr.max, tl.ticks.length - 1, dr.zero)
+    : null;
   const ll = axisLabels(tl, spec.unit);
   const rl = tr ? axisLabels(tr, (spec as ComboChart).unit2) : [];
   const leftW = Math.max(...ll.map((t) => textWidth(t, TICK))) + 8;

@@ -99,9 +99,14 @@ function ticksOf(lo: bigint, step: bigint, n: number): Ticks {
 }
 
 /** The domain in units: `zero` takes 0 in; a flat one becomes the 0-based axis (or 0–1 for all zeros). */
-function domain(min: number, max: number, zero: boolean): [bigint, bigint] {
-  let a = toUnits(Math.min(min, max), "floor");
-  let b = toUnits(Math.max(min, max), "ceil");
+/** An end of a range: a number, or exact decimal units already (`bigint` — a stack's exact sum, #265 review 10). */
+export type Bound = number | bigint;
+
+function domain(min: Bound, max: Bound, zero: boolean): [bigint, bigint] {
+  const x = typeof min === "bigint" ? min : toUnits(min, "floor");
+  const y = typeof max === "bigint" ? max : toUnits(max, "ceil");
+  let a = x < y ? x : y;
+  let b = x < y ? y : x;
   if (zero || a === b) {
     if (a > 0n) a = 0n;
     if (b < 0n) b = 0n;
@@ -114,7 +119,7 @@ function domain(min: number, max: number, zero: boolean): [bigint, bigint] {
  * Round ticks covering `[min, max]` with about `count` intervals (rule 3): `lo = ⌊min / step⌋ × step`,
  * `hi = ⌈max / step⌉ × step`, all in decimal units.
  */
-export function niceTicks(min: number, max: number, count = 5, zero = false, room = false): Ticks {
+export function niceTicks(min: Bound, max: Bound, count = 5, zero = false, room = false): Ticks {
   const [a, b] = domain(min, max, zero);
   const step = stepUnits(niceStep(unitsNumber(b - a) / Math.max(1, count)));
   let lo = floorDiv(a, step) * step;
@@ -129,7 +134,7 @@ export function niceTicks(min: number, max: number, count = 5, zero = false, roo
  * Ticks for a second axis with exactly `intervals` intervals, so both axes share one pixel grid: the smallest round
  * step from which `intervals` steps reach from a multiple at or below the minimum to the maximum.
  */
-export function alignedTicks(min: number, max: number, intervals: number, zero = false): Ticks {
+export function alignedTicks(min: Bound, max: Bound, intervals: number, zero = false): Ticks {
   const [a, b] = domain(min, max, zero);
   let s = niceStep(unitsNumber(b - a) / Math.max(1, intervals));
   for (let k = 0; k < 64; k++) {

@@ -13,12 +13,14 @@ import {
   textWidth,
   uncitedUnits,
   citationUnits,
+  shownMarkers,
   type InlineChart,
+  type MessagePart,
 } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
 import { tipPlacement } from "../src/chat/visual/VisualBlock.js";
 import { markdownHtml } from "../../server/src/artifacts/markdown.js";
-import { answerText, missingUnits } from "../../server/src/citations/checker.js";
+import { answerText, citationNote, missingUnits } from "../../server/src/citations/checker.js";
 
 /**
  * The same stored markdown in the app (react-markdown) and on the server's pages (micromark) — #265 review 2차: the
@@ -781,7 +783,9 @@ describe("review 9: one citation rule for drawings, task items, exact stacks, na
       const closes = markdownHtml(`${t}\`\`\``).includes('class="vz vz-stats"');
       const drawn = app(`${t}\`\`\``, true).includes('data-visual-state="drawn"');
       expect(closes, name).toBe(drawn);
+      // Both directions (review 10): pending exactly when the next line could still close the fence.
       if (closes) expect(app(t, true), name).toContain('data-state="pending"');
+      else expect(app(t, true), name).not.toContain('data-state="pending"');
     }
   });
 
@@ -829,5 +833,168 @@ describe("review 9: one citation rule for drawings, task items, exact stacks, na
     };
     expect(csv("강남점")).toContain("강남점");
     expect(csv("강남점")).not.toBe(csv("성수점"));
+  });
+});
+
+describe("review 10 (replan 2): judged on the visible text; chips and the check one set", () => {
+  const card = fence("stats", STAT);
+  const tool = { type: "tool_call", id: "t", name: "web_fetch", input: {} } as unknown as MessagePart;
+  const tx = (text: string) => ({ type: "text", text }) as MessagePart;
+  /** The answer on screen with a verified source [1]: chips drawn, and whether the card is marked. */
+  const observed = (parts: MessagePart[]) => {
+    const note = citationNote("r", parts, {
+      forRun: () => [
+        {
+          id: "r1",
+          n: 1,
+          status: "verified",
+          sourceId: "s1",
+          snippet: "통계 보고서 수치",
+          source: {
+            id: "s1",
+            title: "분기 통계",
+            site: "통계",
+            url: "https://example.org/report",
+            publishedAt: null,
+          },
+        },
+      ],
+    } as never)!;
+    const cite = {
+      numbers: new Set(note.markers.map((x) => x.n)),
+      markers: note.markers,
+      missing: note.missing,
+      markId: "r",
+      render: () => createElement("sup", { "data-chip": "yes" }),
+    };
+    let offset = 0;
+    const html = parts
+      .flatMap((p) => {
+        if (p.type !== "text") return [];
+        const x = renderToStaticMarkup(createElement(Markdown, { text: p.text, visual: true, offset, cite }));
+        offset += p.text.length;
+        return [x];
+      })
+      .join("");
+    return {
+      chips: (html.match(/data-chip/g) ?? []).length,
+      warning: /vz vz-stats cite-missing-block/.test(html),
+      drawn: html.includes('data-visual-state="drawn"'),
+    };
+  };
+
+  it("a `출처` line counts by what it shows: the word bold, or the word and its colon", () => {
+    for (const caption of [
+      "출처: 분기 통계 [1]",
+      "**출처:** 분기 통계 [1]",
+      "**출처**: 분기 통계 [1]",
+      "_출처_ : 분기 통계 [1]",
+    ]) {
+      const z = observed([tool, tx(`${card}\n${caption}`)]);
+      expect(z.drawn, caption).toBe(true);
+      expect(z.chips, caption).toBe(1);
+      expect(z.warning, caption).toBe(false);
+    }
+    // Still only a `출처` line: a `**참고**: … [1]` line under it does not cite the card.
+    expect(observed([tool, tx(`${card}\n**참고**: 분기 통계 [1]`)]).warning).toBe(true);
+  });
+
+  it("a link's address never cuts the sentence before a card (`?` in a query string)", () => {
+    for (const link of [
+      "[원문](https://example.org/report)",
+      "[원문](https://example.org/report?year=2026)",
+      "<https://example.org/a?b=1>",
+    ]) {
+      const z = observed([tool, tx(`분기 집계 [1] (${link}).\n\n${card}`)]);
+      expect(z.chips, link).toBe(1);
+      expect(z.warning, link).toBe(false);
+    }
+    // The last sentence is still the last one shown: an earlier sentence's marker does not cite the card.
+    expect(observed([tool, tx(`분기 집계 [1]. 지점별 값은 아래와 같다.\n\n${card}`)]).warning).toBe(true);
+  });
+
+  it("no chip inside a link (its text or an autolink's address), and the check agrees", () => {
+    for (const link of ["[분기 통계 [1]](https://example.org)", "<https://example.org/archives/[1]/>"]) {
+      const z = observed([tool, tx(`${card}\n출처: ${link}`)]);
+      expect(z.chips, link).toBe(0);
+      expect(z.warning, link).toBe(true);
+    }
+  });
+
+  it("entities beside a real marker: the real `[1]` is a chip, `&#91;2&#93;` is none", () => {
+    const z = observed([tool, tx(`${card}\n출처: 보고서 &#91;2&#93; 수치 [1]`)]);
+    expect(z.warning).toBe(false);
+    expect(z.chips).toBe(1);
+    const t = `${card}\n출처: 보고서 &#91;1&#93; \\[1\\] 수치`;
+    expect(shownMarkers(t)).toEqual([]);
+    expect(observed([tool, tx(t)]).warning).toBe(true);
+  });
+
+  it("a two-level list: pending exactly when the fence can still close (2 spaces ends it, 4 or 6 go on)", () => {
+    const head = "- 판매\n  - 지역별";
+    for (const [tail, canClose] of [
+      ["  > ", false],
+      ["    > ", true],
+      ["      > ", true],
+    ] as const) {
+      const t = [head, `    > \`\`\`stats`, `    > ${STAT}`, tail].join("\n");
+      expect(app(`${t}\`\`\``, true).includes('data-visual-state="drawn"'), tail).toBe(canClose);
+      expect(markdownHtml(`${t}\`\`\``).includes('class="vz vz-stats"'), tail).toBe(canClose);
+      expect(app(t, true).includes('data-state="pending"'), tail).toBe(canClose);
+    }
+  });
+
+  it("a single series is named in the drawing and its accessible name even when its axes are named", () => {
+    const render = (name: string) => {
+      const s = {
+        type: "scatter",
+        xLabel: "방문자 수",
+        yLabel: "매출",
+        unit: "만 원",
+        series: [
+          {
+            name,
+            points: [
+              { x: 10, y: 40 },
+              { x: 20, y: 50 },
+            ],
+          },
+        ],
+      } as unknown as InlineChart;
+      expect(parseVisualBlock("chart", JSON.stringify(s)).ok).toBe(true);
+      const l = chartLayout(s, 360);
+      const print = markdownHtml(fence("chart", JSON.stringify(s)))
+        .split("<details")[0]!
+        .replace(/<title>[\s\S]*?<\/title>/g, "");
+      return { svg: svgMarkup(l, () => "#222", { background: "#fff" }), print, label: l.label };
+    };
+    const a = render("강남점");
+    const b = render("성수점");
+    expect(a.svg).not.toBe(b.svg);
+    expect(a.svg).toContain("강남점");
+    expect(a.print).toContain("강남점");
+    expect(a.label).toContain("강남점");
+    // A bar chart too; a value axis already saying the series' name is not repeated.
+    const bar = { ...chart("bar", [1, 2]), yLabel: "매출" } as InlineChart;
+    expect(chartLayout(bar, 360).label).toContain("실적");
+    const same = { ...chart("bar", [1, 2]), yLabel: "실적" } as InlineChart;
+    expect(chartLayout(same, 360).label.startsWith("실적 — ")).toBe(false);
+  });
+
+  it("a stack's top tick covers its exact total (`20000000 + 40000000 + 1e-9`)", () => {
+    const vs = [20000000, 40000000, 1e-9];
+    const s = {
+      type: "stacked",
+      labels: ["합계"],
+      series: vs.map((x, i) => ({ name: `계열${i}`, values: [x] })),
+    } as unknown as InlineChart;
+    expect(parseVisualBlock("chart", JSON.stringify(s)).ok).toBe(true);
+    const l = chartLayout(s, 360);
+    expect(l.hits[0]!.tip.rows.at(-1)!.value).toBe("60,000,000.000000001");
+    const top = String(l.axes[0]!.ticks.at(-1)!);
+    const [int, frac = ""] = top.split(".");
+    expect(
+      BigInt(int!) * 1000000000n + BigInt(frac.padEnd(9, "0").slice(0, 9) || "0"),
+    ).toBeGreaterThanOrEqual(60000000000000001n);
   });
 });

@@ -216,8 +216,8 @@ function consumed(stack: readonly Container[], line: string, rest = true): numbe
     const base = col;
     if (c.kind === "list") {
       while (i < line.length && col - base < c.col && (line[i] === " " || line[i] === "\t")) adv();
-      if (i === line.length) return Infinity;
-      if (col - base < c.col) return null;
+      // Still inside its indentation (#265 review 10: an indentation consumed exactly goes on to the next container).
+      if (col - base < c.col) return i === line.length ? Infinity : null;
     } else {
       while (i < line.length && line[i] === " " && col - base < 3) adv();
       if (i === line.length) return Infinity;
