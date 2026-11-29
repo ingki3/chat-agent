@@ -218,7 +218,7 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   const tag = crypto.randomUUID().slice(0, 8);
   const made: { title: string; conv: string }[] = [];
   for (const [i, kind, body] of [
-    [1, "markdown", "# 메모"],
+    [1, "markdown", `# 메모 본문 ${tag}`],
     [2, "table", JSON.stringify({ columns: ["이름"], rows: [["값"]] })],
   ] as const) {
     const conv = await newConversation(page.request, baseURL!, `목록 대화 ${i} ${tag}`);
@@ -284,7 +284,9 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   await expect(son.getByRole("alert")).toHaveText("이 아티팩트를 볼 권한이 없어요.");
   await expect(son.getByTestId("artifact-frame")).toHaveCount(0);
   await expect(son.getByTestId("artifact-text")).toHaveCount(0);
-  await expect(son.getByText("메모")).toHaveCount(0);
+  // Its body is nowhere on the page. Matched on the body's own words (unique to this test), not on "메모": other
+  // tests share their own artifacts with the family, and their titles rightly show in SON's sidebar (#270).
+  await expect(son.locator("body")).not.toContainText(`메모 본문 ${tag}`);
   await ctx.close();
 });
 
