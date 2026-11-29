@@ -187,6 +187,33 @@ export const CITATION_SCENARIOS = {
     ].join("\n"),
   },
   /**
+   * A diagram among citations (#200): a cited paragraph, a mermaid block whose source holds a `[1]` (code — never a
+   * citation), a wide table without citations and an uncited claim. The marker stays in the diagram's source.
+   */
+  diagram: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "cite", input: { sourceId: "$0.sourceId", snippet: "메모리 가격 회복이 증가를 이끌었다" } },
+    ],
+    answer: [
+      "## 수출 흐름",
+      "",
+      "10월 반도체 수출은 메모리 가격 회복 덕에 늘었어요[1].",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      '  A["메모리 가격 회복 [1]"] --> B["반도체 수출 증가"]',
+      '  B --> C["연말 전망"]',
+      "```",
+      "",
+      "| 품목 | 1월 | 2월 | 3월 | 4월 | 5월 | 6월 | 7월 | 8월 | 9월 | 10월 | 11월 | 12월 |",
+      "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+      "| 메모리 반도체 수출액 | 100억 | 102억 | 104억 | 106억 | 108억 | 110억 | 112억 | 114억 | 116억 | 118억 | 120억 | 122억 |",
+      "",
+      "미국 수출 비중이 가장 컸어요.",
+    ].join("\n"),
+  },
+  /**
    * A follow-up that cites pages fetched in an earlier answer of the same conversation (after `conflict`): found
    * with sources_list, checked again against the stored text. `[3]` was never cited in this answer.
    */
