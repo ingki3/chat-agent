@@ -1,12 +1,14 @@
-import { CITATION_MISSING_MARK, type CitationNotePart, type TextRange } from "@agentlee/shared";
+import { CITATION_MISSING_MARK, shownTokens, type CitationNotePart, type TextRange } from "@agentlee/shared";
 import { ADJACENT } from "./segments.js";
 
 /**
  * Citation markers inside the markdown renderer (#25 on #78's message view). A rehype plugin turns each `[n]` in
  * ordinary text into `<sup data-cite-n="n">` — only for the numbers the server listed as markers of this answer and,
  * given the block's source (`at`), only at the server's marker positions, mapped through the text node's source
- * position (#202 review 3·4차 — an `[n]` that cannot be mapped stays text), never in text without a source
- * position (KaTeX's output), never inside code (`pre`, `code`) and never in a link (a link's `[n]` is markup, not text, by then). Markers side
+ * position (#202 review 3·4차 — an `[n]` that cannot be mapped stays text) by the shared rule `shownTokens` (#265
+ * replan 2 — the citation check of a drawn chart or card counts exactly these), never in text without a source
+ * position (KaTeX's output), never inside code (`pre`, `code`) and never in a link (`a` — a link's text or an
+ * autolink's address, as the server excludes them). Markers side
  * by side (`[1][3]`, spaces allowed between) become one `sup` (`data-cite-n="1,3"`, #150). The `sup` is then drawn
  * as the citation chip by the renderer's `sup` component.
  */
@@ -36,20 +38,15 @@ export function rehypeCitationMarkers(
     const s = startOf(node);
     if (s === undefined) return [node];
     const e = endOf(node) ?? s;
-    // The node's [n] by the server's positions (review 4차): the k-th `[n]` of the rendered text is the k-th `[n]`
-    // of its source when both have the same `[n]` in the same order (entities decoded elsewhere in the text do not
-    // move them); then only those at a server marker position are chips. Text that does not map this way: none.
+    // The node's [n] by the server's positions (review 4차): each `[n]` written as such in its source (`shownTokens`
+    // — an entity or an escape beside it moves nothing, and is no chip itself); then only those at a server marker
+    // position are chips. Text whose source is not given: none.
     let allowed: ReadonlySet<number> | undefined;
     if (at) {
-      const src = [...(at.source?.slice(s, e) ?? "").matchAll(MARKER)];
-      const shown = [...value.matchAll(MARKER)];
-      if (!at.source || src.length !== shown.length || src.some((m, k) => m[0] !== shown[k]![0]))
-        return [node];
+      if (!at.source) return [node];
       allowed = new Set(
-        shown.flatMap((m, k) =>
-          at.markers.some((x) => x.n === Number(m[1]) && x.start === at.offset + s + src[k]!.index)
-            ? [m.index]
-            : [],
+        shownTokens(at.source.slice(s, e), value).flatMap((t) =>
+          at.markers.some((x) => x.n === t.n && x.start === at.offset + s + t.start) ? [t.index] : [],
         ),
       );
     }
@@ -81,7 +78,11 @@ export function rehypeCitationMarkers(
     return out;
   };
   const walk = (node: Hast) => {
-    if (node.type === "element" && (node.tagName === "pre" || node.tagName === "code")) return;
+    if (
+      node.type === "element" &&
+      (node.tagName === "pre" || node.tagName === "code" || node.tagName === "a")
+    )
+      return;
     if (!node.children) return;
     node.children = node.children.flatMap((c) => (c.type === "text" ? split(c) : (walk(c), [c])));
   };
@@ -93,7 +94,7 @@ export const markerNumbers = (note: CitationNotePart): ReadonlySet<number> =>
   new Set(note.markers.map((m) => m.n));
 
 /** The elements a paragraph of the answer becomes: what a missing-citation range marks (#202). */
-const MARKABLE = new Set(["p", "li", "table", "blockquote"]);
+const MARKABLE = new Set(["p", "li", "table", "blockquote", "pre"]);
 const NESTED = new Set(["ul", "ol", "table", "blockquote", "pre", "div"]);
 
 /** The small ⚠️ at the end of a marked paragraph. */
@@ -145,7 +146,8 @@ export function rehypeMissingMarks(
     props.className = [...(Array.isArray(cls) ? (cls as unknown[]) : cls ? [cls] : []), "cite-missing-block"];
     if (!isOurs(i)) return; // the bar only: the range's target is where it starts
     targetProps(props);
-    if (el.tagName === "table") return;
+    // A table's ⚠️ is drawn by the table component; a code block's (a drawn chart or card, #265) by the drawing.
+    if (el.tagName === "table" || el.tagName === "pre") return;
     const kids = (el.children ??= []);
     // The ⚠️ at the end of the element's own text: the last paragraph of this range before any nested block, or
     // right before the nested block.
@@ -164,7 +166,9 @@ export function rehypeMissingMarks(
       for (const c of node.children ?? []) {
         if (c.type !== "element") continue;
         const at = startOf(c);
-        const i = MARKABLE.has(c.tagName ?? "") && at !== undefined ? rangeAt(offset + at) : -1;
+        // A callout's title is a paragraph too where it was one (an older note's range of `[!NOTE]`, #265).
+        const markable = MARKABLE.has(c.tagName ?? "") || c.properties?.dataCalloutTitle !== undefined;
+        const i = markable && at !== undefined ? rangeAt(offset + at) : -1;
         if (i !== -1 && !claimed.has(i)) {
           claimed.add(i);
           mark(c, i);

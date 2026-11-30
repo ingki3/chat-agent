@@ -51,17 +51,8 @@ export const RENDER_TIMEOUT_MS = 10_000;
 /** How long starting the frame (fetching the bundle, running it) may take. */
 export const START_TIMEOUT_MS = 30_000;
 
-/**
- * Whether a fenced code block is finished, judged with the markdown parser's own result: `markdown` is the code
- * node's source span (fence lines and any container prefixes included), `value` the code it holds. Without a
- * closing fence the span is the opening line plus the code's lines; with one, one line more. An indented
- * "```" or a "> ```" outside a block quote stays code content, so it never counts as closing.
- */
-export function fenceClosed(markdown: string, value: string): boolean {
-  const span = markdown.replace(/\n$/, "").split("\n").length;
-  const code = value === "" ? 0 : value.split("\n").length;
-  return span === code + 2;
-}
+/** Whether a fenced code block is finished (moved to `@agentlee/shared` for #265: the server and the citation check use it). */
+export { fenceClosed } from "@agentlee/shared";
 
 export type SvgImage = { svg: string; width: number; height: number };
 

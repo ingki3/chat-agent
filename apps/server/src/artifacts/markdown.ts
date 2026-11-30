@@ -1,6 +1,7 @@
 import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
+import { visualHtmlExtension } from "./visual.js";
 
 /**
  * A markdown artifact as HTML, made by the server (#172): the served original (`/a/:id/v/:ver/raw`) and the PDF
@@ -10,7 +11,9 @@ import { math, mathHtml } from "micromark-extension-math";
  *   `<script>` or `<img onerror=…>` are inert text;
  * - link URLs are limited to safe protocols (`allowDangerousProtocol` off: `javascript:`, `data:` … become empty);
  * - images become links (no request to wherever the markdown points — the CSP refuses them anyway);
- * - math is KaTeX as MathML only (no stylesheet needed), with `trust: false` (no `\href`, `\url`, `\html…`).
+ * - math is KaTeX as MathML only (no stylesheet needed), with `trust: false` (no `\href`, `\url`, `\html…`);
+ * - charts, cards and callouts (#265) are drawn from their fenced blocks and quotes (`visual.ts`, styles
+ *   `VISUAL_STYLE`); a block that is not drawn stays code with its reason.
  * The page around it has no script (`serve.ts`).
  */
 export function markdownHtml(markdown: string): string {
@@ -21,6 +24,7 @@ export function markdownHtml(markdown: string): string {
     htmlExtensions: [
       gfmHtml(),
       mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
+      visualHtmlExtension(markdown),
     ],
   });
   // Every `<img` in the output is micromark's own (raw HTML is escaped), with its attributes escaped.

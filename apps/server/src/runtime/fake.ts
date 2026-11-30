@@ -54,7 +54,8 @@ import {
  *   /md               markdown sample: GFM table, code blocks, KaTeX math, links (#14)
  *   /xss              hostile markup that must never run (#14)
  *   /mdecho           (next lines: markdown) answers exactly that markdown, a few characters at a time; a line
- *                     `@@pause@@` is not sent but waits 1.5 s there (a diagram half-streamed, #182)
+ *                     `@@pause@@` is not sent but waits 1.5 s there (a diagram half-streamed, #182); a line
+ *                     `@@tool@@` is a 1.5 s tool call there (the answer's text in two parts, #265)
  *   /secrettool       a tool call whose input and output carry secret-looking fields (#14)
  *   /cite <scenario>   real calls of our web and citation tools on the fixture pages (`fake-citations.ts`:
  *                     conflict, insufficient, partial, advice, reuse) and the scenario's answer with `[n]` markers: the run
@@ -158,17 +159,24 @@ function artifactSteps(t: string): FakeStep[] | undefined {
       { text: "다 고쳤어요." },
     ];
   }
-  const created = /^\/artifact(-slow)?\s+(\w+)\s+(.+)$/.exec(head);
+  // `/artifact code:chart <title>`: a code artifact in that language (#265: a ```chart language stays code there).
+  const created = /^\/artifact(-slow)?\s+(\w+)(?::([a-z0-9+#._-]+))?\s+(.+)$/.exec(head);
   if (created) {
     const slow = !!created[1];
     const kind = created[2]!;
-    const title = created[3]!;
+    const language = created[3];
+    const title = created[4]!;
     const field = ["chart", "table", "document"].includes(kind) ? kind : "content";
     return [
       { text: "아티팩트를 만들게요. " },
       {
         call: "artifact_create",
-        input: { kind, title, [field]: field === "content" ? body : json(body) },
+        input: {
+          kind,
+          title,
+          [field]: field === "content" ? body : json(body),
+          ...(language ? { language } : {}),
+        },
       },
       // `/artifact-slow`: the reply goes on for a few seconds after the artifact exists (#28: an open page joins
       // the run while it is still streaming).
@@ -419,15 +427,36 @@ export function scheduleSteps(t: string): FakeStep[] | undefined {
 /** The turn's text without the server's attachment marker lines (#149): scripts match the typed text. */
 const typedText = (text: string) => text.replace(/(?:\n*\[첨부 파일: [^\n]*\])+\s*$/u, "");
 
-/** `/mdecho`: the markdown streamed 12 characters at a time, waiting 1.5 s at each `@@pause@@` line. */
+/**
+ * `/mdecho`: the markdown streamed 12 characters at a time, waiting 1.5 s at each `@@pause@@` line; a `@@tool@@` line
+ * is a tool call there instead (1.5 s — the text before and after it are two text parts, #265 R5).
+ */
 function mdEchoSteps(body: string): FakeStep[] {
   const steps: FakeStep[] = [];
-  body.split("\n@@pause@@\n").forEach((part, i, all) => {
-    const text = i < all.length - 1 ? `${part}\n` : part;
+  const emit = (text: string) => {
     for (let at = 0; at < text.length; at += 12)
       steps.push({ text: text.slice(at, at + 12) }, { delayMs: 10 });
-    if (i < all.length - 1) steps.push({ delayMs: 1500 });
-  });
+  };
+  let buf = "";
+  let owed = false; // a line break before the next line
+  for (const line of body.split("\n")) {
+    if (line === "@@pause@@") {
+      // The line break before the pause is sent before it (a fence line arrives whole).
+      emit(owed ? `${buf}\n` : buf);
+      buf = "";
+      owed = false;
+      steps.push({ delayMs: 1500 });
+    } else if (line === "@@tool@@") {
+      emit(buf);
+      buf = "";
+      owed = false;
+      steps.push({ tool: "mdecho_wait", ms: 1500, input: {} });
+    } else {
+      buf += (owed ? "\n" : "") + line;
+      owed = true;
+    }
+  }
+  emit(buf);
   return steps;
 }
 

@@ -1,12 +1,14 @@
 import crypto from "node:crypto";
 import {
   ARTIFACT_ESCAPE_MESSAGE,
+  csvText,
   type ArtifactKind,
   type ChartSeries,
   type ChartSpec,
   type TableData,
 } from "@agentlee/shared";
 import { MARKDOWN_STYLE, markdownHtml } from "./markdown.js";
+import { VISUAL_STYLE } from "./visual.js";
 
 /**
  * How an artifact version is served (#27, PRD FR-6.5, docs/decisions/isolation.md "아티팩트 서빙").
@@ -503,13 +505,8 @@ export function tableHtml(t: TableData): string {
  * `= + - @` or a tab/CR is prefixed with `'`, so a spreadsheet does not run it as a formula (CSV injection).
  */
 export function tableCsv(t: TableData): string {
-  const cell = (v: string | number | null) => {
-    if (v === null) return "";
-    let s = String(v);
-    if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-  return `\uFEFF${[t.columns, ...t.rows].map((r) => r.map(cell).join(",")).join("\r\n")}\r\n`;
+  // The same writer as an answer chart's "CSV 저장" (#265, `@agentlee/shared`).
+  return csvText(t.columns, t.rows);
 }
 
 /** `csp`: the policies to send, one `Content-Security-Policy` header each (all are enforced). */
@@ -569,7 +566,7 @@ export function serveVersion(
             : kind === "markdown"
               ? page(
                   title,
-                  `<style>${MARKDOWN_STYLE}</style><article class="md">${markdownHtml(content)}</article>`,
+                  `<style>${MARKDOWN_STYLE}${VISUAL_STYLE}</style><article class="md">${markdownHtml(content)}</article>`,
                 )
               : page(
                   title,

@@ -192,6 +192,24 @@ function expectScenario(name: CitationScenarioName | "reuse-fresh", r: Result, l
         "2026. 올해도 증가가 이어질 것으로 예상돼요",
       ]);
       break;
+    case "visual": {
+      // #265: the cited chart and card are not flagged; the uncited sentence and the chart after it are — the chart
+      // as one unit, its JSON's `[1]` no marker. Notes say how their ranges were cut (`units: 3`).
+      expect(statuses(r), label).toEqual([
+        [1, "verified"],
+        [2, "verified"],
+      ]);
+      const missing = missingText(r)!;
+      expect(missing[0], label).toBe("월별로 보면 이래요.");
+      expect(missing[1], label).toMatch(/^```chart\n\{"type":"line"[\s\S]*\n```$/);
+      expect(missing, label).toHaveLength(2);
+      expect(
+        r.note!.markers.map((m) => m.n),
+        label,
+      ).toEqual([1, 2, 2, 1]);
+      expect(r.note!.units, label).toBe(3);
+      break;
+    }
     case "reuse":
       // Pages of the earlier answer, checked again; [3] was never cited in this answer.
       expect(statuses(r), label).toEqual([
@@ -511,11 +529,11 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     const c = app.conversations!.create(f.users.owner.id);
     // The owner has the finance tools too (finance@5): the research section is what is looked at.
     const sections = (r: Result) => r.run.instructions!.split(",").filter((s) => !s.startsWith("finance@"));
-    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@11"]);
+    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@12"]);
     const on = await api(f.cookies.owner, "PATCH", `/api/conversations/${c.id}`, { researchMode: true });
     expect(on.statusCode).toBe(200);
     expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual([
-      "common@11",
+      "common@12",
       "research@4",
     ]);
     const prompt = rt.systemPrompts.at(-1)!;
@@ -523,7 +541,7 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     expect(prompt).toContain("`cite`(첨부 파일은 `file_cite`)로 검증한 표시");
     expect(prompt).toContain("`sources_list`");
     await api(f.cookies.owner, "PATCH", `/api/conversations/${c.id}`, { researchMode: false });
-    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@11"]);
+    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@12"]);
     expect(rt.systemPrompts.at(-1)).not.toContain("# 자료 조사 모드");
   });
 
@@ -681,7 +699,7 @@ describe("the same citation scenarios in both runtimes (#25 completion criterion
       const recap = await send(f.cookies.owner, recapConv.id, "/cite recap", rt);
       expectScenario("recap", recap, `${rt} recap`);
       const rest = [recap];
-      for (const name of ["insufficient", "partial", "advice", "many"] as const) {
+      for (const name of ["insufficient", "partial", "advice", "many", "visual"] as const) {
         const conv = app.conversations!.create(f.users.owner.id);
         if (name === "many") await send(f.cookies.owner, conv.id, "/cite fetchmany", rt);
         const r = await send(f.cookies.owner, conv.id, `/cite ${name}`, rt);

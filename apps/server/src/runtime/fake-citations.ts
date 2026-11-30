@@ -253,6 +253,51 @@ export const CITATION_SCENARIOS = {
     ].join("\n"),
   },
   /**
+   * Charts and cards among citations (#265): a chart cited by the sentence right before it, a number card by the
+   * `출처:` line right after it (behind a lead-in), a callout cited inside, and a line chart whose JSON holds a `[1]`
+   * (code — never a citation) after an uncited sentence: that sentence and the chart, as one unit, are flagged.
+   */
+  visual: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "cite", input: { sourceId: "$0.sourceId", snippet: "메모리 가격 회복이 증가를 이끌었다" } },
+      {
+        tool: "cite",
+        input: {
+          sourceId: "$0.sourceId",
+          snippet:
+            "산업통상자원부는 10일 10월 반도체 수출이 전년 같은 달보다 32% 늘어난 142억 달러로 집계됐다고 밝혔다.",
+        },
+      },
+    ],
+    answer: [
+      "## 10월 반도체 수출",
+      "",
+      "10월 수출은 메모리 가격 회복 덕에 늘었어요[1]. 증가율은 아래와 같아요[2].",
+      "",
+      "```chart",
+      '{"type":"bar","title":"10월 반도체 수출 증가율","labels":["10월"],"series":[{"name":"증가율","values":[32]}],"unit":"%"}',
+      "```",
+      "",
+      "핵심 수치만 모으면 이래요:",
+      "",
+      "```stats",
+      '{"items":[{"label":"수출액","value":142,"unit":"억 달러"},{"label":"증가율","value":32,"unit":"%","trend":"up"}]}',
+      "```",
+      "",
+      "출처: 가나다 신문[2]",
+      "",
+      "> [!NOTE]",
+      "> 메모리 가격 회복이 증가를 이끌었어요[1].",
+      "",
+      "월별로 보면 이래요.",
+      "",
+      "```chart",
+      '{"type":"line","title":"월별 추이 [1]","labels":["8월","9월","10월"],"series":[{"name":"수출","values":[120,null,142]}],"unit":"억 달러"}',
+      "```",
+    ].join("\n"),
+  },
+  /**
    * A follow-up that cites pages fetched in an earlier answer of the same conversation (after `conflict`): found
    * with sources_list, checked again against the stored text. `[3]` was never cited in this answer.
    */

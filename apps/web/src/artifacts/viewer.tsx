@@ -471,7 +471,7 @@ function TextBody({
   const text = kind === "markdown" ? content : fenced(content, lang);
   return (
     <div className="artifact-doc" data-testid="artifact-text" data-kind={kind} data-version={version}>
-      <RichText text={text} />
+      <RichText text={text} visual={kind === "markdown"} />
     </div>
   );
 }

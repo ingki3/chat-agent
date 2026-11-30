@@ -896,7 +896,7 @@ const AssistantMessage = memo(function AssistantMessage({
             : null}
         </div>
       ))}
-      <Parts parts={parts} streaming={streaming} />
+      <Parts parts={parts} streaming={streaming} visual />
       {streaming && (
         <div className="row small muted generating" role="status">
           <span className={`dot ${dotClass(m.runtime)}`} />

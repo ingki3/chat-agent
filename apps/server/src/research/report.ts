@@ -167,7 +167,8 @@ const HELD = /\u0000(\d{1,3})\u0000/g;
 export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitation>): CleanResult {
   // eslint-disable-next-line no-control-regex -- NUL marks the held markers below: never one of the writer's own
   const src = text.replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
-  const units = citationUnits(src);
+  // The units as before #265 (R4): a report is not drawn with charts or callouts, its cleanup must not change.
+  const units = citationUnits(src, [0], new Set(), { visual: false });
   // Written markers only: inside the parser's plain text — never a link's label or address, an autolink, or code.
   const plain = plainTextRanges(src);
   const markers = citationMarkers(src, units).filter((m) =>

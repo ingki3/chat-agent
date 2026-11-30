@@ -299,7 +299,7 @@ export function SharedViewPage({ id }: { id: string }) {
           <ol className="shared-messages">
             {d.messages.map((m) => (
               <li key={m.id} className={`msg ${m.role}`} data-testid="shared-message">
-                <Parts parts={m.parts as PublicPart[]} />
+                <Parts parts={m.parts as PublicPart[]} visual={m.role === "assistant"} />
               </li>
             ))}
           </ol>

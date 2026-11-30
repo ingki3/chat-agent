@@ -1,15 +1,8 @@
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CopyButton } from "./CopyButton.js";
 import { DiagramFixContext } from "./diagram-fix.js";
+import { useDark } from "./visual/dark.js";
+import { saveBlob, savePng as savePngFile } from "./visual/save.js";
 import {
   cached,
   diagramPalette,
@@ -29,25 +22,7 @@ import {
  * A diagram that cannot be drawn stays a code block with a notice — and in a conversation, "다이어그램 고치기".
  */
 
-// ---- dark mode: the app's choice (data-theme) or the system's ----
-const DARK_QUERY = "(prefers-color-scheme: dark)";
-function isDark(): boolean {
-  const t = document.documentElement.getAttribute("data-theme");
-  if (t === "dark") return true;
-  if (t === "light") return false;
-  return typeof matchMedia === "function" && matchMedia(DARK_QUERY).matches;
-}
-function subscribeDark(onChange: () => void) {
-  const mo = new MutationObserver(onChange);
-  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-  const mq = typeof matchMedia === "function" ? matchMedia(DARK_QUERY) : null;
-  mq?.addEventListener("change", onChange);
-  return () => {
-    mo.disconnect();
-    mq?.removeEventListener("change", onChange);
-  };
-}
-export const useDark = () => useSyncExternalStore(subscribeDark, isDark, () => false);
+export { useDark } from "./visual/dark.js";
 
 // ---- blob URLs of the images: one per SVG, released when no block shows it any more ----
 const urls = new Map<string, { url: string; refs: number; timer?: ReturnType<typeof setTimeout> }>();
@@ -92,46 +67,9 @@ function useSvgUrl(svg: string): string {
   return url;
 }
 
-/** Saves a blob as a file (a temporary link; its object URL is released right after). */
-function saveBlob(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
-
-const MAX_CANVAS = 8192;
-/**
- * The diagram as a PNG (twice its size, on `background` — the panel colour of the theme the picture was drawn with,
- * not the current one: right after a theme switch the old picture is still shown), drawn from the image — not from
- * the SVG text.
- */
-async function savePng(url: string, img: SvgImage, background: string): Promise<boolean> {
-  try {
-    const el = new Image();
-    el.src = url;
-    await el.decode();
-    const scale = Math.min(2, MAX_CANVAS / img.width, MAX_CANVAS / img.height);
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(img.width * scale));
-    canvas.height = Math.max(1, Math.round(img.height * scale));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return false;
-    ctx.fillStyle = background;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob) return false;
-    saveBlob(blob, "diagram.png");
-    return true;
-  } catch {
-    return false;
-  }
-}
+/** The diagram as a PNG (#200): twice its size on the panel colour of the theme it was drawn with. */
+const savePng = (url: string, img: SvgImage, background: string) =>
+  savePngFile(url, img, background, "diagram.png");
 
 /**
  * The background under a shown picture (#200 review): the panel colour of the theme it was drawn with. The SVG is

@@ -1,7 +1,18 @@
+import { DIAGRAM_FONT, diagramPalette, seriesColors } from "@agentlee/shared/visual-palette";
+
 /**
  * What the app and the diagram frame (#182, `src/mermaid-frame/main.ts`) share: limits, the mermaid config, source
  * cleaning and the error text. No DOM and no mermaid here — the frame bundles this module, the app imports it too.
+ * The palette is the app's (#200), kept in `@agentlee/shared` since #265 (answer charts and the server's pages use it
+ * too) — imported from its own entry, so the frame bundles only the colours.
  */
+export {
+  DIAGRAM_FONT,
+  DIAGRAM_PALETTE,
+  diagramPalette,
+  seriesColors,
+  type DiagramPalette,
+} from "@agentlee/shared/visual-palette";
 
 /** Longest source drawn (characters); a longer one stays a code block with a notice. */
 export const MAX_SOURCE = 20_000;
@@ -9,10 +20,6 @@ export const MAX_SOURCE = 20_000;
 export const MAX_SVG = 2_000_000;
 /** Error text sent with "다이어그램 고치기" (and from the frame) is cut to this. */
 export const MAX_FIX_ERROR = 500;
-
-/** Korean-friendly fonts (the system ones — an SVG shown as an image cannot use the page's web fonts). */
-export const DIAGRAM_FONT =
-  '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif';
 
 /** The frame's answer when mermaid still finds a config in the cleaned source (see the frame). */
 export const CONFIG_REFUSED =
@@ -65,97 +72,6 @@ export function errorText(e: unknown): string {
           : String(e);
   const t = raw.replace(/\r\n?/g, "\n").trim() || "알 수 없는 오류";
   return t.length > MAX_FIX_ERROR ? `${t.slice(0, MAX_FIX_ERROR)}…` : t;
-}
-
-/** The colours a diagram uses, by token name (camelCase: `accentWeak` = `--accent-weak`). */
-export type DiagramPalette = Readonly<
-  Record<
-    | "bg"
-    | "panel"
-    | "line"
-    | "fg"
-    | "muted"
-    | "accent"
-    | "accentWeak"
-    | "chip"
-    | "ok"
-    | "warn"
-    | "warnWeak"
-    | "error"
-    | "errorWeak",
-    string
-  >
->;
-
-/**
- * The app's colours (#200), the same values as the tokens of `styles.css` (`:root` and the two dark blocks — a unit
- * test compares them): the frame is another origin and cannot read the page's CSS variables, so they are written out
- * here. Keys are the token names in camelCase (`accentWeak` = `--accent-weak`).
- */
-export const DIAGRAM_PALETTE: { readonly light: DiagramPalette; readonly dark: DiagramPalette } = {
-  light: {
-    bg: "#f7f6f3",
-    panel: "#ffffff",
-    line: "#dedad2",
-    fg: "#23211d",
-    muted: "#6f6a60",
-    accent: "#2f5d8a",
-    accentWeak: "#e3ecf5",
-    chip: "#ece9e2",
-    ok: "#2e7d4f",
-    warn: "#a2581a",
-    warnWeak: "#fbeedd",
-    error: "#b3261e",
-    errorWeak: "#fbe4e2",
-  },
-  dark: {
-    bg: "#1d1c1a",
-    panel: "#262522",
-    line: "#3a3833",
-    fg: "#ecebe7",
-    muted: "#a09b90",
-    accent: "#7fb0e0",
-    accentWeak: "#24323f",
-    chip: "#33312d",
-    ok: "#6cc08f",
-    warn: "#e3a066",
-    warnWeak: "#3a2b1d",
-    error: "#f08b84",
-    errorWeak: "#3d2220",
-  },
-};
-
-/** The palette a drawing of this theme uses (the PNG background of a saved picture comes from it too). */
-export const diagramPalette = (dark: boolean): DiagramPalette =>
-  dark ? DIAGRAM_PALETTE.dark : DIAGRAM_PALETTE.light;
-
-/** The halfway colour of two `#rrggbb` colours. */
-function mix(a: string, b: string): string {
-  const ch = (h: string, i: number) => parseInt(h.slice(1 + i * 2, 3 + i * 2), 16);
-  return `#${[0, 1, 2]
-    .map((i) =>
-      Math.round((ch(a, i) + ch(b, i)) / 2)
-        .toString(16)
-        .padStart(2, "0"),
-    )
-    .join("")}`;
-}
-
-/**
- * Twelve series colours (pie slices — mermaid's pie uses twelve —, mindmap branches, timeline sections) from the app's:
- * accent, warn, ok, error, muted, the halfway colours of three pairs of them, and the first four halfway to the text
- * colour (darker on light, lighter on dark). Each one carries text in the panel colour at 4.5:1 or more (unit test).
- */
-export function seriesColors(p: DiagramPalette): string[] {
-  const base = [p.accent, p.warn, p.ok, p.error];
-  return [
-    ...base,
-    p.muted,
-    mix(p.accent, p.ok),
-    mix(p.accent, p.error),
-    mix(p.warn, p.ok),
-    ...base.map((c) => mix(c, p.fg)),
-  ];
 }
 
 /** mermaid's `base` theme filled in with the app's colours. */
