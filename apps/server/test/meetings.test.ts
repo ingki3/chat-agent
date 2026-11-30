@@ -2800,3 +2800,238 @@ describe("review r6 contracts (replan 3)", () => {
     expect((performance.now() - t0) / 5).toBeLessThan(1000);
   });
 });
+
+/** Review round 7 of PR #274 (Codex's tests, ported). */
+describe("review r7 contracts", () => {
+  function register(value: string) {
+    knownSecrets.add(value);
+    closers.push(() => knownSecrets.remove(value));
+  }
+  async function observation(t: Awaited<ReturnType<typeof start>>, id: string) {
+    const db = t.app
+      .meetings!.pieces(id)
+      .flatMap((p) => p.segments ?? [])
+      .map((x) => x.text)
+      .join("");
+    const api = (await t.segments(id)).map((x) => x.text).join("");
+    return { db, api };
+  }
+
+  it("P2: a value registered in earlier, stored speech leaves neither the rows nor the WAL / database file", async () => {
+    const { openDb, runMigrations } = await import("../src/db/client.js");
+    const file = path.join(tmp(), "test.sqlite");
+    const db = openDb(file);
+    runMigrations(db);
+    closers.push(() => db.$client.close());
+    const key = "SampleMeetingR7TokenWal";
+    const raw = `서두 ${key} 마침${"가".repeat(350)}`;
+    const t = await start({ db, script: { texts: { 100: raw } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.storedRescrub!.idle();
+    const disk = () =>
+      [file, `${file}-wal`].map((p) => fs.existsSync(p) && fs.readFileSync(p).includes(Buffer.from(key)));
+    expect((await observation(t, id)).db).toContain(key);
+    expect(disk().includes(true)).toBe(true);
+    register(key);
+    // The synchronous step masked the rows at once, and asked for the clean-up in the same transaction.
+    expect((await observation(t, id)).db).not.toContain(key);
+    expect(
+      t.db.$client.prepare("select value from settings where key = 'secrets.file_cleanup_pending'").get(),
+    ).toBeTruthy();
+    await t.app.storedRescrub!.idle();
+    const settled = await observation(t, id);
+    expect([settled.db.includes(key), settled.api.includes(key)]).toEqual([false, false]);
+    expect(disk()).toEqual([false, false]);
+  });
+
+  it("P3: a registration write that fails while a piece is being transcribed stops intake and that piece's storing", async () => {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const value = "SampleMeetingR7TokenStop";
+    const first = `앞 ${value} 끝${"가".repeat(300)}`;
+    const s = scripted({ texts: { 100: first, 200: "다음 발언", 300: "추가 조각" } });
+    let count = 0;
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async transcribe(job, signal) {
+          if (++count === 2) {
+            enter();
+            await gate;
+          }
+          return s.runner.transcribe(job, signal);
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.storedRescrub!.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await entered;
+    let putCode: number;
+    try {
+      t.db.$client.exec(
+        "CREATE TEMP TRIGGER fail_reg BEFORE UPDATE OF segments ON meeting_pieces BEGIN SELECT RAISE(ABORT,'local write failure'); END",
+      );
+      register(value);
+      t.db.$client.exec("DROP TRIGGER fail_reg");
+      await new Promise<void>((r) => setImmediate(r));
+      putCode = (await t.put(id, 3, piece(SPEECH(300)), { session: m.recorderSession })).statusCode;
+    } finally {
+      release();
+    }
+    await t.idle();
+    const v = await t.view(id);
+    const result = await observation(t, id);
+    expect([v.status, v.errorCode, putCode, result.api.includes("다음 발언")]).toEqual([
+      "stopped",
+      "meeting_storage_failed",
+      409,
+      false,
+    ]);
+    expect(result.api.startsWith("앞 [숨김]")).toBe(true);
+    expect(result.db).not.toContain(value);
+  });
+
+  it("P3: masks found at registration survive its failed write while a later transcription runs", async () => {
+    let enter!: () => void;
+    let release!: () => void;
+    let calls = 0;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const block = "ABCDEFGH";
+    const key = block.repeat(2);
+    const raw = `서두${block.repeat(3)}${"나".repeat(112)}`;
+    const s = scripted({ texts: { 100: raw, 200: "다".repeat(180) } });
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async transcribe(job, signal) {
+          if (++calls === 2) {
+            enter();
+            await gate;
+          }
+          return s.runner.transcribe(job, signal);
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.storedRescrub!.idle();
+    expect((await observation(t, id)).db).toBe(`서두${block}`);
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await entered;
+    try {
+      t.db.$client.exec(
+        "CREATE TEMP TRIGGER fail_registration BEFORE UPDATE OF segments ON meeting_pieces BEGIN SELECT RAISE(ABORT,'local write failure'); END",
+      );
+      register(key);
+      t.db.$client.exec("DROP TRIGGER fail_registration");
+      expect((await observation(t, id)).api.startsWith("서두[숨김]")).toBe(true);
+    } finally {
+      release();
+    }
+    await t.idle();
+    await t.app.storedRescrub!.idle();
+    const result = await observation(t, id);
+    expect([result.db.startsWith("서두[숨김]"), result.api.startsWith("서두[숨김]")]).toEqual([true, true]);
+    expect(result.db).not.toContain(block);
+  });
+
+  it("P3: a failure whose write is refused for a moment does not decode again: stopped next pass, its length kept", async () => {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    let convert = 0;
+    const s = scripted();
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async convert(job, signal) {
+          convert++;
+          return s.runner.convert(job, signal);
+        },
+        async transcribe() {
+          enter();
+          await gate;
+          return { ok: false, code: "audio_failed" } as const;
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await entered;
+    await t.finish(m, 1);
+    const firstTick = t.app.meetings!.tick();
+    t.db.$client.exec(
+      "CREATE TEMP TRIGGER fail_status BEFORE UPDATE OF status ON meeting_pieces WHEN NEW.status='failed' BEGIN SELECT RAISE(ABORT,'temporary local write failure'); END",
+    );
+    release();
+    await firstTick;
+    expect(t.app.meetings!.pieces(id)[0]!.status).toBe("transcribing");
+    t.db.$client.exec("DROP TRIGGER fail_status");
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.status, v.errorCode, v.recordedSeconds, convert]).toEqual([
+      "stopped",
+      "meeting_stt_failed",
+      30,
+      1,
+    ]);
+    expect(t.app.meetings!.pieces(id)[0]!.status).toBe("failed");
+  });
+
+  it("ten decoded pieces of 29.99 s give the ended meeting's length", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    for (let seq = 1; seq <= 10; seq++) {
+      t.clock.t += 30_000;
+      await t.upload(
+        m,
+        seq,
+        piece([
+          [100, 28_600],
+          [0, 400],
+          [101, 990],
+        ]),
+      );
+      await t.idle();
+    }
+    await t.finish(m, 10);
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.status, v.recordedSeconds]).toEqual(["ended", 299.9]);
+  });
+
+  it("P3: masking the whole meeting is linear in its segments, many separate masks included", () => {
+    const key = "ABCDEFGH";
+    const registry = new KnownSecrets();
+    registry.add(key);
+    registry.matcher();
+    const held: Held = { parts: [{ rowId: "r", index: 0, raw: "꼬리" }], masks: [] };
+    const one = (n: number) => {
+      const texts = Array.from({ length: n }, () => `발언 ${key} 중. `);
+      let result: { stored: string[] } | undefined;
+      const work = meterWork(() => {
+        result = maskMeeting(texts, held, registry);
+      });
+      expect(result!.stored.every((x) => x === "발언 [숨김] 중. ")).toBe(true);
+      return work;
+    };
+    const a = one(256);
+    const b = one(2048);
+    expect(b / a).toBeLessThan(10);
+  });
+});

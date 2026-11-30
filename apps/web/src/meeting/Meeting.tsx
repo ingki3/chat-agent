@@ -163,12 +163,14 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const qc = useQueryClient();
   // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
   // own length, never "until now" (review r1 P3).
-  // While it records: the clock. This tab once its microphone closed: the moment it closed (its last upload may take
-  // a while — review r6). Otherwise, once the recording is closed: the length of what was recorded, from the server.
+  // While it records: the clock. This tab, from its microphone closing until the server has the final length (its
+  // last piece still on its way, or still being taken in): the moment it closed. Then — and in every other tab once
+  // the recording is closed — the length of what was recorded, from the server (review r6, r7).
+  const serverFinal = !!v && v.status !== "recording" && v.status !== "finishing";
   const elapsed =
     mine?.phase === "recording"
       ? now - mine.startedAt
-      : mine?.closedAt
+      : mine?.closedAt && !serverFinal
         ? mine.closedAt - mine.startedAt
         : v?.status === "recording"
           ? now - v.startedAt

@@ -26,6 +26,7 @@ import { logEvent, type EventLogger } from "../logging.js";
 import { removeTree, writeInputCopy } from "../python/service.js";
 import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
+import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
 import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
@@ -132,6 +133,11 @@ export type MeetingServiceOptions = {
   freeBytes?: (dataDir: string) => number;
   /** The registry whose registrations mark the held words (default: the process's own). */
   registry?: KnownSecrets;
+  /**
+   * Stored words masked in place (a value registered later): the old bytes may still be in the WAL — the clean-up
+   * marker is set in that transaction and this asks for the checkpoint after it (`StoredRescrub.cleanup`).
+   */
+  cleanup?: () => void;
 };
 
 const OPEN = ["recording", "finishing"] as const;
@@ -236,8 +242,13 @@ export class MeetingService {
    */
   private readonly held = new Map<string, Held>();
   private readonly offRegistered: () => void;
-  /** Meetings whose registration write failed: stopped by the next pass (their reads stay masked meanwhile). */
-  private readonly mustStop = new Set<string>();
+  /**
+   * Meetings to stop on the next pass, before anything else of theirs runs (review r7): a registration whose write
+   * failed (`meeting_storage_failed`), or a piece whose failure could not be written (`row`: that failure is written
+   * again — the piece `failed`, its counted length kept). Meanwhile nothing of theirs is taken or stored, and reads
+   * stay masked.
+   */
+  private readonly mustStop = new Map<string, { code: MeetingCode; row?: Placed }>();
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
 
@@ -504,6 +515,8 @@ export class MeetingService {
     if (!this.sessionOk(m, token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
     if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES)
       throw new MeetingRefusal("meeting_piece_out_of_range", 400);
+    // To be stopped (a failed registration write, review r7): nothing more is taken.
+    if (this.mustStop.has(conversationId)) throw new MeetingRefusal("meeting_not_recording", 409);
     this.mayRecord(m);
     const had = this.o.db
       .select({ id: meetingPieces.id })
@@ -589,7 +602,8 @@ export class MeetingService {
           if (!m) throw new MeetingRefusal("not_found", 404);
           if (!this.sessionOk(m, input.token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
           if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
-          if (!MEETING_OPEN.has(m.status)) throw new MeetingRefusal("meeting_not_recording", 409);
+          if (!MEETING_OPEN.has(m.status) || this.mustStop.has(conversationId))
+            throw new MeetingRefusal("meeting_not_recording", 409);
           if (!this.o.allowed(m.ownerId)) throw new MeetingRefusal("meeting_not_allowed", 403);
           const had = this.o.db
             .select()
@@ -727,6 +741,9 @@ export class MeetingService {
     for (const p of rows) {
       const segs = (p.segments ?? []).map((x) => ({ ...x, text: whole.stored[k++]! }));
       if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+      // Stored words masked in place: their old bytes may be in the WAL (asked for once this has committed).
+      this.markCleanup();
+      setImmediate(() => this.o.cleanup?.());
       this.o.db
         .update(meetingPieces)
         .set({ segments: segs, version: v, updatedAt: t })
@@ -769,12 +786,14 @@ export class MeetingService {
               .run();
           }
           changed = true;
+          this.markCleanup();
           o.inTx?.();
         }
         return r.held;
       })
       .immediate();
     if (held && next && this.held.get(id) === held) this.held.set(id, next);
+    if (changed) this.o.cleanup?.();
     return changed;
   }
 
@@ -789,11 +808,19 @@ export class MeetingService {
       try {
         this.remask(id);
       } catch (e) {
-        this.mustStop.add(id);
+        this.mustStop.set(id, { code: "meeting_storage_failed" });
         logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
         setImmediate(() => this.wake());
       }
     }
+  }
+
+  /**
+   * Inside a transaction that masks stored words in place: the file clean-up marker (`secrets.file_cleanup_pending`,
+   * the same contract as every rescrub — ops §30.3), so the WAL frames with the old bytes are checkpointed away.
+   */
+  private markCleanup(): void {
+    setKey(this.o.db.$client, CLEANUP_PENDING_KEY, "1");
   }
 
   /** Inside a transaction: the meeting `stopped`, its untranscribed pieces `discarded`, its held words stored. */
@@ -1058,11 +1085,15 @@ export class MeetingService {
     const t = this.now();
     const rows = this.working();
     for (const m of rows) {
-      if (this.mustStop.has(m.conversationId)) {
+      const must = this.mustStop.get(m.conversationId);
+      if (must) {
+        this.mustStop.delete(m.conversationId);
         try {
-          this.stop(m.conversationId, "meeting_storage_failed");
-          this.mustStop.delete(m.conversationId);
+          // A failure write that fails again puts it back itself (failPiece); a stop that fails is put back here.
+          if (must.row) this.failPiece(must.row, must.code, {});
+          else this.stop(m.conversationId, must.code);
         } catch (e) {
+          this.mustStop.set(m.conversationId, must);
           logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: m.conversationId, err: e });
         }
         continue;
@@ -1170,6 +1201,7 @@ export class MeetingService {
     return (
       !!m &&
       (OPEN as readonly string[]).includes(m.status) &&
+      !this.mustStop.has(meetingId) &&
       this.o.switch.enabled() &&
       this.o.allowed(m.ownerId)
     );
@@ -1255,26 +1287,35 @@ export class MeetingService {
     set: Partial<Pick<PieceRow, "offsetMs" | "durationMs">>,
   ): void {
     const t = this.now();
-    const stopped = this.o.db.$client.transaction(() => {
-      const m = this.get(row.meetingId);
-      if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
-      const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
-      const v = this.bump(row.meetingId);
-      if (now && now.status === "done")
-        this.o.db
-          .update(meetingPieces)
-          .set({ errorCode: code, version: v, updatedAt: t })
-          .where(eq(meetingPieces.id, row.id))
-          .run();
-      else if (now && !TERMINAL.has(now.status))
-        this.o.db
-          .update(meetingPieces)
-          .set({ status: "failed", errorCode: code, cutMs: null, version: v, updatedAt: t, ...set })
-          .where(eq(meetingPieces.id, row.id))
-          .run();
-      this.stopRow(m, code);
-      return true;
-    })();
+    let stopped: boolean;
+    try {
+      stopped = this.o.db.$client.transaction(() => {
+        const m = this.get(row.meetingId);
+        if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
+        const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
+        const v = this.bump(row.meetingId);
+        if (now && now.status === "done")
+          this.o.db
+            .update(meetingPieces)
+            .set({ errorCode: code, version: v, updatedAt: t })
+            .where(eq(meetingPieces.id, row.id))
+            .run();
+        else if (now && !TERMINAL.has(now.status))
+          this.o.db
+            .update(meetingPieces)
+            .set({ status: "failed", errorCode: code, cutMs: null, version: v, updatedAt: t, ...set })
+            .where(eq(meetingPieces.id, row.id))
+            .run();
+        this.stopRow(m, code);
+        return true;
+      })();
+    } catch (e) {
+      // The failure could not be written (the database refused for now): the meeting is kept to be stopped — this
+      // failure written again — on the next pass, before anything of it runs again (never decoded in a loop).
+      this.mustStop.set(row.meetingId, { code, row });
+      logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: row.meetingId, err: e });
+      return;
+    }
     logEvent(this.o.log, "warn", "meeting.piece_failed", {
       conversationId: row.meetingId,
       meetingSeq: row.seq,
@@ -1332,7 +1373,8 @@ export class MeetingService {
     // transcribed has its full length — review r6).
     const counted = this.o.db.$client.transaction(() => {
       const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
-      if (!now || now.status !== "transcribing" || now.durationMs !== null) return false;
+      if (!now || now.status !== "transcribing") return "gone" as const;
+      if (now.durationMs !== null) return "before" as const;
       this.o.db
         .update(meetingPieces)
         .set({ offsetMs, durationMs, updatedAt: this.now() })
@@ -1343,9 +1385,12 @@ export class MeetingService {
         .set({ recordedMs: sql`${meetings.recordedMs} + ${durationMs}`, updatedAt: this.now() })
         .where(eq(meetings.conversationId, meetingId))
         .run();
-      return true;
+      return "now" as const;
     })();
-    if (!counted) return;
+    if (counted === "gone") return;
+    // Counted before (a step of it ran already and its end was never written): stopped, its length kept — never
+    // decoded again in a loop (review r7).
+    if (counted === "before") return this.failPiece(row, "meeting_interrupted", {});
 
     // 2. The unit: the tail of the piece before (from its quiet point) and this piece up to its own quiet point. A
     //    tail that is due but cannot be read is that piece's failure (its sound is gone), never an empty tail.
@@ -1466,6 +1511,8 @@ export class MeetingService {
       .transaction(() => {
         const m = this.get(meetingId);
         if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
+        // To be stopped (review r7): nothing more stored — the stop judges the words as they were.
+        if (this.mustStop.has(meetingId)) return false;
         const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
         if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
         const own = append ? (now.segments ?? []) : [];

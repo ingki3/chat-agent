@@ -62,17 +62,28 @@ function merge(ranges: readonly Range[]): Range[] {
   return out;
 }
 
-/** `[from, to)` of `joined` masked: the placeholder where a range starts (inside this span), the rest left out. */
-function render(joined: string, ranges: readonly Range[], from: number, to: number): string {
-  let out = "";
-  let at = from;
-  for (const r of ranges) {
-    if (r.b <= from || r.a >= to) continue;
-    const start = Math.max(r.a, from);
-    out += joined.slice(at, start) + (r.a >= from && r.marker ? KNOWN_PLACEHOLDER : "");
-    at = Math.min(r.b, to);
+/**
+ * Consecutive spans `[from, to)` of `joined` (in order, not overlapping) masked by `ranges` (sorted, merged): the
+ * placeholder where a range starts inside a span, the rest left out. One walk with a moving index over the ranges —
+ * a range is looked at only by the spans it touches (linear in spans + ranges, review r7), never every range for
+ * every span.
+ */
+function renderSpans(joined: string, ranges: readonly Range[], spans: readonly [number, number][]): string[] {
+  const out: string[] = [];
+  let j = 0;
+  for (const [from, to] of spans) {
+    while (j < ranges.length && ranges[j]!.b <= from) j++;
+    let text = "";
+    let at = from;
+    for (let k = j; k < ranges.length && ranges[k]!.a < to; k++) {
+      const r = ranges[k]!;
+      const start = Math.max(r.a, from);
+      text += joined.slice(at, start) + (r.a >= from && r.marker ? KNOWN_PLACEHOLDER : "");
+      at = Math.min(r.b, to);
+    }
+    out.push(text + joined.slice(Math.max(at, from), to));
   }
-  return out + joined.slice(Math.max(at, from), to);
+  return out;
 }
 
 /** The ranges of `joined`: what `knownMasks` (with `tail`) finds now, and those already known. */
@@ -100,16 +111,22 @@ export function maskStream(
   const joined = parts.map((p) => p.raw).join("");
   const ranges = rangesOf(joined, held?.masks ?? [], registry);
   const split = final ? joined.length : holdSplit(joined);
-  const writes: Write[] = [];
+  const stored: { p: Part; span: [number, number] }[] = [];
   const kept: Part[] = [];
   let o = 0;
   for (const p of parts) {
     const end = o + p.raw.length;
     const upTo = Math.min(end, split);
-    if (upTo > o) writes.push({ rowId: p.rowId, index: p.index, text: render(joined, ranges, o, upTo) });
+    if (upTo > o) stored.push({ p, span: [o, upTo] });
     if (end > split) kept.push({ ...p, raw: joined.slice(Math.max(o, split), end) });
     o = end;
   }
+  const texts = renderSpans(
+    joined,
+    ranges,
+    stored.map((x) => x.span),
+  );
+  const writes: Write[] = stored.map((x, i) => ({ rowId: x.p.rowId, index: x.p.index, text: texts[i]! }));
   const masks = ranges
     .filter((r) => r.b > split)
     .map((r) => ({ a: Math.max(r.a, split) - split, b: r.b - split, marker: r.marker && r.a >= split }));
@@ -121,26 +138,18 @@ export function renderHeld(held: Held | undefined, registry: KnownSecrets = know
   if (!held?.parts.length) return [];
   const joined = held.parts.map((p) => p.raw).join("");
   const ranges = rangesOf(joined, held.masks, registry);
-  const out: Write[] = [];
   let o = 0;
-  for (const p of held.parts) {
-    out.push({ rowId: p.rowId, index: p.index, text: render(joined, ranges, o, o + p.raw.length) });
-    o += p.raw.length;
-  }
-  return out;
+  const spans = held.parts.map((p): [number, number] => [o, (o += p.raw.length)]);
+  const texts = renderSpans(joined, ranges, spans);
+  return held.parts.map((p, i) => ({ rowId: p.rowId, index: p.index, text: texts[i]! }));
 }
 
 /** Texts read one after another, masked by ranges of their joined text (the placeholder where a range starts). */
 export function maskTexts(texts: readonly string[], ranges: readonly Range[]): string[] {
-  const merged = merge(ranges);
   const joined = texts.join("");
-  const out: string[] = [];
   let o = 0;
-  for (const t of texts) {
-    out.push(render(joined, merged, o, o + t.length));
-    o += t.length;
-  }
-  return out;
+  const spans = texts.map((t): [number, number] => [o, (o += t.length)]);
+  return renderSpans(joined, merge(ranges), spans);
 }
 
 /**

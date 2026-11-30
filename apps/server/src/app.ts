@@ -1255,6 +1255,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
             ? fixtureAudioState
             : () => audioState(config.skillPython, config.dataDir, config.audioFfmpeg)),
       switch: new MeetingSwitch(settingsStore),
+      // Stored words masked in place: the WAL checkpoint of the rescrub's clean-up contract.
+      cleanup: () => storedRescrub.cleanup(),
       allowed: (userId) => mcp.allows(userId, AUDIO_SKILL),
       log: app.log,
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
