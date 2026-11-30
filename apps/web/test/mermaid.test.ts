@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,9 +22,14 @@ import {
   RENDER_TIMEOUT_MS,
   setFrameHostForTest,
   svgForImage,
+  svgWithBackground,
   type FrameEnv,
 } from "../src/chat/mermaid.js";
 import {
+  DIAGRAM_PALETTE,
+  diagramPalette,
+  seriesColors,
+  themeCSS,
   FRAME_BOOT,
   FRAME_CODE,
   FRAME_READY,
@@ -166,6 +172,22 @@ describe("fenceClosed (with the parser's code value)", () => {
   ])("%j → %s", (md, value, closed) => expect(fenceClosed(md, value)).toBe(closed));
 });
 
+describe("svgWithBackground", () => {
+  it("puts a rectangle of the colour under everything, over the whole viewBox", () => {
+    const out = svgWithBackground(
+      '<svg width="10" viewBox="-4 2.5 120.5 80"><style>rect{fill:red}</style><g/></svg>',
+      "#262522",
+    );
+    expect(out).toBe(
+      '<svg width="10" viewBox="-4 2.5 120.5 80"><rect data-background="" x="-4" y="2.5" width="120.5" height="80" style="fill:#262522;stroke:none"/><style>rect{fill:red}</style><g/></svg>',
+    );
+    expect(svgWithBackground("<svg><g/></svg>", "#fff")).toContain(
+      'width="100%" height="100%" style="fill:#fff',
+    );
+    expect(svgWithBackground("no svg", "#fff")).toBe("no svg");
+  });
+});
+
 describe("svgForImage", () => {
   it("gives the SVG a fixed size from its viewBox and drops width=100% and the max-width style", () => {
     const r = svgForImage(SVG())!;
@@ -208,21 +230,218 @@ describe("fix request", () => {
 });
 
 describe("mermaidConfig", () => {
-  it("strict, no HTML labels (flowchart too), no start on load, no error diagram; theme by the app", () => {
+  it("strict, no HTML labels (flowchart too), no start on load, no error diagram; theme, look and layout by the app", () => {
     for (const dark of [false, true]) {
       const c = mermaidConfig(dark);
       expect(c).toMatchObject({
         startOnLoad: false,
         securityLevel: "strict",
         htmlLabels: false,
-        flowchart: { htmlLabels: false },
+        flowchart: { htmlLabels: false, layout: "dagre", curve: "rounded" },
         suppressErrorRendering: true,
         maxTextSize: MAX_SOURCE,
-        theme: dark ? "dark" : "default",
+        theme: "base",
+        look: "neo",
+        darkMode: dark,
       });
-      expect(c.secure).toEqual(expect.arrayContaining(["securityLevel", "htmlLabels", "theme", "secure"]));
+      expect(c.secure).toEqual(
+        expect.arrayContaining([
+          "secure",
+          "securityLevel",
+          "startOnLoad",
+          "maxTextSize",
+          "maxEdges",
+          "suppressErrorRendering",
+          "htmlLabels",
+          "flowchart",
+          "theme",
+          "themeVariables",
+          "themeCSS",
+          "look",
+          "layout",
+          "darkMode",
+          "fontFamily",
+          "dompurifyConfig",
+        ]),
+      );
       expect(String(c.fontFamily)).toContain("Apple SD Gothic Neo");
     }
+  });
+
+  it("the theme's colours are the app's: nodes, lines, text and background from the palette of each mode", () => {
+    for (const dark of [false, true]) {
+      const p = diagramPalette(dark);
+      const v = mermaidConfig(dark).themeVariables as Record<string, unknown>;
+      expect(v).toMatchObject({
+        darkMode: dark,
+        background: p.panel,
+        primaryColor: p.accentWeak,
+        primaryBorderColor: p.accent,
+        primaryTextColor: p.fg,
+        mainBkg: p.accentWeak,
+        nodeBorder: p.accent,
+        lineColor: p.muted,
+        textColor: p.fg,
+        edgeLabelBackground: p.panel,
+        noteBkgColor: p.warnWeak,
+        noteBorderColor: p.warn,
+        actorBkg: p.accentWeak,
+        actorBorder: p.accent,
+      });
+      expect(String(v.fontFamily)).toContain("Apple SD Gothic Neo");
+      // Every colour of it is a #rrggbb colour (mermaid's base theme computes the rest from them).
+      for (let i = 1; i <= 8; i++) expect(v[`pie${i}`]).toMatch(/^#[0-9a-f]{6}$/);
+      expect(new Set([1, 2, 3, 4, 5, 6, 7, 8].map((i) => v[`pie${i}`])).size).toBe(8);
+    }
+    expect(diagramPalette(false)).toBe(DIAGRAM_PALETTE.light);
+    expect(diagramPalette(true)).toBe(DIAGRAM_PALETTE.dark);
+  });
+
+  // #200 review: what base theme leaves at its own defaults was unreadable on our panels (navy date markers, timeline
+  // lines in the panel colour, pie slices 9–12). Lines 3:1 or more, text 4.5:1 or more, against what they sit on.
+  it("contrast: lines and text against what they are drawn on, twelve distinct series colours, in both modes", () => {
+    const rgb = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+    const lum = (h: string) => {
+      const [r, g, b] = rgb(h).map((v) => {
+        const x = v / 255;
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+    };
+    const ratio = (a: string, b: string) => {
+      const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+      return (x! + 0.05) / (y! + 0.05);
+    };
+    for (const dark of [false, true]) {
+      const p = diagramPalette(dark);
+      const v = mermaidConfig(dark).themeVariables as Record<string, string>;
+      const series = seriesColors(p);
+      expect(series).toHaveLength(12);
+      expect(new Set(series).size).toBe(12);
+      for (let i = 0; i < 12; i++) {
+        expect(v[`pie${i + 1}`]).toBe(series[i]);
+        expect(v[`cScale${i}`]).toBe(series[i]);
+        expect(ratio(v.pieSectionTextColor!, series[i]!), `pie${i + 1} label`).toBeGreaterThanOrEqual(4.5);
+        expect(ratio(v[`cScaleLabel${i}`]!, series[i]!), `cScale${i} label`).toBeGreaterThanOrEqual(4.5);
+      }
+      const lines = [
+        "lineColor",
+        "arrowheadColor",
+        "nodeBorder",
+        "primaryBorderColor",
+        "actorBorder",
+        "actorLineColor",
+        "signalColor",
+        "transitionColor",
+        "relationColor",
+        "noteBorderColor",
+        "taskBorderColor",
+        "critBorderColor",
+        "todayLineColor",
+        "vertLineColor",
+      ];
+      for (const k of lines)
+        expect(ratio(v[k]!, p.panel), `${dark ? "dark" : "light"} ${k}`).toBeGreaterThanOrEqual(3);
+      const texts: [string, string][] = [
+        ["textColor", "background"],
+        ["titleColor", "background"],
+        ["primaryTextColor", "primaryColor"],
+        ["nodeTextColor", "mainBkg"],
+        ["actorTextColor", "actorBkg"],
+        ["signalTextColor", "background"],
+        ["labelTextColor", "labelBoxBkgColor"],
+        ["loopTextColor", "background"],
+        ["noteTextColor", "noteBkgColor"],
+        ["classText", "mainBkg"],
+        ["stateLabelColor", "stateBkg"],
+        ["transitionLabelColor", "labelBackgroundColor"],
+        ["relationLabelColor", "relationLabelBackground"],
+        ["taskTextColor", "taskBkgColor"],
+        ["taskTextOutsideColor", "background"],
+        ["taskTextDarkColor", "activeTaskBkgColor"],
+        ["taskTextDarkColor", "doneTaskBkgColor"],
+        ["pieTitleTextColor", "background"],
+        ["pieLegendTextColor", "background"],
+        ["errorTextColor", "errorBkgColor"],
+        ["vertLineColor", "background"],
+        ["cScaleLabel0", "git0"],
+      ];
+      for (const [t, b] of texts)
+        expect(ratio(v[t]!, v[b]!), `${dark ? "dark" : "light"} ${t} on ${b}`).toBeGreaterThanOrEqual(4.5);
+      // The colours given by CSS: timeline lines in the muted colour, opaque edge labels, the gantt grid faint.
+      const css = themeCSS(dark);
+      expect(css).toContain(`.lineWrapper line { stroke: ${p.muted}; }`);
+      expect(ratio(p.muted, p.panel)).toBeGreaterThanOrEqual(3);
+      expect(css).toContain(".edgeLabel rect { opacity: 1; }");
+      expect(css).toContain(".eventWrapper { filter: none; }");
+      expect(css).toContain(`.grid .tick line { stroke: ${p.line}; }`);
+      expect(mermaidConfig(dark).themeCSS).toBe(css);
+    }
+  });
+
+  it("the palette is the app's colour tokens: light, the system's dark and the manual dark blocks of styles.css", () => {
+    const css = fs.readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+    /** The declarations of the first rule whose selector is exactly `selector` (after `from`). */
+    const block = (selector: string, from = 0) => {
+      const at = css.indexOf(`${selector} {`, from);
+      expect(at, selector).toBeGreaterThanOrEqual(0);
+      const body = css.slice(at + selector.length + 2, css.indexOf("}", at));
+      return Object.fromEntries(
+        [...body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2]!.trim()]),
+      );
+    };
+    const media = css.indexOf("@media (prefers-color-scheme: dark)");
+    expect(media).toBeGreaterThan(0);
+    const blocks = {
+      light: block(":root"),
+      systemDark: block(':root:not([data-theme="light"])', media),
+      manualDark: block(':root[data-theme="dark"]'),
+    };
+    const token = (key: string) => `--${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    const check = (palette: Record<string, string>, tokens: Record<string, string>) => {
+      for (const [key, value] of Object.entries(palette)) expect(tokens[token(key)], token(key)).toBe(value);
+    };
+    check(DIAGRAM_PALETTE.light, blocks.light);
+    check(DIAGRAM_PALETTE.dark, blocks.systemDark);
+    check(DIAGRAM_PALETTE.dark, blocks.manualDark);
+    expect(Object.keys(DIAGRAM_PALETTE.light).sort()).toEqual(Object.keys(DIAGRAM_PALETTE.dark).sort());
+  });
+
+  // The second layer behind prepareSource (which removes every directive first): mermaid's own config, as the frame
+  // initialises it. A directive or front matter that reached mermaid could not change theme, look, layout or colours.
+  it("mermaid itself keeps theme, look, layout and colours against a directive or front matter", async () => {
+    const mermaid = (await import("mermaid")).default;
+    const directive =
+      '%%{init: {"theme":"dark","look":"handDrawn","layout":"elk","themeCSS":".node{fill:red}","themeVariables":{"primaryColor":"#ff0000"},"flowchart":{"layout":"elk","curve":"linear"},"state":{"look":"classic","layout":"dagre"},"darkMode":true}}%%\nflowchart LR\nA-->B';
+    const front =
+      "---\nconfig:\n  theme: forest\n  look: handDrawn\n  layout: elk\n  flowchart:\n    layout: elk\n---\nflowchart LR\nA-->B";
+    for (const dark of [false, true]) {
+      for (const src of [directive, front]) {
+        mermaid.initialize(mermaidConfig(dark));
+        const parsed = await mermaid.parse(src);
+        // No theme, look, layout or colour is left in what mermaid read (the frame then refuses whatever is left —
+        // here an emptied `state: {}` — as a config) …
+        const left = JSON.stringify(parsed && parsed.config);
+        for (const key of ["theme", "look", "layout", "themeCSS", "themeVariables", "darkMode", "curve"])
+          expect(left).not.toContain(`"${key}"`);
+        // … and the config in force is the app's.
+        const c = mermaid.mermaidAPI.getConfig();
+        expect(c.theme).toBe("base");
+        expect(c.look).toBe("neo");
+        expect(c.layout).not.toBe("dagre"); // the top level: mermaid's own, untouched
+        expect(c.flowchart?.layout).toBe("dagre");
+        expect(c.flowchart?.curve).toBe("rounded");
+        expect(c.themeCSS).toBe(mermaidConfig(dark).themeCSS);
+        expect(c.darkMode).toBe(dark);
+        expect(c.themeVariables.primaryColor).toBe(diagramPalette(dark).accentWeak);
+      }
+    }
+    // The lock is what holds it: without "look" among the secure keys, the directive's look wins.
+    const open = mermaidConfig(false);
+    mermaid.initialize({ ...open, secure: (open.secure as string[]).filter((k) => k !== "look") });
+    await mermaid.parse(directive);
+    expect(mermaid.mermaidAPI.getConfig().look).toBe("handDrawn");
+    mermaid.initialize(mermaidConfig(false));
   });
 });
 

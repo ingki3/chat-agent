@@ -129,7 +129,7 @@ const FOUND = /(?:것을|걸|점을|사실을|내용을)\s/u;
  * last paragraph, or followed by more text before the call — is checked.
  */
 export function isProgressNote(text: string, u: CitationUnit, toolsAt: readonly number[]): boolean {
-  if (u.table) return false;
+  if (u.table || u.visual) return false;
   const t = text.slice(u.start, u.end).trim();
   // Any decimal digit (full-width `３０` too, review 6차) — and so any `[n]`.
   if (t.length > 160 || /\p{Nd}/u.test(t)) return false;
@@ -201,7 +201,8 @@ export function missingUnits(
   text: string,
   parts: readonly MessagePart[],
   units: readonly CitationUnit[] = citationUnits(text, textPartStarts(parts), shownBetweenParts(parts)),
-  markers: readonly CitationMarker[] = citationMarkers(text, units),
+  // The markers part by part, as the screen draws its chips (#265 review 11).
+  markers: readonly CitationMarker[] = citationMarkers(text, units, textPartStarts(parts)),
 ): TextRange[] {
   const last = toolCallsAt(parts).at(-1) ?? Number.NEGATIVE_INFINITY;
   const ends = progressNoteEnds(parts);
@@ -335,10 +336,14 @@ export function citationNote(
   // No source tool and no citation: only sentence-end `[n]` can be numbers carried over (a[1], code and links are
   // text). Whether there is a note at all is decided below — by the carry-over, not by the markers.
   // No source and nothing that looks like a marker: nothing to parse (review 3차 — the common no-tool answer).
-  if (!used && !/\[\d{1,3}\](?!\()/.test(text)) return undefined;
+  // Part by part (#265 review 12: a part's last `[1]` before the next part's `(` is still a marker).
+  if (!used && !parts.some((p) => p.type === "text" && /\[\d{1,3}\](?!\()/.test(p.text))) return undefined;
   // One parse of the answer, as the screen renders it part by part, for the markers and the missing paragraphs.
   const units = citationUnits(text, textPartStarts(parts), shownBetweenParts(parts));
-  const allMarkers = used ? citationMarkers(text, units) : sentenceEndMarkers(text, units);
+  // Part by part, as the screen draws its chips (#265 review 11: a part's last `[1]` before the next part's `(` is a
+  // marker, not a link).
+  const starts = textPartStarts(parts);
+  const allMarkers = used ? citationMarkers(text, units, starts) : sentenceEndMarkers(text, units, starts);
   const markers = allMarkers.slice(0, CITATION_LIMITS.markers);
   if (!used && !markers.length) return undefined;
   const byN = new Map(rows.map((r) => [r.n, r]));
@@ -467,6 +472,7 @@ export function citationNote(
     missing,
     markers: markers.map(({ n, start, end }) => ({ n, start, end })),
     // The ranges are the screen's blocks: it marks them in the answer (review 4차; older notes are only counted).
-    units: 2,
+    // `3` (#265): drawn charts and cards are units of their own, a callout's marker line is not read.
+    units: 3,
   };
 }

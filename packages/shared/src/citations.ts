@@ -8,6 +8,23 @@ import { z } from "zod";
 import { splitBlocks } from "./blocks.js";
 import { FINANCE_DISCLAIMER } from "./finance.js";
 import { FileLocator } from "./locators.js";
+import {
+  blockPieces,
+  MARKER_GROUP,
+  piecesMarkers,
+  shownFootnotes,
+  visibleIn,
+  type Piece,
+  type ShownMarker,
+} from "./visible.js";
+import { calloutMarkerLength, calloutType } from "./visual/callout.js";
+import {
+  fenceClosed,
+  isVisualLang,
+  parseVisualBlock,
+  visibleSentences,
+  type VisualLang,
+} from "./visual/spec.js";
 
 /**
  * Web citations (#25, PRD FR-5.1–5.5, G2, 수용 기준 3·11). The model cites with the `cite` tool (`{ sourceId,
@@ -149,10 +166,13 @@ export const CitationNotePart = z.object({
   unbacked: z.literal(true).optional(),
   /**
    * How `missing` was computed (#202 review 4차): `2` — from the blocks the screen renders (`citationUnits`), so the
-   * screen marks each range in the answer and moves to it. Absent on notes stored before: their ranges came from the
-   * old line-based split and are only counted ("출처 표시 없는 문단 N개" as text), never marked.
+   * screen marks each range in the answer and moves to it; `3` (#265) — the same, with charts and cards drawn from
+   * visual blocks as units of their own (a range may be a whole ```chart … ``` block: the screen marks the drawing)
+   * and a callout's marker line left out. Absent on notes stored before #202: their ranges came from the old
+   * line-based split and are only counted ("출처 표시 없는 문단 N개" as text), never marked. A stored note keeps the
+   * version it was computed with — old answers are never re-checked.
    */
-  units: z.literal(2).optional(),
+  units: z.union([z.literal(2), z.literal(3)]).optional(),
 });
 export type CitationNotePart = z.infer<typeof CitationNotePart>;
 
@@ -177,6 +197,16 @@ export type CitationUnitKind = "body" | "heading" | "lead_in" | "disclaimer" | "
 export type CitationUnit = TextRange & {
   kind: CitationUnitKind;
   table?: true;
+  /**
+   * A visual block the screen draws (#265 R1): a closed ```chart|stats|steps|compare|timeline block whose spec is
+   * valid. Still `code` for markers (an `[1]` in its JSON is never a citation), but checked like a table — cited by
+   * the sentence right before it or a `출처: …` line right after it. A block that is not drawn is ordinary code.
+   */
+  visual?: VisualLang;
+  /** A drawn ```steps block's shown words (R6): what the opinion rule reads, never its JSON. */
+  shown?: string;
+  /** A callout's first paragraph (R6): the characters of its marker line (`[!NOTE]`), not shown, at its start. */
+  lead?: number;
   footnote?: true;
   inline?: true;
   before?: TextRange;
@@ -243,41 +273,26 @@ const endOf = (n: Nodes) => n.position?.end.offset;
  * a paragraph that is a lead-in if a list or table comes next (decided once the next unit is known — the screen's
  * blocks split a lead-in from its list at the blank line).
  */
-type Unit = CitationUnit & { para?: true; item?: true; leadIn?: true; note?: string };
+type Unit = CitationUnit & { para?: true; item?: true; leadIn?: true; note?: string; prev?: TextRange };
+
+/** A fenced block the screen draws as a chart or card (#265): closed, a visual language, a valid spec. */
+function drawnVisual(block: string, n: Nodes & { type: "code" }): { lang: VisualLang; shown: string } | null {
+  const s = startOf(n);
+  const e = endOf(n);
+  if (s === undefined || e === undefined || !isVisualLang(n.lang)) return null;
+  if (!fenceClosed(block.slice(s, e), n.value)) return null;
+  const r = parseVisualBlock(n.lang, n.value);
+  return r.ok ? { lang: n.lang, shown: visibleSentences(r.block).join("\n") } : null;
+}
 
 /** The units of one block, at `base` in the answer text. */
-function blockUnits(block: string, base: number): Unit[] {
+function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]): Unit[] {
   const out: Unit[] = [];
   const tree = parseBlock(block);
-  // Footnotes the screen shows (review 4차, as mdast-util-to-hast does): the first definition of each id, and only
-  // those reached from the body — directly, or from a footnote that is itself shown.
-  // Every definition first, nested ones too, the first of each id in document order (review 5차).
-  const defs = new Map<string, Nodes & { type: "footnoteDefinition" }>();
-  const index = (n: Nodes) => {
-    if (n.type === "footnoteDefinition") {
-      const id = n.identifier.toUpperCase();
-      if (!defs.has(id)) defs.set(id, n);
-    }
-    if ("children" in n) for (const c of n.children) index(c as Nodes);
-  };
-  index(tree);
-  // References of a node's own text (a definition inside it is its own: only its references when it is shown).
-  const refsOf = (n: Nodes, into: string[]) => {
-    if (n.type === "footnoteReference") into.push(n.identifier.toUpperCase());
-    if ("children" in n)
-      for (const c of n.children) if ((c as Nodes).type !== "footnoteDefinition") refsOf(c as Nodes, into);
-  };
-  const reached: string[] = [];
-  refsOf(tree, reached);
-  // Each definition reached from the body (directly or from a shown footnote) is checked once.
-  const shown: { id: string; def: Nodes & { type: "footnoteDefinition" } }[] = [];
-  for (let k = 0; k < reached.length; k++) {
-    const id = reached[k]!;
-    const def = defs.get(id);
-    if (!def || shown.some((x) => x.def === def)) continue;
-    shown.push({ id, def });
-    for (const c of def.children) if (c.type !== "footnoteDefinition") refsOf(c as Nodes, reached);
-  }
+  // What the block shows (#265 replan 2): a drawn chart or card is judged on it.
+  if (pieces) pieces.push(...blockPieces(tree, base));
+  // Footnotes the screen shows (review 4차·5차, `shownFootnotes` — the markers' pieces read the same set).
+  const shown = [...shownFootnotes(tree)].map(([def, id]) => ({ id, def }));
   // Inline code and math (`a[1]`, `$a[1]$`): never markers (review 4차).
   const inline = (n: Nodes) => {
     if (
@@ -293,7 +308,15 @@ function blockUnits(block: string, base: number): Unit[] {
     kind: CitationUnitKind,
     start: number | undefined,
     end: number | undefined,
-    o: { table?: boolean; para?: boolean; note?: string | undefined; item?: boolean; leadIn?: boolean } = {},
+    o: {
+      table?: boolean;
+      para?: boolean;
+      note?: string | undefined;
+      item?: boolean;
+      leadIn?: boolean;
+      visual?: { lang: VisualLang; shown: string };
+      lead?: number;
+    } = {},
   ) => {
     if (start === undefined || end === undefined || end <= start) return;
     out.push({
@@ -305,15 +328,17 @@ function blockUnits(block: string, base: number): Unit[] {
       ...(o.note !== undefined ? { footnote: true as const, note: o.note } : {}),
       ...(o.item ? { item: true as const } : {}),
       ...(o.leadIn ? { leadIn: true as const } : {}),
+      ...(o.visual ? { visual: o.visual.lang, ...(o.visual.shown ? { shown: o.visual.shown } : {}) } : {}),
+      ...(o.lead ? { lead: o.lead } : {}),
     });
   };
   const paragraph = (
     start: number | undefined,
     end: number | undefined,
-    o: { para?: boolean; note?: string | undefined; item?: boolean },
+    o: { para?: boolean; note?: string | undefined; item?: boolean; lead?: number },
   ) => {
     if (start === undefined || end === undefined) return;
-    const t = block.slice(start, end).trim();
+    const t = block.slice(start + (o.lead ?? 0), end).trim();
     if (!/[\r\n]/.test(t) && BOLD_LINE.test(t)) return add("heading", start, end, o);
     if (isDisclaimer(t)) return add("disclaimer", start, end, o);
     const leadIn = LEAD_IN.test(t) && !/[\r\n]/.test(t) && t.length <= 120;
@@ -330,7 +355,10 @@ function blockUnits(block: string, base: number): Unit[] {
           return add("heading", startOf(n), endOf(n), o);
         case "thematicBreak":
           return add("rule", startOf(n), endOf(n), o);
-        case "code":
+        case "code": {
+          const drawn = visual ? drawnVisual(block, n) : null;
+          return add("code", startOf(n), endOf(n), drawn ? { ...o, visual: drawn } : o);
+        }
         case "math":
           return add("code", startOf(n), endOf(n), o);
         case "html":
@@ -347,8 +375,30 @@ function blockUnits(block: string, base: number): Unit[] {
             } else blocks(item, note);
           }
           return;
-        case "blockquote":
+        case "blockquote": {
+          // A callout (#265, R6): its marker line is not shown — a first paragraph that is only the marker is no
+          // unit of text, and one that goes on is read without it (its range still starts at the marker).
+          const at = startOf(n);
+          const first = n.children[0];
+          // The marker must be text: with a `[!NOTE]: …` definition it is a link, and no callout (#265 review).
+          if (
+            visual &&
+            at !== undefined &&
+            calloutType(block.slice(at)) &&
+            first?.type === "paragraph" &&
+            first.children[0]?.type === "text"
+          ) {
+            const markEnd = at + calloutMarkerLength(block.slice(at));
+            const ps = startOf(first);
+            const pe = endOf(first);
+            if (ps !== undefined && pe !== undefined) {
+              if (pe <= markEnd || !block.slice(markEnd, pe).trim()) add("heading", ps, pe, o);
+              else paragraph(ps, pe, { ...o, para: false, lead: markEnd - ps });
+              return blocks({ ...n, children: n.children.slice(1) } as Parents, note);
+            }
+          }
           return blocks(n, note);
+        }
         case "footnoteDefinition":
           return; // checked below, once, if the screen shows it — never where it is written
 
@@ -383,6 +433,11 @@ export function citationUnits(
   partStarts: readonly number[] = [0],
   /** Part starts with something shown before them (a card, a table, a divider): never joined to the part before. */
   shownBetween: ReadonlySet<number> = new Set(),
+  /**
+   * `visual: false` — the rules before #265: no drawn charts or cards, no callouts (a 깊이 조사 report's cleanup keeps
+   * them, R4: the report is not drawn with them, and its text must come out as before).
+   */
+  options: { visual?: boolean } = {},
 ): CitationUnit[] {
   const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
     (a, b) => a - b,
@@ -392,12 +447,14 @@ export function citationUnits(
     const part = text.slice(start, starts[k + 1] ?? text.length);
     let at = start;
     const units: Unit[] = [];
+    const pieces: Piece[] = [];
     for (const block of splitBlocks(part)) {
-      units.push(...blockUnits(block, at));
+      units.push(...blockUnits(block, at, options.visual ?? true, pieces));
       at += block.length;
     }
     units.sort((a, b) => a.start - b.start);
     neighbours(text, units);
+    shownNeighbours(text, units, pieces);
     // A paragraph a tool call cut mid-sentence: the last one before it and the first one after it, no blank line
     // between, and the part does not end a sentence nor stop at `…`, `:`, `：` (`endsPart` — such a part is its own
     // paragraph, as the screen shows it: a progress note, #202).
@@ -432,6 +489,9 @@ export function citationUnits(
     ...(u.inline ? { inline: true as const } : {}),
     ...(u.before ? { before: u.before } : {}),
     ...(u.after ? { after: u.after } : {}),
+    ...(u.visual ? { visual: u.visual } : {}),
+    ...(u.shown ? { shown: u.shown } : {}),
+    ...(u.lead ? { lead: u.lead } : {}),
   }));
 }
 
@@ -455,13 +515,82 @@ function neighbours(text: string, units: Unit[]): void {
     g.forEach((u, i) => {
       const prev = g[i - 1];
       const next = g[i + 1];
-      if (u.leadIn && u.kind === "body" && !u.item && (next?.item || next?.table)) u.kind = "lead_in";
-      if (!u.table) return;
-      if (prev && prev.kind !== "code" && prev.kind !== "rule" && !prev.table)
+      if (u.leadIn && u.kind === "body" && !u.item && (next?.item || next?.table || next?.visual))
+        u.kind = "lead_in";
+      if (!u.table && !u.visual) return;
+      if (prev && prev.kind !== "code" && prev.kind !== "rule" && !prev.table) {
         u.before = lastSentence(text, prev);
+        if (u.visual) u.prev = { start: prev.start, end: prev.end };
+      }
       if (next && next.kind !== "code" && next.kind !== "rule")
         u.after = { start: next.start, end: next.end };
     });
+}
+
+/**
+ * A drawn chart or card's neighbours as the reader sees them (#265 replan 2): `before` — the last sentence of the unit
+ * before it, cut on its visible text (a `?` in a link's address ends nothing); `after` — the first visible line of
+ * the unit under it, kept only when it reads `출처: …` (`**출처**: …` too). Both mapped back to source offsets.
+ */
+function shownNeighbours(text: string, units: Unit[], pieces: readonly Piece[]): void {
+  for (const u of units) {
+    if (!u.visual) continue;
+    if (u.prev) {
+      const { shown, at } = visibleIn(text, pieces, u.prev);
+      const last = sentenceSpans(shown, true).at(-1);
+      if (last) u.before = { start: at[last.start]!, end: at[last.end - 1]! + 1 };
+      else delete u.before;
+      delete u.prev;
+    }
+    if (u.after) {
+      const { shown, at } = visibleIn(text, pieces, u.after);
+      const line = /^[^\r\n]*/.exec(shown)![0];
+      const lead = line.length - line.trimStart().length;
+      const end = line.trimEnd().length;
+      if (end > lead && SOURCE_LINE.test(line)) u.after = { start: at[lead]!, end: at[end - 1]! + 1 };
+      else delete u.after;
+    }
+  }
+}
+
+/**
+ * The citation markers a reader sees as citations (#265 replan 2) — the chips: each `[n]` in the parser's visible text
+ * outside links, images, references and code, part by part as the screen renders it. The citation check of drawn
+ * charts and cards counts only these; the screen draws chips only at these (and the server's) positions.
+ */
+export function shownMarkers(text: string, partStarts: readonly number[] = [0]): ShownMarker[] {
+  return textParts(text, partStarts).flatMap((p) => piecesMarkers(text, p.pieces));
+}
+
+/** The answer's text parts (`partStarts`) and each one's pieces — each part parsed on its own, as the screen does. */
+function textParts(
+  text: string,
+  partStarts: readonly number[],
+): { start: number; end: number; pieces: Piece[] }[] {
+  const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
+    (a, b) => a - b,
+  );
+  return starts.map((start, k) => {
+    const end = starts[k + 1] ?? text.length;
+    const pieces: Piece[] = [];
+    let at = start;
+    for (const block of splitBlocks(text.slice(start, end))) {
+      // Blocks begin a new line (what follows a marker at a block's end is that line's end).
+      if (pieces.length)
+        pieces.push({
+          start: at,
+          end: at,
+          value: "\n",
+          link: true,
+          code: true,
+          synthetic: true,
+          boundary: true,
+        });
+      pieces.push(...blockPieces(parseBlock(block), at));
+      at += block.length;
+    }
+    return { start, end, pieces };
+  });
 }
 
 export type CitationMarker = TextRange & { n: number };
@@ -524,49 +653,56 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
  * `citationUnits` parses them), outside every link, link reference, image and definition — so a `[n]` there is
  * written text, not a link's label or address, an autolink (`<https://…/[1]>`) or code.
  */
-export function plainTextRanges(text: string): TextRange[] {
+export function plainTextRanges(text: string, partStarts: readonly number[] = [0]): TextRange[] {
   const out: TextRange[] = [];
-  let at = 0;
-  for (const block of splitBlocks(text)) {
-    const base = at;
-    at += block.length;
-    const walk = (n: Nodes) => {
-      if (
-        n.type === "link" ||
-        n.type === "linkReference" ||
-        n.type === "image" ||
-        n.type === "imageReference" ||
-        n.type === "definition" ||
-        n.type === "inlineCode" ||
-        n.type === "code"
-      )
-        return;
-      if (n.type === "text" && startOf(n) !== undefined && endOf(n) !== undefined)
-        out.push({ start: base + startOf(n)!, end: base + endOf(n)! });
-      if ("children" in n) for (const c of n.children) walk(c as Nodes);
-    };
-    walk(parseBlock(block));
-  }
+  // Each text part on its own, as the screen renders it (#265 review 9: a tool call between two parts is a boundary —
+  // joined, a card's fence would read as text after the first part's last line).
+  const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
+    (a, b) => a - b,
+  );
+  starts.forEach((start, k) => {
+    const part = text.slice(start, starts[k + 1] ?? text.length);
+    let at = start;
+    for (const block of splitBlocks(part)) {
+      const base = at;
+      at += block.length;
+      const walk = (n: Nodes) => {
+        if (
+          n.type === "link" ||
+          n.type === "linkReference" ||
+          n.type === "image" ||
+          n.type === "imageReference" ||
+          n.type === "definition" ||
+          n.type === "inlineCode" ||
+          n.type === "code"
+        )
+          return;
+        if (n.type === "text" && startOf(n) !== undefined && endOf(n) !== undefined)
+          out.push({ start: base + startOf(n)!, end: base + endOf(n)! });
+        if ("children" in n) for (const c of n.children) walk(c as Nodes);
+      };
+      walk(parseBlock(block));
+    }
+  });
   return out;
 }
 
-/** `[n]` markers of the answer, outside fenced code. Not `[n](link)` (a markdown link) and not `[^n]`. */
+/**
+ * `[n]` markers of the answer (#265 review 11 — one set everywhere): the markers a reader sees as citations, the
+ * chips (`shownMarkers`) — each text part parsed on its own as the screen renders it, in its visible text, outside
+ * links (a link's words, an autolink's address), images, references and code; an escaped `\[1]` or `&#91;1&#93;` is
+ * none. Not `[n](link)` and not `[^n]`. Every unit — a paragraph, a table, a drawn chart or card — is cited only by
+ * these. `units`' code blocks (fenced code, drawn charts) are never markers either.
+ */
 export function citationMarkers(
   text: string,
-  units: readonly CitationUnit[] = citationUnits(text),
+  units: readonly CitationUnit[] = [],
+  partStarts: readonly number[] = [0],
 ): CitationMarker[] {
   const code = units.filter((u) => u.kind === "code");
-  // Inline code spans (`a[1]`) on one line.
-  for (const m of text.matchAll(/`[^`\n]+`/g))
-    code.push({ start: m.index, end: m.index + m[0].length, kind: "code" });
-  const out: CitationMarker[] = [];
-  for (const m of text.matchAll(/\[(\d{1,3})\](?!\()/g)) {
-    const start = m.index;
-    if (code.some((c) => start >= c.start && start < c.end)) continue;
-    const n = Number(m[1]);
-    if (n >= 1) out.push({ n, start, end: start + m[0].length });
-  }
-  return out;
+  return shownMarkers(text, partStarts).filter(
+    (m) => m.n >= 1 && !code.some((c) => m.start >= c.start && m.start < c.end),
+  );
 }
 
 const END = /[.!?。！？]/u;
@@ -597,21 +733,32 @@ function inExpression(text: string, start: number): boolean {
 export function sentenceEndMarkers(
   text: string,
   units: readonly CitationUnit[] = citationUnits(text),
+  partStarts: readonly number[] = [0],
 ): CitationMarker[] {
-  const all = citationMarkers(text, units);
+  const all = citationMarkers(text, units, partStarts);
+  // Each text part as the screen shows it (#265 reviews 12–13): its visible text — emphasis marks are not what
+  // follows a marker (`**출처: 보고서 [1]**`) — and its end is a line end; markers side by side never join across
+  // parts, and the next part's first characters are not what follows a marker.
+  const parts = textParts(text, partStarts).map((p) => ({ ...p, ...visibleIn(text, p.pieces, p) }));
+  const partOf = (at: number) => parts.find((p) => at >= p.start && at < p.end) ?? parts.at(-1)!;
   const out: CitationMarker[] = [];
   for (let i = 0; i < all.length;) {
+    const part = partOf(all[i]!.start);
     let j = i;
-    while (j + 1 < all.length && all[j + 1]!.start === all[j]!.end) j++;
-    const before = text[all[i]!.start - 1] ?? "";
-    const after = text[all[j]!.end] ?? "";
-    const afterNext = text[all[j]!.end + 1] ?? "";
+    while (j + 1 < all.length && all[j + 1]!.start === all[j]!.end && all[j + 1]!.start < part.end) j++;
+    const si = part.at.indexOf(all[i]!.start);
+    const ej = part.at.indexOf(all[j]!.end - 1);
+    const shown = part.shown;
+    const before = si > 0 ? shown[si - 1]! : "";
+    const after = ej >= 0 ? (shown[ej + 1] ?? "") : "";
+    const afterNext = ej >= 0 ? (shown[ej + 2] ?? "") : "";
     // The line end may come after trailing spaces.
-    const lineRest = /^[ \t]*(\r?\n|$)/.exec(text.slice(all[j]!.end, all[j]!.end + 200));
+    const lineRest = ej >= 0 ? /^[ \t]*(\r?\n|$)/.exec(shown.slice(ej + 1, ej + 201)) : null;
     const atEnd =
-      (END.test(after) && !/[A-Za-z0-9_(]/.test(afterNext)) ||
-      /[.!?。！？"”)]/u.test(before) ||
-      (lineRest !== null && before !== "" && !inExpression(text, all[i]!.start));
+      si >= 0 &&
+      ((END.test(after) && !/[A-Za-z0-9_(]/.test(afterNext)) ||
+        /[.!?。！？"”)]/u.test(before) ||
+        (lineRest !== null && before !== "" && !inExpression(text, all[i]!.start)));
     if (atEnd) out.push(...all.slice(i, j + 1));
     i = j + 1;
   }
@@ -622,6 +769,8 @@ export function sentenceEndMarkers(
  * A line right after a table that says where it is from: `출처: …`, `(자료: …)`, `※ …`, `표 1. …`, `표 1 전형별 인원`.
  */
 const CAPTION = /^[\s*_(（[]*(?:(?:출처|자료|근거|source|표)\s*[:：.)\]]|표\s*\d+(?=[\s:：.)\]]))|^\s*※/iu;
+/** The visible line under a drawn chart or card that cites it: `출처: …` (or `(출처: …)`) only. */
+const SOURCE_LINE = /^[\s(（[]*출처\s*[:：]/u;
 
 /**
  * Opinion framing (#202, `common@11`): a sentence that says itself it is the assistant's own judgement — it starts
@@ -655,7 +804,14 @@ const WORD = /[A-Za-z0-9]/;
  * (`유리해요.2027년 …`, `유리해요!30명 …` are two sentences). Not a boundary: a `.` between two ASCII letters or digits
  * (`3.5`, `Node.js`, `example.com`). A line break is a boundary. Ranges of `t`, trimmed, never empty.
  */
-export function sentenceSpans(t: string): TextRange[] {
+export function sentenceSpans(
+  t: string,
+  /**
+   * Markers drawn as one chip with the sentence's end belong to it (#265 review 13 — `MARKER_GROUP`, the screen's
+   * rule): `입니다. [1]`, `입니다.[1] [2]`. Off for the reports and paragraph checks, which keep their cut.
+   */
+  groups = false,
+): TextRange[] {
   const out: TextRange[] = [];
   let start = 0;
   const push = (end: number) => {
@@ -667,9 +823,11 @@ export function sentenceSpans(t: string): TextRange[] {
   };
   for (let i = 0; i < t.length;) {
     const ch = t[i]!;
-    if (ch === "\n") {
+    // A line break of any kind (LF, CRLF, CR — #265 review 6) ends a sentence; offsets stay the text's own.
+    if (ch === "\n" || ch === "\r") {
       push(i);
-      start = ++i;
+      i += ch === "\r" && t[i + 1] === "\n" ? 2 : 1;
+      start = i;
       continue;
     }
     if (TERMINAL.test(ch) && !(ch === "." && WORD.test(t[i - 1] ?? "") && WORD.test(t[i + 1] ?? ""))) {
@@ -677,7 +835,7 @@ export function sentenceSpans(t: string): TextRange[] {
       for (;;) {
         if (j < t.length && (TERMINAL.test(t[j]!) || CLOSER.test(t[j]!))) j++;
         else {
-          const m = /^\[\d{1,3}\]/.exec(t.slice(j));
+          const m = (groups ? MARKER_GROUP : /^\[\d{1,3}\]/).exec(t.slice(j));
           if (!m) break;
           j += m[0].length;
         }
@@ -739,7 +897,7 @@ function endsPart(text: string, start: number, end: number): boolean {
  */
 export function unitSentences(t: string): string[] {
   return t
-    .split(/\r?\n/u)
+    .split(/\r\n|\r|\n/u)
     .flatMap((raw) => {
       const quoted = raw.replace(/^[\s>]+/u, "");
       const item = LIST_MARKER.exec(quoted);
@@ -777,20 +935,31 @@ function lastSentence(text: string, u: TextRange): TextRange {
 export function uncitedUnits(
   text: string,
   units: readonly CitationUnit[] = citationUnits(text),
+  /** The answer's markers (`citationMarkers(text, units, partStarts)` — the chips, part by part). */
   markers: readonly CitationMarker[] = citationMarkers(text, units),
 ): TextRange[] {
   const cited = (r: TextRange) => markers.some((m) => m.start >= r.start && m.end <= r.end);
   const blocks = units.filter((u) => !u.inline);
   const tableCited = (u: CitationUnit) => {
+    // A drawn chart or card (#265 replan 2): its sentence before and its `출처:` line after, both found on the
+    // visible text (`shownNeighbours`).
+    if (u.visual) return (!!u.before && cited(u.before)) || (!!u.after && cited(u.after));
     if (u.before && cited(u.before)) return true;
     if (!u.after) return false;
-    const t = text.slice(u.after.start, u.after.end).trim();
-    return !/[\r\n]/.test(t) && t.length <= 160 && CAPTION.test(t) && cited(u.after);
+    // Only the first line right under it (#265 review: a sentence that follows without a blank line is the same
+    // paragraph, but not the caption).
+    const line = /^[^\r\n]*/.exec(text.slice(u.after.start, u.after.end))![0];
+    const t = line.trim();
+    const range = { start: u.after.start, end: u.after.start + line.length };
+    // A table's caption keeps its 160-character limit.
+    return t.length <= 160 && CAPTION.test(t) && cited(range);
   };
   return blocks
     .filter((u) => {
+      // A drawn chart or card (#265 R1): one unit, cited like a table; a steps block of opinion only, as a paragraph.
+      if (u.visual) return !tableCited(u) && !(u.shown && isFramedOpinion(u.shown));
       if (u.kind !== "body" || cited(u)) return false;
-      const t = text.slice(u.start, u.end);
+      const t = text.slice(u.start + (u.lead ?? 0), u.end);
       if (u.table) return !tableCited(u);
       return !isFramedOpinion(t);
     })

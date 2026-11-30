@@ -17,10 +17,15 @@ function retry() {
 
 const Plain = ({ text }: { text: string }) => <div className="md plain">{text}</div>;
 
-class Boundary extends Component<
-  { text: string; cite?: MarkdownCite | undefined; offset?: number | undefined },
-  { failed: boolean }
-> {
+type Props = {
+  text: string;
+  cite?: MarkdownCite | undefined;
+  offset?: number | undefined;
+  visual?: boolean | undefined;
+  live?: boolean | undefined;
+};
+
+class Boundary extends Component<Props, { failed: boolean }> {
   override state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
@@ -53,6 +58,8 @@ class Boundary extends Component<
           text={text}
           {...(this.props.cite ? { cite: this.props.cite } : {})}
           {...(this.props.offset ? { offset: this.props.offset } : {})}
+          visual={!!this.props.visual}
+          live={!!this.props.live}
         />
       </Suspense>
     );
@@ -62,15 +69,9 @@ class Boundary extends Component<
 /**
  * `cite`: the citation markers of a finished answer (#25), drawn as citation buttons, and its paragraphs without a
  * citation marked (#202). `offset`: where this text starts in the answer text (the note's ranges point into it).
+ * `visual` (#265): charts, cards and callouts are drawn — an assistant's answer and a markdown artifact only (R7);
+ * `live`: the text is the growing end of a reply being written (R5).
  */
-export function RichText({
-  text,
-  cite,
-  offset,
-}: {
-  text: string;
-  cite?: MarkdownCite | undefined;
-  offset?: number | undefined;
-}) {
-  return <Boundary text={text} cite={cite} offset={offset} />;
+export function RichText({ text, cite, offset, visual, live }: Props) {
+  return <Boundary text={text} cite={cite} offset={offset} visual={visual} live={live} />;
 }

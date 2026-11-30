@@ -187,6 +187,117 @@ export const CITATION_SCENARIOS = {
     ].join("\n"),
   },
   /**
+   * A diagram among citations (#200): a cited paragraph, a mermaid block whose source holds a `[1]` (code — never a
+   * citation), a wide table without citations and an uncited claim. The marker stays in the diagram's source.
+   */
+  diagram: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "cite", input: { sourceId: "$0.sourceId", snippet: "메모리 가격 회복이 증가를 이끌었다" } },
+    ],
+    answer: [
+      "## 수출 흐름",
+      "",
+      "10월 반도체 수출은 메모리 가격 회복 덕에 늘었어요[1].",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      '  A["메모리 가격 회복 [1]"] --> B["반도체 수출 증가"]',
+      '  B --> C["연말 전망"]',
+      "```",
+      "",
+      "| 품목 | 1월 | 2월 | 3월 | 4월 | 5월 | 6월 | 7월 | 8월 | 9월 | 10월 | 11월 | 12월 |",
+      "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+      "| 메모리 반도체 수출액 | 100억 | 102억 | 104억 | 106억 | 108억 | 110억 | 112억 | 114억 | 116억 | 118억 | 120억 | 122억 |",
+      "",
+      "미국 수출 비중이 가장 컸어요.",
+    ].join("\n"),
+  },
+  /**
+   * Lists whose items are flagged (#261): a numbered list continuing at 100 (three-digit markers), a nested item,
+   * years as numbers (four digits) and a list resumed at 3 (one digit, its indent as any short list's) — the bar
+   * must stay outside each item's marker; then a wide table with a citation in every row (a preview opened in it
+   * stays in view while the table scrolls sideways).
+   */
+  lists: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "cite", input: { sourceId: "$0.sourceId", snippet: "메모리 가격 회복이 증가를 이끌었다" } },
+    ],
+    answer: [
+      "### 이어지는 목록",
+      "",
+      "100. 메모리 가격 회복이 증가를 이끌었어요[1]",
+      "101. 업계는 내년에도 두 자릿수 증가를 예상해요",
+      "",
+      "- 증가의 배경은 메모리 가격이에요[1]",
+      "  - 미국 수출 비중이 가장 컸어요",
+      "",
+      "연도별로 보면:",
+      "",
+      "2025. 수출[1]",
+      "2026. 올해도 증가가 이어질 것으로 예상돼요",
+      "",
+      "이어서 정리하면:",
+      "",
+      "3. 생산량[1]",
+      "",
+      "| 품목 | 1월 | 2월 | 근거 | 4월 | 5월 | 6월 | 7월 | 8월 | 9월 | 10월 |",
+      "|---|---|---|---|---|---|---|---|---|---|---|",
+      ...["메모리", "시스템", "파운드리", "패키징", "장비", "소재"].map(
+        (k, i) =>
+          `| ${k} | ${100 + i}억 | ${102 + i}억 | 가격 회복[1] | 106억 | 108억 | 110억 | 112억 | 114억 | 116억 | 118억 |`,
+      ),
+      "",
+      "※ 이 답변은 공개 보도를 바탕으로 했어요.",
+    ].join("\n"),
+  },
+  /**
+   * Charts and cards among citations (#265): a chart cited by the sentence right before it, a number card by the
+   * `출처:` line right after it (behind a lead-in), a callout cited inside, and a line chart whose JSON holds a `[1]`
+   * (code — never a citation) after an uncited sentence: that sentence and the chart, as one unit, are flagged.
+   */
+  visual: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "cite", input: { sourceId: "$0.sourceId", snippet: "메모리 가격 회복이 증가를 이끌었다" } },
+      {
+        tool: "cite",
+        input: {
+          sourceId: "$0.sourceId",
+          snippet:
+            "산업통상자원부는 10일 10월 반도체 수출이 전년 같은 달보다 32% 늘어난 142억 달러로 집계됐다고 밝혔다.",
+        },
+      },
+    ],
+    answer: [
+      "## 10월 반도체 수출",
+      "",
+      "10월 수출은 메모리 가격 회복 덕에 늘었어요[1]. 증가율은 아래와 같아요[2].",
+      "",
+      "```chart",
+      '{"type":"bar","title":"10월 반도체 수출 증가율","labels":["10월"],"series":[{"name":"증가율","values":[32]}],"unit":"%"}',
+      "```",
+      "",
+      "핵심 수치만 모으면 이래요:",
+      "",
+      "```stats",
+      '{"items":[{"label":"수출액","value":142,"unit":"억 달러"},{"label":"증가율","value":32,"unit":"%","trend":"up"}]}',
+      "```",
+      "",
+      "출처: 가나다 신문[2]",
+      "",
+      "> [!NOTE]",
+      "> 메모리 가격 회복이 증가를 이끌었어요[1].",
+      "",
+      "월별로 보면 이래요.",
+      "",
+      "```chart",
+      '{"type":"line","title":"월별 추이 [1]","labels":["8월","9월","10월"],"series":[{"name":"수출","values":[120,null,142]}],"unit":"억 달러"}',
+      "```",
+    ].join("\n"),
+  },
+  /**
    * A follow-up that cites pages fetched in an earlier answer of the same conversation (after `conflict`): found
    * with sources_list, checked again against the stored text. `[3]` was never cited in this answer.
    */

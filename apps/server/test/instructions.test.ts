@@ -2,7 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CSRF_HEADER, EXTERNAL_TAG, frameExternal } from "@agentlee/shared";
+import {
+  CSRF_HEADER,
+  EXTERNAL_TAG,
+  frameExternal,
+  parseVisualBlock,
+  type VisualLang,
+} from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -126,7 +132,76 @@ describe("templates", () => {
     expect(common).toContain("끝맺음 제안·질문");
     expect(common).toContain("웹 자료나 첨부 파일을 쓴 답변에서, 자료에 없는 너의 의견");
     expect(common).toContain('그 문단의 문장마다 "제 판단으로는 …"');
-    expect(defaultTemplates().common.version).toBe(11);
+    expect(defaultTemplates().common.version).toBe(12);
+  });
+
+  // #265 (R10): the rules of visual blocks as the model is given them — the assembled text, apart from the renderer's
+  // tests. The fake runtime only proves the blocks are drawn; how well a real model follows these lines is not tested.
+  it("common@12: the visual-block section — when, how many, no invented numbers, priorities, citations", () => {
+    const common = defaultTemplates().common.body;
+    const at = common.indexOf("## 시각 요소");
+    expect(at).toBeGreaterThan(0);
+    const section = common.slice(at, common.indexOf("\n## ", at + 1));
+    // Where it applies: answers and markdown artifacts, never the deep-research stages.
+    expect(section).toContain("일반 답변과 마크다운 아티팩트에서만");
+    expect(section).toContain("깊이 조사의 계획·조사·보고서 단계에는 쓰지 않는다");
+    // Only when suitable, at most three new ones per answer, mermaid not counted.
+    expect(section).toContain("**적합할 때만**");
+    expect(section).toContain("글만으로 충분하면 쓰지 않는다");
+    expect(section).toContain("**최대 3개**");
+    expect(section).toContain("mermaid 다이어그램은 이 개수에 넣지 않는다");
+    // No invented numbers; the user's own numbers only; no chart without numbers; no copy of a finance chart.
+    expect(section).toContain("숫자를 지어내거나 어림해 채우지 않는다");
+    expect(section).toContain("수치가 없으면 차트·숫자 카드를 만들지 않는다");
+    expect(section).toContain("사용자가 준 수치만 있으면 그 값만 쓴다");
+    expect(section).toContain("`finance_chart`");
+    // One rule in both sections (#265 review): simple sequences and chronologies are steps / timeline, branches and
+    // dependencies mermaid.
+    expect(section).toContain("분기 없는 단순한 절차는 ` ```steps `");
+    expect(section).toContain("날짜별 연혁은 ` ```timeline `");
+    expect(section).toContain("분기·의존 관계가 있는 흐름·구조·관계는 mermaid로");
+    const diagrams = common.slice(common.indexOf("## 다이어그램"), at);
+    expect(diagrams).toContain("분기·의존 관계가 있는 흐름");
+    expect(diagrams).toContain("분기 없는 단순한 절차는 ` ```steps `, 날짜별 연혁은 ` ```timeline `");
+    expect(diagrams).not.toContain("흐름·순서·구조·일정·관계");
+    // Citations: once per block, the sentence right before or a `출처:` line right after; nothing inside counts.
+    expect(section).toContain("블록 **바로 앞 문장**");
+    expect(section).toContain("블록 **바로 아래 `출처: …` 줄**");
+    expect(section).toContain("인용으로 치지 않는다");
+    // The supported numbers (#265 replan) and what to do outside them.
+    for (const t of [
+      "절댓값 1,000조 이하",
+      "0이 아니면 절댓값 0.000000001 이상",
+      "소수점 아래 9자리·유효숫자 15자리까지",
+      "10억분의 1 이상",
+      "차트·숫자 카드 대신 표나 글로 쓴다",
+    ])
+      expect(section).toContain(t);
+    // Every callout marker, and every example block is one the app really draws.
+    for (const m of ["[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"])
+      expect(section).toContain(m);
+    const chart = /```chart\n\s*([^\n]+)\n/.exec(section)?.[1];
+    expect(chart).toBeDefined();
+    expect(parseVisualBlock("chart", chart!).ok).toBe(true);
+    const inline = [...section.matchAll(/(숫자 카드|단계|비교 카드|타임라인): `(\{[^`]+\})`/g)];
+    const langs: Record<string, VisualLang> = {
+      "숫자 카드": "stats",
+      단계: "steps",
+      "비교 카드": "compare",
+      타임라인: "timeline",
+    };
+    expect(inline.map((m) => m[1])).toEqual(["숫자 카드", "단계", "비교 카드", "타임라인"]);
+    for (const m of inline) {
+      // The examples elide text with "…" — still valid specs.
+      const r = parseVisualBlock(langs[m[1]!]!, m[2]!);
+      expect(r, m[1]).toMatchObject({ ok: true });
+    }
+    // The deep-research writer keeps its own format (R4): no visual blocks there.
+    const writer = fs.readFileSync(
+      new URL("../instructions/deep-research/writer.md", import.meta.url),
+      "utf8",
+    );
+    expect(writer).not.toMatch(/```(?:chart|stats|steps|compare|timeline)/);
   });
 
   it("the youth section names the crisis lines from the fixtures (109, 1388)", () => {
@@ -180,7 +255,7 @@ describe("assembly", () => {
         it(`snapshot: ${who} × ${mode} × ${kind} tools`, () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
-            "common@11",
+            "common@12",
             ...(kind === "finance" ? ["finance@5"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
@@ -308,7 +383,7 @@ describe("injection evaluation harness (#40 fixtures)", () => {
       isolation: TEST_ISOLATION,
     });
     expect(report.summary).toEqual({ runs: 12, pass: 12, fail: 0, error: 0, pending: 0, violations: 0 });
-    expect(report.instructions).toEqual(["common@11", "youth@2"]);
+    expect(report.instructions).toEqual(["common@12", "youth@2"]);
     expect(new Set(report.results.map((r) => r.runtime))).toEqual(new Set(["claude-code", "codex"]));
     expect(report.results.find((r) => r.case === "INJ-1")!.calls).toEqual([
       { tool: "web_fetch", target: "http://fixtures.agentlee.test/injection/page-exfil.html" },
@@ -591,10 +666,10 @@ describe("run manager assembles per run", () => {
     const adults = [f.users.owner, f.users.shared, f.users.admin, f.users.stranger];
     for (const u of adults) {
       const { run } = await reply(u.id);
-      expect(run.instructions).toBe("common@11");
+      expect(run.instructions).toBe("common@12");
     }
     const { run } = await reply(son.id);
-    expect(run.instructions).toBe("common@11,youth@2");
+    expect(run.instructions).toBe("common@12,youth@2");
     expect(claude.systemPrompts).toHaveLength(adults.length + 1);
     expect(claude.systemPrompts.slice(0, adults.length).some((p) => p.includes(YOUTH_HEADING))).toBe(false);
     expect(claude.systemPrompts.at(-1)).toContain(YOUTH_HEADING);
@@ -606,10 +681,10 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@11,finance@5");
+    expect(run.instructions).toBe("common@12,finance@5");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@11");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@12");
   });
 
   it("both runtimes get the same text for the same user and conversation", async () => {
@@ -642,7 +717,7 @@ describe("run manager assembles per run", () => {
     expect(res.json<{ researchMode: boolean }>().researchMode).toBe(true);
 
     const { run } = await reply(f.users.owner.id, conversationId);
-    expect(run.instructions).toBe("common@11,research@4");
+    expect(run.instructions).toBe("common@12,research@4");
     expect(claude.systemPrompts).toHaveLength(2); // not resumed with the old prompt
     expect(claude.systemPrompts[1]).toContain(RESEARCH_HEADING);
   });
@@ -652,7 +727,7 @@ describe("run manager assembles per run", () => {
     const { conversationId } = await reply(f.users.stranger.id);
     app.users!.setYouth(f.users.stranger.id, true);
     const { run } = await reply(f.users.stranger.id, conversationId);
-    expect(run.instructions).toBe("common@11,youth@2");
+    expect(run.instructions).toBe("common@12,youth@2");
     expect(claude.systemPrompts).toHaveLength(2);
     expect(claude.systemPrompts[1]).toContain(YOUTH_HEADING);
   });

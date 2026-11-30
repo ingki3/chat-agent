@@ -139,7 +139,7 @@ export function TableView({ t }: { t: TablePart }) {
   const toggle = (key: string) =>
     setSort((s) => (s?.key !== key ? { key, dir: 1 } : s.dir === 1 ? { key, dir: -1 } : null));
   return (
-    <div className={`tablewrap${t.rows.length > 12 ? " tall" : ""}`} data-testid="table-part">
+    <div className={`tablewrap table-part${t.rows.length > 12 ? " tall" : ""}`} data-testid="table-part">
       <table>
         <thead>
           <tr>
@@ -213,8 +213,14 @@ const PartView = memo(function PartView({
   text,
   offset,
   sources,
+  visual,
+  live,
 }: {
   part: PublicPart;
+  /** Charts, cards and callouts drawn (#265 R7: an assistant's answer). */
+  visual: boolean;
+  /** This text part is the growing end of a reply being written (#265 R5). */
+  live: boolean;
   cite?: MarkdownCite | undefined;
   text: string;
   /** A text part: where it starts in the answer text (the note's ranges point into it, #202). */
@@ -224,7 +230,7 @@ const PartView = memo(function PartView({
 }) {
   switch (part.type) {
     case "text":
-      return <RichText text={part.text} cite={cite} offset={offset} />;
+      return <RichText text={part.text} cite={cite} offset={offset} visual={visual} live={live} />;
     // The source note (#185): a citation note and a finance note of the same answer are one "출처" box.
     case "citation_note":
     case "finance_note":
@@ -325,14 +331,26 @@ function FileChip({ part, view }: { part: Extract<PublicPart, { type: "file_ref"
 
 /**
  * The ranges of a note the answer marks in place (#202): only a note whose ranges are the screen's own blocks
- * (`units: 2`, review 4차). An older note's ranges came from a line split the screen does not draw — they are only
+ * (`units: 2`, review 4차; `units: 3` with drawn charts and cards as units, #265). An older note's ranges came from a
+ * line split the screen does not draw — they are only
  * counted ("출처 표시 없는 문단 N개" as text), never marked.
  */
 export function markedRanges(note: CitationNotePart): CitationNotePart["missing"] | undefined {
-  return note.units === 2 && !note.unbacked && note.missing.length ? note.missing : undefined;
+  return (note.units === 2 || note.units === 3) && !note.unbacked && note.missing.length
+    ? note.missing
+    : undefined;
 }
 
-export function Parts({ parts, streaming = false }: { parts: readonly PublicPart[]; streaming?: boolean }) {
+export function Parts({
+  parts,
+  streaming = false,
+  visual = false,
+}: {
+  parts: readonly PublicPart[];
+  streaming?: boolean;
+  /** An assistant's answer: its charts, cards and callouts are drawn (#265 R7) — never a user's message. */
+  visual?: boolean;
+}) {
   // Citations (#25): once the answer is finished and carries the server's note, `[n]` become citation buttons.
   const note = streaming ? undefined : citationNoteOf(parts);
   // The answer's paragraphs without a citation are marked in its text with this id (#202): the note's summary
@@ -400,6 +418,8 @@ export function Parts({ parts, streaming = false }: { parts: readonly PublicPart
             text={answer}
             offset={offsets.get(s.index) ?? 0}
             sources={sources && s.index === sources.at ? sources : undefined}
+            visual={visual}
+            live={streaming && s.index === parts.length - 1 && s.part.type === "text"}
           />
         ),
       )}

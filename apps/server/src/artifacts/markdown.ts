@@ -1,6 +1,7 @@
 import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math, mathHtml } from "micromark-extension-math";
+import { visualHtmlExtension } from "./visual.js";
 
 /**
  * A markdown artifact as HTML, made by the server (#172): the served original (`/a/:id/v/:ver/raw`) and the PDF
@@ -10,7 +11,9 @@ import { math, mathHtml } from "micromark-extension-math";
  *   `<script>` or `<img onerror=…>` are inert text;
  * - link URLs are limited to safe protocols (`allowDangerousProtocol` off: `javascript:`, `data:` … become empty);
  * - images become links (no request to wherever the markdown points — the CSP refuses them anyway);
- * - math is KaTeX as MathML only (no stylesheet needed), with `trust: false` (no `\href`, `\url`, `\html…`).
+ * - math is KaTeX as MathML only (no stylesheet needed), with `trust: false` (no `\href`, `\url`, `\html…`);
+ * - charts, cards and callouts (#265) are drawn from their fenced blocks and quotes (`visual.ts`, styles
+ *   `VISUAL_STYLE`); a block that is not drawn stays code with its reason.
  * The page around it has no script (`serve.ts`).
  */
 export function markdownHtml(markdown: string): string {
@@ -21,6 +24,7 @@ export function markdownHtml(markdown: string): string {
     htmlExtensions: [
       gfmHtml(),
       mathHtml({ output: "mathml", throwOnError: false, trust: false, strict: "ignore" }),
+      visualHtmlExtension(markdown),
     ],
   });
   // Every `<img` in the output is micromark's own (raw HTML is escaped), with its attributes escaped.
@@ -45,4 +49,14 @@ export const MARKDOWN_STYLE =
   // Inline code keeps its spaces (a 깊이 조사 report shows names and passages as code, #233) and still wraps.
   ".md :not(pre)>code{white-space:pre-wrap;overflow-wrap:anywhere}" +
   ".md th{position:static}.md img{max-width:100%}.md .math-display{overflow:auto;margin:0 0 12px}" +
-  ".md a{color:#2f6fb0}.md hr{border:0;border-top:1px solid #8886;margin:16px 0}";
+  ".md a{color:#2f6fb0}.md hr{border:0;border-top:1px solid #8886;margin:16px 0}" +
+  // On screen as in the app (#261): Korean breaks only at spaces; a table cell folds at words only (its minimum
+  // width never shrinks to one letter), so a wide table scrolls; inline code in a cell follows the cell; inline
+  // math wider than the page scrolls inside itself, on the text's baseline, links above its box (where
+  // `baseline-source` is known — not Safari, where wide inline math overflows as before: a known limit).
+  // Print and the PDF export keep their layout.
+  "@media screen{.md{word-break:keep-all}.md :is(th,td){overflow-wrap:break-word;word-break:keep-all}" +
+  ".md :is(th,td) code{overflow-wrap:break-word}" +
+  "@supports (baseline-source:last){.md .math-inline{display:inline-block;max-width:100%;overflow-x:auto;" +
+  "overflow-y:hidden;baseline-source:last;box-sizing:border-box;padding:4px 3px 4px 0;" +
+  "margin:-4px -3px -4px 0}.md a{position:relative;z-index:1}}}";

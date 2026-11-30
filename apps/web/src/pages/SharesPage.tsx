@@ -10,6 +10,7 @@ import {
   MODE_LABEL,
   MyShare,
   TargetPicker,
+  TargetsError,
   targetOf,
   when,
   type TargetDraft,
@@ -17,6 +18,7 @@ import {
 import { Parts } from "../chat/Parts.js";
 import { TopBar } from "../Shell.js";
 import { FileViewContext } from "../files/context.js";
+import { onStreamOpen } from "../build-version.js";
 
 /** "가족에게 공유" for one of my conversations: live, or "이 메시지까지" (a frozen snapshot, decision #3). */
 function ShareForm() {
@@ -74,6 +76,7 @@ function ShareForm() {
         <BoundaryPicker conversationId={conversationId} value={boundary} onChange={setBoundary} />
       )}
       <TargetPicker value={target} onChange={setTarget} />
+      <TargetsError />
       <p className="muted small">
         공유받은 가족은 읽기만 해요. 생각 과정과 도구의 원본 결과는 보이지 않아요.
       </p>
@@ -250,6 +253,8 @@ export function SharedViewPage({ id }: { id: string }) {
   useEffect(() => {
     if (gone) return;
     const es = new EventSource(shares.eventsUrl(id));
+    // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+    es.addEventListener("open", onStreamOpen);
     const close = () => {
       es.close();
       setGone(true);
@@ -294,7 +299,7 @@ export function SharedViewPage({ id }: { id: string }) {
           <ol className="shared-messages">
             {d.messages.map((m) => (
               <li key={m.id} className={`msg ${m.role}`} data-testid="shared-message">
-                <Parts parts={m.parts as PublicPart[]} />
+                <Parts parts={m.parts as PublicPart[]} visual={m.role === "assistant"} />
               </li>
             ))}
           </ol>

@@ -5,7 +5,12 @@ import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import fastifyStatic from "@fastify/static";
 import type { JWTVerifyGetKey } from "jose";
-import { YOUTUBE_EGRESS_HOSTS, type HealthResponse } from "@agentlee/shared";
+import {
+  APP_BUILD_HEADER,
+  buildIdFromHtml,
+  YOUTUBE_EGRESS_HOSTS,
+  type HealthResponse,
+} from "@agentlee/shared";
 import { createAccessVerifier } from "./auth/access-jwt.js";
 import { registerCsrf, registerSession, registerTrustBoundary } from "./auth/plugin.js";
 import { registerAuthRoutes, type AuthRouteOptions } from "./auth/routes.js";
@@ -147,7 +152,7 @@ import { registerNotificationRoutes } from "./notifications/routes.js";
 import { NotificationService, type NotificationServiceOptions } from "./notifications/service.js";
 import { loadOrCreateVapidKeys } from "./notifications/vapid.js";
 import { AppEvents } from "./events.js";
-import { isApiPath, isArtifactPath, isPublicLinkPath, routerPath } from "./paths.js";
+import { isApiPath, isApiRequest, isArtifactPath, isPublicLinkPath, routerPath } from "./paths.js";
 import { MERMAID_FRAME_PATH, registerMermaidFrame } from "./mermaid-frame.js";
 import type { Config } from "./config.js";
 import { registerDiag, type DiagOptions } from "./diag.js";
@@ -197,6 +202,11 @@ export { isApiPath };
 
 declare module "fastify" {
   interface FastifyInstance {
+    /**
+     * 새 버전 안내 (#262): the build of the web app this server serves — its entry file name, read from the built
+     * `index.html` — sent on every `/api` answer as `X-App-Build`. Undefined without a built UI (development, tests).
+     */
+    readonly appBuild: string | undefined;
     /** Accounts and sessions; undefined when the app is built without a database (some tests). */
     users: UserStore | undefined;
     appEvents: AppEvents;
@@ -494,6 +504,8 @@ function ephemeralKey(db: Db): Buffer {
 export async function buildApp(config: Config, opts: BuildOptions = {}): Promise<FastifyInstance> {
   // Review round 23: every secret this server holds is known before anything can produce output.
   registerConfigSecrets(config);
+  /** Set once the built UI is attached (end of this function); every `/api` answer names it (#262). */
+  let appBuild: string | undefined;
   const logOn = opts.logStream !== undefined || (opts.logger ?? config.env !== "test");
   const logDest = opts.logStream ?? (config.logFile ? rotatingFile(config.logFile) : undefined);
   const app = Fastify({
@@ -505,6 +517,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       logEvent(req.log, "info", "request.error", { err, errorCode: "bad_request", category: "client" });
       reply.headers(BASE_HEADERS).header("Cache-Control", "no-store");
       if (config.env === "production") reply.header("Content-Security-Policy", APP_CSP);
+      if (appBuild && isApiPath(req.url)) reply.header(APP_BUILD_HEADER, appBuild);
       return reply.code(400).send({ error: "invalid_request" });
     },
   });
@@ -519,8 +532,11 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   // Every JSON and text response is scrubbed of known secrets, whichever route made it (round 25).
   registerResponseScrub(app);
 
-  app.addHook("onSend", async (_req, reply, payload) => {
+  // Read by openSse too (hijacked replies skip onSend).
+  app.decorate("appBuild", { getter: () => appBuild });
+  app.addHook("onSend", async (req, reply, payload) => {
     reply.headers(BASE_HEADERS);
+    if (appBuild && isApiRequest(req)) reply.header(APP_BUILD_HEADER, appBuild);
     // A route that sets its own CSP keeps it (artifact originals, #27: a stricter, sandboxing one).
     if (config.env === "production" && !reply.hasHeader("Content-Security-Policy"))
       reply.header("Content-Security-Policy", APP_CSP);
@@ -1718,6 +1734,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     const webDist = opts.webDist ?? DEFAULT_WEB_DIST;
     if (fs.existsSync(path.join(webDist, "index.html"))) {
       const indexHtml = fs.readFileSync(path.join(webDist, "index.html"));
+      appBuild = buildIdFromHtml(indexHtml.toString("utf8"));
       appPage = async () => indexHtml;
       await app.register(fastifyStatic, { root: webDist, index: ["index.html"], wildcard: false });
       // SPA fallback: client-side routes (e.g. /c/123) get index.html.

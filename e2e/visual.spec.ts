@@ -1,0 +1,836 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  expect,
+  test,
+  type APIRequestContext,
+  type Browser,
+  type Locator,
+  type Page,
+} from "@playwright/test";
+import { csrf, MOM, newConversation, newMember, sendMessage as send, signIn, useAccount } from "./helpers.js";
+
+/**
+ * Charts, cards and callouts in answers (#265). Answers come from the FakeRuntime's `/mdecho` (the markdown as typed;
+ * `@@pause@@` waits, `@@tool@@` is a tool call there) and `/cite visual`; artifacts from `/artifact`. What a real model
+ * writes is not tested here — only that what it writes is drawn, everywhere it should be and nowhere else.
+ */
+
+const fence = (lang: string, spec: unknown) => `\`\`\`${lang}\n${JSON.stringify(spec)}\n\`\`\``;
+
+/** The chart colours of each theme (the shared palette; its unit test checks contrast) and the panel under them. */
+const THEME = {
+  light: { panel: "#ffffff", s0: "#2f6db5" },
+  dark: { panel: "#262522", s0: "#4a8fe0" },
+} as const;
+const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
+
+const BAR = {
+  type: "bar",
+  title: "월별 매출",
+  labels: ["1월", "2월", "3월"],
+  series: [{ name: "매출", values: [120, -20, null] }],
+  unit: "억 원",
+  source: "가나다 신문",
+};
+const CHARTS: Record<string, unknown> = {
+  bar: BAR,
+  hbar: {
+    type: "hbar",
+    title: "만족도",
+    labels: ["배송 속도", "가격", "품질", "고객 응대"],
+    series: [{ name: "점수", values: [4.6, 4.1, 4.4, -0.5] }],
+    unit: "점",
+  },
+  stacked: {
+    type: "stacked",
+    title: "분기별 구성",
+    labels: ["1분기", "2분기", "3분기"],
+    series: [
+      { name: "원자력", values: [30, 32, 31] },
+      { name: "석탄", values: [35, 30, 28] },
+      { name: "손실", values: [-5, -4, null] },
+    ],
+    unit: "%",
+  },
+  line: {
+    type: "line",
+    title: "기준금리",
+    labels: ["2022", "2023", "2024", "2025"],
+    series: [
+      { name: "한국", values: [3.25, 3.5, null, 2.5] },
+      { name: "미국", values: [4.5, 5.5, 4.5, 3.75] },
+    ],
+    unit: "%",
+  },
+  area: {
+    type: "area",
+    title: "일별 방문자",
+    labels: Array.from({ length: 20 }, (_, i) => `11/${i + 1}`),
+    series: [{ name: "방문자", values: Array.from({ length: 20 }, (_, i) => 12000 + ((i * 1700) % 7000)) }],
+    unit: "명",
+  },
+  pie: {
+    type: "pie",
+    title: "지출 구성",
+    labels: ["주거", "식비", "교통", "기타"],
+    series: [{ name: "지출", values: [120, 80, 30, 15] }],
+    unit: "만 원",
+  },
+  donut: {
+    type: "donut",
+    title: "포트폴리오",
+    labels: ["국내 주식", "해외 주식", "채권"],
+    series: [{ name: "평가액", values: [4200, 3100, 2000] }],
+    unit: "만 원",
+  },
+  scatter: {
+    type: "scatter",
+    title: "광고비와 매출",
+    xLabel: "광고비",
+    yLabel: "매출",
+    unit: "억 원",
+    series: [
+      {
+        name: "회사",
+        points: [
+          { x: 1, y: 12, label: "가사" },
+          { x: 2.5, y: 18 },
+          { x: 4, y: 25, label: "나사" },
+        ],
+      },
+    ],
+  },
+  combo: {
+    type: "combo",
+    title: "매출과 이익률",
+    labels: ["2023", "2024", "2025"],
+    series: [
+      { name: "매출", values: [1350, 1500, 1720], mark: "bar" },
+      { name: "이익률", values: [7.2, -1.5, 11.3], mark: "line", axis: "right" },
+    ],
+    unit: "억 원",
+    unit2: "%",
+  },
+};
+const CARDS: Record<string, unknown> = {
+  stats: {
+    title: "핵심 수치",
+    items: [
+      { label: "매출", value: 1720, unit: "억 원", delta: "+14.7%", trend: "up", tone: "good" },
+      { label: "이익률", value: "11.3", unit: "%", delta: "+1.5%p", trend: "up" },
+      {
+        label: "부채비율",
+        value: 82,
+        unit: "%",
+        delta: "-3%p",
+        trend: "down",
+        tone: "good",
+        note: "업계 평균 95%",
+      },
+    ],
+  },
+  steps: {
+    title: "설치 순서",
+    steps: [{ title: "앱 받기", detail: "스토어에서 검색해요" }, { title: "로그인" }, { title: "알림 켜기" }],
+  },
+  compare: {
+    title: "요금제",
+    columns: [
+      { title: "기본", summary: "월 9,900원", pros: ["저렴해요"], cons: ["광고가 있어요"] },
+      {
+        title: "프리미엄",
+        summary: "월 14,900원",
+        pros: ["광고 없음", "오프라인 저장"],
+        points: ["가족 6명"],
+      },
+    ],
+  },
+  timeline: {
+    title: "연혁",
+    events: [
+      { date: "2024-03", title: "창업" },
+      { date: "2025-01", title: "첫 제품", detail: "베타 1만 명" },
+      { date: "2026-11", title: "해외 진출" },
+    ],
+  },
+};
+const CALLOUTS = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"]
+  .map((m) => `> [!${m}]\n> ${m} 상자의 내용이에요.`)
+  .join("\n\n");
+const EVERYTHING = [
+  "모든 시각 요소예요.",
+  ...Object.values(CHARTS).map((c) => fence("chart", c)),
+  ...Object.entries(CARDS).map(([k, c]) => fence(k, c)),
+  CALLOUTS,
+  "> 그냥 인용문이에요.",
+  "끝.",
+].join("\n\n");
+
+const lastAssistant = (page: Page) => page.getByTestId("assistant").last();
+
+/** Fails the test on a CSP report, a dialog or a page error. */
+function watchPage(page: Page) {
+  const problems: string[] = [];
+  page.on("dialog", (d) => {
+    problems.push(`dialog: ${d.message()}`);
+    void d.dismiss();
+  });
+  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+  page.on("console", (m) => {
+    if (/Content Security Policy|Refused to/i.test(m.text())) problems.push(`csp: ${m.text().slice(0, 200)}`);
+  });
+  return problems;
+}
+
+/** Posts a message through the API and waits for its run to end. */
+async function runAndWait(request: APIRequestContext, baseURL: string, conversationId: string, text: string) {
+  const r = await request.post(`/api/conversations/${conversationId}/messages`, {
+    data: { text },
+    headers: csrf(baseURL),
+  });
+  expect(r.status()).toBe(201);
+  const { run } = (await r.json()) as { run: { id: string } };
+  await expect
+    .poll(
+      async () => ((await (await request.get(`/api/runs/${run.id}`)).json()) as { endedAt: unknown }).endedAt,
+      {
+        timeout: 20_000,
+      },
+    )
+    .not.toBeNull();
+}
+
+/** A conversation of MOM's with one finished `/mdecho` reply, open in the page. */
+async function answered(page: Page, baseURL: string, markdown: string) {
+  await useAccount(page, MOM);
+  const conv = await newConversation(page.request, baseURL, `시각 ${crypto.randomUUID().slice(0, 8)}`);
+  await runAndWait(page.request, baseURL, conv.id, `/mdecho\n${markdown}`);
+  await page.goto(`/c/${conv.id}`);
+  const reply = lastAssistant(page);
+  await expect(reply).toHaveAttribute("data-status", "complete");
+  return { reply, conv };
+}
+
+/** `inner` lies within `outer`'s width (a pixel of rounding allowed). */
+async function within(inner: Locator, outer: Locator, what: string) {
+  const a = (await inner.boundingBox())!;
+  const b = (await outer.boundingBox())!;
+  expect(a.x, `${what}: left`).toBeGreaterThanOrEqual(b.x - 1);
+  expect(a.x + a.width, `${what}: right`).toBeLessThanOrEqual(b.x + b.width + 1);
+}
+
+/** The colour of a PNG's pixel. */
+async function pngPixel(browser: Browser, png: Buffer, x: number, y: number) {
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  const c = await p.evaluate(
+    async ({ b64, x, y }) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${b64}`;
+      await img.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const g = canvas.getContext("2d")!;
+      g.drawImage(img, 0, 0);
+      const [r, gr, b] = g.getImageData(x, y, 1, 1).data;
+      return { rgb: `rgb(${r}, ${gr}, ${b})`, width: img.width, height: img.height };
+    },
+    { b64: png.toString("base64"), x, y },
+  );
+  await ctx.close();
+  return c;
+}
+
+/**
+ * The topmost filled run of a colour in a PNG (±16 per channel — a rendered page's colour management): from its first
+ * pixel, how far it goes down and across. Null when the colour is not there.
+ */
+async function pngColumn(browser: Browser, png: Buffer, hex: string) {
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  const want = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const r = await p.evaluate(
+    async ({ b64, want }) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${b64}`;
+      await img.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const g = canvas.getContext("2d")!;
+      g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, img.width, img.height).data;
+      const is = (x: number, y: number) => {
+        const i = (y * img.width + x) * 4;
+        return [0, 1, 2].every((c) => Math.abs(d[i + c]! - want[c]!) <= 16);
+      };
+      for (let y = 0; y < img.height; y++)
+        for (let x = 0; x < img.width; x++)
+          if (is(x, y)) {
+            // From a point a little inside the run: its height and width.
+            let h = 0;
+            while (y + h < img.height && is(x + 2, y + h)) h++;
+            const mid = y + Math.floor(h / 2);
+            let w = 0;
+            while (x + w < img.width && is(x + w, mid)) w++;
+            return { x, y, width: w, height: h };
+          }
+      return null;
+    },
+    { b64: png.toString("base64"), want },
+  );
+  await ctx.close();
+  return r;
+}
+
+async function saved(page: Page, chart: Locator, which: "svg" | "png" | "csv") {
+  const dl = page.waitForEvent("download");
+  await chart.getByTestId(`chart-save-${which}`).click();
+  const file = await dl;
+  return { name: file.suggestedFilename(), bytes: fs.readFileSync((await file.path())!) };
+}
+
+test("every chart type, the four cards and five callouts: drawn in an answer, light and dark, inside the column", async ({
+  page,
+  baseURL,
+}) => {
+  const problems = watchPage(page);
+  const { reply } = await answered(page, baseURL!, EVERYTHING);
+  const drawn = reply.locator("[data-visual-state=drawn]");
+  await expect(drawn).toHaveCount(Object.keys(CHARTS).length + Object.keys(CARDS).length);
+  await expect(reply.locator("[data-visual-state=error]")).toHaveCount(0);
+  for (const type of Object.keys(CHARTS)) {
+    const chart = reply.locator(`[data-chart=${type}]`);
+    await expect(chart.getByTestId("chart-svg"), type).toBeVisible();
+    // Its accessible name says what it is.
+    await expect(chart.getByTestId("chart-svg")).toHaveAttribute("aria-label", / 차트, /);
+    await within(chart, reply, type);
+  }
+  for (const kind of Object.keys(CARDS)) await within(reply.locator(`[data-kind=${kind}]`), reply, kind);
+  const callouts = reply.getByTestId("callout");
+  await expect(callouts).toHaveCount(5);
+  await expect(callouts.locator(".callout-title")).toHaveText(["참고", "팁", "중요", "주의", "경고"]);
+  await expect(reply.locator("blockquote")).toHaveText("그냥 인용문이에요.");
+  await expect(reply).not.toContainText("[!NOTE]");
+  // The theme: the first bar in the series colour of each mode, the card on the panel colour.
+  const bar = reply.locator("[data-chart=bar] [data-testid=chart-svg] path").first();
+  for (const mode of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: mode });
+    await expect(bar).toHaveAttribute("fill", THEME[mode].s0);
+    await expect(reply.locator("[data-chart=bar]")).toHaveCSS("background-color", rgb(THEME[mode].panel));
+  }
+  // Nothing sticks out sideways.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+    page.viewportSize()!.width,
+  );
+  expect(problems).toEqual([]);
+});
+
+test("at 390px: charts are laid out for the column, compare cards stack, nothing scrolls sideways", async ({
+  page,
+  baseURL,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { reply } = await answered(page, baseURL!, EVERYTHING);
+  await expect(reply.locator("[data-visual-state=drawn]")).toHaveCount(13);
+  for (const type of Object.keys(CHARTS)) {
+    const chart = reply.locator(`[data-chart=${type}]`);
+    await within(chart.getByTestId("chart-svg"), chart, `${type} svg`);
+    await within(chart.locator(".vz-tools button").last(), chart, `${type} tools`);
+  }
+  const cols = reply.locator(".vz-col");
+  const [a, b] = [(await cols.nth(0).boundingBox())!, (await cols.nth(1).boundingBox())!];
+  expect(b.y).toBeGreaterThan(a.y + a.height - 1); // one under the other
+  // Number cards too: the second under the first, not beside it (#265 review).
+  const stats = reply.locator(".vz-stat");
+  const [s1, s2] = [(await stats.nth(0).boundingBox())!, (await stats.nth(1).boundingBox())!];
+  expect(s2.y).toBeGreaterThan(s1.y + s1.height - 1);
+  expect(Math.abs(s2.x - s1.x)).toBeLessThan(2);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test("hover shows the value with its unit; 표로 보기 by keyboard; SVG, PNG and CSV in the theme's colours", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const { reply } = await answered(page, baseURL!, `매출이에요.\n\n${fence("chart", BAR)}`);
+  const chart = reply.locator("[data-chart=bar]");
+  const hits = chart.getByTestId("chart-hit");
+  await expect(hits).toHaveCount(3);
+  const point = async (i: number) => {
+    if (isMobile) await hits.nth(i).tap();
+    else await hits.nth(i).hover();
+  };
+  await point(0);
+  const tip = chart.getByTestId("chart-tooltip");
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText("1월");
+  await expect(tip).toContainText("120억 원");
+  await expect(chart.getByTestId("chart-band")).toBeVisible();
+  await point(2);
+  await expect(tip).toContainText("값 없음");
+  await within(tip, chart, "tooltip");
+  // …and up and down: the whole tooltip inside the chart card.
+  {
+    const [t, c] = [(await tip.boundingBox())!, (await chart.boundingBox())!];
+    expect(t.y).toBeGreaterThanOrEqual(c.y - 1);
+    expect(t.y + t.height).toBeLessThanOrEqual(c.y + c.height + 1);
+  }
+
+  // The table, by keyboard: the raw values, a missing one as "—", the unit in the header.
+  const toggle = chart.getByTestId("chart-table-toggle");
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  const table = chart.getByTestId("chart-table");
+  await expect(table.locator("th")).toHaveText(["항목", "매출 (억 원)"]);
+  await expect(table.locator("tbody tr")).toHaveText(["1월120", "2월-20", "3월—"]);
+  await page.keyboard.press("Enter");
+  await expect(chart.getByTestId("chart-svg")).toBeVisible();
+
+  const csv = await saved(page, chart, "csv");
+  expect(csv.name).toBe("월별 매출.csv");
+  expect(csv.bytes.toString("utf8")).toBe("﻿항목,매출 (억 원)\r\n1월,120\r\n2월,-20\r\n3월,\r\n");
+  for (const mode of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: mode });
+    await expect(chart.getByTestId("chart-svg").locator("path").first()).toHaveAttribute(
+      "fill",
+      THEME[mode].s0,
+    );
+    const svg = await saved(page, chart, "svg");
+    expect(svg.name).toBe("월별 매출.svg");
+    const text = svg.bytes.toString("utf8");
+    expect(text).toMatch(/^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    expect(text).toContain(`<rect width="`);
+    expect(text).toContain(`style="fill:${THEME[mode].panel}"`);
+    expect(text).toContain(`fill:${THEME[mode].s0}`);
+    expect(text).toContain(">월별 매출</text>");
+    expect(text).not.toMatch(/<script|on\w+=/i);
+    const png = await saved(page, chart, "png");
+    expect(png.name).toBe("월별 매출.png");
+    const corner = await pngPixel(browser, png.bytes, 1, 1);
+    expect(corner.rgb, mode).toBe(rgb(THEME[mode].panel));
+    expect(corner.width).toBeGreaterThan(400);
+    // Not only the background: the middle of the first bar is in the series colour (the PNG is the drawing at 2×).
+    const svgBox = (await chart.getByTestId("chart-svg").boundingBox())!;
+    const barBox = (await chart.getByTestId("chart-svg").locator("path").first().boundingBox())!;
+    const scale = corner.width / svgBox.width;
+    const inside = await pngPixel(
+      browser,
+      png.bytes,
+      Math.round((barBox.x + barBox.width / 2 - svgBox.x) * scale),
+      Math.round((barBox.y + barBox.height / 2 - svgBox.y) * scale),
+    );
+    expect(inside.rgb, `${mode} bar`).toBe(rgb(THEME[mode].s0));
+  }
+});
+
+test("a tooltip taller than a short chart is shown whole: nothing around it clips its last row", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  const label = "서울특별시교육청산하공립 중학교방과후프로그램참여 학생가구연평균부담비용";
+  const spec = {
+    type: "hbar",
+    labels: [label],
+    series: [{ name: "연간 금액", values: [125000] }],
+    unit: "원",
+  };
+  const { reply } = await answered(page, baseURL!, fence("chart", spec));
+  const chart = reply.locator("[data-chart=hbar]");
+  // Text enlarged as a reader's minimum font size would (the default size leaves this tooltip a little shorter than
+  // the drawing): the tooltip must then run past the drawing, whole.
+  await page.addStyleTag({ content: ".vz-tip { font-size: 22px !important; }" });
+  const hit = chart.getByTestId("chart-hit").first();
+  if (isMobile) await hit.tap();
+  else await hit.hover();
+  const tip = chart.getByTestId("chart-tooltip");
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText("125,000원");
+  // The input does what it is for: the tooltip is taller than the drawing — and its own box is not capped or clipped.
+  const [tipBox, svgBox] = [
+    (await tip.boundingBox())!,
+    (await chart.getByTestId("chart-svg").boundingBox())!,
+  ];
+  expect(tipBox.height).toBeGreaterThan(svgBox.height);
+  const own = await tip.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { maxHeight: cs.maxHeight, overflowY: cs.overflowY, scroll: el.scrollHeight - el.clientHeight };
+  });
+  expect(own).toEqual({ maxHeight: "none", overflowY: "visible", scroll: 0 });
+  // Every element around it in the answer that could clip (overflow other than visible) holds its last row whole.
+  const clipped = await tip.evaluate((el) => {
+    const row = el.lastElementChild!.getBoundingClientRect();
+    const out: string[] = [];
+    // Up to the answer's text (the page's own scrolling is not clipping).
+    for (let a = el.parentElement; a && !a.classList.contains("md"); a = a.parentElement) {
+      const cs = getComputedStyle(a);
+      if (cs.overflowY === "visible" && cs.overflowX === "visible") continue;
+      const r = a.getBoundingClientRect();
+      if (row.top < r.top - 1 || row.bottom > r.bottom + 1) out.push(`${a.className} ${cs.overflowY}`);
+    }
+    return out;
+  });
+  expect(clipped).toEqual([]);
+});
+
+test("streaming: a placeholder while a block is open, drawn once closed; stopped or cut by a tool call, the code and why; the same after reload", async ({
+  page,
+  baseURL,
+}) => {
+  await useAccount(page, MOM);
+  const problems = watchPage(page);
+  const conv = await newConversation(page.request, baseURL!, `흐름 ${crypto.randomUUID().slice(0, 8)}`);
+  await page.goto(`/c/${conv.id}`);
+  const json = JSON.stringify(BAR);
+  const cut = json.indexOf('"series"');
+  await send(
+    page,
+    `/mdecho\n앞 문단이에요.\n\n\`\`\`chart\n${json.slice(0, cut)}\n@@pause@@\n${json.slice(cut)}\n\`\`\`\n\n끝.`,
+  );
+  const reply = lastAssistant(page);
+  const block = reply.locator("[data-kind=chart]");
+  await expect(block).toHaveAttribute("data-state", "pending");
+  await expect(block).toContainText("차트 준비 중…");
+  await expect(reply.locator("pre")).toHaveCount(0); // no half JSON flashing by
+  await expect(reply.locator("[data-chart=bar]")).toBeVisible({ timeout: 15_000 });
+  await expect(reply).toHaveAttribute("data-status", "complete");
+
+  // Stopped while the block is open: the code and the reason — not a placeholder forever.
+  await send(
+    page,
+    `/mdecho\n카드예요.\n\n\`\`\`stats\n{"items":[\n@@pause@@\n@@pause@@\n{"label":"a","value":1}]}\n\`\`\``,
+  );
+  const stopped = lastAssistant(page);
+  await expect(stopped.locator("[data-kind=stats]")).toHaveAttribute("data-state", "pending");
+  await page.getByRole("button", { name: "■ 중지" }).click();
+  await expect(stopped.getByText("중지됨")).toBeVisible();
+  const failed = stopped.locator("[data-visual-state=error]");
+  await expect(failed).toBeVisible();
+  await expect(failed.getByTestId("visual-notice")).toHaveText(
+    "숫자 카드를 그리지 못했어요: 블록이 닫히지 않았어요(끝의 ``` 줄이 없어요)",
+  );
+
+  // A tool call cuts the text: the closed chart before it is drawn while the tool runs; an open block before it is
+  // no longer the growing end — its code and why; the block after the call streams as usual.
+  await send(
+    page,
+    `/mdecho\n${fence("chart", { ...BAR, title: "도구 앞" })}\n\n\`\`\`timeline\n{"events":[\n@@tool@@\n뒤 문단.\n\n\`\`\`steps\n{"steps":[\n@@pause@@\n{"title":"하나"}]}\n\`\`\``,
+  );
+  const split = lastAssistant(page);
+  await expect(split.getByTestId("tools")).toContainText("실행 중", { timeout: 10_000 });
+  await expect(split.locator("[data-chart=bar]")).toBeVisible();
+  await expect(split.locator("[data-kind=timeline][data-visual-state=error]")).toBeVisible();
+  await expect(split.locator("[data-kind=steps]")).toHaveAttribute("data-state", "pending", {
+    timeout: 10_000,
+  });
+  await expect(split.locator("[data-kind=steps][data-visual-state=drawn]")).toBeVisible({ timeout: 15_000 });
+  await expect(split).toHaveAttribute("data-status", "complete");
+
+  // Reopened: the same — drawn, drawn, and the stopped one's code with its reason.
+  await page.reload();
+  await expect(page.locator("[data-chart=bar]")).toHaveCount(2);
+  await expect(page.locator("[data-kind=stats][data-visual-state=error]")).toContainText(
+    "블록이 닫히지 않았어요",
+  );
+  await expect(page.locator("[data-kind=timeline][data-visual-state=error]")).toHaveCount(1);
+  await expect(page.locator("[data-kind=steps][data-visual-state=drawn]")).toHaveCount(1);
+  await expect(page.locator("[data-state=pending]")).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
+test("an invalid block stays code with one reason; the answer around it is unchanged", async ({
+  page,
+  baseURL,
+}) => {
+  const { reply } = await answered(
+    page,
+    baseURL!,
+    [
+      "위 문단.",
+      fence("chart", { type: "pie", labels: ["a", "b"], series: [{ name: "x", values: [1, -2] }] }),
+      "```timeline\n{oops\n```",
+      fence("chart", { type: "radar" }),
+      '```json\n{"type":"bar"}\n```',
+      "아래 문단.",
+    ].join("\n\n"),
+  );
+  const failed = reply.locator("[data-visual-state=error]");
+  await expect(failed.getByTestId("visual-notice")).toHaveText([
+    "차트를 그리지 못했어요: series[0].values[1]: 원·도넛 차트에는 음수를 쓸 수 없어요",
+    "타임라인을 그리지 못했어요: JSON 문법 오류예요 (1번째 줄)",
+    /^차트를 그리지 못했어요: 지원하지 않는 차트 종류예요: "radar"/,
+  ]);
+  await expect(failed.locator("pre")).toHaveCount(3);
+  // An ordinary code block is just that.
+  await expect(reply.locator(".codeblk:not(.vz-failed) pre")).toContainText('{"type":"bar"}');
+  await expect(reply).toContainText("아래 문단.");
+});
+
+test("citations: a drawing without one is marked as a whole — summary count, badges and jump targets agree; the table view keeps the mark", async ({
+  page,
+  isMobile,
+}) => {
+  await useAccount(page, MOM);
+  await page.goto("/");
+  await send(page, "/cite visual");
+  const reply = lastAssistant(page);
+  await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 20_000 });
+  const summary = reply.getByTestId("citation-missing-warning");
+  await expect(summary).toHaveText(/^⚠️ 출처 표시 없는 문단 2개/);
+  const marks = reply.getByTestId("citation-missing");
+  await expect(marks).toHaveCount(2);
+  await expect(marks.nth(0)).toHaveText("월별로 보면 이래요.⚠️");
+  // The uncited chart: its outer wrapper is the target, the badge in its bar; its JSON's [1] no chip.
+  const line = marks.nth(1);
+  await expect(line).toHaveAttribute("data-chart", "line");
+  await expect(line).toHaveAttribute("data-visual-state", "drawn");
+  await expect(line.locator(".cite-missing-badge")).toHaveCount(1);
+  await expect(reply.locator(".cite-missing-badge")).toHaveCount(2);
+  // The cited bar chart and number card are not marked; the callout's citation is a chip.
+  await expect(reply.locator("[data-chart=bar]")).not.toHaveAttribute("data-cite-missing", /./);
+  await expect(reply.locator("[data-kind=stats]")).not.toHaveAttribute("data-cite-missing", /./);
+  await expect(reply.getByTestId("callout")).toHaveCount(1);
+  // Moving through the targets.
+  await expect(summary).toHaveJSProperty("tagName", "BUTTON");
+  for (let i = 0; i <= 2; i++) {
+    if (isMobile) await summary.tap();
+    else await summary.click();
+    await expect(marks.nth(i % 2)).toBeFocused();
+  }
+  // The table view: the same wrapper is the target.
+  await line.getByTestId("chart-table-toggle").click();
+  await expect(line.getByTestId("chart-table")).toBeVisible();
+  await expect(marks).toHaveCount(2);
+  await expect(marks.nth(1)).toHaveAttribute("data-chart", "line");
+});
+
+test("only answers and markdown artifacts draw: a user's message, a family share's user message and a code artifact keep the code", async ({
+  browser,
+  baseURL,
+}) => {
+  const owner = await newMember(browser, baseURL!, "vz-owner");
+  const viewer = await newMember(browser, baseURL!, "vz-viewer");
+  const octx = await browser.newContext({ baseURL: baseURL! });
+  const page = await octx.newPage();
+  await signIn(page, baseURL!, owner);
+  const tag = crypto.randomUUID().slice(0, 6);
+  const conv = await newConversation(page.request, baseURL!, `범위 ${tag}`);
+  const md = `${fence("chart", BAR)}\n\n> [!WARNING]\n> 주의 ${tag}`;
+  await runAndWait(page.request, baseURL!, conv.id, `/mdecho\n${md}`);
+  await page.goto(`/c/${conv.id}`);
+  const user = page.getByTestId("user-message").last();
+  await expect(user).toContainText('```chart\n{"type":"bar"');
+  await expect(user.locator("[data-visual-state], svg, .callout")).toHaveCount(0);
+  await expect(lastAssistant(page).locator("[data-chart=bar]")).toBeVisible();
+  await expect(lastAssistant(page).getByTestId("callout")).toHaveCount(1);
+
+  // A family share: the assistant's message draws, the user's keeps its code.
+  const share = await page.request.post(`/api/conversations/${conv.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(share.status()).toBe(201);
+  const { id } = (await share.json()) as { id: string };
+  const vctx = await browser.newContext({ baseURL: baseURL! });
+  const vpage = await vctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  await vpage.goto(`/shared/${id}`);
+  const items = vpage.getByTestId("shared-message");
+  await expect(items).toHaveCount(2);
+  await expect(items.nth(0).locator("[data-visual-state], .callout")).toHaveCount(0);
+  await expect(items.nth(0).locator("pre")).toContainText('"type":"bar"');
+  await expect(items.nth(1).locator("[data-chart=bar] [data-testid=chart-svg]")).toBeVisible();
+  await expect(items.nth(1).getByTestId("callout")).toHaveCount(1);
+
+  // Artifacts: markdown draws, code (even in the language "chart") is code.
+  await runAndWait(page.request, baseURL!, conv.id, `/artifact markdown 문서 ${tag}\n# 문서 ${tag}\n\n${md}`);
+  await runAndWait(
+    page.request,
+    baseURL!,
+    conv.id,
+    `/artifact code:chart 코드 ${tag}\n${JSON.stringify(BAR)}`,
+  );
+  const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
+    items: { id: string; title: string }[];
+  };
+  const byTitle = (t: string) => list.items.find((a) => a.title === t)!.id;
+  await page.goto(`/a/${byTitle(`문서 ${tag}`)}`);
+  const doc = page.getByTestId("artifact-text");
+  await expect(doc).toHaveAttribute("data-kind", "markdown");
+  await expect(doc.locator("[data-chart=bar] [data-testid=chart-svg]")).toBeVisible();
+  await expect(doc.getByTestId("callout")).toHaveCount(1);
+  await page.goto(`/a/${byTitle(`코드 ${tag}`)}`);
+  const code = page.getByTestId("artifact-text");
+  await expect(code).toHaveAttribute("data-kind", "code");
+  await expect(code.locator("pre")).toContainText('"type":"bar"');
+  await expect(code.locator("[data-visual-state]")).toHaveCount(0);
+  await octx.close();
+  await vctx.close();
+});
+
+test("print: the drawing prints, its tools do not", async ({ page, baseURL }) => {
+  const { reply } = await answered(page, baseURL!, fence("chart", BAR));
+  const chart = reply.locator("[data-chart=bar]");
+  await page.emulateMedia({ media: "print" });
+  await expect(chart.getByTestId("chart-svg")).toBeVisible();
+  await expect(chart.locator(".vz-tools")).toBeHidden();
+});
+
+/** The text and the number of filled paths of a PDF's first page (pdfjs, the server's own copy). */
+async function pdfPage(bytes: Buffer) {
+  const dir = path.resolve("apps/server/node_modules/pdfjs-dist");
+  const pdfjs = (await import(pathToFileURL(path.join(dir, "legacy/build/pdf.mjs")).href)) as {
+    getDocument: (o: object) => {
+      promise: Promise<{ numPages: number; getPage: (n: number) => Promise<PdfPage> }>;
+    };
+    OPS: Record<string, number>;
+  };
+  type PdfPage = {
+    getTextContent: () => Promise<{ items: { str?: string }[] }>;
+    getOperatorList: () => Promise<{ fnArray: number[] }>;
+  };
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(bytes),
+    cMapUrl: `${path.join(dir, "cmaps")}/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${path.join(dir, "standard_fonts")}/`,
+  }).promise;
+  let text = "";
+  let fills = 0;
+  for (let n = 1; n <= doc.numPages; n++) {
+    const p = await doc.getPage(n);
+    text += (await p.getTextContent()).items.map((i) => i.str ?? "").join("");
+    const ops = await p.getOperatorList();
+    fills += ops.fnArray.filter(
+      (f) => f === pdfjs.OPS.fill || f === pdfjs.OPS.eoFill || f === pdfjs.OPS.constructPath,
+    ).length;
+  }
+  return { text: text.replace(/\s+/g, ""), fills, pages: doc.numPages };
+}
+
+const SERVER_RENDERS = process.platform === "darwin";
+
+test("a markdown artifact's public link and PDFs draw the same blocks (no script); dark on screen, light in print @heavy", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  await useAccount(page, MOM);
+  const tag = crypto.randomUUID().slice(0, 8);
+  const conv = await newConversation(page.request, baseURL!, `공개 시각 ${tag}`);
+  const md = [
+    `# 보고서 ${tag}`,
+    "",
+    fence("chart", BAR),
+    "",
+    fence("chart", CHARTS.donut),
+    "",
+    fence("stats", CARDS.stats),
+    "",
+    "> [!WARNING]",
+    "> 주의할 점이에요.",
+  ].join("\n");
+  await runAndWait(page.request, baseURL!, conv.id, `/artifact markdown 공개 시각 ${tag}\n${md}`);
+  const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
+    items: { id: string }[];
+  };
+  const artifactId = list.items[0]!.id;
+  const made = await page.request.post(`/api/artifacts/${artifactId}/public-links`, {
+    data: { version: 1, expiresInDays: 7 },
+    headers: csrf(baseURL!),
+  });
+  expect(made.status()).toBe(201);
+  const { path: link } = (await made.json()) as { path: string };
+
+  // The original: fixed markup, the drawings and their values, no script.
+  const raw = await (await page.request.get(`${link}/raw`)).text();
+  expect(raw).toContain('<figure class="vz vz-chart" data-kind="chart" data-chart="bar">');
+  expect(raw).toContain('<div class="vz vz-stats" data-kind="stats">');
+  expect(raw).toContain('<aside class="callout callout-warning"');
+  expect(raw).not.toMatch(/<script/i);
+
+  // A visitor with no account: the frame shows them, light and dark.
+  const stranger = await browser.newContext({ baseURL: baseURL! });
+  const visitor = await stranger.newPage();
+  await visitor.goto(link);
+  const frame = visitor.frameLocator("[data-testid=public-frame]");
+  await expect(frame.locator("figure.vz-chart")).toHaveCount(2);
+  await expect(frame.locator(".callout-warning .callout-title")).toHaveText("주의");
+  const firstBar = frame.locator("figure[data-chart=bar] .vz-w svg path").first();
+  for (const mode of ["light", "dark"] as const) {
+    await visitor.emulateMedia({ colorScheme: mode });
+    await expect(firstBar).toHaveCSS("fill", rgb(THEME[mode].s0));
+    await expect(frame.locator("figure[data-chart=bar]")).toHaveCSS(
+      "background-color",
+      rgb(THEME[mode].panel),
+    );
+  }
+  // At 390px the narrow drawing.
+  await visitor.setViewportSize({ width: 390, height: 844 });
+  await expect(frame.locator("figure[data-chart=bar] .vz-n svg")).toBeVisible();
+  await expect(frame.locator("figure[data-chart=bar] .vz-w svg")).toBeHidden();
+  const cards = frame.locator(".vz-stat");
+  const [c1, c2] = [(await cards.nth(0).boundingBox())!, (await cards.nth(1).boundingBox())!];
+  expect(c2.y).toBeGreaterThan(c1.y + c1.height - 1);
+  await stranger.close();
+
+  if (!SERVER_RENDERS) return;
+  // Where January's bar is when the page is laid out for print at the PDF's content width.
+  const printCtx = await browser.newContext({ viewport: { width: 717, height: 1000 } });
+  const printPage = await printCtx.newPage();
+  await printPage.emulateMedia({ media: "print", colorScheme: "light" });
+  await printPage.setContent(raw);
+  const expected = (await printPage.locator("figure[data-chart=bar] .vz-w svg path").first().boundingBox())!;
+  await printCtx.close();
+  // PDFs (owner's and the public link's): drawn shapes and Korean labels on the page, in the light print colours.
+  const owner = await page.request.get(`/a/${artifactId}/v/1/pdf`);
+  expect(owner.status()).toBe(200);
+  const pub = await page.request.get(`${link}/download?format=pdf`);
+  expect(pub.status()).toBe(200);
+  for (const [what, res] of [
+    ["owner", owner],
+    ["public", pub],
+  ] as const) {
+    const bytes = await res.body();
+    expect(bytes.subarray(0, 5).toString("latin1"), what).toBe("%PDF-");
+    const pdfFile = test.info().outputPath(`${what}.pdf`);
+    fs.writeFileSync(pdfFile, bytes);
+    // The first page as an image (macOS `sips`): the first bar of the bar chart ("1월", 120) — the topmost run of the
+    // light theme's series colour on the page — is a filled column of that colour, not a hairline or a blank.
+    const pngFile = test.info().outputPath(`${what}-page1.png`);
+    execFileSync("sips", ["-s", "format", "png", pdfFile, "--out", pngFile], { stdio: "ignore" });
+    const bar = await pngColumn(browser, fs.readFileSync(pngFile), THEME.light.s0);
+    expect(bar, `${what}: a bar in the series colour on the page`).not.toBeNull();
+    expect(bar!.height, what).toBeGreaterThan(30);
+    expect(bar!.width, what).toBeGreaterThan(6);
+    // …and it is where the layout puts January's bar: the same page laid out for print at the PDF's content width
+    // (A4 less 0.4in margins = 717 CSS px), its first bar's box at 72/96 scale from the 0.4in (28.8pt) margin. A bar
+    // drawn in another category's column fails this.
+    expect(Math.abs(bar!.x - (28.8 + expected.x * 0.75)), `${what}: bar x`).toBeLessThanOrEqual(3);
+    expect(Math.abs(bar!.width - expected.width * 0.75), `${what}: bar width`).toBeLessThanOrEqual(3);
+    const p = await pdfPage(bytes);
+    for (const t of [
+      "월별매출",
+      "1월",
+      "2월",
+      "단위:억원",
+      "출처:가나다신문",
+      "포트폴리오",
+      "핵심수치",
+      "1,720",
+      "주의할점이에요",
+    ])
+      expect(p.text, `${what}: ${t}`).toContain(t);
+    expect(p.fills, what).toBeGreaterThan(10);
+  }
+});

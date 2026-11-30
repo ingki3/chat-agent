@@ -11,6 +11,7 @@ import {
 } from "@agentlee/shared";
 import { errorText, research } from "../api.js";
 import "./research.css";
+import { onStreamOpen } from "../build-version.js";
 
 /**
  * The 깊이 조사 card (#211) in its conversation: the plan to approve, edit or cancel (nothing is searched before 승인),
@@ -136,6 +137,8 @@ function useResearch(id: string) {
   useEffect(() => {
     if (!live || typeof EventSource === "undefined") return;
     const es = new EventSource(research.eventsUrl(id));
+    // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+    es.addEventListener("open", onStreamOpen);
     es.addEventListener("job", (e) => {
       // A bad activity line is dropped, never the whole update (#232).
       const parsed = safeParseResearchJob(JSON.parse((e as MessageEvent<string>).data));

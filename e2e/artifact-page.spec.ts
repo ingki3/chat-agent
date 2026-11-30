@@ -218,7 +218,7 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   const tag = crypto.randomUUID().slice(0, 8);
   const made: { title: string; conv: string }[] = [];
   for (const [i, kind, body] of [
-    [1, "markdown", "# 메모"],
+    [1, "markdown", `# 메모 본문 ${tag}`],
     [2, "table", JSON.stringify({ columns: ["이름"], rows: [["값"]] })],
   ] as const) {
     const conv = await newConversation(page.request, baseURL!, `목록 대화 ${i} ${tag}`);
@@ -233,6 +233,10 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   await page.goto("/artifacts");
   const items = page.getByTestId("artifact-item").filter({ hasText: tag });
   await expect(items).toHaveCount(2);
+  /** Each artifact's own link in the open tab of the list, by its exact title. */
+  const titleLinks = (p: Page) =>
+    made.map((m) => p.getByRole("tabpanel").getByRole("link", { name: m.title, exact: true }));
+  for (const link of titleLinks(page)) await expect(link).toHaveCount(1);
   // Newest change first, each with its conversation.
   await expect(items.nth(0)).toContainText(made[1]!.title);
   await expect(items.nth(0)).toContainText(`목록 대화 2 ${tag}`);
@@ -273,7 +277,10 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   await useAccount(son, SON);
   await son.goto("/artifacts");
   await expect(son.getByRole("tab", { name: "내가 만든 것" })).toHaveAttribute("aria-selected", "true");
-  await expect(son.getByText(tag)).toHaveCount(0);
+  // The list has loaded (SON's own artifacts, or none) before anything is said to be missing from it.
+  const panel = son.getByRole("tabpanel");
+  await expect(panel.getByTestId("artifact-list").or(panel.getByTestId("artifacts-empty"))).toBeVisible();
+  for (const link of titleLinks(son)) await expect(link).toHaveCount(0);
   const mine = await newConversation(son.request, baseURL!, `아들 ${tag}`);
   const list = (await (await page.request.get("/api/artifacts")).json()) as {
     items: { id: string; title: string }[];
@@ -284,7 +291,9 @@ test("the artifact list: mine across conversations, each opens on its page; anot
   await expect(son.getByRole("alert")).toHaveText("이 아티팩트를 볼 권한이 없어요.");
   await expect(son.getByTestId("artifact-frame")).toHaveCount(0);
   await expect(son.getByTestId("artifact-text")).toHaveCount(0);
-  await expect(son.getByText("메모")).toHaveCount(0);
+  // Its body is nowhere on the page. Matched on the body's own words (unique to this test), not on "메모": other
+  // tests share their own artifacts with the family, and their titles rightly show in SON's sidebar (#270).
+  await expect(son.locator("body")).not.toContainText(`메모 본문 ${tag}`);
   await ctx.close();
 });
 

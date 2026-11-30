@@ -188,11 +188,39 @@ a.cite-title:hover {
 /*
  * Paragraphs without a citation, marked in the answer (#202): a thin warning bar on the left and a small ⚠️ at the
  * end — the note under the answer only counts them. Focused when the summary line moves to one.
+ * On screen the bar is drawn in the left gutter, outside the text (#261): a marked paragraph or list item starts
+ * its text where its neighbours do. A list item's bar is outside its list's indent (`--list-indent`, wide enough
+ * for the marker — `styles.css`), so never over its marker; a quote keeps its own border and padding, the bar left
+ * of them; a marked table's bar stays put while the table scrolls. Printed, the bar is drawn as before.
  */
 .md .cite-missing-block {
-  box-shadow: inset 3px 0 0 var(--warn);
-  padding-left: 10px;
   scroll-margin: 80px 0;
+}
+@media screen {
+  .md .cite-missing-block {
+    position: relative;
+  }
+  .md .cite-missing-block::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -8px;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--warn);
+    pointer-events: none;
+  }
+  .md li.cite-missing-block::before,
+  .md li .cite-missing-block::before {
+    left: calc(-1 * var(--list-indent, 22px) - 6px);
+  }
+}
+@media not screen {
+  .md .cite-missing-block {
+    box-shadow: inset 3px 0 0 var(--warn);
+    padding-left: 10px;
+  }
 }
 /* Raw HTML shown as text, marked where it is (#202 review 5차). */
 .md .cite-missing-wrap {

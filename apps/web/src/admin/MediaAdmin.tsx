@@ -8,7 +8,7 @@ import {
   type MediaKind,
   type MediaSettings,
 } from "@agentlee/shared";
-import { admin, ApiError, errorText } from "../api.js";
+import { admin, ApiError, errorCode, errorText } from "../api.js";
 import { usd } from "../usage-format.js";
 import {
   catalogView,
@@ -345,7 +345,8 @@ function SettingsForm({
     onError: (e, o) =>
       void store.settleSave(o.id, {
         ok: false,
-        code: e instanceof ApiError ? e.code : "unknown",
+        // Not only refusals: an answer this page cannot read keeps what it was (another build: reload, #262).
+        code: errorCode(e),
         kind: e instanceof ApiError ? (e.body as { kind?: string } | undefined)?.kind : undefined,
       }),
     onSettled: screen.refresh,

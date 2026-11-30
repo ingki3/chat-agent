@@ -1,21 +1,16 @@
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CopyButton } from "./CopyButton.js";
 import { DiagramFixContext } from "./diagram-fix.js";
+import { useDark } from "./visual/dark.js";
+import { saveBlob, savePng as savePngFile } from "./visual/save.js";
 import {
   cached,
+  diagramPalette,
   fixRequest,
   MAX_SOURCE,
   prepareSource,
   renderDiagram,
+  svgWithBackground,
   type RenderResult,
   type SvgImage,
 } from "./mermaid.js";
@@ -27,25 +22,7 @@ import {
  * A diagram that cannot be drawn stays a code block with a notice — and in a conversation, "다이어그램 고치기".
  */
 
-// ---- dark mode: the app's choice (data-theme) or the system's ----
-const DARK_QUERY = "(prefers-color-scheme: dark)";
-function isDark(): boolean {
-  const t = document.documentElement.getAttribute("data-theme");
-  if (t === "dark") return true;
-  if (t === "light") return false;
-  return typeof matchMedia === "function" && matchMedia(DARK_QUERY).matches;
-}
-function subscribeDark(onChange: () => void) {
-  const mo = new MutationObserver(onChange);
-  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-  const mq = typeof matchMedia === "function" ? matchMedia(DARK_QUERY) : null;
-  mq?.addEventListener("change", onChange);
-  return () => {
-    mo.disconnect();
-    mq?.removeEventListener("change", onChange);
-  };
-}
-export const useDark = () => useSyncExternalStore(subscribeDark, isDark, () => false);
+export { useDark } from "./visual/dark.js";
 
 // ---- blob URLs of the images: one per SVG, released when no block shows it any more ----
 const urls = new Map<string, { url: string; refs: number; timer?: ReturnType<typeof setTimeout> }>();
@@ -90,44 +67,18 @@ function useSvgUrl(svg: string): string {
   return url;
 }
 
-/** Saves a blob as a file (a temporary link; its object URL is released right after). */
-function saveBlob(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
+/** The diagram as a PNG (#200): twice its size on the panel colour of the theme it was drawn with. */
+const savePng = (url: string, img: SvgImage, background: string) =>
+  savePngFile(url, img, background, "diagram.png");
 
-const MAX_CANVAS = 8192;
-/** The diagram as a PNG (twice its size, on the theme's background), drawn from the image — not from the SVG text. */
-async function savePng(url: string, img: SvgImage, dark: boolean): Promise<boolean> {
-  try {
-    const el = new Image();
-    el.src = url;
-    await el.decode();
-    const scale = Math.min(2, MAX_CANVAS / img.width, MAX_CANVAS / img.height);
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(img.width * scale));
-    canvas.height = Math.max(1, Math.round(img.height * scale));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return false;
-    ctx.fillStyle = dark ? "#1d1c1a" : "#ffffff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob) return false;
-    saveBlob(blob, "diagram.png");
-    return true;
-  } catch {
-    return false;
-  }
-}
+/**
+ * The background under a shown picture (#200 review): the panel colour of the theme it was drawn with. The SVG is
+ * transparent, and right after a theme switch the old picture is still shown on the new mode's card until it is
+ * redrawn — its text would then sit on the wrong background.
+ */
+type Shown = { img: SvgImage; background: string };
 
-function Zoom({ img, onClose }: { img: SvgImage; onClose: () => void }) {
+function Zoom({ img, background, onClose }: Shown & { onClose: () => void }) {
   const src = useSvgUrl(img.svg);
   const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -165,6 +116,7 @@ function Zoom({ img, onClose }: { img: SvgImage; onClose: () => void }) {
           alt="다이어그램 (크게)"
           width={Math.round(img.width * 1.6)}
           height={Math.round(img.height * 1.6)}
+          style={{ background }}
         />
       </div>
     </div>
@@ -172,11 +124,18 @@ function Zoom({ img, onClose }: { img: SvgImage; onClose: () => void }) {
 }
 
 /** The diagram as an image: exactly one `<img>`, its source a blob URL of the SVG. */
-function DiagramImage({ img, onZoom }: { img: SvgImage; onZoom: () => void }) {
+function DiagramImage({ img, background, onZoom }: Shown & { onZoom: () => void }) {
   const src = useSvgUrl(img.svg);
   return (
     <button type="button" className="mmd-img" onClick={onZoom} aria-label="다이어그램 크게 보기">
-      <img src={src} alt="다이어그램" width={img.width} height={img.height} data-testid="mermaid-img" />
+      <img
+        src={src}
+        alt="다이어그램"
+        width={img.width}
+        height={img.height}
+        style={{ background }}
+        data-testid="mermaid-img"
+      />
     </button>
   );
 }
@@ -212,6 +171,8 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
   const r = state && want && state.text === want ? state.r : null;
   const current = r && state!.dark === dark;
   const img = r?.kind === "ok" ? r : null;
+  /** The theme the shown picture was drawn with (the old one until a switch is redrawn). */
+  const drawnDark = state?.dark ?? dark;
   const failed = current && r && r.kind !== "ok" ? r : null;
 
   const header = (extra: ReactNode) => (
@@ -295,14 +256,25 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
             <button
               type="button"
               data-testid="mermaid-save-svg"
-              onClick={() => saveBlob(new Blob([img.svg], { type: "image/svg+xml" }), "diagram.svg")}
+              onClick={() =>
+                saveBlob(
+                  new Blob([svgWithBackground(img.svg, diagramPalette(drawnDark).panel)], {
+                    type: "image/svg+xml",
+                  }),
+                  "diagram.svg",
+                )
+              }
             >
               SVG 저장
             </button>
             <button
               type="button"
               data-testid="mermaid-save-png"
-              onClick={() => void savePng(urlFor(img.svg), img, dark).then((ok) => setPngFailed(!ok))}
+              onClick={() =>
+                void savePng(urlFor(img.svg), img, diagramPalette(drawnDark).panel).then((ok) =>
+                  setPngFailed(!ok),
+                )
+              }
             >
               {pngFailed ? "PNG 저장 실패" : "PNG 저장"}
             </button>
@@ -316,7 +288,7 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
       )}
       {img && view === "diagram" ? (
         <div className={`mmd-view${dark ? " dark" : ""}`}>
-          <DiagramImage img={img} onZoom={() => setZoom(true)} />
+          <DiagramImage img={img} background={diagramPalette(drawnDark).panel} onZoom={() => setZoom(true)} />
         </div>
       ) : (
         codeBlock
@@ -326,7 +298,7 @@ export function MermaidBlock({ source, closed, code }: { source: string; closed:
           {notice}
         </div>
       )}
-      {zoom && img && <Zoom img={img} onClose={closeZoom} />}
+      {zoom && img && <Zoom img={img} background={diagramPalette(drawnDark).panel} onClose={closeZoom} />}
     </div>
   );
 }

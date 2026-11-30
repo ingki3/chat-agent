@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { markdownHtml } from "../src/artifacts/markdown.js";
+import { MARKDOWN_STYLE, markdownHtml } from "../src/artifacts/markdown.js";
 import { artifactCsp, serveVersion } from "../src/artifacts/serve.js";
 import { exportDocument } from "../src/artifacts/export.js";
 
@@ -92,5 +92,18 @@ describe("markdown artifact pages", () => {
     expect(code.type).toBe("text/html; charset=utf-8");
     expect(code.body).toContain("<h1>코드 &lt;i&gt;</h1><pre>if (a &lt; b) {}</pre>");
     expect(code.body).not.toContain("<script");
+  });
+
+  it("on screen, Korean keeps its words and a table cell folds at words only; print keeps its layout (#261)", () => {
+    const screen = /@media screen\{(.*)\}$/.exec(MARKDOWN_STYLE)?.[1] ?? "";
+    expect(screen).toContain(".md{word-break:keep-all}");
+    expect(screen).toContain(".md :is(th,td){overflow-wrap:break-word;word-break:keep-all}");
+    expect(screen).toContain(".md :is(th,td) code{overflow-wrap:break-word}");
+    expect(screen).toContain("@supports (baseline-source:last){.md .math-inline{display:inline-block;");
+    // Outside the screen block (print, the PDF export): as before.
+    const rest = MARKDOWN_STYLE.replace(/@media screen\{.*\}$/, "");
+    expect(rest).not.toContain("keep-all");
+    expect(rest).not.toContain("break-word;");
+    expect(rest).toContain("overflow-wrap:anywhere}");
   });
 });

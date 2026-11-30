@@ -1,4 +1,5 @@
 import {
+  ADJACENT_MARKERS,
   CITATION_STATUS_TEXT,
   CitationStatus,
   citationVerified,
@@ -92,8 +93,11 @@ export type Segment =
   | { kind: "markers"; views: CitationView[] }
   | { kind: "missing"; text: string };
 
-/** Markers this close together are one chip (#150): nothing, or only spaces and tabs, between them. */
-export const ADJACENT = /^[ \t]*$/;
+/**
+ * Markers this close together are one chip (#150): nothing, or only spaces and tabs, between them — the shared rule
+ * the server's sentence cut reads too (#265 review 13).
+ */
+export const ADJACENT = ADJACENT_MARKERS;
 
 /**
  * The answer text cut into plain text, markers (with their citation) and missing-citation paragraphs (ranges

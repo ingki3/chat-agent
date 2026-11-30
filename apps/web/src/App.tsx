@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { SERVICE_NAME, type AuthState } from "@agentlee/shared";
-import { access, auth, setUnauthenticatedHandler } from "./api.js";
+import { access, auth, errorText, setUnauthenticatedHandler } from "./api.js";
 import { AccessLogin, AdminEmailConfirm, Card, ChangePassword, Login, Setup } from "./auth-screens.js";
 import { AdminPage } from "./pages/AdminPage.js";
 import { ArtifactPage } from "./pages/ArtifactPage.js";
@@ -18,6 +18,8 @@ import { Shell } from "./Shell.js";
 import { FileViewerPage } from "./files/FileViewer.js";
 import { legacyPanelTarget, type ArtifactFrom } from "./artifacts/ArtifactCard.js";
 import { clearAfter } from "./chat/after-run.js";
+import { watchVisibleBuild } from "./build-version.js";
+import { StaleBuildBanner } from "./StaleBuildBanner.js";
 
 /** Only the login state lives here. Everything an account sees lives in a per-account client (AccountData). */
 const authClient = new QueryClient({
@@ -25,11 +27,17 @@ const authClient = new QueryClient({
 });
 
 export function App() {
+  // The tab shown again: is the server still on this page's build (#262)?
+  useEffect(() => watchVisibleBuild(), []);
   return (
     <QueryClientProvider client={authClient}>
-      <BrowserRouter>
-        <AuthGate />
-      </BrowserRouter>
+      {/* The banner above every screen, signed in or not; what is below it takes the rest of the height. */}
+      <div className="app-frame">
+        <StaleBuildBanner />
+        <BrowserRouter>
+          <AuthGate />
+        </BrowserRouter>
+      </div>
     </QueryClientProvider>
   );
 }
@@ -57,7 +65,7 @@ function ArtifactRoute() {
 
 function AuthGate() {
   const qc = useQueryClient();
-  const { data, isError } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
+  const { data, isError, error } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
   useNotificationOpen();
   const set = (s: AuthState) => {
     qc.setQueryData(AUTH_KEY, s);
@@ -71,7 +79,8 @@ function AuthGate() {
   }, [qc]);
 
   // A failed re-check must not leave the previous account's screens up.
-  if (isError) return <Card title={SERVICE_NAME}>서버에 연결하지 못했어요.</Card>;
+  // What failed, as everywhere else: no answer, or one this page cannot read (another build: reload, #262).
+  if (isError) return <Card title={SERVICE_NAME}>{errorText(error)}</Card>;
   if (!data) return <Card title={SERVICE_NAME}>불러오는 중…</Card>;
   if (data.setupRequired) return <Setup state={data} onDone={set} />;
   if (!data.user)

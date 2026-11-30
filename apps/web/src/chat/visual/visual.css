@@ -1,0 +1,466 @@
+/*
+ * Charts and cards in answers (#265). Cards use the app's colour tokens; a chart's colours come from the shared
+ * palette (`chartPaints`) as SVG attributes. Each block is a container: in a narrow column (390px phones, the side
+ * panel) the grids stack.
+ */
+.vz {
+  container-type: inline-size;
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--fg);
+  break-inside: avoid;
+}
+/* Not clipped: a tooltip taller than a short chart runs on below it (#265 review 8), and the missing-citation bar
+   sits outside the card's left edge (#261). */
+.vz-chart {
+  overflow: visible;
+}
+.vz-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+.vz-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.vz-tools {
+  display: inline-flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.vz-tools button {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  background: transparent;
+}
+.vz-tools button[aria-pressed="true"] {
+  background: var(--chip);
+}
+.vz-body {
+  padding: 4px 0 2px;
+  min-width: 0;
+}
+.vz-plot {
+  position: relative;
+  touch-action: pan-y;
+}
+.vz-svg {
+  display: block;
+  overflow: visible;
+}
+.vz-hit {
+  cursor: default;
+}
+.vz-tip {
+  position: absolute;
+  z-index: 5;
+  min-width: 128px;
+  max-width: 260px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.vz-tip-title {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.vz-tip-row {
+  display: grid;
+  grid-template-columns: 10px 1fr auto;
+  align-items: center;
+  gap: 6px;
+}
+.vz-key {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.vz-key.none {
+  background: transparent;
+}
+.vz-tip-name {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vz-tip-value {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.vz-table {
+  margin: 8px 12px 10px;
+}
+.vz-table caption {
+  caption-side: top;
+}
+.vz-source {
+  margin: 8px 12px 10px;
+}
+.vz-failed .vz-notice {
+  margin: 0;
+  border-radius: 0;
+  border-width: 1px 0 0;
+}
+.vz-pending {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 96px;
+  border-style: dashed;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.vz-pending-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: vz-pulse 1.2s ease-in-out infinite;
+}
+@keyframes vz-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vz-pending-dot {
+    animation: none;
+  }
+}
+.vz-badge {
+  margin-right: 2px;
+}
+.vz:not(.vz-chart) > .vz-badge {
+  float: right;
+  margin: 8px 10px 0 0;
+}
+/*
+ * A marked drawing (#202, R2): one warning bar — the answer's own (#261: outside the left edge on screen, an inset bar
+ * in print) — and the card's content stays where it is.
+ */
+.md .vz.cite-missing-block,
+.md .vz-failed.cite-missing-block {
+  padding-left: 0;
+  overflow: visible;
+}
+
+/* ---- cards (`.vz` first: the answer's own `.md ol` / `.md p` rules must not reach inside) ---- */
+.vz-title {
+  padding: 12px 14px 0;
+  font-weight: 600;
+  font-size: 14.5px;
+}
+.vz-foot {
+  padding: 0 14px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.vz-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 12px 14px 14px;
+}
+.vz-stat {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+}
+.vz-stat dt {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.vz-stat dd {
+  margin: 0;
+}
+.vz-stat-value {
+  margin-top: 2px !important;
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+.vz-stat-unit {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.vz-stat-delta {
+  margin-top: 4px !important;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.vz-stat-delta.tone-good {
+  color: var(--ok);
+}
+.vz-stat-delta.tone-bad {
+  color: var(--error);
+}
+.vz-stat-note {
+  margin-top: 4px !important;
+  font-size: 12px;
+  color: var(--muted);
+}
+/* A narrow column (a 390px phone): one card under another. */
+@container (max-width: 420px) {
+  .vz-stat-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vz-stat-value {
+    font-size: 21px;
+  }
+}
+
+.vz .vz-step-list {
+  list-style: none;
+  margin: 0;
+  padding: 12px 14px 4px;
+}
+.vz-step-list li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  gap: 10px;
+  padding-bottom: 12px;
+}
+.vz-step-list li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 13.5px;
+  top: 30px;
+  bottom: 2px;
+  width: 1px;
+  background: var(--line);
+}
+.vz-step-n {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 650;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.vz-step-body {
+  min-width: 0;
+  padding-top: 3px;
+}
+.vz-step-title {
+  font-weight: 600;
+}
+.vz-step-detail {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+.vz-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 14px 14px;
+}
+.vz-compare-grid.n3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@container (max-width: 520px) {
+  .vz-compare-grid,
+  .vz-compare-grid.n3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.vz-col {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.vz-col-title {
+  font-weight: 650;
+  font-size: 15px;
+}
+.vz-col-summary,
+.vz-col-note {
+  margin: 4px 0 0 !important;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.vz-list {
+  margin-top: 10px;
+}
+.vz-list-title {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.vz-list ul {
+  list-style: none;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.vz-list li {
+  position: relative;
+  padding-left: 18px;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.vz-list li::before {
+  position: absolute;
+  left: 2px;
+  font-weight: 700;
+}
+.vz-pro li::before {
+  content: "✓";
+  color: var(--ok);
+}
+.vz-con li::before {
+  content: "✕";
+  color: var(--error);
+}
+.vz-point li::before {
+  content: "•";
+  color: var(--muted);
+}
+
+.vz .vz-tl-list {
+  list-style: none;
+  margin: 0;
+  padding: 14px 14px 4px 34px;
+  position: relative;
+}
+.vz-tl-list::before {
+  content: "";
+  position: absolute;
+  left: 18px;
+  top: 20px;
+  bottom: 14px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--line);
+}
+.vz-tl-list li {
+  position: relative;
+  padding-bottom: 12px;
+}
+.vz-tl-dot {
+  position: absolute;
+  left: -20px;
+  top: 5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--panel);
+}
+.vz-tl-date {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.vz-tl-title {
+  font-weight: 600;
+}
+.vz-tl-detail {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+/* ---- callouts ---- */
+.callout {
+  --c: var(--accent);
+  --c-weak: var(--accent-weak);
+  margin: 12px 0;
+  padding: 10px 14px;
+  border-left: 4px solid var(--c);
+  border-radius: 4px 10px 10px 4px;
+  background: var(--c-weak);
+  color: var(--fg);
+}
+.callout-tip {
+  --c: var(--ok);
+  --c-weak: color-mix(in srgb, var(--ok) 12%, var(--panel));
+}
+.callout-important {
+  --c: #6250d6;
+  --c-weak: color-mix(in srgb, #6250d6 10%, var(--panel));
+}
+.callout-warning {
+  --c: var(--warn);
+  --c-weak: var(--warn-weak);
+}
+.callout-caution {
+  --c: var(--error);
+  --c-weak: var(--error-weak);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .callout-important {
+    --c: #9085e9;
+    --c-weak: color-mix(in srgb, #9085e9 14%, var(--panel));
+  }
+}
+:root[data-theme="dark"] .callout-important {
+  --c: #9085e9;
+  --c-weak: color-mix(in srgb, #9085e9 14%, var(--panel));
+}
+.callout-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-weight: 650;
+  font-size: 13.5px;
+  color: var(--c);
+}
+.callout-icon {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.callout > :last-child {
+  margin-bottom: 0;
+}
+.md .callout p {
+  margin: 0 0 6px;
+}
+
+@media print {
+  .vz-tools,
+  .vz-tip {
+    display: none !important;
+  }
+  .vz,
+  .callout {
+    break-inside: avoid;
+  }
+}

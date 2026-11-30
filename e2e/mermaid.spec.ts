@@ -1,14 +1,110 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { expect, test, type Page } from "@playwright/test";
-import { MOM, newConversation, sendMessage as send, useAccount } from "./helpers.js";
+import {
+  expect,
+  test,
+  type APIRequestContext,
+  type Browser,
+  type Locator,
+  type Page,
+} from "@playwright/test";
+import { csrf, MOM, newConversation, newMember, sendMessage as send, signIn, useAccount } from "./helpers.js";
 
 /**
  * Mermaid diagrams (#182, PRD FR-3.2): a ```mermaid block of an answer or a markdown artifact is drawn by the real
  * mermaid (loaded only when needed), shown as one `<img>` of a blob URL — never the SVG in the page —, drawn once
  * its closing fence has arrived (no flicker while streaming), redrawn for dark mode, with the source a click away;
  * a broken one offers "다이어그램 고치기". Answers come from the FakeRuntime's `/mdecho` (the markdown as typed).
+ * The design (#200): mermaid's `base` theme in the app's colours (light and dark); the saved SVG and PNG in them too.
  */
+
+/** The app's colour tokens (apps/web/src/styles.css; the unit test holds mermaid-config's palette to them). */
+const PALETTE = {
+  light: { panel: "#ffffff", accent: "#2f5d8a", accentWeak: "#e3ecf5" },
+  dark: { panel: "#262522", accent: "#7fb0e0", accentWeak: "#24323f" },
+} as const;
+const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
+
+/** A saved file of the block (`which`: the SVG or the PNG button), its bytes. */
+async function saved(page: Page, block: Locator, which: "svg" | "png") {
+  const dl = page.waitForEvent("download");
+  await block.getByTestId(`mermaid-save-${which}`).click();
+  const file = await dl;
+  expect(file.suggestedFilename()).toBe(`diagram.${which}`);
+  return fs.readFileSync((await file.path())!);
+}
+
+/**
+ * What a saved SVG looks like on its own (a blank page of its own — no app CSS): the fill and stroke of its first
+ * flowchart node shape, as the browser computes them from the SVG's own styles.
+ */
+async function svgNodeColours(browser: Browser, svg: string) {
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  await p.setContent(`<!doctype html><body style="margin:0">${svg}</body>`);
+  const colours = await p.evaluate(() => {
+    const shape = document.querySelector(".node path, .node rect, .node polygon");
+    if (!shape) return null;
+    const cs = getComputedStyle(shape);
+    return { fill: cs.fill, stroke: cs.stroke };
+  });
+  await ctx.close();
+  return colours;
+}
+
+/** The colour of a PNG's top-left pixel (its outer margin: the background the picture was saved on). */
+async function pngCorner(browser: Browser, png: Buffer) {
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  const c = await p.evaluate(async (b64) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${b64}`;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = img.width;
+    canvas.height = img.height;
+    const g = canvas.getContext("2d")!;
+    g.drawImage(img, 0, 0);
+    const [r, gr, b] = g.getImageData(0, 0, 1, 1).data;
+    return `rgb(${r}, ${gr}, ${b})`;
+  }, png.toString("base64"));
+  await ctx.close();
+  return c;
+}
+
+/** Posts a message through the API and waits for its run to end. */
+async function runAndWait(request: APIRequestContext, baseURL: string, conversationId: string, text: string) {
+  const r = await request.post(`/api/conversations/${conversationId}/messages`, {
+    data: { text },
+    headers: csrf(baseURL),
+  });
+  expect(r.status()).toBe(201);
+  const { run } = (await r.json()) as { run: { id: string } };
+  await expect
+    .poll(
+      async () => ((await (await request.get(`/api/runs/${run.id}`)).json()) as { endedAt: unknown }).endedAt,
+      { timeout: 15_000 },
+    )
+    .not.toBeNull();
+}
+
+/** `inner` lies within `outer`'s width (a pixel of rounding allowed). */
+async function within(inner: Locator, outer: Locator, what: string) {
+  const a = (await inner.boundingBox())!;
+  const b = (await outer.boundingBox())!;
+  expect(a.x, `${what}: left edge`).toBeGreaterThanOrEqual(b.x - 1);
+  expect(a.x + a.width, `${what}: right edge`).toBeLessThanOrEqual(b.x + b.width + 1);
+}
+
+/** A flowchart wider than a phone (drawn smaller to fit), and a broken one. */
+const WIDE = [
+  "flowchart LR",
+  '  A["어카운트인포 (기관 목록)"] --> B["마이데이터 앱 (자동 수집)"]',
+  '  B --> C["엑셀 내보내기 (월 1회)"]',
+  '  D["증권사 Open API (잔고 자동)"] --> E["내 대시보드 (스프레드시트·파이썬)"]',
+  "  C --> E",
+].join("\n");
+const BROKEN = "flowchart TD\n  A --> (";
 
 const lastAssistant = (page: Page) => page.getByTestId("assistant").last();
 const fence = (src: string) => ["```mermaid", src, "```"].join("\n");
@@ -272,7 +368,10 @@ test("a diagram on the artifact page (/a/:id): drawn the same way, no fix button
   expect(problems).toEqual([]);
 });
 
-test("every diagram type the instructions name draws (one image each)", async ({ page, baseURL }) => {
+test("every diagram type the instructions name draws in light and dark (one image each)", async ({
+  page,
+  baseURL,
+}) => {
   await useAccount(page, MOM);
   const problems = watchPage(page);
   const tag = crypto.randomUUID().slice(0, 8);
@@ -280,10 +379,10 @@ test("every diagram type the instructions name draws (one image each)", async ({
   await page.goto(`/c/${conv.id}`);
   const kinds = [
     'flowchart LR\n  A["요청"] --> B["처리"]',
-    "sequenceDiagram\n  participant U as 사용자\n  U->>서버: 요청\n  서버-->>U: 응답",
+    "sequenceDiagram\n  participant U as 사용자\n  U->>서버: 요청\n  Note right of 서버: 확인\n  서버-->>U: 응답",
     "classDiagram\n  class 동물 {\n    +이름\n    +울다()\n  }\n  동물 <|-- 개",
     "stateDiagram-v2\n  [*] --> 대기\n  대기 --> 실행: 시작\n  실행 --> [*]",
-    "erDiagram\n  USER ||--o{ ORDER : places",
+    "erDiagram\n  USER ||--o{ ORDER : places\n  USER {\n    string name\n  }",
     "gantt\n  title 일정\n  dateFormat YYYY-MM-DD\n  section 준비\n  설계 :a1, 2026-11-01, 3d\n  구현 :after a1, 5d",
     "timeline\n  title 연혁\n  2024 : 시작\n  2025 : 확장",
     "mindmap\n  root((주제))\n    가지1\n    가지2",
@@ -294,9 +393,424 @@ test("every diagram type the instructions name draws (one image each)", async ({
   await expect(reply).toHaveAttribute("data-status", "complete");
   const blocks = reply.getByTestId("mermaid");
   await expect(blocks).toHaveCount(kinds.length);
-  for (let i = 0; i < kinds.length; i++) {
-    await expect(blocks.nth(i), kinds[i]).toHaveAttribute("data-state", "diagram", { timeout: 15_000 });
-    await expect(blocks.nth(i).locator("img")).toHaveCount(1);
+  for (const mode of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: mode });
+    for (let i = 0; i < kinds.length; i++) {
+      const b = blocks.nth(i);
+      await expect(b, `${mode}: ${kinds[i]}`).toHaveAttribute("data-state", "diagram", { timeout: 15_000 });
+      await expect(b, `${mode}: ${kinds[i]}`).toHaveAttribute("data-theme", mode, { timeout: 15_000 });
+      await expect(b.locator("img")).toHaveCount(1);
+      await expect
+        .poll(() =>
+          b.getByTestId("mermaid-img").evaluate((e: HTMLImageElement) => e.complete && e.naturalWidth),
+        )
+        .toBeGreaterThan(20);
+    }
+  }
+  expect(problems).toEqual([]);
+});
+
+test("the app's colours (#200): the saved SVG's nodes and the PNG's background, light and dark — also while a switch redraws", async ({
+  page,
+  baseURL,
+  browser,
+}) => {
+  await useAccount(page, MOM);
+  const problems = watchPage(page);
+  // Holds the frame's answers while `__hold` is set (the redraw after a switch then waits), to let them go later.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __hold: boolean; __held: MessageEvent[] };
+    w.__hold = false;
+    w.__held = [];
+    window.addEventListener(
+      "message",
+      (e) => {
+        const d = e.data as { type?: unknown } | null;
+        if (!w.__hold || d?.type !== "agentlee:mermaid-result") return;
+        e.stopImmediatePropagation();
+        w.__held.push(e);
+      },
+      true,
+    );
+  });
+  const tag = crypto.randomUUID().slice(0, 8);
+  const conv = await newConversation(page.request, baseURL!, `색 ${tag}`);
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto(`/c/${conv.id}`);
+  await send(page, `/mdecho\n${fence('flowchart LR\n  A["질문"] --> B{"검색?"}\n  B -->|예| C["답변"]')}`);
+  const block = lastAssistant(page).getByTestId("mermaid");
+  await expect(block).toHaveAttribute("data-state", "diagram", { timeout: 15_000 });
+
+  const check = async (mode: "light" | "dark") => {
+    const p = PALETTE[mode];
+    const svg = (await saved(page, block, "svg")).toString("utf8");
+    expect(svg).toMatch(/^<svg width="\d+" height="\d+"/);
+    expect(await svgNodeColours(browser, svg), `${mode} SVG node`).toEqual({
+      fill: rgb(p.accentWeak),
+      stroke: rgb(p.accent),
+    });
+    expect(await pngCorner(browser, await saved(page, block, "png")), `${mode} PNG background`).toBe(
+      rgb(p.panel),
+    );
+    // Shown on the panel colour of the theme it was drawn with — in the card and in the large view.
+    const bg = (l: Locator) => l.evaluate((e) => getComputedStyle(e).backgroundColor);
+    expect(await bg(block.getByTestId("mermaid-img")), `${mode} card image background`).toBe(rgb(p.panel));
+    await block.getByTestId("mermaid-zoom-open").click();
+    expect(await bg(page.getByTestId("mermaid-zoom").locator("img")), `${mode} zoom background`).toBe(
+      rgb(p.panel),
+    );
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("mermaid-zoom")).toHaveCount(0);
+  };
+  await expect(block).toHaveAttribute("data-theme", "light");
+  await check("light");
+
+  // The large view: the same picture, 1.6 times the card's size; Escape closes it.
+  const width = Number(await block.getByTestId("mermaid-img").getAttribute("width"));
+  const src = await block.getByTestId("mermaid-img").getAttribute("src");
+  await block.getByTestId("mermaid-zoom-open").click();
+  const zoom = page.getByTestId("mermaid-zoom");
+  await expect(zoom.locator("img")).toHaveAttribute("src", src!);
+  await expect(zoom.locator("img")).toHaveAttribute("width", String(Math.round(width * 1.6)));
+  await page.keyboard.press("Escape");
+  await expect(zoom).toHaveCount(0);
+
+  // Switched to dark while the redraw is held: the light picture is still shown — on its own (light) background in
+  // the card and the large view, and saved on it, not on the dark mode's.
+  await page.evaluate(() => ((window as unknown as { __hold: boolean }).__hold = true));
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(block).toHaveAttribute("data-theme", "stale");
+  await check("light");
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __held: unknown[] }).__held.length))
+    .toBeGreaterThan(0);
+  // Let the redraw through: the dark picture, saved on the dark background.
+  await page.evaluate(() => {
+    const w = window as unknown as { __hold: boolean; __held: MessageEvent[] };
+    w.__hold = false;
+    for (const e of w.__held.splice(0))
+      window.dispatchEvent(new MessageEvent("message", { data: e.data, origin: e.origin, source: e.source }));
+  });
+  await expect(block).toHaveAttribute("data-theme", "dark");
+  await check("dark");
+  // And back to light.
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(block).toHaveAttribute("data-theme", "light");
+  await check("light");
+  expect(problems).toEqual([]);
+});
+
+/** The contrast ratio of two `rgb(r, g, b)` colours (WCAG). */
+function contrast(a: string, b: string) {
+  const lum = (c: string) => {
+    const [r, g, bl] = c
+      .match(/[\d.]+/g)!
+      .slice(0, 3)
+      .map((v) => {
+        const x = Number(v) / 255;
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+      });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * bl!;
+  };
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x! + 0.05) / (y! + 0.05);
+}
+
+/**
+ * A saved SVG on a plain white page (as in a document): its background rectangle's colour, the computed colours of
+ * what the test names, and the colour of the page's pixel just inside the picture's top-left corner.
+ */
+async function onWhitePage(browser: Browser, svg: string) {
+  // One CSS pixel per screenshot pixel, whatever device the project emulates (the points below are CSS pixels).
+  const ctx = await browser.newContext({
+    viewport: { width: 1400, height: 1000 },
+    deviceScaleFactor: 1,
+    isMobile: false,
+  });
+  const p = await ctx.newPage();
+  await p.setContent(`<!doctype html><body style="margin:20px;background:#ffffff">${svg}</body>`);
+  const found = await p.evaluate(() => {
+    const all = (sel: string, prop: "fill" | "stroke") =>
+      [...document.querySelectorAll(sel)].map((e) => getComputedStyle(e)[prop]);
+    const bgRect = document.querySelector("svg > rect[data-background]");
+    // A timeline's section, period and event boxes: a point inside each box, clear of its centred text (its pixel is read from
+    // the screenshot below, filters and all), and the colour of its text.
+    const boxes = [...document.querySelectorAll(".timeline-node")].map((w) => {
+      const r = w.querySelector(".node-bkg")!.getBoundingClientRect();
+      const t = w.querySelector("tspan") ?? w.querySelector("text")!;
+      return {
+        label: t.textContent!.trim(),
+        x: Math.round(r.x + 6),
+        y: Math.round(r.y + r.height / 2),
+        text: getComputedStyle(t).fill,
+        filter: getComputedStyle(w.closest(".eventWrapper") ?? w).filter,
+      };
+    });
+    return {
+      background: bgRect ? getComputedStyle(bgRect).fill : null,
+      timelineLines: all(".lineWrapper line", "stroke"),
+      boxes,
+      slices: all("path.pieCircle", "fill"),
+      sliceText: all("text.slice", "fill"),
+      pieTitle: all(".pieTitleText", "fill"),
+      legend: all(".legend text", "fill"),
+      vert: all(".vert", "stroke"),
+      vertText: all(".vertText", "fill"),
+      vertLabels: [...document.querySelectorAll(".vertText")].map((e) => e.textContent!.trim()),
+    };
+  });
+  // The page as drawn: the pixel just inside the picture's corner, and one inside each timeline box.
+  const points = [{ x: 22, y: 22 }, ...found.boxes.map((b) => ({ x: b.x, y: b.y }))];
+  const shot = await p.screenshot({ fullPage: true });
+  const pixels = await p.evaluate(
+    async ({ b64, points }) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${b64}`;
+      await img.decode();
+      const c = document.createElement("canvas");
+      c.width = img.width;
+      c.height = img.height;
+      const g = c.getContext("2d")!;
+      g.drawImage(img, 0, 0);
+      return points.map(({ x, y }) => {
+        const [r, gr, b] = g.getImageData(x, y, 1, 1).data;
+        return `rgb(${r}, ${gr}, ${b})`;
+      });
+    },
+    { b64: shot.toString("base64"), points },
+  );
+  await ctx.close();
+  return {
+    ...found,
+    corner: pixels[0]!,
+    boxes: found.boxes.map((b, i) => ({ ...b, under: pixels[i + 1]! })),
+  };
+}
+
+test("contrast in saved SVGs (#200 review): timeline lines, a twelve-slice pie, a gantt date marker; a dark SVG keeps its background on a white page", async ({
+  page,
+  baseURL,
+  browser,
+}) => {
+  await useAccount(page, MOM);
+  const problems = watchPage(page);
+  const conv = await newConversation(page.request, baseURL!, `대비 ${crypto.randomUUID().slice(0, 8)}`);
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto(`/c/${conv.id}`);
+  const slices = [
+    "식비",
+    "주거",
+    "교통",
+    "여가",
+    "저축",
+    "통신",
+    "보험",
+    "교육",
+    "의료",
+    "경조사",
+    "구독",
+    "기타",
+  ];
+  const sources = [
+    "timeline\n  title 연혁\n  section 초기\n    2021 : 이사\n    2022 : 입학\n  section 최근\n    2024 : 차\n    2025 : 졸업",
+    `pie title 지출\n${slices.map((s, i) => `  "${s}" : ${20 - i}`).join("\n")}`,
+    "gantt\n  title 이사\n  dateFormat YYYY-MM-DD\n  section 준비\n  짐 정리 :a1, 2026-11-01, 3d\n  계약 마감 :vert, v1, 2026-11-02, 0d\n  이삿날 :after a1, 2d",
+  ];
+  await send(page, `/mdecho\n${sources.map(fence).join("\n\n")}`);
+  const blocks = lastAssistant(page).getByTestId("mermaid");
+  await expect(blocks).toHaveCount(3);
+  for (const mode of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: mode });
+    const panel = rgb(PALETTE[mode].panel);
+    const saves = [];
+    for (let i = 0; i < 3; i++) {
+      await expect(blocks.nth(i)).toHaveAttribute("data-state", "diagram", { timeout: 15_000 });
+      await expect(blocks.nth(i)).toHaveAttribute("data-theme", mode, { timeout: 15_000 });
+      saves.push(await onWhitePage(browser, (await saved(page, blocks.nth(i), "svg")).toString("utf8")));
+    }
+    const [timeline, pie, gantt] = saves as [
+      Awaited<ReturnType<typeof onWhitePage>>,
+      Awaited<ReturnType<typeof onWhitePage>>,
+      Awaited<ReturnType<typeof onWhitePage>>,
+    ];
+    for (const s of saves) {
+      // The picture brings its own background: the drawing theme's panel colour, even on a white page.
+      expect(s.background, `${mode} background`).toBe(panel);
+      expect(s.corner, `${mode} corner pixel`).toBe(panel);
+    }
+    // Timeline: the axis and event lines are seen on the panel; every section, period and event box carries
+    // its text at 4.5:1 or more as drawn — no brightening filter on the events.
+    expect(timeline.timelineLines.length).toBeGreaterThan(0);
+    expect(timeline.boxes.map((b) => b.label).sort()).toEqual(
+      ["초기", "최근", "2021", "2022", "2024", "2025", "이사", "입학", "차", "졸업"].sort(),
+    );
+    for (const b of timeline.boxes) {
+      expect(contrast(b.text, b.under), `${mode} ${b.label}: ${b.text} on ${b.under}`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+    }
+    for (const b of timeline.boxes) expect(b.filter, `${mode} ${b.label} filter`).toBe("none");
+    for (const c of timeline.timelineLines)
+      expect(contrast(c, panel), `${mode} timeline line ${c}`).toBeGreaterThanOrEqual(3);
+    // Pie: twelve different slices, each label readable on its slice; title and legend readable on the background.
+    expect(pie.slices).toHaveLength(12);
+    expect(pie.sliceText).toHaveLength(12);
+    expect(pie.legend).toHaveLength(12);
+    expect(pie.pieTitle).toHaveLength(1);
+    expect(new Set(pie.slices).size).toBe(12);
+    for (const t of new Set(pie.sliceText))
+      for (const f of pie.slices)
+        expect(contrast(t, f), `${mode} slice label ${t} on ${f}`).toBeGreaterThanOrEqual(4.5);
+    for (const t of [...pie.pieTitle, ...pie.legend])
+      expect(contrast(t, pie.background!), `${mode} title/legend ${t}`).toBeGreaterThanOrEqual(4.5);
+    // Gantt: the date marker's line and label are seen on the panel.
+    expect(gantt.vert).toHaveLength(1);
+    expect(gantt.vertLabels).toEqual(["계약 마감"]);
+    for (const c of gantt.vert)
+      expect(contrast(c, panel), `${mode} vert line ${c}`).toBeGreaterThanOrEqual(3);
+    for (const c of gantt.vertText)
+      expect(contrast(c, panel), `${mode} vert label ${c}`).toBeGreaterThanOrEqual(4.5);
+  }
+  expect(problems).toEqual([]);
+});
+
+test("at 390px: a wide diagram and its tools stay inside the answer and a family share's message; the share draws it without a fix button", async ({
+  browser,
+  baseURL,
+}) => {
+  const owner = await newMember(browser, baseURL!, "mmd-owner");
+  const viewer = await newMember(browser, baseURL!, "mmd-viewer");
+  const phone = { baseURL: baseURL!, viewport: { width: 390, height: 844 } };
+  const octx = await browser.newContext(phone);
+  const page = await octx.newPage();
+  await signIn(page, baseURL!, owner);
+  const conv = await newConversation(page.request, baseURL!, `좁은 화면 ${crypto.randomUUID().slice(0, 6)}`);
+  await runAndWait(
+    page.request,
+    baseURL!,
+    conv.id,
+    `/mdecho\n그림입니다.\n\n${fence(WIDE)}\n\n${fence(BROKEN)}`,
+  );
+
+  /** The drawn diagram and its last tool inside `parent`; the broken one's notice with or without a fix button. */
+  const fits = async (scope: Locator, parent: Locator, fix: boolean, what: string) => {
+    const blocks = scope.getByTestId("mermaid");
+    await expect(blocks).toHaveCount(2);
+    const good = blocks.nth(0);
+    await expect(good).toHaveAttribute("data-state", "diagram", { timeout: 15_000 });
+    await within(good, parent, `${what}: card`);
+    await within(good.getByTestId("mermaid-img"), good, `${what}: image in card`);
+    await within(good.getByTestId("mermaid-img"), parent, `${what}: image`);
+    const last = good.locator(".mmd-tools button").last();
+    await expect(last).toHaveAccessibleName("코드 복사");
+    await within(last, good, `${what}: last tool`);
+    await within(last, parent, `${what}: last tool in parent`);
+    await expect(blocks.nth(1)).toHaveAttribute("data-state", "error", { timeout: 15_000 });
+    await expect(blocks.nth(1).getByTestId("mermaid-fix")).toHaveCount(fix ? 1 : 0);
+    // The large view opens and Escape closes it.
+    await good.getByTestId("mermaid-zoom-open").click();
+    await expect(scope.page().getByTestId("mermaid-zoom").locator("img")).toBeVisible();
+    await scope.page().keyboard.press("Escape");
+    await expect(scope.page().getByTestId("mermaid-zoom")).toHaveCount(0);
+  };
+
+  await page.goto(`/c/${conv.id}`);
+  const reply = lastAssistant(page);
+  await fits(reply, reply, true, "answer");
+
+  const share = await page.request.post(`/api/conversations/${conv.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(share.status()).toBe(201);
+  const { id } = (await share.json()) as { id: string };
+  const vctx = await browser.newContext(phone);
+  const vpage = await vctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  await vpage.goto(`/shared/${id}`);
+  const view = vpage.getByTestId("shared-view");
+  const item = view.getByTestId("shared-message").last();
+  await fits(item, item, false, "share");
+  await within(item, view, "share: message");
+  // Nothing sticks out sideways.
+  expect(await vpage.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await octx.close();
+  await vctx.close();
+});
+
+test("a public link's original keeps a diagram as its code (no picture there)", async ({ page, baseURL }) => {
+  await useAccount(page, MOM);
+  const tag = crypto.randomUUID().slice(0, 8);
+  const conv = await newConversation(page.request, baseURL!, `공개 도식 ${tag}`);
+  await runAndWait(
+    page.request,
+    baseURL!,
+    conv.id,
+    `/artifact markdown 공개 도식 ${tag}\n# 도식 ${tag}\n\n${fence('flowchart LR\n  A["공개 시작"] --> B["끝"]')}`,
+  );
+  const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
+    items: { id: string }[];
+  };
+  const made = await page.request.post(`/api/artifacts/${list.items[0]!.id}/public-links`, {
+    data: { version: 1, expiresInDays: 7 },
+    headers: csrf(baseURL!),
+  });
+  expect(made.status()).toBe(201);
+  const { path } = (await made.json()) as { path: string };
+  const raw = await page.request.get(`${path}/raw`);
+  expect(raw.status()).toBe(200);
+  const html = await raw.text();
+  expect(html).toContain("flowchart LR");
+  expect(html).toContain("공개 시작");
+  expect(html).toMatch(/<pre[^>]*>\s*<code[^>]*mermaid/);
+  expect(html).not.toMatch(/<svg|<img/i);
+});
+
+test("an answer with a cited paragraph, a [1] inside a diagram's source and an uncited wide table still behaves", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, MOM);
+  const problems = watchPage(page);
+  const conv = await newConversation(
+    page.request,
+    baseURL!,
+    `출처와 도식 ${crypto.randomUUID().slice(0, 6)}`,
+  );
+  await page.goto(`/c/${conv.id}`);
+  await send(page, "/cite diagram");
+  const reply = lastAssistant(page);
+  await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 15_000 });
+  // One citation: the paragraph's. The [1] in the diagram's source is code, not a chip.
+  await expect(reply.getByTestId("citation-marker")).toHaveText(["1"]);
+  await expect(reply.getByTestId("citation-chip")).toHaveCount(1);
+  const block = reply.getByTestId("mermaid");
+  await expect(block).toHaveAttribute("data-state", "diagram", { timeout: 15_000 });
+  await expect(block.getByTestId("citation-marker")).toHaveCount(0);
+  // Its source as written: in the source view and in the copy.
+  await block.getByTestId("mermaid-toggle").click();
+  await expect(block.locator("pre")).toContainText('A["메모리 가격 회복 [1]"]');
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await block.getByRole("button", { name: "코드 복사" }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('A["메모리 가격 회복 [1]"]');
+  await block.getByTestId("mermaid-toggle").click();
+  await expect(block).toHaveAttribute("data-state", "diagram");
+  // The wide table: in its own sideways scroller, never wider than the answer.
+  const wrap = reply.locator(".tablewrap");
+  await expect(wrap).toHaveCount(1);
+  expect(await wrap.evaluate((el) => getComputedStyle(el).overflowX)).toMatch(/auto|scroll/);
+  await within(wrap, reply, "table");
+  // The uncited claim is marked; the summary line moves to each mark in turn.
+  const marks = reply.getByTestId("citation-missing");
+  await expect(marks.filter({ hasText: "미국 수출 비중이 가장 컸어요." })).toHaveCount(1);
+  const jump = reply.getByTestId("citation-missing-warning");
+  await expect(jump).toHaveJSProperty("tagName", "BUTTON");
+  const n = await marks.count();
+  for (let i = 0; i <= n; i++) {
+    if (isMobile) await jump.tap();
+    else await jump.click();
+    await expect(marks.nth(i % n)).toBeFocused();
   }
   expect(problems).toEqual([]);
 });

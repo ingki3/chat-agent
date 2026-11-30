@@ -13,12 +13,15 @@ import {
 export {
   CONFIG_REFUSED,
   DIAGRAM_FONT,
+  DIAGRAM_PALETTE,
+  diagramPalette,
   errorText,
   MAX_FIX_ERROR,
   MAX_SOURCE,
   MAX_SVG,
   mermaidConfig,
   prepareSource,
+  type DiagramPalette,
   type Prepared,
 } from "./mermaid-config.js";
 
@@ -48,17 +51,8 @@ export const RENDER_TIMEOUT_MS = 10_000;
 /** How long starting the frame (fetching the bundle, running it) may take. */
 export const START_TIMEOUT_MS = 30_000;
 
-/**
- * Whether a fenced code block is finished, judged with the markdown parser's own result: `markdown` is the code
- * node's source span (fence lines and any container prefixes included), `value` the code it holds. Without a
- * closing fence the span is the opening line plus the code's lines; with one, one line more. An indented
- * "```" or a "> ```" outside a block quote stays code content, so it never counts as closing.
- */
-export function fenceClosed(markdown: string, value: string): boolean {
-  const span = markdown.replace(/\n$/, "").split("\n").length;
-  const code = value === "" ? 0 : value.split("\n").length;
-  return span === code + 2;
-}
+/** Whether a fenced code block is finished (moved to `@agentlee/shared` for #265: the server and the citation check use it). */
+export { fenceClosed } from "@agentlee/shared";
 
 export type SvgImage = { svg: string; width: number; height: number };
 
@@ -84,6 +78,24 @@ export function svgForImage(svg: string): SvgImage | null {
     width: w,
     height: h,
   };
+}
+
+/**
+ * The SVG as a file of its own (#200 review): mermaid leaves its background transparent, so a dark-theme diagram
+ * (light text) would vanish on a white page. A rectangle of `background` — the panel colour of the theme it was
+ * drawn with — is put under everything, over the whole viewBox (an inline style, so no stylesheet of the SVG
+ * changes it).
+ */
+export function svgWithBackground(svg: string, background: string): string {
+  const open = /<svg\b[^>]*>/i.exec(svg);
+  if (!open) return svg;
+  const vb = /\sviewBox\s*=\s*["']\s*([-\d.e]+)[\s,]+([-\d.e]+)[\s,]+([\d.e]+)[\s,]+([\d.e]+)\s*["']/i.exec(
+    open[0],
+  );
+  const [x, y, w, h] = vb ? vb.slice(1, 5) : ["0", "0", "100%", "100%"];
+  const rect = `<rect data-background="" x="${x}" y="${y}" width="${w}" height="${h}" style="fill:${background};stroke:none"/>`;
+  const at = open.index + open[0].length;
+  return svg.slice(0, at) + rect + svg.slice(at);
 }
 
 /** The longest run of backticks in `s` (a fence around it must be longer). */
