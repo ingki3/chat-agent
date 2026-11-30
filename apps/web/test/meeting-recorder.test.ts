@@ -223,6 +223,7 @@ it("the panel keeps asking after a passing failure, and stops only on a refusal 
     startedAt: 0,
     endedAt: null,
     recordedSeconds: 0,
+    lengthFinal: false,
     expectedLastSeq: null,
     pieces: { received: 0, done: 0, failed: 0, missing: 0, pending: 0 },
     transcribedUntilMs: 0,

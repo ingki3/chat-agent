@@ -125,3 +125,55 @@ it("the tab that recorded shows the server's verified length once the meeting en
     vi.unstubAllGlobals();
   }
 });
+
+it("review r9: a finishing response without lengthFinal is never taken as final — the recording tab keeps 30초", async () => {
+  const { recorder } = await import("../src/meeting/recorder.js");
+  const { meetingsApi } = await import("../src/api.js");
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  class FakeRecorder {
+    state = "inactive";
+    ondataavailable?: (e: { data: Blob }) => void;
+    onstop?: () => void;
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["fixture"]) });
+      this.onstop?.();
+    }
+  }
+  vi.stubGlobal("MediaRecorder", FakeRecorder);
+  vi.spyOn(meetingsApi, "upload").mockResolvedValue({} as never);
+  vi.spyOn(meetingsApi, "finish").mockResolvedValue({} as never);
+  const track = { addEventListener() {}, stop: vi.fn() };
+  const client = new QueryClient();
+  try {
+    vi.setSystemTime(0);
+    recorder.begin({ getAudioTracks: () => [track], getTracks: () => [track] } as unknown as MediaStream, {
+      conversationId: "m3",
+      session: "s",
+      pieceSeconds: 30,
+      maxSeconds: 7200,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const finishing = recorder.finish();
+    await vi.runAllTimersAsync();
+    await finishing;
+    // Codex's response: the last piece received, not yet decoded, nothing waiting — and no `lengthFinal`.
+    const view = {
+      status: "finishing",
+      startedAt: 0,
+      endedAt: null,
+      recordingEndedAt: 0,
+      recordedSeconds: 0,
+      expectedLastSeq: 1,
+      pieces: { received: 1, done: 0, failed: 0, missing: 0, pending: 1, waiting: 0 },
+    };
+    expect(render(client, "m3", view)).toBe("30초");
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});

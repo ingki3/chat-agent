@@ -143,7 +143,7 @@ export const MeetingView = z.object({
    * `recordedSeconds` is the recording's final length: it is closed (회의 종료 accepted or stopped), and every piece up
    * to the last has arrived and been decoded (or is missing) — steps such as speakers may still remain (review r8).
    */
-  lengthFinal: z.boolean().optional(),
+  lengthFinal: z.boolean(),
   /** The last piece, once 회의 종료 said it. */
   expectedLastSeq: z.number().int().nullable(),
   pieces: z.object({
