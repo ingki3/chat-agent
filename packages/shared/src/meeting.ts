@@ -79,6 +79,8 @@ export const MEETING_CODES = [
   "meeting_open",
   "meeting_busy",
   "meeting_disk_full",
+  /** A piece could not be written to the disk (a write or its fsync failed). */
+  "meeting_storage_failed",
   "meeting_not_found",
   "meeting_not_recording",
   "meeting_session_mismatch",
@@ -210,6 +212,7 @@ export const MEETING_ERRORS: Record<string, string> = {
   meeting_open: "이미 녹음 중인 회의가 있어요.",
   meeting_busy: "다른 회의가 녹음 중이에요. 끝난 뒤에 시작하세요.",
   meeting_disk_full: "서버의 저장 공간이 부족해요.",
+  meeting_storage_failed: "녹음 조각을 서버에 저장하지 못했어요.",
   meeting_not_found: "회의를 찾을 수 없어요.",
   meeting_not_recording: "이 회의는 이미 녹음이 끝났어요.",
   meeting_session_mismatch: "이 창에서 시작한 녹음이 아니에요.",
@@ -238,6 +241,7 @@ export const MEETING_CODE_TEXT: Record<string, string> = {
   meeting_stopped_by_user: "녹음을 중단했어요. 받아쓴 내용은 남아 있어요.",
   meeting_switched_off: "관리자가 회의록 모드를 꺼서 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
   meeting_too_long: "회의가 2시간을 넘어 멈췄어요. 받아쓴 내용은 남아 있어요.",
+  meeting_not_allowed: "이 계정의 음성 받아쓰기 권한이 꺼져 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
 };
 
 /** The one line shown before recording (확정 사항 6). */

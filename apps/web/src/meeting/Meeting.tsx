@@ -146,6 +146,8 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
     queryKey: ["meeting", conversationId],
     queryFn: () => meetingsApi.view(conversationId),
     refetchInterval: (q) => {
+      // Refused (the switch turned off, the meeting gone): said once, not asked again and again.
+      if (q.state.status === "error") return false;
       const v = q.state.data;
       return !v ||
         v.status === "recording" ||
@@ -168,8 +170,21 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const qc = useQueryClient();
-  const elapsed = mine ? now - mine.startedAt : v ? (v.endedAt ?? now) - v.startedAt : 0;
+  // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
+  // own length, never "until now" (review r1 P3).
+  const elapsed = recordingHere
+    ? now - mine!.startedAt
+    : v
+      ? (v.endedAt ?? (open ? now : v.startedAt)) - v.startedAt
+      : 0;
   const code = mine?.endCode ?? v?.errorCode ?? null;
+  // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop.
+  const codeText =
+    code && MEETING_CODE_TEXT[code]
+      ? v?.status === "stopped" && !MEETING_CODE_TEXT[code]!.includes("멈췄")
+        ? `${MEETING_CODE_TEXT[code]} — 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.`
+        : MEETING_CODE_TEXT[code]
+      : null;
   const stop = async () => {
     setStopping(true);
     try {
@@ -229,9 +244,14 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           회의는 최대 2시간이에요. 5분 뒤 자동으로 회의를 마쳐요.
         </p>
       )}
-      {code && MEETING_CODE_TEXT[code] && (
+      {codeText && (
         <p className="notice err small" role="alert" data-testid="meeting-error">
-          {MEETING_CODE_TEXT[code]}
+          {codeText}
+        </p>
+      )}
+      {view.isError && (
+        <p className="notice err small" role="alert">
+          {errorText(view.error)}
         </p>
       )}
       {error && (

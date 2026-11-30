@@ -572,19 +572,28 @@ describe("receiving pieces", () => {
     expect(t.db.select().from(meetingPieces).all()).toHaveLength(1);
   });
 
-  it("the switch turned off: pieces refused, the recording stopped; what was transcribed stays", async () => {
+  it("the switch turned off: every meeting API but the state refuses, work stops; what was transcribed stays", async () => {
     const t = await start();
     const m = await t.create();
+    const id = m.conversation.id;
     await t.upload(m, 1, piece(SPEECH(100)));
     await t.idle();
     t.app.meetings!.setEnabled(false);
-    const r = await t.put(m.conversation.id, 2, piece(SPEECH(200)), { session: m.recorderSession });
+    const r = await t.put(id, 2, piece(SPEECH(200)), { session: m.recorderSession });
     expect([r.statusCode, r.json().error]).toEqual([403, "meeting_disabled"]);
+    for (const res of [
+      await t.api(t.f.cookies.owner, "GET", `/api/meetings/${id}`),
+      await t.api(t.f.cookies.owner, "GET", `/api/meetings/${id}/transcript`),
+      await t.finish(m, 1),
+      await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, {}),
+    ])
+      expect([res.statusCode, res.json().error]).toEqual([403, "meeting_disabled"]);
     await t.idle();
-    const v = await t.view(m.conversation.id);
+    const v = t.app.meetings!.view(id)!;
     expect([v.status, v.errorCode]).toEqual(["stopped", "meeting_switched_off"]);
-    expect((await t.segments(m.conversation.id)).map((s) => s.text)).toEqual(["말100"]);
-    // Reading it stays possible.
+    expect(t.app.meetings!.transcript(id)!.pieces.flatMap((p) => p.segments.map((x) => x.text))).toEqual([
+      "말100",
+    ]);
     expect((await t.api(t.f.cookies.owner, "GET", "/api/meetings")).json<MeetingsState>().reason).toBe(
       "meeting_disabled",
     );
@@ -662,9 +671,9 @@ describe("transcribing", () => {
     expect(t.calls.transcribe[1]!.seconds).toBeCloseTo(1.3 + 30, 2);
     expect(v.transcribedUntilMs).toBe(60_000);
     expect((await t.api(t.f.cookies.owner, "GET", "/api/meetings")).json<MeetingsState>().open).toBeNull();
-    // A retry of a piece it has is still a success; nothing new is taken.
+    // The recording is closed: nothing is taken any more, not even the same piece again (review r1 P1-4).
     const again = await t.put(id, 2, piece(SPEECH(200)), { session: m.recorderSession });
-    expect([again.statusCode, again.json().duplicate]).toEqual([200, true]);
+    expect([again.statusCode, again.json().error]).toEqual([409, "meeting_not_recording"]);
     const n = await t.put(id, 9, piece(SPEECH(900)), { session: m.recorderSession });
     expect([n.statusCode, n.json().error]).toEqual([409, "meeting_not_recording"]);
     // A finish with a number below a piece that came: a conflict.
@@ -706,7 +715,7 @@ describe("transcribing", () => {
     expect(segs.find((s) => s.text === "말101")?.startMs).toBe(29_000);
     // Too late for piece 2 now.
     const late = await t.put(id, 2, piece(SPEECH(200)), { session: m.recorderSession });
-    expect([late.statusCode, late.json().error]).toEqual([409, "meeting_piece_closed"]);
+    expect([late.statusCode, late.json().error]).toEqual([409, "meeting_not_recording"]);
   });
 
   it("a hole during the recording is recorded missing once a later piece came long ago", async () => {
@@ -726,65 +735,79 @@ describe("transcribing", () => {
       [3, "done"],
       [4, "done"],
     ]);
+    // Too late for it now (the recording goes on).
+    const late = await t.put(m.conversation.id, 2, piece(SPEECH(200)), { session: m.recorderSession });
+    expect([late.statusCode, late.json().error]).toEqual([409, "meeting_piece_closed"]);
   });
 
-  it("a local transcription failure marks the piece failed — never an outside fallback; decode failures too", async () => {
-    const t = await start({ script: { transcribeFails: new Set([2]), convertFails: new Set([3]) } });
+  it("a local transcription failure stops the meeting (never an outside fallback); what was transcribed stays", async () => {
+    const t = await start({ script: { transcribeFails: new Set([2]) } });
     const m = await t.create();
     const id = m.conversation.id;
-    for (const [seq, v] of [
-      [1, 100],
-      [2, 200],
-      [3, 300],
-      [4, 400],
-    ] as const)
-      await t.upload(m, seq, piece(SPEECH(v)));
-    // Longer than a piece can be.
-    await t.upload(
-      m,
-      5,
-      piece([[500, (MEETING_LIMITS.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds + 1) * 1000]]),
-    );
+    await t.upload(m, 1, piece(SPEECH(100)));
     await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    const v = await t.view(id);
+    // Transcribed up to piece 1's cut (its tail was in piece 2's failed unit), and said so.
+    expect([v.status, v.errorCode, v.transcribedUntilMs, v.pieces.pending]).toEqual([
+      "stopped",
+      "meeting_stt_failed",
+      28_700,
+      0,
+    ]);
     const tr = await t.transcript(id);
     expect(tr.pieces.map((p) => [p.seq, p.status, p.errorCode])).toEqual([
       [1, "done", null],
       [2, "failed", "meeting_stt_failed"],
-      [3, "failed", "meeting_decode_failed"],
-      [4, "done", null],
-      [5, "failed", "meeting_piece_too_long"],
     ]);
-    // Piece 1's tail (lost in piece 2's failed unit) is transcribed alone.
-    expect(tr.pieces[0]!.segments.map((s) => s.text)).toEqual(["말100", "말101"]);
-    // Piece 4 (after a piece that could not be read): from its own start; its tail transcribed alone (5 failed).
-    expect(tr.pieces[3]!.segments.map((s) => s.text)).toEqual(["말400", "말401"]);
-    expect((await t.view(id)).status).toBe("recording");
+    expect(tr.pieces[0]!.segments.map((x) => x.text)).toEqual(["말100"]);
+    // Nothing more is taken.
+    const late = await t.put(id, 3, piece(SPEECH(300)), { session: m.recorderSession });
+    expect([late.statusCode, late.json().error]).toEqual([409, "meeting_not_recording"]);
+    expect(t.calls.transcribe).toHaveLength(2);
   });
 
-  it("a step that hangs fails its piece (the slot is not held); the next piece goes on", async () => {
-    let calls = 0;
+  it("a piece ffmpeg cannot read, or one longer than a piece can be: the meeting stops with that code", async () => {
+    const a = await start({ script: { convertFails: new Set([1]) } });
+    const ma = await a.create();
+    await a.upload(ma, 1, piece(SPEECH(100)));
+    await a.idle();
+    expect((await a.view(ma.conversation.id)).errorCode).toBe("meeting_decode_failed");
+    const b = await start();
+    const mb = await b.create();
+    await b.upload(
+      mb,
+      1,
+      piece([[500, (MEETING_LIMITS.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds + 1) * 1000]]),
+    );
+    await b.idle();
+    const v = await b.view(mb.conversation.id);
+    expect([v.status, v.errorCode, b.calls.transcribe.length]).toEqual([
+      "stopped",
+      "meeting_piece_too_long",
+      0,
+    ]);
+  });
+
+  it("a step that hangs fails its piece and stops the meeting (the slot is not held)", async () => {
     const s = scripted();
     const hang: AudioRunner = {
       ...s.runner,
-      async transcribe(job, signal) {
-        // The first unit never answers until it is stopped.
-        if (++calls === 1)
-          await new Promise<void>((r) => signal?.addEventListener("abort", () => r(), { once: true }));
-        if (signal?.aborted) return { ok: false, code: "audio_timeout" };
-        return s.runner.transcribe(job, signal);
+      async transcribe(_job, signal) {
+        await new Promise<void>((r) => signal?.addEventListener("abort", () => r(), { once: true }));
+        return { ok: false, code: "audio_timeout" };
       },
     };
     const t = await start({ runner: hang, limits: { stepTimeoutMs: 50 } });
     const m = await t.create();
     await t.upload(m, 1, piece(SPEECH(100)));
-    await t.upload(m, 2, piece(SPEECH(200)));
     await t.idle();
     const tr = await t.transcript(m.conversation.id);
     expect(tr.pieces.map((p) => [p.seq, p.status, p.errorCode])).toEqual([
       [1, "failed", "meeting_stt_failed"],
-      [2, "done", null],
     ]);
-    expect(tr.pieces[1]!.segments.map((x) => x.text)).toEqual(["말200"]);
+    expect((await t.view(m.conversation.id)).status).toBe("stopped");
   });
 
   it("past the longest meeting no piece is taken", async () => {
@@ -1076,5 +1099,327 @@ describe("owner only (확정 사항 7) and deleting", () => {
     release();
     // No step folder left behind.
     expect(fs.readdirSync(path.join(t.dataDir, "meeting-scratch"))).toEqual([]);
+  });
+});
+
+/** Review round 1 of PR #274 (Codex's contract tests, ported): each one failed before its fix. */
+describe("review r1 contracts", () => {
+  it("concurrent creates leave one complete meeting", async () => {
+    const t = await start();
+    const r = await Promise.all([
+      t.api(t.f.cookies.owner, "POST", "/api/meetings", {}),
+      t.api(t.f.cookies.stranger, "POST", "/api/meetings", {}),
+    ]);
+    expect(r.map((x) => x.statusCode).sort()).toEqual([201, 409]);
+    expect(t.db.$client.prepare("select count(*) n from conversations where kind='meeting'").get()).toEqual({
+      n: 1,
+    });
+  });
+
+  it("P1-1: a third ordinary piece keeps the masking of a secret split across the first two", async () => {
+    const head = "zzSYNTHmeet273r1";
+    const tail = "splitsecretR1XYZ";
+    knownSecrets.add(head + tail);
+    const t = await start({ script: { texts: { 100: `제 키는 ${head}`, 101: tail, 200: "안건" } } });
+    const m = await t.create();
+    for (const seq of [1, 2]) {
+      await t.upload(m, seq, piece(SPEECH(seq * 100)));
+      await t.idle();
+    }
+    const stored = () => JSON.stringify(t.app.meetings!.pieces(m.conversation.id));
+    expect(stored()).not.toContain(tail);
+    await t.upload(m, 3, piece(SPEECH(300)));
+    await t.idle();
+    expect(stored()).not.toContain(tail);
+    expect(stored()).not.toContain(head);
+    expect(JSON.stringify(await t.transcript(m.conversation.id))).not.toContain(tail);
+  });
+
+  it("P1-1: a secret registered later, said across two pieces, is masked in both by the stored rescrub", async () => {
+    const head = "zzLATEmeet273r1";
+    const tail = "secondhalfR1XYZ";
+    const t = await start({ script: { texts: { 100: head, 101: tail, 200: "agenda" } } });
+    const m = await t.create();
+    for (const seq of [1, 2]) {
+      await t.upload(m, seq, piece(SPEECH(seq * 100)));
+      await t.idle();
+    }
+    await t.finish(m, 2);
+    await t.idle();
+    knownSecrets.add(head + tail);
+    await t.app.storedRescrub!.idle();
+    const rows = JSON.stringify(t.app.meetings!.pieces(m.conversation.id));
+    expect([rows.includes(head), rows.includes(tail)]).toEqual([false, false]);
+    expect(JSON.stringify(await t.transcript(m.conversation.id))).not.toContain(tail);
+  });
+
+  it("P1-3: a failed last tail is not reported transcribed: stopped, the real time", async () => {
+    const t = await start({ script: { transcribeFails: new Set([2]) } });
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.finish(m, 1);
+    await t.idle();
+    const v = await t.view(m.conversation.id);
+    expect([v.status, v.errorCode, v.transcribedUntilMs]).toEqual(["stopped", "meeting_stt_failed", 28_700]);
+  });
+
+  it("P1-3: a worker failure stops the meeting", async () => {
+    const t = await start({ script: { transcribeFails: new Set([1]) } });
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect((await t.view(m.conversation.id)).status).toBe("stopped");
+  });
+
+  it("P1-4: switched off, an ended meeting's detail, transcript, the same piece again, finish and stop refuse", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    const buf = piece(SPEECH(100));
+    await t.upload(m, 1, buf);
+    await t.idle();
+    await t.finish(m, 1);
+    await t.idle();
+    t.app.meetings!.setEnabled(false);
+    const rs = [
+      await t.api(t.f.cookies.owner, "GET", `/api/meetings/${id}`),
+      await t.api(t.f.cookies.owner, "GET", `/api/meetings/${id}/transcript`),
+      await t.put(id, 1, buf, { session: m.recorderSession }),
+      await t.finish(m, 1),
+      await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, {}),
+    ];
+    expect(rs.map((x) => x.statusCode)).toEqual([403, 403, 403, 403, 403]);
+    // Switched on again: a piece the meeting has, after it ended, is not taken as a success any more.
+    t.app.meetings!.setEnabled(true);
+    const again = await t.put(id, 1, buf, { session: m.recorderSession });
+    expect([again.statusCode, again.json().error]).toEqual([409, "meeting_not_recording"]);
+  });
+
+  it("P1-4: switching off stops a meeting still finishing its work, and its step", async () => {
+    let release!: () => void;
+    const t = await start({ script: { block: new Promise<void>((r) => (release = r)) } });
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.finish(m, 1);
+    const working = t.idle();
+    for (let i = 0; i < 200 && t.calls.transcribe.length === 0; i++)
+      await new Promise((r) => setTimeout(r, 5));
+    t.app.meetings!.setEnabled(false);
+    await working;
+    release();
+    const v = t.app.meetings!.view(m.conversation.id)!;
+    expect([v.status, v.errorCode, t.calls.aborted]).toEqual(["stopped", "meeting_switched_off", 1]);
+  });
+
+  it("P1-5: the permission taken back stops the meeting; nothing more is transcribed", async () => {
+    const t = await start();
+    const m = await t.create(t.f.cookies.stranger);
+    const set = await t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.stranger.id}/skills`, {
+      skills: ["python-scratchpad"],
+    });
+    expect(set.statusCode).toBe(200);
+    const r = await t.put(m.conversation.id, 1, piece(SPEECH(100)), {
+      session: m.recorderSession,
+      cookie: t.f.cookies.stranger,
+    });
+    expect([r.statusCode, r.json().error]).toEqual([403, "meeting_not_allowed"]);
+    await t.idle();
+    expect(t.calls.transcribe).toHaveLength(0);
+    expect(t.app.meetings!.view(m.conversation.id)!.errorCode).toBe("meeting_not_allowed");
+  });
+
+  it("P1-5: taken back while a piece waits: the worker does not transcribe it", async () => {
+    const s = scripted();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let held = 0;
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async convert(job, sig) {
+          if (++held === 1) await gate;
+          return s.runner.convert(job, sig);
+        },
+      },
+    });
+    const m = await t.create(t.f.cookies.stranger);
+    const put = (seq: number) =>
+      t.put(m.conversation.id, seq, piece(SPEECH(seq * 100)), {
+        session: m.recorderSession,
+        cookie: t.f.cookies.stranger,
+      });
+    expect((await put(1)).statusCode).toBe(201);
+    for (let i = 0; i < 200 && held === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    expect((await put(2)).statusCode).toBe(201);
+    const set = await t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.stranger.id}/skills`, {
+      skills: ["python-scratchpad"],
+    });
+    expect(set.statusCode).toBe(200);
+    release();
+    await t.idle();
+    // Piece 2 waited for the slot: it is never transcribed, and the meeting stopped.
+    expect(s.calls.transcribe).toHaveLength(0);
+    const v = t.app.meetings!.view(m.conversation.id)!;
+    expect([v.status, v.errorCode]).toEqual(["stopped", "meeting_not_allowed"]);
+  });
+
+  it("P2-1: a missing first piece leaves nothing transcribed without a hole", async () => {
+    const t = await start();
+    const m = await t.create();
+    await t.finish(m, 2);
+    await t.upload(m, 2, piece(SPEECH(200)));
+    t.clock.t += 61_000;
+    await t.idle();
+    const v = await t.view(m.conversation.id);
+    expect([v.status, v.transcribedUntilMs, v.pieces.missing]).toEqual(["ended", 0, 1]);
+  });
+
+  it("P2-1: the gap timer starts at the first evidence of a hole", async () => {
+    const t = await start();
+    const m = await t.create();
+    await t.upload(m, 3, piece(SPEECH(300)));
+    t.clock.t += 89_000;
+    await t.upload(m, 2, piece(SPEECH(200)));
+    t.clock.t += 2_000;
+    await t.idle();
+    expect((await t.view(m.conversation.id)).pieces.missing).toBe(1);
+  });
+
+  it("P2-2: ending while the last speakers are labelled keeps work pending until they are in", async () => {
+    const s = scripted();
+    let release!: () => void;
+    const waiting = new Promise<void>((r) => (release = r));
+    let signalStart!: () => void;
+    const started = new Promise<void>((r) => (signalStart = r));
+    const runner: AudioRunner = {
+      ...s.runner,
+      async diarize(job, sig) {
+        signalStart();
+        await waiting;
+        return s.runner.diarize(job, sig);
+      },
+    };
+    const t = await start({ runner });
+    const m = await t.create();
+    await t.finish(m, 1);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await started;
+    const mid = await t.view(m.conversation.id);
+    release();
+    await t.idle();
+    const after = await t.view(m.conversation.id);
+    expect(mid.pieces.pending).toBeGreaterThan(0);
+    expect(after.version).toBeGreaterThan(mid.version);
+    expect(after.pieces.pending).toBe(0);
+  });
+
+  it("P2-3: a restart stops an ended meeting whose tail was not transcribed (and does not transcribe it)", async () => {
+    const t = await start();
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const id = m.conversation.id;
+    await t.app.close();
+    closers.pop();
+    t.db.$client
+      .prepare(
+        "update meetings set status='ended', expected_last_seq=1, ended_at=started_at+30000 where conversation_id=?",
+      )
+      .run(id);
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    const v = await later.view(id);
+    expect([v.status, v.errorCode, later.calls.transcribe.length]).toEqual([
+      "stopped",
+      "meeting_interrupted",
+      0,
+    ]);
+  });
+
+  it("P2-3: a restart removes a piece moved in before its row committed", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.close();
+    closers.pop();
+    const orphan = path.join(t.dataDir, "meetings", id, "piece-2.webm");
+    fs.writeFileSync(orphan, piece(SPEECH(200)));
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    expect((await later.view(id)).status).toBe("stopped");
+    expect(fs.existsSync(orphan)).toBe(false);
+    expect(fs.existsSync(path.join(t.dataDir, "meetings", id, "piece-1.webm"))).toBe(true);
+  });
+
+  it("P2-4: WebM is read as its EBML header's DocType; ffmpeg decodes no more than a piece may be", async () => {
+    // "webm" elsewhere in the header (not its DocType) is not WebM.
+    const fake = Buffer.alloc(64);
+    Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x8a, 0x42, 0x86, 0x81, 0x01, 0xec, 0x84]).copy(fake);
+    fake.write("webm", 11, "latin1");
+    expect(isWebm(fake)).toBe(false);
+    // A header longer than what was read is not taken on trust.
+    const cut = Buffer.from(WEBM_HEAD.subarray(0, 20));
+    expect(isWebm(cut)).toBe(false);
+    const seen: (number | undefined)[] = [];
+    const s = scripted();
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async convert(job, sig) {
+          seen.push(job.maxSeconds);
+          return s.runner.convert(job, sig);
+        },
+      },
+    });
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect(seen).toEqual([MEETING_LIMITS.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds + 1]);
+  });
+
+  it("P2-5: a write that fails while a piece comes in: the temporary file goes, a storage error (not 404)", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    // The meeting's folder made unwritable: the piece cannot be written while it comes in.
+    const dir = path.join(t.dataDir, "meetings", id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(dir, 0o500);
+    const r = await t.put(id, 1, piece(SPEECH(100)), { session: m.recorderSession });
+    fs.chmodSync(dir, 0o700);
+    expect([r.statusCode, r.json().error]).toEqual([507, "meeting_storage_failed"]);
+    expect(fs.readdirSync(path.join(t.dataDir, "meetings", id)).filter((n) => n.startsWith(".tmp-"))).toEqual(
+      [],
+    );
+  });
+
+  it("P2-5: a start-up clean-up never walks a meetings folder that is a link", async () => {
+    const t = await start();
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.close();
+    closers.pop();
+    const outside = tmp();
+    fs.writeFileSync(path.join(outside, "keep.txt"), "x");
+    fs.mkdirSync(path.join(outside, "not-a-meeting"));
+    const root = path.join(t.dataDir, "meetings");
+    fs.renameSync(root, path.join(t.dataDir, "meetings-real"));
+    fs.symlinkSync(outside, root);
+    await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    expect(fs.readdirSync(outside).sort()).toEqual(["keep.txt", "not-a-meeting"]);
+  });
+
+  it("at eight pieces the window handed to Nemotron stays 180 seconds", async () => {
+    const t = await start();
+    const m = await t.create();
+    for (let i = 1; i <= 8; i++) {
+      await t.upload(m, i, piece(SPEECH(i * 100)));
+      await t.idle();
+    }
+    expect(t.calls.diarize.map((d) => Math.round(d.seconds))).toEqual([30, 60, 90, 120, 150, 180, 180, 180]);
   });
 });

@@ -102,14 +102,24 @@ export function registerMeetingRoutes(
     },
   );
 
-  app.get<{ Params: { id: string } }>("/api/meetings/:id", { config: own("read") }, async (req, reply) =>
-    send(reply, 200, meetings.view(req.params.id)),
+  /**
+   * The admin's switch off: every meeting API but the state (`GET /api/meetings`) and the admin's own refuses —
+   * reads, pieces, 회의 종료, stop (review r1 P1-4). Turning it off stopped every meeting with work left.
+   */
+  const off = (reply: FastifyReply) =>
+    meetings.enabled() ? undefined : send(reply, 403, { error: "meeting_disabled" });
+
+  app.get<{ Params: { id: string } }>(
+    "/api/meetings/:id",
+    { config: own("read") },
+    async (req, reply) => off(reply) ?? send(reply, 200, meetings.view(req.params.id)),
   );
 
   app.get<{ Params: { id: string }; Querystring: { since?: string } }>(
     "/api/meetings/:id/transcript",
     { config: own("read") },
     async (req, reply) => {
+      if (off(reply)) return reply;
       const raw = req.query.since;
       const since = raw === undefined ? undefined : Number(raw);
       if (since !== undefined && (!Number.isInteger(since) || since < 0))
@@ -122,6 +132,7 @@ export function registerMeetingRoutes(
     "/api/meetings/:id/finish",
     { config: own("write") },
     async (req, reply) => {
+      if (off(reply)) return reply;
       const body = FinishMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       try {
@@ -140,6 +151,7 @@ export function registerMeetingRoutes(
     "/api/meetings/:id/stop",
     { config: own("write") },
     async (req, reply) => {
+      if (off(reply)) return reply;
       const body = StopMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       return send(reply, 200, meetings.stop(req.params.id, STOP_CODES[body.data.reason]));
@@ -154,6 +166,7 @@ export function registerMeetingRoutes(
       "/api/meetings/:id/pieces/:seq",
       { config: own("write") },
       async (req, reply) => {
+        if (!meetings.enabled()) return refuse(reply, new MeetingRefusal("meeting_disabled", 403), true);
         const id = req.params.id;
         const seq = /^\d{1,6}$/.test(req.params.seq) ? Number(req.params.seq) : NaN;
         const token = header(req, MEETING_SESSION_HEADER);
@@ -180,8 +193,16 @@ export function registerMeetingRoutes(
         try {
           got = await receive(body, tmp, MEETING_LIMITS.pieceBytes);
         } catch {
-          // The folder went meanwhile (the conversation was deleted), or the disk refused.
-          return refuse(reply, new MeetingRefusal("not_found", 404), true);
+          // The disk refused (a write or its fsync), or the folder went meanwhile (the conversation was deleted): the
+          // temporary file goes either way, and the two are told apart (review r1 P2-5).
+          fs.rmSync(tmp, { force: true });
+          return refuse(
+            reply,
+            meetings.get(id)
+              ? new MeetingRefusal("meeting_storage_failed", 507)
+              : new MeetingRefusal("not_found", 404),
+            true,
+          );
         }
         if (got === "too_large" || got === "aborted") {
           fs.rmSync(tmp, { force: true });

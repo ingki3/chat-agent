@@ -307,7 +307,11 @@ function scheduleShare(f: Family) {
 }
 
 /** A meeting (#273) of `owner` whose recording is over — the owner's only, never shared (확정 사항 7). */
-const meeting = (f: Family) => f.app.meetings!.recordStopped(f.users.owner.id);
+const meeting = (f: Family) => {
+  // Off by default, and off it refuses every meeting route for everyone: on here, so the owner reaches the handler.
+  f.app.meetings!.setEnabled(true);
+  return f.app.meetings!.recordStopped(f.users.owner.id);
+};
 const meetingPiece = (f: Family) => ({ id: meeting(f), params: { seq: "1" } });
 
 export const APP_MATRIX: MatrixRow[] = [

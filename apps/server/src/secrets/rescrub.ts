@@ -19,6 +19,7 @@ import {
   knownSecrets,
   scrubContent,
   scrubEventSequence,
+  scrubJoined,
   scrubKnown,
   scrubKnownDeep,
   scrubParts,
@@ -100,7 +101,8 @@ export const RESCRUB_TABLES: readonly Table[] = (() => {
     if (!("rescrub" in rule)) continue;
     const [table, name] = key.split(".") as [string, string];
     // Run events go per run (a stream), extracted file text per file (its units in document order, #48).
-    if (table === "run_events" || table === "file_segments") continue;
+    // A meeting's words per meeting, in speech order (#273): a secret said across two pieces is found whole.
+    if (table === "run_events" || table === "file_segments" || table === "meeting_pieces") continue;
     byTable.set(table, [...(byTable.get(table) ?? []), { name, kind: rule.rescrub }]);
   }
   return [...byTable].map(([table, columns]) => ({ table, columns, ...DERIVED[table] }));
@@ -402,6 +404,64 @@ export class StoredRescrub {
     }
   }
 
+  /**
+   * A meeting's transcribed words (#273, review r1 P1-1): every segment of its pieces in order as one text
+   * (`scrubJoined`), so a secret registered after it was said across a cut is masked in both pieces. Masked text
+   * only gains masks.
+   */
+  private async rescrubMeetings(look: KnownSecrets): Promise<void> {
+    const sql = this.db.$client;
+    let after = "";
+    for (;;) {
+      if (this.closed) return;
+      const ids = sql
+        .prepare(
+          `select distinct meeting_id from meeting_pieces where meeting_id > ? order by meeting_id limit ?`,
+        )
+        .all(after, 50) as { meeting_id: string }[];
+      if (!ids.length) return;
+      for (const { meeting_id } of ids) {
+        const rows = sql
+          .prepare(`select id, segments from meeting_pieces where meeting_id = ? order by seq`)
+          .all(meeting_id) as { id: string; segments: string | null }[];
+        const parsed = rows.map((r) => {
+          try {
+            const v = JSON.parse(r.segments ?? "[]") as unknown;
+            return Array.isArray(v) ? (v as { text?: unknown }[]) : [];
+          } catch {
+            return [];
+          }
+        });
+        const texts = parsed.flatMap((segs) => segs.map((x) => (typeof x.text === "string" ? x.text : "")));
+        const hit = (t: string) => scrubKnown(t, { registry: look, tail: false }) !== t;
+        if (!texts.length || !hit(texts.join(""))) continue;
+        const clean = scrubJoined(texts, { registry: this.registry });
+        let i = 0;
+        let changed = false;
+        sql.transaction(() => {
+          rows.forEach((r, k) => {
+            const segs = parsed[k]!;
+            let dirty = false;
+            const next = segs.map((x) => {
+              const text = clean[i++]!;
+              if (typeof x.text === "string" && text !== x.text) dirty = true;
+              return typeof x.text === "string" ? { ...x, text } : x;
+            });
+            if (!dirty) return;
+            sql
+              .prepare(`update meeting_pieces set segments = ? where id = ?`)
+              .run(JSON.stringify(next), r.id);
+            changed = true;
+          });
+          if (changed) markPending(sql);
+        })();
+        if (changed) this.dirty = true;
+      }
+      after = ids.at(-1)!.meeting_id;
+      await tick();
+    }
+  }
+
   close(): void {
     this.closed = true;
     clearTimeout(this.timer);
@@ -483,6 +543,7 @@ export class StoredRescrub {
       }
     }
     await this.rescrubFiles(look);
+    await this.rescrubMeetings(look);
     // Run events: each run as one stream (a secret split across deltas is found too). Looked at without parsing:
     // the raw rows, and the delta texts joined in SQL.
     let afterRun = "";

@@ -24,8 +24,10 @@ import { workFolders } from "../audio/runner.js";
 import { freeBytes } from "../audio/service.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { removeTree, writeInputCopy } from "../python/service.js";
-import { scrubJoined, scrubKnown } from "../secrets/known.js";
+import { scrubJoined } from "../secrets/known.js";
+import { isInside } from "../fs-safety.js";
 import { storagePaths } from "../storage/paths.js";
+import { redactJoined, render, type Masked } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 
@@ -154,16 +156,41 @@ type Job =
 const pieceFile = (dir: string, seq: number) => path.join(dir, `piece-${seq}.webm`);
 const pcmFile = (dir: string, seq: number) => path.join(dir, `pcm-${seq}.raw`);
 
-/** The first bytes are an EBML header of a WebM document (what desktop Chrome's recorder makes). */
+/** An EBML variable-length number at `at`: its length and value (`id`: the marker bits kept, as element ids are). */
+function vint(b: Buffer, at: number, id = false): { len: number; value: number } | undefined {
+  const first = b[at];
+  if (first === undefined || first === 0) return undefined;
+  let len = 1;
+  while (!(first & (0x80 >> (len - 1)))) len++;
+  if (len > (id ? 4 : 8) || at + len > b.length) return undefined;
+  let value = id ? first : first & (0xff >> len);
+  for (let i = 1; i < len; i++) value = value * 256 + b[at + i]!;
+  return { len, value };
+}
+
+/**
+ * The file starts with an EBML header (`1A 45 DF A3`) whose `DocType` element (`42 82`) says `webm` — read as the
+ * header's own elements (review r1 P2-4), not a search for the word. The whole header must be in `head`.
+ */
 export function isWebm(head: Buffer): boolean {
-  return (
-    head.length >= 8 &&
-    head[0] === 0x1a &&
-    head[1] === 0x45 &&
-    head[2] === 0xdf &&
-    head[3] === 0xa3 &&
-    head.subarray(0, 64).includes("webm", 0, "latin1")
-  );
+  if (head.length < 8 || head.readUInt32BE(0) !== 0x1a45dfa3) return false;
+  const size = vint(head, 4);
+  if (!size) return false;
+  let p = 4 + size.len;
+  const end = p + size.value;
+  if (end > head.length) return false;
+  while (p < end) {
+    const id = vint(head, p, true);
+    if (!id) return false;
+    const sz = vint(head, p + id.len);
+    if (!sz) return false;
+    const data = p + id.len + sz.len;
+    if (data + sz.value > end) return false;
+    if (id.value === 0x4282)
+      return head.toString("latin1", data, data + sz.value).replace(/\0+$/, "") === "webm";
+    p = data + sz.value;
+  }
+  return false;
 }
 
 /** A plain folder (created owner-only when missing), never a link. */
@@ -205,7 +232,7 @@ export class MeetingService {
    * The words of the last piece each meeting stored, as Whisper gave them — in this process's memory only (never
    * stored, never logged), so that a secret said across a cut is found whole when the next unit is scrubbed.
    */
-  private readonly rawTail = new Map<string, { seq: number; texts: string[] }>();
+  private readonly rawTail = new Map<string, { seq: number; items: Masked[] }>();
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
 
@@ -223,9 +250,10 @@ export class MeetingService {
     return this.o.switch.enabled();
   }
 
+  /** Turned off: every meeting with work left stops now (its step too) — review r1 P1-4. */
   setEnabled(on: boolean): void {
     this.o.switch.set(on);
-    if (!on) this.wake();
+    if (!on) for (const m of this.working()) this.stop(m.conversationId, "meeting_switched_off");
   }
 
   /** Why this user cannot start a meeting now, or undefined. */
@@ -371,14 +399,23 @@ export class MeetingService {
     if (!m) return undefined;
     const rows = this.placed(this.pieces(conversationId));
     const count = (...s: MeetingPieceStatus[]) => rows.filter((r) => s.includes(r.status)).length;
+    // Transcribed without a hole from the start: up to the first piece that is not done (missing, failed, still
+    // waiting) — review r1 P2-1. A done piece counts to its cut (its tail is the next one's, or still to come).
     let until = 0;
     for (const [i, r] of rows.entries()) {
-      if (r.seq !== i + 1 || !TERMINAL.has(r.status) || r.status === "discarded") break;
-      until =
-        r.status === "done" && r.cutMs !== null
-          ? r.at + r.cutMs
-          : r.at + (r.durationMs ?? this.limits.pieceSeconds * 1000);
+      if (r.seq !== i + 1 || r.status !== "done") break;
+      until = r.at + (r.cutMs ?? r.durationMs ?? 0);
     }
+    const queued =
+      count("received", "transcribing") +
+      rows.filter((r, i) => {
+        if (r.status !== "done" || r.cutMs === null || !(ACTIVE as readonly string[]).includes(m.status))
+          return false;
+        const next = rows[i + 1];
+        return next ? next.seq === r.seq + 1 && next.status === "missing" : m.status === "ended";
+      }).length;
+    // A step under way for it (the last speakers too, after its words are stored) is work left (review r1 P2-2).
+    const busy = this.current?.meetingId === conversationId && !this.current.stop.signal.aborted;
     return {
       conversationId: m.conversationId,
       status: m.status,
@@ -391,17 +428,8 @@ export class MeetingService {
         done: count("done"),
         failed: count("failed"),
         missing: count("missing"),
-        // Pieces not transcribed yet, and tails still to transcribe on their own (no piece after them took them).
-        pending:
-          count("received", "transcribing") +
-          rows.filter((r, i) => {
-            if (r.status !== "done" || r.cutMs === null || !(ACTIVE as readonly string[]).includes(m.status))
-              return false;
-            const next = rows[i + 1];
-            return next
-              ? next.seq === r.seq + 1 && (next.status === "failed" || next.status === "missing")
-              : m.status === "ended";
-          }).length,
+        // Pieces not transcribed yet, tails still to transcribe on their own, or the step under way.
+        pending: busy && queued === 0 ? 1 : queued,
       },
       transcribedUntilMs: until,
       version: m.transcriptVersion,
@@ -462,14 +490,14 @@ export class MeetingService {
     if (!this.sessionOk(m, token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
     if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES)
       throw new MeetingRefusal("meeting_piece_out_of_range", 400);
+    this.mayRecord(m);
     const had = this.o.db
       .select({ id: meetingPieces.id })
       .from(meetingPieces)
       .where(and(eq(meetingPieces.meetingId, conversationId), eq(meetingPieces.seq, seq)))
       .get();
+    // The same piece again is told apart once its bytes are in — while the recording still takes pieces.
     if (had) return m;
-    if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
-    if (!MEETING_OPEN.has(m.status)) throw new MeetingRefusal("meeting_not_recording", 409);
     if (m.expectedLastSeq !== null && seq > m.expectedLastSeq)
       throw new MeetingRefusal("meeting_piece_out_of_range", 409);
     if (m.recordedMs > (MEETING_LIMITS.maxSeconds + this.limits.pieceSeconds) * 1000)
@@ -477,6 +505,20 @@ export class MeetingService {
     if ((this.o.freeBytes ?? freeBytes)(this.o.dataDir) < this.limits.uploadFreeBytes)
       throw new MeetingRefusal("meeting_disk_full", 507);
     return m;
+  }
+
+  /**
+   * The recording still takes pieces (review r1 P1-4, P1-5): the switch on, its owner still allowed to use the local
+   * transcription (revoked: the meeting stops), and the recording open. Checked before the bytes are read and again
+   * in the transaction that stores them.
+   */
+  private mayRecord(m: MeetingRow): void {
+    if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
+    if (!this.o.allowed(m.ownerId)) {
+      this.stop(m.conversationId, "meeting_not_allowed");
+      throw new MeetingRefusal("meeting_not_allowed", 403);
+    }
+    if (!MEETING_OPEN.has(m.status)) throw new MeetingRefusal("meeting_not_recording", 409);
   }
 
   /** The meeting's folder (made owner-only), or undefined when it cannot be a plain folder. */
@@ -514,14 +556,15 @@ export class MeetingService {
     const { conversationId, seq, tmp } = input;
     try {
       if (input.bytes === 0) throw new MeetingRefusal("meeting_piece_empty", 400);
-      const head = Buffer.alloc(64);
+      const buf = Buffer.alloc(256);
+      let got: number;
       const fd = fs.openSync(tmp, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
       try {
-        fs.readSync(fd, head, 0, 64, 0);
+        got = fs.readSync(fd, buf, 0, buf.length, 0);
       } finally {
         fs.closeSync(fd);
       }
-      if (!isWebm(head)) throw new MeetingRefusal("meeting_piece_type", 415);
+      if (!isWebm(buf.subarray(0, got))) throw new MeetingRefusal("meeting_piece_type", 415);
       if (input.declaredSha !== undefined && input.declaredSha.toLowerCase() !== input.sha256)
         throw new MeetingRefusal("meeting_piece_hash", 400);
       const t = this.now();
@@ -530,6 +573,9 @@ export class MeetingService {
           const m = this.get(conversationId);
           if (!m) throw new MeetingRefusal("not_found", 404);
           if (!this.sessionOk(m, input.token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
+          if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
+          if (!this.o.allowed(m.ownerId)) throw new MeetingRefusal("meeting_not_allowed", 403);
+          if (!MEETING_OPEN.has(m.status)) throw new MeetingRefusal("meeting_not_recording", 409);
           const had = this.o.db
             .select()
             .from(meetingPieces)
@@ -540,7 +586,6 @@ export class MeetingService {
             if (had.status === "missing") throw new MeetingRefusal("meeting_piece_closed", 409);
             throw new MeetingRefusal("meeting_piece_conflict", 409);
           }
-          if (!MEETING_OPEN.has(m.status)) throw new MeetingRefusal("meeting_not_recording", 409);
           if (m.expectedLastSeq !== null && seq > m.expectedLastSeq)
             throw new MeetingRefusal("meeting_piece_out_of_range", 409);
           const dir = storagePaths(this.o.dataDir).meetingDir(conversationId);
@@ -616,13 +661,17 @@ export class MeetingService {
       this.stopRow(m, code);
       return true;
     })();
-    if (changed) {
-      this.rawTail.delete(conversationId);
-      if (this.current?.meetingId === conversationId) this.current.stop.abort();
-      this.discardFiles(conversationId);
-      logEvent(this.o.log, "info", "meeting.stopped", { conversationId, meetingCode: code });
-    }
+    if (changed) this.afterStop(conversationId, code);
     return this.view(conversationId);
+  }
+
+  /** After a stop committed: its step stopped, its untranscribed sound gone. */
+  private afterStop(conversationId: string, code: MeetingCode): void {
+    this.rawTail.delete(conversationId);
+    if (this.current?.meetingId === conversationId && !this.current.stop.signal.aborted)
+      this.current.stop.abort();
+    this.discardFiles(conversationId);
+    logEvent(this.o.log, "info", "meeting.stopped", { conversationId, meetingCode: code });
   }
 
   /** Inside a transaction: the meeting `stopped`, its untranscribed pieces `discarded`. */
@@ -718,55 +767,65 @@ export class MeetingService {
   private recover(): void {
     let stopped = 0;
     try {
-      this.o.db.$client.transaction(() => {
-        const rows = this.o.db
-          .select()
-          .from(meetings)
-          .where(inArray(meetings.status, [...ACTIVE]))
-          .all();
-        for (const m of rows) {
-          if (m.boot === this.boot) continue;
-          const pending = this.o.db
-            .select({ id: meetingPieces.id })
-            .from(meetingPieces)
-            .where(
-              and(
-                eq(meetingPieces.meetingId, m.conversationId),
-                inArray(meetingPieces.status, ["received", "transcribing"]),
-              ),
-            )
-            .get();
-          if (m.status === "ended" && !pending) continue;
-          this.stopRow(m, "meeting_interrupted");
-          stopped++;
-        }
-      })();
+      // Every meeting with work left (recording, finishing, or ended with a piece or a tail not transcribed — review
+      // r1 P2-3) belongs to another process now: stopped, what was transcribed kept.
+      for (const m of this.working()) {
+        if (m.boot === this.boot) continue;
+        this.o.db.$client.transaction(() => this.stopRow(m, "meeting_interrupted"))();
+        stopped++;
+      }
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.sweep_failed", { err: e });
     }
     if (stopped) logEvent(this.o.log, "info", "meeting.recovered", { count: stopped });
     const p = storagePaths(this.o.dataDir);
     let ok = true;
-    // Step folders of the last process.
+    // Only plain folders inside DATA_DIR are walked (the same checks as an upload's — review r1 P2-5).
+    let rootReal = p.root;
     try {
-      for (const n of fs.readdirSync(p.meetingScratch))
-        if (!removeTree(path.join(p.meetingScratch, n))) ok = false;
+      rootReal = fs.realpathSync.native(p.root);
     } catch {
-      // none yet
+      // no data folder yet: nothing to walk
     }
-    // Folders no meeting owns any more (a delete whose clean-up the crash cut short), and discarded pieces' files.
-    try {
-      for (const n of fs.readdirSync(p.meetings)) {
-        if (!/^[A-Za-z0-9_-]{1,128}$/.test(n) || !this.get(n)) {
-          if (!removeTree(path.join(p.meetings, n))) ok = false;
-        } else {
-          this.discardFiles(n);
-          for (const f of fs.readdirSync(path.join(p.meetings, n)))
-            if (f.startsWith(".tmp-")) fs.rmSync(path.join(p.meetings, n, f), { force: true });
-        }
+    const walkable = (dir: string) => {
+      const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!st) return false;
+      if (st.isSymbolicLink() || !st.isDirectory() || !isInside(fs.realpathSync.native(dir), rootReal)) {
+        ok = false;
+        return false;
       }
+      return true;
+    };
+    try {
+      // Step folders of the last process.
+      if (walkable(p.meetingScratch))
+        for (const n of fs.readdirSync(p.meetingScratch))
+          if (!removeTree(path.join(p.meetingScratch, n))) ok = false;
+      if (walkable(p.meetings))
+        for (const n of fs.readdirSync(p.meetings)) {
+          const dir = path.join(p.meetings, n);
+          // Folders no meeting owns any more (a delete whose clean-up the crash cut short).
+          if (!/^[A-Za-z0-9_-]{1,128}$/.test(n) || !this.get(n)) {
+            if (!removeTree(dir)) ok = false;
+            continue;
+          }
+          if (!walkable(dir)) continue;
+          // Files no row stands for: a piece moved in before its row committed, temporary files, discarded sound.
+          const rows = new Map(this.pieces(n).map((r) => [r.seq, r]));
+          for (const f of fs.readdirSync(dir)) {
+            const m = /^(piece|pcm)-(\d{1,6})\.(webm|raw)$/.exec(f);
+            const r = m ? rows.get(Number(m[2])) : undefined;
+            const keep =
+              !!m &&
+              !!r &&
+              r.status !== "discarded" &&
+              r.status !== "missing" &&
+              (m[1] === "piece" ? m[3] === "webm" && r.sha256 !== null : m[3] === "raw");
+            if (!keep) fs.rmSync(path.join(dir, f), { force: true, recursive: true });
+          }
+        }
     } catch {
-      // none yet
+      ok = false;
     }
     if (!ok) logEvent(this.o.log, "warn", "meeting.sweep_failed");
   }
@@ -833,8 +892,13 @@ export class MeetingService {
     for (const id of this.rawTail.keys())
       if (!rows.some((m) => m.conversationId === id)) this.rawTail.delete(id);
     for (const m of rows) {
-      if (m.status === "recording" && !this.o.switch.enabled()) {
+      // The switch off or the owner no longer allowed: nothing more is taken or transcribed (review r1 P1-4, P1-5).
+      if (!this.o.switch.enabled()) {
         this.stop(m.conversationId, "meeting_switched_off");
+        continue;
+      }
+      if (!this.o.allowed(m.ownerId)) {
+        this.stop(m.conversationId, "meeting_not_allowed");
         continue;
       }
       if (m.status === "recording" && t - m.lastPieceAt > this.limits.idleMs) {
@@ -851,11 +915,14 @@ export class MeetingService {
         if (absent.length && t - (m.finishRequestedAt ?? t) <= this.limits.finishWaitMs) continue;
         missing.push(...absent);
       } else {
-        // A hole below a piece that came long ago will not fill any more.
+        // A hole below a piece that came long ago will not fill any more: timed from the first piece after it
+        // that arrived (the earliest evidence of the hole — review r1 P2-1).
         for (let s = 1; s < top; s++) {
           if (have.has(s)) continue;
-          const later = pieces.find((p) => p.seq > s && p.receivedAt !== null);
-          if (later && t - later.receivedAt! > this.limits.gapWaitMs) missing.push(s);
+          const first = Math.min(
+            ...pieces.filter((p) => p.seq > s && p.receivedAt !== null).map((p) => p.receivedAt!),
+          );
+          if (Number.isFinite(first) && t - first > this.limits.gapWaitMs) missing.push(s);
         }
       }
       if (!missing.length && m.status !== "finishing") continue;
@@ -899,7 +966,9 @@ export class MeetingService {
 
   /** The next step on the whole server: the oldest meeting's next piece in order (or the tail of its last one). */
   private nextJob(): Job | undefined {
+    if (!this.o.switch.enabled()) return undefined;
     for (const m of this.working()) {
+      if (!this.o.allowed(m.ownerId)) continue;
       const pieces = this.placed(this.pieces(m.conversationId));
       let prev: Placed | undefined;
       for (const [i, r] of pieces.entries()) {
@@ -909,10 +978,9 @@ export class MeetingService {
           return { kind: "piece", meeting: m, row: r, prev };
         const next = pieces[i + 1];
         if (r.status === "done" && r.cutMs !== null) {
-          // Its tail was carried into a piece that never transcribed it, or there is no piece after it.
-          const lost = next
-            ? next.seq === r.seq + 1 && TERMINAL.has(next.status) && next.status !== "done"
-            : false;
+          // Its tail was to be carried into a piece that never came, or there is no piece after it. (A piece that
+          // failed stops the meeting: nothing is transcribed after it.)
+          const lost = next ? next.seq === r.seq + 1 && next.status === "missing" : false;
           const last = !next && m.status === "ended";
           if (lost || last) return { kind: "flush", meeting: m, row: r };
         }
@@ -925,7 +993,14 @@ export class MeetingService {
   private stillOn(meetingId: string, signal: AbortSignal): boolean {
     if (signal.aborted) return false;
     const m = this.get(meetingId);
-    return !!m && (ACTIVE as readonly string[]).includes(m.status);
+    // Still on, the switch too, and its owner still allowed (a permission taken back mid-step: nothing is stored;
+    // the next pass stops the meeting).
+    return (
+      !!m &&
+      (ACTIVE as readonly string[]).includes(m.status) &&
+      this.o.switch.enabled() &&
+      this.o.allowed(m.ownerId)
+    );
   }
 
   private workdir(): string {
@@ -960,6 +1035,11 @@ export class MeetingService {
         this.stop(meetingId, "meeting_interrupted");
         return;
       }
+      // The owner's permission now, not when the meeting started (review r1 P1-5).
+      if (!this.o.allowed(job.meeting.ownerId)) {
+        this.stop(meetingId, "meeting_not_allowed");
+        return;
+      }
       workdir = this.workdir();
       if (job.kind === "piece") await this.piece(job, ready.env, workdir, stop.signal);
       else await this.flush(job, ready.env, workdir, stop.signal);
@@ -987,36 +1067,38 @@ export class MeetingService {
     }
   }
 
+  /**
+   * A piece (or its tail) that could not be transcribed on this Mac (확정 사항 4, review r1 P1-3): the piece is marked
+   * failed (a tail: the piece keeps its words and its cut, so the transcript says how far it really got) and the
+   * meeting is stopped with that code — what was transcribed stays, nothing more is taken or transcribed.
+   */
   private failPiece(
     row: Placed,
     code: MeetingCode,
     set: Partial<Pick<PieceRow, "offsetMs" | "durationMs">>,
   ): void {
     const t = this.now();
-    this.o.db.$client.transaction(() => {
+    const stopped = this.o.db.$client.transaction(() => {
+      const m = this.get(row.meetingId);
+      if (!m || !(ACTIVE as readonly string[]).includes(m.status)) return false;
       const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
-      if (!now || TERMINAL.has(now.status)) {
-        // A flush that failed: the tail is given up (the piece keeps what it has).
-        if (now?.status === "done" && now.cutMs !== null)
-          this.o.db
-            .update(meetingPieces)
-            .set({ cutMs: null, updatedAt: t })
-            .where(eq(meetingPieces.id, row.id))
-            .run();
-        return;
+      if (now && !TERMINAL.has(now.status)) {
+        const v = this.bump(row.meetingId);
+        this.o.db
+          .update(meetingPieces)
+          .set({ status: "failed", errorCode: code, cutMs: null, version: v, updatedAt: t, ...set })
+          .where(eq(meetingPieces.id, row.id))
+          .run();
       }
-      const v = this.bump(row.meetingId);
-      this.o.db
-        .update(meetingPieces)
-        .set({ status: "failed", errorCode: code, cutMs: null, version: v, updatedAt: t, ...set })
-        .where(eq(meetingPieces.id, row.id))
-        .run();
+      this.stopRow(m, code);
+      return true;
     })();
     logEvent(this.o.log, "warn", "meeting.piece_failed", {
       conversationId: row.meetingId,
       meetingSeq: row.seq,
       meetingCode: code,
     });
+    if (stopped) this.afterStop(row.meetingId, code);
   }
 
   private async piece(
@@ -1048,14 +1130,19 @@ export class MeetingService {
     } finally {
       fs.closeSync(fd);
     }
-    const conv = await this.o.runner.convert({ env, workdir, input }, signal);
+    // ffmpeg decodes no more than a piece may be plus a second (review r1 P2-4): a longer one is told by its length.
+    const maxS = this.limits.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds;
+    const conv = await this.o.runner.convert({ env, workdir, input, maxSeconds: maxS + 1 }, signal);
     if (!this.stillOn(meetingId, signal)) return;
     if (!conv.ok) return this.failPiece(row, "meeting_decode_failed", {});
+    // Its length (from the WAV's header) and its size before it is read whole.
+    const size = fs.lstatSync(conv.wav, { throwIfNoEntry: false })?.size ?? Infinity;
+    if (conv.seconds > maxS || size > msBytes((maxS + 1) * 1000) + 64 * 1024)
+      return this.failPiece(row, "meeting_piece_too_long", {});
     const pcm = readWavPcm(conv.wav);
     if (!pcm) return this.failPiece(row, "meeting_decode_failed", {});
     const durationMs = bytesMs(pcm.length);
-    if (durationMs > (this.limits.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds) * 1000)
-      return this.failPiece(row, "meeting_piece_too_long", {});
+    if (durationMs > maxS * 1000) return this.failPiece(row, "meeting_piece_too_long", {});
     fs.rmSync(pcmFile(dir, row.seq), { force: true });
     fs.writeFileSync(pcmFile(dir, row.seq), pcm, { flag: "wx", mode: 0o600 });
     const offsetMs = row.at;
@@ -1170,9 +1257,9 @@ export class MeetingService {
         if (!m || !(ACTIVE as readonly string[]).includes(m.status)) return false;
         const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
         if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
-        // The text to scrub this unit with: the piece before (or, for its tail, this piece's own words) — as Whisper
-        // gave it when this process still has that (a secret's first half may already be masked in the row, and
-        // the second half would then not be found), else as stored.
+        // The words to scrub this unit with: the piece before (or, for its tail, this piece's own words) — as
+        // Whisper gave them with the ranges masked in them, while this process has that; else as stored (already
+        // masked: scrubbing them again can only add masks). Stored masks are never given back (review r1 P1-1).
         const ctx = append
           ? now
           : prev
@@ -1180,16 +1267,15 @@ export class MeetingService {
             : undefined;
         const before = ctx?.segments ?? [];
         const raw = this.rawTail.get(meetingId);
-        const beforeRaw =
-          ctx && raw && raw.seq === ctx.seq && raw.texts.length === before.length
-            ? raw.texts
-            : before.map((s) => s.text);
-        const newRaw = segments.map((s) => s.text);
-        const texts = scrubJoined([...beforeRaw, ...newRaw].map((x) => scrubKnown(x, { tail: false })));
-        const ctxClean = before.map((s, i) => ({ ...s, text: texts[i]! }));
-        const fresh = segments.map((s, i) => ({ ...s, text: texts[before.length + i]! }));
+        const ctxItems: Masked[] =
+          ctx && raw && raw.seq === ctx.seq && raw.items.length === before.length
+            ? raw.items
+            : before.map((x) => ({ raw: x.text, masks: [] }));
+        const all = redactJoined([...ctxItems, ...segments.map((x) => ({ raw: x.text, masks: [] }))]);
+        const ctxClean = before.map((x, i) => ({ ...x, text: render(all[i]!) }));
+        const fresh = segments.map((x, i) => ({ ...x, text: render(all[before.length + i]!) }));
         const v = this.bump(meetingId);
-        if (!append && ctx && ctxClean.some((s, i) => s.text !== before[i]!.text))
+        if (!append && ctx && ctxClean.some((x, i) => x.text !== before[i]!.text))
           this.o.db
             .update(meetingPieces)
             .set({ segments: ctxClean, version: v, updatedAt: t })
@@ -1200,7 +1286,10 @@ export class MeetingService {
           .set({ ...set, segments: append ? [...ctxClean, ...fresh] : fresh, version: v, updatedAt: t })
           .where(eq(meetingPieces.id, row.id))
           .run();
-        this.rawTail.set(meetingId, { seq: row.seq, texts: append ? [...beforeRaw, ...newRaw] : newRaw });
+        this.rawTail.set(meetingId, {
+          seq: row.seq,
+          items: append ? all : all.slice(before.length),
+        });
         if (!append && set.durationMs !== undefined)
           this.o.db
             .update(meetings)

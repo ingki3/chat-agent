@@ -544,6 +544,9 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meeting_pieces.meeting_id": ID,
   "meeting_pieces.status": ENUM,
   "meeting_pieces.sha256": HASH,
-  "meeting_pieces.segments": { write: "MeetingService.store (scrubKnown, scrubJoined)", rescrub: "deep" },
+  "meeting_pieces.segments": {
+    write: "MeetingService.store (redactJoined with the piece before); rescrubbed per meeting in order",
+    rescrub: "deep",
+  },
   "meeting_pieces.error_code": ENUM,
 };

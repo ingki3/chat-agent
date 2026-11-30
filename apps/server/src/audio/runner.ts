@@ -24,7 +24,13 @@ import { AUDIO_DIR, AUDIO_ENTRY, type AudioEnv } from "./packages.js";
 export type Segment = { start: number; end: number; text: string };
 export type SpeakerTurn = { speaker: number; start: number; end: number };
 
-export type ConvertJob = { env: AudioEnv; workdir: string; input: string };
+export type ConvertJob = {
+  env: AudioEnv;
+  workdir: string;
+  input: string;
+  /** Seconds of sound decoded at most (default: the longest recording plus a second). A meeting piece: far less. */
+  maxSeconds?: number;
+};
 export type ModelsJob = {
   env: AudioEnv;
   workdir: string;
@@ -97,7 +103,7 @@ export function convertOptions(job: ConvertJob): RunIsolatedOptions {
       "-c:a",
       "pcm_s16le",
       "-t",
-      String(AUDIO_LIMITS.maxSeconds + 1),
+      String(job.maxSeconds ?? AUDIO_LIMITS.maxSeconds + 1),
       "-f",
       "wav",
       path.join(f.out, "audio.wav"),
