@@ -1314,7 +1314,7 @@ describe("review r1 contracts", () => {
     expect(after.pieces.pending).toBe(0);
   });
 
-  it("P2-3: a restart stops an ended meeting whose tail was not transcribed (and does not transcribe it)", async () => {
+  it("P2-3: a restart stops a meeting whose last tail was not transcribed yet (and does not transcribe it)", async () => {
     const t = await start();
     const m = await t.create();
     await t.upload(m, 1, piece(SPEECH(100)));
@@ -1324,7 +1324,9 @@ describe("review r1 contracts", () => {
     closers.pop();
     t.db.$client
       .prepare(
-        "update meetings set status='ended', expected_last_seq=1, ended_at=started_at+30000 where conversation_id=?",
+        // Its last piece in, its tail still to transcribe: since review r2 (ROOT B) such a meeting is `finishing`
+        // until the tail is stored — never `ended` with work left.
+        "update meetings set status='finishing', expected_last_seq=1, finish_requested_at=started_at where conversation_id=?",
       )
       .run(id);
     const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
@@ -1421,5 +1423,253 @@ describe("review r1 contracts", () => {
       await t.idle();
     }
     expect(t.calls.diarize.map((d) => Math.round(d.seconds))).toEqual([30, 60, 90, 120, 150, 180, 180, 180]);
+  });
+});
+
+/** Review round 2 of PR #274 (Codex's tests, ported): masking only grows (ROOT A); remaining work is state (ROOT B). */
+describe("review r2 contracts", () => {
+  function gatedSpeaker() {
+    const s = scripted();
+    let release!: () => void;
+    let started!: () => void;
+    let signal: AbortSignal | undefined;
+    const wait = new Promise<void>((r) => (release = r));
+    const entered = new Promise<void>((r) => (started = r));
+    const runner: AudioRunner = {
+      ...s.runner,
+      async diarize(job, sig) {
+        signal = sig;
+        started();
+        await Promise.race([
+          wait,
+          new Promise<void>((res) => sig?.addEventListener("abort", () => res(), { once: true })),
+        ]);
+        return s.runner.diarize(job, sig);
+      },
+    };
+    return { runner, entered, release, aborted: () => signal?.aborted, calls: s.calls };
+  }
+  const finishAs = (
+    t: Awaited<ReturnType<typeof start>>,
+    cookie: string,
+    m: CreateMeetingResponse,
+    lastSeq: number,
+  ) =>
+    t.app.inject({
+      method: "POST",
+      url: `/api/meetings/${m.conversation.id}/finish`,
+      headers: { ...WRITE, cookie, [MEETING_SESSION_HEADER]: m.recorderSession },
+      payload: { lastSeq },
+    });
+  const revoke = (t: Awaited<ReturnType<typeof start>>) =>
+    t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.stranger.id}/skills`, {
+      skills: ["python-scratchpad"],
+    });
+
+  it("ROOT A: a cut-off prefix of a known secret at a piece's end is never stored in plain text", async () => {
+    const prefix = "reviewwordSample273";
+    knownSecrets.add(`${prefix}RemainingWord`);
+    const t = await start({ script: { texts: { 100: prefix } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect(JSON.stringify(t.app.meetings!.pieces(id))).not.toContain(prefix);
+    expect(JSON.stringify(await t.transcript(id))).not.toContain(prefix);
+  });
+
+  it("ROOT A: speech masked by a rescrub stays masked when more speech arrives", async () => {
+    const first = "reviewLateA273";
+    const second = "reviewLateB273";
+    const t = await start({ script: { texts: { 100: first, 101: second, 200: "agenda" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    for (const seq of [1, 2]) {
+      await t.upload(m, seq, piece(SPEECH(seq * 100)));
+      await t.idle();
+    }
+    knownSecrets.add(first + second);
+    await t.app.storedRescrub!.idle();
+    const raw = () => JSON.stringify(t.app.meetings!.pieces(id));
+    expect(raw()).not.toContain(second);
+    await t.upload(m, 3, piece(SPEECH(300)));
+    await t.idle();
+    expect(raw()).not.toContain(second);
+    expect(raw()).not.toContain(first);
+    expect(JSON.stringify(await t.transcript(id))).not.toContain(second);
+  });
+
+  it("ROOT A: after a stored rescrub the versioned transcript returns the corrected pieces", async () => {
+    const head = "sampleVersionA273";
+    const tail = "sampleVersionB273";
+    const t = await start({ script: { texts: { 100: head, 101: tail, 200: "agenda" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    for (const seq of [1, 2]) {
+      await t.upload(m, seq, piece(SPEECH(seq * 100)));
+      await t.idle();
+    }
+    const since = (await t.transcript(id)).version;
+    knownSecrets.add(head + tail);
+    await t.app.storedRescrub!.idle();
+    const delta = await t.transcript(id, since);
+    expect([delta.version > since, delta.pieces.length]).toEqual([true, 2]);
+    expect(JSON.stringify(delta)).not.toContain(tail);
+  });
+
+  it("ROOT B: a meeting is not ended while its last speakers are being labelled", async () => {
+    const g = gatedSpeaker();
+    const t = await start({ runner: g.runner });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.finish(m, 1);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await g.entered;
+    const mid = await t.view(id);
+    expect([mid.status, mid.pieces.pending]).toEqual(["finishing", 1]);
+    g.release();
+    await t.idle();
+    const after = await t.view(id);
+    expect([after.status, after.pieces.pending]).toEqual(["ended", 0]);
+    expect((await t.segments(id)).every((x) => x.speaker !== null)).toBe(true);
+  });
+
+  it("ROOT B: switched off during the final speaker step, it stops for good", async () => {
+    const g = gatedSpeaker();
+    const t = await start({ runner: g.runner });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.finish(m, 1);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await g.entered;
+    expect((await t.view(id)).pieces.pending).toBe(1);
+    t.app.meetings!.setEnabled(false);
+    const aborted = g.aborted();
+    t.app.meetings!.setEnabled(true);
+    g.release();
+    await t.idle();
+    const v = await t.view(id);
+    expect([aborted, v.status, v.errorCode]).toEqual([true, "stopped", "meeting_switched_off"]);
+    expect((await t.segments(id)).some((x) => x.speaker !== null)).toBe(false);
+  });
+
+  it("ROOT B: the permission taken back while only the last speakers remain stops the meeting", async () => {
+    const g = gatedSpeaker();
+    const t = await start({ runner: g.runner });
+    const c = t.f.cookies.stranger;
+    const m = await t.create(c);
+    const id = m.conversation.id;
+    expect((await finishAs(t, c, m, 1)).statusCode).toBe(200);
+    expect(
+      (await t.put(id, 1, piece(SPEECH(100)), { session: m.recorderSession, cookie: c })).statusCode,
+    ).toBe(201);
+    await g.entered;
+    await revoke(t);
+    g.release();
+    await t.idle();
+    const v = t.app.meetings!.view(id)!;
+    expect([v.status, v.errorCode]).toEqual(["stopped", "meeting_not_allowed"]);
+  });
+
+  it("ROOT B: a restart during the final speaker step leaves the meeting stopped", async () => {
+    const g = gatedSpeaker();
+    const t = await start({ runner: g.runner });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.finish(m, 1);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await g.entered;
+    await t.app.close();
+    closers.pop();
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    const v = await later.view(id);
+    expect([v.status, v.errorCode]).toEqual(["stopped", "meeting_interrupted"]);
+  });
+
+  it("ROOT B: an ended meeting stays ended when a late piece comes after the permission changed", async () => {
+    const t = await start();
+    const c = t.f.cookies.stranger;
+    const m = await t.create(c);
+    const id = m.conversation.id;
+    expect((await finishAs(t, c, m, 0)).statusCode).toBe(200);
+    await t.idle();
+    expect(t.app.meetings!.view(id)?.status).toBe("ended");
+    await revoke(t);
+    const res = await t.put(id, 1, piece(SPEECH(100)), { session: m.recorderSession, cookie: c });
+    expect([res.statusCode, t.app.meetings!.view(id)?.status]).toEqual([409, "ended"]);
+  });
+
+  it("ROOT B: the same piece again after the permission went keeps a completed meeting ended", async () => {
+    const t = await start();
+    const c = t.f.cookies.stranger;
+    const m = await t.create(c);
+    const id = m.conversation.id;
+    expect((await finishAs(t, c, m, 1)).statusCode).toBe(200);
+    const put = () => t.put(id, 1, piece(SPEECH(100)), { session: m.recorderSession, cookie: c });
+    expect((await put()).statusCode).toBe(201);
+    await t.idle();
+    expect(t.app.meetings!.view(id)?.status).toBe("ended");
+    await revoke(t);
+    expect((await put()).statusCode).toBe(409);
+    expect(t.app.meetings!.view(id)?.status).toBe("ended");
+  });
+
+  it("P1-3: an unreadable last tail is a failure: stopped, the words and the real time kept", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect((await t.view(id)).transcribedUntilMs).toBe(28_700);
+    fs.unlinkSync(path.join(t.dataDir, "meetings", id, "pcm-1.raw"));
+    await t.finish(m, 1);
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.status, v.errorCode, v.transcribedUntilMs]).toEqual([
+      "stopped",
+      "meeting_decode_failed",
+      28_700,
+    ]);
+    const p = (await t.transcript(id)).pieces[0]!;
+    expect([p.status, p.errorCode, p.segments.map((x) => x.text)]).toEqual([
+      "done",
+      "meeting_decode_failed",
+      ["말100"],
+    ]);
+  });
+
+  it("P1-3: a failed last tail is told on the piece as well as on the meeting", async () => {
+    const t = await start({ script: { transcribeFails: new Set([2]) } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.finish(m, 1);
+    await t.idle();
+    const v = await t.view(id);
+    const p = (await t.transcript(id)).pieces[0]!;
+    expect([v.errorCode, p.errorCode]).toEqual(["meeting_stt_failed", "meeting_stt_failed"]);
+  });
+
+  it("P2-5: an fsync failure removes the temporary file and answers a storage error", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    const spy = vi.spyOn(fs, "fsyncSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    });
+    try {
+      const res = await t.put(id, 1, piece(SPEECH(100)), { session: m.recorderSession });
+      const entries = fs.readdirSync(path.join(t.dataDir, "meetings", id));
+      expect([res.statusCode, res.json().error, entries.length, t.app.meetings!.pieces(id).length]).toEqual([
+        507,
+        "meeting_storage_failed",
+        0,
+        0,
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

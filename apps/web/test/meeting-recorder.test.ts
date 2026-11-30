@@ -128,3 +128,65 @@ it("warns at 115 minutes and finishes at 120 minutes", async () => {
   expect(recorder.snapshot()?.phase).toBe("done");
   expect(a.track.stop).toHaveBeenCalledTimes(1);
 });
+
+it("the last piece's data never coming: the microphone closes, the recording fails, the server is told once", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  class SilentRecorder {
+    state = "inactive";
+    ondataavailable?: (e: { data: Blob }) => void;
+    onstop?: () => void;
+    start() {
+      this.state = "recording";
+    }
+    // Never answers: no data, no `onstop`.
+    stop() {
+      this.state = "inactive";
+    }
+  }
+  vi.stubGlobal("MediaRecorder", SilentRecorder);
+  const { recorder } = await import("../src/meeting/recorder.js");
+  const track = { addEventListener() {}, stop: vi.fn() };
+  const stream = { getAudioTracks: () => [track], getTracks: () => [track] } as unknown as MediaStream;
+  recorder.begin(stream, {
+    pieceSeconds: 30,
+    maxSeconds: 7200,
+    conversationId: "meetingS",
+    session: "sessionS",
+  });
+  const p = recorder.finish();
+  await vi.advanceTimersByTimeAsync(3_100);
+  await p;
+  expect(recorder.snapshot()).toMatchObject({ phase: "failed", endCode: "meeting_mic_lost" });
+  expect(track.stop).toHaveBeenCalledTimes(1);
+  expect(calls.stop).toHaveBeenCalledTimes(1);
+  expect(calls.stop).toHaveBeenCalledWith("meetingS", "mic_lost");
+  expect(calls.finish).not.toHaveBeenCalled();
+});
+
+it("the panel keeps asking after a passing failure, and stops only on a refusal for good", async () => {
+  vi.doUnmock("../src/api.js");
+  const { ApiError } = await import("../src/api.js");
+  const { meetingPollMs, MEETING_POLL_MS } = await import("../src/meeting/poll.js");
+  const recording = {
+    conversationId: "m",
+    status: "recording",
+    startedAt: 0,
+    endedAt: null,
+    recordedSeconds: 0,
+    expectedLastSeq: null,
+    pieces: { received: 0, done: 0, failed: 0, missing: 0, pending: 0 },
+    transcribedUntilMs: 0,
+    version: 0,
+    errorCode: null,
+  } as const;
+  const err = (e: unknown) => ({ status: "error" as const, data: recording, error: e });
+  expect(meetingPollMs(err(new TypeError("Failed to fetch")), false)).toBe(MEETING_POLL_MS);
+  expect(meetingPollMs(err(new ApiError(502, "unknown")), false)).toBe(MEETING_POLL_MS);
+  expect(meetingPollMs(err(new ApiError(403, "meeting_disabled")), false)).toBe(false);
+  expect(meetingPollMs(err(new ApiError(404, "not_found")), false)).toBe(false);
+  const ended = { ...recording, status: "ended" as const };
+  expect(meetingPollMs({ status: "success", data: ended, error: null }, false)).toBe(false);
+  expect(
+    meetingPollMs({ status: "success", data: { ...ended, status: "finishing" }, error: null }, false),
+  ).toBe(MEETING_POLL_MS);
+});

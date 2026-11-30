@@ -10,6 +10,7 @@ import {
   type MeetingView,
 } from "@agentlee/shared";
 import { errorText, meetingsApi } from "../api.js";
+import { meetingPollMs } from "./poll.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { recorder, unsupportedReason } from "./recorder.js";
 
@@ -19,7 +20,6 @@ import { recorder, unsupportedReason } from "./recorder.js";
  */
 
 export const MEETINGS_KEY = ["meetings", "state"] as const;
-const POLL_MS = 3000;
 
 const useRecorder = () => useSyncExternalStore(recorder.subscribe, recorder.snapshot);
 
@@ -145,18 +145,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const view = useQuery({
     queryKey: ["meeting", conversationId],
     queryFn: () => meetingsApi.view(conversationId),
-    refetchInterval: (q) => {
-      // Refused (the switch turned off, the meeting gone): said once, not asked again and again.
-      if (q.state.status === "error") return false;
-      const v = q.state.data;
-      return !v ||
-        v.status === "recording" ||
-        v.status === "finishing" ||
-        v.pieces.pending > 0 ||
-        recordingHere
-        ? POLL_MS
-        : false;
-    },
+    refetchInterval: (q) => meetingPollMs(q.state, recordingHere),
   });
   const v = view.data;
   const transcript = useQuery({

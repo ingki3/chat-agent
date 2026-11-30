@@ -22,8 +22,11 @@ export function render(m: Masked): string {
   return out + m.raw.slice(at);
 }
 
-/** The texts scrubbed joined: their earlier masks kept, the masks the joined text needs now added. */
-export function redactJoined(items: readonly Masked[]): Masked[] {
+/**
+ * The texts scrubbed joined: their earlier masks kept, the masks the joined text needs now added — with a cut-off
+ * secret at the very end masked too (`tail`, the default: a unit's last words may be the first half of a secret).
+ */
+export function redactJoined(items: readonly Masked[], o: { tail?: boolean } = {}): Masked[] {
   const joined = items.map((i) => i.raw).join("");
   const ranges: [number, number][] = [];
   let off = 0;
@@ -32,7 +35,7 @@ export function redactJoined(items: readonly Masked[]): Masked[] {
     for (const r of it.masks) ranges.push([r.starts ? off + r.a : off - 0.5, off + r.b]);
     off += it.raw.length;
   }
-  for (const [a, b] of knownMasks(joined, { tail: false })) ranges.push([a, b]);
+  for (const [a, b] of knownMasks(joined, { tail: o.tail ?? true })) ranges.push([a, b]);
   ranges.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
   const merged: [number, number][] = [];
   for (const r of ranges) {

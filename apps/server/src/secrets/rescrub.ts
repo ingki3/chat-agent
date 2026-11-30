@@ -439,6 +439,17 @@ export class StoredRescrub {
         let i = 0;
         let changed = false;
         sql.transaction(() => {
+          // The meeting's transcript version goes up with the rows it changes: a page asking `?since=` gets them.
+          let version: number | undefined;
+          const bump = () =>
+            (version ??=
+              (
+                sql
+                  .prepare(
+                    "UPDATE meetings SET transcript_version = transcript_version + 1 WHERE conversation_id = ? RETURNING transcript_version AS v",
+                  )
+                  .get(meeting_id) as { v: number } | undefined
+              )?.v ?? 0);
           rows.forEach((r, k) => {
             const segs = parsed[k]!;
             let dirty = false;
@@ -449,8 +460,8 @@ export class StoredRescrub {
             });
             if (!dirty) return;
             sql
-              .prepare(`update meeting_pieces set segments = ? where id = ?`)
-              .run(JSON.stringify(next), r.id);
+              .prepare(`update meeting_pieces set segments = ?, version = ? where id = ?`)
+              .run(JSON.stringify(next), bump(), r.id);
             changed = true;
           });
           if (changed) markPending(sql);

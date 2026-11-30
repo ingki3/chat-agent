@@ -65,6 +65,9 @@ class Recording {
   private queue: Promise<void> = Promise.resolve();
   private readonly empty = new Set<number>();
   private lastSeq = 0;
+  /** The last piece's data is in hand (its `onstop`). */
+  private onLastData: (() => void) | null = null;
+  /** The last piece is sent (or the recording failed). */
   private onLast: (() => void) | null = null;
   private failed = false;
   /** Replaced by another recording: its callbacks do nothing any more. */
@@ -147,7 +150,10 @@ class Recording {
   private enqueue(seq: number, blob: Blob): void {
     if (this.abandoned) return;
     // The last piece's data is in hand: the microphone is not needed any more.
-    if (seq === this.lastSeq) this.release();
+    if (seq === this.lastSeq) {
+      this.release();
+      this.onLastData?.();
+    }
     this.queue = this.queue.then(async () => {
       if (this.failed || this.abandoned) return;
       if (blob.size === 0) this.empty.add(seq);
@@ -210,18 +216,33 @@ class Recording {
     for (const t of this.limitTimers) clearTimeout(t);
     this.lastSeq = this.s.pieces;
     const lastSent = new Promise<void>((r) => (this.onLast = r));
+    const lastData = new Promise<boolean>((r) => (this.onLastData = () => r(true)));
     try {
       if (this.rec && this.rec.state !== "inactive") this.rec.stop();
       else this.enqueue(this.lastSeq, new Blob([]));
     } catch {
       this.enqueue(this.lastSeq, new Blob([]));
     }
-    // The last piece's `onstop` comes a moment later (and closes the microphone); if it never does, close it now.
-    const closeAnyway = setTimeout(() => this.release(), LAST_DATA_MS);
-    // Every upload has its deadline and its retries: this ends.
+    // Two waits, apart (review r2): the last piece's data — its `onstop` comes a moment later and closes the
+    // microphone — within `LAST_DATA_MS`, and then its upload (every request has its own deadline and retries).
+    // Data that never comes: the microphone closes, the recording fails and the server is told to stop, once.
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const got = await Promise.race([
+      lastData,
+      new Promise<boolean>((r) => (deadline = setTimeout(() => r(false), LAST_DATA_MS))),
+    ]);
+    clearTimeout(deadline);
+    if (!got) {
+      this.release();
+      if (!this.failed && !this.abandoned) {
+        this.failed = true;
+        this.set({ phase: "failed", endCode: "meeting_mic_lost" });
+        void meetingsApi.stop(this.o.conversationId, "mic_lost").catch(() => {});
+      }
+      return;
+    }
     await lastSent;
     await this.queue;
-    clearTimeout(closeAnyway);
     this.release();
     if (this.failed || this.abandoned) return;
     // Pieces with nothing in them at the end were never sent: the last one sent is the last.
