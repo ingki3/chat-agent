@@ -12,6 +12,7 @@ CREATE TABLE `meeting_pieces` (
 	`cut_ms` integer,
 	`segments` text,
 	`error_code` text,
+	`open_matches` text,
 	`version` integer DEFAULT 0 NOT NULL,
 	`updated_at` integer NOT NULL,
 	FOREIGN KEY (`meeting_id`) REFERENCES `meetings`(`conversation_id`) ON UPDATE no action ON DELETE cascade

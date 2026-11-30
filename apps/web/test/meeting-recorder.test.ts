@@ -57,7 +57,9 @@ function setup() {
   return { stream };
 }
 
+// Fake timers everywhere: no real wait, so no test depends on the machine's speed (a CI shard timed out, review r3).
 it("a replaced recording's last callback never sends under the new meeting's session", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const f = setup();
   const { recorder } = await import("../src/meeting/recorder.js");
   const a = f.stream();
@@ -67,10 +69,12 @@ it("a replaced recording's last callback never sends under the new meeting's ses
   a.capture();
   recorder.begin(b.stream, { ...opts, conversationId: "meetingB", session: "sessionB" });
   b.capture();
-  await new Promise((r) => setTimeout(r, 40));
+  await vi.advanceTimersByTimeAsync(40);
   const before = calls.upload.mock.calls.map((x) => [x[0], x[3]]);
   expect(before).not.toContainEqual(["meetingB", "sessionB"]);
-  await recorder.finish();
+  const done = recorder.finish();
+  await vi.advanceTimersByTimeAsync(100);
+  await done;
   // Everything sent for B is B's own piece, under B's session; nothing of A's goes under B.
   for (const x of calls.upload.mock.calls) expect([x[0], x[3]]).toEqual(["meetingB", "sessionB"]);
   expect(a.track.stop).toHaveBeenCalledTimes(1);
@@ -111,8 +115,9 @@ it("warns at 115 minutes and finishes at 120 minutes", async () => {
   const f = setup();
   const { recorder } = await import("../src/meeting/recorder.js");
   const a = f.stream();
+  // Long pieces: the limit's timers are the same, with a handful of rotations instead of 240.
   recorder.begin(a.stream, {
-    pieceSeconds: 30,
+    pieceSeconds: 1800,
     maxSeconds: 7200,
     conversationId: "limit",
     session: "session-limit",

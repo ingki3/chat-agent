@@ -1978,6 +1978,7 @@ export const meetings = sqliteTable(
     }).notNull(),
     recorderSession: text("recorder_session").notNull(),
     startedAt: integer("started_at").notNull(),
+    /** When the recording ended (회의 종료, or the stop) — not when its last step was done. */
     endedAt: integer("ended_at"),
     /** Milliseconds of recording decoded so far (sum of the pieces' decoded PCM). */
     recordedMs: integer("recorded_ms").notNull().default(0),
@@ -1990,7 +1991,10 @@ export const meetings = sqliteTable(
     transcriptVersion: integer("transcript_version").notNull().default(0),
     liveSpeakers: text("live_speakers", { mode: "json" }).$type<{
       next: number;
+      /** Labelled with speakers up to here. */
       until: number;
+      /** Tried up to here (a window that failed counts here, not in `until`). */
+      tried?: number;
       turns: { speaker: number; start: number; end: number }[];
     }>(),
     minutesRunId: text("minutes_run_id"),
@@ -2040,6 +2044,12 @@ export const meetingPieces = sqliteTable(
       { start: number; end: number; text: string; speaker: number | null }[]
     >(),
     errorCode: text("error_code"),
+    /**
+     * The registered values whose beginning ends this piece's words, as `(secret id, matched characters)` — a keyed
+     * hash with a per-process key and a count, never a value or the words (meetings/redact.ts): the next piece masks
+     * what continues them.
+     */
+    openMatches: text("open_matches", { mode: "json" }).$type<{ s: string; n: number }[]>(),
     /** The meeting's `transcript_version` when this row last changed. */
     version: integer("version").notNull().default(0),
     updatedAt: integer("updated_at").notNull(),

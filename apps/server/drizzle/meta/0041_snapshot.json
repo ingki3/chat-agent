@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "a10e0ffb-d798-42db-a749-55ca0927c152",
+  "id": "482b2e88-d3e2-4178-a35d-2a09778707f7",
   "prevId": "4468d6ba-2c18-4ee3-9b04-ecb628fd45b4",
   "tables": {
     "access_syncs": {
@@ -2594,6 +2594,13 @@
         },
         "error_code": {
           "name": "error_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "open_matches": {
+          "name": "open_matches",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

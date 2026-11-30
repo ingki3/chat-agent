@@ -545,8 +545,13 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meeting_pieces.status": ENUM,
   "meeting_pieces.sha256": HASH,
   "meeting_pieces.segments": {
-    write: "MeetingService.store (redactJoined with the piece before); rescrubbed per meeting in order",
+    write:
+      "MeetingService.store (redactUnit: the piece before's open matches, tail); rescrubbed per meeting in order",
     rescrub: "deep",
+  },
+  "meeting_pieces.open_matches": {
+    exempt:
+      "keyed hashes of registered values (a per-process key) and matched-character counts — no value, no words",
   },
   "meeting_pieces.error_code": ENUM,
 };

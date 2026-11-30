@@ -11,6 +11,8 @@ export type SpeakerState = {
   next: number;
   /** Labelled up to here. */
   until: number;
+  /** Tried up to here (a window that failed is tried, not labelled). */
+  tried?: number;
   /** Global turns, recent ones only (`keepMs`). */
   turns: Turn[];
 };

@@ -26,10 +26,11 @@ import { meetingPieces, meetings } from "../src/db/schema.js";
 import { placeSegments, quietestCut, readWavPcm, wavOf, RATE } from "../src/meetings/pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type Turn } from "../src/meetings/speakers.js";
 import { isWebm, type MeetingLimits } from "../src/meetings/service.js";
+import { continuations, openMatches, redactUnit } from "../src/meetings/redact.js";
 import { fixtureMeetingRunner } from "../src/meetings/fixture.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
-import { knownSecrets } from "../src/secrets/known.js";
+import { KnownSecrets, knownSecrets } from "../src/secrets/known.js";
 import { createFamily, PW, shareWithShared, type Family } from "./helpers/permission-matrix.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -699,7 +700,7 @@ describe("transcribing", () => {
     const v = await t.view(id);
     expect([v.status, v.pieces]).toEqual([
       "ended",
-      { received: 2, done: 2, failed: 0, missing: 1, pending: 0 },
+      { received: 2, done: 2, failed: 0, missing: 1, pending: 0, waiting: 0 },
     ]);
     const tr = await t.transcript(id);
     expect(tr.pieces.map((p) => [p.seq, p.status, p.errorCode])).toEqual([
@@ -1671,5 +1672,186 @@ describe("review r2 contracts", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+/**
+ * Review round 3 of PR #274 and its replan (Codex's comparison tests, ported): the boundary state is in the
+ * database (open matches: secret id + matched characters), never the words in memory.
+ */
+describe("review r3 contracts (replan)", () => {
+  it("open matches: every beginning of a value that ends the text, in linear time; continuations; no value kept", () => {
+    const reg = new KnownSecrets();
+    reg.add("abcabcXYZ123");
+    const open = openMatches("말 abcab", reg);
+    expect(open.map((x) => x.n).sort()).toEqual([2, 5]);
+    expect(JSON.stringify(open)).not.toContain("abc");
+    expect(continuations("cXYZ123 다음", open, reg).map((c) => c.len)).toEqual([7]);
+    expect(continuations("다른 말", open, reg)).toEqual([]);
+    // Another process's ids mean nothing here.
+    expect(continuations("cXYZ123", [{ s: "0".repeat(32), n: 5 }], reg)).toEqual([]);
+    // A long value: still answered at once.
+    const long = `${"q".repeat(4000)}TAIL`;
+    reg.add(long);
+    const t0 = Date.now();
+    expect(openMatches("x".repeat(10) + "q".repeat(3999), reg).length).toBeGreaterThan(0);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    const r = redactUnit({ texts: ["앞 abcab"], open }, ["cXYZ123 뒤"], reg);
+    expect([r.before, r.texts]).toEqual([["앞 [숨김]"], [" 뒤"]]);
+  });
+
+  it("a continuation after a rescrub of a whole occurrence and a prefix is masked in the next piece", async () => {
+    const left = "R3ExampleFront";
+    const right = "LastPortion273";
+    const t = await start({
+      script: { texts: { 100: `${left}${right} / ${left}`, 101: right, 200: " agenda" } },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    knownSecrets.add(left + right);
+    await t.app.storedRescrub!.idle();
+    const texts = () => t.app.meetings!.pieces(id).flatMap((p) => (p.segments ?? []).map((s) => s.text));
+    expect(texts().join("")).not.toContain(left);
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    expect(texts().join("")).not.toContain(right);
+    expect((await t.segments(id)).map((s) => s.text).join("")).not.toContain(right);
+  });
+
+  it("a secret registered before, split at a piece another rescrub changed, stays hidden", async () => {
+    const left = "FrontOfExample273";
+    const right = "EndSample273";
+    const other = "SeparateLateSample273";
+    knownSecrets.add(left + right);
+    const t = await start({ script: { texts: { 100: `${other} / ${left}`, 101: right, 200: " agenda" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    knownSecrets.add(other);
+    await t.app.storedRescrub!.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    expect(JSON.stringify(t.app.meetings!.pieces(id))).not.toContain(right);
+    expect(JSON.stringify(await t.transcript(id))).not.toContain(right);
+  });
+
+  it("a prefix alone is masked when its secret is registered, and the page gets the change", async () => {
+    const prefix = "NewPartialWord273";
+    const tail = "RestOfExample";
+    const t = await start({ script: { texts: { 100: prefix } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const since = (await t.view(id)).version;
+    knownSecrets.add(prefix + tail);
+    await t.app.storedRescrub!.idle();
+    expect(JSON.stringify(t.app.meetings!.pieces(id))).not.toContain(prefix);
+    expect((await t.transcript(id, since)).pieces).toHaveLength(1);
+  });
+
+  it("a short beginning (under the cut-off minimum) before the cut is masked once the rest follows", async () => {
+    const value = "abQ7zzSYNTHshortsplit273";
+    knownSecrets.add(value);
+    // Only 4 characters before the cut: no cut-off mask at that piece's end, the next piece masks it.
+    const t = await start({
+      script: { texts: { 100: `말해요 ${value.slice(0, 4)}`, 101: value.slice(4), 200: "끝" } },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    const all = JSON.stringify(t.app.meetings!.pieces(id));
+    expect(all).not.toContain(value.slice(4));
+    expect(all).not.toContain(`말해요 ${value.slice(0, 4)}`);
+    expect(all).toContain("말해요 [숨김]");
+  });
+
+  it("the stored boundary state holds no value and no words: ids and counts only", async () => {
+    const value = "zzSYNTHopenmatch273value";
+    knownSecrets.add(value);
+    const t = await start({ script: { texts: { 100: `제 번호는 ${value.slice(0, 12)}` } } });
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const row = t.db.$client
+      .prepare("select open_matches as o from meeting_pieces where meeting_id = ?")
+      .get(m.conversation.id) as { o: string };
+    const open = JSON.parse(row.o) as { s: string; n: number }[];
+    expect(open.length).toBeGreaterThan(0);
+    expect(open.find((x) => x.n === 12)).toBeDefined();
+    for (const x of open) expect(Object.keys(x).sort()).toEqual(["n", "s"]);
+    expect(row.o).not.toContain(value.slice(0, 6));
+    expect(row.o).not.toContain("번호");
+  });
+
+  it("the recorded time excludes the time spent on the last speaker step", async () => {
+    const s = scripted();
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const runner: AudioRunner = {
+      ...s.runner,
+      async diarize(job, sig) {
+        enter();
+        await gate;
+        return s.runner.diarize(job, sig);
+      },
+    };
+    const t = await start({ runner });
+    const m = await t.create();
+    const id = m.conversation.id;
+    t.clock.t += 30_000;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await entered;
+    await t.finish(m, 1);
+    t.clock.t += 15_000;
+    release();
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.status, v.recordedSeconds, v.endedAt! - v.startedAt]).toEqual(["ended", 30, 30_000]);
+  });
+
+  it("after one failed speaker window the next one labels the stretch it left", async () => {
+    const s = scripted();
+    let attempted = 0;
+    const runner: AudioRunner = {
+      ...s.runner,
+      async diarize(job, sig) {
+        return ++attempted === 1 ? { ok: false, code: "audio_failed" } : s.runner.diarize(job, sig);
+      },
+    };
+    const t = await start({ runner });
+    const m = await t.create();
+    const id = m.conversation.id;
+    for (const seq of [1, 2]) {
+      await t.upload(m, seq, piece(SPEECH(100)));
+      await t.idle();
+    }
+    expect(attempted).toBe(2);
+    const rows = (await t.transcript(id)).pieces;
+    const carry = rows[1]!.segments.find((x) => x.text === "말101");
+    expect(carry).toBeDefined();
+    expect([rows[0]!.segments[0]!.speaker !== null, carry!.speaker !== null]).toEqual([true, true]);
+  });
+
+  it("pending and the pieces awaited come from one reading: 회의 종료 before the last piece is in", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.finish(m, 1);
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.status, v.pieces.pending, v.pieces.waiting]).toEqual(["finishing", 1, 1]);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const after = await t.view(id);
+    expect([after.status, after.pieces.pending, after.pieces.waiting]).toEqual(["ended", 0, 0]);
   });
 });

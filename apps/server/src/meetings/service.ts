@@ -27,7 +27,7 @@ import { removeTree, writeInputCopy } from "../python/service.js";
 import { scrubJoined } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { storagePaths } from "../storage/paths.js";
-import { redactJoined, render, type Masked } from "./redact.js";
+import { redactUnit } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 
@@ -228,11 +228,6 @@ export class MeetingService {
   private again = false;
   private started = false;
   private closed = false;
-  /**
-   * The words of the last piece each meeting stored, as Whisper gave them — in this process's memory only (never
-   * stored, never logged), so that a secret said across a cut is found whole when the next unit is scrubbed.
-   */
-  private readonly rawTail = new Map<string, { seq: number; items: Masked[] }>();
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
 
@@ -399,6 +394,8 @@ export class MeetingService {
     if (!m) return undefined;
     const rows = this.placed(this.pieces(conversationId));
     const count = (...s: MeetingPieceStatus[]) => rows.filter((r) => s.includes(r.status)).length;
+    const open = (OPEN as readonly string[]).includes(m.status);
+    const left = this.remaining(m, rows);
     // Transcribed without a hole from the start: up to the first piece that is not done (missing, failed, still
     // waiting) — review r1 P2-1. A done piece counts to its cut (its tail is the next one's, or still to come).
     let until = 0;
@@ -418,8 +415,9 @@ export class MeetingService {
         done: count("done"),
         failed: count("failed"),
         missing: count("missing"),
-        // Every step left, from the meeting's own state: words, speakers, tails (review r2 ROOT B).
-        pending: this.pendingOf(m, rows),
+        // Every step left and every piece still awaited — from the one `remaining` reading (review r3).
+        pending: open ? left.steps + left.waiting : 0,
+        waiting: open ? left.waiting : 0,
       },
       transcribedUntilMs: until,
       version: m.transcriptVersion,
@@ -659,7 +657,6 @@ export class MeetingService {
 
   /** After a stop committed: its step stopped, its untranscribed sound gone. */
   private afterStop(conversationId: string, code: MeetingCode): void {
-    this.rawTail.delete(conversationId);
     if (this.current?.meetingId === conversationId && !this.current.stop.signal.aborted)
       this.current.stop.abort();
     this.discardFiles(conversationId);
@@ -716,7 +713,6 @@ export class MeetingService {
 
   private deleted(c: ConversationRow): void {
     if (c.kind !== "meeting") return;
-    this.rawTail.delete(c.id);
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
   }
@@ -871,63 +867,60 @@ export class MeetingService {
   }
 
   /**
-   * What a meeting has left, read from its rows: the next step (in order), `"wait"` (a piece still to come), or
-   * nothing. A done piece's speakers are left while the speaker state has not reached its end; its tail while it was
-   * cut and no piece after it will take the tail (the next is missing, or it is the last one).
+   * What a meeting has left, read from its rows — the one place this is decided (review r3): `next`, the next step in
+   * order (none while a hole waits); `steps`, the steps left to run (words, speakers, tails); `waiting`, the pieces
+   * still to arrive (holes, and after 회의 종료 the ones up to the last). A done piece's speakers are left while the
+   * speaker state has not been tried up to its end; its tail while it was cut and no piece after it will take the
+   * tail (the next is missing, or it is the last one). Nothing left: `steps` and `waiting` 0 and no `next`.
    */
-  private remaining(m: MeetingRow, pieces: readonly Placed[]): Job | "wait" | undefined {
-    const labelled = m.liveSpeakers?.until ?? 0;
+  private remaining(
+    m: MeetingRow,
+    pieces: readonly Placed[],
+  ): { next: Job | undefined; steps: number; waiting: number } {
+    const tried = Math.max(m.liveSpeakers?.until ?? 0, m.liveSpeakers?.tried ?? 0);
+    let next: Job | undefined;
+    let blocked = false;
+    let steps = 0;
+    let waiting = 0;
     let prev: Placed | undefined;
+    let expect = 1;
+    const take = (j: Job) => {
+      if (!next && !blocked) next = j;
+    };
     for (const [i, r] of pieces.entries()) {
-      // A hole: wait for the piece (or for it to be recorded missing).
-      if (r.seq !== i + 1) return "wait";
-      if (r.status === "received" || r.status === "transcribing")
-        return { kind: "piece", meeting: m, row: r, prev };
-      if (r.status === "done") {
-        if (r.durationMs !== null && r.at + r.durationMs > labelled)
-          return { kind: "speakers", meeting: m, row: r };
-        if (r.cutMs !== null) {
-          const next = pieces[i + 1];
-          const lost = next ? next.seq === r.seq + 1 && next.status === "missing" : false;
-          const last = !next && m.status === "finishing" && m.expectedLastSeq === r.seq;
-          if (lost || last) return { kind: "flush", meeting: m, row: r };
+      // A hole: its pieces are awaited; nothing after it runs before (it is recorded missing or arrives).
+      if (r.seq !== expect) {
+        waiting += r.seq - expect;
+        blocked = true;
+      }
+      expect = r.seq + 1;
+      if (r.status === "received" || r.status === "transcribing") {
+        steps++;
+        take({ kind: "piece", meeting: m, row: r, prev });
+      } else if (r.status === "done") {
+        if (r.durationMs !== null && r.at + r.durationMs > tried) {
+          steps++;
+          take({ kind: "speakers", meeting: m, row: r });
+        }
+        const after = pieces[i + 1];
+        const lost = after ? after.seq === r.seq + 1 && after.status === "missing" : false;
+        const last = !after && m.status === "finishing" && m.expectedLastSeq === r.seq;
+        if (r.cutMs !== null && (lost || last)) {
+          steps++;
+          take({ kind: "flush", meeting: m, row: r });
         }
       }
       prev = r;
     }
-    if (m.status === "recording") return "wait";
-    if ((m.expectedLastSeq ?? 0) > pieces.length) return "wait";
-    return undefined;
-  }
-
-  /** How many steps a meeting has left (the panel keeps asking while there are). */
-  private pendingOf(m: MeetingRow, pieces: readonly Placed[]): number {
-    if (!(OPEN as readonly string[]).includes(m.status)) return 0;
-    const labelled = m.liveSpeakers?.until ?? 0;
-    let n = 0;
-    for (const [i, r] of pieces.entries()) {
-      if (r.status === "received" || r.status === "transcribing") n++;
-      else if (r.status === "done") {
-        if (r.durationMs !== null && r.at + r.durationMs > labelled) n++;
-        const next = pieces[i + 1];
-        if (
-          r.cutMs !== null &&
-          (next
-            ? next.seq === r.seq + 1 && next.status === "missing"
-            : m.status === "finishing" && m.expectedLastSeq === r.seq)
-        )
-          n++;
-      }
-    }
-    return n;
+    if (m.status === "finishing" && m.expectedLastSeq !== null)
+      waiting += Math.max(0, m.expectedLastSeq - (expect - 1));
+    return { next, steps, waiting };
   }
 
   /** Recordings that went quiet, 회의 종료 that waited long enough, holes that will not fill, the switch turned off. */
   private housekeep(): void {
     const t = this.now();
     const rows = this.working();
-    for (const id of this.rawTail.keys())
-      if (!rows.some((m) => m.conversationId === id)) this.rawTail.delete(id);
     for (const m of rows) {
       // The switch off or the owner no longer allowed: nothing more is taken or transcribed (review r1 P1-4, P1-5).
       if (!this.o.switch.enabled()) {
@@ -985,13 +978,12 @@ export class MeetingService {
                 .run();
           }
           // `ended` only once nothing at all remains (every piece, tail and speaker step stored).
-          if (
-            now.status === "finishing" &&
-            this.remaining(now, this.placed(this.pieces(now.conversationId))) === undefined
-          ) {
+          const left = this.remaining(now, this.placed(this.pieces(now.conversationId)));
+          if (now.status === "finishing" && !left.next && left.steps === 0 && left.waiting === 0) {
             this.o.db
               .update(meetings)
-              .set({ status: "ended", endedAt: t, updatedAt: t })
+              // `ended_at` is when the recording ended (회의 종료), not when its last step was done (review r3).
+              .set({ status: "ended", endedAt: now.finishRequestedAt ?? t, updatedAt: t })
               .where(eq(meetings.conversationId, m.conversationId))
               .run();
             this.bump(m.conversationId);
@@ -1015,8 +1007,8 @@ export class MeetingService {
     if (!this.o.switch.enabled()) return undefined;
     for (const m of this.working()) {
       if (!this.o.allowed(m.ownerId)) continue;
-      const next = this.remaining(m, this.placed(this.pieces(m.conversationId)));
-      if (next && next !== "wait") return next;
+      const { next } = this.remaining(m, this.placed(this.pieces(m.conversationId)));
+      if (next) return next;
     }
     return undefined;
   }
@@ -1281,15 +1273,13 @@ export class MeetingService {
   }
 
   /**
-   * Writes a piece's new segments (appended to its own when `append`) and fields, known secrets out (review r2
-   * ROOT A — masking only ever grows):
-   * - The stored words of the piece before (or, for a tail, of this piece) are read from the database, in this
-   *   transaction. Whisper's words of them kept in memory are used only when they render exactly to what is stored
-   *   (nothing — a rescrub, say — changed the row since); otherwise the stored words themselves are the text.
-   * - The masks the joined text needs now (those words and the new ones, a cut-off secret at the end included) are
-   *   added to the ranges already masked; nothing masked is ever written back unmasked.
-   * Only while the meeting still has the work and the row is still the one this step took. False when nothing was
-   * written.
+   * Writes a piece's new segments (appended to its own when `append`) and fields, known secrets out
+   * (`redactUnit`, meetings/redact.ts — the replan after review r3): the stored words of the piece before (or, for a
+   * tail, of this piece) and their stored open matches are read from the database in this transaction; this unit's
+   * words are masked (a value continuing one of those open matches, every whole one, a cut-off one at the end), the
+   * piece before gains the masks of values that ran into this unit (where still plain — stored masks only grow), and
+   * this unit's open matches are stored. Nothing of the words is kept in memory. Only while the meeting still has the
+   * work and the row is still the one this step took. False when nothing was written.
    */
   private store(
     meetingId: string,
@@ -1308,23 +1298,20 @@ export class MeetingService {
         if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
         const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
         if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
-        const ctx = append
+        const found = append
           ? now
           : prev
             ? this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, prev.id)).get()
             : undefined;
+        // Only words right before this unit can run into it (a missing or failed piece between: nothing does).
+        const ctx = found && found.status === "done" ? found : undefined;
         const stored = ctx?.segments ?? [];
-        const mem = this.rawTail.get(meetingId);
-        const memOk =
-          !!ctx &&
-          !!mem &&
-          mem.seq === ctx.seq &&
-          mem.items.length === stored.length &&
-          mem.items.every((it, i) => render(it) === stored[i]!.text);
-        const ctxItems: Masked[] = memOk ? mem!.items : stored.map((x) => ({ raw: x.text, masks: [] }));
-        const all = redactJoined([...ctxItems, ...segments.map((x) => ({ raw: x.text, masks: [] }))]);
-        const ctxClean = stored.map((x, i) => ({ ...x, text: render(all[i]!) }));
-        const fresh = segments.map((x, i) => ({ ...x, text: render(all[stored.length + i]!) }));
+        const r = redactUnit(
+          ctx ? { texts: stored.map((x) => x.text), open: ctx.openMatches ?? [] } : undefined,
+          segments.map((x) => x.text),
+        );
+        const ctxClean = stored.map((x, i) => ({ ...x, text: r.before?.[i] ?? x.text }));
+        const fresh = segments.map((x, i) => ({ ...x, text: r.texts[i]! }));
         const v = this.bump(meetingId);
         if (!append && ctx && ctxClean.some((x, i) => x.text !== stored[i]!.text))
           this.o.db
@@ -1334,10 +1321,15 @@ export class MeetingService {
             .run();
         this.o.db
           .update(meetingPieces)
-          .set({ ...set, segments: append ? [...ctxClean, ...fresh] : fresh, version: v, updatedAt: t })
+          .set({
+            ...set,
+            segments: append ? [...ctxClean, ...fresh] : fresh,
+            openMatches: r.open,
+            version: v,
+            updatedAt: t,
+          })
           .where(eq(meetingPieces.id, row.id))
           .run();
-        this.rawTail.set(meetingId, { seq: row.seq, items: append ? all : all.slice(stored.length) });
         if (!append && set.durationMs !== undefined)
           this.o.db
             .update(meetings)
@@ -1410,9 +1402,12 @@ export class MeetingService {
         const m = this.get(meetingId);
         if (!m || !(OPEN as readonly string[]).includes(m.status)) return;
         const before = m.liveSpeakers ?? emptySpeakers();
+        // Tried up to the window's end either way; labelled (`until`) only by a window that answered — the next
+        // window then labels the stretch a failed one left (review r3).
+        const tried = Math.max(before.tried ?? 0, endMs);
         const state: SpeakerState = turns
-          ? stitchWindow(before, turns, from, endMs)
-          : { ...before, until: Math.max(before.until, endMs) };
+          ? { ...stitchWindow(before, turns, from, endMs), tried }
+          : { ...before, tried };
         let v: number | undefined;
         if (turns)
           for (const r of this.pieces(meetingId)) {

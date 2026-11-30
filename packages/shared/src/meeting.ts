@@ -133,6 +133,7 @@ export const MeetingView = z.object({
   conversationId: z.string(),
   status: MeetingStatus,
   startedAt: z.number(),
+  /** When the recording ended (회의 종료 or the stop) — not when its last step was done. */
   endedAt: z.number().nullable(),
   /** Seconds of recording received and decoded so far. */
   recordedSeconds: z.number(),
@@ -143,8 +144,10 @@ export const MeetingView = z.object({
     done: z.number().int(),
     failed: z.number().int(),
     missing: z.number().int(),
-    /** Waiting or being transcribed. */
+    /** Steps left (words, speakers, tails) and pieces still awaited — the meeting is not over while above 0. */
     pending: z.number().int(),
+    /** Of those, the pieces still to arrive (a hole, or after 회의 종료 the ones up to the last). */
+    waiting: z.number().int().optional(),
   }),
   /** The meeting is transcribed without a hole up to here (milliseconds from its start) — "N분 N초까지 받아씀". */
   transcribedUntilMs: z.number().int(),
