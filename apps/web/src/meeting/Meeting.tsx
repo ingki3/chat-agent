@@ -10,7 +10,7 @@ import {
   type MeetingView,
 } from "@agentlee/shared";
 import { errorText, meetingsApi } from "../api.js";
-import { meetingPollMs } from "./poll.js";
+import { MEETING_POLL_MS, meetingPollMs } from "./poll.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { recorder, unsupportedReason } from "./recorder.js";
 
@@ -153,6 +153,8 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
     queryFn: () => meetingsApi.transcript(conversationId),
     enabled: !!v,
     placeholderData: keepPreviousData,
+    // The newest words (`liveTail`) are not versioned: asked again while the meeting is open.
+    refetchInterval: v?.status === "recording" || v?.status === "finishing" ? MEETING_POLL_MS : false,
   });
   const open = v?.status === "recording" || v?.status === "finishing";
   const now = useNow(open || recordingHere);
@@ -161,11 +163,9 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const qc = useQueryClient();
   // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
   // own length, never "until now" (review r1 P3).
-  const elapsed = recordingHere
-    ? now - mine!.startedAt
-    : v
-      ? (v.endedAt ?? (open ? now : v.startedAt)) - v.startedAt
-      : 0;
+  // The recording's own end once it is no longer recording — fixed while its last steps still run (review r4).
+  const end = v ? (v.recordingEndedAt ?? (v.status === "recording" ? now : (v.endedAt ?? now))) : 0;
+  const elapsed = recordingHere ? now - mine!.startedAt : v ? end - v.startedAt : 0;
   const code = mine?.endCode ?? v?.errorCode ?? null;
   // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop.
   const codeText =
@@ -202,6 +202,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           <span className="muted" data-testid="meeting-progress">
             {minSec(v.transcribedUntilMs)}까지 받아씀
             {v.pieces.pending > 0 ? ` · 처리 대기 ${v.pieces.pending}개` : ""}
+            {(v.pieces.waiting ?? 0) > 0 ? ` · 아직 안 온 조각 ${v.pieces.waiting}개` : ""}
           </span>
         )}
         <span className="meeting-actions">
@@ -248,18 +249,29 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {error}
         </p>
       )}
-      <Transcript pieces={transcript.data?.pieces ?? []} />
+      <Transcript pieces={transcript.data?.pieces ?? []} liveTail={transcript.data?.liveTail ?? []} />
     </section>
   );
 }
 
-function Transcript({ pieces }: { pieces: MeetingTranscriptPiece[] }) {
+function Transcript({
+  pieces,
+  liveTail,
+}: {
+  pieces: MeetingTranscriptPiece[];
+  liveTail: { seq: number; index: number; text: string }[];
+}) {
   const box = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   type Row = { key: string; s: MeetingSegment | null; note: string | null };
+  // The newest words not stored yet (already masked by the server) follow their segment's stored words.
+  const live = new Map(liveTail.map((l) => [`${l.seq}-${l.index}`, l.text]));
   const rows = pieces.flatMap((p): Row[] =>
     p.status === "done"
-      ? p.segments.map((s, i) => ({ key: `${p.seq}-${i}`, s, note: null }))
+      ? p.segments.flatMap((s, i) => {
+          const text = s.text + (live.get(`${p.seq}-${i}`) ?? "");
+          return text ? [{ key: `${p.seq}-${i}`, s: { ...s, text }, note: null }] : [];
+        })
       : p.status === "failed" || p.status === "missing"
         ? [
             {

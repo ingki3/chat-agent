@@ -599,7 +599,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // and once now, for everything registered at startup.
     // Old free space from before `secure_delete` (#111): compacted once, before anything is served or backed up.
     compactOnce(opts.db!, app.log);
-    const storedRescrub = new StoredRescrub(opts.db!, { log: app.log, ...opts.rescrub });
+    const storedRescrub = new StoredRescrub(opts.db!, {
+      log: app.log,
+      // 회의록 모드 (#273): a meeting's words not stored yet are judged after its stored ones.
+      meetingTail: (id) => app.meetings?.heldRaw(id),
+      ...opts.rescrub,
+    });
     app.decorate("storedRescrub", storedRescrub);
     app.addHook("onClose", async () => {
       storedRescrub.close();

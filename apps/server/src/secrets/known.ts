@@ -172,14 +172,6 @@ export class KnownSecrets {
       }
   }
 
-  /**
-   * The registered values as the matcher matches them (long ones in pieces) — for exact-string checks that must
-   * run over two texts apart, like a meeting's piece boundary (#273). Never stored, never logged.
-   */
-  exact(): readonly string[] {
-    return [...this.values];
-  }
-
   /** Forgets a value that is no longer valid anywhere (a revoked run token, an ended session). */
   remove(value: string | undefined | null): void {
     if (typeof value === "string" && this.originals.delete(value)) this.gen++;

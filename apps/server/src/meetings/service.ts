@@ -24,10 +24,10 @@ import { workFolders } from "../audio/runner.js";
 import { freeBytes } from "../audio/service.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { removeTree, writeInputCopy } from "../python/service.js";
-import { scrubJoined } from "../secrets/known.js";
+import { knownSecrets, scrubJoined, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { storagePaths } from "../storage/paths.js";
-import { redactUnit } from "./redact.js";
+import { markHeld, maskStream, renderHeld, type Held, type Write } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 
@@ -130,6 +130,8 @@ export type MeetingServiceOptions = {
   limits?: Partial<MeetingLimits>;
   /** Tests: the free space of the data volume. */
   freeBytes?: (dataDir: string) => number;
+  /** The registry whose registrations mark the held words (default: the process's own). */
+  registry?: KnownSecrets;
 };
 
 const OPEN = ["recording", "finishing"] as const;
@@ -228,6 +230,12 @@ export class MeetingService {
   private again = false;
   private started = false;
   private closed = false;
+  /**
+   * Per meeting, its last words not stored yet (`HOLD` characters as Whisper gave them, meetings/redact.ts) — in this
+   * process's memory only, never logged; stored when the meeting ends or stops, lost with a restart.
+   */
+  private readonly held = new Map<string, Held>();
+  private readonly offRegistered: () => void;
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
 
@@ -235,6 +243,7 @@ export class MeetingService {
     this.limits = { ...DEFAULT_LIMITS, ...o.limits };
     this.now = o.now ?? Date.now;
     o.conversations.onDeleted((c) => this.deleted(c));
+    this.offRegistered = (o.registry ?? knownSecrets).onRegistered(() => this.registered());
   }
 
   get pieceSeconds(): number {
@@ -408,6 +417,9 @@ export class MeetingService {
       status: m.status,
       startedAt: m.startedAt,
       endedAt: m.endedAt,
+      // The recording's own end: 회의 종료, or the stop — fixed while the last steps still run (review r4).
+      recordingEndedAt:
+        m.finishRequestedAt ?? (m.status === "stopped" || m.status === "failed" ? m.endedAt : null),
       recordedSeconds: Math.round(m.recordedMs / 100) / 10,
       expectedLastSeq: m.expectedLastSeq,
       pieces: {
@@ -415,8 +427,8 @@ export class MeetingService {
         done: count("done"),
         failed: count("failed"),
         missing: count("missing"),
-        // Every step left and every piece still awaited — from the one `remaining` reading (review r3).
-        pending: open ? left.steps + left.waiting : 0,
+        // From the one `remaining` reading: steps left to run, and apart, pieces still to arrive (review r4).
+        pending: open ? left.steps : 0,
         waiting: open ? left.waiting : 0,
       },
       transcribedUntilMs: until,
@@ -448,8 +460,14 @@ export class MeetingService {
         speaker: s.speaker,
       })),
     }));
+    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned).
+    const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
+    const liveTail = renderHeld(this.held.get(conversationId)).flatMap((w) =>
+      seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+    );
     return {
       version: m.transcriptVersion,
+      liveTail,
       pieces: pieces
         .filter((p) => since === undefined || p.version > since)
         .map(({ version: _v, ...p }) => {
@@ -663,8 +681,59 @@ export class MeetingService {
     logEvent(this.o.log, "info", "meeting.stopped", { conversationId, meetingCode: code });
   }
 
-  /** Inside a transaction: the meeting `stopped`, its untranscribed pieces `discarded`. */
+  /**
+   * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
+   * the transcript's). Stored words only grow.
+   */
+  private appendWords(writes: readonly Write[], v: number, t: number): void {
+    const byRow = new Map<string, Write[]>();
+    for (const w of writes) byRow.set(w.rowId, [...(byRow.get(w.rowId) ?? []), w]);
+    for (const [rowId, ws] of byRow) {
+      const r = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, rowId)).get();
+      if (!r?.segments) continue;
+      const segs = r.segments.map((x) => ({ ...x }));
+      for (const w of ws) if (segs[w.index]) segs[w.index]!.text += w.text;
+      this.o.db
+        .update(meetingPieces)
+        .set({ segments: segs, version: v, updatedAt: t })
+        .where(eq(meetingPieces.id, rowId))
+        .run();
+    }
+  }
+
+  /** Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). */
+  private flushHeld(meetingId: string): void {
+    const held = this.held.get(meetingId);
+    this.held.delete(meetingId);
+    if (!held?.parts.length) return;
+    const r = maskStream(held, [], true);
+    this.appendWords(r.writes, this.bump(meetingId), this.now());
+  }
+
+  /** The held characters of a meeting as Whisper gave them (the rescrub joins them after the stored words). */
+  heldRaw(meetingId: string): string | undefined {
+    const h = this.held.get(meetingId);
+    return h?.parts.length ? h.parts.map((p) => p.raw).join("") : undefined;
+  }
+
+  /**
+   * A value registered (synchronously, before any rescrub touches the rows): every meeting's held characters judged
+   * with its stored words before them, the ranges found inside them kept with them.
+   */
+  private registered(): void {
+    for (const [id, held] of this.held) {
+      if (!held.parts.length) continue;
+      const before = this.pieces(id)
+        .flatMap((p) => p.segments ?? [])
+        .map((x) => x.text)
+        .join("");
+      this.held.set(id, markHeld(held, before));
+    }
+  }
+
+  /** Inside a transaction: the meeting `stopped`, its untranscribed pieces `discarded`, its held words stored. */
   private stopRow(m: MeetingRow, code: MeetingCode): void {
+    this.flushHeld(m.conversationId);
     const t = this.now();
     this.o.db
       .update(meetings)
@@ -713,6 +782,7 @@ export class MeetingService {
 
   private deleted(c: ConversationRow): void {
     if (c.kind !== "meeting") return;
+    this.held.delete(c.id);
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
   }
@@ -741,6 +811,7 @@ export class MeetingService {
   /** No new work; the step under way is stopped. Recordings stay as they are (the next start stops them). */
   async close(): Promise<void> {
     this.closed = true;
+    this.offRegistered();
     clearInterval(this.timer);
     this.current?.stop.abort();
     await this.running;
@@ -980,10 +1051,12 @@ export class MeetingService {
           // `ended` only once nothing at all remains (every piece, tail and speaker step stored).
           const left = this.remaining(now, this.placed(this.pieces(now.conversationId)));
           if (now.status === "finishing" && !left.next && left.steps === 0 && left.waiting === 0) {
+            // The held words go in with the meeting's end.
+            this.flushHeld(now.conversationId);
             this.o.db
               .update(meetings)
-              // `ended_at` is when the recording ended (회의 종료), not when its last step was done (review r3).
-              .set({ status: "ended", endedAt: now.finishRequestedAt ?? t, updatedAt: t })
+              // `ended_at`: when its last step was done (the recording's own end is `finish_requested_at`).
+              .set({ status: "ended", endedAt: t, updatedAt: t })
               .where(eq(meetings.conversationId, m.conversationId))
               .run();
             this.bump(m.conversationId);
@@ -1273,24 +1346,24 @@ export class MeetingService {
   }
 
   /**
-   * Writes a piece's new segments (appended to its own when `append`) and fields, known secrets out
-   * (`redactUnit`, meetings/redact.ts — the replan after review r3): the stored words of the piece before (or, for a
-   * tail, of this piece) and their stored open matches are read from the database in this transaction; this unit's
-   * words are masked (a value continuing one of those open matches, every whole one, a cut-off one at the end), the
-   * piece before gains the masks of values that ran into this unit (where still plain — stored masks only grow), and
-   * this unit's open matches are stored. Nothing of the words is kept in memory. Only while the meeting still has the
-   * work and the row is still the one this step took. False when nothing was written.
+   * Writes a piece's new segments (appended to its own when `append`) and fields, known secrets out (`maskStream`,
+   * meetings/redact.ts — replan 2 after review r4): the unit's words are joined to the meeting's held characters and
+   * masked as one text with `knownMasks`; all but the new last `HOLD` characters are appended to the segments they
+   * belong to (this row's, or earlier rows' for the held ones); those stay held in memory. Stored text is only ever
+   * appended to. Only while the meeting still has the work and the row is still the one this step took. False when
+   * nothing was written. One synchronous step: no rescrub or registration runs inside it.
    */
   private store(
     meetingId: string,
     row: Placed,
-    prev: Placed | undefined,
+    _prev: Placed | undefined,
     segments: Segment[],
     set: Partial<
       Pick<PieceRow, "status" | "offsetMs" | "durationMs" | "unitStartMs" | "cutMs" | "errorCode">
     >,
     append = false,
   ): boolean {
+    void _prev;
     const t = this.now();
     return this.o.db.$client
       .transaction(() => {
@@ -1298,38 +1371,22 @@ export class MeetingService {
         if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
         const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
         if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
-        const found = append
-          ? now
-          : prev
-            ? this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, prev.id)).get()
-            : undefined;
-        // Only words right before this unit can run into it (a missing or failed piece between: nothing does).
-        const ctx = found && found.status === "done" ? found : undefined;
-        const stored = ctx?.segments ?? [];
-        const r = redactUnit(
-          ctx ? { texts: stored.map((x) => x.text), open: ctx.openMatches ?? [] } : undefined,
-          segments.map((x) => x.text),
+        const own = append ? (now.segments ?? []) : [];
+        // The new segments stored with no words yet: their words are appended below (or held).
+        const fresh = segments.map((x) => ({ ...x, text: "" }));
+        const r = maskStream(
+          this.held.get(meetingId),
+          segments.map((x, i) => ({ rowId: row.id, index: own.length + i, raw: x.text })),
+          false,
         );
-        const ctxClean = stored.map((x, i) => ({ ...x, text: r.before?.[i] ?? x.text }));
-        const fresh = segments.map((x, i) => ({ ...x, text: r.texts[i]! }));
         const v = this.bump(meetingId);
-        if (!append && ctx && ctxClean.some((x, i) => x.text !== stored[i]!.text))
-          this.o.db
-            .update(meetingPieces)
-            .set({ segments: ctxClean, version: v, updatedAt: t })
-            .where(eq(meetingPieces.id, ctx.id))
-            .run();
         this.o.db
           .update(meetingPieces)
-          .set({
-            ...set,
-            segments: append ? [...ctxClean, ...fresh] : fresh,
-            openMatches: r.open,
-            version: v,
-            updatedAt: t,
-          })
+          .set({ ...set, segments: [...own, ...fresh], version: v, updatedAt: t })
           .where(eq(meetingPieces.id, row.id))
           .run();
+        this.appendWords(r.writes, v, t);
+        this.held.set(meetingId, r.held);
         if (!append && set.durationMs !== undefined)
           this.o.db
             .update(meetings)

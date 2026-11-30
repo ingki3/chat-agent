@@ -26,7 +26,7 @@ import { meetingPieces, meetings } from "../src/db/schema.js";
 import { placeSegments, quietestCut, readWavPcm, wavOf, RATE } from "../src/meetings/pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type Turn } from "../src/meetings/speakers.js";
 import { isWebm, type MeetingLimits } from "../src/meetings/service.js";
-import { continuations, openMatches, redactUnit } from "../src/meetings/redact.js";
+import { markHeld, maskStream, renderHeld } from "../src/meetings/redact.js";
 import { fixtureMeetingRunner } from "../src/meetings/fixture.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
@@ -312,7 +312,16 @@ async function start(o: Opts = {}) {
         `/api/meetings/${id}/transcript${since === undefined ? "" : `?since=${since}`}`,
       )
     ).json<MeetingTranscript>();
-  const segments = async (id: string) => (await transcript(id)).pieces.flatMap((p) => p.segments);
+  // As the page shows them: each segment's stored words, then its held ones (`liveTail`); empty ones left out.
+  const segments = async (id: string) => {
+    const tr = await transcript(id);
+    const live = new Map((tr.liveTail ?? []).map((l) => [`${l.seq}-${l.index}`, l.text]));
+    return tr.pieces.flatMap((p) =>
+      p.segments
+        .map((x, i) => ({ ...x, text: x.text + (live.get(`${p.seq}-${i}`) ?? "") }))
+        .filter((x) => x.text),
+    );
+  };
   const idle = () => app.meetings!.idle();
   return {
     app,
@@ -862,14 +871,20 @@ describe("transcribing", () => {
     await t.idle();
     await t.upload(m, 2, piece(SPEECH(200)));
     await t.idle();
-    const stored = JSON.stringify(t.db.select().from(meetingPieces).all());
-    expect(stored).not.toContain(head);
-    expect(stored).not.toContain(tail);
-    expect(stored).toContain("[숨김]");
-    expect(stored).toContain(later);
+    const stored = () => JSON.stringify(t.db.select().from(meetingPieces).all());
+    expect(stored()).not.toContain(head);
+    expect(stored()).not.toContain(tail);
+    // Registered while its words are still held back (the last 64 characters): masked from the next read on.
     knownSecrets.add(later);
     const out = JSON.stringify(await t.transcript(id));
     for (const s of [head, tail, later]) expect(out).not.toContain(s);
+    expect((await t.segments(id)).map((x) => x.text).join("")).toContain("[숨김]");
+    // 회의 종료: everything stored, masked.
+    expect((await t.finish(m, 2)).statusCode).toBe(200);
+    await t.idle();
+    for (const s of [head, tail, later]) expect(stored()).not.toContain(s);
+    expect(stored()).toContain("[숨김]");
+    expect(stored()).toContain("다음 안건이에요");
     // The log: fixed codes, numbers, ids — never a word of the meeting.
     const log = t.log.join("");
     expect(log).toContain("meeting.piece_done");
@@ -955,7 +970,8 @@ describe("no recovery (확정 사항 4)", () => {
     const db = createTestDb();
     const dataDir = path.join(tmp(), "data");
     const block = new Promise<void>(() => {});
-    const t = await start({ db, dataDir });
+    const long = "첫 조각에서 받아쓴 긴 문장이에요. ".repeat(6);
+    const t = await start({ db, dataDir, script: { texts: { 100: long } } });
     const m = await t.create();
     await t.upload(m, 1, piece(SPEECH(100)));
     await t.idle();
@@ -987,7 +1003,9 @@ describe("no recovery (확정 사항 4)", () => {
       [1, "done"],
       [2, "discarded"],
     ]);
-    expect(tr.pieces[0]!.segments.map((s) => s.text)).toEqual(["말100"]);
+    // Its stored words stay; the last 64 characters held back in memory went with the process (확정 사항 4).
+    const said = long.trim();
+    expect(tr.pieces[0]!.segments.map((s) => s.text)).toEqual([said.slice(0, said.length - 64)]);
     expect(fs.existsSync(path.join(dir, "piece-2.webm"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "piece-1.webm"))).toBe(true);
     expect(fs.existsSync(path.join(dataDir, "meetings", "orphan-meeting"))).toBe(false);
@@ -1510,6 +1528,9 @@ describe("review r2 contracts", () => {
       await t.upload(m, seq, piece(SPEECH(seq * 100)));
       await t.idle();
     }
+    // Ended: everything stored (nothing held back), then the value registered.
+    await t.finish(m, 2);
+    await t.idle();
     const since = (await t.transcript(id)).version;
     knownSecrets.add(head + tail);
     await t.app.storedRescrub!.idle();
@@ -1680,24 +1701,56 @@ describe("review r2 contracts", () => {
  * database (open matches: secret id + matched characters), never the words in memory.
  */
 describe("review r3 contracts (replan)", () => {
-  it("open matches: every beginning of a value that ends the text, in linear time; continuations; no value kept", () => {
+  it("maskStream: one knownMasks over the held words and the new ones; the last 64 held; held masks kept", () => {
     const reg = new KnownSecrets();
-    reg.add("abcabcXYZ123");
-    const open = openMatches("말 abcab", reg);
-    expect(open.map((x) => x.n).sort()).toEqual([2, 5]);
-    expect(JSON.stringify(open)).not.toContain("abc");
-    expect(continuations("cXYZ123 다음", open, reg).map((c) => c.len)).toEqual([7]);
-    expect(continuations("다른 말", open, reg)).toEqual([]);
-    // Another process's ids mean nothing here.
-    expect(continuations("cXYZ123", [{ s: "0".repeat(32), n: 5 }], reg)).toEqual([]);
-    // A long value: still answered at once.
-    const long = `${"q".repeat(4000)}TAIL`;
-    reg.add(long);
-    const t0 = Date.now();
-    expect(openMatches("x".repeat(10) + "q".repeat(3999), reg).length).toBeGreaterThan(0);
-    expect(Date.now() - t0).toBeLessThan(1000);
-    const r = redactUnit({ texts: ["앞 abcab"], open }, ["cXYZ123 뒤"], reg);
-    expect([r.before, r.texts]).toEqual([["앞 [숨김]"], [" 뒤"]]);
+    const value = "zzSYNTHstream273value";
+    reg.add(value);
+    const filler = "가".repeat(70);
+    // Unit 1 ends with the value's first half: the last 64 characters (the half among them) are held.
+    const a = maskStream(undefined, [{ rowId: "r1", index: 0, raw: filler + value.slice(0, 9) }], false, reg);
+    expect(a.writes).toEqual([{ rowId: "r1", index: 0, text: "가".repeat(15) }]);
+    expect(a.held.parts.map((p) => p.raw.length)).toEqual([64]);
+    // Unit 2 brings the rest: the held words and these are one text — the value masked on both sides of the split.
+    const b = maskStream(
+      a.held,
+      [{ rowId: "r2", index: 0, raw: value.slice(9) + "다".repeat(70) }],
+      false,
+      reg,
+    );
+    expect(b.writes[0]).toEqual({ rowId: "r1", index: 0, text: `${"가".repeat(55)}[숨김]` });
+    expect(b.writes[1]!.rowId).toBe("r2");
+    expect(b.writes.map((w) => w.text).join("")).not.toContain(value.slice(9));
+    // A value registered while its words are held: marked with them, then kept when they are stored.
+    const late = "zzSYNTHheldlate273";
+    // (At least 8 characters of it: as `knownMasks` with `tail`, a shorter beginning at the very end is not masked.)
+    const c0 = maskStream(undefined, [{ rowId: "r1", index: 0, raw: `말 ${late.slice(0, 9)}` }], false, reg);
+    reg.add(late);
+    const marked = markHeld(c0.held, "앞에 저장된 말 ", reg);
+    expect(
+      renderHeld(marked, reg)
+        .map((w) => w.text)
+        .join(""),
+    ).toBe("말 [숨김]");
+    const c1 = maskStream(marked, [{ rowId: "r2", index: 0, raw: `${late.slice(9)} 끝` }], true, reg);
+    expect(c1.writes.map((w) => w.text).join("")).toBe("말 [숨김] 끝");
+    expect(c1.held.parts).toEqual([]);
+  });
+
+  it("the newest words are held back in memory: not stored, shown masked (liveTail)", async () => {
+    const value = "zzSYNTHliveTail273value";
+    knownSecrets.add(value);
+    const t = await start({ script: { texts: { 100: `제 번호는 ${value}` } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect(JSON.stringify(t.app.meetings!.pieces(id))).not.toContain("번호");
+    const tr = await t.transcript(id);
+    expect(tr.liveTail).toEqual([{ seq: 1, index: 0, text: "제 번호는 [숨김]" }]);
+    await t.finish(m, 1);
+    await t.idle();
+    expect(t.app.meetings!.pieces(id)[0]!.segments![0]!.text).toBe("제 번호는 [숨김]");
+    expect((await t.transcript(id)).liveTail).toEqual([]);
   });
 
   it("a continuation after a rescrub of a whole occurrence and a prefix is masked in the next piece", async () => {
@@ -1746,14 +1799,33 @@ describe("review r3 contracts (replan)", () => {
     const id = m.conversation.id;
     await t.upload(m, 1, piece(SPEECH(100)));
     await t.idle();
-    const since = (await t.view(id)).version;
     knownSecrets.add(prefix + tail);
+    await t.app.storedRescrub!.idle();
+    // Held back (the last 64 characters): never stored plain; the next read shows it masked (`liveTail`).
+    expect(JSON.stringify(t.app.meetings!.pieces(id))).not.toContain(prefix);
+    const tr = await t.transcript(id);
+    expect(JSON.stringify(tr)).not.toContain(prefix);
+    expect(tr.liveTail?.map((l) => l.text)).toEqual(["[숨김]"]);
+  });
+
+  it("a value stored before it is registered is masked by the rescrub, and the page gets the change", async () => {
+    const filler = "앞에서 오래 이야기한 내용이에요. ".repeat(5);
+    const prefix = "StoredPartialWord273";
+    const t = await start({ script: { texts: { 100: `${filler}${prefix} 그리고 ${"말".repeat(70)}` } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect(JSON.stringify(t.app.meetings!.pieces(id))).toContain(prefix);
+    const since = (await t.view(id)).version;
+    // The value it began — only its beginning was said, then something else.
+    knownSecrets.add(`${prefix} 그리고`);
     await t.app.storedRescrub!.idle();
     expect(JSON.stringify(t.app.meetings!.pieces(id))).not.toContain(prefix);
     expect((await t.transcript(id, since)).pieces).toHaveLength(1);
   });
 
-  it("a short beginning (under the cut-off minimum) before the cut is masked once the rest follows", async () => {
+  it("a short beginning (under the cut-off minimum) before the cut is masked with the rest that follows", async () => {
     const value = "abQ7zzSYNTHshortsplit273";
     knownSecrets.add(value);
     // Only 4 characters before the cut: no cut-off mask at that piece's end, the next piece masks it.
@@ -1766,28 +1838,12 @@ describe("review r3 contracts (replan)", () => {
     await t.idle();
     await t.upload(m, 2, piece(SPEECH(200)));
     await t.idle();
+    await t.finish(m, 2);
+    await t.idle();
     const all = JSON.stringify(t.app.meetings!.pieces(id));
     expect(all).not.toContain(value.slice(4));
     expect(all).not.toContain(`말해요 ${value.slice(0, 4)}`);
     expect(all).toContain("말해요 [숨김]");
-  });
-
-  it("the stored boundary state holds no value and no words: ids and counts only", async () => {
-    const value = "zzSYNTHopenmatch273value";
-    knownSecrets.add(value);
-    const t = await start({ script: { texts: { 100: `제 번호는 ${value.slice(0, 12)}` } } });
-    const m = await t.create();
-    await t.upload(m, 1, piece(SPEECH(100)));
-    await t.idle();
-    const row = t.db.$client
-      .prepare("select open_matches as o from meeting_pieces where meeting_id = ?")
-      .get(m.conversation.id) as { o: string };
-    const open = JSON.parse(row.o) as { s: string; n: number }[];
-    expect(open.length).toBeGreaterThan(0);
-    expect(open.find((x) => x.n === 12)).toBeDefined();
-    for (const x of open) expect(Object.keys(x).sort()).toEqual(["n", "s"]);
-    expect(row.o).not.toContain(value.slice(0, 6));
-    expect(row.o).not.toContain("번호");
   });
 
   it("the recorded time excludes the time spent on the last speaker step", async () => {
@@ -1815,7 +1871,13 @@ describe("review r3 contracts (replan)", () => {
     release();
     await t.idle();
     const v = await t.view(id);
-    expect([v.status, v.recordedSeconds, v.endedAt! - v.startedAt]).toEqual(["ended", 30, 30_000]);
+    // `endedAt`: its last step done (45 s); the recording itself ended at 회의 종료 (30 s) — the length shown.
+    expect([
+      v.status,
+      v.recordedSeconds,
+      v.endedAt! - v.startedAt,
+      v.recordingEndedAt! - v.startedAt,
+    ]).toEqual(["ended", 30, 45_000, 30_000]);
   });
 
   it("after one failed speaker window the next one labels the stretch it left", async () => {
@@ -1835,10 +1897,10 @@ describe("review r3 contracts (replan)", () => {
       await t.idle();
     }
     expect(attempted).toBe(2);
-    const rows = (await t.transcript(id)).pieces;
-    const carry = rows[1]!.segments.find((x) => x.text === "말101");
-    expect(carry).toBeDefined();
-    expect([rows[0]!.segments[0]!.speaker !== null, carry!.speaker !== null]).toEqual([true, true]);
+    // As shown (stored and held words): piece 1's words, then its tail carried into piece 2's unit.
+    const segs = await t.segments(id);
+    expect(segs.slice(0, 2).map((x) => x.text)).toEqual(["말100", "말101"]);
+    expect(segs.slice(0, 2).map((x) => x.speaker !== null)).toEqual([true, true]);
   });
 
   it("pending and the pieces awaited come from one reading: 회의 종료 before the last piece is in", async () => {
@@ -1848,10 +1910,218 @@ describe("review r3 contracts (replan)", () => {
     await t.finish(m, 1);
     await t.idle();
     const v = await t.view(id);
-    expect([v.status, v.pieces.pending, v.pieces.waiting]).toEqual(["finishing", 1, 1]);
+    // Nothing to run yet, one piece to come — two numbers, shown apart (review r4).
+    expect([v.status, v.pieces.pending, v.pieces.waiting]).toEqual(["finishing", 0, 1]);
     await t.upload(m, 1, piece(SPEECH(100)));
     await t.idle();
     const after = await t.view(id);
     expect([after.status, after.pieces.pending, after.pieces.waiting]).toEqual(["ended", 0, 0]);
+  });
+});
+
+/**
+ * Review round 4 of PR #274 and replan 2 (Codex's comparison tests, ported). The reference: what is stored and shown
+ * is at least as masked as `knownMasks` (with `tail`) over the meeting's whole words joined. While recording, the
+ * last 64 characters are held back (shown masked, not stored); 회의 종료 stores them.
+ */
+describe("review r4 contracts (replan 2)", () => {
+  const placeholder = "[숨김]";
+  async function snapshot(t: Awaited<ReturnType<typeof start>>, id: string) {
+    const db = t.app
+      .meetings!.pieces(id)
+      .flatMap((p) => p.segments ?? [])
+      .map((x) => x.text)
+      .join("");
+    const api = (await t.segments(id)).map((x) => x.text).join("");
+    return { db, api };
+  }
+  function registered(v: string) {
+    knownSecrets.add(v);
+    closers.push(() => knownSecrets.remove(v));
+  }
+  /** 회의 종료 with the last piece's number: everything stored. */
+  async function finishAll(t: Awaited<ReturnType<typeof start>>, m: CreateMeetingResponse, last: number) {
+    expect((await t.finish(m, last)).statusCode).toBe(200);
+    await t.idle();
+  }
+
+  it("another credential with the same already masked prefix, registered before the continuation", async () => {
+    const prefix = "ExampleVendorKey";
+    const suffix = "CredentialTwo";
+    registered(`${prefix}CredentialOne`);
+    const t = await start({ script: { texts: { 100: `내용 ${prefix}`, 101: suffix, 200: " 완료" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    registered(prefix + suffix);
+    await t.app.storedRescrub!.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    const expected = `내용 ${placeholder}완료`;
+    expect((await snapshot(t, id)).api).toBe(expected);
+    await finishAll(t, m, 2);
+    expect(await snapshot(t, id)).toEqual({ db: `${expected}말201`, api: `${expected}말201` });
+  });
+
+  it("a partly masked short prefix loses its remaining clear characters when continued", async () => {
+    registered("ExampleAlphaXYZ");
+    registered("XYZabcExampleOmega");
+    const t = await start({
+      script: { texts: { 100: "내용 ExampleAlphaXYZabc", 101: "ExampleOmega", 200: " 완료" } },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    expect((await snapshot(t, id)).api).not.toContain("abc");
+    await finishAll(t, m, 2);
+    const o = await snapshot(t, id);
+    expect([o.db.includes("abc"), o.api.includes("abc")]).toEqual([false, false]);
+  });
+
+  it("all 65 registered values sharing a prefix can continue", async () => {
+    const prefix = "SharedExampleKey";
+    for (let i = 0; i < 65; i++) registered(`${prefix}Product${i.toString().padStart(2, "0")}`);
+    const t = await start({ script: { texts: { 100: `내용 ${prefix}`, 101: "Product64", 200: " 완료" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    await finishAll(t, m, 2);
+    const o = await snapshot(t, id);
+    expect([o.db.includes("Product64"), o.api.includes("Product64")]).toEqual([false, false]);
+  });
+
+  it("a cut-off prefix at the end of speech, said across one boundary, is masked", async () => {
+    registered("FirstPortionExampleMiddleUnsaid");
+    const t = await start({ script: { texts: { 100: "내용 FirstPortion", 101: "ExampleMiddle" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.finish(m, 2);
+    await t.upload(m, 2, piece([[0, 30_000]]));
+    await t.idle();
+    const expected = `내용 ${placeholder}`;
+    expect(await snapshot(t, id)).toEqual({ db: expected, api: expected });
+  });
+
+  it("a value registered during the second transcription is never stored plain", async () => {
+    const prefix = "WindowRegistration";
+    const suffix = "RemainingPortion";
+    const s = scripted({ texts: { 100: `내용 ${prefix}`, 101: suffix, 200: " 완료" } });
+    let calls = 0;
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async transcribe(job, signal) {
+          const result = await s.runner.transcribe(job, signal);
+          if (++calls === 2) registered(prefix + suffix);
+          return result;
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    const now = await snapshot(t, id);
+    await t.app.storedRescrub!.idle();
+    await finishAll(t, m, 2);
+    const later = await snapshot(t, id);
+    expect([now.db, now.api, later.db, later.api].some((x) => x.includes(prefix + suffix))).toBe(false);
+    expect([now.db, now.api, later.db, later.api].some((x) => x.includes(suffix))).toBe(false);
+  });
+
+  it("a long value inside one unit and the held words is masked; the 64-character limit is said in the scope", async () => {
+    const value = `zzSYNTH${"L".repeat(100)}273`;
+    registered(value);
+    const t = await start({
+      script: { texts: { 100: `앞 ${value.slice(0, 60)}`, 101: value.slice(60), 200: "끝" } },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    await finishAll(t, m, 2);
+    const o = await snapshot(t, id);
+    expect([o.db.includes("LLLL"), o.api.includes("LLLL")]).toEqual([false, false]);
+  });
+
+  it("a value registered while recording, split between the stored words and the held ones, is masked on both sides", async () => {
+    const value = "zzSYNTHseam273value!";
+    expect(value).toHaveLength(20);
+    // 100 + 20 + 48 characters: the last 64 held — the value's first 4 characters stored, the rest held.
+    const text = `${"가".repeat(100)}${value}${"나".repeat(48)}`;
+    const t = await start({ script: { texts: { 100: text } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const stored = () => t.app.meetings!.pieces(id)[0]!.segments![0]!.text;
+    expect(stored()).toBe(`${"가".repeat(100)}${value.slice(0, 4)}`);
+    registered(value);
+    await t.app.storedRescrub!.idle();
+    expect(stored()).toBe(`${"가".repeat(100)}${placeholder}`);
+    expect((await snapshot(t, id)).api).toBe(`${"가".repeat(100)}${placeholder}${"나".repeat(48)}`);
+    await finishAll(t, m, 1);
+    expect(stored()).toBe(`${"가".repeat(100)}${placeholder}${"나".repeat(48)}`);
+  });
+
+  it("a missing last upload is awaited, with no processing step", async () => {
+    const t = await start();
+    const m = await t.create();
+    await t.finish(m, 1);
+    await t.idle();
+    const v = await t.view(m.conversation.id);
+    expect([v.pieces.pending, v.pieces.waiting]).toEqual([0, 1]);
+  });
+
+  it("endedAt is when processing completed; the recording's own length stays fixed while it finishes", async () => {
+    const s = scripted();
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async diarize(job, signal) {
+          enter();
+          await gate;
+          return s.runner.diarize(job, signal);
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    t.clock.t += 30_000;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await entered;
+    await t.finish(m, 1);
+    t.clock.t += 15_000;
+    const during = await t.view(id);
+    release();
+    await t.idle();
+    const after = await t.view(id);
+    expect([during.status, during.recordingEndedAt! - during.startedAt, during.endedAt]).toEqual([
+      "finishing",
+      30_000,
+      null,
+    ]);
+    expect([
+      after.recordedSeconds,
+      after.endedAt! - after.startedAt,
+      after.recordingEndedAt! - after.startedAt,
+    ]).toEqual([30, 45_000, 30_000]);
   });
 });

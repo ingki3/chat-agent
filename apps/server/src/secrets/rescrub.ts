@@ -6,7 +6,6 @@ import { forgetCitedTextHashes, parseMarks, scrubFile } from "../files/scrub.js"
 import type { Db } from "../db/client.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { TEXT_COLUMNS, type RescrubKind } from "./columns.js";
-import { openMatches, unionOpen, type OpenMatch } from "../meetings/redact.js";
 import {
   CLEANUP_PENDING_KEY,
   COMPACTED_KEY,
@@ -129,6 +128,8 @@ function rescrubValue(v: string, kind: RescrubKind, registry: KnownSecrets): str
 
 export type RescrubOptions = {
   registry?: KnownSecrets;
+  /** A meeting's words not stored yet (#273, held back in memory): judged after its stored ones, never written. */
+  meetingTail?: (meetingId: string) => string | undefined;
   /** Wait before a pass (registrations in a burst share one). */
   delayMs?: number;
   /** First retry after a failed pass; doubles up to `maxRetryMs`. */
@@ -407,10 +408,11 @@ export class StoredRescrub {
 
   /**
    * A meeting's transcribed words (#273, meetings/redact.ts): every segment of its pieces in speech order as one
-   * text (`scrubJoined` — the seams between pieces judged on the stored words joined, a cut-off value at the very end
-   * masked too), so a value registered after it was said across a cut is masked in both pieces; stored text only
-   * gains masks. The last piece's open matches are refreshed from its words as they were before this pass, so the
-   * next piece masks what continues them. The meeting's and the changed pieces' versions go up (`?since=`).
+   * text — the seams between pieces judged on the stored words joined, and the words the meeting still holds back
+   * (`meetingTail`, in memory) joined after them, a cut-off value at the very end masked too (`scrubJoined`). Stored
+   * text only gains masks; the held words are not stored here (the meeting marked them when the value was
+   * registered). The meeting's and the changed pieces' versions go up (`?since=`). Each meeting's read and write is
+   * one synchronous step: no piece is stored in between.
    */
   private async rescrubMeetings(look: KnownSecrets): Promise<void> {
     const sql = this.db.$client;
@@ -425,15 +427,8 @@ export class StoredRescrub {
       if (!ids.length) return;
       for (const { meeting_id } of ids) {
         const rows = sql
-          .prepare(
-            `select id, status, segments, open_matches from meeting_pieces where meeting_id = ? order by seq`,
-          )
-          .all(meeting_id) as {
-          id: string;
-          status: string;
-          segments: string | null;
-          open_matches: string | null;
-        }[];
+          .prepare(`select id, segments from meeting_pieces where meeting_id = ? order by seq`)
+          .all(meeting_id) as { id: string; segments: string | null }[];
         const parsed = rows.map((r) => {
           try {
             const v = JSON.parse(r.segments ?? "[]") as unknown;
@@ -443,19 +438,10 @@ export class StoredRescrub {
           }
         });
         const texts = parsed.flatMap((segs) => segs.map((x) => (typeof x.text === "string" ? x.text : "")));
-        // Looked at with the new values: a whole one anywhere, a cut-off one at the end (`tail`), or one whose
-        // beginning ends the last piece (its continuation is still to come).
-        const lastAt = rows.map((r) => r.status).lastIndexOf("done");
-        const lastText =
-          lastAt >= 0 ? parsed[lastAt]!.map((x) => (typeof x.text === "string" ? x.text : "")).join("") : "";
-        const opened = openMatches(lastText, look);
+        const held = this.opts.meetingTail?.(meeting_id);
         const hit = (t: string) => scrubKnown(t, { registry: look, tail: true }) !== t;
-        if (!texts.length || (!hit(texts.join("")) && !opened.length)) continue;
-        const clean = scrubJoined(texts, { registry: this.registry });
-        const open =
-          lastAt >= 0
-            ? unionOpen(this.openOf(rows[lastAt]!.open_matches), openMatches(lastText, this.registry))
-            : [];
+        if (!texts.length || !hit(texts.join("") + (held ?? ""))) continue;
+        const clean = scrubJoined(held ? [...texts, held] : texts, { registry: this.registry });
         let i = 0;
         let changed = false;
         sql.transaction(() => {
@@ -484,30 +470,12 @@ export class StoredRescrub {
               .run(JSON.stringify(next), bump(), r.id);
             changed = true;
           });
-          if (lastAt >= 0)
-            sql
-              .prepare(`update meeting_pieces set open_matches = ? where id = ?`)
-              .run(JSON.stringify(open), rows[lastAt]!.id);
           if (changed) markPending(sql);
         })();
         if (changed) this.dirty = true;
       }
       after = ids.at(-1)!.meeting_id;
       await tick();
-    }
-  }
-
-  private openOf(raw: string | null): OpenMatch[] {
-    try {
-      const v = JSON.parse(raw ?? "[]") as unknown;
-      return Array.isArray(v)
-        ? v.filter(
-            (m): m is OpenMatch =>
-              !!m && typeof (m as OpenMatch).s === "string" && Number.isInteger((m as OpenMatch).n),
-          )
-        : [];
-    } catch {
-      return [];
     }
   }
 

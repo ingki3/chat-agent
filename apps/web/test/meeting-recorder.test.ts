@@ -19,6 +19,16 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+/**
+ * Waits (real turns of the event loop, not fake time) until `cond` holds: the recorder's work between timers — the
+ * piece's hash (`crypto.subtle`), the mocked requests — takes as many turns as the machine needs (a CI shard took more
+ * than a fixed few, review r4).
+ */
+async function waitFor(cond: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 20_000 && !cond(); i++) await new Promise<void>((r) => setImmediate(r));
+  if (!cond()) throw new Error(`never happened: ${what}`);
+}
+
 function setup() {
   const made: FakeRecorder[] = [];
   class FakeRecorder {
@@ -74,6 +84,7 @@ it("a replaced recording's last callback never sends under the new meeting's ses
   expect(before).not.toContainEqual(["meetingB", "sessionB"]);
   const done = recorder.finish();
   await vi.advanceTimersByTimeAsync(100);
+  await waitFor(() => recorder.snapshot()?.phase === "done", "B done");
   await done;
   // Everything sent for B is B's own piece, under B's session; nothing of A's goes under B.
   for (const x of calls.upload.mock.calls) expect([x[0], x[3]]).toEqual(["meetingB", "sessionB"]);
@@ -101,7 +112,7 @@ it("회의 종료 closes the microphone even while the last upload has not answe
   a.capture();
   const p = recorder.finish();
   await vi.advanceTimersByTimeAsync(16_000);
-  for (let i = 0; i < 8 && !release; i++) await new Promise<void>((r) => setImmediate(r));
+  await waitFor(() => !!release, "the last upload asked");
   const closed = a.track.stop.mock.calls.length;
   release?.();
   await p;
@@ -128,8 +139,7 @@ it("warns at 115 minutes and finishes at 120 minutes", async () => {
   await vi.advanceTimersByTimeAsync(1);
   expect(recorder.snapshot()?.nearLimit).toBe(true);
   await vi.advanceTimersByTimeAsync(300_010);
-  for (let i = 0; i < 100 && recorder.snapshot()?.phase === "finishing"; i++)
-    await new Promise<void>((r) => setImmediate(r));
+  await waitFor(() => recorder.snapshot()?.phase === "done", "the recording done");
   expect(recorder.snapshot()?.phase).toBe("done");
   expect(a.track.stop).toHaveBeenCalledTimes(1);
 });

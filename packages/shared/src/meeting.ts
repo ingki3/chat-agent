@@ -133,8 +133,10 @@ export const MeetingView = z.object({
   conversationId: z.string(),
   status: MeetingStatus,
   startedAt: z.number(),
-  /** When the recording ended (회의 종료 or the stop) — not when its last step was done. */
+  /** When its last step was done (`ended`), or when it was stopped. */
   endedAt: z.number().nullable(),
+  /** When the recording itself ended (회의 종료, or the stop): the length shown once it is no longer recording. */
+  recordingEndedAt: z.number().nullable().optional(),
   /** Seconds of recording received and decoded so far. */
   recordedSeconds: z.number(),
   /** The last piece, once 회의 종료 said it. */
@@ -144,9 +146,9 @@ export const MeetingView = z.object({
     done: z.number().int(),
     failed: z.number().int(),
     missing: z.number().int(),
-    /** Steps left (words, speakers, tails) and pieces still awaited — the meeting is not over while above 0. */
+    /** Steps left to run (words, speakers, tails). */
     pending: z.number().int(),
-    /** Of those, the pieces still to arrive (a hole, or after 회의 종료 the ones up to the last). */
+    /** Pieces still to arrive (a hole, or after 회의 종료 the ones up to the last) — not counted in `pending`. */
     waiting: z.number().int().optional(),
   }),
   /** The meeting is transcribed without a hole up to here (milliseconds from its start) — "N분 N초까지 받아씀". */
@@ -177,6 +179,14 @@ export type MeetingTranscriptPiece = z.infer<typeof MeetingTranscriptPiece>;
 /** `GET /api/meetings/:id/transcript?since=<version>`: the pieces changed after that version (all without it). */
 export const MeetingTranscript = z.object({
   version: z.number().int(),
+  /**
+   * The newest words, not stored yet (held back so a secret said across a cut is masked whole — at most 64
+   * characters, masked at this read), with the segment each belongs to. Not versioned: shown after that segment's
+   * stored words.
+   */
+  liveTail: z
+    .array(z.object({ seq: z.number().int(), index: z.number().int(), text: z.string() }))
+    .optional(),
   pieces: z.array(MeetingTranscriptPiece),
 });
 export type MeetingTranscript = z.infer<typeof MeetingTranscript>;
