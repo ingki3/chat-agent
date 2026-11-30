@@ -1,27 +1,42 @@
 import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 
 /**
- * Known secrets out of a meeting's words across its piece boundaries (#273, PR #274 replan 2 after review r4).
+ * Known secrets out of a meeting's words across its piece boundaries (#273, PR #274 replan 2, locked after review r5).
  *
- * **The reference:** the meeting's words as Whisper gave them, all of them joined in speech order, masked by
- * `knownMasks` with `tail` (a cut-off value at the very end masked too). What is stored is always at least as masked
- * as that. No matching of its own — only `knownMasks`, always over one continuous text.
+ * **The reference (locked):**
+ * 1. A value registered before it was said: the meeting's words as Whisper gave them, all joined in speech order,
+ *    masked by `knownMasks` with `tail`. Every window here (the held words and a new unit) is masked with
+ *    `knownMasks` with `all` — the union of every occurrence, overlapping ones too — so the windows together are
+ *    never less masked than the whole text: an occurrence of up to `HOLD` units lies whole inside the first window
+ *    it is complete in, where it is found whatever else is found around it.
+ * 2. A value registered while or after the meeting was said: the stored words (masked text — what an earlier mask
+ *    hides cannot be seen under) and the held words, as the app's rescrub of every other table does. Registering
+ *    judges, in its own synchronous step, the last `HOLD` units of the stored words with the held ones: the stored
+ *    side is masked in the database at once (versions up), the held side in memory.
  *
- * **Hold-back tail:** the last `HOLD` characters of a meeting's words are not stored yet; they stay in this process's
- * memory as Whisper gave them (`Held`). Each new unit is joined to them and masked as one text; everything but the
- * new last `HOLD` characters is stored — each part in the segment (and row) it belongs to, only ever appended — with
- * the masks of that whole joined text, so a value that crosses the split is masked on both sides. The ranges already
- * known inside the held characters are kept with them (a value that began in stored text and runs into them). The
- * held characters are shown at once (`renderHeld`: masked at every read), stored when the meeting ends or stops, and
- * lost with a restart (확정 사항 4: at most `HOLD` characters). A value registered while recording: the held
- * characters are judged together with the stored words before them (`markHeld`) in the registration's own
- * synchronous step; the rescrub then fixes the stored words in speech order, the held words joined at the end.
+ * **Hold-back tail:** the last `HOLD` UTF-16 code units of a meeting's words (never splitting a surrogate pair) are
+ * not stored yet; they stay in this process's memory as Whisper gave them (`Held`). Each new unit is joined to them
+ * and masked as one text; everything but the new held units is appended to the segments it belongs to (stored text
+ * is only ever appended to, or masked further). The ranges known inside the held words are kept with them. The held
+ * words are shown at once (`renderHeld`, masked at every read), stored when the meeting ends or stops, lost with a
+ * restart (확정 사항 4: at most `HOLD` units). Memory changes only after the database step committed.
  *
- * **Supported scope:** a value up to `HOLD` characters is masked wherever it falls across boundaries; a longer one
- * only when it lies inside one unit plus the held characters; a value Whisper wrote down differently is not found
- * (as for `audio_transcribe`). Exact strings, as `knownMasks` matches them.
+ * **Supported scope:** a value of up to 64 code points (`HOLD` = 128 code units) is masked wherever it falls across
+ * boundaries; a longer one only when it lies inside one unit and the held words; a value Whisper wrote down
+ * differently is not found (as for `audio_transcribe`); a value registered later cannot be found under text another
+ * value already masks (as the rescrub of every table). Exact strings, as `knownMasks` matches them.
  */
-export const HOLD = 64;
+export const HOLD = 128;
+
+/** Where to split `text` to keep its last `HOLD` code units — never inside a surrogate pair (then one more is kept). */
+export function holdSplit(text: string): number {
+  let at = Math.max(0, text.length - HOLD);
+  if (at > 0 && at < text.length) {
+    const c = text.charCodeAt(at);
+    if (c >= 0xdc00 && c <= 0xdfff) at--;
+  }
+  return at;
+}
 
 /** A part of one segment's words: the segment `index` of piece `rowId`, as Whisper gave them. */
 export type Part = { rowId: string; index: number; raw: string };
@@ -58,7 +73,7 @@ function render(joined: string, ranges: readonly Range[], from: number, to: numb
 /** The ranges of `joined`: what `knownMasks` (with `tail`) finds now, and those already known. */
 function rangesOf(joined: string, known: readonly Range[], registry: KnownSecrets): Range[] {
   return merge([
-    ...knownMasks(joined, { tail: true, registry }).map(([a, b]) => ({ a, b, marker: true })),
+    ...knownMasks(joined, { tail: true, all: true, registry }).map(([a, b]) => ({ a, b, marker: true })),
     ...known,
   ]);
 }
@@ -79,7 +94,7 @@ export function maskStream(
   const parts = [...(held?.parts ?? []), ...fresh];
   const joined = parts.map((p) => p.raw).join("");
   const ranges = rangesOf(joined, held?.masks ?? [], registry);
-  const split = final ? joined.length : Math.max(0, joined.length - HOLD);
+  const split = final ? joined.length : holdSplit(joined);
   const writes: Write[] = [];
   const kept: Part[] = [];
   let o = 0;
@@ -110,18 +125,46 @@ export function renderHeld(held: Held | undefined, registry: KnownSecrets = know
   return out;
 }
 
+/** Texts read one after another, masked by ranges of their joined text (the placeholder where a range starts). */
+export function maskTexts(texts: readonly string[], ranges: readonly Range[]): string[] {
+  const merged = merge(ranges);
+  const joined = texts.join("");
+  const out: string[] = [];
+  let o = 0;
+  for (const t of texts) {
+    out.push(render(joined, merged, o, o + t.length));
+    o += t.length;
+  }
+  return out;
+}
+
 /**
- * A value registered while recording: the held characters judged together with the stored words before them
- * (`before`, as stored), and every range found inside the held ones kept with them.
+ * A value registered while recording (reference 2): the last `HOLD` units of the stored words (`stored`, as stored,
+ * in speech order) and the held words judged as one text. Returns the stored texts masked further (the database is
+ * written with them in the same synchronous step) and the held words with the ranges found inside them.
  */
-export function markHeld(held: Held, before: string, registry: KnownSecrets = knownSecrets): Held {
+export function markHeld(
+  held: Held,
+  stored: readonly string[],
+  registry: KnownSecrets = knownSecrets,
+): { stored: string[]; held: Held } {
+  const all = stored.join("");
+  const from = holdSplit(all);
+  const before = all.slice(from);
   const raw = held.parts.map((p) => p.raw).join("");
-  const found = knownMasks(before + raw, { tail: true, registry })
+  const found = knownMasks(before + raw, { tail: true, all: true, registry });
+  const storedRanges = found
+    .filter(([a]) => a < before.length)
+    .map(([a, b]) => ({ a: a + from, b: Math.min(b, before.length) + from, marker: true }));
+  const heldRanges = found
     .filter(([, b]) => b > before.length)
     .map(([a, b]) => ({
       a: Math.max(a, before.length) - before.length,
       b: b - before.length,
       marker: a >= before.length,
     }));
-  return { parts: held.parts, masks: merge([...held.masks, ...found]) };
+  return {
+    stored: storedRanges.length ? maskTexts(stored, storedRanges) : [...stored],
+    held: { parts: held.parts, masks: merge([...held.masks, ...heldRanges]) },
+  };
 }

@@ -135,7 +135,7 @@ export const MeetingView = z.object({
   startedAt: z.number(),
   /** When its last step was done (`ended`), or when it was stopped. */
   endedAt: z.number().nullable(),
-  /** When the recording itself ended (회의 종료, or the stop): the length shown once it is no longer recording. */
+  /** Once the recording is closed: its start plus what was recorded (`recordedSeconds`) — the length shown. */
   recordingEndedAt: z.number().nullable().optional(),
   /** Seconds of recording received and decoded so far. */
   recordedSeconds: z.number(),

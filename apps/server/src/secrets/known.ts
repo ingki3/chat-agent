@@ -652,12 +652,12 @@ const newCtl = (): ScanCtl => ({
   renewed: false,
 });
 
-function scan(text: string, m: Compiled, mode: ScanMode = "plain", ctl?: ScanCtl): Scan {
+function scan(text: string, m: Compiled, mode: ScanMode = "plain", ctl?: ScanCtl, all = false): Scan {
   scanStats.chars += text.length;
   const core = (t: string, pass: keyof Passes): Scan => {
-    if (!ctl) return scanCore(t, m, mode);
+    if (!ctl) return scanCore(t, m, mode, undefined, all);
     const acc = { used: 0, renewed: false };
-    const r = scanCore(t, m, mode, { budget: ctl.budget?.[pass], acc });
+    const r = scanCore(t, m, mode, { budget: ctl.budget?.[pass], acc }, all);
     ctl.used[pass] += acc.used;
     if (acc.renewed) ctl.renewed = true;
     return r;
@@ -709,6 +709,8 @@ function scanCore(
   m: Compiled,
   mode: ScanMode,
   ctl?: { budget?: number | undefined; acc: { used: number; renewed: boolean } },
+  /** Every occurrence, overlapping ones too (`knownMasks` with `all`); default: the next search starts after one. */
+  all = false,
 ): Scan {
   let deepPartialAt = Infinity;
   const found: [number, number][] = [];
@@ -775,7 +777,7 @@ function scanCore(
       }
       if (r.end >= 0) {
         found.push([i, r.end]);
-        skipUntil[s] = r.end;
+        skipUntil[s] = all ? i + 1 : r.end;
       } else if (r.end === PARTIAL) {
         partial(i, r.depth);
         // From here on this secret's text is held (stream) or masked (tail, deep enough): not tried again.
@@ -798,7 +800,7 @@ function scanCore(
   // Raw matches: every complete one, and one the text ends inside (the longest such suffix, by KMP).
   for (const sec of m.secrets) {
     const l = sec.raw;
-    for (let at = text.indexOf(l); at !== -1; at = text.indexOf(l, at + l.length))
+    for (let at = text.indexOf(l); at !== -1; at = text.indexOf(l, at + (all ? 1 : l.length)))
       found.push([at, at + l.length]);
     let q = 0;
     for (let k = Math.max(0, n - l.length + 1); k < n; k++) {
@@ -824,7 +826,7 @@ function scanCore(
     const find = (hay: string, l: string, fail: Int32Array, ratio: number) => {
       // Non-overlapping occurrences (one inside another adds nothing: it is masked with it). A match ends where its
       // last character ends (round 27: not at the next one — the line break after a token stays).
-      for (let at = hay.indexOf(l); at !== -1; at = hay.indexOf(l, at + l.length)) {
+      for (let at = hay.indexOf(l); at !== -1; at = hay.indexOf(l, at + (all ? 1 : l.length))) {
         // The core plus the few characters around it that mix its bits with its neighbours' (base64 edges,
         // padding): up to 3 on each side, of the encoding's own alphabet.
         let a = at;
@@ -1064,12 +1066,20 @@ export function scrubKnownAscii(
 /** The ranges `scrubKnown` masks (sorted, merged; a cut-off secret at the end runs to the end). */
 export function knownMasks(
   text: string,
-  opts: { tail?: boolean; registry?: KnownSecrets } = {},
+  /**
+   * `all` (#273, a meeting's words masked window by window): the union of every occurrence, overlapping ones
+   * included, instead of each search starting after the occurrence before. A text masked in windows — each overlapping
+   * the one before by at least the longest value — is then never less masked than the whole text at once: an
+   * occurrence the whole-text scan masks lies whole inside one window, where it is found whatever else is found
+   * around it. (`knownMasksFrom`, the incremental scan of a text that only grows, has no such option: it scans the
+   * whole text it is given, from its start, so it needs none.)
+   */
+  opts: { tail?: boolean; registry?: KnownSecrets; all?: boolean } = {},
 ): [number, number][] {
   const m = (opts.registry ?? knownSecrets).matcher();
   if (!m || !text) return [];
   const tail = opts.tail ?? true;
-  return masksOf(scan(text, m, tail ? "tail" : "plain"), tail, text.length);
+  return masksOf(scan(text, m, tail ? "tail" : "plain", undefined, opts.all ?? false), tail, text.length);
 }
 
 function masksOf(s: Scan, tail: boolean, n: number): [number, number][] {

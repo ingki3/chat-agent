@@ -26,11 +26,11 @@ import { meetingPieces, meetings } from "../src/db/schema.js";
 import { placeSegments, quietestCut, readWavPcm, wavOf, RATE } from "../src/meetings/pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type Turn } from "../src/meetings/speakers.js";
 import { isWebm, type MeetingLimits } from "../src/meetings/service.js";
-import { markHeld, maskStream, renderHeld } from "../src/meetings/redact.js";
+import { HOLD, holdSplit, markHeld, maskStream, renderHeld } from "../src/meetings/redact.js";
 import { fixtureMeetingRunner } from "../src/meetings/fixture.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
-import { KnownSecrets, knownSecrets } from "../src/secrets/known.js";
+import { KnownSecrets, knownMasks, knownSecrets } from "../src/secrets/known.js";
 import { createFamily, PW, shareWithShared, type Family } from "./helpers/permission-matrix.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -970,7 +970,7 @@ describe("no recovery (확정 사항 4)", () => {
     const db = createTestDb();
     const dataDir = path.join(tmp(), "data");
     const block = new Promise<void>(() => {});
-    const long = "첫 조각에서 받아쓴 긴 문장이에요. ".repeat(6);
+    const long = "첫 조각에서 받아쓴 긴 문장이에요. ".repeat(12);
     const t = await start({ db, dataDir, script: { texts: { 100: long } } });
     const m = await t.create();
     await t.upload(m, 1, piece(SPEECH(100)));
@@ -1005,7 +1005,7 @@ describe("no recovery (확정 사항 4)", () => {
     ]);
     // Its stored words stay; the last 64 characters held back in memory went with the process (확정 사항 4).
     const said = long.trim();
-    expect(tr.pieces[0]!.segments.map((s) => s.text)).toEqual([said.slice(0, said.length - 64)]);
+    expect(tr.pieces[0]!.segments.map((s) => s.text)).toEqual([said.slice(0, said.length - HOLD)]);
     expect(fs.existsSync(path.join(dir, "piece-2.webm"))).toBe(false);
     expect(fs.existsSync(path.join(dir, "piece-1.webm"))).toBe(true);
     expect(fs.existsSync(path.join(dataDir, "meetings", "orphan-meeting"))).toBe(false);
@@ -1701,39 +1701,83 @@ describe("review r2 contracts", () => {
  * database (open matches: secret id + matched characters), never the words in memory.
  */
 describe("review r3 contracts (replan)", () => {
-  it("maskStream: one knownMasks over the held words and the new ones; the last 64 held; held masks kept", () => {
+  it("maskStream: one knownMasks over the held words and the new ones; the last HOLD units held; held masks kept", () => {
     const reg = new KnownSecrets();
     const value = "zzSYNTHstream273value";
     reg.add(value);
-    const filler = "가".repeat(70);
-    // Unit 1 ends with the value's first half: the last 64 characters (the half among them) are held.
+    const filler = "가".repeat(HOLD + 6);
+    // Unit 1 ends with the value's first half: the last HOLD units (the half among them) are held.
     const a = maskStream(undefined, [{ rowId: "r1", index: 0, raw: filler + value.slice(0, 9) }], false, reg);
     expect(a.writes).toEqual([{ rowId: "r1", index: 0, text: "가".repeat(15) }]);
-    expect(a.held.parts.map((p) => p.raw.length)).toEqual([64]);
+    expect(a.held.parts.map((p) => p.raw.length)).toEqual([HOLD]);
     // Unit 2 brings the rest: the held words and these are one text — the value masked on both sides of the split.
     const b = maskStream(
       a.held,
-      [{ rowId: "r2", index: 0, raw: value.slice(9) + "다".repeat(70) }],
+      [{ rowId: "r2", index: 0, raw: value.slice(9) + "다".repeat(HOLD + 6) }],
       false,
       reg,
     );
-    expect(b.writes[0]).toEqual({ rowId: "r1", index: 0, text: `${"가".repeat(55)}[숨김]` });
+    expect(b.writes[0]).toEqual({ rowId: "r1", index: 0, text: `${"가".repeat(HOLD - 9)}[숨김]` });
     expect(b.writes[1]!.rowId).toBe("r2");
     expect(b.writes.map((w) => w.text).join("")).not.toContain(value.slice(9));
-    // A value registered while its words are held: marked with them, then kept when they are stored.
+    // A value registered while its words are held: marked with the stored words before them, kept when stored.
     const late = "zzSYNTHheldlate273";
     // (At least 8 characters of it: as `knownMasks` with `tail`, a shorter beginning at the very end is not masked.)
     const c0 = maskStream(undefined, [{ rowId: "r1", index: 0, raw: `말 ${late.slice(0, 9)}` }], false, reg);
     reg.add(late);
-    const marked = markHeld(c0.held, "앞에 저장된 말 ", reg);
+    const marked = markHeld(c0.held, ["앞에 저장된 말 "], reg);
+    expect(marked.stored).toEqual(["앞에 저장된 말 "]);
     expect(
-      renderHeld(marked, reg)
+      renderHeld(marked.held, reg)
         .map((w) => w.text)
         .join(""),
     ).toBe("말 [숨김]");
-    const c1 = maskStream(marked, [{ rowId: "r2", index: 0, raw: `${late.slice(9)} 끝` }], true, reg);
+    const c1 = maskStream(marked.held, [{ rowId: "r2", index: 0, raw: `${late.slice(9)} 끝` }], true, reg);
     expect(c1.writes.map((w) => w.text).join("")).toBe("말 [숨김] 끝");
     expect(c1.held.parts).toEqual([]);
+    // Stored side of a value registered across the split: masked in the stored words too.
+    const seam = "zzSYNTHseamUnit273";
+    const d0 = maskStream(undefined, [{ rowId: "r1", index: 0, raw: "x" }], false, reg);
+    d0.held.parts[0]!.raw = seam.slice(4);
+    reg.add(seam);
+    expect(markHeld(d0.held, ["저장 ", seam.slice(0, 4)], reg).stored).toEqual(["저장 ", "[숨김]"]);
+  });
+
+  it("knownMasks `all`: windows overlapping by HOLD are never less masked than the whole text (self-overlapping values)", () => {
+    const reg = new KnownSecrets();
+    const b = "ABCDEFGHIJKLMNOPQRSTUVWX";
+    reg.add(b + b);
+    const covered = (n: number, ranges: [number, number][]) => {
+      const c = new Uint8Array(n);
+      for (const [x, y] of ranges) c.fill(1, x, y);
+      return c;
+    };
+    /** Splits where windows (as `maskStream` cuts them) leave a character plain that the whole text masks. */
+    const leaks = (text: string, all: boolean) => {
+      const whole = covered(text.length, knownMasks(text, { tail: true, registry: reg }));
+      let n = 0;
+      for (let split = 1; split < text.length; split++) {
+        // Window 1: the text up to `split` (its ranges over the held part are kept with the held words); window 2:
+        // from HOLD before `split` (the held words) to the end.
+        const w1 = knownMasks(text.slice(0, split), { tail: true, all, registry: reg });
+        const from = Math.max(0, split - HOLD);
+        const w2 = knownMasks(text.slice(from), { tail: true, all, registry: reg });
+        const c = covered(text.length, [
+          ...w1.map(([x, y]): [number, number] => [x, Math.min(y, split)]),
+          ...w2.map(([x, y]): [number, number] => [x + from, y + from]),
+        ]);
+        if (whole.some((v, k) => v === 1 && c[k] === 0)) n++;
+      }
+      return n;
+    };
+    const texts = [`${b.repeat(8)}끝`, `말${b.repeat(10)}다`, `${b.repeat(3)}가${b.repeat(6)}`, b.repeat(12)];
+    for (const text of texts) expect(leaks(text, true), text).toBe(0);
+    // Without `all` (each search after the occurrence before) a window starting between occurrences leaves some.
+    expect(texts.some((text) => leaks(text, false) > 0)).toBe(true);
+    // The default, for every other caller, is unchanged.
+    expect(knownMasks(b.repeat(4), { registry: reg })).toEqual([[0, 96]]);
+    expect(knownMasks(`${b.repeat(3)}끝`, { tail: false, registry: reg })).toEqual([[0, 48]]);
+    expect(knownMasks(`${b.repeat(3)}끝`, { tail: false, all: true, registry: reg })).toEqual([[0, 72]]);
   });
 
   it("the newest words are held back in memory: not stored, shown masked (liveTail)", async () => {
@@ -1811,7 +1855,9 @@ describe("review r3 contracts (replan)", () => {
   it("a value stored before it is registered is masked by the rescrub, and the page gets the change", async () => {
     const filler = "앞에서 오래 이야기한 내용이에요. ".repeat(5);
     const prefix = "StoredPartialWord273";
-    const t = await start({ script: { texts: { 100: `${filler}${prefix} 그리고 ${"말".repeat(70)}` } } });
+    const t = await start({
+      script: { texts: { 100: `${filler}${prefix} 그리고 ${"말".repeat(HOLD + 6)}` } },
+    });
     const m = await t.create();
     const id = m.conversation.id;
     await t.upload(m, 1, piece(SPEECH(100)));
@@ -2060,8 +2106,8 @@ describe("review r4 contracts (replan 2)", () => {
   it("a value registered while recording, split between the stored words and the held ones, is masked on both sides", async () => {
     const value = "zzSYNTHseam273value!";
     expect(value).toHaveLength(20);
-    // 100 + 20 + 48 characters: the last 64 held — the value's first 4 characters stored, the rest held.
-    const text = `${"가".repeat(100)}${value}${"나".repeat(48)}`;
+    // 100 + 20 + (HOLD - 16) characters: the last HOLD held — the value's first 4 characters stored, the rest held.
+    const text = `${"가".repeat(100)}${value}${"나".repeat(HOLD - 16)}`;
     const t = await start({ script: { texts: { 100: text } } });
     const m = await t.create();
     const id = m.conversation.id;
@@ -2072,9 +2118,9 @@ describe("review r4 contracts (replan 2)", () => {
     registered(value);
     await t.app.storedRescrub!.idle();
     expect(stored()).toBe(`${"가".repeat(100)}${placeholder}`);
-    expect((await snapshot(t, id)).api).toBe(`${"가".repeat(100)}${placeholder}${"나".repeat(48)}`);
+    expect((await snapshot(t, id)).api).toBe(`${"가".repeat(100)}${placeholder}${"나".repeat(HOLD - 16)}`);
     await finishAll(t, m, 1);
-    expect(stored()).toBe(`${"가".repeat(100)}${placeholder}${"나".repeat(48)}`);
+    expect(stored()).toBe(`${"가".repeat(100)}${placeholder}${"나".repeat(HOLD - 16)}`);
   });
 
   it("a missing last upload is awaited, with no processing step", async () => {
@@ -2123,5 +2169,348 @@ describe("review r4 contracts (replan 2)", () => {
       after.endedAt! - after.startedAt,
       after.recordingEndedAt! - after.startedAt,
     ]).toEqual([30, 45_000, 30_000]);
+  });
+});
+
+/**
+ * Review round 5 of PR #274 (Codex's comparison, contract and follow-up tests, ported; the lengths that were 64 are
+ * `HOLD` now — 128 UTF-16 units). The oracle: `knownMasks` with `tail` over the whole raw text (reference 1), or over
+ * the stored words and the held ones for a value registered later (reference 2).
+ */
+describe("review r5 contracts (locked reference)", () => {
+  function register(value: string) {
+    knownSecrets.add(value);
+    closers.push(() => knownSecrets.remove(value));
+  }
+  function oracle(raw: string, values: string[]) {
+    const reg = new KnownSecrets();
+    for (const v of values) reg.add(v);
+    let at = 0;
+    let masked = "";
+    for (const [a, b] of knownMasks(raw, { tail: true, registry: reg })) {
+      masked += `${raw.slice(at, a)}[숨김]`;
+      at = b;
+    }
+    return masked + raw.slice(at);
+  }
+  /** What is stored while recording: all but the last `HOLD` units. */
+  const cut = (raw: string) => raw.slice(0, Math.max(0, raw.length - HOLD));
+  async function observation(t: Awaited<ReturnType<typeof start>>, id: string) {
+    const db = t.app
+      .meetings!.pieces(id)
+      .flatMap((p) => p.segments ?? [])
+      .map((x) => x.text)
+      .join("");
+    const api = (await t.segments(id)).map((x) => x.text).join("");
+    return { db, api };
+  }
+  const late = "DemoSeamRegistration";
+  async function lateCase() {
+    // Its first 4 characters stored, the rest held: `HOLD` units after them.
+    const raw = "가".repeat(15) + late + "나".repeat(HOLD - (late.length - 4));
+    const t = await start({ script: { texts: { 100: raw } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.storedRescrub!.idle();
+    expect(t.app.meetings!.pieces(id)[0]!.segments![0]!.text.endsWith("Demo")).toBe(true);
+    register(late);
+    return { t, m, id, raw, expected: oracle(raw, [late]) };
+  }
+
+  it("P1-2: a read right after registration masks the stored beginning and the held rest", async () => {
+    const { t, id, expected } = await lateCase();
+    const now = await observation(t, id);
+    expect(now.db).not.toContain("Demo");
+    await t.app.storedRescrub!.idle();
+    const settled = await observation(t, id);
+    expect([now.api, settled.api]).toEqual([expected, expected]);
+  });
+
+  it("P1-2: a stop right after registration (before the rescrub) stores the whole reference", async () => {
+    const { t, id, expected } = await lateCase();
+    const stop = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+    expect(stop.statusCode, stop.body).toBe(200);
+    await t.app.storedRescrub!.idle();
+    expect(await observation(t, id)).toEqual({ db: expected, api: expected });
+  });
+
+  it("P1-1: one 48-character value said twice in a row stays masked", async () => {
+    const b = "ABCDEFGHIJKLMNOPQRSTUVWX";
+    const value = b + b;
+    const a = value + b;
+    const end = `완료${"다".repeat(HOLD + 6)}`;
+    register(value);
+    const t = await start({ script: { texts: { 100: a, 101: b, 200: end } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    const now = await observation(t, id);
+    await t.finish(m, 2);
+    await t.idle();
+    const settled = await observation(t, id);
+    expect(oracle(a + b + end, [value])).toBe(`[숨김]${end}`);
+    for (const actual of [now.db, now.api, settled.db, settled.api]) expect(actual).not.toMatch(/[A-X]/);
+  });
+
+  it("P2: an exact 64-code-point value (surrogate pairs included) split at a piece boundary is covered", async () => {
+    const base = "𠮷野家𠮷原𠮷田𠮷山𠮷川𠮷井";
+    const lead = base + "a".repeat(60 - Array.from(base).length);
+    const value = `${lead}ZQwX`;
+    expect(Array.from(value)).toHaveLength(64);
+    register(value);
+    const t = await start({ script: { texts: { 100: lead, 101: "ZQwX", 200: "완료" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    const now = await observation(t, id);
+    await t.finish(m, 2);
+    await t.idle();
+    const settled = await observation(t, id);
+    const expected = oracle(`${value}완료`, [value]);
+    expect([now.api, settled.db, settled.api]).toEqual([expected, `${expected}말201`, `${expected}말201`]);
+  });
+
+  it("P2: the held split never cuts a surrogate pair", () => {
+    // 128 units of pairs kept whole; a split that would fall inside a pair keeps one unit more.
+    const astral = "𠮷".repeat(HOLD);
+    const at = holdSplit(`a${astral}`);
+    expect([at, `a${astral}`.length - at]).toEqual([HOLD * 2 + 1 - HOLD, HOLD]);
+    const shifted = `ab${"𠮷".repeat(HOLD)}`.slice(1);
+    const k2 = holdSplit(`x${shifted}`);
+    expect(`x${shifted}`.charCodeAt(k2) >= 0xdc00 && `x${shifted}`.charCodeAt(k2) <= 0xdfff).toBe(false);
+    const odd = `ab${"𠮷".repeat(HOLD / 2)}`;
+    const k = holdSplit(odd);
+    const c = odd.charCodeAt(k);
+    expect(c >= 0xdc00 && c <= 0xdfff).toBe(false);
+  });
+
+  it("P3: a store that rolls back keeps the words held before; the stop stores them", async () => {
+    const old = "이전 회의 발언이 남아야 합니다";
+    const t = await start({ script: { texts: { 100: old, 101: "계속", 200: "가".repeat(96) } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect((await observation(t, id)).api).toBe(old);
+    t.db.$client.exec(
+      "CREATE TEMP TRIGGER fail_accounting BEFORE UPDATE OF recorded_ms ON meetings BEGIN SELECT RAISE(ABORT,'test accounting failure'); END",
+    );
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    expect((await t.view(id)).status).toBe("stopped");
+    expect(await observation(t, id)).toEqual({ db: old, api: old });
+  });
+
+  it("P3: a stop that rolls back keeps the transcript; the next stop stores it", async () => {
+    const old = "이미 받아쓴 내용입니다";
+    const t = await start({ script: { texts: { 100: old } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    t.db.$client.exec(
+      "CREATE TEMP TRIGGER fail_stop BEFORE UPDATE OF status ON meetings WHEN NEW.status='stopped' BEGIN SELECT RAISE(ABORT,'test stop failure'); END",
+    );
+    const stop = () => t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+    expect((await stop()).statusCode).toBe(500);
+    t.db.$client.exec("DROP TRIGGER fail_stop");
+    const now = await observation(t, id);
+    expect((await stop()).statusCode).toBe(200);
+    const settled = await observation(t, id);
+    expect([now.api, settled.db, settled.api]).toEqual([old, old, old]);
+  });
+
+  type Case = { name: string; early: string[]; late?: string; during?: boolean; a: string; b: string };
+  const pre = "앞".repeat(HOLD + 22);
+  const end = "후".repeat(HOLD + 30);
+  const shared = "ExampleVendorKey";
+  const cases: Case[] = [
+    {
+      name: "common prefix",
+      early: [`${shared}CredentialOne`],
+      late: `${shared}CredentialTwo`,
+      a: shared,
+      b: "CredentialTwo",
+    },
+    {
+      name: "registration during store",
+      early: [],
+      late: "WindowRegistrationRemainingPortion",
+      during: true,
+      a: "WindowRegistration",
+      b: "RemainingPortion",
+    },
+    {
+      name: "65 candidates",
+      early: Array.from({ length: 65 }, (_, i) => `SharedExampleKeyProduct${String(i).padStart(2, "0")}`),
+      a: "SharedExampleKey",
+      b: "Product64",
+    },
+    {
+      name: "partial overlap",
+      early: ["ExampleAlphaXYZ", "XYZabcExampleOmega"],
+      a: "ExampleAlphaXYZabc",
+      b: "ExampleOmega",
+    },
+  ];
+  for (const c of cases)
+    it(`stored words while recording, the live API and the final rows vs the whole reference: ${c.name}`, async () => {
+      for (const value of c.early) register(value);
+      const s = scripted({ texts: { 100: pre + c.a, 101: c.b, 200: end } });
+      let calls = 0;
+      const t = await start({
+        runner: {
+          ...s.runner,
+          async transcribe(job, sig) {
+            const result = await s.runner.transcribe(job, sig);
+            if (++calls === 2 && c.during) register(c.late!);
+            return result;
+          },
+        },
+      });
+      const m = await t.create();
+      const id = m.conversation.id;
+      await t.upload(m, 1, piece(SPEECH(100)));
+      await t.idle();
+      let snap = await observation(t, id);
+      expect(snap.api).toBe(oracle(pre + c.a, c.early));
+      expect(snap.db).toBe(cut(pre + c.a));
+      if (c.late && !c.during) {
+        register(c.late);
+        await t.app.storedRescrub!.idle();
+      }
+      await t.upload(m, 2, piece(SPEECH(200)));
+      await t.idle();
+      const values = c.late ? [...c.early, c.late] : c.early;
+      const expected = oracle(pre + c.a + c.b + end, values);
+      snap = await observation(t, id);
+      expect(snap.db).toBe(expected.slice(0, -HOLD));
+      expect(snap.api).toBe(expected);
+      await t.finish(m, 2);
+      await t.idle();
+      const complete = oracle(`${pre + c.a + c.b + end}말201`, values);
+      expect(await observation(t, id)).toEqual({ db: complete, api: complete });
+    });
+
+  it("a cut-off tail across pieces: the stored words, liveTail, and after 회의 종료", async () => {
+    const value = "FirstPortionExampleMiddleUnsaid";
+    const a = `${pre}FirstPortion`;
+    const b = "ExampleMiddle";
+    register(value);
+    const t = await start({ script: { texts: { 100: a, 101: b } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 2, piece([[0, 30_000]]));
+    await t.idle();
+    const expected = oracle(a + b, [value]);
+    expect(await observation(t, id)).toEqual({ db: cut(a + b), api: expected });
+    expect((await t.finish(m, 2)).statusCode).toBe(200);
+    await t.idle();
+    expect(await observation(t, id)).toEqual({ db: expected, api: expected });
+  });
+
+  it("two stored rows change version together; a held-only registration comes with liveTail, unversioned", async () => {
+    // (Values of their own: the registry is the process's, and other tests' values stay registered.)
+    const a = "sampleVersionR5C273";
+    const b = "sampleVersionR5D273";
+    const npw = "NewPartialWordR5x273";
+    const t = await start({ script: { texts: { 100: a, 101: b, 200: "후".repeat(HOLD + 80) + npw } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    for (const seq of [1, 2]) {
+      await t.upload(m, seq, piece(SPEECH(seq * 100)));
+      await t.idle();
+    }
+    const v = (await t.view(id)).version;
+    register(a + b);
+    await t.app.storedRescrub!.idle();
+    const updated = await t.transcript(id, v);
+    expect(updated.pieces.map((p) => p.seq)).toEqual([1, 2]);
+    register(`${npw}RestOfExample`);
+    await t.app.storedRescrub!.idle();
+    const delta = await t.transcript(id, updated.version);
+    expect(delta.version).toBe(updated.version);
+    expect(delta.pieces).toEqual([]);
+    expect(delta.liveTail?.map((l) => l.text).join("")).toBe(`${"후".repeat(HOLD - npw.length)}[숨김]`);
+  });
+
+  it("a 64-character literal said across three units matches the whole text at each upload", async () => {
+    const value = `${"Code1234".repeat(7)}GoodTail`;
+    expect(value.length).toBe(64);
+    register(value);
+    const t = await start({
+      script: {
+        texts: {
+          100: pre + value.slice(0, 5),
+          101: value.slice(5, 18),
+          200: value.slice(18, 40),
+          201: value.slice(40),
+          300: end,
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    for (const [seq, raw] of [
+      [1, pre + value.slice(0, 5)],
+      [2, pre + value.slice(0, 40)],
+      [3, pre + value + end],
+    ] as const) {
+      await t.upload(m, seq, piece(SPEECH(seq * 100)));
+      await t.idle();
+      const snap = await observation(t, id);
+      expect(snap.api).toBe(oracle(raw, [value]));
+      // Stored: all but the last HOLD units, masked with the whole joined text.
+      expect(snap.db).toBe(seq < 3 ? cut(raw) : oracle(raw, [value]).slice(0, -HOLD));
+    }
+    await t.finish(m, 3);
+    await t.idle();
+    const full = oracle(`${pre + value + end}말301`, [value]);
+    expect(await observation(t, id)).toEqual({ db: full, api: full });
+  });
+
+  it("P3: a 30-second recording whose last upload took 15 s shows 30 seconds once closed", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    t.clock.t += 30_000; // the microphone stopped
+    t.clock.t += 15_000; // the browser's queue drains before 회의 종료
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.finish(m, 1);
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.recordedSeconds, v.recordingEndedAt! - v.startedAt, v.endedAt! - v.startedAt]).toEqual([
+      30, 30_000, 45_000,
+    ]);
+  });
+
+  it("not a defect (locked reference 2): a value registered later cannot be found under another value's mask", async () => {
+    const old = "VendorKeyAlpha";
+    const next = "AlphaExtraBeta";
+    const raw = `${old}ExtraBeta${"다".repeat(HOLD + 6)}`;
+    register(old);
+    const t = await start({ script: { texts: { 100: raw } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    register(next);
+    await t.app.storedRescrub!.idle();
+    await t.finish(m, 1);
+    await t.idle();
+    // `Alpha` is under the first mask: as the rescrub of every table, the later value is not seen there.
+    const o = await observation(t, id);
+    expect(o.db.startsWith("[숨김]ExtraBeta")).toBe(true);
+    expect(o.db).not.toContain(old);
   });
 });

@@ -417,9 +417,9 @@ export class MeetingService {
       status: m.status,
       startedAt: m.startedAt,
       endedAt: m.endedAt,
-      // The recording's own end: 회의 종료, or the stop — fixed while the last steps still run (review r4).
-      recordingEndedAt:
-        m.finishRequestedAt ?? (m.status === "stopped" || m.status === "failed" ? m.endedAt : null),
+      // Once the recording is closed: its start plus what was recorded (the pieces' decoded length) — not when 회의 종료
+      // arrived, which waits for the last upload (review r5).
+      recordingEndedAt: m.status === "recording" ? null : m.startedAt + m.recordedMs,
       recordedSeconds: Math.round(m.recordedMs / 100) / 10,
       expectedLastSeq: m.expectedLastSeq,
       pieces: {
@@ -675,6 +675,8 @@ export class MeetingService {
 
   /** After a stop committed: its step stopped, its untranscribed sound gone. */
   private afterStop(conversationId: string, code: MeetingCode): void {
+    // Its held words were stored by the stop's own transaction (committed now).
+    this.held.delete(conversationId);
     if (this.current?.meetingId === conversationId && !this.current.stop.signal.aborted)
       this.current.stop.abort();
     this.discardFiles(conversationId);
@@ -703,8 +705,8 @@ export class MeetingService {
 
   /** Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). */
   private flushHeld(meetingId: string): void {
+    // Memory is left as it is: the caller forgets the held words once this transaction committed (review r5).
     const held = this.held.get(meetingId);
-    this.held.delete(meetingId);
     if (!held?.parts.length) return;
     const r = maskStream(held, [], true);
     this.appendWords(r.writes, this.bump(meetingId), this.now());
@@ -717,17 +719,42 @@ export class MeetingService {
   }
 
   /**
-   * A value registered (synchronously, before any rescrub touches the rows): every meeting's held characters judged
-   * with its stored words before them, the ranges found inside them kept with them.
+   * A value registered (reference 2 of meetings/redact.ts), synchronously, before any rescrub touches the rows: for
+   * every meeting holding words back, the last `HOLD` units of its stored words and its held words are judged as one
+   * text — the stored side masked in the database right here (its rows' and the meeting's versions up), the held side
+   * kept with the held words once that committed. A read or a stop right after can no longer show either.
    */
   private registered(): void {
-    for (const [id, held] of this.held) {
+    for (const [id, held] of [...this.held]) {
       if (!held.parts.length) continue;
-      const before = this.pieces(id)
-        .flatMap((p) => p.segments ?? [])
-        .map((x) => x.text)
-        .join("");
-      this.held.set(id, markHeld(held, before));
+      try {
+        const next = this.o.db.$client
+          .transaction(() => {
+            const rows = this.pieces(id);
+            const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
+            const r = markHeld(held, texts);
+            if (r.stored.some((x, i) => x !== texts[i])) {
+              const v = this.bump(id);
+              const t = this.now();
+              let k = 0;
+              for (const p of rows) {
+                const segs = (p.segments ?? []).map((x) => ({ ...x, text: r.stored[k++]! }));
+                if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+                this.o.db
+                  .update(meetingPieces)
+                  .set({ segments: segs, version: v, updatedAt: t })
+                  .where(eq(meetingPieces.id, p.id))
+                  .run();
+              }
+            }
+            return r.held;
+          })
+          .immediate();
+        if (this.held.get(id) === held) this.held.set(id, next);
+      } catch (e) {
+        // The rescrub still masks the stored words, and every read the held ones; nothing is given back.
+        logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
+      }
     }
   }
 
@@ -1064,6 +1091,8 @@ export class MeetingService {
           }
         })
         .immediate();
+      // Its held words went in with the meeting's end (committed now).
+      if (ended) this.held.delete(m.conversationId);
       if (ended)
         logEvent(this.o.log, "info", "meeting.ended", {
           conversationId: m.conversationId,
@@ -1365,7 +1394,10 @@ export class MeetingService {
   ): boolean {
     void _prev;
     const t = this.now();
-    return this.o.db.$client
+    // The new held words replace the old ones only once this transaction committed (review r5): a step that fails
+    // and rolls back keeps the words held before.
+    let held: Held | undefined;
+    const ok = this.o.db.$client
       .transaction(() => {
         const m = this.get(meetingId);
         if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
@@ -1386,7 +1418,7 @@ export class MeetingService {
           .where(eq(meetingPieces.id, row.id))
           .run();
         this.appendWords(r.writes, v, t);
-        this.held.set(meetingId, r.held);
+        held = r.held;
         if (!append && set.durationMs !== undefined)
           this.o.db
             .update(meetings)
@@ -1396,6 +1428,8 @@ export class MeetingService {
         return true;
       })
       .immediate();
+    if (ok && held) this.held.set(meetingId, held);
+    return ok;
   }
 
   /** The speakers of the window ending at this piece's end (its last 180 s): Nemotron, then the numbers carried over. */
