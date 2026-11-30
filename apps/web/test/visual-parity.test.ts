@@ -1472,3 +1472,30 @@ describe("review 13: marker groups, emphasis and part ends in the carry-over, a 
     }
   });
 });
+
+describe("review 14: a table row's cells past the header's count are not shown", () => {
+  it("their `[n]` is no chip and no marker — no note for an answer without sources", () => {
+    const t = "| 가 | 나 |\n|---|---|\n| 값 | 사실 | 숨은[1] |";
+    const parts = [{ type: "text", text: t }] as MessagePart[];
+    expect(citationNote("r", parts, { forRun: () => [] } as never)).toBeUndefined();
+    expect(shownMarkers(t)).toEqual([]);
+    const html = renderToStaticMarkup(
+      createElement(Markdown, {
+        text: t,
+        visual: true,
+        cite: {
+          numbers: new Set([1]),
+          markers: [{ start: t.indexOf("[1]"), end: t.indexOf("[1]") + 3, n: 1 }],
+          missing: [],
+          markId: "r",
+          render: () => createElement("sup", { "data-chip": "yes" }),
+        } as never,
+      }),
+    );
+    expect(html).not.toContain("숨은");
+    expect(html).not.toContain("data-chip");
+    // A cell within the header's count still is one.
+    const ok = "| 가 | 나 |\n|---|---|\n| 값 | 사실[1] |";
+    expect(shownMarkers(ok).map((m) => m.n)).toEqual([1]);
+  });
+});

@@ -91,8 +91,14 @@ export function blockPieces(tree: Nodes, base: number): Piece[] {
       ...(boundary === "row" ? { row: true as const } : {}),
     });
   const rowIndex = new Map<Nodes, number>();
+  const rowCells = new Map<Nodes, number>();
   const walk = (n: Nodes, link: boolean, url: string | undefined) => {
-    if (n.type === "table") n.children.forEach((r, k) => rowIndex.set(r, k));
+    if (n.type === "table") {
+      n.children.forEach((r, k) => rowIndex.set(r, k));
+      // A row's cells past the header's count are not drawn (as the renderer does): never shown (review 14).
+      const cols = n.children[0]?.children.length ?? 0;
+      for (const r of n.children) rowCells.set(r, cols);
+    }
     const s = n.position?.start.offset;
     const e = n.position?.end.offset;
     if (
@@ -135,9 +141,10 @@ export function blockPieces(tree: Nodes, base: number): Piece[] {
       out.push({ start: base + s, end: base + e, value: n.value, link, code: true });
       return;
     }
-    if ("children" in n)
-      for (const c of n.children)
-        walk(c as Nodes, link || LINKISH.has(n.type), n.type === "link" ? n.url : url);
+    if ("children" in n) {
+      const kids = n.type === "tableRow" ? n.children.slice(0, rowCells.get(n)) : n.children;
+      for (const c of kids) walk(c as Nodes, link || LINKISH.has(n.type), n.type === "link" ? n.url : url);
+    }
   };
   walk(tree, false, undefined);
   return out.sort((a, b) => a.start - b.start);

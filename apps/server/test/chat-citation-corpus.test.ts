@@ -15,6 +15,7 @@ import { CHAT_CITATION_CORPUS } from "./fixtures/chat-citation-corpus.js";
  * #265 review 11 (one marker set — the chips): an autolink's `<https://x.test/[2]>` is no marker any more.
  * #265 review 13 (sentence ends on the visible text, part by part): a marker that ends a table's last cell (`32%[1] |`)
  * ends its line as shown, so it is a sentence-end marker now.
+ * #265 review 14: a row's cells past the header's count are not shown (`숨은[1]` in a 2-column table) — no marker.
  */
 describe("chat citation check is unchanged by the report's Markdown (#233)", () => {
   it("gives the same units, markers and missing ranges on the corpus", () => {

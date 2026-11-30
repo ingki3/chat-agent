@@ -239,24 +239,16 @@ exports[`chat citation check is unchanged by the report's Markdown (#233) > give
     ],
   },
   {
-    "ends": [
-      {
-        "end": 36,
-        "n": 1,
-        "start": 33,
-      },
-    ],
-    "markers": [
-      {
-        "end": 36,
-        "n": 1,
-        "start": 33,
-      },
-    ],
+    "ends": [],
+    "markers": [],
     "missing": [
       {
         "end": 19,
         "start": 0,
+      },
+      {
+        "end": 38,
+        "start": 20,
       },
     ],
     "plain": [
