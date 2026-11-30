@@ -601,8 +601,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     compactOnce(opts.db!, app.log);
     const storedRescrub = new StoredRescrub(opts.db!, {
       log: app.log,
-      // 회의록 모드 (#273): a meeting's words not stored yet are judged after its stored ones.
-      meetingTail: (id) => app.meetings?.heldRaw(id),
+      // 회의록 모드 (#273): each meeting masked whole, the words it holds back included.
+      meetings: { remask: (id, o) => app.meetings?.remask(id, o) ?? false },
       ...opts.rescrub,
     });
     app.decorate("storedRescrub", storedRescrub);

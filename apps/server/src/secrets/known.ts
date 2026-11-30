@@ -315,6 +315,27 @@ function pieces(value: string | undefined | null): string[] {
   return out;
 }
 
+/**
+ * Every occurrence of `l` in `hay`, overlapping ones too, in one left-to-right KMP pass (`fail`: `l`'s failure
+ * table) — linear in `hay` whatever `l` repeats (`knownMasks` with `all`, #273).
+ */
+function eachOccurrence(hay: string, l: string, fail: Int32Array, at: (start: number) => void): void {
+  if (!l) return;
+  // Nothing before the first occurrence can be one (the native search skips there; most values are not in a text).
+  const first = hay.indexOf(l);
+  if (first < 0) return;
+  let q = 0;
+  for (let k = first; k < hay.length; k++) {
+    const ch = hay.charCodeAt(k);
+    while (q > 0 && l.charCodeAt(q) !== ch) q = fail[q - 1]!;
+    if (l.charCodeAt(q) === ch) q++;
+    if (q === l.length) {
+      at(k - l.length + 1);
+      q = fail[q - 1]!;
+    }
+  }
+}
+
 /** KMP failure function: for each prefix length, the longest proper border. */
 function failure(p: string): Int32Array {
   const f = new Int32Array(p.length);
@@ -800,8 +821,23 @@ function scanCore(
   // Raw matches: every complete one, and one the text ends inside (the longest such suffix, by KMP).
   for (const sec of m.secrets) {
     const l = sec.raw;
-    for (let at = text.indexOf(l); at !== -1; at = text.indexOf(l, at + (all ? 1 : l.length)))
-      found.push([at, at + l.length]);
+    if (!all)
+      for (let at = text.indexOf(l); at !== -1; at = text.indexOf(l, at + l.length))
+        found.push([at, at + l.length]);
+    else {
+      // Every occurrence, overlapping ones too, in one KMP pass (linear); a run of overlapping ones is one range.
+      let from = -1;
+      let to = -1;
+      eachOccurrence(text, l, sec.fail, (at) => {
+        if (from >= 0 && at <= to) to = at + l.length;
+        else {
+          if (from >= 0) found.push([from, to]);
+          from = at;
+          to = at + l.length;
+        }
+      });
+      if (from >= 0) found.push([from, to]);
+    }
     let q = 0;
     for (let k = Math.max(0, n - l.length + 1); k < n; k++) {
       const ch = text.charCodeAt(k);
@@ -826,7 +862,10 @@ function scanCore(
     const find = (hay: string, l: string, fail: Int32Array, ratio: number) => {
       // Non-overlapping occurrences (one inside another adds nothing: it is masked with it). A match ends where its
       // last character ends (round 27: not at the next one — the line break after a token stays).
-      for (let at = hay.indexOf(l); at !== -1; at = hay.indexOf(l, at + (all ? 1 : l.length))) {
+      const starts: number[] = [];
+      if (!all) for (let at = hay.indexOf(l); at !== -1; at = hay.indexOf(l, at + l.length)) starts.push(at);
+      else eachOccurrence(hay, l, fail, (at) => starts.push(at));
+      for (const at of starts) {
         // The core plus the few characters around it that mix its bits with its neighbours' (base64 edges,
         // padding): up to 3 on each side, of the encoding's own alphabet.
         let a = at;

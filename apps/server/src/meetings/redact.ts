@@ -10,9 +10,11 @@ import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "
  *    never less masked than the whole text: an occurrence of up to `HOLD` units lies whole inside the first window
  *    it is complete in, where it is found whatever else is found around it.
  * 2. A value registered while or after the meeting was said: the stored words (masked text — what an earlier mask
- *    hides cannot be seen under) and the held words, as the app's rescrub of every other table does. Registering
- *    judges, in its own synchronous step, the last `HOLD` units of the stored words with the held ones: the stored
- *    side is masked in the database at once (versions up), the held side in memory.
+ *    hides cannot be seen under) and the held words, as the app's rescrub of every other table does. One function
+ *    decides it (`maskMeeting`, replan 3): ALL the meeting's stored words in speech order and its held words joined,
+ *    `knownMasks` with `all` and `tail` once, the union applied to both — decided first, substituted after. It runs
+ *    (a) when a value is registered, synchronously (the database written at once), (b) in the background rescrub,
+ *    and (c) on every read of the transcript (if a write failed or is late, nothing shows plain).
  *
  * **Hold-back tail:** the last `HOLD` UTF-16 code units of a meeting's words (never splitting a surrogate pair) are
  * not stored yet; they stay in this process's memory as Whisper gave them (`Held`). Each new unit is joined to them
@@ -28,12 +30,15 @@ import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "
  */
 export const HOLD = 128;
 
-/** Where to split `text` to keep its last `HOLD` code units — never inside a surrogate pair (then one more is kept). */
+/**
+ * Where to split `text` to keep at most its last `HOLD` code units — never inside a surrogate pair: then the whole
+ * pair is stored and one unit fewer held (review r6), so a restart never loses more than `HOLD` units.
+ */
 export function holdSplit(text: string): number {
   let at = Math.max(0, text.length - HOLD);
   if (at > 0 && at < text.length) {
     const c = text.charCodeAt(at);
-    if (c >= 0xdc00 && c <= 0xdfff) at--;
+    if (c >= 0xdc00 && c <= 0xdfff) at++;
   }
   return at;
 }
@@ -139,32 +144,35 @@ export function maskTexts(texts: readonly string[], ranges: readonly Range[]): s
 }
 
 /**
- * A value registered while recording (reference 2): the last `HOLD` units of the stored words (`stored`, as stored,
- * in speech order) and the held words judged as one text. Returns the stored texts masked further (the database is
- * written with them in the same synchronous step) and the held words with the ranges found inside them.
+ * Reference 2 (replan 3): a meeting's stored words (`stored`, every segment in speech order, as stored) and its held
+ * words joined, `knownMasks` with `all` and `tail` once; the union — with the masks already known in the held words —
+ * applied to both: the stored texts masked further (never given back) and the held words with every range inside
+ * them. Decided over the whole text first, substituted after.
  */
-export function markHeld(
-  held: Held,
+export function maskMeeting(
   stored: readonly string[],
+  held: Held | undefined,
   registry: KnownSecrets = knownSecrets,
-): { stored: string[]; held: Held } {
-  const all = stored.join("");
-  const from = holdSplit(all);
-  const before = all.slice(from);
-  const raw = held.parts.map((p) => p.raw).join("");
-  const found = knownMasks(before + raw, { tail: true, all: true, registry });
-  const storedRanges = found
-    .filter(([a]) => a < before.length)
-    .map(([a, b]) => ({ a: a + from, b: Math.min(b, before.length) + from, marker: true }));
-  const heldRanges = found
-    .filter(([, b]) => b > before.length)
-    .map(([a, b]) => ({
-      a: Math.max(a, before.length) - before.length,
-      b: b - before.length,
-      marker: a >= before.length,
-    }));
-  return {
-    stored: storedRanges.length ? maskTexts(stored, storedRanges) : [...stored],
-    held: { parts: held.parts, masks: merge([...held.masks, ...heldRanges]) },
-  };
+): { stored: string[]; held: Held | undefined } {
+  const before = stored.join("");
+  const raw = held?.parts.map((p) => p.raw).join("") ?? "";
+  const n = before.length;
+  const found = merge([
+    ...knownMasks(before + raw, { tail: true, all: true, registry }).map(([a, b]) => ({
+      a,
+      b,
+      marker: true,
+    })),
+    ...(held?.masks ?? []).map((r) => ({ a: r.a + n, b: r.b + n, marker: r.marker })),
+  ]);
+  const storedRanges = found.filter((r) => r.a < n).map((r) => ({ ...r, b: Math.min(r.b, n) }));
+  const next = held
+    ? {
+        parts: held.parts,
+        masks: found
+          .filter((r) => r.b > n)
+          .map((r) => ({ a: Math.max(r.a, n) - n, b: r.b - n, marker: r.marker && r.a >= n })),
+      }
+    : undefined;
+  return { stored: storedRanges.length ? maskTexts(stored, storedRanges) : [...stored], held: next };
 }

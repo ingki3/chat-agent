@@ -26,6 +26,8 @@ export type RecorderState = {
   nearLimit: boolean;
   /** A fixed code of why it ended other than by 회의 종료 (`meeting_upload_failed`, `meeting_mic_lost`, …). */
   endCode: string | null;
+  /** When the recording stopped taking sound (회의 종료, the limit, a failure): its shown length stops there. */
+  closedAt: number | null;
 };
 
 /** Why this browser cannot record a meeting (a Korean sentence), or null when it can. */
@@ -89,6 +91,7 @@ class Recording {
       uploaded: 0,
       nearLimit: false,
       endCode: null,
+      closedAt: null,
     };
     for (const t of stream.getAudioTracks())
       t.addEventListener("ended", () => {
@@ -201,7 +204,7 @@ class Recording {
       // already stopped
     }
     this.release();
-    this.set({ phase: "failed", endCode: "meeting_upload_failed" });
+    this.set({ phase: "failed", endCode: "meeting_upload_failed", closedAt: this.s.closedAt ?? Date.now() });
     void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
   }
 
@@ -211,7 +214,7 @@ class Recording {
    */
   async finish(code: string | null = null): Promise<void> {
     if (this.s.phase !== "recording" || this.abandoned) return;
-    this.set({ phase: "finishing", endCode: code });
+    this.set({ phase: "finishing", endCode: code, closedAt: Date.now() });
     clearTimeout(this.timer);
     for (const t of this.limitTimers) clearTimeout(t);
     this.lastSeq = this.s.pieces;

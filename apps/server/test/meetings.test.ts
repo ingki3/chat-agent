@@ -26,12 +26,13 @@ import { meetingPieces, meetings } from "../src/db/schema.js";
 import { placeSegments, quietestCut, readWavPcm, wavOf, RATE } from "../src/meetings/pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type Turn } from "../src/meetings/speakers.js";
 import { isWebm, type MeetingLimits } from "../src/meetings/service.js";
-import { HOLD, holdSplit, markHeld, maskStream, renderHeld } from "../src/meetings/redact.js";
+import { HOLD, holdSplit, maskMeeting, maskStream, renderHeld, type Held } from "../src/meetings/redact.js";
 import { fixtureMeetingRunner } from "../src/meetings/fixture.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { KnownSecrets, knownMasks, knownSecrets } from "../src/secrets/known.js";
 import { createFamily, PW, shareWithShared, type Family } from "./helpers/permission-matrix.js";
+import { meterWork } from "./helpers/work-meter.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -1725,7 +1726,7 @@ describe("review r3 contracts (replan)", () => {
     // (At least 8 characters of it: as `knownMasks` with `tail`, a shorter beginning at the very end is not masked.)
     const c0 = maskStream(undefined, [{ rowId: "r1", index: 0, raw: `말 ${late.slice(0, 9)}` }], false, reg);
     reg.add(late);
-    const marked = markHeld(c0.held, ["앞에 저장된 말 "], reg);
+    const marked = maskMeeting(["앞에 저장된 말 "], c0.held, reg) as { stored: string[]; held: Held };
     expect(marked.stored).toEqual(["앞에 저장된 말 "]);
     expect(
       renderHeld(marked.held, reg)
@@ -1740,7 +1741,7 @@ describe("review r3 contracts (replan)", () => {
     const d0 = maskStream(undefined, [{ rowId: "r1", index: 0, raw: "x" }], false, reg);
     d0.held.parts[0]!.raw = seam.slice(4);
     reg.add(seam);
-    expect(markHeld(d0.held, ["저장 ", seam.slice(0, 4)], reg).stored).toEqual(["저장 ", "[숨김]"]);
+    expect(maskMeeting(["저장 ", seam.slice(0, 4)], d0.held, reg).stored).toEqual(["저장 ", "[숨김]"]);
   });
 
   it("knownMasks `all`: windows overlapping by HOLD are never less masked than the whole text (self-overlapping values)", () => {
@@ -2512,5 +2513,290 @@ describe("review r5 contracts (locked reference)", () => {
     const o = await observation(t, id);
     expect(o.db.startsWith("[숨김]ExtraBeta")).toBe(true);
     expect(o.db).not.toContain(old);
+  });
+});
+
+/**
+ * Review round 6 of PR #274 and replan 3 (Codex's regression and mask tests, ported): a value registered while
+ * recording is judged over the whole meeting (`maskMeeting`) — at registration, in the rescrub and at every read.
+ */
+describe("review r6 contracts (replan 3)", () => {
+  function register(value: string) {
+    knownSecrets.add(value);
+    closers.push(() => knownSecrets.remove(value));
+  }
+  function oracle(raw: string, values: string[]) {
+    const reg = new KnownSecrets();
+    for (const v of values) reg.add(v);
+    let at = 0;
+    let masked = "";
+    for (const [a, b] of knownMasks(raw, { tail: true, registry: reg })) {
+      masked += `${raw.slice(at, a)}[숨김]`;
+      at = b;
+    }
+    return masked + raw.slice(at);
+  }
+  async function observation(t: Awaited<ReturnType<typeof start>>, id: string) {
+    const db = t.app
+      .meetings!.pieces(id)
+      .flatMap((p) => p.segments ?? [])
+      .map((x) => x.text)
+      .join("");
+    const api = (await t.segments(id)).map((x) => x.text).join("");
+    return { db, api };
+  }
+
+  it("a late registration covers its first occurrence even across the start of the stored words' last 128 units", async () => {
+    const block = "ABCDEFGH";
+    const value = block.repeat(2);
+    const raw = `서두${block.repeat(4)}${"나".repeat(232)}`;
+    const t = await start({ script: { texts: { 100: raw } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.storedRescrub!.idle();
+    const before = await observation(t, id);
+    expect(before.api).toBe(raw);
+    expect(before.db).toContain(block.repeat(3));
+    expect(oracle(raw, [value]).startsWith("서두[숨김]")).toBe(true);
+    register(value);
+    const immediate = await observation(t, id);
+    await t.app.storedRescrub!.idle();
+    const settled = await observation(t, id);
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+    const stopped = await observation(t, id);
+    for (const v of [immediate.db, immediate.api, settled.db, settled.api, stopped.db, stopped.api])
+      expect(v.startsWith("서두[숨김]")).toBe(true);
+    expect(stopped.db).not.toContain(block);
+  });
+
+  it("an interrupted recording loses at most 128 UTF-16 units, never splitting a pair", async () => {
+    const raw = `서두𠮷${"가".repeat(127)}`;
+    const t = await start({ script: { texts: { 100: raw } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect((await observation(t, id)).api).toBe(raw);
+    await t.app.close();
+    closers.pop();
+    const t2 = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    const stopped = await observation(t2, id);
+    expect((await t2.view(id)).status).toBe("stopped");
+    // The pair is stored whole (`서두𠮷`); 127 units were held and lost.
+    expect(stopped.db).toBe("서두𠮷");
+    expect(raw.length - stopped.db.length).toBeLessThanOrEqual(HOLD);
+  });
+
+  it("a write failure at registration stops the meeting; reads mask the value meanwhile", async () => {
+    const value = "DemoSeamRegistrationR6";
+    const raw = `서두${value}${"다".repeat(HOLD - (value.length - 4))}`;
+    const t = await start({ script: { texts: { 100: raw } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.storedRescrub!.idle();
+    t.db.$client.exec(
+      "CREATE TEMP TRIGGER fail_registration BEFORE UPDATE OF segments ON meeting_pieces BEGIN SELECT RAISE(ABORT,'injected local write failure'); END",
+    );
+    register(value);
+    t.db.$client.exec("DROP TRIGGER fail_registration");
+    const now = await observation(t, id);
+    expect(now.api).not.toContain(value.slice(0, 4));
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.status, v.errorCode]).toEqual(["stopped", "meeting_storage_failed"]);
+    const after = await observation(t, id);
+    expect([after.db.includes(value), after.api.includes(value), after.db.startsWith("서두")]).toEqual([
+      false,
+      false,
+      true,
+    ]);
+  });
+
+  it("a closed recording's decoded length counts at once, while its words are still being transcribed", async () => {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const s = scripted();
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async transcribe(job, signal) {
+          enter();
+          await gate;
+          return s.runner.transcribe(job, signal);
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    t.clock.t += 30_000;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await entered;
+    let during: MeetingView;
+    try {
+      await t.finish(m, 1);
+      during = await t.view(id);
+    } finally {
+      release();
+    }
+    await t.idle();
+    const after = await t.view(id);
+    expect([during.recordedSeconds, during.recordingEndedAt! - during.startedAt]).toEqual([30, 30_000]);
+    expect([after.recordedSeconds, after.recordingEndedAt! - after.startedAt]).toEqual([30, 30_000]);
+  });
+
+  it("knownMasks: the default equals `all: false`; `all` covers every literal occurrence", () => {
+    const keys = ["bananana", "나다라마바사아자차", "𠮷野".repeat(6), "오후+3시 비밀번호", "ABAB".repeat(16)];
+    const a = new KnownSecrets();
+    for (const k of keys) a.add(k);
+    let seed = 273;
+    const pick = (n: number) => (seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) % n;
+    const pool = [
+      ...keys,
+      ...keys.map((k) => k.slice(0, -2)),
+      ...keys.map((k) => Buffer.from(k).toString("base64")),
+      ...keys.map(encodeURIComponent),
+      " 앞뒤 ",
+      "anana",
+      "ABAB",
+      "\\u0123",
+    ];
+    for (let i = 0; i < 300; i++) {
+      const s = Array.from({ length: 9 }, () => pool[pick(pool.length)]!).join("");
+      for (const tail of [false, true]) {
+        const before = knownMasks(s, { registry: a, tail });
+        expect(knownMasks(s, { registry: a, tail, all: false })).toEqual(before);
+        const every = knownMasks(s, { registry: a, tail, all: true });
+        for (const [l, r] of before) expect(every.some(([x, y]) => x <= l && y >= r)).toBe(true);
+        for (const k of keys)
+          for (let j = s.indexOf(k); j >= 0; j = s.indexOf(k, j + 1))
+            expect(every.some(([x, y]) => x <= j && y >= j + k.length)).toBe(true);
+      }
+    }
+  });
+
+  it("every cut of a 64-astral-code-point value stays masked, the live tail included", () => {
+    const key = Array.from({ length: 64 }, (_, i) => String.fromCodePoint(0x20000 + i)).join("");
+    const r = new KnownSecrets();
+    r.add(key);
+    for (let i = 1; i <= 63; i++) {
+      const head = maskStream(
+        undefined,
+        [{ rowId: "0", index: 0, raw: "앞".repeat(140) + key.slice(0, i * 2) }],
+        false,
+        r,
+      );
+      const second = maskStream(
+        head.held,
+        [{ rowId: "1", index: 0, raw: key.slice(i * 2) + "뒤".repeat(140) }],
+        false,
+        r,
+      );
+      const stored = [...head.writes, ...second.writes].map((w) => w.text).join("");
+      expect(stored).toBe(`${"앞".repeat(140)}[숨김]${"뒤".repeat(12)}`);
+      const expected = stored + "뒤".repeat(128);
+      expect(
+        stored +
+          renderHeld(second.held, r)
+            .map((w) => w.text)
+            .join(""),
+      ).toBe(expected);
+      expect(
+        stored +
+          maskStream(second.held, [], true, r)
+            .writes.map((w) => w.text)
+            .join(""),
+      ).toBe(expected);
+    }
+  });
+
+  it("knownMasks `all` stays linear: a self-repeating value in ~30k characters, ×8 costs about ×8", () => {
+    const count = (m: number, n: number, all: boolean) => {
+      const reg = new KnownSecrets();
+      reg.add("A".repeat(m));
+      reg.matcher();
+      const s = "A".repeat(n);
+      let out: [number, number][] = [];
+      const work = meterWork(() => {
+        out = knownMasks(s, { all, registry: reg });
+      });
+      expect(out).toEqual([[0, n]]);
+      return work;
+    };
+    for (const all of [false, true]) {
+      const fixed = [4096, 32_768].map((n) => count(64, n, all));
+      const scaled = [2048, 16_384].map((n) => count(n, n * 2, all));
+      const within = [100, 800].map((n) => count(n, n * 2, all));
+      expect(fixed[1]! / fixed[0]!).toBeLessThan(10);
+      expect(scaled[1]! / scaled[0]!).toBeLessThan(10);
+      expect(within[1]! / within[0]!).toBeLessThan(10);
+    }
+    // A meeting-sized text (~30k characters) of speech and a self-repeating value said many times.
+    const b = "ABCDEFGHIJKLMNOPQRSTUVWX";
+    const reg = new KnownSecrets();
+    reg.add(b + b);
+    reg.matcher();
+    const text = (k: number) => Array.from({ length: k }, (_, i) => `발언 ${i} ${b.repeat(3)} `).join("");
+    const w1 = meterWork(() => void knownMasks(text(380), { all: true, tail: true, registry: reg }));
+    const w8 = meterWork(() => void knownMasks(text(380 * 8), { all: true, tail: true, registry: reg }));
+    expect(text(380).length).toBeGreaterThan(29_000);
+    expect(w8 / w1).toBeLessThan(10);
+  });
+
+  it("a read of a two-hour transcript (masked whole at every read) is cheap", async () => {
+    const value = "zzSYNTHtwohour273value";
+    register(value);
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    // 240 pieces of 30 s, ten segments each: about 36 000 characters.
+    const words = "회의에서 오간 평범한 문장이에요 ";
+    t.db.$client.transaction(() => {
+      for (let seq = 1; seq <= 240; seq++)
+        t.db
+          .insert(meetingPieces)
+          .values({
+            id: crypto.randomUUID(),
+            meetingId: id,
+            seq,
+            status: "done",
+            offsetMs: (seq - 1) * 30_000,
+            durationMs: 30_000,
+            segments: Array.from({ length: 10 }, (_, k) => ({
+              start: (seq - 1) * 30_000 + k * 3000,
+              end: (seq - 1) * 30_000 + k * 3000 + 2900,
+              text: seq === 120 && k === 5 ? `키 ${value}` : words,
+              speaker: k % 3,
+            })),
+            updatedAt: 1,
+          })
+          .run();
+    })();
+    const read = () => t.app.meetings!.transcript(id)!;
+    expect(
+      read()
+        .pieces.flatMap((p) => p.segments.map((x) => x.text))
+        .join("").length,
+    ).toBeGreaterThan(35_000);
+    expect(JSON.stringify(read())).not.toContain(value);
+    // Linear in the transcript (a deterministic count — the machine may be busy): the second hour costs about what
+    // the first did.
+    const texts = t.app
+      .meetings!.pieces(id)
+      .flatMap((p) => p.segments ?? [])
+      .map((x) => x.text);
+    const w1 = meterWork(() => void maskMeeting(texts.slice(0, texts.length / 2), undefined));
+    const w2 = meterWork(() => void maskMeeting(texts, undefined));
+    expect(w2 / w1).toBeLessThan(2.5);
+    // And, loosely, far under the page's 3 s polling (measured about 6 ms here, under load).
+    read();
+    const t0 = performance.now();
+    for (let i = 0; i < 5; i++) read();
+    expect((performance.now() - t0) / 5).toBeLessThan(1000);
   });
 });

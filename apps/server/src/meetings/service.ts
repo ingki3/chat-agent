@@ -24,10 +24,10 @@ import { workFolders } from "../audio/runner.js";
 import { freeBytes } from "../audio/service.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { removeTree, writeInputCopy } from "../python/service.js";
-import { knownSecrets, scrubJoined, type KnownSecrets } from "../secrets/known.js";
+import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { storagePaths } from "../storage/paths.js";
-import { markHeld, maskStream, renderHeld, type Held, type Write } from "./redact.js";
+import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 
@@ -236,6 +236,8 @@ export class MeetingService {
    */
   private readonly held = new Map<string, Held>();
   private readonly offRegistered: () => void;
+  /** Meetings whose registration write failed: stopped by the next pass (their reads stay masked meanwhile). */
+  private readonly mustStop = new Set<string>();
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
 
@@ -446,7 +448,13 @@ export class MeetingService {
     if (!m) return undefined;
     const rows = this.pieces(conversationId);
     const all: Segment[] = rows.flatMap((r) => r.segments ?? []);
-    const clean = scrubJoined(all.map((s) => s.text));
+    // (c) of meetings/redact.ts: the stored words and the held ones masked as one text at every read — a database
+    // step that failed or is still to come never shows anything plain.
+    const masked = maskMeeting(
+      all.map((s) => s.text),
+      this.held.get(conversationId),
+    );
+    const clean = masked.stored;
     let i = 0;
     const pieces = rows.map((r) => ({
       seq: r.seq,
@@ -462,7 +470,7 @@ export class MeetingService {
     }));
     // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned).
     const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
-    const liveTail = renderHeld(this.held.get(conversationId)).flatMap((w) =>
+    const liveTail = renderHeld(masked.held).flatMap((w) =>
       seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
     );
     return {
@@ -708,52 +716,82 @@ export class MeetingService {
     // Memory is left as it is: the caller forgets the held words once this transaction committed (review r5).
     const held = this.held.get(meetingId);
     if (!held?.parts.length) return;
-    const r = maskStream(held, [], true);
-    this.appendWords(r.writes, this.bump(meetingId), this.now());
-  }
-
-  /** The held characters of a meeting as Whisper gave them (the rescrub joins them after the stored words). */
-  heldRaw(meetingId: string): string | undefined {
-    const h = this.held.get(meetingId);
-    return h?.parts.length ? h.parts.map((p) => p.raw).join("") : undefined;
+    // The whole meeting judged first (`maskMeeting`): a value registered whose masks could not be written yet is
+    // masked on both sides here; then the held words, with every range found, appended.
+    const v = this.bump(meetingId);
+    const t = this.now();
+    const rows = this.pieces(meetingId);
+    const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
+    const whole = maskMeeting(texts, held);
+    let k = 0;
+    for (const p of rows) {
+      const segs = (p.segments ?? []).map((x) => ({ ...x, text: whole.stored[k++]! }));
+      if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+      this.o.db
+        .update(meetingPieces)
+        .set({ segments: segs, version: v, updatedAt: t })
+        .where(eq(meetingPieces.id, p.id))
+        .run();
+    }
+    const r = maskStream(whole.held, [], true);
+    this.appendWords(r.writes, v, t);
   }
 
   /**
-   * A value registered (reference 2 of meetings/redact.ts), synchronously, before any rescrub touches the rows: for
-   * every meeting holding words back, the last `HOLD` units of its stored words and its held words are judged as one
-   * text — the stored side masked in the database right here (its rows' and the meeting's versions up), the held side
-   * kept with the held words once that committed. A read or a stop right after can no longer show either.
+   * The whole meeting masked by reference 2 (`maskMeeting`): every stored segment and the held words judged as one
+   * text; the stored rows masked further in one transaction (their and the meeting's versions up), the held words'
+   * ranges kept once that committed. `look`: judged only when these values are in it (the rescrub's new ones).
+   * `inTx`: called inside the transaction when rows changed. True when rows changed.
+   */
+  remask(id: string, o: { look?: KnownSecrets; inTx?: () => void } = {}): boolean {
+    const held = this.held.get(id);
+    let changed = false;
+    const next = this.o.db.$client
+      .transaction(() => {
+        const rows = this.pieces(id);
+        const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
+        if (o.look) {
+          const joined = texts.join("") + (held?.parts.map((p) => p.raw).join("") ?? "");
+          if (!knownMasks(joined, { tail: true, all: true, registry: o.look }).length) return held;
+        }
+        const r = maskMeeting(texts, held);
+        if (r.stored.some((x, i) => x !== texts[i])) {
+          const v = this.bump(id);
+          const t = this.now();
+          let k = 0;
+          for (const p of rows) {
+            const segs = (p.segments ?? []).map((x) => ({ ...x, text: r.stored[k++]! }));
+            if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+            this.o.db
+              .update(meetingPieces)
+              .set({ segments: segs, version: v, updatedAt: t })
+              .where(eq(meetingPieces.id, p.id))
+              .run();
+          }
+          changed = true;
+          o.inTx?.();
+        }
+        return r.held;
+      })
+      .immediate();
+    if (held && next && this.held.get(id) === held) this.held.set(id, next);
+    return changed;
+  }
+
+  /**
+   * (a) A value registered, synchronously, before any rescrub or read: every meeting holding words back is masked
+   * whole (`remask`). A write that fails leaves the meeting to be stopped right after (확정 사항 4 — its transcript
+   * kept); reads mask it meanwhile (c).
    */
   private registered(): void {
     for (const [id, held] of [...this.held]) {
       if (!held.parts.length) continue;
       try {
-        const next = this.o.db.$client
-          .transaction(() => {
-            const rows = this.pieces(id);
-            const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
-            const r = markHeld(held, texts);
-            if (r.stored.some((x, i) => x !== texts[i])) {
-              const v = this.bump(id);
-              const t = this.now();
-              let k = 0;
-              for (const p of rows) {
-                const segs = (p.segments ?? []).map((x) => ({ ...x, text: r.stored[k++]! }));
-                if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
-                this.o.db
-                  .update(meetingPieces)
-                  .set({ segments: segs, version: v, updatedAt: t })
-                  .where(eq(meetingPieces.id, p.id))
-                  .run();
-              }
-            }
-            return r.held;
-          })
-          .immediate();
-        if (this.held.get(id) === held) this.held.set(id, next);
+        this.remask(id);
       } catch (e) {
-        // The rescrub still masks the stored words, and every read the held ones; nothing is given back.
+        this.mustStop.add(id);
         logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
+        setImmediate(() => this.wake());
       }
     }
   }
@@ -1020,6 +1058,15 @@ export class MeetingService {
     const t = this.now();
     const rows = this.working();
     for (const m of rows) {
+      if (this.mustStop.has(m.conversationId)) {
+        try {
+          this.stop(m.conversationId, "meeting_storage_failed");
+          this.mustStop.delete(m.conversationId);
+        } catch (e) {
+          logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: m.conversationId, err: e });
+        }
+        continue;
+      }
       // The switch off or the owner no longer allowed: nothing more is taken or transcribed (review r1 P1-4, P1-5).
       if (!this.o.switch.enabled()) {
         this.stop(m.conversationId, "meeting_switched_off");
@@ -1108,7 +1155,7 @@ export class MeetingService {
   private nextJob(): Job | undefined {
     if (!this.o.switch.enabled()) return undefined;
     for (const m of this.working()) {
-      if (!this.o.allowed(m.ownerId)) continue;
+      if (!this.o.allowed(m.ownerId) || this.mustStop.has(m.conversationId)) continue;
       const { next } = this.remaining(m, this.placed(this.pieces(m.conversationId)));
       if (next) return next;
     }
@@ -1281,6 +1328,24 @@ export class MeetingService {
     fs.rmSync(pcmFile(dir, row.seq), { force: true });
     fs.writeFileSync(pcmFile(dir, row.seq), pcm, { flag: "wx", mode: 0o600 });
     const offsetMs = row.at;
+    // Its verified length counts once, now — apart from its words (a recording shown while its last piece is still
+    // transcribed has its full length — review r6).
+    const counted = this.o.db.$client.transaction(() => {
+      const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
+      if (!now || now.status !== "transcribing" || now.durationMs !== null) return false;
+      this.o.db
+        .update(meetingPieces)
+        .set({ offsetMs, durationMs, updatedAt: this.now() })
+        .where(eq(meetingPieces.id, row.id))
+        .run();
+      this.o.db
+        .update(meetings)
+        .set({ recordedMs: sql`${meetings.recordedMs} + ${durationMs}`, updatedAt: this.now() })
+        .where(eq(meetings.conversationId, meetingId))
+        .run();
+      return true;
+    })();
+    if (!counted) return;
 
     // 2. The unit: the tail of the piece before (from its quiet point) and this piece up to its own quiet point. A
     //    tail that is due but cannot be read is that piece's failure (its sound is gone), never an empty tail.
@@ -1419,12 +1484,6 @@ export class MeetingService {
           .run();
         this.appendWords(r.writes, v, t);
         held = r.held;
-        if (!append && set.durationMs !== undefined)
-          this.o.db
-            .update(meetings)
-            .set({ recordedMs: sql`${meetings.recordedMs} + ${set.durationMs}`, updatedAt: t })
-            .where(eq(meetings.conversationId, meetingId))
-            .run();
         return true;
       })
       .immediate();

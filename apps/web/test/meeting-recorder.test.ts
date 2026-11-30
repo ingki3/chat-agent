@@ -178,6 +178,41 @@ it("the last piece's data never coming: the microphone closes, the recording fai
   expect(calls.finish).not.toHaveBeenCalled();
 });
 
+it("the shown length stops when the microphone closes, while the last upload still waits", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const f = setup();
+  const { recorder } = await import("../src/meeting/recorder.js");
+  const a = f.stream();
+  let release: (() => void) | undefined;
+  calls.upload.mockImplementationOnce(
+    () =>
+      new Promise((r) => {
+        release = () => r({});
+      }),
+  );
+  recorder.begin(a.stream, {
+    pieceSeconds: 60,
+    maxSeconds: 7200,
+    conversationId: "meetingT",
+    session: "sessionT",
+  });
+  a.capture();
+  const started = recorder.snapshot()!.startedAt;
+  await vi.advanceTimersByTimeAsync(30_000);
+  const p = recorder.finish();
+  const closedAt = recorder.snapshot()!.closedAt;
+  expect(closedAt! - started).toBe(30_000);
+  // The last upload takes 15 s more: the length stays 30 s.
+  await vi.advanceTimersByTimeAsync(15_000);
+  await waitFor(() => !!release, "the last upload asked");
+  expect(recorder.snapshot()!.phase).toBe("finishing");
+  expect(recorder.snapshot()!.closedAt! - started).toBe(30_000);
+  release?.();
+  await p;
+  expect(recorder.snapshot()).toMatchObject({ phase: "done", closedAt });
+});
+
+// Last: it un-mocks the API module for itself (later imports would get the real one).
 it("the panel keeps asking after a passing failure, and stops only on a refusal for good", async () => {
   vi.doUnmock("../src/api.js");
   const { ApiError } = await import("../src/api.js");
