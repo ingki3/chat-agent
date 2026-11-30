@@ -126,9 +126,31 @@ it("the tab that recorded shows the server's verified length once the meeting en
   }
 });
 
-it("review r9: a finishing response without lengthFinal is never taken as final — the recording tab keeps 30초", async () => {
+it("review r9/r10: a finishing response without lengthFinal parses through the real API and keeps the recording tab at 30초", async () => {
   const { recorder } = await import("../src/meeting/recorder.js");
   const { meetingsApi } = await import("../src/api.js");
+  // Codex's response, as the server would send it: the last piece received, not yet decoded, nothing waiting — and no
+  // `lengthFinal`.
+  const body = {
+    conversationId: "m3",
+    status: "finishing",
+    startedAt: 0,
+    endedAt: null,
+    recordingEndedAt: 0,
+    recordedSeconds: 0,
+    expectedLastSeq: 1,
+    pieces: { received: 1, done: 0, failed: 0, missing: 0, pending: 1, waiting: 0 },
+    transcribedUntilMs: 0,
+    version: 0,
+    errorCode: null,
+  };
+  const fetched: string[] = [];
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    fetched.push(String(input));
+    return Promise.resolve(
+      new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }),
+    );
+  });
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   class FakeRecorder {
     state = "inactive";
@@ -160,17 +182,16 @@ it("review r9: a finishing response without lengthFinal is never taken as final 
     const finishing = recorder.finish();
     await vi.runAllTimersAsync();
     await finishing;
-    // Codex's response: the last piece received, not yet decoded, nothing waiting — and no `lengthFinal`.
-    const view = {
-      status: "finishing",
-      startedAt: 0,
-      endedAt: null,
-      recordingEndedAt: 0,
-      recordedSeconds: 0,
-      expectedLastSeq: 1,
-      pieces: { received: 1, done: 0, failed: 0, missing: 0, pending: 1, waiting: 0 },
-    };
-    expect(render(client, "m3", view)).toBe("30초");
+    // Through the real request and the shared schema (`MeetingView.parse`): it parses, the field left absent.
+    const view = await meetingsApi.view("m3");
+    expect(fetched).toEqual(["/api/meetings/m3"]);
+    expect(view.status).toBe("finishing");
+    expect("lengthFinal" in view).toBe(false);
+    client.setQueryData(["meeting", "m3"], view);
+    const html = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client }, createElement(MeetingPanel, { conversationId: "m3" })),
+    );
+    expect(html.match(/data-testid="meeting-elapsed">([^<]+)/)?.[1]).toBe("30초");
   } finally {
     vi.useRealTimers();
     vi.restoreAllMocks();
