@@ -1,0 +1,230 @@
+import fs from "node:fs";
+import type { Readable } from "node:stream";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import {
+  CreateMeetingRequest,
+  FinishMeetingRequest,
+  MEETING_LIMITS,
+  MEETING_SESSION_HEADER,
+  MEETING_SHA_HEADER,
+  SetMeetingAdminRequest,
+  StopMeetingRequest,
+  type CreateMeetingResponse,
+  type MeetingAdmin,
+  type MeetingCode,
+} from "@agentlee/shared";
+import type { UserStore } from "../auth/users.js";
+import { RunAccessDenied } from "../connections/access.js";
+import { toConversation } from "../conversations/store.js";
+import { receive } from "../files/routes.js";
+import type { DefaultsService } from "../users/defaults.js";
+import { MeetingRefusal, type MeetingService } from "./service.js";
+
+/** Resource kind of a meeting (its conversation's id): the owner's only — never shared (확정 사항 7). */
+export const MEETING_KIND = "meeting";
+
+const STOP_CODES: Record<"upload_failed" | "mic_lost" | "user", MeetingCode> = {
+  upload_failed: "meeting_upload_failed",
+  mic_lost: "meeting_mic_lost",
+  user: "meeting_stopped_by_user",
+};
+
+const send = (reply: FastifyReply, status: number, body: unknown) =>
+  reply.code(status).header("Cache-Control", "no-store").send(body);
+const refuse = (reply: FastifyReply, e: unknown, close = false) => {
+  if (e instanceof MeetingRefusal) {
+    if (close) reply.header("Connection", "close");
+    return send(reply, e.status, { error: e.code === "not_found" ? "not_found" : e.code, ...e.extra });
+  }
+  throw e;
+};
+const header = (req: FastifyRequest, name: string) => {
+  const v = req.headers[name];
+  return typeof v === "string" ? v : undefined;
+};
+
+/**
+ * 회의록 모드 (#273 stage ②):
+ * - `GET /api/meetings` — may the caller start one now, the recorder's settings, their recording if any
+ * - `POST /api/meetings` — a meeting conversation and its recording (the tab gets its session token)
+ * - `GET /api/meetings/:id` — its state; `GET /api/meetings/:id/transcript?since=` — the transcribed pieces
+ * - `PUT /api/meetings/:id/pieces/:seq` — one piece (the recording tab's session only)
+ * - `POST /api/meetings/:id/finish` — 회의 종료 with the last piece's number (the session only)
+ * - `POST /api/meetings/:id/stop` — the owner stops it (a failure the page saw, or 녹음 중단)
+ * - `GET`/`PUT /api/admin/meetings` — the admin's 회의록 모드 switch (off by default)
+ */
+export function registerMeetingRoutes(
+  app: FastifyInstance,
+  meetings: MeetingService,
+  deps: { defaults: DefaultsService; users: UserStore },
+): void {
+  app.resources.register(MEETING_KIND, (id) => {
+    const m = meetings.get(id);
+    return m
+      ? { kind: MEETING_KIND, id: m.conversationId, ownerId: m.ownerId, scope: m.conversationId }
+      : undefined;
+  });
+  const own = (action: "read" | "write") => ({ resource: { kind: MEETING_KIND, action } });
+
+  app.get("/api/meetings", { config: { noResource: "the caller's own state" } }, async (req, reply) =>
+    send(reply, 200, meetings.state(req.ctx.user!.id)),
+  );
+
+  app.post(
+    "/api/meetings",
+    { config: { noResource: "creates a meeting owned by the caller" } },
+    async (req, reply) => {
+      const body = CreateMeetingRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      const user = deps.users.byId(req.ctx.user!.id);
+      if (!user) return send(reply, 404, { error: "not_found" });
+      const no = meetings.refusal(user.id);
+      if (no) return send(reply, no === "meeting_unavailable" ? 503 : 403, { error: no });
+      let start: Parameters<MeetingService["create"]>[1] = { settings: null, fallback: false };
+      try {
+        start = body.data.settings
+          ? { settings: deps.defaults.change(user, null, body.data.settings), fallback: false }
+          : (deps.defaults.start(user) ?? start);
+      } catch (e) {
+        if (e instanceof RunAccessDenied) return send(reply, 403, { error: e.code });
+        throw e;
+      }
+      try {
+        const made = meetings.create(user.id, start);
+        return send(reply, 201, {
+          conversation: toConversation(made.conversation),
+          meeting: meetings.view(made.conversation.id)!,
+          recorderSession: made.token,
+        } satisfies CreateMeetingResponse);
+      } catch (e) {
+        return refuse(reply, e);
+      }
+    },
+  );
+
+  app.get<{ Params: { id: string } }>("/api/meetings/:id", { config: own("read") }, async (req, reply) =>
+    send(reply, 200, meetings.view(req.params.id)),
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { since?: string } }>(
+    "/api/meetings/:id/transcript",
+    { config: own("read") },
+    async (req, reply) => {
+      const raw = req.query.since;
+      const since = raw === undefined ? undefined : Number(raw);
+      if (since !== undefined && (!Number.isInteger(since) || since < 0))
+        return send(reply, 400, { error: "invalid_request" });
+      return send(reply, 200, meetings.transcript(req.params.id, since));
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/api/meetings/:id/finish",
+    { config: own("write") },
+    async (req, reply) => {
+      const body = FinishMeetingRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      try {
+        return send(
+          reply,
+          200,
+          meetings.finish(req.params.id, header(req, MEETING_SESSION_HEADER), body.data.lastSeq),
+        );
+      } catch (e) {
+        return refuse(reply, e);
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/api/meetings/:id/stop",
+    { config: own("write") },
+    async (req, reply) => {
+      const body = StopMeetingRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      return send(reply, 200, meetings.stop(req.params.id, STOP_CODES[body.data.reason]));
+    },
+  );
+
+  // The piece route reads its body itself (streamed to disk, capped while it comes): its own scope and parser.
+  void app.register(async (scope) => {
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser("*", (_req, payload, done) => done(null, payload));
+    scope.put<{ Params: { id: string; seq: string } }>(
+      "/api/meetings/:id/pieces/:seq",
+      { config: own("write") },
+      async (req, reply) => {
+        const id = req.params.id;
+        const seq = /^\d{1,6}$/.test(req.params.seq) ? Number(req.params.seq) : NaN;
+        const token = header(req, MEETING_SESSION_HEADER);
+        try {
+          meetings.precheck(id, token, seq);
+        } catch (e) {
+          return refuse(reply, e, true);
+        }
+        const type = String(req.headers["content-type"] ?? "")
+          .split(";")[0]!
+          .trim()
+          .toLowerCase();
+        if (type !== "application/octet-stream" && type !== "audio/webm")
+          return refuse(reply, new MeetingRefusal("meeting_piece_type", 415), true);
+        const declared = Number(req.headers["content-length"] ?? NaN);
+        if (Number.isFinite(declared) && declared > MEETING_LIMITS.pieceBytes)
+          return refuse(reply, new MeetingRefusal("meeting_piece_too_large", 413), true);
+        const body = req.body as Readable | undefined;
+        if (!body || typeof body.on !== "function")
+          return refuse(reply, new MeetingRefusal("meeting_piece_empty", 400));
+        const tmp = meetings.tempFile(id);
+        if (!tmp) return refuse(reply, new MeetingRefusal("meeting_unavailable", 503), true);
+        let got: Awaited<ReturnType<typeof receive>>;
+        try {
+          got = await receive(body, tmp, MEETING_LIMITS.pieceBytes);
+        } catch {
+          // The folder went meanwhile (the conversation was deleted), or the disk refused.
+          return refuse(reply, new MeetingRefusal("not_found", 404), true);
+        }
+        if (got === "too_large" || got === "aborted") {
+          fs.rmSync(tmp, { force: true });
+          return refuse(
+            reply,
+            got === "too_large"
+              ? new MeetingRefusal("meeting_piece_too_large", 413)
+              : new MeetingRefusal("meeting_piece_empty", 400),
+            true,
+          );
+        }
+        try {
+          const r = meetings.accept({
+            conversationId: id,
+            token,
+            seq,
+            tmp,
+            bytes: got.bytes,
+            sha256: got.sha256,
+            declaredSha: header(req, MEETING_SHA_HEADER),
+          });
+          return send(reply, r.duplicate ? 200 : 201, r);
+        } catch (e) {
+          return refuse(reply, e);
+        }
+      },
+    );
+  });
+
+  const admin = { auth: "admin" as const, noResource: "admin-only server setting" };
+  const stillAdmin = (req: FastifyRequest) => {
+    const t = req.ctx.sessionToken;
+    const u = t ? deps.users.sessionUser(t) : undefined;
+    return !!u && u.id === req.ctx.user?.id && u.role === "admin" && !u.mustChangePassword;
+  };
+  app.get("/api/admin/meetings", { config: admin }, async (_req, reply) =>
+    send(reply, 200, { enabled: meetings.enabled() } satisfies MeetingAdmin),
+  );
+  app.put("/api/admin/meetings", { config: admin }, async (req, reply) => {
+    const r = SetMeetingAdminRequest.safeParse(req.body);
+    if (!r.success) return send(reply, 400, { error: "invalid_request" });
+    if (!stillAdmin(req)) return send(reply, 403, { error: "forbidden" });
+    meetings.setEnabled(r.data.enabled);
+    return send(reply, 200, { enabled: meetings.enabled() } satisfies MeetingAdmin);
+  });
+}
