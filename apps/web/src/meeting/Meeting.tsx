@@ -164,9 +164,13 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
   // own length, never "until now" (review r1 P3).
   // While it records: the clock. This tab, from its microphone closing until the server has the final length (its
-  // last piece still on its way, or still being taken in): the moment it closed. Then — and in every other tab once
-  // the recording is closed — the length of what was recorded, from the server (review r6, r7).
-  const serverFinal = !!v && v.status !== "recording" && v.status !== "finishing";
+  // last piece still on its way, or still being taken in — `lengthFinal`): the moment it closed. Then — and in every
+  // other tab once the recording is closed — the length of what was recorded, from the server, even while speaker
+  // steps remain (review r6, r7, r8).
+  const serverFinal =
+    !!v &&
+    v.status !== "recording" &&
+    (v.lengthFinal ?? (v.status !== "finishing" || v.pieces.waiting === 0));
   const elapsed =
     mine?.phase === "recording"
       ? now - mine.startedAt

@@ -434,6 +434,14 @@ export class MeetingService {
       // arrived, which waits for the last upload (review r5).
       recordingEndedAt: m.status === "recording" ? null : m.startedAt + m.recordedMs,
       recordedSeconds: Math.round(m.recordedMs / 100) / 10,
+      // Final once nothing more can be added to it: closed, nothing still to arrive, every piece decoded (or missing
+      // / failed) — speaker steps may still run (review r8).
+      lengthFinal:
+        m.status !== "recording" &&
+        (!open ||
+          (m.expectedLastSeq !== null &&
+            left.waiting === 0 &&
+            rows.every((r) => r.durationMs !== null || r.status === "missing" || r.status === "failed"))),
       expectedLastSeq: m.expectedLastSeq,
       pieces: {
         received: rows.filter((r) => r.sha256 !== null).length,

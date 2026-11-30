@@ -3034,4 +3034,86 @@ describe("review r7 contracts", () => {
     const b = one(2048);
     expect(b / a).toBeLessThan(10);
   });
+
+  it("r8: the length is final once every piece through lastSeq is decoded, while the last speaker step still runs", async () => {
+    const script = scripted();
+    let entered!: () => void;
+    let release!: () => void;
+    let enterPrev!: () => void;
+    let releasePrev!: () => void;
+    let count = 0;
+    const started = new Promise<void>((r) => (entered = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const prevStarted = new Promise<void>((r) => (enterPrev = r));
+    const prevGate = new Promise<void>((r) => (releasePrev = r));
+    let decodeTenth!: () => void;
+    let tenthDecoding = false;
+    const tenthGate = new Promise<void>((r) => (decodeTenth = r));
+    let converts = 0;
+    const t = await start({
+      runner: {
+        ...script.runner,
+        async convert(job, signal) {
+          if (++converts === 10) {
+            tenthDecoding = true;
+            await tenthGate;
+          }
+          return script.runner.convert(job, signal);
+        },
+        async diarize(job, signal) {
+          if (++count === 9) {
+            enterPrev();
+            await prevGate;
+          }
+          if (count === 10) {
+            entered();
+            await gate;
+          }
+          return script.runner.diarize(job, signal);
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    for (let i = 1; i <= 10; i++) {
+      t.clock.t += 30_000;
+      await t.upload(
+        m,
+        i,
+        piece([
+          [100, 28_600],
+          [0, 400],
+          [101, 990],
+        ]),
+      );
+      if (i < 9) await t.idle();
+      if (i === 9) await prevStarted;
+    }
+    const res = await t.finish(m, 10);
+    expect(res.statusCode).toBe(200);
+    releasePrev();
+    // The last piece arrived but is not decoded yet: nothing waits, yet the length is not final.
+    await vi.waitFor(() => expect(tenthDecoding).toBe(true));
+    const before = await t.view(id);
+    expect([before.status, before.pieces.waiting, before.lengthFinal]).toEqual(["finishing", 0, false]);
+    decodeTenth();
+    await started;
+    try {
+      const v = await t.view(id);
+      expect([
+        v.status,
+        v.recordedSeconds,
+        v.pieces.done,
+        v.pieces.waiting,
+        v.expectedLastSeq,
+        v.pieces.pending,
+        v.lengthFinal,
+      ]).toEqual(["finishing", 299.9, 10, 0, 10, 1, true]);
+    } finally {
+      release();
+    }
+    await t.idle();
+    const v = await t.view(id);
+    expect([v.status, v.recordedSeconds, v.lengthFinal]).toEqual(["ended", 299.9, true]);
+  });
 });

@@ -90,12 +90,35 @@ it("the tab that recorded shows the server's verified length once the meeting en
     vi.setSystemTime(301_000);
     // While its last piece is still on its way: the moment the microphone closed (5:00 by this tab's clock).
     const finishing = recorder.finish();
-    expect(render(client, "m2", { ...ended, status: "finishing", endedAt: null })).toBe("5분 0초");
+    expect(
+      render(client, "m2", {
+        ...ended,
+        status: "finishing",
+        endedAt: null,
+        recordedSeconds: 269.9,
+        lengthFinal: false,
+        pieces: { received: 9, done: 9, failed: 0, missing: 0, pending: 0, waiting: 1 },
+      }),
+    ).toBe("5분 0초");
     await vi.runAllTimersAsync();
     await finishing;
     expect(recorder.snapshot()?.phase).toBe("done");
     // Ended: the server's length, in this tab as in any other.
     expect([render(client, "m2", ended), render(client, "other", ended)]).toEqual(["4분 59초", "4분 59초"]);
+    // Review r8: still `finishing` (the last speaker step runs), every piece through lastSeq decoded — the server's
+    // length too; only while the last piece is not yet decoded does this tab keep the moment it closed.
+    const speakers = {
+      ...ended,
+      status: "finishing",
+      endedAt: null,
+      expectedLastSeq: 10,
+      pieces: { received: 10, done: 10, failed: 0, missing: 0, pending: 1, waiting: 0 },
+    };
+    expect([
+      render(client, "m2", { ...speakers, lengthFinal: true }),
+      render(client, "other", { ...speakers, lengthFinal: true }),
+      render(client, "m2", { ...speakers, lengthFinal: false, recordedSeconds: 269.9 }),
+    ]).toEqual(["4분 59초", "4분 59초", "5분 0초"]);
   } finally {
     vi.useRealTimers();
     vi.restoreAllMocks();
