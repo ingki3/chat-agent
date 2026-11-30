@@ -26,7 +26,9 @@ async function setSwitch(browser: Browser, baseURL: string, enabled: boolean) {
   expect(r.status()).toBe(200);
   await ctx.close();
 }
-test.afterAll(async ({ browser, baseURL }) => {
+// Only where the tests ran: the other projects' (skipped) workers must not turn the switch off under a recording.
+test.afterAll(async ({ browser, baseURL }, info) => {
+  if (info.project.name !== "desktop") return;
   await setSwitch(browser, baseURL!, false);
 });
 
