@@ -55,6 +55,7 @@ import {
   isResearchCode,
   isVideoCode,
   isComposeCode,
+  isMeetingCode,
   isScheduleStatus,
   isScheduleStep,
   isScheduleTrigger,
@@ -259,6 +260,19 @@ export const LOG_EVENTS = [
   // Public artifact links (#204): created, viewed, turned off, refused (secret) or rate limited — a fixed code and the
   // owner's id only; never the token, a visitor's IP or user agent, or the title.
   "public_link.event",
+  // 회의록 모드 (#273): a meeting started, a step's time, a piece transcribed (how many segments) or failed (a fixed
+  // code), speakers not labelled, the recording ended or stopped, the start's recovery — IDs, numbers and fixed codes
+  // only; never a word of the meeting.
+  "meeting.started",
+  "meeting.step",
+  "meeting.step_failed",
+  "meeting.piece_done",
+  "meeting.piece_failed",
+  "meeting.speakers_failed",
+  "meeting.ended",
+  "meeting.stopped",
+  "meeting.recovered",
+  "meeting.sweep_failed",
 ] as const;
 export type LogEvent = (typeof LOG_EVENTS)[number];
 
@@ -407,6 +421,9 @@ const FIELDS = new Map<string, Check>([
   /** 멀티미디어 합성 (#238 stage 4): the job's id and its fixed end code. */
   ["composeJobId", isId],
   ["composeCode", isComposeCode],
+  /** 회의록 모드 (#273): a fixed `meeting_*` code and a piece's number. */
+  ["meetingCode", isMeetingCode],
+  ["meetingSeq", isInt],
 ]);
 
 /** Every key that may ever appear in a written record (tests and docs refer to it). */
@@ -700,6 +717,8 @@ export type LogFields = {
   videoCode?: string;
   composeJobId?: string;
   composeCode?: string;
+  meetingCode?: string;
+  meetingSeq?: number;
   /** A sandboxed worker kind (#122: extract, docgen, render), a failed self-check step, kinds not account-isolated. */
   workerKind?: string;
   workerStep?: string;

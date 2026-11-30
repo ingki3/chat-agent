@@ -528,4 +528,26 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "compose_jobs.file_id": ID,
   "compose_jobs.error_code": ENUM,
   "compose_jobs.boot": { exempt: "a random process id the server made" },
+  // 회의록 모드 (#273): the transcribed words are the one column with meeting content — scrubbed when stored (joined
+  // with the piece before, so a secret said across two pieces is found), again on every read and by the rescrub.
+  "meetings.conversation_id": ID,
+  "meetings.owner_id": ID,
+  "meetings.status": ENUM,
+  "meetings.recorder_session": HASH,
+  "meetings.live_speakers": { exempt: "speaker numbers and times (JSON of numbers, made by the server)" },
+  "meetings.minutes_run_id": ID,
+  "meetings.minutes_artifact_id": ID,
+  "meetings.final_file_id": ID,
+  "meetings.error_code": ENUM,
+  "meetings.boot": { exempt: "a random process id the server made" },
+  "meeting_pieces.id": ID,
+  "meeting_pieces.meeting_id": ID,
+  "meeting_pieces.status": ENUM,
+  "meeting_pieces.sha256": HASH,
+  "meeting_pieces.segments": {
+    write:
+      "MeetingService.store (maskStream: knownMasks over the held words and the unit joined); rescrubbed per meeting in order",
+    rescrub: "deep",
+  },
+  "meeting_pieces.error_code": ENUM,
 };

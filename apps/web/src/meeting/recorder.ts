@@ -1,0 +1,323 @@
+import { MEETING_LIMITS, MEETING_MIME } from "@agentlee/shared";
+import { ApiError, meetingsApi } from "../api.js";
+
+/**
+ * 회의록 모드's recorder (#273 stage ②): one per page, outside React, so the microphone stream the new-conversation
+ * screen got survives the move to the meeting's own address. Every `pieceSeconds` the running MediaRecorder is
+ * stopped and the next one started at once on the same stream (stage ①: gaps of 0–10 ms, every piece playable on
+ * its own — `onstop` is not waited for). Pieces go up one after another, each request with a deadline and a few
+ * retries; one that keeps failing stops the meeting (확정 사항 4: no resending later). 회의 종료 closes the last
+ * piece, closes the microphone as soon as that piece's data is in hand, then waits for the uploads and names the
+ * last number.
+ *
+ * Each recording is its own object (review r1 P1-2): its meeting, its session, its upload queue and its failure
+ * belong to it, so a late callback of a recording that was replaced can never send under the next one's meeting.
+ */
+
+export type RecorderPhase = "recording" | "finishing" | "done" | "failed";
+export type RecorderState = {
+  conversationId: string;
+  startedAt: number;
+  phase: RecorderPhase;
+  /** Pieces started so far (the current one's number). */
+  pieces: number;
+  uploaded: number;
+  /** Five minutes before the limit: the page says the meeting will finish by itself. */
+  nearLimit: boolean;
+  /** A fixed code of why it ended other than by 회의 종료 (`meeting_upload_failed`, `meeting_mic_lost`, …). */
+  endCode: string | null;
+  /** When the recording stopped taking sound (회의 종료, the limit, a failure): its shown length stops there. */
+  closedAt: number | null;
+};
+
+/** Why this browser cannot record a meeting (a Korean sentence), or null when it can. */
+export function unsupportedReason(): string | null {
+  if (typeof window === "undefined" || !window.isSecureContext)
+    return "이 주소에서는 마이크를 쓸 수 없어요. 보안 연결(https)로 열어 주세요.";
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function")
+    return "이 브라우저는 마이크를 쓸 수 없어요. 최신 데스크톱 Chrome에서 열어 주세요.";
+  if (typeof window.MediaRecorder !== "function" || !MediaRecorder.isTypeSupported(MEETING_MIME))
+    return "이 브라우저는 회의 녹음을 지원하지 않아요. 최신 데스크톱 Chrome에서 열어 주세요.";
+  return null;
+}
+
+const RETRY_MS = [1000, 3000, 9000];
+/** One upload request at most this long (then aborted and retried). */
+const REQUEST_MS = 20_000;
+/** 회의 종료 waits this long for the last piece's data before closing the microphone anyway. */
+const LAST_DATA_MS = 3000;
+const PERMANENT = new Set([400, 401, 403, 404, 409, 413, 415, 507]);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function sha256Hex(b: Blob): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", await b.arrayBuffer());
+  return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+type Opts = { conversationId: string; session: string; pieceSeconds: number; maxSeconds: number };
+
+/** One meeting's recording: everything it sends, it sends under its own meeting and session. */
+class Recording {
+  s: RecorderState;
+  private stream: MediaStream | null;
+  private rec: MediaRecorder | null = null;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private limitTimers: ReturnType<typeof setTimeout>[] = [];
+  private readonly pieceMs: number;
+  private queue: Promise<void> = Promise.resolve();
+  private readonly empty = new Set<number>();
+  private lastSeq = 0;
+  /** The last piece's data is in hand (its `onstop`). */
+  private onLastData: (() => void) | null = null;
+  /** The last piece is sent (or the recording failed). */
+  private onLast: (() => void) | null = null;
+  private failed = false;
+  /** Replaced by another recording: its callbacks do nothing any more. */
+  private abandoned = false;
+  private readonly aborts = new Set<AbortController>();
+
+  constructor(
+    stream: MediaStream,
+    private readonly o: Opts,
+    private readonly changed: (r: Recording) => void,
+  ) {
+    this.stream = stream;
+    this.pieceMs = o.pieceSeconds * 1000;
+    this.s = {
+      conversationId: o.conversationId,
+      startedAt: Date.now(),
+      phase: "recording",
+      pieces: 0,
+      uploaded: 0,
+      nearLimit: false,
+      endCode: null,
+      closedAt: null,
+    };
+    for (const t of stream.getAudioTracks())
+      t.addEventListener("ended", () => {
+        if (this.s.phase === "recording" && !this.abandoned) void this.finish("meeting_mic_lost");
+      });
+    const max = o.maxSeconds * 1000;
+    this.limitTimers = [
+      setTimeout(
+        () => this.set({ nearLimit: true }),
+        Math.max(0, max - MEETING_LIMITS.warnBeforeSeconds * 1000),
+      ),
+      setTimeout(() => void this.finish("meeting_too_long"), max),
+    ];
+    this.startPiece();
+  }
+
+  private set(patch: Partial<RecorderState>): void {
+    if (this.abandoned) return;
+    this.s = { ...this.s, ...patch };
+    this.changed(this);
+  }
+
+  active(): boolean {
+    return !this.abandoned && (this.s.phase === "recording" || this.s.phase === "finishing");
+  }
+
+  private startPiece(): void {
+    if (!this.stream || this.abandoned) return;
+    const seq = this.s.pieces + 1;
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(this.stream, { mimeType: MEETING_MIME });
+    } catch {
+      void this.finish("meeting_mic_lost");
+      return;
+    }
+    const parts: Blob[] = [];
+    rec.ondataavailable = (e) => {
+      if (e.data.size) parts.push(e.data);
+    };
+    rec.onstop = () => this.enqueue(seq, new Blob(parts, { type: MEETING_MIME }));
+    rec.onerror = () => {
+      if (this.s.phase === "recording") void this.finish("meeting_mic_lost");
+    };
+    rec.start();
+    this.rec = rec;
+    this.set({ pieces: seq });
+    this.timer = setTimeout(() => this.rotate(), this.pieceMs);
+  }
+
+  /** The piece's end: the next recorder starts right away (not on `onstop`). */
+  private rotate(): void {
+    const old = this.rec;
+    if (!old || this.s.phase !== "recording" || this.abandoned) return;
+    old.stop();
+    this.startPiece();
+  }
+
+  private enqueue(seq: number, blob: Blob): void {
+    if (this.abandoned) return;
+    // The last piece's data is in hand: the microphone is not needed any more.
+    if (seq === this.lastSeq) {
+      this.release();
+      this.onLastData?.();
+    }
+    this.queue = this.queue.then(async () => {
+      if (this.failed || this.abandoned) return;
+      if (blob.size === 0) this.empty.add(seq);
+      else if (!(await this.upload(seq, blob))) return this.fail();
+      this.set({ uploaded: this.s.uploaded + 1 });
+      if (seq === this.lastSeq) this.onLast?.();
+    });
+  }
+
+  private async upload(seq: number, blob: Blob): Promise<boolean> {
+    let sha: string;
+    try {
+      sha = await sha256Hex(blob);
+    } catch {
+      return false;
+    }
+    for (let i = 0; ; i++) {
+      if (this.abandoned || this.failed) return false;
+      const ac = new AbortController();
+      this.aborts.add(ac);
+      const deadline = setTimeout(() => ac.abort(), REQUEST_MS);
+      try {
+        await meetingsApi.upload(this.o.conversationId, seq, blob, this.o.session, sha, ac.signal);
+        return true;
+      } catch (e) {
+        if (e instanceof ApiError && PERMANENT.has(e.status)) return false;
+        if (i >= RETRY_MS.length) return false;
+        await sleep(RETRY_MS[i]!);
+      } finally {
+        clearTimeout(deadline);
+        this.aborts.delete(ac);
+      }
+    }
+  }
+
+  /** An upload that kept failing: the meeting stops (what was transcribed stays). */
+  private fail(): void {
+    if (this.failed || this.abandoned) return;
+    this.failed = true;
+    this.onLast?.();
+    clearTimeout(this.timer);
+    try {
+      if (this.rec && this.rec.state !== "inactive") this.rec.stop();
+    } catch {
+      // already stopped
+    }
+    this.release();
+    this.set({ phase: "failed", endCode: "meeting_upload_failed", closedAt: this.s.closedAt ?? Date.now() });
+    void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
+  }
+
+  /**
+   * 회의 종료 (or the limit, or the microphone gone): the last piece closed — the microphone with it, as soon as its
+   * data is in hand (review r1 P1-6) — then sent, then its number. `code`: why it ended when not by the button.
+   */
+  async finish(code: string | null = null): Promise<void> {
+    if (this.s.phase !== "recording" || this.abandoned) return;
+    this.set({ phase: "finishing", endCode: code, closedAt: Date.now() });
+    clearTimeout(this.timer);
+    for (const t of this.limitTimers) clearTimeout(t);
+    this.lastSeq = this.s.pieces;
+    const lastSent = new Promise<void>((r) => (this.onLast = r));
+    const lastData = new Promise<boolean>((r) => (this.onLastData = () => r(true)));
+    try {
+      if (this.rec && this.rec.state !== "inactive") this.rec.stop();
+      else this.enqueue(this.lastSeq, new Blob([]));
+    } catch {
+      this.enqueue(this.lastSeq, new Blob([]));
+    }
+    // Two waits, apart (review r2): the last piece's data — its `onstop` comes a moment later and closes the
+    // microphone — within `LAST_DATA_MS`, and then its upload (every request has its own deadline and retries).
+    // Data that never comes: the microphone closes, the recording fails and the server is told to stop, once.
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const got = await Promise.race([
+      lastData,
+      new Promise<boolean>((r) => (deadline = setTimeout(() => r(false), LAST_DATA_MS))),
+    ]);
+    clearTimeout(deadline);
+    if (!got) {
+      this.release();
+      if (!this.failed && !this.abandoned) {
+        this.failed = true;
+        this.set({ phase: "failed", endCode: "meeting_mic_lost" });
+        void meetingsApi.stop(this.o.conversationId, "mic_lost").catch(() => {});
+      }
+      return;
+    }
+    await lastSent;
+    await this.queue;
+    this.release();
+    if (this.failed || this.abandoned) return;
+    // Pieces with nothing in them at the end were never sent: the last one sent is the last.
+    let last = this.lastSeq;
+    while (last > 0 && this.empty.has(last)) last--;
+    try {
+      await meetingsApi.finish(this.o.conversationId, last, this.o.session);
+      this.set({ phase: "done" });
+    } catch {
+      this.set({ phase: "failed", endCode: this.s.endCode ?? "meeting_upload_failed" });
+      void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
+    }
+  }
+
+  /** Replaced by a new recording: nothing more of this one is sent or shown; its microphone is closed. */
+  abandon(): void {
+    this.abandoned = true;
+    this.onLast?.();
+    for (const ac of this.aborts) ac.abort();
+    clearTimeout(this.timer);
+    this.release();
+  }
+
+  /** The microphone closed (every track, once), the timers gone. */
+  private release(): void {
+    clearTimeout(this.timer);
+    for (const t of this.limitTimers) clearTimeout(t);
+    this.limitTimers = [];
+    const tracks = this.stream?.getTracks() ?? [];
+    this.stream = null;
+    for (const t of tracks) t.stop();
+  }
+}
+
+class MeetingRecorder {
+  private current: Recording | null = null;
+  private readonly listeners = new Set<() => void>();
+
+  snapshot = (): RecorderState | null => this.current?.s ?? null;
+
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+
+  /** Only the current recording's changes reach the page. */
+  private readonly notify = (r: Recording): void => {
+    if (r !== this.current) return;
+    for (const l of this.listeners) l();
+  };
+
+  /** Recording now (or finishing) in this tab. */
+  active(): boolean {
+    return !!this.current?.active();
+  }
+
+  begin(stream: MediaStream, o: Opts): void {
+    this.current?.abandon();
+    this.current = new Recording(stream, o, this.notify);
+    for (const l of this.listeners) l();
+  }
+
+  /** 회의 종료 of this tab's recording. */
+  async finish(code: string | null = null): Promise<void> {
+    await this.current?.finish(code);
+  }
+}
+
+export const recorder = new MeetingRecorder();
+
+// Leaving the page while recording loses the open piece (and ends the meeting): the browser asks first.
+if (typeof window !== "undefined")
+  window.addEventListener("beforeunload", (e) => {
+    if (recorder.active()) e.preventDefault();
+  });

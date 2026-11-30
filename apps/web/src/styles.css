@@ -2101,3 +2101,71 @@ fieldset.plain {
   font-weight: 600;
   cursor: pointer;
 }
+
+/* ---- 회의록 모드 (#273) ---- */
+.meeting-start {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.meeting-start p {
+  margin: 0;
+}
+.meeting {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 10px 12px;
+  margin: 0 0 16px;
+  min-width: 0;
+}
+.meeting-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 13px;
+}
+.meeting-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.meeting-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.meeting-dot.live {
+  background: var(--error);
+  animation: blink 1.2s steps(1) infinite;
+}
+.meeting-transcript > p {
+  margin: 10px 0 4px;
+}
+.meeting-lines {
+  max-height: 40vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.meeting-line {
+  margin: 0 0 6px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.meeting-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+.meeting-speaker {
+  font-size: 12px;
+  background: var(--chip);
+  border-radius: 999px;
+  padding: 1px 7px;
+}

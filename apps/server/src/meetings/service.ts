@@ -1,0 +1,1644 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import {
+  AUDIO_LIMITS,
+  MEETING_LIMITS,
+  MEETING_MAX_PIECES,
+  MEETING_OPEN,
+  type ChatSettings,
+  type MeetingCode,
+  type MeetingPieceStatus,
+  type MeetingsState,
+  type MeetingTranscript,
+  type MeetingView,
+} from "@agentlee/shared";
+import type { Db } from "../db/client.js";
+import { meetingPieces, meetings } from "../db/schema.js";
+import type { SettingsStore } from "../db/settings-store.js";
+import type { ConversationRow, ConversationStore } from "../conversations/store.js";
+import type { AudioState } from "../audio/packages.js";
+import type { AudioRunner } from "../audio/runner.js";
+import { workFolders } from "../audio/runner.js";
+import { freeBytes } from "../audio/service.js";
+import { logEvent, type EventLogger } from "../logging.js";
+import { removeTree, writeInputCopy } from "../python/service.js";
+import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import { isInside } from "../fs-safety.js";
+import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
+import { storagePaths } from "../storage/paths.js";
+import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
+import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
+import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
+
+/**
+ * 회의록 모드 (#273 stage ②): receiving a meeting's recording and transcribing it on this Mac.
+ *
+ * **Making one** (`create`): the admin's switch (off by default until the minutes exist — stage ④), the local
+ * transcription installed and this user allowed to use it, the engine running here, free space; then the
+ * conversation (`kind: "meeting"`) and its meeting row in one immediate transaction — one recording per user (a
+ * partial unique index) and one on the whole server (checked in the same transaction). The recording tab gets a
+ * session token; only its SHA-256 is stored.
+ *
+ * **Pieces** (`accept`): the session's tab only, `recording` or `finishing` (and never past the last piece 회의 종료
+ * named). A piece is stored under its number once: the same bytes again is a success (a retry whose answer was lost),
+ * other bytes under that number a conflict. The bytes were capped while they came in and checked to be WebM; they
+ * live in the meeting's own folder (`meetings/<id>/`, apart from every scratch folder and from the conversation's
+ * attachments). **회의 종료** (`finish`) names the last piece: once every piece up to it is in — or after a wait,
+ * with the absent ones recorded as `missing` — the recording is `ended`.
+ *
+ * **The worker** (only the server holding the data lock runs it): one step at a time on the whole server, its own
+ * slot — independent of `audio_transcribe`'s (whose busy answer is unchanged). Pieces go strictly in order: ffmpeg
+ * decodes the piece in its sandbox (its length checked), the unit to transcribe runs from the quiet point the last
+ * piece was cut at to the quietest 200 ms of this piece's last 3 s (the last piece: to its end), MLX Whisper
+ * transcribes it (never OpenRouter: a local failure marks the piece failed), segment times past the unit are cut or
+ * dropped, known secrets go (the unit's text joined with the piece before, so a secret said across the cut is found
+ * too), and the last 180 s are labelled with speakers (Nemotron), their numbers carried over from the window before
+ * (`speakers.ts`). Logs carry fixed codes, numbers and times only — never a word of the meeting.
+ *
+ * **No recovery** (확정 사항 4): at start every recording of another process is `stopped`; what was transcribed stays,
+ * pieces not transcribed are discarded. A recording whose pieces stop coming is stopped too (a closed tab).
+ * **Deleting** the conversation stops its step at once and removes its folder (and the deletion job checks again).
+ */
+
+export type MeetingRow = typeof meetings.$inferSelect;
+export type PieceRow = typeof meetingPieces.$inferSelect;
+
+export class MeetingRefusal extends Error {
+  constructor(
+    readonly code: MeetingCode | "not_found",
+    readonly status: number,
+    readonly extra: Record<string, unknown> = {},
+  ) {
+    super(code);
+  }
+}
+
+/** The admin's 회의록 모드 switch (off unless turned on), stored in settings. */
+export class MeetingSwitch {
+  static readonly KEY = "meeting.enabled";
+  constructor(private readonly settings?: Pick<SettingsStore, "get" | "set">) {}
+  enabled(): boolean {
+    return this.settings?.get(MeetingSwitch.KEY) === "on";
+  }
+  set(on: boolean): void {
+    this.settings?.set(MeetingSwitch.KEY, on ? "on" : "off");
+  }
+}
+
+export type MeetingLimits = {
+  /** Seconds of one piece (the recorder's restart interval). */
+  pieceSeconds: number;
+  /** A recording with no new piece for this long is stopped (a closed tab). */
+  idleMs: number;
+  /** 회의 종료 waits this long for pieces still on their way; the rest are recorded missing. */
+  finishWaitMs: number;
+  /** A hole in the numbers while later pieces are in: recorded missing after this. */
+  gapWaitMs: number;
+  /** How often the worker looks for work. */
+  tickMs: number;
+  /** One step (decode, words, speakers) at most this long; past it the piece fails. */
+  stepTimeoutMs: number;
+  /** Free space a new meeting needs, and an upload. */
+  createFreeBytes: number;
+  uploadFreeBytes: number;
+};
+
+const DEFAULT_LIMITS: MeetingLimits = {
+  pieceSeconds: MEETING_LIMITS.pieceSeconds,
+  idleMs: 150_000,
+  finishWaitMs: 60_000,
+  gapWaitMs: 90_000,
+  tickMs: 1000,
+  stepTimeoutMs: 5 * 60_000,
+  createFreeBytes: AUDIO_LIMITS.minFreeBytes,
+  uploadFreeBytes: 512 * 1024 * 1024,
+};
+
+export type MeetingServiceOptions = {
+  db: Db;
+  dataDir: string;
+  conversations: Pick<ConversationStore, "create" | "get" | "onDeleted">;
+  runner: AudioRunner;
+  /** The app's pinned audio set (packages and models), as `audio_transcribe` uses it. */
+  state: () => AudioState;
+  switch: MeetingSwitch;
+  /** This user may use the local transcription now (`audio-transcription` allowed). */
+  allowed: (userId: string) => boolean;
+  log?: EventLogger | undefined;
+  now?: () => number;
+  limits?: Partial<MeetingLimits>;
+  /** Tests: the free space of the data volume. */
+  freeBytes?: (dataDir: string) => number;
+  /** The registry whose registrations mark the held words (default: the process's own). */
+  registry?: KnownSecrets;
+  /**
+   * Stored words masked in place (a value registered later): the old bytes may still be in the WAL — the clean-up
+   * marker is set in that transaction and this asks for the checkpoint after it (`StoredRescrub.cleanup`).
+   */
+  cleanup?: () => void;
+};
+
+const OPEN = ["recording", "finishing"] as const;
+const TERMINAL: ReadonlySet<MeetingPieceStatus> = new Set(["done", "failed", "missing", "discarded"]);
+const sha = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
+const TITLE_TIME = new Intl.DateTimeFormat("ko-KR", {
+  timeZone: "Asia/Seoul",
+  month: "long",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+type Segment = { start: number; end: number; text: string; speaker: number | null };
+/** A piece with its place on the meeting's timeline (from the scan). */
+type Placed = PieceRow & { at: number };
+type Job =
+  | { kind: "piece"; meeting: MeetingRow; row: Placed; prev: Placed | undefined }
+  | { kind: "flush"; meeting: MeetingRow; row: Placed }
+  | { kind: "speakers"; meeting: MeetingRow; row: Placed };
+
+/** Files of one meeting: its pieces as they came, and their decoded PCM. */
+const pieceFile = (dir: string, seq: number) => path.join(dir, `piece-${seq}.webm`);
+const pcmFile = (dir: string, seq: number) => path.join(dir, `pcm-${seq}.raw`);
+
+/** An EBML variable-length number at `at`: its length and value (`id`: the marker bits kept, as element ids are). */
+function vint(b: Buffer, at: number, id = false): { len: number; value: number } | undefined {
+  const first = b[at];
+  if (first === undefined || first === 0) return undefined;
+  let len = 1;
+  while (!(first & (0x80 >> (len - 1)))) len++;
+  if (len > (id ? 4 : 8) || at + len > b.length) return undefined;
+  let value = id ? first : first & (0xff >> len);
+  for (let i = 1; i < len; i++) value = value * 256 + b[at + i]!;
+  return { len, value };
+}
+
+/**
+ * The file starts with an EBML header (`1A 45 DF A3`) whose `DocType` element (`42 82`) says `webm` — read as the
+ * header's own elements (review r1 P2-4), not a search for the word. The whole header must be in `head`.
+ */
+export function isWebm(head: Buffer): boolean {
+  if (head.length < 8 || head.readUInt32BE(0) !== 0x1a45dfa3) return false;
+  const size = vint(head, 4);
+  if (!size) return false;
+  let p = 4 + size.len;
+  const end = p + size.value;
+  if (end > head.length) return false;
+  while (p < end) {
+    const id = vint(head, p, true);
+    if (!id) return false;
+    const sz = vint(head, p + id.len);
+    if (!sz) return false;
+    const data = p + id.len + sz.len;
+    if (data + sz.value > end) return false;
+    if (id.value === 0x4282)
+      return head.toString("latin1", data, data + sz.value).replace(/\0+$/, "") === "webm";
+    p = data + sz.value;
+  }
+  return false;
+}
+
+/** A plain folder (created owner-only when missing), never a link. */
+function plainFolder(dir: string): boolean {
+  let st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) {
+    fs.mkdirSync(dir, { mode: 0o700 });
+    st = fs.lstatSync(dir);
+  }
+  return !st.isSymbolicLink() && st.isDirectory();
+}
+
+/** A file's bytes through a no-follow open (undefined when it is not there). */
+function readPlain(file: string): Buffer | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch {
+    return undefined;
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) return undefined;
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export class MeetingService {
+  readonly boot = crypto.randomBytes(6).toString("hex");
+  private readonly limits: MeetingLimits;
+  private readonly now: () => number;
+  private timer: NodeJS.Timeout | undefined;
+  private running: Promise<void> | undefined;
+  private again = false;
+  private started = false;
+  private closed = false;
+  /**
+   * Per meeting, its last words not stored yet (`HOLD` characters as Whisper gave them, meetings/redact.ts) — in this
+   * process's memory only, never logged; stored when the meeting ends or stops, lost with a restart.
+   */
+  private readonly held = new Map<string, Held>();
+  private readonly offRegistered: () => void;
+  /**
+   * Meetings to stop on the next pass, before anything else of theirs runs (review r7): a registration whose write
+   * failed (`meeting_storage_failed`), or a piece whose failure could not be written (`row`: that failure is written
+   * again — the piece `failed`, its counted length kept). Meanwhile nothing of theirs is taken or stored, and reads
+   * stay masked.
+   */
+  private readonly mustStop = new Map<string, { code: MeetingCode; row?: Placed }>();
+  /** The step under way: its meeting and its stop. */
+  private current: { meetingId: string; stop: AbortController } | undefined;
+
+  constructor(private readonly o: MeetingServiceOptions) {
+    this.limits = { ...DEFAULT_LIMITS, ...o.limits };
+    this.now = o.now ?? Date.now;
+    o.conversations.onDeleted((c) => this.deleted(c));
+    this.offRegistered = (o.registry ?? knownSecrets).onRegistered(() => this.registered());
+  }
+
+  get pieceSeconds(): number {
+    return this.limits.pieceSeconds;
+  }
+
+  enabled(): boolean {
+    return this.o.switch.enabled();
+  }
+
+  /** Turned off: every meeting with work left stops now (its step too) — review r1 P1-4. */
+  setEnabled(on: boolean): void {
+    this.o.switch.set(on);
+    if (!on) for (const m of this.working()) this.stop(m.conversationId, "meeting_switched_off");
+  }
+
+  /** Why this user cannot start a meeting now, or undefined. */
+  refusal(userId: string): MeetingCode | undefined {
+    if (!this.o.switch.enabled()) return "meeting_disabled";
+    if (!this.o.allowed(userId)) return "meeting_not_allowed";
+    if (!this.started || this.closed || this.o.state().state !== "available") return "meeting_unavailable";
+    return undefined;
+  }
+
+  state(userId: string): MeetingsState {
+    const reason = this.refusal(userId) ?? null;
+    const open = this.o.db
+      .select({ id: meetings.conversationId })
+      .from(meetings)
+      .where(and(eq(meetings.ownerId, userId), inArray(meetings.status, [...OPEN])))
+      .get();
+    return {
+      enabled: reason === null,
+      reason,
+      pieceSeconds: this.limits.pieceSeconds,
+      maxSeconds: MEETING_LIMITS.maxSeconds,
+      open: open ? { conversationId: open.id } : null,
+    };
+  }
+
+  get(conversationId: string): MeetingRow | undefined {
+    return this.o.db.select().from(meetings).where(eq(meetings.conversationId, conversationId)).get();
+  }
+
+  /** The meeting conversation and its row, in one transaction. The token goes to the recording tab only. */
+  create(
+    userId: string,
+    start: { settings: ChatSettings | null; fallback: boolean; limitedUntil?: number | undefined },
+  ): { conversation: ConversationRow; meeting: MeetingRow; token: string } {
+    const no = this.refusal(userId);
+    if (no) throw new MeetingRefusal(no, no === "meeting_unavailable" ? 503 : 403);
+    if ((this.o.freeBytes ?? freeBytes)(this.o.dataDir) < this.limits.createFreeBytes)
+      throw new MeetingRefusal("meeting_disk_full", 507);
+    const token = crypto.randomBytes(24).toString("base64url");
+    const t = this.now();
+    const made = this.o.db.$client
+      .transaction(() => {
+        const open = this.o.db
+          .select({ id: meetings.conversationId, ownerId: meetings.ownerId })
+          .from(meetings)
+          .where(inArray(meetings.status, [...OPEN]))
+          .all();
+        const mine = open.find((m) => m.ownerId === userId);
+        if (mine) throw new MeetingRefusal("meeting_open", 409, { conversationId: mine.id });
+        if (open.length) throw new MeetingRefusal("meeting_busy", 409);
+        const conversation = this.o.conversations.create(userId, {
+          title: `회의 ${TITLE_TIME.format(t)}`,
+          kind: "meeting",
+          settings: start.settings,
+          fallback: start.fallback,
+          limitedUntil: start.limitedUntil,
+        });
+        const meeting: MeetingRow = {
+          conversationId: conversation.id,
+          ownerId: userId,
+          status: "recording",
+          recorderSession: sha(token),
+          startedAt: t,
+          endedAt: null,
+          recordedMs: 0,
+          expectedLastSeq: null,
+          finishRequestedAt: null,
+          lastPieceAt: t,
+          transcriptVersion: 0,
+          liveSpeakers: null,
+          minutesRunId: null,
+          minutesArtifactId: null,
+          finalFileId: null,
+          errorCode: null,
+          boot: this.boot,
+          createdAt: t,
+          updatedAt: t,
+        };
+        this.o.db.insert(meetings).values(meeting).run();
+        return { conversation, meeting };
+      })
+      .immediate();
+    logEvent(this.o.log, "info", "meeting.started", { userId, conversationId: made.conversation.id });
+    return { ...made, token };
+  }
+
+  /**
+   * A meeting conversation whose recording is already over (`stopped`, nothing to transcribe) — the permission
+   * tests' fixture, and a record for tests of the reads. Its conversation's id.
+   */
+  recordStopped(userId: string): string {
+    const t = this.now();
+    return this.o.db.$client.transaction(() => {
+      const c = this.o.conversations.create(userId, { title: "회의", kind: "meeting" });
+      this.o.db
+        .insert(meetings)
+        .values({
+          conversationId: c.id,
+          ownerId: userId,
+          status: "stopped",
+          recorderSession: sha(crypto.randomBytes(24).toString("base64url")),
+          startedAt: t,
+          endedAt: t,
+          lastPieceAt: t,
+          errorCode: "meeting_stopped_by_user",
+          boot: this.boot,
+          createdAt: t,
+          updatedAt: t,
+        })
+        .run();
+      return c.id;
+    })();
+  }
+
+  pieces(conversationId: string): PieceRow[] {
+    return this.o.db
+      .select()
+      .from(meetingPieces)
+      .where(eq(meetingPieces.meetingId, conversationId))
+      .orderBy(asc(meetingPieces.seq))
+      .all();
+  }
+
+  /** The pieces in order with their start on the meeting's timeline (a piece without a length counts as nominal). */
+  private placed(rows: readonly PieceRow[]): Placed[] {
+    let at = 0;
+    let expect = 1;
+    const out: Placed[] = [];
+    for (const r of rows) {
+      // A hole in the numbers: nominal pieces in between.
+      at += Math.max(0, r.seq - expect) * this.limits.pieceSeconds * 1000;
+      const start = r.offsetMs ?? at;
+      out.push({ ...r, at: start });
+      at = start + (r.durationMs ?? this.limits.pieceSeconds * 1000);
+      expect = r.seq + 1;
+    }
+    return out;
+  }
+
+  view(conversationId: string): MeetingView | undefined {
+    const m = this.get(conversationId);
+    if (!m) return undefined;
+    const rows = this.placed(this.pieces(conversationId));
+    const count = (...s: MeetingPieceStatus[]) => rows.filter((r) => s.includes(r.status)).length;
+    const open = (OPEN as readonly string[]).includes(m.status);
+    const left = this.remaining(m, rows);
+    // Transcribed without a hole from the start: up to the first piece that is not done (missing, failed, still
+    // waiting) — review r1 P2-1. A done piece counts to its cut (its tail is the next one's, or still to come).
+    let until = 0;
+    for (const [i, r] of rows.entries()) {
+      if (r.seq !== i + 1 || r.status !== "done") break;
+      until = r.at + (r.cutMs ?? r.durationMs ?? 0);
+    }
+    return {
+      conversationId: m.conversationId,
+      status: m.status,
+      startedAt: m.startedAt,
+      endedAt: m.endedAt,
+      // Once the recording is closed: its start plus what was recorded (the pieces' decoded length) — not when 회의 종료
+      // arrived, which waits for the last upload (review r5).
+      recordingEndedAt: m.status === "recording" ? null : m.startedAt + m.recordedMs,
+      recordedSeconds: Math.round(m.recordedMs / 100) / 10,
+      // Final once nothing more can be added to it: closed, nothing still to arrive, every piece decoded (or missing
+      // / failed) — speaker steps may still run (review r8).
+      lengthFinal:
+        m.status !== "recording" &&
+        (!open ||
+          (m.expectedLastSeq !== null &&
+            left.waiting === 0 &&
+            rows.every((r) => r.durationMs !== null || r.status === "missing" || r.status === "failed"))),
+      expectedLastSeq: m.expectedLastSeq,
+      pieces: {
+        received: rows.filter((r) => r.sha256 !== null).length,
+        done: count("done"),
+        failed: count("failed"),
+        missing: count("missing"),
+        // From the one `remaining` reading: steps left to run, and apart, pieces still to arrive (review r4).
+        pending: open ? left.steps : 0,
+        waiting: open ? left.waiting : 0,
+      },
+      transcribedUntilMs: until,
+      version: m.transcriptVersion,
+      errorCode: m.errorCode,
+    };
+  }
+
+  /**
+   * The pieces changed after `since` (all without it). The words are scrubbed again as one text in order — a
+   * secret registered after they were stored, or said across two pieces, never leaves.
+   */
+  transcript(conversationId: string, since?: number): MeetingTranscript | undefined {
+    const m = this.get(conversationId);
+    if (!m) return undefined;
+    const rows = this.pieces(conversationId);
+    const all: Segment[] = rows.flatMap((r) => r.segments ?? []);
+    // (c) of meetings/redact.ts: the stored words and the held ones masked as one text at every read — a database
+    // step that failed or is still to come never shows anything plain.
+    const masked = maskMeeting(
+      all.map((s) => s.text),
+      this.held.get(conversationId),
+    );
+    const clean = masked.stored;
+    let i = 0;
+    const pieces = rows.map((r) => ({
+      seq: r.seq,
+      status: r.status,
+      version: r.version,
+      errorCode: r.errorCode,
+      segments: (r.segments ?? []).map((s) => ({
+        startMs: s.start,
+        endMs: s.end,
+        text: clean[i++]!,
+        speaker: s.speaker,
+      })),
+    }));
+    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned).
+    const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
+    const liveTail = renderHeld(masked.held).flatMap((w) =>
+      seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+    );
+    return {
+      version: m.transcriptVersion,
+      liveTail,
+      pieces: pieces
+        .filter((p) => since === undefined || p.version > since)
+        .map(({ version: _v, ...p }) => {
+          void _v;
+          return p;
+        }),
+    };
+  }
+
+  // ---- receiving ----
+
+  private sessionOk(m: MeetingRow, token: string | undefined): boolean {
+    if (!token || token.length > 200) return false;
+    const a = Buffer.from(sha(token), "hex");
+    const b = Buffer.from(m.recorderSession, "hex");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  /**
+   * Before a piece's bytes are read: the meeting, the session, the number. A closed recording only takes a piece it
+   * already has (the same bytes again — told apart once they are in).
+   */
+  precheck(conversationId: string, token: string | undefined, seq: number): MeetingRow {
+    const m = this.get(conversationId);
+    if (!m) throw new MeetingRefusal("not_found", 404);
+    if (!this.sessionOk(m, token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
+    if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES)
+      throw new MeetingRefusal("meeting_piece_out_of_range", 400);
+    // To be stopped (a failed registration write, review r7): nothing more is taken.
+    if (this.mustStop.has(conversationId)) throw new MeetingRefusal("meeting_not_recording", 409);
+    this.mayRecord(m);
+    const had = this.o.db
+      .select({ id: meetingPieces.id })
+      .from(meetingPieces)
+      .where(and(eq(meetingPieces.meetingId, conversationId), eq(meetingPieces.seq, seq)))
+      .get();
+    // The same piece again is told apart once its bytes are in — while the recording still takes pieces.
+    if (had) return m;
+    if (m.expectedLastSeq !== null && seq > m.expectedLastSeq)
+      throw new MeetingRefusal("meeting_piece_out_of_range", 409);
+    if (m.recordedMs > (MEETING_LIMITS.maxSeconds + this.limits.pieceSeconds) * 1000)
+      throw new MeetingRefusal("meeting_too_long", 409);
+    if ((this.o.freeBytes ?? freeBytes)(this.o.dataDir) < this.limits.uploadFreeBytes)
+      throw new MeetingRefusal("meeting_disk_full", 507);
+    return m;
+  }
+
+  /**
+   * The recording still takes pieces (review r1 P1-4, P1-5): the switch on, its owner still allowed to use the local
+   * transcription (revoked: the meeting stops), and the recording open. Checked before the bytes are read and again
+   * in the transaction that stores them.
+   */
+  private mayRecord(m: MeetingRow): void {
+    if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
+    // A closed meeting is refused as it is — its history never changes because of a late piece (review r2).
+    if (!MEETING_OPEN.has(m.status)) throw new MeetingRefusal("meeting_not_recording", 409);
+    if (!this.o.allowed(m.ownerId)) {
+      this.stop(m.conversationId, "meeting_not_allowed");
+      throw new MeetingRefusal("meeting_not_allowed", 403);
+    }
+  }
+
+  /** The meeting's folder (made owner-only), or undefined when it cannot be a plain folder. */
+  folder(conversationId: string): string | undefined {
+    const p = storagePaths(this.o.dataDir);
+    try {
+      fs.mkdirSync(p.root, { recursive: true, mode: 0o700 });
+      if (!plainFolder(p.meetings)) return undefined;
+      const dir = p.meetingDir(conversationId);
+      return plainFolder(dir) ? dir : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A fresh temporary name in the meeting's folder (same file system as the piece's final name). */
+  tempFile(conversationId: string): string | undefined {
+    const dir = this.folder(conversationId);
+    return dir ? path.join(dir, `.tmp-${crypto.randomUUID()}`) : undefined;
+  }
+
+  /**
+   * A received piece (`tmp`, capped while it came in): checked to be WebM, then stored under its number — or found to
+   * be the one already there. Removes `tmp` in every case.
+   */
+  accept(input: {
+    conversationId: string;
+    token: string | undefined;
+    seq: number;
+    tmp: string;
+    bytes: number;
+    sha256: string;
+    declaredSha?: string | undefined;
+  }): { seq: number; sha256: string; duplicate: boolean } {
+    const { conversationId, seq, tmp } = input;
+    try {
+      if (input.bytes === 0) throw new MeetingRefusal("meeting_piece_empty", 400);
+      const buf = Buffer.alloc(256);
+      let got: number;
+      const fd = fs.openSync(tmp, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        got = fs.readSync(fd, buf, 0, buf.length, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (!isWebm(buf.subarray(0, got))) throw new MeetingRefusal("meeting_piece_type", 415);
+      if (input.declaredSha !== undefined && input.declaredSha.toLowerCase() !== input.sha256)
+        throw new MeetingRefusal("meeting_piece_hash", 400);
+      const t = this.now();
+      const out = this.o.db.$client
+        .transaction(() => {
+          const m = this.get(conversationId);
+          if (!m) throw new MeetingRefusal("not_found", 404);
+          if (!this.sessionOk(m, input.token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
+          if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
+          if (!MEETING_OPEN.has(m.status) || this.mustStop.has(conversationId))
+            throw new MeetingRefusal("meeting_not_recording", 409);
+          if (!this.o.allowed(m.ownerId)) throw new MeetingRefusal("meeting_not_allowed", 403);
+          const had = this.o.db
+            .select()
+            .from(meetingPieces)
+            .where(and(eq(meetingPieces.meetingId, conversationId), eq(meetingPieces.seq, seq)))
+            .get();
+          if (had) {
+            if (had.sha256 === input.sha256) return { seq, sha256: input.sha256, duplicate: true };
+            if (had.status === "missing") throw new MeetingRefusal("meeting_piece_closed", 409);
+            throw new MeetingRefusal("meeting_piece_conflict", 409);
+          }
+          if (m.expectedLastSeq !== null && seq > m.expectedLastSeq)
+            throw new MeetingRefusal("meeting_piece_out_of_range", 409);
+          const dir = storagePaths(this.o.dataDir).meetingDir(conversationId);
+          // Moved under its number inside this synchronous step: no other request runs between the check above and
+          // here, so two pieces never share a name. A file there without a row is a left-over (a crash between the
+          // two): it goes first.
+          fs.rmSync(pieceFile(dir, seq), { force: true });
+          fs.renameSync(tmp, pieceFile(dir, seq));
+          this.o.db
+            .insert(meetingPieces)
+            .values({
+              id: crypto.randomUUID(),
+              meetingId: conversationId,
+              seq,
+              status: "received",
+              sha256: input.sha256,
+              bytes: input.bytes,
+              receivedAt: t,
+              updatedAt: t,
+            })
+            .run();
+          this.o.db
+            .update(meetings)
+            .set({ lastPieceAt: t, updatedAt: t })
+            .where(eq(meetings.conversationId, conversationId))
+            .run();
+          return { seq, sha256: input.sha256, duplicate: false };
+        })
+        .immediate();
+      if (!out.duplicate) this.wake();
+      return out;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
+  /** 회의 종료: the last piece's number. Again with the same number is a success; another one a conflict. */
+  finish(conversationId: string, token: string | undefined, lastSeq: number): MeetingView {
+    const t = this.now();
+    this.o.db.$client
+      .transaction(() => {
+        const m = this.get(conversationId);
+        if (!m) throw new MeetingRefusal("not_found", 404);
+        if (!this.sessionOk(m, token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
+        if (m.expectedLastSeq !== null) {
+          if (m.expectedLastSeq !== lastSeq) throw new MeetingRefusal("meeting_finish_conflict", 409);
+          return;
+        }
+        if (m.status !== "recording") throw new MeetingRefusal("meeting_not_recording", 409);
+        const top = this.o.db
+          .select({ n: sql<number>`max(${meetingPieces.seq})` })
+          .from(meetingPieces)
+          .where(eq(meetingPieces.meetingId, conversationId))
+          .get();
+        if ((top?.n ?? 0) > lastSeq) throw new MeetingRefusal("meeting_finish_conflict", 409);
+        this.o.db
+          .update(meetings)
+          .set({ status: "finishing", expectedLastSeq: lastSeq, finishRequestedAt: t, updatedAt: t })
+          .where(eq(meetings.conversationId, conversationId))
+          .run();
+      })
+      .immediate();
+    this.housekeep();
+    this.wake();
+    return this.view(conversationId)!;
+  }
+
+  /** Stops a meeting (확정 사항 4): what was transcribed stays; pieces not transcribed are discarded. */
+  stop(conversationId: string, code: MeetingCode): MeetingView | undefined {
+    const changed = this.o.db.$client.transaction(() => {
+      const m = this.get(conversationId);
+      // Only a meeting with work left (recording or finishing): an ended one keeps its history.
+      if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
+      this.stopRow(m, code);
+      return true;
+    })();
+    if (changed) this.afterStop(conversationId, code);
+    return this.view(conversationId);
+  }
+
+  /** After a stop committed: its step stopped, its untranscribed sound gone. */
+  private afterStop(conversationId: string, code: MeetingCode): void {
+    // Its held words were stored by the stop's own transaction (committed now).
+    this.held.delete(conversationId);
+    if (this.current?.meetingId === conversationId && !this.current.stop.signal.aborted)
+      this.current.stop.abort();
+    this.discardFiles(conversationId);
+    logEvent(this.o.log, "info", "meeting.stopped", { conversationId, meetingCode: code });
+  }
+
+  /**
+   * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
+   * the transcript's). Stored words only grow.
+   */
+  private appendWords(writes: readonly Write[], v: number, t: number): void {
+    const byRow = new Map<string, Write[]>();
+    for (const w of writes) byRow.set(w.rowId, [...(byRow.get(w.rowId) ?? []), w]);
+    for (const [rowId, ws] of byRow) {
+      const r = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, rowId)).get();
+      if (!r?.segments) continue;
+      const segs = r.segments.map((x) => ({ ...x }));
+      for (const w of ws) if (segs[w.index]) segs[w.index]!.text += w.text;
+      this.o.db
+        .update(meetingPieces)
+        .set({ segments: segs, version: v, updatedAt: t })
+        .where(eq(meetingPieces.id, rowId))
+        .run();
+    }
+  }
+
+  /** Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). */
+  private flushHeld(meetingId: string): void {
+    // Memory is left as it is: the caller forgets the held words once this transaction committed (review r5).
+    const held = this.held.get(meetingId);
+    if (!held?.parts.length) return;
+    // The whole meeting judged first (`maskMeeting`): a value registered whose masks could not be written yet is
+    // masked on both sides here; then the held words, with every range found, appended.
+    const v = this.bump(meetingId);
+    const t = this.now();
+    const rows = this.pieces(meetingId);
+    const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
+    const whole = maskMeeting(texts, held);
+    let k = 0;
+    for (const p of rows) {
+      const segs = (p.segments ?? []).map((x) => ({ ...x, text: whole.stored[k++]! }));
+      if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+      // Stored words masked in place: their old bytes may be in the WAL (asked for once this has committed).
+      this.markCleanup();
+      setImmediate(() => this.o.cleanup?.());
+      this.o.db
+        .update(meetingPieces)
+        .set({ segments: segs, version: v, updatedAt: t })
+        .where(eq(meetingPieces.id, p.id))
+        .run();
+    }
+    const r = maskStream(whole.held, [], true);
+    this.appendWords(r.writes, v, t);
+  }
+
+  /**
+   * The whole meeting masked by reference 2 (`maskMeeting`): every stored segment and the held words judged as one
+   * text; the stored rows masked further in one transaction (their and the meeting's versions up), the held words'
+   * ranges kept once that committed. `look`: judged only when these values are in it (the rescrub's new ones).
+   * `inTx`: called inside the transaction when rows changed. True when rows changed.
+   */
+  remask(id: string, o: { look?: KnownSecrets; inTx?: () => void } = {}): boolean {
+    const held = this.held.get(id);
+    let changed = false;
+    const next = this.o.db.$client
+      .transaction(() => {
+        const rows = this.pieces(id);
+        const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
+        if (o.look) {
+          const joined = texts.join("") + (held?.parts.map((p) => p.raw).join("") ?? "");
+          if (!knownMasks(joined, { tail: true, all: true, registry: o.look }).length) return held;
+        }
+        const r = maskMeeting(texts, held);
+        if (r.stored.some((x, i) => x !== texts[i])) {
+          const v = this.bump(id);
+          const t = this.now();
+          let k = 0;
+          for (const p of rows) {
+            const segs = (p.segments ?? []).map((x) => ({ ...x, text: r.stored[k++]! }));
+            if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+            this.o.db
+              .update(meetingPieces)
+              .set({ segments: segs, version: v, updatedAt: t })
+              .where(eq(meetingPieces.id, p.id))
+              .run();
+          }
+          changed = true;
+          this.markCleanup();
+          o.inTx?.();
+        }
+        return r.held;
+      })
+      .immediate();
+    if (held && next && this.held.get(id) === held) this.held.set(id, next);
+    if (changed) this.o.cleanup?.();
+    return changed;
+  }
+
+  /**
+   * (a) A value registered, synchronously, before any rescrub or read: every meeting holding words back is masked
+   * whole (`remask`). A write that fails leaves the meeting to be stopped right after (확정 사항 4 — its transcript
+   * kept); reads mask it meanwhile (c).
+   */
+  private registered(): void {
+    for (const [id, held] of [...this.held]) {
+      if (!held.parts.length) continue;
+      try {
+        this.remask(id);
+      } catch (e) {
+        this.mustStop.set(id, { code: "meeting_storage_failed" });
+        logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
+        setImmediate(() => this.wake());
+      }
+    }
+  }
+
+  /**
+   * Inside a transaction that masks stored words in place: the file clean-up marker (`secrets.file_cleanup_pending`,
+   * the same contract as every rescrub — ops §30.3), so the WAL frames with the old bytes are checkpointed away.
+   */
+  private markCleanup(): void {
+    setKey(this.o.db.$client, CLEANUP_PENDING_KEY, "1");
+  }
+
+  /** Inside a transaction: the meeting `stopped`, its untranscribed pieces `discarded`, its held words stored. */
+  private stopRow(m: MeetingRow, code: MeetingCode): void {
+    this.flushHeld(m.conversationId);
+    const t = this.now();
+    this.o.db
+      .update(meetings)
+      .set({ status: "stopped", errorCode: code, endedAt: m.endedAt ?? t, updatedAt: t })
+      .where(eq(meetings.conversationId, m.conversationId))
+      .run();
+    const v = this.bump(m.conversationId);
+    this.o.db
+      .update(meetingPieces)
+      .set({ status: "discarded", version: v, updatedAt: t })
+      .where(
+        and(
+          eq(meetingPieces.meetingId, m.conversationId),
+          inArray(meetingPieces.status, ["received", "transcribing"]),
+        ),
+      )
+      .run();
+  }
+
+  /** The discarded pieces' files go (their sound was never transcribed and never will be). */
+  private discardFiles(conversationId: string): void {
+    let dir: string;
+    try {
+      dir = storagePaths(this.o.dataDir).meetingDir(conversationId);
+    } catch {
+      return;
+    }
+    for (const r of this.pieces(conversationId))
+      if (r.status === "discarded") {
+        fs.rmSync(pieceFile(dir, r.seq), { force: true });
+        fs.rmSync(pcmFile(dir, r.seq), { force: true });
+      }
+  }
+
+  /** The next transcript version (inside the caller's transaction). */
+  private bump(conversationId: string): number {
+    const r = this.o.db.$client
+      .prepare(
+        "UPDATE meetings SET transcript_version = transcript_version + 1 WHERE conversation_id = ? RETURNING transcript_version AS v",
+      )
+      .get(conversationId) as { v: number } | undefined;
+    return r?.v ?? 0;
+  }
+
+  // ---- deleting ----
+
+  private deleted(c: ConversationRow): void {
+    if (c.kind !== "meeting") return;
+    this.held.delete(c.id);
+    if (this.current?.meetingId === c.id) this.current.stop.abort();
+    this.removeFolder(c.id);
+  }
+
+  /** The meeting's folder gone (true when there is none left). Never throws. */
+  removeFolder(conversationId: string): boolean {
+    try {
+      return removeTree(storagePaths(this.o.dataDir).meetingDir(conversationId));
+    } catch {
+      return false;
+    }
+  }
+
+  // ---- the engine ----
+
+  /** The lock-holding server: other processes' recordings stopped, left-over folders removed, then the loop. */
+  start(): void {
+    if (this.started || this.closed) return;
+    this.started = true;
+    this.recover();
+    this.timer = setInterval(() => this.wake(), this.limits.tickMs);
+    this.timer.unref();
+    this.wake();
+  }
+
+  /** No new work; the step under way is stopped. Recordings stay as they are (the next start stops them). */
+  async close(): Promise<void> {
+    this.closed = true;
+    this.offRegistered();
+    clearInterval(this.timer);
+    this.current?.stop.abort();
+    await this.running;
+  }
+
+  /** Waits for the loop to have nothing left to do right now (tests). */
+  async idle(): Promise<void> {
+    while (this.running) await this.running;
+    await this.tick();
+  }
+
+  private recover(): void {
+    let stopped = 0;
+    try {
+      // Every meeting with work left (recording, finishing, or ended with a piece or a tail not transcribed — review
+      // r1 P2-3) belongs to another process now: stopped, what was transcribed kept.
+      for (const m of this.working()) {
+        if (m.boot === this.boot) continue;
+        this.o.db.$client.transaction(() => this.stopRow(m, "meeting_interrupted"))();
+        stopped++;
+      }
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.sweep_failed", { err: e });
+    }
+    if (stopped) logEvent(this.o.log, "info", "meeting.recovered", { count: stopped });
+    const p = storagePaths(this.o.dataDir);
+    let ok = true;
+    // Only plain folders inside DATA_DIR are walked (the same checks as an upload's — review r1 P2-5).
+    let rootReal = p.root;
+    try {
+      rootReal = fs.realpathSync.native(p.root);
+    } catch {
+      // no data folder yet: nothing to walk
+    }
+    const walkable = (dir: string) => {
+      const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!st) return false;
+      if (st.isSymbolicLink() || !st.isDirectory() || !isInside(fs.realpathSync.native(dir), rootReal)) {
+        ok = false;
+        return false;
+      }
+      return true;
+    };
+    try {
+      // Step folders of the last process.
+      if (walkable(p.meetingScratch))
+        for (const n of fs.readdirSync(p.meetingScratch))
+          if (!removeTree(path.join(p.meetingScratch, n))) ok = false;
+      if (walkable(p.meetings))
+        for (const n of fs.readdirSync(p.meetings)) {
+          const dir = path.join(p.meetings, n);
+          // Folders no meeting owns any more (a delete whose clean-up the crash cut short).
+          if (!/^[A-Za-z0-9_-]{1,128}$/.test(n) || !this.get(n)) {
+            if (!removeTree(dir)) ok = false;
+            continue;
+          }
+          if (!walkable(dir)) continue;
+          // Files no row stands for: a piece moved in before its row committed, temporary files, discarded sound.
+          const rows = new Map(this.pieces(n).map((r) => [r.seq, r]));
+          for (const f of fs.readdirSync(dir)) {
+            const m = /^(piece|pcm)-(\d{1,6})\.(webm|raw)$/.exec(f);
+            const r = m ? rows.get(Number(m[2])) : undefined;
+            const keep =
+              !!m &&
+              !!r &&
+              r.status !== "discarded" &&
+              r.status !== "missing" &&
+              (m[1] === "piece" ? m[3] === "webm" && r.sha256 !== null : m[3] === "raw");
+            if (!keep) fs.rmSync(path.join(dir, f), { force: true, recursive: true });
+          }
+        }
+    } catch {
+      ok = false;
+    }
+    if (!ok) logEvent(this.o.log, "warn", "meeting.sweep_failed");
+  }
+
+  /** Runs the loop now (or once more right after the pass under way). */
+  wake(): void {
+    if (!this.started || this.closed) return;
+    if (this.running) {
+      this.again = true;
+      return;
+    }
+    void this.tick();
+  }
+
+  tick(): Promise<void> {
+    if (this.running) return this.running;
+    this.running = (async () => {
+      try {
+        for (;;) {
+          if (this.closed) return;
+          this.again = false;
+          this.housekeep();
+          const job = this.nextJob();
+          if (!job) {
+            if (!this.again) return;
+            continue;
+          }
+          await this.runJob(job);
+        }
+      } catch (e) {
+        logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
+      }
+    })().finally(() => {
+      this.running = undefined;
+    });
+    return this.running;
+  }
+
+  /**
+   * Meetings with work left, oldest first (review r2 ROOT B): every piece of work a meeting still has is in its own
+   * state — it stays `recording` or `finishing` until its last piece, tail and speakers are stored, and is `ended`
+   * only when nothing remains. So the switch, a permission taken back and a restart all find the work the same way.
+   */
+  private working(): MeetingRow[] {
+    return this.o.db
+      .select()
+      .from(meetings)
+      .where(inArray(meetings.status, [...OPEN]))
+      .orderBy(asc(meetings.startedAt))
+      .all();
+  }
+
+  /**
+   * What a meeting has left, read from its rows — the one place this is decided (review r3): `next`, the next step in
+   * order (none while a hole waits); `steps`, the steps left to run (words, speakers, tails); `waiting`, the pieces
+   * still to arrive (holes, and after 회의 종료 the ones up to the last). A done piece's speakers are left while the
+   * speaker state has not been tried up to its end; its tail while it was cut and no piece after it will take the
+   * tail (the next is missing, or it is the last one). Nothing left: `steps` and `waiting` 0 and no `next`.
+   */
+  private remaining(
+    m: MeetingRow,
+    pieces: readonly Placed[],
+  ): { next: Job | undefined; steps: number; waiting: number } {
+    const tried = Math.max(m.liveSpeakers?.until ?? 0, m.liveSpeakers?.tried ?? 0);
+    let next: Job | undefined;
+    let blocked = false;
+    let steps = 0;
+    let waiting = 0;
+    let prev: Placed | undefined;
+    let expect = 1;
+    const take = (j: Job) => {
+      if (!next && !blocked) next = j;
+    };
+    for (const [i, r] of pieces.entries()) {
+      // A hole: its pieces are awaited; nothing after it runs before (it is recorded missing or arrives).
+      if (r.seq !== expect) {
+        waiting += r.seq - expect;
+        blocked = true;
+      }
+      expect = r.seq + 1;
+      if (r.status === "received" || r.status === "transcribing") {
+        steps++;
+        take({ kind: "piece", meeting: m, row: r, prev });
+      } else if (r.status === "done") {
+        if (r.durationMs !== null && r.at + r.durationMs > tried) {
+          steps++;
+          take({ kind: "speakers", meeting: m, row: r });
+        }
+        const after = pieces[i + 1];
+        const lost = after ? after.seq === r.seq + 1 && after.status === "missing" : false;
+        const last = !after && m.status === "finishing" && m.expectedLastSeq === r.seq;
+        if (r.cutMs !== null && (lost || last)) {
+          steps++;
+          take({ kind: "flush", meeting: m, row: r });
+        }
+      }
+      prev = r;
+    }
+    if (m.status === "finishing" && m.expectedLastSeq !== null)
+      waiting += Math.max(0, m.expectedLastSeq - (expect - 1));
+    return { next, steps, waiting };
+  }
+
+  /** Recordings that went quiet, 회의 종료 that waited long enough, holes that will not fill, the switch turned off. */
+  private housekeep(): void {
+    const t = this.now();
+    const rows = this.working();
+    for (const m of rows) {
+      const must = this.mustStop.get(m.conversationId);
+      if (must) {
+        this.mustStop.delete(m.conversationId);
+        try {
+          // A failure write that fails again puts it back itself (failPiece); a stop that fails is put back here.
+          if (must.row) this.failPiece(must.row, must.code, {});
+          else this.stop(m.conversationId, must.code);
+        } catch (e) {
+          this.mustStop.set(m.conversationId, must);
+          logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: m.conversationId, err: e });
+        }
+        continue;
+      }
+      // The switch off or the owner no longer allowed: nothing more is taken or transcribed (review r1 P1-4, P1-5).
+      if (!this.o.switch.enabled()) {
+        this.stop(m.conversationId, "meeting_switched_off");
+        continue;
+      }
+      if (!this.o.allowed(m.ownerId)) {
+        this.stop(m.conversationId, "meeting_not_allowed");
+        continue;
+      }
+      if (m.status === "recording" && t - m.lastPieceAt > this.limits.idleMs) {
+        this.stop(m.conversationId, "meeting_idle");
+        continue;
+      }
+      const pieces = this.pieces(m.conversationId);
+      const have = new Set(pieces.map((p) => p.seq));
+      const top = Math.max(0, ...pieces.map((p) => p.seq));
+      const missing: number[] = [];
+      if (m.status === "finishing" && m.expectedLastSeq !== null) {
+        const absent = [];
+        for (let s = 1; s <= m.expectedLastSeq; s++) if (!have.has(s)) absent.push(s);
+        if (absent.length && t - (m.finishRequestedAt ?? t) <= this.limits.finishWaitMs) continue;
+        missing.push(...absent);
+      } else {
+        // A hole below a piece that came long ago will not fill any more: timed from the first piece after it
+        // that arrived (the earliest evidence of the hole — review r1 P2-1).
+        for (let s = 1; s < top; s++) {
+          if (have.has(s)) continue;
+          const first = Math.min(
+            ...pieces.filter((p) => p.seq > s && p.receivedAt !== null).map((p) => p.receivedAt!),
+          );
+          if (Number.isFinite(first) && t - first > this.limits.gapWaitMs) missing.push(s);
+        }
+      }
+      let ended = false;
+      this.o.db.$client
+        .transaction(() => {
+          const now = this.get(m.conversationId);
+          if (!now || !(OPEN as readonly string[]).includes(now.status)) return;
+          if (missing.length) {
+            const v = this.bump(m.conversationId);
+            for (const s of missing)
+              this.o.db
+                .insert(meetingPieces)
+                .values({
+                  id: crypto.randomUUID(),
+                  meetingId: m.conversationId,
+                  seq: s,
+                  status: "missing",
+                  errorCode: "meeting_piece_missing",
+                  version: v,
+                  updatedAt: t,
+                })
+                .onConflictDoNothing()
+                .run();
+          }
+          // `ended` only once nothing at all remains (every piece, tail and speaker step stored).
+          const left = this.remaining(now, this.placed(this.pieces(now.conversationId)));
+          if (now.status === "finishing" && !left.next && left.steps === 0 && left.waiting === 0) {
+            // The held words go in with the meeting's end.
+            this.flushHeld(now.conversationId);
+            this.o.db
+              .update(meetings)
+              // `ended_at`: when its last step was done (the recording's own end is `finish_requested_at`).
+              .set({ status: "ended", endedAt: t, updatedAt: t })
+              .where(eq(meetings.conversationId, m.conversationId))
+              .run();
+            this.bump(m.conversationId);
+            ended = true;
+          }
+        })
+        .immediate();
+      // Its held words went in with the meeting's end (committed now).
+      if (ended) this.held.delete(m.conversationId);
+      if (ended)
+        logEvent(this.o.log, "info", "meeting.ended", {
+          conversationId: m.conversationId,
+          count: m.expectedLastSeq ?? 0,
+          ...(this.pieces(m.conversationId).some((p) => p.status === "missing")
+            ? { meetingCode: "meeting_piece_missing" as const }
+            : {}),
+        });
+    }
+  }
+
+  /** The next step on the whole server: the oldest meeting's next one, in order. */
+  private nextJob(): Job | undefined {
+    if (!this.o.switch.enabled()) return undefined;
+    for (const m of this.working()) {
+      if (!this.o.allowed(m.ownerId) || this.mustStop.has(m.conversationId)) continue;
+      const { next } = this.remaining(m, this.placed(this.pieces(m.conversationId)));
+      if (next) return next;
+    }
+    return undefined;
+  }
+
+  private stillOn(meetingId: string, signal: AbortSignal): boolean {
+    if (signal.aborted) return false;
+    const m = this.get(meetingId);
+    // Still on, the switch too, and its owner still allowed (a permission taken back mid-step: nothing is stored;
+    // the next pass stops the meeting).
+    return (
+      !!m &&
+      (OPEN as readonly string[]).includes(m.status) &&
+      !this.mustStop.has(meetingId) &&
+      this.o.switch.enabled() &&
+      this.o.allowed(m.ownerId)
+    );
+  }
+
+  private workdir(): string {
+    const root = storagePaths(this.o.dataDir).meetingScratch;
+    fs.mkdirSync(path.dirname(root), { recursive: true, mode: 0o700 });
+    if (!plainFolder(root)) throw new Error("meeting scratch is not a plain folder");
+    const dir = path.join(root, crypto.randomUUID());
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const real = fs.realpathSync.native(dir);
+    const f = workFolders(real);
+    fs.mkdirSync(f.in, { mode: 0o700 });
+    fs.mkdirSync(f.out, { mode: 0o700 });
+    return real;
+  }
+
+  private async runJob(job: Job): Promise<void> {
+    const ready = this.o.state();
+    const meetingId = job.meeting.conversationId;
+    const stop = new AbortController();
+    this.current = { meetingId, stop };
+    let workdir: string | undefined;
+    const started = this.now();
+    // A step that hangs (a model that never answers) ends instead of holding the slot.
+    let timedOut = false;
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      stop.abort();
+    }, this.limits.stepTimeoutMs);
+    try {
+      if (ready.state !== "available") {
+        // The audio set went (uninstalled meanwhile): nothing can be transcribed — stopped like a failure.
+        this.stop(meetingId, "meeting_interrupted");
+        return;
+      }
+      // The owner's permission now, not when the meeting started (review r1 P1-5).
+      if (!this.o.allowed(job.meeting.ownerId)) {
+        this.stop(meetingId, "meeting_not_allowed");
+        return;
+      }
+      workdir = this.workdir();
+      if (job.kind === "piece") await this.piece(job, ready.env, workdir, stop.signal);
+      else if (job.kind === "flush") await this.flush(job, ready.env, workdir, stop.signal);
+      else await this.speakers(job, ready.env, workdir, stop.signal);
+    } catch (e) {
+      if (!stop.signal.aborted) {
+        // Anything unexpected: the words' step fails (never retried in a loop); a speaker step leaves no speakers.
+        if (job.kind === "speakers") this.labelled(job, undefined);
+        else this.failPiece(job.row, "meeting_stt_failed", {});
+        logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: meetingId, err: e });
+      }
+    } finally {
+      clearTimeout(deadline);
+      if (timedOut) {
+        if (job.kind === "speakers") this.labelled(job, undefined);
+        else {
+          const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, job.row.id)).get();
+          if (job.kind === "piece" ? now?.status === "transcribing" : now !== undefined && now.cutMs !== null)
+            this.failPiece(job.row, "meeting_stt_failed", {});
+        }
+      }
+      if (workdir) removeTree(workdir);
+      if (this.current?.stop === stop) this.current = undefined;
+      logEvent(this.o.log, "info", "meeting.step", {
+        conversationId: meetingId,
+        meetingSeq: job.row.seq,
+        durationMs: this.now() - started,
+      });
+    }
+  }
+
+  /**
+   * A piece (or its tail) that could not be transcribed on this Mac (확정 사항 4): the meeting is stopped with that
+   * code — what was transcribed stays, nothing more is taken or transcribed. A piece's words that failed: the piece
+   * `failed`. Its tail that failed (or whose sound cannot be read): the piece keeps its words and its cut — the
+   * transcript says how far it really got — and carries the code (review r2 P1-3).
+   */
+  private failPiece(
+    row: Placed,
+    code: MeetingCode,
+    set: Partial<Pick<PieceRow, "offsetMs" | "durationMs">>,
+  ): void {
+    const t = this.now();
+    let stopped: boolean;
+    try {
+      stopped = this.o.db.$client.transaction(() => {
+        const m = this.get(row.meetingId);
+        if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
+        const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
+        const v = this.bump(row.meetingId);
+        if (now && now.status === "done")
+          this.o.db
+            .update(meetingPieces)
+            .set({ errorCode: code, version: v, updatedAt: t })
+            .where(eq(meetingPieces.id, row.id))
+            .run();
+        else if (now && !TERMINAL.has(now.status))
+          this.o.db
+            .update(meetingPieces)
+            .set({ status: "failed", errorCode: code, cutMs: null, version: v, updatedAt: t, ...set })
+            .where(eq(meetingPieces.id, row.id))
+            .run();
+        this.stopRow(m, code);
+        return true;
+      })();
+    } catch (e) {
+      // The failure could not be written (the database refused for now): the meeting is kept to be stopped — this
+      // failure written again — on the next pass, before anything of it runs again (never decoded in a loop).
+      this.mustStop.set(row.meetingId, { code, row });
+      logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: row.meetingId, err: e });
+      return;
+    }
+    logEvent(this.o.log, "warn", "meeting.piece_failed", {
+      conversationId: row.meetingId,
+      meetingSeq: row.seq,
+      meetingCode: code,
+    });
+    if (stopped) this.afterStop(row.meetingId, code);
+  }
+
+  private async piece(
+    job: Extract<Job, { kind: "piece" }>,
+    env: Extract<AudioState, { state: "available" }>["env"],
+    workdir: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { meeting, row, prev } = job;
+    const meetingId = meeting.conversationId;
+    const dir = storagePaths(this.o.dataDir).meetingDir(meetingId);
+    const f = workFolders(workdir);
+    this.o.db
+      .update(meetingPieces)
+      .set({ status: "transcribing", updatedAt: this.now() })
+      .where(and(eq(meetingPieces.id, row.id), eq(meetingPieces.status, "received")))
+      .run();
+    // 1. The piece as it came, checked against its hash, into the step's input folder; ffmpeg decodes it there.
+    const input = path.join(f.in, "input.webm");
+    let fd: number;
+    try {
+      fd = fs.openSync(pieceFile(dir, row.seq), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    } catch {
+      return this.failPiece(row, "meeting_decode_failed", {});
+    }
+    try {
+      if (!writeInputCopy(fd, input, row.bytes ?? -1, row.sha256 ?? ""))
+        return this.failPiece(row, "meeting_decode_failed", {});
+    } finally {
+      fs.closeSync(fd);
+    }
+    // ffmpeg decodes no more than a piece may be plus a second (review r1 P2-4): a longer one is told by its length.
+    const maxS = this.limits.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds;
+    const conv = await this.o.runner.convert({ env, workdir, input, maxSeconds: maxS + 1 }, signal);
+    if (!this.stillOn(meetingId, signal)) return;
+    if (!conv.ok) return this.failPiece(row, "meeting_decode_failed", {});
+    // Its length (from the WAV's header) and its size before it is read whole.
+    const size = fs.lstatSync(conv.wav, { throwIfNoEntry: false })?.size ?? Infinity;
+    if (conv.seconds > maxS || size > msBytes((maxS + 1) * 1000) + 64 * 1024)
+      return this.failPiece(row, "meeting_piece_too_long", {});
+    const pcm = readWavPcm(conv.wav);
+    if (!pcm) return this.failPiece(row, "meeting_decode_failed", {});
+    const durationMs = bytesMs(pcm.length);
+    if (durationMs > maxS * 1000) return this.failPiece(row, "meeting_piece_too_long", {});
+    fs.rmSync(pcmFile(dir, row.seq), { force: true });
+    fs.writeFileSync(pcmFile(dir, row.seq), pcm, { flag: "wx", mode: 0o600 });
+    const offsetMs = row.at;
+    // Its verified length counts once, now — apart from its words (a recording shown while its last piece is still
+    // transcribed has its full length — review r6).
+    const counted = this.o.db.$client.transaction(() => {
+      const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
+      if (!now || now.status !== "transcribing") return "gone" as const;
+      if (now.durationMs !== null) return "before" as const;
+      this.o.db
+        .update(meetingPieces)
+        .set({ offsetMs, durationMs, updatedAt: this.now() })
+        .where(eq(meetingPieces.id, row.id))
+        .run();
+      this.o.db
+        .update(meetings)
+        .set({ recordedMs: sql`${meetings.recordedMs} + ${durationMs}`, updatedAt: this.now() })
+        .where(eq(meetings.conversationId, meetingId))
+        .run();
+      return "now" as const;
+    })();
+    if (counted === "gone") return;
+    // Counted before (a step of it ran already and its end was never written): stopped, its length kept — never
+    // decoded again in a loop (review r7).
+    if (counted === "before") return this.failPiece(row, "meeting_interrupted", {});
+
+    // 2. The unit: the tail of the piece before (from its quiet point) and this piece up to its own quiet point. A
+    //    tail that is due but cannot be read is that piece's failure (its sound is gone), never an empty tail.
+    let carryPcm: Buffer | undefined;
+    if (prev && prev.status === "done" && prev.cutMs !== null) {
+      const carry = readPlain(pcmFile(dir, prev.seq));
+      if (!carry) return this.failPiece(prev, "meeting_decode_failed", {});
+      carryPcm = carry.subarray(Math.min(carry.length, msBytes(prev.cutMs)));
+    }
+    const last = meeting.expectedLastSeq === row.seq;
+    const cutMs = last
+      ? undefined
+      : quietestCut(pcm, { lookMs: MEETING_LIMITS.cutLookMs, windowMs: MEETING_LIMITS.cutWindowMs });
+    const unit = Buffer.concat([
+      carryPcm ?? Buffer.alloc(0),
+      pcm.subarray(0, cutMs === undefined ? pcm.length : msBytes(cutMs)),
+    ]);
+    const unitStartMs = carryPcm && prev ? prev.at + prev.cutMs! : offsetMs;
+    const unitMs = bytesMs(unit.length);
+
+    // 3. Whisper on this Mac — a failure is the piece's (no outside fallback for a meeting).
+    let segments: Segment[] = [];
+    if (unitMs >= 100) {
+      const wav = path.join(f.out, "unit.wav");
+      fs.writeFileSync(wav, wavOf(unit), { flag: "wx", mode: 0o600 });
+      const words = await this.o.runner.transcribe(
+        { env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+        signal,
+      );
+      if (!this.stillOn(meetingId, signal)) return;
+      fs.rmSync(wav, { force: true });
+      if (!words.ok) return this.failPiece(row, "meeting_stt_failed", { offsetMs, durationMs });
+      segments = placeSegments(words.segments, unitStartMs, unitMs).map((s) => ({
+        ...s,
+        text: s.text.slice(0, MEETING_LIMITS.segmentChars),
+        speaker: null,
+      }));
+    }
+
+    // 4. Stored with the secrets out — scrubbed together with the piece before (a secret said across the cut). Its
+    //    speakers are the next step (left in its state until they are stored).
+    const stored = this.store(meetingId, row, prev, segments, {
+      status: "done",
+      offsetMs,
+      durationMs,
+      unitStartMs,
+      cutMs: cutMs ?? null,
+      errorCode: null,
+    });
+    if (!stored) return;
+    logEvent(this.o.log, "info", "meeting.piece_done", {
+      conversationId: meetingId,
+      meetingSeq: row.seq,
+      count: segments.length,
+    });
+  }
+
+  /** The tail after a piece's quiet point, transcribed on its own (nothing came after it to carry it). */
+  private async flush(
+    job: Extract<Job, { kind: "flush" }>,
+    env: Extract<AudioState, { state: "available" }>["env"],
+    workdir: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { meeting, row } = job;
+    const meetingId = meeting.conversationId;
+    const dir = storagePaths(this.o.dataDir).meetingDir(meetingId);
+    const pcm = readPlain(pcmFile(dir, row.seq));
+    // Its sound gone (unreadable): the tail failed — the piece keeps its words and its real end (review r2 P1-3).
+    if (!pcm) return this.failPiece(row, "meeting_decode_failed", {});
+    const cut = row.cutMs!;
+    const tail = pcm.subarray(Math.min(pcm.length, msBytes(cut)));
+    const unitMs = bytesMs(tail.length);
+    let segments: Segment[] = [];
+    if (unitMs >= 100) {
+      const wav = path.join(workFolders(workdir).out, "unit.wav");
+      fs.writeFileSync(wav, wavOf(tail), { flag: "wx", mode: 0o600 });
+      const words = await this.o.runner.transcribe(
+        { env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+        signal,
+      );
+      if (!this.stillOn(meetingId, signal)) return;
+      if (!words.ok) return this.failPiece(row, "meeting_stt_failed", {});
+      const live = this.get(meetingId)?.liveSpeakers ?? emptySpeakers();
+      segments = placeSegments(words.segments, row.at + cut, unitMs).map((s) => ({
+        ...s,
+        text: s.text.slice(0, MEETING_LIMITS.segmentChars),
+        speaker: speakerOf(live.turns, s.start, s.end),
+      }));
+    }
+    this.store(meetingId, row, undefined, segments, { cutMs: null }, true);
+  }
+
+  /**
+   * Writes a piece's new segments (appended to its own when `append`) and fields, known secrets out (`maskStream`,
+   * meetings/redact.ts — replan 2 after review r4): the unit's words are joined to the meeting's held characters and
+   * masked as one text with `knownMasks`; all but the new last `HOLD` characters are appended to the segments they
+   * belong to (this row's, or earlier rows' for the held ones); those stay held in memory. Stored text is only ever
+   * appended to. Only while the meeting still has the work and the row is still the one this step took. False when
+   * nothing was written. One synchronous step: no rescrub or registration runs inside it.
+   */
+  private store(
+    meetingId: string,
+    row: Placed,
+    _prev: Placed | undefined,
+    segments: Segment[],
+    set: Partial<
+      Pick<PieceRow, "status" | "offsetMs" | "durationMs" | "unitStartMs" | "cutMs" | "errorCode">
+    >,
+    append = false,
+  ): boolean {
+    void _prev;
+    const t = this.now();
+    // The new held words replace the old ones only once this transaction committed (review r5): a step that fails
+    // and rolls back keeps the words held before.
+    let held: Held | undefined;
+    const ok = this.o.db.$client
+      .transaction(() => {
+        const m = this.get(meetingId);
+        if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
+        // To be stopped (review r7): nothing more stored — the stop judges the words as they were.
+        if (this.mustStop.has(meetingId)) return false;
+        const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
+        if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
+        const own = append ? (now.segments ?? []) : [];
+        // The new segments stored with no words yet: their words are appended below (or held).
+        const fresh = segments.map((x) => ({ ...x, text: "" }));
+        const r = maskStream(
+          this.held.get(meetingId),
+          segments.map((x, i) => ({ rowId: row.id, index: own.length + i, raw: x.text })),
+          false,
+        );
+        const v = this.bump(meetingId);
+        this.o.db
+          .update(meetingPieces)
+          .set({ ...set, segments: [...own, ...fresh], version: v, updatedAt: t })
+          .where(eq(meetingPieces.id, row.id))
+          .run();
+        this.appendWords(r.writes, v, t);
+        held = r.held;
+        return true;
+      })
+      .immediate();
+    if (ok && held) this.held.set(meetingId, held);
+    return ok;
+  }
+
+  /** The speakers of the window ending at this piece's end (its last 180 s): Nemotron, then the numbers carried over. */
+  private async speakers(
+    job: Extract<Job, { kind: "speakers" }>,
+    env: Extract<AudioState, { state: "available" }>["env"],
+    workdir: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const meetingId = job.meeting.conversationId;
+    const endMs = job.row.at + (job.row.durationMs ?? 0);
+    const dir = storagePaths(this.o.dataDir).meetingDir(meetingId);
+    const from = Math.max(0, endMs - MEETING_LIMITS.speakerWindowSeconds * 1000);
+    const rows = this.placed(this.pieces(meetingId));
+    const buf = Buffer.alloc(msBytes(endMs - from));
+    for (const r of rows) {
+      const end = r.at + (r.durationMs ?? 0);
+      if (end <= from || r.at >= endMs || r.durationMs === null) continue;
+      const pcm = readPlain(pcmFile(dir, r.seq));
+      if (!pcm) continue;
+      const skip = Math.max(0, msBytes(from - r.at));
+      const to = Math.max(0, msBytes(r.at - from));
+      pcm.copy(buf, to, Math.min(pcm.length, skip), Math.min(pcm.length, skip + (buf.length - to)));
+    }
+    const wav = path.join(workFolders(workdir).out, "window.wav");
+    fs.writeFileSync(wav, wavOf(buf), { flag: "wx", mode: 0o600 });
+    const d = await this.o.runner.diarize(
+      { env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+      signal,
+    );
+    if (!this.stillOn(meetingId, signal)) return;
+    if (!d.ok) {
+      logEvent(this.o.log, "warn", "meeting.speakers_failed", {
+        conversationId: meetingId,
+        meetingCode: "meeting_stt_failed",
+      });
+      return this.labelled(job, undefined);
+    }
+    this.labelled(
+      job,
+      d.turns.map((x) => ({
+        speaker: x.speaker,
+        start: from + Math.round(x.start * 1000),
+        end: Math.min(endMs, from + Math.round(x.end * 1000)),
+      })),
+    );
+  }
+
+  /**
+   * The speaker step of a piece done: its window's turns stitched in and the words without speakers labelled — or,
+   * with none (Nemotron failed or hung), the window marked labelled without speakers, so the step is not left as
+   * work. Only while the meeting still has the work.
+   */
+  private labelled(job: Extract<Job, { kind: "speakers" }>, turns: Turn[] | undefined): void {
+    const meetingId = job.meeting.conversationId;
+    const endMs = job.row.at + (job.row.durationMs ?? 0);
+    const from = Math.max(0, endMs - MEETING_LIMITS.speakerWindowSeconds * 1000);
+    const t = this.now();
+    this.o.db.$client
+      .transaction(() => {
+        const m = this.get(meetingId);
+        if (!m || !(OPEN as readonly string[]).includes(m.status)) return;
+        const before = m.liveSpeakers ?? emptySpeakers();
+        // Tried up to the window's end either way; labelled (`until`) only by a window that answered — the next
+        // window then labels the stretch a failed one left (review r3).
+        const tried = Math.max(before.tried ?? 0, endMs);
+        const state: SpeakerState = turns
+          ? { ...stitchWindow(before, turns, from, endMs), tried }
+          : { ...before, tried };
+        let v: number | undefined;
+        if (turns)
+          for (const r of this.pieces(meetingId)) {
+            if (r.status !== "done" || !r.segments?.length) continue;
+            let changed = false;
+            const segs = r.segments.map((s) => {
+              if (s.speaker !== null || s.end <= from || s.start >= endMs) return s;
+              const sp = speakerOf(state.turns, s.start, s.end);
+              if (sp === null) return s;
+              changed = true;
+              return { ...s, speaker: sp };
+            });
+            if (!changed) continue;
+            v ??= this.bump(meetingId);
+            this.o.db
+              .update(meetingPieces)
+              .set({ segments: segs, version: v, updatedAt: t })
+              .where(eq(meetingPieces.id, r.id))
+              .run();
+          }
+        this.o.db
+          .update(meetings)
+          .set({ liveSpeakers: state, updatedAt: t })
+          .where(eq(meetings.conversationId, meetingId))
+          .run();
+      })
+      .immediate();
+  }
+}
