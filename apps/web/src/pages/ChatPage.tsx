@@ -60,6 +60,7 @@ import { MY_ARTIFACTS_KEY } from "../artifacts/viewer.js";
 import { markStartedHere, useAutoShow } from "../artifacts/ArtifactCard.js";
 import { FileViewContext } from "../files/context.js";
 import { DiagramFixContext, type DiagramFix } from "../chat/diagram-fix.js";
+import { MeetingPanel, MeetingStart } from "../meeting/Meeting.js";
 
 /**
  * Chat screen (#14): streamed replies with markdown, code, math and tool status; stop, regenerate the last
@@ -515,6 +516,9 @@ export function ChatPage() {
         <FileViewContext.Provider value={id}>
           <DiagramFixContext.Provider value={fixDiagram}>
             <div className="col" ref={content}>
+              {conv.data?.kind === "meeting" && conv.data.owned === true && (
+                <MeetingPanel conversationId={id} />
+              )}
               {conv.data?.kind === "fork" && (
                 <p className="notice info small" data-testid="fork-notice">
                   가족이 공유한 내용을 복사한 내 대화예요. 여기서 이어가도 원래 대화는 바뀌지 않아요.
@@ -719,6 +723,8 @@ export function NewChatPage() {
         <div className="empty">
           <h1>무엇을 도와드릴까요?</h1>
           <p className="muted">질문을 입력하면 바로 시작해요.</p>
+          {/* 회의록 모드 (#273): a meeting conversation of its own — a draft made by a file stays as it is. */}
+          <MeetingStart settings={async () => asRequest(await choice.settled())} />
         </div>
       </div>
       <Composer

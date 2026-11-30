@@ -290,7 +290,8 @@ export function ConvMenu({ c }: { c: Conversation }) {
           <button type="button" role="menuitem" onClick={() => act.mutate("pin")}>
             {c.pinned ? "고정 해제" : "고정"}
           </button>
-          {c.owned === true && (
+          {/* A meeting is its owner's only (#273, 확정 사항 7): never shared. */}
+          {c.owned === true && c.kind !== "meeting" && (
             <button
               type="button"
               role="menuitem"
