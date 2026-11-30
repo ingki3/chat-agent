@@ -10,6 +10,7 @@ import { FINANCE_DISCLAIMER } from "./finance.js";
 import { FileLocator } from "./locators.js";
 import {
   blockPieces,
+  MARKER_GROUP,
   piecesMarkers,
   shownFootnotes,
   visibleIn,
@@ -536,7 +537,7 @@ function shownNeighbours(text: string, units: Unit[], pieces: readonly Piece[]):
     if (!u.visual) continue;
     if (u.prev) {
       const { shown, at } = visibleIn(text, pieces, u.prev);
-      const last = sentenceSpans(shown).at(-1);
+      const last = sentenceSpans(shown, true).at(-1);
       if (last) u.before = { start: at[last.start]!, end: at[last.end - 1]! + 1 };
       else delete u.before;
       delete u.prev;
@@ -558,19 +559,38 @@ function shownNeighbours(text: string, units: Unit[], pieces: readonly Piece[]):
  * charts and cards counts only these; the screen draws chips only at these (and the server's) positions.
  */
 export function shownMarkers(text: string, partStarts: readonly number[] = [0]): ShownMarker[] {
+  return textParts(text, partStarts).flatMap((p) => piecesMarkers(text, p.pieces));
+}
+
+/** The answer's text parts (`partStarts`) and each one's pieces — each part parsed on its own, as the screen does. */
+function textParts(
+  text: string,
+  partStarts: readonly number[],
+): { start: number; end: number; pieces: Piece[] }[] {
   const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
     (a, b) => a - b,
   );
-  const out: ShownMarker[] = [];
-  starts.forEach((start, k) => {
-    const part = text.slice(start, starts[k + 1] ?? text.length);
+  return starts.map((start, k) => {
+    const end = starts[k + 1] ?? text.length;
+    const pieces: Piece[] = [];
     let at = start;
-    for (const block of splitBlocks(part)) {
-      out.push(...piecesMarkers(text, blockPieces(parseBlock(block), at)));
+    for (const block of splitBlocks(text.slice(start, end))) {
+      // Blocks begin a new line (what follows a marker at a block's end is that line's end).
+      if (pieces.length)
+        pieces.push({
+          start: at,
+          end: at,
+          value: "\n",
+          link: true,
+          code: true,
+          synthetic: true,
+          boundary: true,
+        });
+      pieces.push(...blockPieces(parseBlock(block), at));
       at += block.length;
     }
+    return { start, end, pieces };
   });
-  return out;
 }
 
 export type CitationMarker = TextRange & { n: number };
@@ -716,31 +736,29 @@ export function sentenceEndMarkers(
   partStarts: readonly number[] = [0],
 ): CitationMarker[] {
   const all = citationMarkers(text, units, partStarts);
-  // Each text part is its own text (#265 review 12): its end is a line end, and the next part's first characters are
-  // not what follows a marker (nor the part before what precedes one).
-  const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
-    (a, b) => a - b,
-  );
-  const partOf = (at: number) => {
-    let k = 0;
-    while (k + 1 < starts.length && starts[k + 1]! <= at) k++;
-    return { start: starts[k]!, end: starts[k + 1] ?? text.length };
-  };
+  // Each text part as the screen shows it (#265 reviews 12–13): its visible text — emphasis marks are not what
+  // follows a marker (`**출처: 보고서 [1]**`) — and its end is a line end; markers side by side never join across
+  // parts, and the next part's first characters are not what follows a marker.
+  const parts = textParts(text, partStarts).map((p) => ({ ...p, ...visibleIn(text, p.pieces, p) }));
+  const partOf = (at: number) => parts.find((p) => at >= p.start && at < p.end) ?? parts.at(-1)!;
   const out: CitationMarker[] = [];
   for (let i = 0; i < all.length;) {
-    let j = i;
-    while (j + 1 < all.length && all[j + 1]!.start === all[j]!.end) j++;
     const part = partOf(all[i]!.start);
-    const own = text.slice(0, part.end);
-    const before = all[i]!.start > part.start ? (text[all[i]!.start - 1] ?? "") : "";
-    const after = own[all[j]!.end] ?? "";
-    const afterNext = own[all[j]!.end + 1] ?? "";
+    let j = i;
+    while (j + 1 < all.length && all[j + 1]!.start === all[j]!.end && all[j + 1]!.start < part.end) j++;
+    const si = part.at.indexOf(all[i]!.start);
+    const ej = part.at.indexOf(all[j]!.end - 1);
+    const shown = part.shown;
+    const before = si > 0 ? shown[si - 1]! : "";
+    const after = ej >= 0 ? (shown[ej + 1] ?? "") : "";
+    const afterNext = ej >= 0 ? (shown[ej + 2] ?? "") : "";
     // The line end may come after trailing spaces.
-    const lineRest = /^[ \t]*(\r?\n|$)/.exec(own.slice(all[j]!.end, all[j]!.end + 200));
+    const lineRest = ej >= 0 ? /^[ \t]*(\r?\n|$)/.exec(shown.slice(ej + 1, ej + 201)) : null;
     const atEnd =
-      (END.test(after) && !/[A-Za-z0-9_(]/.test(afterNext)) ||
-      /[.!?。！？"”)]/u.test(before) ||
-      (lineRest !== null && before !== "" && !inExpression(own, all[i]!.start));
+      si >= 0 &&
+      ((END.test(after) && !/[A-Za-z0-9_(]/.test(afterNext)) ||
+        /[.!?。！？"”)]/u.test(before) ||
+        (lineRest !== null && before !== "" && !inExpression(text, all[i]!.start)));
     if (atEnd) out.push(...all.slice(i, j + 1));
     i = j + 1;
   }
@@ -786,7 +804,14 @@ const WORD = /[A-Za-z0-9]/;
  * (`유리해요.2027년 …`, `유리해요!30명 …` are two sentences). Not a boundary: a `.` between two ASCII letters or digits
  * (`3.5`, `Node.js`, `example.com`). A line break is a boundary. Ranges of `t`, trimmed, never empty.
  */
-export function sentenceSpans(t: string): TextRange[] {
+export function sentenceSpans(
+  t: string,
+  /**
+   * Markers drawn as one chip with the sentence's end belong to it (#265 review 13 — `MARKER_GROUP`, the screen's
+   * rule): `입니다. [1]`, `입니다.[1] [2]`. Off for the reports and paragraph checks, which keep their cut.
+   */
+  groups = false,
+): TextRange[] {
   const out: TextRange[] = [];
   let start = 0;
   const push = (end: number) => {
@@ -810,7 +835,7 @@ export function sentenceSpans(t: string): TextRange[] {
       for (;;) {
         if (j < t.length && (TERMINAL.test(t[j]!) || CLOSER.test(t[j]!))) j++;
         else {
-          const m = /^\[\d{1,3}\]/.exec(t.slice(j));
+          const m = (groups ? MARKER_GROUP : /^\[\d{1,3}\]/).exec(t.slice(j));
           if (!m) break;
           j += m[0].length;
         }

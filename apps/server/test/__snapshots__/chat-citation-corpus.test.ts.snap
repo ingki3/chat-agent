@@ -155,6 +155,11 @@ exports[`chat citation check is unchanged by the report's Markdown (#233) > give
   {
     "ends": [
       {
+        "end": 33,
+        "n": 1,
+        "start": 30,
+      },
+      {
         "end": 59,
         "n": 2,
         "start": 56,
@@ -234,7 +239,13 @@ exports[`chat citation check is unchanged by the report's Markdown (#233) > give
     ],
   },
   {
-    "ends": [],
+    "ends": [
+      {
+        "end": 36,
+        "n": 1,
+        "start": 33,
+      },
+    ],
     "markers": [
       {
         "end": 36,
@@ -502,6 +513,11 @@ b[4]
   },
   {
     "ends": [
+      {
+        "end": 54,
+        "n": 1,
+        "start": 51,
+      },
       {
         "end": 75,
         "n": 2,

@@ -30,6 +30,8 @@ export type Piece = {
    * never begins with one (#265 review 12 — a paragraph's own first line is its first text).
    */
   boundary?: true;
+  /** A boundary between a table's rows: a table's first line is its header row, even an empty one (review 13). */
+  row?: true;
 };
 
 const LINKISH = new Set(["link", "linkReference", "image", "imageReference"]);
@@ -77,7 +79,7 @@ export function shownFootnotes(tree: Nodes): Map<FootnoteDef, string> {
 export function blockPieces(tree: Nodes, base: number): Piece[] {
   const out: Piece[] = [];
   const footnotes = shownFootnotes(tree);
-  const mark = (at: number, value: string, boundary = false) =>
+  const mark = (at: number, value: string, boundary: false | "block" | "row" = false) =>
     out.push({
       start: at,
       end: at,
@@ -86,8 +88,11 @@ export function blockPieces(tree: Nodes, base: number): Piece[] {
       code: true,
       synthetic: true,
       ...(boundary ? { boundary: true as const } : {}),
+      ...(boundary === "row" ? { row: true as const } : {}),
     });
+  const rowIndex = new Map<Nodes, number>();
   const walk = (n: Nodes, link: boolean, url: string | undefined) => {
+    if (n.type === "table") n.children.forEach((r, k) => rowIndex.set(r, k));
     const s = n.position?.start.offset;
     const e = n.position?.end.offset;
     if (
@@ -103,8 +108,12 @@ export function blockPieces(tree: Nodes, base: number): Piece[] {
       return;
     }
     if (s === undefined || e === undefined) return;
-    if (out.length && LINE.has(n.type)) mark(base + s, "\n", true);
-    if (n.type === "tableCell" && out.length && out.at(-1)!.value !== "\n") mark(base + s, " ", true);
+    // A table's rows after its header always begin a line, even after an empty header (review 13); its header,
+    // like any block, after what came before.
+    const row = n.type === "tableRow" ? rowIndex.get(n) : undefined;
+    if (row !== undefined && row > 0) mark(base + s, "\n", "row");
+    else if (out.length && LINE.has(n.type)) mark(base + s, "\n", "block");
+    if (n.type === "tableCell" && out.length && out.at(-1)!.value !== "\n") mark(base + s, " ", "block");
     if (n.type === "break") {
       // A hard line break shows a new line.
       out.push({ start: base + s, end: base + e, value: "\n", link, code: true });
@@ -225,6 +234,14 @@ export function alignSource(source: string, value: string, raw = false): number[
   return map;
 }
 
+/**
+ * What may stand between markers drawn as one chip (#150 — the screen's `ADJACENT`, `segments.ts`): nothing, or
+ * only spaces and tabs. A sentence's marker group is read with the same rule (`sentenceSpans`, #265 review 13).
+ */
+export const ADJACENT_MARKERS = /^[ \t]*$/;
+/** A group of markers drawn as one chip, at the start of a string: `[1]`, `[1] [2]`, ` [1]` (a gap the same as theirs). */
+export const MARKER_GROUP = /^(?:[ \t]*\[\d{1,3}\])+/;
+
 /** `[n]` as a citation marker is written: one to three digits in brackets, not a link's `[n](…)`. */
 export const MARKER_TOKEN = /\[(\d{1,3})\](?!\()/g;
 
@@ -298,8 +315,9 @@ export function visibleIn(
         : p.end <= range.start || p.start >= range.end
     )
       continue;
-    // A break before the range's first block is the boundary with what comes before it.
-    if (p.boundary && !shown) continue;
+    // A break before the range's first block is the boundary with what comes before it — but not a table's own
+    // break after its header row (an empty header is still its first line, review 13).
+    if (p.boundary && !shown && (p.start === range.start || !p.row)) continue;
     const map = p.synthetic ? null : alignSource(text.slice(p.start, p.end), p.value, p.raw);
     const keep = p.url || (p.code && !p.synthetic);
     for (let k = 0; k < p.value.length; k++) {

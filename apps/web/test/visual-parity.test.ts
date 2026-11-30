@@ -1344,3 +1344,131 @@ describe("review 12: block boundaries, per-part carry-over, a single series alwa
     }
   });
 });
+
+describe("review 13: marker groups, emphasis and part ends in the carry-over, a table's rows", () => {
+  const card = fence("stats", STAT);
+  const tool = (name = "web_fetch") =>
+    ({ type: "tool_call", id: name, name, input: {} }) as unknown as MessagePart;
+  const tx = (text: string) => ({ type: "text", text }) as MessagePart;
+  const rows = (ns: number[]) =>
+    ns.map((n) => ({
+      id: `r${n}`,
+      n,
+      status: "verified",
+      sourceId: `s${n}`,
+      snippet: "통계 보고서 수치",
+      source: {
+        id: `s${n}`,
+        title: "분기 통계",
+        site: "통계",
+        url: `https://example.org/${n}`,
+        publishedAt: null,
+      },
+    }));
+  const observed = (text: string, ns = [1]) => {
+    const parts = [tool(), tx(text)];
+    const note = citationNote("r", parts, { forRun: () => rows(ns) } as never)!;
+    const cite = {
+      numbers: new Set(note.markers.map((x) => x.n)),
+      markers: note.markers,
+      missing: note.missing,
+      markId: "r",
+      render: (n: number[]) => createElement("sup", { "data-chip": n.join(",") }),
+    };
+    const html = renderToStaticMarkup(createElement(Markdown, { text, visual: true, cite }));
+    return {
+      groups: [...html.matchAll(/data-chip="([^"]+)"/g)].map((m) => m[1]),
+      warning: /vz vz-stats cite-missing-block/.test(html),
+    };
+  };
+  const carried = (parts: MessagePart[]) => {
+    const previous = {
+      n: 1,
+      status: "verified",
+      fileId: "f",
+      citationId: "c1",
+      sourceId: null,
+      title: "분기 보고서.pdf",
+      site: "12쪽",
+      quote: "이전 분기 매출은 3억 원",
+      url: null,
+      publishedAt: null,
+    };
+    const row = {
+      id: "c1",
+      fileId: "f",
+      status: "verified",
+      sourceId: null,
+      snippet: previous.quote,
+      locator: null,
+      unitHash: null,
+    };
+    return citationNote(
+      "next",
+      parts,
+      { forRun: () => [], rowFor: () => row } as never,
+      {
+        conversationId: "c",
+        userId: "u",
+        previous: () => [previous],
+        recheckFile: () => ({
+          status: "verified",
+          file: { name: previous.title },
+          quote: row.snippet,
+          locator: null,
+        }),
+      } as never,
+    );
+  };
+
+  it("markers drawn as one chip with a sentence's end belong to it, not to the sentence before a card", () => {
+    const two = observed(`작년 매출은 2억입니다.[1] [2] 올해 매출은 3억입니다.\n${card}`, [1, 2]);
+    expect(two.groups).toEqual(["1,2"]);
+    expect(two.warning).toBe(true);
+    for (const gap of ["", " "]) {
+      const z = observed(`작년 매출은 2억입니다.${gap}[1] 올해 매출은 3억입니다.\n${card}`);
+      expect(z.groups, gap).toEqual(["1"]);
+      expect(z.warning, gap).toBe(true);
+    }
+    // The card's own sentence with its group after the period still cites it.
+    for (const t of [`올해 매출은 3억입니다. [1]\n\n${card}`, `올해 매출은 3억입니다.[1] [2]\n${card}`]) {
+      expect(observed(t, [1, 2]).warning, t).toBe(false);
+    }
+  });
+
+  it("a carried-over file citation at a `출처:` line's end, emphasis around it or not", () => {
+    for (const cap of [
+      "출처: 분기 보고서 [1]",
+      "**출처: 분기 보고서 [1]**",
+      "출처: *분기 보고서 [1]*",
+      "_출처: 분기 보고서 [1]_",
+    ]) {
+      const note = carried([
+        tx(`${card}\n${cap}`),
+        tool("mcp__agentlee__artifact_create"),
+        tx("파일을 만들었습니다."),
+      ]);
+      expect(note?.citations[0]?.status, cap).toBe("verified");
+      expect(note?.citations[0]?.fileId, cap).toBe("f");
+    }
+  });
+
+  it("markers side by side never join across a tool call", () => {
+    const a = tx(`${card}\n출처: 분기 보고서 [1]`);
+    const b = tx("[2] 항목의 수치는 다음 단계에서 집계합니다.");
+    expect(carried([b])?.markers ?? []).toHaveLength(0);
+    expect((carried([a, tool("mcp__agentlee__artifact_create"), b])?.markers ?? []).map((m) => m.n)).toEqual([
+      1,
+    ]);
+  });
+
+  it("a table's first line is its header row, even an empty one", () => {
+    for (const pref of ["", "개요입니다.\n", "개요입니다.\n\n"]) {
+      const empty = observed(`${pref}${card}\n| | |\n|---|---|\n| 출처: 월간 보고서 | [1] |`);
+      expect(empty.groups, pref).toEqual(["1"]);
+      expect(empty.warning, pref).toBe(true);
+      const header = observed(`${pref}${card}\n| 출처: 월간 보고서 [1] | |\n|---|---|\n| 매출 | 3억 |`);
+      expect(header.warning, pref).toBe(false);
+    }
+  });
+});
