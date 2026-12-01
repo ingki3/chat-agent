@@ -1190,7 +1190,8 @@ PRD FR-4.4(HWP 대신 DOCX·PDF)·FR-4.7(에이전트가 만든 파일 내려받
 | `jszip` | 3.10.2 | 2026-09-08 | MIT 또는 GPL-3.0 (MIT 선택) | 작업자의 다시 열기(ZIP), 시험 — 작업자가 쓰므로 `dependencies`(리뷰 #110 1차) |
 | `saxes` | 5.0.1 (exceljs의 기존 하위 의존성) | 2020-04-10 | ISC | 작업자의 다시 열기: 모든 XML 부분을 XML 1.0으로 파싱 |
 | `pdfjs-dist` (devDependency) | 6.4.299 | 2026-10-03 | Apache-2.0 | 시험에서만 PDF 글자 추출(#48과 같은 고정) |
-- 하위 의존성 중 2주가 안 된 배포는 `pnpm.overrides`로 고정했다: `@types/node` 22.20.5(`docx`가 26.x를 끌어와 vite 피어가 바뀌던 것), `brace-expansion@1` 1.1.21, `brace-expansion@2` 2.1.7, `@swc/helpers` 0.5.23, `tslib` 2.8.1. `@napi-rs/canvas`(pdfjs-dist의 선택 의존성, 네이티브)는 `ignoredOptionalDependencies`.
+- 하위 의존성 중 2주가 안 된 배포는 `pnpm.overrides`로 고정했다: `@types/node` 22.20.5(`docx`가 26.x를 끌어와 vite 피어가 바뀌던 것), `brace-expansion@1` 1.1.22, `brace-expansion@2` 2.1.8, `brace-expansion@5` 5.0.13, `@swc/helpers` 0.5.23, `tslib` 2.8.1. `@napi-rs/canvas`(pdfjs-dist의 선택 의존성, 네이티브)는 `ignoredOptionalDependencies`.
+- brace-expansion 고정은 #112(2026-12-01)에서 GHSA-6jwq-xf8q-xcwh 때문에 1.1.21·2.1.7 → 1.1.22·2.1.8로 올리고 `brace-expansion@5` 5.0.13을 새로 더했다(세 버전 모두 2026-11-11 배포라 2주 규칙 통과, 5.1.x는 2주 미만이라 쓰지 않음). 이 권고는 2026-12-01 조사 당시 GitHub 전역 권고 DB에 없어 `pnpm audit`로는 잡히지 않았다. 경로와 위험 판단은 `docs/decisions/isolation.md`의 의존성 보안 메모.
 - NanumGothic(`@expo-google-fonts/nanum-gothic`)을 먼저 썼으나 fontkit 2.0.4가 그 글꼴의 공백 글리프를 읽다 실패해(빈 글리프 처리) Gothic A1으로 바꿨다.
 
 ### 29.6 로그와 확인
