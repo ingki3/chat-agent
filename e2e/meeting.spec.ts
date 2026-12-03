@@ -234,6 +234,27 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   await page.goto("/");
   await expect(page.getByRole("button", { name: "🎙️ 회의록 모드로 시작" })).toBeEnabled();
 
+  // Opened directly with nothing cached (its conversation answered late): the panel is only added beside the
+  // conversation — the draft typed meanwhile stays, and the thread still follows a long reply to its end.
+  const direct = await browser.newContext({ baseURL: baseURL! });
+  await direct.addCookies(await page.context().cookies());
+  const d = await direct.newPage();
+  await d.route(`**/api/conversations/${id}`, async (route) => {
+    await new Promise((r) => setTimeout(r, 800));
+    await route.continue();
+  });
+  await d.goto(`/c/${id}`);
+  const box2 = d.getByLabel("메시지 입력");
+  await box2.fill("초안 그대로");
+  await expect(d.getByTestId("meeting-side")).toBeVisible();
+  await expect(box2).toHaveValue("초안 그대로");
+  await sendMessage(d, "/burst 1500");
+  await expect(d.getByTestId("assistant").last()).toContainText("단어1500", { timeout: 30_000 });
+  await expect
+    .poll(() => d.getByTestId("thread").evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight))
+    .toBeLessThan(40);
+  await direct.close();
+
   // At 390 px from the start: the list folded, the bar, the notice and the composer shown — and a question works.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/c/${id}`);

@@ -258,6 +258,53 @@ describe("the live stream (review R1, R5)", () => {
     await vi.waitFor(() => expect(d.ended).toBe(true));
   });
 
+  it("access that cannot be checked (a read failing at the start, on a change, at a send) closes with nothing more", async () => {
+    const t = await start();
+    const m = await meetingWith(t, [1]);
+    const id = m.conversation.id;
+    const users = t.app.users!;
+    const real = users.sessionUser.bind(users);
+    // Fails only inside the stream's access checks (`watchAccess`'s `stillAllowed`): the request itself got in.
+    let failIn: RegExp | null = null;
+    const spy = vi.spyOn(users, "sessionUser").mockImplementation((token: string) => {
+      if (failIn && failIn.test(new Error().stack ?? "")) throw new Error("injected session read failure");
+      return real(token);
+    });
+    // At the start: closed at once, no state sent, nothing left listening.
+    failIn = /stillAllowed/;
+    const a = await follow(t, id);
+    await vi.waitFor(() => expect(a.ended).toBe(true));
+    expect(a.meetings()).toEqual([]);
+    expect(t.app.meetings!.followerCount(id)).toBe(0);
+    // On a change heard while open: closed, and a commit after it sends nothing.
+    failIn = null;
+    const b = await follow(t, id);
+    await vi.waitFor(() => expect(b.meetings().length).toBe(1));
+    failIn = /stillAllowed/;
+    t.app.appEvents.emit("user-access-changed", { userId: t.f.users.owner.id });
+    await vi.waitFor(() => expect(b.ended).toBe(true));
+    failIn = null;
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    expect(b.meetings().length).toBe(1);
+    // At a send (the route's own session check): closed without the state.
+    const c = await follow(t, id);
+    await vi.waitFor(() => expect(c.meetings().length).toBe(1));
+    failIn = /push/;
+    await t.upload(m, 3, piece(SPEECH(300)));
+    await vi.waitFor(() => expect(c.ended).toBe(true));
+    expect(c.meetings().length).toBe(1);
+    failIn = null;
+    // A session signed out: closed by the access watch (and refused at a send).
+    const d = await follow(t, id);
+    await vi.waitFor(() => expect(d.meetings().length).toBe(1));
+    expect((await t.api(t.f.cookies.owner, "POST", "/api/auth/logout")).statusCode).toBe(200);
+    await vi.waitFor(() => expect(d.ended).toBe(true));
+    expect(d.meetings().length).toBe(1);
+    spy.mockRestore();
+    expect(t.log.join("\n")).not.toContain("injected session read failure");
+  });
+
   it("other accounts get what GET …/transcript gets; a fifth page closes the oldest with `evicted`", async () => {
     const t = await start();
     const m = await meetingWith(t, [1]);
@@ -385,10 +432,69 @@ describe("the lines and the tool's answers (review R7, R8, R10)", () => {
     expect(cursors).toEqual(["3.1", "4.0"]);
     expect(hits[0]).toContain("[00:00] 화자 1: 예산 회의를 시작합니다");
     expect(hits[1]).toContain("[01:10] 화자 2: 예산 초과는 없습니다");
-    expect(hits[2]).toContain("[1:01:40] 화자 1: 마지막 예산 정리");
+    // The third hit's segment came as the second one's context: its page gives only what was not given.
+    expect(hits[1]).toContain("[1:01:40] 화자 1: 마지막 예산 정리");
+    expect(hits[2]).not.toContain("[1:01:40]");
+    expect(hits[2]).toContain("[1:01:45]");
     // A range: only hits starting in it.
     const ranged = answerMeetingTool(view, transcript, { query: "예산", fromSec: 60, toSec: 120 });
     expect(ranged.ok && ranged.output.total).toBe(1);
+  });
+
+  it("search pages joined are the one answer's lines: context given on an earlier page is not given again", () => {
+    const { view } = sample();
+    const said = (texts: string[]): MeetingTranscript => ({
+      version: 1,
+      liveTail: [],
+      pieces: [
+        {
+          seq: 1,
+          status: "done",
+          errorCode: null,
+          segments: texts.map((text, j) => ({ startMs: j * 1000, endMs: j * 1000 + 900, text, speaker: 0 })),
+        },
+      ],
+    });
+    const body = (content: unknown) => String(content).split("\n").slice(1, -1);
+    // Codex's case: four segments, the middle two match; and a longer one with gaps between the matches.
+    for (const texts of [
+      ["처음", "예산 하나", "예산 둘", "끝"],
+      ["가", "예산 1", "나", "다", "라", "예산 2", "예산 3", "마", "바", "사", "아", "예산 4", "자"],
+    ]) {
+      const tr = said(texts);
+      const one = answerMeetingTool(view, tr, { query: "예산", maxResults: 30 });
+      if (!one.ok) throw new Error("refused");
+      for (const per of [1, 2]) {
+        const joined: string[] = [];
+        let cursor: string | undefined;
+        for (let i = 0; i < 20; i++) {
+          const r = answerMeetingTool(view, tr, {
+            query: "예산",
+            maxResults: per,
+            ...(cursor ? { cursor } : {}),
+          });
+          if (!r.ok) throw new Error("refused");
+          joined.push(...body(r.output.content));
+          cursor = (r.output.next as { cursor: string } | undefined)?.cursor;
+          if (!cursor) break;
+        }
+        expect(joined).toEqual(body(one.output.content));
+      }
+    }
+    expect(
+      body(
+        (
+          answerMeetingTool(view, said(["처음", "예산 하나", "예산 둘", "끝"]), { query: "예산" }) as {
+            output: { content: string };
+          }
+        ).output.content,
+      ),
+    ).toEqual([
+      "[00:00] 화자 1: 처음",
+      "[00:01] 화자 1: 예산 하나",
+      "[00:02] 화자 1: 예산 둘",
+      "[00:03] 화자 1: 끝",
+    ]);
   });
 
   it("read: in order; a range has no time-less lines; pages joined equal one read; refusals are meeting_bad_input", () => {
@@ -458,10 +564,13 @@ describe("the lines and the tool's answers (review R7, R8, R10)", () => {
     const note = meetingNote(view, transcript);
     expect(
       note.startsWith(
-        "<meeting_status>\n회의 상태: 녹음 중 · 30초까지 받아씀 · 처리 대기 2개 · 아직 안 온 조각 1개",
+        "<meeting_status>\n회의 상태: 녹음 중 · 00:30(30초)까지 받아씀 · 처리 대기 2개 · 아직 안 온 조각 1개 · 도착하지 않은 조각 1개 · 받아쓰기 없는 조각 2, 4번",
       ),
     ).toBe(true);
-    expect(note).toContain("받아쓰기 없는 조각 2, 4번");
+    expect(note).not.toContain("받아쓰기 실패 조각");
+    // Missing and failed apart (review r1 P3).
+    const failed = meetingNote({ ...view, pieces: { ...view.pieces, failed: 1 } }, transcript);
+    expect(failed).toContain("도착하지 않은 조각 1개 · 받아쓰기 실패 조각 1개");
     expect(note).toContain('<external_content source="meeting">');
     expect(note).toContain("[1:01:40] 화자 1: 마지막 예산 정리");
     // Words that try to close the note or the block are defused.
@@ -747,6 +856,40 @@ describe("the turn's note, the instructions and the memory rule (review R2, R3, 
     ).toContain("meeting@1");
     // R3: a meeting conversation counts as having outside material (memory proposals are never auto-applied).
     expect(t.app.memoryProposals!.externalInHistory(id)).toBe(true);
+  });
+
+  it("a check that fails is a failed read (one fixed line, logged), not a refusal; 녹음 중단 and a question go on apart", async () => {
+    const t = await start({ script: { texts: { 100: "비밀 안건" } } });
+    const m = await meetingWith(t, [1]);
+    const id = m.conversation.id;
+    const owner = t.f.users.owner.id;
+    const spy = vi.spyOn(t.app.meetings!, "readableBy").mockImplementation(() => {
+      throw new Error("injected 비밀 안건 read failure");
+    });
+    const runId0 = crypto.randomUUID();
+    const note = t.app.meetings!.turnNote({ userId: owner, conversationId: id, runId: runId0 });
+    spy.mockRestore();
+    expect(note).toBe("<meeting_status>\n회의 상태를 읽지 못함\n</meeting_status>");
+    const logged = t.log.filter((l) => l.includes('"meeting.context_failed"'));
+    expect(logged).toHaveLength(1);
+    expect(JSON.parse(logged[0]!)).toMatchObject({
+      conversationId: id,
+      runId: runId0,
+      meetingCode: "meeting_unavailable",
+    });
+    expect(t.log.join("\n")).not.toContain("비밀 안건");
+    // A refusal leaves the note out (a stranger).
+    expect(t.app.meetings!.turnNote({ userId: t.f.users.stranger.id, conversationId: id })).toBeUndefined();
+    // 녹음 중단 while a question is being answered: the meeting stops, the answer goes on to its end.
+    const gate = `stop-${crypto.randomUUID().slice(0, 8)}`;
+    const runId = await ask(t, id, `/gate ${gate}`);
+    await vi.waitFor(() => expect(t.runtime.turnLog.at(-1)?.input.startsWith(`/gate ${gate}`)).toBe(true));
+    const stopped = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+    expect([stopped.statusCode, stopped.json().status]).toEqual([200, "stopped"]);
+    expect(t.app.runs!.get(runId)!.status).toBe("running");
+    const other = t.app.conversations!.create(owner);
+    await done(t, await ask(t, other.id, `/release ${gate}`));
+    expect((await done(t, runId)).status).toBe("done");
   });
 
   it("an ordinary conversation is unchanged: no section, no note, the same instructions as without the tool", async () => {

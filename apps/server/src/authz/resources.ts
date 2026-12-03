@@ -152,7 +152,9 @@ export function registerResourceCheck(app: FastifyInstance): void {
 /**
  * Re-checks a long-lived request (SSE stream, running job) whenever access may have changed: the user was
  * deactivated or changed role, or the resource's sharing changed. `onRevoke` runs once when access is gone —
- * possibly right away, if access was lost between the request's check and this call.
+ * possibly right away, if access was lost between the request's check and this call. A check that cannot be made (the
+ * database refused a read — at the start, on a change, at the session's expiry) counts as access gone: it fails closed,
+ * the listeners and the timer are dropped and `onRevoke` runs (#273 stage ③ review r1 P1). Never throws.
  * Returns an unsubscribe function; call it when the stream ends.
  */
 export function watchAccess(
@@ -186,7 +188,12 @@ export function watchAccess(
   // Sessions also end by time: re-check when this one expires (in steps — setTimeout caps near 24.8 days).
   let expiryTimer: NodeJS.Timeout | undefined;
   const scheduleExpiry = () => {
-    const expiresAt = token ? users?.sessionExpiresAt(token) : undefined;
+    let expiresAt: number | undefined;
+    try {
+      expiresAt = token ? users?.sessionExpiresAt(token) : undefined;
+    } catch {
+      return revoke();
+    }
     if (expiresAt === undefined) return;
     const wait = Math.min(Math.max(expiresAt - Date.now(), 0) + 50, 24 * 3600_000);
     expiryTimer = setTimeout(() => {
@@ -200,11 +207,21 @@ export function watchAccess(
     app.appEvents.off("resource-access-changed", onResource);
     clearTimeout(expiryTimer);
   };
-  function check() {
-    if (done || stillAllowed()) return;
+  function revoke() {
+    if (done) return;
     done = true;
     unsubscribe();
     onRevoke();
+  }
+  function check() {
+    if (done) return;
+    let allowed: boolean;
+    try {
+      allowed = stillAllowed();
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) revoke();
   }
   app.appEvents.on("user-access-changed", onUser);
   app.appEvents.on("resource-access-changed", onResource);

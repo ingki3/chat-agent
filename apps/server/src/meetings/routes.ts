@@ -149,6 +149,13 @@ export function registerMeetingRoutes(
       if (off(reply)) return reply;
       const id = req.params.id;
       const reader = { userId: req.ctx.user!.id, conversationId: id };
+      const token = req.ctx.sessionToken;
+      // The request's own session still signed in as its user (review r1 P1: `readableBy` sees the account, not the
+      // session — a logout or a password change is also heard by `watchAccess`; this is checked at every send too).
+      const sessionOk = () => {
+        const u = token ? deps.users.sessionUser(token) : undefined;
+        return !!u && u.id === reader.userId && u.active;
+      };
       const stream = openSse(reply, deps.heartbeatMs === undefined ? {} : { heartbeatMs: deps.heartbeatMs });
       const stopWatching = watchAccess(app, req, () => stream.close());
       stream.onClose(stopWatching);
@@ -157,7 +164,7 @@ export function registerMeetingRoutes(
       const push = () => {
         if (stream.closed) return;
         try {
-          if (!meetings.readableBy(reader)) return stream.close();
+          if (!sessionOk() || !meetings.readableBy(reader)) return stream.close();
           const snap = meetings.snapshot(id);
           if (!snap) return stream.close();
           const fp = crypto.createHash("sha256").update(JSON.stringify(snap)).digest("hex");

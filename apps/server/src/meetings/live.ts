@@ -113,8 +113,8 @@ export function answerMeetingTool(
   const inRange = (l: MeetingLine) =>
     l.kind === "speech" && l.startMs >= from * 1000 && (to === undefined || l.startMs < to * 1000);
   const status = meetingStatus(view, all);
-  const page = (body: string[]) =>
-    frameExternal({ source: "meeting_transcript", content: body.join("\n") || "(받아쓴 내용 없음)" });
+  const page = (body: string[], none = "(받아쓴 내용 없음)") =>
+    frameExternal({ source: "meeting_transcript", content: body.join("\n") || none });
 
   if (input.query !== undefined) {
     const words = input.query.split(/\s+/).filter(Boolean);
@@ -130,14 +130,10 @@ export function answerMeetingTool(
       if (start < 0) return BAD;
     }
     const max = input.maxResults ?? MEETING_TOOL_LIMITS.defaultResults;
+    // What a hit adds: its segment and one each side, those already given left out (a "…" before a jump).
     const shown = new Set<number>();
-    const body: string[] = [];
-    let units = 0;
     let last = -2;
-    let given = 0;
-    let k = start;
-    for (; k < hits.length && given < max; k++) {
-      const { i } = hits[k]!;
+    const linesOf = (i: number): { add: string[]; lastHere: number } => {
       const add: string[] = [];
       let lastHere = last;
       for (const j of [i - 1, i, i + 1]) {
@@ -146,12 +142,27 @@ export function answerMeetingTool(
         add.push(rendered(speech[j]!));
         lastHere = j;
       }
+      return { add, lastHere };
+    };
+    const give = (i: number, lastHere: number) => {
+      for (const j of [i - 1, i, i + 1]) if (j >= 0 && j < speech.length) shown.add(j);
+      last = lastHere;
+    };
+    // The hits before the cursor were given on earlier pages (it names the first one not given): what they gave is
+    // not given again, so pages joined are the one answer's lines (review r1 P2).
+    for (let k = 0; k < start; k++) give(hits[k]!.i, linesOf(hits[k]!.i).lastHere);
+    const body: string[] = [];
+    let units = 0;
+    let given = 0;
+    let k = start;
+    for (; k < hits.length && given < max; k++) {
+      const { i } = hits[k]!;
+      const { add, lastHere } = linesOf(i);
       const size = add.reduce((n, s) => n + s.length + 1, 0);
       if (given > 0 && units + size > MEETING_TOOL_LIMITS.pageUnits) break;
-      for (const j of [i - 1, i, i + 1]) if (j >= 0 && j < speech.length) shown.add(j);
+      give(i, lastHere);
       body.push(...add);
       units += size;
-      last = lastHere;
       given++;
     }
     return {
@@ -161,7 +172,7 @@ export function answerMeetingTool(
         status,
         total: hits.length,
         ...(k < hits.length ? { next: { cursor: hits[k]!.l.id } } : {}),
-        content: page(body),
+        content: page(body, given ? "(이 적중 구간은 앞 결과에 이미 나왔어요)" : "(찾은 구간 없음)"),
       },
     };
   }
@@ -193,14 +204,19 @@ export function answerMeetingTool(
   };
 }
 
-/** The note's status line (review R8): state, how far, what is left, the pieces without words, why it stopped. */
+/**
+ * The note's status line (review R8, r1 P3): state, how far (`mm:ss` as the lines, and in words), what is left, the
+ * missing and the failed pieces apart, the pieces without words, why it stopped.
+ */
 function statusLine(view: MeetingView, lines: readonly MeetingLine[]): string {
   const gaps = untranscribed(lines);
   return [
     `회의 상태: ${STATE_TEXT[view.status]}`,
-    `${minSec(view.transcribedUntilMs)}까지 받아씀`,
+    `${meetingStamp(view.transcribedUntilMs)}(${minSec(view.transcribedUntilMs)})까지 받아씀`,
     `처리 대기 ${view.pieces.pending}개`,
     `아직 안 온 조각 ${view.pieces.waiting ?? 0}개`,
+    ...(view.pieces.missing ? [`도착하지 않은 조각 ${view.pieces.missing}개`] : []),
+    ...(view.pieces.failed ? [`받아쓰기 실패 조각 ${view.pieces.failed}개`] : []),
     ...(gaps.count
       ? [
           gaps.seqs.length

@@ -632,16 +632,17 @@ export function ChatPage() {
         {/* Only the server-confirmed owner manages it (#52): a shared reader gets no menu, no share dialog. */}
         {conv.data?.owned === true && <ConvMenu c={conv.data} />}
       </TopBar>
-      {meeting ? (
-        <div className="chat-split" data-testid="chat-split">
-          <div className="chat-main">{chat}</div>
+      {/* The conversation column keeps its place in every conversation (review r1 P2): a meeting found out once the
+          conversation has loaded only adds its panel beside it — the thread, its scroll watch and the composer's
+          draft are never mounted again. */}
+      <div className="chat-split" data-testid="chat-split">
+        <div className="chat-main">{chat}</div>
+        {meeting && (
           <aside className="meeting-side" aria-label="회의" data-testid="meeting-side">
             <MeetingPanel conversationId={id} />
           </aside>
-        </div>
-      ) : (
-        chat
-      )}
+        )}
+      </div>
     </>
   );
 }

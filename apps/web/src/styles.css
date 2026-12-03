@@ -2175,7 +2175,8 @@ fieldset.plain {
   background: var(--ok);
   transition: width 0.1s linear;
 }
-/* Stage ③: the meeting beside the conversation (≥ 1024 px), above it on narrower screens. */
+/* Stage ③: every conversation's column sits in `.chat-split`; a meeting adds its panel beside it (≥ 1024 px), above it on
+   narrower screens. */
 .chat-split {
   flex: 1;
   display: flex;

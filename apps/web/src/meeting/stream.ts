@@ -6,11 +6,15 @@ import { MeetingStreamEvent } from "@agentlee/shared";
  * transcript): the page replaces what it shows with it, in the order this connection delivers them — a late event of
  * a connection already closed is dropped (review R1). Control events: `end` (closed for good, never reopened) and
  * `evicted` (a fifth page of the meeting took this one's place: not reopened by itself — the page offers "다시 보기").
- * Anything else that ends the stream: the source is closed, the meeting's state asked once (401/403/404: stopped for
- * good — the switch off, access gone, deleted), else one timer reconnects after 1 → 3 → 9 → 30 s. No polling.
+ * Anything else that ends the stream: the source is closed, the meeting's state asked once — at most
+ * `MEETING_CHECK_MS`, then given up as a passing failure; cancelled when the page goes (review r1 P2) — (401/403/404:
+ * stopped for good — the switch off, access gone, deleted), else one timer reconnects after 1 → 3 → 9 → 30 s. No
+ * polling.
  */
 
 export const MEETING_RETRY_MS = [1000, 3000, 9000, 30_000] as const;
+/** The look after a failure waits at most this long (then the reconnection goes on as after a network failure). */
+export const MEETING_CHECK_MS = 10_000;
 
 /** The wait before the `attempt`-th reconnection (0-based), the last one repeated. */
 export const meetingRetryMs = (attempt: number): number =>
@@ -33,9 +37,10 @@ export type MeetingFollowDeps = {
   open: (url: string) => EventSourceLike;
   /**
    * After a stream error: the meeting's state asked once — `{ ok: true }`, or the refusal's HTTP status (undefined for
-   * a network failure). Never applied to what is shown (review R1: the next stream's first event is).
+   * a network failure). Never applied to what is shown (review R1: the next stream's first event is). `signal` aborts
+   * it (its deadline passed, or the page went).
    */
-  check: () => Promise<{ ok: true } | { ok: false; status?: number; error: unknown }>;
+  check: (signal: AbortSignal) => Promise<{ ok: true } | { ok: false; status?: number; error: unknown }>;
   onData: (ev: MeetingStreamEvent) => void;
   onState: (s: MeetingFollowState) => void;
   onOpen?: () => void;
@@ -51,6 +56,8 @@ export class MeetingFollow {
   private gen = 0;
   private attempt = 0;
   private timer: unknown;
+  /** The look under way after a failure: its cancel and its deadline. */
+  private look: { abort: AbortController; deadline: unknown } | null = null;
   private stopped = false;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (t: unknown) => void;
@@ -81,13 +88,18 @@ export class MeetingFollow {
     this.connect();
   }
 
-  /** The source closed and the pending timer gone; a late event of it is dropped from now on. */
+  /** The source closed, the pending timer and look gone; a late event or answer of them is dropped from now on. */
   private drop(): void {
     this.gen++;
     this.source?.close();
     this.source = null;
     if (this.timer !== undefined) this.clearTimer(this.timer);
     this.timer = undefined;
+    if (this.look) {
+      this.clearTimer(this.look.deadline);
+      this.look.abort.abort();
+      this.look = null;
+    }
   }
 
   private connect(): void {
@@ -129,10 +141,23 @@ export class MeetingFollow {
       // The browser's own reconnection is never used: one timer of ours, after one look at the meeting.
       this.drop();
       const after = this.gen;
-      void this.deps.check().then(
-        (r) => this.afterCheck(after, r),
-        (error: unknown) => this.afterCheck(after, { ok: false, error }),
-      );
+      const abort = new AbortController();
+      let answered = false;
+      const answer = (r: Awaited<ReturnType<MeetingFollowDeps["check"]>>) => {
+        if (answered) return;
+        answered = true;
+        if (this.look?.abort === abort) {
+          this.clearTimer(this.look.deadline);
+          this.look = null;
+        }
+        this.afterCheck(after, r);
+      };
+      const deadline = this.setTimer(() => {
+        abort.abort();
+        answer({ ok: false, error: new Error("meeting_check_timeout") });
+      }, MEETING_CHECK_MS);
+      this.look = { abort, deadline };
+      void this.deps.check(abort.signal).then(answer, (error: unknown) => answer({ ok: false, error }));
     };
   }
 

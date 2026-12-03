@@ -4,7 +4,7 @@ import { useNavigate } from "react-router";
 import {
   MEETING_CODE_TEXT,
   MEETING_PRIVACY_NOTICE,
-  meetingGapText,
+  meetingLineText,
   meetingLines,
   meetingSpeaker,
   meetingStamp,
@@ -150,9 +150,9 @@ function useMeetingFollow(conversationId: string): { state: MeetingFollowState; 
     if (typeof EventSource === "undefined") return;
     const f = new MeetingFollow(conversationId, {
       open: (url) => new EventSource(url),
-      check: async () => {
+      check: async (signal) => {
         try {
-          await meetingsApi.view(conversationId);
+          await meetingsApi.view(conversationId, signal);
           return { ok: true };
         } catch (error) {
           return {
@@ -417,8 +417,9 @@ function Transcript({
                 <span>{l.text}</span>
               </p>
             ) : (
+              // The same words the model reads (`[--:--] (조각 n …)`): which piece, and whether only its end failed.
               <p key={`${l.id}-${l.kind}`} className="meeting-line muted small" data-testid="meeting-gap">
-                {meetingGapText(l.code)}
+                {meetingLineText(l)}
               </p>
             ),
           )}

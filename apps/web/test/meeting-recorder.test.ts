@@ -218,7 +218,7 @@ it("the shown length stops when the microphone closes, while the last upload sti
 it("the panel's stream reconnects after a passing failure, and stops only on a refusal for good", async () => {
   vi.doUnmock("../src/api.js");
   const { ApiError } = await import("../src/api.js");
-  const { MeetingFollow, MEETING_RETRY_MS } = await import("../src/meeting/stream.js");
+  const { MeetingFollow, MEETING_CHECK_MS, MEETING_RETRY_MS } = await import("../src/meeting/stream.js");
   for (const [error, again] of [
     [new TypeError("Failed to fetch"), true],
     [new ApiError(502, "unknown"), true],
@@ -249,11 +249,12 @@ it("the panel's stream reconnects after a passing failure, and stops only on a r
     await new Promise((r) => setTimeout(r, 0));
     expect(opened[0]!.closed).toBe(true);
     if (again) {
-      expect(timers.map((t) => t.ms)).toEqual([MEETING_RETRY_MS[0]]);
-      timers[0]!.fn();
+      const retries = timers.filter((t) => t.ms !== MEETING_CHECK_MS);
+      expect(retries.map((t) => t.ms)).toEqual([MEETING_RETRY_MS[0]]);
+      retries[0]!.fn();
       expect(opened).toHaveLength(2);
     } else {
-      expect(timers).toEqual([]);
+      expect(timers.filter((t) => t.ms !== MEETING_CHECK_MS)).toEqual([]);
       expect(phases.at(-1)).toBe("refused");
       expect(opened).toHaveLength(1);
     }

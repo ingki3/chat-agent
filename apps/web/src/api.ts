@@ -939,7 +939,8 @@ export const meetingsApi = {
   state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
   create: async (settings?: ChangeSettingsRequest) =>
     read(CreateMeetingResponse, await ask("POST", "/api/meetings", settings ? { settings } : {})),
-  view: async (id: string) => read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`)),
+  view: async (id: string, signal?: AbortSignal) =>
+    read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`, undefined, {}, signal)),
   transcript: async (id: string, since?: number) =>
     read(
       MeetingTranscript,

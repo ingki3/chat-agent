@@ -333,15 +333,13 @@ export class MeetingService {
 
   /**
    * The note at the end of this run's turn input (review R2), built right before the turn goes: undefined when the
-   * reader may not read the meeting; a fixed line when a permitted read failed (logged `meeting.context_failed`).
+   * reader is refused; a fixed line without a word of the meeting when the check or the read failed (logged
+   * `meeting.context_failed`).
    */
   turnNote(r: MeetingReader & { runId?: string }): string | undefined {
     try {
+      // Left out only when the reader is refused; a check that cannot be made is a failed read (review r1 P2).
       if (!this.readableBy(r)) return undefined;
-    } catch {
-      return undefined;
-    }
-    try {
       const snap = this.snapshot(r.conversationId);
       if (!snap) throw new Error("meeting gone");
       return meetingNote(snap.view, snap.transcript);

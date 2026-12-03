@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { meetingLines, type MeetingStreamEvent } from "@agentlee/shared";
 import {
+  MEETING_CHECK_MS,
   MEETING_RETRY_MS,
   MeetingFollow,
   meetingRetryMs,
@@ -58,7 +59,8 @@ const event = (version: number, text: string): MeetingStreamEvent => ({
 
 function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true })) {
   const sources: FakeSource[] = [];
-  const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
+  const all: { fn: () => void; ms: number; cleared: boolean }[] = [];
+  const signals: AbortSignal[] = [];
   const data: MeetingStreamEvent[] = [];
   const phases: string[] = [];
   let checks = 0;
@@ -84,15 +86,16 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
       sources.push(s);
       return s;
     },
-    check: async () => {
+    check: async (signal) => {
       checks++;
-      return check();
+      signals.push(signal);
+      return check(signal);
     },
     onData: (ev) => data.push(ev),
     onState: (s) => phases.push(s.phase),
     setTimer: (fn, ms) => {
       const t = { fn, ms, cleared: false };
-      timers.push(t);
+      all.push(t);
       return t;
     },
     clearTimer: (t) => {
@@ -100,7 +103,22 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
     },
   });
   const tick = () => new Promise((r) => setTimeout(r, 0));
-  return { f, sources, timers, data, phases, checks: () => checks, tick };
+  return {
+    f,
+    sources,
+    /** The reconnection timers (the looks' deadlines apart). */
+    get timers() {
+      return all.filter((t) => t.ms !== MEETING_CHECK_MS);
+    },
+    get deadlines() {
+      return all.filter((t) => t.ms === MEETING_CHECK_MS);
+    },
+    signals,
+    data,
+    phases,
+    checks: () => checks,
+    tick,
+  };
 }
 
 it("events replace the state in the order of the connection now; a closed connection's late event is dropped", async () => {
@@ -191,15 +209,44 @@ it("`end`: closed, never reopened or asked; `evicted`: closed until 다시 보�
   }
 });
 
-it("stopping while a look is under way: nothing reopens", async () => {
+it("stopping while a look is under way: it is cancelled, nothing reopens", async () => {
   let answer!: (r: { ok: true }) => void;
   const h = harness(() => new Promise((r) => (answer = r)));
   h.f.start();
   h.sources[0]!.fire("error");
+  expect(h.signals[0]!.aborted).toBe(false);
   h.f.stop();
+  expect([h.signals[0]!.aborted, h.deadlines[0]!.cleared]).toEqual([true, true]);
   answer({ ok: true });
   await h.tick();
   expect([h.sources.length, h.timers.length]).toEqual([1, 0]);
+});
+
+it("a look that never answers is given up at its deadline: aborted, then the reconnection goes on", async () => {
+  const h = harness(() => new Promise(() => {}));
+  h.f.start();
+  h.sources[0]!.fire("error");
+  await h.tick();
+  expect([h.checks(), h.timers.length, h.deadlines.map((d) => d.ms)]).toEqual([1, 0, [MEETING_CHECK_MS]]);
+  h.deadlines[0]!.fn();
+  await h.tick();
+  expect(h.signals[0]!.aborted).toBe(true);
+  expect([h.timers.map((t) => t.ms), h.phases.at(-1)]).toEqual([[MEETING_RETRY_MS[0]], "retrying"]);
+  h.timers[0]!.fn();
+  expect(h.sources).toHaveLength(2);
+  // The new connection's events apply.
+  h.sources[1]!.fire("meeting", event(4, "다시 연결"));
+  expect(h.phases.at(-1)).toBe("live");
+  h.f.stop();
+});
+
+it("an answered look clears its deadline", async () => {
+  const h = harness(async () => ({ ok: true }));
+  h.f.start();
+  h.sources[0]!.fire("error");
+  await h.tick();
+  expect([h.deadlines[0]!.cleared, h.signals[0]!.aborted, h.timers.length]).toEqual([true, false, 1]);
+  h.f.stop();
 });
 
 it("the level meter: none without AudioContext; a meter that fails never touches the recording or the microphone", async () => {
