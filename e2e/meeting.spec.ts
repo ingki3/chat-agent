@@ -1,11 +1,12 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { ADMIN, csrf, newMember, signIn, useAccount } from "./helpers.js";
+import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
 
 /**
- * 회의록 모드 (#273 stage ②) in desktop Chromium with a fake microphone (`--use-fake-device-for-media-stream`: a
+ * 회의록 모드 (#273 stages ② and ③) in desktop Chromium with a fake microphone (`--use-fake-device-for-media-stream`: a
  * beeping track) and the permission prompt answered (`--use-fake-ui-for-media-stream`). The e2e server
  * (FAKE_RUNTIME) transcribes with a scripted runner (no ffmpeg, no model — `apps/server/src/meetings/fixture.ts`)
- * and cuts pieces of 4 seconds. The switch is server-wide and so is the one recording a server allows: these tests run
+ * and cuts pieces of 4 seconds; questions go to the FakeRuntime, whose `/meeting search|read` makes a real
+ * `meeting_transcript` call to our MCP server. The switch is server-wide and so is the one recording a server allows: these tests run
  * one after another, in the desktop project only.
  */
 test.describe.configure({ mode: "serial" });
@@ -77,24 +78,55 @@ test("a browser that cannot record is told so, and no meeting is made", async ({
   expect(list.items).toEqual([]);
 });
 
-test("start → pieces → the transcript with provisional speakers → 회의 종료; at 390 px too", async ({
+const PRIVACY = "음성은 이 Mac에서만 받아쓰고, 받아쓴 글은 선택한 런타임에 전달돼요";
+
+/** The first `[mm:ss]` of a meeting_transcript answer stored with the reply, and the time the reply quoted. */
+async function quoted(page: Page, id: string) {
+  const items = (
+    (await (await page.request.get(`/api/conversations/${id}/messages`)).json()) as {
+      items: { role: string; parts: { type: string; text?: string; output?: { content?: string } }[] }[];
+    }
+  ).items;
+  const reply = items.filter((m) => m.role === "assistant").at(-1)!;
+  const content = reply.parts.find((p) => p.type === "tool_result")?.output?.content ?? "";
+  const text = reply.parts.map((p) => (p.type === "text" ? (p.text ?? "") : "")).join("");
+  return {
+    returned: /\[\d{2}:\d{2}\]/.exec(content)?.[0],
+    said: /근거: (\[\d{2}:\d{2}\])/.exec(text)?.[1],
+  };
+}
+
+test("start → the live panel (SSE, never polled) → a question while recording → evicted and back → 회의 종료", async ({
   page,
   browser,
   baseURL,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   await setSwitch(browser, baseURL!, true);
   await member(page, browser, baseURL!, "meeting-rec");
+  // Periodic meeting reads (stage ②'s polling) and the streams opened, counted from the page itself.
+  const reads: string[] = [];
+  const streams: string[] = [];
+  page.on("request", (r) => {
+    const p = new URL(r.url()).pathname;
+    if (r.method() !== "GET") return;
+    if (/^\/api\/meetings\/[^/]+(\/transcript)?$/.test(p)) reads.push(p);
+    if (/^\/api\/meetings\/[^/]+\/events$/.test(p)) streams.push(p);
+  });
   await page.goto("/");
   const start = page.getByTestId("meeting-start").getByRole("button", { name: "🎙️ 회의록 모드로 시작" });
   // A double click makes one meeting.
   await start.dblclick();
   await expect(page).toHaveURL(/\/c\/[^/?]+$/);
   const id = new URL(page.url()).pathname.split("/")[2]!;
-  const panel = page.getByTestId("meeting-panel");
+  // The meeting beside the conversation.
+  const side = page.getByTestId("meeting-side");
+  const panel = side.getByTestId("meeting-panel");
+  await expect(side).toBeVisible();
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
   await expect(panel.getByTestId("meeting-finish")).toBeVisible();
-  // Pieces of 4 s: three of them transcribed (two sentences each), with times and speaker numbers.
+  await expect(page.getByTestId("meeting-composer-notice")).toHaveText(PRIVACY);
+  // Pieces of 4 s, pushed by the stream: three of them transcribed (two sentences each), times and speakers.
   await expect
     .poll(async () => panel.getByTestId("meeting-line").count(), { timeout: 45_000 })
     .toBeGreaterThanOrEqual(6);
@@ -102,10 +134,50 @@ test("start → pieces → the transcript with provisional speakers → 회의 �
   await expect(panel.getByTestId("meeting-line").first()).toContainText("가짜 받아쓰기");
   await expect(panel.locator(".meeting-speaker").first()).toContainText(/화자 \d/);
   await expect(panel.getByTestId("meeting-progress")).toContainText("까지 받아씀");
-  const pieces = (await (await page.request.get(`/api/meetings/${id}`)).json()).pieces;
-  expect(pieces.done).toBeGreaterThanOrEqual(3);
+  await expect(panel).toContainText("화자 번호는 임시");
+  // The microphone's level (the fake device's beeps).
+  await expect
+    .poll(async () => Number((await panel.getByTestId("meeting-level").getAttribute("data-level")) ?? 0), {
+      timeout: 20_000,
+    })
+    .toBeGreaterThan(0);
+  expect(streams).toHaveLength(1);
+  expect(reads).toEqual([]);
 
-  // The narrow screen: nothing wider than the window.
+  // A question while it records: the real tool call, and the reply quotes the time it returned.
+  await sendMessage(page, "/meeting search 가짜 받아쓰기");
+  const reply = page.getByTestId("assistant").last();
+  await expect(reply).toContainText(/근거: \[\d{2}:\d{2}\]/, { timeout: 30_000 });
+  const q = await quoted(page, id);
+  expect(q.returned).toMatch(/^\[\d{2}:\d{2}\]$/);
+  expect(q.said).toBe(q.returned);
+  await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
+
+  // Four more pages of this meeting (another window): this one, the oldest, is let go — and does not come back.
+  const other = await browser.newContext({ baseURL: baseURL! });
+  await other.addCookies(await page.context().cookies());
+  const otherPage = await other.newPage();
+  await otherPage.goto("/");
+  await otherPage.evaluate((u) => {
+    for (let i = 0; i < 4; i++) new EventSource(u);
+  }, `/api/meetings/${id}/events`);
+  await expect(panel.getByTestId("meeting-evicted")).toContainText("다른 창에서 받아쓰기를 보고 있어요");
+  await other.close();
+  const before = streams.length;
+  await page.waitForTimeout(2500);
+  expect(streams.length).toBe(before);
+  // 다시 보기: one new stream, the whole state again — no line twice.
+  await panel.getByTestId("meeting-reopen").click();
+  await expect(panel.getByTestId("meeting-evicted")).toHaveCount(0);
+  await expect.poll(() => streams.length).toBe(before + 1);
+  await expect
+    .poll(async () => panel.getByTestId("meeting-line").count(), { timeout: 20_000 })
+    .toBeGreaterThanOrEqual(8);
+  const texts = await panel.getByTestId("meeting-line").allInnerTexts();
+  expect(new Set(texts).size).toBe(texts.length);
+  expect(reads).toEqual([]);
+
+  // The narrow screen while it records: nothing wider than the window, the bar and the composer in view.
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(panel).toBeVisible();
   const wide = await page.evaluate(() => document.documentElement.scrollWidth);
@@ -114,20 +186,67 @@ test("start → pieces → the transcript with provisional speakers → 회의 �
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(390);
   await expect(panel.getByTestId("meeting-finish")).toBeInViewport();
+  await expect(page.getByLabel("메시지 입력")).toBeInViewport();
+  await panel.getByTestId("meeting-fold").click();
+  await expect(panel.getByTestId("meeting-transcript")).toHaveCount(0);
+  await expect(panel.getByTestId("meeting-finish")).toBeInViewport();
+  await panel.getByTestId("meeting-fold").click();
+  await page.setViewportSize({ width: 1280, height: 800 });
 
+  // 회의 종료 while a question is still being answered: neither stops the other.
+  const gate = `mtg-${Date.now()}`;
+  await sendMessage(page, `/gate ${gate}`);
+  await expect(page.getByTestId("assistant").last()).toContainText("기다릴게요.");
   await panel.getByTestId("meeting-finish").click();
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 끝", { timeout: 30_000 });
   await expect(panel.getByTestId("meeting-finish")).toHaveCount(0);
+  const elsewhere = await newConversation(page.request, baseURL!, "release");
+  const released = await page.request.post(`/api/conversations/${elsewhere.id}/messages`, {
+    data: { text: `/release ${gate}` },
+    headers: csrf(baseURL!),
+  });
+  expect(released.status()).toBe(201);
+  await expect(page.getByTestId("assistant").last()).toContainText("끝났어요.", { timeout: 20_000 });
   const v = await (await page.request.get(`/api/meetings/${id}`)).json();
   expect(v).toMatchObject({ status: "ended", errorCode: null });
   expect(v.expectedLastSeq).toBeGreaterThanOrEqual(3);
   expect(v.pieces.missing).toBe(0);
-  // The recording is over: the new-conversation screen offers a new one again, and the meeting is never shared.
+  // Ended: the stream said so and closed — nothing opened or read again.
+  const after = streams.length;
+  await page.waitForTimeout(2500);
+  expect(streams.length).toBe(after);
+  expect(reads).toEqual([]);
+  // Never shared; another account is refused the stream as it is the transcript.
   const share = await page.request.post(`/api/conversations/${id}/shares`, {
     data: { target: { audience: "family" }, mode: "live" },
     headers: csrf(baseURL!),
   });
   expect([share.status(), (await share.json()).error]).toEqual([409, "meeting_private"]);
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const stranger = await ctx.newPage();
+  await member(stranger, browser, baseURL!, "meeting-other");
+  for (const path of [`/api/meetings/${id}/events`, `/api/meetings/${id}/transcript`]) {
+    const r = await stranger.request.get(path);
+    expect([r.status(), (await r.json()).error]).toEqual([403, "forbidden"]);
+  }
+  await ctx.close();
+  // The recording is over: the new-conversation screen offers a new one again.
   await page.goto("/");
   await expect(page.getByRole("button", { name: "🎙️ 회의록 모드로 시작" })).toBeEnabled();
+
+  // At 390 px from the start: the list folded, the bar, the notice and the composer shown — and a question works.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`/c/${id}`);
+  const narrow = page.getByTestId("meeting-panel");
+  await expect(narrow.getByTestId("meeting-status")).toHaveText("녹음 끝");
+  await expect(narrow.getByTestId("meeting-fold")).toHaveText("받아쓰기 펼치기");
+  await expect(narrow.getByTestId("meeting-transcript")).toHaveCount(0);
+  await expect(page.getByTestId("meeting-composer-notice")).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await sendMessage(page, "/meeting read 0 60");
+  await expect(page.getByTestId("assistant").last()).toContainText(/근거: \[00:0\d\]/, { timeout: 30_000 });
+  const n = await quoted(page, id);
+  expect(n.said).toBe(n.returned);
+  await narrow.getByTestId("meeting-fold").click();
+  await expect(narrow.getByTestId("meeting-line").first()).toContainText("[00:00]");
 });
