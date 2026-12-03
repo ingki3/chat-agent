@@ -55,6 +55,7 @@ async function sha256Hex(b: Blob): Promise<string> {
 }
 
 type Opts = { conversationId: string; session: string; pieceSeconds: number; maxSeconds: number };
+type Meter = { ctx: AudioContext; analyser: AnalyserNode; buf: Float32Array<ArrayBuffer> };
 
 /** One meeting's recording: everything it sends, it sends under its own meeting and session. */
 class Recording {
@@ -75,6 +76,8 @@ class Recording {
   /** Replaced by another recording: its callbacks do nothing any more. */
   private abandoned = false;
   private readonly aborts = new Set<AbortController>();
+  /** The input level (stage ③): an analyser on the same stream — none where the browser has no AudioContext. */
+  private meter: Meter | null = null;
 
   constructor(
     stream: MediaStream,
@@ -105,7 +108,22 @@ class Recording {
       ),
       setTimeout(() => void this.finish("meeting_too_long"), max),
     ];
+    this.meter = openMeter(stream);
     this.startPiece();
+  }
+
+  /** The microphone's level now (RMS, 0–1), or null without a meter or once the microphone is closed. */
+  level(): number | null {
+    const m = this.meter;
+    if (!m || this.abandoned || !this.stream) return null;
+    try {
+      m.analyser.getFloatTimeDomainData(m.buf);
+      let sum = 0;
+      for (const v of m.buf) sum += v * v;
+      return Math.sqrt(sum / m.buf.length);
+    } catch {
+      return null;
+    }
   }
 
   private set(patch: Partial<RecorderState>): void {
@@ -269,14 +287,43 @@ class Recording {
     this.release();
   }
 
-  /** The microphone closed (every track, once), the timers gone. */
+  /** The microphone closed (every track, once), the timers gone, the meter with it. */
   private release(): void {
+    const meter = this.meter;
+    this.meter = null;
+    try {
+      void meter?.ctx.close().catch(() => {});
+    } catch {
+      // a meter that cannot close changes nothing for the recording
+    }
     clearTimeout(this.timer);
     for (const t of this.limitTimers) clearTimeout(t);
     this.limitTimers = [];
     const tracks = this.stream?.getTracks() ?? [];
     this.stream = null;
     for (const t of tracks) t.stop();
+  }
+}
+
+/**
+ * The level meter (#273 stage ③): an AudioContext analysing the recorded stream (connected to nothing else — nothing
+ * is played). Any failure leaves the meter out; the recording itself never depends on it.
+ */
+function openMeter(stream: MediaStream): Meter | null {
+  try {
+    if (typeof AudioContext !== "function") return null;
+    const ctx = new AudioContext();
+    try {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      ctx.createMediaStreamSource(stream).connect(analyser);
+      return { ctx, analyser, buf: new Float32Array(analyser.fftSize) };
+    } catch {
+      void ctx.close().catch(() => {});
+      return null;
+    }
+  } catch {
+    return null;
   }
 }
 
@@ -296,6 +343,12 @@ class MeetingRecorder {
     if (r !== this.current) return;
     for (const l of this.listeners) l();
   };
+
+  /** The input level of this tab's recording of that meeting (null: none to show). */
+  level(conversationId: string): number | null {
+    const r = this.current;
+    return r && r.s.conversationId === conversationId && r.s.phase === "recording" ? r.level() : null;
+  }
 
   /** Recording now (or finishing) in this tab. */
   active(): boolean {
