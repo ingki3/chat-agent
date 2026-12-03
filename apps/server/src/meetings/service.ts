@@ -383,7 +383,11 @@ export class MeetingService {
       return { ok: false, code: "meeting_unavailable" };
     }
     if (!snap) return { ok: false, code: "meeting_not_available" };
-    return answerMeetingTool(snap.view, snap.transcript, input);
+    try {
+      return answerMeetingTool(snap.view, snap.transcript, input);
+    } catch {
+      return { ok: false, code: "meeting_unavailable" };
+    }
   }
 
   /**

@@ -91,15 +91,15 @@ import {
 export type RunRow = typeof runs.$inferSelect;
 
 /**
- * Our MCP server's tools are trusted names for the log and the recent-error list (#46): registered bare and as
- * runtimes report them (`mcp__agentlee__<name>`). Returns the list unchanged.
- */
-/**
  * What the context keeps for a meeting turn's note (#273 stage ③): its largest size in characters that weigh the most
  * (a Hangul syllable: three UTF-8 bytes) — the note is made only right before the turn.
  */
 const MEETING_NOTE_RESERVE = "가".repeat(MEETING_NOTE_MAX);
 
+/**
+ * Our MCP server's tools are trusted names for the log and the recent-error list (#46): registered bare and as
+ * runtimes report them (`mcp__agentlee__<name>`). Returns the list unchanged.
+ */
 function trustOurTools(names: string[]): string[] {
   registerToolNames(names.flatMap((n) => [n, `${OUR_TOOL_PREFIX}${n}`]));
   return names;
