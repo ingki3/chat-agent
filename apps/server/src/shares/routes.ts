@@ -359,16 +359,25 @@ export function registerShareRoutes(
     };
     // Viewers: closed when access goes (watchAccess). Everyone, the owner too: closed when the share is off.
     const stop = watchAccess(app, req, end);
-    const off = (e: { kind: string; id: string }) => {
-      if (e.kind === SHARE_KIND && e.id === req.params.id && store.get(req.params.id)?.revokedAt !== null)
+    // The share off? Read for this stream only: once it is closed nothing is read, and a read that fails closes this
+    // stream (fails closed) without throwing into the other listeners of the same change (#273 review r2).
+    const shareOff = () => {
+      if (stream.closed) return;
+      try {
+        if (store.get(req.params.id)?.revokedAt !== null) end();
+      } catch {
         end();
+      }
+    };
+    const off = (e: { kind: string; id: string }) => {
+      if (e.kind === SHARE_KIND && e.id === req.params.id) shareOff();
     };
     app.appEvents.on("resource-access-changed", off);
     stream.onClose(() => {
       stop();
       app.appEvents.off("resource-access-changed", off);
     });
-    if (store.get(req.params.id)?.revokedAt !== null) end();
+    shareOff();
     if (!stream.closed) stream.send("ready", {});
   });
 
@@ -401,10 +410,16 @@ export function registerShareRoutes(
       const scope = req.resource?.scope;
       const checkVersion = () => {
         if (shown === undefined || stream.closed) return;
-        const a = app.artifacts?.get(req.params.id);
-        const p = a && sharing.artifactView(a, user.id);
-        if (!p) return end("revoked", {});
-        const allowed = [...(p.versions.get(req.params.id) ?? [])].sort((x, y) => x - y);
+        // A read that fails closes this stream only (fails closed, never thrown into other listeners — #273 r2).
+        let allowed: number[];
+        try {
+          const a = app.artifacts?.get(req.params.id);
+          const p = a && sharing.artifactView(a, user.id);
+          if (!p) return end("revoked", {});
+          allowed = [...(p.versions.get(req.params.id) ?? [])].sort((x, y) => x - y);
+        } catch {
+          return end("revoked", {});
+        }
         if (!allowed.includes(shown)) end("scope", { versions: allowed });
       };
       const onChange = (e: { scope?: string }) => {

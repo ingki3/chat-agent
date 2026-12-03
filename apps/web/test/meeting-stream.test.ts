@@ -339,3 +339,37 @@ it("the list follows a line that grows (its newest words), not only a new line",
   expect(atBottom({ scrollHeight: 1000, scrollTop: 790, clientHeight: 200 })).toBe(true);
   expect(atBottom({ scrollHeight: 1000, scrollTop: 500, clientHeight: 200 })).toBe(false);
 });
+
+it("a refusal is decided when its headers come (the body stalls): 401/403/404 stop at once, 502 reconnects", async () => {
+  const { meetingsApi } = await import("../src/api.js");
+  const { statusCheck } = await import("../src/meeting/stream.js");
+  for (const status of [401, 403, 404, 502]) {
+    let cancelled = false;
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      asked.push(url);
+      // The headers, then a body that never ends (until it is cancelled).
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"error":'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, { status, headers: { "content-type": "application/json" } });
+    });
+    const h = harness(statusCheck((signal) => meetingsApi.probe("m", signal)));
+    h.f.start();
+    h.sources[0]!.fire("error");
+    await vi.waitFor(() => expect(h.phases.at(-1)).toBe(status === 502 ? "retrying" : "refused"));
+    expect(asked).toEqual(["/api/meetings/m"]);
+    expect(cancelled).toBe(true);
+    // Decided before its deadline, which is cleared; no reconnection for a refusal for good.
+    expect(h.deadlines[0]!.cleared).toBe(true);
+    expect(h.timers.map((t) => t.ms)).toEqual(status === 502 ? [MEETING_RETRY_MS[0]] : []);
+    expect(h.sources).toHaveLength(1);
+    h.f.stop();
+    vi.unstubAllGlobals();
+  }
+});

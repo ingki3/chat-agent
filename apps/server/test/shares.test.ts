@@ -632,6 +632,31 @@ describe("family sharing — revoke and change of target take effect at once (#2
       expect((await w.owner.get(u)).statusCode).toBe(200);
   });
 
+  it("a share stream whose own read fails closes only itself; later listeners of the change still run (#273 r2)", async () => {
+    const w = await liveWorld();
+    const s = await w.stream(`/api/shares/${w.share.id}/events`, w.f.cookies.shared);
+    await s.until(/event: ready/);
+    const heard: string[] = [];
+    const later = (e: { id: string }) => heard.push(e.id);
+    w.app.appEvents.on("resource-access-changed", later);
+    const store = w.app.sharing!.store;
+    const real = store.get.bind(store);
+    const spy = vi.spyOn(store, "get").mockImplementation((id: string) => {
+      if (id === w.share.id) throw new Error("injected share read failure");
+      return real(id);
+    });
+    try {
+      w.app.appEvents.emit("resource-access-changed", { kind: "share", id: w.share.id, scope: w.c.id });
+    } finally {
+      spy.mockRestore();
+      w.app.appEvents.off("resource-access-changed", later);
+    }
+    expect(heard).toEqual([w.share.id]);
+    expect((await s.rest()).text).toMatch(/event: revoked/);
+    // Nothing changed: the viewer still reads it.
+    expect((await w.viewer.get(`/api/shares/${w.share.id}/view`)).statusCode).toBe(200);
+  });
+
   it("changing who it is for closes the old viewer's stream and opens it for the new one", async () => {
     const w = await liveWorld();
     const s = await w.stream(`/api/shares/${w.share.id}/events`, w.f.cookies.shared);

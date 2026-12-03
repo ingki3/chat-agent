@@ -939,8 +939,24 @@ export const meetingsApi = {
   state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
   create: async (settings?: ChangeSettingsRequest) =>
     read(CreateMeetingResponse, await ask("POST", "/api/meetings", settings ? { settings } : {})),
-  view: async (id: string, signal?: AbortSignal) =>
-    read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`, undefined, {}, signal)),
+  view: async (id: string) => read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`)),
+  /**
+   * The live panel's look after its stream failed (#273 stage ③, review r2): the meeting's status code, decided when
+   * the answer's headers arrive — its body is never waited for (cancelled), so a refusal whose body stalls is still a
+   * refusal. Throws when no answer comes (the network, `signal`).
+   */
+  probe: async (id: string, signal: AbortSignal): Promise<number> => {
+    const res = await fetch(`/api/meetings/${enc(id)}`, {
+      credentials: "same-origin",
+      headers: { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
+      signal,
+    });
+    noteResponseBuild(res);
+    void res.body?.cancel().catch(() => {});
+    // As `ask`: a 401/403 that is not our server's JSON comes from Access in front of it — its login is renewed.
+    if (!res.ok && !isJsonResponse(res) && (res.status === 401 || res.status === 403)) reauthenticateOuter();
+    return res.status;
+  },
   transcript: async (id: string, since?: number) =>
     read(
       MeetingTranscript,

@@ -82,6 +82,33 @@ function rendered(l: MeetingLine): string {
 /** Spaces gone, letter case folded (`fold`: one unit to one) — a query word and a line compared alike. */
 const norm = (s: string) => fold(s).replace(/\s+/g, "");
 
+/**
+ * The one search answer, cut at its hits (review R7, r2 P2): its lines are every matching segment with one segment
+ * before and after (each once, in order, "…" where segments are skipped); each line belongs to one hit's chunk — a hit's
+ * own segment and the segment just before it (when no earlier hit's own segment) go with that hit, the segment after
+ * with the hit before it when the next hit does not need it. So every chunk holds its hit, and any run of chunks from a
+ * cursor on is exactly that stretch of the one answer: pages joined are the one answer.
+ */
+export function searchChunks(hitAt: readonly number[], speech: readonly MeetingLine[]): string[][] {
+  const take = new Set<number>();
+  for (const h of hitAt) for (const j of [h - 1, h, h + 1]) if (j >= 0 && j < speech.length) take.add(j);
+  const lines = [...take].sort((a, b) => a - b);
+  // Where each hit's chunk ends: after its own segment, and after the next one too unless the next hit needs it.
+  const ends = hitAt.map((h, k) =>
+    k + 1 < hitAt.length ? Math.max(h, Math.min(h + 1, hitAt[k + 1]! - 2)) : Infinity,
+  );
+  const chunks: string[][] = hitAt.map(() => []);
+  let k = 0;
+  let prev = -2;
+  for (const j of lines) {
+    while (j > ends[k]!) k++;
+    if (prev >= 0 && j !== prev + 1) chunks[k]!.push("…");
+    chunks[k]!.push(rendered(speech[j]!));
+    prev = j;
+  }
+  return chunks;
+}
+
 export type MeetingToolInput = {
   query?: string | undefined;
   fromSec?: number | undefined;
@@ -113,8 +140,9 @@ export function answerMeetingTool(
   const inRange = (l: MeetingLine) =>
     l.kind === "speech" && l.startMs >= from * 1000 && (to === undefined || l.startMs < to * 1000);
   const status = meetingStatus(view, all);
-  const page = (body: string[], none = "(받아쓴 내용 없음)") =>
-    frameExternal({ source: "meeting_transcript", content: body.join("\n") || none });
+  // Only lines of the transcript inside the block (nothing found: no block — `total` says so).
+  const page = (body: string[]) =>
+    body.length ? frameExternal({ source: "meeting_transcript", content: body.join("\n") }) : "";
 
   if (input.query !== undefined) {
     const words = input.query.split(/\s+/).filter(Boolean);
@@ -130,37 +158,19 @@ export function answerMeetingTool(
       if (start < 0) return BAD;
     }
     const max = input.maxResults ?? MEETING_TOOL_LIMITS.defaultResults;
-    // What a hit adds: its segment and one each side, those already given left out (a "…" before a jump).
-    const shown = new Set<number>();
-    let last = -2;
-    const linesOf = (i: number): { add: string[]; lastHere: number } => {
-      const add: string[] = [];
-      let lastHere = last;
-      for (const j of [i - 1, i, i + 1]) {
-        if (j < 0 || j >= speech.length || shown.has(j)) continue;
-        if (lastHere >= 0 && j !== lastHere + 1) add.push("…");
-        add.push(rendered(speech[j]!));
-        lastHere = j;
-      }
-      return { add, lastHere };
-    };
-    const give = (i: number, lastHere: number) => {
-      for (const j of [i - 1, i, i + 1]) if (j >= 0 && j < speech.length) shown.add(j);
-      last = lastHere;
-    };
-    // The hits before the cursor were given on earlier pages (it names the first one not given): what they gave is
-    // not given again, so pages joined are the one answer's lines (review r1 P2).
-    for (let k = 0; k < start; k++) give(hits[k]!.i, linesOf(hits[k]!.i).lastHere);
+    const chunks = searchChunks(
+      hits.map((h) => h.i),
+      speech,
+    );
+    // A page is whole hits' chunks from the cursor on: pages joined are the one answer's lines (review r2 P2).
     const body: string[] = [];
     let units = 0;
     let given = 0;
     let k = start;
     for (; k < hits.length && given < max; k++) {
-      const { i } = hits[k]!;
-      const { add, lastHere } = linesOf(i);
-      const size = add.reduce((n, s) => n + s.length + 1, 0);
+      const add = chunks[k]!;
+      const size = add.reduce((n, x) => n + x.length + 1, 0);
       if (given > 0 && units + size > MEETING_TOOL_LIMITS.pageUnits) break;
-      give(i, lastHere);
       body.push(...add);
       units += size;
       given++;
@@ -172,7 +182,7 @@ export function answerMeetingTool(
         status,
         total: hits.length,
         ...(k < hits.length ? { next: { cursor: hits[k]!.l.id } } : {}),
-        content: page(body, given ? "(이 적중 구간은 앞 결과에 이미 나왔어요)" : "(찾은 구간 없음)"),
+        content: page(body),
       },
     };
   }
@@ -215,8 +225,9 @@ function statusLine(view: MeetingView, lines: readonly MeetingLine[]): string {
     `${meetingStamp(view.transcribedUntilMs)}(${minSec(view.transcribedUntilMs)})까지 받아씀`,
     `처리 대기 ${view.pieces.pending}개`,
     `아직 안 온 조각 ${view.pieces.waiting ?? 0}개`,
-    ...(view.pieces.missing ? [`도착하지 않은 조각 ${view.pieces.missing}개`] : []),
-    ...(view.pieces.failed ? [`받아쓰기 실패 조각 ${view.pieces.failed}개`] : []),
+    // Always both, 0 too (review R8, r2 P3).
+    `도착하지 않은 조각 ${view.pieces.missing}개`,
+    `받아쓰기 실패 조각 ${view.pieces.failed}개`,
     ...(gaps.count
       ? [
           gaps.seqs.length

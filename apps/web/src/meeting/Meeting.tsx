@@ -13,11 +13,11 @@ import {
   type MeetingTranscript,
   type MeetingView,
 } from "@agentlee/shared";
-import { ApiError, errorText, meetingsApi } from "../api.js";
+import { errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
 import { recorder, unsupportedReason } from "./recorder.js";
-import { MeetingFollow, type MeetingFollowState } from "./stream.js";
+import { MeetingFollow, statusCheck, type MeetingFollowState } from "./stream.js";
 
 /**
  * 회의록 모드 on screen (#273, desktop Chrome): the start button of the new-conversation screen, and the meeting
@@ -150,18 +150,8 @@ function useMeetingFollow(conversationId: string): { state: MeetingFollowState; 
     if (typeof EventSource === "undefined") return;
     const f = new MeetingFollow(conversationId, {
       open: (url) => new EventSource(url),
-      check: async (signal) => {
-        try {
-          await meetingsApi.view(conversationId, signal);
-          return { ok: true };
-        } catch (error) {
-          return {
-            ok: false,
-            error,
-            ...(error instanceof ApiError ? { status: error.status } : {}),
-          };
-        }
-      },
+      // The status code as soon as the headers come (401/403/404: stopped for good), never the body (review r2).
+      check: statusCheck((signal) => meetingsApi.probe(conversationId, signal)),
       onData: (ev) => {
         qc.setQueryData(meetingKey(conversationId), ev.view);
         qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);

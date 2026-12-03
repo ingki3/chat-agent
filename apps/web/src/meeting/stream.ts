@@ -1,4 +1,5 @@
 import { MeetingStreamEvent } from "@agentlee/shared";
+import { ApiError } from "../api.js";
 
 /**
  * 회의록 모드's live panel (#273 stage ③): one page following one meeting over server-sent events
@@ -47,6 +48,24 @@ export type MeetingFollowDeps = {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (t: unknown) => void;
 };
+
+/**
+ * The look as the panel makes it (review r2): `probe` answers the status code once the headers are in (the body is
+ * never waited for); 2xx is fine, anything else a refusal of that status — 401/403/404 for good. No answer at all
+ * (the network, the deadline): a passing failure.
+ */
+export function statusCheck(probe: (signal: AbortSignal) => Promise<number>): MeetingFollowDeps["check"] {
+  return async (signal) => {
+    try {
+      const status = await probe(signal);
+      if (status >= 200 && status < 300) return { ok: true };
+      const code = status === 404 ? "not_found" : status === 401 || status === 403 ? "forbidden" : "unknown";
+      return { ok: false, status, error: new ApiError(status, code, {}) };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  };
+}
 
 export const meetingEventsUrl = (id: string) => `/api/meetings/${encodeURIComponent(id)}/events`;
 

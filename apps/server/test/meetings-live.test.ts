@@ -432,16 +432,16 @@ describe("the lines and the tool's answers (review R7, R8, R10)", () => {
     expect(cursors).toEqual(["3.1", "4.0"]);
     expect(hits[0]).toContain("[00:00] 화자 1: 예산 회의를 시작합니다");
     expect(hits[1]).toContain("[01:10] 화자 2: 예산 초과는 없습니다");
-    // The third hit's segment came as the second one's context: its page gives only what was not given.
-    expect(hits[1]).toContain("[1:01:40] 화자 1: 마지막 예산 정리");
-    expect(hits[2]).not.toContain("[1:01:40]");
+    // A hit's own segment stays on its own page (never given early as the hit before's context).
+    expect(hits[1]).not.toContain("[1:01:40]");
+    expect(hits[2]).toContain("[1:01:40] 화자 1: 마지막 예산 정리");
     expect(hits[2]).toContain("[1:01:45]");
     // A range: only hits starting in it.
     const ranged = answerMeetingTool(view, transcript, { query: "예산", fromSec: 60, toSec: 120 });
     expect(ranged.ok && ranged.output.total).toBe(1);
   });
 
-  it("search pages joined are the one answer's lines: context given on an earlier page is not given again", () => {
+  it("search pages joined are the one answer's lines, hit counts and cursors (fixed cases and random ones)", () => {
     const { view } = sample();
     const said = (texts: string[]): MeetingTranscript => ({
       version: 1,
@@ -455,46 +455,61 @@ describe("the lines and the tool's answers (review R7, R8, R10)", () => {
         },
       ],
     });
-    const body = (content: unknown) => String(content).split("\n").slice(1, -1);
-    // Codex's case: four segments, the middle two match; and a longer one with gaps between the matches.
-    for (const texts of [
-      ["처음", "예산 하나", "예산 둘", "끝"],
-      ["가", "예산 1", "나", "다", "라", "예산 2", "예산 3", "마", "바", "사", "아", "예산 4", "자"],
-    ]) {
+    const body = (content: unknown) => (content ? String(content).split("\n").slice(1, -1) : []);
+    const check = (texts: string[]) => {
       const tr = said(texts);
       const one = answerMeetingTool(view, tr, { query: "예산", maxResults: 30 });
       if (!one.ok) throw new Error("refused");
-      for (const per of [1, 2]) {
+      const hitIds = texts.flatMap((t, j) => (t.startsWith("예산") ? [`1.${j}`] : []));
+      expect(one.output.total).toBe(hitIds.length);
+      expect(one.count).toBe(hitIds.length);
+      for (const per of [1, 2, 3]) {
         const joined: string[] = [];
+        const cursors: string[] = [];
+        const counts: number[] = [];
         let cursor: string | undefined;
-        for (let i = 0; i < 20; i++) {
+        for (let i = 0; i < 40; i++) {
           const r = answerMeetingTool(view, tr, {
             query: "예산",
             maxResults: per,
             ...(cursor ? { cursor } : {}),
           });
           if (!r.ok) throw new Error("refused");
+          expect(r.output.total).toBe(hitIds.length);
+          counts.push(r.count);
           joined.push(...body(r.output.content));
           cursor = (r.output.next as { cursor: string } | undefined)?.cursor;
           if (!cursor) break;
+          cursors.push(cursor);
         }
-        expect(joined).toEqual(body(one.output.content));
+        expect(joined, `${texts.join("/")} × ${per}`).toEqual(body(one.output.content));
+        expect(counts.reduce((a, b) => a + b, 0)).toBe(hitIds.length);
+        // Each cursor is the first hit not given yet.
+        expect(cursors).toEqual(hitIds.filter((_, i) => i > 0 && i % per === 0));
       }
-    }
-    expect(
-      body(
-        (
-          answerMeetingTool(view, said(["처음", "예산 하나", "예산 둘", "끝"]), { query: "예산" }) as {
-            output: { content: string };
-          }
-        ).output.content,
-      ),
-    ).toEqual([
-      "[00:00] 화자 1: 처음",
+      return body(one.output.content);
+    };
+    // Codex's cases: the last two segments both match; four segments, the middle two match; gaps between matches.
+    expect(check(["준비", "예산 하나", "예산 둘"])).toEqual([
+      "[00:00] 화자 1: 준비",
       "[00:01] 화자 1: 예산 하나",
       "[00:02] 화자 1: 예산 둘",
-      "[00:03] 화자 1: 끝",
     ]);
+    expect(check(["처음", "예산 하나", "예산 둘", "끝"])).toHaveLength(4);
+    expect(
+      check(["가", "예산 1", "나", "다", "라", "예산 2", "예산 3", "마", "바", "사", "아", "예산 4", "자"]),
+    ).toContain("…");
+    // Random transcripts and match patterns (a fixed seed: the same cases every run).
+    let seed = 273;
+    const rand = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+    for (let n = 0; n < 200; n++) {
+      const len = 1 + Math.floor(rand() * 14);
+      const texts = Array.from({ length: len }, (_, j) => (rand() < 0.4 ? `예산 ${j}` : `기타 ${j}`));
+      check(texts);
+    }
+    // Nothing found: no block, nothing outside the transcript.
+    const none = answerMeetingTool(view, said(["가", "나"]), { query: "예산" });
+    expect(none.ok && [none.output.total, none.output.content, none.count]).toEqual([0, "", 0]);
   });
 
   it("read: in order; a range has no time-less lines; pages joined equal one read; refusals are meeting_bad_input", () => {
@@ -564,10 +579,15 @@ describe("the lines and the tool's answers (review R7, R8, R10)", () => {
     const note = meetingNote(view, transcript);
     expect(
       note.startsWith(
-        "<meeting_status>\n회의 상태: 녹음 중 · 00:30(30초)까지 받아씀 · 처리 대기 2개 · 아직 안 온 조각 1개 · 도착하지 않은 조각 1개 · 받아쓰기 없는 조각 2, 4번",
+        "<meeting_status>\n회의 상태: 녹음 중 · 00:30(30초)까지 받아씀 · 처리 대기 2개 · 아직 안 온 조각 1개 · 도착하지 않은 조각 1개 · 받아쓰기 실패 조각 0개 · 받아쓰기 없는 조각 2, 4번",
       ),
     ).toBe(true);
-    expect(note).not.toContain("받아쓰기 실패 조각");
+    // Both counts, 0 too.
+    const clean = meetingNote(
+      { ...view, pieces: { ...view.pieces, missing: 0, failed: 0 } },
+      { ...transcript, pieces: transcript.pieces.filter((p) => p.status !== "missing") },
+    );
+    expect(clean).toContain("도착하지 않은 조각 0개 · 받아쓰기 실패 조각 0개");
     // Missing and failed apart (review r1 P3).
     const failed = meetingNote({ ...view, pieces: { ...view.pieces, failed: 1 } }, transcript);
     expect(failed).toContain("도착하지 않은 조각 1개 · 받아쓰기 실패 조각 1개");
