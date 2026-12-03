@@ -245,12 +245,22 @@ it("a look that never answers is given up at its deadline: aborted, then the rec
   h.f.stop();
 });
 
-it("an answered look clears its deadline", async () => {
+it("an answered look keeps its deadline only to end its signal", async () => {
   const h = harness(async () => ({ ok: true }));
   h.f.start();
   h.sources[0]!.fire("error");
   await h.tick();
-  expect([h.deadlines[0]!.cleared, h.signals[0]!.aborted, h.timers.length]).toEqual([true, false, 1]);
+  // Answered: the reconnection is set; the deadline stays only to end the look's signal — firing it changes nothing else.
+  expect([h.deadlines[0]!.cleared, h.signals[0]!.aborted, h.timers.length]).toEqual([false, false, 1]);
+  const phases = h.phases.length;
+  h.deadlines[0]!.fn();
+  await h.tick();
+  expect([h.signals[0]!.aborted, h.timers.length, h.sources.length, h.phases.length]).toEqual([
+    true,
+    1,
+    1,
+    phases,
+  ]);
   h.f.stop();
 });
 
@@ -496,5 +506,63 @@ it("a look's outer-login check acts only while that look is still wanted (left, 
     expect([when, reload.mock.calls.length]).toEqual([when, when === "still wanted" ? 1 : 0]);
     h.f.stop();
     vi.unstubAllGlobals();
+  }
+});
+
+it("a late outer-login check of a look past its deadline never reloads, on a virtual clock (review r5)", async () => {
+  for (const at of [11_000, 5_000]) {
+    vi.resetModules();
+    vi.useFakeTimers();
+    try {
+      const api = await import("../src/api.js");
+      const { MeetingFollow, viewCheck } = await import("../src/meeting/stream.js");
+      const reload = vi.fn();
+      vi.stubGlobal("window", { location: { reload } });
+      // Every meeting read fails (the network); each starts an outer-login check, held until let go.
+      const held: ((r: Response) => void)[] = [];
+      vi.stubGlobal("fetch", (url: string) =>
+        url === "/api/health"
+          ? new Promise<Response>((r) => held.push(r))
+          : Promise.reject(new TypeError("Failed to fetch")),
+      );
+      const sources: { onerror: ((e: Event) => void) | null }[] = [];
+      const f = new MeetingFollow("m", {
+        open: () => {
+          const es = { onerror: null, addEventListener() {}, close() {} };
+          sources.push(es);
+          return es;
+        },
+        check: viewCheck((signal) => api.meetingsApi.view("m", signal)),
+        onData: () => {},
+        onState: () => {},
+      });
+      f.start();
+      // Fails, then 1 → 3 → 9 s; the fourth look fails too and only the 30 s reconnection is left.
+      for (const wait of [1000, 3000, 9000]) {
+        sources.at(-1)!.onerror?.(new Event("error"));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(wait);
+      }
+      expect(sources).toHaveLength(4);
+      sources.at(-1)!.onerror?.(new Event("error"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(held).toHaveLength(4);
+      // Its outer-login check answers 401 at `at` ms: after the 10 s deadline nothing; within it, the page reloads.
+      await vi.advanceTimersByTimeAsync(at);
+      held[3]!(new Response("", { status: 401 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect([at, reload.mock.calls.length]).toEqual([at, at > 10_000 ? 0 : 1]);
+      // Exactly one reconnection, at 30 s.
+      await vi.advanceTimersByTimeAsync(30_000 - at - 1);
+      expect(sources).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sources).toHaveLength(5);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sources).toHaveLength(5);
+      f.stop();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   }
 });

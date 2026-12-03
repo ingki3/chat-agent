@@ -75,9 +75,9 @@ export class MeetingFollow {
   private attempt = 0;
   private timer: unknown;
   /**
-   * The last look after a failure: its cancel and (while it is under way) its deadline. Its signal stays live until
-   * the next connection or the page going — so what the look started (`ask`'s outer-login check) is dropped then,
-   * never acted on late (review r4).
+   * The last look after a failure: its cancel and its deadline. Its signal ends at the first of the deadline, the
+   * next connection, the page going — what the look started (`ask`'s outer-login check) is dropped then, never acted
+   * on late (review r4, r5).
    */
   private look: { abort: AbortController; deadline: unknown } | null = null;
   private stopped = false;
@@ -168,14 +168,13 @@ export class MeetingFollow {
       const answer = (r: Awaited<ReturnType<MeetingFollowDeps["check"]>>) => {
         if (answered) return;
         answered = true;
-        // Answered: its deadline goes; its signal stays until the next connection (or the page going).
-        if (this.look?.abort === abort && this.look.deadline !== undefined) {
-          this.clearTimer(this.look.deadline);
-          this.look.deadline = undefined;
-        }
         this.afterCheck(after, r);
       };
+      // The look's signal ends at the first of: its deadline, the next connection, the page going (review r5) — so
+      // what it started (`ask`'s outer-login check) is never acted on after it. Answered by then, the deadline only
+      // ends the signal: no second state change, no second reconnection.
       const deadline = this.setTimer(() => {
+        if (this.look?.abort === abort) this.look.deadline = undefined;
         abort.abort();
         answer({ ok: false, error: new Error("meeting_check_timeout") });
       }, MEETING_CHECK_MS);
