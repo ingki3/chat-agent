@@ -14,6 +14,7 @@ import {
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams } from "react-router";
 import {
+  MEETING_PRIVACY_NOTICE,
   publicParts,
   type ChangeSettingsRequest,
   type ChatSettings,
@@ -503,22 +504,16 @@ export function ChatPage() {
   };
 
   if (conv.isError) return <Missing error={conv.error} />;
-  return (
+  // 회의록 모드 (#273 stage ③): the owner's meeting conversation has the meeting beside it (its bar, level and live
+  // transcript) — questions are asked in the composer while it records.
+  const meeting = conv.data?.kind === "meeting" && conv.data.owned === true;
+  const chat = (
     <>
-      <TopBar title={conv.data?.title ?? "…"}>
-        {conv.data?.owned === true && <ResearchToggle c={conv.data} />}
-        {conv.data && <ReferencesButton conversationId={conv.data.id} />}
-        {/* Only the server-confirmed owner manages it (#52): a shared reader gets no menu, no share dialog. */}
-        {conv.data?.owned === true && <ConvMenu c={conv.data} />}
-      </TopBar>
       <div className="thread" data-testid="thread" ref={scroller}>
         {/* File citations and file chips open this conversation's file viewer (#24). */}
         <FileViewContext.Provider value={id}>
           <DiagramFixContext.Provider value={fixDiagram}>
             <div className="col" ref={content}>
-              {conv.data?.kind === "meeting" && conv.data.owned === true && (
-                <MeetingPanel conversationId={id} />
-              )}
               {conv.data?.kind === "fork" && (
                 <p className="notice info small" data-testid="fork-notice">
                   가족이 공유한 내용을 복사한 내 대화예요. 여기서 이어가도 원래 대화는 바뀌지 않아요.
@@ -592,6 +587,12 @@ export function ChatPage() {
           {actionError}
         </div>
       )}
+      {meeting && (
+        // 확정 사항 6: where the transcribed words go, said where the questions are asked.
+        <p className="meeting-composer-notice muted small" data-testid="meeting-composer-notice">
+          {MEETING_PRIVACY_NOTICE}
+        </p>
+      )}
       <Composer
         key={id}
         busy={busy}
@@ -621,6 +622,27 @@ export function ChatPage() {
             : undefined
         }
       />
+    </>
+  );
+  return (
+    <>
+      <TopBar title={conv.data?.title ?? "…"}>
+        {conv.data?.owned === true && <ResearchToggle c={conv.data} />}
+        {conv.data && <ReferencesButton conversationId={conv.data.id} />}
+        {/* Only the server-confirmed owner manages it (#52): a shared reader gets no menu, no share dialog. */}
+        {conv.data?.owned === true && <ConvMenu c={conv.data} />}
+      </TopBar>
+      {/* The conversation column keeps its place in every conversation (review r1 P2): a meeting found out once the
+          conversation has loaded only adds its panel beside it — the thread, its scroll watch and the composer's
+          draft are never mounted again. */}
+      <div className="chat-split" data-testid="chat-split">
+        <div className="chat-main">{chat}</div>
+        {meeting && (
+          <aside className="meeting-side" aria-label="회의" data-testid="meeting-side">
+            <MeetingPanel conversationId={id} />
+          </aside>
+        )}
+      </div>
     </>
   );
 }

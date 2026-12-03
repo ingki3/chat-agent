@@ -179,7 +179,7 @@ export function sentenceAround(text: string, start: number, end: number, max = 4
 }
 
 /** One UTF-16 unit to one: lower case where that keeps the length (so offsets still fit the original). */
-function fold(s: string): string {
+export function fold(s: string): string {
   let out = "";
   for (const ch of s) {
     const l = ch.toLowerCase();

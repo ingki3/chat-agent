@@ -402,6 +402,8 @@ export type BuildOptions = {
     limits?: Partial<MeetingLimits>;
     now?: () => number;
     freeBytes?: (dataDir: string) => number;
+    /** The live stream's own re-read (default 5 s, stage ③). */
+    recheckMs?: number;
   };
   /**
    * 미디어 생성 (#238): OpenRouter's answers (tests mock it; the FAKE_RUNTIME e2e run uses a scripted one — no
@@ -1174,6 +1176,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       // The server skill allow-list (#35) and the failed-skill list (FR-10.4).
       switches: new SkillSwitches(settingsStore),
       ...(errors ? { errors } : {}),
+      // 회의록 모드 (#273 stage ③): `meeting_transcript`, from the meeting service made further down.
+      meetings: () => app.meetings,
       ...mcpOptionsFromConfig(config),
       ...opts.mcp,
     });
@@ -1232,6 +1236,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       contextSources: (conversationId, ids) => sources.citable(conversationId, ids),
       // A follow-up writing an earlier answer's file citation number again (#186): checked against the file now.
       fileRecheck: (scope, input) => fileTools.recheck(scope, input),
+      // 회의록 모드 (#273 stage ③): a meeting turn's note, built right before the turn goes (the service comes later).
+      meetingNote: (r) => app.meetings?.turnNote(r),
       ...opts.runs,
     });
     // 회의록 모드 (#273): the meeting worker has a slot of its own (one step at a time on the server), apart from
@@ -1258,6 +1264,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       // Stored words masked in place: the WAL checkpoint of the rescrub's clean-up contract.
       cleanup: () => storedRescrub.cleanup(),
       allowed: (userId) => mcp.allows(userId, AUDIO_SKILL),
+      active: (userId) => users.byId(userId)?.active === true,
       log: app.log,
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
       ...(opts.meetings?.freeBytes ? { freeBytes: opts.meetings.freeBytes } : {}),
@@ -1372,7 +1379,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       events.emit("resource-access-changed", { kind: "conversation", id: c.id, scope: c.id }),
     );
     registerConversationRoutes(app, app.conversations!, runManager, { defaults, users }, fileStore);
-    registerMeetingRoutes(app, meetings, { defaults, users });
+    registerMeetingRoutes(app, meetings, {
+      defaults,
+      users,
+      ...(opts.sse?.heartbeatMs ? { heartbeatMs: opts.sse.heartbeatMs } : {}),
+      ...(opts.meetings?.recheckMs ? { recheckMs: opts.meetings.recheckMs } : {}),
+    });
     registerFileRoutes(app, app.conversations!, fileStore, fileExtracts);
     // Cancel records of uploads that never came expire after 6 hours (review #102 7차): at start and every 10 min.
     app.addHook("onReady", async () => void fileStore.expireCancels());

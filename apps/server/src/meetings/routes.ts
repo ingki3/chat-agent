@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import type { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   CreateMeetingRequest,
   FinishMeetingRequest,
+  MEETING_CLOSED,
   MEETING_LIMITS,
   MEETING_SESSION_HEADER,
   MEETING_SHA_HEADER,
@@ -14,6 +16,8 @@ import {
   type MeetingCode,
 } from "@agentlee/shared";
 import type { UserStore } from "../auth/users.js";
+import { watchAccess } from "../authz/resources.js";
+import { openSse } from "../sse.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { toConversation } from "../conversations/store.js";
 import { receive } from "../files/routes.js";
@@ -48,6 +52,7 @@ const header = (req: FastifyRequest, name: string) => {
  * - `GET /api/meetings` — may the caller start one now, the recorder's settings, their recording if any
  * - `POST /api/meetings` — a meeting conversation and its recording (the tab gets its session token)
  * - `GET /api/meetings/:id` — its state; `GET /api/meetings/:id/transcript?since=` — the transcribed pieces
+ * - `GET /api/meetings/:id/events` — the state and the whole transcript, live (stage ③)
  * - `PUT /api/meetings/:id/pieces/:seq` — one piece (the recording tab's session only)
  * - `POST /api/meetings/:id/finish` — 회의 종료 with the last piece's number (the session only)
  * - `POST /api/meetings/:id/stop` — the owner stops it (a failure the page saw, or 녹음 중단)
@@ -56,7 +61,7 @@ const header = (req: FastifyRequest, name: string) => {
 export function registerMeetingRoutes(
   app: FastifyInstance,
   meetings: MeetingService,
-  deps: { defaults: DefaultsService; users: UserStore },
+  deps: { defaults: DefaultsService; users: UserStore; heartbeatMs?: number; recheckMs?: number },
 ): void {
   app.resources.register(MEETING_KIND, (id) => {
     const m = meetings.get(id);
@@ -125,6 +130,70 @@ export function registerMeetingRoutes(
       if (since !== undefined && (!Number.isInteger(since) || since < 0))
         return send(reply, 400, { error: "invalid_request" });
       return send(reply, 200, meetings.transcript(req.params.id, since));
+    },
+  );
+
+  /**
+   * Live (stage ③, review R1·R5): every `meeting` event is the whole state at one moment — `transcript(id)` (no
+   * `since`) and `view(id)` — sent when its fingerprint (a hash kept in this connection's memory only) differs from
+   * the last one sent. A change committed tells the stream within 50 ms; every `recheckMs` (5 s) it reads again all
+   * the same (held words' masks and counts change without a version). Before every send the reader is checked again
+   * (`readableBy`): refused, the stream closes with nothing more. The meeting over: its last state, then `end`. A
+   * fifth page of one meeting closes the oldest with `evicted`. The switch off, the conversation deleted, the server
+   * closing, access lost: closed.
+   */
+  app.get<{ Params: { id: string } }>(
+    "/api/meetings/:id/events",
+    { config: own("read") },
+    async (req, reply) => {
+      if (off(reply)) return reply;
+      const id = req.params.id;
+      const reader = { userId: req.ctx.user!.id, conversationId: id };
+      const token = req.ctx.sessionToken;
+      // The request's own session still signed in as its user (review r1 P1: `readableBy` sees the account, not the
+      // session — a logout or a password change is also heard by `watchAccess`; this is checked at every send too).
+      const sessionOk = () => {
+        const u = token ? deps.users.sessionUser(token) : undefined;
+        return !!u && u.id === reader.userId && u.active;
+      };
+      const stream = openSse(reply, deps.heartbeatMs === undefined ? {} : { heartbeatMs: deps.heartbeatMs });
+      const stopWatching = watchAccess(app, req, () => stream.close());
+      stream.onClose(stopWatching);
+      if (stream.closed) return;
+      let last: string | undefined;
+      const push = () => {
+        if (stream.closed) return;
+        try {
+          if (!sessionOk() || !meetings.readableBy(reader)) return stream.close();
+          const snap = meetings.snapshot(id);
+          if (!snap) return stream.close();
+          const fp = crypto.createHash("sha256").update(JSON.stringify(snap)).digest("hex");
+          if (fp !== last) {
+            last = fp;
+            stream.send("meeting", snap, snap.view.version);
+          }
+          if (MEETING_CLOSED.has(snap.view.status)) {
+            stream.send("end", {});
+            stream.close();
+          }
+        } catch {
+          // A read that failed (the database, a race with the end): closed — the page reconnects and starts over.
+          stream.close();
+        }
+      };
+      const timer = setInterval(push, deps.recheckMs ?? 5000);
+      timer.unref();
+      stream.onClose(() => clearInterval(timer));
+      stream.onClose(
+        meetings.follow(id, {
+          push,
+          close: (why) => {
+            if (why === "evicted") stream.send("evicted", {});
+            stream.close();
+          },
+        }),
+      );
+      push();
     },
   );
 

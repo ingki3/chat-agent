@@ -93,6 +93,11 @@ export type FakeStep =
   | { text: string }
   /** Text with `{{$<i>.<path>}}` filled in from the i-th call's output of this turn (#211: notes with a sourceId). */
   | { textRefs: string }
+  /**
+   * 회의록 모드 (#273 stage ③): "근거: [mm:ss]" with the first time stamp of the i-th call's `content` (the
+   * `meeting_transcript` answer) — the reply quotes what the real tool call returned.
+   */
+  | { quoteStamp: number }
   | { reasoning: string }
   | { delayMs: number }
   | { tool: string; ms: number; input?: unknown; output?: unknown; isError?: boolean }
@@ -424,8 +429,20 @@ export function scheduleSteps(t: string): FakeStep[] | undefined {
   ];
 }
 
-/** The turn's text without the server's attachment marker lines (#149): scripts match the typed text. */
-const typedText = (text: string) => text.replace(/(?:\n*\[첨부 파일: [^\n]*\])+\s*$/u, "");
+/**
+ * The turn's text without what the server put after it: a meeting's note (#273 stage ③ — always last, its own tag
+ * defused inside, so its last opening is its start), then the attachment marker lines (#149). Scripts match the typed
+ * text.
+ */
+export const typedText = (text: string) => {
+  const close = "</meeting_status>";
+  const at = text.lastIndexOf("<meeting_status>\n");
+  const noted =
+    at >= 0 && text.trimEnd().endsWith(close) && (at === 0 || text.slice(at - 2, at) === "\n\n")
+      ? text.slice(0, Math.max(0, at - 2))
+      : text;
+  return noted.replace(/(?:\n*\[첨부 파일: [^\n]*\])+\s*$/u, "");
+};
 
 /**
  * `/mdecho`: the markdown streamed 12 characters at a time, waiting 1.5 s at each `@@pause@@` line; a `@@tool@@` line
@@ -516,6 +533,25 @@ export const defaultScript: FakeScript = (input, memory) => {
       ...(yt[4] ? [{ call: "audio_transcribe", input: { fileId: "$0.fileId" } }] : []),
       { text: yt[4] ? "화자별 대본을 만들었어요." : "음성 파일을 저장했어요." },
     ];
+  // 회의록 모드 (#273 stage ③): `/meeting search <words>` and `/meeting read [fromSec toSec]` — a real
+  // `meeting_transcript` call, then a reply quoting the first time it returned.
+  const meeting = /^\/meeting\s+(search|read)(?:\s+([\s\S]+))?$/.exec(t);
+  if (meeting) {
+    const range = meeting[1] === "read" ? /^(\d{1,4})\s+(\d{1,4})$/.exec(meeting[2]?.trim() ?? "") : null;
+    return [
+      { text: "회의 대본을 볼게요. " },
+      {
+        call: "meeting_transcript",
+        input:
+          meeting[1] === "search"
+            ? { query: meeting[2]?.trim() ?? "" }
+            : range
+              ? { fromSec: Number(range[1]), toSec: Number(range[2]) }
+              : {},
+      },
+      { quoteStamp: 0 },
+    ];
+  }
   const image = /^\/image\s+([\s\S]+)$/.exec(t);
   if (image)
     return [
@@ -813,6 +849,16 @@ export class FakeRuntime implements RuntimeAdapter {
               raw += text;
               reply.text = raw.trim();
               if (text) yield { type: "text_delta", text };
+            } else if ("quoteStamp" in step) {
+              const out = outputs[step.quoteStamp] as { content?: unknown } | undefined;
+              const found =
+                typeof out?.content === "string"
+                  ? /\[\d{1,2}:\d{2}(?::\d{2})?\]/.exec(out.content)?.[0]
+                  : undefined;
+              const text = found ? `근거: ${found}` : "대본에서 찾지 못했어요.";
+              raw += text;
+              reply.text = raw.trim();
+              yield { type: "text_delta", text };
             } else if ("reasoning" in step) yield { type: "reasoning_delta", text: step.reasoning };
             else if ("delayMs" in step) await sleep(step.delayMs, ctrl.signal);
             else if ("tool" in step) {

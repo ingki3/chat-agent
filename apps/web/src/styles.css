@@ -2145,13 +2145,96 @@ fieldset.plain {
   background: var(--error);
   animation: blink 1.2s steps(1) infinite;
 }
-.meeting-transcript > p {
+.meeting-transcript-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin: 10px 0 4px;
+}
+.meeting-transcript-head p {
+  margin: 0;
 }
 .meeting-lines {
   max-height: 40vh;
   overflow-y: auto;
   overflow-wrap: anywhere;
+}
+/* Stage ③: the input level (this tab's microphone). */
+.meeting-level {
+  display: inline-block;
+  width: 56px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--chip);
+  overflow: hidden;
+}
+.meeting-level > span {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+  transition: width 0.1s linear;
+}
+/* Stage ③: every conversation's column sits in `.chat-split`; a meeting adds its panel beside it (≥ 1024 px), above it on
+   narrower screens. */
+.chat-split {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.chat-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.meeting-side {
+  flex: none;
+  width: 380px;
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  padding: 12px;
+}
+.meeting-side .meeting {
+  margin: 0;
+}
+.meeting-side .meeting-lines {
+  max-height: calc(100vh - 220px);
+}
+.meeting-composer-notice {
+  max-width: 760px;
+  margin: 6px auto 0;
+  padding: 0 18px;
+  text-align: center;
+}
+@media (max-width: 1023px) {
+  .chat-split {
+    flex-direction: column;
+  }
+  .meeting-side {
+    order: -1;
+    width: auto;
+    max-height: 45vh;
+    border-left: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 8px 12px;
+  }
+  .meeting-side .meeting {
+    padding: 8px 10px;
+  }
+  /* The bar stays in view while the panel scrolls. */
+  .meeting-side .meeting-bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--panel);
+  }
+  .meeting-side .meeting-lines {
+    max-height: 28vh;
+  }
 }
 .meeting-line {
   margin: 0 0 6px;

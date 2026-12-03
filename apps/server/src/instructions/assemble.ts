@@ -20,7 +20,7 @@ export const INSTRUCTIONS_DIR = path.resolve(
   "../../instructions",
 );
 
-export const SECTION_IDS = ["common", "finance", "youth", "research"] as const;
+export const SECTION_IDS = ["common", "finance", "youth", "research", "meeting"] as const;
 export type SectionId = (typeof SECTION_IDS)[number];
 
 export type Template = { id: SectionId; version: number; body: string };
@@ -104,6 +104,8 @@ export function seoulDate(now: Date): string {
  * - finance: only when the run's tools include a finance tool
  * - youth: only for a youth account (the son)
  * - research: only in 자료 조사 모드
+ * - meeting: only when the run has `meeting_transcript` (#273 stage ③: its owner's meeting conversation) — fixed
+ *   words only; the meeting's state goes in each turn's note, so a session is resumed as the transcript grows
  * followed by today's date. With 내 지침 (#144) the admin's AGENT.md parts go around the youth section and the user's
  * own material box (SOUL, USER, MEMORY) last. Nothing else about the user (name, email) goes in.
  */
@@ -118,6 +120,8 @@ export const SPEECH_OFF_RULE = [
   "- 대신 음성 생성 기능이 꺼져 있다고 짧게 알린다(관리자가 관리자 → 미디어 생성에서 켤 수 있다). 원하면 읽을 글은 텍스트로 준다. 음성과 관계없는 아티팩트는 그대로 만든다.",
 ].join("\n");
 export const SPEECH_TOOL = "speech_generate";
+/** 회의록 모드's tool (#273 stage ③): its section goes in with it. */
+export const MEETING_TOOL = "meeting_transcript";
 
 export function assembleInstructions(input: {
   user: InstructionUser;
@@ -138,6 +142,8 @@ export function assembleInstructions(input: {
   const after: Template[] = [];
   if (input.user.youth === true) after.push(t.youth);
   if (input.mode === "research") after.push(t.research);
+  if (input.tools.some((n) => n === MEETING_TOOL || n === `${OUR_TOOL_PREFIX}${MEETING_TOOL}`))
+    after.push(t.meeting);
   const sections = [...family, ...after];
   const admin = (title: string, body: string | null | undefined) =>
     body?.trim() ? [`## ${title}\n${body.trim()}`] : [];

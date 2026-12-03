@@ -213,31 +213,51 @@ it("the shown length stops when the microphone closes, while the last upload sti
 });
 
 // Last: it un-mocks the API module for itself (later imports would get the real one).
-it("the panel keeps asking after a passing failure, and stops only on a refusal for good", async () => {
+// Stage ③ (review R10): the panel no longer polls — its stream reconnects after a passing failure and stops only on a
+// refusal for good (the same statuses the polling stopped on).
+it("the panel's stream reconnects after a passing failure, and stops only on a refusal for good", async () => {
   vi.doUnmock("../src/api.js");
   const { ApiError } = await import("../src/api.js");
-  const { meetingPollMs, MEETING_POLL_MS } = await import("../src/meeting/poll.js");
-  const recording = {
-    conversationId: "m",
-    status: "recording",
-    startedAt: 0,
-    endedAt: null,
-    recordedSeconds: 0,
-    lengthFinal: false,
-    expectedLastSeq: null,
-    pieces: { received: 0, done: 0, failed: 0, missing: 0, pending: 0 },
-    transcribedUntilMs: 0,
-    version: 0,
-    errorCode: null,
-  } as const;
-  const err = (e: unknown) => ({ status: "error" as const, data: recording, error: e });
-  expect(meetingPollMs(err(new TypeError("Failed to fetch")), false)).toBe(MEETING_POLL_MS);
-  expect(meetingPollMs(err(new ApiError(502, "unknown")), false)).toBe(MEETING_POLL_MS);
-  expect(meetingPollMs(err(new ApiError(403, "meeting_disabled")), false)).toBe(false);
-  expect(meetingPollMs(err(new ApiError(404, "not_found")), false)).toBe(false);
-  const ended = { ...recording, status: "ended" as const };
-  expect(meetingPollMs({ status: "success", data: ended, error: null }, false)).toBe(false);
-  expect(
-    meetingPollMs({ status: "success", data: { ...ended, status: "finishing" }, error: null }, false),
-  ).toBe(MEETING_POLL_MS);
+  const { MeetingFollow, MEETING_CHECK_MS, MEETING_RETRY_MS } = await import("../src/meeting/stream.js");
+  for (const [error, again] of [
+    [new TypeError("Failed to fetch"), true],
+    [new ApiError(502, "unknown"), true],
+    [new ApiError(403, "meeting_disabled"), false],
+    [new ApiError(404, "not_found"), false],
+  ] as const) {
+    const opened: { onerror: ((e: Event) => void) | null; closed: boolean }[] = [];
+    const timers: { fn: () => void; ms: number }[] = [];
+    const phases: string[] = [];
+    const f = new MeetingFollow("m", {
+      open: () => {
+        const es = { onerror: null, closed: false, addEventListener() {}, close: () => (es.closed = true) };
+        opened.push(es);
+        return es;
+      },
+      check: async () => ({
+        ok: false,
+        error,
+        ...(error instanceof ApiError ? { status: error.status } : {}),
+      }),
+      onData: () => {},
+      onState: (s) => phases.push(s.phase),
+      setTimer: (fn, ms) => timers.push({ fn, ms }),
+      clearTimer: () => {},
+    });
+    f.start();
+    opened[0]!.onerror?.(new Event("error"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(opened[0]!.closed).toBe(true);
+    if (again) {
+      const retries = timers.filter((t) => t.ms !== MEETING_CHECK_MS);
+      expect(retries.map((t) => t.ms)).toEqual([MEETING_RETRY_MS[0]]);
+      retries[0]!.fn();
+      expect(opened).toHaveLength(2);
+    } else {
+      expect(timers.filter((t) => t.ms !== MEETING_CHECK_MS)).toEqual([]);
+      expect(phases.at(-1)).toBe("refused");
+      expect(opened).toHaveLength(1);
+    }
+    f.stop();
+  }
 });

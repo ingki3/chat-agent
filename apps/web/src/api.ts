@@ -223,10 +223,17 @@ function reauthenticateOuter() {
  * A fetch that failed outright may be Cloudflare Access sending an expired session to its login page (a
  * cross-origin redirect a fetch cannot follow). Check without following redirects; reload only in that case.
  */
-async function checkOuterRedirect() {
+async function checkOuterRedirect(signal?: AbortSignal) {
   try {
-    const r = await fetch("/api/health", { redirect: "manual", credentials: "same-origin" });
+    // The failed request's own signal (#273 review r4): a request given up on meanwhile (its page gone, a newer
+    // connection) never reloads the page for its late look — only a request still wanted does.
+    const r = await fetch("/api/health", {
+      redirect: "manual",
+      credentials: "same-origin",
+      ...(signal ? { signal } : {}),
+    });
     noteResponseBuild(r);
+    if (signal?.aborted) return;
     if (r.type === "opaqueredirect" || r.status === 401) reauthenticateOuter();
   } catch {
     // really offline / server down: nothing to re-authenticate
@@ -263,7 +270,7 @@ async function ask(
     });
   } catch (e) {
     // A request this app gave up on (its deadline) says nothing about the outer login.
-    if (!signal?.aborted) void checkOuterRedirect();
+    if (!signal?.aborted) void checkOuterRedirect(signal);
     throw e;
   }
   // Before anything else: every answer, a refusal too, says which build the server runs (#262).
@@ -939,7 +946,9 @@ export const meetingsApi = {
   state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
   create: async (settings?: ChangeSettingsRequest) =>
     read(CreateMeetingResponse, await ask("POST", "/api/meetings", settings ? { settings } : {})),
-  view: async (id: string) => read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`)),
+  /** `signal`: the live panel's look after its stream failed gives up at its deadline or when the page goes. */
+  view: async (id: string, signal?: AbortSignal) =>
+    read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`, undefined, {}, signal)),
   transcript: async (id: string, since?: number) =>
     read(
       MeetingTranscript,

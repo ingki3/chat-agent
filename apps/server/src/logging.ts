@@ -273,6 +273,10 @@ export const LOG_EVENTS = [
   "meeting.stopped",
   "meeting.recovered",
   "meeting.sweep_failed",
+  // Stage ③: a `meeting_transcript` call (tool, fixed status and code, duration, how many lines or matches) and a turn
+  // whose note could not be read — never the query, a word of the meeting or a fingerprint.
+  "meeting.transcript_read",
+  "meeting.context_failed",
 ] as const;
 export type LogEvent = (typeof LOG_EVENTS)[number];
 

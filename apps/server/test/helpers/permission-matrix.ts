@@ -319,6 +319,8 @@ export const APP_MATRIX: MatrixRow[] = [
   // sends none): the owner passes the resource check and is refused by that.
   { route: "GET /api/meetings/:id", expect: OWNER_ONLY, fixture: meeting },
   { route: "GET /api/meetings/:id/transcript", expect: OWNER_ONLY, fixture: meeting },
+  // Stage ③'s live stream: the fixture's recording is over, so the owner's stream ends at once (its state, `end`).
+  { route: "GET /api/meetings/:id/events", expect: OWNER_ONLY, fixture: meeting },
   { route: "POST /api/meetings/:id/stop", expect: OWNER_ONLY, fixture: meeting },
   {
     route: "POST /api/meetings/:id/finish",

@@ -1,25 +1,34 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import {
   MEETING_CODE_TEXT,
   MEETING_PRIVACY_NOTICE,
+  meetingLineText,
+  meetingLines,
+  meetingSpeaker,
+  meetingStamp,
   type ChangeSettingsRequest,
-  type MeetingSegment,
-  type MeetingTranscriptPiece,
+  type MeetingLine,
+  type MeetingTranscript,
   type MeetingView,
 } from "@agentlee/shared";
 import { errorText, meetingsApi } from "../api.js";
-import { MEETING_POLL_MS, meetingPollMs } from "./poll.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
+import { onStreamOpen } from "../build-version.js";
 import { recorder, unsupportedReason } from "./recorder.js";
+import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
 
 /**
- * 회의록 모드 on screen (#273 stage ②, desktop Chrome): the start button of the new-conversation screen, and the
- * meeting conversation's recording bar and transcript list (polled; the live panel and questions come in stage ③).
+ * 회의록 모드 on screen (#273, desktop Chrome): the start button of the new-conversation screen, and the meeting
+ * conversation's side panel — the recording bar with the input level, and the transcript followed live (stage ③:
+ * server-sent events, never polled) — beside the conversation, where questions are asked while it records.
  */
 
 export const MEETINGS_KEY = ["meetings", "state"] as const;
+/** What the live stream last delivered: the view and the whole transcript (never fetched by these keys). */
+export const meetingKey = (id: string) => ["meeting", id] as const;
+export const meetingTranscriptKey = (id: string) => ["meeting-transcript", id] as const;
 
 const useRecorder = () => useSyncExternalStore(recorder.subscribe, recorder.snapshot);
 
@@ -28,14 +37,6 @@ export function minSec(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(s / 60);
   return m ? `${m}분 ${s % 60}초` : `${s % 60}초`;
-}
-/** `[mm:ss]` (or `[h:mm:ss]`) of milliseconds from the meeting's start. */
-export function stamp(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(s / 3600);
-  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
-  const ss = String(s % 60).padStart(2, "0");
-  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 /**
@@ -72,7 +73,7 @@ export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequ
       }
       const made = await meetingsApi.create(await props.settings());
       qc.setQueryData(["conversation", made.conversation.id], made.conversation);
-      qc.setQueryData(["meeting", made.conversation.id], made.meeting);
+      qc.setQueryData(meetingKey(made.conversation.id), made.meeting);
       recorder.begin(stream, {
         conversationId: made.conversation.id,
         session: made.recorderSession,
@@ -137,29 +138,82 @@ function useNow(on: boolean): number {
   return now;
 }
 
-/** The meeting conversation's bar and transcript (its owner only). */
+/**
+ * The meeting followed live (stage ③): each event's view and whole transcript replace what the panel shows (the
+ * query cache holds them for the panel; nothing fetches them by these keys).
+ */
+function useMeetingFollow(conversationId: string): { state: MeetingFollowState; reopen: () => void } {
+  const qc = useQueryClient();
+  const [state, setState] = useState<MeetingFollowState>({ phase: "connecting" });
+  const follow = useRef<MeetingFollow | null>(null);
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const f = new MeetingFollow(conversationId, {
+      open: (url) => new EventSource(url),
+      // The standard read (replan after review r3): its refusal stops (401/403/404), its words are the panel's.
+      check: viewCheck((signal) => meetingsApi.view(conversationId, signal)),
+      onData: (ev) => {
+        qc.setQueryData(meetingKey(conversationId), ev.view);
+        qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
+      },
+      onState: setState,
+      // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+      onOpen: onStreamOpen,
+    });
+    follow.current = f;
+    f.start();
+    return () => {
+      f.stop();
+      follow.current = null;
+    };
+  }, [conversationId, qc]);
+  return { state, reopen: () => follow.current?.reopen() };
+}
+
+/** This tab's microphone level, read ten times a second while it records here (null: no meter to show). */
+function useLevel(conversationId: string, on: boolean): number | null {
+  const [level, setLevel] = useState<number | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    const t = setInterval(() => setLevel(recorder.level(conversationId)), 100);
+    return () => {
+      clearInterval(t);
+      setLevel(null);
+    };
+  }, [conversationId, on]);
+  return on ? level : null;
+}
+
+/** Narrow screens start with the transcript list folded (the bar and the composer first). */
+const NARROW = "(max-width: 600px)";
+const startsFolded = () =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia(NARROW).matches;
+
+/** The meeting conversation's side panel (its owner only): the bar, the input level, the live transcript. */
 export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const rec = useRecorder();
   const mine = rec?.conversationId === conversationId ? rec : null;
   const recordingHere = mine?.phase === "recording" || mine?.phase === "finishing";
-  const view = useQuery({
-    queryKey: ["meeting", conversationId],
+  const live = useMeetingFollow(conversationId);
+  const view = useQuery<MeetingView>({
+    queryKey: meetingKey(conversationId),
     queryFn: () => meetingsApi.view(conversationId),
-    refetchInterval: (q) => meetingPollMs(q.state, recordingHere),
+    enabled: false,
   });
   const v = view.data;
-  const transcript = useQuery({
-    queryKey: ["meeting-transcript", conversationId, v?.version ?? -1],
+  const transcript = useQuery<MeetingTranscript>({
+    queryKey: meetingTranscriptKey(conversationId),
     queryFn: () => meetingsApi.transcript(conversationId),
-    enabled: !!v,
-    placeholderData: keepPreviousData,
-    // The newest words (`liveTail`) are not versioned: asked again while the meeting is open.
-    refetchInterval: v?.status === "recording" || v?.status === "finishing" ? MEETING_POLL_MS : false,
+    enabled: false,
   });
   const open = v?.status === "recording" || v?.status === "finishing";
   const now = useNow(open || recordingHere);
+  const level = useLevel(conversationId, mine?.phase === "recording");
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [folded, setFolded] = useState(startsFolded);
   const qc = useQueryClient();
   // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
   // own length, never "until now" (review r1 P3).
@@ -187,7 +241,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const stop = async () => {
     setStopping(true);
     try {
-      qc.setQueryData(["meeting", conversationId], await meetingsApi.stop(conversationId, "user"));
+      qc.setQueryData(meetingKey(conversationId), await meetingsApi.stop(conversationId, "user"));
       void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
     } catch (e) {
       setError(errorText(e));
@@ -197,9 +251,9 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   };
   const finish = async () => {
     await recorder.finish();
-    void qc.invalidateQueries({ queryKey: ["meeting", conversationId] });
     void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
   };
+  const lines = transcript.data ? meetingLines(transcript.data) : [];
   return (
     <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
       <div className="meeting-bar" data-testid="meeting-bar">
@@ -208,6 +262,20 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
         <span className="muted" data-testid="meeting-elapsed">
           {minSec(elapsed)}
         </span>
+        {level !== null && (
+          <span
+            className="meeting-level"
+            role="meter"
+            aria-label="마이크 입력"
+            aria-valuemin={0}
+            aria-valuemax={1}
+            aria-valuenow={Math.min(1, level)}
+            data-testid="meeting-level"
+            data-level={level.toFixed(4)}
+          >
+            <span style={{ width: `${Math.min(100, Math.round(level * 400))}%` }} />
+          </span>
+        )}
         {v && (
           <span className="muted" data-testid="meeting-progress">
             {minSec(v.transcribedUntilMs)}까지 받아씀
@@ -249,9 +317,22 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {codeText}
         </p>
       )}
-      {view.isError && (
-        <p className="notice err small" role="alert">
-          {errorText(view.error)}
+      {live.state.phase === "evicted" && (
+        <p className="notice warn small" data-testid="meeting-evicted">
+          다른 창에서 받아쓰기를 보고 있어요 ·{" "}
+          <button type="button" className="small" onClick={live.reopen} data-testid="meeting-reopen">
+            다시 보기
+          </button>
+        </p>
+      )}
+      {live.state.phase === "refused" && (
+        <p className="notice err small" role="alert" data-testid="meeting-refused">
+          {errorText(live.state.error)}
+        </p>
+      )}
+      {live.state.phase === "retrying" && (
+        <p className="muted small" role="status" data-testid="meeting-reconnecting">
+          받아쓰기 연결을 다시 잇는 중…
         </p>
       )}
       {error && (
@@ -259,71 +340,81 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {error}
         </p>
       )}
-      <Transcript pieces={transcript.data?.pieces ?? []} liveTail={transcript.data?.liveTail ?? []} />
+      <Transcript lines={lines} folded={folded} onFold={() => setFolded((f) => !f)} />
     </section>
   );
 }
 
+/** The list is at its bottom (within a few pixels): it follows new words; scrolled up to read, it does not. */
+export const atBottom = (el: { scrollHeight: number; scrollTop: number; clientHeight: number }) =>
+  el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+
+/**
+ * What changes when the list grows: its lines and the length of its last one — the newest words often lengthen the
+ * line they belong to (review R10), not only add one.
+ */
+export const followKey = (lines: readonly MeetingLine[]): string => {
+  const last = lines.at(-1);
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}`;
+};
+
 function Transcript({
-  pieces,
-  liveTail,
+  lines,
+  folded,
+  onFold,
 }: {
-  pieces: MeetingTranscriptPiece[];
-  liveTail: { seq: number; index: number; text: string }[];
+  lines: readonly MeetingLine[];
+  folded: boolean;
+  onFold: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  type Row = { key: string; s: MeetingSegment | null; note: string | null };
-  // The newest words not stored yet (already masked by the server) follow their segment's stored words.
-  const live = new Map(liveTail.map((l) => [`${l.seq}-${l.index}`, l.text]));
-  const rows = pieces.flatMap((p): Row[] =>
-    p.status === "done"
-      ? p.segments.flatMap((s, i) => {
-          const text = s.text + (live.get(`${p.seq}-${i}`) ?? "");
-          return text ? [{ key: `${p.seq}-${i}`, s: { ...s, text }, note: null }] : [];
-        })
-      : p.status === "failed" || p.status === "missing"
-        ? [
-            {
-              key: `${p.seq}-x`,
-              s: null,
-              note: MEETING_CODE_TEXT[p.errorCode ?? ""] ?? "이 구간은 받아쓰지 못했어요",
-            },
-          ]
-        : [],
-  );
-  useEffect(() => {
+  const key = followKey(lines);
+  useLayoutEffect(() => {
     const el = box.current;
     if (el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [rows.length]);
+  }, [key, folded]);
   return (
     <div className="meeting-transcript">
-      <p className="muted small">받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).</p>
-      <div
-        className="meeting-lines"
-        ref={box}
-        data-testid="meeting-transcript"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          // Scrolled up to read: the list stops following until it is at the bottom again.
-          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-        }}
-      >
-        {rows.length === 0 && <p className="muted small">아직 받아쓴 내용이 없어요.</p>}
-        {rows.map((r) =>
-          r.s ? (
-            <p key={r.key} className="meeting-line" data-testid="meeting-line">
-              <span className="meeting-time">[{stamp(r.s.startMs)}]</span>{" "}
-              {r.s.speaker !== null && <span className="meeting-speaker">화자 {r.s.speaker + 1}</span>}{" "}
-              <span>{r.s.text}</span>
-            </p>
-          ) : (
-            <p key={r.key} className="meeting-line muted small" data-testid="meeting-gap">
-              {r.note}
-            </p>
-          ),
-        )}
+      <div className="meeting-transcript-head">
+        <p className="muted small">받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).</p>
+        <button
+          type="button"
+          className="ghost small"
+          aria-expanded={!folded}
+          onClick={onFold}
+          data-testid="meeting-fold"
+        >
+          {folded ? "받아쓰기 펼치기" : "받아쓰기 접기"}
+        </button>
       </div>
+      {!folded && (
+        <div
+          className="meeting-lines"
+          ref={box}
+          data-testid="meeting-transcript"
+          onScroll={(e) => {
+            // Scrolled up to read: the list stops following until it is at the bottom again.
+            follow.current = atBottom(e.currentTarget);
+          }}
+        >
+          {lines.length === 0 && <p className="muted small">아직 받아쓴 내용이 없어요.</p>}
+          {lines.map((l) =>
+            l.kind === "speech" ? (
+              <p key={l.id} className="meeting-line" data-testid="meeting-line">
+                <span className="meeting-time">[{meetingStamp(l.startMs)}]</span>{" "}
+                {l.speaker !== null && <span className="meeting-speaker">{meetingSpeaker(l.speaker)}</span>}{" "}
+                <span>{l.text}</span>
+              </p>
+            ) : (
+              // The same words the model reads (`[--:--] (조각 n …)`): which piece, and whether only its end failed.
+              <p key={`${l.id}-${l.kind}`} className="meeting-line muted small" data-testid="meeting-gap">
+                {meetingLineText(l)}
+              </p>
+            ),
+          )}
+        </div>
+      )}
     </div>
   );
 }
