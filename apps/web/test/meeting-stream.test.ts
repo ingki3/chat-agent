@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { meetingLines, type MeetingStreamEvent } from "@agentlee/shared";
+import { MEETING_ERRORS, meetingLines, type MeetingStreamEvent } from "@agentlee/shared";
 import {
   MEETING_CHECK_MS,
   MEETING_RETRY_MS,
@@ -63,6 +63,7 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
   const signals: AbortSignal[] = [];
   const data: MeetingStreamEvent[] = [];
   const phases: string[] = [];
+  const states: { phase: string; error?: unknown }[] = [];
   let checks = 0;
   const f = new MeetingFollow("m 1", {
     open: (url) => {
@@ -92,7 +93,10 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
       return check(signal);
     },
     onData: (ev) => data.push(ev),
-    onState: (s) => phases.push(s.phase),
+    onState: (s) => {
+      phases.push(s.phase);
+      states.push(s);
+    },
     setTimer: (fn, ms) => {
       const t = { fn, ms, cleared: false };
       all.push(t);
@@ -116,6 +120,7 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
     signals,
     data,
     phases,
+    states,
     checks: () => checks,
     tick,
   };
@@ -340,36 +345,121 @@ it("the list follows a line that grows (its newest words), not only a new line",
   expect(atBottom({ scrollHeight: 1000, scrollTop: 500, clientHeight: 200 })).toBe(false);
 });
 
-it("a refusal is decided when its headers come (the body stalls): 401/403/404 stop at once, 502 reconnects", async () => {
-  const { meetingsApi } = await import("../src/api.js");
-  const { statusCheck } = await import("../src/meeting/stream.js");
-  for (const status of [401, 403, 404, 502]) {
-    let cancelled = false;
-    const asked: string[] = [];
-    vi.stubGlobal("fetch", async (url: string) => {
-      asked.push(url);
-      // The headers, then a body that never ends (until it is cancelled).
-      const body = new ReadableStream({
-        start(c) {
-          c.enqueue(new TextEncoder().encode('{"error":'));
-        },
-        cancel() {
-          cancelled = true;
-        },
-      });
-      return new Response(body, { status, headers: { "content-type": "application/json" } });
+/** A fetch answering `status` with a JSON body — whole, or one that never ends (`stall`), or no answer at all. */
+function answer(status: number | "none", body: unknown = {}, o: { stall?: boolean; json?: boolean } = {}) {
+  const asked: string[] = [];
+  const fetch = (url: string, init?: RequestInit) => {
+    asked.push(url);
+    if (status === "none")
+      return new Promise<Response>((_, reject) =>
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
+      );
+    const text = JSON.stringify(body);
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(o.stall ? text.slice(0, 3) : text));
+        if (!o.stall) c.close();
+        else
+          init?.signal?.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+      },
     });
-    const h = harness(statusCheck((signal) => meetingsApi.probe("m", signal)));
+    return Promise.resolve(
+      new Response(stream, {
+        status,
+        headers: { "content-type": o.json === false ? "text/html" : "application/json" },
+      }),
+    );
+  };
+  return { fetch, asked };
+}
+
+it("the look is the standard read: its refusal stops (and says why), anything else reconnects (replan after r3)", async () => {
+  const api = await import("../src/api.js");
+  const { viewCheck } = await import("../src/meeting/stream.js");
+  const look = (h: ReturnType<typeof harness>) => {
     h.f.start();
     h.sources[0]!.fire("error");
-    await vi.waitFor(() => expect(h.phases.at(-1)).toBe(status === 502 ? "retrying" : "refused"));
-    expect(asked).toEqual(["/api/meetings/m"]);
-    expect(cancelled).toBe(true);
-    // Decided before its deadline, which is cleared; no reconnection for a refusal for good.
-    expect(h.deadlines[0]!.cleared).toBe(true);
-    expect(h.timers.map((t) => t.ms)).toEqual(status === 502 ? [MEETING_RETRY_MS[0]] : []);
-    expect(h.sources).toHaveLength(1);
-    h.f.stop();
-    vi.unstubAllGlobals();
+  };
+  const followWith = () => harness(viewCheck((signal) => api.meetingsApi.view("m", signal)));
+
+  // JSON 401: the app's login re-check, once; no reconnection.
+  const relogin = vi.fn();
+  api.setUnauthenticatedHandler(relogin);
+  let a = answer(401, { error: "unauthenticated" });
+  vi.stubGlobal("fetch", a.fetch);
+  let h = followWith();
+  look(h);
+  await vi.waitFor(() => expect(h.phases.at(-1)).toBe("refused"));
+  expect([relogin.mock.calls.length, h.sources.length, h.timers.length, a.asked]).toEqual([
+    1,
+    1,
+    0,
+    ["/api/meetings/m"],
+  ]);
+  h.f.stop();
+
+  // 403 meeting_disabled: the meeting's own words; no reconnection.
+  a = answer(403, { error: "meeting_disabled" });
+  vi.stubGlobal("fetch", a.fetch);
+  h = followWith();
+  look(h);
+  await vi.waitFor(() => expect(h.phases.at(-1)).toBe("refused"));
+  const refusedWith = (h2: ReturnType<typeof harness>) => h2.states.at(-1)!.error;
+  expect(api.errorText(refusedWith(h))).toBe(MEETING_ERRORS.meeting_disabled);
+  expect([h.sources.length, h.timers.length]).toEqual([1, 0]);
+  h.f.stop();
+
+  // 404: stopped.
+  vi.stubGlobal("fetch", answer(404, { error: "not_found" }).fetch);
+  h = followWith();
+  look(h);
+  await vi.waitFor(() => expect(h.phases.at(-1)).toBe("refused"));
+  expect([h.sources.length, h.timers.length]).toEqual([1, 0]);
+  h.f.stop();
+
+  // 502: a passing failure — reconnects after 1 s.
+  vi.stubGlobal("fetch", answer(502, { error: "bad_gateway" }).fetch);
+  h = followWith();
+  look(h);
+  await vi.waitFor(() => expect(h.timers.map((t) => t.ms)).toEqual([MEETING_RETRY_MS[0]]));
+  expect(h.phases.at(-1)).toBe("retrying");
+  h.f.stop();
+
+  // No answer: given up at the 10 s deadline (the request aborted), then reconnects.
+  vi.stubGlobal("fetch", answer("none").fetch);
+  h = followWith();
+  look(h);
+  await h.tick();
+  expect([h.timers.length, h.deadlines.map((d) => d.ms)]).toEqual([0, [MEETING_CHECK_MS]]);
+  h.deadlines[0]!.fn();
+  await vi.waitFor(() => expect(h.timers.map((t) => t.ms)).toEqual([MEETING_RETRY_MS[0]]));
+  expect(h.signals[0]!.aborted).toBe(true);
+  h.f.stop();
+
+  // Locked (replan 3): our JSON refusal whose body never ends is the deadline — a passing failure, reconnected with
+  // the growing wait up to 30 s.
+  vi.stubGlobal("fetch", answer(403, { error: "meeting_disabled" }, { stall: true }).fetch);
+  h = followWith();
+  h.f.start();
+  for (let i = 0; i < 5; i++) {
+    h.sources.at(-1)!.fire("error");
+    await h.tick();
+    h.deadlines.at(-1)!.fn();
+    await vi.waitFor(() => expect(h.timers).toHaveLength(i + 1));
+    h.timers.at(-1)!.fn();
   }
+  expect(h.timers.map((t) => t.ms)).toEqual([1000, 3000, 9000, 30_000, 30_000]);
+  expect(h.phases).not.toContain("refused");
+  h.f.stop();
+
+  // The outer login's code (JSON 403 access_denied): the page reloads once so it can be renewed.
+  const reload = vi.fn();
+  vi.stubGlobal("window", { location: { reload } });
+  vi.stubGlobal("fetch", answer(403, { error: "access_denied" }).fetch);
+  h = followWith();
+  look(h);
+  await vi.waitFor(() => expect(h.phases.at(-1)).toBe("refused"));
+  expect(reload).toHaveBeenCalledTimes(1);
+  h.f.stop();
+  api.setUnauthenticatedHandler(() => {});
 });

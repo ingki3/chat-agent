@@ -7,10 +7,10 @@ import { ApiError } from "../api.js";
  * transcript): the page replaces what it shows with it, in the order this connection delivers them — a late event of
  * a connection already closed is dropped (review R1). Control events: `end` (closed for good, never reopened) and
  * `evicted` (a fifth page of the meeting took this one's place: not reopened by itself — the page offers "다시 보기").
- * Anything else that ends the stream: the source is closed, the meeting's state asked once — at most
- * `MEETING_CHECK_MS`, then given up as a passing failure; cancelled when the page goes (review r1 P2) — (401/403/404:
- * stopped for good — the switch off, access gone, deleted), else one timer reconnects after 1 → 3 → 9 → 30 s. No
- * polling.
+ * Anything else that ends the stream: the source is closed, the meeting read once through the standard API — at most
+ * `MEETING_CHECK_MS`, then given up as a passing failure; cancelled when the page goes (review r1 P2) — (a refusal
+ * 401/403/404: stopped for good — the switch off, access gone, deleted), else one timer reconnects after
+ * 1 → 3 → 9 → 30 s. No polling.
  */
 
 export const MEETING_RETRY_MS = [1000, 3000, 9000, 30_000] as const;
@@ -50,19 +50,18 @@ export type MeetingFollowDeps = {
 };
 
 /**
- * The look as the panel makes it (review r2): `probe` answers the status code once the headers are in (the body is
- * never waited for); 2xx is fine, anything else a refusal of that status — 401/403/404 for good. No answer at all
- * (the network, the deadline): a passing failure.
+ * The look as the panel makes it (replan after review r3): the standard read of the meeting (`meetingsApi.view` —
+ * `ask`, with its login re-check, the outer login's renewal and its refusal texts), nothing judged here. Its refusal
+ * (`ApiError`) carries the status the follower stops on (401/403/404); anything else — another status, the network,
+ * the deadline, a refusal whose body never ends (read as the deadline) — is a passing failure.
  */
-export function statusCheck(probe: (signal: AbortSignal) => Promise<number>): MeetingFollowDeps["check"] {
+export function viewCheck(view: (signal: AbortSignal) => Promise<unknown>): MeetingFollowDeps["check"] {
   return async (signal) => {
     try {
-      const status = await probe(signal);
-      if (status >= 200 && status < 300) return { ok: true };
-      const code = status === 404 ? "not_found" : status === 401 || status === 403 ? "forbidden" : "unknown";
-      return { ok: false, status, error: new ApiError(status, code, {}) };
+      await view(signal);
+      return { ok: true };
     } catch (error) {
-      return { ok: false, error };
+      return { ok: false, error, ...(error instanceof ApiError ? { status: error.status } : {}) };
     }
   };
 }

@@ -17,7 +17,7 @@ import { errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
 import { recorder, unsupportedReason } from "./recorder.js";
-import { MeetingFollow, statusCheck, type MeetingFollowState } from "./stream.js";
+import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
 
 /**
  * 회의록 모드 on screen (#273, desktop Chrome): the start button of the new-conversation screen, and the meeting
@@ -150,8 +150,8 @@ function useMeetingFollow(conversationId: string): { state: MeetingFollowState; 
     if (typeof EventSource === "undefined") return;
     const f = new MeetingFollow(conversationId, {
       open: (url) => new EventSource(url),
-      // The status code as soon as the headers come (401/403/404: stopped for good), never the body (review r2).
-      check: statusCheck((signal) => meetingsApi.probe(conversationId, signal)),
+      // The standard read (replan after review r3): its refusal stops (401/403/404), its words are the panel's.
+      check: viewCheck((signal) => meetingsApi.view(conversationId, signal)),
       onData: (ev) => {
         qc.setQueryData(meetingKey(conversationId), ev.view);
         qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
