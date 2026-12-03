@@ -248,11 +248,15 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   await box2.fill("초안 그대로");
   await expect(d.getByTestId("meeting-side")).toBeVisible();
   await expect(box2).toHaveValue("초안 그대로");
-  await sendMessage(d, "/burst 1500");
-  await expect(d.getByTestId("assistant").last()).toContainText("단어1500", { timeout: 30_000 });
-  await expect
-    .poll(() => d.getByTestId("thread").evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight))
-    .toBeLessThan(40);
+  // Followed while it streams (as in chat.spec.ts), then stopped.
+  await sendMessage(d, "/long 400");
+  const long = d.getByTestId("assistant").last();
+  await expect(long).toContainText("단어120", { timeout: 20_000 });
+  const thread = d.getByTestId("thread");
+  expect(await thread.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  expect(await thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(80);
+  await d.getByRole("button", { name: "■ 중지" }).click();
+  await expect(long).toHaveAttribute("data-status", "stopped");
   await direct.close();
 
   // At 390 px from the start: the list folded, the bar, the notice and the composer shown — and a question works.
