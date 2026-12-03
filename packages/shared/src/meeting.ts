@@ -109,6 +109,10 @@ export const MEETING_CODES = [
   "meeting_too_long",
   /** A meeting conversation (and anything in it but its finished minutes) is its owner's only (확정 사항 7). */
   "meeting_private",
+  /** `meeting_transcript` (#273 stage ③): not this run's meeting to read (owner, kind, switch, a scheduled run). */
+  "meeting_not_available",
+  /** `meeting_transcript`: an input that parses but means nothing (a reversed range, an unknown cursor, blank words). */
+  "meeting_bad_input",
 ] as const;
 export type MeetingCode = (typeof MEETING_CODES)[number];
 
@@ -264,3 +268,93 @@ export const MEETING_CODE_TEXT: Record<string, string> = {
 
 /** The one line shown before recording (확정 사항 6). */
 export const MEETING_PRIVACY_NOTICE = "음성은 이 Mac에서만 받아쓰고, 받아쓴 글은 선택한 런타임에 전달돼요";
+
+// ---- stage ③: the live panel and questions (#273) ----
+
+/** The recording is over and nothing more will change in stage ③ (the live stream ends with it). */
+export const MEETING_CLOSED: ReadonlySet<MeetingStatus> = new Set(["ended", "stopped", "failed", "done"]);
+
+/**
+ * `GET /api/meetings/:id/events`: every `meeting` event is the whole state at one moment — the transcript as `GET
+ * …/transcript` (no `since`) gives it and the view as `GET /api/meetings/:id` — never a delta (review R1). The page
+ * replaces what it shows with it. Control events: `end` (the meeting is over: the page closes the stream and does
+ * not come back) and `evicted` (more than `MEETING_STREAMS_PER_MEETING` pages follow this meeting: the oldest is
+ * closed and does not reconnect by itself).
+ */
+export const MeetingStreamEvent = z.object({ view: MeetingView, transcript: MeetingTranscript });
+export type MeetingStreamEvent = z.infer<typeof MeetingStreamEvent>;
+export const MEETING_STREAMS_PER_MEETING = 4;
+
+/** `[mm:ss]`'s inside (`h:mm:ss` from one hour on) of milliseconds from the meeting's start — the page and the tool. */
+export function meetingStamp(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/**
+ * One line of a meeting's transcript (review R8, L2): a segment (`seq`, its index in the piece, its real start), or a
+ * piece without words (`missing`/`failed`: no time — none is guessed, a piece is not always 30 s), or a done piece
+ * whose last stretch failed (`tail`: after its words). `id` is `seq.index` (the tool's cursor).
+ */
+export type MeetingLine =
+  | {
+      kind: "speech";
+      id: string;
+      seq: number;
+      index: number;
+      startMs: number;
+      speaker: number | null;
+      text: string;
+    }
+  | { kind: "gap" | "tail"; id: string; seq: number; index: number; code: string | null };
+
+/**
+ * The transcript's lines in order (seq, then segment index) — the one place they are made, for the page, the tool
+ * and the turn's note. A segment's held words (`liveTail`) follow its stored ones; a segment with no words yet is
+ * left out.
+ */
+export function meetingLines(t: Pick<MeetingTranscript, "pieces" | "liveTail">): MeetingLine[] {
+  const live = new Map((t.liveTail ?? []).map((l) => [`${l.seq}.${l.index}`, l.text]));
+  return t.pieces.flatMap((p): MeetingLine[] => {
+    if (p.status === "failed" || p.status === "missing")
+      return [{ kind: "gap", id: `${p.seq}.0`, seq: p.seq, index: 0, code: p.errorCode }];
+    if (p.status !== "done") return [];
+    const out: MeetingLine[] = p.segments.flatMap((s, index): MeetingLine[] => {
+      const id = `${p.seq}.${index}`;
+      const text = s.text + (live.get(id) ?? "");
+      return text
+        ? [{ kind: "speech", id, seq: p.seq, index, startMs: s.startMs, speaker: s.speaker, text }]
+        : [];
+    });
+    if (p.errorCode)
+      out.push({
+        kind: "tail",
+        id: `${p.seq}.${p.segments.length}`,
+        seq: p.seq,
+        index: p.segments.length,
+        code: p.errorCode,
+      });
+    return out;
+  });
+}
+
+/** What a line without words says (the page's words for the code, or a fixed one). */
+export const meetingGapText = (code: string | null): string =>
+  MEETING_CODE_TEXT[code ?? ""] ?? "이 구간은 받아쓰지 못했어요";
+
+/** `화자 n` (stored 0-based, shown from 1), or nothing while unknown. */
+export const meetingSpeaker = (speaker: number | null): string | null =>
+  speaker === null ? null : `화자 ${speaker + 1}`;
+
+/** A line as the model reads it: `[mm:ss] 화자 n: 글` (no speaker: `[mm:ss] 글`), a gap `[--:--] (…)`. */
+export function meetingLineText(l: MeetingLine): string {
+  if (l.kind === "speech") {
+    const who = meetingSpeaker(l.speaker);
+    return `[${meetingStamp(l.startMs)}] ${who ? `${who}: ` : ""}${l.text}`;
+  }
+  const what = l.kind === "gap" ? "받아쓰기 없음" : "끝부분 받아쓰기 없음";
+  return `[--:--] (조각 ${l.seq} ${what}: ${meetingGapText(l.code)})`;
+}

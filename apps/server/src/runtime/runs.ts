@@ -67,6 +67,7 @@ import { CitationStore } from "../citations/store.js";
 import { ArtifactStore } from "../artifacts/store.js";
 import { FINANCE_CHART_TOOL } from "@agentlee/mcp-tools/finance";
 import { SummaryStore } from "../conversations/summaries.js";
+import { MEETING_NOTE_MAX } from "../meetings/live.js";
 import {
   attachmentLines,
   citedSourceIds,
@@ -93,6 +94,12 @@ export type RunRow = typeof runs.$inferSelect;
  * Our MCP server's tools are trusted names for the log and the recent-error list (#46): registered bare and as
  * runtimes report them (`mcp__agentlee__<name>`). Returns the list unchanged.
  */
+/**
+ * What the context keeps for a meeting turn's note (#273 stage ③): its largest size in characters that weigh the most
+ * (a Hangul syllable: three UTF-8 bytes) — the note is made only right before the turn.
+ */
+const MEETING_NOTE_RESERVE = "가".repeat(MEETING_NOTE_MAX);
+
 function trustOurTools(names: string[]): string[] {
   registerToolNames(names.flatMap((n) => [n, `${OUR_TOOL_PREFIX}${n}`]));
   return names;
@@ -339,8 +346,11 @@ export type RunManagerOptions = {
   mcp?: {
     endpoint(): Promise<{ url: string }>;
     toolNames(): string[];
-    /** `skills`: the run's narrower skill scope (#56), if any. */
-    toolNamesFor(userId: string, skills?: readonly string[]): string[];
+    /**
+     * `skills`: the run's narrower skill scope (#56), if any. `conversationId`: the run's conversation — a meeting's
+     * own tool is listed only in its owner's meeting conversation (#273 stage ③).
+     */
+    toolNamesFor(userId: string, skills?: readonly string[], conversationId?: string): string[];
   };
   /** Token store shared with the MCP server. Default: a private one (then no MCP server can check its tokens). */
   mcpTokens?: McpTokens;
@@ -395,6 +405,17 @@ export type RunManagerOptions = {
    * `FileTools.recheck`). Without it file citations are not carried over (they stay `unknown_source`).
    */
   fileRecheck?: CitationCarry["recheckFile"];
+  /**
+   * 회의록 모드 (#273 stage ③, review R2): the note a meeting conversation's turn ends with — its state and newest
+   * lines, built from the masked transcript right before the turn goes (undefined: not readable by this run, no note).
+   * Never stored with the messages; the context keeps `MEETING_NOTE_MAX` for it.
+   */
+  meetingNote?: (r: {
+    userId: string;
+    conversationId: string;
+    runId: string;
+    skills?: readonly string[] | undefined;
+  }) => string | undefined;
   /**
    * 내 지침 (#144, docs/memory-spec.md §2): the documents a new session of this user gets — AGENT in the system
    * instructions, SOUL / USER / MEMORY in the user material box. Without it no documents go in.
@@ -1285,7 +1306,7 @@ export class RunManager {
     const caps = adapter.capabilities();
     const mcp = caps.usesTools || caps.runTools ? this.opts.mcp : undefined;
     // Per user: a skill the user may not use is not even offered (and the MCP server refuses it anyway).
-    const tools = mcp ? trustOurTools(mcp.toolNamesFor(run.userId, run.skills)) : [];
+    const tools = mcp ? trustOurTools(mcp.toolNamesFor(run.userId, run.skills, run.conversationId)) : [];
     const conv = this.conversations.get(run.conversationId)!;
     const user = this.db.select({ youth: users.youth }).from(users).where(eq(users.id, run.userId)).get();
     let docs: DocSet = EMPTY_DOCS;
@@ -1739,6 +1760,11 @@ export class RunManager {
       typed !== undefined && attached.length
         ? [typed, attached.join("\n")].filter(Boolean).join("\n\n")
         : typed;
+    // A meeting conversation's turn ends with the meeting's note (#273 stage ③, review R2): built only right before
+    // the turn goes; here its largest size is kept in the context's budget.
+    const meetingTurn =
+      !!this.opts.meetingNote && this.conversations.get(run.conversationId)?.kind === "meeting";
+    const sizedText = meetingTurn ? [inputText ?? "", MEETING_NOTE_RESERVE].join("\n\n") : (inputText ?? "");
 
     const parts = live.parts;
     let lastFlush = this.now();
@@ -1760,7 +1786,7 @@ export class RunManager {
         run,
         live,
         before.filter((m) => m !== lastUser),
-        { text: inputText ?? "", messageId: lastUser?.id ?? null },
+        { text: sizedText, messageId: lastUser?.id ?? null },
         prepared.docTokens,
       );
       if (live.settled) return;
@@ -1771,9 +1797,19 @@ export class RunManager {
       // Interrupted or deleted while the session was opening.
       if (live.settled) return void closeSession(live);
       if (live.interruptRequested) return this.settle(runId, "interrupted", null);
+      // The meeting's note, made now from the masked transcript and its readability now (review R2): no await between
+      // it and the turn — a value registered or the switch turned off while the session opened is in it.
+      const note = meetingTurn
+        ? this.opts.meetingNote?.({
+            userId: run.userId,
+            conversationId: run.conversationId,
+            runId: run.id,
+            skills: live.skills,
+          })
+        : undefined;
       // Scrubbed again right before it goes: a secret registered while the session was opening (round 24).
       const turn = session.turn({
-        text: scrubKnown(inputText ?? ""),
+        text: [scrubKnown(inputText ?? ""), ...(note ? [scrubKnown(note)] : [])].filter(Boolean).join("\n\n"),
         model: run.model,
         effort: run.effort ?? undefined,
       });

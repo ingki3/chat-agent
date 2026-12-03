@@ -7,6 +7,8 @@ import {
   MEETING_LIMITS,
   MEETING_MAX_PIECES,
   MEETING_OPEN,
+  MEETING_STREAMS_PER_MEETING,
+  type MeetingStreamEvent,
   type ChatSettings,
   type MeetingCode,
   type MeetingPieceStatus,
@@ -31,6 +33,13 @@ import { storagePaths } from "../storage/paths.js";
 import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
+import {
+  answerMeetingTool,
+  MEETING_NOTE_FAILED,
+  meetingNote,
+  type MeetingToolAnswer,
+  type MeetingToolInput,
+} from "./live.js";
 
 /**
  * 회의록 모드 (#273 stage ②): receiving a meeting's recording and transcribing it on this Mac.
@@ -87,6 +96,21 @@ export class MeetingSwitch {
   }
 }
 
+/** Who reads a meeting in stage ③ (the stream's request, a run's token): its user, its conversation, a skill scope. */
+export type MeetingReader = {
+  userId: string;
+  conversationId: string;
+  skills?: readonly string[] | undefined;
+};
+
+/** One page following a meeting live (`GET /api/meetings/:id/events`). */
+export type MeetingFollower = {
+  /** Something may have changed: the page's stream reads again (the fingerprint decides whether it sends). */
+  push: () => void;
+  /** Closed by the service: `evicted` (a fifth page came), `gone` (switch off, deleted, the server closing). */
+  close: (why: "evicted" | "gone") => void;
+};
+
 export type MeetingLimits = {
   /** Seconds of one piece (the recorder's restart interval). */
   pieceSeconds: number;
@@ -126,6 +150,8 @@ export type MeetingServiceOptions = {
   switch: MeetingSwitch;
   /** This user may use the local transcription now (`audio-transcription` allowed). */
   allowed: (userId: string) => boolean;
+  /** The account is active (stage ③'s reads: the live stream, the tool, the turn's note). Default: yes. */
+  active?: (userId: string) => boolean;
   log?: EventLogger | undefined;
   now?: () => number;
   limits?: Partial<MeetingLimits>;
@@ -251,6 +277,10 @@ export class MeetingService {
   private readonly mustStop = new Map<string, { code: MeetingCode; row?: Placed }>();
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
+  /** Pages following a meeting live (stage ③), oldest first — at most `MEETING_STREAMS_PER_MEETING` each. */
+  private readonly followers = new Map<string, MeetingFollower[]>();
+  /** A change told to a meeting's followers within 50 ms of the first one (one read for a burst). */
+  private readonly toTell = new Map<string, NodeJS.Timeout>();
 
   constructor(private readonly o: MeetingServiceOptions) {
     this.limits = { ...DEFAULT_LIMITS, ...o.limits };
@@ -267,10 +297,158 @@ export class MeetingService {
     return this.o.switch.enabled();
   }
 
-  /** Turned off: every meeting with work left stops now (its step too) — review r1 P1-4. */
+  /**
+   * Turned off: every meeting with work left stops now (its step too) — review r1 P1-4; every live stream closes
+   * (review R5: the switch is a setting, not a resource change `watchAccess` hears of).
+   */
   setEnabled(on: boolean): void {
     this.o.switch.set(on);
-    if (!on) for (const m of this.working()) this.stop(m.conversationId, "meeting_switched_off");
+    if (on) return;
+    this.closeFollowers();
+    for (const m of this.working()) this.stop(m.conversationId, "meeting_switched_off");
+  }
+
+  // ---- stage ③: reading it live (the stream, the tool, the turn's note) ----
+
+  /**
+   * Whether this reader may read this meeting now (review R4, lock L5) — the one check for the live stream, the tool
+   * and the turn's note: the switch on, an active account, the conversation a meeting's and theirs, the meeting row
+   * theirs, and no skill scope (a scheduled run). The local transcription permission is not asked: its owner reads
+   * what was transcribed, as `GET …/transcript` lets them.
+   */
+  readableBy(r: MeetingReader): boolean {
+    if (r.skills || !this.o.switch.enabled()) return false;
+    if (this.o.active && !this.o.active(r.userId)) return false;
+    const c = this.o.conversations.get(r.conversationId);
+    if (!c || c.kind !== "meeting" || c.ownerId !== r.userId) return false;
+    return this.get(r.conversationId)?.ownerId === r.userId;
+  }
+
+  /** The whole state at one moment (review R1): the view and the whole transcript, masked at this read. */
+  snapshot(conversationId: string): MeetingStreamEvent | undefined {
+    const view = this.view(conversationId);
+    const transcript = view && this.transcript(conversationId);
+    return view && transcript ? { view, transcript } : undefined;
+  }
+
+  /**
+   * The note at the end of this run's turn input (review R2), built right before the turn goes: undefined when the
+   * reader may not read the meeting; a fixed line when a permitted read failed (logged `meeting.context_failed`).
+   */
+  turnNote(r: MeetingReader & { runId?: string }): string | undefined {
+    try {
+      if (!this.readableBy(r)) return undefined;
+    } catch {
+      return undefined;
+    }
+    try {
+      const snap = this.snapshot(r.conversationId);
+      if (!snap) throw new Error("meeting gone");
+      return meetingNote(snap.view, snap.transcript);
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.context_failed", {
+        userId: r.userId,
+        conversationId: r.conversationId,
+        ...(r.runId ? { runId: r.runId } : {}),
+        meetingCode: "meeting_unavailable",
+        err: e,
+      });
+      return MEETING_NOTE_FAILED;
+    }
+  }
+
+  /** `meeting_transcript` (review R6): refused, a meaningless input, a failed read — each its fixed code. */
+  readTool(
+    r: MeetingReader,
+    raw: Record<string, unknown>,
+  ): MeetingToolAnswer | { ok: false; code: "meeting_not_available" | "meeting_unavailable" } {
+    // The MCP server checked the shape (strict); taken field by field all the same.
+    const num = (v: unknown) => (typeof v === "number" && Number.isInteger(v) ? v : undefined);
+    const input: MeetingToolInput = {
+      query: typeof raw.query === "string" ? raw.query : undefined,
+      fromSec: num(raw.fromSec),
+      toSec: num(raw.toSec),
+      cursor: typeof raw.cursor === "string" ? raw.cursor : undefined,
+      maxResults: num(raw.maxResults),
+    };
+    try {
+      if (!this.readableBy(r)) return { ok: false, code: "meeting_not_available" };
+    } catch {
+      return { ok: false, code: "meeting_unavailable" };
+    }
+    let snap: MeetingStreamEvent | undefined;
+    try {
+      snap = this.snapshot(r.conversationId);
+    } catch {
+      return { ok: false, code: "meeting_unavailable" };
+    }
+    if (!snap) return { ok: false, code: "meeting_not_available" };
+    return answerMeetingTool(snap.view, snap.transcript, input);
+  }
+
+  /**
+   * A page follows this meeting live: told of changes (`push`), closed by the service (`close`). A fifth page closes
+   * the oldest (`evicted`, review R5). Returns the unfollow.
+   */
+  follow(conversationId: string, f: MeetingFollower): () => void {
+    const list = this.followers.get(conversationId) ?? [];
+    this.followers.set(conversationId, list);
+    list.push(f);
+    while (list.length > MEETING_STREAMS_PER_MEETING) list.shift()!.close("evicted");
+    return () => {
+      const now = this.followers.get(conversationId);
+      if (!now) return;
+      const i = now.indexOf(f);
+      if (i >= 0) now.splice(i, 1);
+      if (!now.length) {
+        this.followers.delete(conversationId);
+        clearTimeout(this.toTell.get(conversationId));
+        this.toTell.delete(conversationId);
+      }
+    };
+  }
+
+  /** Followers of this meeting (tests). */
+  followerCount(conversationId: string): number {
+    return this.followers.get(conversationId)?.length ?? 0;
+  }
+
+  /**
+   * Something of this meeting may have changed (a commit): its followers read again within 50 ms — a latency aid
+   * only; each stream also reads every 5 s and sends only what differs (lock L4).
+   */
+  private changed(conversationId: string): void {
+    if (!this.followers.has(conversationId) || this.toTell.has(conversationId)) return;
+    const t = setTimeout(() => {
+      this.toTell.delete(conversationId);
+      for (const f of [...(this.followers.get(conversationId) ?? [])]) {
+        try {
+          f.push();
+        } catch {
+          // one page's failure never stops the others
+        }
+      }
+    }, 50);
+    t.unref();
+    this.toTell.set(conversationId, t);
+  }
+
+  /** Every follower of this meeting (or of all) closed, its pending notice cancelled. */
+  private closeFollowers(conversationId?: string): void {
+    const ids = conversationId === undefined ? [...this.followers.keys()] : [conversationId];
+    for (const id of ids) {
+      clearTimeout(this.toTell.get(id));
+      this.toTell.delete(id);
+      const list = this.followers.get(id) ?? [];
+      this.followers.delete(id);
+      for (const f of list) {
+        try {
+          f.close("gone");
+        } catch {
+          // closing one never stops the rest
+        }
+      }
+    }
   }
 
   /** Why this user cannot start a meeting now, or undefined. */
@@ -652,7 +830,10 @@ export class MeetingService {
           return { seq, sha256: input.sha256, duplicate: false };
         })
         .immediate();
-      if (!out.duplicate) this.wake();
+      if (!out.duplicate) {
+        this.changed(conversationId);
+        this.wake();
+      }
       return out;
     } finally {
       fs.rmSync(tmp, { force: true });
@@ -685,6 +866,7 @@ export class MeetingService {
           .run();
       })
       .immediate();
+    this.changed(conversationId);
     this.housekeep();
     this.wake();
     return this.view(conversationId)!;
@@ -710,6 +892,7 @@ export class MeetingService {
     if (this.current?.meetingId === conversationId && !this.current.stop.signal.aborted)
       this.current.stop.abort();
     this.discardFiles(conversationId);
+    this.changed(conversationId);
     logEvent(this.o.log, "info", "meeting.stopped", { conversationId, meetingCode: code });
   }
 
@@ -802,6 +985,8 @@ export class MeetingService {
       .immediate();
     if (held && next && this.held.get(id) === held) this.held.set(id, next);
     if (changed) this.o.cleanup?.();
+    // The held words' masks may have changed without a row (the live tail): its followers read again.
+    this.changed(id);
     return changed;
   }
 
@@ -813,6 +998,7 @@ export class MeetingService {
   private registered(): void {
     for (const [id, held] of [...this.held]) {
       if (!held.parts.length) continue;
+      this.changed(id);
       try {
         this.remask(id);
       } catch (e) {
@@ -882,6 +1068,7 @@ export class MeetingService {
 
   private deleted(c: ConversationRow): void {
     if (c.kind !== "meeting") return;
+    this.closeFollowers(c.id);
     this.held.delete(c.id);
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
@@ -911,6 +1098,7 @@ export class MeetingService {
   /** No new work; the step under way is stopped. Recordings stay as they are (the next start stops them). */
   async close(): Promise<void> {
     this.closed = true;
+    this.closeFollowers();
     this.offRegistered();
     clearInterval(this.timer);
     this.current?.stop.abort();
@@ -1179,6 +1367,7 @@ export class MeetingService {
         .immediate();
       // Its held words went in with the meeting's end (committed now).
       if (ended) this.held.delete(m.conversationId);
+      if (ended || missing.length) this.changed(m.conversationId);
       if (ended)
         logEvent(this.o.log, "info", "meeting.ended", {
           conversationId: m.conversationId,
@@ -1275,6 +1464,7 @@ export class MeetingService {
       }
       if (workdir) removeTree(workdir);
       if (this.current?.stop === stop) this.current = undefined;
+      this.changed(meetingId);
       logEvent(this.o.log, "info", "meeting.step", {
         conversationId: meetingId,
         meetingSeq: job.row.seq,
@@ -1347,6 +1537,7 @@ export class MeetingService {
       .set({ status: "transcribing", updatedAt: this.now() })
       .where(and(eq(meetingPieces.id, row.id), eq(meetingPieces.status, "received")))
       .run();
+    this.changed(meetingId);
     // 1. The piece as it came, checked against its hash, into the step's input folder; ffmpeg decodes it there.
     const input = path.join(f.in, "input.webm");
     let fd: number;
@@ -1396,6 +1587,7 @@ export class MeetingService {
       return "now" as const;
     })();
     if (counted === "gone") return;
+    this.changed(meetingId);
     // Counted before (a step of it ran already and its end was never written): stopped, its length kept — never
     // decoded again in a loop (review r7).
     if (counted === "before") return this.failPiece(row, "meeting_interrupted", {});

@@ -98,6 +98,19 @@ export class McpTokens {
     return undefined;
   }
 
+  /**
+   * Whether the run may call `tool` at all — `take` without taking (#273 stage ③): the tool lists ask it, so a tool a
+   * 깊이 조사 step may not call (or whose budget is spent) is not even listed. The call still goes through `take`.
+   */
+  permits(runId: string, tool: string): boolean {
+    for (const s of this.byHash.values()) {
+      if (s.runId !== runId || !s.limits) continue;
+      if (s.limits.tools && !s.limits.tools.has(tool)) return false;
+      return s.limits.left === undefined || s.limits.left > 0;
+    }
+    return true;
+  }
+
   /** Runs whose tokens were revoked (bounded, oldest out): a call still in flight then stores nothing (#211). */
   private readonly revoked = new Map<string, number>();
 

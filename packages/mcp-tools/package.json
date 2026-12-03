@@ -68,6 +68,11 @@
       "types": "./src/memory.ts",
       "development": "./src/memory.ts",
       "default": "./dist/memory.js"
+    },
+    "./meeting": {
+      "types": "./src/meeting.ts",
+      "development": "./src/meeting.ts",
+      "default": "./dist/meeting.js"
     }
   },
   "scripts": {
