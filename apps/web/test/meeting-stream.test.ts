@@ -463,3 +463,38 @@ it("the look is the standard read: its refusal stops (and says why), anything el
   h.f.stop();
   api.setUnauthenticatedHandler(() => {});
 });
+
+it("a look's outer-login check acts only while that look is still wanted (left, or a newer connection: no reload)", async () => {
+  for (const when of ["left", "reconnected", "still wanted"] as const) {
+    vi.resetModules();
+    const api = await import("../src/api.js");
+    const { viewCheck } = await import("../src/meeting/stream.js");
+    const reload = vi.fn();
+    vi.stubGlobal("window", { location: { reload } });
+    // The meeting read fails (the network); the outer-login check it starts is held, and answers 401 when let go —
+    // whatever its signal says (the page must not act on it late).
+    const held: ((r: Response) => void)[] = [];
+    vi.stubGlobal("fetch", (url: string) =>
+      url === "/api/health"
+        ? new Promise<Response>((r) => held.push(r))
+        : Promise.reject(new TypeError("Failed to fetch")),
+    );
+    const h = harness(viewCheck((signal) => api.meetingsApi.view("m", signal)));
+    h.f.start();
+    h.sources[0]!.fire("error");
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    await vi.waitFor(() => expect(h.timers.map((t) => t.ms)).toEqual([MEETING_RETRY_MS[0]]));
+    if (when === "left") h.f.stop();
+    if (when === "reconnected") {
+      h.timers[0]!.fn();
+      h.sources[1]!.fire("meeting", event(2, "다시 연결"));
+      expect(h.phases.at(-1)).toBe("live");
+    }
+    held[0]!(new Response("", { status: 401 }));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect([when, reload.mock.calls.length]).toEqual([when, when === "still wanted" ? 1 : 0]);
+    h.f.stop();
+    vi.unstubAllGlobals();
+  }
+});

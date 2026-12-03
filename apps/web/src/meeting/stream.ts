@@ -74,7 +74,11 @@ export class MeetingFollow {
   private gen = 0;
   private attempt = 0;
   private timer: unknown;
-  /** The look under way after a failure: its cancel and its deadline. */
+  /**
+   * The last look after a failure: its cancel and (while it is under way) its deadline. Its signal stays live until
+   * the next connection or the page going — so what the look started (`ask`'s outer-login check) is dropped then,
+   * never acted on late (review r4).
+   */
   private look: { abort: AbortController; deadline: unknown } | null = null;
   private stopped = false;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
@@ -114,7 +118,7 @@ export class MeetingFollow {
     if (this.timer !== undefined) this.clearTimer(this.timer);
     this.timer = undefined;
     if (this.look) {
-      this.clearTimer(this.look.deadline);
+      if (this.look.deadline !== undefined) this.clearTimer(this.look.deadline);
       this.look.abort.abort();
       this.look = null;
     }
@@ -164,9 +168,10 @@ export class MeetingFollow {
       const answer = (r: Awaited<ReturnType<MeetingFollowDeps["check"]>>) => {
         if (answered) return;
         answered = true;
-        if (this.look?.abort === abort) {
+        // Answered: its deadline goes; its signal stays until the next connection (or the page going).
+        if (this.look?.abort === abort && this.look.deadline !== undefined) {
           this.clearTimer(this.look.deadline);
-          this.look = null;
+          this.look.deadline = undefined;
         }
         this.afterCheck(after, r);
       };
