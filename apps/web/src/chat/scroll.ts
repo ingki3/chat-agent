@@ -6,19 +6,19 @@ const scrollToEnd = (el: HTMLElement) => el.scrollTo({ top: el.scrollHeight });
 
 /**
  * Whether the view still follows after a scroll event (#273 PR #278 review r1): at the bottom it follows; away from it,
- * it stops when the reader moved it — a scroll while the content's height is what it was. A scroll that comes with a
- * change of the content's height is the layout's own (the browser clamping or anchoring the view when a reply's
- * buttons go and a new turn comes in the same frame): read as the reader leaving, it lost the following under a
- * question just sent.
+ * it stops only when the view went **up** from where it was last seen (a scroll, or a resize the follower handled) —
+ * the reader scrolling up, or the page moving to an earlier message. A view that did not go up was moved by the layout
+ * (the browser clamping and anchoring it while a reply's buttons go and a new turn comes in the same frame): read as
+ * the reader leaving, it lost the following under a question just sent.
  */
 export function followsAfterScroll(o: {
   follows: boolean;
   distance: number;
-  height: number;
-  lastHeight: number;
+  top: number;
+  lastTop: number;
 }): boolean {
   if (o.distance <= NEAR) return true;
-  return o.follows && o.height !== o.lastHeight;
+  return o.follows && o.top >= o.lastTop;
 }
 
 /**
@@ -43,25 +43,23 @@ export function useStickToBottom() {
     const el = scroller.current;
     const inner = content.current;
     if (!el || !inner) return;
-    // The content's height the last time it was seen (a resize, a scroll).
-    let lastHeight = el.scrollHeight;
+    // Where the view was the last time it was seen (a scroll, a resize — clamping moves it without a scroll event).
+    let lastTop = el.scrollTop;
     const onScroll = () => {
-      const height = el.scrollHeight;
-      stick.current = followsAfterScroll({
-        follows: stick.current,
-        distance: distance(el),
-        height,
-        lastHeight,
-      });
-      lastHeight = height;
+      const top = el.scrollTop;
+      stick.current = followsAfterScroll({ follows: stick.current, distance: distance(el), top, lastTop });
+      lastTop = top;
       // Still following but not at the bottom (the layout moved the view): back to the end.
-      if (stick.current && distance(el) > NEAR) scrollToEnd(el);
+      if (stick.current && distance(el) > NEAR) {
+        scrollToEnd(el);
+        lastTop = el.scrollTop;
+      }
       setAway(!stick.current);
     };
     const ro = new ResizeObserver(() => {
-      lastHeight = el.scrollHeight;
       if (stick.current) scrollToEnd(el);
       else setAway(distance(el) > NEAR);
+      lastTop = el.scrollTop;
     });
     ro.observe(inner);
     el.addEventListener("scroll", onScroll, { passive: true });
