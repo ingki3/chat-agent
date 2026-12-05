@@ -886,6 +886,9 @@ export class FakeRuntime implements RuntimeAdapter {
               const lines: string[] = [];
               let cursor: string | undefined;
               let speakers = "provisional";
+              let pages = 0;
+              // Read to the end: a failed read, or a cursor left after the last page allowed, makes no minutes.
+              let whole = false;
               for (let page = 0; page < 100; page++) {
                 const callId = `call-${++seq}`;
                 const input = cursor ? { cursor } : {};
@@ -898,11 +901,22 @@ export class FakeRuntime implements RuntimeAdapter {
                   | { content?: unknown; next?: { cursor?: unknown }; status?: { speakers?: unknown } }
                   | undefined;
                 if (r.isError || !out) break;
+                pages++;
                 if (typeof out.status?.speakers === "string") speakers = out.status.speakers;
                 if (typeof out.content === "string")
                   lines.push(...out.content.split("\n").filter((l) => /^\[(\d|--)/.test(l)));
                 cursor = typeof out.next?.cursor === "string" ? out.next.cursor : undefined;
-                if (!cursor) break;
+                if (!cursor) {
+                  whole = true;
+                  break;
+                }
+              }
+              if (!whole) {
+                const text = "대본을 끝까지 읽지 못해 회의록을 만들지 않았어요. ";
+                raw += text;
+                reply.text = raw.trim();
+                yield { type: "text_delta", text };
+                continue;
               }
               const first = lines[0] ?? "(받아쓴 내용 없음)";
               const last = lines.at(-1) ?? "(받아쓴 내용 없음)";
@@ -911,7 +925,7 @@ export class FakeRuntime implements RuntimeAdapter {
                 "# 회의록",
                 "",
                 "## 한 줄 요약",
-                `가짜 회의록이에요 — 대본 ${lines.length}줄을 읽었어요. ${stamp}`,
+                `가짜 회의록이에요 — 대본 ${pages}쪽 ${lines.length}줄을 읽었어요. ${stamp}`,
                 "",
                 "## 참석자",
                 "- 화자 1",
