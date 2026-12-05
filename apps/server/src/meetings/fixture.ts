@@ -1,0 +1,74 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AudioEnv, AudioState } from "../audio/packages.js";
+import { workFolders, type AudioRunner } from "../audio/runner.js";
+import { waitGate } from "../runtime/fake.js";
+import { RATE, readWavPcm, wavOf } from "./pcm.js";
+
+/**
+ * The FAKE_RUNTIME (development and e2e) server's meeting runner (#273): no program runs. "Decoding" a piece makes
+ * `seconds` of a synthetic tone with a quiet stretch shortly before its end (so the silence cut has something to
+ * find); "Whisper" answers two numbered sentences per unit; "Nemotron" two speakers, one per half of the window.
+ * Never ffmpeg, never a model, never the network.
+ */
+export const FIXTURE_AUDIO_ENV: AudioEnv = {
+  runtime: { exe: "/nonexistent/python3.12", root: "/nonexistent" },
+  packages: "/nonexistent/audio-packages",
+  models: { stt: "/nonexistent/stt", diarizer: "/nonexistent/diarizer" },
+  ffmpeg: { exe: "/nonexistent/ffmpeg", trusted: ["/nonexistent"] },
+};
+export const fixtureAudioState = (): AudioState => ({ state: "available", env: FIXTURE_AUDIO_ENV });
+
+function tone(seconds: number): Buffer {
+  const n = Math.round(seconds * RATE);
+  const pcm = Buffer.alloc(n * 2);
+  const quietFrom = Math.max(0, n - Math.round(1.2 * RATE));
+  const quietTo = Math.max(0, n - Math.round(0.8 * RATE));
+  for (let i = 0; i < n; i++) {
+    const v = i >= quietFrom && i < quietTo ? 0 : Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / RATE));
+    pcm.writeInt16LE(v, i * 2);
+  }
+  return pcm;
+}
+
+/**
+ * `hold` (FAKE_MEETING_HOLD=1, the e2e run — #273 stage ④): the final speaker pass (the whole meeting's `full.wav`)
+ * waits at the `meeting-final` gate until a `/release meeting-final` message, or until its step is stopped.
+ */
+export function fixtureMeetingRunner(seconds: number, o: { hold?: boolean } = {}): AudioRunner {
+  let units = 0;
+  const lengthOf = (wav: string) => (readWavPcm(wav)?.length ?? 0) / (RATE * 2);
+  return {
+    async convert(job) {
+      const out = path.join(workFolders(job.workdir).out, "audio.wav");
+      fs.writeFileSync(out, wavOf(tone(seconds)), { mode: 0o600 });
+      return { ok: true, wav: out, seconds };
+    },
+    async transcribe(job) {
+      const len = lengthOf(job.wav);
+      const n = ++units;
+      return {
+        ok: true,
+        segments: [
+          { start: 0, end: len / 2, text: `가짜 받아쓰기 ${n}의 첫 문장이에요.` },
+          { start: len / 2, end: len, text: `가짜 받아쓰기 ${n}의 둘째 문장이에요.` },
+        ],
+      };
+    },
+    async diarize(job, signal) {
+      if (o.hold && path.basename(job.wav) === "full.wav")
+        await waitGate("meeting-final", signal ?? new AbortController().signal);
+      const len = lengthOf(job.wav);
+      return {
+        ok: true,
+        turns: [
+          { speaker: 0, start: 0, end: len / 2 },
+          { speaker: 1, start: len / 2, end: len },
+        ],
+      };
+    },
+    async chunks() {
+      return { ok: false, code: "audio_failed" };
+    },
+  };
+}

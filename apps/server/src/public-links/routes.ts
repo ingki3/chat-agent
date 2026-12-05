@@ -21,6 +21,7 @@ import { ARTIFACT_KIND, RAW_HEADERS } from "../artifacts/routes.js";
 import { exportDocument, exportFormats, type Renderer } from "../artifacts/export.js";
 import { artifactCsp, attachment, downloadVersion, escapeHtml, serveVersion } from "../artifacts/serve.js";
 import type { ArtifactStore } from "../artifacts/store.js";
+import { meetingPrivate } from "../meetings/private.js";
 import { checkVersion } from "./check.js";
 import {
   decodeCursor,
@@ -311,6 +312,8 @@ export function registerPublicLinkRoutes(app: FastifyInstance, o: PublicLinkRout
       // `share` is the owner's alone (policy.ts); said again here — a link is never made of someone else's artifact.
       if (a.userId !== user.id) return deny(reply, 403, "forbidden");
       if (!LINKABLE(a.kind)) return code(reply, 409, "public_link_unsupported");
+      // Of a meeting only its finished minutes may leave (확정 사항 7, #273).
+      if (meetingPrivate(app, a.conversationId, a.id)) return code(reply, 409, "meeting_private");
       const v = artifacts.version(a.id, body.data.version);
       if (!v) return code(reply, 404, "not_found");
       if (isRedactedContent(v.content)) return code(reply, 409, "artifact_redacted");

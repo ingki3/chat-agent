@@ -162,7 +162,9 @@ export class MemoryProposals {
    *   fresh session as conversation references (`renderPriorContext`), and they outlive an edit or a regenerate of
    *   the answer that made them;
    * - being a fork (#52): its copied messages, copy notice and copied artifacts / files / sources came from someone
-   *   else's conversation.
+   *   else's conversation;
+   * - being a meeting (#273 stage ③, review R3): every turn's input ends with the meeting's newest transcribed words
+   *   (the note), whether or not a tool was called.
    * Anything else (the user's own messages, our own answers without tools) is what the user said in this
    * conversation. Such a conversation never auto-applies; the card decides.
    */
@@ -170,7 +172,7 @@ export class MemoryProposals {
     return !!this.sql
       .prepare(
         `select 1 where
-           exists (select 1 from conversations where id = @c and kind = 'fork')
+           exists (select 1 from conversations where id = @c and kind in ('fork', 'meeting'))
            or exists (select 1 from files where conversation_id = @c)
            or exists (select 1 from artifacts where conversation_id = @c)
            or exists (select 1 from sources where conversation_id = @c)

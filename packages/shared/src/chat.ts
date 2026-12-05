@@ -129,7 +129,7 @@ export const Message = z.object({
 });
 export type Message = z.infer<typeof Message>;
 
-export const ConversationKind = z.enum(["normal", "schedule", "fork"]);
+export const ConversationKind = z.enum(["normal", "schedule", "fork", "meeting"]);
 
 /**
  * What a conversation answers with from its next message on (#19, PRD FR-3.5, FR-12): set from the user's defaults

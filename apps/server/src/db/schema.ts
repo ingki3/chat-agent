@@ -75,7 +75,7 @@ export const conversations = sqliteTable(
       .notNull()
       .default("auto"),
     pinned: integer("pinned", { mode: "boolean" }).notNull().default(false),
-    kind: text("kind", { enum: ["normal", "schedule", "fork"] })
+    kind: text("kind", { enum: ["normal", "schedule", "fork", "meeting"] })
       .notNull()
       .default("normal"),
     forkedFrom: text("forked_from"),
@@ -409,6 +409,9 @@ export const notificationPrefs = sqliteTable("notification_prefs", {
   /** 멀티미디어 합성 (#238 stage 4): "완성" and "실패" notifications — the user may turn each off. */
   composeDone: integer("compose_done", { mode: "boolean" }).notNull().default(true),
   composeFailed: integer("compose_failed", { mode: "boolean" }).notNull().default(true),
+  /** 회의록 모드 (#273 stage ④): "회의록 완성" and "회의록 실패" notifications (on unless off). */
+  meetingDone: integer("meeting_done", { mode: "boolean" }).notNull().default(true),
+  meetingFailed: integer("meeting_failed", { mode: "boolean" }).notNull().default(true),
   /** Revision (#188 review 9): +1 on every write; every response carries it. */
   rev: integer("rev").notNull().default(0),
   updatedAt: integer("updated_at").notNull(),
@@ -1954,5 +1957,107 @@ export const composeJobs = sqliteTable(
   (t) => [
     index("compose_jobs_conversation_idx").on(t.conversationId, t.createdAt),
     index("compose_jobs_status_idx").on(t.status, t.createdAt),
+  ],
+);
+
+/**
+ * 회의록 모드 (#273 stage ②): one row per meeting conversation (`conversations.kind = "meeting"`), made with it in one
+ * transaction. `recorder_session` is the SHA-256 of the session token the recording tab got (only it uploads).
+ * `live_speakers` is the provisional speaker state of the last windows (numbers only: global labels and their turns).
+ * Stage ④: `final_pass` — the final speaker pass over the whole recording (`final`, or `kept` when it could not run;
+ * null until then), `minutes_attempt` (+1 for every 회의록 다시 만들기), `minutes_run_id` (the attempt's run, linked in
+ * the transaction that begins it), `minutes_artifact_id` (its one markdown artifact, once `done`); `final_file_id` is
+ * not used (no transcript file is made). One
+ * meeting recording per user (`meetings_open_owner_idx`); the server allows one recording at a time (MeetingService).
+ */
+export const meetings = sqliteTable(
+  "meetings",
+  {
+    conversationId: text("conversation_id")
+      .primaryKey()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    status: text("status", {
+      enum: ["recording", "finishing", "ended", "finalizing", "done", "stopped", "failed"],
+    }).notNull(),
+    recorderSession: text("recorder_session").notNull(),
+    startedAt: integer("started_at").notNull(),
+    /** When its last step was done (`ended`), or when it was stopped. The recording's own end: `finish_requested_at`. */
+    endedAt: integer("ended_at"),
+    /** Milliseconds of recording decoded so far (sum of the pieces' decoded PCM). */
+    recordedMs: integer("recorded_ms").notNull().default(0),
+    /** The last piece, named by 회의 종료. */
+    expectedLastSeq: integer("expected_last_seq"),
+    finishRequestedAt: integer("finish_requested_at"),
+    /** When the last piece arrived (or the meeting started): a recording that goes quiet for long is stopped. */
+    lastPieceAt: integer("last_piece_at").notNull(),
+    /** +1 on every change of the transcript (a piece's segments or speakers). */
+    transcriptVersion: integer("transcript_version").notNull().default(0),
+    liveSpeakers: text("live_speakers", { mode: "json" }).$type<{
+      next: number;
+      /** Labelled with speakers up to here. */
+      until: number;
+      /** Tried up to here (a window that failed counts here, not in `until`). */
+      tried?: number;
+      turns: { speaker: number; start: number; end: number }[];
+    }>(),
+    finalPass: text("final_pass", { enum: ["final", "kept"] }),
+    minutesAttempt: integer("minutes_attempt").notNull().default(0),
+    minutesRunId: text("minutes_run_id"),
+    minutesArtifactId: text("minutes_artifact_id"),
+    finalFileId: text("final_file_id"),
+    errorCode: text("error_code"),
+    /** The process that took it (a restart stops every recording of another process). */
+    boot: text("boot").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("meetings_open_owner_idx")
+      .on(t.ownerId)
+      .where(sql`status IN ('recording', 'finishing')`),
+    index("meetings_status_idx").on(t.status),
+  ],
+);
+
+/**
+ * One uploaded piece of a meeting (about 30 s of WebM/Opus): `(meeting_id, seq)` unique, the bytes' SHA-256 (the same
+ * piece again is a success, another one under the same number a conflict). `missing` rows stand for pieces that
+ * never came. Times are milliseconds on the meeting's own timeline (decoded PCM): `offset_ms` where the piece starts,
+ * `duration_ms` its decoded length, `unit_start_ms` where the transcribed unit began (the quiet point of the piece
+ * before), `cut_ms` where it ended inside this piece (the rest is carried into the next; null: to its end).
+ * `segments` holds the timed words with their provisional speakers, known secrets taken out.
+ */
+export const meetingPieces = sqliteTable(
+  "meeting_pieces",
+  {
+    id: text("id").primaryKey(),
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.conversationId, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    status: text("status", {
+      enum: ["received", "transcribing", "done", "failed", "missing", "discarded"],
+    }).notNull(),
+    sha256: text("sha256"),
+    bytes: integer("bytes"),
+    receivedAt: integer("received_at"),
+    offsetMs: integer("offset_ms"),
+    durationMs: integer("duration_ms"),
+    unitStartMs: integer("unit_start_ms"),
+    cutMs: integer("cut_ms"),
+    segments: text("segments", { mode: "json" }).$type<
+      { start: number; end: number; text: string; speaker: number | null }[]
+    >(),
+    errorCode: text("error_code"),
+    /** The meeting's `transcript_version` when this row last changed. */
+    version: integer("version").notNull().default(0),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("meeting_pieces_seq_idx").on(t.meetingId, t.seq),
+    index("meeting_pieces_version_idx").on(t.meetingId, t.version),
   ],
 );

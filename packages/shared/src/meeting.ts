@@ -1,0 +1,420 @@
+import { z } from "zod";
+import { ChangeSettingsRequest, Conversation } from "./chat.js";
+
+/**
+ * 회의록 모드 (#273): a meeting is a conversation (`kind: "meeting"`) whose browser records the microphone in pieces of
+ * about 30 seconds; the server transcribes each piece on this Mac (ffmpeg + MLX Whisper, the app's pinned audio set —
+ * never OpenRouter) and labels speakers on the last 3 minutes (Nemotron, provisional numbers). Stage ② receives and
+ * processes, ③ shows it live and answers questions, ④ ends it: the final speaker pass over the whole recording, the
+ * minutes (a markdown artifact made by a standard run), the sound deleted, a notification.
+ */
+
+/** Limits shared by the server and the recorder. */
+export const MEETING_LIMITS = {
+  /** One piece of recording (the browser restarts its recorder this often). */
+  pieceSeconds: 30,
+  /** Longest meeting (seconds of recording): the page warns before it and finishes by itself. */
+  maxSeconds: 2 * 60 * 60,
+  /** The page's warning before the limit. */
+  warnBeforeSeconds: 5 * 60,
+  /** Bytes one uploaded piece may have (a 30 s Opus piece is well under 1 MB). */
+  pieceBytes: 8 * 1024 * 1024,
+  /** A piece may decode to at most its nominal length plus this (the browser's timer is not exact). */
+  pieceSlackSeconds: 5,
+  /** Speaker labels: the window re-labelled after each piece. */
+  speakerWindowSeconds: 180,
+  /** The silence cut looks for the quietest `cutWindowMs` inside the last `cutLookMs` of a piece. */
+  cutLookMs: 3000,
+  cutWindowMs: 200,
+  /** Characters kept of one segment's text (Whisper's longest are far shorter). */
+  segmentChars: 2000,
+} as const;
+
+/** The most pieces a meeting may have (its length in pieces, plus a few for a late timer). */
+export const MEETING_MAX_PIECES = Math.ceil(MEETING_LIMITS.maxSeconds / MEETING_LIMITS.pieceSeconds) + 4;
+
+/** The recorder's MIME type (desktop Chrome). Other browsers are told so and nothing is made. */
+export const MEETING_MIME = "audio/webm;codecs=opus";
+
+/** The header carrying the recorder session the server issued when the meeting was made (only that tab uploads). */
+export const MEETING_SESSION_HEADER = "x-meeting-session";
+/** Optional: the piece's SHA-256 as the browser computed it (checked against what arrived). */
+export const MEETING_SHA_HEADER = "x-piece-sha256";
+
+/**
+ * `recording` → (회의 종료) `finishing` until every piece up to the last one is in (or known missing) and transcribed →
+ * `finalizing` (stage ④): the final speaker pass over the whole recording (`finalPass` null until it is stored as
+ * `final`, or `kept` when it could not run), then the minutes run → `done` (its one markdown artifact) or `failed`
+ * (the transcript kept; 회의록 다시 만들기 starts another attempt). `stopped`: ended without that — a restart, a closed
+ * tab, an upload that kept failing (확정 사항 4: no recovery; what was transcribed stays; no minutes). `ended` is no
+ * longer written: a row an earlier build left `ended` is handled at start as a pass cut short by a restart.
+ */
+export const MEETING_STATUSES = [
+  "recording",
+  "finishing",
+  "ended",
+  "finalizing",
+  "done",
+  "stopped",
+  "failed",
+] as const;
+export const MeetingStatus = z.enum(MEETING_STATUSES);
+export type MeetingStatus = z.infer<typeof MeetingStatus>;
+/** Recording is still open (one per user, one on the whole server). */
+export const MEETING_OPEN: ReadonlySet<MeetingStatus> = new Set(["recording", "finishing"]);
+
+export const MEETING_PIECE_STATUSES = [
+  "received",
+  "transcribing",
+  "done",
+  "failed",
+  "missing",
+  "discarded",
+] as const;
+export const MeetingPieceStatus = z.enum(MEETING_PIECE_STATUSES);
+export type MeetingPieceStatus = z.infer<typeof MeetingPieceStatus>;
+
+/** Why a meeting or one of its pieces did not go on (fixed codes: the API, the logs). */
+export const MEETING_CODES = [
+  "meeting_disabled",
+  "meeting_not_allowed",
+  "meeting_unavailable",
+  "meeting_open",
+  "meeting_busy",
+  "meeting_disk_full",
+  /** A piece could not be written to the disk (a write or its fsync failed). */
+  "meeting_storage_failed",
+  "meeting_not_found",
+  "meeting_not_recording",
+  "meeting_session_mismatch",
+  "meeting_piece_out_of_range",
+  "meeting_piece_conflict",
+  "meeting_piece_closed",
+  "meeting_piece_too_large",
+  "meeting_piece_empty",
+  "meeting_piece_type",
+  "meeting_piece_hash",
+  "meeting_finish_conflict",
+  /** A piece ffmpeg could not read, one longer than a piece can be, or none of it was sound. */
+  "meeting_decode_failed",
+  "meeting_piece_too_long",
+  /** The local transcription failed (no outside fallback for meetings). */
+  "meeting_stt_failed",
+  /** A piece never arrived (finish waited for it, or a later one came long ago). */
+  "meeting_piece_missing",
+  /** Why a meeting was stopped. */
+  "meeting_interrupted",
+  "meeting_idle",
+  "meeting_upload_failed",
+  "meeting_mic_lost",
+  "meeting_stopped_by_user",
+  "meeting_switched_off",
+  "meeting_too_long",
+  /** A meeting conversation (and anything in it but its finished minutes) is its owner's only (확정 사항 7). */
+  "meeting_private",
+  /** `meeting_transcript` (#273 stage ③): not this run's meeting to read (owner, kind, switch, a scheduled run). */
+  "meeting_not_available",
+  /** `meeting_transcript`: an input that parses but means nothing (a reversed range, an unknown cursor, blank words). */
+  "meeting_bad_input",
+  /** Stage ④: the final speaker pass could not run or failed (the speakers stay provisional — `kept`). */
+  "meeting_final_failed",
+  /** The minutes run failed, was stopped, could not start or is gone. */
+  "meeting_minutes_failed",
+  /** The minutes run ended without exactly one markdown artifact of its own. */
+  "meeting_minutes_missing",
+  /** 회의록 다시 만들기 for a meeting whose minutes are done, or that was stopped or is still recording. */
+  "meeting_minutes_conflict",
+] as const;
+export type MeetingCode = (typeof MEETING_CODES)[number];
+
+/** `POST /api/meetings/:id/stop`: why the page stopped (the reasons a page may give). */
+export const STOP_REASONS = ["upload_failed", "mic_lost", "user"] as const;
+export const StopMeetingRequest = z.object({ reason: z.enum(STOP_REASONS).default("user") }).strict();
+
+/** `GET /api/meetings`: whether this user may start one now, and the recorder's settings. */
+export const MeetingsState = z.object({
+  /** The admin's 회의록 모드 switch is on and the local transcription is installed and allowed for this user. */
+  enabled: z.boolean(),
+  /** Why not (a fixed code), when not. */
+  reason: z.string().nullable(),
+  pieceSeconds: z.number().int().positive(),
+  maxSeconds: z.number().int().positive(),
+  /** This user's meeting still recording, if any. */
+  open: z.object({ conversationId: z.string() }).nullable(),
+});
+export type MeetingsState = z.infer<typeof MeetingsState>;
+
+/** The final speaker pass (stage ④): `final` — over the whole recording; `kept` — it could not run (provisional). */
+export const MeetingFinalPass = z.enum(["final", "kept"]);
+export type MeetingFinalPass = z.infer<typeof MeetingFinalPass>;
+
+export const MeetingView = z.object({
+  conversationId: z.string(),
+  status: MeetingStatus,
+  startedAt: z.number(),
+  /** When its last step was done (`ended`), or when it was stopped. */
+  endedAt: z.number().nullable(),
+  /** Once the recording is closed: its start plus what was recorded (`recordedSeconds`) — the length shown. */
+  recordingEndedAt: z.number().nullable().optional(),
+  /** Seconds of recording received and decoded so far. */
+  recordedSeconds: z.number(),
+  /**
+   * `recordedSeconds` is the recording's final length: it is closed (회의 종료 accepted or stopped), and every piece up
+   * to the last has arrived and been decoded (or is missing) — steps such as speakers may still remain (review r8).
+   */
+  lengthFinal: z.boolean().optional(),
+  /** The last piece, once 회의 종료 said it. */
+  expectedLastSeq: z.number().int().nullable(),
+  pieces: z.object({
+    received: z.number().int(),
+    done: z.number().int(),
+    failed: z.number().int(),
+    missing: z.number().int(),
+    /** Steps left to run (words, speakers, tails). */
+    pending: z.number().int(),
+    /** Pieces still to arrive (a hole, or after 회의 종료 the ones up to the last) — not counted in `pending`. */
+    waiting: z.number().int().optional(),
+  }),
+  /** The meeting is transcribed without a hole up to here (milliseconds from its start) — "N분 N초까지 받아씀". */
+  transcribedUntilMs: z.number().int(),
+  /** Goes up with every change of the transcript (`GET …/transcript?since=`). */
+  version: z.number().int(),
+  errorCode: z.string().nullable(),
+  /** Stage ④: the final speaker pass — null until it ran (or while the meeting records). */
+  finalPass: MeetingFinalPass.nullable().optional(),
+  /**
+   * Stage ④: the minutes — the run of the current attempt (null until it starts), its artifact once `done`, and the
+   * attempt (0, then +1 for every 회의록 다시 만들기 — sent back with it).
+   */
+  minutes: z
+    .object({ runId: z.string().nullable(), artifactId: z.string().nullable(), attempt: z.number().int() })
+    .optional(),
+});
+export type MeetingView = z.infer<typeof MeetingView>;
+
+export const MeetingSegment = z.object({
+  startMs: z.number().int(),
+  endMs: z.number().int(),
+  text: z.string(),
+  /** Provisional speaker number (0-based; shown as 화자 n+1), null while not known. */
+  speaker: z.number().int().nullable(),
+});
+export type MeetingSegment = z.infer<typeof MeetingSegment>;
+
+export const MeetingTranscriptPiece = z.object({
+  seq: z.number().int(),
+  status: MeetingPieceStatus,
+  errorCode: z.string().nullable(),
+  segments: z.array(MeetingSegment),
+});
+export type MeetingTranscriptPiece = z.infer<typeof MeetingTranscriptPiece>;
+
+/** `GET /api/meetings/:id/transcript?since=<version>`: the pieces changed after that version (all without it). */
+export const MeetingTranscript = z.object({
+  version: z.number().int(),
+  /**
+   * The newest words, not stored yet (held back so a secret said across a cut is masked whole — at most 64
+   * characters, masked at this read), with the segment each belongs to. Not versioned: shown after that segment's
+   * stored words.
+   */
+  liveTail: z
+    .array(z.object({ seq: z.number().int(), index: z.number().int(), text: z.string() }))
+    .optional(),
+  pieces: z.array(MeetingTranscriptPiece),
+});
+export type MeetingTranscript = z.infer<typeof MeetingTranscript>;
+
+/** `POST /api/meetings`. */
+export const CreateMeetingRequest = z.object({ settings: ChangeSettingsRequest.optional() }).strict();
+export const CreateMeetingResponse = z.object({
+  conversation: Conversation,
+  meeting: MeetingView,
+  /** The recorder session: sent with every piece and with 회의 종료. Only this tab has it. */
+  recorderSession: z.string(),
+});
+export type CreateMeetingResponse = z.infer<typeof CreateMeetingResponse>;
+
+export const UploadPieceResponse = z.object({
+  seq: z.number().int(),
+  sha256: z.string(),
+  /** The same piece had arrived already (a retry). */
+  duplicate: z.boolean(),
+});
+
+export const FinishMeetingRequest = z
+  .object({ lastSeq: z.number().int().min(0).max(MEETING_MAX_PIECES) })
+  .strict();
+
+/**
+ * `GET`/`PUT /api/admin/meetings`: the 회의록 모드 switch — off unless the admin turns it on (its default in code stays
+ * off, as 영상 합성's).
+ */
+export const MeetingAdmin = z.object({ enabled: z.boolean() });
+export type MeetingAdmin = z.infer<typeof MeetingAdmin>;
+export const SetMeetingAdminRequest = z.object({ enabled: z.boolean() }).strict();
+
+/** What the page says for a refusal. */
+export const MEETING_ERRORS: Record<string, string> = {
+  meeting_disabled: "회의록 모드가 꺼져 있어요. 관리자에게 문의하세요.",
+  meeting_not_allowed: "이 계정은 음성 받아쓰기를 쓸 수 없어요. 관리자에게 문의하세요.",
+  meeting_unavailable: "이 서버에서는 지금 받아쓰기를 할 수 없어요.",
+  meeting_open: "이미 녹음 중인 회의가 있어요.",
+  meeting_busy: "다른 회의가 녹음 중이에요. 끝난 뒤에 시작하세요.",
+  meeting_disk_full: "서버의 저장 공간이 부족해요.",
+  meeting_storage_failed: "녹음 조각을 서버에 저장하지 못했어요.",
+  meeting_not_found: "회의를 찾을 수 없어요.",
+  meeting_not_recording: "이 회의는 이미 녹음이 끝났어요.",
+  meeting_session_mismatch: "이 창에서 시작한 녹음이 아니에요.",
+  meeting_piece_out_of_range: "회의를 마친 뒤의 녹음 조각이에요.",
+  meeting_piece_conflict: "같은 번호의 다른 녹음 조각이 이미 있어요.",
+  meeting_piece_closed: "이 녹음 조각은 더 받지 않아요.",
+  meeting_piece_too_large: "녹음 조각이 너무 커요.",
+  meeting_piece_empty: "녹음 조각이 비어 있어요.",
+  meeting_piece_type: "이 브라우저의 녹음 형식은 받을 수 없어요.",
+  meeting_piece_hash: "녹음 조각이 전송 중에 바뀌었어요.",
+  meeting_finish_conflict: "회의 종료 요청이 맞지 않아요. 화면을 새로 고쳐 보세요.",
+  meeting_too_long: "회의가 2시간을 넘었어요.",
+  meeting_private: "회의 대화는 본인만 볼 수 있어요. 완성된 회의록만 공유할 수 있어요.",
+  meeting_minutes_conflict: "지금은 회의록을 다시 만들 수 없어요. 화면을 새로 고쳐 보세요.",
+};
+
+/** What a piece's or a meeting's code means on screen. */
+export const MEETING_CODE_TEXT: Record<string, string> = {
+  meeting_decode_failed: "이 구간의 소리를 읽지 못했어요",
+  meeting_piece_too_long: "이 구간의 녹음이 너무 길어요",
+  meeting_stt_failed: "이 구간은 받아쓰지 못했어요",
+  meeting_piece_missing: "이 구간의 녹음이 도착하지 않았어요",
+  meeting_interrupted: "서버가 다시 시작되어 녹음이 멈췄어요. 받아쓴 내용은 남아 있어요.",
+  meeting_idle: "녹음 조각이 한동안 오지 않아 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
+  meeting_upload_failed: "녹음 조각을 계속 보내지 못해 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
+  meeting_mic_lost: "마이크 연결이 끊겨 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
+  meeting_stopped_by_user: "녹음을 중단했어요. 받아쓴 내용은 남아 있어요.",
+  meeting_switched_off: "관리자가 회의록 모드를 꺼서 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
+  meeting_too_long: "회의가 2시간을 넘어 멈췄어요. 받아쓴 내용은 남아 있어요.",
+  meeting_not_allowed: "이 계정의 음성 받아쓰기 권한이 꺼져 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
+};
+
+/**
+ * Why the minutes were not made (a `failed` meeting, stage ④): the page's words — fixed texts only. The transcript is
+ * kept in every case; 회의록 다시 만들기 starts another attempt.
+ */
+export const MEETING_FAILED_TEXT: Record<string, string> = {
+  meeting_minutes_failed: "회의록을 만들지 못했어요. 받아쓴 내용은 남아 있어요.",
+  meeting_minutes_missing: "회의록 문서를 하나로 확인하지 못했어요. 받아쓴 내용은 남아 있어요.",
+  meeting_interrupted:
+    "정리하는 동안 서버가 다시 시작되어 회의록을 만들지 못했어요. 받아쓴 내용은 남아 있어요.",
+  meeting_switched_off: "관리자가 회의록 모드를 꺼서 회의록을 만들지 못했어요. 받아쓴 내용은 남아 있어요.",
+};
+/** The same reasons, short (the notification's "회의록을 만들지 못했어요 — <이유>"). */
+export const MEETING_FAILED_SHORT: Record<string, string> = {
+  meeting_minutes_failed: "작성 실패",
+  meeting_minutes_missing: "회의록 문서 확인 실패",
+  meeting_interrupted: "서버 재시작",
+  meeting_switched_off: "회의록 모드 꺼짐",
+};
+
+/**
+ * The minutes request (stage ④, lock L4): the user message the server writes when it starts the minutes run — the
+ * only stored words of that turn (the transcript is read with `meeting_transcript`). Shown as a user bubble.
+ */
+export const MEETING_MINUTES_PROMPT = "회의가 끝났어요. 회의록을 작성해 주세요.";
+
+/** `POST /api/meetings/:id/minutes` (회의록 다시 만들기): the failed attempt the page saw (review R10). */
+export const RetryMinutesRequest = z.object({ attempt: z.number().int().min(0) }).strict();
+
+/** The one line shown before recording (확정 사항 6). */
+export const MEETING_PRIVACY_NOTICE = "음성은 이 Mac에서만 받아쓰고, 받아쓴 글은 선택한 런타임에 전달돼요";
+
+// ---- stage ③: the live panel and questions (#273) ----
+
+/**
+ * Nothing more will change (the live stream ends with it): stopped, failed, done — and `ended`, which only an earlier
+ * build wrote. `finalizing` stays followed (the final speakers and the minutes come in it); a failed meeting whose
+ * minutes are made again is followed again.
+ */
+export const MEETING_CLOSED: ReadonlySet<MeetingStatus> = new Set(["ended", "stopped", "failed", "done"]);
+
+/**
+ * `GET /api/meetings/:id/events`: every `meeting` event is the whole state at one moment — the transcript as `GET
+ * …/transcript` (no `since`) gives it and the view as `GET /api/meetings/:id` — never a delta (review R1). The page
+ * replaces what it shows with it. Control events: `end` (the meeting is over: the page closes the stream and does
+ * not come back) and `evicted` (more than `MEETING_STREAMS_PER_MEETING` pages follow this meeting: the oldest is
+ * closed and does not reconnect by itself).
+ */
+export const MeetingStreamEvent = z.object({ view: MeetingView, transcript: MeetingTranscript });
+export type MeetingStreamEvent = z.infer<typeof MeetingStreamEvent>;
+export const MEETING_STREAMS_PER_MEETING = 4;
+
+/** `[mm:ss]`'s inside (`h:mm:ss` from one hour on) of milliseconds from the meeting's start — the page and the tool. */
+export function meetingStamp(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/**
+ * One line of a meeting's transcript (review R8, L2): a segment (`seq`, its index in the piece, its real start), or a
+ * piece without words (`missing`/`failed`: no time — none is guessed, a piece is not always 30 s), or a done piece
+ * whose last stretch failed (`tail`: after its words). `id` is `seq.index` (the tool's cursor).
+ */
+export type MeetingLine =
+  | {
+      kind: "speech";
+      id: string;
+      seq: number;
+      index: number;
+      startMs: number;
+      speaker: number | null;
+      text: string;
+    }
+  | { kind: "gap" | "tail"; id: string; seq: number; index: number; code: string | null };
+
+/**
+ * The transcript's lines in order (seq, then segment index) — the one place they are made, for the page, the tool
+ * and the turn's note. A segment's held words (`liveTail`) follow its stored ones; a segment with no words yet is
+ * left out.
+ */
+export function meetingLines(t: Pick<MeetingTranscript, "pieces" | "liveTail">): MeetingLine[] {
+  const live = new Map((t.liveTail ?? []).map((l) => [`${l.seq}.${l.index}`, l.text]));
+  return t.pieces.flatMap((p): MeetingLine[] => {
+    if (p.status === "failed" || p.status === "missing")
+      return [{ kind: "gap", id: `${p.seq}.0`, seq: p.seq, index: 0, code: p.errorCode }];
+    if (p.status !== "done") return [];
+    const out: MeetingLine[] = p.segments.flatMap((s, index): MeetingLine[] => {
+      const id = `${p.seq}.${index}`;
+      const text = s.text + (live.get(id) ?? "");
+      return text
+        ? [{ kind: "speech", id, seq: p.seq, index, startMs: s.startMs, speaker: s.speaker, text }]
+        : [];
+    });
+    if (p.errorCode)
+      out.push({
+        kind: "tail",
+        id: `${p.seq}.${p.segments.length}`,
+        seq: p.seq,
+        index: p.segments.length,
+        code: p.errorCode,
+      });
+    return out;
+  });
+}
+
+/** What a line without words says (the page's words for the code, or a fixed one). */
+export const meetingGapText = (code: string | null): string =>
+  MEETING_CODE_TEXT[code ?? ""] ?? "이 구간은 받아쓰지 못했어요";
+
+/** `화자 n` (stored 0-based, shown from 1), or nothing while unknown. */
+export const meetingSpeaker = (speaker: number | null): string | null =>
+  speaker === null ? null : `화자 ${speaker + 1}`;
+
+/** A line as the model reads it: `[mm:ss] 화자 n: 글` (no speaker: `[mm:ss] 글`), a gap `[--:--] (…)`. */
+export function meetingLineText(l: MeetingLine): string {
+  if (l.kind === "speech") {
+    const who = meetingSpeaker(l.speaker);
+    return `[${meetingStamp(l.startMs)}] ${who ? `${who}: ` : ""}${l.text}`;
+  }
+  const what = l.kind === "gap" ? "받아쓰기 없음" : "끝부분 받아쓰기 없음";
+  return `[--:--] (조각 ${l.seq} ${what}: ${meetingGapText(l.code)})`;
+}

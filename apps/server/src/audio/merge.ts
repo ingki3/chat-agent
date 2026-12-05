@@ -55,29 +55,50 @@ function speakerOf(s: Segment, turns: readonly SpeakerTurn[]): number | undefine
 }
 
 /**
- * The transcript: Whisper's timed text, each piece given the speaker of the diarizer's turns it overlaps most,
- * speakers renamed `speaker_1`, `speaker_2`… in order of first appearance, and consecutive pieces of one speaker
- * joined (a pause under two seconds, the joined text under `maxChars`). Nothing is cut: a piece longer than
- * `maxChars` stays whole here (the caller takes known secrets out of the whole text, then `splitLong` splits it).
- * `turns` undefined: no diarization — every speaker is null.
+ * Who said each timed text (#273 stage ④ — split out of `mergeTranscript`, its rule unchanged): the speaker of the
+ * diarizer's turns it overlaps most (with no overlap, the nearest turn), `maxSpeakers` honoured by `capSpeakers`.
+ * `labels[i]` belongs to `stt[i]` (input order) and counts from 0 in order of first appearance — the texts sorted by
+ * start, then end. A blank text, and every text without turns (`turns` undefined or empty), is null.
+ */
+export function labelSpeakers(
+  stt: readonly Segment[],
+  turns: readonly SpeakerTurn[] | undefined,
+  o: { maxSpeakers?: number | undefined } = {},
+): { labels: (number | null)[]; speakers: number } {
+  const capped = turns && o.maxSpeakers ? capSpeakers(turns, o.maxSpeakers) : turns;
+  const names = new Map<number, number>();
+  const labels: (number | null)[] = stt.map(() => null);
+  const order = stt.map((s, i) => ({ s, i })).sort((a, b) => a.s.start - b.s.start || a.s.end - b.s.end);
+  for (const { s, i } of order) {
+    if (!s.text.trim()) continue;
+    const raw = capped ? speakerOf(s, capped) : undefined;
+    if (raw === undefined) continue;
+    if (!names.has(raw)) names.set(raw, names.size);
+    labels[i] = names.get(raw)!;
+  }
+  return { labels, speakers: names.size };
+}
+
+/**
+ * The transcript: Whisper's timed text, each piece given its speaker (`labelSpeakers`), speakers named `speaker_1`,
+ * `speaker_2`… in order of first appearance, and consecutive pieces of one speaker joined (a pause under two seconds,
+ * the joined text under `maxChars`). Nothing is cut: a piece longer than `maxChars` stays whole here (the caller takes
+ * known secrets out of the whole text, then `splitLong` splits it). `turns` undefined: no diarization — every speaker
+ * is null.
  */
 export function mergeTranscript(
   stt: readonly Segment[],
   turns: readonly SpeakerTurn[] | undefined,
   o: { maxSpeakers?: number; maxChars: number },
 ): { segments: TranscriptSegment[]; speakers: number } {
-  const capped = turns && o.maxSpeakers ? capSpeakers(turns, o.maxSpeakers) : turns;
-  const names = new Map<number, string>();
+  const { labels, speakers } = labelSpeakers(stt, turns, { maxSpeakers: o.maxSpeakers });
   const out: TranscriptSegment[] = [];
-  for (const s of [...stt].sort((a, b) => a.start - b.start || a.end - b.end)) {
+  const order = stt.map((s, i) => ({ s, i })).sort((a, b) => a.s.start - b.s.start || a.s.end - b.s.end);
+  for (const { s, i } of order) {
     const text = s.text.trim();
     if (!text) continue;
-    const raw = capped ? speakerOf(s, capped) : undefined;
-    let speaker: string | null = null;
-    if (raw !== undefined) {
-      if (!names.has(raw)) names.set(raw, `speaker_${names.size + 1}`);
-      speaker = names.get(raw)!;
-    }
+    const label = labels[i]!;
+    const speaker = label === null ? null : `speaker_${label + 1}`;
     const last = out[out.length - 1];
     if (
       last &&
@@ -91,7 +112,7 @@ export function mergeTranscript(
     }
     out.push({ speaker, start: s.start, end: s.end, text });
   }
-  return { segments: out, speakers: names.size };
+  return { segments: out, speakers };
 }
 
 /**

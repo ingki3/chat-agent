@@ -7,6 +7,7 @@ import fastifyStatic from "@fastify/static";
 import type { JWTVerifyGetKey } from "jose";
 import {
   APP_BUILD_HEADER,
+  AUDIO_SKILL,
   buildIdFromHtml,
   YOUTUBE_EGRESS_HOSTS,
   type HealthResponse,
@@ -165,6 +166,9 @@ import { registerErrorHandling, registerErrorRoutes } from "./observability/rout
 import { registerResponseScrub } from "./secrets/http.js";
 import { StoredRescrub, type RescrubOptions } from "./secrets/rescrub.js";
 import { ConversationPurge, type PurgeOptions } from "./conversations/purge.js";
+import { MeetingService, MeetingSwitch, type MeetingLimits } from "./meetings/service.js";
+import { registerMeetingRoutes } from "./meetings/routes.js";
+import { fixtureAudioState, fixtureMeetingRunner } from "./meetings/fixture.js";
 import { MemoryDocs } from "./memory/service.js";
 import { claimIfStale, linkMemoryDeletion, reclaimStaleSessions } from "./memory/linkage.js";
 import { registerMemoryRoutes } from "./memory/routes.js";
@@ -278,6 +282,8 @@ declare module "fastify" {
     dreaming: { store: DreamingStore; engine: DreamingEngine; runner: DreamingRunner } | undefined;
     /** 깊이 조사 (#211); undefined without a database. */
     research: ResearchEngine | undefined;
+    /** 회의록 모드 (#273); undefined without a database. */
+    meetings: MeetingService | undefined;
   }
 }
 
@@ -383,6 +389,21 @@ export type BuildOptions = {
     runner?: AudioRunner;
     state?: () => AudioState;
     fallback?: FallbackClient;
+  };
+  /**
+   * 회의록 모드 (#273): how the steps run (default: the sandboxed ffmpeg and python of `audio_transcribe`; the
+   * FAKE_RUNTIME server a scripted one), what this server can run (default: `audioState`; in tests nothing, unless
+   * given), `start`: run the worker as the lock-holding start does (`dataLock`), shorter waits, a clock, free space.
+   */
+  meetings?: {
+    runner?: AudioRunner;
+    state?: () => AudioState;
+    start?: boolean;
+    limits?: Partial<MeetingLimits>;
+    now?: () => number;
+    freeBytes?: (dataDir: string) => number;
+    /** The live stream's own re-read (default 5 s, stage ③). */
+    recheckMs?: number;
   };
   /**
    * 미디어 생성 (#238): OpenRouter's answers (tests mock it; the FAKE_RUNTIME e2e run uses a scripted one — no
@@ -580,7 +601,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // and once now, for everything registered at startup.
     // Old free space from before `secure_delete` (#111): compacted once, before anything is served or backed up.
     compactOnce(opts.db!, app.log);
-    const storedRescrub = new StoredRescrub(opts.db!, { log: app.log, ...opts.rescrub });
+    const storedRescrub = new StoredRescrub(opts.db!, {
+      log: app.log,
+      // 회의록 모드 (#273): each meeting masked whole, the words it holds back included.
+      meetings: { remask: (id, o) => app.meetings?.remask(id, o) ?? false },
+      ...opts.rescrub,
+    });
     app.decorate("storedRescrub", storedRescrub);
     app.addHook("onClose", async () => {
       storedRescrub.close();
@@ -617,6 +643,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       runtimes.register(
         new FakeRuntime({
           runTools: true,
+          // FAKE_MEETING_HOLD=1 (the e2e run): the minutes run waits at its gate (#273 stage ④).
+          ...(config.fakeMeetingHold ? { minutesGate: "meeting-minutes" } : {}),
           models: [
             {
               id: "fake-large",
@@ -1150,6 +1178,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       // The server skill allow-list (#35) and the failed-skill list (FR-10.4).
       switches: new SkillSwitches(settingsStore),
       ...(errors ? { errors } : {}),
+      // 회의록 모드 (#273 stage ③): `meeting_transcript`, from the meeting service made further down.
+      meetings: () => app.meetings,
       ...mcpOptionsFromConfig(config),
       ...opts.mcp,
     });
@@ -1208,14 +1238,57 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       contextSources: (conversationId, ids) => sources.citable(conversationId, ids),
       // A follow-up writing an earlier answer's file citation number again (#186): checked against the file now.
       fileRecheck: (scope, input) => fileTools.recheck(scope, input),
+      // 회의록 모드 (#273 stage ③): a meeting turn's note, built right before the turn goes (the service comes later).
+      meetingNote: (r) => app.meetings?.turnNote(r),
       ...opts.runs,
     });
+    // 회의록 모드 (#273): the meeting worker has a slot of its own (one step at a time on the server), apart from
+    // audio_transcribe's. It runs only where the data lock is held (a restart stops what another process left).
+    // The FAKE_RUNTIME (e2e) server: a scripted runner and short pieces — never ffmpeg or a model.
+    const meetingPieceSeconds = config.fakeRuntime && config.env !== "test" ? 4 : undefined;
+    const meetings = new MeetingService({
+      db: opts.db!,
+      dataDir: config.dataDir,
+      conversations: app.conversations!,
+      runner:
+        opts.meetings?.runner ??
+        (config.fakeRuntime && config.env !== "test"
+          ? fixtureMeetingRunner(meetingPieceSeconds!, { hold: config.fakeMeetingHold })
+          : sandboxedAudioRunner()),
+      state:
+        opts.meetings?.state ??
+        (config.env === "test"
+          ? () => ({ state: "not_installed", reason: "tests" })
+          : config.fakeRuntime
+            ? fixtureAudioState
+            : () => audioState(config.skillPython, config.dataDir, config.audioFfmpeg)),
+      switch: new MeetingSwitch(settingsStore),
+      // Stored words masked in place: the WAL checkpoint of the rescrub's clean-up contract.
+      cleanup: () => storedRescrub.cleanup(),
+      allowed: (userId) => mcp.allows(userId, AUDIO_SKILL),
+      active: (userId) => users.byId(userId)?.active === true,
+      // Stage ④: the minutes are a standard run; its end is notified (bound late).
+      runs: runManager,
+      notifications: () => app.notifications,
+      log: app.log,
+      ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
+      ...(opts.meetings?.freeBytes ? { freeBytes: opts.meetings.freeBytes } : {}),
+      limits: {
+        ...(meetingPieceSeconds ? { pieceSeconds: meetingPieceSeconds, idleMs: 30_000 } : {}),
+        ...opts.meetings?.limits,
+      },
+    });
+    app.decorate("meetings", meetings);
+    if (opts.dataLock || opts.meetings?.start) app.addHook("onReady", async () => meetings.start());
+    app.addHook("preClose", async () => meetings.close());
     const deletion = new ConversationPurge(opts.db!, app.conversations!, {
       dataDir: config.dataDir,
       runtimes,
       runs: runManager,
-      removeFiles: (userId, conversationId) =>
-        app.fileWrites.write(() => fileStore.removeConversationFiles(userId, conversationId)),
+      // The conversation's uploads (inside the file-write lock) and a meeting's own folder (#273).
+      removeFiles: async (userId, conversationId) =>
+        (await app.fileWrites.write(() => fileStore.removeConversationFiles(userId, conversationId))) &&
+        meetings.removeFolder(conversationId),
       cleanup: () => storedRescrub.cleanup(),
       evictFiles: (ids) => fileExtracts.evict(ids),
       log: app.log,
@@ -1311,6 +1384,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       events.emit("resource-access-changed", { kind: "conversation", id: c.id, scope: c.id }),
     );
     registerConversationRoutes(app, app.conversations!, runManager, { defaults, users }, fileStore);
+    registerMeetingRoutes(app, meetings, {
+      defaults,
+      users,
+      ...(opts.sse?.heartbeatMs ? { heartbeatMs: opts.sse.heartbeatMs } : {}),
+      ...(opts.meetings?.recheckMs ? { recheckMs: opts.meetings.recheckMs } : {}),
+    });
     registerFileRoutes(app, app.conversations!, fileStore, fileExtracts);
     // Cancel records of uploads that never came expire after 6 hours (review #102 7차): at start and every 10 min.
     app.addHook("onReady", async () => void fileStore.expireCancels());
@@ -1651,6 +1730,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     app.decorate("connections", undefined);
     app.decorate("dreaming", undefined);
     app.decorate("research", undefined);
+    app.decorate("meetings", undefined);
     app.decorate("artifacts", undefined);
     app.decorate("publicLinks", undefined);
     app.decorate("usageStore", undefined);

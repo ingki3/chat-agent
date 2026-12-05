@@ -25,6 +25,7 @@ import { toConversation } from "../conversations/store.js";
 import { ForkRefused, type ForkService, type ForkStart } from "./fork.js";
 import type { Projection, SharePolicy } from "./projection.js";
 import { ShareError, type ShareRow } from "./store.js";
+import { meetingPrivate } from "../meetings/private.js";
 
 /** Resource kind of one share: its owner manages it (`share`), the accounts it reaches read it (`read`). */
 export const SHARE_KIND = "share";
@@ -159,6 +160,7 @@ export function registerShareRoutes(
     async (req, reply) => {
       const body = parse(CreateConversationShareRequest, req.body, reply);
       if (!body) return reply;
+      if (meetingPrivate(app, req.params.id)) return fail(reply, 409, "meeting_private");
       const owner = req.ctx.user!.id;
       try {
         checkTarget(owner, body.target);
@@ -210,6 +212,7 @@ export function registerShareRoutes(
       if (!body) return reply;
       const owner = req.ctx.user!.id;
       const a = app.artifacts!.get(req.params.id)!;
+      if (meetingPrivate(app, a.conversationId, a.id)) return fail(reply, 409, "meeting_private");
       try {
         checkTarget(owner, body.target);
         const row = store.atomically(() =>
@@ -320,6 +323,9 @@ export function registerShareRoutes(
     const first = store.get(req.params.id)!;
     if (first.ownerId === user.id) return fail(reply, 400, "share_own_item");
     if (!opts.fork) return fail(reply, 503, "fork_unavailable");
+    // A meeting's conversation is never copied (확정 사항 7) — nor its recording, its session or its live transcript.
+    if (meetingPrivate(app, first.conversationId, first.itemKind === "artifact" ? first.itemId : undefined))
+      return fail(reply, 409, "meeting_private");
     const start = opts.start?.(user.id) ?? null;
     try {
       const c = await opts.fork.fork({
@@ -353,16 +359,25 @@ export function registerShareRoutes(
     };
     // Viewers: closed when access goes (watchAccess). Everyone, the owner too: closed when the share is off.
     const stop = watchAccess(app, req, end);
-    const off = (e: { kind: string; id: string }) => {
-      if (e.kind === SHARE_KIND && e.id === req.params.id && store.get(req.params.id)?.revokedAt !== null)
+    // The share off? Read for this stream only: once it is closed nothing is read, and a read that fails closes this
+    // stream (fails closed) without throwing into the other listeners of the same change (#273 review r2).
+    const shareOff = () => {
+      if (stream.closed) return;
+      try {
+        if (store.get(req.params.id)?.revokedAt !== null) end();
+      } catch {
         end();
+      }
+    };
+    const off = (e: { kind: string; id: string }) => {
+      if (e.kind === SHARE_KIND && e.id === req.params.id) shareOff();
     };
     app.appEvents.on("resource-access-changed", off);
     stream.onClose(() => {
       stop();
       app.appEvents.off("resource-access-changed", off);
     });
-    if (store.get(req.params.id)?.revokedAt !== null) end();
+    shareOff();
     if (!stream.closed) stream.send("ready", {});
   });
 
@@ -395,10 +410,16 @@ export function registerShareRoutes(
       const scope = req.resource?.scope;
       const checkVersion = () => {
         if (shown === undefined || stream.closed) return;
-        const a = app.artifacts?.get(req.params.id);
-        const p = a && sharing.artifactView(a, user.id);
-        if (!p) return end("revoked", {});
-        const allowed = [...(p.versions.get(req.params.id) ?? [])].sort((x, y) => x - y);
+        // A read that fails closes this stream only (fails closed, never thrown into other listeners — #273 r2).
+        let allowed: number[];
+        try {
+          const a = app.artifacts?.get(req.params.id);
+          const p = a && sharing.artifactView(a, user.id);
+          if (!p) return end("revoked", {});
+          allowed = [...(p.versions.get(req.params.id) ?? [])].sort((x, y) => x - y);
+        } catch {
+          return end("revoked", {});
+        }
         if (!allowed.includes(shown)) end("scope", { versions: allowed });
       };
       const onChange = (e: { scope?: string }) => {

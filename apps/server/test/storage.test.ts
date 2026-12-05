@@ -102,6 +102,8 @@ describe("database", () => {
       "finance_results",
       "fork_items",
       "forks",
+      "meeting_pieces",
+      "meetings",
       "memory_documents",
       "memory_item_sources",
       "memory_items",

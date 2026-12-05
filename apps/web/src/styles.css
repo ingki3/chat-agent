@@ -2101,3 +2101,193 @@ fieldset.plain {
   font-weight: 600;
   cursor: pointer;
 }
+
+/* ---- 회의록 모드 (#273) ---- */
+.meeting-start {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.meeting-start p {
+  margin: 0;
+}
+/* #277: the sound source — the microphone, the meeting tab with it, or the tab alone. */
+.meeting-source {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.meeting-source legend {
+  padding: 0;
+  margin-bottom: 2px;
+  font-weight: 600;
+}
+.meeting-source-option {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.meeting-source input:disabled + b {
+  color: var(--muted);
+}
+.meeting {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 10px 12px;
+  margin: 0 0 16px;
+  min-width: 0;
+}
+.meeting-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 13px;
+}
+.meeting-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+/* Stage ④: "회의록 보기" — a link that reads as the bar's primary button. */
+.meeting-minutes-link {
+  background: var(--accent);
+  color: #fff;
+  border-radius: 8px;
+  padding: 4px 10px;
+  text-decoration: none;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.meeting-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.meeting-dot.live {
+  background: var(--error);
+  animation: blink 1.2s steps(1) infinite;
+}
+.meeting-transcript-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.meeting-transcript-head p {
+  margin: 0;
+}
+.meeting-lines {
+  max-height: 40vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+/* Stage ③: the input level (this tab's microphone). */
+.meeting-level {
+  display: inline-block;
+  width: 56px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--chip);
+  overflow: hidden;
+}
+.meeting-level > span {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+  transition: width 0.1s linear;
+}
+/* #277: the tab modes' level bars, each named. */
+.meeting-level-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+/* Stage ③: every conversation's column sits in `.chat-split`; a meeting adds its panel beside it (≥ 1024 px), above it on
+   narrower screens. */
+.chat-split {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.chat-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.meeting-side {
+  flex: none;
+  width: 380px;
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  padding: 12px;
+}
+.meeting-side .meeting {
+  margin: 0;
+}
+.meeting-side .meeting-lines {
+  max-height: calc(100vh - 220px);
+}
+.meeting-composer-notice {
+  max-width: 760px;
+  margin: 6px auto 0;
+  padding: 0 18px;
+  text-align: center;
+}
+@media (max-width: 1023px) {
+  .chat-split {
+    flex-direction: column;
+  }
+  .meeting-side {
+    order: -1;
+    width: auto;
+    max-height: 45vh;
+    border-left: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 8px 12px;
+  }
+  .meeting-side .meeting {
+    padding: 8px 10px;
+  }
+  /* The bar stays in view while the panel scrolls. */
+  .meeting-side .meeting-bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--panel);
+  }
+  .meeting-side .meeting-lines {
+    max-height: 28vh;
+  }
+}
+.meeting-line {
+  margin: 0 0 6px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.meeting-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+.meeting-speaker {
+  font-size: 12px;
+  background: var(--chip);
+  border-radius: 999px;
+  padding: 1px 7px;
+}

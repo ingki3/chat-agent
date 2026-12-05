@@ -63,6 +63,16 @@ export function storagePaths(dataDir: string) {
     videoScratch: path.join(root, "video-scratch"),
     /** `compose_video` jobs (#238 stage 4): `compose-scratch/<job id>/{in,work,out}`, removed when the job ends and at start. */
     composeScratch: path.join(root, "compose-scratch"),
+    /**
+     * 회의록 모드 (#273): the received pieces of each meeting and their decoded PCM, `meetings/<conversation id>/`.
+     * Kept apart from every scratch folder (those are emptied at start) and outside every backup root; removed with
+     * the conversation (deletion job) — and, from stage ④, once the final transcript is stored.
+     */
+    meetings: path.join(root, "meetings"),
+    /** The meeting worker's step folders (`meeting-scratch/<uuid>`), removed when the step ends and at start. */
+    meetingScratch: path.join(root, "meeting-scratch"),
+    meetingDir: (conversationId: string) =>
+      path.join(root, "meetings", assertSafeId("conversation", conversationId)),
     conversationFiles: (userId: string, conversationId: string) =>
       path.join(root, "files", assertSafeId("user", userId), assertSafeId("conversation", conversationId)),
     runtimeHome: (connectionId: string) =>

@@ -123,6 +123,15 @@ import {
   ComposeJob,
   type MediaKind,
   type MediaSettings,
+  CreateMeetingResponse,
+  MEETING_ERRORS,
+  MEETING_SESSION_HEADER,
+  MEETING_SHA_HEADER,
+  MeetingAdmin,
+  MeetingsState,
+  MeetingTranscript,
+  MeetingView,
+  UploadPieceResponse,
 } from "@agentlee/shared";
 import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
 
@@ -214,10 +223,17 @@ function reauthenticateOuter() {
  * A fetch that failed outright may be Cloudflare Access sending an expired session to its login page (a
  * cross-origin redirect a fetch cannot follow). Check without following redirects; reload only in that case.
  */
-async function checkOuterRedirect() {
+async function checkOuterRedirect(signal?: AbortSignal) {
   try {
-    const r = await fetch("/api/health", { redirect: "manual", credentials: "same-origin" });
+    // The failed request's own signal (#273 review r4): a request given up on meanwhile (its page gone, a newer
+    // connection) never reloads the page for its late look — only a request still wanted does.
+    const r = await fetch("/api/health", {
+      redirect: "manual",
+      credentials: "same-origin",
+      ...(signal ? { signal } : {}),
+    });
     noteResponseBuild(r);
+    if (signal?.aborted) return;
     if (r.type === "opaqueredirect" || r.status === 401) reauthenticateOuter();
   } catch {
     // really offline / server down: nothing to re-authenticate
@@ -254,7 +270,7 @@ async function ask(
     });
   } catch (e) {
     // A request this app gave up on (its deadline) says nothing about the outer login.
-    if (!signal?.aborted) void checkOuterRedirect();
+    if (!signal?.aborted) void checkOuterRedirect(signal);
     throw e;
   }
   // Before anything else: every answer, a refusal too, says which build the server runs (#262).
@@ -439,6 +455,10 @@ export const admin = {
   skills: async () => read(AdminSkillsResponse, await ask("GET", "/api/admin/skills")).skills,
   setServerSkill: async (name: string, enabled: boolean) =>
     read(AdminSkillsResponse, await ask("PUT", `/api/admin/skills/${enc(name)}`, { enabled })).skills,
+  /** 회의록 모드 (#273): the server-wide switch (off by default). */
+  meetings: async () => read(MeetingAdmin, await ask("GET", "/api/admin/meetings")),
+  setMeetings: async (enabled: boolean) =>
+    read(MeetingAdmin, await ask("PUT", "/api/admin/meetings", { enabled })),
   /** 음성 전사 (#173): the OpenRouter fallback switch. */
   audio: async () => read(AudioAdmin, await ask("GET", "/api/admin/audio")),
   setAudioFallback: async (fallback: boolean) =>
@@ -843,6 +863,8 @@ const MESSAGES: Record<string, string> = {
   ...MEDIA_ERRORS,
   ...VIDEO_JOB_ERRORS,
   ...COMPOSE_JOB_ERRORS,
+  // 회의록 모드 (#273)
+  ...MEETING_ERRORS,
 };
 /** A failed answer of another build (#262): the banner above says the same — a reload fixes it. */
 export const STALE_BUILD_TEXT = "화면이 최신이 아니에요. 새로고침해 주세요.";
@@ -914,6 +936,57 @@ export const files = {
   },
   /** The original: a download (`inline` shows a PNG/JPG in the page instead). */
   url: (id: string, inline = false) => `/api/files/${enc(id)}/content${inline ? "?inline=1" : ""}`,
+};
+
+/**
+ * 회의록 모드 (#273): start a meeting, send its pieces (the recording tab's session only), 회의 종료, stop, and read
+ * its state and transcript.
+ */
+export const meetingsApi = {
+  state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
+  create: async (settings?: ChangeSettingsRequest) =>
+    read(CreateMeetingResponse, await ask("POST", "/api/meetings", settings ? { settings } : {})),
+  /** `signal`: the live panel's look after its stream failed gives up at its deadline or when the page goes. */
+  view: async (id: string, signal?: AbortSignal) =>
+    read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`, undefined, {}, signal)),
+  transcript: async (id: string, since?: number) =>
+    read(
+      MeetingTranscript,
+      await ask("GET", `/api/meetings/${enc(id)}/transcript${since === undefined ? "" : `?since=${since}`}`),
+    ),
+  upload: async (
+    id: string,
+    seq: number,
+    piece: Blob,
+    session: string,
+    sha256: string,
+    signal?: AbortSignal,
+  ) =>
+    read(
+      UploadPieceResponse,
+      await ask(
+        "PUT",
+        `/api/meetings/${enc(id)}/pieces/${seq}`,
+        piece,
+        { [MEETING_SESSION_HEADER]: session, [MEETING_SHA_HEADER]: sha256 },
+        signal,
+      ),
+    ),
+  finish: async (id: string, lastSeq: number, session: string) =>
+    read(
+      MeetingView,
+      await ask(
+        "POST",
+        `/api/meetings/${enc(id)}/finish`,
+        { lastSeq },
+        { [MEETING_SESSION_HEADER]: session },
+      ),
+    ),
+  stop: async (id: string, reason: "upload_failed" | "mic_lost" | "user") =>
+    read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/stop`, { reason })),
+  /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
+  retryMinutes: async (id: string, attempt: number) =>
+    read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),
 };
 
 /** Artifacts (#27): one with its versions, a conversation's list, and revert (a copy as the newest version). */

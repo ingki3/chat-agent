@@ -306,7 +306,57 @@ function scheduleShare(f: Family) {
   return shareWithShared(f, c.id).id;
 }
 
+/** A meeting (#273) of `owner` whose recording is over — the owner's only, never shared (확정 사항 7). */
+const meeting = (f: Family) => {
+  // Off by default, and off it refuses every meeting route for everyone: on here, so the owner reaches the handler.
+  f.app.meetings!.setEnabled(true);
+  return f.app.meetings!.recordStopped(f.users.owner.id);
+};
+const meetingPiece = (f: Family) => ({ id: meeting(f), params: { seq: "1" } });
+/** Stage ④: a meeting of `owner` whose minutes failed (회의록 다시 만들기 starts another attempt). */
+const failedMeeting = (f: Family) => {
+  f.app.meetings!.setEnabled(true);
+  return f.app.meetings!.recordStopped(f.users.owner.id, "failed");
+};
+
 export const APP_MATRIX: MatrixRow[] = [
+  // 회의록 모드 (#273): the owner's only. A piece and 회의 종료 also need the recording tab's session (the matrix
+  // sends none): the owner passes the resource check and is refused by that.
+  { route: "GET /api/meetings/:id", expect: OWNER_ONLY, fixture: meeting },
+  { route: "GET /api/meetings/:id/transcript", expect: OWNER_ONLY, fixture: meeting },
+  // Stage ③'s live stream: the fixture's recording is over, so the owner's stream ends at once (its state, `end`).
+  { route: "GET /api/meetings/:id/events", expect: OWNER_ONLY, fixture: meeting },
+  { route: "POST /api/meetings/:id/stop", expect: OWNER_ONLY, fixture: meeting },
+  // Stage ④: 회의록 다시 만들기 — the owner only (the failed attempt the page saw: 0).
+  {
+    route: "POST /api/meetings/:id/minutes",
+    expect: OWNER_ONLY,
+    fixture: failedMeeting,
+    body: { attempt: 0 },
+  },
+  {
+    route: "POST /api/meetings/:id/finish",
+    expect: { ...OWNER_ONLY, owner: 403 },
+    fixture: meeting,
+    body: { lastSeq: 0 },
+    errors: {
+      owner: "meeting_session_mismatch",
+      shared: "forbidden",
+      admin: "forbidden",
+      stranger: "forbidden",
+    },
+  },
+  {
+    route: "PUT /api/meetings/:id/pieces/:seq",
+    expect: { ...OWNER_ONLY, owner: 403 },
+    fixture: meetingPiece,
+    errors: {
+      owner: "meeting_session_mismatch",
+      shared: "forbidden",
+      admin: "forbidden",
+      stranger: "forbidden",
+    },
+  },
   // Uploads (#22): the uploader only. The matrix sends a JSON body, so the owner's upload reaches the handler and
   // is refused there (400: not `application/octet-stream`); real uploads are in files.test.ts.
   {
@@ -664,6 +714,8 @@ export const ADMIN_MATRIX_PREFIXES = [
   "/api/admin/access",
   // #173: the audio transcription fallback switch.
   "/api/admin/audio",
+  // #273: the 회의록 모드 switch.
+  "/api/admin/meetings",
   // #204: public links — counts, expiry, turn off (no title, no content).
   "/api/admin/public-links",
   // #238: 미디어 생성 — the OpenRouter key, per-kind models and limits.
@@ -695,6 +747,9 @@ export const ADMIN_MATRIX: AdminRow[] = [
   // #173
   { route: "GET /api/admin/audio", expect: ADMIN_ONLY },
   { route: "PUT /api/admin/audio", expect: ADMIN_ONLY, body: { fallback: false } },
+  // #273
+  { route: "GET /api/admin/meetings", expect: ADMIN_ONLY },
+  { route: "PUT /api/admin/meetings", expect: ADMIN_ONLY, body: { enabled: false } },
   // #238: the matrix app has no OpenRouter key and never reaches OpenRouter — a key that is no key (400
   // `invalid_request`), key writes naming a generation that is not the server's (409 `media_key_changed`), the
   // catalog without a key (400 `media_no_key`), settings with every kind off made from version 0.

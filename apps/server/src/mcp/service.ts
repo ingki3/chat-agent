@@ -44,6 +44,7 @@ import {
 } from "@agentlee/mcp-tools/artifacts";
 import { SCHEDULE_CREATE_TOOL } from "@agentlee/mcp-tools/schedules";
 import { MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL, MEMORY_TOOLS } from "@agentlee/mcp-tools/memory";
+import { MEETING_TOOLS, MEETING_TRANSCRIPT_TOOL } from "@agentlee/mcp-tools/meeting";
 import { MemoryProposeInput } from "@agentlee/shared";
 import type { MemoryProposals } from "../memory/proposals.js";
 import type { ScheduleProposalStore } from "../schedules/proposals.js";
@@ -679,6 +680,21 @@ export type McpServiceOptions = {
   switches?: SkillSwitches;
   /** Recent errors (#46): failed skill calls are recorded (tool name and code only) for the admin screen. */
   errors?: ErrorLog;
+  /**
+   * 회의록 모드 (#273 stage ③): `meeting_transcript`, read late (the meeting service is made after this one). Offered
+   * only in a run of its owner's own meeting conversation (`readableBy`), never with a skill scope or to a token that
+   * may not call it.
+   */
+  meetings?: () => MeetingTranscriptReader | undefined;
+};
+
+/** What `meeting_transcript` needs of the meeting service (meetings/service.ts). */
+export type MeetingTranscriptReader = {
+  readableBy(r: { userId: string; conversationId: string; skills?: readonly string[] | undefined }): boolean;
+  readTool(
+    r: { userId: string; conversationId: string; skills?: readonly string[] | undefined },
+    input: Record<string, unknown>,
+  ): { ok: true; output: unknown; count: number } | { ok: false; code: string };
 };
 
 export type WebOptions = {
@@ -900,6 +916,7 @@ export class McpService {
       skills: this.skills,
       tools: [
         ...this.tools,
+        ...(this.opts.meetings ? MEETING_TOOLS : []),
         ...this.pythonTools,
         ...this.audioTools,
         ...this.youtubeTools,
@@ -914,9 +931,37 @@ export class McpService {
    * The tools one user's run gets: echo_time, the web and artifact tools, the finance tools and the skills that
    * user may use (FR-1.6).
    */
-  toolNamesFor(userId: string, skills?: readonly string[]): string[] {
+  toolNamesFor(userId: string, skills?: readonly string[], conversationId?: string): string[] {
     const scope = skills ? { skills } : undefined;
-    return toolNames({ skills: this.skillsFor(userId, scope), tools: this.toolsFor(userId, scope) });
+    return toolNames({
+      skills: this.skillsFor(userId, scope),
+      tools: [
+        ...this.toolsFor(userId, scope),
+        // The meeting's own tool (#273 stage ③): only in its owner's meeting conversation.
+        ...(conversationId ? this.meetingToolsFor(userId, { conversationId, skills }) : []),
+      ],
+    });
+  }
+
+  /**
+   * `meeting_transcript` for this run (review R4): the reader may read the meeting (`readableBy`) and, with a run's
+   * token, the token may call it — asked without taking a call (a 깊이 조사 step's or a scheduled run's token is not
+   * listed it). A read that fails here leaves only this tool out.
+   */
+  private meetingToolsFor(
+    userId: string,
+    scope: { conversationId: string; skills?: readonly string[] | undefined; runId?: string },
+  ): ServerToolInfo[] {
+    const m = this.opts.meetings?.();
+    if (!m) return [];
+    try {
+      if (!m.readableBy({ userId, conversationId: scope.conversationId, skills: scope.skills })) return [];
+    } catch {
+      return [];
+    }
+    if (scope.runId !== undefined && !this.tokens.permits(scope.runId, MEETING_TRANSCRIPT_TOOL.name))
+      return [];
+    return [...MEETING_TOOLS];
   }
 
   /**
@@ -1141,8 +1186,12 @@ export class McpService {
         ...this.mediaTools,
         ...this.financeTools,
         ...this.composedTools,
+        ...(this.opts.meetings ? MEETING_TOOLS : []),
       ],
-      toolsFor: (userId, scope) => this.toolsFor(userId, scope),
+      toolsFor: (userId, scope) => [
+        ...this.toolsFor(userId, scope),
+        ...(scope ? this.meetingToolsFor(userId, scope) : []),
+      ],
       runTool: async (name, input, scope) => {
         const t0 = now();
         // A 깊이 조사 step's own limits (#211): its tools only, its call budget — refused before anything runs.
@@ -1164,6 +1213,27 @@ export class McpService {
         }
         // Anything else may bring outside content into the run (web pages, files, tool output).
         this.markExternal(scope.runId);
+        if (name === MEETING_TRANSCRIPT_TOOL.name) {
+          // The run's own meeting only (its token's conversation), checked again at the call (review R4, R6).
+          const m = this.opts.meetings?.();
+          const r = m
+            ? m.readTool(
+                { userId: scope.userId, conversationId: scope.conversationId, skills: scope.skills },
+                input,
+              )
+            : ({ ok: false, code: "meeting_not_available" } as const);
+          logEvent(this.opts.log, r.ok ? "info" : "warn", "meeting.transcript_read", {
+            userId: scope.userId,
+            conversationId: scope.conversationId,
+            runId: scope.runId,
+            tool: name,
+            status: r.ok ? "ok" : "error",
+            durationMs: now() - t0,
+            // How many lines or matches; never the query, a word or a cursor.
+            ...(r.ok ? { count: r.count } : { meetingCode: r.code }),
+          });
+          return r.ok ? { ok: true, output: r.output } : { ok: false, code: r.code };
+        }
         const composed = composedByName.get(name);
         if (composed) {
           const r = await this.callFinanceChart(input, scope);

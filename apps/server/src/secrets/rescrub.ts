@@ -6,6 +6,7 @@ import { forgetCitedTextHashes, parseMarks, scrubFile } from "../files/scrub.js"
 import type { Db } from "../db/client.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { TEXT_COLUMNS, type RescrubKind } from "./columns.js";
+import { maskMeeting } from "../meetings/redact.js";
 import {
   CLEANUP_PENDING_KEY,
   COMPACTED_KEY,
@@ -16,6 +17,7 @@ import {
 import { runVacuum, truncateCheckpoint } from "./compact.js";
 import {
   KnownSecrets,
+  knownMasks,
   knownSecrets,
   scrubContent,
   scrubEventSequence,
@@ -100,7 +102,8 @@ export const RESCRUB_TABLES: readonly Table[] = (() => {
     if (!("rescrub" in rule)) continue;
     const [table, name] = key.split(".") as [string, string];
     // Run events go per run (a stream), extracted file text per file (its units in document order, #48).
-    if (table === "run_events" || table === "file_segments") continue;
+    // A meeting's words per meeting, in speech order (#273): a secret said across two pieces is found whole.
+    if (table === "run_events" || table === "file_segments" || table === "meeting_pieces") continue;
     byTable.set(table, [...(byTable.get(table) ?? []), { name, kind: rule.rescrub }]);
   }
   return [...byTable].map(([table, columns]) => ({ table, columns, ...DERIVED[table] }));
@@ -126,6 +129,8 @@ function rescrubValue(v: string, kind: RescrubKind, registry: KnownSecrets): str
 
 export type RescrubOptions = {
   registry?: KnownSecrets;
+  /** 회의록 모드 (#273): masks one meeting whole, its held words included (`MeetingService.remask`). */
+  meetings?: { remask(meetingId: string, o: { look?: KnownSecrets; inTx?: () => void }): boolean };
   /** Wait before a pass (registrations in a burst share one). */
   delayMs?: number;
   /** First retry after a failed pass; doubles up to `maxRetryMs`. */
@@ -402,6 +407,84 @@ export class StoredRescrub {
     }
   }
 
+  /**
+   * A meeting's transcribed words (#273, meetings/redact.ts reference 2 — replan 3): each meeting masked whole by
+   * `maskMeeting` — every stored segment in speech order and the words it still holds back, `knownMasks` with `all`
+   * and `tail` once, the union applied to both (the meeting service does it when it runs here: `meetings.remask`).
+   * Stored text only gains masks; the meeting's and the changed pieces' versions go up (`?since=`). One synchronous
+   * step per meeting: no piece is stored in between.
+   */
+  private async rescrubMeetings(look: KnownSecrets): Promise<void> {
+    const sql = this.db.$client;
+    let after = "";
+    for (;;) {
+      if (this.closed) return;
+      const ids = sql
+        .prepare(
+          `select distinct meeting_id from meeting_pieces where meeting_id > ? order by meeting_id limit ?`,
+        )
+        .all(after, 50) as { meeting_id: string }[];
+      if (!ids.length) return;
+      for (const { meeting_id } of ids) {
+        const changed = this.opts.meetings
+          ? this.opts.meetings.remask(meeting_id, { look, inTx: () => markPending(sql) })
+          : this.remaskStored(meeting_id, look);
+        if (changed) this.dirty = true;
+      }
+      after = ids.at(-1)!.meeting_id;
+      await tick();
+    }
+  }
+
+  /** Without the meeting service (no words held back anywhere): the stored words alone, as `maskMeeting` does. */
+  private remaskStored(meetingId: string, look: KnownSecrets): boolean {
+    const sql = this.db.$client;
+    return sql.transaction(() => {
+      const rows = sql
+        .prepare(`select id, segments from meeting_pieces where meeting_id = ? order by seq`)
+        .all(meetingId) as { id: string; segments: string | null }[];
+      const parsed = rows.map((r) => {
+        try {
+          const v = JSON.parse(r.segments ?? "[]") as unknown;
+          return Array.isArray(v) ? (v as { text?: unknown }[]) : [];
+        } catch {
+          return [];
+        }
+      });
+      const texts = parsed.flatMap((segs) => segs.map((x) => (typeof x.text === "string" ? x.text : "")));
+      if (!texts.length || !knownMasks(texts.join(""), { tail: true, all: true, registry: look }).length)
+        return false;
+      const clean = maskMeeting(texts, undefined, this.registry).stored;
+      let i = 0;
+      let changed = false;
+      let version: number | undefined;
+      const bump = () =>
+        (version ??=
+          (
+            sql
+              .prepare(
+                "UPDATE meetings SET transcript_version = transcript_version + 1 WHERE conversation_id = ? RETURNING transcript_version AS v",
+              )
+              .get(meetingId) as { v: number } | undefined
+          )?.v ?? 0);
+      rows.forEach((r, k) => {
+        let dirty = false;
+        const next = parsed[k]!.map((x) => {
+          const text = clean[i++]!;
+          if (typeof x.text === "string" && text !== x.text) dirty = true;
+          return typeof x.text === "string" ? { ...x, text } : x;
+        });
+        if (!dirty) return;
+        sql
+          .prepare(`update meeting_pieces set segments = ?, version = ? where id = ?`)
+          .run(JSON.stringify(next), bump(), r.id);
+        changed = true;
+      });
+      if (changed) markPending(sql);
+      return changed;
+    })();
+  }
+
   close(): void {
     this.closed = true;
     clearTimeout(this.timer);
@@ -483,6 +566,7 @@ export class StoredRescrub {
       }
     }
     await this.rescrubFiles(look);
+    await this.rescrubMeetings(look);
     // Run events: each run as one stream (a secret split across deltas is found too). Looked at without parsing:
     // the raw rows, and the delta texts joined in SQL.
     let afterRun = "";

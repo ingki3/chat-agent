@@ -1,0 +1,697 @@
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "react-router";
+import {
+  MEETING_CODE_TEXT,
+  MEETING_FAILED_TEXT,
+  MEETING_PRIVACY_NOTICE,
+  meetingLineText,
+  meetingLines,
+  meetingSpeaker,
+  meetingStamp,
+  type ChangeSettingsRequest,
+  type MeetingLine,
+  type MeetingTranscript,
+  type MeetingView,
+} from "@agentlee/shared";
+import { errorText, meetingsApi } from "../api.js";
+import { CONVERSATIONS_KEY } from "../Sidebar.js";
+import { onStreamOpen } from "../build-version.js";
+import { recorder, unsupportedReason, WEB_END_TEXT, WEB_FAIL_TEXT, type RecorderState } from "./recorder.js";
+import {
+  CAPTURE_FAILURE_TEXT,
+  CaptureError,
+  closeSource,
+  openSource,
+  tabAudioSupport,
+  type Levels,
+  type Source,
+  type SourceMode,
+} from "./capture.js";
+import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
+
+/**
+ * 회의록 모드 on screen (#273, desktop Chrome): the start button of the new-conversation screen, and the meeting
+ * conversation's side panel — the recording bar with the input level, and the transcript followed live (stage ③:
+ * server-sent events, never polled) — beside the conversation, where questions are asked while it records. Stage ④:
+ * after 회의 종료 the bar says where the end is (화자 정리 → 회의록 작성 → 완료 · 회의록 보기, or 회의록 다시 만들기); the
+ * minutes run itself is followed by the conversation like any reply (its two queries invalidated — no stream of ours).
+ */
+
+export const MEETINGS_KEY = ["meetings", "state"] as const;
+/** What the live stream last delivered: the view and the whole transcript (never fetched by these keys). */
+export const meetingKey = (id: string) => ["meeting", id] as const;
+export const meetingTranscriptKey = (id: string) => ["meeting-transcript", id] as const;
+
+const useRecorder = () => useSyncExternalStore(recorder.subscribe, recorder.snapshot);
+
+/** `m분 s초` of milliseconds. */
+export function minSec(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  return m ? `${m}분 ${s % 60}초` : `${s % 60}초`;
+}
+
+/**
+ * The start (#277, review R3, R8): the chosen sources opened — the share first in the tab modes, the click's user
+ * activation — then the meeting made and handed to the recorder with them. Until the handover the sources are this
+ * flow's: any failure (a refused share or microphone, the settings, the meeting not made) closes them; from the
+ * handover on, the recording owns them.
+ */
+export async function startMeeting<T>(
+  mode: SourceMode,
+  steps: { make: () => Promise<T>; hand: (source: Source, made: T) => void; open?: typeof openSource },
+): Promise<T> {
+  let source: Source | undefined = await (steps.open ?? openSource)(mode);
+  try {
+    const made = await steps.make();
+    steps.hand(source, made);
+    // Handed over: the recording's now (a handover that threw is closed here, as before #277).
+    source = undefined;
+    return made;
+  } finally {
+    if (source) closeSource(source);
+  }
+}
+
+const SOURCES: { mode: SourceMode; label: string; help: string }[] = [
+  { mode: "mic", label: "마이크", help: "이 기기 마이크로 녹음해요." },
+  { mode: "tab_mic", label: "회의 탭 + 마이크", help: "회의 탭의 소리와 내 마이크를 함께 녹음해요." },
+  { mode: "tab", label: "회의 탭만", help: "회의 탭의 소리만 녹음해요." },
+];
+
+/**
+ * "🎙️ 회의록 모드로 시작" (shown only while the admin's switch is on and this account may transcribe). Checks the
+ * browser first — nothing is made where it cannot record — then opens the chosen sound source (#277: the microphone,
+ * the meeting tab with the microphone, or the tab alone), then makes the meeting; on any failure what was opened is
+ * closed at once. A second click while starting does nothing. The choice is not remembered: the microphone each time.
+ */
+export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequest | undefined> }) {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const state = useQuery({ queryKey: MEETINGS_KEY, queryFn: meetingsApi.state });
+  const [starting, setStarting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [mode, setMode] = useState<SourceMode>("mic");
+  const busy = useRef(false);
+  const s = state.data;
+  if (!s?.enabled) return null;
+  // Lock L3: standard features only; where they are missing the tab choices are off and say why.
+  const noTab = tabAudioSupport();
+  const start = async () => {
+    if (busy.current) return;
+    const why = unsupportedReason() ?? (mode === "mic" ? null : noTab);
+    if (why) {
+      setNotice(why);
+      return;
+    }
+    busy.current = true;
+    setStarting(true);
+    setNotice(null);
+    try {
+      const made = await startMeeting(mode, {
+        make: async () => meetingsApi.create(await props.settings()),
+        hand: (source, m) => {
+          qc.setQueryData(["conversation", m.conversation.id], m.conversation);
+          qc.setQueryData(meetingKey(m.conversation.id), m.meeting);
+          recorder.begin(source, {
+            conversationId: m.conversation.id,
+            session: m.recorderSession,
+            pieceSeconds: s.pieceSeconds,
+            maxSeconds: s.maxSeconds,
+          });
+        },
+      });
+      void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+      void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+      navigate(`/c/${made.conversation.id}`);
+    } catch (e) {
+      if (e instanceof CaptureError) setNotice(CAPTURE_FAILURE_TEXT[e.kind]);
+      else {
+        setNotice(errorText(e));
+        void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+      }
+    } finally {
+      busy.current = false;
+      setStarting(false);
+    }
+  };
+  return (
+    <div className="meeting-start" data-testid="meeting-start">
+      {s.open ? (
+        <button type="button" onClick={() => navigate(`/c/${s.open!.conversationId}`)}>
+          🎙️ 녹음 중인 회의로 가기
+        </button>
+      ) : (
+        <>
+          <button type="button" className="primary" disabled={starting} onClick={() => void start()}>
+            {starting ? (mode === "mic" ? "마이크 준비 중…" : "회의 탭 준비 중…") : "🎙️ 회의록 모드로 시작"}
+          </button>
+          <fieldset className="meeting-source" data-testid="meeting-source" disabled={starting}>
+            <legend className="small">소리 출처</legend>
+            {SOURCES.map((o) => (
+              <label key={o.mode} className="meeting-source-option small">
+                <input
+                  type="radio"
+                  name="meeting-source"
+                  value={o.mode}
+                  checked={mode === o.mode}
+                  disabled={o.mode !== "mic" && !!noTab}
+                  onChange={() => setMode(o.mode)}
+                  data-testid={`meeting-source-${o.mode}`}
+                />{" "}
+                <b>{o.label}</b> <span className="muted">{o.help}</span>
+              </label>
+            ))}
+            <p className="muted small" data-testid="meeting-source-hint">
+              Chrome 탭 회의의 상대 목소리는 &apos;회의 탭 + 마이크&apos;로 받아요.
+            </p>
+            {noTab ? (
+              <p className="muted small" data-testid="meeting-source-unsupported">
+                {noTab}
+              </p>
+            ) : (
+              <>
+                <p className="muted small" data-testid="meeting-source-echo">
+                  스피커로 들으면 상대 목소리가 마이크에도 들어갈 수 있어요. 이어폰을 쓰면 더 깨끗해요.
+                </p>
+                <p className="muted small" data-testid="meeting-source-consent">
+                  다른 참석자의 목소리도 녹음돼요. 녹음 사실을 참석자에게 알려 주세요.
+                </p>
+              </>
+            )}
+          </fieldset>
+        </>
+      )}
+      <p className="muted small" data-testid="meeting-privacy">
+        {MEETING_PRIVACY_NOTICE}
+      </p>
+      {notice && (
+        <p className="notice warn small" role="alert" data-testid="meeting-start-notice">
+          {notice}
+        </p>
+      )}
+    </div>
+  );
+}
+
+const STATUS: Record<MeetingView["status"], string> = {
+  recording: "녹음 중",
+  finishing: "마무리 중",
+  ended: "녹음 끝",
+  finalizing: "정리 중",
+  done: "완료",
+  stopped: "멈춤",
+  failed: "회의록 실패",
+};
+
+/** The bar's state (stage ④): while `finalizing`, which step it is in. */
+export function meetingStatusText(v: Pick<MeetingView, "status" | "finalPass" | "minutes">): string {
+  if (v.status !== "finalizing") return STATUS[v.status];
+  if (!v.finalPass) return "화자 정리 중";
+  if (!v.minutes?.runId) return "회의록 작성 대기(진행 중인 답변이 끝나면 시작)";
+  return "회의록 작성 중";
+}
+
+/** The transcript's header (stage ④): provisional while recording; final, or kept provisional, once it is over. */
+export function transcriptHead(v: Pick<MeetingView, "status" | "finalPass"> | undefined): string {
+  if (v?.finalPass === "final")
+    return "받아쓰기 · 화자 구분을 마쳤어요(전체 녹음 기준). 이름은 회의록에서 추정해요.";
+  if (v?.finalPass === "kept") return "받아쓰기 · 화자 번호는 임시예요(최종 정리를 하지 못했어요).";
+  if (v?.status === "stopped" || v?.status === "ended") return "받아쓰기 · 화자 번호는 임시예요.";
+  return "받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).";
+}
+
+/** The minutes' state as the page applies it (PR #278 replan RP2): status, attempt, run, artifact. */
+export const minutesKeyOf = (v: Pick<MeetingView, "status" | "minutes">): string =>
+  [v.status, v.minutes?.attempt ?? 0, v.minutes?.runId ?? "", v.minutes?.artifactId ?? ""].join(":");
+
+/**
+ * The conversation is read again when the minutes' state differs from the one last applied — the first state seen
+ * too, unless the meeting still records then (nothing of the minutes yet). No guess from what the cache holds.
+ */
+export function minutesChanged(applied: string | null, v: Pick<MeetingView, "status" | "minutes">): boolean {
+  // Only the first state seen is let go while it records (PR #278 review r4 P3); after that, any other key is a change.
+  if (applied === null) return v.status !== "recording" && v.status !== "finishing";
+  return minutesKeyOf(v) !== applied;
+}
+
+/**
+ * The minutes run (stage ④) is followed as any reply: the conversation's messages and run read again — a read under
+ * way cancelled and started anew (it may have begun before the minutes did) — and the page's own run stream takes it
+ * from there.
+ */
+export function followMinutes(qc: QueryClient, conversationId: string): void {
+  for (const queryKey of [
+    ["messages", conversationId],
+    ["active-run", conversationId],
+  ]) {
+    // `cancelRefetch` alone joins a first read still under way (no data yet) instead of starting anew: cancelled first.
+    void qc
+      .cancelQueries({ queryKey })
+      .then(() => qc.refetchQueries({ queryKey }, { cancelRefetch: true }))
+      .catch(() => undefined);
+  }
+}
+
+/**
+ * 회의록 다시 만들기 (stage ④, review R10): the failed attempt this page saw is sent; the answer replaces the view and
+ * the live stream (ended with the failure) is opened again.
+ */
+export async function retryMinutes(
+  qc: QueryClient,
+  conversationId: string,
+  attempt: number,
+  reopen: () => void,
+): Promise<void> {
+  qc.setQueryData(meetingKey(conversationId), await meetingsApi.retryMinutes(conversationId, attempt));
+  reopen();
+}
+
+/** Ticks every second while `on` (the elapsed time). */
+function useNow(on: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!on) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [on]);
+  return now;
+}
+
+/**
+ * The meeting followed live (stage ③): each event's view and whole transcript replace what the panel shows (the
+ * query cache holds them for the panel; nothing fetches them by these keys).
+ */
+function useMeetingFollow(conversationId: string): { state: MeetingFollowState; reopen: () => void } {
+  const qc = useQueryClient();
+  const [state, setState] = useState<MeetingFollowState>({ phase: "connecting" });
+  const follow = useRef<MeetingFollow | null>(null);
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const f = new MeetingFollow(conversationId, {
+      open: (url) => new EventSource(url),
+      // The standard read (replan after review r3): its refusal stops (401/403/404), its words are the panel's.
+      check: viewCheck((signal) => meetingsApi.view(conversationId, signal)),
+      onData: (ev) => {
+        qc.setQueryData(meetingKey(conversationId), ev.view);
+        qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
+      },
+      onState: setState,
+      // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
+      onOpen: onStreamOpen,
+    });
+    follow.current = f;
+    f.start();
+    return () => {
+      f.stop();
+      follow.current = null;
+    };
+  }, [conversationId, qc]);
+  return { state, reopen: () => follow.current?.reopen() };
+}
+
+/** This tab's microphone level, read ten times a second while it records here (null: no meter to show). */
+function useLevel(conversationId: string, on: boolean): number | null {
+  const [level, setLevel] = useState<number | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    const t = setInterval(() => setLevel(recorder.level(conversationId)), 100);
+    return () => {
+      clearInterval(t);
+      setLevel(null);
+    };
+  }, [conversationId, on]);
+  return on ? level : null;
+}
+
+/** This tab's sources' levels (#277 tab modes), read ten times a second while it records here (null: none to show). */
+function useLevels(conversationId: string, on: boolean): Levels | null {
+  const [levels, setLevels] = useState<Levels | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    const t = setInterval(() => setLevels(recorder.levels(conversationId)), 100);
+    return () => {
+      clearInterval(t);
+      setLevels(null);
+    };
+  }, [conversationId, on]);
+  return on ? levels : null;
+}
+
+/** `mm:ss` of milliseconds — whole minutes, however many (review R9: `60:00` at an hour). */
+export function mmss(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/** The '탭 소리 끊김(mm:ss)' note of a tab + microphone recording (from its start), or null. */
+export const tabLostText = (r: Pick<RecorderState, "startedAt" | "tabLostAt"> | null | undefined) =>
+  r?.tabLostAt == null ? null : `탭 소리 끊김(${mmss(r.tabLostAt - r.startedAt)})`;
+
+/**
+ * The code the panel words (review R7): this tab's recording's own code first — but the page's own end codes
+ * (`WEB_END_TEXT`, never sent) only once its normal finish was taken and the server did not stop or fail it; otherwise
+ * the server's. A tab recording (#277, review r1 P2) also yields to the server's reason for a stopped or failed
+ * meeting — unless that is the stop this tab sent itself; the microphone mode keeps its order (lock L2).
+ */
+export function endText(
+  mine:
+    (Pick<RecorderState, "phase" | "endCode"> & Partial<Pick<RecorderState, "source" | "stoppedAs">>) | null,
+  v: Pick<MeetingView, "status" | "errorCode"> | undefined,
+): string | null {
+  const local = mine?.endCode ?? null;
+  const web = local !== null && (WEB_END_TEXT[local] || WEB_FAIL_TEXT[local]) ? local : null;
+  const tabMode = mine?.source === "tab" || mine?.source === "tab_mic";
+  const server =
+    tabMode &&
+    (v?.status === "stopped" || v?.status === "failed") &&
+    v.errorCode &&
+    v.errorCode !== mine?.stoppedAs
+      ? v.errorCode
+      : null;
+  const code = server ?? (web ? (v?.errorCode ?? null) : (local ?? v?.errorCode ?? null));
+  // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop. Failed
+  // minutes (stage ④): why, in the words for the minutes.
+  if (v?.status === "failed")
+    return MEETING_FAILED_TEXT[code ?? ""] ?? MEETING_FAILED_TEXT.meeting_minutes_failed!;
+  // This tab's own failure (#277 tab modes), its stop being the one the server shows.
+  if (!server && web && WEB_FAIL_TEXT[web] && mine?.phase === "failed") return WEB_FAIL_TEXT[web];
+  if (code && MEETING_CODE_TEXT[code])
+    return v?.status === "stopped" && !MEETING_CODE_TEXT[code].includes("멈췄")
+      ? `${MEETING_CODE_TEXT[code]} — 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.`
+      : MEETING_CODE_TEXT[code];
+  if (web && WEB_END_TEXT[web] && mine?.phase === "done" && v?.status !== "stopped") return WEB_END_TEXT[web];
+  return null;
+}
+
+/** Narrow screens start with the transcript list folded (the bar and the composer first). */
+const NARROW = "(max-width: 600px)";
+const startsFolded = () =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia(NARROW).matches;
+
+/** The meeting conversation's side panel (its owner only): the bar, the input level, the live transcript. */
+export function MeetingPanel({ conversationId }: { conversationId: string }) {
+  const rec = useRecorder();
+  const mine = rec?.conversationId === conversationId ? rec : null;
+  const recordingHere = mine?.phase === "recording" || mine?.phase === "finishing";
+  const live = useMeetingFollow(conversationId);
+  const view = useQuery<MeetingView>({
+    queryKey: meetingKey(conversationId),
+    queryFn: () => meetingsApi.view(conversationId),
+    enabled: false,
+  });
+  const v = view.data;
+  const transcript = useQuery<MeetingTranscript>({
+    queryKey: meetingTranscriptKey(conversationId),
+    queryFn: () => meetingsApi.transcript(conversationId),
+    enabled: false,
+  });
+  const open = v?.status === "recording" || v?.status === "finishing";
+  const now = useNow(open || recordingHere);
+  const tabMode = !!mine && mine.source !== "mic";
+  const level = useLevel(conversationId, mine?.phase === "recording" && !tabMode);
+  const levels = useLevels(conversationId, mine?.phase === "recording" && tabMode);
+  const tabLost = tabLostText(mine);
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [folded, setFolded] = useState(startsFolded);
+  const [retrying, setRetrying] = useState(false);
+  const qc = useQueryClient();
+  // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
+  // the first state seen too — the conversation is read again.
+  const applied = useRef<string | null>(null);
+  useEffect(() => {
+    if (!v) return;
+    const changed = minutesChanged(applied.current, v);
+    applied.current = minutesKeyOf(v);
+    if (changed) followMinutes(qc, conversationId);
+  }, [v, qc, conversationId]);
+  // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
+  // own length, never "until now" (review r1 P3).
+  // While it records: the clock. This tab, from its microphone closing until the server has the final length (its
+  // last piece still on its way, or still being taken in — `lengthFinal`): the moment it closed. Then — and in every
+  // other tab once the recording is closed — the length of what was recorded, from the server, even while speaker
+  // steps remain (review r6, r7, r8). A `finishing` response without it is never taken as final (review r9).
+  const serverFinal = !!v && v.status !== "recording" && (v.lengthFinal === true || v.status !== "finishing");
+  const elapsed =
+    mine?.phase === "recording"
+      ? now - mine.startedAt
+      : mine?.closedAt && !serverFinal
+        ? mine.closedAt - mine.startedAt
+        : v?.status === "recording"
+          ? now - v.startedAt
+          : (v?.recordedSeconds ?? 0) * 1000;
+  const codeText = endText(mine, v);
+  const retry = async () => {
+    if (!v || retrying) return;
+    setRetrying(true);
+    setError(null);
+    try {
+      await retryMinutes(qc, conversationId, v.minutes?.attempt ?? 0, live.reopen);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setRetrying(false);
+    }
+  };
+  const stop = async () => {
+    setStopping(true);
+    try {
+      qc.setQueryData(meetingKey(conversationId), await meetingsApi.stop(conversationId, "user"));
+      void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setStopping(false);
+    }
+  };
+  const finish = async () => {
+    await recorder.finish();
+    void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+  };
+  const lines = transcript.data ? meetingLines(transcript.data) : [];
+  return (
+    <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
+      <div className="meeting-bar" data-testid="meeting-bar">
+        <span className={`meeting-dot${open ? " live" : ""}`} aria-hidden="true" />
+        <b data-testid="meeting-status">{v ? meetingStatusText(v) : "…"}</b>
+        <span className="muted" data-testid="meeting-elapsed">
+          {minSec(elapsed)}
+        </span>
+        {level !== null && (
+          <span
+            className="meeting-level"
+            role="meter"
+            aria-label="마이크 입력"
+            aria-valuemin={0}
+            aria-valuemax={1}
+            aria-valuenow={Math.min(1, level)}
+            data-testid="meeting-level"
+            data-level={level.toFixed(4)}
+          >
+            <span style={{ width: `${Math.min(100, Math.round(level * 400))}%` }} />
+          </span>
+        )}
+        {levels && mine?.source === "tab_mic" && <LevelBar label="마이크" level={levels.mic} id="mic" />}
+        {levels && <LevelBar label="회의 탭" level={levels.tab} id="tab" />}
+        {tabLost && (
+          <span className="notice warn small" data-testid="meeting-tab-lost">
+            {tabLost}
+          </span>
+        )}
+        {v && (
+          <span className="muted" data-testid="meeting-progress">
+            {minSec(v.transcribedUntilMs)}까지 받아씀
+            {v.pieces.pending > 0 ? ` · 처리 대기 ${v.pieces.pending}개` : ""}
+            {(v.pieces.waiting ?? 0) > 0 ? ` · 아직 안 온 조각 ${v.pieces.waiting}개` : ""}
+          </span>
+        )}
+        <span className="meeting-actions">
+          {mine?.phase === "recording" && (
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void finish()}
+              data-testid="meeting-finish"
+            >
+              회의 종료
+            </button>
+          )}
+          {mine?.phase === "finishing" && <span className="muted small">마지막 조각을 보내는 중…</span>}
+          {v?.status === "recording" && !recordingHere && (
+            <button type="button" disabled={stopping} onClick={() => void stop()} data-testid="meeting-stop">
+              녹음 중단
+            </button>
+          )}
+          {v?.status === "done" && v.minutes?.artifactId && (
+            <Link
+              className="meeting-minutes-link"
+              to={`/a/${v.minutes.artifactId}`}
+              data-testid="meeting-minutes-link"
+            >
+              회의록 보기
+            </Link>
+          )}
+          {v?.status === "failed" && (
+            <button
+              type="button"
+              className="primary"
+              disabled={retrying}
+              onClick={() => void retry()}
+              data-testid="meeting-retry"
+            >
+              회의록 다시 만들기
+            </button>
+          )}
+        </span>
+      </div>
+      {v?.status === "recording" && !recordingHere && (
+        <p className="notice warn small" data-testid="meeting-elsewhere">
+          이 창에서는 녹음하고 있지 않아요. 다른 창에서 녹음 중이거나 녹음이 끊겼어요.
+        </p>
+      )}
+      {mine?.nearLimit && mine.phase === "recording" && (
+        <p className="notice warn small" role="status">
+          회의는 최대 2시간이에요. 5분 뒤 자동으로 회의를 마쳐요.
+        </p>
+      )}
+      {codeText && (
+        <p className="notice err small" role="alert" data-testid="meeting-error">
+          {codeText}
+        </p>
+      )}
+      {live.state.phase === "evicted" && (
+        <p className="notice warn small" data-testid="meeting-evicted">
+          다른 창에서 받아쓰기를 보고 있어요 ·{" "}
+          <button type="button" className="small" onClick={live.reopen} data-testid="meeting-reopen">
+            다시 보기
+          </button>
+        </p>
+      )}
+      {live.state.phase === "refused" && (
+        <p className="notice err small" role="alert" data-testid="meeting-refused">
+          {errorText(live.state.error)}
+        </p>
+      )}
+      {live.state.phase === "retrying" && (
+        <p className="muted small" role="status" data-testid="meeting-reconnecting">
+          받아쓰기 연결을 다시 잇는 중…
+        </p>
+      )}
+      {error && (
+        <p className="notice err small" role="alert">
+          {error}
+        </p>
+      )}
+      <Transcript
+        lines={lines}
+        head={transcriptHead(v)}
+        folded={folded}
+        onFold={() => setFolded((f) => !f)}
+      />
+    </section>
+  );
+}
+
+/** One source's level bar in the tab modes (#277): named, with its own test id. */
+function LevelBar({ label, level, id }: { label: string; level: number | null; id: "mic" | "tab" }) {
+  const v = level ?? 0;
+  return (
+    <span className="meeting-level-source small">
+      <span className="muted">{label}</span>
+      <span
+        className="meeting-level"
+        role="meter"
+        aria-label={`${label} 입력`}
+        aria-valuemin={0}
+        aria-valuemax={1}
+        aria-valuenow={Math.min(1, v)}
+        data-testid={`meeting-level-${id}`}
+        data-level={v.toFixed(4)}
+      >
+        <span style={{ width: `${Math.min(100, Math.round(v * 400))}%` }} />
+      </span>
+    </span>
+  );
+}
+
+/** The list is at its bottom (within a few pixels): it follows new words; scrolled up to read, it does not. */
+export const atBottom = (el: { scrollHeight: number; scrollTop: number; clientHeight: number }) =>
+  el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+
+/**
+ * What changes when the list grows: its lines and the length of its last one — the newest words often lengthen the
+ * line they belong to (review R10), not only add one.
+ */
+export const followKey = (lines: readonly MeetingLine[]): string => {
+  const last = lines.at(-1);
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}`;
+};
+
+function Transcript({
+  lines,
+  head,
+  folded,
+  onFold,
+}: {
+  lines: readonly MeetingLine[];
+  head: string;
+  folded: boolean;
+  onFold: () => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const key = followKey(lines);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el && follow.current) el.scrollTop = el.scrollHeight;
+  }, [key, folded]);
+  return (
+    <div className="meeting-transcript">
+      <div className="meeting-transcript-head">
+        <p className="muted small" data-testid="meeting-transcript-head">
+          {head}
+        </p>
+        <button
+          type="button"
+          className="ghost small"
+          aria-expanded={!folded}
+          onClick={onFold}
+          data-testid="meeting-fold"
+        >
+          {folded ? "받아쓰기 펼치기" : "받아쓰기 접기"}
+        </button>
+      </div>
+      {!folded && (
+        <div
+          className="meeting-lines"
+          ref={box}
+          data-testid="meeting-transcript"
+          onScroll={(e) => {
+            // Scrolled up to read: the list stops following until it is at the bottom again.
+            follow.current = atBottom(e.currentTarget);
+          }}
+        >
+          {lines.length === 0 && <p className="muted small">아직 받아쓴 내용이 없어요.</p>}
+          {lines.map((l) =>
+            l.kind === "speech" ? (
+              <p key={l.id} className="meeting-line" data-testid="meeting-line">
+                <span className="meeting-time">[{meetingStamp(l.startMs)}]</span>{" "}
+                {l.speaker !== null && <span className="meeting-speaker">{meetingSpeaker(l.speaker)}</span>}{" "}
+                <span>{l.text}</span>
+              </p>
+            ) : (
+              // The same words the model reads (`[--:--] (조각 n …)`): which piece, and whether only its end failed.
+              <p key={`${l.id}-${l.kind}`} className="meeting-line muted small" data-testid="meeting-gap">
+                {meetingLineText(l)}
+              </p>
+            ),
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
