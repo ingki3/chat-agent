@@ -228,21 +228,23 @@ type Job =
 /** Stage ④: the final speaker pass of a meeting `finalizing` with no `final_pass` yet (its own kind of step). */
 type FinalJob = { kind: "final"; meeting: MeetingRow };
 
+/** Which step a job is (the same step picked again right after it ended is left to the next tick). */
+const jobKey = (job: Job | FinalJob) =>
+  job.kind === "final" ? `final:${job.meeting.conversationId}` : `${job.kind}:${job.row.id}`;
+
 /**
  * One placed piece of the whole meeting's WAV: its decoded PCM file goes once, at `start`; `bytes` is the file's real
  * size (bytes of samples).
  */
 export type FinalPart = { seq: number; start: number; bytes: number };
 
-/** A piece's PCM may differ from its counted (rounded) length by this much at most — more is a damaged file. */
-const PCM_SLACK = msBytes(1);
-
 /**
- * A decoded piece's PCM file of `size` bytes fits its counted length (`durationMs`, rounded from that size when it
- * was decoded): whole samples, at most the rounding away in either direction (PR #278 review r1 P2).
+ * A decoded piece's PCM file of `size` bytes is the one counted (`durationMs`): whole samples, and the very rounding that
+ * gave its counted length when it was decoded (`bytesMs`) gives it again from this size (PR #278 review r3 P3) —
+ * anything else is a damaged file.
  */
 export const pcmFits = (size: number, durationMs: number): boolean =>
-  size % 2 === 0 && Math.abs(size - msBytes(durationMs)) <= PCM_SLACK;
+  size % 2 === 0 && bytesMs(size) === durationMs;
 
 /**
  * Where each transcribed piece's PCM goes in the whole meeting's WAV (#273 stage ④, review R6) — the timeline of
@@ -448,6 +450,14 @@ export class MeetingService {
     this.offRegistered = (o.registry ?? knownSecrets).onRegistered(() => this.registered());
   }
 
+  /**
+   * The start's judgement of the last process's meetings is still to come (PR #278 replan RP1): the one gate every
+   * route that changes a meeting asks first (`ready()` in routes.ts) — 503 `meeting_unavailable`, nothing touched.
+   */
+  bootPending(): boolean {
+    return this.started && !this.closed && !this.bootSettled;
+  }
+
   get pieceSeconds(): number {
     return this.limits.pieceSeconds;
   }
@@ -618,8 +628,7 @@ export class MeetingService {
   refusal(userId: string): MeetingCode | undefined {
     if (!this.o.switch.enabled()) return "meeting_disabled";
     if (!this.o.allowed(userId)) return "meeting_not_allowed";
-    if (!this.started || !this.bootSettled || this.closed || this.o.state().state !== "available")
-      return "meeting_unavailable";
+    if (!this.started || this.closed || this.o.state().state !== "available") return "meeting_unavailable";
     return undefined;
   }
 
@@ -1981,7 +1990,7 @@ export class MeetingService {
   }
 
   /** The audio slot: the next step on the whole server, when none runs (and the start's judgement is done). */
-  private pump(): void {
+  private pump(not?: string): void {
     if (this.slot || this.closed || !this.bootSettled) return;
     let job: Job | FinalJob | undefined;
     try {
@@ -1991,6 +2000,9 @@ export class MeetingService {
       return;
     }
     if (!job) return;
+    // The step that just ended is next again (it changed nothing): picked on the next tick only, never in a loop.
+    const which = jobKey(job);
+    if (which === not) return;
     let done!: () => void;
     // Taken before the step starts: whatever it wakes on its way never starts a second one.
     this.slot = new Promise<void>((r) => (done = r));
@@ -2002,7 +2014,10 @@ export class MeetingService {
       } finally {
         this.slot = undefined;
         try {
-          this.wake();
+          if (this.started && !this.closed) {
+            this.passes();
+            this.pump(which);
+          }
         } finally {
           done();
         }
@@ -2077,8 +2092,6 @@ export class MeetingService {
 
   /** Recordings that went quiet, 회의 종료 that waited long enough, holes that will not fill, the switch turned off. */
   private housekeep(): void {
-    // Not before the start's judgement: the last process's meetings get their end from it, never from here.
-    if (!this.bootSettled) return;
     const t = this.now();
     const rows = this.working();
     for (const m of rows) {
@@ -2233,7 +2246,6 @@ export class MeetingService {
 
   private async runJob(job: Job | FinalJob): Promise<void> {
     if (job.kind === "final") return this.runFinal(job);
-    const ready = this.o.state();
     const meetingId = job.meeting.conversationId;
     const stop = new AbortController();
     this.current = { meetingId, stop };
@@ -2246,6 +2258,8 @@ export class MeetingService {
       stop.abort();
     }, this.limits.stepTimeoutMs);
     try {
+      // Read inside the step (PR #278 replan RP1): a reading that throws is the step's failure, handled below.
+      const ready = this.o.state();
       if (ready.state !== "available") {
         // The audio set went (uninstalled meanwhile): nothing can be transcribed — stopped like a failure.
         this.stop(meetingId, "meeting_interrupted");
