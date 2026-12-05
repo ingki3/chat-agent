@@ -13,7 +13,7 @@ import {
 } from "@agentlee/shared";
 import { mergeTranscript } from "../src/audio/merge.js";
 import { BACKUP_FILE_ROOTS } from "../src/backup/backup.js";
-import { meetings as meetingsTable } from "../src/db/schema.js";
+import { meetingPieces, meetings as meetingsTable } from "../src/db/schema.js";
 import { meetingNote, meetingStatus } from "../src/meetings/live.js";
 import { bytesMs, msBytes } from "../src/meetings/pcm.js";
 import { finalLayout, MeetingService, minutesKey } from "../src/meetings/service.js";
@@ -2042,27 +2042,46 @@ describe("review r8 (replan 2): phases and deciders", () => {
     expect([runCount(t, id), notes(t).length]).toEqual([0, 0]);
   });
 
-  it("rule F: a decoder past its time limit stops the meeting even when the next read fails", async () => {
+  it("rule F: a decoder past its time limit stops the meeting even when the piece's next read fails", async () => {
     const s = scripted();
-    const box: { fault?: ReturnType<typeof failNextRead> } = {};
+    let converts = 0;
+    let pieceFault = false;
+    let pieceThrew = 0;
     const t = await start({
       runner: {
         ...s.runner,
         async convert(job, signal) {
-          // Never answers in time; the moment the limit stops it, the next read of the meeting fails.
+          // The first decode never answers in time; the moment the limit stops it, the piece's next read fails.
+          if (++converts > 1) return s.runner.convert(job, signal);
           await new Promise<void>((r) => signal?.addEventListener("abort", () => r(), { once: true }));
-          box.fault?.arm();
+          pieceFault = true;
           return { ok: false, code: "audio_failed" } as const;
         },
       },
       limits: { stepTimeoutMs: 150 },
     });
+    const db = (t.app.meetings! as unknown as { o: { db: typeof t.db } }).o.db;
+    const select = db.select.bind(db);
+    const spy = vi.spyOn(db, "select").mockImplementation(((...a: Parameters<typeof select>) => {
+      const b = select(...a);
+      const from = b.from.bind(b);
+      b.from = ((table: unknown) => {
+        if (pieceFault && table === meetingPieces) {
+          pieceFault = false;
+          pieceThrew++;
+          throw new Error("fault: a read of the piece");
+        }
+        return from(table as typeof meetingPieces);
+      }) as typeof b.from;
+      return b;
+    }) as typeof db.select);
+    closers.push(() => spy.mockRestore());
     const m = await t.create();
     const id = m.conversation.id;
-    box.fault = failNextRead(t, id);
     await t.upload(m, 1, piece(SPEECH(100)));
     await t.idle();
     for (let i = 0; i < 3; i++) await t.app.meetings!.tick();
+    expect([pieceThrew, converts]).toEqual([1, 1]);
     expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_stt_failed" });
     expect(t.app.meetings!.pieces(id)[0]).toMatchObject({
       status: "failed",
@@ -2083,16 +2102,119 @@ describe("review r8 (replan 2): phases and deciders", () => {
       if (fault) f.arm(1);
       const r = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
       expect(r.statusCode).toBe(200);
-      // The pass goes on, its sound kept — through the sweep's passes too.
+      // The pass goes on, its sound kept — through the sweep's passes too (with a fault: the ledger's retry failing
+      // again, the stop still there when the sweep walks).
       expect(t.calls.aborted).toBe(0);
+      if (fault) f.arm();
       t.app.meetings!.wake();
-      expect(fs.existsSync(folder(t, id))).toBe(true);
+      if (fault) expect(f.threw()).toBe(2);
+      expect(fs.existsSync(path.join(folder(t, id), "pcm-1.raw"))).toBe(true);
       release();
       await run;
       expect(row(t, id).finalPass).toBe("final");
       expect(await t.settle(id)).toMatchObject({ status: "done" });
       expect(t.calls.full).toHaveLength(1);
     });
+  it("rule F: a recording step that finds the permission taken back stops the meeting there", async () => {
+    const s = scripted();
+    let revoked = false;
+    let converts = 0;
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async convert(job, signal) {
+          converts++;
+          // The permission taken back while the piece decodes.
+          revoked = true;
+          return s.runner.convert(job, signal);
+        },
+      },
+    });
+    const svc = t.app.meetings! as unknown as {
+      o: { allowed: (u: string) => boolean };
+      working: () => unknown[];
+    };
+    const allowed = svc.o.allowed.bind(svc.o);
+    const a = vi.spyOn(svc.o, "allowed").mockImplementation((u) => !revoked && allowed(u));
+    closers.push(() => a.mockRestore());
+    const m = await t.create();
+    const id = m.conversation.id;
+    // The next pass's listing fails once — the pass that would otherwise stop it — and the permission is back after.
+    const working = svc.working.bind(svc);
+    const w = vi.spyOn(svc, "working").mockImplementation(() => {
+      if (!revoked) return working();
+      revoked = false;
+      throw new Error("fault: the recordings' listing");
+    });
+    closers.push(() => w.mockRestore());
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect(revoked).toBe(false);
+    expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_not_allowed" });
+    await t.finish(m, 1).catch(() => undefined);
+    await t.idle();
+    expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_not_allowed" });
+    expect([converts, runCount(t, id), notes(t).length]).toEqual([1, 0, 0]);
+  });
+
+  it("rule F: an upload that finds the switch off inside its transaction stops the meeting", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const svc = t.app.meetings! as unknown as {
+      accept: (...a: unknown[]) => unknown;
+      o: { switch: { enabled: () => boolean } };
+    };
+    // The switch read as off from inside the upload's own write only.
+    let inside = false;
+    const accept = svc.accept.bind(svc);
+    const sa = vi.spyOn(svc, "accept").mockImplementation((...a: unknown[]) => {
+      inside = true;
+      try {
+        return accept(...a);
+      } finally {
+        inside = false;
+      }
+    });
+    const enabled = svc.o.switch.enabled.bind(svc.o.switch);
+    const se = vi.spyOn(svc.o.switch, "enabled").mockImplementation(() => !inside && enabled());
+    const r = await t.put(id, 2, piece(SPEECH(200)), { session: m.recorderSession });
+    sa.mockRestore();
+    se.mockRestore();
+    expect([r.statusCode, r.json().error]).toEqual([403, "meeting_disabled"]);
+    expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_switched_off" });
+    await t.idle();
+    expect([runCount(t, id), notes(t).length]).toEqual([0, 0]);
+  });
+
+  it("rule F: a decoder's failure keeps its code even when the next read fails", async () => {
+    const s = scripted();
+    const box: { fault?: ReturnType<typeof failNextRead> } = {};
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async convert() {
+          box.fault?.arm();
+          return { ok: false, code: "audio_decode_failed" } as const;
+        },
+      },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    box.fault = failNextRead(t, id);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    for (let i = 0; i < 2; i++) await t.app.meetings!.tick();
+    expect(box.fault.threw()).toBe(1);
+    expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_decode_failed" });
+    expect(t.app.meetings!.pieces(id)[0]).toMatchObject({
+      status: "failed",
+      errorCode: "meeting_decode_failed",
+    });
+    expect([runCount(t, id), notes(t).length]).toEqual([0, 0]);
+  });
 });
 
 describe("contracts around it", () => {
