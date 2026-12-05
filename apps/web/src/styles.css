@@ -2134,6 +2134,16 @@ fieldset.plain {
   gap: 6px;
   align-items: center;
 }
+/* Stage ④: "회의록 보기" — a link that reads as the bar's primary button. */
+.meeting-minutes-link {
+  background: var(--accent);
+  color: #fff;
+  border-radius: 8px;
+  padding: 4px 10px;
+  text-decoration: none;
+  font-weight: 600;
+  white-space: nowrap;
+}
 .meeting-dot {
   width: 9px;
   height: 9px;

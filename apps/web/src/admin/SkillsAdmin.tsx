@@ -116,8 +116,8 @@ function AudioFallbackToggle() {
 }
 
 /**
- * 회의록 모드 (#273): the server-wide switch, off by default — until the minutes are made (stage ④), a meeting would
- * leave only its transcript and its recording.
+ * 회의록 모드 (#273): the server-wide switch — off unless the admin turns it on (its default in code stays off, as
+ * 영상 합성's).
  */
 function MeetingToggle() {
   const qc = useQueryClient();
@@ -134,7 +134,8 @@ function MeetingToggle() {
       <h2>회의록 모드</h2>
       <p className="muted small">
         새 대화 화면에서 회의를 녹음하고 이 Mac에서 받아써요(음성 전사와 같은 모델, 외부 전사 없음). 받아쓴
-        글은 그 대화의 런타임에 전달돼요. 회의록 작성은 아직 준비 중이라 기본으로 꺼 둬요.
+        글은 그 대화의 런타임에 전달돼요. 회의가 끝나면 전체 녹음으로 화자를 다시 구분하고, 회의록을 마크다운
+        문서로 만든 뒤 원본 음성을 지워요. 기본은 꺼져 있어요.
       </p>
       {q.isError && <p className="error small">{errorText(q.error)}</p>}
       {set.isError && <p className="error small">{errorText(set.error)}</p>}

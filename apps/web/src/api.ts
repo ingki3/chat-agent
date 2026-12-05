@@ -984,6 +984,9 @@ export const meetingsApi = {
     ),
   stop: async (id: string, reason: "upload_failed" | "mic_lost" | "user") =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/stop`, { reason })),
+  /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
+  retryMinutes: async (id: string, attempt: number) =>
+    read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),
 };
 
 /** Artifacts (#27): one with its versions, a conversation's list, and revert (a copy as the newest version). */
