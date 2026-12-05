@@ -541,6 +541,8 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meetings.final_file_id": ID,
   "meetings.error_code": ENUM,
   "meetings.boot": { exempt: "a random process id the server made" },
+  "meetings.source_lang": ENUM,
+  "meetings.target_lang": ENUM,
   "meeting_pieces.id": ID,
   "meeting_pieces.meeting_id": ID,
   "meeting_pieces.status": ENUM,
@@ -551,4 +553,17 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
     rescrub: "deep",
   },
   "meeting_pieces.error_code": ENUM,
+  // 실시간 번역 (#287): a confirmed line's translation — made only from masked words, masked again (the batch's lines
+  // joined) before it is stored and at every read; rescrubbed as text; hidden and made again when its source changes.
+  "meeting_translation_targets.meeting_id": ID,
+  "meeting_translation_targets.target_lang": ENUM,
+  "meeting_translations.meeting_id": ID,
+  "meeting_translations.target_lang": ENUM,
+  "meeting_translations.text": {
+    write: "MeetingTranslator.commit (knownMasks over the batch's translations joined, maskTexts)",
+    rescrub: "text",
+  },
+  "meeting_translations.source_fp": HASH,
+  "meeting_translations.status": ENUM,
+  "meeting_translations.error_code": ENUM,
 };

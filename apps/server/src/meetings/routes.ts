@@ -11,6 +11,7 @@ import {
   MEETING_SHA_HEADER,
   RetryMinutesRequest,
   SetMeetingAdminRequest,
+  SetMeetingTranslationRequest,
   StopMeetingRequest,
   type CreateMeetingResponse,
   type MeetingAdmin,
@@ -58,6 +59,7 @@ const header = (req: FastifyRequest, name: string) => {
  * - `POST /api/meetings/:id/finish` — 회의 종료 with the last piece's number (the session only)
  * - `POST /api/meetings/:id/stop` — the owner stops it (a failure the page saw, or 녹음 중단)
  * - `POST /api/meetings/:id/minutes` — 회의록 다시 만들기 after failed minutes (stage ④, the owner only)
+ * - `PUT /api/meetings/:id/translation` — 실시간 번역's target from the next line on, or off (#287, the owner only)
  * - `GET`/`PUT /api/admin/meetings` — the admin's 회의록 모드 switch (off by default)
  */
 export function registerMeetingRoutes(
@@ -114,7 +116,10 @@ export function registerMeetingRoutes(
         throw e;
       }
       try {
-        const made = meetings.create(user.id, start);
+        const made = meetings.create(user.id, start, {
+          sourceLang: body.data.sourceLang,
+          targetLang: body.data.targetLang,
+        });
         return send(reply, 201, {
           conversation: toConversation(made.conversation),
           meeting: meetings.view(made.conversation.id)!,
@@ -184,7 +189,8 @@ export function registerMeetingRoutes(
             last = fp;
             stream.send("meeting", snap, snap.view.version);
           }
-          if (MEETING_CLOSED.has(snap.view.status)) {
+          // Over — and (#287, T4) no line of it still being translated here: the last translations come first.
+          if (MEETING_CLOSED.has(snap.view.status) && !snap.view.translation?.active) {
             stream.send("end", {});
             stream.close();
           }
@@ -252,6 +258,26 @@ export function registerMeetingRoutes(
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       try {
         return send(reply, 200, meetings.retryMinutes(req.params.id, body.data.attempt));
+      } catch (e) {
+        return refuse(reply, e);
+      }
+    },
+  );
+
+  /**
+   * 실시간 번역 (#287, 확정 사항 3): the target from the next line on, or off (null). The owner only, the same gates as
+   * every write (the start's judgement, the switch, Origin and CSRF); recording or finishing only (409
+   * `meeting_not_recording`); a target only where it can run (409 with the reason's code).
+   */
+  app.put<{ Params: { id: string } }>(
+    "/api/meetings/:id/translation",
+    { config: own("write") },
+    async (req, reply) => {
+      if (writable(reply)) return reply;
+      const body = SetMeetingTranslationRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      try {
+        return send(reply, 200, meetings.setTranslation(req.params.id, body.data.targetLang));
       } catch (e) {
         return refuse(reply, e);
       }

@@ -169,6 +169,7 @@ import { ConversationPurge, type PurgeOptions } from "./conversations/purge.js";
 import { MeetingService, MeetingSwitch, type MeetingLimits } from "./meetings/service.js";
 import { registerMeetingRoutes } from "./meetings/routes.js";
 import { fixtureAudioState, fixtureMeetingRunner } from "./meetings/fixture.js";
+import type { TranslationLimits } from "./meetings/translate.js";
 import { MemoryDocs } from "./memory/service.js";
 import { claimIfStale, linkMemoryDeletion, reclaimStaleSessions } from "./memory/linkage.js";
 import { registerMemoryRoutes } from "./memory/routes.js";
@@ -404,6 +405,8 @@ export type BuildOptions = {
     freeBytes?: (dataDir: string) => number;
     /** The live stream's own re-read (default 5 s, stage ③). */
     recheckMs?: number;
+    /** 실시간 번역 (#287): its batches' limits (tests: no waits). */
+    translation?: Partial<TranslationLimits>;
   };
   /**
    * 미디어 생성 (#238): OpenRouter's answers (tests mock it; the FAKE_RUNTIME e2e run uses a scripted one — no
@@ -658,6 +661,14 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
               label: "Opus 5.5",
               efforts: ["low", "medium", "high"],
               defaultEffort: "high",
+            },
+            // 회의록 모드 실시간 번역 (#287): the translation model, so a meeting can be translated end to end (scripted —
+            // never a real model). Not `cheap`: summaries stay on the run's model as before.
+            {
+              id: "claude-haiku-5-5",
+              label: "Haiku 5.5",
+              efforts: ["low", "medium", "high"],
+              defaultEffort: "low",
             },
           ],
         }),
@@ -1269,6 +1280,14 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       active: (userId) => users.byId(userId)?.active === true,
       // Stage ④: the minutes are a standard run; its end is notified (bound late).
       runs: runManager,
+      // 실시간 번역 (#287): Haiku 5.5 on the meeting's own Claude connection — its own one-off sessions and usage.
+      translation: {
+        registry: runtimes,
+        resolve: (input) => connections.access.resolve(input),
+        usage,
+        forgetSession: (ref) => later.purge?.orphan(ref),
+        ...(opts.meetings?.translation ? { limits: opts.meetings.translation } : {}),
+      },
       notifications: () => app.notifications,
       log: app.log,
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),

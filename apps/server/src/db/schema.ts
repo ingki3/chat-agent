@@ -562,7 +562,17 @@ export const usageRecords = sqliteTable(
     model: text("model").notNull(),
     connectionId: text("connection_id"),
     purpose: text("purpose", {
-      enum: ["chat", "schedule", "title", "summary", "connection_test", "dreaming", "research", "media"],
+      enum: [
+        "chat",
+        "schedule",
+        "title",
+        "summary",
+        "connection_test",
+        "dreaming",
+        "research",
+        "media",
+        "meeting_translation",
+      ],
     }).notNull(),
     /** All input tokens, cached ones included (as the adapter contract reports them). */
     inputTokens: integer("input_tokens"),
@@ -2013,6 +2023,12 @@ export const meetings = sqliteTable(
     boot: text("boot").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    /** 실시간 번역 (#287): the source language, fixed at the start (`auto`: Whisper detects it per unit). */
+    sourceLang: text("source_lang", { enum: ["ko", "en", "ja", "zh", "auto"] })
+      .notNull()
+      .default("ko"),
+    /** The translation target now (null: off). Each line's own is `meeting_translation_targets`'. */
+    targetLang: text("target_lang", { enum: ["ko", "en", "ja", "zh"] }),
   },
   (t) => [
     uniqueIndex("meetings_open_owner_idx")
@@ -2049,7 +2065,8 @@ export const meetingPieces = sqliteTable(
     unitStartMs: integer("unit_start_ms"),
     cutMs: integer("cut_ms"),
     segments: text("segments", { mode: "json" }).$type<
-      { start: number; end: number; text: string; speaker: number | null }[]
+      /** `lang` (#287): the language Whisper detected for the unit (a meeting in 자동 감지 only). */
+      { start: number; end: number; text: string; speaker: number | null; lang?: string }[]
     >(),
     errorCode: text("error_code"),
     /** The meeting's `transcript_version` when this row last changed. */
@@ -2060,4 +2077,56 @@ export const meetingPieces = sqliteTable(
     uniqueIndex("meeting_pieces_seq_idx").on(t.meetingId, t.seq),
     index("meeting_pieces_version_idx").on(t.meetingId, t.version),
   ],
+);
+
+/**
+ * 실시간 번역 (#287, T5): where a meeting's translation target changed — the server's line boundary `(from_seq,
+ * from_index)` (the first line that did not exist yet when it changed) and the target from there on (null: off). A
+ * line's target is the last boundary at or before it (in `seq`, then segment order), so a retry keeps the target its
+ * line was first given.
+ */
+export const meetingTranslationTargets = sqliteTable(
+  "meeting_translation_targets",
+  {
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.conversationId, { onDelete: "cascade" }),
+    fromSeq: integer("from_seq").notNull(),
+    fromIndex: integer("from_index").notNull(),
+    targetLang: text("target_lang", { enum: ["ko", "en", "ja", "zh"] }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.meetingId, t.fromSeq, t.fromIndex] })],
+);
+
+/**
+ * 실시간 번역 (#287, T3·T5): one confirmed line's translation, keyed `(meeting_id, seq, line_index)` (its `seq.index` —
+ * stable through the final pass and every rescrub). `source_fp` binds it to what was sent: the masked words of every
+ * line of its batch (from `ctx_seq.ctx_index`, the first context line, to `end_seq.end_index`, the batch's last line),
+ * the languages — checked before it is stored and at every read (a value registered later changes the masked words:
+ * the translation is hidden and made again). `text`: masked with the known secrets (null while `failed`).
+ * `attempts`: batches tried for it; `failed` with attempts left is retried after a wait.
+ */
+export const meetingTranslations = sqliteTable(
+  "meeting_translations",
+  {
+    meetingId: text("meeting_id")
+      .notNull()
+      .references(() => meetings.conversationId, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    lineIndex: integer("line_index").notNull(),
+    targetLang: text("target_lang", { enum: ["ko", "en", "ja", "zh"] }).notNull(),
+    text: text("text"),
+    sourceFp: text("source_fp").notNull(),
+    ctxSeq: integer("ctx_seq").notNull(),
+    ctxIndex: integer("ctx_index").notNull(),
+    endSeq: integer("end_seq").notNull(),
+    endIndex: integer("end_index").notNull(),
+    status: text("status", { enum: ["done", "failed"] }).notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    errorCode: text("error_code"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.meetingId, t.seq, t.lineIndex] })],
 );

@@ -334,6 +334,19 @@ export const APP_MATRIX: MatrixRow[] = [
     fixture: failedMeeting,
     body: { attempt: 0 },
   },
+  // 실시간 번역 (#287): the target — the owner only; the fixture's recording is over, so the owner is refused by that.
+  {
+    route: "PUT /api/meetings/:id/translation",
+    expect: { ...OWNER_ONLY, owner: 409 },
+    fixture: meeting,
+    body: { targetLang: null },
+    errors: {
+      owner: "meeting_not_recording",
+      shared: "forbidden",
+      admin: "forbidden",
+      stranger: "forbidden",
+    },
+  },
   {
     route: "POST /api/meetings/:id/finish",
     expect: { ...OWNER_ONLY, owner: 403 },

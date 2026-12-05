@@ -15,13 +15,15 @@ import {
   type MeetingCode,
   type MeetingPieceStatus,
   type MeetingsState,
+  type MeetingSourceLang,
+  type MeetingTargetLang,
   type MeetingTranscript,
   type MeetingView,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
-import { artifacts, meetingPieces, meetings } from "../db/schema.js";
+import { artifacts, meetingPieces, meetings, meetingTranslationTargets } from "../db/schema.js";
 import type { SettingsStore } from "../db/settings-store.js";
-import type { ConversationRow, ConversationStore } from "../conversations/store.js";
+import { settingsOf, type ConversationRow, type ConversationStore } from "../conversations/store.js";
 import type { AudioState } from "../audio/packages.js";
 import type { AudioRunner } from "../audio/runner.js";
 import { workFolders, type Fail } from "../audio/runner.js";
@@ -46,6 +48,7 @@ import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./re
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wavOf } from "./pcm.js";
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
+import { MeetingTranslator, type TranslationDeps, type TranslationLine } from "./translate.js";
 import {
   answerMeetingTool,
   MEETING_NOTE_FAILED,
@@ -188,7 +191,16 @@ export type MeetingServiceOptions = {
    * marker is set in that transaction and this asks for the checkpoint after it (`StoredRescrub.cleanup`).
    */
   cleanup?: () => void;
+  /**
+   * 실시간 번역 (#287): the meeting's Claude adapter, the run check (Haiku on its connection), usage and the one-off
+   * sessions' forgetting. Without it no meeting is translated (translation is never available).
+   */
+  translation?: TranslationDeps;
 };
+
+/** Whisper's `language` for a meeting's words (#287): its source language, none (detected) under `auto`. */
+const sttLanguage = (m: Pick<MeetingRow, "sourceLang">): string | null =>
+  m.sourceLang === "auto" ? null : m.sourceLang;
 
 /** What a meeting's end needs of the notifications (`NotificationService`). */
 export type MeetingNotifier = {
@@ -218,7 +230,7 @@ const TITLE_TIME = new Intl.DateTimeFormat("ko-KR", {
   hourCycle: "h23",
 });
 
-type Segment = { start: number; end: number; text: string; speaker: number | null };
+type Segment = { start: number; end: number; text: string; speaker: number | null; lang?: string };
 /** A piece with its place on the meeting's timeline (from the scan). */
 type Placed = PieceRow & { at: number };
 type Job =
@@ -474,12 +486,38 @@ export class MeetingService {
   private readonly followers = new Map<string, MeetingFollower[]>();
   /** A change told to a meeting's followers within 50 ms of the first one (one read for a burst). */
   private readonly toTell = new Map<string, NodeJS.Timeout>();
+  /** 실시간 번역 (#287): its own jobs, apart from the audio slot and the conversation's runs. */
+  private readonly translator: MeetingTranslator | undefined;
 
   constructor(private readonly o: MeetingServiceOptions) {
     this.limits = { ...DEFAULT_LIMITS, ...o.limits };
     this.now = o.now ?? Date.now;
     o.conversations.onDeleted((c) => this.deleted(c));
     this.offRegistered = (o.registry ?? knownSecrets).onRegistered(() => this.registered());
+    this.translator = o.translation
+      ? new MeetingTranslator(
+          {
+            db: o.db,
+            now: this.now,
+            log: o.log,
+            registry: o.registry ?? knownSecrets,
+            get: (id) => this.get(id),
+            settings: (id) => {
+              const c = o.conversations.get(id);
+              return { exists: !!c, settings: c ? settingsOf(c) : null };
+            },
+            lines: (id) => this.translationLines(id),
+            enabled: () => o.switch.enabled(),
+            // An active account still allowed its meetings (a permission taken back stops the translation too — T4).
+            ownerActive: (userId) => (!o.active || o.active(userId)) && o.allowed(userId),
+            bootPending: () => this.bootPending(),
+            bump: (id) => this.bump(id),
+            changed: (id) => this.changed(id),
+            cleanup: () => o.cleanup?.(),
+          },
+          o.translation,
+        )
+      : undefined;
   }
 
   /**
@@ -511,6 +549,8 @@ export class MeetingService {
     this.o.switch.set(on);
     if (on) return;
     this.closeFollowers();
+    // #287: every translation batch stopped (its answer never stored); no meeting is translated any more.
+    this.translator?.dropAll();
     // RE2: before reading anything, the minutes runs this process began are stopped, and the step under way — so
     // nothing more is made while the switch is off, whatever the database answers next.
     for (const runId of this.liveMinutes.values()) void this.o.runs?.interrupt(runId).catch(() => undefined);
@@ -552,10 +592,13 @@ export class MeetingService {
     return this.get(r.conversationId)?.ownerId === r.userId;
   }
 
-  /** The whole state at one moment (review R1): the view and the whole transcript, masked at this read. */
-  snapshot(conversationId: string): MeetingStreamEvent | undefined {
+  /**
+   * The whole state at one moment (review R1): the view and the whole transcript, masked at this read. `original`
+   * (#287): without the translations — what the model reads (the tool, the turn's note) is the original only.
+   */
+  snapshot(conversationId: string, o: { original?: boolean } = {}): MeetingStreamEvent | undefined {
     const view = this.view(conversationId);
-    const transcript = view && this.transcript(conversationId);
+    const transcript = view && this.transcript(conversationId, undefined, { translations: !o.original });
     return view && transcript ? { view, transcript } : undefined;
   }
 
@@ -568,7 +611,7 @@ export class MeetingService {
     try {
       // Left out only when the reader is refused; a check that cannot be made is a failed read (review r1 P2).
       if (!this.readableBy(r)) return undefined;
-      const snap = this.snapshot(r.conversationId);
+      const snap = this.snapshot(r.conversationId, { original: true });
       if (!snap) throw new Error("meeting gone");
       return meetingNote(snap.view, snap.transcript);
     } catch (e) {
@@ -604,7 +647,7 @@ export class MeetingService {
     }
     let snap: MeetingStreamEvent | undefined;
     try {
-      snap = this.snapshot(r.conversationId);
+      snap = this.snapshot(r.conversationId, { original: true });
     } catch {
       return { ok: false, code: "meeting_unavailable" };
     }
@@ -703,7 +746,22 @@ export class MeetingService {
       pieceSeconds: this.limits.pieceSeconds,
       maxSeconds: MEETING_LIMITS.maxSeconds,
       open: open ? { conversationId: open.id } : null,
+      // #287: whether a Claude meeting of this user could be translated (the page's choice; checked again at the start).
+      translation: this.translator?.accessView(userId, null) ?? {
+        available: false,
+        reason: "meeting_translation_unavailable",
+      },
     };
+  }
+
+  /**
+   * #287: why this user's meeting with these run settings cannot be translated (a fixed code), or undefined. Without
+   * the translation's dependencies: never available.
+   */
+  translationRefusal(userId: string, settings: ChatSettings | null): MeetingCode | undefined {
+    if (!this.translator) return "meeting_translation_unavailable";
+    const a = this.translator.accessView(userId, settings);
+    return a.available ? undefined : ((a.reason ?? "meeting_translation_unavailable") as MeetingCode);
   }
 
   get(conversationId: string): MeetingRow | undefined {
@@ -714,9 +772,20 @@ export class MeetingService {
   create(
     userId: string,
     start: { settings: ChatSettings | null; fallback: boolean; limitedUntil?: number | undefined },
+    langs: {
+      sourceLang?: MeetingSourceLang | undefined;
+      targetLang?: MeetingTargetLang | null | undefined;
+    } = {},
   ): { conversation: ConversationRow; meeting: MeetingRow; token: string } {
     const no = this.refusal(userId);
     if (no) throw new MeetingRefusal(no, no === "meeting_unavailable" ? 503 : 403);
+    const sourceLang = langs.sourceLang ?? "ko";
+    const targetLang = langs.targetLang ?? null;
+    // #287 (확정 사항 1): translation asked for only where it can run — the meeting's Claude connection and Haiku.
+    if (targetLang !== null) {
+      const why = this.translationRefusal(userId, start.settings);
+      if (why) throw new MeetingRefusal(why, 409);
+    }
     if ((this.o.freeBytes ?? freeBytes)(this.o.dataDir) < this.limits.createFreeBytes)
       throw new MeetingRefusal("meeting_disk_full", 507);
     const token = crypto.randomBytes(24).toString("base64url");
@@ -760,11 +829,20 @@ export class MeetingService {
           boot: this.boot,
           createdAt: t,
           updatedAt: t,
+          sourceLang,
+          targetLang,
         };
         this.o.db.insert(meetings).values(meeting).run();
+        // The target from the first line on (T5).
+        if (targetLang !== null)
+          this.o.db
+            .insert(meetingTranslationTargets)
+            .values({ meetingId: conversation.id, fromSeq: 0, fromIndex: 0, targetLang, createdAt: t })
+            .run();
         return { conversation, meeting };
       })
       .immediate();
+    if (targetLang !== null) this.translator?.activate(made.conversation.id);
     logEvent(this.o.log, "info", "meeting.started", { userId, conversationId: made.conversation.id });
     return { ...made, token };
   }
@@ -870,6 +948,15 @@ export class MeetingService {
       errorCode: m.errorCode,
       finalPass: m.finalPass,
       minutes: { runId: m.minutesRunId, artifactId: m.minutesArtifactId, attempt: m.minutesAttempt },
+      translation: {
+        sourceLang: m.sourceLang,
+        targetLang: m.targetLang ?? null,
+        ...(this.translator?.meetingAccessView(m) ?? {
+          available: false,
+          reason: "meeting_translation_unavailable",
+        }),
+        active: this.translator?.isActive(conversationId) ?? false,
+      },
     };
   }
 
@@ -877,36 +964,36 @@ export class MeetingService {
    * The pieces changed after `since` (all without it). The words are scrubbed again as one text in order — a
    * secret registered after they were stored, or said across two pieces, never leaves.
    */
-  transcript(conversationId: string, since?: number): MeetingTranscript | undefined {
-    const m = this.get(conversationId);
-    if (!m) return undefined;
-    const rows = this.pieces(conversationId);
-    const all: Segment[] = rows.flatMap((r) => r.segments ?? []);
-    // (c) of meetings/redact.ts: the stored words and the held ones masked as one text at every read — a database
-    // step that failed or is still to come never shows anything plain.
-    const masked = maskMeeting(
-      all.map((s) => s.text),
-      this.held.get(conversationId),
-    );
-    const clean = masked.stored;
+  transcript(
+    conversationId: string,
+    since?: number,
+    o: { translations?: boolean } = {},
+  ): MeetingTranscript | undefined {
+    const read = this.readMasked(conversationId);
+    if (!read) return undefined;
+    const { m, rows, clean, liveTail } = read;
+    // #287: each line's translation (a display field — the page's only).
+    const shown =
+      o.translations !== false && this.translator
+        ? this.translator.display(m, this.linesOf(m, rows, clean, liveTail))
+        : undefined;
     let i = 0;
     const pieces = rows.map((r) => ({
       seq: r.seq,
       status: r.status,
       version: r.version,
       errorCode: r.errorCode,
-      segments: (r.segments ?? []).map((s) => ({
-        startMs: s.start,
-        endMs: s.end,
-        text: clean[i++]!,
-        speaker: s.speaker,
-      })),
+      segments: (r.segments ?? []).map((s, index) => {
+        const translation = r.status === "done" ? shown?.get(`${r.seq}.${index}`) : undefined;
+        return {
+          startMs: s.start,
+          endMs: s.end,
+          text: clean[i++]!,
+          speaker: s.speaker,
+          ...(translation ? { translation } : {}),
+        };
+      }),
     }));
-    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned).
-    const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
-    const liveTail = renderHeld(masked.held).flatMap((w) =>
-      seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
-    );
     return {
       version: m.transcriptVersion,
       liveTail,
@@ -917,6 +1004,135 @@ export class MeetingService {
           return p;
         }),
     };
+  }
+
+  /**
+   * The stored words and the held ones masked as one text at this read — (c) of meetings/redact.ts: a database step
+   * that failed or is still to come never shows anything plain. The held words with the segment each belongs to.
+   */
+  private readMasked(conversationId: string):
+    | {
+        m: MeetingRow;
+        rows: PieceRow[];
+        clean: string[];
+        liveTail: { seq: number; index: number; text: string }[];
+      }
+    | undefined {
+    const m = this.get(conversationId);
+    if (!m) return undefined;
+    const rows = this.pieces(conversationId);
+    const all: Segment[] = rows.flatMap((r) => r.segments ?? []);
+    const masked = maskMeeting(
+      all.map((s) => s.text),
+      this.held.get(conversationId),
+    );
+    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned).
+    const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
+    const liveTail = renderHeld(masked.held).flatMap((w) =>
+      seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+    );
+    return { m, rows, clean: masked.stored, liveTail };
+  }
+
+  /**
+   * #287: the lines as the translator reads them (the page's speech lines — `meetingLines`' — in order): masked at
+   * this read, whether any of their words is still held, their language.
+   */
+  private linesOf(
+    m: MeetingRow,
+    rows: readonly PieceRow[],
+    clean: readonly string[],
+    liveTail: readonly { seq: number; index: number; text: string }[],
+  ): TranslationLine[] {
+    const held = new Map(liveTail.map((l) => [`${l.seq}.${l.index}`, l.text]));
+    const out: TranslationLine[] = [];
+    let i = 0;
+    for (const r of rows)
+      for (const [index, s] of (r.segments ?? []).entries()) {
+        const stored = clean[i++]!;
+        if (r.status !== "done") continue;
+        const tail = held.get(`${r.seq}.${index}`);
+        const text = stored + (tail ?? "");
+        if (!text) continue;
+        out.push({
+          seq: r.seq,
+          index,
+          text,
+          released: tail === undefined,
+          lang: m.sourceLang === "auto" ? (s.lang ?? null) : m.sourceLang,
+        });
+      }
+    return out;
+  }
+
+  /** #287: the translator's read of a meeting's lines now (undefined: gone). */
+  private translationLines(conversationId: string): TranslationLine[] | undefined {
+    const read = this.readMasked(conversationId);
+    return read && this.linesOf(read.m, read.rows, read.clean, read.liveTail);
+  }
+
+  /**
+   * #287 (확정 사항 3, T5): the translation target from the next line on (null: off) — recording or finishing only;
+   * a target only where translation can run (the meeting's Claude connection and Haiku). The server's boundary is the
+   * first line that does not exist yet: every line shown now (its held words too) keeps the target it had.
+   */
+  setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
+    const before = this.get(conversationId);
+    if (!before) throw new MeetingRefusal("not_found", 404);
+    if (targetLang !== null) {
+      const c = this.o.conversations.get(conversationId);
+      const why = this.translationRefusal(before.ownerId, c ? settingsOf(c) : null);
+      if (why) throw new MeetingRefusal(why, 409);
+    }
+    const t = this.now();
+    const changed = this.o.db.$client
+      .transaction(() => {
+        const m = this.get(conversationId);
+        if (!m) throw new MeetingRefusal("not_found", 404);
+        if (!MEETING_OPEN.has(m.status) || this.ending(m))
+          throw new MeetingRefusal("meeting_not_recording", 409);
+        if ((m.targetLang ?? null) === targetLang) return false;
+        // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
+        let from = { seq: 0, index: 0 };
+        for (const r of this.pieces(conversationId))
+          if (r.segments?.length) from = { seq: r.seq, index: r.segments.length };
+        this.o.db
+          .insert(meetingTranslationTargets)
+          .values({
+            meetingId: conversationId,
+            fromSeq: from.seq,
+            fromIndex: from.index,
+            targetLang,
+            createdAt: t,
+          })
+          .onConflictDoUpdate({
+            target: [
+              meetingTranslationTargets.meetingId,
+              meetingTranslationTargets.fromSeq,
+              meetingTranslationTargets.fromIndex,
+            ],
+            set: { targetLang, createdAt: t },
+          })
+          .run();
+        this.o.db
+          .update(meetings)
+          .set({ targetLang, updatedAt: t })
+          .where(eq(meetings.conversationId, conversationId))
+          .run();
+        return true;
+      })
+      .immediate();
+    if (changed) {
+      if (targetLang !== null) this.translator?.activate(conversationId);
+      this.changed(conversationId);
+      this.wake();
+    }
+    return this.view(conversationId)!;
+  }
+
+  /** #287: waits until no translation batch runs (tests). */
+  async translationIdle(): Promise<void> {
+    await this.translator?.idle();
   }
 
   // ---- receiving ----
@@ -1301,6 +1517,8 @@ export class MeetingService {
   private afterStop(conversationId: string, code: MeetingCode): void {
     // Its held words were stored by the stop's own transaction (committed now).
     this.held.delete(conversationId);
+    // #287 (T4): a stopped meeting is translated no further — its batch stopped, its answer never stored.
+    this.translator?.drop(conversationId);
     if (
       this.current?.meetingId === conversationId &&
       !this.current.final &&
@@ -1402,6 +1620,8 @@ export class MeetingService {
       .immediate();
     if (held && next && this.held.get(id) === held) this.held.set(id, next);
     if (changed) this.o.cleanup?.();
+    // #287 (T3): translations whose source reads differently now are removed (their batches are made again).
+    if (changed) this.translator?.prune(id);
     // The held words' masks may have changed without a row (the live tail): its followers read again.
     this.changed(id);
     return changed;
@@ -1413,6 +1633,12 @@ export class MeetingService {
    * kept); reads mask it meanwhile (c).
    */
   private registered(): void {
+    // #287 (T3): a batch under way whose lines read differently now is stopped, its answer dropped.
+    try {
+      this.translator?.registered();
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
+    }
     for (const [id, held] of [...this.held]) {
       if (!held.parts.length) continue;
       this.changed(id);
@@ -1476,6 +1702,7 @@ export class MeetingService {
     this.keptPending.delete(c.id);
     this.pendingEnds.delete(c.id);
     this.liveMinutes.delete(c.id);
+    this.translator?.drop(c.id);
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
   }
@@ -2077,7 +2304,7 @@ export class MeetingService {
     this.offRegistered();
     clearInterval(this.timer);
     this.current?.stop.abort();
-    await this.slot;
+    await Promise.all([this.slot, this.translator?.close()]);
   }
 
   /** Waits for the worker to have nothing left to do right now (tests): passes, then every step they start. */
@@ -2242,6 +2469,8 @@ export class MeetingService {
       if (this.bootSettled) each(() => this.applyEnds());
       each(() => this.housekeep());
       each(() => this.finalizeStep());
+      // #287: the translation's own jobs (never the audio slot; nothing waits for them).
+      each(() => this.translator?.step());
       // The clean-up whatever else: a meeting's sound never waits for another's step (PR #278 review r2 P2).
       each(() => this.sweep());
     } finally {
@@ -2689,7 +2918,7 @@ export class MeetingService {
       fs.writeFileSync(wav, wavOf(unit), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
-          { env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+          { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
           signal,
         ),
         signal,
@@ -2697,10 +2926,13 @@ export class MeetingService {
       if (!this.stillOn(meetingId, signal)) return;
       fs.rmSync(wav, { force: true });
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", { offsetMs, durationMs });
+      // #287: under 자동 감지, the language Whisper detected for this unit, on each of its segments.
+      const lang = meeting.sourceLang === "auto" ? words.language : undefined;
       segments = placeSegments(words.segments, unitStartMs, unitMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: null,
+        ...(lang ? { lang } : {}),
       }));
     }
 
@@ -2744,7 +2976,7 @@ export class MeetingService {
       fs.writeFileSync(wav, wavOf(tail), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
-          { env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+          { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
           signal,
         ),
         signal,
@@ -2752,10 +2984,12 @@ export class MeetingService {
       if (!this.stillOn(meetingId, signal)) return;
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", {});
       const live = this.get(meetingId)?.liveSpeakers ?? emptySpeakers();
+      const lang = meeting.sourceLang === "auto" ? words.language : undefined;
       segments = placeSegments(words.segments, row.at + cut, unitMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: speakerOf(live.turns, s.start, s.end),
+        ...(lang ? { lang } : {}),
       }));
     }
     this.store(meetingId, row, undefined, segments, { cutMs: null }, true);
