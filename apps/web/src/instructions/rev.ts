@@ -148,6 +148,8 @@ export const PREFS_FIELDS = {
   videoFailed: "stored",
   composeDone: "stored",
   composeFailed: "stored",
+  meetingDone: "stored",
+  meetingFailed: "stored",
   rev: "stored",
 } as const satisfies Record<keyof Prefs, "stored">;
 export const prefsFromGet = newer<Prefs>;

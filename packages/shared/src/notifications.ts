@@ -40,6 +40,10 @@ export const NotificationKind = z.enum([
   "compose_done",
   /** 멀티미디어 합성 failed, timed out or was interrupted — a fixed reason only. */
   "compose_failed",
+  /** 회의록 모드 (#273 stage ④): the minutes are ready — a fixed line, never a word of the meeting. */
+  "meeting_done",
+  /** 회의록 모드: the minutes could not be made — a fixed reason only. */
+  "meeting_failed",
 ]);
 export type NotificationKind = z.infer<typeof NotificationKind>;
 
@@ -82,6 +86,9 @@ export const NotificationPrefs = z
     /** 멀티미디어 합성 notifications (#238 stage 4): "완성" and "실패" — on unless off. */
     composeDone: z.boolean().optional(),
     composeFailed: z.boolean().optional(),
+    /** 회의록 모드 notifications (#273 stage ④): "회의록 완성" and "회의록 실패" — on unless off. */
+    meetingDone: z.boolean().optional(),
+    meetingFailed: z.boolean().optional(),
     /** The settings' revision (+1 on every write, #188 review 9) — in responses; ignored when saving. */
     rev: z.number().int().nonnegative().optional(),
   })
@@ -107,6 +114,8 @@ export const SaveNotificationPrefsRequest = z
     videoFailed: z.boolean(),
     composeDone: z.boolean(),
     composeFailed: z.boolean(),
+    meetingDone: z.boolean(),
+    meetingFailed: z.boolean(),
     /** A page may send back the revision it read; it is ignored (the server counts). */
     rev: z.number().int().nonnegative(),
   })

@@ -87,7 +87,11 @@ export type PublishInput =
   /** 멀티미디어 합성 (#238 stage 4): the composed video is in its card. Fixed words only — never the timeline's texts. */
   | { kind: "compose_done"; url: string; ref?: ResourceRefInput }
   /** 멀티미디어 합성 failed, timed out or was interrupted: a fixed reason only. */
-  | { kind: "compose_failed"; reason: string; url: string; ref?: ResourceRefInput };
+  | { kind: "compose_failed"; reason: string; url: string; ref?: ResourceRefInput }
+  /** 회의록 모드 (#273 stage ④): the minutes are in the conversation. Fixed words only — never a word of the meeting. */
+  | { kind: "meeting_done"; url: string; ref?: ResourceRefInput }
+  /** 회의록 모드: the minutes could not be made — a fixed reason only (`MEETING_FAILED_SHORT`). */
+  | { kind: "meeting_failed"; reason: string; url: string; ref?: ResourceRefInput };
 
 export type ResourceRefInput = { kind: string; id: string };
 
@@ -315,6 +319,20 @@ export function compose(input: PublishInput): Composed {
         kind: input.kind,
         title: "영상 합성",
         body: oneLine(`영상을 합성하지 못했어요 — ${oneLine(input.reason, 40)}`, LINE_MAX),
+        url: safePath(input.url),
+      };
+    case "meeting_done":
+      return {
+        kind: input.kind,
+        title: "회의록",
+        body: "회의록이 완성됐어요. 눌러서 대화에서 보세요.",
+        url: safePath(input.url),
+      };
+    case "meeting_failed":
+      return {
+        kind: input.kind,
+        title: "회의록",
+        body: oneLine(`회의록을 만들지 못했어요 — ${oneLine(input.reason, 40)}`, LINE_MAX),
         url: safePath(input.url),
       };
     case "dreaming_failed":

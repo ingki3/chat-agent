@@ -409,6 +409,9 @@ export const notificationPrefs = sqliteTable("notification_prefs", {
   /** 멀티미디어 합성 (#238 stage 4): "완성" and "실패" notifications — the user may turn each off. */
   composeDone: integer("compose_done", { mode: "boolean" }).notNull().default(true),
   composeFailed: integer("compose_failed", { mode: "boolean" }).notNull().default(true),
+  /** 회의록 모드 (#273 stage ④): "회의록 완성" and "회의록 실패" notifications (on unless off). */
+  meetingDone: integer("meeting_done", { mode: "boolean" }).notNull().default(true),
+  meetingFailed: integer("meeting_failed", { mode: "boolean" }).notNull().default(true),
   /** Revision (#188 review 9): +1 on every write; every response carries it. */
   rev: integer("rev").notNull().default(0),
   updatedAt: integer("updated_at").notNull(),
@@ -1961,7 +1964,10 @@ export const composeJobs = sqliteTable(
  * 회의록 모드 (#273 stage ②): one row per meeting conversation (`conversations.kind = "meeting"`), made with it in one
  * transaction. `recorder_session` is the SHA-256 of the session token the recording tab got (only it uploads).
  * `live_speakers` is the provisional speaker state of the last windows (numbers only: global labels and their turns).
- * `minutes_run_id`, `minutes_artifact_id` and `final_file_id` are for the final pass and the minutes (stage ④). One
+ * Stage ④: `final_pass` — the final speaker pass over the whole recording (`final`, or `kept` when it could not run;
+ * null until then), `minutes_attempt` (+1 for every 회의록 다시 만들기), `minutes_run_id` (the attempt's run, linked in
+ * the transaction that begins it), `minutes_artifact_id` (its one markdown artifact, once `done`); `final_file_id` is
+ * not used (no transcript file is made). One
  * meeting recording per user (`meetings_open_owner_idx`); the server allows one recording at a time (MeetingService).
  */
 export const meetings = sqliteTable(
@@ -1997,6 +2003,8 @@ export const meetings = sqliteTable(
       tried?: number;
       turns: { speaker: number; start: number; end: number }[];
     }>(),
+    finalPass: text("final_pass", { enum: ["final", "kept"] }),
+    minutesAttempt: integer("minutes_attempt").notNull().default(0),
     minutesRunId: text("minutes_run_id"),
     minutesArtifactId: text("minutes_artifact_id"),
     finalFileId: text("final_file_id"),

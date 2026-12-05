@@ -522,6 +522,8 @@ export class MeetingService {
           lastPieceAt: t,
           transcriptVersion: 0,
           liveSpeakers: null,
+          finalPass: null,
+          minutesAttempt: 0,
           minutesRunId: null,
           minutesArtifactId: null,
           finalFileId: null,

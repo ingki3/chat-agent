@@ -444,6 +444,8 @@ export class NotificationService {
           videoFailed: row.videoFailed,
           composeDone: row.composeDone,
           composeFailed: row.composeFailed,
+          meetingDone: row.meetingDone,
+          meetingFailed: row.meetingFailed,
           rev: row.rev,
         }
       : {
@@ -459,6 +461,8 @@ export class NotificationService {
           videoFailed: true,
           composeDone: true,
           composeFailed: true,
+          meetingDone: true,
+          meetingFailed: true,
           rev: 0,
         };
   }
@@ -475,7 +479,9 @@ export class NotificationService {
       | "video_done"
       | "video_failed"
       | "compose_done"
-      | "compose_failed",
+      | "compose_failed"
+      | "meeting_done"
+      | "meeting_failed",
   ): boolean {
     const p = this.prefs(userId);
     if (kind === "memory_proposal") return p.memoryProposals !== false;
@@ -489,6 +495,9 @@ export class NotificationService {
     // 멀티미디어 합성 (#238 stage 4): "완성" and "실패", each its own switch.
     if (kind === "compose_done") return p.composeDone !== false;
     if (kind === "compose_failed") return p.composeFailed !== false;
+    // 회의록 모드 (#273 stage ④): "회의록 완성" and "회의록 실패", each its own switch.
+    if (kind === "meeting_done") return p.meetingDone !== false;
+    if (kind === "meeting_failed") return p.meetingFailed !== false;
     return p.memoryFailed !== false;
   }
 
@@ -508,6 +517,8 @@ export class NotificationService {
       videoFailed: p.videoFailed ?? before.videoFailed ?? true,
       composeDone: p.composeDone ?? before.composeDone ?? true,
       composeFailed: p.composeFailed ?? before.composeFailed ?? true,
+      meetingDone: p.meetingDone ?? before.meetingDone ?? true,
+      meetingFailed: p.meetingFailed ?? before.meetingFailed ?? true,
       updatedAt: this.now(),
     };
     // The revision goes up with every write, in the same statement (#188 review 9).
