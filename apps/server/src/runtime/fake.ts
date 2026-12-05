@@ -754,6 +754,11 @@ export class FakeRuntime implements RuntimeAdapter {
       usesTools?: boolean;
       /** Runs get our MCP server (for `call` steps) while the connection test stays scripted (FAKE_RUNTIME=1). */
       runTools?: boolean;
+      /**
+       * 회의록 모드 (#273 stage ④, FAKE_MEETING_HOLD=1 — the e2e run): the minutes request waits at this gate first,
+       * until a `/release <name>` (the page is seen while the minutes are written).
+       */
+      minutesGate?: string;
       /** Act like a real runtime that needs a connection (#17). */
       needsConnection?: boolean;
       /** `canSwitchModelInSession` (default true): false = a model change needs a fresh session (#45). */
@@ -854,6 +859,8 @@ export class FakeRuntime implements RuntimeAdapter {
           { ...input, text: typedText(input.text), model: input.model || state.model },
           state.memory,
         );
+        if (this.opts.minutesGate && typedText(input.text).trim() === MEETING_MINUTES_PROMPT)
+          steps.unshift({ gate: this.opts.minutesGate });
         async function* events(): AsyncGenerator<RuntimeEvent> {
           let seq = 0;
           const outputs: unknown[] = [];

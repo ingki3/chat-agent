@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AudioEnv, AudioState } from "../audio/packages.js";
 import { workFolders, type AudioRunner } from "../audio/runner.js";
+import { waitGate } from "../runtime/fake.js";
 import { RATE, readWavPcm, wavOf } from "./pcm.js";
 
 /**
@@ -30,7 +31,11 @@ function tone(seconds: number): Buffer {
   return pcm;
 }
 
-export function fixtureMeetingRunner(seconds: number): AudioRunner {
+/**
+ * `hold` (FAKE_MEETING_HOLD=1, the e2e run — #273 stage ④): the final speaker pass (the whole meeting's `full.wav`)
+ * waits at the `meeting-final` gate until a `/release meeting-final` message, or until its step is stopped.
+ */
+export function fixtureMeetingRunner(seconds: number, o: { hold?: boolean } = {}): AudioRunner {
   let units = 0;
   const lengthOf = (wav: string) => (readWavPcm(wav)?.length ?? 0) / (RATE * 2);
   return {
@@ -50,7 +55,9 @@ export function fixtureMeetingRunner(seconds: number): AudioRunner {
         ],
       };
     },
-    async diarize(job) {
+    async diarize(job, signal) {
+      if (o.hold && path.basename(job.wav) === "full.wav")
+        await waitGate("meeting-final", signal ?? new AbortController().signal);
       const len = lengthOf(job.wav);
       return {
         ok: true,
