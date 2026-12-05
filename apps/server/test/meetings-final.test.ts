@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MEETING_MINUTES_PROMPT,
@@ -865,21 +866,59 @@ describe("what goes wrong (lock L3, reviews R3, R5)", () => {
     }
   });
 
-  it("R3: a runner that ends late (the switch off) — its step folder goes once it returns", async () => {
+  it("R3 (review r1 P1): a runner that never answers — past its limit kept at once, the minutes made, nothing left", async () => {
+    // Nemotron's process ignores the stop and is still not back when everything else is over.
+    const t = await start({
+      script: { finalBlock: new Promise<void>(() => {}), late: true },
+      limits: { stepTimeoutMs: 40 },
+    });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const end = await t.settle(id);
+    expect(end).toMatchObject({ status: "done", finalPass: "kept" });
+    expect(t.calls.full).toHaveLength(1);
+    expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+    expect(fs.existsSync(t.calls.full[0]!.workdir)).toBe(false);
+  });
+
+  it("R3 (review r1 P1): the switch off under a runner that ends late — its folder and step folder go on the next pass", async () => {
     let release!: () => void;
     const t = await start({ script: { finalBlock: new Promise<void>((r) => (release = r)), late: true } });
     const m = await recorded(t, [1]);
     const id = m.conversation.id;
-    const run = t.idle();
     await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
     t.app.meetings!.setEnabled(false);
-    expect(fs.existsSync(folder(t, id))).toBe(false);
-    expect(scratch(t)).toHaveLength(1);
+    // Not waiting for the runner: the passes and the clean-up go on.
+    await t.idle();
+    expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+    expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+    expect(notes(t, "meeting_failed")).toHaveLength(1);
+    // Its answer, when it finally comes, is dropped.
     release();
-    await run;
+    await t.idle();
+    expect(row(t, id)).toMatchObject({ status: "failed", finalPass: "kept" });
+    expect(scratch(t)).toEqual([]);
+  });
+
+  it("review r1 P2: the step folder's own first removal refused — the pass's result stays final; the sweep removes it", async () => {
+    const t = await start();
+    let refuse = false;
+    const real = fs.rmSync;
+    const spy = vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+      if (refuse && String(p).includes("meeting-scratch"))
+        throw Object.assign(new Error("EBUSY (test)"), { code: "EBUSY" });
+      return real(p, o);
+    });
+    closers.push(() => spy.mockRestore());
+    const m = await recorded(t, [1], { before: () => void (refuse = true) });
+    const id = m.conversation.id;
+    await t.idle();
+    expect(row(t, id).finalPass).toBe("final");
+    expect(scratch(t).length).toBeGreaterThan(0);
+    refuse = false;
     await t.idle();
     expect(scratch(t)).toEqual([]);
-    expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+    expect((await t.settle(id))?.status).toBe("done");
   });
 
   it("a restart during the pass: failed (meeting_interrupted), kept, the sound gone, notified", async () => {
@@ -965,6 +1004,174 @@ describe("the live stream at the end (review R12)", () => {
     expect(s.events.at(-1)!.event).toBe("end");
     expect(s.last()).toEqual({ view: await t.view(id), transcript: await t.transcript(id) });
     expect(s.last().view.status).toBe("done");
+  });
+});
+
+describe("review r1 (PR #278)", () => {
+  it("P1: at start each unfinished meeting is judged on its own; one whose end cannot be written never gets a pass or minutes", async () => {
+    const t = await start();
+    const ids = [0, 1, 2, 3].map(() => t.app.meetings!.recordStopped(owner(t)));
+    const [a, b, c, d] = ids as [string, string, string, string];
+    await t.app.close();
+    closers.pop();
+    // a: an earlier build's `ended`; b: finalizing, its pass in (minutes would begin); c: finalizing before its pass
+    // (Nemotron would run), with its sound; d: an earlier build's `ended`, started last.
+    const set = (id: string, v: Partial<typeof meetingsTable.$inferInsert>, startedAt: number) =>
+      t.db
+        .update(meetingsTable)
+        .set({ ...v, startedAt, errorCode: null })
+        .where(eq(meetingsTable.conversationId, id))
+        .run();
+    set(a, { status: "ended", finalPass: null }, 1);
+    set(b, { status: "finalizing", finalPass: "final" }, 2);
+    set(c, { status: "finalizing", finalPass: null }, 3);
+    set(d, { status: "ended", finalPass: null }, 4);
+    fs.mkdirSync(path.join(t.dataDir, "meetings", c), { recursive: true });
+    fs.writeFileSync(path.join(t.dataDir, "meetings", c, "pcm-1.raw"), Buffer.alloc(32));
+    // The database refuses every write of a, b and c for now.
+    t.db.$client.exec(
+      `CREATE TEMP TRIGGER reject_r1 BEFORE UPDATE ON meetings WHEN old.conversation_id IN ('${a}','${b}','${c}') BEGIN SELECT RAISE(ABORT, 'test: refused'); END;`,
+    );
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    await later.idle();
+    // d ended although a came first and failed.
+    expect(row(later, d)).toMatchObject({
+      status: "failed",
+      errorCode: "meeting_interrupted",
+      finalPass: "kept",
+    });
+    expect([row(later, a).status, row(later, b).status, row(later, c).status]).toEqual([
+      "ended",
+      "finalizing",
+      "finalizing",
+    ]);
+    // Nothing of theirs began: no Nemotron, no minutes run; c's sound is gone all the same.
+    expect(later.calls.full).toHaveLength(0);
+    expect(t.db.$client.prepare("select count(*) as n from runs").get()).toEqual({ n: 0 });
+    expect(fs.existsSync(path.join(t.dataDir, "meetings", c))).toBe(false);
+    // The database takes writes again: the next pass ends them as the start would have.
+    t.db.$client.exec("DROP TRIGGER temp.reject_r1");
+    await later.idle();
+    for (const id of [a, b, c])
+      expect(row(later, id)).toMatchObject({ status: "failed", errorCode: "meeting_interrupted" });
+    expect(row(later, c).finalPass).toBe("kept");
+    expect(later.calls.full).toHaveLength(0);
+    expect(t.db.$client.prepare("select count(*) as n from runs").get()).toEqual({ n: 0 });
+    expect(notes(later, "meeting_failed")).toHaveLength(4);
+  });
+
+  it("P2: each PCM file at its real size — a last piece's extra sample kept, an overlap cut from the later piece's front", async () => {
+    const one = pcmOf([[100, 1000]]);
+    const extra = Buffer.concat([pcmOf([[200, 1000]]), pcmOf([[201, 1]]).subarray(0, 2)]);
+    expect(extra.length).toBe(32_002);
+    // The last piece one sample longer than its counted second: all of it in the WAV.
+    {
+      const t = await start();
+      const m = await t.create();
+      await t.upload(m, 1, Buffer.concat([piece([[100, 1000]])]));
+      await t.idle();
+      await t.upload(m, 2, Buffer.concat([piece([]), extra]));
+      await t.idle();
+      await t.finish(m, 2);
+      await t.idle();
+      const full = t.calls.full[0]!;
+      expect([full.pcm.length, full.declared]).toEqual([32_000 + 32_002, 32_000 + 32_002]);
+      expect(full.pcm.subarray(0, 32_000).equals(one)).toBe(true);
+      expect(full.pcm.subarray(32_000).equals(extra)).toBe(true);
+      expect(row(t, m.conversation.id).finalPass).toBe("final");
+      while (closers.length) await closers.pop()!();
+    }
+    // The first piece one sample longer: the second starts where its counted time says; the overlap is cut from its
+    // front, never from the first.
+    {
+      const t = await start();
+      const m = await t.create();
+      await t.upload(m, 1, Buffer.concat([piece([]), extra]));
+      await t.idle();
+      await t.upload(m, 2, piece([[100, 1000]]));
+      await t.idle();
+      await t.finish(m, 2);
+      await t.idle();
+      const full = t.calls.full[0]!;
+      expect(full.pcm.length).toBe(64_000);
+      expect(full.pcm.subarray(0, 32_002).equals(extra)).toBe(true);
+      expect(full.pcm.subarray(32_002).equals(one.subarray(2))).toBe(true);
+    }
+  });
+
+  it("P2: a PCM file much longer than its counted length (damaged) — kept, never pushing the next piece out", async () => {
+    const t = await start();
+    const m = await recorded(t, [1, 2], {
+      short: true,
+      before: (id) => fs.writeFileSync(path.join(folder(t, id), "pcm-1.raw"), Buffer.alloc(msBytes(4000), 1)),
+    });
+    expect(await t.settle(m.conversation.id)).toMatchObject({ status: "done", finalPass: "kept" });
+    expect(t.calls.full).toHaveLength(0);
+  });
+
+  it("P2: an earlier attempt resent after the next one is done — the meeting as it is (200); the current one done: 409", async () => {
+    const t = await start({ runtime: runtimeWith((n) => (n === 1 ? [{ fail: "boom" }] : [md("회의록")])) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.settle(id);
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 });
+    expect(await t.settle(id)).toMatchObject({ status: "done", minutesAttempt: 1 });
+    const late = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 });
+    expect([
+      late.statusCode,
+      late.json<MeetingView>().status,
+      late.json<MeetingView>().minutes?.attempt,
+    ]).toEqual([200, "done", 1]);
+    const now = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 1 });
+    expect([now.statusCode, now.json().error]).toEqual([409, "meeting_minutes_conflict"]);
+  });
+
+  it("P3: the final commit raises the version once even when no speaker changes; unchanged pieces keep theirs", async () => {
+    let release!: () => void;
+    // One voice everywhere: the live windows and the whole recording agree.
+    const t = await start({
+      script: { speakers: { 100: 0, 101: 0 }, finalBlock: new Promise<void>((r) => (release = r)) },
+    });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const run = t.idle();
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    const before = row(t, id).transcriptVersion;
+    const pieces = t.app.meetings!.pieces(id).map((p) => [p.seq, p.version]);
+    release();
+    await run;
+    expect(row(t, id)).toMatchObject({ finalPass: "final", transcriptVersion: before + 1 });
+    expect(t.app.meetings!.pieces(id).map((p) => [p.seq, p.version])).toEqual(pieces);
+    expect((await t.view(id)).version).toBe(before + 1);
+  });
+
+  it("P3: the FakeRuntime reads every page of a long transcript before it makes the minutes", async () => {
+    const long = (mark: string) => `${mark} ${"가".repeat(1800)}`;
+    const t = await start({
+      script: {
+        texts: {
+          100: long("첫표식"),
+          101: long("둘"),
+          200: long("셋"),
+          201: long("넷"),
+          300: long("다섯"),
+          301: long("끝표식"),
+        },
+      },
+    });
+    const m = await recorded(t, [1, 2, 3]);
+    const id = m.conversation.id;
+    const end = await t.settle(id);
+    expect(end?.status).toBe("done");
+    // The transcript is more than one page for the tool.
+    const first = t.app.meetings!.readTool({ userId: owner(t), conversationId: id }, {});
+    expect((first as { output: { next?: unknown } }).output.next).toBeDefined();
+    const a = t.app.artifacts!.get(end!.minutesArtifactId!)!;
+    const content = t.app.artifacts!.version(a.id, a.latestVersion)!.content;
+    expect(content).toMatch(/대본 [2-9]쪽/);
+    expect(content).toContain("첫표식");
+    expect(content).toContain("끝표식");
   });
 });
 

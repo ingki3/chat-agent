@@ -8,6 +8,8 @@ import {
   followMinutes,
   MeetingPanel,
   meetingStatusText,
+  minutesMoved,
+  minutesState,
   retryMinutes,
   transcriptHead,
 } from "../src/meeting/Meeting.js";
@@ -111,6 +113,21 @@ it("done: 회의록 보기 opens the artifact's page; failed: the reason and 회
   expect(render(view({ status: "failed", errorCode: "meeting_interrupted" }))).toContain(
     "정리하는 동안 서버가 다시 시작되어 회의록을 만들지 못했어요.",
   );
+});
+
+it("read again only when the end moves while the page follows — never for the first state seen (review r1)", () => {
+  const waiting = minutesState(view({ finalPass: "final" }));
+  const writing = minutesState(
+    view({ finalPass: "final", minutes: { runId: "r1", artifactId: null, attempt: 0 } }),
+  );
+  const done = minutesState(view({ status: "done", minutes: { runId: "r1", artifactId: "a", attempt: 0 } }));
+  // A page opened on a meeting already done (or writing): it has just read the conversation.
+  expect([minutesMoved(null, done), minutesMoved(null, writing)]).toEqual([false, false]);
+  expect(minutesMoved(waiting, writing)).toBe(true);
+  expect(minutesMoved(writing, done)).toBe(true);
+  expect(minutesMoved(done, done)).toBe(false);
+  expect(minutesMoved(minutesState(view({ status: "recording" })), waiting)).toBe(false);
+  expect(minutesMoved(writing, minutesState(view({ status: "failed" })))).toBe(true);
 });
 
 it("the minutes run is followed as any reply: the conversation's run and messages read again", () => {
