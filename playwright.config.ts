@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defineConfig, devices } from "@playwright/test";
@@ -15,6 +16,44 @@ const HEAVY = /@heavy/;
  */
 const HEAVY_DEPS = process.env.E2E_HEAVY_ALONE === "1" ? ["setup"] : ["desktop", "mobile"];
 
+/**
+ * 회의록 모드's meeting-tab capture (#277, e2e/meeting-tab.spec.ts): a browser of its own. The full Chromium (the
+ * headless shell refuses tab capture), the tab chosen by its title (no picker), the microphone a synthetic tone file
+ * (never the fake device's picker answer — with it, a share would be a fake screen). Playwright's `--mute-audio`
+ * silences the captured tab too: it is dropped, and `--disable-audio-output` keeps every sound off the speakers.
+ */
+const MEETING_TAB_TITLE = "MEETING-TAB-E2E";
+const MEETING_TAB_SPEC = /meeting-tab\.spec\.ts/;
+const FAKE_MIC = path.join(os.tmpdir(), "agentlee-e2e-mic-330hz-v1.wav");
+/** Five minutes of a 330 Hz tone at -10 dBFS, 16 kHz mono (made once; every run of the project reads the same file). */
+function fakeMic(): string {
+  const rate = 16_000;
+  const n = rate * 300;
+  const size = 44 + n * 2;
+  if (fs.existsSync(FAKE_MIC) && fs.statSync(FAKE_MIC).size === size) return FAKE_MIC;
+  const b = Buffer.alloc(size);
+  b.write("RIFF", 0);
+  b.writeUInt32LE(size - 8, 4);
+  b.write("WAVE", 8);
+  b.write("fmt ", 12);
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20);
+  b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(rate, 24);
+  b.writeUInt32LE(rate * 2, 28);
+  b.writeUInt16LE(2, 32);
+  b.writeUInt16LE(16, 34);
+  b.write("data", 36);
+  b.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++)
+    b.writeInt16LE(Math.round(10_362 * Math.sin((2 * Math.PI * 330 * i) / rate)), 44 + i * 2);
+  // Written whole, then moved into place: a worker reading it never sees half a file.
+  const tmp = `${FAKE_MIC}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, b);
+  fs.renameSync(tmp, FAKE_MIC);
+  return FAKE_MIC;
+}
+
 // Runs against the production build (pnpm build first). One port for UI + API, as in production.
 export default defineConfig({
   testDir: "e2e",
@@ -26,8 +65,20 @@ export default defineConfig({
   projects: [
     // Creates the admin through the first-run screen and the family accounts; everything else depends on it.
     { name: "setup", testMatch: /first-run\.setup\.ts/, use: { ...devices["Desktop Chrome"] } },
-    { name: "desktop", use: { ...devices["Desktop Chrome"] }, dependencies: ["setup"], grepInvert: HEAVY },
-    { name: "mobile", use: { ...devices["Pixel 7"] }, dependencies: ["setup"], grepInvert: HEAVY },
+    {
+      name: "desktop",
+      use: { ...devices["Desktop Chrome"] },
+      dependencies: ["setup"],
+      grepInvert: HEAVY,
+      testIgnore: MEETING_TAB_SPEC,
+    },
+    {
+      name: "mobile",
+      use: { ...devices["Pixel 7"] },
+      dependencies: ["setup"],
+      grepInvert: HEAVY,
+      testIgnore: MEETING_TAB_SPEC,
+    },
     // Tests tagged @heavy keep the one server busy for seconds (e.g. a reply with 30 real citation calls, #150):
     // they run after everything else, so the timing-sensitive specs (streaming, scrolling) never share the server
     // with them.
@@ -36,12 +87,35 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"] },
       dependencies: HEAVY_DEPS,
       grep: HEAVY,
+      testIgnore: MEETING_TAB_SPEC,
     },
     {
       name: "mobile-heavy",
       use: { ...devices["Pixel 7"] },
       dependencies: HEAVY_DEPS,
       grep: HEAVY,
+      testIgnore: MEETING_TAB_SPEC,
+    },
+    // The meeting-tab capture (#277): after desktop and mobile as the heavy ones (it never shares the server's one
+    // recording with e2e/meeting.spec.ts); in CI, in a job of its own (E2E_HEAVY_ALONE=1, ci.yml).
+    {
+      name: "meeting-tab",
+      testMatch: MEETING_TAB_SPEC,
+      dependencies: HEAVY_DEPS,
+      use: {
+        ...devices["Desktop Chrome"],
+        channel: "chromium",
+        launchOptions: {
+          ignoreDefaultArgs: ["--mute-audio"],
+          args: [
+            "--disable-audio-output",
+            "--autoplay-policy=no-user-gesture-required",
+            `--auto-select-tab-capture-source-by-title=${MEETING_TAB_TITLE}`,
+            "--use-fake-device-for-media-stream",
+            `--use-file-for-fake-audio-capture=${fakeMic()}%noloop`,
+          ],
+        },
+      },
     },
   ],
   webServer: {

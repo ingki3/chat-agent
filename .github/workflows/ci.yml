@@ -151,6 +151,8 @@ jobs:
           - { id: "3-of-3", args: "--project=desktop --project=mobile --shard=3/3" }
           # The @heavy tests on a server of their own (they never share it with the timing-sensitive specs, #150).
           - { id: "heavy", args: "--project=desktop-heavy --project=mobile-heavy", heavy_alone: "1" }
+          # 회의록 모드's meeting-tab capture (#277): the full Chromium this job installs, a server of its own.
+          - { id: "meeting-tab", args: "--project=meeting-tab", heavy_alone: "1" }
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
