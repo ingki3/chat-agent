@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   AUDIO_LIMITS,
+  MEETING_FAILED_SHORT,
   MEETING_LIMITS,
+  MEETING_MINUTES_PROMPT,
   MEETING_MAX_PIECES,
   MEETING_OPEN,
   MEETING_STREAMS_PER_MEETING,
@@ -17,7 +19,7 @@ import {
   type MeetingView,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
-import { meetingPieces, meetings } from "../db/schema.js";
+import { artifacts, meetingPieces, meetings } from "../db/schema.js";
 import type { SettingsStore } from "../db/settings-store.js";
 import type { ConversationRow, ConversationStore } from "../conversations/store.js";
 import type { AudioState } from "../audio/packages.js";
@@ -26,12 +28,23 @@ import { workFolders } from "../audio/runner.js";
 import { freeBytes } from "../audio/service.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { removeTree, writeInputCopy } from "../python/service.js";
+import { RunAccessDenied } from "../connections/access.js";
+import type { PublishInput } from "../notifications/compose.js";
+import {
+  IdempotencyConflictError,
+  NotConversationOwnerError,
+  RunBusyError,
+  ShuttingDownError,
+  type RunManager,
+  type RunRow,
+} from "../runtime/runs.js";
 import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
 import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
-import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "./pcm.js";
+import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wavOf } from "./pcm.js";
+import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 import {
   answerMeetingTool,
@@ -143,7 +156,11 @@ const DEFAULT_LIMITS: MeetingLimits = {
 export type MeetingServiceOptions = {
   db: Db;
   dataDir: string;
-  conversations: Pick<ConversationStore, "create" | "get" | "onDeleted">;
+  conversations: Pick<ConversationStore, "create" | "get" | "onDeleted" | "append">;
+  /** Stage ④: the run manager — the minutes are a standard run (`begin`), followed by its row. */
+  runs?: Pick<RunManager, "begin" | "get" | "active" | "interrupt">;
+  /** Stage ④: the notifications (bound late, as every publishing point's). */
+  notifications?: () => MeetingNotifier | undefined;
   runner: AudioRunner;
   /** The app's pinned audio set (packages and models), as `audio_transcribe` uses it. */
   state: () => AudioState;
@@ -166,6 +183,22 @@ export type MeetingServiceOptions = {
   cleanup?: () => void;
 };
 
+/** What a meeting's end needs of the notifications (`NotificationService`). */
+export type MeetingNotifier = {
+  wants?(userId: string, kind: "meeting_done" | "meeting_failed"): boolean;
+  publish(userId: string, input: PublishInput, opts?: { dedupeKey?: string }): unknown;
+};
+
+/**
+ * The minutes run's idempotency key (review R1): in a space no client key can name (`/` is outside the
+ * `Idempotency-Key` pattern), one per meeting and attempt.
+ */
+export const minutesKey = (conversationId: string, attempt: number) =>
+  `meeting-minutes/${conversationId}/${attempt}`;
+
+/** Thrown inside `begin`'s transaction when the minutes run could not be linked to its meeting (all rolled back). */
+class MinutesNotLinked extends Error {}
+
 const OPEN = ["recording", "finishing"] as const;
 const TERMINAL: ReadonlySet<MeetingPieceStatus> = new Set(["done", "failed", "missing", "discarded"]);
 const sha = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
@@ -185,6 +218,36 @@ type Job =
   | { kind: "piece"; meeting: MeetingRow; row: Placed; prev: Placed | undefined }
   | { kind: "flush"; meeting: MeetingRow; row: Placed }
   | { kind: "speakers"; meeting: MeetingRow; row: Placed };
+/** Stage ④: the final speaker pass of a meeting `finalizing` with no `final_pass` yet (its own kind of step). */
+type FinalJob = { kind: "final"; meeting: MeetingRow };
+
+/** One placed piece of the whole meeting's WAV: its decoded PCM file goes once, at `start` (bytes of samples). */
+export type FinalPart = { seq: number; start: number; bytes: number };
+
+/**
+ * Where each transcribed piece's PCM goes in the whole meeting's WAV (#273 stage ④, review R6) — the timeline of
+ * `placed()`: every `done` piece with a decoded length once, at `msBytes(at)`; failed, missing and other pieces are
+ * silence. `total` is the end of the last placed piece (a missing one at the end counts at its nominal length).
+ * Overlaps (rounding) are cut from the front of the later piece when the file is written; gaps are zeros.
+ */
+export function finalLayout(
+  rows: readonly { seq: number; status: MeetingPieceStatus; at: number; durationMs: number | null }[],
+  nominalMs: number,
+): { parts: FinalPart[]; total: number } {
+  let total = 0;
+  const parts: FinalPart[] = [];
+  for (const r of rows) {
+    total = Math.max(total, msBytes(r.at + (r.durationMs ?? nominalMs)));
+    if (r.status === "done" && r.durationMs !== null)
+      parts.push({ seq: r.seq, start: msBytes(r.at), bytes: msBytes(r.durationMs) });
+  }
+  return { parts, total };
+}
+
+/** The whole WAV is written in blocks of this many bytes (never held whole — review R7). */
+const WAV_BLOCK = 1024 * 1024;
+/** A piece's PCM may be this much shorter than its counted length (the ms rounding) — more is a damaged file. */
+const PCM_SLACK = msBytes(1);
 
 /** Files of one meeting: its pieces as they came, and their decoded PCM. */
 const pieceFile = (dir: string, seq: number) => path.join(dir, `piece-${seq}.webm`);
@@ -277,6 +340,14 @@ export class MeetingService {
   private readonly mustStop = new Map<string, { code: MeetingCode; row?: Placed }>();
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
+  /** The step folder of the step under way (the sweep leaves it). */
+  private workdirNow: string | undefined;
+  private sweepFailed = false;
+  /**
+   * Stage ④ (review R5): meetings whose final pass ran but whose result could not be written — `kept` is written again
+   * on the next passes; Nemotron never runs again for them.
+   */
+  private readonly keptPending = new Set<string>();
   /** Pages following a meeting live (stage ③), oldest first — at most `MEETING_STREAMS_PER_MEETING` each. */
   private readonly followers = new Map<string, MeetingFollower[]>();
   /** A change told to a meeting's followers within 50 ms of the first one (one read for a burst). */
@@ -306,6 +377,8 @@ export class MeetingService {
     if (on) return;
     this.closeFollowers();
     for (const m of this.working()) this.stop(m.conversationId, "meeting_switched_off");
+    // Stage ④ (L3): a pass or minutes under way end `failed` — its step and its minutes run stopped, its sound gone.
+    for (const m of this.finalizing()) this.failFinalizing(m, "meeting_switched_off");
   }
 
   // ---- stage ③: reading it live (the stream, the tool, the turn's note) ----
@@ -541,10 +614,11 @@ export class MeetingService {
   }
 
   /**
-   * A meeting conversation whose recording is already over (`stopped`, nothing to transcribe) — the permission
-   * tests' fixture, and a record for tests of the reads. Its conversation's id.
+   * A meeting conversation whose recording is already over (`stopped`, nothing to transcribe — or, stage ④, `failed`
+   * minutes with provisional speakers) — the permission tests' fixture, and a record for tests of the reads. Its
+   * conversation's id.
    */
-  recordStopped(userId: string): string {
+  recordStopped(userId: string, end: "stopped" | "failed" = "stopped"): string {
     const t = this.now();
     return this.o.db.$client.transaction(() => {
       const c = this.o.conversations.create(userId, { title: "회의", kind: "meeting" });
@@ -553,12 +627,13 @@ export class MeetingService {
         .values({
           conversationId: c.id,
           ownerId: userId,
-          status: "stopped",
+          status: end,
           recorderSession: sha(crypto.randomBytes(24).toString("base64url")),
           startedAt: t,
           endedAt: t,
           lastPieceAt: t,
-          errorCode: "meeting_stopped_by_user",
+          errorCode: end === "stopped" ? "meeting_stopped_by_user" : "meeting_minutes_failed",
+          ...(end === "failed" ? { finalPass: "kept" as const } : {}),
           boot: this.boot,
           createdAt: t,
           updatedAt: t,
@@ -637,6 +712,8 @@ export class MeetingService {
       transcribedUntilMs: until,
       version: m.transcriptVersion,
       errorCode: m.errorCode,
+      finalPass: m.finalPass,
+      minutes: { runId: m.minutesRunId, artifactId: m.minutesArtifactId, attempt: m.minutesAttempt },
     };
   }
 
@@ -895,7 +972,8 @@ export class MeetingService {
     this.held.delete(conversationId);
     if (this.current?.meetingId === conversationId && !this.current.stop.signal.aborted)
       this.current.stop.abort();
-    this.discardFiles(conversationId);
+    // Stage ④ (L8): a stopped meeting keeps no sound at all — its folder goes now (the sweep tries again).
+    this.removeFolder(conversationId);
     this.changed(conversationId);
     logEvent(this.o.log, "info", "meeting.stopped", { conversationId, meetingCode: code });
   }
@@ -1043,21 +1121,6 @@ export class MeetingService {
       .run();
   }
 
-  /** The discarded pieces' files go (their sound was never transcribed and never will be). */
-  private discardFiles(conversationId: string): void {
-    let dir: string;
-    try {
-      dir = storagePaths(this.o.dataDir).meetingDir(conversationId);
-    } catch {
-      return;
-    }
-    for (const r of this.pieces(conversationId))
-      if (r.status === "discarded") {
-        fs.rmSync(pieceFile(dir, r.seq), { force: true });
-        fs.rmSync(pcmFile(dir, r.seq), { force: true });
-      }
-  }
-
   /** The next transcript version (inside the caller's transaction). */
   private bump(conversationId: string): number {
     const r = this.o.db.$client
@@ -1074,6 +1137,7 @@ export class MeetingService {
     if (c.kind !== "meeting") return;
     this.closeFollowers(c.id);
     this.held.delete(c.id);
+    this.keptPending.delete(c.id);
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
   }
@@ -1085,6 +1149,506 @@ export class MeetingService {
     } catch {
       return false;
     }
+  }
+
+  // ---- stage ④: the end — the final speaker pass, the minutes, the notification ----
+
+  /** Meetings `finalizing`, oldest first. */
+  private finalizing(): MeetingRow[] {
+    return this.o.db
+      .select()
+      .from(meetings)
+      .where(eq(meetings.status, "finalizing"))
+      .orderBy(asc(meetings.startedAt))
+      .all();
+  }
+
+  /**
+   * The minutes' side of every `finalizing` meeting, on every pass (synchronous, the one path for the first attempt
+   * and every 회의록 다시 만들기 — lock L6): the switch off → `failed`; the final pass not written yet → nothing (the
+   * worker's step), or its `kept` written again; no run yet → the minutes run begun once no reply runs here; a run →
+   * its end judged (L5). One meeting's failure never stops the others.
+   */
+  private finalizeStep(): void {
+    let rows: MeetingRow[];
+    try {
+      rows = this.finalizing();
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
+      return;
+    }
+    for (const m of rows) {
+      try {
+        if (!this.o.switch.enabled()) this.failFinalizing(m, "meeting_switched_off");
+        else if (m.finalPass === null) {
+          if (this.keptPending.has(m.conversationId)) this.keepSpeakers(m.conversationId);
+        } else if (!this.o.runs) continue;
+        else if (m.minutesRunId === null) this.beginMinutes(m);
+        else this.judgeMinutes(m);
+      } catch (e) {
+        logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: m.conversationId, err: e });
+      }
+    }
+  }
+
+  /**
+   * The minutes run (lock L4, L6): a standard run begun the way a scheduled run is — the server's fixed request as the
+   * user message, a pending reply, the server-only idempotency key of this attempt (review R1) — and linked to the
+   * meeting inside `begin`'s own transaction (review R2: no link, nothing at all). No skill scope (the meeting's tool
+   * reads only an unscoped run). A reply running here: tried again on the next pass (`begin` decides — review R13).
+   */
+  private beginMinutes(m: MeetingRow): void {
+    const runs = this.o.runs!;
+    const id = m.conversationId;
+    if (runs.active(id)) return;
+    let r: ReturnType<RunManager["begin"]>;
+    try {
+      r = runs.begin({
+        conversationId: id,
+        userId: m.ownerId,
+        idempotencyKey: minutesKey(id, m.minutesAttempt),
+        inputText: MEETING_MINUTES_PROMPT,
+        prepare: (divider) => {
+          divider();
+          const user = this.o.conversations.append(id, {
+            role: "user",
+            parts: [{ type: "text", text: MEETING_MINUTES_PROMPT }],
+          });
+          const assistant = this.o.conversations.append(id, {
+            role: "assistant",
+            parts: [],
+            status: "pending",
+          });
+          return { user, assistant };
+        },
+        onCreated: (run) => this.linkMinutes(m, run),
+      });
+    } catch (e) {
+      // A reply began first, the server is closing, or the meeting changed meanwhile: the next pass looks again.
+      if (e instanceof RunBusyError || e instanceof ShuttingDownError || e instanceof MinutesNotLinked)
+        return;
+      if (
+        e instanceof RunAccessDenied ||
+        e instanceof NotConversationOwnerError ||
+        e instanceof IdempotencyConflictError
+      ) {
+        this.endMinutes(m, "failed", "meeting_minutes_failed");
+        return;
+      }
+      throw e;
+    }
+    // The key is this attempt's and the link is written with the run: a run found again is linked already — any
+    // other (never made by this path) is not this meeting's minutes.
+    if (r.reused && this.get(id)?.minutesRunId !== r.run.id) {
+      this.endMinutes(m, "failed", "meeting_minutes_failed");
+      return;
+    }
+    logEvent(this.o.log, "info", "meeting.minutes", {
+      conversationId: id,
+      runId: r.run.id,
+      count: m.minutesAttempt,
+    });
+    this.changed(id);
+  }
+
+  /** Inside `begin`'s transaction: the run linked to this attempt of a meeting still waiting for it — or all undone. */
+  private linkMinutes(m: MeetingRow, run: RunRow): void {
+    const linked = this.o.db
+      .update(meetings)
+      .set({ minutesRunId: run.id, updatedAt: this.now() })
+      .where(
+        and(
+          eq(meetings.conversationId, m.conversationId),
+          eq(meetings.status, "finalizing"),
+          eq(meetings.minutesAttempt, m.minutesAttempt),
+          isNull(meetings.minutesRunId),
+          sql`${meetings.finalPass} IS NOT NULL`,
+        ),
+      )
+      .run();
+    if (linked.changes !== 1) throw new MinutesNotLinked();
+  }
+
+  /**
+   * The minutes run's end (lock L5, review R9): still running — wait; `done` — the artifacts this run made in this
+   * conversation (every kind, by their own row's run) must be exactly one, a markdown one: `done` with it, else
+   * `failed` (`meeting_minutes_missing` — none picked by the server); failed, stopped or gone — `failed`
+   * (`meeting_interrupted` when a restart ended it).
+   */
+  private judgeMinutes(m: MeetingRow): void {
+    const run = this.o.runs!.get(m.minutesRunId!);
+    if (run && (run.status === "queued" || run.status === "running")) return;
+    if (run?.status === "done") {
+      const made = this.o.db
+        .select({ id: artifacts.id, kind: artifacts.kind })
+        .from(artifacts)
+        .where(and(eq(artifacts.conversationId, m.conversationId), eq(artifacts.runId, run.id)))
+        .all();
+      if (made.length === 1 && made[0]!.kind === "markdown") this.endMinutes(m, "done", null, made[0]!.id);
+      else this.endMinutes(m, "failed", "meeting_minutes_missing");
+      return;
+    }
+    this.endMinutes(
+      m,
+      "failed",
+      run?.errorCode === "server_restart" ? "meeting_interrupted" : "meeting_minutes_failed",
+    );
+  }
+
+  /**
+   * A meeting's end (review R5): written only when it is still in the state, attempt and run this was decided on —
+   * then its followers told, the end logged and notified once. False when something else came first.
+   */
+  private endMinutes(
+    m: MeetingRow,
+    status: "done" | "failed",
+    code: MeetingCode | null,
+    artifactId: string | null = null,
+  ): boolean {
+    const id = m.conversationId;
+    const t = this.now();
+    const done = this.o.db
+      .update(meetings)
+      .set({
+        status,
+        errorCode: code,
+        minutesArtifactId: status === "done" ? artifactId : null,
+        // A pass that never ran is never run any more: the speakers stay provisional.
+        finalPass: sql`coalesce(${meetings.finalPass}, 'kept')`,
+        updatedAt: t,
+      })
+      .where(
+        and(
+          eq(meetings.conversationId, id),
+          eq(meetings.status, m.status),
+          eq(meetings.minutesAttempt, m.minutesAttempt),
+          m.minutesRunId === null ? isNull(meetings.minutesRunId) : eq(meetings.minutesRunId, m.minutesRunId),
+        ),
+      )
+      .run();
+    if (done.changes !== 1) return false;
+    this.keptPending.delete(id);
+    this.changed(id);
+    logEvent(this.o.log, status === "done" ? "info" : "warn", "meeting.minutes", {
+      conversationId: id,
+      ...(m.minutesRunId ? { runId: m.minutesRunId } : {}),
+      count: m.minutesAttempt,
+      ...(code ? { meetingCode: code } : {}),
+    });
+    this.notifyEnd(m, status, code);
+    return true;
+  }
+
+  /**
+   * The owner told once per attempt (review R11): the switch they set (`wants`), fixed words only, the conversation's
+   * link. A publish that fails is logged, never tried again.
+   */
+  private notifyEnd(m: MeetingRow, status: "done" | "failed", code: MeetingCode | null): void {
+    try {
+      const n = this.o.notifications?.();
+      if (!n) return;
+      const kind = status === "done" ? "meeting_done" : "meeting_failed";
+      if (!(n.wants?.(m.ownerId, kind) ?? true)) return;
+      const url = `/c/${m.conversationId}`;
+      const ref = { kind: "conversation", id: m.conversationId };
+      n.publish(
+        m.ownerId,
+        kind === "meeting_done"
+          ? { kind, url, ref }
+          : { kind, reason: MEETING_FAILED_SHORT[code ?? ""] ?? "작성 실패", url, ref },
+        { dedupeKey: `meeting:${m.conversationId}:${m.minutesAttempt}:end` },
+      );
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: m.conversationId, err: e });
+    }
+  }
+
+  /**
+   * A pass or minutes cut short (the switch off — L3): its step stopped, its minutes run stopped (only that run — a
+   * question's reply goes on), `failed` with the code, its sound gone.
+   */
+  private failFinalizing(m: MeetingRow, code: MeetingCode): void {
+    const id = m.conversationId;
+    if (this.current?.meetingId === id && !this.current.stop.signal.aborted) this.current.stop.abort();
+    this.endMinutes(m, "failed", code);
+    if (m.minutesRunId && this.o.runs) void this.o.runs.interrupt(m.minutesRunId).catch(() => undefined);
+    this.removeFolder(id);
+  }
+
+  /**
+   * 회의록 다시 만들기 (review R10): only the failed attempt the page saw starts another — `finalizing` again, no run,
+   * the attempt +1 (its own key); the next pass begins it. Already started again (another tab, a resend): the meeting
+   * as it is. Done, stopped or still recording: refused.
+   */
+  retryMinutes(conversationId: string, attempt: number): MeetingView {
+    const t = this.now();
+    const again = this.o.db.$client
+      .transaction(() => {
+        const m = this.get(conversationId);
+        if (!m) throw new MeetingRefusal("not_found", 404);
+        if (m.status === "finalizing") return false;
+        if (m.status !== "failed") throw new MeetingRefusal("meeting_minutes_conflict", 409);
+        if (m.minutesAttempt !== attempt) return false;
+        const r = this.o.db
+          .update(meetings)
+          .set({
+            status: "finalizing",
+            finalPass: sql`coalesce(${meetings.finalPass}, 'kept')`,
+            minutesRunId: null,
+            minutesArtifactId: null,
+            errorCode: null,
+            minutesAttempt: m.minutesAttempt + 1,
+            updatedAt: t,
+          })
+          .where(
+            and(
+              eq(meetings.conversationId, conversationId),
+              eq(meetings.status, "failed"),
+              eq(meetings.minutesAttempt, attempt),
+            ),
+          )
+          .run();
+        return r.changes === 1;
+      })
+      .immediate();
+    if (again) {
+      this.changed(conversationId);
+      this.wake();
+    }
+    return this.view(conversationId)!;
+  }
+
+  /**
+   * At start (review R5, lock L11): a meeting this process did not finish — `finalizing`, or `ended` by an earlier
+   * build. Its minutes run already over (a restart after it ended): judged as on any pass. Otherwise `failed`
+   * (`meeting_interrupted`), its speakers `kept` when the pass never ran.
+   */
+  private recoverEnd(m: MeetingRow): void {
+    const run = m.status === "finalizing" && m.minutesRunId ? this.o.runs?.get(m.minutesRunId) : undefined;
+    if (run && (run.status === "done" || run.status === "failed" || run.status === "interrupted"))
+      this.judgeMinutes(m);
+    else this.endMinutes(m, "failed", "meeting_interrupted");
+  }
+
+  /** The final pass could not run or failed: the speakers stay provisional (`kept`) — written again until it is. */
+  private keepSpeakers(conversationId: string): void {
+    let kept: boolean;
+    try {
+      kept =
+        this.o.db
+          .update(meetings)
+          .set({ finalPass: "kept", updatedAt: this.now() })
+          .where(
+            and(
+              eq(meetings.conversationId, conversationId),
+              eq(meetings.status, "finalizing"),
+              isNull(meetings.finalPass),
+            ),
+          )
+          .run().changes === 1;
+    } catch (e) {
+      this.keptPending.add(conversationId);
+      logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId, err: e });
+      return;
+    }
+    this.keptPending.delete(conversationId);
+    if (kept) this.afterFinal(conversationId, "kept");
+  }
+
+  /** After the pass was written: followers told, the sound gone (L8), logged. */
+  private afterFinal(conversationId: string, pass: "final" | "kept"): void {
+    this.changed(conversationId);
+    this.removeFolder(conversationId);
+    logEvent(this.o.log, pass === "final" ? "info" : "warn", "meeting.finalized", {
+      conversationId,
+      ...(pass === "kept" ? { meetingCode: "meeting_final_failed" as const } : {}),
+    });
+    this.wake();
+  }
+
+  /**
+   * The final speaker pass (lock L1): the whole recording's PCM on the meeting's timeline into one WAV, Nemotron once,
+   * every stored segment labelled by `labelSpeakers` — the words never touched. A step that hangs ends at
+   * `stepTimeoutMs`; stopped by the switch, the deletion or the server closing, nothing is written here (their own
+   * paths end the meeting).
+   */
+  private async runFinal(job: FinalJob): Promise<void> {
+    const id = job.meeting.conversationId;
+    const stop = new AbortController();
+    this.current = { meetingId: id, stop };
+    const started = this.now();
+    let timedOut = false;
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      stop.abort();
+    }, this.limits.stepTimeoutMs);
+    let outcome: "final" | "kept" | "gone";
+    try {
+      outcome = await this.finalPass(job.meeting, stop.signal);
+    } catch (e) {
+      outcome = "kept";
+      logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
+    } finally {
+      clearTimeout(deadline);
+      if (this.workdirNow) removeTree(this.workdirNow);
+      this.workdirNow = undefined;
+      if (this.current?.stop === stop) this.current = undefined;
+    }
+    if (outcome === "kept" && stop.signal.aborted && !timedOut) outcome = "gone";
+    if (outcome === "kept") this.keepSpeakers(id);
+    logEvent(this.o.log, "info", "meeting.step", { conversationId: id, durationMs: this.now() - started });
+  }
+
+  /** The final pass's work: `final` once stored, `kept` when it could not be done, `gone` when it is not ours to end. */
+  private async finalPass(meeting: MeetingRow, signal: AbortSignal): Promise<"final" | "kept" | "gone"> {
+    const id = meeting.conversationId;
+    if (!this.o.switch.enabled()) return "gone";
+    const ready = this.o.state();
+    // Its preconditions (L3): the audio set here, the owner still allowed — else no Nemotron, `kept`.
+    if (ready.state !== "available" || !this.o.allowed(meeting.ownerId)) return "kept";
+    const dir = storagePaths(this.o.dataDir).meetingDir(id);
+    const layout = finalLayout(this.placed(this.pieces(id)), this.limits.pieceSeconds * 1000);
+    // Nothing transcribed: nothing to label (Nemotron is not run on silence).
+    if (!layout.parts.length) return "kept";
+    // Room for the WAV and the reserve, read now (unknown: `kept`).
+    const free = this.freeNow();
+    if (free === undefined || free < layout.total + 44 + this.limits.uploadFreeBytes) return "kept";
+    const workdir = this.workdir();
+    this.workdirNow = workdir;
+    const wav = path.join(workFolders(workdir).out, "full.wav");
+    if (!this.writeFullWav(wav, dir, layout, signal)) return "kept";
+    const d = await this.o.runner.diarize(
+      { env: ready.env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+      signal,
+    );
+    fs.rmSync(wav, { force: true });
+    if (signal.aborted) return "kept";
+    if (!this.o.switch.enabled()) return "gone";
+    if (!d.ok || !this.o.allowed(meeting.ownerId)) return "kept";
+    // (seq, index) → speaker, from the stored segments as they are now (only blank texts matter here: they get none).
+    const keys: string[] = [];
+    const stt: { start: number; end: number; text: string }[] = [];
+    for (const r of this.pieces(id)) {
+      if (r.status !== "done") continue;
+      for (const [index, x] of (r.segments ?? []).entries()) {
+        keys.push(`${r.seq}.${index}`);
+        stt.push({ start: x.start / 1000, end: x.end / 1000, text: x.text });
+      }
+    }
+    const { labels } = labelSpeakers(stt, d.turns);
+    const speakerOf = new Map(keys.map((k, i) => [k, labels[i] ?? null]));
+    return this.storeFinal(id, speakerOf) ? "final" : "gone";
+  }
+
+  /** Free space of the data volume now, or undefined when it cannot be read. */
+  private freeNow(): number | undefined {
+    if (this.o.freeBytes) return this.o.freeBytes(this.o.dataDir);
+    try {
+      const st = fs.statfsSync(this.o.dataDir);
+      return st.bavail * st.bsize;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The whole meeting's WAV (review R6, R7): the header, then every placed piece's PCM once at its place — an overlap
+   * cut from the front of the later piece, a gap zeros (one reused block) — written in blocks, never whole in memory.
+   * False when a piece's PCM is missing, damaged or short, or the disk refused (the partial file goes with the step's
+   * folder).
+   */
+  private writeFullWav(
+    wav: string,
+    dir: string,
+    layout: { parts: FinalPart[]; total: number },
+    signal: AbortSignal,
+  ): boolean {
+    let fd: number;
+    try {
+      fd = fs.openSync(
+        wav,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+        0o600,
+      );
+    } catch {
+      return false;
+    }
+    const zeros = Buffer.alloc(Math.min(WAV_BLOCK, Math.max(2, layout.total)));
+    const put = (b: Buffer) => {
+      for (let at = 0; at < b.length;) at += fs.writeSync(fd, b, at, Math.min(WAV_BLOCK, b.length - at));
+    };
+    const silence = (n: number) => {
+      for (let left = n; left > 0; left -= zeros.length) put(zeros.subarray(0, Math.min(zeros.length, left)));
+    };
+    try {
+      put(wavHeader(layout.total));
+      let cursor = 0;
+      for (const part of layout.parts) {
+        if (signal.aborted) return false;
+        const pcm = readPlain(pcmFile(dir, part.seq));
+        // Missing, odd, or shorter than its counted length by more than the rounding: a damaged recording.
+        if (!pcm || pcm.length % 2 || pcm.length < part.bytes - PCM_SLACK) return false;
+        if (part.start > cursor) {
+          silence(part.start - cursor);
+          cursor = part.start;
+        }
+        const from = cursor - part.start;
+        const take = pcm.subarray(
+          Math.min(pcm.length, from),
+          Math.min(pcm.length, from + (layout.total - cursor)),
+        );
+        put(take);
+        cursor += take.length;
+      }
+      silence(layout.total - cursor);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /**
+   * The final speakers stored (review R4): in one transaction, while the meeting is still `finalizing` without a pass,
+   * each done piece's segments read again as they are now and only `speaker` set — words masked meanwhile stay as
+   * they are — every changed piece with the same new version; `final_pass = 'final'`. False when the meeting was no
+   * longer waiting for it. A write that fails throws (the caller keeps the provisional speakers).
+   */
+  private storeFinal(conversationId: string, speakerOf: ReadonlyMap<string, number | null>): boolean {
+    const t = this.now();
+    const ok = this.o.db.$client
+      .transaction(() => {
+        const m = this.get(conversationId);
+        if (!m || m.status !== "finalizing" || m.finalPass !== null) return false;
+        let v: number | undefined;
+        for (const r of this.pieces(conversationId)) {
+          if (r.status !== "done" || !r.segments?.length) continue;
+          let changed = false;
+          const segs = r.segments.map((x, index) => {
+            const sp = speakerOf.get(`${r.seq}.${index}`) ?? null;
+            if (sp === x.speaker) return x;
+            changed = true;
+            return { ...x, speaker: sp };
+          });
+          if (!changed) continue;
+          v ??= this.bump(conversationId);
+          this.o.db
+            .update(meetingPieces)
+            .set({ segments: segs, version: v, updatedAt: t })
+            .where(eq(meetingPieces.id, r.id))
+            .run();
+        }
+        this.o.db
+          .update(meetings)
+          .set({ finalPass: "final", updatedAt: t })
+          .where(eq(meetings.conversationId, conversationId))
+          .run();
+        return true;
+      })
+      .immediate();
+    if (ok) this.afterFinal(conversationId, "final");
+    return ok;
   }
 
   // ---- the engine ----
@@ -1128,15 +1692,41 @@ export class MeetingService {
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.sweep_failed", { err: e });
     }
+    // Stage ④: a pass or minutes the last process did not finish, and rows an earlier build left `ended` (L11).
+    try {
+      for (const m of this.o.db
+        .select()
+        .from(meetings)
+        .where(inArray(meetings.status, ["finalizing", "ended"]))
+        .orderBy(asc(meetings.startedAt))
+        .all()) {
+        this.recoverEnd(m);
+        stopped++;
+      }
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.sweep_failed", { err: e });
+    }
     if (stopped) logEvent(this.o.log, "info", "meeting.recovered", { count: stopped });
+    // Nothing needs its sound now (every recording and pass of the last process is over): every folder goes.
+    this.sweep();
+  }
+
+  /**
+   * The one clean-up of meeting sound (#273 stage ④, lock L8, review R3) — at start and on every pass, whatever the
+   * switch: a meeting's folder stays only while it is recording or finishing, or `finalizing` before its final pass
+   * (`final_pass` null); every other folder (a closed meeting, a meeting gone) is removed, and every step folder but the
+   * one of the step under way. A removal the file system refuses is simply tried again on the next pass: a meeting's
+   * sound counts as deleted only once its folder is not there. Only plain folders inside DATA_DIR are walked (the same
+   * checks as an upload's — review r1 P2-5).
+   */
+  private sweep(): void {
     const p = storagePaths(this.o.dataDir);
     let ok = true;
-    // Only plain folders inside DATA_DIR are walked (the same checks as an upload's — review r1 P2-5).
     let rootReal = p.root;
     try {
       rootReal = fs.realpathSync.native(p.root);
     } catch {
-      // no data folder yet: nothing to walk
+      return; // no data folder yet: nothing to walk
     }
     const walkable = (dir: string) => {
       const st = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -1148,37 +1738,33 @@ export class MeetingService {
       return true;
     };
     try {
-      // Step folders of the last process.
       if (walkable(p.meetingScratch))
-        for (const n of fs.readdirSync(p.meetingScratch))
-          if (!removeTree(path.join(p.meetingScratch, n))) ok = false;
+        for (const n of fs.readdirSync(p.meetingScratch)) {
+          const dir = path.join(p.meetingScratch, n);
+          if (this.workdirNow && path.basename(this.workdirNow) === n) continue;
+          if (!removeTree(dir)) ok = false;
+        }
       if (walkable(p.meetings))
         for (const n of fs.readdirSync(p.meetings)) {
-          const dir = path.join(p.meetings, n);
-          // Folders no meeting owns any more (a delete whose clean-up the crash cut short).
-          if (!/^[A-Za-z0-9_-]{1,128}$/.test(n) || !this.get(n)) {
-            if (!removeTree(dir)) ok = false;
-            continue;
-          }
-          if (!walkable(dir)) continue;
-          // Files no row stands for: a piece moved in before its row committed, temporary files, discarded sound.
-          const rows = new Map(this.pieces(n).map((r) => [r.seq, r]));
-          for (const f of fs.readdirSync(dir)) {
-            const m = /^(piece|pcm)-(\d{1,6})\.(webm|raw)$/.exec(f);
-            const r = m ? rows.get(Number(m[2])) : undefined;
-            const keep =
-              !!m &&
-              !!r &&
-              r.status !== "discarded" &&
-              r.status !== "missing" &&
-              (m[1] === "piece" ? m[3] === "webm" && r.sha256 !== null : m[3] === "raw");
-            if (!keep) fs.rmSync(path.join(dir, f), { force: true, recursive: true });
-          }
+          const m = /^[A-Za-z0-9_-]{1,128}$/.test(n) ? this.get(n) : undefined;
+          if (m && this.needsSound(m)) continue;
+          if (!removeTree(path.join(p.meetings, n))) ok = false;
         }
     } catch {
       ok = false;
     }
-    if (!ok) logEvent(this.o.log, "warn", "meeting.sweep_failed");
+    if (!ok) {
+      // Said once until a sweep succeeds again (it runs every second).
+      if (!this.sweepFailed) logEvent(this.o.log, "warn", "meeting.sweep_failed");
+      this.sweepFailed = true;
+    } else this.sweepFailed = false;
+  }
+
+  /** The only states whose sound is kept (L8): recording, finishing, or finalizing before the final pass. */
+  private needsSound(m: MeetingRow): boolean {
+    return (
+      (OPEN as readonly string[]).includes(m.status) || (m.status === "finalizing" && m.finalPass === null)
+    );
   }
 
   /** Runs the loop now (or once more right after the pass under way). */
@@ -1199,6 +1785,8 @@ export class MeetingService {
           if (this.closed) return;
           this.again = false;
           this.housekeep();
+          this.finalizeStep();
+          this.sweep();
           const job = this.nextJob();
           if (!job) {
             if (!this.again) return;
@@ -1353,7 +1941,8 @@ export class MeetingService {
                 .onConflictDoNothing()
                 .run();
           }
-          // `ended` only once nothing at all remains (every piece, tail and speaker step stored).
+          // Done recording only once nothing at all remains (every piece, tail and speaker step stored): `finalizing`
+          // (stage ④) — the final speaker pass, then the minutes.
           const left = this.remaining(now, this.placed(this.pieces(now.conversationId)));
           if (now.status === "finishing" && !left.next && left.steps === 0 && left.waiting === 0) {
             // The held words go in with the meeting's end.
@@ -1361,7 +1950,7 @@ export class MeetingService {
             this.o.db
               .update(meetings)
               // `ended_at`: when its last step was done (the recording's own end is `finish_requested_at`).
-              .set({ status: "ended", endedAt: t, updatedAt: t })
+              .set({ status: "finalizing", finalPass: null, endedAt: t, updatedAt: t })
               .where(eq(meetings.conversationId, m.conversationId))
               .run();
             this.bump(m.conversationId);
@@ -1383,15 +1972,25 @@ export class MeetingService {
     }
   }
 
-  /** The next step on the whole server: the oldest meeting's next one, in order. */
-  private nextJob(): Job | undefined {
+  /**
+   * The next step on the whole server: the oldest recording meeting's next one, in order; then (stage ④) the final
+   * pass of the oldest meeting waiting for it.
+   */
+  private nextJob(): Job | FinalJob | undefined {
     if (!this.o.switch.enabled()) return undefined;
     for (const m of this.working()) {
       if (!this.o.allowed(m.ownerId) || this.mustStop.has(m.conversationId)) continue;
       const { next } = this.remaining(m, this.placed(this.pieces(m.conversationId)));
       if (next) return next;
     }
-    return undefined;
+    const waiting = this.o.db
+      .select()
+      .from(meetings)
+      .where(and(eq(meetings.status, "finalizing"), isNull(meetings.finalPass)))
+      .orderBy(asc(meetings.startedAt))
+      .all();
+    const m = waiting.find((x) => !this.keptPending.has(x.conversationId));
+    return m ? { kind: "final", meeting: m } : undefined;
   }
 
   private stillOn(meetingId: string, signal: AbortSignal): boolean {
@@ -1421,7 +2020,8 @@ export class MeetingService {
     return real;
   }
 
-  private async runJob(job: Job): Promise<void> {
+  private async runJob(job: Job | FinalJob): Promise<void> {
+    if (job.kind === "final") return this.runFinal(job);
     const ready = this.o.state();
     const meetingId = job.meeting.conversationId;
     const stop = new AbortController();
@@ -1446,6 +2046,7 @@ export class MeetingService {
         return;
       }
       workdir = this.workdir();
+      this.workdirNow = workdir;
       if (job.kind === "piece") await this.piece(job, ready.env, workdir, stop.signal);
       else if (job.kind === "flush") await this.flush(job, ready.env, workdir, stop.signal);
       else await this.speakers(job, ready.env, workdir, stop.signal);
@@ -1467,6 +2068,7 @@ export class MeetingService {
         }
       }
       if (workdir) removeTree(workdir);
+      this.workdirNow = undefined;
       if (this.current?.stop === stop) this.current = undefined;
       this.changed(meetingId);
       logEvent(this.o.log, "info", "meeting.step", {

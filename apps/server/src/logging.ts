@@ -277,6 +277,10 @@ export const LOG_EVENTS = [
   // whose note could not be read — never the query, a word of the meeting or a fingerprint.
   "meeting.transcript_read",
   "meeting.context_failed",
+  // Stage ④: the final speaker pass written (`final`, or `kept` with `meeting_final_failed`) and the minutes — begun
+  // (its run, the attempt as `count`) or ended (a fixed code when it failed). IDs, numbers and codes only.
+  "meeting.finalized",
+  "meeting.minutes",
 ] as const;
 export type LogEvent = (typeof LOG_EVENTS)[number];
 

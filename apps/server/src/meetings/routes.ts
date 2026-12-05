@@ -9,6 +9,7 @@ import {
   MEETING_LIMITS,
   MEETING_SESSION_HEADER,
   MEETING_SHA_HEADER,
+  RetryMinutesRequest,
   SetMeetingAdminRequest,
   StopMeetingRequest,
   type CreateMeetingResponse,
@@ -56,6 +57,7 @@ const header = (req: FastifyRequest, name: string) => {
  * - `PUT /api/meetings/:id/pieces/:seq` — one piece (the recording tab's session only)
  * - `POST /api/meetings/:id/finish` — 회의 종료 with the last piece's number (the session only)
  * - `POST /api/meetings/:id/stop` — the owner stops it (a failure the page saw, or 녹음 중단)
+ * - `POST /api/meetings/:id/minutes` — 회의록 다시 만들기 after failed minutes (stage ④, the owner only)
  * - `GET`/`PUT /api/admin/meetings` — the admin's 회의록 모드 switch (off by default)
  */
 export function registerMeetingRoutes(
@@ -224,6 +226,25 @@ export function registerMeetingRoutes(
       const body = StopMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       return send(reply, 200, meetings.stop(req.params.id, STOP_CODES[body.data.reason]));
+    },
+  );
+
+  /**
+   * 회의록 다시 만들기 (stage ④, review R10): `{ attempt }` is the failed attempt the page saw — only that one starts
+   * another (the worker's pass begins it); otherwise the meeting as it is (200). Done, stopped or recording: 409.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/api/meetings/:id/minutes",
+    { config: own("write") },
+    async (req, reply) => {
+      if (off(reply)) return reply;
+      const body = RetryMinutesRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      try {
+        return send(reply, 200, meetings.retryMinutes(req.params.id, body.data.attempt));
+      } catch (e) {
+        return refuse(reply, e);
+      }
     },
   );
 
