@@ -894,9 +894,11 @@ export class FakeRuntime implements RuntimeAdapter {
               let cursor: string | undefined;
               let speakers = "provisional";
               let pages = 0;
-              // Read to the end: a failed read, or a cursor left after the last page allowed, makes no minutes.
+              // Read to the end (until no `next.cursor`): a failed read, or a cursor seen before (an answer that would
+              // loop), makes no minutes — no page cap (PR #278 review r4: a 2-hour meeting is more than 100 pages).
               let whole = false;
-              for (let page = 0; page < 100; page++) {
+              const seen = new Set<string>();
+              for (;;) {
                 const callId = `call-${++seq}`;
                 const input = cursor ? { cursor } : {};
                 yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}meeting_transcript`, input };
@@ -917,6 +919,8 @@ export class FakeRuntime implements RuntimeAdapter {
                   whole = true;
                   break;
                 }
+                if (seen.has(cursor)) break;
+                seen.add(cursor);
               }
               if (!whole) {
                 const text = "대본을 끝까지 읽지 못해 회의록을 만들지 않았어요. ";

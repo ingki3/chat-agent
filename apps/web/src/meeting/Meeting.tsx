@@ -153,10 +153,11 @@ export const minutesKeyOf = (v: Pick<MeetingView, "status" | "minutes">): string
 
 /**
  * The conversation is read again when the minutes' state differs from the one last applied — the first state seen
- * too — unless the meeting still records (nothing of the minutes yet). No guess from what the cache holds.
+ * too, unless the meeting still records then (nothing of the minutes yet). No guess from what the cache holds.
  */
 export function minutesChanged(applied: string | null, v: Pick<MeetingView, "status" | "minutes">): boolean {
-  if (v.status === "recording" || v.status === "finishing") return false;
+  // Only the first state seen is let go while it records (PR #278 review r4 P3); after that, any other key is a change.
+  if (applied === null) return v.status !== "recording" && v.status !== "finishing";
   return minutesKeyOf(v) !== applied;
 }
 
