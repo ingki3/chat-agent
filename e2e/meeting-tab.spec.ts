@@ -14,6 +14,11 @@ test.describe.configure({ mode: "serial" });
 test.use({ permissions: ["microphone"] });
 
 const TITLE = "MEETING-TAB-E2E";
+/**
+ * "Not silent": a silent source reads 0 (a silent meeting tab fails here); the tones read about 0.2 (tab) and, after
+ * the browser's own echo cancellation and gain control, 0.04–0.2 (microphone — lower on Linux CI than on macOS).
+ */
+const SOUND = 0.01;
 const TAB_LOST = "회의 탭 공유가 끝나 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.";
 
 async function setSwitch(browser: Browser, baseURL: string, enabled: boolean) {
@@ -138,13 +143,13 @@ test("tab + microphone: both sounds recorded; the tab closed — noted, the micr
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
   // Two bars, each of its own source, both hearing something; never the microphone mode's one bar.
   await expect(panel.getByTestId("meeting-level")).toHaveCount(0);
-  await expect.poll(() => level(page, "meeting-level-tab"), { timeout: 20_000 }).toBeGreaterThan(0.01);
-  await expect.poll(() => level(page, "meeting-level-mic"), { timeout: 20_000 }).toBeGreaterThan(0.01);
+  await expect.poll(() => level(page, "meeting-level-tab"), { timeout: 20_000 }).toBeGreaterThan(SOUND);
+  await expect.poll(() => level(page, "meeting-level-mic"), { timeout: 20_000 }).toBeGreaterThan(SOUND);
   // The first piece sent: the mix, decoded on its own, not silent.
   await expect.poll(() => sent.pieces.size, { timeout: 30_000 }).toBeGreaterThanOrEqual(1);
   const first = await loudness(page, 1);
   expect(first.seconds).toBeGreaterThan(1);
-  expect(first.rms).toBeGreaterThan(0.05);
+  expect(first.rms).toBeGreaterThan(SOUND);
 
   // The share ends (the meeting tab closed): the moment noted, the recording goes on with the microphone.
   await meet.close();
@@ -154,11 +159,11 @@ test("tab + microphone: both sounds recorded; the tab closed — noted, the micr
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
   await expect(panel.getByTestId("meeting-finish")).toBeVisible();
   await expect(panel.getByTestId("meeting-error")).toHaveCount(0);
-  await expect.poll(() => level(page, "meeting-level-mic"), { timeout: 10_000 }).toBeGreaterThan(0.01);
+  await expect.poll(() => level(page, "meeting-level-mic"), { timeout: 10_000 }).toBeGreaterThan(SOUND);
   // A piece cut wholly after the tab was gone: sent, and still not silent (the microphone).
   const after = Math.max(...sent.pieces) + 1;
   await expect.poll(() => sent.pieces.has(after), { timeout: 30_000 }).toBe(true);
-  expect((await loudness(page, after)).rms).toBeGreaterThan(0.05);
+  expect((await loudness(page, after)).rms).toBeGreaterThan(SOUND);
   await expect(lost).toHaveText(noted);
 
   // 회의 종료: the normal end, through stage ④ to the minutes.
@@ -195,13 +200,13 @@ test("the tab alone: its sound recorded; the tab closed — the meeting finishes
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
   await expect(panel.getByTestId("meeting-level")).toHaveCount(0);
   await expect(panel.getByTestId("meeting-level-mic")).toHaveCount(0);
-  await expect.poll(() => level(page, "meeting-level-tab"), { timeout: 20_000 }).toBeGreaterThan(0.01);
+  await expect.poll(() => level(page, "meeting-level-tab"), { timeout: 20_000 }).toBeGreaterThan(SOUND);
   // A line of the transcript first; the piece behind it is the tab's tone alone (no microphone in this mode).
   await expect
     .poll(async () => panel.getByTestId("meeting-line").count(), { timeout: 45_000 })
     .toBeGreaterThanOrEqual(1);
   const first = await loudness(page, 1);
-  expect(first.rms).toBeGreaterThan(0.05);
+  expect(first.rms).toBeGreaterThan(SOUND);
 
   // The share ends: the meeting finishes as by 회의 종료 — once, never stopped — and says why.
   await meet.close();
