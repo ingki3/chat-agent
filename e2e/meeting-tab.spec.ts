@@ -268,8 +268,9 @@ test("the tab alone: its sound recorded; the tab closed — the meeting finishes
   expect(first.tab).toBeGreaterThan(SOUND);
   expect(first.mic).toBeLessThan(first.tab / 10);
 
-  // Before the share ends (review r1): a line already shown, and the piece being recorded — taken just after a piece
-  // began, far from the next one (4 s pieces on the e2e server), so it is the one open when the tab closes.
+  // Before the share ends (review r1, r2): a line already shown, and the piece being recorded — the tab is closed in
+  // the middle of a piece (4 s pieces on the e2e server: 2 s after one began), so that piece has sound in it and is
+  // the last one sent (an empty last piece is never sent).
   const sentence = await panel.getByTestId("meeting-line").first().locator("span").last().innerText();
   expect(sentence).toContain("가짜 받아쓰기");
   const before = (await startsOf(page)).length;
@@ -277,6 +278,8 @@ test("the tab alone: its sound recorded; the tab closed — the meeting finishes
     polling: "raf",
   });
   const open = (await startsOf(page)).length;
+  await page.waitForTimeout(2_000);
+  expect((await startsOf(page)).length).toBe(open);
   // The share ends: the meeting finishes as by 회의 종료 — once, never stopped — and says why.
   await meet.close();
   await expect(panel.getByTestId("meeting-error")).toHaveText(TAB_LOST, { timeout: 20_000 });

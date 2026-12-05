@@ -416,6 +416,50 @@ it("review R7: a refused finish never keeps the page's own end code — it says 
   expect(f.close).toHaveBeenCalledTimes(1);
 });
 
+it("review r2: a refused finish after the microphone's end or the limit — the panel says the sending failed, as the server does", async () => {
+  fake();
+  recorders();
+  const { recorder } = await import("../src/meeting/recorder.js");
+  const { endText } = await import("../src/meeting/Meeting.js");
+  const server = { status: "stopped", errorCode: "meeting_upload_failed" } as never;
+  // Tab + microphone: the microphone ends, the last piece goes up, the finish is refused, the stop is taken.
+  calls.finish.mockRejectedValueOnce(new ApiError(409));
+  const f = capture("tab_mic");
+  recorder.begin(f.cap, opts("mf"));
+  await vi.advanceTimersByTimeAsync(10_000);
+  f.mic.end();
+  await vi.advanceTimersByTimeAsync(100);
+  await waitFor(() => recorder.snapshot()?.phase === "failed", "failed");
+  expect(seqs()).toEqual([1]);
+  expect(calls.stop).toHaveBeenCalledTimes(1);
+  expect(calls.stop).toHaveBeenCalledWith("mf", "upload_failed");
+  expect(recorder.snapshot()).toMatchObject({
+    endCode: "meeting_upload_failed",
+    stoppedAs: "meeting_upload_failed",
+  });
+  expect(endText(recorder.snapshot(), server)).toContain("녹음 조각을 계속 보내지 못해");
+  expect(endText(recorder.snapshot(), server)).not.toContain("마이크");
+  // The tab alone, ended by the two-hour limit: the same.
+  calls.finish.mockRejectedValueOnce(new ApiError(409));
+  const g = capture("tab");
+  recorder.begin(g.cap, opts("lf", { pieceSeconds: 30, maxSeconds: 60 }));
+  await vi.advanceTimersByTimeAsync(60_100);
+  await waitFor(() => recorder.snapshot()?.phase === "failed", "failed");
+  expect(recorder.snapshot()).toMatchObject({
+    endCode: "meeting_upload_failed",
+    stoppedAs: "meeting_upload_failed",
+  });
+  expect(endText(recorder.snapshot(), server)).toContain("녹음 조각을 계속 보내지 못해");
+  // The microphone mode keeps its code (lock L2): the microphone's end, then a refused finish.
+  calls.finish.mockRejectedValueOnce(new ApiError(409));
+  const t = track();
+  recorder.begin({ getAudioTracks: () => [t], getTracks: () => [t] } as unknown as MediaStream, opts("mm"));
+  t.end();
+  await vi.advanceTimersByTimeAsync(100);
+  await waitFor(() => recorder.snapshot()?.phase === "failed", "failed");
+  expect(recorder.snapshot()!.endCode).toBe("meeting_mic_lost");
+});
+
 it("review R4: the tab modes' levels come from the capture (no meter of the recorder's own); the microphone's as before", async () => {
   fake();
   recorders();

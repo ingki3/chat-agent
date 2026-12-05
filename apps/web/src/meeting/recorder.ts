@@ -376,8 +376,10 @@ class Recording {
       await meetingsApi.finish(this.o.conversationId, last, this.o.session);
       this.set({ phase: "done" });
     } catch {
-      // The page's own end words are for a finish that was taken (review R7): a refused one says why it failed.
-      const code = this.s.endCode && !WEB_END_TEXT[this.s.endCode] ? this.s.endCode : "meeting_upload_failed";
+      // A refused finish (review R7, r2): in the tab modes it says the sending failed — whatever began the end (the
+      // microphone, the tab, the limit) — as the stop sent with it does. The microphone mode keeps its code (lock L2).
+      const code =
+        this.s.source === "mic" ? (this.s.endCode ?? "meeting_upload_failed") : "meeting_upload_failed";
       this.set({ phase: "failed", endCode: code, stoppedAs: "meeting_upload_failed" });
       void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
     }
