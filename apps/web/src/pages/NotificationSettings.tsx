@@ -207,6 +207,7 @@ export function NotificationSettings() {
       <ResearchNotifications />
       <VideoNotifications />
       <ComposeNotifications />
+      <MeetingNotifications />
     </section>
   );
 }
@@ -320,7 +321,9 @@ type Toggle =
   | "videoDone"
   | "videoFailed"
   | "composeDone"
-  | "composeFailed";
+  | "composeFailed"
+  | "meetingDone"
+  | "meetingFailed";
 
 /** 기억 정리 notifications (#146, #188, spec §8): 제안 대기, 자동 반영, 실패 — each can be turned off. */
 function MemoryNotifications() {
@@ -379,6 +382,21 @@ function ComposeNotifications() {
         ["composeFailed", "영상을 합성하지 못했을 때"],
       ]}
       note="알림에는 정해진 문구와 이유만 적혀요. 영상과 자막은 눌러서 대화에서 봐요."
+    />
+  );
+}
+
+/** 회의록 모드 notifications (#273 stage ④): 회의록 완성, 실패 — each can be turned off. */
+function MeetingNotifications() {
+  return (
+    <KindToggles
+      testId="meeting-notifications"
+      title="회의록 알림"
+      items={[
+        ["meetingDone", "회의록이 완성됐을 때"],
+        ["meetingFailed", "회의록을 만들지 못했을 때"],
+      ]}
+      note="알림에는 정해진 문구와 이유만 적혀요. 회의 내용과 회의록은 눌러서 대화에서 봐요."
     />
   );
 }

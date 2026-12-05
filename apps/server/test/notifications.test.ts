@@ -740,6 +740,8 @@ describe("quiet hours (FR-13.4)", () => {
       videoFailed: true,
       composeDone: true,
       composeFailed: true,
+      meetingDone: true,
+      meetingFailed: true,
       rev: 1,
     });
     expect((await api(mom, "GET", "/api/notifications/prefs")).json()).toEqual(ok.json());

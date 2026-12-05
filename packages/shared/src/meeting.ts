@@ -4,8 +4,9 @@ import { ChangeSettingsRequest, Conversation } from "./chat.js";
 /**
  * 회의록 모드 (#273): a meeting is a conversation (`kind: "meeting"`) whose browser records the microphone in pieces of
  * about 30 seconds; the server transcribes each piece on this Mac (ffmpeg + MLX Whisper, the app's pinned audio set —
- * never OpenRouter) and labels speakers on the last 3 minutes (Nemotron, provisional numbers). Stage ② of the issue:
- * receiving and processing. The live panel and questions (③), the final speaker pass and the minutes (④) come later.
+ * never OpenRouter) and labels speakers on the last 3 minutes (Nemotron, provisional numbers). Stage ② receives and
+ * processes, ③ shows it live and answers questions, ④ ends it: the final speaker pass over the whole recording, the
+ * minutes (a markdown artifact made by a standard run), the sound deleted, a notification.
  */
 
 /** Limits shared by the server and the recorder. */
@@ -41,10 +42,12 @@ export const MEETING_SESSION_HEADER = "x-meeting-session";
 export const MEETING_SHA_HEADER = "x-piece-sha256";
 
 /**
- * `recording` → (회의 종료) `finishing` until every piece up to the last one is in (or known missing) → `ended`: the
- * recording is closed (its pieces may still be transcribed). `stopped`: ended without that — a restart, a closed tab,
- * an upload that kept failing (확정 사항 4: no recovery; what was transcribed stays). `finalizing`/`done`/`failed`
- * belong to the final pass and the minutes (stage ④).
+ * `recording` → (회의 종료) `finishing` until every piece up to the last one is in (or known missing) and transcribed →
+ * `finalizing` (stage ④): the final speaker pass over the whole recording (`finalPass` null until it is stored as
+ * `final`, or `kept` when it could not run), then the minutes run → `done` (its one markdown artifact) or `failed`
+ * (the transcript kept; 회의록 다시 만들기 starts another attempt). `stopped`: ended without that — a restart, a closed
+ * tab, an upload that kept failing (확정 사항 4: no recovery; what was transcribed stays; no minutes). `ended` is no
+ * longer written: a row an earlier build left `ended` is handled at start as a pass cut short by a restart.
  */
 export const MEETING_STATUSES = [
   "recording",
@@ -113,6 +116,14 @@ export const MEETING_CODES = [
   "meeting_not_available",
   /** `meeting_transcript`: an input that parses but means nothing (a reversed range, an unknown cursor, blank words). */
   "meeting_bad_input",
+  /** Stage ④: the final speaker pass could not run or failed (the speakers stay provisional — `kept`). */
+  "meeting_final_failed",
+  /** The minutes run failed, was stopped, could not start or is gone. */
+  "meeting_minutes_failed",
+  /** The minutes run ended without exactly one markdown artifact of its own. */
+  "meeting_minutes_missing",
+  /** 회의록 다시 만들기 for a meeting whose minutes are done, or that was stopped or is still recording. */
+  "meeting_minutes_conflict",
 ] as const;
 export type MeetingCode = (typeof MEETING_CODES)[number];
 
@@ -132,6 +143,10 @@ export const MeetingsState = z.object({
   open: z.object({ conversationId: z.string() }).nullable(),
 });
 export type MeetingsState = z.infer<typeof MeetingsState>;
+
+/** The final speaker pass (stage ④): `final` — over the whole recording; `kept` — it could not run (provisional). */
+export const MeetingFinalPass = z.enum(["final", "kept"]);
+export type MeetingFinalPass = z.infer<typeof MeetingFinalPass>;
 
 export const MeetingView = z.object({
   conversationId: z.string(),
@@ -165,6 +180,15 @@ export const MeetingView = z.object({
   /** Goes up with every change of the transcript (`GET …/transcript?since=`). */
   version: z.number().int(),
   errorCode: z.string().nullable(),
+  /** Stage ④: the final speaker pass — null until it ran (or while the meeting records). */
+  finalPass: MeetingFinalPass.nullable().optional(),
+  /**
+   * Stage ④: the minutes — the run of the current attempt (null until it starts), its artifact once `done`, and the
+   * attempt (0, then +1 for every 회의록 다시 만들기 — sent back with it).
+   */
+  minutes: z
+    .object({ runId: z.string().nullable(), artifactId: z.string().nullable(), attempt: z.number().int() })
+    .optional(),
 });
 export type MeetingView = z.infer<typeof MeetingView>;
 
@@ -221,7 +245,10 @@ export const FinishMeetingRequest = z
   .object({ lastSeq: z.number().int().min(0).max(MEETING_MAX_PIECES) })
   .strict();
 
-/** `GET`/`PUT /api/admin/meetings`: the 회의록 모드 switch (off by default until the minutes exist, stage ④). */
+/**
+ * `GET`/`PUT /api/admin/meetings`: the 회의록 모드 switch — off unless the admin turns it on (its default in code stays
+ * off, as 영상 합성's).
+ */
 export const MeetingAdmin = z.object({ enabled: z.boolean() });
 export type MeetingAdmin = z.infer<typeof MeetingAdmin>;
 export const SetMeetingAdminRequest = z.object({ enabled: z.boolean() }).strict();
@@ -248,6 +275,7 @@ export const MEETING_ERRORS: Record<string, string> = {
   meeting_finish_conflict: "회의 종료 요청이 맞지 않아요. 화면을 새로 고쳐 보세요.",
   meeting_too_long: "회의가 2시간을 넘었어요.",
   meeting_private: "회의 대화는 본인만 볼 수 있어요. 완성된 회의록만 공유할 수 있어요.",
+  meeting_minutes_conflict: "지금은 회의록을 다시 만들 수 없어요. 화면을 새로 고쳐 보세요.",
 };
 
 /** What a piece's or a meeting's code means on screen. */
@@ -266,12 +294,44 @@ export const MEETING_CODE_TEXT: Record<string, string> = {
   meeting_not_allowed: "이 계정의 음성 받아쓰기 권한이 꺼져 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
 };
 
+/**
+ * Why the minutes were not made (a `failed` meeting, stage ④): the page's words — fixed texts only. The transcript is
+ * kept in every case; 회의록 다시 만들기 starts another attempt.
+ */
+export const MEETING_FAILED_TEXT: Record<string, string> = {
+  meeting_minutes_failed: "회의록을 만들지 못했어요. 받아쓴 내용은 남아 있어요.",
+  meeting_minutes_missing: "회의록 문서를 하나로 확인하지 못했어요. 받아쓴 내용은 남아 있어요.",
+  meeting_interrupted:
+    "정리하는 동안 서버가 다시 시작되어 회의록을 만들지 못했어요. 받아쓴 내용은 남아 있어요.",
+  meeting_switched_off: "관리자가 회의록 모드를 꺼서 회의록을 만들지 못했어요. 받아쓴 내용은 남아 있어요.",
+};
+/** The same reasons, short (the notification's "회의록을 만들지 못했어요 — <이유>"). */
+export const MEETING_FAILED_SHORT: Record<string, string> = {
+  meeting_minutes_failed: "작성 실패",
+  meeting_minutes_missing: "회의록 문서 확인 실패",
+  meeting_interrupted: "서버 재시작",
+  meeting_switched_off: "회의록 모드 꺼짐",
+};
+
+/**
+ * The minutes request (stage ④, lock L4): the user message the server writes when it starts the minutes run — the
+ * only stored words of that turn (the transcript is read with `meeting_transcript`). Shown as a user bubble.
+ */
+export const MEETING_MINUTES_PROMPT = "회의가 끝났어요. 회의록을 작성해 주세요.";
+
+/** `POST /api/meetings/:id/minutes` (회의록 다시 만들기): the failed attempt the page saw (review R10). */
+export const RetryMinutesRequest = z.object({ attempt: z.number().int().min(0) }).strict();
+
 /** The one line shown before recording (확정 사항 6). */
 export const MEETING_PRIVACY_NOTICE = "음성은 이 Mac에서만 받아쓰고, 받아쓴 글은 선택한 런타임에 전달돼요";
 
 // ---- stage ③: the live panel and questions (#273) ----
 
-/** The recording is over and nothing more will change in stage ③ (the live stream ends with it). */
+/**
+ * Nothing more will change (the live stream ends with it): stopped, failed, done — and `ended`, which only an earlier
+ * build wrote. `finalizing` stays followed (the final speakers and the minutes come in it); a failed meeting whose
+ * minutes are made again is followed again.
+ */
 export const MEETING_CLOSED: ReadonlySet<MeetingStatus> = new Set(["ended", "stopped", "failed", "done"]);
 
 /**

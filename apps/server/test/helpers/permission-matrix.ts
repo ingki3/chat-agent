@@ -313,6 +313,11 @@ const meeting = (f: Family) => {
   return f.app.meetings!.recordStopped(f.users.owner.id);
 };
 const meetingPiece = (f: Family) => ({ id: meeting(f), params: { seq: "1" } });
+/** Stage ④: a meeting of `owner` whose minutes failed (회의록 다시 만들기 starts another attempt). */
+const failedMeeting = (f: Family) => {
+  f.app.meetings!.setEnabled(true);
+  return f.app.meetings!.recordStopped(f.users.owner.id, "failed");
+};
 
 export const APP_MATRIX: MatrixRow[] = [
   // 회의록 모드 (#273): the owner's only. A piece and 회의 종료 also need the recording tab's session (the matrix
@@ -322,6 +327,13 @@ export const APP_MATRIX: MatrixRow[] = [
   // Stage ③'s live stream: the fixture's recording is over, so the owner's stream ends at once (its state, `end`).
   { route: "GET /api/meetings/:id/events", expect: OWNER_ONLY, fixture: meeting },
   { route: "POST /api/meetings/:id/stop", expect: OWNER_ONLY, fixture: meeting },
+  // Stage ④: 회의록 다시 만들기 — the owner only (the failed attempt the page saw: 0).
+  {
+    route: "POST /api/meetings/:id/minutes",
+    expect: OWNER_ONLY,
+    fixture: failedMeeting,
+    body: { attempt: 0 },
+  },
   {
     route: "POST /api/meetings/:id/finish",
     expect: { ...OWNER_ONLY, owner: 403 },

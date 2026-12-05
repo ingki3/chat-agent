@@ -9,6 +9,7 @@ import {
   MEETING_LIMITS,
   MEETING_SESSION_HEADER,
   MEETING_SHA_HEADER,
+  RetryMinutesRequest,
   SetMeetingAdminRequest,
   StopMeetingRequest,
   type CreateMeetingResponse,
@@ -56,6 +57,7 @@ const header = (req: FastifyRequest, name: string) => {
  * - `PUT /api/meetings/:id/pieces/:seq` — one piece (the recording tab's session only)
  * - `POST /api/meetings/:id/finish` — 회의 종료 with the last piece's number (the session only)
  * - `POST /api/meetings/:id/stop` — the owner stops it (a failure the page saw, or 녹음 중단)
+ * - `POST /api/meetings/:id/minutes` — 회의록 다시 만들기 after failed minutes (stage ④, the owner only)
  * - `GET`/`PUT /api/admin/meetings` — the admin's 회의록 모드 switch (off by default)
  */
 export function registerMeetingRoutes(
@@ -71,6 +73,22 @@ export function registerMeetingRoutes(
   });
   const own = (action: "read" | "write") => ({ resource: { kind: MEETING_KIND, action } });
 
+  /**
+   * The admin's switch off: every meeting API but the state (`GET /api/meetings`) and the admin's own refuses —
+   * reads, pieces, 회의 종료, stop (review r1 P1-4). Turning it off stopped every meeting with work left.
+   */
+  const off = (reply: FastifyReply, close = false) =>
+    meetings.enabled() ? undefined : refuse(reply, new MeetingRefusal("meeting_disabled", 403), close);
+  /**
+   * The start's judgement of the last process's meetings still to come (PR #278 replan RP1): every route that changes
+   * a meeting — making one, a piece, 회의 종료, stop, 회의록 다시 만들기 — answers 503 `meeting_unavailable` before it
+   * touches anything. Reads stay open. The five ask it first, then the switch (`writable`): one answer whatever
+   * the route (review r4 P3).
+   */
+  const ready = (reply: FastifyReply, close = false) =>
+    meetings.bootPending() ? refuse(reply, new MeetingRefusal("meeting_unavailable", 503), close) : undefined;
+  const writable = (reply: FastifyReply, close = false) => ready(reply, close) ?? off(reply, close);
+
   app.get("/api/meetings", { config: { noResource: "the caller's own state" } }, async (req, reply) =>
     send(reply, 200, meetings.state(req.ctx.user!.id)),
   );
@@ -79,6 +97,7 @@ export function registerMeetingRoutes(
     "/api/meetings",
     { config: { noResource: "creates a meeting owned by the caller" } },
     async (req, reply) => {
+      if (ready(reply)) return reply;
       const body = CreateMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       const user = deps.users.byId(req.ctx.user!.id);
@@ -106,13 +125,6 @@ export function registerMeetingRoutes(
       }
     },
   );
-
-  /**
-   * The admin's switch off: every meeting API but the state (`GET /api/meetings`) and the admin's own refuses —
-   * reads, pieces, 회의 종료, stop (review r1 P1-4). Turning it off stopped every meeting with work left.
-   */
-  const off = (reply: FastifyReply) =>
-    meetings.enabled() ? undefined : send(reply, 403, { error: "meeting_disabled" });
 
   app.get<{ Params: { id: string } }>(
     "/api/meetings/:id",
@@ -201,7 +213,7 @@ export function registerMeetingRoutes(
     "/api/meetings/:id/finish",
     { config: own("write") },
     async (req, reply) => {
-      if (off(reply)) return reply;
+      if (writable(reply)) return reply;
       const body = FinishMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       try {
@@ -220,10 +232,29 @@ export function registerMeetingRoutes(
     "/api/meetings/:id/stop",
     { config: own("write") },
     async (req, reply) => {
-      if (off(reply)) return reply;
+      if (writable(reply)) return reply;
       const body = StopMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       return send(reply, 200, meetings.stop(req.params.id, STOP_CODES[body.data.reason]));
+    },
+  );
+
+  /**
+   * 회의록 다시 만들기 (stage ④, review R10): `{ attempt }` is the failed attempt the page saw — only that one starts
+   * another (the worker's pass begins it); otherwise the meeting as it is (200). Done, stopped or recording: 409.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/api/meetings/:id/minutes",
+    { config: own("write") },
+    async (req, reply) => {
+      if (writable(reply)) return reply;
+      const body = RetryMinutesRequest.safeParse(req.body ?? {});
+      if (!body.success) return send(reply, 400, { error: "invalid_request" });
+      try {
+        return send(reply, 200, meetings.retryMinutes(req.params.id, body.data.attempt));
+      } catch (e) {
+        return refuse(reply, e);
+      }
     },
   );
 
@@ -235,7 +266,7 @@ export function registerMeetingRoutes(
       "/api/meetings/:id/pieces/:seq",
       { config: own("write") },
       async (req, reply) => {
-        if (!meetings.enabled()) return refuse(reply, new MeetingRefusal("meeting_disabled", 403), true);
+        if (writable(reply, true)) return reply;
         const id = req.params.id;
         const seq = /^\d{1,6}$/.test(req.params.seq) ? Number(req.params.seq) : NaN;
         const token = header(req, MEETING_SESSION_HEADER);

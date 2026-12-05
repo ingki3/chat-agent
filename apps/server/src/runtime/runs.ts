@@ -586,6 +586,11 @@ export class RunManager {
      * point (#45). A regenerate needs none: its user message is already in the history.
      */
     inputText?: string | undefined;
+    /**
+     * Called inside the same transaction right after the run's row is written (#273 stage ④: the meeting links its
+     * minutes run there — review R2). Throwing rolls everything back: no messages, no run, nothing started.
+     */
+    onCreated?: ((run: RunRow) => void) | undefined;
   }): { run: RunRow; user: MessageRow | null; assistant: MessageRow; reused: boolean } {
     if (this.stopping) throw new ShuttingDownError();
     const decided: { plan?: NonNullable<Live["summaryPlan"]> } = {};
@@ -705,6 +710,7 @@ export class RunManager {
           endedAt: null,
         };
         this.db.insert(runs).values(run).run();
+        input.onCreated?.(run);
         if (adapter)
           this.conversations.updateMessage(assistant.id, {
             runtime: run.runtime,

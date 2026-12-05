@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import { TEST_MARKER, TEST_SKILL_TOOL, TEST_TOOL } from "../connections/tester.js";
-import { FINANCE_DISCLAIMER, financeLabel, type FinanceMeta, type RuntimeId } from "@agentlee/shared";
+import {
+  FINANCE_DISCLAIMER,
+  financeLabel,
+  MEETING_MINUTES_PROMPT,
+  type FinanceMeta,
+  type RuntimeId,
+} from "@agentlee/shared";
 import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
   CITATION_SCENARIOS,
@@ -81,6 +87,9 @@ import {
  *   /file-cite <fileId> <snippet>   one real `file_cite` of that id (e.g. another user's file) and a cited sentence
  *   "기억해줘: …", "나에 대해 기억해줘: …", "기억 <n>번 잊어줘", "기억 <n>번 고쳐줘: …", /memory-inject, /memory-raw <json>
  *                     real calls of our `memory_list` / `memory_propose` (#145, `fake-memory.ts`)
+ *   "회의가 끝났어요. 회의록을 작성해 주세요." (the server's minutes request, #273 stage ④)   real calls of our
+ *                     `meeting_transcript` page by page (`next.cursor`) to the last page, then one `artifact_create`
+ *                     (markdown: the six headings of meeting@2, with the first and the last line it read)
  *   /ref-file-cite, /ref-cite, /ref-refetch-cite, /ref-artifact-update   after a runtime switch (#53): real calls
  *                     with the ids this session read from its start context's conversation references
  *                     (`fake-switch.ts`)
@@ -98,6 +107,12 @@ export type FakeStep =
    * `meeting_transcript` answer) — the reply quotes what the real tool call returned.
    */
   | { quoteStamp: number }
+  /**
+   * 회의록 모드 (#273 stage ④): the minutes — `meeting_transcript` read page by page to the last one (real calls),
+   * then one real `artifact_create` of a markdown artifact with the meeting@2 headings, quoting the first line read
+   * and the last page's last line.
+   */
+  | { minutes: true }
   | { reasoning: string }
   | { delayMs: number }
   | { tool: string; ms: number; input?: unknown; output?: unknown; isError?: boolean }
@@ -533,6 +548,13 @@ export const defaultScript: FakeScript = (input, memory) => {
       ...(yt[4] ? [{ call: "audio_transcribe", input: { fileId: "$0.fileId" } }] : []),
       { text: yt[4] ? "화자별 대본을 만들었어요." : "음성 파일을 저장했어요." },
     ];
+  // 회의록 모드 (#273 stage ④): the server's minutes request — the whole transcript read, one markdown artifact.
+  if (t === MEETING_MINUTES_PROMPT)
+    return [
+      { text: "회의록을 정리할게요. " },
+      { minutes: true },
+      { text: "회의록을 만들었어요. 카드에서 열어 보세요." },
+    ];
   // 회의록 모드 (#273 stage ③): `/meeting search <words>` and `/meeting read [fromSec toSec]` — a real
   // `meeting_transcript` call, then a reply quoting the first time it returned.
   const meeting = /^\/meeting\s+(search|read)(?:\s+([\s\S]+))?$/.exec(t);
@@ -732,6 +754,11 @@ export class FakeRuntime implements RuntimeAdapter {
       usesTools?: boolean;
       /** Runs get our MCP server (for `call` steps) while the connection test stays scripted (FAKE_RUNTIME=1). */
       runTools?: boolean;
+      /**
+       * 회의록 모드 (#273 stage ④, FAKE_MEETING_HOLD=1 — the e2e run): the minutes request waits at this gate first,
+       * until a `/release <name>` (the page is seen while the minutes are written).
+       */
+      minutesGate?: string;
       /** Act like a real runtime that needs a connection (#17). */
       needsConnection?: boolean;
       /** `canSwitchModelInSession` (default true): false = a model change needs a fresh session (#45). */
@@ -832,6 +859,8 @@ export class FakeRuntime implements RuntimeAdapter {
           { ...input, text: typedText(input.text), model: input.model || state.model },
           state.memory,
         );
+        if (this.opts.minutesGate && typedText(input.text).trim() === MEETING_MINUTES_PROMPT)
+          steps.unshift({ gate: this.opts.minutesGate });
         async function* events(): AsyncGenerator<RuntimeEvent> {
           let seq = 0;
           const outputs: unknown[] = [];
@@ -859,6 +888,84 @@ export class FakeRuntime implements RuntimeAdapter {
               raw += text;
               reply.text = raw.trim();
               yield { type: "text_delta", text };
+            } else if ("minutes" in step) {
+              // Every page of the transcript, through the real tool, to the last one (`next.cursor`).
+              const lines: string[] = [];
+              let cursor: string | undefined;
+              let speakers = "provisional";
+              let pages = 0;
+              // Read to the end (until no `next.cursor`): a failed read, or a cursor seen before (an answer that would
+              // loop), makes no minutes — no page cap (PR #278 review r4: a 2-hour meeting is more than 100 pages).
+              let whole = false;
+              const seen = new Set<string>();
+              for (;;) {
+                const callId = `call-${++seq}`;
+                const input = cursor ? { cursor } : {};
+                yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}meeting_transcript`, input };
+                const r = await callOurTool(state.mcp, "meeting_transcript", input);
+                outputs.push(r.output);
+                if (ctrl.signal.aborted) return;
+                yield { type: "tool_end", callId, output: r.output, ...(r.isError ? { isError: true } : {}) };
+                const out = r.output as
+                  | { content?: unknown; next?: { cursor?: unknown }; status?: { speakers?: unknown } }
+                  | undefined;
+                if (r.isError || !out) break;
+                pages++;
+                if (typeof out.status?.speakers === "string") speakers = out.status.speakers;
+                if (typeof out.content === "string")
+                  lines.push(...out.content.split("\n").filter((l) => /^\[(\d|--)/.test(l)));
+                cursor = typeof out.next?.cursor === "string" ? out.next.cursor : undefined;
+                if (!cursor) {
+                  whole = true;
+                  break;
+                }
+                if (seen.has(cursor)) break;
+                seen.add(cursor);
+              }
+              if (!whole) {
+                const text = "대본을 끝까지 읽지 못해 회의록을 만들지 않았어요. ";
+                raw += text;
+                reply.text = raw.trim();
+                yield { type: "text_delta", text };
+                continue;
+              }
+              const first = lines[0] ?? "(받아쓴 내용 없음)";
+              const last = lines.at(-1) ?? "(받아쓴 내용 없음)";
+              const stamp = /^\[[^\]]*\]/.exec(last)?.[0] ?? "[--:--]";
+              const content = [
+                "# 회의록",
+                "",
+                "## 한 줄 요약",
+                `가짜 회의록이에요 — 대본 ${pages}쪽 ${lines.length}줄을 읽었어요. ${stamp}`,
+                "",
+                "## 참석자",
+                "- 화자 1",
+                "- 화자 2",
+                "",
+                "## 주요 논의",
+                `- 처음: ${first}`,
+                `- 마지막: ${last}`,
+                "",
+                "## 결정 사항",
+                "- 없음",
+                "",
+                "## 할 일",
+                "| 할 일 | 담당 | 기한 | 근거 시각 |",
+                "| --- | --- | --- | --- |",
+                `| 회의록 확인 | 미정 | 미정 | ${stamp} |`,
+                "",
+                "## 미결 질문",
+                "- 없음",
+                "",
+                speakers === "final" ? "화자 번호는 전체 녹음 기준이에요." : "화자 번호는 임시예요.",
+              ].join("\n");
+              const callId = `call-${++seq}`;
+              const input = { kind: "markdown", title: "회의록", content };
+              yield { type: "tool_start", callId, name: `${OUR_TOOL_PREFIX}artifact_create`, input };
+              const r = await callOurTool(state.mcp, "artifact_create", input);
+              outputs.push(r.output);
+              if (ctrl.signal.aborted) return;
+              yield { type: "tool_end", callId, output: r.output, ...(r.isError ? { isError: true } : {}) };
             } else if ("reasoning" in step) yield { type: "reasoning_delta", text: step.reasoning };
             else if ("delayMs" in step) await sleep(step.delayMs, ctrl.signal);
             else if ("tool" in step) {

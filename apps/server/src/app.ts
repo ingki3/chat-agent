@@ -643,6 +643,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       runtimes.register(
         new FakeRuntime({
           runTools: true,
+          // FAKE_MEETING_HOLD=1 (the e2e run): the minutes run waits at its gate (#273 stage ④).
+          ...(config.fakeMeetingHold ? { minutesGate: "meeting-minutes" } : {}),
           models: [
             {
               id: "fake-large",
@@ -1251,7 +1253,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       runner:
         opts.meetings?.runner ??
         (config.fakeRuntime && config.env !== "test"
-          ? fixtureMeetingRunner(meetingPieceSeconds!)
+          ? fixtureMeetingRunner(meetingPieceSeconds!, { hold: config.fakeMeetingHold })
           : sandboxedAudioRunner()),
       state:
         opts.meetings?.state ??
@@ -1265,6 +1267,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       cleanup: () => storedRescrub.cleanup(),
       allowed: (userId) => mcp.allows(userId, AUDIO_SKILL),
       active: (userId) => users.byId(userId)?.active === true,
+      // Stage ④: the minutes are a standard run; its end is notified (bound late).
+      runs: runManager,
+      notifications: () => app.notifications,
       log: app.log,
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
       ...(opts.meetings?.freeBytes ? { freeBytes: opts.meetings.freeBytes } : {}),

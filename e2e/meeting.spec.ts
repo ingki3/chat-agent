@@ -2,11 +2,12 @@ import { expect, test, type Browser, type Page } from "@playwright/test";
 import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
 
 /**
- * 회의록 모드 (#273 stages ② and ③) in desktop Chromium with a fake microphone (`--use-fake-device-for-media-stream`: a
+ * 회의록 모드 (#273 stages ②, ③ and ④) in desktop Chromium with a fake microphone (`--use-fake-device-for-media-stream`: a
  * beeping track) and the permission prompt answered (`--use-fake-ui-for-media-stream`). The e2e server
  * (FAKE_RUNTIME) transcribes with a scripted runner (no ffmpeg, no model — `apps/server/src/meetings/fixture.ts`)
  * and cuts pieces of 4 seconds; questions go to the FakeRuntime, whose `/meeting search|read` makes a real
- * `meeting_transcript` call to our MCP server. The switch is server-wide and so is the one recording a server allows: these tests run
+ * `meeting_transcript` call to our MCP server; stage ④'s minutes request reads the whole transcript through it and makes
+ * one markdown artifact (`{ minutes: true }`, apps/server/src/runtime/fake.ts). The switch is server-wide and so is the one recording a server allows: these tests run
  * one after another, in the desktop project only.
  */
 test.describe.configure({ mode: "serial" });
@@ -193,25 +194,86 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   await panel.getByTestId("meeting-fold").click();
   await page.setViewportSize({ width: 1280, height: 800 });
 
-  // 회의 종료 while a question is still being answered: neither stops the other.
+  // 회의 종료 while a question is still being answered: neither stops the other. Stage ④, each step held where the e2e
+  // server lets the page be seen (FAKE_MEETING_HOLD): the final speaker pass, the minutes waiting for that answer, the
+  // minutes being written.
+  const release = async (name: string) => {
+    const c = await newConversation(page.request, baseURL!, `release ${name}`);
+    const r = await page.request.post(`/api/conversations/${c.id}/messages`, {
+      data: { text: `/release ${name}` },
+      headers: csrf(baseURL!),
+    });
+    expect(r.status()).toBe(201);
+  };
+  const status = panel.getByTestId("meeting-status");
+  const head = panel.getByTestId("meeting-transcript-head");
   const gate = `mtg-${Date.now()}`;
   await sendMessage(page, `/gate ${gate}`);
-  await expect(page.getByTestId("assistant").last()).toContainText("기다릴게요.");
+  // That answer itself, not "the last one" (the minutes' reply comes after it).
+  const asked = page.getByTestId("assistant").filter({ hasText: "기다릴게요." });
+  await expect(asked).toContainText("기다릴게요.");
   await panel.getByTestId("meeting-finish").click();
-  await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 끝", { timeout: 30_000 });
+  await expect(status).toHaveText("화자 정리 중", { timeout: 30_000 });
+  await expect(head).toContainText("화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요)");
   await expect(panel.getByTestId("meeting-finish")).toHaveCount(0);
-  const elsewhere = await newConversation(page.request, baseURL!, "release");
-  const released = await page.request.post(`/api/conversations/${elsewhere.id}/messages`, {
-    data: { text: `/release ${gate}` },
-    headers: csrf(baseURL!),
+  await release("meeting-final");
+  await expect(status).toHaveText("회의록 작성 대기(진행 중인 답변이 끝나면 시작)", { timeout: 30_000 });
+  await expect(head).toContainText("화자 구분을 마쳤어요(전체 녹음 기준)");
+  // Another tab opened now reads the conversation before the minutes begin; its live state comes only once they are
+  // done (a slow stream) — its first state is then `done`, and it must still show the minutes (review r2).
+  const late = await page.context().newPage();
+  let letGo!: () => void;
+  const held = new Promise<void>((r) => (letGo = r));
+  await late.route(`**/api/meetings/${id}/events`, async (route) => {
+    await held;
+    await route.continue();
   });
-  expect(released.status()).toBe(201);
-  await expect(page.getByTestId("assistant").last()).toContainText("끝났어요.", { timeout: 20_000 });
+  await late.goto(`/c/${id}`);
+  await expect(late.getByTestId("assistant").last()).toContainText("기다릴게요.");
+  await release(gate);
+  await expect(asked).toContainText("끝났어요.", { timeout: 20_000 });
+  // The minutes run begins once that answer ended — held while it writes.
+  await expect(status).toHaveText("회의록 작성 중", { timeout: 30_000 });
+  await release("meeting-minutes");
+  // Then the minutes: the server's request as a user bubble, the reply with its artifact card, the bar done.
+  await expect(panel.getByTestId("meeting-status")).toHaveText("완료", { timeout: 30_000 });
+  await expect(page.getByTestId("user-message").last()).toContainText(
+    "회의가 끝났어요. 회의록을 작성해 주세요.",
+  );
+  const minutesReply = page.getByTestId("assistant").last();
+  await expect(minutesReply).toContainText("회의록을 만들었어요.", { timeout: 20_000 });
+  await expect(minutesReply.getByTestId("artifact-card")).toHaveCount(1);
   const v = await (await page.request.get(`/api/meetings/${id}`)).json();
-  expect(v).toMatchObject({ status: "ended", errorCode: null });
+  expect(v).toMatchObject({ status: "done", errorCode: null, finalPass: "final" });
+  expect(v.minutes.artifactId).toEqual(expect.any(String));
   expect(v.expectedLastSeq).toBeGreaterThanOrEqual(3);
   expect(v.pieces.missing).toBe(0);
-  // Ended: the stream said so and closed — nothing opened or read again.
+  // The question was answered before the minutes were asked for (the order of the conversation).
+  const order = (
+    (await (await page.request.get(`/api/conversations/${id}/messages`)).json()) as {
+      items: { role: string; parts: { type: string; text?: string }[] }[];
+    }
+  ).items.map((m) => `${m.role}:${m.parts.map((p) => (p.type === "text" ? (p.text ?? "") : "")).join("")}`);
+  const answeredAt = order.findIndex((x) => x.startsWith("assistant:") && x.includes("끝났어요."));
+  const askedAt = order.findIndex((x) => x === "user:회의가 끝났어요. 회의록을 작성해 주세요.");
+  expect(answeredAt).toBeGreaterThanOrEqual(0);
+  expect(askedAt).toBeGreaterThan(answeredAt);
+  // The late tab: its first live state is already `done` — the conversation is read again and the card shows.
+  letGo();
+  await expect(late.getByTestId("meeting-status")).toHaveText("완료", { timeout: 20_000 });
+  await expect(late.getByTestId("assistant").last()).toContainText("회의록을 만들었어요.", {
+    timeout: 20_000,
+  });
+  await expect(late.getByTestId("assistant").last().getByTestId("artifact-card")).toHaveCount(1);
+  await late.close();
+  // One notification of the minutes.
+  const inbox = (await (await page.request.get("/api/notifications")).json()) as {
+    items: { kind: string; url: string; body: string }[];
+  };
+  const told = inbox.items.filter((x) => x.kind === "meeting_done");
+  expect(told).toHaveLength(1);
+  expect(told[0]).toMatchObject({ url: `/c/${id}`, body: "회의록이 완성됐어요. 눌러서 대화에서 보세요." });
+  // Done: the stream said so and closed — nothing opened or read again.
   const after = streams.length;
   await page.waitForTimeout(2500);
   expect(streams.length).toBe(after);
@@ -230,6 +292,18 @@ test("start → the live panel (SSE, never polled) → a question while recordin
     expect([r.status(), (await r.json()).error]).toEqual([403, "forbidden"]);
   }
   await ctx.close();
+  // The minutes' page: the six sections of meeting@2, the last page of the transcript quoted.
+  await panel.getByTestId("meeting-minutes-link").click();
+  await expect(page).toHaveURL(new RegExp(`/a/${v.minutes.artifactId}$`));
+  for (const h of ["한 줄 요약", "참석자", "주요 논의", "결정 사항", "할 일", "미결 질문"])
+    await expect(page.getByRole("heading", { name: h, exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("화자 번호는 전체 녹음 기준이에요.")).toBeVisible();
+  // The minutes artifact alone may be shared (확정 사항 7).
+  const shareMinutes = await page.request.post(`/api/artifacts/${v.minutes.artifactId}/shares`, {
+    data: { target: { audience: "family" }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(shareMinutes.status()).toBeLessThan(300);
   // The recording is over: the new-conversation screen offers a new one again.
   await page.goto("/");
   await expect(page.getByRole("button", { name: "🎙️ 회의록 모드로 시작" })).toBeEnabled();
@@ -248,13 +322,16 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   await box2.fill("초안 그대로");
   await expect(d.getByTestId("meeting-side")).toBeVisible();
   await expect(box2).toHaveValue("초안 그대로");
-  // Followed while it streams (as in chat.spec.ts), then stopped.
+  // A question in the finished meeting is answered (the general thread's auto-follow is chat.spec.ts's — and #279's),
+  // then stopped. The minutes' card above and the answer are there to see.
   await sendMessage(d, "/long 400");
   const long = d.getByTestId("assistant").last();
   await expect(long).toContainText("단어120", { timeout: 20_000 });
-  const thread = d.getByTestId("thread");
-  expect(await thread.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
-  expect(await thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(80);
+  const card = d.getByTestId("artifact-card").last();
+  await card.scrollIntoViewIfNeeded();
+  await expect(card).toBeInViewport();
+  await long.scrollIntoViewIfNeeded();
+  await expect(long).toBeInViewport();
   await d.getByRole("button", { name: "■ 중지" }).click();
   await expect(long).toHaveAttribute("data-status", "stopped");
   await direct.close();
@@ -263,7 +340,8 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/c/${id}`);
   const narrow = page.getByTestId("meeting-panel");
-  await expect(narrow.getByTestId("meeting-status")).toHaveText("녹음 끝");
+  await expect(narrow.getByTestId("meeting-status")).toHaveText("완료");
+  await expect(narrow.getByTestId("meeting-minutes-link")).toBeInViewport();
   await expect(narrow.getByTestId("meeting-fold")).toHaveText("받아쓰기 펼치기");
   await expect(narrow.getByTestId("meeting-transcript")).toHaveCount(0);
   await expect(page.getByTestId("meeting-composer-notice")).toBeInViewport();

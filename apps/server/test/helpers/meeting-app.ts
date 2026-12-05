@@ -106,16 +106,27 @@ export type Script = {
   overrun?: boolean;
   /** Until resolved, every transcribe waits (and answers as killed when its signal is aborted). */
   block?: Promise<void>;
+  /**
+   * Stage ④'s final pass (the whole meeting's WAV, `full.wav`): fails, or waits until resolved (answering as killed
+   * when aborted — or, `late`, only after it is resolved: a runner that ends late).
+   */
+  finalFails?: boolean;
+  finalBlock?: Promise<void>;
+  /** The live speaker windows' Nemotron waits until resolved (answering as killed when aborted). */
+  windowBlock?: Promise<void>;
+  late?: boolean;
 };
 export type Calls = {
   convert: number;
   transcribe: { seconds: number; values: number[] }[];
   diarize: { seconds: number }[];
   aborted: number;
+  /** Stage ④: the PCM of every whole-meeting WAV the final pass gave Nemotron (with its header's data size). */
+  full: { pcm: Buffer; declared: number; workdir: string }[];
 };
 
 export function scripted(s: Script = {}) {
-  const calls: Calls = { convert: 0, transcribe: [], diarize: [], aborted: 0 };
+  const calls: Calls = { convert: 0, transcribe: [], diarize: [], aborted: 0, full: [] };
   const runner: AudioRunner = {
     async convert(job) {
       const n = ++calls.convert;
@@ -154,9 +165,41 @@ export function scripted(s: Script = {}) {
       }
       return { ok: true, segments };
     },
-    async diarize(job) {
+    async diarize(job, signal) {
       const pcm = readWavPcm(job.wav)!;
       calls.diarize.push({ seconds: pcm.length / 32000 });
+      if (path.basename(job.wav) === "full.wav") {
+        calls.full.push({ pcm, declared: fs.readFileSync(job.wav).readUInt32LE(40), workdir: job.workdir });
+        if (s.finalBlock)
+          await Promise.race([
+            s.finalBlock,
+            ...(s.late
+              ? []
+              : [
+                  new Promise<void>((r) => {
+                    if (signal?.aborted) return r();
+                    signal?.addEventListener("abort", () => r(), { once: true });
+                  }),
+                ]),
+          ]);
+        if (signal?.aborted) {
+          calls.aborted++;
+          return { ok: false, code: "audio_failed" };
+        }
+        if (s.finalFails) return { ok: false, code: "audio_failed" };
+      } else if (s.windowBlock) {
+        await Promise.race([
+          s.windowBlock,
+          new Promise<void>((r) => {
+            if (signal?.aborted) return r();
+            signal?.addEventListener("abort", () => r(), { once: true });
+          }),
+        ]);
+        if (signal?.aborted) {
+          calls.aborted++;
+          return { ok: false, code: "audio_failed" };
+        }
+      }
       if (s.diarizeFails) return { ok: false, code: "audio_failed" };
       return {
         ok: true,
@@ -182,7 +225,8 @@ export type Opts = {
   db?: Db;
   dataDir?: string;
   publicLinks?: boolean;
-  free?: number;
+  /** Free space of the data volume (a function: read at every check). */
+  free?: number | (() => number);
   /** The accounts of an earlier app on the same database: signed in again. */
   family?: Family;
   limits?: Partial<MeetingLimits>;
@@ -236,7 +280,7 @@ export async function start(o: Opts = {}) {
         state: o.state ?? AVAILABLE,
         start: true,
         now: () => clock.t,
-        freeBytes: () => o.free ?? 100 * 1024 ** 3,
+        freeBytes: () => (typeof o.free === "function" ? o.free() : (o.free ?? 100 * 1024 ** 3)),
         // Driven by hand (`idle`): no timer fires on its own.
         limits: { tickMs: 3_600_000, ...o.limits },
       },
@@ -314,6 +358,19 @@ export async function start(o: Opts = {}) {
     );
   };
   const idle = () => app.meetings!.idle();
+  /**
+   * Stage ④: the meeting driven to its end — passes run until it is no longer `finalizing` (the minutes run runs
+   * between them, as on the real timer's passes). Its row then.
+   */
+  const settle = async (id: string, max = 200) => {
+    for (let i = 0; i < max; i++) {
+      await app.meetings!.idle();
+      const m = app.meetings!.get(id);
+      if (!m || m.status !== "finalizing") return m;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error("the meeting did not settle");
+  };
   return {
     app,
     db,
@@ -327,6 +384,7 @@ export async function start(o: Opts = {}) {
     transcript,
     segments,
     idle,
+    settle,
     runtime,
     clock,
     dataDir,

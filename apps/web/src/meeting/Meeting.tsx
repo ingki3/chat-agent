@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "react-router";
 import {
   MEETING_CODE_TEXT,
+  MEETING_FAILED_TEXT,
   MEETING_PRIVACY_NOTICE,
   meetingLineText,
   meetingLines,
@@ -22,7 +23,9 @@ import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
 /**
  * 회의록 모드 on screen (#273, desktop Chrome): the start button of the new-conversation screen, and the meeting
  * conversation's side panel — the recording bar with the input level, and the transcript followed live (stage ③:
- * server-sent events, never polled) — beside the conversation, where questions are asked while it records.
+ * server-sent events, never polled) — beside the conversation, where questions are asked while it records. Stage ④:
+ * after 회의 종료 the bar says where the end is (화자 정리 → 회의록 작성 → 완료 · 회의록 보기, or 회의록 다시 만들기); the
+ * minutes run itself is followed by the conversation like any reply (its two queries invalidated — no stream of ours).
  */
 
 export const MEETINGS_KEY = ["meetings", "state"] as const;
@@ -124,8 +127,71 @@ const STATUS: Record<MeetingView["status"], string> = {
   finalizing: "정리 중",
   done: "완료",
   stopped: "멈춤",
-  failed: "실패",
+  failed: "회의록 실패",
 };
+
+/** The bar's state (stage ④): while `finalizing`, which step it is in. */
+export function meetingStatusText(v: Pick<MeetingView, "status" | "finalPass" | "minutes">): string {
+  if (v.status !== "finalizing") return STATUS[v.status];
+  if (!v.finalPass) return "화자 정리 중";
+  if (!v.minutes?.runId) return "회의록 작성 대기(진행 중인 답변이 끝나면 시작)";
+  return "회의록 작성 중";
+}
+
+/** The transcript's header (stage ④): provisional while recording; final, or kept provisional, once it is over. */
+export function transcriptHead(v: Pick<MeetingView, "status" | "finalPass"> | undefined): string {
+  if (v?.finalPass === "final")
+    return "받아쓰기 · 화자 구분을 마쳤어요(전체 녹음 기준). 이름은 회의록에서 추정해요.";
+  if (v?.finalPass === "kept") return "받아쓰기 · 화자 번호는 임시예요(최종 정리를 하지 못했어요).";
+  if (v?.status === "stopped" || v?.status === "ended") return "받아쓰기 · 화자 번호는 임시예요.";
+  return "받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).";
+}
+
+/** The minutes' state as the page applies it (PR #278 replan RP2): status, attempt, run, artifact. */
+export const minutesKeyOf = (v: Pick<MeetingView, "status" | "minutes">): string =>
+  [v.status, v.minutes?.attempt ?? 0, v.minutes?.runId ?? "", v.minutes?.artifactId ?? ""].join(":");
+
+/**
+ * The conversation is read again when the minutes' state differs from the one last applied — the first state seen
+ * too, unless the meeting still records then (nothing of the minutes yet). No guess from what the cache holds.
+ */
+export function minutesChanged(applied: string | null, v: Pick<MeetingView, "status" | "minutes">): boolean {
+  // Only the first state seen is let go while it records (PR #278 review r4 P3); after that, any other key is a change.
+  if (applied === null) return v.status !== "recording" && v.status !== "finishing";
+  return minutesKeyOf(v) !== applied;
+}
+
+/**
+ * The minutes run (stage ④) is followed as any reply: the conversation's messages and run read again — a read under
+ * way cancelled and started anew (it may have begun before the minutes did) — and the page's own run stream takes it
+ * from there.
+ */
+export function followMinutes(qc: QueryClient, conversationId: string): void {
+  for (const queryKey of [
+    ["messages", conversationId],
+    ["active-run", conversationId],
+  ]) {
+    // `cancelRefetch` alone joins a first read still under way (no data yet) instead of starting anew: cancelled first.
+    void qc
+      .cancelQueries({ queryKey })
+      .then(() => qc.refetchQueries({ queryKey }, { cancelRefetch: true }))
+      .catch(() => undefined);
+  }
+}
+
+/**
+ * 회의록 다시 만들기 (stage ④, review R10): the failed attempt this page saw is sent; the answer replaces the view and
+ * the live stream (ended with the failure) is opened again.
+ */
+export async function retryMinutes(
+  qc: QueryClient,
+  conversationId: string,
+  attempt: number,
+  reopen: () => void,
+): Promise<void> {
+  qc.setQueryData(meetingKey(conversationId), await meetingsApi.retryMinutes(conversationId, attempt));
+  reopen();
+}
 
 /** Ticks every second while `on` (the elapsed time). */
 function useNow(on: boolean): number {
@@ -214,7 +280,17 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [folded, setFolded] = useState(startsFolded);
+  const [retrying, setRetrying] = useState(false);
   const qc = useQueryClient();
+  // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
+  // the first state seen too — the conversation is read again.
+  const applied = useRef<string | null>(null);
+  useEffect(() => {
+    if (!v) return;
+    const changed = minutesChanged(applied.current, v);
+    applied.current = minutesKeyOf(v);
+    if (changed) followMinutes(qc, conversationId);
+  }, [v, qc, conversationId]);
   // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
   // own length, never "until now" (review r1 P3).
   // While it records: the clock. This tab, from its microphone closing until the server has the final length (its
@@ -231,13 +307,28 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           ? now - v.startedAt
           : (v?.recordedSeconds ?? 0) * 1000;
   const code = mine?.endCode ?? v?.errorCode ?? null;
-  // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop.
+  // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop. Failed
+  // minutes (stage ④): why, in the words for the minutes.
   const codeText =
-    code && MEETING_CODE_TEXT[code]
-      ? v?.status === "stopped" && !MEETING_CODE_TEXT[code]!.includes("멈췄")
-        ? `${MEETING_CODE_TEXT[code]} — 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.`
-        : MEETING_CODE_TEXT[code]
-      : null;
+    v?.status === "failed"
+      ? (MEETING_FAILED_TEXT[code ?? ""] ?? MEETING_FAILED_TEXT.meeting_minutes_failed!)
+      : code && MEETING_CODE_TEXT[code]
+        ? v?.status === "stopped" && !MEETING_CODE_TEXT[code]!.includes("멈췄")
+          ? `${MEETING_CODE_TEXT[code]} — 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.`
+          : MEETING_CODE_TEXT[code]
+        : null;
+  const retry = async () => {
+    if (!v || retrying) return;
+    setRetrying(true);
+    setError(null);
+    try {
+      await retryMinutes(qc, conversationId, v.minutes?.attempt ?? 0, live.reopen);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setRetrying(false);
+    }
+  };
   const stop = async () => {
     setStopping(true);
     try {
@@ -258,7 +349,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
     <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
       <div className="meeting-bar" data-testid="meeting-bar">
         <span className={`meeting-dot${open ? " live" : ""}`} aria-hidden="true" />
-        <b data-testid="meeting-status">{v ? STATUS[v.status] : "…"}</b>
+        <b data-testid="meeting-status">{v ? meetingStatusText(v) : "…"}</b>
         <span className="muted" data-testid="meeting-elapsed">
           {minSec(elapsed)}
         </span>
@@ -298,6 +389,26 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {v?.status === "recording" && !recordingHere && (
             <button type="button" disabled={stopping} onClick={() => void stop()} data-testid="meeting-stop">
               녹음 중단
+            </button>
+          )}
+          {v?.status === "done" && v.minutes?.artifactId && (
+            <Link
+              className="meeting-minutes-link"
+              to={`/a/${v.minutes.artifactId}`}
+              data-testid="meeting-minutes-link"
+            >
+              회의록 보기
+            </Link>
+          )}
+          {v?.status === "failed" && (
+            <button
+              type="button"
+              className="primary"
+              disabled={retrying}
+              onClick={() => void retry()}
+              data-testid="meeting-retry"
+            >
+              회의록 다시 만들기
             </button>
           )}
         </span>
@@ -340,7 +451,12 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {error}
         </p>
       )}
-      <Transcript lines={lines} folded={folded} onFold={() => setFolded((f) => !f)} />
+      <Transcript
+        lines={lines}
+        head={transcriptHead(v)}
+        folded={folded}
+        onFold={() => setFolded((f) => !f)}
+      />
     </section>
   );
 }
@@ -360,10 +476,12 @@ export const followKey = (lines: readonly MeetingLine[]): string => {
 
 function Transcript({
   lines,
+  head,
   folded,
   onFold,
 }: {
   lines: readonly MeetingLine[];
+  head: string;
   folded: boolean;
   onFold: () => void;
 }) {
@@ -377,7 +495,9 @@ function Transcript({
   return (
     <div className="meeting-transcript">
       <div className="meeting-transcript-head">
-        <p className="muted small">받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).</p>
+        <p className="muted small" data-testid="meeting-transcript-head">
+          {head}
+        </p>
         <button
           type="button"
           className="ghost small"

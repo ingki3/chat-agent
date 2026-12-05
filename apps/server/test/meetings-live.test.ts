@@ -137,12 +137,16 @@ describe("the live stream (review R1, R5)", () => {
     const n = s.events.length;
     await new Promise((r) => setTimeout(r, 200));
     expect(s.events.length).toBe(n);
-    // Ended: its last state, then `end`, and the stream closes.
+    // Recorded to its end: `finalizing` (stage ④) is still followed — the final speakers and the minutes come in it.
     expect((await t.finish(m, 2)).statusCode).toBe(200);
     await t.idle();
+    await vi.waitFor(() => expect(s.last().view.status).toBe("finalizing"));
+    expect(s.ended).toBe(false);
+    // Done: its last state, then `end`, and the stream closes.
+    await t.settle(id);
     await vi.waitFor(() => expect(s.ended).toBe(true));
     expect(s.events.at(-1)!.event).toBe("end");
-    expect(s.last().view.status).toBe("ended");
+    expect(s.last().view.status).toBe("done");
     expect(s.last()).toEqual(await reads(t, id));
     // A page opened afterwards: one event and the end.
     const late = await follow(t, id);
@@ -873,7 +877,7 @@ describe("the turn's note, the instructions and the memory rule (review R2, R3, 
       String(t.db.$client.prepare("select instructions from runs where id = ?").pluck().get(r1.id)).split(
         ",",
       ),
-    ).toContain("meeting@1");
+    ).toContain("meeting@2");
     // R3: a meeting conversation counts as having outside material (memory proposals are never auto-applied).
     expect(t.app.memoryProposals!.externalInHistory(id)).toBe(true);
   });
@@ -926,7 +930,7 @@ describe("the turn's note, the instructions and the memory rule (review R2, R3, 
     expect(assembleInstructions({ ...base, tools: ["web_search"] }).versions).toEqual(["common@12"]);
     expect(assembleInstructions({ ...base, tools: ["meeting_transcript"] }).versions).toEqual([
       "common@12",
-      "meeting@1",
+      "meeting@2",
     ]);
     expect(t.app.memoryProposals!.externalInHistory(c.id)).toBe(false);
   });

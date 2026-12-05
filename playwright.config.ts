@@ -59,6 +59,8 @@ export default defineConfig({
       FAKE_RUNTIME: "1",
       // …also as "Codex", so a runtime switch runs end to end (#53, e2e/runtime-switch.spec.ts).
       FAKE_RUNTIME_CODEX: "1",
+      // A meeting's final pass and minutes wait at gates the meeting e2e releases (#273 stage ④, e2e/meeting.spec.ts).
+      FAKE_MEETING_HOLD: "1",
       // Production mode with the scripted runtimes is refused unless this says it is the e2e run.
       FAKE_RUNTIME_IN_PRODUCTION: "e2e",
       // Public artifact links (#204, e2e/public-links.spec.ts).

@@ -535,6 +535,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meetings.status": ENUM,
   "meetings.recorder_session": HASH,
   "meetings.live_speakers": { exempt: "speaker numbers and times (JSON of numbers, made by the server)" },
+  "meetings.final_pass": ENUM,
   "meetings.minutes_run_id": ID,
   "meetings.minutes_artifact_id": ID,
   "meetings.final_file_id": ID,
