@@ -334,6 +334,15 @@ describe("Claude adapter (#15): settings it hands to the SDK", () => {
     expect(log.options[1]!.systemPrompt).toBe(log.options[0]!.systemPrompt);
   });
 
+  it("a session is kept on disk unless it is ephemeral (#287: a one-off translation keeps no record)", async () => {
+    const { a, log } = adapter({ x: sdk.answer("s", "ok"), y: sdk.answer("s", "ok") });
+    await collect((await a.start(ctx())).turn({ text: "x", model: "claude-haiku-5-5" }).events);
+    await collect(
+      (await a.start(ctx({ ephemeral: true }))).turn({ text: "y", model: "claude-haiku-5-5" }).events,
+    );
+    expect(log.options.map((o) => o.persistSession)).toEqual([true, false]);
+  });
+
   it("prompts go verbatim (no @file expansion, no slash commands)", async () => {
     const { a, log } = adapter({ "@../secret.txt /login": sdk.answer("s", "ok") });
     await collect(
