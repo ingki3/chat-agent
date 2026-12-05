@@ -321,13 +321,16 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   await box2.fill("초안 그대로");
   await expect(d.getByTestId("meeting-side")).toBeVisible();
   await expect(box2).toHaveValue("초안 그대로");
-  // Followed while it streams (as in chat.spec.ts), then stopped.
+  // A question in the finished meeting is answered (the general thread's auto-follow is chat.spec.ts's — and #279's),
+  // then stopped. The minutes' card above and the answer are there to see.
   await sendMessage(d, "/long 400");
   const long = d.getByTestId("assistant").last();
   await expect(long).toContainText("단어120", { timeout: 20_000 });
-  const thread = d.getByTestId("thread");
-  expect(await thread.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
-  expect(await thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(80);
+  const card = d.getByTestId("artifact-card").last();
+  await card.scrollIntoViewIfNeeded();
+  await expect(card).toBeInViewport();
+  await long.scrollIntoViewIfNeeded();
+  await expect(long).toBeInViewport();
   await d.getByRole("button", { name: "■ 중지" }).click();
   await expect(long).toHaveAttribute("data-status", "stopped");
   await direct.close();
