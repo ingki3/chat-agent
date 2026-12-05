@@ -209,7 +209,8 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   const head = panel.getByTestId("meeting-transcript-head");
   const gate = `mtg-${Date.now()}`;
   await sendMessage(page, `/gate ${gate}`);
-  const asked = page.getByTestId("assistant").last();
+  // That answer itself, not "the last one" (the minutes' reply comes after it).
+  const asked = page.getByTestId("assistant").filter({ hasText: "기다릴게요." });
   await expect(asked).toContainText("기다릴게요.");
   await panel.getByTestId("meeting-finish").click();
   await expect(status).toHaveText("화자 정리 중", { timeout: 30_000 });
