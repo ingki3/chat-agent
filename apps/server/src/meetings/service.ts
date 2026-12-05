@@ -480,9 +480,23 @@ export class MeetingService {
     this.o.switch.set(on);
     if (on) return;
     this.closeFollowers();
-    for (const m of this.working()) this.stop(m.conversationId, "meeting_switched_off");
+    // While the start's judgement is pending only it touches a meeting (PR #278 review r5 P1): the switch is saved and
+    // the streams closed; what the switch means for the meetings is the passes' once the start settled.
+    if (this.bootPending()) return;
+    // Each meeting on its own: one whose write fails is ended by the next passes (housekeep, finalizeStep — the switch
+    // is off), and never keeps the others from stopping.
+    const each = (id: string, end: () => void) => {
+      try {
+        end();
+      } catch (e) {
+        logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
+      }
+    };
+    for (const m of this.working())
+      each(m.conversationId, () => this.stop(m.conversationId, "meeting_switched_off"));
     // Stage ④ (L3): a pass or minutes under way end `failed` — its step and its minutes run stopped, its sound gone.
-    for (const m of this.finalizing()) this.failFinalizing(m, "meeting_switched_off");
+    for (const m of this.finalizing())
+      each(m.conversationId, () => this.failFinalizing(m, "meeting_switched_off"));
   }
 
   // ---- stage ③: reading it live (the stream, the tool, the turn's note) ----
@@ -1060,6 +1074,18 @@ export class MeetingService {
 
   /** Stops a meeting (확정 사항 4): what was transcribed stays; pieces not transcribed are discarded. */
   stop(conversationId: string, code: MeetingCode): MeetingView | undefined {
+    // Only the start's judgement touches a meeting while it is pending (review r5 P1).
+    if (this.bootPending()) return this.view(conversationId);
+    // Its recording step stopped first — whether or not the stop can be written (review r5 P2): a step stopped writes
+    // nothing, and a stop that failed is made again by the next passes.
+    const before = this.get(conversationId);
+    if (
+      before &&
+      (OPEN as readonly string[]).includes(before.status) &&
+      this.current?.meetingId === conversationId &&
+      !this.current.stop.signal.aborted
+    )
+      this.current.stop.abort();
     const changed = this.o.db.$client.transaction(() => {
       const m = this.get(conversationId);
       // Only a meeting with work left (recording or finishing): an ended one keeps its history.
@@ -1278,6 +1304,8 @@ export class MeetingService {
    * its end judged (L5). One meeting's failure never stops the others.
    */
   private finalizeStep(): void {
+    // Only the start's judgement touches a meeting while it is pending (review r5 P1).
+    if (this.bootPending()) return;
     let rows: MeetingRow[];
     try {
       rows = this.finalizing();
@@ -1285,7 +1313,6 @@ export class MeetingService {
       logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
       return;
     }
-    for (const id of [...this.fromBefore]) this.recoverOne(id);
     for (const m of rows) {
       if (this.fromBefore.has(m.conversationId)) continue;
       try {
@@ -1479,10 +1506,16 @@ export class MeetingService {
    */
   private failFinalizing(m: MeetingRow, code: MeetingCode): void {
     const id = m.conversationId;
+    // Its pass and its minutes run stopped first, whether or not the end can be written (PR #278 review r5 P2): a
+    // write that fails is made again by the next pass, and nothing of the meeting goes on meanwhile. The notification
+    // follows the written end only (`endMinutes`).
     if (this.current?.meetingId === id && !this.current.stop.signal.aborted) this.current.stop.abort();
-    this.endMinutes(m, "failed", code);
     if (m.minutesRunId && this.o.runs) void this.o.runs.interrupt(m.minutesRunId).catch(() => undefined);
-    this.removeFolder(id);
+    try {
+      this.endMinutes(m, "failed", code);
+    } finally {
+      this.removeFolder(id);
+    }
   }
 
   /**
@@ -1995,11 +2028,12 @@ export class MeetingService {
           logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
         }
       };
+      // The start's judgement first; while it is pending it alone touches the meetings (review r5 P1) — the others
+      // check the same verdict themselves, whoever calls them.
       each(() => this.settleBoot());
-      if (this.bootSettled) {
-        each(() => this.housekeep());
-        each(() => this.finalizeStep());
-      }
+      if (this.bootSettled) for (const id of [...this.fromBefore]) each(() => void this.recoverOne(id));
+      each(() => this.housekeep());
+      each(() => this.finalizeStep());
       // The clean-up whatever else: a meeting's sound never waits for another's step (PR #278 review r2 P2).
       each(() => this.sweep());
     } finally {
@@ -2009,7 +2043,7 @@ export class MeetingService {
 
   /** The audio slot: the next step on the whole server, when none runs (and the start's judgement is done). */
   private pump(): void {
-    if (this.slot || this.closed || !this.bootSettled) return;
+    if (this.slot || this.closed || this.bootPending()) return;
     let job: Job | FinalJob | undefined;
     try {
       job = this.nextJob();
@@ -2117,6 +2151,8 @@ export class MeetingService {
 
   /** Recordings that went quiet, 회의 종료 that waited long enough, holes that will not fill, the switch turned off. */
   private housekeep(): void {
+    // Only the start's judgement touches a meeting while it is pending (review r5 P1).
+    if (this.bootPending()) return;
     const t = this.now();
     const rows = this.working();
     for (const m of rows) {
@@ -2312,23 +2348,33 @@ export class MeetingService {
       }
     } finally {
       clearTimeout(deadline);
-      if (timedOut) {
-        if (job.kind === "speakers") this.labelled(job, undefined);
-        else {
-          const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, job.row.id)).get();
-          if (job.kind === "piece" ? now?.status === "transcribing" : now !== undefined && now.cutMs !== null)
-            this.failPiece(job.row, "meeting_stt_failed", {});
+      try {
+        // The time limit's result written — a write that fails leaves the step's state as it is (the next tick).
+        if (timedOut) {
+          if (job.kind === "speakers") this.labelled(job, undefined);
+          else {
+            const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, job.row.id)).get();
+            if (
+              job.kind === "piece" ? now?.status === "transcribing" : now !== undefined && now.cutMs !== null
+            )
+              this.failPiece(job.row, "meeting_stt_failed", {});
+          }
         }
+      } catch (e) {
+        logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: meetingId, err: e });
+      } finally {
+        // Always (PR #278 review r5 P1): the step's folder removed — a removal refused is the sweep's next tick, the
+        // folder no longer anyone's — and the slot's step released.
+        if (workdir) removeTree(workdir);
+        this.workdirNow = undefined;
+        if (this.current?.stop === stop) this.current = undefined;
+        this.changed(meetingId);
+        logEvent(this.o.log, "info", "meeting.step", {
+          conversationId: meetingId,
+          meetingSeq: job.row.seq,
+          durationMs: this.now() - started,
+        });
       }
-      if (workdir) removeTree(workdir);
-      this.workdirNow = undefined;
-      if (this.current?.stop === stop) this.current = undefined;
-      this.changed(meetingId);
-      logEvent(this.o.log, "info", "meeting.step", {
-        conversationId: meetingId,
-        meetingSeq: job.row.seq,
-        durationMs: this.now() - started,
-      });
     }
   }
 
