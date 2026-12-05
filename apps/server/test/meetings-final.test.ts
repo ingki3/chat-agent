@@ -18,16 +18,7 @@ import { bytesMs, msBytes } from "../src/meetings/pcm.js";
 import { finalLayout, minutesKey } from "../src/meetings/service.js";
 import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
-import {
-  closers,
-  pcmOf,
-  piece,
-  runsOf,
-  SPEECH,
-  start,
-  WRITE,
-  type Script,
-} from "./helpers/meeting-app.js";
+import { closers, pcmOf, piece, runsOf, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(async () => {
@@ -807,6 +798,49 @@ describe("what goes wrong (lock L3, reviews R3, R5)", () => {
     expect(t.calls.full).toHaveLength(0);
     expect(row(t, id)).toMatchObject({ status: "stopped", finalPass: null, minutesRunId: null });
     expect(notes(t)).toEqual([]);
+  });
+
+  it("R3: the first removal refused at every end (final, kept, switch off, deleted) — gone on a later pass", async () => {
+    const cases = ["final", "kept", "switched off", "deleted"] as const;
+    for (const c of cases) {
+      const t = await start({
+        script:
+          c === "kept"
+            ? { finalFails: true }
+            : c === "final"
+              ? {}
+              : { finalBlock: new Promise<void>(() => {}) },
+      });
+      let id = "";
+      let refuse = false;
+      const real = fs.rmSync;
+      const spy = vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+        if (refuse && id && String(p).includes(id))
+          throw Object.assign(new Error("EBUSY (test)"), { code: "EBUSY" });
+        return real(p, o);
+      });
+      const m = await recorded(t, [1], {
+        before: (x) => {
+          id = x;
+          refuse = true;
+        },
+      });
+      if (c === "final" || c === "kept") expect((await t.settle(id))?.status).toBe("done");
+      else {
+        const run = t.idle();
+        await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+        if (c === "switched off") t.app.meetings!.setEnabled(false);
+        else await t.api(t.f.cookies.owner, "DELETE", `/api/conversations/${m.conversation.id}`);
+        await run;
+        await t.idle();
+      }
+      expect([c, fs.existsSync(folder(t, id))]).toEqual([c, true]);
+      refuse = false;
+      await t.idle();
+      expect([c, fs.existsSync(folder(t, id)), scratch(t)]).toEqual([c, false, []]);
+      spy.mockRestore();
+      while (closers.length) await closers.pop()!();
+    }
   });
 
   it("R3: a runner that ends late (the switch off) — its step folder goes once it returns", async () => {

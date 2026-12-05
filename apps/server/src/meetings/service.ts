@@ -68,7 +68,7 @@ import {
  * other bytes under that number a conflict. The bytes were capped while they came in and checked to be WebM; they
  * live in the meeting's own folder (`meetings/<id>/`, apart from every scratch folder and from the conversation's
  * attachments). **회의 종료** (`finish`) names the last piece: once every piece up to it is in — or after a wait,
- * with the absent ones recorded as `missing` — the recording is `ended`.
+ * with the absent ones recorded as `missing` — and transcribed, the recording is over: `finalizing` (stage ④).
  *
  * **The worker** (only the server holding the data lock runs it): one step at a time on the whole server, its own
  * slot — independent of `audio_transcribe`'s (whose busy answer is unchanged). Pieces go strictly in order: ffmpeg
@@ -82,6 +82,13 @@ import {
  * **No recovery** (확정 사항 4): at start every recording of another process is `stopped`; what was transcribed stays,
  * pieces not transcribed are discarded. A recording whose pieces stop coming is stopped too (a closed tab).
  * **Deleting** the conversation stops its step at once and removes its folder (and the deletion job checks again).
+ *
+ * **The end** (stage ④, ops §53.2): the final speaker pass is the worker's own step after every recording's (the whole
+ * recording's PCM, Nemotron once, `labelSpeakers` — only `speaker` written: `final`, or `kept` when it cannot run);
+ * then `finalizeStep`, on every pass, begins the minutes as a standard run once no reply runs in the conversation,
+ * and judges its end (`done` with its one markdown artifact, else `failed` — 회의록 다시 만들기 starts another
+ * attempt). A meeting's sound is kept only while it records or waits for its final pass; every other folder is
+ * removed on every pass (`sweep`). The owner is notified of the end once per attempt.
  */
 
 export type MeetingRow = typeof meetings.$inferSelect;
