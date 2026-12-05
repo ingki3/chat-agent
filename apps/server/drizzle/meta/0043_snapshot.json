@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "83242aa3-151a-4f29-86d3-d1c7341d72db",
+  "id": "e2fd2fbd-d17b-4fd1-a2f1-4ada7ce22ec2",
   "prevId": "794084dc-b54e-4fdd-9144-813cac3694c8",
   "tables": {
     "access_syncs": {
@@ -2996,6 +2996,21 @@
         },
         "target_lang": {
           "name": "target_lang",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "translation_pinned": {
+          "name": "translation_pinned",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": false
+        },
+        "translation_connection_id": {
+          "name": "translation_connection_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

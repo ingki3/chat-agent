@@ -429,7 +429,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
           ...(input.effort ? { effort: input.effort as NonNullable<Options["effort"]> } : {}),
           systemPrompt: meta.systemPrompt,
           includePartialMessages: true,
-          persistSession: true,
+          // A one-off session that is never resumed (`ephemeral`, #287's translation): no conversation file at all.
+          persistSession: !ctx.ephemeral,
           ...(s.fresh ? { sessionId: s.sessionId } : { resume: s.sessionId }),
           ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
           spawnClaudeCodeProcess,

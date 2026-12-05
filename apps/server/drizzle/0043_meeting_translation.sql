@@ -29,4 +29,6 @@ CREATE TABLE `meeting_translations` (
 );
 --> statement-breakpoint
 ALTER TABLE `meetings` ADD `source_lang` text DEFAULT 'ko' NOT NULL;--> statement-breakpoint
-ALTER TABLE `meetings` ADD `target_lang` text;
+ALTER TABLE `meetings` ADD `target_lang` text;--> statement-breakpoint
+ALTER TABLE `meetings` ADD `translation_pinned` integer DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE `meetings` ADD `translation_connection_id` text;

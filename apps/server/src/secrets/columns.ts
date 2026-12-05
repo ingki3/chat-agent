@@ -543,6 +543,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meetings.boot": { exempt: "a random process id the server made" },
   "meetings.source_lang": ENUM,
   "meetings.target_lang": ENUM,
+  "meetings.translation_connection_id": ID,
   "meeting_pieces.id": ID,
   "meeting_pieces.meeting_id": ID,
   "meeting_pieces.status": ENUM,
@@ -560,7 +561,8 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meeting_translations.meeting_id": ID,
   "meeting_translations.target_lang": ENUM,
   "meeting_translations.text": {
-    write: "MeetingTranslator.commit (knownMasks over the batch's translations joined, maskTexts)",
+    write:
+      "MeetingTranslator.commit (knownMasks over the meeting's translations joined in seq.index order, maskTexts); rescrubbed per meeting in that order",
     rescrub: "text",
   },
   "meeting_translations.source_fp": HASH,

@@ -2029,6 +2029,12 @@ export const meetings = sqliteTable(
       .default("ko"),
     /** The translation target now (null: off). Each line's own is `meeting_translation_targets`'. */
     targetLang: text("target_lang", { enum: ["ko", "en", "ja", "zh"] }),
+    /**
+     * The connection translation was approved on (pinned when it was turned on — at the start or by a change from off):
+     * every batch goes on it or not at all (null with `translation_pinned`: the runtime needs none). Never another one.
+     */
+    translationPinned: integer("translation_pinned", { mode: "boolean" }).notNull().default(false),
+    translationConnectionId: text("translation_connection_id"),
   },
   (t) => [
     uniqueIndex("meetings_open_owner_idx")

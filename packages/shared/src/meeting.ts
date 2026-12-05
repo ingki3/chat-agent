@@ -135,6 +135,8 @@ export const MEETING_CODES = [
   "meeting_translation_unavailable",
   /** A translation batch failed (the runtime, its answer) — retried a few times, then the lines say 번역 실패. */
   "meeting_translation_failed",
+  /** Claude Haiku 5.5 is at its usage limit on the meeting's connection: nothing is sent until it passes. */
+  "meeting_translation_limited",
 ] as const;
 export type MeetingCode = (typeof MEETING_CODES)[number];
 
@@ -169,8 +171,10 @@ export const MEETING_TRANSLATION_MODEL = "claude-haiku-5-5";
 export const MEETING_TRANSLATION_TEXT: Record<string, string> = {
   meeting_translation_runtime: "번역은 Claude 런타임으로 진행하는 회의에서만 쓸 수 있어요.",
   meeting_translation_model: "이 계정은 Claude Haiku 5.5를 쓸 수 없어 번역을 켤 수 없어요.",
-  meeting_translation_connection: "쓸 수 있는 Claude 연결이 없어 번역을 켤 수 없어요.",
+  meeting_translation_connection:
+    "번역에 쓸 Claude 연결이 없거나 바뀌어 번역할 수 없어요. 다른 연결로 바꿔 보내지 않아요.",
   meeting_translation_unavailable: "지금은 번역을 켤 수 없어요.",
+  meeting_translation_limited: "Claude Haiku 5.5 사용 한도에 도달했어요. 한도가 풀리면 다시 번역해요.",
 };
 /** The one line shown with the translation choice (확정 사항 1, T3). */
 export const MEETING_TRANSLATION_NOTICE =

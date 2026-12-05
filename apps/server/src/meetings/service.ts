@@ -508,8 +508,10 @@ export class MeetingService {
             },
             lines: (id) => this.translationLines(id),
             enabled: () => o.switch.enabled(),
-            // An active account still allowed its meetings (a permission taken back stops the translation too — T4).
-            ownerActive: (userId) => (!o.active || o.active(userId)) && o.allowed(userId),
+            active: (userId) => !o.active || o.active(userId),
+            // Its meetings' own permission (a permission taken back stops the translation too — T4).
+            allowed: (userId) => o.allowed(userId),
+            halted: (id) => this.translationHalted(id),
             bootPending: () => this.bootPending(),
             bump: (id) => this.bump(id),
             changed: (id) => this.changed(id),
@@ -759,9 +761,25 @@ export class MeetingService {
    * the translation's dependencies: never available.
    */
   translationRefusal(userId: string, settings: ChatSettings | null): MeetingCode | undefined {
-    if (!this.translator) return "meeting_translation_unavailable";
-    const a = this.translator.accessView(userId, settings);
-    return a.available ? undefined : ((a.reason ?? "meeting_translation_unavailable") as MeetingCode);
+    const p = this.translationPin(userId, settings);
+    return "code" in p ? p.code : undefined;
+  }
+
+  /**
+   * #287 (P1): the connection translation is pinned to when it is turned on — the one the meeting's runs get, with
+   * Haiku allowed and not at its limit — or why it cannot be turned on.
+   */
+  private translationPin(
+    userId: string,
+    settings: ChatSettings | null,
+  ): { connectionId: string | null } | { code: MeetingCode } {
+    if (!this.translator) return { code: "meeting_translation_unavailable" };
+    try {
+      const a = this.translator.access(userId, settings);
+      return a.ok ? { connectionId: a.connectionId } : { code: a.code };
+    } catch {
+      return { code: "meeting_translation_unavailable" };
+    }
   }
 
   get(conversationId: string): MeetingRow | undefined {
@@ -781,10 +799,13 @@ export class MeetingService {
     if (no) throw new MeetingRefusal(no, no === "meeting_unavailable" ? 503 : 403);
     const sourceLang = langs.sourceLang ?? "ko";
     const targetLang = langs.targetLang ?? null;
-    // #287 (확정 사항 1): translation asked for only where it can run — the meeting's Claude connection and Haiku.
+    // #287 (확정 사항 1): translation asked for only where it can run — the meeting's Claude connection and Haiku;
+    // that connection is pinned (P1): every batch goes on it or not at all.
+    let pin: { connectionId: string | null } | undefined;
     if (targetLang !== null) {
-      const why = this.translationRefusal(userId, start.settings);
-      if (why) throw new MeetingRefusal(why, 409);
+      const p = this.translationPin(userId, start.settings);
+      if ("code" in p) throw new MeetingRefusal(p.code, 409);
+      pin = p;
     }
     if ((this.o.freeBytes ?? freeBytes)(this.o.dataDir) < this.limits.createFreeBytes)
       throw new MeetingRefusal("meeting_disk_full", 507);
@@ -831,6 +852,8 @@ export class MeetingService {
           updatedAt: t,
           sourceLang,
           targetLang,
+          translationPinned: pin !== undefined,
+          translationConnectionId: pin?.connectionId ?? null,
         };
         this.o.db.insert(meetings).values(meeting).run();
         // The target from the first line on (T5).
@@ -1079,10 +1102,20 @@ export class MeetingService {
   setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
     const before = this.get(conversationId);
     if (!before) throw new MeetingRefusal("not_found", 404);
+    // Turned on (from off): the connection approved now is pinned (P1). Another target while on: its pinned
+    // connection must still pass (never another one).
+    let pin: { connectionId: string | null } | undefined;
     if (targetLang !== null) {
-      const c = this.o.conversations.get(conversationId);
-      const why = this.translationRefusal(before.ownerId, c ? settingsOf(c) : null);
-      if (why) throw new MeetingRefusal(why, 409);
+      if (before.targetLang !== null && before.translationPinned) {
+        const a = this.translator?.meetingAccessView(before);
+        if (!a?.available)
+          throw new MeetingRefusal((a?.reason ?? "meeting_translation_unavailable") as MeetingCode, 409);
+      } else {
+        const c = this.o.conversations.get(conversationId);
+        const p = this.translationPin(before.ownerId, c ? settingsOf(c) : null);
+        if ("code" in p) throw new MeetingRefusal(p.code, 409);
+        pin = p;
+      }
     }
     const t = this.now();
     const changed = this.o.db.$client
@@ -1092,6 +1125,8 @@ export class MeetingService {
         if (!MEETING_OPEN.has(m.status) || this.ending(m))
           throw new MeetingRefusal("meeting_not_recording", 409);
         if ((m.targetLang ?? null) === targetLang) return false;
+        // Turned on meanwhile by another request: its pin stands; otherwise this one's.
+        if (pin && m.targetLang !== null && m.translationPinned) pin = undefined;
         // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
         let from = { seq: 0, index: 0 };
         for (const r of this.pieces(conversationId))
@@ -1116,7 +1151,11 @@ export class MeetingService {
           .run();
         this.o.db
           .update(meetings)
-          .set({ targetLang, updatedAt: t })
+          .set({
+            targetLang,
+            ...(pin ? { translationPinned: true, translationConnectionId: pin.connectionId } : {}),
+            updatedAt: t,
+          })
           .where(eq(meetings.conversationId, conversationId))
           .run();
         return true;
@@ -1133,6 +1172,11 @@ export class MeetingService {
   /** #287: waits until no translation batch runs (tests). */
   async translationIdle(): Promise<void> {
     await this.translator?.idle();
+  }
+
+  /** #287: translation batches running now (tests). */
+  translationRunning(): number {
+    return this.translator?.running() ?? 0;
   }
 
   // ---- receiving ----
@@ -1364,7 +1408,33 @@ export class MeetingService {
     else ends.finish ??= end;
     this.pendingEnds.set(conversationId, ends);
     this.haltNow(conversationId, end.kind === "stop" ? "stop" : "finish");
+    // #287 (P1): a stop (or the switch's end) decided — the translation stops now, before the write (which may fail
+    // and be tried again); the ledger keeps it out of every batch's start, send and write meanwhile. A normal end
+    // (회의 종료) and failed minutes are not this: the last lines are still translated.
+    if (this.translationHalted(conversationId)) this.translator?.drop(conversationId);
     if (now) this.applyEnd(conversationId);
+  }
+
+  /**
+   * #287 (P1): an end in the ledger that ends this meeting's translation — a recording's stop (any code: the user's,
+   * the switch, a permission taken back, a failure, the start's), or a pass's end because the switch went off.
+   */
+  private translationHalted(conversationId: string): boolean {
+    const e = this.pendingEnds.get(conversationId);
+    return !!e?.stop || (e?.finish?.kind === "fail" && e.finish.code === "meeting_switched_off");
+  }
+
+  /**
+   * #287 (P1): an admin changed this user's permissions, or their account changed: every translation batch of their
+   * meetings checked at once (a revoked one stopped, its answer never stored). The meeting itself is judged as
+   * before (its next piece, its next pass).
+   */
+  accessChanged(userId: string): void {
+    try {
+      this.translator?.recheck(userId);
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
+    }
   }
 
   /** A pass or minutes of this meeting ended `failed` with this code (RE1). */
@@ -1589,16 +1659,18 @@ export class MeetingService {
   remask(id: string, o: { look?: KnownSecrets; inTx?: () => void } = {}): boolean {
     const held = this.held.get(id);
     let changed = false;
+    let removed = false;
     const next = this.o.db.$client
       .transaction(() => {
         const rows = this.pieces(id);
         const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
+        let hit = true;
         if (o.look) {
           const joined = texts.join("") + (held?.parts.map((p) => p.raw).join("") ?? "");
-          if (!knownMasks(joined, { tail: true, all: true, registry: o.look }).length) return held;
+          hit = knownMasks(joined, { tail: true, all: true, registry: o.look }).length > 0;
         }
-        const r = maskMeeting(texts, held);
-        if (r.stored.some((x, i) => x !== texts[i])) {
+        const r = hit ? maskMeeting(texts, held) : { stored: texts, held };
+        if (hit && r.stored.some((x, i) => x !== texts[i])) {
           const v = this.bump(id);
           const t = this.now();
           let k = 0;
@@ -1615,13 +1687,29 @@ export class MeetingService {
           this.markCleanup();
           o.inTx?.();
         }
-        return r.held;
+        // #287 (T3, P1, P2): in the same transaction, with the lines as they read after it — the translations whose
+        // source reads differently now removed, the rest masked as one text in line order, and every piece whose
+        // shown lines changed given the new version.
+        const m = this.get(id);
+        if (this.translator && m) {
+          const seqOf = new Map(rows.map((x) => [x.id, x.seq]));
+          const tail = renderHeld(r.held).flatMap((w) =>
+            seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+          );
+          const tr = this.translator.remaskInTx(id, this.linesOf(m, rows, r.stored, tail), o.look);
+          if (tr.changed) {
+            changed = true;
+            removed = tr.removed;
+            o.inTx?.();
+          }
+        }
+        return hit ? r.held : held;
       })
       .immediate();
     if (held && next && this.held.get(id) === held) this.held.set(id, next);
     if (changed) this.o.cleanup?.();
-    // #287 (T3): translations whose source reads differently now are removed (their batches are made again).
-    if (changed) this.translator?.prune(id);
+    // #287 (P2): the removed translations' batches made again (a meeting ended normally too — never a stopped one).
+    this.translator?.afterRemask(id, removed);
     // The held words' masks may have changed without a row (the live tail): its followers read again.
     this.changed(id);
     return changed;
@@ -1634,10 +1722,22 @@ export class MeetingService {
    */
   private registered(): void {
     // #287 (T3): a batch under way whose lines read differently now is stopped, its answer dropped.
+    let translated: string[] = [];
     try {
       this.translator?.registered();
+      translated = this.translator?.translated() ?? [];
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
+    }
+    // #287 (P2): every meeting with translations masked whole now too — its stale ones removed and their pieces'
+    // versions raised at once (`?since=`), not only when the background rescrub comes.
+    for (const id of translated) {
+      if (this.held.get(id)?.parts.length) continue;
+      try {
+        this.remask(id);
+      } catch (e) {
+        logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId: id, err: e });
+      }
     }
     for (const [id, held] of [...this.held]) {
       if (!held.parts.length) continue;

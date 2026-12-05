@@ -75,6 +75,17 @@ export function registerMeetingRoutes(
   });
   const own = (action: "read" | "write") => ({ resource: { kind: MEETING_KIND, action } });
 
+  // #287 (P1): an admin changing a user's skills (회의록 모드's own permission) or runtime policy (Haiku), or the
+  // account changing — every translation batch of that user's meetings is checked again at once.
+  const PERMISSION_ROUTES = new Set(["/api/admin/users/:id/skills", "/api/admin/users/:id/runtime-policies"]);
+  app.addHook("onResponse", async (req, reply) => {
+    if (req.method !== "PUT" || reply.statusCode >= 300) return;
+    if (!PERMISSION_ROUTES.has(req.routeOptions?.url ?? "")) return;
+    const id = (req.params as { id?: unknown } | undefined)?.id;
+    if (typeof id === "string") meetings.accessChanged(id);
+  });
+  app.appEvents.on("user-access-changed", (e) => meetings.accessChanged(e.userId));
+
   /**
    * The admin's switch off: every meeting API but the state (`GET /api/meetings`) and the admin's own refuses —
    * reads, pieces, 회의 종료, stop (review r1 P1-4). Turning it off stopped every meeting with work left.

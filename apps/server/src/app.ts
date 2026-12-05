@@ -1284,6 +1284,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       translation: {
         registry: runtimes,
         resolve: (input) => connections.access.resolve(input),
+        // Haiku's usage limit on the pinned connection, and one the runtime answers recorded as a run's is (P2).
+        limitedUntil: (id, model) => connections.access.connectionLimitedUntil(id, model),
+        recordLimit: (id, model, info) => connections.recordUsageLimit(id, model, info),
         usage,
         forgetSession: (ref) => later.purge?.orphan(ref),
         ...(opts.meetings?.translation ? { limits: opts.meetings.translation } : {}),
