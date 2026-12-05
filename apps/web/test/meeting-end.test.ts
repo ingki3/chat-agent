@@ -126,6 +126,10 @@ it("replan RP2: read again whenever the minutes' state differs from the one appl
   expect(minutesChanged(minutesKeyOf(waiting), writing)).toBe(true);
   expect(minutesChanged(minutesKeyOf(writing), done)).toBe(true);
   expect(minutesChanged(minutesKeyOf(done), done)).toBe(false);
+  // After the first state, any other key is a change — recording to finishing too (review r4).
+  const rec = view({ status: "recording" });
+  expect(minutesChanged(minutesKeyOf(rec), view({ status: "finishing" }))).toBe(true);
+  expect(minutesChanged(minutesKeyOf(rec), rec)).toBe(false);
   // Another attempt failing as the one before did: the attempt and the run differ.
   const failed0 = view({ status: "failed", minutes: { runId: "r0", artifactId: null, attempt: 0 } });
   const failed1 = view({ status: "failed", minutes: { runId: "r1", artifactId: null, attempt: 1 } });

@@ -1453,6 +1453,99 @@ describe("replan (PR #278 r3)", () => {
   });
 });
 
+describe("review r4 (PR #278, after the replan)", () => {
+  const reject = (t: App, id: string, what = "") =>
+    t.db.$client.exec(
+      `CREATE TEMP TRIGGER reject_r4 BEFORE UPDATE ${what} ON meetings WHEN old.conversation_id = '${id}' BEGIN SELECT RAISE(ABORT, 'test: refused'); END;`,
+    );
+  const allow = (t: App) => t.db.$client.exec("DROP TRIGGER temp.reject_r4");
+
+  it("P1: a done minutes run whose end the start cannot write yet — the routes stay closed, the switch leaves it alone; done", async () => {
+    const t = await start();
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.idle();
+    const runId = row(t, id).minutesRunId!;
+    await runEnded(t, runId);
+    await t.app.close();
+    closers.pop();
+    reject(t, id);
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    expect(row(later, id)).toMatchObject({ status: "finalizing", minutesRunId: runId });
+    // The state says so as the routes do.
+    expect((await later.api(later.f.cookies.owner, "GET", "/api/meetings")).json()).toMatchObject({
+      enabled: false,
+      reason: "meeting_unavailable",
+    });
+    // The switch off before the next tick: the start's meeting is not this path's to end.
+    later.app.meetings!.setEnabled(false);
+    expect(row(later, id).status).toBe("finalizing");
+    // Every route that changes a meeting: 503 first, whatever the switch (one order on all five).
+    const codes = [
+      await later.api(later.f.cookies.owner, "POST", "/api/meetings", {}),
+      await later.put(id, 2, piece(SPEECH(200)), { session: m.recorderSession }),
+      await later.finish(m, 1),
+      await later.api(later.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" }),
+      await later.api(later.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 }),
+    ].map((r) => [r.statusCode, r.json().error]);
+    expect(codes).toEqual(Array.from({ length: 5 }, () => [503, "meeting_unavailable"]));
+    // The database takes the write again: the start's judgement ends it — done, its artifact, one meeting_done.
+    allow(t);
+    await later.app.meetings!.tick();
+    const end = row(later, id);
+    expect(end).toMatchObject({ status: "done", minutesRunId: runId });
+    expect(end.minutesArtifactId).toEqual(expect.any(String));
+    expect(notes(later).map((n) => n.kind)).toEqual(["meeting_done"]);
+    expect(later.app.meetings!.bootPending()).toBe(false);
+  });
+
+  it("P1: a user stop on an old recording whose stop the start cannot write yet — 503; then the start's code", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.app.close();
+    closers.pop();
+    reject(t, id);
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    expect(row(later, id).status).toBe("recording");
+    const stop = await later.api(later.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, {
+      reason: "user",
+    });
+    expect([stop.statusCode, stop.json().error]).toEqual([503, "meeting_unavailable"]);
+    allow(t);
+    await later.app.meetings!.tick();
+    expect(row(later, id)).toMatchObject({ status: "stopped", errorCode: "meeting_interrupted" });
+    // Open again.
+    const again = await later.api(later.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, {
+      reason: "user",
+    });
+    expect(again.statusCode).toBe(200);
+    expect(row(later, id).errorCode).toBe("meeting_interrupted");
+  });
+
+  it("P2: a step that changes nothing is not run again before the next tick — 회의 종료 resent three times", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    // The speakers' state cannot be written: the speaker step changes nothing.
+    reject(t, id, "OF live_speakers");
+    closers.push(() => allow(t));
+    await t.upload(m, 1, piece([[100, 2000]]));
+    await t.idle();
+    expect(t.calls.diarize).toHaveLength(1);
+    for (let i = 0; i < 3; i++) expect((await t.finish(m, 1)).statusCode).toBe(200);
+    await t.idle();
+    expect(t.calls.diarize).toHaveLength(1);
+    // The next tick: tried once more.
+    await t.app.meetings!.tick();
+    expect(t.calls.diarize).toHaveLength(2);
+  });
+});
+
 describe("contracts around it", () => {
   it("backups never take the meetings' sound or step folders", () => {
     expect(BACKUP_FILE_ROOTS).not.toContain("meetings");
