@@ -23,6 +23,7 @@ import {
   closers,
   FAKE_ENV,
   pcmOf,
+  scripted,
   piece,
   runsOf,
   SPEECH,
@@ -1875,7 +1876,9 @@ describe("review r7 (replan 2): the ledger's rules", () => {
 
   for (const second of ["writing", "waiting for a question"] as const)
     it(`rule D: switch off records every listed meeting even when one row's read fails (the other ${second})`, async () => {
-      const t = await start({ runtime: held("hold-r7-many") });
+      // Gates of this variant only (review r8 P2b): a gate released with no waiter would let the next one through.
+      const tag = second === "writing" ? "w" : "q";
+      const t = await start({ runtime: held(`hold-r7-many-${tag}`) });
       const first = await record(t);
       await t.finish(first.m, 1);
       await t.idle();
@@ -1883,12 +1886,21 @@ describe("review r7 (replan 2): the ledger's rules", () => {
       const two = await record(t);
       if (second === "waiting for a question") {
         const q = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${two.id}/messages`, {
-          text: "/gate r7-question",
+          text: `/gate r7-question-${tag}`,
         });
         expect(q.statusCode).toBe(201);
       }
       await t.finish(two.m, 1);
       await t.idle();
+      // Both as meant right before the switch goes off: the first's minutes being written; the second's too, or
+      // waiting behind the question (no minutes run, the question's run under way).
+      expect(["queued", "running"]).toContain(t.app.runs!.get(row(t, first.id).minutesRunId!)?.status);
+      if (second === "writing")
+        expect(["queued", "running"]).toContain(t.app.runs!.get(row(t, two.id).minutesRunId!)?.status);
+      else {
+        expect(row(t, two.id).minutesRunId).toBeNull();
+        expect(t.app.runs!.active(two.id)).toBeDefined();
+      }
       const svc = svcOf(t);
       const listing = svc.finalizing.bind(svc);
       let listed: string[] = [];
@@ -1913,8 +1925,7 @@ describe("review r7 (replan 2): the ledger's rules", () => {
       expect(threw).toBe(true);
       expect((await off(t, true)).statusCode).toBe(200);
       await t.settle(first.id);
-      releaseGate("r7-question");
-      releaseGate("hold-r7-many");
+      if (second === "waiting for a question") releaseGate(`r7-question-${tag}`);
       await t.settle(two.id);
       for (const id of [first.id, two.id])
         expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
@@ -1939,6 +1950,149 @@ describe("review r7 (replan 2): the ledger's rules", () => {
     await off(t);
     expect(spy).not.toHaveBeenCalledWith(run);
   });
+});
+
+describe("review r8 (replan 2): phases and deciders", () => {
+  type Svc = { get: (id: string) => unknown; o: { allowed: (userId: string) => boolean } };
+  const svcOf = (t: App) => t.app.meetings! as unknown as Svc;
+  const off = (t: App, on = false) => t.api(t.f.cookies.admin, "PUT", "/api/admin/meetings", { enabled: on });
+  const runCount = (t: App, id: string) =>
+    (
+      t.db.$client.prepare("select count(*) as n from runs where conversation_id = ?").get(id) as {
+        n: number;
+      }
+    ).n;
+  /**
+   * One read of this meeting fails (once armed, after letting `skip` reads through — a route's own access check reads
+   * it first).
+   */
+  function failNextRead(t: App, id: string) {
+    const svc = svcOf(t);
+    const get = svc.get.bind(svc);
+    let armed = false;
+    let pass = 0;
+    let threw = 0;
+    const spy = vi.spyOn(svc, "get").mockImplementation((key: string) => {
+      if (armed && key === id) {
+        if (pass > 0) pass--;
+        else {
+          armed = false;
+          threw++;
+          throw new Error("fault: a read of the meeting");
+        }
+      }
+      return get(key);
+    });
+    closers.push(() => spy.mockRestore());
+    return {
+      arm: (skip = 0) => {
+        armed = true;
+        pass = skip;
+      },
+      threw: () => threw,
+    };
+  }
+
+  it("rule E: a late stop on a meeting already finalizing (its apply read failing) never hides the switch off", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece([[130, 2000]]));
+    await t.idle();
+    const q = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${id}/messages`, {
+      text: "/gate r8-late-q",
+    });
+    const question = q.json<{ run: { id: string } }>().run.id;
+    await t.finish(m, 1);
+    await t.idle();
+    expect(row(t, id)).toMatchObject({ status: "finalizing", finalPass: "final", minutesRunId: null });
+    const fault = failNextRead(t, id);
+    fault.arm(1);
+    expect(
+      (await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" })).statusCode,
+    ).toBe(200);
+    expect(fault.threw()).toBe(1);
+    expect((await off(t)).statusCode).toBe(200);
+    expect((await off(t, true)).statusCode).toBe(200);
+    releaseGate("r8-late-q");
+    await runEnded(t, question);
+    await t.settle(id);
+    expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+    expect([runCount(t, id), t.app.artifacts!.list(id).length]).toEqual([1, 0]);
+    expect(notes(t, "meeting_done")).toEqual([]);
+  });
+
+  it("rule F: the upload's second permission check that finds it taken back stops the meeting", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const svc = svcOf(t);
+    // The first check (before the body) passes; the second (with the body in) finds the permission gone.
+    const spy = vi
+      .spyOn(svc.o, "allowed")
+      .mockImplementationOnce(() => true)
+      .mockImplementationOnce(() => false);
+    const r = await t.put(id, 2, piece(SPEECH(200)), { session: m.recorderSession });
+    spy.mockRestore();
+    expect([r.statusCode, r.json().error]).toEqual([403, "meeting_not_allowed"]);
+    expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_not_allowed" });
+    await t.idle();
+    expect([runCount(t, id), notes(t).length]).toEqual([0, 0]);
+  });
+
+  it("rule F: a decoder past its time limit stops the meeting even when the next read fails", async () => {
+    const s = scripted();
+    const box: { fault?: ReturnType<typeof failNextRead> } = {};
+    const t = await start({
+      runner: {
+        ...s.runner,
+        async convert(job, signal) {
+          // Never answers in time; the moment the limit stops it, the next read of the meeting fails.
+          await new Promise<void>((r) => signal?.addEventListener("abort", () => r(), { once: true }));
+          box.fault?.arm();
+          return { ok: false, code: "audio_failed" } as const;
+        },
+      },
+      limits: { stepTimeoutMs: 150 },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    box.fault = failNextRead(t, id);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    for (let i = 0; i < 3; i++) await t.app.meetings!.tick();
+    expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_stt_failed" });
+    expect(t.app.meetings!.pieces(id)[0]).toMatchObject({
+      status: "failed",
+      errorCode: "meeting_stt_failed",
+    });
+    expect([runCount(t, id), notes(t).length]).toEqual([0, 0]);
+  });
+
+  for (const fault of [false, true])
+    it(`rule E: a stop during the final pass (${fault ? "its apply read failing" : "no fault"}) never stops it, never removes its sound`, async () => {
+      let release!: () => void;
+      const t = await start({ script: { finalBlock: new Promise<void>((r) => (release = r)) } });
+      const m = await recorded(t, [1]);
+      const id = m.conversation.id;
+      const run = t.idle();
+      await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+      const f = failNextRead(t, id);
+      if (fault) f.arm(1);
+      const r = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+      expect(r.statusCode).toBe(200);
+      // The pass goes on, its sound kept — through the sweep's passes too.
+      expect(t.calls.aborted).toBe(0);
+      t.app.meetings!.wake();
+      expect(fs.existsSync(folder(t, id))).toBe(true);
+      release();
+      await run;
+      expect(row(t, id).finalPass).toBe("final");
+      expect(await t.settle(id)).toMatchObject({ status: "done" });
+      expect(t.calls.full).toHaveLength(1);
+    });
 });
 
 describe("contracts around it", () => {
