@@ -2113,6 +2113,29 @@ fieldset.plain {
 .meeting-start p {
   margin: 0;
 }
+/* #277: the sound source — the microphone, the meeting tab with it, or the tab alone. */
+.meeting-source {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.meeting-source legend {
+  padding: 0;
+  margin-bottom: 2px;
+  font-weight: 600;
+}
+.meeting-source-option {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.meeting-source input:disabled + b {
+  color: var(--muted);
+}
 .meeting {
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -2184,6 +2207,12 @@ fieldset.plain {
   height: 100%;
   background: var(--ok);
   transition: width 0.1s linear;
+}
+/* #277: the tab modes' level bars, each named. */
+.meeting-level-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 /* Stage ③: every conversation's column sits in `.chat-split`; a meeting adds its panel beside it (≥ 1024 px), above it on
    narrower screens. */

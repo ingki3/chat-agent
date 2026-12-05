@@ -17,7 +17,17 @@ import {
 import { errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
-import { recorder, unsupportedReason } from "./recorder.js";
+import { recorder, unsupportedReason, WEB_END_TEXT, type RecorderState } from "./recorder.js";
+import {
+  CAPTURE_FAILURE_TEXT,
+  CaptureError,
+  closeSource,
+  openSource,
+  tabAudioSupport,
+  type Levels,
+  type Source,
+  type SourceMode,
+} from "./capture.js";
 import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
 
 /**
@@ -43,9 +53,38 @@ export function minSec(ms: number): string {
 }
 
 /**
+ * The start (#277, review R3, R8): the chosen sources opened — the share first in the tab modes, the click's user
+ * activation — then the meeting made and handed to the recorder with them. Until the handover the sources are this
+ * flow's: any failure (a refused share or microphone, the settings, the meeting not made) closes them; from the
+ * handover on, the recording owns them.
+ */
+export async function startMeeting<T>(
+  mode: SourceMode,
+  steps: { make: () => Promise<T>; hand: (source: Source, made: T) => void; open?: typeof openSource },
+): Promise<T> {
+  let source: Source | undefined = await (steps.open ?? openSource)(mode);
+  try {
+    const made = await steps.make();
+    steps.hand(source, made);
+    // Handed over: the recording's now (a handover that threw is closed here, as before #277).
+    source = undefined;
+    return made;
+  } finally {
+    if (source) closeSource(source);
+  }
+}
+
+const SOURCES: { mode: SourceMode; label: string; help: string }[] = [
+  { mode: "mic", label: "마이크", help: "이 기기 마이크로 녹음해요." },
+  { mode: "tab_mic", label: "회의 탭 + 마이크", help: "회의 탭의 소리와 내 마이크를 함께 녹음해요." },
+  { mode: "tab", label: "회의 탭만", help: "회의 탭의 소리만 녹음해요." },
+];
+
+/**
  * "🎙️ 회의록 모드로 시작" (shown only while the admin's switch is on and this account may transcribe). Checks the
- * browser first — nothing is made where it cannot record — then asks for the microphone, then makes the meeting;
- * on any failure the microphone is closed at once. A second click while starting does nothing.
+ * browser first — nothing is made where it cannot record — then opens the chosen sound source (#277: the microphone,
+ * the meeting tab with the microphone, or the tab alone), then makes the meeting; on any failure what was opened is
+ * closed at once. A second click while starting does nothing. The choice is not remembered: the microphone each time.
  */
 export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequest | undefined> }) {
   const navigate = useNavigate();
@@ -53,12 +92,15 @@ export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequ
   const state = useQuery({ queryKey: MEETINGS_KEY, queryFn: meetingsApi.state });
   const [starting, setStarting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [mode, setMode] = useState<SourceMode>("mic");
   const busy = useRef(false);
   const s = state.data;
   if (!s?.enabled) return null;
+  // Lock L3: standard features only; where they are missing the tab choices are off and say why.
+  const noTab = tabAudioSupport();
   const start = async () => {
     if (busy.current) return;
-    const why = unsupportedReason();
+    const why = unsupportedReason() ?? (mode === "mic" ? null : noTab);
     if (why) {
       setNotice(why);
       return;
@@ -66,33 +108,30 @@ export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequ
     busy.current = true;
     setStarting(true);
     setNotice(null);
-    let stream: MediaStream | undefined;
     try {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      } catch {
-        setNotice("마이크를 쓸 수 없어요. 브라우저의 마이크 권한과 연결된 마이크를 확인해 주세요.");
-        return;
-      }
-      const made = await meetingsApi.create(await props.settings());
-      qc.setQueryData(["conversation", made.conversation.id], made.conversation);
-      qc.setQueryData(meetingKey(made.conversation.id), made.meeting);
-      recorder.begin(stream, {
-        conversationId: made.conversation.id,
-        session: made.recorderSession,
-        pieceSeconds: s.pieceSeconds,
-        maxSeconds: s.maxSeconds,
+      const made = await startMeeting(mode, {
+        make: async () => meetingsApi.create(await props.settings()),
+        hand: (source, m) => {
+          qc.setQueryData(["conversation", m.conversation.id], m.conversation);
+          qc.setQueryData(meetingKey(m.conversation.id), m.meeting);
+          recorder.begin(source, {
+            conversationId: m.conversation.id,
+            session: m.recorderSession,
+            pieceSeconds: s.pieceSeconds,
+            maxSeconds: s.maxSeconds,
+          });
+        },
       });
-      stream = undefined;
       void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
       void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
       navigate(`/c/${made.conversation.id}`);
     } catch (e) {
-      setNotice(errorText(e));
-      void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+      if (e instanceof CaptureError) setNotice(CAPTURE_FAILURE_TEXT[e.kind]);
+      else {
+        setNotice(errorText(e));
+        void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
+      }
     } finally {
-      // Not handed to the recorder: the microphone is closed now.
-      for (const t of stream?.getTracks() ?? []) t.stop();
       busy.current = false;
       setStarting(false);
     }
@@ -104,9 +143,45 @@ export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequ
           🎙️ 녹음 중인 회의로 가기
         </button>
       ) : (
-        <button type="button" className="primary" disabled={starting} onClick={() => void start()}>
-          {starting ? "마이크 준비 중…" : "🎙️ 회의록 모드로 시작"}
-        </button>
+        <>
+          <button type="button" className="primary" disabled={starting} onClick={() => void start()}>
+            {starting ? (mode === "mic" ? "마이크 준비 중…" : "회의 탭 준비 중…") : "🎙️ 회의록 모드로 시작"}
+          </button>
+          <fieldset className="meeting-source" data-testid="meeting-source" disabled={starting}>
+            <legend className="small">소리 출처</legend>
+            {SOURCES.map((o) => (
+              <label key={o.mode} className="meeting-source-option small">
+                <input
+                  type="radio"
+                  name="meeting-source"
+                  value={o.mode}
+                  checked={mode === o.mode}
+                  disabled={o.mode !== "mic" && !!noTab}
+                  onChange={() => setMode(o.mode)}
+                  data-testid={`meeting-source-${o.mode}`}
+                />{" "}
+                <b>{o.label}</b> <span className="muted">{o.help}</span>
+              </label>
+            ))}
+            <p className="muted small" data-testid="meeting-source-hint">
+              Chrome 탭 회의의 상대 목소리는 &apos;회의 탭 + 마이크&apos;로 받아요.
+            </p>
+            {noTab ? (
+              <p className="muted small" data-testid="meeting-source-unsupported">
+                {noTab}
+              </p>
+            ) : (
+              <>
+                <p className="muted small" data-testid="meeting-source-echo">
+                  스피커로 들으면 상대 목소리가 마이크에도 들어갈 수 있어요. 이어폰을 쓰면 더 깨끗해요.
+                </p>
+                <p className="muted small" data-testid="meeting-source-consent">
+                  다른 참석자의 목소리도 녹음돼요. 녹음 사실을 참석자에게 알려 주세요.
+                </p>
+              </>
+            )}
+          </fieldset>
+        </>
       )}
       <p className="muted small" data-testid="meeting-privacy">
         {MEETING_PRIVACY_NOTICE}
@@ -250,6 +325,54 @@ function useLevel(conversationId: string, on: boolean): number | null {
   return on ? level : null;
 }
 
+/** This tab's sources' levels (#277 tab modes), read ten times a second while it records here (null: none to show). */
+function useLevels(conversationId: string, on: boolean): Levels | null {
+  const [levels, setLevels] = useState<Levels | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    const t = setInterval(() => setLevels(recorder.levels(conversationId)), 100);
+    return () => {
+      clearInterval(t);
+      setLevels(null);
+    };
+  }, [conversationId, on]);
+  return on ? levels : null;
+}
+
+/** `mm:ss` of milliseconds — whole minutes, however many (review R9: `60:00` at an hour). */
+export function mmss(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/** The '탭 소리 끊김(mm:ss)' note of a tab + microphone recording (from its start), or null. */
+export const tabLostText = (r: Pick<RecorderState, "startedAt" | "tabLostAt"> | null | undefined) =>
+  r?.tabLostAt == null ? null : `탭 소리 끊김(${mmss(r.tabLostAt - r.startedAt)})`;
+
+/**
+ * The code the panel words (review R7): this tab's recording's own code first — but the page's own end codes
+ * (`WEB_END_TEXT`, never sent) only once its normal finish was taken and the server did not stop or fail it; otherwise
+ * the server's.
+ */
+export function endText(
+  mine: Pick<RecorderState, "phase" | "endCode"> | null,
+  v: Pick<MeetingView, "status" | "errorCode"> | undefined,
+): string | null {
+  const local = mine?.endCode ?? null;
+  const web = local !== null && WEB_END_TEXT[local] ? local : null;
+  const code = web ? (v?.errorCode ?? null) : (local ?? v?.errorCode ?? null);
+  // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop. Failed
+  // minutes (stage ④): why, in the words for the minutes.
+  if (v?.status === "failed")
+    return MEETING_FAILED_TEXT[code ?? ""] ?? MEETING_FAILED_TEXT.meeting_minutes_failed!;
+  if (code && MEETING_CODE_TEXT[code])
+    return v?.status === "stopped" && !MEETING_CODE_TEXT[code].includes("멈췄")
+      ? `${MEETING_CODE_TEXT[code]} — 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.`
+      : MEETING_CODE_TEXT[code];
+  if (web && mine?.phase === "done" && v?.status !== "stopped") return WEB_END_TEXT[web]!;
+  return null;
+}
+
 /** Narrow screens start with the transcript list folded (the bar and the composer first). */
 const NARROW = "(max-width: 600px)";
 const startsFolded = () =>
@@ -276,7 +399,10 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   });
   const open = v?.status === "recording" || v?.status === "finishing";
   const now = useNow(open || recordingHere);
-  const level = useLevel(conversationId, mine?.phase === "recording");
+  const tabMode = !!mine && mine.source !== "mic";
+  const level = useLevel(conversationId, mine?.phase === "recording" && !tabMode);
+  const levels = useLevels(conversationId, mine?.phase === "recording" && tabMode);
+  const tabLost = tabLostText(mine);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [folded, setFolded] = useState(startsFolded);
@@ -306,17 +432,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
         : v?.status === "recording"
           ? now - v.startedAt
           : (v?.recordedSeconds ?? 0) * 1000;
-  const code = mine?.endCode ?? v?.errorCode ?? null;
-  // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop. Failed
-  // minutes (stage ④): why, in the words for the minutes.
-  const codeText =
-    v?.status === "failed"
-      ? (MEETING_FAILED_TEXT[code ?? ""] ?? MEETING_FAILED_TEXT.meeting_minutes_failed!)
-      : code && MEETING_CODE_TEXT[code]
-        ? v?.status === "stopped" && !MEETING_CODE_TEXT[code]!.includes("멈췄")
-          ? `${MEETING_CODE_TEXT[code]} — 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.`
-          : MEETING_CODE_TEXT[code]
-        : null;
+  const codeText = endText(mine, v);
   const retry = async () => {
     if (!v || retrying) return;
     setRetrying(true);
@@ -365,6 +481,13 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
             data-level={level.toFixed(4)}
           >
             <span style={{ width: `${Math.min(100, Math.round(level * 400))}%` }} />
+          </span>
+        )}
+        {levels && mine?.source === "tab_mic" && <LevelBar label="마이크" level={levels.mic} id="mic" />}
+        {levels && <LevelBar label="회의 탭" level={levels.tab} id="tab" />}
+        {tabLost && (
+          <span className="notice warn small" data-testid="meeting-tab-lost">
+            {tabLost}
           </span>
         )}
         {v && (
@@ -458,6 +581,28 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
         onFold={() => setFolded((f) => !f)}
       />
     </section>
+  );
+}
+
+/** One source's level bar in the tab modes (#277): named, with its own test id. */
+function LevelBar({ label, level, id }: { label: string; level: number | null; id: "mic" | "tab" }) {
+  const v = level ?? 0;
+  return (
+    <span className="meeting-level-source small">
+      <span className="muted">{label}</span>
+      <span
+        className="meeting-level"
+        role="meter"
+        aria-label={`${label} 입력`}
+        aria-valuemin={0}
+        aria-valuemax={1}
+        aria-valuenow={Math.min(1, v)}
+        data-testid={`meeting-level-${id}`}
+        data-level={v.toFixed(4)}
+      >
+        <span style={{ width: `${Math.min(100, Math.round(v * 400))}%` }} />
+      </span>
+    </span>
   );
 }
 
