@@ -4,7 +4,6 @@ import { Link, useNavigate } from "react-router";
 import {
   MEETING_CODE_TEXT,
   MEETING_FAILED_TEXT,
-  MEETING_MINUTES_PROMPT,
   MEETING_PRIVACY_NOTICE,
   meetingLineText,
   meetingLines,
@@ -14,8 +13,6 @@ import {
   type MeetingLine,
   type MeetingTranscript,
   type MeetingView,
-  type Message,
-  type Run,
 } from "@agentlee/shared";
 import { errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
@@ -150,60 +147,35 @@ export function transcriptHead(v: Pick<MeetingView, "status" | "finalPass"> | un
   return "받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).";
 }
 
-/** What of a meeting's end the conversation follows: its minutes run and its state. */
-export const minutesState = (v: Pick<MeetingView, "status" | "minutes">): string =>
-  `${v.minutes?.runId ?? ""}:${v.status}`;
+/** The minutes' state as the page applies it (PR #278 replan RP2): status, attempt, run, artifact. */
+export const minutesKeyOf = (v: Pick<MeetingView, "status" | "minutes">): string =>
+  [v.status, v.minutes?.attempt ?? 0, v.minutes?.runId ?? "", v.minutes?.artifactId ?? ""].join(":");
 
 /**
- * The conversation is read again only when the end moved while this page followed the meeting — a minutes run named,
- * or the meeting done or failed — never for the first state the page sees.
+ * The conversation is read again when the minutes' state differs from the one last applied — the first state seen
+ * too — unless the meeting still records (nothing of the minutes yet). No guess from what the cache holds.
  */
-export function minutesMoved(before: string | null, now: string | null): boolean {
-  if (before === null || now === null || before === now) return false;
-  const [runId, status] = now.split(":");
-  return !!runId || status === "done" || status === "failed";
+export function minutesChanged(applied: string | null, v: Pick<MeetingView, "status" | "minutes">): boolean {
+  if (v.status === "recording" || v.status === "finishing") return false;
+  return minutesKeyOf(v) !== applied;
 }
 
 /**
- * Whether the conversation as this page holds it already shows the meeting's minutes (the first state seen, PR #278
- * review r2): no minutes run — nothing to show; done — its artifact's card is in the messages; writing — the page
- * follows that run; failed — the request is in the messages and no reply is still being written. Otherwise the two
- * standard queries are read again (once: a page that already shows the card never reads again).
- */
-export function minutesShown(
-  qc: QueryClient,
-  conversationId: string,
-  v: Pick<MeetingView, "status" | "minutes">,
-): boolean {
-  const runId = v.minutes?.runId ?? null;
-  if (!runId) return true;
-  const pages = qc.getQueryData<{ pages: { items: Message[] }[] }>(["messages", conversationId])?.pages ?? [];
-  const items = pages.flatMap((p) => p.items);
-  if (v.status === "done")
-    return items.some((m) =>
-      m.parts.some((p) => p.type === "artifact_ref" && p.artifactId === v.minutes?.artifactId),
-    );
-  const run = qc.getQueryData<Run | null>(["active-run", conversationId]) ?? null;
-  if (v.status === "finalizing") return run?.id === runId;
-  if (v.status === "failed")
-    return (
-      items.some(
-        (m) =>
-          m.role === "user" && m.parts.some((p) => p.type === "text" && p.text === MEETING_MINUTES_PROMPT),
-      ) &&
-      !items.some((m) => m.status === "pending" || m.status === "streaming") &&
-      (run === null || run.endedAt !== null)
-    );
-  return true;
-}
-
-/**
- * The minutes run (stage ④) is followed as any reply: when the meeting names another run (or ends), the
- * conversation's run and messages are read again — the page's own run stream takes it from there.
+ * The minutes run (stage ④) is followed as any reply: the conversation's messages and run read again — a read under
+ * way cancelled and started anew (it may have begun before the minutes did) — and the page's own run stream takes it
+ * from there.
  */
 export function followMinutes(qc: QueryClient, conversationId: string): void {
-  void qc.invalidateQueries({ queryKey: ["active-run", conversationId] });
-  void qc.invalidateQueries({ queryKey: ["messages", conversationId] });
+  for (const queryKey of [
+    ["messages", conversationId],
+    ["active-run", conversationId],
+  ]) {
+    // `cancelRefetch` alone joins a first read still under way (no data yet) instead of starting anew: cancelled first.
+    void qc
+      .cancelQueries({ queryKey })
+      .then(() => qc.refetchQueries({ queryKey }, { cancelRefetch: true }))
+      .catch(() => undefined);
+  }
 }
 
 /**
@@ -309,18 +281,15 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [folded, setFolded] = useState(startsFolded);
   const [retrying, setRetrying] = useState(false);
   const qc = useQueryClient();
-  // The minutes followed as any reply. A change seen while this page follows the meeting: the conversation read
-  // again. The first state seen (PR #278 review r2): read again only when the conversation as this page holds it does
-  // not show it yet — the page may have read it before the minutes began, and a done meeting's stream ends at once.
-  const minutesKey = v ? minutesState(v) : null;
-  const seenMinutes = useRef<string | null>(null);
+  // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
+  // the first state seen too — the conversation is read again.
+  const applied = useRef<string | null>(null);
   useEffect(() => {
-    const before = seenMinutes.current;
-    seenMinutes.current = minutesKey;
-    if (before === null) {
-      if (v && !minutesShown(qc, conversationId, v)) followMinutes(qc, conversationId);
-    } else if (minutesMoved(before, minutesKey)) followMinutes(qc, conversationId);
-  }, [minutesKey, v, qc, conversationId]);
+    if (!v) return;
+    const changed = minutesChanged(applied.current, v);
+    applied.current = minutesKeyOf(v);
+    if (changed) followMinutes(qc, conversationId);
+  }, [v, qc, conversationId]);
   // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
   // own length, never "until now" (review r1 P3).
   // While it records: the clock. This tab, from its microphone closing until the server has the final length (its
