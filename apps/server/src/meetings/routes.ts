@@ -77,15 +77,17 @@ export function registerMeetingRoutes(
    * The admin's switch off: every meeting API but the state (`GET /api/meetings`) and the admin's own refuses —
    * reads, pieces, 회의 종료, stop (review r1 P1-4). Turning it off stopped every meeting with work left.
    */
-  const off = (reply: FastifyReply) =>
-    meetings.enabled() ? undefined : send(reply, 403, { error: "meeting_disabled" });
+  const off = (reply: FastifyReply, close = false) =>
+    meetings.enabled() ? undefined : refuse(reply, new MeetingRefusal("meeting_disabled", 403), close);
   /**
    * The start's judgement of the last process's meetings still to come (PR #278 replan RP1): every route that changes
    * a meeting — making one, a piece, 회의 종료, stop, 회의록 다시 만들기 — answers 503 `meeting_unavailable` before it
-   * touches anything. Reads stay open.
+   * touches anything. Reads stay open. The five ask it first, then the switch (`writable`): one answer whatever
+   * the route (review r4 P3).
    */
-  const ready = (reply: FastifyReply) =>
-    meetings.bootPending() ? send(reply, 503, { error: "meeting_unavailable" }) : undefined;
+  const ready = (reply: FastifyReply, close = false) =>
+    meetings.bootPending() ? refuse(reply, new MeetingRefusal("meeting_unavailable", 503), close) : undefined;
+  const writable = (reply: FastifyReply, close = false) => ready(reply, close) ?? off(reply, close);
 
   app.get("/api/meetings", { config: { noResource: "the caller's own state" } }, async (req, reply) =>
     send(reply, 200, meetings.state(req.ctx.user!.id)),
@@ -211,7 +213,7 @@ export function registerMeetingRoutes(
     "/api/meetings/:id/finish",
     { config: own("write") },
     async (req, reply) => {
-      if (off(reply) ?? ready(reply)) return reply;
+      if (writable(reply)) return reply;
       const body = FinishMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       try {
@@ -230,7 +232,7 @@ export function registerMeetingRoutes(
     "/api/meetings/:id/stop",
     { config: own("write") },
     async (req, reply) => {
-      if (off(reply) ?? ready(reply)) return reply;
+      if (writable(reply)) return reply;
       const body = StopMeetingRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       return send(reply, 200, meetings.stop(req.params.id, STOP_CODES[body.data.reason]));
@@ -245,7 +247,7 @@ export function registerMeetingRoutes(
     "/api/meetings/:id/minutes",
     { config: own("write") },
     async (req, reply) => {
-      if (off(reply) ?? ready(reply)) return reply;
+      if (writable(reply)) return reply;
       const body = RetryMinutesRequest.safeParse(req.body ?? {});
       if (!body.success) return send(reply, 400, { error: "invalid_request" });
       try {
@@ -264,9 +266,7 @@ export function registerMeetingRoutes(
       "/api/meetings/:id/pieces/:seq",
       { config: own("write") },
       async (req, reply) => {
-        if (!meetings.enabled()) return refuse(reply, new MeetingRefusal("meeting_disabled", 403), true);
-        if (meetings.bootPending())
-          return refuse(reply, new MeetingRefusal("meeting_unavailable", 503), true);
+        if (writable(reply, true)) return reply;
         const id = req.params.id;
         const seq = /^\d{1,6}$/.test(req.params.seq) ? Number(req.params.seq) : NaN;
         const token = header(req, MEETING_SESSION_HEADER);

@@ -438,6 +438,11 @@ export class MeetingService {
    * review r1 P1): ended by the next passes as the start would have; no pass or minutes run ever begins for them.
    */
   private readonly fromBefore = new Set<string>();
+  /**
+   * Steps that ended without changing anything (PR #278 review r4 P2): not picked again — by any wake, a route's too —
+   * before the next tick.
+   */
+  private readonly stale = new Set<string>();
   /** Pages following a meeting live (stage ③), oldest first — at most `MEETING_STREAMS_PER_MEETING` each. */
   private readonly followers = new Map<string, MeetingFollower[]>();
   /** A change told to a meeting's followers within 50 ms of the first one (one read for a burst). */
@@ -451,11 +456,12 @@ export class MeetingService {
   }
 
   /**
-   * The start's judgement of the last process's meetings is still to come (PR #278 replan RP1): the one gate every
-   * route that changes a meeting asks first (`ready()` in routes.ts) — 503 `meeting_unavailable`, nothing touched.
+   * The start's judgement of the last process's meetings is still to come (PR #278 replan RP1, review r4 P1): their
+   * list not read yet, or one of them whose end is not written yet. The one gate every route that changes a meeting
+   * asks first (`ready()` in routes.ts) — 503 `meeting_unavailable`, nothing touched — and the state's own verdict.
    */
   bootPending(): boolean {
-    return this.started && !this.closed && !this.bootSettled;
+    return this.started && !this.closed && (!this.bootSettled || this.fromBefore.size > 0);
   }
 
   get pieceSeconds(): number {
@@ -633,7 +639,8 @@ export class MeetingService {
   }
 
   state(userId: string): MeetingsState {
-    const reason = this.refusal(userId) ?? null;
+    // The same verdict as the routes': the start's judgement first, then this user's refusal.
+    const reason = this.bootPending() ? "meeting_unavailable" : (this.refusal(userId) ?? null);
     const open = this.o.db
       .select({ id: meetings.conversationId })
       .from(meetings)
@@ -1254,12 +1261,14 @@ export class MeetingService {
 
   /** Meetings `finalizing`, oldest first. */
   private finalizing(): MeetingRow[] {
+    // Not the start's own (review r4 P1): only `recoverEnd` ends those.
     return this.o.db
       .select()
       .from(meetings)
       .where(eq(meetings.status, "finalizing"))
       .orderBy(asc(meetings.startedAt))
-      .all();
+      .all()
+      .filter((m) => !this.fromBefore.has(m.conversationId));
   }
 
   /**
@@ -1534,15 +1543,25 @@ export class MeetingService {
   }
 
   /**
-   * One meeting found unfinished at start, judged now (`recoverEnd`): true once it is ended (or gone). A write that
-   * failed leaves it the start's (`fromBefore`) — tried again on the next pass, never handed to the worker.
+   * One meeting found unfinished at start, judged now — a recording stopped (`meeting_interrupted`), a pass or minutes
+   * ended by `recoverEnd`: true once it is ended (or gone). A write that failed leaves it the start's (`fromBefore`) —
+   * tried again on the next pass, never handed to the worker or any other path, the routes closed meanwhile.
    */
   private recoverOne(conversationId: string): boolean {
+    const unfinished = (m: MeetingRow | undefined) =>
+      !!m &&
+      ((OPEN as readonly string[]).includes(m.status) || m.status === "finalizing" || m.status === "ended");
     try {
       const m = this.get(conversationId);
-      if (m && (m.status === "finalizing" || m.status === "ended")) this.recoverEnd(m);
-      const now = this.get(conversationId);
-      if (now && (now.status === "finalizing" || now.status === "ended")) return false;
+      // A recording of the last process: stopped, what was transcribed kept (확정 사항 4).
+      if (m && (OPEN as readonly string[]).includes(m.status))
+        this.o.db.$client.transaction(() => {
+          const now = this.get(conversationId);
+          if (now && (OPEN as readonly string[]).includes(now.status))
+            this.stopRow(now, "meeting_interrupted");
+        })();
+      else if (m && (m.status === "finalizing" || m.status === "ended")) this.recoverEnd(m);
+      if (unfinished(this.get(conversationId))) return false;
       this.fromBefore.delete(conversationId);
       return true;
     } catch (e) {
@@ -1814,7 +1833,7 @@ export class MeetingService {
     if (this.started || this.closed) return;
     this.started = true;
     this.recover();
-    this.timer = setInterval(() => this.wake(), this.limits.tickMs);
+    this.timer = setInterval(() => void this.tick(), this.limits.tickMs);
     this.timer.unref();
     this.wake();
   }
@@ -1848,7 +1867,13 @@ export class MeetingService {
   /** The meetings the last process left (read for the start's judgement): recording or finishing, and ending. */
   private bootRows(): { open: MeetingRow[]; ends: MeetingRow[] } {
     return {
-      open: this.working(),
+      open: this.o.db
+        .select()
+        .from(meetings)
+        .where(inArray(meetings.status, [...OPEN]))
+        .orderBy(asc(meetings.startedAt))
+        .all()
+        .filter((m) => m.boot !== this.boot),
       ends: this.o.db
         .select()
         .from(meetings)
@@ -1876,20 +1901,12 @@ export class MeetingService {
       return;
     }
     let stopped = 0;
-    const { open, ends } = rows;
-    for (const m of open) {
-      if (m.boot === this.boot) continue;
-      try {
-        this.o.db.$client.transaction(() => this.stopRow(m, "meeting_interrupted"))();
-        stopped++;
-      } catch (e) {
-        this.mustStop.set(m.conversationId, { code: "meeting_interrupted" });
-        logEvent(this.o.log, "warn", "meeting.sweep_failed", { conversationId: m.conversationId, err: e });
-      }
-    }
-    for (const m of ends) this.fromBefore.add(m.conversationId);
-    for (const m of ends) if (this.recoverOne(m.conversationId)) stopped++;
+    // Every one of them is the start's until its end is written (review r4 P1): no other path touches it meanwhile,
+    // and the routes stay closed.
+    const all = [...rows.open, ...rows.ends];
+    for (const m of all) this.fromBefore.add(m.conversationId);
     this.bootSettled = true;
+    for (const m of all) if (this.recoverOne(m.conversationId)) stopped++;
     if (stopped) logEvent(this.o.log, "info", "meeting.recovered", { count: stopped });
   }
 
@@ -1960,8 +1977,9 @@ export class MeetingService {
     this.pump();
   }
 
-  /** The passes now; the step under way (tests). */
+  /** A tick: steps that changed nothing may be picked again; the passes now; the step under way. */
   tick(): Promise<void> {
+    this.stale.clear();
     this.wake();
     return this.slot ?? Promise.resolve();
   }
@@ -1990,7 +2008,7 @@ export class MeetingService {
   }
 
   /** The audio slot: the next step on the whole server, when none runs (and the start's judgement is done). */
-  private pump(not?: string): void {
+  private pump(): void {
     if (this.slot || this.closed || !this.bootSettled) return;
     let job: Job | FinalJob | undefined;
     try {
@@ -2000,9 +2018,7 @@ export class MeetingService {
       return;
     }
     if (!job) return;
-    // The step that just ended is next again (it changed nothing): picked on the next tick only, never in a loop.
     const which = jobKey(job);
-    if (which === not) return;
     let done!: () => void;
     // Taken before the step starts: whatever it wakes on its way never starts a second one.
     this.slot = new Promise<void>((r) => (done = r));
@@ -2015,8 +2031,15 @@ export class MeetingService {
         this.slot = undefined;
         try {
           if (this.started && !this.closed) {
+            // Next again (it changed nothing): left to the next tick, whatever wakes the worker meanwhile.
+            try {
+              const again = this.nextJob();
+              if (again && jobKey(again) === which) this.stale.add(which);
+            } catch {
+              this.stale.add(which);
+            }
             this.passes();
-            this.pump(which);
+            this.pump();
           }
         } finally {
           done();
@@ -2031,12 +2054,14 @@ export class MeetingService {
    * only when nothing remains. So the switch, a permission taken back and a restart all find the work the same way.
    */
   private working(): MeetingRow[] {
+    // A meeting the start still owns (its end not written yet) is no one else's to touch — review r4 P1.
     return this.o.db
       .select()
       .from(meetings)
       .where(inArray(meetings.status, [...OPEN]))
       .orderBy(asc(meetings.startedAt))
-      .all();
+      .all()
+      .filter((m) => !this.fromBefore.has(m.conversationId));
   }
 
   /**
@@ -2203,7 +2228,7 @@ export class MeetingService {
     for (const m of this.working()) {
       if (!this.o.allowed(m.ownerId) || this.mustStop.has(m.conversationId)) continue;
       const { next } = this.remaining(m, this.placed(this.pieces(m.conversationId)));
-      if (next) return next;
+      if (next && !this.stale.has(jobKey(next))) return next;
     }
     const waiting = this.o.db
       .select()
@@ -2212,7 +2237,10 @@ export class MeetingService {
       .orderBy(asc(meetings.startedAt))
       .all();
     const m = waiting.find(
-      (x) => !this.keptPending.has(x.conversationId) && !this.fromBefore.has(x.conversationId),
+      (x) =>
+        !this.keptPending.has(x.conversationId) &&
+        !this.fromBefore.has(x.conversationId) &&
+        !this.stale.has(`final:${x.conversationId}`),
     );
     return m ? { kind: "final", meeting: m } : undefined;
   }
