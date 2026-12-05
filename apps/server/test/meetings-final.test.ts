@@ -17,7 +17,7 @@ import { meetings as meetingsTable } from "../src/db/schema.js";
 import { meetingNote, meetingStatus } from "../src/meetings/live.js";
 import { bytesMs, msBytes } from "../src/meetings/pcm.js";
 import { finalLayout, MeetingService, minutesKey } from "../src/meetings/service.js";
-import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import { defaultScript, FakeRuntime, releaseGate, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import {
   closers,
@@ -1746,6 +1746,198 @@ describe("replan 2 (PR #278): one ledger of ends", () => {
       ]);
       while (closers.length) await closers.pop()!();
     }
+  });
+});
+
+describe("review r7 (replan 2): the ledger's rules", () => {
+  type Svc = {
+    get: (id: string) => MeetingRowLike | undefined;
+    finalizing: () => { conversationId: string }[];
+    o: { allowed: (userId: string) => boolean };
+  };
+  type MeetingRowLike = {
+    status: string;
+    errorCode: string | null;
+    minutesAttempt: number;
+    minutesRunId: string | null;
+  };
+  const svcOf = (t: App) => t.app.meetings! as unknown as Svc;
+  const off = (t: App, on = false) => t.api(t.f.cookies.admin, "PUT", "/api/admin/meetings", { enabled: on });
+  const held = (gate: string) => new FakeRuntime({ runTools: true, minutesGate: gate });
+  async function record(t: App) {
+    const m = await t.create();
+    await t.upload(m, 1, piece([[120, 2000]]));
+    await t.idle();
+    return { m, id: m.conversation.id };
+  }
+
+  it("rule A: a permission loss housekeep saw is in the ledger even when the next read of the row fails", async () => {
+    let open!: () => void;
+    const t = await start({ script: { windowBlock: new Promise<void>((r) => (open = r)) } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece([[150, 2000]]));
+    await vi.waitFor(() => expect(t.calls.diarize).toHaveLength(1));
+    await t.finish(m, 1);
+    const svc = svcOf(t);
+    let observed = false;
+    let threw = false;
+    const permitted = vi.spyOn(svc.o, "allowed").mockImplementation(() => {
+      observed = true;
+      return false;
+    });
+    const get = svc.get.bind(svc);
+    const spy = vi.spyOn(svc, "get").mockImplementation((k) => {
+      if (observed && !threw && k === id) {
+        threw = true;
+        throw new Error("fault: second read during stop");
+      }
+      return get(k);
+    });
+    t.app.meetings!.wake();
+    spy.mockRestore();
+    permitted.mockRestore();
+    expect(threw).toBe(true);
+    open();
+    await t.idle();
+    await t.settle(id);
+    expect(row(t, id)).toMatchObject({
+      status: "stopped",
+      errorCode: "meeting_not_allowed",
+      minutesRunId: null,
+    });
+    expect([t.app.artifacts!.list(id).length, notes(t).length]).toEqual([0, 0]);
+  });
+
+  it("rule B: minutes refused by the runtime policy with the failure's write refused — the failure is written later, no run", async () => {
+    const t = await start();
+    const { m, id } = await record(t);
+    const policy = async (allowed: boolean) => {
+      const r = await t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${owner(t)}/runtime-policies`, {
+        items: [
+          {
+            runtime: "claude-code",
+            allowed,
+            models: "all",
+            efforts: "all",
+            allowPersonal: true,
+            allowShared: true,
+          },
+        ],
+      });
+      expect(r.statusCode, r.body).toBe(200);
+    };
+    await policy(false);
+    t.db.$client.exec(
+      "CREATE TEMP TRIGGER r7_reject_before BEFORE UPDATE OF status ON meetings WHEN new.error_code='meeting_minutes_failed' BEGIN SELECT RAISE(ABORT,'refused'); END",
+    );
+    await t.finish(m, 1);
+    await t.idle();
+    expect(row(t, id)).toMatchObject({ status: "finalizing", minutesRunId: null });
+    t.db.$client.exec("DROP TRIGGER r7_reject_before");
+    await policy(true);
+    await t.settle(id);
+    expect(row(t, id)).toMatchObject({
+      status: "failed",
+      errorCode: "meeting_minutes_failed",
+      minutesAttempt: 0,
+      minutesRunId: null,
+    });
+    expect(t.app.artifacts!.list(id)).toEqual([]);
+  });
+
+  it("rule C: the switch-off end written, then its confirming read failing — the user's next attempt is not touched", async () => {
+    const t = await start({ runtime: held("hold-r7-stale") });
+    const { m, id } = await record(t);
+    await t.finish(m, 1);
+    await t.idle();
+    const svc = svcOf(t);
+    expect(svc.get(id)!.minutesRunId).toBeTruthy();
+    const real = svc.get.bind(svc);
+    let injected = 0;
+    const spy = vi.spyOn(svc, "get").mockImplementation((k) => {
+      const r = real(k);
+      if (r?.status === "failed" && !injected++)
+        throw new Error("fault: first read after the failed write committed");
+      return r;
+    });
+    expect((await off(t)).statusCode).toBe(200);
+    spy.mockRestore();
+    expect(real(id)!.status).toBe("failed");
+    expect((await off(t, true)).statusCode).toBe(200);
+    const retry = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 });
+    expect(retry.statusCode).toBe(200);
+    await t.app.meetings!.tick();
+    expect(real(id)!.minutesAttempt).toBe(1);
+    expect(real(id)!.errorCode).not.toBe("meeting_switched_off");
+    expect(notes(t, "meeting_failed")).toHaveLength(1);
+  });
+
+  for (const second of ["writing", "waiting for a question"] as const)
+    it(`rule D: switch off records every listed meeting even when one row's read fails (the other ${second})`, async () => {
+      const t = await start({ runtime: held("hold-r7-many") });
+      const first = await record(t);
+      await t.finish(first.m, 1);
+      await t.idle();
+      t.clock.t++;
+      const two = await record(t);
+      if (second === "waiting for a question") {
+        const q = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${two.id}/messages`, {
+          text: "/gate r7-question",
+        });
+        expect(q.statusCode).toBe(201);
+      }
+      await t.finish(two.m, 1);
+      await t.idle();
+      const svc = svcOf(t);
+      const listing = svc.finalizing.bind(svc);
+      let listed: string[] = [];
+      const listSpy = vi.spyOn(svc, "finalizing").mockImplementation(() => {
+        const rows = listing();
+        listed = rows.map((x) => x.conversationId);
+        return rows;
+      });
+      const get = svc.get.bind(svc);
+      let threw = false;
+      const spy = vi.spyOn(svc, "get").mockImplementation((k) => {
+        if (listed.length === 2 && k === first.id && !threw) {
+          threw = true;
+          throw new Error("fault: read of the first listed meeting");
+        }
+        return get(k);
+      });
+      expect((await off(t)).statusCode).toBe(200);
+      spy.mockRestore();
+      listSpy.mockRestore();
+      expect(listed).toEqual([first.id, two.id]);
+      expect(threw).toBe(true);
+      expect((await off(t, true)).statusCode).toBe(200);
+      await t.settle(first.id);
+      releaseGate("r7-question");
+      releaseGate("hold-r7-many");
+      await t.settle(two.id);
+      for (const id of [first.id, two.id])
+        expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+      expect(t.app.artifacts!.list(two.id)).toEqual([]);
+      expect(notes(t, "meeting_done")).toEqual([]);
+    });
+
+  it("P3: a deleted meeting's minutes run is no longer one the switch stops", async () => {
+    const t = await start({ runtime: held("hold-r7-delete") });
+    const { m, id } = await record(t);
+    await t.finish(m, 1);
+    await t.idle();
+    const run = row(t, id).minutesRunId!;
+    expect((await t.api(t.f.cookies.owner, "DELETE", `/api/conversations/${id}`)).statusCode).toBeLessThan(
+      300,
+    );
+    await t.app.meetings!.tick();
+    expect(t.app.meetings!.get(id)).toBeUndefined();
+    const spy = vi.spyOn(t.app.runs!, "interrupt");
+    await off(t);
+    await off(t, true);
+    await off(t);
+    expect(spy).not.toHaveBeenCalledWith(run);
   });
 });
 
