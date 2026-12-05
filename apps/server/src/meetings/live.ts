@@ -65,7 +65,8 @@ export function meetingStatus(view: MeetingView, lines: readonly MeetingLine[]) 
     failed: view.pieces.failed,
     untranscribedPieces: gaps.count,
     ...(gaps.seqs.length ? { untranscribedSeqs: gaps.seqs } : {}),
-    speakers: "provisional" as const,
+    // Stage ④: final once the pass over the whole recording is stored; provisional until then (or when it failed).
+    speakers: view.finalPass === "final" ? ("final" as const) : ("provisional" as const),
     ...(view.errorCode ? { stopReason: view.errorCode } : {}),
   };
 }
@@ -236,7 +237,7 @@ function statusLine(view: MeetingView, lines: readonly MeetingLine[]): string {
         ]
       : []),
     ...(view.errorCode ? [`중단 이유 ${view.errorCode}`] : []),
-    "화자 번호는 임시",
+    view.finalPass === "final" ? "화자 번호는 전체 녹음 기준(최종)" : "화자 번호는 임시",
   ].join(" · ");
 }
 
