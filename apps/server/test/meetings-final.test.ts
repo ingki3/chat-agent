@@ -1546,6 +1546,104 @@ describe("review r4 (PR #278, after the replan)", () => {
   });
 });
 
+describe("review r5 (PR #278): invariants", () => {
+  const reject = (t: App, id: string, what = "") =>
+    t.db.$client.exec(
+      `CREATE TEMP TRIGGER reject_r5 BEFORE UPDATE ${what} ON meetings WHEN old.conversation_id = '${id}' BEGIN SELECT RAISE(ABORT, 'test: refused'); END;`,
+    );
+  const allow = (t: App) => t.db.$client.exec("DROP TRIGGER IF EXISTS temp.reject_r5");
+
+  it("P1: while the start's judgement is pending only it touches a meeting — the switch turned off then changes no end", async () => {
+    const t = await start();
+    const done = await recorded(t, [1]);
+    await t.idle();
+    const runId = row(t, done.conversation.id).minutesRunId!;
+    await runEnded(t, runId);
+    const rec = await t.create();
+    await t.upload(rec, 1, piece(SPEECH(300)));
+    await t.idle();
+    await t.app.close();
+    closers.pop();
+    // As the last process left it: its minutes run done, its end not written yet.
+    t.db
+      .update(meetingsTable)
+      .set({ status: "finalizing", minutesArtifactId: null, errorCode: null })
+      .where(eq(meetingsTable.conversationId, done.conversation.id))
+      .run();
+    // The start's reading fails at first.
+    let refuse = true;
+    const proto = MeetingService.prototype as unknown as { bootRows: () => unknown };
+    const real = proto.bootRows;
+    const spy = vi.spyOn(proto, "bootRows").mockImplementation(function (this: unknown) {
+      if (refuse) throw new Error("SQLITE_BUSY (test)");
+      return real.call(this);
+    });
+    closers.push(() => spy.mockRestore());
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    // The database answers again — and the admin turns the switch off before the next tick.
+    refuse = false;
+    const off = await later.api(later.f.cookies.admin, "PUT", "/api/admin/meetings", { enabled: false });
+    expect([off.statusCode, off.json()]).toEqual([200, { enabled: false }]);
+    expect([row(later, done.conversation.id).status, row(later, rec.conversation.id).status]).toEqual([
+      "finalizing",
+      "recording",
+    ]);
+    // The start's judgement decides both ends.
+    await later.app.meetings!.tick();
+    const end = row(later, done.conversation.id);
+    expect(end).toMatchObject({ status: "done", minutesRunId: runId });
+    expect(end.minutesArtifactId).toEqual(expect.any(String));
+    expect(row(later, rec.conversation.id)).toMatchObject({
+      status: "stopped",
+      errorCode: "meeting_interrupted",
+    });
+    expect(notes(later).map((n) => n.kind)).toEqual(["meeting_done"]);
+  });
+
+  it("P1: a step's clean-up always runs — a speaker window past its limit whose result cannot be written leaves no sound", async () => {
+    const t = await start({
+      script: { windowBlock: new Promise<void>(() => {}) },
+      limits: { stepTimeoutMs: 200 },
+    });
+    const m = await t.create();
+    const id = m.conversation.id;
+    reject(t, id, "OF live_speakers");
+    closers.push(() => allow(t));
+    await t.upload(m, 1, piece([[100, 2000]]));
+    await t.idle();
+    expect(t.calls.aborted).toBe(1);
+    // The step's folder (its window.wav) is gone, and nothing is held as in use.
+    expect(scratch(t)).toEqual([]);
+    allow(t);
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+    for (let i = 0; i < 3; i++) await t.app.meetings!.tick();
+    expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+  });
+
+  it("P2: the switch off stops the minutes run even when the meeting's end cannot be written; the end follows", async () => {
+    const t = await start({ runtime: runtimeWith(() => [{ gate: "r5-minutes" }, md("회의록")]) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.idle();
+    const runId = row(t, id).minutesRunId!;
+    expect(["queued", "running"]).toContain(t.app.runs!.get(runId)?.status);
+    reject(t, id);
+    closers.push(() => allow(t));
+    t.app.meetings!.setEnabled(false);
+    await runEnded(t, runId);
+    expect(t.app.runs!.get(runId)?.status).toBe("interrupted");
+    expect(t.app.artifacts!.list(id)).toEqual([]);
+    expect(row(t, id).status).toBe("finalizing");
+    expect(notes(t)).toEqual([]);
+    // Written once the database takes it: failed, one notification.
+    allow(t);
+    await t.app.meetings!.tick();
+    expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+    expect(notes(t).map((n) => n.kind)).toEqual(["meeting_failed"]);
+  });
+});
+
 describe("contracts around it", () => {
   it("backups never take the meetings' sound or step folders", () => {
     expect(BACKUP_FILE_ROOTS).not.toContain("meetings");

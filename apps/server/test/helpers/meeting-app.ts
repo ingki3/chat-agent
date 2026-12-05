@@ -112,6 +112,8 @@ export type Script = {
    */
   finalFails?: boolean;
   finalBlock?: Promise<void>;
+  /** The live speaker windows' Nemotron waits until resolved (answering as killed when aborted). */
+  windowBlock?: Promise<void>;
   late?: boolean;
 };
 export type Calls = {
@@ -185,6 +187,18 @@ export function scripted(s: Script = {}) {
           return { ok: false, code: "audio_failed" };
         }
         if (s.finalFails) return { ok: false, code: "audio_failed" };
+      } else if (s.windowBlock) {
+        await Promise.race([
+          s.windowBlock,
+          new Promise<void>((r) => {
+            if (signal?.aborted) return r();
+            signal?.addEventListener("abort", () => r(), { once: true });
+          }),
+        ]);
+        if (signal?.aborted) {
+          calls.aborted++;
+          return { ok: false, code: "audio_failed" };
+        }
       }
       if (s.diarizeFails) return { ok: false, code: "audio_failed" };
       return {
