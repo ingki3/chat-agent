@@ -390,6 +390,28 @@ describe("the minutes run (locks L4–L6, reviews R1, R2, R9, R13)", () => {
     );
   });
 
+  it("R13: the minutes first — a question meanwhile is the standard busy answer; after them it is answered", async () => {
+    const t = await start({ runtime: runtimeWith(() => [{ gate: "minutes-first" }, md("회의록")]) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.idle();
+    const minutes = row(t, id).minutesRunId!;
+    expect(["queued", "running"]).toContain(t.app.runs!.get(minutes)?.status);
+    const busy = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${id}/messages`, {
+      text: "질문",
+    });
+    expect([busy.statusCode, busy.json().error]).toEqual([409, "run_in_progress"]);
+    const other = t.app.conversations!.create(owner(t), { title: "release" });
+    await t.api(t.f.cookies.owner, "POST", `/api/conversations/${other.id}/messages`, {
+      text: "/release minutes-first",
+    });
+    expect((await t.settle(id))?.status).toBe("done");
+    const after = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${id}/messages`, {
+      text: "질문",
+    });
+    expect(after.statusCode).toBe(201);
+  });
+
   it("R9: no artifact, two, a markdown and another kind, or only an old one changed → failed (missing); one made then changed → done", async () => {
     const cases: { name: string; steps: (prev: string) => FakeStep[]; status: string }[] = [
       { name: "none", steps: () => [{ text: "못 만들었어요." }], status: "failed" },
@@ -754,7 +776,7 @@ describe("what goes wrong (lock L3, reviews R3, R5)", () => {
       expect(t.app.runs!.get(minutes)?.status).toBe("interrupted");
       expect(t.app.runs!.get(question)?.status).toBe("running");
       await t.api(t.f.cookies.owner, "POST", `/api/conversations/${elsewhere.id}/messages`, {
-        text: "/release minutes-off",
+        text: "/release other-off",
       });
     }
   });
