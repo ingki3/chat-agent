@@ -4,7 +4,7 @@ import { ADMIN, csrf, newMember, signIn, useAccount } from "./helpers.js";
 /**
  * #19, acceptance 7: a new conversation starts on the defaults with no picking step; the chip changes one
  * conversation from its next message on; the FR-12.6 fallback is announced once. The e2e server's FakeRuntime is
- * "Claude Code" with Fake Large, Fake Small and Opus 5.5 (the service default), no connection needed. Each test
+ * "Claude Code" with Fake Large, Fake Small, Opus 5.5 (the service default) and Haiku 5.5 (#287), no connection needed. Each test
  * makes its own account, so parallel runs never change each other's defaults.
  */
 
