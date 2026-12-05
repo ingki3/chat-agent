@@ -2022,7 +2022,10 @@ describe("review r5 contracts (locked reference)", () => {
       "CREATE TEMP TRIGGER fail_stop BEFORE UPDATE OF status ON meetings WHEN NEW.status='stopped' BEGIN SELECT RAISE(ABORT,'test stop failure'); END",
     );
     const stop = () => t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
-    expect((await stop()).statusCode).toBe(500);
+    // PR #278 replan 2 (RE1): the stop is in the ledger even though its write failed — answered with the meeting as
+    // it is, written on the next tick (or the next request).
+    const first = await stop();
+    expect([first.statusCode, first.json<MeetingView>().status]).toEqual([200, "recording"]);
     t.db.$client.exec("DROP TRIGGER fail_stop");
     const now = await observation(t, id);
     expect((await stop()).statusCode).toBe(200);

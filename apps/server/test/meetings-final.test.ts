@@ -1644,6 +1644,111 @@ describe("review r5 (PR #278): invariants", () => {
   });
 });
 
+describe("replan 2 (PR #278): one ledger of ends", () => {
+  const reject = (t: App, id: string, when = "") =>
+    t.db.$client.exec(
+      `CREATE TEMP TRIGGER reject_re BEFORE UPDATE ON meetings WHEN old.conversation_id = '${id}' ${when} BEGIN SELECT RAISE(ABORT, 'test: refused'); END;`,
+    );
+  const allow = (t: App) => t.db.$client.exec("DROP TRIGGER IF EXISTS temp.reject_re");
+  const runCount = (t: App, id: string) =>
+    (
+      t.db.$client.prepare("select count(*) as n from runs where conversation_id = ?").get(id) as {
+        n: number;
+      }
+    ).n;
+
+  it("RE1 (r6 P1): a stop (mic_lost) whose write fails while the speakers step is held — stopped(mic_lost), no minutes", async () => {
+    const t = await start({ script: { windowBlock: new Promise<void>(() => {}) } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece([[100, 2000]]));
+    await vi.waitFor(() => expect(t.calls.diarize).toHaveLength(1));
+    expect((await t.finish(m, 1)).statusCode).toBe(200);
+    reject(t, id, "AND NEW.status = 'stopped'");
+    closers.push(() => allow(t));
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "mic_lost" });
+    expect(r.statusCode).toBe(200);
+    await vi.waitFor(() => expect(t.calls.aborted).toBe(1));
+    allow(t);
+    for (let i = 0; i < 4; i++) await t.app.meetings!.tick();
+    expect(row(t, id)).toMatchObject({ status: "stopped", errorCode: "meeting_mic_lost" });
+    expect([runCount(t, id), t.app.artifacts!.list(id).length, notes(t).length]).toEqual([0, 0, 0]);
+    expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+  });
+
+  it("RE1 (r6 P2): switch off during the pass with its write refused, the database back, switched on before the tick — failed(switched_off)", async () => {
+    const t = await start({ script: { finalBlock: new Promise<void>(() => {}) } });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    reject(t, id);
+    closers.push(() => allow(t));
+    t.app.meetings!.setEnabled(false);
+    expect(row(t, id).status).toBe("finalizing");
+    allow(t);
+    t.app.meetings!.setEnabled(true);
+    for (let i = 0; i < 3; i++) await t.app.meetings!.tick();
+    expect(row(t, id)).toMatchObject({
+      status: "failed",
+      errorCode: "meeting_switched_off",
+      finalPass: "kept",
+    });
+    expect([runCount(t, id), t.app.artifacts!.list(id).length]).toEqual([0, 0]);
+    expect(notes(t).map((n) => n.kind)).toEqual(["meeting_failed"]);
+    expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+  });
+
+  it("RE2 (r6 P2): the meetings' listing refused during the switch's PUT — the held minutes run is stopped anyway; failed on the next tick", async () => {
+    const t = await start({ runtime: runtimeWith(() => [{ gate: "re2-minutes" }, md("회의록")]) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.idle();
+    const runId = row(t, id).minutesRunId!;
+    const svc = t.app.meetings! as unknown as { working: () => unknown };
+    vi.spyOn(svc, "working").mockImplementationOnce(() => {
+      throw new Error("SQLITE_BUSY (test)");
+    });
+    const off = await t.api(t.f.cookies.admin, "PUT", "/api/admin/meetings", { enabled: false });
+    expect(off.statusCode).toBe(200);
+    await runEnded(t, runId);
+    expect(t.app.runs!.get(runId)?.status).toBe("interrupted");
+    expect(t.app.artifacts!.list(id)).toEqual([]);
+    await t.app.meetings!.tick();
+    expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+    expect(notes(t).map((n) => n.kind)).toEqual(["meeting_failed"]);
+  });
+
+  it("RE1: the first intent wins — stop(mic_lost) then the switch off keeps mic_lost; off, on, then a stop keeps switched_off", async () => {
+    for (const order of ["stop-then-off", "off-on-stop"] as const) {
+      const t = await start();
+      const m = await t.create();
+      const id = m.conversation.id;
+      await t.upload(m, 1, piece(SPEECH(100)));
+      await t.idle();
+      reject(t, id, "AND NEW.status = 'stopped'");
+      const stop = (reason: string) =>
+        t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason });
+      if (order === "stop-then-off") {
+        expect((await stop("mic_lost")).statusCode).toBe(200);
+        t.app.meetings!.setEnabled(false);
+      } else {
+        t.app.meetings!.setEnabled(false);
+        t.app.meetings!.setEnabled(true);
+        expect((await stop("user")).statusCode).toBe(200);
+      }
+      expect(row(t, id).status).toBe("recording");
+      allow(t);
+      await t.app.meetings!.tick();
+      expect([order, row(t, id).status, row(t, id).errorCode]).toEqual([
+        order,
+        "stopped",
+        order === "stop-then-off" ? "meeting_mic_lost" : "meeting_switched_off",
+      ]);
+      while (closers.length) await closers.pop()!();
+    }
+  });
+});
+
 describe("contracts around it", () => {
   it("backups never take the meetings' sound or step folders", () => {
     expect(BACKUP_FILE_ROOTS).not.toContain("meetings");
