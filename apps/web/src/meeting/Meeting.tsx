@@ -147,6 +147,20 @@ export function transcriptHead(v: Pick<MeetingView, "status" | "finalPass"> | un
   return "받아쓰기 · 화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요).";
 }
 
+/** What of a meeting's end the conversation follows: its minutes run and its state. */
+export const minutesState = (v: Pick<MeetingView, "status" | "minutes">): string =>
+  `${v.minutes?.runId ?? ""}:${v.status}`;
+
+/**
+ * The conversation is read again only when the end moved while this page followed the meeting — a minutes run named,
+ * or the meeting done or failed — never for the first state the page sees.
+ */
+export function minutesMoved(before: string | null, now: string | null): boolean {
+  if (before === null || now === null || before === now) return false;
+  const [runId, status] = now.split(":");
+  return !!runId || status === "done" || status === "failed";
+}
+
 /**
  * The minutes run (stage ④) is followed as any reply: when the meeting names another run (or ends), the
  * conversation's run and messages are read again — the page's own run stream takes it from there.
@@ -259,15 +273,16 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [folded, setFolded] = useState(startsFolded);
   const [retrying, setRetrying] = useState(false);
   const qc = useQueryClient();
-  // The minutes run named (or the meeting over): the conversation follows it as any reply.
-  const minutesKey = v ? `${v.minutes?.runId ?? ""}:${v.status}` : "";
-  const seenMinutes = useRef(minutesKey);
+  // The minutes run named (or the meeting over) while this page follows it: the conversation follows it as any reply.
+  // The first state seen is not a change — the page has just read the conversation (PR #278 review r1: reading it
+  // again then, under a reply just sent, lost the thread's place).
+  const minutesKey = v ? minutesState(v) : null;
+  const seenMinutes = useRef<string | null>(minutesKey);
   useEffect(() => {
-    if (seenMinutes.current === minutesKey) return;
+    const before = seenMinutes.current;
     seenMinutes.current = minutesKey;
-    if (v?.minutes?.runId || v?.status === "done" || v?.status === "failed")
-      followMinutes(qc, conversationId);
-  }, [minutesKey, v, qc, conversationId]);
+    if (minutesMoved(before, minutesKey)) followMinutes(qc, conversationId);
+  }, [minutesKey, qc, conversationId]);
   // This tab's clock while it records; otherwise the server's times — an ended meeting reopened later shows its
   // own length, never "until now" (review r1 P3).
   // While it records: the clock. This tab, from its microphone closing until the server has the final length (its
