@@ -19,7 +19,17 @@ import { bytesMs, msBytes } from "../src/meetings/pcm.js";
 import { finalLayout, MeetingService, minutesKey } from "../src/meetings/service.js";
 import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
-import { closers, pcmOf, piece, runsOf, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
+import {
+  closers,
+  FAKE_ENV,
+  pcmOf,
+  piece,
+  runsOf,
+  SPEECH,
+  start,
+  WRITE,
+  type Script,
+} from "./helpers/meeting-app.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(async () => {
@@ -1282,6 +1292,164 @@ describe("review r2 (PR #278)", () => {
     expect(row(t, m.conversation.id).finalPass).toBe("final");
     expect(t.calls.full[0]!.pcm.length).toBe(n * msBytes(2000));
     expect([peak, open]).toEqual([1, 0]);
+  });
+});
+
+describe("replan (PR #278 r3)", () => {
+  it("RP1: until the start's judgement is done every route that changes a meeting is 503 and nothing changes; then as usual", async () => {
+    const t = await start();
+    const rec = await t.create();
+    await t.upload(rec, 1, piece(SPEECH(100)));
+    await t.idle();
+    const failed = t.app.meetings!.recordStopped(owner(t), "failed");
+    await t.app.close();
+    closers.pop();
+    let refuse = true;
+    const proto = MeetingService.prototype as unknown as { bootRows: () => unknown };
+    const real = proto.bootRows;
+    const spy = vi.spyOn(proto, "bootRows").mockImplementation(function (this: unknown) {
+      if (refuse) throw new Error("SQLITE_BUSY (test)");
+      return real.call(this);
+    });
+    closers.push(() => spy.mockRestore());
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    const id = rec.conversation.id;
+    const before = JSON.stringify([
+      later.app.meetings!.get(id),
+      later.app.meetings!.pieces(id),
+      later.app.meetings!.get(failed),
+    ]);
+    const codes = [
+      await later.api(later.f.cookies.owner, "POST", "/api/meetings", {}),
+      await later.put(id, 2, piece(SPEECH(200)), { session: rec.recorderSession }),
+      await later.app.inject({
+        method: "POST",
+        url: `/api/meetings/${id}/finish`,
+        headers: {
+          ...WRITE,
+          cookie: later.f.cookies.owner,
+          "content-type": "application/json",
+          "x-meeting-session": rec.recorderSession,
+        },
+        payload: { lastSeq: 2 },
+      }),
+      await later.api(later.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" }),
+      await later.api(later.f.cookies.owner, "POST", `/api/meetings/${failed}/minutes`, { attempt: 0 }),
+    ].map((r) => [r.statusCode, r.json().error]);
+    expect(codes).toEqual(Array.from({ length: 5 }, () => [503, "meeting_unavailable"]));
+    expect(
+      JSON.stringify([
+        later.app.meetings!.get(id),
+        later.app.meetings!.pieces(id),
+        later.app.meetings!.get(failed),
+      ]),
+    ).toBe(before);
+    // Reads stay open.
+    expect((await later.api(later.f.cookies.owner, "GET", `/api/meetings/${id}`)).statusCode).toBe(200);
+    // Read at last: the recording gets the start's end; 회의록 다시 만들기 then goes as usual.
+    refuse = false;
+    await later.idle();
+    expect(row(later, id)).toMatchObject({ status: "stopped", errorCode: "meeting_interrupted" });
+    const again = await later.api(later.f.cookies.owner, "POST", `/api/meetings/${failed}/minutes`, {
+      attempt: 0,
+    });
+    expect([again.statusCode, again.json<MeetingView>().minutes?.attempt]).toEqual([200, 1]);
+    expect(await later.settle(failed)).toMatchObject({ status: "done", minutesAttempt: 1 });
+  });
+
+  it("RP1: the audio set's reading throws inside a step — that step's failure; one pick per tick, the event loop runs", async () => {
+    let throws = false;
+    const t = await start({
+      state: () => {
+        if (throws) throw new Error("audio state unreadable (test)");
+        return { state: "available", env: FAKE_ENV };
+      },
+    });
+    const svc = t.app.meetings! as unknown as {
+      runJob: (...a: unknown[]) => Promise<void>;
+      failPiece: (...a: unknown[]) => void;
+    };
+    const picks = vi.spyOn(svc, "runJob");
+    // Its failure written as usual: the piece failed, the meeting stopped (확정 사항 4).
+    const m = await t.create();
+    throws = true;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await new Promise((r) => setImmediate(r));
+    await t.idle();
+    expect(picks).toHaveBeenCalledTimes(1);
+    expect(row(t, m.conversation.id)).toMatchObject({ status: "stopped", errorCode: "meeting_stt_failed" });
+    // A step that changes nothing (its failure cannot be written either): never picked again before the next tick.
+    picks.mockClear();
+    const other = await start({
+      state: () => {
+        throw new Error("audio state unreadable (test)");
+      },
+    });
+    const o = other.app.meetings! as unknown as typeof svc;
+    const picked = vi.spyOn(o, "runJob");
+    vi.spyOn(o, "failPiece").mockImplementation(() => undefined);
+    // The audio set unreadable: the step is driven by a recording row made directly.
+    const c = other.app.conversations!.create(other.f.users.owner.id, { kind: "meeting" });
+    other.db
+      .insert(meetingsTable)
+      .values({
+        conversationId: c.id,
+        ownerId: other.f.users.owner.id,
+        status: "recording",
+        recorderSession: "x",
+        startedAt: 1,
+        lastPieceAt: other.clock.t,
+        boot: "b",
+        createdAt: 1,
+        updatedAt: 1,
+      })
+      .run();
+    other.db.$client
+      .prepare(
+        "insert into meeting_pieces (id, meeting_id, seq, status, sha256, bytes, received_at, version, updated_at) values ('p1', ?, 1, 'received', ?, 10, 1, 0, 1)",
+      )
+      .run(c.id, "0".repeat(64));
+    void other.app.meetings!.tick();
+    let ticked = false;
+    await new Promise<void>((r) =>
+      setImmediate(() => {
+        ticked = true;
+        r();
+      }),
+    );
+    expect([ticked, picked.mock.calls.length]).toEqual([true, 1]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(picked).toHaveBeenCalledTimes(1);
+    void other.app.meetings!.tick();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(picked).toHaveBeenCalledTimes(2);
+  });
+
+  it("RP4: a PCM file is the counted one only if the same rounding gives its counted length again", async () => {
+    // 64,010 bytes: 2,000.3 ms, counted as 2,000 — the very file: final, all of it in the WAV.
+    {
+      const t = await start();
+      const odd = Buffer.concat([pcmOf([[100, 2000]]), Buffer.alloc(10, 1)]);
+      const m = await t.create();
+      await t.upload(m, 1, Buffer.concat([piece([]), odd]));
+      await t.idle();
+      await t.finish(m, 1);
+      await t.idle();
+      expect(row(t, m.conversation.id).finalPass).toBe("final");
+      expect(t.calls.full[0]!.pcm.equals(odd)).toBe(true);
+      while (closers.length) await closers.pop()!();
+    }
+    // 63,968 bytes (1,999 ms) for a piece counted as 2,000 ms: damaged — kept, no Nemotron.
+    {
+      const t = await start();
+      const m = await recorded(t, [1], {
+        short: true,
+        before: (id) => fs.truncateSync(path.join(folder(t, id), "pcm-1.raw"), 63_968),
+      });
+      expect(await t.settle(m.conversation.id)).toMatchObject({ status: "done", finalPass: "kept" });
+      expect(t.calls.full).toHaveLength(0);
+    }
   });
 });
 

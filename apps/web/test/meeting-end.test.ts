@@ -2,15 +2,14 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { MeetingView } from "@agentlee/shared";
 import {
   followMinutes,
   MeetingPanel,
   meetingStatusText,
-  minutesMoved,
-  minutesShown,
-  minutesState,
+  minutesChanged,
+  minutesKeyOf,
   retryMinutes,
   transcriptHead,
 } from "../src/meeting/Meeting.js";
@@ -116,29 +115,91 @@ it("done: 회의록 보기 opens the artifact's page; failed: the reason and 회
   );
 });
 
-it("read again only when the end moves while the page follows — never for the first state seen (review r1)", () => {
-  const waiting = minutesState(view({ finalPass: "final" }));
-  const writing = minutesState(
-    view({ finalPass: "final", minutes: { runId: "r1", artifactId: null, attempt: 0 } }),
-  );
-  const done = minutesState(view({ status: "done", minutes: { runId: "r1", artifactId: "a", attempt: 0 } }));
-  // A page opened on a meeting already done (or writing): it has just read the conversation.
-  expect([minutesMoved(null, done), minutesMoved(null, writing)]).toEqual([false, false]);
-  expect(minutesMoved(waiting, writing)).toBe(true);
-  expect(minutesMoved(writing, done)).toBe(true);
-  expect(minutesMoved(done, done)).toBe(false);
-  expect(minutesMoved(minutesState(view({ status: "recording" })), waiting)).toBe(false);
-  expect(minutesMoved(writing, minutesState(view({ status: "failed" })))).toBe(true);
+it("replan RP2: read again whenever the minutes' state differs from the one applied — the first one too, unless it records", () => {
+  const waiting = view({ finalPass: "final" });
+  const writing = view({ finalPass: "final", minutes: { runId: "r1", artifactId: null, attempt: 0 } });
+  const done = view({ status: "done", minutes: { runId: "r1", artifactId: "a", attempt: 0 } });
+  // The first state seen: anything but a recording counts as a change.
+  expect([minutesChanged(null, done), minutesChanged(null, waiting)]).toEqual([true, true]);
+  expect(minutesChanged(null, view({ status: "recording" }))).toBe(false);
+  expect(minutesChanged(null, view({ status: "finishing" }))).toBe(false);
+  expect(minutesChanged(minutesKeyOf(waiting), writing)).toBe(true);
+  expect(minutesChanged(minutesKeyOf(writing), done)).toBe(true);
+  expect(minutesChanged(minutesKeyOf(done), done)).toBe(false);
+  // Another attempt failing as the one before did: the attempt and the run differ.
+  const failed0 = view({ status: "failed", minutes: { runId: "r0", artifactId: null, attempt: 0 } });
+  const failed1 = view({ status: "failed", minutes: { runId: "r1", artifactId: null, attempt: 1 } });
+  expect(minutesChanged(minutesKeyOf(failed0), failed1)).toBe(true);
 });
 
-it("the minutes run is followed as any reply: the conversation's run and messages read again", () => {
+it("the minutes run is followed as any reply: both standard queries read again, a read under way cancelled", async () => {
   const qc = new QueryClient();
-  const spy = vi.spyOn(qc, "invalidateQueries");
+  const cancel = vi.spyOn(qc, "cancelQueries");
+  const spy = vi.spyOn(qc, "refetchQueries");
   followMinutes(qc, "m");
-  expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([
-    ["active-run", "m"],
+  await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+  expect(cancel.mock.calls.map((c) => c[0]?.queryKey)).toEqual([
     ["messages", "m"],
+    ["active-run", "m"],
   ]);
+  expect(spy.mock.calls.map((c) => [c[0]?.queryKey, c[1]])).toEqual([
+    [["messages", "m"], { cancelRefetch: true }],
+    [["active-run", "m"], { cancelRefetch: true }],
+  ]);
+});
+
+/** The conversation's messages as the page reads them (the standard infinite query), from a server that changes. */
+function messagesQuery(qc: QueryClient, server: { items: unknown[] }, hold?: Promise<void>) {
+  let calls = 0;
+  const obs = new InfiniteQueryObserver(qc, {
+    queryKey: ["messages", "m"],
+    queryFn: async () => {
+      const first = ++calls === 1;
+      const items = [...server.items];
+      if (first && hold) await hold;
+      return { items };
+    },
+    initialPageParam: undefined as number | undefined,
+    getNextPageParam: () => undefined,
+  });
+  const unsubscribe = obs.subscribe(() => {});
+  return { calls: () => calls, unsubscribe };
+}
+const cached = (qc: QueryClient) =>
+  (qc.getQueryData<{ pages: { items: unknown[] }[] }>(["messages", "m"])?.pages ?? []).flatMap(
+    (p) => p.items,
+  );
+
+it("replan RP2: the page's first read answers after the done snapshot — read again, the cache ends as the server", async () => {
+  const qc = new QueryClient();
+  const server = { items: [] as unknown[] };
+  let answer!: () => void;
+  const q = messagesQuery(qc, server, new Promise<void>((r) => (answer = r)));
+  // The first read left before the minutes were made; meanwhile they are (the request, the reply with its card).
+  server.items = [{ id: "u" }, { id: "a", parts: [{ type: "artifact_ref", artifactId: "art" }] }];
+  // The first live state: done.
+  const done = view({ status: "done", minutes: { runId: "r1", artifactId: "art", attempt: 0 } });
+  expect(minutesChanged(null, done)).toBe(true);
+  followMinutes(qc, "m");
+  answer();
+  await vi.waitFor(() => expect(cached(qc)).toEqual(server.items));
+  expect(q.calls()).toBe(2);
+  q.unsubscribe();
+});
+
+it("replan RP2: only an earlier failed attempt in the cache while the current one fails — read again to the server's", async () => {
+  const qc = new QueryClient();
+  const server = { items: [{ id: "u0" }, { id: "a0" }] as unknown[] };
+  const q = messagesQuery(qc, server);
+  await vi.waitFor(() => expect(cached(qc)).toHaveLength(2));
+  const before = view({ status: "failed", minutes: { runId: "r0", artifactId: null, attempt: 0 } });
+  // Another tab made the minutes again; that attempt failed too.
+  server.items = [...server.items, { id: "u1" }, { id: "a1" }];
+  const now = view({ status: "failed", minutes: { runId: "r1", artifactId: null, attempt: 1 } });
+  expect(minutesChanged(minutesKeyOf(before), now)).toBe(true);
+  followMinutes(qc, "m");
+  await vi.waitFor(() => expect(cached(qc)).toEqual(server.items));
+  q.unsubscribe();
 });
 
 it("회의록 다시 만들기: the failed attempt seen is sent, the answer shown, the stream opened again", async () => {
@@ -155,58 +216,4 @@ it("회의록 다시 만들기: the failed attempt seen is sent, the answer show
   call.mockRejectedValueOnce(new Error("409"));
   await expect(retryMinutes(qc, "m", 1, reopen)).rejects.toThrow("409");
   expect(reopen).toHaveBeenCalledTimes(1);
-});
-
-it("review r2: the first state seen — read again only when the conversation held here does not show the minutes yet", () => {
-  const qc = new QueryClient();
-  const done = view({ status: "done", minutes: { runId: "r1", artifactId: "art-1", attempt: 0 } });
-  const msg = (o: Record<string, unknown>) => ({
-    id: String(Math.random()),
-    conversationId: "m",
-    seq: 1,
-    role: "assistant",
-    parts: [],
-    runtime: null,
-    model: null,
-    effort: null,
-    status: "complete",
-    revision: 1,
-    replaces: null,
-    createdAt: 0,
-    ...o,
-  });
-  // Read before the minutes began (no messages yet): read again.
-  qc.setQueryData(["messages", "m"], { pages: [{ items: [] }] });
-  expect(minutesShown(qc, "m", done)).toBe(false);
-  // The card is there: nothing to read.
-  qc.setQueryData(["messages", "m"], {
-    pages: [{ items: [msg({ parts: [{ type: "artifact_ref", artifactId: "art-1", version: 1 }] })] }],
-  });
-  expect(minutesShown(qc, "m", done)).toBe(true);
-  // No minutes run at all: nothing to show.
-  expect(minutesShown(qc, "m", view({ finalPass: "final" }))).toBe(true);
-  // Writing: shown only when this page follows that run.
-  const writing = view({ finalPass: "final", minutes: { runId: "r1", artifactId: null, attempt: 0 } });
-  expect(minutesShown(qc, "m", writing)).toBe(false);
-  qc.setQueryData(["active-run", "m"], { id: "r1", endedAt: null });
-  expect(minutesShown(qc, "m", writing)).toBe(true);
-  // Failed: the request is there and nothing is still being written.
-  const failed = view({
-    status: "failed",
-    errorCode: "meeting_minutes_failed",
-    minutes: { runId: "r1", artifactId: null, attempt: 0 },
-  });
-  qc.setQueryData(["active-run", "m"], null);
-  expect(minutesShown(qc, "m", failed)).toBe(false);
-  qc.setQueryData(["messages", "m"], {
-    pages: [
-      {
-        items: [
-          msg({ role: "user", parts: [{ type: "text", text: "회의가 끝났어요. 회의록을 작성해 주세요." }] }),
-          msg({ status: "error" }),
-        ],
-      },
-    ],
-  });
-  expect(minutesShown(qc, "m", failed)).toBe(true);
 });
