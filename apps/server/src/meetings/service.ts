@@ -298,6 +298,27 @@ export function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<
   });
 }
 
+/** A piece's PCM file as the final pass looked at it: where, its size, and which file it is. */
+type PcmFile = { path: string; size: number; dev: number; ino: number };
+
+/** A plain PCM file's size and identity (opened no-follow, closed at once), or undefined when there is none. */
+function probePcm(file: string): PcmFile | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    return st.isFile() ? { path: file, size: st.size, dev: st.dev, ino: st.ino } : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** The whole WAV is written, and each piece's PCM read, in blocks of this many bytes (never held whole — review R7). */
 const WAV_BLOCK = 1024 * 1024;
 
@@ -373,8 +394,18 @@ export class MeetingService {
   private readonly limits: MeetingLimits;
   private readonly now: () => number;
   private timer: NodeJS.Timeout | undefined;
-  private running: Promise<void> | undefined;
-  private again = false;
+  /**
+   * The audio slot (one step at a time on the whole server): the step under way, if any. The passes (housekeeping,
+   * the minutes, the clean-up) never wait for it (PR #278 review r2).
+   */
+  private slot: Promise<void> | undefined;
+  private inPasses = false;
+  /**
+   * The start's own judgement is done (PR #278 review r2 P1): every meeting the last process left was read and handed
+   * its end. Until then nothing of the normal work runs — no step, no housekeeping, no minutes — and the reading is
+   * tried again on every pass.
+   */
+  private bootSettled = false;
   private started = false;
   private closed = false;
   /**
@@ -587,7 +618,8 @@ export class MeetingService {
   refusal(userId: string): MeetingCode | undefined {
     if (!this.o.switch.enabled()) return "meeting_disabled";
     if (!this.o.allowed(userId)) return "meeting_not_allowed";
-    if (!this.started || this.closed || this.o.state().state !== "available") return "meeting_unavailable";
+    if (!this.started || !this.bootSettled || this.closed || this.o.state().state !== "available")
+      return "meeting_unavailable";
     return undefined;
   }
 
@@ -1588,49 +1620,39 @@ export class MeetingService {
     if (ready.state !== "available" || !this.o.allowed(meeting.ownerId)) return "kept";
     const dir = storagePaths(this.o.dataDir).meetingDir(id);
     const rows = this.placed(this.pieces(id));
-    // Every transcribed piece's PCM opened (no links) and its real size checked against its counted length, both
-    // ways, before a byte is read: missing or damaged — `kept` (PR #278 review r1 P2).
-    const files = new Map<number, number>();
-    let d: Awaited<ReturnType<AudioRunner["diarize"]>>;
-    try {
-      const sizes = new Map<number, number>();
-      for (const r of rows) {
-        if (r.status !== "done" || r.durationMs === null) continue;
-        let fd: number;
-        try {
-          fd = fs.openSync(pcmFile(dir, r.seq), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-        } catch {
-          return "kept";
-        }
-        files.set(r.seq, fd);
-        const st = fs.fstatSync(fd);
-        if (!st.isFile() || !pcmFits(st.size, r.durationMs)) return "kept";
-        sizes.set(r.seq, st.size);
-      }
-      const layout = finalLayout(rows, this.limits.pieceSeconds * 1000, sizes);
-      // Nothing transcribed: nothing to label (Nemotron is not run on silence).
-      if (!layout.parts.length) return "kept";
-      // Room for the WAV (its real end) and the reserve, read now (unknown: `kept`).
-      const free = this.freeNow();
-      if (free === undefined || free < layout.total + 44 + this.limits.uploadFreeBytes) return "kept";
-      const workdir = this.workdir();
-      this.workdirNow = workdir;
-      const wav = path.join(workFolders(workdir).out, "full.wav");
-      if (!this.writeFullWav(wav, files, layout, signal)) return "kept";
-      for (const fd of files.values()) fs.closeSync(fd);
-      files.clear();
-      // The WAV stays in the step's folder until the step ends: a removal refused never costs the result (the sweep
-      // takes it — review r1 P2).
-      d = await untilStopped(
-        this.o.runner.diarize(
-          { env: ready.env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
-          signal,
-        ),
-        signal,
-      );
-    } finally {
-      for (const fd of files.values()) fs.closeSync(fd);
+    // Every transcribed piece's PCM looked at (no links) — one file open at a time (PR #278 review r2 P2: a 2-hour
+    // meeting has 240) — and its real size checked against its counted length, both ways, before a byte is read:
+    // missing or damaged — `kept` (review r1 P2). Its identity is kept to check it is the same file when it is read.
+    const files = new Map<number, PcmFile>();
+    for (const r of rows) {
+      if (r.status !== "done" || r.durationMs === null) continue;
+      const f = probePcm(pcmFile(dir, r.seq));
+      if (!f || !pcmFits(f.size, r.durationMs)) return "kept";
+      files.set(r.seq, f);
     }
+    const layout = finalLayout(
+      rows,
+      this.limits.pieceSeconds * 1000,
+      new Map([...files].map(([seq, f]) => [seq, f.size])),
+    );
+    // Nothing transcribed: nothing to label (Nemotron is not run on silence).
+    if (!layout.parts.length) return "kept";
+    // Room for the WAV (its real end) and the reserve, read now (unknown: `kept`).
+    const free = this.freeNow();
+    if (free === undefined || free < layout.total + 44 + this.limits.uploadFreeBytes) return "kept";
+    const workdir = this.workdir();
+    this.workdirNow = workdir;
+    const wav = path.join(workFolders(workdir).out, "full.wav");
+    if (!this.writeFullWav(wav, files, layout, signal)) return "kept";
+    // The WAV stays in the step's folder until the step ends: a removal refused never costs the result (the sweep
+    // takes it — review r1 P2).
+    const d = await untilStopped(
+      this.o.runner.diarize(
+        { env: ready.env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+        signal,
+      ),
+      signal,
+    );
     if (signal.aborted) return "kept";
     if (!this.o.switch.enabled()) return "gone";
     if (!d.ok || !this.o.allowed(meeting.ownerId)) return "kept";
@@ -1668,7 +1690,7 @@ export class MeetingService {
    */
   private writeFullWav(
     wav: string,
-    files: ReadonlyMap<number, number>,
+    files: ReadonlyMap<number, PcmFile>,
     layout: { parts: FinalPart[]; total: number },
     signal: AbortSignal,
   ): boolean {
@@ -1695,20 +1717,33 @@ export class MeetingService {
       let cursor = 0;
       for (const part of layout.parts) {
         if (signal.aborted) return false;
-        const fd = files.get(part.seq);
-        if (fd === undefined) return false;
-        if (part.start > cursor) {
-          silence(part.start - cursor);
-          cursor = part.start;
+        const f = files.get(part.seq);
+        if (!f) return false;
+        // Opened again (no links) only while it is copied: still the very file looked at, of the same size.
+        let pcm: number;
+        try {
+          pcm = fs.openSync(f.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        } catch {
+          return false;
         }
-        // Its bytes from where the cursor is (an overlap cut from its front), in blocks, to its real end.
-        for (let at = cursor - part.start; at < part.bytes;) {
-          const n = fs.readSync(fd, block, 0, Math.min(block.length, part.bytes - at), at);
-          // The file changed under the step (shorter than it was): a damaged recording.
-          if (n <= 0) return false;
-          put(block.subarray(0, n));
-          at += n;
-          cursor += n;
+        try {
+          const st = fs.fstatSync(pcm);
+          if (!st.isFile() || st.dev !== f.dev || st.ino !== f.ino || st.size !== f.size) return false;
+          if (part.start > cursor) {
+            silence(part.start - cursor);
+            cursor = part.start;
+          }
+          // Its bytes from where the cursor is (an overlap cut from its front), in blocks, to its real end.
+          for (let at = cursor - part.start; at < part.bytes;) {
+            const n = fs.readSync(pcm, block, 0, Math.min(block.length, part.bytes - at), at);
+            // The file changed under the step (shorter than it was): a damaged recording.
+            if (n <= 0) return false;
+            put(block.subarray(0, n));
+            at += n;
+            cursor += n;
+          }
+        } finally {
+          fs.closeSync(pcm);
         }
       }
       silence(layout.total - cursor);
@@ -1782,26 +1817,57 @@ export class MeetingService {
     this.offRegistered();
     clearInterval(this.timer);
     this.current?.stop.abort();
-    await this.running;
+    await this.slot;
   }
 
-  /** Waits for the loop to have nothing left to do right now (tests). */
+  /** Waits for the worker to have nothing left to do right now (tests): passes, then every step they start. */
   async idle(): Promise<void> {
-    while (this.running) await this.running;
-    await this.tick();
+    for (;;) {
+      this.wake();
+      const step = this.slot;
+      if (!step) return;
+      await step;
+    }
   }
 
+  /** At start: the start's judgement (`settleBoot`, tried again on every pass until it is done), then the clean-up. */
   private recover(): void {
-    let stopped = 0;
-    // Every meeting with work left (recording, finishing) belongs to another process now: stopped, what was
-    // transcribed kept — each on its own (one that cannot be written is stopped by the next passes, `mustStop`, before
-    // anything of it runs).
-    let open: MeetingRow[] = [];
+    this.settleBoot();
+    this.sweep();
+  }
+
+  /** The meetings the last process left (read for the start's judgement): recording or finishing, and ending. */
+  private bootRows(): { open: MeetingRow[]; ends: MeetingRow[] } {
+    return {
+      open: this.working(),
+      ends: this.o.db
+        .select()
+        .from(meetings)
+        .where(inArray(meetings.status, ["finalizing", "ended"]))
+        .orderBy(asc(meetings.startedAt))
+        .all(),
+    };
+  }
+
+  /**
+   * The start's judgement (PR #278 review r1, r2 P1): once the meetings the last process left are read, each gets its
+   * end on its own — a recording `stopped` (one that cannot be written is stopped by the next passes, `mustStop`,
+   * before anything of it runs), a pass or minutes the last process did not finish (and an `ended` row of an earlier
+   * build, L11) judged by `recoverEnd`; one whose end cannot be written stays the start's (`fromBefore`): no pass and no
+   * minutes ever begin for it, its end is written again on the next passes. A reading that fails settles nothing: the
+   * normal work stays paused and the reading is tried again on the next pass.
+   */
+  private settleBoot(): void {
+    if (this.bootSettled) return;
+    let rows: { open: MeetingRow[]; ends: MeetingRow[] };
     try {
-      open = this.working();
+      rows = this.bootRows();
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.sweep_failed", { err: e });
+      return;
     }
+    let stopped = 0;
+    const { open, ends } = rows;
     for (const m of open) {
       if (m.boot === this.boot) continue;
       try {
@@ -1812,25 +1878,10 @@ export class MeetingService {
         logEvent(this.o.log, "warn", "meeting.sweep_failed", { conversationId: m.conversationId, err: e });
       }
     }
-    // Stage ④: a pass or minutes the last process did not finish, and rows an earlier build left `ended` (L11) — each
-    // judged on its own (PR #278 review r1 P1). One whose end cannot be written stays the start's: no pass and no
-    // minutes ever begin for it here; its end is written again on the next passes (`finalizeStep`).
-    let ends: MeetingRow[] = [];
-    try {
-      ends = this.o.db
-        .select()
-        .from(meetings)
-        .where(inArray(meetings.status, ["finalizing", "ended"]))
-        .orderBy(asc(meetings.startedAt))
-        .all();
-    } catch (e) {
-      logEvent(this.o.log, "warn", "meeting.sweep_failed", { err: e });
-    }
     for (const m of ends) this.fromBefore.add(m.conversationId);
     for (const m of ends) if (this.recoverOne(m.conversationId)) stopped++;
+    this.bootSettled = true;
     if (stopped) logEvent(this.o.log, "info", "meeting.recovered", { count: stopped });
-    // Nothing needs its sound now (every recording and pass of the last process is over): every folder goes.
-    this.sweep();
   }
 
   /**
@@ -1890,40 +1941,73 @@ export class MeetingService {
     );
   }
 
-  /** Runs the loop now (or once more right after the pass under way). */
+  /**
+   * Runs the passes now — the start's judgement until it is done, housekeeping, the minutes, the clean-up: synchronous,
+   * on every tick, never waiting for the audio slot — then starts the next step if the slot is free.
+   */
   wake(): void {
     if (!this.started || this.closed) return;
-    if (this.running) {
-      this.again = true;
-      return;
-    }
-    void this.tick();
+    this.passes();
+    this.pump();
   }
 
+  /** The passes now; the step under way (tests). */
   tick(): Promise<void> {
-    if (this.running) return this.running;
-    this.running = (async () => {
-      try {
-        for (;;) {
-          if (this.closed) return;
-          this.again = false;
-          this.housekeep();
-          this.finalizeStep();
-          this.sweep();
-          const job = this.nextJob();
-          if (!job) {
-            if (!this.again) return;
-            continue;
-          }
-          await this.runJob(job);
+    this.wake();
+    return this.slot ?? Promise.resolve();
+  }
+
+  private passes(): void {
+    if (this.inPasses) return;
+    this.inPasses = true;
+    try {
+      const each = (pass: () => void) => {
+        try {
+          pass();
+        } catch (e) {
+          logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
         }
+      };
+      each(() => this.settleBoot());
+      if (this.bootSettled) {
+        each(() => this.housekeep());
+        each(() => this.finalizeStep());
+      }
+      // The clean-up whatever else: a meeting's sound never waits for another's step (PR #278 review r2 P2).
+      each(() => this.sweep());
+    } finally {
+      this.inPasses = false;
+    }
+  }
+
+  /** The audio slot: the next step on the whole server, when none runs (and the start's judgement is done). */
+  private pump(): void {
+    if (this.slot || this.closed || !this.bootSettled) return;
+    let job: Job | FinalJob | undefined;
+    try {
+      job = this.nextJob();
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
+      return;
+    }
+    if (!job) return;
+    let done!: () => void;
+    // Taken before the step starts: whatever it wakes on its way never starts a second one.
+    this.slot = new Promise<void>((r) => (done = r));
+    void (async () => {
+      try {
+        await this.runJob(job);
       } catch (e) {
         logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
+      } finally {
+        this.slot = undefined;
+        try {
+          this.wake();
+        } finally {
+          done();
+        }
       }
-    })().finally(() => {
-      this.running = undefined;
-    });
-    return this.running;
+    })();
   }
 
   /**
@@ -1993,6 +2077,8 @@ export class MeetingService {
 
   /** Recordings that went quiet, 회의 종료 that waited long enough, holes that will not fill, the switch turned off. */
   private housekeep(): void {
+    // Not before the start's judgement: the last process's meetings get their end from it, never from here.
+    if (!this.bootSettled) return;
     const t = this.now();
     const rows = this.working();
     for (const m of rows) {
