@@ -1024,7 +1024,13 @@ export class MeetingService {
           const m = this.get(conversationId);
           if (!m) throw new MeetingRefusal("not_found", 404);
           if (!this.sessionOk(m, input.token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
-          if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
+          if (!this.o.switch.enabled()) {
+            // Decided here (review r9, rule F): a recording seen with the switch off — its stop in the ledger now,
+            // written once this transaction rolled back.
+            if (MEETING_OPEN.has(m.status))
+              this.requestEnd(conversationId, { kind: "stop", code: "meeting_switched_off" }, false);
+            throw new MeetingRefusal("meeting_disabled", 403);
+          }
           if (!MEETING_OPEN.has(m.status) || this.ending(m))
             throw new MeetingRefusal("meeting_not_recording", 409);
           if (!this.o.allowed(m.ownerId)) {
@@ -1077,8 +1083,10 @@ export class MeetingService {
       }
       return out;
     } catch (e) {
-      // The permission taken back, seen inside the transaction: its stop written now it rolled back (rule F).
-      if (e instanceof MeetingRefusal && e.code === "meeting_not_allowed") this.applyEnd(conversationId);
+      // The permission taken back or the switch off, seen inside the transaction: its stop written now it rolled
+      // back (rule F).
+      if (e instanceof MeetingRefusal && (e.code === "meeting_not_allowed" || e.code === "meeting_disabled"))
+        this.applyEnd(conversationId);
       throw e;
     } finally {
       fs.rmSync(tmp, { force: true });
@@ -2473,15 +2481,13 @@ export class MeetingService {
   private stillOn(meetingId: string, signal: AbortSignal): boolean {
     if (signal.aborted) return false;
     const m = this.get(meetingId);
-    // Still on, the switch too, and its owner still allowed (a permission taken back mid-step: nothing is stored;
-    // the next pass stops the meeting).
-    return (
-      !!m &&
-      (OPEN as readonly string[]).includes(m.status) &&
-      !this.ending(m) &&
-      this.o.switch.enabled() &&
-      this.o.allowed(m.ownerId)
-    );
+    // Still on, the switch too, and its owner still allowed (a permission taken back mid-step: nothing is stored).
+    if (!m || !(OPEN as readonly string[]).includes(m.status) || this.ending(m) || !this.o.switch.enabled())
+      return false;
+    if (this.o.allowed(m.ownerId)) return true;
+    // Decided here (review r9, rule F): the stop in the ledger at once, not left to the next pass.
+    this.requestEnd(meetingId, { kind: "stop", code: "meeting_not_allowed" });
+    return false;
   }
 
   private workdir(): string {
@@ -2617,8 +2623,11 @@ export class MeetingService {
       this.o.runner.convert({ env, workdir, input, maxSeconds: maxS + 1 }, signal),
       signal,
     );
+    if (signal.aborted) return;
+    // A decoder's failure is decided (review r9, rule F): in the ledger before anything more is read — its write checks
+    // the piece is still being transcribed; an earlier intent of the meeting wins.
+    if (!conv.ok) return this.failPiece(row, "meeting_decode_failed", {}, "transcribing");
     if (!this.stillOn(meetingId, signal)) return;
-    if (!conv.ok) return this.failPiece(row, "meeting_decode_failed", {});
     // Its length (from the WAV's header) and its size before it is read whole.
     const size = fs.lstatSync(conv.wav, { throwIfNoEntry: false })?.size ?? Infinity;
     if (conv.seconds > maxS || size > msBytes((maxS + 1) * 1000) + 64 * 1024)
