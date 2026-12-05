@@ -16,7 +16,7 @@ import { BACKUP_FILE_ROOTS } from "../src/backup/backup.js";
 import { meetings as meetingsTable } from "../src/db/schema.js";
 import { meetingNote, meetingStatus } from "../src/meetings/live.js";
 import { bytesMs, msBytes } from "../src/meetings/pcm.js";
-import { finalLayout, minutesKey } from "../src/meetings/service.js";
+import { finalLayout, MeetingService, minutesKey } from "../src/meetings/service.js";
 import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { closers, pcmOf, piece, runsOf, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
@@ -1172,6 +1172,116 @@ describe("review r1 (PR #278)", () => {
     expect(content).toMatch(/대본 [2-9]쪽/);
     expect(content).toContain("첫표식");
     expect(content).toContain("끝표식");
+  });
+});
+
+describe("review r2 (PR #278)", () => {
+  it("P1: the start's reading fails — nothing of the last process's meetings runs until it is read; then their end only", async () => {
+    const t = await start();
+    const b = t.app.meetings!.recordStopped(owner(t));
+    const e = t.app.meetings!.recordStopped(owner(t));
+    await t.app.close();
+    closers.pop();
+    t.db
+      .update(meetingsTable)
+      .set({ status: "finalizing", finalPass: "final", minutesRunId: null, errorCode: null })
+      .where(eq(meetingsTable.conversationId, b))
+      .run();
+    t.db
+      .update(meetingsTable)
+      .set({ status: "ended", finalPass: null, errorCode: null })
+      .where(eq(meetingsTable.conversationId, e))
+      .run();
+    // The start's reading of those meetings fails, and again on the next passes, until the database answers.
+    let refuse = true;
+    const proto = MeetingService.prototype as unknown as { bootRows: () => unknown };
+    const real = proto.bootRows;
+    const spy = vi.spyOn(proto, "bootRows").mockImplementation(function (this: unknown) {
+      if (refuse) throw new Error("SQLITE_BUSY (test)");
+      return real.call(this);
+    });
+    closers.push(() => spy.mockRestore());
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    await later.idle();
+    // Paused: no minutes run for b, e left as it was, no new meeting started meanwhile.
+    expect([row(later, b).status, row(later, b).minutesRunId, row(later, e).status]).toEqual([
+      "finalizing",
+      null,
+      "ended",
+    ]);
+    expect(t.db.$client.prepare("select count(*) as n from runs").get()).toEqual({ n: 0 });
+    const made = await later.api(later.f.cookies.owner, "POST", "/api/meetings", {});
+    expect([made.statusCode, made.json().error]).toEqual([503, "meeting_unavailable"]);
+    // Read at last: both get the start's end — never a new run.
+    refuse = false;
+    await later.idle();
+    for (const id of [b, e])
+      expect(row(later, id)).toMatchObject({ status: "failed", errorCode: "meeting_interrupted" });
+    expect(t.db.$client.prepare("select count(*) as n from runs").get()).toEqual({ n: 0 });
+    expect(later.calls.full).toHaveLength(0);
+    expect(notes(later, "meeting_failed")).toHaveLength(2);
+  });
+
+  it("P2: the clean-up never waits for another meeting's step — a stopped meeting's sound goes while the slot is busy", async () => {
+    const t = await start({ script: { finalBlock: new Promise<void>(() => {}) } });
+    const a = await recorded(t, [1]);
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    // B records meanwhile; its piece waits for the slot (A's pass holds it).
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(200)));
+    expect(fs.existsSync(path.join(folder(t, id), "piece-1.webm"))).toBe(true);
+    let refuse = true;
+    const real = fs.rmSync;
+    const spy = vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+      if (refuse && String(p).includes(id)) throw Object.assign(new Error("EBUSY (test)"), { code: "EBUSY" });
+      return real(p, o);
+    });
+    closers.push(() => spy.mockRestore());
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+    expect(r.json<MeetingView>().status).toBe("stopped");
+    expect(fs.existsSync(folder(t, id))).toBe(true);
+    refuse = false;
+    // One tick, A's pass still held.
+    t.app.meetings!.wake();
+    expect(fs.existsSync(folder(t, id))).toBe(false);
+    expect(row(t, a.conversation.id)).toMatchObject({ status: "finalizing", finalPass: null });
+  });
+
+  it("P2: one PCM file open at a time — a long meeting's pass never runs out of descriptors", async () => {
+    const t = await start();
+    const n = 40;
+    let open = 0;
+    let peak = 0;
+    const pcm = new Set<number>();
+    const realOpen = fs.openSync;
+    const realClose = fs.closeSync;
+    const o = vi.spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      const fd = (realOpen as (...a: unknown[]) => number)(p, ...rest);
+      if (/pcm-\d+\.raw$/.test(String(p))) {
+        pcm.add(fd);
+        peak = Math.max(peak, ++open);
+      }
+      return fd;
+    }) as typeof fs.openSync);
+    const c = vi.spyOn(fs, "closeSync").mockImplementation((fd: number) => {
+      if (pcm.delete(fd)) open--;
+      return realClose(fd);
+    });
+    closers.push(() => {
+      o.mockRestore();
+      c.mockRestore();
+    });
+    const m = await recorded(
+      t,
+      Array.from({ length: n }, (_, i) => i + 1),
+      { short: true },
+    );
+    await t.idle();
+    expect(row(t, m.conversation.id).finalPass).toBe("final");
+    expect(t.calls.full[0]!.pcm.length).toBe(n * msBytes(2000));
+    expect([peak, open]).toEqual([1, 0]);
   });
 });
 

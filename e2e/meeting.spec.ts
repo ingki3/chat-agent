@@ -194,28 +194,46 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   await panel.getByTestId("meeting-fold").click();
   await page.setViewportSize({ width: 1280, height: 800 });
 
-  // 회의 종료 while a question is still being answered: neither stops the other. Stage ④: the recording over, the
-  // final speaker pass runs, and the minutes wait for that answer (their run begins once it ended).
+  // 회의 종료 while a question is still being answered: neither stops the other. Stage ④, each step held where the e2e
+  // server lets the page be seen (FAKE_MEETING_HOLD): the final speaker pass, the minutes waiting for that answer, the
+  // minutes being written.
+  const release = async (name: string) => {
+    const c = await newConversation(page.request, baseURL!, `release ${name}`);
+    const r = await page.request.post(`/api/conversations/${c.id}/messages`, {
+      data: { text: `/release ${name}` },
+      headers: csrf(baseURL!),
+    });
+    expect(r.status()).toBe(201);
+  };
+  const status = panel.getByTestId("meeting-status");
+  const head = panel.getByTestId("meeting-transcript-head");
   const gate = `mtg-${Date.now()}`;
   await sendMessage(page, `/gate ${gate}`);
   const asked = page.getByTestId("assistant").last();
   await expect(asked).toContainText("기다릴게요.");
   await panel.getByTestId("meeting-finish").click();
-  await expect(panel.getByTestId("meeting-status")).toHaveText(
-    "회의록 작성 대기(진행 중인 답변이 끝나면 시작)",
-    { timeout: 30_000 },
-  );
-  await expect(panel.getByTestId("meeting-transcript-head")).toContainText(
-    "화자 구분을 마쳤어요(전체 녹음 기준)",
-  );
+  await expect(status).toHaveText("화자 정리 중", { timeout: 30_000 });
+  await expect(head).toContainText("화자 번호는 임시예요(회의가 끝난 뒤 다시 정리해요)");
   await expect(panel.getByTestId("meeting-finish")).toHaveCount(0);
-  const elsewhere = await newConversation(page.request, baseURL!, "release");
-  const released = await page.request.post(`/api/conversations/${elsewhere.id}/messages`, {
-    data: { text: `/release ${gate}` },
-    headers: csrf(baseURL!),
+  await release("meeting-final");
+  await expect(status).toHaveText("회의록 작성 대기(진행 중인 답변이 끝나면 시작)", { timeout: 30_000 });
+  await expect(head).toContainText("화자 구분을 마쳤어요(전체 녹음 기준)");
+  // Another tab opened now reads the conversation before the minutes begin; its live state comes only once they are
+  // done (a slow stream) — its first state is then `done`, and it must still show the minutes (review r2).
+  const late = await page.context().newPage();
+  let letGo!: () => void;
+  const held = new Promise<void>((r) => (letGo = r));
+  await late.route(`**/api/meetings/${id}/events`, async (route) => {
+    await held;
+    await route.continue();
   });
-  expect(released.status()).toBe(201);
+  await late.goto(`/c/${id}`);
+  await expect(late.getByTestId("assistant").last()).toContainText("기다릴게요.");
+  await release(gate);
   await expect(asked).toContainText("끝났어요.", { timeout: 20_000 });
+  // The minutes run begins once that answer ended — held while it writes.
+  await expect(status).toHaveText("회의록 작성 중", { timeout: 30_000 });
+  await release("meeting-minutes");
   // Then the minutes: the server's request as a user bubble, the reply with its artifact card, the bar done.
   await expect(panel.getByTestId("meeting-status")).toHaveText("완료", { timeout: 30_000 });
   await expect(page.getByTestId("user-message").last()).toContainText(
@@ -239,6 +257,14 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   const askedAt = order.findIndex((x) => x === "user:회의가 끝났어요. 회의록을 작성해 주세요.");
   expect(answeredAt).toBeGreaterThanOrEqual(0);
   expect(askedAt).toBeGreaterThan(answeredAt);
+  // The late tab: its first live state is already `done` — the conversation is read again and the card shows.
+  letGo();
+  await expect(late.getByTestId("meeting-status")).toHaveText("완료", { timeout: 20_000 });
+  await expect(late.getByTestId("assistant").last()).toContainText("회의록을 만들었어요.", {
+    timeout: 20_000,
+  });
+  await expect(late.getByTestId("assistant").last().getByTestId("artifact-card")).toHaveCount(1);
+  await late.close();
   // One notification of the minutes.
   const inbox = (await (await page.request.get("/api/notifications")).json()) as {
     items: { kind: string; url: string; body: string }[];

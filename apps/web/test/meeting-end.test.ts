@@ -9,6 +9,7 @@ import {
   MeetingPanel,
   meetingStatusText,
   minutesMoved,
+  minutesShown,
   minutesState,
   retryMinutes,
   transcriptHead,
@@ -154,4 +155,58 @@ it("회의록 다시 만들기: the failed attempt seen is sent, the answer show
   call.mockRejectedValueOnce(new Error("409"));
   await expect(retryMinutes(qc, "m", 1, reopen)).rejects.toThrow("409");
   expect(reopen).toHaveBeenCalledTimes(1);
+});
+
+it("review r2: the first state seen — read again only when the conversation held here does not show the minutes yet", () => {
+  const qc = new QueryClient();
+  const done = view({ status: "done", minutes: { runId: "r1", artifactId: "art-1", attempt: 0 } });
+  const msg = (o: Record<string, unknown>) => ({
+    id: String(Math.random()),
+    conversationId: "m",
+    seq: 1,
+    role: "assistant",
+    parts: [],
+    runtime: null,
+    model: null,
+    effort: null,
+    status: "complete",
+    revision: 1,
+    replaces: null,
+    createdAt: 0,
+    ...o,
+  });
+  // Read before the minutes began (no messages yet): read again.
+  qc.setQueryData(["messages", "m"], { pages: [{ items: [] }] });
+  expect(minutesShown(qc, "m", done)).toBe(false);
+  // The card is there: nothing to read.
+  qc.setQueryData(["messages", "m"], {
+    pages: [{ items: [msg({ parts: [{ type: "artifact_ref", artifactId: "art-1", version: 1 }] })] }],
+  });
+  expect(minutesShown(qc, "m", done)).toBe(true);
+  // No minutes run at all: nothing to show.
+  expect(minutesShown(qc, "m", view({ finalPass: "final" }))).toBe(true);
+  // Writing: shown only when this page follows that run.
+  const writing = view({ finalPass: "final", minutes: { runId: "r1", artifactId: null, attempt: 0 } });
+  expect(minutesShown(qc, "m", writing)).toBe(false);
+  qc.setQueryData(["active-run", "m"], { id: "r1", endedAt: null });
+  expect(minutesShown(qc, "m", writing)).toBe(true);
+  // Failed: the request is there and nothing is still being written.
+  const failed = view({
+    status: "failed",
+    errorCode: "meeting_minutes_failed",
+    minutes: { runId: "r1", artifactId: null, attempt: 0 },
+  });
+  qc.setQueryData(["active-run", "m"], null);
+  expect(minutesShown(qc, "m", failed)).toBe(false);
+  qc.setQueryData(["messages", "m"], {
+    pages: [
+      {
+        items: [
+          msg({ role: "user", parts: [{ type: "text", text: "회의가 끝났어요. 회의록을 작성해 주세요." }] }),
+          msg({ status: "error" }),
+        ],
+      },
+    ],
+  });
+  expect(minutesShown(qc, "m", failed)).toBe(true);
 });
