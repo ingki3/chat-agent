@@ -228,6 +228,22 @@ type Job =
 /** Stage ④: the final speaker pass of a meeting `finalizing` with no `final_pass` yet (its own kind of step). */
 type FinalJob = { kind: "final"; meeting: MeetingRow };
 
+/**
+ * An end asked for (the ledger, RE1): `stop` — a recording `stopped` with `code` (`row`: a piece's failure written with
+ * it); `fail` — a pass or minutes `failed` with `code` (this attempt's run stopped); `judge` — the start's judgement
+ * of a pass or minutes the last process left (`recoverEnd`). `boot`: the start's own (the routes stay closed).
+ */
+type PendingEnd =
+  | {
+      kind: "stop";
+      code: MeetingCode;
+      row?: Placed;
+      set?: Partial<Pick<PieceRow, "offsetMs" | "durationMs">>;
+      boot?: boolean;
+    }
+  | { kind: "fail"; code: MeetingCode; attempt: number; boot?: boolean }
+  | { kind: "judge"; boot: true };
+
 /** Which step a job is (the same step picked again right after it ended is left to the next tick). */
 const jobKey = (job: Job | FinalJob) =>
   job.kind === "final" ? `final:${job.meeting.conversationId}` : `${job.kind}:${job.row.id}`;
@@ -417,12 +433,18 @@ export class MeetingService {
   private readonly held = new Map<string, Held>();
   private readonly offRegistered: () => void;
   /**
-   * Meetings to stop on the next pass, before anything else of theirs runs (review r7): a registration whose write
-   * failed (`meeting_storage_failed`), or a piece whose failure could not be written (`row`: that failure is written
-   * again — the piece `failed`, its counted length kept). Meanwhile nothing of theirs is taken or stored, and reads
-   * stay masked.
+   * The one ledger of ends asked for (PR #278 replan 2, RE1): every path that ends a meeting — a stop (the user's, the
+   * page's, the switch, a permission taken back, a closed tab, a piece that failed, a registration whose write
+   * failed), the switch off for a pass or minutes, the start's judgement — records its intent here **before** it
+   * tries the write; the first intent for a meeting wins. A meeting in the ledger takes no other transition (no step,
+   * no 회의 종료's end, no final pass, no minutes begun or judged); the first pass of every tick writes the ledger's ends
+   * again and removes each once written. A restart loses the ledger: the start's judgement takes over (L3).
    */
-  private readonly mustStop = new Map<string, { code: MeetingCode; row?: Placed }>();
+  private readonly pendingEnds = new Map<string, PendingEnd>();
+  /**
+   * The minutes runs this process began and has not judged (RE2): the switch off stops them before reading anything.
+   */
+  private readonly liveMinutes = new Set<string>();
   /** The step under way: its meeting and its stop. */
   private current: { meetingId: string; stop: AbortController } | undefined;
   /** The step folder of the step under way (the sweep leaves it). */
@@ -433,11 +455,6 @@ export class MeetingService {
    * on the next passes; Nemotron never runs again for them.
    */
   private readonly keptPending = new Set<string>();
-  /**
-   * Meetings found `finalizing` or `ended` at start (another process's) whose end could not be written yet (PR #278
-   * review r1 P1): ended by the next passes as the start would have; no pass or minutes run ever begins for them.
-   */
-  private readonly fromBefore = new Set<string>();
   /**
    * Steps that ended without changing anything (PR #278 review r4 P2): not picked again — by any wake, a route's too —
    * before the next tick.
@@ -461,7 +478,11 @@ export class MeetingService {
    * asks first (`ready()` in routes.ts) — 503 `meeting_unavailable`, nothing touched — and the state's own verdict.
    */
   bootPending(): boolean {
-    return this.started && !this.closed && (!this.bootSettled || this.fromBefore.size > 0);
+    return (
+      this.started &&
+      !this.closed &&
+      (!this.bootSettled || [...this.pendingEnds.values()].some((e) => e.boot))
+    );
   }
 
   get pieceSeconds(): number {
@@ -480,23 +501,21 @@ export class MeetingService {
     this.o.switch.set(on);
     if (on) return;
     this.closeFollowers();
-    // While the start's judgement is pending only it touches a meeting (PR #278 review r5 P1): the switch is saved and
-    // the streams closed; what the switch means for the meetings is the passes' once the start settled.
+    // RE2: before reading anything, the minutes runs this process began are stopped, and the step under way — so
+    // nothing more is made while the switch is off, whatever the database answers next.
+    for (const runId of this.liveMinutes) void this.o.runs?.interrupt(runId).catch(() => undefined);
+    if (this.current && !this.current.stop.signal.aborted) this.current.stop.abort();
+    // While the start's judgement is pending only it touches a meeting (review r5 P1).
     if (this.bootPending()) return;
-    // Each meeting on its own: one whose write fails is ended by the next passes (housekeep, finalizeStep — the switch
-    // is off), and never keeps the others from stopping.
-    const each = (id: string, end: () => void) => {
-      try {
-        end();
-      } catch (e) {
-        logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
-      }
-    };
-    for (const m of this.working())
-      each(m.conversationId, () => this.stop(m.conversationId, "meeting_switched_off"));
-    // Stage ④ (L3): a pass or minutes under way end `failed` — its step and its minutes run stopped, its sound gone.
-    for (const m of this.finalizing())
-      each(m.conversationId, () => this.failFinalizing(m, "meeting_switched_off"));
+    // Then each meeting's end in the ledger, and written; a reading that fails is the next passes' (housekeep and
+    // finalizeStep end every meeting while the switch is off).
+    try {
+      for (const m of this.working())
+        this.requestEnd(m.conversationId, { kind: "stop", code: "meeting_switched_off" });
+      for (const m of this.finalizing()) this.requestFail(m, "meeting_switched_off");
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
+    }
   }
 
   // ---- stage ③: reading it live (the stream, the tool, the turn's note) ----
@@ -902,7 +921,7 @@ export class MeetingService {
     if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES)
       throw new MeetingRefusal("meeting_piece_out_of_range", 400);
     // To be stopped (a failed registration write, review r7): nothing more is taken.
-    if (this.mustStop.has(conversationId)) throw new MeetingRefusal("meeting_not_recording", 409);
+    if (this.pendingEnds.has(conversationId)) throw new MeetingRefusal("meeting_not_recording", 409);
     this.mayRecord(m);
     const had = this.o.db
       .select({ id: meetingPieces.id })
@@ -988,7 +1007,7 @@ export class MeetingService {
           if (!m) throw new MeetingRefusal("not_found", 404);
           if (!this.sessionOk(m, input.token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
           if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
-          if (!MEETING_OPEN.has(m.status) || this.mustStop.has(conversationId))
+          if (!MEETING_OPEN.has(m.status) || this.pendingEnds.has(conversationId))
             throw new MeetingRefusal("meeting_not_recording", 409);
           if (!this.o.allowed(m.ownerId)) throw new MeetingRefusal("meeting_not_allowed", 403);
           const had = this.o.db
@@ -1048,6 +1067,8 @@ export class MeetingService {
         const m = this.get(conversationId);
         if (!m) throw new MeetingRefusal("not_found", 404);
         if (!this.sessionOk(m, token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
+        // Being ended (RE1): no other transition.
+        if (this.pendingEnds.has(conversationId)) throw new MeetingRefusal("meeting_not_recording", 409);
         if (m.expectedLastSeq !== null) {
           if (m.expectedLastSeq !== lastSeq) throw new MeetingRefusal("meeting_finish_conflict", 409);
           return;
@@ -1076,25 +1097,120 @@ export class MeetingService {
   stop(conversationId: string, code: MeetingCode): MeetingView | undefined {
     // Only the start's judgement touches a meeting while it is pending (review r5 P1).
     if (this.bootPending()) return this.view(conversationId);
-    // Its recording step stopped first — whether or not the stop can be written (review r5 P2): a step stopped writes
-    // nothing, and a stop that failed is made again by the next passes.
-    const before = this.get(conversationId);
-    if (
-      before &&
-      (OPEN as readonly string[]).includes(before.status) &&
-      this.current?.meetingId === conversationId &&
-      !this.current.stop.signal.aborted
-    )
-      this.current.stop.abort();
-    const changed = this.o.db.$client.transaction(() => {
-      const m = this.get(conversationId);
-      // Only a meeting with work left (recording or finishing): an ended one keeps its history.
-      if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
-      this.stopRow(m, code);
-      return true;
-    })();
-    if (changed) this.afterStop(conversationId, code);
+    const m = this.get(conversationId);
+    // Only a meeting with work left (recording or finishing): an ended one keeps its history.
+    if (m && (OPEN as readonly string[]).includes(m.status))
+      this.requestEnd(conversationId, { kind: "stop", code });
     return this.view(conversationId);
+  }
+
+  /**
+   * An end asked for (RE1): in the ledger first — unless one is there already (the first intent wins) — its step
+   * and its minutes run stopped at once, then its end written. A write that fails stays in the ledger for the next
+   * tick; nothing else of the meeting happens meanwhile.
+   */
+  private requestEnd(conversationId: string, end: PendingEnd, now = true): void {
+    if (!this.pendingEnds.has(conversationId)) this.pendingEnds.set(conversationId, end);
+    this.haltNow(conversationId);
+    if (now) this.applyEnd(conversationId);
+  }
+
+  /** A pass or minutes of this meeting ended `failed` with this code (RE1). */
+  private requestFail(m: MeetingRow, code: MeetingCode): void {
+    this.requestEnd(m.conversationId, { kind: "fail", code, attempt: m.minutesAttempt });
+  }
+
+  /** A meeting being ended: its step stopped, and its pass's or minutes' run (whether or not the end is written yet). */
+  private haltNow(conversationId: string): void {
+    if (this.current?.meetingId === conversationId && !this.current.stop.signal.aborted)
+      this.current.stop.abort();
+    const end = this.pendingEnds.get(conversationId);
+    if (end?.kind === "fail") {
+      const runId = this.get(conversationId)?.minutesRunId;
+      if (runId) void this.o.runs?.interrupt(runId).catch(() => undefined);
+    }
+  }
+
+  /**
+   * The ledger's end of one meeting written (RE1): true once it is written, or nothing is left to end (gone, or
+   * already ended). A write that fails keeps it in the ledger. Never throws.
+   */
+  private applyEnd(conversationId: string): boolean {
+    const end = this.pendingEnds.get(conversationId);
+    if (!end) return true;
+    const done = () => {
+      this.pendingEnds.delete(conversationId);
+      return true;
+    };
+    try {
+      const m = this.get(conversationId);
+      if (!m) return done();
+      if (end.kind === "stop") {
+        if (!(OPEN as readonly string[]).includes(m.status)) return done();
+        const t = this.now();
+        const stopped = this.o.db.$client.transaction(() => {
+          const now = this.get(conversationId);
+          if (!now || !(OPEN as readonly string[]).includes(now.status)) return false;
+          // A piece's failure written with it (its counted length kept).
+          if (end.row) {
+            const piece = this.o.db
+              .select()
+              .from(meetingPieces)
+              .where(eq(meetingPieces.id, end.row.id))
+              .get();
+            const v = this.bump(conversationId);
+            if (piece && piece.status === "done")
+              this.o.db
+                .update(meetingPieces)
+                .set({ errorCode: end.code, version: v, updatedAt: t })
+                .where(eq(meetingPieces.id, end.row.id))
+                .run();
+            else if (piece && !TERMINAL.has(piece.status))
+              this.o.db
+                .update(meetingPieces)
+                .set({
+                  status: "failed",
+                  errorCode: end.code,
+                  cutMs: null,
+                  version: v,
+                  updatedAt: t,
+                  ...end.set,
+                })
+                .where(eq(meetingPieces.id, end.row.id))
+                .run();
+          }
+          this.stopRow(now, end.code);
+          return true;
+        })();
+        done();
+        if (stopped) {
+          if (end.row)
+            logEvent(this.o.log, "warn", "meeting.piece_failed", {
+              conversationId,
+              meetingSeq: end.row.seq,
+              meetingCode: end.code,
+            });
+          this.afterStop(conversationId, end.code);
+        }
+        return true;
+      }
+      if (m.status !== "finalizing" && m.status !== "ended") return done();
+      this.haltNow(conversationId);
+      if (end.kind === "judge") this.recoverEnd(m);
+      else this.endMinutes(m, "failed", end.code);
+      const after = this.get(conversationId);
+      if (after && (after.status === "finalizing" || after.status === "ended")) return false;
+      this.removeFolder(conversationId);
+      return done();
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId, err: e });
+      return false;
+    }
+  }
+
+  /** Every end in the ledger written again (the first pass of every tick). */
+  private applyEnds(): void {
+    for (const id of [...this.pendingEnds.keys()]) this.applyEnd(id);
   }
 
   /** After a stop committed: its step stopped, its untranscribed sound gone. */
@@ -1215,7 +1331,8 @@ export class MeetingService {
       try {
         this.remask(id);
       } catch (e) {
-        this.mustStop.set(id, { code: "meeting_storage_failed" });
+        // Stopped by the next pass (its write just failed): in the ledger now, nothing of it stored meanwhile.
+        this.requestEnd(id, { kind: "stop", code: "meeting_storage_failed" }, false);
         logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: id, err: e });
         setImmediate(() => this.wake());
       }
@@ -1269,7 +1386,7 @@ export class MeetingService {
     this.closeFollowers(c.id);
     this.held.delete(c.id);
     this.keptPending.delete(c.id);
-    this.fromBefore.delete(c.id);
+    this.pendingEnds.delete(c.id);
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
   }
@@ -1287,14 +1404,14 @@ export class MeetingService {
 
   /** Meetings `finalizing`, oldest first. */
   private finalizing(): MeetingRow[] {
-    // Not the start's own (review r4 P1): only `recoverEnd` ends those.
+    // Not one being ended (RE1): only the ledger ends those.
     return this.o.db
       .select()
       .from(meetings)
       .where(eq(meetings.status, "finalizing"))
       .orderBy(asc(meetings.startedAt))
       .all()
-      .filter((m) => !this.fromBefore.has(m.conversationId));
+      .filter((m) => !this.pendingEnds.has(m.conversationId));
   }
 
   /**
@@ -1314,9 +1431,9 @@ export class MeetingService {
       return;
     }
     for (const m of rows) {
-      if (this.fromBefore.has(m.conversationId)) continue;
+      if (this.pendingEnds.has(m.conversationId)) continue;
       try {
-        if (!this.o.switch.enabled()) this.failFinalizing(m, "meeting_switched_off");
+        if (!this.o.switch.enabled()) this.requestFail(m, "meeting_switched_off");
         else if (m.finalPass === null) {
           if (this.keptPending.has(m.conversationId)) this.keepSpeakers(m.conversationId);
         } else if (!this.o.runs) continue;
@@ -1339,7 +1456,9 @@ export class MeetingService {
     const id = m.conversationId;
     if (runs.active(id)) return;
     let r: ReturnType<RunManager["begin"]>;
+    let created: string | undefined;
     try {
+      created = undefined;
       r = runs.begin({
         conversationId: id,
         userId: m.ownerId,
@@ -1358,9 +1477,16 @@ export class MeetingService {
           });
           return { user, assistant };
         },
-        onCreated: (run) => this.linkMinutes(m, run),
+        onCreated: (run) => {
+          this.linkMinutes(m, run);
+          // Known as live from its creation (RE2): the switch off stops it before reading anything.
+          created = run.id;
+          this.liveMinutes.add(run.id);
+        },
       });
     } catch (e) {
+      // Rolled back with its transaction: never live.
+      if (created) this.liveMinutes.delete(created);
       // A reply began first, the server is closing, or the meeting changed meanwhile: the next pass looks again.
       if (e instanceof RunBusyError || e instanceof ShuttingDownError || e instanceof MinutesNotLinked)
         return;
@@ -1390,6 +1516,8 @@ export class MeetingService {
 
   /** Inside `begin`'s transaction: the run linked to this attempt of a meeting still waiting for it — or all undone. */
   private linkMinutes(m: MeetingRow, run: RunRow): void {
+    // Being ended (RE1): no minutes begin.
+    if (this.pendingEnds.has(m.conversationId)) throw new MinutesNotLinked();
     const linked = this.o.db
       .update(meetings)
       .set({ minutesRunId: run.id, updatedAt: this.now() })
@@ -1464,6 +1592,7 @@ export class MeetingService {
       )
       .run();
     if (done.changes !== 1) return false;
+    if (m.minutesRunId) this.liveMinutes.delete(m.minutesRunId);
     this.keptPending.delete(id);
     this.changed(id);
     logEvent(this.o.log, status === "done" ? "info" : "warn", "meeting.minutes", {
@@ -1504,20 +1633,6 @@ export class MeetingService {
    * A pass or minutes cut short (the switch off — L3): its step stopped, its minutes run stopped (only that run — a
    * question's reply goes on), `failed` with the code, its sound gone.
    */
-  private failFinalizing(m: MeetingRow, code: MeetingCode): void {
-    const id = m.conversationId;
-    // Its pass and its minutes run stopped first, whether or not the end can be written (PR #278 review r5 P2): a
-    // write that fails is made again by the next pass, and nothing of the meeting goes on meanwhile. The notification
-    // follows the written end only (`endMinutes`).
-    if (this.current?.meetingId === id && !this.current.stop.signal.aborted) this.current.stop.abort();
-    if (m.minutesRunId && this.o.runs) void this.o.runs.interrupt(m.minutesRunId).catch(() => undefined);
-    try {
-      this.endMinutes(m, "failed", code);
-    } finally {
-      this.removeFolder(id);
-    }
-  }
-
   /**
    * 회의록 다시 만들기 (review R10): only the failed attempt the page saw starts another — `finalizing` again, no run,
    * the attempt +1 (its own key); the next pass begins it. An earlier attempt than the current one, or one under way
@@ -1575,36 +1690,13 @@ export class MeetingService {
     else this.endMinutes(m, "failed", "meeting_interrupted");
   }
 
-  /**
-   * One meeting found unfinished at start, judged now — a recording stopped (`meeting_interrupted`), a pass or minutes
-   * ended by `recoverEnd`: true once it is ended (or gone). A write that failed leaves it the start's (`fromBefore`) —
-   * tried again on the next pass, never handed to the worker or any other path, the routes closed meanwhile.
-   */
-  private recoverOne(conversationId: string): boolean {
-    const unfinished = (m: MeetingRow | undefined) =>
-      !!m &&
-      ((OPEN as readonly string[]).includes(m.status) || m.status === "finalizing" || m.status === "ended");
-    try {
-      const m = this.get(conversationId);
-      // A recording of the last process: stopped, what was transcribed kept (확정 사항 4).
-      if (m && (OPEN as readonly string[]).includes(m.status))
-        this.o.db.$client.transaction(() => {
-          const now = this.get(conversationId);
-          if (now && (OPEN as readonly string[]).includes(now.status))
-            this.stopRow(now, "meeting_interrupted");
-        })();
-      else if (m && (m.status === "finalizing" || m.status === "ended")) this.recoverEnd(m);
-      if (unfinished(this.get(conversationId))) return false;
-      this.fromBefore.delete(conversationId);
-      return true;
-    } catch (e) {
-      logEvent(this.o.log, "warn", "meeting.sweep_failed", { conversationId, err: e });
-      return false;
-    }
-  }
-
   /** The final pass could not run or failed: the speakers stay provisional (`kept`) — written again until it is. */
   private keepSpeakers(conversationId: string): void {
+    // Being ended (RE1): its end writes the pass (`kept`) itself.
+    if (this.pendingEnds.has(conversationId)) {
+      this.keptPending.delete(conversationId);
+      return;
+    }
     let kept: boolean;
     try {
       kept =
@@ -1829,6 +1921,8 @@ export class MeetingService {
       .transaction(() => {
         const m = this.get(conversationId);
         if (!m || m.status !== "finalizing" || m.finalPass !== null) return false;
+        // Being ended (RE1): the pass is not committed.
+        if (this.pendingEnds.has(conversationId)) return false;
         // One new version for the final commit (the view says the pass is in), written to the changed pieces only.
         const v = this.bump(conversationId);
         for (const r of this.pieces(conversationId)) {
@@ -1918,9 +2012,9 @@ export class MeetingService {
 
   /**
    * The start's judgement (PR #278 review r1, r2 P1): once the meetings the last process left are read, each gets its
-   * end on its own — a recording `stopped` (one that cannot be written is stopped by the next passes, `mustStop`,
+   * end on its own — a recording `stopped` (one that cannot be written stays in the ledger, `pendingEnds`,
    * before anything of it runs), a pass or minutes the last process did not finish (and an `ended` row of an earlier
-   * build, L11) judged by `recoverEnd`; one whose end cannot be written stays the start's (`fromBefore`): no pass and no
+   * build, L11) judged by `recoverEnd`; one whose end cannot be written stays the start's (in the ledger): no pass and no
    * minutes ever begin for it, its end is written again on the next passes. A reading that fails settles nothing: the
    * normal work stays paused and the reading is tried again on the next pass.
    */
@@ -1933,14 +2027,15 @@ export class MeetingService {
       logEvent(this.o.log, "warn", "meeting.sweep_failed", { err: e });
       return;
     }
-    let stopped = 0;
-    // Every one of them is the start's until its end is written (review r4 P1): no other path touches it meanwhile,
-    // and the routes stay closed.
-    const all = [...rows.open, ...rows.ends];
-    for (const m of all) this.fromBefore.add(m.conversationId);
+    // Every one of them is the start's, in the ledger (RE1) until its end is written: no other path touches it
+    // meanwhile, and the routes stay closed.
+    for (const m of rows.open)
+      this.requestEnd(m.conversationId, { kind: "stop", code: "meeting_interrupted", boot: true }, false);
+    for (const m of rows.ends) this.requestEnd(m.conversationId, { kind: "judge", boot: true }, false);
     this.bootSettled = true;
-    for (const m of all) if (this.recoverOne(m.conversationId)) stopped++;
-    if (stopped) logEvent(this.o.log, "info", "meeting.recovered", { count: stopped });
+    const count = rows.open.length + rows.ends.length;
+    this.applyEnds();
+    if (count) logEvent(this.o.log, "info", "meeting.recovered", { count });
   }
 
   /**
@@ -1994,7 +2089,7 @@ export class MeetingService {
 
   /** The only states whose sound is kept (L8): recording, finishing, or finalizing before the final pass. */
   private needsSound(m: MeetingRow): boolean {
-    if (this.fromBefore.has(m.conversationId)) return false;
+    if (this.pendingEnds.has(m.conversationId)) return false;
     return (
       (OPEN as readonly string[]).includes(m.status) || (m.status === "finalizing" && m.finalPass === null)
     );
@@ -2031,7 +2126,8 @@ export class MeetingService {
       // The start's judgement first; while it is pending it alone touches the meetings (review r5 P1) — the others
       // check the same verdict themselves, whoever calls them.
       each(() => this.settleBoot());
-      if (this.bootSettled) for (const id of [...this.fromBefore]) each(() => void this.recoverOne(id));
+      // The ledger's ends first (RE1), then everything else.
+      if (this.bootSettled) each(() => this.applyEnds());
       each(() => this.housekeep());
       each(() => this.finalizeStep());
       // The clean-up whatever else: a meeting's sound never waits for another's step (PR #278 review r2 P2).
@@ -2095,7 +2191,7 @@ export class MeetingService {
       .where(inArray(meetings.status, [...OPEN]))
       .orderBy(asc(meetings.startedAt))
       .all()
-      .filter((m) => !this.fromBefore.has(m.conversationId));
+      .filter((m) => !this.pendingEnds.has(m.conversationId));
   }
 
   /**
@@ -2156,19 +2252,6 @@ export class MeetingService {
     const t = this.now();
     const rows = this.working();
     for (const m of rows) {
-      const must = this.mustStop.get(m.conversationId);
-      if (must) {
-        this.mustStop.delete(m.conversationId);
-        try {
-          // A failure write that fails again puts it back itself (failPiece); a stop that fails is put back here.
-          if (must.row) this.failPiece(must.row, must.code, {});
-          else this.stop(m.conversationId, must.code);
-        } catch (e) {
-          this.mustStop.set(m.conversationId, must);
-          logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: m.conversationId, err: e });
-        }
-        continue;
-      }
       // The switch off or the owner no longer allowed: nothing more is taken or transcribed (review r1 P1-4, P1-5).
       if (!this.o.switch.enabled()) {
         this.stop(m.conversationId, "meeting_switched_off");
@@ -2207,6 +2290,8 @@ export class MeetingService {
         .transaction(() => {
           const now = this.get(m.conversationId);
           if (!now || !(OPEN as readonly string[]).includes(now.status)) return;
+          // Being ended (RE1): no other transition.
+          if (this.pendingEnds.has(m.conversationId)) return;
           if (missing.length) {
             const v = this.bump(m.conversationId);
             for (const s of missing)
@@ -2262,7 +2347,7 @@ export class MeetingService {
   private nextJob(): Job | FinalJob | undefined {
     if (!this.o.switch.enabled()) return undefined;
     for (const m of this.working()) {
-      if (!this.o.allowed(m.ownerId) || this.mustStop.has(m.conversationId)) continue;
+      if (!this.o.allowed(m.ownerId) || this.pendingEnds.has(m.conversationId)) continue;
       const { next } = this.remaining(m, this.placed(this.pieces(m.conversationId)));
       if (next && !this.stale.has(jobKey(next))) return next;
     }
@@ -2275,7 +2360,7 @@ export class MeetingService {
     const m = waiting.find(
       (x) =>
         !this.keptPending.has(x.conversationId) &&
-        !this.fromBefore.has(x.conversationId) &&
+        !this.pendingEnds.has(x.conversationId) &&
         !this.stale.has(`final:${x.conversationId}`),
     );
     return m ? { kind: "final", meeting: m } : undefined;
@@ -2289,7 +2374,7 @@ export class MeetingService {
     return (
       !!m &&
       (OPEN as readonly string[]).includes(m.status) &&
-      !this.mustStop.has(meetingId) &&
+      !this.pendingEnds.has(meetingId) &&
       this.o.switch.enabled() &&
       this.o.allowed(m.ownerId)
     );
@@ -2389,42 +2474,9 @@ export class MeetingService {
     code: MeetingCode,
     set: Partial<Pick<PieceRow, "offsetMs" | "durationMs">>,
   ): void {
-    const t = this.now();
-    let stopped: boolean;
-    try {
-      stopped = this.o.db.$client.transaction(() => {
-        const m = this.get(row.meetingId);
-        if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
-        const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
-        const v = this.bump(row.meetingId);
-        if (now && now.status === "done")
-          this.o.db
-            .update(meetingPieces)
-            .set({ errorCode: code, version: v, updatedAt: t })
-            .where(eq(meetingPieces.id, row.id))
-            .run();
-        else if (now && !TERMINAL.has(now.status))
-          this.o.db
-            .update(meetingPieces)
-            .set({ status: "failed", errorCode: code, cutMs: null, version: v, updatedAt: t, ...set })
-            .where(eq(meetingPieces.id, row.id))
-            .run();
-        this.stopRow(m, code);
-        return true;
-      })();
-    } catch (e) {
-      // The failure could not be written (the database refused for now): the meeting is kept to be stopped — this
-      // failure written again — on the next pass, before anything of it runs again (never decoded in a loop).
-      this.mustStop.set(row.meetingId, { code, row });
-      logEvent(this.o.log, "warn", "meeting.step_failed", { conversationId: row.meetingId, err: e });
-      return;
-    }
-    logEvent(this.o.log, "warn", "meeting.piece_failed", {
-      conversationId: row.meetingId,
-      meetingSeq: row.seq,
-      meetingCode: code,
-    });
-    if (stopped) this.afterStop(row.meetingId, code);
+    // In the ledger (RE1) with the piece's failure: written now, or — the database refused for now — on the next
+    // tick, before anything of the meeting runs again (never decoded in a loop).
+    this.requestEnd(row.meetingId, { kind: "stop", code, row, set });
   }
 
   private async piece(
@@ -2625,8 +2677,8 @@ export class MeetingService {
       .transaction(() => {
         const m = this.get(meetingId);
         if (!m || !(OPEN as readonly string[]).includes(m.status)) return false;
-        // To be stopped (review r7): nothing more stored — the stop judges the words as they were.
-        if (this.mustStop.has(meetingId)) return false;
+        // Being ended (RE1): nothing more stored — the stop judges the words as they were.
+        if (this.pendingEnds.has(meetingId)) return false;
         const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
         if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
         const own = append ? (now.segments ?? []) : [];
@@ -2715,6 +2767,8 @@ export class MeetingService {
       .transaction(() => {
         const m = this.get(meetingId);
         if (!m || !(OPEN as readonly string[]).includes(m.status)) return;
+        // Being ended (RE1): nothing more stored.
+        if (this.pendingEnds.has(meetingId)) return;
         const before = m.liveSpeakers ?? emptySpeakers();
         // Tried up to the window's end either way; labelled (`until`) only by a window that answered — the next
         // window then labels the stretch a failed one left (review r3).
