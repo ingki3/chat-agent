@@ -746,7 +746,7 @@ export function NewChatPage() {
           <h1>무엇을 도와드릴까요?</h1>
           <p className="muted">질문을 입력하면 바로 시작해요.</p>
           {/* 회의록 모드 (#273): a meeting conversation of its own — a draft made by a file stays as it is. */}
-          <MeetingStart settings={async () => asRequest(await choice.settled())} />
+          <MeetingStart settings={async () => asRequest(await choice.settled())} runtime={start?.runtime} />
         </div>
       </div>
       <Composer

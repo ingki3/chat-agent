@@ -1,0 +1,242 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  MEETING_TRANSLATION_NOTICE,
+  MeetingStreamEvent,
+  meetingLines,
+  meetingLineText,
+  type MeetingTranscript,
+} from "@agentlee/shared";
+import {
+  followKey,
+  MeetingPanel,
+  MeetingStart,
+  MEETINGS_KEY,
+  startTranslationReason,
+  translationText,
+} from "../src/meeting/Meeting.js";
+
+/**
+ * 회의록 모드 실시간 번역 on screen (#287): the start screen's '원문 언어' and '번역' (off where it cannot run, with why,
+ * and the notice where it can), the panel's target while it records, '번역 숨기기', and each line's translation under
+ * the original — muted, 번역 중 / 번역 실패 — never in what the model reads.
+ */
+vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  return {
+    ...actual,
+    useSyncExternalStore: <T>(sub: (cb: () => void) => () => void, read: () => T, server?: () => T) =>
+      actual.useSyncExternalStore(sub, read, server ?? read),
+  };
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const VIEW = {
+  conversationId: "m",
+  status: "recording",
+  startedAt: 0,
+  endedAt: null,
+  recordedSeconds: 60,
+  expectedLastSeq: null,
+  pieces: { received: 2, done: 2, failed: 0, missing: 0, pending: 0, waiting: 0 },
+  transcribedUntilMs: 60_000,
+  version: 3,
+  errorCode: null,
+  translation: { sourceLang: "ko", targetLang: "en", available: true, reason: null, active: true },
+};
+
+const TRANSCRIPT: MeetingTranscript = {
+  version: 3,
+  liveTail: [],
+  pieces: [
+    {
+      seq: 1,
+      status: "done",
+      errorCode: null,
+      segments: [
+        {
+          startMs: 0,
+          endMs: 1000,
+          text: "안녕하세요",
+          speaker: 0,
+          translation: { lang: "en", text: "[en] 안녕하세요" },
+        },
+        {
+          startMs: 1000,
+          endMs: 2000,
+          text: "둘째 줄",
+          speaker: 1,
+          translation: { lang: "en", state: "pending" },
+        },
+        {
+          startMs: 2000,
+          endMs: 3000,
+          text: "셋째 줄",
+          speaker: 1,
+          translation: { lang: "en", state: "failed" },
+        },
+        { startMs: 3000, endMs: 4000, text: "넷째 줄", speaker: null },
+      ],
+    },
+  ],
+};
+
+function panel(view: Record<string, unknown>, transcript: MeetingTranscript = TRANSCRIPT) {
+  const client = new QueryClient();
+  client.setQueryData(["meeting", "m"], { ...VIEW, ...view });
+  client.setQueryData(["meeting-transcript", "m"], transcript);
+  return renderToStaticMarkup(
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(QueryClientProvider, { client }, createElement(MeetingPanel, { conversationId: "m" })),
+    ),
+  );
+}
+
+function startScreen(state: Record<string, unknown>, runtime?: "claude-code" | "codex") {
+  const client = new QueryClient();
+  client.setQueryData(MEETINGS_KEY, {
+    enabled: true,
+    reason: null,
+    pieceSeconds: 30,
+    maxSeconds: 7200,
+    open: null,
+    ...state,
+  });
+  return renderToStaticMarkup(
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(
+        QueryClientProvider,
+        { client },
+        createElement(MeetingStart, { settings: async () => undefined, runtime }),
+      ),
+    ),
+  );
+}
+
+const between = (html: string, id: string) =>
+  [...html.matchAll(new RegExp(`data-testid="${id}"[^>]*>([^<]*)<`, "g"))].map((m) => m[1]);
+
+it("each line keeps its original; its translation is under it, muted — 번역 중 / 번역 실패 as words", () => {
+  const html = panel({});
+  expect(between(html, "meeting-translation")).toEqual(["[en] 안녕하세요", "번역 중", "번역 실패"]);
+  expect(html).toContain('lang="en"');
+  expect(html).toContain('data-state="pending"');
+  expect(html).toContain('data-state="failed"');
+  // The original words are untouched.
+  expect(between(html, "meeting-line-text")).toEqual(["안녕하세요", "둘째 줄", "셋째 줄", "넷째 줄"]);
+});
+
+it("while it records: the target (with 끔) and '번역 숨기기'; the note says a change applies from the next line", () => {
+  const html = panel({});
+  expect(html).toContain('data-testid="meeting-translation-target"');
+  expect(html).toMatch(/<option value="en" selected="">영어<\/option>/);
+  expect(html).toContain('<option value="">끔</option>');
+  expect(between(html, "meeting-translation-hide")).toEqual(["번역 숨기기"]);
+  expect(between(html, "meeting-translation-note")).toEqual(["원문 한국어 · 바꾸면 다음 줄부터 적용돼요"]);
+});
+
+it("translation not available: the choice off with why; done: no choice, the toggle stays while lines have one", () => {
+  const off = panel(
+    {
+      translation: {
+        sourceLang: "ko",
+        targetLang: null,
+        available: false,
+        reason: "meeting_translation_model",
+        active: false,
+      },
+    },
+    { version: 0, liveTail: [], pieces: [] },
+  );
+  expect(off).toMatch(
+    /data-testid="meeting-translation-target"[^>]*disabled=""|disabled=""[^>]*data-testid="meeting-translation-target"/,
+  );
+  expect(between(off, "meeting-translation-unavailable")).toEqual([
+    "이 계정은 Claude Haiku 5.5를 쓸 수 없어 번역을 켤 수 없어요.",
+  ]);
+  const done = panel({ status: "done" });
+  expect(done).not.toContain('data-testid="meeting-translation-target"');
+  expect(between(done, "meeting-translation-hide")).toEqual(["번역 숨기기"]);
+});
+
+it("'번역 숨기기' is this browser's own choice: hidden, the toggle says 번역 보이기; a storage that throws is ignored", () => {
+  const store = new Map<string, string>([["agentlee.meeting.hideTranslation", "1"]]);
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+  });
+  const hidden = panel({});
+  expect(between(hidden, "meeting-translation")).toEqual([]);
+  expect(between(hidden, "meeting-translation-hide")).toEqual(["번역 보이기"]);
+  vi.stubGlobal("localStorage", {
+    getItem: () => {
+      throw new Error("blocked");
+    },
+  });
+  expect(between(panel({}), "meeting-translation")).toHaveLength(3);
+});
+
+it("the start screen: 원문 언어 and 번역 (끔 first), the notice where it can run", () => {
+  const html = startScreen({ translation: { available: true, reason: null } }, "claude-code");
+  expect(html).toContain('data-testid="meeting-source-lang"');
+  for (const l of ["한국어", "영어", "일본어", "중국어", "자동 감지"])
+    expect(html).toContain(`>${l}</option>`);
+  expect(html).toMatch(/data-testid="meeting-target-lang"><option value="" selected="">끔<\/option>/);
+  expect(between(html, "meeting-translation-notice")).toEqual([MEETING_TRANSLATION_NOTICE]);
+  expect(MEETING_TRANSLATION_NOTICE).toContain("회의록과 같은 Claude 연결로 전송돼요");
+});
+
+it("the start screen: off with why — a Codex chip, Haiku not allowed, a server that does not say", () => {
+  const codex = startScreen({ translation: { available: true, reason: null } }, "codex");
+  expect(codex).toMatch(
+    /disabled=""[^>]*data-testid="meeting-target-lang"|data-testid="meeting-target-lang"[^>]*disabled=""/,
+  );
+  expect(between(codex, "meeting-translation-reason")).toEqual([
+    "번역은 Claude 런타임으로 진행하는 회의에서만 쓸 수 있어요.",
+  ]);
+  const model = startScreen({ translation: { available: false, reason: "meeting_translation_model" } });
+  expect(between(model, "meeting-translation-reason")).toEqual([
+    "이 계정은 Claude Haiku 5.5를 쓸 수 없어 번역을 켤 수 없어요.",
+  ]);
+  expect(startTranslationReason("claude-code", undefined)).toBe("meeting_translation_unavailable");
+  expect(startTranslationReason(null, { available: true, reason: null })).toBeNull();
+});
+
+it("the shared line keeps its translation for the page; what the model reads never has it", () => {
+  const parsed = MeetingStreamEvent.safeParse({ view: VIEW, transcript: TRANSCRIPT });
+  expect(parsed.success).toBe(true);
+  const lines = meetingLines(TRANSCRIPT);
+  expect(lines[0]).toMatchObject({ kind: "speech", translation: { lang: "en", text: "[en] 안녕하세요" } });
+  expect(lines.map(meetingLineText).join("\n")).not.toContain("[en]");
+  expect(translationText({ lang: "ja", state: "pending" })).toBe("번역 중");
+  // A translation coming under a line is a change the list follows.
+  const before = followKey(
+    meetingLines({ ...TRANSCRIPT, pieces: [{ ...TRANSCRIPT.pieces[0]!, segments: [] }] }),
+  );
+  expect(followKey(lines)).not.toBe(before);
+  const pending = meetingLines({
+    ...TRANSCRIPT,
+    pieces: [
+      {
+        ...TRANSCRIPT.pieces[0]!,
+        segments: TRANSCRIPT.pieces[0]!.segments.map((s) => ({
+          ...s,
+          translation: { lang: "en" as const, state: "pending" as const },
+        })),
+      },
+    ],
+  });
+  expect(followKey(lines)).not.toBe(followKey(pending));
+});

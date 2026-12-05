@@ -4,15 +4,24 @@ import { Link, useNavigate } from "react-router";
 import {
   MEETING_CODE_TEXT,
   MEETING_FAILED_TEXT,
+  MEETING_LANG_TEXT,
   MEETING_PRIVACY_NOTICE,
+  MEETING_SOURCE_LANGS,
+  MEETING_TARGET_LANGS,
+  MEETING_TRANSLATION_NOTICE,
+  MEETING_TRANSLATION_TEXT,
   meetingLineText,
   meetingLines,
   meetingSpeaker,
   meetingStamp,
   type ChangeSettingsRequest,
   type MeetingLine,
+  type MeetingLineTranslation,
+  type MeetingSourceLang,
+  type MeetingTargetLang,
   type MeetingTranscript,
   type MeetingView,
+  type RuntimeId,
 } from "@agentlee/shared";
 import { errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
@@ -74,6 +83,51 @@ export async function startMeeting<T>(
   }
 }
 
+/** 실시간 번역 (#287): why translation cannot be turned on, in words (a fixed code's text, or a general one). */
+export const translationReasonText = (code: string | null | undefined): string =>
+  MEETING_TRANSLATION_TEXT[code ?? ""] ?? MEETING_TRANSLATION_TEXT.meeting_translation_unavailable!;
+
+/**
+ * Why the start screen's translation choice is off (#287): the chip's runtime is not Claude, or the server says this
+ * account cannot use Haiku 5.5 on its Claude connection (an older server that says nothing: off too). Null: on.
+ */
+export function startTranslationReason(
+  runtime: RuntimeId | null | undefined,
+  access: { available: boolean; reason: string | null } | undefined,
+): string | null {
+  if (runtime && runtime !== "claude-code") return "meeting_translation_runtime";
+  if (!access) return "meeting_translation_unavailable";
+  return access.available ? null : (access.reason ?? "meeting_translation_unavailable");
+}
+
+/** A line's translation as the panel words it: its text, or 번역 중 / 번역 실패. */
+export const translationText = (t: MeetingLineTranslation): string =>
+  "text" in t ? t.text : t.state === "pending" ? "번역 중" : "번역 실패";
+
+/** The '번역 숨기기' choice: this browser's own convenience (kept where the browser allows it). */
+const HIDE_KEY = "agentlee.meeting.hideTranslation";
+function readHide(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(HIDE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+function useHideTranslation(): [boolean, () => void] {
+  const [hide, setHide] = useState(readHide);
+  const toggle = () =>
+    setHide((h) => {
+      try {
+        if (!h) localStorage.setItem(HIDE_KEY, "1");
+        else localStorage.removeItem(HIDE_KEY);
+      } catch {
+        // kept for this page only
+      }
+      return !h;
+    });
+  return [hide, toggle];
+}
+
 const SOURCES: { mode: SourceMode; label: string; help: string }[] = [
   { mode: "mic", label: "마이크", help: "이 기기 마이크로 녹음해요." },
   { mode: "tab_mic", label: "회의 탭 + 마이크", help: "회의 탭의 소리와 내 마이크를 함께 녹음해요." },
@@ -86,16 +140,24 @@ const SOURCES: { mode: SourceMode; label: string; help: string }[] = [
  * the meeting tab with the microphone, or the tab alone), then makes the meeting; on any failure what was opened is
  * closed at once. A second click while starting does nothing. The choice is not remembered: the microphone each time.
  */
-export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequest | undefined> }) {
+export function MeetingStart(props: {
+  settings: () => Promise<ChangeSettingsRequest | undefined>;
+  /** The chip's runtime now (#287: translation only on Claude). */
+  runtime?: RuntimeId | null | undefined;
+}) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const state = useQuery({ queryKey: MEETINGS_KEY, queryFn: meetingsApi.state });
   const [starting, setStarting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [mode, setMode] = useState<SourceMode>("mic");
+  // #287: the source language (fixed for the meeting) and the translation (off by default).
+  const [sourceLang, setSourceLang] = useState<MeetingSourceLang>("ko");
+  const [targetLang, setTargetLang] = useState<MeetingTargetLang | null>(null);
   const busy = useRef(false);
   const s = state.data;
   if (!s?.enabled) return null;
+  const noTranslation = startTranslationReason(props.runtime, s.translation);
   // Lock L3: standard features only; where they are missing the tab choices are off and say why.
   const noTab = tabAudioSupport();
   const start = async () => {
@@ -110,7 +172,11 @@ export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequ
     setNotice(null);
     try {
       const made = await startMeeting(mode, {
-        make: async () => meetingsApi.create(await props.settings()),
+        make: async () =>
+          meetingsApi.create(await props.settings(), {
+            sourceLang,
+            targetLang: noTranslation ? null : targetLang,
+          }),
         hand: (source, m) => {
           qc.setQueryData(["conversation", m.conversation.id], m.conversation);
           qc.setQueryData(meetingKey(m.conversation.id), m.meeting);
@@ -179,6 +245,53 @@ export function MeetingStart(props: { settings: () => Promise<ChangeSettingsRequ
                   다른 참석자의 목소리도 녹음돼요. 녹음 사실을 참석자에게 알려 주세요.
                 </p>
               </>
+            )}
+          </fieldset>
+          <fieldset className="meeting-langs" data-testid="meeting-langs" disabled={starting}>
+            <legend className="small">언어</legend>
+            <label className="small">
+              원문 언어{" "}
+              <select
+                value={sourceLang}
+                onChange={(e) => setSourceLang(e.target.value as MeetingSourceLang)}
+                data-testid="meeting-source-lang"
+              >
+                {MEETING_SOURCE_LANGS.map((l) => (
+                  <option key={l} value={l}>
+                    {MEETING_LANG_TEXT[l]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="small">
+              번역{" "}
+              <select
+                value={noTranslation ? "" : (targetLang ?? "")}
+                disabled={!!noTranslation}
+                onChange={(e) => setTargetLang((e.target.value || null) as MeetingTargetLang | null)}
+                data-testid="meeting-target-lang"
+              >
+                <option value="">끔</option>
+                {MEETING_TARGET_LANGS.map((l) => (
+                  <option key={l} value={l}>
+                    {MEETING_LANG_TEXT[l]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {noTranslation ? (
+              <p className="muted small" data-testid="meeting-translation-reason">
+                {translationReasonText(noTranslation)}
+              </p>
+            ) : (
+              <p className="muted small" data-testid="meeting-translation-notice">
+                {MEETING_TRANSLATION_NOTICE}
+              </p>
+            )}
+            {!noTranslation && targetLang !== null && targetLang === sourceLang && (
+              <p className="muted small" data-testid="meeting-translation-same">
+                원문과 같은 언어는 번역하지 않아요.
+              </p>
             )}
           </fieldset>
         </>
@@ -419,6 +532,9 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [folded, setFolded] = useState(startsFolded);
   const [retrying, setRetrying] = useState(false);
+  // #287: the translation's target while it records, and this browser's '번역 숨기기'.
+  const [hideTranslation, toggleTranslation] = useHideTranslation();
+  const [changing, setChanging] = useState(false);
   const qc = useQueryClient();
   // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
   // the first state seen too — the conversation is read again.
@@ -472,7 +588,24 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
     await recorder.finish();
     void qc.invalidateQueries({ queryKey: MEETINGS_KEY });
   };
+  const translate = async (targetLang: MeetingTargetLang | null) => {
+    if (changing) return;
+    setChanging(true);
+    setError(null);
+    try {
+      qc.setQueryData(
+        meetingKey(conversationId),
+        await meetingsApi.setTranslation(conversationId, targetLang),
+      );
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setChanging(false);
+    }
+  };
   const lines = transcript.data ? meetingLines(transcript.data) : [];
+  const tv = v?.translation;
+  const translated = lines.some((l) => l.kind === "speech" && l.translation);
   return (
     <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
       <div className="meeting-bar" data-testid="meeting-bar">
@@ -586,11 +719,55 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {error}
         </p>
       )}
+      {tv && (open || tv.targetLang !== null || translated) && (
+        <div className="meeting-translation-bar small" data-testid="meeting-translation-bar">
+          {open && (
+            <label>
+              번역{" "}
+              <select
+                value={tv.targetLang ?? ""}
+                disabled={changing || (!tv.available && tv.targetLang === null)}
+                onChange={(e) => void translate((e.target.value || null) as MeetingTargetLang | null)}
+                data-testid="meeting-translation-target"
+              >
+                <option value="">끔</option>
+                {MEETING_TARGET_LANGS.map((l) => (
+                  <option key={l} value={l} disabled={!tv.available}>
+                    {MEETING_LANG_TEXT[l]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {(tv.targetLang !== null || translated) && (
+            <button
+              type="button"
+              className="ghost small"
+              aria-pressed={hideTranslation}
+              onClick={toggleTranslation}
+              data-testid="meeting-translation-hide"
+            >
+              {hideTranslation ? "번역 보이기" : "번역 숨기기"}
+            </button>
+          )}
+          {open && !tv.available && (
+            <span className="muted" data-testid="meeting-translation-unavailable">
+              {translationReasonText(tv.reason)}
+            </span>
+          )}
+          {open && tv.available && tv.targetLang !== null && (
+            <span className="muted" data-testid="meeting-translation-note">
+              원문 {MEETING_LANG_TEXT[tv.sourceLang]} · 바꾸면 다음 줄부터 적용돼요
+            </span>
+          )}
+        </div>
+      )}
       <Transcript
         lines={lines}
         head={transcriptHead(v)}
         folded={folded}
         onFold={() => setFolded((f) => !f)}
+        hideTranslation={hideTranslation}
       />
     </section>
   );
@@ -628,7 +805,11 @@ export const atBottom = (el: { scrollHeight: number; scrollTop: number; clientHe
  */
 export const followKey = (lines: readonly MeetingLine[]): string => {
   const last = lines.at(-1);
-  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}`;
+  // #287: a translation coming under a line lengthens the list too.
+  const translated = lines.filter(
+    (l) => l.kind === "speech" && l.translation && "text" in l.translation,
+  ).length;
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}`;
 };
 
 function Transcript({
@@ -636,11 +817,13 @@ function Transcript({
   head,
   folded,
   onFold,
+  hideTranslation,
 }: {
   lines: readonly MeetingLine[];
   head: string;
   folded: boolean;
   onFold: () => void;
+  hideTranslation: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -681,7 +864,18 @@ function Transcript({
               <p key={l.id} className="meeting-line" data-testid="meeting-line">
                 <span className="meeting-time">[{meetingStamp(l.startMs)}]</span>{" "}
                 {l.speaker !== null && <span className="meeting-speaker">{meetingSpeaker(l.speaker)}</span>}{" "}
-                <span>{l.text}</span>
+                <span data-testid="meeting-line-text">{l.text}</span>
+                {/* #287: the translation under the original (which stays as it is) — muted; hidden by choice. */}
+                {l.translation && !hideTranslation && (
+                  <span
+                    className={`meeting-translation${"text" in l.translation ? "" : ` ${l.translation.state}`}`}
+                    lang={l.translation.lang}
+                    data-testid="meeting-translation"
+                    data-state={"text" in l.translation ? "done" : l.translation.state}
+                  >
+                    {translationText(l.translation)}
+                  </span>
+                )}
               </p>
             ) : (
               // The same words the model reads (`[--:--] (조각 n …)`): which piece, and whether only its end failed.

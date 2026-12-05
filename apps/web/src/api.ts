@@ -131,6 +131,8 @@ import {
   MeetingsState,
   MeetingTranscript,
   MeetingView,
+  type MeetingSourceLang,
+  type MeetingTargetLang,
   UploadPieceResponse,
 } from "@agentlee/shared";
 import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
@@ -944,8 +946,19 @@ export const files = {
  */
 export const meetingsApi = {
   state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
-  create: async (settings?: ChangeSettingsRequest) =>
-    read(CreateMeetingResponse, await ask("POST", "/api/meetings", settings ? { settings } : {})),
+  /** #287: the source language (fixed) and the translation target (off: null or left out). */
+  create: async (
+    settings?: ChangeSettingsRequest,
+    langs: { sourceLang?: MeetingSourceLang; targetLang?: MeetingTargetLang | null } = {},
+  ) =>
+    read(
+      CreateMeetingResponse,
+      await ask("POST", "/api/meetings", {
+        ...(settings ? { settings } : {}),
+        ...(langs.sourceLang && langs.sourceLang !== "ko" ? { sourceLang: langs.sourceLang } : {}),
+        ...(langs.targetLang ? { targetLang: langs.targetLang } : {}),
+      }),
+    ),
   /** `signal`: the live panel's look after its stream failed gives up at its deadline or when the page goes. */
   view: async (id: string, signal?: AbortSignal) =>
     read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`, undefined, {}, signal)),
@@ -987,6 +1000,9 @@ export const meetingsApi = {
   /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
   retryMinutes: async (id: string, attempt: number) =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),
+  /** 실시간 번역 (#287): the target from the next line on, or off (null). */
+  setTranslation: async (id: string, targetLang: MeetingTargetLang | null) =>
+    read(MeetingView, await ask("PUT", `/api/meetings/${enc(id)}/translation`, { targetLang })),
 };
 
 /** Artifacts (#27): one with its versions, a conversation's list, and revert (a copy as the newest version). */
