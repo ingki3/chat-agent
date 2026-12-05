@@ -1,5 +1,6 @@
 import { MEETING_LIMITS, MEETING_MIME } from "@agentlee/shared";
 import { ApiError, meetingsApi } from "../api.js";
+import { isCapture, type Capture, type Levels, type Source, type SourceMode } from "./capture.js";
 
 /**
  * 회의록 모드's recorder (#273 stage ②): one per page, outside React, so the microphone stream the new-conversation
@@ -12,6 +13,11 @@ import { ApiError, meetingsApi } from "../api.js";
  *
  * Each recording is its own object (review r1 P1-2): its meeting, its session, its upload queue and its failure
  * belong to it, so a late callback of a recording that was replaced can never send under the next one's meeting.
+ *
+ * #277: it records the raw microphone stream as before (microphone mode), or a tab capture's mix (`capture.ts`) — then
+ * it owns the capture from the moment it is handed over (review R3) and is the one judge of its sources' ends (lock
+ * L6): the microphone's end stops the meeting as before; the tab's end is noted (tab + microphone: the recording goes
+ * on with the microphone) or, with the tab alone, finishes the meeting normally (확정 사항 2).
  */
 
 export type RecorderPhase = "recording" | "finishing" | "done" | "failed";
@@ -28,6 +34,32 @@ export type RecorderState = {
   endCode: string | null;
   /** When the recording stopped taking sound (회의 종료, the limit, a failure): its shown length stops there. */
   closedAt: number | null;
+  /** What it records (#277): the microphone, the meeting tab with the microphone, or the tab alone. */
+  source: SourceMode;
+  /** Tab + microphone: when the tab's sound ended (its first end; the recording went on), or null. */
+  tabLostAt: number | null;
+  /**
+   * The server's code for the stop this tab itself sent (`meeting_upload_failed`, `meeting_mic_lost`), or null: a
+   * stopped meeting with any other code was stopped by someone else, and that reason is the one shown (review r1 P2).
+   */
+  stoppedAs: string | null;
+};
+
+/**
+ * The page's own end codes (#277, lock L1: never sent, the server's codes unchanged) — shown only once the meeting's
+ * normal finish was taken (review R7).
+ */
+/**
+ * The page's own failure codes (#277 tab modes, never sent — the server is told `mic_lost` as before): shown while
+ * this tab's recording failed and the server gave no other reason (review r1 P3).
+ */
+export const WEB_FAIL_TEXT: Record<string, string> = {
+  meeting_last_data_lost: "마지막 녹음 데이터를 받지 못해 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
+};
+
+export const WEB_END_TEXT: Record<string, string> = {
+  meeting_tab_lost: "회의 탭 공유가 끝나 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.",
+  meeting_capture_failed: "녹음 입력에 문제가 생겨 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.",
 };
 
 /** Why this browser cannot record a meeting (a Korean sentence), or null when it can. */
@@ -78,12 +110,19 @@ class Recording {
   private readonly aborts = new Set<AbortController>();
   /** The input level (stage ③): an analyser on the same stream — none where the browser has no AudioContext. */
   private meter: Meter | null = null;
+  /** A tab capture (#277), owned from the handover until `release()`; null in microphone mode and once released. */
+  private capture: Capture | null;
+  /** Pieces whose recorder was stopped and whose data (`onstop`) has not come yet. */
+  private readonly open = new Set<number>();
 
   constructor(
-    stream: MediaStream,
+    source: Source,
     private readonly o: Opts,
     private readonly changed: (r: Recording) => void,
   ) {
+    const capture = isCapture(source) ? source : null;
+    const stream = capture ? capture.stream : (source as MediaStream);
+    this.capture = capture;
     this.stream = stream;
     this.pieceMs = o.pieceSeconds * 1000;
     this.s = {
@@ -95,11 +134,34 @@ class Recording {
       nearLimit: false,
       endCode: null,
       closedAt: null,
+      source: capture?.mode ?? "mic",
+      tabLostAt: null,
+      stoppedAs: null,
     };
-    for (const t of stream.getAudioTracks())
-      t.addEventListener("ended", () => {
-        if (this.s.phase === "recording" && !this.abandoned) void this.finish("meeting_mic_lost");
-      });
+    if (!capture) {
+      // Microphone mode: as before (lock L2).
+      for (const t of stream.getAudioTracks())
+        t.addEventListener("ended", () => {
+          if (this.s.phase === "recording" && !this.abandoned) void this.finish("meeting_mic_lost");
+        });
+    } else {
+      // The original tracks are watched, never the mix's (it does not end). A track already ended when handed over —
+      // the tab closed while the meeting was being made (review R1) — counts at once, before any timer, the meter
+      // or the first piece: the tab alone finishes with nothing recorded; with the microphone, it is lost at 00:00.
+      capture.mic?.addEventListener("ended", () => this.micEnded());
+      capture.tab.addEventListener("ended", () => this.tabEnded());
+      if (capture.mic?.readyState === "ended") {
+        this.micEnded();
+        return;
+      }
+      if (capture.tab.readyState === "ended") {
+        if (capture.mode === "tab") {
+          void this.finish("meeting_tab_lost");
+          return;
+        }
+        this.s = { ...this.s, tabLostAt: this.s.startedAt };
+      }
+    }
     const max = o.maxSeconds * 1000;
     this.limitTimers = [
       setTimeout(
@@ -108,8 +170,36 @@ class Recording {
       ),
       setTimeout(() => void this.finish("meeting_too_long"), max),
     ];
-    this.meter = openMeter(stream);
+    // The tab modes' levels come from the capture's own analysers (one AudioContext — review R4).
+    if (!capture) this.meter = openMeter(stream);
     this.startPiece();
+  }
+
+  /** The microphone's end (lock L6, both modes with a microphone): the meeting stops, as before. */
+  private micEnded(): void {
+    if (this.s.phase === "recording" && !this.abandoned) void this.finish("meeting_mic_lost");
+  }
+
+  /**
+   * The tab's end (확정 사항 2): the tab alone finishes the meeting normally; with the microphone, its first end is
+   * noted and the recording goes on (review R2: noting it and ending the recording are separate). Ignored once the
+   * recording is no longer recording, or was replaced.
+   */
+  private tabEnded(): void {
+    if (this.s.phase !== "recording" || this.abandoned) return;
+    if (this.s.source === "tab") void this.finish("meeting_tab_lost");
+    else if (this.s.tabLostAt === null) this.set({ tabLostAt: Date.now() });
+  }
+
+  /** A recorder that cannot be made or started, or fails (review R3): the microphone's code in microphone mode. */
+  private inputLost(): string {
+    return this.s.source === "mic" ? "meeting_mic_lost" : "meeting_capture_failed";
+  }
+
+  /** Each source's level now (#277 tab modes), or null without a capture. */
+  levels(): Levels | null {
+    if (this.abandoned || !this.capture) return null;
+    return this.capture.levels();
   }
 
   /** The microphone's level now (RMS, 0–1), or null without a meter or once the microphone is closed. */
@@ -140,21 +230,26 @@ class Recording {
     if (!this.stream || this.abandoned) return;
     const seq = this.s.pieces + 1;
     let rec: MediaRecorder;
+    const parts: Blob[] = [];
+    // Made and started in one place (review R3): either failing ends the meeting the way a failed start does.
     try {
       rec = new MediaRecorder(this.stream, { mimeType: MEETING_MIME });
+      rec.ondataavailable = (e) => {
+        if (e.data.size) parts.push(e.data);
+      };
+      rec.onstop = () => {
+        this.open.delete(seq);
+        this.enqueue(seq, new Blob(parts, { type: MEETING_MIME }));
+      };
+      rec.onerror = () => {
+        if (this.s.phase === "recording") void this.finish(this.inputLost());
+      };
+      rec.start();
     } catch {
-      void this.finish("meeting_mic_lost");
+      void this.finish(this.inputLost());
       return;
     }
-    const parts: Blob[] = [];
-    rec.ondataavailable = (e) => {
-      if (e.data.size) parts.push(e.data);
-    };
-    rec.onstop = () => this.enqueue(seq, new Blob(parts, { type: MEETING_MIME }));
-    rec.onerror = () => {
-      if (this.s.phase === "recording") void this.finish("meeting_mic_lost");
-    };
-    rec.start();
+    this.open.add(seq);
     this.rec = rec;
     this.set({ pieces: seq });
     this.timer = setTimeout(() => this.rotate(), this.pieceMs);
@@ -222,7 +317,12 @@ class Recording {
       // already stopped
     }
     this.release();
-    this.set({ phase: "failed", endCode: "meeting_upload_failed", closedAt: this.s.closedAt ?? Date.now() });
+    this.set({
+      phase: "failed",
+      endCode: "meeting_upload_failed",
+      closedAt: this.s.closedAt ?? Date.now(),
+      stoppedAs: "meeting_upload_failed",
+    });
     void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
   }
 
@@ -240,7 +340,8 @@ class Recording {
     const lastData = new Promise<boolean>((r) => (this.onLastData = () => r(true)));
     try {
       if (this.rec && this.rec.state !== "inactive") this.rec.stop();
-      else this.enqueue(this.lastSeq, new Blob([]));
+      // The last piece's recorder already stopped (the next one failed to start, review R3): its data is on its way.
+      else if (!this.open.has(this.lastSeq)) this.enqueue(this.lastSeq, new Blob([]));
     } catch {
       this.enqueue(this.lastSeq, new Blob([]));
     }
@@ -257,7 +358,9 @@ class Recording {
       this.release();
       if (!this.failed && !this.abandoned) {
         this.failed = true;
-        this.set({ phase: "failed", endCode: "meeting_mic_lost" });
+        // The server is told `mic_lost` in every mode (its reasons are fixed); the tab modes say what happened.
+        const code = this.s.source === "mic" ? "meeting_mic_lost" : "meeting_last_data_lost";
+        this.set({ phase: "failed", endCode: code, stoppedAs: "meeting_mic_lost" });
         void meetingsApi.stop(this.o.conversationId, "mic_lost").catch(() => {});
       }
       return;
@@ -273,7 +376,11 @@ class Recording {
       await meetingsApi.finish(this.o.conversationId, last, this.o.session);
       this.set({ phase: "done" });
     } catch {
-      this.set({ phase: "failed", endCode: this.s.endCode ?? "meeting_upload_failed" });
+      // A refused finish (review R7, r2): in the tab modes it says the sending failed — whatever began the end (the
+      // microphone, the tab, the limit) — as the stop sent with it does. The microphone mode keeps its code (lock L2).
+      const code =
+        this.s.source === "mic" ? (this.s.endCode ?? "meeting_upload_failed") : "meeting_upload_failed";
+      this.set({ phase: "failed", endCode: code, stoppedAs: "meeting_upload_failed" });
       void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
     }
   }
@@ -287,8 +394,13 @@ class Recording {
     this.release();
   }
 
-  /** The microphone closed (every track, once), the timers gone, the meter with it. */
+  /**
+   * The microphone closed (every track, once), the timers gone, the meter with it — and a tab capture closed once
+   * (review R3: its reference dropped first, however often this is called).
+   */
   private release(): void {
+    const capture = this.capture;
+    this.capture = null;
     const meter = this.meter;
     this.meter = null;
     try {
@@ -299,9 +411,11 @@ class Recording {
     clearTimeout(this.timer);
     for (const t of this.limitTimers) clearTimeout(t);
     this.limitTimers = [];
-    const tracks = this.stream?.getTracks() ?? [];
+    // The microphone mode's raw stream is stopped here; a capture's tracks (the mix's too) only by the capture itself.
+    const tracks = capture ? [] : (this.stream?.getTracks() ?? []);
     this.stream = null;
     for (const t of tracks) t.stop();
+    capture?.close();
   }
 }
 
@@ -350,14 +464,21 @@ class MeetingRecorder {
     return r && r.s.conversationId === conversationId && r.s.phase === "recording" ? r.level() : null;
   }
 
+  /** Each source's level of this tab's recording of that meeting (#277 tab modes; null: none to show). */
+  levels(conversationId: string): Levels | null {
+    const r = this.current;
+    return r && r.s.conversationId === conversationId && r.s.phase === "recording" ? r.levels() : null;
+  }
+
   /** Recording now (or finishing) in this tab. */
   active(): boolean {
     return !!this.current?.active();
   }
 
-  begin(stream: MediaStream, o: Opts): void {
+  /** A new recording of the microphone's raw stream or of a tab capture, which it owns from now on (review R3, R4). */
+  begin(source: Source, o: Opts): void {
     this.current?.abandon();
-    this.current = new Recording(stream, o, this.notify);
+    this.current = new Recording(source, o, this.notify);
     for (const l of this.listeners) l();
   }
 
