@@ -1,0 +1,925 @@
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  MEETING_MINUTES_PROMPT,
+  MEETING_LIMITS,
+  type MeetingStreamEvent,
+  type MeetingView,
+  type Notification,
+} from "@agentlee/shared";
+import { mergeTranscript } from "../src/audio/merge.js";
+import { BACKUP_FILE_ROOTS } from "../src/backup/backup.js";
+import { meetings as meetingsTable } from "../src/db/schema.js";
+import { meetingNote, meetingStatus } from "../src/meetings/live.js";
+import { bytesMs, msBytes } from "../src/meetings/pcm.js";
+import { finalLayout, minutesKey } from "../src/meetings/service.js";
+import { defaultScript, FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import { knownSecrets } from "../src/secrets/known.js";
+import {
+  closers,
+  pcmOf,
+  piece,
+  runsOf,
+  SPEECH,
+  start,
+  WRITE,
+  type Script,
+} from "./helpers/meeting-app.js";
+
+vi.setConfig({ testTimeout: 60_000 });
+afterEach(async () => {
+  while (closers.length) await closers.pop()!();
+});
+
+/**
+ * 회의록 모드 stage ④ (#273): the end of a meeting — the final speaker pass over the whole recording (lock L1), the
+ * minutes as a standard run (L4–L6), the sound deleted (L8), the notification. The runner is scripted (no ffmpeg, no
+ * model — helpers/meeting-app.ts); the runtime is the FakeRuntime with our MCP server, whose answer to the minutes
+ * request reads `meeting_transcript` to its last page and makes one markdown artifact (runtime/fake.ts). Synthetic
+ * values only.
+ */
+
+type App = Awaited<ReturnType<typeof start>>;
+
+const owner = (t: App) => t.f.users.owner.id;
+const folder = (t: App, id: string) => path.join(t.dataDir, "meetings", id);
+const scratch = (t: App) => {
+  const d = path.join(t.dataDir, "meeting-scratch");
+  return fs.existsSync(d) ? fs.readdirSync(d) : [];
+};
+const notes = (t: App, kind?: string): Notification[] =>
+  t.app.notifications!.list(owner(t)).items.filter((n) => !kind || n.kind === kind);
+const row = (t: App, id: string) => t.app.meetings!.get(id)!;
+
+/** A FakeRuntime whose answer to the minutes request is `minutes` (the default script otherwise). */
+function runtimeWith(minutes: (n: number) => FakeStep[]): FakeRuntime {
+  let n = 0;
+  return new FakeRuntime({
+    runTools: true,
+    script: (input, memory) =>
+      input.text === MEETING_MINUTES_PROMPT ? minutes(++n) : defaultScript(input, memory),
+  });
+}
+const md = (title: string, content = `# ${title}`): FakeStep => ({
+  call: "artifact_create",
+  input: { kind: "markdown", title, content },
+});
+
+/**
+ * A meeting of `seqs` pieces (30 s each, `SPEECH(seq*100)`; `short`: 2 s each — never cut, so no tail step after 회의
+ * 종료), recorded to its end — not settled. 회의 종료 wakes the worker at once: the recording's end, then the final
+ * pass up to Nemotron, run inside that request — `before` (with the meeting's id) sets a test's conditions first.
+ */
+async function recorded(
+  t: App,
+  seqs: number[],
+  o: { short?: boolean; before?: (id: string) => void | Promise<void> } = {},
+) {
+  const m = await t.create();
+  for (const seq of seqs) {
+    await t.upload(m, seq, o.short ? piece([[seq * 100, 2000]]) : piece(SPEECH(seq * 100)));
+    await t.idle();
+  }
+  await o.before?.(m.conversation.id);
+  expect((await t.finish(m, seqs.at(-1) ?? 0)).statusCode).toBe(200);
+  return m;
+}
+
+/** The service's own options (a test changes what it reads at one moment: the audio set, the permission). */
+type Opts = { state: () => unknown; allowed: (userId: string) => boolean };
+const optsOf = (t: App) => (t.app.meetings! as unknown as { o: Opts }).o;
+
+/** Waits until a run of the conversation has ended (the minutes run between two passes). */
+async function runEnded(t: App, runId: string) {
+  await vi.waitFor(
+    () => expect(["done", "failed", "interrupted"]).toContain(t.app.runs!.get(runId)?.status),
+    {
+      timeout: 20_000,
+    },
+  );
+}
+
+/** A page following the meeting live (a real HTTP connection): its events as they come. */
+async function follow(t: App, id: string) {
+  if (!t.app.server.listening) await t.app.listen({ host: "127.0.0.1", port: 0 });
+  const port = (t.app.server.address() as AddressInfo).port;
+  const events: { event: string; data: unknown }[] = [];
+  let ended = false;
+  const req = http.get({
+    host: "127.0.0.1",
+    port,
+    path: `/api/meetings/${id}/events`,
+    headers: { host: `localhost:${port}`, cookie: t.f.cookies.owner },
+  });
+  req.on("error", () => (ended = true));
+  req.on("response", (res) => {
+    res.setEncoding("utf8");
+    let buf = "";
+    res.on("data", (chunk: string) => {
+      buf += chunk;
+      for (let i = buf.indexOf("\n\n"); i >= 0; i = buf.indexOf("\n\n")) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        let event = "";
+        let data: unknown;
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice(7);
+          else if (line.startsWith("data: ")) data = JSON.parse(line.slice(6));
+        }
+        if (event) events.push({ event, data });
+      }
+    });
+    res.on("close", () => (ended = true));
+  });
+  closers.push(() => req.destroy());
+  const meetings = () => events.filter((e) => e.event === "meeting").map((e) => e.data as MeetingStreamEvent);
+  await vi.waitFor(() => expect(meetings().length).toBeGreaterThan(0));
+  return {
+    events,
+    last: () => meetings().at(-1)!,
+    get ended() {
+      return ended;
+    },
+  };
+}
+
+/** The transcript's segments in order (seq, index) with their stored times (ms), words and speakers. */
+async function segs(t: App, id: string) {
+  return (await t.transcript(id)).pieces.flatMap((p) => p.segments.map((s) => ({ seq: p.seq, ...s })));
+}
+
+describe("the whole meeting's WAV (review R6)", () => {
+  it("each done piece once at its place; failed and missing pieces silent; the end of the last placed piece", () => {
+    const at = [0, 29_990, 59_980, 89_970];
+    // Non-integer milliseconds of decoded PCM (29.99 s) repeated; the third missing, the fourth done.
+    const rows = [
+      { seq: 1, status: "done" as const, at: at[0]!, durationMs: 29_990 },
+      { seq: 2, status: "done" as const, at: at[1]!, durationMs: 29_990 },
+      { seq: 3, status: "missing" as const, at: at[2]!, durationMs: null },
+      { seq: 4, status: "failed" as const, at: at[3]!, durationMs: 29_990 },
+    ];
+    const l = finalLayout(rows, 30_000);
+    expect(l.parts).toEqual([
+      { seq: 1, start: 0, bytes: msBytes(29_990) },
+      { seq: 2, start: msBytes(29_990), bytes: msBytes(29_990) },
+    ]);
+    expect(l.total).toBe(msBytes(89_970 + 29_990));
+    // A missing piece at the end counts at its nominal length.
+    expect(
+      finalLayout([...rows.slice(0, 2), { seq: 3, status: "missing", at: 59_980, durationMs: null }], 30_000),
+    ).toMatchObject({ total: msBytes(59_980 + 30_000) });
+    // No piece at all (회의 종료 at 0): nothing.
+    expect(finalLayout([], 30_000)).toEqual({ parts: [], total: 0 });
+  });
+
+  it("the WAV Nemotron gets: header and bytes of the timeline — the PCM of each done piece once, zeros elsewhere", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    // Piece 1 and 3 arrive; 2 never does (recorded missing at 회의 종료's wait).
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.upload(m, 3, piece(SPEECH(300)));
+    await t.idle();
+    await t.finish(m, 3);
+    t.clock.t += 61_000;
+    await t.idle();
+    expect(t.calls.full).toHaveLength(1);
+    const full = t.calls.full[0]!;
+    const rows = t.app.meetings!.pieces(id);
+    expect(rows.map((r) => [r.seq, r.status])).toEqual([
+      [1, "done"],
+      [2, "missing"],
+      [3, "done"],
+    ]);
+    const p3 = rows.find((r) => r.seq === 3)!;
+    expect(full.declared).toBe(full.pcm.length);
+    expect(full.pcm.length).toBe(msBytes(p3.offsetMs! + p3.durationMs!));
+    const one = pcmOf(SPEECH(100));
+    const three = pcmOf(SPEECH(300));
+    expect(full.pcm.subarray(0, one.length).equals(one)).toBe(true);
+    // The missing piece's place (nominal 30 s): zeros.
+    const gap = full.pcm.subarray(one.length, msBytes(p3.offsetMs!));
+    expect(gap.length).toBe(msBytes(30_000));
+    expect(gap.every((b) => b === 0)).toBe(true);
+    expect(full.pcm.subarray(msBytes(p3.offsetMs!)).equals(three)).toBe(true);
+    // Its step folder went with it.
+    expect(fs.existsSync(full.workdir)).toBe(false);
+  });
+});
+
+describe("the final speaker pass (lock L1, review R4)", () => {
+  it("the words stay; the speakers are labelSpeakers' over the whole recording — mergeTranscript's lines", async () => {
+    // The live windows number the voices one way; the whole recording another (its own per-value speakers).
+    const t = await start({ script: { speakers: { 100: 3, 101: 4, 200: 4, 201: 3, 300: 3, 301: 4 } } });
+    const m = await recorded(t, [1, 2, 3]);
+    const id = m.conversation.id;
+    const before = await segs(t, id);
+    await t.idle();
+    const after = await segs(t, id);
+    expect(row(t, id).finalPass).toBe("final");
+    // Only the speakers changed (and the version): every word and time as it was.
+    const words = (xs: typeof before) => xs.map((x) => [x.seq, x.startMs, x.endMs, x.text]);
+    expect(words(after)).toEqual(words(before));
+    // The reference: the stored segments (seconds) and the turns Nemotron gave for the whole WAV.
+    const turns = runsOf(t.calls.full[0]!.pcm).map((r) => ({
+      speaker:
+        ({ 100: 3, 101: 4, 200: 4, 201: 3, 300: 3, 301: 4 } as Record<number, number>)[r.v] ?? r.v % 10,
+      start: r.start,
+      end: r.end,
+    }));
+    const stt = after.map((s) => ({ start: s.startMs / 1000, end: s.endMs / 1000, text: s.text }));
+    const ref = mergeTranscript(stt, turns, { maxChars: MEETING_LIMITS.segmentChars });
+    // The stored final lines, joined by the same rule, are the reference's.
+    const joined: { speaker: string | null; text: string }[] = [];
+    let lastEnd = -Infinity;
+    for (const s of after) {
+      const speaker = s.speaker === null ? null : `speaker_${s.speaker + 1}`;
+      const prev = joined.at(-1);
+      if (prev && prev.speaker === speaker && s.startMs / 1000 - lastEnd < 2) prev.text += ` ${s.text}`;
+      else joined.push({ speaker, text: s.text });
+      lastEnd = Math.max(prev && prev.speaker === speaker ? lastEnd : -Infinity, s.endMs / 1000);
+    }
+    expect(joined).toEqual(ref.segments.map((x) => ({ speaker: x.speaker, text: x.text })));
+    expect(new Set(after.map((s) => s.speaker))).toEqual(new Set([0, 1]));
+    // The view and what the model reads say so.
+    const v = await t.view(id);
+    expect(v.finalPass).toBe("final");
+    const tr = await t.transcript(id);
+    expect(meetingStatus(v, []).speakers).toBe("final");
+    expect(meetingNote(v, tr)).toContain("화자 번호는 전체 녹음 기준(최종)");
+    expect(meetingNote({ ...v, finalPass: null }, tr)).toContain("화자 번호는 임시");
+    expect(meetingStatus({ ...v, finalPass: "kept" }, []).speakers).toBe("provisional");
+  });
+
+  it("R4: a secret registered while the pass runs (across two pieces) stays masked; the speakers still land", async () => {
+    const head = "zzFINALsecret";
+    const tail = "PART273r4xyz";
+    const value = head + tail;
+    let release!: () => void;
+    const script: Script = {
+      texts: { 101: head, 200: tail },
+      finalBlock: new Promise<void>((r) => (release = r)),
+    };
+    const t = await start({ script });
+    const m = await recorded(t, [1, 2]);
+    const id = m.conversation.id;
+    const run = t.idle();
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    const v0 = row(t, id).transcriptVersion;
+    const before = await t.transcript(id);
+    knownSecrets.add(value);
+    closers.push(() => knownSecrets.remove(value));
+    await t.app.storedRescrub!.idle();
+    release();
+    await run;
+    const db = JSON.stringify(t.app.meetings!.pieces(id));
+    expect([db.includes(head), db.includes(tail)]).toEqual([false, false]);
+    expect(row(t, id).finalPass).toBe("final");
+    // Every segment with words has its final speaker (one the masking emptied has none).
+    const all = (await segs(t, id)).filter((x) => x.text);
+    expect(all.every((x) => x.speaker !== null)).toBe(true);
+    // The increment since before the rescrub holds exactly the pieces that changed (words or speakers): applied to
+    // what a page had, it is the whole transcript now.
+    const inc = await t.transcript(id, v0);
+    const now = await t.transcript(id);
+    const changed = now.pieces.filter(
+      (p) => JSON.stringify(p) !== JSON.stringify(before.pieces.find((b) => b.seq === p.seq)),
+    );
+    expect(inc.pieces).toEqual(changed);
+    expect(changed.length).toBeGreaterThan(0);
+    expect(before.pieces.map((p) => inc.pieces.find((x) => x.seq === p.seq) ?? p)).toEqual(now.pieces);
+    expect(JSON.stringify(inc)).not.toContain(tail);
+    // The stream and the tool: the same masked words with the final speakers.
+    const s = await follow(t, id);
+    expect(s.last().transcript).toEqual(await t.transcript(id));
+    const tool = t.app.meetings!.readTool({ userId: owner(t), conversationId: id }, {});
+    expect(tool.ok).toBe(true);
+    const out = JSON.stringify((tool as { output: unknown }).output);
+    expect([out.includes(head), out.includes(tail), out.includes('"speakers":"final"')]).toEqual([
+      false,
+      false,
+      true,
+    ]);
+  });
+});
+
+describe("the minutes run (locks L4–L6, reviews R1, R2, R9, R13)", () => {
+  it("done: one markdown artifact of the server's run; the user bubble is the fixed request; notified once", async () => {
+    const t = await start();
+    const m = await recorded(t, [1, 2]);
+    const id = m.conversation.id;
+    const end = await t.settle(id);
+    expect(end).toMatchObject({ status: "done", errorCode: null, finalPass: "final", minutesAttempt: 0 });
+    const v = await t.view(id);
+    expect(v.minutes).toEqual({ runId: end!.minutesRunId, artifactId: end!.minutesArtifactId, attempt: 0 });
+    // The run: begun with the server-only key of attempt 0, no skill scope.
+    expect(t.app.runs!.byIdempotencyKey(owner(t), minutesKey(id, 0))?.id).toBe(end!.minutesRunId);
+    // The artifact: markdown, every section, the last line of the transcript quoted (read to the last page).
+    const a = t.app.artifacts!.get(end!.minutesArtifactId!)!;
+    const content = t.app.artifacts!.version(a.id, a.latestVersion)!.content;
+    expect([a.kind, a.runId]).toEqual(["markdown", end!.minutesRunId]);
+    for (const h of [
+      "# 회의록",
+      "## 한 줄 요약",
+      "## 참석자",
+      "## 주요 논의",
+      "## 결정 사항",
+      "## 할 일",
+      "## 미결 질문",
+    ])
+      expect(content).toContain(h);
+    const lines = (await segs(t, id)).filter((s) => s.text);
+    expect(content).toContain(lines.at(-1)!.text);
+    // The stored user message: the fixed request alone (the transcript is read with the tool).
+    const msgs = (await t.api(t.f.cookies.owner, "GET", `/api/conversations/${id}/messages`)).json<{
+      items: { role: string; parts: { type: string; text?: string }[] }[];
+    }>().items;
+    const users = msgs.filter((x) => x.role === "user");
+    expect(users.at(-1)!.parts).toEqual([{ type: "text", text: MEETING_MINUTES_PROMPT }]);
+    // The turn's input: the request and the meeting's note (no question before it).
+    const input = t.runtime.turnLog.at(-1)!.input;
+    expect(input.startsWith(MEETING_MINUTES_PROMPT)).toBe(true);
+    expect(input).toContain("<meeting_status>");
+    // One notification, fixed words, the conversation's link.
+    expect(notes(t, "meeting_done").map((n) => [n.title, n.body, n.url])).toEqual([
+      ["회의록", "회의록이 완성됐어요. 눌러서 대화에서 보세요.", `/c/${id}`],
+    ]);
+    await t.idle();
+    expect(notes(t)).toHaveLength(1);
+    // Nothing of the meeting's sound is left.
+    expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+    // The logs: the pass and the minutes, never a word of the meeting.
+    const log = t.log.join("");
+    expect(log).toContain('"msg":"meeting.finalized"');
+    expect(log).toContain('"msg":"meeting.minutes"');
+    for (const s of lines) expect(log).not.toContain(s.text);
+  });
+
+  it("L4: while a question is answered the minutes wait; then their own turn — the request and the note only", async () => {
+    const t = await start();
+    let question = "";
+    const m = await recorded(t, [1], {
+      before: async (id) => {
+        const ask = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${id}/messages`, {
+          text: "/gate minutes-l4",
+        });
+        expect(ask.statusCode).toBe(201);
+        question = ask.json<{ run: { id: string } }>().run.id;
+      },
+    });
+    const id = m.conversation.id;
+    await t.idle();
+    await t.idle();
+    expect(row(t, id)).toMatchObject({ status: "finalizing", finalPass: "final", minutesRunId: null });
+    expect((await t.view(id)).minutes?.runId).toBeNull();
+    // Released from another conversation: the question ends, then the minutes begin.
+    const other = t.app.conversations!.create(owner(t), { title: "release" });
+    await t.api(t.f.cookies.owner, "POST", `/api/conversations/${other.id}/messages`, {
+      text: "/release minutes-l4",
+    });
+    await runEnded(t, question);
+    const end = await t.settle(id);
+    expect(end?.status).toBe("done");
+    const turns = t.runtime.turnLog.filter((x) => x.input.includes("<meeting_status>"));
+    const last = turns.at(-1)!;
+    expect(last.input.startsWith(MEETING_MINUTES_PROMPT)).toBe(true);
+    expect(last.input).not.toContain("/gate minutes-l4");
+    // The question is history (the standard context), not the input.
+    expect(last.before.some((x) => x.text.includes("/gate minutes-l4"))).toBe(true);
+    const msgs = (await t.api(t.f.cookies.owner, "GET", `/api/conversations/${id}/messages`)).json<{
+      items: { role: string; parts: { type: string; text?: string }[] }[];
+    }>().items;
+    const texts = msgs.map((x) => `${x.role}:${x.parts.map((p) => p.text ?? "").join("")}`);
+    expect(texts.indexOf(`user:${MEETING_MINUTES_PROMPT}`)).toBeGreaterThan(
+      texts.findIndex((x) => x.startsWith("assistant:") && x.includes("끝났어요.")),
+    );
+  });
+
+  it("R9: no artifact, two, a markdown and another kind, or only an old one changed → failed (missing); one made then changed → done", async () => {
+    const cases: { name: string; steps: (prev: string) => FakeStep[]; status: string }[] = [
+      { name: "none", steps: () => [{ text: "못 만들었어요." }], status: "failed" },
+      { name: "two", steps: () => [md("하나"), md("둘")], status: "failed" },
+      {
+        name: "markdown and html",
+        steps: () => [
+          md("회의록"),
+          { call: "artifact_create", input: { kind: "html", title: "x", content: "<p>x</p>" } },
+        ],
+        status: "failed",
+      },
+      {
+        name: "html only",
+        steps: () => [{ call: "artifact_create", input: { kind: "html", title: "x", content: "<p>x</p>" } }],
+        status: "failed",
+      },
+      {
+        name: "an old one changed",
+        steps: (prev) => [{ call: "artifact_update", input: { artifactId: prev, content: "# 고침" } }],
+        status: "failed",
+      },
+      {
+        name: "made, then changed twice",
+        steps: () => [
+          md("회의록", "# 회의록 v1"),
+          { call: "artifact_update", input: { artifactId: "$0.artifactId", content: "# 회의록 v2" } },
+          { call: "artifact_update", input: { artifactId: "$0.artifactId", content: "# 회의록 v3" } },
+        ],
+        status: "done",
+      },
+    ];
+    for (const c of cases) {
+      let prev = "";
+      const runtime = runtimeWith(() => c.steps(prev));
+      const t = await start({ runtime });
+      const m = await t.create();
+      const id = m.conversation.id;
+      // An artifact made by a question before (a run of its own).
+      const q = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${id}/messages`, {
+        text: "/artifact markdown 메모\n# 메모",
+      });
+      await runEnded(t, q.json<{ run: { id: string } }>().run.id);
+      prev = t.app.artifacts!.list(id)[0]!.id;
+      await t.upload(m, 1, piece(SPEECH(100)));
+      await t.idle();
+      await t.finish(m, 1);
+      const end = await t.settle(id);
+      expect([c.name, end?.status, end?.errorCode]).toEqual([
+        c.name,
+        c.status,
+        c.status === "done" ? null : "meeting_minutes_missing",
+      ]);
+      if (c.status === "failed") expect(end?.minutesArtifactId).toBeNull();
+      else expect(end?.minutesArtifactId).not.toBe(prev);
+      expect(notes(t, c.status === "done" ? "meeting_done" : "meeting_failed")).toHaveLength(1);
+      while (closers.length) await closers.pop()!();
+    }
+  });
+
+  it("the run failing or stopped → failed (meeting_minutes_failed): the transcript kept, notified once, the reason fixed", async () => {
+    const t = await start({ runtime: runtimeWith(() => [{ fail: "boom" }]) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const before = await segs(t, id);
+    const end = await t.settle(id);
+    expect([end?.status, end?.errorCode, end?.finalPass]).toEqual([
+      "failed",
+      "meeting_minutes_failed",
+      "final",
+    ]);
+    expect((await segs(t, id)).map((s) => s.text)).toEqual(before.map((s) => s.text));
+    expect(notes(t, "meeting_failed").map((n) => n.body)).toEqual(["회의록을 만들지 못했어요 — 작성 실패"]);
+    expect(fs.existsSync(folder(t, id))).toBe(false);
+    // The stream of a failed meeting ends.
+    const s = await follow(t, id);
+    await vi.waitFor(() => expect(s.ended).toBe(true));
+    expect(s.events.at(-1)!.event).toBe("end");
+  });
+
+  it("R1: no client key reaches the server's space; another run's markdown never becomes the minutes", async () => {
+    const t = await start({ runtime: runtimeWith(() => [{ fail: "boom" }]) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    expect((await t.settle(id))?.status).toBe("failed");
+    const forged = await t.app.inject({
+      method: "POST",
+      url: `/api/conversations/${id}/messages`,
+      headers: {
+        ...WRITE,
+        cookie: t.f.cookies.owner,
+        "content-type": "application/json",
+        "idempotency-key": minutesKey(id, 1),
+      },
+      payload: { text: "/artifact markdown 회의록\n# 회의록" },
+    });
+    expect([forged.statusCode, forged.json().error]).toEqual([400, "invalid_request"]);
+    const sent = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${id}/messages`, {
+      text: "/artifact markdown 회의록\n# 회의록",
+    });
+    await runEnded(t, sent.json<{ run: { id: string } }>().run.id);
+    await t.idle();
+    expect(row(t, id)).toMatchObject({ status: "failed", minutesArtifactId: null });
+    // That artifact stays the owner's only.
+    const other = t.app.artifacts!.list(id)[0]!.id;
+    const share = await t.api(t.f.cookies.owner, "POST", `/api/artifacts/${other}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    expect([share.statusCode, share.json().error]).toEqual([409, "meeting_private"]);
+  });
+
+  it("R2: a link that cannot be written undoes the run and its messages; the next pass begins it", async () => {
+    const t = await start();
+    const svc = t.app.meetings! as unknown as { linkMinutes: (...a: unknown[]) => void };
+    const spy = vi.spyOn(svc, "linkMinutes").mockImplementationOnce(() => {
+      throw new Error("SQLITE_BUSY (test)");
+    });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const end = await t.settle(id);
+    expect(end?.status).toBe("done");
+    // The first begin left nothing (its run and messages rolled back with the link); the pass after it began one.
+    expect(spy).toHaveBeenCalledTimes(2);
+    const runs = t.db.$client.prepare("select id from runs where conversation_id = ?").all(id) as {
+      id: string;
+    }[];
+    expect(runs.map((r) => r.id)).toEqual([end!.minutesRunId]);
+    const msgs = (await t.api(t.f.cookies.owner, "GET", `/api/conversations/${id}/messages`)).json<{
+      items: { role: string; parts: { type: string; text?: string }[] }[];
+    }>().items;
+    expect(msgs.filter((x) => x.role === "user").map((x) => x.parts[0]?.text)).toEqual([
+      MEETING_MINUTES_PROMPT,
+    ]);
+    expect(msgs.filter((x) => x.role === "assistant")).toHaveLength(1);
+    expect(t.log.join("")).toContain('"msg":"meeting.step_failed"');
+  });
+
+  it("R10: 회의록 다시 만들기 — the failed attempt seen starts the next (its own key); twice is safe; done and stopped refuse", async () => {
+    const t = await start({ runtime: runtimeWith((n) => (n === 1 ? [{ fail: "boom" }] : [md("회의록")])) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const first = await t.settle(id);
+    expect(first?.status).toBe("failed");
+    const retry = (attempt: number) =>
+      t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt });
+    const a = await retry(0);
+    expect(a.statusCode).toBe(200);
+    // Started again: `finalizing`, the next attempt (its run begun by the pass the request woke).
+    expect(a.json<MeetingView>()).toMatchObject({
+      status: "finalizing",
+      errorCode: null,
+      minutes: { artifactId: null, attempt: 1 },
+    });
+    expect(a.json<MeetingView>().minutes?.runId).not.toBe(first!.minutesRunId);
+    // Another tab's (or a resend's) same request: the meeting as it is.
+    const b = await retry(0);
+    expect([b.statusCode, b.json<MeetingView>().minutes?.attempt]).toEqual([200, 1]);
+    const done = await t.settle(id);
+    expect(done).toMatchObject({ status: "done", minutesAttempt: 1 });
+    expect(done!.minutesRunId).not.toBe(first!.minutesRunId);
+    expect(t.app.runs!.byIdempotencyKey(owner(t), minutesKey(id, 1))?.id).toBe(done!.minutesRunId);
+    expect(
+      notes(t)
+        .map((n) => n.kind)
+        .sort(),
+    ).toEqual(["meeting_done", "meeting_failed"]);
+    const no = await retry(1);
+    expect([no.statusCode, no.json().error]).toEqual([409, "meeting_minutes_conflict"]);
+    const stopped = t.app.meetings!.recordStopped(owner(t));
+    const s = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${stopped}/minutes`, { attempt: 0 });
+    expect([s.statusCode, s.json().error]).toEqual([409, "meeting_minutes_conflict"]);
+    const bad = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: -1 });
+    expect(bad.statusCode).toBe(400);
+  });
+
+  it("R10: a late resend after the next attempt failed too changes nothing", async () => {
+    const t = await start({ runtime: runtimeWith(() => [{ fail: "boom" }]) });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.settle(id);
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 });
+    expect(await t.settle(id)).toMatchObject({ status: "failed", minutesAttempt: 1 });
+    const late = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 });
+    expect([
+      late.statusCode,
+      late.json<MeetingView>().status,
+      late.json<MeetingView>().minutes?.attempt,
+    ]).toEqual([200, "failed", 1]);
+    expect(notes(t, "meeting_failed")).toHaveLength(2);
+  });
+
+  it("R11: the owner's switch off — no notification; the share of the minutes alone (확정 사항 7)", async () => {
+    const t = await start();
+    const off = await t.api(t.f.cookies.owner, "PUT", "/api/notifications/prefs", { meetingDone: false });
+    expect(off.statusCode).toBe(200);
+    expect(off.json()).toMatchObject({ meetingDone: false, meetingFailed: true });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const end = await t.settle(id);
+    expect(end?.status).toBe("done");
+    expect(notes(t)).toEqual([]);
+    const ok = await t.api(t.f.cookies.owner, "POST", `/api/artifacts/${end!.minutesArtifactId}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    expect(ok.statusCode).toBe(201);
+    const whole = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${id}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    expect([whole.statusCode, whole.json().error]).toEqual([409, "meeting_private"]);
+  });
+});
+
+describe("what goes wrong (lock L3, reviews R3, R5)", () => {
+  it("the pass fails, hangs past its limit, or cannot run: kept (provisional) — the minutes still made, the sound gone", async () => {
+    const variants: { name: string; o: Parameters<typeof start>[0]; full: number }[] = [
+      { name: "Nemotron failed", o: { script: { finalFails: true } }, full: 1 },
+      {
+        name: "past the step's limit",
+        o: { script: { finalBlock: new Promise<void>(() => {}) }, limits: { stepTimeoutMs: 300 } },
+        full: 1,
+      },
+    ];
+    for (const c of variants) {
+      const t = await start(c.o);
+      const m = await recorded(t, [1, 2]);
+      const id = m.conversation.id;
+      const live = (await segs(t, id)).map((s) => s.speaker);
+      const end = await t.settle(id);
+      expect([c.name, end?.status, end?.finalPass, t.calls.full.length]).toEqual([
+        c.name,
+        "done",
+        "kept",
+        c.full,
+      ]);
+      // The provisional speakers stay as the live windows gave them.
+      expect((await segs(t, id)).map((s) => s.speaker)).toEqual(live);
+      expect((await t.view(id)).finalPass).toBe("kept");
+      expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+      expect(t.log.join("")).toContain('"meetingCode":"meeting_final_failed"');
+      while (closers.length) await closers.pop()!();
+    }
+  });
+
+  it("no PCM, too little space, the audio set gone, or the owner's permission taken back: kept without Nemotron", async () => {
+    // A piece's PCM gone.
+    {
+      const t = await start();
+      const m = await recorded(t, [1], {
+        short: true,
+        before: (id) => fs.rmSync(path.join(folder(t, id), "pcm-1.raw")),
+      });
+      expect(await t.settle(m.conversation.id)).toMatchObject({ status: "done", finalPass: "kept" });
+      expect(t.calls.full).toHaveLength(0);
+      while (closers.length) await closers.pop()!();
+    }
+    // A PCM shorter than its counted length by more than the rounding (damaged).
+    {
+      const t = await start();
+      const m = await recorded(t, [1], {
+        short: true,
+        before: (id) => {
+          const f = path.join(folder(t, id), "pcm-1.raw");
+          fs.truncateSync(f, fs.statSync(f).size - msBytes(50));
+        },
+      });
+      expect(await t.settle(m.conversation.id)).toMatchObject({ status: "done", finalPass: "kept" });
+      expect(t.calls.full).toHaveLength(0);
+      while (closers.length) await closers.pop()!();
+    }
+    // Room for the WAV and the reserve not there.
+    {
+      let free = 100 * 1024 ** 3;
+      const t = await start({ free: () => free });
+      const m = await recorded(t, [1], { before: () => void (free = 512 * 1024 * 1024) });
+      expect(await t.settle(m.conversation.id)).toMatchObject({ status: "done", finalPass: "kept" });
+      expect(t.calls.full).toHaveLength(0);
+      while (closers.length) await closers.pop()!();
+    }
+    // The audio set gone once the recording is over; the owner's permission taken back then (review R5: kept, not
+    // stopped).
+    for (const what of ["state", "allowed"] as const) {
+      const t = await start();
+      const m = await recorded(t, [1], {
+        before: (id) => {
+          const o = optsOf(t);
+          const ended = () => t.app.meetings!.get(id)?.status === "finalizing";
+          if (what === "state") {
+            const real = o.state;
+            o.state = () => (ended() ? { state: "not_installed", reason: "tests" } : real());
+          } else {
+            const real = o.allowed;
+            o.allowed = (u) => !ended() && real(u);
+          }
+        },
+      });
+      expect([what, await t.settle(m.conversation.id)]).toMatchObject([
+        what,
+        { status: "done", finalPass: "kept" },
+      ]);
+      expect(t.calls.full).toHaveLength(0);
+      expect(fs.existsSync(folder(t, m.conversation.id))).toBe(false);
+      while (closers.length) await closers.pop()!();
+    }
+  });
+
+  it("R5: the pass's result that cannot be written is kept — Nemotron never runs again for it", async () => {
+    const t = await start();
+    const svc = t.app.meetings! as unknown as { storeFinal: (...a: unknown[]) => boolean };
+    const spy = vi.spyOn(svc, "storeFinal").mockImplementation(() => {
+      throw new Error("SQLITE_IOERR (test)");
+    });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.idle();
+    expect(row(t, id).finalPass).toBe("kept");
+    spy.mockRestore();
+    expect((await t.settle(id))?.status).toBe("done");
+    expect(t.calls.full).toHaveLength(1);
+  });
+
+  it("the switch off during the pass, and during the minutes: failed (meeting_switched_off), only that run stopped", async () => {
+    // During the pass (Nemotron hangs until stopped).
+    {
+      const t = await start({ script: { finalBlock: new Promise<void>(() => {}) } });
+      const m = await recorded(t, [1]);
+      const id = m.conversation.id;
+      const run = t.idle();
+      await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+      t.app.meetings!.setEnabled(false);
+      await run;
+      expect(row(t, id)).toMatchObject({
+        status: "failed",
+        errorCode: "meeting_switched_off",
+        finalPass: "kept",
+      });
+      expect(t.calls.aborted).toBe(1);
+      expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+      expect(notes(t, "meeting_failed").map((n) => n.body)).toEqual([
+        "회의록을 만들지 못했어요 — 회의록 모드 꺼짐",
+      ]);
+      while (closers.length) await closers.pop()!();
+    }
+    // During the minutes run (held at a gate): that run is stopped; a question elsewhere goes on.
+    {
+      const t = await start({ runtime: runtimeWith(() => [{ gate: "minutes-off" }, md("회의록")]) });
+      const elsewhere = t.app.conversations!.create(t.f.users.owner.id, { title: "다른 대화" });
+      const q = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${elsewhere.id}/messages`, {
+        text: "/gate other-off",
+      });
+      const question = q.json<{ run: { id: string } }>().run.id;
+      const m = await recorded(t, [1]);
+      const id = m.conversation.id;
+      await t.idle();
+      const minutes = row(t, id).minutesRunId!;
+      expect(minutes).toEqual(expect.any(String));
+      t.app.meetings!.setEnabled(false);
+      expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+      await runEnded(t, minutes);
+      expect(t.app.runs!.get(minutes)?.status).toBe("interrupted");
+      expect(t.app.runs!.get(question)?.status).toBe("running");
+      await t.api(t.f.cookies.owner, "POST", `/api/conversations/${elsewhere.id}/messages`, {
+        text: "/release minutes-off",
+      });
+    }
+  });
+
+  it("deleted while it ends: no row, no folder, no notification", async () => {
+    const t = await start({ script: { finalBlock: new Promise<void>(() => {}) } });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const run = t.idle();
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    const del = await t.api(t.f.cookies.owner, "DELETE", `/api/conversations/${id}`);
+    expect(del.statusCode).toBeLessThan(300);
+    await run;
+    await t.idle();
+    expect(t.app.meetings!.get(id)).toBeUndefined();
+    expect([fs.existsSync(folder(t, id)), scratch(t)]).toEqual([false, []]);
+    expect(notes(t)).toEqual([]);
+  });
+
+  it("stopped: no pass, no minutes, no notification — its folder goes at once (the sweep retries a refusal)", async () => {
+    const t = await start();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    expect(fs.existsSync(folder(t, id))).toBe(true);
+    // The first removal refused (a busy file system), the next pass's sweep removes it.
+    let refuse = true;
+    const real = fs.rmSync;
+    const spy = vi.spyOn(fs, "rmSync").mockImplementation((p, o) => {
+      if (refuse && String(p).includes(id)) throw Object.assign(new Error("EBUSY (test)"), { code: "EBUSY" });
+      return real(p, o);
+    });
+    closers.push(() => spy.mockRestore());
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
+    expect(r.json<MeetingView>().status).toBe("stopped");
+    expect(fs.existsSync(folder(t, id))).toBe(true);
+    refuse = false;
+    await t.idle();
+    expect(fs.existsSync(folder(t, id))).toBe(false);
+    expect(t.calls.full).toHaveLength(0);
+    expect(row(t, id)).toMatchObject({ status: "stopped", finalPass: null, minutesRunId: null });
+    expect(notes(t)).toEqual([]);
+  });
+
+  it("R3: a runner that ends late (the switch off) — its step folder goes once it returns", async () => {
+    let release!: () => void;
+    const t = await start({ script: { finalBlock: new Promise<void>((r) => (release = r)), late: true } });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    const run = t.idle();
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    t.app.meetings!.setEnabled(false);
+    expect(fs.existsSync(folder(t, id))).toBe(false);
+    expect(scratch(t)).toHaveLength(1);
+    release();
+    await run;
+    await t.idle();
+    expect(scratch(t)).toEqual([]);
+    expect(row(t, id)).toMatchObject({ status: "failed", errorCode: "meeting_switched_off" });
+  });
+
+  it("a restart during the pass: failed (meeting_interrupted), kept, the sound gone, notified", async () => {
+    const t = await start({ script: { finalBlock: new Promise<void>(() => {}) } });
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    void t.idle();
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    await t.app.close();
+    closers.pop();
+    expect(fs.existsSync(folder(t, id))).toBe(true);
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    await later.idle();
+    expect(row(later, id)).toMatchObject({
+      status: "failed",
+      errorCode: "meeting_interrupted",
+      finalPass: "kept",
+    });
+    expect(fs.existsSync(folder(later, id))).toBe(false);
+    expect(notes(later, "meeting_failed").map((n) => n.body)).toEqual([
+      "회의록을 만들지 못했어요 — 서버 재시작",
+    ]);
+  });
+
+  it("a restart after the minutes run ended: judged as on any pass (done)", async () => {
+    const t = await start();
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.idle();
+    const runId = row(t, id).minutesRunId!;
+    await runEnded(t, runId);
+    expect(row(t, id).status).toBe("finalizing");
+    await t.app.close();
+    closers.pop();
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    expect(row(later, id)).toMatchObject({ status: "done", minutesRunId: runId });
+    expect(notes(later, "meeting_done")).toHaveLength(1);
+  });
+
+  it("L11: a row an earlier build left `ended` is handled as a pass cut short by a restart", async () => {
+    const t = await start();
+    const m = await recorded(t, [1]);
+    const id = m.conversation.id;
+    await t.app.close();
+    closers.pop();
+    // As stage ②/③ left it: ended, no pass, no run.
+    t.db.update(meetingsTable).set({ status: "ended", finalPass: null, minutesRunId: null }).run();
+    const later = await start({ db: t.db, dataDir: t.dataDir, family: t.f });
+    expect(row(later, id)).toMatchObject({
+      status: "failed",
+      errorCode: "meeting_interrupted",
+      finalPass: "kept",
+    });
+    expect(fs.existsSync(folder(later, id))).toBe(false);
+    // 회의록 다시 만들기 works for it.
+    const r = await later.api(later.f.cookies.owner, "POST", `/api/meetings/${id}/minutes`, { attempt: 0 });
+    expect(r.statusCode).toBe(200);
+    expect((await later.settle(id))?.status).toBe("done");
+  });
+});
+
+describe("the live stream at the end (review R12)", () => {
+  it("open while finalizing: the final speakers come as a whole snapshot; done → end; equal to the plain reads", async () => {
+    let release!: () => void;
+    const t = await start({
+      script: {
+        speakers: { 100: 7, 101: 8, 200: 8, 201: 7 },
+        finalBlock: new Promise<void>((r) => (release = r)),
+      },
+    });
+    const m = await recorded(t, [1, 2]);
+    const id = m.conversation.id;
+    const run = t.idle();
+    await vi.waitFor(() => expect(t.calls.full).toHaveLength(1));
+    const s = await follow(t, id);
+    await vi.waitFor(() => expect(s.last().view).toMatchObject({ status: "finalizing", finalPass: null }));
+    release();
+    await run;
+    await vi.waitFor(() => expect(s.last().view.finalPass).toBe("final"));
+    expect(s.ended).toBe(false);
+    await t.settle(id);
+    await vi.waitFor(() => expect(s.ended).toBe(true));
+    expect(s.events.at(-1)!.event).toBe("end");
+    expect(s.last()).toEqual({ view: await t.view(id), transcript: await t.transcript(id) });
+    expect(s.last().view.status).toBe("done");
+  });
+});
+
+describe("contracts around it", () => {
+  it("backups never take the meetings' sound or step folders", () => {
+    expect(BACKUP_FILE_ROOTS).not.toContain("meetings");
+    expect(BACKUP_FILE_ROOTS).not.toContain("meeting-scratch");
+  });
+
+  it("the minutes' key is outside every client key (the Idempotency-Key pattern has no '/')", () => {
+    expect(/^[A-Za-z0-9_.:-]{8,200}$/.test(minutesKey("c", 0))).toBe(false);
+    expect(bytesMs(msBytes(29_990))).toBe(29_990);
+  });
+});

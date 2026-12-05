@@ -375,7 +375,7 @@ describe("transcribing", () => {
     await t.upload(m, 2, piece(SPEECH(200)));
     await t.idle();
     const v = await t.view(id);
-    expect([v.status, v.pieces.done, v.pieces.missing]).toEqual(["ended", 2, 0]);
+    expect([v.status, v.pieces.done, v.pieces.missing]).toEqual(["finalizing", 2, 0]);
     // The last unit: the tail of 1 and all of 2 (not cut).
     expect(t.calls.transcribe.map((c) => c.values)).toEqual([[100], [101, 200, 201]]);
     expect(t.calls.transcribe[1]!.seconds).toBeCloseTo(1.3 + 30, 2);
@@ -408,7 +408,7 @@ describe("transcribing", () => {
     await t.idle();
     const v = await t.view(id);
     expect([v.status, v.pieces]).toEqual([
-      "ended",
+      "finalizing",
       { received: 2, done: 2, failed: 0, missing: 1, pending: 0, waiting: 0 },
     ]);
     const tr = await t.transcript(id);
@@ -707,7 +707,8 @@ describe("no recovery (확정 사항 4)", () => {
     const said = long.trim();
     expect(tr.pieces[0]!.segments.map((s) => s.text)).toEqual([said.slice(0, said.length - HOLD)]);
     expect(fs.existsSync(path.join(dir, "piece-2.webm"))).toBe(false);
-    expect(fs.existsSync(path.join(dir, "piece-1.webm"))).toBe(true);
+    // Stage ④ (L8): a stopped meeting keeps no sound at all — its folder went with the stop.
+    expect(fs.existsSync(path.join(dir, "piece-1.webm"))).toBe(false);
     expect(fs.existsSync(path.join(dataDir, "meetings", "orphan-meeting"))).toBe(false);
     expect(fs.readdirSync(path.join(dataDir, "meeting-scratch"))).toEqual([]);
     // The user may start a new one.
@@ -991,7 +992,7 @@ describe("review r1 contracts", () => {
     t.clock.t += 61_000;
     await t.idle();
     const v = await t.view(m.conversation.id);
-    expect([v.status, v.transcribedUntilMs, v.pieces.missing]).toEqual(["ended", 0, 1]);
+    expect([v.status, v.transcribedUntilMs, v.pieces.missing]).toEqual(["finalizing", 0, 1]);
   });
 
   it("P2-1: the gap timer starts at the first evidence of a hole", async () => {
@@ -1072,7 +1073,8 @@ describe("review r1 contracts", () => {
     await later.idle();
     expect((await later.view(id)).status).toBe("stopped");
     expect(fs.existsSync(orphan)).toBe(false);
-    expect(fs.existsSync(path.join(t.dataDir, "meetings", id, "piece-1.webm"))).toBe(true);
+    // Stage ④ (L8): a stopped meeting keeps no sound at all — its folder went with the stop.
+    expect(fs.existsSync(path.join(t.dataDir, "meetings", id, "piece-1.webm"))).toBe(false);
   });
 
   it("P2-4: WebM is read as its EBML header's DocType; ffmpeg decodes no more than a piece may be", async () => {
@@ -1252,7 +1254,7 @@ describe("review r2 contracts", () => {
     g.release();
     await t.idle();
     const after = await t.view(id);
-    expect([after.status, after.pieces.pending]).toEqual(["ended", 0]);
+    expect([after.status, after.pieces.pending]).toEqual(["finalizing", 0]);
     expect((await t.segments(id)).every((x) => x.speaker !== null)).toBe(true);
   });
 
@@ -1316,10 +1318,10 @@ describe("review r2 contracts", () => {
     const id = m.conversation.id;
     expect((await finishAs(t, c, m, 0)).statusCode).toBe(200);
     await t.idle();
-    expect(t.app.meetings!.view(id)?.status).toBe("ended");
+    expect(t.app.meetings!.view(id)?.status).toBe("finalizing");
     await revoke(t);
     const res = await t.put(id, 1, piece(SPEECH(100)), { session: m.recorderSession, cookie: c });
-    expect([res.statusCode, t.app.meetings!.view(id)?.status]).toEqual([409, "ended"]);
+    expect([res.statusCode, t.app.meetings!.view(id)?.status]).toEqual([409, "finalizing"]);
   });
 
   it("ROOT B: the same piece again after the permission went keeps a completed meeting ended", async () => {
@@ -1331,10 +1333,10 @@ describe("review r2 contracts", () => {
     const put = () => t.put(id, 1, piece(SPEECH(100)), { session: m.recorderSession, cookie: c });
     expect((await put()).statusCode).toBe(201);
     await t.idle();
-    expect(t.app.meetings!.view(id)?.status).toBe("ended");
+    expect(t.app.meetings!.view(id)?.status).toBe("finalizing");
     await revoke(t);
     expect((await put()).statusCode).toBe(409);
-    expect(t.app.meetings!.view(id)?.status).toBe("ended");
+    expect(t.app.meetings!.view(id)?.status).toBe("finalizing");
   });
 
   it("P1-3: an unreadable last tail is a failure: stopped, the words and the real time kept", async () => {
@@ -1623,7 +1625,7 @@ describe("review r3 contracts (replan)", () => {
       v.recordedSeconds,
       v.endedAt! - v.startedAt,
       v.recordingEndedAt! - v.startedAt,
-    ]).toEqual(["ended", 30, 45_000, 30_000]);
+    ]).toEqual(["finalizing", 30, 45_000, 30_000]);
   });
 
   it("after one failed speaker window the next one labels the stretch it left", async () => {
@@ -1661,7 +1663,7 @@ describe("review r3 contracts (replan)", () => {
     await t.upload(m, 1, piece(SPEECH(100)));
     await t.idle();
     const after = await t.view(id);
-    expect([after.status, after.pieces.pending, after.pieces.waiting]).toEqual(["ended", 0, 0]);
+    expect([after.status, after.pieces.pending, after.pieces.waiting]).toEqual(["finalizing", 0, 0]);
   });
 });
 
@@ -2711,7 +2713,7 @@ describe("review r7 contracts", () => {
     await t.finish(m, 10);
     await t.idle();
     const v = await t.view(id);
-    expect([v.status, v.recordedSeconds]).toEqual(["ended", 299.9]);
+    expect([v.status, v.recordedSeconds]).toEqual(["finalizing", 299.9]);
   });
 
   it("P3: masking the whole meeting is linear in its segments, many separate masks included", () => {
@@ -2813,6 +2815,6 @@ describe("review r7 contracts", () => {
     }
     await t.idle();
     const v = await t.view(id);
-    expect([v.status, v.recordedSeconds, v.lengthFinal]).toEqual(["ended", 299.9, true]);
+    expect([v.status, v.recordedSeconds, v.lengthFinal]).toEqual(["finalizing", 299.9, true]);
   });
 });
