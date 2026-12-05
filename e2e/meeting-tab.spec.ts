@@ -85,15 +85,30 @@ async function watch(page: Page) {
   const pieces = new Set<number>();
   const finishes: string[] = [];
   const stops: string[] = [];
+  /** Every piece upload, finish and stop in the order the page sent them (`put:<seq>`, `finish`, `stop`). */
+  const order: string[] = [];
   page.on("request", (r) => {
     const p = new URL(r.url()).pathname;
     const piece = /^\/api\/meetings\/[^/]+\/pieces\/(\d+)$/.exec(p);
-    if (r.method() === "PUT" && piece) pieces.add(Number(piece[1]));
-    if (r.method() === "POST" && /^\/api\/meetings\/[^/]+\/finish$/.test(p))
+    if (r.method() === "PUT" && piece) {
+      pieces.add(Number(piece[1]));
+      order.push(`put:${piece[1]}`);
+    }
+    if (r.method() === "POST" && /^\/api\/meetings\/[^/]+\/finish$/.test(p)) {
       finishes.push(r.postData() ?? "");
-    if (r.method() === "POST" && /^\/api\/meetings\/[^/]+\/stop$/.test(p)) stops.push(r.postData() ?? "");
+      order.push("finish");
+    }
+    if (r.method() === "POST" && /^\/api\/meetings\/[^/]+\/stop$/.test(p)) {
+      stops.push(r.postData() ?? "");
+      order.push("stop");
+    }
   });
-  return { pieces, finishes, stops };
+  /** Uploads sent after the first finish (review r3: none, not even the last piece again). */
+  const putsAfterFinish = () => {
+    const at = order.indexOf("finish");
+    return at < 0 ? [] : order.slice(at + 1).filter((x) => x.startsWith("put:"));
+  };
+  return { pieces, finishes, stops, order, putsAfterFinish };
 }
 
 /**
@@ -229,6 +244,7 @@ test("tab + microphone: both sounds recorded; the tab closed — noted, the micr
   await releaseToDone(page, baseURL!);
   expect(sent.finishes).toHaveLength(1);
   expect(sent.stops).toEqual([]);
+  expect(sent.putsAfterFinish()).toEqual([]);
   const v = await (await page.request.get(`/api/meetings/${id}`)).json();
   expect(v).toMatchObject({ status: "done", errorCode: null, finalPass: "final" });
   expect(v.pieces.missing).toBe(0);
@@ -291,6 +307,10 @@ test("the tab alone: its sound recorded; the tab closed — the meeting finishes
   expect(Math.max(...sent.pieces)).toBe(open);
   expect(sent.finishes).toEqual([JSON.stringify({ lastSeq: open })]);
   expect(sent.stops).toEqual([]);
+  // In order (review r3): the open piece went up before the finish, and nothing at all after it.
+  expect(sent.order.indexOf(`put:${open}`)).toBeGreaterThanOrEqual(0);
+  expect(sent.order.indexOf(`put:${open}`)).toBeLessThan(sent.order.indexOf("finish"));
+  expect(sent.putsAfterFinish()).toEqual([]);
   // The line seen before is still there; the meeting ends the normal way, through stage ④ — and keeps it.
   const transcript = panel.getByTestId("meeting-transcript");
   await expect(transcript).toContainText(sentence);
@@ -301,4 +321,7 @@ test("the tab alone: its sound recorded; the tab closed — the meeting finishes
   expect(v.pieces.missing).toBe(0);
   await expect(panel.getByTestId("meeting-error")).toHaveText(TAB_LOST);
   expect(sent.stops).toEqual([]);
+  // Through to the minutes: still one finish, and no upload after it.
+  expect(sent.finishes).toHaveLength(1);
+  expect(sent.putsAfterFinish()).toEqual([]);
 });
