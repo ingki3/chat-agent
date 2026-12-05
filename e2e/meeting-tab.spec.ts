@@ -19,6 +19,8 @@ const TITLE = "MEETING-TAB-E2E";
  * the browser's own echo cancellation and gain control, 0.04–0.2 (microphone — lower on Linux CI than on macOS).
  */
 const SOUND = 0.01;
+/** The fake microphone's tone (playwright.config.ts) and the meeting tab's. */
+const TONES = { mic: 330, tab: 550 };
 const TAB_LOST = "회의 탭 공유가 끝나 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.";
 
 async function setSwitch(browser: Browser, baseURL: string, enabled: boolean) {
@@ -37,32 +39,42 @@ test.afterAll(async ({ browser, baseURL }) => {
 async function meetingTab(page: Page): Promise<Page> {
   const meet = await page.context().newPage();
   await meet.setContent(`<!doctype html><title>${TITLE}</title><p>meeting</p>`);
-  const state = await meet.evaluate(async () => {
+  const state = await meet.evaluate(async (tab) => {
     const ctx = new AudioContext();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.frequency.value = 550;
+    osc.frequency.value = tab;
     gain.gain.value = 0.3;
     osc.connect(gain).connect(ctx.destination);
     osc.start();
     await ctx.resume();
     (window as unknown as { keep: unknown }).keep = { ctx, osc };
     return ctx.state;
-  });
+  }, TONES.tab);
   expect(state).toBe("running");
   // The app's page in front again: a share is only asked for by the page that has the focus (else InvalidStateError).
   await page.bringToFront();
   return meet;
 }
 
+type Kept = { __pieces: Record<number, Blob>; __starts: number[] };
+
 /**
  * Every piece the page sends (its number), and its finish and stop requests, as the page sent them. The pieces' bodies
  * (Blobs, which the request events do not carry) are kept by the page itself: `fetch` wrapped before the app loads.
+ * Each piece's start is kept too (`MediaRecorder.start`, in order: piece n is the n-th start) — so a piece is known
+ * to have begun before or after a moment of the page's clock (review r1).
  */
 async function watch(page: Page) {
   await page.addInitScript(() => {
     const kept: Record<number, Blob> = {};
-    (window as unknown as { __pieces: Record<number, Blob> }).__pieces = kept;
+    const starts: number[] = [];
+    Object.assign(window, { __pieces: kept, __starts: starts });
+    const start = MediaRecorder.prototype.start;
+    MediaRecorder.prototype.start = function (this: MediaRecorder, ...args: [number?]) {
+      start.apply(this, args);
+      starts.push(performance.now());
+    };
     const real = window.fetch.bind(window);
     window.fetch = (input, init) => {
       const m = /\/api\/meetings\/[^/]+\/pieces\/(\d+)$/.exec(String(input));
@@ -84,19 +96,47 @@ async function watch(page: Page) {
   return { pieces, finishes, stops };
 }
 
-/** A sent piece decoded by the page itself (it plays on its own): its loudness (RMS) and length. */
-async function loudness(page: Page, seq: number): Promise<{ rms: number; seconds: number }> {
-  return page.evaluate(async (n) => {
-    const blob = (window as unknown as { __pieces: Record<number, Blob> }).__pieces[n];
-    if (!blob) throw new Error(`piece ${n} not kept`);
-    const ctx = new OfflineAudioContext(1, 1, 48_000);
-    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
-    const d = buf.getChannelData(0);
-    let sum = 0;
-    for (const v of d) sum += v * v;
-    return { rms: Math.sqrt(sum / d.length), seconds: buf.duration };
-  }, seq);
+/**
+ * A sent piece decoded by the page itself (it plays on its own): its loudness (RMS), length, and the amplitude of each
+ * source's tone in it (Goertzel) — the microphone's 330 Hz and the meeting tab's 550 Hz — so the source is told apart.
+ */
+async function loudness(
+  page: Page,
+  seq: number,
+): Promise<{ rms: number; seconds: number; mic: number; tab: number }> {
+  return page.evaluate(
+    async ({ n, tones }) => {
+      const blob = (window as unknown as Kept).__pieces[n];
+      if (!blob) throw new Error(`piece ${n} not kept`);
+      const ctx = new OfflineAudioContext(1, 1, 48_000);
+      const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+      const d = buf.getChannelData(0);
+      let sum = 0;
+      for (const v of d) sum += v * v;
+      const amplitude = (hz: number) => {
+        const k = 2 * Math.cos((2 * Math.PI * hz) / buf.sampleRate);
+        let a = 0;
+        let b = 0;
+        for (const x of d) {
+          const c = x + k * a - b;
+          b = a;
+          a = c;
+        }
+        return (2 * Math.sqrt(Math.max(0, a * a + b * b - k * a * b))) / d.length;
+      };
+      return {
+        rms: Math.sqrt(sum / d.length),
+        seconds: buf.duration,
+        mic: amplitude(tones.mic),
+        tab: amplitude(tones.tab),
+      };
+    },
+    { n: seq, tones: TONES },
+  );
 }
+
+/** Pieces started so far (the number of the one recording now), by the page's clock. */
+const startsOf = (page: Page) => page.evaluate(() => [...(window as unknown as Kept).__starts]);
 
 const level = async (page: Page, id: string) =>
   Number((await page.getByTestId(id).getAttribute("data-level")) ?? 0);
@@ -150,6 +190,10 @@ test("tab + microphone: both sounds recorded; the tab closed — noted, the micr
   const first = await loudness(page, 1);
   expect(first.seconds).toBeGreaterThan(1);
   expect(first.rms).toBeGreaterThan(SOUND);
+  // The tab's tone in the mix. (The microphone's is hardly in it while the tab plays without a pause: Chrome's echo
+  // cancellation — on for the microphone, lock L2 — takes the tab's playout as the far end and holds the microphone
+  // down, about 30 dB here. Its bar above, and the piece after the tab is gone below, show the microphone.)
+  expect(first.tab).toBeGreaterThan(SOUND);
 
   // The share ends (the meeting tab closed): the moment noted, the recording goes on with the microphone.
   await meet.close();
@@ -160,10 +204,24 @@ test("tab + microphone: both sounds recorded; the tab closed — noted, the micr
   await expect(panel.getByTestId("meeting-finish")).toBeVisible();
   await expect(panel.getByTestId("meeting-error")).toHaveCount(0);
   await expect.poll(() => level(page, "meeting-level-mic"), { timeout: 10_000 }).toBeGreaterThan(SOUND);
-  // A piece cut wholly after the tab was gone: sent, and still not silent (the microphone).
-  const after = Math.max(...sent.pieces) + 1;
+  // A piece that began only after the end was seen (review r1): sent, not silent — the microphone's tone, none of the
+  // tab's.
+  const seen = await page.evaluate(() => performance.now());
+  let after = 0;
+  await expect
+    .poll(
+      async () => {
+        after = (await startsOf(page)).findIndex((t) => t > seen) + 1;
+        return after;
+      },
+      { timeout: 30_000 },
+    )
+    .toBeGreaterThan(0);
   await expect.poll(() => sent.pieces.has(after), { timeout: 30_000 }).toBe(true);
-  expect((await loudness(page, after)).rms).toBeGreaterThan(SOUND);
+  const alone = await loudness(page, after);
+  expect(alone.rms).toBeGreaterThan(SOUND);
+  expect(alone.mic).toBeGreaterThan(SOUND);
+  expect(alone.tab).toBeLessThan(alone.mic / 10);
   await expect(lost).toHaveText(noted);
 
   // 회의 종료: the normal end, through stage ④ to the minutes.
@@ -207,24 +265,36 @@ test("the tab alone: its sound recorded; the tab closed — the meeting finishes
     .toBeGreaterThanOrEqual(1);
   const first = await loudness(page, 1);
   expect(first.rms).toBeGreaterThan(SOUND);
+  expect(first.tab).toBeGreaterThan(SOUND);
+  expect(first.mic).toBeLessThan(first.tab / 10);
 
+  // Before the share ends (review r1): a line already shown, and the piece being recorded — taken just after a piece
+  // began, far from the next one (4 s pieces on the e2e server), so it is the one open when the tab closes.
+  const sentence = await panel.getByTestId("meeting-line").first().locator("span").last().innerText();
+  expect(sentence).toContain("가짜 받아쓰기");
+  const before = (await startsOf(page)).length;
+  await page.waitForFunction((n) => (window as unknown as Kept).__starts.length > n, before, {
+    polling: "raf",
+  });
+  const open = (await startsOf(page)).length;
   // The share ends: the meeting finishes as by 회의 종료 — once, never stopped — and says why.
   await meet.close();
   await expect(panel.getByTestId("meeting-error")).toHaveText(TAB_LOST, { timeout: 20_000 });
   await expect(panel.getByTestId("meeting-finish")).toHaveCount(0);
   await expect(panel.getByTestId("meeting-tab-lost")).toHaveCount(0);
-  const last = Math.max(...sent.pieces);
-  const lines = await panel.getByTestId("meeting-line").count();
-  // Longer than a piece (4 s on the e2e server): nothing more is cut or sent.
+  // Longer than a piece: no piece after the open one was started or sent; its number is the finish's, once.
   await page.waitForTimeout(6_000);
-  expect(Math.max(...sent.pieces)).toBe(last);
-  expect(sent.finishes).toEqual([JSON.stringify({ lastSeq: last })]);
+  expect((await startsOf(page)).length).toBe(open);
+  expect(Math.max(...sent.pieces)).toBe(open);
+  expect(sent.finishes).toEqual([JSON.stringify({ lastSeq: open })]);
   expect(sent.stops).toEqual([]);
-  // The transcript is kept, and the meeting ends the normal way, through stage ④.
-  expect(await panel.getByTestId("meeting-line").count()).toBeGreaterThanOrEqual(lines);
+  // The line seen before is still there; the meeting ends the normal way, through stage ④ — and keeps it.
+  const transcript = panel.getByTestId("meeting-transcript");
+  await expect(transcript).toContainText(sentence);
   await releaseToDone(page, baseURL!);
+  await expect(transcript).toContainText(sentence);
   const v = await (await page.request.get(`/api/meetings/${id}`)).json();
-  expect(v).toMatchObject({ status: "done", errorCode: null, expectedLastSeq: last });
+  expect(v).toMatchObject({ status: "done", errorCode: null, expectedLastSeq: open });
   expect(v.pieces.missing).toBe(0);
   await expect(panel.getByTestId("meeting-error")).toHaveText(TAB_LOST);
   expect(sent.stops).toEqual([]);

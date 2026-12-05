@@ -38,12 +38,25 @@ export type RecorderState = {
   source: SourceMode;
   /** Tab + microphone: when the tab's sound ended (its first end; the recording went on), or null. */
   tabLostAt: number | null;
+  /**
+   * The server's code for the stop this tab itself sent (`meeting_upload_failed`, `meeting_mic_lost`), or null: a
+   * stopped meeting with any other code was stopped by someone else, and that reason is the one shown (review r1 P2).
+   */
+  stoppedAs: string | null;
 };
 
 /**
  * The page's own end codes (#277, lock L1: never sent, the server's codes unchanged) — shown only once the meeting's
  * normal finish was taken (review R7).
  */
+/**
+ * The page's own failure codes (#277 tab modes, never sent — the server is told `mic_lost` as before): shown while
+ * this tab's recording failed and the server gave no other reason (review r1 P3).
+ */
+export const WEB_FAIL_TEXT: Record<string, string> = {
+  meeting_last_data_lost: "마지막 녹음 데이터를 받지 못해 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.",
+};
+
 export const WEB_END_TEXT: Record<string, string> = {
   meeting_tab_lost: "회의 탭 공유가 끝나 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.",
   meeting_capture_failed: "녹음 입력에 문제가 생겨 녹음을 마쳤어요. 받아쓴 내용은 남아 있어요.",
@@ -123,6 +136,7 @@ class Recording {
       closedAt: null,
       source: capture?.mode ?? "mic",
       tabLostAt: null,
+      stoppedAs: null,
     };
     if (!capture) {
       // Microphone mode: as before (lock L2).
@@ -303,7 +317,12 @@ class Recording {
       // already stopped
     }
     this.release();
-    this.set({ phase: "failed", endCode: "meeting_upload_failed", closedAt: this.s.closedAt ?? Date.now() });
+    this.set({
+      phase: "failed",
+      endCode: "meeting_upload_failed",
+      closedAt: this.s.closedAt ?? Date.now(),
+      stoppedAs: "meeting_upload_failed",
+    });
     void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
   }
 
@@ -339,7 +358,9 @@ class Recording {
       this.release();
       if (!this.failed && !this.abandoned) {
         this.failed = true;
-        this.set({ phase: "failed", endCode: "meeting_mic_lost" });
+        // The server is told `mic_lost` in every mode (its reasons are fixed); the tab modes say what happened.
+        const code = this.s.source === "mic" ? "meeting_mic_lost" : "meeting_last_data_lost";
+        this.set({ phase: "failed", endCode: code, stoppedAs: "meeting_mic_lost" });
         void meetingsApi.stop(this.o.conversationId, "mic_lost").catch(() => {});
       }
       return;
@@ -357,7 +378,7 @@ class Recording {
     } catch {
       // The page's own end words are for a finish that was taken (review R7): a refused one says why it failed.
       const code = this.s.endCode && !WEB_END_TEXT[this.s.endCode] ? this.s.endCode : "meeting_upload_failed";
-      this.set({ phase: "failed", endCode: code });
+      this.set({ phase: "failed", endCode: code, stoppedAs: "meeting_upload_failed" });
       void meetingsApi.stop(this.o.conversationId, "upload_failed").catch(() => {});
     }
   }
@@ -388,7 +409,8 @@ class Recording {
     clearTimeout(this.timer);
     for (const t of this.limitTimers) clearTimeout(t);
     this.limitTimers = [];
-    const tracks = this.stream?.getTracks() ?? [];
+    // The microphone mode's raw stream is stopped here; a capture's tracks (the mix's too) only by the capture itself.
+    const tracks = capture ? [] : (this.stream?.getTracks() ?? []);
     this.stream = null;
     for (const t of tracks) t.stop();
     capture?.close();

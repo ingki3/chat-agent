@@ -111,16 +111,6 @@ export function tabAudioSupport(): string | null {
   }
 }
 
-const stopAll = (s: MediaStream | null | undefined) => {
-  for (const t of s?.getTracks() ?? []) {
-    try {
-      t.stop();
-    } catch {
-      // already stopped
-    }
-  }
-};
-
 const rms = (a: AnalyserNode, buf: Float32Array<ArrayBuffer>): number | null => {
   try {
     a.getFloatTimeDomainData(buf);
@@ -158,16 +148,35 @@ export async function openCapture(mode: TabMode, env: Env = browserEnv()): Promi
       e instanceof Error && e.name === "NotAllowedError" ? "cancelled" : "capture_failed",
     );
   }
+  // Everything opened from here on is this capture's alone (review r1 P2): the share's tracks, the microphone's, the
+  // mix's destination and the context — stopped and closed by `shut`, once each, whether the start fails or the
+  // recording ends (the recorder never stops the mix's track itself).
   let mic: MediaStream | null = null;
   let ctx: AudioContext | null = null;
-  const fail = (kind: CaptureFailure): never => {
-    stopAll(display);
-    stopAll(mic);
+  let dest: MediaStreamAudioDestinationNode | null = null;
+  let shut = false;
+  const stopped = new Set<MediaStreamTrack>();
+  const stop = (t: MediaStreamTrack) => {
+    if (stopped.has(t)) return;
+    stopped.add(t);
+    try {
+      t.stop();
+    } catch {
+      // already stopped
+    }
+  };
+  const close = () => {
+    if (shut) return;
+    shut = true;
+    for (const s of [display, mic, dest?.stream]) for (const t of s?.getTracks() ?? []) stop(t);
     try {
       void ctx?.close().catch(() => {});
     } catch {
-      // nothing to close
+      // a context that cannot close changes nothing more
     }
+  };
+  const fail = (kind: CaptureFailure): never => {
+    close();
     throw new CaptureError(kind);
   };
   // Lock L4: a browser tab with its sound only. A window, a screen, a share without sound — or without video, so no
@@ -180,7 +189,7 @@ export async function openCapture(mode: TabMode, env: Env = browserEnv()): Promi
     tab = display.getAudioTracks()[0];
     if (surface !== "browser" || !tab) return fail("no_tab_audio");
     // The video is never needed: stopped at once (stage ①: the sound goes on).
-    for (const v of display.getVideoTracks()) v.stop();
+    for (const v of display.getVideoTracks()) stop(v);
   } catch (e) {
     if (e instanceof CaptureError) throw e;
     return fail("capture_failed");
@@ -193,15 +202,15 @@ export async function openCapture(mode: TabMode, env: Env = browserEnv()): Promi
     }
   }
   try {
-    ctx = new env.AudioContext();
-    const dest = ctx.createMediaStreamDestination();
+    const c = (ctx = new env.AudioContext());
+    const out = (dest = c.createMediaStreamDestination());
     const tap = (s: MediaStream) => {
-      const src = ctx!.createMediaStreamSource(s);
-      const gain = ctx!.createGain();
+      const src = c.createMediaStreamSource(s);
+      const gain = c.createGain();
       gain.gain.value = 1;
       src.connect(gain);
-      gain.connect(dest);
-      const analyser = ctx!.createAnalyser();
+      gain.connect(out);
+      const analyser = c.createAnalyser();
       analyser.fftSize = 1024;
       gain.connect(analyser);
       return { analyser, buf: new Float32Array(analyser.fftSize) };
@@ -211,35 +220,21 @@ export async function openCapture(mode: TabMode, env: Env = browserEnv()): Promi
     // Started now; it may not be allowed to (the click was a while ago — review R8): then no meeting is made.
     let wait: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
-      ctx.resume().catch(() => {}),
+      c.resume().catch(() => {}),
       new Promise<void>((r) => (wait = setTimeout(r, env.resumeMs ?? RESUME_MS))),
     ]);
     clearTimeout(wait);
-    if (ctx.state !== "running") return fail("capture_failed");
-    let closed = false;
-    const own = ctx;
-    const micStream = mic;
+    if (c.state !== "running") return fail("capture_failed");
     return {
       mode,
-      stream: dest.stream,
-      mic: micStream?.getAudioTracks()[0] ?? null,
+      stream: out.stream,
+      mic: mic?.getAudioTracks()[0] ?? null,
       tab,
       levels: () =>
-        closed
+        shut
           ? { mic: null, tab: null }
           : { mic: micTap ? rms(micTap.analyser, micTap.buf) : null, tab: rms(tabTap.analyser, tabTap.buf) },
-      close: () => {
-        if (closed) return;
-        closed = true;
-        stopAll(display);
-        stopAll(micStream);
-        stopAll(dest.stream);
-        try {
-          void own.close().catch(() => {});
-        } catch {
-          // a context that cannot close changes nothing more
-        }
-      },
+      close,
     };
   } catch (e) {
     if (e instanceof CaptureError) throw e;

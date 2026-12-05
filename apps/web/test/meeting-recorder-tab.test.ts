@@ -288,26 +288,36 @@ it("review R1: a microphone already ended at the handover stops the meeting as a
   expect(f.close).toHaveBeenCalledTimes(1);
 });
 
-it("review R3: every way a tab recording ends closes its capture exactly once", async () => {
+it("review R3: every way a tab recording ends closes its capture exactly once — each track stopped once", async () => {
   fake();
   const { recorder } = await import("../src/meeting/recorder.js");
-  const closes: Record<string, number> = {};
+  // The capture's close, and the stops of the mix's and the tab's tracks: the recorder never stops the mix's track
+  // itself — only the capture does, once (review r1 P2).
+  const once = (x: ReturnType<typeof capture>) => [
+    x.close.mock.calls.length,
+    x.mix.stop.mock.calls.length,
+    x.tab.stop.mock.calls.length,
+  ];
+  const closes: Record<string, number[]> = {};
   // The limit.
   recorders();
   let f = capture("tab_mic");
   recorder.begin(f.cap, opts("limit", { pieceSeconds: 30, maxSeconds: 60 }));
   await vi.advanceTimersByTimeAsync(60_100);
   await waitFor(() => recorder.snapshot()?.phase === "done", "limit done");
-  closes.limit = f.close.mock.calls.length;
+  closes.limit = once(f);
   // An upload that keeps failing (a permanent refusal).
   calls.upload.mockRejectedValueOnce(new ApiError(400));
   f = capture("tab");
   recorder.begin(f.cap, opts("upload"));
   await vi.advanceTimersByTimeAsync(30_100);
   await waitFor(() => recorder.snapshot()?.phase === "failed", "upload failed");
-  expect(recorder.snapshot()!.endCode).toBe("meeting_upload_failed");
+  expect(recorder.snapshot()).toMatchObject({
+    endCode: "meeting_upload_failed",
+    stoppedAs: "meeting_upload_failed",
+  });
   await vi.advanceTimersByTimeAsync(100);
-  closes.upload = f.close.mock.calls.length;
+  closes.upload = once(f);
   // The last piece's data never coming.
   recorders({ silent: true });
   f = capture("tab");
@@ -315,8 +325,14 @@ it("review R3: every way a tab recording ends closes its capture exactly once", 
   const p = recorder.finish();
   await vi.advanceTimersByTimeAsync(3_100);
   await p;
-  expect(recorder.snapshot()).toMatchObject({ phase: "failed", endCode: "meeting_mic_lost" });
-  closes.lastData = f.close.mock.calls.length;
+  // Review r1 P3: the server is told `mic_lost` as before; the tab mode's own words name no microphone.
+  expect(recorder.snapshot()).toMatchObject({
+    phase: "failed",
+    endCode: "meeting_last_data_lost",
+    stoppedAs: "meeting_mic_lost",
+  });
+  expect(calls.stop).toHaveBeenCalledWith("silent", "mic_lost");
+  closes.lastData = once(f);
   // Replaced.
   recorders();
   f = capture("tab_mic");
@@ -324,13 +340,14 @@ it("review R3: every way a tab recording ends closes its capture exactly once", 
   const next = capture("tab");
   recorder.begin(next.cap, opts("new"));
   await vi.advanceTimersByTimeAsync(100);
-  closes.replaced = f.close.mock.calls.length;
+  closes.replaced = once(f);
   // 회의 종료 (two `release()` calls on the way: the last data in hand, then everything sent).
   const q = recorder.finish();
   await vi.advanceTimersByTimeAsync(100);
   await q;
-  closes.button = next.close.mock.calls.length;
-  expect(closes).toEqual({ limit: 1, upload: 1, lastData: 1, replaced: 1, button: 1 });
+  closes.button = once(next);
+  const all = [1, 1, 1];
+  expect(closes).toEqual({ limit: all, upload: all, lastData: all, replaced: all, button: all });
 });
 
 it("review R3: a recorder that cannot start ends the meeting the way a failed start does — tab or microphone", async () => {
@@ -391,7 +408,10 @@ it("review R7: a refused finish never keeps the page's own end code — it says 
   f.tab.end();
   await vi.advanceTimersByTimeAsync(100);
   await waitFor(() => recorder.snapshot()?.phase === "failed", "failed");
-  expect(recorder.snapshot()!.endCode).toBe("meeting_upload_failed");
+  expect(recorder.snapshot()).toMatchObject({
+    endCode: "meeting_upload_failed",
+    stoppedAs: "meeting_upload_failed",
+  });
   expect(calls.stop).toHaveBeenCalledWith("rf", "upload_failed");
   expect(f.close).toHaveBeenCalledTimes(1);
 });

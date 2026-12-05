@@ -17,7 +17,7 @@ import {
 import { errorText, meetingsApi } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
 import { onStreamOpen } from "../build-version.js";
-import { recorder, unsupportedReason, WEB_END_TEXT, type RecorderState } from "./recorder.js";
+import { recorder, unsupportedReason, WEB_END_TEXT, WEB_FAIL_TEXT, type RecorderState } from "./recorder.js";
 import {
   CAPTURE_FAILURE_TEXT,
   CaptureError,
@@ -352,24 +352,36 @@ export const tabLostText = (r: Pick<RecorderState, "startedAt" | "tabLostAt"> | 
 /**
  * The code the panel words (review R7): this tab's recording's own code first — but the page's own end codes
  * (`WEB_END_TEXT`, never sent) only once its normal finish was taken and the server did not stop or fail it; otherwise
- * the server's.
+ * the server's. A tab recording (#277, review r1 P2) also yields to the server's reason for a stopped or failed
+ * meeting — unless that is the stop this tab sent itself; the microphone mode keeps its order (lock L2).
  */
 export function endText(
-  mine: Pick<RecorderState, "phase" | "endCode"> | null,
+  mine:
+    (Pick<RecorderState, "phase" | "endCode"> & Partial<Pick<RecorderState, "source" | "stoppedAs">>) | null,
   v: Pick<MeetingView, "status" | "errorCode"> | undefined,
 ): string | null {
   const local = mine?.endCode ?? null;
-  const web = local !== null && WEB_END_TEXT[local] ? local : null;
-  const code = web ? (v?.errorCode ?? null) : (local ?? v?.errorCode ?? null);
+  const web = local !== null && (WEB_END_TEXT[local] || WEB_FAIL_TEXT[local]) ? local : null;
+  const tabMode = mine?.source === "tab" || mine?.source === "tab_mic";
+  const server =
+    tabMode &&
+    (v?.status === "stopped" || v?.status === "failed") &&
+    v.errorCode &&
+    v.errorCode !== mine?.stoppedAs
+      ? v.errorCode
+      : null;
+  const code = server ?? (web ? (v?.errorCode ?? null) : (local ?? v?.errorCode ?? null));
   // A piece's own code that stopped the meeting (a local transcription failure): said as the meeting's stop. Failed
   // minutes (stage ④): why, in the words for the minutes.
   if (v?.status === "failed")
     return MEETING_FAILED_TEXT[code ?? ""] ?? MEETING_FAILED_TEXT.meeting_minutes_failed!;
+  // This tab's own failure (#277 tab modes), its stop being the one the server shows.
+  if (!server && web && WEB_FAIL_TEXT[web] && mine?.phase === "failed") return WEB_FAIL_TEXT[web];
   if (code && MEETING_CODE_TEXT[code])
     return v?.status === "stopped" && !MEETING_CODE_TEXT[code].includes("멈췄")
       ? `${MEETING_CODE_TEXT[code]} — 회의를 멈췄어요. 받아쓴 내용은 남아 있어요.`
       : MEETING_CODE_TEXT[code];
-  if (web && mine?.phase === "done" && v?.status !== "stopped") return WEB_END_TEXT[web]!;
+  if (web && WEB_END_TEXT[web] && mine?.phase === "done" && v?.status !== "stopped") return WEB_END_TEXT[web];
   return null;
 }
 

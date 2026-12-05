@@ -139,6 +139,14 @@ function env(o: Opt = {}) {
     gains,
   };
 }
+/** How often each track was stopped and the context closed (review r1 P2: exactly once each, on every path). */
+const stops = (f: ReturnType<typeof env>) => ({
+  video: f.video.stop.mock.calls.length,
+  tab: f.tabAudio.stop.mock.calls.length,
+  mic: f.micTrack.stop.mock.calls.length,
+  dest: f.destTrack.stop.mock.calls.length,
+  ctx: f.contexts.map((c) => c.close.mock.calls.length),
+});
 const kindOf = async (p: Promise<unknown>) => {
   try {
     await p;
@@ -176,7 +184,7 @@ it("lock L4: a window, a screen, a share without sound or without video is refus
   ] as Opt[]) {
     const f = env(o);
     expect(await kindOf(openCapture("tab_mic", f.e))).toBe("no_tab_audio");
-    for (const t of f.display.getTracks()) expect(t.stop).toHaveBeenCalled();
+    for (const t of f.display.getTracks()) expect(t.stop).toHaveBeenCalledTimes(1);
     // Nothing else asked for, nothing made: another choice may follow.
     expect(f.media.getUserMedia).not.toHaveBeenCalled();
     expect(f.contexts).toHaveLength(0);
@@ -191,21 +199,19 @@ it("review R8: a cancelled or refused share, another share failure, a refused mi
   // The microphone refused after the share: the share's tracks stopped too, nothing made.
   f = env({ mic: new DOMException("no", "NotAllowedError") });
   expect(await kindOf(openCapture("tab_mic", f.e))).toBe("mic_denied");
-  expect(f.tabAudio.stop).toHaveBeenCalled();
-  expect(f.video.stop).toHaveBeenCalled();
-  expect(f.contexts).toHaveLength(0);
-  // The context never runs (no user activation left): everything closed, the context too.
+  expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 0, dest: 0, ctx: [] });
+  // The context never runs (no user activation left — the 3 s wait): every track once, the mix's destination too,
+  // and the context closed (review r1 P2).
   f = env({ running: false });
   expect(await kindOf(openCapture("tab_mic", f.e))).toBe("capture_failed");
-  expect(f.tabAudio.stop).toHaveBeenCalled();
-  expect(f.micTrack.stop).toHaveBeenCalled();
-  expect(f.contexts[0]!.close).toHaveBeenCalledTimes(1);
-  // The mix cannot be built.
+  expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 1, dest: 1, ctx: [1] });
+  f = env({ running: false });
+  expect(await kindOf(openCapture("tab", f.e))).toBe("capture_failed");
+  expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 0, dest: 1, ctx: [1] });
+  // The mix cannot be built (its destination already made).
   f = env({ throwIn: "source" });
   expect(await kindOf(openCapture("tab_mic", f.e))).toBe("capture_failed");
-  expect(f.tabAudio.stop).toHaveBeenCalled();
-  expect(f.micTrack.stop).toHaveBeenCalled();
-  expect(f.contexts[0]!.close).toHaveBeenCalledTimes(1);
+  expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 1, dest: 1, ctx: [1] });
 });
 
 it("tab + microphone: the share first, the video stopped at once, both sources mixed at 1.0; closed once", async () => {
@@ -241,8 +247,8 @@ it("tab + microphone: the share first, the video stopped at once, both sources m
   expect(c.levels()).toEqual({ mic: 0.25, tab: 0.25 });
   c.close();
   c.close();
-  for (const t of [f.tabAudio, f.micTrack, f.destTrack]) expect(t.stop).toHaveBeenCalledTimes(1);
-  expect(f.contexts[0]!.close).toHaveBeenCalledTimes(1);
+  // Every track once — the video stopped at the start is not stopped again — and the context closed once.
+  expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 1, dest: 1, ctx: [1] });
   expect(c.levels()).toEqual({ mic: null, tab: null });
 });
 
@@ -253,6 +259,10 @@ it("the tab alone: no microphone asked for, one source", async () => {
   expect(f.contexts[0]!.sources).toEqual([f.display]);
   expect(c.mic).toBeNull();
   expect(c.levels()).toEqual({ mic: null, tab: 0.25 });
+  expect(stops(f)).toEqual({ video: 1, tab: 0, mic: 0, dest: 0, ctx: [0] });
+  c.close();
+  c.close();
+  expect(stops(f)).toEqual({ video: 1, tab: 1, mic: 0, dest: 1, ctx: [1] });
 });
 
 it("review R4/R10: the microphone mode is the raw stream, echo cancellation on, no share ever asked for", async () => {
@@ -390,9 +400,10 @@ it("review R9: the tab's end as accumulated minutes and two-digit seconds", asyn
 
 it("review R7: the page's own end words only for a finish that was taken; any failure's reason first", async () => {
   const { endText } = await import("../src/meeting/Meeting.js");
-  const { WEB_END_TEXT } = await import("../src/meeting/recorder.js");
+  const { WEB_END_TEXT, WEB_FAIL_TEXT } = await import("../src/meeting/recorder.js");
   const tabLost = WEB_END_TEXT.meeting_tab_lost!;
-  const mine = (phase: string, endCode: string | null) => ({ phase, endCode }) as never;
+  const mine = (phase: string, endCode: string | null, source = "tab", stoppedAs: string | null = null) =>
+    ({ phase, endCode, source, stoppedAs }) as never;
   const v = (status: string, errorCode: string | null = null) => ({ status, errorCode }) as never;
   // Taken: the words, while the server ends it and after.
   for (const s of ["finishing", "ended", "finalizing", "done"])
@@ -403,9 +414,39 @@ it("review R7: the page's own end words only for a finish that was taken; any fa
   // Not yet taken: nothing.
   expect(endText(mine("finishing", "meeting_tab_lost"), v("recording"))).toBeNull();
   // The finish refused (the recorder says the sending failed — see meeting-recorder-tab.test.ts).
-  expect(endText(mine("failed", "meeting_upload_failed"), v("stopped", "meeting_upload_failed"))).toContain(
-    "녹음 조각을 계속 보내지 못해",
-  );
+  expect(
+    endText(
+      mine("failed", "meeting_upload_failed", "tab", "meeting_upload_failed"),
+      v("stopped", "meeting_upload_failed"),
+    ),
+  ).toContain("녹음 조각을 계속 보내지 못해");
+  // Review r1 P2: another tab stopped the meeting first, so this tab's last upload or finish was refused — the
+  // server's reason, not this tab's sending failure (the local and the server's codes differ).
+  for (const source of ["tab", "tab_mic"]) {
+    const refused = mine("failed", "meeting_upload_failed", source, "meeting_upload_failed");
+    expect(endText(refused, v("stopped", "meeting_stopped_by_user"))).toContain("녹음을 중단했어요.");
+    expect(endText(refused, v("stopped", "meeting_switched_off"))).toContain("관리자가 회의록 모드를 꺼서");
+    // While the server's answer has not come yet: this tab's own reason.
+    expect(endText(refused, v("recording"))).toContain("녹음 조각을 계속 보내지 못해");
+  }
+  // The microphone mode keeps its order (lock L2): its own code first, as before #277.
+  expect(
+    endText(
+      mine("failed", "meeting_upload_failed", "mic", "meeting_upload_failed"),
+      v("stopped", "meeting_stopped_by_user"),
+    ),
+  ).toContain("녹음 조각을 계속 보내지 못해");
+  // Review r1 P3: the last data never came in a tab mode — the page's own words (no microphone named), while the
+  // server shows the `mic_lost` stop this tab sent; any other server reason wins.
+  const lastData = WEB_FAIL_TEXT.meeting_last_data_lost!;
+  expect(lastData).not.toContain("마이크");
+  const timedOut = mine("failed", "meeting_last_data_lost", "tab", "meeting_mic_lost");
+  expect(endText(timedOut, v("recording"))).toBe(lastData);
+  expect(endText(timedOut, v("stopped", "meeting_mic_lost"))).toBe(lastData);
+  expect(endText(timedOut, v("stopped", "meeting_idle"))).toContain("녹음 조각이 한동안 오지 않아");
+  expect(
+    endText(mine("failed", "meeting_mic_lost", "mic", "meeting_mic_lost"), v("stopped", "meeting_mic_lost")),
+  ).toContain("마이크 연결이 끊겨");
   // The server stopped it: its reason, never ours.
   expect(endText(mine("done", "meeting_tab_lost"), v("stopped", "meeting_idle"))).toContain(
     "녹음 조각이 한동안 오지 않아",
@@ -416,7 +457,7 @@ it("review R7: the page's own end words only for a finish that was taken; any fa
     "회의록을 만들지 못했어요. 받아쓴 내용은 남아 있어요.",
   );
   // The microphone mode as before: its own code first.
-  expect(endText(mine("done", "meeting_mic_lost"), v("ended"))).toContain("마이크 연결이 끊겨");
+  expect(endText(mine("done", "meeting_mic_lost", "mic"), v("ended"))).toContain("마이크 연결이 끊겨");
   expect(endText(null, v("stopped", "meeting_idle"))).toContain("녹음 조각이 한동안 오지 않아");
 });
 
