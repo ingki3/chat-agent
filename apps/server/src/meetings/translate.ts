@@ -369,6 +369,21 @@ export function remaskTranslationRows(
 /** Lines whose translation is the meeting's (text, or pending/failed) — the display field, keyed `seq.index`. */
 export type TranslationDisplay = Map<string, MeetingLineTranslation>;
 
+/**
+ * The one verdict on a meeting's translation (PR #289 RB1): `off` (never turned on), `halted` (why — for good: a stop,
+ * the switch, a restart, the owner's account or permission; until turned on again: its destination is not its
+ * approval, or Haiku or its effort is not allowed there), or `active` — where its runs go now (`dest`, the approval
+ * it must match) and whether a batch may go now (`access`: sendable, or only a usage limit — the one passing state).
+ */
+type Verdict =
+  { state: "off" } | { state: "halted"; reason: string } | { state: "active"; dest: Ok; access: Access };
+
+/** Halts lifted only by turning translation on again (PUT) — the others are for good. */
+const REAPPROVABLE: ReadonlySet<string> = new Set([
+  "meeting_translation_connection",
+  "meeting_translation_model",
+]);
+
 export class MeetingTranslator {
   private readonly limits: TranslationLimits;
   /** Meetings this process translates (made with a target, or given one): a restart forgets them. */
@@ -378,31 +393,34 @@ export class MeetingTranslator {
   /** Per meeting: raised whenever what was sent may no longer be right — a job (or kept answer) of an older one is dropped. */
   private readonly gens = new Map<string, number>();
   /**
-   * The approval epoch (RA3): raised by every change of where runs may go — a meeting's settings saved, a connection
-   * added, removed or its credential changed, a permission or a runtime policy changed. A batch (or a kept answer) of
-   * an older epoch is dropped, whatever the destination reads now. One for the whole server (stricter than one per
-   * meeting: a change anywhere is judged again everywhere).
+   * The approval epoch (RA3): raised by every change of where runs may go. A batch (or a kept answer) of an older
+   * epoch is dropped, whatever the destination reads now. One for the whole server.
    */
   private epoch = 0;
+  /**
+   * Halts decided but not written yet (RB2): judged as written (every check reads the column OR this), their write
+   * tried again on every pass until it succeeds. `revoke`: every approval goes too.
+   */
+  private readonly intents = new Map<string, { reason: string; revoke: boolean }>();
   /** Per meeting: the state last found with nothing to do (looked at again only once it changed). */
   private readonly idleAt = new Map<string, string>();
   /**
-   * Per meeting and tries key: batches sent for it (and when), counted in memory as they go — the tries' limit and
-   * wait hold even while the database cannot record them. A line's count goes once its translation is stored, and a
-   * batch dropped because its input or approvals changed counts for none of its lines (RA6).
+   * Per meeting and tries key: batches sent for it (and when), counted in memory as they go. A line's count goes once
+   * its translation is stored; a batch dropped because its input or approvals changed counts for none (RA6).
    */
   private readonly sent = new Map<string, Map<string, { n: number; at: number }>>();
-  /** Per meeting: an answer whose write failed — only its write is tried again (P2). */
+  /** Per meeting: an answer whose write failed — only its write is tried again. */
   private readonly unsaved = new Map<string, Unsaved>();
   /**
-   * Usage limits the runtime answered (RA7), per connection (or per meeting where there is none): their scope and
-   * absolute end, computed once by the common rule — the same values the database record gets.
+   * Usage limits the runtime answered (RA7), per connection and credential (`<id>|<base version>`, RB1: a replaced key
+   * has none of them) — or per meeting where there is no connection: their scope and absolute end, computed once.
    */
   private readonly limitedConn = new Map<string, { scope: string; until: number }[]>();
   private readonly limitedHere = new Map<string, { scope: string; until: number }>();
-  /** Limits answered whose record could not be written yet: written again on the next passes. */
+  /** Limits answered whose record could not be written yet: written again on the next passes (same credential). */
   private readonly limitWrites: {
     connectionId: string;
+    base: number | null;
     scope: string;
     until: number;
     at: number;
@@ -419,14 +437,6 @@ export class MeetingTranslator {
 
   // ---- where a batch goes (RA1, RA2) ----
 
-  private denied(e: unknown): Fail {
-    if (!(e instanceof RunAccessDenied)) throw e;
-    return {
-      ok: false,
-      code: e.code.startsWith("connection") ? "meeting_translation_connection" : "meeting_translation_model",
-    };
-  }
-
   /** The Claude adapter with Haiku 5.5 in its catalogue. */
   private claude(): { adapter: RuntimeAdapter; haiku: ModelCapability } | Fail {
     const adapter = this.deps.registry.get("claude-code");
@@ -436,16 +446,36 @@ export class MeetingTranslator {
     return { adapter, haiku };
   }
 
-  /** Haiku (and, for a job, its effort) for this user on exactly this connection (null: none needed), or why not. */
-  private onConnection(
+  /**
+   * The destination's identity (RB1 step 1), apart from any limit or Haiku policy: where a run of this meeting (or of
+   * one about to be made with these settings) goes now — the minutes' own decision (RA1) — its runtime, connection
+   * and credential version. Undefined: none can be decided.
+   */
+  private identity(
+    userId: string,
+    where: { conversationId?: string; settings?: ChatSettings | null },
+  ): Extract<Destination, { runtime: string }> | { policy: true } | undefined {
+    try {
+      const d = this.deps.destination({ userId, ...where });
+      if (!("error" in d)) return d;
+      // The policy refused a model or an effort: that is the policy's answer, not another destination (RB1).
+      return d.error === "model_not_allowed" || d.error === "effort_not_allowed"
+        ? { policy: true }
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Haiku (and a job's effort) for this user on exactly that connection — the policy (RB1 step 3), or why not. */
+  private haikuOn(
     userId: string,
     adapter: RuntimeAdapter,
-    connectionId: string | null,
-    useShared: boolean,
+    d: { connectionId: string | null; useShared: boolean },
     effort?: string | null,
   ): Access {
     const caps = adapter.capabilities();
-    if (caps.needsConnection && !connectionId) return { ok: false, code: "meeting_translation_connection" };
+    if (caps.needsConnection && !d.connectionId) return { ok: false, code: "meeting_translation_connection" };
     const resolve = this.deps.resolve;
     if (!resolve) {
       const haiku = caps.models.find((m) => m.id === MEETING_TRANSLATION_MODEL)!;
@@ -454,7 +484,7 @@ export class MeetingTranslator {
         adapter,
         model: haiku.id,
         effort: effort ?? haiku.defaultEffort ?? haiku.efforts[0] ?? null,
-        connectionId,
+        connectionId: d.connectionId,
         connectionVersion: null,
       };
     }
@@ -466,18 +496,22 @@ export class MeetingTranslator {
         capabilities: caps,
         requested: {
           model: MEETING_TRANSLATION_MODEL,
-          // A job's own effort: refused when the policy no longer allows it.
           ...(effort ? { effort } : {}),
-          ...(connectionId ? { connectionId } : {}),
-          ...(useShared ? { useShared: true } : {}),
+          ...(d.connectionId ? { connectionId: d.connectionId } : {}),
+          ...(d.useShared ? { useShared: true } : {}),
         },
         current: { model: null, effort: null },
       });
     } catch (e) {
-      return this.denied(e);
+      if (!(e instanceof RunAccessDenied)) throw e;
+      return {
+        ok: false,
+        code: e.code.startsWith("connection")
+          ? "meeting_translation_connection"
+          : "meeting_translation_model",
+      };
     }
-    // On that very connection, or not at all (never another one).
-    if ((h.connectionId ?? null) !== connectionId)
+    if ((h.connectionId ?? null) !== (d.connectionId ?? null))
       return { ok: false, code: "meeting_translation_connection" };
     return {
       ok: true,
@@ -489,25 +523,32 @@ export class MeetingTranslator {
     };
   }
 
+  /** A connection's credential identity: its base version (refreshed tokens of one login share it — RA2, RB1). */
+  private baseOf(connectionId: string | null): number | null {
+    if (!connectionId) return null;
+    return this.deps.credential?.(connectionId)?.baseVersion ?? null;
+  }
+
   /**
-   * Haiku's usage limit on that connection (RA7): the store's record, or one answered here and held in memory (the
-   * same absolute end) — or, without a connection, this meeting's. It passes by itself.
+   * Haiku's usage limit (RA7, RB1 — the one passing state): the store's record on that connection, or one answered
+   * here for that connection and credential (a replaced key has none) — or, without a connection, this meeting's.
    */
   private limitedOn(connectionId: string | null, meetingId?: string): boolean {
     const now = this.host.now();
     const live = (l: { scope: string; until: number } | undefined) =>
       !!l && l.until > now && limitApplies(l.scope, MEETING_TRANSLATION_MODEL);
     if (connectionId) {
-      if ((this.limitedConn.get(connectionId) ?? []).some(live)) return true;
+      if ((this.limitedConn.get(`${connectionId}|${this.baseOf(connectionId)}`) ?? []).some(live))
+        return true;
       return (this.deps.limitedUntil?.(connectionId, MEETING_TRANSLATION_MODEL) ?? null) !== null;
     }
     return meetingId !== undefined && live(this.limitedHere.get(meetingId));
   }
 
   /**
-   * RA1: where this user's meeting would send a batch now — the destination its runs get (the very decision of its
-   * minutes' run: its conversation, or settings for one about to be made), on the Claude runtime only, with Haiku
-   * 5.5 (and a job's effort) allowed on that connection and no usage limit there. Nothing else decides it.
+   * Whether translation could be approved now for this user's meeting (or one about to be made with these
+   * settings): the destination on Claude, Haiku 5.5 (and an effort) allowed there, no usage limit. The approval it
+   * answers is that destination (its connection and credential version).
    */
   access(
     userId: string,
@@ -516,21 +557,11 @@ export class MeetingTranslator {
   ): Access {
     const c = this.claude();
     if ("ok" in c) return c;
-    let d: Destination;
-    try {
-      d = this.deps.destination({ userId, ...where });
-    } catch (e) {
-      return this.denied(e);
-    }
-    if ("error" in d)
-      return {
-        ok: false,
-        code: d.error.startsWith("connection")
-          ? "meeting_translation_connection"
-          : "meeting_translation_runtime",
-      };
+    const d = this.identity(userId, where);
+    if (d && "policy" in d) return { ok: false, code: "meeting_translation_model" };
+    if (!d) return { ok: false, code: "meeting_translation_runtime" };
     if (d.runtime !== "claude-code") return { ok: false, code: "meeting_translation_runtime" };
-    const h = this.onConnection(userId, c.adapter, d.connectionId, d.useShared, effort);
+    const h = this.haikuOn(userId, c.adapter, d, effort);
     if (!h.ok) return h;
     if (this.limitedOn(h.connectionId, where.conversationId))
       return { ok: false, code: "meeting_translation_limited", wait: true };
@@ -552,68 +583,17 @@ export class MeetingTranslator {
     return this.view(() => this.access(userId, { settings }));
   }
 
-  /**
-   * RA2: an approval still is where the meeting's runs go — the same connection, the same credential (a version
-   * from its base version on: refreshed tokens of one login are one credential, a replaced key is not).
-   */
-  private sameApproval(a: Approval, now: Ok): boolean {
-    if ((now.connectionId ?? null) !== (a.connectionId ?? null)) return false;
-    if (!now.connectionId) return true;
+  /** RA2: an approval still is that destination — the same connection, the same credential (base version rule). */
+  private sameApproval(
+    a: Approval,
+    d: { connectionId: string | null; connectionVersion: number | null },
+  ): boolean {
+    if ((d.connectionId ?? null) !== (a.connectionId ?? null)) return false;
+    if (!d.connectionId) return true;
     if (a.credentialVersion === null) return false;
-    const c = this.deps.credential?.(now.connectionId);
-    if (!this.deps.credential) return a.credentialVersion === now.connectionVersion;
+    if (!this.deps.credential) return a.credentialVersion === d.connectionVersion;
+    const c = this.deps.credential(d.connectionId);
     return !!c && c.baseVersion <= a.credentialVersion && a.credentialVersion <= c.version;
-  }
-
-  /**
-   * RA4 and the account: the meeting's translation halted (its column — or a stop already decided in the ledger), the
-   * switch off, the owner's account inactive or no longer allowed its meetings. Undefined: none of these.
-   */
-  private blocked(m: MeetingRow): Fail | undefined {
-    if (m.translationHalted)
-      return {
-        ok: false,
-        code:
-          m.translationHalted === "meeting_translation_connection"
-            ? "meeting_translation_connection"
-            : "meeting_translation_unavailable",
-      };
-    if (!this.host.enabled() || this.host.halted(m.conversationId))
-      return { ok: false, code: "meeting_translation_unavailable" };
-    if (!this.host.active(m.ownerId) || !this.host.allowed(m.ownerId))
-      return { ok: false, code: "meeting_translation_unavailable" };
-    return undefined;
-  }
-
-  /**
-   * The one check of lines given an approval (RA1, RA2, RA4) — before a batch starts, right before its turn is sent
-   * and right before its answer is stored: nothing halts the meeting's translation, the approval was not revoked,
-   * where the meeting's runs go now (with Haiku, the job's effort, no limit) is exactly that approval. `mismatch`:
-   * it is not — the translation halts.
-   */
-  private sendable(m: MeetingRow, a: Approval & { revoked?: boolean }, effort?: string | null): Access {
-    const b = this.blocked(m);
-    if (b) return b;
-    if (a.revoked) return { ok: false, code: "meeting_translation_connection" };
-    const now = this.access(m.ownerId, { conversationId: m.conversationId }, effort);
-    if (!now.ok) {
-      // Another runtime or connection now (not a policy's or a limit's answer): no longer this approval.
-      return now.code === "meeting_translation_runtime" || now.code === "meeting_translation_connection"
-        ? { ...now, mismatch: true }
-        : now;
-    }
-    if (!this.sameApproval(a, now))
-      return { ok: false, code: "meeting_translation_connection", mismatch: true };
-    return now;
-  }
-
-  /** A job's check: `sendable` for its lines' approval, its effort — and the model and effort it was started with. */
-  private gate(m: MeetingRow, job: Job): Access {
-    const a = this.sendable(m, job.plan.approval, job.access.effort);
-    if (!a.ok) return a;
-    if (a.model !== job.access.model || a.effort !== job.access.effort)
-      return { ok: false, code: "meeting_translation_model" };
-    return a;
   }
 
   /** The meeting's current approval (its latest turning on). */
@@ -621,63 +601,160 @@ export class MeetingTranslator {
     return { connectionId: m.translationConnectionId, credentialVersion: m.translationCredentialVersion };
   }
 
+  /** Why the meeting's translation is halted (RB2: its column, a halt decided not written yet, a stop in the ledger). */
+  private haltOf(m: MeetingRow): string | undefined {
+    return (
+      m.translationHalted ??
+      this.intents.get(m.conversationId)?.reason ??
+      (this.host.halted(m.conversationId) ? "meeting_translation_unavailable" : undefined)
+    );
+  }
+
   /**
-   * A meeting's own: halted — why; on — its current approval's check; off — whether it can be turned on now (its
-   * runs' destination, which turning it on approves).
+   * THE verdict (RB1) — every pass, every event, every send and every write ask it, nothing else decides. In order:
+   * halted already (its column, a decided halt, a stop in the ledger); never turned on (`off`); for good — the switch
+   * off, the owner's account inactive or no longer allowed its meetings; the destination's identity (apart from
+   * limits and policy) not its approval — `halted(connection)`, every approval revoked; Haiku or the effort not
+   * allowed there — `halted(policy)`; else `active`, sendable or only at a usage limit. `apply`: a halt found is
+   * written (memory first, RB2), and approvals that are not the destination are revoked; without it nothing is written.
    */
-  meetingAccessView(m: MeetingRow): MeetingTranslationAccess {
-    if (m.translationHalted) {
-      const b = this.blocked(m)!;
-      return { available: false, reason: b.code };
-    }
-    if (m.targetLang !== null && m.translationPinned)
-      return this.view(() => this.sendable(m, this.approvalOf(m)));
-    return this.view(() => this.access(m.ownerId, { conversationId: m.conversationId }));
+  evaluate(m: MeetingRow, o: { apply: boolean; effort?: string | null }): Verdict {
+    const id = m.conversationId;
+    const already = this.haltOf(m);
+    if (already) return { state: "halted", reason: already };
+    if (!m.translationPinned) return { state: "off" };
+    const halt = (reason: string, revoke: boolean): Verdict => {
+      if (o.apply) this.halt(id, reason, revoke);
+      return { state: "halted", reason };
+    };
+    if (!this.host.enabled()) return halt("meeting_switched_off", false);
+    if (!this.host.active(m.ownerId) || !this.host.allowed(m.ownerId))
+      return halt("meeting_not_allowed", false);
+    const c = this.claude();
+    if ("ok" in c) return halt("meeting_translation_model", false);
+    const d = this.identity(m.ownerId, { conversationId: id });
+    if (d && "policy" in d) return halt("meeting_translation_model", false);
+    if (!d || d.runtime !== "claude-code" || !this.sameApproval(this.approvalOf(m), d))
+      return halt("meeting_translation_connection", true);
+    if (o.apply) this.revokeOthers(id, d);
+    const h = this.haikuOn(m.ownerId, c.adapter, d, o.effort);
+    if (!h.ok)
+      return h.code === "meeting_translation_connection"
+        ? halt("meeting_translation_connection", true)
+        : halt("meeting_translation_model", false);
+    if (this.limitedOn(h.connectionId, id))
+      return {
+        state: "active",
+        dest: h,
+        access: { ok: false, code: "meeting_translation_limited", wait: true },
+      };
+    return { state: "active", dest: h, access: h };
   }
 
-  /** RA2: translation is on and its current approval no longer is where the meeting's runs go. */
-  private approvalMismatch(m: MeetingRow): boolean {
-    if (m.targetLang === null || !m.translationPinned || m.translationHalted) return false;
+  /**
+   * A meeting's own, for the page (RB5): available (translating, or could be turned on), why not, why it is halted,
+   * and whether its destination now could be approved — turning it on again (the same language too) while it records.
+   */
+  meetingAccessView(
+    m: MeetingRow,
+  ): MeetingTranslationAccess & { halted: string | null; approvable: boolean } {
     try {
-      const a = this.sendable(m, this.approvalOf(m));
-      return !a.ok && !!a.mismatch;
+      const v = this.evaluate(m, { apply: false });
+      const open = m.status === "recording" || m.status === "finishing";
+      const fresh = () => this.access(m.ownerId, { conversationId: m.conversationId });
+      if (v.state === "halted") {
+        const a = REAPPROVABLE.has(v.reason) && open ? fresh() : undefined;
+        return {
+          available: false,
+          reason: REAPPROVABLE.has(v.reason) ? v.reason : "meeting_translation_unavailable",
+          halted: v.reason,
+          approvable: !!a?.ok,
+        };
+      }
+      if (v.state === "off" || m.targetLang === null) {
+        const a = fresh();
+        return {
+          ...(a.ok ? { available: true, reason: null } : { available: false, reason: a.code }),
+          halted: null,
+          approvable: open && a.ok,
+        };
+      }
+      return {
+        ...(v.access.ok ? { available: true, reason: null } : { available: false, reason: v.access.code }),
+        halted: null,
+        approvable: false,
+      };
     } catch {
-      return false;
+      return { available: false, reason: "meeting_translation_unavailable", halted: null, approvable: false };
     }
   }
 
-  /** The current approval still passes (a change of target while on keeps it). */
+  /** Translation is on and its approval still passes (a change of target keeps it). */
   approvalPasses(m: MeetingRow): boolean {
     try {
-      return m.translationPinned && this.sendable(m, this.approvalOf(m)).ok;
+      const v = this.evaluate(m, { apply: false });
+      return m.targetLang !== null && v.state === "active";
     } catch {
       return false;
     }
   }
 
-  // ---- halting (RA2, RA4, RA8) ----
+  // ---- halting (RB1, RB2, RB3) ----
 
   /**
-   * RA2: an approval no longer is where the meeting's runs go. In one transaction: every approval that is not what
-   * the runs' destination is now is revoked (their lines are 번역 실패 for good, whatever is approved later); if the
-   * meeting's current approval is among them, its translation halts (`meeting_translation_connection`, unless a
-   * reason for good is there already) until it is turned on again; every piece shown differently is raised (RA8).
-   * Its batch and kept answer are dropped.
+   * A halt (RB2): decided in memory first — every check reads it at once — then written (the column, every approval
+   * revoked when `revoke`, every piece raised — RB3), tried again on every pass until written. The meeting's work goes.
    */
-  private haltForConnection(meetingId: string): void {
-    let halted = true;
+  private halt(meetingId: string, reason: string, revoke: boolean): void {
+    if (!this.intents.has(meetingId)) this.intents.set(meetingId, { reason, revoke });
+    this.writeHalt(meetingId);
+    this.drop(meetingId, REAPPROVABLE.has(reason) ? (reason as MeetingCode) : undefined);
+    this.host.changed(meetingId);
+  }
+
+  private writeHalt(meetingId: string): void {
+    const i = this.intents.get(meetingId);
+    if (!i) return;
     try {
-      const m = this.host.get(meetingId);
-      if (!m) return this.drop(meetingId);
-      const now = this.access(m.ownerId, { conversationId: meetingId });
-      const fits = (a: Approval) => now.ok && this.sameApproval(a, now);
-      halted = !fits(this.approvalOf(m));
-      const stale = this.targets(meetingId).filter(
-        (b) =>
-          b.targetLang !== null &&
-          !b.revoked &&
-          !fits({ connectionId: b.connectionId, credentialVersion: b.credentialVersion }),
-      );
+      this.host.db.$client
+        .transaction(() => {
+          this.host.db
+            .update(meetings)
+            .set({ translationHalted: sql`coalesce(${meetings.translationHalted}, ${i.reason})` })
+            .where(eq(meetings.conversationId, meetingId))
+            .run();
+          if (i.revoke)
+            this.host.db
+              .update(meetingTranslationTargets)
+              .set({ revoked: true })
+              .where(eq(meetingTranslationTargets.meetingId, meetingId))
+              .run();
+          raiseAll(this.host, meetingId);
+        })
+        .immediate();
+      this.intents.delete(meetingId);
+    } catch (e) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", {
+        conversationId: meetingId,
+        meetingCode: "meeting_translation_unavailable",
+        err: e,
+      });
+    }
+  }
+
+  /** Approvals that are not the destination now are revoked (their lines 번역 실패 for good), pieces raised (RB3). */
+  private revokeOthers(
+    meetingId: string,
+    d: { connectionId: string | null; connectionVersion: number | null },
+  ): void {
+    const stale = this.targets(meetingId).filter(
+      (b) =>
+        b.targetLang !== null &&
+        !b.revoked &&
+        !this.sameApproval({ connectionId: b.connectionId, credentialVersion: b.credentialVersion }, d),
+    );
+    if (!stale.length) return;
+    try {
       this.host.db.$client
         .transaction(() => {
           for (const b of stale)
@@ -692,32 +769,68 @@ export class MeetingTranslator {
                 ),
               )
               .run();
-          if (halted)
-            this.host.db
-              .update(meetings)
-              .set({
-                translationHalted: sql`coalesce(${meetings.translationHalted}, 'meeting_translation_connection')`,
-              })
-              .where(eq(meetings.conversationId, meetingId))
-              .run();
           raiseAll(this.host, meetingId);
         })
         .immediate();
     } catch (e) {
-      logEvent(this.host.log, "warn", "meeting.translation_failed", {
-        conversationId: meetingId,
-        meetingCode: "meeting_translation_connection",
-        err: e,
-      });
+      logEvent(this.host.log, "warn", "meeting.translation_failed", { conversationId: meetingId, err: e });
     }
-    if (halted) this.drop(meetingId, "meeting_translation_connection");
-    else {
-      // Only older approvals went: the current one goes on with the lines it covers.
-      this.stopJob(meetingId, "meeting_translation_connection", true);
-      this.unsaved.delete(meetingId);
-      this.idleAt.delete(meetingId);
-    }
+    this.idleAt.delete(meetingId);
     this.host.changed(meetingId);
+  }
+
+  /**
+   * Turned on again (PUT, RB1): a halt lifted only so (`connection`, `policy`) goes — its decided copy too. A halt for
+   * good stays (the caller refuses).
+   */
+  reapproved(meetingId: string): void {
+    const i = this.intents.get(meetingId);
+    if (i && REAPPROVABLE.has(i.reason)) this.intents.delete(meetingId);
+  }
+
+  /** A halt decided for good is pending for this meeting (the service refuses turning it on). */
+  haltedForGood(m: MeetingRow): boolean {
+    const r = this.haltOf(m);
+    return !!r && !REAPPROVABLE.has(r);
+  }
+
+  /**
+   * The switch off (RB2): every meeting ever translated and not halted yet — whatever its minutes' state — halted
+   * `meeting_switched_off`, in memory first, then in one UPDATE (every piece raised), tried again until written.
+   */
+  haltAll(reason: string, ownerId?: string): void {
+    let ids: string[] = [];
+    try {
+      ids = (
+        this.host.db.$client
+          .prepare(
+            `select conversation_id as id from meetings where translation_pinned = 1 and translation_halted is null${ownerId ? " and owner_id = ?" : ""}`,
+          )
+          .all(...(ownerId ? [ownerId] : [])) as { id: string }[]
+      ).map((r) => r.id);
+    } catch (e) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", { err: e });
+    }
+    for (const id of ids) if (!this.intents.has(id)) this.intents.set(id, { reason, revoke: false });
+    try {
+      this.host.db.$client
+        .transaction(() => {
+          this.host.db.$client
+            .prepare(
+              `update meetings set translation_halted = ? where translation_pinned = 1 and translation_halted is null${ownerId ? " and owner_id = ?" : ""}`,
+            )
+            .run(reason, ...(ownerId ? [ownerId] : []));
+          for (const id of ids) raiseAll(this.host, id);
+        })
+        .immediate();
+      for (const id of ids) if (this.intents.get(id)?.reason === reason) this.intents.delete(id);
+    } catch (e) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", { err: e });
+    }
+    for (const id of ids) {
+      this.drop(id);
+      this.host.changed(id);
+    }
   }
 
   // ---- the work list ----
@@ -733,23 +846,16 @@ export class MeetingTranslator {
     return this.active.has(meetingId);
   }
 
-  /**
-   * After a value registered later made some of a meeting's translations stale: their batches are made again — only
-   * when its translation was never halted (RA4: its column, and no stop decided) and it was approved; the minutes'
-   * state is not read (failed minutes are no reason). The checks decide on every pass. The stale translations
-   * themselves are removed and the rest masked whatever the meeting's state.
-   */
+  /** After a registration made translations stale: made again — only when the verdict says active. */
   private reschedule(meetingId: string): void {
     const m = this.host.get(meetingId);
-    if (!m || !m.translationPinned || m.translationHalted || this.host.halted(meetingId)) return;
-    this.activate(meetingId);
+    if (!m) return;
+    if (this.evaluate(m, { apply: true }).state === "active") this.activate(meetingId);
   }
 
-  /** Not translated any more (stopped, deleted, …): its batch stopped, its answer (kept or coming) never stored. */
+  /** Not translated any more here: its batch stopped, its answer (kept or coming) never stored. Halts stay. */
   drop(meetingId: string, code?: MeetingCode): void {
     this.stopJob(meetingId, code);
-    // Nothing of it may be stored any more: its job is gone from the map (a late answer is refused by that) and its
-    // kept answer too — no generation is kept for it (P3).
     this.gens.delete(meetingId);
     this.unsaved.delete(meetingId);
     this.sent.delete(meetingId);
@@ -769,7 +875,6 @@ export class MeetingTranslator {
     if (!job) return;
     if (invalidated) job.invalidated = true;
     this.jobs.delete(meetingId);
-    // Raised only while the meeting is still translated here (a kept answer of the old generation is dropped).
     if (this.active.has(meetingId)) this.gens.set(meetingId, (this.gens.get(meetingId) ?? 0) + 1);
     if (!job.abort.signal.aborted) job.abort.abort();
     if (code)
@@ -780,9 +885,9 @@ export class MeetingTranslator {
   }
 
   /**
-   * RA3: where runs may go may have changed (a meeting's settings saved, a connection added, removed or its credential
-   * changed, a permission or runtime policy changed): the epoch goes up — every batch under way and every kept answer
-   * is dropped (counting no try), and every meeting is judged again on its next pass.
+   * RA3, RB1: where runs may go may have changed (settings, connections, permissions, policies, accounts): the epoch
+   * goes up — every batch under way and every kept answer dropped (counting no try) — and every meeting ever
+   * translated and not halted is judged again now (a halt found is written at once).
    */
   approvalsChanged(): void {
     this.epoch++;
@@ -792,17 +897,31 @@ export class MeetingTranslator {
       this.count(u.job, -1);
       this.unsaved.delete(id);
     }
-    // Judged at once: a meeting whose approval no longer is its destination halts now (RA2, RA8).
-    for (const id of [...this.active]) {
-      const m = this.host.get(id);
-      if (m && this.approvalMismatch(m)) this.haltForConnection(id);
+    let ids: string[] = [];
+    try {
+      ids = (
+        this.host.db.$client
+          .prepare(
+            "select conversation_id as id from meetings where translation_pinned = 1 and translation_halted is null",
+          )
+          .all() as { id: string }[]
+      ).map((r) => r.id);
+    } catch (e) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", { err: e });
+    }
+    for (const id of ids) {
+      try {
+        const m = this.host.get(id);
+        if (m) this.evaluate(m, { apply: true });
+      } catch (e) {
+        logEvent(this.host.log, "warn", "meeting.translation_failed", { conversationId: id, err: e });
+      }
     }
   }
 
   /**
-   * A value registered (T3), synchronously: every batch under way whose lines read differently now (masked further)
-   * is stopped and its answer dropped (a kept answer too) — counting no try for any of its lines (RA6); the reads
-   * hide the stale translations already.
+   * A value registered (T3), synchronously: every batch under way whose lines read differently now is stopped and its
+   * answer dropped (a kept answer too) — counting no try for any of its lines (RA6).
    */
   registered(): void {
     this.idleAt.clear();
@@ -837,9 +956,9 @@ export class MeetingTranslator {
 
   /**
    * Inside the meeting service's masking transaction (T3), with the lines as they read after it: the translations
-   * whose source reads differently now removed, the rest masked further as one text in line order (`look`: only when
-   * one of these values is in it — the rescrub's new ones), and every piece whose shown lines changed given the new
-   * version in the same transaction (`?since=`). The caller calls `afterRemask` once it committed.
+   * whose source reads differently now removed; the rest masked further as one text in line order — with every value
+   * known whenever the set of rows changed (RB4: two rows now side by side may complete a value registered long ago),
+   * else only when one of `look`'s values is in it — and every piece whose shown lines changed raised.
    */
   remaskInTx(
     meetingId: string,
@@ -869,8 +988,10 @@ export class MeetingTranslator {
     }
     const texts = kept.map((r) => r.text!);
     const hit =
-      texts.length &&
-      (!look || knownMasks(texts.join(""), { tail: true, all: true, registry: look }).length > 0);
+      texts.length > 0 &&
+      (!look ||
+        stale.length > 0 ||
+        knownMasks(texts.join(""), { tail: true, all: true, registry: look }).length > 0);
     if (hit) {
       const masked = maskTranslationTexts(texts, this.host.registry);
       kept.forEach((r, i) => {
@@ -896,12 +1017,11 @@ export class MeetingTranslator {
       .set({ version: v, updatedAt: this.host.now() })
       .where(and(eq(meetingPieces.meetingId, meetingId), inArray(meetingPieces.seq, [...seqs])))
       .run();
-    // The removed or masked rows' bytes may stay in the WAL: the same clean-up contract as every rescrub.
     setKey(this.host.db.$client, CLEANUP_PENDING_KEY, "1");
     return { changed: true, removed: stale.length > 0 };
   }
 
-  /** After the masking committed: stale translations' batches made again (when the meeting was never halted). */
+  /** After the masking committed: stale translations' batches made again (when the verdict says active). */
   afterRemask(meetingId: string, removed: boolean): void {
     this.idleAt.delete(meetingId);
     if (removed) this.reschedule(meetingId);
@@ -943,15 +1063,11 @@ export class MeetingTranslator {
     return t;
   }
 
-  /** Line `l` is at or after boundary `b` (the start of its approval). */
   private within(b: { fromSeq: number; fromIndex: number }, l: { seq: number; index: number }): boolean {
     return before({ seq: b.fromSeq, index: b.fromIndex }, l);
   }
 
-  /**
-   * A line's tries key: its words, language and its context's words now (up to `context` lines before it, of its own
-   * approval) — a registration that changes them counts the new input's tries afresh.
-   */
+  /** A line's tries key: its words, language and its context's words now (of its own approval). */
   private triesKey(lines: readonly TranslationLine[], i: number, b: Target): string {
     const l = lines[i]!;
     const ctx = lines.slice(Math.max(0, i - this.limits.context), i).filter((x) => this.within(b, x));
@@ -963,7 +1079,6 @@ export class MeetingTranslator {
     return `${key(l)}|${fp}`;
   }
 
-  /** The lines from `a` to `b` (both included, in order), or undefined when either is not a line any more. */
   private rangeOf(
     lines: readonly TranslationLine[],
     a: { seq: number; index: number },
@@ -976,7 +1091,6 @@ export class MeetingTranslator {
     return range.every((l) => l.released) ? range : undefined;
   }
 
-  /** A stored translation still belongs to its line: the same target and what its batch sent reads the same now. */
   private valid(source: MeetingSourceLang, r: Row, lines: readonly TranslationLine[]): boolean {
     const range = this.rangeOf(
       lines,
@@ -986,7 +1100,6 @@ export class MeetingTranslator {
     return !!range && batchFp(source, r.targetLang, range) === r.sourceFp;
   }
 
-  /** A line's tries so far (the stored ones of a still valid row, or the ones counted in memory) and the last one's time. */
   private tries(meetingId: string, triesKey: string, r: Row | undefined, rowOk: boolean) {
     const s = this.sent.get(meetingId)?.get(triesKey);
     const stored = rowOk && r?.status === "failed" ? r : undefined;
@@ -997,57 +1110,49 @@ export class MeetingTranslator {
   }
 
   /**
-   * The page's field for every line that is translated (RA5): the rows it shows are chosen first — done, of a
-   * confirmed line, its target, what its batch sent reading the same now — then exactly those rows' texts are joined in
-   * line order and masked the standard way. Other lines: 번역 실패 (tries used up, or their approval revoked — RA2),
-   * 번역 중 while this process may still send them, or nothing.
+   * The page's field for every line with a target (RB3), from the verdict (never written here): a revoked approval's
+   * line — 번역 실패, done or not (first); a valid done row — its text (stored masked; the caller masks what it returns
+   * as one text — RB4); tries used up — 번역 실패; active and its approval the destination — 번역 중 while this process
+   * translates it; halted and no longer recording (it cannot be turned on again) — 번역 실패; else nothing.
    */
   display(m: MeetingRow, lines: readonly TranslationLine[]): TranslationDisplay {
     const out: TranslationDisplay = new Map();
     const targets = this.targets(m.conversationId);
     if (!targets.some((t) => t.targetLang)) return out;
+    let v: Verdict;
+    try {
+      v = this.evaluate(m, { apply: false });
+    } catch {
+      v = { state: "halted", reason: "meeting_translation_unavailable" };
+    }
+    const open = m.status === "recording" || m.status === "finishing";
     const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
-    const shownRows: { l: TranslationLine; r: Row; target: MeetingTargetLang }[] = [];
-    const rest: {
-      i: number;
-      l: TranslationLine;
-      b: Target;
-      target: MeetingTargetLang;
-      r?: Row;
-      ok: boolean;
-    }[] = [];
     for (const [i, l] of lines.entries()) {
       const b = this.boundaryOf(targets, l);
       const target = b?.targetLang;
       if (!b || !target || l.lang === target) continue;
+      if (b.revoked) {
+        out.set(key(l), { lang: target, state: "failed" });
+        continue;
+      }
       const r = rows.get(key(l));
       const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines);
-      if (ok && r.status === "done" && r.text !== null) shownRows.push({ l, r, target });
-      else rest.push({ i, l, b, target, ...(r ? { r } : {}), ok });
-    }
-    const masked = maskTranslationTexts(
-      shownRows.map((x) => x.r.text!),
-      this.host.registry,
-    );
-    shownRows.forEach((x, k) => out.set(key(x.l), { lang: x.target, text: masked[k]! }));
-    const approvals = new Map<Target, boolean>();
-    const sendable = (b: Target) => {
-      let a = approvals.get(b);
-      if (a === undefined) {
-        try {
-          a = this.active.has(m.conversationId) && this.sendable(m, b).ok;
-        } catch {
-          a = false;
-        }
-        approvals.set(b, a);
+      if (ok && r.status === "done" && r.text !== null) {
+        out.set(key(l), { lang: target, text: r.text });
+        continue;
       }
-      return a;
-    };
-    for (const x of rest) {
-      const tried = this.tries(m.conversationId, this.triesKey(lines, x.i, x.b), x.r, x.ok).n;
-      if (tried >= this.limits.attempts || x.b.revoked)
-        out.set(key(x.l), { lang: x.target, state: "failed" });
-      else if (sendable(x.b)) out.set(key(x.l), { lang: x.target, state: "pending" });
+      if (this.tries(m.conversationId, this.triesKey(lines, i, b), r, ok).n >= this.limits.attempts) {
+        out.set(key(l), { lang: target, state: "failed" });
+        continue;
+      }
+      if (v.state === "active") {
+        const mine = this.sameApproval(
+          { connectionId: b.connectionId, credentialVersion: b.credentialVersion },
+          v.dest,
+        );
+        if (!mine) out.set(key(l), { lang: target, state: "failed" });
+        else if (this.active.has(m.conversationId)) out.set(key(l), { lang: target, state: "pending" });
+      } else if (v.state === "halted" && !open) out.set(key(l), { lang: target, state: "failed" });
     }
     return out;
   }
@@ -1055,19 +1160,17 @@ export class MeetingTranslator {
   // ---- the work ----
 
   /**
-   * One pass (the meeting service's, on every tick and wake): each meeting translated here gets its next batch when
-   * none runs for it (and the server runs fewer than `concurrent`) — or the write of a kept answer tried again; a
-   * batch that no longer passes its check is stopped (its approval mismatched: the translation halts). Synchronous;
-   * never throws.
+   * One pass: halts decided but not written are written again (RB2), limits too; each meeting translated here is
+   * judged (`evaluate`) and gets its next batch, or its kept answer's write tried again. Synchronous; never throws.
    */
   step(): void {
     if (this.closed || this.host.bootPending()) return;
+    for (const id of [...this.intents.keys()]) this.writeHalt(id);
+    for (const w of this.limitWrites.splice(0)) this.writeLimit(w);
     if (!this.host.enabled()) {
       this.dropAll();
       return;
     }
-    // Usage limits whose record could not be written yet (their memory copy holds meanwhile).
-    for (const w of this.limitWrites.splice(0)) this.writeLimit(w);
     for (const id of [...this.active]) {
       try {
         this.stepOne(id);
@@ -1081,28 +1184,28 @@ export class MeetingTranslator {
     }
   }
 
+  /** A job's own verdict: active, sendable, on its approval and with the model and effort it was started with. */
+  private jobVerdict(m: MeetingRow, job: Job, apply: boolean): "ok" | "halt" | "wait" {
+    const v = this.evaluate(m, { apply, effort: job.access.effort });
+    if (v.state !== "active") return "halt";
+    if (!v.access.ok) return "wait";
+    const a = v.access;
+    if (!this.sameApproval(job.plan.approval, a)) return "halt";
+    if (a.model !== job.access.model || a.effort !== job.access.effort) return "halt";
+    return "ok";
+  }
+
   private stepOne(id: string): void {
     const m = this.host.get(id);
     if (!m) return this.drop(id);
-    // Halted (RA4: its column, or a stop decided in the ledger): never translated further.
-    if (m.translationHalted || this.host.halted(id)) return this.drop(id, "meeting_translation_unavailable");
     const job = this.jobs.get(id);
     if (job) {
-      const g = this.gate(m, job);
-      if (!g.ok) {
-        if (g.mismatch) return this.haltForConnection(id);
-        this.stopJob(id, g.code, true);
-      }
+      const j = this.jobVerdict(m, job, true);
+      if (j !== "ok") this.stopJob(id, "meeting_translation_unavailable", true);
       return;
     }
-    const b = this.blocked(m);
-    if (b) {
-      if (m.status !== "recording" && m.status !== "finishing") this.drop(id, b.code);
-      return;
-    }
-    // RA2: the meeting's current approval no longer where its runs go — halted now, lines to send or not (what the
-    // page shows changes with it: RA8).
-    if (this.approvalMismatch(m)) return this.haltForConnection(id);
+    const v = this.evaluate(m, { apply: true });
+    if (v.state !== "active") return this.drop(id);
     const kept = this.unsaved.get(id);
     if (kept) return this.saveAgain(id, kept);
     const state = `${this.epoch}:${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}:${m.translationConnectionId ?? ""}`;
@@ -1110,21 +1213,19 @@ export class MeetingTranslator {
     if (this.jobs.size >= this.limits.concurrent) return;
     const lines = this.host.lines(id);
     if (!lines) return this.drop(id);
-    const { plan, waiting, blocked, mismatch } = this.plan(m, lines);
-    if (mismatch) return this.haltForConnection(id);
+    const { plan, waiting } = this.plan(m, lines, v);
     if (!plan) {
       // A usage limit, a wait before a retry: looked at again on the next passes.
       if (waiting) return;
       // Nothing left that may be sent: once the recording is over (every line confirmed), done here (T4).
       if (m.status !== "recording" && m.status !== "finishing" && lines.every((l) => l.released))
         return this.drop(id);
-      if (!blocked) this.idleAt.set(id, state);
+      this.idleAt.set(id, state);
       return;
     }
     this.launch(m, plan.access, plan);
   }
 
-  /** A kept answer's write tried again, after a wait (doubled each time); given up after `SAVE_TRIES`. */
   private saveAgain(id: string, u: Unsaved): void {
     if (this.host.now() - u.at < this.limits.backoffMs * 2 ** Math.min(6, u.tries - 1)) return;
     if ((this.gens.get(id) ?? 0) !== u.job.gen || u.job.epoch !== this.epoch) {
@@ -1134,7 +1235,10 @@ export class MeetingTranslator {
     try {
       const r = this.commit(u.job, u.answer, false);
       this.unsaved.delete(id);
-      if (r === "mismatch") this.haltForConnection(id);
+      if (r === "halt") {
+        const m = this.host.get(id);
+        if (m) this.jobVerdict(m, u.job, true);
+      }
     } catch (e) {
       u.tries++;
       u.at = this.host.now();
@@ -1149,37 +1253,33 @@ export class MeetingTranslator {
   }
 
   /**
-   * The next batch of a meeting: its first confirmed line still to translate (none, a stale one, or a failed one with
-   * tries left whose wait is over) whose approval passes, then the lines right after it of the same boundary, up to
-   * `lines` and `chars`; as context the `context` lines before it of the same approval. `waiting`: a retry's wait or a
-   * usage limit; `blocked`: lines held back by a check that may pass again; `mismatch`: an approval with lines to send
-   * no longer is where the runs go (RA2 — the translation halts).
+   * The next batch of an active meeting (its verdict given): its first confirmed line still to translate whose
+   * boundary is not revoked and whose approval is the destination, then the lines right after it of the same
+   * boundary, up to `lines` and `chars`; as context the `context` lines before it of the same approval. `waiting`: a
+   * retry's wait or a usage limit.
    */
   private plan(
     m: MeetingRow,
     lines: readonly TranslationLine[],
-  ): { plan?: Planned & { access: Ok }; waiting: boolean; blocked: boolean; mismatch: boolean } {
+    v: Extract<Verdict, { state: "active" }>,
+  ): { plan?: Planned & { access: Ok }; waiting: boolean } {
     const targets = this.targets(m.conversationId);
-    if (!targets.some((t) => t.targetLang)) return { waiting: false, blocked: false, mismatch: false };
+    if (!targets.some((t) => t.targetLang)) return { waiting: false };
+    if (!v.access.ok) return { waiting: true };
+    const access = v.access;
     const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
     const now = this.host.now();
     let waiting = false;
-    let blocked = false;
-    let mismatch = false;
-    const approvals = new Map<Target, Access>();
-    const approval = (b: Target) => {
-      let a = approvals.get(b);
-      if (!a) approvals.set(b, (a = this.sendable(m, b)));
-      return a;
-    };
-    /** Whether this line is to be translated now: its boundary, or null; `tried`: its tries so far. */
     const due = (i: number): { b: Target; tried: number; key: string } | null => {
       const l = lines[i]!;
       if (!l.released) return null;
       const b = this.boundaryOf(targets, l);
       const target = b?.targetLang;
-      // Revoked: never sent (번역 실패 for good).
       if (!b || !target || l.lang === target || b.revoked) return null;
+      if (
+        !this.sameApproval({ connectionId: b.connectionId, credentialVersion: b.credentialVersion }, access)
+      )
+        return null;
       const r = rows.get(key(l));
       const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
       if (ok && r.status === "done") return null;
@@ -1190,18 +1290,10 @@ export class MeetingTranslator {
         waiting = true;
         return null;
       }
-      const a = approval(b);
-      if (!a.ok) {
-        if (a.mismatch) mismatch = true;
-        else if (a.wait) waiting = true;
-        else blocked = true;
-        return null;
-      }
       return { b, tried: t.n, key: k };
     };
     for (let i = 0; i < lines.length; i++) {
       const first = due(i);
-      if (mismatch) return { waiting, blocked, mismatch };
       if (!first) continue;
       const batch = [lines[i]!];
       const keys = new Map([[key(lines[i]!), first.key]]);
@@ -1230,14 +1322,12 @@ export class MeetingTranslator {
           context,
           fp: batchFp(m.sourceLang, target, [...context, ...batch]),
           tried,
-          access: approval(first.b) as Ok,
+          access,
         },
         waiting,
-        blocked,
-        mismatch,
       };
     }
-    return { waiting, blocked, mismatch };
+    return { waiting };
   }
 
   private launch(m: MeetingRow, access: Ok, plan: Planned): void {
@@ -1264,12 +1354,10 @@ export class MeetingTranslator {
       })
       .finally(() => {
         if (this.jobs.get(id) === job) this.jobs.delete(id);
-        // Nothing of the meeting can come late any more: its generation goes too (P3).
         if (!this.active.has(id) && !this.jobs.has(id) && !this.unsaved.has(id)) this.gens.delete(id);
       });
   }
 
-  /** This job is still the meeting's own (not stopped, not replaced, its generation and approval epoch unchanged). */
   private current(job: Job): boolean {
     return (
       !this.closed &&
@@ -1280,7 +1368,6 @@ export class MeetingTranslator {
     );
   }
 
-  /** The batch's lines and context as they read now — the same words as planned — or undefined. */
   private sameNow(job: Job, m: MeetingRow): TranslationLine[] | undefined {
     const plan = job.plan;
     const range = [...plan.context, ...plan.lines];
@@ -1306,7 +1393,6 @@ export class MeetingTranslator {
     const started = this.host.now();
     const plan = job.plan;
     let stale = false;
-    let mismatch = false;
     const out = await oneShot(
       {
         runId: `meeting-translation:${job.id}`,
@@ -1315,22 +1401,16 @@ export class MeetingTranslator {
         access: job.access,
         ms: this.limits.batchMs,
         signal: job.abort.signal,
-        // Right before the turn goes (the session open): the one check again (RA1, RA2, RA4), and the lines read
-        // again from the standard masked transcript (T3) — the same words, or nothing is sent.
+        // Right before the turn goes (the session open): the verdict again, and the lines read again from the
+        // standard masked transcript — the same words, or nothing is sent.
         text: () => {
           const m = this.host.get(job.meetingId);
-          if (!m || !this.current(job)) return undefined;
-          const g = this.gate(m, job);
-          if (!g.ok) {
-            mismatch = !!g.mismatch;
-            return undefined;
-          }
+          if (!m || !this.current(job) || this.jobVerdict(m, job, true) !== "ok") return undefined;
           const now = this.sameNow(job, m);
           if (!now) {
             stale = true;
             return undefined;
           }
-          // Counted as it goes: the tries' limit holds whatever the database does.
           this.count(job, 1);
           return translationTurn({
             source,
@@ -1342,20 +1422,17 @@ export class MeetingTranslator {
       },
       { usage: this.deps.usage, forgetSession: this.deps.forgetSession, log: this.host.log },
     );
-    // Dropped because its input or the approvals changed (RA6, RA3): no try counted for any of its lines.
     if (job.invalidated) this.count(job, -1);
-    if (mismatch) return this.haltForConnection(job.meetingId);
     if (out.ended === "limited") return this.limitReached(job, out.limit ?? {});
     if (stale || out.ended === "aborted" || !this.current(job)) {
       if (stale) this.idleAt.delete(job.meetingId);
       return;
     }
     const answer = out.ended === "done" ? readAnswer(out.text) : undefined;
-    let n: { done: number; failed: number } | "mismatch" | undefined;
+    let n: { done: number; failed: number } | "halt" | undefined;
     try {
       n = this.commit(job, answer, true);
     } catch (e) {
-      // The answer is kept (with its fingerprint) and only its write tried again — no batch is sent meanwhile.
       this.unsaved.set(job.meetingId, { job, answer, tries: 1, at: this.host.now() });
       logEvent(this.host.log, "warn", "meeting.translation_failed", {
         conversationId: job.meetingId,
@@ -1364,7 +1441,12 @@ export class MeetingTranslator {
       });
       return;
     }
-    if (n === "mismatch") return this.haltForConnection(job.meetingId);
+    if (n === "halt") {
+      // Judged again outside the write: a halt found is written now.
+      const m = this.host.get(job.meetingId);
+      if (m) this.jobVerdict(m, job, true);
+      return;
+    }
     if (n === undefined) return;
     logEvent(
       this.host.log,
@@ -1382,8 +1464,8 @@ export class MeetingTranslator {
 
   /**
    * The runtime answered a usage limit: not a failed try. Its scope and absolute end are computed once by the common
-   * rule (RA7, `limitFor`) and held in memory first — what the checks of a start, a turning on and a batch read — then
-   * recorded on the connection (tried again on the next passes when the write fails).
+   * rule (RA7) and held for that connection and credential (RB1), then recorded (tried again while the credential is
+   * the same).
    */
   private limitReached(job: Job, info: LimitInfo): void {
     this.count(job, -1);
@@ -1392,9 +1474,17 @@ export class MeetingTranslator {
     const authType = (conn && this.deps.credential?.(conn)?.authType) || "api_key";
     const l = limitFor(authType, job.access.model, info, now);
     if (conn) {
-      this.limitedConn.set(conn, [...(this.limitedConn.get(conn) ?? []).filter((x) => x.until > now), l]);
+      const k = `${conn}|${this.baseOf(conn)}`;
+      this.limitedConn.set(k, [...(this.limitedConn.get(k) ?? []).filter((x) => x.until > now), l]);
       if (this.deps.recordLimit)
-        this.writeLimit({ connectionId: conn, scope: l.scope, until: l.until, at: now, tries: 0 });
+        this.writeLimit({
+          connectionId: conn,
+          base: this.baseOf(conn),
+          scope: l.scope,
+          until: l.until,
+          at: now,
+          tries: 0,
+        });
     } else this.limitedHere.set(job.meetingId, l);
     this.host.changed(job.meetingId);
     logEvent(this.host.log, "warn", "meeting.translation_failed", {
@@ -1403,14 +1493,16 @@ export class MeetingTranslator {
     });
   }
 
-  /** A usage limit's record (its scope and end as computed once); a write that fails is tried again (20 times). */
   private writeLimit(w: {
     connectionId: string;
+    base: number | null;
     scope: string;
     until: number;
     at: number;
     tries: number;
   }): void {
+    // The credential replaced meanwhile: its limit is not the new key's (RB1).
+    if (this.baseOf(w.connectionId) !== w.base) return;
     try {
       this.deps.recordLimit!(w.connectionId, w.scope, w.until, w.at);
     } catch (e) {
@@ -1425,17 +1517,17 @@ export class MeetingTranslator {
   }
 
   /**
-   * The batch's answer stored (T3, T4) — only while it is still the meeting's (`live`: its job; a kept answer: its
-   * generation; both: the approval epoch), the one check passes on its approval (RA1, RA2, RA4 — a mismatch halts),
-   * and what it sent reads the same now; each line only while it still has the boundary it was sent with. Each line:
-   * its translation, or one more failed try. The meeting's translations are then masked as one text in line order and
-   * every changed row written. Undefined when nothing was stored; throws when the write failed.
+   * The batch's answer stored — only while it is still the meeting's (`live`: its job; a kept answer: its generation;
+   * both: the approval epoch), its verdict (not written here: `halt` is returned and judged again outside) passes, and
+   * what it sent reads the same now; each line only while it still has the boundary it was sent with and that boundary
+   * is not revoked. Then every translation of the meeting is masked as one text in line order and every changed row
+   * written. Undefined when nothing was stored; throws when the write failed.
    */
   private commit(
     job: Job,
     answer: Map<string, string> | undefined,
     live: boolean,
-  ): { done: number; failed: number } | "mismatch" | undefined {
+  ): { done: number; failed: number } | "halt" | undefined {
     const id = job.meetingId;
     const mine = () =>
       live
@@ -1449,16 +1541,15 @@ export class MeetingTranslator {
     let done = 0;
     let failed = 0;
     let doneKeys: string[] = [];
-    let mismatch = false;
+    let halt = false;
     const wrote = this.host.db.$client
       .transaction(() => {
-        // The one check right before the write, and the words as planned (T3).
         if (!mine()) return false;
         const m = this.host.get(id);
         if (!m) return false;
-        const g = this.gate(m, job);
-        if (!g.ok) {
-          mismatch = !!g.mismatch;
+        const j = this.jobVerdict(m, job, false);
+        if (j !== "ok") {
+          halt = j === "halt";
           return false;
         }
         if (!this.sameNow(job, m)) {
@@ -1466,7 +1557,6 @@ export class MeetingTranslator {
           return false;
         }
         const targets = this.targets(id);
-        // Each line only while it still has the boundary — target and approval — it was sent with.
         const lines = plan.lines.filter((l) => {
           const b = this.boundaryOf(targets, l);
           return (
@@ -1480,7 +1570,6 @@ export class MeetingTranslator {
         const old = new Map(this.rows(id).map((r) => [rowKey(r), r]));
         const next = new Map(old);
         for (const l of lines) {
-          // Its own translation: a string, not blank, not far longer than its line.
           const raw = answer?.get(key(l))?.trim();
           const text = raw && raw.length <= Math.max(400, l.text.length * 4 + 200) ? raw : undefined;
           const prev = old.get(key(l));
@@ -1512,7 +1601,6 @@ export class MeetingTranslator {
             updatedAt: t,
           });
         }
-        // Every translation of the meeting masked as one text in line order: the new ones and the stored ones.
         const ordered = [...next.values()].sort(byLine).filter((r) => r.text !== null);
         const masked = maskTranslationTexts(
           ordered.map((r) => r.text!),
@@ -1538,7 +1626,6 @@ export class MeetingTranslator {
             .run();
           seqs.add(r.seq);
         }
-        // The pieces of those lines are part of the new version (`?since=` reads them again).
         if (seqs.size) {
           const v = this.host.bump(id);
           this.host.db
@@ -1550,19 +1637,17 @@ export class MeetingTranslator {
         return true;
       })
       .immediate();
-    if (mismatch) return "mismatch";
+    if (halt) return "halt";
     if (!wrote) {
       doneKeys = [];
       return undefined;
     }
-    // Stored: those lines' counts go (a later re-translation starts afresh).
     const counted = this.sent.get(id);
     for (const k of doneKeys) counted?.delete(k);
     this.host.changed(id);
     return { done, failed };
   }
 
-  /** Waits until no batch runs (tests): passes, then every batch they start. */
   async idle(): Promise<void> {
     for (let i = 0; i < 1000; i++) {
       this.step();
@@ -1572,12 +1657,10 @@ export class MeetingTranslator {
     }
   }
 
-  /** Batches running now (tests). */
   running(): number {
     return this.jobs.size;
   }
 
-  /** What this process still keeps per meeting (tests). */
   tracked(): { active: number; gens: number; jobs: number; unsaved: number } {
     return {
       active: this.active.size,
@@ -1587,7 +1670,6 @@ export class MeetingTranslator {
     };
   }
 
-  /** The server closing: every batch stopped (its answer never stored), and waited for a moment. */
   async close(): Promise<void> {
     this.closed = true;
     const running = [...this.jobs.values()].map((j) => j.done);
@@ -1596,6 +1678,14 @@ export class MeetingTranslator {
     this.unsaved.clear();
     await Promise.race([Promise.all(running), new Promise((r) => setTimeout(r, 3000).unref())]);
   }
+}
+
+/**
+ * RB4: what a response returns, masked as it is returned — its texts joined in their order (the returned set: two
+ * texts side by side here may complete a value though not side by side in the whole meeting), the standard way.
+ */
+export function maskReturned(texts: readonly string[], registry: KnownSecrets): string[] {
+  return maskTranslationTexts(texts, registry);
 }
 
 /**

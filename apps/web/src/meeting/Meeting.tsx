@@ -649,6 +649,8 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   };
   const lines = transcript.data ? meetingLines(transcript.data) : [];
   const tv = v?.translation;
+  // RB5: a language may be chosen while translating, or when where its runs go now could be approved (halted too).
+  const canChoose = !!tv && (tv.available || !!tv.approvable);
   const translated = lines.some((l) => l.kind === "speech" && l.translation);
   return (
     <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
@@ -770,18 +772,30 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
               번역{" "}
               <select
                 value={tv.targetLang ?? ""}
-                disabled={changing || (!tv.available && tv.targetLang === null)}
+                disabled={changing || (!canChoose && tv.targetLang === null)}
                 onChange={(e) => void translate((e.target.value || null) as MeetingTargetLang | null)}
                 data-testid="meeting-translation-target"
               >
                 <option value="">끔</option>
                 {MEETING_TARGET_LANGS.map((l) => (
-                  <option key={l} value={l} disabled={!tv.available}>
+                  <option key={l} value={l} disabled={!canChoose}>
                     {MEETING_LANG_TEXT[l]}
                   </option>
                 ))}
               </select>
             </label>
+          )}
+          {/* RB5: halted, and where its runs go now could be approved — on again, the same language too. */}
+          {open && tv.halted && tv.approvable && tv.targetLang !== null && (
+            <button
+              type="button"
+              className="small"
+              disabled={changing}
+              onClick={() => void translate(tv.targetLang)}
+              data-testid="meeting-translation-reapprove"
+            >
+              지금 연결로 다시 켜기
+            </button>
           )}
           {(tv.targetLang !== null || translated) && (
             <button
@@ -804,8 +818,8 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
               원문 {MEETING_LANG_TEXT[tv.sourceLang]} · 바꾸면 다음 줄부터 적용돼요
             </span>
           )}
-          {/* PR #289 r2 (P3): turning it on here sends the transcript too — said wherever it can be turned on. */}
-          {open && tv.available && (
+          {/* Turning it on here sends the transcript too — said wherever it can be turned on (r2 P3, RB5). */}
+          {open && canChoose && (
             <span className="muted" data-testid="meeting-translation-panel-notice">
               {MEETING_TRANSLATION_NOTICE}
             </span>

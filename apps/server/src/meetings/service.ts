@@ -50,6 +50,7 @@ import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wa
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 import {
+  maskReturned,
   MeetingTranslator,
   raiseAll,
   type Approval,
@@ -555,6 +556,8 @@ export class MeetingService {
     if (on) return;
     this.closeFollowers();
     // #287: every translation batch stopped (its answer never stored); no meeting is translated any more.
+    // RB2: every meeting ever translated halted for good (whatever its minutes' state), then its work stopped.
+    this.translator?.haltAll("meeting_switched_off");
     this.translator?.dropAll();
     // RE2: before reading anything, the minutes runs this process began are stopped, and the step under way — so
     // nothing more is made while the switch is off, whatever the database answers next.
@@ -1044,16 +1047,42 @@ export class MeetingService {
         };
       }),
     }));
-    return {
-      version: m.transcriptVersion,
-      liveTail,
-      pieces: pieces
-        .filter((p) => since === undefined || p.version > since)
-        .map(({ version: _v, ...p }) => {
-          void _v;
-          return p;
-        }),
-    };
+    const returned = pieces
+      .filter((p) => since === undefined || p.version > since)
+      .map(({ version: _v, ...p }) => {
+        void _v;
+        return p;
+      });
+    // RB4: what is returned, masked as it is returned — its words (stored and held, in line order) joined, and its
+    // translations joined: pieces left out by `since` never let two returned texts complete a known value.
+    const slots: {
+      seq: number;
+      index: number;
+      tail: boolean;
+      get: () => string;
+      set: (t: string) => void;
+    }[] = [];
+    for (const p of returned)
+      p.segments.forEach((x, index) =>
+        slots.push({ seq: p.seq, index, tail: false, get: () => x.text, set: (t) => (x.text = t) }),
+      );
+    for (const l of liveTail)
+      slots.push({ seq: l.seq, index: l.index, tail: true, get: () => l.text, set: (t) => (l.text = t) });
+    slots.sort((a, b) => a.seq - b.seq || a.index - b.index || Number(a.tail) - Number(b.tail));
+    const words = maskReturned(
+      slots.map((x) => x.get()),
+      this.o.registry ?? knownSecrets,
+    );
+    slots.forEach((x, k) => x.set(words[k]!));
+    const said = returned.flatMap((p) =>
+      p.segments.flatMap((x) => (x.translation && "text" in x.translation ? [x.translation] : [])),
+    );
+    const translated = maskReturned(
+      said.map((x) => x.text),
+      this.o.registry ?? knownSecrets,
+    );
+    said.forEach((x, k) => (x.text = translated[k]!));
+    return { version: m.transcriptVersion, liveTail, pieces: returned };
   }
 
   /**
@@ -1129,9 +1158,15 @@ export class MeetingService {
   setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
     const before = this.get(conversationId);
     if (!before) throw new MeetingRefusal("not_found", 404);
-    // Halted for good (RA4: a stop, the switch, a restart, a permission taken back): never on again.
-    const forGood =
-      !!before.translationHalted && before.translationHalted !== "meeting_translation_connection";
+    // Judged first (RB1, written when it finds a halt — approvals not the destination revoked); halted for good (a
+    // stop, the switch, a restart, the account or its permission): never on again.
+    try {
+      this.translator?.evaluate(before, { apply: true });
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId, err: e });
+    }
+    const now0 = this.get(conversationId) ?? before;
+    const forGood = !!this.translator?.haltedForGood(now0);
     // Turned on — from off, or again after it halted because its approval no longer matched (RA2): approved now,
     // where the meeting's runs go, for the lines from here on (never the lines before). Another target while its
     // approval still passes: the same approval.
@@ -1139,8 +1174,8 @@ export class MeetingService {
     let keep: Approval = { connectionId: null, credentialVersion: null };
     // (A meeting halted for good is refused in the write — after the check that it still records.)
     if (targetLang !== null && !forGood) {
-      const on = before.targetLang !== null && !before.translationHalted;
-      if (on && this.translator?.approvalPasses(before))
+      const on = now0.targetLang !== null && !now0.translationHalted;
+      if (on && this.translator?.approvalPasses(now0))
         keep = {
           connectionId: before.translationConnectionId,
           credentialVersion: before.translationCredentialVersion,
@@ -1161,12 +1196,7 @@ export class MeetingService {
           throw new MeetingRefusal("meeting_not_recording", 409);
         // The same target on the same approval: nothing changes.
         if ((m.targetLang ?? null) === targetLang && !pin) return false;
-        if (
-          m.translationHalted &&
-          m.translationHalted !== "meeting_translation_connection" &&
-          targetLang !== null
-        )
-          throw new MeetingRefusal("meeting_translation_unavailable", 409);
+        if (forGood && targetLang !== null) throw new MeetingRefusal("meeting_translation_unavailable", 409);
         // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
         let from = { seq: 0, index: 0 };
         for (const r of this.pieces(conversationId))
@@ -1207,8 +1237,10 @@ export class MeetingService {
                   translationPinned: true,
                   translationConnectionId: pin.connectionId,
                   translationCredentialVersion: pin.credentialVersion,
-                  // A halt for a mismatched approval ends with a new approval (RA4); one for good never does.
-                  ...(m.translationHalted === "meeting_translation_connection"
+                  // A halt lifted only so (its destination or Haiku's policy) ends with a new approval; one for good
+                  // never does (refused above).
+                  ...(m.translationHalted === "meeting_translation_connection" ||
+                  m.translationHalted === "meeting_translation_model"
                     ? { translationHalted: null }
                     : {}),
                 }
@@ -1223,6 +1255,7 @@ export class MeetingService {
       })
       .immediate();
     if (changed) {
+      if (pin) this.translator?.reapproved(conversationId);
       if (targetLang !== null) this.translator?.activate(conversationId);
       this.changed(conversationId);
       this.wake();
@@ -1496,9 +1529,11 @@ export class MeetingService {
    * before (its next piece, its next pass).
    */
   accessChanged(userId?: string): void {
-    void userId;
     try {
-      // RA3: the approval epoch goes up — every batch and kept answer dropped, every meeting judged again.
+      // RB2: the owner's account or its meetings' permission gone — all of their meetings halted for good, at once.
+      if (userId && (!this.o.allowed(userId) || (this.o.active && !this.o.active(userId))))
+        this.translator?.haltAll("meeting_not_allowed", userId);
+      // RA3, RB1: the approval epoch goes up — every batch and kept answer dropped, every meeting judged again.
       this.translator?.approvalsChanged();
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });

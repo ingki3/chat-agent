@@ -205,6 +205,10 @@ export const MeetingTranslationView = MeetingTranslationAccess.extend({
   targetLang: MeetingTargetLang.nullable(),
   /** Lines are still being translated in this process (the live stream stays open for them after the end). */
   active: z.boolean(),
+  /** RB5: why its translation is halted (a fixed code), or null. */
+  halted: z.string().nullable().optional(),
+  /** RB5: where its runs go now could be approved — turning it on again (the same language too) while it records. */
+  approvable: z.boolean().optional(),
 });
 export type MeetingTranslationView = z.infer<typeof MeetingTranslationView>;
 
