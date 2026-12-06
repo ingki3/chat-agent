@@ -4,6 +4,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  MEETING_LIVE_AT_HEADER,
   MEETING_LIVE_SAMPLE_HEADER,
   MEETING_LIVE_SEQ_HEADER,
   MEETING_SESSION_HEADER,
@@ -42,23 +43,31 @@ function speech(ms: number, amp = 3000): Buffer {
 
 type Call = { gen: number; seconds: number; wav: string; existed: boolean };
 
-/** The provisional worker, scripted: each worker's start, each call's answer, and waits the test opens. */
+/**
+ * The provisional worker, scripted: each worker's start, each call's answer, and waits the test opens. A start or a call
+ * that waits ends at once when its worker is stopped (its process group killed) — as the real one does.
+ */
 function fakeLive() {
   const st = {
-    workers: [] as { gen: number; dir: string; up: boolean; stopped: boolean }[],
+    workers: [] as { gen: number; dir: string; up: boolean; stopped: boolean; exitedAt?: number }[],
     calls: [] as Call[],
     startOk: true,
     startGate: undefined as Promise<void> | undefined,
     callGate: undefined as Promise<void> | undefined,
     answer: undefined as ((n: number, seconds: number) => LiveAnswer) | undefined,
+    /** A stop whose exit is not seen within the deadline: `exited()` waits for this. */
+    exitGate: undefined as Promise<void> | undefined,
   };
   const factory: LiveWorkerFactory = ({ gen, dir }) => {
-    const w = { gen, dir, up: false, stopped: false };
+    const w: (typeof st.workers)[number] = { gen, dir, up: false, stopped: false };
     st.workers.push(w);
+    let killed!: () => void;
+    const kill = new Promise<void>((r) => (killed = r));
+    const exitGate = st.exitGate;
     return {
       gen,
       async start() {
-        if (st.startGate) await st.startGate;
+        if (st.startGate) await Promise.race([st.startGate, kill]);
         if (w.stopped) return false;
         w.up = st.startOk;
         return w.up;
@@ -67,7 +76,7 @@ function fakeLive() {
         const pcm = readWavPcm(wav);
         const seconds = (pcm?.length ?? 0) / (RATE * 2);
         st.calls.push({ gen, seconds, wav, existed: !!pcm });
-        if (st.callGate) await st.callGate;
+        if (st.callGate) await Promise.race([st.callGate, kill]);
         if (w.stopped) return { ok: false, code: "exit" };
         const a = st.answer?.(st.calls.length, seconds) ?? {
           ok: true as const,
@@ -80,6 +89,12 @@ function fakeLive() {
       async stop() {
         w.up = false;
         w.stopped = true;
+        killed();
+        return exitGate ? "timeout" : "exited";
+      },
+      async exited() {
+        if (exitGate) await exitGate;
+        w.exitedAt ??= Date.now();
       },
       alive: () => w.up && !w.stopped,
     };
@@ -115,6 +130,8 @@ async function setup(o: Parameters<typeof start>[0] = {}) {
           : { [MEETING_SESSION_HEADER]: o2.session ?? m.recorderSession }),
         [MEETING_LIVE_SEQ_HEADER]: String(seq),
         [MEETING_LIVE_SAMPLE_HEADER]: String(sample),
+        // Its place in the stream: every piece exactly 30 s here (unless a test says otherwise).
+        [MEETING_LIVE_AT_HEADER]: String((seq - 1) * 30 * RATE + sample),
         ...o2.headers,
       },
       payload: body,
@@ -228,6 +245,62 @@ describe("the live route (P4, Q3)", () => {
     expect(t.svc.provisionalFor(m.conversation.id)).toBeUndefined();
   });
 
+  it("PR #293 r1: signed out while its body came — refused right before it is buffered", async () => {
+    const t = await setup();
+    const m = await t.create();
+    t.clock.t += 1000;
+    const body = new PassThrough();
+    const pending = t.frame(m, 1, 0, body);
+    body.write(speech(500));
+    await new Promise((r) => setTimeout(r, 20));
+    const out = await t.api(t.f.cookies.owner, "POST", "/api/auth/logout", {});
+    expect(out.statusCode).toBeLessThan(300);
+    body.end(speech(500));
+    const r = await pending;
+    expect([r.statusCode, r.json().error]).toEqual([403, "forbidden"]);
+    expect(t.svc.provisionalFor(m.conversation.id)).toBeUndefined();
+  });
+
+  it("PR #293 r1: a refused body's bytes stay counted against the byte rate", async () => {
+    const t = await setup();
+    const m = await t.create();
+    t.clock.t += 1000;
+    const big = async () => {
+      const s = new PassThrough();
+      const p = t.frame(m, 1, 0, s);
+      s.write(Buffer.alloc(40_000));
+      s.end(Buffer.alloc(40_000));
+      return p;
+    };
+    expect((await big()).statusCode).toBe(413);
+    // ~64,000 bytes consumed of the 128,000 burst: a second body that may be 64,000 does not fit any more.
+    const r = await big();
+    expect([r.statusCode, r.json().error]).toEqual([429, "meeting_live_rate"]);
+  });
+
+  it("PR #293 r1: the switch off (the close's same drop) cuts off a meeting's first frame being received", async () => {
+    const t = await setup();
+    const m = await t.create();
+    t.clock.t += 1000;
+    const s = new PassThrough();
+    const pending = t.frame(m, 1, 0, s);
+    s.write(Buffer.alloc(1000));
+    await new Promise((r) => setTimeout(r, 20));
+    t.svc.setEnabled(false);
+    const r = await pending;
+    expect([r.statusCode, r.json().error]).toEqual([409, "meeting_not_recording"]);
+  });
+
+  it("PR #293 r1: a commit before any live sound still holds — piece 1's late frames before its cut are not kept", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(5)));
+    await t.idle();
+    t.clock.t += 1000;
+    const r = await t.frame(m, 1, 20 * RATE, speech(1000));
+    expect(r.json()).toEqual({ ok: true, kept: 0, gap: false });
+  });
+
   it("without a provisional worker (the default in tests): refused for good (`meeting_live_off`)", async () => {
     const t = await start();
     const m = await t.create();
@@ -324,27 +397,35 @@ describe("scheduling and the worker (P1, P2, Q2, Q5)", () => {
     expect(t.live.st.workers).toHaveLength(0);
   });
 
-  it("confirmed work during a call: its answer is dropped, the slot freed right after, the wait logged (Q2)", async () => {
+  it("PR #293 r1: confirmed work during a call cancels it at once — no release by the test; the confirmed step starts, the wait logged", async () => {
     const t = await setup();
     const m = await t.create();
     await t.speak(m, 2, 0, 4);
     await t.tick();
-    let release!: () => void;
-    t.live.st.callGate = new Promise<void>((r) => (release = r));
+    // The call never answers by itself.
+    t.live.st.callGate = new Promise<void>(() => undefined);
     t.svc.liveTick();
     for (let i = 0; i < 200 && t.live.st.calls.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
     expect(t.live.st.calls).toHaveLength(1);
-    // A piece arrives meanwhile: the call gives way.
+    // A piece arrives meanwhile: the call is cancelled (its worker killed) and the piece's step starts.
+    const arrived = Date.now();
     await t.upload(m, 1, piece(SPEECH(5)));
-    expect(t.calls.transcribe).toHaveLength(0);
-    release();
-    await t.idle();
+    for (let i = 0; i < 500 && t.calls.transcribe.length === 0; i++)
+      await new Promise((r) => setTimeout(r, 2));
     expect(t.calls.transcribe).toHaveLength(1);
+    expect(Date.now() - arrived).toBeLessThan(1000);
+    expect(t.live.st.workers[0]!.stopped).toBe(true);
+    await t.idle();
     expect(t.svc.provisionalFor(m.conversation.id)!.lines).toEqual([]);
-    expect(t.log.join("")).toContain("meeting.live_yield");
-    // Giving way is no failure: the worker is still the same one.
-    expect(t.live.st.workers).toHaveLength(1);
-    expect(t.live.st.workers[0]!.up).toBe(true);
+    // The wait from the confirmed arrival to its start is logged; giving way is no failure.
+    const yields = t.log.filter((l) => l.includes('"meeting.live_yield"'));
+    expect(yields, t.log.filter((l) => l.includes("live")).join("")).toHaveLength(1);
+    expect((JSON.parse(yields[0]!) as { durationMs: number }).durationMs).toBeLessThan(1000);
+    expect(t.log.join("")).not.toContain("meeting.live_failed");
+    // The next tick starts a worker again at once (no backoff).
+    t.live.st.callGate = undefined;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(2);
   });
 
   it("past its budget: the worker stopped and started again after the backoff; five in a row: lines off, the recording goes on", async () => {
@@ -380,7 +461,7 @@ describe("scheduling and the worker (P1, P2, Q2, Q5)", () => {
     expect((await t.view(m.conversation.id)).pieces.done).toBe(1);
   });
 
-  it("confirmed work during the worker's start: it waits the budget at most, then the start is given up (no failure)", async () => {
+  it("PR #293 r1: confirmed work during the worker's start (its warm-up) cancels it at once (no failure)", async () => {
     const t = await setup();
     const m = await t.create();
     await t.speak(m, 2, 0, 4);
@@ -389,9 +470,11 @@ describe("scheduling and the worker (P1, P2, Q2, Q5)", () => {
     expect(t.live.st.workers).toHaveLength(1);
     const began = Date.now();
     await t.upload(m, 1, piece(SPEECH(5)));
-    await t.idle();
-    expect(Date.now() - began).toBeGreaterThanOrEqual(1400);
+    for (let i = 0; i < 500 && t.calls.transcribe.length === 0; i++)
+      await new Promise((r) => setTimeout(r, 2));
     expect(t.calls.transcribe).toHaveLength(1);
+    expect(Date.now() - began).toBeLessThan(1000);
+    await t.idle();
     expect(t.live.st.workers[0]!.stopped).toBe(true);
     expect(t.log.join("")).not.toContain("meeting.live_failed");
     // The next tick may start again at once (giving way is no failure: no backoff).
@@ -399,6 +482,75 @@ describe("scheduling and the worker (P1, P2, Q2, Q5)", () => {
     await t.tick();
     expect(t.live.st.workers).toHaveLength(2);
     expect(t.live.st.workers[1]!.up).toBe(true);
+  });
+
+  it("PR #293 r1: a stop whose exit is not seen: the slot is freed, but no next worker and its folder kept until the exit", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 2, 0, 4);
+    let exit!: () => void;
+    t.live.st.exitGate = new Promise<void>((r) => (exit = r));
+    await t.tick();
+    const dir = t.live.st.workers[0]!.dir;
+    t.live.st.exitGate = undefined;
+    t.live.st.answer = () => ({ ok: false, code: "timeout" });
+    await t.tick();
+    expect(t.live.st.workers[0]!.stopped).toBe(true);
+    expect(t.log.join("")).toContain('"meetingCode":"live_stop_unconfirmed"');
+    // Past the backoff: still no next generation, the folder still there (and kept by the sweep).
+    t.clock.t += 10_000;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
+    expect(fs.existsSync(dir)).toBe(true);
+    // Its exit is seen: the folder goes, the next generation may start.
+    exit();
+    for (let i = 0; i < 100 && fs.existsSync(dir); i++) await new Promise((r) => setTimeout(r, 2));
+    expect(fs.existsSync(dir)).toBe(false);
+    t.live.st.answer = undefined;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(2);
+  });
+
+  it("PR #293 r1: an error answer keeps the worker but its next call waits the backoff too", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 2, 0, 4);
+    await t.tick();
+    t.live.st.answer = () => ({ ok: false, code: "error" });
+    await t.tick();
+    expect(t.live.st.calls).toHaveLength(1);
+    expect(t.live.st.workers[0]!.up).toBe(true);
+    // New sound, but within the backoff: no call to the worker still running.
+    await t.speak(m, 2, 4, 1);
+    await t.tick();
+    expect(t.live.st.calls).toHaveLength(1);
+    t.clock.t += 2000;
+    t.live.st.answer = undefined;
+    await t.tick();
+    expect(t.live.st.calls).toHaveLength(2);
+  });
+
+  it("PR #293 r1: failures belong to the meeting's lines — a next meeting starts with none", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 2, 0, 4);
+    t.live.st.startOk = false;
+    for (let i = 0; i < 3; i++) {
+      await t.tick();
+      t.clock.t += 60_000;
+      await t.speak(m, 2, 4 + i, 1);
+    }
+    expect((t.log.join("").match(/live_start_failed/g) ?? []).length).toBe(3);
+    expect((await t.finish(m, 0)).statusCode).toBe(200);
+    await t.settle(m.conversation.id);
+    // Another meeting: its first try is at once (no backoff carried over) and the count starts again.
+    const m2 = await t.create();
+    t.live.st.startOk = true;
+    await t.speak(m2, 1, 0, 3);
+    const before = t.live.st.workers.length;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(before + 1);
+    expect(t.live.st.workers.at(-1)!.up).toBe(true);
   });
 
   it("a live folder left by an earlier process is removed at start (the sweep)", async () => {
@@ -543,16 +695,15 @@ describe("discarding (Q8)", () => {
     await gone(t, id);
   });
 
-  it("an answer that comes after a discard is never shown (the generation and the meeting checked first)", async () => {
+  it("an answer that comes after a discard is never shown; 회의 종료 cancels a call at once (no failure)", async () => {
     const { t, m, id } = await ready();
     await t.speak(m, 1, 4, 2);
-    let release!: () => void;
-    t.live.st.callGate = new Promise<void>((r) => (release = r));
+    t.live.st.callGate = new Promise<void>(() => undefined);
     t.svc.liveTick();
     for (let i = 0; i < 200 && t.live.st.calls.length < 2; i++) await new Promise((r) => setTimeout(r, 2));
     expect((await t.finish(m, 0)).statusCode).toBe(200);
-    release();
     await t.svc.idle();
+    expect(t.live.st.workers.every((w) => w.stopped)).toBe(true);
     expect(t.svc.provisionalFor(id)).toBeUndefined();
     // Dropped by a discard: not the worker's failure.
     expect(t.log.join("")).not.toContain("meeting.live_failed");

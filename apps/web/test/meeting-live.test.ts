@@ -214,13 +214,13 @@ describe("the sender", () => {
 
   it("frames go one at a time with their piece and place; a transient refusal pauses (dropping), a permanent one ends it", async () => {
     let t = 0;
-    const sent: { seq: number; sample: number; n: number }[] = [];
+    const sent: { seq: number; sample: number; n: number; at: number }[] = [];
     let fail: unknown;
     const { s, a } = await make(
       async (f) => {
-        const x = f as { seq: number; sample: number; pcm: Int16Array };
+        const x = f as { seq: number; sample: number; at: number; pcm: Int16Array };
         if (fail) throw fail;
-        sent.push({ seq: x.seq, sample: x.sample, n: x.pcm.length });
+        sent.push({ seq: x.seq, sample: x.sample, n: x.pcm.length, at: x.at });
       },
       () => t,
     );
@@ -228,7 +228,7 @@ describe("the sender", () => {
     a.second(0);
     a.second(48_000);
     await waitFor(() => sent.length === 1, "one frame");
-    expect(sent[0]).toEqual({ seq: 1, sample: 0, n: 16_000 });
+    expect(sent[0]).toEqual({ seq: 1, sample: 0, n: 16_000, at: 0 });
     // A busy server: paused; what comes within the backoff is dropped (the server sees a hole).
     fail = Object.assign(new Error("busy"), { status: 503, code: "meeting_live_busy" });
     a.second(96_000);
@@ -241,8 +241,11 @@ describe("the sender", () => {
     t += 1000;
     a.second(192_000);
     await waitFor(() => sent.length === 2, "sending again");
-    // The frame of 3–4 s (the one of 2–3 s was refused, 2–3 s dropped while paused).
+    // The frame of 3–4 s (the one of 2–3 s was refused, 2–3 s dropped while paused): its place in the stream jumps
+    // past what was lost — the server sees the hole (PR #293 r1), whatever the pieces.
     expect(sent[1]!.sample).toBe(3 * 16_000);
+    expect(sent[1]!.at).toBe(3 * 16_000);
+    expect(sent[1]!.at).toBeGreaterThan(sent[0]!.at + sent[0]!.n);
     // One frame refused for its order: dropped, the next goes.
     fail = Object.assign(new Error("order"), { status: 409, code: "meeting_live_order" });
     a.second(240_000);
@@ -260,6 +263,19 @@ describe("the sender", () => {
     expect(sent).toHaveLength(3);
     expect(a.nodes[0]!.disconnect).toHaveBeenCalled();
     expect(a.nodes[0]!.port.postMessage).toHaveBeenCalledWith("stop");
+    // PR #293 r1 P3: nothing of it kept — the framer and its samples being built let go.
+    expect(s.framer).toBeUndefined();
+  });
+
+  it("PR #293 r1 P3: stopped while a frame is being built: the framer (and its samples) let go", async () => {
+    const send = vi.fn(async () => ({}));
+    const { s, a } = await make(send);
+    a.nodes[0]!.port.onmessage!({ data: { frame: 0, data: ramp(4096, 0.2) } });
+    expect(s.framer).toBeDefined();
+    s.stop();
+    expect(s.framer).toBeUndefined();
+    a.nodes[0]!.port.onmessage!({ data: { frame: 4096, data: ramp(48_000, 0.2) } });
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("a worklet that cannot load: the tap is off, nothing else happens", async () => {
@@ -322,16 +338,21 @@ describe("in the recorder", () => {
     a.second(0);
     a.second(48_000);
     await waitFor(() => calls.live.mock.calls.length === 1, "a frame");
-    expect(calls.live.mock.calls[0]!.slice(0, 3)).toEqual(["m1", 1, 0]);
-    expect(calls.live.mock.calls[0]![4]).toBe("s1");
+    const at = (c: unknown[]) => c[1] as { seq: number; sample: number; at: number };
+    expect([
+      calls.live.mock.calls[0]![0],
+      at(calls.live.mock.calls[0]!).seq,
+      at(calls.live.mock.calls[0]!).sample,
+    ]).toEqual(["m1", 1, 0]);
+    expect(calls.live.mock.calls[0]![2]).toBe("s1");
     // Piece 2 starts at 30 s (the context's clock says so too).
     a.ctxs[0]!.currentTime = 30;
     await vi.advanceTimersByTimeAsync(30_000);
     a.second(30 * 48_000);
     a.second(31 * 48_000);
-    const piece2 = () => calls.live.mock.calls.filter((c) => c[1] === 2);
+    const piece2 = () => calls.live.mock.calls.filter((c) => at(c).seq === 2);
     await waitFor(() => piece2().length === 1, "piece 2's frame");
-    expect(piece2()[0]!.slice(0, 3)).toEqual(["m1", 2, 0]);
+    expect(at(piece2()[0]!)).toMatchObject({ seq: 2, sample: 0, at: 30 * 16_000 });
     const sentBefore = calls.live.mock.calls.length;
     const done = recorder.finish();
     // Stopped the moment the recording is being finished: nothing more, even before the last upload.
@@ -342,6 +363,8 @@ describe("in the recorder", () => {
     await done;
     expect(calls.live.mock.calls).toHaveLength(sentBefore);
     expect(recorder.snapshot()!.phase).toBe("done");
+    // PR #293 r1 P3: the ended recording keeps no sender.
+    expect((recorder as unknown as { current: { live: unknown } }).current.live).toBeNull();
   });
 
   it("a tap that fails never touches the recording: its pieces go up and it finishes normally", async () => {
