@@ -106,10 +106,21 @@ function panel(view: Record<string, unknown>, transcript: MeetingTranscript = TR
 function startScreen(
   state: Record<string, unknown>,
   runtime?: "claude-code" | "codex",
-  choice?: { selection: ChatSettings; access: { available: boolean; reason: string | null } },
+  choice?: {
+    selection: ChatSettings;
+    access?: { available: boolean; reason: string | null };
+    failed?: boolean;
+  },
 ) {
   const client = new QueryClient();
-  if (choice) client.setQueryData(translationAccessKey(choice.selection), choice.access);
+  if (choice?.access) client.setQueryData(translationAccessKey(choice.selection), choice.access);
+  if (choice?.failed)
+    client.setQueryDefaults(translationAccessKey(choice.selection), { retryOnMount: false });
+  if (choice?.failed)
+    client
+      .getQueryCache()
+      .build(client, { queryKey: translationAccessKey(choice.selection) })
+      .setState({ status: "error", error: new Error("network"), fetchStatus: "idle" });
   client.setQueryData(MEETINGS_KEY, {
     enabled: true,
     reason: null,
@@ -288,4 +299,20 @@ it("PR #289 r2 (P3): the panel says the transcript is sent wherever translation 
   });
   expect(cannot).not.toContain("meeting-translation-panel-notice");
   expect(panel({ status: "done" })).not.toContain("meeting-translation-panel-notice");
+});
+
+it("PR #289 RA9: the chip's choice not answered yet — 확인 중; its asking failed — 확인 실패; never the default's answer", () => {
+  const shared: ChatSettings = { runtime: "claude-code", model: "fake-large", effort: null, useShared: true };
+  const free = { translation: { available: true, reason: null } };
+  const checking = startScreen(free, "claude-code", { selection: shared });
+  expect(between(checking, "meeting-translation-reason")).toEqual([
+    "이 선택으로 번역할 수 있는지 확인하는 중이에요.",
+  ]);
+  expect(checking).toMatch(
+    /disabled=""[^>]*data-testid="meeting-target-lang"|data-testid="meeting-target-lang"[^>]*disabled=""/,
+  );
+  const failed = startScreen(free, "claude-code", { selection: shared, failed: true });
+  expect(between(failed, "meeting-translation-reason")).toEqual([
+    "이 선택으로 번역할 수 있는지 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+  ]);
 });

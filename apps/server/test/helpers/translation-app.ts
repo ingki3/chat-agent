@@ -5,7 +5,8 @@ import {
   type CreateMeetingResponse,
   type MeetingTranscript,
 } from "@agentlee/shared";
-import type { ModelCapability } from "../../src/runtime/adapter.js";
+import type { ModelCapability, RuntimeRegistry } from "../../src/runtime/adapter.js";
+import type { TranslationLimits } from "../../src/meetings/translate.js";
 import { defaultScript, FakeRuntime, typedText, type FakeStep } from "../../src/runtime/fake.js";
 import { knownSecrets } from "../../src/secrets/known.js";
 import { closers, piece, SPEECH, start, type Script } from "./meeting-app.js";
@@ -83,13 +84,18 @@ export async function app(
     needsConnection?: boolean;
     rt?: FakeRuntime;
     texts?: Record<number, string>;
+    /** More of the translation's limits (one line per batch, no context …). */
+    limits?: Partial<TranslationLimits>;
+    /** The app's runtimes (e.g. Claude and Codex both); the test's `rt` should be one of them. */
+    runtimes?: RuntimeRegistry;
   } = {},
 ) {
   const rt = o.rt ?? runtime(o.hook ?? {}, o);
   const t = await start({
     runtime: rt,
     script: { ...o.script, texts: o.texts ?? TEXTS },
-    translation: { backoffMs: o.backoffMs ?? 0 },
+    translation: { backoffMs: o.backoffMs ?? 0, ...o.limits },
+    ...(o.runtimes ? { app: { runtimes: o.runtimes } } : {}),
   });
   return { ...t, rt };
 }

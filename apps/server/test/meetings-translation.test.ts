@@ -503,9 +503,10 @@ describe("the end contract (T4)", () => {
     releaseGate("tr-access");
     await t.app.meetings!.translationIdle();
     expect(rows(t, id)).toEqual([]);
+    // PR #289 RA2: its runs no longer go where it was approved — halted until turned on again.
     expect(t.app.meetings!.view(id)!.translation).toMatchObject({
       available: false,
-      reason: "meeting_translation_runtime",
+      reason: "meeting_translation_connection",
     });
   });
 });

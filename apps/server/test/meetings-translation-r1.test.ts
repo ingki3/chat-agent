@@ -63,7 +63,8 @@ describe("P1: the connection approved when translation was turned on is pinned",
       available: false,
       reason: "meeting_translation_connection",
     });
-    expect((await shown(t, id))["3.0"]).toBeUndefined();
+    // RA2: its lines' approval no longer is where the runs go — 번역 실패 for good (never sent elsewhere).
+    expect((await shown(t, id))["3.0"]).toEqual({ lang: "en", state: "failed" });
   });
 
   it("a batch under way when its connection goes is stopped and its answer never stored", async () => {
