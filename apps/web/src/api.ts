@@ -126,6 +126,7 @@ import {
   CreateMeetingResponse,
   MEETING_ERRORS,
   MEETING_SESSION_HEADER,
+  MEETING_LIVE_AT_HEADER,
   MEETING_LIVE_SAMPLE_HEADER,
   MEETING_LIVE_SEQ_HEADER,
   LiveFrameResponse,
@@ -322,6 +323,49 @@ async function ask(
   }
   if (unreadable) throw new ResponseReadError("json", build, { cause: unreadable });
   return { body: json, build };
+}
+
+/**
+ * #286 (PR #293 r1): one live frame (16 kHz mono s16, about a second) for the provisional lines — its piece, its first
+ * sample's place in the piece and in the tab's sample stream. A request of its own, apart from `ask()`: an answer the
+ * outer login or the session refused, or a network failure, is only this frame's error (`ApiError` with its status and
+ * code) — never a reload, a login screen or an outer-login check, which would cost the recording page its piece in
+ * progress. Every other caller keeps `ask()`'s behaviour.
+ */
+async function sendLiveFrame(
+  id: string,
+  frame: { seq: number; sample: number; at: number; pcm: Int16Array },
+  session: string,
+  signal?: AbortSignal,
+): Promise<LiveFrameResponse> {
+  const res = await fetch(`/api/meetings/${enc(id)}/live`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+      [CSRF_HEADER]: "1",
+      "Content-Type": "application/octet-stream",
+      [MEETING_SESSION_HEADER]: session,
+      [MEETING_LIVE_SEQ_HEADER]: String(frame.seq),
+      [MEETING_LIVE_SAMPLE_HEADER]: String(frame.sample),
+      [MEETING_LIVE_AT_HEADER]: String(frame.at),
+    },
+    body: new Blob([frame.pcm as Int16Array<ArrayBuffer>]),
+    ...(signal ? { signal } : {}),
+  });
+  let json: unknown = undefined;
+  if (isJsonResponse(res))
+    try {
+      json = await res.json();
+    } catch {
+      json = undefined;
+    }
+  else void res.body?.cancel().catch(() => {});
+  if (!res.ok) throw new ApiError(res.status, errorField(json) ?? "unknown", json ?? {});
+  const p = LiveFrameResponse.safeParse(json);
+  if (!p.success) throw new ApiError(res.status, "unknown", {});
+  return p.data;
 }
 
 /** A request whose answer is used as it is (or not at all): its body. */
@@ -1000,32 +1044,13 @@ export const meetingsApi = {
     ),
   stop: async (id: string, reason: "upload_failed" | "mic_lost" | "user") =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/stop`, { reason })),
-  /**
-   * #286: one live frame (16 kHz mono s16, about a second) of the recording tab — its piece and its first sample's place
-   * in it — for the provisional lines.
-   */
-  live: async (
+  /** #286: one live frame of the recording tab (`sendLiveFrame`: never reloads the page or signs it out). */
+  live: (
     id: string,
-    seq: number,
-    sample: number,
-    pcm: Int16Array,
+    frame: { seq: number; sample: number; at: number; pcm: Int16Array },
     session: string,
     signal?: AbortSignal,
-  ) =>
-    read(
-      LiveFrameResponse,
-      await ask(
-        "PUT",
-        `/api/meetings/${enc(id)}/live`,
-        new Blob([pcm as Int16Array<ArrayBuffer>]),
-        {
-          [MEETING_SESSION_HEADER]: session,
-          [MEETING_LIVE_SEQ_HEADER]: String(seq),
-          [MEETING_LIVE_SAMPLE_HEADER]: String(sample),
-        },
-        signal,
-      ),
-    ),
+  ) => sendLiveFrame(id, frame, session, signal),
   /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
   retryMinutes: async (id: string, attempt: number) =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),

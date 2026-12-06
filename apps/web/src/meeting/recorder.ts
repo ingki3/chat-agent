@@ -183,10 +183,16 @@ class Recording {
       this.live = new LiveSender({
         ctx,
         stream,
-        send: (f, signal) => meetingsApi.live(o.conversationId, f.seq, f.sample, f.pcm, o.session, signal),
+        send: (f, signal) => meetingsApi.live(o.conversationId, f, o.session, signal),
       });
     this.startPiece();
     this.live?.start();
+  }
+
+  /** #286: the live tap stopped and let go (PR #293 r1: nothing of it kept by a recording that ended). */
+  private stopLive(): void {
+    this.live?.stop();
+    this.live = null;
   }
 
   /** The microphone's end (lock L6, both modes with a microphone): the meeting stops, as before. */
@@ -325,7 +331,7 @@ class Recording {
   private fail(): void {
     if (this.failed || this.abandoned) return;
     this.failed = true;
-    this.live?.stop();
+    this.stopLive();
     this.onLast?.();
     clearTimeout(this.timer);
     try {
@@ -350,7 +356,7 @@ class Recording {
   async finish(code: string | null = null): Promise<void> {
     if (this.s.phase !== "recording" || this.abandoned) return;
     // #286 (Q8): the live tap stops the moment the recording is being finished.
-    this.live?.stop();
+    this.stopLive();
     this.set({ phase: "finishing", endCode: code, closedAt: Date.now() });
     clearTimeout(this.timer);
     for (const t of this.limitTimers) clearTimeout(t);
@@ -407,7 +413,7 @@ class Recording {
   /** Replaced by a new recording: nothing more of this one is sent or shown; its microphone is closed. */
   abandon(): void {
     this.abandoned = true;
-    this.live?.stop();
+    this.stopLive();
     this.onLast?.();
     for (const ac of this.aborts) ac.abort();
     clearTimeout(this.timer);
@@ -419,7 +425,7 @@ class Recording {
    * (review R3: its reference dropped first, however often this is called).
    */
   private release(): void {
-    this.live?.stop();
+    this.stopLive();
     const capture = this.capture;
     this.capture = null;
     const meter = this.meter;
