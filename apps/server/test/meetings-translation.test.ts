@@ -150,6 +150,9 @@ describe("off by default, on where it can run (확정 사항 1, T2)", () => {
       available: true,
       reason: null,
       active: false,
+      // RB5: not halted; it could be turned on now.
+      halted: null,
+      approvable: true,
     });
     await feed(t, m, [1, 2]);
     expect(await shown(t, m.conversation.id)).toEqual({});
@@ -481,7 +484,9 @@ describe("the end contract (T4)", () => {
       expect(translationTurns(t)).toHaveLength(1);
       expect(t.rt.closed).toBe(t.rt.opened);
       if (how === "stop") {
-        expect(await shown(t, id)).toEqual({});
+        // RB1: halted for good and no longer recording — its lines left untranslated say 번역 실패.
+        const sh = await shown(t, id);
+        expect(Object.values(sh).every((x) => "state" in x && x.state === "failed")).toBe(true);
         expect(t.app.meetings!.view(id)!.translation).toMatchObject({ active: false });
       }
     });

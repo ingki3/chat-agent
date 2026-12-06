@@ -204,7 +204,8 @@ describe("RA5: a read masks the rows it returns", () => {
     // The stale row (2.0) is still stored; what the read returns never holds the value, joined in order.
     expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}`)).toContain("2.0");
     const sh = await shown(t, id);
-    expect(sh["2.0"]).toBeUndefined();
+    // Its stale row is not shown (the stopped meeting's line says 번역 실패 — RB1).
+    expect(sh["2.0"]).toEqual({ lang: "en", state: "failed" });
     expect(joinedShown(sh)).not.toContain(value);
     expect(joinedShown(sh)).toContain("[숨김]");
   });

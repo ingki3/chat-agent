@@ -316,3 +316,38 @@ it("PR #289 RA9: the chip's choice not answered yet — 확인 중; its asking f
     "이 선택으로 번역할 수 있는지 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
   ]);
 });
+
+it("PR #289 RB5: halted, and where its runs go now could be approved — the languages, 다시 켜기 and the notice", () => {
+  const halted = panel({
+    translation: {
+      sourceLang: "ko",
+      targetLang: "en",
+      available: false,
+      reason: "meeting_translation_connection",
+      active: false,
+      halted: "meeting_translation_connection",
+      approvable: true,
+    },
+  });
+  expect(between(halted, "meeting-translation-reapprove")).toEqual(["지금 연결로 다시 켜기"]);
+  expect(halted).not.toMatch(/<option value="ja" disabled=""/);
+  expect(between(halted, "meeting-translation-panel-notice")).toEqual([MEETING_TRANSLATION_NOTICE]);
+  expect(between(halted, "meeting-translation-unavailable")).toEqual([
+    "번역에 쓸 Claude 연결이 없거나 바뀌어 번역할 수 없어요. 다른 연결로 바꿔 보내지 않아요.",
+  ]);
+  // Halted for good: nothing to approve — no button, the languages off.
+  const forGood = panel({
+    translation: {
+      sourceLang: "ko",
+      targetLang: "en",
+      available: false,
+      reason: "meeting_translation_unavailable",
+      active: false,
+      halted: "meeting_not_allowed",
+      approvable: false,
+    },
+  });
+  expect(forGood).not.toContain("meeting-translation-reapprove");
+  expect(forGood).toMatch(/<option value="ja" disabled=""/);
+  expect(forGood).not.toContain("meeting-translation-panel-notice");
+});

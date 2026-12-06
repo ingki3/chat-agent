@@ -299,7 +299,8 @@ describe("P2: a value registered after the work ended", () => {
     await t.app.meetings!.translationIdle();
     expect(turns(t).length).toBe(before);
     expect(JSON.stringify(rows(t, id))).not.toContain(value);
-    expect((await shown(t, id))["1.0"]).toBeUndefined();
+    // RB1: stopped (halted for good, no longer recording) — its stale line says 번역 실패, never made again.
+    expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", state: "failed" });
   });
 });
 
