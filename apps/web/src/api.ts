@@ -1000,6 +1000,18 @@ export const meetingsApi = {
   /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
   retryMinutes: async (id: string, attempt: number) =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),
+  /** 실시간 번역 (#287, PR #289 r2): whether a meeting started with this choice of the chip could be translated. */
+  translationAccess: async (s: ChatSettings | null | undefined) => {
+    const q = new URLSearchParams();
+    if (s) {
+      q.set("runtime", s.runtime);
+      if (s.model) q.set("model", s.model);
+      if (s.effort) q.set("effort", s.effort);
+      q.set("useShared", s.useShared ? "1" : "0");
+    }
+    const qs = q.toString();
+    return read(MeetingsState, await ask("GET", `/api/meetings${qs ? `?${qs}` : ""}`)).translation ?? null;
+  },
   /** 실시간 번역 (#287): the target from the next line on, or off (null). */
   setTranslation: async (id: string, targetLang: MeetingTargetLang | null) =>
     read(MeetingView, await ask("PUT", `/api/meetings/${enc(id)}/translation`, { targetLang })),

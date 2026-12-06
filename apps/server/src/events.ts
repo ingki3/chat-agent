@@ -17,8 +17,15 @@ export type ResourceAccessChanged = {
   scope?: string;
 };
 
+/**
+ * An admin changed what a user may use — their skills (one, or the whole list) or runtime policy — or, no user, a
+ * server-wide skill switch (#287: work under way for them, a meeting's translation, is checked again at once).
+ */
+export type PermissionsChanged = { userId?: string };
+
 type EventMap = {
   "user-access-changed": [UserAccessChanged];
+  "permissions-changed": [PermissionsChanged];
   "resource-access-changed": [ResourceAccessChanged];
 };
 

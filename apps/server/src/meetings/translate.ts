@@ -165,6 +165,11 @@ type Ok = Extract<Access, { ok: true }>;
 
 type Planned = {
   target: MeetingTargetLang;
+  /** The boundary its lines were given (T5) — and with it the connection approved for them (P1). */
+  boundary: { fromSeq: number; fromIndex: number };
+  connectionId: string | null;
+  /** Each line's tries key (its words and context now — P2: a new fingerprint counts its tries afresh). */
+  keys: Map<string, string>;
   /** The lines to translate (consecutive, in order) and the context before them. */
   lines: TranslationLine[];
   context: TranslationLine[];
@@ -187,7 +192,13 @@ type Job = {
 type Unsaved = { job: Job; answer: Map<string, string> | undefined; tries: number; at: number };
 
 type Row = typeof meetingTranslations.$inferSelect;
-type Target = { fromSeq: number; fromIndex: number; targetLang: MeetingTargetLang | null };
+/** A target boundary (T5): from this line on, this target — on the connection approved with it (P1, null: none needed). */
+type Target = {
+  fromSeq: number;
+  fromIndex: number;
+  targetLang: MeetingTargetLang | null;
+  connectionId: string | null;
+};
 
 const key = (l: { seq: number; index: number }) => `${l.seq}.${l.index}`;
 const rowKey = (r: { seq: number; lineIndex: number }) => `${r.seq}.${r.lineIndex}`;
@@ -332,6 +343,14 @@ export class MeetingTranslator {
    * wait hold even while the database cannot record them. A line's count goes once its translation is stored.
    */
   private readonly sent = new Map<string, Map<string, { n: number; at: number }>>();
+  /**
+   * Per connection and model: a usage limit the runtime answered, held in memory first (P2) — whatever the database
+   * does with its record; dropped once the record is written (the store then answers).
+   */
+  private readonly limitedConn = new Map<string, number>();
+  /** Limits answered whose record could not be written yet: written again on the next passes. */
+  private readonly limitWrites: { connectionId: string; model: string; info: LimitInfo; tries: number }[] =
+    [];
   /** Per meeting: an answer whose write failed — only its write is tried again (P2). */
   private readonly unsaved = new Map<string, Unsaved>();
   /** Per meeting: a usage limit answered where no connection records it (a runtime without connections). */
@@ -422,6 +441,7 @@ export class MeetingTranslator {
     adapter: RuntimeAdapter,
     connectionId: string | null,
     useShared = false,
+    effort?: string | null,
   ): Access {
     const caps = adapter.capabilities();
     if (caps.needsConnection && !connectionId) return { ok: false, code: "meeting_translation_connection" };
@@ -445,6 +465,8 @@ export class MeetingTranslator {
         capabilities: caps,
         requested: {
           model: MEETING_TRANSLATION_MODEL,
+          // A job's own effort (P2): refused when the policy no longer allows it.
+          ...(effort ? { effort } : {}),
           ...(connectionId ? { connectionId } : {}),
           ...(useShared ? { useShared: true } : {}),
         },
@@ -467,40 +489,90 @@ export class MeetingTranslator {
   }
 
   /**
-   * A meeting's translation as it was turned on (P1): the connection pinned then, Haiku still this user's on it, the
-   * conversation still on Claude, no usage limit — or why not (never another connection: a pinned one gone or no
-   * longer usable is `meeting_translation_connection`).
+   * Lines given a boundary go only on the connection approved with it (P1): the meeting's conversation still on Claude
+   * and its runs still choosing that very connection now (its settings, `useShared` too — a change of the meeting's
+   * connection stops the translation instead of moving it), Haiku still this user's on it (the policy; for a job, its
+   * own effort too), no usage limit (recorded, or held in memory) — or why not. Never another connection.
    */
-  private pinned(m: MeetingRow): Access {
+  private onBoundary(m: MeetingRow, connectionId: string | null, effort?: string | null): Access {
     if (!m.translationPinned) return { ok: false, code: "meeting_translation_unavailable" };
     const s = this.host.settings(m.conversationId);
     if (!s.exists) return { ok: false, code: "meeting_translation_unavailable" };
     const c = this.claude(s.settings);
     if ("ok" in c) return c;
-    const h = this.onConnection(m.ownerId, c.adapter, m.translationConnectionId);
+    const resolve = this.deps.resolve;
+    if (resolve) {
+      let base: RunSettings;
+      try {
+        base = resolve({
+          userId: m.ownerId,
+          runtime: "claude-code",
+          capabilities: c.adapter.capabilities(),
+          requested: s.settings?.useShared ? { useShared: true } : {},
+          current: { model: s.settings?.model ?? null, effort: s.settings?.effort ?? null },
+        });
+      } catch (e) {
+        return this.denied(e);
+      }
+      if ((base.connectionId ?? null) !== connectionId)
+        return { ok: false, code: "meeting_translation_connection" };
+    }
+    const h = this.onConnection(m.ownerId, c.adapter, connectionId, false, effort);
     if (!h.ok) return h;
+    const now = this.host.now();
     const here = this.limitedHere.get(m.conversationId);
-    if (here !== undefined && here > this.host.now())
+    const conn = connectionId ? this.limitedConn.get(`${connectionId}|${h.model}`) : undefined;
+    if ((here !== undefined && here > now) || (conn !== undefined && conn > now))
       return { ok: false, code: "meeting_translation_limited", wait: true };
     return this.limited(h.connectionId) ?? h;
+  }
+
+  /** The meeting's current approval (its latest turning on): what the page says while translation is on. */
+  private pinned(m: MeetingRow): Access {
+    return this.onBoundary(m, m.translationConnectionId);
+  }
+
+  /**
+   * What ends a meeting's translation for good, from its stored state (P1): stopped (any reason — the user, the
+   * switch, a permission taken back, a failure, a restart), an earlier build's `ended`, or a pass ended by the switch
+   * or a restart (`failed` with those codes). Normal ends (done, failed minutes) are not.
+   */
+  private ended(m: MeetingRow): boolean {
+    return (
+      m.status === "stopped" ||
+      m.status === "ended" ||
+      (m.status === "failed" &&
+        (m.errorCode === "meeting_switched_off" || m.errorCode === "meeting_interrupted"))
+    );
+  }
+
+  /** The checks of the gate that are not the connection's: the switch, the ledger, the stored end, the account. */
+  private common(m: MeetingRow): Extract<Access, { ok: false }> | undefined {
+    if (!this.host.enabled() || this.host.halted(m.conversationId) || this.ended(m))
+      return { ok: false, code: "meeting_translation_unavailable" };
+    if (!this.host.active(m.ownerId) || !this.host.allowed(m.ownerId))
+      return { ok: false, code: "meeting_translation_unavailable" };
+    return undefined;
   }
 
   /**
    * The one check (P1) — before a batch starts, right before its turn is sent (the session open) and right before
    * its answer is stored, and whenever the admin changes a permission: the switch on, no stop of the meeting decided
-   * (the ledger) or written, the owner's account active and still allowed its meetings, the pinned connection with
-   * Haiku (the policy, no usage limit) — and, for a job, the very connection and credential it was started with.
+   * (the ledger) or stored, the owner's account active and still allowed its meetings, the connection approved for
+   * the lines (`onBoundary`) — and, for a job, the very connection, credential, model and effort it was started with.
    */
   private gate(m: MeetingRow, job?: Job): Access {
-    if (!this.host.enabled() || this.host.halted(m.conversationId))
-      return { ok: false, code: "meeting_translation_unavailable" };
-    if (m.status === "stopped" || m.status === "ended")
-      return { ok: false, code: "meeting_translation_unavailable" };
-    if (!this.host.active(m.ownerId) || !this.host.allowed(m.ownerId))
-      return { ok: false, code: "meeting_translation_unavailable" };
-    const a = this.pinned(m);
-    if (!a.ok || !job) return a;
-    if (a.connectionId !== job.access.connectionId || a.connectionVersion !== job.access.connectionVersion)
+    const c = this.common(m);
+    if (c) return c;
+    if (!job) return this.pinned(m);
+    const a = this.onBoundary(m, job.plan.connectionId, job.access.effort);
+    if (!a.ok) return a;
+    if (
+      a.connectionId !== job.access.connectionId ||
+      a.connectionVersion !== job.access.connectionVersion ||
+      a.model !== job.access.model ||
+      a.effort !== job.access.effort
+    )
       return { ok: false, code: "meeting_translation_connection" };
     return a;
   }
@@ -526,6 +598,7 @@ export class MeetingTranslator {
    */
   meetingAccessView(m: MeetingRow): MeetingTranslationAccess {
     if (m.targetLang !== null && m.translationPinned) return this.view(() => this.gate(m));
+    // Off: whether it can be turned on now — not for a meeting whose translation ended for good.
     const s = this.host.settings(m.conversationId);
     return this.view(() =>
       s.exists ? this.access(m.ownerId, s.settings) : { ok: false, code: "meeting_translation_unavailable" },
@@ -547,19 +620,23 @@ export class MeetingTranslator {
 
   /**
    * After a value registered later made some of a meeting's translations stale (P2): their batches are made again —
-   * a meeting ended normally too (done or failed minutes), never a stopped one; the gate decides on every pass.
+   * a meeting ended normally (`done`) too, never a stopped, switched-off or failed one; the gate decides on every
+   * pass. The stale translations themselves are removed and the rest masked whatever the meeting's state.
    */
   private reschedule(meetingId: string): void {
     const m = this.host.get(meetingId);
-    if (!m || !m.translationPinned || m.status === "stopped" || m.status === "ended") return;
-    if (this.host.halted(meetingId)) return;
+    if (!m || !m.translationPinned || this.host.halted(meetingId)) return;
+    // A normal end (`done`), or a meeting still going — never a stopped, switched-off or failed one (P1).
+    if (!["recording", "finishing", "finalizing", "done"].includes(m.status)) return;
     this.activate(meetingId);
   }
 
   /** Not translated any more (stopped, deleted, …): its batch stopped, its answer (kept or coming) never stored. */
   drop(meetingId: string, code?: MeetingCode): void {
     this.stopJob(meetingId, code);
-    this.gens.set(meetingId, (this.gens.get(meetingId) ?? 0) + 1);
+    // Nothing of it may be stored any more: its job is gone from the map (a late answer is refused by that) and its
+    // kept answer too — no generation is kept for it (P3).
+    this.gens.delete(meetingId);
     this.unsaved.delete(meetingId);
     this.sent.delete(meetingId);
     this.limitedHere.delete(meetingId);
@@ -577,7 +654,8 @@ export class MeetingTranslator {
     const job = this.jobs.get(meetingId);
     if (!job) return;
     this.jobs.delete(meetingId);
-    this.gens.set(meetingId, (this.gens.get(meetingId) ?? 0) + 1);
+    // Raised only while the meeting is still translated here (a kept answer of the old generation is dropped).
+    if (this.active.has(meetingId)) this.gens.set(meetingId, (this.gens.get(meetingId) ?? 0) + 1);
     if (!job.abort.signal.aborted) job.abort.abort();
     if (code)
       logEvent(this.host.log, "warn", "meeting.translation_failed", {
@@ -587,14 +665,14 @@ export class MeetingTranslator {
   }
 
   /**
-   * An admin changed this user's permissions or account (P1): every batch of their meetings checked at once (the
-   * gate) — one that no longer passes is stopped, its answer never stored.
+   * An admin changed this user's permissions or account (P1) — or, no user, a server-wide one: every batch of their
+   * meetings (of all) checked at once (the gate) — one that no longer passes is stopped, its answer never stored.
    */
-  recheck(userId: string): void {
+  recheck(userId?: string): void {
     for (const [id, job] of [...this.jobs]) {
       try {
         const m = this.host.get(id);
-        if (!m || m.ownerId !== userId) continue;
+        if (!m || (userId !== undefined && m.ownerId !== userId)) continue;
         const g = this.gate(m, job);
         if (!g.ok) this.stopJob(id, g.code);
       } catch {
@@ -723,6 +801,7 @@ export class MeetingTranslator {
         fromSeq: meetingTranslationTargets.fromSeq,
         fromIndex: meetingTranslationTargets.fromIndex,
         targetLang: meetingTranslationTargets.targetLang,
+        connectionId: meetingTranslationTargets.connectionId,
       })
       .from(meetingTranslationTargets)
       .where(eq(meetingTranslationTargets.meetingId, meetingId))
@@ -730,14 +809,34 @@ export class MeetingTranslator {
       .sort((a, b) => a.fromSeq - b.fromSeq || a.fromIndex - b.fromIndex);
   }
 
-  /** A line's target: the last boundary at or before it (T5). */
-  private targetOf(targets: readonly Target[], l: { seq: number; index: number }): MeetingTargetLang | null {
-    let t: MeetingTargetLang | null = null;
+  /** A line's boundary: the last one at or before it (T5) — its target and its approved connection (P1). */
+  private boundaryOf(targets: readonly Target[], l: { seq: number; index: number }): Target | undefined {
+    let t: Target | undefined;
     for (const b of targets) {
-      if (before({ seq: b.fromSeq, index: b.fromIndex }, l)) t = b.targetLang;
+      if (before({ seq: b.fromSeq, index: b.fromIndex }, l)) t = b;
       else break;
     }
     return t;
+  }
+
+  /** Lines from `a` on belong to boundary `b` (the start of its approval). */
+  private within(b: { fromSeq: number; fromIndex: number }, l: { seq: number; index: number }): boolean {
+    return before({ seq: b.fromSeq, index: b.fromIndex }, l);
+  }
+
+  /**
+   * A line's tries key (P2): its words, language and its context's words now (up to `context` lines before it, of its
+   * own approval) — a registration that changes them counts the new input's tries afresh.
+   */
+  private triesKey(lines: readonly TranslationLine[], i: number, b: Target): string {
+    const l = lines[i]!;
+    const ctx = lines.slice(Math.max(0, i - this.limits.context), i).filter((x) => this.within(b, x));
+    const fp = crypto
+      .createHash("sha256")
+      .update(JSON.stringify([l.lang, l.text, ...ctx.map((x) => [key(x), x.text])]))
+      .digest("hex")
+      .slice(0, 16);
+    return `${key(l)}|${fp}`;
   }
 
   /** The lines from `a` to `b` (both included, in order), or undefined when either is not a line any more. */
@@ -764,8 +863,8 @@ export class MeetingTranslator {
   }
 
   /** A line's tries so far (the stored ones of a still valid row, or the ones counted in memory) and the last one's time. */
-  private tries(meetingId: string, l: TranslationLine, r: Row | undefined, rowOk: boolean) {
-    const s = this.sent.get(meetingId)?.get(key(l));
+  private tries(meetingId: string, triesKey: string, r: Row | undefined, rowOk: boolean) {
+    const s = this.sent.get(meetingId)?.get(triesKey);
     const stored = rowOk && r?.status === "failed" ? r : undefined;
     return {
       n: Math.max(stored?.attempts ?? 0, s?.n ?? 0),
@@ -790,18 +889,43 @@ export class MeetingTranslator {
     );
     const shown = new Map(withText.map((r, i) => [rowKey(r), masked[i]!]));
     const rows = new Map(all.map((r) => [rowKey(r), r]));
-    let working: boolean | undefined;
-    const pending = () => (working ??= this.active.has(m.conversationId) && this.gate(m).ok);
-    for (const l of lines) {
-      const target = this.targetOf(targets, l);
-      if (!target || l.lang === target) continue;
+    const blocked = this.common(m);
+    let meetingOk: boolean | undefined;
+    const approvals = new Map<Target, Access>();
+    const approval = (b: Target) => {
+      let a = approvals.get(b);
+      if (!a) {
+        try {
+          a = blocked ?? this.onBoundary(m, b.connectionId);
+        } catch {
+          a = { ok: false, code: "meeting_translation_unavailable" };
+        }
+        approvals.set(b, a);
+      }
+      return a;
+    };
+    for (const [i, l] of lines.entries()) {
+      const b = this.boundaryOf(targets, l);
+      const target = b?.targetLang;
+      if (!b || !target || l.lang === target) continue;
       const r = rows.get(key(l));
       const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines);
       const text = ok ? shown.get(key(l)) : undefined;
-      if (ok && r.status === "done" && text !== undefined) out.set(key(l), { lang: target, text });
-      else if (this.tries(m.conversationId, l, r, ok).n >= this.limits.attempts)
-        out.set(key(l), { lang: target, state: "failed" });
-      else if (pending()) out.set(key(l), { lang: target, state: "pending" });
+      if (ok && r.status === "done" && text !== undefined) {
+        out.set(key(l), { lang: target, text });
+        continue;
+      }
+      const a = approval(b);
+      const tried = this.tries(m.conversationId, this.triesKey(lines, i, b), r, ok).n;
+      if (tried >= this.limits.attempts) out.set(key(l), { lang: target, state: "failed" });
+      else if (a.ok) {
+        if (this.active.has(m.conversationId)) out.set(key(l), { lang: target, state: "pending" });
+      } else if (!a.wait && !blocked) {
+        // Its approved connection cannot be used any more while the meeting's own can (turned on again on another):
+        // never sent on another one — 번역 실패 (P1).
+        meetingOk ??= this.pinned(m).ok;
+        if (meetingOk) out.set(key(l), { lang: target, state: "failed" });
+      }
     }
     return out;
   }
@@ -819,6 +943,10 @@ export class MeetingTranslator {
       this.dropAll();
       return;
     }
+    // Usage limits whose record could not be written yet (their memory copy holds meanwhile).
+    for (const w of this.limitWrites.splice(0)) this.writeLimit(w);
+    const now = this.host.now();
+    for (const [k, until] of this.limitedConn) if (until <= now) this.limitedConn.delete(k);
     for (const id of [...this.active]) {
       try {
         this.stepOne(id);
@@ -836,37 +964,40 @@ export class MeetingTranslator {
     const m = this.host.get(id);
     // Stopped (확정 사항 4, T4) — or its stop decided (P1): never translated further; `ended` is an earlier build's.
     if (!m) return this.drop(id);
-    if (m.status === "stopped" || m.status === "ended" || this.host.halted(id))
-      return this.drop(id, "meeting_translation_unavailable");
+    // Ended for good (stopped, switched off, …) or its stop decided (P1): never translated further.
+    if (this.ended(m) || this.host.halted(id)) return this.drop(id, "meeting_translation_unavailable");
     const job = this.jobs.get(id);
-    const g = this.gate(m, job);
     if (job) {
-      // The connection changed, Haiku or a permission was taken back: stopped, its answer never stored.
+      // The connection changed, Haiku, its effort or a permission was taken back: stopped, its answer never stored.
+      const g = this.gate(m, job);
       if (!g.ok) this.stopJob(id, g.code);
       return;
     }
-    if (!g.ok) {
-      // A usage limit passes by itself; otherwise, once the recording is over, nothing more comes.
-      if (!g.wait && m.status !== "recording" && m.status !== "finishing") this.drop(id, g.code);
+    const c = this.common(m);
+    if (c) {
+      if (m.status !== "recording" && m.status !== "finishing") this.drop(id, c.code);
       return;
     }
     const kept = this.unsaved.get(id);
     if (kept) return this.saveAgain(id, kept);
-    const state = `${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}`;
+    const state = `${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}:${m.translationConnectionId ?? ""}`;
     if (this.idleAt.get(id) === state) return;
     if (this.jobs.size >= this.limits.concurrent) return;
     const lines = this.host.lines(id);
     if (!lines) return this.drop(id);
-    const { plan, waiting } = this.plan(m, lines);
+    const { plan, waiting, blocked } = this.plan(m, lines);
     if (!plan) {
+      // A usage limit, a wait before a retry: looked at again on the next passes.
       if (waiting) return;
-      // Nothing left: once the recording is over (every line confirmed), the meeting is done here (T4).
+      // Nothing left — or nothing that may be sent (its connection no longer approved): once the recording is over
+      // (every line confirmed), the meeting is done here (T4).
       if (m.status !== "recording" && m.status !== "finishing" && lines.every((l) => l.released))
         return this.drop(id);
-      this.idleAt.set(id, state);
+      // Lines held back by their connection are looked at again on every pass (it may come back).
+      if (!blocked) this.idleAt.set(id, state);
       return;
     }
-    this.launch(m, g, plan);
+    this.launch(m, plan.access, plan);
   }
 
   /** A kept answer's write tried again, after a wait (doubled each time); given up after `SAVE_TRIES`. */
@@ -894,58 +1025,89 @@ export class MeetingTranslator {
 
   /**
    * The next batch of a meeting: its first confirmed line still to translate (none, a stale one, or a failed one with
-   * tries left whose wait is over), then the lines right after it with the same target, up to `lines` and `chars`;
-   * the `context` lines before it. `waiting`: a failed line still waits for its next try.
+   * tries left whose wait is over) whose approved connection passes (P1), then the lines right after it of the same
+   * boundary (target and approval), up to `lines` and `chars`; as context the `context` lines before it that belong to
+   * the same approval (never a line approved for another connection). `waiting`: a retry's wait or a usage limit;
+   * `blocked`: lines held back because their approval no longer passes.
    */
-  private plan(m: MeetingRow, lines: readonly TranslationLine[]): { plan?: Planned; waiting: boolean } {
+  private plan(
+    m: MeetingRow,
+    lines: readonly TranslationLine[],
+  ): { plan?: Planned & { access: Ok }; waiting: boolean; blocked: boolean } {
     const targets = this.targets(m.conversationId);
-    if (!targets.some((t) => t.targetLang)) return { waiting: false };
+    if (!targets.some((t) => t.targetLang)) return { waiting: false, blocked: false };
     const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
     const now = this.host.now();
     let waiting = false;
-    /** Whether this line is to be translated now: its target, or null; `tried`: its tries so far. */
-    const due = (l: TranslationLine): { target: MeetingTargetLang; tried: number } | null => {
+    let blocked = false;
+    const approvals = new Map<Target, Access>();
+    const approval = (b: Target) => {
+      let a = approvals.get(b);
+      if (!a) approvals.set(b, (a = this.onBoundary(m, b.connectionId)));
+      return a;
+    };
+    /** Whether this line is to be translated now: its boundary, or null; `tried`: its tries so far. */
+    const due = (i: number): { b: Target; tried: number; key: string } | null => {
+      const l = lines[i]!;
       if (!l.released) return null;
-      const target = this.targetOf(targets, l);
-      if (!target || l.lang === target) return null;
+      const b = this.boundaryOf(targets, l);
+      const target = b?.targetLang;
+      if (!b || !target || l.lang === target) return null;
       const r = rows.get(key(l));
       const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
       if (ok && r.status === "done") return null;
-      const t = this.tries(m.conversationId, l, r, ok);
+      const k = this.triesKey(lines, i, b);
+      const t = this.tries(m.conversationId, k, r, ok);
       if (t.n >= this.limits.attempts) return null;
       if (t.n > 0 && now - t.at < this.limits.backoffMs * 2 ** (t.n - 1)) {
         waiting = true;
         return null;
       }
-      return { target, tried: t.n };
+      const a = approval(b);
+      if (!a.ok) {
+        if (a.wait) waiting = true;
+        else blocked = true;
+        return null;
+      }
+      return { b, tried: t.n, key: k };
     };
     for (let i = 0; i < lines.length; i++) {
-      const first = due(lines[i]!);
+      const first = due(i);
       if (!first) continue;
       const batch = [lines[i]!];
+      const keys = new Map([[key(lines[i]!), first.key]]);
       let chars = lines[i]!.text.length;
       let tried = first.tried;
       for (let j = i + 1; j < lines.length && batch.length < this.limits.lines; j++) {
         const l = lines[j]!;
-        const d = due(l);
-        if (!d || d.target !== first.target || chars + l.text.length > this.limits.chars) break;
+        const d = due(j);
+        if (!d || d.b !== first.b || chars + l.text.length > this.limits.chars) break;
         batch.push(l);
+        keys.set(key(l), d.key);
         chars += l.text.length;
         tried = Math.max(tried, d.tried);
       }
-      const context = lines.slice(Math.max(0, i - this.limits.context), i);
+      const context = lines
+        .slice(Math.max(0, i - this.limits.context), i)
+        .filter((x) => this.within(first.b, x));
+      const target = first.b.targetLang!;
       return {
         plan: {
-          target: first.target,
+          target,
+          boundary: { fromSeq: first.b.fromSeq, fromIndex: first.b.fromIndex },
+          connectionId: first.b.connectionId,
+          keys,
           lines: batch,
           context,
-          fp: batchFp(m.sourceLang, first.target, [...context, ...batch]),
+          fp: batchFp(m.sourceLang, target, [...context, ...batch]),
           tried,
+          access: approval(first.b) as Ok,
         },
         waiting,
+        blocked,
       };
     }
-    return { waiting };
+    return { waiting, blocked };
   }
 
   private launch(m: MeetingRow, access: Ok, plan: Planned): void {
@@ -969,6 +1131,8 @@ export class MeetingTranslator {
       })
       .finally(() => {
         if (this.jobs.get(id) === job) this.jobs.delete(id);
+        // Nothing of the meeting can come late any more: its generation goes too (P3).
+        if (!this.active.has(id) && !this.jobs.has(id) && !this.unsaved.has(id)) this.gens.delete(id);
       });
   }
 
@@ -996,8 +1160,9 @@ export class MeetingTranslator {
     this.sent.set(job.meetingId, lines);
     const at = this.host.now();
     for (const l of job.plan.lines) {
-      const s = lines.get(key(l)) ?? { n: 0, at: 0 };
-      lines.set(key(l), { n: Math.max(0, s.n + by), at: by > 0 ? at : s.at });
+      const k = job.plan.keys.get(key(l)) ?? key(l);
+      const s = lines.get(k) ?? { n: 0, at: 0 };
+      lines.set(k, { n: Math.max(0, s.n + by), at: by > 0 ? at : s.at });
     }
   }
 
@@ -1076,30 +1241,46 @@ export class MeetingTranslator {
   private limitReached(job: Job, info: LimitInfo): void {
     this.count(job, -1);
     const conn = job.access.connectionId;
-    try {
-      if (conn) this.deps.recordLimit?.(conn, job.access.model, info);
-    } catch (e) {
-      logEvent(this.host.log, "warn", "meeting.translation_failed", {
-        conversationId: job.meetingId,
-        err: e,
-      });
-    }
-    if (!conn || !this.deps.recordLimit) {
-      const now = this.host.now();
-      const until =
-        info.resetsAt !== undefined && Number.isFinite(info.resetsAt)
-          ? info.resetsAt
-          : now +
-            (info.retryAfterMs !== undefined && Number.isFinite(info.retryAfterMs)
-              ? info.retryAfterMs
-              : 60_000);
-      this.limitedHere.set(job.meetingId, Math.max(until, now + 1000));
-    }
+    const now = this.host.now();
+    const at =
+      info.resetsAt !== undefined && Number.isFinite(info.resetsAt)
+        ? info.resetsAt
+        : now +
+          (info.retryAfterMs !== undefined && Number.isFinite(info.retryAfterMs)
+            ? info.retryAfterMs
+            : 60_000);
+    // Bounded as the connection store bounds a run's (at most a day).
+    const until = Math.min(Math.max(at, now + 1000), now + 24 * 60 * 60_000);
+    // In memory first (P2): nothing is sent until it passes, whatever the record's write does.
+    if (conn) this.limitedConn.set(`${conn}|${job.access.model}`, until);
+    else this.limitedHere.set(job.meetingId, until);
+    if (conn && this.deps.recordLimit)
+      this.writeLimit({ connectionId: conn, model: job.access.model, info, tries: 0 });
     this.host.changed(job.meetingId);
     logEvent(this.host.log, "warn", "meeting.translation_failed", {
       conversationId: job.meetingId,
       meetingCode: "meeting_translation_limited",
     });
+  }
+
+  /**
+   * A usage limit recorded as a run's is (the connection store — what new conversations and every check read); once
+   * written, the store answers and the memory's copy goes. A write that fails is tried again on the next passes (at
+   * most 20 times; the memory's copy holds meanwhile).
+   */
+  private writeLimit(w: { connectionId: string; model: string; info: LimitInfo; tries: number }): void {
+    try {
+      this.deps.recordLimit!(w.connectionId, w.model, w.info);
+      this.limitedConn.delete(`${w.connectionId}|${w.model}`);
+    } catch (e) {
+      w.tries++;
+      if (w.tries < 20) this.limitWrites.push(w);
+      logEvent(this.host.log, "warn", "meeting.translation_failed", {
+        meetingCode: "meeting_translation_limited",
+        count: w.tries,
+        err: e,
+      });
+    }
   }
 
   /**
@@ -1135,7 +1316,17 @@ export class MeetingTranslator {
           return false;
         }
         const targets = this.targets(id);
-        const lines = plan.lines.filter((l) => this.targetOf(targets, l) === plan.target);
+        // Each line only while it still has the boundary — target and approved connection — it was sent with.
+        const lines = plan.lines.filter((l) => {
+          const b = this.boundaryOf(targets, l);
+          return (
+            !!b &&
+            b.targetLang === plan.target &&
+            b.connectionId === plan.connectionId &&
+            b.fromSeq === plan.boundary.fromSeq &&
+            b.fromIndex === plan.boundary.fromIndex
+          );
+        });
         const old = new Map(this.rows(id).map((r) => [rowKey(r), r]));
         const next = new Map(old);
         for (const l of lines) {
@@ -1146,12 +1337,12 @@ export class MeetingTranslator {
           const attempts =
             Math.max(
               prev && prev.targetLang === plan.target && prev.status === "failed" ? prev.attempts : 0,
-              (this.sent.get(id)?.get(key(l))?.n ?? 1) - 1,
+              (this.sent.get(id)?.get(plan.keys.get(key(l)) ?? key(l))?.n ?? 1) - 1,
             ) + 1;
           if (text === undefined) failed++;
           else {
             done++;
-            doneKeys.push(key(l));
+            doneKeys.push(plan.keys.get(key(l)) ?? key(l));
           }
           next.set(key(l), {
             meetingId: id,
@@ -1233,6 +1424,16 @@ export class MeetingTranslator {
   /** Batches running now (tests). */
   running(): number {
     return this.jobs.size;
+  }
+
+  /** What this process still keeps per meeting (tests, PR #289 r2 P3). */
+  tracked(): { active: number; gens: number; jobs: number; unsaved: number } {
+    return {
+      active: this.active.size,
+      gens: this.gens.size,
+      jobs: this.jobs.size,
+      unsaved: this.unsaved.size,
+    };
   }
 
   /** The server closing: every batch stopped (its answer never stored), and waited for a moment. */

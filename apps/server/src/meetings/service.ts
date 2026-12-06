@@ -18,6 +18,7 @@ import {
   type MeetingSourceLang,
   type MeetingTargetLang,
   type MeetingTranscript,
+  type MeetingTranslationAccess,
   type MeetingView,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
@@ -734,7 +735,7 @@ export class MeetingService {
     return undefined;
   }
 
-  state(userId: string): MeetingsState {
+  state(userId: string, settings: ChatSettings | null = null): MeetingsState {
     // The same verdict as the routes': the start's judgement first, then this user's refusal.
     const reason = this.bootPending() ? "meeting_unavailable" : (this.refusal(userId) ?? null);
     const open = this.o.db
@@ -749,11 +750,21 @@ export class MeetingService {
       maxSeconds: MEETING_LIMITS.maxSeconds,
       open: open ? { conversationId: open.id } : null,
       // #287: whether a Claude meeting of this user could be translated (the page's choice; checked again at the start).
-      translation: this.translator?.accessView(userId, null) ?? {
+      translation: this.translator?.accessView(userId, settings) ?? {
         available: false,
         reason: "meeting_translation_unavailable",
       },
     };
+  }
+
+  /** #287 (PR #289 r2): whether a meeting with these run settings (the chip's choice) could be translated. */
+  translationAccess(userId: string, settings: ChatSettings | null): MeetingTranslationAccess {
+    return (
+      this.translator?.accessView(userId, settings) ?? {
+        available: false,
+        reason: "meeting_translation_unavailable",
+      }
+    );
   }
 
   /**
@@ -860,7 +871,15 @@ export class MeetingService {
         if (targetLang !== null)
           this.o.db
             .insert(meetingTranslationTargets)
-            .values({ meetingId: conversation.id, fromSeq: 0, fromIndex: 0, targetLang, createdAt: t })
+            .values({
+              meetingId: conversation.id,
+              fromSeq: 0,
+              fromIndex: 0,
+              targetLang,
+              // Its lines go on the connection approved now, or not at all (PR #289 r2).
+              connectionId: pin?.connectionId ?? null,
+              createdAt: t,
+            })
             .run();
         return { conversation, meeting };
       })
@@ -1102,15 +1121,15 @@ export class MeetingService {
   setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
     const before = this.get(conversationId);
     if (!before) throw new MeetingRefusal("not_found", 404);
-    // Turned on (from off): the connection approved now is pinned (P1). Another target while on: its pinned
-    // connection must still pass (never another one).
+    // Turned on — from off, or again after its approval stopped passing (the meeting's connection changed or went):
+    // the connection approved now is pinned, for the lines from here on (P1, PR #289 r2). Another target while its
+    // approval still passes: the same approval.
     let pin: { connectionId: string | null } | undefined;
+    let keep: string | null = null;
     if (targetLang !== null) {
-      if (before.targetLang !== null && before.translationPinned) {
-        const a = this.translator?.meetingAccessView(before);
-        if (!a?.available)
-          throw new MeetingRefusal((a?.reason ?? "meeting_translation_unavailable") as MeetingCode, 409);
-      } else {
+      const on = before.targetLang !== null && before.translationPinned;
+      if (on && this.translator?.meetingAccessView(before).available) keep = before.translationConnectionId;
+      else {
         const c = this.o.conversations.get(conversationId);
         const p = this.translationPin(before.ownerId, c ? settingsOf(c) : null);
         if ("code" in p) throw new MeetingRefusal(p.code, 409);
@@ -1124,9 +1143,8 @@ export class MeetingService {
         if (!m) throw new MeetingRefusal("not_found", 404);
         if (!MEETING_OPEN.has(m.status) || this.ending(m))
           throw new MeetingRefusal("meeting_not_recording", 409);
-        if ((m.targetLang ?? null) === targetLang) return false;
-        // Turned on meanwhile by another request: its pin stands; otherwise this one's.
-        if (pin && m.targetLang !== null && m.translationPinned) pin = undefined;
+        // The same target on the same approval: nothing changes.
+        if ((m.targetLang ?? null) === targetLang && !pin) return false;
         // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
         let from = { seq: 0, index: 0 };
         for (const r of this.pieces(conversationId))
@@ -1138,6 +1156,7 @@ export class MeetingService {
             fromSeq: from.seq,
             fromIndex: from.index,
             targetLang,
+            connectionId: targetLang === null ? null : pin ? pin.connectionId : keep,
             createdAt: t,
           })
           .onConflictDoUpdate({
@@ -1146,7 +1165,11 @@ export class MeetingService {
               meetingTranslationTargets.fromSeq,
               meetingTranslationTargets.fromIndex,
             ],
-            set: { targetLang, createdAt: t },
+            set: {
+              targetLang,
+              connectionId: targetLang === null ? null : pin ? pin.connectionId : keep,
+              createdAt: t,
+            },
           })
           .run();
         this.o.db
@@ -1172,6 +1195,11 @@ export class MeetingService {
   /** #287: waits until no translation batch runs (tests). */
   async translationIdle(): Promise<void> {
     await this.translator?.idle();
+  }
+
+  /** #287: what the translation still keeps per meeting (tests). */
+  translationTracked() {
+    return this.translator?.tracked() ?? { active: 0, gens: 0, jobs: 0, unsaved: 0 };
   }
 
   /** #287: translation batches running now (tests). */
@@ -1429,7 +1457,7 @@ export class MeetingService {
    * meetings checked at once (a revoked one stopped, its answer never stored). The meeting itself is judged as
    * before (its next piece, its next pass).
    */
-  accessChanged(userId: string): void {
+  accessChanged(userId?: string): void {
     try {
       this.translator?.recheck(userId);
     } catch (e) {

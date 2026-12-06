@@ -3,6 +3,7 @@ CREATE TABLE `meeting_translation_targets` (
 	`from_seq` integer NOT NULL,
 	`from_index` integer NOT NULL,
 	`target_lang` text,
+	`connection_id` text,
 	`created_at` integer NOT NULL,
 	PRIMARY KEY(`meeting_id`, `from_seq`, `from_index`),
 	FOREIGN KEY (`meeting_id`) REFERENCES `meetings`(`conversation_id`) ON UPDATE no action ON DELETE cascade

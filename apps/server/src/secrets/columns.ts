@@ -558,6 +558,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   // joined) before it is stored and at every read; rescrubbed as text; hidden and made again when its source changes.
   "meeting_translation_targets.meeting_id": ID,
   "meeting_translation_targets.target_lang": ENUM,
+  "meeting_translation_targets.connection_id": ID,
   "meeting_translations.meeting_id": ID,
   "meeting_translations.target_lang": ENUM,
   "meeting_translations.text": {

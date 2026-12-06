@@ -2100,6 +2100,11 @@ export const meetingTranslationTargets = sqliteTable(
     fromSeq: integer("from_seq").notNull(),
     fromIndex: integer("from_index").notNull(),
     targetLang: text("target_lang", { enum: ["ko", "en", "ja", "zh"] }),
+    /**
+     * The connection approved for these lines when this target was set (PR #289 r2): they go on it or not at all —
+     * a later approval (turned on again on another) covers only the lines after its own boundary. Null: none needed.
+     */
+    connectionId: text("connection_id"),
     createdAt: integer("created_at").notNull(),
   },
   (t) => [primaryKey({ columns: [t.meetingId, t.fromSeq, t.fromIndex] })],

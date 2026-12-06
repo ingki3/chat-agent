@@ -203,6 +203,8 @@ export class UserStore {
     if (!u) return;
     const permissions = { ...(u.permissions as UserPermissions), skills };
     this.db.update(users).set({ permissions, updatedAt: this.now() }).where(eq(users.id, userId)).run();
+    // A store made without the app's events (some tests) has no one to tell.
+    (this.events as AppEvents | undefined)?.emit("permissions-changed", { userId });
   }
 
   /** Active admins other than `userId`. */

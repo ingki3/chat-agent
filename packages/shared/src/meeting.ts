@@ -208,6 +208,16 @@ export const MeetingTranslationView = MeetingTranslationAccess.extend({
 });
 export type MeetingTranslationView = z.infer<typeof MeetingTranslationView>;
 
+/** `GET /api/meetings?…` (#287): the new-conversation chip's current choice (all optional) for `translation`. */
+export const MeetingTranslationAccessQuery = z
+  .object({
+    runtime: z.enum(["claude-code", "codex"]).optional(),
+    model: z.string().min(1).max(100).optional(),
+    effort: z.string().min(1).max(20).optional(),
+    useShared: z.enum(["0", "1", "true", "false"]).optional(),
+  })
+  .strict();
+
 /** `PUT /api/meetings/:id/translation`: the target from the next line on (null: off). Recording or finishing only. */
 export const SetMeetingTranslationRequest = z.object({ targetLang: MeetingTargetLang.nullable() }).strict();
 

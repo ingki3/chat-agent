@@ -12,6 +12,7 @@ import {
   RetryMinutesRequest,
   SetMeetingAdminRequest,
   SetMeetingTranslationRequest,
+  MeetingTranslationAccessQuery,
   StopMeetingRequest,
   type CreateMeetingResponse,
   type MeetingAdmin,
@@ -75,15 +76,10 @@ export function registerMeetingRoutes(
   });
   const own = (action: "read" | "write") => ({ resource: { kind: MEETING_KIND, action } });
 
-  // #287 (P1): an admin changing a user's skills (회의록 모드's own permission) or runtime policy (Haiku), or the
-  // account changing — every translation batch of that user's meetings is checked again at once.
-  const PERMISSION_ROUTES = new Set(["/api/admin/users/:id/skills", "/api/admin/users/:id/runtime-policies"]);
-  app.addHook("onResponse", async (req, reply) => {
-    if (req.method !== "PUT" || reply.statusCode >= 300) return;
-    if (!PERMISSION_ROUTES.has(req.routeOptions?.url ?? "")) return;
-    const id = (req.params as { id?: unknown } | undefined)?.id;
-    if (typeof id === "string") meetings.accessChanged(id);
-  });
+  // #287 (P1): an admin changing a user's skills (one or all — 회의록 모드's own permission) or runtime policy (Haiku,
+  // its effort), a server-wide skill switch, or the account changing — every translation batch concerned is checked
+  // again at once.
+  app.appEvents.on("permissions-changed", (e) => meetings.accessChanged(e.userId));
   app.appEvents.on("user-access-changed", (e) => meetings.accessChanged(e.userId));
 
   /**
@@ -102,8 +98,27 @@ export function registerMeetingRoutes(
     meetings.bootPending() ? refuse(reply, new MeetingRefusal("meeting_unavailable", 503), close) : undefined;
   const writable = (reply: FastifyReply, close = false) => ready(reply, close) ?? off(reply, close);
 
-  app.get("/api/meetings", { config: { noResource: "the caller's own state" } }, async (req, reply) =>
-    send(reply, 200, meetings.state(req.ctx.user!.id)),
+  /**
+   * The caller's state. Optional query (#287, PR #289 r2): the new-conversation chip's current choice (runtime, model,
+   * effort, 공용으로 쓰기) — `translation` then says whether a meeting started with it could be translated (the very
+   * connection that choice would use, its Haiku and its limit).
+   */
+  app.get<{ Querystring: Record<string, string | undefined> }>(
+    "/api/meetings",
+    { config: { noResource: "the caller's own state" } },
+    async (req, reply) => {
+      const q = MeetingTranslationAccessQuery.safeParse(req.query ?? {});
+      if (!q.success) return send(reply, 400, { error: "invalid_request" });
+      const settings = q.data.runtime
+        ? {
+            runtime: q.data.runtime,
+            model: q.data.model ?? "",
+            effort: q.data.effort ?? null,
+            useShared: q.data.useShared === "1" || q.data.useShared === "true",
+          }
+        : null;
+      return send(reply, 200, meetings.state(req.ctx.user!.id, settings));
+    },
   );
 
   app.post(

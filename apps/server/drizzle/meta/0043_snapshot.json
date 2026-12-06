@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "e2fd2fbd-d17b-4fd1-a2f1-4ada7ce22ec2",
+  "id": "24f05177-d63a-4d99-beae-ac354a85f6cf",
   "prevId": "794084dc-b54e-4fdd-9144-813cac3694c8",
   "tables": {
     "access_syncs": {
@@ -2668,6 +2668,13 @@
         },
         "target_lang": {
           "name": "target_lang",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "connection_id": {
+          "name": "connection_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

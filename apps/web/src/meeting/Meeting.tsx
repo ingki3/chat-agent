@@ -15,6 +15,7 @@ import {
   meetingSpeaker,
   meetingStamp,
   type ChangeSettingsRequest,
+  type ChatSettings,
   type MeetingLine,
   type MeetingLineTranslation,
   type MeetingSourceLang,
@@ -48,6 +49,16 @@ import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
  */
 
 export const MEETINGS_KEY = ["meetings", "state"] as const;
+/** Whether the chip's current choice could be translated (#287, PR #289 r2): one entry per choice. */
+export const translationAccessKey = (s: ChatSettings | null | undefined) =>
+  [
+    "meetings",
+    "translation-access",
+    s?.runtime ?? null,
+    s?.model ?? null,
+    s?.effort ?? null,
+    s?.useShared ?? null,
+  ] as const;
 /** What the live stream last delivered: the view and the whole transcript (never fetched by these keys). */
 export const meetingKey = (id: string) => ["meeting", id] as const;
 export const meetingTranscriptKey = (id: string) => ["meeting-transcript", id] as const;
@@ -144,10 +155,21 @@ export function MeetingStart(props: {
   settings: () => Promise<ChangeSettingsRequest | undefined>;
   /** The chip's runtime now (#287: translation only on Claude). */
   runtime?: RuntimeId | null | undefined;
+  /**
+   * The chip's whole choice now (PR #289 r2): whether translation can be turned on is asked for it — the connection
+   * it would use (공용으로 쓰기 too), its Haiku and its limit — and asked again whenever it changes.
+   */
+  selection?: ChatSettings | null | undefined;
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const state = useQuery({ queryKey: MEETINGS_KEY, queryFn: meetingsApi.state });
+  const sel = props.selection ?? null;
+  const access = useQuery({
+    queryKey: translationAccessKey(sel),
+    queryFn: () => meetingsApi.translationAccess(sel),
+    enabled: !!state.data?.enabled && (!sel || sel.runtime === "claude-code"),
+  });
   const [starting, setStarting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [mode, setMode] = useState<SourceMode>("mic");
@@ -157,7 +179,7 @@ export function MeetingStart(props: {
   const busy = useRef(false);
   const s = state.data;
   if (!s?.enabled) return null;
-  const noTranslation = startTranslationReason(props.runtime, s.translation);
+  const noTranslation = startTranslationReason(props.runtime ?? sel?.runtime, access.data ?? s.translation);
   // Lock L3: standard features only; where they are missing the tab choices are off and say why.
   const noTab = tabAudioSupport();
   const start = async () => {
@@ -758,6 +780,12 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {open && tv.available && tv.targetLang !== null && (
             <span className="muted" data-testid="meeting-translation-note">
               원문 {MEETING_LANG_TEXT[tv.sourceLang]} · 바꾸면 다음 줄부터 적용돼요
+            </span>
+          )}
+          {/* PR #289 r2 (P3): turning it on here sends the transcript too — said wherever it can be turned on. */}
+          {open && tv.available && (
+            <span className="muted" data-testid="meeting-translation-panel-notice">
+              {MEETING_TRANSLATION_NOTICE}
             </span>
           )}
         </div>
