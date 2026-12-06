@@ -281,6 +281,16 @@ export const LOG_EVENTS = [
   // (its run, the attempt as `count`) or ended (a fixed code when it failed). IDs, numbers and codes only.
   "meeting.finalized",
   "meeting.minutes",
+  // #286 provisional lines: the resident worker ready (its start's time), a call (its time, how many lines shown), one
+  // that failed (a fixed `live_*` code, the failures in a row as `count`), the lines turned off for a meeting, a gap in
+  // what came live (how many so far), the wait of confirmed work for the slot — IDs, numbers and codes only; never a
+  // word.
+  "meeting.live_ready",
+  "meeting.live_call",
+  "meeting.live_failed",
+  "meeting.live_off",
+  "meeting.live_gap",
+  "meeting.live_yield",
 ] as const;
 export type LogEvent = (typeof LOG_EVENTS)[number];
 

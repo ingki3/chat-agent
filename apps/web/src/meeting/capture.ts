@@ -24,6 +24,8 @@ export type Capture = {
   tab: MediaStreamTrack;
   /** Each source's level now (RMS, 0–1); null for a source it does not have, or once closed. */
   levels(): Levels;
+  /** The mixing context (#286: the live tap reads the mix in it). */
+  context?: AudioContext;
   /** Every track stopped and the context closed — once, however often it is called. */
   close(): void;
 };
@@ -230,6 +232,7 @@ export async function openCapture(mode: TabMode, env: Env = browserEnv()): Promi
       stream: out.stream,
       mic: mic?.getAudioTracks()[0] ?? null,
       tab,
+      context: c,
       levels: () =>
         shut
           ? { mic: null, tab: null }

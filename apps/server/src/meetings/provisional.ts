@@ -1,0 +1,596 @@
+import { MEETING_LIMITS, MEETING_LIVE } from "@agentlee/shared";
+
+/**
+ * 회의록 모드's provisional lines (#286): the pure parts — no process, no file, no database. The tab's live PCM is kept
+ * per meeting in **piece-relative** coordinates (the recorder's piece number and the sample inside it, review Q1): a
+ * confirmed commit names exactly what it covered in those terms (a piece up to its cut, a tail to its end — Q4), so
+ * nothing depends on a piece's decoded length or a clock. Nothing here is stored or logged; the words live in memory
+ * only and are shown only.
+ */
+
+export const LIVE = {
+  /** The scheduler's tick: a provisional call is tried this often, never queued (확정 사항 1). */
+  tickMs: 2000,
+  /** One call's budget (① §6): past it the worker is stopped and started again — the deadline to begin cancelling. */
+  budgetMs: 1500,
+  /** The worker's start and warm-up (its `ready`), apart from the budget (review Q2: ① measured 2.86 s, 6.85 s once). */
+  readyMs: 30_000,
+  /** A call needs this much tail, and this much new sound since the last call (① §6). */
+  minTailMs: 2000,
+  minNewMs: 1000,
+  /** One call transcribes at most this much; earlier provisional lines stay as they were. */
+  windowMs: 28_000,
+  /** No call when the next piece is due this soon (① §6: the confirmed path is never delayed by one). */
+  protectMs: 1500,
+  /** Buffered PCM per meeting at most (P4); the oldest goes first (a gap — Q4). */
+  bufferMs: 60_000,
+  /** Requests per second and bytes per second of one meeting's session (P4: twice real time), and their bursts. */
+  requestsPerSecond: 4,
+  requestBurst: 4,
+  bytesPerSecond: 2 * MEETING_LIVE.rate * 2,
+  byteBurst: 4 * MEETING_LIVE.rate * 2,
+  /** Frames being received at once: one per meeting, two on the server. */
+  concurrentPerMeeting: 1,
+  concurrentServer: 2,
+  /** Memory of every live buffer and every frame being received, on the whole server. */
+  memoryBytes: 4 * 1024 * 1024,
+  /** A frame's body must arrive within this. */
+  bodyMs: 10_000,
+  /** Consecutive failures (a failed start, a call past its budget, a worker gone) before a meeting's lines are off. */
+  maxFailures: 5,
+  /** Restart backoff: 2 → 4 → 8 → … → 60 s. */
+  backoffMs: (failures: number) => Math.min(60_000, 2000 * 2 ** Math.max(0, failures - 1)),
+  /** The resident worker's memory at most (a candidate value until measured in production — review Q5). */
+  workerRssBytes: 3.5 * 1024 ** 3,
+  /** One answer line from the worker at most (bytes). */
+  lineBytes: 256 * 1024,
+  /** A stopped worker's exit is waited for this long at most (then the slot is released all the same, logged). */
+  exitMs: 5000,
+} as const;
+
+const RATE = MEETING_LIVE.rate;
+const SAMPLES_PER_MS = RATE / 1000;
+/** The samples a piece may hold at most (its nominal length and the decoder's slack, P5). */
+export const PIECE_SAMPLES_MAX = (MEETING_LIMITS.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds) * RATE;
+
+// ---- the hallucination guard (P3, review Q9) ----
+
+/** 20 ms frames. */
+const GUARD_FRAME = 320;
+/**
+ * A frame has speech when all three hold (PR #293 r2: one rule, deterministic):
+ * - **level** at least `GUARD_ABS_DB`;
+ * - **voiced**: its zero-crossing rate (mean removed) at most `GUARD_MAX_ZCR` — white or hissing noise crosses zero about
+ *   every other sample (≈0.5), a voice's vowels a few times per period (≈0.02–0.1, still ≈0.05 under noise 15 dB
+ *   below it). So noise of any length and level, between silences too, is not speech;
+ * - **modulated**: `GUARD_REL_DB` above a quieter frame on each side within `GUARD_SIDE_FRAMES` (600 ms) — speech rises
+ *   and falls by the syllable, a steady low hum does not. A frame without its right side yet (the newest 600 ms) waits
+ *   a tick.
+ * Chosen by the synthetic tests (meetings-provisional.test.ts): silence or a quiet room × white noise of 0.3–5 s ×
+ * −55/−45/−35 dBFS is never sent; quiet syllables (−45 dBFS), speech over −35 dBFS noise and a short last word are.
+ * **A saving only** (PR #293 replan RT5): a low hum or a steady tone may pass and be sent — what is never shown is the
+ * output filter's (`hallucinated`).
+ */
+const GUARD_ABS_DB = -50;
+const GUARD_MAX_ZCR = 0.25;
+const GUARD_REL_DB = 12;
+const GUARD_SIDE_FRAMES = 30;
+/** Less speech than this in a tail: no call. */
+export const GUARD_MIN_VOICED_MS = 300;
+/** Silence kept after the last speech; the rest is cut. */
+export const GUARD_KEEP_SILENCE_MS = 500;
+/** A segment starting this close to the (cut) input's end is dropped. */
+export const GUARD_END_MS = 300;
+
+export type Speech = {
+  /** Milliseconds of frames with speech. */
+  voicedMs: number;
+  /** Samples up to the end of the last frame with speech (0: none). */
+  lastVoiced: number;
+  /** The input to send: up to the last speech and `GUARD_KEEP_SILENCE_MS` more (samples). */
+  keep: number;
+};
+
+/** Each 20 ms frame's level (dBFS) and zero-crossing rate (its mean removed), a last short frame included. */
+export function frameFeatures(pcm: Buffer): { db: number; zcr: number }[] {
+  const n = pcm.length >> 1;
+  const out: { db: number; zcr: number }[] = [];
+  for (let at = 0; at < n; at += GUARD_FRAME) {
+    const end = Math.min(n, at + GUARD_FRAME);
+    let mean = 0;
+    for (let i = at; i < end; i++) mean += pcm.readInt16LE(i * 2);
+    mean /= Math.max(1, end - at);
+    let sum = 0;
+    let crossings = 0;
+    let prev = 0;
+    for (let i = at; i < end; i++) {
+      const v = pcm.readInt16LE(i * 2) - mean;
+      sum += v * v;
+      if (i > at && v < 0 !== prev < 0) crossings++;
+      prev = v;
+    }
+    const rms = Math.sqrt(sum / Math.max(1, end - at));
+    out.push({
+      db: rms > 0 ? 20 * Math.log10(rms / 32768) : -120,
+      zcr: end - at > 1 ? crossings / (end - at - 1) : 0,
+    });
+  }
+  return out;
+}
+
+/** Where the speech of this PCM is (P3): how much, where it last ends, and how much of it to send. */
+export function speechIn(pcm: Buffer): Speech {
+  const f = frameFeatures(pcm);
+  const n = pcm.length >> 1;
+  let voiced = 0;
+  let lastVoiced = 0;
+  const dip = (i: number, from: number, to: number) => {
+    for (let j = Math.max(0, from); j < Math.min(f.length, to); j++)
+      if (f[j]!.db <= f[i]!.db - GUARD_REL_DB) return true;
+    return false;
+  };
+  for (const [i, x] of f.entries()) {
+    if (x.db < GUARD_ABS_DB || x.zcr > GUARD_MAX_ZCR) continue;
+    if (!dip(i, i - GUARD_SIDE_FRAMES, i) || !dip(i, i + 1, i + 1 + GUARD_SIDE_FRAMES)) continue;
+    voiced += Math.min(GUARD_FRAME, n - i * GUARD_FRAME);
+    lastVoiced = Math.min(n, (i + 1) * GUARD_FRAME);
+  }
+  const keep = lastVoiced ? Math.min(n, lastVoiced + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS) : 0;
+  return { voicedMs: voiced / SAMPLES_PER_MS, lastVoiced, keep };
+}
+
+export type RawSegment = { start: number; end: number; text: string };
+
+/**
+ * The worker's segments (seconds from the input's start) kept for display (P3, Q9): finite and in order, inside the
+ * input, a non-empty text (cut to a segment's length), and none starting within `GUARD_END_MS` of the input's real end
+ * (after the silence cut — Whisper's last words there are mostly invented).
+ */
+export function keptSegments(segments: readonly RawSegment[], inputMs: number): RawSegment[] {
+  const out: RawSegment[] = [];
+  const endS = inputMs / 1000;
+  for (const s of segments) {
+    if (!Number.isFinite(s.start) || !Number.isFinite(s.end) || s.start < 0 || s.end < s.start) continue;
+    const text = s.text.trim().slice(0, MEETING_LIMITS.segmentChars);
+    if (!text) continue;
+    if (s.start >= endS - GUARD_END_MS / 1000) continue;
+    out.push({ start: s.start, end: Math.min(s.end, endS), text });
+  }
+  return out;
+}
+
+// ---- the output filter: what is never shown (RT5) ----
+
+/**
+ * Phrases Whisper makes of silence, noise and music in Korean (① measurement: every silent or noisy 1–5 s tail came back
+ * as "감사합니다." or "다음 영상에서 만나요."; and the ones it is known for). Compared with spaces and punctuation removed.
+ */
+export const HALLUCINATED_PHRASES: readonly string[] = [
+  "감사합니다",
+  "고맙습니다",
+  "시청해 주셔서 감사합니다",
+  "끝까지 시청해 주셔서 감사합니다",
+  "다음 영상에서 만나요",
+  "다음 영상에서 뵙겠습니다",
+  "구독과 좋아요 부탁드립니다",
+  "구독 좋아요 알림 설정 부탁드립니다",
+  "좋아요와 구독 부탁드립니다",
+  "안녕히 계세요",
+  // ① measurement: Whisper's answer to a noisy tail (Korean and kana in one word).
+  "요ぜ",
+];
+
+/** Letters and digits only (spaces, punctuation and symbols removed), lower case. */
+const normalize = (s: string) =>
+  s
+    .normalize("NFC")
+    .replace(/[\s\p{P}\p{S}]/gu, "")
+    .toLowerCase();
+const PHRASES = [...new Set(HALLUCINATED_PHRASES.map(normalize))].sort((a, b) => b.length - a.length);
+
+/**
+ * The text is made of known phrases only (any number, in any order — PR #293 r4: consumed to its end, however often a
+ * phrase repeats; every match shortens it, so this ends).
+ */
+function onlyPhrases(text: string): boolean {
+  let left = normalize(text);
+  while (left) {
+    const p = PHRASES.find((x) => left.startsWith(x));
+    if (!p) return false;
+    left = left.slice(p.length);
+  }
+  return true;
+}
+
+/**
+ * Not in the meeting's own writing (RT5): for Korean, letters of another script only — neither Hangul nor Latin (Latin
+ * words are said in meetings). A Korean sentence with a foreign word in it ("さくら입니다") is Korean.
+ */
+function foreignScript(text: string, language: string | null): boolean {
+  if (language !== "ko") return false;
+  const letters = text.match(/\p{L}/gu) ?? [];
+  return letters.length > 0 && !letters.some((c) => /[\p{Script=Hangul}\p{Script=Latin}]/u.test(c));
+}
+
+/**
+ * The output filter (RT5 — the correctness rule for hallucinations; the speech check before a call only saves calls),
+ * on one call's answer as the worker gave it (its protocol checks passed — before any cut for display, PR #293 r5):
+ * - **known phrases** are judged on the answer's text **all together** (PR #293 r5: however Whisper split it — "다음
+ *   영상에서" / "만나요." is still one known phrase, and "감사합니다." after a sentence is a closing word): only known
+ *   phrases → nothing of the answer is shown;
+ * - **another writing** is judged segment by segment: a segment with no Hangul and no Latin letter goes, the Korean
+ *   sentences of the same answer stay.
+ * `filtered`: nothing of it is shown. The confirmed transcript never passes through this.
+ */
+export function filterAnswer(
+  segments: readonly RawSegment[],
+  language: string | null,
+): { segments: RawSegment[]; filtered: boolean } {
+  const said = segments.filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.text.trim());
+  if (!said.length) return { segments: [], filtered: false };
+  if (onlyPhrases(said.map((s) => s.text).join(" "))) return { segments: [], filtered: true };
+  const kept = said.filter((s) => !foreignScript(s.text, language));
+  return { segments: kept, filtered: !kept.length };
+}
+
+/** One text is only known hallucinated phrases, or (one segment) not in the meeting's writing — for the tests' tables. */
+export function hallucinated(text: string, language: string | null): boolean {
+  return onlyPhrases(text) || foreignScript(text, language);
+}
+
+// ---- the tail (RT1–RT4: coarse and simple — provisional lines are shown only, and replaced) ----
+
+/** One provisional line: its text, where it starts and ends in the tab's sample stream, and the piece it starts in. */
+export type LiveLine = { from: number; to: number; seq: number; text: string };
+
+/** What one call sends and how its answer maps back (copied when it was planned). */
+export type LivePlan = {
+  gen: number;
+  /** The window's start and its (cut) input's end, in the stream. */
+  from: number;
+  to: number;
+  /** Which piece each part of the window is (its stream start), in order. */
+  pieces: { at: number; seq: number }[];
+  /** The input (16 kHz mono s16) and its length. */
+  pcm: Buffer;
+  inputMs: number;
+  /** The held sound's end (in the stream). */
+  rawEnd: number;
+};
+
+export type FrameResult =
+  | { ok: true; kept: number; gap: boolean }
+  /** It overlaps what came before without being a repeat of it (review Q3: `[sample, sample + n)` checked whole). */
+  | { ok: false; code: "meeting_live_order" };
+
+/** Held PCM: one frame's part — its piece, its first sample's place in the stream. */
+type Chunk = { seq: number; at: number; pcm: Buffer };
+
+/**
+ * One meeting's live tail (in memory only — PR #293 replan RT1–RT4). Places are the tab's sample stream (`at`); pieces
+ * are only numbers:
+ * - **RT1** a confirmed commit of piece K drops every chunk of a piece ≤ K and every line starting in one; frames of such
+ *   a piece are not taken any more (a commit before any sound came is remembered the same way). No cut, no sample range.
+ * - **RT2** any doubt about continuity — a hole in the stream, the tab's `reset`, a piece starting before the last one
+ *   received ended (or a start disagreeing with its own earlier frames), more than `bufferMs` held — drops everything:
+ *   PCM, lines, the call under way (its generation), the last call's place.
+ * - **RT3** lines carry no meeting time: they are shown after the confirmed transcript, in order.
+ * - **RT4** a call takes the newest `windowMs` of what is held; its answer replaces every line not ending before its
+ *   window. A call needs `minNewMs` of sound since the last one and speech after the last input's end less
+ *   `GUARD_END_MS` (a last word dropped by the end rule is sent again once sound follows it).
+ */
+export class LiveTail {
+  /** Raised by every reset and discard: a call planned before answers into nothing. */
+  gen = 0;
+  /** Resets so far (holes, doubts, the buffer's limit). */
+  gaps = 0;
+  /** When the last frame came (the service's clock). */
+  lastFrameAt = 0;
+  /** The provisional lines, in order. */
+  lines: LiveLine[] = [];
+  /** The worker's failures in a row while this meeting's lines are made, and when the next try may run. */
+  failures = 0;
+  retryAt = 0;
+  /** The highest piece confirmed so far (0: none). */
+  confirmedSeq = 0;
+  private chunks: Chunk[] = [];
+  /** The last frame taken: its piece, its end in the piece, its end in the stream. */
+  private last: { seq: number; sample: number; at: number } | undefined;
+  /** Where each piece starts in the stream (`at - sample` of its frames). */
+  private readonly starts = new Map<number, number>();
+  /** The last call: the held sound's end, and the end of the input it sent. */
+  private calledRaw: number | undefined;
+  private calledInput: number | undefined;
+
+  constructor(private readonly maxSamples = LIVE.bufferMs * SAMPLES_PER_MS) {}
+
+  private held(): number {
+    return this.chunks.reduce((n, c) => n + (c.pcm.length >> 1), 0);
+  }
+
+  bytes(): number {
+    return this.held() * 2;
+  }
+
+  /** Any frame came (a tail made for a meeting with no sound yet, or only by a commit, has none). */
+  heard(): boolean {
+    return this.last !== undefined;
+  }
+
+  /** Milliseconds until the piece being recorded is due (from the newest frame's place and its arrival), or undefined. */
+  dueInMs(now: number, pieceMs: number): number | undefined {
+    if (!this.last) return undefined;
+    return pieceMs - (this.last.sample / SAMPLES_PER_MS + Math.max(0, now - this.lastFrameAt));
+  }
+
+  /** RT2: everything goes — PCM, lines, a call under way, the last call's place. */
+  private reset(): void {
+    this.chunks = [];
+    this.lines = [];
+    this.calledRaw = undefined;
+    this.calledInput = undefined;
+    this.gen++;
+    this.gaps++;
+  }
+
+  /**
+   * A frame (Q3, RT1, RT2): `pcm` at `[sample, sample + n)` of piece `seq`, `at` its first sample in the stream; `reset`:
+   * the tab says what it sent since a piece's start is uncertain. A frame of a confirmed piece, or a repeat of what came,
+   * is taken as nothing; one overlapping the last frame is refused. Any doubt about continuity starts over (RT2).
+   */
+  frame(seq: number, sample: number, at: number, pcm: Buffer, now: number, reset = false): FrameResult {
+    const n = pcm.length >> 1;
+    const end = sample + n;
+    const l = this.last;
+    if (l) {
+      if (seq < l.seq || (seq === l.seq && end <= l.sample) || at + n <= l.at)
+        return { ok: true, kept: 0, gap: false };
+      if ((seq === l.seq && sample < l.sample) || at < l.at) return { ok: false, code: "meeting_live_order" };
+    }
+    const start = at - sample;
+    const known = this.starts.get(seq);
+    const doubt =
+      reset ||
+      (l !== undefined && at !== l.at) ||
+      (known !== undefined && known !== start) ||
+      // A new piece starting before the last one received ended: its boundary was noted late (RT2 — whatever the tab's
+      // one-time `reset` said or did not).
+      (l !== undefined && seq > l.seq && start < l.at) ||
+      // A piece skipped (RT7): the tab's sound stopped for a while (its context suspended), whatever the stream says.
+      (l !== undefined && seq > l.seq + 1);
+    if (doubt) this.reset();
+    this.starts.set(seq, start);
+    this.last = { seq, sample: end, at: at + n };
+    this.lastFrameAt = now;
+    // A confirmed piece's frame (RT1): its place counted (continuity), its sound not taken.
+    if (seq <= this.confirmedSeq) return { ok: true, kept: 0, gap: doubt };
+    this.chunks.push({ seq, at, pcm: Buffer.from(pcm) });
+    let gap = doubt;
+    if (this.held() > this.maxSamples) {
+      // RT2: past the buffer's limit, everything starts over from this frame.
+      this.reset();
+      this.chunks = [{ seq, at, pcm: Buffer.from(pcm) }];
+      gap = true;
+    }
+    return { ok: true, kept: n, gap };
+  }
+
+  /**
+   * A confirmed commit of piece `seq` stored (RT1): every chunk of a piece ≤ `seq` and every line starting in one go;
+   * later frames of those pieces are not taken.
+   */
+  commit(seq: number): void {
+    if (seq <= this.confirmedSeq) return;
+    this.confirmedSeq = seq;
+    this.chunks = this.chunks.filter((c) => c.seq > seq);
+    this.lines = this.lines.filter((l) => l.seq > seq);
+  }
+
+  /**
+   * The next call, if one is due (RT4): at least `minTailMs` held; at least `minNewMs` received since the last call; the
+   * newest `windowMs`; speech in it (`speechIn`, a saving only — RT5) ending after the last call's input end less
+   * `GUARD_END_MS`; the input cut after its last speech. Undefined otherwise.
+   */
+  plan(): LivePlan | undefined {
+    const total = this.held();
+    if (!this.chunks.length || total < LIVE.minTailMs * SAMPLES_PER_MS) return undefined;
+    const runFrom = this.chunks[0]!.at;
+    const runTo = runFrom + total;
+    if (
+      this.calledRaw !== undefined &&
+      runTo - Math.max(this.calledRaw, runFrom) < LIVE.minNewMs * SAMPLES_PER_MS
+    )
+      return undefined;
+    const from = Math.max(runFrom, runTo - LIVE.windowMs * SAMPLES_PER_MS);
+    // Only the chunks the window reaches, copied once (PR #293 r4: never the whole held run); the input is a view of it.
+    const reach = this.chunks.filter((c) => c.at + (c.pcm.length >> 1) > from);
+    const window = Buffer.concat(reach.map((c) => c.pcm)).subarray((from - reach[0]!.at) * 2);
+    const sp = speechIn(window);
+    if (sp.voicedMs < GUARD_MIN_VOICED_MS) return undefined;
+    if (
+      this.calledInput !== undefined &&
+      from + sp.lastVoiced <= this.calledInput - GUARD_END_MS * SAMPLES_PER_MS
+    )
+      return undefined;
+    const pieces: LivePlan["pieces"] = [];
+    for (const c of this.chunks)
+      if (c.at + (c.pcm.length >> 1) > from && pieces.at(-1)?.seq !== c.seq)
+        pieces.push({ at: Math.max(c.at, from), seq: c.seq });
+    return {
+      gen: this.gen,
+      from,
+      to: from + sp.keep,
+      pieces,
+      pcm: window.subarray(0, sp.keep * 2),
+      inputMs: sp.keep / SAMPLES_PER_MS,
+      rawEnd: runTo,
+    };
+  }
+
+  /**
+   * A call's answer (once the service checked it may still be shown): `stale` when a reset or a discard came meanwhile
+   * (`gen`); `filtered` when the output filter keeps nothing of it (RT5, `filterAnswer`: the lines as they were); else
+   * `shown` — its lines (the segments kept, not in a piece confirmed meanwhile; `added` of them) replace every line not
+   * ending before its window (RT4).
+   */
+  apply(
+    plan: LivePlan,
+    segments: readonly RawSegment[],
+    language: string | null,
+  ): { status: "shown" | "filtered" | "stale"; added: number } {
+    if (plan.gen !== this.gen) return { status: "stale", added: 0 };
+    this.calledRaw = Math.max(this.calledRaw ?? 0, plan.rawEnd);
+    this.calledInput = Math.max(this.calledInput ?? 0, plan.to);
+    // The output filter on the answer as it came, then the end rule and the cut for display (PR #293 r5).
+    const f = filterAnswer(segments, language);
+    // Nothing of it shown, the lines as they were (the call still counts as done).
+    if (f.filtered) return { status: "filtered", added: 0 };
+    const kept = keptSegments(f.segments, plan.inputMs);
+    const fresh: LiveLine[] = [];
+    for (const s of kept) {
+      const from = plan.from + Math.round(s.start * RATE);
+      let seq = plan.pieces[0]?.seq ?? 0;
+      for (const p of plan.pieces) if (p.at <= from) seq = p.seq;
+      if (seq <= this.confirmedSeq) continue;
+      fresh.push({
+        from,
+        to: plan.from + Math.max(Math.round(s.end * RATE), Math.round(s.start * RATE) + 1),
+        seq,
+        text: s.text,
+      });
+    }
+    this.lines = [...this.lines.filter((l) => l.to <= plan.from), ...fresh];
+    return { status: "shown", added: fresh.length };
+  }
+}
+
+// ---- receiving: the budgets (P4, review Q3) ----
+
+/** A token bucket: `rate` per second, at most `burst`. */
+class Bucket {
+  private tokens: number;
+  private at: number;
+  constructor(
+    private readonly rate: number,
+    private readonly burst: number,
+    now: number,
+  ) {
+    this.tokens = burst;
+    this.at = now;
+  }
+  private fill(now: number): void {
+    // A clock set back never takes tokens away (PR #293 r6): no time passed, the last moment kept.
+    this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.at) / 1000) * this.rate);
+    this.at = Math.max(this.at, now);
+  }
+  take(n: number, now: number): boolean {
+    this.fill(now);
+    if (this.tokens < n) return false;
+    this.tokens -= n;
+    return true;
+  }
+  give(n: number): void {
+    this.tokens = Math.min(this.burst, this.tokens + n);
+  }
+  /** More than was taken was used: charged too (it may go below zero — the next ones wait for it). */
+  charge(n: number): void {
+    this.tokens -= n;
+  }
+}
+
+export type LiveTicket = {
+  readonly key: string;
+  readonly meetingId: string;
+  /** Bytes reserved for the body (memory and the byte rate). */
+  readonly reserved: number;
+  /** Stopped by a discard while its body was still coming. */
+  readonly abort: AbortController;
+  released: boolean;
+};
+
+export type Admit =
+  | { ok: true; ticket: LiveTicket }
+  | { ok: false; code: "meeting_live_rate" | "meeting_live_busy"; status: 429 | 503 };
+
+/**
+ * Every live frame's budgets, taken before its body is read and given back when it ends (Q3): requests and bytes per
+ * meeting and session (token buckets), one frame at a time per meeting and two on the server, and the server's memory
+ * for live sound (every buffer and every frame being received).
+ */
+export class LiveGate {
+  private readonly buckets = new Map<string, { req: Bucket; bytes: Bucket }>();
+  private readonly busy = new Map<string, number>();
+  private readonly open = new Set<LiveTicket>();
+  private reservedBytes = 0;
+
+  constructor(
+    private readonly now: () => number,
+    private readonly buffered: () => number,
+  ) {}
+
+  /** Frames being received now (tests, logs). */
+  inFlight(): number {
+    return this.open.size;
+  }
+
+  admit(meetingId: string, session: string, reserve: number): Admit {
+    const t = this.now();
+    const key = `${meetingId}/${session}`;
+    if ((this.busy.get(meetingId) ?? 0) >= LIVE.concurrentPerMeeting)
+      return { ok: false, code: "meeting_live_rate", status: 429 };
+    if (this.open.size >= LIVE.concurrentServer) return { ok: false, code: "meeting_live_busy", status: 503 };
+    if (this.buffered() + this.reservedBytes + reserve > LIVE.memoryBytes)
+      return { ok: false, code: "meeting_live_busy", status: 503 };
+    let b = this.buckets.get(key);
+    if (!b) {
+      b = {
+        req: new Bucket(LIVE.requestsPerSecond, LIVE.requestBurst, t),
+        bytes: new Bucket(LIVE.bytesPerSecond, LIVE.byteBurst, t),
+      };
+      this.buckets.set(key, b);
+    }
+    if (!b.req.take(1, t)) return { ok: false, code: "meeting_live_rate", status: 429 };
+    if (!b.bytes.take(reserve, t)) {
+      b.req.give(1);
+      return { ok: false, code: "meeting_live_rate", status: 429 };
+    }
+    const ticket: LiveTicket = {
+      key,
+      meetingId,
+      reserved: reserve,
+      abort: new AbortController(),
+      released: false,
+    };
+    this.open.add(ticket);
+    this.busy.set(meetingId, (this.busy.get(meetingId) ?? 0) + 1);
+    this.reservedBytes += reserve;
+    return { ok: true, ticket };
+  }
+
+  /** The frame ended (taken, refused, cut off): its concurrency and memory back; its byte rate keeps what it consumed. */
+  release(ticket: LiveTicket, used: number): void {
+    if (ticket.released) return;
+    ticket.released = true;
+    this.open.delete(ticket);
+    const n = (this.busy.get(ticket.meetingId) ?? 1) - 1;
+    if (n > 0) this.busy.set(ticket.meetingId, n);
+    else this.busy.delete(ticket.meetingId);
+    this.reservedBytes -= ticket.reserved;
+    // The bytes it consumed stay counted (a refused body too — PR #293 r1): the unused part back, any excess charged.
+    const b = this.buckets.get(ticket.key)?.bytes;
+    if (used <= ticket.reserved) b?.give(ticket.reserved - used);
+    else b?.charge(used - ticket.reserved);
+  }
+
+  /** Every frame being received is stopped (the service closing, the switch off — review r1). */
+  abortAll(): void {
+    for (const t of this.open) t.abort.abort();
+    this.buckets.clear();
+  }
+
+  /** A meeting's frames being received are stopped (a discard), its buckets forgotten. */
+  abort(meetingId: string): void {
+    for (const t of this.open) if (t.meetingId === meetingId) t.abort.abort();
+    for (const key of [...this.buckets.keys()]) if (key.startsWith(`${meetingId}/`)) this.buckets.delete(key);
+  }
+}

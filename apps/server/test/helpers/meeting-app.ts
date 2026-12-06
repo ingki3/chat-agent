@@ -18,6 +18,7 @@ import { loadConfig } from "../../src/config.js";
 import { createTestDb, type Db } from "../../src/db/client.js";
 import { readWavPcm, wavOf, RATE } from "../../src/meetings/pcm.js";
 import type { MeetingLimits } from "../../src/meetings/service.js";
+import type { LiveWorkerFactory } from "../../src/meetings/live-worker.js";
 import { RuntimeRegistry } from "../../src/runtime/adapter.js";
 import { FakeRuntime } from "../../src/runtime/fake.js";
 import { createFamily, PW, type Family } from "./permission-matrix.js";
@@ -235,6 +236,8 @@ export type Opts = {
   recheckMs?: number;
   /** More of the app's options (e.g. an MCP server's overrides). */
   app?: Partial<Parameters<typeof buildApp>[1]>;
+  /** #286: the provisional worker (a fake — never a process); none: provisional lines are off. */
+  liveWorker?: LiveWorkerFactory;
 };
 
 export async function signInAgain(app: Awaited<ReturnType<typeof buildApp>>, f: Family): Promise<Family> {
@@ -276,13 +279,14 @@ export async function start(o: Opts = {}) {
       ...o.app,
       meetings: {
         ...(o.recheckMs ? { recheckMs: o.recheckMs } : {}),
+        ...(o.liveWorker ? { liveWorker: o.liveWorker } : {}),
         runner: s.runner,
         state: o.state ?? AVAILABLE,
         start: true,
         now: () => clock.t,
         freeBytes: () => (typeof o.free === "function" ? o.free() : (o.free ?? 100 * 1024 ** 3)),
         // Driven by hand (`idle`): no timer fires on its own.
-        limits: { tickMs: 3_600_000, ...o.limits },
+        limits: { tickMs: 3_600_000, liveTickMs: 3_600_000, ...o.limits },
       },
     },
   );

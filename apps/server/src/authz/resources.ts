@@ -150,6 +150,29 @@ export function registerResourceCheck(app: FastifyInstance): void {
 }
 
 /**
+ * The conditions a request passed, read again now (exported for #286's live frames, checked right before a body is
+ * used): the session still exists (not logged out or revoked by a password change), the account is active and needs
+ * no password change, the route's role rule, then the resource. May throw (a read that failed).
+ */
+export function requestStillAllowed(
+  app: FastifyInstance,
+  req: FastifyRequest,
+  users: UserStore | undefined = app.users,
+): boolean {
+  const userId = req.ctx.user?.id;
+  const token = req.ctx.sessionToken;
+  const cfg = req.routeOptions.config ?? {};
+  const rule = cfg.resource;
+  const ref = req.resource;
+  const user = token ? users?.sessionUser(token) : undefined;
+  if (!user || user.id !== userId || !user.active || passwordChangePending(req, user)) return false;
+  if (cfg.auth === "admin" && user.role !== "admin") return false;
+  if (!rule || !ref) return true;
+  const fresh = app.resources.load(ref.kind, ref.id);
+  return !!fresh && can(user, rule.action, fresh);
+}
+
+/**
  * Re-checks a long-lived request (SSE stream, running job) whenever access may have changed: the user was
  * deactivated or changed role, or the resource's sharing changed. `onRevoke` runs once when access is gone —
  * possibly right away, if access was lost between the request's check and this call. A check that cannot be made (the
@@ -165,20 +188,10 @@ export function watchAccess(
 ): () => void {
   const userId = req.ctx.user?.id;
   const token = req.ctx.sessionToken;
-  const cfg = req.routeOptions.config ?? {};
-  const rule = cfg.resource;
   const ref = req.resource;
   let done = false;
-  // The same conditions the request passed: the session still exists (not logged out or revoked by a password
-  // change), the account is active and needs no password change, the route's role rule, then the resource.
-  const stillAllowed = () => {
-    const user = token ? users?.sessionUser(token) : undefined;
-    if (!user || user.id !== userId || !user.active || passwordChangePending(req, user)) return false;
-    if (cfg.auth === "admin" && user.role !== "admin") return false;
-    if (!rule || !ref) return true;
-    const fresh = app.resources.load(ref.kind, ref.id);
-    return !!fresh && can(user, rule.action, fresh);
-  };
+  // The same conditions the request passed, read again.
+  const stillAllowed = () => requestStillAllowed(app, req, users);
   const onUser = (e: { userId: string }) => {
     if (e.userId === userId) check();
   };

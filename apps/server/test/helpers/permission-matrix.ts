@@ -357,6 +357,18 @@ export const APP_MATRIX: MatrixRow[] = [
       stranger: "forbidden",
     },
   },
+  // #286 a live frame: the owner passes the resource check and is refused by its own checks (the matrix sends JSON).
+  {
+    route: "PUT /api/meetings/:id/live",
+    expect: { ...OWNER_ONLY, owner: 415 },
+    fixture: meeting,
+    errors: {
+      owner: "meeting_live_frame",
+      shared: "forbidden",
+      admin: "forbidden",
+      stranger: "forbidden",
+    },
+  },
   // Uploads (#22): the uploader only. The matrix sends a JSON body, so the owner's upload reaches the handler and
   // is refused there (400: not `application/octet-stream`); real uploads are in files.test.ts.
   {
