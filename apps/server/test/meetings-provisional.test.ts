@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import { spawn } from "node:child_process";
@@ -11,6 +12,7 @@ import { buildProfile } from "../src/isolation/sandbox.js";
 import {
   LIVE_ENTRY,
   LIVE_PARENT_ENV,
+  LIVE_TOKEN_ARG,
   lineReader,
   readProc,
   reapLeftWorkers,
@@ -661,6 +663,19 @@ describe("receiving budgets (Q3)", () => {
     const c = gate.admit("m6", "s", 2);
     gate.abort("m6");
     expect(c.ok && c.ticket.abort.signal.aborted).toBe(true);
+    // PR #293 r6: a clock set back never takes tokens away — a second after the old moment, four requests again.
+    t = 100_000;
+    for (let i = 0; i < 4; i++) {
+      const g = gate.admit("mc", "s", 2);
+      expect(g.ok).toBe(true);
+      if (g.ok) gate.release(g.ticket, 2);
+    }
+    t = 95_000;
+    expect(gate.admit("mc", "s", 2).ok).toBe(false);
+    t = 101_000;
+    const back = gate.admit("mc", "s", 2);
+    expect(back.ok).toBe(true);
+    if (back.ok) gate.release(back.ticket, 2);
     // The close stops every frame being received, a meeting's first one too (review r1).
     const d = gate.admit("m7", "s", 2);
     gate.abortAll();
@@ -749,7 +764,10 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     const o = liveWorkerOptions(FAKE_ENV, "/tmp/live-1");
     const f = workFolders("/tmp/live-1");
     expect(o.command).toBe(FAKE_ENV.runtime.exe);
-    expect(o.args).toEqual(["-I", "-S", "-B", path.join(AUDIO_DIR, "live.py")]);
+    expect(o.args.slice(0, 4)).toEqual(["-I", "-S", "-B", path.join(AUDIO_DIR, "live.py")]);
+    // Its own random token last (PR #293 r6), live.py never reading it.
+    expect(o.args.at(-1)).toMatch(/^--agentlee-live=[0-9a-f]{32}$/);
+    expect(o.args).toHaveLength(5);
     expect(LIVE_ENTRY).toBe(path.join(AUDIO_DIR, "live.py"));
     expect(o).toMatchObject({
       read: [f.in],
@@ -1065,56 +1083,63 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     expect(await watchCase(py, true)).toBe(true);
   });
 
-  it("PR #293 r4–r5: a worker an earlier server left is reaped only when it is the very process recorded", async () => {
-    const tail = "/usr/bin/tail";
-    if (!fs.existsSync(tail) || readProc(process.pid) === "unknown") return;
+  it("PR #293 r4–r6: a worker an earlier server left is reaped only when it is the very process recorded — its token last", async () => {
+    const py = python();
+    if (!py || readProc(process.pid) === "unknown") return;
     const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-reap-")));
-    // Real processes, each the leader of its own group. One of an earlier release: its script's path is not today's.
-    const oldScript = path.join(scratch, "old-release", "apps", "server", "audio", "live.py");
-    fs.mkdirSync(path.dirname(oldScript), { recursive: true });
-    fs.writeFileSync(oldScript, "");
-    fs.writeFileSync(`${oldScript}.bak`, "");
-    const run = (args: string[]) => spawn(tail, args, { stdio: "ignore", detached: true });
-    const old = run(["-f", oldScript]);
-    const bak = run(["-f", `${oldScript}.bak`]);
-    const reused = run(["-f", oldScript, oldScript]);
-    const procs = [old, bak, reused];
+    const tok = () => crypto.randomBytes(16).toString("hex");
+    const [tOld, tKo, tReused, tNotLast, tOther] = [tok(), tok(), tok(), tok(), tok()];
+    // Real processes, each the leader of its own group; the paths before the token do not matter (a Korean one too).
+    const run = (...args: string[]) =>
+      spawn(py, ["-c", "import time; time.sleep(60)", ...args], { stdio: "ignore", detached: true });
+    const old = run("/old/release/apps/server/audio/live.py", `${LIVE_TOKEN_ARG}${tOld}`);
+    const ko = run("/설치/새 릴리스/apps/server/audio/live.py", `${LIVE_TOKEN_ARG}${tKo}`);
+    const reused = run("/a/live.py", `${LIVE_TOKEN_ARG}${tReused}`);
+    const notLast = run("/a/live.py", `${LIVE_TOKEN_ARG}${tNotLast}`, "more");
+    const other = run("/a/live.py.bak", `${LIVE_TOKEN_ARG}${tOther}`);
+    const procs = [old, ko, reused, notLast, other];
     try {
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 300));
       const started = (pid: number) => {
         const p = readProc(pid);
         if (typeof p !== "object") throw new Error("ps");
         return p.started;
       };
-      const owner = (n: string, o: { pid: number; started: string; argv: string[] }) => {
+      const owner = (n: string, o: { pid: number; started: string; token: string }) => {
         fs.mkdirSync(path.join(scratch, n));
         fs.writeFileSync(path.join(scratch, n, "owner.json"), JSON.stringify(o));
       };
-      // The earlier release's worker, exactly as recorded: reaped (whatever the release is now).
-      owner("live-1-old", { pid: old.pid!, started: started(old.pid!), argv: [tail, "-f", oldScript] });
-      // Another command on a like path (`…/live.py.bak`), its pid in an old record: not ours.
-      owner("live-2-bak", { pid: bak.pid!, started: started(bak.pid!), argv: [tail, "-f", oldScript] });
+      // Ours, as recorded (an earlier release's paths, a Korean one): reaped.
+      owner("live-1-old", { pid: old.pid!, started: started(old.pid!), token: tOld });
+      owner("live-2-ko", { pid: ko.pid!, started: started(ko.pid!), token: tKo });
       // The same pid, another start time (a pid used again): not ours.
-      owner("live-3-reused", {
-        pid: reused.pid!,
-        started: "Thu Jan  1 00:00:00 2026",
-        argv: [tail, "-f", oldScript, oldScript],
-      });
-      // The command line only containing the recorded one: not ours.
-      owner("live-4-prefix", {
-        pid: reused.pid!,
-        started: started(reused.pid!),
-        argv: [tail, "-f", oldScript],
-      });
-      // This very server, a folder without an owner file, a folder that is not a live one: nothing.
-      owner("live-5-self", { pid: process.pid, started: started(process.pid), argv: ["node"] });
-      fs.mkdirSync(path.join(scratch, "live-6-none"));
+      owner("live-3-reused", { pid: reused.pid!, started: "Thu Jan 1 00:00:00 2026", token: tReused });
+      // The token not last on the line: not ours.
+      owner("live-4-notlast", { pid: notLast.pid!, started: started(notLast.pid!), token: tNotLast });
+      // Another token than the process's (`…/live.py.bak` started with its own): not ours.
+      owner("live-5-other", { pid: other.pid!, started: started(other.pid!), token: tok() });
+      // This server, a folder without an owner file, one that is not a live folder: nothing.
+      owner("live-6-self", { pid: process.pid, started: started(process.pid), token: tok() });
+      fs.mkdirSync(path.join(scratch, "live-7-none"));
       fs.mkdirSync(path.join(scratch, "step-x"));
-      expect(reapLeftWorkers(scratch)).toEqual({ killed: [old.pid], kept: [] });
-      for (let i = 0; i < 100 && alive(old.pid!); i++) await new Promise((r) => setTimeout(r, 20));
-      expect(alive(old.pid!)).toBe(false);
-      expect(alive(bak.pid!)).toBe(true);
-      expect(alive(reused.pid!)).toBe(true);
+      const r = reapLeftWorkers(scratch);
+      expect(r.unread).toBe(false);
+      // Each killed one counts only once seen gone; not yet: kept for the next pass, then counted.
+      const killed = new Set(r.killed);
+      let left = new Set(r.kept);
+      for (let i = 0; i < 20 && left.size; i++) {
+        await new Promise((x) => setTimeout(x, 50));
+        const again = reapLeftWorkers(scratch, { only: left });
+        for (const k of again.killed) killed.add(k);
+        left = new Set(again.kept);
+      }
+      expect(left.size).toBe(0);
+      expect([...killed].sort()).toEqual([old.pid!, ko.pid!].sort());
+      // (Our own children here: gone once Node has reaped them.)
+      for (let i = 0; i < 100 && (alive(old.pid!) || alive(ko.pid!)); i++)
+        await new Promise((x) => setTimeout(x, 20));
+      expect(alive(old.pid!) || alive(ko.pid!)).toBe(false);
+      for (const p of [reused, notLast, other]) expect(alive(p.pid!)).toBe(true);
       expect(alive(process.pid)).toBe(true);
     } finally {
       killQuietly(...procs.map((p) => p.pid!));
@@ -1122,14 +1147,11 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     }
   });
 
-  it("PR #293 r5: a process that cannot be told now (`ps` failed, the kill failed) keeps its owner file, to be tried again", () => {
+  it("PR #293 r5–r6: what cannot be told now is kept — `ps` failed, the kill failed or not seen done, an owner file unreadable, the list unread", () => {
     const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-reap-")));
     try {
-      const rec = {
-        pid: 4242,
-        started: "Sun Dec  6 21:00:00 2026",
-        argv: ["/py", "-I", "-S", "-B", "/a/live.py"],
-      };
+      const token = "0123456789abcdef0123456789abcdef";
+      const rec = { pid: 4242, started: "Sun Dec 6 21:00:00 2026", token };
       for (const n of ["live-1-a", "live-2-b"]) {
         fs.mkdirSync(path.join(scratch, n));
         fs.writeFileSync(path.join(scratch, n, "owner.json"), JSON.stringify(rec));
@@ -1137,55 +1159,84 @@ describe("the resident worker's protocol (Q5, contract)", () => {
       expect(reapLeftWorkers(scratch, { read: () => "unknown", kill: () => undefined })).toEqual({
         killed: [],
         kept: ["live-1-a", "live-2-b"],
+        unread: false,
       });
-      const same = { pgid: 4242, started: rec.started, command: rec.argv.join(" ") };
+      const same = {
+        pgid: 4242,
+        started: rec.started,
+        command: `/py -I -S -B /a/live.py ${LIVE_TOKEN_ARG}${token}`,
+      };
+      const only = new Set(["live-2-b"]);
       const eperm = () => {
         throw Object.assign(new Error("EPERM"), { code: "EPERM" });
       };
-      expect(
-        reapLeftWorkers(scratch, { read: () => same, kill: eperm, only: new Set(["live-2-b"]) }),
-      ).toEqual({
+      expect(reapLeftWorkers(scratch, { read: () => same, kill: eperm, only })).toEqual({
         killed: [],
         kept: ["live-2-b"],
+        unread: false,
+      });
+      // Signalled but still there (the same pid and start time): not counted yet.
+      expect(reapLeftWorkers(scratch, { read: () => same, kill: () => undefined, only }).kept).toEqual([
+        "live-2-b",
+      ]);
+      // Signalled and seen gone: counted.
+      let reads = 0;
+      const goneAfter = () => (reads++ === 0 ? same : ("gone" as const));
+      expect(reapLeftWorkers(scratch, { read: goneAfter, kill: () => undefined, only })).toEqual({
+        killed: [4242],
+        kept: [],
+        unread: false,
       });
       expect(fs.existsSync(path.join(scratch, "live-2-b", "owner.json"))).toBe(true);
-      const kills: number[] = [];
-      expect(
-        reapLeftWorkers(scratch, {
-          read: () => same,
-          kill: (g) => void kills.push(g),
-          only: new Set(["live-2-b"]),
-        }),
-      ).toEqual({ killed: [4242], kept: [] });
-      expect(kills).toEqual([4242]);
+      // An owner file that cannot be read (not missing): kept. A missing one: nothing.
+      fs.chmodSync(path.join(scratch, "live-1-a", "owner.json"), 0o000);
+      fs.mkdirSync(path.join(scratch, "live-3-none"));
+      expect(reapLeftWorkers(scratch, { read: () => "gone", kill: () => undefined }).kept).toEqual([
+        "live-1-a",
+      ]);
+      fs.chmodSync(path.join(scratch, "live-1-a", "owner.json"), 0o600);
+      // The list itself unread: everything stays (`unread`).
+      fs.chmodSync(scratch, 0o000);
+      try {
+        expect(reapLeftWorkers(scratch, { read: () => "gone", kill: () => undefined })).toMatchObject({
+          unread: true,
+        });
+      } finally {
+        fs.chmodSync(scratch, 0o700);
+      }
+      // No scratch folder at all: nothing to reap, nothing unread.
+      expect(reapLeftWorkers(path.join(scratch, "none"))).toEqual({ killed: [], kept: [], unread: false });
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
     }
   });
 
-  it("PR #293 r4–r5: the worker is told the server's pid; its owner file records pid, start time and command line — or it does not start", async () => {
+  it("PR #293 r4–r6: the worker is told the server's pid; its owner file records pid, start time and its token (the last argument) — or it does not start", async () => {
     expect(liveWorkerOptions(FAKE_ENV, "/tmp/live-1").env[LIVE_PARENT_ENV]).toBe(String(process.pid));
     const f = fakeChild();
     const dir = workerDir();
-    const w = sandboxedLiveWorker({ read: okRead, spawn: () => f.child, kill: () => undefined, readyMs: 50 })(
-      {
-        env: FAKE_ENV,
-        gen: 1,
-        dir,
-        warm: path.join(dir, "in", "warm.wav"),
+    let spawned: { command: string; args: string[] } | undefined;
+    const w = sandboxedLiveWorker({
+      read: okRead,
+      spawn: (o) => {
+        spawned = o;
+        return f.child;
       },
-    );
+      kill: () => undefined,
+      readyMs: 50,
+    })({ env: FAKE_ENV, gen: 1, dir, warm: path.join(dir, "in", "warm.wav") });
     void w.start();
     await until(() => fs.existsSync(path.join(dir, "owner.json")));
-    const o = liveWorkerOptions(FAKE_ENV, dir);
-    expect(JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8"))).toEqual({
-      pid: 999_999_999,
-      started: "Sun Dec  6 21:00:00 2026",
-      argv: [o.command, ...o.args],
-    });
+    const owner = JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(owner).toMatchObject({ pid: 999_999_999, started: "Sun Dec  6 21:00:00 2026" });
+    expect(owner.token).toMatch(/^[0-9a-f]{32}$/);
+    expect(spawned!.args.at(-1)).toBe(`${LIVE_TOKEN_ARG}${String(owner.token)}`);
     expect(fs.statSync(path.join(dir, "owner.json")).mode & 0o777).toBe(0o600);
     // Outside its only write (`py/`).
-    expect(o.write).toEqual([workFolders(dir).py]);
+    expect(liveWorkerOptions(FAKE_ENV, dir).write).toEqual([workFolders(dir).py]);
     // Its start time cannot be read, or the file cannot be written: not started (and stopped).
     for (const bad of [
       { read: () => "unknown" as const, dir: workerDir() },
@@ -1204,6 +1255,49 @@ describe("the resident worker's protocol (Q5, contract)", () => {
       expect(await w2.start()).toBe(false);
       expect(kills).toHaveLength(1);
     }
+  });
+
+  it("PR #293 r6: the answers' pipe ending (the process still there) ends a request and a warm-up at once, and stops the worker", async () => {
+    // A request waiting.
+    const f = fakeChild();
+    const kills: number[] = [];
+    const make = sandboxedLiveWorker({
+      read: okRead,
+      spawn: () => f.child,
+      kill: () => void kills.push(1),
+      readyMs: 60_000,
+    });
+    const w = make({ env: FAKE_ENV, gen: 1, dir: workerDir(), warm: "/x/w.wav" });
+    const s = w.start();
+    await until(() => f.lines.length === 1);
+    f.answer({ ready: true });
+    await s;
+    const a = w.request("/x.wav", "ko", 60_000);
+    await until(() => f.lines.length === 2);
+    (f.child.stdio[3] as PassThrough).end();
+    expect(await a).toEqual({ ok: false, code: "exit" });
+    expect(kills.length).toBeGreaterThanOrEqual(1);
+    // A warm-up waiting.
+    const g = fakeChild();
+    const gk: number[] = [];
+    const w2 = sandboxedLiveWorker({
+      read: okRead,
+      spawn: () => g.child,
+      kill: () => void gk.push(1),
+      readyMs: 60_000,
+    })({
+      env: FAKE_ENV,
+      gen: 2,
+      dir: workerDir(),
+      warm: "/x/w.wav",
+    });
+    const began = Date.now();
+    const s2 = w2.start();
+    await until(() => g.lines.length === 1);
+    (g.child.stdio[3] as PassThrough).destroy(new Error("EPIPE"));
+    expect(await s2).toBe(false);
+    expect(Date.now() - began).toBeLessThan(1000);
+    expect(gk.length).toBeGreaterThanOrEqual(1);
   });
 
   it("live.py: its parent watch starts before anything else; `main` runs only as the program", () => {

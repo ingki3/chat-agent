@@ -1089,3 +1089,79 @@ describe("PR #293 r5", () => {
     expect(() => writeAll(3, buf, () => 0)).toThrow();
   });
 });
+
+describe("PR #293 r6", () => {
+  it("while an earlier worker may still run (not told yet, or the list unread), no new worker starts — confirmed work goes on", async () => {
+    const t = await setup();
+    const m = await t.create();
+    const svc = t.svc as unknown as {
+      liveReapLeft: Set<string> | undefined;
+      liveReapAll: boolean;
+      liveReap: () => void;
+    };
+    const reap = vi.spyOn(svc, "liveReap").mockImplementation(() => undefined);
+    try {
+      svc.liveReapLeft = new Set(["live-1-earlier"]);
+      await t.speak(m, 2, 0, 3);
+      await t.tick();
+      expect(t.live.st.workers).toHaveLength(0);
+      await t.upload(m, 1, piece(SPEECH(5)));
+      await t.idle();
+      expect(t.calls.transcribe).toHaveLength(1);
+      svc.liveReapLeft = new Set();
+      svc.liveReapAll = true;
+      await t.tick();
+      expect(t.live.st.workers).toHaveLength(0);
+      svc.liveReapAll = false;
+      await t.tick();
+      expect(t.live.st.workers).toHaveLength(1);
+    } finally {
+      reap.mockRestore();
+    }
+  });
+
+  it("the list of an earlier server's folders unread: the sweep removes no live folder until it is read", async () => {
+    const t = await setup();
+    const dir = path.join(storagePaths(t.dataDir).meetingScratch, "live-8-left");
+    fs.mkdirSync(dir, { recursive: true });
+    const svc = t.svc as unknown as { liveReapAll: boolean; liveReap: () => void };
+    const reap = vi.spyOn(svc, "liveReap").mockImplementation(() => undefined);
+    svc.liveReapAll = true;
+    await t.idle();
+    expect(fs.existsSync(dir)).toBe(true);
+    reap.mockRestore();
+    await t.idle();
+    expect(svc.liveReapAll).toBe(false);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("a log of the provisional wait that fails never keeps the confirmed step from starting", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 2, 0, 4);
+    t.live.st.startGate = new Promise<void>(() => undefined);
+    t.svc.liveTick();
+    expect(t.live.st.workers).toHaveLength(1);
+    const log = (t.svc as unknown as { o: { log: { info: (...a: unknown[]) => unknown } } }).o.log;
+    const info = log.info.bind(log);
+    let threw = 0;
+    const spy = vi.spyOn(log, "info").mockImplementation((...a: unknown[]) => {
+      if (a[1] === "meeting.live_yield") {
+        threw++;
+        throw new Error("logger broken");
+      }
+      return info(...a);
+    });
+    try {
+      await t.upload(m, 1, piece(SPEECH(5)));
+      for (let i = 0; i < 500 && t.calls.transcribe.length === 0; i++)
+        await new Promise((r) => setTimeout(r, 2));
+      expect(t.calls.transcribe).toHaveLength(1);
+      await t.idle();
+      expect((await t.view(m.conversation.id)).pieces.done).toBe(1);
+      expect(threw).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
