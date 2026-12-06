@@ -4,6 +4,7 @@ import type { AudioEnv, AudioState } from "../audio/packages.js";
 import { workFolders, type AudioRunner } from "../audio/runner.js";
 import { waitGate } from "../runtime/fake.js";
 import { RATE, readWavPcm, wavOf } from "./pcm.js";
+import type { LiveWorker, LiveWorkerFactory } from "./live-worker.js";
 
 /**
  * The FAKE_RUNTIME (development and e2e) server's meeting runner (#273): no program runs. "Decoding" a piece makes
@@ -70,5 +71,32 @@ export function fixtureMeetingRunner(seconds: number, o: { hold?: boolean } = {}
     async chunks() {
       return { ok: false, code: "audio_failed" };
     },
+  };
+}
+
+/**
+ * #286: the FAKE_RUNTIME server's provisional worker — no process: "ready" at once, and every tail answered with one
+ * numbered line over its first half (the hallucination guard and the timeline still run as they do with the real one).
+ */
+export function fixtureLiveWorker(): LiveWorkerFactory {
+  let n = 0;
+  return ({ gen }): LiveWorker => {
+    let up = false;
+    return {
+      gen,
+      async start() {
+        up = true;
+        return true;
+      },
+      async request(wav) {
+        if (!up) return { ok: false, code: "exit" };
+        const len = (readWavPcm(wav)?.length ?? 0) / (RATE * 2);
+        return { ok: true, secs: 0, segments: [{ start: 0, end: len / 2, text: `잠정 받아쓰기 ${++n}` }] };
+      },
+      async stop() {
+        up = false;
+      },
+      alive: () => up,
+    };
   };
 }

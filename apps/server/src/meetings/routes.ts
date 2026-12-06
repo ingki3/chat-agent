@@ -7,6 +7,9 @@ import {
   FinishMeetingRequest,
   MEETING_CLOSED,
   MEETING_LIMITS,
+  MEETING_LIVE,
+  MEETING_LIVE_SAMPLE_HEADER,
+  MEETING_LIVE_SEQ_HEADER,
   MEETING_SESSION_HEADER,
   MEETING_SHA_HEADER,
   RetryMinutesRequest,
@@ -15,6 +18,7 @@ import {
   type CreateMeetingResponse,
   type MeetingAdmin,
   type MeetingCode,
+  type LiveFrameResponse,
 } from "@agentlee/shared";
 import type { UserStore } from "../auth/users.js";
 import { watchAccess } from "../authz/resources.js";
@@ -24,6 +28,7 @@ import { toConversation } from "../conversations/store.js";
 import { receive } from "../files/routes.js";
 import type { DefaultsService } from "../users/defaults.js";
 import { MeetingRefusal, type MeetingService } from "./service.js";
+import { LIVE } from "./provisional.js";
 
 /** Resource kind of a meeting (its conversation's id): the owner's only — never shared (확정 사항 7). */
 export const MEETING_KIND = "meeting";
@@ -49,12 +54,62 @@ const header = (req: FastifyRequest, name: string) => {
 };
 
 /**
+ * A body read into memory, cut off at `max` bytes as it comes (`too_large` — nothing past it is kept), stopped by
+ * `signal` (`stopped`: a discard meanwhile), or not finished within `ms` / broken off (`aborted`).
+ */
+export function readCapped(
+  src: Readable,
+  max: number,
+  signal: AbortSignal,
+  ms: number,
+): Promise<Buffer | "too_large" | "stopped" | "aborted"> {
+  return new Promise((resolve) => {
+    const parts: Buffer[] = [];
+    let bytes = 0;
+    let settled = false;
+    const stop = (r: Buffer | "too_large" | "stopped" | "aborted") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onStop);
+      src.off("data", onData);
+      src.off("end", onEnd);
+      src.off("error", onAbort);
+      src.off("aborted", onAbort);
+      src.off("close", onClose);
+      if (typeof r === "string") src.pause();
+      resolve(r);
+    };
+    const onData = (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > max) return stop("too_large");
+      parts.push(chunk);
+    };
+    const onEnd = () => stop(Buffer.concat(parts, bytes));
+    const onAbort = () => stop("aborted");
+    const onStop = () => stop("stopped");
+    const onClose = () => {
+      if (!src.readableEnded) stop("aborted");
+    };
+    const timer = setTimeout(() => stop("aborted"), ms);
+    if (signal.aborted) return stop("stopped");
+    signal.addEventListener("abort", onStop, { once: true });
+    src.on("data", onData);
+    src.on("end", onEnd);
+    src.on("error", onAbort);
+    src.on("aborted", onAbort);
+    src.on("close", onClose);
+  });
+}
+
+/**
  * 회의록 모드 (#273 stage ②):
  * - `GET /api/meetings` — may the caller start one now, the recorder's settings, their recording if any
  * - `POST /api/meetings` — a meeting conversation and its recording (the tab gets its session token)
  * - `GET /api/meetings/:id` — its state; `GET /api/meetings/:id/transcript?since=` — the transcribed pieces
  * - `GET /api/meetings/:id/events` — the state and the whole transcript, live (stage ③)
  * - `PUT /api/meetings/:id/pieces/:seq` — one piece (the recording tab's session only)
+ * - `PUT /api/meetings/:id/live` — #286: about a second of live PCM for the provisional lines (the session only)
  * - `POST /api/meetings/:id/finish` — 회의 종료 with the last piece's number (the session only)
  * - `POST /api/meetings/:id/stop` — the owner stops it (a failure the page saw, or 녹음 중단)
  * - `POST /api/meetings/:id/minutes` — 회의록 다시 만들기 after failed minutes (stage ④, the owner only)
@@ -327,6 +382,68 @@ export function registerMeetingRoutes(
           return send(reply, r.duplicate ? 200 : 201, r);
         } catch (e) {
           return refuse(reply, e);
+        }
+      },
+    );
+  });
+
+  /**
+   * #286 (P4, review Q3): one live frame — 16 kHz mono s16, its piece and first sample in headers. The same gates as a
+   * piece (owner `write`, Origin and CSRF, the start's judgement, the switch, the session, the permission) plus
+   * `recording` only, checked before the body and again right before it is buffered; its budgets taken before a byte is
+   * read; the body cut off at `MEETING_LIVE.frameBytesMax` bytes as it comes (whatever was declared) and checked whole
+   * (not empty, even, the declared length). Nothing of the confirmed path is touched (no piece, no `lastPieceAt`).
+   */
+  void app.register(async (scope) => {
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser("*", (_req, payload, done) => done(null, payload));
+    scope.put<{ Params: { id: string } }>(
+      "/api/meetings/:id/live",
+      { config: own("write") },
+      async (req, reply) => {
+        if (writable(reply, true)) return reply;
+        const id = req.params.id;
+        const token = header(req, MEETING_SESSION_HEADER);
+        const num = (name: string) => {
+          const v = header(req, name);
+          return v !== undefined && /^\d{1,9}$/.test(v) ? Number(v) : NaN;
+        };
+        const seq = num(MEETING_LIVE_SEQ_HEADER);
+        const sample = num(MEETING_LIVE_SAMPLE_HEADER);
+        const type = String(req.headers["content-type"] ?? "")
+          .split(";")[0]!
+          .trim()
+          .toLowerCase();
+        if (type !== "application/octet-stream")
+          return refuse(reply, new MeetingRefusal("meeting_live_frame", 415), true);
+        const raw = req.headers["content-length"];
+        const declared = raw === undefined ? undefined : /^\d{1,12}$/.test(String(raw)) ? Number(raw) : NaN;
+        if (Number.isNaN(declared)) return refuse(reply, new MeetingRefusal("meeting_live_frame", 400), true);
+        let ticket: ReturnType<MeetingService["liveAdmit"]>;
+        try {
+          ticket = meetings.liveAdmit(id, token, seq, sample, declared);
+        } catch (e) {
+          return refuse(reply, e, true);
+        }
+        let used = 0;
+        try {
+          const body = req.body as Readable | undefined;
+          if (!body || typeof body.on !== "function")
+            return refuse(reply, new MeetingRefusal("meeting_live_frame", 400), true);
+          // Its body within `LIVE.bodyMs` (the budgets it holds are given back either way).
+          const got = await readCapped(body, MEETING_LIVE.frameBytesMax, ticket.abort.signal, LIVE.bodyMs);
+          if (got === "too_large") return refuse(reply, new MeetingRefusal("meeting_live_frame", 413), true);
+          if (got === "stopped") return refuse(reply, new MeetingRefusal("meeting_not_recording", 409), true);
+          if (got === "aborted") return refuse(reply, new MeetingRefusal("meeting_live_frame", 400), true);
+          used = got.length;
+          if (!got.length || got.length % 2 || (declared !== undefined && declared !== got.length))
+            return refuse(reply, new MeetingRefusal("meeting_live_frame", 400));
+          const r = meetings.liveTake(ticket, token, seq, sample, got);
+          return send(reply, 200, { ok: true, kept: r.kept, gap: r.gap } satisfies LiveFrameResponse);
+        } catch (e) {
+          return refuse(reply, e);
+        } finally {
+          meetings.liveDone(ticket, used);
         }
       },
     );
