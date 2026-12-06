@@ -77,6 +77,11 @@ export type StartContext = {
    */
   sessionStarted?: ((externalSessionId: string, exited?: () => Promise<void>) => void) | undefined;
   /**
+   * A one-off session that is never resumed (#287's translation batches): a runtime that can keep no record of it
+   * does not (Claude: `persistSession: false`). Others may ignore it.
+   */
+  ephemeral?: boolean;
+  /**
    * Prior history, public parts only (reasoning never crosses into another session — PRD FR-3.5). When the
    * conversation is long (#45) this is only what comes after `summary`.
    */

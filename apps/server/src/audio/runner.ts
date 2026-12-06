@@ -35,7 +35,8 @@ export type ModelsJob = {
   env: AudioEnv;
   workdir: string;
   wav: string;
-  language: string;
+  /** Whisper's language; null: Whisper detects it (회의록 모드's `auto`, #287 — reported back as `language`). */
+  language: string | null;
   threshold: number;
 };
 export type Fail = { ok: false; code: AudioCode };
@@ -45,8 +46,14 @@ export type AudioRunner = {
   convert(job: ConvertJob, signal?: AbortSignal): Promise<{ ok: true; wav: string; seconds: number } | Fail>;
   /** Speaker turns of the WAV (Nemotron). */
   diarize(job: ModelsJob, signal?: AbortSignal): Promise<{ ok: true; turns: SpeakerTurn[] } | Fail>;
-  /** Timed text of the WAV (MLX Whisper). */
-  transcribe(job: ModelsJob, signal?: AbortSignal): Promise<{ ok: true; segments: Segment[] } | Fail>;
+  /**
+   * Timed text of the WAV (MLX Whisper). `language`: the language Whisper used — given or detected (#287, an additive
+   * field of the report; absent when it said none).
+   */
+  transcribe(
+    job: ModelsJob,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; segments: Segment[]; language?: string | undefined } | Fail>;
   /** The WAV as MP3 pieces of at most `AUDIO_LIMITS.fallbackChunkSeconds`, in order, with their start times. */
   chunks(
     job: { env: AudioEnv; workdir: string; wav: string },
@@ -255,6 +262,8 @@ const Report = z.object({
       z.object({
         ok: z.literal(true),
         segments: z.array(z.object({ start: z.number(), end: z.number(), text: z.string() })),
+        /** #287: the language Whisper used (given, or detected when none was given) — additive, may be absent. */
+        language: z.string().max(32).nullable().optional(),
       }),
       z.object({ ok: z.literal(false), error: z.string() }),
     ])
@@ -280,6 +289,18 @@ export function modelsReport(r: RunResult): z.infer<typeof Report> | AudioCode {
   } catch {
     return "audio_failed";
   }
+}
+
+/**
+ * The language Whisper reported, as a short code (`ko`, `en`, `ja`, `zh`, …) — or undefined when it is none or not a
+ * code (a name is mapped for the four a meeting offers).
+ */
+export function whisperLanguage(v: string | null | undefined): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const s = v.trim().toLowerCase();
+  const named: Record<string, string> = { korean: "ko", english: "en", japanese: "ja", chinese: "zh" };
+  if (named[s]) return named[s];
+  return /^[a-z]{2,3}$/.test(s) ? s : undefined;
 }
 
 const finite = (s: { start: number; end: number }) =>
@@ -328,7 +349,8 @@ export function sandboxedAudioRunner(o: { run?: typeof runIsolated } = {}): Audi
       const rep = modelsReport(r);
       if (typeof rep === "string") return { ok: false, code: rep };
       if (!rep.stt?.ok) return { ok: false, code: "audio_failed" };
-      return { ok: true, segments: rep.stt.segments.filter(finite) };
+      const language = whisperLanguage(rep.stt.language);
+      return { ok: true, segments: rep.stt.segments.filter(finite), ...(language ? { language } : {}) };
     },
     async chunks(job, signal) {
       const f = workFolders(job.workdir);

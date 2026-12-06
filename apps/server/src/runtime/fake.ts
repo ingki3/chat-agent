@@ -22,6 +22,7 @@ import { readReferences, switchSteps, type ReadReferences } from "./fake-switch.
 import { memorySteps } from "./fake-memory.js";
 import { dreamingSteps } from "./fake-dreaming.js";
 import { researchSteps } from "./fake-research.js";
+import { translationSteps } from "./fake-translate.js";
 import {
   RuntimeFailure,
   SessionGoneError,
@@ -500,6 +501,9 @@ export const defaultScript: FakeScript = (input, memory) => {
       { usage: { inputTokens: 20 * memory.length, outputTokens: 30, costUsd: 0.0001 } },
     ];
   if (t.startsWith(TEST_MARKER)) return connectionTestSteps(t);
+  // 회의록 모드 실시간 번역 (#287): a batch's lines, "translated".
+  const translated = translationSteps(t);
+  if (translated) return translated;
   const dreaming = dreamingSteps(t);
   if (dreaming) return dreaming;
   const research = researchSteps(t);

@@ -281,6 +281,10 @@ export const LOG_EVENTS = [
   // (its run, the attempt as `count`) or ended (a fixed code when it failed). IDs, numbers and codes only.
   "meeting.finalized",
   "meeting.minutes",
+  // 실시간 번역 (#287): a batch stored (how many lines, its time, the attempt) or failed / dropped (a fixed code) — IDs,
+  // numbers and codes only; never a word of the meeting or of its translation.
+  "meeting.translated",
+  "meeting.translation_failed",
 ] as const;
 export type LogEvent = (typeof LOG_EVENTS)[number];
 
