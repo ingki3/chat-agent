@@ -196,7 +196,7 @@ describe("the live route (P4, Q3)", () => {
     ]);
     expect(await err(t.frame(m, 0, 0, speech(1000)))).toEqual([400, "meeting_live_frame"]);
     // The piece being recorded at most (a few more for uploads on their way).
-    expect(await err(t.frame(m, 5, 0, speech(1000)))).toEqual([400, "meeting_live_frame"]);
+    expect(await err(t.frame(m, 5, 0, speech(1000)))).toEqual([409, "meeting_live_ahead"]);
     expect(await err(t.frame(m, 1, 35 * RATE, speech(1000)))).toEqual([400, "meeting_live_frame"]);
     expect(await err(t.frame(m, 1, 0, Buffer.alloc(0)))).toEqual([400, "meeting_live_frame"]);
     expect(await err(t.frame(m, 1, 0, Buffer.alloc(33)))).toEqual([400, "meeting_live_frame"]);
@@ -740,7 +740,7 @@ describe("PR #293 r2", () => {
     expect(t.live.st.workers[0]!.stopped).toBe(true);
   });
 
-  it("a tail's WAV that cannot be written: the meeting's failure (`live_wav`), with its backoff — five in a row: lines off", async () => {
+  it("a tail's WAV that cannot be written: the meeting's failure (`live_wav`) with its backoff; its folder unusable — the worker and folder are taken back, the next generation works", async () => {
     const t = await setup({ limits: { pieceSeconds: 600 } });
     const m = await t.create();
     await t.speak(m, 1, 0, 4);
@@ -754,13 +754,17 @@ describe("PR #293 r2", () => {
     // Within the backoff: nothing.
     await t.tick();
     expect((t.log.join("").match(/"live_wav"/g) ?? []).length).toBe(1);
-    for (const wait of [2000, 4000, 8000, 16_000]) {
-      t.clock.t += wait + 1;
-      await t.tick();
-    }
-    expect((t.log.join("").match(/"live_wav"/g) ?? []).length).toBe(5);
-    expect(t.log.join("")).toContain("meeting.live_off");
-    expect(t.svc.provisionalFor(m.conversation.id)).toEqual({ lines: [], gaps: 0, off: true });
+    // Past it: the WAV left behind still cannot go — the worker is stopped (its folder with it).
+    t.clock.t += 2001;
+    await t.tick();
+    expect(t.live.st.workers[0]!.stopped).toBe(true);
+    // A next generation (after the backoff) works.
+    t.clock.t += 4001;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(2);
+    await t.tick();
+    expect(t.live.st.calls).toHaveLength(1);
+    expect(t.svc.provisionalFor(m.conversation.id)!.lines).toHaveLength(1);
   });
 
   it("RT1: once piece 1 is confirmed (before any sound came), its frames are not taken — piece 2's are", async () => {
@@ -877,5 +881,115 @@ describe("PR #293 r3", () => {
     });
     await t.tick();
     expect(t.svc.provisionalFor(m.conversation.id)!.lines).toEqual(["감사합니다. 회의를 시작하겠습니다."]);
+  });
+});
+
+describe("PR #293 r4", () => {
+  it("a piece further than the received pieces allow: `409 meeting_live_ahead` for that frame only — taken once piece 1 is in", async () => {
+    const t = await setup();
+    const m = await t.create();
+    t.clock.t += 1000;
+    const r = await t.frame(m, 4, 0, speech(1000));
+    expect([r.statusCode, r.json().error]).toEqual([409, "meeting_live_ahead"]);
+    await t.upload(m, 1, piece(SPEECH(5)));
+    t.clock.t += 1000;
+    expect((await t.frame(m, 4, RATE, speech(1000))).statusCode).toBe(200);
+  });
+
+  it("a reading of the meeting that fails once keeps its tail and the pieces it knows confirmed; a tail made again knows them from the database", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.upload(m, 1, piece(SPEECH(5)));
+    await t.idle();
+    await t.speak(m, 2, 0, 2);
+    const svc = t.svc as unknown as { get: (id: string) => unknown; liveTails: Map<string, unknown> };
+    const real = svc.get.bind(t.svc);
+    let fail = 1;
+    const read = vi.spyOn(svc, "get").mockImplementation((id: string) => {
+      if (fail-- > 0) throw new Error("database busy");
+      return real(id);
+    });
+    t.svc.liveTick();
+    read.mockRestore();
+    expect(svc.liveTails.has(m.conversation.id)).toBe(true);
+    t.clock.t += 1000;
+    expect((await t.frame(m, 1, 29 * RATE, speech(500))).json()).toMatchObject({ kept: 0 });
+    // Dropped and made again (another tab's frames after a discard): still knows piece 1 is confirmed.
+    svc.liveTails.delete(m.conversation.id);
+    t.clock.t += 1000;
+    expect((await t.frame(m, 1, 29 * RATE, speech(500))).json()).toMatchObject({ kept: 0 });
+  });
+
+  it("the next piece due in exactly 1.5 s: no start (within the protection, its edge too)", async () => {
+    const t = await setup();
+    const m = await t.create();
+    t.clock.t += 1000;
+    expect((await t.frame(m, 1, Math.round(27.5 * RATE), speech(1000))).statusCode).toBe(200);
+    // The newest frame ends at 28.5 s of a 30 s piece, just now: due in exactly 1500 ms.
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(0);
+    // Its next piece's first frame: due in 29 s — started.
+    t.clock.t += 1000;
+    await t.frame(m, 2, 0, speech(1000), { headers: { "x-live-at": String(Math.round(28.5 * RATE)) } });
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
+  });
+
+  it("a tail's WAV whose removal failed is removed before the next call; one that still will not: the worker and its folder go", async () => {
+    const t = await setup({ limits: { pieceSeconds: 600 } });
+    const m = await t.create();
+    await t.speak(m, 1, 0, 4);
+    await t.tick();
+    const inDir = path.join(t.live.st.workers[0]!.dir, "in");
+    // During the first call its folder is made read-only: the WAV cannot be removed after it.
+    t.live.st.answer = (n) => {
+      if (n === 1) fs.chmodSync(inDir, 0o500);
+      return { ok: true, secs: 0.4, segments: [{ start: 0, end: 1, text: `잠정${n}` }] };
+    };
+    await t.tick();
+    const first = t.live.st.calls[0]!.wav;
+    expect(fs.existsSync(first)).toBe(true);
+    // Writable again: the next call removes it first.
+    fs.chmodSync(inDir, 0o700);
+    t.clock.t += 2001;
+    await t.speak(m, 1, 4, 2);
+    await t.tick();
+    expect(fs.existsSync(first)).toBe(false);
+    expect(t.live.st.calls).toHaveLength(2);
+    expect(t.live.st.workers[0]!.stopped).toBe(false);
+    // A removal that keeps failing: the worker is stopped and its folder taken back.
+    t.live.st.answer = (n) => {
+      if (n === 3) fs.chmodSync(inDir, 0o500);
+      return { ok: true, secs: 0.4, segments: [{ start: 0, end: 1, text: `잠정${n}` }] };
+    };
+    await t.speak(m, 1, 6, 2);
+    await t.tick();
+    expect(t.live.st.calls).toHaveLength(3);
+    t.clock.t += 2001;
+    await t.speak(m, 1, 8, 2);
+    await t.tick();
+    expect(t.live.st.workers[0]!.stopped).toBe(true);
+    expect(t.log.join("")).toContain('"meetingCode":"live_wav"');
+    // Its folder goes once its exit is seen (the removal makes a read-only folder writable itself) — or the next sweep.
+    if (fs.existsSync(inDir)) fs.chmodSync(inDir, 0o700);
+    const dir = t.live.st.workers[0]!.dir;
+    await t.idle();
+    for (let i = 0; i < 100 && fs.existsSync(dir); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("the window a call holds counts against the live memory while it runs", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 1, 0, 4);
+    await t.tick();
+    t.live.st.callGate = new Promise<void>(() => undefined);
+    t.svc.liveTick();
+    for (let i = 0; i < 200 && t.live.st.calls.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
+    const svc = t.svc as unknown as { liveCallBytes: number };
+    expect(svc.liveCallBytes).toBeGreaterThan(3 * RATE * 2);
+    expect((await t.finish(m, 0)).statusCode).toBe(200);
+    await t.svc.idle();
+    expect(svc.liveCallBytes).toBe(0);
   });
 });

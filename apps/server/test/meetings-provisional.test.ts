@@ -10,7 +10,9 @@ import { workFolders } from "../src/audio/runner.js";
 import { buildProfile } from "../src/isolation/sandbox.js";
 import {
   LIVE_ENTRY,
+  LIVE_PARENT_ENV,
   lineReader,
+  reapLeftWorkers,
   liveWorkerOptions,
   sandboxedLiveWorker,
   type LiveChild,
@@ -293,44 +295,98 @@ describe("the hallucination guard (P3, Q9)", () => {
 });
 
 describe("the output filter (RT5)", () => {
-  it("only known hallucinated phrases, or not Korean writing: not shown; a phrase with other words: shown", () => {
-    const table: [string[], boolean][] = [
-      [["감사합니다."], true],
-      [["감사합니다"], true],
-      [[" 감사 합니다 !"], true],
-      [["다음 영상에서 만나요."], true],
-      [["시청해 주셔서 감사합니다."], true],
-      [["시청해주셔서 감사합니다"], true],
-      [["감사합니다.", "다음 영상에서 만나요."], true],
-      [["구독과 좋아요 부탁드립니다"], true],
-      [["감사합니다. 오늘 회의는 여기까지입니다."], false],
-      [["오늘 안건은 두 가지입니다.", "감사합니다."], false],
-      [["요ぜ"], true],
-      [["ありがとうございました"], true],
-      [["Спасибо"], true],
-      [["谢谢"], true],
-      [["API 키를 바꿨어요"], false],
-      [["OK"], false],
-      [["3번 안건"], false],
+  it("a segment of known hallucinated phrases only, or not in Korean writing: not shown; with other words: shown", () => {
+    const table: [string, boolean][] = [
+      ["감사합니다.", true],
+      ["감사합니다", true],
+      [" 감사 합니다 !", true],
+      ["다음 영상에서 만나요.", true],
+      ["시청해 주셔서 감사합니다.", true],
+      ["시청해주셔서 감사합니다", true],
+      ["감사합니다. 다음 영상에서 만나요.", true],
+      ["구독과 좋아요 부탁드립니다", true],
+      ["감사합니다. 오늘 회의는 여기까지입니다.", false],
+      // ① measurement's "요ぜ": in the list (Korean and kana in one word).
+      ["요ぜ", true],
+      ["ありがとうございました", true],
+      ["Спасибо", true],
+      ["谢谢", true],
+      // A Korean sentence with a foreign word in it is Korean (PR #293 r4).
+      ["새 제품 이름은 さくら입니다.", false],
+      ["API 키를 바꿨어요", false],
+      ["OK", false],
+      ["3번 안건", false],
     ];
-    for (const [texts, want] of table) expect(hallucinated(texts, "ko"), texts.join("|")).toBe(want);
+    for (const [text, want] of table) expect(hallucinated(text, "ko"), text).toBe(want);
     // Another language (or auto): the phrase list only.
-    expect(hallucinated(["ありがとう"], null)).toBe(false);
-    expect(hallucinated(["감사합니다"], null)).toBe(true);
+    expect(hallucinated("ありがとう", null)).toBe(false);
+    expect(hallucinated("감사합니다", null)).toBe(true);
     expect(HALLUCINATED_PHRASES).toContain("다음 영상에서 만나요");
   });
 
-  it("a filtered answer changes nothing shown, and still counts as processed", () => {
+  it("PR #293 r4: a phrase repeated any number of times is still only that phrase (100, 101, 1000)", () => {
+    for (const n of [100, 101, 1000])
+      expect(hallucinated("감사합니다. ".repeat(n), "ko"), String(n)).toBe(true);
+    expect(hallucinated(`${"감사합니다. ".repeat(500)}회의를 마칩니다`, "ko")).toBe(false);
+  });
+
+  it("PR #293 r4: judged by segment — the Korean sentences of an answer stay when another segment is dropped", () => {
+    const tail = new LiveTail();
+    feed(tail, s16(syllables(6000, -30)));
+    const p = tail.plan()!;
+    expect(
+      tail.apply(
+        p,
+        [
+          { start: 0, end: 2, text: "다음 안건은 예산입니다." },
+          { start: 2, end: 3.5, text: "새 제품 이름은 さくら입니다." },
+          { start: 3.5, end: 4.5, text: "ありがとうございました" },
+          { start: 4.5, end: 5.2, text: "감사합니다." },
+        ],
+        "ko",
+      ),
+    ).toBe("shown");
+    expect(tail.lines.map((l) => l.text)).toEqual([
+      "다음 안건은 예산입니다.",
+      "새 제품 이름은 さくら입니다.",
+    ]);
+  });
+
+  it("an answer every segment of which is dropped changes nothing shown, and still counts as processed", () => {
     const tail = new LiveTail();
     feed(tail, s16(syllables(3000, -30)));
     const p1 = tail.plan()!;
     tail.apply(p1, [{ start: 0, end: 2, text: "회의를 시작합니다" }], "ko");
     feed(tail, s16(cat(syllables(1500, -30), silence(500))), 1, ms(3000));
     const p2 = tail.plan()!;
-    expect(tail.apply(p2, [{ start: 3.2, end: 4.2, text: "감사합니다." }], "ko")).toBe("filtered");
+    expect(
+      tail.apply(
+        p2,
+        [
+          { start: 3.2, end: 4.2, text: "감사합니다." },
+          { start: 4.2, end: 4.5, text: "요ぜ" },
+        ],
+        "ko",
+      ),
+    ).toBe("filtered");
     expect(tail.lines.map((l) => l.text)).toEqual(["회의를 시작합니다"]);
     // Not called again for the same sound.
     expect(tail.plan()).toBeUndefined();
+  });
+
+  it("PR #293 r4: a call's window is one copy of the chunks it reaches — 56 s held stays within the live memory", () => {
+    const tail = new LiveTail();
+    // 56 one-second frames: piece 1's 30 s, then piece 2's 26 s, the stream continuous.
+    for (let k = 0; k < 56; k++) {
+      const [seq, sample] = k < 30 ? [1, k * RATE] : [2, (k - 30) * RATE];
+      expect(tail.frame(seq, sample, k * RATE, s16(syllables(1000, -30)), 0).ok).toBe(true);
+    }
+    expect(tail.bytes()).toBe(56 * RATE * 2);
+    const p = tail.plan()!;
+    expect(p.inputMs).toBeLessThanOrEqual(LIVE.windowMs);
+    // Its input is a view of that one copy: at most the 28 s window and the one frame it starts in.
+    expect(p.pcm.buffer.byteLength).toBeLessThanOrEqual((LIVE.windowMs / 1000 + 1) * RATE * 2);
+    expect(tail.bytes() + p.pcm.buffer.byteLength).toBeLessThanOrEqual(LIVE.memoryBytes);
   });
 });
 
@@ -860,44 +916,61 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     await until(() => gone);
   });
 
-  it("PR #293 r3: live.py leaves at once when its parent is gone — even during a decode that never returns", async () => {
-    const py = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"].find((p) =>
-      fs.existsSync(p),
-    );
-    if (!py) return;
+  /** A python3 on this machine (the tests of live.py's watch and of the reaping need a real process). */
+  const python = () =>
+    ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"].find((p) => fs.existsSync(p));
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const killQuietly = (...pids: number[]) => {
+    for (const pid of pids)
+      try {
+        if (pid) process.kill(pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+  };
+
+  /**
+   * live.py's own watch, imported (its `main` does not run on import), in a process whose parent is a python that gives
+   * it its pid as the server does (`AGENTLEE_LIVE_PARENT`), then a decode that never returns (no model: a wait forever).
+   * `late`: the watch begins only after the parent was killed. Returns whether the process left.
+   */
+  async function watchCase(py: string, late: boolean): Promise<boolean> {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-watch-")));
-    // The worker's own watch, imported from live.py (its `main` does not run on import), then a decode that never
-    // returns (no model: a wait forever).
     const harness = path.join(dir, "harness.py");
     fs.writeFileSync(
       harness,
       [
-        "import sys, threading",
+        "import sys, threading, time",
         `sys.path.insert(0, ${JSON.stringify(AUDIO_DIR)})`,
         "import live",
-        "live.start_watch(0.05)",
-        "print('ready', flush=True)",
+        ...(late
+          ? ["print('ready', flush=True)", "time.sleep(0.5)", "live.start_watch(0.05)"]
+          : ["live.start_watch(0.05)", "print('ready', flush=True)"]),
         "threading.Event().wait()",
       ].join("\n"),
     );
-    // A parent that starts it and says its pid, then waits; killed, the harness is left without its parent.
     const parent = spawn(
       py,
       [
         "-c",
-        `import subprocess, sys, time\np = subprocess.Popen([sys.executable, ${JSON.stringify(harness)}], stdout=subprocess.PIPE)\np.stdout.readline()\nprint(p.pid, flush=True)\ntime.sleep(60)`,
+        [
+          "import os, subprocess, sys, time",
+          `p = subprocess.Popen([sys.executable, ${JSON.stringify(harness)}], stdout=subprocess.PIPE, env={**os.environ, ${JSON.stringify(LIVE_PARENT_ENV)}: str(os.getpid())})`,
+          "p.stdout.readline()",
+          "print(p.pid, flush=True)",
+          "time.sleep(60)",
+        ].join("\n"),
       ],
       { stdio: ["ignore", "pipe", "ignore"], detached: true },
     );
     let child = 0;
-    const alive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
     try {
       child = await new Promise<number>((resolve, reject) => {
         let out = "";
@@ -911,14 +984,78 @@ describe("the resident worker's protocol (Q5, contract)", () => {
       expect(alive(child)).toBe(true);
       process.kill(parent.pid!, "SIGKILL");
       for (let i = 0; i < 200 && alive(child); i++) await new Promise((r) => setTimeout(r, 25));
-      expect(alive(child)).toBe(false);
+      return !alive(child);
     } finally {
-      for (const pid of [child, parent.pid!])
-        try {
-          if (pid) process.kill(pid, "SIGKILL");
-        } catch {
-          // already gone
-        }
+      killQuietly(child, parent.pid!);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("PR #293 r3–r4: live.py leaves at once when its server is gone — during a decode that never returns, and when the server was gone before the watch began", async () => {
+    const py = python();
+    if (!py) return;
+    expect(await watchCase(py, false)).toBe(true);
+    expect(await watchCase(py, true)).toBe(true);
+  });
+
+  it("PR #293 r4: a worker an earlier server left is reaped at start — only a group leader running live.py, never by name", async () => {
+    const py = python();
+    if (!py) return;
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-reap-")));
+    // Ours: `live.py` on its command line, the leader of its own group. Not ours: another command.
+    const ours = spawn(py, ["-c", "import time; time.sleep(60)", LIVE_ENTRY], {
+      stdio: "ignore",
+      detached: true,
+    });
+    const other = spawn(py, ["-c", "import time; time.sleep(60)", "/elsewhere/other.py"], {
+      stdio: "ignore",
+      detached: true,
+    });
+    try {
+      for (const [n, pid] of [
+        ["live-1-a", ours.pid!],
+        ["live-2-b", other.pid!],
+        ["live-3-c", process.pid],
+      ] as const) {
+        fs.mkdirSync(path.join(scratch, n));
+        fs.writeFileSync(path.join(scratch, n, "owner.json"), JSON.stringify({ pid }));
+      }
+      // A folder without an owner file, and one that is not a live folder: nothing.
+      fs.mkdirSync(path.join(scratch, "live-4-d"));
+      fs.mkdirSync(path.join(scratch, "step-x"));
+      await new Promise((r) => setTimeout(r, 200));
+      expect(reapLeftWorkers(scratch)).toEqual([ours.pid]);
+      for (let i = 0; i < 100 && alive(ours.pid!); i++) await new Promise((r) => setTimeout(r, 20));
+      expect(alive(ours.pid!)).toBe(false);
+      expect(alive(other.pid!)).toBe(true);
+      expect(alive(process.pid)).toBe(true);
+    } finally {
+      killQuietly(ours.pid!, other.pid!);
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it("PR #293 r4: the worker is told the server's pid; it writes its owner file where it cannot write", async () => {
+    expect(liveWorkerOptions(FAKE_ENV, "/tmp/live-1").env[LIVE_PARENT_ENV]).toBe(String(process.pid));
+    const f = fakeChild();
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-owner-")));
+    try {
+      const w = sandboxedLiveWorker({ spawn: () => f.child, kill: () => undefined, readyMs: 50 })({
+        env: FAKE_ENV,
+        gen: 1,
+        dir,
+        warm: path.join(dir, "in", "warm.wav"),
+      });
+      void w.start();
+      await until(() => fs.existsSync(path.join(dir, "owner.json")));
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8"))).toEqual({
+        pid: 999_999_999,
+        entry: LIVE_ENTRY,
+      });
+      expect(fs.statSync(path.join(dir, "owner.json")).mode & 0o777).toBe(0o600);
+      // Outside its only write (`py/`).
+      expect(liveWorkerOptions(FAKE_ENV, dir).write).toEqual([workFolders(dir).py]);
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

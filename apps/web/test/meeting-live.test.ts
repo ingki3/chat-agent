@@ -255,19 +255,24 @@ describe("the sender", () => {
     expect(sent[1]!.sample).toBe(3 * 16_000);
     expect(sent[1]!.at).toBe(3 * 16_000);
     expect(sent[1]!.at).toBeGreaterThan(sent[0]!.at + sent[0]!.n);
-    // One frame refused for its order: dropped, the next goes.
+    // One frame refused for its order, then one ahead of the pieces the server has (PR #293 r4): each dropped, the
+    // next goes — the sending never ends for it.
     fail = Object.assign(new Error("order"), { status: 409, code: "meeting_live_order" });
     a.second(240_000);
     await new Promise((r) => setTimeout(r, 10));
-    fail = undefined;
+    fail = Object.assign(new Error("ahead"), { status: 409, code: "meeting_live_ahead" });
     a.second(288_000);
-    await waitFor(() => sent.length === 3, "after the order refusal");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(s.state).toBe("on");
+    fail = undefined;
+    a.second(336_000);
+    await waitFor(() => sent.length === 3, "after the order and ahead refusals");
     // A permanent refusal: off, nothing more.
     fail = Object.assign(new Error("off"), { status: 409, code: "meeting_live_off" });
-    a.second(336_000);
+    a.second(384_000);
     await waitFor(() => s.state === "off", "off");
     fail = undefined;
-    a.second(384_000);
+    a.second(432_000);
     await new Promise((r) => setTimeout(r, 10));
     expect(sent).toHaveLength(3);
     expect(a.nodes[0]!.disconnect).toHaveBeenCalled();
