@@ -44,6 +44,11 @@ export class LiveFramer {
   private sentTo = 0;
   /** A boundary noted after samples past it were sent (PR #293 r2): the next frame says so (`reset`). */
   private resetNext = false;
+  /**
+   * Context frames before this one are dropped (PR #293 r8): the worklet's block being built when the context stopped
+   * still holds sound from before it, and comes with the first sound after it.
+   */
+  private dropBefore = -1;
   /** The low-pass (a biquad, RBJ Butterworth) and its state. */
   private readonly lp: { b0: number; b1: number; b2: number; a1: number; a2: number } | undefined;
   private x1 = 0;
@@ -74,6 +79,14 @@ export class LiveFramer {
   /** The output index of a context frame (the first output sample at or after it). */
   outAt(frame: number): number {
     return Math.ceil((frame * OUT_RATE) / this.inRate);
+  }
+
+  /** The first context frame of output sample `n` (the inverse of `outAt`). */
+  private frameOf(n: number): number {
+    let f = Math.ceil((n * this.inRate) / OUT_RATE);
+    while (f > 0 && Math.floor(((f - 1) * OUT_RATE) / this.inRate) >= n) f--;
+    while (Math.floor((f * OUT_RATE) / this.inRate) < n) f++;
+    return f;
   }
 
   /** A recorder start that succeeded: piece `seq` begins at this context frame. */
@@ -132,8 +145,14 @@ export class LiveFramer {
    * The context stopped running (`suspended`, `interrupted` — PR #293 replan 2, RT7): the sound meanwhile is lost while
    * its clock may stand still, so the stream's places would join both sides. What is being built is dropped, and the
    * first frame after it says so (`reset`): the server starts its tail again.
+   *
+   * `atFrame` (PR #293 r8): the context's frame where it stopped. The worklet still holds the sound before it in the
+   * block it was building and sends it with the first sound after it; every context frame before it is dropped (from
+   * the first whole output sample at or after it), so the frame with `reset` holds sound from after it only.
    */
-  interrupt(): void {
+  interrupt(atFrame?: number): void {
+    if (typeof atFrame === "number" && Number.isFinite(atFrame) && atFrame >= 0)
+      this.dropBefore = Math.max(this.dropBefore, this.frameOf(this.outAt(atFrame)));
     this.pend = undefined;
     this.cur = -1;
     this.cnt = 0;
@@ -146,7 +165,10 @@ export class LiveFramer {
   /** A block from the worklet (its first sample's context frame): the frames it completes. */
   push(frame: number, data: Float32Array): LiveFrame[] {
     const out: LiveFrame[] = [];
-    if (this.nextFrame >= 0 && frame !== this.nextFrame) {
+    // Sound from before the context stopped (PR #293 r8): a block wholly before it goes, one across it loses its front.
+    const skip = frame < this.dropBefore ? Math.min(data.length, this.dropBefore - frame) : 0;
+    if (skip === data.length && data.length) return out;
+    if (this.nextFrame >= 0 && frame + skip !== this.nextFrame) {
       // A hole in the input: what is being averaged and built goes now, the filter starts again.
       if (this.cnt) this.emitSample(this.cur, this.sum / this.cnt, out);
       this.flush(out);
@@ -155,7 +177,7 @@ export class LiveFramer {
       this.sum = 0;
       this.x1 = this.x2 = this.y1 = this.y2 = 0;
     }
-    for (let i = 0; i < data.length; i++) {
+    for (let i = skip; i < data.length; i++) {
       const f = frame + i;
       const n = Math.floor((f * OUT_RATE) / this.inRate);
       if (n !== this.cur) {
@@ -239,9 +261,17 @@ export class LiveSender {
     if (ctx.state !== "running") void ctx.resume().catch(() => undefined);
     await ctx.audioWorklet.addModule(this.env.moduleUrl ?? LIVE_TAP_URL);
     if (this.stopped) return;
-    // RT7: the context leaving `running` drops what is being built; the next frame after it carries `reset`.
+    // RT7: the context leaving `running` drops what is being built; the next frame after it carries `reset`. Where it
+    // stopped (r8): the worklet's sound from before it, still in its block, is dropped when it comes.
     this.onState = () => {
-      if (ctx.state !== "running") this.framer?.interrupt();
+      if (ctx.state === "running") return;
+      let at: number | undefined;
+      try {
+        at = Math.round(ctx.currentTime * ctx.sampleRate);
+      } catch {
+        at = undefined;
+      }
+      this.framer?.interrupt(at);
     };
     ctx.addEventListener?.("statechange", this.onState);
     const node = new AudioWorkletNode(ctx, LIVE_TAP_NAME, {
