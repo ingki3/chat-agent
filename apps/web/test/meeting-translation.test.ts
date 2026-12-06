@@ -383,3 +383,27 @@ it("PR #289 RD6 (P3): an ended meeting says why its translation halted — the l
   ]);
   expect(off).not.toContain("meeting-translation-target");
 });
+
+it("PR #289 r9 P1-2: an ended meeting (its stream closed) shows no translation from the transcript it held — only one read anew", () => {
+  const ended = {
+    status: "done",
+    translation: {
+      sourceLang: "ko",
+      targetLang: "en",
+      available: true,
+      reason: null,
+      active: false,
+      halted: null,
+    },
+  };
+  // The cached transcript (from before a value was registered): its translation is never shown from it.
+  const html = panel(ended);
+  expect(html).not.toContain("[en] 안녕하세요");
+  expect(html).toContain("안녕하세요");
+  // While it records (the stream open, every change pushed), translations show as they come.
+  const live = panel({});
+  expect(between(live, "meeting-translation")).toContain("[en] 안녕하세요");
+  // Still translating after the end (the stream still open): shown too.
+  const finishing = panel({ ...ended, translation: { ...ended.translation, active: true } });
+  expect(between(finishing, "meeting-translation")).toContain("[en] 안녕하세요");
+});
