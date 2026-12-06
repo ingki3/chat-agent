@@ -127,6 +127,7 @@ import {
   MEETING_ERRORS,
   MEETING_SESSION_HEADER,
   MEETING_LIVE_AT_HEADER,
+  MEETING_LIVE_RESET_HEADER,
   MEETING_LIVE_SAMPLE_HEADER,
   MEETING_LIVE_SEQ_HEADER,
   LiveFrameResponse,
@@ -332,7 +333,7 @@ async function ask(
  */
 async function sendLiveFrame(
   id: string,
-  frame: { seq: number; sample: number; at: number; pcm: Int16Array },
+  frame: { seq: number; sample: number; at: number; pcm: Int16Array; reset?: boolean },
   session: string,
   signal?: AbortSignal,
 ): Promise<LiveFrameResponse> {
@@ -348,6 +349,7 @@ async function sendLiveFrame(
       [MEETING_LIVE_SEQ_HEADER]: String(frame.seq),
       [MEETING_LIVE_SAMPLE_HEADER]: String(frame.sample),
       [MEETING_LIVE_AT_HEADER]: String(frame.at),
+      ...(frame.reset ? { [MEETING_LIVE_RESET_HEADER]: "1" } : {}),
     },
     body: new Blob([frame.pcm as Int16Array<ArrayBuffer>]),
     ...(signal ? { signal } : {}),
@@ -1034,7 +1036,7 @@ export const meetingsApi = {
   /** #286: one live frame of the recording tab (`sendLiveFrame`: never reloads the page or signs it out). */
   live: (
     id: string,
-    frame: { seq: number; sample: number; at: number; pcm: Int16Array },
+    frame: { seq: number; sample: number; at: number; pcm: Int16Array; reset?: boolean },
     session: string,
     signal?: AbortSignal,
   ) => sendLiveFrame(id, frame, session, signal),

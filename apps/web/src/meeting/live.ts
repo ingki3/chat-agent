@@ -24,7 +24,7 @@ export const LIVE_TAP_NAME = "meeting-live-tap";
  * One frame: its piece, its first sample's place in the piece, and in the tab's one sample stream (`at`: 16 kHz samples
  * from the context's start — a frame lost anywhere, at a piece's edge too, leaves a jump the server sees: PR #293 r1).
  */
-export type LiveFrame = { seq: number; sample: number; at: number; pcm: Int16Array };
+export type LiveFrame = { seq: number; sample: number; at: number; pcm: Int16Array; reset?: boolean };
 
 /**
  * The context's samples (`inRate`) to 16 kHz s16, and into frames of at most `frameSamples` placed on the recorder's
@@ -42,6 +42,8 @@ export class LiveFramer {
   private nextFrame = -1;
   /** Everything before this output index was sent. */
   private sentTo = 0;
+  /** A boundary noted after samples past it were sent (PR #293 r2): the next frame says so (`reset`). */
+  private resetNext = false;
   /** The low-pass (a biquad, RBJ Butterworth) and its state. */
   private readonly lp: { b0: number; b1: number; b2: number; a1: number; a2: number } | undefined;
   private x1 = 0;
@@ -76,7 +78,11 @@ export class LiveFramer {
 
   /** A recorder start that succeeded: piece `seq` begins at this context frame. */
   boundary(seq: number, frame: number): void {
-    this.bounds.push({ seq, at: this.outAt(frame) });
+    const at = this.outAt(frame);
+    // Samples past it already went under the piece before: what was sent from here on is uncertain — the next frame
+    // tells the server, which starts its tail again (PR #293 r2).
+    if (at < this.sentTo) this.resetNext = true;
+    this.bounds.push({ seq, at });
   }
 
   private filter(v: number): number {
@@ -115,7 +121,9 @@ export class LiveFramer {
         sample: from - b.at,
         at: from,
         pcm: Int16Array.from(p.data.slice(from - p.at, to - p.at)),
+        ...(this.resetNext ? { reset: true } : {}),
       });
+      this.resetNext = false;
     }
     return out;
   }
