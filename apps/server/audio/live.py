@@ -18,9 +18,14 @@
 # the answers or reach a log. Errors carry exception type names only, never messages (they may quote the audio's
 # words). Decoding: temperature 0 only (no fallback — measured to invent words on short tails), no conditioning on
 # the previous window.
+#
+# The parent watch (PR #293 r3): a thread of its own, apart from the model, checks the parent every quarter second; once
+# the server is gone (this process handed to another parent) it leaves at once — even in the middle of a decode that
+# never returns, when end of input would never be read.
 import json
 import os
 import sys
+import threading
 import time
 
 ANSWER_FD = 3
@@ -66,7 +71,21 @@ def decode(model, wav, language):
     return segments
 
 
+def watch_parent(ppid, interval=0.25, leave=os._exit):
+    while True:
+        time.sleep(interval)
+        if os.getppid() != ppid:
+            leave(0)
+
+
+def start_watch(interval=0.25):
+    t = threading.Thread(target=watch_parent, args=(os.getppid(), interval), daemon=True)
+    t.start()
+    return t
+
+
 def main():
+    start_watch()
     devnull = os.open(os.devnull, os.O_WRONLY)
     os.dup2(devnull, 1)
     os.dup2(devnull, 2)
@@ -114,4 +133,5 @@ def main():
         send({"id": rid, "gen": gen, "segments": segments, "secs": round(time.monotonic() - t, 3)})
 
 
-main()
+if __name__ == "__main__":
+    main()
