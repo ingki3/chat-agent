@@ -442,9 +442,10 @@ describe("in the recorder", () => {
     expect(st.phase).toBe("done");
     const mine = (c: unknown[]) => c[0] === "m-fail";
     expect(calls.finish.mock.calls.filter(mine).map((c) => c[1])).toEqual([2]);
-    expect([...new Set(calls.upload.mock.calls.filter(mine).map((c) => c[1] as number))].sort()).toEqual([
-      1, 2,
-    ]);
+    // Both pieces go up (under the fake clock piece 1's `onstop` may come after piece 2's — its upload a moment later).
+    const seqs = () => [...new Set(calls.upload.mock.calls.filter(mine).map((c) => c[1] as number))].sort();
+    await waitFor(() => seqs().length === 2, "both pieces up");
+    expect(seqs()).toEqual([1, 2]);
     expect(calls.stop).not.toHaveBeenCalled();
     expect(calls.live).not.toHaveBeenCalled();
   });
