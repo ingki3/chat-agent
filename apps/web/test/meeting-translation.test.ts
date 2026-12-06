@@ -325,7 +325,7 @@ it("PR #289 RC1 (was RB5's 다시 켜기): halted is for good — its reason and
       "번역에 쓸 Claude 연결이 없거나 바뀌어 번역할 수 없어요. 다른 연결로 바꿔 보내지 않아요.",
     ],
     ["meeting_translation_model", "이 계정은 Claude Haiku 5.5를 쓸 수 없어 번역을 켤 수 없어요."],
-    ["meeting_not_allowed", "번역이 멈췄어요."],
+    ["meeting_not_allowed", "회의록 권한이 없어져 번역이 멈췄어요."],
   ] as const) {
     const halted = panel({
       translation: {
@@ -349,4 +349,37 @@ it("PR #289 RC1 (was RB5's 다시 켜기): halted is for good — its reason and
     expect(halted).not.toContain("meeting-translation-panel-notice");
   }
   expect(MEETING_TRANSLATION_HALTED).toBe("이 회의에서는 다시 켤 수 없어요. 새 회의에서 번역을 켜 주세요.");
+});
+
+it("PR #289 RD6 (P3): an ended meeting says why its translation halted — the language choice only while it records", () => {
+  const done = panel({
+    status: "done",
+    translation: {
+      sourceLang: "ko",
+      targetLang: "en",
+      available: false,
+      reason: "meeting_interrupted",
+      active: false,
+      halted: "meeting_interrupted",
+    },
+  });
+  expect(between(done, "meeting-translation-halted")).toEqual(["서버가 다시 시작되어 번역이 멈췄어요."]);
+  expect(done).not.toContain("meeting-translation-target");
+  expect(done).not.toContain(MEETING_TRANSLATION_HALTED);
+  // A meeting turned off and never translated, ended and halted: the reason still shown.
+  const off = panel({
+    status: "failed",
+    translation: {
+      sourceLang: "ko",
+      targetLang: null,
+      available: false,
+      reason: "meeting_switched_off",
+      active: false,
+      halted: "meeting_switched_off",
+    },
+  });
+  expect(between(off, "meeting-translation-halted")).toEqual([
+    "관리자가 회의록 모드를 꺼서 번역이 멈췄어요.",
+  ]);
+  expect(off).not.toContain("meeting-translation-target");
 });

@@ -91,10 +91,11 @@ describe("RB4: what a response returns is masked as returned", () => {
     await feed(t, m, [1, 2, 3, 4]);
     await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
     const f0 = await t.transcript(id);
-    // A value only 1.0's and 3.0's translations hold: those two pieces change (and only they).
+    // A value only 1.0's and 3.0's translations hold: those two pieces change (RD3: a registration now raises every
+    // piece of a translated meeting — was: only 1 and 3 came).
     register(other);
     const since = await t.transcript(id, f0.version);
-    expect(since.pieces.map((p) => p.seq)).toEqual([1, 3]);
+    expect(since.pieces.map((p) => p.seq)).toEqual([1, 2, 3, 4]);
     expect(joinedTranslations(since)).not.toContain(value);
     expect(joinedTranslations(since)).toContain("[숨김]");
   });

@@ -361,7 +361,7 @@ describe("languages (확정 사항 3, T6)", () => {
     expect(whisperLanguage("<script>")).toBeUndefined();
   });
 
-  it("the target changes from the next line on (the server's boundary); off from the next line on", async () => {
+  it("the target changes from the next line on (the server's boundary); off revokes every approval (RD1)", async () => {
     const t = await app();
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
@@ -381,7 +381,10 @@ describe("languages (확정 사항 3, T6)", () => {
     expect((await put(null)).statusCode).toBe(200);
     await feed(t, m, [4]);
     sh = await shown(t, id);
-    expect(sh["3.1"]).toMatchObject({ lang: "ja" });
+    // RD1 (was: 3.1, held when it was turned off, still translated): off revokes every approval — what was
+    // translated stays shown, the rest 번역 실패.
+    expect(sh["3.0"]).toEqual({ lang: "ja", text: `[ja] ${TEXTS[201]}` });
+    expect(sh["3.1"]).toEqual({ lang: "ja", state: "failed" });
     expect(sh["4.0"]).toBeUndefined();
     expect(sh["4.1"]).toBeUndefined();
     expect(
@@ -401,7 +404,6 @@ describe("languages (확정 사항 3, T6)", () => {
       "2.0:en",
       "2.1:en",
       "3.0:ja",
-      "3.1:ja",
     ]);
   });
 

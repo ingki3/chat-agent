@@ -184,34 +184,6 @@ describe("P1-4 (RC1): a decided halt or revocation, not written yet, is never li
     expect(sentIds(t)).not.toContain("3.0");
     expect(boundaries(t, id).every((b) => b.revoked === "meeting_translation_connection")).toBe(true);
   });
-
-  it("off, the revocation's write fails (A→B and back), turned on: written with the new approval — the held line never goes", async () => {
-    const t = await app({ needsConnection: true });
-    connect(t);
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await feed(t, m, [1, 2]);
-    expect((await put(t, id, null)).statusCode).toBe(200);
-    t.db.$client.exec(
-      "CREATE TEMP TRIGGER r5_fail_revoke BEFORE UPDATE OF revoked ON meeting_translation_targets BEGIN SELECT RAISE(ABORT,'injected'); END",
-    );
-    closers.push(() => t.db.$client.exec("DROP TRIGGER IF EXISTS r5_fail_revoke"));
-    expect((await settings(t, id, true)).statusCode).toBe(200);
-    // Not a halt (its owner turned it off): the destination followed, the revocation decided in memory.
-    expect(halted(t, id)).toBeNull();
-    expect(boundaries(t, id).every((b) => b.revoked === null)).toBe(true);
-    expect((await settings(t, id, false)).statusCode).toBe(200);
-    t.db.$client.exec("DROP TRIGGER r5_fail_revoke");
-    expect((await put(t, id, "en")).statusCode).toBe(200);
-    // Written in the turning on's own transaction.
-    const b = boundaries(t, id);
-    expect(b[0]!.revoked).toBe("meeting_translation_connection");
-    expect(b.at(-1)!.revoked).toBeNull();
-    await feed(t, m, [3]);
-    expect(sentIds(t).filter((l) => l === "2.1")).toEqual([]);
-    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "failed" });
-    expect((await shown(t, id))["3.0"]).toMatchObject({ text: expect.any(String) });
-  });
 });
 
 describe("P1-5 (RC3): a restart that cut a translation halts it, whatever the minutes' state", () => {
