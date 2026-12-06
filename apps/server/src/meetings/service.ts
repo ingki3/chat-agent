@@ -65,10 +65,8 @@ import {
   LiveGate,
   LiveTail,
   PIECE_SAMPLES_MAX,
-  placeAt,
   type FrameResult,
   type LivePlan,
-  type LiveRange,
   type LiveTicket,
 } from "./provisional.js";
 import type { LiveWorker, LiveWorkerFactory } from "./live-worker.js";
@@ -3184,13 +3182,10 @@ export class MeetingService {
     // 2. The unit: the tail of the piece before (from its quiet point) and this piece up to its own quiet point. A
     //    tail that is due but cannot be read is that piece's failure (its sound is gone), never an empty tail.
     let carryPcm: Buffer | undefined;
-    /** #286: where the carried tail starts in the piece before (samples). */
-    let carryFrom = 0;
     if (prev && prev.status === "done" && prev.cutMs !== null) {
       const carry = readPlain(pcmFile(dir, prev.seq));
       if (!carry) return this.failPiece(prev, "meeting_decode_failed", {});
-      carryFrom = Math.min(carry.length, msBytes(prev.cutMs)) / 2;
-      carryPcm = carry.subarray(carryFrom * 2);
+      carryPcm = carry.subarray(Math.min(carry.length, msBytes(prev.cutMs)));
     }
     const last = meeting.expectedLastSeq === row.seq;
     const cutMs = last
@@ -3239,13 +3234,8 @@ export class MeetingService {
       errorCode: null,
     });
     if (!stored) return;
-    // #286 (Q4, PR #293 r1–r2): exactly the samples this commit's input held — the tail it carried of the piece before
-    // (from that piece's cut to the end of its decoded PCM), and this piece from its start to its cut (or the end of its
-    // decoded PCM) — is no longer provisional. Never open-ended.
-    this.liveCommitted(meetingId, [
-      ...(carryPcm && prev ? [{ seq: prev.seq, from: carryFrom, to: carryFrom + carryPcm.length / 2 }] : []),
-      { seq: row.seq, from: 0, to: (cutMs === undefined ? pcm.length : msBytes(cutMs)) / 2 },
-    ]);
+    // #286 (RT1): piece `row.seq` is confirmed — everything provisional of it and of the pieces before goes.
+    this.liveCommitted(meetingId, row.seq);
     logEvent(this.o.log, "info", "meeting.piece_done", {
       conversationId: meetingId,
       meetingSeq: row.seq,
@@ -3291,12 +3281,9 @@ export class MeetingService {
         ...(lang ? { lang } : {}),
       }));
     }
-    // #286 (Q4, PR #293 r2): the tail after the cut stored (words or none): the samples it read, from the cut to the end
-    // of the decoded PCM, are no longer provisional.
+    // #286 (RT1): the tail after the cut stored (words or none): piece `row.seq` and those before are confirmed.
     if (this.store(meetingId, row, undefined, segments, { cutMs: null }, true))
-      this.liveCommitted(meetingId, [
-        { seq: row.seq, from: Math.min(pcm.length, msBytes(cut)) / 2, to: pcm.length / 2 },
-      ]);
+      this.liveCommitted(meetingId, row.seq);
   }
 
   /**
@@ -3557,41 +3544,25 @@ export class MeetingService {
   }
 
   /**
-   * The provisional lines of a meeting for display (#286 — the page shows them in stage B, apart from the transcript):
-   * each line raw (masking is the reader's, with the held words — Q6) on the meeting's timeline, placed by its piece's
-   * confirmed start, or — the piece being recorded, or one not decoded yet — after the pieces before it (their decoded
-   * length, else what came live of them, else their nominal length: Q1). `gaps`: holes in what came live; `off`: lines
-   * turned off for this meeting. Undefined when it has none. Never stored, never in the model's reads.
+   * The provisional lines of a meeting for display (#286 — the page shows them in stage B, after the confirmed transcript,
+   * in order — RT3: no meeting time): each line's raw text (masking is the reader's, with the held words — Q6). `gaps`:
+   * how often what came live started over; `off`: lines turned off for this meeting. Undefined when it has none. Never
+   * stored, never in the model's reads.
    */
-  provisionalFor(
-    conversationId: string,
-  ): { lines: { startMs: number; endMs: number; text: string }[]; gaps: number; off: boolean } | undefined {
+  provisionalFor(conversationId: string): { lines: string[]; gaps: number; off: boolean } | undefined {
     const tail = this.liveTails.get(conversationId);
     if (!tail?.heard())
       return this.liveOff.has(conversationId) ? { lines: [], gaps: 0, off: true } : undefined;
-    // PR #293 r2: placed from the stream — by a decoded piece's start where one is known (`placeAt`).
-    const decoded = new Map(
-      this.pieces(conversationId).flatMap((r) => (r.offsetMs !== null ? [[r.seq, r.offsetMs] as const] : [])),
-    );
-    const pieceMs = this.limits.pieceSeconds * 1000;
-    return {
-      lines: tail.lines.map((l) => ({
-        startMs: placeAt(l.from, tail.starts, decoded, pieceMs),
-        endMs: placeAt(l.to, tail.starts, decoded, pieceMs),
-        text: l.text,
-      })),
-      gaps: tail.gaps,
-      off: false,
-    };
+    return { lines: tail.lines.map((l) => l.text), gaps: tail.gaps, off: false };
   }
 
   /**
-   * A confirmed commit stored (Q4, PR #293 r1): what it covered, in pieces' samples, recorded whether or not any live
-   * sound came yet — applied to what is held and to what comes later.
+   * A confirmed commit of piece `seq` stored (RT1): it and the pieces before are no longer provisional — remembered
+   * whether or not any live sound came yet.
    */
-  private liveCommitted(conversationId: string, ranges: LiveRange[]): void {
+  private liveCommitted(conversationId: string, seq: number): void {
     if (!this.o.liveWorker) return;
-    this.liveTail(conversationId).commit(ranges);
+    this.liveTail(conversationId).commit(seq);
     this.changed(conversationId);
   }
 
@@ -3738,10 +3709,16 @@ export class MeetingService {
     if (!this.o.liveWorker || !this.liveNeeded()) return;
     this.wake();
     if (this.slot || this.closed) return;
+    // Only a tick that saw there is no confirmed work takes the slot (PR #293 r3): a reading that fails is not "none".
+    try {
+      if (this.nextJob()) return;
+    } catch {
+      return;
+    }
     const t = this.now();
     for (const [meetingId, tail] of this.liveTails) {
       if (t < tail.retryAt) continue;
-      const due = tail.dueInMs(t, this.limits.pieceSeconds * 1000);
+      const due = tail.dueInMs(t, this.limits.pieceSeconds * 1000) ?? this.liveDueBeforeSound(meetingId, t);
       if (due !== undefined && due < LIVE.protectMs) continue;
       if (this.liveWorker && !this.liveWorker.alive()) {
         // Gone between calls (its memory limit, a crash): a failure; stopped (its exit seen, its folder removed) first.
@@ -3757,6 +3734,27 @@ export class MeetingService {
       return this.liveClaim({ meetingId, kind: "call", dropped: false }, (run) =>
         this.liveCall(run, tail, plan),
       );
+    }
+  }
+
+  /**
+   * Before a meeting's first live frame (PR #293 r3 P3): when its next piece is due, from the last piece received (its
+   * upload follows the recorder's restart) or else the meeting's start — the recorder restarts every `pieceSeconds`.
+   */
+  private liveDueBeforeSound(meetingId: string, now: number): number | undefined {
+    try {
+      const m = this.get(meetingId);
+      if (!m) return undefined;
+      const last = this.o.db
+        .select({ t: sql<number | null>`max(${meetingPieces.receivedAt})` })
+        .from(meetingPieces)
+        .where(eq(meetingPieces.meetingId, meetingId))
+        .get()?.t;
+      const pieceMs = this.limits.pieceSeconds * 1000;
+      const since = Math.max(0, now - (last ?? m.startedAt));
+      return pieceMs - (since % pieceMs);
+    } catch {
+      return undefined;
     }
   }
 
@@ -3909,7 +3907,7 @@ export class MeetingService {
       const shown =
         this.liveTails.get(run.meetingId) === tail &&
         this.liveShowable(run.meetingId) &&
-        tail.apply(plan, a.segments);
+        tail.apply(plan, a.segments, "ko") === "shown";
       if (shown) this.changed(run.meetingId);
       logEvent(this.o.log, "info", "meeting.live_call", {
         conversationId: run.meetingId,
