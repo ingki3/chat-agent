@@ -58,7 +58,7 @@ import {
   type LivePlan,
   type LiveTicket,
 } from "./provisional.js";
-import type { LiveWorker, LiveWorkerFactory } from "./live-worker.js";
+import { reapLeftWorkers, type LiveWorker, type LiveWorkerFactory } from "./live-worker.js";
 import {
   answerMeetingTool,
   MEETING_NOTE_FAILED,
@@ -381,6 +381,16 @@ function probePcm(file: string): PcmFile | undefined {
   }
 }
 
+/** #286: a tail's WAV removed (true when it is gone). Never throws. */
+function removeWav(file: string): boolean {
+  try {
+    fs.rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The whole WAV is written, and each piece's PCM read, in blocks of this many bytes (never held whole — review R7). */
 const WAV_BLOCK = 1024 * 1024;
 
@@ -533,12 +543,17 @@ export class MeetingService {
   /** The provisional step holding the slot, if any. */
   private liveRun: LiveRun | undefined;
   private liveReq = 0;
+  /** The window the call under way holds (its bytes count against the live memory). */
+  private liveCallBytes = 0;
+  /** Tails' WAVs whose removal failed: removed again before the next call (PR #293 r4). */
+  private readonly liveLeftWavs = new Set<string>();
 
   constructor(private readonly o: MeetingServiceOptions) {
     this.limits = { ...DEFAULT_LIMITS, ...o.limits };
     this.now = o.now ?? Date.now;
+    // Every live buffer, and the window a call holds (its copy, written to the WAV without another one — PR #293 r4).
     this.liveGate = new LiveGate(this.now, () => {
-      let n = 0;
+      let n = this.liveCallBytes;
       for (const t of this.liveTails.values()) n += t.bytes();
       return n;
     });
@@ -2170,6 +2185,17 @@ export class MeetingService {
   /** At start: the start's judgement (`settleBoot`, tried again on every pass until it is done), then the clean-up. */
   private recover(): void {
     this.settleBoot();
+    // #286 (PR #293 r4): a provisional worker an earlier server left running is killed before its folder goes.
+    try {
+      const killed = reapLeftWorkers(storagePaths(this.o.dataDir).meetingScratch);
+      if (killed.length)
+        logEvent(this.o.log, "warn", "meeting.live_failed", {
+          meetingCode: "live_reaped",
+          count: killed.length,
+        });
+    } catch {
+      // nothing to reap
+    }
     this.sweep();
   }
 
@@ -3036,16 +3062,23 @@ export class MeetingService {
    * A frame's place is one this recording can have (P5): the piece being recorded at most (a few for uploads on their
    * way), a place inside a piece, and its place in the tab's sample stream.
    */
-  private liveFrameOk(conversationId: string, seq: number, sample: number, at: number): boolean {
-    if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES) return false;
-    if (!Number.isInteger(sample) || sample < 0 || sample >= PIECE_SAMPLES_MAX) return false;
-    if (!Number.isSafeInteger(at) || at < 0) return false;
+  private liveFrameOk(
+    conversationId: string,
+    seq: number,
+    sample: number,
+    at: number,
+  ): "ok" | "bad" | "ahead" {
+    if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES) return "bad";
+    if (!Number.isInteger(sample) || sample < 0 || sample >= PIECE_SAMPLES_MAX) return "bad";
+    if (!Number.isSafeInteger(at) || at < 0) return "bad";
     const top = this.o.db
       .select({ n: sql<number>`max(${meetingPieces.seq})` })
       .from(meetingPieces)
       .where(eq(meetingPieces.meetingId, conversationId))
       .get();
-    return seq <= (top?.n ?? 0) + 3;
+    // Further than the pieces received allow (their uploads are late): this frame only — the next one is judged anew
+    // (PR #293 r4: never the end of the tab's sending).
+    return seq <= (top?.n ?? 0) + 3 ? "ok" : "ahead";
   }
 
   /**
@@ -3059,8 +3092,9 @@ export class MeetingService {
     declared: number | undefined,
   ): LiveTicket {
     const m = this.liveCheck(conversationId, token);
-    if (!this.liveFrameOk(conversationId, frame.seq, frame.sample, frame.at))
-      throw new MeetingRefusal("meeting_live_frame", 400);
+    const place = this.liveFrameOk(conversationId, frame.seq, frame.sample, frame.at);
+    if (place === "bad") throw new MeetingRefusal("meeting_live_frame", 400);
+    if (place === "ahead") throw new MeetingRefusal("meeting_live_ahead", 409);
     if (declared !== undefined) {
       if (declared > MEETING_LIVE.frameBytesMax) throw new MeetingRefusal("meeting_live_frame", 413);
       if (declared === 0 || declared % 2) throw new MeetingRefusal("meeting_live_frame", 400);
@@ -3099,10 +3133,20 @@ export class MeetingService {
     this.liveGate.release(ticket, consumed);
   }
 
+  /**
+   * A meeting's tail, made when it has none — knowing the pieces confirmed already (PR #293 r4: the highest piece stored
+   * done, so a tail made again after a drop never takes their late frames). Throws when that cannot be read.
+   */
   private liveTail(conversationId: string): LiveTail {
     let tail = this.liveTails.get(conversationId);
     if (!tail) {
+      const done = this.o.db
+        .select({ n: sql<number | null>`max(${meetingPieces.seq})` })
+        .from(meetingPieces)
+        .where(and(eq(meetingPieces.meetingId, conversationId), eq(meetingPieces.status, "done")))
+        .get()?.n;
       tail = new LiveTail();
+      if (done) tail.commit(done);
       this.liveTails.set(conversationId, tail);
     }
     return tail;
@@ -3183,6 +3227,8 @@ export class MeetingService {
     if (!w) return this.liveStopped ?? Promise.resolve();
     const dir = this.liveDir;
     this.liveWorker = undefined;
+    // Its tails' WAVs go with its folder.
+    this.liveLeftWavs.clear();
     const gone: Promise<void> = w
       .exited()
       .catch(() => undefined)
@@ -3231,12 +3277,21 @@ export class MeetingService {
 
   /** A meeting's lines may still be shown (right before an answer is: Q8) — never throws. */
   private liveShowable(conversationId: string): boolean {
+    return this.liveState(conversationId) === "on";
+  }
+
+  /**
+   * Whether a meeting's lines go on (`on`), are over (`off`), or cannot be told now (`unknown`: a reading that failed —
+   * PR #293 r4: nothing is shown or called meanwhile, but its tail and the pieces it knows confirmed stay). Never throws.
+   */
+  private liveState(conversationId: string): "on" | "off" | "unknown" {
+    if (this.closed || this.liveOff.has(conversationId)) return "off";
     try {
-      if (this.closed || !this.o.switch.enabled() || this.liveOff.has(conversationId)) return false;
+      if (!this.o.switch.enabled()) return "off";
       const m = this.get(conversationId);
-      return !!m && m.status === "recording" && !this.ending(m) && this.o.allowed(m.ownerId);
+      return m && m.status === "recording" && !this.ending(m) && this.o.allowed(m.ownerId) ? "on" : "off";
     } catch {
-      return false;
+      return "unknown";
     }
   }
 
@@ -3245,7 +3300,7 @@ export class MeetingService {
    * gets one before its first frame (PR #293 r2 P3: the worker warms up as soon as a meeting records); none: no worker.
    */
   private liveHousekeep(): void {
-    for (const id of [...this.liveTails.keys()]) if (!this.liveShowable(id)) this.liveDiscard(id, true);
+    for (const id of [...this.liveTails.keys()]) if (this.liveState(id) === "off") this.liveDiscard(id, true);
     for (const m of this.working())
       if (
         m.status === "recording" &&
@@ -3284,7 +3339,9 @@ export class MeetingService {
     for (const [meetingId, tail] of this.liveTails) {
       if (t < tail.retryAt) continue;
       const due = tail.dueInMs(t, this.limits.pieceSeconds * 1000) ?? this.liveDueBeforeSound(meetingId, t);
-      if (due !== undefined && due < LIVE.protectMs) continue;
+      // Within `protectMs` (that very moment too — PR #293 r4): left to the confirmed piece.
+      if (due !== undefined && due <= LIVE.protectMs) continue;
+      if (this.liveState(meetingId) !== "on") continue;
       if (this.liveWorker && !this.liveWorker.alive()) {
         // Gone between calls (its memory limit, a crash): a failure; stopped (its exit seen, its folder removed) first.
         void this.liveStopWorker();
@@ -3444,44 +3501,61 @@ export class MeetingService {
     const w = this.liveWorker;
     const dir = this.liveDir;
     if (!w || !dir) return;
-    const wav = path.join(workFolders(dir).in, `tail-${++this.liveReq}.wav`);
-    const began = this.now();
-    // The tail's WAV made and removed (PR #293 r2): a failure of either is this meeting's (`live_wav`, counted with the
-    // backoff) — once per call.
-    const removed = () => {
-      try {
-        fs.rmSync(wav, { force: true });
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    // The window this call holds counts against the live memory until it ends (PR #293 r4).
+    this.liveCallBytes = plan.pcm.buffer.byteLength;
     try {
-      fs.writeFileSync(wav, wavOf(plan.pcm), { flag: "wx", mode: 0o600 });
-    } catch {
-      removed();
-      return this.liveFailed(run.meetingId, "live_wav");
+      // A tail's WAV whose removal failed before goes first; one that still will not: the worker is stopped and its
+      // whole generation folder taken back once its exit is seen (PR #293 r4).
+      for (const left of [...this.liveLeftWavs]) if (removeWav(left)) this.liveLeftWavs.delete(left);
+      if (this.liveLeftWavs.size) {
+        this.liveLeftWavs.clear();
+        if (this.liveWorker === w) await this.liveStopWorker();
+        return this.liveFailed(run.meetingId, "live_wav");
+      }
+      const wav = path.join(workFolders(dir).in, `tail-${++this.liveReq}.wav`);
+      const began = this.now();
+      // The tail's WAV made (its header, then the window as it is — no other copy) and removed (PR #293 r2): a failure
+      // of either is this meeting's (`live_wav`, counted with the backoff) — once per call.
+      try {
+        const fd = fs.openSync(
+          wav,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+          0o600,
+        );
+        try {
+          fs.writeSync(fd, wavHeader(plan.pcm.length));
+          fs.writeSync(fd, plan.pcm);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        if (!removeWav(wav)) this.liveLeftWavs.add(wav);
+        return this.liveFailed(run.meetingId, "live_wav");
+      }
+      const a = await w.request(wav, "ko", LIVE.budgetMs);
+      const clean = removeWav(wav);
+      if (!clean) this.liveLeftWavs.add(wav);
+      // Cancelled (confirmed work came, its lines discarded, the close): nothing shown, not the worker's failure.
+      if (run.dropped || this.closed) return;
+      if (a.ok) {
+        if (!clean) return this.liveFailed(run.meetingId, "live_wav");
+        tail.failures = 0;
+        const shown =
+          this.liveTails.get(run.meetingId) === tail &&
+          this.liveShowable(run.meetingId) &&
+          tail.apply(plan, a.segments, "ko") === "shown";
+        if (shown) this.changed(run.meetingId);
+        logEvent(this.o.log, "info", "meeting.live_call", {
+          conversationId: run.meetingId,
+          durationMs: this.now() - began,
+          count: shown ? a.segments.length : 0,
+        });
+        return;
+      }
+      if (a.code !== "error" && this.liveWorker === w) await this.liveStopWorker();
+      this.liveFailed(run.meetingId, `live_${a.code}` as const);
+    } finally {
+      this.liveCallBytes = 0;
     }
-    const a = await w.request(wav, "ko", LIVE.budgetMs);
-    const clean = removed();
-    // Cancelled (confirmed work came, its lines discarded, the close): nothing shown, not the worker's failure.
-    if (run.dropped || this.closed) return;
-    if (a.ok) {
-      if (!clean) return this.liveFailed(run.meetingId, "live_wav");
-      tail.failures = 0;
-      const shown =
-        this.liveTails.get(run.meetingId) === tail &&
-        this.liveShowable(run.meetingId) &&
-        tail.apply(plan, a.segments, "ko") === "shown";
-      if (shown) this.changed(run.meetingId);
-      logEvent(this.o.log, "info", "meeting.live_call", {
-        conversationId: run.meetingId,
-        durationMs: this.now() - began,
-        count: shown ? a.segments.length : 0,
-      });
-      return;
-    }
-    if (a.code !== "error" && this.liveWorker === w) await this.liveStopWorker();
-    this.liveFailed(run.meetingId, `live_${a.code}` as const);
   }
 }
