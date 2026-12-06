@@ -5,7 +5,7 @@ CREATE TABLE `meeting_translation_targets` (
 	`target_lang` text,
 	`connection_id` text,
 	`credential_version` integer,
-	`revoked` integer DEFAULT false NOT NULL,
+	`revoked` text,
 	`created_at` integer NOT NULL,
 	PRIMARY KEY(`meeting_id`, `from_seq`, `from_index`),
 	FOREIGN KEY (`meeting_id`) REFERENCES `meetings`(`conversation_id`) ON UPDATE no action ON DELETE cascade

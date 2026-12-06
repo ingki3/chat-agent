@@ -629,6 +629,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     registerAccessRoutes(app, { users, access: accessSync, config });
     // Runtime connections (#17): credentials encrypted with the master key, resolved per run by the adapters.
     const connectionStore = new ConnectionStore(opts.db!, masterKey, config.dataDir);
+    // #287 RC4: a connection write (added, removed, tested, its credential or policy) is an approvals change.
+    connectionStore.onChange = () => events.emit("approvals-changed", {});
     // ChatGPT logins (#18): tokens refreshed by the server, never by a runtime process.
     const chatgptTokens = new ChatgptTokenService(connectionStore, {
       log: app.log,

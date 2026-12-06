@@ -2117,10 +2117,11 @@ export const meetingTranslationTargets = sqliteTable(
     /** Its credential version then (RA2): a key replaced since is not this approval. */
     credentialVersion: integer("credential_version"),
     /**
-     * Its approval no longer matched where the meeting's runs go (RA2): its lines are never sent — 번역 실패 for good,
-     * whatever approval comes later.
+     * Why this approval was revoked (RC1), or null: its destination changed (`meeting_translation_connection` — its
+     * lines, translated or not, 번역 실패), or its meeting's translation halted for good (any other code — what was
+     * translated stays shown, the rest 번역 실패). Its lines are never sent again.
      */
-    revoked: integer("revoked", { mode: "boolean" }).notNull().default(false),
+    revoked: text("revoked"),
     createdAt: integer("created_at").notNull(),
   },
   (t) => [primaryKey({ columns: [t.meetingId, t.fromSeq, t.fromIndex] })],

@@ -23,8 +23,15 @@ export type ResourceAccessChanged = {
  */
 export type PermissionsChanged = { userId?: string };
 
+/**
+ * Where a user's runs may go changed by a write (#287 RC4): a conversation's settings, the defaults, a connection
+ * (added, removed, tested, its credential or policy). Never a read such as the chip's preview.
+ */
+export type ApprovalsChanged = { userId?: string };
+
 type EventMap = {
   "user-access-changed": [UserAccessChanged];
+  "approvals-changed": [ApprovalsChanged];
   "permissions-changed": [PermissionsChanged];
   "resource-access-changed": [ResourceAccessChanged];
 };

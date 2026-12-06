@@ -176,6 +176,11 @@ export const MEETING_TRANSLATION_TEXT: Record<string, string> = {
   meeting_translation_unavailable: "지금은 번역을 켤 수 없어요.",
   meeting_translation_limited: "Claude Haiku 5.5 사용 한도에 도달했어요. 한도가 풀리면 다시 번역해요.",
 };
+/** RC1: shown with a halted meeting's reason — its translation never comes back in it. */
+export const MEETING_TRANSLATION_HALTED = "이 회의에서는 다시 켤 수 없어요. 새 회의에서 번역을 켜 주세요.";
+/** Why a meeting's translation halted, on screen (RC1): its own code's text, else this. */
+export const meetingTranslationHaltText = (code: string): string =>
+  MEETING_TRANSLATION_TEXT[code] ?? "번역이 멈췄어요.";
 /** The one line shown with the translation choice (확정 사항 1, T3). */
 export const MEETING_TRANSLATION_NOTICE =
   "번역을 켜면 대본이 회의록과 같은 Claude 연결로 전송돼요. 한 번 보낸 대본은 되돌릴 수 없어요.";
@@ -205,10 +210,8 @@ export const MeetingTranslationView = MeetingTranslationAccess.extend({
   targetLang: MeetingTargetLang.nullable(),
   /** Lines are still being translated in this process (the live stream stays open for them after the end). */
   active: z.boolean(),
-  /** RB5: why its translation is halted (a fixed code), or null. */
+  /** Why its translation is halted (a fixed code), or null — for good in this meeting (RC1). */
   halted: z.string().nullable().optional(),
-  /** RB5: where its runs go now could be approved — turning it on again (the same language too) while it records. */
-  approvable: z.boolean().optional(),
 });
 export type MeetingTranslationView = z.infer<typeof MeetingTranslationView>;
 

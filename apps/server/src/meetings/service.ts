@@ -53,6 +53,7 @@ import {
   maskReturned,
   MeetingTranslator,
   raiseAll,
+  revokeAll,
   type Approval,
   type TranslationDeps,
   type TranslationLine,
@@ -1053,35 +1054,32 @@ export class MeetingService {
         void _v;
         return p;
       });
-    // RB4: what is returned, masked as it is returned — its words (stored and held, in line order) joined, and its
-    // translations joined: pieces left out by `since` never let two returned texts complete a known value.
+    // RB4, RC2: what is returned, masked as it is returned and in the order it is shown — each line's words, its held
+    // words, then its translation — joined as one text, masked once, the ranges mapped back to each field: pieces left
+    // out by `since` never let two returned texts complete a known value, and a value split between a line's end and
+    // its translation's start (or the next line's) is found whole.
     const slots: {
       seq: number;
       index: number;
-      tail: boolean;
+      kind: number;
       get: () => string;
       set: (t: string) => void;
     }[] = [];
     for (const p of returned)
-      p.segments.forEach((x, index) =>
-        slots.push({ seq: p.seq, index, tail: false, get: () => x.text, set: (t) => (x.text = t) }),
-      );
+      p.segments.forEach((x, index) => {
+        slots.push({ seq: p.seq, index, kind: 0, get: () => x.text, set: (t) => (x.text = t) });
+        const tr = x.translation;
+        if (tr && "text" in tr)
+          slots.push({ seq: p.seq, index, kind: 2, get: () => tr.text, set: (t) => (tr.text = t) });
+      });
     for (const l of liveTail)
-      slots.push({ seq: l.seq, index: l.index, tail: true, get: () => l.text, set: (t) => (l.text = t) });
-    slots.sort((a, b) => a.seq - b.seq || a.index - b.index || Number(a.tail) - Number(b.tail));
-    const words = maskReturned(
+      slots.push({ seq: l.seq, index: l.index, kind: 1, get: () => l.text, set: (t) => (l.text = t) });
+    slots.sort((a, b) => a.seq - b.seq || a.index - b.index || a.kind - b.kind);
+    const shownTexts = maskReturned(
       slots.map((x) => x.get()),
       this.o.registry ?? knownSecrets,
     );
-    slots.forEach((x, k) => x.set(words[k]!));
-    const said = returned.flatMap((p) =>
-      p.segments.flatMap((x) => (x.translation && "text" in x.translation ? [x.translation] : [])),
-    );
-    const translated = maskReturned(
-      said.map((x) => x.text),
-      this.o.registry ?? knownSecrets,
-    );
-    said.forEach((x, k) => (x.text = translated[k]!));
+    slots.forEach((x, k) => x.set(shownTexts[k]!));
     return { version: m.transcriptVersion, liveTail, pieces: returned };
   }
 
@@ -1158,27 +1156,24 @@ export class MeetingService {
   setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
     const before = this.get(conversationId);
     if (!before) throw new MeetingRefusal("not_found", 404);
-    // Judged first (RB1, written when it finds a halt — approvals not the destination revoked); halted for good (a
-    // stop, the switch, a restart, the account or its permission): never on again.
+    // Judged first (RB1 — written when it finds a halt, approvals not the destination revoked). Halted — for good in
+    // this meeting, whatever the reason (RC1): refused; a new meeting translates again.
     try {
       this.translator?.evaluate(before, { apply: true });
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId, err: e });
     }
     const now0 = this.get(conversationId) ?? before;
-    const forGood = !!this.translator?.haltedForGood(now0);
-    // Turned on — from off, or again after it halted because its approval no longer matched (RA2): approved now,
-    // where the meeting's runs go, for the lines from here on (never the lines before). Another target while its
-    // approval still passes: the same approval.
+    const halted = !!this.translator?.isHalted(now0);
+    // Turned on from off (its owner's own off — not a halt): approved now, where the meeting's runs go, for the lines
+    // from here on. Another target while on: the same approval.
     let pin: Approval | undefined;
     let keep: Approval = { connectionId: null, credentialVersion: null };
-    // (A meeting halted for good is refused in the write — after the check that it still records.)
-    if (targetLang !== null && !forGood) {
-      const on = now0.targetLang !== null && !now0.translationHalted;
-      if (on && this.translator?.approvalPasses(now0))
+    if (targetLang !== null && !halted) {
+      if (now0.targetLang !== null && this.translator?.approvalPasses(now0))
         keep = {
-          connectionId: before.translationConnectionId,
-          credentialVersion: before.translationCredentialVersion,
+          connectionId: now0.translationConnectionId,
+          credentialVersion: now0.translationCredentialVersion,
         };
       else {
         const p = this.translationPin(before.ownerId, { conversationId });
@@ -1194,38 +1189,34 @@ export class MeetingService {
         if (!m) throw new MeetingRefusal("not_found", 404);
         if (!MEETING_OPEN.has(m.status) || this.ending(m))
           throw new MeetingRefusal("meeting_not_recording", 409);
+        // Only an active (or its owner's off) meeting takes a change (RC1).
+        if (halted || m.translationHalted) throw new MeetingRefusal("meeting_translation_unavailable", 409);
         // The same target on the same approval: nothing changes.
         if ((m.targetLang ?? null) === targetLang && !pin) return false;
-        if (forGood && targetLang !== null) throw new MeetingRefusal("meeting_translation_unavailable", 409);
+        // Revocations decided but not written yet go in with it (RC1): never a new approval beside an old one whose
+        // revocation is still unwritten.
+        this.translator?.writeRevokesInTx(conversationId);
         // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
         let from = { seq: 0, index: 0 };
         for (const r of this.pieces(conversationId))
           if (r.segments?.length) from = { seq: r.seq, index: r.segments.length };
+        const values = {
+          targetLang,
+          connectionId: approval.connectionId,
+          credentialVersion: approval.credentialVersion,
+          revoked: null,
+          createdAt: t,
+        };
         this.o.db
           .insert(meetingTranslationTargets)
-          .values({
-            meetingId: conversationId,
-            fromSeq: from.seq,
-            fromIndex: from.index,
-            targetLang,
-            connectionId: approval.connectionId,
-            credentialVersion: approval.credentialVersion,
-            revoked: false,
-            createdAt: t,
-          })
+          .values({ meetingId: conversationId, fromSeq: from.seq, fromIndex: from.index, ...values })
           .onConflictDoUpdate({
             target: [
               meetingTranslationTargets.meetingId,
               meetingTranslationTargets.fromSeq,
               meetingTranslationTargets.fromIndex,
             ],
-            set: {
-              targetLang,
-              connectionId: approval.connectionId,
-              credentialVersion: approval.credentialVersion,
-              revoked: false,
-              createdAt: t,
-            },
+            set: values,
           })
           .run();
         this.o.db
@@ -1237,25 +1228,19 @@ export class MeetingService {
                   translationPinned: true,
                   translationConnectionId: pin.connectionId,
                   translationCredentialVersion: pin.credentialVersion,
-                  // A halt lifted only so (its destination or Haiku's policy) ends with a new approval; one for good
-                  // never does (refused above).
-                  ...(m.translationHalted === "meeting_translation_connection" ||
-                  m.translationHalted === "meeting_translation_model"
-                    ? { translationHalted: null }
-                    : {}),
                 }
               : {}),
             updatedAt: t,
           })
           .where(eq(meetings.conversationId, conversationId))
           .run();
-        // RA8: the lines' shown state may change with the approval (번역 실패 / 번역 중): every piece raised.
+        // The lines' shown state may change with the approval (번역 실패 / 번역 중): every piece raised.
         raiseAll({ db: this.o.db, bump: (id) => this.bump(id), now: this.now }, conversationId);
         return true;
       })
       .immediate();
     if (changed) {
-      if (pin) this.translator?.reapproved(conversationId);
+      this.translator?.revokesWritten(conversationId);
       if (targetLang !== null) this.translator?.activate(conversationId);
       this.changed(conversationId);
       this.wake();
@@ -1880,9 +1865,11 @@ export class MeetingService {
       })
       .where(eq(meetings.conversationId, m.conversationId))
       .run();
-    // RA8: its lines' 번역 중 go — every piece of a translated meeting raised.
-    if (m.translationPinned)
+    // RC1: halted — every approval revoked (번역 실패 for the rest); its pieces raised (RB3).
+    if (m.translationPinned) {
+      revokeAll(this.o.db, m.conversationId, code);
       raiseAll({ db: this.o.db, bump: (id) => this.bump(id), now: this.now }, m.conversationId);
+    }
     const v = this.bump(m.conversationId);
     this.o.db
       .update(meetingPieces)
@@ -2138,8 +2125,10 @@ export class MeetingService {
         )
         .run();
       // RA8: its lines' 번역 중 go — every piece of a translated meeting raised, in the same transaction.
-      if (r.changes === 1 && halt && m.translationPinned)
+      if (r.changes === 1 && halt && m.translationPinned) {
+        revokeAll(this.o.db, id, code!);
         raiseAll({ db: this.o.db, bump: (x) => this.bump(x), now: this.now }, id);
+      }
       return r;
     })();
     if (done.changes !== 1) return false;
@@ -2516,6 +2505,12 @@ export class MeetingService {
     if (this.started || this.closed) return;
     this.started = true;
     this.recover();
+    // RC3: a translation the restart cut (lines still to translate) is halted `meeting_interrupted`.
+    try {
+      this.translator?.bootHalt();
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
+    }
     this.timer = setInterval(() => void this.tick(), this.limits.tickMs);
     this.timer.unref();
     this.wake();
@@ -2886,7 +2881,11 @@ export class MeetingService {
               .set({ status: "finalizing", finalPass: null, endedAt: t, updatedAt: t })
               .where(eq(meetings.conversationId, m.conversationId))
               .run();
-            this.bump(m.conversationId);
+            // RC4: a translated meeting's lines may say 번역 실패 now (its translation halted, the recording over):
+            // every piece raised in this transaction; else the meeting's version alone.
+            if (now.translationPinned)
+              raiseAll({ db: this.o.db, bump: (x) => this.bump(x), now: this.now }, m.conversationId);
+            else this.bump(m.conversationId);
             ended = true;
           }
         })

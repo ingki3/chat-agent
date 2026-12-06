@@ -560,6 +560,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meeting_translation_targets.meeting_id": ID,
   "meeting_translation_targets.target_lang": ENUM,
   "meeting_translation_targets.connection_id": ID,
+  "meeting_translation_targets.revoked": ENUM,
   "meeting_translations.meeting_id": ID,
   "meeting_translations.target_lang": ENUM,
   "meeting_translations.text": {

@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "8752479b-f8a1-42b8-8521-5f5abdfb7931",
+  "id": "bdeb7426-195f-4f5d-8836-fbe8e5266ee7",
   "prevId": "794084dc-b54e-4fdd-9144-813cac3694c8",
   "tables": {
     "access_syncs": {
@@ -2689,11 +2689,10 @@
         },
         "revoked": {
           "name": "revoked",
-          "type": "integer",
+          "type": "text",
           "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": false
+          "notNull": false,
+          "autoincrement": false
         },
         "created_at": {
           "name": "created_at",
