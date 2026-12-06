@@ -67,9 +67,12 @@ async function liveCheck(
     ok &&= a.ok;
   }
   t = Date.now();
-  await worker.stop();
-  console.log(`live worker stop: ${worker.alive() ? "still running" : "ok"} — ${Date.now() - t} ms`);
-  return ok && !worker.alive();
+  const stopped = await worker.stop();
+  // Its exit seen within the deadline, or not (then the server would keep its folder and start no next generation).
+  console.log(
+    `live worker stop: ${stopped === "exited" ? "ok (exit seen)" : "exit not seen"} — ${Date.now() - t} ms`,
+  );
+  return ok && stopped === "exited";
 }
 
 /** A 16-bit mono PCM WAV of a quiet tone (seconds at `rate`). */

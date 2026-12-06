@@ -7,8 +7,9 @@ import { z } from "zod";
  * words. The confirmed path (pieces, 회의 종료, the transcript) is unchanged.
  *
  * A frame says where its samples are: the recorder's piece number (`x-live-seq`, the piece being recorded when they
- * were captured) and the first sample's place inside that piece (`x-live-sample`, 0 where the piece began). A frame's
- * samples are `[sample, sample + bytes / 2)` of that piece.
+ * were captured) and the first sample's place inside that piece (`x-live-sample`, 0 where the piece began), and its
+ * place in the tab's continuous sample stream (`x-live-at`). A frame's samples are `[sample, sample + bytes / 2)` of that
+ * piece.
  */
 export const MEETING_LIVE = {
   /** Samples per second of a frame (mono, signed 16-bit little-endian). */
@@ -23,6 +24,11 @@ export const MEETING_LIVE = {
 export const MEETING_LIVE_SEQ_HEADER = "x-live-seq";
 /** The first sample's place inside that piece (16 kHz samples from where the piece began). */
 export const MEETING_LIVE_SAMPLE_HEADER = "x-live-sample";
+/**
+ * The first sample's place in the tab's one continuous sample stream (16 kHz samples since its tap began, across every
+ * piece): a frame that does not start where the last one ended is a hole the server sees, at a piece's edge too.
+ */
+export const MEETING_LIVE_AT_HEADER = "x-live-at";
 
 /**
  * The live route's own refusals (beside the meeting's codes it shares — `meeting_disabled`, `meeting_not_recording`,
@@ -55,4 +61,5 @@ export const MEETING_LIVE_LOG_CODES = [
   "live_exit",
   "live_protocol",
   "live_error",
+  "live_stop_unconfirmed",
 ] as const;
