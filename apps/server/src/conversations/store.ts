@@ -208,7 +208,7 @@ export class ConversationStore {
    * the conversation started, and the chip now shows the user's own choice.
    */
   setSettings(id: string, s: ChatSettings, opts: { fallback?: boolean; limitedUntil?: number } = {}): void {
-    this.db
+    const r = this.db
       .update(conversations)
       .set({
         runtime: s.runtime,
@@ -219,7 +219,23 @@ export class ConversationStore {
       })
       .where(eq(conversations.id, id))
       .run();
+    // #287 RD2: where this conversation's runs go may have changed — told once written (after the caller's
+    // transaction, if any).
+    if (r.changes > 0 && this.onSettings) {
+      const notify = () => {
+        try {
+          this.onSettings?.(id);
+        } catch {
+          // a listener's failure never undoes the write
+        }
+      };
+      if (this.db.$client.inTransaction) queueMicrotask(notify);
+      else notify();
+    }
   }
+
+  /** Called after a conversation's settings are written (#287 RD2: an input of where its runs go). */
+  onSettings: ((conversationId: string) => void) | undefined;
 
   /**
    * Takes the fallback notice (#19): one statement clears it and returns what it was, so of any number of callers —

@@ -317,8 +317,6 @@ export function registerAccountSettings(
         }
       }
       users.setDefaults(userId, r.data.defaults);
-      // #287 RC4: a conversation without settings follows the defaults (a meeting's translation is judged again).
-      app.appEvents.emit("approvals-changed", { userId });
       return send(reply, deps.defaults.effective(users.byId(userId)!));
     },
   );

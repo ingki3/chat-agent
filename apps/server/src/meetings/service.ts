@@ -1196,6 +1196,9 @@ export class MeetingService {
         // Revocations decided but not written yet go in with it (RC1): never a new approval beside an old one whose
         // revocation is still unwritten.
         this.translator?.writeRevokesInTx(conversationId);
+        // Turned off (RD1): every approval revoked — no line of them goes any more (번역 실패; what was translated
+        // stays shown). Turned on again: one new boundary from the next line.
+        if (targetLang === null) revokeAll(this.o.db, conversationId, "meeting_translation_off");
         // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
         let from = { seq: 0, index: 0 };
         for (const r of this.pieces(conversationId))
@@ -1242,6 +1245,7 @@ export class MeetingService {
     if (changed) {
       this.translator?.revokesWritten(conversationId);
       if (targetLang !== null) this.translator?.activate(conversationId);
+      else this.translator?.drop(conversationId);
       this.changed(conversationId);
       this.wake();
     }
@@ -1254,6 +1258,16 @@ export class MeetingService {
   }
 
   /** #287: what the translation still keeps per meeting (tests). */
+  /** RD2: the translation's approval epoch now (tests and diagnostics). */
+  translationEpoch(): number {
+    return this.translator?.epochNow() ?? 0;
+  }
+
+  /** RD5: a connection answers again — the translation's limits it covers end in memory too. */
+  translationLimitsCleared(connectionId: string, evidence: { model: string; startedAt: number }): void {
+    this.translator?.limitsCleared(connectionId, evidence);
+  }
+
   translationTracked() {
     return this.translator?.tracked() ?? { active: 0, gens: 0, jobs: 0, unsaved: 0 };
   }
@@ -1744,7 +1758,7 @@ export class MeetingService {
    * ranges kept once that committed. `look`: judged only when these values are in it (the rescrub's new ones).
    * `inTx`: called inside the transaction when rows changed. True when rows changed.
    */
-  remask(id: string, o: { look?: KnownSecrets; inTx?: () => void } = {}): boolean {
+  remask(id: string, o: { look?: KnownSecrets; inTx?: () => void; raise?: boolean } = {}): boolean {
     const held = this.held.get(id);
     let changed = false;
     let removed = false;
@@ -1790,6 +1804,10 @@ export class MeetingService {
             removed = tr.removed;
             o.inTx?.();
           }
+          // RD3: a value registered — what a read returns is masked in the order shown (a line's words, then its
+          // translation, RC2), so a new mask may fall on any piece: every piece of a translated meeting raised.
+          if (o.raise && m.translationPinned)
+            raiseAll({ db: this.o.db, bump: (x) => this.bump(x), now: this.now }, id);
         }
         return hit ? r.held : held;
       })
@@ -1822,7 +1840,7 @@ export class MeetingService {
     for (const id of translated) {
       if (this.held.get(id)?.parts.length) continue;
       try {
-        this.remask(id);
+        this.remask(id, { raise: true });
       } catch (e) {
         logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId: id, err: e });
       }
@@ -1831,7 +1849,7 @@ export class MeetingService {
       if (!held.parts.length) continue;
       this.changed(id);
       try {
-        this.remask(id);
+        this.remask(id, { raise: true });
       } catch (e) {
         // Stopped by the next pass (its write just failed): in the ledger now, nothing of it stored meanwhile.
         this.requestEnd(id, { kind: "stop", code: "meeting_storage_failed" }, false);

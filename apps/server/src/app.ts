@@ -631,6 +631,10 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     const connectionStore = new ConnectionStore(opts.db!, masterKey, config.dataDir);
     // #287 RC4: a connection write (added, removed, tested, its credential or policy) is an approvals change.
     connectionStore.onChange = () => events.emit("approvals-changed", {});
+    // #287 RD2: a conversation's settings written (the chip, or a first run's start settings) — an approvals change.
+    app.conversations!.onSettings = () => events.emit("approvals-changed", {});
+    // #287 RD5: a clearing of limits (a reply, a passed test) ends the translation's own limits it covers too.
+    connectionStore.onLimitsCleared = (id, evidence) => app.meetings?.translationLimitsCleared(id, evidence);
     // ChatGPT logins (#18): tokens refreshed by the server, never by a runtime process.
     const chatgptTokens = new ChatgptTokenService(connectionStore, {
       log: app.log,

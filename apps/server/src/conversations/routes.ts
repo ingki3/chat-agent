@@ -205,8 +205,6 @@ export function registerConversationRoutes(
         return refused(reply, e);
       }
       store.setSettings(c.id, next);
-      // #287 RC4: where this conversation's runs go may have changed (a meeting's translation is judged again).
-      app.appEvents.emit("approvals-changed", { userId: user.id });
       return reply.header("Cache-Control", "no-store").send(toConversation(store.get(c.id)!));
     },
   );

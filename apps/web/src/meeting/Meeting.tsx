@@ -768,7 +768,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
           {error}
         </p>
       )}
-      {tv && (open || tv.targetLang !== null || translated) && (
+      {tv && (open || tv.targetLang !== null || translated || !!halted) && (
         <div className="meeting-translation-bar small" data-testid="meeting-translation-bar">
           {open && (
             <label>
@@ -799,10 +799,12 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
               {hideTranslation ? "번역 보이기" : "번역 숨기기"}
             </button>
           )}
-          {/* RC1: halted — why, and that it never comes back in this meeting. */}
-          {open && halted && (
+          {/* RC1, RD6: halted — why (an ended meeting too); while it records, that it never comes back here. */}
+          {halted && (
             <span className="muted" data-testid="meeting-translation-halted">
-              {`${meetingTranslationHaltText(halted)} ${MEETING_TRANSLATION_HALTED}`}
+              {open
+                ? `${meetingTranslationHaltText(halted)} ${MEETING_TRANSLATION_HALTED}`
+                : meetingTranslationHaltText(halted)}
             </span>
           )}
           {open && !halted && !tv.available && (

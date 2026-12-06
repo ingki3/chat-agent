@@ -127,6 +127,8 @@ export class ConnectionStore {
       const write = this[name] as (...args: unknown[]) => unknown;
       (this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
         const out = write.apply(this, args);
+        // A conditional write that changed nothing (`false` — an expiry already marked) tells nobody (RD2).
+        if (out === false) return out;
         const notify = () => {
           try {
             this.onChange?.();
@@ -144,6 +146,8 @@ export class ConnectionStore {
 
   /** Called after every write that changes where runs may go (connections, credentials, tests, policies). */
   onChange: (() => void) | undefined;
+  /** Called with the evidence of every clearing of limits (#287 RD5). */
+  onLimitsCleared: ((id: string, evidence: { model: string; startedAt: number }) => void) | undefined;
 
   /** Runs `fn` in one immediate transaction of this database (rolled back if it throws). */
   transaction<T>(fn: () => T): T {
@@ -524,6 +528,12 @@ export class ConnectionStore {
    * late, or a success on another model proves nothing about them.
    */
   clearLimits(id: string, evidence: { model: string; startedAt: number }): void {
+    // #287 RD5: limits held in memory only (their record not written yet) end with the same evidence.
+    try {
+      this.onLimitsCleared?.(id, evidence);
+    } catch {
+      // a listener's failure never stops the clearing
+    }
     for (const r of this.db
       .select()
       .from(connectionLimits)
