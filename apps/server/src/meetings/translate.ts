@@ -212,6 +212,8 @@ type Job = {
   abort: AbortController;
   gen: number;
   access: Ok;
+  /** The pinned connection's credential when it was sent (r9 P2-1): a limit answered for an older key is dropped. */
+  cred: { base: number | null; authType: "api_key" | "subscription" };
   plan: Planned;
   /** Its send was counted as a try; `invalidated`: dropped because its input or approvals changed (RA6). */
   counted: boolean;
@@ -288,6 +290,50 @@ export function translationTurn(p: {
     lines: p.lines.map((l) => ({ id: key(l), text: l.text })),
   });
   return `<${TAG}>\n${body}\n</${TAG}>`;
+}
+
+/**
+ * A text masked where its JSON form (the escaped characters between its quotes) holds a known value (r9 P1-1: a
+ * backslash and a quote may make a value only once serialized). The ranges found in the escaped form are mapped back
+ * to the characters they came from.
+ */
+function maskSerialized(text: string, registry: KnownSecrets): string {
+  const rawAt: number[] = [];
+  const rawEnd: number[] = [];
+  let escaped = "";
+  let i = 0;
+  for (const ch of text) {
+    const e = JSON.stringify(ch).slice(1, -1);
+    for (let k = 0; k < e.length; k++) {
+      rawAt.push(i);
+      rawEnd.push(i + ch.length);
+    }
+    escaped += e;
+    i += ch.length;
+  }
+  const hits = knownMasks(escaped, { all: true, registry });
+  if (!hits.length) return text;
+  return maskTexts(
+    [text],
+    hits.map(([a, b]) => ({ a: rawAt[a]!, b: rawEnd[b - 1]!, marker: true })),
+  )[0]!;
+}
+
+/**
+ * The turn exactly as it is sent (r9 P1-1), checked whole — tag and JSON included — with the standard masking: a
+ * known value in it masks the fields it came from (in their serialized form) and the turn is made again; still one
+ * there (across fields): undefined — the batch is not sent.
+ */
+export function safeTranslationTurn(
+  p: Parameters<typeof translationTurn>[0],
+  registry: KnownSecrets,
+): string | undefined {
+  const first = translationTurn(p);
+  if (!knownMasks(first, { all: true, registry }).length) return first;
+  const fix = (ls: readonly TranslationLine[]) =>
+    ls.map((l) => ({ ...l, text: maskSerialized(l.text, registry) }));
+  const again = translationTurn({ ...p, context: fix(p.context), lines: fix(p.lines) });
+  return knownMasks(again, { all: true, registry }).length ? undefined : again;
 }
 
 const Answer = z.object({
@@ -593,7 +639,7 @@ export class MeetingTranslator {
 
   /** The meeting's translation is halted — in this meeting for good (RC1: no turning it on again). */
   isHalted(m: MeetingRow): boolean {
-    return this.haltOf(m) !== undefined;
+    return m.translationPinned && this.haltOf(m) !== undefined;
   }
 
   /**
@@ -608,9 +654,10 @@ export class MeetingTranslator {
    */
   evaluate(m: MeetingRow, o: { apply: boolean; effort?: string | null }): Verdict {
     const id = m.conversationId;
+    // Never turned on: nothing of it to halt (r9 P3 — a stop of such a meeting says nothing of translation).
+    if (!m.translationPinned) return { state: "off" };
     const already = this.haltOf(m);
     if (already) return { state: "halted", reason: already };
-    if (!m.translationPinned) return { state: "off" };
     if (!this.host.enabled()) return this.halted(id, "meeting_switched_off", o.apply);
     if (this.unjudged(m)) return { state: "halted", reason: "meeting_translation_unavailable" };
     if (m.targetLang === null) return { state: "off" };
@@ -1207,6 +1254,11 @@ export class MeetingTranslator {
     }
     try {
       const r = this.commit(u.job, u.answer, false);
+      // Held at its write (RF2): kept, tried again once that passes (no try counted).
+      if (r === "wait") {
+        u.at = this.host.now();
+        return;
+      }
       this.unsaved.delete(id);
       if (r === "halt") {
         const m = this.host.get(id);
@@ -1328,6 +1380,10 @@ export class MeetingTranslator {
       abort: new AbortController(),
       gen: this.gens.get(id) ?? 0,
       access,
+      cred: {
+        base: this.baseOf(access.connectionId),
+        authType: (access.connectionId && this.deps.credential?.(access.connectionId)?.authType) || "api_key",
+      },
       plan,
       counted: false,
       invalidated: false,
@@ -1381,6 +1437,7 @@ export class MeetingTranslator {
     const started = this.host.now();
     const plan = job.plan;
     let stale = false;
+    let unsafe = false;
     const out = await oneShot(
       {
         runId: `meeting-translation:${job.id}`,
@@ -1400,24 +1457,45 @@ export class MeetingTranslator {
             return undefined;
           }
           this.count(job, 1);
-          return translationTurn({
-            source,
-            target: plan.target,
-            context: now.slice(0, plan.context.length),
-            lines: now.slice(plan.context.length),
-          });
+          // r9 P1-1: the turn exactly as sent, checked whole; a known value left in it — not sent, a failed try.
+          const turn = safeTranslationTurn(
+            {
+              source,
+              target: plan.target,
+              context: now.slice(0, plan.context.length),
+              lines: now.slice(plan.context.length),
+            },
+            this.host.registry,
+          );
+          if (turn === undefined) unsafe = true;
+          return turn;
         },
       },
       { usage: this.deps.usage, forgetSession: this.deps.forgetSession, log: this.host.log },
     );
     if (job.invalidated) this.count(job, -1);
     if (out.ended === "limited") return this.limitReached(job, out.limit ?? {});
+    if (unsafe && this.current(job)) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", {
+        conversationId: job.meetingId,
+        meetingCode: "meeting_translation_failed",
+      });
+      try {
+        this.commit(job, undefined, true);
+      } catch (e) {
+        logEvent(this.host.log, "warn", "meeting.translation_failed", {
+          conversationId: job.meetingId,
+          err: e,
+        });
+      }
+      return;
+    }
     if (stale || out.ended === "aborted" || !this.current(job)) {
       if (stale) this.idleAt.delete(job.meetingId);
       return;
     }
     const answer = out.ended === "done" ? readAnswer(out.text) : undefined;
-    let n: { done: number; failed: number } | "halt" | undefined;
+    let n: { done: number; failed: number } | "halt" | "wait" | undefined;
     try {
       n = this.commit(job, answer, true);
     } catch (e) {
@@ -1433,6 +1511,12 @@ export class MeetingTranslator {
       // Judged again outside the write: a halt found is written now.
       const m = this.host.get(job.meetingId);
       if (m) this.jobVerdict(m, job, true);
+      return;
+    }
+    // r9 P2-2: held at its write (a policy, a permission, a limit — RF2): its answer dropped, no try counted.
+    if (n === "wait") {
+      this.count(job, -1);
+      this.host.changed(job.meetingId);
       return;
     }
     if (n === undefined) return;
@@ -1459,10 +1543,14 @@ export class MeetingTranslator {
     this.count(job, -1);
     const conn = job.access.connectionId;
     const now = this.host.now();
-    const authType = (conn && this.deps.credential?.(conn)?.authType) || "api_key";
-    const l = limitFor(authType, job.access.model, info, now);
+    // r9 P2-1: answered for the key it was sent with — that key replaced since, the limit is not the new one's.
+    if (conn && this.baseOf(conn) !== job.cred.base) {
+      this.host.changed(job.meetingId);
+      return;
+    }
+    const l = limitFor(job.cred.authType, job.access.model, info, now);
     if (conn) {
-      const k = `${conn}|${this.baseOf(conn)}`;
+      const k = `${conn}|${job.cred.base}`;
       this.limitedConn.set(k, [
         ...(this.limitedConn.get(k) ?? []).filter((x) => x.until > now),
         { ...l, at: now },
@@ -1470,7 +1558,7 @@ export class MeetingTranslator {
       if (this.deps.recordLimit)
         this.writeLimit({
           connectionId: conn,
-          base: this.baseOf(conn),
+          base: job.cred.base,
           scope: l.scope,
           until: l.until,
           at: now,
@@ -1527,7 +1615,7 @@ export class MeetingTranslator {
     job: Job,
     answer: Map<string, string> | undefined,
     live: boolean,
-  ): { done: number; failed: number } | "halt" | undefined {
+  ): { done: number; failed: number } | "halt" | "wait" | undefined {
     const id = job.meetingId;
     const mine = () => (live ? this.current(job) : !this.closed && (this.gens.get(id) ?? 0) === job.gen);
     if (!mine()) return undefined;
@@ -1539,6 +1627,7 @@ export class MeetingTranslator {
     let failed = 0;
     let doneKeys: string[] = [];
     let halt = false;
+    let wait = false;
     const wrote = this.host.db.$client
       .transaction(() => {
         if (!mine()) return false;
@@ -1547,6 +1636,7 @@ export class MeetingTranslator {
         const j = this.jobVerdict(m, job, false);
         if (j !== "ok") {
           halt = j === "halt";
+          wait = j === "wait";
           return false;
         }
         if (!this.sameNow(job, m)) {
@@ -1603,7 +1693,20 @@ export class MeetingTranslator {
           ordered.map((r) => r.text!),
           this.host.registry,
         );
-        ordered.forEach((r, i) => next.set(rowKey(r), { ...r, text: masked[i]! }));
+        // r9 P1-1: what is stored is checked as stored — each row's final text — and masked further if a value is in it.
+        ordered.forEach((r, i) => {
+          const text = masked[i]!;
+          const left = knownMasks(text, { all: true, registry: this.host.registry });
+          next.set(rowKey(r), {
+            ...r,
+            text: left.length
+              ? maskTexts(
+                  [text],
+                  left.map(([a, b]) => ({ a, b, marker: true })),
+                )[0]!
+              : text,
+          });
+        });
         const seqs = new Set<number>();
         for (const [k, r] of next) {
           const o = old.get(k);
@@ -1629,6 +1732,7 @@ export class MeetingTranslator {
       })
       .immediate();
     if (halt) return "halt";
+    if (wait) return "wait";
     if (!wrote) {
       doneKeys = [];
       return undefined;

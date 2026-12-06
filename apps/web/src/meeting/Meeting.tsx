@@ -5,6 +5,7 @@ import {
   MEETING_CODE_TEXT,
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
+  MEETING_CLOSED,
   MEETING_PRIVACY_NOTICE,
   MEETING_SOURCE_LANGS,
   MEETING_TARGET_LANGS,
@@ -582,6 +583,39 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [hideTranslation, toggleTranslation] = useHideTranslation();
   const [changing, setChanging] = useState(false);
   const qc = useQueryClient();
+  // PR #289 r9 P1-2: once the live stream has ended (the meeting over, nothing left to translate) nothing tells this
+  // page of a value registered later — the transcript it holds may be older than the server's masking. Translations
+  // are shown again only from a transcript read anew after the panel opened or '번역 보이기' was pressed.
+  // Only a meeting with translations to show reads anew (one never translated keeps its stream's last state).
+  const withTranslations =
+    (v?.translation?.targetLang ?? null) !== null ||
+    !!transcript.data?.pieces.some((p) => p.segments.some((x) => x.translation));
+  const ended = !!v && MEETING_CLOSED.has(v.status) && !v.translation?.active && withTranslations;
+  const readKey = `${conversationId}:${ended}`;
+  const [freshFor, setFreshFor] = useState<string | null>(null);
+  useEffect(() => {
+    if (!ended || hideTranslation || freshFor === readKey) return;
+    let live = true;
+    void qc
+      .fetchQuery({
+        queryKey: meetingTranscriptKey(conversationId),
+        queryFn: () => meetingsApi.transcript(conversationId),
+        staleTime: 0,
+      })
+      .then(() => {
+        if (live) setFreshFor(readKey);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [ended, hideTranslation, freshFor, readKey, conversationId, qc]);
+  const translationHidden = hideTranslation || (ended && freshFor !== readKey);
+  // '번역 보이기' after hiding reads anew too.
+  const onToggleTranslation = () => {
+    setFreshFor(null);
+    toggleTranslation();
+  };
   // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
   // the first state seen too — the conversation is read again.
   const applied = useRef<string | null>(null);
@@ -793,7 +827,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
               type="button"
               className="ghost small"
               aria-pressed={hideTranslation}
-              onClick={toggleTranslation}
+              onClick={onToggleTranslation}
               data-testid="meeting-translation-hide"
             >
               {hideTranslation ? "번역 보이기" : "번역 숨기기"}
@@ -830,7 +864,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
         head={transcriptHead(v)}
         folded={folded}
         onFold={() => setFolded((f) => !f)}
-        hideTranslation={hideTranslation}
+        hideTranslation={translationHidden}
       />
     </section>
   );

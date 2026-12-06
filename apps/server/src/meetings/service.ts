@@ -1846,8 +1846,11 @@ export class MeetingService {
         status: "stopped",
         errorCode: code,
         endedAt: m.endedAt ?? t,
-        // #287 (RA4): its translation halted for good with the stop's own code — whatever comes after.
-        translationHalted: sql`coalesce(${meetings.translationHalted}, ${code})`,
+        // #287 (RA4): a translated meeting's translation halted for good with the stop's own code (one never
+        // translated has no translation to halt — r9 P3).
+        ...(m.translationPinned
+          ? { translationHalted: sql`coalesce(${meetings.translationHalted}, ${code})` }
+          : {}),
         updatedAt: t,
       })
       .where(eq(meetings.conversationId, m.conversationId))
@@ -2086,8 +2089,8 @@ export class MeetingService {
   ): boolean {
     const id = m.conversationId;
     const t = this.now();
-    // #287 (RA4): a pass ended by the switch or a restart halts its translation for good (failed minutes do not).
-    const halt = status === "failed" && (code === "meeting_switched_off" || code === "meeting_interrupted");
+    // #287 (r9 P2-3): the minutes' or the pass's end never writes the translation's halt — the switch halts every
+    // translation itself (`haltAll`), a restart's cut is the start's own judgment (`bootJudge`, its lines still to send).
     const done = this.o.db.$client.transaction(() => {
       const r = this.o.db
         .update(meetings)
@@ -2097,7 +2100,6 @@ export class MeetingService {
           minutesArtifactId: status === "done" ? artifactId : null,
           // A pass that never ran is never run any more: the speakers stay provisional.
           finalPass: sql`coalesce(${meetings.finalPass}, 'kept')`,
-          ...(halt ? { translationHalted: sql`coalesce(${meetings.translationHalted}, ${code})` } : {}),
           updatedAt: t,
         })
         .where(
@@ -2111,11 +2113,6 @@ export class MeetingService {
           ),
         )
         .run();
-      // RA8: its lines' 번역 중 go — the meeting's version raised, in the same transaction.
-      if (r.changes === 1 && halt && m.translationPinned) {
-        revokeAll(this.o.db, id, code!);
-        touchMeeting({ bump: (x) => this.bump(x) }, id);
-      }
       return r;
     })();
     if (done.changes !== 1) return false;
