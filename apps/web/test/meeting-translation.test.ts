@@ -8,6 +8,7 @@ import {
   MeetingStreamEvent,
   meetingLines,
   meetingLineText,
+  type ChatSettings,
   type MeetingTranscript,
 } from "@agentlee/shared";
 import {
@@ -15,6 +16,7 @@ import {
   MeetingPanel,
   MeetingStart,
   MEETINGS_KEY,
+  translationAccessKey,
   startTranslationReason,
   translationText,
 } from "../src/meeting/Meeting.js";
@@ -101,8 +103,13 @@ function panel(view: Record<string, unknown>, transcript: MeetingTranscript = TR
   );
 }
 
-function startScreen(state: Record<string, unknown>, runtime?: "claude-code" | "codex") {
+function startScreen(
+  state: Record<string, unknown>,
+  runtime?: "claude-code" | "codex",
+  choice?: { selection: ChatSettings; access: { available: boolean; reason: string | null } },
+) {
   const client = new QueryClient();
+  if (choice) client.setQueryData(translationAccessKey(choice.selection), choice.access);
   client.setQueryData(MEETINGS_KEY, {
     enabled: true,
     reason: null,
@@ -118,7 +125,11 @@ function startScreen(state: Record<string, unknown>, runtime?: "claude-code" | "
       createElement(
         QueryClientProvider,
         { client },
-        createElement(MeetingStart, { settings: async () => undefined, runtime }),
+        createElement(MeetingStart, {
+          settings: async () => undefined,
+          runtime,
+          ...(choice ? { selection: choice.selection } : {}),
+        }),
       ),
     ),
   );
@@ -239,4 +250,42 @@ it("the shared line keeps its translation for the page; what the model reads nev
     ],
   });
   expect(followKey(lines)).not.toBe(followKey(pending));
+});
+
+it("PR #289 r2: the start screen follows the chip's own choice (its connection's limit), not the account's default", () => {
+  const shared: ChatSettings = { runtime: "claude-code", model: "fake-large", effort: null, useShared: true };
+  const personal: ChatSettings = { ...shared, useShared: false };
+  const limited = { available: false, reason: "meeting_translation_limited" };
+  // The account's default says limited; the chip's 공용으로 쓰기 choice is free — offered.
+  const html = startScreen({ translation: limited }, "claude-code", {
+    selection: shared,
+    access: { available: true, reason: null },
+  });
+  expect(between(html, "meeting-translation-notice")).toEqual([MEETING_TRANSLATION_NOTICE]);
+  const off = startScreen({ translation: { available: true, reason: null } }, "claude-code", {
+    selection: personal,
+    access: limited,
+  });
+  expect(between(off, "meeting-translation-reason")).toEqual([
+    "Claude Haiku 5.5 사용 한도에 도달했어요. 한도가 풀리면 다시 번역해요.",
+  ]);
+  expect(translationAccessKey(shared)).not.toEqual(translationAccessKey(personal));
+});
+
+it("PR #289 r2 (P3): the panel says the transcript is sent wherever translation can be turned on", () => {
+  const on = panel({
+    translation: { sourceLang: "ko", targetLang: null, available: true, reason: null, active: false },
+  });
+  expect(between(on, "meeting-translation-panel-notice")).toEqual([MEETING_TRANSLATION_NOTICE]);
+  const cannot = panel({
+    translation: {
+      sourceLang: "ko",
+      targetLang: null,
+      available: false,
+      reason: "meeting_translation_model",
+      active: false,
+    },
+  });
+  expect(cannot).not.toContain("meeting-translation-panel-notice");
+  expect(panel({ status: "done" })).not.toContain("meeting-translation-panel-notice");
 });
