@@ -23,7 +23,8 @@
 # parent is still the server whose pid it was given (AGENTLEE_LIVE_PARENT — so a server gone even before the watch began
 # is seen); once it is not, it leaves at once — in the middle of a decode that never returns too, when end of input would
 # never be read. A decode holding Python's lock delays it: the server's next start reaps such a worker itself
-# (owner.json in its generation folder, meetings/live-worker.ts).
+# (owner.json in its generation folder, meetings/live-worker.ts). The last argument, `--agentlee-live=<token>`, is that
+# reaping's proof of identity: this program never reads its arguments.
 import json
 import os
 import sys
