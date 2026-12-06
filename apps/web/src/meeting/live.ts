@@ -128,6 +128,21 @@ export class LiveFramer {
     return out;
   }
 
+  /**
+   * The context stopped running (`suspended`, `interrupted` — PR #293 replan 2, RT7): the sound meanwhile is lost while
+   * its clock may stand still, so the stream's places would join both sides. What is being built is dropped, and the
+   * first frame after it says so (`reset`): the server starts its tail again.
+   */
+  interrupt(): void {
+    this.pend = undefined;
+    this.cur = -1;
+    this.cnt = 0;
+    this.sum = 0;
+    this.nextFrame = -1;
+    this.x1 = this.x2 = this.y1 = this.y2 = 0;
+    this.resetNext = true;
+  }
+
   /** A block from the worklet (its first sample's context frame): the frames it completes. */
   push(frame: number, data: Float32Array): LiveFrame[] {
     const out: LiveFrame[] = [];
@@ -198,6 +213,8 @@ export class LiveSender {
   private pausedUntil = 0;
   private failures = 0;
   private readonly aborts = new Set<AbortController>();
+  /** The context's `statechange` listener (RT7), while the tap is open. */
+  private onState: (() => void) | undefined;
   /** Boundaries noted before the worklet was ready (the context's frames are counted all the same). */
   private early: { seq: number; frame: number }[] = [];
   state: LiveSenderState = "starting";
@@ -222,6 +239,11 @@ export class LiveSender {
     if (ctx.state !== "running") void ctx.resume().catch(() => undefined);
     await ctx.audioWorklet.addModule(this.env.moduleUrl ?? LIVE_TAP_URL);
     if (this.stopped) return;
+    // RT7: the context leaving `running` drops what is being built; the next frame after it carries `reset`.
+    this.onState = () => {
+      if (ctx.state !== "running") this.framer?.interrupt();
+    };
+    ctx.addEventListener?.("statechange", this.onState);
     const node = new AudioWorkletNode(ctx, LIVE_TAP_NAME, {
       numberOfInputs: 1,
       numberOfOutputs: 0,
@@ -303,6 +325,12 @@ export class LiveSender {
     if (this.stopped) return;
     this.stopped = true;
     this.state = "off";
+    try {
+      if (this.onState) this.env.ctx.removeEventListener?.("statechange", this.onState);
+    } catch {
+      // a context gone changes nothing
+    }
+    this.onState = undefined;
     this.queue = [];
     for (const ac of this.aborts) ac.abort();
     try {

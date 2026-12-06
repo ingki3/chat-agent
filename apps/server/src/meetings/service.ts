@@ -3404,7 +3404,9 @@ export class MeetingService {
         .get()?.t;
       const pieceMs = this.limits.pieceSeconds * 1000;
       const since = Math.max(0, now - (last ?? m.startedAt));
-      return pieceMs - (since % pieceMs);
+      const rem = since % pieceMs;
+      // At a piece's very due time (a whole period or more after): due now — protected (PR #293 r7 P3).
+      return since > 0 && rem === 0 ? 0 : pieceMs - rem;
     } catch {
       return undefined;
     }

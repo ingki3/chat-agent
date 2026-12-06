@@ -355,7 +355,9 @@ export class LiveTail {
       (known !== undefined && known !== start) ||
       // A new piece starting before the last one received ended: its boundary was noted late (RT2 — whatever the tab's
       // one-time `reset` said or did not).
-      (l !== undefined && seq > l.seq && start < l.at);
+      (l !== undefined && seq > l.seq && start < l.at) ||
+      // A piece skipped (RT7): the tab's sound stopped for a while (its context suspended), whatever the stream says.
+      (l !== undefined && seq > l.seq + 1);
     if (doubt) this.reset();
     this.starts.set(seq, start);
     this.last = { seq, sample: end, at: at + n };
