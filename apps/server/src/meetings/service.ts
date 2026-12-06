@@ -54,6 +54,7 @@ import {
   LiveGate,
   LiveTail,
   PIECE_SAMPLES_MAX,
+  placeAt,
   type FrameResult,
   type LivePlan,
   type LiveRange,
@@ -2753,10 +2754,13 @@ export class MeetingService {
     // 2. The unit: the tail of the piece before (from its quiet point) and this piece up to its own quiet point. A
     //    tail that is due but cannot be read is that piece's failure (its sound is gone), never an empty tail.
     let carryPcm: Buffer | undefined;
+    /** #286: where the carried tail starts in the piece before (samples). */
+    let carryFrom = 0;
     if (prev && prev.status === "done" && prev.cutMs !== null) {
       const carry = readPlain(pcmFile(dir, prev.seq));
       if (!carry) return this.failPiece(prev, "meeting_decode_failed", {});
-      carryPcm = carry.subarray(Math.min(carry.length, msBytes(prev.cutMs)));
+      carryFrom = Math.min(carry.length, msBytes(prev.cutMs)) / 2;
+      carryPcm = carry.subarray(carryFrom * 2);
     }
     const last = meeting.expectedLastSeq === row.seq;
     const cutMs = last
@@ -2802,11 +2806,12 @@ export class MeetingService {
       errorCode: null,
     });
     if (!stored) return;
-    // #286 (Q4, PR #293 r1): exactly what this commit covered — the tail it carried of the piece before (from that
-    // piece's cut), and this piece up to its own cut — is no longer provisional.
+    // #286 (Q4, PR #293 r1–r2): exactly the samples this commit's input held — the tail it carried of the piece before
+    // (from that piece's cut to the end of its decoded PCM), and this piece from its start to its cut (or the end of its
+    // decoded PCM) — is no longer provisional. Never open-ended.
     this.liveCommitted(meetingId, [
-      ...(carryPcm && prev ? [{ seq: prev.seq, from: msBytes(prev.cutMs!) / 2, to: Infinity }] : []),
-      { seq: row.seq, from: 0, to: cutMs === undefined ? Infinity : msBytes(cutMs) / 2 },
+      ...(carryPcm && prev ? [{ seq: prev.seq, from: carryFrom, to: carryFrom + carryPcm.length / 2 }] : []),
+      { seq: row.seq, from: 0, to: (cutMs === undefined ? pcm.length : msBytes(cutMs)) / 2 },
     ]);
     logEvent(this.o.log, "info", "meeting.piece_done", {
       conversationId: meetingId,
@@ -2851,9 +2856,12 @@ export class MeetingService {
         speaker: speakerOf(live.turns, s.start, s.end),
       }));
     }
-    // #286 (Q4): the tail after the cut stored (words or none): this piece is no longer provisional at all.
+    // #286 (Q4, PR #293 r2): the tail after the cut stored (words or none): the samples it read, from the cut to the end
+    // of the decoded PCM, are no longer provisional.
     if (this.store(meetingId, row, undefined, segments, { cutMs: null }, true))
-      this.liveCommitted(meetingId, [{ seq: row.seq, from: msBytes(cut) / 2, to: Infinity }]);
+      this.liveCommitted(meetingId, [
+        { seq: row.seq, from: Math.min(pcm.length, msBytes(cut)) / 2, to: pcm.length / 2 },
+      ]);
   }
 
   /**
@@ -3082,7 +3090,7 @@ export class MeetingService {
   liveTake(
     ticket: LiveTicket,
     token: string | undefined,
-    frame: { seq: number; sample: number; at: number },
+    frame: { seq: number; sample: number; at: number; reset?: boolean },
     pcm: Buffer,
   ): Extract<FrameResult, { ok: true }> {
     if (ticket.abort.signal.aborted) throw new MeetingRefusal("meeting_not_recording", 409);
@@ -3093,7 +3101,7 @@ export class MeetingService {
     if (frame.sample + pcm.length / 2 > PIECE_SAMPLES_MAX)
       throw new MeetingRefusal("meeting_live_frame", 400);
     const tail = this.liveTail(id);
-    const r = tail.frame(frame.seq, frame.sample, frame.at, pcm, this.now());
+    const r = tail.frame(frame.seq, frame.sample, frame.at, pcm, this.now(), frame.reset === true);
     if (!r.ok) throw new MeetingRefusal(r.code, 409);
     if (r.gap) logEvent(this.o.log, "info", "meeting.live_gap", { conversationId: id, count: tail.gaps });
     return r;
@@ -3126,23 +3134,15 @@ export class MeetingService {
     const tail = this.liveTails.get(conversationId);
     if (!tail?.heard())
       return this.liveOff.has(conversationId) ? { lines: [], gaps: 0, off: true } : undefined;
-    const rows = new Map(this.placed(this.pieces(conversationId)).map((r) => [r.seq, r]));
-    const nominal = this.limits.pieceSeconds * 1000;
-    const top = Math.max(0, ...tail.lines.map((l) => l.seq));
-    const at = new Map<number, number>();
-    let next = 0;
-    for (let s = 1; s <= top; s++) {
-      const r = rows.get(s);
-      const start = r ? r.at : next;
-      at.set(s, start);
-      const live = tail.lengths.get(s);
-      next = start + (r?.durationMs ?? (live !== undefined ? live / (MEETING_LIVE.rate / 1000) : nominal));
-    }
-    const ms = (samples: number) => Math.round(samples / (MEETING_LIVE.rate / 1000));
+    // PR #293 r2: placed from the stream — by a decoded piece's start where one is known (`placeAt`).
+    const decoded = new Map(
+      this.pieces(conversationId).flatMap((r) => (r.offsetMs !== null ? [[r.seq, r.offsetMs] as const] : [])),
+    );
+    const pieceMs = this.limits.pieceSeconds * 1000;
     return {
       lines: tail.lines.map((l) => ({
-        startMs: at.get(l.seq)! + ms(l.start),
-        endMs: at.get(l.seq)! + ms(l.start + l.samples),
+        startMs: placeAt(l.from, tail.starts, decoded, pieceMs),
+        endMs: placeAt(l.to, tail.starts, decoded, pieceMs),
         text: l.text,
       })),
       gaps: tail.gaps,
@@ -3192,10 +3192,9 @@ export class MeetingService {
     void this.liveStopWorker();
   }
 
-  /** Some meeting's live sound came: it needs the worker. */
+  /** A recording meeting has (or may soon have) live sound: it needs the worker (PR #293 r2: before its first frame). */
   private liveNeeded(): boolean {
-    for (const t of this.liveTails.values()) if (t.heard()) return true;
-    return false;
+    return this.liveTails.size > 0;
   }
 
   /** No meeting needs the worker and no step uses it: stopped. */
@@ -3270,9 +3269,19 @@ export class MeetingService {
     }
   }
 
-  /** Every 2 s: tails of meetings no longer recording (or not allowed, or the switch off) dropped; none left: no worker. */
+  /**
+   * Every 2 s: tails of meetings no longer recording (or not allowed, or the switch off) dropped; a recording meeting
+   * gets one before its first frame (PR #293 r2 P3: the worker warms up as soon as a meeting records); none: no worker.
+   */
   private liveHousekeep(): void {
     for (const id of [...this.liveTails.keys()]) if (!this.liveShowable(id)) this.liveDiscard(id, true);
+    for (const m of this.working())
+      if (
+        m.status === "recording" &&
+        !this.liveOff.has(m.conversationId) &&
+        this.liveShowable(m.conversationId)
+      )
+        this.liveTail(m.conversationId);
     this.liveSettle();
   }
 
@@ -3296,7 +3305,7 @@ export class MeetingService {
     if (this.slot || this.closed) return;
     const t = this.now();
     for (const [meetingId, tail] of this.liveTails) {
-      if (!tail.heard() || t < tail.retryAt) continue;
+      if (t < tail.retryAt) continue;
       const due = tail.dueInMs(t, this.limits.pieceSeconds * 1000);
       if (due !== undefined && due < LIVE.protectMs) continue;
       if (this.liveWorker && !this.liveWorker.alive()) {
@@ -3439,30 +3448,42 @@ export class MeetingService {
     if (!w || !dir) return;
     const wav = path.join(workFolders(dir).in, `tail-${++this.liveReq}.wav`);
     const began = this.now();
+    // The tail's WAV made and removed (PR #293 r2): a failure of either is this meeting's (`live_wav`, counted with the
+    // backoff) — once per call.
+    const removed = () => {
+      try {
+        fs.rmSync(wav, { force: true });
+        return true;
+      } catch {
+        return false;
+      }
+    };
     try {
       fs.writeFileSync(wav, wavOf(plan.pcm), { flag: "wx", mode: 0o600 });
-      const a = await w.request(wav, "ko", LIVE.budgetMs);
-      fs.rmSync(wav, { force: true });
-      // Cancelled (confirmed work came, its lines discarded, the close): nothing shown, not the worker's failure.
-      if (run.dropped || this.closed) return;
-      if (a.ok) {
-        tail.failures = 0;
-        const shown =
-          this.liveTails.get(run.meetingId) === tail &&
-          this.liveShowable(run.meetingId) &&
-          tail.apply(plan, a.segments);
-        if (shown) this.changed(run.meetingId);
-        logEvent(this.o.log, "info", "meeting.live_call", {
-          conversationId: run.meetingId,
-          durationMs: this.now() - began,
-          count: shown ? a.segments.length : 0,
-        });
-        return;
-      }
-      if (a.code !== "error" && this.liveWorker === w) await this.liveStopWorker();
-      this.liveFailed(run.meetingId, `live_${a.code}` as const);
-    } finally {
-      fs.rmSync(wav, { force: true });
+    } catch {
+      removed();
+      return this.liveFailed(run.meetingId, "live_wav");
     }
+    const a = await w.request(wav, "ko", LIVE.budgetMs);
+    const clean = removed();
+    // Cancelled (confirmed work came, its lines discarded, the close): nothing shown, not the worker's failure.
+    if (run.dropped || this.closed) return;
+    if (a.ok) {
+      if (!clean) return this.liveFailed(run.meetingId, "live_wav");
+      tail.failures = 0;
+      const shown =
+        this.liveTails.get(run.meetingId) === tail &&
+        this.liveShowable(run.meetingId) &&
+        tail.apply(plan, a.segments);
+      if (shown) this.changed(run.meetingId);
+      logEvent(this.o.log, "info", "meeting.live_call", {
+        conversationId: run.meetingId,
+        durationMs: this.now() - began,
+        count: shown ? a.segments.length : 0,
+      });
+      return;
+    }
+    if (a.code !== "error" && this.liveWorker === w) await this.liveStopWorker();
+    this.liveFailed(run.meetingId, `live_${a.code}` as const);
   }
 }

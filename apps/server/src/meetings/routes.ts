@@ -9,6 +9,7 @@ import {
   MEETING_LIMITS,
   MEETING_LIVE,
   MEETING_LIVE_AT_HEADER,
+  MEETING_LIVE_RESET_HEADER,
   MEETING_LIVE_SAMPLE_HEADER,
   MEETING_LIVE_SEQ_HEADER,
   MEETING_SESSION_HEADER,
@@ -416,6 +417,7 @@ export function registerMeetingRoutes(
           at: /^\d{1,15}$/.test(header(req, MEETING_LIVE_AT_HEADER) ?? "")
             ? Number(header(req, MEETING_LIVE_AT_HEADER))
             : NaN,
+          reset: header(req, MEETING_LIVE_RESET_HEADER) === "1",
         };
         const type = String(req.headers["content-type"] ?? "")
           .split(";")[0]!
