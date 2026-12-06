@@ -24,7 +24,7 @@ import {
 import type { Db } from "../db/client.js";
 import { artifacts, meetingPieces, meetings, meetingTranslationTargets } from "../db/schema.js";
 import type { SettingsStore } from "../db/settings-store.js";
-import { settingsOf, type ConversationRow, type ConversationStore } from "../conversations/store.js";
+import type { ConversationRow, ConversationStore } from "../conversations/store.js";
 import type { AudioState } from "../audio/packages.js";
 import type { AudioRunner } from "../audio/runner.js";
 import { workFolders, type Fail } from "../audio/runner.js";
@@ -49,7 +49,13 @@ import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./re
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wavOf } from "./pcm.js";
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
-import { MeetingTranslator, type TranslationDeps, type TranslationLine } from "./translate.js";
+import {
+  MeetingTranslator,
+  raiseAll,
+  type Approval,
+  type TranslationDeps,
+  type TranslationLine,
+} from "./translate.js";
 import {
   answerMeetingTool,
   MEETING_NOTE_FAILED,
@@ -503,10 +509,6 @@ export class MeetingService {
             log: o.log,
             registry: o.registry ?? knownSecrets,
             get: (id) => this.get(id),
-            settings: (id) => {
-              const c = o.conversations.get(id);
-              return { exists: !!c, settings: c ? settingsOf(c) : null };
-            },
             lines: (id) => this.translationLines(id),
             enabled: () => o.switch.enabled(),
             active: (userId) => !o.active || o.active(userId),
@@ -772,22 +774,25 @@ export class MeetingService {
    * the translation's dependencies: never available.
    */
   translationRefusal(userId: string, settings: ChatSettings | null): MeetingCode | undefined {
-    const p = this.translationPin(userId, settings);
+    const p = this.translationPin(userId, { settings });
     return "code" in p ? p.code : undefined;
   }
 
   /**
-   * #287 (P1): the connection translation is pinned to when it is turned on — the one the meeting's runs get, with
-   * Haiku allowed and not at its limit — or why it cannot be turned on.
+   * #287 (PR #289 replan RA1, RA2): the approval given when translation is turned on — where the meeting's runs go
+   * now (its conversation, or the settings it is about to be made with): the connection and its credential version,
+   * with Haiku allowed there and no limit — or why it cannot be turned on.
    */
   private translationPin(
     userId: string,
-    settings: ChatSettings | null,
-  ): { connectionId: string | null } | { code: MeetingCode } {
+    where: { conversationId?: string; settings?: ChatSettings | null },
+  ): Approval | { code: MeetingCode } {
     if (!this.translator) return { code: "meeting_translation_unavailable" };
     try {
-      const a = this.translator.access(userId, settings);
-      return a.ok ? { connectionId: a.connectionId } : { code: a.code };
+      const a = this.translator.access(userId, where);
+      return a.ok
+        ? { connectionId: a.connectionId, credentialVersion: a.connectionVersion }
+        : { code: a.code };
     } catch {
       return { code: "meeting_translation_unavailable" };
     }
@@ -812,9 +817,9 @@ export class MeetingService {
     const targetLang = langs.targetLang ?? null;
     // #287 (확정 사항 1): translation asked for only where it can run — the meeting's Claude connection and Haiku;
     // that connection is pinned (P1): every batch goes on it or not at all.
-    let pin: { connectionId: string | null } | undefined;
+    let pin: Approval | undefined;
     if (targetLang !== null) {
-      const p = this.translationPin(userId, start.settings);
+      const p = this.translationPin(userId, { settings: start.settings });
       if ("code" in p) throw new MeetingRefusal(p.code, 409);
       pin = p;
     }
@@ -865,6 +870,8 @@ export class MeetingService {
           targetLang,
           translationPinned: pin !== undefined,
           translationConnectionId: pin?.connectionId ?? null,
+          translationCredentialVersion: pin?.credentialVersion ?? null,
+          translationHalted: null,
         };
         this.o.db.insert(meetings).values(meeting).run();
         // The target from the first line on (T5).
@@ -876,8 +883,9 @@ export class MeetingService {
               fromSeq: 0,
               fromIndex: 0,
               targetLang,
-              // Its lines go on the connection approved now, or not at all (PR #289 r2).
+              // Its lines go where the approval given now says, or not at all (PR #289 RA2).
               connectionId: pin?.connectionId ?? null,
+              credentialVersion: pin?.credentialVersion ?? null,
               createdAt: t,
             })
             .run();
@@ -1121,21 +1129,29 @@ export class MeetingService {
   setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
     const before = this.get(conversationId);
     if (!before) throw new MeetingRefusal("not_found", 404);
-    // Turned on — from off, or again after its approval stopped passing (the meeting's connection changed or went):
-    // the connection approved now is pinned, for the lines from here on (P1, PR #289 r2). Another target while its
+    // Halted for good (RA4: a stop, the switch, a restart, a permission taken back): never on again.
+    const forGood =
+      !!before.translationHalted && before.translationHalted !== "meeting_translation_connection";
+    // Turned on — from off, or again after it halted because its approval no longer matched (RA2): approved now,
+    // where the meeting's runs go, for the lines from here on (never the lines before). Another target while its
     // approval still passes: the same approval.
-    let pin: { connectionId: string | null } | undefined;
-    let keep: string | null = null;
-    if (targetLang !== null) {
-      const on = before.targetLang !== null && before.translationPinned;
-      if (on && this.translator?.meetingAccessView(before).available) keep = before.translationConnectionId;
+    let pin: Approval | undefined;
+    let keep: Approval = { connectionId: null, credentialVersion: null };
+    // (A meeting halted for good is refused in the write — after the check that it still records.)
+    if (targetLang !== null && !forGood) {
+      const on = before.targetLang !== null && !before.translationHalted;
+      if (on && this.translator?.approvalPasses(before))
+        keep = {
+          connectionId: before.translationConnectionId,
+          credentialVersion: before.translationCredentialVersion,
+        };
       else {
-        const c = this.o.conversations.get(conversationId);
-        const p = this.translationPin(before.ownerId, c ? settingsOf(c) : null);
+        const p = this.translationPin(before.ownerId, { conversationId });
         if ("code" in p) throw new MeetingRefusal(p.code, 409);
         pin = p;
       }
     }
+    const approval = targetLang === null ? { connectionId: null, credentialVersion: null } : (pin ?? keep);
     const t = this.now();
     const changed = this.o.db.$client
       .transaction(() => {
@@ -1145,6 +1161,12 @@ export class MeetingService {
           throw new MeetingRefusal("meeting_not_recording", 409);
         // The same target on the same approval: nothing changes.
         if ((m.targetLang ?? null) === targetLang && !pin) return false;
+        if (
+          m.translationHalted &&
+          m.translationHalted !== "meeting_translation_connection" &&
+          targetLang !== null
+        )
+          throw new MeetingRefusal("meeting_translation_unavailable", 409);
         // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
         let from = { seq: 0, index: 0 };
         for (const r of this.pieces(conversationId))
@@ -1156,7 +1178,9 @@ export class MeetingService {
             fromSeq: from.seq,
             fromIndex: from.index,
             targetLang,
-            connectionId: targetLang === null ? null : pin ? pin.connectionId : keep,
+            connectionId: approval.connectionId,
+            credentialVersion: approval.credentialVersion,
+            revoked: false,
             createdAt: t,
           })
           .onConflictDoUpdate({
@@ -1167,7 +1191,9 @@ export class MeetingService {
             ],
             set: {
               targetLang,
-              connectionId: targetLang === null ? null : pin ? pin.connectionId : keep,
+              connectionId: approval.connectionId,
+              credentialVersion: approval.credentialVersion,
+              revoked: false,
               createdAt: t,
             },
           })
@@ -1176,11 +1202,23 @@ export class MeetingService {
           .update(meetings)
           .set({
             targetLang,
-            ...(pin ? { translationPinned: true, translationConnectionId: pin.connectionId } : {}),
+            ...(pin
+              ? {
+                  translationPinned: true,
+                  translationConnectionId: pin.connectionId,
+                  translationCredentialVersion: pin.credentialVersion,
+                  // A halt for a mismatched approval ends with a new approval (RA4); one for good never does.
+                  ...(m.translationHalted === "meeting_translation_connection"
+                    ? { translationHalted: null }
+                    : {}),
+                }
+              : {}),
             updatedAt: t,
           })
           .where(eq(meetings.conversationId, conversationId))
           .run();
+        // RA8: the lines' shown state may change with the approval (번역 실패 / 번역 중): every piece raised.
+        raiseAll({ db: this.o.db, bump: (id) => this.bump(id), now: this.now }, conversationId);
         return true;
       })
       .immediate();
@@ -1458,8 +1496,10 @@ export class MeetingService {
    * before (its next piece, its next pass).
    */
   accessChanged(userId?: string): void {
+    void userId;
     try {
-      this.translator?.recheck(userId);
+      // RA3: the approval epoch goes up — every batch and kept answer dropped, every meeting judged again.
+      this.translator?.approvalsChanged();
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
     }
@@ -1795,9 +1835,19 @@ export class MeetingService {
     const t = this.now();
     this.o.db
       .update(meetings)
-      .set({ status: "stopped", errorCode: code, endedAt: m.endedAt ?? t, updatedAt: t })
+      .set({
+        status: "stopped",
+        errorCode: code,
+        endedAt: m.endedAt ?? t,
+        // #287 (RA4): its translation halted for good with the stop's own code — whatever comes after.
+        translationHalted: sql`coalesce(${meetings.translationHalted}, ${code})`,
+        updatedAt: t,
+      })
       .where(eq(meetings.conversationId, m.conversationId))
       .run();
+    // RA8: its lines' 번역 중 go — every piece of a translated meeting raised.
+    if (m.translationPinned)
+      raiseAll({ db: this.o.db, bump: (id) => this.bump(id), now: this.now }, m.conversationId);
     const v = this.bump(m.conversationId);
     this.o.db
       .update(meetingPieces)
@@ -2027,25 +2077,36 @@ export class MeetingService {
   ): boolean {
     const id = m.conversationId;
     const t = this.now();
-    const done = this.o.db
-      .update(meetings)
-      .set({
-        status,
-        errorCode: code,
-        minutesArtifactId: status === "done" ? artifactId : null,
-        // A pass that never ran is never run any more: the speakers stay provisional.
-        finalPass: sql`coalesce(${meetings.finalPass}, 'kept')`,
-        updatedAt: t,
-      })
-      .where(
-        and(
-          eq(meetings.conversationId, id),
-          eq(meetings.status, m.status),
-          eq(meetings.minutesAttempt, m.minutesAttempt),
-          m.minutesRunId === null ? isNull(meetings.minutesRunId) : eq(meetings.minutesRunId, m.minutesRunId),
-        ),
-      )
-      .run();
+    // #287 (RA4): a pass ended by the switch or a restart halts its translation for good (failed minutes do not).
+    const halt = status === "failed" && (code === "meeting_switched_off" || code === "meeting_interrupted");
+    const done = this.o.db.$client.transaction(() => {
+      const r = this.o.db
+        .update(meetings)
+        .set({
+          status,
+          errorCode: code,
+          minutesArtifactId: status === "done" ? artifactId : null,
+          // A pass that never ran is never run any more: the speakers stay provisional.
+          finalPass: sql`coalesce(${meetings.finalPass}, 'kept')`,
+          ...(halt ? { translationHalted: sql`coalesce(${meetings.translationHalted}, ${code})` } : {}),
+          updatedAt: t,
+        })
+        .where(
+          and(
+            eq(meetings.conversationId, id),
+            eq(meetings.status, m.status),
+            eq(meetings.minutesAttempt, m.minutesAttempt),
+            m.minutesRunId === null
+              ? isNull(meetings.minutesRunId)
+              : eq(meetings.minutesRunId, m.minutesRunId),
+          ),
+        )
+        .run();
+      // RA8: its lines' 번역 중 go — every piece of a translated meeting raised, in the same transaction.
+      if (r.changes === 1 && halt && m.translationPinned)
+        raiseAll({ db: this.o.db, bump: (x) => this.bump(x), now: this.now }, id);
+      return r;
+    })();
     if (done.changes !== 1) return false;
     this.liveMinutes.delete(id);
     this.keptPending.delete(id);

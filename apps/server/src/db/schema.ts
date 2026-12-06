@@ -2035,6 +2035,15 @@ export const meetings = sqliteTable(
      */
     translationPinned: integer("translation_pinned", { mode: "boolean" }).notNull().default(false),
     translationConnectionId: text("translation_connection_id"),
+    /** That connection's credential version when it was approved (`credentialBaseVersion` rule: a replaced key is not it). */
+    translationCredentialVersion: integer("translation_credential_version"),
+    /**
+     * Why this meeting's translation stopped (PR #289 replan RA4), a fixed code — or null. For good: a stop (its code:
+     * the user's, the switch, a restart, a permission taken back) or a pass ended by the switch or a restart — no
+     * path clears it (회의록 다시 만들기 neither). `meeting_translation_connection`: its approval no longer matches
+     * where the meeting's runs go — cleared only by turning translation on again. Failed minutes are not a reason.
+     */
+    translationHalted: text("translation_halted"),
   },
   (t) => [
     uniqueIndex("meetings_open_owner_idx")
@@ -2105,6 +2114,13 @@ export const meetingTranslationTargets = sqliteTable(
      * a later approval (turned on again on another) covers only the lines after its own boundary. Null: none needed.
      */
     connectionId: text("connection_id"),
+    /** Its credential version then (RA2): a key replaced since is not this approval. */
+    credentialVersion: integer("credential_version"),
+    /**
+     * Its approval no longer matched where the meeting's runs go (RA2): its lines are never sent — 번역 실패 for good,
+     * whatever approval comes later.
+     */
+    revoked: integer("revoked", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at").notNull(),
   },
   (t) => [primaryKey({ columns: [t.meetingId, t.fromSeq, t.fromIndex] })],

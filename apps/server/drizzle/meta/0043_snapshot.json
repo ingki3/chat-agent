@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "24f05177-d63a-4d99-beae-ac354a85f6cf",
+  "id": "8752479b-f8a1-42b8-8521-5f5abdfb7931",
   "prevId": "794084dc-b54e-4fdd-9144-813cac3694c8",
   "tables": {
     "access_syncs": {
@@ -2680,6 +2680,21 @@
           "notNull": false,
           "autoincrement": false
         },
+        "credential_version": {
+          "name": "credential_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "revoked": {
+          "name": "revoked",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "integer",
@@ -3018,6 +3033,20 @@
         },
         "translation_connection_id": {
           "name": "translation_connection_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "translation_credential_version": {
+          "name": "translation_credential_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "translation_halted": {
+          "name": "translation_halted",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

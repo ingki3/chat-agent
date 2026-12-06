@@ -1284,9 +1284,18 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       translation: {
         registry: runtimes,
         resolve: (input) => connections.access.resolve(input),
-        // Haiku's usage limit on the pinned connection, and one the runtime answers recorded as a run's is (P2).
+        // RA1: where a run of the meeting's conversation goes — the very decision of its minutes' run.
+        destination: (q) => runManager.destination(q),
+        // RA2: a connection's credential (the `credentialBaseVersion` rule) and its auth type (the limit's rule).
+        credential: (id) => {
+          const c = connectionStore.get(id);
+          return c
+            ? { authType: c.authType, version: c.credentialVersion, baseVersion: c.credentialBaseVersion }
+            : undefined;
+        },
+        // RA7: Haiku's usage limit on the connection; one the runtime answers recorded with its computed scope and end.
         limitedUntil: (id, model) => connections.access.connectionLimitedUntil(id, model),
-        recordLimit: (id, model, info) => connections.recordUsageLimit(id, model, info),
+        recordLimit: (id, scope, until, at) => connectionStore.recordLimit(id, scope, until, at),
         usage,
         forgetSession: (ref) => later.purge?.orphan(ref),
         ...(opts.meetings?.translation ? { limits: opts.meetings.translation } : {}),

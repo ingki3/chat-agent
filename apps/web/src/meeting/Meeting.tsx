@@ -96,7 +96,20 @@ export async function startMeeting<T>(
 
 /** 실시간 번역 (#287): why translation cannot be turned on, in words (a fixed code's text, or a general one). */
 export const translationReasonText = (code: string | null | undefined): string =>
-  MEETING_TRANSLATION_TEXT[code ?? ""] ?? MEETING_TRANSLATION_TEXT.meeting_translation_unavailable!;
+  START_CHECK_TEXT[code ?? ""] ??
+  MEETING_TRANSLATION_TEXT[code ?? ""] ??
+  MEETING_TRANSLATION_TEXT.meeting_translation_unavailable!;
+
+/**
+ * The start screen's own states while it asks about the chip's current choice (PR #289 replan RA9): never the default
+ * connection's answer instead — still asking, or the asking failed.
+ */
+export const START_CHECKING = "start_translation_checking";
+export const START_CHECK_FAILED = "start_translation_check_failed";
+const START_CHECK_TEXT: Record<string, string> = {
+  [START_CHECKING]: "이 선택으로 번역할 수 있는지 확인하는 중이에요.",
+  [START_CHECK_FAILED]: "이 선택으로 번역할 수 있는지 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+};
 
 /**
  * Why the start screen's translation choice is off (#287): the chip's runtime is not Claude, or the server says this
@@ -179,7 +192,16 @@ export function MeetingStart(props: {
   const busy = useRef(false);
   const s = state.data;
   if (!s?.enabled) return null;
-  const noTranslation = startTranslationReason(props.runtime ?? sel?.runtime, access.data ?? s.translation);
+  // The chip's own choice is asked about (RA9): its answer, or 확인 중 / 확인 실패 — never the default's meanwhile.
+  const claudeChoice = !!sel && sel.runtime === "claude-code";
+  const choiceAccess = !claudeChoice
+    ? s.translation
+    : access.isError
+      ? { available: false, reason: START_CHECK_FAILED }
+      : access.data === undefined
+        ? { available: false, reason: START_CHECKING }
+        : (access.data ?? { available: false, reason: START_CHECK_FAILED });
+  const noTranslation = startTranslationReason(props.runtime ?? sel?.runtime, choiceAccess);
   // Lock L3: standard features only; where they are missing the tab choices are off and say why.
   const noTab = tabAudioSupport();
   const start = async () => {

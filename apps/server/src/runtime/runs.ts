@@ -14,13 +14,15 @@ import {
   TableData,
   type MessagePart,
   type Run,
+  type ChatSettings,
   type RunChoice,
   type RuntimeId,
 } from "@agentlee/shared";
-import type { RunSettings, RunSettingsInput } from "../connections/access.js";
+import { RunAccessDenied, type RunSettings, type RunSettingsInput } from "../connections/access.js";
 import { RUNTIME_LABEL } from "../connections/store.js";
 import {
   settingsOf,
+  type ConversationRow,
   type ConversationStore,
   type MessageRow,
   type SessionRow,
@@ -624,44 +626,14 @@ export class RunManager {
             conv = this.conversations.get(conv.id)!;
           }
         }
-        const base = settingsOf(conv);
-        // An explicit choice of the request (#17) is for this reply only; otherwise the conversation's settings.
-        // Without settings (the run manager alone in tests): the reply's own runtime, then the last one used.
-        const choice = input.choice ?? {};
-        const runtime =
-          choice.runtime ??
-          base?.runtime ??
-          input.previous?.runtime ??
-          (conv.lastRuntime as RuntimeId | null) ??
-          DEFAULT_RUNTIME;
-        // An explicitly chosen runtime is never swapped for another one.
-        const adapter =
-          this.registry.get(runtime) ??
-          (choice.runtime || base ? undefined : this.registry.get(this.registry.ids()[0]!));
-        const models = adapter?.capabilities().models ?? [];
-        const current =
-          base && base.runtime === adapter?.id
-            ? { model: base.model, effort: base.effort }
-            : { model: input.previous?.model ?? null, effort: input.previous?.effort ?? null };
-        const requested: RunChoice =
-          choice.useShared === undefined && base?.useShared && base.runtime === adapter?.id
-            ? { ...choice, useShared: true }
-            : choice;
-        // #17: the user's policy decides (403 for explicit choices it does not allow); throwing rolls back prepare().
-        const settings =
-          adapter && this.opts.connections
-            ? this.opts.connections.resolve({
-                userId: input.userId,
-                runtime: adapter.id,
-                capabilities: adapter.capabilities(),
-                requested,
-                current,
-              })
-            : undefined;
-        const model = settings?.model ?? models.find((m) => m.id === current.model) ?? models[0];
-        const effort = settings
-          ? settings.effort
-          : ((model && current.model === model.id ? current.effort : null) ?? model?.defaultEffort ?? null);
+        const { runtime, adapter, models, current, settings, model, effort } = this.decideRun(
+          conv,
+          settingsOf(conv),
+          { userId: input.userId, choice: input.choice, previous: input.previous },
+        );
+        void runtime;
+        void models;
+        void current;
         const { user, assistant } = input.prepare(() => {
           if (!adapter || !model) return;
           // "앞부분을 요약했어요" where a new summary is due (#45, FR-3.6): decided here, written by `execute`.
@@ -1420,6 +1392,98 @@ export class RunManager {
       }
     }
     return { history, summary, messages, trimmed, inputMessageId: input.messageId };
+  }
+
+  /**
+   * Where a reply of this conversation goes (#17, #19): the runtime (an explicit choice, the conversation's settings,
+   * the reply's, the last one used, the default), its adapter, and the user's policy's model, effort and connection
+   * (`connections.resolve` — throws `RunAccessDenied` for an explicit choice it does not allow). The one decision of
+   * `begin` — and of `destination` (#287: a meeting's translation goes where its minutes would).
+   */
+  private decideRun(
+    conv: Pick<ConversationRow, "lastRuntime">,
+    base: ChatSettings | null,
+    input: {
+      userId: string;
+      choice?: RunChoice | undefined;
+      previous?: { runtime: RuntimeId | null; model: string | null; effort: string | null } | undefined;
+    },
+  ) {
+    // An explicit choice of the request (#17) is for this reply only; otherwise the conversation's settings.
+    // Without settings (the run manager alone in tests): the reply's own runtime, then the last one used.
+    const choice = input.choice ?? {};
+    const runtime =
+      choice.runtime ??
+      base?.runtime ??
+      input.previous?.runtime ??
+      (conv.lastRuntime as RuntimeId | null) ??
+      DEFAULT_RUNTIME;
+    // An explicitly chosen runtime is never swapped for another one.
+    const adapter =
+      this.registry.get(runtime) ??
+      (choice.runtime || base ? undefined : this.registry.get(this.registry.ids()[0]!));
+    const models = adapter?.capabilities().models ?? [];
+    const current =
+      base && base.runtime === adapter?.id
+        ? { model: base.model, effort: base.effort }
+        : { model: input.previous?.model ?? null, effort: input.previous?.effort ?? null };
+    const requested: RunChoice =
+      choice.useShared === undefined && base?.useShared && base.runtime === adapter?.id
+        ? { ...choice, useShared: true }
+        : choice;
+    // #17: the user's policy decides (403 for explicit choices it does not allow); throwing rolls back prepare().
+    const settings =
+      adapter && this.opts.connections
+        ? this.opts.connections.resolve({
+            userId: input.userId,
+            runtime: adapter.id,
+            capabilities: adapter.capabilities(),
+            requested,
+            current,
+          })
+        : undefined;
+    const model = settings?.model ?? models.find((m) => m.id === current.model) ?? models[0];
+    const effort = settings
+      ? settings.effort
+      : ((model && current.model === model.id ? current.effort : null) ?? model?.defaultEffort ?? null);
+    return { runtime, adapter, models, current, settings, model, effort };
+  }
+
+  /**
+   * #287 (PR #289 replan RA1): where a run of this conversation would go now — exactly as `begin` decides it, a
+   * conversation without settings given the user's start settings as `begin` gives them (nothing written here). With
+   * `settings` instead of a conversation: a conversation that would be made with them (null: the start settings).
+   * Undefined runtime: none can run; `error`: the policy refuses the choice (a `RunAccessDenied` code).
+   */
+  destination(input: { userId: string; conversationId?: string; settings?: ChatSettings | null }):
+    | {
+        runtime: RuntimeId;
+        model: string | null;
+        effort: string | null;
+        connectionId: string | null;
+        connectionVersion: number | null;
+        useShared: boolean;
+      }
+    | { error: string } {
+    const conv = input.conversationId ? this.conversations.get(input.conversationId) : undefined;
+    if (input.conversationId && !conv) return { error: "not_found" };
+    let base = conv ? settingsOf(conv) : (input.settings ?? null);
+    if (!base && this.opts.startSettings) base = this.opts.startSettings(input.userId)?.settings ?? null;
+    try {
+      const d = this.decideRun(conv ?? { lastRuntime: null }, base, { userId: input.userId });
+      if (!d.adapter) return { error: "runtime_not_allowed" };
+      return {
+        runtime: d.adapter.id,
+        model: d.model?.id ?? null,
+        effort: d.effort,
+        connectionId: d.settings?.connectionId ?? null,
+        connectionVersion: d.settings?.connectionVersion ?? null,
+        useShared: d.settings?.useShared ?? false,
+      };
+    } catch (e) {
+      if (e instanceof RunAccessDenied) return { error: e.code };
+      throw e;
+    }
   }
 
   /**

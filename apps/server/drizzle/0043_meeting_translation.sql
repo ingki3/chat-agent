@@ -4,6 +4,8 @@ CREATE TABLE `meeting_translation_targets` (
 	`from_index` integer NOT NULL,
 	`target_lang` text,
 	`connection_id` text,
+	`credential_version` integer,
+	`revoked` integer DEFAULT false NOT NULL,
 	`created_at` integer NOT NULL,
 	PRIMARY KEY(`meeting_id`, `from_seq`, `from_index`),
 	FOREIGN KEY (`meeting_id`) REFERENCES `meetings`(`conversation_id`) ON UPDATE no action ON DELETE cascade
@@ -32,4 +34,6 @@ CREATE TABLE `meeting_translations` (
 ALTER TABLE `meetings` ADD `source_lang` text DEFAULT 'ko' NOT NULL;--> statement-breakpoint
 ALTER TABLE `meetings` ADD `target_lang` text;--> statement-breakpoint
 ALTER TABLE `meetings` ADD `translation_pinned` integer DEFAULT false NOT NULL;--> statement-breakpoint
-ALTER TABLE `meetings` ADD `translation_connection_id` text;
+ALTER TABLE `meetings` ADD `translation_connection_id` text;--> statement-breakpoint
+ALTER TABLE `meetings` ADD `translation_credential_version` integer;--> statement-breakpoint
+ALTER TABLE `meetings` ADD `translation_halted` text;

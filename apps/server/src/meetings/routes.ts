@@ -80,6 +80,23 @@ export function registerMeetingRoutes(
   // its effort), a server-wide skill switch, or the account changing — every translation batch concerned is checked
   // again at once.
   app.appEvents.on("permissions-changed", (e) => meetings.accessChanged(e.userId));
+  // PR #289 replan RA3: a change of where runs may go — a conversation's settings saved (공용으로 쓰기 too), the
+  // defaults (a conversation without settings follows them), a connection added, removed, tested or its credential
+  // changed, an admin's change of a user, a skill or a policy — raises the translation's approval epoch before the
+  // answer goes (no batch begun before it is stored after it). Wider than needed on purpose: every change judged again.
+  const APPROVAL_PATHS = [
+    /^\/api\/connections/,
+    /^\/api\/admin\//,
+    /^\/api\/settings/,
+    /^\/api\/conversations\/:id\/settings$/,
+  ];
+  app.addHook("onSend", async (req, reply, payload) => {
+    if (req.method !== "GET" && req.method !== "HEAD" && reply.statusCode < 300) {
+      const url = req.routeOptions?.url ?? "";
+      if (APPROVAL_PATHS.some((p) => p.test(url))) meetings.accessChanged();
+    }
+    return payload;
+  });
   app.appEvents.on("user-access-changed", (e) => meetings.accessChanged(e.userId));
 
   /**
