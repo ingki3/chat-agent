@@ -1031,27 +1031,6 @@ describe("PR #293 r5", () => {
     expect(t.app.meetings!.get(m.conversation.id)!.status).not.toBe("stopped");
   });
 
-  it("an earlier server's live folder whose worker cannot be told yet is kept by the sweep; once told, it goes", async () => {
-    const t = await setup();
-    const scratch = storagePaths(t.dataDir).meetingScratch;
-    const dir = path.join(scratch, "live-9-left");
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      path.join(dir, "owner.json"),
-      JSON.stringify({ pid: 999_999_998, started: "x", argv: ["/py", "live.py"] }),
-    );
-    const svc = t.svc as unknown as { liveReapLeft: Set<string> | undefined; liveReap: () => void };
-    svc.liveReapLeft = new Set(["live-9-left"]);
-    const reap = vi.spyOn(svc, "liveReap").mockImplementation(() => undefined);
-    await t.idle();
-    expect(fs.existsSync(dir)).toBe(true);
-    reap.mockRestore();
-    // Told now (its process is gone): the folder goes.
-    await t.idle();
-    expect(svc.liveReapLeft?.size).toBe(0);
-    expect(fs.existsSync(dir)).toBe(false);
-  });
-
   it("`meeting.live_call` counts the lines really added", async () => {
     const t = await setup();
     const m = await t.create();
@@ -1091,48 +1070,22 @@ describe("PR #293 r5", () => {
 });
 
 describe("PR #293 r6", () => {
-  it("while an earlier worker may still run (not told yet, or the list unread), no new worker starts — confirmed work goes on", async () => {
-    const t = await setup();
+  it("replan 2 (RT6): an earlier server's live folder (and its owner file, if an old build wrote one) goes with the start's sweep", async () => {
+    const dataDir = path.join(
+      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-"))),
+      "data",
+    );
+    closers.push(() => fs.rmSync(path.dirname(dataDir), { recursive: true, force: true }));
+    const left = path.join(storagePaths(dataDir).meetingScratch, "live-9-left");
+    fs.mkdirSync(path.join(left, "in"), { recursive: true });
+    fs.writeFileSync(path.join(left, "owner.json"), JSON.stringify({ pid: 1, started: "x", token: "y" }));
+    const t = await setup({ dataDir });
+    expect(fs.existsSync(left)).toBe(false);
+    // And a worker starts as soon as it is needed (nothing held back by an earlier server).
     const m = await t.create();
-    const svc = t.svc as unknown as {
-      liveReapLeft: Set<string> | undefined;
-      liveReapAll: boolean;
-      liveReap: () => void;
-    };
-    const reap = vi.spyOn(svc, "liveReap").mockImplementation(() => undefined);
-    try {
-      svc.liveReapLeft = new Set(["live-1-earlier"]);
-      await t.speak(m, 2, 0, 3);
-      await t.tick();
-      expect(t.live.st.workers).toHaveLength(0);
-      await t.upload(m, 1, piece(SPEECH(5)));
-      await t.idle();
-      expect(t.calls.transcribe).toHaveLength(1);
-      svc.liveReapLeft = new Set();
-      svc.liveReapAll = true;
-      await t.tick();
-      expect(t.live.st.workers).toHaveLength(0);
-      svc.liveReapAll = false;
-      await t.tick();
-      expect(t.live.st.workers).toHaveLength(1);
-    } finally {
-      reap.mockRestore();
-    }
-  });
-
-  it("the list of an earlier server's folders unread: the sweep removes no live folder until it is read", async () => {
-    const t = await setup();
-    const dir = path.join(storagePaths(t.dataDir).meetingScratch, "live-8-left");
-    fs.mkdirSync(dir, { recursive: true });
-    const svc = t.svc as unknown as { liveReapAll: boolean; liveReap: () => void };
-    const reap = vi.spyOn(svc, "liveReap").mockImplementation(() => undefined);
-    svc.liveReapAll = true;
-    await t.idle();
-    expect(fs.existsSync(dir)).toBe(true);
-    reap.mockRestore();
-    await t.idle();
-    expect(svc.liveReapAll).toBe(false);
-    expect(fs.existsSync(dir)).toBe(false);
+    await t.speak(m, 1, 0, 2);
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
   });
 
   it("a log of the provisional wait that fails never keeps the confirmed step from starting", async () => {
