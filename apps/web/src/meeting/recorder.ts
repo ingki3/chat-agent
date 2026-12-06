@@ -1,6 +1,7 @@
 import { MEETING_LIMITS, MEETING_MIME } from "@agentlee/shared";
 import { ApiError, meetingsApi } from "../api.js";
 import { isCapture, type Capture, type Levels, type Source, type SourceMode } from "./capture.js";
+import { LiveSender } from "./live.js";
 
 /**
  * 회의록 모드's recorder (#273 stage ②): one per page, outside React, so the microphone stream the new-conversation
@@ -114,6 +115,8 @@ class Recording {
   private capture: Capture | null;
   /** Pieces whose recorder was stopped and whose data (`onstop`) has not come yet. */
   private readonly open = new Set<number>();
+  /** #286: the live tap for the provisional lines — never the recording's failure; stopped with it. */
+  private live: LiveSender | null = null;
 
   constructor(
     source: Source,
@@ -172,7 +175,18 @@ class Recording {
     ];
     // The tab modes' levels come from the capture's own analysers (one AudioContext — review R4).
     if (!capture) this.meter = openMeter(stream);
+    // #286 (Q1): the live tap reads the recorded signal in the context that already has it — the meter's (microphone)
+    // or the capture's (the final mix). Made before the first piece so its start is noted; opened after it, never
+    // delaying `rec.start()`.
+    const ctx = capture ? capture.context : this.meter?.ctx;
+    if (ctx)
+      this.live = new LiveSender({
+        ctx,
+        stream,
+        send: (f, signal) => meetingsApi.live(o.conversationId, f.seq, f.sample, f.pcm, o.session, signal),
+      });
     this.startPiece();
+    this.live?.start();
   }
 
   /** The microphone's end (lock L6, both modes with a microphone): the meeting stops, as before. */
@@ -251,6 +265,8 @@ class Recording {
     }
     this.open.add(seq);
     this.rec = rec;
+    // #286 (Q1): this piece begins now on the live tap's frames too.
+    this.live?.boundary(seq);
     this.set({ pieces: seq });
     this.timer = setTimeout(() => this.rotate(), this.pieceMs);
   }
@@ -309,6 +325,7 @@ class Recording {
   private fail(): void {
     if (this.failed || this.abandoned) return;
     this.failed = true;
+    this.live?.stop();
     this.onLast?.();
     clearTimeout(this.timer);
     try {
@@ -332,6 +349,8 @@ class Recording {
    */
   async finish(code: string | null = null): Promise<void> {
     if (this.s.phase !== "recording" || this.abandoned) return;
+    // #286 (Q8): the live tap stops the moment the recording is being finished.
+    this.live?.stop();
     this.set({ phase: "finishing", endCode: code, closedAt: Date.now() });
     clearTimeout(this.timer);
     for (const t of this.limitTimers) clearTimeout(t);
@@ -388,6 +407,7 @@ class Recording {
   /** Replaced by a new recording: nothing more of this one is sent or shown; its microphone is closed. */
   abandon(): void {
     this.abandoned = true;
+    this.live?.stop();
     this.onLast?.();
     for (const ac of this.aborts) ac.abort();
     clearTimeout(this.timer);
@@ -399,6 +419,7 @@ class Recording {
    * (review R3: its reference dropped first, however often this is called).
    */
   private release(): void {
+    this.live?.stop();
     const capture = this.capture;
     this.capture = null;
     const meter = this.meter;

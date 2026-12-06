@@ -126,6 +126,9 @@ import {
   CreateMeetingResponse,
   MEETING_ERRORS,
   MEETING_SESSION_HEADER,
+  MEETING_LIVE_SAMPLE_HEADER,
+  MEETING_LIVE_SEQ_HEADER,
+  LiveFrameResponse,
   MEETING_SHA_HEADER,
   MeetingAdmin,
   MeetingsState,
@@ -984,6 +987,32 @@ export const meetingsApi = {
     ),
   stop: async (id: string, reason: "upload_failed" | "mic_lost" | "user") =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/stop`, { reason })),
+  /**
+   * #286: one live frame (16 kHz mono s16, about a second) of the recording tab — its piece and its first sample's place
+   * in it — for the provisional lines.
+   */
+  live: async (
+    id: string,
+    seq: number,
+    sample: number,
+    pcm: Int16Array,
+    session: string,
+    signal?: AbortSignal,
+  ) =>
+    read(
+      LiveFrameResponse,
+      await ask(
+        "PUT",
+        `/api/meetings/${enc(id)}/live`,
+        new Blob([pcm as Int16Array<ArrayBuffer>]),
+        {
+          [MEETING_SESSION_HEADER]: session,
+          [MEETING_LIVE_SEQ_HEADER]: String(seq),
+          [MEETING_LIVE_SAMPLE_HEADER]: String(sample),
+        },
+        signal,
+      ),
+    ),
   /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
   retryMinutes: async (id: string, attempt: number) =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),
