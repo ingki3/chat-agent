@@ -213,11 +213,27 @@ function foreignScript(text: string, language: string | null): boolean {
 }
 
 /**
- * One segment is not shown (RT5, the correctness rule for hallucinations — the speech check before a call only saves
- * calls; PR #293 r4: judged segment by segment, so the Korean sentences of the same answer stay): its text is only known
- * hallucinated phrases, or not in the meeting's writing. A phrase said with other words stays; the confirmed transcript
- * never passes through this.
+ * The output filter (RT5 — the correctness rule for hallucinations; the speech check before a call only saves calls),
+ * on one call's answer as the worker gave it (its protocol checks passed — before any cut for display, PR #293 r5):
+ * - **known phrases** are judged on the answer's text **all together** (PR #293 r5: however Whisper split it — "다음
+ *   영상에서" / "만나요." is still one known phrase, and "감사합니다." after a sentence is a closing word): only known
+ *   phrases → nothing of the answer is shown;
+ * - **another writing** is judged segment by segment: a segment with no Hangul and no Latin letter goes, the Korean
+ *   sentences of the same answer stay.
+ * `filtered`: nothing of it is shown. The confirmed transcript never passes through this.
  */
+export function filterAnswer(
+  segments: readonly RawSegment[],
+  language: string | null,
+): { segments: RawSegment[]; filtered: boolean } {
+  const said = segments.filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.text.trim());
+  if (!said.length) return { segments: [], filtered: false };
+  if (onlyPhrases(said.map((s) => s.text).join(" "))) return { segments: [], filtered: true };
+  const kept = said.filter((s) => !foreignScript(s.text, language));
+  return { segments: kept, filtered: !kept.length };
+}
+
+/** One text is only known hallucinated phrases, or (one segment) not in the meeting's writing — for the tests' tables. */
 export function hallucinated(text: string, language: string | null): boolean {
   return onlyPhrases(text) || foreignScript(text, language);
 }
@@ -411,22 +427,23 @@ export class LiveTail {
 
   /**
    * A call's answer (once the service checked it may still be shown): `stale` when a reset or a discard came meanwhile
-   * (`gen`); `filtered` when every segment of it is hallucinated (RT5: nothing of it shown, the lines as they were);
-   * else `shown` — its lines (its segments not hallucinated, not in a piece confirmed meanwhile) replace every line not
+   * (`gen`); `filtered` when the output filter keeps nothing of it (RT5, `filterAnswer`: the lines as they were); else
+   * `shown` — its lines (the segments kept, not in a piece confirmed meanwhile; `added` of them) replace every line not
    * ending before its window (RT4).
    */
   apply(
     plan: LivePlan,
     segments: readonly RawSegment[],
     language: string | null,
-  ): "shown" | "filtered" | "stale" {
-    if (plan.gen !== this.gen) return "stale";
+  ): { status: "shown" | "filtered" | "stale"; added: number } {
+    if (plan.gen !== this.gen) return { status: "stale", added: 0 };
     this.calledRaw = Math.max(this.calledRaw ?? 0, plan.rawEnd);
     this.calledInput = Math.max(this.calledInput ?? 0, plan.to);
-    const all = keptSegments(segments, plan.inputMs);
-    const kept = all.filter((s) => !hallucinated(s.text, language));
-    // Every segment hallucinated: nothing of it shown, the lines as they were (the call still counts as done).
-    if (all.length && !kept.length) return "filtered";
+    // The output filter on the answer as it came, then the end rule and the cut for display (PR #293 r5).
+    const f = filterAnswer(segments, language);
+    // Nothing of it shown, the lines as they were (the call still counts as done).
+    if (f.filtered) return { status: "filtered", added: 0 };
+    const kept = keptSegments(f.segments, plan.inputMs);
     const fresh: LiveLine[] = [];
     for (const s of kept) {
       const from = plan.from + Math.round(s.start * RATE);
@@ -441,7 +458,7 @@ export class LiveTail {
       });
     }
     this.lines = [...this.lines.filter((l) => l.to <= plan.from), ...fresh];
-    return "shown";
+    return { status: "shown", added: fresh.length };
   }
 }
 

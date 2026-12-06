@@ -27,63 +27,103 @@ import { LIVE, type RawSegment } from "./provisional.js";
 export const LIVE_ENTRY = path.join(AUDIO_DIR, "live.py");
 /** The environment variable carrying the server's pid to live.py (its parent watch). */
 export const LIVE_PARENT_ENV = "AGENTLEE_LIVE_PARENT";
-/** In a generation's folder (the server's, never the worker's to write): the worker's pid, for a later start to reap. */
+/** In a generation's folder (the server's, never the worker's to write): who the worker is, for a later start to reap. */
 export const LIVE_OWNER_FILE = "owner.json";
 
+/** A process as `ps` shows it: its group, its start time (`lstart`), its command line. */
+export type LiveProc = { pgid: number; started: string; command: string };
+/** Reads a process: itself, `gone` (no such process), or `unknown` (`ps` could not tell — try again later). */
+export type ProcRead = (pid: number) => LiveProc | "gone" | "unknown";
+
+/** `ps -o pgid=,lstart=,command= -p <pid>` (no environment, 2 s at most). */
+export function readProc(pid: number): LiveProc | "gone" | "unknown" {
+  const r = spawnSync("/bin/ps", ["-o", "pgid=,lstart=,command=", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: 2000,
+    env: {},
+  });
+  if (r.error || r.signal) return "unknown";
+  const out = (r.stdout ?? "").replace(/\n+$/, "");
+  if (!out.trim()) return r.status === 0 || r.status === 1 ? "gone" : "unknown";
+  const m = /^\s*(\d+)\s+(\S+\s+\S+\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s(.*)$/s.exec(out);
+  if (!m) return "unknown";
+  return { pgid: Number(m[1]), started: m[2]!.replace(/\s+/g, " "), command: m[3]!.trim() };
+}
+
+/** What the owner file says: the pid, its start time, and the command line it was started with (the recorded one). */
+type Owner = { pid: number; started: string; argv: string[] };
+
 /**
- * A worker a server that went away left running (PR #293 r4 — the server side of the parent watch, which a decode
- * holding Python's lock could delay): at start, before the sweep, every generation folder's `owner.json` names a pid;
- * that process is killed with its group only when it is still ours — the leader of its own group (it was started
- * `detached`) running `live.py` (its command line, read with `ps`). Never by a name pattern. Returns the pids killed.
+ * Workers a server that went away left running (PR #293 r4–r5 — the server side of the parent watch, which a decode
+ * holding Python's lock could delay): at start, before the sweep, each generation folder's `owner.json` is read and that
+ * process's group killed only when it is **the very process recorded**: the same pid, the same start time (a pid used
+ * again is another process), the leader of its own group (it was started `detached`), and exactly the recorded command
+ * line — the interpreter and the script it was started with, whatever the release is now. Never by a name pattern.
+ * A folder whose process cannot be told now (`ps` failed, the kill failed) is `kept`: its owner file stays and the
+ * caller protects it from the sweep and tries again. `only`: these folders alone.
  */
 export function reapLeftWorkers(
   scratch: string,
-  deps: {
-    ps?: (pid: number) => { pgid: number; command: string } | undefined;
-    kill?: (pgid: number) => void;
-  } = {},
-): number[] {
-  const ps =
-    deps.ps ??
-    ((pid: number) => {
-      const r = spawnSync("/bin/ps", ["-o", "pgid=,command=", "-p", String(pid)], {
-        encoding: "utf8",
-        timeout: 2000,
-        env: {},
-      });
-      const m = /^\s*(\d+)\s+(.*)$/s.exec(r.stdout ?? "");
-      return m ? { pgid: Number(m[1]), command: m[2]!.trim() } : undefined;
-    });
+  deps: { read?: ProcRead; kill?: (pgid: number) => void; only?: ReadonlySet<string> } = {},
+): { killed: number[]; kept: string[] } {
+  const read = deps.read ?? readProc;
   const kill = deps.kill ?? ((pgid: number) => process.kill(-pgid, "SIGKILL"));
   const killed: number[] = [];
+  const kept: string[] = [];
   let names: string[];
   try {
-    names = fs.readdirSync(scratch).filter((n) => n.startsWith("live-"));
+    names = fs.readdirSync(scratch).filter((n) => n.startsWith("live-") && (!deps.only || deps.only.has(n)));
   } catch {
-    return killed;
+    return { killed, kept: deps.only ? [...deps.only] : [] };
   }
   for (const n of names) {
+    let owner: Owner;
     try {
-      const file = path.join(scratch, n, LIVE_OWNER_FILE);
-      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const fd = fs.openSync(
+        path.join(scratch, n, LIVE_OWNER_FILE),
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+      );
       let raw: string;
       try {
         if (!fs.fstatSync(fd).isFile()) continue;
-        raw = fs.readFileSync(fd, "utf8").slice(0, 1000);
+        raw = fs.readFileSync(fd, "utf8").slice(0, 4096);
       } finally {
         fs.closeSync(fd);
       }
-      const pid = Number((JSON.parse(raw) as { pid?: unknown }).pid);
-      if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) continue;
-      const p = ps(pid);
-      if (!p || p.pgid !== pid || !p.command.includes(LIVE_ENTRY)) continue;
-      kill(pid);
-      killed.push(pid);
+      const o = JSON.parse(raw) as Partial<Owner>;
+      if (
+        !Number.isSafeInteger(o.pid) ||
+        typeof o.started !== "string" ||
+        !Array.isArray(o.argv) ||
+        !o.argv.length ||
+        !o.argv.every((a) => typeof a === "string")
+      )
+        continue;
+      owner = o as Owner;
     } catch {
-      // no owner file, not ours, already gone: nothing to reap
+      continue; // no owner file, or not one: nothing of ours to reap
+    }
+    if (owner.pid <= 1 || owner.pid === process.pid) continue;
+    const p = read(owner.pid);
+    if (p === "unknown") {
+      kept.push(n);
+      continue;
+    }
+    if (
+      p === "gone" ||
+      p.pgid !== owner.pid ||
+      p.started !== owner.started ||
+      p.command !== owner.argv.join(" ")
+    )
+      continue;
+    try {
+      kill(owner.pid);
+      killed.push(owner.pid);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ESRCH") kept.push(n);
     }
   }
-  return killed;
+  return { killed, kept };
 }
 
 export type LiveAnswer =
@@ -167,6 +207,8 @@ export type LiveWorkerDeps = {
   kill?: (child: LiveChild) => void;
   readyMs?: number;
   exitMs?: number;
+  /** Reads a process (default `readProc`, `ps`): its start time for the owner file. */
+  read?: ProcRead;
 };
 
 const killGroup = (child: LiveChild) => {
@@ -246,34 +288,51 @@ class ProcessLiveWorker implements LiveWorker {
     if (this.child && !this.dead) (this.deps.kill ?? killGroup)(this.child);
   }
 
+  /** `owner.json` written (0600, new): the pid, its start time as `ps` reads it, the command line. */
+  private recordOwner(child: LiveChild, opts: SpawnIsolatedOptions): boolean {
+    if (!child.pid) return false;
+    const p = (this.deps.read ?? readProc)(child.pid);
+    if (typeof p !== "object") return false;
+    try {
+      fs.writeFileSync(
+        path.join(this.dir, LIVE_OWNER_FILE),
+        JSON.stringify({
+          pid: child.pid,
+          started: p.started,
+          argv: [opts.command, ...opts.args],
+        } satisfies Owner),
+        { mode: 0o600, flag: "wx" },
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async start(): Promise<boolean> {
     if (this.child) return this.alive();
+    const opts = liveWorkerOptions(this.env, this.dir);
     let child: LiveChild;
     try {
-      child = (this.deps.spawn ?? spawnIsolated)(liveWorkerOptions(this.env, this.dir));
+      child = (this.deps.spawn ?? spawnIsolated)(opts);
     } catch {
       // No sandbox here (not macOS), a hard link in an allowed folder: nothing ran.
       this.dead = true;
       return false;
     }
     this.child = child;
-    // Who it is, for a later start to reap should this server go away first (owner-only, in the server's part).
-    try {
-      if (child.pid)
-        fs.writeFileSync(
-          path.join(this.dir, LIVE_OWNER_FILE),
-          JSON.stringify({ pid: child.pid, entry: LIVE_ENTRY }),
-          { mode: 0o600 },
-        );
-    } catch {
-      // the reaping is a safety net; the worker runs without it
-    }
     // Only the process's own exit is its end (PR #293 r2): an `error` after it started (a signal that could not be sent)
     // is not — only one without a process (it never started) is.
     child.on("exit", () => this.gone());
     child.on("error", () => {
       if (!child.pid) this.gone();
     });
+    // Who it is — its pid, its start time, the command line it was started with — for a later start to reap should this
+    // server go away first (owner-only, in the server's part of the folder). Not recorded: not started (PR #293 r5).
+    if (!this.recordOwner(child, opts)) {
+      void this.stop();
+      return false;
+    }
     child.stdout.on("error", () => undefined);
     child.stdout.resume();
     const fd3 = child.stdio[3] as Readable | undefined;
