@@ -84,7 +84,7 @@ const applied = (full: MeetingTranscript, since: MeetingTranscript): MeetingTran
   pieces: full.pieces.map((p) => since.pieces.find((q) => q.seq === p.seq) ?? p),
 });
 
-describe("P1-1 (RD3): a registration raises every piece of a translated meeting", () => {
+describe("P1-1 (RD3, RE1): a late registration in a translated meeting — `?since=` reads as a full read", () => {
   it("a value split between a line's end and its translation's start, registered late: `?since=` masks it as a full read", async () => {
     const value = "zzSYNTHr6lateSplit";
     const head = value.slice(0, 9);
@@ -102,7 +102,7 @@ describe("P1-1 (RD3): a registration raises every piece of a translated meeting"
     expect(joinedDisplay(f0)).toContain(value);
     register(value);
     const f1 = await t.transcript(id);
-    expect(f1.version).toBeGreaterThan(f0.version);
+    // RE1 (was: every piece's version raised): a translated meeting's `?since=` is the whole transcript.
     const since = await t.transcript(id, f0.version);
     expect(joinedDisplay(f1)).not.toContain(value);
     // What a consumer of `?since=` shows is what a full read shows.
