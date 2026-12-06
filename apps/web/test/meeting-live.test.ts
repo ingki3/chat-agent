@@ -100,6 +100,15 @@ describe("the framer: 16 kHz s16 on the recorder's pieces", () => {
       [2, 800],
       [2, 1300],
     ]);
+    // PR #293 r2: the first frame after it says what was sent since 1200 is uncertain (`reset`), once.
+    expect(late.map((x) => x.reset === true)).toEqual([true, false]);
+    // A boundary noted in time (nothing sent past it yet): no mark.
+    const g = new LiveFramer(16_000, 500);
+    g.boundary(1, 0);
+    g.push(0, ramp(1001, 0));
+    g.boundary(2, 1600);
+    const ok = [...g.push(1001, ramp(1000, 0)), ...g.flush()];
+    expect(ok.some((x) => x.reset)).toBe(false);
   });
 });
 

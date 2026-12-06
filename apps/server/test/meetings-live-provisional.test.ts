@@ -724,3 +724,98 @@ describe("discarding (Q8)", () => {
     expect(t.svc.provisionalFor(m.conversation.id)).toBeUndefined();
   });
 });
+describe("PR #293 r2", () => {
+  it("P3: a recording meeting is a warm-up candidate before its first frame (confirmed work still first)", async () => {
+    let release!: () => void;
+    const block = new Promise<void>((r) => (release = r));
+    const t = await setup({ script: { block } });
+    const m = await t.create();
+    // A piece is being transcribed: the tick does nothing.
+    await t.upload(m, 1, piece(SPEECH(5)));
+    for (let i = 0; i < 200 && t.calls.transcribe.length === 0; i++)
+      await new Promise((r) => setTimeout(r, 5));
+    t.svc.liveTick();
+    expect(t.live.st.workers).toHaveLength(0);
+    release();
+    await t.idle();
+    // No frame yet: the worker warms up all the same.
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
+    expect(t.live.st.workers[0]!.up).toBe(true);
+    expect(t.svc.provisionalFor(m.conversation.id)).toBeUndefined();
+    // 회의 종료: no meeting needs it — stopped.
+    expect((await t.finish(m, 1)).statusCode).toBe(200);
+    await t.idle();
+    expect(t.live.st.workers[0]!.stopped).toBe(true);
+  });
+
+  it("a tail's WAV that cannot be written: the meeting's failure (`live_wav`), with its backoff — five in a row: lines off", async () => {
+    const t = await setup({ limits: { pieceSeconds: 600 } });
+    const m = await t.create();
+    await t.speak(m, 1, 0, 4);
+    await t.tick();
+    // The worker's `in/` is gone and a file stands in its place.
+    const inDir = path.join(t.live.st.workers[0]!.dir, "in");
+    fs.rmSync(inDir, { recursive: true, force: true });
+    fs.writeFileSync(inDir, "not a folder");
+    await t.tick();
+    expect(t.log.join("")).toContain('"meetingCode":"live_wav"');
+    // Within the backoff: nothing.
+    await t.tick();
+    expect((t.log.join("").match(/"live_wav"/g) ?? []).length).toBe(1);
+    for (const wait of [2000, 4000, 8000, 16_000]) {
+      t.clock.t += wait + 1;
+      await t.tick();
+    }
+    expect((t.log.join("").match(/"live_wav"/g) ?? []).length).toBe(5);
+    expect(t.log.join("")).toContain("meeting.live_off");
+    expect(t.svc.provisionalFor(m.conversation.id)).toEqual({ lines: [], gaps: 0, off: true });
+  });
+
+  it("a commit ends where its input's PCM ends: the tab's longer piece keeps its last samples", async () => {
+    const t = await setup();
+    const m = await t.create();
+    // A 3 s piece (too short to cut): stored whole — its decoded PCM is 3.0 s.
+    await t.upload(m, 1, piece([[5, 3000]]));
+    await t.idle();
+    // The tab's piece 1 ran 0.5 s longer: that part was in no confirmed input — kept.
+    t.clock.t += 1000;
+    const r = await t.frame(m, 1, 3 * RATE, speech(500));
+    expect(r.json()).toEqual({ ok: true, kept: RATE / 2, gap: false });
+    t.clock.t += 1000;
+    const before = await t.frame(m, 1, Math.round(2.5 * RATE), speech(500), {
+      headers: { "x-live-at": String(Math.round(2.5 * RATE)) },
+    });
+    // Earlier samples again (a repeat of what came): nothing kept.
+    expect(before.json()).toEqual({ ok: true, kept: 0, gap: false });
+  });
+
+  it("frames lost at a piece's end: piece 2's lines are placed at their real time (the stream), not pulled earlier", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 1, 0, 4);
+    // Piece 2 starts 30 s into the stream: piece 1's last 26 s never came.
+    for (let k = 0; k < 4; k++) {
+      t.clock.t += 1000;
+      const r = await t.frame(m, 2, k * RATE, speech(1000));
+      expect(r.json().gap).toBe(k === 0);
+    }
+    await t.tick();
+    await t.tick();
+    const p = t.svc.provisionalFor(m.conversation.id)!;
+    expect(p.gaps).toBe(1);
+    expect(p.lines).toHaveLength(1);
+    expect(p.lines[0]!.startMs).toBeGreaterThanOrEqual(30_000);
+  });
+
+  it("a frame marked `x-live-reset`: a gap — the run starts again", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 1, 0, 3);
+    t.clock.t += 1000;
+    const r = await t.frame(m, 2, 800, speech(1000), {
+      headers: { "x-live-at": String(3 * RATE), "x-live-reset": "1" },
+    });
+    expect(r.json()).toEqual({ ok: true, kept: RATE, gap: true });
+  });
+});

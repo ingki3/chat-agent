@@ -48,6 +48,11 @@ describe("the live frame's request", () => {
     });
     expect(Object.keys(h).some((k) => k.toLowerCase() === "x-agent-lee")).toBe(true);
     expect((f.seen[0]!.init.body as Blob).size).toBe(8);
+    expect(h["x-live-reset"]).toBeUndefined();
+    // PR #293 r2: a frame after a boundary noted late carries the mark.
+    const g = stub([() => json(200, { ok: true, kept: 4, gap: true })]);
+    await meetingsApi.live("m1", { ...frame, reset: true }, "sess");
+    expect((g.seen[0]!.init.headers as Record<string, string>)["x-live-reset"]).toBe("1");
   });
 
   it("an outer-login refusal, a 401, a page that is not ours, the network: an error only — no reload, no login screen", async () => {
