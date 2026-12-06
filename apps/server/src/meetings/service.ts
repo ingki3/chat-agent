@@ -58,7 +58,7 @@ import {
   type LivePlan,
   type LiveTicket,
 } from "./provisional.js";
-import type { LiveWorker, LiveWorkerFactory } from "./live-worker.js";
+import type { LiveAnswer, LiveWorker, LiveWorkerFactory } from "./live-worker.js";
 import {
   answerMeetingTool,
   MEETING_NOTE_FAILED,
@@ -3368,6 +3368,8 @@ export class MeetingService {
     for (const [meetingId, tail] of this.liveTails) {
       if (t < tail.retryAt) continue;
       const due = tail.dueInMs(t, this.limits.pieceSeconds * 1000) ?? this.liveDueBeforeSound(meetingId, t);
+      // Its due time unreadable (PR #293 r8): not "not protected" — this tick leaves it, the next one reads again.
+      if (due === null) continue;
       // Within `protectMs` (that very moment too — PR #293 r4): left to the confirmed piece.
       if (due !== undefined && due <= LIVE.protectMs) continue;
       if (this.liveState(meetingId) !== "on") continue;
@@ -3392,8 +3394,9 @@ export class MeetingService {
   /**
    * Before a meeting's first live frame (PR #293 r3 P3): when its next piece is due, from the last piece received (its
    * upload follows the recorder's restart) or else the meeting's start — the recorder restarts every `pieceSeconds`.
+   * `null`: it could not be read (PR #293 r8) — the caller leaves this tick.
    */
-  private liveDueBeforeSound(meetingId: string, now: number): number | undefined {
+  private liveDueBeforeSound(meetingId: string, now: number): number | undefined | null {
     try {
       const m = this.get(meetingId);
       if (!m) return undefined;
@@ -3408,7 +3411,7 @@ export class MeetingService {
       // At a piece's very due time (a whole period or more after): due now — protected (PR #293 r7 P3).
       return since > 0 && rem === 0 ? 0 : pieceMs - rem;
     } catch {
-      return undefined;
+      return null;
     }
   }
 
@@ -3565,9 +3568,18 @@ export class MeetingService {
         if (!removeWav(wav)) this.liveLeftWavs.add(wav);
         return this.liveFailed(run.meetingId, "live_wav");
       }
-      const a = await w.request(wav, "ko", LIVE.budgetMs);
-      const clean = removeWav(wav);
-      if (!clean) this.liveLeftWavs.add(wav);
+      // The WAV removed whatever the call did (PR #293 r8): a request that throws — never expected, its answers are
+      // values — is the worker's failure all the same (`live_protocol`: it is stopped, the backoff counted).
+      let a: LiveAnswer;
+      let clean = false;
+      try {
+        a = await w.request(wav, "ko", LIVE.budgetMs);
+      } catch {
+        a = { ok: false, code: "protocol" };
+      } finally {
+        clean = removeWav(wav);
+        if (!clean) this.liveLeftWavs.add(wav);
+      }
       // Cancelled (confirmed work came, its lines discarded, the close): nothing shown, not the worker's failure.
       if (run.dropped || this.closed) return;
       if (a.ok) {
