@@ -1,0 +1,296 @@
+import path from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { z } from "zod";
+import { AUDIO_DIR, type AudioEnv } from "../audio/packages.js";
+import { modelsEnvVars, workFolders } from "../audio/runner.js";
+import { spawnIsolated, type SpawnIsolatedOptions } from "../isolation/sandbox.js";
+import { LIVE, type RawSegment } from "./provisional.js";
+
+/**
+ * 회의록 모드's resident provisional worker (#286 P1, review Q5): one Python process (`apps/server/audio/live.py`) that
+ * loads Whisper (turbo) once, warms it up once and then answers one tail at a time — under the very profile of the
+ * confirmed path's transcription step (`modelsOptions` in audio/runner.ts: `-I -S -B`, the fixed environment, no
+ * network, no fork, the GPU, the pinned program folders read-only), started with the existing long-lived variant
+ * `spawnIsolated` (own process group, memory monitor). Its folder is its generation's (`meeting-scratch/live-<gen>-…`):
+ * `in/` holds the tails the server writes (owner-only, read-only to it), `py/` is its HOME and TMPDIR (its only write).
+ *
+ * The protocol (line JSON, fixed): requests on stdin, answers **on fd 3 only** (`extraPipes: 1`) — stdout and stderr
+ * are drained and dropped. Every answer line is checked: its size in bytes (`LIVE.lineBytes`), its `id` and `gen`, its
+ * times and texts. A request ends exactly once — an answer, an error, its budget, or the process gone; past its budget
+ * or on a broken answer the process group is killed. `stop()` resolves once its exit was seen. A parent that goes away
+ * closes stdin: the worker reads its end and leaves (and a later start's sweep removes any folder left).
+ */
+
+export const LIVE_ENTRY = path.join(AUDIO_DIR, "live.py");
+
+export type LiveAnswer =
+  | { ok: true; segments: RawSegment[]; secs: number }
+  /** `timeout`: past its budget (the process killed); `error`: the worker said it failed (it goes on); `exit`: gone. */
+  | { ok: false; code: "timeout" | "error" | "exit" | "protocol" };
+
+export interface LiveWorker {
+  readonly gen: number;
+  /** Starts the process and waits for its warm-up (`ready`) — false when it failed or `readyMs` passed (then stopped). */
+  start(): Promise<boolean>;
+  /** One tail (a WAV in its `in/` folder): its answer, within `budgetMs`. One at a time. */
+  request(wav: string, language: string | null, budgetMs: number): Promise<LiveAnswer>;
+  /** Its process group stopped; resolves once its exit was seen (or `LIVE.exitMs` passed). Idempotent. */
+  stop(): Promise<void>;
+  alive(): boolean;
+}
+
+/** Makes the worker of one generation: its folder (`in/`, `py/`) and its warm-up WAV are the caller's. */
+export type LiveWorkerFactory = (o: { env: AudioEnv; gen: number; dir: string; warm: string }) => LiveWorker;
+
+/** The sandboxed process of one generation (exported for the profile tests): the transcription step's own rules. */
+export function liveWorkerOptions(env: AudioEnv, dir: string): SpawnIsolatedOptions {
+  const f = workFolders(dir);
+  const { runtime, packages, models } = env;
+  return {
+    command: runtime.exe,
+    // -I: no PYTHON* variables, no user site, no script folder on sys.path. -S: no site-packages. -B: no .pyc.
+    args: ["-I", "-S", "-B", LIVE_ENTRY],
+    cwd: f.py,
+    env: modelsEnvVars(dir),
+    read: [f.in],
+    write: [f.py],
+    trusted: [runtime.root, AUDIO_DIR, packages, models.stt],
+    network: "none",
+    noFlagChanges: true,
+    gpu: true,
+    maxRssBytes: LIVE.workerRssBytes,
+    extraPipes: 1,
+    // Libraries write to fd 2 before live.py points it at /dev/null: read and dropped, never logged.
+    maxStderrBytes: 0,
+  };
+}
+
+const Seg = z.object({
+  start: z.number().finite().min(0).max(3600),
+  end: z.number().finite().min(0).max(3600),
+  text: z.string().max(4000),
+});
+const Ready = z.object({
+  ready: z.boolean(),
+  secs: z.number().finite().optional(),
+  error: z.string().max(200).optional(),
+});
+const Answer = z.union([
+  z.object({ id: z.number(), gen: z.number(), segments: z.array(Seg).max(500), secs: z.number().finite() }),
+  z.object({ id: z.number().nullable(), gen: z.number().nullable(), error: z.string().max(200) }),
+]);
+
+/** What the worker needs of a child process (the real one from `spawnIsolated`; the tests' a fake). */
+export type LiveChild = {
+  pid?: number | undefined;
+  stdin: Writable;
+  stdout: Readable;
+  stdio: readonly unknown[];
+  on(ev: "exit", fn: () => void): unknown;
+  on(ev: "error", fn: (e: Error) => void): unknown;
+  kill(sig?: NodeJS.Signals): boolean;
+};
+
+export type LiveWorkerDeps = {
+  /** Starts the sandboxed process (default `spawnIsolated`). */
+  spawn?: (o: SpawnIsolatedOptions) => LiveChild;
+  /** Kills the process group (default SIGKILL to `-pid`). */
+  kill?: (child: LiveChild) => void;
+  readyMs?: number;
+  exitMs?: number;
+};
+
+const killGroup = (child: LiveChild) => {
+  try {
+    if (!child.pid) throw new Error("no pid");
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+};
+
+/**
+ * Splits fd 3 into lines, each at most `max` bytes (its newline not counted) — a longer one, finished or not, is a
+ * broken worker (`onOverflow`, once; nothing after it is read).
+ */
+export function lineReader(
+  stream: Readable,
+  max: number,
+  onLine: (line: string) => void,
+  onOverflow: () => void,
+): void {
+  let buf: Buffer = Buffer.alloc(0);
+  let broken = false;
+  stream.on("error", () => undefined);
+  stream.on("data", (chunk: Buffer) => {
+    if (broken) return;
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    for (;;) {
+      const nl = buf.indexOf(10);
+      if ((nl < 0 ? buf.length : nl) > max) {
+        broken = true;
+        buf = Buffer.alloc(0);
+        return onOverflow();
+      }
+      if (nl < 0) return;
+      const line = buf.subarray(0, nl).toString("utf8");
+      buf = buf.subarray(nl + 1);
+      onLine(line);
+    }
+  });
+}
+
+class ProcessLiveWorker implements LiveWorker {
+  private child: LiveChild | undefined;
+  private exited = false;
+  private onExit: (() => void)[] = [];
+  /** The one consumer of the next answer line (the warm-up's, or a request's). */
+  private next: ((line: string | Error) => void) | undefined;
+  private nextId = 0;
+  private stopping: Promise<void> | undefined;
+
+  constructor(
+    readonly gen: number,
+    private readonly env: AudioEnv,
+    private readonly dir: string,
+    private readonly warm: string,
+    private readonly deps: LiveWorkerDeps,
+  ) {}
+
+  alive(): boolean {
+    return !!this.child && !this.exited && !this.stopping;
+  }
+
+  private gone(): void {
+    if (this.exited) return;
+    this.exited = true;
+    this.next?.(new Error("exit"));
+    for (const f of this.onExit.splice(0)) f();
+  }
+
+  private kill(): void {
+    if (this.child && !this.exited) (this.deps.kill ?? killGroup)(this.child);
+  }
+
+  async start(): Promise<boolean> {
+    if (this.child) return this.alive();
+    let child: LiveChild;
+    try {
+      child = (this.deps.spawn ?? spawnIsolated)(liveWorkerOptions(this.env, this.dir));
+    } catch {
+      // No sandbox here (not macOS), a hard link in an allowed folder: nothing ran.
+      this.exited = true;
+      return false;
+    }
+    this.child = child;
+    child.on("exit", () => this.gone());
+    child.on("error", () => this.gone());
+    child.stdout.on("error", () => undefined);
+    child.stdout.resume();
+    const fd3 = child.stdio[3] as Readable | undefined;
+    if (!fd3) {
+      await this.stop();
+      return false;
+    }
+    lineReader(
+      fd3,
+      LIVE.lineBytes,
+      (line) => this.next?.(line),
+      () => {
+        this.next?.(new Error("protocol"));
+        this.kill();
+      },
+    );
+    const first = new Promise<string | Error>((resolve) => {
+      const timer = setTimeout(() => resolve(new Error("timeout")), this.deps.readyMs ?? LIVE.readyMs);
+      this.next = (l) => {
+        clearTimeout(timer);
+        this.next = undefined;
+        resolve(l);
+      };
+    });
+    child.stdin.write(
+      `${JSON.stringify({
+        packages: this.env.packages,
+        models: { stt: this.env.models.stt },
+        warm: this.warm,
+        language: "ko",
+      })}\n`,
+    );
+    const got = await first;
+    let ok = false;
+    if (typeof got === "string") {
+      try {
+        const r = Ready.safeParse(JSON.parse(got));
+        ok = r.success && r.data.ready;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) await this.stop();
+    return ok;
+  }
+
+  request(wav: string, language: string | null, budgetMs: number): Promise<LiveAnswer> {
+    const child = this.child;
+    if (!child || !this.alive() || this.next) return Promise.resolve({ ok: false, code: "exit" });
+    const id = ++this.nextId;
+    return new Promise<LiveAnswer>((resolve) => {
+      let done = false;
+      const end = (a: LiveAnswer, kill = false) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (this.next === consume) this.next = undefined;
+        if (kill) this.kill();
+        resolve(a);
+      };
+      const timer = setTimeout(() => end({ ok: false, code: "timeout" }, true), budgetMs);
+      const consume = (line: string | Error) => {
+        if (line instanceof Error)
+          return end({ ok: false, code: line.message === "exit" ? "exit" : "protocol" });
+        let a: z.infer<typeof Answer> | undefined;
+        try {
+          const p = Answer.safeParse(JSON.parse(line));
+          a = p.success ? p.data : undefined;
+        } catch {
+          a = undefined;
+        }
+        // Not this request's answer (another id or generation, or none): the worker is not trusted any more.
+        if (!a || a.id !== id || a.gen !== this.gen) return end({ ok: false, code: "protocol" }, true);
+        if ("error" in a) return end({ ok: false, code: "error" });
+        end({ ok: true, segments: a.segments, secs: a.secs });
+      };
+      this.next = consume;
+      child.stdin.write(`${JSON.stringify({ id, gen: this.gen, wav, language })}\n`);
+    });
+  }
+
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    if (!this.child || this.exited) return (this.stopping = Promise.resolve());
+    this.kill();
+    this.stopping = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, this.deps.exitMs ?? LIVE.exitMs);
+      this.onExit.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    return this.stopping;
+  }
+
+  /** Whether its exit was seen (tests: `stop()` waited for it). */
+  get closed(): boolean {
+    return this.exited;
+  }
+}
+
+/** The app's worker: a sandboxed `live.py` (macOS only — elsewhere it never starts). */
+export function sandboxedLiveWorker(deps: LiveWorkerDeps = {}): LiveWorkerFactory {
+  return (o) => new ProcessLiveWorker(o.gen, o.env, o.dir, o.warm, deps);
+}
