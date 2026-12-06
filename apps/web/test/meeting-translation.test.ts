@@ -218,7 +218,7 @@ it("the start screen: 원문 언어 and 번역 (끔 first), the notice where it 
     expect(html).toContain(`>${l}</option>`);
   expect(html).toMatch(/data-testid="meeting-target-lang"><option value="" selected="">끔<\/option>/);
   expect(between(html, "meeting-translation-notice")).toEqual([MEETING_TRANSLATION_NOTICE]);
-  expect(MEETING_TRANSLATION_NOTICE).toContain("회의록과 같은 Claude 연결로 전송돼요");
+  expect(MEETING_TRANSLATION_NOTICE).toContain("지금 선택된 Claude 연결로 전송돼요");
 });
 
 it("the start screen: off with why — a Codex chip, Haiku not allowed, a server that does not say", () => {

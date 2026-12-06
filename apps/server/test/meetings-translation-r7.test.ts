@@ -33,9 +33,6 @@ afterEach(async () => {
  * invalid batch's lines trying afresh. FakeRuntime and synthetic values only — never a real model.
  */
 
-const halted = (t: App, id: string) => t.app.meetings!.get(id)!.translationHalted;
-const settings = (t: App, id: string, useShared: boolean) =>
-  t.api(t.f.cookies.owner, "PUT", `/api/conversations/${id}/settings`, { useShared });
 /** A full read with an incremental read applied (its pieces replace those of the same `seq`, new ones added). */
 const applied = (full: MeetingTranscript, since: MeetingTranscript): MeetingTranscript => ({
   ...since,
@@ -134,71 +131,6 @@ describe("P1-1, P1-2 (RE1): a translated meeting's `?since=` is the whole transc
     const since = await t.transcript(id, f0.version);
     expect(since.pieces.length).toBeLessThan((await t.transcript(id)).pieces.length);
     expect(since.pieces.map((p) => p.seq)).not.toContain(1);
-  });
-});
-
-describe("P1-3 (RE2): a judgment at an approvals change that failed", () => {
-  it("A→B with the meetings' list unreadable: the conversation's own meeting judged by its id — halted at once", async () => {
-    const t = await app({ needsConnection: true });
-    connect(t);
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await feed(t, m, [1, 2]);
-    const before = turns(t).length;
-    let failing = true;
-    const hits = failReads(t, /translation_pinned = 1 and translation_halted is null/i, () => failing);
-    expect((await settings(t, id, true)).statusCode).toBe(200);
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-    expect(hits.n).toBeGreaterThan(0);
-    expect((await settings(t, id, false)).statusCode).toBe(200);
-    failing = false;
-    await feed(t, m, [3]);
-    expect(turns(t)).toHaveLength(before);
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-  });
-
-  it("a change whose list could not be read (not the meeting's own): its next judgment halts it — nothing more goes", async () => {
-    const t = await app({ needsConnection: true });
-    const c = connect(t);
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await feed(t, m, [1, 2]);
-    const before = turns(t).length;
-    let failing = true;
-    const hits = failReads(t, /translation_pinned = 1 and translation_halted is null/i, () => failing);
-    // A connection write (no conversation): who to judge cannot be read.
-    t.app.connections!.store.setTestResult(c.shared, "passed", "ok", 1);
-    failing = false;
-    expect(hits.n).toBeGreaterThan(0);
-    expect(halted(t, id)).toBeNull();
-    await feed(t, m, [3]);
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-    expect(turns(t)).toHaveLength(before);
-  });
-});
-
-describe("P2-1 (RE3): a notice only after its transaction committed", () => {
-  it("a conversation's settings written in a transaction that rolled back: no approvals change; committed: one", async () => {
-    const t = await app();
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    const store = t.app.conversations!;
-    const epoch = () => t.app.meetings!.translationEpoch();
-    const s = { runtime: "claude-code" as const, model: "fake-large", effort: null, useShared: true };
-    const e0 = epoch();
-    expect(() =>
-      t.db.$client.transaction(() => {
-        store.setSettings(id, s);
-        throw new Error("rolled back");
-      })(),
-    ).toThrow("rolled back");
-    await Promise.resolve();
-    await new Promise((r) => setImmediate(r));
-    expect(epoch()).toBe(e0);
-    expect(store.get(id)!.useShared).toBe(false);
-    t.db.$client.transaction(() => store.setSettings(id, s))();
-    await new Promise((r) => setImmediate(r));
-    expect(epoch()).toBeGreaterThan(e0);
   });
 });
 

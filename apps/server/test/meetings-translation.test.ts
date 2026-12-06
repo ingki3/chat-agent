@@ -179,7 +179,7 @@ describe("off by default, on where it can run (확정 사항 1, T2)", () => {
     expect(off.statusCode).toBe(200);
   });
 
-  it("Haiku not allowed for this user (the admin's policy): not available; a meeting under way stops translating", async () => {
+  it("Haiku not allowed for this user (the admin's policy): not available; a meeting under way sends nothing (RF2: not now)", async () => {
     const t = await app();
     const m = await create(t, { targetLang: "en" });
     const policy = await t.api(
@@ -208,11 +208,12 @@ describe("off by default, on where it can run (확정 사항 1, T2)", () => {
     });
     await feed(t, m, [1, 2]);
     expect(translationTurns(t)).toEqual([]);
-    // Halted (policy) — for good in this meeting (RC1): its lines 번역 실패, never 번역 중.
+    // RF2 (was: halted for good): not now — never halted; its lines wait (번역 중) until the policy allows Haiku.
+    expect(t.app.meetings!.get(m.conversation.id)!.translationHalted).toBeNull();
     expect(await shown(t, m.conversation.id)).toEqual({
-      "1.0": { lang: "en", state: "failed" },
-      "2.0": { lang: "en", state: "failed" },
-      "2.1": { lang: "en", state: "failed" },
+      "1.0": { lang: "en", state: "pending" },
+      "2.0": { lang: "en", state: "pending" },
+      "2.1": { lang: "en", state: "pending" },
     });
   });
 
@@ -496,7 +497,7 @@ describe("the end contract (T4)", () => {
       }
     });
 
-  it("a batch whose connection is no longer the meeting's (Haiku taken away) is stopped", async () => {
+  it("the conversation moved to Codex while a batch is under way: it is stored — the pinned connection goes on (RF1)", async () => {
     const t = await app({ hook: { translate: (text) => answer(text, [{ gate: "tr-access" }]) } });
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
@@ -505,19 +506,17 @@ describe("the end contract (T4)", () => {
       await t.idle();
     }
     await vi.waitFor(() => expect(translationTurns(t)).toHaveLength(1));
-    // The conversation moves to a runtime without translation (as the chip would): the next pass stops the batch.
+    // The conversation moves to a runtime without translation (as the chip would): its minutes would go there, the
+    // translation stays on the Claude connection pinned when it was turned on.
     t.db.$client
       .prepare("update conversations set runtime = 'codex', model = 'fake-codex' where id = ?")
       .run(id);
     t.app.meetings!.wake();
     releaseGate("tr-access");
     await t.app.meetings!.translationIdle();
-    expect(rows(t, id)).toEqual([]);
-    // PR #289 RA2: its runs no longer go where it was approved — halted until turned on again.
-    expect(t.app.meetings!.view(id)!.translation).toMatchObject({
-      available: false,
-      reason: "meeting_translation_connection",
-    });
+    expect(rows(t, id).map((r) => r.status)).toEqual(["done", "done"]);
+    // RF1 (was: halted — connection): never halted by where the minutes go.
+    expect(t.app.meetings!.view(id)!.translation).toMatchObject({ available: true, halted: null });
   });
 });
 

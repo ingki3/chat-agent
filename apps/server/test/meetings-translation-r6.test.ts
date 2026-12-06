@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MEETING_TRANSLATION_MODEL, type MeetingTranscript } from "@agentlee/shared";
-import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, releaseGate, type FakeStep } from "../src/runtime/fake.js";
 import { closers, start } from "./helpers/meeting-app.js";
 import {
@@ -13,7 +12,6 @@ import {
   feed,
   inFlight,
   joinedDisplay,
-  MODELS,
   register,
   runtime,
   shown,
@@ -152,99 +150,7 @@ describe("P1-2, P2-1 (RD1): turning off revokes every approval", () => {
   });
 });
 
-describe("P1-3, P2-2 (RD2): every write of where runs go raises the approval epoch — only one that changed something", () => {
-  it("the inputs of `decideRun` and their writes, one by one (a read never)", async () => {
-    const t = await app({ needsConnection: true });
-    const c = connect(t);
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    const store = t.app.connections!.store;
-    const epoch = () => t.app.meetings!.translationEpoch();
-    const defaults = {
-      runtime: "claude-code",
-      models: { "claude-code": { model: "fake-large", effort: null } },
-    };
-    // [input of decideRun, the write] — each must raise the epoch.
-    const writes: [string, () => Promise<unknown> | unknown][] = [
-      [
-        "conversation settings",
-        () => t.api(t.f.cookies.owner, "PUT", `/api/conversations/${id}/settings`, { useShared: true }),
-      ],
-      ["the user's defaults", () => t.api(t.f.cookies.owner, "PUT", "/api/settings/defaults", { defaults })],
-      [
-        "the admin's initial defaults (setInitialDefaults)",
-        () =>
-          t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.owner.id}/defaults`, { defaults }),
-      ],
-      ["the runtime policy", () => policy(t, {})],
-      [
-        "a connection (credential)",
-        () => store.update(c.personal, { secret: `sk-ant-TRANSLATER6KEY${"k".repeat(24)}` }),
-      ],
-      ["a connection (test result)", () => store.setTestResult(c.personal, "passed", "ok", 2)],
-      ["a connection (first expiry)", () => store.markExpired(c.shared, 1)],
-      ["a connection (disconnect)", () => store.disconnect(c.shared)],
-      ["the user's access (role)", () => t.app.users!.setRole(t.f.users.owner.id, t.f.users.owner.role)],
-    ];
-    for (const [name, write] of writes) {
-      const e0 = epoch();
-      const r = await write();
-      if (r && typeof r === "object" && "statusCode" in r)
-        expect((r as { statusCode: number }).statusCode, name).toBeLessThan(300);
-      expect(epoch(), name).toBeGreaterThan(e0);
-    }
-    // Never: a read (the chip's preview, another user's), a conditional write that changed nothing.
-    const reads: [string, () => Promise<unknown> | unknown][] = [
-      [
-        "the chip's preview",
-        () =>
-          t.api(t.f.cookies.stranger, "POST", "/api/settings/preview", {
-            base: null,
-            change: { runtime: "claude-code" },
-          }),
-      ],
-      ["an expiry already marked (0 rows)", () => expect(store.markExpired(c.shared, 1)).toBe(false)],
-      ["a disconnect already done", () => expect(store.disconnect(c.shared)).toBe(false)],
-    ];
-    for (const [name, read] of reads) {
-      const e0 = epoch();
-      await read();
-      expect(epoch(), name).toBe(e0);
-    }
-  });
-
-  it("the admin's initial defaults to Codex and back: halted at the first change — nothing more goes to Claude", async () => {
-    const claude = new FakeRuntime({ runTools: true, models: MODELS });
-    const runtimes = new RuntimeRegistry();
-    runtimes.register(claude);
-    runtimes.register(
-      new FakeRuntime({
-        id: "codex",
-        runTools: true,
-        models: [{ id: "fake-codex", label: "C", efforts: [] }],
-      }),
-    );
-    const t = await app({ rt: claude, runtimes });
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await feed(t, m, [1, 2]);
-    const before = turns(t).length;
-    // A conversation without settings (made while nothing could run) starts from the defaults.
-    t.db.$client
-      .prepare("update conversations set runtime = null, model = null, effort = null where id = ?")
-      .run(id);
-    const to = (runtime: string, model: string) =>
-      t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.owner.id}/defaults`, {
-        defaults: { runtime, models: { [runtime]: { model, effort: null } } },
-      });
-    expect((await to("codex", "fake-codex")).statusCode).toBe(200);
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-    expect((await to("claude-code", "fake-large")).statusCode).toBe(200);
-    await feed(t, m, [3]);
-    expect(turns(t)).toHaveLength(before);
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-  });
-
+describe("P2-2 (RD2): an expiry reported again changes nothing", () => {
   it("an expiry reported again for an expired connection: the batch under way goes on, each line sent once", async () => {
     const t = await app({
       needsConnection: true,
@@ -400,19 +306,5 @@ describe("P2-4, P2-5 (RD5): a usage limit held in memory until it is over", () =
     expect((await t.view(m.conversation.id)).translation).toMatchObject({
       reason: "meeting_translation_limited",
     });
-  });
-
-  it("a newer success clears it while its record is unwritten: the record is dropped, translation goes on", async () => {
-    const { t, c, m } = await limited();
-    const store = t.app.connections!.store;
-    store.clearLimits(c.personal, { model: MEETING_TRANSLATION_MODEL, startedAt: t.clock.t + 1 });
-    t.db.$client.exec("DROP TRIGGER r6_fail_limit");
-    t.app.meetings!.wake();
-    await t.app.meetings!.translationIdle();
-    expect(store.limitedUntil(c.personal, MEETING_TRANSLATION_MODEL)).toBeNull();
-    expect((await t.view(m.conversation.id)).translation).not.toMatchObject({
-      reason: "meeting_translation_limited",
-    });
-    expect(turns(t).length).toBeGreaterThan(1);
   });
 });

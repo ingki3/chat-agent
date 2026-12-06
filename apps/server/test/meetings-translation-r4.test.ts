@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MEETING_TRANSLATION_MODEL } from "@agentlee/shared";
 import { releaseGate } from "../src/runtime/fake.js";
 import { closers } from "./helpers/meeting-app.js";
 import {
@@ -9,7 +8,6 @@ import {
   connect,
   create,
   feed,
-  inFlight,
   joinedRows,
   joinedShown,
   L,
@@ -18,7 +16,6 @@ import {
   shown,
   TEXTS,
   turns,
-  upload,
   type App,
 } from "./helpers/translation-app.js";
 
@@ -51,16 +48,6 @@ const policy = (t: App, o: { models?: "all" | string[]; efforts?: "all" | string
       },
     ],
   });
-/** Every piece whose shown state changed is in `?since=` the version before (RB3, RB4). */
-async function sinceCovers(t: App, id: string, f0: Awaited<ReturnType<App["transcript"]>>) {
-  const f1 = await t.transcript(id);
-  const since = await t.transcript(id, f0.version);
-  const diff = f1.pieces.filter(
-    (p) => JSON.stringify(p) !== JSON.stringify(f0.pieces.find((q) => q.seq === p.seq)),
-  );
-  expect(diff.length).toBeGreaterThan(0);
-  for (const p of diff) expect(since.pieces.map((q) => q.seq)).toContain(p.seq);
-}
 /** The texts a response returns, joined in order (its words, or its translations). */
 const joinedWords = (tr: Awaited<ReturnType<App["transcript"]>>) =>
   tr.pieces.flatMap((p) => p.segments.map((s) => s.text)).join("");
@@ -154,25 +141,6 @@ describe("RB4: what a response returns is masked as returned", () => {
 });
 
 describe("RB1, RB2: halts for good", () => {
-  it("회의록 모드's permission taken back and given back at once: halted for good — nothing is sent again", async () => {
-    const t = await app({ hook: { translate: (x) => answer(x, [{ gate: "r4-perm" }]) } });
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await upload(t, m, [1, 2]);
-    await inFlight(t);
-    const url = `/api/admin/users/${t.f.users.owner.id}/skills/audio-transcription`;
-    expect((await t.api(t.f.cookies.admin, "PUT", url, { enabled: false })).statusCode).toBe(200);
-    expect(halted(t, id)).toBe("meeting_not_allowed");
-    expect((await t.api(t.f.cookies.admin, "PUT", url, { enabled: true })).statusCode).toBe(200);
-    releaseGate("r4-perm");
-    t.app.meetings!.wake();
-    await t.app.meetings!.translationIdle();
-    expect(turns(t)).toHaveLength(1);
-    expect(halted(t, id)).toBe("meeting_not_allowed");
-    const r = await put(t, id, "ja");
-    expect(r.statusCode).toBe(409);
-  });
-
   it("the switch off while only the last lines are translated (minutes done): halted for good, never sent again", async () => {
     const value = "zzSYNTHr4switchValue";
     const texts = { ...TEXTS, 100: `${value} ${"가".repeat(140)}` };
@@ -203,7 +171,7 @@ describe("RB1, RB2: halts for good", () => {
 
   it("a halt whose write fails once is held in memory: nothing is sent meanwhile; written on a later pass", async () => {
     const t = await app({ needsConnection: true });
-    connect(t);
+    const c = connect(t);
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1, 2]);
@@ -211,9 +179,10 @@ describe("RB1, RB2: halts for good", () => {
       "CREATE TEMP TRIGGER r4_fail_halt BEFORE UPDATE OF translation_halted ON meetings BEGIN SELECT RAISE(ABORT,'injected'); END",
     );
     closers.push(() => t.db.$client.exec("DROP TRIGGER IF EXISTS r4_fail_halt"));
-    expect((await settings(t, id, true)).statusCode).toBe(200);
+    // RF2 (was: to the shared connection and back): the pinned key replaced — a halt for good, its write failing.
+    t.app.connections!.store.update(c.personal, { secret: `sk-ant-TRANSLATER4HALT${"h".repeat(24)}` });
+    t.app.meetings!.wake();
     expect(halted(t, id)).toBeNull();
-    expect((await settings(t, id, false)).statusCode).toBe(200);
     const before = turns(t).length;
     await feed(t, m, [3]);
     expect(turns(t).length).toBe(before);
@@ -225,27 +194,6 @@ describe("RB1, RB2: halts for good", () => {
 });
 
 describe("RB1: the destination's identity apart from limits and policy", () => {
-  it("to a connection at its limit and back: halted at the first change — a line made meanwhile never goes", async () => {
-    const t = await app({ needsConnection: true });
-    const c = connect(t);
-    t.app.connections!.store.recordLimit(
-      c.shared,
-      `model:${MEETING_TRANSLATION_MODEL}`,
-      Date.now() + 3_600_000,
-      Date.now() - 1,
-    );
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await feed(t, m, [1, 2]);
-    expect((await settings(t, id, true)).statusCode).toBe(200);
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-    await feed(t, m, [3]);
-    expect((await settings(t, id, false)).statusCode).toBe(200);
-    await feed(t, m, [4]);
-    expect(turns(t)).toHaveLength(1);
-    expect((await shown(t, id))["3.0"]).toEqual({ lang: "en", state: "failed" });
-  });
-
   it("off, then to another connection and back, then on: the held line of the first approval is never sent", async () => {
     const t = await app({ needsConnection: true });
     connect(t);
@@ -270,31 +218,29 @@ describe("RB1: the destination's identity apart from limits and policy", () => {
     expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "failed" });
   });
 
-  it("every effort taken away: halted(policy) — not a connection; restored, still halted (RC1: for good here)", async () => {
+  it("every effort taken away (RF2: not a halt): nothing sent meanwhile; restored — it goes on", async () => {
     const t = await app();
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1, 2]);
-    const f0 = await t.transcript(id);
+    const before = turns(t).length;
     expect((await policy(t, { efforts: [] })).statusCode).toBe(200);
-    expect(halted(t, id)).toBe("meeting_translation_model");
-    // The pending line's 번역 중 went with the halt: `?since=` says so (RB3).
-    await sinceCovers(t, id, f0);
-    expect((await policy(t, {})).statusCode).toBe(200);
     await feed(t, m, [3]);
-    expect(turns(t)).toHaveLength(1);
+    // RF2 (was: halted(policy) for good): not now — nothing written, nothing sent.
+    expect(halted(t, id)).toBeNull();
+    expect(turns(t)).toHaveLength(before);
     expect((await t.view(id)).translation).toMatchObject({
       available: false,
-      halted: "meeting_translation_model",
+      reason: "meeting_translation_model",
+      halted: null,
     });
-    // RC1 (was: on again, approved from the next line on): refused — halted for good in this meeting.
-    expect((await put(t, id, "en")).statusCode).toBe(409);
-    expect(halted(t, id)).toBe("meeting_translation_model");
+    expect((await policy(t, {})).statusCode).toBe(200);
     await feed(t, m, [4]);
-    expect(turns(t)).toHaveLength(1);
+    expect(turns(t).length).toBeGreaterThan(before);
+    expect((await shown(t, id))["3.0"]).toMatchObject({ text: expect.any(String) });
   });
 
-  it("Haiku taken away and the meeting ended normally: halted(policy), its last lines 번역 실패 (it cannot be turned on again)", async () => {
+  it("Haiku taken away and the meeting ended normally (RF2: not a halt): given back, its last lines are translated", async () => {
     const t = await app();
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
@@ -302,29 +248,31 @@ describe("RB1: the destination's identity apart from limits and policy", () => {
     expect((await policy(t, { models: ["fake-large"] })).statusCode).toBe(200);
     expect((await t.finish(m, 2)).statusCode).toBe(200);
     await t.settle(id);
-    expect((await policy(t, {})).statusCode).toBe(200);
     t.app.meetings!.wake();
     await t.app.meetings!.translationIdle();
     expect(turns(t)).toHaveLength(1);
+    // Waiting (its stream stays open for them), never halted.
+    expect((await t.view(id)).translation).toMatchObject({ active: true, halted: null });
+    expect((await policy(t, {})).statusCode).toBe(200);
+    t.app.meetings!.wake();
+    await t.app.meetings!.translationIdle();
+    expect(turns(t).length).toBeGreaterThan(1);
     const sh = await shown(t, id);
-    expect(sh["2.1"]).toEqual({ lang: "en", state: "failed" });
-    expect(sh["2.2"]).toEqual({ lang: "en", state: "failed" });
-    expect((await t.view(id)).translation).toMatchObject({
-      available: false,
-      halted: "meeting_translation_model",
-    });
+    expect(sh["2.1"]).toMatchObject({ text: expect.any(String) });
+    expect(sh["2.2"]).toMatchObject({ text: expect.any(String) });
+    expect((await t.view(id)).translation).toMatchObject({ active: false, halted: null });
   });
 });
 
 describe("RB3: a revoked approval's lines", () => {
-  it("a line translated before its approval was revoked says 번역 실패", async () => {
+  it("a line translated before its approval was revoked (its key replaced — RF2) says 번역 실패", async () => {
     const t = await app({ needsConnection: true });
-    connect(t);
+    const c = connect(t);
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1, 2]);
     expect((await shown(t, id))["1.0"]).toMatchObject({ text: `[en] ${TEXTS[100]}` });
-    expect((await settings(t, id, true)).statusCode).toBe(200);
+    t.app.connections!.store.update(c.personal, { secret: `sk-ant-TRANSLATER4REVOKE${"v".repeat(24)}` });
     expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", state: "failed" });
   });
 });

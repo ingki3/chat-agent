@@ -37,21 +37,6 @@ afterEach(async () => {
 const put = (t: App, id: string, targetLang: string | null) =>
   t.api(t.f.cookies.owner, "PUT", `/api/meetings/${id}/translation`, { targetLang });
 const halted = (t: App, id: string) => t.app.meetings!.get(id)!.translationHalted;
-const settings = (t: App, id: string, useShared: boolean) =>
-  t.api(t.f.cookies.owner, "PUT", `/api/conversations/${id}/settings`, { useShared });
-const policy = (t: App, o: { models?: "all" | string[] }) =>
-  t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.owner.id}/runtime-policies`, {
-    items: [
-      {
-        runtime: "claude-code",
-        allowed: true,
-        models: o.models ?? "all",
-        efforts: "all",
-        allowPersonal: true,
-        allowShared: true,
-      },
-    ],
-  });
 /** Every line id a translation turn sent (its lines and its context). */
 const sentIds = (t: { rt: Parameters<typeof turns>[0]["rt"] }) =>
   turns(t).flatMap((x) => {
@@ -106,62 +91,32 @@ describe("P1-1 (RC2): masked in the order shown — a line's words, then its tra
   });
 });
 
-describe("P1-2 (RC1): halted is for good — a later stronger reason or a restored permission changes nothing", () => {
-  it("Haiku taken away, the meeting permission taken and given back, Haiku restored: PUT 409, nothing sent", async () => {
-    const t = await app();
+describe("P1-2 (RC1, RF2): halted is for good — the pinned key replaced", () => {
+  it("its key replaced: halted(connection), every approval revoked; turning it on again 409, nothing sent", async () => {
+    const t = await app({ needsConnection: true });
+    const c = connect(t);
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1, 2]);
     const before = turns(t).length;
     expect(before).toBeGreaterThan(0);
-    expect((await policy(t, { models: ["fake-large"] })).statusCode).toBe(200);
-    expect(halted(t, id)).toBe("meeting_translation_model");
-    const url = `/api/admin/users/${t.f.users.owner.id}/skills/audio-transcription`;
-    expect((await t.api(t.f.cookies.admin, "PUT", url, { enabled: false })).statusCode).toBe(200);
-    expect((await t.api(t.f.cookies.admin, "PUT", url, { enabled: true })).statusCode).toBe(200);
-    expect((await policy(t, {})).statusCode).toBe(200);
+    t.app.connections!.store.update(c.personal, { secret: `sk-ant-TRANSLATER5KEY${"k".repeat(24)}` });
+    await feed(t, m, [3]);
+    expect(halted(t, id)).toBe("meeting_translation_connection");
+    expect(boundaries(t, id).every((b) => b.revoked !== null)).toBe(true);
     const r = await put(t, id, "en");
     expect([r.statusCode, r.json().error]).toEqual([409, "meeting_translation_unavailable"]);
-    expect(halted(t, id)).not.toBeNull();
-    // Every approval revoked with the halt.
-    expect(boundaries(t, id).every((b) => b.revoked !== null)).toBe(true);
-    if (t.app.meetings!.get(id)!.status === "recording") await upload(t, m, [3]);
-    t.app.meetings!.wake();
-    await t.app.meetings!.translationIdle();
-    expect(turns(t)).toHaveLength(before);
-  });
-});
-
-describe("P1-3 (RC1): a policy halt revokes every approval at once", () => {
-  it("halted by policy, to the shared connection (a line made there), back, policy restored: that line never goes", async () => {
-    const t = await app({ needsConnection: true });
-    connect(t);
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await feed(t, m, [1, 2]);
-    const before = turns(t).length;
-    expect((await policy(t, { models: ["fake-large"] })).statusCode).toBe(200);
-    expect(halted(t, id)).toBe("meeting_translation_model");
-    expect(boundaries(t, id).map((b) => b.revoked)).toEqual(["meeting_translation_model"]);
-    expect((await settings(t, id, true)).statusCode).toBe(200);
-    await feed(t, m, [3]);
-    expect((await settings(t, id, false)).statusCode).toBe(200);
-    expect((await policy(t, {})).statusCode).toBe(200);
-    expect((await put(t, id, "en")).statusCode).toBe(409);
+    expect((await put(t, id, null)).statusCode).toBe(409);
+    t.app.connections!.store.setTestResult(c.personal, "passed", "ok", 2);
     await feed(t, m, [4]);
     expect(turns(t)).toHaveLength(before);
-    expect(sentIds(t)).not.toContain("3.0");
-    const sh = await shown(t, id);
-    // A policy halt: what was translated stays shown, the rest 번역 실패.
-    expect(sh["1.0"]).toEqual({ lang: "en", text: `[en] ${TEXTS[100]}` });
-    expect(sh["3.0"]).toEqual({ lang: "en", state: "failed" });
   });
 });
 
-describe("P1-4 (RC1): a decided halt or revocation, not written yet, is never lifted by a PUT", () => {
-  it("the halt's write fails (A→B), a line made on B, back to A, the database healthy again: PUT 409 before the retry", async () => {
+describe("P1-4 (RC1): a decided halt, not written yet, is never lifted by a PUT", () => {
+  it("the halt's write fails (the pinned connection removed), the database healthy again: PUT 409 before the retry", async () => {
     const t = await app({ needsConnection: true });
-    connect(t);
+    const c = connect(t);
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1, 2]);
@@ -170,10 +125,9 @@ describe("P1-4 (RC1): a decided halt or revocation, not written yet, is never li
       "CREATE TEMP TRIGGER r5_fail_halt BEFORE UPDATE OF translation_halted ON meetings BEGIN SELECT RAISE(ABORT,'injected'); END",
     );
     closers.push(() => t.db.$client.exec("DROP TRIGGER IF EXISTS r5_fail_halt"));
-    expect((await settings(t, id, true)).statusCode).toBe(200);
-    expect(halted(t, id)).toBeNull();
+    t.app.connections!.store.disconnect(c.personal);
     await feed(t, m, [3]);
-    expect((await settings(t, id, false)).statusCode).toBe(200);
+    expect(halted(t, id)).toBeNull();
     t.db.$client.exec("DROP TRIGGER r5_fail_halt");
     // No pass between: the decided halt (memory) refuses it.
     const r = await put(t, id, "en");
@@ -185,7 +139,6 @@ describe("P1-4 (RC1): a decided halt or revocation, not written yet, is never li
     expect(boundaries(t, id).every((b) => b.revoked === "meeting_translation_connection")).toBe(true);
   });
 });
-
 describe("P1-5 (RC3): a restart that cut a translation halts it, whatever the minutes' state", () => {
   it("the minutes done, its last batch under way at the restart: halted(meeting_interrupted); a later registration sends nothing", async () => {
     const value = "zzSYNTHr5bootValue";
@@ -254,12 +207,14 @@ describe("P1-5 (RC3): a restart that cut a translation halts it, whatever the mi
 });
 
 describe("P2-1 (RC4): the end's newly failed lines come with `?since=`", () => {
-  it("halted by policy and ended: every piece whose lines changed is in `?since=` the version before the end", async () => {
-    const t = await app();
+  it("halted (its key replaced) and ended: every piece whose lines changed is in `?since=` the version before the end", async () => {
+    const t = await app({ needsConnection: true });
+    const c = connect(t);
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1]);
-    expect((await policy(t, { models: ["fake-large"] })).statusCode).toBe(200);
+    // RF2 (was: halted by policy — now only "not now"): the pinned key replaced halts it.
+    t.app.connections!.store.update(c.personal, { secret: `sk-ant-TRANSLATER5END${"e".repeat(24)}` });
     await upload(t, m, [2, 3, 4]);
     const f0 = await t.transcript(id);
     expect((await t.finish(m, 4)).statusCode).toBe(200);
@@ -277,7 +232,7 @@ describe("P2-1 (RC4): the end's newly failed lines come with `?since=`", () => {
   });
 });
 
-describe("P2-2 (RC4): only writes that change approvals raise the epoch — never a preview", () => {
+describe("P2-2 (RC4, RF3): a settings preview stops nothing", () => {
   it("another user's settings preview while a batch is awaited: nothing stopped, each line sent once", async () => {
     const t = await app({ hook: { translate: (x) => answer(x, [{ gate: "r5-preview" }]) } });
     closers.push(async () => releaseGate("r5-preview"));

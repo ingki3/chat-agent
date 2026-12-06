@@ -52,8 +52,8 @@ const sentOn = (t: { rt: FakeRuntime }, connectionId: string) => {
 const put = (t: App, id: string, targetLang: string | null) =>
   t.api(t.f.cookies.owner, "PUT", `/api/meetings/${id}/translation`, { targetLang });
 
-describe("P1: the meeting's own connection changed — never moved to it", () => {
-  it("공용으로 쓰기 turned on for the meeting: translation stops with the reason — for good in this meeting (RC1)", async () => {
+describe("P1 (RF1): the meeting's own settings changed — translation stays on its pinned connection", () => {
+  it("공용으로 쓰기 turned on for the meeting: translation goes on, on the personal connection pinned — never the shared one", async () => {
     const t = await app({ needsConnection: true });
     const c = connect(t);
     const m = await create(t, { targetLang: "en" });
@@ -63,38 +63,11 @@ describe("P1: the meeting's own connection changed — never moved to it", () =>
     const s = await t.api(t.f.cookies.owner, "PUT", `/api/conversations/${id}/settings`, { useShared: true });
     expect(s.statusCode, s.body).toBe(200);
     await feed(t, m, [3]);
-    expect(used(t)).toEqual([c.personal]);
-    expect((await t.view(id)).translation).toMatchObject({
-      available: false,
-      reason: "meeting_translation_connection",
-      halted: "meeting_translation_connection",
-    });
-    // RC1 (was: turned on again on the shared connection): halted is for good in this meeting — refused.
-    const again = await put(t, id, "en");
-    expect(again.statusCode).toBe(409);
-    expect(again.json()).toEqual({ error: "meeting_translation_unavailable" });
-    expect((await put(t, id, null)).statusCode).toBe(409);
-    await feed(t, m, [4]);
-    expect(used(t).filter((x) => x === c.shared)).toEqual([]);
-    // Every line of the meeting 번역 실패 (a connection halt: the translated ones too), never another connection.
-    const sh = await shown(t, id);
-    for (const l of ["1.0", "2.0", "3.0", "4.0"]) expect(sh[l]).toEqual({ lang: "en", state: "failed" });
-  });
-
-  it("a batch under way when the meeting's connection changes is stopped before its answer is stored", async () => {
-    const t = await app({
-      needsConnection: true,
-      hook: { translate: (x) => answer(x, [{ gate: "r2-conn" }]) },
-    });
-    connect(t);
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await upload(t, m, [1, 2]);
-    await inFlight(t);
-    await t.api(t.f.cookies.owner, "PUT", `/api/conversations/${id}/settings`, { useShared: true });
-    releaseGate("r2-conn");
-    await t.app.meetings!.translationIdle();
-    expect(rows(t, id)).toEqual([]);
+    // RF1 (was: halted for good): the minutes' destination is not followed — the pin stays.
+    expect(used(t).length).toBeGreaterThan(1);
+    expect(used(t).every((x) => x === c.personal)).toBe(true);
+    expect((await t.view(id)).translation).toMatchObject({ available: true, halted: null });
+    expect((await shown(t, id))["3.0"]).toMatchObject({ text: expect.any(String) });
   });
 });
 
@@ -164,28 +137,6 @@ describe("P1: a meeting ended by the switch is never sent again", () => {
     expect(JSON.stringify(rows(t, id))).not.toContain(value);
     expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}`)).not.toContain("1.0");
   });
-});
-
-describe("P2: every permission change stops a batch at once", () => {
-  for (const how of ["one skill", "the server's skill"] as const)
-    it(`${how} switched off and on again while the answer is awaited: the answer is never stored`, async () => {
-      const t = await app({ hook: { translate: (x) => answer(x, [{ gate: `r2-${how}` }]) } });
-      const m = await create(t, { targetLang: "en" });
-      await upload(t, m, [1, 2]);
-      await inFlight(t);
-      const url =
-        how === "one skill"
-          ? `/api/admin/users/${t.f.users.owner.id}/skills/audio-transcription`
-          : "/api/admin/skills/audio-transcription";
-      const off = await t.api(t.f.cookies.admin, "PUT", url, { enabled: false });
-      expect(off.statusCode, off.body).toBe(200);
-      // Stopped by the change itself (no pass runs between).
-      expect(t.app.meetings!.translationRunning()).toBe(0);
-      expect((await t.api(t.f.cookies.admin, "PUT", url, { enabled: true })).statusCode).toBe(200);
-      releaseGate(`r2-${how}`);
-      await new Promise((r) => setTimeout(r, 50));
-      expect(rows(t, m.conversation.id)).toEqual([]);
-    });
 });
 
 describe("P2: the effort a job uses is checked right before it is sent", () => {

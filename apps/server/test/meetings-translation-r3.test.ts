@@ -42,8 +42,8 @@ const put = (t: App, id: string, targetLang: string | null) =>
   t.api(t.f.cookies.owner, "PUT", `/api/meetings/${id}/translation`, { targetLang });
 const halted = (t: App, id: string) => t.app.meetings!.get(id)!.translationHalted;
 
-describe("RA1: one destination — the minutes' own decision", () => {
-  it("a meeting without settings follows the defaults as its minutes would: Codex now — nothing goes to Claude", async () => {
+describe("RA1 → RF1: the minutes' destination is not followed — translation keeps its pinned connection", () => {
+  it("a meeting without settings whose minutes would go to Codex now: translation goes on, on the pinned Claude", async () => {
     const claude = new FakeRuntime({ runTools: true, models: MODELS });
     const runtimes = new RuntimeRegistry();
     runtimes.register(claude);
@@ -67,16 +67,11 @@ describe("RA1: one destination — the minutes' own decision", () => {
       defaults: { runtime: "codex", models: { codex: { model: "fake-codex", effort: null } } },
     });
     expect(d.statusCode, d.body).toBe(200);
-    // The minutes' run would go to Codex.
-    expect(t.app.runs!.destination({ userId: t.f.users.owner.id, conversationId: id })).toMatchObject({
-      runtime: "codex",
-    });
     await feed(t, m, [3]);
-    expect(translationContexts(t)).toHaveLength(1);
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-    // Turning it on again: refused — halted is for good in this meeting (RC1; was `meeting_translation_runtime`).
-    const r = await put(t, id, "en");
-    expect([r.statusCode, r.json().error]).toEqual([409, "meeting_translation_unavailable"]);
+    // RF1 (was: halted — connection): the pinned Claude connection goes on; nothing goes to Codex.
+    expect(translationContexts(t).length).toBeGreaterThan(1);
+    expect(halted(t, id)).toBeNull();
+    expect((await shown(t, id))["3.0"]).toMatchObject({ text: expect.any(String) });
   });
 });
 
@@ -199,104 +194,6 @@ describe("RA5: a read masks the rows it returns", () => {
     const tr = await t.transcript(id);
     // (was: the translations alone joined held it — 2.0's own words lie between them as shown, so no mask is due.)
     expect(joinedDisplay(tr)).not.toContain(value);
-  });
-});
-
-describe("RA3: one approval epoch", () => {
-  it("the meeting's connection changed and changed back while the answer was awaited: that answer is not stored", async () => {
-    let n = 0;
-    const t = await app({
-      needsConnection: true,
-      hook: {
-        translate: (x) =>
-          ++n === 1 ? [{ gate: "r3-aba" }, ...answerWith(x, { "1.0": "[first]" })] : answer(x),
-      },
-    });
-    connect(t);
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await upload(t, m, [1, 2]);
-    await inFlight(t);
-    const settings = (useShared: boolean) =>
-      t.api(t.f.cookies.owner, "PUT", `/api/conversations/${id}/settings`, { useShared });
-    expect((await settings(true)).statusCode).toBe(200);
-    expect((await settings(false)).statusCode).toBe(200);
-    releaseGate("r3-aba");
-    t.app.meetings!.wake();
-    await t.app.meetings!.translationIdle();
-    // The change to the shared connection halted it at once (RA2) — back again, it stays halted until turned on;
-    // the answer begun before the changes is never stored.
-    expect(halted(t, id)).toBe("meeting_translation_connection");
-    expect(rows(t, id)).toEqual([]);
-    expect(turns(t)).toHaveLength(1);
-  });
-
-  it("a change that leaves the destination as it was still drops the batch begun before it; a new batch translates", async () => {
-    let n = 0;
-    const t = await app({
-      hook: {
-        translate: (x) =>
-          ++n === 1 ? [{ gate: "r3-epoch" }, ...answerWith(x, { "1.0": "[first]" })] : answer(x),
-      },
-    });
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    await upload(t, m, [1, 2]);
-    await inFlight(t);
-    // The admin saves the same runtime policy again (the destination unchanged): the epoch goes up all the same.
-    const p = await t.api(
-      t.f.cookies.admin,
-      "PUT",
-      `/api/admin/users/${t.f.users.owner.id}/runtime-policies`,
-      {
-        items: [
-          {
-            runtime: "claude-code",
-            allowed: true,
-            models: "all",
-            efforts: "all",
-            allowPersonal: true,
-            allowShared: true,
-          },
-        ],
-      },
-    );
-    expect(p.statusCode, p.body).toBe(200);
-    expect(t.app.meetings!.translationRunning()).toBe(0);
-    releaseGate("r3-epoch");
-    t.app.meetings!.wake();
-    await t.app.meetings!.translationIdle();
-    expect(JSON.stringify(rows(t, id))).not.toContain("[first]");
-    expect(rows(t, id).map((r) => r.status)).toEqual(["done", "done"]);
-    expect(turns(t)).toHaveLength(2);
-    expect(halted(t, id)).toBeNull();
-  });
-
-  it("a kept answer (its write failed) is dropped when a permission is taken back and given back", async () => {
-    let n = 0;
-    const t = await app({
-      backoffMs: 1000,
-      hook: {
-        translate: (x) => (++n === 1 ? answerWith(x, { "1.0": "[first]", "2.0": "[first]" }) : answer(x)),
-      },
-    });
-    const m = await create(t, { targetLang: "en" });
-    const id = m.conversation.id;
-    t.db.$client.exec(
-      "CREATE TEMP TRIGGER r3_fail_tr BEFORE INSERT ON meeting_translations BEGIN SELECT RAISE(ABORT,'injected'); END",
-    );
-    closers.push(() => t.db.$client.exec("DROP TRIGGER IF EXISTS r3_fail_tr"));
-    await feed(t, m, [1, 2]);
-    expect(t.app.meetings!.translationTracked().unsaved).toBe(1);
-    const url = `/api/admin/users/${t.f.users.owner.id}/skills/audio-transcription`;
-    expect((await t.api(t.f.cookies.admin, "PUT", url, { enabled: false })).statusCode).toBe(200);
-    expect(t.app.meetings!.translationTracked().unsaved).toBe(0);
-    expect((await t.api(t.f.cookies.admin, "PUT", url, { enabled: true })).statusCode).toBe(200);
-    t.db.$client.exec("DROP TRIGGER r3_fail_tr");
-    t.clock.t += 5000;
-    t.app.meetings!.wake();
-    await t.app.meetings!.translationIdle();
-    expect(JSON.stringify(rows(t, id))).not.toContain("[first]");
   });
 });
 

@@ -221,7 +221,7 @@ describe("P1: one check right before a send and right before a write", () => {
     expect(rows(t, m.conversation.id)).toEqual([]);
   });
 
-  it("the admin takes 회의록 모드's permission back while the answer is awaited: the batch stops at once", async () => {
+  it("the admin takes 회의록 모드's permission back while the answer is awaited: its answer is never stored (RF2)", async () => {
     const t = await app({ hook: { translate: (x) => answer(x, [{ gate: "r1-skill" }]) } });
     const m = await create(t, { targetLang: "en" });
     await upload(t, m, [1, 2]);
@@ -231,8 +231,7 @@ describe("P1: one check right before a send and right before a write", () => {
       skills: ["python-scratchpad"],
     });
     expect(r.statusCode, r.body).toBe(200);
-    // Stopped by the permission change itself (no tick runs in these tests).
-    await vi.waitFor(() => expect(t.app.meetings!.translationRunning()).toBe(0));
+    // RF2 (was: stopped by the permission change's event at once): the check inside the answer's write refuses it.
     releaseGate("r1-skill");
     await t.app.meetings!.translationIdle();
     expect(rows(t, m.conversation.id)).toEqual([]);

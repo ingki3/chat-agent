@@ -370,7 +370,7 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   await expect(target).toHaveValue("");
   await expect(target).toBeEnabled();
   await expect(start.getByTestId("meeting-translation-notice")).toContainText(
-    "번역을 켜면 대본이 회의록과 같은 Claude 연결로 전송돼요",
+    "번역을 켜면 대본이 지금 선택된 Claude 연결로 전송돼요",
   );
   await target.selectOption("en");
   await start.getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
