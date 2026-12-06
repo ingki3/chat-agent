@@ -112,33 +112,44 @@ describe("the framer: 16 kHz s16 on the recorder's pieces", () => {
   });
 });
 
+/**
+ * The real processor (public/meeting-live-tap.js) on a fake worklet scope: `scope.currentFrame` is the context's frame,
+ * and what it posts goes to `posted` and to `onPost` (a sender's node, PR #293 r8).
+ */
+function loadTap(onPost?: (m: { frame: number; data: Float32Array }) => void) {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const src = fs.readFileSync(path.join(here, "../public/meeting-live-tap.js"), "utf8");
+  const scope = { currentFrame: 0 };
+  let Proc:
+    | (new () => {
+        process(i: Float32Array[][]): boolean;
+        port: { onmessage?: (e: { data: unknown }) => void };
+      })
+    | undefined;
+  const posted: { frame: number; data: Float32Array }[] = [];
+  class AudioWorkletProcessor {
+    port = {
+      onmessage: undefined as undefined | ((e: { data: unknown }) => void),
+      postMessage: (m: { frame: number; data: Float32Array }) => {
+        posted.push(m);
+        onPost?.(m);
+      },
+    };
+  }
+  new Function("AudioWorkletProcessor", "registerProcessor", "scope", `with (scope) { ${src} }`)(
+    AudioWorkletProcessor,
+    (name: string, c: typeof Proc) => {
+      expect(name).toBe("meeting-live-tap");
+      Proc = c;
+    },
+    scope,
+  );
+  return { p: new Proc!(), scope, posted };
+}
+
 describe("the worklet processor (public/meeting-live-tap.js)", () => {
   it("copies its one channel into blocks stamped with their first frame; a jump ends a block; stop ends it", () => {
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const src = fs.readFileSync(path.join(here, "../public/meeting-live-tap.js"), "utf8");
-    const scope = { currentFrame: 0 };
-    let Proc:
-      | (new () => {
-          process(i: Float32Array[][]): boolean;
-          port: { onmessage?: (e: { data: unknown }) => void };
-        })
-      | undefined;
-    const posted: { frame: number; data: Float32Array }[] = [];
-    class AudioWorkletProcessor {
-      port = {
-        onmessage: undefined as undefined | ((e: { data: unknown }) => void),
-        postMessage: (m: { frame: number; data: Float32Array }) => posted.push(m),
-      };
-    }
-    new Function("AudioWorkletProcessor", "registerProcessor", "scope", `with (scope) { ${src} }`)(
-      AudioWorkletProcessor,
-      (name: string, c: typeof Proc) => {
-        expect(name).toBe("meeting-live-tap");
-        Proc = c;
-      },
-      scope,
-    );
-    const p = new Proc!();
+    const { p, scope, posted } = loadTap();
     const q = (v: number) => [[Float32Array.from({ length: 128 }, () => v)]];
     for (let k = 0; k < 40; k++) {
       scope.currentFrame = k * 128;
@@ -317,6 +328,7 @@ describe("the sender", () => {
       // Half a second more (output samples 32,000–40,000 being built), then the context stops; its clock stands still,
       // so the next block continues the frames.
       a.nodes[0]!.port.onmessage!({ data: { frame: 96_000, data: ramp(24_000, 0.2) } });
+      a.ctxs[0]!.currentTime = 120_000 / 48_000;
       ctx.become(state);
       ctx.become("running");
       a.second(120_000);
@@ -330,6 +342,51 @@ describe("the sender", () => {
       expect(sent.slice(0, first).every((x) => x.at + x.n <= 32_000)).toBe(true);
       s.stop();
       expect(ctx.listeners.size).toBe(0);
+    }
+  });
+
+  it("PR #293 r8: the real worklet holds sound from before the context stopped — none of it in the first frame after", async () => {
+    for (const state of ["suspended", "interrupted"]) {
+      const sent: { at: number; pcm: Int16Array; reset?: boolean }[] = [];
+      const { s, a } = await make(async (f) => {
+        const x = f as { at: number; pcm: Int16Array; reset?: boolean };
+        sent.push({ at: x.at, pcm: x.pcm, ...(x.reset ? { reset: true } : {}) });
+      });
+      const ctx = a.ctxs[0]!;
+      // The real processor, its posts to the sender's node; 48 kHz in render quanta of 128 frames.
+      const { p, scope, posted } = loadTap((m) => a.nodes[0]!.port.onmessage!({ data: m }));
+      const quantum = (v: number) => {
+        p.process([[Float32Array.from({ length: 128 }, () => v)]]);
+        scope.currentFrame += 128;
+      };
+      // Before: positive sound to frame 53,120 (the review's case) — 12 blocks of 4096 posted, 3,968 frames kept.
+      while (scope.currentFrame < 53_120) quantum(0.5);
+      expect(posted).toHaveLength(12);
+      ctx.currentTime = 53_120 / 48_000;
+      (ctx as unknown as { become: (s: string) => void }).become(state);
+      (ctx as unknown as { become: (s: string) => void }).become("running");
+      // After: the clock stood still — the frames go on from 53,120; negative sound for two seconds.
+      while (scope.currentFrame < 53_120 + 96_000) quantum(-0.25);
+      await waitFor(() => sent.some((x) => x.reset), `a frame after ${state}`);
+      await new Promise((r) => setTimeout(r, 10));
+      // The worklet's block across the stop did hold both sides (frames 49,152–53,119 then the sound after).
+      expect(posted[12]!.frame).toBe(49_152);
+      expect(posted[12]!.data.slice(0, 3968).every((v) => v === 0.5)).toBe(true);
+      expect(posted[12]!.data[3968]).toBe(-0.25);
+      // The first frame after it says `reset` and starts at the first whole output sample at or after the stop — 17,707
+      // (not 16,384, the block's start) — with not one sample of the sound before (all of it ≤ 0; before, > 0).
+      const first = sent.findIndex((x) => x.reset);
+      expect(sent[first]!.at).toBe(17_707);
+      expect(sent[first]!.pcm.length).toBeGreaterThan(0);
+      expect(sent[first]!.pcm.every((v) => v <= 0)).toBe(true);
+      expect(sent.filter((x) => x.reset)).toHaveLength(1);
+      // Before it, only sound from before the stop, all of it sent before it ended (to 16,000: the rest was being built).
+      expect(
+        sent.slice(0, first).every((x) => x.at + x.pcm.length <= 17_707 && x.pcm.every((v) => v >= 0)),
+      ).toBe(true);
+      // After it, only sound from after.
+      expect(sent.slice(first).every((x) => x.pcm.every((v) => v <= 0))).toBe(true);
+      s.stop();
     }
   });
 
