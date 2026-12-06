@@ -58,6 +58,8 @@ function fakeLive() {
     answer: undefined as ((n: number, seconds: number) => LiveAnswer) | undefined,
     /** A stop whose exit is not seen within the deadline: `exited()` waits for this. */
     exitGate: undefined as Promise<void> | undefined,
+    /** A request that throws instead of answering (PR #293 r8: never expected of the real one). */
+    rejects: false,
   };
   const factory: LiveWorkerFactory = ({ gen, dir }) => {
     const w: (typeof st.workers)[number] = { gen, dir, up: false, stopped: false };
@@ -78,6 +80,7 @@ function fakeLive() {
         const seconds = (pcm?.length ?? 0) / (RATE * 2);
         st.calls.push({ gen, seconds, wav, existed: !!pcm });
         if (st.callGate) await Promise.race([st.callGate, kill]);
+        if (st.rejects) throw new Error("unexpected");
         if (w.stopped) return { ok: false, code: "exit" };
         const a = st.answer?.(st.calls.length, seconds) ?? {
           ok: true as const,
@@ -1134,5 +1137,79 @@ describe("PR #293 r7", () => {
       await t.tick();
       expect(t.live.st.workers, String(at)).toHaveLength(starts);
     }
+  });
+});
+
+describe("PR #293 r8", () => {
+  it("a request that throws: its WAV removed all the same, the worker's failure (`live_protocol`) — stopped, the backoff counted", async () => {
+    const t = await setup({ limits: { pieceSeconds: 600 } });
+    const m = await t.create();
+    await t.speak(m, 1, 0, 4);
+    t.live.st.rejects = true;
+    const fails = () =>
+      t.log.join("").match(/"meetingCode":"live_protocol"[^\n]*"msg":"meeting\.live_failed"/g) ?? [];
+    await t.tick(); // start
+    await t.tick(); // call → throws
+    expect(t.live.st.calls).toHaveLength(1);
+    expect(t.live.st.calls[0]!.existed).toBe(true);
+    expect(fs.existsSync(t.live.st.calls[0]!.wav)).toBe(false);
+    expect(fails()).toHaveLength(1);
+    expect(t.live.st.workers[0]!.stopped).toBe(true);
+    const svc = t.svc as unknown as { liveLeftWavs: Set<string> };
+    expect(svc.liveLeftWavs.size).toBe(0);
+    // Within the backoff (2 s): no new start.
+    t.clock.t += 1000;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
+    // After it: started again; a second throw — that WAV removed too, the count goes on.
+    t.clock.t += 1001;
+    await t.speak(m, 1, 4, 1);
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(2);
+    await t.tick();
+    expect(t.live.st.calls).toHaveLength(2);
+    expect(t.live.st.calls.map((c) => fs.existsSync(c.wav))).toEqual([false, false]);
+    expect(fails()).toHaveLength(2);
+    expect(t.log.join("")).toMatch(/"meetingCode":"live_protocol","count":2,"msg":"meeting\.live_failed"/);
+    expect(svc.liveLeftWavs.size).toBe(0);
+    // A call that answers again: lines shown, the count back to none.
+    t.live.st.rejects = false;
+    t.clock.t += 4001;
+    await t.speak(m, 1, 5, 1);
+    await t.tick();
+    await t.tick();
+    expect(t.svc.provisionalFor(m.conversation.id)?.lines.length).toBeGreaterThan(0);
+  });
+
+  it('the due time before the first frame unreadable: that tick starts nothing (not "not protected"); the next reads it again', async () => {
+    const t = await setup();
+    const began = t.clock.t;
+    await t.create();
+    const svc = t.svc as unknown as { get: (id: string) => unknown };
+    const real = svc.get.bind(t.svc);
+    let fail = 0;
+    // Only the due time's reading fails (the meeting read from `liveDueBeforeSound`); every other reading works.
+    const read = vi.spyOn(svc, "get").mockImplementation((id: string) => {
+      if (fail > 0 && (new Error().stack ?? "").includes("liveDueBeforeSound")) {
+        fail--;
+        throw new Error("database busy");
+      }
+      return real(id);
+    });
+    // At a piece's very due time (protected): unreadable once — still nothing (it used to start the warm-up here).
+    t.clock.t = began + 30_000;
+    fail = 1;
+    await t.tick();
+    expect(fail).toBe(0);
+    expect(t.live.st.workers).toHaveLength(0);
+    // A moment after (not protected), unreadable once: this tick is left; the next one reads it and starts.
+    t.clock.t = began + 30_001;
+    fail = 1;
+    await t.tick();
+    expect(fail).toBe(0);
+    expect(t.live.st.workers).toHaveLength(0);
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
+    read.mockRestore();
   });
 });
