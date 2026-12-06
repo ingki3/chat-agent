@@ -176,6 +176,8 @@ export const HALLUCINATED_PHRASES: readonly string[] = [
   "구독 좋아요 알림 설정 부탁드립니다",
   "좋아요와 구독 부탁드립니다",
   "안녕히 계세요",
+  // ① measurement: Whisper's answer to a noisy tail (Korean and kana in one word).
+  "요ぜ",
 ];
 
 /** Letters and digits only (spaces, punctuation and symbols removed), lower case. */
@@ -186,37 +188,38 @@ const normalize = (s: string) =>
     .toLowerCase();
 const PHRASES = [...new Set(HALLUCINATED_PHRASES.map(normalize))].sort((a, b) => b.length - a.length);
 
-/** The text is made of known phrases only (any number, in any order). */
+/**
+ * The text is made of known phrases only (any number, in any order — PR #293 r4: consumed to its end, however often a
+ * phrase repeats; every match shortens it, so this ends).
+ */
 function onlyPhrases(text: string): boolean {
   let left = normalize(text);
-  if (!left) return true;
-  for (let guard = 0; left && guard < 100; guard++) {
+  while (left) {
     const p = PHRASES.find((x) => left.startsWith(x));
     if (!p) return false;
     left = left.slice(p.length);
   }
-  return !left;
+  return true;
 }
 
 /**
- * Not in the meeting's own writing (RT5): for Korean, letters of another script only (neither Hangul nor Latin — Latin
- * words are said in meetings), or any kana at all (never in Korean speech: Whisper's "요ぜ").
+ * Not in the meeting's own writing (RT5): for Korean, letters of another script only — neither Hangul nor Latin (Latin
+ * words are said in meetings). A Korean sentence with a foreign word in it ("さくら입니다") is Korean.
  */
 function foreignScript(text: string, language: string | null): boolean {
   if (language !== "ko") return false;
-  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return true;
   const letters = text.match(/\p{L}/gu) ?? [];
   return letters.length > 0 && !letters.some((c) => /[\p{Script=Hangul}\p{Script=Latin}]/u.test(c));
 }
 
 /**
- * One call's result is not shown (RT5, the correctness rule for hallucinations — the speech check before a call only
- * saves calls): its text, all segments together, is only known hallucinated phrases, or not in the meeting's writing.
- * A phrase said with other words stays; the confirmed transcript never passes through this.
+ * One segment is not shown (RT5, the correctness rule for hallucinations — the speech check before a call only saves
+ * calls; PR #293 r4: judged segment by segment, so the Korean sentences of the same answer stay): its text is only known
+ * hallucinated phrases, or not in the meeting's writing. A phrase said with other words stays; the confirmed transcript
+ * never passes through this.
  */
-export function hallucinated(texts: readonly string[], language: string | null): boolean {
-  const all = texts.join(" ");
-  return onlyPhrases(all) || foreignScript(all, language);
+export function hallucinated(text: string, language: string | null): boolean {
+  return onlyPhrases(text) || foreignScript(text, language);
 }
 
 // ---- the tail (RT1–RT4: coarse and simple — provisional lines are shown only, and replaced) ----
@@ -381,7 +384,9 @@ export class LiveTail {
     )
       return undefined;
     const from = Math.max(runFrom, runTo - LIVE.windowMs * SAMPLES_PER_MS);
-    const window = Buffer.concat(this.chunks.map((c) => c.pcm)).subarray((from - runFrom) * 2);
+    // Only the chunks the window reaches, copied once (PR #293 r4: never the whole held run); the input is a view of it.
+    const reach = this.chunks.filter((c) => c.at + (c.pcm.length >> 1) > from);
+    const window = Buffer.concat(reach.map((c) => c.pcm)).subarray((from - reach[0]!.at) * 2);
     const sp = speechIn(window);
     if (sp.voicedMs < GUARD_MIN_VOICED_MS) return undefined;
     if (
@@ -398,7 +403,7 @@ export class LiveTail {
       from,
       to: from + sp.keep,
       pieces,
-      pcm: Buffer.from(window.subarray(0, sp.keep * 2)),
+      pcm: window.subarray(0, sp.keep * 2),
       inputMs: sp.keep / SAMPLES_PER_MS,
       rawEnd: runTo,
     };
@@ -406,8 +411,9 @@ export class LiveTail {
 
   /**
    * A call's answer (once the service checked it may still be shown): `stale` when a reset or a discard came meanwhile
-   * (`gen`); `filtered` when it is hallucinated (RT5: nothing of it shown, the lines as they were); else `shown` — its
-   * lines (those not in a piece confirmed meanwhile) replace every line not ending before its window (RT4).
+   * (`gen`); `filtered` when every segment of it is hallucinated (RT5: nothing of it shown, the lines as they were);
+   * else `shown` — its lines (its segments not hallucinated, not in a piece confirmed meanwhile) replace every line not
+   * ending before its window (RT4).
    */
   apply(
     plan: LivePlan,
@@ -417,15 +423,10 @@ export class LiveTail {
     if (plan.gen !== this.gen) return "stale";
     this.calledRaw = Math.max(this.calledRaw ?? 0, plan.rawEnd);
     this.calledInput = Math.max(this.calledInput ?? 0, plan.to);
-    const kept = keptSegments(segments, plan.inputMs);
-    if (
-      kept.length &&
-      hallucinated(
-        kept.map((s) => s.text),
-        language,
-      )
-    )
-      return "filtered";
+    const all = keptSegments(segments, plan.inputMs);
+    const kept = all.filter((s) => !hallucinated(s.text, language));
+    // Every segment hallucinated: nothing of it shown, the lines as they were (the call still counts as done).
+    if (all.length && !kept.length) return "filtered";
     const fresh: LiveLine[] = [];
     for (const s of kept) {
       const from = plan.from + Math.round(s.start * RATE);

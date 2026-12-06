@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
@@ -23,6 +25,66 @@ import { LIVE, type RawSegment } from "./provisional.js";
  */
 
 export const LIVE_ENTRY = path.join(AUDIO_DIR, "live.py");
+/** The environment variable carrying the server's pid to live.py (its parent watch). */
+export const LIVE_PARENT_ENV = "AGENTLEE_LIVE_PARENT";
+/** In a generation's folder (the server's, never the worker's to write): the worker's pid, for a later start to reap. */
+export const LIVE_OWNER_FILE = "owner.json";
+
+/**
+ * A worker a server that went away left running (PR #293 r4 — the server side of the parent watch, which a decode
+ * holding Python's lock could delay): at start, before the sweep, every generation folder's `owner.json` names a pid;
+ * that process is killed with its group only when it is still ours — the leader of its own group (it was started
+ * `detached`) running `live.py` (its command line, read with `ps`). Never by a name pattern. Returns the pids killed.
+ */
+export function reapLeftWorkers(
+  scratch: string,
+  deps: {
+    ps?: (pid: number) => { pgid: number; command: string } | undefined;
+    kill?: (pgid: number) => void;
+  } = {},
+): number[] {
+  const ps =
+    deps.ps ??
+    ((pid: number) => {
+      const r = spawnSync("/bin/ps", ["-o", "pgid=,command=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 2000,
+        env: {},
+      });
+      const m = /^\s*(\d+)\s+(.*)$/s.exec(r.stdout ?? "");
+      return m ? { pgid: Number(m[1]), command: m[2]!.trim() } : undefined;
+    });
+  const kill = deps.kill ?? ((pgid: number) => process.kill(-pgid, "SIGKILL"));
+  const killed: number[] = [];
+  let names: string[];
+  try {
+    names = fs.readdirSync(scratch).filter((n) => n.startsWith("live-"));
+  } catch {
+    return killed;
+  }
+  for (const n of names) {
+    try {
+      const file = path.join(scratch, n, LIVE_OWNER_FILE);
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      let raw: string;
+      try {
+        if (!fs.fstatSync(fd).isFile()) continue;
+        raw = fs.readFileSync(fd, "utf8").slice(0, 1000);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const pid = Number((JSON.parse(raw) as { pid?: unknown }).pid);
+      if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) continue;
+      const p = ps(pid);
+      if (!p || p.pgid !== pid || !p.command.includes(LIVE_ENTRY)) continue;
+      kill(pid);
+      killed.push(pid);
+    } catch {
+      // no owner file, not ours, already gone: nothing to reap
+    }
+  }
+  return killed;
+}
 
 export type LiveAnswer =
   | { ok: true; segments: RawSegment[]; secs: number }
@@ -57,7 +119,8 @@ export function liveWorkerOptions(env: AudioEnv, dir: string): SpawnIsolatedOpti
     // -I: no PYTHON* variables, no user site, no script folder on sys.path. -S: no site-packages. -B: no .pyc.
     args: ["-I", "-S", "-B", LIVE_ENTRY],
     cwd: f.py,
-    env: modelsEnvVars(dir),
+    // The server's pid (PR #293 r4): live.py watches it from its first line on — a server already gone is seen too.
+    env: { ...modelsEnvVars(dir), [LIVE_PARENT_ENV]: String(process.pid) },
     read: [f.in],
     write: [f.py],
     trusted: [runtime.root, AUDIO_DIR, packages, models.stt],
@@ -194,6 +257,17 @@ class ProcessLiveWorker implements LiveWorker {
       return false;
     }
     this.child = child;
+    // Who it is, for a later start to reap should this server go away first (owner-only, in the server's part).
+    try {
+      if (child.pid)
+        fs.writeFileSync(
+          path.join(this.dir, LIVE_OWNER_FILE),
+          JSON.stringify({ pid: child.pid, entry: LIVE_ENTRY }),
+          { mode: 0o600 },
+        );
+    } catch {
+      // the reaping is a safety net; the worker runs without it
+    }
     // Only the process's own exit is its end (PR #293 r2): an `error` after it started (a signal that could not be sent)
     // is not — only one without a process (it never started) is.
     child.on("exit", () => this.gone());

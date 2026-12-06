@@ -39,7 +39,9 @@ export const MEETING_LIVE_RESET_HEADER = "x-live-reset";
  * The live route's own refusals (beside the meeting's codes it shares — `meeting_disabled`, `meeting_not_recording`,
  * `meeting_session_mismatch`, …): a frame that is not one (`meeting_live_frame`), out of order (`meeting_live_order`),
  * too many or too much (`meeting_live_rate`), the server's budget for them full (`meeting_live_busy`), provisional lines
- * turned off for this meeting (`meeting_live_off`, after repeated failures — the recording goes on).
+ * turned off for this meeting (`meeting_live_off`, after repeated failures — the recording goes on), a piece further
+ * than the server's received pieces allow yet (`meeting_live_ahead`: their uploads are late — this frame only, the tab
+ * goes on sending).
  */
 export const MEETING_LIVE_CODES = [
   "meeting_live_frame",
@@ -47,6 +49,7 @@ export const MEETING_LIVE_CODES = [
   "meeting_live_rate",
   "meeting_live_busy",
   "meeting_live_off",
+  "meeting_live_ahead",
 ] as const;
 export type MeetingLiveCode = (typeof MEETING_LIVE_CODES)[number];
 
@@ -68,4 +71,5 @@ export const MEETING_LIVE_LOG_CODES = [
   "live_error",
   "live_stop_unconfirmed",
   "live_wav",
+  "live_reaped",
 ] as const;

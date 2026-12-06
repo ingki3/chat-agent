@@ -19,9 +19,11 @@
 # words). Decoding: temperature 0 only (no fallback — measured to invent words on short tails), no conditioning on
 # the previous window.
 #
-# The parent watch (PR #293 r3): a thread of its own, apart from the model, checks the parent every quarter second; once
-# the server is gone (this process handed to another parent) it leaves at once — even in the middle of a decode that
-# never returns, when end of input would never be read.
+# The parent watch (PR #293 r3–r4): a thread of its own, apart from the model, checks every quarter second that its
+# parent is still the server whose pid it was given (AGENTLEE_LIVE_PARENT — so a server gone even before the watch began
+# is seen); once it is not, it leaves at once — in the middle of a decode that never returns too, when end of input would
+# never be read. A decode holding Python's lock delays it: the server's next start reaps such a worker itself
+# (owner.json in its generation folder, meetings/live-worker.ts).
 import json
 import os
 import sys
@@ -73,13 +75,18 @@ def decode(model, wav, language):
 
 def watch_parent(ppid, interval=0.25, leave=os._exit):
     while True:
-        time.sleep(interval)
         if os.getppid() != ppid:
             leave(0)
+        time.sleep(interval)
 
 
-def start_watch(interval=0.25):
-    t = threading.Thread(target=watch_parent, args=(os.getppid(), interval), daemon=True)
+def start_watch(interval=0.25, ppid=None):
+    if ppid is None:
+        try:
+            ppid = int(os.environ.get("AGENTLEE_LIVE_PARENT", ""))
+        except ValueError:
+            ppid = os.getppid()
+    t = threading.Thread(target=watch_parent, args=(ppid, interval), daemon=True)
     t.start()
     return t
 
