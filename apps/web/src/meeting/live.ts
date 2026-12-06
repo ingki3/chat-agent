@@ -173,7 +173,10 @@ export type LiveTapEnv = {
   now?: () => number;
 };
 
-/** Refusals that end the provisional lines for this recording (Q8): no retry. `meeting_live_order` only drops a frame. */
+/**
+ * Refusals that end the provisional lines for this recording (Q8): no retry. `meeting_live_order` and
+ * `meeting_live_ahead` (the server has not got the pieces before it yet — PR #293 r4) only drop that frame.
+ */
 const PERMANENT = new Set([400, 401, 403, 404, 409, 413, 415]);
 /** One frame's request at most this long. */
 const REQUEST_MS = 5000;
@@ -277,7 +280,7 @@ export class LiveSender {
           if (this.stopped) return;
           const status = (e as { status?: unknown }).status;
           const code = (e as { code?: unknown }).code;
-          if (code === "meeting_live_order") continue;
+          if (code === "meeting_live_order" || code === "meeting_live_ahead") continue;
           if (typeof status === "number" && PERMANENT.has(status)) return this.stop();
           // The network, a busy server, too many: wait, dropping what comes meanwhile.
           this.pausedUntil = this.now + BACKOFF_MS[Math.min(this.failures, BACKOFF_MS.length - 1)]!;
