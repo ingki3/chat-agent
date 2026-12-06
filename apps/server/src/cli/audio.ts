@@ -7,19 +7,70 @@ import { audioState, installAudioModels, installAudioPackages } from "../audio/p
 import { sandboxedAudioRunner, workFolders } from "../audio/runner.js";
 import { makeAudioWorkdir } from "../audio/service.js";
 import { removeTree } from "../python/service.js";
+import { sandboxedLiveWorker } from "../meetings/live-worker.js";
+import { LIVE } from "../meetings/provisional.js";
+import { wavOf } from "../meetings/pcm.js";
 
 /**
  * `pnpm audio:install` installs what `audio_transcribe` (#173) runs: the pinned packages (requirements.lock) for
  * SKILL_PYTHON into `<DATA_DIR>/audio-packages/`, and the pinned model weights (models.json: repo, commit, sizes,
  * SHA-256) into `<DATA_DIR>/audio-models/`. The only network the feature ever uses for itself (PyPI, Hugging Face),
  * from this command only. `pnpm audio:status` shows what the server would offer; `pnpm audio:check` runs the real
- * sandboxed steps once on a synthetic tone (ffmpeg, the diarizer, Whisper — Metal inside the sandbox) and prints
- * the outcome of each step, never any content. Restart the server afterwards.
+ * sandboxed steps once on a synthetic tone (ffmpeg, the diarizer, Whisper — Metal inside the sandbox) and, #286, the
+ * resident provisional worker (its start and warm-up, two requests within the production budget, its stop), and
+ * prints the outcome and time of each step, never any content. Restart the server afterwards.
  */
 const config = loadConfig();
 const [cmd] = process.argv.slice(2);
 
 const state = () => audioState(config.skillPython, config.dataDir, config.audioFfmpeg);
+
+/** 16 kHz mono s16 samples of a quiet tone. */
+function tonePcm(seconds: number): Buffer {
+  const n = seconds * 16000;
+  const pcm = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++)
+    pcm.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / 16000) * 3000), i * 2);
+  return pcm;
+}
+
+/**
+ * #286: the resident provisional worker as the server runs it — its generation folder (`in/` for the tails, `py/` its
+ * HOME), started and warmed up, two requests in a row within the production budget, then stopped (its exit waited for).
+ */
+async function liveCheck(
+  env: Extract<ReturnType<typeof state>, { state: "available" }>["env"],
+  workdir: string,
+) {
+  const dir = path.join(workdir, "live");
+  const f = workFolders(dir);
+  fs.mkdirSync(f.in, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(f.py, "tmp"), { recursive: true, mode: 0o700 });
+  const warm = path.join(f.in, "warm.wav");
+  fs.writeFileSync(warm, wavOf(tonePcm(2)), { mode: 0o600 });
+  const worker = sandboxedLiveWorker()({ env, gen: 1, dir, warm });
+  let t = Date.now();
+  const up = await worker.start();
+  console.log(
+    `live worker start + warm-up (Whisper resident, sandbox + Metal): ${up ? "ok" : "failed"} — ${Date.now() - t} ms`,
+  );
+  let ok = up;
+  for (let i = 1; up && i <= 2; i++) {
+    const wav = path.join(f.in, `tail-${i}.wav`);
+    fs.writeFileSync(wav, wavOf(tonePcm(4)), { mode: 0o600 });
+    t = Date.now();
+    const a = await worker.request(wav, "ko", LIVE.budgetMs);
+    console.log(
+      `live request ${i} (budget ${LIVE.budgetMs} ms): ${a.ok ? "ok" : a.code} — ${Date.now() - t} ms`,
+    );
+    fs.rmSync(wav, { force: true });
+    ok &&= a.ok;
+  }
+  t = Date.now();
+  await worker.stop();
+  console.log(`live worker stop: ${worker.alive() ? "still running" : "ok"} — ${Date.now() - t} ms`);
+  return ok && !worker.alive();
+}
 
 /** A 16-bit mono PCM WAV of a quiet tone (seconds at `rate`). */
 function toneWav(seconds: number, rate = 44100): Buffer {
@@ -90,7 +141,8 @@ if (cmd === "install") {
       t = Date.now();
       const w = await runner.transcribe(job);
       console.log(`transcribe (Whisper, sandbox + Metal): ${w.ok ? "ok" : w.code} — ${Date.now() - t} ms`);
-      ok = d.ok && w.ok;
+      const live = await liveCheck(s.env, workdir);
+      ok = d.ok && w.ok && live;
     }
   } finally {
     removeTree(workdir);
