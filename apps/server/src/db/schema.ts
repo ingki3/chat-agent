@@ -2038,10 +2038,11 @@ export const meetings = sqliteTable(
     /** That connection's credential version when it was approved (`credentialBaseVersion` rule: a replaced key is not it). */
     translationCredentialVersion: integer("translation_credential_version"),
     /**
-     * Why this meeting's translation stopped (PR #289 replan RA4), a fixed code — or null. For good: a stop (its code:
-     * the user's, the switch, a restart, a permission taken back) or a pass ended by the switch or a restart — no
-     * path clears it (회의록 다시 만들기 neither). `meeting_translation_connection`: its approval no longer matches
-     * where the meeting's runs go — cleared only by turning translation on again. Failed minutes are not a reason.
+     * Why this meeting's translation stopped (PR #289 replan RA4, RC1), a fixed code — or null. For good in this
+     * meeting, whatever the reason: a stop (its code: the user's, the switch, a restart, a permission taken back), a
+     * pass ended by the switch or a restart, its approval no longer where its runs go (`meeting_translation_connection`)
+     * or Haiku not allowed there (`meeting_translation_model`) — no path clears it (turning it on again neither,
+     * 회의록 다시 만들기 neither). Failed minutes are not a reason.
      */
     translationHalted: text("translation_halted"),
   },
@@ -2111,7 +2112,8 @@ export const meetingTranslationTargets = sqliteTable(
     targetLang: text("target_lang", { enum: ["ko", "en", "ja", "zh"] }),
     /**
      * The connection approved for these lines when this target was set (PR #289 r2): they go on it or not at all —
-     * a later approval (turned on again on another) covers only the lines after its own boundary. Null: none needed.
+     * a later approval (turned on again after its owner turned it off — RD1) covers only the lines after its own
+     * boundary. Null: none needed.
      */
     connectionId: text("connection_id"),
     /** Its credential version then (RA2): a key replaced since is not this approval. */

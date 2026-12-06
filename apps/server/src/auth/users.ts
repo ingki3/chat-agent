@@ -1,3 +1,4 @@
+import { afterCommit } from "../db/after-commit.js";
 import crypto from "node:crypto";
 import { and, count, eq, gt, lt, ne } from "drizzle-orm";
 import {
@@ -271,7 +272,11 @@ export class UserStore {
       .where(eq(users.id, userId))
       .run();
     // #287 RD2: a conversation without settings starts from these (where a meeting's runs go may have changed).
-    if (r.changes > 0) this.approvalsChanged(userId);
+    if (r.changes > 0)
+      this.approvalsChanged(
+        userId,
+        () => JSON.stringify(this.byId(userId)?.initialDefaults ?? null) === JSON.stringify(d ?? null),
+      );
   }
 
   /** The user's own defaults (FR-12.1); null = none. Checked by the caller against the policy. */
@@ -281,14 +286,20 @@ export class UserStore {
       .set({ defaults: d, updatedAt: this.now() })
       .where(eq(users.id, userId))
       .run();
-    if (r.changes > 0) this.approvalsChanged(userId);
+    if (r.changes > 0)
+      this.approvalsChanged(
+        userId,
+        () => JSON.stringify(this.byId(userId)?.defaults ?? null) === JSON.stringify(d ?? null),
+      );
   }
 
   /** #287 RD2: an input of where a user's runs go was written (told after the caller's transaction, if any). */
-  private approvalsChanged(userId: string): void {
-    const notify = () => (this.events as AppEvents | undefined)?.emit("approvals-changed", { userId });
-    if (this.db.$client.inTransaction) queueMicrotask(notify);
-    else notify();
+  private approvalsChanged(userId: string, committed: () => boolean): void {
+    afterCommit(
+      this.db.$client,
+      () => (this.events as AppEvents | undefined)?.emit("approvals-changed", { userId }),
+      committed,
+    );
   }
 
   setRole(userId: string, role: Role): void {

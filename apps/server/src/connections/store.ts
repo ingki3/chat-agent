@@ -1,7 +1,8 @@
+import { afterCommit } from "../db/after-commit.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, gt, gte, isNull, lt, lte } from "drizzle-orm";
+import { and, asc, eq, gt, gte, isNull, lt, lte, sql } from "drizzle-orm";
 import {
   DEFAULT_PERMISSIONS,
   limitApplies,
@@ -129,16 +130,12 @@ export class ConnectionStore {
         const out = write.apply(this, args);
         // A conditional write that changed nothing (`false` — an expiry already marked) tells nobody (RD2).
         if (out === false) return out;
-        const notify = () => {
-          try {
-            this.onChange?.();
-          } catch {
-            // a listener's failure never undoes the write
-          }
-        };
-        // Inside a caller's transaction (an import): told once it is over, never inside it.
-        if (this.db.$client.inTransaction) queueMicrotask(notify);
-        else notify();
+        // RE3: inside a caller's transaction (an import), told once it committed — a row it made still there.
+        afterCommit(
+          this.db.$client,
+          () => this.onChange?.(),
+          () => !(out && typeof out === "object" && "id" in out) || !!this.get((out as { id: string }).id),
+        );
         return out;
       };
     }
@@ -499,6 +496,8 @@ export class ConnectionStore {
       .onConflictDoUpdate({
         target: [connectionLimits.connectionId, connectionLimits.scope],
         set: { until, recordedAt },
+        // #287 RE3: a limit written late (its first write failed) never replaces one recorded after it.
+        setWhere: sql`${connectionLimits.recordedAt} <= excluded.recorded_at`,
       })
       .run();
   }

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type Database from "better-sqlite3";
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   limitApplies,
@@ -13,7 +13,7 @@ import {
   type MeetingTranslationAccess,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
-import { meetingPieces, meetings, meetingTranslations, meetingTranslationTargets } from "../db/schema.js";
+import { meetings, meetingTranslations, meetingTranslationTargets } from "../db/schema.js";
 import { RunAccessDenied, type RunSettings, type RunSettingsInput } from "../connections/access.js";
 import { limitFor, type LimitInfo } from "../connections/service.js";
 import { logEvent, type EventLogger } from "../logging.js";
@@ -152,6 +152,8 @@ export type TranslationDeps = {
 export type TranslationHost = {
   db: Db;
   now: () => number;
+  /** This process's start (`meetings.boot` of the meetings it made — RE3: the start's judgment is for the others). */
+  boot: string;
   log?: EventLogger | undefined;
   registry: KnownSecrets;
   get(id: string): MeetingRow | undefined;
@@ -408,8 +410,16 @@ export class MeetingTranslator {
    * tried again on every pass until it succeeds. `revoke`: every approval goes too.
    */
   private readonly intents = new Map<string, string>();
-  /** RD4: the start's judgment — when it was made, whether its list was read, the meetings not judged yet. */
-  private bootAt: number | undefined;
+  /**
+   * RE2: per meeting, the approval epoch of its last judgment that succeeded — sending and saving only when it is the
+   * epoch now; one left behind (its judgment at a change failed) is halted(connection) at its next judgment.
+   */
+  private readonly judged = new Map<string, number>();
+  /** RE2: meetings whose judgment at an approvals change failed — halted(connection) at their next judgment. */
+  private readonly missed = new Set<string>();
+  /** RE2: when an approvals change could not read which meetings to judge (every meeting made before it missed it). */
+  private blindAt: number | undefined;
+  /** RD4: the start's judgment — whether its list was read, the meetings not judged yet. */
   private bootListed: boolean | undefined;
   private readonly bootIds = new Set<string>();
   /** Revocations of approvals decided but not written yet (`seq.index` of their boundaries), per meeting (RC1). */
@@ -636,6 +646,28 @@ export class MeetingTranslator {
    */
   evaluate(m: MeetingRow, o: { apply: boolean; effort?: string | null }): Verdict {
     const id = m.conversationId;
+    // RE2: a meeting whose judgment at an approvals change failed (its read failed) may have seen its destination go
+    // and come back meanwhile — halted(connection) at its next judgment, for safety (only after an injected failure).
+    const missed =
+      this.missed.has(id) ||
+      (!this.judged.has(id) && this.blindAt !== undefined && m.createdAt <= this.blindAt);
+    if (missed && m.translationPinned && !this.haltOf(m)) {
+      const v = this.halted(id, "meeting_translation_connection", o.apply);
+      if (o.apply) {
+        this.missed.delete(id);
+        this.judged.set(id, this.epoch);
+      }
+      return v;
+    }
+    const v = this.judge(m, o);
+    // Judged at this epoch (RE2): sending and saving ask for it.
+    this.judged.set(id, this.epoch);
+    return v;
+  }
+
+  /** The verdict itself (`evaluate` keeps when it was last made). */
+  private judge(m: MeetingRow, o: { apply: boolean; effort?: string | null }): Verdict {
+    const id = m.conversationId;
     const already = this.haltOf(m);
     if (already) return { state: "halted", reason: already };
     if (!m.translationPinned) return { state: "off" };
@@ -734,7 +766,7 @@ export class MeetingTranslator {
             .where(eq(meetings.conversationId, meetingId))
             .run();
           revokeAll(this.host.db, meetingId, reason);
-          raiseAll(this.host, meetingId);
+          touchMeeting(this.host, meetingId);
         })
         .immediate();
       this.intents.delete(meetingId);
@@ -799,7 +831,7 @@ export class MeetingTranslator {
       const [seq, index] = k.split(".").map(Number);
       write.run(meetingId, seq, index);
     }
-    raiseAll(this.host, meetingId);
+    touchMeeting(this.host, meetingId);
   }
 
   /** After a turning on committed with them: the decided revocations are written. */
@@ -836,7 +868,7 @@ export class MeetingTranslator {
             .run(reason, ...(ownerId ? [ownerId] : []));
           for (const id of ids) {
             revokeAll(this.host.db, id, reason);
-            raiseAll(this.host, id);
+            touchMeeting(this.host, id);
           }
         })
         .immediate();
@@ -855,10 +887,9 @@ export class MeetingTranslator {
    * condition — tries spent is finished work), whatever its minutes' state, was cut by the restart: halted
    * `meeting_interrupted` (its approvals revoked: 번역 실패). One that finished translating before stays as it is. A
    * meeting not judged (a read failed) stays on the start's list — held (nothing sent, nothing made again) and judged
-   * again on every pass until it is; the list itself not read: every meeting made before the start held so.
+   * again on every pass until it is; the list itself not read: every meeting of an earlier start held so (RE3).
    */
   bootHalt(): void {
-    this.bootAt ??= this.host.now();
     let rows: MeetingRow[];
     try {
       rows = this.host.db
@@ -869,6 +900,8 @@ export class MeetingTranslator {
             eq(meetings.translationPinned, true),
             isNull(meetings.translationHalted),
             isNotNull(meetings.targetLang),
+            // RE3: only a meeting of an earlier start (one made by this process is never cut by a restart).
+            ne(meetings.boot, this.host.boot),
           ),
         )
         .all();
@@ -909,7 +942,7 @@ export class MeetingTranslator {
   /** The start's judgment still to come for this meeting (RD4). */
   private unjudged(m: MeetingRow): boolean {
     if (this.bootIds.has(m.conversationId)) return true;
-    return this.bootListed === false && this.bootAt !== undefined && m.createdAt <= this.bootAt;
+    return this.bootListed === false && m.boot !== this.host.boot;
   }
 
   /** Every pass (RD4): the start's judgment tried again where it could not be made. */
@@ -923,6 +956,8 @@ export class MeetingTranslator {
   /** This meeting's lines are translated by this process (made with a target, or given one). */
   activate(meetingId: string): void {
     if (this.closed) return;
+    // Approved just now (a start, or turned on after its judgment — RE2).
+    if (!this.judged.has(meetingId)) this.judged.set(meetingId, this.epoch);
     this.active.add(meetingId);
     this.idleAt.delete(meetingId);
   }
@@ -974,7 +1009,7 @@ export class MeetingTranslator {
    * goes up — every batch under way and every kept answer dropped (counting no try) — and every meeting ever
    * translated and not halted is judged again now (a halt found is written at once).
    */
-  approvalsChanged(): void {
+  approvalsChanged(first: readonly string[] = []): void {
     this.epoch++;
     this.idleAt.clear();
     for (const id of [...this.jobs.keys()]) this.stopJob(id, "meeting_translation_unavailable", true);
@@ -982,16 +1017,25 @@ export class MeetingTranslator {
       this.count(u.job, -1);
       this.unsaved.delete(id);
     }
-    let ids: string[] = [];
+    let ids: string[] = [...first];
     try {
-      ids = (
-        this.host.db.$client
-          .prepare(
-            "select conversation_id as id from meetings where translation_pinned = 1 and translation_halted is null",
-          )
-          .all() as { id: string }[]
-      ).map((r) => r.id);
+      ids = [
+        ...new Set([
+          ...first,
+          ...(
+            this.host.db.$client
+              .prepare(
+                "select conversation_id as id from meetings where translation_pinned = 1 and translation_halted is null",
+              )
+              .all() as { id: string }[]
+          ).map((r) => r.id),
+        ]),
+      ];
     } catch (e) {
+      // RE2: who missed this judgment is unknown — every meeting judged here before, and every one made before now
+      // that never was, counts.
+      this.blindAt = this.host.now();
+      for (const id of this.judged.keys()) this.missed.add(id);
       logEvent(this.host.log, "warn", "meeting.translation_failed", { err: e });
     }
     for (const id of ids) {
@@ -999,6 +1043,8 @@ export class MeetingTranslator {
         const m = this.host.get(id);
         if (m) this.evaluate(m, { apply: true });
       } catch (e) {
+        // RE2: not judged at this change — its next judgment halts it (connection), for safety.
+        this.missed.add(id);
         logEvent(this.host.log, "warn", "meeting.translation_failed", { conversationId: id, err: e });
       }
     }
@@ -1058,6 +1104,9 @@ export class MeetingTranslator {
     const gone = new Set(stale.map(rowKey));
     const kept = rows.filter((r) => !gone.has(rowKey(r)) && r.text !== null);
     const seqs = new Set<number>();
+    // RE3: a stored batch no longer valid — every line it held (its context to its end) tries afresh: their tries in
+    // memory were for that input.
+    this.forgetTries(meetingId, stale);
     for (const r of stale) {
       this.host.db
         .delete(meetingTranslations)
@@ -1096,14 +1145,23 @@ export class MeetingTranslator {
       });
     }
     if (!seqs.size) return { changed: false, removed: false };
-    const v = this.host.bump(meetingId);
-    this.host.db
-      .update(meetingPieces)
-      .set({ version: v, updatedAt: this.host.now() })
-      .where(and(eq(meetingPieces.meetingId, meetingId), inArray(meetingPieces.seq, [...seqs])))
-      .run();
+    // RE1: read whole — only the meeting's version raised.
+    this.host.bump(meetingId);
     setKey(this.host.db.$client, CLEANUP_PENDING_KEY, "1");
     return { changed: true, removed: stale.length > 0 };
+  }
+
+  /** The tries in memory of every line within these rows' batches (`ctx_*` to `end_*`), forgotten (RE3). */
+  private forgetTries(meetingId: string, stale: readonly Row[]): void {
+    const sent = this.sent.get(meetingId);
+    if (!sent?.size || !stale.length) return;
+    const at = (seq: number, index: number) => seq * 1e6 + index;
+    const ranges = stale.map((r) => [at(r.ctxSeq, r.ctxIndex), at(r.endSeq, r.endIndex)] as const);
+    for (const k of [...sent.keys()]) {
+      const [seq, index] = k.split("|")[0]!.split(".").map(Number) as [number, number];
+      const p = at(seq, index);
+      if (ranges.some(([a, b]) => p >= a && p <= b)) sent.delete(k);
+    }
   }
 
   /** After the masking committed: stale translations' batches made again (when the verdict says active). */
@@ -1291,6 +1349,8 @@ export class MeetingTranslator {
   private jobVerdict(m: MeetingRow, job: Job, apply: boolean): "ok" | "halt" | "wait" {
     const v = this.evaluate(m, { apply, effort: job.access.effort });
     if (v.state !== "active") return "halt";
+    // RE2: sent and saved only on a judgment of the epoch now (the job's own epoch too).
+    if (this.judged.get(m.conversationId) !== this.epoch || job.epoch !== this.epoch) return "halt";
     if (!v.access.ok) return "wait";
     const a = v.access;
     if (!this.sameApproval(job.plan.approval, a)) return "halt";
@@ -1779,14 +1839,8 @@ export class MeetingTranslator {
             .run();
           seqs.add(r.seq);
         }
-        if (seqs.size) {
-          const v = this.host.bump(id);
-          this.host.db
-            .update(meetingPieces)
-            .set({ version: v, updatedAt: t })
-            .where(and(eq(meetingPieces.meetingId, id), inArray(meetingPieces.seq, [...seqs])))
-            .run();
-        }
+        // RE1: read whole — only the meeting's version raised.
+        if (seqs.size) this.host.bump(id);
         return true;
       })
       .immediate();
@@ -1853,14 +1907,12 @@ export function revokeAll(db: Db, meetingId: string, reason: string): void {
     .run(reason, meetingId);
 }
 
-/** RB3: every piece of a meeting with lines given a new version (inside the caller's transaction). */
-export function raiseAll(host: Pick<TranslationHost, "db" | "bump" | "now">, meetingId: string): void {
-  const v = host.bump(meetingId);
-  host.db.$client
-    .prepare(
-      "update meeting_pieces set version = ?, updated_at = ? where meeting_id = ? and segments is not null and segments != '[]'",
-    )
-    .run(v, host.now(), meetingId);
+/**
+ * RE1: a translated meeting's read is always whole (`?since=` ignored), so its pieces' versions are not kept for its
+ * translations — only the meeting's own version is raised (its followers read again).
+ */
+export function touchMeeting(host: Pick<TranslationHost, "bump">, meetingId: string): void {
+  host.bump(meetingId);
 }
 
 type ShotSpec = {

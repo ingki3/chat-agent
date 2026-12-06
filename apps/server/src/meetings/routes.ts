@@ -82,7 +82,7 @@ export function registerMeetingRoutes(
   app.appEvents.on("permissions-changed", (e) => meetings.accessChanged(e.userId));
   // PR #289 RA3, RC4: a write that changed where runs may go (a conversation's settings, the defaults, a connection) —
   // emitted where it is written, never by a read (the chip's preview) — raises the translation's approval epoch.
-  app.appEvents.on("approvals-changed", () => meetings.accessChanged());
+  app.appEvents.on("approvals-changed", (e) => meetings.accessChanged(undefined, e.conversationId));
   app.appEvents.on("user-access-changed", (e) => meetings.accessChanged(e.userId));
 
   /**

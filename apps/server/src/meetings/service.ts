@@ -52,7 +52,7 @@ import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } 
 import {
   maskReturned,
   MeetingTranslator,
-  raiseAll,
+  touchMeeting,
   revokeAll,
   type Approval,
   type TranslationDeps,
@@ -511,6 +511,7 @@ export class MeetingService {
             log: o.log,
             registry: o.registry ?? knownSecrets,
             get: (id) => this.get(id),
+            boot: this.boot,
             lines: (id) => this.translationLines(id),
             enabled: () => o.switch.enabled(),
             active: (userId) => !o.active || o.active(userId),
@@ -1048,8 +1049,11 @@ export class MeetingService {
         };
       }),
     }));
+    // RE1: a meeting ever translated is read whole — `?since=` ignored (masking in the order shown crosses pieces:
+    // no version kept per piece could say which ones a new mask falls on). Never translated: incremental (RB4).
+    const whole = m.translationPinned || m.targetLang !== null;
     const returned = pieces
-      .filter((p) => since === undefined || p.version > since)
+      .filter((p) => whole || since === undefined || p.version > since)
       .map(({ version: _v, ...p }) => {
         void _v;
         return p;
@@ -1237,8 +1241,8 @@ export class MeetingService {
           })
           .where(eq(meetings.conversationId, conversationId))
           .run();
-        // The lines' shown state may change with the approval (번역 실패 / 번역 중): every piece raised.
-        raiseAll({ db: this.o.db, bump: (id) => this.bump(id), now: this.now }, conversationId);
+        // The lines' shown state may change with the approval (번역 실패 / 번역 중): the meeting's version raised.
+        touchMeeting({ bump: (id) => this.bump(id) }, conversationId);
         return true;
       })
       .immediate();
@@ -1527,13 +1531,14 @@ export class MeetingService {
    * meetings checked at once (a revoked one stopped, its answer never stored). The meeting itself is judged as
    * before (its next piece, its next pass).
    */
-  accessChanged(userId?: string): void {
+  accessChanged(userId?: string, conversationId?: string): void {
     try {
       // RB2: the owner's account or its meetings' permission gone — all of their meetings halted for good, at once.
       if (userId && (!this.o.allowed(userId) || (this.o.active && !this.o.active(userId))))
         this.translator?.haltAll("meeting_not_allowed", userId);
       // RA3, RB1: the approval epoch goes up — every batch and kept answer dropped, every meeting judged again.
-      this.translator?.approvalsChanged();
+      // RE2: a conversation's settings — its meeting judged by its id first (no list read needed).
+      this.translator?.approvalsChanged(conversationId ? [conversationId] : []);
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
     }
@@ -1758,7 +1763,7 @@ export class MeetingService {
    * ranges kept once that committed. `look`: judged only when these values are in it (the rescrub's new ones).
    * `inTx`: called inside the transaction when rows changed. True when rows changed.
    */
-  remask(id: string, o: { look?: KnownSecrets; inTx?: () => void; raise?: boolean } = {}): boolean {
+  remask(id: string, o: { look?: KnownSecrets; inTx?: () => void } = {}): boolean {
     const held = this.held.get(id);
     let changed = false;
     let removed = false;
@@ -1804,10 +1809,6 @@ export class MeetingService {
             removed = tr.removed;
             o.inTx?.();
           }
-          // RD3: a value registered — what a read returns is masked in the order shown (a line's words, then its
-          // translation, RC2), so a new mask may fall on any piece: every piece of a translated meeting raised.
-          if (o.raise && m.translationPinned)
-            raiseAll({ db: this.o.db, bump: (x) => this.bump(x), now: this.now }, id);
         }
         return hit ? r.held : held;
       })
@@ -1835,12 +1836,12 @@ export class MeetingService {
     } catch (e) {
       logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
     }
-    // #287 (P2): every meeting with translations masked whole now too — its stale ones removed and their pieces'
-    // versions raised at once (`?since=`), not only when the background rescrub comes.
+    // #287 (P2): every meeting with translations masked whole now too — its stale ones removed at once, not only when
+    // the background rescrub comes (a translated meeting's read is whole — RE1).
     for (const id of translated) {
       if (this.held.get(id)?.parts.length) continue;
       try {
-        this.remask(id, { raise: true });
+        this.remask(id);
       } catch (e) {
         logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId: id, err: e });
       }
@@ -1849,7 +1850,7 @@ export class MeetingService {
       if (!held.parts.length) continue;
       this.changed(id);
       try {
-        this.remask(id, { raise: true });
+        this.remask(id);
       } catch (e) {
         // Stopped by the next pass (its write just failed): in the ledger now, nothing of it stored meanwhile.
         this.requestEnd(id, { kind: "stop", code: "meeting_storage_failed" }, false);
@@ -1883,10 +1884,10 @@ export class MeetingService {
       })
       .where(eq(meetings.conversationId, m.conversationId))
       .run();
-    // RC1: halted — every approval revoked (번역 실패 for the rest); its pieces raised (RB3).
+    // RC1: halted — every approval revoked (번역 실패 for the rest); the meeting's version raised.
     if (m.translationPinned) {
       revokeAll(this.o.db, m.conversationId, code);
-      raiseAll({ db: this.o.db, bump: (id) => this.bump(id), now: this.now }, m.conversationId);
+      touchMeeting({ bump: (id) => this.bump(id) }, m.conversationId);
     }
     const v = this.bump(m.conversationId);
     this.o.db
@@ -2142,10 +2143,10 @@ export class MeetingService {
           ),
         )
         .run();
-      // RA8: its lines' 번역 중 go — every piece of a translated meeting raised, in the same transaction.
+      // RA8: its lines' 번역 중 go — the meeting's version raised, in the same transaction.
       if (r.changes === 1 && halt && m.translationPinned) {
         revokeAll(this.o.db, id, code!);
-        raiseAll({ db: this.o.db, bump: (x) => this.bump(x), now: this.now }, id);
+        touchMeeting({ bump: (x) => this.bump(x) }, id);
       }
       return r;
     })();
@@ -2899,11 +2900,8 @@ export class MeetingService {
               .set({ status: "finalizing", finalPass: null, endedAt: t, updatedAt: t })
               .where(eq(meetings.conversationId, m.conversationId))
               .run();
-            // RC4: a translated meeting's lines may say 번역 실패 now (its translation halted, the recording over):
-            // every piece raised in this transaction; else the meeting's version alone.
-            if (now.translationPinned)
-              raiseAll({ db: this.o.db, bump: (x) => this.bump(x), now: this.now }, m.conversationId);
-            else this.bump(m.conversationId);
+            // The meeting's version raised (a translated meeting's read is whole — RE1).
+            this.bump(m.conversationId);
             ended = true;
           }
         })

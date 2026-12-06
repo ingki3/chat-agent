@@ -1,3 +1,4 @@
+import { afterCommit } from "../db/after-commit.js";
 import crypto from "node:crypto";
 import { and, asc, desc, eq, gte, lt, or, sql } from "drizzle-orm";
 import {
@@ -222,15 +223,21 @@ export class ConversationStore {
     // #287 RD2: where this conversation's runs go may have changed — told once written (after the caller's
     // transaction, if any).
     if (r.changes > 0 && this.onSettings) {
-      const notify = () => {
-        try {
-          this.onSettings?.(id);
-        } catch {
-          // a listener's failure never undoes the write
-        }
-      };
-      if (this.db.$client.inTransaction) queueMicrotask(notify);
-      else notify();
+      // RE3: told after the caller's transaction committed — never when it rolled back.
+      afterCommit(
+        this.db.$client,
+        () => this.onSettings?.(id),
+        () => {
+          const c = this.get(id);
+          return (
+            !!c &&
+            c.runtime === s.runtime &&
+            c.model === s.model &&
+            c.effort === s.effort &&
+            !!c.useShared === !!s.useShared
+          );
+        },
+      );
     }
   }
 
