@@ -1,4 +1,3 @@
-import { afterCommit } from "../db/after-commit.js";
 import crypto from "node:crypto";
 import { and, asc, desc, eq, gte, lt, or, sql } from "drizzle-orm";
 import {
@@ -209,7 +208,7 @@ export class ConversationStore {
    * the conversation started, and the chip now shows the user's own choice.
    */
   setSettings(id: string, s: ChatSettings, opts: { fallback?: boolean; limitedUntil?: number } = {}): void {
-    const r = this.db
+    this.db
       .update(conversations)
       .set({
         runtime: s.runtime,
@@ -220,29 +219,7 @@ export class ConversationStore {
       })
       .where(eq(conversations.id, id))
       .run();
-    // #287 RD2: where this conversation's runs go may have changed — told once written (after the caller's
-    // transaction, if any).
-    if (r.changes > 0 && this.onSettings) {
-      // RE3: told after the caller's transaction committed — never when it rolled back.
-      afterCommit(
-        this.db.$client,
-        () => this.onSettings?.(id),
-        () => {
-          const c = this.get(id);
-          return (
-            !!c &&
-            c.runtime === s.runtime &&
-            c.model === s.model &&
-            c.effort === s.effort &&
-            !!c.useShared === !!s.useShared
-          );
-        },
-      );
-    }
   }
-
-  /** Called after a conversation's settings are written (#287 RD2: an input of where its runs go). */
-  onSettings: ((conversationId: string) => void) | undefined;
 
   /**
    * Takes the fallback notice (#19): one statement clears it and returns what it was, so of any number of callers —

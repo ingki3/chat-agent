@@ -1,4 +1,3 @@
-import { afterCommit } from "../db/after-commit.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -100,18 +99,6 @@ export type ResolvedConnection = {
  * Runtime connections and per-user runtime policies (#17). The only place credentials are encrypted and decrypted;
  * nothing here ever returns a credential except `resolve`, which only adapters call when a run starts.
  */
-/** The writes that change where a user's runs may go (#287 RC4). */
-const CHANGES = [
-  "create",
-  "update",
-  "createLogin",
-  "replaceLogin",
-  "disconnect",
-  "setTestResult",
-  "markExpired",
-  "setPolicy",
-] as const;
-
 export class ConnectionStore {
   /** The store's clock (limits are recorded and compared against it). */
   readonly now: () => number;
@@ -122,29 +109,7 @@ export class ConnectionStore {
     opts: { now?: () => number } = {},
   ) {
     this.now = opts.now ?? Date.now;
-    // #287 RC4: every write that changes where runs may go tells `onChange` once it is done (a meeting's translation
-    // is judged again) — reads and limits never do.
-    for (const name of CHANGES) {
-      const write = this[name] as (...args: unknown[]) => unknown;
-      (this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
-        const out = write.apply(this, args);
-        // A conditional write that changed nothing (`false` — an expiry already marked) tells nobody (RD2).
-        if (out === false) return out;
-        // RE3: inside a caller's transaction (an import), told once it committed — a row it made still there.
-        afterCommit(
-          this.db.$client,
-          () => this.onChange?.(),
-          () => !(out && typeof out === "object" && "id" in out) || !!this.get((out as { id: string }).id),
-        );
-        return out;
-      };
-    }
   }
-
-  /** Called after every write that changes where runs may go (connections, credentials, tests, policies). */
-  onChange: (() => void) | undefined;
-  /** Called with the evidence of every clearing of limits (#287 RD5). */
-  onLimitsCleared: ((id: string, evidence: { model: string; startedAt: number }) => void) | undefined;
 
   /** Runs `fn` in one immediate transaction of this database (rolled back if it throws). */
   transaction<T>(fn: () => T): T {
@@ -496,7 +461,7 @@ export class ConnectionStore {
       .onConflictDoUpdate({
         target: [connectionLimits.connectionId, connectionLimits.scope],
         set: { until, recordedAt },
-        // #287 RE3: a limit written late (its first write failed) never replaces one recorded after it.
+        // #287: a limit written late (its first write failed) never replaces one recorded after it.
         setWhere: sql`${connectionLimits.recordedAt} <= excluded.recorded_at`,
       })
       .run();
@@ -527,12 +492,6 @@ export class ConnectionStore {
    * late, or a success on another model proves nothing about them.
    */
   clearLimits(id: string, evidence: { model: string; startedAt: number }): void {
-    // #287 RD5: limits held in memory only (their record not written yet) end with the same evidence.
-    try {
-      this.onLimitsCleared?.(id, evidence);
-    } catch {
-      // a listener's failure never stops the clearing
-    }
     for (const r of this.db
       .select()
       .from(connectionLimits)

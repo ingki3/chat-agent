@@ -76,15 +76,6 @@ export function registerMeetingRoutes(
   });
   const own = (action: "read" | "write") => ({ resource: { kind: MEETING_KIND, action } });
 
-  // #287 (P1): an admin changing a user's skills (one or all — 회의록 모드's own permission) or runtime policy (Haiku,
-  // its effort), a server-wide skill switch, or the account changing — every translation batch concerned is checked
-  // again at once.
-  app.appEvents.on("permissions-changed", (e) => meetings.accessChanged(e.userId));
-  // PR #289 RA3, RC4: a write that changed where runs may go (a conversation's settings, the defaults, a connection) —
-  // emitted where it is written, never by a read (the chip's preview) — raises the translation's approval epoch.
-  app.appEvents.on("approvals-changed", (e) => meetings.accessChanged(undefined, e.conversationId));
-  app.appEvents.on("user-access-changed", (e) => meetings.accessChanged(e.userId));
-
   /**
    * The admin's switch off: every meeting API but the state (`GET /api/meetings`) and the admin's own refuses —
    * reads, pieces, 회의 종료, stop (review r1 P1-4). Turning it off stopped every meeting with work left.

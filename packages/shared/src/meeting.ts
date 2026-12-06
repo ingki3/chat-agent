@@ -189,7 +189,7 @@ export const meetingTranslationHaltText = (code: string): string =>
   MEETING_TRANSLATION_TEXT[code] ?? MEETING_TRANSLATION_HALT_TEXT[code] ?? "번역이 멈췄어요.";
 /** The one line shown with the translation choice (확정 사항 1, T3). */
 export const MEETING_TRANSLATION_NOTICE =
-  "번역을 켜면 대본이 회의록과 같은 Claude 연결로 전송돼요. 한 번 보낸 대본은 되돌릴 수 없어요.";
+  "번역을 켜면 대본이 지금 선택된 Claude 연결로 전송돼요. 한 번 보낸 대본은 되돌릴 수 없어요.";
 
 /** Whether translation can be turned on (and why not, a fixed code). */
 export const MeetingTranslationAccess = z.object({

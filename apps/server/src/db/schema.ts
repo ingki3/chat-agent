@@ -2040,9 +2040,9 @@ export const meetings = sqliteTable(
     /**
      * Why this meeting's translation stopped (PR #289 replan RA4, RC1), a fixed code — or null. For good in this
      * meeting, whatever the reason: a stop (its code: the user's, the switch, a restart, a permission taken back), a
-     * pass ended by the switch or a restart, its approval no longer where its runs go (`meeting_translation_connection`)
-     * or Haiku not allowed there (`meeting_translation_model`) — no path clears it (turning it on again neither,
-     * 회의록 다시 만들기 neither). Failed minutes are not a reason.
+     * pass ended by the switch or a restart, its pinned connection gone or its credential replaced
+     * (`meeting_translation_connection`, RF2) — no path clears it (turning it on again neither, 회의록 다시 만들기
+     * neither). Failed minutes, a policy or a usage limit are not a reason (they only hold it).
      */
     translationHalted: text("translation_halted"),
   },
@@ -2119,8 +2119,9 @@ export const meetingTranslationTargets = sqliteTable(
     /** Its credential version then (RA2): a key replaced since is not this approval. */
     credentialVersion: integer("credential_version"),
     /**
-     * Why this approval was revoked (RC1), or null: its destination changed (`meeting_translation_connection` — its
-     * lines, translated or not, 번역 실패), or its meeting's translation halted for good (any other code — what was
+     * Why this approval was revoked (RC1), or null: its connection gone or its credential replaced
+     * (`meeting_translation_connection` — its lines, translated or not, 번역 실패), turned off by its owner
+     * (`meeting_translation_off`, RD1) or its meeting's translation halted for good (any other code — what was
      * translated stays shown, the rest 번역 실패). Its lines are never sent again.
      */
     revoked: text("revoked"),

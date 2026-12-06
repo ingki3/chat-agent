@@ -128,23 +128,15 @@ export class ConnectionService {
   }
 
   /** The run manager's hook for a failed run on a connection: notices for the stream, side effects here. */
-  /**
-   * A usage limit the provider answered on `model` of this connection (FR-9.2, FR-12.6), recorded as a run's is — also
-   * by work that is not a run (#287's translation batches). A connection that is gone: nothing.
-   */
-  recordUsageLimit(connectionId: string, model: string, info: LimitInfo = {}): void {
-    const c = this.store.get(connectionId);
-    if (!c) return;
-    const now = this.store.now();
-    const l = limitFor(c.authType, model, info, now);
-    this.store.recordLimit(c.id, l.scope, l.until, now);
-  }
-
   runFailed(run: RunRow, code: string, info: LimitInfo = {}): StreamEvent[] {
     const c = run.connectionId ? this.store.get(run.connectionId) : undefined;
     if (!c) return [];
     // A usage limit (FR-9.2, FR-12.6): new conversations on what it covers start elsewhere until it ends (#19).
-    if (code === "usage_limit") this.recordUsageLimit(c.id, run.model, info);
+    if (code === "usage_limit") {
+      const now = this.store.now();
+      const l = limitFor(c.authType, run.model, info, now);
+      this.store.recordLimit(c.id, l.scope, l.until, now);
+    }
     const runtime = c.runtime as RuntimeId;
     const label = RUNTIME_LABEL[runtime] ?? c.runtime;
     const subscription = c.authType === "subscription";

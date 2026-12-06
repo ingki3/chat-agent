@@ -270,7 +270,6 @@ export function registerAccountSettings(
     if (!catalogue.has(req.params.name)) return deny(reply, 404, "not_found");
     if (!stillAdmin(req)) return deny(reply, 403, "forbidden");
     deps.mcp.setServerEnabled(req.params.name, r.data.enabled);
-    app.appEvents.emit("permissions-changed", {});
     return send(reply, { skills: deps.mcp.overview() });
   });
 

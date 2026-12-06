@@ -784,9 +784,9 @@ export class MeetingService {
   }
 
   /**
-   * #287 (PR #289 replan RA1, RA2): the approval given when translation is turned on — where the meeting's runs go
-   * now (its conversation, or the settings it is about to be made with): the connection and its credential version,
-   * with Haiku allowed there and no limit — or why it cannot be turned on.
+   * #287 (PR #289 RF1): the pin given when translation is turned on — the Claude connection the meeting's settings
+   * select now (its conversation's, else the start settings, or the settings it is about to be made with) and its
+   * credential version, with Haiku allowed there and no limit — or why it cannot be turned on.
    */
   private translationPin(
     userId: string,
@@ -1160,8 +1160,8 @@ export class MeetingService {
   setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
     const before = this.get(conversationId);
     if (!before) throw new MeetingRefusal("not_found", 404);
-    // Judged first (RB1 — written when it finds a halt, approvals not the destination revoked). Halted — for good in
-    // this meeting, whatever the reason (RC1): refused; a new meeting translates again.
+    // Checked first (RF2 — written when it finds a halt). Halted — for good in this meeting, whatever the reason
+    // (RC1): refused; a new meeting translates again.
     try {
       this.translator?.evaluate(before, { apply: true });
     } catch (e) {
@@ -1169,12 +1169,12 @@ export class MeetingService {
     }
     const now0 = this.get(conversationId) ?? before;
     const halted = !!this.translator?.isHalted(now0);
-    // Turned on from off (its owner's own off — not a halt): approved now, where the meeting's runs go, for the lines
-    // from here on. Another target while on: the same approval.
+    // Turned on from off (its owner's own off — not a halt): the Claude connection its settings select now is pinned
+    // (RF1), for the lines from here on. Another target while on: the same pin.
     let pin: Approval | undefined;
     let keep: Approval = { connectionId: null, credentialVersion: null };
     if (targetLang !== null && !halted) {
-      if (now0.targetLang !== null && this.translator?.approvalPasses(now0))
+      if (this.translator?.isOn(now0))
         keep = {
           connectionId: now0.translationConnectionId,
           credentialVersion: now0.translationCredentialVersion,
@@ -1197,9 +1197,6 @@ export class MeetingService {
         if (halted || m.translationHalted) throw new MeetingRefusal("meeting_translation_unavailable", 409);
         // The same target on the same approval: nothing changes.
         if ((m.targetLang ?? null) === targetLang && !pin) return false;
-        // Revocations decided but not written yet go in with it (RC1): never a new approval beside an old one whose
-        // revocation is still unwritten.
-        this.translator?.writeRevokesInTx(conversationId);
         // Turned off (RD1): every approval revoked — no line of them goes any more (번역 실패; what was translated
         // stays shown). Turned on again: one new boundary from the next line.
         if (targetLang === null) revokeAll(this.o.db, conversationId, "meeting_translation_off");
@@ -1247,7 +1244,6 @@ export class MeetingService {
       })
       .immediate();
     if (changed) {
-      this.translator?.revokesWritten(conversationId);
       if (targetLang !== null) this.translator?.activate(conversationId);
       else this.translator?.drop(conversationId);
       this.changed(conversationId);
@@ -1262,16 +1258,6 @@ export class MeetingService {
   }
 
   /** #287: what the translation still keeps per meeting (tests). */
-  /** RD2: the translation's approval epoch now (tests and diagnostics). */
-  translationEpoch(): number {
-    return this.translator?.epochNow() ?? 0;
-  }
-
-  /** RD5: a connection answers again — the translation's limits it covers end in memory too. */
-  translationLimitsCleared(connectionId: string, evidence: { model: string; startedAt: number }): void {
-    this.translator?.limitsCleared(connectionId, evidence);
-  }
-
   translationTracked() {
     return this.translator?.tracked() ?? { active: 0, gens: 0, jobs: 0, unsaved: 0 };
   }
@@ -1524,24 +1510,6 @@ export class MeetingService {
   private translationHalted(conversationId: string): boolean {
     const e = this.pendingEnds.get(conversationId);
     return !!e?.stop || (e?.finish?.kind === "fail" && e.finish.code === "meeting_switched_off");
-  }
-
-  /**
-   * #287 (P1): an admin changed this user's permissions, or their account changed: every translation batch of their
-   * meetings checked at once (a revoked one stopped, its answer never stored). The meeting itself is judged as
-   * before (its next piece, its next pass).
-   */
-  accessChanged(userId?: string, conversationId?: string): void {
-    try {
-      // RB2: the owner's account or its meetings' permission gone — all of their meetings halted for good, at once.
-      if (userId && (!this.o.allowed(userId) || (this.o.active && !this.o.active(userId))))
-        this.translator?.haltAll("meeting_not_allowed", userId);
-      // RA3, RB1: the approval epoch goes up — every batch and kept answer dropped, every meeting judged again.
-      // RE2: a conversation's settings — its meeting judged by its id first (no list read needed).
-      this.translator?.approvalsChanged(conversationId ? [conversationId] : []);
-    } catch (e) {
-      logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
-    }
   }
 
   /** A pass or minutes of this meeting ended `failed` with this code (RE1). */

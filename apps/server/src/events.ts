@@ -17,22 +17,8 @@ export type ResourceAccessChanged = {
   scope?: string;
 };
 
-/**
- * An admin changed what a user may use — their skills (one, or the whole list) or runtime policy — or, no user, a
- * server-wide skill switch (#287: work under way for them, a meeting's translation, is checked again at once).
- */
-export type PermissionsChanged = { userId?: string };
-
-/**
- * Where a user's runs may go changed by a write (#287 RC4): a conversation's settings, the defaults, a connection
- * (added, removed, tested, its credential or policy). Never a read such as the chip's preview.
- */
-export type ApprovalsChanged = { userId?: string; conversationId?: string };
-
 type EventMap = {
   "user-access-changed": [UserAccessChanged];
-  "approvals-changed": [ApprovalsChanged];
-  "permissions-changed": [PermissionsChanged];
   "resource-access-changed": [ResourceAccessChanged];
 };
 

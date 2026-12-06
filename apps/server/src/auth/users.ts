@@ -1,4 +1,3 @@
-import { afterCommit } from "../db/after-commit.js";
 import crypto from "node:crypto";
 import { and, count, eq, gt, lt, ne } from "drizzle-orm";
 import {
@@ -204,8 +203,6 @@ export class UserStore {
     if (!u) return;
     const permissions = { ...(u.permissions as UserPermissions), skills };
     this.db.update(users).set({ permissions, updatedAt: this.now() }).where(eq(users.id, userId)).run();
-    // A store made without the app's events (some tests) has no one to tell.
-    (this.events as AppEvents | undefined)?.emit("permissions-changed", { userId });
   }
 
   /** Active admins other than `userId`. */
@@ -266,40 +263,16 @@ export class UserStore {
 
   /** The admin's initial defaults for the user (FR-12.4); null = the service default. Checked by the caller. */
   setInitialDefaults(userId: string, d: RuntimeDefaults | null): void {
-    const r = this.db
+    this.db
       .update(users)
       .set({ initialDefaults: d, updatedAt: this.now() })
       .where(eq(users.id, userId))
       .run();
-    // #287 RD2: a conversation without settings starts from these (where a meeting's runs go may have changed).
-    if (r.changes > 0)
-      this.approvalsChanged(
-        userId,
-        () => JSON.stringify(this.byId(userId)?.initialDefaults ?? null) === JSON.stringify(d ?? null),
-      );
   }
 
   /** The user's own defaults (FR-12.1); null = none. Checked by the caller against the policy. */
   setDefaults(userId: string, d: RuntimeDefaults | null): void {
-    const r = this.db
-      .update(users)
-      .set({ defaults: d, updatedAt: this.now() })
-      .where(eq(users.id, userId))
-      .run();
-    if (r.changes > 0)
-      this.approvalsChanged(
-        userId,
-        () => JSON.stringify(this.byId(userId)?.defaults ?? null) === JSON.stringify(d ?? null),
-      );
-  }
-
-  /** #287 RD2: an input of where a user's runs go was written (told after the caller's transaction, if any). */
-  private approvalsChanged(userId: string, committed: () => boolean): void {
-    afterCommit(
-      this.db.$client,
-      () => (this.events as AppEvents | undefined)?.emit("approvals-changed", { userId }),
-      committed,
-    );
+    this.db.update(users).set({ defaults: d, updatedAt: this.now() }).where(eq(users.id, userId)).run();
   }
 
   setRole(userId: string, role: Role): void {

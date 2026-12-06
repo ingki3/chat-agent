@@ -329,7 +329,6 @@ export function registerConnectionRoutes(
       if (!body.success) return fail(reply, 400, "invalid_request");
       // Applies from the next run on; running runs keep what they were started with.
       for (const p of body.data.items) store.setPolicy(user.id, p);
-      app.appEvents.emit("permissions-changed", { userId: user.id });
       return send(reply, 200, {
         items: (["claude-code", "codex"] as RuntimeId[]).map((runtime) => ({
           runtime,
