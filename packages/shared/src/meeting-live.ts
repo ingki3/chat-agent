@@ -29,6 +29,11 @@ export const MEETING_LIVE_SAMPLE_HEADER = "x-live-sample";
  * piece): a frame that does not start where the last one ended is a hole the server sees, at a piece's edge too.
  */
 export const MEETING_LIVE_AT_HEADER = "x-live-at";
+/**
+ * `1` on the first frame after the tab noted a piece's start late — after it had already sent samples past it under the
+ * piece before: what it sent from that piece's start on is uncertain, and the server starts its tail again there.
+ */
+export const MEETING_LIVE_RESET_HEADER = "x-live-reset";
 
 /**
  * The live route's own refusals (beside the meeting's codes it shares — `meeting_disabled`, `meeting_not_recording`,
@@ -62,4 +67,5 @@ export const MEETING_LIVE_LOG_CODES = [
   "live_protocol",
   "live_error",
   "live_stop_unconfirmed",
+  "live_wav",
 ] as const;

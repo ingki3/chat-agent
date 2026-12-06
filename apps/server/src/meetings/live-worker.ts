@@ -194,13 +194,17 @@ class ProcessLiveWorker implements LiveWorker {
       return false;
     }
     this.child = child;
+    // Only the process's own exit is its end (PR #293 r2): an `error` after it started (a signal that could not be sent)
+    // is not — only one without a process (it never started) is.
     child.on("exit", () => this.gone());
-    child.on("error", () => this.gone());
+    child.on("error", () => {
+      if (!child.pid) this.gone();
+    });
     child.stdout.on("error", () => undefined);
     child.stdout.resume();
     const fd3 = child.stdio[3] as Readable | undefined;
     if (!fd3) {
-      await this.stop();
+      void this.stop();
       return false;
     }
     lineReader(
@@ -238,7 +242,8 @@ class ProcessLiveWorker implements LiveWorker {
         ok = false;
       }
     }
-    if (!ok) await this.stop();
+    // A failed start is stopped; the caller waits for that stop's answer (`stop()` again: the same one).
+    if (!ok) void this.stop();
     return ok;
   }
 
@@ -259,7 +264,7 @@ class ProcessLiveWorker implements LiveWorker {
       const timer = setTimeout(() => end({ ok: false, code: "timeout" }, true), budgetMs);
       const consume = (line: string | Error) => {
         if (line instanceof Error)
-          return end({ ok: false, code: line.message === "exit" ? "exit" : "protocol" });
+          return end({ ok: false, code: line.message === "protocol" ? "protocol" : "exit" });
         let a: z.infer<typeof Answer> | undefined;
         try {
           const p = Answer.safeParse(JSON.parse(line));
@@ -287,6 +292,9 @@ class ProcessLiveWorker implements LiveWorker {
     if (this.stopping) return this.stopping;
     if (!this.child || this.dead) return (this.stopping = Promise.resolve("exited"));
     const gone = this.exited();
+    // A start waiting for `ready` or a request waiting for its answer ends now (PR #293 r2: a cancel never waits for the
+    // warm-up's deadline), its timer with it.
+    this.next?.(new Error("cancelled"));
     this.kill();
     this.stopping = new Promise<"exited" | "timeout">((resolve) => {
       const timer = setTimeout(() => resolve("timeout"), this.deps.exitMs ?? LIVE.exitMs);
