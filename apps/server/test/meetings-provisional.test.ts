@@ -110,11 +110,19 @@ function s16(x: Float64Array): Buffer {
     b.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(x[i]!))), i * 2);
   return b;
 }
-/** A tail of these sounds fed as 1-second frames of piece `seq` from `sample` on. */
-function feed(tail: LiveTail, pcm: Buffer, seq = 1, sample = 0, now = 0) {
+/** A piece's place in the tab's stream when every piece is exactly 30 s (the tests' own convention). */
+const streamAt = (seq: number, sample: number) => (seq - 1) * 30 * RATE + sample;
+/** A tail of these sounds fed as 1-second frames of piece `seq` from `sample` on (`at`: its place in the stream). */
+function feed(tail: LiveTail, pcm: Buffer, seq = 1, sample = 0, now = 0, at = streamAt(seq, sample)) {
   const frame = RATE * 2;
-  for (let at = 0; at < pcm.length; at += frame) {
-    const r = tail.frame(seq, sample + at / 2, pcm.subarray(at, Math.min(pcm.length, at + frame)), now);
+  for (let b = 0; b < pcm.length; b += frame) {
+    const r = tail.frame(
+      seq,
+      sample + b / 2,
+      at + b / 2,
+      pcm.subarray(b, Math.min(pcm.length, b + frame)),
+      now,
+    );
     expect(r.ok).toBe(true);
   }
 }
@@ -137,6 +145,23 @@ describe("the hallucination guard (P3, Q9)", () => {
       }
   });
 
+  it("PR #293 r1: steady noise starting after silence (digital or a quiet room), or stopping into it: no call", () => {
+    for (const db of [-55, -45, -35]) {
+      const cases = [
+        cat(silence(1000), noise(2000, db, 7)),
+        cat(noise(1000, -70, 8), noise(3000, db, 9)),
+        cat(noise(2000, db, 10), silence(1000)),
+        cat(silence(1000), noise(2000, db, 11), silence(1000), noise(2000, db, 12)),
+      ];
+      for (const c of cases) {
+        expect(speechIn(s16(c)).voicedMs).toBe(0);
+        const tail = new LiveTail();
+        feed(tail, s16(c));
+        expect(tail.plan()).toBeUndefined();
+      }
+    }
+  });
+
   it("quiet speech is kept: syllables at −45 dBFS over a quiet room, and speech over −35 dBFS noise", () => {
     const quiet = mix(syllables(3000, -45), noise(3000, -70, 4));
     expect(speechIn(s16(quiet)).voicedMs).toBeGreaterThanOrEqual(300);
@@ -147,6 +172,9 @@ describe("the hallucination guard (P3, Q9)", () => {
     expect(plan.inputMs).toBeGreaterThan(2500);
     const loudOverNoise = mix(syllables(3000, -20), noise(3000, -35, 5));
     expect(speechIn(s16(loudOverNoise)).voicedMs).toBeGreaterThanOrEqual(300);
+    // Quiet speech right after silence that ends a stretch of steady noise: still speech.
+    const after = cat(noise(1500, -35, 6), silence(500), mix(syllables(2000, -40), noise(2000, -70, 13)));
+    expect(speechIn(s16(after)).voicedMs).toBeGreaterThanOrEqual(300);
     // Too little speech (one short syllable in 3 s): no call.
     const one = cat(syllables(150, -30, { syllableMs: 150, periodMs: 150 }), silence(2850));
     expect(speechIn(s16(one)).voicedMs).toBeLessThan(300);
@@ -190,44 +218,72 @@ describe("the hallucination guard (P3, Q9)", () => {
 
   it("speech followed by silence: one call, not again for the same speech (no repeated call)", () => {
     const tail = new LiveTail();
-    feed(tail, s16(syllables(3000, -30)));
+    feed(tail, s16(cat(syllables(3000, -30), silence(300))));
     const p1 = tail.plan()!;
     expect(tail.apply(p1, [{ start: 0, end: 2.5, text: "말" }])).toBe(true);
-    // Silence keeps coming: the cut input ends where it ended — nothing new.
+    // Silence keeps coming: no new speech — nothing.
     for (let k = 0; k < 5; k++) {
-      feed(tail, s16(silence(1000)), 1, 3 * RATE + k * RATE);
+      feed(tail, s16(silence(1000)), 1, Math.round(3.3 * RATE) + k * RATE);
       expect(tail.plan()).toBeUndefined();
     }
     // New speech: a call again.
-    feed(tail, s16(syllables(1500, -30)), 1, 8 * RATE);
+    feed(tail, s16(syllables(1500, -30)), 1, Math.round(8.3 * RATE));
     expect(tail.plan()).toBeDefined();
+  });
+
+  it("PR #293 r1: a short last word after a pause is sent once (new sound ≥ 1 s and new speech), not again", () => {
+    const tail = new LiveTail();
+    feed(tail, s16(cat(syllables(2000, -30), silence(300))));
+    const p1 = tail.plan()!;
+    tail.apply(p1, [{ start: 0, end: 1.8, text: "문장" }]);
+    // A 0.3 s word, then silence: after a second of new sound, one call.
+    feed(tail, s16(cat(syllables(300, -32, { syllableMs: 180, periodMs: 300 }), silence(700))), 1, ms(2300));
+    const p2 = tail.plan()!;
+    expect(p2).toBeDefined();
+    expect(p2.inputMs).toBeGreaterThan(2400);
+    tail.apply(p2, [
+      { start: 0, end: 1.8, text: "문장" },
+      { start: 2.3, end: 2.6, text: "네" },
+    ]);
+    // More silence: nothing more.
+    feed(tail, s16(silence(2000)), 1, ms(3300));
+    expect(tail.plan()).toBeUndefined();
   });
 });
 
 describe("the tail's timeline (Q1, Q4)", () => {
   const speech = (lenMs: number) => s16(syllables(lenMs, -30));
 
-  it("order: a repeat is taken as nothing, an overlap refused, a hole is a gap; the next piece starts at 0", () => {
+  it("order: a repeat is taken as nothing, an overlap refused, a hole in the stream is a gap", () => {
     const tail = new LiveTail();
     const one = speech(1000);
-    expect(tail.frame(1, 0, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
-    expect(tail.frame(1, 0, one, 0)).toEqual({ ok: true, kept: 0, gap: false });
-    expect(tail.frame(1, RATE / 2, one, 0)).toEqual({ ok: false, code: "meeting_live_order" });
-    expect(tail.frame(1, RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
-    // The recorder's next piece: its first sample is 0.
-    expect(tail.frame(2, 0, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
+    expect(tail.frame(1, 0, 0, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
+    expect(tail.frame(1, 0, 0, one, 0)).toEqual({ ok: true, kept: 0, gap: false });
+    expect(tail.frame(1, RATE / 2, RATE / 2, one, 0)).toEqual({ ok: false, code: "meeting_live_order" });
+    expect(tail.frame(1, RATE, RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
+    // The recorder's next piece, its first sample right after the last one in the stream.
+    expect(tail.frame(2, 0, 2 * RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
     expect(tail.bytes()).toBe(3 * RATE * 2);
     // A frame of an earlier piece: nothing.
-    expect(tail.frame(1, 5 * RATE, one, 0)).toEqual({ ok: true, kept: 0, gap: false });
+    expect(tail.frame(1, 5 * RATE, 5 * RATE, one, 0)).toEqual({ ok: true, kept: 0, gap: false });
     // A hole (the sender backed off): the held sound starts again, a call planned before answers into nothing.
     const g = tail.gen;
-    expect(tail.frame(2, 3 * RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: true });
+    expect(tail.frame(2, 3 * RATE, 5 * RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: true });
     expect(tail.gen).toBe(g + 1);
     expect(tail.gaps).toBe(1);
     expect(tail.bytes()).toBe(RATE * 2);
-    // A piece skipped, or a next piece not starting at 0: gaps too.
-    expect(tail.frame(4, 0, one, 0).ok && tail.gaps).toBe(2);
-    expect(tail.frame(5, 100, one, 0).ok && tail.gaps).toBe(3);
+    // The next piece starting later than 0 but continuing the stream (its start noted late): no gap.
+    expect(tail.frame(3, 100, 6 * RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
+  });
+
+  it("PR #293 r1: the end of a piece lost, the next piece's sample 0 arrives — a gap (the stream jumped)", () => {
+    const tail = new LiveTail();
+    feed(tail, speech(24_000), 1);
+    const plan = tail.plan()!;
+    // Piece 1's last 6 s never came; piece 2 starts at 0 — but 6 s later in the stream.
+    expect(tail.frame(2, 0, streamAt(2, 0), speech(1000), 0)).toEqual({ ok: true, kept: RATE, gap: true });
+    expect(tail.bytes()).toBe(RATE * 2);
+    expect(tail.apply(plan, [{ start: 0, end: 1, text: "옛 답" }])).toBe(false);
   });
 
   it("the buffer keeps the newest 60 s: its front cut is a gap, a call planned before it is dropped", () => {
@@ -253,8 +309,7 @@ describe("the tail's timeline (Q1, Q4)", () => {
     ]);
     feed(tail, speech(15_000), 1, 20 * RATE);
     const p2 = tail.plan()!;
-    // 35 s held: the natural start is at 7 s; the first line starting at or after it is "셋째" at 12 s... unless
-    // "둘째" starts later — here 12 s.
+    // 35 s held: the natural start is at 7 s; the first line starting at or after it is "셋째" at 12 s.
     expect(p2.from).toEqual({ seq: 1, sample: 12 * RATE });
     expect(p2.inputMs).toBeLessThanOrEqual(LIVE.windowMs);
     expect(p2.parts).toEqual([{ seq: 1, sample: 12 * RATE, samples: p2.pcm.length / 2 }]);
@@ -297,24 +352,28 @@ describe("the tail's timeline (Q1, Q4)", () => {
     ).toBe(true);
     expect(plan.from).toEqual({ seq: 1, sample: 7 * RATE });
     // Piece 1 stored up to its cut at 28.6 s (its tail is the next piece's unit).
-    tail.commit(1, 28.6 * RATE);
+    tail.commit([{ seq: 1, from: 0, to: 28.6 * RATE }]);
     expect(tail.lines.map((l) => l.text)).toEqual(["컷 뒤", "다음 조각"]);
     expect(tail.bytes()).toBe(Math.round((30 - 28.6) * RATE) * 2 + 5 * RATE * 2);
     // The line across the cut went: the next call runs although no new sound came.
     expect(tail.plan()).toBeDefined();
-    // A late frame of piece 1 before the cut: nothing kept; after it: kept.
+    // A late frame of piece 1 before the cut: only what is past it kept.
     const t2 = new LiveTail();
     feed(t2, speech(2000), 1, 0);
-    t2.commit(1, 2.5 * RATE);
-    expect(t2.frame(1, 2 * RATE, speech(1000), 0)).toEqual({ ok: true, kept: 0.5 * RATE, gap: false });
-    // The tail (`flush`) of piece 1: all of it, and lines of later pieces stay.
-    tail.commit(1, Infinity);
+    t2.commit([{ seq: 1, from: 0, to: 2.5 * RATE }]);
+    expect(t2.frame(1, 2 * RATE, 2 * RATE, speech(1000), 0)).toEqual({
+      ok: true,
+      kept: 0.5 * RATE,
+      gap: false,
+    });
+    // The tail (`flush`) of piece 1: all of it past its cut, and lines of later pieces stay.
+    tail.commit([{ seq: 1, from: 28.6 * RATE, to: Infinity }]);
     expect(tail.lines.map((l) => l.text)).toEqual(["다음 조각"]);
     // An answer planned before a commit never brings back what it covered.
     const t3 = new LiveTail();
     feed(t3, speech(4000), 3);
     const p3 = t3.plan()!;
-    t3.commit(3, 2 * RATE);
+    t3.commit([{ seq: 3, from: 0, to: 2 * RATE }]);
     t3.apply(p3, [
       { start: 0, end: 1.5, text: "확정된 쪽" },
       { start: 2.2, end: 3, text: "남는 쪽" },
@@ -322,17 +381,47 @@ describe("the tail's timeline (Q1, Q4)", () => {
     expect(t3.lines.map((l) => l.text)).toEqual(["남는 쪽"]);
   });
 
+  it("PR #293 r1: a commit before any sound came still holds for the sound that comes later", () => {
+    const tail = new LiveTail();
+    tail.commit([{ seq: 1, from: 0, to: 28 * RATE }]);
+    expect(tail.heard()).toBe(false);
+    // Piece 1's frames arrive late: only what is past the cut is kept.
+    expect(tail.frame(1, 27 * RATE, streamAt(1, 27 * RATE), speech(2000), 0)).toEqual({
+      ok: true,
+      kept: RATE,
+      gap: false,
+    });
+    expect(tail.bytes()).toBe(RATE * 2);
+  });
+
+  it("PR #293 r1: after a missing piece, a commit removes only what it covered (the missing piece's lines stay)", () => {
+    const tail = new LiveTail();
+    // Piece 2 (missing on the server) and the start of piece 3, live.
+    feed(tail, speech(10_000), 2, 20 * RATE);
+    feed(tail, speech(5000), 3, 0);
+    const plan = tail.plan()!;
+    tail.apply(plan, [
+      { start: 1, end: 5, text: "빠진 조각의 말" },
+      { start: 10.5, end: 13, text: "3번 앞" },
+    ]);
+    // Piece 3 stored up to 2.0 s with nothing carried (its piece before is missing).
+    tail.commit([{ seq: 3, from: 0, to: 2 * RATE }]);
+    expect(tail.lines.map((l) => l.text)).toEqual(["빠진 조각의 말"]);
+    // What is held is the run after the commit only (piece 3 from 2 s).
+    expect(tail.bytes()).toBe(3 * RATE * 2);
+  });
+
   it("a silent commit (no words) still removes the sound it covered", () => {
     const tail = new LiveTail();
     feed(tail, s16(silence(3000)), 1);
-    tail.commit(1, Infinity);
+    tail.commit([{ seq: 1, from: 0, to: Infinity }]);
     expect(tail.bytes()).toBe(0);
   });
 
   it("the next piece's due time comes from the newest frame", () => {
     const tail = new LiveTail();
     expect(tail.dueInMs(0, 30_000)).toBeUndefined();
-    tail.frame(1, 28 * RATE, speech(1000), 1000);
+    tail.frame(1, 28 * RATE, 28 * RATE, speech(1000), 1000);
     expect(tail.dueInMs(1000, 30_000)).toBe(1000);
     expect(tail.dueInMs(1600, 30_000)).toBe(400);
   });
@@ -402,6 +491,10 @@ describe("receiving budgets (Q3)", () => {
     const c = gate.admit("m6", "s", 2);
     gate.abort("m6");
     expect(c.ok && c.ticket.abort.signal.aborted).toBe(true);
+    // The close stops every frame being received, a meeting's first one too (review r1).
+    const d = gate.admit("m7", "s", 2);
+    gate.abortAll();
+    expect(d.ok && d.ticket.abort.signal.aborted).toBe(true);
   });
 });
 
@@ -574,7 +667,8 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     }
     expect(kills.length).toBe(1);
     f.answer({ id: 1, gen: 7, segments: [], secs: 9 });
-    await w.stop();
+    expect(await w.stop()).toBe("exited");
+    await w.exited();
     expect(w.alive()).toBe(false);
     expect(await w.request("/y.wav", "ko", 1500)).toEqual({ ok: false, code: "exit" });
   });
@@ -608,6 +702,23 @@ describe("the resident worker's protocol (Q5, contract)", () => {
       },
     })({ env: FAKE_ENV, gen: 1, dir: "/tmp/x", warm: "/tmp/x/w.wav" });
     expect(await four.start()).toBe(false);
+  });
+
+  it("PR #293 r1: an exit not seen within the deadline is `timeout`; `exited()` waits for the real exit", async () => {
+    const f = fakeChild();
+    const make = sandboxedLiveWorker({ spawn: () => f.child, kill: () => undefined, exitMs: 20 });
+    const w = make({ env: FAKE_ENV, gen: 1, dir: "/tmp/x", warm: "/tmp/x/w.wav" });
+    const s = w.start();
+    await until(() => f.lines.length === 1);
+    f.answer({ ready: true });
+    await s;
+    expect(await w.stop()).toBe("timeout");
+    let gone = false;
+    void w.exited().then(() => (gone = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(gone).toBe(false);
+    f.die();
+    await until(() => gone);
   });
 
   it("fd 3 is split into lines; a line too long is refused before its newline", () => {
