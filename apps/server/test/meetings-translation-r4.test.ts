@@ -269,7 +269,7 @@ describe("RB1: the destination's identity apart from limits and policy", () => {
     expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "failed" });
   });
 
-  it("every effort taken away: halted(policy) — not a connection; restored, still halted until turned on again", async () => {
+  it("every effort taken away: halted(policy) — not a connection; restored, still halted (RC1: for good here)", async () => {
     const t = await app();
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
@@ -283,14 +283,14 @@ describe("RB1: the destination's identity apart from limits and policy", () => {
     await feed(t, m, [3]);
     expect(turns(t)).toHaveLength(1);
     expect((await t.view(id)).translation).toMatchObject({
+      available: false,
       halted: "meeting_translation_model",
-      approvable: true,
     });
-    // On again (the same language): approved from the next line on.
-    expect((await put(t, id, "en")).statusCode).toBe(200);
-    expect(halted(t, id)).toBeNull();
+    // RC1 (was: on again, approved from the next line on): refused — halted for good in this meeting.
+    expect((await put(t, id, "en")).statusCode).toBe(409);
+    expect(halted(t, id)).toBe("meeting_translation_model");
     await feed(t, m, [4]);
-    expect(turns(t).length).toBeGreaterThan(1);
+    expect(turns(t)).toHaveLength(1);
   });
 
   it("Haiku taken away and the meeting ended normally: halted(policy), its last lines 번역 실패 (it cannot be turned on again)", async () => {
@@ -309,8 +309,8 @@ describe("RB1: the destination's identity apart from limits and policy", () => {
     expect(sh["2.1"]).toEqual({ lang: "en", state: "failed" });
     expect(sh["2.2"]).toEqual({ lang: "en", state: "failed" });
     expect((await t.view(id)).translation).toMatchObject({
+      available: false,
       halted: "meeting_translation_model",
-      approvable: false,
     });
   });
 });

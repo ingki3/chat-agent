@@ -140,6 +140,13 @@ export const shownOf = (tr: MeetingTranscript) =>
   Object.fromEntries(
     meetingLines(tr).flatMap((l) => (l.kind === "speech" && l.translation ? [[l.id, l.translation]] : [])),
   );
+/** RC2: a read's texts joined in the order they are shown — each line's words, then its translation. */
+export const joinedDisplay = (tr: MeetingTranscript) =>
+  meetingLines(tr)
+    .flatMap((l) =>
+      l.kind === "speech" ? [l.text, l.translation && "text" in l.translation ? l.translation.text : ""] : [],
+    )
+    .join("");
 export const turns = (t: { rt: FakeRuntime }) => t.rt.turnLog.filter((x) => isTranslation(x.input));
 export const rows = (t: App, id: string) =>
   t.db.$client

@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  MEETING_TRANSLATION_HALTED,
   MEETING_TRANSLATION_NOTICE,
   MeetingStreamEvent,
   meetingLines,
@@ -317,37 +318,35 @@ it("PR #289 RA9: the chip's choice not answered yet — 확인 중; its asking f
   ]);
 });
 
-it("PR #289 RB5: halted, and where its runs go now could be approved — the languages, 다시 켜기 and the notice", () => {
-  const halted = panel({
-    translation: {
-      sourceLang: "ko",
-      targetLang: "en",
-      available: false,
-      reason: "meeting_translation_connection",
-      active: false,
-      halted: "meeting_translation_connection",
-      approvable: true,
-    },
-  });
-  expect(between(halted, "meeting-translation-reapprove")).toEqual(["지금 연결로 다시 켜기"]);
-  expect(halted).not.toMatch(/<option value="ja" disabled=""/);
-  expect(between(halted, "meeting-translation-panel-notice")).toEqual([MEETING_TRANSLATION_NOTICE]);
-  expect(between(halted, "meeting-translation-unavailable")).toEqual([
-    "번역에 쓸 Claude 연결이 없거나 바뀌어 번역할 수 없어요. 다른 연결로 바꿔 보내지 않아요.",
-  ]);
-  // Halted for good: nothing to approve — no button, the languages off.
-  const forGood = panel({
-    translation: {
-      sourceLang: "ko",
-      targetLang: "en",
-      available: false,
-      reason: "meeting_translation_unavailable",
-      active: false,
-      halted: "meeting_not_allowed",
-      approvable: false,
-    },
-  });
-  expect(forGood).not.toContain("meeting-translation-reapprove");
-  expect(forGood).toMatch(/<option value="ja" disabled=""/);
-  expect(forGood).not.toContain("meeting-translation-panel-notice");
+it("PR #289 RC1 (was RB5's 다시 켜기): halted is for good — its reason and 새 회의에서, no button, the choice off", () => {
+  for (const [code, text] of [
+    [
+      "meeting_translation_connection",
+      "번역에 쓸 Claude 연결이 없거나 바뀌어 번역할 수 없어요. 다른 연결로 바꿔 보내지 않아요.",
+    ],
+    ["meeting_translation_model", "이 계정은 Claude Haiku 5.5를 쓸 수 없어 번역을 켤 수 없어요."],
+    ["meeting_not_allowed", "번역이 멈췄어요."],
+  ] as const) {
+    const halted = panel({
+      translation: {
+        sourceLang: "ko",
+        targetLang: "en",
+        available: false,
+        reason: code,
+        active: false,
+        halted: code,
+      },
+    });
+    // P3 (round 5): never a button beside "Haiku 불가" — no re-approval at all.
+    expect(halted).not.toContain("meeting-translation-reapprove");
+    expect(halted).not.toContain("다시 켜기");
+    expect(between(halted, "meeting-translation-halted")).toEqual([`${text} ${MEETING_TRANSLATION_HALTED}`]);
+    expect(halted).not.toContain("meeting-translation-unavailable");
+    expect(halted).toMatch(/<option value="ja" disabled=""/);
+    expect(halted).toMatch(
+      /disabled=""[^>]*data-testid="meeting-translation-target"|data-testid="meeting-translation-target"[^>]*disabled=""/,
+    );
+    expect(halted).not.toContain("meeting-translation-panel-notice");
+  }
+  expect(MEETING_TRANSLATION_HALTED).toBe("이 회의에서는 다시 켤 수 없어요. 새 회의에서 번역을 켜 주세요.");
 });

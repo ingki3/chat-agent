@@ -152,7 +152,6 @@ describe("off by default, on where it can run (확정 사항 1, T2)", () => {
       active: false,
       // RB5: not halted; it could be turned on now.
       halted: null,
-      approvable: true,
     });
     await feed(t, m, [1, 2]);
     expect(await shown(t, m.conversation.id)).toEqual({});
@@ -209,8 +208,12 @@ describe("off by default, on where it can run (확정 사항 1, T2)", () => {
     });
     await feed(t, m, [1, 2]);
     expect(translationTurns(t)).toEqual([]);
-    // Nothing pending is shown for a meeting that cannot be translated now.
-    expect(await shown(t, m.conversation.id)).toEqual({});
+    // Halted (policy) — for good in this meeting (RC1): its lines 번역 실패, never 번역 중.
+    expect(await shown(t, m.conversation.id)).toEqual({
+      "1.0": { lang: "en", state: "failed" },
+      "2.0": { lang: "en", state: "failed" },
+      "2.1": { lang: "en", state: "failed" },
+    });
   });
 
   it("a meeting on Codex: not available (no other connection is used), a start asking for it is refused", async () => {

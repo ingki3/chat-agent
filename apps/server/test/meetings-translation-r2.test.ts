@@ -53,7 +53,7 @@ const put = (t: App, id: string, targetLang: string | null) =>
   t.api(t.f.cookies.owner, "PUT", `/api/meetings/${id}/translation`, { targetLang });
 
 describe("P1: the meeting's own connection changed — never moved to it", () => {
-  it("공용으로 쓰기 turned on for the meeting: translation stops with the reason; turned on again, only the new lines go on it", async () => {
+  it("공용으로 쓰기 turned on for the meeting: translation stops with the reason — for good in this meeting (RC1)", async () => {
     const t = await app({ needsConnection: true });
     const c = connect(t);
     const m = await create(t, { targetLang: "en" });
@@ -67,17 +67,18 @@ describe("P1: the meeting's own connection changed — never moved to it", () =>
     expect((await t.view(id)).translation).toMatchObject({
       available: false,
       reason: "meeting_translation_connection",
+      halted: "meeting_translation_connection",
     });
-    // Turned on again (the same target): approved on the shared connection from the next line on.
-    expect((await put(t, id, "en")).statusCode).toBe(200);
-    expect(t.app.meetings!.get(id)!.translationConnectionId).toBe(c.shared);
+    // RC1 (was: turned on again on the shared connection): halted is for good in this meeting — refused.
+    const again = await put(t, id, "en");
+    expect(again.statusCode).toBe(409);
+    expect(again.json()).toEqual({ error: "meeting_translation_unavailable" });
+    expect((await put(t, id, null)).statusCode).toBe(409);
     await feed(t, m, [4]);
-    expect(used(t).filter((x) => x === c.shared).length).toBeGreaterThan(0);
-    // Nothing of the lines approved on the personal connection went on the shared one (lines or context).
-    const shared = sentOn(t, c.shared);
-    for (const l of ["1.0", "2.0", "2.1", "3.0", "3.1"]) expect(shared).not.toContain(l);
-    // Those lines cannot go anywhere now: 번역 실패 (never another connection).
-    expect((await shown(t, id))["3.0"]).toEqual({ lang: "en", state: "failed" });
+    expect(used(t).filter((x) => x === c.shared)).toEqual([]);
+    // Every line of the meeting 번역 실패 (a connection halt: the translated ones too), never another connection.
+    const sh = await shown(t, id);
+    for (const l of ["1.0", "2.0", "3.0", "4.0"]) expect(sh[l]).toEqual({ lang: "en", state: "failed" });
   });
 
   it("a batch under way when the meeting's connection changes is stopped before its answer is stored", async () => {
@@ -188,13 +189,20 @@ describe("P2: every permission change stops a batch at once", () => {
 });
 
 describe("P2: the effort a job uses is checked right before it is sent", () => {
-  it("the admin allows only another effort while the session opens: nothing is sent", async () => {
+  it("the admin allows only another effort while the session opens: nothing is sent at the old one", async () => {
     let release!: () => void;
     const hold = new Promise<void>((r) => (release = r));
+    const efforts: (string | null | undefined)[] = [];
     class Slow extends FakeRuntime {
       override async start(ctx: StartContext) {
         if (ctx.model === MEETING_TRANSLATION_MODEL) await hold;
-        return super.start(ctx);
+        const s = await super.start(ctx);
+        const turn = s.turn.bind(s);
+        s.turn = (input) => {
+          if (input.model === MEETING_TRANSLATION_MODEL) efforts.push(input.effort);
+          return turn(input);
+        };
+        return s;
       }
     }
     const t = await app({ rt: new Slow({ runTools: true, models: MODELS }) });
@@ -212,8 +220,10 @@ describe("P2: the effort a job uses is checked right before it is sent", () => {
     });
     release();
     await t.app.meetings!.translationIdle();
-    expect(turns(t)).toEqual([]);
-    expect(rows(t, m.conversation.id)).toEqual([]);
+    // RC4: the policy's write tells the translator (an approvals change): the job begun at `low` is stopped before it
+    // sends; the lines go again at the effort allowed now — never at `low`.
+    expect(efforts).not.toContain("low");
+    expect(efforts.every((e) => e === "medium")).toBe(true);
   });
 });
 

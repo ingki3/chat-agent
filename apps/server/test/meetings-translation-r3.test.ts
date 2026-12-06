@@ -13,7 +13,7 @@ import {
   feed,
   inFlight,
   isTranslation,
-  joinedShown,
+  joinedDisplay,
   MODELS,
   register,
   rows,
@@ -74,14 +74,14 @@ describe("RA1: one destination — the minutes' own decision", () => {
     await feed(t, m, [3]);
     expect(translationContexts(t)).toHaveLength(1);
     expect(halted(t, id)).toBe("meeting_translation_connection");
-    // Turning it on again asks the same decision: Codex — refused.
+    // Turning it on again: refused — halted is for good in this meeting (RC1; was `meeting_translation_runtime`).
     const r = await put(t, id, "en");
-    expect([r.statusCode, r.json().error]).toEqual([409, "meeting_translation_runtime"]);
+    expect([r.statusCode, r.json().error]).toEqual([409, "meeting_translation_unavailable"]);
   });
 });
 
 describe("RA2: the approval is the whole destination — connection and credential", () => {
-  it("the personal key replaced: no line approved on the old key goes with the new one; on again, only new lines", async () => {
+  it("the personal key replaced: no line approved on the old key goes with the new one; never on again (RC1)", async () => {
     const t = await app({ needsConnection: true });
     const c = connect(t);
     const m = await create(t, { targetLang: "en" });
@@ -96,24 +96,13 @@ describe("RA2: the approval is the whole destination — connection and credenti
     expect(translationContexts(t).map((x) => x.connectionVersion)).toEqual([1]);
     expect(halted(t, id)).toBe("meeting_translation_connection");
     expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "failed" });
-    // On again: approved on version 2 from the next line; 2.1 and the lines before are never revived.
-    expect((await put(t, id, "en")).statusCode).toBe(200);
-    expect(halted(t, id)).toBeNull();
+    // RC1 (was: on again, approved on version 2): halted for good in this meeting — refused; nothing goes with
+    // version 2, and every line says 번역 실패 (a connection halt: the translated ones too).
+    expect((await put(t, id, "en")).statusCode).toBe(409);
     await feed(t, m, [4]);
-    const after = translationContexts(t).slice(1);
-    expect(after.length).toBeGreaterThan(0);
-    expect(after.every((x) => x.connectionVersion === 2)).toBe(true);
-    const sent = turns(t)
-      .slice(1)
-      .flatMap((x) => {
-        const b = JSON.parse(x.input.trim().split("\n")[1]!) as {
-          lines: { id: string }[];
-          context: { id: string }[];
-        };
-        return [...b.lines, ...b.context].map((l) => l.id);
-      });
-    for (const l of ["1.0", "2.0", "2.1", "3.0", "3.1"]) expect(sent).not.toContain(l);
-    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "failed" });
+    expect(translationContexts(t).map((x) => x.connectionVersion)).toEqual([1]);
+    const sh = await shown(t, id);
+    for (const l of ["1.0", "2.0", "2.1", "4.0"]) expect(sh[l]).toEqual({ lang: "en", state: "failed" });
   });
 });
 
@@ -206,8 +195,10 @@ describe("RA5: a read masks the rows it returns", () => {
     const sh = await shown(t, id);
     // Its stale row is not shown (the stopped meeting's line says 번역 실패 — RB1).
     expect(sh["2.0"]).toEqual({ lang: "en", state: "failed" });
-    expect(joinedShown(sh)).not.toContain(value);
-    expect(joinedShown(sh)).toContain("[숨김]");
+    // RC2: masked in the order shown (each line's words, then its translation) — never the value, joined so.
+    const tr = await t.transcript(id);
+    // (was: the translations alone joined held it — 2.0's own words lie between them as shown, so no mask is due.)
+    expect(joinedDisplay(tr)).not.toContain(value);
   });
 });
 
@@ -401,14 +392,9 @@ describe("RA8: `?since=` follows approvals and halts", () => {
     await t.app.meetings!.translationIdle();
     expect(halted(t, id)).toBe("meeting_translation_connection");
     await changed(f0);
-    // On again (approved on the shared connection): the halt's state goes.
-    const f1 = await t.transcript(id);
-    expect((await put(t, id, "en")).statusCode).toBe(200);
-    expect(halted(t, id)).toBeNull();
-    const after = await t.transcript(id);
-    const since = await t.transcript(id, f1.version);
-    expect(after.version).toBeGreaterThan(f1.version);
-    expect(since.pieces.length).toBeGreaterThan(0);
+    // RC1 (was: on again on the shared connection, the halt's state gone): refused — halted for good here.
+    expect((await put(t, id, "en")).statusCode).toBe(409);
+    expect(halted(t, id)).toBe("meeting_translation_connection");
   });
 });
 
