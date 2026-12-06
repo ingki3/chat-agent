@@ -400,6 +400,19 @@ function probePcm(file: string): PcmFile | undefined {
   }
 }
 
+/** #286: all of `buf` written to `fd` (a short write goes on from where it stopped). Exported for the tests. */
+export function writeAll(
+  fd: number,
+  buf: Buffer,
+  write: (fd: number, b: Buffer, offset: number, length: number) => number = fs.writeSync,
+): void {
+  for (let at = 0; at < buf.length;) {
+    const n = write(fd, buf, at, buf.length - at);
+    if (n <= 0) throw new Error("short write");
+    at += n;
+  }
+}
+
 /** #286: a tail's WAV removed (true when it is gone). Never throws. */
 function removeWav(file: string): boolean {
   try {
@@ -566,6 +579,8 @@ export class MeetingService {
   private liveReq = 0;
   /** The window the call under way holds (its bytes count against the live memory). */
   private liveCallBytes = 0;
+  /** Generation folders of an earlier server whose worker could not be told yet: kept, reaped on a later pass. */
+  private liveReapLeft: Set<string> | undefined;
   /** Tails' WAVs whose removal failed: removed again before the next call (PR #293 r4). */
   private readonly liveLeftWavs = new Set<string>();
 
@@ -639,7 +654,7 @@ export class MeetingService {
     this.translator?.haltAll("meeting_switched_off");
     this.translator?.dropAll();
     // #286 (Q8): every provisional line and buffer gone, the worker stopped.
-    this.liveDiscardAll();
+    this.liveGuard(() => this.liveDiscardAll());
     // RE2: before reading anything, the minutes runs this process began are stopped, and the step under way — so
     // nothing more is made while the switch is off, whatever the database answers next.
     for (const runId of this.liveMinutes.values()) void this.o.runs?.interrupt(runId).catch(() => undefined);
@@ -1549,7 +1564,7 @@ export class MeetingService {
       })
       .immediate();
     // #286 (Q8): the recording is over — its provisional lines and buffer go now.
-    this.liveDiscard(conversationId);
+    this.liveGuard(() => this.liveDiscard(conversationId));
     this.changed(conversationId);
     this.housekeep();
     this.wake();
@@ -1573,7 +1588,7 @@ export class MeetingService {
    */
   private requestEnd(conversationId: string, end: PendingEnd, now = true): void {
     // #286 (Q8): an end intent drops the meeting's provisional lines at once (memory only — never reads, never throws).
-    this.liveDiscard(conversationId);
+    this.liveGuard(() => this.liveDiscard(conversationId));
     const ends = this.pendingEnds.get(conversationId) ?? {};
     if (end.kind === "stop") ends.stop ??= end;
     else ends.finish ??= end;
@@ -1976,7 +1991,7 @@ export class MeetingService {
     this.pendingEnds.delete(c.id);
     this.liveMinutes.delete(c.id);
     this.translator?.drop(c.id);
-    this.liveDiscard(c.id);
+    this.liveGuard(() => this.liveDiscard(c.id));
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
   }
@@ -2593,8 +2608,12 @@ export class MeetingService {
     this.offRegistered();
     clearInterval(this.timer);
     clearInterval(this.liveTimer);
-    this.liveDiscardAll();
-    const live = this.liveStopWorker();
+    let live: Promise<void> = Promise.resolve();
+    this.liveGuard(() => {
+      this.liveDiscardAll();
+      live = this.liveStopWorker();
+    });
+
     this.current?.stop.abort();
     await Promise.all([this.slot, this.translator?.close(), live]);
   }
@@ -2612,18 +2631,29 @@ export class MeetingService {
   /** At start: the start's judgement (`settleBoot`, tried again on every pass until it is done), then the clean-up. */
   private recover(): void {
     this.settleBoot();
-    // #286 (PR #293 r4): a provisional worker an earlier server left running is killed before its folder goes.
+    // #286 (PR #293 r4–r5): a provisional worker an earlier server left running is killed before its folder goes.
+    this.liveReap();
+    this.sweep();
+  }
+
+  /**
+   * #286 (PR #293 r5): the workers an earlier server left (`reapLeftWorkers`) — at start for every live folder, then on
+   * every pass for the folders whose process could not be told yet (they stay, and the sweep leaves them, until it can).
+   */
+  private liveReap(): void {
     try {
-      const killed = reapLeftWorkers(storagePaths(this.o.dataDir).meetingScratch);
-      if (killed.length)
+      const r = reapLeftWorkers(storagePaths(this.o.dataDir).meetingScratch, {
+        ...(this.liveReapLeft ? { only: this.liveReapLeft } : {}),
+      });
+      this.liveReapLeft = new Set(r.kept);
+      if (r.killed.length)
         logEvent(this.o.log, "warn", "meeting.live_failed", {
           meetingCode: "live_reaped",
-          count: killed.length,
+          count: r.killed.length,
         });
     } catch {
-      // nothing to reap
+      // tried again on the next pass (the folders it knows of stay protected)
     }
-    this.sweep();
   }
 
   /** The meetings the last process left (read for the start's judgement): recording or finishing, and ending. */
@@ -2687,6 +2717,8 @@ export class MeetingService {
    * checks as an upload's — review r1 P2-5).
    */
   private sweep(): void {
+    // #286: an earlier server's workers not told yet are tried again first (their folders stay until then).
+    if (this.liveReapLeft?.size) this.liveReap();
     const p = storagePaths(this.o.dataDir);
     let ok = true;
     let rootReal = p.root;
@@ -2709,8 +2741,10 @@ export class MeetingService {
         for (const n of fs.readdirSync(p.meetingScratch)) {
           const dir = path.join(p.meetingScratch, n);
           if (this.workdirNow && path.basename(this.workdirNow) === n) continue;
-          // #286 (Q5): the resident worker's generation folder, while it runs and until its exit was seen.
+          // #286 (Q5): the resident worker's generation folder, while it runs and until its exit was seen — and an earlier
+          // server's whose worker could not be told yet (PR #293 r5).
           if (this.liveDir && path.basename(this.liveDir) === n) continue;
+          if (this.liveReapLeft?.has(n)) continue;
           if (!removeTree(dir)) ok = false;
         }
       if (walkable(p.meetings))
@@ -2786,7 +2820,7 @@ export class MeetingService {
   /** The audio slot: the next step on the whole server, when none runs (and the start's judgement is done). */
   private pump(): void {
     // #286 (Q2): a provisional step holding the slot gives way as soon as confirmed work is there.
-    if (this.slot) return this.liveYield();
+    if (this.slot) return this.liveGuard(() => this.liveYield());
     if (this.closed || this.bootPending()) return;
     let job: Job | FinalJob | undefined;
     try {
@@ -3261,7 +3295,7 @@ export class MeetingService {
     });
     if (!stored) return;
     // #286 (RT1): piece `row.seq` is confirmed — everything provisional of it and of the pieces before goes.
-    this.liveCommitted(meetingId, row.seq);
+    this.liveGuard(() => this.liveCommitted(meetingId, row.seq));
     logEvent(this.o.log, "info", "meeting.piece_done", {
       conversationId: meetingId,
       meetingSeq: row.seq,
@@ -3309,7 +3343,7 @@ export class MeetingService {
     }
     // #286 (RT1): the tail after the cut stored (words or none): piece `row.seq` and those before are confirmed.
     if (this.store(meetingId, row, undefined, segments, { cutMs: null }, true))
-      this.liveCommitted(meetingId, row.seq);
+      this.liveGuard(() => this.liveCommitted(meetingId, row.seq));
   }
 
   /**
@@ -3601,13 +3635,31 @@ export class MeetingService {
   }
 
   /**
-   * A confirmed commit of piece `seq` stored (RT1): it and the pieces before are no longer provisional — remembered
-   * whether or not any live sound came yet.
+   * A confirmed commit of piece `seq` stored (RT1): it and the pieces before are no longer provisional.
    */
   private liveCommitted(conversationId: string, seq: number): void {
-    if (!this.o.liveWorker) return;
-    this.liveTail(conversationId).commit(seq);
+    // Memory only (PR #293 r5): nothing is read on the confirmed path. A meeting with no tail yet gets the pieces it
+    // knows confirmed from the database when its tail is made (its next frame or tick).
+    const tail = this.liveTails.get(conversationId);
+    if (!tail) return;
+    tail.commit(seq);
     this.changed(conversationId);
+  }
+
+  /**
+   * A provisional hook on a confirmed path (PR #293 r5): whatever it throws is only the provisional lines' (logged), never
+   * the confirmed step's — no confirmed state changes because of it.
+   */
+  private liveGuard(hook: () => void): void {
+    try {
+      hook();
+    } catch (e) {
+      try {
+        logEvent(this.o.log, "warn", "meeting.live_failed", { err: e });
+      } catch {
+        // nothing more to do
+      }
+    }
   }
 
   /**
@@ -3958,8 +4010,9 @@ export class MeetingService {
           0o600,
         );
         try {
-          fs.writeSync(fd, wavHeader(plan.pcm.length));
-          fs.writeSync(fd, plan.pcm);
+          // Every byte, a short write moving on from where it stopped (PR #293 r5); the call only once all is there.
+          writeAll(fd, wavHeader(plan.pcm.length));
+          writeAll(fd, plan.pcm);
         } finally {
           fs.closeSync(fd);
         }
@@ -3975,15 +4028,16 @@ export class MeetingService {
       if (a.ok) {
         if (!clean) return this.liveFailed(run.meetingId, "live_wav");
         tail.failures = 0;
-        const shown =
-          this.liveTails.get(run.meetingId) === tail &&
-          this.liveShowable(run.meetingId) &&
-          tail.apply(plan, a.segments, "ko") === "shown";
-        if (shown) this.changed(run.meetingId);
+        const result =
+          this.liveTails.get(run.meetingId) === tail && this.liveShowable(run.meetingId)
+            ? tail.apply(plan, a.segments, "ko")
+            : { status: "stale" as const, added: 0 };
+        if (result.status === "shown") this.changed(run.meetingId);
+        // The lines this call really added (PR #293 r5).
         logEvent(this.o.log, "info", "meeting.live_call", {
           conversationId: run.meetingId,
           durationMs: this.now() - began,
-          count: shown ? a.segments.length : 0,
+          count: result.added,
         });
         return;
       }
