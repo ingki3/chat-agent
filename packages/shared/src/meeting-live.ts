@@ -71,5 +71,4 @@ export const MEETING_LIVE_LOG_CODES = [
   "live_error",
   "live_stop_unconfirmed",
   "live_wav",
-  "live_reaped",
 ] as const;

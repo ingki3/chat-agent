@@ -69,7 +69,7 @@ import {
   type LivePlan,
   type LiveTicket,
 } from "./provisional.js";
-import { reapLeftWorkers, type LiveWorker, type LiveWorkerFactory } from "./live-worker.js";
+import type { LiveWorker, LiveWorkerFactory } from "./live-worker.js";
 import {
   answerMeetingTool,
   MEETING_NOTE_FAILED,
@@ -579,10 +579,6 @@ export class MeetingService {
   private liveReq = 0;
   /** The window the call under way holds (its bytes count against the live memory). */
   private liveCallBytes = 0;
-  /** Generation folders of an earlier server whose worker could not be told yet: kept, reaped on a later pass. */
-  private liveReapLeft: Set<string> | undefined;
-  /** The earlier server's folder list could not be read: every live folder is kept and read again (PR #293 r6). */
-  private liveReapAll = false;
   /** Tails' WAVs whose removal failed: removed again before the next call (PR #293 r4). */
   private readonly liveLeftWavs = new Set<string>();
 
@@ -2633,31 +2629,8 @@ export class MeetingService {
   /** At start: the start's judgement (`settleBoot`, tried again on every pass until it is done), then the clean-up. */
   private recover(): void {
     this.settleBoot();
-    // #286 (PR #293 r4–r5): a provisional worker an earlier server left running is killed before its folder goes.
-    this.liveReap();
+    // #286 (PR #293 replan 2, RT6): an earlier server's live folders go with the sweep (its worker ends by itself).
     this.sweep();
-  }
-
-  /**
-   * #286 (PR #293 r5): the workers an earlier server left (`reapLeftWorkers`) — at start for every live folder, then on
-   * every pass for the folders whose process could not be told yet (they stay, and the sweep leaves them, until it can).
-   */
-  private liveReap(): void {
-    try {
-      const r = reapLeftWorkers(storagePaths(this.o.dataDir).meetingScratch, {
-        ...(this.liveReapLeft && !this.liveReapAll ? { only: this.liveReapLeft } : {}),
-      });
-      // The folder list unread (PR #293 r6): nothing is told — every live folder stays, and all are read again.
-      this.liveReapAll = r.unread;
-      this.liveReapLeft = new Set(r.kept);
-      if (r.killed.length)
-        logEvent(this.o.log, "warn", "meeting.live_failed", {
-          meetingCode: "live_reaped",
-          count: r.killed.length,
-        });
-    } catch {
-      // tried again on the next pass (the folders it knows of stay protected)
-    }
   }
 
   /** The meetings the last process left (read for the start's judgement): recording or finishing, and ending. */
@@ -2721,8 +2694,6 @@ export class MeetingService {
    * checks as an upload's — review r1 P2-5).
    */
   private sweep(): void {
-    // #286: an earlier server's workers not told yet are tried again first (their folders stay until then).
-    if (this.liveReapAll || this.liveReapLeft?.size) this.liveReap();
     const p = storagePaths(this.o.dataDir);
     let ok = true;
     let rootReal = p.root;
@@ -2745,10 +2716,8 @@ export class MeetingService {
         for (const n of fs.readdirSync(p.meetingScratch)) {
           const dir = path.join(p.meetingScratch, n);
           if (this.workdirNow && path.basename(this.workdirNow) === n) continue;
-          // #286 (Q5): the resident worker's generation folder, while it runs and until its exit was seen — and an earlier
-          // server's whose worker could not be told yet (PR #293 r5).
+          // #286 (Q5): the resident worker's generation folder, while it runs and until its exit was seen.
           if (this.liveDir && path.basename(this.liveDir) === n) continue;
-          if (this.liveReapLeft?.has(n) || (this.liveReapAll && n.startsWith("live-"))) continue;
           if (!removeTree(dir)) ok = false;
         }
       if (walkable(p.meetings))
@@ -3843,9 +3812,8 @@ export class MeetingService {
         return this.liveFailed(meetingId, "live_exit");
       }
       if (!this.liveWorker) {
-        // No new worker while one before may still run (PR #293 r6): this server's not seen gone yet, or an earlier
-        // server's not told yet — the confirmed work goes on meanwhile.
-        if (this.liveStopping || this.liveReapAll || this.liveReapLeft?.size) return;
+        // No new worker while this server's last one is not seen gone yet — the confirmed work goes on meanwhile.
+        if (this.liveStopping) return;
         return this.liveClaim({ meetingId, kind: "start", dropped: false }, (run) => this.liveStart(run));
       }
       const plan = tail.plan();
