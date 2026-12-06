@@ -477,7 +477,8 @@ class Bucket {
     this.at = now;
   }
   private fill(now: number): void {
-    this.tokens = Math.min(this.burst, this.tokens + ((now - this.at) / 1000) * this.rate);
+    // A clock set back never takes tokens away (PR #293 r6): no time passed, the last moment kept.
+    this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.at) / 1000) * this.rate);
     this.at = Math.max(this.at, now);
   }
   take(n: number, now: number): boolean {

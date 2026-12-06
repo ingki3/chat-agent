@@ -560,6 +560,8 @@ export class MeetingService {
   private liveCallBytes = 0;
   /** Generation folders of an earlier server whose worker could not be told yet: kept, reaped on a later pass. */
   private liveReapLeft: Set<string> | undefined;
+  /** The earlier server's folder list could not be read: every live folder is kept and read again (PR #293 r6). */
+  private liveReapAll = false;
   /** Tails' WAVs whose removal failed: removed again before the next call (PR #293 r4). */
   private readonly liveLeftWavs = new Set<string>();
 
@@ -2216,8 +2218,10 @@ export class MeetingService {
   private liveReap(): void {
     try {
       const r = reapLeftWorkers(storagePaths(this.o.dataDir).meetingScratch, {
-        ...(this.liveReapLeft ? { only: this.liveReapLeft } : {}),
+        ...(this.liveReapLeft && !this.liveReapAll ? { only: this.liveReapLeft } : {}),
       });
+      // The folder list unread (PR #293 r6): nothing is told — every live folder stays, and all are read again.
+      this.liveReapAll = r.unread;
       this.liveReapLeft = new Set(r.kept);
       if (r.killed.length)
         logEvent(this.o.log, "warn", "meeting.live_failed", {
@@ -2291,7 +2295,7 @@ export class MeetingService {
    */
   private sweep(): void {
     // #286: an earlier server's workers not told yet are tried again first (their folders stay until then).
-    if (this.liveReapLeft?.size) this.liveReap();
+    if (this.liveReapAll || this.liveReapLeft?.size) this.liveReap();
     const p = storagePaths(this.o.dataDir);
     let ok = true;
     let rootReal = p.root;
@@ -2317,7 +2321,7 @@ export class MeetingService {
           // #286 (Q5): the resident worker's generation folder, while it runs and until its exit was seen — and an earlier
           // server's whose worker could not be told yet (PR #293 r5).
           if (this.liveDir && path.basename(this.liveDir) === n) continue;
-          if (this.liveReapLeft?.has(n)) continue;
+          if (this.liveReapLeft?.has(n) || (this.liveReapAll && n.startsWith("live-"))) continue;
           if (!removeTree(dir)) ok = false;
         }
       if (walkable(p.meetings))
@@ -2402,10 +2406,14 @@ export class MeetingService {
     }
     if (!job) return;
     // #286 (Q2): the time from confirmed work's arrival to its start, when a provisional step was in its way.
-    if (this.liveYieldAt !== undefined) {
-      logEvent(this.o.log, "info", "meeting.live_yield", { durationMs: this.now() - this.liveYieldAt });
-      this.liveYieldAt = undefined;
-    }
+    // Taken out first; measured and logged only inside the guard (PR #293 r6: a log that fails never keeps the
+    // confirmed step from starting).
+    const yieldAt = this.liveYieldAt;
+    this.liveYieldAt = undefined;
+    if (yieldAt !== undefined)
+      this.liveGuard(() =>
+        logEvent(this.o.log, "info", "meeting.live_yield", { durationMs: this.now() - yieldAt }),
+      );
     const which = jobKey(job);
     let done!: () => void;
     // Taken before the step starts: whatever it wakes on its way never starts a second one.
@@ -3400,7 +3408,9 @@ export class MeetingService {
         return this.liveFailed(meetingId, "live_exit");
       }
       if (!this.liveWorker) {
-        if (this.liveStopping) return;
+        // No new worker while one before may still run (PR #293 r6): this server's not seen gone yet, or an earlier
+        // server's not told yet — the confirmed work goes on meanwhile.
+        if (this.liveStopping || this.liveReapAll || this.liveReapLeft?.size) return;
         return this.liveClaim({ meetingId, kind: "start", dropped: false }, (run) => this.liveStart(run));
       }
       const plan = tail.plan();
