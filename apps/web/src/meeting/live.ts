@@ -20,7 +20,11 @@ const OUT_RATE = MEETING_LIVE.rate;
 export const LIVE_TAP_URL = "/meeting-live-tap.js";
 export const LIVE_TAP_NAME = "meeting-live-tap";
 
-export type LiveFrame = { seq: number; sample: number; pcm: Int16Array };
+/**
+ * One frame: its piece, its first sample's place in the piece, and in the tab's one sample stream (`at`: 16 kHz samples
+ * from the context's start — a frame lost anywhere, at a piece's edge too, leaves a jump the server sees: PR #293 r1).
+ */
+export type LiveFrame = { seq: number; sample: number; at: number; pcm: Int16Array };
 
 /**
  * The context's samples (`inRate`) to 16 kHz s16, and into frames of at most `frameSamples` placed on the recorder's
@@ -109,6 +113,7 @@ export class LiveFramer {
       out.push({
         seq: b.seq,
         sample: from - b.at,
+        at: from,
         pcm: Int16Array.from(p.data.slice(from - p.at, to - p.at)),
       });
     }
@@ -172,7 +177,8 @@ export type LiveSenderState = "starting" | "on" | "paused" | "off";
 
 /** One recording's live tap: opened after the recorder, stopped with it (or by a refusal) — never the recording's failure. */
 export class LiveSender {
-  private framer: LiveFramer | undefined;
+  /** Readable by tests: let go once stopped. */
+  framer: LiveFramer | undefined;
   private node: AudioWorkletNode | undefined;
   private src: MediaStreamAudioSourceNode | undefined;
   private stopped = false;
@@ -297,6 +303,9 @@ export class LiveSender {
     }
     this.node = undefined;
     this.src = undefined;
+    // Nothing of it kept (PR #293 r1): the samples being built and the boundaries go with the framer.
+    this.framer = undefined;
+    this.early = [];
   }
 
   get active(): boolean {
