@@ -95,7 +95,9 @@ export function fixtureLiveWorker(): LiveWorkerFactory {
       },
       async stop() {
         up = false;
+        return "exited" as const;
       },
+      exited: async () => undefined,
       alive: () => up,
     };
   };

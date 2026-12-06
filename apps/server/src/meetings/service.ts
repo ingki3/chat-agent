@@ -67,6 +67,7 @@ import {
   PIECE_SAMPLES_MAX,
   type FrameResult,
   type LivePlan,
+  type LiveRange,
   type LiveTicket,
 } from "./provisional.js";
 import type { LiveWorker, LiveWorkerFactory } from "./live-worker.js";
@@ -541,11 +542,14 @@ export class MeetingService {
   private liveWorker: LiveWorker | undefined;
   private liveDir: string | undefined;
   private liveGen = 0;
-  /** A worker being stopped: no next generation before its exit was seen (review Q5). */
+  /**
+   * A worker being stopped: `liveStopped` once its stop answered (its exit seen or its deadline passed — the slot waits
+   * for that), `liveStopping` until its exit was really seen (no next generation, its folder kept — PR #293 r1).
+   */
+  private liveStopped: Promise<void> | undefined;
   private liveStopping: Promise<void> | undefined;
-  /** Consecutive failures (a failed start, a call past its budget, a worker gone, an error) and the next start. */
-  private liveFailures = 0;
-  private liveRetryAt = 0;
+  /** When confirmed work first came while a provisional step held the slot (logged when that work starts). */
+  private liveYieldAt: number | undefined;
   /** Meetings whose provisional lines are off (`LIVE.maxFailures` in a row): their recording goes on. */
   private readonly liveOff = new Set<string>();
   /** The provisional step holding the slot, if any. */
@@ -2767,6 +2771,11 @@ export class MeetingService {
       return;
     }
     if (!job) return;
+    // #286 (Q2): the time from confirmed work's arrival to its start, when a provisional step was in its way.
+    if (this.liveYieldAt !== undefined) {
+      logEvent(this.o.log, "info", "meeting.live_yield", { durationMs: this.now() - this.liveYieldAt });
+      this.liveYieldAt = undefined;
+    }
     const which = jobKey(job);
     let done!: () => void;
     // Taken before the step starts: whatever it wakes on its way never starts a second one.
@@ -3226,8 +3235,12 @@ export class MeetingService {
       errorCode: null,
     });
     if (!stored) return;
-    // #286 (Q4): what this commit covered — the earlier pieces, this one up to its cut — is no longer provisional.
-    this.liveCommitted(meetingId, row.seq, cutMs);
+    // #286 (Q4, PR #293 r1): exactly what this commit covered — the tail it carried of the piece before (from that
+    // piece's cut), and this piece up to its own cut — is no longer provisional.
+    this.liveCommitted(meetingId, [
+      ...(carryPcm && prev ? [{ seq: prev.seq, from: msBytes(prev.cutMs!) / 2, to: Infinity }] : []),
+      { seq: row.seq, from: 0, to: cutMs === undefined ? Infinity : msBytes(cutMs) / 2 },
+    ]);
     logEvent(this.o.log, "info", "meeting.piece_done", {
       conversationId: meetingId,
       meetingSeq: row.seq,
@@ -3275,7 +3288,7 @@ export class MeetingService {
     }
     // #286 (Q4): the tail after the cut stored (words or none): this piece is no longer provisional at all.
     if (this.store(meetingId, row, undefined, segments, { cutMs: null }, true))
-      this.liveCommitted(meetingId, row.seq, undefined);
+      this.liveCommitted(meetingId, [{ seq: row.seq, from: msBytes(cut) / 2, to: Infinity }]);
   }
 
   /**
@@ -3440,6 +3453,7 @@ export class MeetingService {
    * running and its start judged, a worker to make lines with, the meeting there, the session's tab, the switch on, the
    * owner still allowed (else its lines go — the recording's own path stops it), `recording` and not being ended, its
    * provisional lines not turned off. Nothing here touches the confirmed path (no piece number, no `lastPieceAt`).
+   * The request's own sign-in and the owner's write access are the route's (`accessStillHolds`).
    */
   private liveCheck(conversationId: string, token: string | undefined): MeetingRow {
     if (!this.started || this.closed || this.bootPending())
@@ -3458,10 +3472,14 @@ export class MeetingService {
     return m;
   }
 
-  /** A frame's place is one this recording can have (P5): the piece being recorded at most (a few for uploads on their way). */
-  private liveFrameOk(conversationId: string, seq: number, sample: number): boolean {
+  /**
+   * A frame's place is one this recording can have (P5): the piece being recorded at most (a few for uploads on their
+   * way), a place inside a piece, and its place in the tab's sample stream.
+   */
+  private liveFrameOk(conversationId: string, seq: number, sample: number, at: number): boolean {
     if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES) return false;
     if (!Number.isInteger(sample) || sample < 0 || sample >= PIECE_SAMPLES_MAX) return false;
+    if (!Number.isSafeInteger(at) || at < 0) return false;
     const top = this.o.db
       .select({ n: sql<number>`max(${meetingPieces.seq})` })
       .from(meetingPieces)
@@ -3477,12 +3495,12 @@ export class MeetingService {
   liveAdmit(
     conversationId: string,
     token: string | undefined,
-    seq: number,
-    sample: number,
+    frame: { seq: number; sample: number; at: number },
     declared: number | undefined,
   ): LiveTicket {
     const m = this.liveCheck(conversationId, token);
-    if (!this.liveFrameOk(conversationId, seq, sample)) throw new MeetingRefusal("meeting_live_frame", 400);
+    if (!this.liveFrameOk(conversationId, frame.seq, frame.sample, frame.at))
+      throw new MeetingRefusal("meeting_live_frame", 400);
     if (declared !== undefined) {
       if (declared > MEETING_LIVE.frameBytesMax) throw new MeetingRefusal("meeting_live_frame", 413);
       if (declared === 0 || declared % 2) throw new MeetingRefusal("meeting_live_frame", 400);
@@ -3499,8 +3517,7 @@ export class MeetingService {
   liveTake(
     ticket: LiveTicket,
     token: string | undefined,
-    seq: number,
-    sample: number,
+    frame: { seq: number; sample: number; at: number },
     pcm: Buffer,
   ): Extract<FrameResult, { ok: true }> {
     if (ticket.abort.signal.aborted) throw new MeetingRefusal("meeting_not_recording", 409);
@@ -3508,21 +3525,27 @@ export class MeetingService {
     this.liveCheck(id, token);
     if (!pcm.length || pcm.length % 2 || pcm.length > MEETING_LIVE.frameBytesMax)
       throw new MeetingRefusal("meeting_live_frame", 400);
-    if (sample + pcm.length / 2 > PIECE_SAMPLES_MAX) throw new MeetingRefusal("meeting_live_frame", 400);
-    let tail = this.liveTails.get(id);
-    if (!tail) {
-      tail = new LiveTail();
-      this.liveTails.set(id, tail);
-    }
-    const r = tail.frame(seq, sample, pcm, this.now());
+    if (frame.sample + pcm.length / 2 > PIECE_SAMPLES_MAX)
+      throw new MeetingRefusal("meeting_live_frame", 400);
+    const tail = this.liveTail(id);
+    const r = tail.frame(frame.seq, frame.sample, frame.at, pcm, this.now());
     if (!r.ok) throw new MeetingRefusal(r.code, 409);
     if (r.gap) logEvent(this.o.log, "info", "meeting.live_gap", { conversationId: id, count: tail.gaps });
     return r;
   }
 
-  /** A live frame ended (taken, refused or cut off): its budgets back. */
-  liveDone(ticket: LiveTicket, used: number): void {
-    this.liveGate.release(ticket, used);
+  /** A live frame ended (taken, refused or cut off): its budgets back — the bytes it consumed stay counted. */
+  liveDone(ticket: LiveTicket, consumed: number): void {
+    this.liveGate.release(ticket, consumed);
+  }
+
+  private liveTail(conversationId: string): LiveTail {
+    let tail = this.liveTails.get(conversationId);
+    if (!tail) {
+      tail = new LiveTail();
+      this.liveTails.set(conversationId, tail);
+    }
+    return tail;
   }
 
   /**
@@ -3536,7 +3559,8 @@ export class MeetingService {
     conversationId: string,
   ): { lines: { startMs: number; endMs: number; text: string }[]; gaps: number; off: boolean } | undefined {
     const tail = this.liveTails.get(conversationId);
-    if (!tail) return this.liveOff.has(conversationId) ? { lines: [], gaps: 0, off: true } : undefined;
+    if (!tail?.heard())
+      return this.liveOff.has(conversationId) ? { lines: [], gaps: 0, off: true } : undefined;
     const rows = new Map(this.placed(this.pieces(conversationId)).map((r) => [r.seq, r]));
     const nominal = this.limits.pieceSeconds * 1000;
     const top = Math.max(0, ...tail.lines.map((l) => l.seq));
@@ -3561,19 +3585,22 @@ export class MeetingService {
     };
   }
 
-  /** A confirmed commit stored (Q4): the pieces before `seq` and `seq` up to `cutMs` (all of it without) leave the tail. */
-  private liveCommitted(conversationId: string, seq: number, cutMs: number | undefined): void {
-    const tail = this.liveTails.get(conversationId);
-    if (!tail) return;
-    tail.commit(seq, cutMs === undefined ? Infinity : Math.round(cutMs * (MEETING_LIVE.rate / 1000)));
+  /**
+   * A confirmed commit stored (Q4, PR #293 r1): what it covered, in pieces' samples, recorded whether or not any live
+   * sound came yet — applied to what is held and to what comes later.
+   */
+  private liveCommitted(conversationId: string, ranges: LiveRange[]): void {
+    if (!this.o.liveWorker) return;
+    this.liveTail(conversationId).commit(ranges);
     this.changed(conversationId);
   }
 
   /**
    * A meeting's provisional lines dropped (Q8 — the same idempotent drop for 회의 종료, an end intent, a deletion, the
    * switch, a permission taken back, the close): its tail's generation raised first (a call's answer finds nothing),
-   * then its frames being received cut off and its call's answer dropped; the worker stopped once no meeting needs it.
-   * Memory only: never reads, never throws.
+   * then its frames being received cut off, and a provisional step of it stopped at once (the worker's process group
+   * killed — not a failure; PR #293 r1); the worker stopped once no meeting needs it. Its failures go with it. Memory
+   * only: never reads, never throws.
    */
   private liveDiscard(conversationId: string, keepOff = false): void {
     const tail = this.liveTails.get(conversationId);
@@ -3584,50 +3611,75 @@ export class MeetingService {
     if (!keepOff) this.liveOff.delete(conversationId);
     this.liveGate.abort(conversationId);
     const run = this.liveRun;
-    if (run?.meetingId === conversationId) {
+    if (run?.meetingId === conversationId && !run.dropped) {
       run.dropped = true;
-      // A start no one needs any more ends now (a call ends within its budget).
-      if (run.kind === "start" && !this.liveTails.size) void this.liveStopWorker();
+      void this.liveStopWorker();
     }
-    if (tail) this.changed(conversationId);
+    if (tail?.heard()) this.changed(conversationId);
     this.liveSettle();
   }
 
   private liveDiscardAll(): void {
     for (const id of [...this.liveTails.keys()]) this.liveDiscard(id);
     this.liveOff.clear();
+    // The first frame of a meeting has no tail until its body is in: every frame being received stops (review r1).
+    this.liveGate.abortAll();
     void this.liveStopWorker();
+  }
+
+  /** Some meeting's live sound came: it needs the worker. */
+  private liveNeeded(): boolean {
+    for (const t of this.liveTails.values()) if (t.heard()) return true;
+    return false;
   }
 
   /** No meeting needs the worker and no step uses it: stopped. */
   private liveSettle(): void {
-    if (!this.liveTails.size && !this.liveRun && this.liveWorker) void this.liveStopWorker();
+    if (!this.liveNeeded() && !this.liveRun && this.liveWorker) void this.liveStopWorker();
   }
 
   /**
-   * The worker stopped (its process group killed), its folder removed once its exit was seen; the next generation
-   * waits for that (Q5). Never throws.
+   * The worker stopped — its process group killed. Resolves once its stop answered (its exit seen, or its deadline
+   * passed: logged, `live_stop_unconfirmed`); its folder is removed, and a next generation may start, only once its
+   * exit was really seen (Q5, PR #293 r1). Never throws.
    */
   private liveStopWorker(): Promise<void> {
     const w = this.liveWorker;
-    if (!w) return this.liveStopping ?? Promise.resolve();
+    if (!w) return this.liveStopped ?? Promise.resolve();
     const dir = this.liveDir;
     this.liveWorker = undefined;
-    const p: Promise<void> = w
-      .stop()
+    const gone: Promise<void> = w
+      .exited()
       .catch(() => undefined)
       .then(() => {
         if (dir) removeTree(dir);
         if (this.liveDir === dir) this.liveDir = undefined;
       })
       .finally(() => {
-        if (this.liveStopping === p) this.liveStopping = undefined;
+        if (this.liveStopping === gone) this.liveStopping = undefined;
       });
-    this.liveStopping = p;
-    return p;
+    this.liveStopping = gone;
+    const stopped: Promise<void> = w
+      .stop()
+      .then(
+        (r) => {
+          if (r === "timeout")
+            logEvent(this.o.log, "warn", "meeting.live_failed", { meetingCode: "live_stop_unconfirmed" });
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.liveStopped === stopped) this.liveStopped = undefined;
+      });
+    this.liveStopped = stopped;
+    return stopped;
   }
 
-  /** Confirmed work came while a provisional step holds the slot (Q2): its answer is dropped; it gives way. */
+  /**
+   * Confirmed work came while a provisional step holds the slot (Q2, PR #293 r1): the step is cancelled at once — its
+   * answer dropped and the worker's process group killed (not a failure: the next start comes without a backoff); the
+   * slot is free as soon as its stop answered, and the confirmed work is picked right then.
+   */
   private liveYield(): void {
     const run = this.liveRun;
     if (!run || run.yieldedAt !== undefined) return;
@@ -3637,8 +3689,9 @@ export class MeetingService {
       return;
     }
     run.yieldedAt = this.now();
+    this.liveYieldAt ??= run.yieldedAt;
     run.dropped = true;
-    run.onYield?.();
+    void this.liveStopWorker();
   }
 
   /** A meeting's lines may still be shown (right before an answer is: Q8) — never throws. */
@@ -3659,10 +3712,11 @@ export class MeetingService {
   }
 
   /**
-   * The provisional tick (P2, Q2): never queued and never replayed — a tick that finds the slot taken, or confirmed work
-   * to pick (`passes → nextJob`, as every step), does nothing more. Otherwise, for the recording meeting with a tail,
-   * unless its next piece is due within `LIVE.protectMs`: the worker started (its warm-up — the same priority, its own
-   * deadline) when there is none, else one call when one is due (`LiveTail.plan`). The slot is taken synchronously.
+   * The provisional tick (P2, Q2): never queued and never replayed. The usual passes and the slot's next step come
+   * first (`wake`: confirmed work picked by `nextJob` starts there); a tick that then finds the slot taken does nothing
+   * more. Otherwise, for a recording meeting whose live sound came, past its backoff, unless its next piece is due
+   * within `LIVE.protectMs`: the worker started (its warm-up — the same priority, its own deadline) when there is none,
+   * else one call when one is due (`LiveTail.plan`). The slot is taken synchronously.
    */
   liveTick(): void {
     if (!this.started || this.closed || this.bootPending()) return;
@@ -3672,16 +3726,12 @@ export class MeetingService {
       logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
       return;
     }
-    if (this.slot || !this.o.liveWorker || !this.liveTails.size) return;
-    let job: Job | FinalJob | undefined;
-    try {
-      job = this.nextJob();
-    } catch {
-      return;
-    }
-    if (job) return this.pump();
+    if (!this.o.liveWorker || !this.liveNeeded()) return;
+    this.wake();
+    if (this.slot || this.closed) return;
     const t = this.now();
     for (const [meetingId, tail] of this.liveTails) {
+      if (!tail.heard() || t < tail.retryAt) continue;
       const due = tail.dueInMs(t, this.limits.pieceSeconds * 1000);
       if (due !== undefined && due < LIVE.protectMs) continue;
       if (this.liveWorker && !this.liveWorker.alive()) {
@@ -3690,7 +3740,7 @@ export class MeetingService {
         return this.liveFailed(meetingId, "live_exit");
       }
       if (!this.liveWorker) {
-        if (this.liveStopping || t < this.liveRetryAt) return;
+        if (this.liveStopping) return;
         return this.liveClaim({ meetingId, kind: "start", dropped: false }, (run) => this.liveStart(run));
       }
       const plan = tail.plan();
@@ -3701,22 +3751,22 @@ export class MeetingService {
     }
   }
 
-  /** The slot taken for a provisional step (synchronously); released when it ended, then the confirmed work's turn. */
+  /**
+   * The slot taken for a provisional step (synchronously); released when it ended — a cancelled one once its stop
+   * answered — then the confirmed work's turn.
+   */
   private liveClaim(run: LiveRun, step: (run: LiveRun) => Promise<void>): void {
     let done!: () => void;
     this.slot = new Promise<void>((r) => (done = r));
     this.liveRun = run;
+    this.liveYieldAt = undefined;
     void (async () => {
       try {
         await step(run);
+        if (run.dropped) await this.liveStopped;
       } catch (e) {
         logEvent(this.o.log, "warn", "meeting.live_failed", { conversationId: run.meetingId, err: e });
       } finally {
-        if (run.yieldedAt !== undefined)
-          logEvent(this.o.log, "info", "meeting.live_yield", {
-            conversationId: run.meetingId,
-            durationMs: this.now() - run.yieldedAt,
-          });
         this.liveRun = undefined;
         this.slot = undefined;
         try {
@@ -3732,20 +3782,23 @@ export class MeetingService {
     })();
   }
 
-  /** A failure of the worker (Q2): counted, the next start after the backoff; too many in a row: this meeting's lines off. */
+  /**
+   * A failure of the worker for this meeting (Q2, PR #293 r1): counted on its tail (gone with its lines), its next try
+   * — a start or a call to a worker still running — after the backoff; too many in a row: its lines off.
+   */
   private liveFailed(meetingId: string, code: (typeof MEETING_LIVE_LOG_CODES)[number]): void {
-    this.liveFailures++;
-    this.liveRetryAt = this.now() + LIVE.backoffMs(this.liveFailures);
+    const tail = this.liveTails.get(meetingId);
+    if (!tail) return;
+    tail.failures++;
+    tail.retryAt = this.now() + LIVE.backoffMs(tail.failures);
     logEvent(this.o.log, "warn", "meeting.live_failed", {
       conversationId: meetingId,
       meetingCode: code,
-      count: this.liveFailures,
+      count: tail.failures,
     });
-    if (this.liveFailures >= LIVE.maxFailures) {
+    if (tail.failures >= LIVE.maxFailures) {
       this.liveOff.add(meetingId);
       this.liveDiscard(meetingId, true);
-      this.liveFailures = 0;
-      this.liveRetryAt = 0;
       void this.liveStopWorker();
       logEvent(this.o.log, "warn", "meeting.live_off", { conversationId: meetingId });
     }
@@ -3773,7 +3826,7 @@ export class MeetingService {
 
   /**
    * The worker's start (Q2, Q5): a new generation and its folder, the process, its warm-up within `LIVE.readyMs`.
-   * Confirmed work that comes meanwhile waits at most `LIVE.budgetMs` more; then the start is given up (not a failure).
+   * Confirmed work that comes meanwhile cancels it at once (`liveYield`: not a failure).
    */
   private async liveStart(run: LiveRun): Promise<void> {
     const ready = this.o.state();
@@ -3791,23 +3844,13 @@ export class MeetingService {
     const w = make({ env: ready.env, gen, dir: folder.dir, warm: folder.warm });
     this.liveWorker = w;
     const began = this.now();
-    const outcome = await new Promise<"ready" | "failed" | "yielded">((resolve) => {
-      let timer: NodeJS.Timeout | undefined;
-      w.start().then(
-        (ok) => {
-          clearTimeout(timer);
-          resolve(ok ? "ready" : "failed");
-        },
-        () => {
-          clearTimeout(timer);
-          resolve("failed");
-        },
-      );
-      run.onYield = () => {
-        timer = setTimeout(() => resolve("yielded"), LIVE.budgetMs);
-      };
-    });
-    if (outcome === "ready" && this.liveWorker === w) {
+    let ok: boolean;
+    try {
+      ok = await w.start();
+    } catch {
+      ok = false;
+    }
+    if (ok && !run.dropped && this.liveWorker === w) {
       logEvent(this.o.log, "info", "meeting.live_ready", {
         conversationId: run.meetingId,
         durationMs: this.now() - began,
@@ -3815,14 +3858,15 @@ export class MeetingService {
       return;
     }
     if (this.liveWorker === w) await this.liveStopWorker();
-    if (outcome === "failed" && !run.dropped) this.liveFailed(run.meetingId, "live_start_failed");
+    if (!ok && !run.dropped) this.liveFailed(run.meetingId, "live_start_failed");
   }
 
   /**
    * One provisional call (P2, P3): the window's WAV into the worker's `in/` (owner-only), its answer within the budget,
    * the WAV removed right after. The answer is shown only when nothing changed meanwhile (Q8: the run not dropped, the
    * same tail and generation, the meeting still recording, the switch on, the owner allowed). Past its budget, gone or
-   * broken: the worker is stopped (its exit seen) and started again after the backoff.
+   * broken: the worker is stopped (its exit seen) and started again after the backoff; an error answer keeps it, and
+   * the next call waits the backoff too.
    */
   private async liveCall(run: LiveRun, tail: LiveTail, plan: LivePlan): Promise<void> {
     const w = this.liveWorker;
@@ -3834,10 +3878,11 @@ export class MeetingService {
       fs.writeFileSync(wav, wavOf(plan.pcm), { flag: "wx", mode: 0o600 });
       const a = await w.request(wav, "ko", LIVE.budgetMs);
       fs.rmSync(wav, { force: true });
+      // Cancelled (confirmed work came, its lines discarded, the close): nothing shown, not the worker's failure.
+      if (run.dropped || this.closed) return;
       if (a.ok) {
-        this.liveFailures = 0;
+        tail.failures = 0;
         const shown =
-          !run.dropped &&
           this.liveTails.get(run.meetingId) === tail &&
           this.liveShowable(run.meetingId) &&
           tail.apply(plan, a.segments);
@@ -3850,8 +3895,6 @@ export class MeetingService {
         return;
       }
       if (a.code !== "error" && this.liveWorker === w) await this.liveStopWorker();
-      // A call cut off by a discard or the close is not the worker's failure.
-      if (this.closed || (run.dropped && run.yieldedAt === undefined && a.code === "exit")) return;
       this.liveFailed(run.meetingId, `live_${a.code}` as const);
     } finally {
       fs.rmSync(wav, { force: true });

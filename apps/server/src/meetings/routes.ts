@@ -8,6 +8,7 @@ import {
   MEETING_CLOSED,
   MEETING_LIMITS,
   MEETING_LIVE,
+  MEETING_LIVE_AT_HEADER,
   MEETING_LIVE_SAMPLE_HEADER,
   MEETING_LIVE_SEQ_HEADER,
   MEETING_SESSION_HEADER,
@@ -23,7 +24,7 @@ import {
   type LiveFrameResponse,
 } from "@agentlee/shared";
 import type { UserStore } from "../auth/users.js";
-import { watchAccess } from "../authz/resources.js";
+import { requestStillAllowed, watchAccess } from "../authz/resources.js";
 import { openSse } from "../sse.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { toConversation } from "../conversations/store.js";
@@ -57,14 +58,15 @@ const header = (req: FastifyRequest, name: string) => {
 
 /**
  * A body read into memory, cut off at `max` bytes as it comes (`too_large` — nothing past it is kept), stopped by
- * `signal` (`stopped`: a discard meanwhile), or not finished within `ms` / broken off (`aborted`).
+ * `signal` (`stopped`: a discard meanwhile), or not finished within `ms` / broken off (`aborted`). `consumed`: the bytes
+ * that came in either way (PR #293 r1: a refused body still counts against its byte rate).
  */
 export function readCapped(
   src: Readable,
   max: number,
   signal: AbortSignal,
   ms: number,
-): Promise<Buffer | "too_large" | "stopped" | "aborted"> {
+): Promise<{ body: Buffer | "too_large" | "stopped" | "aborted"; consumed: number }> {
   return new Promise((resolve) => {
     const parts: Buffer[] = [];
     let bytes = 0;
@@ -80,7 +82,7 @@ export function readCapped(
       src.off("aborted", onAbort);
       src.off("close", onClose);
       if (typeof r === "string") src.pause();
-      resolve(r);
+      resolve({ body: r, consumed: bytes });
     };
     const onData = (chunk: Buffer) => {
       bytes += chunk.length;
@@ -436,8 +438,8 @@ export function registerMeetingRoutes(
   /**
    * #286 (P4, review Q3): one live frame — 16 kHz mono s16, its piece and first sample in headers. The same gates as a
    * piece (owner `write`, Origin and CSRF, the start's judgement, the switch, the session, the permission) plus
-   * `recording` only, checked before the body and again right before it is buffered; its budgets taken before a byte is
-   * read; the body cut off at `MEETING_LIVE.frameBytesMax` bytes as it comes (whatever was declared) and checked whole
+   * `recording` only, checked before the body and again right before it is buffered (with the request's own sign-in and
+   * the owner's write access); its budgets taken before a byte is read (the bytes it consumed stay counted); the body cut off at `MEETING_LIVE.frameBytesMax` bytes as it comes (whatever was declared) and checked whole
    * (not empty, even, the declared length). Nothing of the confirmed path is touched (no piece, no `lastPieceAt`).
    */
   void app.register(async (scope) => {
@@ -454,8 +456,13 @@ export function registerMeetingRoutes(
           const v = header(req, name);
           return v !== undefined && /^\d{1,9}$/.test(v) ? Number(v) : NaN;
         };
-        const seq = num(MEETING_LIVE_SEQ_HEADER);
-        const sample = num(MEETING_LIVE_SAMPLE_HEADER);
+        const frame = {
+          seq: num(MEETING_LIVE_SEQ_HEADER),
+          sample: num(MEETING_LIVE_SAMPLE_HEADER),
+          at: /^\d{1,15}$/.test(header(req, MEETING_LIVE_AT_HEADER) ?? "")
+            ? Number(header(req, MEETING_LIVE_AT_HEADER))
+            : NaN,
+        };
         const type = String(req.headers["content-type"] ?? "")
           .split(";")[0]!
           .trim()
@@ -467,29 +474,39 @@ export function registerMeetingRoutes(
         if (Number.isNaN(declared)) return refuse(reply, new MeetingRefusal("meeting_live_frame", 400), true);
         let ticket: ReturnType<MeetingService["liveAdmit"]>;
         try {
-          ticket = meetings.liveAdmit(id, token, seq, sample, declared);
+          ticket = meetings.liveAdmit(id, token, frame, declared);
         } catch (e) {
           return refuse(reply, e, true);
         }
-        let used = 0;
+        let consumed = 0;
         try {
           const body = req.body as Readable | undefined;
           if (!body || typeof body.on !== "function")
             return refuse(reply, new MeetingRefusal("meeting_live_frame", 400), true);
           // Its body within `LIVE.bodyMs` (the budgets it holds are given back either way).
-          const got = await readCapped(body, MEETING_LIVE.frameBytesMax, ticket.abort.signal, LIVE.bodyMs);
+          const read = await readCapped(body, MEETING_LIVE.frameBytesMax, ticket.abort.signal, LIVE.bodyMs);
+          consumed = read.consumed;
+          const got = read.body;
           if (got === "too_large") return refuse(reply, new MeetingRefusal("meeting_live_frame", 413), true);
           if (got === "stopped") return refuse(reply, new MeetingRefusal("meeting_not_recording", 409), true);
           if (got === "aborted") return refuse(reply, new MeetingRefusal("meeting_live_frame", 400), true);
-          used = got.length;
           if (!got.length || got.length % 2 || (declared !== undefined && declared !== got.length))
             return refuse(reply, new MeetingRefusal("meeting_live_frame", 400));
-          const r = meetings.liveTake(ticket, token, seq, sample, got);
+          // Right before it is buffered (PR #293 r1): the request's own sign-in and the owner's write access again — a
+          // logout or a change while its body came refuses it. Synchronous from here to the buffer.
+          let still: boolean;
+          try {
+            still = requestStillAllowed(app, req, deps.users);
+          } catch {
+            still = false;
+          }
+          if (!still) return send(reply, 403, { error: "forbidden" });
+          const r = meetings.liveTake(ticket, token, frame, got);
           return send(reply, 200, { ok: true, kept: r.kept, gap: r.gap } satisfies LiveFrameResponse);
         } catch (e) {
           return refuse(reply, e);
         } finally {
-          meetings.liveDone(ticket, used);
+          meetings.liveDone(ticket, consumed);
         }
       },
     );

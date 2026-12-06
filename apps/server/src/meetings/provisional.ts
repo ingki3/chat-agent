@@ -58,13 +58,16 @@ export const PIECE_SAMPLES_MAX = (MEETING_LIMITS.pieceSeconds + MEETING_LIMITS.p
 /** 20 ms frames. */
 const GUARD_FRAME = 320;
 /**
- * A frame has speech when its level is at least `GUARD_ABS_DB` and at least `GUARD_REL_DB` above the tail's noise floor
- * (its 10th-percentile frame). Chosen by the synthetic tests (provisional.test.ts): steady noise at −55, −45 and −35
- * dBFS has no frame above its own floor + 12 dB, so it is never sent (① §5: every such tail came back as "감사합니다");
- * quiet speech (syllables at −45 dBFS between quiet gaps) clears both.
+ * A frame has speech when it is at least `GUARD_ABS_DB` and stands `GUARD_REL_DB` above a quieter frame **on each
+ * side** within `GUARD_SIDE_FRAMES` (600 ms) — speech rises and falls by the syllable, steady sound does not. So steady
+ * noise at any level is never speech, nor is the edge where it starts after silence or stops into it (PR #293 review
+ * r1: a floor taken over the whole window made noise after silence all speech); quiet syllables between quiet gaps
+ * are (the synthetic tests in meetings-provisional.test.ts). A frame without its right side yet (the newest 600 ms) is
+ * not counted until it has one — at most one tick later.
  */
 const GUARD_ABS_DB = -50;
 const GUARD_REL_DB = 12;
+const GUARD_SIDE_FRAMES = 30;
 /** Less speech than this in a tail: no call. */
 export const GUARD_MIN_VOICED_MS = 300;
 /** Silence kept after the last speech; the rest is cut. */
@@ -101,15 +104,17 @@ function frameLevels(pcm: Buffer): number[] {
 /** Where the speech of this PCM is (P3): how much, where it last ends, and how much of it to send. */
 export function speechIn(pcm: Buffer): Speech {
   const levels = frameLevels(pcm);
-  if (!levels.length) return { voicedMs: 0, lastVoiced: 0, keep: 0 };
-  const sorted = [...levels].sort((a, b) => a - b);
-  const floor = sorted[Math.floor((sorted.length - 1) * 0.1)]!;
-  const limit = Math.max(GUARD_ABS_DB, floor + GUARD_REL_DB);
+  const n = pcm.length >> 1;
   let voiced = 0;
   let lastVoiced = 0;
-  const n = pcm.length >> 1;
+  const dip = (i: number, from: number, to: number) => {
+    for (let j = Math.max(0, from); j < Math.min(levels.length, to); j++)
+      if (levels[j]! <= levels[i]! - GUARD_REL_DB) return true;
+    return false;
+  };
   for (const [i, db] of levels.entries()) {
-    if (db < limit) continue;
+    if (db < GUARD_ABS_DB) continue;
+    if (!dip(i, i - GUARD_SIDE_FRAMES, i) || !dip(i, i + 1, i + 1 + GUARD_SIDE_FRAMES)) continue;
     voiced += Math.min(GUARD_FRAME, n - i * GUARD_FRAME);
     lastVoiced = Math.min(n, (i + 1) * GUARD_FRAME);
   }
@@ -147,6 +152,9 @@ export const cmpPos = (a: LivePos, b: LivePos): number =>
 /** One provisional line: where it starts (piece, sample) and its length in samples (it may run into the next piece). */
 export type LiveLine = { seq: number; start: number; samples: number; text: string };
 
+/** What a confirmed commit covered (Q4): samples `[from, to)` of piece `seq` (`to` may be `Infinity`). */
+export type LiveRange = { seq: number; from: number; to: number };
+
 /** What one call sends and how its answer maps back (copied when it was planned). */
 export type LivePlan = {
   gen: number;
@@ -158,6 +166,9 @@ export type LivePlan = {
   /** The input (16 kHz mono s16) and its length. */
   pcm: Buffer;
   inputMs: number;
+  /** In the tab's sample stream: the held sound's end, and where the input's last speech ends. */
+  rawEnd: number;
+  voicedEnd: number;
 };
 
 export type FrameResult =
@@ -165,9 +176,14 @@ export type FrameResult =
   /** It overlaps what came before without being a repeat of it (review Q3: `[sample, sample + n)` checked whole). */
   | { ok: false; code: "meeting_live_order" };
 
+/** Held PCM: piece `seq` from `sample` on, and its first sample's place in the tab's continuous sample stream. */
+type Chunk = { seq: number; sample: number; at: number; pcm: Buffer };
+
 /**
- * One meeting's live tail (in memory only): its PCM since the last confirmed commit (one contiguous run — a gap starts
- * it again), its provisional lines, and what the scheduler needs (the last frame, the end of the last call).
+ * One meeting's live tail (in memory only): its PCM since the last confirmed commit — one run, contiguous in the tab's
+ * sample stream (a hole, wherever it is, starts it again — PR #293 r1) — its provisional lines, the ranges confirmed
+ * so far (applied to what is held and to what comes later), what the scheduler needs (the last frame, the last
+ * call), and its worker failures (they last as long as the meeting's lines: review r1).
  */
 export class LiveTail {
   /** Raised by a gap, the buffer's front cut, and a discard: a call planned before answers into nothing (Q4). */
@@ -178,13 +194,18 @@ export class LiveTail {
   lastFrameAt = 0;
   /** The provisional lines, in order. */
   lines: LiveLine[] = [];
-  private chunks: { seq: number; sample: number; pcm: Buffer }[] = [];
-  /** The end of the last frame taken (the order check). */
+  /** The worker's failures in a row while this meeting's lines are made, and when the next try may run. */
+  failures = 0;
+  retryAt = 0;
+  private chunks: Chunk[] = [];
+  /** The end of the last frame taken: in its piece (the order check) and in the stream (the continuity check). */
   private last: LivePos | undefined;
-  /** Everything before this is confirmed (a commit's end — Q4). */
-  private mark: LivePos = { seq: 0, sample: 0 };
-  /** Where the last call's input ended (only newer sound is a reason for another). */
-  private called: LivePos | undefined;
+  private lastAt: number | undefined;
+  /** What confirmed commits covered, per piece. */
+  private readonly covered = new Map<number, { from: number; to: number }[]>();
+  /** The last call: the end of the sound held then, and the end of the speech it sent (both in the stream). */
+  private calledRaw: number | undefined;
+  private calledVoiced: number | undefined;
   /** Each piece's furthest sample seen (its provisional length, for placing later pieces before it is decoded). */
   readonly lengths = new Map<number, number>();
 
@@ -195,9 +216,9 @@ export class LiveTail {
     return this.chunks.reduce((n, c) => n + c.pcm.length, 0);
   }
 
-  /** The newest frame's end (the order check and the piece-due estimate). */
-  lastPos(): LivePos | undefined {
-    return this.last;
+  /** Any frame came (a tail made only by a commit has none). */
+  heard(): boolean {
+    return this.last !== undefined;
   }
 
   /** Milliseconds until the piece being recorded is due (from the newest frame's place and its arrival), or undefined. */
@@ -206,42 +227,77 @@ export class LiveTail {
     return pieceMs - (this.last.sample / SAMPLES_PER_MS + Math.max(0, now - this.lastFrameAt));
   }
 
-  /** A hole: everything held goes (its lines stay until confirmed), the next call starts afresh. */
-  private gap(): void {
+  private isCovered(seq: number, sample: number): boolean {
+    return (this.covered.get(seq) ?? []).some((r) => sample >= r.from && sample < r.to);
+  }
+
+  /** `[from, to)` of piece `seq` less what was confirmed: the parts left, in order. */
+  private uncovered(seq: number, from: number, to: number): [number, number][] {
+    let parts: [number, number][] = [[from, to]];
+    for (const r of this.covered.get(seq) ?? [])
+      parts = parts.flatMap(([a, b]): [number, number][] => {
+        if (r.to <= a || r.from >= b) return [[a, b]];
+        return [
+          ...(a < r.from ? [[a, r.from] as [number, number]] : []),
+          ...(r.to < b ? [[r.to, b] as [number, number]] : []),
+        ];
+      });
+    return parts;
+  }
+
+  /** A hole: everything held goes (its lines stay until confirmed), the next call starts afresh, a planned one is void. */
+  private restart(): void {
     this.chunks = [];
-    this.called = undefined;
+    this.calledRaw = undefined;
+    this.calledVoiced = undefined;
     this.gen++;
     this.gaps++;
   }
 
+  /** Only the newest contiguous run is held (a hole made by a commit in the middle drops what is before it). */
+  private keepRun(): void {
+    let start = 0;
+    for (let i = 1; i < this.chunks.length; i++) {
+      const p = this.chunks[i - 1]!;
+      if (p.at + (p.pcm.length >> 1) !== this.chunks[i]!.at) start = i;
+    }
+    if (start) this.chunks = this.chunks.slice(start);
+  }
+
   /**
-   * A frame of `pcm` at `[sample, sample + n)` of piece `seq` (Q3): a repeat of what came (wholly before the last
-   * frame's end, or of an earlier piece) is taken as nothing; one overlapping the last frame is refused; one after a
-   * hole marks a gap. What is confirmed already is cut from it. The buffer keeps its newest `maxSamples`.
+   * A frame of `pcm` at `[sample, sample + n)` of piece `seq`, `at` its first sample's place in the tab's continuous
+   * sample stream (Q3, PR #293 r1): a repeat of what came is taken as nothing; one overlapping the last frame is refused;
+   * one that does not continue the stream exactly (a frame lost, whatever the pieces) is a gap — the held sound starts
+   * again and a call planned on it answers into nothing. What was confirmed already is cut from it. The buffer keeps its
+   * newest `maxSamples`.
    */
-  frame(seq: number, sample: number, pcm: Buffer, now: number): FrameResult {
+  frame(seq: number, sample: number, at: number, pcm: Buffer, now: number): FrameResult {
     const n = pcm.length >> 1;
     const end = sample + n;
     let gap = false;
-    if (this.last) {
-      if (seq < this.last.seq || (seq === this.last.seq && end <= this.last.sample))
+    if (this.last && this.lastAt !== undefined) {
+      if (seq < this.last.seq || (seq === this.last.seq && end <= this.last.sample) || at + n <= this.lastAt)
         return { ok: true, kept: 0, gap: false };
-      if (seq === this.last.seq && sample < this.last.sample)
+      if ((seq === this.last.seq && sample < this.last.sample) || at < this.lastAt)
         return { ok: false, code: "meeting_live_order" };
-      const next =
-        seq === this.last.seq ? sample === this.last.sample : seq === this.last.seq + 1 && sample === 0;
-      if (!next) gap = true;
+      gap = at !== this.lastAt;
     }
-    if (gap) this.gap();
+    if (gap) this.restart();
     this.last = { seq, sample: end };
+    this.lastAt = at + n;
     this.lastFrameAt = now;
     this.lengths.set(seq, Math.max(this.lengths.get(seq) ?? 0, end));
-    // Confirmed already: cut (a frame that came after its piece's commit).
-    let from = sample;
-    if (seq < this.mark.seq) from = end;
-    else if (seq === this.mark.seq) from = Math.max(sample, Math.min(end, this.mark.sample));
-    if (from >= end) return { ok: true, kept: 0, gap };
-    this.chunks.push({ seq, sample: from, pcm: Buffer.from(pcm.subarray((from - sample) * 2)) });
+    let kept = 0;
+    for (const [a, b] of this.uncovered(seq, sample, end)) {
+      this.chunks.push({
+        seq,
+        sample: a,
+        at: at + (a - sample),
+        pcm: Buffer.from(pcm.subarray((a - sample) * 2, (b - sample) * 2)),
+      });
+      kept += b - a;
+    }
+    this.keepRun();
     // The newest `maxSamples` only: the front goes, and with it any call planned on it (a gap — Q4).
     let total = this.bytes() >> 1;
     if (total > this.maxSamples) {
@@ -249,56 +305,67 @@ export class LiveTail {
         const c = this.chunks[0]!;
         const cut = Math.min(c.pcm.length >> 1, total - this.maxSamples);
         if (cut === c.pcm.length >> 1) this.chunks.shift();
-        else this.chunks[0] = { seq: c.seq, sample: c.sample + cut, pcm: c.pcm.subarray(cut * 2) };
+        else
+          this.chunks[0] = {
+            seq: c.seq,
+            sample: c.sample + cut,
+            at: c.at + cut,
+            pcm: c.pcm.subarray(cut * 2),
+          };
         total -= cut;
       }
-      this.called = undefined;
+      this.calledRaw = undefined;
+      this.calledVoiced = undefined;
       this.gen++;
       this.gaps++;
       gap = true;
     }
-    return { ok: true, kept: end - from, gap };
+    return { ok: true, kept, gap };
   }
 
   /**
-   * A confirmed commit (Q4: only what it covered, only once it was stored): everything of earlier pieces, and piece
-   * `seq` up to `toSample` (`Infinity`: all of it). Its PCM goes; lines starting inside it go too — a line that ran past
-   * its end is made again from the sound left (the next call may run without new sound).
+   * A confirmed commit stored (Q4, PR #293 r1: only what it really covered — a `piece` its own start to its cut and, when
+   * it carried one, the earlier piece's tail; a `flush` its piece's tail): kept for what comes later too; the held PCM
+   * in it goes, and the lines starting in it — a line that ran past it is made again from the sound left (the next
+   * call may run without new sound).
    */
-  commit(seq: number, toSample: number): void {
-    const to = { seq, sample: toSample };
-    if (cmpPos(to, this.mark) <= 0) return;
-    this.mark = to;
-    const kept: typeof this.chunks = [];
-    for (const c of this.chunks) {
-      const n = c.pcm.length >> 1;
-      if (c.seq < seq) continue;
-      if (c.seq > seq) kept.push(c);
-      else if (c.sample + n > toSample) {
-        const cut = Math.max(0, toSample - c.sample);
-        kept.push({ seq: c.seq, sample: c.sample + cut, pcm: c.pcm.subarray(cut * 2) });
-      }
+  commit(ranges: readonly LiveRange[]): void {
+    for (const r of ranges) {
+      if (!(r.to > r.from)) continue;
+      const list = this.covered.get(r.seq) ?? [];
+      list.push({ from: r.from, to: r.to });
+      this.covered.set(r.seq, list);
     }
-    this.chunks = kept;
+    this.chunks = this.chunks.flatMap((c) =>
+      this.uncovered(c.seq, c.sample, c.sample + (c.pcm.length >> 1)).map(([a, b]) => ({
+        seq: c.seq,
+        sample: a,
+        at: c.at + (a - c.sample),
+        pcm: c.pcm.subarray((a - c.sample) * 2, (b - c.sample) * 2),
+      })),
+    );
+    this.keepRun();
     let crossed = false;
     this.lines = this.lines.filter((l) => {
-      if (cmpPos({ seq: l.seq, sample: l.start }, to) >= 0) return true;
-      // It ran past the commit's end: made again from what is left (an earlier piece's line past its piece's end and
-      // past `toSample` of this one too).
-      const into =
-        l.seq === seq
-          ? l.start + l.samples
-          : l.seq === seq - 1
-            ? l.start + l.samples - (this.lengths.get(l.seq) ?? Infinity)
-            : -Infinity;
-      if (into > toSample) crossed = true;
+      if (!this.isCovered(l.seq, l.start)) return true;
+      // It ran past what was covered (into this piece's rest, or the next piece): made again from what is left.
+      const end = l.start + l.samples;
+      const len = this.lengths.get(l.seq);
+      const past =
+        len !== undefined && end > len
+          ? { seq: l.seq + 1, sample: end - len }
+          : { seq: l.seq, sample: end - 1 };
+      if (!this.isCovered(past.seq, past.sample)) crossed = true;
       return false;
     });
-    if (crossed) this.called = undefined;
+    if (crossed) {
+      this.calledRaw = undefined;
+      this.calledVoiced = undefined;
+    }
   }
 
-  /** The held PCM as one buffer, with where each of its samples is. */
-  private run(): { pcm: Buffer; parts: LivePlan["parts"] } {
+  /** The held PCM as one buffer, with where each of its samples is, and the run's first sample in the stream. */
+  private run(): { pcm: Buffer; parts: LivePlan["parts"]; at: number } {
     const parts: LivePlan["parts"] = [];
     for (const c of this.chunks) {
       const n = c.pcm.length >> 1;
@@ -306,7 +373,7 @@ export class LiveTail {
       if (p && p.seq === c.seq && p.sample + p.samples === c.sample) p.samples += n;
       else parts.push({ seq: c.seq, sample: c.sample, samples: n });
     }
-    return { pcm: Buffer.concat(this.chunks.map((c) => c.pcm)), parts };
+    return { pcm: Buffer.concat(this.chunks.map((c) => c.pcm)), parts, at: this.chunks[0]?.at ?? 0 };
   }
 
   /** The place of sample `i` of the run (`parts` in order). */
@@ -320,7 +387,7 @@ export class LiveTail {
     return p ? { seq: p.seq, sample: p.sample + p.samples + left } : { seq: 0, sample: 0 };
   }
 
-  /** Index in the run of a place inside it (undefined when it is before it). */
+  /** Index in the run of a place inside it (undefined when it is not in it). */
   private static index(parts: LivePlan["parts"], pos: LivePos): number | undefined {
     let base = 0;
     for (const p of parts) {
@@ -328,20 +395,26 @@ export class LiveTail {
         return base + (pos.sample - p.sample);
       base += p.samples;
     }
-    const first = parts[0];
-    if (!first || cmpPos(pos, { seq: first.seq, sample: first.sample }) < 0) return undefined;
-    return base;
+    return undefined;
   }
 
   /**
-   * The next call, if one is due (P2, P3): a tail of at least `minTailMs`; its window the newest `windowMs` (begun where
-   * a line begins, so the line before it stays whole); speech in it (`speechIn`) — none: no call; the input cut after
-   * its last speech; and at least `minNewMs` of it past where the last call's input ended. Undefined otherwise.
+   * The next call, if one is due (P2, P3, PR #293 r1): a tail of at least `minTailMs`; its window the newest `windowMs`
+   * (begun where a line begins, so the line before it stays whole); speech in it (`speechIn`) — none: no call; the input
+   * cut after its last speech; at least `minNewMs` of sound received since the last call, **and** speech ending after
+   * the speech that call sent (a short last word after a pause is sent once; silence alone never is). Undefined
+   * otherwise.
    */
   plan(): LivePlan | undefined {
-    const { pcm, parts } = this.run();
+    const { pcm, parts, at } = this.run();
     const total = pcm.length >> 1;
     if (total < LIVE.minTailMs * SAMPLES_PER_MS) return undefined;
+    const rawEnd = at + total;
+    if (
+      this.calledRaw !== undefined &&
+      rawEnd - Math.max(this.calledRaw, at) < LIVE.minNewMs * SAMPLES_PER_MS
+    )
+      return undefined;
     let from = Math.max(0, total - LIVE.windowMs * SAMPLES_PER_MS);
     if (from > 0) {
       // The first line starting at or after the window's natural start, unless that leaves too little.
@@ -355,11 +428,8 @@ export class LiveTail {
     const window = pcm.subarray(from * 2);
     const sp = speechIn(window);
     if (sp.voicedMs < GUARD_MIN_VOICED_MS) return undefined;
-    const end = from + sp.keep;
-    const toPos = LiveTail.at(parts, end);
-    const calledAt = this.called ? LiveTail.index(parts, this.called) : undefined;
-    const fresh = end - (calledAt ?? 0);
-    if (fresh < LIVE.minNewMs * SAMPLES_PER_MS) return undefined;
+    const voicedEnd = at + from + sp.lastVoiced;
+    if (this.calledVoiced !== undefined && voicedEnd <= this.calledVoiced) return undefined;
     // The window's own parts (copied: the tail may change while the call runs).
     const wparts: LivePlan["parts"] = [];
     let skip = from;
@@ -378,24 +448,26 @@ export class LiveTail {
     return {
       gen: this.gen,
       from: LiveTail.at(parts, from),
-      to: toPos,
+      to: LiveTail.at(parts, from + sp.keep),
       parts: wparts,
       pcm: Buffer.from(window.subarray(0, sp.keep * 2)),
       inputMs: sp.keep / SAMPLES_PER_MS,
+      rawEnd,
+      voicedEnd,
     };
   }
 
   /**
    * A call's answer (once the service checked it may still be shown): false when a gap or a discard came meanwhile
    * (`gen`). Its lines replace those starting inside its window (earlier ones stay), the ones inside what was confirmed
-   * meanwhile left out; the end of its input is where the next call needs new sound from.
+   * meanwhile left out; the next call needs new sound and new speech past this one's.
    */
   apply(plan: LivePlan, segments: readonly RawSegment[]): boolean {
     if (plan.gen !== this.gen) return false;
     const fresh: LiveLine[] = [];
     for (const s of keptSegments(segments, plan.inputMs)) {
       const pos = LiveTail.at(plan.parts, Math.round(s.start * RATE));
-      if (cmpPos(pos, this.mark) < 0) continue;
+      if (this.isCovered(pos.seq, pos.sample)) continue;
       fresh.push({
         seq: pos.seq,
         start: pos.sample,
@@ -407,7 +479,8 @@ export class LiveTail {
       ...this.lines.filter((l) => cmpPos({ seq: l.seq, sample: l.start }, plan.from) < 0),
       ...fresh,
     ];
-    if (!this.called || cmpPos(plan.to, this.called) > 0) this.called = plan.to;
+    this.calledRaw = Math.max(this.calledRaw ?? 0, plan.rawEnd);
+    this.calledVoiced = Math.max(this.calledVoiced ?? 0, plan.voicedEnd);
     return true;
   }
 }
@@ -438,6 +511,10 @@ class Bucket {
   }
   give(n: number): void {
     this.tokens = Math.min(this.burst, this.tokens + n);
+  }
+  /** More than was taken was used: charged too (it may go below zero — the next ones wait for it). */
+  charge(n: number): void {
+    this.tokens -= n;
   }
 }
 
@@ -510,7 +587,7 @@ export class LiveGate {
     return { ok: true, ticket };
   }
 
-  /** The frame ended (taken, refused, cut off): its reservations back — the bytes it did not use to its byte rate. */
+  /** The frame ended (taken, refused, cut off): its concurrency and memory back; its byte rate keeps what it consumed. */
   release(ticket: LiveTicket, used: number): void {
     if (ticket.released) return;
     ticket.released = true;
@@ -519,7 +596,16 @@ export class LiveGate {
     if (n > 0) this.busy.set(ticket.meetingId, n);
     else this.busy.delete(ticket.meetingId);
     this.reservedBytes -= ticket.reserved;
-    this.buckets.get(ticket.key)?.bytes.give(Math.max(0, ticket.reserved - used));
+    // The bytes it consumed stay counted (a refused body too — PR #293 r1): the unused part back, any excess charged.
+    const b = this.buckets.get(ticket.key)?.bytes;
+    if (used <= ticket.reserved) b?.give(ticket.reserved - used);
+    else b?.charge(used - ticket.reserved);
+  }
+
+  /** Every frame being received is stopped (the service closing, the switch off — review r1). */
+  abortAll(): void {
+    for (const t of this.open) t.abort.abort();
+    this.buckets.clear();
   }
 
   /** A meeting's frames being received are stopped (a discard), its buckets forgotten. */

@@ -17,7 +17,8 @@ import { LIVE, type RawSegment } from "./provisional.js";
  * The protocol (line JSON, fixed): requests on stdin, answers **on fd 3 only** (`extraPipes: 1`) — stdout and stderr
  * are drained and dropped. Every answer line is checked: its size in bytes (`LIVE.lineBytes`), its `id` and `gen`, its
  * times and texts. A request ends exactly once — an answer, an error, its budget, or the process gone; past its budget
- * or on a broken answer the process group is killed. `stop()` resolves once its exit was seen. A parent that goes away
+ * or on a broken answer the process group is killed. `stop()` says whether its exit was seen within `LIVE.exitMs`
+ * (`timeout` otherwise — PR #293 r1); `exited()` resolves only once it really was. A parent that goes away
  * closes stdin: the worker reads its end and leaves (and a later start's sweep removes any folder left).
  */
 
@@ -34,8 +35,13 @@ export interface LiveWorker {
   start(): Promise<boolean>;
   /** One tail (a WAV in its `in/` folder): its answer, within `budgetMs`. One at a time. */
   request(wav: string, language: string | null, budgetMs: number): Promise<LiveAnswer>;
-  /** Its process group stopped; resolves once its exit was seen (or `LIVE.exitMs` passed). Idempotent. */
-  stop(): Promise<void>;
+  /**
+   * Its process group killed: `exited` once its exit was seen, `timeout` when it was not within `LIVE.exitMs` (the
+   * caller then keeps its folder and starts no next generation until `exited()`). Idempotent.
+   */
+  stop(): Promise<"exited" | "timeout">;
+  /** Resolves once the process is really gone (at once when it never ran). */
+  exited(): Promise<void>;
   alive(): boolean;
 }
 
@@ -146,12 +152,13 @@ export function lineReader(
 
 class ProcessLiveWorker implements LiveWorker {
   private child: LiveChild | undefined;
-  private exited = false;
+  private dead = false;
   private onExit: (() => void)[] = [];
   /** The one consumer of the next answer line (the warm-up's, or a request's). */
   private next: ((line: string | Error) => void) | undefined;
   private nextId = 0;
-  private stopping: Promise<void> | undefined;
+  private stopping: Promise<"exited" | "timeout"> | undefined;
+  private gonePromise: Promise<void> | undefined;
 
   constructor(
     readonly gen: number,
@@ -162,18 +169,18 @@ class ProcessLiveWorker implements LiveWorker {
   ) {}
 
   alive(): boolean {
-    return !!this.child && !this.exited && !this.stopping;
+    return !!this.child && !this.dead && !this.stopping;
   }
 
   private gone(): void {
-    if (this.exited) return;
-    this.exited = true;
+    if (this.dead) return;
+    this.dead = true;
     this.next?.(new Error("exit"));
     for (const f of this.onExit.splice(0)) f();
   }
 
   private kill(): void {
-    if (this.child && !this.exited) (this.deps.kill ?? killGroup)(this.child);
+    if (this.child && !this.dead) (this.deps.kill ?? killGroup)(this.child);
   }
 
   async start(): Promise<boolean> {
@@ -183,7 +190,7 @@ class ProcessLiveWorker implements LiveWorker {
       child = (this.deps.spawn ?? spawnIsolated)(liveWorkerOptions(this.env, this.dir));
     } catch {
       // No sandbox here (not macOS), a hard link in an allowed folder: nothing ran.
-      this.exited = true;
+      this.dead = true;
       return false;
     }
     this.child = child;
@@ -270,23 +277,25 @@ class ProcessLiveWorker implements LiveWorker {
     });
   }
 
-  stop(): Promise<void> {
+  exited(): Promise<void> {
+    if (!this.child || this.dead) return Promise.resolve();
+    this.gonePromise ??= new Promise<void>((resolve) => this.onExit.push(resolve));
+    return this.gonePromise;
+  }
+
+  stop(): Promise<"exited" | "timeout"> {
     if (this.stopping) return this.stopping;
-    if (!this.child || this.exited) return (this.stopping = Promise.resolve());
+    if (!this.child || this.dead) return (this.stopping = Promise.resolve("exited"));
+    const gone = this.exited();
     this.kill();
-    this.stopping = new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, this.deps.exitMs ?? LIVE.exitMs);
-      this.onExit.push(() => {
+    this.stopping = new Promise<"exited" | "timeout">((resolve) => {
+      const timer = setTimeout(() => resolve("timeout"), this.deps.exitMs ?? LIVE.exitMs);
+      void gone.then(() => {
         clearTimeout(timer);
-        resolve();
+        resolve("exited");
       });
     });
     return this.stopping;
-  }
-
-  /** Whether its exit was seen (tests: `stop()` waited for it). */
-  get closed(): boolean {
-    return this.exited;
   }
 }
 
