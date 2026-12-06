@@ -1,5 +1,3 @@
-import { spawnSync } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -21,136 +19,18 @@ import { LIVE, type RawSegment } from "./provisional.js";
  * are drained and dropped. Every answer line is checked: its size in bytes (`LIVE.lineBytes`), its `id` and `gen`, its
  * times and texts. A request ends exactly once — an answer, an error, its budget, or the process gone; past its budget
  * or on a broken answer the process group is killed. `stop()` says whether its exit was seen within `LIVE.exitMs`
- * (`timeout` otherwise — PR #293 r1); `exited()` resolves only once it really was. A parent that goes away
- * closes stdin: the worker reads its end and leaves (and a later start's sweep removes any folder left).
+ * (`timeout` otherwise — PR #293 r1); `exited()` resolves only once it really was — this server starts no next
+ * generation before.
+ *
+ * A server that goes away (PR #293 replan 2, RT6 — no reaping by the server): the worker ends by itself — its parent
+ * watch (`AGENTLEE_LIVE_PARENT`, a thread of its own) and the end of its stdin; a later start's sweep removes its
+ * generation folder (its tails' WAVs). Left over: a worker whose native call holds Python's lock forever at that very
+ * moment (#295 — memory only, no sound kept, nothing sent; a reboot or a manual kill ends it).
  */
 
 export const LIVE_ENTRY = path.join(AUDIO_DIR, "live.py");
 /** The environment variable carrying the server's pid to live.py (its parent watch). */
 export const LIVE_PARENT_ENV = "AGENTLEE_LIVE_PARENT";
-/** In a generation's folder (the server's, never the worker's to write): who the worker is, for a later start to reap. */
-export const LIVE_OWNER_FILE = "owner.json";
-
-/** A process as `ps` shows it: its group, its start time (`lstart`), its command line. */
-export type LiveProc = { pgid: number; started: string; command: string };
-/** Reads a process: itself, `gone` (no such process), or `unknown` (`ps` could not tell — try again later). */
-export type ProcRead = (pid: number) => LiveProc | "gone" | "unknown";
-
-/** `ps -o pgid=,lstart=,command= -p <pid>` (no environment, 2 s at most). */
-export function readProc(pid: number): LiveProc | "gone" | "unknown" {
-  const r = spawnSync("/bin/ps", ["-o", "pgid=,lstart=,command=", "-p", String(pid)], {
-    encoding: "utf8",
-    timeout: 2000,
-    env: {},
-  });
-  if (r.error || r.signal) return "unknown";
-  const out = (r.stdout ?? "").replace(/\n+$/, "");
-  if (!out.trim()) return r.status === 0 || r.status === 1 ? "gone" : "unknown";
-  const m = /^\s*(\d+)\s+(\S+\s+\S+\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s(.*)$/s.exec(out);
-  if (!m) return "unknown";
-  return { pgid: Number(m[1]), started: m[2]!.replace(/\s+/g, " "), command: m[3]!.trim() };
-}
-
-/**
- * The last argument of every worker's command line (PR #293 r6): a random token of its own, ASCII only — live.py never
- * reads it. `ps` shows it as it is whatever the paths before it are (their encoding, their spaces), and no other process
- * can have it by chance.
- */
-export const LIVE_TOKEN_ARG = "--agentlee-live=";
-export const newLiveToken = () => crypto.randomBytes(16).toString("hex");
-
-/** What the owner file says: the pid, its start time, and the worker's token. */
-type Owner = { pid: number; started: string; token: string };
-
-/** What a reaping found: the pids gone for good, the folders still to be told (`kept`), or the listing itself unread. */
-export type Reaped = { killed: number[]; kept: string[]; unread: boolean };
-
-/**
- * Workers a server that went away left running (PR #293 r4–r6 — the server side of the parent watch, which a decode
- * holding Python's lock could delay): at start, before the sweep, each generation folder's `owner.json` is read and that
- * process's group killed only when it is **the very process recorded**: the same pid, the same start time (a pid used
- * again is another process), the leader of its own group (it was started `detached`), and its command line's last
- * argument exactly its token. Never by a name pattern. A kill counts once that process is seen gone (the same pid and
- * start time no more).
- * `kept`: a folder whose process cannot be told yet — `ps` failed, the kill failed or is not seen done yet, its owner
- * file could not be read (only a missing file means "none") — its owner file stays; the caller protects it from the
- * sweep, starts no new worker, and tries again. `unread`: the folder list itself could not be read (the same, for all).
- * `only`: these folders alone.
- */
-export function reapLeftWorkers(
-  scratch: string,
-  deps: { read?: ProcRead; kill?: (pgid: number) => void; only?: ReadonlySet<string> } = {},
-): Reaped {
-  const read = deps.read ?? readProc;
-  const kill = deps.kill ?? ((pgid: number) => process.kill(-pgid, "SIGKILL"));
-  const killed: number[] = [];
-  const kept: string[] = [];
-  let names: string[];
-  try {
-    names = fs.readdirSync(scratch).filter((n) => n.startsWith("live-") && (!deps.only || deps.only.has(n)));
-  } catch (e) {
-    // No scratch folder at all: nothing to reap. Anything else: not told — every folder stays.
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { killed, kept, unread: false };
-    return { killed, kept: deps.only ? [...deps.only] : [], unread: true };
-  }
-  const ours = (p: LiveProc | "gone" | "unknown", o: Owner) =>
-    typeof p === "object" &&
-    p.pgid === o.pid &&
-    p.started === o.started &&
-    p.command.split(/\s+/).at(-1) === `${LIVE_TOKEN_ARG}${o.token}`;
-  for (const n of names) {
-    let raw: string;
-    try {
-      const fd = fs.openSync(
-        path.join(scratch, n, LIVE_OWNER_FILE),
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
-      );
-      try {
-        if (!fs.fstatSync(fd).isFile()) continue;
-        raw = fs.readFileSync(fd, "utf8").slice(0, 4096);
-      } finally {
-        fs.closeSync(fd);
-      }
-    } catch (e) {
-      // Only a missing file means "no worker recorded" (PR #293 r6); any other failure is tried again.
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") kept.push(n);
-      continue;
-    }
-    let owner: Owner;
-    try {
-      const o = JSON.parse(raw) as Partial<Owner>;
-      if (
-        !Number.isSafeInteger(o.pid) ||
-        typeof o.started !== "string" ||
-        typeof o.token !== "string" ||
-        !/^[0-9a-f]{32}$/.test(o.token)
-      )
-        continue;
-      owner = o as Owner;
-    } catch {
-      continue; // not one of ours (we write it whole, once): nothing to reap
-    }
-    if (owner.pid <= 1 || owner.pid === process.pid) continue;
-    const p = read(owner.pid);
-    if (p === "unknown") {
-      kept.push(n);
-      continue;
-    }
-    if (!ours(p, owner)) continue;
-    try {
-      kill(owner.pid);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ESRCH") kept.push(n);
-      continue;
-    }
-    // Counted only once it is seen gone; not yet (or not told): tried again on the next pass.
-    const after = read(owner.pid);
-    if (after === "unknown" || ours(after, owner)) kept.push(n);
-    else killed.push(owner.pid);
-  }
-  return { killed, kept, unread: false };
-}
-
 export type LiveAnswer =
   | { ok: true; segments: RawSegment[]; secs: number }
   /** `timeout`: past its budget (the process killed); `error`: the worker said it failed (it goes on); `exit`: gone. */
@@ -176,13 +56,13 @@ export interface LiveWorker {
 export type LiveWorkerFactory = (o: { env: AudioEnv; gen: number; dir: string; warm: string }) => LiveWorker;
 
 /** The sandboxed process of one generation (exported for the profile tests): the transcription step's own rules. */
-export function liveWorkerOptions(env: AudioEnv, dir: string, token = newLiveToken()): SpawnIsolatedOptions {
+export function liveWorkerOptions(env: AudioEnv, dir: string): SpawnIsolatedOptions {
   const f = workFolders(dir);
   const { runtime, packages, models } = env;
   return {
     command: runtime.exe,
     // -I: no PYTHON* variables, no user site, no script folder on sys.path. -S: no site-packages. -B: no .pyc.
-    args: ["-I", "-S", "-B", LIVE_ENTRY, `${LIVE_TOKEN_ARG}${token}`],
+    args: ["-I", "-S", "-B", LIVE_ENTRY],
     cwd: f.py,
     // The server's pid (PR #293 r4): live.py watches it from its first line on — a server already gone is seen too.
     env: { ...modelsEnvVars(dir), [LIVE_PARENT_ENV]: String(process.pid) },
@@ -232,8 +112,6 @@ export type LiveWorkerDeps = {
   kill?: (child: LiveChild) => void;
   readyMs?: number;
   exitMs?: number;
-  /** Reads a process (default `readProc`, `ps`): its start time for the owner file. */
-  read?: ProcRead;
 };
 
 const killGroup = (child: LiveChild) => {
@@ -287,8 +165,6 @@ class ProcessLiveWorker implements LiveWorker {
   /** The one consumer of the next answer line (the warm-up's, or a request's). */
   private next: ((line: string | Error) => void) | undefined;
   private nextId = 0;
-  /** Its own token, the last argument of its command line (the reaping's proof it is this one — PR #293 r6). */
-  private readonly token = newLiveToken();
   private stopping: Promise<"exited" | "timeout"> | undefined;
   private gonePromise: Promise<void> | undefined;
 
@@ -315,26 +191,9 @@ class ProcessLiveWorker implements LiveWorker {
     if (this.child && !this.dead) (this.deps.kill ?? killGroup)(this.child);
   }
 
-  /** `owner.json` written (0600, new): the pid, its start time as `ps` reads it, the command line. */
-  private recordOwner(child: LiveChild): boolean {
-    if (!child.pid) return false;
-    const p = (this.deps.read ?? readProc)(child.pid);
-    if (typeof p !== "object") return false;
-    try {
-      fs.writeFileSync(
-        path.join(this.dir, LIVE_OWNER_FILE),
-        JSON.stringify({ pid: child.pid, started: p.started, token: this.token } satisfies Owner),
-        { mode: 0o600, flag: "wx" },
-      );
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   async start(): Promise<boolean> {
     if (this.child) return this.alive();
-    const opts = liveWorkerOptions(this.env, this.dir, this.token);
+    const opts = liveWorkerOptions(this.env, this.dir);
     let child: LiveChild;
     try {
       child = (this.deps.spawn ?? spawnIsolated)(opts);
@@ -350,12 +209,6 @@ class ProcessLiveWorker implements LiveWorker {
     child.on("error", () => {
       if (!child.pid) this.gone();
     });
-    // Who it is — its pid, its start time, the command line it was started with — for a later start to reap should this
-    // server go away first (owner-only, in the server's part of the folder). Not recorded: not started (PR #293 r5).
-    if (!this.recordOwner(child)) {
-      void this.stop();
-      return false;
-    }
     child.stdout.on("error", () => undefined);
     child.stdout.resume();
     const fd3 = child.stdio[3] as Readable | undefined;
