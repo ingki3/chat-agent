@@ -13,6 +13,7 @@ import {
 import { meetingPieces, meetings } from "../src/db/schema.js";
 import type { LiveAnswer, LiveWorkerFactory } from "../src/meetings/live-worker.js";
 import { readWavPcm } from "../src/meetings/pcm.js";
+import { writeAll } from "../src/meetings/service.js";
 import { storagePaths } from "../src/storage/paths.js";
 import { closers, piece, SPEECH, start, WRITE } from "./helpers/meeting-app.js";
 
@@ -991,5 +992,100 @@ describe("PR #293 r4", () => {
     expect((await t.finish(m, 0)).statusCode).toBe(200);
     await t.svc.idle();
     expect(svc.liveCallBytes).toBe(0);
+  });
+});
+
+describe("PR #293 r5", () => {
+  it("P1: a provisional hook that fails on the confirmed path changes nothing confirmed (and reads nothing there)", async () => {
+    const t = await setup();
+    const m = await t.create();
+    const svc = t.svc as unknown as {
+      liveCommitted: (id: string, seq: number) => void;
+      liveTails: Map<string, unknown>;
+    };
+    const hook = vi.spyOn(svc, "liveCommitted").mockImplementation(() => {
+      throw new Error("provisional state broken");
+    });
+    await t.upload(m, 1, piece(SPEECH(5)));
+    await t.idle();
+    hook.mockRestore();
+    const v = await t.view(m.conversation.id);
+    expect([v.status, v.errorCode, v.pieces.done]).toEqual(["recording", null, 1]);
+    expect(t.log.join("")).toContain("meeting.live_failed");
+    // A commit with no tail reads nothing and makes no tail (the next frame or tick makes it from the database).
+    await t.upload(m, 2, piece(SPEECH(6)));
+    await t.idle();
+    expect(svc.liveTails.has(m.conversation.id)).toBe(false);
+    t.clock.t += 1000;
+    // Its tail made now knows pieces 1 and 2 are confirmed.
+    expect((await t.frame(m, 2, 29 * RATE, speech(500))).json()).toMatchObject({ kept: 0 });
+    // A discard hook on 회의 종료 that fails: the finish still goes through.
+    const discard = vi
+      .spyOn(t.svc as unknown as { liveDiscard: () => void }, "liveDiscard")
+      .mockImplementation(() => {
+        throw new Error("provisional state broken");
+      });
+    expect((await t.finish(m, 2)).statusCode).toBe(200);
+    discard.mockRestore();
+    await t.idle();
+    expect(t.app.meetings!.get(m.conversation.id)!.status).not.toBe("stopped");
+  });
+
+  it("an earlier server's live folder whose worker cannot be told yet is kept by the sweep; once told, it goes", async () => {
+    const t = await setup();
+    const scratch = storagePaths(t.dataDir).meetingScratch;
+    const dir = path.join(scratch, "live-9-left");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "owner.json"),
+      JSON.stringify({ pid: 999_999_998, started: "x", argv: ["/py", "live.py"] }),
+    );
+    const svc = t.svc as unknown as { liveReapLeft: Set<string> | undefined; liveReap: () => void };
+    svc.liveReapLeft = new Set(["live-9-left"]);
+    const reap = vi.spyOn(svc, "liveReap").mockImplementation(() => undefined);
+    await t.idle();
+    expect(fs.existsSync(dir)).toBe(true);
+    reap.mockRestore();
+    // Told now (its process is gone): the folder goes.
+    await t.idle();
+    expect(svc.liveReapLeft?.size).toBe(0);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("`meeting.live_call` counts the lines really added", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 1, 0, 4);
+    await t.tick();
+    t.live.st.answer = () => ({
+      ok: true,
+      secs: 0.4,
+      segments: [
+        { start: 0, end: 1, text: "회의를 시작합니다" },
+        { start: 1, end: 2, text: "ありがとう" },
+      ],
+    });
+    await t.tick();
+    const call = t.log
+      .filter((l) => l.includes('"meeting.live_call"'))
+      .map((l) => JSON.parse(l) as { count: number });
+    expect(call.at(-1)!.count).toBe(1);
+    expect(t.svc.provisionalFor(m.conversation.id)!.lines).toEqual(["회의를 시작합니다"]);
+  });
+
+  it("a tail's WAV is written whole — a short write goes on where it stopped", () => {
+    const writes: [number, number][] = [];
+    const out: Buffer[] = [];
+    const half = (_fd: number, b: Buffer, offset: number, length: number) => {
+      const n = Math.max(1, Math.floor(length / 2));
+      writes.push([offset, n]);
+      out.push(Buffer.from(b.subarray(offset, offset + n)));
+      return n;
+    };
+    const buf = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 256));
+    writeAll(3, buf, half);
+    expect(Buffer.concat(out).equals(buf)).toBe(true);
+    expect(writes[0]).toEqual([0, 500]);
+    expect(() => writeAll(3, buf, () => 0)).toThrow();
   });
 });

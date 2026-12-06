@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { AUDIO_DIR } from "../src/audio/packages.js";
 import { workFolders } from "../src/audio/runner.js";
 import { buildProfile } from "../src/isolation/sandbox.js";
@@ -12,6 +12,7 @@ import {
   LIVE_ENTRY,
   LIVE_PARENT_ENV,
   lineReader,
+  readProc,
   reapLeftWorkers,
   liveWorkerOptions,
   sandboxedLiveWorker,
@@ -23,6 +24,7 @@ import {
   LiveGate,
   LiveTail,
   HALLUCINATED_PHRASES,
+  filterAnswer,
   hallucinated,
   keptSegments,
   speechIn,
@@ -240,7 +242,7 @@ describe("the hallucination guard (P3, Q9)", () => {
     const tail = new LiveTail();
     feed(tail, s16(cat(syllables(3000, -30), silence(300))));
     const p1 = tail.plan()!;
-    expect(tail.apply(p1, [{ start: 0, end: 2.5, text: "말" }], "ko")).toBe("shown");
+    expect(tail.apply(p1, [{ start: 0, end: 2.5, text: "말" }], "ko").status).toBe("shown");
     // Silence keeps coming: no new speech — nothing.
     for (let k = 0; k < 5; k++) {
       feed(tail, s16(silence(1000)), 1, Math.round(3.3 * RATE) + k * RATE);
@@ -289,7 +291,7 @@ describe("the hallucination guard (P3, Q9)", () => {
     const plan = tail.plan()!;
     expect(plan).toBeDefined();
     // ... and what Whisper makes of it is filtered.
-    expect(tail.apply(plan, [{ start: 1, end: 1.5, text: "감사합니다." }], "ko")).toBe("filtered");
+    expect(tail.apply(plan, [{ start: 1, end: 1.5, text: "감사합니다." }], "ko").status).toBe("filtered");
     expect(tail.lines).toEqual([]);
   });
 });
@@ -330,7 +332,7 @@ describe("the output filter (RT5)", () => {
     expect(hallucinated(`${"감사합니다. ".repeat(500)}회의를 마칩니다`, "ko")).toBe(false);
   });
 
-  it("PR #293 r4: judged by segment — the Korean sentences of an answer stay when another segment is dropped", () => {
+  it("PR #293 r4–r5: another writing is judged by segment (the Korean sentences stay); a closing word after a sentence stays", () => {
     const tail = new LiveTail();
     feed(tail, s16(syllables(6000, -30)));
     const p = tail.plan()!;
@@ -345,10 +347,40 @@ describe("the output filter (RT5)", () => {
         ],
         "ko",
       ),
-    ).toBe("shown");
+    ).toEqual({ status: "shown", added: 3 });
     expect(tail.lines.map((l) => l.text)).toEqual([
       "다음 안건은 예산입니다.",
       "새 제품 이름은 さくら입니다.",
+      "감사합니다.",
+    ]);
+  });
+
+  it("PR #293 r5: known phrases are judged on the whole answer — however it was split; before any cut for display", () => {
+    const S = (text: string, start = 0, end = 1) => ({ start, end, text });
+    // A known phrase split in two segments: the whole answer goes.
+    expect(filterAnswer([S("다음 영상에서", 0, 1), S("만나요.", 1, 2)], "ko")).toEqual({
+      segments: [],
+      filtered: true,
+    });
+    // A sentence and a closing word: both stay.
+    expect(
+      filterAnswer([S("오늘 회의는 여기까지입니다.", 0, 2), S("감사합니다.", 2, 3)], "ko").segments.map(
+        (x) => x.text,
+      ),
+    ).toEqual(["오늘 회의는 여기까지입니다.", "감사합니다."]);
+    // 400 times (2,400 characters — past a segment's display length): judged on the text as it came.
+    expect(filterAnswer([S("감사합니다. ".repeat(400))], "ko").filtered).toBe(true);
+    const tail = new LiveTail();
+    feed(tail, s16(syllables(3000, -30)));
+    const p = tail.plan()!;
+    expect(tail.apply(p, [S("감사합니다. ".repeat(400), 0, 2)], "ko")).toEqual({
+      status: "filtered",
+      added: 0,
+    });
+    // Only another writing: filtered; with Korean in the same answer: that segment alone goes.
+    expect(filterAnswer([S("ありがとうございました")], "ko").filtered).toBe(true);
+    expect(filterAnswer([S("회의를 시작합니다"), S("谢谢")], "ko").segments.map((x) => x.text)).toEqual([
+      "회의를 시작합니다",
     ]);
   });
 
@@ -367,7 +399,7 @@ describe("the output filter (RT5)", () => {
           { start: 4.2, end: 4.5, text: "요ぜ" },
         ],
         "ko",
-      ),
+      ).status,
     ).toBe("filtered");
     expect(tail.lines.map((l) => l.text)).toEqual(["회의를 시작합니다"]);
     // Not called again for the same sound.
@@ -430,7 +462,7 @@ describe("the tail (RT1–RT4)", () => {
       expect(tail.gen, name).toBe(g + 1);
       expect(tail.lines, name).toEqual([]);
       expect(tail.bytes(), name).toBe(RATE * 2);
-      if (p2) expect(tail.apply(p2, [{ start: 0, end: 1, text: "늦음" }], "ko"), name).toBe("stale");
+      if (p2) expect(tail.apply(p2, [{ start: 0, end: 1, text: "늦음" }], "ko").status, name).toBe("stale");
     }
     // Past 60 s held: everything starts over from that frame.
     const tail = new LiveTail();
@@ -671,6 +703,23 @@ function fakeChild() {
   };
 }
 
+/** A process read as `ps` would: the fake child's start time (the owner file records it). */
+const okRead = () => ({
+  pgid: 999_999_999,
+  started: "Sun Dec  6 21:00:00 2026",
+  command: "python3 -I -S -B live.py",
+});
+const workerDirs: string[] = [];
+afterAll(() => {
+  for (const d of workerDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+/** A worker's generation folder (its owner file goes there). */
+function workerDir(): string {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-gen-")));
+  workerDirs.push(d);
+  return d;
+}
+
 async function until(cond: () => boolean) {
   for (let i = 0; i < 2000 && !cond(); i++) await new Promise((r) => setImmediate(r));
   expect(cond()).toBe(true);
@@ -682,6 +731,7 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     const kills: number[] = [];
     const spawn = vi.fn(() => f.child);
     const make = sandboxedLiveWorker({
+      read: okRead,
       spawn,
       // The group's kill: the fake process exits (never a real signal).
       kill: () => {
@@ -691,7 +741,7 @@ describe("the resident worker's protocol (Q5, contract)", () => {
       readyMs: o.readyMs ?? 1000,
       exitMs: 1000,
     });
-    const w = make({ env: FAKE_ENV, gen: 7, dir: "/tmp/live-7", warm: "/tmp/live-7/in/warm.wav" });
+    const w = make({ env: FAKE_ENV, gen: 7, dir: workerDir(), warm: "/tmp/live-7/in/warm.wav" });
     return { f, w, kills, spawn };
   };
 
@@ -835,17 +885,23 @@ describe("the resident worker's protocol (Q5, contract)", () => {
 
     // No sandbox here: nothing ran.
     const four = sandboxedLiveWorker({
+      read: okRead,
       spawn: () => {
         throw new Error("SandboxUnavailable");
       },
-    })({ env: FAKE_ENV, gen: 1, dir: "/tmp/x", warm: "/tmp/x/w.wav" });
+    })({ env: FAKE_ENV, gen: 1, dir: workerDir(), warm: "/tmp/x/w.wav" });
     expect(await four.start()).toBe(false);
   });
 
   it("PR #293 r1: an exit not seen within the deadline is `timeout`; `exited()` waits for the real exit", async () => {
     const f = fakeChild();
-    const make = sandboxedLiveWorker({ spawn: () => f.child, kill: () => undefined, exitMs: 20 });
-    const w = make({ env: FAKE_ENV, gen: 1, dir: "/tmp/x", warm: "/tmp/x/w.wav" });
+    const make = sandboxedLiveWorker({
+      read: okRead,
+      spawn: () => f.child,
+      kill: () => undefined,
+      exitMs: 20,
+    });
+    const w = make({ env: FAKE_ENV, gen: 1, dir: workerDir(), warm: "/tmp/x/w.wav" });
     const s = w.start();
     await until(() => f.lines.length === 1);
     f.answer({ ready: true });
@@ -861,8 +917,13 @@ describe("the resident worker's protocol (Q5, contract)", () => {
 
   it("PR #293 r2: an `error` of a child that started is not its exit — only `exit` is", async () => {
     const f = fakeChild();
-    const make = sandboxedLiveWorker({ spawn: () => f.child, kill: () => undefined, exitMs: 30 });
-    const w = make({ env: FAKE_ENV, gen: 1, dir: "/tmp/x", warm: "/tmp/x/w.wav" });
+    const make = sandboxedLiveWorker({
+      read: okRead,
+      spawn: () => f.child,
+      kill: () => undefined,
+      exitMs: 30,
+    });
+    const w = make({ env: FAKE_ENV, gen: 1, dir: workerDir(), warm: "/tmp/x/w.wav" });
     const s = w.start();
     await until(() => f.lines.length === 1);
     f.answer({ ready: true });
@@ -879,10 +940,15 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     // A child that never started (no pid): its `error` is its end.
     const g = fakeChild();
     (g.child as { pid?: number }).pid = undefined;
-    const w2 = sandboxedLiveWorker({ spawn: () => g.child, kill: () => undefined, readyMs: 5000 })({
+    const w2 = sandboxedLiveWorker({
+      read: okRead,
+      spawn: () => g.child,
+      kill: () => undefined,
+      readyMs: 5000,
+    })({
       env: FAKE_ENV,
       gen: 2,
-      dir: "/tmp/y",
+      dir: workerDir(),
       warm: "/tmp/y/w.wav",
     });
     const s2 = w2.start();
@@ -894,12 +960,13 @@ describe("the resident worker's protocol (Q5, contract)", () => {
   it("PR #293 r2: stopped during its warm-up, the start ends at once (not at the warm-up's deadline)", async () => {
     const f = fakeChild();
     const make = sandboxedLiveWorker({
+      read: okRead,
       spawn: () => f.child,
       kill: () => undefined,
       readyMs: 60_000,
       exitMs: 30,
     });
-    const w = make({ env: FAKE_ENV, gen: 1, dir: "/tmp/x", warm: "/tmp/x/w.wav" });
+    const w = make({ env: FAKE_ENV, gen: 1, dir: workerDir(), warm: "/tmp/x/w.wav" });
     const began = Date.now();
     const s = w.start();
     await until(() => f.lines.length === 1);
@@ -998,65 +1065,144 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     expect(await watchCase(py, true)).toBe(true);
   });
 
-  it("PR #293 r4: a worker an earlier server left is reaped at start — only a group leader running live.py, never by name", async () => {
-    const py = python();
-    if (!py) return;
+  it("PR #293 r4–r5: a worker an earlier server left is reaped only when it is the very process recorded", async () => {
+    const tail = "/usr/bin/tail";
+    if (!fs.existsSync(tail) || readProc(process.pid) === "unknown") return;
     const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-reap-")));
-    // Ours: `live.py` on its command line, the leader of its own group. Not ours: another command.
-    const ours = spawn(py, ["-c", "import time; time.sleep(60)", LIVE_ENTRY], {
-      stdio: "ignore",
-      detached: true,
-    });
-    const other = spawn(py, ["-c", "import time; time.sleep(60)", "/elsewhere/other.py"], {
-      stdio: "ignore",
-      detached: true,
-    });
+    // Real processes, each the leader of its own group. One of an earlier release: its script's path is not today's.
+    const oldScript = path.join(scratch, "old-release", "apps", "server", "audio", "live.py");
+    fs.mkdirSync(path.dirname(oldScript), { recursive: true });
+    fs.writeFileSync(oldScript, "");
+    fs.writeFileSync(`${oldScript}.bak`, "");
+    const run = (args: string[]) => spawn(tail, args, { stdio: "ignore", detached: true });
+    const old = run(["-f", oldScript]);
+    const bak = run(["-f", `${oldScript}.bak`]);
+    const reused = run(["-f", oldScript, oldScript]);
+    const procs = [old, bak, reused];
     try {
-      for (const [n, pid] of [
-        ["live-1-a", ours.pid!],
-        ["live-2-b", other.pid!],
-        ["live-3-c", process.pid],
-      ] as const) {
-        fs.mkdirSync(path.join(scratch, n));
-        fs.writeFileSync(path.join(scratch, n, "owner.json"), JSON.stringify({ pid }));
-      }
-      // A folder without an owner file, and one that is not a live folder: nothing.
-      fs.mkdirSync(path.join(scratch, "live-4-d"));
-      fs.mkdirSync(path.join(scratch, "step-x"));
       await new Promise((r) => setTimeout(r, 200));
-      expect(reapLeftWorkers(scratch)).toEqual([ours.pid]);
-      for (let i = 0; i < 100 && alive(ours.pid!); i++) await new Promise((r) => setTimeout(r, 20));
-      expect(alive(ours.pid!)).toBe(false);
-      expect(alive(other.pid!)).toBe(true);
+      const started = (pid: number) => {
+        const p = readProc(pid);
+        if (typeof p !== "object") throw new Error("ps");
+        return p.started;
+      };
+      const owner = (n: string, o: { pid: number; started: string; argv: string[] }) => {
+        fs.mkdirSync(path.join(scratch, n));
+        fs.writeFileSync(path.join(scratch, n, "owner.json"), JSON.stringify(o));
+      };
+      // The earlier release's worker, exactly as recorded: reaped (whatever the release is now).
+      owner("live-1-old", { pid: old.pid!, started: started(old.pid!), argv: [tail, "-f", oldScript] });
+      // Another command on a like path (`…/live.py.bak`), its pid in an old record: not ours.
+      owner("live-2-bak", { pid: bak.pid!, started: started(bak.pid!), argv: [tail, "-f", oldScript] });
+      // The same pid, another start time (a pid used again): not ours.
+      owner("live-3-reused", {
+        pid: reused.pid!,
+        started: "Thu Jan  1 00:00:00 2026",
+        argv: [tail, "-f", oldScript, oldScript],
+      });
+      // The command line only containing the recorded one: not ours.
+      owner("live-4-prefix", {
+        pid: reused.pid!,
+        started: started(reused.pid!),
+        argv: [tail, "-f", oldScript],
+      });
+      // This very server, a folder without an owner file, a folder that is not a live one: nothing.
+      owner("live-5-self", { pid: process.pid, started: started(process.pid), argv: ["node"] });
+      fs.mkdirSync(path.join(scratch, "live-6-none"));
+      fs.mkdirSync(path.join(scratch, "step-x"));
+      expect(reapLeftWorkers(scratch)).toEqual({ killed: [old.pid], kept: [] });
+      for (let i = 0; i < 100 && alive(old.pid!); i++) await new Promise((r) => setTimeout(r, 20));
+      expect(alive(old.pid!)).toBe(false);
+      expect(alive(bak.pid!)).toBe(true);
+      expect(alive(reused.pid!)).toBe(true);
       expect(alive(process.pid)).toBe(true);
     } finally {
-      killQuietly(ours.pid!, other.pid!);
+      killQuietly(...procs.map((p) => p.pid!));
       fs.rmSync(scratch, { recursive: true, force: true });
     }
   });
 
-  it("PR #293 r4: the worker is told the server's pid; it writes its owner file where it cannot write", async () => {
+  it("PR #293 r5: a process that cannot be told now (`ps` failed, the kill failed) keeps its owner file, to be tried again", () => {
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-reap-")));
+    try {
+      const rec = {
+        pid: 4242,
+        started: "Sun Dec  6 21:00:00 2026",
+        argv: ["/py", "-I", "-S", "-B", "/a/live.py"],
+      };
+      for (const n of ["live-1-a", "live-2-b"]) {
+        fs.mkdirSync(path.join(scratch, n));
+        fs.writeFileSync(path.join(scratch, n, "owner.json"), JSON.stringify(rec));
+      }
+      expect(reapLeftWorkers(scratch, { read: () => "unknown", kill: () => undefined })).toEqual({
+        killed: [],
+        kept: ["live-1-a", "live-2-b"],
+      });
+      const same = { pgid: 4242, started: rec.started, command: rec.argv.join(" ") };
+      const eperm = () => {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      };
+      expect(
+        reapLeftWorkers(scratch, { read: () => same, kill: eperm, only: new Set(["live-2-b"]) }),
+      ).toEqual({
+        killed: [],
+        kept: ["live-2-b"],
+      });
+      expect(fs.existsSync(path.join(scratch, "live-2-b", "owner.json"))).toBe(true);
+      const kills: number[] = [];
+      expect(
+        reapLeftWorkers(scratch, {
+          read: () => same,
+          kill: (g) => void kills.push(g),
+          only: new Set(["live-2-b"]),
+        }),
+      ).toEqual({ killed: [4242], kept: [] });
+      expect(kills).toEqual([4242]);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it("PR #293 r4–r5: the worker is told the server's pid; its owner file records pid, start time and command line — or it does not start", async () => {
     expect(liveWorkerOptions(FAKE_ENV, "/tmp/live-1").env[LIVE_PARENT_ENV]).toBe(String(process.pid));
     const f = fakeChild();
-    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-owner-")));
-    try {
-      const w = sandboxedLiveWorker({ spawn: () => f.child, kill: () => undefined, readyMs: 50 })({
+    const dir = workerDir();
+    const w = sandboxedLiveWorker({ read: okRead, spawn: () => f.child, kill: () => undefined, readyMs: 50 })(
+      {
         env: FAKE_ENV,
         gen: 1,
         dir,
         warm: path.join(dir, "in", "warm.wav"),
-      });
-      void w.start();
-      await until(() => fs.existsSync(path.join(dir, "owner.json")));
-      expect(JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8"))).toEqual({
-        pid: 999_999_999,
-        entry: LIVE_ENTRY,
-      });
-      expect(fs.statSync(path.join(dir, "owner.json")).mode & 0o777).toBe(0o600);
-      // Outside its only write (`py/`).
-      expect(liveWorkerOptions(FAKE_ENV, dir).write).toEqual([workFolders(dir).py]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      },
+    );
+    void w.start();
+    await until(() => fs.existsSync(path.join(dir, "owner.json")));
+    const o = liveWorkerOptions(FAKE_ENV, dir);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8"))).toEqual({
+      pid: 999_999_999,
+      started: "Sun Dec  6 21:00:00 2026",
+      argv: [o.command, ...o.args],
+    });
+    expect(fs.statSync(path.join(dir, "owner.json")).mode & 0o777).toBe(0o600);
+    // Outside its only write (`py/`).
+    expect(o.write).toEqual([workFolders(dir).py]);
+    // Its start time cannot be read, or the file cannot be written: not started (and stopped).
+    for (const bad of [
+      { read: () => "unknown" as const, dir: workerDir() },
+      { read: okRead, dir: "/nonexistent/x" },
+    ]) {
+      const g = fakeChild();
+      const kills: number[] = [];
+      const w2 = sandboxedLiveWorker({
+        read: bad.read,
+        spawn: () => g.child,
+        kill: () => {
+          kills.push(1);
+          setImmediate(g.die);
+        },
+      })({ env: FAKE_ENV, gen: 2, dir: bad.dir, warm: "/x/w.wav" });
+      expect(await w2.start()).toBe(false);
+      expect(kills).toHaveLength(1);
     }
   });
 
