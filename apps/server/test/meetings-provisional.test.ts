@@ -28,6 +28,7 @@ import {
   speechIn,
 } from "../src/meetings/provisional.js";
 import { FAKE_ENV } from "./helpers/meeting-app.js";
+import { LiveFramer, type LiveFrame } from "../../web/src/meeting/live.js";
 
 /**
  * #286 provisional lines — the pure parts: the hallucination guard on synthetic sound (P3, review Q9), the tail's
@@ -592,6 +593,72 @@ describe("the tail (RT1–RT4)", () => {
     tail.frame(1, 28 * RATE, 28 * RATE, speech(1000), 1000);
     expect(tail.dueInMs(1000, 30_000)).toBe(1000);
     expect(tail.dueInMs(1600, 30_000)).toBe(400);
+  });
+});
+
+describe("RT7: the tab's audio context stopped and resumed (the real framer into the real tail)", () => {
+  /** Speech-like samples (Float32, the worklet's) of `ms` at 16 kHz. */
+  const voice = (msLen: number) => {
+    const x = syllables(msLen, -30);
+    return Float32Array.from(x, (v) => v / 32768);
+  };
+  /** Every frame the framer gives, into the tail as the route would. */
+  const into = (tail: LiveTail, frames: LiveFrame[]) =>
+    frames.map((f) =>
+      tail.frame(
+        f.seq,
+        f.sample,
+        f.at,
+        Buffer.from(f.pcm.buffer, f.pcm.byteOffset, f.pcm.byteLength),
+        0,
+        f.reset === true,
+      ),
+    );
+
+  it("suspended then running: what was being built is dropped and the first frame after says `reset` — a gap, a new generation", () => {
+    const framer = new LiveFramer(16_000, 16_000);
+    const tail = new LiveTail();
+    framer.boundary(1, 0);
+    // Two seconds, then the context is suspended (its clock stands still: the next block continues its frames).
+    const before = [...framer.push(0, voice(1000)), ...framer.push(16_000, voice(1000))];
+    expect(into(tail, before).every((r) => r.ok && !r.gap)).toBe(true);
+    const g = tail.gen;
+    framer.interrupt();
+    const after = [...framer.push(32_000, voice(1000)), ...framer.push(48_000, voice(1000))];
+    expect(after[0]!.reset).toBe(true);
+    const r = into(tail, after);
+    expect(r[0]).toMatchObject({ ok: true, gap: true });
+    expect(tail.gen).toBe(g + 1);
+    // Without the interrupt the same frames would have joined both sides (the stream's places continue).
+    const plain = new LiveFramer(16_000, 16_000);
+    plain.boundary(1, 0);
+    const t2 = new LiveTail();
+    into(t2, [...plain.push(0, voice(1000)), ...plain.push(16_000, voice(1000))]);
+    const joined = into(t2, [...plain.push(32_000, voice(1000)), ...plain.push(48_000, voice(1000))]);
+    expect(joined.some((x) => x.ok && x.gap)).toBe(false);
+  });
+
+  it("pieces 2 and 3 started at the same context place (the recorder restarted while it stood): piece 1 then 3 — a gap", () => {
+    const framer = new LiveFramer(16_000, 16_000);
+    const tail = new LiveTail();
+    framer.boundary(1, 0);
+    into(tail, [...framer.push(0, voice(1000)), ...framer.push(16_000, voice(1000))]);
+    const g = tail.gen;
+    framer.boundary(2, 32_000);
+    framer.boundary(3, 32_000);
+    const frames = [...framer.push(32_000, voice(1000)), ...framer.push(48_000, voice(1000))];
+    // (The first may still be piece 1's last samples, built before the boundaries came.)
+    const i = frames.findIndex((f) => f.seq !== 1);
+    expect(frames[i]!.seq).toBe(3);
+    expect(into(tail, frames)[i]).toMatchObject({ ok: true, gap: true });
+    expect(tail.gen).toBe(g + 1);
+    // The tail alone: piece 2 skipped, continuing in the stream — a gap all the same.
+    const t2 = new LiveTail();
+    feed(t2, s16(syllables(2000, -30)), 2, 0);
+    expect(t2.frame(4, 0, streamAt(2, 2 * RATE), s16(syllables(1000, -30)), 0)).toMatchObject({
+      ok: true,
+      gap: true,
+    });
   });
 });
 

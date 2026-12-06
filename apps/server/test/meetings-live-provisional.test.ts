@@ -1118,3 +1118,21 @@ describe("PR #293 r6", () => {
     }
   });
 });
+
+describe("PR #293 r7", () => {
+  it("before the first frame, a piece's very due time (a whole period after the start) is due now — protected; a moment after, not", async () => {
+    const t = await setup();
+    const began = t.clock.t;
+    await t.create();
+    for (const [at, starts] of [
+      [29_999, 0],
+      [30_000, 0],
+      [60_000, 0],
+      [30_001, 1],
+    ] as const) {
+      t.clock.t = began + at;
+      await t.tick();
+      expect(t.live.st.workers, String(at)).toHaveLength(starts);
+    }
+  });
+});
