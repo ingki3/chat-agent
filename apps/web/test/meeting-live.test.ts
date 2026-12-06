@@ -183,6 +183,18 @@ function fakeAudio(o: { addModuleFails?: boolean } = {}) {
     }
     resume = vi.fn(async () => undefined);
     close = vi.fn(async () => undefined);
+    listeners = new Set<() => void>();
+    addEventListener(ev: string, fn: () => void) {
+      if (ev === "statechange") this.listeners.add(fn);
+    }
+    removeEventListener(ev: string, fn: () => void) {
+      if (ev === "statechange") this.listeners.delete(fn);
+    }
+    /** The browser changes its state (`suspended`, `interrupted`, `running`): `statechange` to every listener. */
+    become(state: string) {
+      this.state = state;
+      for (const fn of [...this.listeners]) fn();
+    }
     createAnalyser() {
       return { fftSize: 0, getFloatTimeDomainData() {} };
     }
@@ -290,6 +302,35 @@ describe("the sender", () => {
     expect(s.framer).toBeUndefined();
     a.nodes[0]!.port.onmessage!({ data: { frame: 4096, data: ramp(48_000, 0.2) } });
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("RT7: the context suspended (or interrupted) and resumed — what was being built goes, the first frame after carries `reset`", async () => {
+    for (const state of ["suspended", "interrupted"]) {
+      const sent: { at: number; n: number; reset?: boolean }[] = [];
+      const { s, a } = await make(async (f) => {
+        const x = f as { at: number; pcm: Int16Array; reset?: boolean };
+        sent.push({ at: x.at, n: x.pcm.length, ...(x.reset ? { reset: true } : {}) });
+      });
+      const ctx = a.ctxs[0]! as unknown as { become: (s: string) => void; listeners: Set<() => void> };
+      a.second(0);
+      a.second(48_000);
+      // Half a second more (output samples 32,000–40,000 being built), then the context stops; its clock stands still,
+      // so the next block continues the frames.
+      a.nodes[0]!.port.onmessage!({ data: { frame: 96_000, data: ramp(24_000, 0.2) } });
+      ctx.become(state);
+      ctx.become("running");
+      a.second(120_000);
+      a.second(168_000);
+      await waitFor(() => sent.some((x) => x.reset), `a frame after ${state}`);
+      await new Promise((r) => setTimeout(r, 10));
+      // Before it: the frames already built (to 32,000). The half second being built is gone; the first frame after it
+      // starts where the sound came back and says `reset` — once.
+      expect(sent.filter((x) => x.reset).map((x) => x.at)).toEqual([40_000]);
+      const first = sent.findIndex((x) => x.reset);
+      expect(sent.slice(0, first).every((x) => x.at + x.n <= 32_000)).toBe(true);
+      s.stop();
+      expect(ctx.listeners.size).toBe(0);
+    }
   });
 
   it("a worklet that cannot load: the tap is off, nothing else happens", async () => {
