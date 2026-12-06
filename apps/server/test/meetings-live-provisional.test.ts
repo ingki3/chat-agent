@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MEETING_LIVE_AT_HEADER,
   MEETING_LIVE_SAMPLE_HEADER,
@@ -346,8 +346,8 @@ describe("scheduling and the worker (P1, P2, Q2, Q5)", () => {
     expect(fs.existsSync(t.live.st.calls[0]!.wav)).toBe(false);
     const p = t.svc.provisionalFor(m.conversation.id)!;
     expect(p.lines).toHaveLength(1);
-    expect(p.lines[0]!.text).toBe("잠정문장1");
-    expect(p.lines[0]!.startMs).toBe(0);
+    // RT3: text only, in order — no meeting time.
+    expect(p.lines).toEqual(["잠정문장1"]);
     // No new sound: no other call.
     await t.tick();
     expect(t.live.st.calls).toHaveLength(1);
@@ -599,11 +599,10 @@ describe("scheduling and the worker (P1, P2, Q2, Q5)", () => {
   });
 });
 
-describe("timeline and replacement (Q1, Q4)", () => {
-  it("piece 2's lines are placed after piece 1 (its live length until decoded, then its decoded start); a commit replaces only what it covered", async () => {
+describe("replacement by piece number (RT1, RT3)", () => {
+  it("a commit of piece 1 drops piece 1's PCM and lines (wherever its cut is); piece 2's stay — text only, in order", async () => {
     const t = await setup();
     const m = await t.create();
-    // Piece 1 live: 29.5 s… only its last 4 s here (a gap at the start is the first frame: no hole).
     await t.speak(m, 1, 26, 4);
     await t.speak(m, 2, 0, 3);
     await t.tick();
@@ -616,18 +615,10 @@ describe("timeline and replacement (Q1, Q4)", () => {
       ],
     });
     await t.tick();
-    const p = t.svc.provisionalFor(m.conversation.id)!;
-    expect(p.lines.map((l) => l.text)).toEqual(["조각1 끝", "조각2 처음"]);
-    // Piece 1 not uploaded yet: its live length (30 s) places piece 2.
-    expect(p.lines[0]!.startMs).toBe(26_200);
-    expect(p.lines[1]!.startMs).toBe(30_100);
-    // Piece 1 is stored (cut at its quiet point near 28.8 s): its line before the cut goes, piece 2's stays.
+    expect(t.svc.provisionalFor(m.conversation.id)!.lines).toEqual(["조각1 끝", "조각2 처음"]);
     await t.upload(m, 1, piece(SPEECH(5)));
     await t.idle();
-    const after = t.svc.provisionalFor(m.conversation.id)!;
-    expect(after.lines.map((l) => l.text)).toEqual(["조각2 처음"]);
-    // Placed from piece 1's decoded length now (the scripted decoder: exactly 30 s).
-    expect(after.lines[0]!.startMs).toBe(30_100);
+    expect(t.svc.provisionalFor(m.conversation.id)!.lines).toEqual(["조각2 처음"]);
   });
 });
 
@@ -772,40 +763,42 @@ describe("PR #293 r2", () => {
     expect(t.svc.provisionalFor(m.conversation.id)).toEqual({ lines: [], gaps: 0, off: true });
   });
 
-  it("a commit ends where its input's PCM ends: the tab's longer piece keeps its last samples", async () => {
+  it("RT1: once piece 1 is confirmed (before any sound came), its frames are not taken — piece 2's are", async () => {
     const t = await setup();
     const m = await t.create();
-    // A 3 s piece (too short to cut): stored whole — its decoded PCM is 3.0 s.
     await t.upload(m, 1, piece([[5, 3000]]));
     await t.idle();
-    // The tab's piece 1 ran 0.5 s longer: that part was in no confirmed input — kept.
     t.clock.t += 1000;
-    const r = await t.frame(m, 1, 3 * RATE, speech(500));
-    expect(r.json()).toEqual({ ok: true, kept: RATE / 2, gap: false });
+    expect((await t.frame(m, 1, 3 * RATE, speech(500))).json()).toEqual({ ok: true, kept: 0, gap: false });
     t.clock.t += 1000;
-    const before = await t.frame(m, 1, Math.round(2.5 * RATE), speech(500), {
-      headers: { "x-live-at": String(Math.round(2.5 * RATE)) },
-    });
-    // Earlier samples again (a repeat of what came): nothing kept.
-    expect(before.json()).toEqual({ ok: true, kept: 0, gap: false });
+    expect((await t.frame(m, 2, 0, speech(1000))).json()).toMatchObject({ ok: true, kept: RATE });
   });
 
-  it("frames lost at a piece's end: piece 2's lines are placed at their real time (the stream), not pulled earlier", async () => {
+  it("RT2: frames lost at a piece's end — everything provisional starts over (lines too)", async () => {
     const t = await setup();
     const m = await t.create();
     await t.speak(m, 1, 0, 4);
+    await t.tick();
+    await t.tick();
+    expect(t.svc.provisionalFor(m.conversation.id)!.lines).toHaveLength(1);
     // Piece 2 starts 30 s into the stream: piece 1's last 26 s never came.
     for (let k = 0; k < 4; k++) {
       t.clock.t += 1000;
       const r = await t.frame(m, 2, k * RATE, speech(1000));
       expect(r.json().gap).toBe(k === 0);
     }
-    await t.tick();
-    await t.tick();
     const p = t.svc.provisionalFor(m.conversation.id)!;
     expect(p.gaps).toBe(1);
-    expect(p.lines).toHaveLength(1);
-    expect(p.lines[0]!.startMs).toBeGreaterThanOrEqual(30_000);
+    expect(p.lines).toEqual([]);
+  });
+
+  it("RT2: a late boundary whose `reset` was lost is seen by the server itself (the piece starts before the last one ended)", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 1, 0, 3);
+    t.clock.t += 1000;
+    const r = await t.frame(m, 2, 800, speech(1000), { headers: { "x-live-at": String(3 * RATE) } });
+    expect(r.json()).toEqual({ ok: true, kept: RATE, gap: true });
   });
 
   it("a frame marked `x-live-reset`: a gap — the run starts again", async () => {
@@ -817,5 +810,72 @@ describe("PR #293 r2", () => {
       headers: { "x-live-at": String(3 * RATE), "x-live-reset": "1" },
     });
     expect(r.json()).toEqual({ ok: true, kept: RATE, gap: true });
+  });
+});
+
+describe("PR #293 r3", () => {
+  it("a tick whose confirmed-work reading fails takes no slot (not a free one); the next one that reads none does", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 1, 0, 3);
+    const svc = t.svc as unknown as { nextJob: () => unknown };
+    const read = vi.spyOn(svc, "nextJob").mockImplementation(() => {
+      throw new Error("database busy");
+    });
+    t.svc.liveTick();
+    expect(t.live.st.workers).toHaveLength(0);
+    read.mockRestore();
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
+  });
+
+  it("P3: before the first frame, a warm-up is not begun when the next piece is due within 1.5 s (from the start, then the last piece)", async () => {
+    const t = await setup();
+    const began = t.clock.t;
+    await t.create();
+    t.clock.t = began + 29_000;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(0);
+    t.clock.t = began + 31_000;
+    await t.tick();
+    expect(t.live.st.workers).toHaveLength(1);
+    // From the last piece received: due again 30 s after it.
+    const t2 = await setup();
+    const m2 = await t2.create();
+    t2.clock.t += 40_000;
+    await t2.upload(m2, 1, piece(SPEECH(5)));
+    await t2.idle();
+    const got = t2.clock.t;
+    t2.clock.t = got + 29_200;
+    await t2.tick();
+    expect(t2.live.st.workers).toHaveLength(0);
+    t2.clock.t = got + 31_000;
+    await t2.tick();
+    expect(t2.live.st.workers).toHaveLength(1);
+  });
+
+  it("RT5: an answer that is only a known hallucination is never shown (the lines stay as they were)", async () => {
+    const t = await setup();
+    const m = await t.create();
+    await t.speak(m, 1, 0, 4);
+    await t.tick();
+    t.live.st.answer = () => ({
+      ok: true,
+      secs: 0.4,
+      segments: [{ start: 0, end: 1, text: "시청해 주셔서 감사합니다." }],
+    });
+    await t.tick();
+    expect(t.live.st.calls).toHaveLength(1);
+    expect(t.svc.provisionalFor(m.conversation.id)!.lines).toEqual([]);
+    expect(t.log.join("")).not.toContain("감사합니다");
+    // The same phrase with other words: shown.
+    await t.speak(m, 1, 4, 2);
+    t.live.st.answer = () => ({
+      ok: true,
+      secs: 0.4,
+      segments: [{ start: 0, end: 2, text: "감사합니다. 회의를 시작하겠습니다." }],
+    });
+    await t.tick();
+    expect(t.svc.provisionalFor(m.conversation.id)!.lines).toEqual(["감사합니다. 회의를 시작하겠습니다."]);
   });
 });

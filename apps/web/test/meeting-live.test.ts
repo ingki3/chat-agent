@@ -377,7 +377,8 @@ describe("in the recorder", () => {
   });
 
   it("a tap that fails never touches the recording: its pieces go up and it finishes normally", async () => {
-    // Real timers and short pieces: no fake clock racing the pieces' hashing.
+    // A fake clock moves the pieces (PR #293 r3: no real timer — CI's "never happened: two pieces").
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     fakeAudio({ addModuleFails: true });
     recorders();
     const { recorder } = await import("../src/meeting/recorder.js");
@@ -385,15 +386,19 @@ describe("in the recorder", () => {
     recorder.begin({ getAudioTracks: () => [mic], getTracks: () => [mic] } as unknown as MediaStream, {
       ...opts,
       conversationId: "m-fail",
-      pieceSeconds: 0.05,
     });
-    await waitFor(() => (recorder.snapshot()?.pieces ?? 0) >= 2, "two pieces");
-    await recorder.finish();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(recorder.snapshot()!.pieces).toBe(2);
+    const done = recorder.finish();
+    await vi.advanceTimersByTimeAsync(100);
+    await done;
     const st = recorder.snapshot()!;
     expect(st.phase).toBe("done");
     const mine = (c: unknown[]) => c[0] === "m-fail";
-    expect(calls.finish.mock.calls.filter(mine).map((c) => c[1])).toEqual([st.pieces]);
-    expect(calls.upload.mock.calls.filter(mine).length).toBeGreaterThanOrEqual(st.pieces);
+    expect(calls.finish.mock.calls.filter(mine).map((c) => c[1])).toEqual([2]);
+    expect([...new Set(calls.upload.mock.calls.filter(mine).map((c) => c[1] as number))].sort()).toEqual([
+      1, 2,
+    ]);
     expect(calls.stop).not.toHaveBeenCalled();
     expect(calls.live).not.toHaveBeenCalled();
   });

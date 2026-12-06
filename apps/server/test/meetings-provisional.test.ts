@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import os from "node:os";
+import { spawn } from "node:child_process";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -18,16 +20,10 @@ import {
   LIVE,
   LiveGate,
   LiveTail,
+  HALLUCINATED_PHRASES,
+  hallucinated,
   keptSegments,
-  linesAfterAnswer,
-  linesAfterCommit,
-  overlaps,
-  placeAt,
   speechIn,
-  subtract,
-  windowStart,
-  type LiveLine,
-  type Span,
 } from "../src/meetings/provisional.js";
 import { FAKE_ENV } from "./helpers/meeting-app.js";
 
@@ -242,7 +238,7 @@ describe("the hallucination guard (P3, Q9)", () => {
     const tail = new LiveTail();
     feed(tail, s16(cat(syllables(3000, -30), silence(300))));
     const p1 = tail.plan()!;
-    expect(tail.apply(p1, [{ start: 0, end: 2.5, text: "말" }])).toBe(true);
+    expect(tail.apply(p1, [{ start: 0, end: 2.5, text: "말" }], "ko")).toBe("shown");
     // Silence keeps coming: no new speech — nothing.
     for (let k = 0; k < 5; k++) {
       feed(tail, s16(silence(1000)), 1, Math.round(3.3 * RATE) + k * RATE);
@@ -253,315 +249,255 @@ describe("the hallucination guard (P3, Q9)", () => {
     expect(tail.plan()).toBeDefined();
   });
 
-  it("PR #293 r1: a short last word after a pause is sent once (new sound ≥ 1 s and new speech), not again", () => {
+  it("RT4: a last word cut by the end rule is sent again once sound follows it — then not again", () => {
+    // The r3 repro: a 2 s input whose word at [1.80, 1.98) s ends the input (the end rule drops it).
     const tail = new LiveTail();
-    feed(tail, s16(cat(syllables(2000, -30), silence(300))));
+    feed(
+      tail,
+      s16(cat(syllables(1500, -30), silence(300), syllables(180, -32, { syllableMs: 180, periodMs: 180 }))),
+    );
+    feed(tail, s16(silence(20)), 1, ms(1980));
     const p1 = tail.plan()!;
-    tail.apply(p1, [{ start: 0, end: 1.8, text: "문장" }]);
-    // A 0.3 s word, then silence: after a second of new sound, one call.
-    feed(tail, s16(cat(syllables(300, -32, { syllableMs: 180, periodMs: 300 }), silence(700))), 1, ms(2300));
+    expect(p1).toBeDefined();
+    tail.apply(p1, [{ start: 0, end: 1.5, text: "문장" }], "ko");
+    // Two seconds of silence follow: the word now has its right side and lies past the last input's end less 0.3 s.
+    feed(tail, s16(silence(2000)), 1, ms(2000));
     const p2 = tail.plan()!;
     expect(p2).toBeDefined();
     expect(p2.inputMs).toBeGreaterThan(2400);
-    tail.apply(p2, [
-      { start: 0, end: 1.8, text: "문장" },
-      { start: 2.3, end: 2.6, text: "네" },
-    ]);
+    tail.apply(
+      p2,
+      [
+        { start: 0, end: 1.5, text: "문장" },
+        { start: 1.8, end: 1.98, text: "네" },
+      ],
+      "ko",
+    );
+    expect(tail.lines.map((l) => l.text)).toEqual(["문장", "네"]);
     // More silence: nothing more.
-    feed(tail, s16(silence(2000)), 1, ms(3300));
+    feed(tail, s16(silence(2000)), 1, ms(4000));
+    expect(tail.plan()).toBeUndefined();
+  });
+
+  it("RT5: low hum and a steady tone between silences may be sent (a saving only) — their hallucination is never shown", () => {
+    // A 120 Hz tone of 0.5 s between silences passes the speech check (RT5 makes that no defect) ...
+    const tone = new Float64Array(ms(500)).map((_, i) => 3000 * Math.sin((2 * Math.PI * 120 * i) / RATE));
+    const tail = new LiveTail();
+    feed(tail, s16(cat(silence(1000), tone, silence(1000))));
+    const plan = tail.plan()!;
+    expect(plan).toBeDefined();
+    // ... and what Whisper makes of it is filtered.
+    expect(tail.apply(plan, [{ start: 1, end: 1.5, text: "감사합니다." }], "ko")).toBe("filtered");
+    expect(tail.lines).toEqual([]);
+  });
+});
+
+describe("the output filter (RT5)", () => {
+  it("only known hallucinated phrases, or not Korean writing: not shown; a phrase with other words: shown", () => {
+    const table: [string[], boolean][] = [
+      [["감사합니다."], true],
+      [["감사합니다"], true],
+      [[" 감사 합니다 !"], true],
+      [["다음 영상에서 만나요."], true],
+      [["시청해 주셔서 감사합니다."], true],
+      [["시청해주셔서 감사합니다"], true],
+      [["감사합니다.", "다음 영상에서 만나요."], true],
+      [["구독과 좋아요 부탁드립니다"], true],
+      [["감사합니다. 오늘 회의는 여기까지입니다."], false],
+      [["오늘 안건은 두 가지입니다.", "감사합니다."], false],
+      [["요ぜ"], true],
+      [["ありがとうございました"], true],
+      [["Спасибо"], true],
+      [["谢谢"], true],
+      [["API 키를 바꿨어요"], false],
+      [["OK"], false],
+      [["3번 안건"], false],
+    ];
+    for (const [texts, want] of table) expect(hallucinated(texts, "ko"), texts.join("|")).toBe(want);
+    // Another language (or auto): the phrase list only.
+    expect(hallucinated(["ありがとう"], null)).toBe(false);
+    expect(hallucinated(["감사합니다"], null)).toBe(true);
+    expect(HALLUCINATED_PHRASES).toContain("다음 영상에서 만나요");
+  });
+
+  it("a filtered answer changes nothing shown, and still counts as processed", () => {
+    const tail = new LiveTail();
+    feed(tail, s16(syllables(3000, -30)));
+    const p1 = tail.plan()!;
+    tail.apply(p1, [{ start: 0, end: 2, text: "회의를 시작합니다" }], "ko");
+    feed(tail, s16(cat(syllables(1500, -30), silence(500))), 1, ms(3000));
+    const p2 = tail.plan()!;
+    expect(tail.apply(p2, [{ start: 3.2, end: 4.2, text: "감사합니다." }], "ko")).toBe("filtered");
+    expect(tail.lines.map((l) => l.text)).toEqual(["회의를 시작합니다"]);
+    // Not called again for the same sound.
     expect(tail.plan()).toBeUndefined();
   });
 });
 
-describe("the timeline's rules (PR #293 r2: one coordinate, the stream)", () => {
-  it("subtract / overlaps: a table, and random spans (what is left never overlaps what was cut, and fills the rest)", () => {
-    const table: [Span, Span[], Span[]][] = [
-      [{ from: 0, to: 10 }, [], [{ from: 0, to: 10 }]],
-      [{ from: 0, to: 10 }, [{ from: 10, to: 20 }], [{ from: 0, to: 10 }]],
-      [{ from: 0, to: 10 }, [{ from: 0, to: 10 }], []],
-      [
-        { from: 0, to: 10 },
-        [{ from: 3, to: 5 }],
-        [
-          { from: 0, to: 3 },
-          { from: 5, to: 10 },
-        ],
-      ],
-      [
-        { from: 0, to: 10 },
-        [
-          { from: -5, to: 4 },
-          { from: 8, to: 30 },
-        ],
-        [{ from: 4, to: 8 }],
-      ],
-      [{ from: 5, to: 5 }, [], []],
-    ];
-    for (const [s, cut, want] of table) expect(subtract(s, cut)).toEqual(want);
-    const r = rng(42);
-    for (let k = 0; k < 500; k++) {
-      const span = () => {
-        const a = Math.floor(r() * 100);
-        return { from: a, to: a + Math.floor(r() * 40) };
-      };
-      const s = span();
-      const cut = Array.from({ length: Math.floor(r() * 4) }, span);
-      const left = subtract(s, cut);
-      for (const p of left) {
-        expect(p.to).toBeGreaterThan(p.from);
-        expect(p.from).toBeGreaterThanOrEqual(s.from);
-        expect(p.to).toBeLessThanOrEqual(s.to);
-        for (const c of cut) expect(overlaps(p, c)).toBe(false);
-      }
-      // Every sample of `s` is either left or cut.
-      for (let i = s.from; i < s.to; i++) {
-        const inLeft = left.some((p) => i >= p.from && i < p.to);
-        const inCut = cut.some((c) => i >= c.from && i < c.to);
-        expect(inLeft !== inCut).toBe(true);
-      }
-    }
-  });
-
-  it("lines after a commit: every line sharing a sample goes; one running past it asks for a remake", () => {
-    const L = (from: number, to: number, text = "x") => ({ from, to, text });
-    const table: [LiveLine[], Span[], string[], boolean][] = [
-      [[L(0, 10, "a"), L(10, 20, "b")], [{ from: 0, to: 10 }], ["b"], false],
-      [[L(0, 10, "a"), L(10, 20, "b")], [{ from: 0, to: 12 }], [], true],
-      // A line across the end of a missing piece into the next one's committed start (r2 repro): it goes.
-      [[L(29, 31, "across")], [{ from: 30, to: 32 }], [], true],
-      [[L(5, 8, "inside")], [{ from: 0, to: 10 }], [], false],
-      [[L(12, 15, "after")], [{ from: 0, to: 10 }], ["after"], false],
-    ];
-    for (const [lines, cut, kept, remake] of table) {
-      const r = linesAfterCommit(lines, cut);
-      expect(r.lines.map((l) => l.text)).toEqual(kept);
-      expect(r.remake).toBe(remake);
-    }
-  });
-
-  it("the window's start: the newest 28 s, moved to the next line edge; lines not ending before it are replaced", () => {
-    const S = RATE;
-    const L = (from: number, to: number, text = "x") => ({ from: from * S, to: to * S, text });
-    // Short run: from its start.
-    expect(windowStart(0, 20 * S, [L(0, 19)])).toBe(0);
-    // The r2 repro: a line [0, 25.5) and a run up to 28.25 s — the natural start (0.25 s) is inside it: the window
-    // starts at its end, and the line stays whole.
-    const lines = [L(0, 25.5, "old")];
-    const from = windowStart(0, 28.25 * S, lines);
-    expect(from).toBe(25.5 * S);
-    expect(linesAfterAnswer(lines, from, [L(25.6, 27, "new")]).map((l) => l.text)).toEqual(["old", "new"]);
-    // When the edge would leave less than 2 s, the natural start; the line it falls in is replaced (no duplicate).
-    const long = [L(0, 27.5, "old")];
-    const from2 = windowStart(0, 29 * S, long);
-    expect(from2).toBe(1 * S);
-    expect(linesAfterAnswer(long, from2, [L(1, 28, "new")]).map((l) => l.text)).toEqual(["new"]);
-    // Lines ending before the window stay; any overlapping it (even by a sample) is the window's.
-    expect(
-      linesAfterAnswer([L(0, 5, "a"), L(5, 9, "b"), L(8, 12, "c")], 9 * S, []).map((l) => l.text),
-    ).toEqual(["a", "b"]);
-  });
-
-  it("placing a stream place on the meeting: by a decoded piece where known, else from the first piece; a hole never pulls later lines earlier", () => {
-    const S = RATE;
-    // Piece 1 starts at stream 0, piece 2 at stream 30 s (1's last 6 s were lost: the stream still knows).
-    const starts = new Map([
-      [1, 0],
-      [2, 30 * S],
-    ]);
-    expect(placeAt(31 * S, starts, new Map(), 30_000)).toBe(31_000);
-    // Piece 1 decoded at 0 (its WebM 29.9 s): still from the stream — piece 2 not decoded yet.
-    expect(placeAt(31 * S, starts, new Map([[1, 0]]), 30_000)).toBe(31_000);
-    // Piece 2 decoded at 29.9 s: placed from it.
-    expect(
-      placeAt(
-        31 * S,
-        starts,
-        new Map([
-          [1, 0],
-          [2, 29_900],
-        ]),
-        30_000,
-      ),
-    ).toBe(30_900);
-    // A place in piece 1 is placed from piece 1, whatever piece 2 says.
-    expect(
-      placeAt(
-        10 * S,
-        starts,
-        new Map([
-          [1, 0],
-          [2, 29_900],
-        ]),
-        30_000,
-      ),
-    ).toBe(10_000);
-    // The first piece seen is the 3rd (the tap started late): it begins at 60 s.
-    expect(placeAt(5 * S, new Map([[3, 2 * S]]), new Map(), 30_000)).toBe(63_000);
-  });
-});
-
-describe("the tail (Q1, Q3, Q4)", () => {
+describe("the tail (RT1–RT4)", () => {
   const speech = (lenMs: number) => s16(syllables(lenMs, -30));
 
-  it("order: a repeat is taken as nothing, an overlap refused, a hole in the stream is a gap", () => {
+  it("order: a repeat is taken as nothing, an overlap refused; the next piece continuing the stream is no doubt", () => {
     const tail = new LiveTail();
     const one = speech(1000);
     expect(tail.frame(1, 0, 0, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
     expect(tail.frame(1, 0, 0, one, 0)).toEqual({ ok: true, kept: 0, gap: false });
     expect(tail.frame(1, RATE / 2, RATE / 2, one, 0)).toEqual({ ok: false, code: "meeting_live_order" });
     expect(tail.frame(1, RATE, RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
-    // The recorder's next piece, its first sample right after the last one in the stream.
     expect(tail.frame(2, 0, 2 * RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
     expect(tail.bytes()).toBe(3 * RATE * 2);
     expect(tail.frame(1, 5 * RATE, 5 * RATE, one, 0)).toEqual({ ok: true, kept: 0, gap: false });
-    const g = tail.gen;
-    expect(tail.frame(2, 3 * RATE, 5 * RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: true });
-    expect(tail.gen).toBe(g + 1);
-    expect(tail.bytes()).toBe(RATE * 2);
-    // The next piece's start noted late but the stream continuing — and nothing said uncertain: no gap.
-    expect(tail.frame(3, 100, 6 * RATE, one, 0)).toEqual({ ok: true, kept: RATE, gap: false });
-    expect(tail.starts.get(3)).toBe(6 * RATE - 100);
   });
 
-  it("PR #293 r2: a late boundary the tab says is uncertain (`reset`): the run starts again, a planned call and the lines from that piece's start go", () => {
-    const tail = new LiveTail();
-    feed(tail, speech(3000), 1);
-    const plan = tail.plan()!;
-    tail.apply(plan, [{ start: 0.1, end: 2.5, text: "앞" }]);
-    const p2 = (() => {
-      feed(tail, speech(1500), 1, 3 * RATE);
-      return tail.plan();
-    })();
-    // Piece 2 started at 4.0 s in the stream, noted after 4.5 s was sent under piece 1: the next frame is marked.
-    const r = tail.frame(2, 0.5 * RATE, 4.5 * RATE, speech(1000), 0, true);
-    expect(r).toEqual({ ok: true, kept: RATE, gap: true });
-    expect(tail.starts.get(2)).toBe(4 * RATE);
-    expect(tail.bytes()).toBe(RATE * 2);
-    if (p2) expect(tail.apply(p2, [{ start: 0, end: 1, text: "늦음" }])).toBe(false);
-    // "앞" ended before piece 2's start: kept.
-    expect(tail.lines.map((l) => l.text)).toEqual(["앞"]);
-  });
-
-  it("PR #293 r1–r2: the end of a piece lost — a gap, and piece 2's lines are placed at their real time", () => {
-    const tail = new LiveTail();
-    feed(tail, speech(24_000), 1);
-    const plan = tail.plan()!;
-    expect(tail.frame(2, 0, streamAt(2, 0), speech(1000), 0)).toEqual({ ok: true, kept: RATE, gap: true });
-    expect(tail.apply(plan, [{ start: 0, end: 1, text: "옛 답" }])).toBe(false);
-    feed(tail, speech(3000), 2, RATE);
-    const p = tail.plan()!;
-    tail.apply(p, [{ start: 0.2, end: 2, text: "2번 첫 줄" }]);
-    // Piece 2's first line sits at 30.2 s on the meeting — not at 24 s.
-    expect(placeAt(tail.lines[0]!.from, tail.starts, new Map(), 30_000)).toBe(30_200);
-  });
-
-  it("the buffer keeps the newest 60 s: its front cut voids a planned call, but silence after the last call never sends the same speech again", () => {
+  it("RT2: every doubt about continuity drops everything — PCM, lines, the call under way", () => {
+    type Case = [string, (t: LiveTail) => ReturnType<LiveTail["frame"]>];
+    const cases: Case[] = [
+      // A hole in the stream (a frame lost), inside a piece.
+      ["hole", (t) => t.frame(1, 5 * RATE, 5 * RATE, speech(1000), 0)],
+      // A piece's end lost: piece 2 at 0, but 6 s later in the stream.
+      ["piece end lost", (t) => t.frame(2, 0, 9 * RATE, speech(1000), 0)],
+      // The tab's `reset`.
+      ["reset", (t) => t.frame(1, 4 * RATE, 4 * RATE, speech(1000), 0, true)],
+      // A late boundary with its `reset` lost: piece 2 starts (at − sample) before piece 1's last received end.
+      ["late boundary", (t) => t.frame(2, RATE / 2, 4 * RATE, speech(1000), 0)],
+    ];
+    for (const [name, step] of cases) {
+      const tail = new LiveTail();
+      feed(tail, speech(3000), 1);
+      const plan = tail.plan()!;
+      tail.apply(plan, [{ start: 0.1, end: 2.5, text: "앞" }], "ko");
+      feed(tail, speech(1000), 1, 3 * RATE);
+      const p2 = tail.plan();
+      const g = tail.gen;
+      const r = step(tail);
+      expect(r.ok && r.gap, name).toBe(true);
+      expect(tail.gen, name).toBe(g + 1);
+      expect(tail.lines, name).toEqual([]);
+      expect(tail.bytes(), name).toBe(RATE * 2);
+      if (p2) expect(tail.apply(p2, [{ start: 0, end: 1, text: "늦음" }], "ko"), name).toBe("stale");
+    }
+    // Past 60 s held: everything starts over from that frame.
     const tail = new LiveTail();
     feed(tail, speech(30_000), 1);
+    feed(tail, speech(30_000), 2);
     const plan = tail.plan()!;
-    feed(tail, speech(28_000), 2);
-    expect(tail.apply(plan, [{ start: 0, end: 1, text: "늦은 답" }])).toBe(true);
-    const p2 = tail.plan()!;
-    expect(tail.apply(p2, [{ start: 0, end: 1, text: "말" }])).toBe(true);
-    // Silence past the 60 s: the front goes (a gap) — and no call for the same speech.
-    feed(tail, s16(silence(4000)), 2, 28 * RATE);
-    expect(tail.bytes()).toBe(LIVE.bufferMs * (RATE / 1000) * 2);
-    expect(tail.gaps).toBeGreaterThanOrEqual(1);
-    expect(tail.plan()).toBeUndefined();
-    feed(tail, s16(silence(2000)), 2, 32 * RATE);
-    expect(tail.plan()).toBeUndefined();
+    tail.apply(plan, [{ start: 0, end: 1, text: "줄" }], "ko");
+    const r = tail.frame(3, 0, streamAt(3, 0), speech(1000), 0);
+    expect(r).toEqual({ ok: true, kept: RATE, gap: true });
+    expect(tail.lines).toEqual([]);
+    expect(tail.bytes()).toBe(RATE * 2);
   });
 
-  it("a window across a piece boundary: its lines in the stream, placed in each piece", () => {
-    const tail = new LiveTail();
-    feed(tail, speech(4000), 1, 26 * RATE);
-    feed(tail, speech(3000), 2, 0);
-    const plan = tail.plan()!;
-    expect(plan.from).toBe(26 * RATE);
-    tail.apply(plan, [
-      { start: 0.5, end: 3, text: "앞 조각" },
-      { start: 4.5, end: 6, text: "뒤 조각" },
-    ]);
-    expect(tail.lines).toEqual([
-      { from: 26.5 * RATE, to: 29 * RATE, text: "앞 조각" },
-      { from: 30.5 * RATE, to: 32 * RATE, text: "뒤 조각" },
-    ]);
-  });
-
-  it("a commit removes exactly the samples its input held — never past them; frames after it are cut", () => {
+  it("RT1: a commit of piece K drops every chunk and line of pieces ≤ K — no cut, no sample range", () => {
     const tail = new LiveTail();
     feed(tail, speech(30_000), 1);
     feed(tail, speech(5000), 2);
     const plan = tail.plan()!;
-    expect(plan.from).toBe(7 * RATE);
-    tail.apply(plan, [
-      { start: 0, end: 10, text: "컷 전" },
-      { start: 20.5, end: 22.5, text: "컷에 걸침" },
-      { start: 22.5, end: 23, text: "컷 뒤" },
-      { start: 24, end: 26, text: "다음 조각" },
-    ]);
-    // Piece 1 stored up to its cut at 28.6 s.
-    tail.commit([{ seq: 1, from: 0, to: 28.6 * RATE }]);
-    expect(tail.lines.map((l) => l.text)).toEqual(["컷 뒤", "다음 조각"]);
-    expect(tail.bytes()).toBe(Math.round((30 - 28.6) * RATE) * 2 + 5 * RATE * 2);
-    expect(tail.plan()).toBeDefined();
-    // The tail of piece 1 (`flush`): from its cut to the end of its decoded PCM (29.8 s here — the tab's piece was
-    // longer): the tab's last 0.2 s of piece 1 stays, and a late frame of it is taken.
-    tail.commit([{ seq: 1, from: 28.6 * RATE, to: 29.8 * RATE }]);
-    expect(tail.lines.map((l) => l.text)).toEqual(["다음 조각"]);
-    const t2 = new LiveTail();
-    feed(t2, speech(2000), 1, 0);
-    t2.commit([{ seq: 1, from: 0, to: 2.5 * RATE }]);
-    expect(t2.frame(1, 2 * RATE, 2 * RATE, speech(1000), 0)).toEqual({
-      ok: true,
-      kept: 0.5 * RATE,
-      gap: false,
-    });
-    // An answer planned before a commit never brings back what it covered.
-    const t3 = new LiveTail();
-    feed(t3, speech(4000), 3);
-    const p3 = t3.plan()!;
-    t3.commit([{ seq: 3, from: 0, to: 2 * RATE }]);
-    t3.apply(p3, [
-      { start: 0, end: 1.5, text: "확정된 쪽" },
-      { start: 2.2, end: 3, text: "남는 쪽" },
-    ]);
-    expect(t3.lines.map((l) => l.text)).toEqual(["남는 쪽"]);
+    tail.apply(
+      plan,
+      [
+        { start: 0, end: 10, text: "1번" },
+        { start: 22.5, end: 23.5, text: "1번 끝에서 2번으로" },
+        { start: 24, end: 26, text: "2번" },
+      ],
+      "ko",
+    );
+    tail.commit(1);
+    expect(tail.lines.map((l) => l.text)).toEqual(["2번"]);
+    expect(tail.bytes()).toBe(5 * RATE * 2);
+    expect(tail.confirmedSeq).toBe(1);
+    // A late frame of piece 1: not taken.
+    expect(tail.frame(1, 29 * RATE, 29 * RATE, speech(500), 0)).toEqual({ ok: true, kept: 0, gap: false });
+    // Piece 2's own commit: everything of it goes; an answer planned before it never brings it back.
+    const p2 = (() => {
+      feed(tail, speech(1000), 2, 5 * RATE);
+      return tail.plan();
+    })();
+    tail.commit(2);
+    expect(tail.lines).toEqual([]);
+    expect(tail.bytes()).toBe(0);
+    if (p2) {
+      tail.apply(p2, [{ start: 0, end: 1, text: "확정된 쪽" }], "ko");
+      expect(tail.lines).toEqual([]);
+    }
   });
 
-  it("PR #293 r1: a commit before any sound came still holds for the sound that comes later", () => {
+  it("RT1: a commit before any sound came — that piece's frames are not taken; a missing piece before it goes too", () => {
     const tail = new LiveTail();
-    tail.commit([{ seq: 1, from: 0, to: 28 * RATE }]);
+    tail.commit(1);
     expect(tail.heard()).toBe(false);
     expect(tail.frame(1, 27 * RATE, streamAt(1, 27 * RATE), speech(2000), 0)).toEqual({
       ok: true,
-      kept: RATE,
+      kept: 0,
       gap: false,
     });
-    expect(tail.bytes()).toBe(RATE * 2);
-  });
-
-  it("PR #293 r1–r2: after a missing piece, a commit removes only what it covered — a line across into it goes too", () => {
-    const tail = new LiveTail();
-    feed(tail, speech(10_000), 2, 20 * RATE);
-    feed(tail, speech(5000), 3, 0);
-    const plan = tail.plan()!;
-    tail.apply(plan, [
-      { start: 1, end: 5, text: "빠진 조각의 말" },
-      { start: 9, end: 11, text: "2번 끝에서 3번으로" },
-      { start: 12, end: 14, text: "3번 뒤" },
-    ]);
-    // Piece 3 stored up to 2.0 s with nothing carried (its piece before is missing).
-    tail.commit([{ seq: 3, from: 0, to: 2 * RATE }]);
-    expect(tail.lines.map((l) => l.text)).toEqual(["빠진 조각의 말", "3번 뒤"]);
-    expect(tail.bytes()).toBe(3 * RATE * 2);
-  });
-
-  it("a silent commit (no words) still removes the sound it covered", () => {
-    const tail = new LiveTail();
-    feed(tail, s16(silence(3000)), 1);
-    tail.commit([{ seq: 1, from: 0, to: 3 * RATE }]);
     expect(tail.bytes()).toBe(0);
+    // Piece 2 (missing on the server) and piece 3; piece 3's commit takes piece 2 with it.
+    feed(tail, speech(3000), 2, 0);
+    feed(tail, speech(2000), 3, 0);
+    const p = tail.plan()!;
+    tail.apply(
+      p,
+      [
+        { start: 0, end: 2, text: "2번" },
+        { start: 3, end: 4.5, text: "3번" },
+      ],
+      "ko",
+    );
+    tail.commit(3);
+    expect(tail.lines).toEqual([]);
+    expect(tail.bytes()).toBe(0);
+  });
+
+  it("RT4: the newest 28 s at most; an answer replaces every line not ending before its window", () => {
+    const tail = new LiveTail();
+    feed(tail, speech(26_000), 1);
+    const p1 = tail.plan()!;
+    expect(p1.from).toBe(0);
+    tail.apply(p1, [{ start: 0, end: 25.5, text: "긴 줄" }], "ko");
+    feed(tail, speech(2250), 1, 26 * RATE);
+    const p2 = tail.plan()!;
+    // 28.25 s held: the window is the newest 28 s — it starts inside the line, which it replaces (no duplicate).
+    expect(p2.from).toBe(0.25 * RATE);
+    expect(p2.inputMs).toBeLessThanOrEqual(LIVE.windowMs);
+    tail.apply(p2, [{ start: 0, end: 27, text: "새 줄" }], "ko");
+    expect(tail.lines.map((l) => l.text)).toEqual(["새 줄"]);
+    // A line ending before a later window stays; one overlapping it is the window's.
+    const t2 = new LiveTail();
+    feed(t2, speech(26_000), 1);
+    const q1 = t2.plan()!;
+    t2.apply(
+      q1,
+      [
+        { start: 0, end: 5, text: "A" },
+        { start: 5, end: 20, text: "B" },
+      ],
+      "ko",
+    );
+    feed(t2, speech(20_000), 2, 0, 0, 26 * RATE);
+    const q2 = t2.plan()!;
+    expect(q2.from).toBe(18 * RATE);
+    t2.apply(q2, [{ start: 1, end: 20, text: "C" }], "ko");
+    expect(t2.lines.map((l) => l.text)).toEqual(["A", "C"]);
+  });
+
+  it("a window across a piece boundary: each line knows the piece it starts in", () => {
+    const tail = new LiveTail();
+    feed(tail, speech(4000), 1, 26 * RATE);
+    feed(tail, speech(3000), 2, 0);
+    const plan = tail.plan()!;
+    tail.apply(
+      plan,
+      [
+        { start: 0.5, end: 3, text: "앞 조각" },
+        { start: 4.5, end: 6, text: "뒤 조각" },
+      ],
+      "ko",
+    );
+    expect(tail.lines.map((l) => [l.seq, l.text])).toEqual([
+      [1, "앞 조각"],
+      [2, "뒤 조각"],
+    ]);
   });
 
   it("the next piece's due time comes from the newest frame", () => {
@@ -922,6 +858,76 @@ describe("the resident worker's protocol (Q5, contract)", () => {
     expect(gone).toBe(false);
     f.die();
     await until(() => gone);
+  });
+
+  it("PR #293 r3: live.py leaves at once when its parent is gone — even during a decode that never returns", async () => {
+    const py = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"].find((p) =>
+      fs.existsSync(p),
+    );
+    if (!py) return;
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-live-watch-")));
+    // The worker's own watch, imported from live.py (its `main` does not run on import), then a decode that never
+    // returns (no model: a wait forever).
+    const harness = path.join(dir, "harness.py");
+    fs.writeFileSync(
+      harness,
+      [
+        "import sys, threading",
+        `sys.path.insert(0, ${JSON.stringify(AUDIO_DIR)})`,
+        "import live",
+        "live.start_watch(0.05)",
+        "print('ready', flush=True)",
+        "threading.Event().wait()",
+      ].join("\n"),
+    );
+    // A parent that starts it and says its pid, then waits; killed, the harness is left without its parent.
+    const parent = spawn(
+      py,
+      [
+        "-c",
+        `import subprocess, sys, time\np = subprocess.Popen([sys.executable, ${JSON.stringify(harness)}], stdout=subprocess.PIPE)\np.stdout.readline()\nprint(p.pid, flush=True)\ntime.sleep(60)`,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"], detached: true },
+    );
+    let child = 0;
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      child = await new Promise<number>((resolve, reject) => {
+        let out = "";
+        parent.stdout!.on("data", (c: Buffer) => {
+          out += c.toString();
+          if (out.includes("\n")) resolve(Number(out.trim()));
+        });
+        parent.on("exit", () => reject(new Error("parent ended")));
+        setTimeout(() => reject(new Error("no pid")), 10_000);
+      });
+      expect(alive(child)).toBe(true);
+      process.kill(parent.pid!, "SIGKILL");
+      for (let i = 0; i < 200 && alive(child); i++) await new Promise((r) => setTimeout(r, 25));
+      expect(alive(child)).toBe(false);
+    } finally {
+      for (const pid of [child, parent.pid!])
+        try {
+          if (pid) process.kill(pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("live.py: its parent watch starts before anything else; `main` runs only as the program", () => {
+    const src = fs.readFileSync(LIVE_ENTRY, "utf8");
+    expect(src).toMatch(/def main\(\):\n {4}start_watch\(\)/);
+    expect(src).toMatch(/if __name__ == "__main__":\n {4}main\(\)/);
+    expect(src).toContain("os._exit");
   });
 
   it("fd 3 is split into lines; a line too long is refused before its newline", () => {
