@@ -61,6 +61,7 @@ import {
   type TranslationDeps,
   type TranslationLine,
 } from "./translate.js";
+import {
   LIVE,
   LiveGate,
   LiveTail,
@@ -220,6 +221,7 @@ export type MeetingServiceOptions = {
    * sessions' forgetting. Without it no meeting is translated (translation is never available).
    */
   translation?: TranslationDeps;
+  /**
    * #286: the resident provisional worker of each generation (`sandboxedLiveWorker`; tests a fake). Without it no
    * provisional line is made and the live route refuses (`meeting_live_off`).
    */
@@ -2611,7 +2613,6 @@ export class MeetingService {
       this.liveDiscardAll();
       live = this.liveStopWorker();
     });
-
     this.current?.stop.abort();
     await Promise.all([this.slot, this.translator?.close(), live]);
   }
