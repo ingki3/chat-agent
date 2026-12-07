@@ -185,3 +185,38 @@ export function maskMeeting(
     : undefined;
   return { stored: storedRanges.length ? maskTexts(stored, storedRanges) : [...stored], held: next };
 }
+
+/**
+ * Texts as they are shown joined by `sep` (PR #293 r10 — the provisional lines, one paragraph with a space between
+ * them): what `knownMasks` (all, tail) finds in that very form, mapped back to the texts joined without it, from
+ * offset `base` — a value split between two texts is found as it is seen. The part where a value begins carries its
+ * marker (a value beginning in a separator: the next text's start).
+ */
+export function shownRanges(
+  texts: readonly string[],
+  sep: string,
+  base: number,
+  registry: KnownSecrets = knownSecrets,
+): Range[] {
+  if (texts.length < 2 || !sep) return [];
+  const at: { d: number; o: number; n: number }[] = [];
+  let d = 0;
+  let o = base;
+  for (const t of texts) {
+    at.push({ d, o, n: t.length });
+    d += t.length + sep.length;
+    o += t.length;
+  }
+  const out: Range[] = [];
+  for (const [a, b] of knownMasks(texts.join(sep), { tail: true, all: true, registry })) {
+    let first = true;
+    for (const x of at) {
+      const from = Math.max(a, x.d);
+      const to = Math.min(b, x.d + x.n);
+      if (to <= from) continue;
+      out.push({ a: x.o + from - x.d, b: x.o + to - x.d, marker: first });
+      first = false;
+    }
+  }
+  return out;
+}

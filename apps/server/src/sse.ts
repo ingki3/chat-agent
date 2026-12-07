@@ -53,7 +53,6 @@ export function openSse(
     "X-Accel-Buffering": "no",
   });
   res.flushHeaders();
-  res.write(": open\n\n");
 
   let closed = false;
   let blocked = false;
@@ -69,6 +68,9 @@ export function openSse(
       if (!closed) onDrain();
     });
   };
+  // The opening comment through the same write (PR #293 r10): refused, the stream starts blocked — its first state is
+  // read at the drain.
+  write(": open\n\n");
   const heartbeat = setInterval(() => {
     if (!closed && !blocked) write(": hb\n\n");
   }, opts.heartbeatMs ?? SSE_HEARTBEAT_MS);

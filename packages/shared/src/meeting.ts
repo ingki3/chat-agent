@@ -461,8 +461,25 @@ export const MEETING_CLOSED: ReadonlySet<MeetingStatus> = new Set(["ended", "sto
  * said, not confirmed yet, shown dimmed after the confirmed transcript in order (RT3: no meeting time), masked with
  * the held words (Q6); null when there are none. Never translated.
  */
-export const MeetingProvisional = z.object({ lines: z.array(z.string()) });
+export const MeetingProvisional = z.object({
+  lines: z.array(z.string()),
+  /**
+   * The lines are off for this meeting (`meeting_live_off` — the worker failed too often in a row, PR #293 r10): none
+   * come any more; the recording and its transcription go on.
+   */
+  off: z.boolean().optional(),
+});
 export type MeetingProvisional = z.infer<typeof MeetingProvisional>;
+/**
+ * How the page shows the provisional lines: one after another in one paragraph, joined by this (PR #293 r10). The
+ * server masks them in this very form too (`meetingProvisionalText`), so a value split between two lines is never
+ * whole on screen.
+ */
+export const MEETING_PROVISIONAL_JOIN = " ";
+export const meetingProvisionalText = (lines: readonly string[]): string =>
+  lines.join(MEETING_PROVISIONAL_JOIN);
+/** The panel's words while the provisional lines are off (`MeetingProvisional.off`). */
+export const MEETING_PROVISIONAL_OFF_TEXT = "실시간 표시가 멈췄어요. 녹음과 받아쓰기는 계속돼요.";
 export const MeetingStreamEvent = z.object({
   view: MeetingView,
   transcript: MeetingTranscript,

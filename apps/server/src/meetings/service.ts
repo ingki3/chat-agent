@@ -11,6 +11,7 @@ import {
   MEETING_OPEN,
   MEETING_STREAMS_PER_MEETING,
   MEETING_LIVE,
+  MEETING_PROVISIONAL_JOIN,
   MEETING_LIVE_LOG_CODES,
   type MeetingLiveCode,
   type MeetingStreamEvent,
@@ -48,7 +49,7 @@ import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
-import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
+import { maskMeeting, maskStream, renderHeld, shownRanges, type Held, type Write } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wavOf } from "./pcm.js";
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
@@ -709,17 +710,22 @@ export class MeetingService {
     const view = this.view(conversationId);
     if (!view) return undefined;
     const withLines = o.provisional === true && !o.original;
-    const lines = withLines && view.status === "recording" ? this.provisionalLines(conversationId) : [];
+    const live =
+      withLines && view.status === "recording"
+        ? this.provisionalLines(conversationId)
+        : { lines: [], off: false };
     const read = this.readTranscript(conversationId, undefined, {
       translations: !o.original,
-      provisional: lines,
+      provisional: live.lines,
     });
     if (!read) return undefined;
-    return {
-      view,
-      transcript: read.transcript,
-      ...(withLines ? { provisional: read.provisional.length ? { lines: read.provisional } : null } : {}),
-    };
+    // Off after too many failures (PR #293 r10): said so — the recording goes on.
+    const provisional = read.provisional.length
+      ? { lines: read.provisional }
+      : live.off
+        ? { lines: [], off: true }
+        : null;
+    return { view, transcript: read.transcript, ...(withLines ? { provisional } : {}) };
   }
 
   /**
@@ -1248,12 +1254,21 @@ export class MeetingService {
     // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned). The
     // provisional lines given (#286 stage 2, Q6) follow them as more held text: the held words' raw text and theirs
     // masked as one (`knownMasks` all + tail, with the masks known in the held words), split back by part.
+    // The lines are shown joined by a space (PR #293 r10): a value found in that form is masked too.
     const heldParts = masked.held?.parts ?? [];
+    const heldLength = heldParts.reduce((n, p) => n + p.raw.length, 0);
+    const registry = this.o.registry ?? knownSecrets;
     const rendered = provisional.length
-      ? renderHeld({
-          parts: [...heldParts, ...provisional.map((raw, index) => ({ rowId: "", index, raw }))],
-          masks: masked.held?.masks ?? [],
-        })
+      ? renderHeld(
+          {
+            parts: [...heldParts, ...provisional.map((raw, index) => ({ rowId: "", index, raw }))],
+            masks: [
+              ...(masked.held?.masks ?? []),
+              ...shownRanges(provisional, MEETING_PROVISIONAL_JOIN, heldLength, registry),
+            ],
+          },
+          registry,
+        )
       : renderHeld(masked.held);
     const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
     const liveTail = rendered
@@ -3688,14 +3703,19 @@ export class MeetingService {
 
   /**
    * The provisional lines to show now (#286 stage 2: the live stream's), raw — masked by the reader with the held words
-   * (Q6). None while the meeting's lines are off or not shown. Memory only: never reads, never throws.
+   * (Q6) — and whether they are off for this meeting. None while they may not be shown (`liveState`, which reads the
+   * meeting — a reading that fails: none). Never throws.
    */
-  private provisionalLines(conversationId: string): string[] {
+  private provisionalLines(conversationId: string): { lines: string[]; off: boolean } {
+    const none = { lines: [], off: false };
     try {
-      if (this.closed || this.liveOff.has(conversationId)) return [];
-      return this.liveTails.get(conversationId)?.lines.map((l) => l.text) ?? [];
+      // Shown only while they may be (PR #293 r10): recording, no end asked for, the switch on, its owner's voice
+      // permission — checked at this very read, not at the next tick. Off after too many failures: said so.
+      if (this.liveState(conversationId, false) !== "on") return none;
+      if (this.liveOff.has(conversationId)) return { lines: [], off: true };
+      return { lines: this.liveTails.get(conversationId)?.lines.map((l) => l.text) ?? [], off: false };
     } catch {
-      return [];
+      return none;
     }
   }
 
@@ -3836,8 +3856,8 @@ export class MeetingService {
    * Whether a meeting's lines go on (`on`), are over (`off`), or cannot be told now (`unknown`: a reading that failed —
    * PR #293 r4: nothing is shown or called meanwhile, but its tail and the pieces it knows confirmed stay). Never throws.
    */
-  private liveState(conversationId: string): "on" | "off" | "unknown" {
-    if (this.closed || this.liveOff.has(conversationId)) return "off";
+  private liveState(conversationId: string, withOff = true): "on" | "off" | "unknown" {
+    if (this.closed || (withOff && this.liveOff.has(conversationId))) return "off";
     try {
       if (!this.o.switch.enabled()) return "off";
       const m = this.get(conversationId);
