@@ -233,8 +233,8 @@ describe("the hallucination guard (P3, Q9)", () => {
       3000,
     );
     expect(kept).toEqual([
-      { start: 0, end: 1.2, text: "안녕하세요" },
-      { start: 1.2, end: 3, text: "넘치는 끝" },
+      { start: 0, end: 1.2, text: "안녕하세요", raw: " 안녕하세요 " },
+      { start: 1.2, end: 3, text: "넘치는 끝", raw: "넘치는 끝" },
     ]);
     expect(GUARD_END_MS).toBe(300);
   });

@@ -288,7 +288,7 @@ describe("#286 stage 2: the provisional lines in the live stream", () => {
     await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(1));
     // Found whole across the held words and the line: one placeholder where it begins, nothing of it after.
     const shown = s.last().data as MeetingStreamEvent;
-    expect(shown.provisional!.lines[0]).toBe(" 이어서");
+    expect(shown.provisional!.lines[0]).toBe("이어서");
     expect(JSON.stringify(shown.transcript.liveTail)).toContain("[숨김]");
     // Inside one line, and across two.
     await t.speak(m, 2, 4, 1);
@@ -299,7 +299,7 @@ describe("#286 stage 2: the provisional lines in the live stream", () => {
     t.live.st.next = () => ["둘로 QX7SECRE", "TVALUE286 나뉨"];
     await t.tick();
     await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(2));
-    expect(provisionalOf(s.last())!.lines[1]).toBe(" 나뉨");
+    expect(provisionalOf(s.last())!.lines[1]).toBe("나뉨");
     // Nothing of the value ever reached the page — not its parts either.
     for (const part of [VALUE, "QX7SECRET", "VALUE286", "QX7SECRE", "TVALUE286"])
       expect(s.raw()).not.toContain(part);
@@ -620,6 +620,45 @@ describe("PR #293 r11", () => {
       const text = shownText(ev);
       for (const part of ["violet", "tulip", "garden"]) expect(text, said).not.toContain(part);
     }
+    expect(s.raw()).not.toContain("violet");
+  });
+});
+
+describe("PR #293 r12", () => {
+  it("P1: masked as said first, then as shown — a value with its own runs of spaces (JSON), and one said with runs it does not have", async () => {
+    // A credential whose own text has two spaces after a comma; and a value of single spaces.
+    const JSON_VALUE = '{"user": "ana",  "key": "s3cr3tVAL9"}';
+    register(JSON_VALUE);
+    register("violet tulip garden");
+    const t = await setup();
+    const m = await t.create();
+    const s = await follow(t, m.conversation.id);
+    await t.speak(m, 1, 0, 4);
+    for (const [k, lines] of [
+      // The value as it was registered (its two spaces): masked in the raw form only.
+      [`설정은 ${JSON_VALUE} 입니다`],
+      // Said with runs of spaces it does not have: masked in the shown form only.
+      ["violet \t tulip\u3000\u3000garden 끝"],
+      // Both in one answer, the second across two lines.
+      [`앞 ${JSON_VALUE}`, "violet  tulip", "garden 뒤"],
+    ].entries()) {
+      if (k) await t.speak(m, 1, 3 + k, 1);
+      t.live.st.next = () => lines;
+      await t.tick();
+      if (!k) await t.tick();
+      await vi.waitFor(() => expect(t.live.st.calls).toBe(k + 1));
+      const ev = t.svc.snapshot(m.conversation.id, { provisional: true })!;
+      const json = JSON.stringify(ev);
+      const text = shownText(ev);
+      expect(text).toContain("[숨김]");
+      for (const part of ["s3cr3tVAL9", '"ana"', "violet", "tulip", "garden"]) {
+        expect(json, `${k} ${part}`).not.toContain(part);
+        expect(text, `${k} ${part}`).not.toContain(part);
+      }
+      // Shown with white space normalized: no run of it, none at either end.
+      for (const line of ev.provisional!.lines) expect(line).not.toMatch(/\s\s|^\s|\s$|[\t\u3000]/u);
+    }
+    expect(s.raw()).not.toContain("s3cr3tVAL9");
     expect(s.raw()).not.toContain("violet");
   });
 });
