@@ -122,6 +122,8 @@ it("the list follows them as they change; the translation's source is the transc
   const lines = meetingLines(transcript);
   expect(followKey(lines, ["가"])).not.toBe(followKey(lines));
   expect(followKey(lines, ["가나"])).not.toBe(followKey(lines, ["가"]));
+  // PR #293 r11: only the off notice coming (no line changed) — followed too.
+  expect(followKey(lines, [], true)).not.toBe(followKey(lines, [], false));
   // The transcript shown (and adopted for translations) has no place for them.
   expect(JSON.stringify(shownTranscript(transcript, null, true))).not.toContain("provisional");
 });

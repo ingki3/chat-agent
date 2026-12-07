@@ -25,8 +25,10 @@ import {
   filterAnswer,
   hallucinated,
   keptSegments,
+  normalizeSpaces,
   speechIn,
 } from "../src/meetings/provisional.js";
+import { MEETING_LIMITS } from "@agentlee/shared";
 import { FAKE_ENV } from "./helpers/meeting-app.js";
 import { LiveFramer, type LiveFrame } from "../../web/src/meeting/live.js";
 
@@ -323,6 +325,27 @@ describe("the output filter (RT5)", () => {
     expect(hallucinated("ありがとう", null)).toBe(false);
     expect(hallucinated("감사합니다", null)).toBe(true);
     expect(HALLUCINATED_PHRASES).toContain("다음 영상에서 만나요");
+  });
+
+  it("PR #293 r11: a kept line's white space is normalized — each run one space, none at either end, after the cut too", () => {
+    const S = (text: string) => ({ start: 0, end: 1, text });
+    expect(
+      keptSegments(
+        [
+          S("a  b"),
+          S("a\tb"),
+          S("a\u3000\u3000b"),
+          S(" a \r\n\n b "),
+          S("\u00a0a\u00a0b\u00a0"),
+          S(" \t\u3000 "),
+        ],
+        10_000,
+      ).map((x) => x.text),
+    ).toEqual(["a b", "a b", "a b", "a b", "a b"]);
+    expect(normalizeSpaces("  x \t y\u3000z  ")).toBe("x y z");
+    // Cut to a segment's length: never ending in a space.
+    const long = keptSegments([S(`${"가".repeat(MEETING_LIMITS.segmentChars - 1)}   나`)], 10_000)[0]!.text;
+    expect(long).toBe("가".repeat(MEETING_LIMITS.segmentChars - 1));
   });
 
   it("PR #293 r10: another writing judged for every fixed source language — its own sentence, a mixed one, another script only", () => {

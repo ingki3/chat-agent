@@ -594,3 +594,32 @@ describe("PR #293 r10", () => {
     expect(reads).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("PR #293 r11", () => {
+  it("P1: white space normalized when a line is stored (runs, tabs, full-width, line breaks) — what is masked is what is shown", async () => {
+    register("violet tulip garden");
+    const t = await setup();
+    const m = await t.create();
+    const s = await follow(t, m.conversation.id);
+    await t.speak(m, 1, 0, 4);
+    for (const [k, said] of [
+      "violet tulip  garden",
+      "violet\ttulip garden",
+      "violet\u3000tulip \n garden",
+      "  앞말  violet \t\u3000 tulip\r\n\ngarden  뒷말 ",
+    ].entries()) {
+      if (k) await t.speak(m, 1, 3 + k, 1);
+      t.live.st.next = () => [said, "다음\t\t줄\u3000\u3000끝 "];
+      await t.tick();
+      if (!k) await t.tick();
+      await vi.waitFor(() => expect(t.live.st.calls).toBe(k + 1));
+      const ev = t.svc.snapshot(m.conversation.id, { provisional: true })!;
+      expect(ev.provisional!.lines[1]).toBe("다음 줄 끝");
+      expect(ev.provisional!.lines[0]).not.toMatch(/\s\s|^\s|\s$|[\t\n\r\u3000]/u);
+      expect(ev.provisional!.lines[0]).toContain("[숨김]");
+      const text = shownText(ev);
+      for (const part of ["violet", "tulip", "garden"]) expect(text, said).not.toContain(part);
+    }
+    expect(s.raw()).not.toContain("violet");
+  });
+});
