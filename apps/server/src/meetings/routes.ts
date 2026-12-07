@@ -251,16 +251,23 @@ export function registerMeetingRoutes(
         const u = token ? deps.users.sessionUser(token) : undefined;
         return !!u && u.id === reader.userId && u.active;
       };
-      const stream = openSse(reply, deps.heartbeatMs === undefined ? {} : { heartbeatMs: deps.heartbeatMs });
+      // #286 stage 2 (Q7): a write refused (a slow page) leaves only "read again" — nothing is read, serialized or
+      // queued while it lasts, no heartbeat piles up; its drain checks the reader again and sends the state then.
+      const stream = openSse(reply, {
+        ...(deps.heartbeatMs === undefined ? {} : { heartbeatMs: deps.heartbeatMs }),
+        onDrain: () => push(),
+      });
       const stopWatching = watchAccess(app, req, () => stream.close());
       stream.onClose(stopWatching);
       if (stream.closed) return;
       let last: string | undefined;
       const push = () => {
-        if (stream.closed) return;
+        if (stream.closed || stream.blocked) return;
         try {
           if (!sessionOk() || !meetings.readableBy(reader)) return stream.close();
-          const snap = meetings.snapshot(id);
+          // The provisional lines too (#286 stage 2): this stream's only — part of the fingerprint, so a change of
+          // them alone is sent under the same id.
+          const snap = meetings.snapshot(id, { provisional: true });
           if (!snap) return stream.close();
           const fp = crypto.createHash("sha256").update(JSON.stringify(snap)).digest("hex");
           if (fp !== last) {

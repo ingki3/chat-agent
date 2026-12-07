@@ -699,11 +699,27 @@ export class MeetingService {
   /**
    * The whole state at one moment (review R1): the view and the whole transcript, masked at this read. `original`
    * (#287): without the translations — what the model reads (the tool, the turn's note) is the original only.
+   * `provisional` (#286 stage 2 — the live stream only, never with `original`): the provisional lines of a recording
+   * meeting too (null: none), masked with its held words as one text (Q6) and last in the order shown (RC2).
    */
-  snapshot(conversationId: string, o: { original?: boolean } = {}): MeetingStreamEvent | undefined {
+  snapshot(
+    conversationId: string,
+    o: { original?: boolean; provisional?: boolean } = {},
+  ): MeetingStreamEvent | undefined {
     const view = this.view(conversationId);
-    const transcript = view && this.transcript(conversationId, undefined, { translations: !o.original });
-    return view && transcript ? { view, transcript } : undefined;
+    if (!view) return undefined;
+    const withLines = o.provisional === true && !o.original;
+    const lines = withLines && view.status === "recording" ? this.provisionalLines(conversationId) : [];
+    const read = this.readTranscript(conversationId, undefined, {
+      translations: !o.original,
+      provisional: lines,
+    });
+    if (!read) return undefined;
+    return {
+      view,
+      transcript: read.transcript,
+      ...(withLines ? { provisional: read.provisional.length ? { lines: read.provisional } : null } : {}),
+    };
   }
 
   /**
@@ -1118,9 +1134,23 @@ export class MeetingService {
     since?: number,
     o: { translations?: boolean } = {},
   ): MeetingTranscript | undefined {
-    const read = this.readMasked(conversationId);
+    return this.readTranscript(conversationId, since, o)?.transcript;
+  }
+
+  /**
+   * `transcript`, and the provisional lines given (raw — the live stream's only, #286 stage 2) as they are shown: the
+   * held words and them masked as one text (Q6: a value across the held words and the first line found whole), then
+   * last in the shown order's one mask (RC2). None given: none, and the transcript exactly as without them.
+   */
+  private readTranscript(
+    conversationId: string,
+    since: number | undefined,
+    o: { translations?: boolean; provisional?: readonly string[] },
+  ): { transcript: MeetingTranscript; provisional: string[] } | undefined {
+    const read = this.readMasked(conversationId, o.provisional ?? []);
     if (!read) return undefined;
     const { m, rows, clean, liveTail } = read;
+    const provisional = read.provisional;
     // #287: each line's translation (a display field — the page's only).
     const shown =
       o.translations !== false && this.translator
@@ -1172,25 +1202,39 @@ export class MeetingService {
       });
     for (const l of liveTail)
       slots.push({ seq: l.seq, index: l.index, kind: 1, get: () => l.text, set: (t) => (l.text = t) });
+    // #286 stage 2: the provisional lines are shown after everything confirmed — last, in order.
+    provisional.forEach((_, index) =>
+      slots.push({
+        seq: Infinity,
+        index,
+        kind: 3,
+        get: () => provisional[index]!,
+        set: (t) => (provisional[index] = t),
+      }),
+    );
     slots.sort((a, b) => a.seq - b.seq || a.index - b.index || a.kind - b.kind);
     const shownTexts = maskReturned(
       slots.map((x) => x.get()),
       this.o.registry ?? knownSecrets,
     );
     slots.forEach((x, k) => x.set(shownTexts[k]!));
-    return { version: m.transcriptVersion, liveTail, pieces: returned };
+    return { transcript: { version: m.transcriptVersion, liveTail, pieces: returned }, provisional };
   }
 
   /**
    * The stored words and the held ones masked as one text at this read — (c) of meetings/redact.ts: a database step
    * that failed or is still to come never shows anything plain. The held words with the segment each belongs to.
    */
-  private readMasked(conversationId: string):
+  private readMasked(
+    conversationId: string,
+    provisional: readonly string[] = [],
+  ):
     | {
         m: MeetingRow;
         rows: PieceRow[];
         clean: string[];
         liveTail: { seq: number; index: number; text: string }[];
+        provisional: string[];
       }
     | undefined {
     const m = this.get(conversationId);
@@ -1201,12 +1245,29 @@ export class MeetingService {
       all.map((s) => s.text),
       this.held.get(conversationId),
     );
-    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned).
+    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned). The
+    // provisional lines given (#286 stage 2, Q6) follow them as more held text: the held words' raw text and theirs
+    // masked as one (`knownMasks` all + tail, with the masks known in the held words), split back by part.
+    const heldParts = masked.held?.parts ?? [];
+    const rendered = provisional.length
+      ? renderHeld({
+          parts: [...heldParts, ...provisional.map((raw, index) => ({ rowId: "", index, raw }))],
+          masks: masked.held?.masks ?? [],
+        })
+      : renderHeld(masked.held);
     const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
-    const liveTail = renderHeld(masked.held).flatMap((w) =>
-      seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
-    );
-    return { m, rows, clean: masked.stored, liveTail };
+    const liveTail = rendered
+      .slice(0, heldParts.length)
+      .flatMap((w) =>
+        seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+      );
+    return {
+      m,
+      rows,
+      clean: masked.stored,
+      liveTail,
+      provisional: rendered.slice(heldParts.length).map((w) => w.text),
+    };
   }
 
   /**
@@ -1912,6 +1973,12 @@ export class MeetingService {
         logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId: id, err: e });
       }
     }
+    // #286 stage 2 (Q6): a meeting showing provisional lines reads again at once — its held words or not (a value may
+    // lie inside or across its lines).
+    this.liveGuard(() => {
+      for (const [id, tail] of this.liveTails)
+        if (tail.lines.length && !this.held.get(id)?.parts.length) this.changed(id);
+    });
     for (const [id, held] of [...this.held]) {
       if (!held.parts.length) continue;
       this.changed(id);
@@ -3571,7 +3638,11 @@ export class MeetingService {
     const tail = this.liveTail(id);
     const r = tail.frame(frame.seq, frame.sample, frame.at, pcm, this.now(), frame.reset === true);
     if (!r.ok) throw new MeetingRefusal(r.code, 409);
-    if (r.gap) logEvent(this.o.log, "info", "meeting.live_gap", { conversationId: id, count: tail.gaps });
+    if (r.gap) {
+      logEvent(this.o.log, "info", "meeting.live_gap", { conversationId: id, count: tail.gaps });
+      // Its lines started over (RT2): the stream shows that at once (#286 stage 2).
+      this.changed(id);
+    }
     return r;
   }
 
@@ -3593,6 +3664,9 @@ export class MeetingService {
         .where(and(eq(meetingPieces.meetingId, conversationId), eq(meetingPieces.status, "done")))
         .get()?.n;
       tail = new LiveTail();
+      // Its calls in the meeting's source language (#287: fixed for the meeting; `auto` detected).
+      const m = this.get(conversationId);
+      if (m) tail.language = sttLanguage(m);
       if (done) tail.commit(done);
       this.liveTails.set(conversationId, tail);
     }
@@ -3610,6 +3684,19 @@ export class MeetingService {
     if (!tail?.heard())
       return this.liveOff.has(conversationId) ? { lines: [], gaps: 0, off: true } : undefined;
     return { lines: tail.lines.map((l) => l.text), gaps: tail.gaps, off: false };
+  }
+
+  /**
+   * The provisional lines to show now (#286 stage 2: the live stream's), raw — masked by the reader with the held words
+   * (Q6). None while the meeting's lines are off or not shown. Memory only: never reads, never throws.
+   */
+  private provisionalLines(conversationId: string): string[] {
+    try {
+      if (this.closed || this.liveOff.has(conversationId)) return [];
+      return this.liveTails.get(conversationId)?.lines.map((l) => l.text) ?? [];
+    } catch {
+      return [];
+    }
   }
 
   /**
@@ -4009,7 +4096,7 @@ export class MeetingService {
       let a: LiveAnswer;
       let clean = false;
       try {
-        a = await w.request(wav, "ko", LIVE.budgetMs);
+        a = await w.request(wav, tail.language, LIVE.budgetMs);
       } catch {
         a = { ok: false, code: "protocol" };
       } finally {
@@ -4023,7 +4110,7 @@ export class MeetingService {
         tail.failures = 0;
         const result =
           this.liveTails.get(run.meetingId) === tail && this.liveShowable(run.meetingId)
-            ? tail.apply(plan, a.segments, "ko")
+            ? tail.apply(plan, a.segments, tail.language)
             : { status: "stale" as const, added: 0 };
         if (result.status === "shown") this.changed(run.meetingId);
         // The lines this call really added (PR #293 r5).

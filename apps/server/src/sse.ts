@@ -15,6 +15,11 @@ export type SseStream = {
   readonly closed: boolean;
   /** Runs when the stream ends for any reason. */
   onClose: (fn: () => void) => void;
+  /**
+   * With `onDrain` only: a write was refused (the socket's buffer is full) and the drain has not come yet — the caller
+   * sends nothing more meanwhile, and no heartbeat is written. Always false without `onDrain`.
+   */
+  readonly blocked: boolean;
 };
 
 /**
@@ -23,7 +28,18 @@ export type SseStream = {
  * Fastify hooks (onSend) do not run on hijacked replies, so the base headers — and the build of the web app (#262),
  * every stream being an `/api` route — are set here.
  */
-export function openSse(reply: FastifyReply, opts: { heartbeatMs?: number } = {}): SseStream {
+export function openSse(
+  reply: FastifyReply,
+  opts: {
+    heartbeatMs?: number;
+    /**
+     * #286 stage 2 (Q7): a stream that only ever sends its latest state. A write refused marks it `blocked` (no
+     * heartbeat piles up behind it); its `drain` clears that and calls this — the caller then reads and sends the
+     * state of that moment. Without it the stream writes as it always did.
+     */
+    onDrain?: () => void;
+  } = {},
+): SseStream {
   reply.hijack();
   const res = reply.raw;
   const build = reply.server.appBuild;
@@ -40,9 +56,21 @@ export function openSse(reply: FastifyReply, opts: { heartbeatMs?: number } = {}
   res.write(": open\n\n");
 
   let closed = false;
+  let blocked = false;
   const listeners: (() => void)[] = [];
+  const onDrain = opts.onDrain;
+  /** Writes; with `onDrain`, a refused write blocks the stream until its drain. */
+  const write = (chunk: string) => {
+    const ok = res.write(chunk);
+    if (ok || !onDrain || blocked) return;
+    blocked = true;
+    res.once("drain", () => {
+      blocked = false;
+      if (!closed) onDrain();
+    });
+  };
   const heartbeat = setInterval(() => {
-    if (!closed) res.write(": hb\n\n");
+    if (!closed && !blocked) write(": hb\n\n");
   }, opts.heartbeatMs ?? SSE_HEARTBEAT_MS);
   const finish = () => {
     if (closed) return;
@@ -55,7 +83,7 @@ export function openSse(reply: FastifyReply, opts: { heartbeatMs?: number } = {}
   return {
     send(event, data, id) {
       if (closed) return;
-      res.write(`${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      write(`${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     },
     close() {
       if (closed) return;
@@ -64,6 +92,9 @@ export function openSse(reply: FastifyReply, opts: { heartbeatMs?: number } = {}
     },
     get closed() {
       return closed;
+    },
+    get blocked() {
+      return blocked;
     },
     onClose(fn) {
       if (closed) fn();

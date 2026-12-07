@@ -293,6 +293,11 @@ export class LiveTail {
   retryAt = 0;
   /** The highest piece confirmed so far (0: none). */
   confirmedSeq = 0;
+  /**
+   * Whisper's `language` for its calls and the filter's (#287 merged): the meeting's source language, fixed for the
+   * meeting; null under `auto` (detected — no foreign-script check).
+   */
+  language: string | null = "ko";
   private chunks: Chunk[] = [];
   /** The last frame taken: its piece, its end in the piece, its end in the stream. */
   private last: { seq: number; sample: number; at: number } | undefined;

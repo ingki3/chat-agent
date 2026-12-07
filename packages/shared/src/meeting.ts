@@ -456,8 +456,18 @@ export const MEETING_CLOSED: ReadonlySet<MeetingStatus> = new Set(["ended", "sto
  * replaces what it shows with it. Control events: `end` (the meeting is over: the page closes the stream and does
  * not come back) and `evicted` (more than `MEETING_STREAMS_PER_MEETING` pages follow this meeting: the oldest is
  * closed and does not reconnect by itself).
+ *
+ * `provisional` (#286 stage 2, the stream only — never in `GET`, `?since=` or what the model reads): the lines just
+ * said, not confirmed yet, shown dimmed after the confirmed transcript in order (RT3: no meeting time), masked with
+ * the held words (Q6); null when there are none. Never translated.
  */
-export const MeetingStreamEvent = z.object({ view: MeetingView, transcript: MeetingTranscript });
+export const MeetingProvisional = z.object({ lines: z.array(z.string()) });
+export type MeetingProvisional = z.infer<typeof MeetingProvisional>;
+export const MeetingStreamEvent = z.object({
+  view: MeetingView,
+  transcript: MeetingTranscript,
+  provisional: MeetingProvisional.nullable().optional(),
+});
 export type MeetingStreamEvent = z.infer<typeof MeetingStreamEvent>;
 export const MEETING_STREAMS_PER_MEETING = 4;
 
