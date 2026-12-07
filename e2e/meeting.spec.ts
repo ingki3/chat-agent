@@ -11,8 +11,17 @@ import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccoun
  * one after another, in the desktop project only.
  */
 test.describe.configure({ mode: "serial" });
+// `--autoplay-policy`: the provisional test's synthetic microphone (an AudioContext of the page's own) runs whatever
+// the click's activation left — one full run never showed a provisional line, most likely that context left
+// suspended (a silent stream). Nothing reaches the speakers: Playwright mutes the browser.
 test.use({
-  launchOptions: { args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] },
+  launchOptions: {
+    args: [
+      "--use-fake-device-for-media-stream",
+      "--use-fake-ui-for-media-stream",
+      "--autoplay-policy=no-user-gesture-required",
+    ],
+  },
   permissions: ["microphone"],
 });
 // eslint-disable-next-line no-empty-pattern -- Playwright fixtures are named by destructuring; none are needed here.
