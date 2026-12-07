@@ -456,8 +456,33 @@ export const MEETING_CLOSED: ReadonlySet<MeetingStatus> = new Set(["ended", "sto
  * replaces what it shows with it. Control events: `end` (the meeting is over: the page closes the stream and does
  * not come back) and `evicted` (more than `MEETING_STREAMS_PER_MEETING` pages follow this meeting: the oldest is
  * closed and does not reconnect by itself).
+ *
+ * `provisional` (#286 stage 2, the stream only — never in `GET`, `?since=` or what the model reads): what was just
+ * said, not confirmed yet, shown dimmed after the confirmed transcript (RT3: no meeting time); null when there is
+ * none. Never translated. `text` (replan 3, RT8) is the one string the page draws, exactly as it is (`white-space:
+ * pre-wrap` — nothing folded, nothing joined on the page): the lines joined by `MEETING_PROVISIONAL_JOIN`, masked by
+ * the server in that very form and after the held words (Q6).
  */
-export const MeetingStreamEvent = z.object({ view: MeetingView, transcript: MeetingTranscript });
+export const MeetingProvisional = z.object({
+  text: z.string(),
+  /**
+   * The lines are off for this meeting (`meeting_live_off` — the worker failed too often in a row, PR #293 r10): none
+   * come any more; the recording and its transcription go on.
+   */
+  off: z.boolean().optional(),
+});
+export type MeetingProvisional = z.infer<typeof MeetingProvisional>;
+/** How the server joins the provisional lines into the one text it masks and the page draws (replan 3, RT8). */
+export const MEETING_PROVISIONAL_JOIN = " ";
+export const meetingProvisionalText = (lines: readonly string[]): string =>
+  lines.join(MEETING_PROVISIONAL_JOIN);
+/** The panel's words while the provisional lines are off (`MeetingProvisional.off`). */
+export const MEETING_PROVISIONAL_OFF_TEXT = "실시간 표시가 멈췄어요. 녹음과 받아쓰기는 계속돼요.";
+export const MeetingStreamEvent = z.object({
+  view: MeetingView,
+  transcript: MeetingTranscript,
+  provisional: MeetingProvisional.nullable().optional(),
+});
 export type MeetingStreamEvent = z.infer<typeof MeetingStreamEvent>;
 export const MEETING_STREAMS_PER_MEETING = 4;
 

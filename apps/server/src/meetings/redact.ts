@@ -185,3 +185,40 @@ export function maskMeeting(
     : undefined;
   return { stored: storedRanges.length ? maskTexts(stored, storedRanges) : [...stored], held: next };
 }
+
+/**
+ * The held words and the provisional lines' shown text `shown` — the one string the page draws as it is (`pre-wrap`:
+ * nothing folded, nothing joined there — replan 3, RT8) — masked with `knownMasks` (all, tail) on what really exists,
+ * never on another form: (a) `shown` itself, as it is seen; (b) the held words' raw text followed by `shown`, as it
+ * was said (Q6), with the masks known in the held words. (b)'s ranges split at the held words' end; on `shown`'s side
+ * they and (a)'s are applied to it once. The held words are never less masked than they are alone (`renderHeld`).
+ */
+export function maskHeldAndShown(
+  held: Held | undefined,
+  shown: string,
+  registry: KnownSecrets = knownSecrets,
+): { held: Write[]; shown: string } {
+  const parts = held?.parts ?? [];
+  const raw = parts.map((p) => p.raw).join("");
+  const n = raw.length;
+  const found = (text: string): Range[] =>
+    knownMasks(text, { tail: true, all: true, registry }).map(([a, b]) => ({ a, b, marker: true }));
+  const said = merge([...found(raw + shown), ...(held?.masks ?? [])]);
+  const heldRanges = merge([
+    ...said.filter((r) => r.a < n).map((r) => ({ ...r, b: Math.min(r.b, n) })),
+    ...rangesOf(raw, held?.masks ?? [], registry),
+  ]);
+  const shownRanges = merge([
+    ...said
+      .filter((r) => r.b > n)
+      .map((r) => ({ a: Math.max(r.a, n) - n, b: r.b - n, marker: r.marker && r.a >= n })),
+    ...found(shown),
+  ]);
+  let o = 0;
+  const spans = parts.map((p): [number, number] => [o, (o += p.raw.length)]);
+  const texts = renderSpans(raw, heldRanges, spans);
+  return {
+    held: parts.map((p, i) => ({ rowId: p.rowId, index: p.index, text: texts[i]! })),
+    shown: shown ? renderSpans(shown, shownRanges, [[0, shown.length]])[0]! : "",
+  };
+}

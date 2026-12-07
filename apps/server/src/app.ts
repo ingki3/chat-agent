@@ -168,8 +168,9 @@ import { StoredRescrub, type RescrubOptions } from "./secrets/rescrub.js";
 import { ConversationPurge, type PurgeOptions } from "./conversations/purge.js";
 import { MeetingService, MeetingSwitch, type MeetingLimits } from "./meetings/service.js";
 import { registerMeetingRoutes } from "./meetings/routes.js";
-import { fixtureAudioState, fixtureMeetingRunner } from "./meetings/fixture.js";
+import { fixtureAudioState, fixtureLiveWorker, fixtureMeetingRunner } from "./meetings/fixture.js";
 import type { TranslationLimits } from "./meetings/translate.js";
+import { sandboxedLiveWorker, type LiveWorkerFactory } from "./meetings/live-worker.js";
 import { MemoryDocs } from "./memory/service.js";
 import { claimIfStale, linkMemoryDeletion, reclaimStaleSessions } from "./memory/linkage.js";
 import { registerMemoryRoutes } from "./memory/routes.js";
@@ -407,6 +408,8 @@ export type BuildOptions = {
     recheckMs?: number;
     /** 실시간 번역 (#287): its batches' limits (tests: no waits). */
     translation?: Partial<TranslationLimits>;
+    /** #286: the provisional worker (default: the sandboxed `live.py`; FAKE_RUNTIME a scripted one; tests none). */
+    liveWorker?: LiveWorkerFactory;
   };
   /**
    * 미디어 생성 (#238): OpenRouter's answers (tests mock it; the FAKE_RUNTIME e2e run uses a scripted one — no
@@ -1257,6 +1260,10 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // audio_transcribe's. It runs only where the data lock is held (a restart stops what another process left).
     // The FAKE_RUNTIME (e2e) server: a scripted runner and short pieces — never ffmpeg or a model.
     const meetingPieceSeconds = config.fakeRuntime && config.env !== "test" ? 4 : undefined;
+    // #286: the resident provisional worker — never in tests unless given (no process, no model).
+    const liveWorker =
+      opts.meetings?.liveWorker ??
+      (config.env === "test" ? undefined : config.fakeRuntime ? fixtureLiveWorker() : sandboxedLiveWorker());
     const meetings = new MeetingService({
       db: opts.db!,
       dataDir: config.dataDir,
@@ -1274,6 +1281,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
             ? fixtureAudioState
             : () => audioState(config.skillPython, config.dataDir, config.audioFfmpeg)),
       switch: new MeetingSwitch(settingsStore),
+      ...(liveWorker ? { liveWorker } : {}),
       // Stored words masked in place: the WAL checkpoint of the rescrub's clean-up contract.
       cleanup: () => storedRescrub.cleanup(),
       allowed: (userId) => mcp.allows(userId, AUDIO_SKILL),
@@ -1317,7 +1325,11 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
       ...(opts.meetings?.freeBytes ? { freeBytes: opts.meetings.freeBytes } : {}),
       limits: {
-        ...(meetingPieceSeconds ? { pieceSeconds: meetingPieceSeconds, idleMs: 30_000 } : {}),
+        // The e2e run's 4-second pieces leave a provisional line about 0.4 s of each piece (a 2-second tail, not within
+        // 1.5 s of the next piece): a tick of 2 s may never fall in it, whatever the run — 200 ms always does (#286).
+        ...(meetingPieceSeconds
+          ? { pieceSeconds: meetingPieceSeconds, idleMs: 30_000, liveTickMs: 200 }
+          : {}),
         ...opts.meetings?.limits,
       },
     });

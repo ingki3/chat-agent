@@ -43,4 +43,9 @@ export default tseslint.config(
     files: ["apps/web/public/sw.js"],
     languageOptions: { globals: globals.serviceworker },
   },
+  {
+    // #286: the live tap's AudioWorklet processor (served as it is: the app's CSP allows no blob: script).
+    files: ["apps/web/public/meeting-live-tap.js"],
+    languageOptions: { globals: globals.audioWorklet },
+  },
 );

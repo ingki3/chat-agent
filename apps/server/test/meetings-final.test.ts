@@ -1013,7 +1013,11 @@ describe("the live stream at the end (review R12)", () => {
     await t.settle(id);
     await vi.waitFor(() => expect(s.ended).toBe(true));
     expect(s.events.at(-1)!.event).toBe("end");
-    expect(s.last()).toEqual({ view: await t.view(id), transcript: await t.transcript(id) });
+    expect(s.last()).toEqual({
+      view: await t.view(id),
+      transcript: await t.transcript(id),
+      provisional: null,
+    });
     expect(s.last().view.status).toBe("done");
   });
 });

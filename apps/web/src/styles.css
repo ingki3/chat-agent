@@ -2325,6 +2325,18 @@ fieldset.plain {
   padding: 1px 7px;
 }
 /* #287: a line's translation, muted under the original. */
+/* #286 stage 2: the provisional lines — dimmed, after the confirmed transcript. */
+.meeting-provisional {
+  color: var(--muted);
+  opacity: 0.75;
+}
+.meeting-provisional-label {
+  font-size: 12px;
+}
+/* Replan 3 (RT8): the server's provisional text drawn exactly as it masked it — no space folded. */
+.meeting-provisional-text {
+  white-space: pre-wrap;
+}
 .meeting-translation {
   display: block;
   color: var(--muted);
