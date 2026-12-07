@@ -1,0 +1,477 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  MEETING_LIVE_AT_HEADER,
+  MEETING_LIVE_SAMPLE_HEADER,
+  MEETING_LIVE_SEQ_HEADER,
+  MEETING_SESSION_HEADER,
+  MEETING_TRANSLATION_MODEL,
+  meetingLines,
+  type CreateMeetingResponse,
+  type MeetingStreamEvent,
+} from "@agentlee/shared";
+import type { LiveAnswer, LiveWorkerFactory } from "../src/meetings/live-worker.js";
+import { defaultScript, FakeRuntime, typedText } from "../src/runtime/fake.js";
+import type { ModelCapability } from "../src/runtime/adapter.js";
+import { knownSecrets } from "../src/secrets/known.js";
+import { closers, piece, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
+
+vi.setConfig({ testTimeout: 60_000 });
+
+/**
+ * The live stream's writes made to look refused (Q7) when a test says so: `openSse` as it is, its `blocked` also true
+ * while `sseCtl.block`, and its `onDrain` kept for the test to call (the socket's drain). Untouched otherwise.
+ */
+const sseCtl = vi.hoisted(() => ({ block: false, drains: [] as (() => void)[] }));
+vi.mock("../src/sse.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/sse.js")>();
+  return {
+    ...real,
+    openSse: (...args: Parameters<typeof real.openSse>) => {
+      const s = real.openSse(...args);
+      const onDrain = args[1]?.onDrain;
+      if (onDrain) sseCtl.drains.push(onDrain);
+      return {
+        send: s.send,
+        close: s.close,
+        onClose: s.onClose,
+        get closed() {
+          return s.closed;
+        },
+        get blocked() {
+          return sseCtl.block || s.blocked;
+        },
+      };
+    },
+  };
+});
+afterEach(() => {
+  sseCtl.block = false;
+  sseCtl.drains = [];
+});
+afterEach(async () => {
+  while (closers.length) await closers.pop()!();
+});
+
+/**
+ * #286 stage 2 — the provisional lines on screen: the live stream's own top-level `provisional` (never in `GET`,
+ * `?since=`, the turn's note, the `meeting_transcript` tool or the translation's input), sent again under the same id
+ * when only they change, masked with the held words as one text (Q6), a registration reading a meeting showing only
+ * provisional lines again at once; and the whole flow with translation on — provisional, replaced by the confirmed
+ * line, that line translated — without a word of the provisional lines reaching the model. The worker is a fake (no
+ * process, no model), the runner scripted, the runtime the FakeRuntime; synthetic values only.
+ */
+
+type App = Awaited<ReturnType<typeof start>>;
+type Ev = { event: string; id?: number; data: unknown };
+const RATE = 16_000;
+
+/** Speech-like PCM: 200 ms bursts of a 300 Hz tone, 100 ms of silence. */
+function speech(ms: number, amp = 3000): Buffer {
+  const n = Math.round((ms * RATE) / 1000);
+  const b = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) {
+    const k = i % 4800;
+    b.writeInt16LE(k < 3200 ? Math.round(amp * Math.sin((2 * Math.PI * 300 * i) / RATE)) : 0, i * 2);
+  }
+  return b;
+}
+
+/** The provisional worker, scripted: every call answers `next()`'s lines (one segment each) — never a process. */
+function fakeLive() {
+  const st = { next: (): string[] => ["잠정"], calls: 0, langs: [] as (string | null)[] };
+  const factory: LiveWorkerFactory = ({ gen }) => {
+    let up = false;
+    return {
+      gen,
+      async start() {
+        up = true;
+        return true;
+      },
+      async request(_wav: string, language: string | null): Promise<LiveAnswer> {
+        st.calls++;
+        st.langs.push(language);
+        const lines = st.next();
+        return {
+          ok: true,
+          secs: 0.1,
+          segments: lines.map((text, i) => ({ start: i * 0.5, end: i * 0.5 + 0.4, text })),
+        };
+      },
+      async stop() {
+        up = false;
+        return "exited" as const;
+      },
+      exited: async () => undefined,
+      alive: () => up,
+    };
+  };
+  return { st, factory };
+}
+
+function register(value: string) {
+  knownSecrets.add(value);
+  closers.push(() => knownSecrets.remove(value));
+}
+
+/** A page following the meeting: the events as they come (a real HTTP connection). */
+async function follow(t: App, id: string) {
+  if (!t.app.server.listening) await t.app.listen({ host: "127.0.0.1", port: 0 });
+  const port = (t.app.server.address() as AddressInfo).port;
+  const events: Ev[] = [];
+  let raw = "";
+  const req = http.get({
+    host: "127.0.0.1",
+    port,
+    path: `/api/meetings/${id}/events`,
+    headers: { host: `localhost:${port}`, cookie: t.f.cookies.owner },
+  });
+  let status = 0;
+  let closed = false;
+  req.on("error", () => (closed = true));
+  req.on("response", (res) => {
+    status = res.statusCode!;
+    res.on("close", () => (closed = true));
+    res.setEncoding("utf8");
+    let buf = "";
+    res.on("data", (chunk: string) => {
+      raw += chunk;
+      buf += chunk;
+      for (let i = buf.indexOf("\n\n"); i >= 0; i = buf.indexOf("\n\n")) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const ev: Partial<Ev> = {};
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event: ")) ev.event = line.slice(7);
+          else if (line.startsWith("id: ")) ev.id = Number(line.slice(4));
+          else if (line.startsWith("data: ")) ev.data = JSON.parse(line.slice(6));
+        }
+        if (ev.event) events.push(ev as Ev);
+      }
+    });
+  });
+  closers.push(() => req.destroy());
+  await vi.waitFor(() => expect(status).toBe(200));
+  const meetings = () => events.filter((e) => e.event === "meeting");
+  await vi.waitFor(() => expect(meetings().length).toBeGreaterThan(0));
+  return {
+    meetings,
+    last: () => meetings().at(-1)!,
+    /** Everything this page received, as it came. */
+    raw: () => raw,
+    closed: () => closed,
+  };
+}
+
+async function setup(
+  o: { script?: Script; runtime?: FakeRuntime; translation?: boolean; recheckMs?: number } = {},
+) {
+  const live = fakeLive();
+  const t = await start({
+    liveWorker: live.factory,
+    ...(o.script ? { script: o.script } : {}),
+    ...(o.runtime ? { runtime: o.runtime } : {}),
+    ...(o.translation ? { translation: { backoffMs: 0 } } : {}),
+    ...(o.recheckMs ? { recheckMs: o.recheckMs } : {}),
+  });
+  const svc = t.app.meetings!;
+  /** `secs` seconds of speech of piece `seq` from second `from`, one-second frames, the clock a second on each. */
+  const speak = async (m: CreateMeetingResponse, seq: number, from: number, secs: number) => {
+    for (let k = 0; k < secs; k++) {
+      t.clock.t += 1000;
+      const sample = (from + k) * RATE;
+      const r = await t.app.inject({
+        method: "PUT",
+        url: `/api/meetings/${m.conversation.id}/live`,
+        headers: {
+          ...WRITE,
+          cookie: t.f.cookies.owner,
+          "content-type": "application/octet-stream",
+          [MEETING_SESSION_HEADER]: m.recorderSession,
+          [MEETING_LIVE_SEQ_HEADER]: String(seq),
+          [MEETING_LIVE_SAMPLE_HEADER]: String(sample),
+          [MEETING_LIVE_AT_HEADER]: String((seq - 1) * 30 * RATE + sample),
+        },
+        payload: speech(1000),
+      });
+      expect(r.statusCode, r.body).toBe(200);
+    }
+  };
+  /** One provisional tick, and its step to its end. */
+  const tick = async () => {
+    svc.liveTick();
+    await svc.idle();
+  };
+  return { ...t, svc, live, speak, tick };
+}
+
+const provisionalOf = (e: Ev) => (e.data as MeetingStreamEvent).provisional;
+
+describe("#286 stage 2: the provisional lines in the live stream", () => {
+  it("the stream's own field: sent again under the same id when only it changes; never in GET, `?since=` or the view; replaced by the confirmed commit", async () => {
+    const t = await setup();
+    const m = await t.create();
+    const id = m.conversation.id;
+    const s = await follow(t, id);
+    expect(provisionalOf(s.last())).toBeNull();
+    const firstId = s.last().id;
+    await t.speak(m, 1, 0, 4);
+    t.live.st.next = () => ["잠정고유문구A"];
+    await t.tick(); // the worker's start
+    await t.tick(); // a call
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["잠정고유문구A"] }));
+    // Only the provisional lines changed: the same id (the transcript's version did not move).
+    expect(s.last().id).toBe(firstId);
+    const before = s.meetings().length;
+    await t.speak(m, 1, 4, 1);
+    t.live.st.next = () => ["잠정고유문구B"];
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["잠정고유문구B"] }));
+    expect(s.meetings().length).toBe(before + 1);
+    expect(s.last().id).toBe(firstId);
+    // The plain reads never carry them (nor does anything but this stream).
+    for (const url of [
+      `/api/meetings/${id}`,
+      `/api/meetings/${id}/transcript`,
+      `/api/meetings/${id}/transcript?since=0`,
+    ]) {
+      const r = await t.api(t.f.cookies.owner, "GET", url);
+      expect(r.statusCode).toBe(200);
+      expect(r.body).not.toContain("잠정고유문구");
+      expect(r.json()).not.toHaveProperty("provisional");
+    }
+    // The confirmed piece 1 comes: its provisional lines go (RT1); the confirmed words are shown.
+    await t.upload(m, 1, piece(SPEECH(5)));
+    await t.idle();
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toBeNull());
+    expect(JSON.stringify(s.last().data)).toContain("말5");
+    expect(JSON.stringify(s.last().data)).not.toContain("잠정고유문구");
+  });
+
+  it("Q6: masked with the held words as one text — a value across the held words and a line, inside a line, across two lines", async () => {
+    const VALUE = "QX7SECRETVALUE286";
+    register(VALUE);
+    // Piece 1's words end with the value's first part (all of them still held — fewer than 128 characters).
+    const t = await setup({ script: { texts: { 5: "앞 문장 끝말 QX7SECRET" } } });
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(5)));
+    await t.idle();
+    const s = await follow(t, id);
+    await t.speak(m, 2, 0, 4);
+    t.live.st.next = () => ["VALUE286 이어서"];
+    await t.tick();
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(1));
+    // Found whole across the held words and the line: one placeholder where it begins, nothing of it after.
+    const shown = s.last().data as MeetingStreamEvent;
+    expect(shown.provisional!.lines[0]).toBe(" 이어서");
+    expect(JSON.stringify(shown.transcript.liveTail)).toContain("[숨김]");
+    // Inside one line, and across two.
+    await t.speak(m, 2, 4, 1);
+    t.live.st.next = () => ["다시 QX7SECRETVALUE286 끝"];
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines[0]).toMatch(/^다시 \[숨김\]/));
+    await t.speak(m, 2, 5, 1);
+    t.live.st.next = () => ["둘로 QX7SECRE", "TVALUE286 나뉨"];
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(2));
+    expect(provisionalOf(s.last())!.lines[1]).toBe(" 나뉨");
+    // Nothing of the value ever reached the page — not its parts either.
+    for (const part of [VALUE, "QX7SECRET", "VALUE286", "QX7SECRE", "TVALUE286"])
+      expect(s.raw()).not.toContain(part);
+  });
+
+  it("a value registered while a meeting shows only provisional lines (no held words): its stream reads again at once", async () => {
+    // The stream's own re-read far away: only the registration's notice can bring the masked line.
+    const t = await setup({ recheckMs: 600_000 });
+    const m = await t.create();
+    const s = await follow(t, m.conversation.id);
+    await t.speak(m, 1, 0, 4);
+    t.live.st.next = () => ["잠정 NEWSECRET286XQ 말"];
+    await t.tick();
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toEqual(["잠정 NEWSECRET286XQ 말"]));
+    register("NEWSECRET286XQ");
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines[0]).toMatch(/^잠정 \[숨김\] 말$/), {
+      timeout: 2000,
+    });
+  });
+
+  it("what the model reads never holds them: the turn's note, the `meeting_transcript` tool, the original snapshot", async () => {
+    const t = await setup();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(5)));
+    await t.idle();
+    await t.speak(m, 2, 0, 4);
+    t.live.st.next = () => ["모델금지잠정문구"];
+    await t.tick();
+    await t.tick();
+    expect(t.svc.snapshot(id, { provisional: true })?.provisional).toEqual({ lines: ["모델금지잠정문구"] });
+    const reader = { userId: t.f.users.owner.id, conversationId: id };
+    const note = t.svc.turnNote(reader);
+    expect(note).toContain("말5");
+    expect(note).not.toContain("모델금지잠정문구");
+    const tool = t.svc.readTool(reader, {});
+    expect(JSON.stringify(tool)).toContain("말5");
+    expect(JSON.stringify(tool)).not.toContain("모델금지잠정문구");
+    // `original` (the model's reads) never carries them, even asked for.
+    const original = t.svc.snapshot(id, { original: true, provisional: true })!;
+    expect(original).not.toHaveProperty("provisional");
+    expect(JSON.stringify(original)).not.toContain("모델금지잠정문구");
+    expect(t.log.join("")).not.toContain("모델금지잠정문구");
+  });
+});
+
+describe("#286 with #287's source language", () => {
+  it("the provisional calls use the meeting's source language (auto: detected — null); an English line is shown in an English meeting", async () => {
+    for (const [sourceLang, language] of [
+      ["ko", "ko"],
+      ["en", "en"],
+      ["auto", null],
+    ] as const) {
+      const t = await setup();
+      const r = await t.api(t.f.cookies.owner, "POST", "/api/meetings", { sourceLang });
+      expect(r.statusCode, r.body).toBe(201);
+      const m = r.json<CreateMeetingResponse>();
+      await t.speak(m, 1, 0, 4);
+      t.live.st.next = () => ["Let us begin the review"];
+      await t.tick();
+      await t.tick();
+      expect(t.live.st.langs).toEqual([language]);
+      expect(t.svc.snapshot(m.conversation.id, { provisional: true })?.provisional).toEqual({
+        lines: ["Let us begin the review"],
+      });
+      while (closers.length) await closers.pop()!();
+    }
+  });
+});
+
+const MODELS: ModelCapability[] = [
+  { id: "fake-large", label: "Fake Large", efforts: ["low", "medium", "high"], defaultEffort: "medium" },
+  {
+    id: MEETING_TRANSLATION_MODEL,
+    label: "Haiku 5.5",
+    efforts: ["low", "medium", "high"],
+    defaultEffort: "low",
+  },
+];
+const isTranslation = (text: string) => typedText(text).trim().startsWith("<meeting_translation>");
+
+describe("#286 stage 2 with translation (#287)", () => {
+  it("one stream: provisional changed under the same id → replaced by the confirmed line → that line translated; the provisional words never reach a translation, the note or the tool", async () => {
+    const rt = new FakeRuntime({
+      runTools: true,
+      models: MODELS,
+      script: (input, memory) => defaultScript(input, memory),
+    });
+    // Two long lines (past the 128 held characters): the first is stored, so it is translated.
+    const first = `첫째확정 ${"가".repeat(140)}`;
+    const second = `둘째확정 ${"나".repeat(140)}`;
+    const t = await setup({ runtime: rt, translation: true, script: { texts: { 100: first, 101: second } } });
+    const r = await t.api(t.f.cookies.owner, "POST", "/api/meetings", { targetLang: "en" });
+    expect(r.statusCode, r.body).toBe(201);
+    const m = r.json<CreateMeetingResponse>();
+    const id = m.conversation.id;
+    const s = await follow(t, id);
+    const firstId = s.last().id;
+    // Provisional, then changed — the same id.
+    await t.speak(m, 1, 0, 4);
+    t.live.st.next = () => ["번역금지잠정1"];
+    await t.tick();
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["번역금지잠정1"] }));
+    await t.speak(m, 1, 4, 1);
+    t.live.st.next = () => ["번역금지잠정2"];
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["번역금지잠정2"] }));
+    expect(s.last().id).toBe(firstId);
+    // The confirmed piece: the provisional lines go, the confirmed ones come, and the first is translated.
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    // Piece 2 brings piece 1's tail (its second line): the first line's words are all stored, so it is translated.
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    await t.svc.translationIdle();
+    await vi.waitFor(() => {
+      const ev = s.last().data as MeetingStreamEvent;
+      expect(ev.provisional).toBeNull();
+      const line = meetingLines(ev.transcript).find(
+        (l) => l.kind === "speech" && l.text.startsWith("첫째확정"),
+      );
+      expect(line && line.kind === "speech" && line.translation).toMatchObject({
+        text: expect.stringContaining("[en] 첫째확정"),
+      });
+    });
+    const turns = rt.turnLog.filter((x) => isTranslation(x.input));
+    expect(turns.length).toBeGreaterThan(0);
+    expect(turns.some((x) => x.input.includes("첫째확정"))).toBe(true);
+    for (const x of rt.turnLog) expect(x.input).not.toContain("번역금지잠정");
+    const reader = { userId: t.f.users.owner.id, conversationId: id };
+    expect(t.svc.turnNote(reader)).not.toContain("번역금지잠정");
+    expect(JSON.stringify(t.svc.readTool(reader, {}))).not.toContain("번역금지잠정");
+    expect(JSON.stringify(await t.transcript(id))).not.toContain("번역금지잠정");
+    // The translations stored are the confirmed lines' only.
+    const stored = t.db.$client
+      .prepare("select text from meeting_translations where meeting_id = ?")
+      .all(id) as {
+      text: string | null;
+    }[];
+    expect(stored.length).toBeGreaterThan(0);
+    expect(JSON.stringify(stored)).not.toContain("번역금지잠정");
+  });
+});
+
+describe("#286 stage 2 (Q7): a stream whose writes are refused", () => {
+  it('only "read again" is kept — nothing read or queued meanwhile; its drain sends the state of that moment once', async () => {
+    const t = await setup();
+    const m = await t.create();
+    const s = await follow(t, m.conversation.id);
+    await t.speak(m, 1, 0, 4);
+    t.live.st.next = () => ["막힘전"];
+    await t.tick();
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["막힘전"] }));
+    expect(sseCtl.drains).toHaveLength(1);
+    const reads = vi.spyOn(t.svc, "snapshot");
+    const sent = s.meetings().length;
+    sseCtl.block = true;
+    // Two changes while it is blocked: neither read nor sent.
+    for (const line of ["막힘중1", "막힘중2"]) {
+      await t.speak(m, 1, 3 + Number(line.at(-1)), 1);
+      t.live.st.next = () => [line];
+      await t.tick();
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    expect(reads).not.toHaveBeenCalled();
+    expect(s.meetings().length).toBe(sent);
+    // The drain: the reader checked again, the state then read once — the latest lines only.
+    sseCtl.block = false;
+    sseCtl.drains[0]!();
+    await vi.waitFor(() => expect(s.meetings().length).toBe(sent + 1));
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(provisionalOf(s.last())).toEqual({ lines: ["막힘중2"] });
+    expect(s.raw()).not.toContain("막힘중1");
+  });
+
+  it("a reader refused by the time of the drain: closed, nothing more sent", async () => {
+    const t = await setup();
+    const m = await t.create();
+    const s = await follow(t, m.conversation.id);
+    const sent = s.meetings().length;
+    sseCtl.block = true;
+    await t.speak(m, 1, 0, 4);
+    t.live.st.next = () => ["거절뒤"];
+    await t.tick();
+    await t.tick();
+    await new Promise((r) => setTimeout(r, 120));
+    vi.spyOn(t.svc, "readableBy").mockReturnValue(false);
+    sseCtl.block = false;
+    sseCtl.drains[0]!();
+    await vi.waitFor(() => expect(s.closed()).toBe(true));
+    expect(s.meetings().length).toBe(sent);
+    expect(s.raw()).not.toContain("거절뒤");
+  });
+});

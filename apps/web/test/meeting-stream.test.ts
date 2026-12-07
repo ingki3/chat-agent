@@ -65,6 +65,8 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
   const phases: string[] = [];
   const states: { phase: string; error?: unknown }[] = [];
   let checks = 0;
+  // #286 stage 2: the provisional lines as the panel keeps them — from each event, gone with every drop.
+  let provisional: readonly string[] | null = null;
   const f = new MeetingFollow("m 1", {
     open: (url) => {
       const listeners = new Map<string, ((e: MessageEvent<string>) => void)[]>();
@@ -92,7 +94,11 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
       signals.push(signal);
       return check(signal);
     },
-    onData: (ev) => data.push(ev),
+    onData: (ev) => {
+      data.push(ev);
+      provisional = ev.provisional?.lines.length ? ev.provisional.lines : null;
+    },
+    onDrop: () => (provisional = null),
     onState: (s) => {
       phases.push(s.phase);
       states.push(s);
@@ -122,6 +128,7 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
     phases,
     states,
     checks: () => checks,
+    provisional: () => provisional,
     tick,
   };
 }
@@ -565,4 +572,47 @@ it("a late outer-login check of a look past its deadline never reloads, on a vir
       vi.unstubAllGlobals();
     }
   }
+});
+
+it("#286 stage 2: the provisional lines go with the connection — a reconnection, `end`, `evicted`, a refusal, the page going; a late event never brings them back", async () => {
+  const withLines = (version: number, lines: string[]): MeetingStreamEvent => ({
+    ...event(version, "확정"),
+    provisional: { lines },
+  });
+  // A failure (then the reconnection's first event without any).
+  let h = harness();
+  h.f.start();
+  h.sources[0]!.fire("meeting", withLines(1, ["잠정 하나"]));
+  expect(h.provisional()).toEqual(["잠정 하나"]);
+  h.sources[0]!.fire("meeting", { ...event(1, "확정"), provisional: null });
+  expect(h.provisional()).toBeNull();
+  h.sources[0]!.fire("meeting", withLines(1, ["잠정 둘"]));
+  h.sources[0]!.fire("error");
+  expect(h.provisional()).toBeNull();
+  h.sources[0]!.fire("meeting", withLines(1, ["늦은 잠정"]));
+  expect(h.provisional()).toBeNull();
+  await h.tick();
+  h.timers[0]!.fn();
+  h.sources[1]!.fire("meeting", event(2, "확정"));
+  expect(h.provisional()).toBeNull();
+  // `end`, `evicted`, the page going.
+  for (const end of ["end", "evicted", "stop"] as const) {
+    h = harness();
+    h.f.start();
+    h.sources[0]!.fire("meeting", withLines(1, ["잠정"]));
+    expect(h.provisional()).toEqual(["잠정"]);
+    if (end === "stop") h.f.stop();
+    else h.sources[0]!.fire(end);
+    expect(h.provisional(), end).toBeNull();
+    h.sources[0]!.fire("meeting", withLines(1, ["늦은 잠정"]));
+    expect(h.provisional(), end).toBeNull();
+  }
+  // A refusal for good (the look after a failure answers 403).
+  h = harness(async () => ({ ok: false, status: 403, error: new Error("refused") }));
+  h.f.start();
+  h.sources[0]!.fire("meeting", withLines(1, ["잠정"]));
+  h.sources[0]!.fire("error");
+  await h.tick();
+  expect(h.phases.at(-1)).toBe("refused");
+  expect(h.provisional()).toBeNull();
 });
