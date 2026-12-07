@@ -15,11 +15,11 @@ import {
 import {
   followKey,
   MeetingPanel,
+  nextTranslationRead,
+  shownTranscript,
   TRANSLATION_SOURCE,
   translationReadKey,
-  translationRevealNeedsRead,
   translationSourceReducer,
-  withTranslationsOf,
   MeetingStart,
   MEETINGS_KEY,
   translationAccessKey,
@@ -411,28 +411,43 @@ const T = (word: string): MeetingTranscript => ({
   })),
 });
 
-it("PR #289 r11: translations never come from the shared cache — only this panel's snapshot or its own read", () => {
-  // Re-entered with a cache from while it recorded (no snapshot yet, no read yet): no translation shown.
+it("PR #289 r11, r12: a translated meeting shows only a transcript it adopted — whole (words, held words, translations)", () => {
+  // Re-entered with a cache from while it recorded (nothing adopted yet): the cache's words, no translation.
   const reentered = panel({}, TRANSCRIPT, false);
   expect(reentered).not.toContain("[en] 안녕하세요");
   expect(reentered).toContain("안녕하세요");
-  // Its own source (the subscription's snapshot): shown.
+  // Adopted (the subscription's snapshot): shown.
   expect(between(panel({}), "meeting-translation")).toContain("[en] 안녕하세요");
-  // The list's words come from the cache, each translation from the source only.
-  const shown = withTranslationsOf(T("old"), T("new"));
-  expect(shown.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "new" });
-  expect(withTranslationsOf(T("old"), null).pieces[0]!.segments.every((x) => !x.translation)).toBe(true);
+  // The adopted transcript is shown whole — its words and held words too, not the cache's older ones.
+  const cache = { ...T("old"), liveTail: [] };
+  const adopted: MeetingTranscript = {
+    ...T("new"),
+    liveTail: [{ seq: 1, index: 3, text: "새 꼬리" }] as MeetingTranscript["liveTail"],
+    pieces: T("new").pieces.map((p) => ({
+      ...p,
+      segments: p.segments.map((x, i) => (i === 0 ? { ...x, text: "새 원문" } : x)),
+    })),
+  };
+  const shown = shownTranscript(cache, adopted, true)!;
+  expect(shown.pieces[0]!.segments[0]).toMatchObject({ text: "새 원문", translation: { text: "new" } });
+  expect(shown.liveTail).toEqual(adopted.liveTail);
+  // Nothing adopted: the cache's words, every translation removed.
+  const plain = shownTranscript(cache, null, true)!;
+  expect(plain.pieces[0]!.segments[0]!.text).toBe("안녕하세요");
+  expect(plain.pieces[0]!.segments.every((x) => !x.translation)).toBe(true);
+  // A meeting never translated: the cache as it is.
+  expect(shownTranscript(cache, null, false)).toBe(cache);
+  // The real panel with an adopted transcript: its words and its translations, together.
+  const html = panel({}, adopted);
+  expect(between(html, "meeting-translation")).toContain("new");
+  expect(html).toContain("새 원문");
 });
 
-it("PR #289 r11: an in-flight read is never reused — each action's read is its own, an older one's answer dropped", async () => {
-  let s = translationSourceReducer(TRANSLATION_SOURCE, { type: "reveal" }); // nonce 1 (e.g. the panel opened)
-  s = translationSourceReducer(s, { type: "reveal" }); // nonce 2 (번역 보이기, while 1 is in flight)
-  // The first read's (older) answer: dropped — nothing shown.
-  s = translationSourceReducer(s, { type: "read", nonce: 1, transcript: T("before") });
-  expect(s.source).toBeNull();
-  s = translationSourceReducer(s, { type: "read", nonce: 2, transcript: T("after") });
-  expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "after" });
-  // A real QueryClient: a read of its own key is a new request even while the shared transcript's is in flight.
+it("PR #289 r11, r12: every read is its own — a panel mounted again (the same QueryClient) sends a new request", async () => {
+  // The read numbers are the page's, never reset by a remount.
+  const a = nextTranslationRead();
+  const b = nextTranslationRead();
+  expect(b).toBeGreaterThan(a);
   const client = new QueryClient();
   let calls = 0;
   let release!: () => void;
@@ -442,59 +457,46 @@ it("PR #289 r11: an in-flight read is never reused — each action's read is its
     await slow;
     return T(`call ${calls}`);
   };
+  // The shared transcript's read and a first mount's read still in flight; the panel mounted again: its own read.
   const shared = client.fetchQuery({ queryKey: ["meeting-transcript", "m"], queryFn: fn });
-  const own1 = client.fetchQuery({
-    queryKey: translationReadKey("m", 1),
+  const first = client.fetchQuery({
+    queryKey: translationReadKey("m", a),
     queryFn: fn,
     staleTime: 0,
     gcTime: 0,
   });
-  const own2 = client.fetchQuery({
-    queryKey: translationReadKey("m", 2),
+  const again = client.fetchQuery({
+    queryKey: translationReadKey("m", b),
     queryFn: fn,
     staleTime: 0,
     gcTime: 0,
   });
   release();
-  await Promise.all([shared, own1, own2]);
+  await Promise.all([shared, first, again]);
   expect(calls).toBe(3);
   client.clear();
+  // Two reads overlapping: only the latest one's answer is adopted.
+  let s = translationSourceReducer(TRANSLATION_SOURCE, { type: "reveal", nonce: a });
+  s = translationSourceReducer(s, { type: "reveal", nonce: b });
+  s = translationSourceReducer(s, { type: "read", nonce: a, transcript: T("before") });
+  expect(s.source).toBeNull();
+  s = translationSourceReducer(s, { type: "read", nonce: b, transcript: T("after") });
+  expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "after" });
 });
 
 it("PR #289 r11: a read and the stream in either order — the stream's newer snapshot wins", () => {
-  // The read begins, then the subscription's snapshot comes, then the (older) read answers: dropped.
-  let s = translationSourceReducer(TRANSLATION_SOURCE, { type: "reveal" });
+  const n1 = nextTranslationRead();
+  let s = translationSourceReducer(TRANSLATION_SOURCE, { type: "reveal", nonce: n1 });
   s = translationSourceReducer(s, { type: "snapshot", transcript: T("stream") });
-  s = translationSourceReducer(s, { type: "read", nonce: 1, transcript: T("read") });
+  s = translationSourceReducer(s, { type: "read", nonce: n1, transcript: T("read") });
   expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "stream" });
-  // The snapshot first, then a read begun after it: the read applies (nothing newer came).
-  s = translationSourceReducer(s, { type: "reveal" });
+  const n2 = nextTranslationRead();
+  s = translationSourceReducer(s, { type: "reveal", nonce: n2 });
   expect(s.source).toBeNull();
-  s = translationSourceReducer(s, { type: "read", nonce: 2, transcript: T("read2") });
+  s = translationSourceReducer(s, { type: "read", nonce: n2, transcript: T("read2") });
   expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "read2" });
-  // A failed read shows nothing (until a snapshot or another read).
-  s = translationSourceReducer(s, { type: "reveal" });
-  s = translationSourceReducer(s, { type: "readFailed", nonce: 3 });
+  const n3 = nextTranslationRead();
+  s = translationSourceReducer(s, { type: "reveal", nonce: n3 });
+  s = translationSourceReducer(s, { type: "readFailed", nonce: n3 });
   expect(s.source).toBeNull();
-});
-
-it("PR #289 r11: the subscription evicted (or ended, refused, retrying) — '받아쓰기 펼치기' and '번역 보이기' each read anew", () => {
-  for (const phase of ["evicted", "ended", "refused", "retrying", "connecting"] as const)
-    expect(translationRevealNeedsRead(phase, true)).toBe(true);
-  // Live: its snapshots keep the translations current — no read.
-  expect(translationRevealNeedsRead("live", true)).toBe(false);
-  // A meeting never translated reads nothing more (the e2e's "no read after the end").
-  expect(translationRevealNeedsRead("ended", false)).toBe(false);
-  expect(translationRevealNeedsRead("evicted", false)).toBe(false);
-  // Each of the two actions makes a read of its own: nothing shown until it answers.
-  let s = translationSourceReducer(TRANSLATION_SOURCE, {
-    type: "snapshot",
-    transcript: T("last before evicted"),
-  });
-  s = translationSourceReducer(s, { type: "reveal" }); // 받아쓰기 펼치기
-  expect(s.source).toBeNull();
-  s = translationSourceReducer(s, { type: "read", nonce: s.nonce, transcript: T("masked now") });
-  s = translationSourceReducer(s, { type: "reveal" }); // 번역 보이기
-  expect(s.source).toBeNull();
-  expect(s.pending?.nonce).toBe(2);
 });
