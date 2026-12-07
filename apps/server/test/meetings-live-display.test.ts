@@ -242,14 +242,14 @@ describe("#286 stage 2: the provisional lines in the live stream", () => {
     t.live.st.next = () => ["잠정고유문구A"];
     await t.tick(); // the worker's start
     await t.tick(); // a call
-    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["잠정고유문구A"] }));
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ text: "잠정고유문구A" }));
     // Only the provisional lines changed: the same id (the transcript's version did not move).
     expect(s.last().id).toBe(firstId);
     const before = s.meetings().length;
     await t.speak(m, 1, 4, 1);
     t.live.st.next = () => ["잠정고유문구B"];
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["잠정고유문구B"] }));
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ text: "잠정고유문구B" }));
     expect(s.meetings().length).toBe(before + 1);
     expect(s.last().id).toBe(firstId);
     // The plain reads never carry them (nor does anything but this stream).
@@ -274,6 +274,7 @@ describe("#286 stage 2: the provisional lines in the live stream", () => {
   it("Q6: masked with the held words as one text — a value across the held words and a line, inside a line, across two lines", async () => {
     const VALUE = "QX7SECRETVALUE286";
     register(VALUE);
+    register("LILAC ORCHID286");
     // Piece 1's words end with the value's first part (all of them still held — fewer than 128 characters).
     const t = await setup({ script: { texts: { 5: "앞 문장 끝말 QX7SECRET" } } });
     const m = await t.create();
@@ -285,23 +286,23 @@ describe("#286 stage 2: the provisional lines in the live stream", () => {
     t.live.st.next = () => ["VALUE286 이어서"];
     await t.tick();
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(1));
-    // Found whole across the held words and the line: one placeholder where it begins, nothing of it after.
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toBeTruthy());
+    // Found whole across the held words and the text: one placeholder where it begins, nothing of it after.
     const shown = s.last().data as MeetingStreamEvent;
-    expect(shown.provisional!.lines[0]).toBe("이어서");
+    expect(shown.provisional!.text).toBe(" 이어서");
     expect(JSON.stringify(shown.transcript.liveTail)).toContain("[숨김]");
     // Inside one line, and across two.
     await t.speak(m, 2, 4, 1);
     t.live.st.next = () => ["다시 QX7SECRETVALUE286 끝"];
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines[0]).toMatch(/^다시 \[숨김\]/));
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toBe("다시 [숨김] 끝"));
+    // Across two lines, as the page shows them (joined by `MEETING_PROVISIONAL_JOIN` — replan 3, RT8).
     await t.speak(m, 2, 5, 1);
-    t.live.st.next = () => ["둘로 QX7SECRE", "TVALUE286 나뉨"];
+    t.live.st.next = () => ["둘로 LILAC", "ORCHID286 나뉨"];
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(2));
-    expect(provisionalOf(s.last())!.lines[1]).toBe("나뉨");
-    // Nothing of the value ever reached the page — not its parts either.
-    for (const part of [VALUE, "QX7SECRET", "VALUE286", "QX7SECRE", "TVALUE286"])
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toBe("둘로 [숨김] 나뉨"));
+    // Nothing of the values ever reached the page — not their parts either.
+    for (const part of [VALUE, "QX7SECRET", "VALUE286", "LILAC", "ORCHID286"])
       expect(s.raw()).not.toContain(part);
   });
 
@@ -314,9 +315,9 @@ describe("#286 stage 2: the provisional lines in the live stream", () => {
     t.live.st.next = () => ["잠정 NEWSECRET286XQ 말"];
     await t.tick();
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toEqual(["잠정 NEWSECRET286XQ 말"]));
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toBe("잠정 NEWSECRET286XQ 말"));
     register("NEWSECRET286XQ");
-    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines[0]).toMatch(/^잠정 \[숨김\] 말$/), {
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toMatch(/^잠정 \[숨김\] 말$/), {
       timeout: 2000,
     });
   });
@@ -331,7 +332,7 @@ describe("#286 stage 2: the provisional lines in the live stream", () => {
     t.live.st.next = () => ["모델금지잠정문구"];
     await t.tick();
     await t.tick();
-    expect(t.svc.snapshot(id, { provisional: true })?.provisional).toEqual({ lines: ["모델금지잠정문구"] });
+    expect(t.svc.snapshot(id, { provisional: true })?.provisional).toEqual({ text: "모델금지잠정문구" });
     const reader = { userId: t.f.users.owner.id, conversationId: id };
     const note = t.svc.turnNote(reader);
     expect(note).toContain("말5");
@@ -364,7 +365,7 @@ describe("#286 with #287's source language", () => {
       await t.tick();
       expect(t.live.st.langs).toEqual([language]);
       expect(t.svc.snapshot(m.conversation.id, { provisional: true })?.provisional).toEqual({
-        lines: ["Let us begin the review"],
+        text: "Let us begin the review",
       });
       while (closers.length) await closers.pop()!();
     }
@@ -404,11 +405,11 @@ describe("#286 stage 2 with translation (#287)", () => {
     t.live.st.next = () => ["번역금지잠정1"];
     await t.tick();
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["번역금지잠정1"] }));
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ text: "번역금지잠정1" }));
     await t.speak(m, 1, 4, 1);
     t.live.st.next = () => ["번역금지잠정2"];
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["번역금지잠정2"] }));
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ text: "번역금지잠정2" }));
     expect(s.last().id).toBe(firstId);
     // The confirmed piece: the provisional lines go, the confirmed ones come, and the first is translated.
     await t.upload(m, 1, piece(SPEECH(100)));
@@ -455,7 +456,7 @@ describe("#286 stage 2 (Q7): a stream whose writes are refused", () => {
     t.live.st.next = () => ["막힘전"];
     await t.tick();
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: ["막힘전"] }));
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ text: "막힘전" }));
     expect(sseCtl.drains).toHaveLength(1);
     const reads = vi.spyOn(t.svc, "snapshot");
     const sent = s.meetings().length;
@@ -474,7 +475,7 @@ describe("#286 stage 2 (Q7): a stream whose writes are refused", () => {
     sseCtl.drains[0]!();
     await vi.waitFor(() => expect(s.meetings().length).toBe(sent + 1));
     expect(reads).toHaveBeenCalledTimes(1);
-    expect(provisionalOf(s.last())).toEqual({ lines: ["막힘중2"] });
+    expect(provisionalOf(s.last())).toEqual({ text: "막힘중2" });
     expect(s.raw()).not.toContain("막힘중1");
   });
 
@@ -509,7 +510,7 @@ describe("PR #293 r10", () => {
     t.live.st.next = () => ["violet", "tulip"];
     await t.tick();
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(2));
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toBe("[숨김]"));
     let text = shownText(s.last().data as MeetingStreamEvent);
     expect(text).toContain("받아쓰는 중…");
     expect(text).toContain("[숨김]");
@@ -518,7 +519,7 @@ describe("PR #293 r10", () => {
     await t.speak(m, 1, 4, 1);
     t.live.st.next = () => ["회의 시작 amber-fox", "77", "다음 안건"];
     await t.tick();
-    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines[0]).toMatch(/^회의 시작 /));
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toBe("회의 시작 [숨김] 다음 안건"));
     text = shownText(s.last().data as MeetingStreamEvent);
     expect(text).toContain("회의 시작 [숨김]");
     expect(text).toContain("다음 안건");
@@ -538,7 +539,7 @@ describe("PR #293 r10", () => {
     t.live.st.next = () => ["회수전잠정"];
     await t.tick();
     await t.tick();
-    expect(t.svc.snapshot(id, { provisional: true })?.provisional).toEqual({ lines: ["회수전잠정"] });
+    expect(t.svc.snapshot(id, { provisional: true })?.provisional).toEqual({ text: "회수전잠정" });
     const r = await t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.owner.id}/skills`, {
       skills: ["python-scratchpad"],
     });
@@ -566,7 +567,7 @@ describe("PR #293 r10", () => {
       await new Promise((r) => setTimeout(r, 80));
     }
     expect(t.log.join("")).toContain("meeting.live_off");
-    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: [], off: true }));
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ text: "", off: true }));
     expect(shownText(s.last().data as MeetingStreamEvent)).toContain(
       "실시간 표시가 멈췄어요. 녹음과 받아쓰기는 계속돼요.",
     );
@@ -595,70 +596,86 @@ describe("PR #293 r10", () => {
   });
 });
 
-describe("PR #293 r11", () => {
-  it("P1: white space normalized when a line is stored (runs, tabs, full-width, line breaks) — what is masked is what is shown", async () => {
-    register("violet tulip garden");
-    const t = await setup();
+describe("replan 3 (RT8): the shown text is the masked text — every case of the 10th–13th reviews", () => {
+  /** One answer's lines; the snapshot and the page's text (the provisional text `pre-wrap`, as a browser shows it). */
+  async function shown(lines: string[], o: { values: string[]; held?: string }) {
+    for (const v of o.values) register(v);
+    const t = await setup(o.held ? { script: { texts: { 5: o.held } } } : {});
     const m = await t.create();
-    const s = await follow(t, m.conversation.id);
-    await t.speak(m, 1, 0, 4);
-    for (const [k, said] of [
-      "violet tulip  garden",
-      "violet\ttulip garden",
-      "violet\u3000tulip \n garden",
-      "  앞말  violet \t\u3000 tulip\r\n\ngarden  뒷말 ",
-    ].entries()) {
-      if (k) await t.speak(m, 1, 3 + k, 1);
-      t.live.st.next = () => [said, "다음\t\t줄\u3000\u3000끝 "];
-      await t.tick();
-      if (!k) await t.tick();
-      await vi.waitFor(() => expect(t.live.st.calls).toBe(k + 1));
-      const ev = t.svc.snapshot(m.conversation.id, { provisional: true })!;
-      expect(ev.provisional!.lines[1]).toBe("다음 줄 끝");
-      expect(ev.provisional!.lines[0]).not.toMatch(/\s\s|^\s|\s$|[\t\n\r\u3000]/u);
-      expect(ev.provisional!.lines[0]).toContain("[숨김]");
-      const text = shownText(ev);
-      for (const part of ["violet", "tulip", "garden"]) expect(text, said).not.toContain(part);
+    if (o.held) {
+      await t.upload(m, 1, piece(SPEECH(5)));
+      await t.idle();
     }
-    expect(s.raw()).not.toContain("violet");
-  });
-});
+    const s = await follow(t, m.conversation.id);
+    await t.speak(m, o.held ? 2 : 1, 0, 4);
+    t.live.st.next = () => lines;
+    await t.tick();
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.text).toBeTruthy());
+    const ev = t.svc.snapshot(m.conversation.id, { provisional: true })!;
+    const result = { ev, text: shownText(ev), raw: () => s.raw() };
+    while (closers.length) await closers.pop()!();
+    return result;
+  }
+  const none = (r: { ev: MeetingStreamEvent; text: string }, parts: string[]) => {
+    const json = JSON.stringify(r.ev);
+    for (const part of parts) {
+      expect(json, part).not.toContain(part);
+      expect(r.text, part).not.toContain(part);
+    }
+  };
 
-describe("PR #293 r12", () => {
-  it("P1: masked as said first, then as shown — a value with its own runs of spaces (JSON), and one said with runs it does not have", async () => {
-    // A credential whose own text has two spaces after a comma; and a value of single spaces.
-    const JSON_VALUE = '{"user": "ana",  "key": "s3cr3tVAL9"}';
-    register(JSON_VALUE);
-    register("violet tulip garden");
-    const t = await setup();
-    const m = await t.create();
-    const s = await follow(t, m.conversation.id);
-    await t.speak(m, 1, 0, 4);
-    for (const [k, lines] of [
-      // The value as it was registered (its two spaces): masked in the raw form only.
-      [`설정은 ${JSON_VALUE} 입니다`],
-      // Said with runs of spaces it does not have: masked in the shown form only.
-      ["violet \t tulip\u3000\u3000garden 끝"],
-      // Both in one answer, the second across two lines.
-      [`앞 ${JSON_VALUE}`, "violet  tulip", "garden 뒤"],
-    ].entries()) {
-      if (k) await t.speak(m, 1, 3 + k, 1);
-      t.live.st.next = () => lines;
-      await t.tick();
-      if (!k) await t.tick();
-      await vi.waitFor(() => expect(t.live.st.calls).toBe(k + 1));
-      const ev = t.svc.snapshot(m.conversation.id, { provisional: true })!;
-      const json = JSON.stringify(ev);
-      const text = shownText(ev);
-      expect(text).toContain("[숨김]");
-      for (const part of ["s3cr3tVAL9", '"ana"', "violet", "tulip", "garden"]) {
-        expect(json, `${k} ${part}`).not.toContain(part);
-        expect(text, `${k} ${part}`).not.toContain(part);
-      }
-      // Shown with white space normalized: no run of it, none at either end.
-      for (const line of ev.provisional!.lines) expect(line).not.toMatch(/\s\s|^\s|\s$|[\t\u3000]/u);
-    }
-    expect(s.raw()).not.toContain("s3cr3tVAL9");
-    expect(s.raw()).not.toContain("violet");
+  it("a space between two lines (10th): the value as it is seen", async () => {
+    const r = await shown(["violet", "tulip"], { values: ["violet tulip"] });
+    expect(r.ev.provisional).toEqual({ text: "[숨김]" });
+    none(r, ["violet", "tulip"]);
+  });
+
+  it("runs of spaces inside a line (11th): the page shows them as they are (`pre-wrap`) — the value as said is masked, the rest kept", async () => {
+    const said = "앞말  violet tulip  garden\t끝";
+    const r = await shown([said, "다음\u3000\u3000줄"], { values: ["violet tulip  garden"] });
+    expect(r.ev.provisional).toEqual({ text: "앞말  [숨김]\t끝 다음\u3000\u3000줄" });
+    expect(r.text).toContain("받아쓰는 중… 앞말  [숨김]\t끝 다음\u3000\u3000줄");
+    none(r, ["violet", "tulip", "garden"]);
+    // A run the value does not have: not that value — shown as it was said, a browser folding none of it.
+    const other = await shown(["violet  tulip garden"], { values: ["violet tulip garden"] });
+    expect(other.ev.provisional).toEqual({ text: "violet  tulip garden" });
+    expect(other.text).toContain("violet  tulip garden");
+    expect(other.text).not.toContain("violet tulip garden");
+  });
+
+  it("runs of spaces inside the value (12th: a JSON credential), in one line", async () => {
+    const VALUE = '{"user": "ana",  "key": "s3cr3tVAL9"}';
+    const r = await shown([`설정은 ${VALUE} 입니다`], { values: [VALUE] });
+    expect(r.ev.provisional).toEqual({ text: "설정은 [숨김] 입니다" });
+    none(r, ["s3cr3tVAL9", '"ana"']);
+  });
+
+  it("the value across two lines, its runs of spaces kept (13th): `[21,  34,` / `55, 89, 144, 233]`", async () => {
+    const VALUE = "[21,  34, 55, 89, 144, 233]";
+    const r = await shown(["[21,  34,", "55, 89, 144, 233]"], { values: [VALUE] });
+    expect(r.ev.provisional).toEqual({ text: "[숨김]" });
+    none(r, ["21,", "34,", "55, 89", "233"]);
+  });
+
+  it("the held words and the text (13th): the value's start held, the rest provisional with its runs of spaces", async () => {
+    const VALUE = '{"key":[21,  34, 55, 89, 144, 233]}';
+    const r = await shown(["[21,  34, 55, 89, 144, 233]} 다음"], { values: [VALUE], held: '앞말 {"key":' });
+    expect(r.ev.provisional).toEqual({ text: " 다음" });
+    expect(JSON.stringify(r.ev.transcript.liveTail)).toContain("[숨김]");
+    none(r, ['"key"', "21,", "55, 89", "233"]);
+  });
+
+  it("13th P3: nothing is cut before masking — a long line keeps its last words (its limit is the shown text's)", async () => {
+    const long = `${"문장  ".repeat(500)}마지막`;
+    const r = await shown([long], { values: [] });
+    // 3,003 characters as said: cut to the limit from its start — its last words, "마지막", stay.
+    expect(r.ev.provisional!.text).toBe(long.slice(-2000));
+    expect(r.ev.provisional!.text.endsWith("마지막")).toBe(true);
+    // Past the limit (2,000): its newest words kept.
+    const longer = `${"가".repeat(2500)}끝말`;
+    const cut = await shown([longer], { values: [] });
+    expect(cut.ev.provisional!.text).toHaveLength(2000);
+    expect(cut.ev.provisional!.text.endsWith("끝말")).toBe(true);
   });
 });

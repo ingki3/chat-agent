@@ -66,7 +66,7 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
   const states: { phase: string; error?: unknown }[] = [];
   let checks = 0;
   // #286 stage 2: the provisional lines as the panel keeps them — from each event, gone with every drop.
-  let provisional: readonly string[] | null = null;
+  let provisional: string | null = null;
   const f = new MeetingFollow("m 1", {
     open: (url) => {
       const listeners = new Map<string, ((e: MessageEvent<string>) => void)[]>();
@@ -96,7 +96,7 @@ function harness(check: MeetingFollowDeps["check"] = async () => ({ ok: true }))
     },
     onData: (ev) => {
       data.push(ev);
-      provisional = ev.provisional?.lines.length ? ev.provisional.lines : null;
+      provisional = ev.provisional?.text || null;
     },
     onDrop: () => (provisional = null),
     onState: (s) => {
@@ -577,13 +577,13 @@ it("a late outer-login check of a look past its deadline never reloads, on a vir
 it("#286 stage 2: the provisional lines go with the connection — a reconnection, `end`, `evicted`, a refusal, the page going; a late event never brings them back", async () => {
   const withLines = (version: number, lines: string[]): MeetingStreamEvent => ({
     ...event(version, "확정"),
-    provisional: { lines },
+    provisional: { text: lines.join(" ") },
   });
   // A failure (then the reconnection's first event without any).
   let h = harness();
   h.f.start();
   h.sources[0]!.fire("meeting", withLines(1, ["잠정 하나"]));
-  expect(h.provisional()).toEqual(["잠정 하나"]);
+  expect(h.provisional()).toBe("잠정 하나");
   h.sources[0]!.fire("meeting", { ...event(1, "확정"), provisional: null });
   expect(h.provisional()).toBeNull();
   h.sources[0]!.fire("meeting", withLines(1, ["잠정 둘"]));
@@ -600,7 +600,7 @@ it("#286 stage 2: the provisional lines go with the connection — a reconnectio
     h = harness();
     h.f.start();
     h.sources[0]!.fire("meeting", withLines(1, ["잠정"]));
-    expect(h.provisional()).toEqual(["잠정"]);
+    expect(h.provisional()).toBe("잠정");
     if (end === "stop") h.f.stop();
     else h.sources[0]!.fire(end);
     expect(h.provisional(), end).toBeNull();

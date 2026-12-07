@@ -462,17 +462,18 @@ test("실시간 잠정 문장 (#286): dimmed '받아쓰는 중…' after the con
   const provisional = panel.getByTestId("meeting-provisional");
   await expect(provisional).toContainText("받아쓰는 중…", { timeout: 60_000 });
   await expect(provisional).toContainText(/잠정 받아쓰기 \d+/);
-  const said = (await provisional.getByTestId("meeting-provisional-line").first().innerText()).trim();
+  // The server's one string, drawn as it is (replan 3, RT8: `pre-wrap`).
+  const drawn = provisional.getByTestId("meeting-provisional-text");
+  await expect(drawn).toHaveCSS("white-space", "pre-wrap");
+  const said = (await drawn.innerText()).match(/잠정 받아쓰기 \d+/)![0];
   const confirmedBefore = await panel.getByTestId("meeting-line").count();
   // Its piece confirmed: that provisional line goes, confirmed lines take its place (pieces of 4 s here).
   await expect
     .poll(
       async () => {
         const lines = await panel.getByTestId("meeting-line").count();
-        const shown = (await provisional.count())
-          ? await provisional.getByTestId("meeting-provisional-line").allInnerTexts()
-          : [];
-        return lines > confirmedBefore && !shown.map((s) => s.trim()).includes(said);
+        const shown = (await drawn.count()) ? await drawn.innerText() : "";
+        return lines > confirmedBefore && !new RegExp(`${said}(?!\\d)`).test(shown);
       },
       { timeout: 60_000 },
     )

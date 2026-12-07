@@ -1,20 +1,23 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  MEETING_PROVISIONAL_JOIN,
   MEETING_PROVISIONAL_OFF_TEXT,
   meetingLines,
-  meetingProvisionalText,
+  type MeetingStreamEvent,
   type MeetingTranscript,
 } from "@agentlee/shared";
 import { followKey, shownProvisional, shownTranscript, Transcript } from "../src/meeting/Meeting.js";
+import { shownText } from "./helpers/transcript-text.js";
 
 /**
- * #286 stage 2 — the provisional lines on the page: shown dimmed after the confirmed transcript ('받아쓰는 중…'), only
+ * #286 stage 2 — the provisional text on the page: the server's one string, drawn exactly as it is (replan 3, RT8:
+ * `white-space: pre-wrap`, never joined or folded here), dimmed after the confirmed transcript ('받아쓰는 중…'), only
  * while the meeting records and never once this tab's own recording is being finished; never translated and never
- * part of the translation's source (the transcript shown is the same with or without them). Rendered on the server
- * (no browser).
+ * part of the translation's source. Rendered on the server (no browser).
  */
 
 vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
@@ -40,11 +43,12 @@ const transcript: MeetingTranscript = {
   ],
 };
 
-const render = (provisional: readonly string[], lines = meetingLines(transcript)) =>
+const render = (provisional: string, lines = meetingLines(transcript), provisionalOff = false) =>
   renderToStaticMarkup(
     createElement(Transcript, {
       lines,
       provisional,
+      provisionalOff,
       head: "",
       folded: false,
       onFold: () => undefined,
@@ -52,31 +56,47 @@ const render = (provisional: readonly string[], lines = meetingLines(transcript)
     }),
   );
 
-it("shown dimmed after every confirmed line, in order, with '받아쓰는 중…' — never with a translation", () => {
-  const html = render(["방금 한 말", "그 다음 말"]);
-  const confirmed = html.indexOf("확정된 첫 줄");
+it("shown dimmed after every confirmed line, the server's one string as it is — never with a translation", () => {
+  const html = render("방금 한 말  그 다음 말");
   const shown = html.indexOf('data-testid="meeting-provisional"');
-  expect(confirmed).toBeGreaterThan(-1);
+  expect(html.indexOf("확정된 첫 줄")).toBeGreaterThan(-1);
   expect(shown).toBeGreaterThan(html.lastIndexOf('data-testid="meeting-translation"'));
   const part = html.slice(html.lastIndexOf("<p", shown));
   expect(part).toContain('class="meeting-line meeting-provisional"');
   expect(part).toContain("받아쓰는 중…");
-  expect(part.indexOf("방금 한 말")).toBeLessThan(part.indexOf("그 다음 말"));
+  // One element, the text exactly as given (two spaces kept).
+  expect(part).toContain(
+    '<span class="meeting-provisional-text" data-testid="meeting-provisional-text">방금 한 말  그 다음 말</span>',
+  );
   expect(part).not.toContain("meeting-translation");
   expect(part).not.toContain("meeting-time");
-  // None: nothing of it.
-  expect(render([])).not.toContain("meeting-provisional");
-  // Only provisional lines yet: they stand in for '아직 받아쓴 내용이 없어요'.
-  const only = render(["첫 말"], []);
+  expect(render("")).not.toContain("meeting-provisional");
+  // Only provisional text yet: it stands in for '아직 받아쓴 내용이 없어요'.
+  const only = render("첫 말", []);
   expect(only).toContain("첫 말");
   expect(only).not.toContain("아직 받아쓴 내용이 없어요");
-  expect(render([], [])).toContain("아직 받아쓴 내용이 없어요");
+  expect(render("", [])).toContain("아직 받아쓴 내용이 없어요");
+});
+
+it("replan 3 (RT8): the provisional text is drawn `pre-wrap` — a browser folds none of its spaces", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const css = fs.readFileSync(path.join(here, "../src/styles.css"), "utf8");
+  const rule = css.match(/\.meeting-provisional-text\s*\{([^}]*)\}/);
+  expect(rule?.[1]).toMatch(/white-space:\s*pre-wrap;/);
+  expect(render("a  b")).toContain('class="meeting-provisional-text"');
+  // The helper the tests read the screen with keeps it as it is too — the rest of the list folded as a browser does.
+  const ev = {
+    view: { status: "recording" },
+    transcript,
+    provisional: { text: "a  b\t c" },
+  } as unknown as MeetingStreamEvent;
+  expect(shownText(ev)).toContain("받아쓰는 중… a  b\t c");
 });
 
 it("only while the meeting records, and never once this tab's own recording is being finished (or over)", () => {
-  const p = { lines: ["잠정"] };
-  const shown = { lines: ["잠정"], off: false };
-  const none = { lines: [], off: false };
+  const p = { text: "잠정" };
+  const shown = { text: "잠정", off: false };
+  const none = { text: "", off: false };
   expect(shownProvisional(p, { status: "recording" }, null)).toEqual(shown);
   expect(shownProvisional(p, { status: "recording" }, { phase: "recording" })).toEqual(shown);
   for (const phase of ["finishing", "done", "failed"] as const)
@@ -88,42 +108,25 @@ it("only while the meeting records, and never once this tab's own recording is b
 });
 
 it("PR #293 r10 P3: lines off for this meeting (too many failures) — said so while it records, the recording going on", () => {
-  const off = { lines: [], off: true };
-  expect(shownProvisional(off, { status: "recording" }, null)).toEqual({ lines: [], off: true });
+  const off = { text: "", off: true };
+  expect(shownProvisional(off, { status: "recording" }, null)).toEqual({ text: "", off: true });
   expect(shownProvisional(off, { status: "recording" }, { phase: "finishing" })).toEqual({
-    lines: [],
+    text: "",
     off: false,
   });
-  expect(shownProvisional(off, { status: "stopped" }, null)).toEqual({ lines: [], off: false });
-  const html = renderToStaticMarkup(
-    createElement(Transcript, {
-      lines: meetingLines(transcript),
-      provisional: [],
-      provisionalOff: true,
-      head: "",
-      folded: false,
-      onFold: () => undefined,
-      hideTranslation: false,
-    }),
-  );
+  expect(shownProvisional(off, { status: "stopped" }, null)).toEqual({ text: "", off: false });
+  const html = render("", meetingLines(transcript), true);
   expect(html).toContain('data-testid="meeting-provisional-off"');
   expect(html).toContain(MEETING_PROVISIONAL_OFF_TEXT);
-  expect(render([])).not.toContain("meeting-provisional-off");
+  expect(render("")).not.toContain("meeting-provisional-off");
 });
 
-it("PR #293 r10 P1: the lines are shown joined by the one shared join (what the server masks in that form)", () => {
-  const html = render(["violet", "tulip"]);
-  const text = html.replace(/<[^>]+>/g, "");
-  expect(text).toContain(`violet${MEETING_PROVISIONAL_JOIN}tulip`);
-  expect(meetingProvisionalText(["violet", "tulip"])).toBe(`violet${MEETING_PROVISIONAL_JOIN}tulip`);
-});
-
-it("the list follows them as they change; the translation's source is the transcript alone", () => {
+it("the list follows the text as it changes (and the off notice alone); the translation's source is the transcript alone", () => {
   const lines = meetingLines(transcript);
-  expect(followKey(lines, ["가"])).not.toBe(followKey(lines));
-  expect(followKey(lines, ["가나"])).not.toBe(followKey(lines, ["가"]));
+  expect(followKey(lines, "가")).not.toBe(followKey(lines));
+  expect(followKey(lines, "가나")).not.toBe(followKey(lines, "가"));
   // PR #293 r11: only the off notice coming (no line changed) — followed too.
-  expect(followKey(lines, [], true)).not.toBe(followKey(lines, [], false));
-  // The transcript shown (and adopted for translations) has no place for them.
+  expect(followKey(lines, "", true)).not.toBe(followKey(lines, "", false));
+  // The transcript shown (and adopted for translations) has no place for it.
   expect(JSON.stringify(shownTranscript(transcript, null, true))).not.toContain("provisional");
 });

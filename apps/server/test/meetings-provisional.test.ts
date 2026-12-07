@@ -25,10 +25,8 @@ import {
   filterAnswer,
   hallucinated,
   keptSegments,
-  normalizeSpaces,
   speechIn,
 } from "../src/meetings/provisional.js";
-import { MEETING_LIMITS } from "@agentlee/shared";
 import { FAKE_ENV } from "./helpers/meeting-app.js";
 import { LiveFramer, type LiveFrame } from "../../web/src/meeting/live.js";
 
@@ -233,8 +231,8 @@ describe("the hallucination guard (P3, Q9)", () => {
       3000,
     );
     expect(kept).toEqual([
-      { start: 0, end: 1.2, text: "안녕하세요", raw: " 안녕하세요 " },
-      { start: 1.2, end: 3, text: "넘치는 끝", raw: "넘치는 끝" },
+      { start: 0, end: 1.2, text: "안녕하세요" },
+      { start: 1.2, end: 3, text: "넘치는 끝" },
     ]);
     expect(GUARD_END_MS).toBe(300);
   });
@@ -327,25 +325,14 @@ describe("the output filter (RT5)", () => {
     expect(HALLUCINATED_PHRASES).toContain("다음 영상에서 만나요");
   });
 
-  it("PR #293 r11: a kept line's white space is normalized — each run one space, none at either end, after the cut too", () => {
+  it("replan 3 (RT8): a kept line is only trimmed — its white space as it came, never cut (the shown text's limit is after masking)", () => {
     const S = (text: string) => ({ start: 0, end: 1, text });
     expect(
-      keptSegments(
-        [
-          S("a  b"),
-          S("a\tb"),
-          S("a\u3000\u3000b"),
-          S(" a \r\n\n b "),
-          S("\u00a0a\u00a0b\u00a0"),
-          S(" \t\u3000 "),
-        ],
-        10_000,
-      ).map((x) => x.text),
-    ).toEqual(["a b", "a b", "a b", "a b", "a b"]);
-    expect(normalizeSpaces("  x \t y\u3000z  ")).toBe("x y z");
-    // Cut to a segment's length: never ending in a space.
-    const long = keptSegments([S(`${"가".repeat(MEETING_LIMITS.segmentChars - 1)}   나`)], 10_000)[0]!.text;
-    expect(long).toBe("가".repeat(MEETING_LIMITS.segmentChars - 1));
+      keptSegments([S("a  b"), S("a\tb"), S(" a\u3000\u3000b "), S(" \t\u3000 ")], 10_000).map((x) => x.text),
+    ).toEqual(["a  b", "a\tb", "a\u3000\u3000b"]);
+    // 13th review P3: 500 × "문장  " then "마지막" (1,503 characters once folded; 3,003 as it came) — its end stays.
+    const long = `${"문장  ".repeat(500)}마지막`;
+    expect(keptSegments([S(long)], 10_000)[0]!.text).toBe(long.trim());
   });
 
   it("PR #293 r10: another writing judged for every fixed source language — its own sentence, a mixed one, another script only", () => {
