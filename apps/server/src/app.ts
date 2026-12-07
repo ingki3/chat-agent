@@ -1325,7 +1325,11 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
       ...(opts.meetings?.freeBytes ? { freeBytes: opts.meetings.freeBytes } : {}),
       limits: {
-        ...(meetingPieceSeconds ? { pieceSeconds: meetingPieceSeconds, idleMs: 30_000 } : {}),
+        // The e2e run's 4-second pieces leave a provisional line about 0.4 s of each piece (a 2-second tail, not within
+        // 1.5 s of the next piece): a tick of 2 s may never fall in it, whatever the run — 200 ms always does (#286).
+        ...(meetingPieceSeconds
+          ? { pieceSeconds: meetingPieceSeconds, idleMs: 30_000, liveTickMs: 200 }
+          : {}),
         ...opts.meetings?.limits,
       },
     });
