@@ -500,3 +500,48 @@ it("PR #289 r11: a read and the stream in either order — the stream's newer sn
   s = translationSourceReducer(s, { type: "readFailed", nonce: n3 });
   expect(s.source).toBeNull();
 });
+
+it("PR #289 r13 P1: translation turned off — the adopted transcript stays shown (never the cache's again)", () => {
+  const adopted = T("adopted");
+  const cache = T("cache");
+  // The adopted transcript is chosen first, whatever the meeting says now.
+  expect(shownTranscript(cache, adopted, false)).toBe(adopted);
+  expect(shownTranscript(cache, adopted, true)).toBe(adopted);
+  // The real panel: translation off (targetLang null), the adopted transcript (the subscription's) still shown.
+  const off = panel(
+    { translation: { sourceLang: "ko", targetLang: null, available: true, reason: null, active: false } },
+    adopted,
+  );
+  expect(between(off, "meeting-translation")).toContain("adopted");
+});
+
+it("PR #289 r13 P2: '번역 숨기기' follows what the list shows — not the cache's translations", () => {
+  // The cache holds translations, nothing adopted yet (none shown) and translation now off: no button to hide nothing.
+  const off = {
+    translation: { sourceLang: "ko", targetLang: null, available: true, reason: null, active: false },
+  };
+  expect(panel(off, TRANSCRIPT, false)).not.toContain("meeting-translation-hide");
+  // Adopted with translations: the button is there.
+  expect(panel(off, TRANSCRIPT, true)).toContain("meeting-translation-hide");
+});
+
+it("PR #289 r13 P2: the panel's opening read never removes a snapshot this subscription sent since the mount", () => {
+  // A snapshot first (after the mount), then the opening read begins: the snapshot stays adopted.
+  let s = translationSourceReducer(TRANSLATION_SOURCE, { type: "snapshot", transcript: T("first snapshot") });
+  const n = nextTranslationRead();
+  s = translationSourceReducer(s, { type: "open", nonce: n });
+  expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "first snapshot" });
+  // Its answer is dropped: a snapshot came since the mount.
+  s = translationSourceReducer(s, { type: "read", nonce: n, transcript: T("older read") });
+  expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "first snapshot" });
+  // No snapshot since the mount: the opening read is adopted.
+  const m = nextTranslationRead();
+  let o = translationSourceReducer(TRANSLATION_SOURCE, { type: "open", nonce: m });
+  expect(o.source).toBeNull();
+  o = translationSourceReducer(o, { type: "read", nonce: m, transcript: T("opening read") });
+  expect(o.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "opening read" });
+  // Shown again (펼치기·보이기) is different: it clears what was adopted until its own read answers.
+  const r = nextTranslationRead();
+  o = translationSourceReducer(o, { type: "reveal", nonce: r });
+  expect(o.source).toBeNull();
+});
