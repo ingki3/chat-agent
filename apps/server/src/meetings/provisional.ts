@@ -260,6 +260,8 @@ export type LiveLine = {
   to: number;
   seq: number;
   text: string;
+  /** #300: the shown answer that recognized it (`LiveTail.calls` then) — later answers may only keep it on screen. */
+  call?: number;
 };
 
 /** What one call sends and how its answer maps back (copied when it was planned). */
@@ -307,6 +309,8 @@ export class LiveTail {
   lastFrameAt = 0;
   /** The provisional lines, in order. */
   lines: LiveLine[] = [];
+  /** #300: answers shown so far — the lines of the last one (`call === calls`) are what it recognized itself. */
+  calls = 0;
   /** The worker's failures in a row while this meeting's lines are made, and when the next try may run. */
   failures = 0;
   retryAt = 0;
@@ -476,6 +480,7 @@ export class LiveTail {
     if (f.filtered) return { status: "filtered", added: 0 };
     const kept = keptSegments(f.segments, plan.inputMs);
     const fresh: LiveLine[] = [];
+    const call = ++this.calls;
     for (const s of kept) {
       const from = plan.from + Math.round(s.start * RATE);
       let seq = plan.pieces[0]?.seq ?? 0;
@@ -486,6 +491,7 @@ export class LiveTail {
         to: plan.from + Math.max(Math.round(s.end * RATE), Math.round(s.start * RATE) + 1),
         seq,
         text: s.text,
+        call,
       });
     }
     this.lines = [...this.lines.filter((l) => l.to <= plan.from), ...fresh];

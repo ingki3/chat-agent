@@ -245,7 +245,7 @@ describe("P2: a usage limit is held in memory first", () => {
         translate: (x): FakeStep[] => {
           if (!first) return answer(x);
           first = false;
-          return [{ limit: "한도", resetsAt: Date.now() + 3_600_000 }];
+          return [{ limit: "한도", resetsAt: t.clock.t + 3_600_000 }];
         },
       },
     });

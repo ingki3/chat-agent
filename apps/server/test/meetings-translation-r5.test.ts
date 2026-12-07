@@ -271,7 +271,7 @@ describe("P2-3 (RC4): a recorded limit follows the store — its release too", (
         translate: (x) => {
           if (!first) return answer(x);
           first = false;
-          return [{ limit: "한도", resetsAt: Date.now() + 3_600_000 }];
+          return [{ limit: "한도", resetsAt: t.clock.t + 3_600_000 }];
         },
       },
     });

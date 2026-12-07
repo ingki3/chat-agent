@@ -346,7 +346,7 @@ describe("P2: Haiku's usage limit", () => {
     const t = await app({
       needsConnection: true,
       hook: {
-        translate: (x) => (n++ === 0 ? [{ limit: "한도", resetsAt: Date.now() + 3_600_000 }] : answer(x)),
+        translate: (x) => (n++ === 0 ? [{ limit: "한도", resetsAt: t.clock.t + 3_600_000 }] : answer(x)),
       },
     });
     const c = connect(t);
@@ -368,7 +368,7 @@ describe("P2: Haiku's usage limit", () => {
   });
 
   it("without a connection to record it on: held for this meeting in memory", async () => {
-    const t = await app({ hook: { translate: () => [{ limit: "한도", resetsAt: Date.now() + 3_600_000 }] } });
+    const t = await app({ hook: { translate: () => [{ limit: "한도", resetsAt: t.clock.t + 3_600_000 }] } });
     const m = await create(t, { targetLang: "en" });
     await feed(t, m, [1, 2, 3]);
     expect(turns(t)).toHaveLength(1);

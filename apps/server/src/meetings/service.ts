@@ -65,6 +65,8 @@ import {
   MeetingTranslator,
   touchMeeting,
   revokeAll,
+  maskTranslationTexts,
+  serializedSafeEnd,
   type Approval,
   type TranslationDeps,
   type TranslationLine,
@@ -641,6 +643,7 @@ export class MeetingService {
             boot: this.boot,
             lines: (id) => this.translationLines(id),
             liveSource: (id) => this.liveSource(id),
+            shown: (id) => this.shownForSend(id),
             enabled: () => o.switch.enabled(),
             active: (userId) => !o.active || o.active(userId),
             // Its meetings' own permission (a permission taken back stops the translation too — T4).
@@ -749,11 +752,14 @@ export class MeetingService {
     const live =
       withLines && view.status === "recording"
         ? this.provisionalLines(conversationId)
-        : { lines: [], off: false, from: 0, tail: undefined };
+        : { lines: [], off: false, from: 0, observed: 0, tail: undefined };
     const read = this.readTranscript(conversationId, undefined, {
       translations: !o.original,
       ...(withLines
-        ? { provisional: meetingProvisionalText(live.lines), live: { from: live.from, tail: live.tail } }
+        ? {
+            provisional: meetingProvisionalText(live.lines),
+            live: { from: live.from, observed: live.observed, tail: live.tail },
+          }
         : {}),
     });
     if (!read) return undefined;
@@ -1193,8 +1199,8 @@ export class MeetingService {
     o: {
       translations?: boolean;
       provisional?: string;
-      /** #300: where its translation may begin (`provisionalLines`' `from`) and the tail it is of. */
-      live?: { from: number; tail: LiveTail | undefined };
+      /** #300: where its translation may begin, its last answer's own lines begin (`provisionalLines`), its tail. */
+      live?: { from: number; observed: number; tail: LiveTail | undefined };
     },
   ): { transcript: MeetingTranscript; provisional: string; translation: string } | undefined {
     // Every other read masks the held words as the stream does (PR #293 r14): after the provisional text there is now
@@ -1203,7 +1209,7 @@ export class MeetingService {
     const maskWith =
       shownText ??
       (this.liveTails.size ? meetingProvisionalText(this.provisionalLines(conversationId).lines) : "");
-    const read = this.readMasked(conversationId, maskWith, o.live?.from ?? maskWith.length);
+    const read = this.readMasked(conversationId, maskWith, o.live);
     if (!read) return undefined;
     const { m, rows, clean, liveTail } = read;
     let provisional = shownText === undefined ? "" : read.provisional;
@@ -1217,10 +1223,13 @@ export class MeetingService {
             gen: o.live.tail.gen,
           }) ?? "")
         : "";
+    // Masked by itself and cut to its limit first (PR #302 r1) — then, as it is returned, in the order shown below.
+    if (translation)
+      translation = cutShown(maskTranslationTexts([translation], this.o.registry ?? knownSecrets)[0]!);
     // #287: each line's translation (a display field — the page's only).
     const shown =
       o.translations !== false && this.translator
-        ? this.translator.display(m, this.linesOf(m, rows, clean, liveTail))
+        ? this.translator.display(m, this.linesOf(m, rows, clean, liveTail, read.safe))
         : undefined;
     let i = 0;
     const pieces = rows.map((r) => ({
@@ -1283,7 +1292,7 @@ export class MeetingService {
     return {
       transcript: { version: m.transcriptVersion, liveTail, pieces: returned },
       provisional,
-      translation: translation ? cutShown(translation) : "",
+      translation,
     };
   }
 
@@ -1294,8 +1303,11 @@ export class MeetingService {
   private readMasked(
     conversationId: string,
     provisional = "",
-    /** #300: where in `provisional` (raw) its translation may begin. */
-    liveFrom = provisional.length,
+    /**
+     * #300: where in `provisional` (raw) its translation may begin (none: nowhere), and where its last answer's own
+     * lines begin (before it: lines only kept on screen).
+     */
+    live?: { from: number; observed: number },
   ):
     | {
         m: MeetingRow;
@@ -1310,6 +1322,8 @@ export class MeetingService {
          * nothing after a place a known value may still begin at; "" once the shown text is cut before it.
          */
         liveSource: string;
+        /** Where in `liveSource` the last answer's own lines begin. */
+        liveObserved: number;
       }
     | undefined {
     const m = this.get(conversationId);
@@ -1328,21 +1342,30 @@ export class MeetingService {
     // #300 (0): the safe end — what may be sent now ends before any place where the words still to come could make a
     // known value (a short prefix of one at their end too: `knownSafeEnd`, the stream scanner's rule).
     const heldRaw = (masked.held?.parts ?? []).map((p) => p.raw).join("");
-    const heldSafe = knownSafeEnd(heldRaw, registry);
+    // The text as it is and as the turn's JSON writes it (PR #302 r1: escaping may make a short prefix of a value).
+    const safeEnd = (text: string) =>
+      Math.min(knownSafeEnd(text, registry), serializedSafeEnd(text, registry));
+    const heldSafe = safeEnd(heldRaw);
     let rendered: Write[];
     let shown = "";
     let liveSource = "";
+    let liveObserved = 0;
     if (provisional) {
-      const from = Math.max(0, Math.min(liveFrom, provisional.length));
+      const n = provisional.length;
+      const from = Math.max(0, Math.min(live?.from ?? n, n));
       // The provisional text's safe end, read after the held words (as it was said).
-      const safeEnd = Math.max(0, knownSafeEnd(heldRaw + provisional, registry) - heldRaw.length);
-      const r = maskHeldAndShown(masked.held, provisional, registry, [from, Math.max(from, safeEnd)]);
+      const pSafe = Math.max(0, safeEnd(heldRaw + provisional) - heldRaw.length);
+      const obs = Math.max(from, Math.min(live?.observed ?? n, pSafe));
+      const r = maskHeldAndShown(masked.held, provisional, registry, [from, obs, Math.max(obs, pSafe)]);
       rendered = r.held;
       shown = cutShown(r.shown);
       // Its source only while nothing before it is cut from what is shown (A2: the window moved — withdrawn).
       const at = r.shown.length - shown.length;
       const begin = r.shownParts[0]!.length;
-      if (at <= begin) liveSource = r.shownParts[1]!;
+      if (at <= begin) {
+        liveSource = r.shownParts[1]! + r.shownParts[2]!;
+        liveObserved = r.shownParts[1]!.length;
+      }
     } else rendered = renderHeld(masked.held);
     const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
     const safe = new Set<string>();
@@ -1362,6 +1385,7 @@ export class MeetingService {
       provisional: shown,
       safe,
       liveSource,
+      liveObserved,
     };
   }
 
@@ -1416,12 +1440,41 @@ export class MeetingService {
    * #300 (A1): a recording meeting's provisional text as the translator may send it now — masked as shown, from where
    * its translation may begin up to its safe end — with the tail and generation it is of. Undefined: none shown.
    */
-  private liveSource(conversationId: string): { text: string; tail: LiveTail; gen: number } | undefined {
+  private liveSource(
+    conversationId: string,
+  ): { text: string; observed: number; tail: LiveTail; gen: number } | undefined {
     const live = this.provisionalLines(conversationId);
     if (!live.tail || !live.lines.length) return undefined;
-    const read = this.readMasked(conversationId, meetingProvisionalText(live.lines), live.from);
+    const read = this.readMasked(conversationId, meetingProvisionalText(live.lines), live);
     if (!read?.provisional) return undefined;
-    return { text: read.liveSource, tail: live.tail, gen: live.tail.gen };
+    return { text: read.liveSource, observed: read.liveObserved, tail: live.tail, gen: live.tail.gen };
+  }
+
+  /**
+   * #300 (0): the lines and the provisional text as the live stream shows them now (the one mask in the order shown,
+   * translations included) — what the translator sends is never less masked. Undefined: not readable now.
+   */
+  private shownForSend(
+    conversationId: string,
+  ): { lines: Map<string, string>; provisional: string } | undefined {
+    try {
+      const live = this.provisionalLines(conversationId);
+      const read = this.readTranscript(conversationId, undefined, {
+        provisional: meetingProvisionalText(live.lines),
+        live: { from: live.from, observed: live.observed, tail: live.tail },
+      });
+      if (!read) return undefined;
+      const lines = new Map<string, string>();
+      for (const p of read.transcript.pieces)
+        p.segments.forEach((x, index) => lines.set(`${p.seq}.${index}`, x.text));
+      for (const l of read.transcript.liveTail ?? []) {
+        const k = `${l.seq}.${l.index}`;
+        lines.set(k, (lines.get(k) ?? "") + l.text);
+      }
+      return { lines, provisional: read.provisional };
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -3766,6 +3819,8 @@ export class MeetingService {
     const r = tail.frame(frame.seq, frame.sample, frame.at, pcm, this.now(), frame.reset === true);
     if (!r.ok) throw new MeetingRefusal(r.code, 409);
     if (r.gap) {
+      // #300 (A2, PR #302 r1): the tail started over — its provisional translation and the call under way go now.
+      this.liveGuard(() => this.translator?.liveReset(id));
       logEvent(this.o.log, "info", "meeting.live_gap", { conversationId: id, count: tail.gaps });
       // Its lines started over (RT2): the stream shows that at once (#286 stage 2).
       this.changed(id);
@@ -3823,9 +3878,11 @@ export class MeetingService {
     off: boolean;
     /** #300 (A1): where in the joined text its translation may begin (past every line shown before it was asked for). */
     from: number;
+    /** #300 (A1): where the lines the last shown answer recognized itself begin (before: kept from older answers). */
+    observed: number;
     tail: LiveTail | undefined;
   } {
-    const none = { lines: [], off: false, from: 0, tail: undefined };
+    const none = { lines: [], off: false, from: 0, observed: 0, tail: undefined };
     try {
       // Shown only while they may be (PR #293 r10): recording, no end asked for, the switch on, its owner's voice
       // permission — checked at this very read, not at the next tick. Off after too many failures: said so.
@@ -3836,13 +3893,15 @@ export class MeetingService {
       const lines = all.map((l) => l.text);
       const base = this.liveFrom.get(conversationId);
       const k = base && base.tail === tail ? all.findIndex((l) => l.from >= base.at) : 0;
-      const from =
+      const at = (k: number) =>
         k < 0
           ? meetingProvisionalText(lines).length
           : k === 0
             ? 0
             : meetingProvisionalText(lines.slice(0, k)).length + MEETING_PROVISIONAL_JOIN.length;
-      return { lines, off: false, from, tail };
+      const from = at(k);
+      const observed = at(all.findIndex((l) => l.call !== undefined && l.call === tail?.calls));
+      return { lines, off: false, from, observed, tail };
     } catch {
       return none;
     }

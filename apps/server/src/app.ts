@@ -397,6 +397,8 @@ export type BuildOptions = {
    * FAKE_RUNTIME server a scripted one), what this server can run (default: `audioState`; in tests nothing, unless
    * given), `start`: run the worker as the lock-holding start does (`dataLock`), shorter waits, a clock, free space.
    */
+  /** Tests: the connection store's clock (its usage limits recorded and compared) — the meetings' clock with it. */
+  connectionsNow?: () => number;
   meetings?: {
     runner?: AudioRunner;
     state?: () => AudioState;
@@ -631,7 +633,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     app.addHook("onClose", async () => accessSync.close());
     registerAccessRoutes(app, { users, access: accessSync, config });
     // Runtime connections (#17): credentials encrypted with the master key, resolved per run by the adapters.
-    const connectionStore = new ConnectionStore(opts.db!, masterKey, config.dataDir);
+    const connectionStore = new ConnectionStore(
+      opts.db!,
+      masterKey,
+      config.dataDir,
+      opts.connectionsNow ? { now: opts.connectionsNow } : {},
+    );
     // ChatGPT logins (#18): tokens refreshed by the server, never by a runtime process.
     const chatgptTokens = new ChatgptTokenService(connectionStore, {
       log: app.log,

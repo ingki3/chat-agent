@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MEETING_TRANSLATION_MODEL } from "@agentlee/shared";
 import type { StartContext } from "../src/runtime/adapter.js";
 import { FakeRuntime, releaseGate } from "../src/runtime/fake.js";
+import { knownSecrets } from "../src/secrets/known.js";
 import { closers, start } from "./helpers/meeting-app.js";
 import {
   answer,
+  answerWith,
   app,
   create,
   feed,
@@ -220,8 +222,13 @@ describe("#300 (B2): the early answer — shown at once, stored once confirmed",
     const id = m.conversation.id;
     await feed(t, m, [1]);
     expect(sentLines(t)).toEqual(["1.0"]);
-    // Registered after its early answer: a prefix now ends the line (its words read the same).
+    // Registered after its early answer: a prefix now ends the line (its words read the same). PR #302 r1: from the very
+    // next read the kept answer is not shown (its line may no longer be sent) — GET and the live stream both.
     register(value);
+    expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", state: "pending" });
+    const snap = t.app.meetings!.snapshot(id, { provisional: true })!;
+    const seg = snap.transcript.pieces.find((p) => p.seq === 1)!.segments[0]!;
+    expect(seg.translation).toEqual({ lang: "en", state: "pending" });
     await feed(t, m, [2]);
     // Confirmed, the line reads `문장 [숨김]`: the kept answer (of `… 끝말접두`) is never stored; the line goes again.
     const sent = turns(t).slice(1);
@@ -370,6 +377,219 @@ describe("#300 (B1): approvals", () => {
     expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", state: "failed" });
     expect(sentLines(t)).toEqual(["1.0"]);
     expect(rows(t, id)).toEqual([]);
+  });
+});
+
+describe("PR #302 r1", () => {
+  it('P1: escaping makes a short prefix of a value (a quote written `\\"`): the held line is not sent early; without the value it is', async () => {
+    // A value with a backslash before a quote: it exists only as the turn's JSON writes the words.
+    const value = 'zq\\"Ku300SECRETX';
+    const texts = { ...TEXTS, 100: `${"가".repeat(140)} 끝 zq"` };
+    const t = await early({ texts });
+    const m = await create(t, { targetLang: "en" });
+    register(value);
+    await feed(t, m, [1]);
+    expect(turns(t)).toEqual([]);
+    expect(await shown(t, m.conversation.id)).toEqual({ "1.0": { lang: "en", state: "pending" } });
+    const plain = await early({ texts });
+    const m2 = await create(plain, { targetLang: "en" });
+    knownSecrets.remove(value);
+    await feed(plain, m2, [1]);
+    expect(sentLines(plain)).toEqual(["1.0"]);
+  });
+
+  it("P1: a mask the shown order adds to a line's words (its end and its translation's start) applies to a later batch's context", async () => {
+    register("끝값AB300XYZ");
+    const texts = {
+      ...TEXTS,
+      100: `${"가".repeat(140)} 끝값AB`,
+      101: `둘째 ${"나".repeat(140)}`,
+      200: `셋째 ${"다".repeat(140)}`,
+    };
+    const t = await early({
+      texts,
+      // The confirmed batch first, the early one after it (one place): its context then holds 1.0 translated.
+      limits: { concurrent: 1 },
+      hook: { translate: (x) => answerWith(x, { "1.0": "300XYZ 번역" }) },
+    });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1, 2]);
+    // The page shows 1.0's end masked with its translation's start.
+    const tr = await t.transcript(id);
+    expect(JSON.stringify(tr)).not.toContain("끝값AB");
+    expect(JSON.stringify(tr)).not.toContain("300XYZ");
+    const later = turns(t).find((x) => body(x.input).lines.some((l) => l.id === "2.1"))!;
+    const ctx = body(later.input).context.find((l) => l.id === "1.0")!;
+    expect(ctx.text).not.toContain("끝값AB");
+    expect(ctx.text).toContain("[숨김]");
+  });
+
+  it("P1: two early answers holding one value between them are masked as one text before they are stored (GET)", async () => {
+    const value = "zzSPLITearly300";
+    register(value);
+    const texts = {
+      ...TEXTS,
+      100: `${"가".repeat(150)}`,
+      101: `둘째 짧은 줄${"나".repeat(12)}`,
+      200: `셋째 짧은 줄${"다".repeat(12)}`,
+    };
+    const t = await early({
+      texts,
+      hook: { translate: (x) => answerWith(x, { "2.0": "앞 zzSPLITe", "2.1": "arly300 뒤" }) },
+    });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1, 2]);
+    // Both still held: kept in memory, not stored.
+    expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}`)).not.toContain("2.0");
+    const tr = JSON.stringify(await t.transcript(id));
+    expect(tr).not.toContain("zzSPLITe");
+    expect(tr).not.toContain("arly300");
+    expect(tr).toContain("[숨김]");
+    const snap = JSON.stringify(t.app.meetings!.snapshot(id, { provisional: true }));
+    expect(snap).not.toContain("zzSPLITe");
+  });
+
+  it("P2: a line confirmed while the next is still held keeps its translation when translation is turned off; the held one says 번역 실패", async () => {
+    const texts = {
+      ...TEXTS,
+      100: "가".repeat(150),
+      101: "나".repeat(20),
+      200: "다".repeat(60),
+      201: "라".repeat(50),
+      300: "마".repeat(50),
+    };
+    const t = await early({ texts });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1, 2, 3]);
+    const tr = await t.transcript(id);
+    expect(tr.liveTail.map((l) => `${l.seq}.${l.index}`)).not.toContain("2.0");
+    expect(tr.liveTail.map((l) => `${l.seq}.${l.index}`)).toContain("2.1");
+    const off = await t.api(t.f.cookies.owner, "PUT", `/api/meetings/${id}/translation`, {
+      targetLang: null,
+    });
+    expect(off.statusCode).toBe(200);
+    const sh = await shown(t, id);
+    expect(sh["2.0"]).toEqual({ lang: "en", text: `[en] ${texts[101]}` });
+    expect(sh["2.1"]).toEqual({ lang: "en", state: "failed" });
+  });
+
+  it("P2: a registration that changes one batch's input stops that batch only — another's kept answer stays shown", async () => {
+    const value = "zzSYNTHjob300";
+    const texts = { ...TEXTS, 101: `${value} ${"나".repeat(140)}` };
+    let gated = true;
+    const t = await early({
+      texts,
+      limits: { context: 0 },
+      hook: {
+        translate: (x) =>
+          gated && body(x).lines.some((l) => l.id === "2.0") ? answer(x, [{ gate: "e300-one" }]) : undefined,
+      },
+    });
+    closers.push(async () => releaseGate("e300-one"));
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await upload(t, m, [1, 2]);
+    // 2.0's confirmed batch held at its gate; 2.1's early answer kept (no context: it does not read 2.0).
+    await vi.waitFor(async () =>
+      expect((await shown(t, id))["2.1"]).toMatchObject({ text: `[en] ${TEXTS[200]}` }),
+    );
+    register(value);
+    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", text: `[en] ${TEXTS[200]}` });
+    gated = false;
+    releaseGate("e300-one");
+    await t.app.meetings!.translationIdle();
+    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", text: `[en] ${TEXTS[200]}` });
+    for (const x of turns(t).slice(-1)) expect(x.input).not.toContain(value);
+  });
+
+  it("P2: a usage limit before the first early answer: once it passes, the held line is sent (never left idle)", async () => {
+    let n = 0;
+    const t = await early({
+      hook: { translate: (x) => (n++ === 0 ? [{ limit: "한도", retryAfterMs: 30_000 }] : answer(x)) },
+    });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1]);
+    expect(turns(t)).toHaveLength(1);
+    expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", state: "pending" });
+    t.app.meetings!.wake();
+    await t.app.meetings!.translationIdle();
+    expect(turns(t)).toHaveLength(1);
+    // The limit passes (the meeting still recording).
+    t.clock.t += 60_000;
+    t.app.meetings!.wake();
+    await t.app.meetings!.translationIdle();
+    expect(turns(t)).toHaveLength(2);
+    expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", text: `[en] ${TEXTS[100]}` });
+  });
+
+  it("P2: an early answer without its line spends no try — the line is sent once confirmed (one try allowed)", async () => {
+    let n = 0;
+    const t = await early({
+      limits: { attempts: 1 },
+      hook: { translate: (x) => (n++ === 0 ? [{ text: JSON.stringify({ translations: [] }) }] : answer(x)) },
+    });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1]);
+    expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", state: "pending" });
+    await feed(t, m, [2]);
+    expect(rows(t, id).find((r) => r.seq === 1)).toMatchObject({ status: "done", attempts: 1 });
+    expect(sentLines(t).filter((l) => l === "1.0")).toEqual(["1.0", "1.0"]);
+  });
+
+  it("P2: a turn refused as it is (a value across two fields) is remembered — no session opened again for it", async () => {
+    const across = 'alpha"}],"lines":[{"id":"2.0","text":"omega';
+    register(across);
+    const texts = {
+      ...TEXTS,
+      100: `${"가".repeat(150)} alpha`,
+      101: "omega 짧은 줄.",
+      200: "끝 문장이에요.",
+    };
+    const t = await early({ texts });
+    const m = await create(t, { targetLang: "en" });
+    await feed(t, m, [1, 2]);
+    const opened = () => t.rt.contexts.filter((c) => c.model === MEETING_TRANSLATION_MODEL).length;
+    const refused = () => opened() - turns(t).length;
+    expect(refused()).toBe(1);
+    for (let i = 0; i < 3; i++) {
+      t.app.meetings!.wake();
+      await t.app.meetings!.translationIdle();
+    }
+    expect(refused()).toBe(1);
+    for (const x of turns(t)) expect(x.input).not.toContain(across);
+  });
+
+  it("P2: the runtime failing to start an early batch: the next one waits a backoff (no session opened on every pass)", async () => {
+    let starts = 0;
+    class Broken extends FakeRuntime {
+      override async start(ctx: StartContext) {
+        if (ctx.model === MEETING_TRANSLATION_MODEL) {
+          starts++;
+          throw new Error("start failed");
+        }
+        return super.start(ctx);
+      }
+    }
+    const rt = new Broken({ runTools: true, models: MODELS });
+    const t = await early({ rt, backoffMs: 1000 });
+    const m = await create(t, { targetLang: "en" });
+    await feed(t, m, [1]);
+    expect(starts).toBe(1);
+    for (let i = 0; i < 3; i++) {
+      t.app.meetings!.wake();
+      await t.app.meetings!.translationIdle();
+    }
+    expect(starts).toBe(1);
+    t.clock.t += 5_000;
+    t.app.meetings!.wake();
+    await t.app.meetings!.translationIdle();
+    expect(starts).toBe(2);
+    expect(t.log.join("")).toContain('"meetingLive":"held"');
   });
 });
 
