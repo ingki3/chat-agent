@@ -545,6 +545,33 @@ export function endText(
   return null;
 }
 
+/**
+ * When a meeting panel may show translations (PR #289 r9 P1-2, r10): `reveal` counts the moments it must read the
+ * transcript anew before showing them (opening the panel; once the stream has ended, unfolding the transcript or
+ * pressing '번역 보이기'); `fresh` is the last of them a read completed for.
+ */
+export type TranslationGate = { reveal: number; fresh: number | null };
+export const TRANSLATION_GATE: TranslationGate = { reveal: 0, fresh: null };
+type TranslationGateIn = {
+  hidden: boolean;
+  folded: boolean;
+  withTranslations: boolean;
+  /** This subscription pushed a snapshot after the panel opened (and the stream is still live). */
+  pushed: boolean;
+};
+/** Shown: not hidden by choice, and from this subscription's snapshot or a read made for the latest reveal. */
+export const translationsVisible = (g: TranslationGate, i: Omit<TranslationGateIn, "folded">): boolean =>
+  !i.hidden && (!i.withTranslations || i.pushed || g.fresh === g.reveal);
+/** A read is due: translations to show, shown now (not hidden, not folded), and nothing fresh for them yet. */
+export const translationNeedsRead = (g: TranslationGate, i: TranslationGateIn): boolean =>
+  i.withTranslations && !i.hidden && !i.folded && !i.pushed && g.fresh !== g.reveal;
+export const translationGateReveal = (g: TranslationGate): TranslationGate => ({
+  ...g,
+  reveal: g.reveal + 1,
+});
+export const translationGateRead = (g: TranslationGate, reveal: number): TranslationGate =>
+  reveal === g.reveal ? { ...g, fresh: reveal } : g;
+
 /** Narrow screens start with the transcript list folded (the bar and the composer first). */
 const NARROW = "(max-width: 600px)";
 const startsFolded = () =>
@@ -583,19 +610,27 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [hideTranslation, toggleTranslation] = useHideTranslation();
   const [changing, setChanging] = useState(false);
   const qc = useQueryClient();
-  // PR #289 r9 P1-2: once the live stream has ended (the meeting over, nothing left to translate) nothing tells this
-  // page of a value registered later — the transcript it holds may be older than the server's masking. Translations
-  // are shown again only from a transcript read anew after the panel opened or '번역 보이기' was pressed.
-  // Only a meeting with translations to show reads anew (one never translated keeps its stream's last state).
+  // PR #289 r9 P1-2, r10: a transcript held from before this panel opened (or, once the stream has ended, from before
+  // the transcript was unfolded or '번역 보이기' pressed) may be older than the server's masking — a value registered
+  // since is masked there, not here. Its translations are shown only from this subscription's own snapshot (while it
+  // is live) or from a transcript read anew. A meeting never translated reads nothing more.
   const withTranslations =
     (v?.translation?.targetLang ?? null) !== null ||
     !!transcript.data?.pieces.some((p) => p.segments.some((x) => x.translation));
-  const ended = !!v && MEETING_CLOSED.has(v.status) && !v.translation?.active && withTranslations;
-  const readKey = `${conversationId}:${ended}`;
-  const [freshFor, setFreshFor] = useState<string | null>(null);
+  const ended = !!v && MEETING_CLOSED.has(v.status) && !v.translation?.active;
+  const [openedAt] = useState(() => Date.now());
+  const [gate, setGate] = useState<TranslationGate>(TRANSLATION_GATE);
+  const gateIn = {
+    hidden: hideTranslation,
+    folded,
+    withTranslations,
+    pushed: !ended && transcript.dataUpdatedAt > openedAt,
+  };
+  const reading = translationNeedsRead(gate, gateIn);
   useEffect(() => {
-    if (!ended || hideTranslation || freshFor === readKey) return;
+    if (!reading) return;
     let live = true;
+    const reveal = gate.reveal;
     void qc
       .fetchQuery({
         queryKey: meetingTranscriptKey(conversationId),
@@ -603,18 +638,22 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
         staleTime: 0,
       })
       .then(() => {
-        if (live) setFreshFor(readKey);
+        if (live) setGate((g) => translationGateRead(g, reveal));
       })
       .catch(() => undefined);
     return () => {
       live = false;
     };
-  }, [ended, hideTranslation, freshFor, readKey, conversationId, qc]);
-  const translationHidden = hideTranslation || (ended && freshFor !== readKey);
-  // '번역 보이기' after hiding reads anew too.
+  }, [reading, gate.reveal, conversationId, qc]);
+  const translationHidden = !translationsVisible(gate, gateIn);
+  // Shown again after the stream ended ('번역 보이기', '받아쓰기 펼치기'): only from a transcript read anew.
   const onToggleTranslation = () => {
-    setFreshFor(null);
+    if (ended) setGate(translationGateReveal);
     toggleTranslation();
+  };
+  const onFold = () => {
+    if (folded && ended) setGate(translationGateReveal);
+    setFolded((f) => !f);
   };
   // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
   // the first state seen too — the conversation is read again.
@@ -863,7 +902,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
         lines={lines}
         head={transcriptHead(v)}
         folded={folded}
-        onFold={() => setFolded((f) => !f)}
+        onFold={onFold}
         hideTranslation={translationHidden}
       />
     </section>
