@@ -6,7 +6,6 @@ import {
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
   MEETING_PRIVACY_NOTICE,
-  MEETING_PROVISIONAL_JOIN,
   MEETING_PROVISIONAL_OFF_TEXT,
   MEETING_SOURCE_LANGS,
   MEETING_TARGET_LANGS,
@@ -488,19 +487,19 @@ function useMeetingFollow(
 }
 
 /**
- * The provisional lines the panel shows (#286 stage 2), and whether they are off for this meeting (PR #293 r10): the
- * stream's, only while the meeting records — never once this tab's own recording is being finished (or ended),
- * whatever comes late.
+ * The provisional text the panel shows (#286 stage 2 — the server's one string, drawn as it is: replan 3, RT8), and
+ * whether the lines are off for this meeting (PR #293 r10): the stream's, only while the meeting records — never once
+ * this tab's own recording is being finished (or ended), whatever comes late.
  */
 export function shownProvisional(
   p: MeetingProvisional | null,
   v: Pick<MeetingView, "status"> | undefined,
   mine: Pick<RecorderState, "phase"> | null,
-): { lines: readonly string[]; off: boolean } {
-  const none = { lines: [], off: false };
+): { text: string; off: boolean } {
+  const none = { text: "", off: false };
   if (!p || v?.status !== "recording") return none;
   if (mine && mine.phase !== "recording") return none;
-  return { lines: p.lines, off: p.off === true && !p.lines.length };
+  return { text: p.text, off: p.off === true && !p.text };
 }
 
 /** This tab's microphone level, read ten times a second while it records here (null: no meter to show). */
@@ -997,7 +996,7 @@ export function MeetingPanel({
       )}
       <Transcript
         lines={shownLines}
-        provisional={provisional.lines}
+        provisional={provisional.text}
         provisionalOff={provisional.off}
         head={transcriptHead(v)}
         folded={folded}
@@ -1040,7 +1039,7 @@ export const atBottom = (el: { scrollHeight: number; scrollTop: number; clientHe
  */
 export const followKey = (
   lines: readonly MeetingLine[],
-  provisional: readonly string[] = [],
+  provisional = "",
   provisionalOff = false,
 ): string => {
   const last = lines.at(-1);
@@ -1048,15 +1047,13 @@ export const followKey = (
   const translated = lines.filter(
     (l) => l.kind === "speech" && l.translation && "text" in l.translation,
   ).length;
-  // #286 stage 2: the provisional lines at the end too.
-  const tail = provisional.reduce((n, l) => n + l.length, 0);
-  // The notice of lines turned off moves the list's end too (PR #293 r11): its coming alone is followed.
-  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisional.length}.${tail}:${provisionalOff ? 1 : 0}`;
+  // #286 stage 2: the provisional text at the end too; the notice of lines turned off alone too (PR #293 r11).
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisional.length}:${provisionalOff ? 1 : 0}`;
 };
 
 export function Transcript({
   lines,
-  provisional = [],
+  provisional = "",
   provisionalOff = false,
   head,
   folded,
@@ -1064,7 +1061,8 @@ export function Transcript({
   hideTranslation,
 }: {
   lines: readonly MeetingLine[];
-  provisional?: readonly string[];
+  /** The server's provisional text, drawn exactly as it is (replan 3, RT8). */
+  provisional?: string;
   /** The provisional lines are off for this meeting (too many failures): said so — the recording goes on. */
   provisionalOff?: boolean;
   head: string;
@@ -1133,18 +1131,15 @@ export function Transcript({
               </p>
             ),
           )}
-          {/* #286 stage 2: what was just said, not confirmed yet — dimmed, after everything confirmed, in order (no
-              time: RT3); replaced by the confirmed lines as they come. */}
+          {/* #286 stage 2: what was just said, not confirmed yet — dimmed, after everything confirmed (no time: RT3);
+              replaced by the confirmed lines as they come. The server's one string as it is (replan 3, RT8): never
+              joined or folded here — `pre-wrap` keeps every space it masked around. */}
           {provisional.length > 0 && (
             <p className="meeting-line meeting-provisional" data-testid="meeting-provisional" aria-live="off">
               <span className="meeting-provisional-label">받아쓰는 중…</span>{" "}
-              {provisional.map((t, i) => (
-                <span key={i} data-testid="meeting-provisional-line">
-                  {/* The one join the server masks too (PR #293 r10). */}
-                  {i ? MEETING_PROVISIONAL_JOIN : ""}
-                  {t}
-                </span>
-              ))}
+              <span className="meeting-provisional-text" data-testid="meeting-provisional-text">
+                {provisional}
+              </span>
             </p>
           )}
           {provisionalOff && (

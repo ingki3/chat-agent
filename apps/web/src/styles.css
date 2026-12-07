@@ -2333,6 +2333,10 @@ fieldset.plain {
 .meeting-provisional-label {
   font-size: 12px;
 }
+/* Replan 3 (RT8): the server's provisional text drawn exactly as it masked it — no space folded. */
+.meeting-provisional-text {
+  white-space: pre-wrap;
+}
 .meeting-translation {
   display: block;
   color: var(--muted);
