@@ -203,13 +203,26 @@ function onlyPhrases(text: string): boolean {
 }
 
 /**
- * Not in the meeting's own writing (RT5): for Korean, letters of another script only — neither Hangul nor Latin (Latin
- * words are said in meetings). A Korean sentence with a foreign word in it ("さくら입니다") is Korean.
+ * The scripts of each fixed source language (RT5; PR #293 r10: every fixed language, not Korean only): Latin always
+ * (names and words in Latin letters are said in meetings) — Korean Hangul, Japanese kana and Han, Chinese Han.
+ */
+const WRITING: Record<string, RegExp> = {
+  ko: /[\p{Script=Hangul}\p{Script=Latin}]/u,
+  en: /\p{Script=Latin}/u,
+  ja: /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Latin}]/u,
+  zh: /[\p{Script=Han}\p{Script=Latin}]/u,
+};
+
+/**
+ * Not in the meeting's own writing (RT5): letters, none of them in the source language's scripts (`WRITING`). A
+ * sentence with a foreign word in it ("さくら입니다", "the 会议 notes") is in the meeting's language. `auto` (null — the
+ * language detected) and any other: never judged.
  */
 function foreignScript(text: string, language: string | null): boolean {
-  if (language !== "ko") return false;
+  const own = language !== null && Object.hasOwn(WRITING, language) ? WRITING[language] : undefined;
+  if (!own) return false;
   const letters = text.match(/\p{L}/gu) ?? [];
-  return letters.length > 0 && !letters.some((c) => /[\p{Script=Hangul}\p{Script=Latin}]/u.test(c));
+  return letters.length > 0 && !letters.some((c) => own.test(c));
 }
 
 /**
@@ -218,8 +231,8 @@ function foreignScript(text: string, language: string | null): boolean {
  * - **known phrases** are judged on the answer's text **all together** (PR #293 r5: however Whisper split it — "다음
  *   영상에서" / "만나요." is still one known phrase, and "감사합니다." after a sentence is a closing word): only known
  *   phrases → nothing of the answer is shown;
- * - **another writing** is judged segment by segment: a segment with no Hangul and no Latin letter goes, the Korean
- *   sentences of the same answer stay.
+ * - **another writing** is judged segment by segment: a segment with no letter of the source language's scripts goes
+ *   (Korean: no Hangul and no Latin letter), the meeting's own sentences of the same answer stay.
  * `filtered`: nothing of it is shown. The confirmed transcript never passes through this.
  */
 export function filterAnswer(
