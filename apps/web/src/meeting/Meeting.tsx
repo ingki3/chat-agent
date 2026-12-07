@@ -1,11 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import {
   MEETING_CODE_TEXT,
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
-  MEETING_CLOSED,
   MEETING_PRIVACY_NOTICE,
   MEETING_SOURCE_LANGS,
   MEETING_TARGET_LANGS,
@@ -41,7 +40,7 @@ import {
   type Source,
   type SourceMode,
 } from "./capture.js";
-import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
+import { MeetingFollow, viewCheck, type MeetingFollowPhase, type MeetingFollowState } from "./stream.js";
 
 /**
  * 회의록 모드 on screen (#273, desktop Chrome): the start button of the new-conversation screen, and the meeting
@@ -443,8 +442,16 @@ function useNow(on: boolean): number {
  * The meeting followed live (stage ③): each event's view and whole transcript replace what the panel shows (the
  * query cache holds them for the panel; nothing fetches them by these keys).
  */
-function useMeetingFollow(conversationId: string): { state: MeetingFollowState; reopen: () => void } {
+function useMeetingFollow(
+  conversationId: string,
+  onSnapshot?: (t: MeetingTranscript) => void,
+): { state: MeetingFollowState; reopen: () => void } {
   const qc = useQueryClient();
+  // This panel's own subscription's snapshots (PR #289 r11 — the follower already drops another connection's).
+  const snapshot = useRef(onSnapshot);
+  useEffect(() => {
+    snapshot.current = onSnapshot;
+  });
   const [state, setState] = useState<MeetingFollowState>({ phase: "connecting" });
   const follow = useRef<MeetingFollow | null>(null);
   useEffect(() => {
@@ -456,6 +463,7 @@ function useMeetingFollow(conversationId: string): { state: MeetingFollowState; 
       onData: (ev) => {
         qc.setQueryData(meetingKey(conversationId), ev.view);
         qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
+        snapshot.current?.(ev.transcript);
       },
       onState: setState,
       // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
@@ -546,31 +554,76 @@ export function endText(
 }
 
 /**
- * When a meeting panel may show translations (PR #289 r9 P1-2, r10): `reveal` counts the moments it must read the
- * transcript anew before showing them (opening the panel; once the stream has ended, unfolding the transcript or
- * pressing '번역 보이기'); `fresh` is the last of them a read completed for.
+ * Where a meeting panel's translations come from (PR #289 r9 P1-2, r10, r11) — never the shared transcript cache
+ * (other reads and writes race in it): only (a) this panel's own subscription's snapshots, or (b) a read of its own
+ * started after an action that shows translations (the panel opened, or — the subscription no longer live — the
+ * transcript unfolded or '번역 보이기' pressed). A read applies only while it is the latest one and no snapshot of the
+ * subscription came after it started (the stream is newer then).
  */
-export type TranslationGate = { reveal: number; fresh: number | null };
-export const TRANSLATION_GATE: TranslationGate = { reveal: 0, fresh: null };
-type TranslationGateIn = {
-  hidden: boolean;
-  folded: boolean;
-  withTranslations: boolean;
-  /** This subscription pushed a snapshot after the panel opened (and the stream is still live). */
-  pushed: boolean;
+export type TranslationSource = {
+  /** What the translations are read from (null: none yet — none shown). */
+  source: MeetingTranscript | null;
+  /** The latest read asked for (its own number); `pending`: it has not answered yet. */
+  nonce: number;
+  pending: { nonce: number; snaps: number } | null;
+  /** Snapshots of this panel's subscription applied so far. */
+  snaps: number;
 };
-/** Shown: not hidden by choice, and from this subscription's snapshot or a read made for the latest reveal. */
-export const translationsVisible = (g: TranslationGate, i: Omit<TranslationGateIn, "folded">): boolean =>
-  !i.hidden && (!i.withTranslations || i.pushed || g.fresh === g.reveal);
-/** A read is due: translations to show, shown now (not hidden, not folded), and nothing fresh for them yet. */
-export const translationNeedsRead = (g: TranslationGate, i: TranslationGateIn): boolean =>
-  i.withTranslations && !i.hidden && !i.folded && !i.pushed && g.fresh !== g.reveal;
-export const translationGateReveal = (g: TranslationGate): TranslationGate => ({
-  ...g,
-  reveal: g.reveal + 1,
-});
-export const translationGateRead = (g: TranslationGate, reveal: number): TranslationGate =>
-  reveal === g.reveal ? { ...g, fresh: reveal } : g;
+export const TRANSLATION_SOURCE: TranslationSource = { source: null, nonce: 0, pending: null, snaps: 0 };
+export type TranslationSourceEvent =
+  | { type: "snapshot"; transcript: MeetingTranscript }
+  | { type: "reveal" }
+  | { type: "read"; nonce: number; transcript: MeetingTranscript }
+  | { type: "readFailed"; nonce: number };
+export function translationSourceReducer(s: TranslationSource, e: TranslationSourceEvent): TranslationSource {
+  switch (e.type) {
+    case "snapshot":
+      return { ...s, source: e.transcript, snaps: s.snaps + 1 };
+    case "reveal":
+      // Nothing shown until the read made for it answers (or the subscription sends a snapshot).
+      return { ...s, source: null, nonce: s.nonce + 1, pending: { nonce: s.nonce + 1, snaps: s.snaps } };
+    case "read":
+      if (!s.pending || s.pending.nonce !== e.nonce || s.nonce !== e.nonce) return s;
+      // A snapshot came after the read began: the stream is newer — the read is dropped.
+      if (s.snaps !== s.pending.snaps) return { ...s, pending: null };
+      return { ...s, source: e.transcript, pending: null };
+    case "readFailed":
+      return s.pending?.nonce === e.nonce ? { ...s, pending: null } : s;
+  }
+}
+/**
+ * An action that shows translations ('받아쓰기 펼치기', '번역 보이기') needs a read of its own: the meeting has
+ * translations and its subscription is not live (ended, evicted, refused, retrying, connecting — its snapshots no
+ * longer, or not yet, keep them current). A meeting never translated reads nothing more.
+ */
+export const translationRevealNeedsRead = (phase: MeetingFollowPhase, withTranslations: boolean): boolean =>
+  withTranslations && phase !== "live";
+/** A translation read's own query key — never the shared transcript's (an in-flight read is never reused). */
+export const translationReadKey = (id: string, nonce: number) =>
+  ["meeting-translation-read", id, nonce] as const;
+/** The transcript's lines, with each line's translation taken from `source` only (none without it). */
+export function withTranslationsOf(
+  t: MeetingTranscript,
+  source: MeetingTranscript | null,
+): MeetingTranscript {
+  const tr = new Map<string, MeetingTranscript["pieces"][number]["segments"][number]["translation"]>();
+  for (const p of source?.pieces ?? [])
+    p.segments.forEach((x, i) => {
+      if (x.translation) tr.set(`${p.seq}.${i}`, x.translation);
+    });
+  return {
+    ...t,
+    pieces: t.pieces.map((p) => ({
+      ...p,
+      segments: p.segments.map((x, i) => {
+        const { translation: _t, ...rest } = x;
+        void _t;
+        const own = tr.get(`${p.seq}.${i}`);
+        return own ? { ...rest, translation: own } : rest;
+      }),
+    })),
+  };
+}
 
 /** Narrow screens start with the transcript list folded (the bar and the composer first). */
 const NARROW = "(max-width: 600px)";
@@ -580,11 +633,23 @@ const startsFolded = () =>
   window.matchMedia(NARROW).matches;
 
 /** The meeting conversation's side panel (its owner only): the bar, the input level, the live transcript. */
-export function MeetingPanel({ conversationId }: { conversationId: string }) {
+export function MeetingPanel({
+  conversationId,
+  translationSeed,
+}: {
+  conversationId: string;
+  /** A snapshot this panel's subscription already sent (server-rendered tests only; a page never passes it). */
+  translationSeed?: MeetingTranscript;
+}) {
   const rec = useRecorder();
   const mine = rec?.conversationId === conversationId ? rec : null;
   const recordingHere = mine?.phase === "recording" || mine?.phase === "finishing";
-  const live = useMeetingFollow(conversationId);
+  const [tr, dispatchTr] = useReducer(translationSourceReducer, translationSeed, (seed) =>
+    seed
+      ? translationSourceReducer(TRANSLATION_SOURCE, { type: "snapshot", transcript: seed })
+      : TRANSLATION_SOURCE,
+  );
+  const live = useMeetingFollow(conversationId, (t) => dispatchTr({ type: "snapshot", transcript: t }));
   const view = useQuery<MeetingView>({
     queryKey: meetingKey(conversationId),
     queryFn: () => meetingsApi.view(conversationId),
@@ -610,49 +675,42 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
   const [hideTranslation, toggleTranslation] = useHideTranslation();
   const [changing, setChanging] = useState(false);
   const qc = useQueryClient();
-  // PR #289 r9 P1-2, r10: a transcript held from before this panel opened (or, once the stream has ended, from before
-  // the transcript was unfolded or '번역 보이기' pressed) may be older than the server's masking — a value registered
-  // since is masked there, not here. Its translations are shown only from this subscription's own snapshot (while it
-  // is live) or from a transcript read anew. A meeting never translated reads nothing more.
+  // PR #289 r9 P1-2, r10, r11: translations come only from this panel's own source (`TranslationSource`) — its
+  // subscription's snapshots, or a read of its own after an action that shows them; never the shared cache.
   const withTranslations =
     (v?.translation?.targetLang ?? null) !== null ||
-    !!transcript.data?.pieces.some((p) => p.segments.some((x) => x.translation));
-  const ended = !!v && MEETING_CLOSED.has(v.status) && !v.translation?.active;
-  const [openedAt] = useState(() => Date.now());
-  const [gate, setGate] = useState<TranslationGate>(TRANSLATION_GATE);
-  const gateIn = {
-    hidden: hideTranslation,
-    folded,
-    withTranslations,
-    pushed: !ended && transcript.dataUpdatedAt > openedAt,
-  };
-  const reading = translationNeedsRead(gate, gateIn);
-  useEffect(() => {
-    if (!reading) return;
-    let live = true;
-    const reveal = gate.reveal;
+    !!transcript.data?.pieces.some((p) => p.segments.some((x) => x.translation)) ||
+    !!tr.source?.pieces.some((p) => p.segments.some((x) => x.translation));
+  const reveal = () => {
+    const nonce = tr.nonce + 1;
+    dispatchTr({ type: "reveal" });
     void qc
       .fetchQuery({
-        queryKey: meetingTranscriptKey(conversationId),
+        queryKey: translationReadKey(conversationId, nonce),
         queryFn: () => meetingsApi.transcript(conversationId),
         staleTime: 0,
+        gcTime: 0,
       })
-      .then(() => {
-        if (live) setGate((g) => translationGateRead(g, reveal));
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [reading, gate.reveal, conversationId, qc]);
-  const translationHidden = !translationsVisible(gate, gateIn);
-  // Shown again after the stream ended ('번역 보이기', '받아쓰기 펼치기'): only from a transcript read anew.
+      .then(
+        (t) => dispatchTr({ type: "read", nonce, transcript: t }),
+        () => dispatchTr({ type: "readFailed", nonce }),
+      );
+  };
+  // The panel opened: a read of its own — unless the subscription's snapshot comes first.
+  const opened = useRef(false);
+  useEffect(() => {
+    if (opened.current || !withTranslations || tr.source || tr.snaps) return;
+    opened.current = true;
+    reveal();
+  });
+  const translationHidden = hideTranslation || !tr.source;
+  // Shown again once the subscription is no longer live ('번역 보이기', '받아쓰기 펼치기'): a read of its own first.
   const onToggleTranslation = () => {
-    if (ended) setGate(translationGateReveal);
+    if (hideTranslation && translationRevealNeedsRead(live.state.phase, withTranslations)) reveal();
     toggleTranslation();
   };
   const onFold = () => {
-    if (folded && ended) setGate(translationGateReveal);
+    if (folded && translationRevealNeedsRead(live.state.phase, withTranslations)) reveal();
     setFolded((f) => !f);
   };
   // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
@@ -723,6 +781,8 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
     }
   };
   const lines = transcript.data ? meetingLines(transcript.data) : [];
+  // What the transcript list shows: the words from the shared cache, each translation from this panel's source only.
+  const shownLines = transcript.data ? meetingLines(withTranslationsOf(transcript.data, tr.source)) : [];
   const tv = v?.translation;
   // A language may be chosen while translating or off (its owner's own off), never once halted (RC1: for good here).
   const halted = tv?.halted ?? null;
@@ -899,7 +959,7 @@ export function MeetingPanel({ conversationId }: { conversationId: string }) {
         </div>
       )}
       <Transcript
-        lines={lines}
+        lines={shownLines}
         head={transcriptHead(v)}
         folded={folded}
         onFold={onFold}
