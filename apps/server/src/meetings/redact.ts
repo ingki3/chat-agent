@@ -187,36 +187,38 @@ export function maskMeeting(
 }
 
 /**
- * Texts as they are shown joined by `sep` (PR #293 r10 — the provisional lines, one paragraph with a space between
- * them): what `knownMasks` (all, tail) finds in that very form, mapped back to the texts joined without it, from
- * offset `base` — a value split between two texts is found as it is seen. The part where a value begins carries its
- * marker (a value beginning in a separator: the next text's start).
+ * The held words and the provisional lines' shown text `shown` — the one string the page draws as it is (`pre-wrap`:
+ * nothing folded, nothing joined there — replan 3, RT8) — masked with `knownMasks` (all, tail) on what really exists,
+ * never on another form: (a) `shown` itself, as it is seen; (b) the held words' raw text followed by `shown`, as it
+ * was said (Q6), with the masks known in the held words. (b)'s ranges split at the held words' end; on `shown`'s side
+ * they and (a)'s are applied to it once. The held words are never less masked than they are alone (`renderHeld`).
  */
-export function shownRanges(
-  texts: readonly string[],
-  sep: string,
-  base: number,
+export function maskHeldAndShown(
+  held: Held | undefined,
+  shown: string,
   registry: KnownSecrets = knownSecrets,
-): Range[] {
-  if (texts.length < 2 || !sep) return [];
-  const at: { d: number; o: number; n: number }[] = [];
-  let d = 0;
-  let o = base;
-  for (const t of texts) {
-    at.push({ d, o, n: t.length });
-    d += t.length + sep.length;
-    o += t.length;
-  }
-  const out: Range[] = [];
-  for (const [a, b] of knownMasks(texts.join(sep), { tail: true, all: true, registry })) {
-    let first = true;
-    for (const x of at) {
-      const from = Math.max(a, x.d);
-      const to = Math.min(b, x.d + x.n);
-      if (to <= from) continue;
-      out.push({ a: x.o + from - x.d, b: x.o + to - x.d, marker: first });
-      first = false;
-    }
-  }
-  return out;
+): { held: Write[]; shown: string } {
+  const parts = held?.parts ?? [];
+  const raw = parts.map((p) => p.raw).join("");
+  const n = raw.length;
+  const found = (text: string): Range[] =>
+    knownMasks(text, { tail: true, all: true, registry }).map(([a, b]) => ({ a, b, marker: true }));
+  const said = merge([...found(raw + shown), ...(held?.masks ?? [])]);
+  const heldRanges = merge([
+    ...said.filter((r) => r.a < n).map((r) => ({ ...r, b: Math.min(r.b, n) })),
+    ...rangesOf(raw, held?.masks ?? [], registry),
+  ]);
+  const shownRanges = merge([
+    ...said
+      .filter((r) => r.b > n)
+      .map((r) => ({ a: Math.max(r.a, n) - n, b: r.b - n, marker: r.marker && r.a >= n })),
+    ...found(shown),
+  ]);
+  let o = 0;
+  const spans = parts.map((p): [number, number] => [o, (o += p.raw.length)]);
+  const texts = renderSpans(raw, heldRanges, spans);
+  return {
+    held: parts.map((p, i) => ({ rowId: p.rowId, index: p.index, text: texts[i]! })),
+    shown: shown ? renderSpans(shown, shownRanges, [[0, shown.length]])[0]! : "",
+  };
 }
