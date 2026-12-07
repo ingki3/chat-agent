@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import {
@@ -447,7 +455,7 @@ function useNow(on: boolean): number {
 function useMeetingFollow(
   conversationId: string,
   onSnapshot?: (t: MeetingTranscript) => void,
-): { state: MeetingFollowState; reopen: () => void; provisional: MeetingProvisional | null } {
+): { state: MeetingFollowState; reopen: () => void; provisional: StreamProvisional | null } {
   const qc = useQueryClient();
   // This panel's own subscription's snapshots (PR #289 r11 — the follower already drops another connection's).
   const snapshot = useRef(onSnapshot);
@@ -455,9 +463,10 @@ function useMeetingFollow(
     snapshot.current = onSnapshot;
   });
   const [state, setState] = useState<MeetingFollowState>({ phase: "connecting" });
-  // #286 stage 2: the provisional lines of this subscription's last snapshot — the stream's only (never the query cache
-  // or the translation's source); gone with the connection (`onDrop`).
-  const [provisional, setProvisional] = useState<MeetingProvisional | null>(null);
+  // #286 stage 2: the provisional text of this subscription's last snapshot — the stream's only (never the query cache
+  // or the translation's source) — with that snapshot's transcript (PR #293 r14: shown only beside that very one);
+  // gone with the connection (`onDrop`).
+  const [provisional, setProvisional] = useState<StreamProvisional | null>(null);
   const follow = useRef<MeetingFollow | null>(null);
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
@@ -469,7 +478,7 @@ function useMeetingFollow(
         qc.setQueryData(meetingKey(conversationId), ev.view);
         qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
         snapshot.current?.(ev.transcript);
-        setProvisional(ev.provisional ?? null);
+        setProvisional(ev.provisional ? { p: ev.provisional, transcript: ev.transcript } : null);
       },
       onState: setState,
       onDrop: () => setProvisional(null),
@@ -484,6 +493,37 @@ function useMeetingFollow(
     };
   }, [conversationId, qc]);
   return { state, reopen: () => follow.current?.reopen(), provisional };
+}
+
+/** A snapshot's provisional text with the transcript it was masked with (PR #293 r14). */
+export type StreamProvisional = { p: MeetingProvisional; transcript: MeetingTranscript };
+
+/**
+ * Whether the transcript the list shows is the one of the provisional text's own snapshot (PR #293 r14): the server
+ * masked the held words and the provisional text together, in that snapshot — beside any other transcript (a read of
+ * its own, the cache written by something else) the text is not shown; the next snapshot brings both again. Compared
+ * by content (the query cache keeps its own objects).
+ */
+export function sameSnapshot(
+  shown: MeetingTranscript | undefined,
+  own: MeetingTranscript | undefined,
+): boolean {
+  if (!shown || !own) return false;
+  return shown === own || JSON.stringify(shown) === JSON.stringify(own);
+}
+
+/**
+ * What the panel shows of a snapshot's provisional text (PR #293 r14): its text only beside its own snapshot's
+ * transcript (`own` — `sameSnapshot`), its off notice whatever the list; then `shownProvisional`'s rules.
+ */
+export function panelProvisional(
+  stream: StreamProvisional | null,
+  own: boolean,
+  v: Pick<MeetingView, "status"> | undefined,
+  mine: Pick<RecorderState, "phase"> | null,
+): { text: string; off: boolean } {
+  const p = stream?.p ?? null;
+  return shownProvisional(p && !own ? { text: "", ...(p.off ? { off: true } : {}) } : p, v, mine);
 }
 
 /**
@@ -818,7 +858,12 @@ export function MeetingPanel({
   // Whether there is a translation to hide: of what the list shows (r13).
   const shownTranslated = shownLines.some((l) => l.kind === "speech" && l.translation);
   // #286 stage 2: after the confirmed lines, dimmed — never translated, never from the translation's source.
-  const provisional = shownProvisional(live.provisional, v, mine);
+  // Only beside the transcript of its own snapshot (PR #293 r14); the off notice has no words — shown whatever the list.
+  const ownSnapshot = useMemo(
+    () => sameSnapshot(shown, live.provisional?.transcript),
+    [shown, live.provisional],
+  );
+  const provisional = panelProvisional(live.provisional, ownSnapshot, v, mine);
   const tv = v?.translation;
   // A language may be chosen while translating or off (its owner's own off), never once halted (RC1: for good here).
   const halted = tv?.halted ?? null;
@@ -1048,7 +1093,8 @@ export const followKey = (
     (l) => l.kind === "speech" && l.translation && "text" in l.translation,
   ).length;
   // #286 stage 2: the provisional text at the end too; the notice of lines turned off alone too (PR #293 r11).
-  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisional.length}:${provisionalOff ? 1 : 0}`;
+  // The provisional text itself (PR #293 r14): a replacement of the same length changes what is shown too.
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisionalOff ? 1 : 0}:${provisional}`;
 };
 
 export function Transcript({
