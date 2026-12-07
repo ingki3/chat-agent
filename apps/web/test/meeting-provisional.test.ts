@@ -10,7 +10,14 @@ import {
   type MeetingStreamEvent,
   type MeetingTranscript,
 } from "@agentlee/shared";
-import { followKey, shownProvisional, shownTranscript, Transcript } from "../src/meeting/Meeting.js";
+import {
+  followKey,
+  panelProvisional,
+  sameSnapshot,
+  shownProvisional,
+  shownTranscript,
+  Transcript,
+} from "../src/meeting/Meeting.js";
 import { shownText } from "./helpers/transcript-text.js";
 
 /**
@@ -129,4 +136,29 @@ it("the list follows the text as it changes (and the off notice alone); the tran
   expect(followKey(lines, "", true)).not.toBe(followKey(lines, "", false));
   // The transcript shown (and adopted for translations) has no place for it.
   expect(JSON.stringify(shownTranscript(transcript, null, true))).not.toContain("provisional");
+});
+
+it("PR #293 r14: the text only beside its own snapshot's transcript (a read of its own: hidden until the next snapshot); the off notice whatever the list", () => {
+  const stream = { p: { text: "잠정" }, transcript };
+  const rec = { status: "recording" } as const;
+  // Its own snapshot (the same object, or the cache's copy of it).
+  expect(sameSnapshot(transcript, transcript)).toBe(true);
+  expect(sameSnapshot(JSON.parse(JSON.stringify(transcript)) as MeetingTranscript, transcript)).toBe(true);
+  expect(panelProvisional(stream, true, rec, null)).toEqual({ text: "잠정", off: false });
+  // Another transcript (a read of its own, the held words masked otherwise): not with it.
+  const read: MeetingTranscript = { ...transcript, liveTail: [{ seq: 1, index: 0, text: "앞말" }] };
+  expect(sameSnapshot(read, transcript)).toBe(false);
+  expect(sameSnapshot(undefined, transcript)).toBe(false);
+  expect(panelProvisional(stream, false, rec, null)).toEqual({ text: "", off: false });
+  // The off notice has no words: shown beside any list.
+  expect(panelProvisional({ p: { text: "", off: true }, transcript }, false, rec, null)).toEqual({
+    text: "",
+    off: true,
+  });
+  expect(panelProvisional(null, false, rec, null)).toEqual({ text: "", off: false });
+});
+
+it("PR #293 r14 P3: a replacement of the same length is followed too", () => {
+  const lines = meetingLines(transcript);
+  expect(followKey(lines, "가 나 다 라")).not.toBe(followKey(lines, "가\n나\n다\n라"));
 });

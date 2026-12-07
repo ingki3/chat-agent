@@ -1,7 +1,13 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { meetingLines, type MeetingStreamEvent } from "@agentlee/shared";
-import { shownProvisional, Transcript } from "../../src/meeting/Meeting.js";
+import {
+  panelProvisional,
+  sameSnapshot,
+  shownProvisional,
+  Transcript,
+  type StreamProvisional,
+} from "../../src/meeting/Meeting.js";
 
 const decode = (s: string) =>
   s
@@ -21,10 +27,25 @@ const PRE_WRAP = /(<span class="meeting-provisional-text"[^>]*>)([^<]*)(<\/span>
  * too (the importer mocks `src/Sidebar.js`, as the web tests do).
  */
 export function shownText(ev: MeetingStreamEvent): string {
-  const p = shownProvisional(ev.provisional ?? null, ev.view, null);
+  return render(ev.transcript, shownProvisional(ev.provisional ?? null, ev.view, null));
+}
+
+/**
+ * The panel's list as it decides it (PR #293 r14): the transcript it shows (`shown` — a snapshot's, or a read of its
+ * own), and the provisional text of the stream's last snapshot only beside that snapshot's own transcript.
+ */
+export function panelText(
+  view: MeetingStreamEvent["view"],
+  shown: MeetingStreamEvent["transcript"],
+  stream: StreamProvisional | null,
+): string {
+  return render(shown, panelProvisional(stream, sameSnapshot(shown, stream?.transcript), view, null));
+}
+
+function render(transcript: MeetingStreamEvent["transcript"], p: { text: string; off: boolean }): string {
   const html = renderToStaticMarkup(
     createElement(Transcript, {
-      lines: meetingLines(ev.transcript),
+      lines: meetingLines(transcript),
       provisional: p.text,
       provisionalOff: p.off,
       head: "",

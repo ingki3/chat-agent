@@ -16,9 +16,9 @@ import { defaultScript, FakeRuntime, typedText } from "../src/runtime/fake.js";
 import type { ModelCapability } from "../src/runtime/adapter.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { closers, piece, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
-import type { MeetingLimits } from "../src/meetings/service.js";
+import { cutShown, type MeetingLimits } from "../src/meetings/service.js";
 // The page's own transcript list, rendered (PR #293 r10): what a reader sees of an event.
-import { shownText } from "../../web/test/helpers/transcript-text.js";
+import { panelText, shownText } from "../../web/test/helpers/transcript-text.js";
 
 vi.mock("../../web/src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
 
@@ -677,5 +677,72 @@ describe("replan 3 (RT8): the shown text is the masked text — every case of th
     const cut = await shown([longer], { values: [] });
     expect(cut.ev.provisional!.text).toHaveLength(2000);
     expect(cut.ev.provisional!.text.endsWith("끝말")).toBe(true);
+  });
+});
+
+describe("PR #293 r14", () => {
+  it("P1: the panel never mixes a read of its own with an earlier snapshot's provisional text — '받아쓰기 펼치기' then the read (translated or not)", async () => {
+    for (const translated of [true, false]) {
+      register("[743629]");
+      const rt = new FakeRuntime({
+        runTools: true,
+        models: MODELS,
+        script: (i, mem) => defaultScript(i, mem),
+      });
+      const t = await setup({ runtime: rt, translation: true, script: { texts: { 5: "앞말 [743629" } } });
+      const r = await t.api(
+        t.f.cookies.owner,
+        "POST",
+        "/api/meetings",
+        translated ? { targetLang: "en" } : {},
+      );
+      expect(r.statusCode, r.body).toBe(201);
+      const m = r.json<CreateMeetingResponse>();
+      const id = m.conversation.id;
+      await t.upload(m, 1, piece(SPEECH(5)));
+      await t.idle();
+      const s = await follow(t, id);
+      await t.speak(m, 2, 0, 4);
+      t.live.st.next = () => ["] 다음"];
+      await t.tick();
+      await t.tick();
+      await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ text: " 다음" }));
+      const ev = s.last().data as MeetingStreamEvent;
+      const stream = { p: ev.provisional!, transcript: ev.transcript };
+      // The stream's own snapshot: the held words and the text masked together.
+      const live = panelText(ev.view, ev.transcript, stream);
+      expect(live).toContain("앞말 [숨김]");
+      expect(live).toContain("받아쓰는 중…  다음");
+      expect(live).not.toContain("743629");
+      // 받아쓰기 펼치기 (a translated meeting reads the transcript itself), the read adopted: never the earlier
+      // snapshot's text beside it — and the read itself masks the held words as the stream does.
+      const read = await t.transcript(id);
+      expect(JSON.stringify(read)).not.toContain("743629");
+      const after = panelText(ev.view, read, stream);
+      expect(after, String(translated)).not.toContain("743629");
+      // A read that differs from the snapshot (a newer state): its provisional text is not shown with it.
+      const changed = { ...read, liveTail: (read.liveTail ?? []).map((l) => ({ ...l, text: `${l.text}!` })) };
+      const mixed = panelText(ev.view, changed, stream);
+      expect(mixed).not.toContain("받아쓰는 중…");
+      expect(mixed).not.toContain("743629");
+      while (closers.length) await closers.pop()!();
+    }
+  });
+
+  it("P3: the 2,000-character cut never falls inside a placeholder — the whole placeholder goes", () => {
+    const P = "[숨김]";
+    const tail = "a".repeat(1997);
+    for (const lead of ["", "x", "xy"]) {
+      const text = `${lead}${P} ${tail}`;
+      const cut = cutShown(text);
+      expect(cut.length).toBeLessThanOrEqual(2000);
+      expect(cut.startsWith(" ") || cut.startsWith(P)).toBe(true);
+      expect(cut).not.toMatch(/^[숨김\]]/);
+      expect(cut.endsWith(tail)).toBe(true);
+    }
+    // Exactly at a placeholder's start: kept whole.
+    const whole = `${"b".repeat(5)}${P}${"c".repeat(2000 - P.length)}`;
+    expect(cutShown(whole)).toBe(`${P}${"c".repeat(2000 - P.length)}`);
+    expect(cutShown("짧은 글")).toBe("짧은 글");
   });
 });
