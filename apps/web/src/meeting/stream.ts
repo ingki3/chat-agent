@@ -44,6 +44,11 @@ export type MeetingFollowDeps = {
   check: (signal: AbortSignal) => Promise<{ ok: true } | { ok: false; status?: number; error: unknown }>;
   onData: (ev: MeetingStreamEvent) => void;
   onState: (s: MeetingFollowState) => void;
+  /**
+   * The connection let go (#286 stage 2): every end of it — a reconnection, a refusal, `end`, `evicted`, the page going.
+   * What only the stream shows (the provisional lines) goes with it; a late event of it is dropped already.
+   */
+  onDrop?: () => void;
   onOpen?: () => void;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (t: unknown) => void;
@@ -113,6 +118,7 @@ export class MeetingFollow {
   /** The source closed, the pending timer and look gone; a late event or answer of them is dropped from now on. */
   private drop(): void {
     this.gen++;
+    this.deps.onDrop?.();
     this.source?.close();
     this.source = null;
     if (this.timer !== undefined) this.clearTimer(this.timer);

@@ -445,7 +445,7 @@ function useNow(on: boolean): number {
 function useMeetingFollow(
   conversationId: string,
   onSnapshot?: (t: MeetingTranscript) => void,
-): { state: MeetingFollowState; reopen: () => void } {
+): { state: MeetingFollowState; reopen: () => void; provisional: readonly string[] | null } {
   const qc = useQueryClient();
   // This panel's own subscription's snapshots (PR #289 r11 — the follower already drops another connection's).
   const snapshot = useRef(onSnapshot);
@@ -453,6 +453,9 @@ function useMeetingFollow(
     snapshot.current = onSnapshot;
   });
   const [state, setState] = useState<MeetingFollowState>({ phase: "connecting" });
+  // #286 stage 2: the provisional lines of this subscription's last snapshot — the stream's only (never the query cache
+  // or the translation's source); gone with the connection (`onDrop`).
+  const [provisional, setProvisional] = useState<readonly string[] | null>(null);
   const follow = useRef<MeetingFollow | null>(null);
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
@@ -464,8 +467,10 @@ function useMeetingFollow(
         qc.setQueryData(meetingKey(conversationId), ev.view);
         qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
         snapshot.current?.(ev.transcript);
+        setProvisional(ev.provisional?.lines.length ? ev.provisional.lines : null);
       },
       onState: setState,
+      onDrop: () => setProvisional(null),
       // The stream's own headers cannot be read: its server's build is asked for when it (re)connects (#262).
       onOpen: onStreamOpen,
     });
@@ -476,7 +481,21 @@ function useMeetingFollow(
       follow.current = null;
     };
   }, [conversationId, qc]);
-  return { state, reopen: () => follow.current?.reopen() };
+  return { state, reopen: () => follow.current?.reopen(), provisional };
+}
+
+/**
+ * The provisional lines the panel shows (#286 stage 2): the stream's, only while the meeting records — never once this
+ * tab's own recording is being finished (or ended), whatever comes late.
+ */
+export function shownProvisional(
+  lines: readonly string[] | null,
+  v: Pick<MeetingView, "status"> | undefined,
+  mine: Pick<RecorderState, "phase"> | null,
+): readonly string[] {
+  if (!lines?.length || v?.status !== "recording") return [];
+  if (mine && mine.phase !== "recording") return [];
+  return lines;
 }
 
 /** This tab's microphone level, read ten times a second while it records here (null: no meter to show). */
@@ -794,6 +813,8 @@ export function MeetingPanel({
   const shownLines = shown ? meetingLines(shown) : [];
   // Whether there is a translation to hide: of what the list shows (r13).
   const shownTranslated = shownLines.some((l) => l.kind === "speech" && l.translation);
+  // #286 stage 2: after the confirmed lines, dimmed — never translated, never from the translation's source.
+  const provisional = shownProvisional(live.provisional, v, mine);
   const tv = v?.translation;
   // A language may be chosen while translating or off (its owner's own off), never once halted (RC1: for good here).
   const halted = tv?.halted ?? null;
@@ -971,6 +992,7 @@ export function MeetingPanel({
       )}
       <Transcript
         lines={shownLines}
+        provisional={provisional}
         head={transcriptHead(v)}
         folded={folded}
         onFold={onFold}
@@ -1010,23 +1032,27 @@ export const atBottom = (el: { scrollHeight: number; scrollTop: number; clientHe
  * What changes when the list grows: its lines and the length of its last one — the newest words often lengthen the
  * line they belong to (review R10), not only add one.
  */
-export const followKey = (lines: readonly MeetingLine[]): string => {
+export const followKey = (lines: readonly MeetingLine[], provisional: readonly string[] = []): string => {
   const last = lines.at(-1);
   // #287: a translation coming under a line lengthens the list too.
   const translated = lines.filter(
     (l) => l.kind === "speech" && l.translation && "text" in l.translation,
   ).length;
-  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}`;
+  // #286 stage 2: the provisional lines at the end too.
+  const tail = provisional.reduce((n, l) => n + l.length, 0);
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisional.length}.${tail}`;
 };
 
-function Transcript({
+export function Transcript({
   lines,
+  provisional = [],
   head,
   folded,
   onFold,
   hideTranslation,
 }: {
   lines: readonly MeetingLine[];
+  provisional?: readonly string[];
   head: string;
   folded: boolean;
   onFold: () => void;
@@ -1034,7 +1060,7 @@ function Transcript({
 }) {
   const box = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const key = followKey(lines);
+  const key = followKey(lines, provisional);
   useLayoutEffect(() => {
     const el = box.current;
     if (el && follow.current) el.scrollTop = el.scrollHeight;
@@ -1065,7 +1091,9 @@ function Transcript({
             follow.current = atBottom(e.currentTarget);
           }}
         >
-          {lines.length === 0 && <p className="muted small">아직 받아쓴 내용이 없어요.</p>}
+          {lines.length === 0 && provisional.length === 0 && (
+            <p className="muted small">아직 받아쓴 내용이 없어요.</p>
+          )}
           {lines.map((l) =>
             l.kind === "speech" ? (
               <p key={l.id} className="meeting-line" data-testid="meeting-line">
@@ -1090,6 +1118,19 @@ function Transcript({
                 {meetingLineText(l)}
               </p>
             ),
+          )}
+          {/* #286 stage 2: what was just said, not confirmed yet — dimmed, after everything confirmed, in order (no
+              time: RT3); replaced by the confirmed lines as they come. */}
+          {provisional.length > 0 && (
+            <p className="meeting-line meeting-provisional" data-testid="meeting-provisional" aria-live="off">
+              <span className="meeting-provisional-label">받아쓰는 중…</span>{" "}
+              {provisional.map((t, i) => (
+                <span key={i} data-testid="meeting-provisional-line">
+                  {i ? " " : ""}
+                  {t}
+                </span>
+              ))}
+            </p>
           )}
         </div>
       )}
