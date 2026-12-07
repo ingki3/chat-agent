@@ -6,7 +6,8 @@
 # its own — this process never parses the uploaded container.
 #
 # stdin: one JSON object {packages, models: {stt, diarizer}, wav, language, diarize, threshold, minDuration,
-# mergeGap, fileBytes}. stdout: one JSON object (the report). File descriptors 1 and 2 point at /dev/null while the
+# mergeGap, fileBytes} — `language` null: Whisper detects it (회의록 모드's 자동 감지, #287). stdout: one JSON object (the
+# report; `stt.language` — the language Whisper used, an additive field). File descriptors 1 and 2 point at /dev/null while the
 # models run (libraries print progress and warnings), so nothing they write can mix with the report — or reach a
 # log: the report carries exception type names only, never messages (they may quote the audio's words).
 import json
@@ -62,7 +63,15 @@ def transcribe(job):
         text = str(s.get("text", "")).strip()
         if text:
             segments.append({"start": float(s["start"]), "end": float(s["end"]), "text": text})
-    return segments
+    return segments, language_of(out, job.get("language"))
+
+
+def language_of(out, asked):
+    # The language Whisper used: the one asked for, or the one it detected (a short code; nothing else is reported).
+    lang = getattr(out, "language", None) or asked
+    if isinstance(lang, str) and 0 < len(lang) <= 32:
+        return lang
+    return None
 
 
 def main():
@@ -85,7 +94,8 @@ def main():
     t1 = time.monotonic()
     if job.get("stt", True):
         try:
-            report["stt"] = {"ok": True, "segments": transcribe(job)}
+            segments, language = transcribe(job)
+            report["stt"] = {"ok": True, "segments": segments, "language": language}
         except BaseException as e:  # noqa: BLE001 — the server decides on the fallback
             report["stt"] = {"ok": False, "error": error_name(e)}
     report["seconds"] = {"diarization": round(t1 - t0, 3), "stt": round(time.monotonic() - t1, 3)}

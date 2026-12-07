@@ -103,6 +103,8 @@ describe("database", () => {
       "fork_items",
       "forks",
       "meeting_pieces",
+      "meeting_translation_targets",
+      "meeting_translations",
       "meetings",
       "memory_documents",
       "memory_item_sources",

@@ -18,6 +18,7 @@ import { loadConfig } from "../../src/config.js";
 import { createTestDb, type Db } from "../../src/db/client.js";
 import { readWavPcm, wavOf, RATE } from "../../src/meetings/pcm.js";
 import type { MeetingLimits } from "../../src/meetings/service.js";
+import type { TranslationLimits } from "../../src/meetings/translate.js";
 import { RuntimeRegistry } from "../../src/runtime/adapter.js";
 import { FakeRuntime } from "../../src/runtime/fake.js";
 import { createFamily, PW, type Family } from "./permission-matrix.js";
@@ -235,6 +236,8 @@ export type Opts = {
   recheckMs?: number;
   /** More of the app's options (e.g. an MCP server's overrides). */
   app?: Partial<Parameters<typeof buildApp>[1]>;
+  /** 실시간 번역 (#287): its batches' limits. */
+  translation?: Partial<TranslationLimits>;
 };
 
 export async function signInAgain(app: Awaited<ReturnType<typeof buildApp>>, f: Family): Promise<Family> {
@@ -276,6 +279,7 @@ export async function start(o: Opts = {}) {
       ...o.app,
       meetings: {
         ...(o.recheckMs ? { recheckMs: o.recheckMs } : {}),
+        ...(o.translation ? { translation: o.translation } : {}),
         runner: s.runner,
         state: o.state ?? AVAILABLE,
         start: true,

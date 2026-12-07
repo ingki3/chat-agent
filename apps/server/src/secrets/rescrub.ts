@@ -7,6 +7,7 @@ import type { Db } from "../db/client.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { TEXT_COLUMNS, type RescrubKind } from "./columns.js";
 import { maskMeeting } from "../meetings/redact.js";
+import { remaskTranslationRows } from "../meetings/translate.js";
 import {
   CLEANUP_PENDING_KEY,
   COMPACTED_KEY,
@@ -103,7 +104,14 @@ export const RESCRUB_TABLES: readonly Table[] = (() => {
     const [table, name] = key.split(".") as [string, string];
     // Run events go per run (a stream), extracted file text per file (its units in document order, #48).
     // A meeting's words per meeting, in speech order (#273): a secret said across two pieces is found whole.
-    if (table === "run_events" || table === "file_segments" || table === "meeting_pieces") continue;
+    // A meeting's translations per meeting too (#287): joined in line order, a value split over two lines is found.
+    if (
+      table === "run_events" ||
+      table === "file_segments" ||
+      table === "meeting_pieces" ||
+      table === "meeting_translations"
+    )
+      continue;
     byTable.set(table, [...(byTable.get(table) ?? []), { name, kind: rule.rescrub }]);
   }
   return [...byTable].map(([table, columns]) => ({ table, columns, ...DERIVED[table] }));
@@ -452,9 +460,9 @@ export class StoredRescrub {
         }
       });
       const texts = parsed.flatMap((segs) => segs.map((x) => (typeof x.text === "string" ? x.text : "")));
-      if (!texts.length || !knownMasks(texts.join(""), { tail: true, all: true, registry: look }).length)
-        return false;
-      const clean = maskMeeting(texts, undefined, this.registry).stored;
+      const hit =
+        texts.length > 0 && knownMasks(texts.join(""), { tail: true, all: true, registry: look }).length > 0;
+      const clean = hit ? maskMeeting(texts, undefined, this.registry).stored : texts;
       let i = 0;
       let changed = false;
       let version: number | undefined;
@@ -480,6 +488,16 @@ export class StoredRescrub {
           .run(JSON.stringify(next), bump(), r.id);
         changed = true;
       });
+      // #287: its translations too, joined in line order (no row is removed here — that needs the meeting service).
+      const seqs = remaskTranslationRows(sql, meetingId, this.registry, look);
+      if (seqs.length) {
+        const v = bump();
+        const ph = seqs.map(() => "?").join(",");
+        sql
+          .prepare(`update meeting_pieces set version = ? where meeting_id = ? and seq in (${ph})`)
+          .run(v, meetingId, ...seqs);
+        changed = true;
+      }
       if (changed) markPending(sql);
       return changed;
     })();

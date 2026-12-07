@@ -124,12 +124,115 @@ export const MEETING_CODES = [
   "meeting_minutes_missing",
   /** 회의록 다시 만들기 for a meeting whose minutes are done, or that was stopped or is still recording. */
   "meeting_minutes_conflict",
+  /**
+   * 실시간 번역 (#287): why translation cannot be turned on — the meeting's runtime is not Claude, Haiku 5.5 is not
+   * allowed for this user on that connection, there is no usable Claude connection — or (`…_unavailable`) any of them
+   * when a request asked for it.
+   */
+  "meeting_translation_runtime",
+  "meeting_translation_model",
+  "meeting_translation_connection",
+  "meeting_translation_unavailable",
+  /** A translation batch failed (the runtime, its answer) — retried a few times, then the lines say 번역 실패. */
+  "meeting_translation_failed",
+  /** Claude Haiku 5.5 is at its usage limit on the meeting's connection: nothing is sent until it passes. */
+  "meeting_translation_limited",
 ] as const;
 export type MeetingCode = (typeof MEETING_CODES)[number];
 
 /** `POST /api/meetings/:id/stop`: why the page stopped (the reasons a page may give). */
 export const STOP_REASONS = ["upload_failed", "mic_lost", "user"] as const;
 export const StopMeetingRequest = z.object({ reason: z.enum(STOP_REASONS).default("user") }).strict();
+
+// ---- 실시간 번역 (#287) ----
+
+/** The meeting's source language (fixed at the start): Whisper's `language`, or `auto` (detected per unit). */
+export const MEETING_SOURCE_LANGS = ["ko", "en", "ja", "zh", "auto"] as const;
+export const MeetingSourceLang = z.enum(MEETING_SOURCE_LANGS);
+export type MeetingSourceLang = z.infer<typeof MeetingSourceLang>;
+/** What a meeting's confirmed lines may be translated into (null: off — the default). */
+export const MEETING_TARGET_LANGS = ["ko", "en", "ja", "zh"] as const;
+export const MeetingTargetLang = z.enum(MEETING_TARGET_LANGS);
+export type MeetingTargetLang = z.infer<typeof MeetingTargetLang>;
+/** The languages' names on screen. */
+export const MEETING_LANG_TEXT: Record<MeetingSourceLang, string> = {
+  ko: "한국어",
+  en: "영어",
+  ja: "일본어",
+  zh: "중국어",
+  auto: "자동 감지",
+};
+/**
+ * The one translation model (확정 사항 1): Claude Haiku 5.5 on the meeting's own Claude connection — never another
+ * connection, OpenRouter or a local model.
+ */
+export const MEETING_TRANSLATION_MODEL = "claude-haiku-5-5";
+/** Why translation cannot be turned on (a fixed code), on screen. */
+export const MEETING_TRANSLATION_TEXT: Record<string, string> = {
+  meeting_translation_runtime: "번역은 Claude 런타임으로 진행하는 회의에서만 쓸 수 있어요.",
+  meeting_translation_model: "이 계정은 Claude Haiku 5.5를 쓸 수 없어 번역을 켤 수 없어요.",
+  meeting_translation_connection:
+    "번역에 쓸 Claude 연결이 없거나 바뀌어 번역할 수 없어요. 다른 연결로 바꿔 보내지 않아요.",
+  meeting_translation_unavailable: "지금은 번역을 켤 수 없어요.",
+  meeting_translation_limited: "Claude Haiku 5.5 사용 한도에 도달했어요. 한도가 풀리면 다시 번역해요.",
+};
+/** RC1: shown with a halted meeting's reason — its translation never comes back in it. */
+export const MEETING_TRANSLATION_HALTED = "이 회의에서는 다시 켤 수 없어요. 새 회의에서 번역을 켜 주세요.";
+/** Why a meeting's translation halted — the halts that are not the translation's own codes (RC1, RD6). */
+const MEETING_TRANSLATION_HALT_TEXT: Record<string, string> = {
+  meeting_interrupted: "서버가 다시 시작되어 번역이 멈췄어요.",
+  meeting_switched_off: "관리자가 회의록 모드를 꺼서 번역이 멈췄어요.",
+  meeting_not_allowed: "회의록 권한이 없어져 번역이 멈췄어요.",
+};
+/** Why a meeting's translation halted, on screen (RC1, RD6): its own code's text, else this. */
+export const meetingTranslationHaltText = (code: string): string =>
+  MEETING_TRANSLATION_TEXT[code] ?? MEETING_TRANSLATION_HALT_TEXT[code] ?? "번역이 멈췄어요.";
+/** The one line shown with the translation choice (확정 사항 1, T3). */
+export const MEETING_TRANSLATION_NOTICE =
+  "번역을 켜면 대본이 지금 선택된 Claude 연결로 전송돼요. 한 번 보낸 대본은 되돌릴 수 없어요.";
+
+/** Whether translation can be turned on (and why not, a fixed code). */
+export const MeetingTranslationAccess = z.object({
+  available: z.boolean(),
+  reason: z.string().nullable(),
+});
+export type MeetingTranslationAccess = z.infer<typeof MeetingTranslationAccess>;
+
+/**
+ * A confirmed line's translation as shown under it (a display field — never in the model's input): its text, or
+ * `pending` (번역 중 — still to come in this process) / `failed` (번역 실패 — after its retries). Lines that are not
+ * translated (off, the same language as the source, a meeting no longer translated) have none.
+ */
+export const MeetingLineTranslation = z.union([
+  z.object({ lang: MeetingTargetLang, text: z.string() }),
+  z.object({ lang: MeetingTargetLang, state: z.enum(["pending", "failed"]) }),
+]);
+export type MeetingLineTranslation = z.infer<typeof MeetingLineTranslation>;
+
+/** A meeting's translation settings and state (`MeetingView.translation`). */
+export const MeetingTranslationView = MeetingTranslationAccess.extend({
+  sourceLang: MeetingSourceLang,
+  /** The target now (null: off) — a change applies from the next line on. */
+  targetLang: MeetingTargetLang.nullable(),
+  /** Lines are still being translated in this process (the live stream stays open for them after the end). */
+  active: z.boolean(),
+  /** Why its translation is halted (a fixed code), or null — for good in this meeting (RC1). */
+  halted: z.string().nullable().optional(),
+});
+export type MeetingTranslationView = z.infer<typeof MeetingTranslationView>;
+
+/** `GET /api/meetings?…` (#287): the new-conversation chip's current choice (all optional) for `translation`. */
+export const MeetingTranslationAccessQuery = z
+  .object({
+    runtime: z.enum(["claude-code", "codex"]).optional(),
+    model: z.string().min(1).max(100).optional(),
+    effort: z.string().min(1).max(20).optional(),
+    useShared: z.enum(["0", "1", "true", "false"]).optional(),
+  })
+  .strict();
+
+/** `PUT /api/meetings/:id/translation`: the target from the next line on (null: off). Recording or finishing only. */
+export const SetMeetingTranslationRequest = z.object({ targetLang: MeetingTargetLang.nullable() }).strict();
 
 /** `GET /api/meetings`: whether this user may start one now, and the recorder's settings. */
 export const MeetingsState = z.object({
@@ -141,6 +244,8 @@ export const MeetingsState = z.object({
   maxSeconds: z.number().int().positive(),
   /** This user's meeting still recording, if any. */
   open: z.object({ conversationId: z.string() }).nullable(),
+  /** 실시간 번역 (#287): whether a Claude meeting of this user could be translated (Haiku 5.5 on its connection). */
+  translation: MeetingTranslationAccess.optional(),
 });
 export type MeetingsState = z.infer<typeof MeetingsState>;
 
@@ -189,6 +294,8 @@ export const MeetingView = z.object({
   minutes: z
     .object({ runId: z.string().nullable(), artifactId: z.string().nullable(), attempt: z.number().int() })
     .optional(),
+  /** 실시간 번역 (#287): the languages, whether it can be turned on now, whether lines are still translated. */
+  translation: MeetingTranslationView.optional(),
 });
 export type MeetingView = z.infer<typeof MeetingView>;
 
@@ -198,6 +305,8 @@ export const MeetingSegment = z.object({
   text: z.string(),
   /** Provisional speaker number (0-based; shown as 화자 n+1), null while not known. */
   speaker: z.number().int().nullable(),
+  /** 실시간 번역 (#287): shown under the line (the page's only — never the tool's, the note's or the minutes'). */
+  translation: MeetingLineTranslation.optional(),
 });
 export type MeetingSegment = z.infer<typeof MeetingSegment>;
 
@@ -224,8 +333,14 @@ export const MeetingTranscript = z.object({
 });
 export type MeetingTranscript = z.infer<typeof MeetingTranscript>;
 
-/** `POST /api/meetings`. */
-export const CreateMeetingRequest = z.object({ settings: ChangeSettingsRequest.optional() }).strict();
+/** `POST /api/meetings` (#287: the source language, fixed; the translation target, off unless chosen). */
+export const CreateMeetingRequest = z
+  .object({
+    settings: ChangeSettingsRequest.optional(),
+    sourceLang: MeetingSourceLang.optional(),
+    targetLang: MeetingTargetLang.nullable().optional(),
+  })
+  .strict();
 export const CreateMeetingResponse = z.object({
   conversation: Conversation,
   meeting: MeetingView,
@@ -276,6 +391,7 @@ export const MEETING_ERRORS: Record<string, string> = {
   meeting_too_long: "회의가 2시간을 넘었어요.",
   meeting_private: "회의 대화는 본인만 볼 수 있어요. 완성된 회의록만 공유할 수 있어요.",
   meeting_minutes_conflict: "지금은 회의록을 다시 만들 수 없어요. 화면을 새로 고쳐 보세요.",
+  ...MEETING_TRANSLATION_TEXT,
 };
 
 /** What a piece's or a meeting's code means on screen. */
@@ -368,6 +484,8 @@ export type MeetingLine =
       startMs: number;
       speaker: number | null;
       text: string;
+      /** 실시간 번역 (#287): the page's display field (`meetingLineText` never reads it). */
+      translation?: MeetingLineTranslation | undefined;
     }
   | { kind: "gap" | "tail"; id: string; seq: number; index: number; code: string | null };
 
@@ -386,7 +504,18 @@ export function meetingLines(t: Pick<MeetingTranscript, "pieces" | "liveTail">):
       const id = `${p.seq}.${index}`;
       const text = s.text + (live.get(id) ?? "");
       return text
-        ? [{ kind: "speech", id, seq: p.seq, index, startMs: s.startMs, speaker: s.speaker, text }]
+        ? [
+            {
+              kind: "speech",
+              id,
+              seq: p.seq,
+              index,
+              startMs: s.startMs,
+              speaker: s.speaker,
+              text,
+              ...(s.translation ? { translation: s.translation } : {}),
+            },
+          ]
         : [];
     });
     if (p.errorCode)
