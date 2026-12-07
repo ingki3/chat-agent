@@ -40,7 +40,7 @@ import {
   type Source,
   type SourceMode,
 } from "./capture.js";
-import { MeetingFollow, viewCheck, type MeetingFollowPhase, type MeetingFollowState } from "./stream.js";
+import { MeetingFollow, viewCheck, type MeetingFollowState } from "./stream.js";
 
 /**
  * 회의록 모드 on screen (#273, desktop Chrome): the start button of the new-conversation screen, and the meeting
@@ -554,25 +554,25 @@ export function endText(
 }
 
 /**
- * Where a meeting panel's translations come from (PR #289 r9 P1-2, r10, r11) — never the shared transcript cache
- * (other reads and writes race in it): only (a) this panel's own subscription's snapshots, or (b) a read of its own
- * started after an action that shows translations (the panel opened, or — the subscription no longer live — the
- * transcript unfolded or '번역 보이기' pressed). A read applies only while it is the latest one and no snapshot of the
- * subscription came after it started (the stream is newer then).
+ * What a translated meeting's panel shows (PR #289 r9 P1-2, r10, r11, r12) — never the shared transcript cache's
+ * translations (other reads and writes race in it): a transcript adopted whole (its words, held words and
+ * translations) from (a) this panel's own subscription's snapshot, or (b) a read of its own, started after every
+ * action that shows it (the panel opened, the transcript unfolded, '번역 보이기' pressed — whatever the stream's
+ * state). A read is adopted only while it is the latest one and no snapshot of the subscription came after it began
+ * (the stream is newer then). Until one is adopted, the shared cache's words show without translations.
  */
 export type TranslationSource = {
-  /** What the translations are read from (null: none yet — none shown). */
+  /** The transcript adopted (null: none yet — the cache's words without translations). */
   source: MeetingTranscript | null;
-  /** The latest read asked for (its own number); `pending`: it has not answered yet. */
-  nonce: number;
+  /** The latest read asked for; `snaps`: this subscription's snapshots applied when it began. */
   pending: { nonce: number; snaps: number } | null;
   /** Snapshots of this panel's subscription applied so far. */
   snaps: number;
 };
-export const TRANSLATION_SOURCE: TranslationSource = { source: null, nonce: 0, pending: null, snaps: 0 };
+export const TRANSLATION_SOURCE: TranslationSource = { source: null, pending: null, snaps: 0 };
 export type TranslationSourceEvent =
   | { type: "snapshot"; transcript: MeetingTranscript }
-  | { type: "reveal" }
+  | { type: "reveal"; nonce: number }
   | { type: "read"; nonce: number; transcript: MeetingTranscript }
   | { type: "readFailed"; nonce: number };
 export function translationSourceReducer(s: TranslationSource, e: TranslationSourceEvent): TranslationSource {
@@ -580,10 +580,10 @@ export function translationSourceReducer(s: TranslationSource, e: TranslationSou
     case "snapshot":
       return { ...s, source: e.transcript, snaps: s.snaps + 1 };
     case "reveal":
-      // Nothing shown until the read made for it answers (or the subscription sends a snapshot).
-      return { ...s, source: null, nonce: s.nonce + 1, pending: { nonce: s.nonce + 1, snaps: s.snaps } };
+      // Nothing adopted until the read made for it answers (or the subscription sends a snapshot).
+      return { ...s, source: null, pending: { nonce: e.nonce, snaps: s.snaps } };
     case "read":
-      if (!s.pending || s.pending.nonce !== e.nonce || s.nonce !== e.nonce) return s;
+      if (s.pending?.nonce !== e.nonce) return s;
       // A snapshot came after the read began: the stream is newer — the read is dropped.
       if (s.snaps !== s.pending.snaps) return { ...s, pending: null };
       return { ...s, source: e.transcript, pending: null };
@@ -591,35 +591,32 @@ export function translationSourceReducer(s: TranslationSource, e: TranslationSou
       return s.pending?.nonce === e.nonce ? { ...s, pending: null } : s;
   }
 }
-/**
- * An action that shows translations ('받아쓰기 펼치기', '번역 보이기') needs a read of its own: the meeting has
- * translations and its subscription is not live (ended, evicted, refused, retrying, connecting — its snapshots no
- * longer, or not yet, keep them current). A meeting never translated reads nothing more.
- */
-export const translationRevealNeedsRead = (phase: MeetingFollowPhase, withTranslations: boolean): boolean =>
-  withTranslations && phase !== "live";
+/** Every read's own number, for the whole page (r12: a panel mounted again never reuses an earlier read's key). */
+let translationReads = 0;
+export const nextTranslationRead = (): number => ++translationReads;
 /** A translation read's own query key — never the shared transcript's (an in-flight read is never reused). */
 export const translationReadKey = (id: string, nonce: number) =>
   ["meeting-translation-read", id, nonce] as const;
-/** The transcript's lines, with each line's translation taken from `source` only (none without it). */
-export function withTranslationsOf(
-  t: MeetingTranscript,
+/**
+ * The transcript the list shows: a meeting never translated — the shared cache as it is; a translated one — the
+ * adopted transcript whole, or (none adopted yet) the cache's words without any translation.
+ */
+export function shownTranscript(
+  cache: MeetingTranscript | undefined,
   source: MeetingTranscript | null,
-): MeetingTranscript {
-  const tr = new Map<string, MeetingTranscript["pieces"][number]["segments"][number]["translation"]>();
-  for (const p of source?.pieces ?? [])
-    p.segments.forEach((x, i) => {
-      if (x.translation) tr.set(`${p.seq}.${i}`, x.translation);
-    });
+  withTranslations: boolean,
+): MeetingTranscript | undefined {
+  if (!withTranslations) return cache;
+  if (source) return source;
+  if (!cache) return undefined;
   return {
-    ...t,
-    pieces: t.pieces.map((p) => ({
+    ...cache,
+    pieces: cache.pieces.map((p) => ({
       ...p,
-      segments: p.segments.map((x, i) => {
+      segments: p.segments.map((x) => {
         const { translation: _t, ...rest } = x;
         void _t;
-        const own = tr.get(`${p.seq}.${i}`);
-        return own ? { ...rest, translation: own } : rest;
+        return rest;
       }),
     })),
   };
@@ -675,15 +672,16 @@ export function MeetingPanel({
   const [hideTranslation, toggleTranslation] = useHideTranslation();
   const [changing, setChanging] = useState(false);
   const qc = useQueryClient();
-  // PR #289 r9 P1-2, r10, r11: translations come only from this panel's own source (`TranslationSource`) — its
-  // subscription's snapshots, or a read of its own after an action that shows them; never the shared cache.
+  // PR #289 r9 P1-2, r10–r12: a translated meeting shows only a transcript this panel adopted (`TranslationSource`) —
+  // its subscription's snapshot, or a read of its own after every action that shows it; never the shared cache's.
   const withTranslations =
     (v?.translation?.targetLang ?? null) !== null ||
     !!transcript.data?.pieces.some((p) => p.segments.some((x) => x.translation)) ||
     !!tr.source?.pieces.some((p) => p.segments.some((x) => x.translation));
   const reveal = () => {
-    const nonce = tr.nonce + 1;
-    dispatchTr({ type: "reveal" });
+    if (!withTranslations) return;
+    const nonce = nextTranslationRead();
+    dispatchTr({ type: "reveal", nonce });
     void qc
       .fetchQuery({
         queryKey: translationReadKey(conversationId, nonce),
@@ -696,21 +694,21 @@ export function MeetingPanel({
         () => dispatchTr({ type: "readFailed", nonce }),
       );
   };
-  // The panel opened: a read of its own — unless the subscription's snapshot comes first.
+  // The panel opened: a read of its own (a translated meeting — known from what this page holds).
   const opened = useRef(false);
   useEffect(() => {
-    if (opened.current || !withTranslations || tr.source || tr.snaps) return;
+    if (opened.current || !withTranslations) return;
     opened.current = true;
     reveal();
   });
-  const translationHidden = hideTranslation || !tr.source;
-  // Shown again once the subscription is no longer live ('번역 보이기', '받아쓰기 펼치기'): a read of its own first.
+  const translationHidden = hideTranslation;
+  // '번역 보이기' and '받아쓰기 펼치기': each a read of its own, whatever the stream's state (r12).
   const onToggleTranslation = () => {
-    if (hideTranslation && translationRevealNeedsRead(live.state.phase, withTranslations)) reveal();
+    if (hideTranslation) reveal();
     toggleTranslation();
   };
   const onFold = () => {
-    if (folded && translationRevealNeedsRead(live.state.phase, withTranslations)) reveal();
+    if (folded) reveal();
     setFolded((f) => !f);
   };
   // The minutes followed as any reply (PR #278 replan RP2): whenever their state differs from the one last applied —
@@ -782,7 +780,8 @@ export function MeetingPanel({
   };
   const lines = transcript.data ? meetingLines(transcript.data) : [];
   // What the transcript list shows: the words from the shared cache, each translation from this panel's source only.
-  const shownLines = transcript.data ? meetingLines(withTranslationsOf(transcript.data, tr.source)) : [];
+  const shown = shownTranscript(transcript.data, tr.source, withTranslations);
+  const shownLines = shown ? meetingLines(shown) : [];
   const tv = v?.translation;
   // A language may be chosen while translating or off (its owner's own off), never once halted (RC1: for good here).
   const halted = tv?.halted ?? null;
