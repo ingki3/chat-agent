@@ -81,4 +81,25 @@ describe("openSse", () => {
     res.emit("drain");
     expect(onDrain).toHaveBeenCalledTimes(1);
   });
+
+  it("PR #293 r10: its opening comment goes through the same write — refused, the stream starts blocked; the drain asks for its first state", () => {
+    vi.useFakeTimers();
+    const { reply, res } = fakeReply();
+    res.ok = false;
+    const onDrain = vi.fn();
+    const s = openSse(reply, { heartbeatMs: 100, onDrain });
+    expect(res.chunks).toEqual([": open\n\n"]);
+    expect(s.blocked).toBe(true);
+    vi.advanceTimersByTime(500);
+    expect(res.chunks).toEqual([": open\n\n"]);
+    res.ok = true;
+    res.emit("drain");
+    expect(s.blocked).toBe(false);
+    expect(onDrain).toHaveBeenCalledTimes(1);
+    s.close();
+    // Without `onDrain` it is not blocked by it.
+    const other = fakeReply();
+    other.res.ok = false;
+    expect(openSse(other.reply, { heartbeatMs: 100 }).blocked).toBe(false);
+  });
 });

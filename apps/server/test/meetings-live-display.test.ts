@@ -16,6 +16,11 @@ import { defaultScript, FakeRuntime, typedText } from "../src/runtime/fake.js";
 import type { ModelCapability } from "../src/runtime/adapter.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { closers, piece, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
+import type { MeetingLimits } from "../src/meetings/service.js";
+// The page's own transcript list, rendered (PR #293 r10): what a reader sees of an event.
+import { shownText } from "../../web/test/helpers/transcript-text.js";
+
+vi.mock("../../web/src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -80,7 +85,13 @@ function speech(ms: number, amp = 3000): Buffer {
 
 /** The provisional worker, scripted: every call answers `next()`'s lines (one segment each) — never a process. */
 function fakeLive() {
-  const st = { next: (): string[] => ["잠정"], calls: 0, langs: [] as (string | null)[] };
+  const st = {
+    next: (): string[] => ["잠정"],
+    calls: 0,
+    langs: [] as (string | null)[],
+    /** Every call fails (its budget passed) while set. */
+    fail: false,
+  };
   const factory: LiveWorkerFactory = ({ gen }) => {
     let up = false;
     return {
@@ -92,6 +103,10 @@ function fakeLive() {
       async request(_wav: string, language: string | null): Promise<LiveAnswer> {
         st.calls++;
         st.langs.push(language);
+        if (st.fail) {
+          up = false;
+          return { ok: false, code: "timeout" };
+        }
         const lines = st.next();
         return {
           ok: true,
@@ -116,7 +131,7 @@ function register(value: string) {
 }
 
 /** A page following the meeting: the events as they come (a real HTTP connection). */
-async function follow(t: App, id: string) {
+async function follow(t: App, id: string, o: { wait?: boolean } = {}) {
   if (!t.app.server.listening) await t.app.listen({ host: "127.0.0.1", port: 0 });
   const port = (t.app.server.address() as AddressInfo).port;
   const events: Ev[] = [];
@@ -154,7 +169,7 @@ async function follow(t: App, id: string) {
   closers.push(() => req.destroy());
   await vi.waitFor(() => expect(status).toBe(200));
   const meetings = () => events.filter((e) => e.event === "meeting");
-  await vi.waitFor(() => expect(meetings().length).toBeGreaterThan(0));
+  if (o.wait !== false) await vi.waitFor(() => expect(meetings().length).toBeGreaterThan(0));
   return {
     meetings,
     last: () => meetings().at(-1)!,
@@ -165,11 +180,18 @@ async function follow(t: App, id: string) {
 }
 
 async function setup(
-  o: { script?: Script; runtime?: FakeRuntime; translation?: boolean; recheckMs?: number } = {},
+  o: {
+    script?: Script;
+    runtime?: FakeRuntime;
+    translation?: boolean;
+    recheckMs?: number;
+    limits?: Partial<MeetingLimits>;
+  } = {},
 ) {
   const live = fakeLive();
   const t = await start({
     liveWorker: live.factory,
+    ...(o.limits ? { limits: o.limits } : {}),
     ...(o.script ? { script: o.script } : {}),
     ...(o.runtime ? { runtime: o.runtime } : {}),
     ...(o.translation ? { translation: { backoffMs: 0 } } : {}),
@@ -473,5 +495,102 @@ describe("#286 stage 2 (Q7): a stream whose writes are refused", () => {
     await vi.waitFor(() => expect(s.closed()).toBe(true));
     expect(s.meetings().length).toBe(sent);
     expect(s.raw()).not.toContain("거절뒤");
+  });
+});
+
+describe("PR #293 r10", () => {
+  it("P1: a value split between two lines is masked as they are shown (joined by a space) — the rendered list never holds it", async () => {
+    register("violet tulip");
+    register("amber-fox 77");
+    const t = await setup();
+    const m = await t.create();
+    const s = await follow(t, m.conversation.id);
+    await t.speak(m, 1, 0, 4);
+    t.live.st.next = () => ["violet", "tulip"];
+    await t.tick();
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines).toHaveLength(2));
+    let text = shownText(s.last().data as MeetingStreamEvent);
+    expect(text).toContain("받아쓰는 중…");
+    expect(text).toContain("[숨김]");
+    for (const part of ["violet", "tulip"]) expect(text).not.toContain(part);
+    // Words around it stay; a value with its own space split at it, in three lines.
+    await t.speak(m, 1, 4, 1);
+    t.live.st.next = () => ["회의 시작 amber-fox", "77", "다음 안건"];
+    await t.tick();
+    await vi.waitFor(() => expect(provisionalOf(s.last())?.lines[0]).toMatch(/^회의 시작 /));
+    text = shownText(s.last().data as MeetingStreamEvent);
+    expect(text).toContain("회의 시작 [숨김]");
+    expect(text).toContain("다음 안건");
+    expect(text).not.toContain("amber-fox");
+    expect(text).not.toMatch(/\b77\b/);
+    expect(s.raw()).not.toContain("amber-fox");
+    expect(s.raw()).not.toContain("violet");
+  });
+
+  it("P2: the voice permission taken back — the next snapshot has no provisional line (before any tick); the confirmed words stay", async () => {
+    const t = await setup();
+    const m = await t.create();
+    const id = m.conversation.id;
+    await t.upload(m, 1, piece(SPEECH(5)));
+    await t.idle();
+    await t.speak(m, 2, 0, 4);
+    t.live.st.next = () => ["회수전잠정"];
+    await t.tick();
+    await t.tick();
+    expect(t.svc.snapshot(id, { provisional: true })?.provisional).toEqual({ lines: ["회수전잠정"] });
+    const r = await t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.owner.id}/skills`, {
+      skills: ["python-scratchpad"],
+    });
+    expect(r.statusCode, r.body).toBe(200);
+    // No tick yet: the lines are still in memory, but never in what is read now.
+    const snap = t.svc.snapshot(id, { provisional: true })!;
+    expect(snap.provisional).toBeNull();
+    expect(JSON.stringify(snap)).not.toContain("회수전잠정");
+    expect(JSON.stringify(snap.transcript)).toContain("말5");
+  });
+
+  it("P3: lines off after failures in a row — the stream says so (`off`), with no line; the recording goes on", async () => {
+    const t = await setup({ limits: { pieceSeconds: 600 } });
+    const m = await t.create();
+    const s = await follow(t, m.conversation.id);
+    t.live.st.fail = true;
+    let from = 0;
+    // Each try after its backoff (2 → 4 → 8 → 16 s).
+    for (const wait of [0, 2001, 4001, 8001, 16_001]) {
+      t.clock.t += wait;
+      await t.speak(m, 1, from, 2);
+      from += 2;
+      await t.tick();
+      await t.tick();
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    expect(t.log.join("")).toContain("meeting.live_off");
+    await vi.waitFor(() => expect(provisionalOf(s.last())).toEqual({ lines: [], off: true }));
+    expect(shownText(s.last().data as MeetingStreamEvent)).toContain(
+      "실시간 표시가 멈췄어요. 녹음과 받아쓰기는 계속돼요.",
+    );
+    expect((s.last().data as MeetingStreamEvent).view.status).toBe("recording");
+    // Over: nothing of it.
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${m.conversation.id}/stop`, { reason: "user" });
+    expect(t.svc.snapshot(m.conversation.id, { provisional: true })?.provisional).toBeNull();
+  });
+
+  it("P3: a stream whose very first write is refused reads nothing until its drain — then the reader is checked and the first state sent", async () => {
+    const t = await setup();
+    const m = await t.create();
+    const reads = vi.spyOn(t.svc, "snapshot");
+    const checks = vi.spyOn(t.svc, "readableBy");
+    sseCtl.block = true;
+    const s = await follow(t, m.conversation.id, { wait: false });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(s.meetings()).toHaveLength(0);
+    expect(reads).not.toHaveBeenCalled();
+    sseCtl.block = false;
+    const before = checks.mock.calls.length;
+    sseCtl.drains.at(-1)!();
+    await vi.waitFor(() => expect(s.meetings()).toHaveLength(1));
+    expect(checks.mock.calls.length).toBeGreaterThan(before);
+    expect(reads).toHaveBeenCalledTimes(1);
   });
 });

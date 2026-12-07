@@ -1,7 +1,13 @@
 import { expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { meetingLines, type MeetingTranscript } from "@agentlee/shared";
+import {
+  MEETING_PROVISIONAL_JOIN,
+  MEETING_PROVISIONAL_OFF_TEXT,
+  meetingLines,
+  meetingProvisionalText,
+  type MeetingTranscript,
+} from "@agentlee/shared";
 import { followKey, shownProvisional, shownTranscript, Transcript } from "../src/meeting/Meeting.js";
 
 /**
@@ -68,15 +74,48 @@ it("shown dimmed after every confirmed line, in order, with '받아쓰는 중…
 });
 
 it("only while the meeting records, and never once this tab's own recording is being finished (or over)", () => {
-  const lines = ["잠정"];
-  expect(shownProvisional(lines, { status: "recording" }, null)).toEqual(lines);
-  expect(shownProvisional(lines, { status: "recording" }, { phase: "recording" })).toEqual(lines);
+  const p = { lines: ["잠정"] };
+  const shown = { lines: ["잠정"], off: false };
+  const none = { lines: [], off: false };
+  expect(shownProvisional(p, { status: "recording" }, null)).toEqual(shown);
+  expect(shownProvisional(p, { status: "recording" }, { phase: "recording" })).toEqual(shown);
   for (const phase of ["finishing", "done", "failed"] as const)
-    expect(shownProvisional(lines, { status: "recording" }, { phase }), phase).toEqual([]);
+    expect(shownProvisional(p, { status: "recording" }, { phase }), phase).toEqual(none);
   for (const status of ["finishing", "finalizing", "stopped", "done"] as const)
-    expect(shownProvisional(lines, { status }, null), status).toEqual([]);
-  expect(shownProvisional(null, { status: "recording" }, null)).toEqual([]);
-  expect(shownProvisional(lines, undefined, null)).toEqual([]);
+    expect(shownProvisional(p, { status }, null), status).toEqual(none);
+  expect(shownProvisional(null, { status: "recording" }, null)).toEqual(none);
+  expect(shownProvisional(p, undefined, null)).toEqual(none);
+});
+
+it("PR #293 r10 P3: lines off for this meeting (too many failures) — said so while it records, the recording going on", () => {
+  const off = { lines: [], off: true };
+  expect(shownProvisional(off, { status: "recording" }, null)).toEqual({ lines: [], off: true });
+  expect(shownProvisional(off, { status: "recording" }, { phase: "finishing" })).toEqual({
+    lines: [],
+    off: false,
+  });
+  expect(shownProvisional(off, { status: "stopped" }, null)).toEqual({ lines: [], off: false });
+  const html = renderToStaticMarkup(
+    createElement(Transcript, {
+      lines: meetingLines(transcript),
+      provisional: [],
+      provisionalOff: true,
+      head: "",
+      folded: false,
+      onFold: () => undefined,
+      hideTranslation: false,
+    }),
+  );
+  expect(html).toContain('data-testid="meeting-provisional-off"');
+  expect(html).toContain(MEETING_PROVISIONAL_OFF_TEXT);
+  expect(render([])).not.toContain("meeting-provisional-off");
+});
+
+it("PR #293 r10 P1: the lines are shown joined by the one shared join (what the server masks in that form)", () => {
+  const html = render(["violet", "tulip"]);
+  const text = html.replace(/<[^>]+>/g, "");
+  expect(text).toContain(`violet${MEETING_PROVISIONAL_JOIN}tulip`);
+  expect(meetingProvisionalText(["violet", "tulip"])).toBe(`violet${MEETING_PROVISIONAL_JOIN}tulip`);
 });
 
 it("the list follows them as they change; the translation's source is the transcript alone", () => {

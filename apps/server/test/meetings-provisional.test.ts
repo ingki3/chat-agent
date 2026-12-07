@@ -325,6 +325,36 @@ describe("the output filter (RT5)", () => {
     expect(HALLUCINATED_PHRASES).toContain("다음 영상에서 만나요");
   });
 
+  it("PR #293 r10: another writing judged for every fixed source language — its own sentence, a mixed one, another script only", () => {
+    const S = (text: string) => ({ start: 0, end: 1, text });
+    const table: [string, string, string, string][] = [
+      // language, its own sentence, mixed (its own with a foreign word), only another script
+      ["ko", "회의를 시작합니다", "새 이름은 さくら입니다", "Привет всем"],
+      ["en", "Let us begin the review", "the 会议 notes are ready", "Привет всем"],
+      ["ja", "会議を始めます", "API キーを変えました", "회의를 시작합니다"],
+      ["zh", "我们开始开会", "API 密钥已更换", "회의를 시작합니다"],
+    ];
+    for (const [lang, own, mixed, other] of table) {
+      expect(hallucinated(own, lang), `${lang} own`).toBe(false);
+      expect(hallucinated(mixed, lang), `${lang} mixed`).toBe(false);
+      expect(hallucinated(other, lang), `${lang} other`).toBe(true);
+      // In one answer: the other script's segment alone goes.
+      expect(
+        filterAnswer([S(own), S(other), S(mixed)], lang).segments.map((x) => x.text),
+        lang,
+      ).toEqual([own, mixed]);
+    }
+    // Latin is every fixed language's own too (names, terms); kana is not Chinese; Han alone is Japanese.
+    expect(hallucinated("OK", "ja")).toBe(false);
+    expect(hallucinated("OK", "zh")).toBe(false);
+    expect(hallucinated("ありがとう", "zh")).toBe(true);
+    expect(hallucinated("会议", "ja")).toBe(false);
+    expect(hallucinated("会議", "en")).toBe(true);
+    // `auto` (detected): never judged by script.
+    for (const other of ["Привет всем", "회의를 시작합니다", "会議を始めます"])
+      expect(hallucinated(other, null), other).toBe(false);
+  });
+
   it("PR #293 r4: a phrase repeated any number of times is still only that phrase (100, 101, 1000)", () => {
     for (const n of [100, 101, 1000])
       expect(hallucinated("감사합니다. ".repeat(n), "ko"), String(n)).toBe(true);
