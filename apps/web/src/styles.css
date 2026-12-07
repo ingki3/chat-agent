@@ -2136,6 +2136,39 @@ fieldset.plain {
 .meeting-source input:disabled + b {
   color: var(--muted);
 }
+/* #287: the source language and the translation, chosen at the start. */
+.meeting-langs {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 12px;
+}
+.meeting-langs legend {
+  padding: 0;
+  margin-bottom: 2px;
+  font-weight: 600;
+  width: 100%;
+  text-align: center;
+}
+.meeting-langs p {
+  flex-basis: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.meeting-translation-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 6px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .meeting {
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -2290,4 +2323,28 @@ fieldset.plain {
   background: var(--chip);
   border-radius: 999px;
   padding: 1px 7px;
+}
+/* #287: a line's translation, muted under the original. */
+/* #286 stage 2: the provisional lines — dimmed, after the confirmed transcript. */
+.meeting-provisional {
+  color: var(--muted);
+  opacity: 0.75;
+}
+.meeting-provisional-label {
+  font-size: 12px;
+}
+/* Replan 3 (RT8): the server's provisional text drawn exactly as it masked it — no space folded. */
+.meeting-provisional-text {
+  white-space: pre-wrap;
+}
+.meeting-translation {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.meeting-translation.pending,
+.meeting-translation.failed {
+  font-style: italic;
+  font-size: 12px;
 }

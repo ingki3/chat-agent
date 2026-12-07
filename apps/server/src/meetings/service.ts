@@ -10,16 +10,23 @@ import {
   MEETING_MAX_PIECES,
   MEETING_OPEN,
   MEETING_STREAMS_PER_MEETING,
+  MEETING_LIVE,
+  meetingProvisionalText,
+  MEETING_LIVE_LOG_CODES,
+  type MeetingLiveCode,
   type MeetingStreamEvent,
   type ChatSettings,
   type MeetingCode,
   type MeetingPieceStatus,
   type MeetingsState,
+  type MeetingSourceLang,
+  type MeetingTargetLang,
   type MeetingTranscript,
+  type MeetingTranslationAccess,
   type MeetingView,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
-import { artifacts, meetingPieces, meetings } from "../db/schema.js";
+import { artifacts, meetingPieces, meetings, meetingTranslationTargets } from "../db/schema.js";
 import type { SettingsStore } from "../db/settings-store.js";
 import type { ConversationRow, ConversationStore } from "../conversations/store.js";
 import type { AudioState } from "../audio/packages.js";
@@ -38,14 +45,33 @@ import {
   type RunManager,
   type RunRow,
 } from "../runtime/runs.js";
-import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
-import { maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
+import { maskHeldAndShown, maskMeeting, maskStream, renderHeld, type Held, type Write } from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wavOf } from "./pcm.js";
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
+import {
+  maskReturned,
+  MeetingTranslator,
+  touchMeeting,
+  revokeAll,
+  type Approval,
+  type TranslationDeps,
+  type TranslationLine,
+} from "./translate.js";
+import {
+  LIVE,
+  LiveGate,
+  LiveTail,
+  PIECE_SAMPLES_MAX,
+  type FrameResult,
+  type LivePlan,
+  type LiveTicket,
+} from "./provisional.js";
+import type { LiveAnswer, LiveWorker, LiveWorkerFactory } from "./live-worker.js";
 import {
   answerMeetingTool,
   MEETING_NOTE_FAILED,
@@ -96,7 +122,7 @@ export type PieceRow = typeof meetingPieces.$inferSelect;
 
 export class MeetingRefusal extends Error {
   constructor(
-    readonly code: MeetingCode | "not_found",
+    readonly code: MeetingCode | MeetingLiveCode | "not_found",
     readonly status: number,
     readonly extra: Record<string, unknown> = {},
   ) {
@@ -147,6 +173,8 @@ export type MeetingLimits = {
   /** Free space a new meeting needs, and an upload. */
   createFreeBytes: number;
   uploadFreeBytes: number;
+  /** #286: how often a provisional line is tried (never queued). */
+  liveTickMs: number;
 };
 
 const DEFAULT_LIMITS: MeetingLimits = {
@@ -158,6 +186,7 @@ const DEFAULT_LIMITS: MeetingLimits = {
   stepTimeoutMs: 5 * 60_000,
   createFreeBytes: AUDIO_LIMITS.minFreeBytes,
   uploadFreeBytes: 512 * 1024 * 1024,
+  liveTickMs: LIVE.tickMs,
 };
 
 export type MeetingServiceOptions = {
@@ -188,7 +217,42 @@ export type MeetingServiceOptions = {
    * marker is set in that transaction and this asks for the checkpoint after it (`StoredRescrub.cleanup`).
    */
   cleanup?: () => void;
+  /**
+   * 실시간 번역 (#287): the meeting's Claude adapter, the run check (Haiku on its connection), usage and the one-off
+   * sessions' forgetting. Without it no meeting is translated (translation is never available).
+   */
+  translation?: TranslationDeps;
+  /**
+   * #286: the resident provisional worker of each generation (`sandboxedLiveWorker`; tests a fake). Without it no
+   * provisional line is made and the live route refuses (`meeting_live_off`).
+   */
+  liveWorker?: LiveWorkerFactory;
 };
+
+/**
+ * The provisional text shown at most this long (replan 3, RT8: the limit is the shown text's, after it was masked —
+ * nothing is cut before): its newest words kept, never half a surrogate pair or half a placeholder. Exported for tests.
+ */
+export function cutShown(text: string, max = MEETING_LIMITS.segmentChars): string {
+  if (text.length <= max) return text;
+  let at = text.length - max;
+  const c = text.charCodeAt(at);
+  if (c >= 0xdc00 && c <= 0xdfff) at++;
+  // Never inside a mask's placeholder (PR #293 r14): cut there, the whole placeholder goes with what is cut.
+  const n = KNOWN_PLACEHOLDER.length;
+  for (let i = text.indexOf(KNOWN_PLACEHOLDER, Math.max(0, at - n + 1)); i >= 0 && i < at;) {
+    if (i + n > at) {
+      at = i + n;
+      break;
+    }
+    i = text.indexOf(KNOWN_PLACEHOLDER, i + 1);
+  }
+  return text.slice(at);
+}
+
+/** Whisper's `language` for a meeting's words (#287): its source language, none (detected) under `auto`. */
+const sttLanguage = (m: Pick<MeetingRow, "sourceLang">): string | null =>
+  m.sourceLang === "auto" ? null : m.sourceLang;
 
 /** What a meeting's end needs of the notifications (`NotificationService`). */
 export type MeetingNotifier = {
@@ -218,7 +282,7 @@ const TITLE_TIME = new Intl.DateTimeFormat("ko-KR", {
   hourCycle: "h23",
 });
 
-type Segment = { start: number; end: number; text: string; speaker: number | null };
+type Segment = { start: number; end: number; text: string; speaker: number | null; lang?: string };
 /** A piece with its place on the meeting's timeline (from the scan). */
 type Placed = PieceRow & { at: number };
 type Job =
@@ -252,6 +316,20 @@ type PendingEnd = StopEnd | FinishEnd;
  * other phase never hides it.
  */
 type Ends = { stop?: StopEnd; finish?: FinishEnd };
+
+/**
+ * #286: the provisional step holding the slot — the worker's start (and warm-up) or one call. `dropped`: its answer is
+ * not shown (it gave way to confirmed work, or its meeting's lines were discarded); `yieldedAt`: when confirmed work
+ * came (the wait until the slot is free again is logged).
+ */
+type LiveRun = {
+  meetingId: string;
+  kind: "start" | "call";
+  dropped: boolean;
+  yieldedAt?: number;
+  /** Told when confirmed work comes (a start then waits at most the budget for its `ready`). */
+  onYield?: () => void;
+};
 
 /** Which step a job is (the same step picked again right after it ended is left to the next tick). */
 const jobKey = (job: Job | FinalJob) =>
@@ -343,6 +421,29 @@ function probePcm(file: string): PcmFile | undefined {
     return undefined;
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/** #286: all of `buf` written to `fd` (a short write goes on from where it stopped). Exported for the tests. */
+export function writeAll(
+  fd: number,
+  buf: Buffer,
+  write: (fd: number, b: Buffer, offset: number, length: number) => number = fs.writeSync,
+): void {
+  for (let at = 0; at < buf.length;) {
+    const n = write(fd, buf, at, buf.length - at);
+    if (n <= 0) throw new Error("short write");
+    at += n;
+  }
+}
+
+/** #286: a tail's WAV removed (true when it is gone). Never throws. */
+function removeWav(file: string): boolean {
+  try {
+    fs.rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -474,12 +575,71 @@ export class MeetingService {
   private readonly followers = new Map<string, MeetingFollower[]>();
   /** A change told to a meeting's followers within 50 ms of the first one (one read for a burst). */
   private readonly toTell = new Map<string, NodeJS.Timeout>();
+  /** 실시간 번역 (#287): its own jobs, apart from the audio slot and the conversation's runs. */
+  private readonly translator: MeetingTranslator | undefined;
+
+  // ---- #286: provisional lines (memory only, never stored or logged) ----
+  /** Per recording meeting, its live tail (PCM since the last commit, its provisional lines). */
+  private readonly liveTails = new Map<string, LiveTail>();
+  /** The live frames' budgets (rates, concurrency, memory). */
+  private readonly liveGate: LiveGate;
+  private liveTimer: NodeJS.Timeout | undefined;
+  /** The resident worker (one on the server) and its generation's folder (the sweep leaves it while it is there). */
+  private liveWorker: LiveWorker | undefined;
+  private liveDir: string | undefined;
+  private liveGen = 0;
+  /**
+   * A worker being stopped: `liveStopped` once its stop answered (its exit seen or its deadline passed — the slot waits
+   * for that), `liveStopping` until its exit was really seen (no next generation, its folder kept — PR #293 r1).
+   */
+  private liveStopped: Promise<void> | undefined;
+  private liveStopping: Promise<void> | undefined;
+  /** When confirmed work first came while a provisional step held the slot (logged when that work starts). */
+  private liveYieldAt: number | undefined;
+  /** Meetings whose provisional lines are off (`LIVE.maxFailures` in a row): their recording goes on. */
+  private readonly liveOff = new Set<string>();
+  /** The provisional step holding the slot, if any. */
+  private liveRun: LiveRun | undefined;
+  private liveReq = 0;
+  /** The window the call under way holds (its bytes count against the live memory). */
+  private liveCallBytes = 0;
+  /** Tails' WAVs whose removal failed: removed again before the next call (PR #293 r4). */
+  private readonly liveLeftWavs = new Set<string>();
 
   constructor(private readonly o: MeetingServiceOptions) {
     this.limits = { ...DEFAULT_LIMITS, ...o.limits };
     this.now = o.now ?? Date.now;
+    // Every live buffer, and the window a call holds (its copy, written to the WAV without another one — PR #293 r4).
+    this.liveGate = new LiveGate(this.now, () => {
+      let n = this.liveCallBytes;
+      for (const t of this.liveTails.values()) n += t.bytes();
+      return n;
+    });
     o.conversations.onDeleted((c) => this.deleted(c));
     this.offRegistered = (o.registry ?? knownSecrets).onRegistered(() => this.registered());
+    this.translator = o.translation
+      ? new MeetingTranslator(
+          {
+            db: o.db,
+            now: this.now,
+            log: o.log,
+            registry: o.registry ?? knownSecrets,
+            get: (id) => this.get(id),
+            boot: this.boot,
+            lines: (id) => this.translationLines(id),
+            enabled: () => o.switch.enabled(),
+            active: (userId) => !o.active || o.active(userId),
+            // Its meetings' own permission (a permission taken back stops the translation too — T4).
+            allowed: (userId) => o.allowed(userId),
+            halted: (id) => this.translationHalted(id),
+            bootPending: () => this.bootPending(),
+            bump: (id) => this.bump(id),
+            changed: (id) => this.changed(id),
+            cleanup: () => o.cleanup?.(),
+          },
+          o.translation,
+        )
+      : undefined;
   }
 
   /**
@@ -511,6 +671,12 @@ export class MeetingService {
     this.o.switch.set(on);
     if (on) return;
     this.closeFollowers();
+    // #287: every translation batch stopped (its answer never stored); no meeting is translated any more.
+    // RB2: every meeting ever translated halted for good (whatever its minutes' state), then its work stopped.
+    this.translator?.haltAll("meeting_switched_off");
+    this.translator?.dropAll();
+    // #286 (Q8): every provisional line and buffer gone, the worker stopped.
+    this.liveGuard(() => this.liveDiscardAll());
     // RE2: before reading anything, the minutes runs this process began are stopped, and the step under way — so
     // nothing more is made while the switch is off, whatever the database answers next.
     for (const runId of this.liveMinutes.values()) void this.o.runs?.interrupt(runId).catch(() => undefined);
@@ -552,11 +718,36 @@ export class MeetingService {
     return this.get(r.conversationId)?.ownerId === r.userId;
   }
 
-  /** The whole state at one moment (review R1): the view and the whole transcript, masked at this read. */
-  snapshot(conversationId: string): MeetingStreamEvent | undefined {
+  /**
+   * The whole state at one moment (review R1): the view and the whole transcript, masked at this read. `original`
+   * (#287): without the translations — what the model reads (the tool, the turn's note) is the original only.
+   * `provisional` (#286 stage 2 — the live stream only, never with `original`): the provisional text of a recording
+   * meeting too (null: none) — its lines joined by `MEETING_PROVISIONAL_JOIN`, the one string the page draws (replan 3,
+   * RT8) — masked by itself and after its held words (Q6), and last in the order shown (RC2).
+   */
+  snapshot(
+    conversationId: string,
+    o: { original?: boolean; provisional?: boolean } = {},
+  ): MeetingStreamEvent | undefined {
     const view = this.view(conversationId);
-    const transcript = view && this.transcript(conversationId);
-    return view && transcript ? { view, transcript } : undefined;
+    if (!view) return undefined;
+    const withLines = o.provisional === true && !o.original;
+    const live =
+      withLines && view.status === "recording"
+        ? this.provisionalLines(conversationId)
+        : { lines: [], off: false };
+    const read = this.readTranscript(conversationId, undefined, {
+      translations: !o.original,
+      ...(withLines ? { provisional: meetingProvisionalText(live.lines) } : {}),
+    });
+    if (!read) return undefined;
+    // Off after too many failures (PR #293 r10): said so — the recording goes on.
+    const provisional = read.provisional
+      ? { text: read.provisional }
+      : live.off
+        ? { text: "", off: true }
+        : null;
+    return { view, transcript: read.transcript, ...(withLines ? { provisional } : {}) };
   }
 
   /**
@@ -568,7 +759,7 @@ export class MeetingService {
     try {
       // Left out only when the reader is refused; a check that cannot be made is a failed read (review r1 P2).
       if (!this.readableBy(r)) return undefined;
-      const snap = this.snapshot(r.conversationId);
+      const snap = this.snapshot(r.conversationId, { original: true });
       if (!snap) throw new Error("meeting gone");
       return meetingNote(snap.view, snap.transcript);
     } catch (e) {
@@ -604,7 +795,7 @@ export class MeetingService {
     }
     let snap: MeetingStreamEvent | undefined;
     try {
-      snap = this.snapshot(r.conversationId);
+      snap = this.snapshot(r.conversationId, { original: true });
     } catch {
       return { ok: false, code: "meeting_unavailable" };
     }
@@ -689,7 +880,7 @@ export class MeetingService {
     return undefined;
   }
 
-  state(userId: string): MeetingsState {
+  state(userId: string, settings: ChatSettings | null = null): MeetingsState {
     // The same verdict as the routes': the start's judgement first, then this user's refusal.
     const reason = this.bootPending() ? "meeting_unavailable" : (this.refusal(userId) ?? null);
     const open = this.o.db
@@ -703,7 +894,51 @@ export class MeetingService {
       pieceSeconds: this.limits.pieceSeconds,
       maxSeconds: MEETING_LIMITS.maxSeconds,
       open: open ? { conversationId: open.id } : null,
+      // #287: whether a Claude meeting of this user could be translated (the page's choice; checked again at the start).
+      translation: this.translator?.accessView(userId, settings) ?? {
+        available: false,
+        reason: "meeting_translation_unavailable",
+      },
     };
+  }
+
+  /** #287 (PR #289 r2): whether a meeting with these run settings (the chip's choice) could be translated. */
+  translationAccess(userId: string, settings: ChatSettings | null): MeetingTranslationAccess {
+    return (
+      this.translator?.accessView(userId, settings) ?? {
+        available: false,
+        reason: "meeting_translation_unavailable",
+      }
+    );
+  }
+
+  /**
+   * #287: why this user's meeting with these run settings cannot be translated (a fixed code), or undefined. Without
+   * the translation's dependencies: never available.
+   */
+  translationRefusal(userId: string, settings: ChatSettings | null): MeetingCode | undefined {
+    const p = this.translationPin(userId, { settings });
+    return "code" in p ? p.code : undefined;
+  }
+
+  /**
+   * #287 (PR #289 RF1): the pin given when translation is turned on — the Claude connection the meeting's settings
+   * select now (its conversation's, else the start settings, or the settings it is about to be made with) and its
+   * credential version, with Haiku allowed there and no limit — or why it cannot be turned on.
+   */
+  private translationPin(
+    userId: string,
+    where: { conversationId?: string; settings?: ChatSettings | null },
+  ): Approval | { code: MeetingCode } {
+    if (!this.translator) return { code: "meeting_translation_unavailable" };
+    try {
+      const a = this.translator.access(userId, where);
+      return a.ok
+        ? { connectionId: a.connectionId, credentialVersion: a.connectionVersion }
+        : { code: a.code };
+    } catch {
+      return { code: "meeting_translation_unavailable" };
+    }
   }
 
   get(conversationId: string): MeetingRow | undefined {
@@ -714,9 +949,23 @@ export class MeetingService {
   create(
     userId: string,
     start: { settings: ChatSettings | null; fallback: boolean; limitedUntil?: number | undefined },
+    langs: {
+      sourceLang?: MeetingSourceLang | undefined;
+      targetLang?: MeetingTargetLang | null | undefined;
+    } = {},
   ): { conversation: ConversationRow; meeting: MeetingRow; token: string } {
     const no = this.refusal(userId);
     if (no) throw new MeetingRefusal(no, no === "meeting_unavailable" ? 503 : 403);
+    const sourceLang = langs.sourceLang ?? "ko";
+    const targetLang = langs.targetLang ?? null;
+    // #287 (확정 사항 1): translation asked for only where it can run — the meeting's Claude connection and Haiku;
+    // that connection is pinned (P1): every batch goes on it or not at all.
+    let pin: Approval | undefined;
+    if (targetLang !== null) {
+      const p = this.translationPin(userId, { settings: start.settings });
+      if ("code" in p) throw new MeetingRefusal(p.code, 409);
+      pin = p;
+    }
     if ((this.o.freeBytes ?? freeBytes)(this.o.dataDir) < this.limits.createFreeBytes)
       throw new MeetingRefusal("meeting_disk_full", 507);
     const token = crypto.randomBytes(24).toString("base64url");
@@ -760,11 +1009,33 @@ export class MeetingService {
           boot: this.boot,
           createdAt: t,
           updatedAt: t,
+          sourceLang,
+          targetLang,
+          translationPinned: pin !== undefined,
+          translationConnectionId: pin?.connectionId ?? null,
+          translationCredentialVersion: pin?.credentialVersion ?? null,
+          translationHalted: null,
         };
         this.o.db.insert(meetings).values(meeting).run();
+        // The target from the first line on (T5).
+        if (targetLang !== null)
+          this.o.db
+            .insert(meetingTranslationTargets)
+            .values({
+              meetingId: conversation.id,
+              fromSeq: 0,
+              fromIndex: 0,
+              targetLang,
+              // Its lines go where the approval given now says, or not at all (PR #289 RA2).
+              connectionId: pin?.connectionId ?? null,
+              credentialVersion: pin?.credentialVersion ?? null,
+              createdAt: t,
+            })
+            .run();
         return { conversation, meeting };
       })
       .immediate();
+    if (targetLang !== null) this.translator?.activate(made.conversation.id);
     logEvent(this.o.log, "info", "meeting.started", { userId, conversationId: made.conversation.id });
     return { ...made, token };
   }
@@ -870,6 +1141,15 @@ export class MeetingService {
       errorCode: m.errorCode,
       finalPass: m.finalPass,
       minutes: { runId: m.minutesRunId, artifactId: m.minutesArtifactId, attempt: m.minutesAttempt },
+      translation: {
+        sourceLang: m.sourceLang,
+        targetLang: m.targetLang ?? null,
+        ...(this.translator?.meetingAccessView(m) ?? {
+          available: false,
+          reason: "meeting_translation_unavailable",
+        }),
+        active: this.translator?.isActive(conversationId) ?? false,
+      },
     };
   }
 
@@ -877,46 +1157,296 @@ export class MeetingService {
    * The pieces changed after `since` (all without it). The words are scrubbed again as one text in order — a
    * secret registered after they were stored, or said across two pieces, never leaves.
    */
-  transcript(conversationId: string, since?: number): MeetingTranscript | undefined {
-    const m = this.get(conversationId);
-    if (!m) return undefined;
-    const rows = this.pieces(conversationId);
-    const all: Segment[] = rows.flatMap((r) => r.segments ?? []);
-    // (c) of meetings/redact.ts: the stored words and the held ones masked as one text at every read — a database
-    // step that failed or is still to come never shows anything plain.
-    const masked = maskMeeting(
-      all.map((s) => s.text),
-      this.held.get(conversationId),
-    );
-    const clean = masked.stored;
+  transcript(
+    conversationId: string,
+    since?: number,
+    o: { translations?: boolean } = {},
+  ): MeetingTranscript | undefined {
+    return this.readTranscript(conversationId, since, o)?.transcript;
+  }
+
+  /**
+   * `transcript`, and the provisional text given (the live stream's only, #286 stage 2) as it is shown: masked by itself
+   * and after the held words (Q6, replan 3 RT8 — `maskHeldAndShown`), cut to its limit, then last in the shown order's
+   * one mask (RC2). None given: none, and the transcript exactly as without it.
+   */
+  private readTranscript(
+    conversationId: string,
+    since: number | undefined,
+    o: { translations?: boolean; provisional?: string },
+  ): { transcript: MeetingTranscript; provisional: string } | undefined {
+    // Every other read masks the held words as the stream does (PR #293 r14): after the provisional text there is now
+    // (never returned) — so a read of its own beside a snapshot never shows a held word the stream hid with it.
+    const shownText = o.provisional;
+    const maskWith =
+      shownText ??
+      (this.liveTails.size ? meetingProvisionalText(this.provisionalLines(conversationId).lines) : "");
+    const read = this.readMasked(conversationId, maskWith);
+    if (!read) return undefined;
+    const { m, rows, clean, liveTail } = read;
+    let provisional = shownText === undefined ? "" : read.provisional;
+    // #287: each line's translation (a display field — the page's only).
+    const shown =
+      o.translations !== false && this.translator
+        ? this.translator.display(m, this.linesOf(m, rows, clean, liveTail))
+        : undefined;
     let i = 0;
     const pieces = rows.map((r) => ({
       seq: r.seq,
       status: r.status,
       version: r.version,
       errorCode: r.errorCode,
-      segments: (r.segments ?? []).map((s) => ({
-        startMs: s.start,
-        endMs: s.end,
-        text: clean[i++]!,
-        speaker: s.speaker,
-      })),
+      segments: (r.segments ?? []).map((s, index) => {
+        const translation = r.status === "done" ? shown?.get(`${r.seq}.${index}`) : undefined;
+        return {
+          startMs: s.start,
+          endMs: s.end,
+          text: clean[i++]!,
+          speaker: s.speaker,
+          ...(translation ? { translation } : {}),
+        };
+      }),
     }));
-    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned).
+    // RE1: a meeting ever translated is read whole — `?since=` ignored (masking in the order shown crosses pieces:
+    // no version kept per piece could say which ones a new mask falls on). Never translated: incremental (RB4).
+    const whole = m.translationPinned || m.targetLang !== null;
+    const returned = pieces
+      .filter((p) => whole || since === undefined || p.version > since)
+      .map(({ version: _v, ...p }) => {
+        void _v;
+        return p;
+      });
+    // RB4, RC2: what is returned, masked as it is returned and in the order it is shown — each line's words, its held
+    // words, then its translation — joined as one text, masked once, the ranges mapped back to each field: pieces left
+    // out by `since` never let two returned texts complete a known value, and a value split between a line's end and
+    // its translation's start (or the next line's) is found whole.
+    const slots: {
+      seq: number;
+      index: number;
+      kind: number;
+      get: () => string;
+      set: (t: string) => void;
+    }[] = [];
+    for (const p of returned)
+      p.segments.forEach((x, index) => {
+        slots.push({ seq: p.seq, index, kind: 0, get: () => x.text, set: (t) => (x.text = t) });
+        const tr = x.translation;
+        if (tr && "text" in tr)
+          slots.push({ seq: p.seq, index, kind: 2, get: () => tr.text, set: (t) => (tr.text = t) });
+      });
+    for (const l of liveTail)
+      slots.push({ seq: l.seq, index: l.index, kind: 1, get: () => l.text, set: (t) => (l.text = t) });
+    // #286 stage 2: the provisional text is shown after everything confirmed — last.
+    if (provisional)
+      slots.push({ seq: Infinity, index: 0, kind: 3, get: () => provisional, set: (t) => (provisional = t) });
+    slots.sort((a, b) => a.seq - b.seq || a.index - b.index || a.kind - b.kind);
+    const shownTexts = maskReturned(
+      slots.map((x) => x.get()),
+      this.o.registry ?? knownSecrets,
+    );
+    slots.forEach((x, k) => x.set(shownTexts[k]!));
+    return { transcript: { version: m.transcriptVersion, liveTail, pieces: returned }, provisional };
+  }
+
+  /**
+   * The stored words and the held ones masked as one text at this read — (c) of meetings/redact.ts: a database step
+   * that failed or is still to come never shows anything plain. The held words with the segment each belongs to.
+   */
+  private readMasked(
+    conversationId: string,
+    provisional = "",
+  ):
+    | {
+        m: MeetingRow;
+        rows: PieceRow[];
+        clean: string[];
+        liveTail: { seq: number; index: number; text: string }[];
+        provisional: string;
+      }
+    | undefined {
+    const m = this.get(conversationId);
+    if (!m) return undefined;
+    const rows = this.pieces(conversationId);
+    const all: Segment[] = rows.flatMap((r) => r.segments ?? []);
+    const masked = maskMeeting(
+      all.map((s) => s.text),
+      this.held.get(conversationId),
+    );
+    // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned). With the
+    // provisional text (#286 stage 2 — the one string the page draws, as it is: replan 3, RT8): `knownMasks` on it
+    // alone and on the held words' raw text followed by it (Q6), nothing else (`maskHeldAndShown`); then cut to its
+    // limit.
+    const registry = this.o.registry ?? knownSecrets;
+    let rendered: Write[];
+    let shown = "";
+    if (provisional) {
+      const r = maskHeldAndShown(masked.held, provisional, registry);
+      rendered = r.held;
+      shown = cutShown(r.shown);
+    } else rendered = renderHeld(masked.held);
     const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
-    const liveTail = renderHeld(masked.held).flatMap((w) =>
+    const liveTail = rendered.flatMap((w) =>
       seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
     );
     return {
-      version: m.transcriptVersion,
+      m,
+      rows,
+      clean: masked.stored,
       liveTail,
-      pieces: pieces
-        .filter((p) => since === undefined || p.version > since)
-        .map(({ version: _v, ...p }) => {
-          void _v;
-          return p;
-        }),
+      provisional: shown,
     };
+  }
+
+  /**
+   * #287: the lines as the translator reads them (the page's speech lines — `meetingLines`' — in order): masked at
+   * this read, whether any of their words is still held, their language.
+   */
+  private linesOf(
+    m: MeetingRow,
+    rows: readonly PieceRow[],
+    clean: readonly string[],
+    liveTail: readonly { seq: number; index: number; text: string }[],
+  ): TranslationLine[] {
+    const held = new Map(liveTail.map((l) => [`${l.seq}.${l.index}`, l.text]));
+    const out: TranslationLine[] = [];
+    let i = 0;
+    for (const r of rows)
+      for (const [index, s] of (r.segments ?? []).entries()) {
+        const stored = clean[i++]!;
+        if (r.status !== "done") continue;
+        const tail = held.get(`${r.seq}.${index}`);
+        const text = stored + (tail ?? "");
+        if (!text) continue;
+        out.push({
+          seq: r.seq,
+          index,
+          text,
+          released: tail === undefined,
+          lang: m.sourceLang === "auto" ? (s.lang ?? null) : m.sourceLang,
+        });
+      }
+    return out;
+  }
+
+  /** #287: the translator's read of a meeting's lines now (undefined: gone). */
+  private translationLines(conversationId: string): TranslationLine[] | undefined {
+    const read = this.readMasked(conversationId);
+    return read && this.linesOf(read.m, read.rows, read.clean, read.liveTail);
+  }
+
+  /**
+   * #287 (확정 사항 3, T5): the translation target from the next line on (null: off) — recording or finishing only;
+   * a target only where translation can run (the meeting's Claude connection and Haiku). The server's boundary is the
+   * first line that does not exist yet: every line shown now (its held words too) keeps the target it had.
+   */
+  setTranslation(conversationId: string, targetLang: MeetingTargetLang | null): MeetingView {
+    const before = this.get(conversationId);
+    if (!before) throw new MeetingRefusal("not_found", 404);
+    // Checked first (RF2 — written when it finds a halt). Halted — for good in this meeting, whatever the reason
+    // (RC1): refused; a new meeting translates again.
+    try {
+      this.translator?.evaluate(before, { apply: true });
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId, err: e });
+    }
+    const now0 = this.get(conversationId) ?? before;
+    const halted = !!this.translator?.isHalted(now0);
+    // Turned on from off (its owner's own off — not a halt): the Claude connection its settings select now is pinned
+    // (RF1), for the lines from here on. Another target while on: the same pin.
+    let pin: Approval | undefined;
+    let keep: Approval = { connectionId: null, credentialVersion: null };
+    if (targetLang !== null && !halted) {
+      if (this.translator?.isOn(now0))
+        keep = {
+          connectionId: now0.translationConnectionId,
+          credentialVersion: now0.translationCredentialVersion,
+        };
+      else {
+        const p = this.translationPin(before.ownerId, { conversationId });
+        if ("code" in p) throw new MeetingRefusal(p.code, 409);
+        pin = p;
+      }
+    }
+    const approval = targetLang === null ? { connectionId: null, credentialVersion: null } : (pin ?? keep);
+    const t = this.now();
+    const changed = this.o.db.$client
+      .transaction(() => {
+        const m = this.get(conversationId);
+        if (!m) throw new MeetingRefusal("not_found", 404);
+        if (!MEETING_OPEN.has(m.status) || this.ending(m))
+          throw new MeetingRefusal("meeting_not_recording", 409);
+        // Only an active (or its owner's off) meeting takes a change (RC1).
+        if (halted || m.translationHalted) throw new MeetingRefusal("meeting_translation_unavailable", 409);
+        // The same target on the same approval: nothing changes.
+        if ((m.targetLang ?? null) === targetLang && !pin) return false;
+        // Turned off (RD1): every approval revoked — no line of them goes any more (번역 실패; what was translated
+        // stays shown). Turned on again: one new boundary from the next line.
+        if (targetLang === null) revokeAll(this.o.db, conversationId, "meeting_translation_off");
+        // The next line: after the last segment of the last piece that has any (a flush appends to that piece).
+        let from = { seq: 0, index: 0 };
+        for (const r of this.pieces(conversationId))
+          if (r.segments?.length) from = { seq: r.seq, index: r.segments.length };
+        const values = {
+          targetLang,
+          connectionId: approval.connectionId,
+          credentialVersion: approval.credentialVersion,
+          revoked: null,
+          createdAt: t,
+        };
+        this.o.db
+          .insert(meetingTranslationTargets)
+          .values({ meetingId: conversationId, fromSeq: from.seq, fromIndex: from.index, ...values })
+          .onConflictDoUpdate({
+            target: [
+              meetingTranslationTargets.meetingId,
+              meetingTranslationTargets.fromSeq,
+              meetingTranslationTargets.fromIndex,
+            ],
+            set: values,
+          })
+          .run();
+        this.o.db
+          .update(meetings)
+          .set({
+            targetLang,
+            ...(pin
+              ? {
+                  translationPinned: true,
+                  translationConnectionId: pin.connectionId,
+                  translationCredentialVersion: pin.credentialVersion,
+                }
+              : {}),
+            updatedAt: t,
+          })
+          .where(eq(meetings.conversationId, conversationId))
+          .run();
+        // The lines' shown state may change with the approval (번역 실패 / 번역 중): the meeting's version raised.
+        touchMeeting({ bump: (id) => this.bump(id) }, conversationId);
+        return true;
+      })
+      .immediate();
+    if (changed) {
+      if (targetLang !== null) this.translator?.activate(conversationId);
+      else this.translator?.drop(conversationId);
+      this.changed(conversationId);
+      this.wake();
+    }
+    return this.view(conversationId)!;
+  }
+
+  /** #287: waits until no translation batch runs (tests). */
+  async translationIdle(): Promise<void> {
+    await this.translator?.idle();
+  }
+
+  /** #287: what the translation still keeps per meeting (tests). */
+  translationTracked() {
+    return this.translator?.tracked() ?? { active: 0, gens: 0, jobs: 0, unsaved: 0 };
+  }
+
+  /** #287: translation batches running now (tests). */
+  translationRunning(): number {
+    return this.translator?.running() ?? 0;
   }
 
   // ---- receiving ----
@@ -1121,6 +1651,8 @@ export class MeetingService {
           .run();
       })
       .immediate();
+    // #286 (Q8): the recording is over — its provisional lines and buffer go now.
+    this.liveGuard(() => this.liveDiscard(conversationId));
     this.changed(conversationId);
     this.housekeep();
     this.wake();
@@ -1143,12 +1675,27 @@ export class MeetingService {
    * write that fails stays in the ledger for the next tick; nothing else of that phase happens meanwhile.
    */
   private requestEnd(conversationId: string, end: PendingEnd, now = true): void {
+    // #286 (Q8): an end intent drops the meeting's provisional lines at once (memory only — never reads, never throws).
+    this.liveGuard(() => this.liveDiscard(conversationId));
     const ends = this.pendingEnds.get(conversationId) ?? {};
     if (end.kind === "stop") ends.stop ??= end;
     else ends.finish ??= end;
     this.pendingEnds.set(conversationId, ends);
     this.haltNow(conversationId, end.kind === "stop" ? "stop" : "finish");
+    // #287 (P1): a stop (or the switch's end) decided — the translation stops now, before the write (which may fail
+    // and be tried again); the ledger keeps it out of every batch's start, send and write meanwhile. A normal end
+    // (회의 종료) and failed minutes are not this: the last lines are still translated.
+    if (this.translationHalted(conversationId)) this.translator?.drop(conversationId);
     if (now) this.applyEnd(conversationId);
+  }
+
+  /**
+   * #287 (P1): an end in the ledger that ends this meeting's translation — a recording's stop (any code: the user's,
+   * the switch, a permission taken back, a failure, the start's), or a pass's end because the switch went off.
+   */
+  private translationHalted(conversationId: string): boolean {
+    const e = this.pendingEnds.get(conversationId);
+    return !!e?.stop || (e?.finish?.kind === "fail" && e.finish.code === "meeting_switched_off");
   }
 
   /** A pass or minutes of this meeting ended `failed` with this code (RE1). */
@@ -1301,6 +1848,8 @@ export class MeetingService {
   private afterStop(conversationId: string, code: MeetingCode): void {
     // Its held words were stored by the stop's own transaction (committed now).
     this.held.delete(conversationId);
+    // #287 (T4): a stopped meeting is translated no further — its batch stopped, its answer never stored.
+    this.translator?.drop(conversationId);
     if (
       this.current?.meetingId === conversationId &&
       !this.current.final &&
@@ -1371,16 +1920,18 @@ export class MeetingService {
   remask(id: string, o: { look?: KnownSecrets; inTx?: () => void } = {}): boolean {
     const held = this.held.get(id);
     let changed = false;
+    let removed = false;
     const next = this.o.db.$client
       .transaction(() => {
         const rows = this.pieces(id);
         const texts = rows.flatMap((p) => (p.segments ?? []).map((x) => x.text));
+        let hit = true;
         if (o.look) {
           const joined = texts.join("") + (held?.parts.map((p) => p.raw).join("") ?? "");
-          if (!knownMasks(joined, { tail: true, all: true, registry: o.look }).length) return held;
+          hit = knownMasks(joined, { tail: true, all: true, registry: o.look }).length > 0;
         }
-        const r = maskMeeting(texts, held);
-        if (r.stored.some((x, i) => x !== texts[i])) {
+        const r = hit ? maskMeeting(texts, held) : { stored: texts, held };
+        if (hit && r.stored.some((x, i) => x !== texts[i])) {
           const v = this.bump(id);
           const t = this.now();
           let k = 0;
@@ -1397,11 +1948,29 @@ export class MeetingService {
           this.markCleanup();
           o.inTx?.();
         }
-        return r.held;
+        // #287 (T3, P1, P2): in the same transaction, with the lines as they read after it — the translations whose
+        // source reads differently now removed, the rest masked as one text in line order, and every piece whose
+        // shown lines changed given the new version.
+        const m = this.get(id);
+        if (this.translator && m) {
+          const seqOf = new Map(rows.map((x) => [x.id, x.seq]));
+          const tail = renderHeld(r.held).flatMap((w) =>
+            seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+          );
+          const tr = this.translator.remaskInTx(id, this.linesOf(m, rows, r.stored, tail), o.look);
+          if (tr.changed) {
+            changed = true;
+            removed = tr.removed;
+            o.inTx?.();
+          }
+        }
+        return hit ? r.held : held;
       })
       .immediate();
     if (held && next && this.held.get(id) === held) this.held.set(id, next);
     if (changed) this.o.cleanup?.();
+    // #287 (P2): the removed translations' batches made again (a meeting ended normally too — never a stopped one).
+    this.translator?.afterRemask(id, removed);
     // The held words' masks may have changed without a row (the live tail): its followers read again.
     this.changed(id);
     return changed;
@@ -1413,6 +1982,30 @@ export class MeetingService {
    * kept); reads mask it meanwhile (c).
    */
   private registered(): void {
+    // #287 (T3): a batch under way whose lines read differently now is stopped, its answer dropped.
+    let translated: string[] = [];
+    try {
+      this.translator?.registered();
+      translated = this.translator?.translated() ?? [];
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
+    }
+    // #287 (P2): every meeting with translations masked whole now too — its stale ones removed at once, not only when
+    // the background rescrub comes (a translated meeting's read is whole — RE1).
+    for (const id of translated) {
+      if (this.held.get(id)?.parts.length) continue;
+      try {
+        this.remask(id);
+      } catch (e) {
+        logEvent(this.o.log, "warn", "meeting.translation_failed", { conversationId: id, err: e });
+      }
+    }
+    // #286 stage 2 (Q6): a meeting showing provisional lines reads again at once — its held words or not (a value may
+    // lie inside or across its lines).
+    this.liveGuard(() => {
+      for (const [id, tail] of this.liveTails)
+        if (tail.lines.length && !this.held.get(id)?.parts.length) this.changed(id);
+    });
     for (const [id, held] of [...this.held]) {
       if (!held.parts.length) continue;
       this.changed(id);
@@ -1441,9 +2034,24 @@ export class MeetingService {
     const t = this.now();
     this.o.db
       .update(meetings)
-      .set({ status: "stopped", errorCode: code, endedAt: m.endedAt ?? t, updatedAt: t })
+      .set({
+        status: "stopped",
+        errorCode: code,
+        endedAt: m.endedAt ?? t,
+        // #287 (RA4): a translated meeting's translation halted for good with the stop's own code (one never
+        // translated has no translation to halt — r9 P3).
+        ...(m.translationPinned
+          ? { translationHalted: sql`coalesce(${meetings.translationHalted}, ${code})` }
+          : {}),
+        updatedAt: t,
+      })
       .where(eq(meetings.conversationId, m.conversationId))
       .run();
+    // RC1: halted — every approval revoked (번역 실패 for the rest); the meeting's version raised.
+    if (m.translationPinned) {
+      revokeAll(this.o.db, m.conversationId, code);
+      touchMeeting({ bump: (id) => this.bump(id) }, m.conversationId);
+    }
     const v = this.bump(m.conversationId);
     this.o.db
       .update(meetingPieces)
@@ -1476,6 +2084,8 @@ export class MeetingService {
     this.keptPending.delete(c.id);
     this.pendingEnds.delete(c.id);
     this.liveMinutes.delete(c.id);
+    this.translator?.drop(c.id);
+    this.liveGuard(() => this.liveDiscard(c.id));
     if (this.current?.meetingId === c.id) this.current.stop.abort();
     this.removeFolder(c.id);
   }
@@ -1672,25 +2282,32 @@ export class MeetingService {
   ): boolean {
     const id = m.conversationId;
     const t = this.now();
-    const done = this.o.db
-      .update(meetings)
-      .set({
-        status,
-        errorCode: code,
-        minutesArtifactId: status === "done" ? artifactId : null,
-        // A pass that never ran is never run any more: the speakers stay provisional.
-        finalPass: sql`coalesce(${meetings.finalPass}, 'kept')`,
-        updatedAt: t,
-      })
-      .where(
-        and(
-          eq(meetings.conversationId, id),
-          eq(meetings.status, m.status),
-          eq(meetings.minutesAttempt, m.minutesAttempt),
-          m.minutesRunId === null ? isNull(meetings.minutesRunId) : eq(meetings.minutesRunId, m.minutesRunId),
-        ),
-      )
-      .run();
+    // #287 (r9 P2-3): the minutes' or the pass's end never writes the translation's halt — the switch halts every
+    // translation itself (`haltAll`), a restart's cut is the start's own judgment (`bootJudge`, its lines still to send).
+    const done = this.o.db.$client.transaction(() => {
+      const r = this.o.db
+        .update(meetings)
+        .set({
+          status,
+          errorCode: code,
+          minutesArtifactId: status === "done" ? artifactId : null,
+          // A pass that never ran is never run any more: the speakers stay provisional.
+          finalPass: sql`coalesce(${meetings.finalPass}, 'kept')`,
+          updatedAt: t,
+        })
+        .where(
+          and(
+            eq(meetings.conversationId, id),
+            eq(meetings.status, m.status),
+            eq(meetings.minutesAttempt, m.minutesAttempt),
+            m.minutesRunId === null
+              ? isNull(meetings.minutesRunId)
+              : eq(meetings.minutesRunId, m.minutesRunId),
+          ),
+        )
+        .run();
+      return r;
+    })();
     if (done.changes !== 1) return false;
     this.liveMinutes.delete(id);
     this.keptPending.delete(id);
@@ -2065,8 +2682,16 @@ export class MeetingService {
     if (this.started || this.closed) return;
     this.started = true;
     this.recover();
+    // RC3: a translation the restart cut (lines still to translate) is halted `meeting_interrupted`.
+    try {
+      this.translator?.bootHalt();
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.translation_failed", { err: e });
+    }
     this.timer = setInterval(() => void this.tick(), this.limits.tickMs);
     this.timer.unref();
+    this.liveTimer = setInterval(() => this.liveTick(), this.limits.liveTickMs);
+    this.liveTimer.unref();
     this.wake();
   }
 
@@ -2076,8 +2701,14 @@ export class MeetingService {
     this.closeFollowers();
     this.offRegistered();
     clearInterval(this.timer);
+    clearInterval(this.liveTimer);
+    let live: Promise<void> = Promise.resolve();
+    this.liveGuard(() => {
+      this.liveDiscardAll();
+      live = this.liveStopWorker();
+    });
     this.current?.stop.abort();
-    await this.slot;
+    await Promise.all([this.slot, this.translator?.close(), live]);
   }
 
   /** Waits for the worker to have nothing left to do right now (tests): passes, then every step they start. */
@@ -2093,6 +2724,7 @@ export class MeetingService {
   /** At start: the start's judgement (`settleBoot`, tried again on every pass until it is done), then the clean-up. */
   private recover(): void {
     this.settleBoot();
+    // #286 (PR #293 replan 2, RT6): an earlier server's live folders go with the sweep (its worker ends by itself).
     this.sweep();
   }
 
@@ -2179,6 +2811,8 @@ export class MeetingService {
         for (const n of fs.readdirSync(p.meetingScratch)) {
           const dir = path.join(p.meetingScratch, n);
           if (this.workdirNow && path.basename(this.workdirNow) === n) continue;
+          // #286 (Q5): the resident worker's generation folder, while it runs and until its exit was seen.
+          if (this.liveDir && path.basename(this.liveDir) === n) continue;
           if (!removeTree(dir)) ok = false;
         }
       if (walkable(p.meetings))
@@ -2242,6 +2876,8 @@ export class MeetingService {
       if (this.bootSettled) each(() => this.applyEnds());
       each(() => this.housekeep());
       each(() => this.finalizeStep());
+      // #287: the translation's own jobs (never the audio slot; nothing waits for them).
+      each(() => this.translator?.step());
       // The clean-up whatever else: a meeting's sound never waits for another's step (PR #278 review r2 P2).
       each(() => this.sweep());
     } finally {
@@ -2251,7 +2887,9 @@ export class MeetingService {
 
   /** The audio slot: the next step on the whole server, when none runs (and the start's judgement is done). */
   private pump(): void {
-    if (this.slot || this.closed || this.bootPending()) return;
+    // #286 (Q2): a provisional step holding the slot gives way as soon as confirmed work is there.
+    if (this.slot) return this.liveGuard(() => this.liveYield());
+    if (this.closed || this.bootPending()) return;
     let job: Job | FinalJob | undefined;
     try {
       job = this.nextJob();
@@ -2260,6 +2898,15 @@ export class MeetingService {
       return;
     }
     if (!job) return;
+    // #286 (Q2): the time from confirmed work's arrival to its start, when a provisional step was in its way.
+    // Taken out first; measured and logged only inside the guard (PR #293 r6: a log that fails never keeps the
+    // confirmed step from starting).
+    const yieldAt = this.liveYieldAt;
+    this.liveYieldAt = undefined;
+    if (yieldAt !== undefined)
+      this.liveGuard(() =>
+        logEvent(this.o.log, "info", "meeting.live_yield", { durationMs: this.now() - yieldAt }),
+      );
     const which = jobKey(job);
     let done!: () => void;
     // Taken before the step starts: whatever it wakes on its way never starts a second one.
@@ -2433,6 +3080,7 @@ export class MeetingService {
               .set({ status: "finalizing", finalPass: null, endedAt: t, updatedAt: t })
               .where(eq(meetings.conversationId, m.conversationId))
               .run();
+            // The meeting's version raised (a translated meeting's read is whole — RE1).
             this.bump(m.conversationId);
             ended = true;
           }
@@ -2689,7 +3337,7 @@ export class MeetingService {
       fs.writeFileSync(wav, wavOf(unit), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
-          { env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+          { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
           signal,
         ),
         signal,
@@ -2697,10 +3345,13 @@ export class MeetingService {
       if (!this.stillOn(meetingId, signal)) return;
       fs.rmSync(wav, { force: true });
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", { offsetMs, durationMs });
+      // #287: under 자동 감지, the language Whisper detected for this unit, on each of its segments.
+      const lang = meeting.sourceLang === "auto" ? words.language : undefined;
       segments = placeSegments(words.segments, unitStartMs, unitMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: null,
+        ...(lang ? { lang } : {}),
       }));
     }
 
@@ -2715,6 +3366,8 @@ export class MeetingService {
       errorCode: null,
     });
     if (!stored) return;
+    // #286 (RT1): piece `row.seq` is confirmed — everything provisional of it and of the pieces before goes.
+    this.liveGuard(() => this.liveCommitted(meetingId, row.seq));
     logEvent(this.o.log, "info", "meeting.piece_done", {
       conversationId: meetingId,
       meetingSeq: row.seq,
@@ -2744,7 +3397,7 @@ export class MeetingService {
       fs.writeFileSync(wav, wavOf(tail), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
-          { env, workdir, wav, language: "ko", threshold: AUDIO_LIMITS.threshold.default },
+          { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
           signal,
         ),
         signal,
@@ -2752,13 +3405,17 @@ export class MeetingService {
       if (!this.stillOn(meetingId, signal)) return;
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", {});
       const live = this.get(meetingId)?.liveSpeakers ?? emptySpeakers();
+      const lang = meeting.sourceLang === "auto" ? words.language : undefined;
       segments = placeSegments(words.segments, row.at + cut, unitMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: speakerOf(live.turns, s.start, s.end),
+        ...(lang ? { lang } : {}),
       }));
     }
-    this.store(meetingId, row, undefined, segments, { cutMs: null }, true);
+    // #286 (RT1): the tail after the cut stored (words or none): piece `row.seq` and those before are confirmed.
+    if (this.store(meetingId, row, undefined, segments, { cutMs: null }, true))
+      this.liveGuard(() => this.liveCommitted(meetingId, row.seq));
   }
 
   /**
@@ -2914,5 +3571,592 @@ export class MeetingService {
           .run();
       })
       .immediate();
+  }
+
+  // ---- #286: provisional lines — receiving, scheduling, the resident worker, discarding ----
+
+  /**
+   * The checks of a live frame, before its body is read and again right before it is buffered (Q3): the service
+   * running and its start judged, a worker to make lines with, the meeting there, the session's tab, the switch on, the
+   * owner still allowed (else its lines go — the recording's own path stops it), `recording` and not being ended, its
+   * provisional lines not turned off. Nothing here touches the confirmed path (no piece number, no `lastPieceAt`).
+   * The request's own sign-in and the owner's write access are the route's (`accessStillHolds`).
+   */
+  private liveCheck(conversationId: string, token: string | undefined): MeetingRow {
+    if (!this.started || this.closed || this.bootPending())
+      throw new MeetingRefusal("meeting_unavailable", 503);
+    const m = this.get(conversationId);
+    if (!m) throw new MeetingRefusal("not_found", 404);
+    if (!this.sessionOk(m, token)) throw new MeetingRefusal("meeting_session_mismatch", 403);
+    if (!this.o.switch.enabled()) throw new MeetingRefusal("meeting_disabled", 403);
+    if (!this.o.allowed(m.ownerId)) {
+      this.liveDiscard(conversationId);
+      throw new MeetingRefusal("meeting_not_allowed", 403);
+    }
+    if (m.status !== "recording" || this.ending(m)) throw new MeetingRefusal("meeting_not_recording", 409);
+    if (!this.o.liveWorker || this.liveOff.has(conversationId))
+      throw new MeetingRefusal("meeting_live_off", 409);
+    return m;
+  }
+
+  /**
+   * A frame's place is one this recording can have (P5): the piece being recorded at most (a few for uploads on their
+   * way), a place inside a piece, and its place in the tab's sample stream.
+   */
+  private liveFrameOk(
+    conversationId: string,
+    seq: number,
+    sample: number,
+    at: number,
+  ): "ok" | "bad" | "ahead" {
+    if (!Number.isInteger(seq) || seq < 1 || seq > MEETING_MAX_PIECES) return "bad";
+    if (!Number.isInteger(sample) || sample < 0 || sample >= PIECE_SAMPLES_MAX) return "bad";
+    if (!Number.isSafeInteger(at) || at < 0) return "bad";
+    const top = this.o.db
+      .select({ n: sql<number>`max(${meetingPieces.seq})` })
+      .from(meetingPieces)
+      .where(eq(meetingPieces.meetingId, conversationId))
+      .get();
+    // Further than the pieces received allow (their uploads are late): this frame only — the next one is judged anew
+    // (PR #293 r4: never the end of the tab's sending).
+    return seq <= (top?.n ?? 0) + 3 ? "ok" : "ahead";
+  }
+
+  /**
+   * Before a live frame's body is read (Q3): every check, its place, its declared size (at most
+   * `MEETING_LIVE.frameBytesMax`, even, not empty), then its budgets taken (`LiveGate`) — given back by `liveDone`.
+   */
+  liveAdmit(
+    conversationId: string,
+    token: string | undefined,
+    frame: { seq: number; sample: number; at: number },
+    declared: number | undefined,
+  ): LiveTicket {
+    const m = this.liveCheck(conversationId, token);
+    const place = this.liveFrameOk(conversationId, frame.seq, frame.sample, frame.at);
+    if (place === "bad") throw new MeetingRefusal("meeting_live_frame", 400);
+    if (place === "ahead") throw new MeetingRefusal("meeting_live_ahead", 409);
+    if (declared !== undefined) {
+      if (declared > MEETING_LIVE.frameBytesMax) throw new MeetingRefusal("meeting_live_frame", 413);
+      if (declared === 0 || declared % 2) throw new MeetingRefusal("meeting_live_frame", 400);
+    }
+    const g = this.liveGate.admit(conversationId, m.recorderSession, declared ?? MEETING_LIVE.frameBytesMax);
+    if (!g.ok) throw new MeetingRefusal(g.code, g.status);
+    return g.ticket;
+  }
+
+  /**
+   * A live frame's body, read whole (Q3): every check again — and the frame not cut off by a discard meanwhile — then
+   * into the meeting's tail (its order, gaps and confirmed parts decided there).
+   */
+  liveTake(
+    ticket: LiveTicket,
+    token: string | undefined,
+    frame: { seq: number; sample: number; at: number; reset?: boolean },
+    pcm: Buffer,
+  ): Extract<FrameResult, { ok: true }> {
+    if (ticket.abort.signal.aborted) throw new MeetingRefusal("meeting_not_recording", 409);
+    const id = ticket.meetingId;
+    this.liveCheck(id, token);
+    if (!pcm.length || pcm.length % 2 || pcm.length > MEETING_LIVE.frameBytesMax)
+      throw new MeetingRefusal("meeting_live_frame", 400);
+    if (frame.sample + pcm.length / 2 > PIECE_SAMPLES_MAX)
+      throw new MeetingRefusal("meeting_live_frame", 400);
+    const tail = this.liveTail(id);
+    const r = tail.frame(frame.seq, frame.sample, frame.at, pcm, this.now(), frame.reset === true);
+    if (!r.ok) throw new MeetingRefusal(r.code, 409);
+    if (r.gap) {
+      logEvent(this.o.log, "info", "meeting.live_gap", { conversationId: id, count: tail.gaps });
+      // Its lines started over (RT2): the stream shows that at once (#286 stage 2).
+      this.changed(id);
+    }
+    return r;
+  }
+
+  /** A live frame ended (taken, refused or cut off): its budgets back — the bytes it consumed stay counted. */
+  liveDone(ticket: LiveTicket, consumed: number): void {
+    this.liveGate.release(ticket, consumed);
+  }
+
+  /**
+   * A meeting's tail, made when it has none — knowing the pieces confirmed already (PR #293 r4: the highest piece stored
+   * done, so a tail made again after a drop never takes their late frames). Throws when that cannot be read.
+   */
+  private liveTail(conversationId: string): LiveTail {
+    let tail = this.liveTails.get(conversationId);
+    if (!tail) {
+      const done = this.o.db
+        .select({ n: sql<number | null>`max(${meetingPieces.seq})` })
+        .from(meetingPieces)
+        .where(and(eq(meetingPieces.meetingId, conversationId), eq(meetingPieces.status, "done")))
+        .get()?.n;
+      tail = new LiveTail();
+      // Its calls in the meeting's source language (#287: fixed for the meeting; `auto` detected).
+      const m = this.get(conversationId);
+      if (m) tail.language = sttLanguage(m);
+      if (done) tail.commit(done);
+      this.liveTails.set(conversationId, tail);
+    }
+    return tail;
+  }
+
+  /**
+   * The provisional lines of a meeting for display (#286 — the page shows them in stage B, after the confirmed transcript,
+   * in order — RT3: no meeting time): each line's raw text (masking is the reader's, with the held words — Q6). `gaps`:
+   * how often what came live started over; `off`: lines turned off for this meeting. Undefined when it has none. Never
+   * stored, never in the model's reads.
+   */
+  provisionalFor(conversationId: string): { lines: string[]; gaps: number; off: boolean } | undefined {
+    const tail = this.liveTails.get(conversationId);
+    if (!tail?.heard())
+      return this.liveOff.has(conversationId) ? { lines: [], gaps: 0, off: true } : undefined;
+    return { lines: tail.lines.map((l) => l.text), gaps: tail.gaps, off: false };
+  }
+
+  /**
+   * The provisional lines to show now (#286 stage 2: the live stream's), raw — masked by the reader with the held words
+   * (Q6) — and whether they are off for this meeting. None while they may not be shown (`liveState`, which reads the
+   * meeting — a reading that fails: none). Never throws.
+   */
+  private provisionalLines(conversationId: string): { lines: string[]; off: boolean } {
+    const none = { lines: [], off: false };
+    try {
+      // Shown only while they may be (PR #293 r10): recording, no end asked for, the switch on, its owner's voice
+      // permission — checked at this very read, not at the next tick. Off after too many failures: said so.
+      if (this.liveState(conversationId, false) !== "on") return none;
+      if (this.liveOff.has(conversationId)) return { lines: [], off: true };
+      return { lines: this.liveTails.get(conversationId)?.lines.map((l) => l.text) ?? [], off: false };
+    } catch {
+      return none;
+    }
+  }
+
+  /**
+   * A confirmed commit of piece `seq` stored (RT1): it and the pieces before are no longer provisional.
+   */
+  private liveCommitted(conversationId: string, seq: number): void {
+    // Memory only (PR #293 r5): nothing is read on the confirmed path. A meeting with no tail yet gets the pieces it
+    // knows confirmed from the database when its tail is made (its next frame or tick).
+    const tail = this.liveTails.get(conversationId);
+    if (!tail) return;
+    tail.commit(seq);
+    this.changed(conversationId);
+  }
+
+  /**
+   * A provisional hook on a confirmed path (PR #293 r5): whatever it throws is only the provisional lines' (logged), never
+   * the confirmed step's — no confirmed state changes because of it.
+   */
+  private liveGuard(hook: () => void): void {
+    try {
+      hook();
+    } catch (e) {
+      try {
+        logEvent(this.o.log, "warn", "meeting.live_failed", { err: e });
+      } catch {
+        // nothing more to do
+      }
+    }
+  }
+
+  /**
+   * A meeting's provisional lines dropped (Q8 — the same idempotent drop for 회의 종료, an end intent, a deletion, the
+   * switch, a permission taken back, the close): its tail's generation raised first (a call's answer finds nothing),
+   * then its frames being received cut off, and a provisional step of it stopped at once (the worker's process group
+   * killed — not a failure; PR #293 r1); the worker stopped once no meeting needs it. Its failures go with it. Memory
+   * only: never reads, never throws.
+   */
+  private liveDiscard(conversationId: string, keepOff = false): void {
+    const tail = this.liveTails.get(conversationId);
+    if (tail) {
+      tail.gen++;
+      this.liveTails.delete(conversationId);
+    }
+    if (!keepOff) this.liveOff.delete(conversationId);
+    this.liveGate.abort(conversationId);
+    const run = this.liveRun;
+    if (run?.meetingId === conversationId && !run.dropped) {
+      run.dropped = true;
+      void this.liveStopWorker();
+    }
+    if (tail?.heard()) this.changed(conversationId);
+    this.liveSettle();
+  }
+
+  private liveDiscardAll(): void {
+    for (const id of [...this.liveTails.keys()]) this.liveDiscard(id);
+    this.liveOff.clear();
+    // The first frame of a meeting has no tail until its body is in: every frame being received stops (review r1).
+    this.liveGate.abortAll();
+    void this.liveStopWorker();
+  }
+
+  /** A recording meeting has (or may soon have) live sound: it needs the worker (PR #293 r2: before its first frame). */
+  private liveNeeded(): boolean {
+    return this.liveTails.size > 0;
+  }
+
+  /** No meeting needs the worker and no step uses it: stopped. */
+  private liveSettle(): void {
+    if (!this.liveNeeded() && !this.liveRun && this.liveWorker) void this.liveStopWorker();
+  }
+
+  /**
+   * The worker stopped — its process group killed. Resolves once its stop answered (its exit seen, or its deadline
+   * passed: logged, `live_stop_unconfirmed`); its folder is removed, and a next generation may start, only once its
+   * exit was really seen (Q5, PR #293 r1). Never throws.
+   */
+  private liveStopWorker(): Promise<void> {
+    const w = this.liveWorker;
+    if (!w) return this.liveStopped ?? Promise.resolve();
+    const dir = this.liveDir;
+    this.liveWorker = undefined;
+    // Its tails' WAVs go with its folder.
+    this.liveLeftWavs.clear();
+    const gone: Promise<void> = w
+      .exited()
+      .catch(() => undefined)
+      .then(() => {
+        if (dir) removeTree(dir);
+        if (this.liveDir === dir) this.liveDir = undefined;
+      })
+      .finally(() => {
+        if (this.liveStopping === gone) this.liveStopping = undefined;
+      });
+    this.liveStopping = gone;
+    const stopped: Promise<void> = w
+      .stop()
+      .then(
+        (r) => {
+          if (r === "timeout")
+            logEvent(this.o.log, "warn", "meeting.live_failed", { meetingCode: "live_stop_unconfirmed" });
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.liveStopped === stopped) this.liveStopped = undefined;
+      });
+    this.liveStopped = stopped;
+    return stopped;
+  }
+
+  /**
+   * Confirmed work came while a provisional step holds the slot (Q2, PR #293 r1): the step is cancelled at once — its
+   * answer dropped and the worker's process group killed (not a failure: the next start comes without a backoff); the
+   * slot is free as soon as its stop answered, and the confirmed work is picked right then.
+   */
+  private liveYield(): void {
+    const run = this.liveRun;
+    if (!run || run.yieldedAt !== undefined) return;
+    try {
+      if (!this.nextJob()) return;
+    } catch {
+      return;
+    }
+    run.yieldedAt = this.now();
+    this.liveYieldAt ??= run.yieldedAt;
+    run.dropped = true;
+    void this.liveStopWorker();
+  }
+
+  /** A meeting's lines may still be shown (right before an answer is: Q8) — never throws. */
+  private liveShowable(conversationId: string): boolean {
+    return this.liveState(conversationId) === "on";
+  }
+
+  /**
+   * Whether a meeting's lines go on (`on`), are over (`off`), or cannot be told now (`unknown`: a reading that failed —
+   * PR #293 r4: nothing is shown or called meanwhile, but its tail and the pieces it knows confirmed stay). Never throws.
+   */
+  private liveState(conversationId: string, withOff = true): "on" | "off" | "unknown" {
+    if (this.closed || (withOff && this.liveOff.has(conversationId))) return "off";
+    try {
+      if (!this.o.switch.enabled()) return "off";
+      const m = this.get(conversationId);
+      return m && m.status === "recording" && !this.ending(m) && this.o.allowed(m.ownerId) ? "on" : "off";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  /**
+   * Every 2 s: tails of meetings no longer recording (or not allowed, or the switch off) dropped; a recording meeting
+   * gets one before its first frame (PR #293 r2 P3: the worker warms up as soon as a meeting records); none: no worker.
+   */
+  private liveHousekeep(): void {
+    for (const id of [...this.liveTails.keys()]) if (this.liveState(id) === "off") this.liveDiscard(id, true);
+    for (const m of this.working())
+      if (
+        m.status === "recording" &&
+        !this.liveOff.has(m.conversationId) &&
+        this.liveShowable(m.conversationId)
+      )
+        this.liveTail(m.conversationId);
+    this.liveSettle();
+  }
+
+  /**
+   * The provisional tick (P2, Q2): never queued and never replayed. The usual passes and the slot's next step come
+   * first (`wake`: confirmed work picked by `nextJob` starts there); a tick that then finds the slot taken does nothing
+   * more. Otherwise, for a recording meeting whose live sound came, past its backoff, unless its next piece is due
+   * within `LIVE.protectMs`: the worker started (its warm-up — the same priority, its own deadline) when there is none,
+   * else one call when one is due (`LiveTail.plan`). The slot is taken synchronously.
+   */
+  liveTick(): void {
+    if (!this.started || this.closed || this.bootPending()) return;
+    try {
+      this.liveHousekeep();
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.step_failed", { err: e });
+      return;
+    }
+    if (!this.o.liveWorker || !this.liveNeeded()) return;
+    this.wake();
+    if (this.slot || this.closed) return;
+    // Only a tick that saw there is no confirmed work takes the slot (PR #293 r3): a reading that fails is not "none".
+    try {
+      if (this.nextJob()) return;
+    } catch {
+      return;
+    }
+    const t = this.now();
+    for (const [meetingId, tail] of this.liveTails) {
+      if (t < tail.retryAt) continue;
+      const due = tail.dueInMs(t, this.limits.pieceSeconds * 1000) ?? this.liveDueBeforeSound(meetingId, t);
+      // Its due time unreadable (PR #293 r8): not "not protected" — this tick leaves it, the next one reads again.
+      if (due === null) continue;
+      // Within `protectMs` (that very moment too — PR #293 r4): left to the confirmed piece.
+      if (due !== undefined && due <= LIVE.protectMs) continue;
+      if (this.liveState(meetingId) !== "on") continue;
+      if (this.liveWorker && !this.liveWorker.alive()) {
+        // Gone between calls (its memory limit, a crash): a failure; stopped (its exit seen, its folder removed) first.
+        void this.liveStopWorker();
+        return this.liveFailed(meetingId, "live_exit");
+      }
+      if (!this.liveWorker) {
+        // No new worker while this server's last one is not seen gone yet — the confirmed work goes on meanwhile.
+        if (this.liveStopping) return;
+        return this.liveClaim({ meetingId, kind: "start", dropped: false }, (run) => this.liveStart(run));
+      }
+      const plan = tail.plan();
+      if (!plan) continue;
+      return this.liveClaim({ meetingId, kind: "call", dropped: false }, (run) =>
+        this.liveCall(run, tail, plan),
+      );
+    }
+  }
+
+  /**
+   * Before a meeting's first live frame (PR #293 r3 P3): when its next piece is due, from the last piece received (its
+   * upload follows the recorder's restart) or else the meeting's start — the recorder restarts every `pieceSeconds`.
+   * `null`: it could not be read (PR #293 r8) — the caller leaves this tick.
+   */
+  private liveDueBeforeSound(meetingId: string, now: number): number | undefined | null {
+    try {
+      const m = this.get(meetingId);
+      if (!m) return undefined;
+      const last = this.o.db
+        .select({ t: sql<number | null>`max(${meetingPieces.receivedAt})` })
+        .from(meetingPieces)
+        .where(eq(meetingPieces.meetingId, meetingId))
+        .get()?.t;
+      const pieceMs = this.limits.pieceSeconds * 1000;
+      const since = Math.max(0, now - (last ?? m.startedAt));
+      const rem = since % pieceMs;
+      // At a piece's very due time (a whole period or more after): due now — protected (PR #293 r7 P3).
+      return since > 0 && rem === 0 ? 0 : pieceMs - rem;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The slot taken for a provisional step (synchronously); released when it ended — a cancelled one once its stop
+   * answered — then the confirmed work's turn.
+   */
+  private liveClaim(run: LiveRun, step: (run: LiveRun) => Promise<void>): void {
+    let done!: () => void;
+    this.slot = new Promise<void>((r) => (done = r));
+    this.liveRun = run;
+    this.liveYieldAt = undefined;
+    void (async () => {
+      try {
+        await step(run);
+        if (run.dropped) await this.liveStopped;
+      } catch (e) {
+        logEvent(this.o.log, "warn", "meeting.live_failed", { conversationId: run.meetingId, err: e });
+      } finally {
+        this.liveRun = undefined;
+        this.slot = undefined;
+        try {
+          this.liveSettle();
+          if (this.started && !this.closed) {
+            this.passes();
+            this.pump();
+          }
+        } finally {
+          done();
+        }
+      }
+    })();
+  }
+
+  /**
+   * A failure of the worker for this meeting (Q2, PR #293 r1): counted on its tail (gone with its lines), its next try
+   * — a start or a call to a worker still running — after the backoff; too many in a row: its lines off.
+   */
+  private liveFailed(meetingId: string, code: (typeof MEETING_LIVE_LOG_CODES)[number]): void {
+    const tail = this.liveTails.get(meetingId);
+    if (!tail) return;
+    tail.failures++;
+    tail.retryAt = this.now() + LIVE.backoffMs(tail.failures);
+    logEvent(this.o.log, "warn", "meeting.live_failed", {
+      conversationId: meetingId,
+      meetingCode: code,
+      count: tail.failures,
+    });
+    if (tail.failures >= LIVE.maxFailures) {
+      this.liveOff.add(meetingId);
+      this.liveDiscard(meetingId, true);
+      void this.liveStopWorker();
+      logEvent(this.o.log, "warn", "meeting.live_off", { conversationId: meetingId });
+    }
+  }
+
+  /** The worker's folder of one generation: `in/` (tails, its warm-up WAV) and `py/` (its HOME and TMPDIR). */
+  private liveFolder(gen: number): { dir: string; warm: string } {
+    const root = storagePaths(this.o.dataDir).meetingScratch;
+    fs.mkdirSync(path.dirname(root), { recursive: true, mode: 0o700 });
+    if (!plainFolder(root)) throw new Error("meeting scratch is not a plain folder");
+    const dir = path.join(root, `live-${gen}-${crypto.randomUUID()}`);
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const real = fs.realpathSync.native(dir);
+    const f = workFolders(real);
+    fs.mkdirSync(f.in, { mode: 0o700 });
+    fs.mkdirSync(path.join(f.py, "tmp"), { recursive: true, mode: 0o700 });
+    // Two seconds of a quiet tone: the warm-up decode (its words never read).
+    const pcm = Buffer.alloc(2 * MEETING_LIVE.rate * 2);
+    for (let i = 0; i < pcm.length / 2; i++)
+      pcm.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / MEETING_LIVE.rate) * 2000), i * 2);
+    const warm = path.join(f.in, "warm.wav");
+    fs.writeFileSync(warm, wavOf(pcm), { flag: "wx", mode: 0o600 });
+    return { dir: real, warm };
+  }
+
+  /**
+   * The worker's start (Q2, Q5): a new generation and its folder, the process, its warm-up within `LIVE.readyMs`.
+   * Confirmed work that comes meanwhile cancels it at once (`liveYield`: not a failure).
+   */
+  private async liveStart(run: LiveRun): Promise<void> {
+    const ready = this.o.state();
+    const make = this.o.liveWorker;
+    if (ready.state !== "available" || !make) return;
+    const gen = ++this.liveGen;
+    let folder: { dir: string; warm: string };
+    try {
+      folder = this.liveFolder(gen);
+    } catch (e) {
+      logEvent(this.o.log, "warn", "meeting.live_failed", { conversationId: run.meetingId, err: e });
+      return this.liveFailed(run.meetingId, "live_folder");
+    }
+    this.liveDir = folder.dir;
+    const w = make({ env: ready.env, gen, dir: folder.dir, warm: folder.warm });
+    this.liveWorker = w;
+    const began = this.now();
+    let ok: boolean;
+    try {
+      ok = await w.start();
+    } catch {
+      ok = false;
+    }
+    if (ok && !run.dropped && this.liveWorker === w) {
+      logEvent(this.o.log, "info", "meeting.live_ready", {
+        conversationId: run.meetingId,
+        durationMs: this.now() - began,
+      });
+      return;
+    }
+    if (this.liveWorker === w) await this.liveStopWorker();
+    if (!ok && !run.dropped) this.liveFailed(run.meetingId, "live_start_failed");
+  }
+
+  /**
+   * One provisional call (P2, P3): the window's WAV into the worker's `in/` (owner-only), its answer within the budget,
+   * the WAV removed right after. The answer is shown only when nothing changed meanwhile (Q8: the run not dropped, the
+   * same tail and generation, the meeting still recording, the switch on, the owner allowed). Past its budget, gone or
+   * broken: the worker is stopped (its exit seen) and started again after the backoff; an error answer keeps it, and
+   * the next call waits the backoff too.
+   */
+  private async liveCall(run: LiveRun, tail: LiveTail, plan: LivePlan): Promise<void> {
+    const w = this.liveWorker;
+    const dir = this.liveDir;
+    if (!w || !dir) return;
+    // The window this call holds counts against the live memory until it ends (PR #293 r4).
+    this.liveCallBytes = plan.pcm.buffer.byteLength;
+    try {
+      // A tail's WAV whose removal failed before goes first; one that still will not: the worker is stopped and its
+      // whole generation folder taken back once its exit is seen (PR #293 r4).
+      for (const left of [...this.liveLeftWavs]) if (removeWav(left)) this.liveLeftWavs.delete(left);
+      if (this.liveLeftWavs.size) {
+        this.liveLeftWavs.clear();
+        if (this.liveWorker === w) await this.liveStopWorker();
+        return this.liveFailed(run.meetingId, "live_wav");
+      }
+      const wav = path.join(workFolders(dir).in, `tail-${++this.liveReq}.wav`);
+      const began = this.now();
+      // The tail's WAV made (its header, then the window as it is — no other copy) and removed (PR #293 r2): a failure
+      // of either is this meeting's (`live_wav`, counted with the backoff) — once per call.
+      try {
+        const fd = fs.openSync(
+          wav,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+          0o600,
+        );
+        try {
+          // Every byte, a short write moving on from where it stopped (PR #293 r5); the call only once all is there.
+          writeAll(fd, wavHeader(plan.pcm.length));
+          writeAll(fd, plan.pcm);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        if (!removeWav(wav)) this.liveLeftWavs.add(wav);
+        return this.liveFailed(run.meetingId, "live_wav");
+      }
+      // The WAV removed whatever the call did (PR #293 r8): a request that throws — never expected, its answers are
+      // values — is the worker's failure all the same (`live_protocol`: it is stopped, the backoff counted).
+      let a: LiveAnswer;
+      let clean = false;
+      try {
+        a = await w.request(wav, tail.language, LIVE.budgetMs);
+      } catch {
+        a = { ok: false, code: "protocol" };
+      } finally {
+        clean = removeWav(wav);
+        if (!clean) this.liveLeftWavs.add(wav);
+      }
+      // Cancelled (confirmed work came, its lines discarded, the close): nothing shown, not the worker's failure.
+      if (run.dropped || this.closed) return;
+      if (a.ok) {
+        if (!clean) return this.liveFailed(run.meetingId, "live_wav");
+        tail.failures = 0;
+        const result =
+          this.liveTails.get(run.meetingId) === tail && this.liveShowable(run.meetingId)
+            ? tail.apply(plan, a.segments, tail.language)
+            : { status: "stale" as const, added: 0 };
+        if (result.status === "shown") this.changed(run.meetingId);
+        // The lines this call really added (PR #293 r5).
+        logEvent(this.o.log, "info", "meeting.live_call", {
+          conversationId: run.meetingId,
+          durationMs: this.now() - began,
+          count: result.added,
+        });
+        return;
+      }
+      if (a.code !== "error" && this.liveWorker === w) await this.liveStopWorker();
+      this.liveFailed(run.meetingId, `live_${a.code}` as const);
+    } finally {
+      this.liveCallBytes = 0;
+    }
   }
 }

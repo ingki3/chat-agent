@@ -18,6 +18,8 @@ export const USAGE_PURPOSES = [
   "research",
   /** 미디어 생성 (#238): one OpenRouter generation, with the cost OpenRouter reported (no tokens). */
   "media",
+  /** 회의록 모드 실시간 번역 (#287): one translation batch (Haiku 5.5 on the meeting's own Claude connection). */
+  "meeting_translation",
 ] as const;
 export const UsagePurpose = z.enum(USAGE_PURPOSES);
 export type UsagePurpose = z.infer<typeof UsagePurpose>;

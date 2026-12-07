@@ -126,11 +126,18 @@ import {
   CreateMeetingResponse,
   MEETING_ERRORS,
   MEETING_SESSION_HEADER,
+  MEETING_LIVE_AT_HEADER,
+  MEETING_LIVE_RESET_HEADER,
+  MEETING_LIVE_SAMPLE_HEADER,
+  MEETING_LIVE_SEQ_HEADER,
+  LiveFrameResponse,
   MEETING_SHA_HEADER,
   MeetingAdmin,
   MeetingsState,
   MeetingTranscript,
   MeetingView,
+  type MeetingSourceLang,
+  type MeetingTargetLang,
   UploadPieceResponse,
 } from "@agentlee/shared";
 import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
@@ -317,6 +324,50 @@ async function ask(
   }
   if (unreadable) throw new ResponseReadError("json", build, { cause: unreadable });
   return { body: json, build };
+}
+
+/**
+ * #286 (PR #293 r1): one live frame (16 kHz mono s16, about a second) for the provisional lines — its piece, its first
+ * sample's place in the piece and in the tab's sample stream. A request of its own, apart from `ask()`: an answer the
+ * outer login or the session refused, or a network failure, is only this frame's error (`ApiError` with its status and
+ * code) — never a reload, a login screen or an outer-login check, which would cost the recording page its piece in
+ * progress. Every other caller keeps `ask()`'s behaviour.
+ */
+async function sendLiveFrame(
+  id: string,
+  frame: { seq: number; sample: number; at: number; pcm: Int16Array; reset?: boolean },
+  session: string,
+  signal?: AbortSignal,
+): Promise<LiveFrameResponse> {
+  const res = await fetch(`/api/meetings/${enc(id)}/live`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+      [CSRF_HEADER]: "1",
+      "Content-Type": "application/octet-stream",
+      [MEETING_SESSION_HEADER]: session,
+      [MEETING_LIVE_SEQ_HEADER]: String(frame.seq),
+      [MEETING_LIVE_SAMPLE_HEADER]: String(frame.sample),
+      [MEETING_LIVE_AT_HEADER]: String(frame.at),
+      ...(frame.reset ? { [MEETING_LIVE_RESET_HEADER]: "1" } : {}),
+    },
+    body: new Blob([frame.pcm as Int16Array<ArrayBuffer>]),
+    ...(signal ? { signal } : {}),
+  });
+  let json: unknown = undefined;
+  if (isJsonResponse(res))
+    try {
+      json = await res.json();
+    } catch {
+      json = undefined;
+    }
+  else void res.body?.cancel().catch(() => {});
+  if (!res.ok) throw new ApiError(res.status, errorField(json) ?? "unknown", json ?? {});
+  const p = LiveFrameResponse.safeParse(json);
+  if (!p.success) throw new ApiError(res.status, "unknown", {});
+  return p.data;
 }
 
 /** A request whose answer is used as it is (or not at all): its body. */
@@ -944,8 +995,19 @@ export const files = {
  */
 export const meetingsApi = {
   state: async () => read(MeetingsState, await ask("GET", "/api/meetings")),
-  create: async (settings?: ChangeSettingsRequest) =>
-    read(CreateMeetingResponse, await ask("POST", "/api/meetings", settings ? { settings } : {})),
+  /** #287: the source language (fixed) and the translation target (off: null or left out). */
+  create: async (
+    settings?: ChangeSettingsRequest,
+    langs: { sourceLang?: MeetingSourceLang; targetLang?: MeetingTargetLang | null } = {},
+  ) =>
+    read(
+      CreateMeetingResponse,
+      await ask("POST", "/api/meetings", {
+        ...(settings ? { settings } : {}),
+        ...(langs.sourceLang && langs.sourceLang !== "ko" ? { sourceLang: langs.sourceLang } : {}),
+        ...(langs.targetLang ? { targetLang: langs.targetLang } : {}),
+      }),
+    ),
   /** `signal`: the live panel's look after its stream failed gives up at its deadline or when the page goes. */
   view: async (id: string, signal?: AbortSignal) =>
     read(MeetingView, await ask("GET", `/api/meetings/${enc(id)}`, undefined, {}, signal)),
@@ -984,9 +1046,31 @@ export const meetingsApi = {
     ),
   stop: async (id: string, reason: "upload_failed" | "mic_lost" | "user") =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/stop`, { reason })),
+  /** #286: one live frame of the recording tab (`sendLiveFrame`: never reloads the page or signs it out). */
+  live: (
+    id: string,
+    frame: { seq: number; sample: number; at: number; pcm: Int16Array; reset?: boolean },
+    session: string,
+    signal?: AbortSignal,
+  ) => sendLiveFrame(id, frame, session, signal),
   /** 회의록 다시 만들기 (#273 stage ④): the failed attempt this page saw. */
   retryMinutes: async (id: string, attempt: number) =>
     read(MeetingView, await ask("POST", `/api/meetings/${enc(id)}/minutes`, { attempt })),
+  /** 실시간 번역 (#287, PR #289 r2): whether a meeting started with this choice of the chip could be translated. */
+  translationAccess: async (s: ChatSettings | null | undefined) => {
+    const q = new URLSearchParams();
+    if (s) {
+      q.set("runtime", s.runtime);
+      if (s.model) q.set("model", s.model);
+      if (s.effort) q.set("effort", s.effort);
+      q.set("useShared", s.useShared ? "1" : "0");
+    }
+    const qs = q.toString();
+    return read(MeetingsState, await ask("GET", `/api/meetings${qs ? `?${qs}` : ""}`)).translation ?? null;
+  },
+  /** 실시간 번역 (#287): the target from the next line on, or off (null). */
+  setTranslation: async (id: string, targetLang: MeetingTargetLang | null) =>
+    read(MeetingView, await ask("PUT", `/api/meetings/${enc(id)}/translation`, { targetLang })),
 };
 
 /** Artifacts (#27): one with its versions, a conversation's list, and revert (a copy as the newest version). */

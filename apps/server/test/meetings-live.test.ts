@@ -91,9 +91,9 @@ async function follow(t: App, id: string, cookie = t.f.cookies.owner) {
   };
 }
 
-/** The whole state as the plain reads give it. */
+/** The whole state as the plain reads give it — and the stream's own provisional lines (#286 stage 2): none here. */
 async function reads(t: App, id: string): Promise<MeetingStreamEvent> {
-  return { view: await t.view(id), transcript: await t.transcript(id) };
+  return { view: await t.view(id), transcript: await t.transcript(id), provisional: null };
 }
 
 async function meetingWith(t: App, seqs: number[]) {

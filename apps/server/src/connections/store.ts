@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, gt, gte, isNull, lt, lte } from "drizzle-orm";
+import { and, asc, eq, gt, gte, isNull, lt, lte, sql } from "drizzle-orm";
 import {
   DEFAULT_PERMISSIONS,
   limitApplies,
@@ -461,6 +461,8 @@ export class ConnectionStore {
       .onConflictDoUpdate({
         target: [connectionLimits.connectionId, connectionLimits.scope],
         set: { until, recordedAt },
+        // #287: a limit written late (its first write failed) never replaces one recorded after it.
+        setWhere: sql`${connectionLimits.recordedAt} <= excluded.recorded_at`,
       })
       .run();
   }

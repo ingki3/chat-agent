@@ -3,7 +3,8 @@ import { ADMIN, SON, csrf, newConversation, newMember, signIn, useAccount } from
 
 /**
  * Admin screen (#35): tabs for users, per-user permissions, runtimes, skills, system status and usage. The e2e
- * server runs the scripted FakeRuntime as "Claude Code" (models Fake Large, Fake Small and Opus 5.5), without connections.
+ * server runs the scripted FakeRuntime as "Claude Code" (models Fake Large, Fake Small, Opus 5.5 and Haiku 5.5 — the
+ * meeting translation's, #287), without connections.
  * Each test makes its own account, so the desktop and mobile runs never change each other's (or the shared
  * family accounts') permissions.
  */
@@ -41,7 +42,9 @@ test("taking a model away from a youth account removes it from his selector, and
 
   // Gone from his selector…
   await page.reload();
-  await expect.poll(() => modelOptions(page)).toEqual(["허용된 첫 모델", "Fake Large", "Opus 5.5"]);
+  await expect
+    .poll(() => modelOptions(page))
+    .toEqual(["허용된 첫 모델", "Fake Large", "Opus 5.5", "Haiku 5.5"]);
   // …and refused by the API: starting a run with it, and saving it as a default.
   const c = await newConversation(page.request, baseURL!, `권한 ${Date.now()}`);
   const run = await page.request.post(`/api/conversations/${c.id}/messages`, {

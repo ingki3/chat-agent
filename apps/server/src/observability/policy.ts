@@ -13,6 +13,8 @@ import {
   VIDEO_JOB_CODES,
   COMPOSE_JOB_CODES,
   MEETING_CODES,
+  MEETING_LIVE_CODES,
+  MEETING_LIVE_LOG_CODES,
   NotificationKind,
   RuntimeId,
   SCHEDULE_PROPOSAL_CODES,
@@ -341,8 +343,10 @@ export const isResearchCode = member(set([...ResearchErrorCode.options, "stopped
 export const isVideoCode = member(set(VIDEO_JOB_CODES));
 /** Why a composition ended without its video (#238 stage 4, shared `COMPOSE_JOB_CODES`). */
 export const isComposeCode = member(set(COMPOSE_JOB_CODES));
-/** 회의록 모드 (#273, shared `MEETING_CODES`). */
-export const isMeetingCode = member(set(MEETING_CODES));
+/** 회의록 모드 (#273, shared `MEETING_CODES`; #286 the live route's codes and the provisional worker's `live_*`). */
+export const isMeetingCode = member(
+  set([...MEETING_CODES, ...MEETING_LIVE_CODES, ...MEETING_LIVE_LOG_CODES]),
+);
 /** Public artifact links (#204): what happened, from a fixed set — never the token, an IP or a title. */
 export const PUBLIC_LINK_CODES = set([
   "public_link_created",

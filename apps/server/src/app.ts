@@ -34,7 +34,7 @@ import { ScheduleStore } from "./schedules/store.js";
 import { ScheduleProposalStore } from "./schedules/proposals.js";
 import { SkillSwitches } from "./mcp/switches.js";
 import { registerConversationRoutes } from "./conversations/routes.js";
-import { ConversationStore } from "./conversations/store.js";
+import { ConversationStore, settingsOf } from "./conversations/store.js";
 import { RuntimeRegistry } from "./runtime/adapter.js";
 import { FakeRuntime } from "./runtime/fake.js";
 import { claudeFromStore } from "./runtime/claude-config.js";
@@ -168,7 +168,9 @@ import { StoredRescrub, type RescrubOptions } from "./secrets/rescrub.js";
 import { ConversationPurge, type PurgeOptions } from "./conversations/purge.js";
 import { MeetingService, MeetingSwitch, type MeetingLimits } from "./meetings/service.js";
 import { registerMeetingRoutes } from "./meetings/routes.js";
-import { fixtureAudioState, fixtureMeetingRunner } from "./meetings/fixture.js";
+import { fixtureAudioState, fixtureLiveWorker, fixtureMeetingRunner } from "./meetings/fixture.js";
+import type { TranslationLimits } from "./meetings/translate.js";
+import { sandboxedLiveWorker, type LiveWorkerFactory } from "./meetings/live-worker.js";
 import { MemoryDocs } from "./memory/service.js";
 import { claimIfStale, linkMemoryDeletion, reclaimStaleSessions } from "./memory/linkage.js";
 import { registerMemoryRoutes } from "./memory/routes.js";
@@ -404,6 +406,10 @@ export type BuildOptions = {
     freeBytes?: (dataDir: string) => number;
     /** The live stream's own re-read (default 5 s, stage ③). */
     recheckMs?: number;
+    /** 실시간 번역 (#287): its batches' limits (tests: no waits). */
+    translation?: Partial<TranslationLimits>;
+    /** #286: the provisional worker (default: the sandboxed `live.py`; FAKE_RUNTIME a scripted one; tests none). */
+    liveWorker?: LiveWorkerFactory;
   };
   /**
    * 미디어 생성 (#238): OpenRouter's answers (tests mock it; the FAKE_RUNTIME e2e run uses a scripted one — no
@@ -658,6 +664,14 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
               label: "Opus 5.5",
               efforts: ["low", "medium", "high"],
               defaultEffort: "high",
+            },
+            // 회의록 모드 실시간 번역 (#287): the translation model, so a meeting can be translated end to end (scripted —
+            // never a real model). Not `cheap`: summaries stay on the run's model as before.
+            {
+              id: "claude-haiku-5-5",
+              label: "Haiku 5.5",
+              efforts: ["low", "medium", "high"],
+              defaultEffort: "low",
             },
           ],
         }),
@@ -1246,6 +1260,10 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // audio_transcribe's. It runs only where the data lock is held (a restart stops what another process left).
     // The FAKE_RUNTIME (e2e) server: a scripted runner and short pieces — never ffmpeg or a model.
     const meetingPieceSeconds = config.fakeRuntime && config.env !== "test" ? 4 : undefined;
+    // #286: the resident provisional worker — never in tests unless given (no process, no model).
+    const liveWorker =
+      opts.meetings?.liveWorker ??
+      (config.env === "test" ? undefined : config.fakeRuntime ? fixtureLiveWorker() : sandboxedLiveWorker());
     const meetings = new MeetingService({
       db: opts.db!,
       dataDir: config.dataDir,
@@ -1263,18 +1281,55 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
             ? fixtureAudioState
             : () => audioState(config.skillPython, config.dataDir, config.audioFfmpeg)),
       switch: new MeetingSwitch(settingsStore),
+      ...(liveWorker ? { liveWorker } : {}),
       // Stored words masked in place: the WAL checkpoint of the rescrub's clean-up contract.
       cleanup: () => storedRescrub.cleanup(),
       allowed: (userId) => mcp.allows(userId, AUDIO_SKILL),
       active: (userId) => users.byId(userId)?.active === true,
       // Stage ④: the minutes are a standard run; its end is notified (bound late).
       runs: runManager,
+      // 실시간 번역 (#287): Haiku 5.5 on the meeting's own Claude connection — its own one-off sessions and usage.
+      translation: {
+        registry: runtimes,
+        resolve: (input) => connections.access.resolve(input),
+        // RF1: the settings a meeting's conversation runs with when translation is turned on (or a meeting about to be
+        // made with the chip's choice): its own, else the user's start settings — the Claude connection they select is
+        // the one translation is pinned to.
+        settings: (q) => {
+          if (q.settings) return q.settings;
+          const c = q.conversationId ? app.conversations!.get(q.conversationId) : undefined;
+          return (c ? settingsOf(c) : null) ?? startSettings(q.userId)?.settings ?? null;
+        },
+        // RF2: the pinned connection's credential (the `credentialBaseVersion` rule), its auth type (the limit's rule),
+        // and whether it is gone (disconnected or without a credential — translation halted for good).
+        credential: (id) => {
+          const c = connectionStore.get(id);
+          return c
+            ? {
+                authType: c.authType,
+                version: c.credentialVersion,
+                baseVersion: c.credentialBaseVersion,
+                gone: c.disconnectedAt !== null || c.secret === null,
+              }
+            : undefined;
+        },
+        // RA7: Haiku's usage limit on the connection; one the runtime answers recorded with its computed scope and end.
+        limitedUntil: (id, model) => connections.access.connectionLimitedUntil(id, model),
+        recordLimit: (id, scope, until, at) => connectionStore.recordLimit(id, scope, until, at),
+        usage,
+        forgetSession: (ref) => later.purge?.orphan(ref),
+        ...(opts.meetings?.translation ? { limits: opts.meetings.translation } : {}),
+      },
       notifications: () => app.notifications,
       log: app.log,
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
       ...(opts.meetings?.freeBytes ? { freeBytes: opts.meetings.freeBytes } : {}),
       limits: {
-        ...(meetingPieceSeconds ? { pieceSeconds: meetingPieceSeconds, idleMs: 30_000 } : {}),
+        // The e2e run's 4-second pieces leave a provisional line about 0.4 s of each piece (a 2-second tail, not within
+        // 1.5 s of the next piece): a tick of 2 s may never fall in it, whatever the run — 200 ms always does (#286).
+        ...(meetingPieceSeconds
+          ? { pieceSeconds: meetingPieceSeconds, idleMs: 30_000, liveTickMs: 200 }
+          : {}),
         ...opts.meetings?.limits,
       },
     });
