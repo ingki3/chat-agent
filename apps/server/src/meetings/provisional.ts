@@ -141,30 +141,21 @@ export function speechIn(pcm: Buffer): Speech {
 
 export type RawSegment = { start: number; end: number; text: string };
 
-/** White space as it is shown (PR #293 r11): each run of it one space, none at either end. */
-export const normalizeSpaces = (text: string): string => text.replace(/\s+/gu, " ").trim();
-
 /**
  * The worker's segments (seconds from the input's start) kept for display (P3, Q9): finite and in order, inside the
- * input, a non-empty text (its white space normalized, cut to a segment's length), and none starting within `GUARD_END_MS` of the input's real end
+ * input, a non-empty text (trimmed — never cut: the length limit is the shown text's, after masking — replan 3, RT8),
+ * and none starting within `GUARD_END_MS` of the input's real end
  * (after the silence cut — Whisper's last words there are mostly invented).
  */
-export function keptSegments(
-  segments: readonly RawSegment[],
-  inputMs: number,
-): (RawSegment & { raw: string })[] {
-  const out: (RawSegment & { raw: string })[] = [];
+export function keptSegments(segments: readonly RawSegment[], inputMs: number): RawSegment[] {
+  const out: RawSegment[] = [];
   const endS = inputMs / 1000;
   for (const s of segments) {
     if (!Number.isFinite(s.start) || !Number.isFinite(s.end) || s.start < 0 || s.end < s.start) continue;
-    // Kept both ways (PR #293 r12): as Whisper gave it (`raw` — a value is masked in it as it was said, its own runs of
-    // spaces too) and as it is shown (`text`: every run of white space — tabs, line breaks, full-width ones — one
-    // space, none at either end, as a browser folds it — PR #293 r11). The reader masks the raw form, then the shown one.
-    const raw = s.text.slice(0, MEETING_LIMITS.segmentChars);
-    const text = normalizeSpaces(raw);
+    const text = s.text.trim();
     if (!text) continue;
     if (s.start >= endS - GUARD_END_MS / 1000) continue;
-    out.push({ start: s.start, end: Math.min(s.end, endS), text, raw });
+    out.push({ start: s.start, end: Math.min(s.end, endS), text });
   }
   return out;
 }
@@ -268,10 +259,7 @@ export type LiveLine = {
   from: number;
   to: number;
   seq: number;
-  /** As it is shown (white space normalized). */
   text: string;
-  /** As Whisper gave it (PR #293 r12): what a value is masked in first. */
-  raw: string;
 };
 
 /** What one call sends and how its answer maps back (copied when it was planned). */
@@ -493,7 +481,6 @@ export class LiveTail {
         to: plan.from + Math.max(Math.round(s.end * RATE), Math.round(s.start * RATE) + 1),
         seq,
         text: s.text,
-        raw: s.raw,
       });
     }
     this.lines = [...this.lines.filter((l) => l.to <= plan.from), ...fresh];
