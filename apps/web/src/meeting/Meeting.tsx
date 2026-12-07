@@ -6,6 +6,8 @@ import {
   MEETING_FAILED_TEXT,
   MEETING_LANG_TEXT,
   MEETING_PRIVACY_NOTICE,
+  MEETING_PROVISIONAL_JOIN,
+  MEETING_PROVISIONAL_OFF_TEXT,
   MEETING_SOURCE_LANGS,
   MEETING_TARGET_LANGS,
   MEETING_TRANSLATION_HALTED,
@@ -20,6 +22,7 @@ import {
   type ChatSettings,
   type MeetingLine,
   type MeetingLineTranslation,
+  type MeetingProvisional,
   type MeetingSourceLang,
   type MeetingTargetLang,
   type MeetingTranscript,
@@ -445,7 +448,7 @@ function useNow(on: boolean): number {
 function useMeetingFollow(
   conversationId: string,
   onSnapshot?: (t: MeetingTranscript) => void,
-): { state: MeetingFollowState; reopen: () => void; provisional: readonly string[] | null } {
+): { state: MeetingFollowState; reopen: () => void; provisional: MeetingProvisional | null } {
   const qc = useQueryClient();
   // This panel's own subscription's snapshots (PR #289 r11 — the follower already drops another connection's).
   const snapshot = useRef(onSnapshot);
@@ -455,7 +458,7 @@ function useMeetingFollow(
   const [state, setState] = useState<MeetingFollowState>({ phase: "connecting" });
   // #286 stage 2: the provisional lines of this subscription's last snapshot — the stream's only (never the query cache
   // or the translation's source); gone with the connection (`onDrop`).
-  const [provisional, setProvisional] = useState<readonly string[] | null>(null);
+  const [provisional, setProvisional] = useState<MeetingProvisional | null>(null);
   const follow = useRef<MeetingFollow | null>(null);
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
@@ -467,7 +470,7 @@ function useMeetingFollow(
         qc.setQueryData(meetingKey(conversationId), ev.view);
         qc.setQueryData(meetingTranscriptKey(conversationId), ev.transcript);
         snapshot.current?.(ev.transcript);
-        setProvisional(ev.provisional?.lines.length ? ev.provisional.lines : null);
+        setProvisional(ev.provisional ?? null);
       },
       onState: setState,
       onDrop: () => setProvisional(null),
@@ -485,17 +488,19 @@ function useMeetingFollow(
 }
 
 /**
- * The provisional lines the panel shows (#286 stage 2): the stream's, only while the meeting records — never once this
- * tab's own recording is being finished (or ended), whatever comes late.
+ * The provisional lines the panel shows (#286 stage 2), and whether they are off for this meeting (PR #293 r10): the
+ * stream's, only while the meeting records — never once this tab's own recording is being finished (or ended),
+ * whatever comes late.
  */
 export function shownProvisional(
-  lines: readonly string[] | null,
+  p: MeetingProvisional | null,
   v: Pick<MeetingView, "status"> | undefined,
   mine: Pick<RecorderState, "phase"> | null,
-): readonly string[] {
-  if (!lines?.length || v?.status !== "recording") return [];
-  if (mine && mine.phase !== "recording") return [];
-  return lines;
+): { lines: readonly string[]; off: boolean } {
+  const none = { lines: [], off: false };
+  if (!p || v?.status !== "recording") return none;
+  if (mine && mine.phase !== "recording") return none;
+  return { lines: p.lines, off: p.off === true && !p.lines.length };
 }
 
 /** This tab's microphone level, read ten times a second while it records here (null: no meter to show). */
@@ -992,7 +997,8 @@ export function MeetingPanel({
       )}
       <Transcript
         lines={shownLines}
-        provisional={provisional}
+        provisional={provisional.lines}
+        provisionalOff={provisional.off}
         head={transcriptHead(v)}
         folded={folded}
         onFold={onFold}
@@ -1046,6 +1052,7 @@ export const followKey = (lines: readonly MeetingLine[], provisional: readonly s
 export function Transcript({
   lines,
   provisional = [],
+  provisionalOff = false,
   head,
   folded,
   onFold,
@@ -1053,6 +1060,8 @@ export function Transcript({
 }: {
   lines: readonly MeetingLine[];
   provisional?: readonly string[];
+  /** The provisional lines are off for this meeting (too many failures): said so — the recording goes on. */
+  provisionalOff?: boolean;
   head: string;
   folded: boolean;
   onFold: () => void;
@@ -1126,10 +1135,16 @@ export function Transcript({
               <span className="meeting-provisional-label">받아쓰는 중…</span>{" "}
               {provisional.map((t, i) => (
                 <span key={i} data-testid="meeting-provisional-line">
-                  {i ? " " : ""}
+                  {/* The one join the server masks too (PR #293 r10). */}
+                  {i ? MEETING_PROVISIONAL_JOIN : ""}
                   {t}
                 </span>
               ))}
+            </p>
+          )}
+          {provisionalOff && (
+            <p className="meeting-line muted small" data-testid="meeting-provisional-off" role="status">
+              {MEETING_PROVISIONAL_OFF_TEXT}
             </p>
           )}
         </div>
