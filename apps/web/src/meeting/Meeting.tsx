@@ -1038,7 +1038,11 @@ export const atBottom = (el: { scrollHeight: number; scrollTop: number; clientHe
  * What changes when the list grows: its lines and the length of its last one — the newest words often lengthen the
  * line they belong to (review R10), not only add one.
  */
-export const followKey = (lines: readonly MeetingLine[], provisional: readonly string[] = []): string => {
+export const followKey = (
+  lines: readonly MeetingLine[],
+  provisional: readonly string[] = [],
+  provisionalOff = false,
+): string => {
   const last = lines.at(-1);
   // #287: a translation coming under a line lengthens the list too.
   const translated = lines.filter(
@@ -1046,7 +1050,8 @@ export const followKey = (lines: readonly MeetingLine[], provisional: readonly s
   ).length;
   // #286 stage 2: the provisional lines at the end too.
   const tail = provisional.reduce((n, l) => n + l.length, 0);
-  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisional.length}.${tail}`;
+  // The notice of lines turned off moves the list's end too (PR #293 r11): its coming alone is followed.
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisional.length}.${tail}:${provisionalOff ? 1 : 0}`;
 };
 
 export function Transcript({
@@ -1069,7 +1074,7 @@ export function Transcript({
 }) {
   const box = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const key = followKey(lines, provisional);
+  const key = followKey(lines, provisional, provisionalOff);
   useLayoutEffect(() => {
     const el = box.current;
     if (el && follow.current) el.scrollTop = el.scrollHeight;
