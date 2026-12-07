@@ -149,17 +149,22 @@ export const normalizeSpaces = (text: string): string => text.replace(/\s+/gu, "
  * input, a non-empty text (its white space normalized, cut to a segment's length), and none starting within `GUARD_END_MS` of the input's real end
  * (after the silence cut — Whisper's last words there are mostly invented).
  */
-export function keptSegments(segments: readonly RawSegment[], inputMs: number): RawSegment[] {
-  const out: RawSegment[] = [];
+export function keptSegments(
+  segments: readonly RawSegment[],
+  inputMs: number,
+): (RawSegment & { raw: string })[] {
+  const out: (RawSegment & { raw: string })[] = [];
   const endS = inputMs / 1000;
   for (const s of segments) {
     if (!Number.isFinite(s.start) || !Number.isFinite(s.end) || s.start < 0 || s.end < s.start) continue;
-    // Every run of white space (tabs, line breaks, full-width ones too) one space, none at either end (PR #293 r11): the
-    // text stored is the text shown — a browser folds runs of spaces, so masking any other form could miss what is seen.
-    const text = normalizeSpaces(s.text).slice(0, MEETING_LIMITS.segmentChars).trimEnd();
+    // Kept both ways (PR #293 r12): as Whisper gave it (`raw` — a value is masked in it as it was said, its own runs of
+    // spaces too) and as it is shown (`text`: every run of white space — tabs, line breaks, full-width ones — one
+    // space, none at either end, as a browser folds it — PR #293 r11). The reader masks the raw form, then the shown one.
+    const raw = s.text.slice(0, MEETING_LIMITS.segmentChars);
+    const text = normalizeSpaces(raw);
     if (!text) continue;
     if (s.start >= endS - GUARD_END_MS / 1000) continue;
-    out.push({ start: s.start, end: Math.min(s.end, endS), text });
+    out.push({ start: s.start, end: Math.min(s.end, endS), text, raw });
   }
   return out;
 }
@@ -259,7 +264,15 @@ export function hallucinated(text: string, language: string | null): boolean {
 // ---- the tail (RT1–RT4: coarse and simple — provisional lines are shown only, and replaced) ----
 
 /** One provisional line: its text, where it starts and ends in the tab's sample stream, and the piece it starts in. */
-export type LiveLine = { from: number; to: number; seq: number; text: string };
+export type LiveLine = {
+  from: number;
+  to: number;
+  seq: number;
+  /** As it is shown (white space normalized). */
+  text: string;
+  /** As Whisper gave it (PR #293 r12): what a value is masked in first. */
+  raw: string;
+};
 
 /** What one call sends and how its answer maps back (copied when it was planned). */
 export type LivePlan = {
@@ -480,6 +493,7 @@ export class LiveTail {
         to: plan.from + Math.max(Math.round(s.end * RATE), Math.round(s.start * RATE) + 1),
         seq,
         text: s.text,
+        raw: s.raw,
       });
     }
     this.lines = [...this.lines.filter((l) => l.to <= plan.from), ...fresh];

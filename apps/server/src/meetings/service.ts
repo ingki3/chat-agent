@@ -45,11 +45,19 @@ import {
   type RunManager,
   type RunRow,
 } from "../runtime/runs.js";
-import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
-import { maskMeeting, maskStream, renderHeld, shownRanges, type Held, type Write } from "./redact.js";
+import {
+  maskMeeting,
+  maskStream,
+  maskTexts,
+  renderHeld,
+  shownRanges,
+  type Held,
+  type Write,
+} from "./redact.js";
 import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wavOf } from "./pcm.js";
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
@@ -66,6 +74,7 @@ import {
   LIVE,
   LiveGate,
   LiveTail,
+  normalizeSpaces,
   PIECE_SAMPLES_MAX,
   type FrameResult,
   type LivePlan,
@@ -228,6 +237,25 @@ export type MeetingServiceOptions = {
    */
   liveWorker?: LiveWorkerFactory;
 };
+
+/** A provisional line as it was said and as it is shown (PR #293 r12 — `LiveLine`'s). */
+type ProvisionalLine = { raw: string; text: string };
+
+/**
+ * Provisional lines (masked as said) as they are shown (PR #293 r12): white space normalized, masked in that form, and
+ * normalized again — until nothing changes, so what is shown is exactly what was masked last (a mask that leaves two
+ * spaces side by side, folded by a browser, is looked at again). Every round with a mask shortens the text, so it
+ * ends; past `rounds`, every line is the placeholder alone.
+ */
+function maskShown(texts: readonly string[], mask: (texts: string[]) => string[], rounds = 16): string[] {
+  let cur = texts.map(normalizeSpaces);
+  for (let i = 0; i < rounds; i++) {
+    const next = mask(cur).map(normalizeSpaces);
+    if (next.every((t, k) => t === cur[k])) return cur;
+    cur = next;
+  }
+  return cur.map((t) => (t ? KNOWN_PLACEHOLDER : t));
+}
 
 /** Whisper's `language` for a meeting's words (#287): its source language, none (detected) under `auto`. */
 const sttLanguage = (m: Pick<MeetingRow, "sourceLang">): string | null =>
@@ -1151,7 +1179,7 @@ export class MeetingService {
   private readTranscript(
     conversationId: string,
     since: number | undefined,
-    o: { translations?: boolean; provisional?: readonly string[] },
+    o: { translations?: boolean; provisional?: readonly ProvisionalLine[] },
   ): { transcript: MeetingTranscript; provisional: string[] } | undefined {
     const read = this.readMasked(conversationId, o.provisional ?? []);
     if (!read) return undefined;
@@ -1233,7 +1261,7 @@ export class MeetingService {
    */
   private readMasked(
     conversationId: string,
-    provisional: readonly string[] = [],
+    provisional: readonly ProvisionalLine[] = [],
   ):
     | {
         m: MeetingRow;
@@ -1254,34 +1282,38 @@ export class MeetingService {
     // The held words (not stored yet), masked at this read, with the segment each belongs to (unversioned). The
     // provisional lines given (#286 stage 2, Q6) follow them as more held text: the held words' raw text and theirs
     // masked as one (`knownMasks` all + tail, with the masks known in the held words), split back by part.
-    // The lines are shown joined by a space (PR #293 r10): a value found in that form is masked too.
+    // Masked twice (PR #293 r12): first as they were said — the held words' raw text and the lines' raw text as one
+    // (`knownMasks` all + tail, with the masks known in the held words: a value across the held words and a line, or
+    // with its own runs of spaces), split back by part; then each line's result with its white space normalized as it
+    // is shown, joined as it is shown (`MEETING_PROVISIONAL_JOIN`, PR #293 r10) and masked again in that form.
     const heldParts = masked.held?.parts ?? [];
-    const heldLength = heldParts.reduce((n, p) => n + p.raw.length, 0);
     const registry = this.o.registry ?? knownSecrets;
-    const rendered = provisional.length
-      ? renderHeld(
-          {
-            parts: [...heldParts, ...provisional.map((raw, index) => ({ rowId: "", index, raw }))],
-            masks: [
-              ...(masked.held?.masks ?? []),
-              ...shownRanges(provisional, MEETING_PROVISIONAL_JOIN, heldLength, registry),
-            ],
-          },
-          registry,
-        )
-      : renderHeld(masked.held);
-    const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
-    const liveTail = rendered
-      .slice(0, heldParts.length)
-      .flatMap((w) =>
-        seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+    let rendered: Write[];
+    let shownLines: string[] = [];
+    if (provisional.length) {
+      const all = renderHeld(
+        {
+          parts: [...heldParts, ...provisional.map((p, index) => ({ rowId: "", index, raw: p.raw }))],
+          masks: masked.held?.masks ?? [],
+        },
+        registry,
       );
+      rendered = all.slice(0, heldParts.length);
+      shownLines = maskShown(
+        all.slice(heldParts.length).map((w) => w.text),
+        (texts) => maskTexts(texts, shownRanges(texts, MEETING_PROVISIONAL_JOIN, 0, registry)),
+      );
+    } else rendered = renderHeld(masked.held);
+    const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
+    const liveTail = rendered.flatMap((w) =>
+      seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
+    );
     return {
       m,
       rows,
       clean: masked.stored,
       liveTail,
-      provisional: rendered.slice(heldParts.length).map((w) => w.text),
+      provisional: shownLines,
     };
   }
 
@@ -3706,14 +3738,15 @@ export class MeetingService {
    * (Q6) — and whether they are off for this meeting. None while they may not be shown (`liveState`, which reads the
    * meeting — a reading that fails: none). Never throws.
    */
-  private provisionalLines(conversationId: string): { lines: string[]; off: boolean } {
+  private provisionalLines(conversationId: string): { lines: ProvisionalLine[]; off: boolean } {
     const none = { lines: [], off: false };
     try {
       // Shown only while they may be (PR #293 r10): recording, no end asked for, the switch on, its owner's voice
       // permission — checked at this very read, not at the next tick. Off after too many failures: said so.
       if (this.liveState(conversationId, false) !== "on") return none;
       if (this.liveOff.has(conversationId)) return { lines: [], off: true };
-      return { lines: this.liveTails.get(conversationId)?.lines.map((l) => l.text) ?? [], off: false };
+      const lines = this.liveTails.get(conversationId)?.lines ?? [];
+      return { lines: lines.map((l) => ({ raw: l.raw, text: l.text })), off: false };
     } catch {
       return none;
     }
