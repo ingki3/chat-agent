@@ -15,11 +15,11 @@ import {
 import {
   followKey,
   MeetingPanel,
-  TRANSLATION_GATE,
-  translationGateRead,
-  translationGateReveal,
-  translationNeedsRead,
-  translationsVisible,
+  TRANSLATION_SOURCE,
+  translationReadKey,
+  translationRevealNeedsRead,
+  translationSourceReducer,
+  withTranslationsOf,
   MeetingStart,
   MEETINGS_KEY,
   translationAccessKey,
@@ -97,20 +97,26 @@ const TRANSCRIPT: MeetingTranscript = {
 };
 
 /**
- * The panel rendered (no effect runs). `pushed` (default): its transcript came as this subscription's snapshot after
- * the panel opened (dated after it); false: a transcript held from before it opened (PR #289 r10).
+ * The panel rendered (no effect runs). `pushed` (default): its transcript also came as this panel's subscription's
+ * snapshot (its translation source); false: only the shared cache holds it — from before the panel opened (PR #289
+ * r10, r11).
  */
 function panel(view: Record<string, unknown>, transcript: MeetingTranscript = TRANSCRIPT, pushed = true) {
   const client = new QueryClient();
   client.setQueryData(["meeting", "m"], { ...VIEW, ...view });
-  client.setQueryData(["meeting-transcript", "m"], transcript, {
-    updatedAt: pushed ? Date.now() + 60_000 : Date.now() - 1,
-  });
+  client.setQueryData(["meeting-transcript", "m"], transcript);
   return renderToStaticMarkup(
     createElement(
       MemoryRouter,
       null,
-      createElement(QueryClientProvider, { client }, createElement(MeetingPanel, { conversationId: "m" })),
+      createElement(
+        QueryClientProvider,
+        { client },
+        createElement(MeetingPanel, {
+          conversationId: "m",
+          ...(pushed ? { translationSeed: transcript } : {}),
+        }),
+      ),
     ),
   );
 }
@@ -395,63 +401,100 @@ it("PR #289 RD6 (P3): an ended meeting says why its translation halted — the l
   expect(off).not.toContain("meeting-translation-target");
 });
 
-it("PR #289 r9 P1-2: an ended meeting (its stream closed) shows no translation from the transcript it held — only one read anew", () => {
-  const ended = {
-    status: "done",
-    translation: {
-      sourceLang: "ko",
-      targetLang: "en",
-      available: true,
-      reason: null,
-      active: false,
-      halted: null,
-    },
-  };
-  // The cached transcript (from before a value was registered): its translation is never shown from it.
-  const html = panel(ended);
-  expect(html).not.toContain("[en] 안녕하세요");
-  expect(html).toContain("안녕하세요");
-  // While it records (the stream open, every change pushed), translations show as they come.
-  const live = panel({});
-  expect(between(live, "meeting-translation")).toContain("[en] 안녕하세요");
-  // Still translating after the end (the stream still open): shown too.
-  const finishing = panel({ ...ended, translation: { ...ended.translation, active: true } });
-  expect(between(finishing, "meeting-translation")).toContain("[en] 안녕하세요");
+const T = (word: string): MeetingTranscript => ({
+  ...TRANSCRIPT,
+  pieces: TRANSCRIPT.pieces.map((p) => ({
+    ...p,
+    segments: p.segments.map((x, i) =>
+      i === 0 ? { ...x, translation: { lang: "en" as const, text: word } } : x,
+    ),
+  })),
 });
 
-it("PR #289 r10: re-entering a meeting whose cached transcript (from while it recorded) predates the panel — no translation until this subscription's snapshot or a read", () => {
-  // The cached state of a meeting that recorded when this page last saw it: never shown from that cache.
+it("PR #289 r11: translations never come from the shared cache — only this panel's snapshot or its own read", () => {
+  // Re-entered with a cache from while it recorded (no snapshot yet, no read yet): no translation shown.
   const reentered = panel({}, TRANSCRIPT, false);
   expect(reentered).not.toContain("[en] 안녕하세요");
   expect(reentered).toContain("안녕하세요");
-  // Its gate: a read is due at once; shown after it completes (or after the stream's own snapshot).
-  const i = { hidden: false, folded: false, withTranslations: true, pushed: false };
-  expect(translationsVisible(TRANSLATION_GATE, i)).toBe(false);
-  expect(translationNeedsRead(TRANSLATION_GATE, i)).toBe(true);
-  expect(translationsVisible(translationGateRead(TRANSLATION_GATE, 0), i)).toBe(true);
-  expect(translationsVisible(TRANSLATION_GATE, { ...i, pushed: true })).toBe(true);
+  // Its own source (the subscription's snapshot): shown.
+  expect(between(panel({}), "meeting-translation")).toContain("[en] 안녕하세요");
+  // The list's words come from the cache, each translation from the source only.
+  const shown = withTranslationsOf(T("old"), T("new"));
+  expect(shown.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "new" });
+  expect(withTranslationsOf(T("old"), null).pieces[0]!.segments.every((x) => !x.translation)).toBe(true);
 });
 
-it("PR #289 r10: a narrow screen's folded transcript unfolded after the stream ended — translations only after a read made then", () => {
-  const ended = { hidden: false, withTranslations: true, pushed: false };
-  // Folded throughout: nothing shown, nothing read.
-  let g = TRANSLATION_GATE;
-  expect(translationNeedsRead(g, { ...ended, folded: true })).toBe(false);
-  // A read made before (e.g. at the end) does not cover a later unfolding.
-  g = translationGateRead(g, 0);
-  g = translationGateReveal(g); // '받아쓰기 펼치기'
-  expect(translationsVisible(g, ended)).toBe(false);
-  expect(translationNeedsRead(g, { ...ended, folded: false })).toBe(true);
-  // A read for an older reveal completing late shows nothing.
-  expect(translationsVisible(translationGateRead(g, 0), ended)).toBe(false);
-  g = translationGateRead(g, g.reveal);
-  expect(translationsVisible(g, ended)).toBe(true);
-  // '번역 보이기' after hiding: read anew again.
-  g = translationGateReveal(g);
-  expect(translationsVisible(g, ended)).toBe(false);
-  expect(translationsVisible(translationGateRead(g, g.reveal), ended)).toBe(true);
-  // A meeting never translated: nothing to gate, nothing read.
-  const plain = { hidden: false, folded: false, withTranslations: false, pushed: false };
-  expect(translationNeedsRead(TRANSLATION_GATE, plain)).toBe(false);
-  expect(translationsVisible(TRANSLATION_GATE, plain)).toBe(true);
+it("PR #289 r11: an in-flight read is never reused — each action's read is its own, an older one's answer dropped", async () => {
+  let s = translationSourceReducer(TRANSLATION_SOURCE, { type: "reveal" }); // nonce 1 (e.g. the panel opened)
+  s = translationSourceReducer(s, { type: "reveal" }); // nonce 2 (번역 보이기, while 1 is in flight)
+  // The first read's (older) answer: dropped — nothing shown.
+  s = translationSourceReducer(s, { type: "read", nonce: 1, transcript: T("before") });
+  expect(s.source).toBeNull();
+  s = translationSourceReducer(s, { type: "read", nonce: 2, transcript: T("after") });
+  expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "after" });
+  // A real QueryClient: a read of its own key is a new request even while the shared transcript's is in flight.
+  const client = new QueryClient();
+  let calls = 0;
+  let release!: () => void;
+  const slow = new Promise<void>((r) => (release = r));
+  const fn = async () => {
+    calls++;
+    await slow;
+    return T(`call ${calls}`);
+  };
+  const shared = client.fetchQuery({ queryKey: ["meeting-transcript", "m"], queryFn: fn });
+  const own1 = client.fetchQuery({
+    queryKey: translationReadKey("m", 1),
+    queryFn: fn,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const own2 = client.fetchQuery({
+    queryKey: translationReadKey("m", 2),
+    queryFn: fn,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  release();
+  await Promise.all([shared, own1, own2]);
+  expect(calls).toBe(3);
+  client.clear();
+});
+
+it("PR #289 r11: a read and the stream in either order — the stream's newer snapshot wins", () => {
+  // The read begins, then the subscription's snapshot comes, then the (older) read answers: dropped.
+  let s = translationSourceReducer(TRANSLATION_SOURCE, { type: "reveal" });
+  s = translationSourceReducer(s, { type: "snapshot", transcript: T("stream") });
+  s = translationSourceReducer(s, { type: "read", nonce: 1, transcript: T("read") });
+  expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "stream" });
+  // The snapshot first, then a read begun after it: the read applies (nothing newer came).
+  s = translationSourceReducer(s, { type: "reveal" });
+  expect(s.source).toBeNull();
+  s = translationSourceReducer(s, { type: "read", nonce: 2, transcript: T("read2") });
+  expect(s.source?.pieces[0]!.segments[0]!.translation).toEqual({ lang: "en", text: "read2" });
+  // A failed read shows nothing (until a snapshot or another read).
+  s = translationSourceReducer(s, { type: "reveal" });
+  s = translationSourceReducer(s, { type: "readFailed", nonce: 3 });
+  expect(s.source).toBeNull();
+});
+
+it("PR #289 r11: the subscription evicted (or ended, refused, retrying) — '받아쓰기 펼치기' and '번역 보이기' each read anew", () => {
+  for (const phase of ["evicted", "ended", "refused", "retrying", "connecting"] as const)
+    expect(translationRevealNeedsRead(phase, true)).toBe(true);
+  // Live: its snapshots keep the translations current — no read.
+  expect(translationRevealNeedsRead("live", true)).toBe(false);
+  // A meeting never translated reads nothing more (the e2e's "no read after the end").
+  expect(translationRevealNeedsRead("ended", false)).toBe(false);
+  expect(translationRevealNeedsRead("evicted", false)).toBe(false);
+  // Each of the two actions makes a read of its own: nothing shown until it answers.
+  let s = translationSourceReducer(TRANSLATION_SOURCE, {
+    type: "snapshot",
+    transcript: T("last before evicted"),
+  });
+  s = translationSourceReducer(s, { type: "reveal" }); // 받아쓰기 펼치기
+  expect(s.source).toBeNull();
+  s = translationSourceReducer(s, { type: "read", nonce: s.nonce, transcript: T("masked now") });
+  s = translationSourceReducer(s, { type: "reveal" }); // 번역 보이기
+  expect(s.source).toBeNull();
+  expect(s.pending?.nonce).toBe(2);
 });
