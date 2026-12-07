@@ -572,6 +572,7 @@ export type TranslationSource = {
 export const TRANSLATION_SOURCE: TranslationSource = { source: null, pending: null, snaps: 0 };
 export type TranslationSourceEvent =
   | { type: "snapshot"; transcript: MeetingTranscript }
+  | { type: "open"; nonce: number }
   | { type: "reveal"; nonce: number }
   | { type: "read"; nonce: number; transcript: MeetingTranscript }
   | { type: "readFailed"; nonce: number };
@@ -579,8 +580,13 @@ export function translationSourceReducer(s: TranslationSource, e: TranslationSou
   switch (e.type) {
     case "snapshot":
       return { ...s, source: e.transcript, snaps: s.snaps + 1 };
+    case "open":
+      // The panel opened (r13): its read counts from the mount — a snapshot this subscription sent since is kept,
+      // and the read is dropped if any came.
+      return { ...s, pending: { nonce: e.nonce, snaps: 0 } };
     case "reveal":
-      // Nothing adopted until the read made for it answers (or the subscription sends a snapshot).
+      // Shown again ('받아쓰기 펼치기', '번역 보이기'): nothing adopted until the read made for it answers (or the
+      // subscription sends a snapshot).
       return { ...s, source: null, pending: { nonce: e.nonce, snaps: s.snaps } };
     case "read":
       if (s.pending?.nonce !== e.nonce) return s;
@@ -606,8 +612,9 @@ export function shownTranscript(
   source: MeetingTranscript | null,
   withTranslations: boolean,
 ): MeetingTranscript | undefined {
-  if (!withTranslations) return cache;
+  // The adopted transcript first, whatever else changed (r13: turning translation off never brings the cache back).
   if (source) return source;
+  if (!withTranslations) return cache;
   if (!cache) return undefined;
   return {
     ...cache,
@@ -674,14 +681,18 @@ export function MeetingPanel({
   const qc = useQueryClient();
   // PR #289 r9 P1-2, r10–r12: a translated meeting shows only a transcript this panel adopted (`TranslationSource`) —
   // its subscription's snapshot, or a read of its own after every action that shows it; never the shared cache's.
-  const withTranslations =
+  const translatedNow =
     (v?.translation?.targetLang ?? null) !== null ||
     !!transcript.data?.pieces.some((p) => p.segments.some((x) => x.translation)) ||
     !!tr.source?.pieces.some((p) => p.segments.some((x) => x.translation));
-  const reveal = () => {
+  // Once a translated meeting, for the panel's whole life (r13: turning translation off changes nothing of it).
+  const [translatedSeen, setTranslatedSeen] = useState(false);
+  if (translatedNow && !translatedSeen) setTranslatedSeen(true);
+  const withTranslations = translatedNow || translatedSeen;
+  const reveal = (kind: "open" | "reveal" = "reveal") => {
     if (!withTranslations) return;
     const nonce = nextTranslationRead();
-    dispatchTr({ type: "reveal", nonce });
+    dispatchTr({ type: kind, nonce });
     void qc
       .fetchQuery({
         queryKey: translationReadKey(conversationId, nonce),
@@ -699,7 +710,7 @@ export function MeetingPanel({
   useEffect(() => {
     if (opened.current || !withTranslations) return;
     opened.current = true;
-    reveal();
+    reveal("open");
   });
   const translationHidden = hideTranslation;
   // '번역 보이기' and '받아쓰기 펼치기': each a read of its own, whatever the stream's state (r12).
@@ -778,15 +789,16 @@ export function MeetingPanel({
       setChanging(false);
     }
   };
-  const lines = transcript.data ? meetingLines(transcript.data) : [];
   // What the transcript list shows: the words from the shared cache, each translation from this panel's source only.
   const shown = shownTranscript(transcript.data, tr.source, withTranslations);
   const shownLines = shown ? meetingLines(shown) : [];
+  // Whether there is a translation to hide: of what the list shows (r13).
+  const shownTranslated = shownLines.some((l) => l.kind === "speech" && l.translation);
   const tv = v?.translation;
   // A language may be chosen while translating or off (its owner's own off), never once halted (RC1: for good here).
   const halted = tv?.halted ?? null;
   const canChoose = !!tv && tv.available && !halted;
-  const translated = lines.some((l) => l.kind === "speech" && l.translation);
+  const translated = shownTranslated;
   return (
     <section className="meeting" aria-label="회의 녹음" data-testid="meeting-panel">
       <div className="meeting-bar" data-testid="meeting-bar">
