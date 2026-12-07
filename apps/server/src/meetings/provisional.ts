@@ -141,9 +141,12 @@ export function speechIn(pcm: Buffer): Speech {
 
 export type RawSegment = { start: number; end: number; text: string };
 
+/** White space as it is shown (PR #293 r11): each run of it one space, none at either end. */
+export const normalizeSpaces = (text: string): string => text.replace(/\s+/gu, " ").trim();
+
 /**
  * The worker's segments (seconds from the input's start) kept for display (P3, Q9): finite and in order, inside the
- * input, a non-empty text (cut to a segment's length), and none starting within `GUARD_END_MS` of the input's real end
+ * input, a non-empty text (its white space normalized, cut to a segment's length), and none starting within `GUARD_END_MS` of the input's real end
  * (after the silence cut — Whisper's last words there are mostly invented).
  */
 export function keptSegments(segments: readonly RawSegment[], inputMs: number): RawSegment[] {
@@ -151,7 +154,9 @@ export function keptSegments(segments: readonly RawSegment[], inputMs: number): 
   const endS = inputMs / 1000;
   for (const s of segments) {
     if (!Number.isFinite(s.start) || !Number.isFinite(s.end) || s.start < 0 || s.end < s.start) continue;
-    const text = s.text.trim().slice(0, MEETING_LIMITS.segmentChars);
+    // Every run of white space (tabs, line breaks, full-width ones too) one space, none at either end (PR #293 r11): the
+    // text stored is the text shown — a browser folds runs of spaces, so masking any other form could miss what is seen.
+    const text = normalizeSpaces(s.text).slice(0, MEETING_LIMITS.segmentChars).trimEnd();
     if (!text) continue;
     if (s.start >= endS - GUARD_END_MS / 1000) continue;
     out.push({ start: s.start, end: Math.min(s.end, endS), text });
