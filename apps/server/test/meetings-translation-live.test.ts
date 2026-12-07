@@ -1,0 +1,573 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  MEETING_LIVE_AT_HEADER,
+  MEETING_LIVE_SAMPLE_HEADER,
+  MEETING_LIVE_SEQ_HEADER,
+  MEETING_SESSION_HEADER,
+  MEETING_TRANSLATION_MODEL,
+  type CreateMeetingResponse,
+} from "@agentlee/shared";
+import type { LiveAnswer, LiveWorkerFactory } from "../src/meetings/live-worker.js";
+import { agreedSentences } from "../src/meetings/translate.js";
+import { defaultScript, FakeRuntime, releaseGate, typedText, type FakeStep } from "../src/runtime/fake.js";
+import type { ModelCapability } from "../src/runtime/adapter.js";
+import { knownSecrets } from "../src/secrets/known.js";
+import { closers, piece, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
+import { shownText } from "../../web/test/helpers/transcript-text.js";
+
+vi.mock("../../web/src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["conversations"] }));
+
+vi.setConfig({ testTimeout: 60_000 });
+afterEach(async () => {
+  while (closers.length) await closers.pop()!();
+});
+
+/**
+ * #300 (A): the provisional translation — complete sentences two adopted provisional results in a row agree on, sent
+ * without context, shown under the provisional text (the live stream's only: never stored, never in `GET`, the turn's
+ * note or the tool), masked with it in the order shown; withdrawn on a commit, a change of what it translated, a
+ * registration; at most one call on the server, after the confirmed work. The provisional worker is a fake (no
+ * process, no model), the runner scripted, the runtime the FakeRuntime; synthetic values only.
+ */
+
+const RATE = 16_000;
+const MODELS: ModelCapability[] = [
+  { id: "fake-large", label: "Fake Large", efforts: ["low", "medium", "high"], defaultEffort: "medium" },
+  {
+    id: MEETING_TRANSLATION_MODEL,
+    label: "Haiku 5.5",
+    efforts: ["low", "medium", "high"],
+    defaultEffort: "low",
+  },
+];
+const isTranslation = (text: string) => typedText(text).trim().startsWith("<meeting_translation>");
+const bodyOf = (input: string) =>
+  JSON.parse(typedText(input).trim().split("\n")[1]!) as {
+    source: string;
+    target: string;
+    context: { id: string; text: string }[];
+    lines: { id: string; text: string }[];
+  };
+
+describe("agreedSentences (A1): the complete sentences two results agree on", () => {
+  it("the common prefix up to its last sentence end", () => {
+    expect(agreedSentences("회의를 시작합니다. 오늘", "회의를 시작합니다. 오늘 안건은")).toBe(
+      "회의를 시작합니다.",
+    );
+    expect(agreedSentences("A. B. C", "A. B. D")).toBe("A. B.");
+    expect(agreedSentences("Hello", "Hello world")).toBe("");
+    expect(agreedSentences("", "Hello. world")).toBe("");
+  });
+
+  it("the very end of both: a sentence only when both end there (never right after a digit)", () => {
+    expect(agreedSentences("Done.", "Done.")).toBe("Done.");
+    expect(agreedSentences("Done.", "Done. More")).toBe("Done.");
+    expect(agreedSentences("Done.", "Done.x")).toBe("");
+    expect(agreedSentences("It costs 3.", "It costs 3.")).toBe("");
+    expect(agreedSentences("It costs 3.", "It costs 3.5 dollars.")).toBe("");
+  });
+
+  it("a decimal point is never a sentence end; a period after a number before a blank is", () => {
+    expect(agreedSentences("값은 3.5 입니다 그리고", "값은 3.5 입니다 그리고 또")).toBe("");
+    expect(agreedSentences("In 2024. Next one", "In 2024. Next two")).toBe("In 2024.");
+  });
+
+  it("Japanese and Chinese: a full-width end ends a sentence without a blank", () => {
+    expect(agreedSentences("今日は晴れ。明日は雨。あさ", "今日は晴れ。明日は雨。あさって")).toBe(
+      "今日は晴れ。明日は雨。",
+    );
+    expect(agreedSentences("今天下雨。明天", "今天下雨。后天")).toBe("今天下雨。");
+    expect(agreedSentences("本当？うん", "本当？ええ")).toBe("本当？");
+  });
+
+  it("a closing mark after the end goes with its sentence; a result that withdrew a sentence agrees on less", () => {
+    expect(agreedSentences('He said "yes." Then', 'He said "yes." Then we')).toBe('He said "yes."');
+    expect(agreedSentences("A. B. C.", "A. X. C.")).toBe("A.");
+  });
+});
+
+/** Speech-like PCM: 200 ms bursts of a 300 Hz tone, 100 ms of silence. */
+function speech(ms: number, amp = 3000): Buffer {
+  const n = Math.round((ms * RATE) / 1000);
+  const b = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) {
+    const k = i % 4800;
+    b.writeInt16LE(k < 3200 ? Math.round(amp * Math.sin((2 * Math.PI * 300 * i) / RATE)) : 0, i * 2);
+  }
+  return b;
+}
+
+/**
+ * The provisional worker, scripted: every call answers `next()`'s lines (one segment each, half a second apart from the
+ * window's start, or from `start` seconds) — never a process.
+ */
+function fakeLive() {
+  const st = { next: (): (string | { text: string; start: number })[] => ["잠정"], calls: 0 };
+  const factory: LiveWorkerFactory = ({ gen }) => {
+    let up = false;
+    return {
+      gen,
+      async start() {
+        up = true;
+        return true;
+      },
+      async request(): Promise<LiveAnswer> {
+        st.calls++;
+        const lines = st.next();
+        return {
+          ok: true,
+          secs: 0.1,
+          segments: lines.map((l, i) =>
+            typeof l === "string"
+              ? { start: i * 0.5, end: i * 0.5 + 0.4, text: l }
+              : { start: l.start, end: l.start + 0.4, text: l.text },
+          ),
+        };
+      },
+      async stop() {
+        up = false;
+        return "exited" as const;
+      },
+      exited: async () => undefined,
+      alive: () => up,
+    };
+  };
+  return { st, factory };
+}
+
+function register(value: string) {
+  knownSecrets.add(value);
+  closers.push(() => knownSecrets.remove(value));
+}
+
+type Hook = (text: string) => FakeStep[] | undefined;
+
+async function setup(o: { hook?: Hook; script?: Script; concurrent?: number } = {}) {
+  const live = fakeLive();
+  const rt = new FakeRuntime({
+    runTools: true,
+    models: MODELS,
+    script: (input, memory) => {
+      if (isTranslation(input.text)) {
+        const steps = o.hook?.(input.text);
+        if (steps) return steps;
+      }
+      return defaultScript(input, memory);
+    },
+  });
+  const t = await start({
+    liveWorker: live.factory,
+    runtime: rt,
+    translation: { backoffMs: 0, ...(o.concurrent ? { concurrent: o.concurrent } : {}) },
+    ...(o.script ? { script: o.script } : {}),
+  });
+  const svc = t.app.meetings!;
+  const make = async (body: Record<string, unknown>) => {
+    const r = await t.api(t.f.cookies.owner, "POST", "/api/meetings", body);
+    expect(r.statusCode, r.body).toBe(201);
+    return r.json<CreateMeetingResponse>();
+  };
+  /** `secs` seconds of speech of piece `seq` from second `from`, one-second frames, the clock a second on each. */
+  const speak = async (m: CreateMeetingResponse, seq: number, from: number, secs: number) => {
+    for (let k = 0; k < secs; k++) {
+      t.clock.t += 1000;
+      const sample = (from + k) * RATE;
+      const r = await t.app.inject({
+        method: "PUT",
+        url: `/api/meetings/${m.conversation.id}/live`,
+        headers: {
+          ...WRITE,
+          cookie: t.f.cookies.owner,
+          "content-type": "application/octet-stream",
+          [MEETING_SESSION_HEADER]: m.recorderSession,
+          [MEETING_LIVE_SEQ_HEADER]: String(seq),
+          [MEETING_LIVE_SAMPLE_HEADER]: String(sample),
+          [MEETING_LIVE_AT_HEADER]: String((seq - 1) * 30 * RATE + sample),
+        },
+        payload: speech(1000),
+      });
+      expect(r.statusCode, r.body).toBe(200);
+    }
+  };
+  /** One provisional tick and its step, then the translation's passes to their end. */
+  const tick = async () => {
+    svc.liveTick();
+    await svc.idle();
+    svc.wake();
+    await svc.translationIdle();
+  };
+  /** Two adopted results in a row (new sound before each), the worker answering these lines. */
+  const results = async (
+    m: CreateMeetingResponse,
+    seq: number,
+    from: number,
+    ...answers: (string | { text: string; start: number })[][]
+  ) => {
+    let at = from;
+    for (const a of answers) {
+      await speak(m, seq, at, 2);
+      at += 2;
+      live.st.next = () => a;
+      await tick();
+    }
+    return at;
+  };
+  /** One adopted result without waiting for the translation (a call held at its gate stays held). */
+  const adopt = async (m: CreateMeetingResponse, seq: number, at: number, lines: string[]) => {
+    await speak(m, seq, at, 2);
+    live.st.next = () => lines;
+    svc.liveTick();
+    await svc.idle();
+    svc.wake();
+    return at + 2;
+  };
+  const translations = () => rt.turnLog.filter((x) => isTranslation(x.input));
+  const provisional = (id: string) => svc.snapshot(id, { provisional: true })?.provisional ?? null;
+  return { ...t, svc, live, rt, make, speak, tick, results, adopt, translations, provisional };
+}
+type T = Awaited<ReturnType<typeof setup>>;
+
+/** The worker's start, once. */
+async function warm(t: T, m: CreateMeetingResponse) {
+  await t.speak(m, 1, 0, 3);
+  t.live.st.next = () => ["준비"];
+  await t.tick();
+  await t.tick();
+}
+
+describe("#300 (A): the provisional translation", () => {
+  it("two results agreeing on a complete sentence: it alone is sent (no context), shown under the provisional text — never stored or read by anything else", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.results(m, 1, 3, ["회의를 시작합니다. 오늘"], ["회의를 시작합니다. 오늘 안건은"]);
+    const sent = t.translations();
+    expect(sent).toHaveLength(1);
+    expect(bodyOf(sent[0]!.input)).toEqual({
+      source: "ko",
+      target: "en",
+      context: [],
+      lines: [{ id: "0.0", text: "회의를 시작합니다." }],
+    });
+    expect(sent[0]!.model).toBe(MEETING_TRANSLATION_MODEL);
+    expect(t.provisional(id)).toEqual({
+      text: "회의를 시작합니다. 오늘 안건은",
+      translation: "[en] 회의를 시작합니다.",
+    });
+    // The page: dimmed under the provisional text, said to be provisional.
+    const ev = t.svc.snapshot(id, { provisional: true })!;
+    expect(shownText(ev)).toContain("(잠정) [en] 회의를 시작합니다.");
+    // Never stored, never in GET, the turn's note, the tool, a snapshot without the provisional lines.
+    const rows = t.db.$client.prepare("select text from meeting_translations").all();
+    expect(JSON.stringify(rows)).not.toContain("시작합니다");
+    expect(JSON.stringify(await t.transcript(id))).not.toContain("시작합니다");
+    const reader = { userId: t.f.users.owner.id, conversationId: id };
+    expect(t.svc.turnNote(reader)).not.toContain("시작합니다");
+    expect(JSON.stringify(t.svc.readTool(reader, {}))).not.toContain("시작합니다");
+    expect(JSON.stringify(t.svc.snapshot(id))).not.toContain("시작합니다");
+    expect(JSON.stringify(t.svc.snapshot(id, { original: true, provisional: true }))).not.toContain("[en]");
+    // The usage: its own row, the translation's purpose.
+    const usage = t.db.$client
+      .prepare("select run_id from usage_records where purpose = 'meeting_translation'")
+      .all() as { run_id: string }[];
+    expect(usage).toHaveLength(1);
+    expect(usage[0]!.run_id.startsWith("meeting-translation:")).toBe(true);
+    // Logged: its time, never a word.
+    expect(t.log.join("")).toContain("meeting.translation_live");
+    expect(t.log.join("")).not.toContain("시작합니다");
+  });
+
+  it("the next sentence agreed: only it is sent, the earlier answer kept; an earlier sentence changed: withdrawn", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    let at = await t.results(m, 1, 3, ["첫 문장입니다. 둘"], ["첫 문장입니다. 둘째 문장"]);
+    at = await t.results(
+      m,
+      1,
+      at,
+      ["첫 문장입니다. 둘째 문장입니다. 셋"],
+      ["첫 문장입니다. 둘째 문장입니다. 셋째"],
+    );
+    expect(t.translations().map((x) => bodyOf(x.input).lines[0]!.text)).toEqual([
+      "첫 문장입니다.",
+      "둘째 문장입니다.",
+    ]);
+    expect(t.provisional(id)?.translation).toBe("[en] 첫 문장입니다. [en] 둘째 문장입니다.");
+    // The first sentence heard differently now: what was translated no longer begins the text — withdrawn at once.
+    await t.speak(m, 1, at, 2);
+    t.live.st.next = () => ["첫 문장이었어요. 둘째 문장입니다. 셋째"];
+    await t.tick();
+    expect(t.provisional(id)).toEqual({ text: "첫 문장이었어요. 둘째 문장입니다. 셋째" });
+  });
+
+  it("no sentence end: nothing is sent (no forced send); a sentence still changing: nothing either", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    const at = await t.results(
+      m,
+      1,
+      3,
+      ["끝없이 이어지는 말"],
+      ["끝없이 이어지는 말 그리고"],
+      ["끝없이 이어지는 말 그리고 또"],
+    );
+    await t.results(m, 1, at, ["바뀐 문장. 하나"], ["다른 문장. 하나"]);
+    expect(t.translations()).toEqual([]);
+    expect(t.provisional(id)?.translation).toBeUndefined();
+  });
+
+  it("a confirmed commit withdraws it; the confirmed line says 번역 중, then its own translation", async () => {
+    const first = `첫째확정 ${"가".repeat(140)}`;
+    const t = await setup({ script: { texts: { 100: first, 101: `둘째확정 ${"나".repeat(140)}` } } });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.results(m, 1, 3, ["확정 전 문장입니다. 그"], ["확정 전 문장입니다. 그리고"]);
+    expect(t.provisional(id)?.translation).toBe("[en] 확정 전 문장입니다.");
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    // Its piece confirmed: its provisional lines and their translation go.
+    expect(t.provisional(id)).toBeNull();
+    await t.svc.translationIdle();
+    const snap = t.svc.snapshot(id, { provisional: true })!;
+    expect(JSON.stringify(snap)).not.toContain("확정 전 문장");
+  });
+
+  it("a late answer is dropped: its sentence changed (or a commit came) while the call was under way", async () => {
+    let gated = true;
+    const t = await setup({ hook: (x) => (gated ? withGate(x, "a300-late") : undefined) });
+    closers.push(async () => releaseGate("a300-late"));
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.speak(m, 1, 3, 2);
+    t.live.st.next = () => ["늦은 문장입니다. 하"];
+    await t.tick();
+    await t.speak(m, 1, 5, 2);
+    t.live.st.next = () => ["늦은 문장입니다. 하나"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    t.svc.wake();
+    await vi.waitFor(() => expect(t.translations()).toHaveLength(1));
+    // Meanwhile the sentence is heard differently.
+    await t.speak(m, 1, 7, 2);
+    t.live.st.next = () => ["늦은 문장이었다. 하나"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    gated = false;
+    releaseGate("a300-late");
+    await t.svc.translationIdle();
+    expect(t.provisional(id)?.translation).toBeUndefined();
+  });
+
+  it("a value registered while the call is under way: withdrawn at once; the answer never shown", async () => {
+    let gated = true;
+    const t = await setup({ hook: (x) => (gated ? withGate(x, "a300-reg") : undefined) });
+    closers.push(async () => releaseGate("a300-reg"));
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.speak(m, 1, 3, 2);
+    t.live.st.next = () => ["등록 전 zzSYNTHa300val 문장입니다. 하"];
+    await t.tick();
+    await t.speak(m, 1, 5, 2);
+    t.live.st.next = () => ["등록 전 zzSYNTHa300val 문장입니다. 하나"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    t.svc.wake();
+    await vi.waitFor(() => expect(t.translations()).toHaveLength(1));
+    register("zzSYNTHa300val");
+    gated = false;
+    releaseGate("a300-reg");
+    await t.svc.translationIdle();
+    const p = t.provisional(id)!;
+    expect(p.translation).toBeUndefined();
+    expect(JSON.stringify(p)).not.toContain("zzSYNTHa300val");
+  });
+
+  it("the provisional text and its translation are masked as one text in the order shown (a value split between them)", async () => {
+    // Six characters of it end the provisional text (shown: a cut-off value is masked from 8 on); the rest begins its
+    // translation.
+    register("ALPHA3BETA300X");
+    const t = await setup({ hook: (x) => answerWith(x, "BETA300X 정리.") });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.results(m, 1, 3, ["안건을 정리합니다. 다음 ALPHA3"], ["안건을 정리합니다. 다음 ALPHA3"]);
+    expect(bodyOf(t.translations()[0]!.input).lines[0]!.text).toBe("안건을 정리합니다.");
+    const p = t.provisional(id)!;
+    expect(p.text).toBe("안건을 정리합니다. 다음 [숨김]");
+    expect(p.translation).toBe(" 정리.");
+    const ev = t.svc.snapshot(id, { provisional: true })!;
+    expect(JSON.stringify(ev)).not.toContain("BETA300X");
+    expect(JSON.stringify(ev)).not.toContain("ALPHA3");
+  });
+
+  it("what is sent ends before the safe end: a short prefix of a value at the provisional text's end is never sent", async () => {
+    register("끝접두.ZZQ300VALUE");
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    // Both results agree on the whole text, a sentence end at its very end — four characters of the value.
+    await t.results(m, 1, 3, ["앞 문장입니다. 뒤 끝접두."], ["앞 문장입니다. 뒤 끝접두."]);
+    const all = t
+      .translations()
+      .map((x) => x.input)
+      .join("\n");
+    expect(t.translations()).toHaveLength(1);
+    expect(bodyOf(t.translations()[0]!.input).lines[0]!.text).toBe("앞 문장입니다.");
+    expect(all).not.toContain("끝접두");
+  });
+
+  it("a value only made by the turn's JSON form (a quote escaped): masked in what is sent", async () => {
+    register('zzQ\\"uote300v');
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    await t.results(m, 1, 3, ['값은 zzQ"uote300v 입니다. 다'], ['값은 zzQ"uote300v 입니다. 다음']);
+    expect(t.translations()).toHaveLength(1);
+    const input = t.translations()[0]!.input;
+    expect(input).not.toContain('zzQ\\"uote300v');
+    expect(input).toContain("[숨김]");
+  });
+
+  it("the lines shown before translation was turned on are never sent; what comes after them is", async () => {
+    const t = await setup();
+    const m = await t.make({});
+    const id = m.conversation.id;
+    await warm(t, m);
+    const at = await t.results(m, 1, 3, ["켜기 전 문장입니다. 하"], ["켜기 전 문장입니다. 하나"]);
+    const on = await t.api(t.f.cookies.owner, "PUT", `/api/meetings/${id}/translation`, { targetLang: "en" });
+    expect(on.statusCode).toBe(200);
+    // The same lines again (as the worker gives them): nothing of them sent.
+    await t.results(m, 1, at, ["켜기 전 문장입니다. 하나"], ["켜기 전 문장입니다. 하나"]);
+    expect(t.translations()).toEqual([]);
+    // A line starting after what was heard when it was turned on: sent.
+    const after = (text: string) => ({ text, start: at + 1 });
+    await t.results(
+      m,
+      1,
+      at + 4,
+      ["켜기 전 문장입니다. 하나", after("켠 뒤 문장입니다. 둘")],
+      ["켜기 전 문장입니다. 하나", after("켠 뒤 문장입니다. 둘째")],
+    );
+    expect(t.translations().map((x) => bodyOf(x.input).lines[0]!.text)).toEqual(["켠 뒤 문장입니다."]);
+  });
+
+  it("자동 감지: sent with `auto`; a source stated as the target: never sent", async () => {
+    const t = await setup();
+    const auto = await t.make({ sourceLang: "auto", targetLang: "en" });
+    await warm(t, auto);
+    await t.results(auto, 1, 3, ["Auto sentence one. And"], ["Auto sentence one. And two"]);
+    expect(t.translations().map((x) => bodyOf(x.input).source)).toEqual(["auto"]);
+    await t.api(t.f.cookies.owner, "POST", `/api/meetings/${auto.conversation.id}/stop`, { reason: "user" });
+    await t.idle();
+    const same = await t.make({ sourceLang: "en", targetLang: "en" });
+    await warm(t, same);
+    await t.results(same, 1, 3, ["Same sentence one. And"], ["Same sentence one. And two"]);
+    expect(t.translations()).toHaveLength(1);
+  });
+
+  it("at most one provisional call on the server, never ahead of confirmed work (A3)", async () => {
+    let gated = true;
+    const first = `첫째확정 ${"가".repeat(140)}`;
+    const t = await setup({
+      hook: (x) => (gated ? withGate(x, "a300-one") : undefined),
+      script: { texts: { 100: first, 101: `둘째확정 ${"나".repeat(140)}` } },
+      concurrent: 2,
+    });
+    closers.push(async () => releaseGate("a300-one"));
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    await t.speak(m, 1, 3, 2);
+    t.live.st.next = () => ["하나의 문장입니다. 둘"];
+    await t.tick();
+    await t.speak(m, 1, 5, 2);
+    t.live.st.next = () => ["하나의 문장입니다. 둘째"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    t.svc.wake();
+    // The provisional call under way (held at its gate).
+    await vi.waitFor(() => expect(t.svc.translationRunning()).toBe(1));
+    // A new sentence agreed while it is under way: no second provisional call.
+    await t.speak(m, 1, 7, 2);
+    t.live.st.next = () => ["하나의 문장입니다. 둘째 문장입니다. 셋"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    await t.speak(m, 1, 9, 2);
+    t.live.st.next = () => ["하나의 문장입니다. 둘째 문장입니다. 셋째"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    t.svc.wake();
+    expect(t.svc.translationRunning()).toBe(1);
+    expect(t.translations()).toHaveLength(1);
+    gated = false;
+    releaseGate("a300-one");
+    await t.svc.translationIdle();
+    // Then the next sentence.
+    expect(t.translations().map((x) => bodyOf(x.input).lines[0]!.text)).toEqual([
+      "하나의 문장입니다.",
+      "둘째 문장입니다.",
+    ]);
+  });
+
+  it("confirmed work first: while it holds the server's places, no provisional call starts; after it, one does", async () => {
+    let gated = true;
+    const first = `첫째확정 ${"가".repeat(140)}`;
+    const t = await setup({
+      hook: (x) => (gated ? withGate(x, "a300-first") : undefined),
+      script: { texts: { 100: first, 101: `둘째확정 ${"나".repeat(140)}` } },
+      concurrent: 1,
+    });
+    closers.push(async () => releaseGate("a300-first"));
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    // Piece 1 confirmed: the early batch of its held line takes the place (held at its gate).
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    t.svc.wake();
+    await vi.waitFor(() => expect(t.translations()).toHaveLength(1));
+    // Piece 2's provisional lines agree on a sentence meanwhile: no provisional call.
+    const at = await t.adopt(m, 2, 0, ["확정 대기 문장입니다. 하"]);
+    await t.adopt(m, 2, at, ["확정 대기 문장입니다. 하나"]);
+    expect(t.translations().map((x) => bodyOf(x.input).lines.map((l) => l.id))).toEqual([["1.0"]]);
+    gated = false;
+    releaseGate("a300-first");
+    await t.svc.translationIdle();
+    t.svc.wake();
+    await t.svc.translationIdle();
+    expect(t.translations().map((x) => bodyOf(x.input).lines.map((l) => l.id))).toEqual([["1.0"], ["0.0"]]);
+    expect(t.provisional(m.conversation.id)?.translation).toBe("[en] 확정 대기 문장입니다.");
+  });
+
+  it("the provisional call's usage limit is the connection's: nothing more is sent until it passes", async () => {
+    let n = 0;
+    const t = await setup({
+      hook: (x) => (n++ === 0 ? [{ limit: "한도", retryAfterMs: 3_600_000 }] : answerWith(x, "번역.")),
+    });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    const at = await t.results(m, 1, 3, ["한도 문장입니다. 하"], ["한도 문장입니다. 하나"]);
+    expect(t.translations()).toHaveLength(1);
+    expect((await t.view(id)).translation).toMatchObject({ reason: "meeting_translation_limited" });
+    await t.results(m, 1, at, ["한도 문장입니다. 하나 둘. 셋"], ["한도 문장입니다. 하나 둘. 셋넷"]);
+    expect(t.translations()).toHaveLength(1);
+  });
+});
+
+/** The default translation answer after a gate. */
+function withGate(text: string, gate: string): FakeStep[] {
+  return [{ gate }, ...defaultScript({ text, model: MEETING_TRANSLATION_MODEL }, [])];
+}
+
+/** One chosen translation for the batch's (one) line. */
+function answerWith(text: string, translation: string): FakeStep[] {
+  const b = bodyOf(text);
+  return [{ text: JSON.stringify({ translations: b.lines.map((l) => ({ id: l.id, text: translation })) }) }];
+}

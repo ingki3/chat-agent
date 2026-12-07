@@ -148,7 +148,7 @@ describe("P2-2 (RE3): the start's judgment is for an earlier start's meetings on
       family: t.f,
       runtime: rt,
       script: { texts: TEXTS },
-      translation: { backoffMs: 0 },
+      translation: { backoffMs: 0, early: false },
     });
     const r = await later.api(later.f.cookies.owner, "POST", "/api/meetings", { targetLang: "en" });
     expect(r.statusCode, r.body).toBe(201);

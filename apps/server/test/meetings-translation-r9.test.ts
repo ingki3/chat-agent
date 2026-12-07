@@ -153,7 +153,7 @@ describe("P2-3: a restart during the final pass never halts a translation that w
       family: t.f,
       runtime: rt,
       script: { texts: TEXTS },
-      translation: { backoffMs: 0 },
+      translation: { backoffMs: 0, early: false },
     });
     await later.idle();
     expect(later.app.meetings!.get(id)?.translationHalted).toBeNull();

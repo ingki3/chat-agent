@@ -187,9 +187,12 @@ const MEETING_TRANSLATION_HALT_TEXT: Record<string, string> = {
 /** Why a meeting's translation halted, on screen (RC1, RD6): its own code's text, else this. */
 export const meetingTranslationHaltText = (code: string): string =>
   MEETING_TRANSLATION_TEXT[code] ?? MEETING_TRANSLATION_HALT_TEXT[code] ?? "번역이 멈췄어요.";
-/** The one line shown with the translation choice (확정 사항 1, T3). */
+/**
+ * The one line shown with the translation choice (확정 사항 1, T3) — #300: what is being said (the provisional
+ * sentences, and the newest lines before they are confirmed) goes too.
+ */
 export const MEETING_TRANSLATION_NOTICE =
-  "번역을 켜면 대본이 지금 선택된 Claude 연결로 전송돼요. 한 번 보낸 대본은 되돌릴 수 없어요.";
+  "번역을 켜면 대본과 받아쓰는 중인 문장이 지금 선택된 Claude 연결로 전송돼요. 한 번 보낸 글은 되돌릴 수 없어요.";
 
 /** Whether translation can be turned on (and why not, a fixed code). */
 export const MeetingTranslationAccess = z.object({
@@ -470,6 +473,12 @@ export const MeetingProvisional = z.object({
    * come any more; the recording and its transcription go on.
    */
   off: z.boolean().optional(),
+  /**
+   * #300 (A4): its provisional translation — complete sentences of it two results in a row agreed on, translated on the
+   * meeting's own approval (display only: never stored, never in `GET`, what the model reads or the minutes), masked
+   * with it in the order shown (right after `text`). Drawn as it is (`pre-wrap`), dimmed, as '(잠정)'.
+   */
+  translation: z.string().optional(),
 });
 export type MeetingProvisional = z.infer<typeof MeetingProvisional>;
 /** How the server joins the provisional lines into the one text it masks and the page draws (replan 3, RT8). */

@@ -219,7 +219,7 @@ describe("P1-4, P2-3 (RD4): the start's judgment", () => {
       family: t.f,
       runtime: rt,
       script: { texts: TEXTS },
-      translation: { backoffMs: 0, lines: 1 },
+      translation: { backoffMs: 0, lines: 1, early: false },
     });
     return { later, rt };
   };

@@ -42,12 +42,16 @@ export function panelText(
   return render(shown, panelProvisional(stream, sameSnapshot(shown, stream?.transcript), view, null));
 }
 
-function render(transcript: MeetingStreamEvent["transcript"], p: { text: string; off: boolean }): string {
+function render(
+  transcript: MeetingStreamEvent["transcript"],
+  p: { text: string; off: boolean; translation?: string },
+): string {
   const html = renderToStaticMarkup(
     createElement(Transcript, {
       lines: meetingLines(transcript),
       provisional: p.text,
       provisionalOff: p.off,
+      provisionalTranslation: p.translation ?? "",
       head: "",
       folded: false,
       onFold: () => undefined,

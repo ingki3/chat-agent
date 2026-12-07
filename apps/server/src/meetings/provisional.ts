@@ -341,6 +341,11 @@ export class LiveTail {
     return this.last !== undefined;
   }
 
+  /** #300: the stream's place heard so far (the newest frame's end; 0: none) — a line starting at or after it is newer. */
+  heardAt(): number {
+    return this.last?.at ?? 0;
+  }
+
   /** Milliseconds until the piece being recorded is due (from the newest frame's place and its arrival), or undefined. */
   dueInMs(now: number, pieceMs: number): number | undefined {
     if (!this.last) return undefined;

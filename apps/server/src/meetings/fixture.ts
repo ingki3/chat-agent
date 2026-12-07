@@ -77,7 +77,10 @@ export function fixtureMeetingRunner(seconds: number, o: { hold?: boolean } = {}
 /**
  * #286: the FAKE_RUNTIME server's provisional worker — no process: "ready" at once, and every tail answered with one
  * numbered line over its first half (the hallucination guard and the timeline still run as they do with the real one).
+ * #300: the line begins with the same complete sentence every time — two results in a row agree on it (the provisional
+ * translation's input), the numbered rest never.
  */
+export const FIXTURE_LIVE_SENTENCE = "회의 안건을 정리해요.";
 export function fixtureLiveWorker(): LiveWorkerFactory {
   let n = 0;
   return ({ gen }): LiveWorker => {
@@ -91,7 +94,11 @@ export function fixtureLiveWorker(): LiveWorkerFactory {
       async request(wav) {
         if (!up) return { ok: false, code: "exit" };
         const len = (readWavPcm(wav)?.length ?? 0) / (RATE * 2);
-        return { ok: true, secs: 0, segments: [{ start: 0, end: len / 2, text: `잠정 받아쓰기 ${++n}` }] };
+        return {
+          ok: true,
+          secs: 0,
+          segments: [{ start: 0, end: len / 2, text: `${FIXTURE_LIVE_SENTENCE} 잠정 받아쓰기 ${++n}` }],
+        };
       },
       async stop() {
         up = false;

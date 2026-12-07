@@ -185,7 +185,7 @@ describe("P1-5 (RC3): a restart that cut a translation halts it, whatever the mi
       family: t.f,
       runtime: rt2,
       script: { texts },
-      translation: { backoffMs: 0, lines: 1 },
+      translation: { backoffMs: 0, lines: 1, early: false },
     });
     await later.idle();
     expect(later.app.meetings!.get(id)!.translationHalted).toBe("meeting_interrupted");

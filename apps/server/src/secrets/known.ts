@@ -1591,6 +1591,22 @@ export function scrubContent(content: string, opts: { registry?: KnownSecrets } 
 }
 
 /**
+ * #300: how much of a text that may still grow at its end can go out now — `StreamScrubber`'s own rule, without its
+ * `end()`: everything before the earliest start of a match the text ends inside (any depth — a short prefix of 1–7
+ * characters too, raw or in any form the scan reads) and before a complete match running past it. What lies before
+ * this point never becomes part of a known value, whatever comes after it; what lies after it may. `text.length`:
+ * all of it.
+ */
+export function knownSafeEnd(text: string, registry: KnownSecrets = knownSecrets): number {
+  const m = registry.matcher();
+  if (!m || !text) return text.length;
+  const s = scan(text, m, "stream");
+  let cut = s.partialAt === Infinity ? text.length : s.partialAt;
+  for (const [a, b] of s.ranges) if (a < cut && b > cut) cut = a;
+  return Math.max(0, Math.min(cut, text.length));
+}
+
+/**
  * Scrubs a stream chunk by chunk. `push` returns what may go out now; text that may still become a secret with
  * the next chunk is held back. `end` returns the rest (a cut-off secret at the very end is masked).
  */

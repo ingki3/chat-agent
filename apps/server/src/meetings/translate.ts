@@ -78,6 +78,11 @@ export type TranslationLine = {
   text: string;
   /** None of its words is held any more: confirmed. */
   released: boolean;
+  /**
+   * #300 (0, B1): every word of it may be sent now — confirmed, or held but wholly before the safe end (no word of it can
+   * still become part of a known value with the words to come). Not given: only when confirmed.
+   */
+  safe?: boolean;
   /** Its language: the meeting's source language, or Whisper's detected one under `auto` (null: not known). */
   lang: string | null;
 };
@@ -91,10 +96,15 @@ export type TranslationLimits = {
   /** Batches tried for a line before it says 번역 실패, and the wait before the next (doubled each time). */
   attempts: number;
   backoffMs: number;
-  /** Batches running on the whole server at once. */
+  /** Batches running on the whole server at once (#300: a provisional call among them — at most one, A3). */
   concurrent: number;
   /** One batch at most this long. */
   batchMs: number;
+  /**
+   * #300 (B1): held lines before the safe end are translated at their piece's commit (kept in memory until stored).
+   * Off: only confirmed lines are sent (#287's rules alone — the tests of those).
+   */
+  early: boolean;
 };
 
 const DEFAULT_LIMITS: TranslationLimits = {
@@ -105,6 +115,7 @@ const DEFAULT_LIMITS: TranslationLimits = {
   backoffMs: 5000,
   concurrent: 2,
   batchMs: 60_000,
+  early: true,
 };
 
 export type TranslationDeps = {
@@ -151,6 +162,11 @@ export type TranslationHost = {
   get(id: string): MeetingRow | undefined;
   /** The masked lines now (undefined: the meeting is gone). */
   lines(id: string): TranslationLine[] | undefined;
+  /**
+   * #300 (A1): the provisional text as it may be sent now (masked as shown, from where its translation may begin up to
+   * its safe end), with the tail and generation it is of — undefined: none shown.
+   */
+  liveSource?(id: string): { text: string; tail: object; gen: number } | undefined;
   /** The switch. */
   enabled(): boolean;
   /** The owner's account is active. */
@@ -208,6 +224,8 @@ type Planned = {
 
 type Job = {
   id: string;
+  /** #300: a batch of confirmed lines (stored), or of held lines before the safe end (`early`: kept in memory, B2). */
+  kind: "confirmed" | "early";
   meetingId: string;
   abort: AbortController;
   gen: number;
@@ -223,6 +241,45 @@ type Job = {
 
 /** An answer received whose write failed (P2): kept with its job (its fingerprint) and only the write tried again. */
 type Unsaved = { job: Job; answer: Map<string, string> | undefined; tries: number; at: number };
+
+/**
+ * #300 (B2): an early batch's answer — held lines translated before their words are stored — kept in memory and shown
+ * while its lines read as they were sent; stored by the usual write once they are all confirmed (the same batch
+ * fingerprint and approval — Haiku never asked again), else dropped. A restart forgets it with the held words.
+ */
+type Early = { job: Job; answer: Map<string, string> };
+
+/**
+ * #300 (A2): a meeting's provisional translation — display only, never stored: the source last adopted (`prev`), the
+ * prefix of it translated (`covered`) and its translations in order, the agreed prefix still to reach (`want`), the
+ * one call under way. Of one target, pin and boundary (`key`) and one tail generation; anything else withdraws it.
+ */
+type LiveState = {
+  key: string;
+  tail: object;
+  gen: number;
+  prev: string | undefined;
+  covered: string;
+  parts: string[];
+  want: string;
+  /** An agreed prefix whose call failed: not asked again until more is agreed. */
+  failed: string;
+  job: LiveJob | undefined;
+};
+
+type LiveJob = {
+  id: string;
+  meetingId: string;
+  abort: AbortController;
+  access: Ok;
+  cred: { base: number | null; authType: "api_key" | "subscription" };
+  state: LiveState;
+  target: MeetingTargetLang;
+  /** The source's translated prefix when it was planned, and the agreed prefix it reaches. */
+  from: string;
+  want: string;
+  done?: Promise<void>;
+};
 
 type Row = typeof meetingTranslations.$inferSelect;
 /** A target boundary (T5): from this line on, this target — on the approval given with it (RA2). */
@@ -248,6 +305,7 @@ type LimitWrite = {
 };
 
 const key = (l: { seq: number; index: number }) => `${l.seq}.${l.index}`;
+type RangeMode = "released" | "safe" | "any";
 const rowKey = (r: { seq: number; lineIndex: number }) => `${r.seq}.${r.lineIndex}`;
 const before = (a: { seq: number; index: number }, b: { seq: number; index: number }) =>
   a.seq < b.seq || (a.seq === b.seq && a.index <= b.index);
@@ -356,6 +414,12 @@ export function readAnswer(text: string): Map<string, string> | undefined {
   }
 }
 
+/** A line's answer as it may be stored: trimmed, not empty, not out of all proportion to the line. */
+function answerText(answer: Map<string, string> | undefined, l: TranslationLine): string | undefined {
+  const raw = answer?.get(key(l))?.trim();
+  return raw && raw.length <= Math.max(400, l.text.length * 4 + 200) ? raw : undefined;
+}
+
 /** The fingerprint of what a batch sent (T3): the source language, the target, every line's id, language and masked words. */
 export function batchFp(
   source: MeetingSourceLang,
@@ -434,12 +498,63 @@ const samePin = (a: Approval, b: Approval) =>
   (a.connectionId ?? null) === (b.connectionId ?? null) &&
   (a.credentialVersion ?? null) === (b.credentialVersion ?? null);
 
+/** Sentence ends (A1): `.?!…` (ASCII and their full-width forms), `。` — and the closing marks that may follow one. */
+const SENTENCE_END = new Set([".", "?", "!", "…", "。", "？", "！", "．"]);
+const CJK_END = new Set(["。", "？", "！", "．"]);
+const CLOSERS = new Set(['"', "'", "”", "’", ")", "）", "」", "』", "】", "]", "》", "〉"]);
+const isBlank = (c: string | undefined) => c !== undefined && /\s/.test(c);
+const isDigit = (c: string | undefined) => c !== undefined && c >= "0" && c <= "9";
+
+/**
+ * #300 (A1): the complete sentences two consecutive adopted results agree on — their common prefix up to its last
+ * sentence end. A full-width end (`。？！`) ends a sentence by itself (Japanese and Chinese run sentences on without a
+ * space); any other one only before a blank — in both, or where one result ends and the other goes on with a blank, or
+ * at the very end of both (never right after a digit there: `3.` may become `3.5`). A `.` before a digit is never one.
+ * "" when there is none.
+ */
+export function agreedSentences(a: string, b: string): string {
+  let n = 0;
+  const max = Math.min(a.length, b.length);
+  while (n < max && a.charCodeAt(n) === b.charCodeAt(n)) n++;
+  const cp = a.slice(0, n);
+  let end = 0;
+  for (let i = 0; i < cp.length; i++) {
+    const c = cp[i]!;
+    if (!SENTENCE_END.has(c)) continue;
+    let j = i + 1;
+    while (j < cp.length && (SENTENCE_END.has(cp[j]!) || CLOSERS.has(cp[j]!))) j++;
+    if (CJK_END.has(c)) {
+      end = j;
+      continue;
+    }
+    if (j < cp.length) {
+      if (isBlank(cp[j])) end = j;
+      continue;
+    }
+    // At the common prefix's end: each result ends there or goes on with a blank (`3.` at both ends: maybe `3.5`).
+    const na = j < a.length ? a[j] : undefined;
+    const nb = j < b.length ? b[j] : undefined;
+    if ((na !== undefined && !isBlank(na)) || (nb !== undefined && !isBlank(nb))) continue;
+    if (na === undefined && nb === undefined && c === "." && isDigit(cp[i - 1])) continue;
+    end = j;
+  }
+  return cp.slice(0, end);
+}
+
 export class MeetingTranslator {
   private readonly limits: TranslationLimits;
   /** Meetings this process translates (made with a target, or given one): a restart forgets them. */
   private readonly active = new Set<string>();
-  /** The batch under way per meeting. */
+  /** The batch under way per meeting (confirmed lines). */
   private readonly jobs = new Map<string, Job>();
+  /** #300 (B1): the early batch under way per meeting (held lines before the safe end) — beside its confirmed one. */
+  private readonly earlyJobs = new Map<string, Job>();
+  /** #300 (B2): early answers kept per meeting until their lines are confirmed. */
+  private readonly early = new Map<string, Early[]>();
+  /** #300 (B1): per meeting, the tries keys an early batch was sent for (once each — the rest is the usual path's). */
+  private readonly earlyTried = new Map<string, Set<string>>();
+  /** #300 (A2): the provisional translation per recording meeting (display only). */
+  private readonly live = new Map<string, LiveState>();
   /** Per meeting: raised whenever what was sent may no longer be right — a job (or kept answer) of an older one is dropped. */
   private readonly gens = new Map<string, number>();
   /**
@@ -886,8 +1001,11 @@ export class MeetingTranslator {
   /** Not translated any more here: its batch stopped, its answer (kept or coming) never stored. Halts stay. */
   drop(meetingId: string, code?: MeetingCode): void {
     this.stopJob(meetingId, code);
+    this.liveReset(meetingId);
     this.gens.delete(meetingId);
     this.unsaved.delete(meetingId);
+    this.early.delete(meetingId);
+    this.earlyTried.delete(meetingId);
     this.sent.delete(meetingId);
     this.limitedHere.delete(meetingId);
     const was = this.active.delete(meetingId);
@@ -897,16 +1015,38 @@ export class MeetingTranslator {
 
   /** Everything stopped (the switch off): no meeting is translated any more by this process. */
   dropAll(): void {
-    for (const id of new Set([...this.active, ...this.jobs.keys(), ...this.unsaved.keys()])) this.drop(id);
+    for (const id of new Set([
+      ...this.active,
+      ...this.jobs.keys(),
+      ...this.earlyJobs.keys(),
+      ...this.unsaved.keys(),
+      ...this.early.keys(),
+      ...this.live.keys(),
+    ]))
+      this.drop(id);
   }
 
-  private stopJob(meetingId: string, code?: MeetingCode, invalidated = false): void {
-    const job = this.jobs.get(meetingId);
-    if (!job) return;
-    if (invalidated) job.invalidated = true;
-    this.jobs.delete(meetingId);
+  /**
+   * The meeting's batches stopped (`which`: one kind only — #300), their answers never stored: its generation raised
+   * (a kept answer of the one before is dropped too).
+   */
+  private stopJob(
+    meetingId: string,
+    code?: MeetingCode,
+    invalidated = false,
+    which: "all" | Job["kind"] = "all",
+  ): void {
+    const stopped: Job[] = [];
+    for (const map of [this.jobs, this.earlyJobs]) {
+      const job = map.get(meetingId);
+      if (!job || (which !== "all" && job.kind !== which)) continue;
+      if (invalidated) job.invalidated = true;
+      map.delete(meetingId);
+      if (!job.abort.signal.aborted) job.abort.abort();
+      stopped.push(job);
+    }
+    if (!stopped.length) return;
     if (this.active.has(meetingId)) this.gens.set(meetingId, (this.gens.get(meetingId) ?? 0) + 1);
-    if (!job.abort.signal.aborted) job.abort.abort();
     if (code)
       logEvent(this.host.log, "warn", "meeting.translation_failed", {
         conversationId: meetingId,
@@ -920,24 +1060,36 @@ export class MeetingTranslator {
    */
   registered(): void {
     this.idleAt.clear();
-    const stale = (id: string, plan: Planned) => {
+    const stale = (id: string, plan: Planned, mode: RangeMode = "released") => {
       try {
         const lines = this.host.lines(id);
         const m = this.host.get(id);
         if (!lines || !m) return true;
-        const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!);
+        const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!, mode);
         return !now || batchFp(m.sourceLang, plan.target, now) !== plan.fp;
       } catch {
         return true;
       }
     };
     for (const [id, job] of [...this.jobs])
-      if (stale(id, job.plan)) this.stopJob(id, "meeting_translation_failed", true);
+      if (stale(id, job.plan)) this.stopJob(id, "meeting_translation_failed", true, "confirmed");
+    // #300 (B): an early batch's input must still be sendable — a value now beginning at its end stops it too.
+    for (const [id, job] of [...this.earlyJobs])
+      if (stale(id, job.plan, "safe")) this.stopJob(id, "meeting_translation_failed", true, "early");
     for (const [id, u] of [...this.unsaved])
       if (stale(id, u.job.plan)) {
         this.count(u.job, -1);
         this.unsaved.delete(id);
       }
+    for (const [id, list] of [...this.early]) {
+      const left = list.filter((e) => !stale(id, e.job.plan, "any"));
+      if (left.length !== list.length) this.host.changed(id);
+      if (left.length) this.early.set(id, left);
+      else this.early.delete(id);
+    }
+    // #300 (A2): every provisional translation withdrawn at once, its call stopped (a translated phrase may hold the
+    // new value in another form — masking what it says is not enough).
+    for (const id of [...this.live.keys()]) this.liveReset(id);
   }
 
   /** Meetings that have stored translations (a registration masks each of them whole). */
@@ -1090,16 +1242,22 @@ export class MeetingTranslator {
     return `${key(l)}|${fp}`;
   }
 
+  /**
+   * The lines from `a` to `b` now (consecutive) — every one confirmed (`released`), every one sendable now (`safe`, #300:
+   * confirmed or held before the safe end), or as they are (`any`) — else undefined.
+   */
   private rangeOf(
     lines: readonly TranslationLine[],
     a: { seq: number; index: number },
     b: { seq: number; index: number },
+    mode: RangeMode = "released",
   ): TranslationLine[] | undefined {
     const i = lines.findIndex((l) => l.seq === a.seq && l.index === a.index);
     const j = lines.findIndex((l) => l.seq === b.seq && l.index === b.index);
     if (i < 0 || j < i) return undefined;
     const range = lines.slice(i, j + 1);
-    return range.every((l) => l.released) ? range : undefined;
+    const ok = (l: TranslationLine) => mode === "any" || l.released || (mode === "safe" && l.safe === true);
+    return range.every(ok) ? range : undefined;
   }
 
   private valid(source: MeetingSourceLang, r: Row, lines: readonly TranslationLine[]): boolean {
@@ -1137,13 +1295,19 @@ export class MeetingTranslator {
       v = { state: "halted", reason: "meeting_translation_unavailable" };
     }
     const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
+    // #300 (B2): early answers shown while their lines read as sent (on the meeting's pin, of their boundary).
+    const early =
+      v.state === "active" ? this.earlyShown(m, lines, targets, v.approval) : new Map<string, string>();
     for (const [i, l] of lines.entries()) {
       const b = this.boundaryOf(targets, l);
       const target = b?.targetLang;
       if (!b || !target || l.lang === target) continue;
       const r = rows.get(key(l));
       const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines);
-      const done = ok && r.status === "done" && r.text !== null;
+      const stored = ok && r.status === "done" && r.text !== null;
+      const kept = !stored && !b.revoked ? early.get(key(l)) : undefined;
+      const done = stored || kept !== undefined;
+      const text = stored ? r.text! : kept!;
       // A revoked approval (RC1): its connection gone or its credential replaced — 번역 실패 even when translated;
       // halted for another reason or turned off — what was translated stays shown, the rest 번역 실패. A halt the
       // check finds but has not written yet reads the same (RF2).
@@ -1151,14 +1315,14 @@ export class MeetingTranslator {
       if (revoked) {
         out.set(
           key(l),
-          done && revoked !== "meeting_translation_connection"
+          stored && revoked !== "meeting_translation_connection"
             ? { lang: target, text: r.text! }
             : { lang: target, state: "failed" },
         );
         continue;
       }
       if (done) {
-        out.set(key(l), { lang: target, text: r.text! });
+        out.set(key(l), { lang: target, text });
         continue;
       }
       if (this.tries(m.conversationId, this.triesKey(lines, i, b), r, ok).n >= this.limits.attempts) {
@@ -1170,6 +1334,34 @@ export class MeetingTranslator {
         if (!mine) out.set(key(l), { lang: target, state: "failed" });
         else if (this.active.has(m.conversationId)) out.set(key(l), { lang: target, state: "pending" });
       } else if (v.state === "halted") out.set(key(l), { lang: target, state: "failed" });
+    }
+    return out;
+  }
+
+  /**
+   * #300 (B2): the early answers that may be shown now, per line: of this generation, every line of the batch (and its
+   * context) reading as it was sent, of its boundary and target, on the meeting's pin now.
+   */
+  private earlyShown(
+    m: MeetingRow,
+    lines: readonly TranslationLine[],
+    targets: readonly Target[],
+    approval: Approval,
+  ): Map<string, string> {
+    const out = new Map<string, string>();
+    const id = m.conversationId;
+    for (const e of this.early.get(id) ?? []) {
+      const plan = e.job.plan;
+      if ((this.gens.get(id) ?? 0) !== e.job.gen || !samePin(plan.approval, approval)) continue;
+      const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!, "any");
+      if (!now || batchFp(m.sourceLang, plan.target, now) !== plan.fp) continue;
+      for (const l of plan.lines) {
+        const b = this.boundaryOf(targets, l);
+        if (!b || b.targetLang !== plan.target || b.fromSeq !== plan.boundary.fromSeq) continue;
+        if (b.fromIndex !== plan.boundary.fromIndex) continue;
+        const text = answerText(e.answer, l);
+        if (text !== undefined) out.set(key(l), text);
+      }
     }
     return out;
   }
@@ -1200,6 +1392,22 @@ export class MeetingTranslator {
         });
       }
     }
+    // #300 (A3): the provisional translation after every confirmed batch was given its place.
+    try {
+      this.liveStep();
+    } catch (e) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", {
+        meetingCode: "meeting_translation_failed",
+        err: e,
+      });
+    }
+  }
+
+  /** Batches running on the whole server (confirmed, early and provisional ones). */
+  private busy(): number {
+    let n = this.jobs.size + this.earlyJobs.size;
+    for (const st of this.live.values()) if (st.job) n++;
+    return n;
   }
 
   /** A job's own verdict: active, sendable, on its approval and with the model and effort it was started with. */
@@ -1218,32 +1426,125 @@ export class MeetingTranslator {
   private stepOne(id: string): void {
     const m = this.host.get(id);
     if (!m) return this.drop(id);
-    const job = this.jobs.get(id);
-    if (job) {
-      const j = this.jobVerdict(m, job, true);
-      if (j !== "ok") this.stopJob(id, "meeting_translation_unavailable", true);
-      return;
-    }
+    const running = [this.jobs.get(id), this.earlyJobs.get(id)].filter((j): j is Job => !!j);
+    for (const job of running)
+      if (this.jobVerdict(m, job, true) !== "ok") {
+        this.stopJob(id, "meeting_translation_unavailable", true);
+        return;
+      }
     const v = this.evaluate(m, { apply: true });
     if (v.state !== "active") return this.drop(id);
+    // #300 (B2): early answers whose lines are all confirmed now — stored by the usual write (or dropped).
+    if (this.early.has(id)) this.promote(id);
     const kept = this.unsaved.get(id);
-    if (kept) return this.saveAgain(id, kept);
-    const state = `${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}:${m.translationConnectionId ?? ""}`;
-    if (this.idleAt.get(id) === state) return;
-    if (this.jobs.size >= this.limits.concurrent) return;
-    const lines = this.host.lines(id);
-    if (!lines) return this.drop(id);
-    const { plan, waiting } = this.plan(m, lines, v);
-    if (!plan) {
-      // A usage limit, a wait before a retry: looked at again on the next passes.
-      if (waiting) return;
-      // Nothing left that may be sent: once the recording is over (every line confirmed), done here (T4).
-      if (m.status !== "recording" && m.status !== "finishing" && lines.every((l) => l.released))
-        return this.drop(id);
-      this.idleAt.set(id, state);
+    if (kept) {
+      if (!running.length) this.saveAgain(id, kept);
       return;
     }
-    this.launch(m, plan.access, plan);
+    if (this.jobs.has(id) && this.earlyJobs.has(id)) return;
+    const state = `${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}:${m.translationConnectionId ?? ""}`;
+    if (this.idleAt.get(id) === state) return;
+    if (this.busy() >= this.limits.concurrent) return;
+    const lines = this.host.lines(id);
+    if (!lines) return this.drop(id);
+    let waiting = false;
+    let launched = false;
+    // The confirmed lines first; then (B1, never in the same batch) the held lines before the safe end.
+    if (!this.jobs.has(id)) {
+      const p = this.plan(m, lines, v);
+      waiting = p.waiting;
+      if (p.plan) {
+        this.launch(m, p.plan.access, p.plan, "confirmed");
+        launched = true;
+      }
+    }
+    if (this.limits.early && !this.earlyJobs.has(id) && this.busy() < this.limits.concurrent) {
+      const e = this.planEarly(m, lines, v);
+      if (e) {
+        this.launch(m, e.access, e, "early");
+        launched = true;
+      }
+    }
+    // Under way, a usage limit, a wait before a retry: looked at again on the next passes.
+    if (launched || waiting || this.jobs.has(id) || this.earlyJobs.has(id)) return;
+    // Nothing left that may be sent: once the recording is over (every line confirmed), done here (T4).
+    if (
+      m.status !== "recording" &&
+      m.status !== "finishing" &&
+      lines.every((l) => l.released) &&
+      !this.early.has(id)
+    )
+      return this.drop(id);
+    this.idleAt.set(id, state);
+  }
+
+  /**
+   * #300 (B2): right before the target changes or translation is turned off (its approvals revoked — RD1): the early
+   * answers whose lines are all confirmed already are stored now, as a pass would (the same write and checks) — what was
+   * translated and confirmed stays; an answer of a line still held goes with the approvals. Never throws.
+   */
+  settle(meetingId: string): void {
+    try {
+      if (this.early.has(meetingId)) this.promote(meetingId);
+    } catch (e) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", { conversationId: meetingId, err: e });
+    }
+  }
+
+  /**
+   * #300 (B2): a meeting's early answers whose lines are all confirmed now, stored by the usual write (`commit` — its
+   * generation, check and fingerprint first; Haiku is not asked again): read otherwise, dropped (the usual path sends
+   * those lines). One whose write failed waits as an unsaved answer does.
+   */
+  private promote(id: string): void {
+    const list = this.early.get(id);
+    if (!list?.length) return void this.early.delete(id);
+    const lines = this.host.lines(id);
+    if (!lines) return;
+    const left: Early[] = [];
+    for (const e of list) {
+      const plan = e.job.plan;
+      if ((this.gens.get(id) ?? 0) !== e.job.gen) continue;
+      const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!, "any");
+      if (!now) continue;
+      if (!now.every((l) => l.released)) {
+        left.push(e);
+        continue;
+      }
+      try {
+        const r = this.commit(e.job, e.answer, false);
+        if (r === "wait") left.push(e);
+        else if (r === "halt") {
+          const m = this.host.get(id);
+          if (m) this.jobVerdict(m, e.job, true);
+        } else if (r)
+          logEvent(
+            this.host.log,
+            r.failed ? "warn" : "info",
+            r.failed ? "meeting.translation_failed" : "meeting.translated",
+            {
+              conversationId: id,
+              count: r.done,
+              attempt: 1,
+              ...(r.failed ? { meetingCode: "meeting_translation_failed" as const } : {}),
+            },
+          );
+        else this.idleAt.delete(id);
+      } catch (err) {
+        if (!this.unsaved.has(id))
+          this.unsaved.set(id, { job: e.job, answer: e.answer, tries: 1, at: this.host.now() });
+        else left.push(e);
+        logEvent(this.host.log, "warn", "meeting.translation_failed", {
+          conversationId: id,
+          meetingCode: "meeting_translation_failed",
+          err,
+        });
+      }
+    }
+    // Dropped meanwhile (a halt found at a write): nothing kept.
+    if (this.early.get(id) !== list) return;
+    if (left.length) this.early.set(id, left);
+    else this.early.delete(id);
   }
 
   private saveAgain(id: string, u: Unsaved): void {
@@ -1320,7 +1621,10 @@ export class MeetingTranslator {
     const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
     const now = this.host.now();
     let waiting = false;
+    // #300 (B2): lines an early batch is translating or whose early answer waits to be stored are not sent again.
+    const early = this.earlyLines(m.conversationId);
     const due = (i: number): { b: Target; tried: number; key: string } | null => {
+      if (early.has(key(lines[i]!))) return null;
       const p = this.resendable(m, lines, i, targets, rows);
       if (!p) return null;
       const { b, key: k, t } = p;
@@ -1372,10 +1676,85 @@ export class MeetingTranslator {
     return { waiting };
   }
 
-  private launch(m: MeetingRow, access: Ok, plan: Planned): void {
+  /** #300 (B2): the lines (`seq.index`) of a meeting's early batch under way and of its kept early answers. */
+  private earlyLines(meetingId: string): Set<string> {
+    const out = new Set<string>();
+    const job = this.earlyJobs.get(meetingId);
+    for (const l of job?.plan.lines ?? []) out.add(key(l));
+    for (const e of this.early.get(meetingId) ?? []) for (const l of e.job.plan.lines) out.add(key(l));
+    return out;
+  }
+
+  /**
+   * #300 (B1): the next early batch of an active meeting — held lines wholly before the safe end (`safe`), of a target
+   * not their language, not revoked, on the meeting's pin, not sent early before on this input (once each), not in
+   * another early batch; consecutive, of one boundary, up to `lines` and `chars`; as context the `context` lines before
+   * it of the same approval (confirmed or sendable). Never with confirmed lines: their batch is stored at once.
+   */
+  private planEarly(
+    m: MeetingRow,
+    lines: readonly TranslationLine[],
+    v: Extract<Verdict, { state: "active" }>,
+  ): (Planned & { access: Ok }) | undefined {
+    if (!v.access.ok) return undefined;
+    const access = v.access;
+    const targets = this.targets(m.conversationId);
+    if (!targets.some((t) => t.targetLang)) return undefined;
+    const tried = this.earlyTried.get(m.conversationId);
+    // Tries keys of lines confirmed since are of no use any more.
+    if (tried) {
+      const held = new Set(lines.filter((l) => !l.released).map(key));
+      for (const k of [...tried]) if (!held.has(k.split("|")[0]!)) tried.delete(k);
+    }
+    const taken = this.earlyLines(m.conversationId);
+    const due = (i: number): { b: Target; key: string } | null => {
+      const l = lines[i]!;
+      if (l.released || l.safe !== true || taken.has(key(l))) return null;
+      const b = this.boundaryOf(targets, l);
+      if (!b?.targetLang || l.lang === b.targetLang || b.revoked || !samePin(b, v.approval)) return null;
+      const k = this.triesKey(lines, i, b);
+      return tried?.has(k) ? null : { b, key: k };
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const first = due(i);
+      if (!first) continue;
+      const batch = [lines[i]!];
+      const keys = new Map([[key(lines[i]!), first.key]]);
+      let chars = lines[i]!.text.length;
+      for (let j = i + 1; j < lines.length && batch.length < this.limits.lines; j++) {
+        const l = lines[j]!;
+        const d = due(j);
+        if (!d || d.b !== first.b || chars + l.text.length > this.limits.chars) break;
+        batch.push(l);
+        keys.set(key(l), d.key);
+        chars += l.text.length;
+      }
+      // Its context (the lines right before it, of its boundary) only when every word of it may be sent now too.
+      const context = lines
+        .slice(Math.max(0, i - this.limits.context), i)
+        .filter((x) => this.within(first.b, x));
+      const use = context.every((x) => x.released || x.safe === true) ? context : [];
+      const target = first.b.targetLang!;
+      return {
+        target,
+        boundary: { fromSeq: first.b.fromSeq, fromIndex: first.b.fromIndex },
+        approval: { connectionId: first.b.connectionId, credentialVersion: first.b.credentialVersion },
+        keys,
+        lines: batch,
+        context: use,
+        fp: batchFp(m.sourceLang, target, [...use, ...batch]),
+        tried: 0,
+        access,
+      };
+    }
+    return undefined;
+  }
+
+  private launch(m: MeetingRow, access: Ok, plan: Planned, kind: Job["kind"]): void {
     const id = m.conversationId;
     const job: Job = {
       id: crypto.randomUUID(),
+      kind,
       meetingId: id,
       abort: new AbortController(),
       gen: this.gens.get(id) ?? 0,
@@ -1388,7 +1767,7 @@ export class MeetingTranslator {
       counted: false,
       invalidated: false,
     };
-    this.jobs.set(id, job);
+    (kind === "early" ? this.earlyJobs : this.jobs).set(id, job);
     job.done = this.run(job, m.ownerId, m.sourceLang)
       .catch((e: unknown) => {
         logEvent(this.host.log, "warn", "meeting.translation_failed", {
@@ -1398,29 +1777,45 @@ export class MeetingTranslator {
         });
       })
       .finally(() => {
-        if (this.jobs.get(id) === job) this.jobs.delete(id);
-        if (!this.active.has(id) && !this.jobs.has(id) && !this.unsaved.has(id)) this.gens.delete(id);
+        const map = kind === "early" ? this.earlyJobs : this.jobs;
+        if (map.get(id) === job) map.delete(id);
+        if (
+          !this.active.has(id) &&
+          !this.jobs.has(id) &&
+          !this.earlyJobs.has(id) &&
+          !this.unsaved.has(id) &&
+          !this.early.has(id)
+        )
+          this.gens.delete(id);
       });
   }
 
   private current(job: Job): boolean {
+    const map = job.kind === "early" ? this.earlyJobs : this.jobs;
     return (
       !this.closed &&
       !job.abort.signal.aborted &&
-      this.jobs.get(job.meetingId) === job &&
+      map.get(job.meetingId) === job &&
       (this.gens.get(job.meetingId) ?? 0) === job.gen
     );
   }
 
+  /**
+   * What the batch sent, read the same now — its range confirmed (an early batch's: confirmed or still sendable, #300)
+   * and its fingerprint the same — or undefined.
+   */
   private sameNow(job: Job, m: MeetingRow): TranslationLine[] | undefined {
     const plan = job.plan;
     const range = [...plan.context, ...plan.lines];
     const lines = this.host.lines(job.meetingId);
-    const now = lines && this.rangeOf(lines, range[0]!, range.at(-1)!);
+    const now =
+      lines && this.rangeOf(lines, range[0]!, range.at(-1)!, job.kind === "early" ? "safe" : "released");
     return now && batchFp(m.sourceLang, plan.target, now) === plan.fp ? now : undefined;
   }
 
   private count(job: Job, by: 1 | -1): void {
+    // #300 (B1): an early batch counts no try of its lines (they are sent the usual way once confirmed).
+    if (job.kind === "early") return;
     if (by < 0 && !job.counted) return;
     job.counted = by > 0;
     const lines = this.sent.get(job.meetingId) ?? new Map<string, { n: number; at: number }>();
@@ -1468,6 +1863,12 @@ export class MeetingTranslator {
             this.host.registry,
           );
           if (turn === undefined) unsafe = true;
+          // #300 (B1): an early batch goes once per input of its lines.
+          else if (job.kind === "early") {
+            const tried = this.earlyTried.get(job.meetingId) ?? new Set<string>();
+            for (const k of plan.keys.values()) tried.add(k);
+            this.earlyTried.set(job.meetingId, tried);
+          }
           return turn;
         },
       },
@@ -1480,6 +1881,8 @@ export class MeetingTranslator {
         conversationId: job.meetingId,
         meetingCode: "meeting_translation_failed",
       });
+      // #300: an early batch writes nothing — its lines go the usual way once confirmed.
+      if (job.kind === "early") return;
       try {
         this.commit(job, undefined, true);
       } catch (e) {
@@ -1495,6 +1898,7 @@ export class MeetingTranslator {
       return;
     }
     const answer = out.ended === "done" ? readAnswer(out.text) : undefined;
+    if (job.kind === "early") return this.keepEarly(job, answer, started);
     let n: { done: number; failed: number } | "halt" | "wait" | undefined;
     try {
       n = this.commit(job, answer, true);
@@ -1535,12 +1939,40 @@ export class MeetingTranslator {
   }
 
   /**
+   * #300 (B2): an early batch's answer kept in memory (shown at once) — only while it is still the meeting's, its check
+   * passes and what it sent reads the same and may still be sent; else dropped (its lines go the usual way).
+   */
+  private keepEarly(job: Job, answer: Map<string, string> | undefined, started: number): void {
+    const id = job.meetingId;
+    if (!answer || !this.current(job)) return;
+    const m = this.host.get(id);
+    if (!m) return;
+    const j = this.jobVerdict(m, job, false);
+    if (j === "halt") return void this.jobVerdict(m, job, true);
+    if (j !== "ok") return;
+    if (!this.sameNow(job, m)) {
+      this.idleAt.delete(id);
+      return;
+    }
+    if (!job.plan.lines.some((l) => answerText(answer, l) !== undefined)) return;
+    this.early.set(id, [...(this.early.get(id) ?? []), { job, answer }]);
+    this.host.changed(id);
+    logEvent(this.host.log, "info", "meeting.translation_live", {
+      conversationId: id,
+      meetingLive: "held",
+      count: job.plan.lines.length,
+      durationMs: this.host.now() - started,
+    });
+  }
+
+  /**
    * The runtime answered a usage limit: not a failed try. Its scope and absolute end are computed once by the common
    * rule (RA7) and held for that connection and credential (RB1), then recorded (tried again while the credential is
    * the same).
    */
-  private limitReached(job: Job, info: LimitInfo): void {
-    this.count(job, -1);
+  private limitReached(job: Job | LiveJob, info: LimitInfo): void {
+    // #300 (A3): a provisional call's limit is the connection's too (shared) — it counts no try of any line.
+    if ("plan" in job) this.count(job, -1);
     const conn = job.access.connectionId;
     const now = this.host.now();
     // r9 P2-1: answered for the key it was sent with — that key replaced since, the limit is not the new one's.
@@ -1657,8 +2089,7 @@ export class MeetingTranslator {
         const old = new Map(this.rows(id).map((r) => [rowKey(r), r]));
         const next = new Map(old);
         for (const l of lines) {
-          const raw = answer?.get(key(l))?.trim();
-          const text = raw && raw.length <= Math.max(400, l.text.length * 4 + 200) ? raw : undefined;
+          const text = answerText(answer, l);
           const prev = old.get(key(l));
           const attempts =
             Math.max(
@@ -1743,34 +2174,307 @@ export class MeetingTranslator {
     return { done, failed };
   }
 
+  // ---- #300 (A): the provisional translation (display only, never stored) ----
+
+  /**
+   * Where a meeting's provisional translation may go now (A1, A5): active (RF2) on its pin, a target that is not the
+   * stated source language (`auto`: allowed), the latest boundary of that target and pin not revoked — with the key it
+   * is kept under (a change of any of them withdraws it).
+   */
+  private liveContext(
+    m: MeetingRow,
+  ): { key: string; target: MeetingTargetLang; verdict: Extract<Verdict, { state: "active" }> } | undefined {
+    if (m.targetLang === null || !m.translationPinned) return undefined;
+    if (m.sourceLang !== "auto" && m.sourceLang === m.targetLang) return undefined;
+    const v = this.evaluate(m, { apply: false });
+    if (v.state !== "active") return undefined;
+    const b = this.targets(m.conversationId).at(-1);
+    if (!b || b.revoked || b.targetLang !== m.targetLang || !samePin(b, v.approval)) return undefined;
+    return {
+      key: `${m.targetLang}|${b.fromSeq}.${b.fromIndex}|${b.connectionId ?? ""}|${b.credentialVersion ?? ""}`,
+      target: m.targetLang,
+      verdict: v,
+    };
+  }
+
+  /**
+   * An adopted provisional result (A1, A2 — never a second read of the same one): its source compared with the one
+   * adopted before; the complete sentences both agree on, past what is translated already, are what to translate next.
+   * A source that no longer begins with what was translated (an earlier sentence changed, the window moved) withdraws
+   * the translation; another target, pin, boundary or tail generation starts over.
+   */
+  liveAdopted(meetingId: string): void {
+    if (this.closed) return;
+    const m = this.host.get(meetingId);
+    const ctx = m && this.liveContext(m);
+    const src = ctx ? this.host.liveSource?.(meetingId) : undefined;
+    if (!ctx || !src) return this.liveReset(meetingId);
+    let st = this.live.get(meetingId);
+    if (!st || st.key !== ctx.key || st.tail !== src.tail || st.gen !== src.gen) {
+      this.liveReset(meetingId);
+      st = {
+        key: ctx.key,
+        tail: src.tail,
+        gen: src.gen,
+        prev: undefined,
+        covered: "",
+        parts: [],
+        want: "",
+        failed: "",
+        job: undefined,
+      };
+      this.live.set(meetingId, st);
+    }
+    if (!src.text.startsWith(st.covered)) this.liveWithdraw(meetingId, st);
+    if (st.job && !src.text.startsWith(st.job.want)) this.liveStop(st);
+    const agreed = st.prev === undefined ? "" : agreedSentences(st.prev, src.text);
+    st.prev = src.text;
+    if (agreed.length > st.covered.length && agreed.startsWith(st.covered)) st.want = agreed;
+    else if (!agreed.startsWith(st.covered)) st.want = "";
+    // Asked at once (a pass: the confirmed and early batches are given their places first — A3), not at the next tick.
+    if (st.want.length > st.covered.length && st.want.length > st.failed.length && !st.job) this.step();
+  }
+
+  /**
+   * A confirmed commit (A2, RT1): the provisional translation is withdrawn (its call stopped) — what it translated is
+   * on its way to confirmed lines. The source last adopted stays the one the next adopted result is compared with
+   * (consecutive results — a commit is none).
+   */
+  liveCommitted(meetingId: string): void {
+    const st = this.live.get(meetingId);
+    if (st) this.liveWithdraw(meetingId, st);
+  }
+
+  /** The translation shown withdrawn (its call stopped); the agreement goes on from the source. */
+  private liveWithdraw(meetingId: string, st: LiveState): void {
+    this.liveStop(st);
+    const had = st.parts.length > 0;
+    st.covered = "";
+    st.parts = [];
+    st.want = "";
+    st.failed = "";
+    if (had) this.host.changed(meetingId);
+  }
+
+  private liveStop(st: LiveState): void {
+    const job = st.job;
+    if (!job) return;
+    st.job = undefined;
+    if (!job.abort.signal.aborted) job.abort.abort();
+  }
+
+  /**
+   * A meeting's provisional translation gone (A2: a commit, the tail reset or dropped, a registration, the target or its
+   * pin changed, the translation dropped) — its call stopped, its answer never shown. Synchronous; never throws.
+   */
+  liveReset(meetingId: string): void {
+    const st = this.live.get(meetingId);
+    if (!st) return;
+    this.live.delete(meetingId);
+    this.liveStop(st);
+    if (st.parts.length) this.host.changed(meetingId);
+  }
+
+  /**
+   * The provisional translation to show beside a snapshot's provisional text (A4) — its source read at that very
+   * snapshot: of the same tail generation, still beginning with what was translated, the translation still allowed
+   * (RF2, the same key). Undefined: none.
+   */
+  liveShown(meetingId: string, src: { text: string; tail: object; gen: number }): string | undefined {
+    const st = this.live.get(meetingId);
+    if (!st?.parts.length || st.tail !== src.tail || st.gen !== src.gen) return undefined;
+    if (!src.text.startsWith(st.covered)) return undefined;
+    const m = this.host.get(meetingId);
+    const ctx = m && this.liveContext(m);
+    if (!ctx || ctx.key !== st.key) return undefined;
+    return st.parts.join(ctx.target === "ja" || ctx.target === "zh" ? "" : " ");
+  }
+
+  /**
+   * A3: one provisional call on the whole server at most, only where confirmed and early batches left a place (they
+   * are given theirs first, every pass), never for a meeting whose confirmed work waits, sendable now (RF2) on its pin.
+   */
+  private liveStep(): void {
+    if (this.closed) return;
+    for (const st of this.live.values()) if (st.job) return;
+    if (this.busy() >= this.limits.concurrent) return;
+    for (const [id, st] of [...this.live]) {
+      if (st.want.length <= st.covered.length || st.want.length <= st.failed.length) continue;
+      if (this.jobs.has(id) && this.earlyJobs.has(id)) continue;
+      if (this.unsaved.has(id)) continue;
+      const m = this.host.get(id);
+      const ctx = m && this.liveContext(m);
+      if (!m || !ctx || ctx.key !== st.key) {
+        this.liveReset(id);
+        continue;
+      }
+      if (!ctx.verdict.access.ok) continue;
+      this.liveLaunch(m, st, ctx.verdict.access, ctx.target);
+      return;
+    }
+  }
+
+  private liveLaunch(m: MeetingRow, st: LiveState, access: Ok, target: MeetingTargetLang): void {
+    const job: LiveJob = {
+      id: crypto.randomUUID(),
+      meetingId: m.conversationId,
+      abort: new AbortController(),
+      access,
+      cred: {
+        base: this.baseOf(access.connectionId),
+        authType: (access.connectionId && this.deps.credential?.(access.connectionId)?.authType) || "api_key",
+      },
+      state: st,
+      target,
+      from: st.covered,
+      want: st.want,
+    };
+    st.job = job;
+    job.done = this.liveRun(job, m.ownerId, m.sourceLang)
+      .catch((e: unknown) => {
+        logEvent(this.host.log, "warn", "meeting.translation_failed", {
+          conversationId: job.meetingId,
+          meetingCode: "meeting_translation_failed",
+          err: e,
+        });
+      })
+      .finally(() => {
+        if (st.job === job) st.job = undefined;
+      });
+  }
+
+  /** The call is still the meeting's: not stopped, its state the meeting's and its own. */
+  private liveCurrent(job: LiveJob): boolean {
+    return (
+      !this.closed &&
+      !job.abort.signal.aborted &&
+      this.live.get(job.meetingId) === job.state &&
+      job.state.job === job &&
+      job.state.covered === job.from
+    );
+  }
+
+  /**
+   * Its check now (RF2): still the meeting's call, the same key (target, pin, boundary), sendable, on the connection,
+   * model and effort it began with; and its source read again — of the same tail generation and still beginning with
+   * the agreed prefix it reaches. The text to send (only the new sentences — no context, A1), or undefined.
+   */
+  private liveInput(job: LiveJob): { m: MeetingRow; text: string } | undefined {
+    if (!this.liveCurrent(job)) return undefined;
+    const m = this.host.get(job.meetingId);
+    const ctx = m && this.liveContext(m);
+    if (!m || !ctx || ctx.key !== job.state.key || !ctx.verdict.access.ok) return undefined;
+    const a = ctx.verdict.access;
+    if ((a.connectionId ?? null) !== (job.access.connectionId ?? null)) return undefined;
+    if (a.model !== job.access.model || a.effort !== job.access.effort) return undefined;
+    const src = this.host.liveSource?.(job.meetingId);
+    if (!src || src.tail !== job.state.tail || src.gen !== job.state.gen) return undefined;
+    if (!src.text.startsWith(job.want)) return undefined;
+    const text = job.want.slice(job.from.length).trim();
+    return text ? { m, text } : undefined;
+  }
+
+  private async liveRun(job: LiveJob, ownerId: string, source: MeetingSourceLang): Promise<void> {
+    const started = this.host.now();
+    const line = (text: string): TranslationLine => ({ seq: 0, index: 0, text, released: true, lang: null });
+    let sent: string | undefined;
+    const out = await oneShot(
+      {
+        runId: `meeting-translation:${job.id}`,
+        userId: ownerId,
+        conversationId: job.meetingId,
+        access: job.access,
+        ms: this.limits.batchMs,
+        signal: job.abort.signal,
+        // After the session opened (P0): the check and the source read again — the same agreed sentences, or nothing
+        // is sent; the turn exactly as sent, checked whole.
+        text: () => {
+          const input = this.liveInput(job);
+          if (!input) return undefined;
+          const turn = safeTranslationTurn(
+            { source, target: job.target, context: [], lines: [line(input.text)] },
+            this.host.registry,
+          );
+          if (turn !== undefined) sent = input.text;
+          return turn;
+        },
+      },
+      { usage: this.deps.usage, forgetSession: this.deps.forgetSession, log: this.host.log },
+    );
+    const log = (code?: MeetingCode) =>
+      logEvent(this.host.log, code ? "warn" : "info", "meeting.translation_live", {
+        conversationId: job.meetingId,
+        meetingLive: "provisional",
+        count: code ? 0 : 1,
+        durationMs: this.host.now() - started,
+        ...(code ? { meetingCode: code } : {}),
+      });
+    if (out.ended === "limited") {
+      this.limitReached(job, out.limit ?? {});
+      return;
+    }
+    if (out.ended === "aborted" && sent !== undefined) return;
+    // Nothing sent (its check or its source no longer allowed it): not asked again until more is agreed — never a
+    // session opened again and again for the same sentences.
+    if (sent === undefined) {
+      if (this.liveCurrent(job)) job.state.failed = job.want;
+      return;
+    }
+    const text = out.ended === "done" ? answerText(readAnswer(out.text), line(sent)) : undefined;
+    // Shown only while nothing changed meanwhile (A2): its call, its key and pin, the agreed prefix still in the source.
+    const still = this.liveInput(job);
+    if (text === undefined || !still) {
+      if (this.liveCurrent(job)) job.state.failed = job.want;
+      return log("meeting_translation_failed");
+    }
+    const st = job.state;
+    st.job = undefined;
+    st.covered = job.want;
+    st.parts = [...st.parts, text];
+    this.host.changed(job.meetingId);
+    log();
+  }
+
+  /** Every job's end (confirmed, early, provisional). */
+  private dones(): Promise<void>[] {
+    const out: Promise<void>[] = [];
+    for (const j of [...this.jobs.values(), ...this.earlyJobs.values()]) if (j.done) out.push(j.done);
+    for (const st of this.live.values()) if (st.job?.done) out.push(st.job.done);
+    return out;
+  }
+
   async idle(): Promise<void> {
     for (let i = 0; i < 1000; i++) {
       this.step();
-      const running = [...this.jobs.values()].map((j) => j.done);
+      const running = this.dones();
       if (!running.length) return;
       await Promise.all(running);
     }
   }
 
   running(): number {
-    return this.jobs.size;
+    return this.busy();
   }
 
+  /** What is kept per meeting (tests): `unsaved` counts the early answers and provisional translations kept too. */
   tracked(): { active: number; gens: number; jobs: number; unsaved: number } {
     return {
       active: this.active.size,
       gens: this.gens.size,
-      jobs: this.jobs.size,
-      unsaved: this.unsaved.size,
+      jobs: this.busy(),
+      unsaved: this.unsaved.size + this.early.size + this.earlyTried.size + this.live.size,
     };
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    const running = [...this.jobs.values()].map((j) => j.done);
-    for (const id of [...this.jobs.keys()]) this.stopJob(id);
+    const running = this.dones();
+    for (const id of new Set([...this.jobs.keys(), ...this.earlyJobs.keys()])) this.stopJob(id);
+    for (const id of [...this.live.keys()]) this.liveReset(id);
     this.active.clear();
     this.unsaved.clear();
+    this.early.clear();
+    this.earlyTried.clear();
     await Promise.race([Promise.all(running), new Promise((r) => setTimeout(r, 3000).unref())]);
   }
 }
