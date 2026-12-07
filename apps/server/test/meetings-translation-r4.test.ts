@@ -286,7 +286,7 @@ describe("RB1: a limit belongs to the connection and its credential", () => {
         translate: (x) => {
           if (!first) return answer(x);
           first = false;
-          return [{ limit: "한도", resetsAt: Date.now() + 3_600_000 }];
+          return [{ limit: "한도", resetsAt: t.clock.t + 3_600_000 }];
         },
       },
     });

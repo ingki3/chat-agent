@@ -282,7 +282,7 @@ describe("P2-4, P2-5 (RD5): a usage limit held in memory until it is over", () =
         translate: (x): FakeStep[] => {
           if (!first) return answer(x);
           first = false;
-          return [{ limit: "한도", resetsAt: Date.now() + 3_600_000 }];
+          return [{ limit: "한도", resetsAt: t.clock.t + 3_600_000 }];
         },
       },
     });

@@ -332,8 +332,8 @@ describe("P2: Haiku's usage limit", () => {
     t.app.connections!.store.recordLimit(
       c.personal,
       `model:${MEETING_TRANSLATION_MODEL}`,
-      Date.now() + 3_600_000,
-      Date.now() - 1,
+      t.clock.t + 3_600_000,
+      t.clock.t - 1,
     );
     const st = await (await t.api(t.f.cookies.owner, "GET", "/api/meetings")).json();
     expect(st.translation).toEqual({ available: false, reason: "meeting_translation_limited" });

@@ -283,7 +283,7 @@ describe("P2-3 (RC4): a recorded limit follows the store — its release too", (
     expect(store.limitedUntil(c.personal, MEETING_TRANSLATION_MODEL)).not.toBeNull();
     expect((await t.view(id)).translation).toMatchObject({ reason: "meeting_translation_limited" });
     // A passed connection test on Haiku (its evidence) ends the limit in the store.
-    store.clearLimits(c.personal, { model: MEETING_TRANSLATION_MODEL, startedAt: Date.now() + 1 });
+    store.clearLimits(c.personal, { model: MEETING_TRANSLATION_MODEL, startedAt: t.clock.t + 1 });
     expect(store.limitedUntil(c.personal, MEETING_TRANSLATION_MODEL)).toBeNull();
     expect((await t.view(id)).translation).toMatchObject({ available: true, reason: null });
     t.app.meetings!.wake();
@@ -301,8 +301,8 @@ describe("P2-4 (RC4): no line to send — no wait on a limit", () => {
     t.app.connections!.store.recordLimit(
       c.personal,
       `model:${MEETING_TRANSLATION_MODEL}`,
-      Date.now() + 3_600_000,
-      Date.now() - 1,
+      t.clock.t + 3_600_000,
+      t.clock.t - 1,
     );
     const id = m.conversation.id;
     await upload(t, m, [1, 2]);

@@ -598,6 +598,60 @@ describe("PR #302 r1 (A)", () => {
     await t.tick();
     expect(t.provisional(m.conversation.id)?.text).toBe("첫 안건입니다. 그리고 새 안건입니다. 다음");
     expect(t.translations()).toEqual([]);
+    // r2 (PR #302): the new sentence recognized by two results in a row goes — the old line kept before the window
+    // never sent, never blocking it.
+    await t.speak(m, 2, 5, 1);
+    t.live.st.next = () => [{ text: "새 안건입니다. 다음은", start: 1 }];
+    await t.tick();
+    expect(t.translations().map((x) => bodyOf(x.input).lines[0]!.text)).toEqual(["새 안건입니다."]);
+    expect(t.provisional(m.conversation.id)?.translation).toBe("[en] 새 안건입니다.");
+  });
+
+  it("P2 (r2): a sentence end the ASR takes back while its call is under way: the late answer is never shown", async () => {
+    let gated = true;
+    const t = await setup({ hook: (x) => (gated ? withGate(x, "a300-end") : undefined) });
+    closers.push(async () => releaseGate("a300-end"));
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    let at = await t.adopt(m, 1, 3, ["주소는 예시. 다"]);
+    at = await t.adopt(m, 1, at, ["주소는 예시. 다음"]);
+    await vi.waitFor(() => expect(t.translations()).toHaveLength(1));
+    // The period is no sentence end any more (no blank after it): the call under way is withdrawn.
+    await t.adopt(m, 1, at, ["주소는 예시.한국"]);
+    gated = false;
+    releaseGate("a300-end");
+    await t.svc.translationIdle();
+    expect(t.provisional(id)).toEqual({ text: "주소는 예시.한국" });
+  });
+
+  it("P1 (r2): the agreed span itself must read as the page shows it — a repeated phrase masked at its first place (a slot boundary) is not sent", async () => {
+    register("TRENDXYZ12");
+    const t = await setup({
+      hook: (x) => (bodyOf(x).lines.some((l) => l.id === "1.0") ? answerWith(x, "번역 TREND") : undefined),
+      script: { texts: { 100: `첫째확정 ${"가".repeat(100)}` } },
+    });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    // Piece 1 confirmed: its line held, translated early — its translation ends with the value's start.
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.svc.translationIdle();
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    await t.tick();
+    await t.tick();
+    // The provisional text begins with the value's rest (masked with that translation on the page); the same words
+    // come again further on.
+    await t.results(m, 2, 3, ["XYZ12 문장. 그리고 XYZ12 문장.다"], ["XYZ12 문장. 그리고 XYZ12 문장.다음"]);
+    // The page: the value's start masked in the translation, its rest left out of the provisional text.
+    const p = t.provisional(id)!;
+    expect(p.text).toBe(" 문장. 그리고 XYZ12 문장.다음");
+    for (const x of t.translations()) {
+      const b = bodyOf(x.input);
+      if (b.lines.some((l) => l.id === "0.0")) expect(b.lines[0]!.text).not.toContain("XYZ12");
+    }
+    expect(p.translation).toBeUndefined();
   });
 
   it("P2: a failed sentence is not asked again — but another sentence agreed after it is (only the same content held back)", async () => {
@@ -652,6 +706,8 @@ describe("PR #302 r1 (A)", () => {
           100: `첫째확정 ${"가".repeat(140)}`,
           101: `둘째확정 ${"나".repeat(140)}`,
           200: `셋째확정 ${"다".repeat(140)}`,
+          201: `넷째확정 ${"라".repeat(140)}`,
+          300: `다섯째확정 ${"마".repeat(140)}`,
         },
       },
       limits: { lines: 1, early: false },
@@ -659,29 +715,30 @@ describe("PR #302 r1 (A)", () => {
     closers.push(async () => releaseGate("a300-pending"));
     const m = await t.make({ targetLang: "en" });
     const id = m.conversation.id;
-    for (const seq of [1, 2]) {
+    for (const seq of [1, 2, 3]) {
       await t.upload(m, seq, piece(SPEECH(seq * 100)));
       await t.idle();
     }
-    // 1.0's batch under way (held at its gate); 2.0's waits for it.
+    // 1.0's batch under way (held at its gate); 2.0's, 2.1's and 3.0's wait for it.
     await vi.waitFor(() => expect(t.translations()).toHaveLength(1));
     expect(t.svc.translationRunning()).toBe(1);
-    // Piece 3's provisional lines agree on a sentence meanwhile: one place free, yet no provisional call.
-    await t.speak(m, 3, 0, 3);
+    // Piece 4's provisional lines agree on a sentence meanwhile: one place free, yet no provisional call.
+    await t.speak(m, 4, 0, 3);
     t.live.st.next = () => ["준비"];
     for (let i = 0; i < 2; i++) {
       t.svc.liveTick();
       await t.svc.idle();
     }
-    const at = await t.adopt(m, 3, 3, ["대기 중 문장입니다. 하"]);
-    await t.adopt(m, 3, at, ["대기 중 문장입니다. 하나"]);
+    const at = await t.adopt(m, 4, 3, ["대기 중 문장입니다. 하"]);
+    await t.adopt(m, 4, at, ["대기 중 문장입니다. 하나"]);
     expect(t.svc.translationRunning()).toBe(1);
     expect(t.translations().map((x) => bodyOf(x.input).lines.map((l) => l.id))).toEqual([["1.0"]]);
     gated = false;
     releaseGate("a300-pending");
     await t.svc.translationIdle();
+    // r2 (PR #302): every confirmed batch of the meeting before it — those started in the same pass too.
     const ids = t.translations().map((x) => bodyOf(x.input).lines[0]!.id);
-    expect(ids.indexOf("2.0")).toBeLessThan(ids.indexOf("0.0"));
+    for (const l of ["1.0", "2.0", "2.1", "3.0"]) expect(ids.indexOf(l)).toBeLessThan(ids.indexOf("0.0"));
     expect(t.provisional(id)?.translation).toBe("[en] 대기 중 문장입니다.");
   });
 

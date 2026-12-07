@@ -185,8 +185,8 @@ describe("P2: the start screen asks for the chip's own choice", () => {
     t.app.connections!.store.recordLimit(
       c.personal,
       `model:${MEETING_TRANSLATION_MODEL}`,
-      Date.now() + 3_600_000,
-      Date.now() - 1,
+      t.clock.t + 3_600_000,
+      t.clock.t - 1,
     );
     const ask = async (q: string) =>
       (await t.api(t.f.cookies.owner, "GET", `/api/meetings${q}`)).json().translation;

@@ -190,19 +190,14 @@ describe("RF2: a permission, a policy or a limit only holds it — it goes on on
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     const store = t.app.connections!.store;
-    store.recordLimit(
-      c.personal,
-      `model:${MEETING_TRANSLATION_MODEL}`,
-      Date.now() + 3_600_000,
-      Date.now() - 1,
-    );
+    store.recordLimit(c.personal, `model:${MEETING_TRANSLATION_MODEL}`, t.clock.t + 3_600_000, t.clock.t - 1);
     await feed(t, m, [1, 2]);
     expect(turns(t)).toEqual([]);
     expect((await t.view(id)).translation).toMatchObject({
       reason: "meeting_translation_limited",
       halted: null,
     });
-    store.clearLimits(c.personal, { model: MEETING_TRANSLATION_MODEL, startedAt: Date.now() + 1 });
+    store.clearLimits(c.personal, { model: MEETING_TRANSLATION_MODEL, startedAt: t.clock.t + 1 });
     t.app.meetings!.wake();
     await t.app.meetings!.translationIdle();
     expect(turns(t).length).toBeGreaterThan(0);
