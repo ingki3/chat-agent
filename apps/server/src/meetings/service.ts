@@ -45,7 +45,7 @@ import {
   type RunManager,
   type RunRow,
 } from "../runtime/runs.js";
-import { knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
@@ -231,13 +231,22 @@ export type MeetingServiceOptions = {
 
 /**
  * The provisional text shown at most this long (replan 3, RT8: the limit is the shown text's, after it was masked —
- * nothing is cut before): its newest words kept, never half a surrogate pair.
+ * nothing is cut before): its newest words kept, never half a surrogate pair or half a placeholder. Exported for tests.
  */
-function cutShown(text: string, max = MEETING_LIMITS.segmentChars): string {
+export function cutShown(text: string, max = MEETING_LIMITS.segmentChars): string {
   if (text.length <= max) return text;
   let at = text.length - max;
   const c = text.charCodeAt(at);
   if (c >= 0xdc00 && c <= 0xdfff) at++;
+  // Never inside a mask's placeholder (PR #293 r14): cut there, the whole placeholder goes with what is cut.
+  const n = KNOWN_PLACEHOLDER.length;
+  for (let i = text.indexOf(KNOWN_PLACEHOLDER, Math.max(0, at - n + 1)); i >= 0 && i < at;) {
+    if (i + n > at) {
+      at = i + n;
+      break;
+    }
+    i = text.indexOf(KNOWN_PLACEHOLDER, i + 1);
+  }
   return text.slice(at);
 }
 
@@ -729,7 +738,7 @@ export class MeetingService {
         : { lines: [], off: false };
     const read = this.readTranscript(conversationId, undefined, {
       translations: !o.original,
-      provisional: meetingProvisionalText(live.lines),
+      ...(withLines ? { provisional: meetingProvisionalText(live.lines) } : {}),
     });
     if (!read) return undefined;
     // Off after too many failures (PR #293 r10): said so — the recording goes on.
@@ -1166,10 +1175,16 @@ export class MeetingService {
     since: number | undefined,
     o: { translations?: boolean; provisional?: string },
   ): { transcript: MeetingTranscript; provisional: string } | undefined {
-    const read = this.readMasked(conversationId, o.provisional ?? "");
+    // Every other read masks the held words as the stream does (PR #293 r14): after the provisional text there is now
+    // (never returned) — so a read of its own beside a snapshot never shows a held word the stream hid with it.
+    const shownText = o.provisional;
+    const maskWith =
+      shownText ??
+      (this.liveTails.size ? meetingProvisionalText(this.provisionalLines(conversationId).lines) : "");
+    const read = this.readMasked(conversationId, maskWith);
     if (!read) return undefined;
     const { m, rows, clean, liveTail } = read;
-    let provisional = read.provisional;
+    let provisional = shownText === undefined ? "" : read.provisional;
     // #287: each line's translation (a display field — the page's only).
     const shown =
       o.translations !== false && this.translator
