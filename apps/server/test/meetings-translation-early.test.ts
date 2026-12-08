@@ -427,7 +427,7 @@ describe("PR #302 r1", () => {
     await feed(t, m, [3]);
     expect(sentLines(t).filter((l) => l === "2.1")).toEqual(["2.1"]);
   });
-  it("RP1: an early answer ending in a value's start (translation order) is never shown nor stored; no part of the value's start is shown", async () => {
+  it("RP1 (r4): two one-line answers holding one value between them: the dirty front drops both — neither shown, both confirmed together (masked)", async () => {
     const value = "zzSPLITearly300";
     register(value);
     const texts = {
@@ -443,12 +443,26 @@ describe("PR #302 r1", () => {
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1, 2]);
-    const tr = JSON.stringify(await t.transcript(id));
-    expect(tr).not.toContain("zzSPLIT");
+    // The front answer ends in the value's start: dropped, and every held line beside it handed to the confirmed path.
+    expect(sentLines(t)).not.toContain("2.1");
+    for (const read of [
+      JSON.stringify(await t.transcript(id)),
+      JSON.stringify(t.app.meetings!.snapshot(id, { provisional: true })),
+    ]) {
+      expect(read).not.toContain("zzSPLIT");
+      expect(read).not.toContain("arly300");
+    }
     const sh = await shown(t, id);
     expect(sh["2.0"]).toEqual({ lang: "en", state: "pending" });
-    expect(JSON.stringify(t.app.meetings!.snapshot(id, { provisional: true }))).not.toContain("zzSPLIT");
-    expect(rows(t, id).filter((r) => r.seq === 2)).toEqual([]);
+    expect(sh["2.1"]).toEqual({ lang: "en", state: "pending" });
+    // Confirmed: one batch with both — #287 masks the two answers as one text.
+    await feed(t, m, [3]);
+    const both = turns(t).findLast((x) => body(x.input).lines.some((l) => l.id === "2.0"))!;
+    expect(body(both.input).lines.map((l) => l.id)).toEqual(expect.arrayContaining(["2.0", "2.1"]));
+    const stored = JSON.stringify(rows(t, id));
+    expect(stored).not.toContain("zzSPLIT");
+    expect(stored).not.toContain("arly300");
+    expect(JSON.stringify(await t.transcript(id))).not.toContain("arly300");
   });
   it("RP1: a late early answer next to a stored line whose translation it would complete a value with: dropped, never shown or stored", async () => {
     register("TRENDXYZ12");
@@ -758,54 +772,101 @@ describe("PR #302 r1", () => {
 });
 
 describe("RP1: the clean window", () => {
-  const clean = (texts: string[], fields: string[] = [], open = false) =>
-    cleanWindow(texts, fields, open, knownSecrets);
+  const clean = (windows: string[][], fields: string[] = []) => cleanWindow(windows, fields, knownSecrets);
 
-  it("no known value whole or begun: clean; a whole one (raw), across two slots, or a masked word: not", () => {
+  it("no known value whole: clean; whole raw, across two slots, as the JSON writes them, or a masked word: not", () => {
     register("ZZFULL3000");
-    expect(clean(["가나다 ", "라마."], ["라마."], true)).toBe(true);
-    expect(clean(["앞 ZZFULL3000 뒤"])).toBe(false);
+    expect(clean([["가나다 ", "라마."]], ["라마."])).toBe(true);
+    expect(clean([["앞 ZZFULL3000 뒤"]])).toBe(false);
     // Across two slots side by side on the page (a line's words and a translation).
-    expect(clean(["번역 ZZFU", "LL3000 다음"])).toBe(false);
-    expect(clean(["[숨김] 뒤"])).toBe(false);
+    expect(clean([["번역 ZZFU", "LL3000 다음"]])).toBe(false);
+    expect(clean([["[숨김] 뒤"]])).toBe(false);
+    // Whole only once each slot is escaped as the stream and the turn write it.
+    register('qq\\"Q3sl0t');
+    expect(clean([['번역 qq"', "Q3sl0t 다음"]])).toBe(false);
   });
 
-  it("a prefix of any length: at the window's end when open, at every field's end — raw and serialized", () => {
+  it("a field: no value whole or begun (a prefix of any length at its end) — raw and serialized", () => {
     register("ZZFULL3001");
-    expect(clean(["앞 Z"], [], false)).toBe(true);
-    expect(clean(["앞 Z"], [], true)).toBe(false);
-    expect(clean(["앞 Z", "다음 말"], ["앞 Z"], false)).toBe(false);
+    expect(clean([["앞 Z"]])).toBe(true);
+    expect(clean([["앞 Z"]], ["앞 Z"])).toBe(false);
     register('q\\"Q30000x');
-    expect(clean(['값 q"Q30000x 끝'], [], false)).toBe(true);
-    expect(clean(['값 q"Q30000x 끝'], ['값 q"Q30000x 끝'], false)).toBe(false);
-    expect(clean(['값 q"'], ['값 q"'], false)).toBe(false);
+    // Whole only as escaped: the window (as written out) already holds it.
+    expect(clean([['값 q"Q30000x 끝']])).toBe(false);
+    expect(clean([["값 끝"]], ['값 q"Q30000x 끝'])).toBe(false);
+    expect(clean([['값 q"']], ['값 q"'])).toBe(false);
   });
 
   it("a lone surrogate escaped as JSON.stringify writes it", () => {
     register("ls\\ud83dZZ9");
     const lone = "ls\ud83d";
-    expect(clean([`${lone}ZZ9`], [`${lone}ZZ9`])).toBe(false);
-    expect(clean([`앞 ${lone}`], [`앞 ${lone}`])).toBe(false);
-    expect(clean([`앞 ${lone}뒤`], [`앞 ${lone}뒤`])).toBe(true);
+    expect(clean([[`${lone}ZZ9`]], [`${lone}ZZ9`])).toBe(false);
+    expect(clean([[`앞 ${lone}`]], [`앞 ${lone}`])).toBe(false);
+    expect(clean([[`앞 ${lone}뒤`]], [`앞 ${lone}뒤`])).toBe(true);
   });
 });
 
 describe("RP1, RP2: fast answers judged again before they are stored; a cancelled call goes again", () => {
-  it("a window made dirty right before its promotion (the next line's words complete a value with it): dropped, the confirmed path sends the line", async () => {
+  it("P1-2 (r4): a kept answer whose own end begins a value registered after it was kept: dropped at the next read and the promotion (each field as strict as at send)", async () => {
+    let gated = true;
+    const texts = { ...TEXTS, 100: "가".repeat(150), 101: "나나 짧은 말." };
     const t = await early({
-      hook: { translate: (x) => answerWith(x, { "1.0": "번역 끝ABC" }) },
+      texts,
+      hook: {
+        translate: (x) => {
+          const ids = body(x).lines.map((l) => l.id);
+          const steps = answerWith(x, { "2.0": "앞 번역", "2.1": "번역 끝값" });
+          return gated && ids.includes("2.0") ? [{ gate: "e300-field" } as const, ...steps] : steps;
+        },
+      },
     });
+    closers.push(async () => releaseGate("e300-field"));
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
-    await feed(t, m, [1]);
-    expect((await shown(t, id))["1.0"]).toEqual({ lang: "en", text: "번역 끝ABC" });
-    // Its answer and the next line's first words would make this value on the page.
-    register("끝ABC둘째 가");
-    await feed(t, m, [2]);
-    expect(sentLines(t).filter((l) => l === "1.0")).toEqual(["1.0", "1.0"]);
-    expect(rows(t, id).find((r) => r.seq === 1)).toMatchObject({ status: "done" });
+    await upload(t, m, [1, 2]);
+    await vi.waitFor(async () => expect((await shown(t, id))["2.1"]).toMatchObject({ text: "번역 끝값" }));
+    // Two characters of a value at the answer's end — too short for the window as a whole, not for a field.
+    register("끝값QZ300LATER");
+    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "pending" });
+    expect(JSON.stringify(t.app.meetings!.snapshot(id, { provisional: true }))).not.toContain("끝값");
+    gated = false;
+    releaseGate("e300-field");
+    await t.app.meetings!.translationIdle();
+    expect(rows(t, id).find((r) => r.seq === 2 && r.line_index === 1)?.text ?? "").not.toContain("끝값");
   });
 
+  it("a kept answer whose window turns dirty later (a translation stored beside it completes a value with it): dropped at the next read, never stored; the line goes the confirmed way", async () => {
+    register("TRENDXYZ12");
+    let gated = true;
+    const texts = { ...TEXTS, 100: "가".repeat(150), 101: "나나 짧은 말.", 200: "다".repeat(150) };
+    const t = await early({
+      texts,
+      hook: {
+        translate: (x) => {
+          const ids = body(x).lines.map((l) => l.id);
+          const steps = answerWith(x, { "2.0": "번역 TREND", "2.1": "XYZ12 번역" });
+          return gated && ids.includes("2.0") ? [{ gate: "e300-late" } as const, ...steps] : steps;
+        },
+      },
+    });
+    closers.push(async () => releaseGate("e300-late"));
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await upload(t, m, [1, 2]);
+    // 2.1's early answer first (clean then: nothing translated beside it yet); 2.0's confirmed batch held.
+    await vi.waitFor(async () => expect((await shown(t, id))["2.1"]).toMatchObject({ text: "XYZ12 번역" }));
+    gated = false;
+    releaseGate("e300-late");
+    await t.app.meetings!.translationIdle();
+    // 2.0 stored with "번역 TREND": the two in the translations' order would make the value — 2.1's answer dropped.
+    const sh = await shown(t, id);
+    expect(sh["2.1"]).toEqual({ lang: "en", state: "pending" });
+    expect(JSON.stringify(await t.transcript(id))).not.toContain("XYZ12");
+    expect(JSON.stringify(t.app.meetings!.snapshot(id, { provisional: true }))).not.toContain("XYZ12");
+    expect(rows(t, id).find((r) => r.seq === 2 && r.line_index === 1)).toBeUndefined();
+    await feed(t, m, [3]);
+    expect(sentLines(t).filter((l) => l === "2.1")).toEqual(["2.1", "2.1"]);
+  });
   it("RP2: an early call cancelled by a usage limit (RF2) is sent again once it passes", async () => {
     let gated = true;
     const t = await early({

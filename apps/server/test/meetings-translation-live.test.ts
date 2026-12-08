@@ -405,6 +405,13 @@ describe("#300 (A): the provisional translation", () => {
     expect(p.translation).toBeUndefined();
     const ev = t.svc.snapshot(id, { provisional: true })!;
     expect(JSON.stringify(ev)).not.toContain("BETA300X");
+    // A6 (PR #302 r4): logged as not shown (a fixed code), never as a success.
+    const logged = t.log
+      .join("")
+      .split("\n")
+      .filter((l) => l.includes('"meeting.translation_live"') && l.includes('"meetingLive":"provisional"'));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain('"meetingCode":"meeting_translation_failed"');
   });
   it("what is sent ends before the safe end: a short prefix of a value at the provisional text's end is never sent", async () => {
     register("끝접두.ZZQ300VALUE");
@@ -743,5 +750,24 @@ describe("PR #302 r1 (A)", () => {
     // Longer than the page shows: never shown (it would be cut beside the provisional text's end).
     expect(t.provisional(id)!.translation).toBeUndefined();
     expect(JSON.stringify(t.svc.snapshot(id, { provisional: true }))).not.toContain("300REST");
+  });
+});
+
+describe("PR #302 r4 (A)", () => {
+  it("P2: an answer hidden because its window turned dirty is discarded for good — it never comes back without a new call", async () => {
+    register("DIRTYV4LUE");
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    let at = await t.results(m, 1, 3, ["회의를 시작합니다. 오늘"], ["회의를 시작합니다. 오늘 안건"]);
+    expect(t.provisional(id)?.translation).toBe("[en] 회의를 시작합니다.");
+    // The value in the provisional text now: the window is dirty — at this read the answer is discarded.
+    at = await t.results(m, 1, at, ["회의를 시작합니다. 오늘 DIRTYV4LUE"]);
+    expect(t.provisional(id)?.translation).toBeUndefined();
+    // Clean again: the same sentence is not shown again, nor asked again.
+    await t.results(m, 1, at, ["회의를 시작합니다. 오늘 안건은"]);
+    expect(t.provisional(id)?.translation).toBeUndefined();
+    expect(t.translations()).toHaveLength(1);
   });
 });
