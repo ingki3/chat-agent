@@ -482,7 +482,7 @@ test("실시간 잠정 문장 (#286): dimmed '받아쓰는 중…' after the con
   const id = new URL(page.url()).pathname.split("/")[2]!;
   const panel = page.getByTestId("meeting-side").getByTestId("meeting-panel");
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
-  // The e2e server's provisional worker (FAKE_RUNTIME) answers `잠정 받아쓰기 <n>`: shown dimmed at the end.
+  // The e2e server's provisional worker (FAKE_RUNTIME) answers `잠정 받아쓰기 <n>번`: shown dimmed at the end.
   const provisional = panel.getByTestId("meeting-provisional");
   await expect(provisional).toContainText("받아쓰는 중…", { timeout: 60_000 });
   await expect(provisional).toContainText(/잠정 받아쓰기 \d+/);

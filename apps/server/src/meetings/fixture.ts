@@ -78,7 +78,8 @@ export function fixtureMeetingRunner(seconds: number, o: { hold?: boolean } = {}
  * #286: the FAKE_RUNTIME server's provisional worker — no process: "ready" at once, and every tail answered with one
  * numbered line over its first half (the hallucination guard and the timeline still run as they do with the real one).
  * #300: the line begins with the same complete sentence every time — two results in a row agree on it (the provisional
- * translation's input), the numbered rest never.
+ * translation's input), the numbered rest never. It ends in a Korean word: no key the run registers begins with one
+ * (a provisional text ending in a key's first character keeps every fast answer off the page — RP1, PR #302 r7).
  */
 export const FIXTURE_LIVE_SENTENCE = "회의 안건을 정리해요.";
 export function fixtureLiveWorker(): LiveWorkerFactory {
@@ -97,7 +98,7 @@ export function fixtureLiveWorker(): LiveWorkerFactory {
         return {
           ok: true,
           secs: 0,
-          segments: [{ start: 0, end: len / 2, text: `${FIXTURE_LIVE_SENTENCE} 잠정 받아쓰기 ${++n}` }],
+          segments: [{ start: 0, end: len / 2, text: `${FIXTURE_LIVE_SENTENCE} 잠정 받아쓰기 ${++n}번` }],
         };
       },
       async stop() {
