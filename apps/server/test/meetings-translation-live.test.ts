@@ -8,7 +8,7 @@ import {
   type CreateMeetingResponse,
 } from "@agentlee/shared";
 import type { LiveAnswer, LiveWorkerFactory } from "../src/meetings/live-worker.js";
-import { agreedSentences, type TranslationLimits } from "../src/meetings/translate.js";
+import { agreedSentences, MeetingTranslator, type TranslationLimits } from "../src/meetings/translate.js";
 import { defaultScript, FakeRuntime, releaseGate, typedText, type FakeStep } from "../src/runtime/fake.js";
 import type { ModelCapability } from "../src/runtime/adapter.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -760,48 +760,53 @@ describe("PR #302 r4 (A)", () => {
 });
 
 describe("PR #302 r5 (A)", () => {
-  /** The page's lines with (or without) a masked word added beside the provisional text — its neighbours only. */
-  function neighbour(t: T) {
-    const svc = t.svc as unknown as { translationLines(id: string): TranslationLineLike[] | undefined };
-    const original = svc.translationLines.bind(svc);
+  /**
+   * The page beside the provisional text: piece 1's line (no translation of its own — early off) given, or not, a
+   * translation ending in `ZQ30` — with the provisional text's `0VAL` it makes the registered value (RQ2: the page's
+   * own masking finds it whole across them).
+   */
+  async function neighbour(t: T, m: CreateMeetingResponse) {
+    register("ZQ300VAL");
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    const tr = (t.svc as unknown as { translator: MeetingTranslator }).translator;
+    const original = tr.display.bind(tr);
     let marked = false;
-    vi.spyOn(svc, "translationLines").mockImplementation((id) => {
-      const lines = original(id);
-      return marked && lines
-        ? [...lines, { seq: 1, index: 0, text: "[숨김]", released: true, lang: "en" }]
-        : lines;
+    vi.spyOn(tr, "display").mockImplementation((mm, lines) => {
+      const out = original(mm, lines);
+      if (marked) out.set("1.0", { lang: "en", text: "번역 ZQ30" });
+      return out;
     });
     return (v: boolean) => {
       marked = v;
     };
   }
-  type TranslationLineLike = {
-    seq: number;
-    index: number;
-    text: string;
-    released: boolean;
-    lang: string | null;
-  };
+  const SENT = "0VAL 기준 문장입니다.";
 
   it("each result judged beside its own neighbours of its moment: dirty → clean → clean — no call until the third", async () => {
-    const t = await setup();
+    const t = await setup({ limits: { early: false } });
     const m = await t.make({ targetLang: "en" });
-    await warm(t, m);
-    const marked = neighbour(t);
+    const marked = await neighbour(t, m);
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    t.svc.liveTick();
+    await t.svc.idle();
     marked(true);
-    let at = await t.results(m, 1, 3, ["기준 문장입니다. 하나"]);
+    let at = await t.results(m, 2, 3, [`${SENT} 하나`]);
     marked(false);
-    at = await t.results(m, 1, at, ["기준 문장입니다. 하나"]);
-    expect(t.translations()).toHaveLength(0);
-    await t.results(m, 1, at, ["기준 문장입니다. 하나"]);
-    expect(t.translations()).toHaveLength(1);
+    at = await t.results(m, 2, at, [`${SENT} 하나`]);
+    expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
+    await t.results(m, 2, at, [`${SENT} 하나`]);
+    expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(1);
   });
-
-  it("the window read again once the session is open: neighbours turned dirty meanwhile — nothing sent", async () => {
-    const t = await setup();
+  it("the page read again once the session is open: the neighbour turned dirty meanwhile — nothing sent", async () => {
+    const t = await setup({ limits: { early: false } });
     const m = await t.make({ targetLang: "en" });
-    await warm(t, m);
-    const marked = neighbour(t);
+    const marked = await neighbour(t, m);
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    t.svc.liveTick();
+    await t.svc.idle();
     const original = t.rt.start.bind(t.rt);
     const started = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
@@ -812,27 +817,27 @@ describe("PR #302 r5 (A)", () => {
       }
       return original(ctx);
     });
-    const at = await t.results(m, 1, 3, ["기준 문장입니다. 하나"]);
-    await t.adopt(m, 1, at, ["기준 문장입니다. 하나"]);
+    const at = await t.results(m, 2, 3, [`${SENT} 하나`]);
+    await t.adopt(m, 2, at, [`${SENT} 하나`]);
     await started.promise;
     marked(true);
     gate.resolve();
     await t.svc.translationIdle();
-    expect(t.translations()).toHaveLength(0);
+    expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
   });
-
-  it("a dirty window found at adoption, no read between: the answer shown before is discarded for good there", async () => {
+  it("a value found at adoption touching what it translated, no read between: the answer shown before is discarded for good there", async () => {
+    register("DIRTYV4LUE");
     const t = await setup();
     const m = await t.make({ targetLang: "en" });
     await warm(t, m);
     let at = await t.results(m, 1, 3, ["기준 문장입니다. 하나"], ["기준 문장입니다. 하나"]);
     expect(t.provisional(m.conversation.id)?.translation).toBeDefined();
-    at = await t.results(m, 1, at, ["기준 문장입니다. 하나 [숨김]"]);
+    // The provisional text now holds the value (masked on the page — not as it was said): no read meanwhile.
+    at = await t.results(m, 1, at, ["기준 문장입니다. 하나 DIRTYV4LUE"]);
     await t.results(m, 1, at, ["기준 문장입니다. 하나"]);
     expect(t.translations()).toHaveLength(1);
     expect(t.provisional(m.conversation.id)?.translation).toBeUndefined();
   });
-
   it("an answer longer than the page shows: not shown, logged as failed, the same sentences never asked again", async () => {
     const sentence = Array.from({ length: 100 }, (_, i) => `안건${i}`).join(" ") + " 끝입니다.";
     const t = await setup({ hook: (x) => answerWith(x, "나".repeat(2050)) });
@@ -851,30 +856,10 @@ describe("PR #302 r5 (A)", () => {
     await t.results(m, 1, at, same);
     expect(t.translations()).toHaveLength(1);
   });
-
-  it.each([100, 2100])(
-    "an early answer beside a provisional text with a masked word (%i characters before it — cut on the page or not): never shown",
-    async (size) => {
-      const t = await setup({ script: { texts: { 100: "가".repeat(150) } } });
-      const m = await t.make({ targetLang: "en" });
-      const id = m.conversation.id;
-      await warm(t, m);
-      await t.upload(m, 1, piece(SPEECH(100)));
-      await t.idle();
-      await t.svc.translationIdle();
-      expect(JSON.stringify(await t.transcript(id))).toContain("[en]");
-      await t.speak(m, 2, 0, 3);
-      t.live.st.next = () => [`${"다".repeat(size)} 회의 [숨김]`];
-      await t.tick();
-      const shot = t.svc.snapshot(id, { provisional: true })!;
-      expect(shot.provisional?.text).toContain("[숨김]");
-      expect(JSON.stringify(shot.transcript)).not.toContain("[en]");
-    },
-  );
 });
 
 describe("PR #302 r6 (A)", () => {
-  it("at send the window is strict at its end: a beginning of a value (only as the turn writes it) from the last line's end into the sentence to send — nothing sent", async () => {
+  it("RQ2: a beginning of a value (only as the turn writes it) from the last line's end through the sentence to send, the page ending there — nothing sent", async () => {
     register('q\\"Z9.ABCD');
     const t = await setup({ script: { texts: { 100: `${"가".repeat(140)} q` } }, limits: { early: false } });
     const m = await t.make({ targetLang: "en" });
@@ -884,8 +869,9 @@ describe("PR #302 r6 (A)", () => {
     t.live.st.next = () => ["준비"];
     t.svc.liveTick();
     await t.svc.idle();
-    const at = await t.adopt(m, 2, 3, ['"Z9. 다']);
-    await t.adopt(m, 2, at, ['"Z9. 다음']);
+    // Both results end with the sentence: the page ends in the value's beginning, the sentence in it.
+    const at = await t.adopt(m, 2, 3, ['"Z9.']);
+    await t.adopt(m, 2, at, ['"Z9.']);
     await t.svc.translationIdle();
     expect(t.translations()).toHaveLength(0);
   });
@@ -915,13 +901,13 @@ describe("PR #302 r6 (A)", () => {
     );
     await vi.waitFor(() => expect(t.svc.translationRunning()).toBe(1));
     expect(t.provisional(id)?.translation).toBeUndefined();
-    // A6 (PR #302 r7): kept, not shown yet — not logged yet.
+    // A6 (RQ2): logged once, at its answer's receipt (the reception delay) — not when it is shown.
     const live = () =>
       t.log
         .join("")
         .split("\n")
         .filter((l) => l.includes('"meetingLive":"provisional"'));
-    expect(live()).toEqual([]);
+    await vi.waitFor(() => expect(live()).toHaveLength(1));
     releaseGate("a300-front");
     await t.svc.translationIdle();
     expect(t.provisional(id)?.translation).toBe("[en] 다음 문장입니다.");
@@ -989,5 +975,169 @@ describe("PR #302 r7 (A)", () => {
     await t.svc.translationIdle();
     expect(t.translations().some((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toBe(true);
     expect(t.provisional(id)?.translation).toBeUndefined();
+  });
+});
+
+describe("PR #302 r8 (A, RQ2)", () => {
+  it("a value from a stored translation before the last line, through it, into the provisional text: nothing of it sent", async () => {
+    const last = "나".repeat(127) + "갑";
+    const word = "회수표.";
+    register(`갑${last}${word}`);
+    const t = await setup({
+      script: { texts: { 100: "일반 문장", 101: "앞부분", 200: last } },
+      hook: (x) => answerWith(x, "번역갑"),
+    });
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.svc.translationIdle();
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    await t.svc.translationIdle();
+    await t.speak(m, 3, 0, 3);
+    t.live.st.next = () => ["준비"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    await t.results(m, 3, 3, [`${word} 다음`], [`${word} 다음은`]);
+    expect(t.provisional(m.conversation.id)?.text).not.toContain(word);
+    expect(
+      t
+        .translations()
+        .flatMap((x) => bodyOf(x.input).lines)
+        .filter((l) => l.id === "0.0"),
+    ).toEqual([]);
+  });
+
+  it("a sentence whose start one result places before the approval, the other after: never sent", async () => {
+    const t = await setup();
+    const m = await t.make({});
+    await warm(t, m);
+    const sentence = "승인 전 발언입니다.";
+    const at = await t.results(m, 1, 3, [{ text: sentence, start: 4 }], [{ text: sentence, start: 6.4 }]);
+    expect(t.provisional(m.conversation.id)?.text).toBe(sentence);
+    const on = await t.api(t.f.cookies.owner, "PUT", `/api/meetings/${m.conversation.id}/translation`, {
+      targetLang: "en",
+    });
+    expect(on.statusCode).toBe(200);
+    await t.results(m, 1, at, [{ text: sentence, start: at - 0.4 }], [{ text: sentence, start: at + 0.1 }]);
+    expect(t.translations().flatMap((x) => bodyOf(x.input).lines)).toEqual([]);
+  });
+
+  it("a hidden provisional translation (waiting its turn) is not the page's last cell: a value's first character ending the provisional text holds the next sentence", async () => {
+    register("챙겨두는합성표식입니다");
+    const t = await setup({
+      script: { texts: { 100: "가".repeat(150) } },
+      hook: (x) =>
+        bodyOf(x).lines[0]?.id === "1.0" ? withGate(x, "a300-r8-front") : answerWith(x, "번역 끝"),
+    });
+    closers.push(async () => releaseGate("a300-r8-front"));
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await vi.waitFor(() =>
+      expect(t.translations().map((x) => bodyOf(x.input).lines[0]?.id)).toContain("1.0"),
+    );
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    let at = await t.adopt(m, 2, 3, ["첫 문장. 다음"]);
+    at = await t.adopt(m, 2, at, ["첫 문장. 다음은"]);
+    await vi.waitFor(() =>
+      expect(t.translations().map((x) => bodyOf(x.input).lines[0]?.id)).toContain("0.0"),
+    );
+    await vi.waitFor(() => expect(t.svc.translationRunning()).toBe(1));
+    at = await t.adopt(m, 2, at, ["첫 문장. 다음 문장. 챙"]);
+    await t.adopt(m, 2, at, ["첫 문장. 다음 문장. 챙"]);
+    await vi.waitFor(() => expect(t.svc.translationRunning()).toBe(1));
+    const p = t.provisional(m.conversation.id);
+    const inputs = t
+      .translations()
+      .flatMap((x) => bodyOf(x.input).lines)
+      .filter((l) => l.id === "0.0");
+    releaseGate("a300-r8-front");
+    await t.svc.translationIdle();
+    expect(p?.translation).toBeUndefined();
+    expect(inputs).toHaveLength(1);
+  });
+
+  it("RQ2: only a value's first character at the page's end (past what it translated): kept hidden, shown again once the page is clean — no new call", async () => {
+    register("챙겨두는합성표식입니다");
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    let at = await t.results(m, 1, 3, ["회의를 시작합니다. 오늘"], ["회의를 시작합니다. 오늘 안건"]);
+    expect(t.provisional(id)?.translation).toBe("[en] 회의를 시작합니다.");
+    at = await t.results(m, 1, at, ["회의를 시작합니다. 오늘 챙"]);
+    expect(t.provisional(id)?.translation).toBeUndefined();
+    await t.results(m, 1, at, ["회의를 시작합니다. 오늘 안건은"]);
+    expect(t.provisional(id)?.translation).toBe("[en] 회의를 시작합니다.");
+    expect(t.translations()).toHaveLength(1);
+  });
+
+  it("RQ1: only a value's first character at the page's end (the provisional text's): the held line's early batch waits — sent once the page is clean", async () => {
+    register("챙겨두는합성표식입니다");
+    const t = await setup({ script: { texts: { 100: "가".repeat(150) } } });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    // The provisional text ends in the value's first character before piece 1 is committed.
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["계획을 챙"];
+    await t.tick();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.svc.translationIdle();
+    const early = () => t.translations().filter((x) => bodyOf(x.input).lines.some((l) => l.id === "1.0"));
+    expect(early()).toHaveLength(0);
+    // Not even a session opened for it meanwhile (judged before one is).
+    expect(t.rt.contexts.filter((c) => c.model === MEETING_TRANSLATION_MODEL)).toHaveLength(0);
+    expect((await t.transcript(id)).pieces[0]?.segments[0]?.translation).toEqual({
+      lang: "en",
+      state: "pending",
+    });
+    // Clean again: sent and stored at once.
+    t.live.st.next = () => ["계획을 점검합니다"];
+    await t.speak(m, 2, 3, 2);
+    await t.tick();
+    expect(early()).toHaveLength(1);
+    expect((await t.transcript(id)).pieces[0]?.segments[0]?.translation).toHaveProperty("text");
+  });
+
+  it("RQ2: an answer holding a known value whole: discarded at its receipt — logged then with a fixed code, never shown", async () => {
+    register("BETA300X");
+    const t = await setup({ hook: (x) => answerWith(x, "BETA300X 정리.") });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.results(m, 1, 3, ["안건을 정리합니다. 다음"], ["안건을 정리합니다. 다음은"]);
+    expect(t.translations()).toHaveLength(1);
+    const logged = t.log
+      .join("")
+      .split("\n")
+      .filter((l) => l.includes('"meetingLive":"provisional"'));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain('"meetingCode":"meeting_translation_failed"');
+    expect(JSON.stringify(t.svc.snapshot(id, { provisional: true }))).not.toContain("BETA300X");
+  });
+
+  it("RQ1: an early translation stays shown whatever the provisional text ends with (it is a stored translation)", async () => {
+    register("챙겨두는합성표식입니다");
+    const t = await setup({ script: { texts: { 100: "가".repeat(150) } } });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.svc.translationIdle();
+    const row = async () => (await t.transcript(id)).pieces[0]?.segments[0]?.translation;
+    expect(await row()).toHaveProperty("text");
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["계획을 챙"];
+    await t.tick();
+    expect(await row()).toHaveProperty("text");
   });
 });

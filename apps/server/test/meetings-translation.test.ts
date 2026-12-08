@@ -240,7 +240,7 @@ describe("off by default, on where it can run (확정 사항 1, T2)", () => {
 });
 
 describe("confirmed lines only, from the masked transcript (확정 사항 2, T3)", () => {
-  it("#300 (B): a held line no known value can begin in is sent at its piece's commit — shown, not stored; stored once confirmed (never asked again); never in one batch with confirmed lines", async () => {
+  it("#300 (B, RQ1): a held line no known value can begin in is sent at its piece's commit — stored at once (a translation like any other); still good once confirmed (never asked again); never in one batch with confirmed lines", async () => {
     const t = await app();
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
@@ -262,18 +262,21 @@ describe("confirmed lines only, from the masked transcript (확정 사항 2, T3)
       context: [],
       lines: [{ id: "1.0", text: TEXTS[100] }],
     });
-    // Shown at once (memory only — nothing stored while its words are held).
+    // Stored at once (the fingerprint of what was sent) and shown.
     expect(await shown(t, id)).toEqual({ "1.0": { lang: "en", text: `[en] ${TEXTS[100]}` } });
-    expect(rows(t, id)).toEqual([]);
+    expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}:${r.status}:${r.attempts}`)).toEqual([
+      "1.0:done:1",
+    ]);
     await feed(t, m, [2]);
     const s = await shown(t, id);
     expect(s["1.0"]).toEqual({ lang: "en", text: `[en] ${TEXTS[100]}` });
     expect(s["2.0"]).toEqual({ lang: "en", text: `[en] ${TEXTS[101]}` });
     expect(s["2.1"]).toEqual({ lang: "en", text: `[en] ${TEXTS[200]}` });
-    // 1.0 stored from its kept answer (no second call); 2.0 a confirmed batch of its own; 2.1 (held) an early one.
+    // 1.0's row still good once confirmed (no second call); 2.0 a confirmed batch of its own; 2.1 (held) an early one.
     expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}:${r.status}:${r.attempts}`)).toEqual([
       "1.0:done:1",
       "2.0:done:1",
+      "2.1:done:1",
     ]);
     expect(bodies()).toHaveLength(3);
     const confirmed = bodies().find((b) => b.lines.some((l) => l.id === "2.0"))!;
@@ -299,7 +302,7 @@ describe("confirmed lines only, from the masked transcript (확정 사항 2, T3)
     const next = bodies().find((b) => b.lines.some((l) => l.id === "3.0"))!;
     expect(next.context.map((l) => l.id)).toEqual(["1.0", "2.0", "2.1"]);
     expect(next.lines.map((l) => l.id)).toEqual(["3.0"]);
-    expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}`)).toEqual(["1.0", "2.0", "2.1", "3.0"]);
+    expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}`)).toEqual(["1.0", "2.0", "2.1", "3.0", "3.1"]);
   });
 
   it("the tool, the turn's note and the minutes read the original only", async () => {
@@ -403,10 +406,10 @@ describe("languages (확정 사항 3, T6)", () => {
     expect((await put(null)).statusCode).toBe(200);
     await feed(t, m, [4]);
     sh = await shown(t, id);
-    // RD1 (was: 3.1, held when it was turned off, still translated): off revokes every approval — what was
-    // translated stays shown, the rest 번역 실패.
+    // RD1: off revokes every approval — what was translated stays shown (3.1's early batch, stored at once — RQ1), the
+    // rest 번역 실패.
     expect(sh["3.0"]).toEqual({ lang: "ja", text: `[ja] ${TEXTS[201]}` });
-    expect(sh["3.1"]).toEqual({ lang: "ja", state: "failed" });
+    expect(sh["3.1"]).toEqual({ lang: "ja", text: `[ja] ${TEXTS[300]}` });
     expect(sh["4.0"]).toBeUndefined();
     expect(sh["4.1"]).toBeUndefined();
     expect(
@@ -426,6 +429,7 @@ describe("languages (확정 사항 3, T6)", () => {
       "2.0:en",
       "2.1:en",
       "3.0:ja",
+      "3.1:ja",
     ]);
   });
 
@@ -543,7 +547,7 @@ describe("the end contract (T4)", () => {
     gated = false;
     releaseGate("tr-access");
     await t.app.meetings!.translationIdle();
-    expect(rows(t, id).map((r) => r.status)).toEqual(["done", "done"]);
+    expect(rows(t, id).map((r) => r.status)).toEqual(["done", "done", "done"]);
     // RF1 (was: halted — connection): never halted by where the minutes go.
     expect(t.app.meetings!.view(id)!.translation).toMatchObject({ available: true, halted: null });
   });
@@ -675,7 +679,7 @@ describe("retries, failure and usage (T1, T7)", () => {
     let n = 0;
     const t = await app({
       hook: {
-        // The confirmed batch of 2.0 (1.0 went early, while held, and was stored from its kept answer).
+        // The confirmed batch of 2.0 (1.0 and 2.1 went early, while held, and were stored at once).
         translate: (text) =>
           text.includes('"id":"2.0"') && !text.includes('"lines":[{"id":"2.1"') && n++ === 0
             ? [{ text: "죄송해요, 번역할 수 없어요." }]
@@ -688,6 +692,7 @@ describe("retries, failure and usage (T1, T7)", () => {
     expect(rows(t, id).map((r) => [r.status, r.attempts])).toEqual([
       ["done", 1],
       ["done", 2],
+      ["done", 1],
     ]);
     expect((await shown(t, id))["2.0"]).toMatchObject({ text: `[en] ${TEXTS[101]}` });
   });

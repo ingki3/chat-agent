@@ -61,11 +61,14 @@ import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wa
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 import {
+  judgeCells,
   maskReturned,
   MeetingTranslator,
   touchMeeting,
   revokeAll,
   type Approval,
+  type FastCheck,
+  type FastVerdict,
   type TranslationDeps,
   type TranslationLine,
 } from "./translate.js";
@@ -641,6 +644,7 @@ export class MeetingService {
             boot: this.boot,
             lines: (id) => this.translationLines(id),
             liveSource: (id) => this.liveSource(id),
+            fastCheck: (id, c) => this.fastCheck(id, c),
             enabled: () => o.switch.enabled(),
             active: (userId) => !o.active || o.active(userId),
             // Its meetings' own permission (a permission taken back stops the translation too — T4).
@@ -1193,8 +1197,12 @@ export class MeetingService {
       provisional?: string;
       /** #300 (A4): the live tail the provisional text is of (its translation shown only beside it). */
       tail?: LiveTail | undefined;
+      /** #300 (RQ1, RQ2): judge these cells on the page as it is now instead of returning it (`fastCheck`). */
+      check?: FastCheck;
     },
-  ): { transcript: MeetingTranscript; provisional: string; translation: string } | undefined {
+  ):
+    | { transcript: MeetingTranscript; provisional: string; translation: string; verdict?: FastVerdict }
+    | undefined {
     // Every other read masks the held words as the stream does (PR #293 r14): after the provisional text there is now
     // (never returned) — so a read of its own beside a snapshot never shows a held word the stream hid with it.
     const shownText = o.provisional;
@@ -1207,8 +1215,9 @@ export class MeetingService {
     let provisional = shownText === undefined ? "" : read.provisional;
     // #300 (A4): the provisional translation — the live stream's only, beside its provisional text, while its window
     // is still clean and what it translated still reads the same (`liveShown`).
-    let translation =
-      provisional && o.translations !== false && this.translator && o.tail
+    let translation = o.check
+      ? (o.check.translation ?? "")
+      : provisional && o.translations !== false && this.translator && o.tail
         ? (this.translator.liveShown(conversationId, o.tail) ?? "")
         : "";
     // #287: each line's translation (a display field — the page's only).
@@ -1269,6 +1278,39 @@ export class MeetingService {
     if (provisional && translation)
       slots.push({ seq: Infinity, index: 0, kind: 4, get: () => translation, set: (t) => (translation = t) });
     slots.sort((a, b) => a.seq - b.seq || a.index - b.index || a.kind - b.kind);
+    if (o.check) {
+      const c = o.check;
+      const verdict = (): FastVerdict => {
+        // What is judged of the provisional text, or after it, must be shown as it was said (not masked, not cut).
+        if ((c.p || c.translation) && provisional !== (o.provisional ?? "")) return "dirty";
+        const marks = slots.map((x): readonly [number, number] | undefined => {
+          const t = x.get();
+          if ((x.kind === 0 || x.kind === 1) && c.lines?.includes(`${x.seq}.${x.index}`))
+            return [0, t.length];
+          if (x.kind === 3 && c.p) return c.p;
+          if (x.kind === 4) return [0, t.length];
+          return undefined;
+        });
+        const texts = slots.map((x) => x.get());
+        const reg = this.o.registry ?? knownSecrets;
+        const first = judgeCells(texts, marks, reg);
+        // With the translation in its slot, and without it (the page then ends with the provisional text).
+        const k = slots.findIndex((x) => x.kind === 4);
+        if (first === "dirty" || k < 0) return first;
+        const second = judgeCells(
+          texts.filter((_, i) => i !== k),
+          marks.filter((_, i) => i !== k),
+          reg,
+        );
+        return second === "dirty" ? "dirty" : first === "hold" || second === "hold" ? "hold" : "clean";
+      };
+      return {
+        transcript: { version: m.transcriptVersion, liveTail, pieces: [] },
+        provisional,
+        translation,
+        verdict: verdict(),
+      };
+    }
     const shownTexts = maskReturned(
       slots.map((x) => x.get()),
       this.o.registry ?? knownSecrets,
@@ -1394,6 +1436,15 @@ export class MeetingService {
    * a clean span of it, RP1): the whole joined text, where its translation may begin and where the last answer's own
    * lines begin (`from`, `observed` — its offsets), the held words' raw text before it, its tail and generation.
    */
+  /** #300 (RQ1, RQ2): the fast paths' one check — the page as the stream shows it now (`readTranscript`'s cells). */
+  private fastCheck(conversationId: string, c: FastCheck): FastVerdict {
+    const tail = this.liveTails.get(conversationId);
+    const provisional = tail ? meetingProvisionalText(this.provisionalLines(conversationId).lines) : "";
+    return (
+      this.readTranscript(conversationId, undefined, { provisional, tail, check: c })?.verdict ?? "dirty"
+    );
+  }
+
   private liveSource(conversationId: string):
     | {
         full: string;
@@ -1449,8 +1500,6 @@ export class MeetingService {
       }
     }
     const approval = targetLang === null ? { connectionId: null, credentialVersion: null } : (pin ?? keep);
-    // #300 (B2): early answers of lines confirmed already are stored first (on the approval they were sent with).
-    this.translator?.settle(conversationId);
     const t = this.now();
     const changed = this.o.db.$client
       .transaction(() => {
