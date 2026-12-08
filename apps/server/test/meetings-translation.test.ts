@@ -240,7 +240,7 @@ describe("off by default, on where it can run (확정 사항 1, T2)", () => {
 });
 
 describe("confirmed lines only, from the masked transcript (확정 사항 2, T3)", () => {
-  it("#300 (B, RQ1): a held line no known value can begin in is sent at its piece's commit — stored at once (a translation like any other); still good once confirmed (never asked again); never in one batch with confirmed lines", async () => {
+  it("#300 (B, RQ1): a held line no known value can begin in is sent at its piece's commit — in the usual batch, in line order, stored at once; still good once confirmed (never asked again)", async () => {
     const t = await app();
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
@@ -272,19 +272,19 @@ describe("confirmed lines only, from the masked transcript (확정 사항 2, T3)
     expect(s["1.0"]).toEqual({ lang: "en", text: `[en] ${TEXTS[100]}` });
     expect(s["2.0"]).toEqual({ lang: "en", text: `[en] ${TEXTS[101]}` });
     expect(s["2.1"]).toEqual({ lang: "en", text: `[en] ${TEXTS[200]}` });
-    // 1.0's row still good once confirmed (no second call); 2.0 a confirmed batch of its own; 2.1 (held) an early one.
+    // 1.0's row still good once confirmed (no second call); 2.0 and 2.1 (held) one batch — one per piece, in line order.
     expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}:${r.status}:${r.attempts}`)).toEqual([
       "1.0:done:1",
       "2.0:done:1",
       "2.1:done:1",
     ]);
-    expect(bodies()).toHaveLength(3);
-    const confirmed = bodies().find((b) => b.lines.some((l) => l.id === "2.0"))!;
-    expect(confirmed.lines.map((l) => l.id)).toEqual(["2.0"]);
-    expect(confirmed.context.map((l) => l.id)).toEqual(["1.0"]);
-    const early = bodies().find((b) => b.lines.some((l) => l.id === "2.1"))!;
-    expect(early.lines).toEqual([{ id: "2.1", text: TEXTS[200] }]);
-    expect(early.context.map((l) => l.id)).toEqual(["1.0", "2.0"]);
+    expect(bodies()).toHaveLength(2);
+    const second = bodies()[1]!;
+    expect(second.lines).toEqual([
+      { id: "2.0", text: TEXTS[101] },
+      { id: "2.1", text: TEXTS[200] },
+    ]);
+    expect(second.context.map((l) => l.id)).toEqual(["1.0"]);
     // Haiku on the meeting's connection, an empty history, no tools.
     for (const x of translationTurns(t)) expect(x.model).toBe(MEETING_TRANSLATION_MODEL);
     const ctx = t.rt.contexts.find((c) => c.model === MEETING_TRANSLATION_MODEL)!;
@@ -293,15 +293,12 @@ describe("confirmed lines only, from the masked transcript (확정 사항 2, T3)
     expect(ctx.mcp).toBeUndefined();
     // Every session it opened is closed.
     expect(t.rt.closed).toBe(t.rt.opened);
-    // The next piece: 2.1 stored from its kept answer; the confirmed batch carries the lines before it as context.
+    // The next piece: one batch again (3.0 and the held 3.1), the lines before it as context.
     await feed(t, m, [3]);
-    expect(bodies().flatMap((b) => b.lines.map((l) => l.id))).toEqual(
-      expect.arrayContaining(["1.0", "2.0", "2.1", "3.0", "3.1"]),
-    );
-    expect(bodies().flatMap((b) => b.lines.map((l) => l.id))).toHaveLength(5);
-    const next = bodies().find((b) => b.lines.some((l) => l.id === "3.0"))!;
+    expect(bodies().flatMap((b) => b.lines.map((l) => l.id))).toEqual(["1.0", "2.0", "2.1", "3.0", "3.1"]);
+    const next = bodies()[2]!;
     expect(next.context.map((l) => l.id)).toEqual(["1.0", "2.0", "2.1"]);
-    expect(next.lines.map((l) => l.id)).toEqual(["3.0"]);
+    expect(next.lines.map((l) => l.id)).toEqual(["3.0", "3.1"]);
     expect(rows(t, id).map((r) => `${r.seq}.${r.line_index}`)).toEqual(["1.0", "2.0", "2.1", "3.0", "3.1"]);
   });
 
@@ -478,7 +475,7 @@ describe("the end contract (T4)", () => {
     expect(end?.status).toBe("done");
     expect(t.app.meetings!.view(id)!.translation).toMatchObject({ active: true });
     const before = await shown(t, id);
-    // #300 (B): 2.1 was translated while held — stored from its kept answer once the end confirmed it.
+    // #300 (B): 2.1 was translated while held (stored at once) — still good once the end confirmed it.
     expect(before["2.1"]).toEqual({ lang: "en", text: `[en] ${TEXTS[200]}` });
     expect(before["2.2"]).toEqual({ lang: "en", state: "pending" });
     hold.on = false;
@@ -503,8 +500,8 @@ describe("the end contract (T4)", () => {
         await t.upload(m, seq, piece(SPEECH(seq * 100)));
         await t.idle();
       }
-      // #300: 1.0's early batch (sent while held) and 2.0's confirmed one, both under way.
-      await vi.waitFor(() => expect(translationTurns(t)).toHaveLength(2));
+      // #300: 1.0's batch (sent while held) under way — the meeting's one batch at a time.
+      await vi.waitFor(() => expect(translationTurns(t)).toHaveLength(1));
       if (how === "stop")
         await t.api(t.f.cookies.owner, "POST", `/api/meetings/${id}/stop`, { reason: "user" });
       else if (how === "delete") await t.api(t.f.cookies.owner, "DELETE", `/api/conversations/${id}`);
@@ -515,7 +512,7 @@ describe("the end contract (T4)", () => {
       await new Promise((r) => setTimeout(r, 50));
       expect(rows(t, id)).toEqual([]);
       // Never sent again.
-      expect(translationTurns(t)).toHaveLength(2);
+      expect(translationTurns(t)).toHaveLength(1);
       expect(t.rt.closed).toBe(t.rt.opened);
       if (how === "stop") {
         // RB1: halted for good and no longer recording — its lines left untranslated say 번역 실패.
@@ -536,8 +533,8 @@ describe("the end contract (T4)", () => {
       await t.upload(m, seq, piece(SPEECH(seq * 100)));
       await t.idle();
     }
-    // #300: 1.0's early batch and 2.0's confirmed one.
-    await vi.waitFor(() => expect(translationTurns(t)).toHaveLength(2));
+    // #300: 1.0's batch (sent while held) under way.
+    await vi.waitFor(() => expect(translationTurns(t)).toHaveLength(1));
     // The conversation moves to a runtime without translation (as the chip would): its minutes would go there, the
     // translation stays on the Claude connection pinned when it was turned on.
     t.db.$client
@@ -568,8 +565,8 @@ describe("a value registered later (T3)", () => {
       await t.upload(m, seq, piece(SPEECH(seq * 100)));
       await t.idle();
     }
-    // #300: 1.0's early batch and 2.0's confirmed one (1.0 its context).
-    await vi.waitFor(() => expect(translationTurns(t)).toHaveLength(2));
+    // #300: 1.0's batch (sent while held) under way.
+    await vi.waitFor(() => expect(translationTurns(t)).toHaveLength(1));
     // What went before the registration cannot be called back (the page says so).
     for (const x of translationTurns(t)) expect(x.input).toContain(value);
     register(value);
@@ -579,11 +576,11 @@ describe("a value registered later (T3)", () => {
     await t.app.storedRescrub!.idle();
     await t.app.meetings!.translationIdle();
     // Made again from the masked words; nothing stored or shown holds the value.
-    expect(translationTurns(t).length).toBeGreaterThanOrEqual(3);
-    for (const x of translationTurns(t).slice(2)) expect(x.input).not.toContain(value);
+    expect(translationTurns(t).length).toBeGreaterThanOrEqual(2);
+    for (const x of translationTurns(t).slice(1)) expect(x.input).not.toContain(value);
     expect(
       translationTurns(t)
-        .slice(2)
+        .slice(1)
         .some((x) => x.input.includes("[숨김]")),
     ).toBe(true);
     const sh = await shown(t, id);
@@ -660,15 +657,17 @@ describe("retries, failure and usage (T1, T7)", () => {
     });
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
-    await feed(t, m, [1, 2]);
-    // #300: three tries of the confirmed batch, and one early try each for 1.0 and 2.1 (held) — never counted.
-    expect(fails).toBe(5);
+    await feed(t, m, [1]);
+    await feed(t, m, [2]);
+    // #300: three tries of each piece's batch — 1.0 (held), then 2.0 with 2.1 (held): the tries are #287's.
+    expect(fails).toBe(6);
     expect(await shown(t, id)).toMatchObject({
       "1.0": { lang: "en", state: "failed" },
       "2.0": { lang: "en", state: "failed" },
-      "2.1": { lang: "en", state: "pending" },
+      "2.1": { lang: "en", state: "failed" },
     });
     expect(rows(t, id).map((r) => [r.status, r.attempts])).toEqual([
+      ["failed", 3],
       ["failed", 3],
       ["failed", 3],
     ]);
@@ -679,9 +678,9 @@ describe("retries, failure and usage (T1, T7)", () => {
     let n = 0;
     const t = await app({
       hook: {
-        // The confirmed batch of 2.0 (1.0 and 2.1 went early, while held, and were stored at once).
+        // The batch of 2.0 and 2.1 (1.0 went alone, while held, and was stored at once).
         translate: (text) =>
-          text.includes('"id":"2.0"') && !text.includes('"lines":[{"id":"2.1"') && n++ === 0
+          text.includes('"lines":[{"id":"2.0"') && n++ === 0
             ? [{ text: "죄송해요, 번역할 수 없어요." }]
             : answer(text),
       },
@@ -692,7 +691,7 @@ describe("retries, failure and usage (T1, T7)", () => {
     expect(rows(t, id).map((r) => [r.status, r.attempts])).toEqual([
       ["done", 1],
       ["done", 2],
-      ["done", 1],
+      ["done", 2],
     ]);
     expect((await shown(t, id))["2.0"]).toMatchObject({ text: `[en] ${TEXTS[101]}` });
   });

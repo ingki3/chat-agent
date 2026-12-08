@@ -1141,3 +1141,85 @@ describe("PR #302 r8 (A, RQ2)", () => {
     expect(await row()).toHaveProperty("text");
   });
 });
+
+describe("PR #302 r9", () => {
+  it("A (P1-3): a beginning of a value (only as the turn writes it) from the last line's end through the sentence to send, the speech going on after it — nothing sent", async () => {
+    register('q\\"Z9.ABCD');
+    const t = await setup({ script: { texts: { 100: `${"가".repeat(140)} q` } }, limits: { early: false } });
+    const m = await t.make({ targetLang: "en" });
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    const at = await t.adopt(m, 2, 3, ['"Z9. 다']);
+    await t.adopt(m, 2, at, ['"Z9. 다음']);
+    await t.svc.translationIdle();
+    expect(t.translations()).toHaveLength(0);
+  });
+
+  it("A (P2-1): an answer received while only a value's first character ends the page (past what it translated): kept hidden, shown once the page is clean — no new call", async () => {
+    register("챙겨두는합성표식입니다");
+    let gated = true;
+    const t = await setup({ hook: (x) => (gated ? withGate(x, "a300-r9-hold") : undefined) });
+    closers.push(async () => releaseGate("a300-r9-hold"));
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    let at = await t.adopt(m, 1, 3, ["회의 시작. 오늘"]);
+    at = await t.adopt(m, 1, at, ["회의 시작. 오늘 안건"]);
+    await vi.waitFor(() => expect(t.translations()).toHaveLength(1));
+    at = await t.adopt(m, 1, at, ["회의 시작. 오늘 챙"]);
+    gated = false;
+    releaseGate("a300-r9-hold");
+    await t.svc.translationIdle();
+    expect(t.provisional(id)?.translation).toBeUndefined();
+    await t.results(m, 1, at, ["회의 시작. 오늘 안건"], ["회의 시작. 오늘 안건은"]);
+    expect(t.provisional(id)?.translation).toBe("[en] 회의 시작.");
+    expect(t.translations()).toHaveLength(1);
+  });
+
+  it("B: the page read again once the session is open — a value's first character now ending it: the held line not sent (later)", async () => {
+    register("챙겨두는합성표식입니다");
+    const t = await setup({ script: { texts: { 100: "가".repeat(150) } } });
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    const original = t.rt.start.bind(t.rt);
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    vi.spyOn(t.rt, "start").mockImplementation(async (ctx) => {
+      if (ctx.model === MEETING_TRANSLATION_MODEL) {
+        started.resolve();
+        await gate.promise;
+      }
+      return original(ctx);
+    });
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await started.promise;
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["계획을 챙"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    gate.resolve();
+    await t.svc.translationIdle();
+    expect(t.translations().flatMap((x) => bodyOf(x.input).lines.map((l) => l.id))).not.toContain("1.0");
+  });
+
+  it("B (P2-5): a masked word in the provisional text right after the held line: not sent early — the confirmed path's", async () => {
+    register("챙겨두는합성표식입니다");
+    const t = await setup({ script: { texts: { 100: "가".repeat(150) } } });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["안내 챙겨두는합성표식입니다 종료"];
+    await t.tick();
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.svc.translationIdle();
+    expect(t.provisional(id)?.text).toContain("[숨김]");
+    expect(t.translations().flatMap((x) => bodyOf(x.input).lines.map((l) => l.id))).not.toContain("1.0");
+  });
+});

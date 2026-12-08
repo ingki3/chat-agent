@@ -1292,6 +1292,12 @@ export class MeetingService {
           return undefined;
         });
         const texts = slots.map((x) => x.get());
+        // B (PR #302 r9): what it sends and the cells among and right beside it (a context line's translation, the
+        // provisional text after its line) — a masked word there: not sent early (the confirmed path's).
+        const marked = marks.flatMap((mk, i) => (mk ? [i] : []));
+        if (c.lines && marked.length)
+          for (let i = marked[0]! - 1; i <= marked.at(-1)! + 1; i++)
+            if (texts[i]?.includes(KNOWN_PLACEHOLDER)) return "dirty";
         const reg = this.o.registry ?? knownSecrets;
         const first = judgeCells(texts, marks, reg);
         // With the translation in its slot, and without it (the page then ends with the provisional text).
