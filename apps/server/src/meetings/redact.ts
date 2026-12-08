@@ -197,12 +197,7 @@ export function maskHeldAndShown(
   held: Held | undefined,
   shown: string,
   registry: KnownSecrets = knownSecrets,
-  /**
-   * #300: offsets of `shown` (ascending) where it is split into parts — the same one masking, rendered piece by
-   * piece (`shownParts` joined is `shown`'s result): the place a part begins at in what the page draws.
-   */
-  cuts: readonly number[] = [],
-): { held: Write[]; shown: string; shownParts: string[] } {
+): { held: Write[]; shown: string } {
   const parts = held?.parts ?? [];
   const raw = parts.map((p) => p.raw).join("");
   const n = raw.length;
@@ -222,13 +217,8 @@ export function maskHeldAndShown(
   let o = 0;
   const spans = parts.map((p): [number, number] => [o, (o += p.raw.length)]);
   const texts = renderSpans(raw, heldRanges, spans);
-  const bounds = [0];
-  for (const c of [...cuts, shown.length]) bounds.push(Math.max(bounds.at(-1)!, Math.min(c, shown.length)));
-  const shownSpans = bounds.slice(1).map((to, k): [number, number] => [bounds[k]!, to]);
-  const shownParts = shown ? renderSpans(shown, shownRanges, shownSpans) : shownSpans.map(() => "");
   return {
     held: parts.map((p, i) => ({ rowId: p.rowId, index: p.index, text: texts[i]! })),
-    shown: shownParts.join(""),
-    shownParts,
+    shown: shown ? renderSpans(shown, shownRanges, [[0, shown.length]])[0]! : "",
   };
 }
