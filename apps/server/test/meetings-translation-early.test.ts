@@ -814,6 +814,15 @@ describe("RP1: the clean window", () => {
     expect(clean([["값 q", { fast: '"' }]])).toBe(false);
   });
 
+  it("r6: words only read beside (`seen` — stored translations): a value only in them is #287's; one reaching a fast answer or what is sent is not clean; a send window strict at its end", () => {
+    register("ZZSEEN3006");
+    expect(clean([[{ seen: "앞 ZZSEEN3006" }, { fast: "다음." }]])).toBe(true);
+    expect(clean([[{ seen: "앞 ZZSEE" }, { fast: "N3006 다음." }]])).toBe(false);
+    // What is sent last: any beginning of a value at the end from it on.
+    expect(clean([["이전 Z", { fast: "Z" }]])).toBe(false);
+    expect(clean([["이전 글", { fast: "보낸 문장 Z" }]])).toBe(false);
+  });
+
   it("a lone surrogate escaped as JSON.stringify writes it", () => {
     register("ls\\ud83dZZ9");
     const lone = "ls\ud83d";
@@ -924,6 +933,13 @@ describe("RP1, RP2: fast answers judged again before they are stored; a cancelle
     expect(JSON.stringify(await t.transcript(id))).not.toContain("XYZ12");
     expect(JSON.stringify(t.app.meetings!.snapshot(id, { provisional: true }))).not.toContain("XYZ12");
     expect(rows(t, id).find((r) => r.seq === 2 && r.line_index === 1)).toBeUndefined();
+    // P2-2 (r6): 2.1's meeting.translation_live once — dropped (a fixed code), never a success (1.0's is the one).
+    const live = t.log
+      .join("")
+      .split("\n")
+      .filter((l) => l.includes('"meetingLive":"held"'));
+    expect(live.filter((l) => l.includes('"meetingCode":"meeting_translation_failed"'))).toHaveLength(1);
+    expect(live.filter((l) => !l.includes("meetingCode"))).toHaveLength(1);
     await feed(t, m, [3]);
     expect(sentLines(t).filter((l) => l === "2.1")).toEqual(["2.1", "2.1"]);
   });
@@ -956,6 +972,130 @@ describe("RP1, RP2: fast answers judged again before they are stored; a cancelle
     expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", text: `[en] ${TEXTS[200]}` });
     expect(sentLines(t).filter((l) => l === "2.1")).toEqual(["2.1"]);
   });
+  it("P1-3 (r6): at send the window is strict at its end — a beginning of a value from the line before running to the end of the line to send: never sent early", async () => {
+    // Begun only as the turn writes it (the quote escaped) — over 2.0's end and all of 2.1 (both held, safe as said).
+    register('q\\"Z9끝ABCD');
+    const texts = { ...TEXTS, 101: `${"가".repeat(140)} q"`, 200: "Z9끝" };
+    const t = await early({ texts, limits: { context: 0 } });
+    const m = await create(t, { targetLang: "en" });
+    await upload(t, m, [1, 2]);
+    t.app.meetings!.wake();
+    await t.app.meetings!.translationIdle();
+    // 2.0's own field ends in it; 2.1's window up to its line ends in it: neither is sent before it is confirmed.
+    expect(sentLines(t)).toEqual(["1.0"]);
+  });
+
+  it("P1-1 (r6): a front line on its last try (a call under way) still has an answer coming — the back answer waits from the first read", async () => {
+    const t = await early({
+      limits: { attempts: 1 },
+      hook: {
+        translate: (x) =>
+          body(x).lines.some((l) => l.id === "2.0") ? answer(x, [{ gate: "e300-last" }]) : undefined,
+      },
+    });
+    closers.push(async () => releaseGate("e300-last"));
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await upload(t, m, [1, 2]);
+    await vi.waitFor(() => expect(sentLines(t)).toContain("2.1"));
+    await vi.waitFor(() => expect(t.app.meetings!.translationRunning()).toBe(1));
+    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "pending" });
+    releaseGate("e300-last");
+    await t.app.meetings!.translationIdle();
+    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", text: `[en] ${TEXTS[200]}` });
+  });
+
+  it("P1-1 (r6): the default third try under way — the back answer waits from the first read", async () => {
+    let tries = 0;
+    const t = await early({
+      hook: {
+        translate: (x) => {
+          if (!body(x).lines.some((l) => l.id === "2.0")) return undefined;
+          return ++tries < 3
+            ? [{ text: JSON.stringify({ translations: [] }) }]
+            : answer(x, [{ gate: "e300-third" }]);
+        },
+      },
+    });
+    closers.push(async () => releaseGate("e300-third"));
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await upload(t, m, [1, 2]);
+    await vi.waitFor(() => {
+      t.app.meetings!.wake();
+      expect(tries).toBe(3);
+    });
+    await vi.waitFor(() => expect(t.app.meetings!.translationRunning()).toBe(1));
+    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "pending" });
+    releaseGate("e300-third");
+    await t.app.meetings!.translationIdle();
+  });
+
+  it("P2-1 (r6): lines of a revoked approval left without a translation (off, then on) never hold the new approval's answers back", async () => {
+    const t = await early({ texts: { 100: "처음 발언.", 101: "둘째 발언.", 200: "새 발언." } });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1]);
+    for (const targetLang of [null, "en"]) {
+      const r = await t.api(t.f.cookies.owner, "PUT", `/api/meetings/${id}/translation`, { targetLang });
+      expect(r.statusCode).toBe(200);
+    }
+    await feed(t, m, [2]);
+    expect(sentLines(t)).toContain("2.0");
+    const sh = await shown(t, id);
+    expect(sh["1.0"]).toMatchObject({ state: "failed" });
+    expect(sh["2.0"]).toHaveProperty("text");
+  });
+
+  it("P1-2 (r6): a value begun over several stored translations and completed by an early answer (the translations' own order, the whole meeting): never shown", async () => {
+    register("TRENDXYZ14");
+    const t = await early({
+      limits: { context: 0 },
+      hook: { translate: (x) => answerWith(x, { "1.0": "번역 TR", "2.0": "END", "2.1": "XYZ14 번역" }) },
+    });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1, 2]);
+    t.app.meetings!.wake();
+    await t.app.meetings!.translationIdle();
+    expect(sentLines(t)).toContain("2.1");
+    expect((await shown(t, id))["2.0"]).toEqual({ lang: "en", text: "END" });
+    expect((await shown(t, id))["2.1"]).not.toHaveProperty("text");
+    expect(JSON.stringify(await t.transcript(id))).not.toContain("XYZ14");
+    expect(JSON.stringify(t.app.meetings!.snapshot(id, { provisional: true }))).not.toContain("XYZ14");
+  });
+
+  it("P2-2 (r6): an early answer's meeting.translation_live — once: when it may first be shown, or when it is dropped", async () => {
+    const held = (t: Awaited<ReturnType<typeof early>>) =>
+      t.log
+        .join("")
+        .split("\n")
+        .filter((l) => l.includes('"meeting.translation_live"') && l.includes('"meetingLive":"held"'));
+    let gated = true;
+    const t = await early({
+      hook: {
+        translate: (x) =>
+          gated && body(x).lines.some((l) => l.id === "2.0") ? answer(x, [{ gate: "e300-log" }]) : undefined,
+      },
+    });
+    closers.push(async () => releaseGate("e300-log"));
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await upload(t, m, [1, 2]);
+    await vi.waitFor(() => expect(sentLines(t)).toContain("2.1"));
+    await vi.waitFor(() => expect(t.app.meetings!.translationRunning()).toBe(1));
+    // 2.1's kept, waiting in order: not logged yet (only 1.0's, shown before).
+    expect((await shown(t, id))["2.1"]).toEqual({ lang: "en", state: "pending" });
+    expect(held(t).length).toBeLessThanOrEqual(1);
+    gated = false;
+    releaseGate("e300-log");
+    await t.app.meetings!.translationIdle();
+    await shown(t, id);
+    await shown(t, id);
+    expect(held(t)).toHaveLength(2);
+    for (const l of held(t)) expect(l).not.toContain("meetingCode");
+  });
+
   it("RP2: an early call cancelled by a usage limit (RF2) is sent again once it passes", async () => {
     let gated = true;
     const t = await early({

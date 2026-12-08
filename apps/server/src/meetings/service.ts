@@ -1394,9 +1394,7 @@ export class MeetingService {
    * a clean span of it, RP1): the whole joined text, where its translation may begin and where the last answer's own
    * lines begin (`from`, `observed` — its offsets), the held words' raw text before it, its tail and generation.
    */
-  private liveSource(
-    conversationId: string,
-  ):
+  private liveSource(conversationId: string):
     | {
         full: string;
         from: number;

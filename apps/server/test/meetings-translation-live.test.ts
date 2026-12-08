@@ -734,7 +734,8 @@ describe("PR #302 r1 (A)", () => {
     // r2 (PR #302): every confirmed batch of the meeting before it — those started in the same pass too.
     const ids = t.translations().map((x) => bodyOf(x.input).lines[0]!.id);
     expect(ids).toEqual(["1.0", "2.0", "2.1", "3.0", "0.0"]);
-    expect(t.provisional(id)?.translation).toBe("[en] 대기 중 문장입니다.");
+    // In order (PR #302 r6): its translation waits while a line before it has none yet (3.1 held, early off).
+    expect(t.provisional(id)?.translation).toBeUndefined();
   });
 
   it("RP1: a provisional translation longer than the page shows is never shown (never cut beside the provisional text)", async () => {
@@ -884,4 +885,52 @@ describe("PR #302 r5 (A)", () => {
       expect(JSON.stringify(shot.transcript)).not.toContain("[en]");
     },
   );
+});
+
+describe("PR #302 r6 (A)", () => {
+  it("at send the window is strict at its end: a beginning of a value (only as the turn writes it) from the last line's end into the sentence to send — nothing sent", async () => {
+    register('q\\"Z9.ABCD');
+    const t = await setup({ script: { texts: { 100: `${"가".repeat(140)} q` } }, limits: { early: false } });
+    const m = await t.make({ targetLang: "en" });
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    const at = await t.adopt(m, 2, 3, ['"Z9. 다']);
+    await t.adopt(m, 2, at, ['"Z9. 다음']);
+    await t.svc.translationIdle();
+    expect(t.translations()).toHaveLength(0);
+  });
+
+  it("in order: the provisional translation waits while a line before it has no translation yet (its call under way)", async () => {
+    const t = await setup({
+      script: { texts: { 100: "가".repeat(150) } },
+      hook: (x) => (bodyOf(x).lines[0]?.id === "1.0" ? withGate(x, "a300-front") : undefined),
+    });
+    closers.push(async () => releaseGate("a300-front"));
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await vi.waitFor(() =>
+      expect(t.translations().map((x) => bodyOf(x.input).lines[0]?.id)).toContain("1.0"),
+    );
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    t.svc.liveTick();
+    await t.svc.idle();
+    const at = await t.adopt(m, 2, 3, ["다음 문장입니다. 처음"]);
+    await t.adopt(m, 2, at, ["다음 문장입니다. 처음이죠"]);
+    await vi.waitFor(() =>
+      expect(t.translations().map((x) => bodyOf(x.input).lines[0]?.id)).toContain("0.0"),
+    );
+    await vi.waitFor(() => expect(t.svc.translationRunning()).toBe(1));
+    expect(t.provisional(id)?.translation).toBeUndefined();
+    releaseGate("a300-front");
+    await t.svc.translationIdle();
+    expect(t.provisional(id)?.translation).toBe("[en] 다음 문장입니다.");
+  });
 });

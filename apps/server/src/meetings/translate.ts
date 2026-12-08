@@ -237,6 +237,8 @@ type Job = {
   /** Its send was counted as a try; `invalidated`: dropped because its input or approvals changed (RA6). */
   counted: boolean;
   invalidated: boolean;
+  /** When it was launched (#300: an early answer's `meeting.translation_live` is logged from there). */
+  started: number;
   done?: Promise<void>;
 };
 
@@ -256,6 +258,9 @@ type Early = {
   /** Writes of it that failed, and when the last one did (each answer waits its own backoff). */
   tries: number;
   at: number;
+  /** Its call's start; whether its `meeting.translation_live` was logged (once: first publishable, or dropped). */
+  started: number;
+  logged: boolean;
 };
 
 /**
@@ -411,16 +416,20 @@ function maskSerialized(text: string, registry: KnownSecrets): string {
   )[0]!;
 }
 
-/** #300: a window's cell — words on the page as they are, or a fast answer (`{ fast }`: an early answer, the
- * provisional translation). */
-export type WindowCell = string | { fast: string };
+/**
+ * #300: a window's cell — words on the page, checked (a string); a fast answer or what is sent (`{ fast }`: checked,
+ * and the window's end may hold no beginning of a value from it on); or words only read beside them (`{ seen }`: a
+ * stored translation in the translations' own order — a value only in those is #287's).
+ */
+export type WindowCell = string | { fast: string } | { seen: string };
 
 /**
  * #300 (RP1): the clean-window rule. `windows`: cells read one after another (the page's order; the translations' own
- * order) — each window checked as one text raw and as the turn or the stream writes it (every cell JSON-escaped, then
- * joined); `fields`: texts each checked alone, raw and escaped. Clean: no word masked already; no known value whole (or
- * a cut-off one of 8 characters on) in any window, nor one begun — a prefix of any length at the window's end — that
- * starts in or before a fast answer (PR #302 r5: what follows may complete it); none whole or begun in any field.
+ * order; up to what is sent) — each window checked as one text raw and as the turn or the stream writes it (every cell
+ * JSON-escaped, then joined); `fields`: texts each checked alone, raw and escaped. Clean: no checked cell holds a
+ * masked word; no known value (whole, or cut off at the end from 8 characters on) touches a checked cell; no beginning
+ * of a value at a window's end (any length) starts in or before its last `{ fast }` cell (PR #302 r5, r6); none whole
+ * or begun in any field.
  */
 export function cleanWindow(
   windows: readonly (readonly WindowCell[])[],
@@ -430,17 +439,23 @@ export function cleanWindow(
   const esc = (t: string) => JSON.stringify(t).slice(1, -1);
   const whole = (t: string) => knownMasks(t, { all: true, tail: true, registry }).length > 0;
   const begun = (t: string) => whole(t) || knownSafeEnd(t, registry) < t.length;
-  const textOf = (c: WindowCell) => (typeof c === "string" ? c : c.fast);
+  const textOf = (c: WindowCell) => (typeof c === "string" ? c : "fast" in c ? c.fast : c.seen);
+  const checked = (c: WindowCell) => typeof c === "string" || "fast" in c;
   const dirty = (w: readonly WindowCell[], form: (t: string) => string) => {
     let joined = "";
-    let fastEnd = 0;
+    let anchor = 0;
+    const spans: [number, number][] = [];
     for (const c of w) {
+      const a = joined.length;
       joined += form(textOf(c));
-      if (typeof c !== "string" && c.fast) fastEnd = joined.length;
+      if (checked(c) && joined.length > a) spans.push([a, joined.length]);
+      if (typeof c !== "string" && "fast" in c && c.fast) anchor = joined.length;
     }
-    return whole(joined) || (fastEnd > 0 && knownSafeEnd(joined, registry) < fastEnd);
+    const hits = knownMasks(joined, { all: true, tail: true, registry });
+    if (hits.some(([a, b]) => spans.some(([x, y]) => a < y && x < b))) return true;
+    return anchor > 0 && knownSafeEnd(joined, registry) < anchor;
   };
-  if (windows.some((w) => w.some((c) => textOf(c).includes(KNOWN_PLACEHOLDER)))) return false;
+  if (windows.some((w) => w.some((c) => checked(c) && textOf(c).includes(KNOWN_PLACEHOLDER)))) return false;
   if (windows.some((w) => dirty(w, (t) => t) || dirty(w, esc))) return false;
   return fields.every((f) => !f.includes(KNOWN_PLACEHOLDER) && !begun(f) && !begun(esc(f)));
 }
@@ -1097,7 +1112,7 @@ export class MeetingTranslator {
     this.liveReset(meetingId);
     this.gens.delete(meetingId);
     this.unsaved.delete(meetingId);
-    this.early.delete(meetingId);
+    this.setEarly(meetingId, []);
     this.earlyTried.delete(meetingId);
     this.earlyRefused.delete(meetingId);
     this.earlyBackoff.delete(meetingId);
@@ -1192,8 +1207,7 @@ export class MeetingTranslator {
         return false;
       });
       if (left.length !== list.length) this.host.changed(id);
-      if (left.length) this.early.set(id, left);
-      else this.early.delete(id);
+      this.setEarly(id, left);
     }
     // The fast window of every meeting with fast work judged again — dirty: all of it dropped (RP1).
     for (const id of new Set([...this.early.keys(), ...this.earlyJobs.keys()])) {
@@ -1485,7 +1499,7 @@ export class MeetingTranslator {
       this.dropFast(id, lines);
       return out;
     }
-    const ready = this.inOrder(m, lines, targets);
+    const { ready } = this.inOrder(m, lines, targets);
     for (const e of this.early.get(id) ?? []) {
       const plan = e.job.plan;
       const l = plan.lines[0]!;
@@ -1495,34 +1509,43 @@ export class MeetingTranslator {
       if (!b || b.targetLang !== plan.target || b.fromSeq !== plan.boundary.fromSeq) continue;
       if (b.fromIndex !== plan.boundary.fromIndex || !this.earlySame(m, lines, e.job)) continue;
       out.set(key(l), answerText(e.answer, l)!);
+      this.earlyLogged(id, e, null);
     }
     return out;
   }
 
   /**
-   * #300 (PR #302 r5): in-order publish — the lines whose early answers may be shown or stored now: every line before
-   * one, back to the last with a translation (stored, or an early answer itself ready), has its final answer (a stored
-   * one; none needed — no target or the target's own language; failed for good). Until then it waits in memory: what
-   * comes before it is judged with it, whichever answer arrives first.
+   * #300 (PR #302 r5, r6): in-order publish — the lines whose early answers may be shown or stored now (`ready`), and
+   * whether the provisional translation after the last line may be (`end`): every line before one, back to the last
+   * with a translation (a stored one, or an early answer itself ready), has its final answer — stored, or none coming
+   * (`noneComing`). Until then it waits in memory: what comes before it is judged with it, whichever arrives first.
    */
-  private inOrder(m: MeetingRow, lines: readonly TranslationLine[], targets: readonly Target[]): Set<string> {
+  private inOrder(
+    m: MeetingRow,
+    lines: readonly TranslationLine[],
+    targets: readonly Target[] = this.targets(m.conversationId),
+  ): { ready: Set<string>; end: boolean } {
     const id = m.conversationId;
     const ready = new Set<string>();
     const early = new Set<string>();
     for (const e of this.early.get(id) ?? []) for (const l of e.job.plan.lines) early.add(key(l));
-    if (!early.size) return ready;
     const rows = new Map(this.rows(id).map((r) => [rowKey(r), r]));
-    const none = this.noTranslation(m, lines, targets);
+    const busy = new Set<string>();
+    for (const j of [this.jobs.get(id), this.earlyJobs.get(id), this.unsaved.get(id)?.job])
+      for (const l of j?.plan.lines ?? []) busy.add(key(l));
     let open = true;
     for (const [i, l] of lines.entries()) {
-      if (none(i)) continue;
+      const b = this.boundaryOf(targets, l);
+      const target = b?.targetLang;
+      if (!b || !target || l.lang === target) continue;
       const r = rows.get(key(l));
-      if (r && r.status === "done" && r.text !== null && this.storedOk(m, lines, l, r, targets)) open = true;
+      const ok = !!r && this.storedOk(m, lines, l, r, targets);
+      if (ok && r.status === "done" && r.text !== null) open = true;
       else if (early.has(key(l))) {
         if (open) ready.add(key(l));
-      } else open = false;
+      } else if (!this.noneComing(m, lines, i, b, r, ok, busy)) open = false;
     }
-    return ready;
+    return { ready, end: open };
   }
 
   /** A stored row of the line's target that still reads its lines as they are (`display` shows it). */
@@ -1538,25 +1561,36 @@ export class MeetingTranslator {
   }
 
   /**
-   * #300: by line index, the lines that get no translation — no target or the target's own language, or failed for
-   * good (its tries used up) — and so hold no slot in the translations' own order.
+   * #300 (PR #302 r6): a line without a stored translation that gets none — its approval revoked (RC1), or its tries
+   * used up with no call under way and no answer waiting for it (a call on its last try may still answer).
    */
-  private noTranslation(
+  private noneComing(
     m: MeetingRow,
     lines: readonly TranslationLine[],
-    targets: readonly Target[] = this.targets(m.conversationId),
-  ): (i: number) => boolean {
-    const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
-    return (i) => {
-      const l = lines[i]!;
-      const b = this.boundaryOf(targets, l);
-      const target = b?.targetLang;
-      if (!b || !target || l.lang === target) return true;
-      const r = rows.get(key(l));
-      if (r?.status === "done" && r.text !== null) return false;
-      const ok = !!r && this.storedOk(m, lines, l, r, targets);
-      return this.tries(m.conversationId, this.triesKey(lines, i, b), r, ok).n >= this.limits.attempts;
-    };
+    i: number,
+    b: Target,
+    r: Row | undefined,
+    ok: boolean,
+    busy: ReadonlySet<string>,
+  ): boolean {
+    if (b.revoked) return true;
+    if (busy.has(key(lines[i]!))) return false;
+    return this.tries(m.conversationId, this.triesKey(lines, i, b), r, ok).n >= this.limits.attempts;
+  }
+
+  /** #300 (PR #302 r6): an early answer's `meeting.translation_live`, once — shown (null) or dropped (its code). */
+  private earlyLogged(id: string, e: Early, code: MeetingCode | null): void {
+    if (e.logged) return;
+    e.logged = true;
+    this.logLive(id, "held", code, e.job.plan.lines.length, e.started);
+  }
+
+  /** #300: a meeting's early answers set to `list` — the ones left out, never logged, logged as dropped. */
+  private setEarly(id: string, list: Early[]): void {
+    for (const e of this.early.get(id) ?? [])
+      if (!list.includes(e)) this.earlyLogged(id, e, "meeting_translation_failed");
+    if (list.length) this.early.set(id, list);
+    else this.early.delete(id);
   }
 
   /** #300 (RP1): the translations on the page beside the lines — stored ones as stored, kept early answers — by line. */
@@ -1576,28 +1610,39 @@ export class MeetingTranslator {
   }
 
   /**
-   * #300 (RP1): THE check of the fast paths — a send (`send`: the fields to send, from line `from`), a new answer
-   * (`extra`), the page's read (GET, the stream), a registration and a promotion all ask this one. The meeting's fast
-   * window now: from the last line with a translation (stored, or a fast answer) before the first line any fast batch
-   * or answer reads (PR #302 r5: lines without one between are passed over) to the end of the page — each line's words
-   * and its translation, then the provisional text as the page shows it and the provisional translation (`live`, or the
-   * one shown) — in the page's order and in the translations' own order (#287 masks them as one text); its fields each
-   * strict: what is to be sent, what every early batch sent and got, the provisional translation. A provisional text cut
-   * on the page: not clean (what is shown of it is not what is checked).
+   * #300 (RP1): THE check of the fast paths — a send, a new answer (`extra`), the page's read (GET, the stream), a
+   * registration and a promotion all ask this one, on the snapshot of this moment. Its windows:
+   * - the page's order: from the line before the first one any fast batch or answer reads to the end of the page — each
+   *   line's words and translation, then the provisional text (what the provisional translation was sent of it
+   *   counted as sent) and the provisional translation (`live`, or the one shown);
+   * - the translations' own order, the whole meeting — every stored translation as #287 masks them (PR #302 r6), the
+   *   fast answers in their lines' places, the provisional translation last;
+   * - a send (strict at its end — no beginning of a value there): the page's order up to what is sent — an early
+   *   batch's line (`to`: its index) or the provisional text up to the end of the sentences sent (`span`).
+   * Its fields each strict: what is to be sent (`send`), what every early batch sent and got, the provisional
+   * translation. A provisional text cut on the page: not clean (what is shown of it is not what is checked).
    */
   private fastClean(
     id: string,
     lines: readonly TranslationLine[],
-    o: { from?: number; send?: readonly string[]; extra?: { key: string; text: string }; live?: string } = {},
+    o: {
+      from?: number;
+      send?: readonly string[];
+      to?: number;
+      span?: number;
+      extra?: { key: string; text: string };
+      live?: string;
+    } = {},
   ): boolean {
     const src = this.host.liveSource?.(id);
     if (src?.cut) return false;
     const tr = this.translationsNow(id);
-    const fast = new Set<string>();
-    for (const e of this.early.get(id) ?? []) for (const l of e.job.plan.lines) fast.add(key(l));
+    const fast = new Map<string, string>();
+    for (const e of this.early.get(id) ?? [])
+      for (const l of e.job.plan.lines) fast.set(key(l), answerText(e.answer, l) ?? "");
     if (o.extra) {
       tr.set(o.extra.key, o.extra.text);
-      fast.add(o.extra.key);
+      fast.set(o.extra.key, o.extra.text);
     }
     const at = (l: TranslationLine) => lines.findIndex((x) => x.seq === l.seq && x.index === l.index);
     const fields = [...(o.send ?? []), ...(o.extra ? [o.extra.text] : [])];
@@ -1615,29 +1660,36 @@ export class MeetingTranslator {
       if (i >= 0) from = Math.min(from, i);
       fields.push(...[...plan.context, ...plan.lines].map((l) => l.text), ...(answer ? [answer] : []));
     }
-    // Back over the lines that get no translation (none needed, or failed for good) to the last that has or gets one.
-    let start = Math.max(0, from - 1);
-    const m = this.host.get(id);
-    if (m) {
-      const none = this.noTranslation(m, lines);
-      while (start > 0 && !tr.get(key(lines[start]!)) && none(start)) start--;
-    }
-    const region = lines.slice(start);
+    const start = Math.max(0, from - 1);
     const cell = (l: TranslationLine): WindowCell => {
       const t = tr.get(key(l)) ?? "";
       return fast.has(key(l)) ? { fast: t } : t;
     };
+    const page = (to: number) => lines.slice(start, to).flatMap((l) => [l.text, cell(l)]);
     const st = this.live.get(id);
     const live = o.live ?? (st?.parts.length ? st.parts.join(st.sep) : "");
     if (live) fields.push(live);
-    return cleanWindow(
-      [
-        [...region.flatMap((l) => [l.text, cell(l)]), src?.full ?? "", { fast: live }],
-        [...region.map(cell), { fast: live }],
-      ],
-      fields,
-      this.host.registry,
-    );
+    const p = src?.full ?? "";
+    const sentP = src && st?.covered ? Math.min(p.length, src.from + st.covered.length) : 0;
+    // The translations' own order: stored rows as stored, the fast answers where their lines are.
+    const order: { seq: number; index: number; c: WindowCell }[] = [];
+    const stored = new Set<string>();
+    for (const r of this.rows(id))
+      if (r.text !== null) {
+        stored.add(rowKey(r));
+        order.push({ seq: r.seq, index: r.lineIndex, c: { seen: r.text } });
+      }
+    for (const l of lines)
+      if (fast.has(key(l)) && !stored.has(key(l)))
+        order.push({ seq: l.seq, index: l.index, c: { fast: fast.get(key(l))! } });
+    order.sort((a, b) => a.seq - b.seq || a.index - b.index);
+    const windows: WindowCell[][] = [
+      [...page(lines.length), { fast: p.slice(0, sentP) }, p.slice(sentP), { fast: live }],
+      [...order.map((x) => x.c), { fast: live }],
+    ];
+    if (o.to !== undefined && lines[o.to]) windows.push([...page(o.to), { fast: lines[o.to]!.text }]);
+    if (o.span !== undefined) windows.push([...page(lines.length), { fast: p.slice(0, o.span) }]);
+    return cleanWindow(windows, fields, this.host.registry);
   }
 
   /** #300: the provisional text the provisional translation reads — none while it is cut on the page. */
@@ -1651,7 +1703,9 @@ export class MeetingTranslator {
     const first = plan.context[0] ?? plan.lines[0]!;
     const from = lines.findIndex((x) => x.seq === first.seq && x.index === first.index);
     const send = [...plan.context, ...plan.lines].map((l) => l.text);
-    return from >= 0 && this.fastClean(id, lines, { from, send });
+    const last = plan.lines.at(-1)!;
+    const to = lines.findIndex((x) => x.seq === last.seq && x.index === last.index);
+    return from >= 0 && to >= 0 && this.fastClean(id, lines, { from, send, to });
   }
 
   /**
@@ -1666,7 +1720,8 @@ export class MeetingTranslator {
     for (const l of lines ?? []) if (!l.released) only.add(key(l));
     this.confirmedOnly.set(id, only);
     this.stopJob(id, undefined, true, "early");
-    const had = this.early.delete(id);
+    const had = this.early.has(id);
+    this.setEarly(id, []);
     const st = this.live.get(id);
     if (st) this.liveDiscard(id, st);
     if (had) this.host.changed(id);
@@ -1821,7 +1876,9 @@ export class MeetingTranslator {
     // their lines go the confirmed way; a stored row is never edited by a fast path.
     if (!this.fastClean(id, lines)) return this.dropFast(id, lines);
     const m0 = this.host.get(id);
-    const ready = m0 ? this.inOrder(m0, lines, this.targets(id)) : new Set<string>();
+    const ready = m0 ? this.inOrder(m0, lines).ready : new Set<string>();
+    // Publishable now (clean, in order): its `meeting.translation_live` — whether a read shows it first or not.
+    for (const e of list) if (ready.has(key(e.job.plan.lines[0]!))) this.earlyLogged(id, e, null);
     const left: Early[] = [];
     const t = this.host.now();
     for (const e of list) {
@@ -1876,8 +1933,7 @@ export class MeetingTranslator {
     }
     // Dropped meanwhile (a halt found at a write): nothing kept.
     if (this.early.get(id) !== list) return;
-    if (left.length) this.early.set(id, left);
-    else this.early.delete(id);
+    this.setEarly(id, left);
   }
 
   private saveAgain(id: string, u: Unsaved, force = false): void {
@@ -2089,12 +2145,14 @@ export class MeetingTranslator {
       plan,
       counted: false,
       invalidated: false,
+      started: this.host.now(),
     };
     (kind === "early" ? this.earlyJobs : this.jobs).set(id, job);
-    const started = this.host.now();
+    const started = job.started;
     job.done = this.run(job, m.ownerId, m.sourceLang)
       .then((code) => {
-        if (kind === "early") this.logLive(id, "held", code ?? null, plan.lines.length, started);
+        // An early answer kept is logged once it may be shown, or once it is dropped (PR #302 r6 — `setEarly`).
+        if (kind === "early" && code) this.logLive(id, "held", code, plan.lines.length, started);
       })
       .catch((e: unknown) => {
         logEvent(this.host.log, "warn", "meeting.translation_failed", {
@@ -2352,7 +2410,14 @@ export class MeetingTranslator {
     const l = job.plan.lines[0]!;
     const text = answerText(answer, l);
     const lines = this.host.lines(id);
-    const e: Early = { job, answer: new Map([[key(l), text ?? ""]]), tries: 0, at: 0 };
+    const e: Early = {
+      job,
+      answer: new Map([[key(l), text ?? ""]]),
+      tries: 0,
+      at: 0,
+      started: job.started,
+      logged: false,
+    };
     // What it sent reads the same and may still be sent — else dropped (its line goes the usual way).
     if (text === undefined || !lines || !this.earlySame(m, lines, job)) {
       this.idleAt.delete(id);
@@ -2752,6 +2817,8 @@ export class MeetingTranslator {
       this.dropFast(meetingId, lines);
       return undefined;
     }
+    // In order (PR #302 r6): shown only once every line before it has its final translation — else it waits.
+    if (!this.inOrder(m!, lines).end) return undefined;
     return shown;
   }
 
@@ -2851,7 +2918,8 @@ export class MeetingTranslator {
     if (!text || !this.liveHolds(src, job.want)) return undefined;
     const safe = knownSafeEnd(src.held + src.full, this.host.registry) - src.held.length - src.from;
     if (job.want.length > safe) return undefined;
-    if (!this.fastClean(job.meetingId, this.host.lines(job.meetingId) ?? [], { send: [text] }))
+    const span = src.from + job.want.length;
+    if (!this.fastClean(job.meetingId, this.host.lines(job.meetingId) ?? [], { send: [text], span }))
       return undefined;
     return { m, text };
   }
