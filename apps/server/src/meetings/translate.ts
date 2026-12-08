@@ -264,7 +264,16 @@ type Early = {
  * one call under way. Of one target, pin and boundary (`key`) and one tail generation; anything else withdraws it.
  */
 /** A provisional text as the translator reads it (`TranslationHost.liveSource`). */
-type LiveSrc = { full: string; from: number; observed: number; held: string; tail: object; gen: number };
+type LiveSrc = {
+  full: string;
+  from: number;
+  observed: number;
+  held: string;
+  tail: object;
+  gen: number;
+  /** Longer than the page shows (cut there): never translated, and no fast answer is shown beside it (PR #302 r5). */
+  cut?: boolean;
+};
 /** Its source: from where its translation may begin (RP3: P's own coordinates — never cut at a safe end). */
 const sourceOf = (src: LiveSrc) => src.full.slice(src.from);
 /** Where in its source the lines its result recognized itself begin (before: kept on screen from older results). */
@@ -402,22 +411,37 @@ function maskSerialized(text: string, registry: KnownSecrets): string {
   )[0]!;
 }
 
+/** #300: a window's cell — words on the page as they are, or a fast answer (`{ fast }`: an early answer, the
+ * provisional translation). */
+export type WindowCell = string | { fast: string };
+
 /**
- * #300 (RP1): the clean-window rule. `windows`: texts read one after another (the page's order; the translations' own
- * order) — each checked as one text raw and as the turn or the stream writes them (every text JSON-escaped, then
- * joined); `fields`: texts each checked alone, raw and escaped, a prefix at its end too. Clean: no word masked already,
- * no known value whole (or a cut-off one of 8 characters on) in any window, none whole or begun in any field.
+ * #300 (RP1): the clean-window rule. `windows`: cells read one after another (the page's order; the translations' own
+ * order) — each window checked as one text raw and as the turn or the stream writes it (every cell JSON-escaped, then
+ * joined); `fields`: texts each checked alone, raw and escaped. Clean: no word masked already; no known value whole (or
+ * a cut-off one of 8 characters on) in any window, nor one begun — a prefix of any length at the window's end — that
+ * starts in or before a fast answer (PR #302 r5: what follows may complete it); none whole or begun in any field.
  */
 export function cleanWindow(
-  windows: readonly (readonly string[])[],
+  windows: readonly (readonly WindowCell[])[],
   fields: readonly string[],
   registry: KnownSecrets,
 ): boolean {
   const esc = (t: string) => JSON.stringify(t).slice(1, -1);
   const whole = (t: string) => knownMasks(t, { all: true, tail: true, registry }).length > 0;
   const begun = (t: string) => whole(t) || knownSafeEnd(t, registry) < t.length;
-  if (windows.some((w) => w.some((t) => t.includes(KNOWN_PLACEHOLDER)))) return false;
-  if (windows.some((w) => whole(w.join("")) || whole(w.map(esc).join("")))) return false;
+  const textOf = (c: WindowCell) => (typeof c === "string" ? c : c.fast);
+  const dirty = (w: readonly WindowCell[], form: (t: string) => string) => {
+    let joined = "";
+    let fastEnd = 0;
+    for (const c of w) {
+      joined += form(textOf(c));
+      if (typeof c !== "string" && c.fast) fastEnd = joined.length;
+    }
+    return whole(joined) || (fastEnd > 0 && knownSafeEnd(joined, registry) < fastEnd);
+  };
+  if (windows.some((w) => w.some((c) => textOf(c).includes(KNOWN_PLACEHOLDER)))) return false;
+  if (windows.some((w) => dirty(w, (t) => t) || dirty(w, esc))) return false;
   return fields.every((f) => !f.includes(KNOWN_PLACEHOLDER) && !begun(f) && !begun(esc(f)));
 }
 
@@ -1461,9 +1485,11 @@ export class MeetingTranslator {
       this.dropFast(id, lines);
       return out;
     }
+    const ready = this.inOrder(m, lines, targets);
     for (const e of this.early.get(id) ?? []) {
       const plan = e.job.plan;
       const l = plan.lines[0]!;
+      if (!ready.has(key(l))) continue;
       const b = this.boundaryOf(targets, l);
       if ((this.gens.get(id) ?? 0) !== e.job.gen || !samePin(plan.approval, approval)) continue;
       if (!b || b.targetLang !== plan.target || b.fromSeq !== plan.boundary.fromSeq) continue;
@@ -1471,6 +1497,66 @@ export class MeetingTranslator {
       out.set(key(l), answerText(e.answer, l)!);
     }
     return out;
+  }
+
+  /**
+   * #300 (PR #302 r5): in-order publish — the lines whose early answers may be shown or stored now: every line before
+   * one, back to the last with a translation (stored, or an early answer itself ready), has its final answer (a stored
+   * one; none needed — no target or the target's own language; failed for good). Until then it waits in memory: what
+   * comes before it is judged with it, whichever answer arrives first.
+   */
+  private inOrder(m: MeetingRow, lines: readonly TranslationLine[], targets: readonly Target[]): Set<string> {
+    const id = m.conversationId;
+    const ready = new Set<string>();
+    const early = new Set<string>();
+    for (const e of this.early.get(id) ?? []) for (const l of e.job.plan.lines) early.add(key(l));
+    if (!early.size) return ready;
+    const rows = new Map(this.rows(id).map((r) => [rowKey(r), r]));
+    const none = this.noTranslation(m, lines, targets);
+    let open = true;
+    for (const [i, l] of lines.entries()) {
+      if (none(i)) continue;
+      const r = rows.get(key(l));
+      if (r && r.status === "done" && r.text !== null && this.storedOk(m, lines, l, r, targets)) open = true;
+      else if (early.has(key(l))) {
+        if (open) ready.add(key(l));
+      } else open = false;
+    }
+    return ready;
+  }
+
+  /** A stored row of the line's target that still reads its lines as they are (`display` shows it). */
+  private storedOk(
+    m: MeetingRow,
+    lines: readonly TranslationLine[],
+    l: TranslationLine,
+    r: Row,
+    targets: readonly Target[],
+  ): boolean {
+    const target = this.boundaryOf(targets, l)?.targetLang;
+    return !!target && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines);
+  }
+
+  /**
+   * #300: by line index, the lines that get no translation — no target or the target's own language, or failed for
+   * good (its tries used up) — and so hold no slot in the translations' own order.
+   */
+  private noTranslation(
+    m: MeetingRow,
+    lines: readonly TranslationLine[],
+    targets: readonly Target[] = this.targets(m.conversationId),
+  ): (i: number) => boolean {
+    const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
+    return (i) => {
+      const l = lines[i]!;
+      const b = this.boundaryOf(targets, l);
+      const target = b?.targetLang;
+      if (!b || !target || l.lang === target) return true;
+      const r = rows.get(key(l));
+      if (r?.status === "done" && r.text !== null) return false;
+      const ok = !!r && this.storedOk(m, lines, l, r, targets);
+      return this.tries(m.conversationId, this.triesKey(lines, i, b), r, ok).n >= this.limits.attempts;
+    };
   }
 
   /** #300 (RP1): the translations on the page beside the lines — stored ones as stored, kept early answers — by line. */
@@ -1492,18 +1578,27 @@ export class MeetingTranslator {
   /**
    * #300 (RP1): THE check of the fast paths — a send (`send`: the fields to send, from line `from`), a new answer
    * (`extra`), the page's read (GET, the stream), a registration and a promotion all ask this one. The meeting's fast
-   * window now: from the line before the first one any fast batch or answer reads to the end of the page — each line's
-   * words and its translation (stored, kept early, `extra`), then the provisional text and its translation (`live`, or
-   * the one shown) — in the page's order and in the translations' own order (#287 masks them as one text); its fields
-   * each strict: what is to be sent, what every early batch sent and got, the provisional translation.
+   * window now: from the last line with a translation (stored, or a fast answer) before the first line any fast batch
+   * or answer reads (PR #302 r5: lines without one between are passed over) to the end of the page — each line's words
+   * and its translation, then the provisional text as the page shows it and the provisional translation (`live`, or the
+   * one shown) — in the page's order and in the translations' own order (#287 masks them as one text); its fields each
+   * strict: what is to be sent, what every early batch sent and got, the provisional translation. A provisional text cut
+   * on the page: not clean (what is shown of it is not what is checked).
    */
   private fastClean(
     id: string,
     lines: readonly TranslationLine[],
     o: { from?: number; send?: readonly string[]; extra?: { key: string; text: string }; live?: string } = {},
   ): boolean {
+    const src = this.host.liveSource?.(id);
+    if (src?.cut) return false;
     const tr = this.translationsNow(id);
-    if (o.extra) tr.set(o.extra.key, o.extra.text);
+    const fast = new Set<string>();
+    for (const e of this.early.get(id) ?? []) for (const l of e.job.plan.lines) fast.add(key(l));
+    if (o.extra) {
+      tr.set(o.extra.key, o.extra.text);
+      fast.add(o.extra.key);
+    }
     const at = (l: TranslationLine) => lines.findIndex((x) => x.seq === l.seq && x.index === l.index);
     const fields = [...(o.send ?? []), ...(o.extra ? [o.extra.text] : [])];
     let from = o.from ?? lines.length;
@@ -1520,20 +1615,35 @@ export class MeetingTranslator {
       if (i >= 0) from = Math.min(from, i);
       fields.push(...[...plan.context, ...plan.lines].map((l) => l.text), ...(answer ? [answer] : []));
     }
-    const region = lines.slice(Math.max(0, from - 1));
-    const shown = region.flatMap((l) => [l.text, tr.get(key(l)) ?? ""]);
+    // Back over the lines that get no translation (none needed, or failed for good) to the last that has or gets one.
+    let start = Math.max(0, from - 1);
+    const m = this.host.get(id);
+    if (m) {
+      const none = this.noTranslation(m, lines);
+      while (start > 0 && !tr.get(key(lines[start]!)) && none(start)) start--;
+    }
+    const region = lines.slice(start);
+    const cell = (l: TranslationLine): WindowCell => {
+      const t = tr.get(key(l)) ?? "";
+      return fast.has(key(l)) ? { fast: t } : t;
+    };
     const st = this.live.get(id);
     const live = o.live ?? (st?.parts.length ? st.parts.join(st.sep) : "");
     if (live) fields.push(live);
-    const p = this.host.liveSource?.(id)?.full ?? "";
     return cleanWindow(
       [
-        [...shown, p, live],
-        [...region.map((l) => tr.get(key(l)) ?? ""), live],
+        [...region.flatMap((l) => [l.text, cell(l)]), src?.full ?? "", { fast: live }],
+        [...region.map(cell), { fast: live }],
       ],
       fields,
       this.host.registry,
     );
+  }
+
+  /** #300: the provisional text the provisional translation reads — none while it is cut on the page. */
+  private liveSrc(id: string): LiveSrc | undefined {
+    const src = this.host.liveSource?.(id);
+    return src && !src.cut ? src : undefined;
   }
 
   /** #300 (RP1): an early batch may be sent — the fast window clean with its fields (context and line) to send. */
@@ -1710,6 +1820,8 @@ export class MeetingTranslator {
     // RP1: stored only while the fast window is clean now (a stored line beside them included) — else all dropped,
     // their lines go the confirmed way; a stored row is never edited by a fast path.
     if (!this.fastClean(id, lines)) return this.dropFast(id, lines);
+    const m0 = this.host.get(id);
+    const ready = m0 ? this.inOrder(m0, lines, this.targets(id)) : new Set<string>();
     const left: Early[] = [];
     const t = this.host.now();
     for (const e of list) {
@@ -1717,9 +1829,11 @@ export class MeetingTranslator {
       if ((this.gens.get(id) ?? 0) !== e.job.gen) continue;
       const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!, "any");
       if (!now) continue;
-      // Not confirmed yet, or its last write failed a moment ago (each answer its own backoff): later.
+      // Not confirmed yet, a line before it still without its answer (in order), or its last write failed a moment
+      // ago (each answer its own backoff): later.
       if (
         !now.every((l) => l.released) ||
+        !ready.has(key(plan.lines[0]!)) ||
         (!force && e.tries > 0 && t - e.at < this.limits.backoffMs * 2 ** Math.min(6, e.tries - 1))
       ) {
         left.push(e);
@@ -2496,7 +2610,7 @@ export class MeetingTranslator {
     if (this.closed) return;
     const m = this.host.get(meetingId);
     const ctx = m && this.liveContext(m);
-    const src = ctx ? this.host.liveSource?.(meetingId) : undefined;
+    const src = ctx ? this.liveSrc(meetingId) : undefined;
     if (!ctx || !src) return this.liveReset(meetingId);
     let st = this.live.get(meetingId);
     if (!st || st.key !== ctx.key || st.tail !== src.tail || st.gen !== src.gen) {
@@ -2527,7 +2641,10 @@ export class MeetingTranslator {
     // older window was seen by one of them at most — passed over, never sent) or after what is covered.
     // The fast window read once for this result (PR #302 r4) and kept with it: both results clean, each beside its own
     // neighbours of its moment — else no agreement now (the window is read again right before the call).
-    const clean = this.fastClean(meetingId, this.host.lines(meetingId) ?? []);
+    const lines = this.host.lines(meetingId) ?? [];
+    const clean = this.fastClean(meetingId, lines);
+    // Dirty: every fast answer discarded for good right here (PR #302 r5 — not left for a read to find).
+    if (!clean) this.dropFast(meetingId, lines);
     const prev = st.prev;
     const start = Math.max(st.covered.length, prev ? observedIn(prev.src) : 0, observedIn(src));
     st.prev = { src, clean };
@@ -2612,16 +2729,21 @@ export class MeetingTranslator {
    */
   liveShown(meetingId: string, tail: object): string | undefined {
     const st = this.live.get(meetingId);
-    const src = this.host.liveSource?.(meetingId);
+    const src = this.liveSrc(meetingId);
     if (!st?.parts.length || !src || st.tail !== tail || src.tail !== tail || st.gen !== src.gen)
       return undefined;
     const m = this.host.get(meetingId);
     const ctx = m && this.liveContext(m);
     if (!ctx || ctx.key !== st.key) return undefined;
     const shown = st.parts.join(st.sep);
-    // Shown only as a whole (never cut on the page), while what it translated still reads the same — else withdrawn.
-    if (shown.length > MEETING_LIMITS.segmentChars || !this.liveHolds(src, st.covered)) {
+    // While what it translated still reads the same — else withdrawn; longer than the page shows (never cut there):
+    // discarded, what it covered not asked again.
+    if (!this.liveHolds(src, st.covered)) {
       this.liveWithdraw(meetingId, st);
+      return undefined;
+    }
+    if (shown.length > MEETING_LIMITS.segmentChars) {
+      this.liveDiscard(meetingId, st);
       return undefined;
     }
     // RP1: and the fast window — this translation in it — clean; dirty: every fast answer discarded for good.
@@ -2721,7 +2843,7 @@ export class MeetingTranslator {
     const a = ctx.verdict.access;
     if ((a.connectionId ?? null) !== (job.access.connectionId ?? null)) return undefined;
     if (a.model !== job.access.model || a.effort !== job.access.effort) return undefined;
-    const src = this.host.liveSource?.(job.meetingId);
+    const src = this.liveSrc(job.meetingId);
     if (!src || src.tail !== job.state.tail || src.gen !== job.state.gen) return undefined;
     // The agreed span in P's own coordinates: the same words up to its end, still a sentence end, before the safe end,
     // and the fast window clean with it to send (RP1).
@@ -2786,10 +2908,16 @@ export class MeetingTranslator {
     const st = job.state;
     st.job = undefined;
     st.covered = job.want;
+    // Longer than the page shows with what is shown before it: not shown — discarded, what it covered not asked again.
+    const all = [...st.parts, text].join(st.sep);
+    if (all.length > MEETING_LIMITS.segmentChars) {
+      this.liveDiscard(job.meetingId, st);
+      return "meeting_translation_failed";
+    }
     // RP1: published only with the fast window clean, this answer in it — else discarded for good (what it covered
     // is not asked again) with every fast answer of the meeting.
     const lines = this.host.lines(job.meetingId) ?? [];
-    if (!this.fastClean(job.meetingId, lines, { live: [...st.parts, text].join(st.sep) })) {
+    if (!this.fastClean(job.meetingId, lines, { live: all })) {
       this.dropFast(job.meetingId, lines);
       return "meeting_translation_failed";
     }

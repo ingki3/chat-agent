@@ -1396,14 +1396,25 @@ export class MeetingService {
    */
   private liveSource(
     conversationId: string,
-  ): { full: string; from: number; observed: number; held: string; tail: LiveTail; gen: number } | undefined {
+  ):
+    | {
+        full: string;
+        from: number;
+        observed: number;
+        held: string;
+        tail: LiveTail;
+        gen: number;
+        cut?: boolean;
+      }
+    | undefined {
     const live = this.provisionalLines(conversationId);
     if (!live.tail || !live.lines.length) return undefined;
     const full = meetingProvisionalText(live.lines);
-    // Cut on the page (its newest words only): what it translates is no longer shown as it is — none.
-    if (full.length > MEETING_LIMITS.segmentChars) return undefined;
     const held = (this.held.get(conversationId)?.parts ?? []).map((p) => p.raw).join("");
-    return { full, from: live.from, observed: live.observed, held, tail: live.tail, gen: live.tail.gen };
+    const src = { full, from: live.from, observed: live.observed, held, tail: live.tail, gen: live.tail.gen };
+    // Cut on the page (its newest words only): what is shown is not what it is — flagged (PR #302 r5): never
+    // translated, and the fast answers beside it go the confirmed way.
+    return full.length > MEETING_LIMITS.segmentChars ? { ...src, cut: true } : src;
   }
 
   /**

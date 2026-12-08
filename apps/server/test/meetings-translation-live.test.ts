@@ -771,3 +771,117 @@ describe("PR #302 r4 (A)", () => {
     expect(t.translations()).toHaveLength(1);
   });
 });
+
+describe("PR #302 r5 (A)", () => {
+  /** The page's lines with (or without) a masked word added beside the provisional text — its neighbours only. */
+  function neighbour(t: T) {
+    const svc = t.svc as unknown as { translationLines(id: string): TranslationLineLike[] | undefined };
+    const original = svc.translationLines.bind(svc);
+    let marked = false;
+    vi.spyOn(svc, "translationLines").mockImplementation((id) => {
+      const lines = original(id);
+      return marked && lines
+        ? [...lines, { seq: 1, index: 0, text: "[숨김]", released: true, lang: "en" }]
+        : lines;
+    });
+    return (v: boolean) => {
+      marked = v;
+    };
+  }
+  type TranslationLineLike = {
+    seq: number;
+    index: number;
+    text: string;
+    released: boolean;
+    lang: string | null;
+  };
+
+  it("each result judged beside its own neighbours of its moment: dirty → clean → clean — no call until the third", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    const marked = neighbour(t);
+    marked(true);
+    let at = await t.results(m, 1, 3, ["기준 문장입니다. 하나"]);
+    marked(false);
+    at = await t.results(m, 1, at, ["기준 문장입니다. 하나"]);
+    expect(t.translations()).toHaveLength(0);
+    await t.results(m, 1, at, ["기준 문장입니다. 하나"]);
+    expect(t.translations()).toHaveLength(1);
+  });
+
+  it("the window read again once the session is open: neighbours turned dirty meanwhile — nothing sent", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    const marked = neighbour(t);
+    const original = t.rt.start.bind(t.rt);
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    vi.spyOn(t.rt, "start").mockImplementation(async (ctx) => {
+      if (ctx.model === MEETING_TRANSLATION_MODEL) {
+        started.resolve();
+        await gate.promise;
+      }
+      return original(ctx);
+    });
+    const at = await t.results(m, 1, 3, ["기준 문장입니다. 하나"]);
+    await t.adopt(m, 1, at, ["기준 문장입니다. 하나"]);
+    await started.promise;
+    marked(true);
+    gate.resolve();
+    await t.svc.translationIdle();
+    expect(t.translations()).toHaveLength(0);
+  });
+
+  it("a dirty window found at adoption, no read between: the answer shown before is discarded for good there", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    let at = await t.results(m, 1, 3, ["기준 문장입니다. 하나"], ["기준 문장입니다. 하나"]);
+    expect(t.provisional(m.conversation.id)?.translation).toBeDefined();
+    at = await t.results(m, 1, at, ["기준 문장입니다. 하나 [숨김]"]);
+    await t.results(m, 1, at, ["기준 문장입니다. 하나"]);
+    expect(t.translations()).toHaveLength(1);
+    expect(t.provisional(m.conversation.id)?.translation).toBeUndefined();
+  });
+
+  it("an answer longer than the page shows: not shown, logged as failed, the same sentences never asked again", async () => {
+    const sentence = Array.from({ length: 100 }, (_, i) => `안건${i}`).join(" ") + " 끝입니다.";
+    const t = await setup({ hook: (x) => answerWith(x, "나".repeat(2050)) });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    const same = [`${sentence} 다음`];
+    const at = await t.results(m, 1, 3, same, same);
+    expect(t.provisional(id)?.translation).toBeUndefined();
+    const logs = t.log
+      .join("")
+      .split("\n")
+      .filter((l) => l.includes('"meeting.translation_live"'));
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('"meetingCode":"meeting_translation_failed"');
+    await t.results(m, 1, at, same);
+    expect(t.translations()).toHaveLength(1);
+  });
+
+  it.each([100, 2100])(
+    "an early answer beside a provisional text with a masked word (%i characters before it — cut on the page or not): never shown",
+    async (size) => {
+      const t = await setup({ script: { texts: { 100: "가".repeat(150) } } });
+      const m = await t.make({ targetLang: "en" });
+      const id = m.conversation.id;
+      await warm(t, m);
+      await t.upload(m, 1, piece(SPEECH(100)));
+      await t.idle();
+      await t.svc.translationIdle();
+      expect(JSON.stringify(await t.transcript(id))).toContain("[en]");
+      await t.speak(m, 2, 0, 3);
+      t.live.st.next = () => [`${"다".repeat(size)} 회의 [숨김]`];
+      await t.tick();
+      const shot = t.svc.snapshot(id, { provisional: true })!;
+      expect(shot.provisional?.text).toContain("[숨김]");
+      expect(JSON.stringify(shot.transcript)).not.toContain("[en]");
+    },
+  );
+});
