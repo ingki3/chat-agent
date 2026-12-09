@@ -1924,16 +1924,14 @@ export class McpService {
     if (!r.ok) return { ok: false, code: r.code };
     const built = buildFinanceArtifacts(r.data, data.title);
     try {
-      const table = store.create(scope, { kind: "table", title: built.table.title, table: built.table.data });
-      const chart = store.create(scope, { kind: "chart", title: built.chart.title, chart: built.chart.spec });
-      // The pair the answer draws together (#306): price lines, comparisons and candles only — a financials bar chart
-      // stays as before (cards and the table, no chart in the answer). Same synchronous step as the two versions.
-      if (r.data.kind !== "financials")
-        store.recordFinancePair(
-          scope.runId,
-          { artifactId: table.artifact.id, version: table.version.version },
-          { artifactId: chart.artifact.id, version: chart.version.version },
-        );
+      // Both artifacts and the record of their pair in one transaction (#306): all three or none. The chart is drawn
+      // in the answer for price lines, comparisons and candles; a financials bar chart stays cards and the table.
+      const { table, chart } = store.createFinanceSet(
+        scope,
+        { title: built.table.title, table: built.table.data },
+        { title: built.chart.title, chart: built.chart.spec },
+        r.data.kind !== "financials",
+      );
       const ref = (a: typeof table) => ({
         artifactId: a.artifact.id,
         version: a.version.version,

@@ -82,9 +82,12 @@ test('"AAPL, 005930 6개월 비교 차트": the chart in the answer, the table p
   // Tooltips: a hover band per date naming both symbols.
   await expect(frame.locator(".v1.z2 rect.hit title").first()).toHaveText(/AAPL: .* %\n005930: .* %/);
 
-  // "표로 보기": the table part — source and as-of columns on every row, sortable.
+  // "표로 보기": the table part — source and as-of columns on every row, sortable. No way to the chart's page from
+  // here (only while the chart itself is on screen).
+  await expect(reply.getByTestId("finance-chart-open")).toBeVisible();
   await reply.getByTestId("finance-chart-table-toggle").click();
   await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
+  await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
   const table = reply.getByTestId("table-part");
   await expect(table.getByRole("columnheader", { name: "출처", exact: true })).toBeVisible();
   await expect(table.getByRole("columnheader", { name: "기준 시각", exact: true })).toBeVisible();
@@ -178,6 +181,46 @@ test("an original refused when the frame loads it (checked a moment before) beco
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
   await reply.getByTestId("finance-chart-table-toggle").click();
   await expect(reply.getByTestId("table-part")).toBeVisible();
+});
+
+test("coming back to the tab checks the chart again at once: a version no longer readable drops the frame", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  await answerChart(reply);
+  await expect(reply.getByTestId("finance-chart-open")).toBeVisible();
+  // From now on the artifact answers 403 (a share narrowed, say) — right away, within the app's 5 s cache.
+  await page.route(/\/api\/artifacts\/[^/?]+$/, (route) =>
+    route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "forbidden" }),
+    }),
+  );
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
+  await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
+  await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+});
+
+test("a frame that loads again and is refused this time becomes the notice (each document on its own)", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  const frame = await answerChart(reply);
+  await page.route(/\/a\/[^/]+\/v\/\d+\/raw/, (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "artifact_redacted" }),
+    }),
+  );
+  await frame.evaluate(() => location.reload());
+  await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
+  await expect(reply.getByTestId("finance-chart-off")).toContainText("이 차트를 볼 수 없어요.");
+  await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
 });
 
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {

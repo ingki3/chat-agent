@@ -4,6 +4,7 @@ CREATE TABLE `finance_chart_pairs` (
 	`table_version` integer NOT NULL,
 	`chart_id` text NOT NULL,
 	`chart_version` integer NOT NULL,
+	`inline_chart` integer NOT NULL,
 	`created_at` integer NOT NULL,
 	PRIMARY KEY(`run_id`, `table_id`),
 	FOREIGN KEY (`table_id`) REFERENCES `artifacts`(`id`) ON UPDATE no action ON DELETE cascade,

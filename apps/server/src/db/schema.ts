@@ -753,9 +753,11 @@ export const artifactVersions = sqliteTable(
 
 /**
  * The table and chart versions one `finance_chart` call stored together (#306): written by the call itself, in the
- * same synchronous step as the two versions, so the answer draws a chart above a table only for the exact pair the
- * finance tool computed from one data set — never a pairing inferred from the runtime's report. One row per call
- * (its table artifact is new each time). Gone with either artifact.
+ * same SQLite transaction as the two versions (all three or none), so the answer draws a chart above a table only for
+ * the exact pair the finance tool computed from one data set — never a pairing inferred from the runtime's report.
+ * One row per call (its table artifact is new each time); its two cards never take the user away from the chat.
+ * `inlineChart`: the chart is drawn in the answer (price lines, comparisons, candles — not financials bars, which
+ * stay cards only). Gone with either artifact.
  */
 export const financeChartPairs = sqliteTable(
   "finance_chart_pairs",
@@ -769,6 +771,7 @@ export const financeChartPairs = sqliteTable(
       .notNull()
       .references(() => artifacts.id, { onDelete: "cascade" }),
     chartVersion: integer("chart_version").notNull(),
+    inlineChart: integer("inline_chart", { mode: "boolean" }).notNull(),
     createdAt: integer("created_at").notNull(),
   },
   (t) => [

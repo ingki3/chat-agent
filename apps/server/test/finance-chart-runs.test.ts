@@ -18,7 +18,8 @@ import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import Database from "better-sqlite3";
 import { createTestDb, openDb, runMigrations, type Db } from "../src/db/client.js";
-import { KnownSecrets, knownSecrets, scrubKnown } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, KnownSecrets, knownSecrets, scrubKnown } from "../src/secrets/known.js";
+import { exportDocument } from "../src/artifacts/export.js";
 import {
   carriesKnownSecret,
   decodedViews,
@@ -613,7 +614,7 @@ describe("the answer's chart is the table's pair (#306)", () => {
     expect(part!.chart).toEqual({ artifactId: chart.id, version: 1 });
     // The pair is the one the call recorded itself (never inferred from the runtime's report).
     expect(app.artifacts!.financePairs(r.run.id)).toEqual([
-      { tableId: part!.artifactId, tableVersion: 1, chartId: chart.id, chartVersion: 1 },
+      { tableId: part!.artifactId, tableVersion: 1, chartId: chart.id, chartVersion: 1, inlineChart: true },
     ]);
     // Both cards are marked as finance ones from their first event on (the screen never leaves the chat for them).
     const cards = app
@@ -709,17 +710,118 @@ describe("the answer's chart is the table's pair (#306)", () => {
     }
   });
 
-  it("financials bars stay as before: the table part and the cards, no chart in the answer, cards not marked", async () => {
+  it("financials bars: the table part and the cards, no chart in the answer — and the cards never leave the chat", async () => {
     const { app, f, send, c } = await setup();
     const r = await send(f.cookies.owner, c.id, "financials");
     expect(r.run.status).toBe("done");
     const [part] = tableParts(r.parts);
     expect(part).toBeDefined();
     expect(part!.chart).toBeUndefined();
-    expect(app.artifacts!.financePairs(r.run.id)).toEqual([]);
+    // Recorded as the finance tool's (cards marked), but not drawn in the answer (review #309 r2: two facts).
+    expect(app.artifacts!.financePairs(r.run.id)).toEqual([
+      expect.objectContaining({ tableId: part!.artifactId, inlineChart: false }),
+    ]);
     const cards = r.parts.flatMap((p) => (p.type === "artifact_ref" ? [p] : []));
     expect(cards).toHaveLength(2);
-    expect(cards.some((p) => (p as { finance?: boolean }).finance)).toBe(false);
+    expect(cards.every((p) => (p as { finance?: boolean }).finance === true)).toBe(true);
+  });
+
+  it("a recovered or stopped answer without the tool's result still gets the recorded table and its chart", async () => {
+    const { app, f, send, c } = await setup();
+    const r = await send(f.cookies.owner, c.id, "plain");
+    const [made] = tableParts(r.parts);
+    // The stored answer as it would be had the run ended between the store and the tool's end: the call, the
+    // cards — no result, no table part.
+    const parts = r.parts.filter((p) => p.type !== "tool_result" && p.type !== "table");
+    const sync = (
+      app.runs as unknown as { syncFinanceTables(row: unknown, parts: MessagePart[]): void }
+    ).syncFinanceTables.bind(app.runs);
+    sync(app.runs!.get(r.run.id), parts);
+    const [part] = tableParts(parts);
+    expect(part!.artifactId).toBe(made!.artifactId);
+    expect(part!.chart).toEqual(made!.chart);
+  });
+
+  it("table, chart and their record are one transaction: the artifact limit or a failing record leaves none", async () => {
+    const { app, f } = await setup();
+    const host = (
+      app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
+    ).host();
+    const c = app.conversations!.create(f.users.owner.id);
+    const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
+    // 199 artifacts: room for the table, not for the chart.
+    for (let k = 0; k < 199; k++)
+      app.artifacts!.create(scope, { kind: "markdown", title: `m${k}`, content: "x" });
+    expect(await host.runTool("finance_chart", CHART, scope)).toEqual({ ok: false, code: "artifact_limit" });
+    expect(app.artifacts!.list(c.id)).toHaveLength(199);
+    expect(app.artifacts!.financePairs(scope.runId)).toEqual([]);
+    // A failing record write: neither artifact stays.
+    const c2 = app.conversations!.create(f.users.owner.id);
+    const scope2 = { userId: f.users.owner.id, conversationId: c2.id, runId: crypto.randomUUID() };
+    const spy = vi.spyOn(ArtifactStore.prototype, "recordFinancePair").mockImplementation(() => {
+      throw new Error("disk I/O error");
+    });
+    try {
+      const out = await host.runTool("finance_chart", CHART, scope2).catch((e: unknown) => e);
+      expect(out).not.toMatchObject({ ok: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(app.artifacts!.list(c2.id)).toEqual([]);
+    expect(app.artifacts!.financePairs(scope2.runId)).toEqual([]);
+  });
+
+  it("a number whose written-out form holds a secret registered later is masked wherever it is shown", async () => {
+    const { app, f, send, c } = await setup();
+    const scope = { userId: f.users.owner.id, conversationId: c.id, runId: "r306" };
+    const v = 1.23456e-13; // shown as 0.000000000000123456
+    const secret = "000000000000123456";
+    const table = app.artifacts!.create(scope, {
+      kind: "table",
+      title: "t",
+      table: { columns: ["값"], rows: [[v], [2]] },
+    }).artifact.id;
+    const chart = app.artifacts!.create(scope, {
+      kind: "chart",
+      title: "c",
+      chart: { type: "line", unit: "USD", labels: ["a", "b"], series: [{ name: "X", values: [v, 2] }] },
+    }).artifact.id;
+    // An answer's table part with the same number (the web table writes it out too).
+    const r = await send(f.cookies.owner, c.id, "plain");
+    const msg = app.conversations!.messageById(r.run.assistantMessageId)!;
+    app.conversations!.updateMessage(msg.id, {
+      parts: [
+        ...(msg.parts as MessagePart[]),
+        { type: "table", columns: [{ key: "c0", label: "값" }], rows: [{ c0: v }, { c0: 2 }] },
+      ],
+    });
+    const get = (url: string) =>
+      app.inject({ url, headers: { host: "localhost:3000", cookie: f.cookies.owner } });
+    knownSecrets.add(secret);
+    try {
+      // The version JSON: the value is gone (null), the other stays.
+      const tv = JSON.parse((await get(`/api/artifacts/${table}/versions/1`)).json().content) as TableData;
+      expect(tv.rows).toEqual([[null], [2]]);
+      const cv = JSON.parse((await get(`/api/artifacts/${chart}/versions/1`)).json().content) as ChartSpec;
+      expect(cv.series[0]!.values).toEqual([null, 2]);
+      // The served pages and the table's PDF input never write it out.
+      for (const url of [`/a/${table}/v/1/raw`, `/a/${chart}/v/1/raw`]) {
+        const body = (await get(url)).body;
+        expect(body, url).not.toContain(secret);
+        expect(body, url).not.toContain("1.23456e-13");
+      }
+      const pdfInput = exportDocument("table", "t", app.artifacts!.version(table, 1)!.content)!.body;
+      expect(pdfInput).not.toContain(secret);
+      // The answer's table part as the screen gets it: the marker in that cell.
+      const page = (await get(`/api/conversations/${c.id}/messages`)).json() as {
+        items: { id: string; parts: MessagePart[] }[];
+      };
+      const parts = page.items.find((m) => m.id === msg.id)!.parts;
+      const added = parts.filter((p) => p.type === "table").at(-1)!;
+      expect(added.type === "table" && added.rows).toEqual([{ c0: KNOWN_PLACEHOLDER }, { c0: 2 }]);
+    } finally {
+      knownSecrets.remove(secret);
+    }
   });
 
   it("two calls in one run: two table parts, each with its own chart", async () => {

@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "af88a9ec-c372-4068-8d16-28265c6a2c23",
+  "id": "bdb784d2-7b64-4f4b-9c9c-70c046355c13",
   "prevId": "bdeb7426-195f-4f5d-8836-fbe8e5266ee7",
   "tables": {
     "access_syncs": {
@@ -2312,6 +2312,13 @@
         },
         "chart_version": {
           "name": "chart_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "inline_chart": {
+          "name": "inline_chart",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,

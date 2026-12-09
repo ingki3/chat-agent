@@ -500,13 +500,20 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
         language={data.versions.find((x) => x.version === version)?.language ?? data.language}
       />
     );
+  // The version's content hash as last checked (#306 review): a rescrub that changes the version makes a new frame
+  // with a new address, so the document shown before it never stays on screen.
+  const hash = data.versions.find((x) => x.version === version)?.contentHash ?? "";
   return (
     <iframe
-      // A new frame per version: nothing of one version's document carries over to the next.
-      key={`${data.id}:${version}`}
+      // A new frame per version and content: nothing of one document carries over to the next.
+      key={`${data.id}:${version}:${hash}`}
       className="artifact-frame"
       title={v.title}
-      src={artifactRawPath(data.id, version)}
+      src={
+        hash
+          ? `${artifactRawPath(data.id, version)}?h=${encodeURIComponent(hash.slice(0, 16))}`
+          : artifactRawPath(data.id, version)
+      }
       sandbox={ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
       data-testid="artifact-frame"
