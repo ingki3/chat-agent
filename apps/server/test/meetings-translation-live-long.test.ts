@@ -79,18 +79,21 @@ it("r18 P2: a long meeting (1,320 translated lines), an adopted result with 1 or
     return many(x, ps);
   });
   const agreed = `자료를 확인합니다.${" 다음입니다.".repeat(5)} 오늘은`;
-  at = await t.adopt(m, n + 1, at, [agreed]);
-  await t.adopt(m, n + 1, at, [agreed]);
-  // They agreed: the six sentences sent (the spans to send were asked about too — the same six).
-  expect(bodyOf(t.translations().at(-1)!.input).lines[0]!.text).toBe(agreed.replace(/ 오늘은$/, ""));
-  const last = asked.at(-1)!;
-  expect(last).toHaveLength(6);
-  expect(new Set(last).size).toBe(6);
-  expect(samples.at(-1)!.reads).toBe(1);
-  const six = samples
-    .filter((_, k) => k % 2 === 1)
-    .map((x) => x.ms)
-    .sort((a, b) => a - b)[1]!;
-  // Generous (a loaded machine): the reads and spans above are what tell one read from one per sentence.
-  expect(six).toBeLessThan(300);
+  const agreements: number[] = [];
+  for (let r = 0; r < 3; r++) {
+    // Another source first (no pair with the one before), then the same six sentences twice: they agree.
+    at = await t.adopt(m, n + 1, at, [`다른 문장입니다 ${r}`]);
+    at = await t.adopt(m, n + 1, at, [agreed]);
+    at = await t.adopt(m, n + 1, at, [agreed]);
+    // They agreed: the six sentences sent (the spans to send were asked about too — the same six).
+    expect(bodyOf(t.translations().at(-1)!.input).lines[0]!.text).toBe(agreed.replace(/ 오늘은$/, ""));
+    const last = asked.at(-1)!;
+    expect(last).toHaveLength(6);
+    expect(new Set(last).size).toBe(6);
+    expect(samples.at(-1)!.reads).toBe(1);
+    agreements.push(samples.at(-1)!.ms);
+  }
+  // The agreeing adoptions' own median. Generous (a loaded machine): the reads and spans above are what tell one read
+  // from one per sentence.
+  expect(agreements.sort((a, b) => a - b)[1]!).toBeLessThan(300);
 });
