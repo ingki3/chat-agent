@@ -49,6 +49,13 @@ export const TablePart = z.object({
   artifactId: z.string().optional(),
   /** The version of that artifact this part shows (#31: replaced when the same run stores a newer one). */
   artifactVersion: z.number().int().positive().optional(),
+  /**
+   * The chart `finance_chart` made in the same call from the same numbers (#306): drawn above the table in the
+   * answer. Only its id and exact version — never the chart's data: the screen reads that version through the
+   * artifact routes (access checks, the secrets known now). Set by the server only while both this table version and
+   * that chart version are the pair the tool stored; an edit of either one drops it.
+   */
+  chart: z.object({ artifactId: z.string().min(1), version: z.number().int().positive() }).optional(),
 });
 /** `── 여기부터 Codex · ○○ ──` and "앞부분은 요약해서 넘겼어요" markers. */
 export const DividerPart = z.object({

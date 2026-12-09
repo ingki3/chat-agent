@@ -11,6 +11,7 @@ import { sourceNoteOf, type SourceNoteParts } from "../citations/source-note.js"
 import { markerNumbers } from "../citations/markdown.js";
 import { citationNoteOf, citationView } from "../citations/segments.js";
 import { ArtifactCard } from "../artifacts/ArtifactCard.js";
+import { FinanceTable } from "./FinanceChart.js";
 import { ResearchCard } from "./ResearchCard.js";
 import { ScheduleCard } from "../schedules/ScheduleCard.js";
 import { proposalIds } from "../schedules/format.js";
@@ -237,8 +238,13 @@ const PartView = memo(function PartView({
       return sources ? (
         <SourceNote citation={sources.citation} finance={sources.finance} text={text} markId={cite?.markId} />
       ) : null;
+    // A finance table with the chart made from the same numbers (#306): the chart above, the table one switch away.
     case "table":
-      return <TableView t={part} />;
+      return part.chart ? (
+        <FinanceTable chart={part.chart} table={<TableView t={part} />} />
+      ) : (
+        <TableView t={part} />
+      );
     case "divider":
       return <DividerView d={part} />;
     // An artifact the reply made or changed (#28): a card that opens the artifact page (#172).

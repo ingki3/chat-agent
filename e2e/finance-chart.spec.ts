@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
-import { expect, test, type Frame, type Page } from "@playwright/test";
+import { expect, test, type Frame, type Locator, type Page } from "@playwright/test";
 import { MOM, backToChat, newConversation, sendMessage as send, useAccount } from "./helpers.js";
 
 /**
  * Finance table and chart artifacts (#31, PRD FR-7.5, 수용 기준 4, M4 completion criterion); 관심 종목 (FR-7.7) was removed
- * in #187.
+ * in #187. The chart in the answer (#306): drawn above the table part from the chart artifact's exact version, the
+ * chat stays (no artifact page by itself).
  * "AAPL, 005930 6개월 비교 차트" goes through the FakeRuntime to our real `finance_chart` (FAKE_RUNTIME=1 answers the
  * finance URLs with synthetic histories — no network); the table part, the two artifacts, the chart page's basis
  * and zoom switches and the note are the real ones. Desktop and mobile.
@@ -18,19 +19,43 @@ async function frameOf(page: Page): Promise<Frame> {
   return frame!;
 }
 
-test('"AAPL, 005930 6개월 비교 차트": table part, table and chart artifacts with sources and as-of', async ({
+/** The answer's chart frame (#306): the sandboxed original of the chart version the table part names. */
+async function answerChart(reply: Locator): Promise<Frame> {
+  const el = reply.getByTestId("finance-chart");
+  await expect(el).toBeVisible({ timeout: 20_000 });
+  await expect(el).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(el).toHaveAttribute("src", /^\/a\/[^/]+\/v\/1\/raw$/);
+  const frame = await (await el.elementHandle())!.contentFrame();
+  expect(frame).not.toBeNull();
+  await expect(frame!.locator("svg").first()).toBeVisible();
+  // The frame is as tall as its page: nothing of the chart, its switches or its sources is cut off.
+  await expect
+    .poll(() =>
+      frame!.evaluate(() => document.documentElement.scrollHeight - document.documentElement.clientHeight),
+    )
+    .toBeLessThanOrEqual(1);
+  return frame!;
+}
+
+/** Sends `text` in a new conversation and waits for the whole answer — in the chat, never on an artifact page. */
+async function ask(page: Page, baseURL: string, text: string): Promise<Locator> {
+  await useAccount(page, MOM);
+  const conv = await newConversation(page.request, baseURL, `금융 차트 ${crypto.randomUUID().slice(0, 6)}`);
+  await page.goto(`/c/${conv.id}`);
+  await send(page, text);
+  const reply = page.getByTestId("assistant").last();
+  await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 20_000 });
+  // The chat stays (#306 review P1): a finance table and chart never send the user to the artifact page.
+  await expect(page).toHaveURL(new RegExp(`/c/${conv.id}$`));
+  await expect(page.getByTestId("artifact-page")).toHaveCount(0);
+  return reply;
+}
+
+test('"AAPL, 005930 6개월 비교 차트": the chart in the answer, the table part, the two artifacts, sources and as-of', async ({
   page,
   baseURL,
 }) => {
-  await useAccount(page, MOM);
-  const conv = await newConversation(page.request, baseURL!, `금융 차트 ${crypto.randomUUID().slice(0, 6)}`);
-  await page.goto(`/c/${conv.id}`);
-  await send(page, "AAPL, 005930 6개월 비교 차트");
-  // The reply's artifact is shown on its page by itself (#28, #172): back to the conversation to read the reply.
-  await expect(page.getByTestId("artifact-page")).toBeVisible({ timeout: 20_000 });
-  await backToChat(page);
-  const reply = page.getByTestId("assistant").last();
-  await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 20_000 });
+  const reply = await ask(page, baseURL!, "AAPL, 005930 6개월 비교 차트");
 
   // Two artifact cards: the table and the chart.
   const cards = reply.getByTestId("artifact-card");
@@ -38,10 +63,29 @@ test('"AAPL, 005930 6개월 비교 차트": table part, table and chart artifact
   await expect(cards.filter({ hasText: "가격 표" })).toHaveCount(1);
   await expect(cards.filter({ hasText: "수익률 비교" })).toHaveCount(1);
 
-  // The table part: source and as-of columns on every row, sortable.
+  // The chart in the answer: basis and zoom switches (no script), sources and the exchange rate under it.
+  const frame = await answerChart(reply);
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-kind", "line");
+  await expect(frame.locator(".src li")).toHaveCount(2);
+  await expect(frame.locator(".src")).toContainText("AAPL: Yahoo Finance");
+  await expect(frame.locator(".note").first()).toContainText("환율: Yahoo Finance USD/KRW");
+  await expect(frame.locator(".v0.z0")).toBeVisible();
+  await expect(frame.locator(".v1.z0")).toBeHidden();
+  await frame.locator("label[for=cv1]").click(); // 달러 기준
+  await expect(frame.locator(".v1.z0")).toBeVisible();
+  await expect(frame.locator(".v0.z0")).toBeHidden();
+  await frame.locator("label[for=cz2]").click(); // 1개월
+  await expect(frame.locator(".v1.z2")).toBeVisible();
+  // Tooltips: a hover band per date naming both symbols.
+  await expect(frame.locator(".v1.z2 rect.hit title").first()).toHaveText(/AAPL: .* %\n005930: .* %/);
+
+  // "표로 보기": the table part — source and as-of columns on every row, sortable.
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
   const table = reply.getByTestId("table-part");
   await expect(table.getByRole("columnheader", { name: "출처", exact: true })).toBeVisible();
   await expect(table.getByRole("columnheader", { name: "기준 시각", exact: true })).toBeVisible();
+  await expect(table.getByRole("columnheader", { name: "거래량", exact: true })).toBeVisible();
   await expect(table.locator("tbody tr").first()).toContainText(/(Yahoo Finance|네이버 증권)/);
   // Its numbers never fold (#261), each on one line even on a phone (the table scrolls instead).
   const nums = await table.locator("td.num").evaluateAll((cells) =>
@@ -60,6 +104,8 @@ test('"AAPL, 005930 6개월 비교 차트": table part, table and chart artifact
   await expect(ret).toHaveAttribute("aria-sort", "ascending");
   await ret.getByRole("button").click();
   await expect(ret).toHaveAttribute("aria-sort", "descending");
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(reply.getByTestId("finance-chart")).toBeVisible();
 
   // The source note (#185): each source with its as-of time next to it, the disclaimer.
   const note = reply.getByTestId("source-note");
@@ -73,21 +119,37 @@ test('"AAPL, 005930 6개월 비교 차트": table part, table and chart artifact
   await expect(row("네이버 증권", /^\d{4}-\d{2}-\d{2} 15:30 KST 종가$/).first()).toBeVisible();
   await expect(note.getByTestId("source-disclaimer")).toContainText("투자 권유가 아닙니다");
 
-  // The chart on its page: basis and zoom switches (no script), sources and the exchange rate under it.
+  // The card still opens the chart on its page, on request: the same page as the answer's.
   await cards.filter({ hasText: "수익률 비교" }).click();
-  const frame = await frameOf(page);
-  await expect(frame.locator(".src li")).toHaveCount(2);
-  await expect(frame.locator(".src")).toContainText("AAPL: Yahoo Finance");
-  await expect(frame.locator(".note").first()).toContainText("환율: Yahoo Finance USD/KRW");
-  await expect(frame.locator(".v0.z0")).toBeVisible();
-  await expect(frame.locator(".v1.z0")).toBeHidden();
-  await frame.locator("label[for=cv1]").click(); // 달러 기준
-  await expect(frame.locator(".v1.z0")).toBeVisible();
-  await expect(frame.locator(".v0.z0")).toBeHidden();
-  await frame.locator("label[for=cz2]").click(); // 1개월
-  await expect(frame.locator(".v1.z2")).toBeVisible();
-  // Tooltips: a hover band per date naming both symbols.
-  await expect(frame.locator(".v1.z2 rect.hit title").first()).toHaveText(/AAPL: .* %\n005930: .* %/);
+  const big = await frameOf(page);
+  await expect(big.locator(".src li")).toHaveCount(2);
+  await expect(big.locator(".src")).toContainText("AAPL: Yahoo Finance");
+  await backToChat(page);
+});
+
+test('"NVDA 캔들 차트 3개월": candles and the volume panel in the answer, the same as the chart\'s page', async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  const frame = await answerChart(reply);
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-kind", "candle");
+  const all = frame.locator(".v0.z0");
+  const candles = await all.locator("rect.candle").count();
+  expect(candles).toBeGreaterThan(40);
+  expect(await all.locator("rect.vol").count()).toBeGreaterThan(0);
+  await expect(all.locator("text", { hasText: "거래량" })).toHaveCount(1);
+  await expect(all.locator("rect.hit title").last()).toHaveText(
+    /^\d{4}-\d{2}-\d{2}\nNVDA: 시가 [\d,.]+ · 고가 [\d,.]+ · 저가 [\d,.]+ · 종가 [\d,.]+ USD · 거래량 [\d,]+$/,
+  );
+  const zooms = await frame.locator(".controls label").allTextContents();
+  expect(zooms[0]).toBe("전체");
+  // "크게 보기": the chart's own page draws the same candles and windows.
+  await reply.getByTestId("finance-chart-open").click();
+  const big = await frameOf(page);
+  await expect(big.locator(".v0.z0 rect.candle")).toHaveCount(candles);
+  expect(await big.locator(".controls label").allTextContents()).toEqual(zooms);
+  await backToChat(page);
 });
 
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {

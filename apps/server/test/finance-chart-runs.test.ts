@@ -131,6 +131,8 @@ function checkAnswer(app: App, r: Awaited<ReturnType<typeof waitRun>>, label: st
   const part = r.parts.find((p) => p.type === "table");
   expect(part, label).toMatchObject({ type: "table", artifactId: table.id });
   if (part?.type !== "table") throw new Error("no table part");
+  // The chart drawn with it (#306): the pair the tool stored, by id and version only.
+  expect(part.chart, label).toEqual({ artifactId: chart.id, version: 1 });
   expect(part.columns.map((c) => c.label)).toEqual(t.columns);
   expect(part.rows.map((row) => t.columns.map((_, i) => row[`c${i}`]))).toEqual(t.rows);
   // Sources and as-of: on every row, under the chart, in the note.
@@ -512,6 +514,173 @@ describe("the finance table part follows this run's versions only (review #111)"
     expect(app.artifacts!.get(tableId)!.latestVersion).toBe(4);
     expect(JSON.stringify(app.conversations!.messageById(r.run.assistantMessageId)!.parts)).toBe(before);
     expect(r2.parts.some((p) => p.type === "table")).toBe(false);
+  });
+});
+
+// ---- #306: the chart drawn with the table is the pair finance_chart stored ----------------------------------
+
+describe("the answer's chart is the table's pair (#306)", () => {
+  const CHART = { symbols: ["AAPL", "005930"], range: "1mo" };
+  const NEW_TABLE = {
+    columns: ["종목", "종가", "출처", "기준 시각"],
+    rows: [["AAPL", 222, "Yahoo Finance", "x"]],
+  };
+  const NEW_CHART = { type: "line", labels: ["a", "b"], series: [{ name: "AAPL", values: [1, 2] }] };
+  const steps: Record<string, FakeScript> = {
+    plain: () => [{ call: "finance_chart", input: CHART }, { text: "만들었어요." }],
+    "table edit": () => [
+      { call: "finance_chart", input: CHART },
+      { call: "artifact_update", input: { artifactId: "$0.table.artifactId", table: NEW_TABLE } },
+      { text: "표를 고쳤어요." },
+    ],
+    "chart edit": () => [
+      { call: "finance_chart", input: CHART },
+      { call: "artifact_update", input: { artifactId: "$0.chartArtifact.artifactId", chart: NEW_CHART } },
+      { text: "차트를 고쳤어요." },
+    ],
+    two: () => [
+      { call: "finance_chart", input: CHART },
+      { call: "finance_chart", input: { symbols: ["NVDA"], chart: "candle", range: "1mo" } },
+      { text: "두 개 만들었어요." },
+    ],
+  };
+  let other = "";
+  const script: FakeScript = (input, memory) =>
+    input.text === "other run"
+      ? [{ call: "artifact_update", input: { artifactId: other, chart: NEW_CHART } }, { text: "고쳤어요." }]
+      : steps[input.text]!(input, memory);
+  const setup = async () => {
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(new FakeRuntime({ runTools: true, script }));
+    const s = await start(runtimes);
+    const c = s.app.conversations!.create(s.f.users.owner.id);
+    return { ...s, c };
+  };
+  const tableParts = (parts: MessagePart[]) => parts.flatMap((p) => (p.type === "table" ? [p] : []));
+  const tableUpdates = (app: App, runId: string) =>
+    app
+      .runs!.eventsAfter(runId, -1)
+      .map((e) => e.data as { type: string; partIndex?: number; part?: MessagePart })
+      .filter((e) => e.type === "part_update" && e.part?.type === "table");
+
+  it("a plain call: the table part names the chart version it made — ids only, never the chart's data", async () => {
+    const { app, f, send, c } = await setup();
+    const r = await send(f.cookies.owner, c.id, "plain");
+    expect(r.run.status).toBe("done");
+    const [part] = tableParts(r.parts);
+    const chart = r.parts
+      .flatMap((p) => (p.type === "artifact_ref" ? [app.artifacts!.get(p.artifactId)!] : []))
+      .find((a) => a.kind === "chart")!;
+    expect(part!.chart).toEqual({ artifactId: chart.id, version: 1 });
+    // The stored message has no copy of the chart (its labels, series, sources): only the ids.
+    const spec = ChartSpec.parse(JSON.parse(app.artifacts!.version(chart.id, 1)!.content));
+    expect(JSON.stringify(part)).not.toContain(spec.sources![0]!);
+    expect(Object.keys(part!.chart!).sort()).toEqual(["artifactId", "version"]);
+    // Streamed with it from the first table event, and the chart card does not move (same order as before).
+    const ups = tableUpdates(app, r.run.id);
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.part).toMatchObject({ chart: { artifactId: chart.id, version: 1 } });
+    expect(r.parts.map((p) => p.type)).toEqual([
+      "tool_call",
+      "tool_result",
+      "artifact_ref",
+      "artifact_ref",
+      "table",
+      "text",
+      "finance_note",
+    ]);
+  });
+
+  it("an edit of the table or the chart in the same run breaks the pair: no chart, the part keeps its place", async () => {
+    const { app, f, send, c } = await setup();
+    for (const [what, tableVersion] of [
+      ["table edit", 2],
+      ["chart edit", 1],
+    ] as const) {
+      const r = await send(f.cookies.owner, c.id, what);
+      expect(r.run.status, what).toBe("done");
+      const [part] = tableParts(r.parts);
+      expect(part!.artifactVersion, what).toBe(tableVersion);
+      expect(part!.chart, what).toBeUndefined();
+      // Streamed: first with the chart, then replaced without it at the same index.
+      const ups = tableUpdates(app, r.run.id);
+      expect(
+        ups.map((u) => !!(u.part as { chart?: unknown }).chart),
+        what,
+      ).toEqual([true, false]);
+      expect(new Set(ups.map((u) => u.partIndex)).size, what).toBe(1);
+    }
+  });
+
+  it("another run's edit of the chart leaves the answer's pair as it was (it names exact versions)", async () => {
+    const { app, f, send, c } = await setup();
+    const r = await send(f.cookies.owner, c.id, "plain");
+    const [part] = tableParts(r.parts);
+    other = part!.chart!.artifactId;
+    const before = JSON.stringify(app.conversations!.messageById(r.run.assistantMessageId)!.parts);
+    const r2 = await send(f.cookies.owner, c.id, "other run");
+    expect(r2.run.status).toBe("done");
+    expect(app.artifacts!.get(other)!.latestVersion).toBe(2);
+    expect(JSON.stringify(app.conversations!.messageById(r.run.assistantMessageId)!.parts)).toBe(before);
+    // The version it names is still the tool's: the chart page of v1, not the edit.
+    const raw = await app.inject({
+      url: `/a/${other}/v/1/raw`,
+      headers: { host: "localhost:3000", cookie: f.cookies.owner },
+    });
+    expect(raw.statusCode).toBe(200);
+    expect(raw.body).toContain("AAPL: Yahoo Finance");
+  });
+
+  it("two calls in one run: two table parts, each with its own chart", async () => {
+    const { app, f, send, c } = await setup();
+    const r = await send(f.cookies.owner, c.id, "two");
+    expect(r.run.status).toBe("done");
+    const parts = tableParts(r.parts);
+    expect(parts).toHaveLength(2);
+    const kinds = parts.map((p) => {
+      const spec = ChartSpec.parse(
+        JSON.parse(app.artifacts!.version(p.chart!.artifactId, p.chart!.version)!.content),
+      );
+      return spec.type;
+    });
+    expect(kinds).toEqual(["line", "candle"]);
+    expect(new Set(parts.map((p) => p.chart!.artifactId)).size).toBe(2);
+  });
+
+  it("the chart is read through the artifact routes: owner only, a secret registered later is masked there", async () => {
+    const { app, f, send, c } = await setup();
+    const r = await send(f.cookies.owner, c.id, "plain");
+    const { artifactId, version } = tableParts(r.parts)[0]!.chart!;
+    const get = (who: "owner" | "admin" | "stranger", url: string) =>
+      app.inject({ url, headers: { host: "localhost:3000", cookie: f.cookies[who] } });
+    for (const url of [
+      `/api/artifacts/${artifactId}/versions/${version}`,
+      `/a/${artifactId}/v/${version}/raw`,
+    ]) {
+      expect((await get("owner", url)).statusCode, url).toBe(200);
+      expect((await get("admin", url)).statusCode, url).toBe(403);
+      expect((await get("stranger", url)).statusCode, url).toBe(403);
+    }
+    // A known secret registered after the chart was stored (here a source line of it): masked on every read —
+    // the answer holds no copy of it that could keep the old value.
+    const spec = JSON.parse(app.artifacts!.version(artifactId, version)!.content) as ChartSpec;
+    const secret = spec.sources![0]!;
+    knownSecrets.add(secret);
+    try {
+      for (const url of [
+        `/api/artifacts/${artifactId}/versions/${version}`,
+        `/a/${artifactId}/v/${version}/raw`,
+      ]) {
+        const res = await get("owner", url);
+        expect([200, 409], url).toContain(res.statusCode);
+        expect(res.body, url).not.toContain(secret);
+      }
+      expect(JSON.stringify(app.conversations!.messageById(r.run.assistantMessageId)!.parts)).not.toContain(
+        secret,
+      );
+    } finally {
+      knownSecrets.remove(secret);
+    }
   });
 });
 

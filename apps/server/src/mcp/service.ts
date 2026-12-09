@@ -1939,7 +1939,7 @@ export class McpService {
             table: { ...ref(table), title: table.artifact.title, rows: built.table.data.rows.length },
             chartArtifact: { ...ref(chart), title: chart.artifact.title },
             shown:
-              "The table and the chart are already shown to the user (artifact cards and the table in the answer). Do not repeat the rows; summarise with the labels of sources.",
+              "The chart and the table are already shown in the answer (the server draws the chart above the table, and adds the artifact cards). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last close and the return with the labels of sources.",
           }),
         ),
       };

@@ -1616,6 +1616,34 @@ describe("fork — remapParts (#52)", () => {
     expect(note.type === "citation_note" && note.citations.map((c) => c.sourceId)).toEqual(["S1", null]);
   });
 
+  it("#306: a finance table's chart moves to the copy's chart version; without the copy's table or chart it is cut", () => {
+    const ids = {
+      message: new Map<string, string>(),
+      file: new Map<string, string>(),
+      artifact: new Map([
+        ["t1", { id: "T1", versions: new Map([[1, 1]]) }],
+        ["c1", { id: "C1", versions: new Map([[1, 1]]) }],
+        ["t2", { id: "T2", versions: new Map([[1, 1]]) }],
+      ]),
+      source: new Map<string, string>(),
+    };
+    const table = (artifactId: string, chart: string) =>
+      ({
+        type: "table",
+        columns: [],
+        rows: [],
+        artifactId,
+        artifactVersion: 1,
+        chart: { artifactId: chart, version: 1 },
+      }) as const;
+    const out = remapParts([table("t1", "c1"), table("t2", "c9"), table("t9", "c1")], ids);
+    expect(out).toEqual([
+      { ...table("T1", "C1") },
+      { type: "table", columns: [], rows: [], artifactId: "T2", artifactVersion: 1 },
+      { type: "table", columns: [], rows: [] },
+    ]);
+  });
+
   it("#186: a file citation's fileId moves to the copy's file (also inside the locator); a file not copied is cut", () => {
     const ids = {
       message: new Map<string, string>(),

@@ -4,6 +4,7 @@ import { Link, useLocation, useNavigate } from "react-router";
 import { artifactPath, type PublicPart } from "@agentlee/shared";
 import { artifacts } from "../api.js";
 import { KIND_ICON, KIND_LABEL, artifactErrorText, artifactKey } from "./viewer.js";
+import { autoShowRef } from "../chat/finance-chart.js";
 
 /**
  * Artifacts from the chat (#28, #172): a card in the reply opens the artifact on its own page (`/a/:id`, the
@@ -89,7 +90,8 @@ export const markStartedHere = (runId: string) => void startedHere.add(runId);
 /**
  * PRD FR-6.1 "바로 보인다" (#172): while a run started here streams in the open conversation, the first artifact
  * it names (made, or a new version) is shown on its page — the chat is left for the artifact page, which leads
- * back. Pushed onto the history: "back" returns to the conversation.
+ * back. Pushed onto the history: "back" returns to the conversation. Not a finance table or chart (#306): those are
+ * shown in the answer itself, so the chat stays and their cards open them on request (`autoShowRef`).
  */
 export function useAutoShow(
   live: { runId: string; parts: readonly PublicPart[] } | null | undefined,
@@ -98,8 +100,8 @@ export function useAutoShow(
   const navigate = useNavigate();
   useEffect(() => {
     if (!live || !startedHere.has(live.runId) || shown.has(live.runId)) return;
-    const ref = live.parts.find((p) => p.type === "artifact_ref");
-    if (ref?.type !== "artifact_ref") return;
+    const ref = autoShowRef(live.parts);
+    if (!ref) return;
     shown.add(live.runId);
     opener = { id: ref.artifactId, version: ref.version };
     void navigate(artifactLink(ref.artifactId), {

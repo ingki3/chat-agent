@@ -1083,6 +1083,11 @@ export class RunManager {
    * One part per artifact, naming the version it shows (`artifactVersion`): when this run stores a newer version
    * (an `artifact_update` later in the same run), the part is replaced in place and streamed again, like the card
    * (review #111). Another run's versions never touch this answer (`refsOfRun` is this run's). Never breaks a reply.
+   *
+   * The chart drawn above it (#306): the part names (`chart`, ids only) the chart artifact the same call made — only
+   * while this run's newest versions of both are still exactly the pair the tool stored (`pairOf`). An edit of the
+   * table or of the chart in the same run breaks the pair: the part follows the table as before and names no chart
+   * (the chart's card stays), so a chart drawn there is always the table's numbers. The part keeps its index.
    */
   private syncFinanceTables(row: RunRow, parts: MessagePart[]): void {
     try {
@@ -1095,21 +1100,32 @@ export class RunManager {
       );
       if (!calls.size) return;
       const refs = this.artifacts.refsOfRun(row.conversationId, row.id);
-      const ids = new Set<string>();
+      const made = new Map<string, FinancePair>();
       for (const p of parts) {
         if (p.type !== "tool_result" || p.isError || !calls.has(p.callId)) continue;
-        const out = (typeof p.output === "string" ? safeJson(p.output) : p.output) as {
-          table?: { artifactId?: unknown };
-        } | null;
+        const out = (typeof p.output === "string" ? safeJson(p.output) : p.output) as FinanceChartOut | null;
         const id = out?.table?.artifactId;
-        if (typeof id === "string") ids.add(id);
+        if (typeof id === "string" && !made.has(id)) made.set(id, this.pairOf(row, out!));
       }
-      for (const id of ids) {
+      for (const [id, pair] of made) {
         const ref = refs.find((r) => r.artifactId === id);
         const a = ref && this.artifacts.get(id);
         if (!ref || !a || a.kind !== "table") continue;
+        // The pair holds while this run's newest table and chart versions are the ones the tool stored.
+        const chart =
+          pair &&
+          pair.table === ref.version &&
+          refs.some((r) => r.artifactId === pair.chart.artifactId && r.version === pair.chart.version)
+            ? pair.chart
+            : undefined;
         const at = parts.findIndex((q) => q.type === "table" && q.artifactId === id);
-        if (at !== -1 && (parts[at] as { artifactVersion?: number }).artifactVersion === ref.version)
+        const shown = at === -1 ? undefined : (parts[at] as Extract<MessagePart, { type: "table" }>);
+        if (
+          shown &&
+          shown.artifactVersion === ref.version &&
+          shown.chart?.artifactId === chart?.artifactId &&
+          shown.chart?.version === chart?.version
+        )
           continue;
         const v = this.artifacts.version(id, ref.version);
         const data = v && TableData.safeParse(JSON.parse(v.content));
@@ -1120,6 +1136,7 @@ export class RunManager {
           artifactVersion: ref.version,
           columns: data.data.columns.map((label, i) => ({ key: `c${i}`, label })),
           rows: data.data.rows.map((r) => Object.fromEntries(r.map((cell, i) => [`c${i}`, cell]))),
+          ...(chart ? { chart: { artifactId: chart.artifactId, version: chart.version } } : {}),
         };
         if (at === -1) parts.push(part);
         else parts[at] = part;
@@ -1130,6 +1147,36 @@ export class RunManager {
     } catch {
       // no table part rather than no reply (the artifact card is there)
     }
+  }
+
+  /**
+   * The table and chart versions one `finance_chart` call stored (#306), checked against the store — the result
+   * only names them: a `table` and a `chart` artifact of this conversation, both made by this run, each version
+   * written by this run. Undefined when anything does not hold (then no chart is drawn with the table).
+   */
+  private pairOf(row: RunRow, out: FinanceChartOut): FinancePair {
+    const t = out.table;
+    const c = out.chartArtifact;
+    if (
+      typeof t?.artifactId !== "string" ||
+      typeof c?.artifactId !== "string" ||
+      !Number.isInteger(t.version) ||
+      !Number.isInteger(c.version)
+    )
+      return undefined;
+    const ok = (id: string, version: number, kind: "table" | "chart") => {
+      const a = this.artifacts.get(id);
+      return (
+        !!a &&
+        a.kind === kind &&
+        a.conversationId === row.conversationId &&
+        a.runId === row.id &&
+        this.artifacts.version(id, version)?.runId === row.id
+      );
+    };
+    if (!ok(t.artifactId, t.version as number, "table") || !ok(c.artifactId, c.version as number, "chart"))
+      return undefined;
+    return { table: t.version as number, chart: { artifactId: c.artifactId, version: c.version as number } };
   }
 
   private pushNote(row: RunRow, parts: MessagePart[], note: FinanceNotePart | CitationNotePart): void {
@@ -1912,6 +1959,14 @@ export class RunManager {
     this.settle(runId, outcome.status, outcome.code);
   }
 }
+
+/** What `syncFinanceTables` reads of a `finance_chart` result: which artifacts and versions it names (#31, #306). */
+type FinanceChartOut = {
+  table?: { artifactId?: unknown; version?: unknown };
+  chartArtifact?: { artifactId?: unknown; version?: unknown };
+};
+/** The table version and the chart version one `finance_chart` call stored, checked against the store (#306). */
+type FinancePair = { table: number; chart: { artifactId: string; version: number } } | undefined;
 
 function safeJson(t: string): unknown {
   try {
