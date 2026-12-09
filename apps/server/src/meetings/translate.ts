@@ -2033,6 +2033,15 @@ export class MeetingTranslator {
    */
   liveAdopted(meetingId: string): void {
     if (this.closed) return;
+    // The result before is this one's pair only once this one is judged: taken out before anything is read, so a
+    // failure on the way (the meeting, its targets, its source or its page unread) leaves none — the next adopted
+    // result starts a new pair (PR #302 r13, r14: never two results apart agreed on).
+    const was = this.live.get(meetingId);
+    const kept = was?.prev;
+    if (was) {
+      was.prev = undefined;
+      was.want = "";
+    }
     const m = this.host.get(meetingId);
     const ctx = m && this.liveContext(m);
     const src = ctx ? this.liveSrc(meetingId) : undefined;
@@ -2059,11 +2068,7 @@ export class MeetingTranslator {
     // What is translated, and what a call under way reaches, must still be in the source and still end a sentence
     // there (a sentence end the ASR took back — `예시. 다음` → `예시.한국` — withdraws it).
     const text = sourceOf(src);
-    // The result before is this one's pair only once this one is judged: a failure on the way (its page unread) leaves
-    // none — the next adopted result starts a new pair (PR #302 r13: never two results apart agreed on).
-    const prev = st.prev;
-    st.prev = undefined;
-    st.want = "";
+    const prev = st === was ? kept : undefined;
     const holds = (prefix: string) => !prefix || this.liveHolds(src, prefix);
     if (!holds(st.covered)) this.liveWithdraw(meetingId, st);
     if (st.job && !holds(st.job.want)) this.liveStop(st);
@@ -2491,19 +2496,26 @@ export function judgeCells(
 ): FastVerdict {
   const esc = (t: string) => JSON.stringify(t).slice(1, -1);
   let hold = false;
+  // The cells right beside what is marked (not marked themselves): a match touching one is dirty too — the held words
+  // before the provisional text may complete a value with the translation before them (PR #302 r14).
+  const beside = new Set<number>();
+  for (const [i, mk] of marks.entries())
+    if (mk) for (const n of [i - 1, i + 1]) if (n >= 0 && n < texts.length && !marks[n]) beside.add(n);
   for (const form of [(t: string) => t, esc]) {
     let joined = "";
     const spans: [number, number][] = [];
+    const near: [number, number][] = [];
     for (const [i, t] of texts.entries()) {
       const at = joined.length;
       joined += form(t);
+      if (beside.has(i)) near.push([at, joined.length]);
       const mk = marks[i];
       if (!mk) continue;
       if (t.slice(mk[0], mk[1]).includes(KNOWN_PLACEHOLDER)) return "dirty";
       spans.push([at + form(t.slice(0, mk[0])).length, at + form(t.slice(0, mk[1])).length]);
     }
     const hits = knownMasks(joined, { all: true, tail: true, registry });
-    if (hits.some(([a, b]) => spans.some(([x, y]) => a < y && x < b))) return "dirty";
+    if (hits.some(([a, b]) => [...spans, ...near].some(([x, y]) => a < y && x < b))) return "dirty";
     // A beginning of a value ending where what is marked ends (what is sent — the page may go on after it, PR #302 r9).
     const last = Math.max(0, ...spans.map(([, y]) => y));
     if (last > 0 && knownSafeEnd(joined.slice(0, last), registry) < last) return "dirty";

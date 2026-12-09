@@ -1606,56 +1606,207 @@ export function knownSafeEnd(text: string, registry: KnownSecrets = knownSecrets
   return Math.max(0, Math.min(cut, text.length));
 }
 
+/** A registered value as `knownPieceAtStart` looks into it (cached by value: the registry rarely changes). */
+type PieceIndex = { cps: number[]; off: Int32Array; at: Map<number, number[]>; hex: string; cores: string[] };
+const pieceIndexes = new Map<string, PieceIndex>();
+
+function pieceIndex(v: string): PieceIndex {
+  let ix = pieceIndexes.get(v);
+  if (ix) return ix;
+  const cps = [...v].map((c) => c.codePointAt(0)!);
+  const off = new Int32Array(cps.length + 1);
+  const at = new Map<number, number[]>();
+  for (const [j, cp] of cps.entries()) {
+    off[j + 1] = off[j]! + (cp > 0xffff ? 2 : 1);
+    const list = at.get(cp);
+    if (list) list.push(j);
+    else at.set(cp, [j]);
+  }
+  ix = { cps, off, at, hex: Buffer.from(v, "utf8").toString("hex"), cores: encodedLiterals(v) };
+  if (pieceIndexes.size >= 64) pieceIndexes.clear();
+  pieceIndexes.set(v, ix);
+  return ix;
+}
+
 /**
- * #300 (PR #302 r11–r13): whether a text begins with a piece of a known value, 8 characters (`TAIL_MIN`) of the text
- * or more — read as the scan reads it, with the scan's own functions: on each of its passes (the text, its
- * `percentDecoded` and `escapeDecoded` views), `matchAt` from the text's start against the value from each of its
- * characters on (every form `forms` knows: raw, `+`, percent bytes in either case, every backslash escape), and the
- * `stripped` view's start inside the value's UTF-8 hex (lower-cased: any mix of cases) or base64 cores
- * (`encodedLiterals`) — JSON's escapes among the forms. A text placed after one still to come (a translation not
- * given yet) may make a value with it — whole, or a cut-off one the stored translations' masking hides (8 characters on
- * the text's side). Shorter pieces are not looked for (#303). The work running out counts as found.
+ * Ways one code point is written that a split may fall inside (compared with the text lower-cased), as
+ * `forms` reads them: raw (a surrogate pair), JSON's escape, `\uXXXX` (a pair for an astral one), `\u{…}`,
+ * `\UXXXXXXXX`, `\xHH` and octal, byte escapes, percent bytes, `+` for a space; and a backslash's run doubled, a
+ * percent-encoded backslash or an escaped percent (one transport layer — `scan`).
+ */
+function unitForms(cp: number): string[] {
+  const ch = String.fromCodePoint(cp);
+  const hx = (x: number, w: number) => x.toString(16).padStart(w, "0");
+  const bytes = utf8(cp);
+  const u = cp > 0xffff ? `\\u${hx(ch.charCodeAt(0), 4)}\\u${hx(ch.charCodeAt(1), 4)}` : `\\u${hx(cp, 4)}`;
+  const out = [
+    ch,
+    JSON.stringify(ch).slice(1, -1),
+    u,
+    `\\u{${hx(cp, 1)}}`,
+    `\\U${hx(cp, 8)}`,
+    bytes.map((b) => `%${hx(b, 2)}`).join(""),
+    bytes.map((b) => `\\x${hx(b, 2)}`).join(""),
+    bytes.map((b) => `\\${b.toString(8)}`).join(""),
+  ];
+  if (cp < 256) out.push(`\\x${hx(cp, 2)}`, `\\${cp.toString(8)}`, `\\${cp.toString(8).padStart(3, "0")}`);
+  if (cp === 32) out.push("+");
+  const esc = out.filter((e) => e.startsWith("\\"));
+  return [
+    ...new Set([
+      ...out,
+      ...esc.flatMap((e) => [`\\${e}`, `%5C${e.slice(1)}`]),
+      out[5]!.replace(/%/g, "\\u0025"),
+    ]),
+  ];
+}
+
+/** Characters a split inside one written character may leave at the text's start (`unitForms`, lower-cased). */
+const inUnit = (c: number) =>
+  c === 92 ||
+  c === 37 ||
+  c === 43 ||
+  c === 123 ||
+  c === 125 ||
+  (c >= 48 && c <= 57) ||
+  (c >= 97 && c <= 102) ||
+  c === 117 ||
+  c === 120 ||
+  (c >= 0xdc00 && c <= 0xdfff) ||
+  [110, 116, 114, 118, 34, 39, 47, 96].includes(c);
+
+/** `knownPieceAtStart`: the confirmed masking runs it may take before it counts the text as found. */
+const TRIES = 8;
+
+/**
+ * #300 (PR #302 r11–r14): whether some text placed right before `text` — a translation not given yet, of a held line
+ * — would make the confirmed masking (`knownMasks` with `all` and `tail`, the stored translations' joined masking)
+ * hide 8 characters (`TAIL_MIN`) or more of `text`. Decided by that masking itself, run on `before + text` for each
+ * `before` that can: the start of a registered value written as the scan reads it, cut anywhere — between two
+ * characters, inside one written character (an escape, a percent byte, a surrogate pair — `unitForms`), or inside its
+ * hex or base64. The places worth trying are found first with the scan's own matcher (`matchAt`, every form `forms`
+ * knows, from the value's j-th character on — no copies) and its indexes, so a plain text costs little; a text that
+ * would need too many tries counts as found. Shorter pieces are not looked for (#303).
  */
 export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSecrets): boolean {
   const values = registry.list();
-  if (!values.length || text.length < TAIL_MIN) return false;
-  const whole = (t: string): View => {
-    const out = new ViewBuilder(t.length);
-    out.slice(t, 0, t.length);
-    return out.done();
+  const n = text.length;
+  if (!values.length || n < TAIL_MIN) return false;
+  let tries = 0;
+  /** The confirmed masking of `before + text`: a range over `TAIL_MIN` characters of `text` or more. */
+  const hides = (before: string) => {
+    tries++;
+    const k = before.length;
+    return knownMasks(before + text, { all: true, tail: true, registry }).some(
+      ([a, b]) => Math.min(b, k + n) - Math.max(a, k) >= TAIL_MIN,
+    );
   };
-  /** How much of the text the view's first `k` characters stand for. */
-  const covers = (view: View, k: number) => (k > 0 ? view.end[Math.min(k, view.v.length) - 1]! : 0);
-  /** The shortest start of the view standing for `TAIL_MIN` characters of the text (undefined: too short). */
-  const head = (view: View): string | undefined => {
-    for (let d = 0; d < view.v.length; d++) if (view.end[d]! >= TAIL_MIN) return view.v.slice(0, d + 1);
-    return undefined;
-  };
-  const passes: View[] = [whole(text), percentDecoded(text), escapeDecoded(text)];
-  for (const v of values) {
-    const cps = [...v].map((c) => c.codePointAt(0)!);
-    const work: Work = { left: 64 * text.length + 65_536 };
-    for (const view of passes) {
-      // Characters, from any character of the value on: the start of the text is that part of it as far as it goes
-      // (`reach` — its rest may come after it, in a later answer), to the value's end, or to the text's end.
-      for (let k = 0; k < cps.length; k++) {
-        const r = matchAt(view.v, 0, cps.slice(k), work);
-        if (r.end === EXHAUSTED) return true;
-        const upTo = r.end >= 0 ? r.end : r.end === PARTIAL ? view.v.length : r.reach;
-        if (covers(view, upTo) >= TAIL_MIN) return true;
-      }
-      // Hex and base64, in the stripped view (as the scan finds them).
-      const st = stripped(view.v);
-      const h = head({ v: st.v, start: st.start, end: st.end.map((e) => covers(view, e)) });
-      if (!h) continue;
-      if (
-        Buffer.from(v, "utf8")
-          .toString("hex")
-          .includes(h.replace(/[A-F]/g, (c) => c.toLowerCase()))
-      )
-        return true;
-      if (encodedLiterals(v).some((c) => c.includes(h))) return true;
+  const lower = text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const buf: number[] = [];
+  /** Code points of the value that can be written at `pos` of `w` (in any form). */
+  const startsAt = (ix: PieceIndex, w: string, pos: number): number[] => {
+    const c = w.charCodeAt(pos);
+    if (!isSpecial(c)) {
+      const cp = w.codePointAt(pos)!;
+      return ix.at.has(cp) ? [cp] : [];
     }
+    return [...ix.at.keys()].filter((cp) => {
+      buf.length = 0;
+      forms(w, pos, cp, buf);
+      return buf.some((e) => e >= 0 || e === PARTIAL);
+    });
+  };
+  /**
+   * The scan's passes over a text: itself, and one transport layer decoded (`scan`) — each with how many characters
+   * of the text its first `e` stand for.
+   */
+  type Pass = { v: string; covers: (e: number) => number };
+  const passes = (t: string): Pass[] => {
+    const decoded = (w: View): Pass => ({ v: w.v, covers: (e) => (e > 0 ? w.end[e - 1]! : 0) });
+    return [
+      { v: t, covers: (e) => e },
+      ...(t.includes("%") ? [decoded(percentDecoded(t))] : []),
+      ...(t.includes("\\") ? [decoded(escapeDecoded(t))] : []),
+    ];
+  };
+  const views = passes(text);
+  const view = stripped(text);
+  let head = -1;
+  for (let d = 0; d < view.v.length && head < 0; d++) if (view.end[d]! >= TAIL_MIN) head = d + 1;
+  for (const v of values) {
+    const ix = pieceIndex(v);
+    const { cps, off } = ix;
+    const work: Work = { left: 64 * n + 65_536 };
+    let exhausted = false;
+    /**
+     * The matcher on a pass of `cut + text` from the value's j-th character: to the value's end over `TAIL_MIN`
+     * characters of `text` or more, or to the text's end (`text` itself is at least that long).
+     */
+    const goes = (w: Pass, j: number, cut = 0) => {
+      const r = matchAt(w.v, 0, cps, work, 0, j);
+      if (r.end === EXHAUSTED) exhausted = true;
+      return r.end === PARTIAL || (r.end >= 0 && w.covers(r.end) - cut >= TAIL_MIN);
+    };
+    /** `before` (the value up to character j, then `cut`) worth the masking: the matcher goes on through `text`. */
+    const worth = (j: number, cut: string) => passes(cut + text).some((w) => goes(w, j, cut.length));
+    // Between two characters: `text` from the value's j-th one on (j ≥ 1), in each of the scan's passes.
+    for (const w of views)
+      for (const cp of startsAt(ix, w.v, 0))
+        for (const j of ix.at.get(cp)!) {
+          if (j > 0 && goes(w, j) && hides(v.slice(0, off[j]))) return true;
+          if (exhausted || tries > TRIES) return true;
+        }
+    // Inside one written character (the j-th): `text` begins with the last u characters of a way it is written (u < n,
+    // the next character beginning at u), or lies inside one (u = n). The ways that fit, once per code point.
+    const forms1 = new Map<number, [string, string][]>();
+    const unitsOf = (cp: number) => {
+      let f = forms1.get(cp);
+      if (!f)
+        forms1.set(cp, (f = unitForms(cp).map((e) => [e, e.replace(/[A-Z]/g, (c) => c.toLowerCase())])));
+      return f;
+    };
+    for (let u = 1; u <= Math.min(n, 48) && inUnit(lower.charCodeAt(u - 1)); u++) {
+      const tail = lower.slice(0, u);
+      const cuts = new Map<number, string[]>();
+      const cutsOf = (cp: number) => {
+        let c = cuts.get(cp);
+        if (!c) {
+          c = [];
+          for (const [e, el] of unitsOf(cp)) {
+            const t = u < n ? (el.endsWith(tail) ? e.length - u : 0) : el.indexOf(tail, 1);
+            if (t >= 1) c.push(e.slice(0, t));
+          }
+          cuts.set(cp, c);
+        }
+        return c;
+      };
+      const tryAt = (j: number) => {
+        for (const cut of cutsOf(cps[j]!)) if (worth(j, cut) && hides(v.slice(0, off[j]) + cut)) return true;
+        return exhausted || tries > TRIES;
+      };
+      if (u < n) {
+        for (const cp1 of startsAt(ix, text, u))
+          for (const j1 of ix.at.get(cp1)!)
+            if (j1 > 0 && cutsOf(cps[j1 - 1]!).length && tryAt(j1 - 1)) return true;
+      } else
+        for (const [cp, list] of ix.at)
+          if (cutsOf(cp).length) for (const j of list) if (tryAt(j)) return true;
+    }
+    // Inside its hex (any case) or its base64: the stripped text's start found in it, on to its end or the text's.
+    if (head > 0)
+      for (const [lit, hay] of [
+        [ix.hex, view.v.replace(/[A-F]/g, (c) => c.toLowerCase())],
+        ...ix.cores.map((c) => [c, view.v] as const),
+      ] as const) {
+        const want = hay.slice(0, head);
+        for (let k = lit.indexOf(want, 1); k !== -1; k = lit.indexOf(want, k + 1)) {
+          let m = head;
+          while (k + m < lit.length && m < hay.length && lit[k + m] === hay[m]) m++;
+          if ((k + m === lit.length || m === hay.length) && hides(lit.slice(0, k))) return true;
+          if (tries > TRIES) return true;
+        }
+      }
+    if (exhausted || tries > TRIES) return true;
   }
   return false;
 }

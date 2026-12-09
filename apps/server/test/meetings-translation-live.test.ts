@@ -1559,6 +1559,29 @@ describe("PR #302 r13 (A)", () => {
     expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
   });
 
+  it("r14 P2: an adoption whose targets read throws (before its source is read): no pair across it — nothing sent", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    let at = await t.results(m, 1, 3, ["계획입니다. 오늘"]);
+    const tr = (
+      t.svc as unknown as { translator: { liveAdopted(id: string): void; targets(...a: unknown[]): unknown } }
+    ).translator;
+    const adopt = tr.liveAdopted.bind(tr);
+    let failed = false;
+    vi.spyOn(tr, "liveAdopted").mockImplementationOnce((id: string) => {
+      vi.spyOn(tr, "targets").mockImplementationOnce(() => {
+        failed = true;
+        throw new Error("synthetic boundary read failure");
+      });
+      return adopt(id);
+    });
+    at = await t.results(m, 1, at, ["예산입니다. 내일"]);
+    expect(failed).toBe(true);
+    await t.results(m, 1, at, ["계획입니다. 오늘 다시"]);
+    expect(t.translations()).toEqual([]);
+  });
+
   it("P2: an adoption whose page check throws: the results on its two sides are no pair — nothing sent", async () => {
     const t = await setup();
     const m = await t.make({ targetLang: "en" });
@@ -1587,6 +1610,42 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     expect(fields(['값 q"Q30000x 끝'])).toBe(false);
     expect(fields(['값 q"'])).toBe(false);
     expect(fields(["[숨김] 뒤"])).toBe(false);
+  });
+
+  it("r14 P2: a value made only by the cells as JSON writes them, the match ending inside the cell beside what is marked — dirty", () => {
+    register('q\\"Q30000x');
+    const texts = ["값 q", '"Q30000x 끝', "회의 시작."];
+    expect(knownMasks(texts.join(""), { all: true, tail: true, registry: knownSecrets })).toEqual([]);
+    expect(judge(texts, [undefined, undefined, [0, 6]])).toBe("dirty");
+    // Not beside it: as before.
+    expect(judge([...texts, "다른 줄"], [undefined, undefined, undefined, [0, 4]])).toBe("clean");
+  });
+
+  it("r14 P2: one check with a 16,384-character value stays quick (the matcher given the value and where to start, no copies)", () => {
+    let seed = 7;
+    const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const value = Array.from(
+      { length: 16_384 },
+      () => abc[((seed = (seed * 1103515245 + 12345) % 2 ** 31) >>> 16) % 64],
+    ).join("");
+    register(value);
+    const median = (text: string) => {
+      const ms: number[] = [];
+      for (let k = 0; k < 7; k++) {
+        const t0 = performance.now();
+        expect(knownPieceAtStart(text, knownSecrets), `${text} ${knownSecrets.list().length}`).toBe(false);
+        ms.push(performance.now() - t0);
+      }
+      return ms.sort((a, b) => a - b)[3]!;
+    };
+    for (const text of [
+      "The meeting starts now.",
+      "A budget of 2026 was set.",
+      "회의를 시작합니다.",
+      "%20 다음 안건",
+      "\\n 다음 안건",
+    ])
+      expect(median(text), text).toBeLessThan(50);
   });
 
   it("knownPieceAtStart (r11, r12): a text beginning with a piece of a value (8 characters on) — raw, as JSON writes it, percent-encoded", () => {
@@ -1629,6 +1688,25 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
         .toString("hex")
         .replace(/[a-f]/g, (c, k: number) => (k % 2 ? c.toUpperCase() : c))} 끝`,
     ],
+    ["r14: split inside a JSON `\\uXXXX`", "abCDEFGHIJKLMN", "ab\\u00", "43DEFGHIJKLMN 끝"],
+    ["r14: split right after an escape's backslash", "abCDEFGHIJKLMN", "ab\\", "u0043DEFGHIJKLMN 끝"],
+    ["r14: split inside a percent byte", "NORTHNORTHPOINTER", "NORTH%4", "EORTHPOINTER 끝"],
+    ["r14: split inside a percent-encoded escape", "abCDEFGHIJKLMN", "ab%5", "Cu0043DEFGHIJKLMN 끝"],
+    ["r14: split between a raw surrogate pair's halves", "ab😀CDEFGHIJKL", "ab\ud83d", "\ude00CDEFGHIJKL 끝"],
+    ["r14: split inside an escaped surrogate pair", "ab😀CDEFGHIJKL", "ab\\ud83d", "\\ude00CDEFGHIJKL 끝"],
+    ["r14: the answer inside one written character (percent bytes)", "abcdefg😀", "abcdefg%F", "0%9F%98%80"],
+    [
+      "r14: split inside a hex pair",
+      "HEXVALUE12345678",
+      Buffer.from("HEXVA").toString("hex").slice(0, 9),
+      `${Buffer.from("HEXVALUE12345678").toString("hex").slice(9)} 끝`,
+    ],
+    [
+      "r14: split inside a base64 quantum",
+      "BASE64VALUE-ABCDEFGHIJKL",
+      Buffer.from("BASE64VALUE-ABCDEFGHIJKL").toString("base64").slice(0, 9),
+      `${Buffer.from("BASE64VALUE-ABCDEFGHIJKL").toString("base64").slice(9)} 끝`,
+    ],
     [
       "base64",
       "BASE64VALUE-ABCDEFGHIJKL",
@@ -1652,9 +1730,10 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     expect(knownPieceAtStart(answer, knownSecrets)).toBe(true);
   });
 
-  it("r13: a middle piece of a value (8 characters on) whose rest may come in a later answer — held; a plain answer is not", () => {
+  it("r14: decided by the confirmed masking itself — a piece it never hides (the value left before its end) is not held", () => {
     register("NORTHNORTHPOINTXYZ");
-    expect(knownPieceAtStart("NORTHPOINT 다음", knownSecrets)).toBe(true);
+    expect(confirmedHides("NORTH", "NORTHPOINT 다음")).toBe(false);
+    expect(knownPieceAtStart("NORTHPOINT 다음", knownSecrets)).toBe(false);
     expect(knownPieceAtStart("NORTHPOI", knownSecrets)).toBe(true);
     expect(knownPieceAtStart("NORTHPO 다음 안건", knownSecrets)).toBe(false);
     expect(knownPieceAtStart("The meeting starts now.", knownSecrets)).toBe(false);
@@ -1677,8 +1756,10 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     register("ZZPAGE3008");
     // A value from a cell before the mark into it.
     expect(judge(["앞 ZZPA", "GE3008 문장."], [undefined, [0, 12]])).toBe("dirty");
-    // A value only in cells not marked: the page masks it; the mark is untouched.
-    expect(judge(["앞 ZZPAGE3008 끝.", "보낼 문장."], [undefined, [0, 6]])).toBe("clean");
+    // A value only in cells not marked, nor beside the mark: the page masks it; the mark is untouched. Beside it: dirty
+    // (PR #302 r11, r14 — as the cell's own check).
+    expect(judge(["앞 ZZPAGE3008 끝.", "중간.", "보낼 문장."], [undefined, undefined, [0, 6]])).toBe("clean");
+    expect(judge(["앞 ZZPAGE3008 끝.", "보낼 문장."], [undefined, [0, 6]])).toBe("dirty");
     // A beginning at the page's end, past the mark: hold; one reaching back into it: dirty.
     expect(judge(["보낼 문장.", " 다음 ZZ"], [[0, 6], undefined])).toBe("hold");
     expect(judge(["보낼 문장 ZZ"], [[0, 8]])).toBe("dirty");
