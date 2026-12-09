@@ -1765,6 +1765,20 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     ["r14: split inside a percent byte", "NORTHNORTHPOINTER", "NORTH%4", "EORTHPOINTER 끝"],
     ["r14: split inside a percent-encoded escape", "abCDEFGHIJKLMN", "ab%5", "Cu0043DEFGHIJKLMN 끝"],
     ["r14: split between a raw surrogate pair's halves", "ab😀CDEFGHIJKL", "ab\ud83d", "\ude00CDEFGHIJKL 끝"],
+    // r19: the matcher reads the first 64 code units after a cut — its end inside a later surrogate pair, or right
+    // before or after one: still the masking's to decide on the whole answer.
+    ...[60, 61, 62].map((d) => [
+      `r19: a cut inside an escape, the read window's end at a surrogate pair (${d} letters before it)`,
+      `abC${"D".repeat(d)}😀EFGH`,
+      "ab\\u00",
+      `43${"D".repeat(d)}😀EFGH 끝`,
+    ]),
+    ...[61, 62, 63].map((d) => [
+      `r19: a raw surrogate pair cut, the read window's end at another one (${d} letters before it)`,
+      `ab😀${"C".repeat(d)}😀XYZW`,
+      "ab\ud83d",
+      `\ude00${"C".repeat(d)}😀XYZW 끝`,
+    ]),
     ["r14: split inside an escaped surrogate pair", "ab😀CDEFGHIJKL", "ab\\ud83d", "\\ude00CDEFGHIJKL 끝"],
     ["r14: the answer inside one written character (percent bytes)", "abcdefg😀", "abcdefg%F", "0%9F%98%80"],
     [

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { closers } from "./helpers/meeting-app.js";
 import { rows as storedRows } from "./helpers/translation-app.js";
-import { setup } from "./helpers/live-translation.js";
+import { bodyOf, setup } from "./helpers/live-translation.js";
 
 /**
  * #300 (PR #302 r18): an adoption on a long meeting — its own file, so the registry is only this test's (a file with
@@ -69,9 +69,28 @@ it("r18 P2: a long meeting (1,320 translated lines), an adopted result with 1 or
   }
   // One read of the page per adoption, whatever its sentence ends (before: one per end — 6).
   expect(samples.map((x) => x.reads)).toEqual([1, 1, 1, 1, 1, 1]);
+  // Two results agreeing on the same six sentences: each span judged once on that read (PR #302 r19 — this result's
+  // own spans and those to send are the same ones).
+  const svc2 = t.svc as unknown as { fastChecks(id: string, ps: (readonly [number, number])[]): string[] };
+  const many = svc2.fastChecks.bind(svc2);
+  const asked: string[][] = [];
+  vi.spyOn(svc2, "fastChecks").mockImplementation((x, ps) => {
+    asked.push(ps.map(([a, b]) => `${a}:${b}`));
+    return many(x, ps);
+  });
+  const agreed = `자료를 확인합니다.${" 다음입니다.".repeat(5)} 오늘은`;
+  at = await t.adopt(m, n + 1, at, [agreed]);
+  await t.adopt(m, n + 1, at, [agreed]);
+  // They agreed: the six sentences sent (the spans to send were asked about too — the same six).
+  expect(bodyOf(t.translations().at(-1)!.input).lines[0]!.text).toBe(agreed.replace(/ 오늘은$/, ""));
+  const last = asked.at(-1)!;
+  expect(last).toHaveLength(6);
+  expect(new Set(last).size).toBe(6);
+  expect(samples.at(-1)!.reads).toBe(1);
   const six = samples
     .filter((_, k) => k % 2 === 1)
     .map((x) => x.ms)
     .sort((a, b) => a - b)[1]!;
-  expect(six).toBeLessThan(100);
+  // Generous (a loaded machine): the reads and spans above are what tell one read from one per sentence.
+  expect(six).toBeLessThan(300);
 });

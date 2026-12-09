@@ -1821,6 +1821,8 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
         }
         if (isSpecial(w.v.charCodeAt(p))) break;
         const cp = w.v.codePointAt(p)!;
+        // A lone high surrogate at the end of what is read (the text's end): `matchAt` says how far it goes.
+        if (cp >= 0xd800 && cp <= 0xdbff && p + 1 === w.v.length) break;
         if (cp !== cps[k]) return false;
         p += cp > 0xffff ? 2 : 1;
       }
@@ -1833,7 +1835,10 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
      * on its first `WINDOW` characters (PR #302 r18: not the whole text again for every cut; a text alike to the value
      * that far is worth it, the masking itself deciding), the passes built counted as work.
      */
-    const head0 = n > WINDOW ? text.slice(0, WINDOW) : text;
+    // Cut where a character ends (never inside a surrogate pair — PR #302 r19): matched to its end, the matcher says
+    // the text ends inside the value (PARTIAL), and the masking itself decides on the whole text.
+    const cutAt = n > WINDOW && /[\ud800-\udbff]/.test(text[WINDOW - 1]!) ? WINDOW + 1 : WINDOW;
+    const head0 = n > cutAt ? text.slice(0, cutAt) : text;
     const worth = (j: number, cut: string) => {
       const ps = passes(cut + head0);
       work.left -= ps.length * (cut.length + head0.length);

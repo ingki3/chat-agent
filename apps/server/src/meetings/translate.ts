@@ -2217,14 +2217,23 @@ export class MeetingTranslator {
     ps: readonly (readonly [number, number])[],
     adopting = false,
   ): FastVerdict[] {
+    // Each span once (PR #302 r19: two results agreeing on the same sentences ask about the same spans twice).
+    const key = ([a, b]: readonly [number, number]) => `${a}:${b}`;
+    const at = new Map<string, number>();
+    const once: (readonly [number, number])[] = [];
+    for (const p of ps)
+      if (!at.has(key(p))) {
+        at.set(key(p), once.length);
+        once.push(p);
+      }
     const vs = this.host.fastChecks
-      ? this.host.fastChecks(meetingId, ps)
-      : ps.map((p) => this.host.fastCheck?.(meetingId, { p }) ?? "clean");
-    if (vs.length !== ps.length || vs.includes("unread")) {
+      ? this.host.fastChecks(meetingId, once)
+      : once.map((p) => this.host.fastCheck?.(meetingId, { p }) ?? "clean");
+    if (vs.length !== once.length || vs.includes("unread")) {
       if (adopting) throw new Error("meeting page unread");
       return ps.map(() => "dirty");
     }
-    return vs as FastVerdict[];
+    return ps.map((p) => vs[at.get(key(p))!] as FastVerdict);
   }
 
   private fast(meetingId: string, o: FastCheck, adopting = false): FastVerdict {
