@@ -1284,6 +1284,10 @@ export class MeetingService {
           return undefined;
         });
         const texts = slots.map((x) => x.get());
+        // Every cell asked about is on the page (its slot there, the span inside it) — else not clean (PR #302 r16).
+        const at = (kind: number) => slots.findIndex((x) => x.kind === kind);
+        if (c.p && (at(3) < 0 || texts[at(3)]!.length < c.p[1])) return "dirty";
+        if (c.translation && at(4) < 0) return "dirty";
         const reg = this.o.registry ?? knownSecrets;
         // The page's own masking first (`maskReturned`, as it is shown): a cell of what is marked masked — dirty; then
         // what it cannot see (JSON forms, a beginning at an end) by `judgeCells`.
@@ -1441,11 +1445,20 @@ export class MeetingService {
 
   /** #300 (RQ2): the provisional translation's one check — the page as the stream shows it now (`readTranscript`). */
   private fastCheck(conversationId: string, c: FastCheck): FastVerdict {
-    const tail = this.liveTails.get(conversationId);
-    const provisional = tail ? meetingProvisionalText(this.provisionalLines(conversationId).lines) : "";
-    return (
-      this.readTranscript(conversationId, undefined, { provisional, tail, check: c })?.verdict ?? "dirty"
-    );
+    // Fails closed (PR #302 r16): a page it cannot read — the meeting's state unread (`provisionalLines` then gives
+    // none), another tail, an exception — is never clean; what is judged must be on it.
+    try {
+      const tail = this.liveTails.get(conversationId);
+      const live = this.provisionalLines(conversationId);
+      if ((c.p || c.translation) && (!tail || live.tail !== tail || !live.lines.length)) return "dirty";
+      const provisional = tail ? meetingProvisionalText(live.lines) : "";
+      if (c.p && !(c.p[0] >= 0 && c.p[0] <= c.p[1] && c.p[1] <= provisional.length)) return "dirty";
+      return (
+        this.readTranscript(conversationId, undefined, { provisional, tail, check: c })?.verdict ?? "dirty"
+      );
+    } catch {
+      return "dirty";
+    }
   }
 
   /**

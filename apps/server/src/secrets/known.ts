@@ -1671,11 +1671,16 @@ function prunePieceIndexes(values: readonly string[]): void {
   for (const v of pieceIndexes.keys()) if (!keep.has(v)) pieceIndexes.delete(v);
 }
 
-/** `unitForms` of a code point with each lower-cased, kept for the most recent code points (oldest out first). */
+/** `unitForms` of a code point with each lower-cased, kept for the code points used most recently (LRU). */
 const unitCache = new Map<number, [string, string][]>();
 function unitsOf(cp: number, work: Work): [string, string][] {
   let f = unitCache.get(cp);
-  if (f) return f;
+  if (f) {
+    // Least recently used out first: a hit moves to the end.
+    unitCache.delete(cp);
+    unitCache.set(cp, f);
+    return f;
+  }
   f = unitForms(cp).map((e) => [e, e.replace(/[A-Z]/g, (c) => c.toLowerCase())]);
   work.left -= 16 * f.length;
   if (unitCache.size >= 4096) unitCache.delete(unitCache.keys().next().value!);
@@ -1804,7 +1809,12 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
      */
     const goes = (w: Pass, j: number, cut = 0) => {
       // The characters before the first `%`, `\\` or `+` can only be themselves (`forms`): compared first, no matcher.
+      // Each character compared is work (PR #302 r16: a long text alike far into the value, at many places).
       for (let p = 0, k = j; p < w.v.length && k < cps.length; k++) {
+        if (--work.left < 0) {
+          exhausted = true;
+          return false;
+        }
         if (isSpecial(w.v.charCodeAt(p))) break;
         const cp = w.v.codePointAt(p)!;
         if (cp !== cps[k]) return false;

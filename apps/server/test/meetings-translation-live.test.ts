@@ -1588,6 +1588,36 @@ describe("PR #302 r13 (A)", () => {
     expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
   });
 
+  it("r16 P1: the meeting's state unread at the last check after the session opened (the page without its provisional slot): never clean — nothing sent", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    const svc = t.svc as unknown as {
+      fastCheck(id: string, c: unknown): string;
+      get(id: string): unknown;
+    };
+    const check = svc.fastCheck.bind(svc);
+    const original = t.rt.start.bind(t.rt);
+    let injected = false;
+    let verdict: string | undefined;
+    vi.spyOn(t.rt, "start").mockImplementation(async (ctx) => {
+      const s = await original(ctx);
+      if (ctx.model === MEETING_TRANSLATION_MODEL)
+        vi.spyOn(svc, "fastCheck").mockImplementationOnce((id, c) => {
+          vi.spyOn(svc, "get").mockImplementationOnce(() => {
+            injected = true;
+            throw new Error("synthetic temporary read error");
+          });
+          return (verdict = check(id, c));
+        });
+      return s;
+    });
+    await t.results(m, 1, 3, ["공개 안건입니다. 오늘"], ["공개 안건입니다. 오늘은"]);
+    expect(injected).toBe(true);
+    expect(verdict).toBe("dirty");
+    expect(t.translations()).toHaveLength(0);
+  });
+
   it("r15 P2: an answer shown, then an adoption that cannot be judged (its targets read throws): the answer withdrawn — not shown again without a new call", async () => {
     const t = await setup();
     const m = await t.make({ targetLang: "en" });
@@ -1721,6 +1751,11 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     }
     expect(ms.sort((a, b) => a - b)[3]!, text).toBeLessThan(bound);
   };
+
+  it("r16 P2: a 16,384-character value, a 2,000-character plain answer alike to it until its end — quick (each character compared counted)", () => {
+    register("연".repeat(16_383) + "결");
+    quick(`${"연".repeat(1999)}.`);
+  });
 
   it("r15 P2: 16,384 different CJK characters registered, an 8-digit answer — quick (forms and places counted in the work)", () => {
     register(Array.from({ length: 16_384 }, (_, k) => String.fromCodePoint(0x4e00 + k)).join(""));
