@@ -1295,8 +1295,13 @@ export class MeetingService {
         const whole = (t: string) =>
           knownMasks(t, { all: true, registry: reg }).length > 0 ||
           knownMasks(esc(t), { all: true, registry: reg }).length > 0;
-        // A cell beside them the display masking hides something of (now, or already: a `[숨김]` in it): dirty too.
-        const hidden = (n: number) => shownNow[n] !== texts[n] || texts[n]!.includes(KNOWN_PLACEHOLDER);
+        // A cell beside them a masking hides something of — this read's display masking (`shownNow`: every cell a range
+        // touches, not only the one its marker is in), the held words' own (`touched`: a range from the line's stored
+        // words, its marker there), or one before (a `[숨김]` in it): dirty too (PR #302 r12, r13).
+        const hidden = (n: number) =>
+          shownNow[n] !== texts[n] ||
+          read.touched.has(`${slots[n]!.kind}:${slots[n]!.seq}.${slots[n]!.index}`) ||
+          texts[n]!.includes(KNOWN_PLACEHOLDER);
         for (const [i, mk] of marks.entries())
           if (mk)
             for (const n of [i - 1, i + 1])
@@ -1345,6 +1350,11 @@ export class MeetingService {
         clean: string[];
         liveTail: { seq: number; index: number; text: string }[];
         provisional: string;
+        /**
+         * #300 (PR #302 r13): the cells this read's masking hid something of (`0:seq.index` a stored segment's words,
+         * `1:seq.index` its held words) — a range that began in a cell before them too (the marker is only there).
+         */
+        touched: Set<string>;
       }
     | undefined {
     const m = this.get(conversationId);
@@ -1371,12 +1381,24 @@ export class MeetingService {
     const liveTail = rendered.flatMap((w) =>
       seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
     );
+    const touched = new Set<string>();
+    rendered.forEach((w, i) => {
+      if (seqOf.has(w.rowId) && w.text !== masked.held?.parts[i]?.raw)
+        touched.add(`1:${seqOf.get(w.rowId)!}.${w.index}`);
+    });
+    let k = 0;
+    for (const r of rows)
+      for (const [index] of (r.segments ?? []).entries()) {
+        if (masked.stored[k] !== all[k]!.text) touched.add(`0:${r.seq}.${index}`);
+        k++;
+      }
     return {
       m,
       rows,
       clean: masked.stored,
       liveTail,
       provisional: shown,
+      touched,
     };
   }
 

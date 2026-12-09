@@ -2059,6 +2059,11 @@ export class MeetingTranslator {
     // What is translated, and what a call under way reaches, must still be in the source and still end a sentence
     // there (a sentence end the ASR took back — `예시. 다음` → `예시.한국` — withdraws it).
     const text = sourceOf(src);
+    // The result before is this one's pair only once this one is judged: a failure on the way (its page unread) leaves
+    // none — the next adopted result starts a new pair (PR #302 r13: never two results apart agreed on).
+    const prev = st.prev;
+    st.prev = undefined;
+    st.want = "";
     const holds = (prefix: string) => !prefix || this.liveHolds(src, prefix);
     if (!holds(st.covered)) this.liveWithdraw(meetingId, st);
     if (st.job && !holds(st.job.want)) this.liveStop(st);
@@ -2078,7 +2083,6 @@ export class MeetingTranslator {
     if (ownStart !== undefined)
       for (const e of ownEnds)
         if (e > ownStart) judged.set(e, { start: ownStart, verdict: check(ownStart, e) });
-    const prev = st.prev;
     st.prev = { src, judged };
     st.want = "";
     const agree = !!prev;

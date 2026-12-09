@@ -1512,6 +1512,68 @@ describe("PR #302 r12 (A)", () => {
   });
 });
 
+describe("PR #302 r13 (A)", () => {
+  it("P2: a masking range from a line's stored words into its held words right before the provisional text (the marker only in the stored ones): nothing sent", async () => {
+    register("ZQ7BOUNDARYVALUE");
+    // The last 128 characters are held: the value crosses from the stored words into them.
+    const line = `${"가".repeat(30)} ZQ7BOUNDARYVALUE ${"나".repeat(120)}`;
+    const t = await setup({ script: { texts: { 100: line } } });
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    await t.tick();
+    await t.results(m, 2, 3, ["회의 시작. 오늘"], ["회의 시작. 오늘은"]);
+    const tr = t.svc.snapshot(m.conversation.id, { provisional: true })!.transcript;
+    expect(JSON.stringify(tr.pieces)).toContain("[숨김]");
+    expect(JSON.stringify(tr.liveTail)).not.toContain("[숨김]");
+    expect(JSON.stringify(tr.liveTail)).not.toContain("VALUE");
+    expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
+  });
+
+  it("P2: a display-order masking range from the line before's translation into the held words right before the provisional text: nothing sent", async () => {
+    register("ZQ7DISPLAYVAL");
+    // Line 2 is all held (128 code units); line 1 stored and translated, its translation ending with the value's start.
+    const line2 = `PLAYVAL ${"나".repeat(120)}`;
+    expect(line2).toHaveLength(128);
+    const t = await setup({
+      script: { texts: { 100: `첫 안건 ${"가".repeat(100)}`, 200: line2 } },
+      hook: (x) =>
+        bodyOf(x).lines.some((l) => l.id === "1.0") ? answerWith(x, "Summary ZQ7DIS") : undefined,
+    });
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.upload(m, 2, piece(SPEECH(200)));
+    await t.idle();
+    await t.speak(m, 3, 0, 3);
+    t.live.st.next = () => ["준비"];
+    await t.tick();
+    await t.results(m, 3, 3, ["회의 시작. 오늘"], ["회의 시작. 오늘은"]);
+    const tr = t.svc.snapshot(m.conversation.id, { provisional: true })!.transcript;
+    expect(JSON.stringify(tr.pieces)).toContain("Summary [숨김]");
+    expect(JSON.stringify(tr.liveTail)).not.toContain("PLAYVAL");
+    expect(JSON.stringify(tr.liveTail)).not.toContain("[숨김]");
+    expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
+  });
+
+  it("P2: an adoption whose page check throws: the results on its two sides are no pair — nothing sent", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    let at = await t.results(m, 1, 3, ["계획입니다. 오늘"]);
+    const svc = t.svc as unknown as { fastCheck(id: string, c: unknown): string };
+    vi.spyOn(svc, "fastCheck").mockImplementationOnce(() => {
+      throw new Error("synthetic read failure");
+    });
+    at = await t.results(m, 1, at, ["예산입니다. 내일"]);
+    await t.results(m, 1, at, ["계획입니다. 오늘 다시"]);
+    expect(t.translations()).toEqual([]);
+  });
+});
+
 describe("RP1, RQ2: the provisional translation's checks", () => {
   const fields = (f: string[]) => fieldsClean(f, knownSecrets);
   const judge = (texts: string[], marks: ([number, number] | undefined)[]) =>
@@ -1542,12 +1604,60 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     knownMasks(front + answer, { all: true, tail: true, registry: knownSecrets }).some(
       ([a, b]) => Math.min(b, front.length + answer.length) - Math.max(a, front.length) >= 8,
     );
+  it.each([
+    // [what, the value, the earlier line's translation, the answer]
+    ["raw", "NORTHNORTHPOINT", "NORTH", "NORTHPOINT 다음"],
+    ["a cut-off value (the answer ends inside it)", "NORTHNORTHPOINTXYZ", "NORTH", "NORTHPOINT"],
+    ["partly percent-encoded, a `%` later", "NORTHNORTHPOINT", "NORTH", "NORT%48POINT 다음 50% 증가"],
+    ["a JSON escape", 'ab"CDEFGHIJKLMN', 'ab"', "\\u0043DEFGHIJKLMN 끝"],
+    ["form encoding (`+` for a space)", "ABCD EFGH IJKL", "ABCD", "+EFGH+IJKL 끝"],
+    ["an octal escape", "OCTALVALUE1234", "OCTA", "\\114VALUE1234 끝"],
+    ["an escaped percent-encoding", "NORTHNORTHPOINT", "NORTH", "\\u00254EORTHPOINT 끝"],
+    ["the answer ending inside an escape", "NORTHNORTHPOINT", "NORTH", "NORTHPO\\u00"],
+    ["a percent-encoded JSON escape", 'ab"CDEFGHIJKLMN', 'ab"', "%5Cu0043DEFGHIJKLMN 끝"],
+    [
+      "UTF-8 hex in groups (spaces taken out, as the scan does)",
+      "HEXVALUE12345678",
+      Buffer.from("HEXV").toString("hex"),
+      `${Buffer.from("ALUE12345678").toString("hex").match(/.{4}/g)!.join(" ")} 끝`,
+    ],
+    [
+      "UTF-8 hex in a mix of cases",
+      "HEXVALUE12345678",
+      Buffer.from("HEXV").toString("hex"),
+      `${Buffer.from("ALUE12345678")
+        .toString("hex")
+        .replace(/[a-f]/g, (c, k: number) => (k % 2 ? c.toUpperCase() : c))} 끝`,
+    ],
+    [
+      "base64",
+      "BASE64VALUE-ABCDEFGHIJKL",
+      Buffer.from("BASE64VALUE-ABCDEFGHIJKL").toString("base64").slice(0, 8),
+      `${Buffer.from("BASE64VALUE-ABCDEFGHIJKL").toString("base64").slice(8)} 끝`,
+    ],
+  ])(
+    "r13: %s — the confirmed masking hides 8 characters or more of the answer ⇒ held",
+    (_what, value, front, answer) => {
+      register(value);
+      expect(confirmedHides(front, answer)).toBe(true);
+      expect(knownPieceAtStart(answer, knownSecrets)).toBe(true);
+    },
+  );
+
   it("r12: a partly percent-encoded piece with a `%` later in the sentence — the confirmed masking hides it, so it is held", () => {
     register("NORTHNORTHPOINT");
     // Partly encoded (one character), a `%` later in the sentence: only its own `%XX` decoded shows the piece.
     const answer = "NORT%48POINT 다음 50% 증가";
     expect(confirmedHides("NORTH", answer)).toBe(true);
     expect(knownPieceAtStart(answer, knownSecrets)).toBe(true);
+  });
+
+  it("r13: a middle piece of a value (8 characters on) whose rest may come in a later answer — held; a plain answer is not", () => {
+    register("NORTHNORTHPOINTXYZ");
+    expect(knownPieceAtStart("NORTHPOINT 다음", knownSecrets)).toBe(true);
+    expect(knownPieceAtStart("NORTHPOI", knownSecrets)).toBe(true);
+    expect(knownPieceAtStart("NORTHPO 다음 안건", knownSecrets)).toBe(false);
+    expect(knownPieceAtStart("The meeting starts now.", knownSecrets)).toBe(false);
   });
   it("r12: the earlier line and the answer making a value's start, the answer ending there (a cut-off value) — held", () => {
     register("NORTHNORTHPOINTXYZ");

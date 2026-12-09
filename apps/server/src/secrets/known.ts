@@ -1607,42 +1607,55 @@ export function knownSafeEnd(text: string, registry: KnownSecrets = knownSecrets
 }
 
 /**
- * #300 (PR #302 r11, r12): whether a text begins with a piece of a known value — its first `TAIL_MIN` characters (and
- * so any longer start of it) found inside the value as the scan reads values: raw, JSON-escaped, percent-encoded (either
- * hex case), hex of its UTF-8 bytes or base64 (both alphabets, every alignment). The text's own start is read raw,
- * JSON-escaped and with its `%XX` runs decoded where they decode (never the whole text: a later `%` cannot hide it). A
- * text placed after one still to come (a translation not given yet) may make a value — whole, or a cut-off one the
- * stored translations' masking hides — with it. Shorter pieces are not looked for (the cut-off threshold — #303).
+ * #300 (PR #302 r11–r13): whether a text begins with a piece of a known value, 8 characters (`TAIL_MIN`) of the text
+ * or more — read as the scan reads it, with the scan's own functions: on each of its passes (the text, its
+ * `percentDecoded` and `escapeDecoded` views), `matchAt` from the text's start against the value from each of its
+ * characters on (every form `forms` knows: raw, `+`, percent bytes in either case, every backslash escape), and the
+ * `stripped` view's start inside the value's UTF-8 hex (lower-cased: any mix of cases) or base64 cores
+ * (`encodedLiterals`) — JSON's escapes among the forms. A text placed after one still to come (a translation not
+ * given yet) may make a value with it — whole, or a cut-off one the stored translations' masking hides (8 characters on
+ * the text's side). Shorter pieces are not looked for (#303). The work running out counts as found.
  */
 export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSecrets): boolean {
-  const esc = (t: string) => JSON.stringify(t).slice(1, -1);
-  const decoded = text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
-    try {
-      return decodeURIComponent(run);
-    } catch {
-      return run;
-    }
-  });
-  const heads = new Set(
-    [text, esc(text), decoded, decoded.replace(/\+/g, " ")]
-      .filter((t) => t.length >= TAIL_MIN)
-      .map((t) => t.slice(0, TAIL_MIN)),
-  );
-  if (!heads.size) return false;
-  const pct = (v: string, upper: boolean) => {
-    const out = [...Buffer.from(v, "utf8")].map((b) => `%${b.toString(16).padStart(2, "0")}`).join("");
-    return upper ? out.toUpperCase() : out;
+  const values = registry.list();
+  if (!values.length || text.length < TAIL_MIN) return false;
+  const whole = (t: string): View => {
+    const out = new ViewBuilder(t.length);
+    out.slice(t, 0, t.length);
+    return out.done();
   };
-  for (const v of registry.list()) {
-    const forms = [
-      v,
-      esc(v),
-      pct(v, true),
-      pct(v, false),
-      Buffer.from(v, "utf8").toString("hex"),
-      ...encodedLiterals(v),
-    ];
-    for (const f of forms) for (const h of heads) if (f.includes(h)) return true;
+  /** How much of the text the view's first `k` characters stand for. */
+  const covers = (view: View, k: number) => (k > 0 ? view.end[Math.min(k, view.v.length) - 1]! : 0);
+  /** The shortest start of the view standing for `TAIL_MIN` characters of the text (undefined: too short). */
+  const head = (view: View): string | undefined => {
+    for (let d = 0; d < view.v.length; d++) if (view.end[d]! >= TAIL_MIN) return view.v.slice(0, d + 1);
+    return undefined;
+  };
+  const passes: View[] = [whole(text), percentDecoded(text), escapeDecoded(text)];
+  for (const v of values) {
+    const cps = [...v].map((c) => c.codePointAt(0)!);
+    const work: Work = { left: 64 * text.length + 65_536 };
+    for (const view of passes) {
+      // Characters, from any character of the value on: the start of the text is that part of it as far as it goes
+      // (`reach` — its rest may come after it, in a later answer), to the value's end, or to the text's end.
+      for (let k = 0; k < cps.length; k++) {
+        const r = matchAt(view.v, 0, cps.slice(k), work);
+        if (r.end === EXHAUSTED) return true;
+        const upTo = r.end >= 0 ? r.end : r.end === PARTIAL ? view.v.length : r.reach;
+        if (covers(view, upTo) >= TAIL_MIN) return true;
+      }
+      // Hex and base64, in the stripped view (as the scan finds them).
+      const st = stripped(view.v);
+      const h = head({ v: st.v, start: st.start, end: st.end.map((e) => covers(view, e)) });
+      if (!h) continue;
+      if (
+        Buffer.from(v, "utf8")
+          .toString("hex")
+          .includes(h.replace(/[A-F]/g, (c) => c.toLowerCase()))
+      )
+        return true;
+      if (encodedLiterals(v).some((c) => c.includes(h))) return true;
+    }
   }
   return false;
 }
