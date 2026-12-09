@@ -32,6 +32,7 @@ import {
   knownMasks,
   knownSafeEnd,
   knownPieceAtStart,
+  TAIL_MIN,
   type KnownSecrets,
 } from "../secrets/known.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
@@ -2032,6 +2033,17 @@ export class MeetingTranslator {
    * the translation; another target, pin, boundary or tail generation starts over.
    */
   liveAdopted(meetingId: string): void {
+    try {
+      this.liveAdopt(meetingId);
+    } catch (e) {
+      // An adopted result that could not be judged (a read failed): what was translated is no longer known to hold —
+      // its answer withdrawn and a call under way stopped (PR #302 r15); the next adopted result starts over.
+      this.liveReset(meetingId);
+      throw e;
+    }
+  }
+
+  private liveAdopt(meetingId: string): void {
     if (this.closed) return;
     // The result before is this one's pair only once this one is judged: taken out before anything is read, so a
     // failure on the way (the meeting, its targets, its source or its page unread) leaves none — the next adopted
@@ -2242,7 +2254,8 @@ export class MeetingTranslator {
     // r11, r12) — then kept hidden till it is final.
     const wait = this.waiting(m!, this.host.lines(meetingId) ?? []);
     if (wait === "confirmed") return undefined;
-    if (wait === "held" && knownPieceAtStart(shown, this.host.registry)) return undefined;
+    if (wait === "held" && (encodedStart(shown) || knownPieceAtStart(shown, this.host.registry)))
+      return undefined;
     return shown;
   }
 
@@ -2489,6 +2502,16 @@ export class MeetingTranslator {
  * value (whole, cut off from 8 characters on, or begun at the end — any length) touching one, or one begun where the
  * marks end (the page cut there); `hold` — only a beginning at the page's end, past every mark; else `clean`.
  */
+/**
+ * #300 (PR #302 r15, user decision): an answer whose first `TAIL_MIN` code units are all of an encoding's alphabet
+ * (hex, base64 of both kinds, percent bytes, escapes) — after held lines only, it stays hidden without the exact check
+ * (`knownPieceAtStart`): their translation still to come may end inside a value written that way, which the confirmed
+ * masking would hide with the answer's start. Rarer forms of a split at the line boundary — #297.
+ */
+export function encodedStart(text: string): boolean {
+  return text.length >= TAIL_MIN && /^[A-Za-z0-9+/=_\-%\\{}]+$/.test(text.slice(0, TAIL_MIN));
+}
+
 export function judgeCells(
   texts: readonly string[],
   marks: readonly (readonly [number, number] | undefined)[],

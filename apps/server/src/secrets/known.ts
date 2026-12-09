@@ -27,7 +27,7 @@ export const MIN_KNOWN_LENGTH = 8;
 export const MAX_KNOWN_LENGTH = 16_384;
 const MAX_PIECES = 64;
 /** A partial match this long (secret characters) at the very end of a finished text is masked too. */
-const TAIL_MIN = 8;
+export const TAIL_MIN = 8;
 /** Backslash runs longer than this are not read as one escape (keeps the scan linear). */
 const MAX_BACKSLASH_RUN = 16;
 /**
@@ -1606,8 +1606,45 @@ export function knownSafeEnd(text: string, registry: KnownSecrets = knownSecrets
   return Math.max(0, Math.min(cut, text.length));
 }
 
-/** A registered value as `knownPieceAtStart` looks into it (cached by value: the registry rarely changes). */
-type PieceIndex = { cps: number[]; off: Int32Array; at: Map<number, number[]>; hex: string; cores: string[] };
+/**
+ * A registered value as `knownPieceAtStart` looks into it — kept while the value is registered (the cache drops only
+ * values no longer registered, never a whole full cache: PR #302 r15).
+ */
+type PieceIndex = {
+  cps: number[];
+  off: Int32Array;
+  at: Map<number, number[]>;
+  hex: string;
+  cores: string[];
+  /** Every 4 characters of `hex` and `cores` hashed into a bit set (built when first needed). */
+  grams?: Uint32Array;
+};
+
+const gram = (t: string, i: number) =>
+  Math.imul(Math.imul(Math.imul(t.charCodeAt(i), 31) + t.charCodeAt(i + 1), 31) + t.charCodeAt(i + 2), 31) +
+  t.charCodeAt(i + 3);
+
+/** Whether every 4 characters of `t` may be in the value's hex or base64 (false: none of them holds `t`). */
+function gramsMayHold(ix: PieceIndex, t: string): boolean {
+  if (!ix.grams) {
+    const lits = [ix.hex, ...ix.cores];
+    let bits = 1024;
+    while (bits < 4 * lits.reduce((a, l) => a + l.length, 0)) bits *= 2;
+    const g = new Uint32Array(bits / 32);
+    for (const l of lits)
+      for (let i = 0; i + 4 <= l.length; i++) {
+        const h = gram(l, i) & (bits - 1);
+        g[h >>> 5]! |= 1 << (h & 31);
+      }
+    ix.grams = g;
+  }
+  const mask = ix.grams.length * 32 - 1;
+  for (let i = 0; i + 4 <= t.length; i++) {
+    const h = gram(t, i) & mask;
+    if (!(ix.grams[h >>> 5]! & (1 << (h & 31)))) return false;
+  }
+  return true;
+}
 const pieceIndexes = new Map<string, PieceIndex>();
 
 function pieceIndex(v: string): PieceIndex {
@@ -1623,9 +1660,27 @@ function pieceIndex(v: string): PieceIndex {
     else at.set(cp, [j]);
   }
   ix = { cps, off, at, hex: Buffer.from(v, "utf8").toString("hex"), cores: encodedLiterals(v) };
-  if (pieceIndexes.size >= 64) pieceIndexes.clear();
   pieceIndexes.set(v, ix);
   return ix;
+}
+
+/** Drops the indexes of values no longer registered (once the cache holds more than the registry). */
+function prunePieceIndexes(values: readonly string[]): void {
+  if (pieceIndexes.size <= values.length) return;
+  const keep = new Set(values);
+  for (const v of pieceIndexes.keys()) if (!keep.has(v)) pieceIndexes.delete(v);
+}
+
+/** `unitForms` of a code point with each lower-cased, kept for the most recent code points (oldest out first). */
+const unitCache = new Map<number, [string, string][]>();
+function unitsOf(cp: number, work: Work): [string, string][] {
+  let f = unitCache.get(cp);
+  if (f) return f;
+  f = unitForms(cp).map((e) => [e, e.replace(/[A-Z]/g, (c) => c.toLowerCase())]);
+  work.left -= 16 * f.length;
+  if (unitCache.size >= 4096) unitCache.delete(unitCache.keys().next().value!);
+  unitCache.set(cp, f);
+  return f;
 }
 
 /**
@@ -1692,7 +1747,11 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
   const values = registry.list();
   const n = text.length;
   if (!values.length || n < TAIL_MIN) return false;
+  prunePieceIndexes(values);
   let tries = 0;
+  // A budget per registered value, as much as one scan of the text takes — the matcher's steps, and every place tried
+  // and form looked at for that value (PR #302 r15): run out, the text counts as found.
+  const work: Work = { left: 0 };
   /** The confirmed masking of `before + text`: a range over `TAIL_MIN` characters of `text` or more. */
   const hides = (before: string) => {
     tries++;
@@ -1710,6 +1769,7 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
       const cp = w.codePointAt(pos)!;
       return ix.at.has(cp) ? [cp] : [];
     }
+    work.left -= ix.at.size;
     return [...ix.at.keys()].filter((cp) => {
       buf.length = 0;
       forms(w, pos, cp, buf);
@@ -1736,13 +1796,20 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
   for (const v of values) {
     const ix = pieceIndex(v);
     const { cps, off } = ix;
-    const work: Work = { left: 64 * n + 65_536 };
+    work.left = 64 * n + 65_536;
     let exhausted = false;
     /**
      * The matcher on a pass of `cut + text` from the value's j-th character: to the value's end over `TAIL_MIN`
      * characters of `text` or more, or to the text's end (`text` itself is at least that long).
      */
     const goes = (w: Pass, j: number, cut = 0) => {
+      // The characters before the first `%`, `\\` or `+` can only be themselves (`forms`): compared first, no matcher.
+      for (let p = 0, k = j; p < w.v.length && k < cps.length; k++) {
+        if (isSpecial(w.v.charCodeAt(p))) break;
+        const cp = w.v.codePointAt(p)!;
+        if (cp !== cps[k]) return false;
+        p += cp > 0xffff ? 2 : 1;
+      }
       const r = matchAt(w.v, 0, cps, work, 0, j);
       if (r.end === EXHAUSTED) exhausted = true;
       return r.end === PARTIAL || (r.end >= 0 && w.covers(r.end) - cut >= TAIL_MIN);
@@ -1754,17 +1821,10 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
       for (const cp of startsAt(ix, w.v, 0))
         for (const j of ix.at.get(cp)!) {
           if (j > 0 && goes(w, j) && hides(v.slice(0, off[j]))) return true;
-          if (exhausted || tries > TRIES) return true;
+          if (exhausted || tries > TRIES || --work.left < 0) return true;
         }
     // Inside one written character (the j-th): `text` begins with the last u characters of a way it is written (u < n,
     // the next character beginning at u), or lies inside one (u = n). The ways that fit, once per code point.
-    const forms1 = new Map<number, [string, string][]>();
-    const unitsOf = (cp: number) => {
-      let f = forms1.get(cp);
-      if (!f)
-        forms1.set(cp, (f = unitForms(cp).map((e) => [e, e.replace(/[A-Z]/g, (c) => c.toLowerCase())])));
-      return f;
-    };
     for (let u = 1; u <= Math.min(n, 48) && inUnit(lower.charCodeAt(u - 1)); u++) {
       const tail = lower.slice(0, u);
       const cuts = new Map<number, string[]>();
@@ -1772,7 +1832,9 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
         let c = cuts.get(cp);
         if (!c) {
           c = [];
-          for (const [e, el] of unitsOf(cp)) {
+          const units = unitsOf(cp, work);
+          if ((work.left -= units.length) < 0) exhausted = true;
+          for (const [e, el] of units) {
             const t = u < n ? (el.endsWith(tail) ? e.length - u : 0) : el.indexOf(tail, 1);
             if (t >= 1) c.push(e.slice(0, t));
           }
@@ -1786,11 +1848,15 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
       };
       if (u < n) {
         for (const cp1 of startsAt(ix, text, u))
-          for (const j1 of ix.at.get(cp1)!)
+          for (const j1 of ix.at.get(cp1)!) {
             if (j1 > 0 && cutsOf(cps[j1 - 1]!).length && tryAt(j1 - 1)) return true;
+            if (exhausted || --work.left < 0) return true;
+          }
       } else
-        for (const [cp, list] of ix.at)
+        for (const [cp, list] of ix.at) {
           if (cutsOf(cp).length) for (const j of list) if (tryAt(j)) return true;
+          if (exhausted || --work.left < 0) return true;
+        }
     }
     // Inside its hex (any case) or its base64: the stripped text's start found in it, on to its end or the text's.
     if (head > 0)
@@ -1799,14 +1865,15 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
         ...ix.cores.map((c) => [c, view.v] as const),
       ] as const) {
         const want = hay.slice(0, head);
+        if (!gramsMayHold(ix, want)) continue;
         for (let k = lit.indexOf(want, 1); k !== -1; k = lit.indexOf(want, k + 1)) {
           let m = head;
           while (k + m < lit.length && m < hay.length && lit[k + m] === hay[m]) m++;
           if ((k + m === lit.length || m === hay.length) && hides(lit.slice(0, k))) return true;
-          if (tries > TRIES) return true;
+          if (tries > TRIES || --work.left < 0) return true;
         }
       }
-    if (exhausted || tries > TRIES) return true;
+    if (exhausted || tries > TRIES || work.left < 0) return true;
   }
   return false;
 }

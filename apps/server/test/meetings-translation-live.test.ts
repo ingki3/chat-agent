@@ -11,6 +11,7 @@ import type { LiveAnswer, LiveWorkerFactory } from "../src/meetings/live-worker.
 import {
   agreedSentences,
   fieldsClean,
+  encodedStart,
   judgeCells,
   MeetingTranslator,
   type TranslationLimits,
@@ -1254,6 +1255,34 @@ describe("PR #302 r11 (A)", () => {
     expect(JSON.stringify(storedRows(t, id))).not.toContain("NORTHPOINT");
   });
 
+  it.each([
+    [
+      "an encoding's alphabet at its start (the rest of `\\u{0000e9}` — r15 user decision)",
+      "e9}ABCDEFGH 다음",
+      false,
+    ],
+    ["a plain English sentence", "Next point is here.", true],
+    ["a plain Korean sentence", "다음 지점입니다 끝.", true],
+  ])("r15: after a held line only, an answer with %s — shown: %s", async (_what, answer, shown) => {
+    const text = "다음 지점입니다.";
+    const t = await setup({
+      script: { texts: { 100: "앞선 방향.", 101: text } },
+      hook: (x) => answerLines(x, { "0.0": answer, "1.0": "Held line." }),
+    });
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.svc.translationIdle();
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    await t.tick();
+    await t.results(m, 2, 3, [`${text} 오늘`], [`${text} 오늘은`]);
+    expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(1);
+    expect(t.provisional(id)?.translation).toBe(shown ? answer : undefined);
+  });
+
   it("P2: a span wider than the one the result before judged (its start moved back by a commit): not sent at that adoption — at the next", async () => {
     const t = await setup({ script: { texts: { 100: "확정 앞줄." } } });
     const m = await t.make({ targetLang: "en" });
@@ -1559,6 +1588,30 @@ describe("PR #302 r13 (A)", () => {
     expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
   });
 
+  it("r15 P2: an answer shown, then an adoption that cannot be judged (its targets read throws): the answer withdrawn — not shown again without a new call", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    let at = await t.results(m, 1, 3, ["계획입니다. 오늘"], ["계획입니다. 오늘 다시"]);
+    expect(t.provisional(id)?.translation).toBe("[en] 계획입니다.");
+    const tr = (
+      t.svc as unknown as { translator: { liveAdopted(id: string): void; targets(...a: unknown[]): unknown } }
+    ).translator;
+    const adopt = tr.liveAdopted.bind(tr);
+    vi.spyOn(tr, "liveAdopted").mockImplementationOnce((x: string) => {
+      vi.spyOn(tr, "targets").mockImplementationOnce(() => {
+        throw new Error("synthetic read error");
+      });
+      return adopt(x);
+    });
+    // No read of the page in between (a read would withdraw it on its own).
+    at = await t.results(m, 1, at, ["예산입니다. 내일"]);
+    await t.results(m, 1, at, ["계획입니다. 오늘 다시"]);
+    expect(t.translations()).toHaveLength(1);
+    expect(t.provisional(id)?.translation).toBeUndefined();
+  });
+
   it("r14 P2: an adoption whose targets read throws (before its source is read): no pair across it — nothing sent", async () => {
     const t = await setup();
     const m = await t.make({ targetLang: "en" });
@@ -1619,6 +1672,79 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     expect(judge(texts, [undefined, undefined, [0, 6]])).toBe("dirty");
     // Not beside it: as before.
     expect(judge([...texts, "다른 줄"], [undefined, undefined, undefined, [0, 4]])).toBe("clean");
+  });
+
+  it.each([
+    ["a `\\u{…}` with leading zeros split inside", "caféBUDGETVALUE1", "caf\\u{0000", "e9}BUDGETVALUE1 끝"],
+    [
+      "hex percent-encoded before the split, plain after",
+      "HEXVALUE12345678",
+      [...Buffer.from("HEXV").toString("hex")].map((c) => `%${c.charCodeAt(0).toString(16)}`).join(""),
+      `${Buffer.from("ALUE12345678").toString("hex")} 끝`,
+    ],
+    [
+      "base64 percent-encoded before the split, plain after",
+      "BASE64VALUE-ABCDEFGHIJKL",
+      [...Buffer.from("BASE64VALUE-ABCDEFGHIJKL").toString("base64").slice(0, 8)]
+        .map((c) => `%${c.charCodeAt(0).toString(16)}`)
+        .join(""),
+      `${Buffer.from("BASE64VALUE-ABCDEFGHIJKL").toString("base64").slice(8)} 끝`,
+    ],
+  ])(
+    "r15: %s — the confirmed masking hides the answer's start; the alphabet rule hides it",
+    (_what, value, front, answer) => {
+      register(value);
+      expect(confirmedHides(front, answer)).toBe(true);
+      expect(encodedStart(answer)).toBe(true);
+    },
+  );
+
+  it("r15: the alphabet rule — a plain sentence is not held by it", () => {
+    for (const plain of [
+      "Meeting starts now.",
+      "회의를 시작합니다.",
+      "The 2026 plan",
+      "A budget of 2026",
+      "다음 안건입니다",
+    ])
+      expect(encodedStart(plain), plain).toBe(false);
+    for (const coded of ["0043DEFGHIJ", "%E2%82%AC끝", "\\u0041BCDE", "Zm9vYmFy 끝", "abc-_xyz=="])
+      expect(encodedStart(coded), coded).toBe(true);
+  });
+
+  const quick = (text: string, bound = 50) => {
+    const ms: number[] = [];
+    for (let k = 0; k < 7; k++) {
+      const t0 = performance.now();
+      knownPieceAtStart(text, knownSecrets);
+      ms.push(performance.now() - t0);
+    }
+    expect(ms.sort((a, b) => a - b)[3]!, text).toBeLessThan(bound);
+  };
+
+  it("r15 P2: 16,384 different CJK characters registered, an 8-digit answer — quick (forms and places counted in the work)", () => {
+    register(Array.from({ length: 16_384 }, (_, k) => String.fromCodePoint(0x4e00 + k)).join(""));
+    quick("20261209");
+    quick("20261209 회의");
+  });
+
+  it("r15 P2: 65 values of 16,384 characters registered, a plain sentence — quick (each value's index kept while it is registered)", () => {
+    for (let v = 0; v < 65; v++) {
+      let seed = v + 1;
+      register(
+        Array.from(
+          { length: 16_384 },
+          () =>
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[
+              ((seed = (seed * 1103515245 + 12345) % 2 ** 31) >>> 16) % 64
+            ],
+        ).join(""),
+      );
+    }
+    knownPieceAtStart("warm", knownSecrets);
+    knownPieceAtStart("The meeting starts now.", knownSecrets);
+    quick("The meeting starts now.");
+    quick("회의를 시작합니다.");
   });
 
   it("r14 P2: one check with a 16,384-character value stays quick (the matcher given the value and where to start, no copies)", () => {
