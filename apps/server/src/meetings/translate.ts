@@ -31,7 +31,7 @@ import {
   KNOWN_PLACEHOLDER,
   knownMasks,
   knownSafeEnd,
-  knownSuffixAtStart,
+  knownPieceAtStart,
   type KnownSecrets,
 } from "../secrets/known.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
@@ -1458,8 +1458,10 @@ export class MeetingTranslator {
     const kept = this.unsaved.get(id);
     if (kept) {
       this.saveAgain(id, kept);
-      if (this.unsaved.has(id)) return;
-      // #300 (A3, PR #302 r11): written now — the rest of its confirmed work planned at once, before any provisional call.
+      // #300 (A3, PR #302 r11, r12): the rest of its confirmed work goes on the next pass — no provisional call of the
+      // meeting before it.
+      this.pending.add(id);
+      return;
     }
     const state = `${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}:${m.translationConnectionId ?? ""}`;
     if (this.idleAt.get(id) === state) return;
@@ -2226,11 +2228,12 @@ export class MeetingTranslator {
     // translation — else it waits.
     if (this.liveJudge(meetingId, st, src, shown) !== "clean") return undefined;
     // In order: a confirmed line's translation still to come — not shown yet. Only a held line's (it comes once the
-    // line is confirmed, a commit that withdraws this first): shown unless it begins with the end of a known value
-    // (TAIL_MIN on — that translation may hold the rest: PR #302 r11) — then kept hidden till it is final.
+    // line is confirmed, a commit that withdraws this first): shown unless it begins with a piece of a known value
+    // (TAIL_MIN on, in any form the scan reads — that translation may make the value with it, whole or cut off: PR #302
+    // r11, r12) — then kept hidden till it is final.
     const wait = this.waiting(m!, this.host.lines(meetingId) ?? []);
     if (wait === "confirmed") return undefined;
-    if (wait === "held" && knownSuffixAtStart(shown, this.host.registry)) return undefined;
+    if (wait === "held" && knownPieceAtStart(shown, this.host.registry)) return undefined;
     return shown;
   }
 
@@ -2293,7 +2296,7 @@ export class MeetingTranslator {
           meetingCode: "meeting_translation_failed",
           err: e,
         });
-        this.logLive(job.meetingId, "provisional", "meeting_translation_failed", 0, started);
+        this.logLive(job.meetingId, "provisional", "meeting_translation_failed", 0, started, job.received);
       })
       .finally(() => {
         if (st.job === job) st.job = undefined;
@@ -2321,11 +2324,15 @@ export class MeetingTranslator {
     const m = this.host.get(job.meetingId);
     const ctx = m && this.liveContext(m);
     if (!m || !ctx || ctx.key !== job.state.key) return undefined;
-    // RF2 "not now" (a policy, a permission, a limit) at its send: not a failure — sent again once it passes (r11).
-    if (!ctx.verdict.access.ok) return send ? "hold" : undefined;
-    const a = ctx.verdict.access;
+    // RF2 judged with the effort it was given: "not now" (a policy, a permission, a limit — that effort not allowed
+    // for a while) at its send is not a failure — sent again later, with the effort allowed then (PR #302 r11, r12).
+    const now = this.evaluate(m, { apply: false, effort: job.access.effort });
+    if (now.state !== "active") return undefined;
+    if (!now.access.ok) return send ? "hold" : undefined;
+    const a = now.access;
     if ((a.connectionId ?? null) !== (job.access.connectionId ?? null)) return undefined;
-    if (a.model !== job.access.model || a.effort !== job.access.effort) return undefined;
+    if (a.model !== job.access.model) return undefined;
+    if (a.effort !== job.access.effort) return send ? "hold" : undefined;
     const src = this.liveSrc(job.meetingId);
     if (!src || src.tail !== job.state.tail || src.gen !== job.state.gen) return undefined;
     // The agreed span in P's own coordinates: the same words up to its end, still a sentence end, before the safe end,

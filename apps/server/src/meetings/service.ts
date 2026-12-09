@@ -1295,10 +1295,12 @@ export class MeetingService {
         const whole = (t: string) =>
           knownMasks(t, { all: true, registry: reg }).length > 0 ||
           knownMasks(esc(t), { all: true, registry: reg }).length > 0;
+        // A cell beside them the display masking hides something of (now, or already: a `[숨김]` in it): dirty too.
+        const hidden = (n: number) => shownNow[n] !== texts[n] || texts[n]!.includes(KNOWN_PLACEHOLDER);
         for (const [i, mk] of marks.entries())
           if (mk)
             for (const n of [i - 1, i + 1])
-              if (n >= 0 && n < texts.length && !marks[n] && whole(texts[n]!)) return "dirty";
+              if (n >= 0 && n < texts.length && !marks[n] && (whole(texts[n]!) || hidden(n))) return "dirty";
         const first = judgeCells(texts, marks, reg);
         // With the translation in its slot, and without it (the page then ends with the provisional text).
         const k = slots.findIndex((x) => x.kind === 4);

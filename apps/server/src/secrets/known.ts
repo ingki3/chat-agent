@@ -1607,24 +1607,43 @@ export function knownSafeEnd(text: string, registry: KnownSecrets = knownSecrets
 }
 
 /**
- * #300 (PR #302 r11): whether a text begins with the end of a known value — its last `TAIL_MIN` characters or more —
- * raw, as JSON writes it, or percent-decoded: a text placed after one still to come (a translation not given yet) may
- * complete the value with it. Shorter ends are not looked for (the same threshold as a cut-off value's — #303).
+ * #300 (PR #302 r11, r12): whether a text begins with a piece of a known value — its first `TAIL_MIN` characters (and
+ * so any longer start of it) found inside the value as the scan reads values: raw, JSON-escaped, percent-encoded (either
+ * hex case), hex of its UTF-8 bytes or base64 (both alphabets, every alignment). The text's own start is read raw,
+ * JSON-escaped and with its `%XX` runs decoded where they decode (never the whole text: a later `%` cannot hide it). A
+ * text placed after one still to come (a translation not given yet) may make a value — whole, or a cut-off one the
+ * stored translations' masking hides — with it. Shorter pieces are not looked for (the cut-off threshold — #303).
  */
-export function knownSuffixAtStart(text: string, registry: KnownSecrets = knownSecrets): boolean {
+export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSecrets): boolean {
   const esc = (t: string) => JSON.stringify(t).slice(1, -1);
-  const forms = [text, esc(text)];
-  try {
-    const d = decodeURIComponent(text);
-    if (d !== text) forms.push(d);
-  } catch {
-    // Not percent-encoded as a whole: its raw and escaped forms only.
+  const decoded = text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+  const heads = new Set(
+    [text, esc(text), decoded, decoded.replace(/\+/g, " ")]
+      .filter((t) => t.length >= TAIL_MIN)
+      .map((t) => t.slice(0, TAIL_MIN)),
+  );
+  if (!heads.size) return false;
+  const pct = (v: string, upper: boolean) => {
+    const out = [...Buffer.from(v, "utf8")].map((b) => `%${b.toString(16).padStart(2, "0")}`).join("");
+    return upper ? out.toUpperCase() : out;
+  };
+  for (const v of registry.list()) {
+    const forms = [
+      v,
+      esc(v),
+      pct(v, true),
+      pct(v, false),
+      Buffer.from(v, "utf8").toString("hex"),
+      ...encodedLiterals(v),
+    ];
+    for (const f of forms) for (const h of heads) if (f.includes(h)) return true;
   }
-  for (const value of registry.list())
-    for (const v of [value, esc(value)])
-      for (const f of forms)
-        for (let j = Math.min(v.length, f.length); j >= TAIL_MIN; j--)
-          if (f.startsWith(v.slice(v.length - j))) return true;
   return false;
 }
 

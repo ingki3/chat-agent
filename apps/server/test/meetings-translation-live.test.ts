@@ -17,7 +17,7 @@ import {
 } from "../src/meetings/translate.js";
 import { defaultScript, FakeRuntime, releaseGate, typedText, type FakeStep } from "../src/runtime/fake.js";
 import type { ModelCapability } from "../src/runtime/adapter.js";
-import { knownSecrets, knownSuffixAtStart } from "../src/secrets/known.js";
+import { knownMasks, knownPieceAtStart, knownSecrets } from "../src/secrets/known.js";
 import { closers, piece, SPEECH, start, WRITE, type Script } from "./helpers/meeting-app.js";
 import { shownText } from "../../web/test/helpers/transcript-text.js";
 import { answerWith as answerLines, rows as storedRows } from "./helpers/translation-app.js";
@@ -1340,7 +1340,7 @@ describe("PR #302 r11 (A)", () => {
     expect(t.translations().map((x) => bodyOf(x.input).lines[0]!.text)).toEqual(["회의 시작."]);
   });
 
-  it("P2: a confirmed answer's write tried again on a pass: the rest of the confirmed work goes before the provisional call", async () => {
+  it("P2: a confirmed answer's write tried again on a pass: no provisional call on that pass — the rest of the confirmed work goes first (on the next passes, as #287)", async () => {
     const t = await setup({
       concurrent: 1,
       limits: { lines: 1, backoffMs: 60_000 },
@@ -1372,8 +1372,14 @@ describe("PR #302 r11 (A)", () => {
     expect(ids()).toEqual(["1.0"]);
     t.db.$client.exec("DROP TRIGGER r11_fail");
     t.clock.t += 120_000;
+    // The pass that writes it again: no provisional call; the next passes send the rest of the confirmed lines first.
     await t.svc.translationIdle();
-    expect(ids().slice(0, 2)).toEqual(["1.0", "2.0"]);
+    expect(ids()).toEqual(["1.0"]);
+    for (let k = 0; k < 6; k++) {
+      t.svc.wake();
+      await t.svc.translationIdle();
+    }
+    expect(ids()).toEqual(["1.0", "2.0", "2.1", "3.0", "0.0"]);
   });
 
   it("P3: the reception delay ends when the answer's stream does (the session's clean-up after it not counted)", async () => {
@@ -1407,6 +1413,105 @@ describe("PR #302 r11 (A)", () => {
   });
 });
 
+describe("PR #302 r12 (A)", () => {
+  it("P2: the held words right before the provisional text holding a value whole (masked on the page already): nothing sent", async () => {
+    register("ZQ7NEIGHBOR");
+    const t = await setup({ script: { texts: { 100: "일정 ZQ7NEIGHBOR 종료" } } });
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    await t.upload(m, 1, piece(SPEECH(100)));
+    await t.idle();
+    await t.speak(m, 2, 0, 3);
+    t.live.st.next = () => ["준비"];
+    await t.tick();
+    await t.results(m, 2, 3, ["회의 시작. 오늘"], ["회의 시작. 오늘은"]);
+    expect(
+      JSON.stringify(t.svc.snapshot(m.conversation.id, { provisional: true })!.transcript.liveTail),
+    ).toContain("[숨김]");
+    expect(t.translations().filter((x) => bodyOf(x.input).lines[0]!.id === "0.0")).toHaveLength(0);
+  });
+
+  it("P2: the effort it was given not allowed for a while once the session opened: not a failure — the same sentence goes later", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    const policy = (efforts: "all" | string[]) =>
+      t.api(t.f.cookies.admin, "PUT", `/api/admin/users/${t.f.users.owner.id}/runtime-policies`, {
+        items: [
+          {
+            runtime: "claude-code",
+            allowed: true,
+            models: "all",
+            efforts,
+            allowPersonal: true,
+            allowShared: true,
+          },
+        ],
+      });
+    const original = t.rt.start.bind(t.rt);
+    const began = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let first = true;
+    vi.spyOn(t.rt, "start").mockImplementation(async (ctx) => {
+      if (ctx.model === MEETING_TRANSLATION_MODEL && first) {
+        first = false;
+        began.resolve();
+        await gate.promise;
+      }
+      return original(ctx);
+    });
+    let at = await t.adopt(m, 1, 3, ["회의 시작. 오늘"]);
+    at = await t.adopt(m, 1, at, ["회의 시작. 오늘 안건"]);
+    await began.promise;
+    // Its effort (low) not allowed now; another one is.
+    expect((await policy(["medium"])).statusCode).toBe(200);
+    gate.resolve();
+    await t.svc.translationIdle();
+    expect(t.translations()).toHaveLength(0);
+    expect((await policy("all")).statusCode).toBe(200);
+    await t.results(m, 1, at, ["회의 시작. 오늘 재개"], ["회의 시작. 오늘 재개 중"]);
+    expect(t.translations().map((x) => bodyOf(x.input).lines[0]!.text)).toEqual(["회의 시작."]);
+  });
+
+  it("P3: an exception after the answer's receipt: logged with the reception delay too (the session's clean-up not counted)", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    await warm(t, m);
+    const original = t.rt.start.bind(t.rt);
+    let launched = 0;
+    let closing = 0;
+    vi.spyOn(t.rt, "start").mockImplementation(async (ctx) => {
+      const s = await original(ctx);
+      if (ctx.model !== MEETING_TRANSLATION_MODEL) return s;
+      launched = t.clock.t;
+      return {
+        ...s,
+        close: async () => {
+          closing = t.clock.t;
+          t.clock.t += 1800;
+          await s.close();
+        },
+      };
+    });
+    // The page's check with the answer in its slot throws.
+    const svc = t.svc as unknown as { fastCheck(id: string, c: { translation?: string }): string };
+    const check = svc.fastCheck.bind(svc);
+    vi.spyOn(svc, "fastCheck").mockImplementation((id, c) => {
+      if (c.translation) throw new Error("synthetic check failure");
+      return check(id, c);
+    });
+    await t.results(m, 1, 3, ["안건입니다. 하"], ["안건입니다. 하나"]);
+    const log = t.log
+      .join("")
+      .split("\n")
+      .filter((l) => l.includes('"meeting.translation_live"'))
+      .map((l) => JSON.parse(l) as { durationMs: number; meetingCode?: string });
+    expect(log).toHaveLength(1);
+    expect(log[0]!.meetingCode).toBe("meeting_translation_failed");
+    expect(log[0]!.durationMs).toBeLessThanOrEqual(closing - launched);
+  });
+});
+
 describe("RP1, RQ2: the provisional translation's checks", () => {
   const fields = (f: string[]) => fieldsClean(f, knownSecrets);
   const judge = (texts: string[], marks: ([number, number] | undefined)[]) =>
@@ -1422,13 +1527,32 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
     expect(fields(["[숨김] 뒤"])).toBe(false);
   });
 
-  it("knownSuffixAtStart (r11): a text beginning with a value's last 8 characters or more — raw or as JSON writes it", () => {
+  it("knownPieceAtStart (r11, r12): a text beginning with a piece of a value (8 characters on) — raw, as JSON writes it, percent-encoded", () => {
     register("NORTHNORTHPOINT");
-    expect(knownSuffixAtStart("NORTHPOINT 다음", knownSecrets)).toBe(true);
-    expect(knownSuffixAtStart("THPOINT 다음", knownSecrets)).toBe(false);
-    expect(knownSuffixAtStart("다음 NORTHPOINT", knownSecrets)).toBe(false);
+    expect(knownPieceAtStart("NORTHPOINT 다음", knownSecrets)).toBe(true);
+    expect(knownPieceAtStart("THPOINT 다음", knownSecrets)).toBe(false);
+    expect(knownPieceAtStart("다음 NORTHPOINT", knownSecrets)).toBe(false);
     register('ab\\"CDEFGHIJ');
-    expect(knownSuffixAtStart('"CDEFGHIJ 끝', knownSecrets)).toBe(true);
+    expect(knownPieceAtStart('"CDEFGHIJ 끝', knownSecrets)).toBe(true);
+  });
+
+  // The confirmed path's masking of the earlier line's translation and this one (in line order, `tail` on) hides 8 or
+  // more characters of the answer: then the answer is held (PR #302 r12 — the two cases of the review).
+  const confirmedHides = (front: string, answer: string) =>
+    knownMasks(front + answer, { all: true, tail: true, registry: knownSecrets }).some(
+      ([a, b]) => Math.min(b, front.length + answer.length) - Math.max(a, front.length) >= 8,
+    );
+  it("r12: a partly percent-encoded piece with a `%` later in the sentence — the confirmed masking hides it, so it is held", () => {
+    register("NORTHNORTHPOINT");
+    // Partly encoded (one character), a `%` later in the sentence: only its own `%XX` decoded shows the piece.
+    const answer = "NORT%48POINT 다음 50% 증가";
+    expect(confirmedHides("NORTH", answer)).toBe(true);
+    expect(knownPieceAtStart(answer, knownSecrets)).toBe(true);
+  });
+  it("r12: the earlier line and the answer making a value's start, the answer ending there (a cut-off value) — held", () => {
+    register("NORTHNORTHPOINTXYZ");
+    expect(confirmedHides("NORTH", "NORTHPOINT")).toBe(true);
+    expect(knownPieceAtStart("NORTHPOINT", knownSecrets)).toBe(true);
   });
 
   it("a lone surrogate escaped as JSON.stringify writes it", () => {
