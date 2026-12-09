@@ -257,3 +257,65 @@ describe("the page's read starts (#306 review)", () => {
     qc.clear();
   });
 });
+
+describe("resume and continuous rounds (stale-while-revalidate for continuous viewing)", () => {
+  const deferred = <T>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const setup = () => {
+    const asked: ReturnType<typeof deferred<string>>[] = [];
+    const r = new Rounds<string>(() => {
+      const d = deferred<string>();
+      asked.push(d);
+      return d.promise;
+    });
+    return { r, asked };
+  };
+
+  it("a continuous round keeps the last confirmed content until its answer: replaced, or refused into the notice", async () => {
+    const { r, asked } = setup();
+    r.next("resume");
+    asked[0]!.resolve("v1");
+    await tick();
+    r.next("continuous");
+    expect(r.state()).toMatchObject({ confirmed: true, data: "v1" }); // still shown while it runs
+    asked[1]!.resolve("v1-masked");
+    await tick();
+    expect(r.state()).toMatchObject({ confirmed: true, data: "v1-masked" });
+    r.next("continuous");
+    asked[2]!.reject(new Error("403"));
+    await tick();
+    expect(r.state().confirmed).toBe(false);
+    expect(r.state().error).toBeInstanceOf(Error);
+  });
+
+  it("a resume round hides until its own answer, and a continuous round on the way never shows anything early", async () => {
+    const { r, asked } = setup();
+    r.next("resume");
+    asked[0]!.resolve("v1");
+    await tick();
+    r.next("resume"); // back after being away
+    expect(r.state().confirmed).toBe(false);
+    r.next("continuous"); // the list's re-read starts meanwhile
+    expect(r.state().confirmed).toBe(false);
+    asked[1]!.resolve("old"); // the resume round's answer arrives late: an earlier round's
+    await tick();
+    expect(r.state().confirmed).toBe(false);
+    asked[2]!.resolve("v2"); // a request started after the resume trigger
+    await tick();
+    expect(r.state()).toMatchObject({ confirmed: true, data: "v2" });
+  });
+
+  it("nothing shows before the first answer, whatever the kind", async () => {
+    const { r } = setup();
+    r.next("continuous");
+    expect(r.state()).toMatchObject({ confirmed: false, data: undefined });
+  });
+});

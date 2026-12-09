@@ -3,15 +3,25 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 /**
  * Confirmation rounds (#306 replan RX2): what a screen shows from a server read — an answer's finance chart or table,
- * an artifact's page — is shown only once a request **started in the current round** has succeeded. Every trigger
- * (mount, window focus, the tab shown again, back online, the conversation read again, scrolled back into view)
- * starts a new round with a fresh request; an answer of an earlier round — one still on its way when the trigger came
- * — never counts. No clock is compared: a success in the same millisecond counts, an old one never does.
+ * an artifact's page or card — comes from a request **started in a round** that succeeded. Every trigger starts a new
+ * round with a fresh request; an answer of an earlier round — one still on its way when the trigger came — never
+ * counts. No clock is compared: a success in the same millisecond counts, an old one never does.
+ *
+ * Two kinds of round (stale-while-revalidate for continuous viewing):
+ * - `resume` — the first read, another version, the window focused after a blur, the tab shown after being hidden,
+ *   back online, scrolled back into view: the user may not have been looking, so nothing read before shows until this
+ *   round's own request succeeded.
+ * - `continuous` — the page's periodic and list re-reads (every 60 s, as answers arrive, a live share's 5 s reads):
+ *   the user has been looking all along, so the last confirmed content stays on screen until the answer arrives —
+ *   then replaced (a new hash or title) or turned into the notice (refused).
+ * A resume round always wins: a continuous round started while one runs never shows anything early.
  */
+export type RoundKind = "resume" | "continuous";
+
 export type RoundState<T> = {
-  /** The current round's own request succeeded: what it read may be shown. */
+  /** What `data` holds may be shown: this round's own answer, or (a continuous round on its way) the last one. */
   confirmed: boolean;
-  /** The current round's answer, or (while it runs) the last one that succeeded — for layout only, kept hidden. */
+  /** The current round's answer, or (while it runs) the last one that succeeded. */
   data: T | undefined;
   /** The current round's request failed. */
   error: unknown;
@@ -22,6 +32,8 @@ export class Rounds<T> {
   private n = 0;
   private last: { n: number; ok: true; data: T } | { n: number; ok: false; error: unknown } | undefined;
   private kept: T | undefined;
+  /** The last confirmed content may stay on screen while the current round runs. */
+  private showing = false;
   constructor(
     private fetch: () => Promise<T>,
     private readonly changed: () => void = () => {},
@@ -33,8 +45,10 @@ export class Rounds<T> {
   }
 
   /** A new round: its own fresh request; whatever an earlier one still brings is ignored. */
-  next(): void {
+  next(kind: RoundKind = "resume"): void {
     const n = ++this.n;
+    // A resume round hides until its own answer; a continuous one keeps what shows (never unhides a resume's wait).
+    if (kind === "resume") this.showing = false;
     this.changed();
     let p: Promise<T>;
     try {
@@ -52,13 +66,14 @@ export class Rounds<T> {
     if (n !== this.n) return; // an earlier round's answer
     this.last = { n, ...r };
     if (r.ok) this.kept = r.data;
+    this.showing = r.ok;
     this.changed();
   }
 
   state(): RoundState<T> {
     const cur = this.last?.n === this.n ? this.last : undefined;
     return {
-      confirmed: cur?.ok === true,
+      confirmed: cur ? cur.ok : this.showing,
       data: cur?.ok ? cur.data : this.kept,
       error: cur && !cur.ok ? cur.error : undefined,
       round: this.n,
@@ -150,7 +165,7 @@ export function backIntoView(
 export function useRounds<T>(
   fetch: () => Promise<T>,
   opts: { enabled?: boolean; el?: React.RefObject<Element | null>; key?: unknown } = {},
-): RoundState<T> & { next: () => void } {
+): RoundState<T> & { next: (kind?: RoundKind) => void } {
   const on = opts.enabled ?? true;
   const [, render] = useReducer((x: number) => x + 1, 0);
   const [rounds] = useState(() => new Rounds<T>(fetch, render));
@@ -158,22 +173,45 @@ export function useRounds<T>(
     rounds.use(fetch);
   });
   const { tick, hold } = useContext(RecheckTick);
-  // Mount, a new key (another version), the page's re-read: a new round each.
+  // Mount, a new key (another version): a resume round. The page's re-read: a continuous one.
   useEffect(() => {
-    if (on) rounds.next();
-  }, [on, rounds, tick, opts.key]);
+    if (on) rounds.next("resume");
+  }, [on, rounds, opts.key]);
+  const ticked = useRef(tick);
+  useEffect(() => {
+    if (ticked.current === tick) return;
+    ticked.current = tick;
+    if (on) rounds.next("continuous");
+  }, [on, rounds, tick]);
   useEffect(() => {
     if (!on) return;
-    const again = () => {
-      if (document.visibilityState === "visible") rounds.next();
+    // Away (a blur, the tab hidden) and back: a resume round; a focus or "visible" without having been away is only
+    // a continuous one. Back online: resume.
+    let away = false;
+    const left = () => {
+      away = true;
     };
-    window.addEventListener("focus", again);
-    window.addEventListener("online", again);
-    document.addEventListener("visibilitychange", again);
+    const back = () => {
+      if (document.visibilityState !== "visible") {
+        away = true;
+        return;
+      }
+      rounds.next(away ? "resume" : "continuous");
+      away = false;
+    };
+    const online = () => {
+      away = false;
+      rounds.next("resume");
+    };
+    window.addEventListener("blur", left);
+    window.addEventListener("focus", back);
+    window.addEventListener("online", online);
+    document.addEventListener("visibilitychange", back);
     return () => {
-      window.removeEventListener("focus", again);
-      window.removeEventListener("online", again);
-      document.removeEventListener("visibilitychange", again);
+      window.removeEventListener("blur", left);
+      window.removeEventListener("focus", back);
+      window.removeEventListener("online", online);
+      document.removeEventListener("visibilitychange", back);
     };
   }, [on, rounds]);
   const el = opts.el;
@@ -185,11 +223,11 @@ export function useRounds<T>(
       // In time order: an out → in within one batch is a return into view too.
       const r = backIntoView(out, es);
       out = r.out;
-      if (r.back) rounds.next(); // back into view: checked again before it shows
+      if (r.back) rounds.next("resume"); // back into view: checked again before it shows
     });
     io.observe(target);
     return () => io.disconnect();
   }, [on, rounds, el]);
   const st = rounds.state();
-  return { ...st, confirmed: st.confirmed && !hold, next: () => rounds.next() };
+  return { ...st, confirmed: st.confirmed && !hold, next: (kind?: RoundKind) => rounds.next(kind) };
 }

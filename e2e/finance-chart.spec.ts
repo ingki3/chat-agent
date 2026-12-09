@@ -505,6 +505,38 @@ test("'표로 보기' keeps its sort while the same version is checked again", a
   );
 });
 
+test("a held periodic re-read keeps the chart, its link and the card titles on screen (continuous viewing)", async ({
+  page,
+  baseURL,
+}) => {
+  await page.clock.install();
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  await answerChart(reply);
+  const cards = reply.getByTestId("artifact-card");
+  await expect(cards.filter({ hasText: "캔들 차트" })).toHaveCount(1);
+  // From now on every artifact detail read waits until the test lets it go.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let held!: () => void;
+  const asked = new Promise<void>((r) => (held = r));
+  await page.route(/\/api\/artifacts\/[^/?]+$/, async (route) => {
+    held();
+    await gate;
+    await route.continue();
+  });
+  // Only the conversation's periodic re-read (no focus, no scroll): a continuous round.
+  await page.clock.fastForward(61_000);
+  await asked; // its reads are on their way
+  // Nothing hides meanwhile: the chart stays ready, its link and the card's title stay.
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready");
+  await expect(reply.getByTestId("finance-chart")).toBeVisible();
+  await expect(reply.getByTestId("finance-chart-open")).toBeVisible();
+  await expect(cards.filter({ hasText: "캔들 차트" })).toHaveCount(1);
+  release();
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready");
+  await expect(cards.filter({ hasText: "캔들 차트" })).toHaveCount(1);
+});
+
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {
   await useAccount(page, MOM);
   await page.goto("/");
