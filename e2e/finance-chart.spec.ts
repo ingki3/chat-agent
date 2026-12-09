@@ -24,7 +24,10 @@ async function answerChart(reply: Locator): Promise<Frame> {
   const el = reply.getByTestId("finance-chart");
   await expect(el).toBeVisible({ timeout: 20_000 });
   await expect(el).toHaveAttribute("sandbox", "allow-scripts");
-  await expect(el).toHaveAttribute("src", /^\/a\/[^/]+\/v\/1\/raw$/);
+  // The version the answer names, at the content hash it was checked at (a rescrub makes it a new frame).
+  await expect(el).toHaveAttribute("src", /^\/a\/[^/]+\/v\/1\/raw\?h=[0-9a-f]{16}$/);
+  // Shown only once the page in it said it is the chart.
+  await expect(el).toHaveAttribute("data-state", "ready");
   const frame = await (await el.elementHandle())!.contentFrame();
   expect(frame).not.toBeNull();
   await expect(frame!.locator("svg").first()).toBeVisible();
@@ -144,12 +147,37 @@ test('"NVDA 캔들 차트 3개월": candles and the volume panel in the answer, 
   );
   const zooms = await frame.locator(".controls label").allTextContents();
   expect(zooms[0]).toBe("전체");
-  // "크게 보기": the chart's own page draws the same candles and windows.
+  // "크게 보기": the chart's own page at the answer's version (pinned), the same candles and windows.
+  await expect(reply.getByTestId("finance-chart-open")).toHaveAttribute("href", /^\/a\/[^/?]+\?v=1$/);
   await reply.getByTestId("finance-chart-open").click();
+  await expect(page).toHaveURL(/\/a\/[^/?]+\?v=1$/);
   const big = await frameOf(page);
   await expect(big.locator(".v0.z0 rect.candle")).toHaveCount(candles);
   expect(await big.locator(".controls label").allTextContents()).toEqual(zooms);
   await backToChat(page);
+});
+
+test("an original refused when the frame loads it (checked a moment before) becomes the notice, never its error", async ({
+  page,
+  baseURL,
+}) => {
+  // The version checks pass (200); the original itself answers 409 as a rescrub in between would.
+  await page.route(/\/a\/[^/]+\/v\/\d+\/raw/, (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "artifact_redacted" }),
+    }),
+  );
+  const reply = await ask(page, baseURL!, "AAPL, 005930 6개월 비교 차트");
+  const off = reply.getByTestId("finance-chart-off");
+  await expect(off).toBeVisible({ timeout: 10_000 });
+  await expect(off).toContainText("이 차트를 볼 수 없어요.");
+  await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
+  // No way to another version of it, and the table is still there.
+  await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(reply.getByTestId("table-part")).toBeVisible();
 });
 
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {

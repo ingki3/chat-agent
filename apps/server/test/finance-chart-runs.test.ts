@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   ChartSpec,
@@ -19,12 +19,18 @@ import { loadConfig } from "../src/config.js";
 import Database from "better-sqlite3";
 import { createTestDb, openDb, runMigrations, type Db } from "../src/db/client.js";
 import { KnownSecrets, knownSecrets, scrubKnown } from "../src/secrets/known.js";
-import { carriesKnownSecret, decodedViews, FinanceService } from "../src/finance/service.js";
+import {
+  carriesKnownSecret,
+  decodedViews,
+  FinanceService,
+  type FinanceWorker,
+} from "../src/finance/service.js";
 import { z } from "zod";
 import { CLEANUP_PENDING_KEY, StoredRescrub } from "../src/secrets/rescrub.js";
 import { COMPACTED_KEY, compactOnce } from "../src/secrets/compact.js";
 import { readKey, setKey } from "../src/secrets/markers.js";
 import { fetchDataset } from "../src/finance/chart.js";
+import { ArtifactStore } from "../src/artifacts/store.js";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { RuntimeRegistry, type RuntimeAdapter } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
@@ -57,7 +63,10 @@ const tmp = () => {
 
 const SATURDAY = Date.parse("2026-11-14T10:00:00+09:00");
 
-async function start(runtimes: RuntimeRegistry, o: { db?: Db; env?: Record<string, string> } = {}) {
+async function start(
+  runtimes: RuntimeRegistry,
+  o: { db?: Db; env?: Record<string, string>; worker?: FinanceWorker } = {},
+) {
   const db = o.db ?? createTestDb();
   const app = await buildApp(loadConfig({ NODE_ENV: "test", ...o.env }), {
     db,
@@ -71,7 +80,7 @@ async function start(runtimes: RuntimeRegistry, o: { db?: Db; env?: Record<strin
         endpoint: async () => ({ port: 9, url: "http://127.0.0.1:9", close: async () => {} }),
         close: async () => {},
       }),
-      finance: { worker: fixtureFinanceWorker(() => SATURDAY), now: () => SATURDAY },
+      finance: { worker: o.worker ?? fixtureFinanceWorker(() => SATURDAY), now: () => SATURDAY },
     },
   });
   closers.push(() => app.close());
@@ -272,8 +281,9 @@ describe('"AAPL, 005930 6개월 비교 차트" — M4 completion criterion (#31)
       expect(res.statusCode, who).toBe(status);
       if (status === 200) {
         expect(res.body).toContain('<label for="cv1">달러 기준</label>');
-        // No script but the Escape bridge of the app's frame (#28): the switches are CSS.
-        expect(res.body.match(/<script/g)).toHaveLength(1);
+        // No script but the chart-ready message (#306) and the Escape bridge of the app's frame (#28): the switches
+        // are CSS.
+        expect(res.body.match(/<script/g)).toHaveLength(2);
       }
     }
     // The table's CSV download.
@@ -543,6 +553,35 @@ describe("the answer's chart is the table's pair (#306)", () => {
       { call: "finance_chart", input: { symbols: ["NVDA"], chart: "candle", range: "1mo" } },
       { text: "두 개 만들었어요." },
     ],
+    financials: () => [
+      { call: "finance_chart", input: { symbols: ["AAPL"], chart: "financials", metric: "dilutedEps" } },
+      { text: "재무 막대예요." },
+    ],
+  };
+  /** The synthetic worker, plus one synthetic Yahoo fundamentals answer (financials, never real numbers). */
+  const worker: FinanceWorker = async (job) => {
+    if (!job.steps.some((st) => !st.mode && /fundamentals-timeseries/.test(st.url)))
+      return fixtureFinanceWorker(() => SATURDAY)(job);
+    const point = (asOfDate: string, raw: number) => ({
+      asOfDate,
+      currencyCode: "USD",
+      periodType: "12M",
+      reportedValue: { raw },
+    });
+    const body = {
+      timeseries: {
+        result: [
+          {
+            meta: { type: ["annualDilutedEPS"] },
+            annualDilutedEPS: [point("2024-09-28", 6.1), point("2025-09-27", 7.5)],
+          },
+        ],
+      },
+    };
+    return {
+      ok: true,
+      responses: [{ status: 200, contentType: "application/json", body: JSON.stringify(body) }],
+    };
   };
   let other = "";
   const script: FakeScript = (input, memory) =>
@@ -552,7 +591,7 @@ describe("the answer's chart is the table's pair (#306)", () => {
   const setup = async () => {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true, script }));
-    const s = await start(runtimes);
+    const s = await start(runtimes, { worker });
     const c = s.app.conversations!.create(s.f.users.owner.id);
     return { ...s, c };
   };
@@ -572,6 +611,17 @@ describe("the answer's chart is the table's pair (#306)", () => {
       .flatMap((p) => (p.type === "artifact_ref" ? [app.artifacts!.get(p.artifactId)!] : []))
       .find((a) => a.kind === "chart")!;
     expect(part!.chart).toEqual({ artifactId: chart.id, version: 1 });
+    // The pair is the one the call recorded itself (never inferred from the runtime's report).
+    expect(app.artifacts!.financePairs(r.run.id)).toEqual([
+      { tableId: part!.artifactId, tableVersion: 1, chartId: chart.id, chartVersion: 1 },
+    ]);
+    // Both cards are marked as finance ones from their first event on (the screen never leaves the chat for them).
+    const cards = app
+      .runs!.eventsAfter(r.run.id, -1)
+      .map((e) => e.data as { type: string; part?: MessagePart })
+      .filter((e) => e.type === "part_update" && e.part?.type === "artifact_ref");
+    expect(cards.length).toBeGreaterThanOrEqual(2);
+    expect(cards.every((e) => (e.part as { finance?: boolean }).finance === true)).toBe(true);
     // The stored message has no copy of the chart (its labels, series, sources): only the ids.
     const spec = ChartSpec.parse(JSON.parse(app.artifacts!.version(chart.id, 1)!.content));
     expect(JSON.stringify(part)).not.toContain(spec.sources![0]!);
@@ -624,11 +674,52 @@ describe("the answer's chart is the table's pair (#306)", () => {
     expect(JSON.stringify(app.conversations!.messageById(r.run.assistantMessageId)!.parts)).toBe(before);
     // The version it names is still the tool's: the chart page of v1, not the edit.
     const raw = await app.inject({
-      url: `/a/${other}/v/1/raw`,
+      // As the answer's frame asks for it (#306: the content hash it was checked at; the route ignores it).
+      url: `/a/${other}/v/1/raw?h=0123456789abcdef`,
       headers: { host: "localhost:3000", cookie: f.cookies.owner },
     });
     expect(raw.statusCode).toBe(200);
     expect(raw.body).toContain("AAPL: Yahoo Finance");
+  });
+
+  it("an edited table that cannot be read (rescrubbed) still breaks the pair: same index, rows kept, no chart", async () => {
+    const { app, f, send, c } = await setup();
+    // The table's v2 reads as unreadable (a known secret spanning its JSON — `REDACTED_CONTENT`, not JSON).
+    const real = ArtifactStore.prototype.version;
+    const spy = vi.spyOn(ArtifactStore.prototype, "version").mockImplementation(function (
+      this: ArtifactStore,
+      id: string,
+      v: number,
+    ) {
+      const row = real.call(this, id, v);
+      return row && v === 2 && row.content.includes('"columns"') ? { ...row, content: "[가려짐]" } : row;
+    });
+    try {
+      const r = await send(f.cookies.owner, c.id, "table edit");
+      expect(r.run.status).toBe("done");
+      const [part] = tableParts(r.parts);
+      expect(part!.artifactVersion).toBe(1);
+      expect(part!.chart).toBeUndefined();
+      expect(part!.rows.length).toBeGreaterThan(1);
+      const ups = tableUpdates(app, r.run.id);
+      expect(ups.map((u) => !!(u.part as { chart?: unknown }).chart)).toEqual([true, false]);
+      expect(new Set(ups.map((u) => u.partIndex)).size).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("financials bars stay as before: the table part and the cards, no chart in the answer, cards not marked", async () => {
+    const { app, f, send, c } = await setup();
+    const r = await send(f.cookies.owner, c.id, "financials");
+    expect(r.run.status).toBe("done");
+    const [part] = tableParts(r.parts);
+    expect(part).toBeDefined();
+    expect(part!.chart).toBeUndefined();
+    expect(app.artifacts!.financePairs(r.run.id)).toEqual([]);
+    const cards = r.parts.flatMap((p) => (p.type === "artifact_ref" ? [p] : []));
+    expect(cards).toHaveLength(2);
+    expect(cards.some((p) => (p as { finance?: boolean }).finance)).toBe(false);
   });
 
   it("two calls in one run: two table parts, each with its own chart", async () => {
@@ -645,6 +736,10 @@ describe("the answer's chart is the table's pair (#306)", () => {
     });
     expect(kinds).toEqual(["line", "candle"]);
     expect(new Set(parts.map((p) => p.chart!.artifactId)).size).toBe(2);
+    // Each table with the chart its own call recorded.
+    expect(parts.map((p) => ({ tableId: p.artifactId, chartId: p.chart!.artifactId }))).toEqual(
+      app.artifacts!.financePairs(r.run.id).map((x) => ({ tableId: x.tableId, chartId: x.chartId })),
+    );
   });
 
   it("the chart is read through the artifact routes: owner only, a secret registered later is masked there", async () => {

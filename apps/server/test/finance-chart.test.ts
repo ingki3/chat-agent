@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ChartSpec, chartShapeOk, TableData, type FinanceMeta } from "@agentlee/shared";
+import {
+  ARTIFACT_CHART_READY_MESSAGE,
+  ChartSpec,
+  chartShapeOk,
+  TableData,
+  type FinanceMeta,
+} from "@agentlee/shared";
 import { FINANCE_CHART_TOOL, FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import type { MessagePart } from "@agentlee/shared";
 import { RAW_JOB_LIMITS } from "../src/web/service.js";
@@ -18,6 +24,10 @@ import {
 import { FinanceService, splitJobs } from "../src/finance/service.js";
 import { fakeBars, fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import {
+  CHART_READY_BRIDGE,
+  CHART_READY_HASH,
+  ESCAPE_BRIDGE,
+  ESCAPE_BRIDGE_HASH,
   chartPage,
   chartSvg,
   escapeHtml,
@@ -277,12 +287,24 @@ describe("chart page (#31)", () => {
     );
     // Sources and the rate under the chart.
     expect(html).toContain('<ul class="src" aria-label="출처·기준 시각"><li>AAPL: Yahoo Finance');
-    // The served page: no script but the Escape bridge in the app's frame.
+    // The served page: no script but the chart-ready message (#306) and the Escape bridge in the app's frame — each
+    // allowed by its hash, nothing else; the ready script sends one fixed message only.
     const served = serveVersion("chart", b.chart.title, JSON.stringify(b.chart.spec), {
       escapeBridge: true,
     })!;
-    expect(served.body.match(/<script>/g)).toHaveLength(1);
+    expect(served.body.match(/<script>/g)).toHaveLength(2);
+    expect(served.body.endsWith(CHART_READY_BRIDGE + ESCAPE_BRIDGE)).toBe(true);
     expect(served.csp).toHaveLength(1);
+    expect(served.csp[0]).toContain(CHART_READY_HASH);
+    expect(served.csp[0]).toContain(ESCAPE_BRIDGE_HASH);
+    expect(CHART_READY_BRIDGE).toBe(
+      `<script>if(window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_CHART_READY_MESSAGE}"},"*")</script>`,
+    );
+    // Not in a download, nor in a table's page.
+    expect(serveVersion("chart", "t", JSON.stringify(b.chart.spec))!.body).not.toContain("<script");
+    expect(
+      serveVersion("table", "t", JSON.stringify(b.table.data), { escapeBridge: true })!.body,
+    ).not.toContain(ARTIFACT_CHART_READY_MESSAGE);
     // The download SVG carries the sources too.
     expect(chartSvg(b.chart.spec)).toMatch(/<text[^>]*>출처 AAPL: Yahoo Finance/);
   });
@@ -692,6 +714,76 @@ describe("tooltips and sources are never cut (#306)", () => {
     const svg = chartSvg(spec);
     expect(svg).toContain("X: 0.123456789 USD");
     expect(svg).toContain("X: 1,234,567.891 USD");
+  });
+
+  it("any finite value the chart schema takes: the tooltip and the table cell are the same exact text (review P1)", () => {
+    for (const [v, text] of [
+      [1e-13, "0.0000000000001"],
+      [-1.25e-10, "-0.000000000125"],
+      [2.5e21, "2,500,000,000,000,000,000,000"],
+      [0.30000000000000004, "0.30000000000000004"],
+    ] as const) {
+      const spec: ChartSpec = {
+        type: "bar",
+        unit: "USD",
+        labels: ["2025-09-27"],
+        series: [{ name: "AAPL", values: [v] }],
+      };
+      expect(ChartSpec.safeParse(spec).success).toBe(true);
+      expect(chartSvg(spec)).toContain(`AAPL · 2025-09-27: ${text} USD</title>`);
+      // The table page: the same digits (no separators there, as before).
+      expect(tableHtml({ columns: ["값"], rows: [[v]] })).toContain(
+        `<td class="n">${text.replace(/,/g, "")}</td>`,
+      );
+    }
+  });
+
+  it("a date before the first exchange rate: no converted price, but its volume is still read (review P2)", () => {
+    const usd = (date: string) => closeMeta(date);
+    const b = buildFinanceArtifacts({
+      kind: "candle",
+      range: "1mo",
+      currency: "KRW",
+      fx: [
+        {
+          date: "2026-11-13",
+          close: 1400,
+          meta: { ...usd("2026-11-13"), label: "Yahoo Finance · 2026-11-13 17:00 ET 종가" },
+        },
+      ],
+      symbols: [
+        {
+          symbol: "AAPL",
+          market: "US",
+          currency: "USD",
+          rows: [
+            {
+              date: "2026-11-12",
+              open: 10,
+              high: 12,
+              low: 9,
+              close: 11,
+              volume: 123,
+              meta: usd("2026-11-12"),
+            },
+            {
+              date: "2026-11-13",
+              open: 11,
+              high: 12,
+              low: 10,
+              close: 12,
+              volume: 456,
+              meta: usd("2026-11-13"),
+            },
+          ],
+        },
+      ],
+    });
+    expect(b.chart.spec.series[0]!.values).toEqual([null, 16800]);
+    const svg = chartSvg(b.chart.spec);
+    expect(svg.match(/class="vol"/g)).toHaveLength(2);
+    expect(svg.match(/class="hit"/g)).toHaveLength(2);
+    expect(svg).toContain("2026-11-12\nAAPL: 환산 가격 없음 · 거래량 123</title>");
   });
 
   it("a long source line wraps under the drawing in full (no 140-character cut)", () => {

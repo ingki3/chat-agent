@@ -32,6 +32,11 @@ export const ArtifactRefPart = z.object({
   type: z.literal("artifact_ref"),
   artifactId: z.string(),
   version: z.number().int().positive().optional(),
+  /**
+   * A table or chart a `finance_chart` call stored as the pair drawn in the answer (#306), marked by the server from
+   * the first card on: the screen shows it in the answer and never leaves the chat for it by itself.
+   */
+  finance: z.literal(true).optional(),
 });
 export const FileRefPart = z.object({
   type: z.literal("file_ref"),

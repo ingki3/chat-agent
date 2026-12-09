@@ -1,5 +1,11 @@
 import { Fragment, memo, useId, useMemo, useState } from "react";
-import { fileKindOf, redactForDisplay, type CitationNotePart, type PublicPart } from "@agentlee/shared";
+import {
+  exactNumber,
+  fileKindOf,
+  redactForDisplay,
+  type CitationNotePart,
+  type PublicPart,
+} from "@agentlee/shared";
 import { Link } from "react-router";
 import { files } from "../api.js";
 import { useFileViewHref } from "../files/context.js";
@@ -113,8 +119,6 @@ function Tools({
   );
 }
 
-const fmt = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 6 });
-
 type Cell = string | number | null | undefined;
 /** Column order: numbers by value, text by Korean collation; empty cells last either way. */
 export function compareCells(a: Cell, b: Cell, dir: 1 | -1): number {
@@ -126,7 +130,7 @@ export function compareCells(a: Cell, b: Cell, dir: 1 | -1): number {
 }
 
 /**
- * Structured table part (finance, #31): numbers right-aligned, sortable by any column (click the header again to
+ * Structured table part (finance, #31): numbers right-aligned and exact (every digit, #306), sortable by any column (click the header again to
  * reverse; the original order comes back on the third click). A finance table carries a source and an as-of column
  * on every row and is the same data as its `table` artifact (CSV download there).
  */
@@ -171,7 +175,7 @@ export function TableView({ t }: { t: TablePart }) {
                 const v = r[c.key];
                 return (
                   <td key={c.key} className={numeric[i] ? "num" : undefined}>
-                    {v === null || v === undefined ? "—" : typeof v === "number" ? fmt.format(v) : v}
+                    {v === null || v === undefined ? "—" : typeof v === "number" ? exactNumber(v) : v}
                   </td>
                 );
               })}

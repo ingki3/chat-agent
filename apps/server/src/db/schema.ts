@@ -752,6 +752,32 @@ export const artifactVersions = sqliteTable(
 );
 
 /**
+ * The table and chart versions one `finance_chart` call stored together (#306): written by the call itself, in the
+ * same synchronous step as the two versions, so the answer draws a chart above a table only for the exact pair the
+ * finance tool computed from one data set — never a pairing inferred from the runtime's report. One row per call
+ * (its table artifact is new each time). Gone with either artifact.
+ */
+export const financeChartPairs = sqliteTable(
+  "finance_chart_pairs",
+  {
+    runId: text("run_id").notNull(),
+    tableId: text("table_id")
+      .notNull()
+      .references(() => artifacts.id, { onDelete: "cascade" }),
+    tableVersion: integer("table_version").notNull(),
+    chartId: text("chart_id")
+      .notNull()
+      .references(() => artifacts.id, { onDelete: "cascade" }),
+    chartVersion: integer("chart_version").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.runId, t.tableId] }),
+    index("finance_chart_pairs_chart_idx").on(t.chartId),
+  ],
+);
+
+/**
  * What the finance tools returned for one answer (#30): sources, numbers and identifiers. **No longer written or
  * read** (#185): the finance note is due only when the answer itself called a finance tool, so the conversation-wide
  * carry-over this table fed is gone. The table and its old rows stay (gone with their message, still rescrubbed) so

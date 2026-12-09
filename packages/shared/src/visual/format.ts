@@ -34,6 +34,30 @@ export function formatNumber(v: number): string {
   return grouped(/e/.test(s) ? unitsText(toUnits(v)) : s);
 }
 
+/**
+ * Any finite number as plain decimal text with every significant digit `String(v)` has — its exponent written out
+ * (#306: `1e-13` → `0.0000000000001`, `1.5e21` → `1500000000000000000000`). For values beyond rule 1's range (a
+ * finance chart or table of any finite number), never rounded.
+ */
+export function decimalText(v: number): string {
+  const s = String(v);
+  const m = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+  if (!m) return s;
+  const [, sign, int, frac = "", exp] = m as unknown as [string, string, string, string | undefined, string];
+  const digits = `${int}${frac}`;
+  const point = int.length + Number(exp);
+  const text =
+    point <= 0
+      ? `0.${"0".repeat(-point)}${digits}`
+      : point >= digits.length
+        ? `${digits}${"0".repeat(point - digits.length)}`
+        : `${digits.slice(0, point)}.${digits.slice(point)}`;
+  return `${sign}${text.replace(/^0+(?=\d)/, "")}`;
+}
+
+/** `decimalText` with thousands separators (#306: a finance tooltip or table cell). */
+export const exactNumber = (v: number): string => grouped(decimalText(v));
+
 /** A computed value in decimal units (rule 2). */
 export const formatUnits = (u: bigint): string => grouped(unitsText(u));
 

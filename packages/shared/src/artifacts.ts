@@ -229,6 +229,12 @@ export type RevertArtifactRequest = z.infer<typeof RevertArtifactRequest>;
  * Exactly `{ type: ARTIFACT_ESCAPE_MESSAGE }`, from the frame on screen.
  */
 export const ARTIFACT_ESCAPE_MESSAGE = "agentlee:escape";
+/**
+ * A chart page served in the app's frame says it has loaded (#306): exactly `{ type: ARTIFACT_CHART_READY_MESSAGE }`,
+ * sent once by the server's own page. An answer's chart frame that loads without it (a refused original — 403, 404,
+ * 409 — is no chart page) is replaced by a notice.
+ */
+export const ARTIFACT_CHART_READY_MESSAGE = "agentlee:chart-ready";
 
 /** In-app address of an artifact, and of one version's sandboxed original. */
 export const artifactPath = (id: string) => `/a/${encodeURIComponent(id)}`;

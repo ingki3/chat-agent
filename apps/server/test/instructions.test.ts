@@ -122,8 +122,9 @@ describe("templates", () => {
     // #306 (finance@6): a chart only for a period, a trend, a comparison or a chart request — never for one current
     // price; 봉·캔들 → candle; the server draws it in the answer, so the model never draws it again.
     expect(finance.body).toContain("현재가·등락 한 줄 질문에는 시세 도구만 쓰고 차트를 만들지 않는다");
-    expect(finance.body).toContain('"봉"·"캔들"이라는 말이 있으면 `chart: "candle"`');
-    expect(finance.body).toContain("서버가 답변 안 표 위에 그린다");
+    expect(finance.body).toContain("주식·ETF의 기간·추세·흐름");
+    expect(finance.body).toContain('"봉"·"캔들"이라는 말이 있으면 `candle`(한 종목)');
+    expect(finance.body).toContain("가격 선·수익률 비교·봉 차트는 서버가 답변 안 표 위에 그린다");
     expect(finance.body).not.toContain("관심 종목");
     expect(finance.body).toContain("`finance_chart`");
     const research = defaultTemplates().research;

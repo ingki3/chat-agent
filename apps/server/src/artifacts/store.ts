@@ -12,7 +12,14 @@ import {
   type ArtifactVersionInfo,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
-import { artifacts, artifactVersions, conversations, messages, runs } from "../db/schema.js";
+import {
+  artifacts,
+  artifactVersions,
+  conversations,
+  financeChartPairs,
+  messages,
+  runs,
+} from "../db/schema.js";
 import {
   isRedactedContent,
   REDACTED_CONTENT,
@@ -524,6 +531,47 @@ export class ArtifactStore {
    * with the newest version that run wrote, in the order the run first touched them. Read from the stored versions
    * — never from what the runtime reported.
    */
+  /**
+   * `finance_chart` (#306): the table and chart versions one call just stored, as the pair its answer may draw
+   * together. Written by the call, right after the two versions (no await between: nothing of the run reads in
+   * between).
+   */
+  recordFinancePair(
+    runId: string,
+    table: { artifactId: string; version: number },
+    chart: { artifactId: string; version: number },
+  ): void {
+    this.db
+      .insert(financeChartPairs)
+      .values({
+        runId,
+        tableId: table.artifactId,
+        tableVersion: table.version,
+        chartId: chart.artifactId,
+        chartVersion: chart.version,
+        createdAt: Date.now(),
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  /** The pairs `finance_chart` stored for this run (#306), in the order it stored them. */
+  financePairs(
+    runId: string,
+  ): { tableId: string; tableVersion: number; chartId: string; chartVersion: number }[] {
+    return this.db
+      .select({
+        tableId: financeChartPairs.tableId,
+        tableVersion: financeChartPairs.tableVersion,
+        chartId: financeChartPairs.chartId,
+        chartVersion: financeChartPairs.chartVersion,
+      })
+      .from(financeChartPairs)
+      .where(eq(financeChartPairs.runId, runId))
+      .orderBy(asc(sql`rowid`))
+      .all();
+  }
+
   refsOfRun(conversationId: string, runId: string): { artifactId: string; version: number }[] {
     return this.db
       .select({

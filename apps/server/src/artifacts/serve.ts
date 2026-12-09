@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import {
+  ARTIFACT_CHART_READY_MESSAGE,
   ARTIFACT_ESCAPE_MESSAGE,
   axisLabels,
   csvText,
-  formatNumber,
+  decimalText,
+  exactNumber,
   niceTicks,
   wrapText,
   type ArtifactKind,
@@ -209,10 +211,11 @@ const DOWN = "#2f6fb0";
 const fmt = (v: number) =>
   Math.abs(v) >= 1e6 || (Math.abs(v) < 1e-3 && v !== 0) ? v.toExponential(2) : `${+v.toFixed(3)}`;
 /**
- * A value in a tooltip: exactly as the spec has it, with thousands separators (#306 — a finance value, e.g. a converted
- * 0.12345 USD close, is never rounded to a few decimals; the same rule as the answer charts, `formatNumber`).
+ * A value in a tooltip: exactly as the spec has it — every significant digit of any finite value the chart schema
+ * takes, an exponent written out — with thousands separators (#306: a converted 0.12345 USD close, or a 1e-13 EPS,
+ * is never rounded; the table shows the same text).
  */
-const tip = { format: formatNumber };
+const tip = { format: exactNumber };
 /** Footer lines (sources, notes) of the drawing: font size, and the width they wrap at (never cut, #306). */
 const FOOTER_FONT = 11;
 const FOOTER_LINES = 20;
@@ -396,7 +399,11 @@ function drawSvg(d: Drawing): string {
             `${s.name}: 시가 ${tip.format(q[0])} · 고가 ${tip.format(q[1])} · 저가 ${tip.format(q[2])} · 종가 ${tip.format(q[3])}${unit}${vol}${asOf}`,
           ];
         const v = s.values[i];
-        if (v === null || v === undefined) return [];
+        if (v === null || v === undefined)
+          // No price in this basis (a date before the first exchange rate): its volume is still read (#306).
+          return s.volume?.[i] !== null && s.volume?.[i] !== undefined
+            ? [`${s.name}: 환산 가격 없음 · 거래량 ${tip.format(s.volume[i])}${asOf}`]
+            : [];
         // A candle day with a close but no open/high/low: no candle is drawn — say why (review #111).
         const none = d.type === "candle" ? " (시가·고가·저가 없음)" : "";
         return [`${s.name}: ${tip.format(v)}${unit}${none}${vol}${asOf}`];
@@ -563,7 +570,7 @@ export function tableHtml(t: TableData): string {
   const rows = t.rows
     .map(
       (r) =>
-        `<tr>${r.map((v) => (typeof v === "number" ? `<td class="n">${v}</td>` : `<td>${escapeHtml(v ?? "")}</td>`)).join("")}</tr>`,
+        `<tr>${r.map((v) => (typeof v === "number" ? `<td class="n">${decimalText(v)}</td>` : `<td>${escapeHtml(v ?? "")}</td>`)).join("")}</tr>`,
     )
     .join("");
   return `<table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>`;
@@ -593,6 +600,14 @@ const ESCAPE_SCRIPT = `addEventListener("keydown",function(e){if(e.key==="Escape
 export const ESCAPE_BRIDGE = `<script>${ESCAPE_SCRIPT}</script>`;
 /** The bridge's `script-src` source. */
 export const ESCAPE_BRIDGE_HASH = hashOf(ESCAPE_SCRIPT);
+/**
+ * A chart page in the app's frame says it has loaded (#306, `ARTIFACT_CHART_READY_MESSAGE`): the answer's chart frame
+ * shows only a page that said so — a refused original (403, 404, 409: no such script) becomes its notice. One fixed
+ * message, nothing else; allowed by its hash like the Escape bridge, before it.
+ */
+const CHART_READY_SCRIPT = `if(window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_CHART_READY_MESSAGE}"},"*")`;
+export const CHART_READY_BRIDGE = `<script>${CHART_READY_SCRIPT}</script>`;
+export const CHART_READY_HASH = hashOf(CHART_READY_SCRIPT);
 
 const PRE_STYLE =
   "pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,Menlo,monospace}";
@@ -644,8 +659,10 @@ export function serveVersion(
       return opts.escapeBridge
         ? {
             type: "text/html; charset=utf-8",
-            body: body + ESCAPE_BRIDGE,
-            csp: [artifactCsp([ESCAPE_BRIDGE_HASH])],
+            body: body + (kind === "chart" ? CHART_READY_BRIDGE : "") + ESCAPE_BRIDGE,
+            csp: [
+              artifactCsp(kind === "chart" ? [CHART_READY_HASH, ESCAPE_BRIDGE_HASH] : [ESCAPE_BRIDGE_HASH]),
+            ],
           }
         : { type: "text/html; charset=utf-8", body, csp: none };
     }

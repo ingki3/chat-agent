@@ -1,59 +1,46 @@
-import { ChartSpec, chartShapeOk, textWidth, type PublicPart } from "@agentlee/shared";
+import {
+  ARTIFACT_CHART_READY_MESSAGE,
+  ChartSpec,
+  artifactRawPath,
+  chartShapeOk,
+  textWidth,
+  type PublicPart,
+} from "@agentlee/shared";
 
 /**
  * The finance chart in an answer (#306): `finance_chart`'s table part names the chart artifact the same call made
  * (`chart`, its id and exact version only). The screen shows that version's server-drawn page (`/a/:id/v/:n/raw`, the
  * same page as the artifact's original, public link and PDF) in the sandboxed frame above the table. These are the
- * pure parts of it: which artifacts are finance ones (never opened by themselves), and how tall the frame is.
+ * pure parts of it: which cards never open by themselves, the frame's address and height, its ready message.
  */
-
-/** Our MCP server's `finance_chart`, by its bare or prefixed name (`mcp__agentlee__finance_chart`). */
-const FINANCE_CHART = /(^|__)finance_chart$/;
-
-/**
- * The artifacts the answer's `finance_chart` calls made: those its results name (the table and the chart, there from
- * the first card on — the result comes before the cards), and those its table parts name.
- */
-export function financeArtifactIds(parts: readonly PublicPart[]): Set<string> {
-  const calls = new Set(
-    parts.flatMap((p) => (p.type === "tool_call" && FINANCE_CHART.test(p.name) ? [p.id] : [])),
-  );
-  const ids = new Set<string>();
-  for (const p of parts) {
-    if (p.type === "table") {
-      if (p.artifactId) ids.add(p.artifactId);
-      if (p.chart) ids.add(p.chart.artifactId);
-      continue;
-    }
-    if (p.type !== "tool_result" || p.isError || !calls.has(p.callId)) continue;
-    let out: unknown = p.output;
-    if (typeof out === "string")
-      try {
-        out = JSON.parse(out);
-      } catch {
-        continue;
-      }
-    for (const key of ["table", "chartArtifact"]) {
-      const id = (out as Record<string, { artifactId?: unknown } | undefined> | null)?.[key]?.artifactId;
-      if (typeof id === "string") ids.add(id);
-    }
-  }
-  return ids;
-}
 
 /**
  * The artifact a run started here opens by itself (#172): the first card of the answer that is not a finance one —
- * a finance table and chart are shown in the answer itself (#306), so the chat stays.
+ * a finance table and chart (`finance`, marked by the server from their first card on, whatever tool ends first) are
+ * shown in the answer itself (#306), so the chat stays.
  */
 export function autoShowRef(
   parts: readonly PublicPart[],
 ): Extract<PublicPart, { type: "artifact_ref" }> | undefined {
-  const finance = financeArtifactIds(parts);
   return parts.find(
-    (p): p is Extract<PublicPart, { type: "artifact_ref" }> =>
-      p.type === "artifact_ref" && !finance.has(p.artifactId),
+    (p): p is Extract<PublicPart, { type: "artifact_ref" }> => p.type === "artifact_ref" && !p.finance,
   );
 }
+
+/**
+ * The frame's address for a chart version as last checked (#306): its sandboxed original, with the content hash the
+ * version reads as now. A rescrub that changes the version changes its hash, so the frame is a new one — the page it
+ * showed before is never kept on screen.
+ */
+export const chartFrameSrc = (id: string, version: number, contentHash: string) =>
+  `${artifactRawPath(id, version)}?h=${encodeURIComponent(contentHash.slice(0, 16))}`;
+
+/** The message the chart page sends its frame's parent once it has loaded (#306, `serve.ts` `CHART_READY`). */
+export const isChartReady = (data: unknown) =>
+  !!data &&
+  typeof data === "object" &&
+  Object.keys(data).length === 1 &&
+  (data as { type?: unknown }).type === ARTIFACT_CHART_READY_MESSAGE;
 
 /** A chart version's stored content as a chart, or undefined (not a chart any more — e.g. a masked value). */
 export function chartOf(content: string): ChartSpec | undefined {
