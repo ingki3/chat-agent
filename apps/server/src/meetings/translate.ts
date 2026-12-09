@@ -172,6 +172,8 @@ export type TranslationHost = {
    * shown as said; `hold` — only a beginning at the page's end, past them (looked at again later); else `clean`.
    */
   fastCheck?(id: string, o: FastCheck): FastAnswer;
+  /** #300 (PR #302 r18): many spans of the provisional text judged on one read of the page (`fastCheck` each). */
+  fastChecks?(id: string, ps: readonly (readonly [number, number])[]): FastAnswer[];
   /** The switch. */
   enabled(): boolean;
   /** The owner's account is active. */
@@ -2093,7 +2095,6 @@ export class MeetingTranslator {
     if (st.parts.length) this.liveJudge(meetingId, st, src, undefined, true);
     // RQ2: this result's sentence spans judged on the page of its moment (the page's own masking) and kept with it —
     // a span is sent only where both results' judgments allow it (PR #302 r10); judged again right before the call.
-    const check = (a: number, b: number) => this.fast(meetingId, { p: [a, b] }, true);
     const begin = (b: number) => {
       while (b < src.full.length && /\s/.test(src.full[b]!)) b++;
       return b;
@@ -2101,12 +2102,7 @@ export class MeetingTranslator {
     const ownEnds = sentenceEnds(src.full, src.full);
     const ownAfter = Math.max(src.from + st.covered.length, src.from, src.observed);
     const ownStart = [0, ...ownEnds].map(begin).find((b) => b >= ownAfter);
-    const judged = new Map<number, { start: number; verdict: FastVerdict }>();
-    if (ownStart !== undefined)
-      for (const e of ownEnds)
-        if (e > ownStart) judged.set(e, { start: ownStart, verdict: check(ownStart, e) });
-    st.prev = { src, judged };
-    st.want = "";
+    const own = ownStart === undefined ? [] : ownEnds.filter((e) => e > ownStart);
     const agree = !!prev;
     // The sentences on the whole provisional text (P's own coordinates, PR #302 r7): sent from the first one that
     // begins where both results recognized the words themselves and after both results' approval start (PR #302 r8),
@@ -2126,16 +2122,35 @@ export class MeetingTranslator {
     // The last agreed sentence end whose span may be sent (an earlier one when a later may not).
     const ends = all.map((e) => e - src.from).filter((e) => e > start);
     const safe = knownSafeEnd(src.held + src.full, this.host.registry) - src.held.length - src.from;
+    // The spans worth judging on the page: each that passes everything else — the result before allowed it at its
+    // moment, from no later a start (a narrower one is no less clean); a wider one (its start moved back since — a
+    // commit) waits for the next adoption (PR #302 r11).
+    const sendable = ends.filter((end) => {
+      const field = text.slice(start, end).trim();
+      if (!field || !text.startsWith(st.covered) || end > safe) return false;
+      if (!fieldsClean([field], this.host.registry)) return false;
+      const before = prev?.judged.get(src.from + end);
+      return before?.verdict === "clean" && before.start <= src.from + start;
+    });
+    // All of them — this result's own sentence spans (kept for the next) and those — on one read of the page (PR #302
+    // r18); a page it cannot read fails the adoption.
+    const vs = this.fastMany(
+      meetingId,
+      [
+        ...own.map((e) => [ownStart!, e] as const),
+        ...sendable.map((end) => [src.from + start, src.from + end] as const),
+      ],
+      true,
+    );
+    const judged = new Map<number, { start: number; verdict: FastVerdict }>();
+    own.forEach((e, k) => judged.set(e, { start: ownStart!, verdict: vs[k]! }));
+    const now = new Map(sendable.map((end, k) => [end, vs[own.length + k]!]));
+    st.prev = { src, judged };
+    st.want = "";
     for (let k = ends.length - 1; k >= 0; k--) {
       const end = ends[k]!;
-      const field = text.slice(start, end).trim();
-      if (!field || !text.startsWith(st.covered) || end > safe) continue;
-      if (!fieldsClean([field], this.host.registry)) continue;
-      // The result before allowed it at its moment — a span from no later a start (a narrower one is no less clean); a
-      // wider one (its start moved back since — a commit) waits for the next adoption (PR #302 r11).
-      const before = prev?.judged.get(src.from + end);
-      if (before?.verdict !== "clean" || before.start > src.from + start) continue;
-      const v = check(src.from + start, src.from + end);
+      const v = now.get(end);
+      if (v === undefined) continue;
       // Only a beginning of a value at the page's end, past it: not now (an earlier end would wait the same).
       if (v === "hold") break;
       if (v === "dirty") continue;
@@ -2196,6 +2211,22 @@ export class MeetingTranslator {
    * The host's page check (`fastCheck`): a page it could not read is never clean — `dirty` (nothing sent or shown),
    * and while a result is adopted, the adoption fails (thrown: `liveAdopted` resets — PR #302 r17).
    */
+  /** `fast` for many spans on one read of the page (an adoption's sentence spans — PR #302 r18). */
+  private fastMany(
+    meetingId: string,
+    ps: readonly (readonly [number, number])[],
+    adopting = false,
+  ): FastVerdict[] {
+    const vs = this.host.fastChecks
+      ? this.host.fastChecks(meetingId, ps)
+      : ps.map((p) => this.host.fastCheck?.(meetingId, { p }) ?? "clean");
+    if (vs.length !== ps.length || vs.includes("unread")) {
+      if (adopting) throw new Error("meeting page unread");
+      return ps.map(() => "dirty");
+    }
+    return vs as FastVerdict[];
+  }
+
   private fast(meetingId: string, o: FastCheck, adopting = false): FastVerdict {
     const v = this.host.fastCheck?.(meetingId, o) ?? "clean";
     if (v !== "unread") return v;
@@ -2527,37 +2558,80 @@ export function encodedStart(text: string): boolean {
   return text.length >= TAIL_MIN && /^[A-Za-z0-9+/=_\-%\\{}]+$/.test(text.slice(0, TAIL_MIN));
 }
 
+/**
+ * The page's cells prepared once for many `judgePrepared` (PR #302 r18: every sentence span of an adoption judged on
+ * one read): per form (as it is, and each cell as JSON writes it), the joined text, where each cell begins, the
+ * standard masking's ranges over it and its safe end.
+ */
+export type PreparedCells = {
+  texts: readonly string[];
+  registry: KnownSecrets;
+  forms: {
+    form: (t: string) => string;
+    joined: string;
+    at: number[];
+    hits: [number, number][];
+    end: number;
+  }[];
+};
+
+export function prepareCells(texts: readonly string[], registry: KnownSecrets): PreparedCells {
+  const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+  return {
+    texts,
+    registry,
+    forms: [(t: string) => t, esc].map((form) => {
+      let joined = "";
+      const at: number[] = [];
+      for (const t of texts) {
+        at.push(joined.length);
+        joined += form(t);
+      }
+      at.push(joined.length);
+      return {
+        form,
+        joined,
+        at,
+        hits: knownMasks(joined, { all: true, tail: true, registry }),
+        end: knownSafeEnd(joined, registry),
+      };
+    }),
+  };
+}
+
 export function judgeCells(
   texts: readonly string[],
   marks: readonly (readonly [number, number] | undefined)[],
   registry: KnownSecrets,
 ): FastVerdict {
-  const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+  return judgePrepared(prepareCells(texts, registry), marks);
+}
+
+export function judgePrepared(
+  prepared: PreparedCells,
+  marks: readonly (readonly [number, number] | undefined)[],
+): FastVerdict {
+  const { texts, registry } = prepared;
   let hold = false;
   // The cells right beside what is marked (not marked themselves): a match touching one is dirty too — the held words
   // before the provisional text may complete a value with the translation before them (PR #302 r14).
   const beside = new Set<number>();
   for (const [i, mk] of marks.entries())
     if (mk) for (const n of [i - 1, i + 1]) if (n >= 0 && n < texts.length && !marks[n]) beside.add(n);
-  for (const form of [(t: string) => t, esc]) {
-    let joined = "";
+  for (const { form, joined, at, hits, end } of prepared.forms) {
     const spans: [number, number][] = [];
     const near: [number, number][] = [];
-    for (const [i, t] of texts.entries()) {
-      const at = joined.length;
-      joined += form(t);
-      if (beside.has(i)) near.push([at, joined.length]);
-      const mk = marks[i];
+    for (const i of beside) near.push([at[i]!, at[i + 1]!]);
+    for (const [i, mk] of marks.entries()) {
       if (!mk) continue;
+      const t = texts[i]!;
       if (t.slice(mk[0], mk[1]).includes(KNOWN_PLACEHOLDER)) return "dirty";
-      spans.push([at + form(t.slice(0, mk[0])).length, at + form(t.slice(0, mk[1])).length]);
+      spans.push([at[i]! + form(t.slice(0, mk[0])).length, at[i]! + form(t.slice(0, mk[1])).length]);
     }
-    const hits = knownMasks(joined, { all: true, tail: true, registry });
     if (hits.some(([a, b]) => [...spans, ...near].some(([x, y]) => a < y && x < b))) return "dirty";
     // A beginning of a value ending where what is marked ends (what is sent — the page may go on after it, PR #302 r9).
     const last = Math.max(0, ...spans.map(([, y]) => y));
     if (last > 0 && knownSafeEnd(joined.slice(0, last), registry) < last) return "dirty";
-    const end = knownSafeEnd(joined, registry);
     if (end < joined.length) {
       if (spans.some(([, y]) => end < y)) return "dirty";
       hold = true;

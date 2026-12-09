@@ -55,7 +55,8 @@ import { bytesMs, msBytes, placeSegments, quietestCut, readWavPcm, wavHeader, wa
 import { labelSpeakers } from "../audio/merge.js";
 import { emptySpeakers, speakerOf, stitchWindow, type SpeakerState, type Turn } from "./speakers.js";
 import {
-  judgeCells,
+  judgePrepared,
+  prepareCells,
   maskReturned,
   MeetingTranslator,
   touchMeeting,
@@ -64,6 +65,7 @@ import {
   type FastCheck,
   type FastAnswer,
   type FastVerdict,
+  type PreparedCells,
   type TranslationDeps,
   type TranslationLine,
 } from "./translate.js";
@@ -640,6 +642,7 @@ export class MeetingService {
             lines: (id) => this.translationLines(id),
             liveSource: (id) => this.liveSource(id),
             fastCheck: (id, c) => this.fastCheck(id, c),
+            fastChecks: (id, ps) => this.fastChecks(id, ps),
             enabled: () => o.switch.enabled(),
             active: (userId) => !o.active || o.active(userId),
             // Its meetings' own permission (a permission taken back stops the translation too — T4).
@@ -1192,11 +1195,18 @@ export class MeetingService {
       provisional?: string;
       /** #300 (A4): the live tail the provisional text is of (its translation shown only beside it). */
       tail?: LiveTail | undefined;
-      /** #300 (RQ2): judge these cells on the page as it is now instead of returning it (`fastCheck`). */
-      check?: FastCheck;
+      /** #300 (RQ2): judge these cells on the page as it is now instead of returning it (`fastCheck`); `ps`: many spans
+       * of the provisional text on this one read (`fastChecks`). */
+      check?: FastCheck & { ps?: readonly (readonly [number, number])[] };
     },
   ):
-    | { transcript: MeetingTranscript; provisional: string; translation: string; verdict?: FastVerdict }
+    | {
+        transcript: MeetingTranscript;
+        provisional: string;
+        translation: string;
+        verdict?: FastVerdict;
+        verdicts?: FastVerdict[];
+      }
     | undefined {
     // Every other read masks the held words as the stream does (PR #293 r14): after the provisional text there is now
     // (never returned) — so a read of its own beside a snapshot never shows a held word the stream hid with it.
@@ -1275,50 +1285,68 @@ export class MeetingService {
     slots.sort((a, b) => a.seq - b.seq || a.index - b.index || a.kind - b.kind);
     if (o.check) {
       const c = o.check;
-      const verdict = (): FastVerdict => {
+      // Prepared once for every span asked about (PR #302 r18: an adoption's sentence spans judged on one read): the
+      // cells, the page's own masking of them, the cells beside, the joined forms with their masking and safe end.
+      const texts = slots.map((x) => x.get());
+      const reg = this.o.registry ?? knownSecrets;
+      let shownNow: string[] | undefined;
+      const shown = () => (shownNow ??= maskReturned(texts, reg));
+      const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+      const wholes = new Map<number, boolean>();
+      const whole = (n: number) => {
+        let w = wholes.get(n);
+        if (w === undefined) {
+          const t = texts[n]!;
+          w =
+            knownMasks(t, { all: true, registry: reg }).length > 0 ||
+            knownMasks(esc(t), { all: true, registry: reg }).length > 0;
+          wholes.set(n, w);
+        }
+        return w;
+      };
+      const at = (kind: number) => slots.findIndex((x) => x.kind === kind);
+      const k4 = at(4);
+      let all: PreparedCells | undefined;
+      let but4: PreparedCells | undefined;
+      const verdictOf = (q: {
+        p?: readonly [number, number] | undefined;
+        translation?: string | undefined;
+      }): FastVerdict => {
         // What is judged of the provisional text, or after it, must be shown as it was said (not masked, not cut).
-        if ((c.p || c.translation) && provisional !== (o.provisional ?? "")) return "dirty";
+        if ((q.p || q.translation) && provisional !== (o.provisional ?? "")) return "dirty";
         const marks = slots.map((x): readonly [number, number] | undefined => {
-          const t = x.get();
-          if (x.kind === 3 && c.p) return c.p;
-          if (x.kind === 4) return [0, t.length];
+          if (x.kind === 3 && q.p) return q.p;
+          if (x.kind === 4) return [0, x.get().length];
           return undefined;
         });
-        const texts = slots.map((x) => x.get());
         // Every cell asked about is on the page (its slot there, the span inside it) — else not clean (PR #302 r16).
-        const at = (kind: number) => slots.findIndex((x) => x.kind === kind);
-        if (c.p && (at(3) < 0 || texts[at(3)]!.length < c.p[1])) return "dirty";
-        if (c.translation && at(4) < 0) return "dirty";
-        const reg = this.o.registry ?? knownSecrets;
+        if (q.p && (at(3) < 0 || texts[at(3)]!.length < q.p[1])) return "dirty";
+        if (q.translation && k4 < 0) return "dirty";
         // The page's own masking first (`maskReturned`, as it is shown): a cell of what is marked masked — dirty; then
-        // what it cannot see (JSON forms, a beginning at an end) by `judgeCells`.
-        const shownNow = maskReturned(texts, reg);
-        if (marks.some((mk, i) => mk && shownNow[i] !== texts[i])) return "dirty";
+        // what it cannot see (JSON forms, a beginning at an end) by `judgePrepared`.
+        if (marks.some((mk, i) => mk && shown()[i] !== texts[i])) return "dirty";
         // The cells right beside them (the held words before the provisional text, …): a known value whole there, raw
         // or as the stream writes it — dirty too (PR #302 r11); a beginning at the page's end stays a hold.
-        const esc = (t: string) => JSON.stringify(t).slice(1, -1);
-        const whole = (t: string) =>
-          knownMasks(t, { all: true, registry: reg }).length > 0 ||
-          knownMasks(esc(t), { all: true, registry: reg }).length > 0;
         // A cell beside them a masking hides something of — this read's display masking (`shownNow`: every cell a range
         // touches, not only the one its marker is in), the held words' own (`touched`: a range from the line's stored
         // words, its marker there), or one before (a `[숨김]` in it): dirty too (PR #302 r12, r13).
         const hidden = (n: number) =>
-          shownNow[n] !== texts[n] ||
+          shown()[n] !== texts[n] ||
           read.touched.has(`${slots[n]!.kind}:${slots[n]!.seq}.${slots[n]!.index}`) ||
           texts[n]!.includes(KNOWN_PLACEHOLDER);
         for (const [i, mk] of marks.entries())
           if (mk)
             for (const n of [i - 1, i + 1])
-              if (n >= 0 && n < texts.length && !marks[n] && (whole(texts[n]!) || hidden(n))) return "dirty";
-        const first = judgeCells(texts, marks, reg);
+              if (n >= 0 && n < texts.length && !marks[n] && (whole(n) || hidden(n))) return "dirty";
+        const first = judgePrepared((all ??= prepareCells(texts, reg)), marks);
         // With the translation in its slot, and without it (the page then ends with the provisional text).
-        const k = slots.findIndex((x) => x.kind === 4);
-        if (first === "dirty" || k < 0) return first;
-        const second = judgeCells(
-          texts.filter((_, i) => i !== k),
-          marks.filter((_, i) => i !== k),
-          reg,
+        if (first === "dirty" || k4 < 0) return first;
+        const second = judgePrepared(
+          (but4 ??= prepareCells(
+            texts.filter((_, i) => i !== k4),
+            reg,
+          )),
+          marks.filter((_, i) => i !== k4),
         );
         return second === "dirty" ? "dirty" : first === "hold" || second === "hold" ? "hold" : "clean";
       };
@@ -1326,7 +1354,7 @@ export class MeetingService {
         transcript: { version: m.transcriptVersion, liveTail, pieces: [] },
         provisional,
         translation,
-        verdict: verdict(),
+        ...(c.ps ? { verdicts: c.ps.map((p) => verdictOf({ p })) } : { verdict: verdictOf(c) }),
       };
     }
     const shownTexts = maskReturned(
@@ -1445,6 +1473,27 @@ export class MeetingService {
   }
 
   /** #300 (RQ2): the provisional translation's one check — the page as the stream shows it now (`readTranscript`). */
+  /**
+   * #300 (PR #302 r18): many spans of the provisional text judged on one read of the page (an adoption's sentence
+   * spans) — as `fastCheck` for each, failing closed the same way (`unread` for all).
+   */
+  private fastChecks(conversationId: string, ps: readonly (readonly [number, number])[]): FastAnswer[] {
+    if (!ps.length) return [];
+    try {
+      const tail = this.liveTails.get(conversationId);
+      const live = this.provisionalLines(conversationId);
+      if (!tail || live.tail !== tail || !live.lines.length) return ps.map(() => "unread");
+      const provisional = meetingProvisionalText(live.lines);
+      const inside = (p: readonly [number, number]) =>
+        p[0] >= 0 && p[0] <= p[1] && p[1] <= provisional.length;
+      const r = this.readTranscript(conversationId, undefined, { provisional, tail, check: { ps } });
+      if (!r?.verdicts) return ps.map(() => "unread");
+      return ps.map((p, k) => (inside(p) ? r.verdicts![k]! : "dirty"));
+    } catch {
+      return ps.map(() => "unread");
+    }
+  }
+
   private fastCheck(conversationId: string, c: FastCheck): FastAnswer {
     // Fails closed (PR #302 r16, r17): a page it cannot read — the meeting's state unread (`provisionalLines` then gives
     // none), another tail, an exception — is `unread` (never clean; an adoption under way fails on it); what is judged

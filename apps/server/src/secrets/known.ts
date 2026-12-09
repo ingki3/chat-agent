@@ -1737,6 +1737,8 @@ const inUnit = (c: number) =>
 
 /** `knownPieceAtStart`: the confirmed masking runs it may take before it counts the text as found. */
 const TRIES = 8;
+/** `knownPieceAtStart`: how much of the text the matcher reads after a cut inside one written character. */
+const WINDOW = 64;
 
 /**
  * #300 (PR #302 r11–r14): whether some text placed right before `text` — a translation not given yet, of a held line
@@ -1796,6 +1798,8 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
   };
   const views = passes(text);
   const view = stripped(text);
+  // The same for every value (PR #302 r18: computed once, not per value).
+  const lowerView = view.v.replace(/[A-F]/g, (c) => c.toLowerCase());
   let head = -1;
   for (let d = 0; d < view.v.length && head < 0; d++) if (view.end[d]! >= TAIL_MIN) head = d + 1;
   for (const v of values) {
@@ -1824,8 +1828,17 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
       if (r.end === EXHAUSTED) exhausted = true;
       return r.end === PARTIAL || (r.end >= 0 && w.covers(r.end) - cut >= TAIL_MIN);
     };
-    /** `before` (the value up to character j, then `cut`) worth the masking: the matcher goes on through `text`. */
-    const worth = (j: number, cut: string) => passes(cut + text).some((w) => goes(w, j, cut.length));
+    /**
+     * `before` (the value up to character j, then `cut`) worth the masking: the matcher goes on through `text` — read
+     * on its first `WINDOW` characters (PR #302 r18: not the whole text again for every cut; a text alike to the value
+     * that far is worth it, the masking itself deciding), the passes built counted as work.
+     */
+    const head0 = n > WINDOW ? text.slice(0, WINDOW) : text;
+    const worth = (j: number, cut: string) => {
+      const ps = passes(cut + head0);
+      work.left -= ps.length * (cut.length + head0.length);
+      return ps.some((w) => goes(w, j, cut.length));
+    };
     // Between two characters: `text` from the value's j-th one on (j ≥ 1), in each of the scan's passes.
     for (const w of views)
       for (const cp of startsAt(ix, w.v, 0))
@@ -1870,10 +1883,7 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
     }
     // Inside its hex (any case) or its base64: the stripped text's start found in it, on to its end or the text's.
     if (head > 0)
-      for (const [lit, hay] of [
-        [ix.hex, view.v.replace(/[A-F]/g, (c) => c.toLowerCase())],
-        ...ix.cores.map((c) => [c, view.v] as const),
-      ] as const) {
+      for (const [lit, hay] of [[ix.hex, lowerView], ...ix.cores.map((c) => [c, view.v] as const)] as const) {
         const want = hay.slice(0, head);
         if (!gramsMayHold(ix, want)) continue;
         for (let k = lit.indexOf(want, 1); k !== -1; k = lit.indexOf(want, k + 1)) {
