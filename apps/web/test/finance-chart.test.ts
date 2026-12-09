@@ -3,13 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
-import {
-  ARTIFACT_CHART_READY_MESSAGE,
-  ARTIFACT_REDACTED_NOTICE,
-  type ArtifactDetail,
-  type ChartSpec,
-  type PublicPart,
-} from "@agentlee/shared";
+import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
 import {
   autoShowRef,
@@ -18,7 +12,7 @@ import {
   chartOf,
   isChartReady,
 } from "../src/chat/finance-chart.js";
-import { artifactKey } from "../src/artifacts/viewer.js";
+import { Rounds } from "../src/rounds.js";
 
 /**
  * The finance chart in an answer (#306): the table part names the chart `finance_chart` made (ids only); the screen
@@ -77,93 +71,33 @@ describe("the chart above the finance table (#306)", () => {
     artifactVersion: 1,
     chart: { artifactId: "C", version: 1 },
   };
-  const detail = (o: Partial<ArtifactDetail["versions"][number]> = {}): ArtifactDetail => ({
-    id: "C",
-    conversationId: "conv",
-    messageId: "m",
-    runId: "r",
-    kind: "chart",
-    title: SPEC.title!,
-    language: null,
-    latestVersion: 1,
-    createdAt: 1,
-    updatedAt: 1,
-    versions: [
-      {
-        version: 1,
-        contentHash: "h",
-        bytes: 1,
-        title: SPEC.title!,
-        language: null,
-        runId: "r",
-        revertedFrom: null,
-        createdAt: 1,
-        ...o,
-      },
-    ],
-  });
-  const render = (d: ArtifactDetail | undefined, content?: string) => {
-    const qc = new QueryClient();
-    if (d) qc.setQueryData(artifactKey("C"), d);
-    if (content !== undefined)
-      qc.setQueryData([...artifactKey("C"), "v", 1, d?.versions[0]?.contentHash ?? ""], {
-        version: 1,
-        kind: "chart",
-        content,
-      });
-    return renderToStaticMarkup(
+  const render = () =>
+    renderToStaticMarkup(
       createElement(
         MemoryRouter,
         null,
-        createElement(QueryClientProvider, { client: qc }, createElement(Parts, { parts: [table] })),
+        createElement(
+          QueryClientProvider,
+          { client: new QueryClient() },
+          createElement(Parts, { parts: [table] }),
+        ),
       ),
     );
-  };
 
-  it("the exact version's server page in the sandboxed frame, a table switch and the way to its page", () => {
-    const html = render(detail(), JSON.stringify(SPEC));
-    expect(html).toContain('data-testid="finance-chart"');
-    expect(html).toContain(`src="${chartFrameSrc("C", 1, "h")}"`);
-    expect(html).toContain('src="/a/C/v/1/raw?h=h"');
-    expect(html).toContain('sandbox="allow-scripts"');
-    expect(html).toContain('data-kind="candle"');
-    expect(html).toContain("표로 보기");
-    // Hidden until the page in the frame says it is the chart (and "크게 보기" waits for that too).
-    expect(html).toContain('data-state="loading"');
-    expect(html).toContain("visibility:hidden");
+  it("before its first round's own read is in: no frame, no table rows, no way to the chart's page", () => {
+    const html = render();
+    expect(html).toContain('data-testid="finance-chart-checking"');
+    expect(html).not.toContain("<iframe");
     expect(html).not.toContain("크게 보기");
-    // The chart is shown first; the table is one switch away (never both at once).
+    expect(html).toContain("표로 보기");
+    // The answer's rows are never shown from the message as they are (the table is read again first).
+    expect(html).not.toContain("2026-11-13");
     expect(html).not.toContain('data-testid="table-part"');
-    // No chart data in the page around the frame: the frame draws it.
-    expect(html).not.toContain("Yahoo Finance");
   });
 
-  it("a version it may not read leaves a notice in the chart's place — never a frame", () => {
-    const cases: [string, ArtifactDetail, string | undefined, string][] = [
-      ["redacted", detail({ redacted: true }), undefined, ARTIFACT_REDACTED_NOTICE],
-      ["not visible", { ...detail(), versions: [] }, undefined, "이 차트를 볼 수 없어요."],
-      ["not a chart", { ...detail(), kind: "table" }, undefined, "이 차트를 볼 수 없어요."],
-      ["masked into no chart", detail(), JSON.stringify({ ...SPEC, labels: [] }), "차트를 그리지 못했어요."],
-    ];
-    for (const [label, d, content, text] of cases) {
-      const html = render(d, content);
-      expect(html, label).toContain('data-testid="finance-chart-off"');
-      expect(html, label).toContain(text);
-      expect(html, label).not.toContain("<iframe");
-    }
-    // Still loading: nothing of the frame yet either.
-    expect(render(undefined)).not.toContain("<iframe");
-  });
-
-  it("the frame follows the version's content hash: a rescrubbed version is a new frame, never the old page", () => {
-    const before = render(detail({ contentHash: "a".repeat(64) }), JSON.stringify(SPEC));
-    const after = render(detail({ contentHash: "b".repeat(64) }), JSON.stringify(SPEC));
-    expect(before).toContain(`src="${chartFrameSrc("C", 1, "a".repeat(64))}"`);
-    expect(after).toContain(`src="${chartFrameSrc("C", 1, "b".repeat(64))}"`);
+  it("the frame's address follows the version's content hash; only the chart page's own message counts as loaded", () => {
+    expect(chartFrameSrc("C", 1, "h")).toBe("/a/C/v/1/raw?h=h");
     expect(chartFrameSrc("C", 1, "a".repeat(64))).not.toBe(chartFrameSrc("C", 1, "b".repeat(64)));
-    // The whole version masked (409 on every path): the notice, no frame.
-    expect(render(detail({ redacted: true }))).not.toContain("<iframe");
-    // Only the chart page's own message counts as loaded.
     expect(isChartReady({ type: ARTIFACT_CHART_READY_MESSAGE })).toBe(true);
     expect(isChartReady({ type: ARTIFACT_CHART_READY_MESSAGE, x: 1 })).toBe(false);
     expect(isChartReady({ type: "agentlee:escape" })).toBe(false);
@@ -209,5 +143,67 @@ describe("the chart above the finance table (#306)", () => {
     expect(wide).toBeGreaterThanOrEqual(Math.ceil(((760 - 32) * 420) / 760) + 32);
     const more = { ...SPEC, notes: ["가".repeat(200)] };
     expect(chartFrameHeight(more, 360)).toBeGreaterThan(narrow + 18 * 3);
+  });
+});
+
+describe("confirmation rounds (#306 replan RX2)", () => {
+  /** A request the test answers itself. */
+  const deferred = <T>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  it("an answer to a request of an earlier round is never the confirmation; the current round's own one is", async () => {
+    const asked: ReturnType<typeof deferred<string>>[] = [];
+    const r = new Rounds<string>(() => {
+      const d = deferred<string>();
+      asked.push(d);
+      return d.promise;
+    });
+    r.next(); // round 1: its request on its way
+    r.next(); // a trigger (focus, back into view): round 2 asks again, never reuses round 1's request
+    expect(asked).toHaveLength(2);
+    asked[0]!.resolve("old");
+    await tick();
+    expect(r.state()).toMatchObject({ confirmed: false, data: undefined, round: 2 });
+    asked[1]!.resolve("new");
+    await tick();
+    expect(r.state()).toMatchObject({ confirmed: true, data: "new" });
+    // The next round hides again until its own request is in; meanwhile the last answer is kept (for layout only).
+    r.next();
+    expect(r.state()).toMatchObject({ confirmed: false, data: "new" });
+    asked[2]!.reject(new Error("403"));
+    await tick();
+    expect(r.state().confirmed).toBe(false);
+    expect(r.state().error).toBeInstanceOf(Error);
+  });
+
+  it("a success in the same millisecond still counts (no clock is compared)", async () => {
+    const now = Date.now;
+    Date.now = () => 1_000; // every step in the same millisecond
+    try {
+      const r = new Rounds<number>(async () => 1);
+      r.next();
+      await tick();
+      expect(r.state()).toMatchObject({ confirmed: true, data: 1 });
+    } finally {
+      Date.now = now;
+    }
+  });
+
+  it("no state outside a screen: two rounds (two accounts, two screens) never share a confirmation", async () => {
+    const a = new Rounds<string>(async () => "a");
+    const b = new Rounds<string>(() => new Promise<string>(() => {}));
+    a.next();
+    b.next();
+    await tick();
+    expect(a.state().confirmed).toBe(true);
+    expect(b.state()).toMatchObject({ confirmed: false, data: undefined });
   });
 });

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { expect, test, type Frame, type Locator, type Page } from "@playwright/test";
-import { MOM, backToChat, newConversation, sendMessage as send, useAccount } from "./helpers.js";
+import { MOM, SON, backToChat, newConversation, sendMessage as send, useAccount } from "./helpers.js";
 
 /**
  * Finance table and chart artifacts (#31, PRD FR-7.5, 수용 기준 4, M4 completion criterion); 관심 종목 (FR-7.7) was removed
@@ -205,7 +205,7 @@ test("coming back to the window checks the chart again at once: a version no lon
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
 });
 
-test("offline when the tab comes back: the chart and '크게 보기' stay hidden until a check succeeds", async ({
+test("offline when the tab comes back: the chart and '크게 보기' stay away until a new round's check succeeds", async ({
   page,
   baseURL,
 }) => {
@@ -213,10 +213,11 @@ test("offline when the tab comes back: the chart and '크게 보기' stay hidden
   await answerChart(reply);
   await page.context().setOffline(true);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "checking");
-  await expect(reply.getByTestId("finance-chart")).toBeHidden();
+  // The round's own request cannot be made: nothing of the chart, no way to its page.
+  await expect(reply.locator('[data-testid="finance-chart"][data-state="ready"]')).toHaveCount(0);
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
   await page.context().setOffline(false);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {
     timeout: 10_000,
   });
@@ -281,6 +282,121 @@ test("a frame that loads again and is refused this time becomes the notice (each
   await frame.evaluate(() => location.reload());
   await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
   await expect(reply.getByTestId("finance-chart-off")).toContainText("이 차트를 볼 수 없어요.");
+  await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+});
+
+/** Four charts in one conversation (one request after another), as a reader sees them. */
+async function fourCharts(page: Page, baseURL: string): Promise<Locator> {
+  await useAccount(page, MOM);
+  const conv = await newConversation(
+    page.request,
+    baseURL,
+    `금융 차트 4개 ${crypto.randomUUID().slice(0, 6)}`,
+  );
+  await page.goto(`/c/${conv.id}`);
+  for (const q of [
+    "NVDA 캔들 차트 3개월",
+    "AAPL 1개월 차트",
+    "MSFT 3개월 차트",
+    "AAPL, 005930 6개월 비교 차트",
+  ]) {
+    await send(page, q);
+    await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete", {
+      timeout: 20_000,
+    });
+  }
+  const charts = page.getByTestId("finance-chart-part");
+  await expect(charts).toHaveCount(4);
+  return charts;
+}
+const idOf = async (part: Locator) =>
+  /\/a\/([^/]+)\/v\//.exec((await part.getByTestId("finance-chart").getAttribute("src"))!)![1]!;
+
+test("four charts: one no longer readable is removed at the conversation's next 60 s re-read, the others stay", async ({
+  page,
+  baseURL,
+}) => {
+  await page.clock.install();
+  const charts = await fourCharts(page, baseURL!);
+  for (let k = 0; k < 4; k++)
+    await expect(charts.nth(k).getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {
+      timeout: 20_000,
+    });
+  const last = await idOf(charts.nth(3));
+  // That chart's share went while the conversation stays readable: its detail now answers 403.
+  await page.route(new RegExp(`/api/artifacts/${last}$`), (route) =>
+    route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "forbidden" }),
+    }),
+  );
+  // No focus, no scroll: only the conversation's periodic re-read (60 s) comes.
+  await page.clock.fastForward(61_000);
+  await expect(charts.nth(3).getByTestId("finance-chart-off")).toBeVisible({ timeout: 15_000 });
+  await expect(charts.nth(3).getByTestId("finance-chart")).toHaveCount(0);
+  for (let k = 0; k < 3; k++)
+    await expect(charts.nth(k).getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {
+      timeout: 15_000,
+    });
+});
+
+test("scrolled back into view: hidden until a request of that round succeeds", async ({ page, baseURL }) => {
+  const charts = await fourCharts(page, baseURL!);
+  const first = charts.nth(0);
+  await expect(first.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {
+    timeout: 20_000,
+  });
+  const id = await idOf(first);
+  await charts.nth(3).scrollIntoViewIfNeeded();
+  // From now on the first chart's detail waits until the test lets it go.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  await page.route(new RegExp(`/api/artifacts/${id}$`), async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await first.scrollIntoViewIfNeeded();
+  await expect(first.getByTestId("finance-chart")).toHaveAttribute("data-state", "checking");
+  await expect(first.getByTestId("finance-chart")).toBeHidden();
+  await expect(first.getByTestId("finance-chart-open")).toHaveCount(0);
+  release();
+  await expect(first.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {
+    timeout: 10_000,
+  });
+});
+
+test("'표로 보기' left open: a table no longer readable is removed at the next trigger", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "AAPL, 005930 6개월 비교 차트");
+  await answerChart(reply);
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(reply.getByTestId("table-part")).toBeVisible({ timeout: 10_000 });
+  await page.route(/\/api\/artifacts\/[^/]+\/versions\/\d+$/, (route) =>
+    route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "forbidden" }),
+    }),
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
+  await expect(reply.getByTestId("table-part")).toHaveCount(0);
+});
+
+test("another account in the same tab (no reload): nothing of the chart stays at the next trigger", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  await answerChart(reply);
+  // The session becomes the son's (who may not read this conversation), the page is not reloaded.
+  await useAccount(page, SON);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
+  await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
 });
 

@@ -16,6 +16,7 @@ import { ShareButton } from "../shares/ShareDialog.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
+import { useRounds } from "../rounds.js";
 
 /**
  * The artifact viewer of the `/a/:id` page (#27, #172): the sandboxed frame — or, for markdown and code, the chat's
@@ -160,38 +161,6 @@ export type VersionControl = {
 };
 
 /**
- * Whether what a query holds was read **after** the screen last came back (#306 review): the query is read again on
- * every window focus and tab return (React Query alone follows only `visibilitychange`), and until such a read has
- * succeeded — while it runs, or is paused offline — the caller hides what it shows from that data (a frame of a
- * version a rescrub or a narrowed share has changed since). True from mount once a read made after it succeeded.
- */
-export function useRevalidated(
-  q: { refetch: () => unknown; dataUpdatedAt: number; isError: boolean },
-  on = true,
-) {
-  const [since, setSince] = useState(() => Date.now());
-  const refetch = useRef(q.refetch);
-  useEffect(() => {
-    refetch.current = q.refetch;
-  });
-  useEffect(() => {
-    if (!on) return;
-    const again = () => {
-      if (document.visibilityState !== "visible") return;
-      setSince(Date.now());
-      void refetch.current();
-    };
-    window.addEventListener("focus", again);
-    document.addEventListener("visibilitychange", again);
-    return () => {
-      window.removeEventListener("focus", again);
-      document.removeEventListener("visibilitychange", again);
-    };
-  }, [on]);
-  return on && !q.isError && q.dataUpdatedAt > since;
-}
-
-/**
  * One artifact as a viewer shows it. The chosen version is the viewer's own, or `control`'s (the panel's address).
  * Nothing chosen (or a version that does not exist) shows the newest one and follows it: a later edit shows at once.
  */
@@ -271,11 +240,22 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     queryFn: () => artifacts.get(id),
     retry: false,
     enabled: !revoked,
-    // Never trusted from the cache (#306 review): read again on mount, focus and tab return; the body stays hidden
-    // until that read is in (`confirmed`), so a document from before a rescrub is not shown again.
+    // Re-read in confirmation rounds below, never on the cache's own schedule.
     staleTime: 0,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
   });
-  const confirmed = useRevalidated(query, !revoked);
+  // Never trusted from the cache (#306 replan RX2): on mount, window focus, the tab shown again and back online, a
+  // round cancels any read on its way and reads the detail again; the title and the body show only once the current
+  // round's own read succeeded (`confirmed`), so a document or title from before a rescrub is not shown again.
+  const check = useRounds(
+    async () => {
+      await qc.cancelQueries({ queryKey: key });
+      return qc.fetchQuery({ queryKey: key, queryFn: () => artifacts.get(id), staleTime: 0, retry: false });
+    },
+    { enabled: !revoked, key: id },
+  );
+  const confirmed = check.confirmed && !query.isError;
   if (query.isSuccess && !loaded) setLoaded(true);
   const data = query.data;
   const [own, setOwn] = useState<number | undefined>();
@@ -303,7 +283,8 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     onOwner: () => setOwner(true),
   });
   const info = data?.versions.find((v) => v.version === version);
-  const title = info?.title ?? data?.title ?? "";
+  // A fixed title until the detail is confirmed again (a title masked since must not show from the cache).
+  const title = confirmed ? (info?.title ?? data?.title ?? "") : "아티팩트";
   // A chart's PNG is drawn here first; the server renders it only when that fails. Everything else is the server's.
   const exportAs = async (format: ArtifactExportFormat) => {
     if (!data || version === undefined) return;

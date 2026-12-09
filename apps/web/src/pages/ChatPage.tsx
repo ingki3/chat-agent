@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { RecheckTick } from "../rounds.js";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams } from "react-router";
 import {
@@ -636,7 +637,11 @@ export function ChatPage() {
           conversation has loaded only adds its panel beside it — the thread, its scroll watch and the composer's
           draft are never mounted again. */}
       <div className="chat-split" data-testid="chat-split">
-        <div className="chat-main">{chat}</div>
+        {/* The conversation's own re-read (every 60 s and on focus): its finance charts and tables are checked again
+            with it (#306 replan RX1 — the same update contract as the answer's other parts). */}
+        <RecheckTick.Provider value={conv.dataUpdatedAt}>
+          <div className="chat-main">{chat}</div>
+        </RecheckTick.Provider>
         {meeting && (
           <aside className="meeting-side" aria-label="회의" data-testid="meeting-side">
             <MeetingPanel conversationId={id} />

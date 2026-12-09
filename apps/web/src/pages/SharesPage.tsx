@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { RecheckTick } from "../rounds.js";
 import { Link, useNavigate } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SHARE_FORK_NOTICE, type PublicPart, type SharedView } from "@agentlee/shared";
@@ -296,13 +297,16 @@ export function SharedViewPage({ id }: { id: string }) {
         {/* Artifact cards open the shared artifact's own page (#172: as in the chat), which leads back here. */}
         {/* File citations open the viewer (#24) — what it serves is this projection's only (#29). */}
         <FileViewContext.Provider value={d.conversation?.id ?? null}>
-          <ol className="shared-messages">
-            {d.messages.map((m) => (
-              <li key={m.id} className={`msg ${m.role}`} data-testid="shared-message">
-                <Parts parts={m.parts as PublicPart[]} visual={m.role === "assistant"} />
-              </li>
-            ))}
-          </ol>
+          {/* Charts and tables in it are checked again with the view's re-read, at most once a minute (#306). */}
+          <RecheckTick.Provider value={Math.floor(view.dataUpdatedAt / 60_000)}>
+            <ol className="shared-messages">
+              {d.messages.map((m) => (
+                <li key={m.id} className={`msg ${m.role}`} data-testid="shared-message">
+                  <Parts parts={m.parts as PublicPart[]} visual={m.role === "assistant"} />
+                </li>
+              ))}
+            </ol>
+          </RecheckTick.Provider>
         </FileViewContext.Provider>
         {d.files.length > 0 && (
           <section aria-label="파일">
