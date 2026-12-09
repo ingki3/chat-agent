@@ -1289,6 +1289,16 @@ export class MeetingService {
         // what it cannot see (JSON forms, a beginning at an end) by `judgeCells`.
         const shownNow = maskReturned(texts, reg);
         if (marks.some((mk, i) => mk && shownNow[i] !== texts[i])) return "dirty";
+        // The cells right beside them (the held words before the provisional text, …): a known value whole there, raw
+        // or as the stream writes it — dirty too (PR #302 r11); a beginning at the page's end stays a hold.
+        const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+        const whole = (t: string) =>
+          knownMasks(t, { all: true, registry: reg }).length > 0 ||
+          knownMasks(esc(t), { all: true, registry: reg }).length > 0;
+        for (const [i, mk] of marks.entries())
+          if (mk)
+            for (const n of [i - 1, i + 1])
+              if (n >= 0 && n < texts.length && !marks[n] && whole(texts[n]!)) return "dirty";
         const first = judgeCells(texts, marks, reg);
         // With the translation in its slot, and without it (the page then ends with the provisional text).
         const k = slots.findIndex((x) => x.kind === 4);

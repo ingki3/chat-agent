@@ -27,7 +27,13 @@ import {
   type UsageReport,
 } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
-import { KNOWN_PLACEHOLDER, knownMasks, knownSafeEnd, type KnownSecrets } from "../secrets/known.js";
+import {
+  KNOWN_PLACEHOLDER,
+  knownMasks,
+  knownSafeEnd,
+  knownSuffixAtStart,
+  type KnownSecrets,
+} from "../secrets/known.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import type { UsageAttempt } from "../usage/store.js";
 import { maskTexts } from "./redact.js";
@@ -268,7 +274,7 @@ type LiveState = {
    * moment for each of its sentence ends (P's own coordinates: the span from its first sentence still to send up to
    * that end — PR #302 r4, r10): a span is sent only where both results' judgments allow it.
    */
-  prev: { src: LiveSrc; judged: Map<number, FastVerdict> } | undefined;
+  prev: { src: LiveSrc; judged: Map<number, { start: number; verdict: FastVerdict }> } | undefined;
   covered: string;
   parts: string[];
   /** How its translations are joined on the page (none for Japanese and Chinese). */
@@ -295,6 +301,8 @@ type LiveJob = {
   from: string;
   want: string;
   start: number;
+  /** When its answer's stream ended (its session's clean-up after it is not part of the reception delay — A6). */
+  received?: number;
   done?: Promise<void>;
 };
 
@@ -1340,29 +1348,34 @@ export class MeetingTranslator {
   }
 
   /**
-   * #300 (A4, PR #302 r5–r7): the provisional translation in order — shown only once every confirmed line before it has
-   * its final translation: a stored one, its approval revoked, or its tries used up with no call under way. A held line
-   * is passed over: its translation only comes once it is confirmed — a commit, which withdraws the provisional
-   * translation first (A2, RT1).
+   * #300 (A4, PR #302 r5–r7, r11): what the provisional translation waits for — a translation still to come before it:
+   * of a confirmed line (`confirmed` — not shown till it is final: a stored translation, its approval revoked, its tries
+   * used up with no call under way), or only of a held line (`held` — its translation comes once it is confirmed). None:
+   * every line before it final.
    */
-  private ordered(m: MeetingRow, lines: readonly TranslationLine[]): boolean {
+  private waiting(m: MeetingRow, lines: readonly TranslationLine[]): "confirmed" | "held" | undefined {
     const id = m.conversationId;
     const targets = this.targets(id);
     const rows = new Map(this.rows(id).map((r) => [rowKey(r), r]));
     const busy = new Set<string>();
     for (const j of [this.jobs.get(id), this.unsaved.get(id)?.job])
       for (const l of j?.plan.lines ?? []) busy.add(key(l));
-    return lines.every((l, i) => {
+    let held = false;
+    for (const [i, l] of lines.entries()) {
       const b = this.boundaryOf(targets, l);
       const target = b?.targetLang;
-      if (!b || !target || l.lang === target || !l.released) return true;
+      if (!b || !target || l.lang === target || b.revoked) continue;
+      if (!l.released) {
+        held = true;
+        continue;
+      }
       const r = rows.get(key(l));
       const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
-      if (ok && r.status === "done" && r.text !== null) return true;
-      if (b.revoked) return true;
-      if (busy.has(key(l))) return false;
-      return this.tries(id, this.triesKey(lines, i, b), r, ok).n >= this.limits.attempts;
-    });
+      if (ok && r.status === "done" && r.text !== null) continue;
+      if (busy.has(key(l)) || this.tries(id, this.triesKey(lines, i, b), r, ok).n < this.limits.attempts)
+        return "confirmed";
+    }
+    return held ? "held" : undefined;
   }
 
   /** #300: the provisional text the provisional translation reads — none while it is cut on the page. */
@@ -1443,7 +1456,11 @@ export class MeetingTranslator {
     const v = this.evaluate(m, { apply: true });
     if (v.state !== "active") return this.drop(id);
     const kept = this.unsaved.get(id);
-    if (kept) return this.saveAgain(id, kept);
+    if (kept) {
+      this.saveAgain(id, kept);
+      if (this.unsaved.has(id)) return;
+      // #300 (A3, PR #302 r11): written now — the rest of its confirmed work planned at once, before any provisional call.
+    }
     const state = `${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}:${m.translationConnectionId ?? ""}`;
     if (this.idleAt.get(id) === state) return;
     const lines = this.host.lines(id);
@@ -1762,12 +1779,13 @@ export class MeetingTranslator {
     code: MeetingCode | null,
     count: number,
     started: number,
+    ended?: number,
   ): void {
     logEvent(this.host.log, code ? "warn" : "info", "meeting.translation_live", {
       conversationId: meetingId,
       meetingLive: kind,
       count: code ? 0 : count,
-      durationMs: this.host.now() - started,
+      durationMs: (ended ?? this.host.now()) - started,
       ...(code ? { meetingCode: code } : {}),
     });
   }
@@ -2054,8 +2072,10 @@ export class MeetingTranslator {
     const ownEnds = sentenceEnds(src.full, src.full);
     const ownAfter = Math.max(src.from + st.covered.length, src.from, src.observed);
     const ownStart = [0, ...ownEnds].map(begin).find((b) => b >= ownAfter);
-    const judged = new Map<number, FastVerdict>();
-    if (ownStart !== undefined) for (const e of ownEnds) if (e > ownStart) judged.set(e, check(ownStart, e));
+    const judged = new Map<number, { start: number; verdict: FastVerdict }>();
+    if (ownStart !== undefined)
+      for (const e of ownEnds)
+        if (e > ownStart) judged.set(e, { start: ownStart, verdict: check(ownStart, e) });
     const prev = st.prev;
     st.prev = { src, judged };
     st.want = "";
@@ -2083,8 +2103,10 @@ export class MeetingTranslator {
       const field = text.slice(start, end).trim();
       if (!field || !text.startsWith(st.covered) || end > safe) continue;
       if (!fieldsClean([field], this.host.registry)) continue;
-      // The result before allowed it at its moment (its span from no later a start: a narrower one is no less clean).
-      if (prev?.judged.get(src.from + end) !== "clean") continue;
+      // The result before allowed it at its moment — a span from no later a start (a narrower one is no less clean); a
+      // wider one (its start moved back since — a commit) waits for the next adoption (PR #302 r11).
+      const before = prev?.judged.get(src.from + end);
+      if (before?.verdict !== "clean" || before.start > src.from + start) continue;
       const v = check(src.from + start, src.from + end);
       // Only a beginning of a value at the page's end, past it: not now (an earlier end would wait the same).
       if (v === "hold") break;
@@ -2203,7 +2225,13 @@ export class MeetingTranslator {
     // page's end: kept, not shown. In order (PR #302 r6): shown only once every line before it has its final
     // translation — else it waits.
     if (this.liveJudge(meetingId, st, src, shown) !== "clean") return undefined;
-    return this.ordered(m!, this.host.lines(meetingId) ?? []) ? shown : undefined;
+    // In order: a confirmed line's translation still to come — not shown yet. Only a held line's (it comes once the
+    // line is confirmed, a commit that withdraws this first): shown unless it begins with the end of a known value
+    // (TAIL_MIN on — that translation may hold the rest: PR #302 r11) — then kept hidden till it is final.
+    const wait = this.waiting(m!, this.host.lines(meetingId) ?? []);
+    if (wait === "confirmed") return undefined;
+    if (wait === "held" && knownSuffixAtStart(shown, this.host.registry)) return undefined;
+    return shown;
   }
 
   /** What was agreed reads the same at the start of the source now (P's own coordinates) and still ends a sentence. */
@@ -2258,7 +2286,7 @@ export class MeetingTranslator {
     // One `meeting.translation_live` per call at its answer's receipt (RQ2 — the reception delay), whichever way it
     // ended (P3 of PR #302 r2: an exception too).
     job.done = this.liveRun(job, m.ownerId, m.sourceLang)
-      .then((code) => this.logLive(job.meetingId, "provisional", code, 1, started))
+      .then((code) => this.logLive(job.meetingId, "provisional", code, 1, started, job.received))
       .catch((e: unknown) => {
         logEvent(this.host.log, "warn", "meeting.translation_failed", {
           conversationId: job.meetingId,
@@ -2292,7 +2320,9 @@ export class MeetingTranslator {
     if (!this.liveCurrent(job)) return undefined;
     const m = this.host.get(job.meetingId);
     const ctx = m && this.liveContext(m);
-    if (!m || !ctx || ctx.key !== job.state.key || !ctx.verdict.access.ok) return undefined;
+    if (!m || !ctx || ctx.key !== job.state.key) return undefined;
+    // RF2 "not now" (a policy, a permission, a limit) at its send: not a failure — sent again once it passes (r11).
+    if (!ctx.verdict.access.ok) return send ? "hold" : undefined;
     const a = ctx.verdict.access;
     if ((a.connectionId ?? null) !== (job.access.connectionId ?? null)) return undefined;
     if (a.model !== job.access.model || a.effort !== job.access.effort) return undefined;
@@ -2331,6 +2361,9 @@ export class MeetingTranslator {
         access: job.access,
         ms: this.limits.batchMs,
         signal: job.abort.signal,
+        ended: () => {
+          job.received = this.host.now();
+        },
         // After the session opened (P0): the check and the source read again — the same agreed sentences, or nothing
         // is sent; the turn exactly as sent, checked whole.
         text: () => {
@@ -2354,8 +2387,8 @@ export class MeetingTranslator {
     // Nothing sent (its check or its source no longer allowed it, the runtime not started): that same content is not
     // asked again — never a session opened again and again for the same sentences.
     if (sent === undefined) {
-      // Held at its send (only a beginning at the page's end): the same sentences go again with the next clean
-      // adoption (PR #302 r10) — never marked failed.
+      // Held at its send (only a beginning at the page's end, or RF2 "not now"): the same sentences go again with the
+      // next clean adoption (PR #302 r10, r11) — never marked failed.
       if (this.liveCurrent(job)) {
         if (held) job.state.want = "";
         else job.state.failed = job.want;
@@ -2500,6 +2533,8 @@ type ShotSpec = {
   signal: AbortSignal;
   /** The turn's text, read right before it is sent — undefined: nothing is sent. */
   text: () => string | undefined;
+  /** #300 (A6): told when the answer's stream ended, before the session's clean-up. */
+  ended?: () => void;
 };
 type ShotEnd = "done" | "aborted" | "timeout" | "failed" | "limited";
 
@@ -2635,6 +2670,7 @@ async function oneShot(
         });
     });
   const first = await Promise.race([work, stoppedNow]);
+  spec.ended?.();
   if (first === "stopped") return { ended: ended!, text: "", ...(limit ? { limit } : {}) };
   await Promise.race([cleanup, stoppedNow, new Promise<void>((r) => setTimeout(r, 3000).unref())]);
   return first;

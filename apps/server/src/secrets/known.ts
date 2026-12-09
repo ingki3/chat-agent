@@ -1607,6 +1607,28 @@ export function knownSafeEnd(text: string, registry: KnownSecrets = knownSecrets
 }
 
 /**
+ * #300 (PR #302 r11): whether a text begins with the end of a known value — its last `TAIL_MIN` characters or more —
+ * raw, as JSON writes it, or percent-decoded: a text placed after one still to come (a translation not given yet) may
+ * complete the value with it. Shorter ends are not looked for (the same threshold as a cut-off value's — #303).
+ */
+export function knownSuffixAtStart(text: string, registry: KnownSecrets = knownSecrets): boolean {
+  const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+  const forms = [text, esc(text)];
+  try {
+    const d = decodeURIComponent(text);
+    if (d !== text) forms.push(d);
+  } catch {
+    // Not percent-encoded as a whole: its raw and escaped forms only.
+  }
+  for (const value of registry.list())
+    for (const v of [value, esc(value)])
+      for (const f of forms)
+        for (let j = Math.min(v.length, f.length); j >= TAIL_MIN; j--)
+          if (f.startsWith(v.slice(v.length - j))) return true;
+  return false;
+}
+
+/**
  * Scrubs a stream chunk by chunk. `push` returns what may go out now; text that may still become a secret with
  * the next chunk is held back. `end` returns the rest (a cut-off secret at the very end is masked).
  */
