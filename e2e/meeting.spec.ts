@@ -385,12 +385,9 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   const original = await first.getByTestId("meeting-line-text").innerText();
   expect(original).toMatch(/^가짜 받아쓰기 \d+의 첫 문장이에요\.$/);
   await expect(first.getByTestId("meeting-translation")).toHaveText(`[en] ${original}`);
-  // #300 (B): the newest lines too (their words still held back, none of them can begin a known value) — translated
-  // at their piece's commit, not left 번역 중 until the next piece.
-  await expect(panel.getByTestId("meeting-line").nth(1).getByTestId("meeting-translation")).toHaveAttribute(
-    "data-state",
-    "done",
-    { timeout: 30_000 },
+  // The newest lines (their words still held back) say 번역 중.
+  await expect(panel.locator('[data-testid="meeting-translation"][data-state="pending"]').first()).toHaveText(
+    "번역 중",
   );
   // 번역 숨기기: this browser's choice, kept on reload.
   await panel.getByTestId("meeting-translation-hide").click();
@@ -398,22 +395,7 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   await expect(panel.getByTestId("meeting-translation-hide")).toHaveText("번역 보이기");
   await panel.getByTestId("meeting-translation-hide").click();
   await expect(done.first()).toBeVisible();
-  // The first piece's lines all confirmed (none of its words held — not in `liveTail`; the held words span a few of
-  // these short pieces) and translated: their (early) translation is stored at the latest when translation changes.
-  type Tr = {
-    liveTail: { seq: number; index: number }[];
-    pieces: { seq: number; segments: { text: string; translation?: { text?: string } }[] }[];
-  };
-  const firstPiece = async () => {
-    const tr = (await (await page.request.get(`/api/meetings/${id}/transcript`)).json()) as Tr;
-    const p = tr.pieces.find((x) => x.seq === 1);
-    if (!p || tr.liveTail.some((l) => l.seq === 1)) return "";
-    return p.segments.every((x) => x.translation?.text) ? p.segments[0]!.translation!.text! : "";
-  };
-  await expect.poll(firstPiece, { timeout: 60_000 }).toContain("[en] 가짜 받아쓰기");
-  const kept = await firstPiece();
-  // Off from the next line on: the lines translated and confirmed keep theirs (RD1; #300 B3: an early answer of a line
-  // still held goes with the approvals — 번역 실패).
+  // Off from the next line on: the lines translated keep theirs.
   await panel.getByTestId("meeting-translation-target").selectOption("");
   await expect(panel.getByTestId("meeting-translation-target")).toHaveValue("");
   const v = await (await page.request.get(`/api/meetings/${id}`)).json();
@@ -421,7 +403,7 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   await expect(done.first()).toBeVisible();
   // The batches' usage is its own purpose; the question tool reads the original only.
   const tr = await (await page.request.get(`/api/meetings/${id}/transcript`)).json();
-  expect(JSON.stringify(tr)).toContain(kept);
+  expect(JSON.stringify(tr)).toContain("[en] ");
   // Stopped: nothing more is translated; the recording is over (one recording per server).
   const stop = await page.request.post(`/api/meetings/${id}/stop`, {
     data: { reason: "user" },

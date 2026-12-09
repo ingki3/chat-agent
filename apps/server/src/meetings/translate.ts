@@ -79,11 +79,6 @@ export type TranslationLine = {
   text: string;
   /** None of its words is held any more: confirmed. */
   released: boolean;
-  /**
-   * #300 (0, B1): every word of it may be sent now — confirmed, or held but wholly before the safe end (no word of it can
-   * still become part of a known value with the words to come). Not given: only when confirmed.
-   */
-  safe?: boolean;
   /** Its language: the meeting's source language, or Whisper's detected one under `auto` (null: not known). */
   lang: string | null;
 };
@@ -101,11 +96,6 @@ export type TranslationLimits = {
   concurrent: number;
   /** One batch at most this long. */
   batchMs: number;
-  /**
-   * #300 (B1, RQ1): held lines wholly before the safe end go in the usual batch at their piece's commit (stored at once).
-   * Off: only confirmed lines are sent (#287's rules alone — the tests of those).
-   */
-  early: boolean;
 };
 
 const DEFAULT_LIMITS: TranslationLimits = {
@@ -116,7 +106,6 @@ const DEFAULT_LIMITS: TranslationLimits = {
   backoffMs: 5000,
   concurrent: 2,
   batchMs: 60_000,
-  early: true,
 };
 
 export type TranslationDeps = {
@@ -169,11 +158,11 @@ export type TranslationHost = {
    */
   liveSource?(id: string): LiveSrc | undefined;
   /**
-   * #300 (RQ1, RQ2): THE check of the fast paths — the page's own masking of this moment (the snapshot's cells in the
-   * order shown, `maskReturned`) with what is to be sent (`lines`: line keys; `p`: a range of the provisional text) and
-   * the provisional translation (`translation`) in their places: `dirty` — a known value (whole, cut off, or begun at
-   * the end — raw and as each cell is written in JSON) touches them, or the provisional text is not shown as said;
-   * `hold` — only a beginning at the page's end, past them (looked at again later); else `clean`.
+   * #300 (RQ2): THE check of the provisional translation — the page's own masking of this moment (the snapshot's cells
+   * in the order shown, `maskReturned`) with the span to send (`p`: a range of the provisional text) and the
+   * translation (`translation`) in their places: `dirty` — masked there, or a known value (whole, cut off, begun at the
+   * end or at the span's end — raw and as each cell is written in JSON) touches them, or the provisional text is not
+   * shown as said; `hold` — only a beginning at the page's end, past them (looked at again later); else `clean`.
    */
   fastCheck?(id: string, o: FastCheck): FastVerdict;
   /** The switch. */
@@ -194,7 +183,7 @@ export type TranslationHost = {
 };
 
 type MeetingRow = typeof meetings.$inferSelect;
-export type FastCheck = { lines?: readonly string[]; p?: readonly [number, number]; translation?: string };
+export type FastCheck = { p?: readonly [number, number]; translation?: string };
 export type FastVerdict = "clean" | "hold" | "dirty";
 
 /** The Claude adapter, Haiku, the connection: everything a batch is sent with. */
@@ -275,10 +264,11 @@ type LiveState = {
   tail: object;
   gen: number;
   /**
-   * The result adopted before (its whole provisional text, as Whisper gave it — RP3) and whether its sentences were
-   * clean beside the page of that moment — judged once (PR #302 r4).
+   * The result adopted before (its whole provisional text, as Whisper gave it — RP3) and the page's judgment of that
+   * moment for each of its sentence ends (P's own coordinates: the span from its first sentence still to send up to
+   * that end — PR #302 r4, r10): a span is sent only where both results' judgments allow it.
    */
-  prev: { src: LiveSrc; clean: boolean } | undefined;
+  prev: { src: LiveSrc; judged: Map<number, FastVerdict> } | undefined;
   covered: string;
   parts: string[];
   /** How its translations are joined on the page (none for Japanese and Chinese). */
@@ -332,7 +322,6 @@ type LimitWrite = {
 };
 
 const key = (l: { seq: number; index: number }) => `${l.seq}.${l.index}`;
-type RangeMode = "released" | "safe" | "any";
 const rowKey = (r: { seq: number; lineIndex: number }) => `${r.seq}.${r.lineIndex}`;
 const before = (a: { seq: number; index: number }, b: { seq: number; index: number }) =>
   a.seq < b.seq || (a.seq === b.seq && a.index <= b.index);
@@ -452,7 +441,7 @@ export function readAnswer(text: string): Map<string, string> | undefined {
   }
 }
 
-/** A line's answer as it may be stored: trimmed, not empty, not out of all proportion to the line. */
+/** #300 (A): a line's answer as it may be shown — trimmed, not empty, not out of all proportion to the line (#287's). */
 function answerText(answer: Map<string, string> | undefined, l: TranslationLine): string | undefined {
   const raw = answer?.get(key(l))?.trim();
   return raw && raw.length <= Math.max(400, l.text.length * 4 + 200) ? raw : undefined;
@@ -602,8 +591,8 @@ export class MeetingTranslator {
   /** #300 (A2): the provisional translation per recording meeting (display only). */
   private readonly live = new Map<string, LiveState>();
   /**
-   * #300 (A3): meetings whose confirmed or early work could be sent now but did not start this pass (no place, or its
-   * meeting's batch of that kind under way) — no provisional call goes ahead of it.
+   * #300 (A3): meetings whose batch is under way or just started, or one that could be sent now but did not start this
+   * pass (no place) — no provisional call of the meeting goes ahead of it.
    */
   private readonly pending = new Set<string>();
   /** Per meeting: raised whenever what was sent may no longer be right — a job (or kept answer) of an older one is dropped. */
@@ -615,8 +604,6 @@ export class MeetingTranslator {
   private readonly intents = new Map<string, string>();
   /** RD4: the start's judgment — whether its list was read, the meetings not judged yet. */
   private bootListed: boolean | undefined;
-  /** #300 (RQ1): the start's clean-up of translations whose lines are gone — tried again on every pass until done. */
-  private orphansDue = true;
   private readonly bootIds = new Set<string>();
   /** Per meeting: the state last found with nothing to do (looked at again only once it changed). */
   private readonly idleAt = new Map<string, string>();
@@ -970,7 +957,6 @@ export class MeetingTranslator {
    * again on every pass until it is; the list itself not read: every meeting of an earlier start held so (RE3).
    */
   bootHalt(): void {
-    this.bootOrphans();
     let rows: MeetingRow[];
     try {
       rows = this.host.db
@@ -994,42 +980,6 @@ export class MeetingTranslator {
     this.bootListed = true;
     for (const m of rows) this.bootIds.add(m.conversationId);
     for (const m of rows) this.bootJudge(m.conversationId);
-  }
-
-  /**
-   * #300 (RQ1): at the start, the translations of lines gone with the held words a restart loses (a held line's,
-   * stored before its words were) removed — of every meeting of an earlier start; tried again on the next passes until
-   * it is done (PR #302 r9). Never throws.
-   */
-  private bootOrphans(): void {
-    if (!this.orphansDue) return;
-    try {
-      const ids = this.host.db.$client
-        .prepare(
-          "select distinct t.meeting_id as id from meeting_translations t join meetings m on m.conversation_id = t.meeting_id where m.boot <> ?",
-        )
-        .all(this.host.boot) as { id: string }[];
-      for (const { id } of ids) {
-        const lines = this.host.lines(id);
-        if (!lines) throw new Error("meeting_lines_unread");
-        const here = new Set(lines.map(key));
-        for (const r of this.rows(id))
-          if (!here.has(rowKey(r)))
-            this.host.db
-              .delete(meetingTranslations)
-              .where(
-                and(
-                  eq(meetingTranslations.meetingId, id),
-                  eq(meetingTranslations.seq, r.seq),
-                  eq(meetingTranslations.lineIndex, r.lineIndex),
-                ),
-              )
-              .run();
-      }
-      this.orphansDue = false;
-    } catch (e) {
-      logEvent(this.host.log, "warn", "meeting.translation_failed", { err: e });
-    }
   }
 
   /** One meeting of the start's list judged (RD4); kept on the list when it cannot be. */
@@ -1064,7 +1014,6 @@ export class MeetingTranslator {
 
   /** Every pass (RD4): the start's judgment tried again where it could not be made. */
   private bootRetry(): void {
-    this.bootOrphans();
     if (this.bootListed === false) this.bootHalt();
     for (const id of [...this.bootIds]) this.bootJudge(id);
   }
@@ -1129,17 +1078,16 @@ export class MeetingTranslator {
 
   /**
    * A value registered (T3), synchronously: every batch under way whose lines read differently now is stopped and its
-   * answer dropped — counting no try for any of its lines (RA6).
+   * answer dropped (a kept answer too) — counting no try for any of its lines (RA6).
    */
   registered(): void {
     this.idleAt.clear();
-    // #300 (B1): a batch may hold lines still held (before the safe end): read as sendable.
-    const stale = (id: string, plan: Planned, mode: RangeMode = "safe") => {
+    const stale = (id: string, plan: Planned) => {
       try {
         const lines = this.host.lines(id);
         const m = this.host.get(id);
         if (!lines || !m) return true;
-        const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!, mode);
+        const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!);
         return !now || batchFp(m.sourceLang, plan.target, now) !== plan.fp;
       } catch {
         return true;
@@ -1181,8 +1129,7 @@ export class MeetingTranslator {
     if (!m) return { changed: false, removed: false };
     const rows = this.rows(meetingId).sort(byLine);
     if (!rows.length) return { changed: false, removed: false };
-    // #300 (RQ1): a held line's row stays while what it was sent of reads the same.
-    const stale = rows.filter((r) => !this.valid(m.sourceLang, r, lines, "any"));
+    const stale = rows.filter((r) => !this.valid(m.sourceLang, r, lines));
     const gone = new Set(stale.map(rowKey));
     const kept = rows.filter((r) => !gone.has(rowKey(r)) && r.text !== null);
     const seqs = new Set<number>();
@@ -1296,11 +1243,6 @@ export class MeetingTranslator {
     return before({ seq: b.fromSeq, index: b.fromIndex }, l);
   }
 
-  /** The context of a batch starting at line `i`: up to `context` lines right before it of the same approval. */
-  private contextOf(lines: readonly TranslationLine[], i: number, b: Target): TranslationLine[] {
-    return lines.slice(Math.max(0, i - this.limits.context), i).filter((x) => this.within(b, x));
-  }
-
   /** A line's tries key: its words, language and its context's words now (of its own approval). */
   private triesKey(lines: readonly TranslationLine[], i: number, b: Target): string {
     const l = lines[i]!;
@@ -1313,35 +1255,23 @@ export class MeetingTranslator {
     return `${key(l)}|${fp}`;
   }
 
-  /**
-   * The lines from `a` to `b` now (consecutive) — every one confirmed (`released`), every one sendable now (`safe`, #300:
-   * confirmed or held before the safe end), or as they are (`any`) — else undefined.
-   */
   private rangeOf(
     lines: readonly TranslationLine[],
     a: { seq: number; index: number },
     b: { seq: number; index: number },
-    mode: RangeMode = "released",
   ): TranslationLine[] | undefined {
     const i = lines.findIndex((l) => l.seq === a.seq && l.index === a.index);
     const j = lines.findIndex((l) => l.seq === b.seq && l.index === b.index);
     if (i < 0 || j < i) return undefined;
     const range = lines.slice(i, j + 1);
-    const ok = (l: TranslationLine) => mode === "any" || l.released || (mode === "safe" && l.safe === true);
-    return range.every(ok) ? range : undefined;
+    return range.every((l) => l.released) ? range : undefined;
   }
 
-  private valid(
-    source: MeetingSourceLang,
-    r: Row,
-    lines: readonly TranslationLine[],
-    mode: RangeMode = "released",
-  ): boolean {
+  private valid(source: MeetingSourceLang, r: Row, lines: readonly TranslationLine[]): boolean {
     const range = this.rangeOf(
       lines,
       { seq: r.ctxSeq, index: r.ctxIndex },
       { seq: r.endSeq, index: r.endIndex },
-      mode,
     );
     return !!range && batchFp(source, r.targetLang, range) === r.sourceFp;
   }
@@ -1377,8 +1307,7 @@ export class MeetingTranslator {
       const target = b?.targetLang;
       if (!b || !target || l.lang === target) continue;
       const r = rows.get(key(l));
-      // #300 (RQ1): a held line's row too (stored at once) — while what it was sent of reads the same.
-      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines, "safe");
+      const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines);
       const done = ok && r.status === "done" && r.text !== null;
       // A revoked approval (RC1): its connection gone or its credential replaced — 번역 실패 even when translated;
       // halted for another reason or turned off — what was translated stays shown, the rest 번역 실패. A halt the
@@ -1411,8 +1340,10 @@ export class MeetingTranslator {
   }
 
   /**
-   * #300 (A4, PR #302 r5–r7): the provisional translation in order — shown only once every line before it has its
-   * final translation: a stored one (a held line's too), or none coming (`noneComing`).
+   * #300 (A4, PR #302 r5–r7): the provisional translation in order — shown only once every confirmed line before it has
+   * its final translation: a stored one, its approval revoked, or its tries used up with no call under way. A held line
+   * is passed over: its translation only comes once it is confirmed — a commit, which withdraws the provisional
+   * translation first (A2, RT1).
    */
   private ordered(m: MeetingRow, lines: readonly TranslationLine[]): boolean {
     const id = m.conversationId;
@@ -1424,9 +1355,9 @@ export class MeetingTranslator {
     return lines.every((l, i) => {
       const b = this.boundaryOf(targets, l);
       const target = b?.targetLang;
-      if (!b || !target || l.lang === target) return true;
+      if (!b || !target || l.lang === target || !l.released) return true;
       const r = rows.get(key(l));
-      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines, "safe");
+      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
       if (ok && r.status === "done" && r.text !== null) return true;
       if (b.revoked) return true;
       if (busy.has(key(l))) return false;
@@ -1438,27 +1369,6 @@ export class MeetingTranslator {
   private liveSrc(id: string): LiveSrc | undefined {
     const src = this.host.liveSource?.(id);
     return src && !src.cut ? src : undefined;
-  }
-
-  /**
-   * #300 (RQ1): a batch with held lines may be sent — its fields clean, and the page's own masking with them in place
-   * (and the provisional translation shown now): `hold` — a beginning of a value only at the page's end (tried again
-   * on a later pass); `dirty` — the confirmed path's.
-   */
-  private sendCheck(id: string, plan: Planned): "clean" | "hold" | "dirty" {
-    const sent = [...plan.context, ...plan.lines];
-    if (
-      !fieldsClean(
-        sent.map((l) => l.text),
-        this.host.registry,
-      )
-    )
-      return "dirty";
-    const st = this.live.get(id);
-    const translation = st?.parts.length && !st.hold ? st.parts.join(st.sep) : undefined;
-    return (
-      this.host.fastCheck?.(id, { lines: sent.map(key), ...(translation ? { translation } : {}) }) ?? "clean"
-    );
   }
 
   // ---- the work ----
@@ -1525,11 +1435,9 @@ export class MeetingTranslator {
     const job = this.jobs.get(id);
     if (job) {
       const j = this.jobVerdict(m, job, true);
-      if (j !== "ok") return this.stopJob(id, "meeting_translation_unavailable", true);
-      // A3 (PR #302 r2): what this meeting could send next once it is done is pending — no provisional call before it.
-      const v = this.evaluate(m, { apply: false });
-      const lines = v.state === "active" ? this.host.lines(id) : undefined;
-      if (v.state === "active" && lines && this.plan(m, lines, v).plan) this.pending.add(id);
+      if (j !== "ok") this.stopJob(id, "meeting_translation_unavailable", true);
+      // #300 (A3): its batch under way, and what it sends next — before any provisional call of the meeting.
+      else this.pending.add(id);
       return;
     }
     const v = this.evaluate(m, { apply: true });
@@ -1542,7 +1450,7 @@ export class MeetingTranslator {
     if (!lines) return this.drop(id);
     const { plan, waiting } = this.plan(m, lines, v);
     if (!plan) {
-      // A usage limit, a wait before a retry, a held line's check to come again (B1): on the next passes.
+      // A usage limit, a wait before a retry: looked at again on the next passes.
       if (waiting) return;
       // Nothing left that may be sent: once the recording is over (every line confirmed), done here (T4).
       if (m.status !== "recording" && m.status !== "finishing" && lines.every((l) => l.released))
@@ -1550,14 +1458,13 @@ export class MeetingTranslator {
       this.idleAt.set(id, state);
       return;
     }
-    // No place on the server now: pending — no provisional call goes before it (A3).
+    // #300 (A3): no place on the server now — pending: no provisional call goes before it.
     if (this.busy() >= this.limits.concurrent) {
       this.pending.add(id);
       return;
     }
     this.launch(m, plan.access, plan);
-    // A3 (PR #302 r2): what is left to send after it is pending too.
-    if (this.plan(m, lines, v).plan) this.pending.add(id);
+    this.pending.add(id);
   }
 
   private saveAgain(id: string, u: Unsaved): void {
@@ -1610,13 +1517,12 @@ export class MeetingTranslator {
     rows: ReadonlyMap<string, Row>,
   ): { b: Target; key: string; t: { n: number; at: number } } | null {
     const l = lines[i]!;
-    // #300 (B1, RQ1): a held line too, wholly before the safe end — sent in the usual batch, in line order.
-    if (!l.released && !(this.limits.early && l.safe === true)) return null;
+    if (!l.released) return null;
     const b = this.boundaryOf(targets, l);
     const target = b?.targetLang;
     if (!b || !target || l.lang === target || b.revoked) return null;
     const r = rows.get(key(l));
-    const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines, "safe");
+    const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
     if (ok && r.status === "done") return null;
     const k = this.triesKey(lines, i, b);
     const t = this.tries(m.conversationId, k, r, ok);
@@ -1635,10 +1541,7 @@ export class MeetingTranslator {
     const rows = new Map(this.rows(m.conversationId).map((r) => [rowKey(r), r]));
     const now = this.host.now();
     let waiting = false;
-    // A3: what would come next — without the lines of the batch under way.
-    const taken = new Set((this.jobs.get(m.conversationId)?.plan.lines ?? []).map(key));
     const due = (i: number): { b: Target; tried: number; key: string } | null => {
-      if (taken.has(key(lines[i]!))) return null;
       const p = this.resendable(m, lines, i, targets, rows);
       if (!p) return null;
       const { b, key: k, t } = p;
@@ -1668,31 +1571,24 @@ export class MeetingTranslator {
         chars += l.text.length;
         tried = Math.max(tried, d.tried);
       }
-      const context = this.contextOf(lines, i, first.b);
+      const context = lines
+        .slice(Math.max(0, i - this.limits.context), i)
+        .filter((x) => this.within(first.b, x));
       const target = first.b.targetLang!;
-      const planned = (batch: TranslationLine[]): Planned & { access: Ok } => ({
-        target,
-        boundary: { fromSeq: first.b.fromSeq, fromIndex: first.b.fromIndex },
-        approval: { connectionId: first.b.connectionId, credentialVersion: first.b.credentialVersion },
-        keys,
-        lines: batch,
-        context,
-        fp: batchFp(m.sourceLang, target, [...context, ...batch]),
-        tried,
-        access,
-      });
-      // #300 (B1, RQ1): held lines in it — the page's check first (`sendCheck`); not clean, they wait for a later pass
-      // (only a beginning of a value at the page's end) or for their words to be confirmed (anything else).
-      const held = batch.findIndex((l) => !l.released);
-      if (held >= 0) {
-        const check = this.sendCheck(m.conversationId, planned(batch));
-        if (check !== "clean") {
-          batch.splice(held);
-          if (check === "hold") waiting = true;
-          if (!batch.length) return { waiting };
-        }
-      }
-      return { plan: planned(batch), waiting };
+      return {
+        plan: {
+          target,
+          boundary: { fromSeq: first.b.fromSeq, fromIndex: first.b.fromIndex },
+          approval: { connectionId: first.b.connectionId, credentialVersion: first.b.credentialVersion },
+          keys,
+          lines: batch,
+          context,
+          fp: batchFp(m.sourceLang, target, [...context, ...batch]),
+          tried,
+          access,
+        },
+        waiting,
+      };
     }
     return { waiting };
   }
@@ -1737,12 +1633,11 @@ export class MeetingTranslator {
     );
   }
 
-  /** What the batch sent, read the same now — its range sendable (#300: held lines before the safe end too). */
   private sameNow(job: Job, m: MeetingRow): TranslationLine[] | undefined {
     const plan = job.plan;
     const range = [...plan.context, ...plan.lines];
     const lines = this.host.lines(job.meetingId);
-    const now = lines && this.rangeOf(lines, range[0]!, range.at(-1)!, "safe");
+    const now = lines && this.rangeOf(lines, range[0]!, range.at(-1)!);
     return now && batchFp(m.sourceLang, plan.target, now) === plan.fp ? now : undefined;
   }
 
@@ -1779,11 +1674,6 @@ export class MeetingTranslator {
           if (!m || !this.current(job) || this.jobVerdict(m, job, true) !== "ok") return undefined;
           const now = this.sameNow(job, m);
           if (!now) {
-            stale = true;
-            return undefined;
-          }
-          // #300 (RQ1): held lines in it — the page's check again; exactly what was planned is sent, or nothing.
-          if (now.some((l) => !l.released) && this.sendCheck(job.meetingId, plan) !== "clean") {
             stale = true;
             return undefined;
           }
@@ -1868,7 +1758,7 @@ export class MeetingTranslator {
   /** #300 (P3): one `meeting.translation_live` per call, whichever way it ended (an exception too). */
   private logLive(
     meetingId: string,
-    kind: "held" | "provisional",
+    kind: "provisional",
     code: MeetingCode | null,
     count: number,
     started: number,
@@ -2006,7 +1896,8 @@ export class MeetingTranslator {
         const old = new Map(this.rows(id).map((r) => [rowKey(r), r]));
         const next = new Map(old);
         for (const l of lines) {
-          const text = answerText(answer, l);
+          const raw = answer?.get(key(l))?.trim();
+          const text = raw && raw.length <= Math.max(400, l.text.length * 4 + 200) ? raw : undefined;
           const prev = old.get(key(l));
           const attempts =
             Math.max(
@@ -2153,15 +2044,22 @@ export class MeetingTranslator {
     if (st.job && !holds(st.job.want)) this.liveStop(st);
     // The translation shown judged again on the page of this moment (RQ2 — not left for a read to find).
     if (st.parts.length) this.liveJudge(meetingId, st, src);
-    // RQ2: this result's sentences judged on the page of its moment (the page's own masking) and kept with it — both
-    // results' must be clean (judged once each, PR #302 r4); the span to send is judged again right before the call.
-    const own = sentenceEnds(src.full, src.full).at(-1) ?? src.from;
+    // RQ2: this result's sentence spans judged on the page of its moment (the page's own masking) and kept with it —
+    // a span is sent only where both results' judgments allow it (PR #302 r10); judged again right before the call.
     const check = (a: number, b: number) => this.host.fastCheck?.(meetingId, { p: [a, b] }) ?? "clean";
-    const clean = check(src.from, Math.max(src.from, own)) !== "dirty";
+    const begin = (b: number) => {
+      while (b < src.full.length && /\s/.test(src.full[b]!)) b++;
+      return b;
+    };
+    const ownEnds = sentenceEnds(src.full, src.full);
+    const ownAfter = Math.max(src.from + st.covered.length, src.from, src.observed);
+    const ownStart = [0, ...ownEnds].map(begin).find((b) => b >= ownAfter);
+    const judged = new Map<number, FastVerdict>();
+    if (ownStart !== undefined) for (const e of ownEnds) if (e > ownStart) judged.set(e, check(ownStart, e));
     const prev = st.prev;
-    st.prev = { src, clean };
+    st.prev = { src, judged };
     st.want = "";
-    const agree = !!prev && prev.clean && clean;
+    const agree = !!prev;
     // The sentences on the whole provisional text (P's own coordinates, PR #302 r7): sent from the first one that
     // begins where both results recognized the words themselves and after both results' approval start (PR #302 r8),
     // and after what is covered — never the tail of a sentence begun before (a line kept on screen from an older
@@ -2175,11 +2073,7 @@ export class MeetingTranslator {
       src.observed,
     );
     // A sentence begins after an agreed end and the blanks after it (or at P's start).
-    const begins = [0, ...all].map((b) => {
-      while (b < src.full.length && /\s/.test(src.full[b]!)) b++;
-      return b;
-    });
-    const first = begins.find((b) => b >= after);
+    const first = [0, ...all].map(begin).find((b) => b >= after);
     const start = first === undefined ? text.length : first - src.from;
     // The last agreed sentence end whose span may be sent (an earlier one when a later may not).
     const ends = all.map((e) => e - src.from).filter((e) => e > start);
@@ -2189,6 +2083,8 @@ export class MeetingTranslator {
       const field = text.slice(start, end).trim();
       if (!field || !text.startsWith(st.covered) || end > safe) continue;
       if (!fieldsClean([field], this.host.registry)) continue;
+      // The result before allowed it at its moment (its span from no later a start: a narrower one is no less clean).
+      if (prev?.judged.get(src.from + end) !== "clean") continue;
       const v = check(src.from + start, src.from + end);
       // Only a beginning of a value at the page's end, past it: not now (an earlier end would wait the same).
       if (v === "hold") break;
@@ -2392,7 +2288,7 @@ export class MeetingTranslator {
    * model and effort it began with; and its source read again — of the same tail generation and still beginning with
    * the agreed prefix it reaches. The text to send (only the new sentences — no context, A1), or undefined.
    */
-  private liveInput(job: LiveJob, send = true): { m: MeetingRow; text: string } | undefined {
+  private liveInput(job: LiveJob, send = true): { m: MeetingRow; text: string } | "hold" | undefined {
     if (!this.liveCurrent(job)) return undefined;
     const m = this.host.get(job.meetingId);
     const ctx = m && this.liveContext(m);
@@ -2412,7 +2308,9 @@ export class MeetingTranslator {
     const safe = knownSafeEnd(src.held + src.full, this.host.registry) - src.held.length - src.from;
     if (job.want.length > safe) return undefined;
     const p = [src.from + job.start, src.from + job.want.length] as const;
-    if ((this.host.fastCheck?.(job.meetingId, { p }) ?? "clean") !== "clean") return undefined;
+    const v = this.host.fastCheck?.(job.meetingId, { p }) ?? "clean";
+    // Only a beginning of a value at the page's end, past it: not now — not a failure (PR #302 r10).
+    if (v !== "clean") return v === "hold" ? "hold" : undefined;
     return { m, text };
   }
 
@@ -2424,6 +2322,7 @@ export class MeetingTranslator {
   ): Promise<MeetingCode | null> {
     const line = (text: string): TranslationLine => ({ seq: 0, index: 0, text, released: true, lang: null });
     let sent: string | undefined;
+    let held = false;
     const out = await oneShot(
       {
         runId: `meeting-translation:${job.id}`,
@@ -2436,7 +2335,8 @@ export class MeetingTranslator {
         // is sent; the turn exactly as sent, checked whole.
         text: () => {
           const input = this.liveInput(job);
-          if (!input) return undefined;
+          if (input === "hold") held = true;
+          if (!input || input === "hold") return undefined;
           const turn = safeTranslationTurn(
             { source, target: job.target, context: [], lines: [line(input.text)] },
             this.host.registry,
@@ -2454,14 +2354,19 @@ export class MeetingTranslator {
     // Nothing sent (its check or its source no longer allowed it, the runtime not started): that same content is not
     // asked again — never a session opened again and again for the same sentences.
     if (sent === undefined) {
-      if (this.liveCurrent(job)) job.state.failed = job.want;
+      // Held at its send (only a beginning at the page's end): the same sentences go again with the next clean
+      // adoption (PR #302 r10) — never marked failed.
+      if (this.liveCurrent(job)) {
+        if (held) job.state.want = "";
+        else job.state.failed = job.want;
+      }
       return "meeting_translation_unavailable";
     }
     if (out.ended === "aborted") return "meeting_translation_failed";
     const text = out.ended === "done" ? answerText(readAnswer(out.text), line(sent)) : undefined;
     // Shown only while nothing changed meanwhile (A2): its call, its key and pin, the agreed prefix still in the source.
     const still = this.liveInput(job, false);
-    if (text === undefined || !still) {
+    if (text === undefined || !still || still === "hold") {
       if (this.liveCurrent(job)) job.state.failed = job.want;
       return "meeting_translation_failed";
     }
@@ -2530,7 +2435,7 @@ export class MeetingTranslator {
  * words, then its translation) joined, `knownMasks` once over it, the ranges mapped back to each text.
  */
 /**
- * #300 (RQ1, RQ2): the page's cells in the order shown, with what a fast path sends or shows marked (`marks`: a range
+ * #300 (RQ2): the page's cells in the order shown, with what is sent or shown marked (`marks`: a range
  * of a cell) — raw and as each cell is written in JSON, joined: `dirty` — a masked word in a marked range, a known
  * value (whole, cut off from 8 characters on, or begun at the end — any length) touching one, or one begun where the
  * marks end (the page cut there); `hold` — only a beginning at the page's end, past every mark; else `clean`.

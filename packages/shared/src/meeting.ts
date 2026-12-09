@@ -188,8 +188,8 @@ const MEETING_TRANSLATION_HALT_TEXT: Record<string, string> = {
 export const meetingTranslationHaltText = (code: string): string =>
   MEETING_TRANSLATION_TEXT[code] ?? MEETING_TRANSLATION_HALT_TEXT[code] ?? "번역이 멈췄어요.";
 /**
- * The one line shown with the translation choice (확정 사항 1, T3) — #300: what is being said (the provisional
- * sentences, and the newest lines before they are confirmed) goes too.
+ * The one line shown with the translation choice (확정 사항 1, T3) — #300: what is being said goes too (the provisional
+ * sentences two results agreed on).
  */
 export const MEETING_TRANSLATION_NOTICE =
   "번역을 켜면 대본과 받아쓰는 중인 문장이 지금 선택된 Claude 연결로 전송돼요. 한 번 보낸 글은 되돌릴 수 없어요.";

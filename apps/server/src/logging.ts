@@ -285,9 +285,8 @@ export const LOG_EVENTS = [
   // numbers and codes only; never a word of the meeting or of its translation.
   "meeting.translated",
   "meeting.translation_failed",
-  // #300: a translation shown before it is stored — `meetingLive` `held` (held lines translated at their piece's
-  // commit, kept in memory) or `provisional` (a provisional sentence, display only): its time from the call's start
-  // (`durationMs`), how many lines or sentences (`count`), a fixed code when it was not shown (`meetingCode`).
+  // #300: the provisional translation's call (`meetingLive` `provisional`, display only) — at its answer's receipt: its
+  // time from the call's start (`durationMs`), how many sentences (`count`), a fixed code when not taken (`meetingCode`).
   "meeting.translation_live",
   // #286 provisional lines: the resident worker ready (its start's time), a call (its time, how many lines shown), one
   // that failed (a fixed `live_*` code, the failures in a row as `count`), the lines turned off for a meeting, a gap in
@@ -451,7 +450,7 @@ const FIELDS = new Map<string, Check>([
   ["meetingCode", isMeetingCode],
   ["meetingSeq", isInt],
   /** #300: which translation shown before it is stored (`meeting.translation_live`). */
-  ["meetingLive", (v: unknown) => v === "held" || v === "provisional"],
+  ["meetingLive", (v: unknown) => v === "provisional"],
 ]);
 
 /** Every key that may ever appear in a written record (tests and docs refer to it). */
@@ -747,7 +746,7 @@ export type LogFields = {
   composeCode?: string;
   meetingCode?: string;
   meetingSeq?: number;
-  meetingLive?: "held" | "provisional";
+  meetingLive?: "provisional";
   /** A sandboxed worker kind (#122: extract, docgen, render), a failed self-check step, kinds not account-isolated. */
   workerKind?: string;
   workerStep?: string;

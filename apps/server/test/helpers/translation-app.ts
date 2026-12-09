@@ -88,18 +88,13 @@ export async function app(
     limits?: Partial<TranslationLimits>;
     /** The app's runtimes (e.g. Claude and Codex both); the test's `rt` should be one of them. */
     runtimes?: RuntimeRegistry;
-    /**
-     * #300 (B1): held lines translated early too. Off by default here: these files test #287's rules of the confirmed
-     * lines alone (`meetings-translation-early.test.ts` tests them with the early batches).
-     */
-    early?: boolean;
   } = {},
 ) {
   const rt = o.rt ?? runtime(o.hook ?? {}, o);
   const t = await start({
     runtime: rt,
     script: { ...o.script, texts: o.texts ?? TEXTS },
-    translation: { backoffMs: o.backoffMs ?? 0, early: o.early ?? false, ...o.limits },
+    translation: { backoffMs: o.backoffMs ?? 0, ...o.limits },
     ...(o.runtimes ? { app: { runtimes: o.runtimes } } : {}),
   });
   return { ...t, rt };

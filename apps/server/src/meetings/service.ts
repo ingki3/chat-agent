@@ -46,13 +46,7 @@ import {
   type RunManager,
   type RunRow,
 } from "../runtime/runs.js";
-import {
-  KNOWN_PLACEHOLDER,
-  knownMasks,
-  knownSafeEnd,
-  knownSecrets,
-  type KnownSecrets,
-} from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
@@ -1197,7 +1191,7 @@ export class MeetingService {
       provisional?: string;
       /** #300 (A4): the live tail the provisional text is of (its translation shown only beside it). */
       tail?: LiveTail | undefined;
-      /** #300 (RQ1, RQ2): judge these cells on the page as it is now instead of returning it (`fastCheck`). */
+      /** #300 (RQ2): judge these cells on the page as it is now instead of returning it (`fastCheck`). */
       check?: FastCheck;
     },
   ):
@@ -1223,7 +1217,7 @@ export class MeetingService {
     // #287: each line's translation (a display field — the page's only).
     const shown =
       o.translations !== false && this.translator
-        ? this.translator.display(m, this.linesOf(m, rows, clean, liveTail, read.safe))
+        ? this.translator.display(m, this.linesOf(m, rows, clean, liveTail))
         : undefined;
     let i = 0;
     const pieces = rows.map((r) => ({
@@ -1285,20 +1279,16 @@ export class MeetingService {
         if ((c.p || c.translation) && provisional !== (o.provisional ?? "")) return "dirty";
         const marks = slots.map((x): readonly [number, number] | undefined => {
           const t = x.get();
-          if ((x.kind === 0 || x.kind === 1) && c.lines?.includes(`${x.seq}.${x.index}`))
-            return [0, t.length];
           if (x.kind === 3 && c.p) return c.p;
           if (x.kind === 4) return [0, t.length];
           return undefined;
         });
         const texts = slots.map((x) => x.get());
-        // B (PR #302 r9): what it sends and the cells among and right beside it (a context line's translation, the
-        // provisional text after its line) — a masked word there: not sent early (the confirmed path's).
-        const marked = marks.flatMap((mk, i) => (mk ? [i] : []));
-        if (c.lines && marked.length)
-          for (let i = marked[0]! - 1; i <= marked.at(-1)! + 1; i++)
-            if (texts[i]?.includes(KNOWN_PLACEHOLDER)) return "dirty";
         const reg = this.o.registry ?? knownSecrets;
+        // The page's own masking first (`maskReturned`, as it is shown): a cell of what is marked masked — dirty; then
+        // what it cannot see (JSON forms, a beginning at an end) by `judgeCells`.
+        const shownNow = maskReturned(texts, reg);
+        if (marks.some((mk, i) => mk && shownNow[i] !== texts[i])) return "dirty";
         const first = judgeCells(texts, marks, reg);
         // With the translation in its slot, and without it (the page then ends with the provisional text).
         const k = slots.findIndex((x) => x.kind === 4);
@@ -1343,8 +1333,6 @@ export class MeetingService {
         clean: string[];
         liveTail: { seq: number; index: number; text: string }[];
         provisional: string;
-        /** #300 (B1): the held lines (`seq.index`) whose words are all before the safe end — sendable now. */
-        safe: Set<string>;
       }
     | undefined {
     const m = this.get(conversationId);
@@ -1360,9 +1348,6 @@ export class MeetingService {
     // alone and on the held words' raw text followed by it (Q6), nothing else (`maskHeldAndShown`); then cut to its
     // limit.
     const registry = this.o.registry ?? knownSecrets;
-    // #300 (0): the safe end — what may be sent now ends before any place where the words still to come could make a
-    // known value (a short prefix of one at their end too: `knownSafeEnd`, the stream scanner's rule).
-    const heldSafe = knownSafeEnd((masked.held?.parts ?? []).map((p) => p.raw).join(""), registry);
     let rendered: Write[];
     let shown = "";
     if (provisional) {
@@ -1371,12 +1356,6 @@ export class MeetingService {
       shown = cutShown(r.shown);
     } else rendered = renderHeld(masked.held);
     const seqOf = new Map(rows.map((r) => [r.id, r.seq]));
-    const safe = new Set<string>();
-    let o = 0;
-    for (const p of masked.held?.parts ?? []) {
-      o += p.raw.length;
-      if (o <= heldSafe && seqOf.has(p.rowId)) safe.add(`${seqOf.get(p.rowId)!}.${p.index}`);
-    }
     const liveTail = rendered.flatMap((w) =>
       seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
     );
@@ -1386,7 +1365,6 @@ export class MeetingService {
       clean: masked.stored,
       liveTail,
       provisional: shown,
-      safe,
     };
   }
 
@@ -1399,8 +1377,6 @@ export class MeetingService {
     rows: readonly PieceRow[],
     clean: readonly string[],
     liveTail: readonly { seq: number; index: number; text: string }[],
-    /** #300 (B1): the held lines sendable now (none given: none). */
-    safe?: ReadonlySet<string>,
   ): TranslationLine[] {
     const held = new Map(liveTail.map((l) => [`${l.seq}.${l.index}`, l.text]));
     const out: TranslationLine[] = [];
@@ -1417,32 +1393,19 @@ export class MeetingService {
           index,
           text,
           released: tail === undefined,
-          safe: tail === undefined || !!safe?.has(`${r.seq}.${index}`),
           lang: m.sourceLang === "auto" ? (s.lang ?? null) : m.sourceLang,
         });
       }
     return out;
   }
 
-  /**
-   * #287: the translator's read of a meeting's lines now (undefined: gone) — #300: masked as the stream reads them
-   * (held words with the provisional text after them, `maskHeldAndShown`), and which held lines lie wholly before the
-   * safe end.
-   */
+  /** #287: the translator's read of a meeting's lines now (undefined: gone). */
   private translationLines(conversationId: string): TranslationLine[] | undefined {
-    const maskWith = this.liveTails.size
-      ? meetingProvisionalText(this.provisionalLines(conversationId).lines)
-      : "";
-    const read = this.readMasked(conversationId, maskWith);
-    return read && this.linesOf(read.m, read.rows, read.clean, read.liveTail, read.safe);
+    const read = this.readMasked(conversationId);
+    return read && this.linesOf(read.m, read.rows, read.clean, read.liveTail);
   }
 
-  /**
-   * #300 (A1): a recording meeting's provisional text as Whisper gave it (raw, never sent — the translator sends only
-   * a clean span of it, RP1): the whole joined text, where its translation may begin and where the last answer's own
-   * lines begin (`from`, `observed` — its offsets), the held words' raw text before it, its tail and generation.
-   */
-  /** #300 (RQ1, RQ2): the fast paths' one check — the page as the stream shows it now (`readTranscript`'s cells). */
+  /** #300 (RQ2): the provisional translation's one check — the page as the stream shows it now (`readTranscript`). */
   private fastCheck(conversationId: string, c: FastCheck): FastVerdict {
     const tail = this.liveTails.get(conversationId);
     const provisional = tail ? meetingProvisionalText(this.provisionalLines(conversationId).lines) : "";
@@ -1451,6 +1414,11 @@ export class MeetingService {
     );
   }
 
+  /**
+   * #300 (A1): a recording meeting's provisional text as Whisper gave it (raw, never sent — the translator sends only
+   * a clean span of it): the whole joined text, where its translation may begin and where the last answer's own lines
+   * begin (`from`, `observed` — its offsets), the held words' raw text before it, its tail and generation.
+   */
   private liveSource(conversationId: string):
     | {
         full: string;
@@ -1468,7 +1436,7 @@ export class MeetingService {
     const held = (this.held.get(conversationId)?.parts ?? []).map((p) => p.raw).join("");
     const src = { full, from: live.from, observed: live.observed, held, tail: live.tail, gen: live.tail.gen };
     // Cut on the page (its newest words only): what is shown is not what it is — flagged (PR #302 r5): never
-    // translated, and the fast answers beside it go the confirmed way.
+    // translated.
     return full.length > MEETING_LIMITS.segmentChars ? { ...src, cut: true } : src;
   }
 
