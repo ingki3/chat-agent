@@ -1614,8 +1614,61 @@ describe("PR #302 r13 (A)", () => {
     });
     await t.results(m, 1, 3, ["공개 안건입니다. 오늘"], ["공개 안건입니다. 오늘은"]);
     expect(injected).toBe(true);
-    expect(verdict).toBe("dirty");
+    expect(verdict).toBe("unread");
     expect(t.translations()).toHaveLength(0);
+  });
+
+  it("r17 P2: the page unread at an adoption while the first provisional session is still opening (no answer yet): its call stopped — nothing sent or shown", async () => {
+    const t = await setup();
+    const m = await t.make({ targetLang: "en" });
+    const id = m.conversation.id;
+    await warm(t, m);
+    const began = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const open = t.rt.start.bind(t.rt);
+    vi.spyOn(t.rt, "start").mockImplementation(async (ctx) => {
+      if (ctx.model === MEETING_TRANSLATION_MODEL) {
+        began.resolve();
+        await gate.promise;
+      }
+      return open(ctx);
+    });
+    let at = await t.adopt(m, 1, 3, ["첫 문장입니다. 다음"]);
+    at = await t.adopt(m, 1, at, ["첫 문장입니다. 다음은"]);
+    await began.promise;
+    const svc = t.svc as unknown as {
+      translator: { live: Map<string, { job?: { abort: AbortController; done: Promise<unknown> } }> };
+      readTranscript(...a: unknown[]): unknown;
+    };
+    const tr = svc.translator as unknown as { liveAdopted(id: string): void } & typeof svc.translator;
+    const job = tr.live.get(id)!.job!;
+    const adopt = tr.liveAdopted.bind(tr);
+    const read = svc.readTranscript.bind(svc);
+    let faults = 0;
+    vi.spyOn(tr, "liveAdopted").mockImplementationOnce((x: string) => {
+      const spy = vi.spyOn(svc, "readTranscript").mockImplementation((...a: unknown[]) => {
+        if ((a[2] as { check?: unknown } | undefined)?.check && faults === 0) {
+          faults++;
+          throw new Error("synthetic page read error");
+        }
+        return read(...a);
+      });
+      try {
+        return adopt(x);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+    try {
+      await t.adopt(m, 1, at, ["첫 문장입니다. 다음은 다시"]);
+    } finally {
+      gate.resolve();
+    }
+    await job.done;
+    expect(faults).toBe(1);
+    expect(job.abort.signal.aborted).toBe(true);
+    expect(t.translations()).toHaveLength(0);
+    expect(t.provisional(id)?.translation).toBeUndefined();
   });
 
   it("r15 P2: an answer shown, then an adoption that cannot be judged (its targets read throws): the answer withdrawn — not shown again without a new call", async () => {
@@ -1755,6 +1808,13 @@ describe("RP1, RQ2: the provisional translation's checks", () => {
   it("r16 P2: a 16,384-character value, a 2,000-character plain answer alike to it until its end — quick (each character compared counted)", () => {
     register("연".repeat(16_383) + "결");
     quick(`${"연".repeat(1999)}.`);
+  });
+
+  it("r17 P2: a 16,384-character value, a 1,998-character answer alike to its hex with a space in its first 8 — quick (each character compared counted)", () => {
+    register(`${"!".repeat(16_383)}?`);
+    const answer = `21 ${"21".repeat(997)}.`;
+    expect(encodedStart(answer)).toBe(false);
+    quick(answer);
   });
 
   it("r15 P2: 16,384 different CJK characters registered, an 8-digit answer — quick (forms and places counted in the work)", () => {

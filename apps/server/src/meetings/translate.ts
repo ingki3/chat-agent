@@ -171,7 +171,7 @@ export type TranslationHost = {
    * end or at the span's end — raw and as each cell is written in JSON) touches them, or the provisional text is not
    * shown as said; `hold` — only a beginning at the page's end, past them (looked at again later); else `clean`.
    */
-  fastCheck?(id: string, o: FastCheck): FastVerdict;
+  fastCheck?(id: string, o: FastCheck): FastAnswer;
   /** The switch. */
   enabled(): boolean;
   /** The owner's account is active. */
@@ -192,6 +192,11 @@ export type TranslationHost = {
 type MeetingRow = typeof meetings.$inferSelect;
 export type FastCheck = { p?: readonly [number, number]; translation?: string };
 export type FastVerdict = "clean" | "hold" | "dirty";
+/**
+ * The host's answer (PR #302 r17): a verdict, or `unread` — the page could not be read (the meeting's state, an
+ * exception): never clean; while a result is adopted, the adoption fails (`liveAdopted` withdraws and stops the call).
+ */
+export type FastAnswer = FastVerdict | "unread";
 
 /** The Claude adapter, Haiku, the connection: everything a batch is sent with. */
 type Access =
@@ -2085,10 +2090,10 @@ export class MeetingTranslator {
     if (!holds(st.covered)) this.liveWithdraw(meetingId, st);
     if (st.job && !holds(st.job.want)) this.liveStop(st);
     // The translation shown judged again on the page of this moment (RQ2 — not left for a read to find).
-    if (st.parts.length) this.liveJudge(meetingId, st, src);
+    if (st.parts.length) this.liveJudge(meetingId, st, src, undefined, true);
     // RQ2: this result's sentence spans judged on the page of its moment (the page's own masking) and kept with it —
     // a span is sent only where both results' judgments allow it (PR #302 r10); judged again right before the call.
-    const check = (a: number, b: number) => this.host.fastCheck?.(meetingId, { p: [a, b] }) ?? "clean";
+    const check = (a: number, b: number) => this.fast(meetingId, { p: [a, b] }, true);
     const begin = (b: number) => {
       while (b < src.full.length && /\s/.test(src.full[b]!)) b++;
       return b;
@@ -2178,14 +2183,24 @@ export class MeetingTranslator {
     st: LiveState,
     src: LiveSrc,
     shown?: string,
+    adopting = false,
   ): "clean" | "hold" | "dirty" {
     const translation = shown ?? st.parts.join(st.sep);
-    const v =
-      this.host.fastCheck?.(meetingId, { p: [src.from, src.from + st.covered.length], translation }) ??
-      "clean";
+    const v = this.fast(meetingId, { p: [src.from, src.from + st.covered.length], translation }, adopting);
     if (v === "dirty") this.liveDiscard(meetingId, st);
     else st.hold = v === "hold";
     return v;
+  }
+
+  /**
+   * The host's page check (`fastCheck`): a page it could not read is never clean — `dirty` (nothing sent or shown),
+   * and while a result is adopted, the adoption fails (thrown: `liveAdopted` resets — PR #302 r17).
+   */
+  private fast(meetingId: string, o: FastCheck, adopting = false): FastVerdict {
+    const v = this.host.fastCheck?.(meetingId, o) ?? "clean";
+    if (v !== "unread") return v;
+    if (adopting) throw new Error("meeting page unread");
+    return "dirty";
   }
 
   /** The translation shown withdrawn (its call stopped); the agreement goes on from the source. */
@@ -2367,7 +2382,7 @@ export class MeetingTranslator {
     const safe = knownSafeEnd(src.held + src.full, this.host.registry) - src.held.length - src.from;
     if (job.want.length > safe) return undefined;
     const p = [src.from + job.start, src.from + job.want.length] as const;
-    const v = this.host.fastCheck?.(job.meetingId, { p }) ?? "clean";
+    const v = this.fast(job.meetingId, { p });
     // Only a beginning of a value at the page's end, past it: not now — not a failure (PR #302 r10).
     if (v !== "clean") return v === "hold" ? "hold" : undefined;
     return { m, text };

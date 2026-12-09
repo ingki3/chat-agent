@@ -1877,8 +1877,12 @@ export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSe
         const want = hay.slice(0, head);
         if (!gramsMayHold(ix, want)) continue;
         for (let k = lit.indexOf(want, 1); k !== -1; k = lit.indexOf(want, k + 1)) {
+          // Each character compared is work (PR #302 r17: a long text alike to it at many places).
           let m = head;
-          while (k + m < lit.length && m < hay.length && lit[k + m] === hay[m]) m++;
+          while (k + m < lit.length && m < hay.length && lit[k + m] === hay[m]) {
+            m++;
+            if (--work.left < 0) return true;
+          }
           if ((k + m === lit.length || m === hay.length) && hides(lit.slice(0, k))) return true;
           if (tries > TRIES || --work.left < 0) return true;
         }
