@@ -586,8 +586,85 @@ describe("an explicit pin the viewer no longer has (#306 review)", () => {
     expect(pinned).not.toContain("/v/2/");
     const intent = page(1, false);
     expect(intent).not.toContain("artifact-version-missing");
-    expect(intent).toContain("/a/a1/v/2/raw?h=h2");
+    expect(intent).toMatch(/\/a\/a1\/v\/2\/raw\?h=h2[0-9a-f]{8}/);
     // Until the detail was read again after mount, the frame is hidden.
     expect(intent).toContain("visibility:hidden");
+  });
+});
+
+describe("a document artifact before the detail is confirmed again (#306 review)", () => {
+  const data = {
+    id: "d1",
+    conversationId: "c1",
+    messageId: null,
+    runId: null,
+    kind: "document" as const,
+    title: "문서",
+    language: null,
+    latestVersion: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    versions: [
+      {
+        version: 1,
+        contentHash: "hd",
+        bytes: 1,
+        title: "문서",
+        language: null,
+        runId: null,
+        revertedFrom: null,
+        createdAt: 1,
+      },
+    ],
+  };
+  it("shows no file name until confirmed, and reads the reference again under the confirmed content hash", () => {
+    const qc = new QueryClient();
+    qc.setQueryData([...artifactKey("d1"), "v", 1, "document", "hd"], {
+      fileId: "f1",
+      name: "보고서-이름.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const before = render(
+      {
+        data,
+        version: 1,
+        title: "아티팩트",
+        confirmed: false,
+        revert: { isPending: false, isError: false },
+      } as never,
+      qc,
+    );
+    expect(before).not.toContain("보고서-이름");
+    expect(before).not.toContain("document-download");
+    const after = render(
+      {
+        data,
+        version: 1,
+        title: "문서",
+        confirmed: true,
+        revert: { isPending: false, isError: false },
+      } as never,
+      qc,
+    );
+    expect(after).toContain("보고서-이름.docx");
+    // A reference cached under another hash (before a rescrub) is never the one shown.
+    const old = new QueryClient();
+    old.setQueryData([...artifactKey("d1"), "v", 1, "document"], {
+      fileId: "f1",
+      name: "옛-이름.docx",
+      mimeType: "x/y",
+    });
+    expect(
+      render(
+        {
+          data,
+          version: 1,
+          title: "문서",
+          confirmed: true,
+          revert: { isPending: false, isError: false },
+        } as never,
+        old,
+      ),
+    ).not.toContain("옛-이름");
   });
 });

@@ -66,11 +66,23 @@ export class Rounds<T> {
 }
 
 /**
- * The page's own re-reads (#306 replan RX1): a value that changes whenever the page reads its list again — the
- * conversation every 60 s and on focus (`ChatPage`), a shared view as it refreshes. Charts and tables in it start a
- * new round then, the same update contract as the answer's other parts.
+ * The page's own re-reads (#306 replan RX1): `tick` changes whenever the page **starts** reading its list again — the
+ * conversation every 60 s and on focus, its messages (`ChatPage`); a shared view once a minute (`SharesPage`).
+ * Charts and tables in it start a new round then, the same update contract as the answer's other parts. `hold`: such a
+ * read is paused (offline) — nothing read before it is shown meanwhile.
  */
-export const RecheckTick = createContext<unknown>(0);
+export const RecheckTick = createContext<{ tick: unknown; hold: boolean }>({ tick: 0, hold: false });
+
+/** A counter that goes up each time `busy` turns on (a read starting). */
+export function useStartCount(busy: boolean): number {
+  const [n, setN] = useState(0);
+  const [was, setWas] = useState(busy);
+  if (busy !== was) {
+    setWas(busy);
+    if (busy) setN(n + 1);
+  }
+  return n;
+}
 
 /** Rounds of `fetch`, started by the screen's triggers; `el`: scrolled back into view starts one too. */
 export function useRounds<T>(
@@ -83,7 +95,7 @@ export function useRounds<T>(
   useEffect(() => {
     rounds.use(fetch);
   });
-  const tick = useContext(RecheckTick);
+  const { tick, hold } = useContext(RecheckTick);
   // Mount, a new key (another version), the page's re-read: a new round each.
   useEffect(() => {
     if (on) rounds.next();
@@ -118,5 +130,6 @@ export function useRounds<T>(
     io.observe(target);
     return () => io.disconnect();
   }, [on, rounds, el]);
-  return { ...rounds.state(), next: () => rounds.next() };
+  const st = rounds.state();
+  return { ...st, confirmed: st.confirmed && !hold, next: () => rounds.next() };
 }

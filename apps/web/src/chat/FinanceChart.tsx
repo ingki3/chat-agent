@@ -131,14 +131,25 @@ function ConfirmedTable({
   let body: React.ReactNode;
   if (!id || version < 1) body = <Off>표를 확인할 수 없어요.</Off>;
   else if (r.error) body = <Off>{artifactErrorText(r.error)}</Off>;
-  else if (!r.confirmed) body = <Checking what="표" />;
-  else if (!data) body = <Off>표를 읽지 못했어요.</Off>;
+  else if (!data) body = r.data ? <Off>표를 읽지 못했어요.</Off> : <Checking what="표" />;
   else
-    body = renderTable({
-      ...part,
-      columns: data.columns.map((label, i) => ({ key: `c${i}`, label })),
-      rows: data.rows.map((row) => Object.fromEntries(row.map((cell, i) => [`c${i}`, cell]))),
-    });
+    // Kept mounted while a round checks the same version again — its sort and scroll stay — but hidden until that
+    // round's own read is in (#306 review).
+    body = (
+      <>
+        {!r.confirmed && <Checking what="표" />}
+        <div
+          style={r.confirmed ? undefined : { display: "none" }}
+          data-state={r.confirmed ? "ready" : "checking"}
+        >
+          {renderTable({
+            ...part,
+            columns: data.columns.map((label, i) => ({ key: `c${i}`, label })),
+            rows: data.rows.map((row) => Object.fromEntries(row.map((cell, i) => [`c${i}`, cell]))),
+          })}
+        </div>
+      </>
+    );
   return (
     <div ref={box} className="fin-chart-body" data-testid="finance-table-confirmed">
       {body}
@@ -187,6 +198,9 @@ function ChartFrame({
     [content],
   );
   const [loaded, setLoaded] = useState(false);
+  // The round its frame was last refused in: no new try in that round; the next round whose check succeeds loads the
+  // original again in a new frame (#306 review — access may be back).
+  const [failedRound, setFailedRound] = useState<number | undefined>(undefined);
   const ok = r.confirmed && !!spec;
   useEffect(() => onShown(ok && loaded), [ok, loaded, onShown]);
   useEffect(() => () => onShown(false), [onShown]);
@@ -196,12 +210,14 @@ function ChartFrame({
   else if (info?.redacted) body = <Off>{ARTIFACT_REDACTED_NOTICE}</Off>;
   else if (r.data.detail.kind !== "chart" || !info) body = <Off>이 차트를 볼 수 없어요.</Off>;
   else if (!spec) body = <Off>차트를 그리지 못했어요.</Off>;
+  else if (failedRound === r.round) body = <Off>이 차트를 볼 수 없어요.</Off>;
   else {
-    const src = chartFrameSrc(id, version, hash);
+    const src = chartFrameSrc(id, version, hash, info.title);
     body = (
       <Frame
-        // A new frame per version and content hash: a page shown before a rescrub never stays on screen.
-        key={src}
+        // A new frame per version, content hash and title (a page shown before a rescrub never stays on screen), and
+        // per refused try (the next round loads it again).
+        key={`${src}#${failedRound ?? 0}`}
         src={src}
         title={info.title}
         height={chartFrameHeight(spec, width)}
@@ -209,6 +225,7 @@ function ChartFrame({
         version={version}
         hidden={!ok}
         onLoaded={setLoaded}
+        onFailed={() => setFailedRound(r.round)}
       />
     );
   }
@@ -233,6 +250,7 @@ function Frame({
   version,
   hidden,
   onLoaded,
+  onFailed,
 }: {
   src: string;
   title: string;
@@ -241,6 +259,7 @@ function Frame({
   version: number;
   hidden: boolean;
   onLoaded: (loaded: boolean) => void;
+  onFailed: () => void;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -268,6 +287,13 @@ function Frame({
     onLoaded(state === "ready");
     return () => onLoaded(false);
   }, [state, onLoaded]);
+  const failedRef = useRef(onFailed);
+  useEffect(() => {
+    failedRef.current = onFailed;
+  });
+  useEffect(() => {
+    if (state === "failed") failedRef.current();
+  }, [state]);
   if (state === "failed") return <Off>이 차트를 볼 수 없어요.</Off>;
   return (
     <iframe

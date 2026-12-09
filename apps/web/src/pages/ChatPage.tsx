@@ -11,7 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { RecheckTick } from "../rounds.js";
+import { RecheckTick, useStartCount } from "../rounds.js";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams } from "react-router";
 import {
@@ -351,6 +351,15 @@ export function ChatPage() {
           .catch((e: unknown) => setActionError(errorText(e)))
     : undefined;
 
+  // The conversation's own re-reads (#306 replan RX1): every start of a read of it or of its messages (every 60 s, on
+  // focus, as answers arrive) starts a new check of its finance charts and tables; while such a read is paused
+  // (offline) nothing they read before shows.
+  const recheckStarts = useStartCount(conv.isFetching || messages.isFetching);
+  const recheckHold = conv.fetchStatus === "paused" || messages.fetchStatus === "paused";
+  const recheckTick = useMemo(
+    () => ({ tick: recheckStarts, hold: recheckHold }),
+    [recheckStarts, recheckHold],
+  );
   const chatSettings = conv.data?.settings ?? null;
   // "기본값을 쓸 수 없어 ○○로 시작했어요" — once (FR-12.6): the server hands it to exactly one caller (another tab, a
   // reload or a failed request never shows it twice); only that page shows it, while the conversation is open.
@@ -639,7 +648,7 @@ export function ChatPage() {
       <div className="chat-split" data-testid="chat-split">
         {/* The conversation's own re-read (every 60 s and on focus): its finance charts and tables are checked again
             with it (#306 replan RX1 — the same update contract as the answer's other parts). */}
-        <RecheckTick.Provider value={conv.dataUpdatedAt}>
+        <RecheckTick.Provider value={recheckTick}>
           <div className="chat-main">{chat}</div>
         </RecheckTick.Provider>
         {meeting && (

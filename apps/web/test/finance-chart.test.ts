@@ -11,6 +11,7 @@ import {
   chartFrameSrc,
   chartOf,
   isChartReady,
+  versionMark,
 } from "../src/chat/finance-chart.js";
 import { Rounds } from "../src/rounds.js";
 
@@ -96,8 +97,13 @@ describe("the chart above the finance table (#306)", () => {
   });
 
   it("the frame's address follows the version's content hash; only the chart page's own message counts as loaded", () => {
-    expect(chartFrameSrc("C", 1, "h")).toBe("/a/C/v/1/raw?h=h");
+    expect(chartFrameSrc("C", 1, "h", "t")).toMatch(/^\/a\/C\/v\/1\/raw\?h=h[0-9a-f]{8}$/);
     expect(chartFrameSrc("C", 1, "a".repeat(64))).not.toBe(chartFrameSrc("C", 1, "b".repeat(64)));
+    // A rescrub of the title alone is a new frame too — and the title is never in the address.
+    const secret = "제목-비밀-306";
+    expect(chartFrameSrc("C", 1, "h", secret)).not.toBe(chartFrameSrc("C", 1, "h", "[숨김]"));
+    expect(chartFrameSrc("C", 1, "h", secret)).not.toContain(encodeURIComponent(secret));
+    expect(versionMark("h", secret)).toBe(versionMark("h", secret));
     expect(isChartReady({ type: ARTIFACT_CHART_READY_MESSAGE })).toBe(true);
     expect(isChartReady({ type: ARTIFACT_CHART_READY_MESSAGE, x: 1 })).toBe(false);
     expect(isChartReady({ type: "agentlee:escape" })).toBe(false);

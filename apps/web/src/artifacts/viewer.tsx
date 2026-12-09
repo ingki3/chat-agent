@@ -17,6 +17,7 @@ import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
 import { useRounds } from "../rounds.js";
+import { versionMark } from "../chat/finance-chart.js";
 
 /**
  * The artifact viewer of the `/a/:id` page (#27, #172): the sandboxed frame — or, for markdown and code, the chat's
@@ -250,7 +251,8 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   // round's own read succeeded (`confirmed`), so a document or title from before a rescrub is not shown again.
   const check = useRounds(
     async () => {
-      await qc.cancelQueries({ queryKey: key });
+      // The detail only (`exact`): a body read on its way (markdown, code, a document) is never cancelled by it.
+      await qc.cancelQueries({ queryKey: key, exact: true });
       return qc.fetchQuery({ queryKey: key, queryFn: () => artifacts.get(id), staleTime: 0, retry: false });
     },
     { enabled: !revoked, key: id },
@@ -383,7 +385,8 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
           </span>
         )}
         {v.owner && (
-          <ShareButton item={{ kind: "artifact", id: data.id, title: data.title }} className="small ghost" />
+          // The title as confirmed again (a fixed one until then, #306 review).
+          <ShareButton item={{ kind: "artifact", id: data.id, title: v.title }} className="small ghost" />
         )}
         {v.owner && !redacted && data.kind !== "document" && (
           <PublicLinkButton artifactId={data.id} version={version} title={v.title} className="small ghost" />
@@ -419,14 +422,26 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
  * A `document` artifact (#49): the generated file it names, as a download of the original (#22's route — owner
  * only, never shown inline). The preview comes with the file viewer (#24).
  */
-function DocumentBody({ id, version }: { id: string; version: number }) {
+function DocumentBody({
+  id,
+  version,
+  hash,
+  confirmed,
+}: {
+  id: string;
+  version: number;
+  /** The version's content hash as last checked: a rescrubbed reference is read again (#306 review). */
+  hash: string;
+  /** The detail was read again since the screen came back: only then is the file's name shown. */
+  confirmed: boolean;
+}) {
   // Its own key: the cached value is the document reference, not the version's content.
   const query = useQuery({
-    queryKey: [...artifactKey(id), "v", version, "document"],
+    queryKey: [...artifactKey(id), "v", version, "document", hash],
     queryFn: () => artifacts.document(id, version),
     retry: false,
   });
-  const ref = query.data;
+  const ref = confirmed ? query.data : undefined;
   return (
     <div className="empty">
       {ref ? (
@@ -437,7 +452,7 @@ function DocumentBody({ id, version }: { id: string; version: number }) {
         </p>
       ) : (
         <p>
-          {!query.isError
+          {!query.isError || !confirmed
             ? "문서를 불러오는 중이에요."
             : query.error instanceof ResponseReadError
               ? errorText(query.error) // an answer (or its document reference) this page cannot read (#262)
@@ -532,7 +547,15 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
   if (v.revoked) return <ArtifactRevoked />;
   if (!data || version === undefined) return null;
   if (isRedactedVersion(v)) return <ArtifactRedacted />;
-  if (data.kind === "document") return <DocumentBody id={data.id} version={version} />;
+  if (data.kind === "document")
+    return (
+      <DocumentBody
+        id={data.id}
+        version={version}
+        hash={data.versions.find((x) => x.version === version)?.contentHash ?? ""}
+        confirmed={v.confirmed}
+      />
+    );
   if (data.kind === "markdown" || data.kind === "code")
     return (
       <TextBody
@@ -545,9 +568,10 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
         hidden={!v.confirmed}
       />
     );
-  // The version's content hash as last checked (#306 review): a rescrub that changes the version makes a new frame
-  // with a new address, so the document shown before it never stays on screen.
-  const hash = data.versions.find((x) => x.version === version)?.contentHash ?? "";
+  // The version's content hash and title as last checked (#306 review): a rescrub that changes either (the page shows
+  // the title too) makes a new frame with a new address, so the document shown before it never stays on screen.
+  const shown = data.versions.find((x) => x.version === version);
+  const hash = shown ? versionMark(shown.contentHash, shown.title) : "";
   return (
     <iframe
       // A new frame per version and content: nothing of one document carries over to the next.
@@ -556,7 +580,7 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
       title={v.title}
       src={
         hash
-          ? `${artifactRawPath(data.id, version)}?h=${encodeURIComponent(hash.slice(0, 16))}`
+          ? `${artifactRawPath(data.id, version)}?h=${encodeURIComponent(hash)}`
           : artifactRawPath(data.id, version)
       }
       // Hidden until the detail was read again after the screen came back (#306 review).

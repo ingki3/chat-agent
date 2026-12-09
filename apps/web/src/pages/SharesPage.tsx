@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { RecheckTick } from "../rounds.js";
 import { Link, useNavigate } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -251,6 +251,15 @@ export function SharedViewPage({ id }: { id: string }) {
     refetchInterval: (q) => (q.state.data?.share.mode === "live" && !gone ? 5000 : false),
     enabled: !gone,
   });
+  // Its finance charts and tables are checked again once a minute, live or snapshot (#306 review), and on every start
+  // of the view's own read; while that read is paused (offline) nothing they read before shows.
+  const [minute, setMinute] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setMinute((m) => m + 1), 60_000);
+    return () => clearInterval(t);
+  }, []);
+  const recheckHold = view.fetchStatus === "paused";
+  const recheck = useMemo(() => ({ tick: minute, hold: recheckHold }), [minute, recheckHold]);
   useEffect(() => {
     if (gone) return;
     const es = new EventSource(shares.eventsUrl(id));
@@ -297,8 +306,8 @@ export function SharedViewPage({ id }: { id: string }) {
         {/* Artifact cards open the shared artifact's own page (#172: as in the chat), which leads back here. */}
         {/* File citations open the viewer (#24) — what it serves is this projection's only (#29). */}
         <FileViewContext.Provider value={d.conversation?.id ?? null}>
-          {/* Charts and tables in it are checked again with the view's re-read, at most once a minute (#306). */}
-          <RecheckTick.Provider value={Math.floor(view.dataUpdatedAt / 60_000)}>
+          {/* Charts and tables in it are checked again once a minute (#306). */}
+          <RecheckTick.Provider value={recheck}>
             <ol className="shared-messages">
               {d.messages.map((m) => (
                 <li key={m.id} className={`msg ${m.role}`} data-testid="shared-message">

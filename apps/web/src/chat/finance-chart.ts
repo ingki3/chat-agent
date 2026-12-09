@@ -28,12 +28,26 @@ export function autoShowRef(
 }
 
 /**
- * The frame's address for a chart version as last checked (#306): its sandboxed original, with the content hash the
- * version reads as now. A rescrub that changes the version changes its hash, so the frame is a new one — the page it
+ * A short fingerprint of a version as last checked (#306 review): its content hash and its title — the served page
+ * shows the title too, and a rescrub may change only the title. FNV-1a, never the title itself: nothing of it is put
+ * in an address.
+ */
+export function versionMark(contentHash: string, title: string): string {
+  let h = 0x811c9dc5;
+  for (const ch of `${contentHash}\u0000${title}`) {
+    h ^= ch.codePointAt(0)!;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${contentHash.slice(0, 16)}${h.toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * The frame's address for a version as last checked (#306): its sandboxed original, with the mark of the content and
+ * title it reads as now. A rescrub that changes either changes the address, so the frame is a new one — the page it
  * showed before is never kept on screen.
  */
-export const chartFrameSrc = (id: string, version: number, contentHash: string) =>
-  `${artifactRawPath(id, version)}?h=${encodeURIComponent(contentHash.slice(0, 16))}`;
+export const chartFrameSrc = (id: string, version: number, contentHash: string, title = "") =>
+  `${artifactRawPath(id, version)}?h=${encodeURIComponent(versionMark(contentHash, title))}`;
 
 /** The message the chart page sends its frame's parent once it has loaded (#306, `serve.ts` `CHART_READY`). */
 export const isChartReady = (data: unknown) =>
