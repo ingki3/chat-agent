@@ -148,7 +148,7 @@ describe("P2-2 (RE3): the start's judgment is for an earlier start's meetings on
       family: t.f,
       runtime: rt,
       script: { texts: TEXTS },
-      translation: { backoffMs: 0 },
+      translation: { backoffMs: 0, early: false },
     });
     const r = await later.api(later.f.cookies.owner, "POST", "/api/meetings", { targetLang: "en" });
     expect(r.statusCode, r.body).toBe(201);
@@ -175,7 +175,7 @@ describe("P2-3 (RE3): a limit written late never replaces a newer one", () => {
       const c = connect(t);
       const store = t.app.connections!.store;
       const scope = `model:${MEETING_TRANSLATION_MODEL}`;
-      const now = Date.now();
+      const now = t.clock.t;
       store.recordLimit(c.personal, scope, now + 3_600_000, now);
       store.recordLimit(c.personal, scope, now + 12_000, now - 1000);
       expect(store.limitedUntil(c.personal, MEETING_TRANSLATION_MODEL)).toBe(now + 3_600_000);

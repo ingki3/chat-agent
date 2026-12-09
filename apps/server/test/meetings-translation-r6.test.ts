@@ -219,7 +219,7 @@ describe("P1-4, P2-3 (RD4): the start's judgment", () => {
       family: t.f,
       runtime: rt,
       script: { texts: TEXTS },
-      translation: { backoffMs: 0, lines: 1 },
+      translation: { backoffMs: 0, lines: 1, early: false },
     });
     return { later, rt };
   };
@@ -282,7 +282,7 @@ describe("P2-4, P2-5 (RD5): a usage limit held in memory until it is over", () =
         translate: (x): FakeStep[] => {
           if (!first) return answer(x);
           first = false;
-          return [{ limit: "한도", resetsAt: Date.now() + 3_600_000 }];
+          return [{ limit: "한도", resetsAt: t.clock.t + 3_600_000 }];
         },
       },
     });

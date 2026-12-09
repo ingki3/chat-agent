@@ -2337,6 +2337,13 @@ fieldset.plain {
 .meeting-provisional-text {
   white-space: pre-wrap;
 }
+/* #300 (A4): its provisional translation, under it — dimmer still. */
+.meeting-provisional-translation {
+  font-style: italic;
+}
+.meeting-provisional-translation-text {
+  white-space: pre-wrap;
+}
 .meeting-translation {
   display: block;
   color: var(--muted);

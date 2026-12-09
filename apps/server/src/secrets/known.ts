@@ -27,7 +27,7 @@ export const MIN_KNOWN_LENGTH = 8;
 export const MAX_KNOWN_LENGTH = 16_384;
 const MAX_PIECES = 64;
 /** A partial match this long (secret characters) at the very end of a finished text is masked too. */
-const TAIL_MIN = 8;
+export const TAIL_MIN = 8;
 /** Backslash runs longer than this are not read as one escape (keeps the scan linear). */
 const MAX_BACKSLASH_RUN = 16;
 /**
@@ -1588,6 +1588,323 @@ export function scrubContent(content: string, opts: { registry?: KnownSecrets } 
     if (json !== undefined) return scrubKnown(json, opts) === json ? json : REDACTED_CONTENT;
   }
   return text;
+}
+
+/**
+ * #300: how much of a text that may still grow at its end can go out now — `StreamScrubber`'s own rule, without its
+ * `end()`: everything before the earliest start of a match the text ends inside (any depth — a short prefix of 1–7
+ * characters too, raw or in any form the scan reads) and before a complete match running past it. What lies before
+ * this point never becomes part of a known value, whatever comes after it; what lies after it may. `text.length`:
+ * all of it.
+ */
+export function knownSafeEnd(text: string, registry: KnownSecrets = knownSecrets): number {
+  const m = registry.matcher();
+  if (!m || !text) return text.length;
+  const s = scan(text, m, "stream");
+  let cut = s.partialAt === Infinity ? text.length : s.partialAt;
+  for (const [a, b] of s.ranges) if (a < cut && b > cut) cut = a;
+  return Math.max(0, Math.min(cut, text.length));
+}
+
+/**
+ * A registered value as `knownPieceAtStart` looks into it — kept while the value is registered (the cache drops only
+ * values no longer registered, never a whole full cache: PR #302 r15).
+ */
+type PieceIndex = {
+  cps: number[];
+  off: Int32Array;
+  at: Map<number, number[]>;
+  hex: string;
+  cores: string[];
+  /** Every 4 characters of `hex` and `cores` hashed into a bit set (built when first needed). */
+  grams?: Uint32Array;
+};
+
+const gram = (t: string, i: number) =>
+  Math.imul(Math.imul(Math.imul(t.charCodeAt(i), 31) + t.charCodeAt(i + 1), 31) + t.charCodeAt(i + 2), 31) +
+  t.charCodeAt(i + 3);
+
+/** Whether every 4 characters of `t` may be in the value's hex or base64 (false: none of them holds `t`). */
+function gramsMayHold(ix: PieceIndex, t: string): boolean {
+  if (!ix.grams) {
+    const lits = [ix.hex, ...ix.cores];
+    let bits = 1024;
+    while (bits < 4 * lits.reduce((a, l) => a + l.length, 0)) bits *= 2;
+    const g = new Uint32Array(bits / 32);
+    for (const l of lits)
+      for (let i = 0; i + 4 <= l.length; i++) {
+        const h = gram(l, i) & (bits - 1);
+        g[h >>> 5]! |= 1 << (h & 31);
+      }
+    ix.grams = g;
+  }
+  const mask = ix.grams.length * 32 - 1;
+  for (let i = 0; i + 4 <= t.length; i++) {
+    const h = gram(t, i) & mask;
+    if (!(ix.grams[h >>> 5]! & (1 << (h & 31)))) return false;
+  }
+  return true;
+}
+const pieceIndexes = new Map<string, PieceIndex>();
+
+function pieceIndex(v: string): PieceIndex {
+  let ix = pieceIndexes.get(v);
+  if (ix) return ix;
+  const cps = [...v].map((c) => c.codePointAt(0)!);
+  const off = new Int32Array(cps.length + 1);
+  const at = new Map<number, number[]>();
+  for (const [j, cp] of cps.entries()) {
+    off[j + 1] = off[j]! + (cp > 0xffff ? 2 : 1);
+    const list = at.get(cp);
+    if (list) list.push(j);
+    else at.set(cp, [j]);
+  }
+  ix = { cps, off, at, hex: Buffer.from(v, "utf8").toString("hex"), cores: encodedLiterals(v) };
+  pieceIndexes.set(v, ix);
+  return ix;
+}
+
+/** Drops the indexes of values no longer registered (once the cache holds more than the registry). */
+function prunePieceIndexes(values: readonly string[]): void {
+  if (pieceIndexes.size <= values.length) return;
+  const keep = new Set(values);
+  for (const v of pieceIndexes.keys()) if (!keep.has(v)) pieceIndexes.delete(v);
+}
+
+/** `unitForms` of a code point with each lower-cased, kept for the code points used most recently (LRU). */
+const unitCache = new Map<number, [string, string][]>();
+function unitsOf(cp: number, work: Work): [string, string][] {
+  let f = unitCache.get(cp);
+  if (f) {
+    // Least recently used out first: a hit moves to the end.
+    unitCache.delete(cp);
+    unitCache.set(cp, f);
+    return f;
+  }
+  f = unitForms(cp).map((e) => [e, e.replace(/[A-Z]/g, (c) => c.toLowerCase())]);
+  work.left -= 16 * f.length;
+  if (unitCache.size >= 4096) unitCache.delete(unitCache.keys().next().value!);
+  unitCache.set(cp, f);
+  return f;
+}
+
+/**
+ * Ways one code point is written that a split may fall inside (compared with the text lower-cased), as
+ * `forms` reads them: raw (a surrogate pair), JSON's escape, `\uXXXX` (a pair for an astral one), `\u{…}`,
+ * `\UXXXXXXXX`, `\xHH` and octal, byte escapes, percent bytes, `+` for a space; and a backslash's run doubled, a
+ * percent-encoded backslash or an escaped percent (one transport layer — `scan`).
+ */
+function unitForms(cp: number): string[] {
+  const ch = String.fromCodePoint(cp);
+  const hx = (x: number, w: number) => x.toString(16).padStart(w, "0");
+  const bytes = utf8(cp);
+  const u = cp > 0xffff ? `\\u${hx(ch.charCodeAt(0), 4)}\\u${hx(ch.charCodeAt(1), 4)}` : `\\u${hx(cp, 4)}`;
+  const out = [
+    ch,
+    JSON.stringify(ch).slice(1, -1),
+    u,
+    `\\u{${hx(cp, 1)}}`,
+    `\\U${hx(cp, 8)}`,
+    bytes.map((b) => `%${hx(b, 2)}`).join(""),
+    bytes.map((b) => `\\x${hx(b, 2)}`).join(""),
+    bytes.map((b) => `\\${b.toString(8)}`).join(""),
+  ];
+  if (cp < 256) out.push(`\\x${hx(cp, 2)}`, `\\${cp.toString(8)}`, `\\${cp.toString(8).padStart(3, "0")}`);
+  if (cp === 32) out.push("+");
+  const esc = out.filter((e) => e.startsWith("\\"));
+  return [
+    ...new Set([
+      ...out,
+      ...esc.flatMap((e) => [`\\${e}`, `%5C${e.slice(1)}`]),
+      out[5]!.replace(/%/g, "\\u0025"),
+    ]),
+  ];
+}
+
+/** Characters a split inside one written character may leave at the text's start (`unitForms`, lower-cased). */
+const inUnit = (c: number) =>
+  c === 92 ||
+  c === 37 ||
+  c === 43 ||
+  c === 123 ||
+  c === 125 ||
+  (c >= 48 && c <= 57) ||
+  (c >= 97 && c <= 102) ||
+  c === 117 ||
+  c === 120 ||
+  (c >= 0xdc00 && c <= 0xdfff) ||
+  [110, 116, 114, 118, 34, 39, 47, 96].includes(c);
+
+/** `knownPieceAtStart`: the confirmed masking runs it may take before it counts the text as found. */
+const TRIES = 8;
+/** `knownPieceAtStart`: how much of the text the matcher reads after a cut inside one written character. */
+const WINDOW = 64;
+
+/**
+ * #300 (PR #302 r11–r14): whether some text placed right before `text` — a translation not given yet, of a held line
+ * — would make the confirmed masking (`knownMasks` with `all` and `tail`, the stored translations' joined masking)
+ * hide 8 characters (`TAIL_MIN`) or more of `text`. Decided by that masking itself, run on `before + text` for each
+ * `before` that can: the start of a registered value written as the scan reads it, cut anywhere — between two
+ * characters, inside one written character (an escape, a percent byte, a surrogate pair — `unitForms`), or inside its
+ * hex or base64. The places worth trying are found first with the scan's own matcher (`matchAt`, every form `forms`
+ * knows, from the value's j-th character on — no copies) and its indexes, so a plain text costs little; a text that
+ * would need too many tries counts as found. Shorter pieces are not looked for (#303).
+ */
+export function knownPieceAtStart(text: string, registry: KnownSecrets = knownSecrets): boolean {
+  const values = registry.list();
+  const n = text.length;
+  if (!values.length || n < TAIL_MIN) return false;
+  prunePieceIndexes(values);
+  let tries = 0;
+  // A budget per registered value, as much as one scan of the text takes — the matcher's steps, and every place tried
+  // and form looked at for that value (PR #302 r15): run out, the text counts as found.
+  const work: Work = { left: 0 };
+  /** The confirmed masking of `before + text`: a range over `TAIL_MIN` characters of `text` or more. */
+  const hides = (before: string) => {
+    tries++;
+    const k = before.length;
+    return knownMasks(before + text, { all: true, tail: true, registry }).some(
+      ([a, b]) => Math.min(b, k + n) - Math.max(a, k) >= TAIL_MIN,
+    );
+  };
+  const lower = text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const buf: number[] = [];
+  /** Code points of the value that can be written at `pos` of `w` (in any form). */
+  const startsAt = (ix: PieceIndex, w: string, pos: number): number[] => {
+    const c = w.charCodeAt(pos);
+    if (!isSpecial(c)) {
+      const cp = w.codePointAt(pos)!;
+      return ix.at.has(cp) ? [cp] : [];
+    }
+    work.left -= ix.at.size;
+    return [...ix.at.keys()].filter((cp) => {
+      buf.length = 0;
+      forms(w, pos, cp, buf);
+      return buf.some((e) => e >= 0 || e === PARTIAL);
+    });
+  };
+  /**
+   * The scan's passes over a text: itself, and one transport layer decoded (`scan`) — each with how many characters
+   * of the text its first `e` stand for.
+   */
+  type Pass = { v: string; covers: (e: number) => number };
+  const passes = (t: string): Pass[] => {
+    const decoded = (w: View): Pass => ({ v: w.v, covers: (e) => (e > 0 ? w.end[e - 1]! : 0) });
+    return [
+      { v: t, covers: (e) => e },
+      ...(t.includes("%") ? [decoded(percentDecoded(t))] : []),
+      ...(t.includes("\\") ? [decoded(escapeDecoded(t))] : []),
+    ];
+  };
+  const views = passes(text);
+  const view = stripped(text);
+  // The same for every value (PR #302 r18: computed once, not per value).
+  const lowerView = view.v.replace(/[A-F]/g, (c) => c.toLowerCase());
+  let head = -1;
+  for (let d = 0; d < view.v.length && head < 0; d++) if (view.end[d]! >= TAIL_MIN) head = d + 1;
+  for (const v of values) {
+    const ix = pieceIndex(v);
+    const { cps, off } = ix;
+    work.left = 64 * n + 65_536;
+    let exhausted = false;
+    /**
+     * The matcher on a pass of `cut + text` from the value's j-th character: to the value's end over `TAIL_MIN`
+     * characters of `text` or more, or to the text's end (`text` itself is at least that long).
+     */
+    const goes = (w: Pass, j: number, cut = 0) => {
+      // The characters before the first `%`, `\\` or `+` can only be themselves (`forms`): compared first, no matcher.
+      // Each character compared is work (PR #302 r16: a long text alike far into the value, at many places).
+      for (let p = 0, k = j; p < w.v.length && k < cps.length; k++) {
+        if (--work.left < 0) {
+          exhausted = true;
+          return false;
+        }
+        if (isSpecial(w.v.charCodeAt(p))) break;
+        const cp = w.v.codePointAt(p)!;
+        // A lone high surrogate at the end of what is read (the text's end): `matchAt` says how far it goes.
+        if (cp >= 0xd800 && cp <= 0xdbff && p + 1 === w.v.length) break;
+        if (cp !== cps[k]) return false;
+        p += cp > 0xffff ? 2 : 1;
+      }
+      const r = matchAt(w.v, 0, cps, work, 0, j);
+      if (r.end === EXHAUSTED) exhausted = true;
+      return r.end === PARTIAL || (r.end >= 0 && w.covers(r.end) - cut >= TAIL_MIN);
+    };
+    /**
+     * `before` (the value up to character j, then `cut`) worth the masking: the matcher goes on through `text` — read
+     * on its first `WINDOW` characters (PR #302 r18: not the whole text again for every cut; a text alike to the value
+     * that far is worth it, the masking itself deciding), the passes built counted as work.
+     */
+    // Cut where a character ends (never inside a surrogate pair — PR #302 r19): matched to its end, the matcher says
+    // the text ends inside the value (PARTIAL), and the masking itself decides on the whole text.
+    const cutAt = n > WINDOW && /[\ud800-\udbff]/.test(text[WINDOW - 1]!) ? WINDOW + 1 : WINDOW;
+    const head0 = n > cutAt ? text.slice(0, cutAt) : text;
+    const worth = (j: number, cut: string) => {
+      const ps = passes(cut + head0);
+      work.left -= ps.length * (cut.length + head0.length);
+      return ps.some((w) => goes(w, j, cut.length));
+    };
+    // Between two characters: `text` from the value's j-th one on (j ≥ 1), in each of the scan's passes.
+    for (const w of views)
+      for (const cp of startsAt(ix, w.v, 0))
+        for (const j of ix.at.get(cp)!) {
+          if (j > 0 && goes(w, j) && hides(v.slice(0, off[j]))) return true;
+          if (exhausted || tries > TRIES || --work.left < 0) return true;
+        }
+    // Inside one written character (the j-th): `text` begins with the last u characters of a way it is written (u < n,
+    // the next character beginning at u), or lies inside one (u = n). The ways that fit, once per code point.
+    for (let u = 1; u <= Math.min(n, 48) && inUnit(lower.charCodeAt(u - 1)); u++) {
+      const tail = lower.slice(0, u);
+      const cuts = new Map<number, string[]>();
+      const cutsOf = (cp: number) => {
+        let c = cuts.get(cp);
+        if (!c) {
+          c = [];
+          const units = unitsOf(cp, work);
+          if ((work.left -= units.length) < 0) exhausted = true;
+          for (const [e, el] of units) {
+            const t = u < n ? (el.endsWith(tail) ? e.length - u : 0) : el.indexOf(tail, 1);
+            if (t >= 1) c.push(e.slice(0, t));
+          }
+          cuts.set(cp, c);
+        }
+        return c;
+      };
+      const tryAt = (j: number) => {
+        for (const cut of cutsOf(cps[j]!)) if (worth(j, cut) && hides(v.slice(0, off[j]) + cut)) return true;
+        return exhausted || tries > TRIES;
+      };
+      if (u < n) {
+        for (const cp1 of startsAt(ix, text, u))
+          for (const j1 of ix.at.get(cp1)!) {
+            if (j1 > 0 && cutsOf(cps[j1 - 1]!).length && tryAt(j1 - 1)) return true;
+            if (exhausted || --work.left < 0) return true;
+          }
+      } else
+        for (const [cp, list] of ix.at) {
+          if (cutsOf(cp).length) for (const j of list) if (tryAt(j)) return true;
+          if (exhausted || --work.left < 0) return true;
+        }
+    }
+    // Inside its hex (any case) or its base64: the stripped text's start found in it, on to its end or the text's.
+    if (head > 0)
+      for (const [lit, hay] of [[ix.hex, lowerView], ...ix.cores.map((c) => [c, view.v] as const)] as const) {
+        const want = hay.slice(0, head);
+        if (!gramsMayHold(ix, want)) continue;
+        for (let k = lit.indexOf(want, 1); k !== -1; k = lit.indexOf(want, k + 1)) {
+          // Each character compared is work (PR #302 r17: a long text alike to it at many places).
+          let m = head;
+          while (k + m < lit.length && m < hay.length && lit[k + m] === hay[m]) {
+            m++;
+            if (--work.left < 0) return true;
+          }
+          if ((k + m === lit.length || m === hay.length) && hides(lit.slice(0, k))) return true;
+          if (tries > TRIES || --work.left < 0) return true;
+        }
+      }
+    if (exhausted || tries > TRIES || work.left < 0) return true;
+  }
+  return false;
 }
 
 /**

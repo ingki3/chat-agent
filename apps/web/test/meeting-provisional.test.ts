@@ -162,3 +162,59 @@ it("PR #293 r14 P3: a replacement of the same length is followed too", () => {
   const lines = meetingLines(transcript);
   expect(followKey(lines, "가 나 다 라")).not.toBe(followKey(lines, "가\n나\n다\n라"));
 });
+
+it("#300 (A4): the provisional translation — dimmed under the provisional text as '(잠정)', hidden with the translations, only with its text and only beside its own snapshot", () => {
+  const withTr = (hideTranslation: boolean) =>
+    renderToStaticMarkup(
+      createElement(Transcript, {
+        lines: meetingLines(transcript),
+        provisional: "회의를 시작합니다. 오늘",
+        provisionalTranslation: "[en] 회의를 시작합니다.",
+        head: "",
+        folded: false,
+        onFold: () => undefined,
+        hideTranslation,
+      }),
+    );
+  const html = withTr(false);
+  const p = html.slice(html.indexOf('data-testid="meeting-provisional"'));
+  expect(p).toContain('data-testid="meeting-provisional-translation"');
+  expect(p).toContain("(잠정)");
+  expect(p.indexOf("[en] 회의를 시작합니다.")).toBeGreaterThan(p.indexOf("회의를 시작합니다. 오늘"));
+  // Hidden with the translations (this browser's choice).
+  expect(withTr(true)).not.toContain("meeting-provisional-translation");
+  expect(withTr(true)).toContain("회의를 시작합니다. 오늘");
+  // Its text drawn as it is too.
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const css = fs.readFileSync(path.join(here, "../src/styles.css"), "utf8");
+  expect(css.match(/\.meeting-provisional-translation-text\s*\{([^}]*)\}/)?.[1]).toMatch(
+    /white-space:\s*pre-wrap;/,
+  );
+  // The same rules as its text: while it records, never once this tab finishes, only with its text.
+  const pr = { text: "잠정", translation: "[en] 잠정." };
+  expect(shownProvisional(pr, { status: "recording" }, null)).toEqual({
+    text: "잠정",
+    off: false,
+    translation: "[en] 잠정.",
+  });
+  expect(shownProvisional(pr, { status: "recording" }, { phase: "finishing" })).toEqual({
+    text: "",
+    off: false,
+  });
+  expect(shownProvisional(pr, { status: "finalizing" }, null)).toEqual({ text: "", off: false });
+  expect(shownProvisional({ text: "", translation: "[en] 잠정." }, { status: "recording" }, null)).toEqual({
+    text: "",
+    off: false,
+  });
+  // A read of its own beside it (another transcript): neither.
+  const stream = { p: pr, transcript };
+  const rec = { status: "recording" } as const;
+  expect(panelProvisional(stream, true, rec, null)).toMatchObject({ translation: "[en] 잠정." });
+  expect(panelProvisional(stream, false, rec, null)).toEqual({ text: "", off: false });
+  // The list follows it as it grows.
+  const lines = meetingLines(transcript);
+  expect(followKey(lines, "잠정", false, "[en] 잠정.")).not.toBe(followKey(lines, "잠정", false, ""));
+  // The helper the server's tests read the page with shows it.
+  const ev = { view: { status: "recording" }, transcript, provisional: pr } as unknown as MeetingStreamEvent;
+  expect(shownText(ev)).toContain("(잠정) [en] 잠정.");
+});
