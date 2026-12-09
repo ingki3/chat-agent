@@ -11,7 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { RecheckTick, useStartCount } from "../rounds.js";
+import { RecheckTick, useReadStarts } from "../rounds.js";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams } from "react-router";
 import {
@@ -354,7 +354,9 @@ export function ChatPage() {
   // The conversation's own re-reads (#306 replan RX1): every start of a read of it or of its messages (every 60 s, on
   // focus, as answers arrive) starts a new check of its finance charts and tables; while such a read is paused
   // (offline) nothing they read before shows.
-  const recheckStarts = useStartCount(conv.isFetching || messages.isFetching);
+  const recheckStarts = useReadStarts(
+    (k) => (k[0] === "conversation" || k[0] === "messages") && k[1] === id && k.length === 2,
+  );
   const recheckHold = conv.fetchStatus === "paused" || messages.fetchStatus === "paused";
   const recheckTick = useMemo(
     () => ({ tick: recheckStarts, hold: recheckHold }),

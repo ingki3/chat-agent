@@ -34,8 +34,8 @@ async function answerChart(reply: Locator): Promise<Frame> {
   const el = reply.getByTestId("finance-chart");
   await expect(el).toBeVisible({ timeout: 20_000 });
   await expect(el).toHaveAttribute("sandbox", "allow-scripts");
-  // The version the answer names, at the content hash it was checked at (a rescrub makes it a new frame).
-  await expect(el).toHaveAttribute("src", /^\/a\/[^/]+\/v\/1\/raw\?h=[0-9a-f]{24}$/);
+  // The version the answer names; nothing else in the address (what it was checked at stays in memory).
+  await expect(el).toHaveAttribute("src", /^\/a\/[^/]+\/v\/1\/raw$/);
   // Shown only once the page in it said it is the chart.
   await expect(el).toHaveAttribute("data-state", "ready");
   const frame = await (await el.elementHandle())!.contentFrame();
@@ -223,9 +223,11 @@ test("offline when the tab comes back: the chart and '크게 보기' stay away u
   await answerChart(reply);
   await page.context().setOffline(true);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  // The round's own request cannot be made: nothing of the chart, no way to its page.
+  // The round's own request cannot be made: nothing of the chart, no way to its page — and the cards show no title
+  // read before (a fixed one, or the refusal).
   await expect(reply.locator('[data-testid="finance-chart"][data-state="ready"]')).toHaveCount(0);
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+  await expect(reply.getByTestId("artifact-card").filter({ hasText: "캔들 차트" })).toHaveCount(0);
   await page.context().setOffline(false);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {

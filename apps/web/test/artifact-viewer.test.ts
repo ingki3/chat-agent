@@ -97,6 +97,8 @@ describe("a redacted version (#53 review)", () => {
       version: 1,
       title: "표",
       owner: false,
+      // Confirmed (#306): a frame is made only from a confirmed detail.
+      confirmed: true,
       revert: { isPending: false, isError: false },
     } as never);
     expect(html).toContain('data-testid="artifact-frame"');
@@ -586,9 +588,9 @@ describe("an explicit pin the viewer no longer has (#306 review)", () => {
     expect(pinned).not.toContain("/v/2/");
     const intent = page(1, false);
     expect(intent).not.toContain("artifact-version-missing");
-    expect(intent).toMatch(/\/a\/a1\/v\/2\/raw\?h=h2[0-9a-f]{8}/);
-    // Until the detail was read again after mount, the frame is hidden.
-    expect(intent).toContain("visibility:hidden");
+    // Until the detail was confirmed, no frame is made at all (nothing from a cached value).
+    expect(intent).not.toContain("<iframe");
+    expect(intent).toContain("불러오는 중");
   });
 });
 

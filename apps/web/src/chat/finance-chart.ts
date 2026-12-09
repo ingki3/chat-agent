@@ -1,7 +1,6 @@
 import {
   ARTIFACT_CHART_READY_MESSAGE,
   ChartSpec,
-  artifactRawPath,
   chartShapeOk,
   textWidth,
   type PublicPart,
@@ -11,7 +10,7 @@ import {
  * The finance chart in an answer (#306): `finance_chart`'s table part names the chart artifact the same call made
  * (`chart`, its id and exact version only). The screen shows that version's server-drawn page (`/a/:id/v/:n/raw`, the
  * same page as the artifact's original, public link and PDF) in the sandboxed frame above the table. These are the
- * pure parts of it: which cards never open by themselves, the frame's address and height, its ready message.
+ * pure parts of it: which cards never open by themselves, the frame's height, its ready message.
  */
 
 /**
@@ -26,28 +25,6 @@ export function autoShowRef(
     (p): p is Extract<PublicPart, { type: "artifact_ref" }> => p.type === "artifact_ref" && !p.finance,
   );
 }
-
-/**
- * A short fingerprint of a version as last checked (#306 review): its content hash and its title — the served page
- * shows the title too, and a rescrub may change only the title. FNV-1a, never the title itself: nothing of it is put
- * in an address.
- */
-export function versionMark(contentHash: string, title: string): string {
-  let h = 0x811c9dc5;
-  for (const ch of `${contentHash}\u0000${title}`) {
-    h ^= ch.codePointAt(0)!;
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return `${contentHash.slice(0, 16)}${h.toString(16).padStart(8, "0")}`;
-}
-
-/**
- * The frame's address for a version as last checked (#306): its sandboxed original, with the mark of the content and
- * title it reads as now. A rescrub that changes either changes the address, so the frame is a new one — the page it
- * showed before is never kept on screen.
- */
-export const chartFrameSrc = (id: string, version: number, contentHash: string, title = "") =>
-  `${artifactRawPath(id, version)}?h=${encodeURIComponent(versionMark(contentHash, title))}`;
 
 /** The message the chart page sends its frame's parent once it has loaded (#306, `serve.ts` `CHART_READY`). */
 export const isChartReady = (data: unknown) =>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isCancelledError, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ARTIFACT_EXPORTS,
   ARTIFACT_HTML_DOWNLOAD,
@@ -16,8 +16,7 @@ import { ShareButton } from "../shares/ShareDialog.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
-import { useRounds } from "../rounds.js";
-import { versionMark } from "../chat/finance-chart.js";
+import { useGeneration, useRounds } from "../rounds.js";
 
 /**
  * The artifact viewer of the `/a/:id` page (#27, #172): the sandboxed frame — or, for markdown and code, the chat's
@@ -253,7 +252,19 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     async () => {
       // The detail only (`exact`): a body read on its way (markdown, code, a document) is never cancelled by it.
       await qc.cancelQueries({ queryKey: key, exact: true });
-      return qc.fetchQuery({ queryKey: key, queryFn: () => artifacts.get(id), staleTime: 0, retry: false });
+      // A read of this round cancelled by another refetch of the detail (a run's new version, a share's reset): that
+      // refetch started in this round too — wait for it (or read again).
+      for (let k = 0; ; k++)
+        try {
+          return await qc.fetchQuery({
+            queryKey: key,
+            queryFn: () => artifacts.get(id),
+            staleTime: 0,
+            retry: false,
+          });
+        } catch (e) {
+          if (!isCancelledError(e) || k >= 3) throw e;
+        }
     },
     { enabled: !revoked, key: id },
   );
@@ -568,23 +579,46 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
         hidden={!v.confirmed}
       />
     );
-  // The version's content hash and title as last checked (#306 review): a rescrub that changes either (the page shows
-  // the title too) makes a new frame with a new address, so the document shown before it never stays on screen.
   const shown = data.versions.find((x) => x.version === version);
-  const hash = shown ? versionMark(shown.contentHash, shown.title) : "";
+  return (
+    <OriginalFrame
+      id={data.id}
+      version={version}
+      title={v.title}
+      signature={shown ? `${shown.contentHash}\u0000${shown.title}` : ""}
+      confirmed={v.confirmed}
+    />
+  );
+}
+
+/**
+ * The sandboxed original of a version (#306 review): a new frame whenever the version's content hash or title changes
+ * as confirmed (compared in memory — nothing of them goes into the address; the original is `no-store`), so a
+ * document from before a rescrub (the page shows the title too) never stays on screen; none before the first
+ * confirmation, and hidden while a check runs.
+ */
+function OriginalFrame({
+  id,
+  version,
+  title,
+  signature,
+  confirmed,
+}: {
+  id: string;
+  version: number;
+  title: string;
+  signature: string;
+  confirmed: boolean;
+}) {
+  const generation = useGeneration(signature, confirmed);
+  if (!generation) return <div className="empty muted">불러오는 중…</div>;
   return (
     <iframe
-      // A new frame per version and content: nothing of one document carries over to the next.
-      key={`${data.id}:${version}:${hash}`}
+      key={`${id}:${version}:${generation}`}
       className="artifact-frame"
-      title={v.title}
-      src={
-        hash
-          ? `${artifactRawPath(data.id, version)}?h=${encodeURIComponent(hash)}`
-          : artifactRawPath(data.id, version)
-      }
-      // Hidden until the detail was read again after the screen came back (#306 review).
-      style={v.confirmed ? undefined : { visibility: "hidden" }}
+      title={title}
+      src={artifactRawPath(id, version)}
+      style={confirmed ? undefined : { visibility: "hidden" }}
       sandbox={ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
       data-testid="artifact-frame"

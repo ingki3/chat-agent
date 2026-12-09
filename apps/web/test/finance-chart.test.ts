@@ -5,15 +5,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
-import {
-  autoShowRef,
-  chartFrameHeight,
-  chartFrameSrc,
-  chartOf,
-  isChartReady,
-  versionMark,
-} from "../src/chat/finance-chart.js";
-import { Rounds } from "../src/rounds.js";
+import { autoShowRef, chartFrameHeight, chartOf, isChartReady } from "../src/chat/finance-chart.js";
+import { Rounds, backIntoView, nextGeneration, onReadStart } from "../src/rounds.js";
 
 /**
  * The finance chart in an answer (#306): the table part names the chart `finance_chart` made (ids only); the screen
@@ -96,14 +89,7 @@ describe("the chart above the finance table (#306)", () => {
     expect(html).not.toContain('data-testid="table-part"');
   });
 
-  it("the frame's address follows the version's content hash; only the chart page's own message counts as loaded", () => {
-    expect(chartFrameSrc("C", 1, "h", "t")).toMatch(/^\/a\/C\/v\/1\/raw\?h=h[0-9a-f]{8}$/);
-    expect(chartFrameSrc("C", 1, "a".repeat(64))).not.toBe(chartFrameSrc("C", 1, "b".repeat(64)));
-    // A rescrub of the title alone is a new frame too — and the title is never in the address.
-    const secret = "제목-비밀-306";
-    expect(chartFrameSrc("C", 1, "h", secret)).not.toBe(chartFrameSrc("C", 1, "h", "[숨김]"));
-    expect(chartFrameSrc("C", 1, "h", secret)).not.toContain(encodeURIComponent(secret));
-    expect(versionMark("h", secret)).toBe(versionMark("h", secret));
+  it("only the chart page's own message counts as loaded", () => {
     expect(isChartReady({ type: ARTIFACT_CHART_READY_MESSAGE })).toBe(true);
     expect(isChartReady({ type: ARTIFACT_CHART_READY_MESSAGE, x: 1 })).toBe(false);
     expect(isChartReady({ type: "agentlee:escape" })).toBe(false);
@@ -211,5 +197,63 @@ describe("confirmation rounds (#306 replan RX2)", () => {
     await tick();
     expect(a.state().confirmed).toBe(true);
     expect(b.state()).toMatchObject({ confirmed: false, data: undefined });
+  });
+});
+
+describe("frames follow what was confirmed, in memory (#306 review)", () => {
+  it("a new generation only for a confirmed change of content hash or title; none before the first confirmation", () => {
+    let g = { signature: "", generation: 0 };
+    g = nextGeneration(g, "h1\u0000제목", false);
+    expect(g.generation).toBe(0); // a cached, unconfirmed value never makes a frame
+    g = nextGeneration(g, "h1\u0000제목", true);
+    expect(g.generation).toBe(1);
+    expect(nextGeneration(g, "h1\u0000제목", true)).toBe(g); // the same: the same frame
+    expect(nextGeneration(g, "h1\u0000[숨김]", false)).toBe(g); // not confirmed yet: unchanged (it is hidden)
+    expect(nextGeneration(g, "h1\u0000[숨김]", true).generation).toBe(2); // only the title masked: a new frame
+    expect(nextGeneration(g, "h2\u0000제목", true).generation).toBe(2);
+  });
+
+  it("out → in within one observer batch (in time order) is a return into view", () => {
+    expect(backIntoView(false, [{ time: 1, isIntersecting: true }])).toEqual({ out: false, back: false });
+    expect(
+      backIntoView(false, [
+        { time: 2, isIntersecting: true },
+        { time: 1, isIntersecting: false },
+      ]),
+    ).toEqual({ out: false, back: true });
+    expect(backIntoView(true, [{ time: 5, isIntersecting: true }])).toEqual({ out: false, back: true });
+    expect(
+      backIntoView(false, [
+        { time: 1, isIntersecting: true },
+        { time: 2, isIntersecting: false },
+      ]),
+    ).toEqual({ out: true, back: false });
+  });
+});
+
+describe("the page's read starts (#306 review)", () => {
+  it("every start counts: overlapping reads of the conversation and its messages, and a read cancelled and started again", async () => {
+    const qc = new QueryClient();
+    let n = 0;
+    const stop = onReadStart(
+      qc,
+      (k) => (k[0] === "conversation" || k[0] === "messages") && k[1] === "c1",
+      () => n++,
+    );
+    const hang = () => new Promise<never>(() => {});
+    void qc.fetchQuery({ queryKey: ["messages", "c1"], queryFn: hang }).catch(() => {});
+    void qc.fetchQuery({ queryKey: ["conversation", "c1"], queryFn: hang }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    expect(n).toBe(2); // the second start, while the first read still runs, is not lost
+    await qc.cancelQueries({ queryKey: ["conversation", "c1"] });
+    void qc.fetchQuery({ queryKey: ["conversation", "c1"], queryFn: hang }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    expect(n).toBe(3);
+    // Another conversation's reads never count.
+    void qc.fetchQuery({ queryKey: ["messages", "c2"], queryFn: hang }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    expect(n).toBe(3);
+    stop();
+    qc.clear();
   });
 });

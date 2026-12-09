@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { RecheckTick } from "../rounds.js";
+import { RecheckTick, useReadStarts } from "../rounds.js";
 import { Link, useNavigate } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SHARE_FORK_NOTICE, type PublicPart, type SharedView } from "@agentlee/shared";
@@ -251,15 +251,21 @@ export function SharedViewPage({ id }: { id: string }) {
     refetchInterval: (q) => (q.state.data?.share.mode === "live" && !gone ? 5000 : false),
     enabled: !gone,
   });
-  // Its finance charts and tables are checked again once a minute, live or snapshot (#306 review), and on every start
-  // of the view's own read; while that read is paused (offline) nothing they read before shows.
+  // Its finance charts and tables are checked again at every start of the view's own read (a live share every 5 s) and
+  // once a minute (a snapshot too, #306 review); while that read is paused (offline) nothing they read before shows.
   const [minute, setMinute] = useState(0);
   useEffect(() => {
     const t = setInterval(() => setMinute((m) => m + 1), 60_000);
     return () => clearInterval(t);
   }, []);
   const recheckHold = view.fetchStatus === "paused";
-  const recheck = useMemo(() => ({ tick: minute, hold: recheckHold }), [minute, recheckHold]);
+  const viewReads = useReadStarts(
+    (k) => k.length === 3 && k[0] === SHARES_KEY[0] && k[1] === "view" && k[2] === id,
+  );
+  const recheck = useMemo(
+    () => ({ tick: `${minute}:${viewReads}`, hold: recheckHold }),
+    [minute, viewReads, recheckHold],
+  );
   useEffect(() => {
     if (gone) return;
     const es = new EventSource(shares.eventsUrl(id));

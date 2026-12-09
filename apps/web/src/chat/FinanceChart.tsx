@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
 import {
   ARTIFACT_REDACTED_NOTICE,
+  artifactRawPath,
   TableData,
   type ArtifactDetail,
   type ArtifactVersionContent,
@@ -11,9 +12,9 @@ import {
 import { artifacts } from "../api.js";
 import { artifactLink, type ArtifactFrom } from "../artifacts/ArtifactCard.js";
 import { ARTIFACT_SANDBOX, artifactErrorText } from "../artifacts/viewer.js";
-import { useRounds } from "../rounds.js";
+import { useGeneration, useRounds } from "../rounds.js";
 import { useWidth } from "./visual/VisualBlock.js";
-import { chartFrameHeight, chartFrameSrc, chartOf, isChartReady } from "./finance-chart.js";
+import { chartFrameHeight, chartOf, isChartReady } from "./finance-chart.js";
 
 type TablePart = Extract<PublicPart, { type: "table" }>;
 type ChartRef = NonNullable<TablePart["chart"]>;
@@ -198,10 +199,13 @@ function ChartFrame({
     [content],
   );
   const [loaded, setLoaded] = useState(false);
-  // The round its frame was last refused in: no new try in that round; the next round whose check succeeds loads the
-  // original again in a new frame (#306 review — access may be back).
+  // The round in which a refused frame's load **started**: no new try in that round; a newer round loads the
+  // original again in a new frame at once (#306 review — access may be back).
   const [failedRound, setFailedRound] = useState<number | undefined>(undefined);
   const ok = r.confirmed && !!spec;
+  // A new frame whenever the version's content hash or title changes as confirmed (compared in memory; nothing of
+  // them goes into the address — the original is `no-store`); none before the first confirmation.
+  const generation = useGeneration(info ? `${hash}\u0000${info.title}` : "", r.confirmed && !!info);
   useEffect(() => onShown(ok && loaded), [ok, loaded, onShown]);
   useEffect(() => () => onShown(false), [onShown]);
   let body: React.ReactNode;
@@ -211,21 +215,22 @@ function ChartFrame({
   else if (r.data.detail.kind !== "chart" || !info) body = <Off>이 차트를 볼 수 없어요.</Off>;
   else if (!spec) body = <Off>차트를 그리지 못했어요.</Off>;
   else if (failedRound === r.round) body = <Off>이 차트를 볼 수 없어요.</Off>;
+  else if (!generation) body = <Checking what="차트" />;
   else {
-    const src = chartFrameSrc(id, version, hash, info.title);
     body = (
       <Frame
-        // A new frame per version, content hash and title (a page shown before a rescrub never stays on screen), and
-        // per refused try (the next round loads it again).
-        key={`${src}#${failedRound ?? 0}`}
-        src={src}
+        // A new frame per version, confirmed content and title (a page shown before a rescrub never stays on screen),
+        // and per refused try (a newer round loads it again).
+        key={`${id}:${version}:${generation}:${failedRound ?? 0}`}
+        src={artifactRawPath(id, version)}
+        round={r.round}
         title={info.title}
         height={chartFrameHeight(spec, width)}
         kind={spec.type}
         version={version}
         hidden={!ok}
         onLoaded={setLoaded}
-        onFailed={() => setFailedRound(r.round)}
+        onFailed={setFailedRound}
       />
     );
   }
@@ -249,18 +254,28 @@ function Frame({
   kind,
   version,
   hidden,
+  round,
   onLoaded,
   onFailed,
 }: {
   src: string;
+  /** The round this frame's load starts in: a refusal is that round's. */
+  round: number;
   title: string;
   height: number;
   kind: string;
   version: number;
   hidden: boolean;
   onLoaded: (loaded: boolean) => void;
-  onFailed: () => void;
+  onFailed: (round: number) => void;
 }) {
+  // The first load starts with the frame; a later one (the document reloaded) in the round current then.
+  const [loadRound, setLoadRound] = useState(round);
+  const roundNow = useRef(round);
+  const loads = useRef(0);
+  useEffect(() => {
+    roundNow.current = round;
+  });
   const frame = useRef<HTMLIFrameElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // The current document's ready message came before its load event (`said`), or its load event came first and the
@@ -292,8 +307,8 @@ function Frame({
     failedRef.current = onFailed;
   });
   useEffect(() => {
-    if (state === "failed") failedRef.current();
-  }, [state]);
+    if (state === "failed") failedRef.current(loadRound);
+  }, [state, loadRound]);
   if (state === "failed") return <Off>이 차트를 볼 수 없어요.</Off>;
   return (
     <iframe
@@ -306,6 +321,7 @@ function Frame({
       onLoad={() => {
         // Every document on its own: this one counts only if it said so itself.
         clearTimeout(timer.current);
+        if (loads.current++ > 0) setLoadRound(roundNow.current);
         if (said.current) {
           said.current = false;
           return;
