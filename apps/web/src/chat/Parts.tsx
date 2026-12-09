@@ -245,7 +245,7 @@ const PartView = memo(function PartView({
     // A finance table with the chart made from the same numbers (#306): the chart above, the table one switch away.
     case "table":
       return part.chart ? (
-        <FinanceTable chart={part.chart} table={<TableView t={part} />} />
+        <FinanceTable part={part} chart={part.chart} renderTable={(t) => <TableView t={t} />} />
       ) : (
         <TableView t={part} />
       );

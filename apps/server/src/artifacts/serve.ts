@@ -4,7 +4,6 @@ import {
   ARTIFACT_ESCAPE_MESSAGE,
   axisLabels,
   csvText,
-  decimalText,
   exactNumber,
   niceTicks,
   wrapText,
@@ -211,9 +210,8 @@ const DOWN = "#2f6fb0";
 const fmt = (v: number) =>
   Math.abs(v) >= 1e6 || (Math.abs(v) < 1e-3 && v !== 0) ? v.toExponential(2) : `${+v.toFixed(3)}`;
 /**
- * A value in a tooltip: exactly as the spec has it — every significant digit of any finite value the chart schema
- * takes, an exponent written out — with thousands separators (#306: a converted 0.12345 USD close, or a 1e-13 EPS,
- * is never rounded; the table shows the same text).
+ * A value in a tooltip: every digit the spec has, `String(v)`'s (#306: a converted 0.12345 USD close is never rounded
+ * to a few decimals; `1e-13` stays `1e-13`), with thousands separators as before.
  */
 const tip = { format: exactNumber };
 /** Footer lines (sources, notes) of the drawing: font size, and the width they wrap at (never cut, #306). */
@@ -570,7 +568,7 @@ export function tableHtml(t: TableData): string {
   const rows = t.rows
     .map(
       (r) =>
-        `<tr>${r.map((v) => (typeof v === "number" ? `<td class="n">${decimalText(v)}</td>` : `<td>${escapeHtml(v ?? "")}</td>`)).join("")}</tr>`,
+        `<tr>${r.map((v) => (typeof v === "number" ? `<td class="n">${v}</td>` : `<td>${escapeHtml(v ?? "")}</td>`)).join("")}</tr>`,
     )
     .join("");
   return `<table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>`;

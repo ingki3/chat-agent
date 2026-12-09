@@ -183,14 +183,15 @@ test("an original refused when the frame loads it (checked a moment before) beco
   await expect(reply.getByTestId("table-part")).toBeVisible();
 });
 
-test("coming back to the tab checks the chart again at once: a version no longer readable drops the frame", async ({
+test("coming back to the window checks the chart again at once: a version no longer readable drops the frame", async ({
   page,
   baseURL,
 }) => {
   const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
   await answerChart(reply);
   await expect(reply.getByTestId("finance-chart-open")).toBeVisible();
-  // From now on the artifact answers 403 (a share narrowed, say) — right away, within the app's 5 s cache.
+  // From now on the artifact answers 403 (a share narrowed, say) — right away, within the app's 5 s cache, and on a
+  // window focus alone (React Query itself follows only the tab's visibility).
   await page.route(/\/api\/artifacts\/[^/?]+$/, (route) =>
     route.fulfill({
       status: 403,
@@ -198,10 +199,70 @@ test("coming back to the tab checks the chart again at once: a version no longer
       body: JSON.stringify({ error: "forbidden" }),
     }),
   );
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
   await expect(reply.getByTestId("finance-chart")).toHaveCount(0);
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+});
+
+test("offline when the tab comes back: the chart and '크게 보기' stay hidden until a check succeeds", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  await answerChart(reply);
+  await page.context().setOffline(true);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "checking");
+  await expect(reply.getByTestId("finance-chart")).toBeHidden();
+  await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
+  await page.context().setOffline(false);
+  await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {
+    timeout: 10_000,
+  });
+  await expect(reply.getByTestId("finance-chart-open")).toBeVisible();
+});
+
+test("'표로 보기' reads the table again: a table no longer readable is a notice, never the rows given before", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "AAPL, 005930 6개월 비교 차트");
+  await answerChart(reply);
+  await page.route(/\/api\/artifacts\/[^/]+\/versions\/\d+$/, (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "artifact_redacted" }),
+    }),
+  );
+  await reply.getByTestId("finance-chart-table-toggle").click();
+  await expect(reply.getByTestId("finance-chart-off")).toBeVisible({ timeout: 10_000 });
+  await expect(reply.getByTestId("table-part")).toHaveCount(0);
+});
+
+test("the chart's page at a version that is no longer there: a notice, not another version", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  await answerChart(reply);
+  const href = (await reply.getByTestId("finance-chart-open").getAttribute("href"))!;
+  await page.goto(href.replace(/\?v=\d+$/, "?v=9"));
+  await expect(page.getByTestId("artifact-version-missing")).toBeVisible();
+  await expect(page.getByTestId("artifact-frame")).toHaveCount(0);
+  // The pinned version itself still opens; coming back to the window checks it again (a refusal drops the frame).
+  await page.goto(href);
+  await expect(page.getByTestId("artifact-frame")).toBeVisible();
+  await page.route(/\/api\/artifacts\/[^/?]+$/, (route) =>
+    route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "forbidden" }),
+    }),
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByTestId("artifact-frame")).toHaveCount(0, { timeout: 10_000 });
 });
 
 test("a frame that loads again and is refused this time becomes the notice (each document on its own)", async ({

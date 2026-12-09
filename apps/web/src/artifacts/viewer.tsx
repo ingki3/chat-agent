@@ -149,7 +149,47 @@ async function serverExport(id: string, version: number, format: ArtifactExportF
 export type ArtifactViewer = ReturnType<typeof useArtifactViewer>;
 
 /** Who holds the chosen version: the artifact page keeps it in the address (`?v=`); undefined = the newest. */
-export type VersionControl = { version: number | undefined; setVersion: (v: number | undefined) => void };
+export type VersionControl = {
+  version: number | undefined;
+  setVersion: (v: number | undefined) => void;
+  /**
+   * `version` is an explicit pin (`?v=N`, e.g. an answer's finance chart, #306): when the artifact no longer has it for
+   * this viewer (gone, or outside their share), a notice — never another version in its place.
+   */
+  pinned?: boolean;
+};
+
+/**
+ * Whether what a query holds was read **after** the screen last came back (#306 review): the query is read again on
+ * every window focus and tab return (React Query alone follows only `visibilitychange`), and until such a read has
+ * succeeded — while it runs, or is paused offline — the caller hides what it shows from that data (a frame of a
+ * version a rescrub or a narrowed share has changed since). True from mount once a read made after it succeeded.
+ */
+export function useRevalidated(
+  q: { refetch: () => unknown; dataUpdatedAt: number; isError: boolean },
+  on = true,
+) {
+  const [since, setSince] = useState(() => Date.now());
+  const refetch = useRef(q.refetch);
+  useEffect(() => {
+    refetch.current = q.refetch;
+  });
+  useEffect(() => {
+    if (!on) return;
+    const again = () => {
+      if (document.visibilityState !== "visible") return;
+      setSince(Date.now());
+      void refetch.current();
+    };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => {
+      window.removeEventListener("focus", again);
+      document.removeEventListener("visibilitychange", again);
+    };
+  }, [on]);
+  return on && !q.isError && q.dataUpdatedAt > since;
+}
 
 /**
  * One artifact as a viewer shows it. The chosen version is the viewer's own, or `control`'s (the panel's address).
@@ -231,13 +271,19 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     queryFn: () => artifacts.get(id),
     retry: false,
     enabled: !revoked,
+    // Never trusted from the cache (#306 review): read again on mount, focus and tab return; the body stays hidden
+    // until that read is in (`confirmed`), so a document from before a rescrub is not shown again.
+    staleTime: 0,
   });
+  const confirmed = useRevalidated(query, !revoked);
   if (query.isSuccess && !loaded) setLoaded(true);
   const data = query.data;
   const [own, setOwn] = useState<number | undefined>();
   const chosen = control ? control.version : own;
   const setPicked = control ? control.setVersion : setOwn;
   const picked = data?.versions.some((v) => v.version === chosen) ? chosen : undefined;
+  // A pinned version the viewer no longer has: a notice in its place, never the newest instead (#306 review).
+  const missing = !!data && !!control?.pinned && chosen !== undefined && picked === undefined;
   const [exporting, setExporting] = useState<ArtifactExportFormat | undefined>();
   const [exportError, setExportError] = useState<string | undefined>();
   const revert = useMutation({
@@ -247,7 +293,7 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
       setPicked(undefined);
     },
   });
-  const version = data ? (picked ?? data.latestVersion) : undefined;
+  const version = data && !missing ? (picked ?? data.latestVersion) : undefined;
   const [owner, setOwner] = useState(false);
   useAccessWatch(id, {
     shown: loaded,
@@ -285,6 +331,10 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     data: revoked ? undefined : data,
     error: query.error,
     version,
+    /** The pinned version is not (or no longer) there for this viewer. */
+    missing,
+    /** The detail was read after the screen last came back: the body may show what it names. */
+    confirmed,
     title,
     pick,
     revert,
@@ -448,14 +498,20 @@ function TextBody({
   version,
   kind,
   language,
+  hash,
+  hidden,
 }: {
   id: string;
   version: number;
   kind: "markdown" | "code";
   language: string | null;
+  /** The version's content hash as last checked: a rescrubbed version is read again (#306 review). */
+  hash: string;
+  /** The detail is being read again: nothing of the version is shown meanwhile. */
+  hidden: boolean;
 }) {
   const query = useQuery({
-    queryKey: [...artifactKey(id), "v", version],
+    queryKey: [...artifactKey(id), "v", version, hash],
     queryFn: () => artifacts.version(id, version),
     retry: false,
   });
@@ -470,7 +526,13 @@ function TextBody({
   const lang = language && /^[a-z0-9+#._-]+$/.test(language) ? language : "";
   const text = kind === "markdown" ? content : fenced(content, lang);
   return (
-    <div className="artifact-doc" data-testid="artifact-text" data-kind={kind} data-version={version}>
+    <div
+      className="artifact-doc"
+      data-testid="artifact-text"
+      data-kind={kind}
+      data-version={version}
+      style={hidden ? { visibility: "hidden" } : undefined}
+    >
       <RichText text={text} visual={kind === "markdown"} />
     </div>
   );
@@ -498,6 +560,8 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
         version={version}
         kind={data.kind}
         language={data.versions.find((x) => x.version === version)?.language ?? data.language}
+        hash={data.versions.find((x) => x.version === version)?.contentHash ?? ""}
+        hidden={!v.confirmed}
       />
     );
   // The version's content hash as last checked (#306 review): a rescrub that changes the version makes a new frame
@@ -514,6 +578,8 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
           ? `${artifactRawPath(data.id, version)}?h=${encodeURIComponent(hash.slice(0, 16))}`
           : artifactRawPath(data.id, version)
       }
+      // Hidden until the detail was read again after the screen came back (#306 review).
+      style={v.confirmed ? undefined : { visibility: "hidden" }}
       sandbox={ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
       data-testid="artifact-frame"
@@ -535,6 +601,12 @@ export function ViewerBody({ v }: { v: ArtifactViewer }) {
       </div>
     );
   if (!v.data) return <div className="empty muted">불러오는 중…</div>;
+  if (v.missing)
+    return (
+      <div className="empty" role="alert" data-testid="artifact-version-missing">
+        <p>이 버전은 볼 수 없어요. 지워졌거나 더 이상 나에게 공유되지 않아요.</p>
+      </div>
+    );
   return (
     <>
       <ArtifactToolbar v={v} />

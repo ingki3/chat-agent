@@ -716,12 +716,13 @@ describe("tooltips and sources are never cut (#306)", () => {
     expect(svg).toContain("X: 1,234,567.891 USD");
   });
 
-  it("any finite value the chart schema takes: the tooltip and the table cell are the same exact text (review P1)", () => {
+  it("any finite value the chart schema takes: every digit of String(v) in the tooltip and the table cell (review P1)", () => {
     for (const [v, text] of [
-      [1e-13, "0.0000000000001"],
-      [-1.25e-10, "-0.000000000125"],
-      [2.5e21, "2,500,000,000,000,000,000,000"],
+      [1e-13, "1e-13"],
+      [-1.25e-10, "-1.25e-10"],
+      [2.5e21, "2.5e+21"],
       [0.30000000000000004, "0.30000000000000004"],
+      [1234567.891, "1,234,567.891"],
     ] as const) {
       const spec: ChartSpec = {
         type: "bar",

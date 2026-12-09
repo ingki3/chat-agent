@@ -1,5 +1,3 @@
-import { decimalText, exactNumber } from "@agentlee/shared";
-
 /**
  * Known secrets (review round 23): every secret value this server holds — connection credentials and refreshed
  * tokens, `.env` keys (skill secrets, legacy runtime keys, the gate code), the master key, per-run MCP tokens,
@@ -1506,19 +1504,6 @@ function scrubPartsWith<P>(parts: P[], opts: { registry?: KnownSecrets }, cache?
   return out;
 }
 
-/** The texts a number is written as: canonical, and as a finance table or tooltip shows it (#306). */
-function numberTexts(v: number | bigint): string[] {
-  const t = String(v);
-  if (typeof v === "bigint" || !Number.isFinite(v)) return [t];
-  const plain = decimalText(v);
-  return [...new Set([t, plain, exactNumber(v)])];
-}
-/** Whether one of a number's texts holds a known secret. */
-const numberShows = (v: number | bigint, opts: { tail?: boolean; registry?: KnownSecrets }) =>
-  numberTexts(v).some((t) => scrubKnown(t, opts) !== t);
-/** A JSON text with a number in exponent form (`1e-13`): its written-out form is checked too (#306). */
-const EXPONENT_NUMBER = /\d[eE][+-]?\d/;
-
 /** `scrubKnown` on every string (and object key) of a JSON-like value. Returns the same value when nothing changed. */
 export function scrubKnownDeep<T>(
   value: T,
@@ -1527,12 +1512,15 @@ export function scrubKnownDeep<T>(
   if (!(opts.registry ?? knownSecrets).matcher()) return value;
   const walk = (v: unknown, depth: number): unknown => {
     if (typeof v === "string") return scrubKnown(v, opts);
-    // A number is compared by its canonical text (round 25: an all-digit secret returned as a JSON number) — and by
-    // the texts it is shown as (#306 review: a finance table or tooltip writes `1e-13` out as `0.0000000000001`, with
-    // thousands separators), so no secret appears only once displayed. It becomes the marker — or `numberMask` (null
-    // for chart and table data, which treat it as missing).
+    // A number is compared by its canonical text (round 25: an all-digit secret returned as a JSON number). It
+    // becomes the marker — or `numberMask` (null for chart and table data, which treat it as missing).
     if (typeof v === "number" || typeof v === "bigint") {
-      return numberShows(v, opts) ? (opts.numberMask === undefined ? KNOWN_PLACEHOLDER : opts.numberMask) : v;
+      const t = String(v);
+      return scrubKnown(t, opts) === t
+        ? v
+        : opts.numberMask === undefined
+          ? KNOWN_PLACEHOLDER
+          : opts.numberMask;
     }
     if (!v || typeof v !== "object") return v;
     if (depth > 64) {
@@ -1587,18 +1575,13 @@ export const isRedactedContent = (content: string): boolean => content === REDAC
 export function scrubContent(content: string, opts: { registry?: KnownSecrets } = {}): string {
   if (isRedactedContent(content)) return content;
   const text = scrubKnown(content, opts);
+  if (text === content) return content;
   const head = content.trimStart()[0];
-  // Nothing found in the text — unless a number in exponent form holds a secret once written out (#306 review: the
-  // table and the chart show `1e-13` as `0.0000000000001`): then the JSON is scrubbed value by value below.
-  if (text === content && !((head === "{" || head === "[") && EXPONENT_NUMBER.test(content))) return content;
   if (head === "{" || head === "[") {
     let json: string | undefined;
     try {
       // A masked number becomes null: charts skip it (the other bars keep their scale), tables show an empty cell.
-      const parsed = JSON.parse(content) as unknown;
-      const out = scrubKnownDeep(parsed, { ...opts, numberMask: null });
-      if (text === content && out === parsed) return content;
-      json = JSON.stringify(out);
+      json = JSON.stringify(scrubKnownDeep(JSON.parse(content) as unknown, { ...opts, numberMask: null }));
     } catch {
       // not JSON: the text scrub stands
     }

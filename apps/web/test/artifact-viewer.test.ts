@@ -11,6 +11,7 @@ import {
   fenceFor,
   fenced,
   type ArtifactViewer,
+  useArtifactViewer,
 } from "../src/artifacts/viewer.js";
 import { splitBlocks } from "../src/chat/blocks.js";
 import { AFTER_RUN_LIMITS, afterSize, clearAfter, keepAfter, takeAfter } from "../src/chat/after-run.js";
@@ -143,7 +144,7 @@ describe("markdown and code artifacts (#172)", () => {
 
   it("is rendered by the app from the version's text — no frame, no raw original", () => {
     const qc = new QueryClient();
-    qc.setQueryData([...artifactKey("m1"), "v", 1], { version: 1, kind: "markdown", content: "# 제목" });
+    qc.setQueryData([...artifactKey("m1"), "v", 1, "h"], { version: 1, kind: "markdown", content: "# 제목" });
     const html = render(viewed(1) as never, qc);
     expect(html).toContain('data-testid="artifact-text"');
     expect(html).toContain('data-kind="markdown"');
@@ -215,7 +216,7 @@ describe("code artifacts as one fenced block (review #175)", () => {
   it("the page renders such a code artifact", () => {
     const content = "` ".repeat(200_000);
     const qc = new QueryClient();
-    qc.setQueryData([...artifactKey("c1"), "v", 1], { version: 1, kind: "code", content });
+    qc.setQueryData([...artifactKey("c1"), "v", 1, "h"], { version: 1, kind: "code", content });
     const html = render(
       {
         data: {
@@ -534,5 +535,59 @@ describe("a card is a link to where it opens (review #175 5차)", () => {
     expect(
       resolveCardVersion("1", { latestVersion: 3, versions: [{ version: 2 }, { version: 3 }] }),
     ).toBeUndefined();
+  });
+});
+
+describe("an explicit pin the viewer no longer has (#306 review)", () => {
+  const detail = {
+    id: "a1",
+    conversationId: "c1",
+    messageId: null,
+    runId: null,
+    kind: "chart" as const,
+    title: "차트",
+    language: null,
+    latestVersion: 2,
+    createdAt: 1,
+    updatedAt: 1,
+    // A shared viewer's projection: v2 only.
+    versions: [
+      {
+        version: 2,
+        contentHash: "h2",
+        bytes: 1,
+        title: "차트",
+        language: null,
+        runId: null,
+        revertedFrom: null,
+        createdAt: 1,
+      },
+    ],
+  };
+  const page = (version: number, pinned: boolean) => {
+    function Page() {
+      const v = useArtifactViewer("a1", { version, setVersion: () => {}, pinned });
+      return createElement(ViewerBody, { v });
+    }
+    const qc = new QueryClient();
+    qc.setQueryData(artifactKey("a1"), detail);
+    return renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(MemoryRouter, null, createElement(Page)),
+      ),
+    );
+  };
+  it("?v=1 when only v2 is there: a notice, never v2 in its place; a card intent still follows the newest", () => {
+    const pinned = page(1, true);
+    expect(pinned).toContain('data-testid="artifact-version-missing"');
+    expect(pinned).not.toContain("<iframe");
+    expect(pinned).not.toContain("/v/2/");
+    const intent = page(1, false);
+    expect(intent).not.toContain("artifact-version-missing");
+    expect(intent).toContain("/a/a1/v/2/raw?h=h2");
+    // Until the detail was read again after mount, the frame is hidden.
+    expect(intent).toContain("visibility:hidden");
   });
 });

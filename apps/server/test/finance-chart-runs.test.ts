@@ -18,8 +18,7 @@ import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import Database from "better-sqlite3";
 import { createTestDb, openDb, runMigrations, type Db } from "../src/db/client.js";
-import { KNOWN_PLACEHOLDER, KnownSecrets, knownSecrets, scrubKnown } from "../src/secrets/known.js";
-import { exportDocument } from "../src/artifacts/export.js";
+import { KnownSecrets, knownSecrets, scrubKnown } from "../src/secrets/known.js";
 import {
   carriesKnownSecret,
   decodedViews,
@@ -769,59 +768,6 @@ describe("the answer's chart is the table's pair (#306)", () => {
     }
     expect(app.artifacts!.list(c2.id)).toEqual([]);
     expect(app.artifacts!.financePairs(scope2.runId)).toEqual([]);
-  });
-
-  it("a number whose written-out form holds a secret registered later is masked wherever it is shown", async () => {
-    const { app, f, send, c } = await setup();
-    const scope = { userId: f.users.owner.id, conversationId: c.id, runId: "r306" };
-    const v = 1.23456e-13; // shown as 0.000000000000123456
-    const secret = "000000000000123456";
-    const table = app.artifacts!.create(scope, {
-      kind: "table",
-      title: "t",
-      table: { columns: ["값"], rows: [[v], [2]] },
-    }).artifact.id;
-    const chart = app.artifacts!.create(scope, {
-      kind: "chart",
-      title: "c",
-      chart: { type: "line", unit: "USD", labels: ["a", "b"], series: [{ name: "X", values: [v, 2] }] },
-    }).artifact.id;
-    // An answer's table part with the same number (the web table writes it out too).
-    const r = await send(f.cookies.owner, c.id, "plain");
-    const msg = app.conversations!.messageById(r.run.assistantMessageId)!;
-    app.conversations!.updateMessage(msg.id, {
-      parts: [
-        ...(msg.parts as MessagePart[]),
-        { type: "table", columns: [{ key: "c0", label: "값" }], rows: [{ c0: v }, { c0: 2 }] },
-      ],
-    });
-    const get = (url: string) =>
-      app.inject({ url, headers: { host: "localhost:3000", cookie: f.cookies.owner } });
-    knownSecrets.add(secret);
-    try {
-      // The version JSON: the value is gone (null), the other stays.
-      const tv = JSON.parse((await get(`/api/artifacts/${table}/versions/1`)).json().content) as TableData;
-      expect(tv.rows).toEqual([[null], [2]]);
-      const cv = JSON.parse((await get(`/api/artifacts/${chart}/versions/1`)).json().content) as ChartSpec;
-      expect(cv.series[0]!.values).toEqual([null, 2]);
-      // The served pages and the table's PDF input never write it out.
-      for (const url of [`/a/${table}/v/1/raw`, `/a/${chart}/v/1/raw`]) {
-        const body = (await get(url)).body;
-        expect(body, url).not.toContain(secret);
-        expect(body, url).not.toContain("1.23456e-13");
-      }
-      const pdfInput = exportDocument("table", "t", app.artifacts!.version(table, 1)!.content)!.body;
-      expect(pdfInput).not.toContain(secret);
-      // The answer's table part as the screen gets it: the marker in that cell.
-      const page = (await get(`/api/conversations/${c.id}/messages`)).json() as {
-        items: { id: string; parts: MessagePart[] }[];
-      };
-      const parts = page.items.find((m) => m.id === msg.id)!.parts;
-      const added = parts.filter((p) => p.type === "table").at(-1)!;
-      expect(added.type === "table" && added.rows).toEqual([{ c0: KNOWN_PLACEHOLDER }, { c0: 2 }]);
-    } finally {
-      knownSecrets.remove(secret);
-    }
   });
 
   it("two calls in one run: two table parts, each with its own chart", async () => {

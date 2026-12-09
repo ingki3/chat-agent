@@ -178,7 +178,7 @@ describe("the chart above the finance table (#306)", () => {
     expect(html).not.toContain("finance-chart");
   });
 
-  it("the table shows every value exactly — no rounding to 6 decimals, an exponent written out (#306 review P1)", () => {
+  it("the table shows every digit of each value — no rounding to 6 decimals, an exponent kept as it is (#306)", () => {
     const html = renderToStaticMarkup(
       createElement(Parts, {
         parts: [
@@ -190,10 +190,10 @@ describe("the chart above the finance table (#306)", () => {
         ],
       }),
     );
-    expect(html).toContain('<td class="num">0.0000000000001</td>');
+    expect(html).toContain('<td class="num">1e-13</td>');
     expect(html).toContain('<td class="num">0.1234567891</td>');
     expect(html).toContain('<td class="num">1,234,567.5</td>');
-    expect(html).toContain('<td class="num">-2,500,000,000,000,000,000,000</td>');
+    expect(html).toContain('<td class="num">-2.5e+21</td>');
   });
 
   it("chartOf reads only a chart that fits its labels; the frame's height grows with the width and the lines", () => {
