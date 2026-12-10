@@ -264,26 +264,33 @@ export function requestKey(v: unknown): string | undefined {
   }
 }
 
-/**
- * An image search result's page and picture (#307): its page (`link`) only when it is an independent page — not a
- * Google redirect, and not the picture's own address or its thumbnail's (compared normalized). Such a result is
- * neither a source nor shown to the model (the link would hand it the picture's address).
- */
-export function imageResultOf(
-  x: Record<string, unknown>,
-): { pageUrl: string; imageUrl?: string; thumbnailUrl?: string } | undefined {
-  const pageUrl = requestKey(x.link);
-  if (!pageUrl || isGoogleRedirect(pageUrl)) return undefined;
-  const imageUrl = requestKey(x.imageUrl);
-  const thumbnailUrl = requestKey(x.thumbnailUrl);
-  if (pageUrl === imageUrl || pageUrl === thumbnailUrl) return undefined;
-  // A page whose own address holds the picture's or its thumbnail's (a viewer page `…?u=<picture>`), as written or
-  // percent-encoded (#307 review r4): showing or storing it would hand the address on — not a page of its own.
-  const own = [x.imageUrl, x.thumbnailUrl, imageUrl, thumbnailUrl]
-    .filter((v): v is string => typeof v === "string" && !!v.trim())
-    .flatMap((v) => [v.trim(), v.trim().replace(/^https?:\/\//i, "")])
-    .filter((v) => v.length >= 8);
-  const forms = [String(x.link), pageUrl];
+/** Whether a raw address is an absolute http(s) one without user information (`user:pass@`). */
+function plainAddress(v: unknown): boolean {
+  if (typeof v !== "string" || !v.trim()) return false;
+  try {
+    const u = new URL(v.trim());
+    return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+/** The forms of picture addresses a page link must not hold: as written, as a request asks for it, scheme-less. */
+function pictureForms(values: unknown[]): string[] {
+  return [
+    ...new Set(
+      values
+        .flatMap((v) => (typeof v === "string" && v.trim() ? [v.trim(), requestKey(v) ?? ""] : []))
+        .flatMap((v) => [v, v.replace(/^https?:\/\//i, "")])
+        .filter((v) => v.length >= 8),
+    ),
+  ];
+}
+
+/** Whether a page link holds one of these picture forms — as written or percent-decoded (twice), any case. */
+function holdsPicture(link: string, pageKey: string, pictures: readonly string[]): boolean {
+  if (!pictures.length) return false;
+  const forms = [link, pageKey];
   for (let i = 0; i < 2; i++)
     for (const f of [...forms]) {
       try {
@@ -293,8 +300,38 @@ export function imageResultOf(
         // not decodable: judged as it is
       }
     }
-  if (own.some((v) => forms.some((f) => f.includes(v) || f.toLowerCase().includes(v.toLowerCase()))))
+  const low = forms.map((f) => f.toLowerCase());
+  return pictures.some((v) => low.some((f) => f.includes(v.toLowerCase())));
+}
+
+/**
+ * An image search result's page and picture (#307): its page (`link`) only when it is an independent page — not a
+ * Google redirect, its addresses plain (absolute http(s), no user information — judged on the raw values before any
+ * normalizing, review r8), its page not a picture of the answer and not holding one (`pictures`: every picture and
+ * thumbnail of the whole answer, as written and as requested — review r7·r8; default: its own). Such a result is
+ * neither a source nor shown to the model (the link would hand it a picture's address).
+ */
+export function imageResultOf(
+  x: Record<string, unknown>,
+  pictures: readonly string[] = pictureForms([x.imageUrl, x.thumbnailUrl]),
+): { pageUrl: string; imageUrl?: string; thumbnailUrl?: string } | undefined {
+  if (!plainAddress(x.link)) return undefined;
+  if (x.imageUrl !== undefined && !plainAddress(x.imageUrl)) return undefined;
+  if (
+    x.thumbnailUrl !== undefined &&
+    x.thumbnailUrl !== null &&
+    x.thumbnailUrl !== "" &&
+    !plainAddress(x.thumbnailUrl)
+  )
     return undefined;
+  const pageUrl = requestKey(x.link);
+  if (!pageUrl || isGoogleRedirect(pageUrl)) return undefined;
+  const imageUrl = requestKey(x.imageUrl);
+  const thumbnailUrl = requestKey(x.thumbnailUrl);
+  if (pageUrl === imageUrl || pageUrl === thumbnailUrl) return undefined;
+  // A page whose own address is or holds a picture of the answer (a viewer page `…?u=<picture>`), as written or
+  // percent-encoded: showing or storing it would hand the address on — not a page of its own.
+  if (holdsPicture(String(x.link), pageUrl, pictures)) return undefined;
   return { pageUrl, ...(imageUrl ? { imageUrl } : {}), ...(thumbnailUrl ? { thumbnailUrl } : {}) };
 }
 
@@ -393,8 +430,15 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
     if (!output || typeof output !== "object" || Array.isArray(output)) return [];
     const list = (output as Record<string, unknown>).images;
     if (!Array.isArray(list)) return [];
-    // Every picture and thumbnail of the whole answer (review r7): a result whose page is any of them — its own or
-    // another result's — is no page of its own.
+    // Every picture and thumbnail of the whole answer (review r7·r8): a result whose page is or holds any of them —
+    // its own or another result's — is no page of its own.
+    const all = pictureForms(
+      list.flatMap((item: unknown) =>
+        item && typeof item === "object"
+          ? [(item as Record<string, unknown>).imageUrl, (item as Record<string, unknown>).thumbnailUrl]
+          : [],
+      ),
+    );
     const pictures = new Set(
       list.flatMap((item: unknown) => {
         if (!item || typeof item !== "object") return [];
@@ -406,7 +450,7 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
       .flatMap((item: unknown, index): ImageHit[] => {
         if (!item || typeof item !== "object" || Array.isArray(item)) return [];
         const x = item as Record<string, unknown>;
-        const r = imageResultOf(x);
+        const r = imageResultOf(x, all);
         if (!r?.imageUrl || pictures.has(r.pageUrl)) return [];
         return [
           {

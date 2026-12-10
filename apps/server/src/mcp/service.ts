@@ -943,7 +943,7 @@ export class McpService {
       ...(o.pdf ? { pdf: o.pdf } : {}),
       // A page's representative picture (#307): a candidate of the run, when it may add pictures.
       pageImage: (scope, c) =>
-        this.webImages?.candidate(scope, { url: c.url, rawUrl: c.rawUrl, pageUrl: c.pageUrl }),
+        this.webImages?.pageImage(scope, { url: c.url, rawUrl: c.rawUrl, pageUrl: c.pageUrl }),
     });
   }
 

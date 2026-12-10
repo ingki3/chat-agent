@@ -564,6 +564,8 @@ type RunCandidates = {
   byKey: Map<string, string>;
   /** The next handle's number (a handle taken back is never given again). */
   next: number;
+  /** A page (its final address as requested) → the representative picture's handle adopted for it (`pageImage`). */
+  pages: Map<string, string>;
   off: () => void;
 };
 
@@ -753,6 +755,26 @@ export class WebImages {
   }
 
   /**
+   * A page's representative picture (`web_fetch`, #307 확정 1: one per page): the first handle adopted for the page
+   * (its final address as requested) in this run, again on every later read — even when the page names another
+   * picture meanwhile (review r8); otherwise a new candidate, pinned to the page once adopted.
+   */
+  pageImage(
+    scope: ToolScope,
+    c: { url: string; rawUrl: string | undefined; pageUrl: string },
+  ): string | undefined {
+    const pageKey = requestKey(c.pageUrl);
+    if (!pageKey) return undefined;
+    const run = this.candidates.get(scope.runId);
+    const pinned = run?.pages.get(pageKey);
+    if (pinned && run?.byHandle.has(pinned))
+      return this.offered(scope) && this.requested(scope) ? pinned : undefined;
+    const handle = this.candidate(scope, c);
+    if (handle) this.candidates.get(scope.runId)?.pages.set(pageKey, handle);
+    return handle;
+  }
+
+  /**
    * A candidate of the run (step 1): validated (`validate`), then published — its handle. The same picture of the same
    * page again: the same handle.
    */
@@ -787,7 +809,7 @@ export class WebImages {
         off();
         return undefined;
       }
-      run = { at: this.now(), byHandle: new Map(), byKey: new Map(), next: 1, off };
+      run = { at: this.now(), byHandle: new Map(), byKey: new Map(), next: 1, pages: new Map(), off };
       this.candidates.set(scope.runId, run);
       this.bound();
     }
@@ -830,14 +852,14 @@ export class WebImages {
     if (!raw || raw.refused || raw.url === undefined) return undefined;
     const web = this.o.web();
     if (!web) return undefined;
-    const page = checkUrl(hit.pageUrl);
-    if (!page.ok) return undefined;
-    const pageUrl = page.url.toString();
+    // Eligibility on the raw values first (review r8: `requestKey` would drop user information), identity after.
     const rawLink = typeof hit.item.link === "string" ? hit.item.link : "";
-    if (masked(rawLink) || masked(pageUrl) || carriesSecret([rawLink, pageUrl])) return undefined;
-    if (scrubKnown(pageUrl).length > WEB_IMAGE_LIMITS.pageUrlChars) return undefined;
-    const v = this.validate(scope, { url: hit.imageUrl, rawUrl: raw.url, pageUrl });
+    const rawImage = typeof hit.item.imageUrl === "string" ? hit.item.imageUrl : "";
+    if (!checkUrl(rawLink).ok || !checkUrl(rawImage).ok) return undefined;
+    if (masked(rawLink) || carriesSecret([rawLink])) return undefined;
+    const v = this.validate(scope, { url: rawImage, rawUrl: raw.url, pageUrl: rawLink });
     if (!v) return undefined;
+    const pageUrl = v.pageUrl;
     // Whether it can be published at all (the run alive; its handle again, or a free one) — before the source is
     // registered: a result that would get no handle leaves no source either (review r5).
     if (!this.publishable(scope, v)) return undefined;

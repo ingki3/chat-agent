@@ -1701,6 +1701,103 @@ describe("review r7 (#307): one identity of an address — the request the worke
   });
 });
 
+// ---------------------------------------------------------------------------------------------------- review r8
+
+describe("review r8 (#307)", () => {
+  it("Serper: a page that holds another result's picture is dropped; user information refuses a result", async () => {
+    const t = await start({
+      serper: () => ({
+        images: [
+          // A's page holds B's picture as written.
+          {
+            title: "A",
+            imageUrl: "https://img.test/a.jpg",
+            link: "https://view.test/view?image=https://img.test/b.jpg",
+          },
+          { title: "B", imageUrl: "https://img.test/b.jpg", link: "https://page.test/b" },
+          // User information in the page or in the picture: refused before any identity is computed.
+          { title: "C", imageUrl: "https://img.test/c.jpg", link: "https://u:p@page.test/c" },
+          { title: "D", imageUrl: "https://u@img.test/d.jpg", link: "https://page.test/d" },
+        ],
+      }),
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "skill_search-google", input: { query: "산", type: "images" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    expect(r.outputs[0]).toEqual({ images: [{ imageHandle: "w1", domain: "page.test" }] });
+    expect(t.db.$client.prepare("SELECT url FROM sources WHERE conversation_id = ?").all(c.id)).toEqual([
+      { url: "https://page.test/b" },
+    ]);
+    expect(JSON.stringify(r.outputs[1])).not.toContain("img.test");
+  });
+
+  it("the worker's meta reading is a tokenizer: exact attribute names, nested templates, raw-text scripts", () => {
+    const base = new URL("https://news.test/a.html");
+    const tw = `<meta name="twitter:image" content="/tw.png">`;
+    const pick = (head: string) => pageImages(`<html><head>${head}</head></html>`, base).map((i) => i.raw);
+    expect(pick(`<meta name="description" data-property="og:image" content="/draft.png">${tw}`)).toEqual([
+      "/tw.png",
+    ]);
+    expect(
+      pick(`<template><template></template><meta property="og:image" content="/draft.png"></template>${tw}`),
+    ).toEqual(["/tw.png"]);
+    expect(pick(`<script>var s = "<!--";</script>${tw}`)).toEqual(["/tw.png"]);
+    expect(pick(`<!-- <meta property="og:image" content="/old.png"> -->${tw}`)).toEqual(["/tw.png"]);
+    expect(pick(`<title>a <meta property="og:image" content="/t.png"></title>${tw}`)).toEqual(["/tw.png"]);
+    expect(pick(`<meta content="/a.png" property=og:image>${tw}`)).toEqual(["/a.png", "/tw.png"]);
+  });
+
+  it("a page read twice in one answer keeps its first picture: one handle, one figure, even if its og:image changed", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const page = (img: string) =>
+      fx.routes.set("/rolling", {
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: `<!doctype html><html><head><title>속보</title><meta property="og:image" content="${img}"></head><body><article><p>${"글이에요. ".repeat(40)}</p></article></body></html>`,
+      });
+    fx.routes.set("/one.png", {
+      headers: { "content-type": "image/png" },
+      body: solidPng(90, 60, [1, 1, 1]),
+    });
+    fx.routes.set("/two.png", {
+      headers: { "content-type": "image/png" },
+      body: solidPng(90, 60, [2, 2, 2]),
+    });
+    page("/one.png");
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const id = await t.post(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/rolling" } },
+        { gate: "r8-rolling" },
+        { call: "web_fetch", input: { url: "http://public.test/rolling" } },
+        { call: "web_image_attach", input: { image: "$0.imageHandle", caption: "그림" } },
+        { call: "web_image_attach", input: { image: "$1.imageHandle", caption: "그림" } },
+        { text: "[그림 1]" },
+      ]),
+    );
+    for (let i = 0; i < 500 && !fx.seen.has("/rolling"); i++) await new Promise((res) => setTimeout(res, 10));
+    await new Promise((res) => setTimeout(res, 50));
+    page("/two.png");
+    releaseGate("r8-rolling");
+    const r = await t.wait(id);
+    expect([r.outputs[0], r.outputs[1]].map((o) => (o as { imageHandle?: string }).imageHandle)).toEqual([
+      "w1",
+      "w1",
+    ]);
+    expect([r.outputs[2], r.outputs[3]]).toMatchObject([{ figure: 1 }, { figure: 1 }]);
+    expect(t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get()).toEqual({ n: 1 });
+    expect(fx.seen.has("/two.png")).toBe(false);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------- real ffmpeg
 
 const realTools =

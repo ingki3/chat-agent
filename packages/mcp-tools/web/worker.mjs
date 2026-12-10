@@ -446,16 +446,110 @@ const MAX_IMAGE_URL = 2048;
 /** Candidates of a page's representative picture handed to the server at most (in order). */
 export const MAX_PAGE_IMAGES = 6;
 
-/** Every `content` of the meta tags whose `attr` is `value`, in document order (at most `max`). */
-function metaContents(html, attr, value, max) {
+/** Elements whose content is raw text: only their own end tag ends them (`<!--`, `<meta` inside are text). */
+const RAW_TEXT = new Set(["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
+/** Elements whose content is not part of the live document here: a `<meta>` inside them never counts. */
+const INERT = new Set(["template", "noscript"]);
+/** Tags read at most (a bound on one page's work). */
+const MAX_TAGS = 200_000;
+
+/**
+ * The live `<meta>` elements of an HTML page (#307 review r8), each as its attributes (names lower case, exact —
+ * `data-property` is not `property`; values with entities decoded), in document order. A small tokenizer, no
+ * dependency: comments, doctype and processing instructions are skipped; raw-text elements (`script`, `style`,
+ * `textarea`, `title` …) end only at their own end tag, so a `<!--` or a `<meta` inside them is text; `template` and
+ * `noscript` count their nesting and nothing inside them is live.
+ * @param {string} html @returns {Record<string,string>[]}
+ */
+export function liveMetaTags(html) {
   const out = [];
-  const re = /<meta\b[^>]*>/gi;
-  const a = new RegExp(`\\b${attr}\\s*=\\s*["']?${value.replace(/[.:]/g, "\\$&")}["'\\s/>]`, "i");
-  let m;
-  while ((m = re.exec(html)) && out.length < max) {
-    if (!a.test(m[0])) continue;
-    const c = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(m[0]);
-    if (c) out.push(decodeEntities(c[1] ?? c[2] ?? c[3] ?? "").trim());
+  const n = html.length;
+  let i = 0;
+  let inert = 0;
+  let tags = 0;
+  const isSpace = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+  while (i < n && tags < MAX_TAGS) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) break;
+    i = lt;
+    if (html.startsWith("<!--", i)) {
+      const e = html.indexOf("-->", i + 4);
+      i = e < 0 ? n : e + 3;
+      continue;
+    }
+    if (html[i + 1] === "!" || html[i + 1] === "?") {
+      const e = html.indexOf(">", i + 2);
+      i = e < 0 ? n : e + 1;
+      continue;
+    }
+    const end = html[i + 1] === "/";
+    let j = i + (end ? 2 : 1);
+    if (!/[A-Za-z]/.test(html[j] ?? "")) {
+      i += 1;
+      continue;
+    }
+    tags++;
+    let name = "";
+    while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") name += html[j++];
+    name = name.toLowerCase();
+    // Attributes, quoted or not, up to the tag's own `>` (a `>` inside quotes is part of a value).
+    const attrs = {};
+    let selfClosing = false;
+    for (;;) {
+      while (j < n && (isSpace(html[j]) || html[j] === "/")) {
+        if (html[j] === "/" && html[j + 1] === ">") selfClosing = true;
+        j++;
+      }
+      if (j >= n || html[j] === ">") break;
+      let an = "";
+      while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">" && html[j] !== "=")
+        an += html[j++];
+      while (j < n && isSpace(html[j])) j++;
+      let av = "";
+      if (html[j] === "=") {
+        j++;
+        while (j < n && isSpace(html[j])) j++;
+        const q = html[j];
+        if (q === '"' || q === "'") {
+          const e = html.indexOf(q, j + 1);
+          av = html.slice(j + 1, e < 0 ? n : e);
+          j = e < 0 ? n : e + 1;
+        } else {
+          while (j < n && !isSpace(html[j]) && html[j] !== ">") av += html[j++];
+        }
+      }
+      an = an.toLowerCase();
+      if (an && !(an in attrs)) attrs[an] = decodeEntities(av);
+    }
+    i = j < n ? j + 1 : n;
+    if (end) {
+      if (INERT.has(name) && inert > 0) inert--;
+      continue;
+    }
+    if (RAW_TEXT.has(name)) {
+      // Only its own end tag (`</script` followed by space, `/` or `>`) ends it.
+      const re = new RegExp(`</${name}(?=[\\s/>])`, "ig");
+      re.lastIndex = i;
+      const m = re.exec(html);
+      i = m ? m.index : n;
+      continue;
+    }
+    if (INERT.has(name) && !selfClosing) {
+      inert++;
+      continue;
+    }
+    if (name === "meta" && inert === 0) out.push(attrs);
+  }
+  return out;
+}
+
+/** The `content` of every live `<meta>` whose attribute `attr` (exactly) is `value` (any case), in document order. */
+function metaContents(metas, attr, value, max) {
+  const out = [];
+  for (const m of metas) {
+    if (out.length >= max) break;
+    if ((m[attr] ?? "").trim().toLowerCase() !== value) continue;
+    if (typeof m.content === "string") out.push(m.content.trim());
   }
   return out;
 }
@@ -478,14 +572,12 @@ export function pageImages(html, url) {
     ["property", "twitter:image"],
     ["name", "twitter:image:src"],
   ];
-  // Only real <meta> elements (review r7): never one inside a comment, a script, a style, a template or noscript.
-  const live = html
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
-    .replace(/<(script|style|template|noscript)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, " ");
+  // Only live <meta> elements, by their exact attribute names (review r7·r8: `liveMetaTags`).
+  const metas = liveMetaTags(html);
   const out = [];
   const seen = new Set();
   for (const [attr, key] of keys)
-    for (const raw of metaContents(live, attr, key, MAX_PAGE_IMAGES * 2)) {
+    for (const raw of metaContents(metas, attr, key, MAX_PAGE_IMAGES * 2)) {
       if (out.length >= MAX_PAGE_IMAGES) return out;
       // The address as written is judged by the server: one too long to keep whole is not a candidate.
       if (!raw || raw.length > MAX_IMAGE_URL) continue;
