@@ -60,6 +60,8 @@ import { takeAfter, type AfterRun } from "../chat/after-run.js";
 import { sendEntry, settleFromList } from "../chat/send.js";
 import {
   OFFLINE_TEXT,
+  PreSendError,
+  failureOf,
   firstOutcome,
   isGone,
   restorable,
@@ -111,6 +113,8 @@ const handoverOf = (state: unknown): Handover | undefined => {
   return h && typeof h.text === "string" && Array.isArray(h.chips) ? h : undefined;
 };
 
+const MAYBE_ASKED_TEXT =
+  "깊이 조사 질문으로 보냈는지 확인하지 못했어요. 대화에서 확인한 뒤, 고쳐 쓰거나 복사·버리기를 해 주세요.";
 const LOCKED_TEXT = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
 const CHECK_FILES_TEXT = "첨부 파일을 확인하지 못했어요. '입력창으로'를 눌러 다시 확인해 주세요.";
 const FULL_TEXT = "보내지 못한 메시지가 너무 많아요. 위의 메시지를 먼저 정리해 주세요.";
@@ -403,6 +407,11 @@ export function ChatPage() {
   // took away): sent once the owner is known; a reader of a shared conversation cannot send (refused, given back).
   const heldHere = outgoing.flatMap((e) => (e.target === id && e.state === "held" ? [e.key] : [])).join(",");
   const owner = conv.data ? conv.data.owned === true : null;
+  // Not this account's to write (a shared reader): its refusals without a reason say why — a held one cancelled
+  // before the owner was known too; this page's composer cannot take them, so the tray shows them (r12).
+  useEffect(() => {
+    if (owner === false) outbox.markForbidden(id, errorText(new ApiError(403, "forbidden")));
+  }, [owner, outbox, id, outgoing]);
   useEffect(() => {
     if (owner === null || !heldHere) return;
     const t = setTimeout(() => {
@@ -933,12 +942,19 @@ export function NewChatPage() {
   }, [goneTarget]);
   /** 🔬 깊이 조사 as the first question (#211): the same conversation creation and chip choice as a send. */
   const startResearch = async (text: string, fileIds: string[]) => {
-    const chosen = await choice.settled();
-    const made = await make();
-    const id = made.id;
-    const change = made.with !== chosen ? asRequest(chosen) : undefined;
-    if (change)
-      qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change, outbox.account));
+    // Before its request (the chip choice, the conversation, its settings): nothing was asked — a `PreSendError`, so a
+    // message it took is refused as it was, never "maybe asked" (r12).
+    let id: string;
+    try {
+      const chosen = await choice.settled();
+      const made = await make();
+      id = made.id;
+      const change = made.with !== chosen ? asRequest(chosen) : undefined;
+      if (change)
+        qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change, outbox.account));
+    } catch (e) {
+      throw new PreSendError(e);
+    }
     await research.start(id, text, fileIds);
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     navigate(`/c/${id}`);
@@ -1334,6 +1350,16 @@ function Composer(props: {
   }, []);
   /** A send without the outbox (`sendAndWait`), or a 깊이 조사 question, on its way. */
   const [waiting, setWaitingState] = useState(false);
+  /**
+   * A 깊이 조사 question whose answer was lost (it may be asked): exactly what it sent. While the composer holds just
+   * that, neither Enter nor 깊이 조사 sends it again — changed, it is a new message (r12).
+   */
+  const [maybeAsked, setMaybeAsked] = useState<{ text: string; fileIds: string[] } | null>(null);
+  const isMaybeAsked = (t: string, ids: readonly string[]) =>
+    !!maybeAsked &&
+    maybeAsked.text === t.trim() &&
+    maybeAsked.fileIds.length === ids.length &&
+    maybeAsked.fileIds.every((f) => ids.includes(f));
   const waitingNow = useRef(false);
   const setWaiting = (v: boolean) => {
     waitingNow.current = v;
@@ -1418,6 +1444,7 @@ function Composer(props: {
    */
   const deliver = (q: Queued) => {
     if (inFlight.current) return;
+    if (isMaybeAsked(q.text, q.fileIds)) return setError(MAYBE_ASKED_TEXT);
     // The sign-in is being checked again: nothing new is decided until it is known — whichever way it would go.
     if (outbox.locked) return setError(LOCKED_TEXT);
     if (!out) return void sendAndWait(q);
@@ -1459,24 +1486,26 @@ function Composer(props: {
   // #308 RY6: only this composer, still mounted, takes back by itself what it sent and the server refused (its
   // conversation still there) — everything else goes to the account's tray, never into another screen by itself.
   // Locked (the sign-in being checked again, or a write refused for another account): nothing comes back meanwhile.
-  const back = !outbox.locked
-    ? outgoing.find(
-        (e) =>
-          e.state === "refused" && e.composer === composerId && !e.gone && !e.restoredTo && restorable(e),
-      )
-    : undefined;
-  const restoring = useRef<string | null>(null);
-  /**
-   * Whether a sent message may be put into this composer now — one rule for its own refusal (by itself or its
-   * 입력창으로) and the tray: a composer that can send here, empty, with nothing on its way that could still clear it
-   * (a 깊이 조사 question, a send without the outbox), the account not locked.
-   */
   // (A conversation's composer only once it is known to be this account's — the new chat's always.)
   const writable = !!out && (out.draft !== null || !props.ownerUnknown);
   const writableNow = useRef(writable);
   useEffect(() => {
     writableNow.current = writable;
   }, [writable]);
+  // Only where it can send: elsewhere (a shared reader's page, the owner not known yet) the tray has it (r12).
+  const back =
+    !outbox.locked && writable
+      ? outgoing.find(
+          (e) =>
+            e.state === "refused" && e.composer === composerId && !e.gone && !e.restoredTo && restorable(e),
+        )
+      : undefined;
+  const restoring = useRef<string | null>(null);
+  /**
+   * Whether a sent message may be put into this composer now — one rule for its own refusal (by itself or its
+   * 입력창으로) and the tray: a composer that can send here, empty, with nothing on its way that could still clear it
+   * (a 깊이 조사 question, a send without the outbox), the account not locked.
+   */
   const eligible = writable && !occupied && !waiting && !outbox.locked;
   const eligibleNow = () =>
     writableNow.current &&
@@ -1546,13 +1575,15 @@ function Composer(props: {
     outbox.setComposer(composerId, {
       target: slotTarget,
       empty: eligible,
+      writable,
       take: (e) => takeFromTray(e),
     });
-  }, [outbox, composerId, slotTarget, eligible]);
+  }, [outbox, composerId, slotTarget, eligible, writable]);
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
     if (!props.research || !text.trim()) return;
+    if (isMaybeAsked(text, attach.ready)) return setError(MAYBE_ASKED_TEXT);
     setWaiting(true);
     setError(null);
     const fileIds = [...attach.ready];
@@ -1568,9 +1599,12 @@ function Composer(props: {
       attach.sent(fileIds);
       outbox.resent(composerId, took);
     } catch (e) {
-      // Refused: as it was (put back again if wanted); no answer: it may be that question now — copied or thrown away.
-      outbox.researched(took, firstOutcome(e) === "refused" ? "refused" : "unknown");
-      setError(errorText(e));
+      // Refused (or failed before its request): as it was (put back again if wanted); no answer: it may be that
+      // question now — copied or thrown away, and what is still in the composer unchanged is not sent again (r12).
+      const how = firstOutcome(e) === "refused" ? "refused" : "unknown";
+      outbox.researched(took, how);
+      if (how === "unknown") setMaybeAsked({ text: asked.trim(), fileIds });
+      setError(errorText(failureOf(e)));
     } finally {
       setWaiting(false);
     }
@@ -1690,6 +1724,29 @@ function Composer(props: {
                 onClick={() => outbox.fail(heldOne.key, "refused", "", null)}
               >
                 취소
+              </button>
+            </span>
+          )}
+          {isMaybeAsked(text, attach.ready) && (
+            <span className="error small" role="alert" data-testid="research-maybe-asked">
+              깊이 조사 질문으로 보냈는지 확인하지 못했어요 — 그대로는 다시 보내지 않아요.{" "}
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => void navigator.clipboard.writeText(text).catch(() => undefined)}
+              >
+                복사
+              </button>{" "}
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => {
+                  setError(null);
+                  setText("");
+                  attach.sent([...attach.ready]);
+                }}
+              >
+                버리기
               </button>
             </span>
           )}

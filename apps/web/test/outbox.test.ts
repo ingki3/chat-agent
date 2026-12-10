@@ -430,15 +430,18 @@ describe("a deleted conversation", () => {
     expect(o.get("k-2")).toBeUndefined();
   });
 
-  it("an unknown send of a deleted conversation sent again: 404 gives it back (nothing of it is left to repeat)", async () => {
+  it("an unknown send whose conversation turns out deleted (404): gone — kept as possibly stored (복사·버리기 only)", async () => {
     const o = new Outbox();
     o.add(entry("k-1"));
     o.fail("k-1", "unknown", "x", null);
-    o.targetGone("c1");
     const post = vi.fn(async () => {
       throw new ApiError(404, "not_found");
     });
     expect(await dispatchSend(o, "k-1", { post, accepted: () => {} })).toBe("refused");
+    expect(o.get("k-1")).toMatchObject({ gone: true, uncertain: true });
+    // Known gone: never sent again.
+    expect(await dispatchSend(o, "k-1", { post, accepted: () => {} })).toBe("gone");
+    expect(post).toHaveBeenCalledTimes(1);
     // Any other refusal keeps it unknown (same key).
     o.add(entry("k-2"));
     o.fail("k-2", "unknown", "x", null);
@@ -524,7 +527,7 @@ describe("the sign-in checked again", () => {
 describe("the tray (#308 RY6)", () => {
   it("holds what no mounted composer or open thread takes care of — and only those", () => {
     const o = new Outbox();
-    o.setComposer("c-here", { target: "c1", empty: true, take: async () => true });
+    o.setComposer("c-here", { target: "c1", empty: true, take: async () => true, writable: true });
     o.add(entry("k-own", { composer: "c-here" }));
     o.fail("k-own", "refused", "아직 답하는 중이에요.", "run_in_progress");
     o.add(entry("k-left", { composer: "c-gone" }));
@@ -563,7 +566,7 @@ describe("the tray (#308 RY6)", () => {
 
   it("put back into a composer: kept until that composer sends again, shown again when it goes or is emptied", () => {
     const o = new Outbox();
-    o.setComposer("c-1", { target: "c1", empty: true, take: async () => true });
+    o.setComposer("c-1", { target: "c1", empty: true, take: async () => true, writable: true });
     o.add(entry("k-1", { target: "c1", composer: "c-1" }));
     o.fail("k-1", "refused", "아직 답하는 중이에요.", "run_in_progress");
     o.add(entry("k-2", { target: "c1", composer: "c-old" }));
@@ -577,7 +580,7 @@ describe("the tray (#308 RY6)", () => {
     o.setComposer("c-1", null);
     expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1", "k-2"]);
     // Emptied by the user: back to the tray as it was, not put back again by its own composer.
-    o.setComposer("c-1", { target: "c1", empty: true, take: async () => true });
+    o.setComposer("c-1", { target: "c1", empty: true, take: async () => true, writable: true });
     o.unrestore("c-1");
     expect(o.get("k-1")).toMatchObject({ restoredTo: null, composer: null });
     expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1", "k-2"]);
@@ -593,7 +596,7 @@ describe("the tray (#308 RY6)", () => {
 
   it("one composer with several refused: only the one it offers stays out of the tray (r10)", () => {
     const o = new Outbox();
-    o.setComposer("c-1", { target: "c1", empty: false, take: async () => true });
+    o.setComposer("c-1", { target: "c1", empty: false, take: async () => true, writable: true });
     o.add(entry("k-a", { composer: "c-1" }));
     o.fail("k-a", "refused", "아직 답하는 중이에요.", "run_in_progress");
     o.add(entry("k-b", { composer: "c-1" }));
@@ -676,11 +679,34 @@ describe("the tray (#308 RY6)", () => {
     expect(trayOf(o, o.snapshot()).map((e) => e.key)).toContain("k-2");
   });
 
+  it("r12: a composer that cannot send where it is offers nothing — its refusals (a cancelled hold too) are in the tray, with the reason once known", () => {
+    const o = new Outbox();
+    o.setComposer("c-r", { target: "c1", empty: true, take: async () => true, writable: false });
+    o.add(entry("k-1", { composer: "c-r" }), true);
+    o.fail("k-1", "refused", "", null); // [취소]
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1"]);
+    o.markForbidden("c1", "권한이 없어요.");
+    expect(o.get("k-1")).toMatchObject({ error: "권한이 없어요.", code: "forbidden" });
+    o.setComposer("c-r", { target: "c1", empty: true, take: async () => true, writable: true });
+    expect(trayOf(o, o.snapshot())).toEqual([]);
+  });
+
+  it("r12: a message whose conversation is gone is never a bubble, and is never sent again", async () => {
+    const o = new Outbox();
+    o.add(entry("k-1"));
+    o.fail("k-1", "unknown", "x", null);
+    o.targetGone("c1");
+    expect(pendingOf(o.snapshot(), () => true, undefined)).toEqual([]);
+    const post = vi.fn();
+    expect(await dispatchSend(o, "k-1", { post, accepted: () => {} })).toBe("gone");
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("offers the composer on screen only while it is empty", () => {
     const o = new Outbox();
-    o.setComposer("c-1", { target: null, empty: false, take: async () => true });
+    o.setComposer("c-1", { target: null, empty: false, take: async () => true, writable: true });
     expect(o.usableComposer()).toBeUndefined();
-    o.setComposer("c-1", { target: null, empty: true, take: async () => true });
+    o.setComposer("c-1", { target: null, empty: true, take: async () => true, writable: true });
     expect(o.usableComposer()).toBeDefined();
   });
 

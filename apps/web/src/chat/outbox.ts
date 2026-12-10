@@ -131,6 +131,11 @@ export type ComposerSlot = {
   /** The conversation it uploads to (its files fit there); null for the new chat. */
   target: string | null;
   empty: boolean;
+  /**
+   * It can send where it is (a conversation known to be this account's, or the new chat): only then does it offer its
+   * own refusals beside it — otherwise they are in the tray (r12).
+   */
+  writable: boolean;
   /** Puts the entry's text (and its files, when they fit) into the composer; false when it cannot now. */
   take: (e: Outgoing) => Promise<boolean>;
 };
@@ -475,6 +480,24 @@ export class Outbox {
     return !!id && this.#composers.has(id);
   }
 
+  /** Composer `id` is on screen and can send where it is: it offers its own refusals itself. */
+  offers(id: string | null): boolean {
+    return !!this.composerSlot(id)?.writable;
+  }
+
+  /**
+   * The conversation turned out not this account's to write (a shared reader): its refusals without a reason say so —
+   * a held one cancelled before it was known, too (r12).
+   */
+  markForbidden(target: string, error: string) {
+    const hit = this.#items.filter(
+      (e) =>
+        e.target === target && !e.confirmed && e.state === "refused" && e.code !== "forbidden" && !e.error,
+    );
+    if (!hit.length) return;
+    this.#set(this.#items.map((e) => (hit.includes(e) ? { ...e, error, code: "forbidden" } : e)));
+  }
+
   /** The composer on screen that can take a message back now: mounted and empty (the latest one). */
   usableComposer(): ComposerSlot | undefined {
     return [...this.#composers.values()].reverse().find((c) => c.empty);
@@ -557,7 +580,7 @@ export function trayOf(o: Outbox, items: readonly Outgoing[]): Outgoing[] {
     if (e.restoredTo) return true;
     // Refused: its own composer (still there) offers one at a time — the first; any other is here.
     if (e.state === "refused") {
-      if (e.gone || !restorable(e) || !o.hasComposer(e.composer)) return true;
+      if (e.gone || !restorable(e) || !o.offers(e.composer)) return true;
       if (offered.has(e.composer!)) return true;
       offered.add(e.composer!);
       return false;
@@ -577,6 +600,8 @@ export function pendingOf(
   return items.filter(
     (e) =>
       mine(e) &&
+      // Its conversation deleted: the tray has it (복사·버리기) — never a bubble offering 다시 보내기 (r12).
+      !e.gone &&
       e.state !== "refused" &&
       e.state !== "held" &&
       !(rows && (listed(e, rows) || replaced(e, rows))),
@@ -644,6 +669,8 @@ export async function dispatchSend(
   // owner check sends nothing. (An unknown one may still go with its own key: the server answers that key once.)
   const cur = o.get(key);
   if (cur?.restoredTo && cur.state === "refused") return "busy";
+  // Its conversation found deleted: nothing more goes (the tray has it) — r12.
+  if (cur?.gone) return "gone";
   if (!o.claim(key)) return "busy";
   try {
     if (offline()) return heldOffline(o, key);
@@ -657,6 +684,10 @@ export async function dispatchSend(
       if (offline()) return heldOffline(o, key);
       const now = o.get(key);
       if (!now) return "gone";
+      if (now.gone) {
+        o.patch(key, { state: now.uncertain ? "unknown" : "refused" });
+        return "gone";
+      }
       r = await steps.post(now);
     } catch (err) {
       const cur = o.get(key);
