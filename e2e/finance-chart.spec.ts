@@ -311,7 +311,10 @@ async function fourCharts(page: Page, baseURL: string): Promise<Locator> {
     "MSFT 3개월 차트",
     "AAPL, 005930 6개월 비교 차트",
   ]) {
+    // #308: the composer empties at Enter, before the reply is in the list — wait for this question's own reply.
+    const replies = await page.getByTestId("assistant").count();
     await send(page, q);
+    await expect(page.getByTestId("assistant")).toHaveCount(replies + 1, { timeout: 20_000 });
     await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete", {
       timeout: 20_000,
     });

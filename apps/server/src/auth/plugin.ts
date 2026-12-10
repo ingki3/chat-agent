@@ -1,6 +1,6 @@
 import net from "node:net";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { CSRF_HEADER, type AuthError, type AuthUser } from "@agentlee/shared";
+import { ACCOUNT_HEADER, CSRF_HEADER, type AuthError, type AuthUser } from "@agentlee/shared";
 import type { Config } from "../config.js";
 import { isApiRequest, isPublicLinkPath, routerPath } from "../paths.js";
 import { knownSecrets } from "../secrets/known.js";
@@ -178,6 +178,10 @@ export function registerSession(app: FastifyInstance, users: UserStore | undefin
     if (!user) return deny(reply, 401, "unauthenticated");
     if (passwordChangePending(req, user) && !cfg.allowPendingPassword)
       return deny(reply, 403, "password_change_required");
+    // #308: a write decided for another account (this browser's session changed meanwhile): nothing is written —
+    // before any resource check, so it never reads as "not found" or "forbidden".
+    const claimed = req.headers[ACCOUNT_HEADER];
+    if (claimed !== undefined && claimed !== user.id) return deny(reply, 409, "account_mismatch");
     if (rule === "admin" && user.role !== "admin") return deny(reply, 403, "forbidden");
   });
 }

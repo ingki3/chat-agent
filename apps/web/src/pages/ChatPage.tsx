@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
@@ -28,14 +29,16 @@ import {
 import {
   ApiError,
   conversations,
+  errorCode,
   errorText,
   files as filesApi,
   runs,
   settings as settingsApi,
   MEMORY_PROPOSALS_KEY,
+  newKey,
   research,
 } from "../api.js";
-import { AttachButton, AttachmentChips, useAttachments } from "../chat/Attachments.js";
+import { AttachButton, AttachmentChips, useAttachments, type Attachment } from "../chat/Attachments.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
 import { rereadQuery } from "../chat/reread.js";
@@ -54,6 +57,19 @@ import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { useStickToBottom } from "../chat/scroll.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
+import { sendEntry, settleFromList } from "../chat/send.js";
+import {
+  OFFLINE_TEXT,
+  PreSendError,
+  failureOf,
+  firstOutcome,
+  isGone,
+  restorable,
+  sentChips,
+  pendingOf,
+  useOutbox,
+  type Outgoing,
+} from "../chat/outbox.js";
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY, ConvMenu } from "../Sidebar.js";
 import { ResearchToggle } from "../citations/ResearchToggle.js";
@@ -88,6 +104,18 @@ const useUsableRuntimes = () => useQuery({ queryKey: USABLE_KEY, queryFn: settin
 const NO_FILES: readonly UploadedFile[] = [];
 const time = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digit" });
 const dotClass = (r: string | null) => (r === "codex" ? "codex" : r === "claude-code" ? "claude" : "none");
+
+/** What the new chat's composer held when it moved to its conversation (#308). */
+type Handover = { text: string; chips: readonly Attachment[]; restored?: readonly string[] };
+type HandoverState = { handover: Handover };
+const handoverOf = (state: unknown): Handover | undefined => {
+  const h = (state as Partial<HandoverState> | null)?.handover;
+  return h && typeof h.text === "string" && Array.isArray(h.chips) ? h : undefined;
+};
+
+const LOCKED_TEXT = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
+const CHECK_FILES_TEXT = "첨부 파일을 확인하지 못했어요. '입력창으로'를 눌러 다시 확인해 주세요.";
+const FULL_TEXT = "보내지 못한 메시지가 너무 많아요. 위의 메시지를 먼저 정리해 주세요.";
 
 function useOnline() {
   const [online, setOnline] = useState(() => navigator.onLine);
@@ -138,9 +166,10 @@ export function ChatPage() {
     getNextPageParam: (last) => last.nextBefore ?? undefined,
   });
   const list = messages.data ? [...messages.data.pages].reverse().flatMap((p) => p.items) : undefined;
-  // The run this page just started (review #116): an answer to an `active-run` request sent before it (a background
-  // refetch still in flight, `null`) never replaces it — the stream would close and the reply never come.
-  const startedHere = useRef<{ id: string; runId: string; at: number } | null>(null);
+  // The run this tab just started here (review #116; kept by the account's outbox, #308 — a send goes on without this
+  // screen): an answer to an `active-run` request sent before it (a background refetch still in flight, `null`) never
+  // replaces it — the stream would close and the reply never come.
+  const outbox = useOutbox();
   // A reply whose end is being settled (#103): every sign of an end marks it, one settle loop handles them all (see
   // chat/settle.ts). Keyed by run (`nextEnding`): a sign about a run no longer followed is ignored; one about the
   // run followed now replaces an older attempt; signs of the same end are one.
@@ -158,11 +187,13 @@ export function ChatPage() {
       const asked = Date.now();
       const r = await conversations.activeRun(id, signal);
       const cached = qc.getQueryData<Run | null>(["active-run", id]) ?? null;
-      const mine = startedHere.current;
-      if (mine && mine.id === id && mine.at >= asked && r?.id !== mine.runId) return cached;
+      const mine = outbox.startedIn(id);
+      if (mine && mine.at >= asked && r?.id !== mine.runId) return cached;
       // The run followed live is over (or another took its place): it is let go only once its end is settled — a
       // messages read after the end shows the reply final — never on this answer alone.
       if (cached && cached.endedAt === null && !(r && r.id === cached.id && r.endedAt === null)) {
+        // Runs whose end this tab has seen (#308): a late send answer never follows one again.
+        outbox.ended.add(cached.id);
         beginEnding({ conversationId: id, messageId: cached.assistantMessageId, runId: cached.id });
         return cached;
       }
@@ -197,6 +228,7 @@ export function ChatPage() {
           [last.messageId]: { notices: last.notices, ...(last.error ? { error: last.error } : {}) },
         }));
       closedRun.current = last.runId;
+      outbox.ended.add(last.runId);
       beginEnding({ conversationId: id, messageId: last.messageId, runId: last.runId });
     },
     () => void qc.invalidateQueries({ queryKey: ["active-run", id] }),
@@ -262,8 +294,12 @@ export function ChatPage() {
   useAutoShow(live, id);
   // Gave up on the stream: keep looking at the run now and then — once it has ended, the saved reply shows.
   const lost = !!live?.lost;
+  // #308: the owner's sends show at once, as "보내는 중", until the list has them (chat/outbox.ts). One on its way (not
+  // answered, not in the list yet) keeps the conversation busy like a run.
+  const outgoing = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
+  const sendingHere = outgoing.some((e) => e.target === id && e.state === "sending" && !e.confirmed);
   // A lost stream does not keep the conversation busy: edit, regenerate and send are available again.
-  const busy = (!!live && !lost) || starting;
+  const busy = (!!live && !lost) || starting || sendingHere;
   // The reply has its `done` but the run is not read as ended yet (#141): an Enter now is sent once it is.
   const finishing = !!live && !lost && live.status !== undefined;
   // A lost stream: the run is looked at now and then — an answer that it is over settles it like any end.
@@ -284,7 +320,7 @@ export function ChatPage() {
       try {
         const r = await call();
         markStartedHere(r.run.id);
-        startedHere.current = { id, runId: r.run.id, at: Date.now() };
+        outbox.markStarted(id, r.run.id);
         // An `active-run` read still in flight would answer from before this run: cancelled first.
         await qc.cancelQueries({ queryKey: ["active-run", id] });
         qc.setQueryData(["active-run", id], r.run);
@@ -296,12 +332,97 @@ export function ChatPage() {
         setStarting(false);
       }
     },
-    [id, qc, toBottom],
+    [id, qc, toBottom, outbox],
   );
+  // The new chat moved here as soon as this conversation was made (#308): what its composer held comes along, once —
+  // taken out of the history entry at once (going back or reloading never brings it again).
+  const navigate = useNavigate();
+  const { state: navState, pathname, search: query, hash: navHash } = useLocation();
+  // Taken once, by the first composer: a composer mounted again later (the conversation read again) starts empty.
+  const [handedOver, setHandedOver] = useState(() => handoverOf(navState));
+  useEffect(() => {
+    if (handoverOf(navState))
+      void navigate({ pathname, search: query, hash: navHash }, { replace: true, state: null });
+    // Only the first render's state counts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const tookHandover = useCallback(() => setHandedOver(undefined), []);
+  // Deleted (its read answers 404): what was sent to it is the new chat's to take care of (#308).
+  // Only the server's own answer says so (a proxy's 404 page is not a deleted conversation).
+  const missing =
+    conv.error instanceof ApiError && conv.error.status === 404 && conv.error.code === "not_found";
+  useEffect(() => {
+    if (missing) outbox.targetGone(id);
+  }, [missing, id, outbox]);
+  // Not readable by this account (403: a share turned off): what it held for it never goes — to the tray (#308).
+  const unreadable = conv.error instanceof ApiError && conv.error.status === 403;
+  useEffect(() => {
+    if (unreadable) outbox.refuseHeld(id, errorText(conv.error), "forbidden");
+  }, [unreadable, id, outbox, conv.error]);
+  // Its thread is on screen: its unknown messages show there (not in the tray).
+  const showing = !conv.isError;
+  useEffect(() => {
+    if (!showing) return;
+    outbox.view(id, true);
+    return () => outbox.view(id, false);
+  }, [showing, id, outbox]);
+  /** A reader of a shared conversation, or before ownership is known: sent as before (the text stays until it is). */
   const send = (text: string, fileIds: string[]) =>
-    start(() => conversations.send(id, text, {}, fileIds)).then(() =>
+    start(() => conversations.send(id, text, {}, fileIds, undefined, outbox.account)).then(() =>
       qc.invalidateQueries({ queryKey: ["files", id] }),
     );
+  const pending = pendingOf(outgoing, (e) => e.target === id, list);
+  const listData = messages.data;
+  // The list as read: the entries it shows are done (their files count as sent; a run shown first is read again).
+  useEffect(() => {
+    if (listData)
+      settleFromList(
+        qc,
+        outbox,
+        id,
+        listData.pages.flatMap((p) => p.items),
+      );
+  }, [listData, outgoing, id, outbox, qc]);
+  // Answered while this screen was not shown: the list read now decides (another tab may have replaced it).
+  useEffect(() => {
+    const answered = outbox.snapshot().filter((e) => e.target === id && e.confirmed);
+    if (!answered.length) return;
+    void rereadQuery(qc, ["messages", id]).then(() => {
+      if (qc.getQueryState(["messages", id])?.status !== "success") return;
+      for (const e of answered) outbox.dropConfirmed(e.key);
+    });
+  }, [id, qc, outbox]);
+  /** Sends an entry of the outbox (the composer's Enter, or "다시 보내기" once it is `unknown`) — chat/send.ts. */
+  const go = useCallback(
+    (key: string) => {
+      toBottom();
+      setActionError(null);
+      return sendEntry(qc, outbox, key);
+    },
+    [outbox, qc, toBottom],
+  );
+  // Held before the owner was known (#308, kept in the account's outbox — it outlives a composer the read's failure
+  // took away): sent once the owner is known; a reader of a shared conversation cannot send (refused, given back).
+  const heldHere = outgoing.flatMap((e) => (e.target === id && e.state === "held" ? [e.key] : [])).join(",");
+  const owner = conv.data ? conv.data.owned === true : null;
+  // Not this account's to write (a shared reader): its refusals without a reason say why — a held one cancelled
+  // before the owner was known too; this page's composer cannot take them, so the tray shows them (r12).
+  useEffect(() => {
+    if (owner === false) outbox.markForbidden(id, errorText(new ApiError(403, "forbidden")));
+  }, [owner, outbox, id, outgoing]);
+  useEffect(() => {
+    if (owner === null || !heldHere) return;
+    const t = setTimeout(() => {
+      for (const key of heldHere.split(",")) {
+        // Still held right now (taken into a composer meanwhile: that composer sends it, not this).
+        if (outbox.get(key)?.state !== "held") continue;
+        if (owner) void go(key);
+        // A reader of a shared conversation cannot send here: never sent — to the tray, with the reason.
+        else outbox.refuseHeld(id, errorText(new ApiError(403, "forbidden")), "forbidden");
+      }
+    }, 0);
+    return () => clearTimeout(t);
+  }, [owner, heldHere, go, outbox, id]);
   // "다이어그램 고치기" (#182): the fix request goes as a new message of this conversation, like the composer's
   // send — only while no run is in progress.
   const fixDiagram = useMemo<DiagramFix>(
@@ -351,6 +472,7 @@ export function ChatPage() {
             if (run.endedAt === null) return;
             // Its end already applied (the run let go): a late answer starts nothing.
             if (qc.getQueryData<Run | null>(["active-run", id])?.id !== run.id) return;
+            outbox.ended.add(run.id);
             beginEnding({ conversationId: id, messageId: run.assistantMessageId, runId: run.id });
             // The same end already settling (its loop waiting out a backoff): checked now.
             if (pokeSettle.current?.runId === run.id) pokeSettle.current.poke();
@@ -515,7 +637,7 @@ export function ChatPage() {
       .catch(() => {});
   }, [newResult, resultLoaded, linkOk, resultId, id, qc]);
   const changeSettings = async (change: ChangeSettingsRequest) => {
-    const c = await conversations.changeSettings(id, change);
+    const c = await conversations.changeSettings(id, change, outbox.account);
     qc.setQueryData(["conversation", id], c);
     setNotice(null);
   };
@@ -575,6 +697,16 @@ export function ChatPage() {
                   />
                 ) : null,
               )}
+              {pending.map((e) => (
+                <PendingMessage
+                  key={e.key}
+                  e={e}
+                  canRetry={!busy}
+                  onRetry={() => {
+                    if (!outbox.locked) void go(e.key);
+                  }}
+                />
+              ))}
             </div>
           </DiagramFixContext.Provider>
         </FileViewContext.Provider>
@@ -615,6 +747,11 @@ export function ChatPage() {
         busy={busy}
         finishing={finishing}
         onSend={send}
+        // Before the owner is known too: an Enter then is held in the account's outbox (sent once it is known).
+        outgoing={!conv.data || conv.data.owned === true ? { target: id, draft: null, go } : undefined}
+        ownerUnknown={!conv.data}
+        initial={handedOver}
+        onInitialTaken={tookHandover}
         onStop={lost ? undefined : stop}
         chip={
           <RuntimeChip
@@ -703,12 +840,27 @@ export function NewChatPage() {
    * choice at that moment. A failed create is not kept: the next file or send tries again (review #102 4차).
    */
   const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(null);
-  const make = useCallback(() => {
+  const outbox = useOutbox();
+  const make = useCallback(async () => {
+    // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made, never
+    // a move to (or a send into) the deleted one (r14).
+    const before = created.current;
+    if (before) {
+      const was = await before.catch(() => null);
+      // Failed: as before (its error to this caller; the next file or send tries again). Still there: that one.
+      if (!was || !outbox.isDeleted(was.id)) return before;
+      if (created.current === before) created.current = null;
+    }
     if (!created.current) {
       const p = (async () => {
         const settled = await choice.settled();
-        const c: Conversation = await conversations.create(asRequest(settled));
+        // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the sign-in
+        // being checked again: waits for it (#308).
+        if (!(await outbox.ready())) throw new Error("signed out");
+        const c: Conversation = await conversations.create(asRequest(settled), outbox.account);
         qc.setQueryData(["conversation", c.id], c);
+        // Listed at once (#308): a message refused before it moves there is found there (with its files).
+        void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
         return { id: c.id, with: settled };
       })();
       p.catch(() => {
@@ -717,29 +869,108 @@ export function NewChatPage() {
       created.current = p;
     }
     return created.current;
-  }, [choice, qc]);
+  }, [choice, qc, outbox]);
   const conversation = useCallback(async () => (await make()).id, [make]);
-  const send = async (text: string, fileIds: string[]) => {
-    // Waits for a preview still on its way; a failed one stops the send (its error shows under the composer).
-    const chosen = await choice.settled();
-    const made = await make();
-    const id = made.id;
-    // The conversation was made by a file before the chip changed: the send uses the chip as it is now.
-    const change = made.with !== chosen ? asRequest(chosen) : undefined;
-    if (change) qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change));
-    const r = await conversations.send(id, text, {}, fileIds);
-    markStartedHere(r.run.id);
-    qc.setQueryData(["active-run", id], r.run);
-    await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-    navigate(`/c/${id}`);
+  // #308: Enter shows the first message here at once (this screen instance's entries: `draft`) while its
+  // conversation is made (and its settings changed). As soon as the conversation exists the message belongs to it
+  // (`attach`): it is sent the way every message of a conversation is (chat/send.ts `sendEntry`), and this screen —
+  // only the one that sent it, only if it is still on view — moves there, taking what its composer holds now along
+  // (navigation state; nothing is stored). Unsent text of a screen that was left is gone, as before #308. A first
+  // message refused before its conversation existed, or because it was deleted, comes back on this screen or on
+  // the next new-chat screen.
+  const outgoing = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
+  const [draft] = useState(() => `d-${crypto.randomUUID()}`);
+  // This screen's first messages (while their conversation is being made).
+  const pending = pendingOf(outgoing, (e) => e.draft === draft, undefined);
+  const held = useRef<Handover>({ text: "", chips: [] });
+  const keepDraft = useCallback((d: Handover) => {
+    held.current = d;
+  }, []);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  /**
+   * Every write checks the account right before it starts: the sign-in being checked again — it waits (the text
+   * stays stored); signed out or another account — nothing more is written.
+   */
+  const stillHere = async () => {
+    if (!(await outbox.ready())) throw new Error("signed out");
   };
+  const go = async (key: string) => {
+    let id: string;
+    try {
+      // Waits for a preview still on its way; a failed one stops the send (its error shows under the composer).
+      const chosen = await choice.settled();
+      await stillHere();
+      const made = await make();
+      await stillHere();
+      id = made.id;
+      // Its conversation, as soon as it is known: refused after this (its settings), it comes back with its files
+      // there (listed in the sidebar from now on).
+      outbox.patch(key, { target: id });
+      void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+      // The conversation was made by a file before the chip changed: the send uses the chip as it is now.
+      const change = made.with !== chosen ? asRequest(chosen) : undefined;
+      if (change) {
+        await stillHere();
+        qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change, outbox.account));
+      }
+      await stillHere();
+    } catch (err) {
+      if (outbox.closed) return;
+      // Its conversation was deleted meanwhile (the server says so): the next send makes a new one.
+      const gone = isGone(err);
+      if (gone) created.current = null;
+      // Nothing was sent: back to the composer — here; with this screen gone, in its conversation (its files are
+      // there), or on the next new-chat screen when it has none.
+      outbox.fail(key, "refused", errorText(err), errorCode(err), gone);
+      return;
+    }
+    const now = outbox.get(key);
+    if (!now) return;
+    // Its conversation deleted meanwhile (its menu here, or found by a read): nothing of it was sent — refused, so it
+    // comes back (the tray: 입력창으로), never a move to a deleted address; the next send makes a new one (r13).
+    // Possibly stored already (uncertain): it keeps its key and stays so (복사·버리기).
+    if (now.gone) {
+      created.current = null;
+      outbox.fail(key, "refused", "", null, true);
+      return;
+    }
+    outbox.attach(key, id);
+    void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+    // Only the screen that sent it, still on view, and still where it was (a link clicked meanwhile wins).
+    if (alive.current && window.location.pathname === "/")
+      navigate(`/c/${id}`, { state: { handover: held.current } satisfies HandoverState });
+    await sendEntry(qc, outbox, key);
+  };
+  // A conversation made here and found deleted: the next send makes a new one.
+  const goneTarget = outgoing.find((e) => e.gone)?.target ?? null;
+  useEffect(() => {
+    if (!goneTarget || !created.current) return;
+    const p = created.current;
+    void p.then((c) => {
+      if (c.id === goneTarget && created.current === p) created.current = null;
+    });
+  }, [goneTarget]);
   /** 🔬 깊이 조사 as the first question (#211): the same conversation creation and chip choice as a send. */
   const startResearch = async (text: string, fileIds: string[]) => {
-    const chosen = await choice.settled();
-    const made = await make();
-    const id = made.id;
-    const change = made.with !== chosen ? asRequest(chosen) : undefined;
-    if (change) qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change));
+    // Before its request (the chip choice, the conversation, its settings): nothing was asked — a `PreSendError`, so a
+    // message it took is refused as it was, never "maybe asked" (r12).
+    let id: string;
+    try {
+      const chosen = await choice.settled();
+      const made = await make();
+      id = made.id;
+      const change = made.with !== chosen ? asRequest(chosen) : undefined;
+      if (change)
+        qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change, outbox.account));
+    } catch (e) {
+      throw new PreSendError(e);
+    }
     await research.start(id, text, fileIds);
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     navigate(`/c/${id}`);
@@ -763,20 +994,36 @@ export function NewChatPage() {
     <>
       <TopBar title={<span className="muted">새 대화</span>} />
       <div className="thread">
-        <div className="empty">
-          <h1>무엇을 도와드릴까요?</h1>
-          <p className="muted">질문을 입력하면 바로 시작해요.</p>
-          {/* 회의록 모드 (#273): a meeting conversation of its own — a draft made by a file stays as it is. */}
-          <MeetingStart
-            settings={async () => asRequest(await choice.settled())}
-            runtime={start?.runtime}
-            selection={start}
-          />
-        </div>
+        {pending.length ? (
+          <div className="col">
+            {pending.map((e) => (
+              <PendingMessage
+                key={e.key}
+                e={e}
+                canRetry
+                onRetry={() => {
+                  if (!outbox.locked) void sendEntry(qc, outbox, e.key);
+                }}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="empty">
+            <h1>무엇을 도와드릴까요?</h1>
+            <p className="muted">질문을 입력하면 바로 시작해요.</p>
+            {/* 회의록 모드 (#273): a meeting conversation of its own — a draft made by a file stays as it is. */}
+            <MeetingStart
+              settings={async () => asRequest(await choice.settled())}
+              runtime={start?.runtime}
+              selection={start}
+            />
+          </div>
+        )}
       </div>
       <Composer
         busy={false}
-        onSend={send}
+        outgoing={{ target: null, draft, go }}
+        onDraft={keepDraft}
         autoFocus
         chip={<RuntimeChip settings={start} options={usable.data} onChange={change} />}
         conversation={conversation}
@@ -809,10 +1056,13 @@ const UserMessage = memo(function UserMessage({
   m,
   canEdit,
   onEdit,
+  pending,
 }: {
   m: Message;
   canEdit: boolean;
   onEdit: (messageId: string, text: string) => Promise<void>;
+  /** #308: the send's answer, shown until the list has it. */
+  pending?: "sent";
 }) {
   const text = textOf(publicParts(m.parts));
   const [editing, setEditing] = useState<string | null>(null);
@@ -887,7 +1137,7 @@ const UserMessage = memo(function UserMessage({
     );
   const fileRefs = m.parts.flatMap((p) => (p.type === "file_ref" ? [p] : []));
   return (
-    <div className="msg user" data-testid="user-message">
+    <div className="msg user" data-testid="user-message" data-pending={pending}>
       <div className="bubble">{text}</div>
       {fileRefs.length > 0 && (
         <div className="files row">
@@ -907,6 +1157,45 @@ const UserMessage = memo(function UserMessage({
     </div>
   );
 });
+
+const noEdit = async () => {};
+
+/**
+ * #308: a message on its way, after the list — the text as typed (this tab only) and the server's file names, then the
+ * server's own message once the send is answered (secrets masked as stored). No answer either way: said so, with
+ * "다시 보내기" (the same send: the server writes it once).
+ */
+function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boolean; onRetry: () => void }) {
+  if (e.confirmed) return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" />;
+  return (
+    <div className={`msg user pending ${e.state}`} data-testid="user-message" data-pending={e.state}>
+      <div className="bubble">{e.text}</div>
+      {e.attachments.length > 0 && (
+        <div className="files row">
+          {e.attachments.map((a) => (
+            <span key={a.key} className="chip small fileref" data-testid="pending-file">
+              📎 {a.file?.name ?? a.name}
+            </span>
+          ))}
+        </div>
+      )}
+      {e.state === "unknown" ? (
+        <div className="notice warn fx" role="alert" data-testid="send-unknown">
+          <span>
+            전송 여부를 확인하지 못했어요.{e.error ? <span className="muted small"> ({e.error})</span> : null}
+          </span>
+          <button type="button" className="small" disabled={!canRetry} onClick={onRetry}>
+            다시 보내기
+          </button>
+        </div>
+      ) : (
+        <div className="meta" role="status">
+          보내는 중…
+        </div>
+      )}
+    </div>
+  );
+}
 
 const AssistantMessage = memo(function AssistantMessage({
   m,
@@ -1019,7 +1308,32 @@ function Composer(props: {
   busy: boolean;
   /** Busy only until the ended run is confirmed (#141): an Enter is queued instead of ignored. */
   finishing?: boolean;
-  onSend: (text: string, fileIds: string[]) => Promise<unknown>;
+  /**
+   * Without `outgoing` (a reader of a shared conversation, or before ownership is known): sent as before — the text
+   * stays in the composer until the server has it.
+   */
+  onSend?: (text: string, fileIds: string[]) => Promise<unknown>;
+  /**
+   * #308: Enter empties the composer at once — the message goes into the account's outbox (`target` / `draft`: where
+   * it shows) and `go` sends it. A send the server refuses comes back here.
+   */
+  outgoing?:
+    | {
+        target: string | null;
+        draft: string | null;
+        go: (key: string) => Promise<unknown>;
+      }
+    | undefined;
+  /** Told what it holds now, unsent (the new chat hands it over when it moves to its conversation). */
+  onDraft?: (d: Handover) => void;
+  /**
+   * Whose conversation this is is not known yet (its read on its way): Enter keeps the text — it goes only once the
+   * owner's send can keep its one key from the first attempt (#308).
+   */
+  ownerUnknown?: boolean;
+  /** What the new chat handed over as it moved here: the composer starts with it, and says so (`onInitialTaken`). */
+  initial?: Handover | undefined;
+  onInitialTaken?: () => void;
   onStop?: (() => void) | undefined;
   autoFocus?: boolean;
   /** The runtime chip (#19). */
@@ -1034,64 +1348,326 @@ function Composer(props: {
    */
   research?: { start: (text: string, fileIds: string[]) => Promise<unknown>; disabled?: string } | undefined;
 }) {
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
+  const outbox = useOutbox();
+  const out = props.outgoing;
+  // What the new chat's screen held when it moved here (#308): this conversation's composer starts with it.
+  const [text, setText] = useState(() => props.initial?.text ?? "");
+  const tookInitial = !!props.initial;
+  const { onInitialTaken } = props;
+  /** This composer instance (#308): its own sends' refusals come back to it by itself; the tray may hand it others. */
+  const [composerId] = useState(() => `c-${crypto.randomUUID()}`);
+  const [initialRestored] = useState(() => props.initial?.restored ?? []);
+  useEffect(() => {
+    // What the new chat's composer held that had been put back into it: this composer holds it now.
+    for (const k of initialRestored) outbox.markRestored(k, composerId);
+    if (tookInitial) onInitialTaken?.();
+    // Once, on mount: the hand-over is this composer's from now on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  /** A send without the outbox (`sendAndWait`), or a 깊이 조사 question, on its way. */
+  const [waiting, setWaitingState] = useState(false);
+  /**
+   * A 깊이 조사 question whose answer was lost (it may be asked): exactly what it sent. While the composer holds just
+   * that, neither Enter nor 깊이 조사 sends it again — changed, it is a new message (r12).
+   */
+  const [maybeAsked, setMaybeAsked] = useState<{ text: string; fileIds: string[]; keys: string[] } | null>(
+    null,
+  );
+  // The tray's 버리기 of the last message it took: let go here too — nothing of it kept (r14).
+  useEffect(() => {
+    const keys = maybeAsked?.keys;
+    if (!keys?.length) return;
+    return outbox.subscribe(() => {
+      if (!keys.some((k) => !!outbox.get(k))) setMaybeAsked((m) => (m?.keys === keys ? null : m));
+    });
+  }, [outbox, maybeAsked]);
+  /** (Thrown away — its 버리기 here, or the tray's for the messages it took: the same text may be sent afresh, r13.) */
+  const isMaybeAsked = (t: string, ids: readonly string[]) =>
+    !!maybeAsked &&
+    (!maybeAsked.keys.length || maybeAsked.keys.some((k) => !!outbox.get(k))) &&
+    maybeAsked.text === t.trim() &&
+    maybeAsked.fileIds.length === ids.length &&
+    maybeAsked.fileIds.every((f) => ids.includes(f));
+  const waitingNow = useRef(false);
+  const setWaiting = (v: boolean) => {
+    waitingNow.current = v;
+    setWaitingState(v);
+  };
+  /**
+   * A send without the outbox on its way (a shared reader's: no optimistic path, 확정 5): the composer keeps exactly
+   * what it sent — read-only, nothing queued, no file in or out — until the server answers (r13).
+   */
+  const [holding, setHolding] = useState(false);
+  /** The legacy send's guard (an Enter and a click in the same instant send once). */
+  const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
-  const attach = useAttachments(props.conversation, props.existingFiles);
+  const held = useCallback(() => outbox.heldFiles(), [outbox]);
+  const [initialChips] = useState(() => props.initial?.chips);
+  const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips);
+  const { onDraft } = props;
+  const restoredHere = useSyncExternalStore(outbox.subscribe, outbox.snapshot)
+    .flatMap((e) => (e.restoredTo === composerId ? [e.key] : []))
+    .join(",");
+  useEffect(() => {
+    onDraft?.({
+      text,
+      chips: attach.items.filter((a) => a.status === "done" && !!a.file),
+      // What was put back into it goes along: sent from where it lands, it is done with there (#308).
+      restored: restoredHere ? restoredHere.split(",") : [],
+    });
+  }, [text, attach.items, onDraft, restoredHere]);
+  /** #308: this composer's messages (its conversation's, or its new-chat screen's). */
+  const owns = (e: Outgoing) =>
+    !!out && (out.draft !== null ? e.draft === out.draft : e.target === out.target);
+  /** One of them on its way, not answered nor in the list yet — read from the store itself, so the guard holds
+   * from the very moment a send is decided, whoever decided it (Enter, the button, "다시 보내기", the #141 queue). */
+  const ownSending = () =>
+    outbox.snapshot().some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
+  const outgoing = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
+  const sending =
+    waiting || outgoing.some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
+  const heldOne = outgoing.find((e) => owns(e) && e.state === "held");
+  /** Text or chips (uploading ones too) typed since: a refused send never comes back over them. */
+  const occupied = !!text.trim() || attach.items.length > 0;
+  const occupiedNow = useRef(occupied);
+  // Emptied by the user: what was put back into it shows in the tray again at once (a send takes it first, see
+  // deliver) — a later send of something else never takes it along.
+  useEffect(() => {
+    if (occupied) return;
+    outbox.unrestore(composerId);
+  }, [outbox, composerId, occupied]);
+  useEffect(() => {
+    occupiedNow.current = occupied;
+  }, [occupied]);
   const [deferred, setDeferred] = useState<Deferred>(IDLE);
-  /** Sends exactly `q` — the text and files of this Enter, or of the queued one (#141). */
-  const deliver = async (q: Queued) => {
-    setSending(true);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  /** As before #308 (no outbox): the text and chips go only once the server has the message. */
+  const sendAndWait = async (q: Queued) => {
+    if (!props.onSend) return;
+    inFlight.current = true;
+    setHolding(true);
+    setWaiting(true);
     setError(null);
     const fileIds = [...q.fileIds];
+    const took = outbox.restoredIn(composerId);
     try {
       await props.onSend(q.text.trim(), fileIds);
-      setText("");
+      setText((cur) => (cur === q.text ? "" : cur));
       attach.sent(fileIds);
+      outbox.resent(composerId, took);
     } catch (e) {
       setError(errorText(e));
       // Files that are gone (deleted elsewhere, or already sent): drop their chips so the next send works.
       if (e instanceof ApiError && e.code === "invalid_attachment")
         void attach.reconcile().catch(() => undefined);
     } finally {
-      setSending(false);
+      inFlight.current = false;
+      setHolding(false);
+      setWaiting(false);
     }
   };
+  /**
+   * Sends exactly `q` — the text and files of this Enter, or of the queued one (#141). #308: decided here, at once:
+   * the message goes into the outbox (shown in the thread), and only its text and its chips leave the composer.
+   */
+  const deliver = (q: Queued) => {
+    if (inFlight.current) return;
+    // (Its notice beside the composer says why, with 복사·버리기.)
+    if (isMaybeAsked(q.text, q.fileIds)) return;
+    // The sign-in is being checked again: nothing new is decided until it is known — whichever way it would go.
+    if (outbox.locked) return setError(LOCKED_TEXT);
+    if (!out) return void sendAndWait(q);
+    if (ownSending()) return;
+    // Known to be offline: nothing could go — the text stays where it is.
+    if (!navigator.onLine) return setError(OFFLINE_TEXT);
+    const fileIds = [...q.fileIds];
+    const chips = sentChips(attach.items, fileIds);
+    // Whose conversation it is not known yet: held in the account's outbox — nothing sent, nothing shown in the thread —
+    // and sent by the page once the owner is known (a deleted one: back on the new-chat screen).
+    const hold = !!props.ownerUnknown;
+    // What was put back into this composer (still in it: emptied, it is let go at once) goes with this send.
+    const took = outbox.restoredIn(composerId);
+    const key = newKey();
+    const kept = outbox.add(
+      {
+        key,
+        // The new chat: the conversation its files already belong to (made by an upload) — refused before it is made
+        // again (the chip's preview), the text and those files come back there.
+        target: out.target ?? chips.find((a) => a.file)?.file?.conversationId ?? null,
+        draft: out.draft,
+        text: q.text.trim(),
+        input: q.text,
+        fileIds,
+        attachments: chips,
+        composer: composerId,
+      },
+      hold,
+      took,
+    );
+    if (!kept) return setError(FULL_TEXT);
+    setError(null);
+    setText("");
+    attach.sent(fileIds);
+    if (!hold) void out.go(key);
+  };
+  // A send the server refused (or that failed before its request) comes back: at once if the composer is empty (no
+  // text, no chips), else on "입력창으로" once it is — what was typed or attached since is never mixed in (#308).
+  // #308 RY6: only this composer, still mounted, takes back by itself what it sent and the server refused (its
+  // conversation still there) — everything else goes to the account's tray, never into another screen by itself.
+  // Locked (the sign-in being checked again, or a write refused for another account): nothing comes back meanwhile.
+  // (A conversation's composer only once it is known to be this account's — the new chat's always.)
+  const writable = !!out && (out.draft !== null || !props.ownerUnknown);
+  const writableNow = useRef(writable);
+  useEffect(() => {
+    writableNow.current = writable;
+  }, [writable]);
+  // Only where it can send: elsewhere (a shared reader's page, the owner not known yet) the tray has it (r12).
+  const back =
+    !outbox.locked && writable
+      ? outgoing.find(
+          (e) =>
+            e.state === "refused" && e.composer === composerId && !e.gone && !e.restoredTo && restorable(e),
+        )
+      : undefined;
+  const restoring = useRef<string | null>(null);
+  /**
+   * Whether a sent message may be put into this composer now — one rule for its own refusal (by itself or its
+   * 입력창으로) and the tray: a composer that can send here, empty, with nothing on its way that could still clear it
+   * (a 깊이 조사 question, a send without the outbox), the account not locked.
+   */
+  const eligible = writable && !occupied && !waiting && !outbox.locked;
+  const eligibleNow = () =>
+    writableNow.current &&
+    alive.current &&
+    !occupiedNow.current &&
+    !waitingNow.current &&
+    !inFlight.current &&
+    !outbox.locked;
+  /** Takes an entry back into this composer (its own refusal, or one the tray hands over): true once it is in. */
+  const giveBack = async (e: Outgoing): Promise<boolean> => {
+    // Only one surely not stored (#308 r11): anything possibly stored is never a second message.
+    if (restoring.current || !eligibleNow() || !restorable(outbox.get(e.key))) return false;
+    restoring.current = e.key;
+    try {
+      let chips = e.attachments;
+      let note = e.error ?? "";
+      // Files fit only where they were uploaded: this composer's own send, or the conversation this composer is for.
+      // Elsewhere (another screen, a deleted conversation) they are named, never attached here.
+      const filesFit =
+        !e.gone && (e.composer === composerId || (!!out && out.draft === null && out.target === e.target));
+      if (chips.length && !filesFit) {
+        note += ` (다시 붙일 수 없는 파일: ${chips.map((a) => a.name).join(", ")})`;
+        chips = [];
+      }
+      // Refused for its files: only those still unsent here come back; the others are named. The files could not be
+      // looked at: nothing is decided — kept as it is, "입력창으로" looks again.
+      if (e.code === "invalid_attachment" && e.target && chips.length) {
+        const list = await filesApi.list(e.target).catch(() => null);
+        if (!list) {
+          outbox.patch(e.key, { error: CHECK_FILES_TEXT });
+          return false;
+        }
+        const unsent = new Set(list.flatMap((f) => (f.messageId === null ? [f.id] : [])));
+        const kept = chips.filter((a) => !!a.file && unsent.has(a.file.id));
+        const lost = chips.filter((a) => !kept.includes(a));
+        if (lost.length) note += ` (빠진 파일: ${lost.map((a) => a.name).join(", ")})`;
+        chips = kept;
+      }
+      // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
+      if (!eligibleNow() || !restorable(outbox.get(e.key))) return false;
+      // Kept in the store all the same (#308): until this composer sends again, the user throws it away, or the
+      // server accepts it — this composer may still go (the conversation found deleted, the screen left).
+      outbox.markRestored(e.key, composerId);
+      setDeferred(IDLE);
+      setText(e.input);
+      attach.restore(chips);
+      setError(note || null);
+      return true;
+    } finally {
+      restoring.current = null;
+    }
+  };
+  const seenBack = useRef(new Set<string>());
+  const onBack = useEffectEvent((e: Outgoing) => {
+    if (seenBack.current.has(e.key)) return;
+    seenBack.current.add(e.key);
+    if (eligibleNow()) void giveBack(e);
+  });
+  useEffect(() => {
+    if (back) onBack(back);
+  }, [back]);
+  // On screen (#308): the tray may hand this composer an entry, while it is empty.
+  const takeFromTray = useEffectEvent((e: Outgoing) => giveBack(e));
+  const slotTarget = out && out.draft === null ? out.target : null;
+  useEffect(() => {
+    // Usable for the tray only while nothing it sent can still clear it (a 깊이 조사 question on its way).
+    outbox.setComposer(composerId, {
+      target: slotTarget,
+      empty: eligible,
+      writable,
+      take: (e) => takeFromTray(e),
+    });
+  }, [outbox, composerId, slotTarget, eligible, writable]);
+  useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
     if (!props.research || !text.trim()) return;
-    setSending(true);
+    if (isMaybeAsked(text, attach.ready)) return;
+    setWaiting(true);
     setError(null);
     const fileIds = [...attach.ready];
+    // Only what it took is cleared when it is answered (#308): text put into the composer meanwhile (the tray's
+    // 입력창으로) stays.
+    const asked = text;
+    // What was put back into it goes with the question: taken (put into no composer) until it is answered.
+    const took = outbox.restoredIn(composerId);
+    outbox.researching(took);
     try {
       await props.research.start(text.trim(), fileIds);
-      setText("");
+      setText((cur) => (cur === asked ? "" : cur));
       attach.sent(fileIds);
+      outbox.resent(composerId, took);
     } catch (e) {
-      setError(errorText(e));
+      // Refused (or failed before its request): as it was (put back again if wanted); no answer: it may be that
+      // question now — copied or thrown away, and what is still in the composer unchanged is not sent again (r12).
+      const how = firstOutcome(e) === "refused" ? "refused" : "unknown";
+      outbox.researched(took, how);
+      if (how === "unknown") setMaybeAsked({ text: asked.trim(), fileIds, keys: took });
+      setError(errorText(failureOf(e)));
     } finally {
-      setSending(false);
+      setWaiting(false);
     }
   };
-  const submit = async () => {
+  const submit = () => {
+    // A send without the outbox on its way: nothing else goes (nor is queued) until it is answered.
+    if (!out && inFlight.current) return;
     const step = enter(deferred, {
       text,
       fileIds: attach.ready,
-      sending,
+      sending: sending || inFlight.current || ownSending(),
       uploading: attach.uploading,
       busy: props.busy,
       finishing: !!props.finishing,
     });
     setDeferred(step.next);
-    if (step.send) await deliver(step.send);
+    if (step.send) deliver(step.send);
   };
-  // Free again (the run confirmed ended): a queued Enter goes now, as it was — only if the composer still holds it.
-  const ready = !props.busy && !sending && !attach.uploading;
+  // Free again (the run confirmed ended, and the owner known): a queued Enter goes now, as it was — only if the
+  // composer still holds it.
+  // Not while locked (#308 RY8): the queue stays as it is until the account is known again.
+  const ready = !props.busy && !sending && !attach.uploading && !props.ownerUnknown && !outbox.locked;
   const onReady = useEffectEvent(() => {
+    if (outbox.locked) return;
     const step = free(deferred, { text, fileIds: attach.ready });
     setDeferred(step.next);
-    if (step.send) void deliver(step.send);
+    if (step.send) deliver(step.send);
   });
   useEffect(() => {
     if (!ready || deferred === IDLE) return;
@@ -1101,10 +1677,12 @@ function Composer(props: {
   }, [ready, deferred]);
   // Another file in or out changes what would be sent: a queued Enter is dropped (#141).
   const addFiles = (picked: Iterable<File>) => {
+    if (holding) return;
     setDeferred(IDLE);
     attach.add(picked);
   };
   const removeFile = (key: string) => {
+    if (holding) return;
     setDeferred(IDLE);
     attach.remove(key);
   };
@@ -1117,7 +1695,7 @@ function Composer(props: {
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      void submit();
+      submit();
     }
   };
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -1159,6 +1737,8 @@ function Composer(props: {
           onKeyDown={onKey}
           rows={2}
           autoFocus={props.autoFocus}
+          readOnly={holding}
+          aria-busy={holding || undefined}
         />
         <div className="bar">
           <AttachButton onPick={addFiles} />
@@ -1175,7 +1755,67 @@ function Composer(props: {
               </button>
             </span>
           )}
-          {deferred.hint === "busy" && props.busy && (
+          {heldOne && (
+            <span className="muted small" role="status" data-testid="queued-send">
+              대화를 불러오는 중이에요. 불러오면 바로 보낼게요: “{heldOne.text.slice(0, 30)}
+              {heldOne.text.length > 30 ? "…" : ""}”{" "}
+              <button
+                type="button"
+                className="ghost small"
+                // Not sent: back into the composer (nothing to say about it).
+                onClick={() => outbox.fail(heldOne.key, "refused", "", null)}
+              >
+                취소
+              </button>
+            </span>
+          )}
+          {isMaybeAsked(text, attach.ready) && (
+            <span className="error small" role="alert" data-testid="research-maybe-asked">
+              깊이 조사 질문으로 보냈는지 확인하지 못했어요 — 그대로는 다시 보내지 않아요.{" "}
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => void navigator.clipboard.writeText(text).catch(() => undefined)}
+              >
+                복사
+              </button>{" "}
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => {
+                  // Thrown away by the user: the question, and the messages it took (the tray's rows) — together.
+                  for (const k of maybeAsked?.keys ?? []) outbox.remove(k);
+                  setMaybeAsked(null);
+                  setError(null);
+                  setText("");
+                  attach.sent([...attach.ready]);
+                }}
+              >
+                버리기
+              </button>
+            </span>
+          )}
+          {back && (
+            <span className="error small" role="alert" data-testid="send-refused">
+              보내지 못했어요 — {back.error}{" "}
+              <button
+                type="button"
+                className="ghost small"
+                disabled={!eligible}
+                title={
+                  occupied
+                    ? "입력창(글·첨부)을 비우면 되돌릴 수 있어요"
+                    : !eligible
+                      ? "보내는 중인 요청이 끝나면 되돌릴 수 있어요"
+                      : undefined
+                }
+                onClick={() => void giveBack(back)}
+              >
+                입력창으로
+              </button>
+            </span>
+          )}
+          {deferred.hint === "busy" && (props.busy || sending) && (
             <span className="muted small" role="status" data-testid="busy-hint">
               답변이 끝난 뒤에 보낼 수 있어요.
             </span>
@@ -1216,7 +1856,7 @@ function Composer(props: {
               className="primary"
               disabled={!text.trim() || sending || props.busy || attach.uploading}
               title={attach.uploading ? "파일을 다 올린 뒤에 보낼 수 있어요" : undefined}
-              onClick={() => void submit()}
+              onClick={submit}
             >
               보내기
             </button>

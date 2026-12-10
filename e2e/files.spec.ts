@@ -341,16 +341,10 @@ test("new chat: a file still uploading when the first send moves to the conversa
     const p = new Promise<void>((r) => (open = r));
     return { p, open };
   };
-  const sendHeld = gate();
+  // The move waits until B's upload has started; B goes on only once the page has moved on.
+  const move = await holdNewChatMove(page);
   const bStored = gate();
   const bHeld = gate();
-  // The send's answer waits until B's upload has started; B goes on only once the page has moved on.
-  await page.route(/\/api\/conversations\/[^/]+\/messages$/, async (route) => {
-    if (route.request().method() !== "POST") return route.fallback();
-    const response = await route.fetch();
-    await sendHeld.p;
-    await route.fulfill({ response });
-  });
   await page.route(/\/api\/conversations\/[^/]+\/files$/, async (route) => {
     if (route.request().method() !== "POST" || route.request().headers()["x-file-name"] !== "B.txt")
       return route.fallback();
@@ -369,7 +363,7 @@ test("new chat: a file still uploading when the first send moves to the conversa
     (r) =>
       r.request().method() === "GET" && /\/api\/conversations\/[^/]+\/files$/.test(new URL(r.url()).pathname),
   );
-  sendHeld.open();
+  move.open();
   await expect(page).toHaveURL(/\/c\//, { timeout: MOVE_TIMEOUT });
   await listed;
   await expect(page.getByTestId("user-message").first().getByTestId("file-ref")).toHaveText([/A\.txt/]);
@@ -430,6 +424,32 @@ function gate() {
 const isFiles = (url: string) => /\/api\/conversations\/[^/]+\/files$/.test(new URL(url).pathname);
 
 /**
+ * #308: the new chat moves to its conversation as soon as it is made and its settings changed — before its message's
+ * answer. To keep a file added on the new chat before that move, the move is held: the chip's model is changed after
+ * a file made the conversation, so the send changes the conversation's settings first — held until `open()`.
+ */
+async function holdNewChatMove(page: Page) {
+  const chip = page.locator("#runtime-chip");
+  await expect(chip).toContainText("Claude Code · Opus 5.5");
+  await chip.click();
+  await page
+    .getByRole("dialog", { name: "런타임·모델 선택" })
+    .getByLabel("모델")
+    .selectOption({ label: "Fake Small" });
+  await expect(chip).toContainText("Fake Small");
+  await page.keyboard.press("Escape");
+  const go = gate();
+  let id = "";
+  await page.route(/\/api\/conversations\/[^/]+\/settings$/, async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    id = new URL(route.request().url()).pathname.split("/")[3]!;
+    await go.p;
+    await route.fallback();
+  });
+  return { open: go.open, id: () => id };
+}
+
+/**
  * New chat: A sent while B uploads; B's chip is removed. `bFirst`: B's upload (and its DELETE, held) is done before
  * the page moves; otherwise the page moves first and B finishes there (the review's order).
  *
@@ -446,7 +466,7 @@ async function cancelledDuringMove(page: Page, baseURL: string, bFirst: boolean)
     .getByTestId("file-input")
     .setInputFiles([{ name: "A.txt", mimeType: "text/plain", buffer: Buffer.from("a") }]);
   await expect(chips(page).first()).toHaveAttribute("data-status", "done");
-  const sendHeld = gate();
+  const move = await holdNewChatMove(page);
   const bSeen = gate();
   const bGo = gate();
   const bStored = gate();
@@ -455,15 +475,7 @@ async function cancelledDuringMove(page: Page, baseURL: string, bFirst: boolean)
   const listSeen = gate();
   const listGo = gate();
   let deletes = 0;
-  let conversation = "";
   const lists: number[] = [];
-  await page.route(/\/api\/conversations\/[^/]+\/messages$/, async (route) => {
-    if (route.request().method() !== "POST") return route.fallback();
-    conversation = new URL(route.request().url()).pathname.split("/")[3]!;
-    const response = await route.fetch();
-    await sendHeld.p;
-    await route.fulfill({ response });
-  });
   await page.route(/\/api\/conversations\/[^/]+\/files$/, async (route) => {
     const req = route.request();
     if (req.method() === "GET") {
@@ -493,7 +505,7 @@ async function cancelledDuringMove(page: Page, baseURL: string, bFirst: boolean)
   });
   /** C: uploaded from elsewhere (the page's routes do not see it), left unsent — a chip on the new page. */
   const addC = async () => {
-    const r = await page.request.post(`/api/conversations/${conversation}/files`, {
+    const r = await page.request.post(`/api/conversations/${move.id()}/files`, {
       headers: {
         ...csrf(baseURL),
         "content-type": "application/octet-stream",
@@ -514,16 +526,17 @@ async function cancelledDuringMove(page: Page, baseURL: string, bFirst: boolean)
     .getByTestId("file-input")
     .setInputFiles([{ name: "B.txt", mimeType: "text/plain", buffer: Buffer.from("b") }]);
   await bSeen.p;
-  await chips(page).filter({ hasText: "B.txt" }).getByRole("button", { name: /빼기/ }).click();
+  // Still uploading: named by its type only until the server names it (#308 review).
+  await chips(page).filter({ hasText: "TXT 파일" }).getByRole("button", { name: /빼기/ }).click();
   await delSeen.p; // the cancel went out at the click, and is held
-  expect(conversation).not.toBe("");
+  await expect.poll(() => move.id()).not.toBe("");
   if (bFirst) {
     // B is stored and its DELETE is on its way (held) before the page moves: the new page's first list has B.
     bGo.open();
     await bStored.p;
     await bAnswered;
   }
-  sendHeld.open();
+  move.open();
   await expect(page).toHaveURL(/\/c\//, { timeout: MOVE_TIMEOUT });
   // The new page asked for its list.
   await listSeen.p;
@@ -590,6 +603,9 @@ test("a send refused for a file that is gone drops that chip; the next send goes
   await page.getByRole("button", { name: "보내기" }).click();
   await expect(page.getByRole("alert").filter({ hasText: "첨부 파일을 찾지 못했어요" })).toBeVisible();
   await expect(chips(page)).toHaveCount(0);
+  // #308: the composer emptied at Enter; the refusal gives the text back (the missing file is named).
+  await expect(page.getByLabel("메시지 입력")).toHaveValue("첫 시도");
+  await expect(page.getByRole("alert").filter({ hasText: "빠진 파일: 곧사라짐.txt" })).toBeVisible();
   await page.getByRole("button", { name: "보내기" }).click();
   await expect(page.getByTestId("user-message").filter({ hasText: "첫 시도" })).toHaveCount(1);
 });
@@ -603,20 +619,12 @@ test("review order 6: B stored, its answer held, the new page lists it, the next
     .getByTestId("file-input")
     .setInputFiles([{ name: "A.txt", mimeType: "text/plain", buffer: Buffer.from("a") }]);
   await expect(chips(page).first()).toHaveAttribute("data-status", "done");
-  const sendHeld = gate();
+  const move = await holdNewChatMove(page);
   const bStored = gate();
   const bAnswer = gate();
   const cancelSeen = gate();
   const cancelGo = gate();
-  let first = true;
   const lists: number[] = [];
-  await page.route(/\/api\/conversations\/[^/]+\/messages$/, async (route) => {
-    if (route.request().method() !== "POST" || !first) return route.fallback();
-    first = false;
-    const response = await route.fetch();
-    await sendHeld.p;
-    await route.fulfill({ response });
-  });
   await page.route(/\/api\/conversations\/[^/]+\/files$/, async (route) => {
     const req = route.request();
     if (req.method() === "GET") {
@@ -643,10 +651,11 @@ test("review order 6: B stored, its answer held, the new page lists it, the next
     .getByTestId("file-input")
     .setInputFiles([{ name: "B.txt", mimeType: "text/plain", buffer: Buffer.from("b") }]);
   await bStored.p;
-  await chips(page).filter({ hasText: "B.txt" }).getByRole("button", { name: /빼기/ }).click();
+  // Still uploading: named by its type only until the server names it (#308 review).
+  await chips(page).filter({ hasText: "TXT 파일" }).getByRole("button", { name: /빼기/ }).click();
   await cancelSeen.p;
   const listed = page.waitForResponse((r) => r.request().method() === "GET" && isFiles(r.url()));
-  sendHeld.open();
+  move.open();
   await expect(page).toHaveURL(/\/c\//, { timeout: MOVE_TIMEOUT });
   await listed;
   // The new page's list has B (stored, cancel not through yet) — no chip for it.

@@ -58,9 +58,11 @@ export function restoreChips(
   seen: Set<string>,
   register: (chips: Attachment[]) => void,
   watch: (key: string, fileId: string) => void,
+  /** #308: files of a message on its way (not attached yet on the server) — never offered to be sent again. */
+  held: ReadonlySet<string> = new Set(),
 ): Attachment[] {
   const back = existing.filter(
-    (f) => f.messageId === null && !seen.has(f.id) && !discarded.has(discardKey(f)),
+    (f) => f.messageId === null && !seen.has(f.id) && !discarded.has(discardKey(f)) && !held.has(f.id),
   );
   const out = back.map((f): Attachment => ({
     key: `a${++seq}`,
@@ -81,15 +83,22 @@ export function restoreChips(
  * `existing`: the conversation's files on the server (sent ones count towards the 20 too). Unsent ones — uploaded
  * before a reload or on another device — come back as chips, so they can be sent or removed (review #102).
  */
-export function useAttachments(conversation: () => Promise<string>, existing: readonly UploadedFile[]) {
+export function useAttachments(
+  conversation: () => Promise<string>,
+  existing: readonly UploadedFile[],
+  /** #308: the files of messages on their way (`Outbox.heldFiles`). */
+  held?: () => ReadonlySet<string>,
+  /** #308: chips the new chat hands over when it moves to its conversation (its uploaded, unsent files). */
+  initial?: readonly Attachment[],
+) {
   const qc = useQueryClient();
-  const [items, setItems] = useState<Attachment[]>([]);
+  const [items, setItems] = useState<Attachment[]>(() => [...(initial ?? [])]);
   const itemsRef = useRef(items);
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
   /** Server files this composer has shown or removed: never brought back again (a removed or sent one). */
-  const seen = useRef(new Set<string>());
+  const seen = useRef(new Set<string>((initial ?? []).flatMap((a) => (a.file ? [a.file.id] : []))));
   /** Server files deleted from here: no longer counted, even before the server list is fetched again. */
   const gone = useRef(new Set<string>());
   /** Chips removed while their upload was still under way, with their cancel request. */
@@ -115,6 +124,15 @@ export function useAttachments(conversation: () => Promise<string>, existing: re
       if (notice && alive.current) patch(key, { notice });
     });
   }, []);
+  const heldRef = useRef(held);
+  useEffect(() => {
+    heldRef.current = held;
+  }, [held]);
+  // Chips handed over by the new chat: their extraction is looked at here too (a notice may come after the move).
+  const [handed] = useState(() => [...(initial ?? [])]);
+  useEffect(() => {
+    for (const a of handed) if (a.file) watch(a.key, a.file.id);
+  }, [handed, watch]);
   useEffect(() => {
     restoreChips(
       existing,
@@ -124,6 +142,7 @@ export function useAttachments(conversation: () => Promise<string>, existing: re
         setItems((xs) => [...restored, ...xs]);
       },
       watch,
+      heldRef.current?.(),
     );
   }, [existing, watch]);
 
@@ -173,7 +192,8 @@ export function useAttachments(conversation: () => Promise<string>, existing: re
             // its conversation while this upload ran), the composer there shows the file as an unsent chip
             // (review #102 4차). This one has it in `seen` and does not add it twice.
             void qc.invalidateQueries({ queryKey: ["files", id] });
-            patch(a.key, { status: "done", file: uploaded });
+            // Named as the server names it from now on (it masks known secrets in file names).
+            patch(a.key, { status: "done", file: uploaded, name: uploaded.name });
             watch(a.key, uploaded.id);
           } catch (e) {
             // Cancelled (the server answers `upload_cancelled`) or failed after the chip went: nothing to show.
@@ -216,6 +236,23 @@ export function useAttachments(conversation: () => Promise<string>, existing: re
     setItems((xs) => xs.filter((x) => !(x.file && went.has(x.file.id))));
   }, []);
   /**
+   * #308: chips of a send the server refused come back (before the ones added since; named as the server names
+   * them); a file already shown is not added twice.
+   */
+  const restore = useCallback(
+    (back: readonly Attachment[]) => {
+      const have = new Set(itemsRef.current.flatMap((x) => (x.file ? [x.file.id] : [])));
+      const add = back.filter((a) => a.file && !have.has(a.file.id));
+      if (!add.length) return;
+      for (const a of add) seen.current.add(a.file!.id);
+      itemsRef.current = [...add, ...itemsRef.current];
+      setItems((xs) => [...add, ...xs]);
+      // Its extraction may have ended while it was away (in the message): looked at again, as for restored chips.
+      for (const a of add) watch(a.key, a.file!.id);
+    },
+    [watch],
+  );
+  /**
    * After a send was refused for its files (`invalid_attachment`): the server's list decides — chips whose file is
    * gone or already sent are dropped, so the next send goes through (review #102 5차).
    */
@@ -231,7 +268,17 @@ export function useAttachments(conversation: () => Promise<string>, existing: re
   const ready = items.flatMap((x) =>
     x.status === "done" && x.file && !discarded.has(discardKey(x.file)) ? [x.file.id] : [],
   );
-  return { items, add, remove, sent, reconcile, uploading, ready };
+  return { items, add, remove, sent, restore, reconcile, uploading, ready };
+}
+
+/**
+ * What a chip is called on screen: the server's name once it has the file (it masks known secrets in file names);
+ * before that — uploading, or refused before upload — only its type, never the name as picked (#308 review).
+ */
+export function chipName(a: Attachment): string {
+  if (a.file) return a.file.name;
+  const kind = fileKindOf(a.name);
+  return kind ? `${kind.toUpperCase()} 파일` : "파일";
 }
 
 export function AttachmentChips({
@@ -250,10 +297,10 @@ export function AttachmentChips({
           className={`chip attach ${a.status}`}
           data-testid="attachment"
           data-status={a.status}
-          title={a.error ?? a.notice ?? a.name}
+          title={a.error ?? a.notice ?? chipName(a)}
         >
           <span aria-hidden>{a.status === "uploading" ? "⏳" : a.status === "failed" ? "⚠️" : "📎"}</span>
-          <span className="attach-name">{a.name}</span>
+          <span className="attach-name">{chipName(a)}</span>
           <span className="muted">
             {a.status === "uploading" ? "올리는 중…" : a.status === "failed" ? "실패" : sizeText(a.bytes)}
           </span>
@@ -270,7 +317,7 @@ export function AttachmentChips({
           <button
             type="button"
             className="ghost small"
-            aria-label={`${a.name} 빼기`}
+            aria-label={`${chipName(a)} 빼기`}
             onClick={() => onRemove(a.key)}
           >
             ✕

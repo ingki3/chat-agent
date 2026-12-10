@@ -39,6 +39,7 @@ import {
   ChatSettings,
   ConsumeFallbackNoticeResponse,
   CreateUserResponse,
+  ACCOUNT_HEADER,
   CSRF_HEADER,
   Message,
   Notification,
@@ -144,6 +145,13 @@ import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
 
 const enc = encodeURIComponent;
 
+/** #308: the account a write is decided for (the server refuses it in another account's session). */
+const accountHeader = (account: string | undefined): Record<string, string> =>
+  account ? { [ACCOUNT_HEADER]: account } : {};
+
+/** A send's answer always has the user message it wrote (#308: the composer shows it from this answer). */
+const SendResponse = StartRunResponse.extend({ message: Message });
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -208,6 +216,11 @@ const errorField = (body: unknown): string | undefined => {
 
 /** Called when a request finds the session gone (401) — the app re-checks login and shows the login screen. */
 let onUnauthenticated: () => void = () => {};
+/** #308: the account a refused write was made for (`account_mismatch`): that account's screens lock at once. */
+let onAccountMismatch: (account: string | undefined) => void = () => {};
+export const setAccountMismatchHandler = (fn: (account: string | undefined) => void) => {
+  onAccountMismatch = fn;
+};
 export const setUnauthenticatedHandler = (fn: () => void) => {
   onUnauthenticated = fn;
 };
@@ -320,6 +333,11 @@ async function ask(
     const error = unreadable ? undefined : errorField(json);
     if (error && OUTER_AUTH.has(error)) reauthenticateOuter();
     else if (res.status === 401 && !url.startsWith("/api/auth/")) onUnauthenticated();
+    // #308: this session is another account's now: who is signed in is read again (nothing was written).
+    else if (error === "account_mismatch") {
+      onAccountMismatch(headers[ACCOUNT_HEADER]);
+      onUnauthenticated();
+    }
     throw new ApiError(res.status, error ?? "unknown", unreadable ? {} : json);
   }
   if (unreadable) throw new ResponseReadError("json", build, { cause: unreadable });
@@ -617,11 +635,18 @@ export const conversations = {
   },
   get: async (id: string) => read(Conversation, await ask("GET", `/api/conversations/${enc(id)}`)),
   /** Starts on the defaults (FR-12.6 fallback by the server); `settings` = a chip choice made before sending. */
-  create: async (settings?: ChangeSettingsRequest) =>
-    read(Conversation, await ask("POST", "/api/conversations", settings ? { settings } : {})),
+  /** `account`: the account the page makes it for (#308) — another session's is refused, nothing made. */
+  create: async (settings?: ChangeSettingsRequest, account?: string) =>
+    read(
+      Conversation,
+      await ask("POST", "/api/conversations", settings ? { settings } : {}, accountHeader(account)),
+    ),
   /** The chip (#19): from the next message on. */
-  changeSettings: async (id: string, change: ChangeSettingsRequest) =>
-    read(Conversation, await ask("PUT", `/api/conversations/${enc(id)}/settings`, change)),
+  changeSettings: async (id: string, change: ChangeSettingsRequest, account?: string) =>
+    read(
+      Conversation,
+      await ask("PUT", `/api/conversations/${enc(id)}/settings`, change, accountHeader(account)),
+    ),
   /** Takes the fallback notice (#19): non-null only for the one caller that got it. */
   consumeFallbackNotice: async (id: string) =>
     read(
@@ -660,14 +685,22 @@ export const conversations = {
    * `choice`: runtime / model / connection for this reply (#17, #19); none = the defaults. `fileIds`: uploaded,
    * unsent files of this conversation that go with the message (#22).
    */
-  send: async (id: string, text: string, choice: RunChoice = {}, fileIds: string[] = []) =>
+  send: async (
+    id: string,
+    text: string,
+    choice: RunChoice = {},
+    fileIds: string[] = [],
+    key = newKey(),
+    account?: string,
+  ) =>
     read(
-      StartRunResponse,
+      SendResponse,
       await ask(
         "POST",
         `/api/conversations/${enc(id)}/messages`,
         { ...choice, text, ...(fileIds.length ? { fileIds } : {}) },
-        { "Idempotency-Key": newKey() },
+        // #308: the composer's send brings its own key (the same one on "다시 보내기"), and the account it is for.
+        { "Idempotency-Key": key, ...accountHeader(account) },
       ),
     ),
   /** "수정 후 다시 보내기": replaces a user message (and everything after it) and starts a new reply. */
@@ -852,6 +885,7 @@ const MESSAGES: Record<string, string> = {
   invalid_request: "입력값을 확인하세요.",
   csrf: "요청이 거부됐어요. 페이지를 새로 고친 뒤 다시 시도하세요.",
   run_in_progress: "아직 답하는 중이에요. 끝나거나 멈춘 뒤에 보내세요.",
+  account_mismatch: "이 브라우저의 로그인 계정이 바뀌었어요. 보내지 않았어요 — 로그인을 다시 확인할게요.",
   not_found: "찾을 수 없어요.",
   invalid_secret: "키 형식이 맞지 않아요. 복사한 값을 다시 확인하세요.",
   subscription_not_allowed: "이 계정에서는 이 구독을 연결할 수 없어요.",
