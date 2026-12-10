@@ -207,7 +207,10 @@ function ChartFrame({
   const ok = r.confirmed && !!spec;
   // A new frame whenever the version's content hash or title changes as confirmed (compared in memory; nothing of
   // them goes into the address — the original is `no-store`); none before the first confirmation.
-  const generation = useGeneration(info ? `${hash}\u0000${info.title}` : "", r.confirmed && !!info);
+  const generation = useGeneration(
+    info ? `${id}:${version}\u0000${hash}\u0000${info.title}` : "",
+    r.confirmed && !!info,
+  );
   useEffect(() => onShown(ok && loaded), [ok, loaded, onShown]);
   useEffect(() => () => onShown(false), [onShown]);
   let body: React.ReactNode;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { isCancelledError, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ARTIFACT_EXPORTS,
   ARTIFACT_HTML_DOWNLOAD,
@@ -16,7 +16,7 @@ import { ShareButton } from "../shares/ShareDialog.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
-import { useGeneration, useRounds } from "../rounds.js";
+import { readFresh, useGeneration, useRounds } from "../rounds.js";
 
 /**
  * The artifact viewer of the `/a/:id` page (#27, #172): the sandboxed frame — or, for markdown and code, the chat's
@@ -267,25 +267,13 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   // Never trusted from the cache (#306 replan RX2): on mount, window focus, the tab shown again and back online, a
   // round cancels any read on its way and reads the detail again; the title and the body show only once the current
   // round's own read succeeded (`confirmed`), so a document or title from before a rescrub is not shown again.
+  // A detail read on its way before this page mounted (a card's, another screen's) may carry what was true before a
+  // rescrub: the first round never takes it (#306 review).
+  const [readBeforeMount] = useState(() => qc.getQueryState(key)?.fetchStatus === "fetching");
   const check = useRounds(
-    async ({ n }) => {
-      // The first round joins the read the page starts as it mounts (one read, not two); any later one cancels a
-      // read on its way — the detail only (`exact`): a body read (markdown, code, a document) is never cancelled.
-      if (n > 1) await qc.cancelQueries({ queryKey: key, exact: true });
-      // A read of this round cancelled by another refetch of the detail (a run's new version, a share's reset): that
-      // refetch started in this round too — wait for it (or read again).
-      for (let k = 0; ; k++)
-        try {
-          return await qc.fetchQuery({
-            queryKey: key,
-            queryFn: () => artifacts.get(id),
-            staleTime: 0,
-            retry: false,
-          });
-        } catch (e) {
-          if (!isCancelledError(e) || k >= 3) throw e;
-        }
-    },
+    // The first round joins the read this page starts as it mounts (one read, not two) unless one was on its way
+    // before; any later round cancels a read on its way and reads again.
+    ({ n }) => readFresh(qc, key, () => artifacts.get(id), n === 1 && !readBeforeMount),
     // Confirmed for this artifact **and version**: another version is a resume round, and nothing confirmed for the
     // one before shows for it, from its first render on (#306 review).
     // An explicit pin (`?v=N`) is the key from the first round on: no round for an unknown version first.
@@ -592,7 +580,9 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
       id={data.id}
       version={version}
       title={v.title}
-      signature={shown ? `${shown.contentHash}\u0000${shown.title}` : ""}
+      // The artifact and version are part of what is confirmed: a restored version with the same title and content is
+      // still another frame, made only once it is confirmed (#306 review).
+      signature={shown ? `${data.id}:${version}\u0000${shown.contentHash}\u0000${shown.title}` : ""}
       confirmed={v.confirmed}
     />
   );

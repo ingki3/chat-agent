@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useReducer, useRef, useState } from "react";
+import { isCancelledError, type QueryClient } from "@tanstack/react-query";
 
 /**
  * Confirmation rounds (#306 replan RX2): what a screen shows from a server read — an answer's finance chart or table,
@@ -267,4 +268,26 @@ export function useRounds<T>(
   }, [on, rounds, el, key]);
   const st = rounds.state(key);
   return { ...st, confirmed: st.confirmed && !hold, next: (kind?: RoundKind) => rounds.next(kind, key) };
+}
+
+/**
+ * A round's read of a cached query (#306 review: the artifact page's detail). `join`: the round may take the read the
+ * screen itself started as it mounted (one read on a cold cache, not two) — only when no read was on its way before
+ * the screen mounted, which could carry what was true before a rescrub. Otherwise the read on its way is cancelled (that
+ * query only, `exact`) and a fresh one sent. A read cancelled meanwhile by another refetch of the same query (started
+ * in this round too) is waited for, or read again.
+ */
+export async function readFresh<T>(
+  qc: QueryClient,
+  queryKey: readonly unknown[],
+  queryFn: () => Promise<T>,
+  join: boolean,
+): Promise<T> {
+  if (!join) await qc.cancelQueries({ queryKey, exact: true });
+  for (let k = 0; ; k++)
+    try {
+      return await qc.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false });
+    } catch (e) {
+      if (!isCancelledError(e) || k >= 3) throw e;
+    }
 }

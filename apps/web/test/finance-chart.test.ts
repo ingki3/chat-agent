@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
 import { autoShowRef, chartFrameHeight, chartOf, isChartReady } from "../src/chat/finance-chart.js";
-import { Rounds, backIntoView, countingFetch, nextGeneration } from "../src/rounds.js";
+import { Rounds, backIntoView, countingFetch, nextGeneration, readFresh } from "../src/rounds.js";
 
 /**
  * The finance chart in an answer (#306): the table part names the chart `finance_chart` made (ids only); the screen
@@ -372,5 +372,63 @@ describe("resume and continuous rounds (stale-while-revalidate for continuous vi
     const { r } = setup();
     r.next("continuous");
     expect(r.state()).toMatchObject({ confirmed: false, data: undefined });
+  });
+});
+
+describe("the artifact page's first read of the detail (#306 review)", () => {
+  it("a read on its way before the page mounted is never taken: cancelled, read again, the title from the fresh answer", async () => {
+    const qc = new QueryClient();
+    const key = ["artifact", "a1"];
+    let release!: (v: { title: string }) => void;
+    // Another screen's read, started before the page: it would bring the title from before a rescrub.
+    void qc
+      .fetchQuery({ queryKey: key, queryFn: () => new Promise<{ title: string }>((r) => (release = r)) })
+      .catch(() => {});
+    let fresh = 0;
+    const got = await readFresh(
+      qc,
+      key,
+      async () => {
+        fresh++;
+        return { title: "[숨김]" };
+      },
+      false, // a read was on its way before the page mounted
+    );
+    release({ title: "옛 제목" });
+    expect(fresh).toBe(1);
+    expect(got.title).toBe("[숨김]");
+    expect(qc.getQueryData<{ title: string }>(key)?.title).toBe("[숨김]");
+    qc.clear();
+  });
+
+  it("a cold cache: the page's own mount read is the round's — one read only", async () => {
+    const qc = new QueryClient();
+    const key = ["artifact", "a2"];
+    let reads = 0;
+    const read = async () => {
+      reads++;
+      await new Promise((r) => setTimeout(r, 1));
+      return { title: "제목" };
+    };
+    // The page's useQuery starts its read as it mounts; the first round joins it.
+    void qc.fetchQuery({ queryKey: key, queryFn: read });
+    const got = await readFresh(qc, key, read, true);
+    expect(reads).toBe(1);
+    expect(got.title).toBe("제목");
+    // Nothing on its way at all: still one read.
+    const qc2 = new QueryClient();
+    let reads2 = 0;
+    await readFresh(
+      qc2,
+      ["artifact", "a3"],
+      async () => {
+        reads2++;
+        return { title: "x" };
+      },
+      true,
+    );
+    expect(reads2).toBe(1);
+    qc.clear();
+    qc2.clear();
   });
 });
