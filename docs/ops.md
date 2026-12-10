@@ -663,7 +663,7 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 
 **저장**
 - 대화 파일 하나(`web-image-<UTC>.png|jpg`, 답 메시지에 연결)로 저장한다. 대화 파일 20자리 중 하나를 쓴다(`web_image_file_limit`).
-- 같은 트랜잭션에서 `web_images` 표(마이그레이션 0044)에 한 줄을 쓴다: 답 안 그림 번호, 캡션(모델이 쓴 말), 출처 페이지 주소, 표시 도메인(그 주소의 호스트), 크기. 원본 이미지 주소는 어디에도 저장하지 않는다. 캡션·도메인·페이지 주소는 쓸 때와 비밀 재가림 때 가려진다.
+- 같은 트랜잭션에서 `web_images` 표(마이그레이션 0045)에 한 줄을 쓴다: 답 안 그림 번호, 캡션(모델이 쓴 말), 출처 페이지 주소, 표시 도메인(그 주소의 호스트), 크기. 원본 이미지 주소는 어디에도 저장하지 않는다. 캡션·도메인·페이지 주소는 쓸 때와 비밀 재가림 때 가려진다.
 - 이 줄이 **웹 이미지 표식**이다.
   - `image_generate`의 `referenceFileIds`에 넣으면 `media_reference_invalid`로 거부된다(확정 4). 외부 생성 모델로 다시 나가지 않는다.
   - `doc_create`의 그림(`doc_image_unsupported`), `compose_video`의 입력(`compose_input_kind`), `python_run`의 파일(`python_file_not_found`)로도 쓸 수 없다. 표식 없는 파생 파일(문서·영상·계산 결과)로 청소년 차단을 우회하지 못하게 하려는 것이다.
