@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { SERVICE_NAME, type AuthState } from "@agentlee/shared";
-import { access, auth, errorText, setUnauthenticatedHandler } from "./api.js";
+import { access, auth, errorText, setAccountMismatchHandler, setUnauthenticatedHandler } from "./api.js";
 import { AccessLogin, AdminEmailConfirm, Card, ChangePassword, Login, Setup } from "./auth-screens.js";
 import { AdminPage } from "./pages/AdminPage.js";
 import { ArtifactPage } from "./pages/ArtifactPage.js";
@@ -85,7 +85,7 @@ function ArtifactRoute() {
 
 function AuthGate() {
   const qc = useQueryClient();
-  const { data, isError, error } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
+  const { data, isError, error, dataUpdatedAt } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
   useNotificationOpen();
   const set = (s: AuthState) => {
     qc.setQueryData(AUTH_KEY, s);
@@ -115,6 +115,7 @@ function AuthGate() {
       key={data.user.id}
       account={data.user.id}
       locked={isError}
+      authAt={dataUpdatedAt}
       lockScreen={
         <div
           className="auth-lock"
@@ -124,7 +125,11 @@ function AuthGate() {
           data-testid="auth-lock"
         >
           <Card title={SERVICE_NAME}>
-            <p>{errorText(error)}</p>
+            <p>
+              {isError
+                ? errorText(error)
+                : "이 브라우저의 로그인 계정이 바뀌었어요. 누구인지 확인하는 중이에요…"}
+            </p>
             <button type="button" autoFocus onClick={() => void qc.invalidateQueries({ queryKey: AUTH_KEY })}>
               다시 확인
             </button>
@@ -181,6 +186,7 @@ function OuterLogin({ state, onDone }: { state: AuthState; onDone: (s: AuthState
 
 function AccountData({
   account,
+  authAt,
   children,
   locked,
   lockScreen,
@@ -189,6 +195,8 @@ function AccountData({
   account: string;
   children: ReactNode;
   locked: boolean;
+  /** When the sign-in was last read (a fresh read of this same account ends a write's `account_mismatch` lock). */
+  authAt: number;
   /** Shown over the account's screens while its sign-in is being checked again (#308). */
   lockScreen: ReactNode;
 }) {
@@ -213,20 +221,31 @@ function AccountData({
   }, [client, outbox]);
   useEffect(() => {
     outbox.setLocked(locked);
-    setAccountLocked(locked);
+  }, [outbox, locked, authAt]);
+  // A write of this account refused for another session's (#308): its screens lock at once — before the sign-in read
+  // says who it is now — and nothing of it comes back into a composer meanwhile.
+  useEffect(() => {
+    setAccountMismatchHandler((claimed) => {
+      if (claimed === account) outbox.mismatch();
+    });
+    return () => setAccountMismatchHandler(() => {});
+  }, [outbox, account]);
+  const shut = useSyncExternalStore(outbox.subscribe, () => outbox.locked);
+  useEffect(() => {
+    setAccountLocked(shut);
     // Open dialogs (`showModal`, on top of everything — a public link's one-time address among them) close: nothing
     // of the account stays readable or usable while it is not known to be this one.
-    if (locked) for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
-  }, [outbox, locked]);
+    if (shut) for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
+  }, [shut]);
   return (
     <QueryClientProvider client={client}>
       <OutboxContext.Provider value={outbox}>
         {/* Locked: the screens stay mounted (their messages on their way are kept) but cannot be reached — no focus,
             no clicks, nothing read out; only the lock screen can. */}
-        <div className="account-frame" inert={locked} aria-hidden={locked || undefined}>
+        <div className="account-frame" inert={shut} aria-hidden={shut || undefined}>
           {children}
         </div>
-        {locked && lockScreen}
+        {shut && lockScreen}
       </OutboxContext.Provider>
     </QueryClientProvider>
   );

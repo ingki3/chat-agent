@@ -447,6 +447,21 @@ describe("a deleted conversation", () => {
   });
 });
 
+describe("held before the owner is known", () => {
+  it("not shown, not sent; a deleted conversation gives it back as refused; sent like any entry once released", async () => {
+    const o = new Outbox();
+    o.add(entry("k-h"), true);
+    expect(o.get("k-h")?.state).toBe("held");
+    expect(pendingOf(o.snapshot(), () => true, [])).toEqual([]);
+    o.targetGone("c1");
+    expect(o.get("k-h")).toMatchObject({ state: "refused", gone: true });
+    o.add(entry("k-2"), true);
+    const post = vi.fn(async () => result(msg("m-2")));
+    expect(await dispatchSend(o, "k-2", { post, accepted: () => {} })).toBe("sent");
+    expect(post).toHaveBeenCalledOnce();
+  });
+});
+
 describe("the sign-in checked again", () => {
   it("every write waits while locked: the same account goes on, a closed store writes nothing", async () => {
     const o = new Outbox();
@@ -474,6 +489,15 @@ describe("the sign-in checked again", () => {
     o2.setLocked(false);
     expect(await p).toBe("sent");
     expect(post).toHaveBeenCalledOnce();
+  });
+
+  it("a write refused for another account locks at once; a fresh read of this same account unlocks", () => {
+    const o = new Outbox("u-son");
+    expect(o.locked).toBe(false);
+    o.mismatch();
+    expect(o.locked).toBe(true);
+    o.setLocked(false);
+    expect(o.locked).toBe(false);
   });
 
   it("locking keeps every entry; only closing drops them", () => {

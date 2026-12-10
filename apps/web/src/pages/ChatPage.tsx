@@ -102,7 +102,6 @@ const handoverOf = (state: unknown): Handover | undefined => {
   return h && typeof h.text === "string" && Array.isArray(h.chips) ? h : undefined;
 };
 
-const LOADING_TEXT = "대화를 불러오는 중이에요. 잠시 뒤에 보내 주세요.";
 const LOCKED_TEXT = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
 const CHECK_FILES_TEXT = "첨부 파일을 확인하지 못했어요. '입력창으로'를 눌러 다시 확인해 주세요.";
 const FULL_TEXT = "보내지 못한 메시지가 너무 많아요. 위의 메시지를 먼저 정리해 주세요.";
@@ -337,9 +336,6 @@ export function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const tookHandover = useCallback(() => setHandedOver(undefined), []);
-  // An Enter before the owner was known (#308): kept here — the composer may go and come back (the read failing,
-  // then answering) — and sent once the owner is known.
-  const [held, setHeld] = useState<Handover | null>(null);
   // Deleted (its read answers 404): what was sent to it is the new chat's to take care of (#308).
   // Only the server's own answer says so (a proxy's 404 page is not a deleted conversation).
   const missing =
@@ -382,6 +378,20 @@ export function ChatPage() {
     },
     [outbox, qc, toBottom],
   );
+  // Held before the owner was known (#308, kept in the account's outbox — it outlives a composer the read's failure
+  // took away): sent once the owner is known; a reader of a shared conversation cannot send (refused, given back).
+  const heldHere = outgoing.flatMap((e) => (e.target === id && e.state === "held" ? [e.key] : [])).join(",");
+  const owner = conv.data ? conv.data.owned === true : null;
+  useEffect(() => {
+    if (owner === null || !heldHere) return;
+    const t = setTimeout(() => {
+      for (const key of heldHere.split(",")) {
+        if (owner) void go(key);
+        else outbox.fail(key, "refused", errorText(new ApiError(403, "forbidden")), "forbidden");
+      }
+    }, 0);
+    return () => clearTimeout(t);
+  }, [owner, heldHere, go, outbox]);
   // "다이어그램 고치기" (#182): the fix request goes as a new message of this conversation, like the composer's
   // send — only while no run is in progress.
   const fixDiagram = useMemo<DiagramFix>(
@@ -706,11 +716,10 @@ export function ChatPage() {
         busy={busy}
         finishing={finishing}
         onSend={send}
-        outgoing={conv.data?.owned === true ? { target: id, draft: null, go } : undefined}
+        // Before the owner is known too: an Enter then is held in the account's outbox (sent once it is known).
+        outgoing={!conv.data || conv.data.owned === true ? { target: id, draft: null, go } : undefined}
         ownerUnknown={!conv.data}
-        held={held}
-        onHold={setHeld}
-        initial={handedOver ?? held ?? undefined}
+        initial={handedOver}
         onInitialTaken={tookHandover}
         onStop={lost ? undefined : stop}
         chip={
@@ -900,21 +909,46 @@ export function NewChatPage() {
       e.draft === draft || (e.target === null && e.draft !== null && !outbox.isScreenOpen(e.draft)) || e.gone,
     [draft, outbox],
   );
-  // Refused messages still waiting for a conversation this tab may never open again: is it still there? Deleted
-  // (the server's 404 `not_found`) — they come back here (#308).
-  const refusedTargets = [
-    ...new Set(outgoing.flatMap((e) => (e.state === "refused" && !e.gone && e.target ? [e.target] : []))),
+  // Messages not settled (refused, unknown) waiting on a conversation this tab may never open again: is it still
+  // there? Looked at when this screen opens, when the tab comes back into view and when the conversation list is read
+  // again (a failed look is tried again then too). Deleted (the server's 404 `not_found`): they come here (#308).
+  const waitingTargets = [
+    ...new Set(
+      outgoing.flatMap((e) =>
+        (e.state === "refused" || e.state === "unknown") && !e.gone && !e.confirmed && e.target
+          ? [e.target]
+          : [],
+      ),
+    ),
   ].join(",");
-  const checkedTargets = useRef(new Set<string>());
+  const [lookAgain, setLookAgain] = useState(0);
   useEffect(() => {
-    for (const t of refusedTargets ? refusedTargets.split(",") : []) {
-      if (checkedTargets.current.has(t)) continue;
-      checkedTargets.current.add(t);
+    const again = () => {
+      if (document.visibilityState !== "hidden") setLookAgain((n) => n + 1);
+    };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    const stop = qc.getQueryCache().subscribe((ev) => {
+      if (
+        ev.type === "updated" &&
+        ev.action.type === "success" &&
+        ev.query.queryKey[0] === CONVERSATIONS_KEY[0]
+      )
+        again();
+    });
+    return () => {
+      window.removeEventListener("focus", again);
+      document.removeEventListener("visibilitychange", again);
+      stop();
+    };
+  }, [qc]);
+  useEffect(() => {
+    for (const t of waitingTargets ? waitingTargets.split(",") : []) {
       void conversations.get(t).catch((err: unknown) => {
         if (isGone(err)) outbox.targetGone(t);
       });
     }
-  }, [refusedTargets, outbox]);
+  }, [waitingTargets, lookAgain, outbox]);
   // A conversation made here and found deleted: the next send makes a new one.
   const goneTarget = outgoing.find((e) => e.gone)?.target ?? null;
   useEffect(() => {
@@ -1294,9 +1328,6 @@ function Composer(props: {
    * owner's send can keep its one key from the first attempt (#308).
    */
   ownerUnknown?: boolean;
-  /** An Enter made before the owner was known, kept by the conversation page until it can go (#308). */
-  held?: Handover | null;
-  onHold?: (h: Handover | null) => void;
   /** What the new chat handed over as it moved here: the composer starts with it, and says so (`onInitialTaken`). */
   initial?: Handover | undefined;
   onInitialTaken?: () => void;
@@ -1343,9 +1374,12 @@ function Composer(props: {
     !!out && (out.draft !== null ? e.draft === out.draft : e.target === out.target);
   /** One of them on its way, not answered nor in the list yet — read from the store itself, so the guard holds
    * from the very moment a send is decided, whoever decided it (Enter, the button, "다시 보내기", the #141 queue). */
-  const ownSending = () => outbox.snapshot().some((e) => owns(e) && e.state === "sending" && !e.confirmed);
+  const ownSending = () =>
+    outbox.snapshot().some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
   const outgoing = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
-  const sending = waiting || outgoing.some((e) => owns(e) && e.state === "sending" && !e.confirmed);
+  const sending =
+    waiting || outgoing.some((e) => owns(e) && (e.state === "sending" || e.state === "held") && !e.confirmed);
+  const heldOne = outgoing.find((e) => owns(e) && e.state === "held");
   /** Text or chips (uploading ones too) typed since: a refused send never comes back over them. */
   const occupied = !!text.trim() || attach.items.length > 0;
   const occupiedNow = useRef(occupied);
@@ -1389,7 +1423,6 @@ function Composer(props: {
     if (inFlight.current) return;
     // The sign-in is being checked again: nothing new is decided until it is known — whichever way it would go.
     if (outbox.locked) return setError(LOCKED_TEXT);
-    if (props.ownerUnknown) return setError(LOADING_TEXT);
     if (!out) return void sendAndWait(q);
     if (ownSending()) return;
     // Known to be offline: nothing could go — the text stays where it is.
@@ -1397,33 +1430,41 @@ function Composer(props: {
     const fileIds = [...q.fileIds];
     const chips = sentChips(attach.items, fileIds);
     const key = newKey();
-    const kept = outbox.add({
-      key,
-      // The new chat: the conversation its files already belong to (made by an upload) — refused before it is made
-      // again (the chip's preview), the text and those files come back there.
-      target: out.target ?? chips.find((a) => a.file)?.file?.conversationId ?? null,
-      draft: out.draft,
-      text: q.text.trim(),
-      input: q.text,
-      fileIds,
-      attachments: chips,
-    });
+    // Whose conversation it is not known yet: held in the account's outbox — nothing sent, nothing shown in the thread —
+    // and sent by the page once the owner is known (a deleted one: back on the new-chat screen).
+    const hold = !!props.ownerUnknown;
+    const kept = outbox.add(
+      {
+        key,
+        // The new chat: the conversation its files already belong to (made by an upload) — refused before it is made
+        // again (the chip's preview), the text and those files come back there.
+        target: out.target ?? chips.find((a) => a.file)?.file?.conversationId ?? null,
+        draft: out.draft,
+        text: q.text.trim(),
+        input: q.text,
+        fileIds,
+        attachments: chips,
+      },
+      hold,
+    );
     if (!kept) return setError(FULL_TEXT);
     setError(null);
     setText("");
     attach.sent(fileIds);
-    void out.go(key);
+    if (!hold) void out.go(key);
   };
   // A send the server refused (or that failed before its request) comes back: at once if the composer is empty (no
   // text, no chips), else on "입력창으로" once it is — what was typed or attached since is never mixed in (#308).
-  const back = out
-    ? outgoing.find(
-        (e) =>
-          e.state === "refused" &&
-          // Its conversation is gone: never taken here (this screen goes with it) — the new chat does.
-          ((owns(e) && !e.gone) || !!out.takesBack?.(e)),
-      )
-    : undefined;
+  // Locked (the sign-in being checked again, or a write refused for another account): nothing comes back meanwhile.
+  const back =
+    out && !outbox.locked
+      ? outgoing.find(
+          (e) =>
+            e.state === "refused" &&
+            // Its conversation is gone: never taken here (this screen goes with it) — the new chat does.
+            ((owns(e) && !e.gone) || !!out.takesBack?.(e)),
+        )
+      : undefined;
   const restoring = useRef<string | null>(null);
   const giveBack = async (e: Outgoing) => {
     if (restoring.current) return;
@@ -1452,7 +1493,7 @@ function Composer(props: {
         chips = kept;
       }
       // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
-      if (!alive.current || !outbox.get(e.key) || occupiedNow.current) return;
+      if (!alive.current || !outbox.get(e.key) || occupiedNow.current || outbox.locked) return;
       outbox.remove(e.key);
       setDeferred(IDLE);
       setText(e.input);
@@ -1496,28 +1537,12 @@ function Composer(props: {
       busy: props.busy,
       finishing: !!props.finishing,
     });
-    // Whose conversation it is not known yet: the Enter is held by the conversation page (it outlives this composer
-    // if the read fails and comes back) and goes once the owner is known (#308).
-    if (step.send && props.ownerUnknown && props.onHold) {
-      setDeferred(IDLE);
-      return props.onHold({ text: step.send.text, chips: sentChips(attach.items, step.send.fileIds) });
-    }
     setDeferred(step.next);
     if (step.send) deliver(step.send);
   };
-  const { held: heldSend, onHold } = props;
-  const sendHeld = useEffectEvent((h: Handover) => {
-    onHold?.(null);
-    deliver({ text: h.text, fileIds: h.chips.flatMap((c) => (c.file ? [c.file.id] : [])) });
-  });
-  useEffect(() => {
-    if (!heldSend || props.ownerUnknown || outbox.locked) return;
-    // A task of its own (as the #141 queue): sent once, as it was held.
-    const t = setTimeout(() => sendHeld(heldSend), 0);
-    return () => clearTimeout(t);
-  }, [heldSend, props.ownerUnknown, outbox.locked]);
-  // Free again (the run confirmed ended): a queued Enter goes now, as it was — only if the composer still holds it.
-  const ready = !props.busy && !sending && !attach.uploading;
+  // Free again (the run confirmed ended, and the owner known): a queued Enter goes now, as it was — only if the
+  // composer still holds it.
+  const ready = !props.busy && !sending && !attach.uploading && !props.ownerUnknown;
   const onReady = useEffectEvent(() => {
     const step = free(deferred, { text, fileIds: attach.ready });
     setDeferred(step.next);
@@ -1532,12 +1557,10 @@ function Composer(props: {
   // Another file in or out changes what would be sent: a queued Enter is dropped (#141).
   const addFiles = (picked: Iterable<File>) => {
     setDeferred(IDLE);
-    if (heldSend) onHold?.(null);
     attach.add(picked);
   };
   const removeFile = (key: string) => {
     setDeferred(IDLE);
-    if (heldSend) onHold?.(null);
     attach.remove(key);
   };
   const stop = props.onStop
@@ -1587,7 +1610,6 @@ function Composer(props: {
           onChange={(e) => {
             setText(e.target.value);
             setDeferred(IDLE);
-            if (heldSend) onHold?.(null); // changed: what was held is not what would go
           }}
           onKeyDown={onKey}
           rows={2}
@@ -1608,10 +1630,16 @@ function Composer(props: {
               </button>
             </span>
           )}
-          {heldSend && (
+          {heldOne && (
             <span className="muted small" role="status" data-testid="queued-send">
-              대화를 불러오는 중이에요. 불러오면 바로 보낼게요.{" "}
-              <button type="button" className="ghost small" onClick={() => onHold?.(null)}>
+              대화를 불러오는 중이에요. 불러오면 바로 보낼게요: “{heldOne.text.slice(0, 30)}
+              {heldOne.text.length > 30 ? "…" : ""}”{" "}
+              <button
+                type="button"
+                className="ghost small"
+                // Not sent: back into the composer (nothing to say about it).
+                onClick={() => outbox.fail(heldOne.key, "refused", "", null)}
+              >
                 취소
               </button>
             </span>

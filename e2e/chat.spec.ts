@@ -390,7 +390,6 @@ test("a reply that ends while the new conversation's first messages read is on i
   let first: string | undefined;
   let reads = 0;
   let captured = false;
-  let ended: Promise<unknown> | undefined;
   const capturedGate = (() => {
     let open!: () => void;
     const p = new Promise<void>((r) => (open = r));
@@ -411,9 +410,6 @@ test("a reply that ends while the new conversation's first messages read is on i
     captured = true;
     reads++;
     first = replyStatus(body);
-    // The end is waited for from now on, for this conversation only (#308: the new chat's own earlier reads may have
-    // said "no run" before its message was sent) — then the run may end.
-    ended = noRunAnswer(page, new URL(route.request().url()).pathname.split("/")[3]);
     capturedGate.open();
     await releaseGate(page, baseURL!, gate);
     // Released by the next read; without one (the bug), let go late so the stale answer shows.
@@ -427,9 +423,10 @@ test("a reply that ends while the new conversation's first messages read is on i
   await send(page, `/gate ${gate}`);
   await page.waitForURL(/\/c\/[^/]+$/);
   await capturedGate.p;
-  await ended;
   expect(UNFINISHED).toContain(first);
-  expect(reads).toBeGreaterThan(1);
+  // #308: no "no run" answer is taken as the end (the new chat's own reads may say so before its message is sent):
+  // the screen reads the messages again after the end — a new read, not the held one joined…
+  await expect.poll(() => reads, { timeout: 20_000 }).toBeGreaterThan(1);
   // After the screen read that no run is in progress: the saved reply, complete.
   await expect(reply(page)).toHaveAttribute("data-status", "complete");
   await expect(reply(page)).toContainText("끝났어요");

@@ -216,6 +216,11 @@ const errorField = (body: unknown): string | undefined => {
 
 /** Called when a request finds the session gone (401) — the app re-checks login and shows the login screen. */
 let onUnauthenticated: () => void = () => {};
+/** #308: the account a refused write was made for (`account_mismatch`): that account's screens lock at once. */
+let onAccountMismatch: (account: string | undefined) => void = () => {};
+export const setAccountMismatchHandler = (fn: (account: string | undefined) => void) => {
+  onAccountMismatch = fn;
+};
 export const setUnauthenticatedHandler = (fn: () => void) => {
   onUnauthenticated = fn;
 };
@@ -329,7 +334,10 @@ async function ask(
     if (error && OUTER_AUTH.has(error)) reauthenticateOuter();
     else if (res.status === 401 && !url.startsWith("/api/auth/")) onUnauthenticated();
     // #308: this session is another account's now: who is signed in is read again (nothing was written).
-    else if (error === "account_mismatch") onUnauthenticated();
+    else if (error === "account_mismatch") {
+      onAccountMismatch(headers[ACCOUNT_HEADER]);
+      onUnauthenticated();
+    }
     throw new ApiError(res.status, error ?? "unknown", unreadable ? {} : json);
   }
   if (unreadable) throw new ResponseReadError("json", build, { cause: unreadable });

@@ -1387,8 +1387,10 @@ test("before the page knows whose conversation it is, Enter keeps the text and s
   await page.goto(`/c/${c.id}`);
   await box(page).fill("소유 확인 전 글 산딸기");
   await box(page).press("Enter");
+  // Held in the account's outbox (no bubble, no request): the composer is free, the note names what will go.
   await expect(page.getByTestId("queued-send")).toContainText("불러오면 바로 보낼게요");
-  await expect(box(page)).toHaveValue("소유 확인 전 글 산딸기");
+  await expect(page.getByTestId("queued-send")).toContainText("소유 확인 전 글 산딸기");
+  await expect(pendingRows(page)).toHaveCount(0);
   await page.waitForTimeout(300);
   expect(posts).toBe(0);
   go.open();
@@ -1621,10 +1623,14 @@ test("the browser's session changes to another account while a new chat is being
   go.open();
   // Refused before anything is made (the son's write never lands in mom's session); who is signed in is read again.
   await expect.poll(() => answers).toEqual([{ status: 409, error: "account_mismatch" }]);
-  await expect(page.locator(".me"))
-    .toContainText(MOM.name, { timeout: 10_000 })
-    .catch(() => undefined);
-  await page.waitForTimeout(1_000);
+  // At once: the son's screens are locked and his text never comes back into a composer…
+  await expect(box(page)).not.toHaveValue("아들 계정에서 쓴 글 다래");
+  await expect(page.getByText("아들 계정에서 쓴 글 다래")).toHaveCount(0);
+  // …then mom's account is shown — still without it.
+  await expect(page.getByTestId("whoami")).toHaveText(MOM.name, { timeout: 10_000 });
+  await expect(page.getByTestId("auth-lock")).toHaveCount(0);
+  await expect(page.getByText("아들 계정에서 쓴 글 다래")).toHaveCount(0);
+  await expect(box(page)).toHaveValue("");
   expect(messagePosts).toBe(0);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
@@ -1730,5 +1736,64 @@ test("new chat: a link clicked while its conversation is made wins — the late 
   go.open();
   await page.waitForTimeout(1_000);
   await expect(page).toHaveURL(new RegExp(`/c/${other.id}$`));
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("held before the owner was known, and the conversation turns out deleted (404): the new-chat screen gives it back", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const c = await newConversation(page.request, baseURL!, `읽기 전 삭제 ${tag()}`);
+  const go = gate();
+  await page.route(`**/api/conversations/${c.id}`, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    await go.p;
+    await route.fallback();
+  });
+  await page.goto(`/c/${c.id}`);
+  await box(page).fill("읽기 전에 쓴 글 개암");
+  await box(page).press("Enter");
+  await expect(page.getByTestId("queued-send")).toContainText("읽기 전에 쓴 글 개암");
+  expect(
+    (await page.request.delete(`/api/conversations/${c.id}`, { headers: csrf(baseURL!) })).status(),
+  ).toBe(200);
+  go.open();
+  await expect(page.getByText("대화를 열 수 없어요")).toBeVisible();
+  await openNewChat(page, isMobile);
+  await expect(box(page)).toHaveValue("읽기 전에 쓴 글 개암");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("unknown off screen, then its conversation deleted: the new-chat screen finds out — 다시 보내기 → 404 → back", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const other = await newConversation(page.request, baseURL!, `미확인 뒤 피신 ${tag()}`);
+  await page.goto("/");
+  let lose = true;
+  let target = "";
+  await page.route(/\/api\/conversations\/[^/]+\/messages$/, async (route) => {
+    if (route.request().method() !== "POST" || !lose) return route.fallback();
+    lose = false;
+    target = new URL(route.request().url()).pathname.split("/")[3]!;
+    await route.abort("connectionreset"); // never reached the server
+  });
+  await box(page).fill("미확인으로 남을 글 머루");
+  await box(page).press("Enter");
+  await expect(page.getByTestId("send-unknown")).toBeVisible();
+  await openFromSidebar(page, isMobile, other.id);
+  expect(
+    (await page.request.delete(`/api/conversations/${target}`, { headers: csrf(baseURL!) })).status(),
+  ).toBe(200);
+  await openNewChat(page, isMobile);
+  const unknown = page.getByTestId("send-unknown");
+  await expect(unknown).toBeVisible();
+  await unknown.getByRole("button", { name: "다시 보내기" }).click();
+  await expect(box(page)).toHaveValue("미확인으로 남을 글 머루");
+  await expect(pendingRows(page)).toHaveCount(0);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

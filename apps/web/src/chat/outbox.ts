@@ -20,8 +20,10 @@ import type { Attachment } from "./Attachments.js";
  *   and never given back to the composer: the first request may still arrive, so only the same key may go again.
  * - `refused`: the first request was answered that nothing was written (or it failed before the message request): the
  *   composer takes the text and files back.
+ * - `held`: decided before the page knew whose conversation it is — nothing sent, nothing shown in the thread; sent once
+ *   the owner is known (a deleted conversation: back on the new-chat screen, like any refused one).
  */
-export type SendState = "sending" | "unknown" | "refused";
+export type SendState = "sending" | "unknown" | "refused" | "held";
 
 export type Outgoing = {
   /** The send's Idempotency-Key (also its id here). */
@@ -172,8 +174,8 @@ export class Outbox {
     return this.#items.find((e) => e.key === key);
   }
 
-  /** False when it cannot be kept (closed, or full): the composer keeps its text then. */
-  add(e: NewEntry): boolean {
+  /** False when it cannot be kept (closed, or full): the composer keeps its text then. `held`: not to be sent yet. */
+  add(e: NewEntry, held = false): boolean {
     // Accepted ones (waiting only to be replaced by the list) do not count: the cap is for messages not settled.
     if (this.#closed || this.#items.filter((x) => !x.confirmed).length >= OUTBOX_LIMIT) return false;
     this.#set([
@@ -181,7 +183,7 @@ export class Outbox {
       {
         ...e,
         tag: null,
-        state: "sending",
+        state: held ? "held" : "sending",
         uncertain: false,
         gone: false,
         error: null,
@@ -267,7 +269,18 @@ export class Outbox {
     for (const e of hit) if (e.confirmed) this.#tags.delete(e.key);
     this.#set(
       this.#items.flatMap((e) =>
-        e.target !== conversationId ? [e] : e.confirmed ? [] : [{ ...e, gone: true }],
+        e.target !== conversationId
+          ? [e]
+          : e.confirmed
+            ? []
+            : // A held one was never sent: simply given back (on the new-chat screen).
+              [
+                {
+                  ...e,
+                  gone: true,
+                  ...(e.state === "held" ? { state: "refused" as const, error: null } : {}),
+                },
+              ],
       ),
     );
   }
@@ -278,15 +291,28 @@ export class Outbox {
    * closes this store.
    */
   #locked = false;
+  /** A write of this account was refused for another session's (`account_mismatch`): locked until the account is
+   * known again (`setLocked(false)` after a fresh sign-in read, or this store closed with the account). */
+  #mismatch = false;
   #unlocked: (() => void)[] = [];
   get locked() {
-    return this.#locked;
+    return this.#locked || this.#mismatch;
   }
+  mismatch() {
+    if (this.#mismatch) return;
+    this.#mismatch = true;
+    this.#set([...this.#items]);
+  }
+  get mismatched() {
+    return this.#mismatch;
+  }
+  /** The sign-in being checked again (`true`), or known again for this account (`false`: a mismatch is over too). */
   setLocked(locked: boolean) {
-    if (this.#locked === locked) return;
+    const was = this.locked;
     this.#locked = locked;
-    if (!locked) for (const fn of this.#unlocked.splice(0)) fn();
-    this.#set([...this.#items]); // screens read `locked` again
+    if (!locked) this.#mismatch = false;
+    if (!this.locked) for (const fn of this.#unlocked.splice(0)) fn();
+    if (was !== this.locked) this.#set([...this.#items]); // screens read `locked` again
   }
   /**
    * Before every write of a send (making the conversation, its settings, the message): waits while the sign-in is
@@ -294,7 +320,7 @@ export class Outbox {
    * written; the store is closed).
    */
   async ready(): Promise<boolean> {
-    while (this.#locked && !this.#closed) await new Promise<void>((r) => this.#unlocked.push(r));
+    while (this.locked && !this.#closed) await new Promise<void>((r) => this.#unlocked.push(r));
     return !this.#closed;
   }
 
@@ -371,7 +397,11 @@ export function pendingOf(
   rows: readonly Message[] | undefined,
 ): Outgoing[] {
   return items.filter(
-    (e) => mine(e) && e.state !== "refused" && !(rows && (listed(e, rows) || replaced(e, rows))),
+    (e) =>
+      mine(e) &&
+      e.state !== "refused" &&
+      e.state !== "held" &&
+      !(rows && (listed(e, rows) || replaced(e, rows))),
   );
 }
 
