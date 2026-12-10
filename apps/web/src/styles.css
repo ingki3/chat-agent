@@ -462,6 +462,24 @@ h2 {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* #308: the same account's sign-in being checked again — the screens stay (messages on their way are kept), covered. */
+.account-frame {
+  display: contents;
+}
+.auth-lock {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  overflow: auto;
+  background: var(--bg);
+}
+/* #308: a message on its way — shown at once, faded until the server has it. */
+.msg.user.pending .bubble {
+  opacity: 0.65;
+}
+.msg.user.pending .notice {
+  margin-top: 6px;
+}
 .msg .text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

@@ -6,6 +6,7 @@ import {
   MEMORY_TRIMMED_CODE,
   MEMORY_TRIMMED_TEXT,
   redactSecrets,
+  SEND_TAG_PREFIX,
   utf8Bytes,
   type CitationEntry,
   type CitationNotePart,
@@ -188,6 +189,9 @@ const sha256 = (text: string) => crypto.createHash("sha256").update(text).digest
 /** What `runs.idempotency_key` holds: the client's key hashed (it is only ever compared). */
 export const idempotencyHash = (key: string) =>
   "sha256:" + crypto.createHash("sha256").update(key, "utf8").digest("hex");
+
+/** #308: a send's tag in its owner's message list, from the stored hash (`sendTagOfKey` of the key, shared). */
+export const sendTagOfHash = (stored: string) => sha256(SEND_TAG_PREFIX + stored).slice(0, 32);
 
 /**
  * What a runtime is handed, scrubbed again right before it is handed over (round 24): the history and prompt were
@@ -529,6 +533,28 @@ export class RunManager {
       .from(runs)
       .where(and(eq(runs.conversationId, conversationId), inArray(runs.status, ["queued", "running"])))
       .get();
+  }
+
+  /**
+   * #308: the send tag of each of these user messages that a keyed send wrote (its run's stored key hash, hashed
+   * again) — for the owner's message list only, so a list read that comes before the send's answer is matched.
+   */
+  sendTags(conversationId: string, userMessageIds: readonly string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!userMessageIds.length) return out;
+    const rows = this.db
+      .select({ userMessageId: runs.userMessageId, key: runs.idempotencyKey })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.conversationId, conversationId),
+          inArray(runs.userMessageId, [...userMessageIds]),
+          isNotNull(runs.idempotencyKey),
+        ),
+      )
+      .all();
+    for (const r of rows) if (r.userMessageId && r.key) out.set(r.userMessageId, sendTagOfHash(r.key));
+    return out;
   }
 
   /** The run started with this idempotency key (stored as its SHA-256 only, round 27: the key is client text). */

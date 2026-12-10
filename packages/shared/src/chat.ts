@@ -141,8 +141,33 @@ export const Message = z.object({
   /** The earlier version this message replaced (edit / regenerate), if any. */
   replaces: z.string().nullable(),
   createdAt: z.number(),
+  /**
+   * #308: on a user message of the owner's own list only — which send wrote it (`sendTag` of that send's
+   * Idempotency-Key). The sending tab knows it before the send's answer comes, so a list read that arrives first
+   * shows the message once. Never the key itself, never to a shared reader.
+   */
+  sendTag: z.string().optional(),
+  /**
+   * #308: on an edited user message of the owner's own list — the send tags of the versions it replaced (oldest last).
+   * A tab whose send's answer was lost learns from it that the send was written, then edited elsewhere.
+   */
+  replacedSendTags: z.array(z.string()).optional(),
 });
 export type Message = z.infer<typeof Message>;
+
+/**
+ * #308: what `Message.sendTag` is for a send — derived from what the server stores of its key (`sha256:<hex>` of the
+ * key, round 27), hashed again so the list shows neither the key nor the stored value: hex SHA-256 of
+ * `SEND_TAG_PREFIX + "sha256:" + hex SHA-256(key)`, its first 32 characters. Web Crypto (the browser, Node 22).
+ */
+export const SEND_TAG_PREFIX = "send-tag:";
+export async function sendTagOfKey(key: string): Promise<string> {
+  const hex = async (text: string) =>
+    [...new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  return (await hex(`${SEND_TAG_PREFIX}sha256:${await hex(key)}`)).slice(0, 32);
+}
 
 export const ConversationKind = z.enum(["normal", "schedule", "fork", "meeting"]);
 

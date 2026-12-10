@@ -144,6 +144,9 @@ import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
 
 const enc = encodeURIComponent;
 
+/** A send's answer always has the user message it wrote (#308: the composer shows it from this answer). */
+const SendResponse = StartRunResponse.extend({ message: Message });
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -660,14 +663,15 @@ export const conversations = {
    * `choice`: runtime / model / connection for this reply (#17, #19); none = the defaults. `fileIds`: uploaded,
    * unsent files of this conversation that go with the message (#22).
    */
-  send: async (id: string, text: string, choice: RunChoice = {}, fileIds: string[] = []) =>
+  send: async (id: string, text: string, choice: RunChoice = {}, fileIds: string[] = [], key = newKey()) =>
     read(
-      StartRunResponse,
+      SendResponse,
       await ask(
         "POST",
         `/api/conversations/${enc(id)}/messages`,
         { ...choice, text, ...(fileIds.length ? { fileIds } : {}) },
-        { "Idempotency-Key": newKey() },
+        // #308: the composer's send brings its own key (the same one on "다시 보내기").
+        { "Idempotency-Key": key },
       ),
     ),
   /** "수정 후 다시 보내기": replaces a user message (and everything after it) and starts a new reply. */

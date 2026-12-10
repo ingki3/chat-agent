@@ -1,0 +1,134 @@
+import type { QueryClient } from "@tanstack/react-query";
+import type { Message, Run, UploadedFile } from "@agentlee/shared";
+import { ApiError, conversations } from "../api.js";
+import { markReplyStartedHere, markStartedHere } from "../artifacts/ArtifactCard.js";
+import { CONVERSATIONS_KEY } from "../Sidebar.js";
+import { rereadQuery } from "./reread.js";
+import { dispatchSend, followsAnswer, rowOf, type Outbox, type SendRef } from "./outbox.js";
+
+/**
+ * The one way a message of a conversation is sent (#308) — the conversation's composer, "다시 보내기", and the new chat
+ * once its conversation is made: the account's query cache and outbox only, so it goes on whether or not a screen is
+ * still there. What only a screen does (scrolling) stays with the screen.
+ */
+
+/** The files a written message took: no longer unsent in the cached list (never offered again as chips). */
+export function markFilesSent(
+  qc: QueryClient,
+  conversationId: string,
+  fileIds: readonly string[],
+  messageId: string,
+) {
+  if (!fileIds.length) return;
+  const went = new Set(fileIds);
+  const key = ["files", conversationId];
+  const mark = () =>
+    qc.setQueryData<UploadedFile[]>(key, (list) =>
+      list?.map((f) => (went.has(f.id) && f.messageId === null ? { ...f, messageId } : f)),
+    );
+  mark();
+  // A list read sent before this (the files still unsent then) must not land after it: cancelled, read again.
+  void qc.cancelQueries({ queryKey: key }).then(() => {
+    mark();
+    void qc.invalidateQueries({ queryKey: key });
+  });
+}
+
+/**
+ * The answer written with a user message (the same transaction): the same revision, after it, replacing nothing —
+ * never a later regeneration (another tab's), whose run is not this tab's.
+ */
+export function firstReplyOf(own: Message, rows: readonly Message[]): Message | undefined {
+  return rows
+    .filter(
+      (r) => r.role === "assistant" && r.seq > own.seq && r.revision === own.revision && r.replaces === null,
+    )
+    .reduce<Message | undefined>((a, r) => (!a || r.seq < a.seq ? r : a), undefined);
+}
+
+/**
+ * The list of a conversation as read now: the entries it shows (or shows replaced) are done. Their files count as
+ * sent in the cached file list; a run started by one shown before its answer is read again (never taken from a late
+ * answer).
+ */
+export function settleFromList(qc: QueryClient, o: Outbox, conversationId: string, rows: readonly Message[]) {
+  const shown = o.snapshot().flatMap((e) => {
+    if (e.target !== conversationId) return [];
+    // Edited elsewhere: its files went on with the version that replaced it.
+    const row =
+      rowOf(e, rows) ??
+      rows.find(
+        (r) =>
+          (!!e.tag && !!r.replacedSendTags?.includes(e.tag)) ||
+          (!!e.confirmed && r.replaces === e.confirmed.id),
+      );
+    // Its reply: the first answer written with it (the same transaction: same revision, right after it, replacing
+    // nothing — never a later regeneration, another tab's) — this tab's run, before any answer names it (an
+    // artifact it makes opens by itself, as for any send of this tab).
+    const own = rowOf(e, rows);
+    const reply = own ? firstReplyOf(own, rows) : undefined;
+    return row ? [{ fileIds: e.fileIds, row: row.id, reply: reply?.id }] : [];
+  });
+  const done = o.settleListed(conversationId, rows);
+  for (const s of shown) {
+    markFilesSent(qc, conversationId, s.fileIds, s.row);
+    if (s.reply) markReplyStartedHere(s.reply);
+  }
+  if (done.some((e) => !e.confirmed)) void qc.invalidateQueries({ queryKey: ["active-run", conversationId] });
+  return done;
+}
+
+const messagesKey = (id: string) => ["messages", id] as const;
+const watched = (qc: QueryClient, id: string) =>
+  (qc
+    .getQueryCache()
+    .find({ queryKey: messagesKey(id) })
+    ?.getObserversCount() ?? 0) > 0;
+
+export function sendEntry(qc: QueryClient, o: Outbox, key: string) {
+  return dispatchSend(o, key, {
+    post: (e) => conversations.send(e.target!, e.text, {}, [...e.fileIds], e.key),
+    // Its run is followed — unless the list showed the message first (the run was read then), its end was seen
+    // already, or something newer is followed: the run is read again instead.
+    follow: async (r, ref: SendRef) => {
+      const id = ref.target;
+      markStartedHere(r.run.id);
+      markFilesSent(qc, id, ref.fileIds, r.message.id);
+      const shown = !o.get(ref.key);
+      if (!shown && followsAnswer(qc.getQueryData<Run | null>(["active-run", id]), r.run, o.ended)) {
+        o.markStarted(id, r.run.id);
+        // An `active-run` read still in flight would answer from before this run: cancelled first.
+        await qc.cancelQueries({ queryKey: ["active-run", id] });
+        qc.setQueryData(["active-run", id], r.run);
+      } else void qc.invalidateQueries({ queryKey: ["active-run", id] });
+    },
+    accepted: async (_r, ref) => {
+      const id = ref.target;
+      void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+      await rereadQuery(qc, messagesKey(id));
+      void qc.invalidateQueries({ queryKey: ["files", id] });
+      // A list read after the answer, on screen, without it: replaced in another tab meanwhile — not shown again.
+      const q = qc.getQueryCache().find({ queryKey: messagesKey(id) });
+      if (q && q.getObserversCount() > 0 && q.state.status === "success") o.dropConfirmed(ref.key);
+    },
+    // No answer: the list may show it all the same (written after all) — read it again, and the run. With no screen
+    // on it, the list is read here.
+    unknown: (ref) => {
+      const id = ref.target;
+      void qc.invalidateQueries({ queryKey: ["active-run", id] });
+      if (watched(qc, id)) return void rereadQuery(qc, messagesKey(id));
+      void conversations
+        .messages(id)
+        .then((page) => {
+          if (o.closed) return;
+          // Settled off screen: the cached list (fresh, without it) is read again when the conversation opens.
+          if (settleFromList(qc, o, id, page.items).length)
+            void qc.invalidateQueries({ queryKey: messagesKey(id) });
+        })
+        .catch((err: unknown) => {
+          // Its conversation is gone (the server says so): the new chat takes care of it.
+          if (err instanceof ApiError && err.status === 404 && err.code === "not_found") o.targetGone(id);
+        });
+    },
+  });
+}

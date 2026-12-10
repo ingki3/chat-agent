@@ -18,6 +18,7 @@ import { Shell } from "./Shell.js";
 import { FileViewerPage } from "./files/FileViewer.js";
 import { legacyPanelTarget, type ArtifactFrom } from "./artifacts/ArtifactCard.js";
 import { clearAfter } from "./chat/after-run.js";
+import { Outbox, OutboxContext } from "./chat/outbox.js";
 import { watchVisibleBuild } from "./build-version.js";
 import { StaleBuildBanner } from "./StaleBuildBanner.js";
 
@@ -78,9 +79,9 @@ function AuthGate() {
     return () => authChannel?.removeEventListener("message", recheck);
   }, [qc]);
 
-  // A failed re-check must not leave the previous account's screens up.
-  // What failed, as everywhere else: no answer, or one this page cannot read (another build: reload, #262).
-  if (isError) return <Card title={SERVICE_NAME}>{errorText(error)}</Card>;
+  // What failed, as everywhere else: no answer, or one this page cannot read (another build: reload, #262). Never
+  // signed in yet: just that.
+  if (isError && !data?.user) return <Card title={SERVICE_NAME}>{errorText(error)}</Card>;
   if (!data) return <Card title={SERVICE_NAME}>불러오는 중…</Card>;
   if (data.setupRequired) return <Setup state={data} onDone={set} />;
   if (!data.user)
@@ -88,8 +89,29 @@ function AuthGate() {
   if (data.user.mustChangePassword) return <ChangePassword onDone={set} temporary />;
   const isAdmin = data.user.role === "admin";
   return (
-    // Keyed by account: switching accounts throws away every cached list, message and open stream.
-    <AccountData key={data.user.id}>
+    // Keyed by account: switching accounts throws away every cached list, message and open stream. A failed re-check
+    // of the same account (#308) never does: its screens are covered and locked — nothing on them can be used or
+    // read, nothing is sent — but its messages on their way are kept until the account is known again.
+    <AccountData
+      key={data.user.id}
+      locked={isError}
+      lockScreen={
+        <div
+          className="auth-lock"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="로그인 확인"
+          data-testid="auth-lock"
+        >
+          <Card title={SERVICE_NAME}>
+            <p>{errorText(error)}</p>
+            <button type="button" autoFocus onClick={() => void qc.invalidateQueries({ queryKey: AUTH_KEY })}>
+              다시 확인
+            </button>
+          </Card>
+        </div>
+      }
+    >
       <Routes>
         <Route element={<Shell user={data.user} onSignedOut={set} />}>
           <Route index element={<NewChatPage />} />
@@ -137,22 +159,52 @@ function OuterLogin({ state, onDone }: { state: AuthState; onDone: (s: AuthState
   return <AccessLogin state={state} onDone={onDone} />;
 }
 
-function AccountData({ children }: { children: ReactNode }) {
+function AccountData({
+  children,
+  locked,
+  lockScreen,
+}: {
+  children: ReactNode;
+  locked: boolean;
+  /** Shown over the account's screens while its sign-in is being checked again (#308). */
+  lockScreen: ReactNode;
+}) {
   const [client] = useState(
     () =>
       new QueryClient({
         defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true, staleTime: 5_000 } },
       }),
   );
-  useEffect(
-    () => () => {
+  // Messages on their way (#308): this account's only — the text typed is dropped with it, and a late answer of one of
+  // its sends starts nothing more.
+  const [outbox] = useState(() => new Outbox());
+  useEffect(() => {
+    outbox.open();
+    return () => {
       client.clear();
       // Notices kept for the chat screens of this account (#172 review) go with it too.
       clearAfter();
-    },
-    [client],
+      outbox.close();
+    };
+  }, [client, outbox]);
+  useEffect(() => {
+    outbox.setLocked(locked);
+    // Open dialogs (`showModal`, on top of everything — a public link's one-time address among them) close: nothing
+    // of the account stays readable or usable while it is not known to be this one.
+    if (locked) for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
+  }, [outbox, locked]);
+  return (
+    <QueryClientProvider client={client}>
+      <OutboxContext.Provider value={outbox}>
+        {/* Locked: the screens stay mounted (their messages on their way are kept) but cannot be reached — no focus,
+            no clicks, nothing read out; only the lock screen can. */}
+        <div className="account-frame" inert={locked} aria-hidden={locked || undefined}>
+          {children}
+        </div>
+        {locked && lockScreen}
+      </OutboxContext.Provider>
+    </QueryClientProvider>
   );
-  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
 /** One schedule screen per schedule: an edit form never carries over to another one. */

@@ -387,14 +387,21 @@ test("a reply that ends while the new conversation's first messages read is on i
   let held: (() => void) | undefined;
   let first: string | undefined;
   let reads = 0;
+  let captured = false;
   await page.route("**/api/conversations/*/messages*", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
-    if (++reads > 1) {
+    if (captured) {
+      reads++;
       held?.();
       return route.continue();
     }
     const res = await route.fetch();
     const body: unknown = await res.json();
+    // #308: the new chat opens its conversation as soon as it is made — a read from before its message was written
+    // (no reply in it yet) is not the one this test is about.
+    if (replyStatus(body) === undefined) return route.fulfill({ response: res, json: body });
+    captured = true;
+    reads++;
     first = replyStatus(body);
     // Only now may the run end.
     await releaseGate(page, baseURL!, gate);

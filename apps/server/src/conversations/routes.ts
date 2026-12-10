@@ -6,6 +6,7 @@ import {
   EditMessageRequest,
   ListConversationsQuery,
   ListMessagesQuery,
+  type Message,
   RegenerateRequest,
   SendMessageRequest,
   UpdateConversationRequest,
@@ -236,9 +237,38 @@ export function registerConversationRoutes(
         });
       }
       const page = store.messagePage(req.params.id, { before: q.before, limit: q.limit });
+      // #308: the owner's own sends carry their tag (a list read that comes before a send's answer shows it once); an
+      // edited message carries the tags of the versions it replaced (a send whose answer was lost, edited elsewhere).
+      const users = page.items.filter((m) => m.role === "user");
+      const replacedIds = new Map<string, string[]>();
+      for (const m of users) {
+        const ids: string[] = [];
+        for (let cur = m.replaces, i = 0; cur && i < 50; i++) {
+          ids.push(cur);
+          cur = store.message(req.params.id, cur)?.replaces ?? null;
+        }
+        if (ids.length) replacedIds.set(m.id, ids);
+      }
+      const tags = runs.sendTags(req.params.id, [
+        ...users.map((m) => m.id),
+        ...[...replacedIds.values()].flat(),
+      ]);
       // A youth account's own conversation (#307 확정 3, a fork made while it was an adult one): web pictures withheld.
       return reply.header("Cache-Control", "no-store").send({
-        items: page.items.map((m) => withholdWebFigures(toMessage(m), req.ctx.user)),
+        items: page.items.map((m) => {
+          const out: Message = withholdWebFigures(toMessage(m), req.ctx.user);
+          if (m.role !== "user") return out;
+          const tag = tags.get(m.id);
+          const replaced = (replacedIds.get(m.id) ?? []).flatMap((r) => {
+            const t = tags.get(r);
+            return t ? [t] : [];
+          });
+          return {
+            ...out,
+            ...(tag ? { sendTag: tag } : {}),
+            ...(replaced.length ? { replacedSendTags: replaced } : {}),
+          };
+        }),
         nextBefore: page.hasMore ? page.items[0]!.seq : null,
       });
     },

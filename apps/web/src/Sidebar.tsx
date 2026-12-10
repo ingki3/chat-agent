@@ -19,6 +19,7 @@ import { ShareDialog, when } from "./shares/ShareDialog.js";
 import { unsubscribeOnSignOut } from "./push.js";
 import { usageLine } from "./usage-format.js";
 import { takeAfter } from "./chat/after-run.js";
+import { useOutbox } from "./chat/outbox.js";
 
 export const CONVERSATIONS_KEY = ["conversations"] as const;
 
@@ -242,6 +243,7 @@ export function ConvMenu({ c }: { c: Conversation }) {
   const [open, setOpen] = useState(false);
   const [sharing, setSharing] = useState(false);
   const qc = useQueryClient();
+  const outbox = useOutbox();
   const navigate = useNavigate();
   const refresh = () => qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
   const act = useMutation({
@@ -258,6 +260,8 @@ export function ConvMenu({ c }: { c: Conversation }) {
       ) {
         await conversations.remove(c.id);
         takeAfter(c.id); // what its runs left for the chat screen goes with it
+        // Messages sent to it that are still waiting (refused, unknown): the new chat takes care of them (#308).
+        outbox.targetGone(c.id);
         // Leave only if this conversation is still the one on screen (the user may have moved on meanwhile).
         if (window.location.pathname === `/c/${c.id}`) navigate("/", { replace: true });
       }

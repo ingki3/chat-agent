@@ -1,6 +1,13 @@
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { CSRF_HEADER, Message, StartRunResponse, type Run, type StreamEvent } from "@agentlee/shared";
+import {
+  CSRF_HEADER,
+  Message,
+  StartRunResponse,
+  sendTagOfKey,
+  type Run,
+  type StreamEvent,
+} from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -15,7 +22,7 @@ import {
   type RuntimeSession,
 } from "../src/runtime/adapter.js";
 import { FakeRuntime, type FakeScript } from "../src/runtime/fake.js";
-import { EVENT_RETENTION_MS, RunManager } from "../src/runtime/runs.js";
+import { EVENT_RETENTION_MS, RunManager, idempotencyHash, sendTagOfHash } from "../src/runtime/runs.js";
 import { framesJson, logsJson, messagesJson } from "./helpers/content-json.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import { runtimeContract } from "./helpers/runtime-contract.js";
@@ -196,6 +203,70 @@ describe("runs: send and stream", () => {
     expect(users).toHaveLength(1);
     expect((await send(conversation().id, "x", k)).statusCode).toBe(409);
     expect((await send(c.id, "x", { "idempotency-key": "bad key!" })).statusCode).toBe(400);
+  });
+
+  it("#308: the owner's list tags a keyed send's user message (derived, never the key); no tag otherwise", async () => {
+    const { f, as, mom, conversation, send, waitRun } = await start();
+    const c = conversation();
+    const key = "k-308-send-tag-key";
+    const sent = await send(c.id, "꼬리표", { "idempotency-key": key });
+    expect(sent.statusCode).toBe(201);
+    await waitRun(sent.json().run.id);
+    const untagged = await send(c.id, "키 없이");
+    await waitRun(untagged.json().run.id);
+    const res = await mom.get(`/api/conversations/${c.id}/messages`);
+    const items = res.json().items as Message[];
+    const tag = await sendTagOfKey(key);
+    expect(tag).toMatch(/^[0-9a-f]{32}$/);
+    expect(sendTagOfHash(idempotencyHash(key))).toBe(tag);
+    expect(items.map((m) => [m.role, m.sendTag ?? null])).toEqual([
+      ["user", tag],
+      ["assistant", null],
+      ["user", null],
+      ["assistant", null],
+    ]);
+    // Neither the key nor what the server stores of it is in the list.
+    expect(res.body).not.toContain(key);
+    expect(res.body).not.toContain(idempotencyHash(key).slice("sha256:".length));
+    // A shared reader's projection never carries it.
+    const share = await mom.post(`/api/conversations/${c.id}/shares`, {
+      target: { audience: "family" },
+      mode: "live",
+    });
+    expect(share.statusCode).toBeLessThan(300);
+    const shared = await as(f.cookies.shared).get(`/api/conversations/${c.id}/messages`);
+    expect(shared.statusCode).toBe(200);
+    expect(shared.json().items.length).toBeGreaterThan(0);
+    expect(shared.body).not.toContain("sendTag");
+    // Edited (another tab, its own key): the new version names the send it replaced — not to the shared reader.
+    const first = items[0]!;
+    const edited = await mom.post(
+      `/api/conversations/${c.id}/messages/${first.id}/edit`,
+      { text: "고친 꼬리표" },
+      { "idempotency-key": "k-308-edit-key" },
+    );
+    expect(edited.statusCode).toBe(200);
+    await waitRun(edited.json().run.id);
+    const after = (await mom.get(`/api/conversations/${c.id}/messages`)).json().items as Message[];
+    const mine = after.find((m) => m.id === edited.json().message.id)!;
+    expect(mine.sendTag).toBe(await sendTagOfKey("k-308-edit-key"));
+    expect(mine.replacedSendTags).toEqual([tag]);
+    expect((await as(f.cookies.shared).get(`/api/conversations/${c.id}/messages`)).body).not.toContain(
+      "replacedSendTags",
+    );
+  });
+
+  it("#308: a send refused for a run in progress keeps nothing of its key — the same key goes through later", async () => {
+    const { conversation, send, waitRun } = await start({ script: () => [{ delayMs: 200 }, { text: "끝" }] });
+    const c = conversation();
+    const first = await send(c.id, "하나");
+    const k = { "idempotency-key": "k-308-refused-then-ok" };
+    const refused = await send(c.id, "둘", k);
+    expect([refused.statusCode, refused.json().error]).toEqual([409, "run_in_progress"]);
+    await waitRun(first.json().run.id);
+    const again = await send(c.id, "둘", k);
+    expect(again.statusCode).toBe(201);
+    expect(again.json().message.parts).toEqual([{ type: "text", text: "둘" }]);
   });
 
   it("allows one run per conversation at a time", async () => {

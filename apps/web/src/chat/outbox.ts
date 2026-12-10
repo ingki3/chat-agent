@@ -1,0 +1,469 @@
+import { createContext, useContext } from "react";
+import { sendTagOfKey, type Message, type Run, type StartRunResponse } from "@agentlee/shared";
+import { ApiError, errorCode, errorText } from "../api.js";
+import type { Attachment } from "./Attachments.js";
+
+/**
+ * Messages on their way (#308): Enter empties the composer at once and the message shows in the thread as "보내는 중"
+ * until the server has it. Each send is one entry with one Idempotency-Key — its id here too, and the key every
+ * "다시 보내기" sends again, so the server writes it once however often it is asked (runtime/runs.ts `begin`).
+ *
+ * The store belongs to the signed-in account (App.tsx `AccountData`): the raw text typed is kept in this tab's memory
+ * only, until the server's answer (then only the server's message and the ids are kept), and dropped with the account
+ * (`close`). An entry ends when the server's message is in the conversation's list — found by its id from the send's
+ * answer, or by its `sendTag` when a list read comes before that answer.
+ *
+ * - `sending`: the request is on its way (or its answer came: `confirmed` holds the server's message, shown instead of
+ *   the raw text until the list has it).
+ * - `unknown`: no answer that says whether it was written (network, a proxy's page, an answer this page cannot read) —
+ *   "전송 여부를 확인하지 못했어요" with "다시 보내기" (same key, conversation, text and files). Never sent again by itself,
+ *   and never given back to the composer: the first request may still arrive, so only the same key may go again.
+ * - `refused`: the first request was answered that nothing was written (or it failed before the message request): the
+ *   composer takes the text and files back.
+ */
+export type SendState = "sending" | "unknown" | "refused";
+
+export type Outgoing = {
+  /** The send's Idempotency-Key (also its id here). */
+  key: string;
+  /** The conversation it goes to; null while the new chat's conversation is being made. */
+  target: string | null;
+  /**
+   * The new-chat screen it was written on (one id per screen instance) while that screen makes its conversation; null
+   * once it belongs to a conversation (`attach`), and for a conversation's own composer.
+   */
+  draft: string | null;
+  /** What is sent (trimmed); emptied once the server has answered. */
+  text: string;
+  /** As typed: what the composer gets back on a refusal; emptied once the server has answered. */
+  input: string;
+  fileIds: readonly string[];
+  /** The composer chips of `fileIds` (done uploads, with the server's file names), in that order. */
+  attachments: readonly Attachment[];
+  /** `sendTagOfKey(key)` once computed (the request waits for it). */
+  tag: string | null;
+  state: SendState;
+  /** It was `unknown` once: from then on only the same key goes, whatever a later request is answered. */
+  uncertain: boolean;
+  /**
+   * Its conversation is gone (deleted: its read or this send answered 404). Taken care of on the new-chat screen —
+   * a refused one comes back there, an unknown one can be sent again from there (404 then gives it back).
+   */
+  gone: boolean;
+  error: string | null;
+  /** The refusal's code (`invalid_attachment` restores only the files still unsent). */
+  code: string | null;
+  /** The server's message from the send's answer (its text as stored: secrets masked). */
+  confirmed: Message | null;
+  at: number;
+};
+
+/** Entries kept at most: past it a new send is refused before the composer is emptied (nothing is silently dropped). */
+export const OUTBOX_LIMIT = 20;
+export const OFFLINE_TEXT = "오프라인이에요. 연결되면 다시 보내 주세요.";
+
+/** A failure before the message request was made (the new chat's chip choice, conversation or settings; the tag). */
+export class PreSendError extends Error {
+  constructor(readonly reason: unknown) {
+    super("pre_send");
+    this.name = "PreSendError";
+  }
+}
+
+/** Why a failure carries what it does: the inner error of a `PreSendError`. */
+export const failureOf = (e: unknown) => (e instanceof PreSendError ? e.reason : e);
+
+/**
+ * A first attempt's failure. Its key is new, so the server's refusal (a JSON 4xx, or 503 `shutting_down`) means nothing
+ * was written (refusals roll back, conversations/routes.ts); so does a failure before the request. Anything else may
+ * have been written: no answer at all, a proxy's page (code `unknown`), another 5xx, an answer that could not be read.
+ * A later attempt of an `unknown` send is never `refused`: its first request may still reach the server.
+ */
+export function firstOutcome(e: unknown): "refused" | "unknown" {
+  if (e instanceof PreSendError) return "refused";
+  if (!(e instanceof ApiError) || e.code === "unknown") return "unknown";
+  if (e.status >= 400 && e.status < 500) return "refused";
+  return e.status === 503 && e.code === "shutting_down" ? "refused" : "unknown";
+}
+
+/** The chips of the files sent, in their order — named as the server names them (it masks known secrets). */
+export function sentChips(items: readonly Attachment[], fileIds: readonly string[]): Attachment[] {
+  return fileIds.flatMap((f) =>
+    items
+      .filter((x) => x.file?.id === f)
+      .slice(0, 1)
+      .map((x) => ({ ...x, name: x.file!.name })),
+  );
+}
+
+type NewEntry = Pick<Outgoing, "key" | "target" | "draft" | "text" | "input" | "fileIds" | "attachments">;
+
+/** Whether the list already shows this entry's message. */
+export function listed(e: Outgoing, rows: readonly Message[]): boolean {
+  return rows.some(
+    (m) =>
+      m.role === "user" && ((!!e.confirmed && m.id === e.confirmed.id) || (!!e.tag && m.sendTag === e.tag)),
+  );
+}
+
+/**
+ * Whether the list was read after the answered message was replaced (an edit in another tab, of it or of an earlier
+ * message): a row that replaces it, or one of a later revision while it is not there. Not shown again then.
+ */
+export function replaced(e: Outgoing, rows: readonly Message[]): boolean {
+  // Its send written, then edited (it may be in no answer at all: lost) — the server says so by its tag.
+  if (e.tag && rows.some((r) => r.replacedSendTags?.includes(e.tag!))) return true;
+  const m = e.confirmed;
+  if (!m || rows.some((r) => r.id === m.id)) return false;
+  return rows.some((r) => r.replaces === m.id || r.revision > m.revision);
+}
+
+/** The list row that shows this entry's message, if any. */
+export const rowOf = (e: Outgoing, rows: readonly Message[]): Message | undefined =>
+  rows.find(
+    (m) =>
+      m.role === "user" && ((!!e.confirmed && m.id === e.confirmed.id) || (!!e.tag && m.sendTag === e.tag)),
+  );
+
+export class Outbox {
+  #items: readonly Outgoing[] = [];
+  readonly #listeners = new Set<() => void>();
+  readonly #tags = new Map<string, Promise<string>>();
+  /** Keys whose request is on its way: one request per key at a time (Enter, "다시 보내기", the #141 queue). */
+  readonly #posting = new Set<string>();
+  /** The new-chat screens on view. */
+  readonly #screens = new Set<string>();
+  /** Per conversation, the run a send of this tab started last (`active-run` answers from before it are not taken). */
+  readonly #started = new Map<string, { runId: string; at: number }>();
+  /** Runs whose end this tab has seen: a late send answer never follows one again. */
+  readonly ended = new Set<string>();
+  #closed = false;
+  readonly #now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
+
+  subscribe = (fn: () => void) => {
+    this.#listeners.add(fn);
+    return () => void this.#listeners.delete(fn);
+  };
+  /** The entries, oldest first (a new array on every change: `useSyncExternalStore`). */
+  snapshot = (): readonly Outgoing[] => this.#items;
+  /** Signed out or another account: nothing more is started for its sends. */
+  get closed() {
+    return this.#closed;
+  }
+
+  #set(items: readonly Outgoing[]) {
+    this.#items = items;
+    for (const fn of [...this.#listeners]) fn();
+  }
+
+  get(key: string): Outgoing | undefined {
+    return this.#items.find((e) => e.key === key);
+  }
+
+  /** False when it cannot be kept (closed, or full): the composer keeps its text then. */
+  add(e: NewEntry): boolean {
+    if (this.#closed || this.#items.length >= OUTBOX_LIMIT) return false;
+    this.#set([
+      ...this.#items,
+      {
+        ...e,
+        tag: null,
+        state: "sending",
+        uncertain: false,
+        gone: false,
+        error: null,
+        code: null,
+        confirmed: null,
+        at: this.#now(),
+      },
+    ]);
+    const tag = sendTagOfKey(e.key);
+    this.#tags.set(e.key, tag);
+    tag.then(
+      (t) => this.patch(e.key, { tag: t }),
+      () => undefined,
+    );
+    return true;
+  }
+
+  /** The send tag, once computed: a request is made only then (a list read before its answer finds it). */
+  tagOf(key: string): Promise<string> {
+    return this.#tags.get(key) ?? Promise.reject(new Error("no tag"));
+  }
+
+  patch(key: string, p: Partial<Omit<Outgoing, "key">>) {
+    if (!this.get(key)) return;
+    this.#set(this.#items.map((e) => (e.key === key ? { ...e, ...p } : e)));
+  }
+
+  remove(key: string) {
+    if (!this.get(key)) return;
+    this.#tags.delete(key);
+    this.#set(this.#items.filter((e) => e.key !== key));
+  }
+
+  /** One request per key at a time: false when one is already on its way. */
+  claim(key: string): boolean {
+    if (this.#posting.has(key)) return false;
+    this.#posting.add(key);
+    return true;
+  }
+
+  release(key: string) {
+    this.#posting.delete(key);
+  }
+
+  /**
+   * The send's answer came: the server's message shows from now on. The raw text and the local chips go — only what
+   * matches it with the list is kept (the ids, the tag).
+   */
+  confirm(key: string, m: Message) {
+    // Its conversation found deleted already: accepted, and gone with it — nothing to show.
+    if (this.get(key)?.gone) return this.remove(key);
+    this.patch(key, {
+      confirmed: m,
+      text: "",
+      input: "",
+      attachments: [],
+      state: "sending",
+      error: null,
+      code: null,
+    });
+  }
+
+  fail(key: string, state: "unknown" | "refused", error: string, code: string | null) {
+    const e = this.get(key);
+    if (!e) return;
+    this.patch(key, {
+      state,
+      error,
+      code,
+      uncertain: e.uncertain || state === "unknown",
+      gone: e.gone || code === "not_found",
+    });
+  }
+
+  /**
+   * The conversation was found deleted (its read answered the server's 404 `not_found`, or this tab deleted it): its
+   * entries go to the new-chat screen — but one the server had already accepted is simply done (it went with it).
+   */
+  targetGone(conversationId: string) {
+    const hit = this.#items.filter((e) => e.target === conversationId);
+    if (!hit.length) return;
+    this.#set(
+      this.#items.flatMap((e) =>
+        e.target !== conversationId ? [e] : e.confirmed ? [] : [{ ...e, gone: true }],
+      ),
+    );
+  }
+
+  /**
+   * The account's sign-in is being checked again (its answer failed): the screens are locked and no new send is
+   * decided — but nothing is dropped; the same account confirmed again carries on, another account or a sign-out
+   * closes this store.
+   */
+  #locked = false;
+  #unlocked: (() => void)[] = [];
+  get locked() {
+    return this.#locked;
+  }
+  setLocked(locked: boolean) {
+    this.#locked = locked;
+    if (!locked) for (const fn of this.#unlocked.splice(0)) fn();
+  }
+  /**
+   * Before every write of a send (making the conversation, its settings, the message): waits while the sign-in is
+   * being checked again — the same account confirmed goes on; signed out or another account: false (nothing is
+   * written; the store is closed).
+   */
+  async ready(): Promise<boolean> {
+    while (this.#locked && !this.#closed) await new Promise<void>((r) => this.#unlocked.push(r));
+    return !this.#closed;
+  }
+
+  /** The conversation's list as read: entries it shows (by message id or send tag) or replaced are done — returned. */
+  settleListed(target: string, rows: readonly Message[]): Outgoing[] {
+    const done = this.#items.filter((e) => e.target === target && (listed(e, rows) || replaced(e, rows)));
+    if (done.length) {
+      for (const e of done) this.#tags.delete(e.key);
+      this.#set(this.#items.filter((e) => !done.includes(e)));
+    }
+    return done;
+  }
+
+  /**
+   * A list read after the send's answer did not show its message: another tab replaced it (an edit) — the answer's
+   * message is not shown again.
+   */
+  dropConfirmed(key: string) {
+    if (this.get(key)?.confirmed) this.remove(key);
+  }
+
+  /** Files that belong to a message on its way: never offered again as unsent chips (`restoreChips`). */
+  heldFiles(): ReadonlySet<string> {
+    return new Set(this.#items.flatMap((e) => e.fileIds));
+  }
+
+  /** A new-chat screen is on view. */
+  openScreen(draft: string) {
+    this.#screens.add(draft);
+  }
+
+  /** It goes. */
+  closeScreen(draft: string) {
+    this.#screens.delete(draft);
+  }
+
+  isScreenOpen(draft: string): boolean {
+    return this.#screens.has(draft);
+  }
+
+  /** The new chat's first message has its conversation: it belongs to it from now on (shown and sent there). */
+  attach(key: string, target: string) {
+    if (!this.#closed) this.patch(key, { target, draft: null });
+  }
+
+  markStarted(conversationId: string, runId: string, at = this.#now()) {
+    this.#started.set(conversationId, { runId, at });
+  }
+
+  startedIn(conversationId: string) {
+    return this.#started.get(conversationId) ?? null;
+  }
+
+  /** In use again (React's development double effect closes and opens it once on mount). */
+  open() {
+    this.#closed = false;
+  }
+
+  close() {
+    this.#closed = true;
+    for (const fn of this.#unlocked.splice(0)) fn();
+    this.#started.clear();
+    this.ended.clear();
+    this.#tags.clear();
+    this.#posting.clear();
+    this.#set([]);
+  }
+}
+
+/** What a thread shows after its list: entries of `mine` not in the list yet (a refused one is the composer's). */
+export function pendingOf(
+  items: readonly Outgoing[],
+  mine: (e: Outgoing) => boolean,
+  rows: readonly Message[] | undefined,
+): Outgoing[] {
+  return items.filter(
+    (e) => mine(e) && e.state !== "refused" && !(rows && (listed(e, rows) || replaced(e, rows))),
+  );
+}
+
+/**
+ * Whether a send's answer may make its run the one followed. Not a run already over (a "다시 보내기" answered with a
+ * send written earlier), not one whose end this page has already seen (`ended`), not the run already followed (read
+ * before the answer came: never set back to an older state), and never over a newer run in progress — the run is read
+ * again instead.
+ */
+export function followsAnswer(
+  cur: Run | null | undefined,
+  run: Run,
+  ended: ReadonlySet<string> = new Set(),
+): boolean {
+  if (run.endedAt !== null || ended.has(run.id) || cur?.id === run.id) return false;
+  return !(cur && cur.endedAt === null && cur.createdAt > run.createdAt);
+}
+
+/** The send's answer as it must be: with the user message it wrote (`StartRunResponse.message` is nullable). */
+export type SendResult = StartRunResponse & { message: Message };
+
+const offline = () => typeof navigator !== "undefined" && navigator.onLine === false;
+
+/** What a send's later steps get: only what finds it again — never its text or its chips. */
+export type SendRef = { key: string; target: string; fileIds: readonly string[] };
+
+/** The entry as its later steps see it (nothing of its text is kept past this). */
+function refOf(o: Outbox, key: string): SendRef | null {
+  const e = o.get(key);
+  return e?.target ? { key, target: e.target, fileIds: [...e.fileIds] } : null;
+}
+
+/** Known to be offline: a send never made goes back to the composer; an `unknown` one keeps its key. */
+function heldOffline(o: Outbox, key: string): SendState | "gone" {
+  const e = o.get(key);
+  if (!e) return "gone";
+  if (e.uncertain) o.patch(key, { state: "unknown", error: OFFLINE_TEXT });
+  else o.fail(key, "refused", OFFLINE_TEXT, "offline");
+  return o.get(key)?.state ?? "gone";
+}
+
+/**
+ * Sends one entry of a conversation — its first request, or "다시 보내기" once it is `unknown` — and records how it
+ * went. One request per key at a time; none while known to be offline (checked again right before the request); none
+ * before its send tag is ready. `follow` picks the run to follow from the answer (before the message counts as
+ * accepted: the composer is free from then on); `accepted` reads what the answer changed. Both get only a `SendRef`.
+ * Nothing follows once the account is gone. Never throws.
+ */
+export async function dispatchSend(
+  o: Outbox,
+  key: string,
+  steps: {
+    post: (e: Outgoing) => Promise<SendResult>;
+    follow?: (r: SendResult, ref: SendRef) => unknown;
+    accepted: (r: SendResult, ref: SendRef) => unknown;
+    unknown?: (ref: SendRef) => void;
+  },
+): Promise<"sent" | SendState | "gone" | "busy"> {
+  const ref = refOf(o, key);
+  if (!ref || o.closed) return "gone";
+  if (!o.claim(key)) return "busy";
+  try {
+    if (offline()) return heldOffline(o, key);
+    o.patch(key, { state: "sending", error: null, code: null });
+    let r: SendResult;
+    try {
+      await o.tagOf(key).catch((err: unknown) => {
+        throw new PreSendError(err);
+      });
+      if (!(await o.ready())) return "gone";
+      if (offline()) return heldOffline(o, key);
+      const now = o.get(key);
+      if (!now) return "gone";
+      r = await steps.post(now);
+    } catch (err) {
+      const cur = o.get(key);
+      // Shown by a list read meanwhile (written after all), or the account is gone: nothing to say.
+      if (!cur || cur.confirmed || o.closed) return "gone";
+      // Once unknown, only a missing conversation settles it as refused: whatever the first request did went with it.
+      const gone = err instanceof ApiError && err.status === 404 && err.code === "not_found";
+      const state = cur.uncertain && !gone ? "unknown" : firstOutcome(err);
+      o.fail(key, state, errorText(failureOf(err)), errorCode(failureOf(err)));
+      if (state === "unknown") steps.unknown?.(ref);
+      return state;
+    }
+    if (o.closed) return "gone";
+    try {
+      await steps.follow?.(r, ref);
+    } catch {
+      // The run is read again by the screen: the message is written all the same.
+    }
+    if (o.closed) return "gone";
+    o.confirm(key, r.message);
+    try {
+      await steps.accepted(r, ref);
+    } catch {
+      // A failed read after the answer is only that read: the message is written.
+    }
+    return "sent";
+  } finally {
+    o.release(key);
+  }
+}
+
+const fallback = new Outbox();
+export const OutboxContext = createContext<Outbox | null>(null);
+/** The signed-in account's store (a screen outside `AccountData` — a test — gets one of its own). */
+export const useOutbox = () => useContext(OutboxContext) ?? fallback;
