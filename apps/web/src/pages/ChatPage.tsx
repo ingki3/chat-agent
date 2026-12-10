@@ -841,7 +841,16 @@ export function NewChatPage() {
    */
   const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(null);
   const outbox = useOutbox();
-  const make = useCallback(() => {
+  const make = useCallback(async () => {
+    // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made, never
+    // a move to (or a send into) the deleted one (r14).
+    const before = created.current;
+    if (before) {
+      const was = await before.catch(() => null);
+      // Failed: as before (its error to this caller; the next file or send tries again). Still there: that one.
+      if (!was || !outbox.isDeleted(was.id)) return before;
+      if (created.current === before) created.current = null;
+    }
     if (!created.current) {
       const p = (async () => {
         const settled = await choice.settled();
@@ -1364,6 +1373,14 @@ function Composer(props: {
   const [maybeAsked, setMaybeAsked] = useState<{ text: string; fileIds: string[]; keys: string[] } | null>(
     null,
   );
+  // The tray's 버리기 of the last message it took: let go here too — nothing of it kept (r14).
+  useEffect(() => {
+    const keys = maybeAsked?.keys;
+    if (!keys?.length) return;
+    return outbox.subscribe(() => {
+      if (!keys.some((k) => !!outbox.get(k))) setMaybeAsked((m) => (m?.keys === keys ? null : m));
+    });
+  }, [outbox, maybeAsked]);
   /** (Thrown away — its 버리기 here, or the tray's for the messages it took: the same text may be sent afresh, r13.) */
   const isMaybeAsked = (t: string, ids: readonly string[]) =>
     !!maybeAsked &&

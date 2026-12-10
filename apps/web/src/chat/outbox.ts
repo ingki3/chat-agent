@@ -188,6 +188,12 @@ export class Outbox {
     this.#now = now;
   }
 
+  /** Conversations known deleted (its menu here, or a read that answered 404 `not_found`). */
+  #deleted = new Set<string>();
+  isDeleted(conversationId: string): boolean {
+    return this.#deleted.has(conversationId);
+  }
+
   subscribe = (fn: () => void) => {
     this.#listeners.add(fn);
     return () => void this.#listeners.delete(fn);
@@ -308,6 +314,9 @@ export class Outbox {
    * entries go to the new-chat screen — but one the server had already accepted is simply done (it went with it).
    */
   targetGone(conversationId: string) {
+    // Known deleted from now on, whether or not anything here goes to it: a new chat that made it (a file's upload)
+    // makes another one for its next send (r14).
+    this.#deleted.add(conversationId);
     const hit = this.#items.filter((e) => e.target === conversationId);
     if (!hit.length) return;
     for (const e of hit) if (e.confirmed) this.#tags.delete(e.key);
@@ -555,6 +564,7 @@ export class Outbox {
     this.ended.clear();
     this.#tags.clear();
     this.#posting.clear();
+    this.#deleted.clear();
     this.#set([]);
   }
 }

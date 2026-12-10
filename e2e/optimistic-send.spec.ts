@@ -3123,3 +3123,52 @@ test("r13: a held Enter cancelled, the screen left, then the conversation found 
   expect(posts).toBe(0);
   await ctx.close();
 });
+
+test("r14: new chat — the conversation a file made, its chip removed and that conversation deleted here: the next send makes a new one, stored once there; nothing goes to the deleted one", async ({
+  page,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  await page.goto("/");
+  const made = page.waitForResponse(
+    (r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/conversations",
+  );
+  await page
+    .getByTestId("file-input")
+    .setInputFiles([{ name: "지울첨부.txt", mimeType: "text/plain", buffer: Buffer.from("x") }]);
+  const x = ((await (await made).json()) as { id: string }).id;
+  await expect(chips(page).first()).toHaveAttribute("data-status", "done");
+  await page.getByRole("button", { name: "지울첨부.txt 빼기" }).click();
+  await expect(chips(page)).toHaveCount(0);
+  const visited: string[] = [];
+  page.on("framenavigated", (f) => {
+    if (f === page.mainFrame()) visited.push(new URL(f.url()).pathname);
+  });
+  let postsX = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${x}/messages`) postsX++;
+  });
+  // Deleted from its menu here, with nothing sent to it.
+  if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+  page.once("dialog", (d) => void d.accept());
+  await page
+    .locator(".conv")
+    .filter({ has: page.locator(`a[href="/c/${x}"]`) })
+    .getByRole("button", { name: /메뉴$/ })
+    .click();
+  await page.getByRole("menuitem", { name: "삭제" }).click();
+  await expect(page.locator(`a[href="/c/${x}"]`)).toHaveCount(0);
+  const close = page.getByRole("button", { name: "메뉴 닫기" });
+  if (isMobile && (await close.isVisible())) await close.click();
+  await box(page).fill("새로 만들 대화의 첫 글");
+  await box(page).press("Enter");
+  await expect(page).toHaveURL(/\/c\/[^/]+$/);
+  const id = new URL(page.url()).pathname.split("/")[2]!;
+  expect(id).not.toBe(x);
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  expect(await stored(page, id, "새로 만들 대화의 첫 글")).toBe(1);
+  expect(postsX).toBe(0);
+  expect(visited.filter((v) => v === `/c/${x}`)).toEqual([]);
+  await expect(page.getByTestId("tray-item")).toHaveCount(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});

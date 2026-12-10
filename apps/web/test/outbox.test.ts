@@ -723,6 +723,16 @@ describe("the tray (#308 RY6)", () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it("r14: a conversation deleted here is known deleted even with nothing sent to it (a new chat's file-made one)", () => {
+    const o = new Outbox();
+    expect(o.isDeleted("c-file")).toBe(false);
+    o.targetGone("c-file");
+    expect(o.isDeleted("c-file")).toBe(true);
+    expect(o.snapshot()).toEqual([]);
+    o.close();
+    expect(o.isDeleted("c-file")).toBe(false);
+  });
+
   it("offers the composer on screen only while it is empty", () => {
     const o = new Outbox();
     o.setComposer("c-1", { target: null, empty: false, take: async () => true, writable: true });
