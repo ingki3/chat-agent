@@ -1345,6 +1345,10 @@ function Composer(props: {
   /** Text or chips (uploading ones too) typed since: a refused send never comes back over them. */
   const occupied = !!text.trim() || attach.items.length > 0;
   const occupiedNow = useRef(occupied);
+  // Emptied by the user: what was put back into it shows in the tray again (a send takes it first, see deliver).
+  useEffect(() => {
+    if (!occupied && !waiting) outbox.unrestore(composerId);
+  }, [outbox, composerId, occupied, waiting]);
   useEffect(() => {
     occupiedNow.current = occupied;
   }, [occupied]);
@@ -1363,10 +1367,12 @@ function Composer(props: {
     setWaiting(true);
     setError(null);
     const fileIds = [...q.fileIds];
+    const took = outbox.restoredIn(composerId);
     try {
       await props.onSend(q.text.trim(), fileIds);
-      setText("");
+      setText((cur) => (cur === q.text ? "" : cur));
       attach.sent(fileIds);
+      outbox.resent(composerId, took);
     } catch (e) {
       setError(errorText(e));
       // Files that are gone (deleted elsewhere, or already sent): drop their chips so the next send works.
@@ -1411,6 +1417,8 @@ function Composer(props: {
       hold,
     );
     if (!kept) return setError(FULL_TEXT);
+    // What was put back into this composer went with this send: done with.
+    outbox.resent(composerId);
     setError(null);
     setText("");
     attach.sent(fileIds);
@@ -1422,7 +1430,7 @@ function Composer(props: {
   // conversation still there) — everything else goes to the account's tray, never into another screen by itself.
   // Locked (the sign-in being checked again, or a write refused for another account): nothing comes back meanwhile.
   const back = !outbox.locked
-    ? outgoing.find((e) => e.state === "refused" && e.composer === composerId && !e.gone)
+    ? outgoing.find((e) => e.state === "refused" && e.composer === composerId && !e.gone && !e.restoredTo)
     : undefined;
   const restoring = useRef<string | null>(null);
   /** Takes an entry back into this composer (its own refusal, or one the tray hands over): true once it is in. */
@@ -1456,7 +1464,9 @@ function Composer(props: {
       }
       // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
       if (!alive.current || !outbox.get(e.key) || occupiedNow.current || outbox.locked) return false;
-      outbox.remove(e.key);
+      // Kept in the store all the same (#308): until this composer sends again, the user throws it away, or the
+      // server accepts it — this composer may still go (the conversation found deleted, the screen left).
+      outbox.markRestored(e.key, composerId);
       setDeferred(IDLE);
       setText(e.input);
       attach.restore(chips);
@@ -1479,8 +1489,13 @@ function Composer(props: {
   const takeFromTray = useEffectEvent((e: Outgoing) => giveBack(e));
   const slotTarget = out && out.draft === null ? out.target : null;
   useEffect(() => {
-    outbox.setComposer(composerId, { target: slotTarget, empty: !occupied, take: (e) => takeFromTray(e) });
-  }, [outbox, composerId, slotTarget, occupied]);
+    // Usable for the tray only while nothing it sent can still clear it (a 깊이 조사 question on its way).
+    outbox.setComposer(composerId, {
+      target: slotTarget,
+      empty: !occupied && !waiting,
+      take: (e) => takeFromTray(e),
+    });
+  }, [outbox, composerId, slotTarget, occupied, waiting]);
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
@@ -1488,10 +1503,15 @@ function Composer(props: {
     setWaiting(true);
     setError(null);
     const fileIds = [...attach.ready];
+    // Only what it took is cleared when it is answered (#308): text put into the composer meanwhile (the tray's
+    // 입력창으로) stays.
+    const asked = text;
+    const took = outbox.restoredIn(composerId);
     try {
       await props.research.start(text.trim(), fileIds);
-      setText("");
+      setText((cur) => (cur === asked ? "" : cur));
       attach.sent(fileIds);
+      outbox.resent(composerId, took);
     } catch (e) {
       setError(errorText(e));
     } finally {

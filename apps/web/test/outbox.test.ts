@@ -534,16 +534,60 @@ describe("the tray (#308 RY6)", () => {
     o.fail("k-unk", "unknown", "x", null);
     o.add(entry("k-held", { target: "c3" }), true);
     const tray = () => trayOf(o, o.snapshot()).map((e) => e.key);
-    // Its own composer (still mounted) takes "k-own"; "k-unk" is unknown with its thread not on screen.
-    expect(tray()).toEqual(["k-left", "k-gone", "k-unk"]);
+    // Its own composer (still mounted) takes "k-own"; "k-unk" is unknown with its thread not on screen; "k-held" waits
+    // for its owner with nothing on screen showing it.
+    expect(tray()).toEqual(["k-left", "k-gone", "k-unk", "k-held"]);
     o.view("c2", true);
+    o.view("c3", true);
     expect(tray()).toEqual(["k-left", "k-gone"]);
+    o.view("c3", false);
     o.setComposer("c-here", null);
-    expect(tray()).toEqual(["k-own", "k-left", "k-gone"]);
+    expect(tray()).toEqual(["k-own", "k-left", "k-gone", "k-held"]);
     // A held message of a conversation not writable for this account: never sent, in the tray.
     o.refuseHeld("c3", "권한이 없어요.", "forbidden");
     expect(o.get("k-held")).toMatchObject({ state: "refused", composer: null });
     expect(tray()).toContain("k-held");
+  });
+
+  it("sent again from the tray: still there while on its way, with nothing on screen showing it", () => {
+    const o = new Outbox();
+    o.add(entry("k-1", { target: "c2", composer: "c-gone" }));
+    o.fail("k-1", "unknown", "x", null);
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1"]);
+    o.patch("k-1", { state: "sending" });
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1"]);
+    o.view("c2", true);
+    expect(trayOf(o, o.snapshot())).toEqual([]);
+  });
+
+  it("put back into a composer: kept until that composer sends again, shown again when it goes or is emptied", () => {
+    const o = new Outbox();
+    o.setComposer("c-1", { target: "c1", empty: true, take: async () => true });
+    o.add(entry("k-1", { target: "c1", composer: "c-1" }));
+    o.fail("k-1", "refused", "아직 답하는 중이에요.", "run_in_progress");
+    o.add(entry("k-2", { target: "c1", composer: "c-old" }));
+    o.fail("k-2", "refused", "아직 답하는 중이에요.", "run_in_progress");
+    o.markRestored("k-1", "c-1");
+    o.markRestored("k-2", "c-1");
+    // Kept (the tray folds it while that composer holds it).
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1", "k-2"]);
+    expect(o.restoredIn("c-1")).toEqual(["k-1", "k-2"]);
+    // The composer goes: nothing lost, both in the tray.
+    o.setComposer("c-1", null);
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1", "k-2"]);
+    // Emptied by the user: back to the tray as it was, not put back again by its own composer.
+    o.setComposer("c-1", { target: "c1", empty: true, take: async () => true });
+    o.unrestore("c-1");
+    expect(o.get("k-1")).toMatchObject({ restoredTo: null, composer: null });
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1", "k-2"]);
+    // Put back again and sent: done with — only what it took when a question took exactly those.
+    o.markRestored("k-1", "c-1");
+    o.markRestored("k-2", "c-1");
+    o.resent("c-1", ["k-1"]);
+    expect(o.get("k-1")).toBeUndefined();
+    expect(o.get("k-2")).toBeDefined();
+    o.resent("c-1");
+    expect(o.snapshot()).toEqual([]);
   });
 
   it("offers the composer on screen only while it is empty", () => {

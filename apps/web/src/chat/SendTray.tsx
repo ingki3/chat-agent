@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { conversations, errorText, ApiError } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
@@ -6,14 +6,17 @@ import { isGone, trayOf, useOutbox, type Outgoing } from "./outbox.js";
 import { sendEntry } from "./send.js";
 
 /**
- * "보내지 못한 글" (#308 RY6): every message sent with Enter that nothing on screen takes care of any more — refused
- * after its composer went (or its conversation did), held for a conversation that turned out not writable, unknown
- * for a deleted conversation or one not on screen. One place for the whole account, on every screen: each can be
- * put into the composer on screen (when it is empty), copied, thrown away, or — unknown, its conversation there —
- * sent again with its own key. Nothing leaves it by itself but an accepted send. Locked with the account.
+ * "보내지 못한 글" (#308 RY6): every message sent with Enter that nothing on screen takes care of — refused after its
+ * composer went (or its conversation did), held for a conversation not writable, unknown for a deleted conversation or
+ * one not on screen, still on its way or waiting for its owner with nothing showing it. One place for the whole
+ * account, on every screen: each can be put into the composer on screen (when it is empty), copied, thrown away, or —
+ * unknown, its conversation found there just now — sent again with its own key. Put into a composer, it stays here
+ * folded ("입력창에 있음") until that composer sends again; the composer gone (or emptied), it shows again. Nothing
+ * leaves by itself but an accepted send. Locked with the account.
  *
- * It also looks after what no screen looks after: held messages whose conversation's page went before the owner was
- * known (sent if it is this account's, else here), and whether the conversations of the messages here still exist.
+ * It also looks after what no screen looks after: held messages whose conversation's page is not on screen (sent if
+ * it is this account's, else kept here), and whether the conversations of the messages here still exist — when the
+ * tray is opened, when the tab comes back, when the conversation list is read again.
  */
 export function SendTray() {
   const outbox = useOutbox();
@@ -22,8 +25,11 @@ export function SendTray() {
   const tray = trayOf(outbox, items);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  /** Conversations found there since the tray was last opened (only those offer 다시 보내기). */
+  const [alive, setAlive] = useState<ReadonlySet<string>>(new Set());
+  /** Held ones whose owner check failed (looked at again on 다시 확인, focus or the list read). */
+  const [unchecked, setUnchecked] = useState<ReadonlySet<string>>(new Set());
 
-  // What to look at: held ones off screen, and the conversations of the tray's (still there?).
   const looks = [
     ...new Set(
       items.flatMap((e) =>
@@ -36,10 +42,38 @@ export function SendTray() {
       ),
     ),
   ].join(",");
+  // Opened, the list takes only the room above the composer on screen (or the bottom of the window): the composer and
+  // its send button are never under it, however short the window.
+  const list = useRef<HTMLUListElement>(null);
+  const [room, setRoom] = useState<number | null>(null);
+  const shown = open && !outbox.locked && tray.length > 0;
+  useLayoutEffect(() => {
+    if (!shown) return;
+    const measure = () => {
+      const ul = list.current;
+      if (!ul) return;
+      const below = document.querySelector(".composer")?.getBoundingClientRect().top ?? window.innerHeight;
+      const next = Math.max(
+        0,
+        Math.floor(Math.min(below, window.innerHeight) - ul.getBoundingClientRect().top - 8),
+      );
+      setRoom((r) => (r === next ? r : next));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    const watch = new ResizeObserver(measure);
+    const composer = document.querySelector(".composer");
+    if (composer) watch.observe(composer);
+    return () => {
+      window.removeEventListener("resize", measure);
+      watch.disconnect();
+    };
+  });
   const [tick, setTick] = useState(0);
+  const lookAgain = useCallback(() => setTick((n) => n + 1), []);
   useEffect(() => {
     const again = () => {
-      if (document.visibilityState !== "hidden") setTick((n) => n + 1);
+      if (document.visibilityState !== "hidden") lookAgain();
     };
     window.addEventListener("focus", again);
     document.addEventListener("visibilitychange", again);
@@ -56,13 +90,19 @@ export function SendTray() {
       document.removeEventListener("visibilitychange", again);
       stop();
     };
-  }, [qc]);
+  }, [qc, lookAgain]);
   useEffect(() => {
     if (!looks) return;
     for (const t of looks.split(",")) {
       void conversations.get(t).then(
         (c) => {
           if (outbox.closed) return;
+          setAlive((s) => new Set(s).add(t));
+          setUnchecked((s) => {
+            const n = new Set(s);
+            n.delete(t);
+            return n;
+          });
           const held = outbox
             .snapshot()
             .filter((e) => e.target === t && e.state === "held" && !outbox.viewing(t));
@@ -74,7 +114,8 @@ export function SendTray() {
           if (isGone(err)) outbox.targetGone(t);
           else if (err instanceof ApiError && err.status === 403)
             outbox.refuseHeld(t, errorText(err), "forbidden");
-          // Anything else: looked at again on the next focus or list read.
+          // Anything else: looked at again on 다시 확인, the next focus or list read.
+          else setUnchecked((s) => new Set(s).add(t));
         },
       );
     }
@@ -82,57 +123,97 @@ export function SendTray() {
 
   if (outbox.locked || !tray.length) return null;
   const slot = outbox.usableComposer();
-  const reason = (e: Outgoing) =>
-    e.error ||
-    (e.gone
-      ? "대화가 지워졌어요."
-      : e.state === "unknown"
-        ? "전송 여부를 확인하지 못했어요."
-        : "보내지 못했어요.");
+  const status = (e: Outgoing): { head: string; detail: string | null } => {
+    if (e.state === "sending") return { head: "보내는 중…", detail: null };
+    if (e.state === "held")
+      return {
+        head: "대화 확인을 기다리는 중이에요.",
+        detail: e.target && unchecked.has(e.target) ? "대화를 확인하지 못했어요." : null,
+      };
+    if (e.gone) return { head: "대화가 지워졌어요.", detail: e.error };
+    if (e.state === "unknown") return { head: "전송 여부를 확인하지 못했어요.", detail: e.error };
+    return { head: e.error || "보내지 못했어요.", detail: null };
+  };
   return (
     <aside className="send-tray" aria-label="보내지 못한 글" data-testid="send-tray">
-      <button type="button" className="small" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+      <button
+        type="button"
+        className="small"
+        aria-expanded={open}
+        onClick={() => {
+          // Opened: whether their conversations are still there is looked at again now.
+          if (!open) {
+            setAlive(new Set());
+            lookAgain();
+          }
+          setOpen((o) => !o);
+        }}
+      >
         보내지 못한 글 {tray.length}개
       </button>
       {open && (
-        <ul>
-          {tray.map((e) => (
-            <li key={e.key} data-testid="tray-item">
-              <div className="tray-text">{e.input.trim().slice(0, 80) || e.text.slice(0, 80)}</div>
-              <div className="muted small">{reason(e)}</div>
-              <div className="row small">
-                <button
-                  type="button"
-                  className="small"
-                  disabled={!slot}
-                  title={slot ? undefined : "입력창이 비어 있는 화면에서 쓸 수 있어요"}
-                  onClick={() => void slot?.take(e)}
-                >
-                  입력창으로
-                </button>
-                <button
-                  type="button"
-                  className="small"
-                  onClick={() =>
-                    void navigator.clipboard
-                      .writeText(e.input || e.text)
-                      .then(() => setCopied(e.key))
-                      .catch(() => undefined)
-                  }
-                >
-                  {copied === e.key ? "복사됨" : "복사"}
-                </button>
-                <button type="button" className="small" onClick={() => outbox.remove(e.key)}>
-                  버리기
-                </button>
-                {e.state === "unknown" && !e.gone && (
-                  <button type="button" className="small" onClick={() => void sendEntry(qc, outbox, e.key)}>
-                    다시 보내기
+        <ul ref={list} style={room === null ? undefined : { maxHeight: room }}>
+          {tray.map((e) => {
+            const holder = outbox.composerSlot(e.restoredTo);
+            if (holder && !holder.empty)
+              return (
+                <li key={e.key} data-testid="tray-item" data-folded="true">
+                  <div className="muted small">
+                    입력창에 있음 — {e.input.trim().slice(0, 30) || e.text.slice(0, 30)}
+                  </div>
+                  <button type="button" className="small" onClick={() => outbox.remove(e.key)}>
+                    버리기
                   </button>
-                )}
-              </div>
-            </li>
-          ))}
+                </li>
+              );
+            const st = status(e);
+            const busy = e.state === "sending";
+            return (
+              <li key={e.key} data-testid="tray-item">
+                <div className="tray-text">{e.input.trim().slice(0, 80) || e.text.slice(0, 80)}</div>
+                <div className="small" data-testid="tray-status">
+                  {st.head}
+                </div>
+                {st.detail && <div className="muted small">{st.detail}</div>}
+                <div className="row small">
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={!slot || busy}
+                    title={slot ? undefined : "입력창이 비어 있는 화면에서 쓸 수 있어요"}
+                    onClick={() => void slot?.take(e)}
+                  >
+                    입력창으로
+                  </button>
+                  <button
+                    type="button"
+                    className="small"
+                    onClick={() =>
+                      void navigator.clipboard
+                        .writeText(e.input || e.text)
+                        .then(() => setCopied(e.key))
+                        .catch(() => undefined)
+                    }
+                  >
+                    {copied === e.key ? "복사됨" : "복사"}
+                  </button>
+                  <button type="button" className="small" onClick={() => outbox.remove(e.key)}>
+                    버리기
+                  </button>
+                  {e.state === "unknown" && !e.gone && !!e.target && alive.has(e.target) && (
+                    <button type="button" className="small" onClick={() => void sendEntry(qc, outbox, e.key)}>
+                      다시 보내기
+                    </button>
+                  )}
+                  {e.state === "held" && e.target && unchecked.has(e.target) && (
+                    <button type="button" className="small" onClick={lookAgain}>
+                      다시 확인
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
     </aside>

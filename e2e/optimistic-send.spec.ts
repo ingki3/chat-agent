@@ -52,7 +52,11 @@ async function fromTray(page: Page, text: string, opts: { noResend?: boolean } =
   if (opts.noResend) await expect(item.getByRole("button", { name: "다시 보내기" })).toHaveCount(0);
   await item.getByRole("button", { name: "입력창으로" }).click();
   await expect(box(page)).toHaveValue(text);
-  await expect(item).toHaveCount(0);
+  // Still kept, folded ("입력창에 있음"), until this composer sends again.
+  await expect(tray.getByTestId("tray-item").filter({ hasText: text.slice(0, 30) })).toHaveAttribute(
+    "data-folded",
+    "true",
+  );
 }
 
 /** Lets FakeRuntime's `/gate <name>` reply go on (sent from a conversation of its own). */
@@ -1913,13 +1917,16 @@ test("held, then the screen left before the owner was known, and the conversatio
   await useAccount(page, SON);
   const other = await newConversation(page.request, baseURL!, `보류 중 떠난 곳 ${tag()}`);
   const c = await newConversation(page.request, baseURL!, `보류 중 지워질 ${tag()}`);
+  // Every read of that conversation waits until it is deleted (whoever asks: its page, the tray).
   const go = gate();
-  let firstGet = true;
   await page.route(`**/api/conversations/${c.id}`, async (route) => {
-    if (route.request().method() !== "GET" || !firstGet) return route.fallback();
-    firstGet = false;
+    if (route.request().method() !== "GET") return route.fallback();
     await go.p;
     await route.fallback();
+  });
+  let posts = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${c.id}/messages`) posts++;
   });
   await page.goto(`/c/${c.id}`);
   await box(page).fill("떠나기 전 보류한 글");
@@ -1933,6 +1940,7 @@ test("held, then the screen left before the owner was known, and the conversatio
   await refocus(page);
   await openNewChat(page, isMobile);
   await fromTray(page, "떠나기 전 보류한 글", { noResend: true });
+  expect(posts).toBe(0);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -1979,5 +1987,207 @@ test("refused off screen, then deleted, then back on that conversation's address
   await page.waitForTimeout(800);
   await openNewChat(page, isMobile);
   await fromTray(page, "돌아와도 남을 글");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("put back into a composer that then goes (its conversation found deleted): the tray shows it again", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const other = await newConversation(page.request, baseURL!, `들렀다 갈 곳 ${tag()}`);
+  const c = await openChat(page, baseURL!, "회수 뒤 지워질 대화");
+  const name = `o308-${tag()}`;
+  const seen = gate();
+  const go = gate();
+  let first = true;
+  await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
+    if (route.request().method() !== "POST" || !first) return route.fallback();
+    first = false;
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  await box(page).fill("다시 넣었다가 남을 글");
+  await box(page).press("Enter");
+  await seen.p;
+  expect(
+    (
+      await page.request.post(`/api/conversations/${c.id}/messages`, {
+        data: { text: `/gate ${name}` },
+        headers: csrf(baseURL!),
+      })
+    ).status(),
+  ).toBe(201);
+  await openFromSidebar(page, isMobile, other.id);
+  go.open(); // refused off screen: the tray
+  await page.waitForTimeout(500);
+  await releaseGate(page, baseURL!, name);
+  await idle(page, c.id);
+  // Back on it (cached), the conversation's read held; taken into its composer.
+  const read = gate();
+  await page.route(`**/api/conversations/${c.id}`, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    await read.p;
+    await route.fallback();
+  });
+  await openFromSidebar(page, isMobile, c.id);
+  await fromTray(page, "다시 넣었다가 남을 글");
+  // Deleted meanwhile: the read answers 404, the composer goes — the message shows in the tray again.
+  expect(
+    (await page.request.delete(`/api/conversations/${c.id}`, { headers: csrf(baseURL!) })).status(),
+  ).toBe(200);
+  read.open();
+  await page.waitForTimeout(5_500);
+  await refocus(page);
+  await expect(page.getByText("대화를 열 수 없어요")).toBeVisible();
+  await openNewChat(page, isMobile);
+  await fromTray(page, "다시 넣었다가 남을 글", { noResend: true });
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("a 깊이 조사 question on its way: the tray cannot put anything into that composer, and its answer clears only what it took", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  // An account of its own (one 깊이 조사 job at a time per account).
+  const who = await newMember(page.context().browser()!, baseURL!, "o308-research");
+  await signIn(page, baseURL!, who);
+  const a = await newConversation(page.request, baseURL!, `미확인 남길 곳 ${tag()}`);
+  const b = await newConversation(page.request, baseURL!, `조사할 곳 ${tag()}`);
+  // An unknown message of another conversation: in the tray while that one is not on screen.
+  await page.goto(`/c/${a.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(a.title);
+  let lose = true;
+  await page.route(`**/api/conversations/${a.id}/messages`, async (route) => {
+    if (route.request().method() !== "POST" || !lose) return route.fallback();
+    lose = false;
+    await route.abort("connectionreset");
+  });
+  await box(page).fill("다른 대화의 미확인 글");
+  await box(page).press("Enter");
+  await expect(page.getByTestId("send-unknown")).toBeVisible();
+  await openFromSidebar(page, isMobile, b.id);
+  await expect(page.locator(".topbar .title")).toHaveText(b.title);
+  const go = gate();
+  await page.route(`**/api/conversations/${b.id}/research`, async (route) => {
+    await go.p;
+    await route.fallback();
+  });
+  await box(page).fill("깊이 조사할 질문");
+  const asked = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${b.id}/research`,
+  );
+  await page.getByTestId("research-start").click();
+  await box(page).fill("");
+  const tray = page.getByTestId("send-tray");
+  await tray.getByRole("button", { name: /보내지 못한 글/ }).click();
+  const item = tray.getByTestId("tray-item").filter({ hasText: "다른 대화의 미확인 글" });
+  await expect(item).toBeVisible();
+  // The question on its way could still clear this composer: nothing is put into it.
+  await expect(item.getByRole("button", { name: "입력창으로" })).toBeDisabled();
+  await box(page).fill("나중에 쓴 글");
+  go.open();
+  expect((await asked).status()).toBe(201);
+  await expect(page.getByTestId("research-card")).toBeVisible({ timeout: 15_000 });
+  // Its answer cleared only what it took: what was typed since stays; the tray still has the other message.
+  await expect(box(page)).toHaveValue("나중에 쓴 글");
+  await expect(item).toBeVisible();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("the opened tray never covers the composer or its send button, and stays under the sidebar drawer", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const c = await openChat(page, baseURL!, "회수함 배치");
+  await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await route.abort("connectionreset");
+  });
+  for (let i = 1; i <= 6; i++) {
+    await box(page).fill(`배치 확인용 미확인 글 ${i}번 — 길게 써서 회수함 항목이 여러 줄을 차지하게 합니다`);
+    await box(page).press("Enter");
+    await expect(page.getByTestId("send-unknown")).toHaveCount(i);
+  }
+  await openNewChat(page, isMobile);
+  const tray = page.getByTestId("send-tray");
+  await tray.getByRole("button", { name: /보내지 못한 글/ }).click();
+  await expect(tray.getByTestId("tray-item")).toHaveCount(6);
+  /** Whether what a click at the middle of `sel` reaches is inside it (nothing on top of it). */
+  const reachable = (sel: string) =>
+    page.evaluate((s) => {
+      const el = document.querySelector(s);
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!hit && (el === hit || el.contains(hit));
+    }, sel);
+  for (const size of [
+    { width: 375, height: 300 },
+    { width: 667, height: 375 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(size);
+    await page.waitForTimeout(200);
+    expect(await reachable(".composer textarea"), `입력창 ${size.width}×${size.height}`).toBe(true);
+    expect(await reachable(".composer button.primary"), `보내기 ${size.width}×${size.height}`).toBe(true);
+  }
+  // The sidebar drawer (a modal on narrow screens) is above the tray.
+  await page.setViewportSize({ width: 375, height: 667 });
+  await page.getByRole("button", { name: "메뉴 열기" }).click();
+  expect(await reachable(".side input.search")).toBe(true);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("after a 409, the account's own read finds another account: the son's store is closed then — coming back to the son restores nothing", async ({
+  page,
+}) => {
+  await useAccount(page, SON);
+  await page.goto("/");
+  await expect(page.getByTestId("whoami")).toHaveText(SON.name);
+  const seen = gate();
+  const go = gate();
+  await page.route(/\/api\/conversations$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  let holdAuth = false;
+  const heldAuth: Route[] = [];
+  await page.route("**/api/auth/state", (route) => (holdAuth ? void heldAuth.push(route) : route.fallback()));
+  await box(page).fill("아들의 글 살구나무");
+  await box(page).press("Enter");
+  await seen.p;
+  holdAuth = true;
+  // Another tab signs in as mom; the son's write is refused (409) — every sign-in read from here is mom's.
+  await useAccount(page, MOM);
+  const mom = await (await page.request.get("/api/auth/state")).text();
+  go.open();
+  await expect(page.getByTestId("auth-lock")).toBeVisible();
+  await expect.poll(() => heldAuth.length).toBeGreaterThan(0);
+  // The first read after the 409 answers: mom.
+  await heldAuth.shift()!.fulfill({ status: 200, contentType: "application/json", body: mom });
+  // Then the son is back (that tab signed in again) before the other reads answer.
+  await useAccount(page, SON);
+  const son = await (await page.request.get("/api/auth/state")).text();
+  holdAuth = false;
+  for (const r of heldAuth.splice(0))
+    await r.fulfill({ status: 200, contentType: "application/json", body: son });
+  await page.waitForTimeout(5_500);
+  await refocus(page);
+  await expect(page.getByTestId("whoami")).toHaveText(SON.name, { timeout: 10_000 });
+  await expect(page.getByTestId("auth-lock")).toHaveCount(0);
+  // The son's store went when mom was found: nothing of it comes back.
+  await page.waitForTimeout(800);
+  await expect(box(page)).toHaveValue("");
+  await expect(page.getByText("아들의 글 살구나무")).toHaveCount(0);
+  await expect(page.getByTestId("send-tray")).toHaveCount(0);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

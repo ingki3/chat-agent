@@ -40,6 +40,12 @@ export type Outgoing = {
    * back by itself. Anything else unsettled goes to the account's tray (`trayOf`) — no other screen takes it.
    */
   composer: string | null;
+  /**
+   * Put back into this composer (its own refusal, or the tray's 입력창으로): kept here all the same — until that
+   * composer sends again (`resent`), the user throws it away, or the server accepts it. The composer gone, it shows in
+   * the tray again (#308 RY6).
+   */
+  restoredTo: string | null;
   /** What is sent (trimmed); emptied once the server has answered. */
   text: string;
   /** As typed: what the composer gets back on a refusal; emptied once the server has answered. */
@@ -196,6 +202,7 @@ export class Outbox {
       {
         composer: null,
         ...e,
+        restoredTo: null,
         tag: null,
         state: held ? "held" : "sending",
         uncertain: false,
@@ -382,11 +389,50 @@ export class Outbox {
   readonly #composers = new Map<string, ComposerSlot>();
   readonly #views = new Map<string, number>();
 
+  /** Put back into composer `id`: kept until that composer sends again (or it is thrown away / accepted). */
+  markRestored(key: string, id: string) {
+    this.patch(key, { restoredTo: id });
+  }
+
+  /**
+   * Composer `id` sent what it holds now: the messages put back into it went with it (edited or not) — done here.
+   * `keys`: only those (a 깊이 조사 question that took exactly them).
+   */
+  resent(id: string, keys?: readonly string[]) {
+    const gone = this.#items.filter((e) => e.restoredTo === id && (!keys || keys.includes(e.key)));
+    if (!gone.length) return;
+    for (const e of gone) this.#tags.delete(e.key);
+    this.#set(this.#items.filter((e) => !gone.includes(e)));
+  }
+
+  /**
+   * Composer `id` emptied by the user (not by a send): what was put back into it is no longer there — shown in the
+   * tray again (never auto-restored a second time), so a later send of something else does not take it along.
+   */
+  unrestore(id: string) {
+    const back = this.#items.filter((e) => e.restoredTo === id);
+    if (!back.length) return;
+    this.#set(
+      this.#items.map((e) =>
+        e.restoredTo === id ? { ...e, restoredTo: null, composer: e.composer === id ? null : e.composer } : e,
+      ),
+    );
+  }
+
+  /** The messages put back into composer `id` (still kept). */
+  restoredIn(id: string): string[] {
+    return this.#items.flatMap((e) => (e.restoredTo === id ? [e.key] : []));
+  }
+
   /** A composer is mounted (or tells it has changed): the tray may offer it what it holds. */
   setComposer(id: string, slot: ComposerSlot | null) {
     if (slot) this.#composers.set(id, slot);
     else this.#composers.delete(id);
     this.#set([...this.#items]);
+  }
+
+  composerSlot(id: string | null): ComposerSlot | undefined {
+    return id ? this.#composers.get(id) : undefined;
   }
 
   hasComposer(id: string | null): boolean {
@@ -462,9 +508,12 @@ export class Outbox {
 export function trayOf(o: Outbox, items: readonly Outgoing[]): Outgoing[] {
   return items.filter((e) => {
     if (e.confirmed) return false;
+    // Put back into a composer still on screen: shown folded ("입력창에 있음"); that composer gone, shown again.
+    if (e.restoredTo) return true;
     if (e.state === "refused") return e.gone || !o.hasComposer(e.composer);
     if (e.state === "unknown") return e.gone || !o.viewing(e.target);
-    return false;
+    // On its way or waiting for its owner, with nothing on screen showing it: here, with that status.
+    return !o.hasComposer(e.composer) && !o.viewing(e.target);
   });
 }
 

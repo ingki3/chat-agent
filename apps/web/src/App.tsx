@@ -230,7 +230,14 @@ function AccountData({
     const gen = outbox.mismatchGen;
     void auth.state().then(
       (st) => {
+        if (gen !== outbox.mismatchGen) return; // a newer 409 starts its own read
         if (st.user?.id === account) outbox.clearMismatch(gen);
+        // Another account, or signed out: this account's store is closed at once, and this read is what the page
+        // goes by from here (that account's screens, or the sign-in) — nothing of this one is shown or restored again.
+        else {
+          outbox.close();
+          authClient.setQueryData(AUTH_KEY, st);
+        }
       },
       () => undefined,
     );
