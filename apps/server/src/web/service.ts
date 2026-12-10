@@ -384,7 +384,7 @@ export type WebServiceOptions = {
    */
   pageImage?: (
     scope: ToolScope,
-    c: { url: string; rawUrl?: string; pageUrl: string; site: string; sourceId: string },
+    c: { url: string; rawUrl: string; pageUrl: string; site: string; sourceId: string },
   ) => string | undefined;
 };
 
@@ -606,31 +606,24 @@ export class WebService {
     const excerpt = pdf ? stripGapMarks(cutText) : cutText;
     // The page's representative picture (#307): a handle of the run — never its address. Its description is the
     // page's words: in the external-content block only.
-    // Its candidates in priority order (worker.mjs `pageImages`): the first that passes the server's checks.
-    type PageImage = { url?: unknown; raw?: unknown; alt?: unknown };
+    // Its candidates in priority order (worker.mjs `pageImages`): the first that passes the server's checks. The
+    // model gets only its handle — no description (#307 replan RZ1: the page's words could spell the address).
+    type PageImage = { url?: unknown; raw?: unknown };
     const list = (Array.isArray(r.images) ? (r.images as unknown[]) : []).slice(0, 6) as PageImage[];
     let imageHandle: string | undefined;
-    let img: PageImage | undefined;
     if (!pdf)
       for (const c of list) {
-        if (!c || typeof c !== "object" || typeof c.url !== "string") continue;
+        if (!c || typeof c !== "object" || typeof c.url !== "string" || typeof c.raw !== "string") continue;
         imageHandle = this.opts.pageImage?.(scope, {
           url: c.url,
-          // The address as the page wrote it: checked for secrets too.
-          ...(typeof c.raw === "string" ? { rawUrl: c.raw } : {}),
+          // The address as the page wrote it: checked for secrets too (none: no candidate).
+          rawUrl: c.raw,
           pageUrl: row.finalUrl ?? row.url,
           site: row.site,
           sourceId: row.id,
         });
-        if (imageHandle) {
-          img = c;
-          break;
-        }
+        if (imageHandle) break;
       }
-    // The description is the page's words: known secrets masked before it is cut (a secret across the cut would
-    // otherwise leave its start), then cut to its shown length.
-    const alt = typeof img?.alt === "string" ? cut(scrubKnown(img.alt), 200) : "";
-    const imageLine = imageHandle ? `\nimage ${imageHandle}: ${alt || "(no description)"}` : "";
     return {
       ok: true,
       output: {
@@ -653,7 +646,7 @@ export class WebService {
         // of its own (review #237 14차).
         content: frameExternal({
           source: row.finalUrl ?? row.url,
-          content: `title: ${row.title}${imageLine}\n\n${excerpt}`,
+          content: `title: ${row.title}\n\n${excerpt}`,
         }),
       },
     };
@@ -702,6 +695,10 @@ export class WebService {
       if (!alive()) return { ok: false, code: "web_not_allowed" };
       const r = await this.worker({ op, url: url.toString(), redirect: "manual", timeoutMs: left }, proxy);
       if (!r.ok || typeof r.redirect !== "string") return r;
+      // The target as the site wrote it, with the resolved one (#307 replan RZ3): resolving can drop a part of it
+      // (`a/<secret>/../b`) the guard would then never see.
+      if (typeof r.rawRedirect === "string" && carriesSecret([r.rawRedirect]))
+        return { ok: false, code: "web_secret_blocked" };
       const next = checkUrl(r.redirect);
       if (!next.ok) return next;
       url = next.url;

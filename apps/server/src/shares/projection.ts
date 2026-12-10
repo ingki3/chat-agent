@@ -92,13 +92,22 @@ export function projectPart(p: MessagePart, withheld?: (fileId: string) => boole
 }
 
 /**
- * 답변 안 출처 이미지 (#307 확정 3): a message as a youth account gets it — every web picture withheld (caption and
- * source link kept). Also for its **own** conversations: a fork made while it was an adult one keeps the pictures'
- * files and marks, and the account's age is read now, at every request.
+ * 답변 안 출처 이미지 (#307 확정 3, replan RZ4): THE figure rule of a response — a message as `viewer` (the account as
+ * it is now) gets it: for a youth account every web picture's `file_ref.figure` is `withheld` (caption and source
+ * link kept); **nothing else** of the message changes (tool results, other parts stay as they are). Every response
+ * that hands out a message's parts applies it (docs/ops.md §17.4 table).
  */
-export function withholdWebFigures<M extends { parts: MessagePart[] }>(m: M): M {
-  if (!m.parts.some((p) => p.type === "file_ref" && p.figure)) return m;
-  return { ...m, parts: m.parts.map((p) => projectPart(p, () => true) ?? p) };
+export function withholdWebFigures<M extends { parts: MessagePart[] }>(
+  m: M,
+  viewer: { youth?: unknown } | undefined,
+): M {
+  if (viewer?.youth !== true || !m.parts.some((p) => p.type === "file_ref" && p.figure)) return m;
+  return {
+    ...m,
+    parts: m.parts.map((p) =>
+      p.type === "file_ref" && p.figure ? { ...p, figure: { ...p.figure, withheld: true as const } } : p,
+    ),
+  };
 }
 
 /** A stream event as a youth account gets it in its own conversation (#307): web pictures withheld. */
@@ -168,7 +177,15 @@ export class SharePolicy {
       p = this.contents(share);
       memo?.set(share.id, p);
     }
-    return this.users.byId(viewerId)?.youth === true ? this.withoutWebImages(p) : p;
+    return this.restrict(p, this.users.byId(viewerId));
+  }
+
+  /**
+   * A projection as `viewer` (the account as it is now) may see it (#307 확정 3): a youth account's has no web
+   * picture's file. The viewers' projections (`project`) and the owner's own preview both go through it.
+   */
+  restrict(p: Projection, viewer: { youth?: unknown } | undefined): Projection {
+    return viewer?.youth === true ? this.withoutWebImages(p) : p;
   }
 
   /**

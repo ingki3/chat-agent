@@ -339,17 +339,16 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   searchHits: (output) => {
     if (!output || typeof output !== "object" || Array.isArray(output)) return [];
     const o = output as Record<string, unknown>;
-    return (["organic", "news", "videos", "images"] as const)
+    // Image results (#307) are not here: the server registers their pages itself, from its own values, once it has
+    // judged each one (web/images.ts `searchImage`).
+    return (["organic", "news", "videos"] as const)
       .flatMap((k) => {
         const list = o[k];
         if (!Array.isArray(list)) return [];
         return list.flatMap((item: unknown) => {
           if (!item || typeof item !== "object" || Array.isArray(item)) return [];
           const x = item as Record<string, unknown>;
-          // An image result (#307): its independent page only, never a link that is the picture itself.
-          const page = k === "images" ? imageResultOf(x)?.pageUrl : undefined;
-          if (k === "images" && !page) return [];
-          const url = page ?? str(x.link);
+          const url = str(x.link);
           const title = str(x.title);
           if (!url || !title || isGoogleRedirect(url)) return [];
           const site = str(x.source) ?? str(x.domain);

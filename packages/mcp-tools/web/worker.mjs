@@ -317,7 +317,8 @@ export async function get(input, o) {
       } catch {
         throw new WebError("web_bad_url");
       }
-      if (o.manual) return { url, ...r, redirect: url };
+      // The target as the site wrote it goes along (`rawRedirect`): the server checks it with the resolved one.
+      if (o.manual) return { url, ...r, redirect: url, rawRedirect: String(loc) };
       continue;
     }
     return { url, ...r };
@@ -463,8 +464,8 @@ function metaContents(html, attr, value, max) {
  * The page's representative picture candidates (#307), in priority order — every `og:image:secure_url`, then every
  * `og:image`, then `twitter:image`, `twitter:image:src` (a page may repeat one; the first may be unusable) — each
  * absolute (against the page's final address), http(s), no credentials, at most 2048 characters, with the address as
- * the page wrote it (`raw`: the server checks it too) and the description (`og:image:alt` / `twitter:image:alt`, cut
- * generously: the server masks known secrets first, then cuts it). At most `MAX_PAGE_IMAGES`, no address twice. The
+ * the page wrote it (`raw`: the server checks it too; one longer than 2048 characters is no candidate). No
+ * description: the model writes the caption (#307 replan RZ1). At most `MAX_PAGE_IMAGES`, no address twice. The
  * server takes the first that passes its own checks; nothing is fetched here.
  * @param {string} html @param {URL} url
  */
@@ -477,20 +478,13 @@ export function pageImages(html, url) {
     ["property", "twitter:image"],
     ["name", "twitter:image:src"],
   ];
-  const alt = (
-    metaContent(html, "property", "og:image:alt") ??
-    metaContent(html, "name", "twitter:image:alt") ??
-    ""
-  )
-    .replace(/\s+/g, " ")
-    .trim();
-  const altOut = alt ? { alt: Array.from(alt).slice(0, 1000).join("") } : {};
   const out = [];
   const seen = new Set();
   for (const [attr, key] of keys)
     for (const raw of metaContents(html, attr, key, MAX_PAGE_IMAGES * 2)) {
       if (out.length >= MAX_PAGE_IMAGES) return out;
-      if (!raw) continue;
+      // The address as written is judged by the server: one too long to keep whole is not a candidate.
+      if (!raw || raw.length > MAX_IMAGE_URL) continue;
       let u;
       try {
         u = new URL(raw, url);
@@ -502,7 +496,7 @@ export function pageImages(html, url) {
       const href = u.toString();
       if (href.length > MAX_IMAGE_URL || seen.has(href)) continue;
       seen.add(href);
-      out.push({ url: href, raw: raw.slice(0, MAX_IMAGE_URL * 2), ...altOut });
+      out.push({ url: href, raw });
     }
   return out;
 }
@@ -582,7 +576,7 @@ const bounded = (t, max) => {
 export async function fetchPage(input, o) {
   const limits = { ...LIMITS, ...o.limits };
   const r = await get(input, { ...o, pdf: true });
-  if (r.redirect) return { redirect: r.redirect.toString() };
+  if (r.redirect) return { redirect: r.redirect.toString(), rawRedirect: r.rawRedirect };
   if (r.status < 200 || r.status >= 300) throw new WebError("web_http_error");
   const ct = String(r.headers["content-type"] ?? "").toLowerCase();
   let mime = ct.split(";")[0].trim();
@@ -670,7 +664,7 @@ export async function fetchImage(input, o) {
     headers: { accept: IMAGE_ACCEPT },
     limits: { ...o.limits, maxBytes: limits.maxImageBytes },
   });
-  if (r.redirect) return { redirect: r.redirect.toString() };
+  if (r.redirect) return { redirect: r.redirect.toString(), rawRedirect: r.rawRedirect };
   if (r.status < 200 || r.status >= 300) throw new WebError("web_http_error");
   const mime = String(r.headers["content-type"] ?? "")
     .toLowerCase()

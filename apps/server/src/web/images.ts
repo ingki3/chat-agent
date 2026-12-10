@@ -5,16 +5,9 @@ import zlib from "node:zlib";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
-import { requestUrl, type ImageHit } from "@agentlee/mcp-tools/skills";
+import type { ImageHit } from "@agentlee/mcp-tools/skills";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
-import {
-  asksForPictures,
-  FILE_LIMITS,
-  FileFigure,
-  figureMarker,
-  frameExternal,
-  WEB_IMAGE_LIMITS,
-} from "@agentlee/shared";
+import { asksForPictures, FILE_LIMITS, FileFigure, figureMarker, WEB_IMAGE_LIMITS } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, runs } from "../db/schema.js";
 import { FileAddCancelledError, FileLimitError, type FileRow, type FileStore } from "../files/store.js";
@@ -468,65 +461,39 @@ export function figureOf(r: WebImageRow): FileFigure {
 // ---------------------------------------------------------------------------------------------------------------
 // Candidates and the tool
 
-/** The fields of an image search result the model gets — an allow-list: never an address of the picture. */
-const IMAGE_RESULT_FIELDS = ["position", "source", "domain", "imageWidth", "imageHeight"] as const;
-
-/** Whether a text is (or holds) the picture's or its thumbnail's address — in any form a request would use. */
-function namesPicture(
-  v: string,
-  hit: Pick<ImageHit, "imageUrl" | "thumbnailUrl">,
-  raw: readonly string[],
-): boolean {
-  const t = v.trim();
-  if (!t) return false;
-  const req = requestUrl(t);
-  const own = [hit.imageUrl, hit.thumbnailUrl].filter((x): x is string => !!x);
-  if (req && own.includes(req)) return true;
-  return [...own, ...raw].some((u) => u.length >= 8 && t.includes(u.replace(/\/$/, "")));
-}
-
 /**
- * search-google `type: "images"` (#307): the output's `images` rebuilt from an allow-list of fields. Only results with
- * an independent page (`hits`: `link` not the picture itself, compared as requests — mcp-tools `imageResultOf`) stay;
- * each keeps its page (`link`, normalized, no fragment), its `sourceId` **only from `registered`** (the sources this
- * call registered — never a value the provider sent) and, when `keep` takes its picture as a candidate of the run, an
- * `imageHandle`. A field whose value is the picture's or its thumbnail's address is left out too (`namesPicture`).
- * The results' titles (the pages' words) go in one external-content block (`imageTitles`).
+ * search-google `type: "images"` (#307, replan RZ1·RZ2): the output's `images` rebuilt from the server's own values.
+ * Each result (`hits`: only results whose page is not the picture itself, compared as requests — mcp-tools
+ * `imageResultOf`) goes to `keep`, which decides whether its page link may be a source and its picture a candidate,
+ * registers the source from server-derived values and returns the handle and the page's host — or nothing: then the
+ * whole result is left out (no source, nothing returned). What the model gets of a result is only
+ * `{ imageHandle, position, domain, imageWidth, imageHeight }` — never a title, a source name or a link (any of
+ * them may spell the picture's address).
  */
 export function shapeImageResults(
   output: unknown,
   hits: ImageHit[],
-  registered: ReadonlyMap<object, string>,
-  keep: (hit: ImageHit) => string | undefined,
+  keep: (hit: ImageHit) => { handle: string; domain: string } | undefined,
 ): void {
   if (!output || typeof output !== "object" || Array.isArray(output)) return;
   const o = output as Record<string, unknown>;
   if (!("images" in o)) return;
-  const byItem = new Map(hits.map((h) => [h.item, h]));
-  const titles: string[] = [];
   const shaped: Record<string, unknown>[] = [];
-  for (const x of Array.isArray(o.images) ? o.images : []) {
-    const h = x && typeof x === "object" ? byItem.get(x as Record<string, unknown>) : undefined;
-    if (!h) continue;
-    const item = h.item;
-    const raw = [item.imageUrl, item.thumbnailUrl].filter((v): v is string => typeof v === "string");
-    const sourceId = registered.get(item);
-    const handle = sourceId ? keep(h) : undefined;
-    const out: Record<string, unknown> = { link: h.pageUrl };
-    for (const k of IMAGE_RESULT_FIELDS) {
-      const v = item[k];
-      if (typeof v === "number" || (typeof v === "string" && !namesPicture(v, h, raw))) out[k] = v;
-    }
-    if (sourceId) out.sourceId = sourceId;
-    if (handle) out.imageHandle = handle;
-    const title = typeof item.title === "string" ? item.title.trim() : "";
-    if (title && !namesPicture(title, h, raw))
-      titles.push(`[${handle ?? `#${shaped.length + 1}`}] ${cut(title, 200)}`);
+  for (const h of hits) {
+    const kept = keep(h);
+    if (!kept) continue;
+    const out: Record<string, unknown> = { imageHandle: kept.handle };
+    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+    const position = num(h.item.position);
+    if (position !== undefined) out.position = position;
+    out.domain = kept.domain;
+    const w = num(h.item.imageWidth);
+    const hh = num(h.item.imageHeight);
+    if (w !== undefined) out.imageWidth = w;
+    if (hh !== undefined) out.imageHeight = hh;
     shaped.push(out);
   }
   o.images = shaped;
-  if (titles.length)
-    o.imageTitles = frameExternal({ source: "search:search-google:images", content: titles.join("\n") });
 }
 
 /** A search image result as the skill printed it (#307): its raw picture address and the executor's verdict. */
@@ -598,6 +565,8 @@ type RunCandidates = {
   byHandle: Map<string, Candidate>;
   /** `<picture>\n<page>` → handle: the same picture on another page is another candidate (its own source). */
   byKey: Map<string, string>;
+  /** The next handle's number (a handle taken back is never given again). */
+  next: number;
   off: () => void;
 };
 
@@ -753,10 +722,12 @@ export class WebImages {
    */
   candidate(
     scope: ToolScope,
-    c: { url: string; rawUrl?: string | undefined; pageUrl: string },
+    c: { url: string; rawUrl: string | undefined; pageUrl: string },
   ): string | undefined {
     if (!this.offered(scope) || !this.requested(scope)) return undefined;
-    const raws = [c.url, ...(c.rawUrl !== undefined ? [c.rawUrl] : [])];
+    // No address as written to judge (replan RZ3): fail closed.
+    if (c.rawUrl === undefined) return undefined;
+    const raws = [c.url, c.rawUrl];
     if (raws.some(masked)) return undefined;
     const checked = checkUrl(c.url);
     if (!checked.ok) return undefined;
@@ -779,15 +750,15 @@ export class WebImages {
         off();
         return undefined;
       }
-      run = { at: this.now(), byHandle: new Map(), byKey: new Map(), off };
+      run = { at: this.now(), byHandle: new Map(), byKey: new Map(), next: 1, off };
       this.candidates.set(scope.runId, run);
       this.bound();
     }
     const key = `${url}\n${pageUrl}`;
     const known = run.byKey.get(key);
     if (known) return known;
-    if (run.byHandle.size >= WEB_IMAGE_CHECKS.candidatesPerRun) return undefined;
-    const handle = `w${run.byHandle.size + 1}`;
+    if (run.next > WEB_IMAGE_CHECKS.candidatesPerRun) return undefined;
+    const handle = `w${run.next++}`;
     run.byHandle.set(handle, {
       handle,
       userId: scope.userId,
@@ -802,27 +773,50 @@ export class WebImages {
   }
 
   /**
-   * search-google `type: "images"` (#307): the results shaped (`shapeImageResults`), the addresses kept here. `raw`:
-   * the executor's verdict on each result as the skill printed it, before masking or normalizing
-   * (`rawImagesOf`) — a result it refused gets no handle; an accepted one keeps its raw address, checked again before
-   * the attach.
+   * One search-google image result (#307, replan RZ2·RZ3): its handle and its page's host, or undefined — then the
+   * result is left out whole. In this order, before anything is stored:
+   * 1. the executor's verdict on the result as the skill printed it (`raw`, `rawImagesOf`) — none, or refused: no
+   *    handle (fail closed);
+   * 2. the page link is eligible: a public http(s) page (the URL check), normalized without its fragment and not the
+   *    picture or its thumbnail, no secret and no masking marker in it as printed or as normalized, short enough to
+   *    keep once masked;
+   * 3. the picture is a candidate (`candidate`, its raw address carried for the check before the attach);
+   * 4. the page is registered as a source from the server's own values (its address, its host as title and site) —
+   *    if that fails, the candidate goes again.
    */
-  searchImages(
+  searchImage(
     scope: ToolScope,
-    output: unknown,
-    hits: ImageHit[],
-    registered: ReadonlyMap<object, string>,
-    raw: readonly (RawImage | undefined)[] | undefined,
-  ): void {
-    shapeImageResults(output, hits, registered, (h) => {
-      const r = raw?.[h.index];
-      if (raw && (!r || r.refused)) return undefined;
-      return this.candidate(scope, {
-        url: h.imageUrl,
-        rawUrl: r?.url ?? (typeof h.item.imageUrl === "string" ? h.item.imageUrl : h.imageUrl),
-        pageUrl: h.pageUrl,
-      });
-    });
+    provider: string,
+    hit: ImageHit,
+    raw: RawImage | undefined,
+  ): { handle: string; domain: string } | undefined {
+    if (!raw || raw.refused || raw.url === undefined) return undefined;
+    const web = this.o.web();
+    if (!web) return undefined;
+    const page = checkUrl(hit.pageUrl);
+    if (!page.ok) return undefined;
+    const pageUrl = page.url.toString();
+    const rawLink = typeof hit.item.link === "string" ? hit.item.link : "";
+    if (masked(rawLink) || masked(pageUrl) || carriesSecret([rawLink, pageUrl])) return undefined;
+    if (scrubKnown(pageUrl).length > WEB_IMAGE_LIMITS.pageUrlChars) return undefined;
+    const handle = this.candidate(scope, { url: hit.imageUrl, rawUrl: raw.url, pageUrl });
+    if (!handle) return undefined;
+    const site = siteOfUrl(pageUrl);
+    const id = web.registerHit(provider, { url: pageUrl, title: site, site }, scope)?.id;
+    if (!id) {
+      this.drop(scope.runId, handle);
+      return undefined;
+    }
+    return { handle, domain: site };
+  }
+
+  /** A candidate taken back (its source could not be registered): its handle answers `web_image_none`. */
+  private drop(runId: string, handle: string): void {
+    const run = this.candidates.get(runId);
+    const c = run?.byHandle.get(handle);
+    if (!run || !c) return;
+    run.byHandle.delete(handle);
+    for (const [k, v] of run.byKey) if (v === handle) run.byKey.delete(k);
   }
 
   /** A run's candidates and answers gone (its tokens were revoked: it ended). */

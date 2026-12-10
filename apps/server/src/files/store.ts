@@ -265,6 +265,16 @@ export class FileStore {
     return !!this.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(fileId);
   }
 
+  /**
+   * THE age rule of a stored file (#307 확정 3, replan RZ4): a web picture's copy is never for a youth account — its
+   * own (a fork made while it was an adult one keeps the mark) as well as another's. `viewer` is the account as it is
+   * now (read at every request). Every owner path that lists or serves files asks this: the HTTP file routes and the
+   * MCP file tools (`FileTools`, which also never read a web picture's text).
+   */
+  webImageAllowed(viewer: { youth?: unknown } | undefined, f: Pick<FileRow, "id">): boolean {
+    return !(viewer?.youth === true && this.isWebImage(f.id));
+  }
+
   /** Absolute path of a file's bytes (where it should be — reads and writes go through `storeDir`). */
   pathOf(f: Pick<FileRow, "userId" | "conversationId" | "id">): string {
     return this.paths.uploadedFile(f.userId, f.conversationId, f.id);

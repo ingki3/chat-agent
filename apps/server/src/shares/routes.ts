@@ -280,7 +280,8 @@ export function registerShareRoutes(
     const p =
       s.ownerId === user.id
         ? s.revokedAt === null
-          ? sharing.contents(s)
+          ? // The owner's own preview, as the owner may see it now (#307: a youth account's has no web picture).
+            sharing.restrict(sharing.contents(s), user)
           : null
         : sharing.project(s, user.id);
     if (!p) return deny(reply, 403, "forbidden");

@@ -942,7 +942,8 @@ export class McpService {
       ...(o.fetchProxy ? { fetchProxy: o.fetchProxy } : {}),
       ...(o.pdf ? { pdf: o.pdf } : {}),
       // A page's representative picture (#307): a candidate of the run, when it may add pictures.
-      pageImage: (scope, c) => this.webImages?.candidate(scope, { url: c.url, pageUrl: c.pageUrl }),
+      pageImage: (scope, c) =>
+        this.webImages?.candidate(scope, { url: c.url, rawUrl: c.rawUrl, pageUrl: c.pageUrl }),
     });
   }
 
@@ -2096,33 +2097,22 @@ export class McpService {
         : Promise.resolve<SkillResult>({ ok: false, code: "skill_quota" }),
     );
     if (!r) return { ok: false, code: "skill_busy" };
-    const registered =
-      r.ok && skill.searchHits && this.web
-        ? this.registerHits(skill, r.output, scope)
-        : new Map<object, string>();
-    // Image results (#307): their addresses kept on the server (or dropped) and taken out of what the model gets.
+    if (r.ok && skill.searchHits && this.web) this.registerHits(skill, r.output, scope);
+    // Image results (#307): each judged (the executor's raw verdict, its page link) before its page is registered
+    // from the server's own values; the model gets only handles and the server's facts about them.
     if (r.ok && skill.imageHits) {
       const hits = skill.imageHits(r.output);
-      if (this.webImages)
-        this.webImages.searchImages(scope, r.output, hits, registered, rawImagesOf(r.output));
-      else shapeImageResults(r.output, hits, registered, () => undefined);
+      const raws = rawImagesOf(r.output);
+      const images = this.webImages;
+      shapeImageResults(r.output, hits, (h) => images?.searchImage(scope, skill.name, h, raws?.[h.index]));
     }
     return r;
   }
 
-  /**
-   * A search skill's results become sources (#50); each item gets its `sourceId` (null when not stored). Returns the
-   * items this call registered with their ids (#307: image handles come from this map only — never from a `sourceId`
-   * the provider sent).
-   */
-  private registerHits(skill: BundledSkill, output: unknown, scope: ToolScope): Map<object, string> {
-    const registered = new Map<object, string>();
-    for (const { item, hit } of skill.searchHits?.(output) ?? []) {
-      const id = this.web?.registerHit(skill.name, hit, scope)?.id ?? null;
-      item.sourceId = id;
-      if (id) registered.set(item, id);
-    }
-    return registered;
+  /** A search skill's results become sources (#50); each item gets its `sourceId` (null when not stored). */
+  private registerHits(skill: BundledSkill, output: unknown, scope: ToolScope): void {
+    for (const { item, hit } of skill.searchHits?.(output) ?? [])
+      item.sourceId = this.web?.registerHit(skill.name, hit, scope)?.id ?? null;
   }
 
   /**

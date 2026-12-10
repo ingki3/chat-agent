@@ -30,32 +30,47 @@ export const FIGURE_MARKER = /^\\?\[그림 ([1-9])\\?\]$/;
 export const figureMarker = (n: number) => `[그림 ${n}]`;
 
 const PICTURE_KO = "(?:사진|이미지|그림|짤)";
-/** "Without pictures", said outright: always wins (확정 2 — no image search, no picture). */
+const PICTURE_EN = "(?:images?|pictures?|photos?|pics?)";
+/** A quantity or a softener between the picture word and the verb (`2장`, `몇 장`, `좀`, `도 같이` …). */
+const BETWEEN_KO =
+  "(?:\\s*(?:\\d+\\s*장|[한두세네다섯]+\\s*장|몇\\s*장|여러\\s*장|하나|몇\\s*개|좀|같이|함께|도|더|만|들))*";
+/**
+ * Not wanted, said outright — wins over everything (확정 2: no image search, no picture), in the same sentence as a
+ * picture word: `없이`, `빼고`, `말고`, `제외`, `생략`, `금지`, `필요 없`, `안 …`, and every `…지 마/말/않` form
+ * (`첨부하지 마세요`, `포함하지 말아 줘`, `넣지 않아도`); in English `no`, `without`, `skip`, `don't`, `do not`, `never`,
+ * `not … needed`.
+ */
 const NO_PICTURES = [
   new RegExp(
-    `${PICTURE_KO}\\s*(?:은|는|이|가|을|를|도)?\\s*(?:없이|빼고|빼서|말고|제외|필요\\s*없|안\\s*(?:넣|붙|보여|줘|돼)|넣지|붙이지|보여\\s*주지|주지\\s*마|생략|금지)`,
+    `${PICTURE_KO}[^.?!\\n]{0,24}?(?:없이|빼고|빼서|말고|제외|생략|금지|필요\\s*(?:없|않)|지\\s*(?:마|말|않)|안\\s*(?:넣|붙|보여|줘|돼|해|첨부|포함|가져))`,
   ),
-  /\b(?:without|no|skip|omit|exclude)\s+(?:any\s+|the\s+)?(?:images?|pictures?|photos?|pics?)\b/i,
-  /\b(?:don'?t|do\s+not|never)\s+(?:show|add|include|attach|use|send|give)\b[^.?!\n]{0,30}\b(?:images?|pictures?|photos?|pics?)\b/i,
-  /\b(?:images?|pictures?|photos?|pics?)\s+(?:are\s+|is\s+)?(?:not\s+needed|unnecessary)\b/i,
+  new RegExp(
+    `\\b(?:no|without|skip|omit|exclude|don'?t|do\\s+not|never|not)\\b[^.?!\\n]{0,30}\\b${PICTURE_EN}\\b`,
+    "i",
+  ),
+  new RegExp(`\\b${PICTURE_EN}\\s+(?:are\\s+|is\\s+)?(?:not\\s+needed|unnecessary)\\b`, "i"),
 ];
-/** Asking to be shown or given pictures: a picture word and, right after it, a verb of showing or giving. */
+/** Asking to be shown or given pictures: a picture word, then (after a particle, a quantity) a verb of providing. */
 const GIVE_PICTURES = [
   new RegExp(
-    `${PICTURE_KO}(?:들)?\\s*(?:도|을|를|이|가|은|는|로|으로|과|와|이랑|랑|하고|으로도|로도)?\\s*(?:(?:좀|하나|한\\s*장|몇\\s*장|두\\s*장|세\\s*장|같이|함께|도)\\s*)*(?:보여|보이|찾아|넣어|붙여|첨부|가져|띄워|곁들|포함|올려|달아|있으면|있어|있나|있을까|줘|주세|주실|부탁)`,
+    `${PICTURE_KO}(?:들)?\\s*(?:도|을|를|이|가|은|는|로|으로|과|와|이랑|랑|하고|으로도|로도)?${BETWEEN_KO}\\s*(?:보여|보이|찾아|넣어|붙여|첨부|가져|띄워|곁들|포함|올려|달아|있으면|있어|있나|있을까|줘|주세|주실|부탁)`,
   ),
-  /\b(?:show|find|add|include|attach|display|give|send|get)\b[^.?!\n]{0,30}\b(?:images?|pictures?|photos?|pics?)\b/i,
-  /\b(?:images?|pictures?|photos?|pics?)\s+(?:of|please)\b/i,
-  /\bwith\s+(?:some\s+|a\s+few\s+)?(?:images?|pictures?|photos?|pics?)\b/i,
+  new RegExp(
+    `\\b(?:show|find|add|include|attach|display|give|send|get)\\b[^.?!\\n]{0,30}\\b${PICTURE_EN}\\b`,
+    "i",
+  ),
+  new RegExp(`\\b${PICTURE_EN}\\s+(?:of|please)\\b`, "i"),
+  new RegExp(`\\bwith\\s+(?:some\\s+|a\\s+few\\s+|\\d+\\s+)?${PICTURE_EN}\\b`, "i"),
 ];
 
 /**
- * Whether a user's message asks for pictures (확정 2: web pictures only when asked) — on purpose a simple, documented
- * word check (docs/ops.md §17.4):
- * - saying they are not wanted wins (`사진 없이`, `이미지 빼고`, `without images`, `no pictures`, `don't show photos`);
- * - otherwise a picture word (사진·이미지·그림·짤, photo/image/picture/pic) with a verb of showing or giving right after
- *   it (`사진 보여줘`, `이미지도 넣어 줘`, `show me a photo`, `pictures of …`). Talking about pictures (`이미지 파일
- *   형식의 차이`) is not asking for one.
+ * Whether a user's message asks for pictures (확정 2: web pictures only when asked) — on purpose a simple word check
+ * whose rule table is docs/ops.md §17.4 (the table's examples are tests; a sentence outside it judged wrong is a best-
+ * effort miss, replan RZ5):
+ * - not wanted, said outright, wins (`NO_PICTURES`);
+ * - otherwise a picture word with a verb of providing right after it, quantities allowed (`GIVE_PICTURES`:
+ *   `사진 보여줘`, `사진 2장 보여줘`, `이미지도 넣어 줘`, `show me a photo`, `pictures of …`). Talking about pictures
+ *   (`이미지 파일 형식의 차이`) is not asking for one.
  */
 export function asksForPictures(text: string): boolean {
   if (NO_PICTURES.some((re) => re.test(text))) return false;

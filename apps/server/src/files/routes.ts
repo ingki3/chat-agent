@@ -248,8 +248,7 @@ export function registerFileRoutes(
       const p = viewOf(app, req, { conversationId: req.params.id });
       if (p === null) return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
       // A youth account (#307 확정 3): no web picture's copy, in its own conversations either (a fork's).
-      const youth = req.ctx.user?.youth === true;
-      const all = store.list(req.params.id).filter((f) => !youth || !store.isWebImage(f.id));
+      const all = store.list(req.params.id).filter((f) => store.webImageAllowed(req.ctx.user, f));
       // A shared viewer (#29): the projection's files only.
       const items = p
         ? all.filter((f) => p.files.has(f.id)).map((f) => app.sharing!.file(f, p))
@@ -337,12 +336,9 @@ export function registerFileRoutes(
   });
 
   const read = { resource: { kind: FILE_KIND, action: "read" as const } };
-  /**
-   * 답변 안 출처 이미지 (#307 확정 3): a web picture's copy is never served to a youth account — its own (a fork made
-   * while it was an adult one, the mark kept) as well as a share's; the account's age is read at every request.
-   */
+  /** 답변 안 출처 이미지 (#307 확정 3): the one age rule (`FileStore.webImageAllowed`), the account as it is now. */
   const withheld = (req: { ctx: { user?: { youth?: unknown } | undefined } }, f: { id: string }) =>
-    req.ctx.user?.youth === true && store.isWebImage(f.id);
+    !store.webImageAllowed(req.ctx.user, f);
   app.get<{ Params: { id: string } }>("/api/files/:id", { config: read }, async (req, reply) => {
     const f = store.get(req.params.id)!;
     const p = viewOf(app, req, { fileIn: f.conversationId });

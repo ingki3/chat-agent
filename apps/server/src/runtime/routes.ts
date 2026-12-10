@@ -4,7 +4,13 @@ import { toMessage, type ConversationStore } from "../conversations/store.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { AttachmentError } from "../files/store.js";
 import { openSse } from "../sse.js";
-import { projectEvent, sharedWith, viewOf, withholdWebEvent } from "../shares/projection.js";
+import {
+  projectEvent,
+  sharedWith,
+  viewOf,
+  withholdWebEvent,
+  withholdWebFigures,
+} from "../shares/projection.js";
 import type { StreamEvent } from "@agentlee/shared";
 import {
   IdempotencyConflictError,
@@ -34,12 +40,14 @@ export function startRun(
   conversations: ConversationStore,
   input: Parameters<RunManager["begin"]>[0],
   created = 201,
+  /** The caller as it is now (#307: a request repeated with its key gets the finished answer — its figures as for them). */
+  viewer?: { youth?: unknown },
 ) {
   try {
     const r = runs.begin(input);
     return reply.code(r.reused ? 200 : created).send({
-      message: r.user ? toMessage(r.user) : null,
-      assistant: toMessage(conversations.messageById(r.assistant.id)!),
+      message: r.user ? withholdWebFigures(toMessage(r.user), viewer) : null,
+      assistant: withholdWebFigures(toMessage(conversations.messageById(r.assistant.id)!), viewer),
       run: toRun(r.run),
       revision: conversations.get(input.conversationId)!.revision,
     });
