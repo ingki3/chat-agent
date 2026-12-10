@@ -457,6 +457,24 @@ describe("python_run: working folder, inputs and outputs (scripted runner)", () 
     expect(s.jobs).toHaveLength(0);
   });
 
+  it("a web picture's copy (#307, `web_images`) is never copied into the working folder", async () => {
+    const s = scripted(() => report());
+    const t = await start({ runner: s.runner });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const { file } = await t.sentFile(t.f.cookies.owner, c.id, "a.csv", "a\n1\n");
+    t.db.$client
+      .prepare(
+        "INSERT INTO web_images (file_id, figure, caption, site, page_url, width, height, created_at) VALUES (?, 1, 'c', 'example.org', 'https://example.org/', 8, 8, 0)",
+      )
+      .run(file.id);
+    const scope = await t.scopeOf(c.id);
+    expect(await svcFor(t, s.runner).run(scope, { code: "1", files: [file.id] })).toEqual({
+      ok: false,
+      code: "python_file_not_found",
+    });
+    expect(s.jobs).toHaveLength(0);
+  });
+
   it("a stored file whose bytes changed on disk is not copied (hash check)", async () => {
     const s = scripted(() => report());
     const t = await start({ runner: s.runner });

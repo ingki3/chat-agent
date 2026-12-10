@@ -248,6 +248,12 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "files.kind": ENUM,
   "files.media_type": { exempt: "the media type of the detected kind (FILE_KINDS, server-chosen)" },
   "files.sha256": HASH,
+  // 답변 안 출처 이미지 (#307): written with the file (WebImages.attach → FileStore.addGenerated commit), copied by a
+  // fork (WebImageStore.copy) — scrubbed on every write.
+  "web_images.file_id": ID,
+  "web_images.caption": { write: "WebImageStore.insert / copy (scrubbed)", rescrub: "text" },
+  "web_images.site": { write: "WebImageStore.insert / copy (scrubbed)", rescrub: "text" },
+  "web_images.page_url": { write: "WebImageStore.insert / copy (scrubbed)", rescrub: "text" },
   // Extracted text of uploads (#48): file text, scrubbed on write and rescrubbed; the rest is the server's own.
   "file_extracts.file_id": ID,
   "file_extracts.status": ENUM,

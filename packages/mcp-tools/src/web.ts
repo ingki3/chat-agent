@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { WEB_IMAGE_LIMITS } from "@agentlee/shared";
 import { citeSnippet, type ServerToolInfo } from "./index.js";
 import { SAFE_TEXT } from "./skills.js";
 
@@ -27,7 +28,7 @@ export const WEB_SEARCH_TOOL: ServerToolInfo = {
 export const WEB_FETCH_TOOL: ServerToolInfo = {
   name: "web_fetch",
   description:
-    "Fetches one public web page or PDF (http/https; HTML, plain text, JSON or PDF) and returns its title, site, date when known, final URL, sourceType (government, academic, organization, other — by its domain), a sourceId and the beginning of its readable text (the first 10,000 characters; `characters` is the whole length). The full text is stored as the source for citations: use web_find to search the rest of a long page. Never use it on addresses of this machine or a home network: they are refused.",
+    "Fetches one public web page or PDF (http/https; HTML, plain text, JSON or PDF) and returns its title, site, date when known, final URL, sourceType (government, academic, organization, other — by its domain), a sourceId and the beginning of its readable text (the first 10,000 characters; `characters` is the whole length). The full text is stored as the source for citations: use web_find to search the rest of a long page. When the page has a representative picture and pictures can be added to this answer, `imageHandle` names it (nothing else of the picture is given: write the caption yourself): see web_image_attach. Never use it on addresses of this machine or a home network: they are refused.",
   input: {
     url: z.string().min(1).max(2048).describe("Absolute http(s) URL."),
   },
@@ -65,6 +66,28 @@ export const WEB_FIND_TOOL: ServerToolInfo = {
       .regex(/^\P{Cc}+$/u)
       .describe("A phrase or a few keywords."),
     maxResults: z.number().int().min(1).max(8).optional().describe("Default 5."),
+  },
+};
+
+/**
+ * 답변 안 출처 이미지 (#307): a picture of a page read in this answer (web_fetch's `imageHandle`) or of an image search
+ * result (search-google `type: "images"`, each result's `imageHandle`), fetched by the server, checked, re-encoded
+ * and stored with the answer. The model never handles the picture's address: only the server's handle.
+ */
+export const WEB_IMAGE_ATTACH_TOOL: ServerToolInfo = {
+  name: "web_image_attach",
+  description: `Adds a picture from the web to this answer — only when the user asked for pictures, photos or images (at most ${WEB_IMAGE_LIMITS.perAnswer} per answer). image: an imageHandle from web_fetch (a page read in this answer) or from search-google with type "images". The server fetches the picture, checks it and stores a copy; the user sees it with your caption and a link to its source page. Returns {figure, marker}: write the marker (e.g. "[그림 1]") alone on its own line, as a paragraph by itself, where the picture belongs — never an image URL or image markdown. caption: a short description in your own words of what the picture shows (no claims that need a citation). Never use a picture that is sexual, violent, hateful or shows private people without need.`,
+  input: {
+    image: z
+      .string()
+      .regex(/^w[1-9][0-9]{0,2}$/)
+      .describe("An imageHandle (e.g. w1) from web_fetch or search-google images in this answer."),
+    caption: z
+      .string()
+      .min(1)
+      .max(WEB_IMAGE_LIMITS.captionChars)
+      .regex(/^[^\p{Cc}]+$/u)
+      .describe("What the picture shows, in a few words."),
   },
 };
 

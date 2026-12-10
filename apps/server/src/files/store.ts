@@ -260,6 +260,21 @@ export class FileStore {
       .get(fileId, fileId);
   }
 
+  /** Whether this file is a web picture's copy (#307: its `web_images` mark — kept by forks). */
+  isWebImage(fileId: string): boolean {
+    return !!this.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(fileId);
+  }
+
+  /**
+   * THE age rule of a stored file (#307 확정 3, replan RZ4): a web picture's copy is never for a youth account — its
+   * own (a fork made while it was an adult one keeps the mark) as well as another's. `viewer` is the account as it is
+   * now (read at every request). Every owner path that lists or serves files asks this: the HTTP file routes and the
+   * MCP file tools (`FileTools`, which also never read a web picture's text).
+   */
+  webImageAllowed(viewer: { youth?: unknown } | undefined, f: Pick<FileRow, "id">): boolean {
+    return !(viewer?.youth === true && this.isWebImage(f.id));
+  }
+
   /** Absolute path of a file's bytes (where it should be — reads and writes go through `storeDir`). */
   pathOf(f: Pick<FileRow, "userId" | "conversationId" | "id">): string {
     return this.paths.uploadedFile(f.userId, f.conversationId, f.id);
@@ -427,6 +442,11 @@ export class FileStore {
      * rolls the row back and removes the file (`FileAddCancelledError`).
      */
     video?: { jobId: string; commit: (row: FileRow) => boolean };
+    /**
+     * #307: runs in the **same transaction** as the insert (a web picture's mark, figure number and source —
+     * `WebImageStore.insert`): false (or a throw) rolls the row back and removes the file (`FileAddCancelledError`).
+     */
+    commit?: (row: FileRow) => boolean;
   }): Promise<FileRow> {
     const row: FileRow = {
       id: crypto.randomUUID(),
@@ -484,10 +504,11 @@ export class FileStore {
                 ...placesArgs(row.conversationId, input.video?.jobId ?? ""),
                 FILE_LIMITS.perConversation,
               ).changes === 1;
-          if (!inserted || !input.video) return inserted;
+          const commit = input.video?.commit ?? input.commit;
+          if (!inserted || !commit) return inserted;
           let ok: boolean;
           try {
-            ok = input.video.commit(row);
+            ok = commit(row);
           } catch {
             ok = false;
           }

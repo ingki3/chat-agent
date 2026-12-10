@@ -905,6 +905,28 @@ export const files = sqliteTable(
 );
 
 /**
+ * 답변 안 출처 이미지 (#307): a file of the conversation that is a web picture's checked, re-encoded copy — the
+ * persistent mark that it came from the web (`image_generate` never sends it on as a reference, a youth viewer of a
+ * share never gets it, a fork keeps the mark), with what its answer shows next to it: the answer's figure number,
+ * the caption, the source page and site, and the copy's size. Written in the same transaction as the file's row
+ * (files/store.ts `addGenerated` `commit`); goes with the file. The picture's own address is never kept.
+ */
+export const webImages = sqliteTable("web_images", {
+  fileId: text("file_id")
+    .primaryKey()
+    .references(() => files.id, { onDelete: "cascade" }),
+  /** The answer's figure number (`[그림 N]`, 1–9). */
+  figure: integer("figure").notNull(),
+  caption: text("caption").notNull(),
+  site: text("site").notNull(),
+  /** The page the picture came with (a page read in the answer, or an image search result's page). */
+  pageUrl: text("page_url").notNull(),
+  width: integer("width").notNull(),
+  height: integer("height").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+/**
  * Cancelled uploads that have not arrived (review #102 7차): `DELETE /api/uploads/:uploadId` came before (or during)
  * the upload, so the upload is refused when it comes — also after a restart. A record goes when it is resolved (the
  * upload came and was refused) or after 6 hours; a user has at most 100 at a time (files/store.ts).

@@ -219,7 +219,10 @@ export class FileTools {
     return (
       f.conversationId === scope.conversationId &&
       f.userId === scope.userId &&
-      this.store.isActiveAttachment(f)
+      this.store.isActiveAttachment(f) &&
+      // A web picture's copy (#307, replan RZ4): never a text source (it is never extracted — no OCR — so nothing
+      // to list, read, search or cite), whatever the account's age; its answer shows it with its caption.
+      !this.store.isWebImage(f.id)
     );
   }
 

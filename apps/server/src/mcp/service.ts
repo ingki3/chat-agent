@@ -23,6 +23,7 @@ import {
   CITE_TOOL,
   SOURCES_LIST_TOOL,
   WEB_FETCH_TOOL,
+  WEB_IMAGE_ATTACH_TOOL,
   WEB_FIND_TOOL,
   WEB_SEARCH_TOOL,
 } from "@agentlee/mcp-tools/web";
@@ -105,6 +106,15 @@ import {
   type WebWorker,
 } from "../web/service.js";
 import type { PdfReader } from "../web/pdf.js";
+import {
+  noteRawImages,
+  rawImagesOf,
+  shapeImageResults,
+  WebImages,
+  type ImageDecoder,
+} from "../web/images.js";
+import type { Db } from "../db/client.js";
+import type { FileStore } from "../files/store.js";
 import { findPassages } from "../citations/passages.js";
 import { hasGapMarks, visibleIndex } from "../citations/verify.js";
 
@@ -524,7 +534,11 @@ export function sandboxedSkillRunner(o: SandboxedRunnerOptions = {}): SkillRunne
     // A skill must never hand a secret back to the model (an API echoing its key, a debug print): its own
     // secrets exactly (refused if any is left), then every other secret the server knows (review round 23).
     const res = redactOutput(r.stdout, secretValues);
-    return res.ok ? { ok: true, output: scrubKnownDeep(res.output) } : res;
+    if (!res.ok) return res;
+    const output = scrubKnownDeep(res.output);
+    // Image results (#307): judged here, on what the skill printed (before masking and normalizing).
+    if (skill.imageHits) noteRawImages(output, r.stdout, secretValues);
+    return { ok: true, output };
   };
 }
 
@@ -709,6 +723,11 @@ export type WebOptions = {
   worker?: WebWorker;
   fetchProxy?: Proxy;
   searchProviders?: readonly SearchProvider[];
+  /**
+   * 답변 안 출처 이미지 (#307): `web_image_attach` and the candidates it uses (web/images.ts). Without it (or without a
+   * decoder here) the tool is not offered and no picture address is kept.
+   */
+  images?: { db: Db; files: () => FileStore | undefined; decoder: () => ImageDecoder | undefined };
 };
 
 /**
@@ -763,6 +782,8 @@ export class McpService {
   private readonly runner: SkillRunner;
   /** Web search and fetch (#50), when configured. */
   readonly web: WebService | undefined;
+  /** 답변 안 출처 이미지 (#307), when configured with the web tools. */
+  readonly webImages: WebImages | undefined;
   /** The server's own tools (web, artifacts): every active user has them. */
   private readonly tools: readonly ServerToolInfo[];
   /** Finance tools (#30), when configured: each user gets those of the finance skills they may use. */
@@ -796,6 +817,19 @@ export class McpService {
         proxy: (s) => this.proxyFor(s.name, s.hosts),
       });
     this.web = opts.web ? this.buildWeb(opts.web) : undefined;
+    const images = opts.web?.images;
+    this.webImages =
+      this.web && images
+        ? new WebImages({
+            db: images.db,
+            files: images.files,
+            web: () => this.web,
+            decoder: images.decoder,
+            users: this.users,
+            alive: (scope) => this.tokens.hasRun(scope.runId),
+            onStop: (scope, fn) => this.tokens.onRevoke(scope.runId, fn),
+          })
+        : undefined;
     this.tools = [
       ...(this.web
         ? [
@@ -907,6 +941,10 @@ export class McpService {
       onStop: (scope, fn) => this.tokens.onRevoke(scope.runId, fn),
       ...(o.fetchProxy ? { fetchProxy: o.fetchProxy } : {}),
       ...(o.pdf ? { pdf: o.pdf } : {}),
+      // A page's representative picture (#307): a candidate of the run, when it may add pictures.
+      pageImage: (scope, c) =>
+        this.webImages?.pageImage(scope, { url: c.url, rawUrl: c.rawUrl, pageUrl: c.pageUrl }),
+      pinnedPageImage: (scope, pageUrl) => this.webImages?.pinnedPage(scope, pageUrl),
     });
   }
 
@@ -916,6 +954,7 @@ export class McpService {
       skills: this.skills,
       tools: [
         ...this.tools,
+        ...(this.webImages ? [WEB_IMAGE_ATTACH_TOOL] : []),
         ...(this.opts.meetings ? MEETING_TOOLS : []),
         ...this.pythonTools,
         ...this.audioTools,
@@ -1043,6 +1082,8 @@ export class McpService {
     const memory = this.memoryFor({ userId, ...scope });
     return [
       ...this.tools.filter((t) => memory || !MEMORY_TOOLS.includes(t)),
+      // 답변 안 출처 이미지 (#307): a decoder here, an active non-youth account, no skill scope.
+      ...(this.webImages?.offered(s) ? [WEB_IMAGE_ATTACH_TOOL] : []),
       ...(this.pythonAvailable() ? this.pythonTools.filter((t) => this.mayUse(s, t.skill)) : []),
       ...(this.opts.audio?.state() === "available"
         ? this.audioTools.filter((t) => this.mayUse(s, t.skill))
@@ -1149,8 +1190,14 @@ export class McpService {
         const r = await this.call(byName.get(name), input, scope, runSkill);
         // The guard's refusal is told to the model as an ordinary failure (no oracle for which value is a secret,
         // #113 round 1); the log and the admin's error list keep why.
+        // What the model gets, masked once more right before it goes — after the image results were reshaped from
+        // their fields (#307 review: a normalized link may spell a registered value).
         const shown: SkillResult =
-          !r.ok && r.code === SKILL_SECRET_BLOCKED ? { ok: false, code: "skill_failed" } : r;
+          !r.ok && r.code === SKILL_SECRET_BLOCKED
+            ? { ok: false, code: "skill_failed" }
+            : r.ok
+              ? { ok: true, output: scrubKnownDeep(r.output, { tail: false }) }
+              : r;
         logEvent(this.opts.log, r.ok ? "info" : "warn", "skill.finished", {
           userId: scope.userId,
           conversationId: scope.conversationId,
@@ -1180,6 +1227,7 @@ export class McpService {
       },
       tools: [
         ...this.tools,
+        ...(this.webImages ? [WEB_IMAGE_ATTACH_TOOL] : []),
         ...this.pythonTools,
         ...this.audioTools,
         ...this.youtubeTools,
@@ -1451,6 +1499,30 @@ export class McpService {
             });
           return shown;
         }
+        if (name === WEB_IMAGE_ATTACH_TOOL.name) {
+          // 답변 안 출처 이미지 (#307): a process slot like the other web tools (the fetch and the decode).
+          const images = this.webImages;
+          const r: SkillResult = !images
+            ? { ok: false, code: "web_not_allowed" }
+            : ((await this.withSlot(scope, () => images.attach(scope, input))) ?? {
+                ok: false,
+                code: "web_busy",
+              });
+          logEvent(this.opts.log, r.ok ? "info" : "warn", "web.finished", {
+            userId: scope.userId,
+            conversationId: scope.conversationId,
+            runId: scope.runId,
+            tool: name,
+            status: r.ok ? "ok" : "error",
+            durationMs: now() - t0,
+            // A fixed code only: never the address, the caption or the host.
+            ...(r.ok ? {} : { webCode: r.code }),
+          });
+          // The guard's refusal is told to the model as any refused address (#113): only the log says why.
+          if (!r.ok) return r.code === "web_secret_blocked" ? { ok: false, code: "web_blocked" } : r;
+          // What the model gets, masked once more right before it goes (secrets registered meanwhile).
+          return { ok: true, output: scrubKnownDeep(r.output, { tail: false }) };
+        }
         if (name === DOC_CREATE_TOOL.name) {
           const r = await this.callDocTool(input, scope);
           logEvent(this.opts.log, r.ok ? "info" : "warn", "doc.finished", {
@@ -1466,7 +1538,12 @@ export class McpService {
           });
           return r;
         }
-        const r = await this.callTool(toolByName.get(name), input, scope);
+        const called = await this.callTool(toolByName.get(name), input, scope);
+        // What the model gets (a page's excerpt and picture description, search results), masked once more right
+        // before it goes (#307 review: the boundary of the answer itself).
+        const r: SkillResult = called.ok
+          ? { ok: true, output: scrubKnownDeep(called.output, { tail: false }) }
+          : called;
         logEvent(this.opts.log, r.ok ? "info" : "warn", "web.finished", {
           userId: scope.userId,
           conversationId: scope.conversationId,
@@ -1475,7 +1552,7 @@ export class McpService {
           status: r.ok ? "ok" : "error",
           durationMs: now() - t0,
           // The guard's refusal is told to the model as an ordinary failure; only the log says why (#113).
-          ...(blockedByEgress(r) ? { webCode: "web_secret_blocked" } : r.ok ? {} : { webCode: r.code }),
+          ...(blockedByEgress(called) ? { webCode: "web_secret_blocked" } : r.ok ? {} : { webCode: r.code }),
         });
         return r;
       },
@@ -2005,6 +2082,14 @@ export class McpService {
     // The schema, then the wrapper's own argument rules (e.g. a code that does not fit the command).
     if (!parsed.success || !skill.args(parsed.data as Record<string, unknown>))
       return { ok: false, code: "skill_bad_input" };
+    // Image search (#307): only for a run that may add web pictures and whose user asked for pictures — refused
+    // before the run's budget is touched or anything runs (a youth account never pays for one, 확정 2·3).
+    if (
+      skill.imageHits &&
+      (parsed.data as { type?: unknown }).type === "images" &&
+      !(this.webImages?.offered(scope) && this.webImages.requested(scope))
+    )
+      return { ok: false, code: "skill_not_allowed" };
     // Each call is a process: cap them so one batch or one runtime cannot exhaust the machine.
     // A paid skill's calls per run are capped (#171); a call counts once it has a slot.
     const r = await this.withSlot(scope, () =>
@@ -2013,7 +2098,24 @@ export class McpService {
         : Promise.resolve<SkillResult>({ ok: false, code: "skill_quota" }),
     );
     if (!r) return { ok: false, code: "skill_busy" };
+    // Image results (#307, review r4): a **new** answer holding only the checked results — nothing else of the
+    // provider's output (any field could spell a picture's address). Each result is judged (the executor's raw
+    // verdict, its page link) before its page is registered from the server's own values; only this branch registers.
+    if (r.ok && skill.imageHits && (parsed.data as { type?: unknown }).type === "images") {
+      const hits = skill.imageHits(r.output);
+      const raws = rawImagesOf(r.output);
+      const images = this.webImages;
+      return {
+        ok: true,
+        output: {
+          images: shapeImageResults(hits, (h) => images?.searchImage(scope, skill.name, h, raws?.[h.index])),
+        },
+      };
+    }
     if (r.ok && skill.searchHits && this.web) this.registerHits(skill, r.output, scope);
+    // Image results in any other answer are never handed on.
+    if (r.ok && skill.imageHits && r.output && typeof r.output === "object" && "images" in r.output)
+      delete (r.output as Record<string, unknown>).images;
     return r;
   }
 

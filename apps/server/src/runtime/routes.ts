@@ -4,7 +4,13 @@ import { toMessage, type ConversationStore } from "../conversations/store.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { AttachmentError } from "../files/store.js";
 import { openSse } from "../sse.js";
-import { projectEvent, sharedWith, viewOf } from "../shares/projection.js";
+import {
+  projectEvent,
+  sharedWith,
+  viewOf,
+  withholdWebEvent,
+  withholdWebFigures,
+} from "../shares/projection.js";
 import type { StreamEvent } from "@agentlee/shared";
 import {
   IdempotencyConflictError,
@@ -34,12 +40,14 @@ export function startRun(
   conversations: ConversationStore,
   input: Parameters<RunManager["begin"]>[0],
   created = 201,
+  /** The caller as it is now (#307: a request repeated with its key gets the finished answer — its figures as for them). */
+  viewer?: { youth?: unknown },
 ) {
   try {
     const r = runs.begin(input);
     return reply.code(r.reused ? 200 : created).send({
-      message: r.user ? toMessage(r.user) : null,
-      assistant: toMessage(conversations.messageById(r.assistant.id)!),
+      message: r.user ? withholdWebFigures(toMessage(r.user), viewer) : null,
+      assistant: withholdWebFigures(toMessage(conversations.messageById(r.assistant.id)!), viewer),
       run: toRun(r.run),
       revision: conversations.get(input.conversationId)!.revision,
     });
@@ -128,10 +136,19 @@ export function registerRunRoutes(
       let sent = after;
       // A shared viewer (#29) gets every event through the projection: no raw tool output, never reasoning.
       const viewer = viewOf(app, req, { conversationId: run.conversationId }) !== undefined;
+      // A youth viewer (#307 확정 3): the stream's web pictures withheld too — judged at every event, so an account
+      // made a youth one while the stream is open gets no picture from then on.
+      const viewerId = req.ctx.user?.id;
+      const youthNow = () => !!viewerId && app.users?.byId(viewerId)?.youth === true;
       const send = (seq: number, data: { type: string }) => {
         if (seq <= sent) return; // replay and live overlap: never twice
         sent = seq;
-        const out = viewer ? projectEvent(data as StreamEvent) : data;
+        // A youth account's own run (#307: a fork's history is not streamed, but its age is read now) the same.
+        const out = viewer
+          ? projectEvent(data as StreamEvent, youthNow())
+          : youthNow()
+            ? withholdWebEvent(data as StreamEvent)
+            : data;
         if (out) stream.send(out.type, out, seq);
       };
       // Subscribe before replaying so nothing emitted in between is lost; duplicates are skipped by seq.

@@ -18,6 +18,7 @@ import {
   type ShownMarker,
 } from "./visible.js";
 import { calloutMarkerLength, calloutType } from "./visual/callout.js";
+import { figureNumber } from "./web-images.js";
 import {
   fenceClosed,
   isVisualLang,
@@ -410,6 +411,27 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
   blocks(tree, undefined);
   // The footnotes the screen shows (at the end of the answer, each one apart from the rest).
   for (const { id, def } of shown) blocks(def, id);
+  return out;
+}
+
+/**
+ * 답변 안 출처 이미지 (#307): the figure numbers of a text's paragraphs that are only a figure marker (`[그림 N]`) —
+ * top-level paragraphs of its blocks, as the chat screen places a picture (never one inside a list, a quote, a table
+ * or code). In order of appearance.
+ */
+export function figureMarkers(text: string): number[] {
+  const out: number[] = [];
+  for (const block of splitBlocks(text)) {
+    // Read as the screen reads it (`rehypeFigureMarks`): a paragraph whose only content is one text — escapes
+    // resolved (`\[그림 1\]` is the same text), a link or emphasis is not one.
+    for (const n of parseBlock(block).children) {
+      if (n.type !== "paragraph" || n.children.length !== 1) continue;
+      const t = n.children[0]!;
+      if (t.type !== "text") continue;
+      const k = figureNumber(t.value);
+      if (k !== undefined) out.push(k);
+    }
+  }
   return out;
 }
 

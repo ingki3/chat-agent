@@ -18,7 +18,7 @@ const RULES = `${FORBIDDEN} Each call costs money (the user's daily media budget
 export const IMAGE_GENERATE_TOOL: MediaToolInfo = {
   name: "image_generate",
   kind: "image",
-  description: `Makes one image with the image model the admin chose and saves it as a PNG/JPG/WebP file of this conversation; the user sees it in the chat under your reply. ${RULES} Optional referenceFileIds: up to ${MEDIA_TOOL_LIMITS.referenceFiles} images of this conversation (fileId from file_list; png, jpg or webp) the model edits or follows — only images the user gave or made here, never one of a real person to alter their likeness. Returns fileId, file {fileId, name, bytes, url, kind}, model and costUsd (OpenRouter's reported cost; null when not reported). Describe the result briefly; do not paste the URL.`,
+  description: `Makes one image with the image model the admin chose and saves it as a PNG/JPG/WebP file of this conversation; the user sees it in the chat under your reply. ${RULES} Optional referenceFileIds: up to ${MEDIA_TOOL_LIMITS.referenceFiles} images of this conversation (fileId from file_list; png, jpg or webp) the model edits or follows — only images the user gave or made here (never a picture added from the web), never one of a real person to alter their likeness. Returns fileId, file {fileId, name, bytes, url, kind}, model and costUsd (OpenRouter's reported cost; null when not reported). Describe the result briefly; do not paste the URL.`,
   input: {
     prompt: z
       .string()

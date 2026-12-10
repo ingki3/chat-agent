@@ -258,6 +258,11 @@ export class PythonScratchpad {
         !store.isActiveAttachment(f)
       )
         throw new PythonError("python_file_not_found");
+      // A web picture's copy (#307, `web_images`): never copied into the working folder — what the code writes from
+      // it would be a file without the web mark (a youth viewer of a share, 확정 3). Phase 1: refused, like a file
+      // that is not there.
+      if (this.opts.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(f.id))
+        throw new PythonError("python_file_not_found");
       inputBytes += f.bytes;
       if (inputBytes > PYTHON_LIMITS.inputBytes) throw new PythonError("python_files_too_large");
       inputs.push(f);

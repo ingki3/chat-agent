@@ -10,6 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
 import zlib from "node:zlib";
+import { LEGACY_REFERENCES, NAMED_REFERENCES } from "./html-entities.mjs";
 
 export const LIMITS = {
   /** Body bytes, before and after decompression. */
@@ -24,6 +25,8 @@ export const LIMITS = {
   maxRedirects: 5,
   /** The whole job, every hop included. */
   totalMs: 20_000,
+  /** Body bytes of a picture (#307, `fetchImage`), before and after decompression. */
+  maxImageBytes: 5 * 1024 * 1024,
 };
 
 /** Content types we read as text. PDF is handed back as bytes (`PDF_TYPES`); the rest is refused (`web_unsupported_type`). */
@@ -315,7 +318,8 @@ export async function get(input, o) {
       } catch {
         throw new WebError("web_bad_url");
       }
-      if (o.manual) return { url, ...r, redirect: url };
+      // The target as the site wrote it goes along (`rawRedirect`): the server checks it with the resolved one.
+      if (o.manual) return { url, ...r, redirect: url, rawRedirect: String(loc) };
       continue;
     }
     return { url, ...r };
@@ -437,11 +441,381 @@ export function htmlToText(fragment) {
     .join("\n");
 }
 
+/** Longest address of a page's picture we keep (the server's `MAX_URL`). */
+const MAX_IMAGE_URL = 2048;
+
+/** Distinct pictures (requests) of a page's representative picture handed to the server at most (in order). */
+export const MAX_PAGE_IMAGES = 6;
+/**
+ * Spellings of one picture handed over at most (review r12): the server judges each as written, so a dirty first
+ * spelling (`/cover.png#[redacted]`) does not hide a clean later one of the same request — without taking a slot.
+ */
+export const MAX_PICTURE_SPELLINGS = 4;
+
+/** Numeric references in 0x80–0x9F the HTML standard maps as windows-1252 (the "character reference code" table). */
+const C1 = new Map([
+  [0x80, 0x20ac],
+  [0x82, 0x201a],
+  [0x83, 0x0192],
+  [0x84, 0x201e],
+  [0x85, 0x2026],
+  [0x86, 0x2020],
+  [0x87, 0x2021],
+  [0x88, 0x02c6],
+  [0x89, 0x2030],
+  [0x8a, 0x0160],
+  [0x8b, 0x2039],
+  [0x8c, 0x0152],
+  [0x8e, 0x017d],
+  [0x91, 0x2018],
+  [0x92, 0x2019],
+  [0x93, 0x201c],
+  [0x94, 0x201d],
+  [0x95, 0x2022],
+  [0x96, 0x2013],
+  [0x97, 0x2014],
+  [0x98, 0x02dc],
+  [0x99, 0x2122],
+  [0x9a, 0x0161],
+  [0x9b, 0x203a],
+  [0x9c, 0x0153],
+  [0x9e, 0x017e],
+  [0x9f, 0x0178],
+]);
+
+/**
+ * An attribute value with its character references decoded as the HTML standard does in an attribute (#307 review
+ * r9): every named reference of the standard (`html-entities.mjs`) with its `;`; a legacy one without it unless the
+ * next character is `=` or alphanumeric (then it stays as written); numeric ones with the standard's replacements
+ * (0, surrogates, past U+10FFFF → U+FFFD; 0x80–0x9F as windows-1252).
+ * @param {string} v
+ */
+export function decodeAttribute(v) {
+  return v.replace(/&(#[xX][0-9a-fA-F]+;?|#[0-9]+;?|[A-Za-z][A-Za-z0-9]*;?)/g, (m, ref, at, all) => {
+    if (ref[0] === "#") {
+      const hex = ref[1] === "x" || ref[1] === "X";
+      const digits = ref.slice(hex ? 2 : 1).replace(/;$/, "");
+      let n = parseInt(digits, hex ? 16 : 10);
+      if (!Number.isFinite(n) || n === 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) n = 0xfffd;
+      return String.fromCodePoint(C1.get(n) ?? n);
+    }
+    if (ref.endsWith(";")) {
+      const name = ref.slice(0, -1);
+      if (Object.hasOwn(NAMED_REFERENCES, name)) return NAMED_REFERENCES[name];
+    }
+    // Without its ";" (or not a name with one): the longest legacy name it starts with.
+    const legacy = LEGACY_REFERENCES.find((n) => ref.startsWith(n));
+    if (!legacy) return m;
+    // In an attribute value a legacy name followed by "=" or an alphanumeric stays as written.
+    const next = all[at + 1 + legacy.length] ?? "";
+    if (next === "=" || /[A-Za-z0-9]/.test(next)) return m;
+    return NAMED_REFERENCES[legacy] + ref.slice(legacy.length);
+  });
+}
+
+/** Elements whose content is raw text: only their own end tag ends them (`<!--`, `<meta` inside are text). */
+const RAW_TEXT = new Set(["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
+/** Elements whose content is not part of the live document here: a `<meta>` inside them never counts. */
+const INERT = new Set(["template", "noscript"]);
+/** Tags read at most (a bound on one page's work). */
+const MAX_TAGS = 200_000;
+
+/** HTML's ASCII whitespace (tab, LF, FF, CR, space) — never U+00A0 or other Unicode spaces (review r12). */
+const isHtmlSpace = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+
+/** ASCII lower case, as HTML compares tag and attribute names (no Unicode case mapping: `K` U+212A is not `k`). */
+const asciiLower = (v) => v.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+
+/** A value without leading and trailing HTML ASCII whitespace. */
+const htmlTrim = (v) => v.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+
+/**
+ * Whether the end tag `</name` (or with `start`, the start tag `<name`) is at `j`: the name in any ASCII case, then
+ * HTML ASCII whitespace, `/` or `>` — the boundary of every raw-text element's end tag (review r12).
+ */
+function tagAt(html, j, name, start = false) {
+  const t = start ? `<${name}` : `</${name}`;
+  if (asciiLower(html.slice(j, j + t.length)) !== t) return false;
+  const c = html[j + t.length];
+  return isHtmlSpace(c) || c === "/" || c === ">";
+}
+
+/**
+ * Where a comment starting at `i` (`<!--`) ends: after the first of `-->` and `--!>`, or the abrupt `<!-->` /
+ * `<!--->` — one forward scan, stopping at whichever comes first (review r13: linear in the document).
+ */
+function commentEnd(html, i) {
+  if (html.startsWith(">", i + 4)) return i + 5;
+  if (html.startsWith("->", i + 4)) return i + 6;
+  for (let j = html.indexOf("--", i + 4); j >= 0; j = html.indexOf("--", j + 1)) {
+    if (html[j + 2] === ">") return j + 3;
+    if (html[j + 2] === "!" && html[j + 3] === ">") return j + 4;
+  }
+  return html.length;
+}
+
+/** Where the text of a raw-text element `name` starting at `i` ends: its end tag, or the end of the document. */
+function rawTextEnd(html, i, name, xhtml) {
+  const n = html.length;
+  for (let j = html.indexOf("<", i); j >= 0 && j < n; j = html.indexOf("<", j + 1)) {
+    // XHTML: a CDATA section or a comment inside is text — an end tag spelled there does not end it (review r10).
+    if (xhtml && html.startsWith("<![CDATA[", j)) {
+      const e = html.indexOf("]]>", j + 9);
+      if (e < 0) return n;
+      j = e + 2;
+      continue;
+    }
+    if (xhtml && html.startsWith("<!--", j)) {
+      const e = html.indexOf("-->", j + 4);
+      if (e < 0) return n;
+      j = e + 2;
+      continue;
+    }
+    if (tagAt(html, j, name)) return j;
+  }
+  return n;
+}
+
+/**
+ * Where the text of an HTML `<script>` element starting at `i` ends: the index of its end tag, or the end of the
+ * document. The HTML tokenizer's script data states (review r11): after `<!--` the text is escaped; there `<script`
+ * starts the double-escaped state, where `</script>` only goes back to escaped; `-->` returns to plain script data.
+ * Only a `</script` in plain or escaped script data ends the element.
+ */
+function scriptEnd(html, i) {
+  const n = html.length;
+  /** 0 script data, 1 escaped, 2 double escaped. */
+  let state = 0;
+  /** Consecutive "-" just before (escaped states). */
+  let dashes = 0;
+  let j = i;
+  while (j < n) {
+    const c = html[j];
+    if (state === 0) {
+      if (c === "<") {
+        if (html.startsWith("<!--", j)) {
+          state = 1;
+          dashes = 2;
+          j += 4;
+          continue;
+        }
+        if (tagAt(html, j, "script")) return j;
+      }
+      j++;
+      continue;
+    }
+    if (c === "-") {
+      dashes++;
+      j++;
+      continue;
+    }
+    if (c === ">" && dashes >= 2) {
+      state = 0;
+      dashes = 0;
+      j++;
+      continue;
+    }
+    dashes = 0;
+    if (c === "<") {
+      if (state === 1 && tagAt(html, j, "script")) return j;
+      if (state === 1 && tagAt(html, j, "script", true)) {
+        state = 2;
+        j += 7;
+        continue;
+      }
+      if (state === 2 && tagAt(html, j, "script")) {
+        state = 1;
+        j += 8;
+        continue;
+      }
+    }
+    j++;
+  }
+  return n;
+}
+
+/**
+ * The live `<meta>` elements of an HTML page (#307 review r8), each as its attributes (names lower case, exact —
+ * `data-property` is not `property`; values with entities decoded), in document order. A small tokenizer, no
+ * dependency: comments, doctype and processing instructions are skipped; raw-text elements (`script`, `style`,
+ * `textarea`, `title` …) end only at their own end tag, so a `<!--` or a `<meta` inside them is text; `template` and
+ * `noscript` count their nesting and nothing inside them is live.
+ * @param {string} html @returns {Record<string,string>[]}
+ */
+export function liveMetaTags(html, xhtml = false) {
+  const out = [];
+  const n = html.length;
+  let i = 0;
+  let inert = 0;
+  /** Depth of foreign content (`svg`, `math`): a CDATA section there is text up to its `]]>`. */
+  let foreign = 0;
+  let tags = 0;
+  const isSpace = isHtmlSpace;
+  while (i < n && tags < MAX_TAGS) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) break;
+    i = lt;
+    if (html.startsWith("<!--", i)) {
+      i = commentEnd(html, i);
+      continue;
+    }
+    if ((foreign > 0 || xhtml) && html.startsWith("<![CDATA[", i)) {
+      const e = html.indexOf("]]>", i + 9);
+      i = e < 0 ? n : e + 3;
+      continue;
+    }
+    if (html[i + 1] === "!" || html[i + 1] === "?") {
+      const e = html.indexOf(">", i + 2);
+      i = e < 0 ? n : e + 1;
+      continue;
+    }
+    const end = html[i + 1] === "/";
+    let j = i + (end ? 2 : 1);
+    if (!/[A-Za-z]/.test(html[j] ?? "")) {
+      i += 1;
+      continue;
+    }
+    tags++;
+    let name = "";
+    while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") name += html[j++];
+    name = asciiLower(name);
+    // Attributes, quoted or not, up to the tag's own `>` (a `>` inside quotes is part of a value).
+    const attrs = {};
+    let selfClosing = false;
+    for (;;) {
+      while (j < n && (isSpace(html[j]) || html[j] === "/")) {
+        if (html[j] === "/" && html[j + 1] === ">") selfClosing = true;
+        j++;
+      }
+      if (j >= n || html[j] === ">") break;
+      let an = "";
+      while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">" && html[j] !== "=")
+        an += html[j++];
+      while (j < n && isSpace(html[j])) j++;
+      let av = "";
+      if (html[j] === "=") {
+        j++;
+        while (j < n && isSpace(html[j])) j++;
+        const q = html[j];
+        if (q === '"' || q === "'") {
+          const e = html.indexOf(q, j + 1);
+          av = html.slice(j + 1, e < 0 ? n : e);
+          j = e < 0 ? n : e + 1;
+        } else {
+          while (j < n && !isSpace(html[j]) && html[j] !== ">") av += html[j++];
+        }
+      }
+      an = asciiLower(an);
+      if (an && !(an in attrs)) attrs[an] = decodeAttribute(av);
+    }
+    i = j < n ? j + 1 : n;
+    if (end) {
+      if (INERT.has(name) && inert > 0) inert--;
+      if ((name === "svg" || name === "math") && foreign > 0) foreign--;
+      continue;
+    }
+    // Inside SVG/MathML an element is foreign: `title`, `style`, `script` there are no raw-text elements, and a
+    // self-closing one (`<title/>`) is empty (review r10).
+    const inForeign = foreign > 0;
+    if ((name === "svg" || name === "math") && !selfClosing) foreign++;
+    // XHTML: `<script …/>` is an empty element — nothing after it is its text.
+    if (name === "script" && !inForeign && !xhtml) {
+      i = scriptEnd(html, i);
+      continue;
+    }
+    if (RAW_TEXT.has(name) && !inForeign && !(xhtml && selfClosing)) {
+      // Only its own end tag (`</name` then HTML whitespace, `/` or `>`) ends it — in XHTML not one inside a CDATA
+      // section or a comment, which are text there (review r10·r12).
+      i = rawTextEnd(html, i, name, xhtml);
+      continue;
+    }
+    if (INERT.has(name) && !selfClosing) {
+      inert++;
+      continue;
+    }
+    if (name === "meta" && inert === 0) out.push(attrs);
+  }
+  return out;
+}
+
+/**
+ * The `content` of every live `<meta>` whose attribute `attr` (exactly) is `value` (any case), in document order —
+ * all of them (bounded by the tokenizer's tag cap): candidates are counted only once they pass (review r10).
+ */
+function metaContents(metas, attr, value) {
+  const out = [];
+  for (const m of metas) {
+    if (asciiLower(htmlTrim(m[attr] ?? "")) !== value) continue;
+    if (typeof m.content === "string") out.push(htmlTrim(m.content));
+  }
+  return out;
+}
+
+/**
+ * The page's representative picture candidates (#307), in priority order — every `og:image:secure_url`, then every
+ * `og:image`, then `twitter:image`, `twitter:image:src` (a page may repeat one; the first may be unusable) — each
+ * absolute (against the page's final address), http(s), no credentials, at most 2048 characters, with the address as
+ * the page wrote it (`raw`: the server checks it too; one longer than 2048 characters is no candidate). No
+ * description: the model writes the caption (#307 replan RZ1). At most `MAX_PAGE_IMAGES` distinct requests (the page itself is none), each in at most
+ * `MAX_PICTURE_SPELLINGS` spellings (the same spelling once). The
+ * server takes the first that passes its own checks; nothing is fetched here.
+ * @param {string} html @param {URL} url
+ */
+export function pageImages(html, url, xhtml = false) {
+  const keys = [
+    ["property", "og:image:secure_url"],
+    ["property", "og:image"],
+    ["name", "og:image"],
+    ["name", "twitter:image"],
+    ["property", "twitter:image"],
+    ["name", "twitter:image:src"],
+  ];
+  // Only live <meta> elements, by their exact attribute names (review r7·r8: `liveMetaTags`).
+  const metas = liveMetaTags(html, xhtml);
+  const out = [];
+  /** Request → its spellings handed over. */
+  const spellings = new Map();
+  const pageKey = `${url.protocol}//${url.host}${url.pathname}${url.search}`;
+  for (const [attr, key] of keys)
+    for (const raw of metaContents(metas, attr, key)) {
+      // The address as written is judged by the server: one too long to keep whole is not a candidate.
+      if (!raw || raw.length > MAX_IMAGE_URL) continue;
+      let u;
+      try {
+        u = new URL(raw, url);
+      } catch {
+        continue;
+      }
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      if (u.username || u.password) continue;
+      const href = u.toString();
+      // The request it makes (as the server's `requestKey`: no fragment, no empty "?"): the page itself
+      // (`#section`, `?`) is no candidate, and one request is one candidate — before the slots are counted (r11).
+      const key = `${u.protocol}//${u.host}${u.pathname}${u.search}`;
+      if (href.length > MAX_IMAGE_URL || key === pageKey) continue;
+      // Slots count distinct requests; each further spelling of one is handed over too (the server judges each as
+      // written — review r12), up to `MAX_PICTURE_SPELLINGS`, the same spelling once.
+      const known = spellings.get(key);
+      if (!known) {
+        if (spellings.size >= MAX_PAGE_IMAGES) continue;
+        spellings.set(key, new Set([raw]));
+      } else {
+        if (known.size >= MAX_PICTURE_SPELLINGS || known.has(raw)) continue;
+        known.add(raw);
+      }
+      out.push({ url: href, raw });
+    }
+  return out;
+}
+
+/** The first usable candidate of `pageImages`, or undefined. */
+export const pageImage = (html, url) => pageImages(html, url)[0];
+
 /**
  * Title, site, publication date and readable text of an HTML page.
  * @param {string} html @param {URL} url
  */
-export function extractHtml(html, url) {
+export function extractHtml(html, url, xhtml = false) {
   const title =
     metaContent(html, "property", "og:title") ??
     metaContent(html, "name", "twitter:title") ??
@@ -471,7 +845,8 @@ export function extractHtml(html, url) {
   let text = htmlToText(dropBlocks(main ?? body, CHROME));
   // A page whose chrome-free text is nearly empty (an app shell): fall back to everything visible.
   if (text.length < 200 && main === undefined) text = htmlToText(body);
-  return { title: title || undefined, site, publishedAt, text };
+  const images = pageImages(html, url, xhtml);
+  return { title: title || undefined, site, publishedAt, text, ...(images.length ? { images } : {}) };
 }
 
 /** Character set from the Content-Type header or a `<meta charset>`; utf-8 when unknown or unsupported. */
@@ -508,7 +883,7 @@ const bounded = (t, max) => {
 export async function fetchPage(input, o) {
   const limits = { ...LIMITS, ...o.limits };
   const r = await get(input, { ...o, pdf: true });
-  if (r.redirect) return { redirect: r.redirect.toString() };
+  if (r.redirect) return { redirect: r.redirect.toString(), rawRedirect: r.rawRedirect };
   if (r.status < 200 || r.status >= 300) throw new WebError("web_http_error");
   const ct = String(r.headers["content-type"] ?? "").toLowerCase();
   let mime = ct.split(";")[0].trim();
@@ -538,7 +913,7 @@ export async function fetchPage(input, o) {
   const raw = decode(r.body, ct);
   const finalUrl = r.url.toString();
   if (kind === "html") {
-    const page = extractHtml(raw, r.url);
+    const page = extractHtml(raw, r.url, mime === "application/xhtml+xml");
     return { finalUrl, status: r.status, contentType: mime, ...page, ...bounded(page.text, limits.maxChars) };
   }
   let text = raw.replace(/\r\n?/g, "\n");
@@ -558,6 +933,55 @@ export async function fetchPage(input, o) {
     publishedAt: undefined,
     ...bounded(text.trim(), limits.maxChars),
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pictures (#307): one picture's bytes, handed back as they are (base64). Nothing decodes it here — the server checks
+// its form and decodes it in a sandbox of its own (no network).
+
+/** Picture types taken; `application/octet-stream`, or no type, only when the bytes are one of them. */
+const IMAGE_TYPES = new Map([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/jpg", "jpg"],
+  ["image/pjpeg", "jpg"],
+  ["image/webp", "webp"],
+]);
+const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp;q=0.9,*/*;q=0.1";
+
+/** The picture kind of these bytes by their signature (PNG, JPEG, WebP), or undefined. */
+export function imageMagic(b) {
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+    return "png";
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpg";
+  if (b.length >= 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP")
+    return "webp";
+  return undefined;
+}
+
+/**
+ * Fetches one picture. A 2xx answer only; its type must be a PNG, JPEG or WebP one (or none / octet-stream) and its
+ * bytes must start as that kind does. At most `maxImageBytes`, on the wire and decompressed.
+ * @param {string} input @param {{ proxy: string, limits?: Partial<typeof LIMITS>, manual?: boolean, ca?: string }} o
+ */
+export async function fetchImage(input, o) {
+  const limits = { ...LIMITS, ...o.limits };
+  const r = await get(input, {
+    ...o,
+    headers: { accept: IMAGE_ACCEPT },
+    limits: { ...o.limits, maxBytes: limits.maxImageBytes },
+  });
+  if (r.redirect) return { redirect: r.redirect.toString(), rawRedirect: r.rawRedirect };
+  if (r.status < 200 || r.status >= 300) throw new WebError("web_http_error");
+  const mime = String(r.headers["content-type"] ?? "")
+    .toLowerCase()
+    .split(";")[0]
+    .trim();
+  const declared = IMAGE_TYPES.get(mime);
+  if (!declared && mime && mime !== "application/octet-stream") throw new WebError("web_unsupported_type");
+  const kind = imageMagic(r.body);
+  if (!kind || (declared && declared !== kind)) throw new WebError("web_bad_content");
+  return { finalUrl: r.url.toString(), status: r.status, kind, image: r.body.toString("base64") };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -844,6 +1268,13 @@ export async function run(job, o) {
       const totalMs = Number.isFinite(ms) && ms > 0 ? Math.min(ms, LIMITS.totalMs) : undefined;
       const limits = { ...o.limits, ...(totalMs ? { totalMs } : {}) };
       return { ok: true, ...(await fetchPage(job.url, { ...o, limits, ...(manual ? { manual } : {}) })) };
+    }
+    if (job.op === "image") {
+      // One hop only (the server follows redirects, #113), its time bounded by what the call has left.
+      const ms = Number(job.timeoutMs);
+      const totalMs = Number.isFinite(ms) && ms > 0 ? Math.min(ms, LIMITS.totalMs) : undefined;
+      const limits = { ...o.limits, ...(totalMs ? { totalMs } : {}) };
+      return { ok: true, ...(await fetchImage(job.url, { ...o, limits, manual: true })) };
     }
     if (job.op === "raw") return { ok: true, ...(await fetchRaw(job, o)) };
     if (job.op === "search" && job.provider === "duckduckgo")

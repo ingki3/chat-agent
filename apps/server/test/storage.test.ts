@@ -146,6 +146,7 @@ describe("database", () => {
       "users",
       "video_jobs",
       "watchlist_items",
+      "web_images",
     ]);
     expect(db.$client.pragma("foreign_keys", { simple: true })).toBe(1);
   });

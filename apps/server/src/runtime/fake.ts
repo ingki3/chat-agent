@@ -376,7 +376,8 @@ export const FAKE_XSS = [
 
 /** `/cite <scenario>` and `/cite-id <sourceId> <snippet>` (see the header comment), or undefined. */
 function citationSteps(t: string): FakeStep[] | undefined {
-  const named = /^\/cite\s+(\w+)$/.exec(t);
+  // A request may follow the scenario's name (`/cite image 사진 보여줘` — #307: pictures only when asked).
+  const named = /^\/cite\s+(\w+)(?:\s+[^\n]*)?$/.exec(t);
   if (named && Object.hasOwn(CITATION_SCENARIOS, named[1]!)) {
     const sc: CitationScenario = CITATION_SCENARIOS[named[1] as CitationScenarioName];
     return [
