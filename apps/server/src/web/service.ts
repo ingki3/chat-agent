@@ -422,6 +422,8 @@ export type WebServiceOptions = {
     scope: ToolScope,
     c: { url: string; rawUrl: string; pageUrl: string; site: string; sourceId: string },
   ) => string | undefined;
+  /** The handle already adopted for this page in the run, if any (#307: looked up before its candidates). */
+  pinnedPageImage?: (scope: ToolScope, pageUrl: string) => string | undefined;
 };
 
 /** A picture's bytes as fetched (#307), before any check of its form (`web/images.ts`). */
@@ -655,8 +657,10 @@ export class WebService {
     // model gets only its handle — no description (#307 replan RZ1: the page's words could spell the address).
     type PageImage = { url?: unknown; raw?: unknown };
     const list = (Array.isArray(r.images) ? (r.images as unknown[]) : []).slice(0, 6) as PageImage[];
-    let imageHandle: string | undefined;
-    if (!pdf)
+    // A page re-read in the run keeps the picture first adopted for it — even when it names none now (review r9).
+    const pinned = pdf ? undefined : this.opts.pinnedPageImage?.(scope, row.finalUrl ?? row.url);
+    let imageHandle: string | undefined = pinned || undefined;
+    if (!pdf && pinned === undefined)
       for (const c of list) {
         if (!c || typeof c !== "object" || typeof c.url !== "string" || typeof c.raw !== "string") continue;
         imageHandle = this.opts.pageImage?.(scope, {

@@ -35,6 +35,7 @@ import {
 import { createFamily } from "./helpers/permission-matrix.js";
 import { startWebFixture, type WebFixture } from "./helpers/web-fixture.js";
 import {
+  decodeAttribute,
   extractHtml,
   fetchImage,
   pageImage,
@@ -1795,6 +1796,104 @@ describe("review r8 (#307)", () => {
     expect([r.outputs[2], r.outputs[3]]).toMatchObject([{ figure: 1 }, { figure: 1 }]);
     expect(t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get()).toEqual({ n: 1 });
     expect(fx.seen.has("/two.png")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- review r9
+
+describe("review r9 (#307)", () => {
+  it("Serper: a page holding a short picture or thumbnail address is dropped; a masked thumbnail too; too many results: none", async () => {
+    let answer: unknown = {};
+    const t = await start({ serper: () => answer });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const search = t.steps([
+      { call: "skill_search-google", input: { query: "산", type: "images" } },
+      { call: "sources_list", input: {} },
+      { text: "끝" },
+    ]);
+    answer = {
+      images: [
+        // Short addresses: `i.co/a` and `t.co/b` are still forms of the pictures.
+        { title: "A", imageUrl: "https://i.co/a", link: "https://page.test/v?u=i.co/a" },
+        {
+          title: "B",
+          imageUrl: "https://img.test/b.jpg",
+          thumbnailUrl: "https://t.co/b",
+          link: "https://page.test/w?t=t.co/b",
+        },
+        // A thumbnail that went through masking (it carried a secret).
+        {
+          title: "C",
+          imageUrl: "https://img.test/c.jpg",
+          thumbnailUrl: "https://t.test/[redacted]",
+          link: "https://page.test/c",
+        },
+      ],
+    };
+    const r = await t.send(c.id, search);
+    expect(r.outputs[0]).toEqual({ images: [] });
+    expect(
+      t.db.$client.prepare("SELECT count(*) AS n FROM sources WHERE conversation_id = ?").get(c.id),
+    ).toEqual({
+      n: 0,
+    });
+    // An answer with more results than any search gives: none of them is taken (the comparison stays bounded).
+    answer = {
+      images: Array.from({ length: 101 }, (_, i) => ({
+        title: `${i}`,
+        imageUrl: `https://img.test/p${i}.jpg`,
+        link: `https://page${i}.test/a`,
+      })),
+    };
+    const many = await t.send(c.id, search);
+    expect(many.outputs[0]).toEqual({ images: [] });
+  });
+
+  it("the tokenizer honours CDATA in SVG, empty XHTML script elements and every named character reference", () => {
+    const base = new URL("https://news.test/a.html");
+    expect(
+      pageImages(
+        `<svg><![CDATA[ <meta property="og:image" content="/example.png"> ]]></svg><meta property="og:image" content="/cover.png">`,
+        base,
+      ).map((i) => i.raw),
+    ).toEqual(["/cover.png"]);
+    expect(
+      pageImages(`<script src="a.js"/><meta name="twitter:image" content="/tw.png">`, base, true).map(
+        (i) => i.raw,
+      ),
+    ).toEqual(["/tw.png"]);
+    expect(
+      pageImages(`<meta property="og:image" content="/caf&eacute;.png">`, base).map((i) => i.url),
+    ).toEqual(["https://news.test/caf%C3%A9.png"]);
+    expect(decodeAttribute("&amp;&#x41;&#128;&lt;&copy=x&notit;")).toBe("&A€<&copy=x&notit;");
+  });
+
+  it("a page re-read with no picture named any more still answers its first handle", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const page = (head: string) =>
+      fx.routes.set("/fading", {
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: `<!doctype html><html><head><title>기사</title>${head}</head><body><article><p>${"글이에요. ".repeat(40)}</p></article></body></html>`,
+      });
+    page(`<meta property="og:image" content="/one.png">`);
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const id = await t.post(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/fading" } },
+        { gate: "r9-fading" },
+        { call: "web_fetch", input: { url: "http://public.test/fading" } },
+        { text: "끝" },
+      ]),
+    );
+    for (let i = 0; i < 500 && !fx.seen.has("/fading"); i++) await new Promise((res) => setTimeout(res, 10));
+    await new Promise((res) => setTimeout(res, 50));
+    page("");
+    releaseGate("r9-fading");
+    const r = await t.wait(id);
+    expect(r.outputs.map((o) => (o as { imageHandle?: string }).imageHandle)).toEqual(["w1", "w1"]);
   });
 });
 

@@ -10,6 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
 import zlib from "node:zlib";
+import { LEGACY_REFERENCES, NAMED_REFERENCES } from "./html-entities.mjs";
 
 export const LIMITS = {
   /** Body bytes, before and after decompression. */
@@ -446,6 +447,67 @@ const MAX_IMAGE_URL = 2048;
 /** Candidates of a page's representative picture handed to the server at most (in order). */
 export const MAX_PAGE_IMAGES = 6;
 
+/** Numeric references in 0x80–0x9F the HTML standard maps as windows-1252 (the "character reference code" table). */
+const C1 = new Map([
+  [0x80, 0x20ac],
+  [0x82, 0x201a],
+  [0x83, 0x0192],
+  [0x84, 0x201e],
+  [0x85, 0x2026],
+  [0x86, 0x2020],
+  [0x87, 0x2021],
+  [0x88, 0x02c6],
+  [0x89, 0x2030],
+  [0x8a, 0x0160],
+  [0x8b, 0x2039],
+  [0x8c, 0x0152],
+  [0x8e, 0x017d],
+  [0x91, 0x2018],
+  [0x92, 0x2019],
+  [0x93, 0x201c],
+  [0x94, 0x201d],
+  [0x95, 0x2022],
+  [0x96, 0x2013],
+  [0x97, 0x2014],
+  [0x98, 0x02dc],
+  [0x99, 0x2122],
+  [0x9a, 0x0161],
+  [0x9b, 0x203a],
+  [0x9c, 0x0153],
+  [0x9e, 0x017e],
+  [0x9f, 0x0178],
+]);
+
+/**
+ * An attribute value with its character references decoded as the HTML standard does in an attribute (#307 review
+ * r9): every named reference of the standard (`html-entities.mjs`) with its `;`; a legacy one without it unless the
+ * next character is `=` or alphanumeric (then it stays as written); numeric ones with the standard's replacements
+ * (0, surrogates, past U+10FFFF → U+FFFD; 0x80–0x9F as windows-1252).
+ * @param {string} v
+ */
+export function decodeAttribute(v) {
+  return v.replace(/&(#[xX][0-9a-fA-F]+;?|#[0-9]+;?|[A-Za-z][A-Za-z0-9]*;?)/g, (m, ref, at, all) => {
+    if (ref[0] === "#") {
+      const hex = ref[1] === "x" || ref[1] === "X";
+      const digits = ref.slice(hex ? 2 : 1).replace(/;$/, "");
+      let n = parseInt(digits, hex ? 16 : 10);
+      if (!Number.isFinite(n) || n === 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) n = 0xfffd;
+      return String.fromCodePoint(C1.get(n) ?? n);
+    }
+    if (ref.endsWith(";")) {
+      const name = ref.slice(0, -1);
+      if (Object.hasOwn(NAMED_REFERENCES, name)) return NAMED_REFERENCES[name];
+    }
+    // Without its ";" (or not a name with one): the longest legacy name it starts with.
+    const legacy = LEGACY_REFERENCES.find((n) => ref.startsWith(n));
+    if (!legacy) return m;
+    // In an attribute value a legacy name followed by "=" or an alphanumeric stays as written.
+    const next = all[at + 1 + legacy.length] ?? "";
+    if (next === "=" || /[A-Za-z0-9]/.test(next)) return m;
+    return NAMED_REFERENCES[legacy] + ref.slice(legacy.length);
+  });
+}
+
 /** Elements whose content is raw text: only their own end tag ends them (`<!--`, `<meta` inside are text). */
 const RAW_TEXT = new Set(["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
 /** Elements whose content is not part of the live document here: a `<meta>` inside them never counts. */
@@ -461,11 +523,13 @@ const MAX_TAGS = 200_000;
  * `noscript` count their nesting and nothing inside them is live.
  * @param {string} html @returns {Record<string,string>[]}
  */
-export function liveMetaTags(html) {
+export function liveMetaTags(html, xhtml = false) {
   const out = [];
   const n = html.length;
   let i = 0;
   let inert = 0;
+  /** Depth of foreign content (`svg`, `math`): a CDATA section there is text up to its `]]>`. */
+  let foreign = 0;
   let tags = 0;
   const isSpace = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
   while (i < n && tags < MAX_TAGS) {
@@ -474,6 +538,11 @@ export function liveMetaTags(html) {
     i = lt;
     if (html.startsWith("<!--", i)) {
       const e = html.indexOf("-->", i + 4);
+      i = e < 0 ? n : e + 3;
+      continue;
+    }
+    if ((foreign > 0 || xhtml) && html.startsWith("<![CDATA[", i)) {
+      const e = html.indexOf("]]>", i + 9);
       i = e < 0 ? n : e + 3;
       continue;
     }
@@ -519,14 +588,17 @@ export function liveMetaTags(html) {
         }
       }
       an = an.toLowerCase();
-      if (an && !(an in attrs)) attrs[an] = decodeEntities(av);
+      if (an && !(an in attrs)) attrs[an] = decodeAttribute(av);
     }
     i = j < n ? j + 1 : n;
     if (end) {
       if (INERT.has(name) && inert > 0) inert--;
+      if ((name === "svg" || name === "math") && foreign > 0) foreign--;
       continue;
     }
-    if (RAW_TEXT.has(name)) {
+    if ((name === "svg" || name === "math") && !selfClosing) foreign++;
+    // XHTML: `<script …/>` is an empty element — nothing after it is its text.
+    if (RAW_TEXT.has(name) && !(xhtml && selfClosing)) {
       // Only its own end tag (`</script` followed by space, `/` or `>`) ends it.
       const re = new RegExp(`</${name}(?=[\\s/>])`, "ig");
       re.lastIndex = i;
@@ -563,7 +635,7 @@ function metaContents(metas, attr, value, max) {
  * server takes the first that passes its own checks; nothing is fetched here.
  * @param {string} html @param {URL} url
  */
-export function pageImages(html, url) {
+export function pageImages(html, url, xhtml = false) {
   const keys = [
     ["property", "og:image:secure_url"],
     ["property", "og:image"],
@@ -573,7 +645,7 @@ export function pageImages(html, url) {
     ["name", "twitter:image:src"],
   ];
   // Only live <meta> elements, by their exact attribute names (review r7·r8: `liveMetaTags`).
-  const metas = liveMetaTags(html);
+  const metas = liveMetaTags(html, xhtml);
   const out = [];
   const seen = new Set();
   for (const [attr, key] of keys)
@@ -604,7 +676,7 @@ export const pageImage = (html, url) => pageImages(html, url)[0];
  * Title, site, publication date and readable text of an HTML page.
  * @param {string} html @param {URL} url
  */
-export function extractHtml(html, url) {
+export function extractHtml(html, url, xhtml = false) {
   const title =
     metaContent(html, "property", "og:title") ??
     metaContent(html, "name", "twitter:title") ??
@@ -634,7 +706,7 @@ export function extractHtml(html, url) {
   let text = htmlToText(dropBlocks(main ?? body, CHROME));
   // A page whose chrome-free text is nearly empty (an app shell): fall back to everything visible.
   if (text.length < 200 && main === undefined) text = htmlToText(body);
-  const images = pageImages(html, url);
+  const images = pageImages(html, url, xhtml);
   return { title: title || undefined, site, publishedAt, text, ...(images.length ? { images } : {}) };
 }
 
@@ -702,7 +774,7 @@ export async function fetchPage(input, o) {
   const raw = decode(r.body, ct);
   const finalUrl = r.url.toString();
   if (kind === "html") {
-    const page = extractHtml(raw, r.url);
+    const page = extractHtml(raw, r.url, mime === "application/xhtml+xml");
     return { finalUrl, status: r.status, contentType: mime, ...page, ...bounded(page.text, limits.maxChars) };
   }
   let text = raw.replace(/\r\n?/g, "\n");

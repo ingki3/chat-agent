@@ -275,14 +275,20 @@ function plainAddress(v: unknown): boolean {
   }
 }
 
-/** The forms of picture addresses a page link must not hold: as written, as a request asks for it, scheme-less. */
+/**
+ * The forms of picture addresses a page link must not hold: as written, as a request asks for it, and both without
+ * their scheme — every one of a valid absolute address, whatever its length (review r9: a short address too).
+ */
 function pictureForms(values: unknown[]): string[] {
   return [
     ...new Set(
       values
-        .flatMap((v) => (typeof v === "string" && v.trim() ? [v.trim(), requestKey(v) ?? ""] : []))
+        .flatMap((v) => {
+          const key = requestKey(v);
+          return key && typeof v === "string" ? [v.trim(), key] : [];
+        })
         .flatMap((v) => [v, v.replace(/^https?:\/\//i, "")])
-        .filter((v) => v.length >= 8),
+        .filter((v) => v.length > 0),
     ),
   ];
 }
@@ -334,6 +340,12 @@ export function imageResultOf(
   if (holdsPicture(String(x.link), pageUrl, pictures)) return undefined;
   return { pageUrl, ...(imageUrl ? { imageUrl } : {}), ...(thumbnailUrl ? { thumbnailUrl } : {}) };
 }
+
+/**
+ * Image results one search-google answer may hold at all (review r9): more is no answer we take (none of its results
+ * is used) — so the comparison of every page with every picture of the answer stays bounded.
+ */
+export const SERPER_IMAGES_MAX = 100;
 
 /** Results one search-google output registers as sources at most (a page of each kind is ~10). */
 const SERPER_HITS_MAX = 30;
@@ -429,7 +441,7 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   imageHits: (output) => {
     if (!output || typeof output !== "object" || Array.isArray(output)) return [];
     const list = (output as Record<string, unknown>).images;
-    if (!Array.isArray(list)) return [];
+    if (!Array.isArray(list) || list.length > SERPER_IMAGES_MAX) return [];
     // Every picture and thumbnail of the whole answer (review r7·r8): a result whose page is or holds any of them —
     // its own or another result's — is no page of its own.
     const all = pictureForms(

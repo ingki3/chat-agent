@@ -765,13 +765,24 @@ export class WebImages {
   ): string | undefined {
     const pageKey = requestKey(c.pageUrl);
     if (!pageKey) return undefined;
-    const run = this.candidates.get(scope.runId);
-    const pinned = run?.pages.get(pageKey);
-    if (pinned && run?.byHandle.has(pinned))
-      return this.offered(scope) && this.requested(scope) ? pinned : undefined;
+    const pinned = this.pinnedPage(scope, c.pageUrl);
+    if (pinned !== undefined) return pinned || undefined;
     const handle = this.candidate(scope, c);
     if (handle) this.candidates.get(scope.runId)?.pages.set(pageKey, handle);
     return handle;
+  }
+
+  /**
+   * The handle this run adopted for a page (its final address as requested), looked up before any of the page's
+   * candidates (review r9: a re-read whose page names no picture any more still gets it). Undefined: none adopted;
+   * "": adopted, but the run may not add pictures now.
+   */
+  pinnedPage(scope: ToolScope, pageUrl: string): string | undefined {
+    const pageKey = requestKey(pageUrl);
+    const run = this.candidates.get(scope.runId);
+    const pinned = pageKey ? run?.pages.get(pageKey) : undefined;
+    if (!pinned || !run?.byHandle.has(pinned)) return undefined;
+    return this.offered(scope) && this.requested(scope) ? pinned : "";
   }
 
   /**
@@ -855,8 +866,10 @@ export class WebImages {
     // Eligibility on the raw values first (review r8: `requestKey` would drop user information), identity after.
     const rawLink = typeof hit.item.link === "string" ? hit.item.link : "";
     const rawImage = typeof hit.item.imageUrl === "string" ? hit.item.imageUrl : "";
+    const rawThumb = typeof hit.item.thumbnailUrl === "string" ? hit.item.thumbnailUrl : "";
     if (!checkUrl(rawLink).ok || !checkUrl(rawImage).ok) return undefined;
-    if (masked(rawLink) || carriesSecret([rawLink])) return undefined;
+    // A masking marker in any of its three addresses — page, picture, thumbnail (review r9): it carried a secret.
+    if (masked(rawLink) || masked(rawImage) || masked(rawThumb) || carriesSecret([rawLink])) return undefined;
     const v = this.validate(scope, { url: rawImage, rawUrl: raw.url, pageUrl: rawLink });
     if (!v) return undefined;
     const pageUrl = v.pageUrl;
