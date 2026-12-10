@@ -499,6 +499,7 @@ pnpm skills:install kr-stock-skill        # 하나만
 pnpm skills:status                        # 설치 상태·python·설정된 비밀 이름(값은 안 보임)
 ```
 - 설치나 원본 갱신 뒤에는 서비스를 다시 시작한다(서버는 시작할 때 스킬 폴더를 검사한다).
+- `search-google`의 이미지 검색(`type: "images"`, #307, §17.4)은 원본 `scripts/serper_search.py`가 `--type=images`(Serper `/images`)를 받아야 돈다. 원본을 갱신했으면 `pnpm skills:install search-google`로 서버 사본을 다시 설치하고 서비스를 다시 시작한다. 갱신 전 사본에서 이미지 검색 호출은 스크립트 오류(`skill_failed`)로 끝나고 다른 검색은 그대로다.
 - 원본 파일이 심볼릭 링크·하드링크이거나 경로에 심볼릭 링크가 있으면 설치를 거부한다.
   - **예외는 원본 폴더 바로 아래의 스킬 폴더 하나뿐이다**(관리자 배치: `~/.claude/skills/search-google` → `~/Dev/skills/search-google`). `findSource`가 그 링크를 실제 경로로 바꾼 뒤, 그 **실제 폴더 아래**의 파일은 위 규칙 그대로 본다(파일·중간 폴더가 링크면 거부, 끊긴 링크는 "not found"). 복사본에는 링크가 남지 않는다(#171, `skills.test.ts`).
 - 관리자 API: `GET /api/admin/skills`는 §7 목록과 상태를 돌려준다(`available`·`not_installed`·`broken`·`needs_python`·`planned`·`document`).
@@ -616,6 +617,50 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 - 이 Mac·집 네트워크 주소(루프백·사설·링크 로컬·메타데이터), `localhost`·`.local` 같은 이름, 80/443 밖 포트, http/https가 아닌 주소, 3MB 넘는 응답(PDF는 10MB), 20초 넘는 가져오기, 5번 넘는 리다이렉트는 거부된다. 모델은 `web_*` 코드만 본다.
 - 로그에는 호출마다 `web.finished`(도구 이름, 결과 코드 `webCode`, 소요 시간, ID)만 남는다. URL·호스트·검색어·본문은 남지 않는다. 어떤 사이트에서 막혔는지는 로그로 알 수 없다(의도).
 - 자주 보이는 코드: `web_blocked`(정책 거부), `web_unreachable`(연결 실패·없는 이름), `web_no_text`(스크립트로만 그리는 페이지), `web_unsupported_type`(이미지·압축 파일 등 — PDF는 #234부터 읽는다, §50.7), `web_search_blocked`(DuckDuckGo 봇 확인), 로그에만 남는 `web_secret_blocked`(요청에 알려진 비밀 — 모델에게는 `web_blocked`·빈 검색, §40).
+
+### 17.4 답변 안 출처 이미지 (#307)
+방식과 근거는 `docs/decisions/isolation.md` "답변 안 출처 이미지 (#307)"에 있다.
+
+**켜지는 조건**
+- `web_image_attach` 도구는 다음을 모두 만족할 때만 run에 있다.
+  - 웹 도구가 있다(§17.1).
+  - 이미지 디코더가 있다: `audio_transcribe`와 같은 ffmpeg(`AUDIO_FFMPEG`, 기본 `/opt/homebrew/bin/ffmpeg`, 옆에 ffprobe), macOS 샌드박스. 처음 쓸 때 64×48 PNG 하나를 같은 샌드박스에서 다시 만들어 보고, 실패하면 10분 동안 도구를 내놓지 않는다.
+  - 활성 계정이고 **청소년 계정이 아니다**(확정 3).
+  - 예약 실행(스킬 선택이 있는 run)이 아니다.
+- 디코더가 없거나 준비 확인에 실패하면 도구가 없고, `web_fetch`·이미지 검색 결과에도 이미지 핸들이 붙지 않는다. 글 답변은 그대로 된다.
+- 도구 설명은 "사용자가 사진·그림을 요청했을 때만, 답당 3장까지"라고 모델에게 말한다(확정 2). 서버는 답(실행)마다 3장을 넘기면 `web_image_limit`로 거부한다.
+
+**이미지 출처(1단계)**
+- `web_fetch`로 이번 답에서 읽은 HTML 페이지의 대표 이미지: `og:image:secure_url` → `og:image` → `twitter:image` → `twitter:image:src` 중 처음 쓸 수 있는 하나(페이지당 1개). 결과에는 주소 대신 `imageHandle`(`w1`…)이 붙고, 페이지가 쓴 이미지 설명은 `external_content` 블록 안에만 들어간다.
+- `search-google`의 `type: "images"`(Serper `/images`): 각 결과의 이미지 주소는 서버가 갖고, 결과에서 `imageUrl`·`thumbnailUrl`을 빼고 `imageHandle`을 넣는다. 결과의 페이지(`link`)는 다른 검색 결과처럼 출처(`sourceId`)가 된다. 제목은 `imageTitles`(`external_content` 블록)로 옮긴다. 호출 예산은 기존과 같다(실행당 5회, 1회 = Serper 1 크레딧, 서버 허용 스위치·사용자별 스킬 목록도 그대로).
+- 후보(핸들↔주소)는 **서버 메모리에만, 그 실행 동안만** 있다. 실행이 끝나면 지워진다. 이전 답의 핸들은 쓸 수 없다(`web_image_none`).
+
+**가져오기와 검사**
+- 후보를 받을 때 주소를 서버 URL 검사(§17.3과 같은 규칙)와 송신 비밀 검사(`carriesSecret`, §40)로 본다. 걸리면 후보를 버린다(요청 0건).
+- 첨부를 요청받으면 같은 검사를 다시 하고(뒤늦게 등록된 비밀 포함), 공개 주소만 통과시키는 웹 프록시로 가져온다. 리다이렉트는 홉마다 서버가 다시 검사한다(최대 5번, 모든 홉 합쳐 20초). 응답은 5 MiB(압축 전후)까지, 2xx만, 형식은 PNG·JPEG·WebP(형식 없음·`octet-stream`은 내용이 그 셋일 때만).
+- 바이트 검사: 서명이 그 형식이고 선언한 형식과 같다. 애니메이션(APNG·애니메이션 WebP)이 아니다. 모든 길이가 맞는다(구조 검사로 메타데이터 제거). 한 변 48~8192 px, 40 MP 이하, 가로세로 비 8:1 이하.
+- 디코드·재인코딩: 샌드박스 ffmpeg(네트워크 없음, 작업 폴더 `<DATA_DIR>/web-image-scratch/<uuid>/{in,out}`만, 15초, 512 MiB, 출력 파일 5 MiB). 첫 프레임만, 긴 변 1600 px 이하. JPEG는 JPEG로, PNG·WebP는 PNG로 새로 쓴다. 결과를 다시 검사한다. 저장·제공하는 것은 이 결과뿐이다. 작업 폴더는 호출이 끝나면, 남은 것은 서버 시작 때 지운다.
+- 실행을 멈추면 진행 중인 디코드는 바로 끊기고 아무것도 저장되지 않는다.
+
+**저장**
+- 대화 파일 하나(`web-image-<UTC>.png|jpg`, 답 메시지에 연결)로 저장한다. 대화 파일 20자리 중 하나를 쓴다(`web_image_file_limit`).
+- 같은 트랜잭션에서 `web_images` 표(마이그레이션 0044)에 한 줄을 쓴다: 답 안 그림 번호, 캡션(모델이 쓴 말), 출처 페이지 주소, 표시 도메인(그 주소의 호스트), 크기. 원본 이미지 주소는 어디에도 저장하지 않는다. 캡션·도메인·페이지 주소는 쓸 때와 비밀 재가림 때 가려진다.
+- 이 줄이 **웹 이미지 표식**이다.
+  - `image_generate`의 `referenceFileIds`에 넣으면 `media_reference_invalid`로 거부된다(확정 4). 외부 생성 모델로 다시 나가지 않는다.
+  - 포크한 사본도 표식·번호·캡션·출처를 그대로 가진다.
+- 파일이므로 대화 삭제·백업은 대화 파일과 같다(§21.1, §38).
+
+**보이는 방식**
+- 답의 `file_ref` 부분에 서버 기록에서 온 `figure`(번호·캡션·출처)가 붙는다. 본문에서 그 번호의 표식 `[그림 N]`이 **혼자 한 문단**으로 있으면 그 자리에 그림이 나온다. 목록·인용·표·코드 안, 문장 중간, 다른 답의 번호, 모르는 번호는 글자 그대로다. 본문에 표식이 없으면 답 아래에 같은 모양으로 나온다.
+- 그림은 서버 사본(`/api/files/<id>/content?inline=1`, 같은 출처)만 불러온다. 브라우저는 이미지의 원래 사이트에 요청하지 않는다. CSP는 바꾸지 않았다.
+- 캡션은 글자로 그린다. 출처 링크는 서버가 확인한 페이지 주소, 표시는 그 도메인이다.
+- 그림만 있는 표식 문단은 인용 누락으로 세지 않는다.
+- **청소년 계정이 공유받은 답**(확정 3)에서는 웹 이미지 파일이 공유 범위에서 빠진다. 보기·내려받기·포크 복사가 모두 막히고(직접 주소도 403), 답에는 캡션과 출처 링크와 "이 계정에서는 웹에서 가져온 그림을 볼 수 없어요."가 나온다. 실시간 스트림도 같다.
+
+**로그·코드**
+- 로그에는 `web.finished`(도구 `web_image_attach`, `webCode`, 시간, ID)만 남는다. 주소·호스트·캡션은 남지 않는다.
+- 코드: `web_image_none`(이번 실행의 핸들이 아님), `web_image_limit`(답당 3장), `web_image_file_limit`(대화 파일 20개), `web_image_unavailable`(디코더 없음·준비 실패), 그 밖에 가져오기 코드(`web_blocked`·`web_http_error`·`web_too_large`·`web_unsupported_type`·`web_bad_content` …). 로그에만 남는 `web_secret_blocked`는 모델에게 `web_blocked`로 보인다.
+- 시험은 합성 이미지·가짜 인터넷(`test/helpers/web-fixture.ts`)·목 Serper만 쓴다. 실제 ffmpeg 디코드 시험은 ffmpeg가 있는 macOS에서만 돈다(`test/web-images.test.ts`).
 
 ## 18. 아티팩트 (#27)
 방식과 근거는 `docs/decisions/isolation.md` "아티팩트 서빙 (#27)"에 있다.

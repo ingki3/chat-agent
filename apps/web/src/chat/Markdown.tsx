@@ -1,6 +1,7 @@
 import {
   createContext,
   memo,
+  type ComponentPropsWithoutRef,
   useContext,
   useEffect,
   useMemo,
@@ -18,7 +19,8 @@ import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
 import type { CalloutType, TextRange } from "@agentlee/shared";
-import { CITATION_MISSING_MARK, isVisualLang } from "@agentlee/shared";
+import { CITATION_MISSING_MARK, figureNumber, isVisualLang } from "@agentlee/shared";
+import { AnswerFigures, FigurePending, WebFigure } from "./WebFigure.js";
 import { remarkCallouts } from "./visual/callout.js";
 import { Callout, CalloutTitle, VisualFence } from "./visual/VisualBlock.js";
 import { rehypeCitationMarkers, rehypeMissingMarks } from "../citations/markdown.js";
@@ -230,6 +232,34 @@ function consumed(stack: readonly Container[], line: string, rest = true): numbe
   return col;
 }
 
+/**
+ * rehype plugin (#307): a top-level paragraph that is only a figure marker (`[그림 N]`) gets `data-figure` — where the
+ * answer's own picture N stands (`FigureSlot`). Nothing inside a list, a quote, a table or code is one.
+ */
+export function rehypeFigureMarks() {
+  return (tree: HastEl) => {
+    for (const c of tree.children ?? []) {
+      if (c.type !== "element" || c.tagName !== "p" || c.children?.length !== 1) continue;
+      const t = c.children[0] as HastNode;
+      if (t.type !== "text") continue;
+      const n = figureNumber(t.value ?? "");
+      if (n !== undefined) (c.properties ??= {}).dataFigure = n;
+    }
+  };
+}
+
+/**
+ * A marked paragraph (#307): the answer's picture N (its own `file_ref` figure — never another answer's, never an
+ * address in the text), a placeholder while the answer is still being written, or the paragraph as it is.
+ */
+function FigureSlot({ n, children, ...rest }: { n: number } & ComponentPropsWithoutRef<"p">) {
+  const ctx = useContext(AnswerFigures);
+  const fig = ctx?.figures.get(n);
+  if (fig) return <WebFigure fig={fig} />;
+  if (ctx?.pending) return <FigurePending n={n} />;
+  return <p {...rest}>{children}</p>;
+}
+
 function CodeBlock({
   children,
   node,
@@ -301,6 +331,18 @@ function CodeBlock({
 }
 
 const components: Components = {
+  // A figure marker's paragraph (#307, `rehypeFigureMarks`): the answer's picture in its place.
+  p: ({ node, children, ...props }) => {
+    const n = (node as HastEl | undefined)?.properties?.dataFigure;
+    if (typeof n !== "number") return <p {...props}>{children}</p>;
+    const rest: Record<string, unknown> = { ...props };
+    delete rest["data-figure"];
+    return (
+      <FigureSlot n={n} {...(rest as ComponentPropsWithoutRef<"p">)}>
+        {children}
+      </FigureSlot>
+    );
+  },
   a: ({ href, children }) =>
     href ? (
       <a href={href} target="_blank" rel="noopener noreferrer">
@@ -407,6 +449,8 @@ const remarkVisualPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
 const rehypePlugins: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
   // While every element still has its source position (#265 review 8).
   rehypeFenceContainers(),
+  // Figure markers (#307): top-level paragraphs only.
+  rehypeFigureMarks,
   [rehypeKatex, { throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" }],
   [rehypeHighlight, { detect: false }],
   // Each numbered list's marker width as a style variable (#261): only `ol` gets `--marker-digits`.

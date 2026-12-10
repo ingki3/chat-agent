@@ -427,6 +427,11 @@ export class FileStore {
      * rolls the row back and removes the file (`FileAddCancelledError`).
      */
     video?: { jobId: string; commit: (row: FileRow) => boolean };
+    /**
+     * #307: runs in the **same transaction** as the insert (a web picture's mark, figure number and source —
+     * `WebImageStore.insert`): false (or a throw) rolls the row back and removes the file (`FileAddCancelledError`).
+     */
+    commit?: (row: FileRow) => boolean;
   }): Promise<FileRow> {
     const row: FileRow = {
       id: crypto.randomUUID(),
@@ -484,10 +489,11 @@ export class FileStore {
                 ...placesArgs(row.conversationId, input.video?.jobId ?? ""),
                 FILE_LIMITS.perConversation,
               ).changes === 1;
-          if (!inserted || !input.video) return inserted;
+          const commit = input.video?.commit ?? input.commit;
+          if (!inserted || !commit) return inserted;
           let ok: boolean;
           try {
-            ok = input.video.commit(row);
+            ok = commit(row);
           } catch {
             ok = false;
           }

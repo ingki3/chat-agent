@@ -1,0 +1,696 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { afterEach, describe, expect, it } from "vitest";
+import { CSRF_HEADER, FileRefPart, type MessagePart, type Run } from "@agentlee/shared";
+import { SEARCH_GOOGLE_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
+import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
+import { buildApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+import { createTestDb } from "../src/db/client.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { FakeRuntime, releaseGate, typedText, type FakeStep } from "../src/runtime/fake.js";
+import { CITATION_SCENARIOS, fixtureWebWorker, IMAGE_PAGE } from "../src/runtime/fake-citations.js";
+import { missingUnits } from "../src/citations/checker.js";
+import { speechTools } from "../src/media/speech-audio.js";
+import { knownSecrets } from "../src/secrets/known.js";
+import { WEB_CODES as LOGGABLE_WEB_CODES } from "../src/observability/policy.js";
+import { WEB_CODES } from "../src/web/service.js";
+import {
+  checkOutput,
+  checkSource,
+  decodeImageOptions,
+  fixtureImageDecoder,
+  isAnimated,
+  sandboxedImageDecoder,
+  shapeImageResults,
+  solidPng,
+  WEB_IMAGE_CHECKS,
+  type ImageDecoder,
+} from "../src/web/images.js";
+import { createFamily } from "./helpers/permission-matrix.js";
+import { startWebFixture, type WebFixture } from "./helpers/web-fixture.js";
+import {
+  extractHtml,
+  fetchImage,
+  pageImage,
+  run as runWorker,
+} from "../../../packages/mcp-tools/web/worker.mjs";
+
+/**
+ * 답변 안 출처 이미지 (#307): a page's representative picture (or an image search result) fetched by the server,
+ * checked, re-encoded and stored as a file of the conversation; the answer places it with its own marker. Synthetic
+ * pictures and pages only (the web fixture: a loopback "internet" behind the real egress proxy) — no network.
+ */
+
+const closers: (() => Promise<unknown> | unknown)[] = [];
+afterEach(async () => {
+  while (closers.length) await closers.pop()!();
+});
+const tmp = () => {
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "web-images-"));
+  closers.push(() => fs.rmSync(d, { recursive: true, force: true }));
+  return d;
+};
+
+/** A PNG chunk. */
+function chunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type, "latin1"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(zlib.crc32(td) >>> 0);
+  return Buffer.concat([len, td, crc]);
+}
+/** `png` with a chunk inserted right after IHDR. */
+function withChunk(png: Buffer, type: string, data: Buffer): Buffer {
+  const ihdrEnd = 8 + 12 + 13;
+  return Buffer.concat([png.subarray(0, ihdrEnd), chunk(type, data), png.subarray(ihdrEnd)]);
+}
+
+// ---------------------------------------------------------------------------------------------------- the worker
+
+describe("worker: a page's representative picture (#307)", () => {
+  const base = new URL("https://news.test/a/b.html");
+  it("og:image:secure_url first, then og:image, then twitter:image; relative to the page; its description", () => {
+    const html = (head: string) => `<html><head>${head}</head><body><p>본문</p></body></html>`;
+    expect(
+      pageImage(
+        html(
+          `<meta property="og:image" content="/x.png"><meta property="og:image:secure_url" content="https://cdn.test/s.png"><meta property="og:image:alt" content="산 &amp; 바다">`,
+        ),
+        base,
+      ),
+    ).toEqual({ url: "https://cdn.test/s.png", alt: "산 & 바다" });
+    expect(pageImage(html(`<meta property="og:image" content="../img/p.jpg">`), base)).toEqual({
+      url: "https://news.test/img/p.jpg",
+    });
+    expect(pageImage(html(`<meta name="twitter:image" content="https://t.test/t.webp">`), base)).toEqual({
+      url: "https://t.test/t.webp",
+    });
+    // Not http(s), with credentials, or nothing: none.
+    expect(pageImage(html(`<meta property="og:image" content="javascript:alert(1)">`), base)).toBeUndefined();
+    expect(
+      pageImage(html(`<meta property="og:image" content="data:image/png;base64,AAAA">`), base),
+    ).toBeUndefined();
+    expect(
+      pageImage(html(`<meta property="og:image" content="https://u:p@x.test/a.png">`), base),
+    ).toBeUndefined();
+    expect(
+      pageImage(html(`<meta property="og:image" content="https://x.test/${"a".repeat(2100)}.png">`), base),
+    ).toBeUndefined();
+    expect(pageImage(html(""), base)).toBeUndefined();
+    // extractHtml hands it on.
+    expect(extractHtml(html(`<meta property="og:image" content="/x.png">`), base).image).toEqual({
+      url: "https://news.test/x.png",
+    });
+  });
+});
+
+describe("worker: fetching one picture (#307) through the real egress proxy", () => {
+  let fx: WebFixture;
+  afterEach(() => expect(fx.leaks).toEqual([]));
+  const get = (url: string) =>
+    runWorker({ op: "image", url, redirect: "manual" }, { proxy: fx.proxy.url }) as Promise<
+      Record<string, unknown>
+    >;
+
+  it("a PNG by its type and signature; a mismatch, another type or too many bytes are refused", async () => {
+    fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const png = solidPng(120, 80, [1, 2, 3]);
+    fx.routes.set("/p.png", { headers: { "content-type": "image/png" }, body: png });
+    fx.routes.set("/octet", { headers: { "content-type": "application/octet-stream" }, body: png });
+    fx.routes.set("/liar.jpg", { headers: { "content-type": "image/jpeg" }, body: png });
+    fx.routes.set("/svg", { headers: { "content-type": "image/svg+xml" }, body: "<svg/>" });
+    fx.routes.set("/html", { headers: { "content-type": "text/html" }, body: "<p>x</p>" });
+    fx.routes.set("/huge.png", {
+      headers: { "content-type": "image/png" },
+      body: Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)]),
+    });
+    const ok = await get("http://public.test/p.png");
+    expect(ok).toMatchObject({ ok: true, kind: "png", finalUrl: "http://public.test/p.png" });
+    expect(Buffer.from(String(ok.image), "base64").equals(png)).toBe(true);
+    expect(fx.seen.get("/p.png")?.accept).toMatch(/^image\/png/);
+    expect(await get("http://public.test/octet")).toMatchObject({ ok: true, kind: "png" });
+    expect(await get("http://public.test/liar.jpg")).toEqual({ ok: false, code: "web_bad_content" });
+    expect(await get("http://public.test/svg")).toEqual({ ok: false, code: "web_unsupported_type" });
+    expect(await get("http://public.test/html")).toEqual({ ok: false, code: "web_unsupported_type" });
+    expect(await get("http://public.test/huge.png")).toEqual({ ok: false, code: "web_too_large" });
+    // A redirect is handed back (the server checks the next hop), never followed here.
+    fx.redirects.set("/moved.png", "http://private.test/secret.png");
+    expect(await get("http://public.test/moved.png")).toEqual({
+      ok: true,
+      redirect: "http://private.test/secret.png",
+    });
+    // A private name: the proxy refuses it.
+    expect(
+      await fetchImage("http://private.test/x.png", { proxy: fx.proxy.url, manual: true }).catch(
+        (e) => e.code,
+      ),
+    ).toBe("web_blocked");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- the checks
+
+describe("checks of a fetched picture (#307)", () => {
+  it("sound, still, a size we show; metadata dropped", () => {
+    const png = solidPng(200, 100, [10, 20, 30]);
+    const tagged = withChunk(png, "tEXt", Buffer.from("Comment\0SECRET-METADATA-307"));
+    const ok = checkSource(tagged, "png");
+    expect(ok).toMatchObject({ ok: true, kind: "png", width: 200, height: 100 });
+    expect(ok.ok && ok.bytes.includes("SECRET-METADATA-307")).toBe(false);
+    // Animated (APNG), too small, too long, not what the worker said, truncated.
+    expect(isAnimated(withChunk(png, "acTL", Buffer.alloc(8)), "png")).toBe(true);
+    expect(checkSource(withChunk(png, "acTL", Buffer.alloc(8)), "png")).toEqual({
+      ok: false,
+      code: "web_unsupported_type",
+    });
+    expect(checkSource(solidPng(1, 1, [0, 0, 0]), "png")).toEqual({ ok: false, code: "web_bad_content" });
+    expect(checkSource(solidPng(900, 100, [0, 0, 0]), "png")).toEqual({ ok: false, code: "web_bad_content" });
+    expect(checkSource(png, "jpg")).toEqual({ ok: false, code: "web_bad_content" });
+    expect(checkSource(png.subarray(0, png.length - 20), "png")).toEqual({
+      ok: false,
+      code: "web_bad_content",
+    });
+    expect(checkSource(Buffer.alloc(WEB_IMAGE_CHECKS.maxBytes + 1), "png")).toEqual({
+      ok: false,
+      code: "web_too_large",
+    });
+    // A header claiming a huge canvas (a decompression bomb): refused before any decode.
+    const bomb = Buffer.from(png);
+    bomb.writeUInt32BE(8000, 16);
+    bomb.writeUInt32BE(8000, 20);
+    expect(checkSource(bomb, "png")).toEqual({ ok: false, code: "web_bad_content" });
+    // The decoder's output: at most 1600 px a side.
+    expect(checkOutput(solidPng(1700, 900, [0, 0, 0]), "png")).toEqual({
+      ok: false,
+      code: "web_bad_content",
+    });
+    expect(checkOutput(solidPng(1600, 900, [0, 0, 0]), "png")).toMatchObject({ ok: true });
+  });
+
+  it("the decode runs sandboxed: no network, its own folders only, time, memory and output limits", () => {
+    const o = decodeImageOptions(
+      { exe: "/opt/x/ffmpeg", trusted: ["/opt/x"] },
+      { input: "/d/w/in/in.png", output: "/d/w/out/out.png", out: "png" },
+    );
+    expect(o.network).toBe("none");
+    expect(o.read).toEqual(["/d/w/in"]);
+    expect(o.write).toEqual(["/d/w/out"]);
+    expect(o.timeoutMs).toBe(WEB_IMAGE_CHECKS.decodeTimeoutMs);
+    expect(o.maxRssBytes).toBe(WEB_IMAGE_CHECKS.decodeRssBytes);
+    expect(o.args).toEqual(expect.arrayContaining(["-xerror", "-frames:v", "1", "-fs", "-map_metadata"]));
+    expect(o.args.join(" ")).toContain("min(1600,iw)");
+  });
+
+  it("search-google image results: addresses out, handles in, titles framed", () => {
+    const output = {
+      images: [
+        {
+          title: "산 <b>사진</b>",
+          imageUrl: "https://img.test/a.jpg",
+          thumbnailUrl: "https://encrypted-tbn0.gstatic.com/x",
+          link: "https://page.test/a",
+          source: "page.test",
+          sourceId: "s1",
+        },
+        { title: "주소 없음", link: "https://page.test/b" },
+      ],
+    };
+    const hits = SEARCH_GOOGLE_SKILL.imageHits!(output);
+    expect(hits.map((h) => h.imageUrl)).toEqual(["https://img.test/a.jpg"]);
+    shapeImageResults(output, hits, (url) => (url === "https://img.test/a.jpg" ? "w1" : undefined));
+    const text = JSON.stringify(output);
+    expect(text).not.toContain("img.test");
+    expect(text).not.toContain("gstatic");
+    expect(output.images[0]).toMatchObject({ imageHandle: "w1", link: "https://page.test/a" });
+    expect(output.images[0]).not.toHaveProperty("title");
+    expect((output as Record<string, unknown>).imageTitles).toMatch(/<external_content[\s\S]*\[w1\] 산/);
+    // The page of an image result is its source.
+    expect(
+      SEARCH_GOOGLE_SKILL.searchHits!({ images: [{ title: "t", link: "https://page.test/a" }] }),
+    ).toHaveLength(1);
+    expect(SEARCH_GOOGLE_SKILL.input.type!.safeParse("images").success).toBe(true);
+    expect(SEARCH_GOOGLE_SKILL.args({ query: "q", type: "images" })).toContain("--type=images");
+  });
+
+  it("log codes: the web tools' codes are the loggable ones", () => {
+    expect([...WEB_CODES].sort()).toEqual([...LOGGABLE_WEB_CODES].sort());
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- the app
+
+const LOCAL = { host: "localhost:3000" };
+const WRITE = { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
+
+/** `/steps <json>`: a turn of real tool calls and texts, as written. */
+const script = (input: { text: string }): FakeStep[] => {
+  const t = typedText(input.text).trim();
+  if (t.startsWith("/steps ")) return JSON.parse(t.slice(7)) as FakeStep[];
+  if (t.startsWith("/cite image")) {
+    const sc = CITATION_SCENARIOS.image;
+    return [...sc.calls.map((c) => ({ call: c.tool, input: c.input })), { text: sc.answer }];
+  }
+  return [{ text: `답: ${t}` }];
+};
+
+async function start(o: { decoder?: () => ImageDecoder | undefined; fixture?: WebFixture } = {}) {
+  const db = createTestDb();
+  const runtimes = new RuntimeRegistry();
+  runtimes.register(new FakeRuntime({ script, runTools: true }));
+  const stub = {
+    endpoint: async () => ({ port: 9, url: "http://127.0.0.1:9", close: async () => {} }),
+    close: async () => {},
+  };
+  const fx = o.fixture;
+  const app = await buildApp(
+    loadConfig({
+      NODE_ENV: "test",
+      DATA_DIR: path.join(tmp(), "data"),
+      MASTER_KEY_PATH: path.join(tmp(), "k"),
+    }),
+    {
+      db,
+      logger: false,
+      runtimes,
+      runs: { flushMs: 0 },
+      web: fx
+        ? {
+            worker: fixtureWebWorker(fx.worker),
+            fetchProxy: { endpoint: async () => fx.proxy, close: async () => {} } as never,
+            providers: ["duckduckgo"],
+          }
+        : { worker: fixtureWebWorker(), fetchProxy: stub as never, providers: ["duckduckgo"] },
+      mcp: { skills: [SELFTEST_SKILL], egress: () => stub },
+      webImageDecoder: o.decoder ?? (() => fixtureImageDecoder()),
+    },
+  );
+  closers.push(() => app.close());
+  const f = await createFamily(app);
+  const api = (cookie: string, method: "POST" | "GET", url: string, payload?: unknown) =>
+    app.inject({
+      method,
+      url,
+      headers: {
+        ...(method === "GET" ? LOCAL : WRITE),
+        cookie,
+        ...(payload === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }),
+    });
+  const post = async (conversationId: string, text: string, cookie = f.cookies.owner) => {
+    const res = await api(cookie, "POST", `/api/conversations/${conversationId}/messages`, { text });
+    expect(res.statusCode, res.body).toBe(201);
+    return (res.json() as { run: Run }).run.id;
+  };
+  const send = async (conversationId: string, text: string, cookie = f.cookies.owner) =>
+    wait(await post(conversationId, text, cookie));
+  const wait = async (id: string) => {
+    for (let i = 0; i < 1000; i++) {
+      const r = app.runs!.get(id)!;
+      if (r.endedAt !== null) {
+        const parts = app.conversations!.messageById(r.assistantMessageId)!.parts as MessagePart[];
+        const outputs = parts.flatMap((p) =>
+          p.type === "tool_result" ? [p.output as Record<string, unknown>] : [],
+        );
+        return { run: r, parts, outputs };
+      }
+      await new Promise((res) => setTimeout(res, 10));
+    }
+    throw new Error("run did not end");
+  };
+  const steps = (s: FakeStep[]) => `/steps ${JSON.stringify(s)}`;
+  return { app, db, f, api, send, post, wait, steps };
+}
+
+const figuresOf = (parts: MessagePart[]) =>
+  parts.flatMap((p) => (p.type === "file_ref" && p.figure ? [p] : []));
+
+describe("web_image_attach in a run (#307)", () => {
+  it("a page's picture: handle only, stored as a re-encoded file with its mark, placed by its marker", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(c.id, "/cite image");
+    expect(r.run.status).toBe("done");
+    const [fetched, attached] = r.outputs as [Record<string, unknown>, Record<string, unknown>];
+    // The model got a handle, never the picture's address; the description is inside the external block.
+    expect(fetched.imageHandle).toBe("w1");
+    expect(JSON.stringify(fetched)).not.toContain("/img/seongsan.png");
+    expect(String(fetched.content)).toContain("image w1: 바다 위로 솟은 성산일출봉");
+    expect(attached).toMatchObject({ figure: 1, marker: "[그림 1]", width: 320, height: 200 });
+    // The answer's file_ref carries the figure (from the server's record), the marker is not "uncited".
+    const [ref] = figuresOf(r.parts);
+    expect(FileRefPart.parse(ref)).toEqual(ref);
+    expect(ref!.figure).toEqual({
+      n: 1,
+      caption: "성산일출봉 전경",
+      site: "fixture.agentlee.test",
+      pageUrl: IMAGE_PAGE.url,
+      width: 320,
+      height: 200,
+    });
+    const note = r.parts.find((p) => p.type === "citation_note");
+    const text = r.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+    expect(
+      note && note.type === "citation_note" && note.missing.map((m) => text.slice(m.start, m.end)),
+    ).toEqual(["사진처럼 바다 쪽으로 솟아 있어요."]);
+    // The stored copy: the owner gets it inline, same origin, as an image; its row has the web mark.
+    const row = t.db.$client.prepare("SELECT * FROM web_images WHERE file_id = ?").get(ref!.fileId) as Record<
+      string,
+      unknown
+    >;
+    expect(row).toMatchObject({ figure: 1, page_url: IMAGE_PAGE.url, site: "fixture.agentlee.test" });
+    const img = await t.api(t.f.cookies.owner, "GET", `/api/files/${ref!.fileId}/content?inline=1`);
+    expect(img.statusCode).toBe(200);
+    expect(img.headers["content-type"]).toBe("image/png");
+    expect(String(img.headers["content-disposition"])).toMatch(/^inline/);
+    // A stranger: refused.
+    expect(
+      (await t.api(t.f.cookies.stranger, "GET", `/api/files/${ref!.fileId}/content?inline=1`)).statusCode,
+    ).toBe(403);
+  });
+
+  it("limits: the same handle twice is one picture; 3 per answer; unknown handles; not offered to youth", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const fetch = { call: "web_fetch", input: { url: IMAGE_PAGE.url } };
+    const attach = (image: string, caption = "그림") => ({
+      call: "web_image_attach",
+      input: { image, caption },
+    });
+    const r = await t.send(
+      c.id,
+      t.steps([
+        fetch,
+        attach("$0.imageHandle"),
+        attach("$0.imageHandle"),
+        attach("w9"),
+        { text: "[그림 1]" },
+      ]),
+    );
+    expect(r.outputs[1]).toMatchObject({ figure: 1 });
+    expect(r.outputs[2]).toMatchObject({ figure: 1 });
+    expect(r.outputs[3]).toMatchObject({ error: "web_image_none" });
+    expect(figuresOf(r.parts)).toHaveLength(1);
+    // A run's handles are its own: a later run cannot use w1 without reading the page again.
+    const later = await t.send(c.id, t.steps([attach("w1"), { text: "끝" }]));
+    expect(later.outputs[0]).toMatchObject({ error: "web_image_none" });
+    // Offered only to an active adult account, never with a skill scope.
+    expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id)).toContain(WEB_IMAGE_ATTACH_TOOL.name);
+    expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id, ["search-google"])).not.toContain(
+      WEB_IMAGE_ATTACH_TOOL.name,
+    );
+    t.app.users!.setYouth(t.f.users.owner.id, true);
+    expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id)).not.toContain(WEB_IMAGE_ATTACH_TOOL.name);
+    // A youth account's page reads keep no candidates either.
+    const y = await t.send(c.id, t.steps([fetch, { text: "끝" }]));
+    expect(y.outputs[0]).not.toHaveProperty("imageHandle");
+  });
+
+  it("without a decoder the tool is not offered and no handle is given", async () => {
+    const t = await start({ decoder: () => undefined });
+    expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id)).not.toContain(WEB_IMAGE_ATTACH_TOOL.name);
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([{ call: "web_fetch", input: { url: IMAGE_PAGE.url } }, { text: "끝" }]),
+    );
+    expect(r.outputs[0]).not.toHaveProperty("imageHandle");
+    expect(t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get()).toEqual({ n: 0 });
+  });
+
+  it("a decoder that fails its check: the tool is withdrawn, the answer goes on, nothing is stored", async () => {
+    const broken: ImageDecoder = {
+      reencode: async () => ({ ok: false, code: "web_image_unavailable" }),
+      ready: async () => false,
+    };
+    const t = await start({ decoder: () => broken });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: IMAGE_PAGE.url } },
+        { call: "web_image_attach", input: { image: "$0.imageHandle", caption: "x" } },
+        { text: "글만 있어요." },
+      ]),
+    );
+    expect(r.run.status).toBe("done");
+    // Withdrawn from the tool list as soon as its check failed (or refused at the call if it was still listed).
+    expect(String(r.outputs[1]!.error)).toMatch(/web_image_unavailable|web_image_attach not found/);
+    expect(figuresOf(r.parts)).toHaveLength(0);
+    expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id)).not.toContain(WEB_IMAGE_ATTACH_TOOL.name);
+  });
+});
+
+describe("web pictures through the real egress proxy (#307): every refusal before a request", () => {
+  const PAGE = (img: string) =>
+    `<!doctype html><html><head><meta charset="utf-8"><title>사진 있는 글</title><meta property="og:image" content="${img}"></head><body><article><p>${"산은 높고 물은 깊다. ".repeat(20)}</p></article></body></html>`;
+
+  async function withFixture() {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const page = (p: string, img: string) =>
+      fx.routes.set(p, { headers: { "content-type": "text/html; charset=utf-8" }, body: PAGE(img) });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const tryPage = (p: string) =>
+      t.send(
+        c.id,
+        t.steps([
+          { call: "web_fetch", input: { url: `http://public.test${p}` } },
+          { call: "web_image_attach", input: { image: "$0.imageHandle", caption: "그림" } },
+          { text: "[그림 1]" },
+        ]),
+      );
+    return { fx, t, page, tryPage };
+  }
+
+  it("a public picture is fetched, re-encoded and stored; the browser-facing copy is ours", async () => {
+    const { fx, page, tryPage } = await withFixture();
+    page("/ok.html", "/pic.png");
+    fx.routes.set("/pic.png", {
+      headers: { "content-type": "image/png" },
+      body: solidPng(300, 200, [9, 9, 9]),
+    });
+    const r = await tryPage("/ok.html");
+    expect(r.outputs[1]).toMatchObject({ figure: 1, site: "public.test" });
+    expect(figuresOf(r.parts)[0]!.figure).toMatchObject({
+      pageUrl: "http://public.test/ok.html",
+      site: "public.test",
+    });
+    expect(fx.leaks).toEqual([]);
+  });
+
+  it("an address literal of this machine is never kept; a private name and a redirect to one are refused", async () => {
+    const { fx, page, tryPage } = await withFixture();
+    page("/literal.html", "http://127.0.0.1:3000/api/conversations");
+    const a = await tryPage("/literal.html");
+    expect(a.outputs[0]).not.toHaveProperty("imageHandle");
+    page("/private.html", "http://private.test/x.png");
+    const b = await tryPage("/private.html");
+    expect(b.outputs[1]).toMatchObject({ error: "web_blocked" });
+    page("/redirect.html", "/moved.png");
+    fx.redirects.set("/moved.png", "http://10.0.0.5/admin.png");
+    const c = await tryPage("/redirect.html");
+    expect(c.outputs[1]).toMatchObject({ error: "web_blocked" });
+    // DNS rebinding: the name's next answer is loopback — the proxy refuses the picture's request.
+    page("/rebind.html", "http://rebind.test/pic.png");
+    fx.lookups.set("rebind.test", 1);
+    const d = await tryPage("/rebind.html");
+    expect(d.outputs[0]).toHaveProperty("imageHandle", "w1");
+    expect(d.outputs[1]).toMatchObject({ error: "web_blocked" });
+    expect(fx.leaks).toEqual([]);
+    expect(fx.seen.has("/admin.png")).toBe(false);
+  });
+
+  it("a picture address carrying a known secret is never requested (also when the secret is registered later)", async () => {
+    const { fx, page, tryPage, t } = await withFixture();
+    const secret = "sk-SYNTHETIC0000webimage0000secret307";
+    knownSecrets.add(secret, { fresh: true });
+    page("/sec.html", `/pic.png?k=${secret}`);
+    fx.routes.set("/pic.png", {
+      headers: { "content-type": "image/png" },
+      body: solidPng(100, 100, [1, 1, 1]),
+    });
+    const r = await tryPage("/sec.html");
+    expect(r.outputs[0]).not.toHaveProperty("imageHandle");
+    expect(fx.seen.has("/pic.png")).toBe(false);
+    // Registered after the candidate was taken (the run waits between its read and its attach): refused at the
+    // attach — shown as web_blocked — and nothing requested.
+    const later = "Zq81LaterRegistered307xv";
+    page("/later.html", `/later.png?k=${later}`);
+    fx.routes.set("/later.png", {
+      headers: { "content-type": "image/png" },
+      body: solidPng(100, 100, [1, 1, 1]),
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const id = await t.post(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/later.html" } },
+        { gate: "web-images-later" },
+        { call: "web_image_attach", input: { image: "$0.imageHandle", caption: "그림" } },
+        { text: "끝" },
+      ]),
+    );
+    for (let i = 0; i < 500 && !fx.seen.has("/later.html"); i++)
+      await new Promise((res) => setTimeout(res, 10));
+    await new Promise((res) => setTimeout(res, 50));
+    knownSecrets.add(later, { fresh: true });
+    releaseGate("web-images-later");
+    const r2 = await t.wait(id);
+    expect(r2.outputs[0]).toHaveProperty("imageHandle", "w1");
+    expect(r2.outputs[1]).toMatchObject({ error: "web_blocked" });
+    expect(fx.seen.has("/later.png")).toBe(false);
+    expect(fx.leaks).toEqual([]);
+  });
+
+  it("not a picture, or a broken one: refused, nothing stored", async () => {
+    const { fx, page, tryPage, t } = await withFixture();
+    page("/html.html", "/not-image");
+    fx.routes.set("/not-image", { headers: { "content-type": "text/html" }, body: "<p>x</p>" });
+    expect((await tryPage("/html.html")).outputs[1]).toMatchObject({ error: "web_unsupported_type" });
+    page("/tiny.html", "/tiny.png");
+    fx.routes.set("/tiny.png", { headers: { "content-type": "image/png" }, body: solidPng(2, 2, [0, 0, 0]) });
+    expect((await tryPage("/tiny.html")).outputs[1]).toMatchObject({ error: "web_bad_content" });
+    expect(t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get()).toEqual({ n: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- sharing
+
+describe("shared answers with web pictures (#307 확정 3·4)", () => {
+  it("an adult viewer sees the picture; a youth viewer gets caption and link only; forks keep or drop the mark", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(c.id, "/cite image");
+    const ref = figuresOf(r.parts)[0]!;
+    t.app.sharing!.store.create({
+      ownerId: t.f.users.owner.id,
+      itemKind: "conversation",
+      itemId: c.id,
+      conversationId: c.id,
+      target: { audience: "all" },
+      mode: "live",
+      boundaryMessageId: null,
+      snapshot: [],
+    });
+    const share = t.app.sharing!.store.activeInConversation(c.id)[0]!;
+    const content = (who: "shared" | "admin") =>
+      t.api(t.f.cookies[who], "GET", `/api/files/${ref.fileId}/content?inline=1`);
+    expect((await content("shared")).statusCode).toBe(200);
+    // The viewer becomes a youth account: no picture, no download; the answer keeps its caption and link.
+    t.app.users!.setYouth(t.f.users.shared.id, true);
+    expect((await content("shared")).statusCode).toBe(403);
+    expect((await t.api(t.f.cookies.shared, "GET", `/api/files/${ref.fileId}/content`)).statusCode).toBe(403);
+    const view = await t.api(t.f.cookies.shared, "GET", `/api/shares/${share.id}/view`);
+    expect(view.statusCode).toBe(200);
+    const shown = view.json() as { messages: { parts: MessagePart[] }[]; files: { id: string }[] };
+    const shownRef = shown.messages.flatMap((m) => figuresOf(m.parts))[0]!;
+    expect(shownRef.figure).toMatchObject({ n: 1, withheld: true, pageUrl: IMAGE_PAGE.url });
+    expect(shown.files.map((f) => f.id)).not.toContain(ref.fileId);
+    // A youth fork copies no web picture.
+    const yf = await t.api(t.f.cookies.shared, "POST", `/api/shares/${share.id}/fork`, {});
+    expect(yf.statusCode, yf.body).toBe(201);
+    const yConv = (yf.json() as { conversation: { id: string } }).conversation.id;
+    expect(
+      t.db.$client
+        .prepare(
+          "SELECT count(*) AS n FROM web_images w JOIN files f ON f.id = w.file_id WHERE f.conversation_id = ?",
+        )
+        .get(yConv),
+    ).toEqual({ n: 0 });
+    // An adult's fork keeps the mark (확정 4): the copy is a web picture too, with the same figure and source.
+    const af = await t.api(t.f.cookies.admin, "POST", `/api/shares/${share.id}/fork`, {});
+    expect(af.statusCode, af.body).toBe(201);
+    const aConv = (af.json() as { conversation: { id: string } }).conversation.id;
+    const copied = t.db.$client
+      .prepare(
+        "SELECT w.figure, w.page_url AS pageUrl, f.id AS fileId FROM web_images w JOIN files f ON f.id = w.file_id WHERE f.conversation_id = ?",
+      )
+      .get(aConv) as { figure: number; pageUrl: string; fileId: string };
+    expect(copied).toMatchObject({ figure: 1, pageUrl: IMAGE_PAGE.url });
+    expect(copied.fileId).not.toBe(ref.fileId);
+    const forkParts = t.app
+      .conversations!.messages(aConv, { limit: 100 })
+      .flatMap((m) => figuresOf(m.parts as MessagePart[]));
+    expect(forkParts.map((p) => [p.fileId, p.figure!.n])).toEqual([[copied.fileId, 1]]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- citations
+
+describe("a figure marker is not an uncited paragraph (#307)", () => {
+  it("only the answer's own figure numbers; other bracket text is still checked", () => {
+    const text = "주장이에요.\n\n[그림 1]\n\n[그림 2]";
+    const parts: MessagePart[] = [
+      { type: "text", text },
+      { type: "file_ref", fileId: "f", figure: { n: 1, caption: "c", site: "s", pageUrl: "https://s/" } },
+    ];
+    expect(missingUnits(text, parts).map((m) => text.slice(m.start, m.end))).toEqual([
+      "주장이에요.",
+      "[그림 2]",
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- real ffmpeg
+
+const realTools =
+  process.platform === "darwin" ? speechTools(process.env.TEST_AUDIO_FFMPEG, "/nonexistent-data") : undefined;
+const realIt = realTools ? it : it.skip;
+
+describe("the sandboxed decoder (macOS with ffmpeg)", () => {
+  /** A test input made by the unsandboxed ffmpeg from a PNG (`ext`: jpg or webp); undefined when it cannot. */
+  const convert = (png: Buffer, ext: string): Buffer | undefined => {
+    const d = tmp();
+    fs.writeFileSync(path.join(d, "in.png"), png);
+    const r = spawnSync(realTools!.ffmpeg.exe, ["-nostdin", "-v", "error", "-i", "in.png", `out.${ext}`], {
+      cwd: d,
+    });
+    return r.status === 0 ? fs.readFileSync(path.join(d, `out.${ext}`)) : undefined;
+  };
+
+  realIt(
+    "re-encodes PNG, JPEG and WebP anew within 1600 px, refuses a broken one, passes its readiness check",
+    async () => {
+      const dataDir = tmp();
+      const decoder = sandboxedImageDecoder({ dataDir, ffmpegPath: process.env.TEST_AUDIO_FFMPEG })!;
+      expect(await decoder.ready()).toBe(true);
+      const big = solidPng(2400, 1200, [200, 100, 50]);
+      expect(await decoder.reencode({ kind: "png", bytes: big, width: 2400, height: 1200 })).toMatchObject({
+        ok: true,
+        kind: "png",
+        width: 1600,
+        height: 800,
+      });
+      const jpg = convert(solidPng(1000, 3000, [10, 200, 30]), "jpg")!;
+      const j = checkSource(jpg, "jpg");
+      expect(j.ok).toBe(true);
+      if (j.ok)
+        expect(await decoder.reencode(j)).toMatchObject({ ok: true, kind: "jpg", width: 534, height: 1600 });
+      const webp = convert(solidPng(300, 200, [10, 20, 200]), "webp");
+      if (webp) {
+        const w = checkSource(webp, "webp");
+        expect(w.ok).toBe(true);
+        if (w.ok)
+          expect(await decoder.reencode(w)).toMatchObject({ ok: true, kind: "png", width: 300, height: 200 });
+      }
+      const broken = Buffer.from(solidPng(200, 200, [1, 2, 3]));
+      // Corrupt the compressed pixels (the structure stays valid: only a real decode can tell).
+      const idat = broken.indexOf("IDAT", 0, "latin1");
+      broken.fill(0x41, idat + 8, idat + 30);
+      expect((await decoder.reencode({ kind: "png", bytes: broken, width: 200, height: 200 })).ok).toBe(
+        false,
+      );
+      // Its working folders are gone.
+      expect(fs.readdirSync(path.join(dataDir, "web-image-scratch"))).toEqual([]);
+    },
+    60_000,
+  );
+});

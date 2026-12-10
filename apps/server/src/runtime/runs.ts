@@ -9,6 +9,7 @@ import {
   utf8Bytes,
   type CitationEntry,
   type CitationNotePart,
+  type FileFigure,
   type FinanceNotePart,
   StreamEvent,
   TableData,
@@ -389,7 +390,10 @@ export type RunManagerOptions = {
    * Files the run made with `doc_create` (#49): those linked to its reply message (files/store.ts `generatedOf`).
    * Each gets a download chip (`file_ref`) under the reply when the run ends.
    */
-  generatedFiles?: (conversationId: string, messageId: string) => { id: string; name: string }[];
+  generatedFiles?: (
+    conversationId: string,
+    messageId: string,
+  ) => { id: string; name: string; figure?: FileFigure | undefined }[];
   /** The conversation's uploaded files for a fresh session's context (#45), from the file store (#22). */
   contextFiles?: (
     conversationId: string,
@@ -1074,7 +1078,7 @@ export class RunManager {
    * store (rows our tool wrote for this run's reply), never from the runtime's own report. Never breaks a reply.
    */
   private syncFileRefs(row: RunRow, parts: MessagePart[]): void {
-    let made: { id: string; name: string }[];
+    let made: { id: string; name: string; figure?: FileFigure | undefined }[];
     try {
       made = this.opts.generatedFiles?.(row.conversationId, row.assistantMessageId) ?? [];
     } catch {
@@ -1082,7 +1086,13 @@ export class RunManager {
     }
     for (const f of made) {
       if (parts.some((p) => p.type === "file_ref" && p.fileId === f.id)) continue;
-      const part: MessagePart = { type: "file_ref", fileId: f.id, name: f.name };
+      // A web picture (#307): its figure number, caption and source — from the server's own record.
+      const part: MessagePart = {
+        type: "file_ref",
+        fileId: f.id,
+        name: f.name,
+        ...(f.figure ? { figure: f.figure } : {}),
+      };
       parts.push(part);
       const partIndex = parts.filter((p) => p.type !== "reasoning").length - 1;
       this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });

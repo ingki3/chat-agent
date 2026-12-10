@@ -324,7 +324,7 @@ describe("skill calls through the MCP server: allow-list and argument checks (#2
       [google, { query: "--no-resolve" }],
       [google, { query: "ok", raw: false }], // a flag the definition does not have
       [google, { query: "ok", noResolve: true }],
-      [google, { query: "ok", type: "images" }],
+      [google, { query: "ok", type: "shopping" }], // images is a type since #307; others are not
       [google, { query: "ok", type: "search --no-resolve" }],
       [google, { query: "ok", gl: "kr --no-resolve" }],
       [google, { query: "ok", gl: "KOR" }],

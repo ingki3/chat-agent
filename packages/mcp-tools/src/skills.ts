@@ -66,6 +66,12 @@ export type SkillSpec = SkillInfo & {
    * writes its id into the item as `sourceId` (the item is an object of the parsed output).
    */
   searchHits?(output: unknown): { item: Record<string, unknown>; hit: SearchHit }[];
+  /**
+   * The picture results in a successful output (#307, search-google `type: "images"`): each item of the parsed output
+   * with the picture's address (`imageUrl`) and its page (`link`, also one of `searchHits`). The host keeps the
+   * address on the server, takes it out of the item and puts a handle in its place (`imageHandle`).
+   */
+  imageHits?(output: unknown): { item: Record<string, unknown>; imageUrl: string; pageUrl: string }[];
 };
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
@@ -207,7 +213,7 @@ export const KR_STOCK_SKILL: SkillSpec = {
   timeoutMs: 40_000,
 };
 
-/** Serper's API host (#171): the search, news and video endpoints and `/resolve`. */
+/** Serper's API host (#171): the search, news, video and image (#307) endpoints and `/resolve`. */
 export const SERPER_HOST = "google.serper.dev";
 
 /**
@@ -239,10 +245,13 @@ const SERPER_HITS_MAX = 30;
 export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   name: "search-google",
   description:
-    "Google web, news and video search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable result gets a sourceId. Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.",
+    "Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news, videos or images results with title, link, snippet and date when known; each usable result gets a sourceId (an image result's sourceId is the page it appears on). Image results carry an imageHandle instead of the picture's address (their titles are in imageTitles): use type images only when the user asked for pictures, and add one with web_image_attach. Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.",
   input: {
     query: text(300).describe("Search words (Google operators such as site: or quotes are allowed)."),
-    type: z.enum(["search", "news", "videos"]).optional().describe("search = web (default), news, videos."),
+    type: z
+      .enum(["search", "news", "videos", "images"])
+      .optional()
+      .describe("search = web (default), news, videos, images (pictures, #307)."),
     gl: z
       .string()
       .regex(/^[a-z]{2}$/)
@@ -278,11 +287,13 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   // A search right after another can wait for /resolve (the script sleeps up to 35 s once for `retryAfter`).
   timeoutMs: 60_000,
   maxCallsPerRun: 5,
-  // { organic | news | videos: [{ title, link, snippet, date?, source?, ... }], searchParameters, credits }
+  // { organic | news | videos | images: [{ title, link, snippet, date?, source?, ... }], searchParameters, credits }
+  // An image result (#307) is { title, imageUrl, imageWidth, imageHeight, thumbnailUrl, source, domain, link, ... }:
+  // its page (`link`) is the source.
   searchHits: (output) => {
     if (!output || typeof output !== "object" || Array.isArray(output)) return [];
     const o = output as Record<string, unknown>;
-    return (["organic", "news", "videos"] as const)
+    return (["organic", "news", "videos", "images"] as const)
       .flatMap((k) => {
         const list = o[k];
         if (!Array.isArray(list)) return [];
@@ -292,7 +303,7 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
           const url = str(x.link);
           const title = str(x.title);
           if (!url || !title || isGoogleRedirect(url)) return [];
-          const site = str(x.source);
+          const site = str(x.source) ?? str(x.domain);
           const publishedAt = str(x.date);
           const snippet = str(x.snippet);
           return [
@@ -308,6 +319,21 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
             },
           ];
         });
+      })
+      .slice(0, SERPER_HITS_MAX);
+  },
+  imageHits: (output) => {
+    if (!output || typeof output !== "object" || Array.isArray(output)) return [];
+    const list = (output as Record<string, unknown>).images;
+    if (!Array.isArray(list)) return [];
+    return list
+      .flatMap((item: unknown) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+        const x = item as Record<string, unknown>;
+        const imageUrl = str(x.imageUrl);
+        const pageUrl = str(x.link);
+        if (!imageUrl || !pageUrl || isGoogleRedirect(pageUrl)) return [];
+        return [{ item: x, imageUrl, pageUrl }];
       })
       .slice(0, SERPER_HITS_MAX);
   },

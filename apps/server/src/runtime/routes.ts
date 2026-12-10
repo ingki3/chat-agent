@@ -127,11 +127,14 @@ export function registerRunRoutes(
       if (stream.closed) return;
       let sent = after;
       // A shared viewer (#29) gets every event through the projection: no raw tool output, never reasoning.
-      const viewer = viewOf(app, req, { conversationId: run.conversationId }) !== undefined;
+      const view = viewOf(app, req, { conversationId: run.conversationId });
+      const viewer = view !== undefined;
+      // A youth viewer (#307 확정 3): the stream's web pictures withheld too.
+      const withhold = !!view?.webImagesWithheld;
       const send = (seq: number, data: { type: string }) => {
         if (seq <= sent) return; // replay and live overlap: never twice
         sent = seq;
-        const out = viewer ? projectEvent(data as StreamEvent) : data;
+        const out = viewer ? projectEvent(data as StreamEvent, withhold) : data;
         if (out) stream.send(out.type, out, seq);
       };
       // Subscribe before replaying so nothing emitted in between is lost; duplicates are skipped by seq.

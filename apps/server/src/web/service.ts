@@ -49,6 +49,11 @@ export const WEB_CODES = [
   "web_busy",
   "web_not_allowed",
   "web_secret_blocked",
+  // 답변 안 출처 이미지 (#307, `web_image_attach` — web/images.ts).
+  "web_image_unavailable",
+  "web_image_none",
+  "web_image_limit",
+  "web_image_file_limit",
 ] as const;
 export type WebCode = (typeof WEB_CODES)[number];
 const KNOWN = new Set<string>(WEB_CODES);
@@ -100,6 +105,11 @@ export type WorkerJob =
    * the server checks every hop before it is requested; `timeoutMs` is what is left of the whole fetch's time.
    */
   | { op: "fetch"; url: string; redirect?: "manual"; timeoutMs?: number }
+  /**
+   * One picture (#307): one hop (redirects come back as `redirect`, checked here before the next is requested), its
+   * bytes handed back as they are (`image`, base64) with the kind its signature shows (`kind`).
+   */
+  | { op: "image"; url: string; redirect?: "manual"; timeoutMs?: number }
   | { op: "search"; provider: "duckduckgo"; query: string; max: number }
   /** Finance tools (#30): exact URLs built by the server, bodies returned as text (worker.mjs `fetchRaw`). */
   | {
@@ -160,9 +170,15 @@ export const WORKER_LIMITS = {
  * 10 MiB → 13.4 MiB of text, #234). Searches and raw jobs keep `WORKER_LIMITS.maxOutputBytes`.
  */
 export const FETCH_OUTPUT_BYTES = 16 * 1024 * 1024;
-/** The process limits of one worker job: the larger output for a page fetch only. */
+/** The output of a picture fetch (#307): worker.mjs `maxImageBytes` (5 MiB) as base64, and the JSON around it. */
+export const IMAGE_OUTPUT_BYTES = 8 * 1024 * 1024;
+/** The process limits of one worker job: the larger output for a page or picture fetch only. */
 export const workerLimitsOf = (job: WorkerJob) =>
-  job.op === "fetch" ? { ...WORKER_LIMITS, maxOutputBytes: FETCH_OUTPUT_BYTES } : WORKER_LIMITS;
+  job.op === "fetch"
+    ? { ...WORKER_LIMITS, maxOutputBytes: FETCH_OUTPUT_BYTES }
+    : job.op === "image"
+      ? { ...WORKER_LIMITS, maxOutputBytes: IMAGE_OUTPUT_BYTES }
+      : WORKER_LIMITS;
 
 /**
  * The worker in the sandbox: reads its own folder and node only, writes nothing, no children, no inherited
@@ -206,7 +222,7 @@ export function sandboxedWorker(node = fs.realpathSync(process.execPath)): WebWo
 export function jobTexts(job: WorkerJob): string[] {
   // A page's URL is already the parser's form (`checkUrl`), which the worker sends as it is (worker.mjs
   // `wireRequest`: its path and query, and fixed headers); `urlTexts` adds the path read back.
-  if (job.op === "fetch") return urlTexts(job.url);
+  if (job.op === "fetch" || job.op === "image") return urlTexts(job.url);
   if (job.op === "search") {
     const u = new URL(DUCKDUCKGO_URL);
     u.searchParams.set("q", job.query);
@@ -359,7 +375,20 @@ export type WebServiceOptions = {
    * `web_unsupported_type`, as before.
    */
   pdf?: PdfReader;
+  /**
+   * 답변 안 출처 이미지 (#307): a page's representative picture as a candidate of the run (`web/images.ts`) — its
+   * handle, or undefined when the run may not add pictures or the address is refused. The address never reaches the
+   * model.
+   */
+  pageImage?: (
+    scope: ToolScope,
+    c: { url: string; alt?: string | undefined; pageUrl: string; site: string; sourceId: string },
+  ) => string | undefined;
 };
+
+/** A picture's bytes as fetched (#307), before any check of its form (`web/images.ts`). */
+export type FetchedImage =
+  { ok: true; bytes: Buffer; kind: "png" | "jpg" | "webp"; finalUrl: string } | { ok: false; code: WebCode };
 
 export class WebService {
   private readonly worker: WebWorker;
@@ -506,7 +535,12 @@ export class WebService {
     } catch {
       return { ok: false, code: "web_unavailable" };
     }
-    const r = await this.follow(checked.url, proxy, () => !this.opts.alive || this.opts.alive(scope));
+    const r = await this.follow(
+      checked.url,
+      proxy,
+      () => !this.opts.alive || this.opts.alive(scope),
+      "fetch",
+    );
     // A hop refused by the egress guard looks like any other refused hop to the model (`web_blocked`); the log
     // keeps `web_secret_blocked` (#113 review: no answer tells a known secret apart).
     if (!r.ok && r.code === "web_secret_blocked") return markBlocked({ ok: false, code: "web_blocked" });
@@ -565,6 +599,22 @@ export class WebService {
     const cutText = cutAt(text, EXCERPT_CHARS);
     // A web PDF is shown without its marks' U+E000 and counted as its visible text; other pages as they are.
     const excerpt = pdf ? stripGapMarks(cutText) : cutText;
+    // The page's representative picture (#307): a handle of the run — never its address. Its description is the
+    // page's words: in the external-content block only.
+    const img = r.image as { url?: unknown; alt?: unknown } | undefined;
+    const imageHandle =
+      !pdf && img && typeof img.url === "string"
+        ? this.opts.pageImage?.(scope, {
+            url: img.url,
+            alt: typeof img.alt === "string" ? img.alt : undefined,
+            pageUrl: row.finalUrl ?? row.url,
+            site: row.site,
+            sourceId: row.id,
+          })
+        : undefined;
+    const imageLine = imageHandle
+      ? `\nimage ${imageHandle}: ${typeof img?.alt === "string" && img.alt.trim() ? img.alt.trim() : "(no description)"}`
+      : "";
     return {
       ok: true,
       output: {
@@ -582,25 +632,50 @@ export class WebService {
         truncated,
         // A PDF with pages that have no text (scans): they stand as "[읽지 못한 쪽]" in the text (#234).
         ...(unread ? { unreadPages: true } : {}),
+        ...(imageHandle ? { imageHandle } : {}),
         // The title is the page's (or a PDF author's) words too: inside the external-content block, never a field
         // of its own (review #237 14차).
         content: frameExternal({
           source: row.finalUrl ?? row.url,
-          content: `title: ${row.title}\n\n${excerpt}`,
+          content: `title: ${row.title}${imageLine}\n\n${excerpt}`,
         }),
       },
     };
   }
 
   /**
-   * A page with its redirects followed here, one worker job per hop (#113): each hop's URL — the first and every
-   * redirect target — gets the server's URL check and the egress guard before it is requested. At most
-   * `MAX_REDIRECTS` redirects, all hops within `FETCH_MS`.
+   * One picture's bytes (#307): the address checked again (`checkUrl`), then fetched hop by hop like a page
+   * (`follow`: every redirect target checked and guarded before it is requested, `FETCH_MS` for all hops) through the
+   * public-only proxy. The egress guard's refusal is `web_secret_blocked` here (the caller logs it and tells the
+   * model `web_blocked`).
+   */
+  async fetchImage(raw: string, alive: () => boolean): Promise<FetchedImage> {
+    const checked = checkUrl(raw);
+    if (!checked.ok) return checked;
+    let proxy;
+    try {
+      proxy = await this.fetchProxy.endpoint();
+    } catch {
+      return { ok: false, code: "web_unavailable" };
+    }
+    const r = await this.follow(checked.url, proxy, alive, "image");
+    if (!r.ok) return { ok: false, code: code(r.code) };
+    const finalUrl = typeof r.finalUrl === "string" ? linkOf(r.finalUrl) : undefined;
+    const kind = r.kind === "png" || r.kind === "jpg" || r.kind === "webp" ? r.kind : undefined;
+    if (!finalUrl || !kind || typeof r.image !== "string") return { ok: false, code: "web_failed" };
+    return { ok: true, bytes: Buffer.from(r.image, "base64"), kind, finalUrl: finalUrl.toString() };
+  }
+
+  /**
+   * A page (or a picture, #307) with its redirects followed here, one worker job per hop (#113): each hop's URL — the
+   * first and every redirect target — gets the server's URL check and the egress guard before it is requested. At
+   * most `MAX_REDIRECTS` redirects, all hops within `FETCH_MS`.
    */
   private async follow(
     first: URL,
     proxy: { url: string; port: number },
     alive: () => boolean = () => true,
+    op: "fetch" | "image" = "fetch",
   ): Promise<WorkerOutput> {
     const deadline = Date.now() + FETCH_MS;
     let url = first;
@@ -609,10 +684,7 @@ export class WebService {
       if (left <= 0) return { ok: false, code: "web_timeout" };
       // Stopped meanwhile: no further hop is requested (a redirect to another host never goes out).
       if (!alive()) return { ok: false, code: "web_not_allowed" };
-      const r = await this.worker(
-        { op: "fetch", url: url.toString(), redirect: "manual", timeoutMs: left },
-        proxy,
-      );
+      const r = await this.worker({ op, url: url.toString(), redirect: "manual", timeoutMs: left }, proxy);
       if (!r.ok || typeof r.redirect !== "string") return r;
       const next = checkUrl(r.redirect);
       if (!next.ok) return next;

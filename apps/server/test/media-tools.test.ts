@@ -611,6 +611,26 @@ describe("image_generate / speech_generate (#238 stage 2)", () => {
     expect(t.posts()).toHaveLength(2);
   });
 
+  it("references: a web picture's copy (#307 확정 4, `web_images`) is refused — nothing goes to the provider", async () => {
+    const t = await start();
+    t.enable(settingsWith({ image: "fixture/image-one" }));
+    const conv = t.app.conversations!.create(t.f.users.owner.id);
+    const made = await t.send(conv.id, "/image 첫 그림");
+    const fileId = String(outputOf(made).fileId);
+    // The file marked as a web picture's copy (as `web_image_attach` stores one).
+    t.db.$client
+      .prepare(
+        "INSERT INTO web_images (file_id, figure, caption, site, page_url, width, height, created_at) VALUES (?, 1, 'c', 'example.org', 'https://example.org/', 8, 8, 0)",
+      )
+      .run(fileId);
+    const scope = await t.scopeOf(conv.id);
+    const before = t.posts().length;
+    expect(
+      await t.app.media!.tools.run("image", scope, { prompt: "더 밝게", referenceFileIds: [fileId] }),
+    ).toMatchObject({ ok: false, code: "media_reference_invalid" });
+    expect(t.posts()).toHaveLength(before);
+  });
+
   it("OpenRouter refusals: 402 media_payment, 400 media_refused, 429 media_rate_limited — nothing recorded", async () => {
     let status = 402;
     const inner = fixtureOpenRouterFetch();

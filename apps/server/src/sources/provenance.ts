@@ -5,6 +5,7 @@ import {
   SOURCES_LIST_TOOL,
   WEB_FETCH_TOOL,
   WEB_FIND_TOOL,
+  WEB_IMAGE_ATTACH_TOOL,
   WEB_SEARCH_TOOL,
 } from "@agentlee/mcp-tools/web";
 import { FILE_CITE_TOOL, FILE_READ_TOOL, FILE_SEARCH_TOOL } from "@agentlee/mcp-tools/files";
@@ -34,6 +35,8 @@ const BY_NAME: ReadonlyMap<string, SourceKind> = new Map([
   [WEB_FIND_TOOL.name, "web"],
   [SOURCES_LIST_TOOL.name, "web"],
   [CITE_TOOL.name, "web"],
+  // #307: a picture of a page read in the answer (or of an image search result) — a web source too.
+  [WEB_IMAGE_ATTACH_TOOL.name, "web"],
   [skillToolName(GOOGLE_NEWS_SKILL.name), "web"],
   [skillToolName(SEARCH_GOOGLE_SKILL.name), "web"],
   [FILE_READ_TOOL.name, "file"],

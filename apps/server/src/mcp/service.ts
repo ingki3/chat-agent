@@ -23,6 +23,7 @@ import {
   CITE_TOOL,
   SOURCES_LIST_TOOL,
   WEB_FETCH_TOOL,
+  WEB_IMAGE_ATTACH_TOOL,
   WEB_FIND_TOOL,
   WEB_SEARCH_TOOL,
 } from "@agentlee/mcp-tools/web";
@@ -105,6 +106,9 @@ import {
   type WebWorker,
 } from "../web/service.js";
 import type { PdfReader } from "../web/pdf.js";
+import { shapeImageResults, WebImages, type ImageDecoder } from "../web/images.js";
+import type { Db } from "../db/client.js";
+import type { FileStore } from "../files/store.js";
 import { findPassages } from "../citations/passages.js";
 import { hasGapMarks, visibleIndex } from "../citations/verify.js";
 
@@ -709,6 +713,11 @@ export type WebOptions = {
   worker?: WebWorker;
   fetchProxy?: Proxy;
   searchProviders?: readonly SearchProvider[];
+  /**
+   * 답변 안 출처 이미지 (#307): `web_image_attach` and the candidates it uses (web/images.ts). Without it (or without a
+   * decoder here) the tool is not offered and no picture address is kept.
+   */
+  images?: { db: Db; files: () => FileStore | undefined; decoder: () => ImageDecoder | undefined };
 };
 
 /**
@@ -763,6 +772,8 @@ export class McpService {
   private readonly runner: SkillRunner;
   /** Web search and fetch (#50), when configured. */
   readonly web: WebService | undefined;
+  /** 답변 안 출처 이미지 (#307), when configured with the web tools. */
+  readonly webImages: WebImages | undefined;
   /** The server's own tools (web, artifacts): every active user has them. */
   private readonly tools: readonly ServerToolInfo[];
   /** Finance tools (#30), when configured: each user gets those of the finance skills they may use. */
@@ -796,6 +807,19 @@ export class McpService {
         proxy: (s) => this.proxyFor(s.name, s.hosts),
       });
     this.web = opts.web ? this.buildWeb(opts.web) : undefined;
+    const images = opts.web?.images;
+    this.webImages =
+      this.web && images
+        ? new WebImages({
+            db: images.db,
+            files: images.files,
+            web: () => this.web,
+            decoder: images.decoder,
+            users: this.users,
+            alive: (scope) => this.tokens.hasRun(scope.runId),
+            onStop: (scope, fn) => this.tokens.onRevoke(scope.runId, fn),
+          })
+        : undefined;
     this.tools = [
       ...(this.web
         ? [
@@ -907,6 +931,8 @@ export class McpService {
       onStop: (scope, fn) => this.tokens.onRevoke(scope.runId, fn),
       ...(o.fetchProxy ? { fetchProxy: o.fetchProxy } : {}),
       ...(o.pdf ? { pdf: o.pdf } : {}),
+      // A page's representative picture (#307): a candidate of the run, when it may add pictures.
+      pageImage: (scope, c) => this.webImages?.candidate(scope, { url: c.url, pageUrl: c.pageUrl }),
     });
   }
 
@@ -916,6 +942,7 @@ export class McpService {
       skills: this.skills,
       tools: [
         ...this.tools,
+        ...(this.webImages ? [WEB_IMAGE_ATTACH_TOOL] : []),
         ...(this.opts.meetings ? MEETING_TOOLS : []),
         ...this.pythonTools,
         ...this.audioTools,
@@ -1043,6 +1070,8 @@ export class McpService {
     const memory = this.memoryFor({ userId, ...scope });
     return [
       ...this.tools.filter((t) => memory || !MEMORY_TOOLS.includes(t)),
+      // 답변 안 출처 이미지 (#307): a decoder here, an active non-youth account, no skill scope.
+      ...(this.webImages?.offered(s) ? [WEB_IMAGE_ATTACH_TOOL] : []),
       ...(this.pythonAvailable() ? this.pythonTools.filter((t) => this.mayUse(s, t.skill)) : []),
       ...(this.opts.audio?.state() === "available"
         ? this.audioTools.filter((t) => this.mayUse(s, t.skill))
@@ -1180,6 +1209,7 @@ export class McpService {
       },
       tools: [
         ...this.tools,
+        ...(this.webImages ? [WEB_IMAGE_ATTACH_TOOL] : []),
         ...this.pythonTools,
         ...this.audioTools,
         ...this.youtubeTools,
@@ -1450,6 +1480,28 @@ export class McpService {
               runId: scope.runId,
             });
           return shown;
+        }
+        if (name === WEB_IMAGE_ATTACH_TOOL.name) {
+          // 답변 안 출처 이미지 (#307): a process slot like the other web tools (the fetch and the decode).
+          const images = this.webImages;
+          const r: SkillResult = !images
+            ? { ok: false, code: "web_not_allowed" }
+            : ((await this.withSlot(scope, () => images.attach(scope, input))) ?? {
+                ok: false,
+                code: "web_busy",
+              });
+          logEvent(this.opts.log, r.ok ? "info" : "warn", "web.finished", {
+            userId: scope.userId,
+            conversationId: scope.conversationId,
+            runId: scope.runId,
+            tool: name,
+            status: r.ok ? "ok" : "error",
+            durationMs: now() - t0,
+            // A fixed code only: never the address, the caption or the host.
+            ...(r.ok ? {} : { webCode: r.code }),
+          });
+          // The guard's refusal is told to the model as any refused address (#113): only the log says why.
+          return !r.ok && r.code === "web_secret_blocked" ? { ok: false, code: "web_blocked" } : r;
         }
         if (name === DOC_CREATE_TOOL.name) {
           const r = await this.callDocTool(input, scope);
@@ -2014,6 +2066,12 @@ export class McpService {
     );
     if (!r) return { ok: false, code: "skill_busy" };
     if (r.ok && skill.searchHits && this.web) this.registerHits(skill, r.output, scope);
+    // Image results (#307): their addresses kept on the server (or dropped) and taken out of what the model gets.
+    if (r.ok && skill.imageHits) {
+      const hits = skill.imageHits(r.output);
+      if (this.webImages) this.webImages.searchImages(scope, r.output, hits);
+      else shapeImageResults(r.output, hits, () => undefined);
+    }
     return r;
   }
 

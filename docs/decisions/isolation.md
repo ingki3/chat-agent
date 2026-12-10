@@ -267,7 +267,7 @@ MCP 도구 `web_search(query)`·`web_fetch(url)`이다(`packages/mcp-tools/src/w
 - **본문 추출:** 의존성 없이 작업자 안에서 한다. `script`·`style`·`noscript`·`svg`·`iframe` 등과 주석을 버리고, `<article>`(없으면 `<main>`)의 가장 긴 것을 고른 뒤 `nav`·`footer`·`aside`·`form`·`header`를 뺀다. 블록 태그는 줄바꿈, 나머지 태그는 지우고 엔티티를 푼다. 문자셋은 헤더 → `<meta charset>` → UTF-8 순서(EUC-KR 시험).
   - 받는 형식: `text/html`, `application/xhtml+xml`, `text/plain`, `text/markdown`, `application/json`(`+json` 포함). PDF는 #234부터 받는다: 웹 작업자는 PDF를 **해석하지 않고** 바이트(최대 10MB, base64)만 돌려주고, 서버가 파일 도구(#48)의 문서 추출기(같은 고정 pdf.js, 네트워크 없는 별도 샌드박스, OCR 끔)로 글자를 뽑는다 — 새 의존성 없음. 그 밖의 형식은 거부한다(`web_unsupported_type`).
   - 글자가 없는 페이지(스크립트로만 그리는 페이지)는 `web_no_text`이고 저장하지 않는다.
-- **오류 코드(`WEB_CODES`):** `web_bad_url`, `web_blocked`, `web_unreachable`, `web_timeout`, `web_tls`, `web_too_large`, `web_too_many_redirects`, `web_unsupported_type`, `web_http_error`, `web_bad_content`, `web_no_text`, `web_search_blocked`, `web_search_unavailable`, `web_unavailable`(샌드박스 없음 — macOS가 아니면 이것으로 거부), `web_limit`, `web_failed`, `web_busy`, `web_not_allowed`, `web_bad_input`.
+- **오류 코드(`WEB_CODES`):** `web_bad_url`, `web_blocked`, `web_unreachable`, `web_timeout`, `web_tls`, `web_too_large`, `web_too_many_redirects`, `web_unsupported_type`, `web_http_error`, `web_bad_content`, `web_no_text`, `web_search_blocked`, `web_search_unavailable`, `web_unavailable`(샌드박스 없음 — macOS가 아니면 이것으로 거부), `web_limit`, `web_failed`, `web_busy`, `web_not_allowed`, `web_bad_input`. #307: `web_image_unavailable`, `web_image_none`, `web_image_limit`, `web_image_file_limit`(아래 "답변 안 출처 이미지 (#307)").
 - **로그(#46):** 호출마다 `web.finished` 하나. 필드는 도구 이름, `ok`/`error`, `webCode`, 소요 시간, ID뿐이다. **URL·호스트·검색어·본문은 남기지 않는다.** 호스트도 뺀 이유: 이름은 모델(또는 모델이 읽은 페이지)이 고르므로 하위 도메인 라벨에 무엇이든(비밀 포함) 실을 수 있다. 정해진 코드만 남긴다.
 - **검색 제공자(`WEB_SEARCH_PROVIDERS`, 순서대로 시도):**
   - `google`(#171, 기본 1순위 — 있을 때만): 설치된 `search-google` 스킬(Serper API, Google 웹 검색)을 같은 샌드박스 경로로 부른다. 공식 유료 API라 약관 문제가 없고 실제 기사 링크를 준다(`/resolve`로 Google 중계 링크를 바꾼 뒤). 키(`SERPER_API_KEY`)가 없거나 스킬이 설치되지 않았으면 이 제공자는 없다. 호출마다 1 크레딧이라 한 실행에 5번까지(스킬 도구와 합쳐)이고, 그 사용자가 `search-google`을 쓸 수 없으면(서버 스위치·사용자 목록·예약 선택) 건너뛴다. 바뀌지 않은 중계 링크는 출처로 저장하지 않는다. 운영은 `docs/ops.md` §17.1.
@@ -279,6 +279,28 @@ MCP 도구 `web_search(query)`·`web_fetch(url)`이다(`packages/mcp-tools/src/w
 - **검색 결과도 출처다:** `web_search` 결과와 `google-news-search-skill`·`search-google` 결과(스킬로 직접 부른 것 포함)는 `kind = "search"` 출처로 저장하고 결과마다 `sourceId`를 붙인다. 본문이 없으므로 인용 검증의 근거가 아니다. 인용하려면 그 링크를 `web_fetch`해서 `page` 출처를 만든다.
 - **API:** `GET /api/conversations/:id/sources` — 대화 주인만(공유와 상관없이: 자원 종류 `conversation-sources`의 공유 목록은 늘 비어 있다. 공유본의 출처는 #29의 고정 목록으로 따로 보인다). 본문은 주지 않는다(글자 수만).
 - **남은 것:** 두 런타임의 실제 녹화(자격 증명 필요, #21과 같음), 실 런타임이 이 도구로 프롬프트 주입 평가(`docs/ops.md` §14.4)를 도는 것.
+
+## 답변 안 출처 이미지 (#307)
+MCP 도구 `web_image_attach({ image, caption })`이다(`packages/mcp-tools/src/web.ts`, 서버 쪽 `apps/server/src/web/images.ts`). 운영은 `docs/ops.md` §17.4. 확정 사항: 사용자가 사진·그림을 요청할 때만, 답당 3장(확정 2). 청소년은 도구가 없고 공유받은 답의 웹 이미지 열람·다운로드·포크 복사도 막는다(확정 3). 사본은 출처를 붙인 대화 파일로 보관하고 외부 생성 모델의 참조 입력에서 서버가 거부한다(확정 4). 출처는 `web_fetch`로 읽은 페이지의 대표 이미지와 `search-google` 이미지 검색(사용자 결정 2026-12-09)이다.
+
+- **브라우저는 외부 이미지를 직접 부르지 않는다.** 마크다운의 `img`는 지금처럼 링크다(`Markdown.tsx`). 그림은 서버가 저장한 대화 파일을 같은 출처 `/api/files/<id>/content?inline=1`로만 불러온다. 앱·공개 링크·아티팩트 CSP는 하나도 바꾸지 않았다. e2e가 "답변을 볼 때 앱 출처 밖 요청 0건"과 그림이 실제로 그려졌는지(`naturalWidth`)를 함께 확인한다.
+- **모델은 이미지 주소를 다루지 않는다.** 후보는 서버가 **그 실행의 메모리에만** 둔다(핸들 `w1`…↔주소). `sources`에 넣지 않은 이유(리뷰 (b) P2): 출처 행은 같은 페이지면 재사용되는 불변 행이라, 대표 이미지가 바뀌면 모델이 본 후보와 첨부 때 읽는 후보가 달라질 수 있다. 핸들은 실행이 끝나면(토큰 폐기) 사라진다.
+- **송신 비밀(리뷰 (b) P1):** 후보를 받을 때 원문 주소와 정규화한 주소를 `carriesSecret`·`urlTexts`로 검사해 걸리면 후보를 버린다. 출처 저장소의 가림을 거친 값이 아니라 원문을 본다 — 가린 문자열이 여전히 유효한 URL이면 나중 가드가 변형된 주소를 허용할 수 있어서다. 첨부 직전에 다시 검사하고(뒤늦게 등록된 비밀), 홉마다 웹 가드(`guardWorker`)가 또 본다. 시험: 등록된 비밀이 든 후보는 핸들이 없고 요청 0건, 후보를 받은 뒤 등록된 비밀은 첨부에서 `web_blocked`(로그 `web_secret_blocked`)이고 요청 0건.
+- **SSRF(리뷰 (b) P1):** 후보 수집 때는 `checkUrl`(스킴·자격 증명·포트·주소 리터럴·금지 이름)만 하고 DNS는 보지 않는다. 최종 판정은 요청 때 공개 주소 전용 프록시가 한다(이름을 직접 해석, 섞인 답 거부, 검사한 주소로 연결). 서버가 홉마다 `checkUrl`과 가드를 다시 하는 `follow`(최대 5번, 모든 홉 20초, 실행 중단 확인)를 페이지와 같이 쓴다. 시험: 리터럴(127.0.0.1)은 후보 단계에서 버림, 사설 이름·사설 IP 리다이렉트·DNS rebinding(두 번째 해석이 루프백)은 `web_blocked`, `leaks` 빈 목록.
+- **가져오기:** 작업자 `op: "image"`는 해석 없이 바이트만 돌려준다(5 MiB, 압축 전후). 2xx, PNG·JPEG·WebP 형식(형식 없음·`octet-stream`은 서명이 그 셋일 때), 서명과 선언 형식 일치. 요청 헤더는 고정값에 `accept: image/*`만 바뀐다(쿠키·Referer 없음 — 사이트가 보는 것은 서버 IP와 고정 UA).
+- **검사와 재인코딩(리뷰 (b) P1):** `stripImage`는 구조 검사와 메타데이터 제거일 뿐 디코드가 아니고 애니메이션 구조도 남긴다. 그래서 순서를 이렇게 했다.
+  1. 서명 → 애니메이션 거부(APNG `acTL`/`fcTL`/`fdAT`, WebP VP8X 애니메이션 플래그·`ANIM`/`ANMF`)
+  2. `stripImage`(모든 길이 확인, 메타데이터 제거) → 헤더 크기 검사(한 변 48~8192, 40 MP, 8:1 — 압축 폭탄은 디코드 전에 거부)
+  3. 정리된 바이트만 샌드박스 ffmpeg에 준다: `-xerror -err_detect explode`, `image2` 단일 파일, 첫 프레임, 메타데이터 없음, 긴 변 1600 px(가로·세로 모두 — 세로 사진도), 출력 파일 `-fs` 상한, 네트워크 없음·작업 폴더만·15초·512 MiB·stdout/stderr 64 KB(`maxOutputBytes`는 출력 파일 한도가 아니라서 `-fs`와 사후 크기 검사를 따로 둔다).
+  4. 결과를 다시 서명·구조·크기로 검사하고 그 바이트만 저장한다.
+  - 재인코딩해도 픽셀에 보이는 글자와 유해한 장면은 남는다. 그래서 확정 2(요청 시에만)·3(청소년 차단)과 도구 설명(성적·폭력·혐오 금지)으로 다룬다. 분류기는 범위 밖이다.
+  - 디코더 준비: 같은 샌드박스에서 64×48 PNG를 재인코딩해 크기가 맞아야 한다. 실패하면 10분 동안 도구를 내놓지 않는다. 디코더가 없거나 실패해도 글 답변은 계속된다.
+- **저장(리뷰 (b) P1):** 파일 행과 `web_images` 행(표식·답 안 번호·캡션·출처 페이지·도메인·크기)을 `addGenerated`의 같은 트랜잭션(`commit`)에서 쓴다. 표식 없이 파일만 남는 경우가 없다. 그림 번호는 그 트랜잭션 안에서 답 메시지의 최대 번호 + 1이고 3을 넘으면 롤백한다. 사전 확인은 `placesTaken`(예약된 영상·합성 자리 포함) + 진행 중 호출 수, 최종 검사는 기존 `PLACES` 한 문장. 같은 후보의 동시 호출은 첫 호출을 기다려 같은 결과를 받고, 답당 자리는 첫 `await` 전에 잡는다. 실패·중단 때 자리와 임시 파일을 돌려준다.
+- **본문 배치(리뷰 (b) P1·P2):** 본문에는 서버가 준 **답 안 번호** 표식 `[그림 N]`만 쓴다. 파일 ID를 본문에 쓰지 않은 이유: 포크는 파일 ID를 바꾸지만 본문 글자는 바꾸지 않는다. 번호는 그 답의 `file_ref.figure.n`(서버 기록)으로만 풀리므로 포크 뒤에도 맞다. 캡션을 마크다운에 넣지 않는다(`SAFE_TEXT`가 `[]()`를 허용해 표시와 인용 판정이 달라질 수 있음). 최상위 단독 문단의 표식만 그림이 되고 캡션은 서버 필드를 글자로 그린다(`<p>`를 `<figure>`로 바꾸므로 문단·링크 안 중첩 없음). 그 답의 그림 번호와 맞는 표식 문단은 인용 누락 검사에서 뺀다(`missingUnits`).
+- **청소년(리뷰 (b) P1, 확정 3):** 도구를 숨기는 것과 열람 제한은 별개라 둘 다 했다. 공유 투영(`SharePolicy.project`)이 청소년 열람자의 `files`에서 웹 이미지를 빼고 `webImagesWithheld`를 단다. 그래서 파일 경로(보기·다운로드·직접 주소 403), 공유 묶음, 포크 원본(`forkSource`)이 모두 같은 규칙을 따른다. 메시지와 실시간 스트림의 `file_ref.figure`에는 `withheld`가 붙어 캡션과 출처 링크만 보인다.
+- **외부 재전송(리뷰 (b) P1, 확정 4):** `image_generate`의 참조 입력은 `web_images` 표식이 있는 파일을 `media_reference_invalid`로 거부한다(제공자 호출 0건 시험). 포크는 표식을 복사한다.
+- **로그:** `web.finished`(도구 이름, `webCode`, 시간, ID)만. 주소·호스트·캡션은 남기지 않는다.
+- **범위 밖(후속):** 본문 `<img>`·여러 장 수집, 이전 답의 후보 재사용, 썸네일 대체, 기존 `image_generate` 결과의 본문 배치, 이미지 안전 분류기, 아티팩트·공개 링크·PDF 안 이미지, 깊이 조사 보고서, 대화 간 이미지 캐시.
 
 ## 금융 도구 (#30)
 MCP 도구 `kr_quote`·`kr_index`·`kr_history`·`kr_search`·`kr_etf`·`fx_usdkrw`·`us_*`(9개)·`dart_disclosures`·`sec_8k`·`sec_form4`·`sec_13f`이다(`packages/mcp-tools/src/finance.ts`, 서버 쪽 `apps/server/src/finance/`). 운영은 `docs/ops.md` §19.

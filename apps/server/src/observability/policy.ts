@@ -207,6 +207,11 @@ export const WEB_CODES = set([
   "web_busy",
   "web_not_allowed",
   "web_secret_blocked",
+  // 답변 안 출처 이미지 (#307, `web_image_attach`).
+  "web_image_unavailable",
+  "web_image_none",
+  "web_image_limit",
+  "web_image_file_limit",
 ]);
 
 /** Outcomes of `cite` and `sources_list` (#25): a citation status or why nothing was registered. */

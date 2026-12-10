@@ -4,6 +4,7 @@ import { RuntimeId } from "./runtime.js";
 import { FINANCE_NOTE_MAX_SOURCES, FinanceMissing, FinanceSource } from "./finance.js";
 import { CitationNotePart } from "./citations.js";
 import { FILE_LIMITS } from "./files.js";
+import { FileFigure } from "./web-images.js";
 
 /**
  * Runtime-neutral message and stream formats (#11, PRD D8). Both runtime adapters (#15, #16) translate their
@@ -42,6 +43,8 @@ export const FileRefPart = z.object({
   type: z.literal("file_ref"),
   fileId: z.string(),
   name: z.string().optional(),
+  /** A web picture of the answer (#307): its figure number, caption and source — from the server's own record. */
+  figure: FileFigure.optional(),
 });
 /** Structured table (finance etc.): columns, rows, where it came from and as of when. */
 export const TablePart = z.object({

@@ -16,6 +16,7 @@ import {
   citationMarkers,
   sentenceEndMarkers,
   citationUnits,
+  figureNumber,
   uncitedUnits,
   unitSentences,
   type CitationUnit,
@@ -207,15 +208,32 @@ export function missingUnits(
   const last = toolCallsAt(parts).at(-1) ?? Number.NEGATIVE_INFINITY;
   const ends = progressNoteEnds(parts);
   const flagged = new Set(uncitedUnits(text, units, markers).map((r) => `${r.start}:${r.end}`));
+  // The answer's web pictures (#307): a paragraph that is only one's marker (`[그림 N]`, a figure of this answer)
+  // is the picture, not a claim — never flagged, and nothing after an offer.
+  const figures = new Set(parts.flatMap((p) => (p.type === "file_ref" && p.figure ? [p.figure.n] : [])));
+  const isFigure = (t: string) => {
+    const n = figureNumber(t);
+    return n !== undefined && figures.has(n);
+  };
   const uncited = units.filter(
-    (u) => !u.inline && flagged.has(`${u.start}:${u.end}`) && !isProgressNote(text, u, ends),
+    (u) =>
+      !u.inline &&
+      flagged.has(`${u.start}:${u.end}`) &&
+      !isProgressNote(text, u, ends) &&
+      !isFigure(text.slice(u.start, u.end)),
   );
+  const onlyFigures = (t: string) =>
+    !t
+      .split(/\r?\n/)
+      .filter((l) => l.trim() && !isFigure(l))
+      .join("")
+      .trim();
   // Only at the very end: an offer is how an answer ends — nothing else (cited or not) may come after it.
   let end = uncited.length;
   let tail = text.length;
   while (end > 0) {
     const u = uncited[end - 1]!;
-    if (text.slice(u.end, tail).trim() || !isClosingOffer(text, u, last)) break;
+    if (!onlyFigures(text.slice(u.end, tail)) || !isClosingOffer(text, u, last)) break;
     tail = u.start;
     end--;
   }

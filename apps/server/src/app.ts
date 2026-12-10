@@ -127,6 +127,14 @@ import { accountFromConfig, type ProbeRunner } from "./python/account.js";
 import { workerAccountFromConfig, type WorkerKind } from "./workers/account.js";
 import { accountOrSandboxDocRunner } from "./workers/docgen.js";
 import { extractorPdfReader } from "./web/pdf.js";
+import {
+  figureOf,
+  fixtureImageDecoder,
+  sandboxedImageDecoder,
+  sweepWebImageScratch,
+  WebImageStore,
+  type ImageDecoder,
+} from "./web/images.js";
 import { accountOrSandboxExtractor } from "./workers/extract.js";
 import {
   computeFingerprints,
@@ -322,7 +330,12 @@ export type BuildOptions = {
    * Web tool overrides (tests: an in-process worker, stub proxies and providers), merged into the web options
    * that hold the app's own source and citation stores.
    */
-  web?: Partial<Omit<NonNullable<McpServiceOptions["web"]>, "sources" | "citations">>;
+  web?: Partial<Omit<NonNullable<McpServiceOptions["web"]>, "sources" | "citations" | "images">>;
+  /**
+   * 답변 안 출처 이미지 (#307): the picture decoder (default: the sandboxed ffmpeg beside AUDIO_FFMPEG; the e2e server a
+   * scripted one; tests none unless given).
+   */
+  webImageDecoder?: () => ImageDecoder | undefined;
   /** SSE timing overrides (tests). */
   sse?: { heartbeatMs?: number };
   /** User-admin overrides (tests). */
@@ -1161,6 +1174,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // Citations (#25): `cite` checks against the stored page text; the run's note reads them back. `file_cite`
     // (#48) numbers file citations in the same sequence.
     const citations = new CitationStore(opts.db!);
+    // 답변 안 출처 이미지 (#307): the web pictures' marks (figure, caption, source) beside their files.
+    const webImageStore = new WebImageStore(opts.db!);
     // 내 지침 (#144): AGENT, SOUL, USER, MEMORY — read for every new session, edited from the settings screens; the
     // conversation tool's bundles (#145) change USER and MEMORY through the same store.
     const memory = new MemoryDocs(
@@ -1179,6 +1194,20 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         pdf: webPdf,
         // The FakeRuntime mode (e2e, local tries) answers the citation fixture pages in-process (no network).
         ...(config.fakeRuntime ? { worker: fixtureWebWorker(sandboxedWorker()) } : {}),
+        // 답변 안 출처 이미지 (#307): the decoder is ffmpeg beside AUDIO_FFMPEG, sandboxed (resolved again now and
+        // then: ffmpeg may be installed or removed while the server runs). Tests: none unless given; the e2e server: a
+        // scripted one (no program runs).
+        images: {
+          db: opts.db!,
+          files: () => app.files,
+          decoder:
+            opts.webImageDecoder ??
+            (config.env === "test"
+              ? () => undefined
+              : config.fakeRuntime
+                ? () => fixtureImageDecoder()
+                : () => sandboxedImageDecoder({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg })),
+        },
         ...opts.web,
       },
       artifacts,
@@ -1245,8 +1274,15 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       // history's messages (an upload not sent yet, or sent with a message an edit cut, is not) — the same files the
       // file tools serve that run (#53).
       // Files the run made (#49): a download chip under the reply.
-      generatedFiles: (conversationId, messageId) =>
-        (app.files?.generatedOf(conversationId, messageId) ?? []).map((f) => ({ id: f.id, name: f.name })),
+      // A web picture (#307) carries its figure (its `web_images` row): placed in the answer by its marker.
+      generatedFiles: (conversationId, messageId) => {
+        const made = app.files?.generatedOf(conversationId, messageId) ?? [];
+        const figures = webImageStore.ofFiles(made.map((f) => f.id));
+        return made.map((f) => {
+          const w = figures.get(f.id);
+          return { id: f.id, name: f.name, ...(w ? { figure: figureOf(w) } : {}) };
+        });
+      },
       contextFiles: (conversationId) =>
         (app.files?.list(conversationId) ?? []).map((f) => ({
           id: f.id,
@@ -1409,6 +1445,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         if (!audio.sweep()) logEvent(app.log, "warn", "audio.sweep_failed");
         if (!youtube.sweep()) logEvent(app.log, "warn", "youtube.sweep_failed");
         if (!sweepSpeechScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
+        if (!sweepWebImageScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
         startSelfCheck();
         // Worker job folders of the last process (#122), then the worker account's checks.
         if (!sweepWorkerScratch(config.dataDir, workerAccount))

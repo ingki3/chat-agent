@@ -1,6 +1,7 @@
 import { Fragment, memo, useId, useMemo, useState } from "react";
 import {
   exactNumber,
+  figureMarkers,
   fileKindOf,
   redactForDisplay,
   type CitationNotePart,
@@ -27,6 +28,7 @@ import { VideoCard } from "./VideoCard.js";
 import { videoJobIds } from "./video-card.js";
 import { ComposeCard } from "./ComposeCard.js";
 import { composeJobIds } from "./compose-card.js";
+import { AnswerFigures, WebFigure, type FigureRef } from "./WebFigure.js";
 
 type ToolCall = Extract<PublicPart, { type: "tool_call" }>;
 type ToolResult = Extract<PublicPart, { type: "tool_result" }>;
@@ -220,10 +222,13 @@ const PartView = memo(function PartView({
   sources,
   visual,
   live,
+  placed = false,
 }: {
   part: PublicPart;
   /** Charts, cards and callouts drawn (#265 R7: an assistant's answer). */
   visual: boolean;
+  /** A web picture (#307) its answer's text places with its marker: drawn there, not here. */
+  placed?: boolean;
   /** This text part is the growing end of a reply being written (#265 R5). */
   live: boolean;
   cite?: MarkdownCite | undefined;
@@ -258,6 +263,9 @@ const PartView = memo(function PartView({
     case "citation_ref":
       return <span className="chip small">{part.label ?? "출처"}</span>;
     case "file_ref":
+      // A web picture (#307): where its marker stands in the answer — or here, under it, when the text has none.
+      if (part.figure)
+        return placed ? null : <WebFigure fig={{ fileId: part.fileId, figure: part.figure }} />;
       return <FileRef part={part} preview />;
     // A 깊이 조사 job (#211): its plan, progress and end.
     case "research":
@@ -385,8 +393,27 @@ export function Parts({
     return at + p.text.length;
   }, 0);
   const sources = useMemo(() => sourceNoteOf(parts), [parts]);
+  // The answer's web pictures (#307): its own `file_ref` figures by number, and the numbers its text places.
+  const figures = useMemo(() => {
+    const m = new Map<number, FigureRef>();
+    for (const p of parts)
+      if (p.type === "file_ref" && p.figure && !m.has(p.figure.n))
+        m.set(p.figure.n, { fileId: p.fileId, figure: p.figure });
+    return m;
+  }, [parts]);
+  const placed = useMemo(
+    () =>
+      new Set(
+        parts.flatMap((p) => (p.type === "text" && p.text.includes("[그림") ? figureMarkers(p.text) : [])),
+      ),
+    [parts],
+  );
+  const figureCtx = useMemo(
+    () => (visual && (figures.size > 0 || streaming) ? { figures, pending: streaming } : null),
+    [visual, figures, streaming],
+  );
   return (
-    <>
+    <AnswerFigures.Provider value={figureCtx}>
       {segments(parts).map((s) =>
         s.kind === "tools" ? (
           <Fragment key={`t${s.index}`}>
@@ -430,10 +457,11 @@ export function Parts({
             sources={sources && s.index === sources.at ? sources : undefined}
             visual={visual}
             live={streaming && s.index === parts.length - 1 && s.part.type === "text"}
+            placed={visual && s.part.type === "file_ref" && !!s.part.figure && placed.has(s.part.figure.n)}
           />
         ),
       )}
-    </>
+    </AnswerFigures.Provider>
   );
 }
 

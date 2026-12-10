@@ -24,6 +24,8 @@ export const LIMITS = {
   maxRedirects: 5,
   /** The whole job, every hop included. */
   totalMs: 20_000,
+  /** Body bytes of a picture (#307, `fetchImage`), before and after decompression. */
+  maxImageBytes: 5 * 1024 * 1024,
 };
 
 /** Content types we read as text. PDF is handed back as bytes (`PDF_TYPES`); the rest is refused (`web_unsupported_type`). */
@@ -437,6 +439,50 @@ export function htmlToText(fragment) {
     .join("\n");
 }
 
+/** Longest address of a page's picture we keep (the server's `MAX_URL`). */
+const MAX_IMAGE_URL = 2048;
+
+/**
+ * The page's representative picture (#307): the first usable one of `og:image:secure_url`, `og:image`,
+ * `twitter:image`, `twitter:image:src` — absolute (against the page's final address), http(s), no credentials, at
+ * most 2048 characters — and its description (`og:image:alt` / `twitter:image:alt`, 200 characters). Undefined when
+ * there is none. Only its address is read here: the server decides whether it is ever fetched.
+ * @param {string} html @param {URL} url
+ */
+export function pageImage(html, url) {
+  const keys = [
+    ["property", "og:image:secure_url"],
+    ["property", "og:image"],
+    ["name", "og:image"],
+    ["name", "twitter:image"],
+    ["property", "twitter:image"],
+    ["name", "twitter:image:src"],
+  ];
+  for (const [attr, key] of keys) {
+    const raw = metaContent(html, attr, key);
+    if (!raw) continue;
+    let u;
+    try {
+      u = new URL(raw, url);
+    } catch {
+      continue;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+    if (u.username || u.password) continue;
+    const href = u.toString();
+    if (href.length > MAX_IMAGE_URL) continue;
+    const alt = (
+      metaContent(html, "property", "og:image:alt") ??
+      metaContent(html, "name", "twitter:image:alt") ??
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    return { url: href, ...(alt ? { alt: Array.from(alt).slice(0, 200).join("") } : {}) };
+  }
+  return undefined;
+}
+
 /**
  * Title, site, publication date and readable text of an HTML page.
  * @param {string} html @param {URL} url
@@ -471,7 +517,8 @@ export function extractHtml(html, url) {
   let text = htmlToText(dropBlocks(main ?? body, CHROME));
   // A page whose chrome-free text is nearly empty (an app shell): fall back to everything visible.
   if (text.length < 200 && main === undefined) text = htmlToText(body);
-  return { title: title || undefined, site, publishedAt, text };
+  const image = pageImage(html, url);
+  return { title: title || undefined, site, publishedAt, text, ...(image ? { image } : {}) };
 }
 
 /** Character set from the Content-Type header or a `<meta charset>`; utf-8 when unknown or unsupported. */
@@ -558,6 +605,55 @@ export async function fetchPage(input, o) {
     publishedAt: undefined,
     ...bounded(text.trim(), limits.maxChars),
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pictures (#307): one picture's bytes, handed back as they are (base64). Nothing decodes it here — the server checks
+// its form and decodes it in a sandbox of its own (no network).
+
+/** Picture types taken; `application/octet-stream`, or no type, only when the bytes are one of them. */
+const IMAGE_TYPES = new Map([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/jpg", "jpg"],
+  ["image/pjpeg", "jpg"],
+  ["image/webp", "webp"],
+]);
+const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp;q=0.9,*/*;q=0.1";
+
+/** The picture kind of these bytes by their signature (PNG, JPEG, WebP), or undefined. */
+export function imageMagic(b) {
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+    return "png";
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpg";
+  if (b.length >= 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP")
+    return "webp";
+  return undefined;
+}
+
+/**
+ * Fetches one picture. A 2xx answer only; its type must be a PNG, JPEG or WebP one (or none / octet-stream) and its
+ * bytes must start as that kind does. At most `maxImageBytes`, on the wire and decompressed.
+ * @param {string} input @param {{ proxy: string, limits?: Partial<typeof LIMITS>, manual?: boolean, ca?: string }} o
+ */
+export async function fetchImage(input, o) {
+  const limits = { ...LIMITS, ...o.limits };
+  const r = await get(input, {
+    ...o,
+    headers: { accept: IMAGE_ACCEPT },
+    limits: { ...o.limits, maxBytes: limits.maxImageBytes },
+  });
+  if (r.redirect) return { redirect: r.redirect.toString() };
+  if (r.status < 200 || r.status >= 300) throw new WebError("web_http_error");
+  const mime = String(r.headers["content-type"] ?? "")
+    .toLowerCase()
+    .split(";")[0]
+    .trim();
+  const declared = IMAGE_TYPES.get(mime);
+  if (!declared && mime && mime !== "application/octet-stream") throw new WebError("web_unsupported_type");
+  const kind = imageMagic(r.body);
+  if (!kind || (declared && declared !== kind)) throw new WebError("web_bad_content");
+  return { finalUrl: r.url.toString(), status: r.status, kind, image: r.body.toString("base64") };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -844,6 +940,13 @@ export async function run(job, o) {
       const totalMs = Number.isFinite(ms) && ms > 0 ? Math.min(ms, LIMITS.totalMs) : undefined;
       const limits = { ...o.limits, ...(totalMs ? { totalMs } : {}) };
       return { ok: true, ...(await fetchPage(job.url, { ...o, limits, ...(manual ? { manual } : {}) })) };
+    }
+    if (job.op === "image") {
+      // One hop only (the server follows redirects, #113), its time bounded by what the call has left.
+      const ms = Number(job.timeoutMs);
+      const totalMs = Number.isFinite(ms) && ms > 0 ? Math.min(ms, LIMITS.totalMs) : undefined;
+      const limits = { ...o.limits, ...(totalMs ? { totalMs } : {}) };
+      return { ok: true, ...(await fetchImage(job.url, { ...o, limits, manual: true })) };
     }
     if (job.op === "raw") return { ok: true, ...(await fetchRaw(job, o)) };
     if (job.op === "search" && job.provider === "duckduckgo")

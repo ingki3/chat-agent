@@ -327,7 +327,7 @@ export const MEDIA_TOOL_HINTS: Partial<Record<MediaToolCode, string>> = {
   media_unsupported_model:
     "관리자가 고른 모델이 이 서버가 저장할 수 있는 형식(이미지 png·jpg·webp, 음성 mp3)을 내놓지 않아요. 관리자에게 다른 모델을 부탁하세요.",
   media_reference_invalid:
-    "참고 이미지는 이 대화의 png·jpg·webp 파일(10MB 이하, 4개까지)만 쓸 수 있어요. file_list의 fileId를 쓰세요.",
+    "참고 이미지는 이 대화의 png·jpg·webp 파일(10MB 이하, 4개까지)만 쓸 수 있어요. 웹에서 가져온 그림은 쓸 수 없어요. file_list의 fileId를 쓰세요.",
   media_refused:
     "제공자가 이 요청을 거절했어요(내용 정책일 수 있어요). 요청을 바꾸지 말고 사용자에게 그대로 알리세요.",
   media_payment: "OpenRouter 잔액이나 키 한도가 부족해요. 관리자에게 알려 주세요.",

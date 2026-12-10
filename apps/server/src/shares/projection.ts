@@ -39,6 +39,11 @@ export type Projection = {
   versions: Map<string, Set<number>>;
   citations: Set<string>;
   sources: Set<string>;
+  /**
+   * 답변 안 출처 이미지 (#307 확정 3): the viewer is a youth account — the web pictures' files are not in `files` (no
+   * view, no download, no fork copy); their answers keep the caption and the source link (`withheld`).
+   */
+  webImagesWithheld?: boolean;
 };
 
 const empty = (conversationId: string, shareIds: string[]): Projection => ({
@@ -59,6 +64,7 @@ export function unionOf(ps: Projection[]): Projection | null {
     out.shareIds.push(...p.shareIds);
     for (const k of ["messages", "files", "citations", "sources"] as const)
       for (const v of p[k]) out[k].add(v);
+    if (p.webImagesWithheld) out.webImagesWithheld = true;
     for (const [a, vs] of p.versions) {
       const set = out.versions.get(a) ?? new Set<number>();
       for (const v of vs) set.add(v);
@@ -76,17 +82,23 @@ const json = (xs: Iterable<string>) => JSON.stringify([...xs]);
  * raw result neither — the part stays (so part indexes match the owner's and the live stream's), its output is
  * gone. What tool was called, with what input, stays visible (FR-3.4).
  */
-export function projectPart(p: MessagePart): MessagePart | null {
+export function projectPart(p: MessagePart, withheld?: (fileId: string) => boolean): MessagePart | null {
   if (p.type === "reasoning") return null;
   if (p.type === "tool_result") return { type: "tool_result", callId: p.callId, output: null };
+  // A web picture the viewer may not see (#307 확정 3): its caption and source link stay, the picture does not.
+  if (p.type === "file_ref" && p.figure && withheld?.(p.fileId))
+    return { ...p, figure: { ...p.figure, withheld: true } };
   return p;
 }
 
-/** A stream event as a shared viewer gets it: no raw tool output, never a reasoning part. Null: not sent. */
-export function projectEvent(e: StreamEvent): StreamEvent | null {
+/**
+ * A stream event as a shared viewer gets it: no raw tool output, never a reasoning part. Null: not sent.
+ * `withholdWebImages` (#307 확정 3): a youth viewer — every web picture of the stream is withheld.
+ */
+export function projectEvent(e: StreamEvent, withholdWebImages = false): StreamEvent | null {
   if (e.type === "tool_end") return { type: "tool_end", messageId: e.messageId, callId: e.callId };
   if (e.type === "part_update") {
-    const part = projectPart(e.part);
+    const part = projectPart(e.part, () => withholdWebImages);
     return part ? ({ ...e, part } as StreamEvent) : null;
   }
   return e;
@@ -135,11 +147,32 @@ export class SharePolicy {
   project(share: ShareRow, viewerId: string, memo?: Map<string, Projection>): Projection | null {
     if (share.revokedAt !== null) return null;
     if (!this.targets(share).includes(viewerId)) return null;
-    const known = memo?.get(share.id);
-    if (known) return known;
-    const p = this.contents(share);
-    memo?.set(share.id, p);
-    return p;
+    let p = memo?.get(share.id);
+    if (!p) {
+      p = this.contents(share);
+      memo?.set(share.id, p);
+    }
+    return this.users.byId(viewerId)?.youth === true ? this.withoutWebImages(p) : p;
+  }
+
+  /**
+   * A youth viewer's projection (#307 확정 3): the web pictures' files left out — no view, no download, no copy in a
+   * fork; their answers show the caption and the source link only (`webImagesWithheld`).
+   */
+  private withoutWebImages(p: Projection): Projection {
+    const web = new Set(
+      (
+        this.sql
+          .prepare("select file_id as id from web_images where file_id in (select value from json_each(?))")
+          .all(json(p.files)) as { id: string }[]
+      ).map((r) => r.id),
+    );
+    return {
+      ...p,
+      shareIds: [...p.shareIds],
+      files: new Set([...p.files].filter((id) => !web.has(id))),
+      webImagesWithheld: true,
+    };
   }
 
   /** The share's contents, whoever looks (the owner's preview; viewers get it through `project`). */
@@ -401,9 +434,10 @@ export class SharePolicy {
   /** A message as a shared viewer gets it (`projectPart`); links to versions outside the projection are cut. */
   message(row: MessageRow, p: Projection): Message {
     const m = toMessage(row);
+    // A web picture outside the viewer's files (a youth viewer, #307 확정 3; or not in the snapshot) is withheld.
     const parts = MessagePart.array()
       .parse(m.parts)
-      .flatMap((x) => projectPart(x) ?? []);
+      .flatMap((x) => projectPart(x, (id) => !!p.webImagesWithheld || !p.files.has(id)) ?? []);
     return { ...m, parts, replaces: m.replaces && p.messages.has(m.replaces) ? m.replaces : null };
   }
 
