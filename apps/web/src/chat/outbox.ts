@@ -194,11 +194,17 @@ export class Outbox {
   }
 
   /** False when it cannot be kept (closed, or full): the composer keeps its text then. `held`: not to be sent yet. */
-  add(e: NewEntry, held = false): boolean {
+  /**
+   * `replaces`: messages put back into the composer this one is sent from — they go with it, in the same step (the cap
+   * is counted without them).
+   */
+  add(e: NewEntry, held = false, replaces: readonly string[] = []): boolean {
+    const rest = this.#items.filter((x) => !replaces.includes(x.key));
     // Accepted ones (waiting only to be replaced by the list) do not count: the cap is for messages not settled.
-    if (this.#closed || this.#items.filter((x) => !x.confirmed).length >= OUTBOX_LIMIT) return false;
+    if (this.#closed || rest.filter((x) => !x.confirmed).length >= OUTBOX_LIMIT) return false;
+    for (const k of replaces) this.#tags.delete(k);
     this.#set([
-      ...this.#items,
+      ...rest,
       {
         composer: null,
         ...e,
@@ -391,7 +397,10 @@ export class Outbox {
 
   /** Put back into composer `id`: kept until that composer sends again (or it is thrown away / accepted). */
   markRestored(key: string, id: string) {
-    this.patch(key, { restoredTo: id });
+    const e = this.get(key);
+    if (!e) return;
+    // A held one is no longer sent by itself (its owner known): it is in that composer now — the user sends it.
+    this.patch(key, e.state === "held" ? { restoredTo: id, state: "refused" } : { restoredTo: id });
   }
 
   /**
@@ -399,7 +408,9 @@ export class Outbox {
    * `keys`: only those (a 깊이 조사 question that took exactly them).
    */
   resent(id: string, keys?: readonly string[]) {
-    const gone = this.#items.filter((e) => e.restoredTo === id && (!keys || keys.includes(e.key)));
+    const gone = this.#items.filter((e) =>
+      keys ? keys.includes(e.key) && (e.restoredTo === id || e.restoredTo === null) : e.restoredTo === id,
+    );
     if (!gone.length) return;
     for (const e of gone) this.#tags.delete(e.key);
     this.#set(this.#items.filter((e) => !gone.includes(e)));
@@ -506,11 +517,18 @@ export class Outbox {
  * conversation or of one not on screen. They leave it only when taken back into a composer, thrown away, or accepted.
  */
 export function trayOf(o: Outbox, items: readonly Outgoing[]): Outgoing[] {
+  const offered = new Set<string>();
   return items.filter((e) => {
     if (e.confirmed) return false;
     // Put back into a composer still on screen: shown folded ("입력창에 있음"); that composer gone, shown again.
     if (e.restoredTo) return true;
-    if (e.state === "refused") return e.gone || !o.hasComposer(e.composer);
+    // Refused: its own composer (still there) offers one at a time — the first; any other is here.
+    if (e.state === "refused") {
+      if (e.gone || !o.hasComposer(e.composer)) return true;
+      if (offered.has(e.composer!)) return true;
+      offered.add(e.composer!);
+      return false;
+    }
     if (e.state === "unknown") return e.gone || !o.viewing(e.target);
     // On its way or waiting for its owner, with nothing on screen showing it: here, with that status.
     return !o.hasComposer(e.composer) && !o.viewing(e.target);
@@ -589,6 +607,10 @@ export async function dispatchSend(
 ): Promise<"sent" | SendState | "gone" | "busy"> {
   const ref = refOf(o, key);
   if (!ref || o.closed) return "gone";
+  // Refused (a held one taken over included) and put back into a composer: the user sends it from there — a late
+  // owner check sends nothing. (An unknown one may still go with its own key: the server answers that key once.)
+  const cur = o.get(key);
+  if (cur?.restoredTo && cur.state === "refused") return "busy";
   if (!o.claim(key)) return "busy";
   try {
     if (offline()) return heldOffline(o, key);

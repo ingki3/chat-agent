@@ -95,7 +95,7 @@ const time = new Intl.DateTimeFormat("ko-KR", { hour: "numeric", minute: "2-digi
 const dotClass = (r: string | null) => (r === "codex" ? "codex" : r === "claude-code" ? "claude" : "none");
 
 /** What the new chat's composer held when it moved to its conversation (#308). */
-type Handover = { text: string; chips: readonly Attachment[] };
+type Handover = { text: string; chips: readonly Attachment[]; restored?: readonly string[] };
 type HandoverState = { handover: Handover };
 const handoverOf = (state: unknown): Handover | undefined => {
   const h = (state as Partial<HandoverState> | null)?.handover;
@@ -398,6 +398,8 @@ export function ChatPage() {
     if (owner === null || !heldHere) return;
     const t = setTimeout(() => {
       for (const key of heldHere.split(",")) {
+        // Still held right now (taken into a composer meanwhile: that composer sends it, not this).
+        if (outbox.get(key)?.state !== "held") continue;
         if (owner) void go(key);
         // A reader of a shared conversation cannot send here: never sent — to the tray, with the reason.
         else outbox.refuseHeld(id, errorText(new ApiError(403, "forbidden")), "forbidden");
@@ -1311,15 +1313,23 @@ function Composer(props: {
   const [text, setText] = useState(() => props.initial?.text ?? "");
   const tookInitial = !!props.initial;
   const { onInitialTaken } = props;
+  /** This composer instance (#308): its own sends' refusals come back to it by itself; the tray may hand it others. */
+  const [composerId] = useState(() => `c-${crypto.randomUUID()}`);
+  const [initialRestored] = useState(() => props.initial?.restored ?? []);
   useEffect(() => {
+    // What the new chat's composer held that had been put back into it: this composer holds it now.
+    for (const k of initialRestored) outbox.markRestored(k, composerId);
     if (tookInitial) onInitialTaken?.();
     // Once, on mount: the hand-over is this composer's from now on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  /** This composer instance (#308): its own sends' refusals come back to it by itself; the tray may hand it others. */
-  const [composerId] = useState(() => `c-${crypto.randomUUID()}`);
   /** A send without the outbox (`sendAndWait`), or a 깊이 조사 question, on its way. */
-  const [waiting, setWaiting] = useState(false);
+  const [waiting, setWaitingState] = useState(false);
+  const waitingNow = useRef(false);
+  const setWaiting = (v: boolean) => {
+    waitingNow.current = v;
+    setWaitingState(v);
+  };
   /** The legacy send's guard (an Enter and a click in the same instant send once). */
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -1328,9 +1338,17 @@ function Composer(props: {
   const [initialChips] = useState(() => props.initial?.chips);
   const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips);
   const { onDraft } = props;
+  const restoredHere = useSyncExternalStore(outbox.subscribe, outbox.snapshot)
+    .flatMap((e) => (e.restoredTo === composerId ? [e.key] : []))
+    .join(",");
   useEffect(() => {
-    onDraft?.({ text, chips: attach.items.filter((a) => a.status === "done" && !!a.file) });
-  }, [text, attach.items, onDraft]);
+    onDraft?.({
+      text,
+      chips: attach.items.filter((a) => a.status === "done" && !!a.file),
+      // What was put back into it goes along: sent from where it lands, it is done with there (#308).
+      restored: restoredHere ? restoredHere.split(",") : [],
+    });
+  }, [text, attach.items, onDraft, restoredHere]);
   /** #308: this composer's messages (its conversation's, or its new-chat screen's). */
   const owns = (e: Outgoing) =>
     !!out && (out.draft !== null ? e.draft === out.draft : e.target === out.target);
@@ -1345,10 +1363,13 @@ function Composer(props: {
   /** Text or chips (uploading ones too) typed since: a refused send never comes back over them. */
   const occupied = !!text.trim() || attach.items.length > 0;
   const occupiedNow = useRef(occupied);
-  // Emptied by the user: what was put back into it shows in the tray again (a send takes it first, see deliver).
+  // Emptied by the user: what was put back into it shows in the tray again at once (a send takes it first, see
+  // deliver) — a later send of something else never takes it along.
   useEffect(() => {
-    if (!occupied && !waiting) outbox.unrestore(composerId);
-  }, [outbox, composerId, occupied, waiting]);
+    if (occupied) return;
+    outbox.unrestore(composerId);
+    restoredAs.current.clear();
+  }, [outbox, composerId, occupied]);
   useEffect(() => {
     occupiedNow.current = occupied;
   }, [occupied]);
@@ -1397,10 +1418,57 @@ function Composer(props: {
     if (!navigator.onLine) return setError(OFFLINE_TEXT);
     const fileIds = [...q.fileIds];
     const chips = sentChips(attach.items, fileIds);
-    const key = newKey();
     // Whose conversation it is not known yet: held in the account's outbox — nothing sent, nothing shown in the thread —
     // and sent by the page once the owner is known (a deleted one: back on the new-chat screen).
     const hold = !!props.ownerUnknown;
+    // What was put back into this composer (still in it: emptied, it is let go at once) goes with this send.
+    const took = outbox.restoredIn(composerId);
+    // A message whose outcome was unknown, put back into its own conversation's composer and sent as it came: the same
+    // send again — its own key (the first request may have been written: the server answers it once), never a second
+    // message. Found written meanwhile (gone from the store, or accepted): the same key just gets it back.
+    const again = [...restoredAs.current].find(
+      ([, was]) =>
+        was.uncertain &&
+        out.draft === null &&
+        was.target === out.target &&
+        was.text === q.text.trim() &&
+        was.fileIds.length === fileIds.length &&
+        was.fileIds.every((f) => fileIds.includes(f)),
+    )?.[0];
+    if (again) {
+      const was = restoredAs.current.get(again)!;
+      restoredAs.current.clear();
+      outbox.resent(
+        composerId,
+        took.filter((k) => k !== again),
+      );
+      const e = outbox.get(again);
+      if (e?.confirmed) outbox.patch(again, { restoredTo: null });
+      else if (e)
+        outbox.patch(again, { restoredTo: null, composer: composerId, ...(hold ? { state: "held" } : {}) });
+      else if (
+        !outbox.add(
+          {
+            key: again,
+            target: out.target,
+            draft: null,
+            text: was.text,
+            input: q.text,
+            fileIds,
+            attachments: chips,
+            composer: composerId,
+          },
+          hold,
+        )
+      )
+        return setError(FULL_TEXT);
+      setError(null);
+      setText("");
+      attach.sent(fileIds);
+      if (!hold && !e?.confirmed) void out.go(again);
+      return;
+    }
+    const key = newKey();
     const kept = outbox.add(
       {
         key,
@@ -1415,10 +1483,10 @@ function Composer(props: {
         composer: composerId,
       },
       hold,
+      took,
     );
     if (!kept) return setError(FULL_TEXT);
-    // What was put back into this composer went with this send: done with.
-    outbox.resent(composerId);
+    restoredAs.current.clear();
     setError(null);
     setText("");
     attach.sent(fileIds);
@@ -1433,9 +1501,26 @@ function Composer(props: {
     ? outgoing.find((e) => e.state === "refused" && e.composer === composerId && !e.gone && !e.restoredTo)
     : undefined;
   const restoring = useRef<string | null>(null);
+  /** What each message put back into it was when it came (the store lets its text go once it is found written). */
+  const restoredAs = useRef(
+    new Map<string, { text: string; fileIds: string[]; target: string | null; uncertain: boolean }>(),
+  );
+  /**
+   * Whether a sent message may be put into this composer now — one rule for its own refusal (by itself or its
+   * 입력창으로) and the tray: a composer that can send here, empty, with nothing on its way that could still clear it
+   * (a 깊이 조사 question, a send without the outbox), the account not locked.
+   */
+  const eligible = !!out && !occupied && !waiting && !outbox.locked;
+  const eligibleNow = () =>
+    !!out &&
+    alive.current &&
+    !occupiedNow.current &&
+    !waitingNow.current &&
+    !inFlight.current &&
+    !outbox.locked;
   /** Takes an entry back into this composer (its own refusal, or one the tray hands over): true once it is in. */
   const giveBack = async (e: Outgoing): Promise<boolean> => {
-    if (restoring.current) return false;
+    if (restoring.current || !eligibleNow()) return false;
     restoring.current = e.key;
     try {
       let chips = e.attachments;
@@ -1463,10 +1548,16 @@ function Composer(props: {
         chips = kept;
       }
       // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
-      if (!alive.current || !outbox.get(e.key) || occupiedNow.current || outbox.locked) return false;
+      if (!eligibleNow() || !outbox.get(e.key)) return false;
       // Kept in the store all the same (#308): until this composer sends again, the user throws it away, or the
       // server accepts it — this composer may still go (the conversation found deleted, the screen left).
       outbox.markRestored(e.key, composerId);
+      restoredAs.current.set(e.key, {
+        text: e.text,
+        fileIds: [...e.fileIds],
+        target: e.target,
+        uncertain: e.uncertain || e.state === "unknown",
+      });
       setDeferred(IDLE);
       setText(e.input);
       attach.restore(chips);
@@ -1480,7 +1571,7 @@ function Composer(props: {
   const onBack = useEffectEvent((e: Outgoing) => {
     if (seenBack.current.has(e.key)) return;
     seenBack.current.add(e.key);
-    if (!occupiedNow.current) void giveBack(e);
+    if (eligibleNow()) void giveBack(e);
   });
   useEffect(() => {
     if (back) onBack(back);
@@ -1492,10 +1583,10 @@ function Composer(props: {
     // Usable for the tray only while nothing it sent can still clear it (a 깊이 조사 question on its way).
     outbox.setComposer(composerId, {
       target: slotTarget,
-      empty: !occupied && !waiting,
+      empty: eligible,
       take: (e) => takeFromTray(e),
     });
-  }, [outbox, composerId, slotTarget, occupied, waiting]);
+  }, [outbox, composerId, slotTarget, eligible]);
   useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
@@ -1642,8 +1733,14 @@ function Composer(props: {
               <button
                 type="button"
                 className="ghost small"
-                disabled={occupied}
-                title={occupied ? "입력창(글·첨부)을 비우면 되돌릴 수 있어요" : undefined}
+                disabled={!eligible}
+                title={
+                  occupied
+                    ? "입력창(글·첨부)을 비우면 되돌릴 수 있어요"
+                    : !eligible
+                      ? "보내는 중인 요청이 끝나면 되돌릴 수 있어요"
+                      : undefined
+                }
                 onClick={() => void giveBack(back)}
               >
                 입력창으로

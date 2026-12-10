@@ -70,6 +70,7 @@ export function SendTray() {
     };
   });
   const [tick, setTick] = useState(0);
+  const latest = useRef(new Map<string, number>());
   const lookAgain = useCallback(() => setTick((n) => n + 1), []);
   useEffect(() => {
     const again = () => {
@@ -94,9 +95,13 @@ export function SendTray() {
   useEffect(() => {
     if (!looks) return;
     for (const t of looks.split(",")) {
+      // Only the latest read of a conversation counts (one started before the tray was opened answers late: ignored).
+      const n = (latest.current.get(t) ?? 0) + 1;
+      latest.current.set(t, n);
+      const current = () => latest.current.get(t) === n;
       void conversations.get(t).then(
         (c) => {
-          if (outbox.closed) return;
+          if (outbox.closed || !current()) return;
           setAlive((s) => new Set(s).add(t));
           setUnchecked((s) => {
             const n = new Set(s);
@@ -106,12 +111,16 @@ export function SendTray() {
           const held = outbox
             .snapshot()
             .filter((e) => e.target === t && e.state === "held" && !outbox.viewing(t));
-          if (c.owned === true) for (const e of held) void sendEntry(qc, outbox, e.key);
-          else outbox.refuseHeld(t, errorText(new ApiError(403, "forbidden")), "forbidden");
+          // Each still held right now (one taken into a composer meanwhile is that composer's to send).
+          if (c.owned === true)
+            for (const e of held)
+              if (outbox.get(e.key)?.state === "held") void sendEntry(qc, outbox, e.key);
+              else outbox.refuseHeld(t, errorText(new ApiError(403, "forbidden")), "forbidden");
         },
         (err: unknown) => {
           if (outbox.closed) return;
           if (isGone(err)) outbox.targetGone(t);
+          else if (!current()) return;
           else if (err instanceof ApiError && err.status === 403)
             outbox.refuseHeld(t, errorText(err), "forbidden");
           // Anything else: looked at again on 다시 확인, the next focus or list read.
@@ -143,6 +152,8 @@ export function SendTray() {
         onClick={() => {
           // Opened: whether their conversations are still there is looked at again now.
           if (!open) {
+            // Reads already on their way count no more: only the ones started now say what is there.
+            for (const [t, n] of latest.current) latest.current.set(t, n + 1);
             setAlive(new Set());
             lookAgain();
           }

@@ -590,6 +590,57 @@ describe("the tray (#308 RY6)", () => {
     expect(o.snapshot()).toEqual([]);
   });
 
+  it("one composer with several refused: only the one it offers stays out of the tray (r10)", () => {
+    const o = new Outbox();
+    o.setComposer("c-1", { target: "c1", empty: false, take: async () => true });
+    o.add(entry("k-a", { composer: "c-1" }));
+    o.fail("k-a", "refused", "아직 답하는 중이에요.", "run_in_progress");
+    o.add(entry("k-b", { composer: "c-1" }));
+    o.fail("k-b", "refused", "아직 답하는 중이에요.", "run_in_progress");
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-b"]);
+    // The first put back into it: the next one is what it offers now.
+    o.markRestored("k-a", "c-1");
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-a"]);
+  });
+
+  it("a held message put into a composer is no longer sent by itself (r10)", async () => {
+    const o = new Outbox();
+    o.add(entry("k-h", { target: "c3" }), true);
+    o.markRestored("k-h", "c-2");
+    expect(o.get("k-h")).toMatchObject({ state: "refused", restoredTo: "c-2" });
+    const post = vi.fn();
+    expect(await dispatchSend(o, "k-h", { post, accepted: () => {} })).toBe("busy");
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("a send replacing what was put back is counted after the replacement, in one step (r10)", () => {
+    const o = new Outbox();
+    for (let i = 0; i < OUTBOX_LIMIT; i++) {
+      o.add(entry(`k-${i}`));
+      o.fail(`k-${i}`, "refused", "x", null);
+    }
+    o.markRestored("k-0", "c-1");
+    expect(o.add(entry("k-new"))).toBe(false);
+    expect(o.add(entry("k-new", { composer: "c-1" }), false, ["k-0"])).toBe(true);
+    expect(o.get("k-0")).toBeUndefined();
+    expect(o.snapshot()).toHaveLength(OUTBOX_LIMIT);
+  });
+
+  it("a question that took a restored message is done with it even if let go meanwhile — never one in another composer (r10)", () => {
+    const o = new Outbox();
+    o.add(entry("k-1"));
+    o.fail("k-1", "refused", "x", null);
+    o.add(entry("k-2"));
+    o.fail("k-2", "refused", "x", null);
+    o.markRestored("k-1", "c-1");
+    o.markRestored("k-2", "c-1");
+    o.unrestore("c-1");
+    o.markRestored("k-2", "c-9");
+    o.resent("c-1", ["k-1", "k-2"]);
+    expect(o.get("k-1")).toBeUndefined();
+    expect(o.get("k-2")).toBeDefined();
+  });
+
   it("offers the composer on screen only while it is empty", () => {
     const o = new Outbox();
     o.setComposer("c-1", { target: null, empty: false, take: async () => true });

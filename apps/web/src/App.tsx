@@ -228,9 +228,14 @@ function AccountData({
   // such 409 that finds this same account unlocks (an earlier answer, arriving late, never does).
   const confirmSame = useEffectEvent(() => {
     const gen = outbox.mismatchGen;
+    // The sign-in answer the page went by when this read started: a newer one applied since wins over this one.
+    const since = authClient.getQueryState(AUTH_KEY)?.dataUpdatedAt;
     void auth.state().then(
       (st) => {
         if (gen !== outbox.mismatchGen) return; // a newer 409 starts its own read
+        // This account's data gone meanwhile (another account's screens now), or a newer sign-in answer applied:
+        // this late answer changes nothing — never another account's screens or store.
+        if (outbox.closed || authClient.getQueryState(AUTH_KEY)?.dataUpdatedAt !== since) return;
         if (st.user?.id === account) outbox.clearMismatch(gen);
         // Another account, or signed out: this account's store is closed at once, and this read is what the page
         // goes by from here (that account's screens, or the sign-in) — nothing of this one is shown or restored again.
