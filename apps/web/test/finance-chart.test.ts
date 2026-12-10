@@ -328,6 +328,31 @@ describe("resume and continuous rounds (stale-while-revalidate for continuous vi
     expect(r.state().confirmed).toBe(false);
   });
 
+  it("a refusal stays on screen while a follow-up continuous read runs; a later success replaces it; resume ⇒ checking", async () => {
+    const { r, asked } = setup();
+    r.next("resume");
+    asked[0]!.resolve("v1");
+    await tick();
+    r.next("continuous");
+    let k = 1;
+    for (let i = 0; i < 3; i++) {
+      r.next("continuous"); // the next 5 s read while this one is slow: a follow-up is scheduled
+      asked[k++]!.reject(new Error("403"));
+      await tick();
+      // The follow-up has started, the refusal still shows (the notice), nothing of v1.
+      expect(r.state().confirmed).toBe(false);
+      expect(r.state().error).toBeInstanceOf(Error);
+    }
+    asked[k++]!.resolve("v2"); // a later read succeeds: the content again
+    await tick();
+    expect(r.state()).toMatchObject({ confirmed: true, data: "v2", error: undefined });
+    r.next("continuous");
+    asked[k]!.reject(new Error("403"));
+    await tick();
+    r.next("resume"); // back after being away: checking, no notice
+    expect(r.state()).toMatchObject({ confirmed: false, error: undefined });
+  });
+
   it("another key (a version switch) is a resume round, and nothing confirmed for the old key counts for the new", async () => {
     const { r, asked } = setup();
     r.next("resume", "a:2");

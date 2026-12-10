@@ -268,9 +268,10 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   // round cancels any read on its way and reads the detail again; the title and the body show only once the current
   // round's own read succeeded (`confirmed`), so a document or title from before a rescrub is not shown again.
   const check = useRounds(
-    async () => {
-      // The detail only (`exact`): a body read on its way (markdown, code, a document) is never cancelled by it.
-      await qc.cancelQueries({ queryKey: key, exact: true });
+    async ({ n }) => {
+      // The first round joins the read the page starts as it mounts (one read, not two); any later one cancels a
+      // read on its way — the detail only (`exact`): a body read (markdown, code, a document) is never cancelled.
+      if (n > 1) await qc.cancelQueries({ queryKey: key, exact: true });
       // A read of this round cancelled by another refetch of the detail (a run's new version, a share's reset): that
       // refetch started in this round too — wait for it (or read again).
       for (let k = 0; ; k++)
@@ -287,9 +288,12 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     },
     // Confirmed for this artifact **and version**: another version is a resume round, and nothing confirmed for the
     // one before shows for it, from its first render on (#306 review).
-    { enabled: !revoked, key: `${id}:${version ?? "-"}` },
+    // An explicit pin (`?v=N`) is the key from the first round on: no round for an unknown version first.
+    { enabled: !revoked, key: `${id}:${(control?.pinned ? control.version : version) ?? "-"}` },
   );
-  const confirmed = check.confirmed && !query.isError;
+  // A detail read paused offline (an invalidation, a run followed) is not a confirmation either (#306 review): the title
+  // is the fixed one and the body hidden until a round succeeds again (back online).
+  const confirmed = check.confirmed && !query.isError && query.fetchStatus !== "paused";
   const [owner, setOwner] = useState(false);
   useAccessWatch(id, {
     shown: loaded,

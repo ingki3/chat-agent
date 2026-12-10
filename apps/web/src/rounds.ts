@@ -43,13 +43,15 @@ export class Rounds<T> {
   /** A continuous round was asked for while one ran: started right after it settles. */
   private followUp = false;
   private key: unknown;
+  /** The kind of the current round. */
+  private kind: RoundKind = "resume";
   constructor(
-    private fetch: () => Promise<T>,
+    private fetch: (round: { n: number }) => Promise<T>,
     private readonly changed: () => void = () => {},
   ) {}
 
   /** The read of the next rounds (the screen hands in its current one). */
-  use(fetch: () => Promise<T>): void {
+  use(fetch: (round: { n: number }) => Promise<T>): void {
     this.fetch = fetch;
   }
 
@@ -70,13 +72,14 @@ export class Rounds<T> {
   private start(kind: RoundKind, key: unknown): void {
     const n = ++this.n;
     this.key = key;
+    this.kind = kind;
     this.inflight = true;
     // A resume round hides until its own answer; a continuous one keeps what shows (never unhides a resume's wait).
     if (kind === "resume") this.showing = false;
     this.changed();
     let p: Promise<T>;
     try {
-      p = this.fetch();
+      p = this.fetch({ n });
     } catch (error) {
       p = Promise.reject(error);
     }
@@ -102,14 +105,21 @@ export class Rounds<T> {
     }
   }
 
-  /** The state for `key` (what the screen shows now): nothing read for another key is ever confirmed for it. */
+  /**
+   * The state for `key` (what the screen shows now): nothing read for another key is ever confirmed for it. While a
+   * continuous round of the same key runs, the last answer stands — its content, or its refusal (the notice stays
+   * until a later read succeeds); while a resume round runs, it is being checked.
+   */
   state(key: unknown = this.key): RoundState<T> {
     const cur = this.last?.n === this.n ? this.last : undefined;
-    const confirmed = cur ? cur.ok : this.showing;
+    const sameKey = key === this.key;
+    // The answer standing now: the current round's, or — a continuous round on its way — the last one of this key.
+    const standing = cur ?? (this.kind === "continuous" && this.last?.key === key ? this.last : undefined);
+    const confirmed = standing ? standing.ok : this.showing;
     return {
-      confirmed: confirmed && key === this.key && this.keptKey === key,
-      data: cur?.ok ? cur.data : this.kept,
-      error: cur && !cur.ok && cur.key === key ? cur.error : undefined,
+      confirmed: confirmed && sameKey && this.keptKey === key,
+      data: standing?.ok ? standing.data : this.kept,
+      error: standing && !standing.ok && sameKey && standing.key === key ? standing.error : undefined,
       round: this.n,
     };
   }
@@ -182,7 +192,7 @@ export function backIntoView(
 
 /** Rounds of `fetch`, started by the screen's triggers; `el`: scrolled back into view starts one too. */
 export function useRounds<T>(
-  fetch: () => Promise<T>,
+  fetch: (round: { n: number }) => Promise<T>,
   opts: { enabled?: boolean; el?: React.RefObject<Element | null>; key?: unknown } = {},
 ): RoundState<T> & { next: (kind?: RoundKind) => void } {
   const on = opts.enabled ?? true;

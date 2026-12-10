@@ -536,6 +536,26 @@ test("a held periodic re-read keeps the chart, its link and the card titles on s
   await expect(cards.filter({ hasText: "캔들 차트" })).toHaveCount(1);
 });
 
+test("the chart's page: a detail read paused offline hides the body and the title until a read succeeds online", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "NVDA 캔들 차트 3개월");
+  await answerChart(reply);
+  await reply.getByTestId("finance-chart-open").click();
+  const frame = page.getByTestId("artifact-page").getByTestId("artifact-frame");
+  await expect(frame).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByTestId("artifact-title")).toContainText("캔들 차트");
+  // Offline, then a read of the detail that cannot go out (here a continuous one: it would keep showing otherwise).
+  await page.context().setOffline(true);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(frame).toBeHidden({ timeout: 10_000 });
+  await expect(page.getByTestId("artifact-title")).not.toContainText("캔들 차트");
+  await page.context().setOffline(false);
+  await expect(frame).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("artifact-title")).toContainText("캔들 차트");
+});
+
 test("관심 종목 is gone (#187): no sidebar shortcut, and the old address goes home", async ({ page }) => {
   await useAccount(page, MOM);
   await page.goto("/");
