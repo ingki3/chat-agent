@@ -824,20 +824,16 @@ export class ResearchEngine {
   }
 
   /**
-   * The job's files that can be its input (#307): its stored list without web pictures' copies — also for a job
-   * stored before they were left out. The one list for the card (its count), the approval and the steps.
+   * The job's files that can be its input: its stored list, each one that the file tools' rule lets the job read now
+   * (`FileTools.fileFor` — the owner's, of a message still active, not a web picture's copy, #307 review r5). The one
+   * list for the card (its count), the approval and the steps — also for a job stored before.
    */
   eligibleFileIds(row: ResearchJobRow): string[] {
     const ids = fileIdsOf(row);
-    if (!ids.length) return ids;
-    const web = new Set(
-      (
-        this.deps.db.$client
-          .prepare("SELECT file_id AS id FROM web_images WHERE file_id IN (SELECT value FROM json_each(?))")
-          .all(JSON.stringify(ids)) as { id: string }[]
-      ).map((r) => r.id),
-    );
-    return ids.filter((id) => !web.has(id));
+    const tools = this.deps.fileTools;
+    if (!ids.length || !tools) return [];
+    const scope = { conversationId: row.conversationId, userId: row.ownerId };
+    return ids.filter((id) => !!tools.fileFor(scope, id));
   }
 
   private files(row: ResearchJobRow): AttachedFile[] {

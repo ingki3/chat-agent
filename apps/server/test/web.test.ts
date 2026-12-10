@@ -425,15 +425,24 @@ describe("sources (#50)", () => {
     })!;
     expect(s.kind).toBe("search");
     expect(s.body).toBeNull();
+    // The same result again: its id. Another result of the same link (#307 review r5: another title — an image
+    // search's server-made row, a web search's article title): a row of its own (rows never change).
     expect(
       f.sources.addSearchResult(f.scope, {
         provider: "google-news",
         url: "http://a.test/x",
-        title: "t2",
+        title: "t",
         site: "a",
       })!.id,
     ).toBe(s.id);
-    expect(f.sources.list(f.c.id).map((r) => r.id)).toEqual([a.id, b.id, s.id]);
+    const s2 = f.sources.addSearchResult(f.scope, {
+      provider: "google-news",
+      url: "http://a.test/x",
+      title: "t2",
+      site: "a",
+    })!;
+    expect(s2.id).not.toBe(s.id);
+    expect(f.sources.list(f.c.id).map((r) => r.id)).toEqual([a.id, b.id, s.id, s2.id]);
     // The citation check (#25) reads a source by id within its conversation only.
     expect(f.sources.get(f.c.id, a.id)!.body).toBe("본문");
     const other = f.conversations.create(f.mom.id);

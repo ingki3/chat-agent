@@ -1364,11 +1364,11 @@ describe("review r4 (#307)", () => {
       };
       expect([url, v.extract.status, v.extract.code]).toEqual([url, "failed", "extract_web_image"]);
     }
-    // A research job stored with the picture among its files (an old row): none of them is an input.
+    // A research job stored with the picture among its files (an old row): none of them is an input — the same rule
+    // as the file tools (`fileFor`), so the card's count, the approval and the steps agree.
     expect(t.app.research).toBeDefined();
-    expect(
-      t.app.research!.eligibleFileIds({ fileIds: JSON.stringify([ref.fileId, "other"]) } as never),
-    ).toEqual(["other"]);
+    const old = { conversationId: c.id, ownerId: t.f.users.owner.id, fileIds: JSON.stringify([ref.fileId]) };
+    expect(t.app.research!.eligibleFileIds(old as never)).toEqual([]);
   });
 
   it("an image search of a page an earlier web search found: the image source keeps the server's own values", async () => {
@@ -1433,6 +1433,110 @@ describe("review r4 (#307)", () => {
       code: "web_blocked",
     });
     expect(jobs).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- review r5
+
+describe("review r5 (#307)", () => {
+  const pages = (from: number, n: number) => ({
+    images: Array.from({ length: n }, (_, i) => ({
+      title: `그림 ${from + i}`,
+      imageUrl: `https://img.test/p${from + i}.jpg`,
+      link: `https://page${from + i}.test/a`,
+    })),
+  });
+
+  it("the candidates' cap: a result that would get no handle leaves no source", async () => {
+    let call = 0;
+    const t = await start({ serper: () => (call++ < 2 ? pages(call * 30 - 30, 30) : pages(60, 1)) });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const search = { call: "skill_search-google", input: { query: "산", type: "images" } };
+    const r = await t.send(c.id, t.steps([search, search, search, { text: "끝" }]));
+    const counts = r.outputs.map((o) => (o as { images: unknown[] }).images.length);
+    expect(counts).toEqual([30, 30, 0]);
+    expect(
+      t.db.$client.prepare("SELECT count(*) AS n FROM sources WHERE conversation_id = ?").get(c.id),
+    ).toEqual({
+      n: 60,
+    });
+  });
+
+  it("an image search, then a web search of the same page: the web search's source is its own result", async () => {
+    const t = await start({
+      serper: (input) =>
+        input.type === "images"
+          ? { images: [{ title: "그림", imageUrl: "https://img.test/a.jpg", link: "https://page.test/a" }] }
+          : { organic: [{ title: "기사 제목", link: "https://page.test/a", snippet: "기사 요약" }] },
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    await t.send(
+      c.id,
+      t.steps([{ call: "skill_search-google", input: { query: "산", type: "images" } }, { text: "끝" }]),
+    );
+    const web = await t.send(
+      c.id,
+      t.steps([{ call: "skill_search-google", input: { query: "산" } }, { text: "끝" }]),
+    );
+    const id = (web.outputs[0] as { organic: { sourceId: string }[] }).organic[0]!.sourceId;
+    expect(t.db.$client.prepare("SELECT title, snippet FROM sources WHERE id = ?").get(id)).toEqual({
+      title: "기사 제목",
+      snippet: "기사 요약",
+    });
+  });
+
+  it("a redirect answer with either field must carry both, non-empty; mixed or empty ones stop", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const scope = { userId: t.f.users.owner.id, conversationId: c.id, runId: "r5-redirect" };
+    for (const answer of [
+      {
+        ok: true,
+        rawRedirect: "https://next.example.org/b",
+        text: "본문",
+        finalUrl: "https://start.example.org/a",
+      },
+      { ok: true, redirect: "https://next.example.org/b", rawRedirect: "" },
+      { ok: true, redirect: "", rawRedirect: "/b" },
+    ]) {
+      const web = new WebService({
+        sources: new SourceStore(t.db),
+        worker: async () => answer as never,
+        fetchProxy: {
+          endpoint: async () => ({ url: "http://127.0.0.1:9", port: 9 }) as never,
+          close: async () => {},
+        },
+      });
+      closers.push(() => web.close());
+      expect(await web.fetch({ url: "https://start.example.org/a" }, scope), JSON.stringify(answer)).toEqual({
+        ok: false,
+        code: "web_failed",
+      });
+    }
+  });
+
+  it("a refused title becomes the page's host; a re-fetch returns the site as this fetch shows it", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const page = (site: string) =>
+      fx.routes.set("/brand.html", {
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: `<!doctype html><html><head><meta property="og:title" content="http://public.test/pics/shot.png"><meta property="og:site_name" content="${site}"><meta property="og:image" content="/pics/shot.png"></head><body><article><p>${"글이에요. ".repeat(40)}</p></article></body></html>`,
+      });
+    page("브랜드 신문");
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const fetch = { call: "web_fetch", input: { url: "http://public.test/brand.html" } };
+    const first = await t.send(c.id, t.steps([fetch, { text: "끝" }]));
+    const row = t.db.$client
+      .prepare("SELECT title, site FROM sources WHERE id = ?")
+      .get((first.outputs[0] as { sourceId: string }).sourceId);
+    expect(row).toEqual({ title: "public.test", site: "브랜드 신문" });
+    // The same page again, its site name now the picture's address: not the earlier row (its site would come back).
+    page("public.test/pics/shot.png");
+    const again = await t.send(c.id, t.steps([fetch, { text: "끝" }]));
+    expect(again.outputs[0]).toMatchObject({ site: "public.test" });
+    expect(JSON.stringify(again.outputs[0])).not.toContain("shot.png");
   });
 });
 

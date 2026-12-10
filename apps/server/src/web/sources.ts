@@ -158,6 +158,8 @@ export class SourceStore {
           eq(sources.bodyHash, bodyHash),
           eq(sources.finalUrl, p.finalUrl),
           eq(sources.title, title),
+          // The site too (#307 review r5): a row whose site this fetch replaced (a picture's address) is not it.
+          eq(sources.site, cut(p.site, SOURCE_LIMITS.site)),
           eq(sources.contentType, p.contentType),
         ),
       )
@@ -220,15 +222,11 @@ export class SourceStore {
 
   /**
    * Stores a search result (no body). Undefined when the scope does not own the conversation. An earlier row of the
-   * same link is reused (citations point at it, it never changes) — with `sameMetadata` (#307: an image result's page,
-   * registered from the server's own values) only when its provider, title, site and snippet are the ones given too;
-   * otherwise a row of its own, so a web search's title of the page never stands for the picture's source.
+   * same link is reused (citations point at it, it never changes) only when it is the same result — title, site,
+   * date and snippet (#307 review r4·r5): a web search's title of a page never stands for a picture's
+   * source, and an image result's server-made row never stands for a web search's result (either order).
    */
-  addSearchResult(
-    scope: SourceScope,
-    raw: SearchInput,
-    opts: { sameMetadata?: boolean } = {},
-  ): SourceRow | undefined {
+  addSearchResult(scope: SourceScope, raw: SearchInput): SourceRow | undefined {
     if (!this.owns(scope)) return undefined;
     const s = scrubKnownDeep(raw);
     const rows = this.db
@@ -243,16 +241,15 @@ export class SourceStore {
         ),
       )
       .all();
-    const same = opts.sameMetadata
-      ? rows.find(
-          (r) =>
-            r.provider === s.provider &&
-            r.title === cut(s.title, SOURCE_LIMITS.title) &&
-            r.site === cut(s.site, SOURCE_LIMITS.site) &&
-            r.snippet === null &&
-            r.publishedAt === null,
-        )
-      : rows[0];
+    const snippet = s.snippet ? cut(s.snippet, SOURCE_LIMITS.snippet) : null;
+    // Any provider's (a skill and the same skill as a web_search provider name it differently): the result itself.
+    const same = rows.find(
+      (r) =>
+        r.title === cut(s.title, SOURCE_LIMITS.title) &&
+        r.site === cut(s.site, SOURCE_LIMITS.site) &&
+        r.snippet === snippet &&
+        r.publishedAt === (s.publishedAt ?? null),
+    );
     if (same) return same;
     return this.db
       .insert(sources)

@@ -449,26 +449,17 @@ export class WebService {
    * Registers one search hit as a source of the conversation. Undefined when its link is not a usable http(s)
    * URL; `id` is missing when the scope does not own the conversation (nothing stored).
    */
-  registerHit(
-    provider: string,
-    hit: SearchHit,
-    scope: ToolScope,
-    opts: { sameMetadata?: boolean } = {},
-  ): { url: URL; id?: string } | undefined {
+  registerHit(provider: string, hit: SearchHit, scope: ToolScope): { url: URL; id?: string } | undefined {
     const url = linkOf(hit.url);
     if (!url) return undefined;
-    const row = this.opts.sources.addSearchResult(
-      scope,
-      {
-        provider,
-        url: url.toString(),
-        title: hit.title,
-        site: hit.site ?? siteOf(url),
-        publishedAt: isoOf(hit.publishedAt),
-        snippet: hit.snippet,
-      },
-      opts,
-    );
+    const row = this.opts.sources.addSearchResult(scope, {
+      provider,
+      url: url.toString(),
+      title: hit.title,
+      site: hit.site ?? siteOf(url),
+      publishedAt: isoOf(hit.publishedAt),
+      snippet: hit.snippet,
+    });
     return { url, ...(row ? { id: row.id } : {}) };
   }
 
@@ -637,12 +628,14 @@ export class WebService {
     const declared = pictureAddresses(r.images);
     const plain = (v: string | undefined) => (v && namesAny(v, declared) ? undefined : v);
     const site = plain(s(r.site)) ?? siteOf(finalUrl);
+    // A title that spells a picture's address: the page's host (never a site name the page wrote, review r5).
+    const shownTitle = s(title) && !plain(s(title)) ? siteOf(finalUrl) : (s(title) ?? site);
     // Stopped meanwhile (the worker could not be called back): nothing is stored, nothing answered.
     if (this.opts.alive && !this.opts.alive(scope)) return { ok: false, code: "web_not_allowed" };
     const row = this.opts.sources.addPage(scope, {
       url: checked.url.toString(),
       finalUrl: finalUrl.toString(),
-      title: plain(s(title)) ?? site,
+      title: shownTitle,
       site,
       publishedAt: isoOf(s(r.publishedAt)),
       contentType: s(r.contentType) ?? "text/plain",
@@ -746,10 +739,17 @@ export class WebService {
       // Stopped meanwhile: no further hop is requested (a redirect to another host never goes out).
       if (!alive()) return { ok: false, code: "web_not_allowed" };
       const r = await this.worker({ op, url: url.toString(), redirect: "manual", timeoutMs: left }, proxy);
-      if (!r.ok || r.redirect === undefined) return r;
-      // A redirect carries both its target as the site wrote it and the resolved one (#307 replan RZ3, review r4): a
-      // missing one stops here. Resolving can drop a part of it (`a/<secret>/../b`) the guard would then never see.
-      if (typeof r.redirect !== "string" || typeof r.rawRedirect !== "string")
+      if (!r.ok) return r;
+      // A redirect (either field there) carries both its target as the site wrote it and the resolved one, neither
+      // empty (#307 replan RZ3, review r4·r5): anything else stops here. Resolving can drop a part of it
+      // (`a/<secret>/../b`) the guard would then never see.
+      if (r.redirect === undefined && r.rawRedirect === undefined) return r;
+      if (
+        typeof r.redirect !== "string" ||
+        !r.redirect ||
+        typeof r.rawRedirect !== "string" ||
+        !r.rawRedirect
+      )
         return { ok: false, code: "web_failed" };
       if (carriesSecret([r.rawRedirect])) return { ok: false, code: "web_secret_blocked" };
       const next = checkUrl(r.redirect);

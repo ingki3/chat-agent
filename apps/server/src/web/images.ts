@@ -760,6 +760,14 @@ export class WebImages {
     return v ? this.publish(scope, v) : undefined;
   }
 
+  /** Whether `publish` would give a handle now: the run alive, and the same candidate's handle or a free one. */
+  private publishable(scope: ToolScope, v: { url: string; pageUrl: string }): boolean {
+    if (!this.o.alive(scope)) return false;
+    const run = this.candidates.get(scope.runId);
+    if (!run) return true;
+    return run.byKey.has(`${v.url}\n${v.pageUrl}`) || run.next <= WEB_IMAGE_CHECKS.candidatesPerRun;
+  }
+
   /**
    * A validated candidate published in the run (its handle), or undefined when the run was stopped or has its
    * candidates already. Nothing else creates a candidate: a caller that must do something first (register a source)
@@ -826,11 +834,14 @@ export class WebImages {
     if (scrubKnown(pageUrl).length > WEB_IMAGE_LIMITS.pageUrlChars) return undefined;
     const v = this.validate(scope, { url: hit.imageUrl, rawUrl: raw.url, pageUrl });
     if (!v) return undefined;
+    // Whether it can be published at all (the run alive; its handle again, or a free one) — before the source is
+    // registered: a result that would get no handle leaves no source either (review r5).
+    if (!this.publishable(scope, v)) return undefined;
     // The source first; the handle only once it is there (a failure — or a throw — leaves no candidate behind).
     const site = siteOfUrl(pageUrl);
     let id: string | undefined;
     try {
-      id = web.registerHit(provider, { url: pageUrl, title: site, site }, scope, { sameMetadata: true })?.id;
+      id = web.registerHit(provider, { url: pageUrl, title: site, site }, scope)?.id;
     } catch {
       id = undefined;
     }
