@@ -478,10 +478,14 @@ export function pageImages(html, url) {
     ["property", "twitter:image"],
     ["name", "twitter:image:src"],
   ];
+  // Only real <meta> elements (review r7): never one inside a comment, a script, a style, a template or noscript.
+  const live = html
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+    .replace(/<(script|style|template|noscript)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, " ");
   const out = [];
   const seen = new Set();
   for (const [attr, key] of keys)
-    for (const raw of metaContents(html, attr, key, MAX_PAGE_IMAGES * 2)) {
+    for (const raw of metaContents(live, attr, key, MAX_PAGE_IMAGES * 2)) {
       if (out.length >= MAX_PAGE_IMAGES) return out;
       // The address as written is judged by the server: one too long to keep whole is not a candidate.
       if (!raw || raw.length > MAX_IMAGE_URL) continue;

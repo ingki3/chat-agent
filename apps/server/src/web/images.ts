@@ -5,7 +5,7 @@ import zlib from "node:zlib";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
-import type { ImageHit } from "@agentlee/mcp-tools/skills";
+import { requestKey, type ImageHit } from "@agentlee/mcp-tools/skills";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
 import { asksForPictures, FILE_LIMITS, FileFigure, figureMarker, WEB_IMAGE_LIMITS } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
@@ -528,13 +528,6 @@ export function noteRawImages(output: unknown, stdout: string, secrets: readonly
 export const rawImagesOf = (output: unknown) =>
   output && typeof output === "object" ? RAW_IMAGES.get(output) : undefined;
 
-/** An address as a request asks for it: without its fragment (never sent). */
-function requestOnly(u: URL): string {
-  const x = new URL(u.toString());
-  x.hash = "";
-  return x.toString();
-}
-
 /** The masking markers a value carries once a secret was taken out of it (skill output, known secrets). */
 const MASKS = ["[redacted]", "[숨김]"];
 /**
@@ -750,8 +743,8 @@ export class WebImages {
     if (masked(fullPage) || carriesSecret([c.pageUrl, fullPage])) return undefined;
     // From here on both are what a request asks for — the fragment is never sent (review r6): the same article read
     // as `/story` and `/story#section` is one candidate, and `og:image="#cover"` is the page itself.
-    const url = requestOnly(checked.url);
-    const pageUrl = requestOnly(page.url);
+    const url = requestKey(checked.url)!;
+    const pageUrl = requestKey(page.url)!;
     // The page must be a page: never the picture's own address (it would be shown as the source link).
     if (pageUrl === url) return undefined;
     // What is stored and shown must fit (`FileFigure.pageUrl`), masked as it will be.

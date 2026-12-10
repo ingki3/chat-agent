@@ -5,7 +5,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { asksForPictures, CSRF_HEADER, FileRefPart, type MessagePart, type Run } from "@agentlee/shared";
-import { SEARCH_GOOGLE_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
+import { requestKey, SEARCH_GOOGLE_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -40,6 +40,7 @@ import {
   pageImage,
   pageImages,
   run as runWorker,
+  wireRequest,
 } from "../../../packages/mcp-tools/web/worker.mjs";
 
 /**
@@ -1599,6 +1600,104 @@ describe("review r6 (#307)", () => {
     ).toEqual({
       n: 1,
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- review r7
+
+describe("review r7 (#307): one identity of an address — the request the worker sends", () => {
+  it("requestKey is exactly what the worker would request (scheme, Host header, request target)", () => {
+    for (const input of [
+      "HTTP://Example.COM:80/a?#frag",
+      "https://Shop.Test:443/p?q=1#h",
+      "https://x.test/p?",
+      "https://x.test",
+      "https://x.test:8443/a/../b/./c?x=%7E",
+      "http://[::1]:80/a",
+      "https://x.test/한글 경로?q=가 나",
+    ]) {
+      const u = new URL(input);
+      const wire = wireRequest(input);
+      expect(requestKey(input), input).toBe(`${u.protocol}//${wire.headers.host}${wire.target}`);
+    }
+    expect(requestKey("ftp://x.test/a")).toBeUndefined();
+    expect(requestKey("/relative")).toBeUndefined();
+  });
+
+  it("Serper: a page that is another result's picture, or its own as `?`, is dropped — no row, no handle", async () => {
+    const t = await start({
+      serper: () => ({
+        images: [
+          // A's page is B's picture.
+          { title: "A", imageUrl: "https://img.test/a.jpg", link: "https://img.test/b.jpg" },
+          { title: "B", imageUrl: "https://img.test/b.jpg", link: "https://page.test/b" },
+          // Its own picture, written with an empty query.
+          { title: "C", imageUrl: "https://img.test/cover.png", link: "https://img.test/cover.png?" },
+        ],
+      }),
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "skill_search-google", input: { query: "산", type: "images" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    expect(r.outputs[0]).toEqual({ images: [{ imageHandle: "w1", domain: "page.test" }] });
+    const rows = t.db.$client.prepare("SELECT url FROM sources WHERE conversation_id = ?").all(c.id);
+    expect(rows).toEqual([{ url: "https://page.test/b" }]);
+    expect(JSON.stringify(r.outputs[1])).not.toContain("img.test");
+  });
+
+  it('HTML: `/story` and `/story?` are one candidate; `og:image="?"` is the page itself and the Twitter picture is attached', async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const story = (img: string) =>
+      `<!doctype html><html><head><title>기사</title>${img}</head><body><article><p>${"글이에요. ".repeat(40)}</p></article></body></html>`;
+    fx.routes.set("/story", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: story(`<meta property="og:image" content="/pic.png">`),
+    });
+    fx.routes.set("/self", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: story(`<meta property="og:image" content="?"><meta name="twitter:image" content="/tw.png">`),
+    });
+    fx.routes.set("/pic.png", {
+      headers: { "content-type": "image/png" },
+      body: solidPng(90, 60, [7, 7, 7]),
+    });
+    fx.routes.set("/tw.png", { headers: { "content-type": "image/png" }, body: solidPng(80, 60, [9, 9, 9]) });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/story" } },
+        { call: "web_fetch", input: { url: "http://public.test/story?" } },
+        { call: "web_image_attach", input: { image: "$0.imageHandle", caption: "그림" } },
+        { call: "web_image_attach", input: { image: "$1.imageHandle", caption: "그림" } },
+        { call: "web_fetch", input: { url: "http://public.test/self" } },
+        { call: "web_image_attach", input: { image: "$4.imageHandle", caption: "그림" } },
+        { text: "[그림 1]\n\n[그림 2]" },
+      ]),
+    );
+    expect([r.outputs[0], r.outputs[1]].map((o) => (o as { imageHandle?: string }).imageHandle)).toEqual([
+      "w1",
+      "w1",
+    ]);
+    expect([r.outputs[2], r.outputs[3]]).toMatchObject([{ figure: 1 }, { figure: 1 }]);
+    expect(r.outputs[5]).toMatchObject({ figure: 2, width: 80, height: 60 });
+    // The Twitter picture itself was requested — never the page as a picture.
+    expect(fx.seen.has("/tw.png")).toBe(true);
+    expect(t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get()).toEqual({ n: 2 });
+  });
+
+  it("the worker reads only real meta elements: a commented-out og:image is no candidate", () => {
+    const base = new URL("https://news.test/a.html");
+    const html = `<html><head><!-- <meta property="og:image" content="/old.png"> --><script>var s='<meta property="og:image" content="/js.png">';</script><template><meta property="og:image" content="/tpl.png"></template><noscript><meta property="og:image" content="/ns.png"></noscript><style>/* <meta property="og:image" content="/css.png"> */</style><meta name="twitter:image" content="/tw.png"></head><body></body></html>`;
+    expect(pageImages(html, base).map((i) => i.url)).toEqual(["https://news.test/tw.png"]);
   });
 });
 

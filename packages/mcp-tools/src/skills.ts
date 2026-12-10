@@ -245,19 +245,20 @@ export function isGoogleRedirect(raw: string): boolean {
   return /(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$/.test(host) && /^\/(goto|url)\/?$/i.test(u.pathname);
 }
 
-/** An absolute http(s) address in its normalized form, or undefined. */
 /**
- * An absolute http(s) address in its normalized form **without its fragment** — the resource a request asks for (a
- * fragment is never sent: `#x` does not make another page) — or undefined.
+ * THE identity of an address (#307 review r7): the request the web worker actually sends for it — scheme, host as
+ * the `Host` header carries it (lower case, no default port) and the request target (path and query, worker.mjs
+ * `wireRequest`). So a fragment (never sent) and an empty query (`/a?`, the same request as `/a`) make no other
+ * address. Undefined for anything that is not an absolute http(s) address. Every identity check of web pictures uses
+ * it: a page against its picture, a handle reused, a page against every picture of a search answer.
  */
-export function requestUrl(v: unknown): string | undefined {
-  const s = str(v);
+export function requestKey(v: unknown): string | undefined {
+  const s = typeof v === "string" ? v.trim() : v instanceof URL ? v.toString() : "";
   if (!s) return undefined;
   try {
     const u = new URL(s);
     if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
-    u.hash = "";
-    return u.toString();
+    return `${u.protocol}//${u.host}${u.pathname}${u.search}`;
   } catch {
     return undefined;
   }
@@ -271,10 +272,10 @@ export function requestUrl(v: unknown): string | undefined {
 export function imageResultOf(
   x: Record<string, unknown>,
 ): { pageUrl: string; imageUrl?: string; thumbnailUrl?: string } | undefined {
-  const pageUrl = requestUrl(x.link);
+  const pageUrl = requestKey(x.link);
   if (!pageUrl || isGoogleRedirect(pageUrl)) return undefined;
-  const imageUrl = requestUrl(x.imageUrl);
-  const thumbnailUrl = requestUrl(x.thumbnailUrl);
+  const imageUrl = requestKey(x.imageUrl);
+  const thumbnailUrl = requestKey(x.thumbnailUrl);
   if (pageUrl === imageUrl || pageUrl === thumbnailUrl) return undefined;
   // A page whose own address holds the picture's or its thumbnail's (a viewer page `…?u=<picture>`), as written or
   // percent-encoded (#307 review r4): showing or storing it would hand the address on — not a page of its own.
@@ -392,12 +393,21 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
     if (!output || typeof output !== "object" || Array.isArray(output)) return [];
     const list = (output as Record<string, unknown>).images;
     if (!Array.isArray(list)) return [];
+    // Every picture and thumbnail of the whole answer (review r7): a result whose page is any of them — its own or
+    // another result's — is no page of its own.
+    const pictures = new Set(
+      list.flatMap((item: unknown) => {
+        if (!item || typeof item !== "object") return [];
+        const x = item as Record<string, unknown>;
+        return [requestKey(x.imageUrl), requestKey(x.thumbnailUrl)].filter((k): k is string => !!k);
+      }),
+    );
     return list
       .flatMap((item: unknown, index): ImageHit[] => {
         if (!item || typeof item !== "object" || Array.isArray(item)) return [];
         const x = item as Record<string, unknown>;
         const r = imageResultOf(x);
-        if (!r?.imageUrl) return [];
+        if (!r?.imageUrl || pictures.has(r.pageUrl)) return [];
         return [
           {
             item: x,
