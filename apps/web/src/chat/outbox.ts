@@ -56,8 +56,18 @@ export type Outgoing = {
   /** `sendTagOfKey(key)` once computed (the request waits for it). */
   tag: string | null;
   state: SendState;
-  /** It was `unknown` once: from then on only the same key goes, whatever a later request is answered. */
+  /**
+   * It was `unknown` once (it may be stored): uncertain for life — until the server is seen to have it (then it goes).
+   * Only the same key goes again, to its own conversation, whatever a later request is answered (a 503 too); it is
+   * never put into a composer (#308 r11): 다시 보내기, 복사 or 버리기 only.
+   */
   uncertain: boolean;
+  /**
+   * Taken by a 깊이 조사 question (put back into a composer, then asked as research): `pending` until that request
+   * ends — put into no composer meanwhile; asked: it goes; refused: back as it was; no answer: `unknown` (it may be
+   * that question now — copied or thrown away only).
+   */
+  research: "pending" | "unknown" | null;
   /**
    * Its conversation is gone (deleted: its read or this send answered 404). Taken care of on the new-chat screen —
    * a refused one comes back there, an unknown one can be sent again from there (404 then gives it back).
@@ -209,6 +219,7 @@ export class Outbox {
         composer: null,
         ...e,
         restoredTo: null,
+        research: null,
         tag: null,
         state: held ? "held" : "sending",
         uncertain: false,
@@ -278,7 +289,8 @@ export class Outbox {
     const e = this.get(key);
     if (!e) return;
     this.patch(key, {
-      state,
+      // Once possibly stored, never a plain refusal (nothing but its conversation gone settles that).
+      state: e.uncertain && !gone ? "unknown" : state,
       error,
       code,
       uncertain: e.uncertain || state === "unknown",
@@ -430,6 +442,19 @@ export class Outbox {
     );
   }
 
+  /** A 깊이 조사 question took these (put back into its composer) and is on its way; `end`: how it went. */
+  researching(keys: readonly string[]) {
+    for (const k of keys) if (this.get(k)) this.patch(k, { research: "pending" });
+  }
+  researched(keys: readonly string[], how: "refused" | "unknown") {
+    for (const k of keys)
+      if (this.get(k)?.research === "pending")
+        this.patch(
+          k,
+          how === "refused" ? { research: null } : { research: "unknown", restoredTo: null, composer: null },
+        );
+  }
+
   /** The messages put back into composer `id` (still kept). */
   restoredIn(id: string): string[] {
     return this.#items.flatMap((e) => (e.restoredTo === id ? [e.key] : []));
@@ -516,6 +541,14 @@ export class Outbox {
  * gone (or whose conversation is), held ones refused (404, 403, a shared reader's), unknown ones of a deleted
  * conversation or of one not on screen. They leave it only when taken back into a composer, thrown away, or accepted.
  */
+/**
+ * Whether a message may be put into a composer (#308 r11): only one surely not stored — refused (never uncertain), or
+ * held (never sent) — and not taken by a 깊이 조사 question. Anything possibly stored is sent again with its own key,
+ * copied or thrown away: never a second message.
+ */
+export const restorable = (e: Outgoing | undefined): e is Outgoing =>
+  !!e && !e.uncertain && !e.research && !e.confirmed && (e.state === "refused" || e.state === "held");
+
 export function trayOf(o: Outbox, items: readonly Outgoing[]): Outgoing[] {
   const offered = new Set<string>();
   return items.filter((e) => {
@@ -524,7 +557,7 @@ export function trayOf(o: Outbox, items: readonly Outgoing[]): Outgoing[] {
     if (e.restoredTo) return true;
     // Refused: its own composer (still there) offers one at a time — the first; any other is here.
     if (e.state === "refused") {
-      if (e.gone || !o.hasComposer(e.composer)) return true;
+      if (e.gone || !restorable(e) || !o.hasComposer(e.composer)) return true;
       if (offered.has(e.composer!)) return true;
       offered.add(e.composer!);
       return false;

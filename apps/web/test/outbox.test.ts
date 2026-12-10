@@ -6,6 +6,7 @@ import {
   OUTBOX_LIMIT,
   Outbox,
   PreSendError,
+  restorable,
   dispatchSend,
   firstOutcome,
   followsAnswer,
@@ -639,6 +640,40 @@ describe("the tray (#308 RY6)", () => {
     o.resent("c-1", ["k-1", "k-2"]);
     expect(o.get("k-1")).toBeUndefined();
     expect(o.get("k-2")).toBeDefined();
+  });
+
+  it("uncertain for life (r11): a later refusal (a 503 too) never makes it a plain refusal, and it is never put into a composer", () => {
+    const o = new Outbox();
+    o.add(entry("k-1"));
+    o.fail("k-1", "unknown", "x", null);
+    expect(restorable(o.get("k-1"))).toBe(false);
+    o.patch("k-1", { state: "sending" });
+    o.fail("k-1", "refused", "서버를 다시 시작하는 중이에요.", "shutting_down");
+    expect(o.get("k-1")).toMatchObject({ state: "unknown", uncertain: true });
+    expect(restorable(o.get("k-1"))).toBe(false);
+    // Its conversation gone: still possibly stored — 복사·버리기 only.
+    o.fail("k-1", "refused", "찾을 수 없어요.", "not_found", true);
+    expect(o.get("k-1")).toMatchObject({ gone: true, uncertain: true });
+    expect(restorable(o.get("k-1"))).toBe(false);
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-1"]);
+  });
+
+  it("a 깊이 조사 question that took a restored message (r11): put into no composer meanwhile; refused → as it was; no answer → copy only", () => {
+    const o = new Outbox();
+    for (const k of ["k-1", "k-2"]) {
+      o.add(entry(k));
+      o.fail(k, "refused", "x", null);
+      o.markRestored(k, "c-1");
+    }
+    o.researching(["k-1", "k-2"]);
+    expect(restorable(o.get("k-1"))).toBe(false);
+    o.researched(["k-1"], "refused");
+    expect(o.get("k-1")).toMatchObject({ research: null, restoredTo: "c-1" });
+    expect(restorable(o.get("k-1"))).toBe(true);
+    o.researched(["k-2"], "unknown");
+    expect(o.get("k-2")).toMatchObject({ research: "unknown", restoredTo: null, composer: null });
+    expect(restorable(o.get("k-2"))).toBe(false);
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toContain("k-2");
   });
 
   it("offers the composer on screen only while it is empty", () => {

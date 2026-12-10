@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { useQueryClient } from "@tanstack/react-query";
 import { conversations, errorText, ApiError } from "../api.js";
 import { CONVERSATIONS_KEY } from "../Sidebar.js";
-import { isGone, trayOf, useOutbox, type Outgoing } from "./outbox.js";
+import { isGone, restorable, trayOf, useOutbox, type Outgoing } from "./outbox.js";
 import { sendEntry } from "./send.js";
 
 /**
@@ -112,10 +112,12 @@ export function SendTray() {
             .snapshot()
             .filter((e) => e.target === t && e.state === "held" && !outbox.viewing(t));
           // Each still held right now (one taken into a composer meanwhile is that composer's to send).
-          if (c.owned === true)
-            for (const e of held)
-              if (outbox.get(e.key)?.state === "held") void sendEntry(qc, outbox, e.key);
-              else outbox.refuseHeld(t, errorText(new ApiError(403, "forbidden")), "forbidden");
+          if (c.owned !== true) {
+            // A reader of a shared conversation cannot send there: never sent — kept here, with the reason.
+            outbox.refuseHeld(t, errorText(new ApiError(403, "forbidden")), "forbidden");
+            return;
+          }
+          for (const e of held) if (outbox.get(e.key)?.state === "held") void sendEntry(qc, outbox, e.key);
         },
         (err: unknown) => {
           if (outbox.closed) return;
@@ -138,6 +140,12 @@ export function SendTray() {
       return {
         head: "대화 확인을 기다리는 중이에요.",
         detail: e.target && unchecked.has(e.target) ? "대화를 확인하지 못했어요." : null,
+      };
+    if (e.research === "pending") return { head: "깊이 조사 질문으로 보내는 중…", detail: null };
+    if (e.research === "unknown")
+      return {
+        head: "깊이 조사 질문으로 보냈는지 확인하지 못했어요.",
+        detail: "복사해서 확인한 뒤 다시 써 주세요.",
       };
     if (e.gone) return { head: "대화가 지워졌어요.", detail: e.error };
     if (e.state === "unknown") return { head: "전송 여부를 확인하지 못했어요.", detail: e.error };
@@ -178,7 +186,6 @@ export function SendTray() {
                 </li>
               );
             const st = status(e);
-            const busy = e.state === "sending";
             return (
               <li key={e.key} data-testid="tray-item">
                 <div className="tray-text">{e.input.trim().slice(0, 80) || e.text.slice(0, 80)}</div>
@@ -187,15 +194,18 @@ export function SendTray() {
                 </div>
                 {st.detail && <div className="muted small">{st.detail}</div>}
                 <div className="row small">
-                  <button
-                    type="button"
-                    className="small"
-                    disabled={!slot || busy}
-                    title={slot ? undefined : "입력창이 비어 있는 화면에서 쓸 수 있어요"}
-                    onClick={() => void slot?.take(e)}
-                  >
-                    입력창으로
-                  </button>
+                  {/* Possibly stored already (#308 r11): never put into a composer — 다시 보내기 (same key) or 복사. */}
+                  {restorable(e) && (
+                    <button
+                      type="button"
+                      className="small"
+                      disabled={!slot}
+                      title={slot ? undefined : "입력창이 비어 있는 화면에서 쓸 수 있어요"}
+                      onClick={() => void slot?.take(e)}
+                    >
+                      입력창으로
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="small"

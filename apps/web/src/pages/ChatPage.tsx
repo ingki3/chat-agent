@@ -58,7 +58,16 @@ import { useStickToBottom } from "../chat/scroll.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
 import { sendEntry, settleFromList } from "../chat/send.js";
-import { OFFLINE_TEXT, isGone, sentChips, pendingOf, useOutbox, type Outgoing } from "../chat/outbox.js";
+import {
+  OFFLINE_TEXT,
+  firstOutcome,
+  isGone,
+  restorable,
+  sentChips,
+  pendingOf,
+  useOutbox,
+  type Outgoing,
+} from "../chat/outbox.js";
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY, ConvMenu } from "../Sidebar.js";
 import { ResearchToggle } from "../citations/ResearchToggle.js";
@@ -1368,7 +1377,6 @@ function Composer(props: {
   useEffect(() => {
     if (occupied) return;
     outbox.unrestore(composerId);
-    restoredAs.current.clear();
   }, [outbox, composerId, occupied]);
   useEffect(() => {
     occupiedNow.current = occupied;
@@ -1423,51 +1431,6 @@ function Composer(props: {
     const hold = !!props.ownerUnknown;
     // What was put back into this composer (still in it: emptied, it is let go at once) goes with this send.
     const took = outbox.restoredIn(composerId);
-    // A message whose outcome was unknown, put back into its own conversation's composer and sent as it came: the same
-    // send again — its own key (the first request may have been written: the server answers it once), never a second
-    // message. Found written meanwhile (gone from the store, or accepted): the same key just gets it back.
-    const again = [...restoredAs.current].find(
-      ([, was]) =>
-        was.uncertain &&
-        out.draft === null &&
-        was.target === out.target &&
-        was.text === q.text.trim() &&
-        was.fileIds.length === fileIds.length &&
-        was.fileIds.every((f) => fileIds.includes(f)),
-    )?.[0];
-    if (again) {
-      const was = restoredAs.current.get(again)!;
-      restoredAs.current.clear();
-      outbox.resent(
-        composerId,
-        took.filter((k) => k !== again),
-      );
-      const e = outbox.get(again);
-      if (e?.confirmed) outbox.patch(again, { restoredTo: null });
-      else if (e)
-        outbox.patch(again, { restoredTo: null, composer: composerId, ...(hold ? { state: "held" } : {}) });
-      else if (
-        !outbox.add(
-          {
-            key: again,
-            target: out.target,
-            draft: null,
-            text: was.text,
-            input: q.text,
-            fileIds,
-            attachments: chips,
-            composer: composerId,
-          },
-          hold,
-        )
-      )
-        return setError(FULL_TEXT);
-      setError(null);
-      setText("");
-      attach.sent(fileIds);
-      if (!hold && !e?.confirmed) void out.go(again);
-      return;
-    }
     const key = newKey();
     const kept = outbox.add(
       {
@@ -1486,7 +1449,6 @@ function Composer(props: {
       took,
     );
     if (!kept) return setError(FULL_TEXT);
-    restoredAs.current.clear();
     setError(null);
     setText("");
     attach.sent(fileIds);
@@ -1498,21 +1460,26 @@ function Composer(props: {
   // conversation still there) — everything else goes to the account's tray, never into another screen by itself.
   // Locked (the sign-in being checked again, or a write refused for another account): nothing comes back meanwhile.
   const back = !outbox.locked
-    ? outgoing.find((e) => e.state === "refused" && e.composer === composerId && !e.gone && !e.restoredTo)
+    ? outgoing.find(
+        (e) =>
+          e.state === "refused" && e.composer === composerId && !e.gone && !e.restoredTo && restorable(e),
+      )
     : undefined;
   const restoring = useRef<string | null>(null);
-  /** What each message put back into it was when it came (the store lets its text go once it is found written). */
-  const restoredAs = useRef(
-    new Map<string, { text: string; fileIds: string[]; target: string | null; uncertain: boolean }>(),
-  );
   /**
    * Whether a sent message may be put into this composer now — one rule for its own refusal (by itself or its
    * 입력창으로) and the tray: a composer that can send here, empty, with nothing on its way that could still clear it
    * (a 깊이 조사 question, a send without the outbox), the account not locked.
    */
-  const eligible = !!out && !occupied && !waiting && !outbox.locked;
+  // (A conversation's composer only once it is known to be this account's — the new chat's always.)
+  const writable = !!out && (out.draft !== null || !props.ownerUnknown);
+  const writableNow = useRef(writable);
+  useEffect(() => {
+    writableNow.current = writable;
+  }, [writable]);
+  const eligible = writable && !occupied && !waiting && !outbox.locked;
   const eligibleNow = () =>
-    !!out &&
+    writableNow.current &&
     alive.current &&
     !occupiedNow.current &&
     !waitingNow.current &&
@@ -1520,7 +1487,8 @@ function Composer(props: {
     !outbox.locked;
   /** Takes an entry back into this composer (its own refusal, or one the tray hands over): true once it is in. */
   const giveBack = async (e: Outgoing): Promise<boolean> => {
-    if (restoring.current || !eligibleNow()) return false;
+    // Only one surely not stored (#308 r11): anything possibly stored is never a second message.
+    if (restoring.current || !eligibleNow() || !restorable(outbox.get(e.key))) return false;
     restoring.current = e.key;
     try {
       let chips = e.attachments;
@@ -1548,16 +1516,10 @@ function Composer(props: {
         chips = kept;
       }
       // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
-      if (!eligibleNow() || !outbox.get(e.key)) return false;
+      if (!eligibleNow() || !restorable(outbox.get(e.key))) return false;
       // Kept in the store all the same (#308): until this composer sends again, the user throws it away, or the
       // server accepts it — this composer may still go (the conversation found deleted, the screen left).
       outbox.markRestored(e.key, composerId);
-      restoredAs.current.set(e.key, {
-        text: e.text,
-        fileIds: [...e.fileIds],
-        target: e.target,
-        uncertain: e.uncertain || e.state === "unknown",
-      });
       setDeferred(IDLE);
       setText(e.input);
       attach.restore(chips);
@@ -1597,13 +1559,17 @@ function Composer(props: {
     // Only what it took is cleared when it is answered (#308): text put into the composer meanwhile (the tray's
     // 입력창으로) stays.
     const asked = text;
+    // What was put back into it goes with the question: taken (put into no composer) until it is answered.
     const took = outbox.restoredIn(composerId);
+    outbox.researching(took);
     try {
       await props.research.start(text.trim(), fileIds);
       setText((cur) => (cur === asked ? "" : cur));
       attach.sent(fileIds);
       outbox.resent(composerId, took);
     } catch (e) {
+      // Refused: as it was (put back again if wanted); no answer: it may be that question now — copied or thrown away.
+      outbox.researched(took, firstOutcome(e) === "refused" ? "refused" : "unknown");
       setError(errorText(e));
     } finally {
       setWaiting(false);
