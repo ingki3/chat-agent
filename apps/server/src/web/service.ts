@@ -8,6 +8,7 @@ import { EgressService, isPrivateName } from "../isolation/egress.js";
 import { isBlockedAddress } from "../isolation/net.js";
 import { runIsolated } from "../isolation/sandbox.js";
 import { carriesSecret, SEARCH_DECOY, urlTexts } from "../secrets/egress.js";
+import { scrubKnown } from "../secrets/known.js";
 import { cutAt, cutOutsideGap, hasGapMarks, stripGapMarks, visibleIndex } from "../citations/verify.js";
 import { isPdfBytes, PDF_TEXT_CHARS, type PdfReader } from "./pdf.js";
 import { cut, pdfTitle, SOURCE_LIMITS, type SourceStore } from "./sources.js";
@@ -54,6 +55,7 @@ export const WEB_CODES = [
   "web_image_none",
   "web_image_limit",
   "web_image_file_limit",
+  "web_image_not_requested",
 ] as const;
 export type WebCode = (typeof WEB_CODES)[number];
 const KNOWN = new Set<string>(WEB_CODES);
@@ -382,7 +384,7 @@ export type WebServiceOptions = {
    */
   pageImage?: (
     scope: ToolScope,
-    c: { url: string; alt?: string | undefined; pageUrl: string; site: string; sourceId: string },
+    c: { url: string; rawUrl?: string; pageUrl: string; site: string; sourceId: string },
   ) => string | undefined;
 };
 
@@ -578,6 +580,9 @@ export class WebService {
       title = p.title || pdfTitle(finalUrl);
     }
     if (!text.trim()) return { ok: false, code: "web_no_text" };
+    // Known secrets out of the whole text before anything is cut from it or stored (#307 review: the excerpt the
+    // model gets was cut from the worker's text as it came).
+    text = scrubKnown(text);
     const s = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
     const site = s(r.site) ?? siteOf(finalUrl);
     // Stopped meanwhile (the worker could not be called back): nothing is stored, nothing answered.
@@ -601,20 +606,22 @@ export class WebService {
     const excerpt = pdf ? stripGapMarks(cutText) : cutText;
     // The page's representative picture (#307): a handle of the run — never its address. Its description is the
     // page's words: in the external-content block only.
-    const img = r.image as { url?: unknown; alt?: unknown } | undefined;
+    const img = r.image as { url?: unknown; raw?: unknown; alt?: unknown } | undefined;
     const imageHandle =
       !pdf && img && typeof img.url === "string"
         ? this.opts.pageImage?.(scope, {
             url: img.url,
-            alt: typeof img.alt === "string" ? img.alt : undefined,
+            // The address as the page wrote it: checked for secrets too.
+            ...(typeof img.raw === "string" ? { rawUrl: img.raw } : {}),
             pageUrl: row.finalUrl ?? row.url,
             site: row.site,
             sourceId: row.id,
           })
         : undefined;
-    const imageLine = imageHandle
-      ? `\nimage ${imageHandle}: ${typeof img?.alt === "string" && img.alt.trim() ? img.alt.trim() : "(no description)"}`
-      : "";
+    // The description is the page's words: known secrets masked before it is cut (a secret across the cut would
+    // otherwise leave its start), then cut to its shown length.
+    const alt = typeof img?.alt === "string" ? cut(scrubKnown(img.alt), 200) : "";
+    const imageLine = imageHandle ? `\nimage ${imageHandle}: ${alt || "(no description)"}` : "";
     return {
       ok: true,
       output: {

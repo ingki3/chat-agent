@@ -233,6 +233,33 @@ export function isGoogleRedirect(raw: string): boolean {
   return /(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$/.test(host) && /^\/(goto|url)\/?$/i.test(u.pathname);
 }
 
+/** An absolute http(s) address in its normalized form, or undefined. */
+function normalUrl(v: unknown): string | undefined {
+  const s = str(v);
+  if (!s) return undefined;
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * An image search result's page and picture (#307): its page (`link`) only when it is an independent page — not a
+ * Google redirect, and not the picture's own address or its thumbnail's (compared normalized). Such a result is
+ * neither a source nor shown to the model (the link would hand it the picture's address).
+ */
+export function imageResultOf(
+  x: Record<string, unknown>,
+): { pageUrl: string; imageUrl?: string } | undefined {
+  const pageUrl = normalUrl(x.link);
+  if (!pageUrl || isGoogleRedirect(pageUrl)) return undefined;
+  const imageUrl = normalUrl(x.imageUrl);
+  if (pageUrl === imageUrl || pageUrl === normalUrl(x.thumbnailUrl)) return undefined;
+  return { pageUrl, ...(imageUrl ? { imageUrl } : {}) };
+}
+
 /** Results one search-google output registers as sources at most (a page of each kind is ~10). */
 const SERPER_HITS_MAX = 30;
 
@@ -300,7 +327,10 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
         return list.flatMap((item: unknown) => {
           if (!item || typeof item !== "object" || Array.isArray(item)) return [];
           const x = item as Record<string, unknown>;
-          const url = str(x.link);
+          // An image result (#307): its independent page only, never a link that is the picture itself.
+          const page = k === "images" ? imageResultOf(x)?.pageUrl : undefined;
+          if (k === "images" && !page) return [];
+          const url = page ?? str(x.link);
           const title = str(x.title);
           if (!url || !title || isGoogleRedirect(url)) return [];
           const site = str(x.source) ?? str(x.domain);
@@ -330,10 +360,9 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
       .flatMap((item: unknown) => {
         if (!item || typeof item !== "object" || Array.isArray(item)) return [];
         const x = item as Record<string, unknown>;
-        const imageUrl = str(x.imageUrl);
-        const pageUrl = str(x.link);
-        if (!imageUrl || !pageUrl || isGoogleRedirect(pageUrl)) return [];
-        return [{ item: x, imageUrl, pageUrl }];
+        const r = imageResultOf(x);
+        if (!r?.imageUrl) return [];
+        return [{ item: x, imageUrl: r.imageUrl, pageUrl: r.pageUrl }];
       })
       .slice(0, SERPER_HITS_MAX);
   },

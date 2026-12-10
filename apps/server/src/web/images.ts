@@ -7,11 +7,12 @@ import { z } from "zod";
 import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
 import {
+  asksForPictures,
   FILE_LIMITS,
+  FileFigure,
   figureMarker,
   frameExternal,
   WEB_IMAGE_LIMITS,
-  type FileFigure,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, runs } from "../db/schema.js";
@@ -22,7 +23,7 @@ import { decodeVerdict, makeScratchDir, speechTools, sweepScratch } from "../med
 import { imageSize, MAX_PARTS, stripImage } from "../media/strip.js";
 import { removeTree } from "../python/service.js";
 import { carriesSecret, urlTexts } from "../secrets/egress.js";
-import { scrubKnown } from "../secrets/known.js";
+import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { storagePaths } from "../storage/paths.js";
 import { cut } from "./sources.js";
 import { checkUrl, type WebCode, type WebService } from "./service.js";
@@ -321,9 +322,22 @@ async function readyOf(decoder: ImageDecoder, signal?: AbortSignal): Promise<boo
  * The FAKE_RUNTIME (e2e) and test decoder — no program runs: the checked picture is handed back as its checked form
  * (metadata already dropped) when it is within the stored copy's limits. A real decoder is not modelled.
  */
-export function fixtureImageDecoder(): ImageDecoder {
+export function fixtureImageDecoder(only?: Iterable<Buffer>): ImageDecoder {
+  // `only` (the FAKE_RUNTIME server, #307 review): the registered synthetic pictures and the readiness check's own —
+  // anything else is refused (a picture that came from elsewhere is never "re-encoded" by this stand-in).
+  const sha = (b: Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+  const allowed = only
+    ? new Set(
+        [...only, solidPng(64, 48, [40, 120, 200])].flatMap((b) => {
+          const k = imageKindOf(b);
+          const c = k ? stripImage(b, k) : null;
+          return c ? [sha(c)] : [];
+        }),
+      )
+    : undefined;
   const decoder: ImageDecoder = {
     async reencode(input) {
+      if (allowed && !allowed.has(sha(input.bytes))) return { ok: false, code: "web_bad_content" };
       return checkOutput(input.bytes, input.kind);
     },
     ready: (signal) => readyOf(decoder, signal),
@@ -453,11 +467,22 @@ export function figureOf(r: WebImageRow): FileFigure {
 // ---------------------------------------------------------------------------------------------------------------
 // Candidates and the tool
 
+/** The fields of an image search result the model gets — an allow-list: never an address of the picture. */
+const IMAGE_RESULT_FIELDS = [
+  "position",
+  "sourceId",
+  "source",
+  "domain",
+  "imageWidth",
+  "imageHeight",
+] as const;
+
 /**
- * search-google `type: "images"` (#307): each image result's address handed to `keep` (a candidate of the run — or
- * not, when the run may not add pictures) and taken out of the result, `imageHandle` in its place; every picture
- * address of the output goes, kept or not (the model never handles one). The results' titles (the pages' words) go
- * in one external-content block (`imageTitles`), never as fields of their own.
+ * search-google `type: "images"` (#307): the output's `images` rebuilt from an allow-list of fields. Only results with
+ * an independent page (`hits`: `link` not the picture itself — mcp-tools `imageResultOf`) stay; each keeps its page
+ * (`link`, normalized) and, when its page became a source (`sourceId`) and `keep` takes its picture as a candidate of
+ * the run, an `imageHandle`. The picture's address, its thumbnail's and anything else never reach the model. The
+ * results' titles (the pages' words) go in one external-content block (`imageTitles`), never as fields of their own.
  */
 export function shapeImageResults(
   output: unknown,
@@ -465,28 +490,46 @@ export function shapeImageResults(
   keep: (imageUrl: string, pageUrl: string) => string | undefined,
 ): void {
   if (!output || typeof output !== "object" || Array.isArray(output)) return;
+  const o = output as Record<string, unknown>;
+  if (!("images" in o)) return;
+  const byItem = new Map(hits.map((h) => [h.item, h]));
   const titles: string[] = [];
-  hits.forEach(({ item, imageUrl, pageUrl }, i) => {
-    const handle = keep(imageUrl, pageUrl);
+  const shaped: Record<string, unknown>[] = [];
+  for (const x of Array.isArray(o.images) ? o.images : []) {
+    const h = x && typeof x === "object" ? byItem.get(x as Record<string, unknown>) : undefined;
+    if (!h) continue;
+    const item = h.item;
+    const handle = typeof item.sourceId === "string" ? keep(h.imageUrl, h.pageUrl) : undefined;
+    const out: Record<string, unknown> = { link: h.pageUrl };
+    for (const k of IMAGE_RESULT_FIELDS) {
+      const v = item[k];
+      if (typeof v === "string" || typeof v === "number") out[k] = v;
+    }
+    if (handle) out.imageHandle = handle;
     const title = typeof item.title === "string" ? item.title.trim() : "";
-    if (title) titles.push(`[${handle ?? `#${i + 1}`}] ${cut(title, 200)}`);
-    delete item.title;
-    if (handle) item.imageHandle = handle;
-  });
-  const list = (output as Record<string, unknown>).images;
-  if (Array.isArray(list))
-    for (const x of list)
-      if (x && typeof x === "object") {
-        const o = x as Record<string, unknown>;
-        for (const k of ["imageUrl", "thumbnailUrl", "googleUrl", "thumbnail"]) delete o[k];
-        // A result without a usable page (not among `hits`): its title goes too (it was never framed).
-        if (typeof o.title === "string") delete o.title;
-      }
+    if (title) titles.push(`[${handle ?? `#${shaped.length + 1}`}] ${cut(title, 200)}`);
+    shaped.push(out);
+  }
+  o.images = shaped;
   if (titles.length)
-    (output as Record<string, unknown>).imageTitles = frameExternal({
-      source: "search:search-google:images",
-      content: titles.join("\n"),
-    });
+    o.imageTitles = frameExternal({ source: "search:search-google:images", content: titles.join("\n") });
+}
+
+/** The masking markers a value carries once a secret was taken out of it (skill output, known secrets). */
+const MASKS = ["[redacted]", "[숨김]"];
+/**
+ * Whether an address went through secret masking (#307 review): a skill's output reaches the server masked, so a
+ * picture address that carried a secret arrives with a marker in its place — refused (never requested), like one
+ * that still carries the secret itself.
+ */
+function masked(u: string): boolean {
+  let decoded = u;
+  try {
+    decoded = decodeURIComponent(u);
+  } catch {
+    // not decodable: judged as it is
+  }
+  return MASKS.some((m) => u.includes(m) || decoded.includes(m));
 }
 
 type Candidate = {
@@ -502,7 +545,8 @@ type Candidate = {
 type RunCandidates = {
   at: number;
   byHandle: Map<string, Candidate>;
-  byUrl: Map<string, string>;
+  /** `<picture>\n<page>` → handle: the same picture on another page is another candidate (its own source). */
+  byKey: Map<string, string>;
   off: () => void;
 };
 
@@ -587,34 +631,89 @@ export class WebImages {
     return this.readying;
   }
 
-  /**
-   * Whether this run may add web pictures (the tool is offered, candidates are kept): a decoder here that did not
-   * fail its check, an active account that is not a youth account (확정 3), and no skill scope (a scheduled run).
-   */
-  offered(scope: Pick<ToolScope, "userId" | "skills">): boolean {
-    if (scope.skills) return false;
-    const u = this.o.users.byId(scope.userId);
-    if (!u?.active || u.youth === true) return false;
+  /** Checks the decoder now (the tool is offered once this succeeded). */
+  async warm(): Promise<boolean> {
     const d = this.decoder();
-    if (!d) return false;
-    const s = this.readyState;
-    if (!s) void this.ensureReady(d);
-    return !s || s.ok || this.now() - s.at >= READY_RETRY_MS;
+    return d ? this.ensureReady(d) : false;
+  }
+
+  /** The account may add web pictures now: active and not a youth account (확정 3). */
+  private adult(userId: string): boolean {
+    const u = this.o.users.byId(userId);
+    return !!u?.active && u.youth !== true;
   }
 
   /**
-   * A candidate of the run (step 1): its handle, or undefined when the run may not add pictures, the address is
-   * refused (the URL check, or a known secret in it — never requested then) or the run has its candidates already.
-   * The same address again: the same handle.
+   * Whether this run may add web pictures (the tool is offered, candidates are kept): a decoder here whose check
+   * **succeeded** (until it does, or after a runtime failure, the tool is not offered — the check runs meanwhile), an
+   * active account that is not a youth account (확정 3), and no skill scope (a scheduled run).
    */
-  candidate(scope: ToolScope, c: { url: string; pageUrl: string }): string | undefined {
-    if (!this.offered(scope)) return undefined;
+  offered(scope: Pick<ToolScope, "userId" | "skills">): boolean {
+    if (scope.skills) return false;
+    if (!this.adult(scope.userId)) return false;
+    const d = this.decoder();
+    if (!d) return false;
+    const s = this.readyState;
+    if (!s || (!s.ok && this.now() - s.at >= READY_RETRY_MS)) void this.ensureReady(d);
+    return !!s?.ok;
+  }
+
+  private readonly asked = new Map<string, { at: number; yes: boolean }>();
+  /**
+   * Whether the run's user message asks for pictures (확정 2, `asksForPictures` — documented, simple): image search
+   * and `web_image_attach` only then; otherwise no candidate is kept either.
+   */
+  requested(scope: Pick<ToolScope, "runId" | "conversationId">): boolean {
+    const known = this.asked.get(scope.runId);
+    if (known) return known.yes;
+    let yes: boolean;
+    try {
+      const r = this.o.db.$client
+        .prepare(
+          `SELECT m.parts AS parts FROM runs r JOIN messages m ON m.id = r.user_message_id
+           WHERE r.id = ? AND r.conversation_id = ?`,
+        )
+        .get(scope.runId, scope.conversationId) as { parts: string } | undefined;
+      const parts = r ? (JSON.parse(r.parts) as { type?: unknown; text?: unknown }[]) : [];
+      const text = parts
+        .flatMap((p) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : []))
+        .join("\n");
+      yes = asksForPictures(text);
+    } catch {
+      yes = false;
+    }
+    const t = this.now();
+    this.asked.set(scope.runId, { at: t, yes });
+    if (this.asked.size > 500)
+      for (const [k, v] of this.asked) if (t - v.at > 6 * 3600_000) this.asked.delete(k);
+    return yes;
+  }
+
+  /**
+   * A candidate of the run (step 1): its handle, or undefined when the run may not add pictures (or its user did not
+   * ask for any), the address is refused — the URL check; a known secret in the address as written (`rawUrl`), in
+   * its absolute form or its parts; a masking marker in it (it carried a secret before the server saw it) — the page
+   * address is the picture itself or too long to keep, or the run has its candidates already. Nothing refused here is
+   * ever requested. The same picture of the same page again: the same handle.
+   */
+  candidate(
+    scope: ToolScope,
+    c: { url: string; rawUrl?: string | undefined; pageUrl: string },
+  ): string | undefined {
+    if (!this.offered(scope) || !this.requested(scope)) return undefined;
+    const raws = [c.url, ...(c.rawUrl !== undefined ? [c.rawUrl] : [])];
+    if (raws.some(masked)) return undefined;
     const checked = checkUrl(c.url);
     if (!checked.ok) return undefined;
     const url = checked.url.toString();
-    if (carriesSecret([c.url, ...urlTexts(url)])) return undefined;
+    if (masked(url) || carriesSecret([...raws, ...urlTexts(url)])) return undefined;
     const page = checkUrl(c.pageUrl);
     if (!page.ok) return undefined;
+    const pageUrl = page.url.toString();
+    // The page must be a page: never the picture's own address (it would be shown as the source link).
+    if (pageUrl === url) return undefined;
+    // What is stored and shown must fit (`FileFigure.pageUrl`), masked as it will be.
+    if (scrubKnown(pageUrl).length > WEB_IMAGE_LIMITS.pageUrlChars) return undefined;
     let run = this.candidates.get(scope.runId);
     if (!run) {
       const off = this.o.onStop(scope, () => this.forget(scope.runId));
@@ -623,15 +722,15 @@ export class WebImages {
         off();
         return undefined;
       }
-      run = { at: this.now(), byHandle: new Map(), byUrl: new Map(), off };
+      run = { at: this.now(), byHandle: new Map(), byKey: new Map(), off };
       this.candidates.set(scope.runId, run);
       this.bound();
     }
-    const known = run.byUrl.get(url);
+    const key = `${url}\n${pageUrl}`;
+    const known = run.byKey.get(key);
     if (known) return known;
     if (run.byHandle.size >= WEB_IMAGE_CHECKS.candidatesPerRun) return undefined;
     const handle = `w${run.byHandle.size + 1}`;
-    const pageUrl = page.url.toString();
     run.byHandle.set(handle, {
       handle,
       userId: scope.userId,
@@ -640,7 +739,7 @@ export class WebImages {
       pageUrl,
       site: cut(siteOfUrl(pageUrl), 200),
     });
-    run.byUrl.set(url, handle);
+    run.byKey.set(key, handle);
     return handle;
   }
 
@@ -650,7 +749,7 @@ export class WebImages {
     output: unknown,
     hits: { item: Record<string, unknown>; imageUrl: string; pageUrl: string }[],
   ): void {
-    shapeImageResults(output, hits, (url, pageUrl) => this.candidate(scope, { url, pageUrl }));
+    shapeImageResults(output, hits, (url, pageUrl) => this.candidate(scope, { url, rawUrl: url, pageUrl }));
   }
 
   /** A run's candidates and answers gone (its tokens were revoked: it ended). */
@@ -659,6 +758,7 @@ export class WebImages {
     run?.off();
     this.candidates.delete(runId);
     this.perRun.delete(runId);
+    this.asked.delete(runId);
     for (const k of [...this.done.keys()]) if (k.startsWith(`${runId}\n`)) this.done.delete(k);
   }
 
@@ -695,12 +795,12 @@ export class WebImages {
     const parsed = z.strictObject(WEB_IMAGE_ATTACH_TOOL.input).safeParse(raw);
     if (!parsed.success) return { ok: false, code: "web_bad_input" };
     const input = parsed.data as { image: string; caption: string };
-    if (!this.offered(scope)) {
-      const u = this.o.users.byId(scope.userId);
-      return u?.active && u.youth !== true && !scope.skills
+    if (!this.offered(scope))
+      return this.adult(scope.userId) && !scope.skills
         ? { ok: false, code: "web_image_unavailable" }
         : { ok: false, code: "web_not_allowed" };
-    }
+    // 확정 2: only when the user asked for pictures in this turn.
+    if (!this.requested(scope)) return { ok: false, code: "web_image_not_requested" };
     const decoder = this.decoder();
     const web = this.o.web();
     const files = this.o.files();
@@ -712,8 +812,9 @@ export class WebImages {
     if (!cand || cand.userId !== scope.userId || cand.conversationId !== scope.conversationId)
       return { ok: false, code: "web_image_none" };
     const key = `${scope.runId}\n${cand.handle}`;
+    // The same picture again: the same answer — masked again for secrets registered since it was made.
     const done = this.done.get(key);
-    if (done) return { ok: true, output: done };
+    if (done) return { ok: true, output: scrubKnownDeep(done, { tail: false }) };
     const pending = this.inflight.get(key);
     if (pending) return pending;
     // The answer's pictures and a place among the conversation's files — held before the first wait.
@@ -758,9 +859,17 @@ export class WebImages {
     // Checked again right before anything goes out (a secret registered since the candidate was taken).
     if (carriesSecret(urlTexts(cand.url))) return { ok: false, code: "web_secret_blocked" };
     if (!(await this.ensureReady(t.decoder))) return { ok: false, code: "web_image_unavailable" };
+    // Asked before every hop is requested, before the decode, and inside the file lock right before the store:
+    // the run still open and the account still an active adult (확정 3 — an account made a youth one meanwhile
+    // stores nothing).
     const alive = () => {
       try {
-        return this.o.alive(scope) && this.runOpen(scope) && this.candidates.has(scope.runId);
+        return (
+          this.o.alive(scope) &&
+          this.adult(scope.userId) &&
+          this.runOpen(scope) &&
+          this.candidates.has(scope.runId)
+        );
       } catch {
         return false;
       }
@@ -780,7 +889,14 @@ export class WebImages {
     } finally {
       off();
     }
-    if (!out.ok) return out;
+    if (!out.ok) {
+      // The decoder itself failed (not this picture): the tool is withdrawn until its check succeeds again.
+      if (out.code === "web_image_unavailable") {
+        this.readyState = undefined;
+        void this.ensureReady(t.decoder);
+      }
+      return out;
+    }
     if (!alive()) return { ok: false, code: "web_not_allowed" };
     const tmp = t.files.tempFile();
     let figure: number | undefined;
@@ -797,14 +913,18 @@ export class WebImages {
         sha256: crypto.createHash("sha256").update(out.bytes).digest("hex"),
         tmp,
         guard: alive,
-        commit: (row) =>
-          (figure = this.store.insert(row, {
+        commit: (row) => {
+          figure = this.store.insert(row, {
             caption: cut(caption.replace(/\s+/g, " ").trim(), WEB_IMAGE_LIMITS.captionChars),
             site: cand.site,
             pageUrl: cand.pageUrl,
             width: out.width,
             height: out.height,
-          })) !== undefined,
+          });
+          // What the answer's part will carry must be a valid one (else nothing is stored).
+          const stored = figure === undefined ? undefined : this.store.get(row.id);
+          return !!stored && FileFigure.safeParse(figureOf(stored)).success;
+        },
       });
     } catch (e) {
       if (e instanceof FileLimitError) return { ok: false, code: "web_image_file_limit" };

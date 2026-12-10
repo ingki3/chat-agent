@@ -624,29 +624,32 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 **켜지는 조건**
 - `web_image_attach` 도구는 다음을 모두 만족할 때만 run에 있다.
   - 웹 도구가 있다(§17.1).
-  - 이미지 디코더가 있다: `audio_transcribe`와 같은 ffmpeg(`AUDIO_FFMPEG`, 기본 `/opt/homebrew/bin/ffmpeg`, 옆에 ffprobe), macOS 샌드박스. 처음 쓸 때 64×48 PNG 하나를 같은 샌드박스에서 다시 만들어 보고, 실패하면 10분 동안 도구를 내놓지 않는다.
+  - 이미지 디코더가 있다: `audio_transcribe`와 같은 ffmpeg(`AUDIO_FFMPEG`, 기본 `/opt/homebrew/bin/ffmpeg`, 옆에 ffprobe), macOS 샌드박스. 서버가 뜰 때 64×48 PNG 하나를 같은 샌드박스에서 다시 만들어 보고, **성공한 뒤에만** 도구를 내놓는다. 실패하면 10분 뒤 다시 확인한다. 쓰는 중에 디코더 자체가 실패하면(그림 하나의 거부가 아니라) 도구를 거두고 확인을 다시 한다.
   - 활성 계정이고 **청소년 계정이 아니다**(확정 3).
   - 예약 실행(스킬 선택이 있는 run)이 아니다.
 - 디코더가 없거나 준비 확인에 실패하면 도구가 없고, `web_fetch`·이미지 검색 결과에도 이미지 핸들이 붙지 않는다. 글 답변은 그대로 된다.
-- 도구 설명은 "사용자가 사진·그림을 요청했을 때만, 답당 3장까지"라고 모델에게 말한다(확정 2). 서버는 답(실행)마다 3장을 넘기면 `web_image_limit`로 거부한다.
+- **사용자가 요청한 턴에만**(확정 2): 그 실행의 사용자 메시지에 `사진`·`이미지`·`그림`·`짤`이나 영어 단어 `photo(s)`·`image(s)`·`picture(s)`·`pic(s)`(낱말 단위)가 있을 때만이다(`asksForPictures`, 일부러 단순한 단어 검사). 아니면 후보(핸들)를 만들지 않고, `web_image_attach`는 `web_image_not_requested`, 이미지 검색(`type: "images"`)은 실행 전에 `skill_not_allowed`로 거부한다. 도구 설명도 같은 규칙을 모델에게 말한다.
+- 서버는 답(실행)마다 3장을 넘기면 `web_image_limit`로 거부한다.
 
 **이미지 출처(1단계)**
 - `web_fetch`로 이번 답에서 읽은 HTML 페이지의 대표 이미지: `og:image:secure_url` → `og:image` → `twitter:image` → `twitter:image:src` 중 처음 쓸 수 있는 하나(페이지당 1개). 결과에는 주소 대신 `imageHandle`(`w1`…)이 붙고, 페이지가 쓴 이미지 설명은 `external_content` 블록 안에만 들어간다.
-- `search-google`의 `type: "images"`(Serper `/images`): 각 결과의 이미지 주소는 서버가 갖고, 결과에서 `imageUrl`·`thumbnailUrl`을 빼고 `imageHandle`을 넣는다. 결과의 페이지(`link`)는 다른 검색 결과처럼 출처(`sourceId`)가 된다. 제목은 `imageTitles`(`external_content` 블록)로 옮긴다. 호출 예산은 기존과 같다(실행당 5회, 1회 = Serper 1 크레딧, 서버 허용 스위치·사용자별 스킬 목록도 그대로).
+- `search-google`의 `type: "images"`(Serper `/images`): 각 결과의 이미지 주소는 서버가 갖는다. 모델이 받는 `images`는 허용한 필드(`position`·`sourceId`·`link`·`source`·`domain`·`imageWidth`·`imageHeight`·`imageHandle`)로 새로 만든다. 결과의 페이지(`link`)는 다른 검색 결과처럼 출처(`sourceId`)가 된다. 단, **`link`가 이미지 자신이나 썸네일 주소와 같으면**(정규화해 비교) 독립된 페이지가 아니므로 출처로도, 결과로도 쓰지 않는다. 출처가 된 결과에만 핸들을 준다. 같은 그림이 두 페이지에 실리면 핸들도 둘이다(각자 출처). 제목은 `imageTitles`(`external_content` 블록)로 옮긴다. 청소년 계정·요청하지 않은 턴은 예산을 쓰기 전에 거부한다. 호출 예산은 기존과 같다(실행당 5회, 1회 = Serper 1 크레딧, 서버 허용 스위치·사용자별 스킬 목록도 그대로).
 - 후보(핸들↔주소)는 **서버 메모리에만, 그 실행 동안만** 있다. 실행이 끝나면 지워진다. 이전 답의 핸들은 쓸 수 없다(`web_image_none`).
 
 **가져오기와 검사**
-- 후보를 받을 때 주소를 서버 URL 검사(§17.3과 같은 규칙)와 송신 비밀 검사(`carriesSecret`, §40)로 본다. 걸리면 후보를 버린다(요청 0건).
+- 후보를 받을 때 주소를 서버 URL 검사(§17.3과 같은 규칙)와 송신 비밀 검사(`carriesSecret`, §40)로 본다. 페이지에 적힌 그대로의 주소와 절대 주소를 둘 다 본다. 스킬 출력은 서버에 오기 전에 비밀이 가려지므로, 가림 표시(`[redacted]`·`[숨김]`, 인코딩된 것 포함)가 든 주소도 버린다. 출처 페이지 주소가 저장 한도(2048자, 가린 뒤 기준)를 넘으면 버린다. 걸리면 후보를 버린다(요청 0건).
 - 첨부를 요청받으면 같은 검사를 다시 하고(뒤늦게 등록된 비밀 포함), 공개 주소만 통과시키는 웹 프록시로 가져온다. 리다이렉트는 홉마다 서버가 다시 검사한다(최대 5번, 모든 홉 합쳐 20초). 응답은 5 MiB(압축 전후)까지, 2xx만, 형식은 PNG·JPEG·WebP(형식 없음·`octet-stream`은 내용이 그 셋일 때만).
 - 바이트 검사: 서명이 그 형식이고 선언한 형식과 같다. 애니메이션(APNG·애니메이션 WebP)이 아니다. 모든 길이가 맞는다(구조 검사로 메타데이터 제거). 한 변 48~8192 px, 40 MP 이하, 가로세로 비 8:1 이하.
 - 디코드·재인코딩: 샌드박스 ffmpeg(네트워크 없음, 작업 폴더 `<DATA_DIR>/web-image-scratch/<uuid>/{in,out}`만, 15초, 512 MiB, 출력 파일 5 MiB). 첫 프레임만, 긴 변 1600 px 이하. JPEG는 JPEG로, PNG·WebP는 PNG로 새로 쓴다. 결과를 다시 검사한다. 저장·제공하는 것은 이 결과뿐이다. 작업 폴더는 호출이 끝나면, 남은 것은 서버 시작 때 지운다.
-- 실행을 멈추면 진행 중인 디코드는 바로 끊기고 아무것도 저장되지 않는다.
+- 실행을 멈추면 진행 중인 디코드는 바로 끊기고 아무것도 저장되지 않는다. 계정이 비활성·청소년으로 바뀌어도 같다: 홉마다, 디코드 뒤, 파일 잠금 안 저장 직전에 다시 확인한다.
+- 모델이 받는 것: 페이지 본문 전체와 이미지 설명은 알려진 비밀을 가린 **뒤에** 자르고, 웹 도구·첨부의 응답 전체를 모델에게 보내기 직전에 한 번 더 가린다. 같은 그림을 다시 부른 응답(저장해 둔 결과)도 돌려줄 때 다시 가린다.
 
 **저장**
 - 대화 파일 하나(`web-image-<UTC>.png|jpg`, 답 메시지에 연결)로 저장한다. 대화 파일 20자리 중 하나를 쓴다(`web_image_file_limit`).
 - 같은 트랜잭션에서 `web_images` 표(마이그레이션 0044)에 한 줄을 쓴다: 답 안 그림 번호, 캡션(모델이 쓴 말), 출처 페이지 주소, 표시 도메인(그 주소의 호스트), 크기. 원본 이미지 주소는 어디에도 저장하지 않는다. 캡션·도메인·페이지 주소는 쓸 때와 비밀 재가림 때 가려진다.
 - 이 줄이 **웹 이미지 표식**이다.
   - `image_generate`의 `referenceFileIds`에 넣으면 `media_reference_invalid`로 거부된다(확정 4). 외부 생성 모델로 다시 나가지 않는다.
+  - `doc_create`의 그림(`doc_image_unsupported`)과 `compose_video`의 입력(`compose_input_kind`)으로도 쓸 수 없다. 표식 없는 파생 파일(문서·영상)로 청소년 차단을 우회하지 못하게 하려는 것이다.
   - 포크한 사본도 표식·번호·캡션·출처를 그대로 가진다.
 - 파일이므로 대화 삭제·백업은 대화 파일과 같다(§21.1, §38).
 
@@ -655,12 +658,13 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 - 그림은 서버 사본(`/api/files/<id>/content?inline=1`, 같은 출처)만 불러온다. 브라우저는 이미지의 원래 사이트에 요청하지 않는다. CSP는 바꾸지 않았다.
 - 캡션은 글자로 그린다. 출처 링크는 서버가 확인한 페이지 주소, 표시는 그 도메인이다.
 - 그림만 있는 표식 문단은 인용 누락으로 세지 않는다.
-- **청소년 계정이 공유받은 답**(확정 3)에서는 웹 이미지 파일이 공유 범위에서 빠진다. 보기·내려받기·포크 복사가 모두 막히고(직접 주소도 403), 답에는 캡션과 출처 링크와 "이 계정에서는 웹에서 가져온 그림을 볼 수 없어요."가 나온다. 실시간 스트림도 같다.
+- **청소년 계정이 공유받은 답**(확정 3)에서는 웹 이미지 파일이 공유 범위에서 빠진다. 보기·내려받기·포크 복사가 모두 막히고(직접 주소도 403), 답에는 캡션과 출처 링크와 "이 계정에서는 웹에서 가져온 그림을 볼 수 없어요."가 나온다. 실시간 스트림도 같고, 열려 있는 스트림은 이벤트마다 현재 연령을 다시 본다.
+- 표식은 `[그림 N]`이나 괄호를 이스케이프한 `\[그림 N\]` 모두 같은 표식이다(본문 배치·아래 미리보기 생략·인용 누락 제외 모두).
 
 **로그·코드**
 - 로그에는 `web.finished`(도구 `web_image_attach`, `webCode`, 시간, ID)만 남는다. 주소·호스트·캡션은 남지 않는다.
-- 코드: `web_image_none`(이번 실행의 핸들이 아님), `web_image_limit`(답당 3장), `web_image_file_limit`(대화 파일 20개), `web_image_unavailable`(디코더 없음·준비 실패), 그 밖에 가져오기 코드(`web_blocked`·`web_http_error`·`web_too_large`·`web_unsupported_type`·`web_bad_content` …). 로그에만 남는 `web_secret_blocked`는 모델에게 `web_blocked`로 보인다.
-- 시험은 합성 이미지·가짜 인터넷(`test/helpers/web-fixture.ts`)·목 Serper만 쓴다. 실제 ffmpeg 디코드 시험은 ffmpeg가 있는 macOS에서만 돈다(`test/web-images.test.ts`).
+- 코드: `web_image_none`(이번 실행의 핸들이 아님), `web_image_not_requested`(이 턴에 사진·그림을 요청하지 않음), `web_image_limit`(답당 3장), `web_image_file_limit`(대화 파일 20개), `web_image_unavailable`(디코더 없음·준비 실패), 그 밖에 가져오기 코드(`web_blocked`·`web_http_error`·`web_too_large`·`web_unsupported_type`·`web_bad_content` …). 로그에만 남는 `web_secret_blocked`는 모델에게 `web_blocked`로 보인다.
+- 시험은 합성 이미지·가짜 인터넷(`test/helpers/web-fixture.ts`)·목 Serper만 쓴다. 실제 ffmpeg 디코드 시험은 ffmpeg가 있는 macOS에서만 돈다(`test/web-images.test.ts`). FakeRuntime(e2e) 서버는 등록된 합성 그림만 받는다: 다른 그림 작업은 네트워크 전에 실패하고, 대본 디코더는 등록된 바이트가 아니면 거부한다.
 
 ## 18. 아티팩트 (#27)
 방식과 근거는 `docs/decisions/isolation.md` "아티팩트 서빙 (#27)"에 있다.

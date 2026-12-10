@@ -423,12 +423,13 @@ export function figureMarkers(text: string): number[] {
   const out: number[] = [];
   for (const block of splitBlocks(text)) {
     if (!block.includes("[그림")) continue;
+    // Read as the screen reads it (`rehypeFigureMarks`): a paragraph whose only content is one text — escapes
+    // resolved (`\[그림 1\]` is the same text), a link or emphasis is not one.
     for (const n of parseBlock(block).children) {
-      if (n.type !== "paragraph") continue;
-      const s = startOf(n);
-      const e = endOf(n);
-      if (s === undefined || e === undefined) continue;
-      const k = figureNumber(block.slice(s, e));
+      if (n.type !== "paragraph" || n.children.length !== 1) continue;
+      const t = n.children[0]!;
+      if (t.type !== "text") continue;
+      const k = figureNumber(t.value);
       if (k !== undefined) out.push(k);
     }
   }

@@ -820,6 +820,8 @@ export class McpService {
             onStop: (scope, fn) => this.tokens.onRevoke(scope.runId, fn),
           })
         : undefined;
+    // The decoder's check starts now: the tool is offered once it succeeded (#307 review).
+    void this.webImages?.warm();
     this.tools = [
       ...(this.web
         ? [
@@ -1501,7 +1503,9 @@ export class McpService {
             ...(r.ok ? {} : { webCode: r.code }),
           });
           // The guard's refusal is told to the model as any refused address (#113): only the log says why.
-          return !r.ok && r.code === "web_secret_blocked" ? { ok: false, code: "web_blocked" } : r;
+          if (!r.ok) return r.code === "web_secret_blocked" ? { ok: false, code: "web_blocked" } : r;
+          // What the model gets, masked once more right before it goes (secrets registered meanwhile).
+          return { ok: true, output: scrubKnownDeep(r.output, { tail: false }) };
         }
         if (name === DOC_CREATE_TOOL.name) {
           const r = await this.callDocTool(input, scope);
@@ -1518,7 +1522,12 @@ export class McpService {
           });
           return r;
         }
-        const r = await this.callTool(toolByName.get(name), input, scope);
+        const called = await this.callTool(toolByName.get(name), input, scope);
+        // What the model gets (a page's excerpt and picture description, search results), masked once more right
+        // before it goes (#307 review: the boundary of the answer itself).
+        const r: SkillResult = called.ok
+          ? { ok: true, output: scrubKnownDeep(called.output, { tail: false }) }
+          : called;
         logEvent(this.opts.log, r.ok ? "info" : "warn", "web.finished", {
           userId: scope.userId,
           conversationId: scope.conversationId,
@@ -1527,7 +1536,7 @@ export class McpService {
           status: r.ok ? "ok" : "error",
           durationMs: now() - t0,
           // The guard's refusal is told to the model as an ordinary failure; only the log says why (#113).
-          ...(blockedByEgress(r) ? { webCode: "web_secret_blocked" } : r.ok ? {} : { webCode: r.code }),
+          ...(blockedByEgress(called) ? { webCode: "web_secret_blocked" } : r.ok ? {} : { webCode: r.code }),
         });
         return r;
       },
@@ -2057,6 +2066,14 @@ export class McpService {
     // The schema, then the wrapper's own argument rules (e.g. a code that does not fit the command).
     if (!parsed.success || !skill.args(parsed.data as Record<string, unknown>))
       return { ok: false, code: "skill_bad_input" };
+    // Image search (#307): only for a run that may add web pictures and whose user asked for pictures — refused
+    // before the run's budget is touched or anything runs (a youth account never pays for one, 확정 2·3).
+    if (
+      skill.imageHits &&
+      (parsed.data as { type?: unknown }).type === "images" &&
+      !(this.webImages?.offered(scope) && this.webImages.requested(scope))
+    )
+      return { ok: false, code: "skill_not_allowed" };
     // Each call is a process: cap them so one batch or one runtime cannot exhaust the machine.
     // A paid skill's calls per run are capped (#171); a call counts once it has a slot.
     const r = await this.withSlot(scope, () =>

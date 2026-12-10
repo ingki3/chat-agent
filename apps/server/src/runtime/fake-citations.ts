@@ -447,8 +447,11 @@ export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
         };
     }
     if (job.op === "image") {
+      // Only the registered synthetic pictures: any other picture job fails here, before any network (#307 review).
       const b = FIXTURE_IMAGES.get(job.url);
-      if (b) return { ok: true, finalUrl: job.url, status: 200, kind: "png", image: b.toString("base64") };
+      return b
+        ? { ok: true, finalUrl: job.url, status: 200, kind: "png", image: b.toString("base64") }
+        : { ok: false, code: "web_unreachable" };
     }
     if (job.op === "search") {
       const hits = FIXTURE_SEARCH[job.query];

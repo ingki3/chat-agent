@@ -47,6 +47,24 @@ describe("figure markers in an answer (#307)", () => {
     expect(html).not.toContain("[그림 1]");
   });
 
+  it("an escaped marker (`\\[그림 1\\]`) is the same marker for the body and for the preview under the answer", () => {
+    const text = "설명이에요.\n\n\\[그림 1\\]";
+    expect(imgSources(render(text, [one]))).toEqual([`/api/files/${one.fileId}/content?inline=1`]);
+    const under = renderToStaticMarkup(
+      createElement(Parts, {
+        parts: [
+          { type: "text", text },
+          { type: "file_ref", fileId: one.fileId, figure: one.figure },
+        ],
+        visual: true,
+      }),
+    );
+    // Placed by its (escaped) marker: drawn once at most (in the text, once its markdown has loaded), never again
+    // under the answer.
+    expect(imgSources(under).length).toBeLessThanOrEqual(1);
+    expect(under.split('data-testid="web-figure"').length - 1).toBeLessThanOrEqual(1);
+  });
+
   it("only the answer's own numbers, only standalone paragraphs; never an outside address", () => {
     // Another number: text.
     const other = render("[그림 2]", [one]);
@@ -88,8 +106,9 @@ describe("Parts with a web picture (#307)", () => {
 
   it("placed by its marker: not drawn again under the answer; without a marker: drawn under it as a figure", () => {
     const placed = draw([{ type: "text", text: "설명이에요.\n\n[그림 1]" }, ref]);
-    // (The text's markdown loads lazily: the figure is drawn there — the part itself draws nothing.)
-    expect(placed).not.toContain("web-figure-image");
+    // The figure is drawn in the text (once its markdown has loaded) — the part itself draws nothing.
+    expect(placed.split('data-testid="web-figure-image"').length - 1).toBeLessThanOrEqual(1);
+    expect(placed.split('data-testid="web-figure"').length - 1).toBeLessThanOrEqual(1);
     expect(placed).not.toContain("file-ref-image");
     const under = draw([{ type: "text", text: "설명이에요." }, ref]);
     expect(imgSources(under)).toEqual([`/api/files/${ref.fileId}/content?inline=1`]);

@@ -212,6 +212,7 @@ export const WEB_CODES = set([
   "web_image_none",
   "web_image_limit",
   "web_image_file_limit",
+  "web_image_not_requested",
 ]);
 
 /** Outcomes of `cite` and `sources_list` (#25): a citation status or why nothing was registered. */

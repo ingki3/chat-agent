@@ -1127,6 +1127,19 @@ describe("compose_video: the call and the queue", () => {
       code: "compose_input_kind",
     });
     expect(await t.call(scope, { clips: [{ fileId: audio }] })).toMatchObject({ code: "compose_input_kind" });
+    // A web picture's copy (#307, `web_images`): never an input (the video would carry it past the mark).
+    // (A run of its own: this one's calls are used up above.)
+    const fresh = await t.scopeOf();
+    const web = await t.putFile(fresh, inputsOrFake().png, "png");
+    t.db.$client
+      .prepare(
+        "INSERT INTO web_images (file_id, figure, caption, site, page_url, width, height, created_at) VALUES (?, 1, 'c', 'example.org', 'https://example.org/', 8, 8, 0)",
+      )
+      .run(web);
+    expect(await t.call(fresh, { clips: [{ fileId: web, durationSec: 1 }] })).toMatchObject({
+      code: "compose_input_kind",
+      hint: expect.stringContaining("from the web"),
+    });
     expect(await t.call(scope, { clips: [] })).toMatchObject({
       code: "compose_invalid_timeline",
       hint: expect.stringContaining("clips"),

@@ -445,7 +445,7 @@ const MAX_IMAGE_URL = 2048;
 /**
  * The page's representative picture (#307): the first usable one of `og:image:secure_url`, `og:image`,
  * `twitter:image`, `twitter:image:src` — absolute (against the page's final address), http(s), no credentials, at
- * most 2048 characters — and its description (`og:image:alt` / `twitter:image:alt`, 200 characters). Undefined when
+ * most 2048 characters — and its description (`og:image:alt` / `twitter:image:alt`). Undefined when
  * there is none. Only its address is read here: the server decides whether it is ever fetched.
  * @param {string} html @param {URL} url
  */
@@ -478,7 +478,9 @@ export function pageImage(html, url) {
     )
       .replace(/\s+/g, " ")
       .trim();
-    return { url: href, ...(alt ? { alt: Array.from(alt).slice(0, 200).join("") } : {}) };
+    // The address as the page wrote it goes along (`raw`: the server checks it too, #307 review). The description is
+    // cut generously here: the server masks known secrets in it first, then cuts it to its shown length.
+    return { url: href, raw, ...(alt ? { alt: Array.from(alt).slice(0, 1000).join("") } : {}) };
   }
   return undefined;
 }
