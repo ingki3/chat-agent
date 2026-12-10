@@ -2013,6 +2013,107 @@ describe("review r11 (#307)", () => {
   });
 });
 
+describe("review r12 (#307)", () => {
+  it("Serper: a page holding a picture spelled another way (percent-encoded or not, port, case) is no source", async () => {
+    let answer: unknown = {};
+    const t = await start({ serper: () => answer });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const search = t.steps([
+      { call: "skill_search-google", input: { query: "산", type: "images" } },
+      { call: "sources_list", input: {} },
+      { text: "끝" },
+    ]);
+    const encoded = "https://img.test/%ED%92%8D%EA%B2%BD.jpg";
+    const plain = "https://img.test/풍경.jpg";
+    const cases: [string, string][] = [
+      // The picture percent-encoded, the page's query value holding it in Korean (once decoded).
+      [encoded, `https://page.test/v?u=${encodeURIComponent(plain)}`],
+      [encoded, `https://page.test/v?a=1&u=${encodeURIComponent("img.test/풍경.jpg")}`],
+      // The reverse: the picture in Korean, the page holding it percent-encoded.
+      [plain, `https://page.test/v?u=${encodeURIComponent(encoded)}`],
+      [plain, `https://page.test/v?u=${encodeURIComponent("https://IMG.test:443/%ED%92%8D%EA%B2%BD.jpg")}`],
+      [encoded, `https://page.test/v#u=${encodeURIComponent("//img.test/./풍경.jpg")}`],
+      // An address written unencoded in the page's path.
+      [encoded, "https://page.test/proxy/https://IMG.test:443/a/../풍경.jpg"],
+    ];
+    for (const [imageUrl, link] of cases) {
+      answer = { images: [{ title: "A", imageUrl, link }] };
+      const r = await t.send(c.id, search);
+      expect(r.outputs[0], link).toEqual({ images: [] });
+    }
+    expect(
+      t.db.$client.prepare("SELECT count(*) AS n FROM sources WHERE conversation_id = ?").get(c.id),
+    ).toEqual({ n: 0 });
+  });
+
+  it("a dirty first spelling of a picture does not hide a clean later one (one handle)", async () => {
+    const base = new URL("https://news.test/a.html");
+    expect(
+      pageImages(
+        `<meta property="og:image" content="/cover.png#[redacted]"><meta property="og:image" content="/cover.png">`,
+        base,
+      ).map((i) => i.raw),
+    ).toEqual(["/cover.png#[redacted]", "/cover.png"]);
+    // Further spellings take no slot; at most four of one picture, the same spelling once.
+    const spelled = Array.from(
+      { length: 6 },
+      (_, i) => `<meta property="og:image" content="/a.png#${i}">`,
+    ).join("");
+    const others = Array.from(
+      { length: 6 },
+      (_, i) => `<meta property="og:image" content="/p${i}.png">`,
+    ).join("");
+    expect(
+      pageImages(`${spelled}<meta property="og:image" content="/a.png#0">${others}`, base).map((i) => i.raw),
+    ).toEqual([
+      "/a.png#0",
+      "/a.png#1",
+      "/a.png#2",
+      "/a.png#3",
+      "/p0.png",
+      "/p1.png",
+      "/p2.png",
+      "/p3.png",
+      "/p4.png",
+    ]);
+
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    fx.routes.set("/spelled", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: `<!doctype html><html><head><title>기사</title><meta property="og:image" content="/one.png#[redacted]"><meta property="og:image" content="/one.png"></head><body><article><p>${"글이에요. ".repeat(40)}</p></article></body></html>`,
+    });
+    const t2 = await start({ fixture: fx });
+    const c = t2.app.conversations!.create(t2.f.users.owner.id);
+    const r = await t2.send(
+      c.id,
+      t2.steps([{ call: "web_fetch", input: { url: "http://public.test/spelled" } }, { text: "끝" }]),
+    );
+    expect((r.outputs[0] as { imageHandle?: string }).imageHandle).toBe("w1");
+  });
+
+  it("raw-text end tags end only at HTML whitespace, / or >; comments end as HTML ends them", () => {
+    const base = new URL("https://news.test/a.html");
+    const real = `<meta property="og:image" content="/cover.png">`;
+    const example = `<meta property='og:image' content='/example.png'>`;
+    for (const name of ["style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "script"])
+      for (const space of ["\u00a0", "\u2003", "\u3000", "\u000b"])
+        expect(
+          pageImages(`<${name}>a </${name}${space}${example} b</${name}>${real}`, base).map((i) => i.raw),
+          `${name} U+${space.charCodeAt(0).toString(16)}`,
+        ).toEqual(["/cover.png"]);
+    // Ends of comments: `--!>`, the abrupt `<!-->` and `<!--->`.
+    expect(pageImages(`<!-- a --!>${real}`, base).map((i) => i.raw)).toEqual(["/cover.png"]);
+    expect(pageImages(`<!-->${real}`, base).map((i) => i.raw)).toEqual(["/cover.png"]);
+    expect(pageImages(`<!--->${real}`, base).map((i) => i.raw)).toEqual(["/cover.png"]);
+    // Names in ASCII case only; values trimmed of HTML whitespace only.
+    expect(pageImages(`<META PROPERTY="OG:IMAGE" CONTENT=" /cover.png\n">`, base).map((i) => i.raw)).toEqual([
+      "/cover.png",
+    ]);
+    expect(pageImages(`<meta property="og:image\u00a0" content="/x.png">`, base)).toEqual([]);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------- real ffmpeg
 
 const realTools =

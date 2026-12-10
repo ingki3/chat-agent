@@ -283,9 +283,22 @@ function pictureKey(v: unknown): string | undefined {
 }
 
 /**
+ * A URL-shaped text as the request it names, without its scheme (`host/path?query`): absolute, scheme-relative or
+ * scheme-less (`host/path`, read as https). Undefined when it names none. Both sides of the picture comparison are
+ * also compared in this form (review r12: `…/풍경.jpg` and `…/%ED%92%8D%EA%B2%BD.jpg` are one request).
+ */
+function addressKey(v: string): string | undefined {
+  const t = v.trim();
+  if (!t || /\s/.test(t)) return undefined;
+  const key = pictureKey(t) ?? (/^[a-z][a-z0-9+.-]*:/i.test(t) ? undefined : requestKey(`https://${t}`));
+  return key?.replace(/^https?:\/\//i, "");
+}
+
+/**
  * The forms of picture addresses a page link must not hold: every raw value as written — whether or not it is a
  * usable address (review r10: a scheme-relative `//host/path` of a result that gets no handle still counts) — plus,
- * when it normalizes, as a request asks for it; each also without its scheme. No length minimum (review r9).
+ * when it normalizes, as a request asks for it (with and without its scheme — review r12); each also without its
+ * scheme. No length minimum (review r9).
  */
 function pictureForms(values: unknown[]): string[] {
   return [
@@ -294,7 +307,8 @@ function pictureForms(values: unknown[]): string[] {
         .flatMap((v) => {
           if (typeof v !== "string") return [];
           const key = pictureKey(v);
-          return key ? [v.trim(), key] : [v.trim()];
+          const bare = addressKey(v);
+          return [v.trim(), ...(key ? [key] : []), ...(bare ? [bare] : [])];
         })
         .flatMap((v) => [v, v.replace(/^(https?:)?\/\//i, "")])
         .filter((v) => v.length > 0),
@@ -303,9 +317,39 @@ function pictureForms(values: unknown[]): string[] {
 }
 
 /**
+ * The pieces of an address read on their own: the whole, its path segments, its query and fragment, every query
+ * name and value (split at `&` and `;`, the value after its first `=` — a URL inside stays whole), and every piece
+ * between separators.
+ */
+function addressPieces(f: string): string[] {
+  const out = [f, ...f.split(/[/?&=#;]/)];
+  const hash = f.indexOf("#");
+  const q = f.indexOf("?");
+  const body = hash >= 0 ? f.slice(0, hash) : f;
+  if (hash >= 0) out.push(f.slice(hash + 1));
+  const parts = [
+    q >= 0 && (hash < 0 || q < hash) ? body.slice(q + 1) : "",
+    hash >= 0 ? f.slice(hash + 1) : "",
+  ];
+  if (q >= 0 && (hash < 0 || q < hash)) out.push(...body.slice(0, q).split("/"));
+  for (const part of parts)
+    if (part) {
+      out.push(part);
+      for (const pair of part.split(/[&;]/)) {
+        const eq = pair.indexOf("=");
+        out.push(pair);
+        if (eq >= 0) out.push(pair.slice(0, eq), pair.slice(eq + 1));
+      }
+    }
+  return out;
+}
+
+/**
  * Whether a page link holds one of these picture forms — as written or percent-decoded (twice), any case. The whole
- * address and each of its pieces (path segments, query names and values) are decoded on their own (review r11), and
- * a piece that cannot be decoded counts as holding one: such a page is never a source (fail closed).
+ * address and each of its pieces (`addressPieces`) are decoded on their own (review r11), and a piece that cannot
+ * be decoded counts as holding one: such a page is never a source (fail closed). Every URL-shaped form is compared
+ * as the request it names too (`addressKey`, review r12) — a percent-encoded and a plain spelling of one picture
+ * match.
  */
 function holdsPicture(link: string, pageKey: string, pictures: readonly string[]): boolean {
   if (!pictures.length) return false;
@@ -314,20 +358,28 @@ function holdsPicture(link: string, pageKey: string, pictures: readonly string[]
   for (let i = 0; i < 2; i++) {
     const found: string[] = [];
     for (const f of next)
-      for (const piece of [f, ...f.split(/[/?&=#;]/)]) {
+      for (const piece of addressPieces(f)) {
         let d: string;
         try {
           d = decodeURIComponent(piece);
         } catch {
           return true;
         }
-        if (!forms.has(d)) {
-          forms.add(d);
-          found.push(d);
-        }
+        for (const v of [piece, d])
+          if (!forms.has(v)) {
+            forms.add(v);
+            found.push(v);
+          }
       }
     next = found;
   }
+  // Each form as a request, and every address inside it as one too (from each `scheme://` or `//` to the end — an
+  // address written unencoded in a path or a value: `/proxy/https://IMG.test:443/a.jpg`).
+  for (const f of [...forms])
+    for (const m of [{ index: 0 }, ...f.matchAll(/(?:https?:)?\/\//gi)]) {
+      const key = addressKey(f.slice(m.index));
+      if (key) forms.add(key);
+    }
   const low = [...forms].map((f) => f.toLowerCase());
   return pictures.some((v) => low.some((f) => f.includes(v.toLowerCase())));
 }

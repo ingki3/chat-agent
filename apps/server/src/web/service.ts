@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import net from "node:net";
 import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
-import type { SearchHit } from "@agentlee/mcp-tools/skills";
+import { requestKey, type SearchHit } from "@agentlee/mcp-tools/skills";
 import { WEB_WORKER_DIR, WEB_WORKER_ENTRY } from "@agentlee/mcp-tools/web";
 import { defuseExternal, frameExternal, sourceTypeOf } from "@agentlee/shared";
 import { EgressService, isPrivateName } from "../isolation/egress.js";
@@ -324,9 +324,32 @@ function hitOf(x: unknown): SearchHit[] {
  * The picture addresses a page declared (worker.mjs `pageImages`: each candidate's address as written and resolved),
  * in the forms a text could spell them — with and without the scheme. At most the worker's bound.
  */
+/** Distinct pictures (requests) of a page and spellings of each the server reads (worker.mjs `pageImages`). */
+const PAGE_IMAGES = 6;
+const PICTURE_SPELLINGS = 4;
+
+/**
+ * A page's picture candidates as the worker hands them over, bounded the same way: at most `PAGE_IMAGES` distinct
+ * requests (`requestKey`), each in at most `PICTURE_SPELLINGS` spellings — a further spelling of one takes no slot
+ * (review r12: a dirty first spelling does not hide a clean later one).
+ */
+function pageCandidates(images: unknown): unknown[] {
+  const out: unknown[] = [];
+  const spellings = new Map<string, number>();
+  for (const c of Array.isArray(images) ? images.slice(0, PAGE_IMAGES * PICTURE_SPELLINGS) : []) {
+    const key = c && typeof c === "object" ? requestKey((c as { url?: unknown }).url) : undefined;
+    if (!key) continue;
+    const n = spellings.get(key) ?? 0;
+    if ((n === 0 && spellings.size >= PAGE_IMAGES) || n >= PICTURE_SPELLINGS) continue;
+    spellings.set(key, n + 1);
+    out.push(c);
+  }
+  return out;
+}
+
 function pictureAddresses(images: unknown): string[] {
   const out = new Set<string>();
-  for (const c of (Array.isArray(images) ? images : []).slice(0, 12) as { url?: unknown; raw?: unknown }[])
+  for (const c of pageCandidates(images) as { url?: unknown; raw?: unknown }[])
     for (const v of [c?.url, c?.raw])
       if (typeof v === "string" && v.trim()) {
         const t = v.trim();
@@ -656,7 +679,7 @@ export class WebService {
     // Its candidates in priority order (worker.mjs `pageImages`): the first that passes the server's checks. The
     // model gets only its handle — no description (#307 replan RZ1: the page's words could spell the address).
     type PageImage = { url?: unknown; raw?: unknown };
-    const list = (Array.isArray(r.images) ? (r.images as unknown[]) : []).slice(0, 6) as PageImage[];
+    const list = pageCandidates(r.images) as PageImage[];
     // A page re-read in the run keeps the picture first adopted for it — even when it names none now (review r9).
     const pinned = pdf ? undefined : this.opts.pinnedPageImage?.(scope, row.finalUrl ?? row.url);
     let imageHandle: string | undefined = pinned || undefined;

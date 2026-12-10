@@ -444,8 +444,13 @@ export function htmlToText(fragment) {
 /** Longest address of a page's picture we keep (the server's `MAX_URL`). */
 const MAX_IMAGE_URL = 2048;
 
-/** Candidates of a page's representative picture handed to the server at most (in order). */
+/** Distinct pictures (requests) of a page's representative picture handed to the server at most (in order). */
 export const MAX_PAGE_IMAGES = 6;
+/**
+ * Spellings of one picture handed over at most (review r12): the server judges each as written, so a dirty first
+ * spelling (`/cover.png#[redacted]`) does not hide a clean later one of the same request — without taking a slot.
+ */
+export const MAX_PICTURE_SPELLINGS = 4;
 
 /** Numeric references in 0x80–0x9F the HTML standard maps as windows-1252 (the "character reference code" table). */
 const C1 = new Map([
@@ -515,12 +520,56 @@ const INERT = new Set(["template", "noscript"]);
 /** Tags read at most (a bound on one page's work). */
 const MAX_TAGS = 200_000;
 
-/** `<script` or `</script` (`end`) at `j`, followed by space, `/` or `>` — any case. */
-function scriptTagAt(html, j, end) {
-  const t = end ? "</script" : "<script";
-  if (html.slice(j, j + t.length).toLowerCase() !== t) return false;
+/** HTML's ASCII whitespace (tab, LF, FF, CR, space) — never U+00A0 or other Unicode spaces (review r12). */
+const isHtmlSpace = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+
+/** ASCII lower case, as HTML compares tag and attribute names (no Unicode case mapping: `K` U+212A is not `k`). */
+const asciiLower = (v) => v.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+
+/** A value without leading and trailing HTML ASCII whitespace. */
+const htmlTrim = (v) => v.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+
+/**
+ * Whether the end tag `</name` (or with `start`, the start tag `<name`) is at `j`: the name in any ASCII case, then
+ * HTML ASCII whitespace, `/` or `>` — the boundary of every raw-text element's end tag (review r12).
+ */
+function tagAt(html, j, name, start = false) {
+  const t = start ? `<${name}` : `</${name}`;
+  if (asciiLower(html.slice(j, j + t.length)) !== t) return false;
   const c = html[j + t.length];
-  return c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "/" || c === ">";
+  return isHtmlSpace(c) || c === "/" || c === ">";
+}
+
+/** Where a comment starting at `i` (`<!--`) ends: after `-->`, `--!>`, or the abrupt `<!-->` / `<!--->`. */
+function commentEnd(html, i) {
+  if (html.startsWith(">", i + 4)) return i + 5;
+  if (html.startsWith("->", i + 4)) return i + 6;
+  const a = html.indexOf("-->", i + 4);
+  const b = html.indexOf("--!>", i + 4);
+  if (a < 0 && b < 0) return html.length;
+  return a >= 0 && (b < 0 || a < b) ? a + 3 : b + 4;
+}
+
+/** Where the text of a raw-text element `name` starting at `i` ends: its end tag, or the end of the document. */
+function rawTextEnd(html, i, name, xhtml) {
+  const n = html.length;
+  for (let j = html.indexOf("<", i); j >= 0 && j < n; j = html.indexOf("<", j + 1)) {
+    // XHTML: a CDATA section or a comment inside is text — an end tag spelled there does not end it (review r10).
+    if (xhtml && html.startsWith("<![CDATA[", j)) {
+      const e = html.indexOf("]]>", j + 9);
+      if (e < 0) return n;
+      j = e + 2;
+      continue;
+    }
+    if (xhtml && html.startsWith("<!--", j)) {
+      const e = html.indexOf("-->", j + 4);
+      if (e < 0) return n;
+      j = e + 2;
+      continue;
+    }
+    if (tagAt(html, j, name)) return j;
+  }
+  return n;
 }
 
 /**
@@ -546,7 +595,7 @@ function scriptEnd(html, i) {
           j += 4;
           continue;
         }
-        if (scriptTagAt(html, j, true)) return j;
+        if (tagAt(html, j, "script")) return j;
       }
       j++;
       continue;
@@ -564,13 +613,13 @@ function scriptEnd(html, i) {
     }
     dashes = 0;
     if (c === "<") {
-      if (state === 1 && scriptTagAt(html, j, true)) return j;
-      if (state === 1 && scriptTagAt(html, j, false)) {
+      if (state === 1 && tagAt(html, j, "script")) return j;
+      if (state === 1 && tagAt(html, j, "script", true)) {
         state = 2;
         j += 7;
         continue;
       }
-      if (state === 2 && scriptTagAt(html, j, true)) {
+      if (state === 2 && tagAt(html, j, "script")) {
         state = 1;
         j += 8;
         continue;
@@ -597,14 +646,13 @@ export function liveMetaTags(html, xhtml = false) {
   /** Depth of foreign content (`svg`, `math`): a CDATA section there is text up to its `]]>`. */
   let foreign = 0;
   let tags = 0;
-  const isSpace = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+  const isSpace = isHtmlSpace;
   while (i < n && tags < MAX_TAGS) {
     const lt = html.indexOf("<", i);
     if (lt < 0) break;
     i = lt;
     if (html.startsWith("<!--", i)) {
-      const e = html.indexOf("-->", i + 4);
-      i = e < 0 ? n : e + 3;
+      i = commentEnd(html, i);
       continue;
     }
     if ((foreign > 0 || xhtml) && html.startsWith("<![CDATA[", i)) {
@@ -626,7 +674,7 @@ export function liveMetaTags(html, xhtml = false) {
     tags++;
     let name = "";
     while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") name += html[j++];
-    name = name.toLowerCase();
+    name = asciiLower(name);
     // Attributes, quoted or not, up to the tag's own `>` (a `>` inside quotes is part of a value).
     const attrs = {};
     let selfClosing = false;
@@ -653,7 +701,7 @@ export function liveMetaTags(html, xhtml = false) {
           while (j < n && !isSpace(html[j]) && html[j] !== ">") av += html[j++];
         }
       }
-      an = an.toLowerCase();
+      an = asciiLower(an);
       if (an && !(an in attrs)) attrs[an] = decodeAttribute(av);
     }
     i = j < n ? j + 1 : n;
@@ -672,21 +720,9 @@ export function liveMetaTags(html, xhtml = false) {
       continue;
     }
     if (RAW_TEXT.has(name) && !inForeign && !(xhtml && selfClosing)) {
-      // Only its own end tag (`</script` followed by space, `/` or `>`) ends it — in XHTML not one inside a CDATA
-      // section or a comment, which are text there (review r10).
-      const re = new RegExp(`</${name}(?=[\\s/>])${xhtml ? "|<!\\[CDATA\\[|<!--" : ""}`, "ig");
-      re.lastIndex = i;
-      let m;
-      while ((m = re.exec(html)) && m[0][1] === "!") {
-        const close = m[0] === "<!--" ? "-->" : "]]>";
-        const e = html.indexOf(close, m.index + m[0].length);
-        if (e < 0) {
-          m = null;
-          break;
-        }
-        re.lastIndex = e + close.length;
-      }
-      i = m ? m.index : n;
+      // Only its own end tag (`</name` then HTML whitespace, `/` or `>`) ends it — in XHTML not one inside a CDATA
+      // section or a comment, which are text there (review r10·r12).
+      i = rawTextEnd(html, i, name, xhtml);
       continue;
     }
     if (INERT.has(name) && !selfClosing) {
@@ -705,8 +741,8 @@ export function liveMetaTags(html, xhtml = false) {
 function metaContents(metas, attr, value) {
   const out = [];
   for (const m of metas) {
-    if ((m[attr] ?? "").trim().toLowerCase() !== value) continue;
-    if (typeof m.content === "string") out.push(m.content.trim());
+    if (asciiLower(htmlTrim(m[attr] ?? "")) !== value) continue;
+    if (typeof m.content === "string") out.push(htmlTrim(m.content));
   }
   return out;
 }
@@ -716,7 +752,8 @@ function metaContents(metas, attr, value) {
  * `og:image`, then `twitter:image`, `twitter:image:src` (a page may repeat one; the first may be unusable) — each
  * absolute (against the page's final address), http(s), no credentials, at most 2048 characters, with the address as
  * the page wrote it (`raw`: the server checks it too; one longer than 2048 characters is no candidate). No
- * description: the model writes the caption (#307 replan RZ1). At most `MAX_PAGE_IMAGES`, no address twice. The
+ * description: the model writes the caption (#307 replan RZ1). At most `MAX_PAGE_IMAGES` distinct requests (the page itself is none), each in at most
+ * `MAX_PICTURE_SPELLINGS` spellings (the same spelling once). The
  * server takes the first that passes its own checks; nothing is fetched here.
  * @param {string} html @param {URL} url
  */
@@ -732,11 +769,11 @@ export function pageImages(html, url, xhtml = false) {
   // Only live <meta> elements, by their exact attribute names (review r7·r8: `liveMetaTags`).
   const metas = liveMetaTags(html, xhtml);
   const out = [];
-  const seen = new Set();
+  /** Request → its spellings handed over. */
+  const spellings = new Map();
   const pageKey = `${url.protocol}//${url.host}${url.pathname}${url.search}`;
   for (const [attr, key] of keys)
     for (const raw of metaContents(metas, attr, key)) {
-      if (out.length >= MAX_PAGE_IMAGES) return out;
       // The address as written is judged by the server: one too long to keep whole is not a candidate.
       if (!raw || raw.length > MAX_IMAGE_URL) continue;
       let u;
@@ -751,8 +788,17 @@ export function pageImages(html, url, xhtml = false) {
       // The request it makes (as the server's `requestKey`: no fragment, no empty "?"): the page itself
       // (`#section`, `?`) is no candidate, and one request is one candidate — before the slots are counted (r11).
       const key = `${u.protocol}//${u.host}${u.pathname}${u.search}`;
-      if (href.length > MAX_IMAGE_URL || key === pageKey || seen.has(key)) continue;
-      seen.add(key);
+      if (href.length > MAX_IMAGE_URL || key === pageKey) continue;
+      // Slots count distinct requests; each further spelling of one is handed over too (the server judges each as
+      // written — review r12), up to `MAX_PICTURE_SPELLINGS`, the same spelling once.
+      const known = spellings.get(key);
+      if (!known) {
+        if (spellings.size >= MAX_PAGE_IMAGES) continue;
+        spellings.set(key, new Set([raw]));
+      } else {
+        if (known.size >= MAX_PICTURE_SPELLINGS || known.has(raw)) continue;
+        known.add(raw);
+      }
       out.push({ url: href, raw });
     }
   return out;
