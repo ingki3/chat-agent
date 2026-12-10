@@ -18,6 +18,9 @@ import { isCancelledError, type QueryClient } from "@tanstack/react-query";
  */
 export type RoundKind = "resume" | "continuous";
 
+/** What a round's read is told: its number, and whether it is still the current round of a screen still there. */
+export type RoundRead = { n: number; current: () => boolean };
+
 export type RoundState<T> = {
   /** What `data` holds may be shown: this round's own answer, or (a continuous round on its way) the last one. */
   confirmed: boolean;
@@ -44,15 +47,22 @@ export class Rounds<T> {
   /** A continuous round was asked for while one ran: started right after it settles. */
   private followUp = false;
   private key: unknown;
+  /** The screen is gone: no read waits for anything any more. */
+  private disposed = false;
   /** The kind of the current round. */
   private kind: RoundKind = "resume";
   constructor(
-    private fetch: (round: { n: number }) => Promise<T>,
+    private fetch: (round: RoundRead) => Promise<T>,
     private readonly changed: () => void = () => {},
   ) {}
 
+  /** The screen is gone. */
+  dispose(): void {
+    this.disposed = true;
+  }
+
   /** The read of the next rounds (the screen hands in its current one). */
-  use(fetch: (round: { n: number }) => Promise<T>): void {
+  use(fetch: (round: RoundRead) => Promise<T>): void {
     this.fetch = fetch;
   }
 
@@ -80,7 +90,7 @@ export class Rounds<T> {
     this.changed();
     let p: Promise<T>;
     try {
-      p = this.fetch({ n });
+      p = this.fetch({ n, current: () => !this.disposed && n === this.n });
     } catch (error) {
       p = Promise.reject(error);
     }
@@ -194,7 +204,7 @@ export function backIntoView(
 
 /** Rounds of `fetch`, started by the screen's triggers; `el`: scrolled back into view starts one too. */
 export function useRounds<T>(
-  fetch: (round: { n: number }) => Promise<T>,
+  fetch: (round: RoundRead) => Promise<T>,
   opts: { enabled?: boolean; el?: React.RefObject<Element | null>; key?: unknown } = {},
 ): RoundState<T> & { next: (kind?: RoundKind) => void } {
   const on = opts.enabled ?? true;
@@ -204,6 +214,7 @@ export function useRounds<T>(
   useEffect(() => {
     rounds.use(fetch);
   });
+  useEffect(() => () => rounds.dispose(), [rounds]);
   const { tick, hold } = useContext(RecheckTick);
   // Mount, a new key (another artifact or version): a resume round — and until it is in, nothing read for the key
   // before shows, from the very first render with the new key (`state(key)` compares it).
@@ -274,20 +285,23 @@ export function useRounds<T>(
  * A round's read of a cached query (#306 review: the artifact page's detail). `join`: the round may take the read the
  * screen itself started as it mounted (one read on a cold cache, not two) — only when no read was on its way before
  * the screen mounted, which could carry what was true before a rescrub. Otherwise the read on its way is cancelled (that
- * query only, `exact`) and a fresh one sent. A read cancelled meanwhile by another refetch of the same query (started
- * in this round too) is waited for, or read again.
+ * query only, `exact`) and a fresh one sent. A read cancelled meanwhile by another refetch of the same query (a run's
+ * new version, a share's reset — started in this round too) is replaced by that refetch: the round waits for it, as
+ * many times as that happens, while it is still the current round of a screen still there (`current`). Each wait is
+ * on the replacing request itself — never a loop of its own.
  */
 export async function readFresh<T>(
   qc: QueryClient,
   queryKey: readonly unknown[],
   queryFn: () => Promise<T>,
   join: boolean,
+  current: () => boolean = () => true,
 ): Promise<T> {
   if (!join) await qc.cancelQueries({ queryKey, exact: true });
-  for (let k = 0; ; k++)
+  for (;;)
     try {
       return await qc.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false });
     } catch (e) {
-      if (!isCancelledError(e) || k >= 3) throw e;
+      if (!isCancelledError(e) || !current()) throw e;
     }
 }

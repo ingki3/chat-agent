@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
@@ -430,5 +430,55 @@ describe("the artifact page's first read of the detail (#306 review)", () => {
     expect(reads2).toBe(1);
     qc.clear();
     qc2.clear();
+  });
+});
+
+describe("a round's read replaced again and again by refetches (#306 review)", () => {
+  it("six invalidations before the first answer: the round waits each time and the last success shows", async () => {
+    const qc = new QueryClient();
+    const key = ["artifact", "a9"];
+    let calls = 0;
+    const pending: ((v: { title: string }) => void)[] = [];
+    const read = () => {
+      const k = ++calls;
+      return new Promise<{ title: string }>((resolve) => {
+        pending.push(resolve);
+        void k;
+      });
+    };
+    // A detail already cached (a refetch cancels a read on its way only then), the page's own detail query (its
+    // observer starts the mount read), and the first round joining it.
+    qc.setQueryData(key, { title: "캐시의 제목" });
+    const page = new QueryObserver(qc, { queryKey: key, queryFn: read, staleTime: 0, retry: false });
+    const stop = page.subscribe(() => {});
+    const r = new Rounds<{ title: string }>(({ current }) => readFresh(qc, key, read, true, current));
+    r.next("resume", "a9:1");
+    await new Promise((res) => setTimeout(res, 0));
+    // A run followed on the page invalidates the detail on each new version: every one cancels the read on its way.
+    for (let i = 0; i < 6; i++) {
+      void qc.invalidateQueries({ queryKey: key, exact: true });
+      await new Promise((res) => setTimeout(res, 0));
+    }
+    expect(calls).toBe(7);
+    expect(r.state("a9:1").confirmed).toBe(false); // still waiting, not given up
+    pending.at(-1)!({ title: "마지막 제목" });
+    await new Promise((res) => setTimeout(res, 0));
+    await new Promise((res) => setTimeout(res, 0));
+    expect(r.state("a9:1")).toMatchObject({ confirmed: true, data: { title: "마지막 제목" } });
+    stop();
+    qc.clear();
+  });
+
+  it("a read whose round is no longer current, or whose screen is gone, stops waiting", async () => {
+    const qc = new QueryClient();
+    const key = ["artifact", "a10"];
+    let live = true;
+    const read = () => new Promise<{ title: string }>(() => {});
+    const p = readFresh(qc, key, read, true, () => live).catch((e: unknown) => e);
+    await new Promise((res) => setTimeout(res, 0));
+    live = false;
+    await qc.cancelQueries({ queryKey: key, exact: true });
+    expect(await p).toBeInstanceOf(Error);
+    qc.clear();
   });
 });

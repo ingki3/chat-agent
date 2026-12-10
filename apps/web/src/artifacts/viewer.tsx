@@ -273,7 +273,7 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
   const check = useRounds(
     // The first round joins the read this page starts as it mounts (one read, not two) unless one was on its way
     // before; any later round cancels a read on its way and reads again.
-    ({ n }) => readFresh(qc, key, () => artifacts.get(id), n === 1 && !readBeforeMount),
+    ({ n, current }) => readFresh(qc, key, () => artifacts.get(id), n === 1 && !readBeforeMount, current),
     // Confirmed for this artifact **and version**: another version is a resume round, and nothing confirmed for the
     // one before shows for it, from its first render on (#306 review).
     // An explicit pin (`?v=N`) is the key from the first round on: no round for an unknown version first.
