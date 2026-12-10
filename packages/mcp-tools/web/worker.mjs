@@ -596,13 +596,26 @@ export function liveMetaTags(html, xhtml = false) {
       if ((name === "svg" || name === "math") && foreign > 0) foreign--;
       continue;
     }
+    // Inside SVG/MathML an element is foreign: `title`, `style`, `script` there are no raw-text elements, and a
+    // self-closing one (`<title/>`) is empty (review r10).
+    const inForeign = foreign > 0;
     if ((name === "svg" || name === "math") && !selfClosing) foreign++;
     // XHTML: `<script …/>` is an empty element — nothing after it is its text.
-    if (RAW_TEXT.has(name) && !(xhtml && selfClosing)) {
-      // Only its own end tag (`</script` followed by space, `/` or `>`) ends it.
-      const re = new RegExp(`</${name}(?=[\\s/>])`, "ig");
+    if (RAW_TEXT.has(name) && !inForeign && !(xhtml && selfClosing)) {
+      // Only its own end tag (`</script` followed by space, `/` or `>`) ends it — in XHTML not one inside a CDATA
+      // section or a comment, which are text there (review r10).
+      const re = new RegExp(`</${name}(?=[\\s/>])${xhtml ? "|<!\\[CDATA\\[|<!--" : ""}`, "ig");
       re.lastIndex = i;
-      const m = re.exec(html);
+      let m;
+      while ((m = re.exec(html)) && m[0][1] === "!") {
+        const close = m[0] === "<!--" ? "-->" : "]]>";
+        const e = html.indexOf(close, m.index + m[0].length);
+        if (e < 0) {
+          m = null;
+          break;
+        }
+        re.lastIndex = e + close.length;
+      }
       i = m ? m.index : n;
       continue;
     }
@@ -615,11 +628,13 @@ export function liveMetaTags(html, xhtml = false) {
   return out;
 }
 
-/** The `content` of every live `<meta>` whose attribute `attr` (exactly) is `value` (any case), in document order. */
-function metaContents(metas, attr, value, max) {
+/**
+ * The `content` of every live `<meta>` whose attribute `attr` (exactly) is `value` (any case), in document order —
+ * all of them (bounded by the tokenizer's tag cap): candidates are counted only once they pass (review r10).
+ */
+function metaContents(metas, attr, value) {
   const out = [];
   for (const m of metas) {
-    if (out.length >= max) break;
     if ((m[attr] ?? "").trim().toLowerCase() !== value) continue;
     if (typeof m.content === "string") out.push(m.content.trim());
   }
@@ -649,7 +664,7 @@ export function pageImages(html, url, xhtml = false) {
   const out = [];
   const seen = new Set();
   for (const [attr, key] of keys)
-    for (const raw of metaContents(metas, attr, key, MAX_PAGE_IMAGES * 2)) {
+    for (const raw of metaContents(metas, attr, key)) {
       if (out.length >= MAX_PAGE_IMAGES) return out;
       // The address as written is judged by the server: one too long to keep whole is not a candidate.
       if (!raw || raw.length > MAX_IMAGE_URL) continue;

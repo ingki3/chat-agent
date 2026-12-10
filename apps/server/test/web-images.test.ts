@@ -1897,6 +1897,72 @@ describe("review r9 (#307)", () => {
   });
 });
 
+describe("review r10 (#307)", () => {
+  it("Serper: a page holding another result's scheme-relative picture or thumbnail is dropped", async () => {
+    let answer: unknown = {};
+    const t = await start({ serper: () => answer });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    answer = {
+      images: [
+        // Scheme-relative addresses: these results get no handle, yet their addresses still count.
+        {
+          title: "A",
+          imageUrl: "https://img.test/a.jpg",
+          thumbnailUrl: "//thumb.test/x.jpg",
+          link: "https://page.test/a",
+        },
+        { title: "B", imageUrl: "//orig.test/o.jpg", link: "https://page.test/b" },
+        // Pages holding them.
+        { title: "C", imageUrl: "https://img.test/c.jpg", link: "https://page.test/c?t=thumb.test/x.jpg" },
+        { title: "D", imageUrl: "https://img.test/d.jpg", link: "https://page.test/d?u=//orig.test/o.jpg" },
+        {
+          title: "E",
+          imageUrl: "https://img.test/e.jpg",
+          link: "https://page.test/e?u=https%3A%2F%2Forig.test%2Fo.jpg",
+        },
+      ],
+    };
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "skill_search-google", input: { query: "산", type: "images" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    expect(r.outputs[0]).toEqual({ images: [] });
+    expect(
+      t.db.$client.prepare("SELECT count(*) AS n FROM sources WHERE conversation_id = ?").get(c.id),
+    ).toEqual({ n: 0 });
+  });
+
+  it("the tokenizer: an empty SVG title in a template, a CDATA end tag text in an XHTML script", () => {
+    const base = new URL("https://news.test/a.html");
+    expect(
+      pageImages(
+        `<template><svg><title/></svg></template><meta property="og:image" content="/cover.png">`,
+        base,
+      ).map((i) => i.raw),
+    ).toEqual(["/cover.png"]);
+    expect(
+      pageImages(
+        `<script><![CDATA[ var s = "</script><meta property='og:image' content='/example.png'>"; ]]></script>` +
+          `<meta property="og:image" content="/cover.png"/>`,
+        base,
+        true,
+      ).map((i) => i.raw),
+    ).toEqual(["/cover.png"]);
+  });
+
+  it("empty candidates do not count: twelve empty og:image then a valid one", () => {
+    const base = new URL("https://news.test/a.html");
+    const empty = `<meta property="og:image" content="">`.repeat(12);
+    expect(
+      pageImages(`${empty}<meta property="og:image" content="/real.png">`, base).map((i) => i.raw),
+    ).toEqual(["/real.png"]);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------- real ffmpeg
 
 const realTools =

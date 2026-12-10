@@ -275,19 +275,28 @@ function plainAddress(v: unknown): boolean {
   }
 }
 
+/** A picture address as a request asks for it: absolute, or scheme-relative (`//host/path`) read as https. */
+function pictureKey(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const t = v.trim();
+  return requestKey(t) ?? (t.startsWith("//") ? requestKey(`https:${t}`) : undefined);
+}
+
 /**
- * The forms of picture addresses a page link must not hold: as written, as a request asks for it, and both without
- * their scheme — every one of a valid absolute address, whatever its length (review r9: a short address too).
+ * The forms of picture addresses a page link must not hold: every raw value as written — whether or not it is a
+ * usable address (review r10: a scheme-relative `//host/path` of a result that gets no handle still counts) — plus,
+ * when it normalizes, as a request asks for it; each also without its scheme. No length minimum (review r9).
  */
 function pictureForms(values: unknown[]): string[] {
   return [
     ...new Set(
       values
         .flatMap((v) => {
-          const key = requestKey(v);
-          return key && typeof v === "string" ? [v.trim(), key] : [];
+          if (typeof v !== "string") return [];
+          const key = pictureKey(v);
+          return key ? [v.trim(), key] : [v.trim()];
         })
-        .flatMap((v) => [v, v.replace(/^https?:\/\//i, "")])
+        .flatMap((v) => [v, v.replace(/^(https?:)?\/\//i, "")])
         .filter((v) => v.length > 0),
     ),
   ];
@@ -455,7 +464,7 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
       list.flatMap((item: unknown) => {
         if (!item || typeof item !== "object") return [];
         const x = item as Record<string, unknown>;
-        return [requestKey(x.imageUrl), requestKey(x.thumbnailUrl)].filter((k): k is string => !!k);
+        return [pictureKey(x.imageUrl), pictureKey(x.thumbnailUrl)].filter((k): k is string => !!k);
       }),
     );
     return list
