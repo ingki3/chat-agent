@@ -540,14 +540,18 @@ function tagAt(html, j, name, start = false) {
   return isHtmlSpace(c) || c === "/" || c === ">";
 }
 
-/** Where a comment starting at `i` (`<!--`) ends: after `-->`, `--!>`, or the abrupt `<!-->` / `<!--->`. */
+/**
+ * Where a comment starting at `i` (`<!--`) ends: after the first of `-->` and `--!>`, or the abrupt `<!-->` /
+ * `<!--->` — one forward scan, stopping at whichever comes first (review r13: linear in the document).
+ */
 function commentEnd(html, i) {
   if (html.startsWith(">", i + 4)) return i + 5;
   if (html.startsWith("->", i + 4)) return i + 6;
-  const a = html.indexOf("-->", i + 4);
-  const b = html.indexOf("--!>", i + 4);
-  if (a < 0 && b < 0) return html.length;
-  return a >= 0 && (b < 0 || a < b) ? a + 3 : b + 4;
+  for (let j = html.indexOf("--", i + 4); j >= 0; j = html.indexOf("--", j + 1)) {
+    if (html[j + 2] === ">") return j + 3;
+    if (html[j + 2] === "!" && html[j + 3] === ">") return j + 4;
+  }
+  return html.length;
 }
 
 /** Where the text of a raw-text element `name` starting at `i` ends: its end tag, or the end of the document. */

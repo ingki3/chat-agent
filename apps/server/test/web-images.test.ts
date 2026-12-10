@@ -2114,6 +2114,57 @@ describe("review r12 (#307)", () => {
   });
 });
 
+describe("review r13 (#307)", () => {
+  it("Serper: a viewer holding a picture with a space (form `+`, literal or %20) is no source; a too long page none", async () => {
+    let answer: unknown = {};
+    const t = await start({ serper: () => answer });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const search = t.steps([
+      { call: "skill_search-google", input: { query: "산", type: "images" } },
+      { call: "sources_list", input: {} },
+      { text: "끝" },
+    ]);
+    const original = "https://img.test/my%20photo.jpg";
+    for (const link of [
+      "https://viewer.test/v?u=https://img.test/my+photo.jpg",
+      "https://viewer.test/v?u=https%3A%2F%2Fimg.test%2Fmy+photo.jpg",
+      // Decoded, the value holds a literal space.
+      "https://viewer.test/v?u=https%3A%2F%2Fimg.test%2Fmy%20photo.jpg",
+    ]) {
+      answer = { images: [{ title: "A", imageUrl: original, link }] };
+      const r = await t.send(c.id, search);
+      expect(r.outputs[0], link).toEqual({ images: [] });
+    }
+    // A page address over 2048 characters is refused; its picture still counts against the other results.
+    answer = {
+      images: [
+        {
+          title: "Long",
+          imageUrl: "https://img.test/long.jpg",
+          link: `https://page.test/${"a".repeat(2100)}`,
+        },
+        { title: "B", imageUrl: "https://img.test/b.jpg", link: "https://page.test/b?u=img.test/long.jpg" },
+      ],
+    };
+    const long = await t.send(c.id, search);
+    expect(long.outputs[0]).toEqual({ images: [] });
+    expect(
+      t.db.$client.prepare("SELECT count(*) AS n FROM sources WHERE conversation_id = ?").get(c.id),
+    ).toEqual({ n: 0 });
+  });
+
+  it("many ordinary comments are read in linear time", () => {
+    const base = new URL("https://news.test/a.html");
+    const page = (n: number) =>
+      `${Array.from({ length: n }, (_, i) => `<!-- item ${i} --><li>항목 ${i}</li>`).join("")}<meta property="og:image" content="/cover.png">`;
+    const html = page(10_000);
+    const start = performance.now();
+    expect(pageImages(html, base).map((i) => i.raw)).toEqual(["/cover.png"]);
+    // Linear: a few milliseconds; a second search to the end per comment took seconds here.
+    expect(performance.now() - start).toBeLessThan(400);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------- real ffmpeg
 
 const realTools =

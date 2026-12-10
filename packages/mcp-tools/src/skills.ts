@@ -289,7 +289,8 @@ function pictureKey(v: unknown): string | undefined {
  */
 function addressKey(v: string): string | undefined {
   const t = v.trim();
-  if (!t || /\s/.test(t)) return undefined;
+  if (!t) return undefined;
+  // Spaces inside (a decoded `my photo.jpg`) are encoded by the URL serialization, not a reason to skip (r13).
   const key = pictureKey(t) ?? (/^[a-z][a-z0-9+.-]*:/i.test(t) ? undefined : requestKey(`https://${t}`));
   return key?.replace(/^https?:\/\//i, "");
 }
@@ -360,12 +361,15 @@ function holdsPicture(link: string, pageKey: string, pictures: readonly string[]
     for (const f of next)
       for (const piece of addressPieces(f)) {
         let d: string;
+        let form: string;
         try {
           d = decodeURIComponent(piece);
+          // As a form value too (application/x-www-form-urlencoded: `+` is a space — review r13).
+          form = decodeURIComponent(piece.replace(/\+/g, " "));
         } catch {
           return true;
         }
-        for (const v of [piece, d])
+        for (const v of [piece, d, form])
           if (!forms.has(v)) {
             forms.add(v);
             found.push(v);
@@ -395,6 +399,9 @@ export function imageResultOf(
   x: Record<string, unknown>,
   pictures: readonly string[] = pictureForms([x.imageUrl, x.thumbnailUrl]),
 ): { pageUrl: string; imageUrl?: string; thumbnailUrl?: string } | undefined {
+  // A page address longer than a source keeps is no page — refused before it is parsed or split (review r13); its
+  // picture and thumbnail still count in the whole answer's comparison (`pictures` is built by the caller).
+  if (typeof x.link !== "string" || x.link.length > SERPER_PAGE_LINK_MAX) return undefined;
   if (!plainAddress(x.link)) return undefined;
   if (x.imageUrl !== undefined && !plainAddress(x.imageUrl)) return undefined;
   if (
@@ -414,6 +421,9 @@ export function imageResultOf(
   if (holdsPicture(String(x.link), pageUrl, pictures)) return undefined;
   return { pageUrl, ...(imageUrl ? { imageUrl } : {}), ...(thumbnailUrl ? { thumbnailUrl } : {}) };
 }
+
+/** Longest page address of an image result (the server's `WEB_IMAGE_LIMITS.pageUrlChars`). */
+export const SERPER_PAGE_LINK_MAX = 2048;
 
 /**
  * Image results one search-google answer may hold at all (review r9): more is no answer we take (none of its results
