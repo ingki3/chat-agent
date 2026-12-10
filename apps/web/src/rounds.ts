@@ -155,14 +155,15 @@ export const countingFetch =
 
 /**
  * Bumps a frame's generation when what it shows changes as confirmed (#306 review: the version's content hash and its
- * title, compared here in memory — nothing of them goes into the frame's address). 0 until first confirmed: no frame
- * is made from an unconfirmed (cached) value.
+ * title, compared here in memory — nothing of them goes into the frame's address). 0 while the signature shown is not
+ * the confirmed one (before the first confirmation, another version waiting for its check): no frame is made from an
+ * unconfirmed (cached) value, and none that the confirmation would replace right away.
  */
 export function useGeneration(signature: string, confirmed: boolean): number {
   const [st, setSt] = useState<Generation>({ signature: "", generation: 0 });
   const next = nextGeneration(st, signature, confirmed);
   if (next !== st) setSt(next);
-  return next.generation;
+  return next.signature === signature ? next.generation : 0;
 }
 
 export type Generation = { signature: string; generation: number };
