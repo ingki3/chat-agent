@@ -302,20 +302,33 @@ function pictureForms(values: unknown[]): string[] {
   ];
 }
 
-/** Whether a page link holds one of these picture forms — as written or percent-decoded (twice), any case. */
+/**
+ * Whether a page link holds one of these picture forms — as written or percent-decoded (twice), any case. The whole
+ * address and each of its pieces (path segments, query names and values) are decoded on their own (review r11), and
+ * a piece that cannot be decoded counts as holding one: such a page is never a source (fail closed).
+ */
 function holdsPicture(link: string, pageKey: string, pictures: readonly string[]): boolean {
   if (!pictures.length) return false;
-  const forms = [link, pageKey];
-  for (let i = 0; i < 2; i++)
-    for (const f of [...forms]) {
-      try {
-        const d = decodeURIComponent(f);
-        if (!forms.includes(d)) forms.push(d);
-      } catch {
-        // not decodable: judged as it is
+  const forms = new Set([link, pageKey]);
+  let next = [link, pageKey];
+  for (let i = 0; i < 2; i++) {
+    const found: string[] = [];
+    for (const f of next)
+      for (const piece of [f, ...f.split(/[/?&=#;]/)]) {
+        let d: string;
+        try {
+          d = decodeURIComponent(piece);
+        } catch {
+          return true;
+        }
+        if (!forms.has(d)) {
+          forms.add(d);
+          found.push(d);
+        }
       }
-    }
-  const low = forms.map((f) => f.toLowerCase());
+    next = found;
+  }
+  const low = [...forms].map((f) => f.toLowerCase());
   return pictures.some((v) => low.some((f) => f.includes(v.toLowerCase())));
 }
 

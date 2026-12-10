@@ -1963,6 +1963,56 @@ describe("review r10 (#307)", () => {
   });
 });
 
+describe("review r11 (#307)", () => {
+  it("Serper: a page address with a value that cannot be decoded is no source (fail closed)", async () => {
+    const t = await start({
+      serper: () => ({
+        images: [
+          {
+            title: "A",
+            imageUrl: "https://img.test/a.jpg",
+            // One bad value, another holding the picture percent-encoded.
+            link: "https://page.test/p?a=%zz&u=https%3A%2F%2Fimg.test%2Fa.jpg",
+          },
+        ],
+      }),
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "skill_search-google", input: { query: "산", type: "images" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    expect(r.outputs[0]).toEqual({ images: [] });
+    expect(
+      t.db.$client.prepare("SELECT count(*) AS n FROM sources WHERE conversation_id = ?").get(c.id),
+    ).toEqual({ n: 0 });
+  });
+
+  it("the tokenizer: an end tag in a double-escaped script is text; the page's own fragments take no slot", () => {
+    const base = new URL("https://news.test/a.html");
+    expect(
+      pageImages(
+        `<script>var s = '<!--<script>x()</script><meta property="og:image" content="/example.png">-->';</script>` +
+          `<meta property="og:image" content="/cover.png">`,
+        base,
+      ).map((i) => i.raw),
+    ).toEqual(["/cover.png"]);
+    const own = Array.from({ length: 6 }, (_, i) => `<meta property="og:image" content="#section${i}">`).join(
+      "",
+    );
+    expect(
+      pageImages(
+        `${own}<meta property="og:image" content="?"><meta property="og:image" content="/cover.png">`,
+        base,
+      ).map((i) => i.raw),
+    ).toEqual(["/cover.png"]);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------- real ffmpeg
 
 const realTools =

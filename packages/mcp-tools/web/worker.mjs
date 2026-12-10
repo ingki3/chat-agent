@@ -515,6 +515,72 @@ const INERT = new Set(["template", "noscript"]);
 /** Tags read at most (a bound on one page's work). */
 const MAX_TAGS = 200_000;
 
+/** `<script` or `</script` (`end`) at `j`, followed by space, `/` or `>` — any case. */
+function scriptTagAt(html, j, end) {
+  const t = end ? "</script" : "<script";
+  if (html.slice(j, j + t.length).toLowerCase() !== t) return false;
+  const c = html[j + t.length];
+  return c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "/" || c === ">";
+}
+
+/**
+ * Where the text of an HTML `<script>` element starting at `i` ends: the index of its end tag, or the end of the
+ * document. The HTML tokenizer's script data states (review r11): after `<!--` the text is escaped; there `<script`
+ * starts the double-escaped state, where `</script>` only goes back to escaped; `-->` returns to plain script data.
+ * Only a `</script` in plain or escaped script data ends the element.
+ */
+function scriptEnd(html, i) {
+  const n = html.length;
+  /** 0 script data, 1 escaped, 2 double escaped. */
+  let state = 0;
+  /** Consecutive "-" just before (escaped states). */
+  let dashes = 0;
+  let j = i;
+  while (j < n) {
+    const c = html[j];
+    if (state === 0) {
+      if (c === "<") {
+        if (html.startsWith("<!--", j)) {
+          state = 1;
+          dashes = 2;
+          j += 4;
+          continue;
+        }
+        if (scriptTagAt(html, j, true)) return j;
+      }
+      j++;
+      continue;
+    }
+    if (c === "-") {
+      dashes++;
+      j++;
+      continue;
+    }
+    if (c === ">" && dashes >= 2) {
+      state = 0;
+      dashes = 0;
+      j++;
+      continue;
+    }
+    dashes = 0;
+    if (c === "<") {
+      if (state === 1 && scriptTagAt(html, j, true)) return j;
+      if (state === 1 && scriptTagAt(html, j, false)) {
+        state = 2;
+        j += 7;
+        continue;
+      }
+      if (state === 2 && scriptTagAt(html, j, true)) {
+        state = 1;
+        j += 8;
+        continue;
+      }
+    }
+    j++;
+  }
+  return n;
+}
+
 /**
  * The live `<meta>` elements of an HTML page (#307 review r8), each as its attributes (names lower case, exact —
  * `data-property` is not `property`; values with entities decoded), in document order. A small tokenizer, no
@@ -601,6 +667,10 @@ export function liveMetaTags(html, xhtml = false) {
     const inForeign = foreign > 0;
     if ((name === "svg" || name === "math") && !selfClosing) foreign++;
     // XHTML: `<script …/>` is an empty element — nothing after it is its text.
+    if (name === "script" && !inForeign && !xhtml) {
+      i = scriptEnd(html, i);
+      continue;
+    }
     if (RAW_TEXT.has(name) && !inForeign && !(xhtml && selfClosing)) {
       // Only its own end tag (`</script` followed by space, `/` or `>`) ends it — in XHTML not one inside a CDATA
       // section or a comment, which are text there (review r10).
@@ -663,6 +733,7 @@ export function pageImages(html, url, xhtml = false) {
   const metas = liveMetaTags(html, xhtml);
   const out = [];
   const seen = new Set();
+  const pageKey = `${url.protocol}//${url.host}${url.pathname}${url.search}`;
   for (const [attr, key] of keys)
     for (const raw of metaContents(metas, attr, key)) {
       if (out.length >= MAX_PAGE_IMAGES) return out;
@@ -677,8 +748,11 @@ export function pageImages(html, url, xhtml = false) {
       if (u.protocol !== "http:" && u.protocol !== "https:") continue;
       if (u.username || u.password) continue;
       const href = u.toString();
-      if (href.length > MAX_IMAGE_URL || seen.has(href)) continue;
-      seen.add(href);
+      // The request it makes (as the server's `requestKey`: no fragment, no empty "?"): the page itself
+      // (`#section`, `?`) is no candidate, and one request is one candidate — before the slots are counted (r11).
+      const key = `${u.protocol}//${u.host}${u.pathname}${u.search}`;
+      if (href.length > MAX_IMAGE_URL || key === pageKey || seen.has(key)) continue;
+      seen.add(key);
       out.push({ url: href, raw });
     }
   return out;
