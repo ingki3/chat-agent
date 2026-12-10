@@ -1284,13 +1284,17 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
           return { id: f.id, name: f.name, ...(w ? { figure: figureOf(w) } : {}) };
         });
       },
+      // Never a web picture's copy (#307): no text source, so not in a fresh session's "uploaded files" either — the
+      // same rule as the file tools (`FileTools`).
       contextFiles: (conversationId) =>
-        (app.files?.list(conversationId) ?? []).map((f) => ({
-          id: f.id,
-          name: f.name,
-          kind: f.kind,
-          messageId: f.messageId,
-        })),
+        (app.files?.list(conversationId) ?? [])
+          .filter((f) => !app.files!.isWebImage(f.id))
+          .map((f) => ({
+            id: f.id,
+            name: f.name,
+            kind: f.kind,
+            messageId: f.messageId,
+          })),
       // The conversation's sources for the cited-source references (#53): only ids `cite` knows, with whether their
       // text is stored.
       contextSources: (conversationId, ids) => sources.citable(conversationId, ids),

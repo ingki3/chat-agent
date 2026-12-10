@@ -17,7 +17,8 @@ import { missingUnits } from "../src/citations/checker.js";
 import { speechTools } from "../src/media/speech-audio.js";
 import { knownSecrets, scrubKnownDeep } from "../src/secrets/known.js";
 import { WEB_CODES as LOGGABLE_WEB_CODES } from "../src/observability/policy.js";
-import { WEB_CODES } from "../src/web/service.js";
+import { WEB_CODES, WebService } from "../src/web/service.js";
+import { SourceStore } from "../src/web/sources.js";
 import {
   checkOutput,
   checkSource,
@@ -251,12 +252,12 @@ describe("checks of a fetched picture (#307)", () => {
     expect(SEARCH_GOOGLE_SKILL.searchHits!(output)).toEqual([]);
     const hits = SEARCH_GOOGLE_SKILL.imageHits!(output);
     expect(hits.map((h) => h.imageUrl)).toEqual(["https://img.test/a.jpg", "https://img.test/e.jpg"]);
-    shapeImageResults(output, hits, (h) =>
+    const shaped = shapeImageResults(hits, (h) =>
       h.imageUrl.endsWith("a.jpg") ? { handle: "w1", domain: "page.test" } : undefined,
     );
     // Only what the server decided: the handle, the position, the page's host, the size. Nothing the provider wrote.
-    expect(output.images).toEqual([{ imageHandle: "w1", domain: "page.test" }]);
-    const text = JSON.stringify(output);
+    expect(shaped).toEqual([{ imageHandle: "w1", domain: "page.test" }]);
+    const text = JSON.stringify(shaped);
     for (const gone of ["img.test", "gstatic", "t.test", "google.com", "other.jpg", "산", "page.test/a"])
       expect(text).not.toContain(gone);
     expect(SEARCH_GOOGLE_SKILL.input.type!.safeParse("images").success).toBe(true);
@@ -318,7 +319,7 @@ const script = (input: { text: string }): FakeStep[] => {
   const t = typedText(input.text).trim();
   if (t.startsWith("/named ")) return NAMED.get(t.slice(7)) ?? [{ text: "없음" }];
   if (t.startsWith("/steps ")) return JSON.parse(t.slice(7).split("\n")[0]!) as FakeStep[];
-  if (t.startsWith("/cite image 사진 보여줘")) {
+  if (t.startsWith("/cite image")) {
     const sc = CITATION_SCENARIOS.image;
     return [...sc.calls.map((c) => ({ call: c.tool, input: c.input })), { text: sc.answer }];
   }
@@ -1028,7 +1029,22 @@ describe("review round 2 (#307)", () => {
           },
           // The raw address carried a secret in a segment that normalizing removes: refused by the executor.
           { title: "비밀", imageUrl: `https://img.test/x/${secret}/../c.jpg`, link: "https://page.test/c" },
+          // A viewer page whose own address holds the picture's (as written or encoded): not a page of its own.
+          {
+            title: "뷰어",
+            imageUrl: "https://img.test/d.jpg",
+            link: "https://view.test/v?u=https://img.test/d.jpg",
+          },
+          {
+            title: "뷰어2",
+            imageUrl: "https://img.test/e.jpg",
+            link: `https://view.test/v?u=${encodeURIComponent("https://img.test/e.jpg")}`,
+          },
         ],
+        // Anything else the provider sends at the top never reaches the model (review r4).
+        searchParameters: { q: "https://img.test/b.jpg" },
+        organic: [{ title: "t", link: "https://img.test/b.jpg" }],
+        credits: 1,
       }),
     });
     const c = t.app.conversations!.create(t.f.users.owner.id);
@@ -1037,7 +1053,9 @@ describe("review round 2 (#307)", () => {
       t.steps([{ call: "skill_search-google", input: { query: "산", type: "images" } }, { text: "끝" }]),
     );
     const out = r.outputs[0] as { images: Record<string, unknown>[] };
+    expect(Object.keys(out)).toEqual(["images"]);
     const text = JSON.stringify(out);
+    expect(text).not.toContain("view.test");
     expect(text).not.toContain("img.test");
     expect(text).not.toContain("provider-made-id");
     // Only the eligible, accepted result — with the server's facts only.
@@ -1260,6 +1278,161 @@ describe("replan RZ3·RZ4 (#307): redirects as written, and every response a you
     ).toEqual({
       n: 0,
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- review r4
+
+describe("review r4 (#307)", () => {
+  it("a page whose title or site name spells its picture's address: the page's host instead (fetch and sources_list)", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    fx.routes.set("/named.html", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: `<!doctype html><html><head><meta property="og:title" content="http://public.test/pics/secret-shot.png"><meta property="og:site_name" content="public.test/pics/secret-shot.png"><meta property="og:image" content="/pics/secret-shot.png"></head><body><article><p>${"글이에요. ".repeat(40)}</p></article></body></html>`,
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/named.html" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    for (const o of r.outputs) expect(JSON.stringify(o)).not.toContain("secret-shot");
+    expect(r.outputs[0]).toMatchObject({ site: "public.test" });
+  });
+
+  it("regenerate: the picture request is read from the message the runtime answers (allowed and refused)", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const regen = async (messageId: string) => {
+      const res = await t.api(
+        t.f.cookies.owner,
+        "POST",
+        `/api/conversations/${c.id}/messages/${messageId}/regenerate`,
+        {},
+      );
+      expect(res.statusCode, res.body).toBe(200);
+      return t.wait((res.json() as { run: Run }).run.id);
+    };
+    const asked = await t.send(c.id, "/cite image 사진 2장 보여줘");
+    expect(figuresOf(asked.parts)).toHaveLength(1);
+    const again = await regen(asked.run.assistantMessageId);
+    expect(again.outputs[1]).toMatchObject({ figure: 1 });
+    expect(figuresOf(again.parts)).toHaveLength(1);
+    const c2 = t.app.conversations!.create(t.f.users.owner.id);
+    const refusedSteps = `${t.steps(
+      [
+        { call: "web_fetch", input: { url: IMAGE_PAGE.url } },
+        { call: "web_image_attach", input: { image: "w1", caption: "x" } },
+        { text: "끝" },
+      ],
+      false,
+    )}\n사진 첨부하지 마세요`;
+    const res = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${c2.id}/messages`, {
+      text: refusedSteps,
+    });
+    const refused = await t.wait((res.json() as { run: Run }).run.id);
+    expect(refused.outputs[1]).toMatchObject({ error: "web_image_not_requested" });
+    const res2 = await t.api(
+      t.f.cookies.owner,
+      "POST",
+      `/api/conversations/${c2.id}/messages/${refused.run.assistantMessageId}/regenerate`,
+      {},
+    );
+    const refusedAgain = await t.wait((res2.json() as { run: Run }).run.id);
+    expect(refusedAgain.outputs[0]).not.toHaveProperty("imageHandle");
+    expect(refusedAgain.outputs[1]).toMatchObject({ error: "web_image_not_requested" });
+  });
+
+  it("a fresh session's file list, a research card's files and the text viewer leave web pictures out", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(c.id, "/cite image 사진 보여줘");
+    const ref = figuresOf(r.parts)[0]!;
+    const ctxFiles = (
+      t.app.runs as unknown as { opts: { contextFiles: (id: string) => { id: string }[] } }
+    ).opts.contextFiles(c.id);
+    expect(ctxFiles.map((f) => f.id)).not.toContain(ref.fileId);
+    // The viewer and the extraction API: a final "not extracted" state, never pending.
+    for (const url of [`/api/files/${ref.fileId}/extract`, `/api/files/${ref.fileId}/view`]) {
+      const v = (await t.api(t.f.cookies.owner, "GET", url)).json() as {
+        extract: { status: string; code: string };
+      };
+      expect([url, v.extract.status, v.extract.code]).toEqual([url, "failed", "extract_web_image"]);
+    }
+    // A research job stored with the picture among its files (an old row): none of them is an input.
+    expect(t.app.research).toBeDefined();
+    expect(
+      t.app.research!.eligibleFileIds({ fileIds: JSON.stringify([ref.fileId, "other"]) } as never),
+    ).toEqual(["other"]);
+  });
+
+  it("an image search of a page an earlier web search found: the image source keeps the server's own values", async () => {
+    const t = await start({
+      serper: (input) =>
+        input.type === "images"
+          ? { images: [{ title: "그림", imageUrl: "https://img.test/a.jpg", link: "https://page.test/a" }] }
+          : { organic: [{ title: "https://img.test/a.jpg", link: "https://page.test/a", snippet: "s" }] },
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    await t.send(c.id, t.steps([{ call: "skill_search-google", input: { query: "산" } }, { text: "끝" }]));
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "skill_search-google", input: { query: "산", type: "images" } },
+        { call: "sources_list", input: {} },
+        { text: "끝" },
+      ]),
+    );
+    expect(r.outputs[0]).toMatchObject({ images: [{ imageHandle: "w1", domain: "page.test" }] });
+    const rows = t.db.$client
+      .prepare(
+        "SELECT title, site, provider FROM sources WHERE conversation_id = ? AND url = ? ORDER BY fetched_at",
+      )
+      .all(c.id, "https://page.test/a") as { title: string; site: string }[];
+    // The web search's row stays as it was (citations may point at it); the image source is a row of its own.
+    expect(rows.map((x) => [x.title, x.site])).toEqual([
+      ["https://img.test/a.jpg", "page.test"],
+      ["page.test", "page.test"],
+    ]);
+  });
+
+  it("a redirect without its target as written stops; a fetch whose address as written carries a secret is refused", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const scope = { userId: t.f.users.owner.id, conversationId: c.id, runId: "r4-redirect" };
+    const jobs: string[] = [];
+    const web = new WebService({
+      sources: new SourceStore(t.db),
+      // A worker (an older one) that hands back a redirect without the target as the site wrote it.
+      worker: async (job) => {
+        jobs.push((job as { url: string }).url);
+        return { ok: true, redirect: "https://next.example.org/b.html" };
+      },
+      fetchProxy: {
+        endpoint: async () => ({ url: "http://127.0.0.1:9", port: 9 }) as never,
+        close: async () => {},
+      },
+    });
+    closers.push(() => web.close());
+    expect(await web.fetch({ url: "https://start.example.org/a.html" }, scope)).toEqual({
+      ok: false,
+      code: "web_failed",
+    });
+    expect(jobs).toEqual(["https://start.example.org/a.html"]);
+    // The address as the model wrote it: a secret in a part that parsing drops is still seen.
+    const secret = "Rz4InputSecret307abcd";
+    knownSecrets.add(secret, { fresh: true });
+    closers.push(() => knownSecrets.remove(secret));
+    expect(await web.fetch({ url: `https://start.example.org/x/${secret}/../a.html` }, scope)).toEqual({
+      ok: false,
+      code: "web_blocked",
+    });
+    expect(jobs).toHaveLength(1);
   });
 });
 

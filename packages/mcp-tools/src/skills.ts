@@ -276,6 +276,24 @@ export function imageResultOf(
   const imageUrl = requestUrl(x.imageUrl);
   const thumbnailUrl = requestUrl(x.thumbnailUrl);
   if (pageUrl === imageUrl || pageUrl === thumbnailUrl) return undefined;
+  // A page whose own address holds the picture's or its thumbnail's (a viewer page `…?u=<picture>`), as written or
+  // percent-encoded (#307 review r4): showing or storing it would hand the address on — not a page of its own.
+  const own = [x.imageUrl, x.thumbnailUrl, imageUrl, thumbnailUrl]
+    .filter((v): v is string => typeof v === "string" && !!v.trim())
+    .flatMap((v) => [v.trim(), v.trim().replace(/^https?:\/\//i, "")])
+    .filter((v) => v.length >= 8);
+  const forms = [String(x.link), pageUrl];
+  for (let i = 0; i < 2; i++)
+    for (const f of [...forms]) {
+      try {
+        const d = decodeURIComponent(f);
+        if (!forms.includes(d)) forms.push(d);
+      } catch {
+        // not decodable: judged as it is
+      }
+    }
+  if (own.some((v) => forms.some((f) => f.includes(v) || f.toLowerCase().includes(v.toLowerCase()))))
+    return undefined;
   return { pageUrl, ...(imageUrl ? { imageUrl } : {}), ...(thumbnailUrl ? { thumbnailUrl } : {}) };
 }
 
@@ -291,7 +309,7 @@ const SERPER_HITS_MAX = 30;
 export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   name: "search-google",
   description:
-    "Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news, videos or images results with title, link, snippet and date when known; each usable result gets a sourceId (an image result's sourceId is the page it appears on). Image results carry an imageHandle instead of the picture's address (their titles are in imageTitles): use type images only when the user asked for pictures, and add one with web_image_attach. Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.",
+    "Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable web, news or video result gets a sourceId. Type images (only when the user asked for pictures) answers only {images: [{imageHandle, position, domain, imageWidth, imageHeight}]} — no titles, links or addresses; add a picture with web_image_attach. Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.",
   input: {
     query: text(300).describe("Search words (Google operators such as site: or quotes are allowed)."),
     type: z

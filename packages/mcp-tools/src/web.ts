@@ -28,7 +28,7 @@ export const WEB_SEARCH_TOOL: ServerToolInfo = {
 export const WEB_FETCH_TOOL: ServerToolInfo = {
   name: "web_fetch",
   description:
-    "Fetches one public web page or PDF (http/https; HTML, plain text, JSON or PDF) and returns its title, site, date when known, final URL, sourceType (government, academic, organization, other — by its domain), a sourceId and the beginning of its readable text (the first 10,000 characters; `characters` is the whole length). The full text is stored as the source for citations: use web_find to search the rest of a long page. When the page has a representative picture and pictures can be added to this answer, `imageHandle` names it (its description, the page's words, is in the content block): see web_image_attach. Never use it on addresses of this machine or a home network: they are refused.",
+    "Fetches one public web page or PDF (http/https; HTML, plain text, JSON or PDF) and returns its title, site, date when known, final URL, sourceType (government, academic, organization, other — by its domain), a sourceId and the beginning of its readable text (the first 10,000 characters; `characters` is the whole length). The full text is stored as the source for citations: use web_find to search the rest of a long page. When the page has a representative picture and pictures can be added to this answer, `imageHandle` names it (nothing else of the picture is given: write the caption yourself): see web_image_attach. Never use it on addresses of this machine or a home network: they are refused.",
   input: {
     url: z.string().min(1).max(2048).describe("Absolute http(s) URL."),
   },

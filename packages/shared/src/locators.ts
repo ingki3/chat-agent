@@ -128,6 +128,7 @@ export type OcrState = z.infer<typeof OcrState>;
  * - `extract_unavailable` — the extractor could not run here (no sandbox, a hard-linked file)
  * - `extract_changed` — the bytes read are not the stored file's (its hash differs)
  * - `extract_failed` — anything else
+ * - `extract_web_image` — a web picture's copy (#307): never extracted (it is no text source), a final state
  */
 export const EXTRACT_CODES = [
   "extract_unsupported",
@@ -145,6 +146,7 @@ export const EXTRACT_CODES = [
   "extract_unavailable",
   "extract_changed",
   "extract_failed",
+  "extract_web_image",
 ] as const;
 export const ExtractCode = z.enum(EXTRACT_CODES);
 export type ExtractCode = z.infer<typeof ExtractCode>;
@@ -161,6 +163,7 @@ export const EXTRACT_CODE_TEXT: Record<ExtractCode, string> = {
   extract_distribution: "배포용(편집 제한) 문서라 읽을 수 없어요",
   extract_invalid: "파일을 읽을 수 없어요",
   ocr_unavailable: "이 서버에서는 사진 속 글자를 읽을 수 없어요",
+  extract_web_image: "웹에서 가져온 그림이라 글자를 읽지 않아요",
   extract_timeout: "읽는 데 시간이 너무 오래 걸려 멈췄어요",
   extract_limit: "읽는 데 자원이 너무 많이 들어 멈췄어요",
   extract_unavailable: "지금은 파일을 읽을 수 없어요",

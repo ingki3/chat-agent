@@ -336,6 +336,14 @@ export function registerFileRoutes(
   });
 
   const read = { resource: { kind: FILE_KIND, action: "read" as const } };
+  /**
+   * A file's extraction as the routes show it. A web picture's copy (#307) is never extracted: a final `failed` /
+   * `extract_web_image` — never `pending` (the viewer would wait for ever), never an OCR row that may exist.
+   */
+  const extractOf = (f: Parameters<typeof toFileExtract>[0]) =>
+    store.isWebImage(f.id)
+      ? { ...toFileExtract(f, undefined), status: "failed" as const, code: "extract_web_image" as const }
+      : toFileExtract(f, extracts?.get(f.id));
   /** 답변 안 출처 이미지 (#307 확정 3): the one age rule (`FileStore.webImageAllowed`), the account as it is now. */
   const withheld = (req: { ctx: { user?: { youth?: unknown } | undefined } }, f: { id: string }) =>
     !store.webImageAllowed(req.ctx.user, f);
@@ -408,7 +416,7 @@ export function registerFileRoutes(
           return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
         const from = Math.max(0, Math.min(1e7, Number.parseInt(req.query.from ?? "0", 10) || 0));
         const limit = Math.max(1, Math.min(500, Number.parseInt(req.query.limit ?? "200", 10) || 200));
-        const extract = toFileExtract(f, extracts.get(f.id));
+        const extract = extractOf(f);
         const rows = extract.status === "ok" ? extracts.segments(f.id, from, limit + 1) : [];
         return reply.header("Cache-Control", "no-store").send({
           extract,
@@ -444,7 +452,7 @@ export function registerFileRoutes(
       const fromRaw = req.query.from === undefined ? undefined : Number.parseInt(req.query.from, 10);
       const from = fromRaw === undefined || !Number.isFinite(fromRaw) ? undefined : Math.max(0, fromRaw);
       const limit = Math.max(1, Math.min(VIEW_MAX, Number.parseInt(req.query.limit ?? "", 10) || VIEW_LIMIT));
-      const extract = toFileExtract(f, extracts.get(f.id));
+      const extract = extractOf(f);
       const all = extract.status === "ok" ? extracts.segments(f.id, 0, Number.MAX_SAFE_INTEGER) : [];
       const items = all.map((seg) => viewSegment(f, seg));
       let target = null;

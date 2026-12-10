@@ -462,7 +462,8 @@ export function figureOf(r: WebImageRow): FileFigure {
 // Candidates and the tool
 
 /**
- * search-google `type: "images"` (#307, replan RZ1·RZ2): the output's `images` rebuilt from the server's own values.
+ * search-google `type: "images"` (#307, replan RZ1·RZ2): the results the model gets, built from the server's own values
+ * (the caller puts them in a **new** answer `{ images }` — nothing else of the provider's output goes).
  * Each result (`hits`: only results whose page is not the picture itself, compared as requests — mcp-tools
  * `imageResultOf`) goes to `keep`, which decides whether its page link may be a source and its picture a candidate,
  * registers the source from server-derived values and returns the handle and the page's host — or nothing: then the
@@ -471,19 +472,15 @@ export function figureOf(r: WebImageRow): FileFigure {
  * them may spell the picture's address).
  */
 export function shapeImageResults(
-  output: unknown,
   hits: ImageHit[],
   keep: (hit: ImageHit) => { handle: string; domain: string } | undefined,
-): void {
-  if (!output || typeof output !== "object" || Array.isArray(output)) return;
-  const o = output as Record<string, unknown>;
-  if (!("images" in o)) return;
+): Record<string, unknown>[] {
   const shaped: Record<string, unknown>[] = [];
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
   for (const h of hits) {
     const kept = keep(h);
     if (!kept) continue;
     const out: Record<string, unknown> = { imageHandle: kept.handle };
-    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
     const position = num(h.item.position);
     if (position !== undefined) out.position = position;
     out.domain = kept.domain;
@@ -493,7 +490,7 @@ export function shapeImageResults(
     if (hh !== undefined) out.imageHeight = hh;
     shaped.push(out);
   }
-  o.images = shaped;
+  return shaped;
 }
 
 /** A search image result as the skill printed it (#307): its raw picture address and the executor's verdict. */
@@ -692,10 +689,16 @@ export class WebImages {
     if (known) return known.yes;
     let yes: boolean;
     try {
+      // The message the runtime takes as the turn's input (runs.ts `execute`): the last active user message before
+      // the reply — also for a regenerated answer, whose run has no user message of its own (#307 review).
       const r = this.o.db.$client
         .prepare(
-          `SELECT m.parts AS parts FROM runs r JOIN messages m ON m.id = r.user_message_id
-           WHERE r.id = ? AND r.conversation_id = ?`,
+          `SELECT u.parts AS parts FROM runs r
+             JOIN messages a ON a.id = r.assistant_message_id
+             JOIN messages u ON u.conversation_id = r.conversation_id AND u.role = 'user' AND u.active = 1
+               AND u.seq < a.seq
+           WHERE r.id = ? AND r.conversation_id = ?
+           ORDER BY u.seq DESC LIMIT 1`,
         )
         .get(scope.runId, scope.conversationId) as { parts: string } | undefined;
       const parts = r ? (JSON.parse(r.parts) as { type?: unknown; text?: unknown }[]) : [];
@@ -714,16 +717,16 @@ export class WebImages {
   }
 
   /**
-   * A candidate of the run (step 1): its handle, or undefined when the run may not add pictures (or its user did not
+   * A candidate's checks (step 1): its normalized parts, or undefined when the run may not add pictures (or its user did not
    * ask for any), the address is refused — the URL check; a known secret in the address as written (`rawUrl`), in
    * its absolute form or its parts; a masking marker in it (it carried a secret before the server saw it) — the page
    * address is the picture itself or too long to keep, or the run has its candidates already. Nothing refused here is
    * ever requested. The same picture of the same page again: the same handle.
    */
-  candidate(
+  private validate(
     scope: ToolScope,
     c: { url: string; rawUrl: string | undefined; pageUrl: string },
-  ): string | undefined {
+  ): { url: string; raw: string[]; pageUrl: string } | undefined {
     if (!this.offered(scope) || !this.requested(scope)) return undefined;
     // No address as written to judge (replan RZ3): fail closed.
     if (c.rawUrl === undefined) return undefined;
@@ -742,6 +745,28 @@ export class WebImages {
     if (pageUrl === url) return undefined;
     // What is stored and shown must fit (`FileFigure.pageUrl`), masked as it will be.
     if (scrubKnown(pageUrl).length > WEB_IMAGE_LIMITS.pageUrlChars) return undefined;
+    return { url, raw: [...new Set(raws)], pageUrl };
+  }
+
+  /**
+   * A candidate of the run (step 1): validated (`validate`), then published — its handle. The same picture of the same
+   * page again: the same handle.
+   */
+  candidate(
+    scope: ToolScope,
+    c: { url: string; rawUrl: string | undefined; pageUrl: string },
+  ): string | undefined {
+    const v = this.validate(scope, c);
+    return v ? this.publish(scope, v) : undefined;
+  }
+
+  /**
+   * A validated candidate published in the run (its handle), or undefined when the run was stopped or has its
+   * candidates already. Nothing else creates a candidate: a caller that must do something first (register a source)
+   * validates, does it, then publishes — a failure in between leaves nothing behind.
+   */
+  private publish(scope: ToolScope, v: { url: string; raw: string[]; pageUrl: string }): string | undefined {
+    const { url, raw, pageUrl } = v;
     let run = this.candidates.get(scope.runId);
     if (!run) {
       const off = this.o.onStop(scope, () => this.forget(scope.runId));
@@ -764,7 +789,7 @@ export class WebImages {
       userId: scope.userId,
       conversationId: scope.conversationId,
       url,
-      raw: [...new Set(raws)],
+      raw,
       pageUrl,
       site: cut(siteOfUrl(pageUrl), 200),
     });
@@ -780,9 +805,9 @@ export class WebImages {
    * 2. the page link is eligible: a public http(s) page (the URL check), normalized without its fragment and not the
    *    picture or its thumbnail, no secret and no masking marker in it as printed or as normalized, short enough to
    *    keep once masked;
-   * 3. the picture is a candidate (`candidate`, its raw address carried for the check before the attach);
-   * 4. the page is registered as a source from the server's own values (its address, its host as title and site) —
-   *    if that fails, the candidate goes again.
+   * 3. the picture's checks (`validate`, its raw address carried for the check before the attach);
+   * 4. the page registered as a source from the server's own values (its address, its host as title and site);
+   * 5. only then the handle published (`publish`) — a failed or throwing registration leaves no candidate.
    */
   searchImage(
     scope: ToolScope,
@@ -799,24 +824,19 @@ export class WebImages {
     const rawLink = typeof hit.item.link === "string" ? hit.item.link : "";
     if (masked(rawLink) || masked(pageUrl) || carriesSecret([rawLink, pageUrl])) return undefined;
     if (scrubKnown(pageUrl).length > WEB_IMAGE_LIMITS.pageUrlChars) return undefined;
-    const handle = this.candidate(scope, { url: hit.imageUrl, rawUrl: raw.url, pageUrl });
-    if (!handle) return undefined;
+    const v = this.validate(scope, { url: hit.imageUrl, rawUrl: raw.url, pageUrl });
+    if (!v) return undefined;
+    // The source first; the handle only once it is there (a failure — or a throw — leaves no candidate behind).
     const site = siteOfUrl(pageUrl);
-    const id = web.registerHit(provider, { url: pageUrl, title: site, site }, scope)?.id;
-    if (!id) {
-      this.drop(scope.runId, handle);
-      return undefined;
+    let id: string | undefined;
+    try {
+      id = web.registerHit(provider, { url: pageUrl, title: site, site }, scope, { sameMetadata: true })?.id;
+    } catch {
+      id = undefined;
     }
-    return { handle, domain: site };
-  }
-
-  /** A candidate taken back (its source could not be registered): its handle answers `web_image_none`. */
-  private drop(runId: string, handle: string): void {
-    const run = this.candidates.get(runId);
-    const c = run?.byHandle.get(handle);
-    if (!run || !c) return;
-    run.byHandle.delete(handle);
-    for (const [k, v] of run.byKey) if (v === handle) run.byKey.delete(k);
+    if (!id) return undefined;
+    const handle = this.publish(scope, v);
+    return handle ? { handle, domain: site } : undefined;
   }
 
   /** A run's candidates and answers gone (its tokens were revoked: it ended). */

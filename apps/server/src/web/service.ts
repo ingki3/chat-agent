@@ -320,6 +320,42 @@ function hitOf(x: unknown): SearchHit[] {
   ];
 }
 
+/**
+ * The picture addresses a page declared (worker.mjs `pageImages`: each candidate's address as written and resolved),
+ * in the forms a text could spell them — with and without the scheme. At most the worker's bound.
+ */
+function pictureAddresses(images: unknown): string[] {
+  const out = new Set<string>();
+  for (const c of (Array.isArray(images) ? images : []).slice(0, 12) as { url?: unknown; raw?: unknown }[])
+    for (const v of [c?.url, c?.raw])
+      if (typeof v === "string" && v.trim()) {
+        const t = v.trim();
+        out.add(t);
+        out.add(t.replace(/^https?:\/\//i, ""));
+        try {
+          const u = new URL(t);
+          u.hash = "";
+          out.add(u.toString());
+        } catch {
+          // a relative address as written: its resolved form is the other value
+        }
+      }
+  return [...out].filter((v) => v.length >= 8);
+}
+
+/** Whether a text spells one of these addresses — as written, percent-encoded or not, any case. */
+function namesAny(text: string, addresses: readonly string[]): boolean {
+  if (!addresses.length) return false;
+  const forms = [text];
+  try {
+    forms.push(decodeURIComponent(text));
+  } catch {
+    // not decodable: judged as it is
+  }
+  const low = forms.map((f) => f.toLowerCase());
+  return addresses.some((a) => low.some((f) => f.includes(a.toLowerCase())));
+}
+
 /** A link of a search result we keep: an absolute http(s) URL of bounded length (no credentials). */
 function linkOf(raw: string): URL | undefined {
   if (raw.length > MAX_URL) return undefined;
@@ -413,17 +449,26 @@ export class WebService {
    * Registers one search hit as a source of the conversation. Undefined when its link is not a usable http(s)
    * URL; `id` is missing when the scope does not own the conversation (nothing stored).
    */
-  registerHit(provider: string, hit: SearchHit, scope: ToolScope): { url: URL; id?: string } | undefined {
+  registerHit(
+    provider: string,
+    hit: SearchHit,
+    scope: ToolScope,
+    opts: { sameMetadata?: boolean } = {},
+  ): { url: URL; id?: string } | undefined {
     const url = linkOf(hit.url);
     if (!url) return undefined;
-    const row = this.opts.sources.addSearchResult(scope, {
-      provider,
-      url: url.toString(),
-      title: hit.title,
-      site: hit.site ?? siteOf(url),
-      publishedAt: isoOf(hit.publishedAt),
-      snippet: hit.snippet,
-    });
+    const row = this.opts.sources.addSearchResult(
+      scope,
+      {
+        provider,
+        url: url.toString(),
+        title: hit.title,
+        site: hit.site ?? siteOf(url),
+        publishedAt: isoOf(hit.publishedAt),
+        snippet: hit.snippet,
+      },
+      opts,
+    );
     return { url, ...(row ? { id: row.id } : {}) };
   }
 
@@ -529,6 +574,9 @@ export class WebService {
   }
 
   async fetch(input: { url: string }, scope: ToolScope): Promise<SkillResult> {
+    // The address as the model wrote it, before parsing (#307 review r4): normalizing can drop a part of it
+    // (`a/<secret>/../b`) the guard would then never see — refused like any refused address.
+    if (carriesSecret([input.url])) return markBlocked({ ok: false, code: "web_blocked" });
     const checked = checkUrl(input.url);
     if (!checked.ok) return checked;
     let proxy;
@@ -584,13 +632,17 @@ export class WebService {
     // model gets was cut from the worker's text as it came).
     text = scrubKnown(text);
     const s = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-    const site = s(r.site) ?? siteOf(finalUrl);
+    // A title or site name that spells one of the page's picture candidates (#307 review r4): the page's own host
+    // instead — it is stored and shown to the model (`web_fetch`, `sources_list`), the picture's address never is.
+    const declared = pictureAddresses(r.images);
+    const plain = (v: string | undefined) => (v && namesAny(v, declared) ? undefined : v);
+    const site = plain(s(r.site)) ?? siteOf(finalUrl);
     // Stopped meanwhile (the worker could not be called back): nothing is stored, nothing answered.
     if (this.opts.alive && !this.opts.alive(scope)) return { ok: false, code: "web_not_allowed" };
     const row = this.opts.sources.addPage(scope, {
       url: checked.url.toString(),
       finalUrl: finalUrl.toString(),
-      title: s(title) ?? site,
+      title: plain(s(title)) ?? site,
       site,
       publishedAt: isoOf(s(r.publishedAt)),
       contentType: s(r.contentType) ?? "text/plain",
@@ -694,11 +746,12 @@ export class WebService {
       // Stopped meanwhile: no further hop is requested (a redirect to another host never goes out).
       if (!alive()) return { ok: false, code: "web_not_allowed" };
       const r = await this.worker({ op, url: url.toString(), redirect: "manual", timeoutMs: left }, proxy);
-      if (!r.ok || typeof r.redirect !== "string") return r;
-      // The target as the site wrote it, with the resolved one (#307 replan RZ3): resolving can drop a part of it
-      // (`a/<secret>/../b`) the guard would then never see.
-      if (typeof r.rawRedirect === "string" && carriesSecret([r.rawRedirect]))
-        return { ok: false, code: "web_secret_blocked" };
+      if (!r.ok || r.redirect === undefined) return r;
+      // A redirect carries both its target as the site wrote it and the resolved one (#307 replan RZ3, review r4): a
+      // missing one stops here. Resolving can drop a part of it (`a/<secret>/../b`) the guard would then never see.
+      if (typeof r.redirect !== "string" || typeof r.rawRedirect !== "string")
+        return { ok: false, code: "web_failed" };
+      if (carriesSecret([r.rawRedirect])) return { ok: false, code: "web_secret_blocked" };
       const next = checkUrl(r.redirect);
       if (!next.ok) return next;
       url = next.url;

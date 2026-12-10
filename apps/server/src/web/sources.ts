@@ -218,11 +218,20 @@ export class SourceStore {
       .get();
   }
 
-  /** Stores a search result (no body). Undefined when the scope does not own the conversation. */
-  addSearchResult(scope: SourceScope, raw: SearchInput): SourceRow | undefined {
+  /**
+   * Stores a search result (no body). Undefined when the scope does not own the conversation. An earlier row of the
+   * same link is reused (citations point at it, it never changes) — with `sameMetadata` (#307: an image result's page,
+   * registered from the server's own values) only when its provider, title, site and snippet are the ones given too;
+   * otherwise a row of its own, so a web search's title of the page never stands for the picture's source.
+   */
+  addSearchResult(
+    scope: SourceScope,
+    raw: SearchInput,
+    opts: { sameMetadata?: boolean } = {},
+  ): SourceRow | undefined {
     if (!this.owns(scope)) return undefined;
     const s = scrubKnownDeep(raw);
-    const same = this.db
+    const rows = this.db
       .select()
       .from(sources)
       .where(
@@ -233,7 +242,17 @@ export class SourceStore {
           isNull(sources.body),
         ),
       )
-      .get();
+      .all();
+    const same = opts.sameMetadata
+      ? rows.find(
+          (r) =>
+            r.provider === s.provider &&
+            r.title === cut(s.title, SOURCE_LIMITS.title) &&
+            r.site === cut(s.site, SOURCE_LIMITS.site) &&
+            r.snippet === null &&
+            r.publishedAt === null,
+        )
+      : rows[0];
     if (same) return same;
     return this.db
       .insert(sources)

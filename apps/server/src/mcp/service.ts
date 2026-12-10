@@ -2097,15 +2097,24 @@ export class McpService {
         : Promise.resolve<SkillResult>({ ok: false, code: "skill_quota" }),
     );
     if (!r) return { ok: false, code: "skill_busy" };
-    if (r.ok && skill.searchHits && this.web) this.registerHits(skill, r.output, scope);
-    // Image results (#307): each judged (the executor's raw verdict, its page link) before its page is registered
-    // from the server's own values; the model gets only handles and the server's facts about them.
-    if (r.ok && skill.imageHits) {
+    // Image results (#307, review r4): a **new** answer holding only the checked results — nothing else of the
+    // provider's output (any field could spell a picture's address). Each result is judged (the executor's raw
+    // verdict, its page link) before its page is registered from the server's own values; only this branch registers.
+    if (r.ok && skill.imageHits && (parsed.data as { type?: unknown }).type === "images") {
       const hits = skill.imageHits(r.output);
       const raws = rawImagesOf(r.output);
       const images = this.webImages;
-      shapeImageResults(r.output, hits, (h) => images?.searchImage(scope, skill.name, h, raws?.[h.index]));
+      return {
+        ok: true,
+        output: {
+          images: shapeImageResults(hits, (h) => images?.searchImage(scope, skill.name, h, raws?.[h.index])),
+        },
+      };
     }
+    if (r.ok && skill.searchHits && this.web) this.registerHits(skill, r.output, scope);
+    // Image results in any other answer are never handed on.
+    if (r.ok && skill.imageHits && r.output && typeof r.output === "object" && "images" in r.output)
+      delete (r.output as Record<string, unknown>).images;
     return r;
   }
 
