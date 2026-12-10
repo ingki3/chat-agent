@@ -12,7 +12,14 @@ import {
   type ArtifactVersionInfo,
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
-import { artifacts, artifactVersions, conversations, messages, runs } from "../db/schema.js";
+import {
+  artifacts,
+  artifactVersions,
+  conversations,
+  financeChartPairs,
+  messages,
+  runs,
+} from "../db/schema.js";
 import {
   isRedactedContent,
   REDACTED_CONTENT,
@@ -524,6 +531,77 @@ export class ArtifactStore {
    * with the newest version that run wrote, in the order the run first touched them. Read from the stored versions
    * — never from what the runtime reported.
    */
+  /**
+   * `finance_chart` (#306): its `table` and `chart` artifacts and the record of their pair, in **one** SQLite
+   * transaction — the artifact limit, or any failing write, leaves none of the three (no lone table card, no pair
+   * without its artifacts). `inlineChart`: the answer draws the chart above the table (price lines, comparisons,
+   * candles; financials bars stay cards only). The record also marks both cards as the finance tool's.
+   */
+  createFinanceSet(
+    scope: ArtifactScope,
+    table: { title: string; table: unknown },
+    chart: { title: string; chart: unknown },
+    inlineChart: boolean,
+  ): {
+    table: { artifact: ArtifactRow; version: ArtifactVersionRow };
+    chart: { artifact: ArtifactRow; version: ArtifactVersionRow };
+  } {
+    return this.db.transaction(() => {
+      const t = this.create(scope, { kind: "table", ...table });
+      const c = this.create(scope, { kind: "chart", ...chart });
+      this.recordFinancePair(
+        scope.runId,
+        { artifactId: t.artifact.id, version: t.version.version },
+        { artifactId: c.artifact.id, version: c.version.version },
+        inlineChart,
+      );
+      return { table: t, chart: c };
+    });
+  }
+
+  /** The record of one `finance_chart` pair (#306) — only inside `createFinanceSet`'s transaction. */
+  recordFinancePair(
+    runId: string,
+    table: { artifactId: string; version: number },
+    chart: { artifactId: string; version: number },
+    inlineChart: boolean,
+  ): void {
+    this.db
+      .insert(financeChartPairs)
+      .values({
+        runId,
+        tableId: table.artifactId,
+        tableVersion: table.version,
+        chartId: chart.artifactId,
+        chartVersion: chart.version,
+        inlineChart,
+        createdAt: Date.now(),
+      })
+      .run();
+  }
+
+  /** The pairs `finance_chart` stored for this run (#306), in the order it stored them. */
+  financePairs(runId: string): {
+    tableId: string;
+    tableVersion: number;
+    chartId: string;
+    chartVersion: number;
+    inlineChart: boolean;
+  }[] {
+    return this.db
+      .select({
+        tableId: financeChartPairs.tableId,
+        tableVersion: financeChartPairs.tableVersion,
+        chartId: financeChartPairs.chartId,
+        chartVersion: financeChartPairs.chartVersion,
+        inlineChart: financeChartPairs.inlineChart,
+      })
+      .from(financeChartPairs)
+      .where(eq(financeChartPairs.runId, runId))
+      .orderBy(asc(sql`rowid`))
+      .all();
+  }
+
   refsOfRun(conversationId: string, runId: string): { artifactId: string; version: number }[] {
     return this.db
       .select({

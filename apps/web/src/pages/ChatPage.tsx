@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { RecheckTick, useReadStarts } from "../rounds.js";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams } from "react-router";
 import {
@@ -108,9 +109,15 @@ export function ChatPage() {
   const qc = useQueryClient();
   // Read again every minute while visible (review #116): a schedule result arriving in the open conversation is
   // noticed here, whatever the sidebar shows (a search, another page).
+  // Every request of the conversation's and its messages' reads (retries too) starts a check of its finance charts
+  // and tables (#306 replan RX1).
+  const readStarts = useReadStarts();
   const conv = useQuery({
     queryKey: ["conversation", id],
-    queryFn: () => conversations.get(id),
+    queryFn: () => {
+      readStarts.bump();
+      return conversations.get(id);
+    },
     refetchInterval: 60_000,
   });
   // Newest page first; "이전 메시지 보기" loads older pages (shown above).
@@ -119,6 +126,7 @@ export function ChatPage() {
     // The signal reaches the request: when the screen goes, a read still on its way is cancelled with it. Pages read by
     // the settle loop also get a time limit each (a hung request fails, the loop tries again); others wait.
     queryFn: async ({ pageParam, signal }) => {
+      readStarts.bump();
       const page = pageSignal(qc, id, signal);
       try {
         return await conversations.messages(id, pageParam, page.signal);
@@ -350,6 +358,15 @@ export function ChatPage() {
           .catch((e: unknown) => setActionError(errorText(e)))
     : undefined;
 
+  // The conversation's own re-reads (#306 replan RX1): every start of a read of it or of its messages (every 60 s, on
+  // focus, as answers arrive) starts a new check of its finance charts and tables; while such a read is paused
+  // (offline) nothing they read before shows.
+  const recheckStarts = readStarts.count;
+  const recheckHold = conv.fetchStatus === "paused" || messages.fetchStatus === "paused";
+  const recheckTick = useMemo(
+    () => ({ tick: recheckStarts, hold: recheckHold }),
+    [recheckStarts, recheckHold],
+  );
   const chatSettings = conv.data?.settings ?? null;
   // "기본값을 쓸 수 없어 ○○로 시작했어요" — once (FR-12.6): the server hands it to exactly one caller (another tab, a
   // reload or a failed request never shows it twice); only that page shows it, while the conversation is open.
@@ -636,7 +653,11 @@ export function ChatPage() {
           conversation has loaded only adds its panel beside it — the thread, its scroll watch and the composer's
           draft are never mounted again. */}
       <div className="chat-split" data-testid="chat-split">
-        <div className="chat-main">{chat}</div>
+        {/* The conversation's own re-read (every 60 s and on focus): its finance charts and tables are checked again
+            with it (#306 replan RX1 — the same update contract as the answer's other parts). */}
+        <RecheckTick.Provider value={recheckTick}>
+          <div className="chat-main">{chat}</div>
+        </RecheckTick.Provider>
         {meeting && (
           <aside className="meeting-side" aria-label="회의" data-testid="meeting-side">
             <MeetingPanel conversationId={id} />

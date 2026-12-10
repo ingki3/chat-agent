@@ -99,6 +99,7 @@ describe("database", () => {
       "file_extracts",
       "file_segments",
       "files",
+      "finance_chart_pairs",
       "finance_results",
       "fork_items",
       "forks",

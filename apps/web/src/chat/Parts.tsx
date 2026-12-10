@@ -1,5 +1,11 @@
 import { Fragment, memo, useId, useMemo, useState } from "react";
-import { fileKindOf, redactForDisplay, type CitationNotePart, type PublicPart } from "@agentlee/shared";
+import {
+  exactNumber,
+  fileKindOf,
+  redactForDisplay,
+  type CitationNotePart,
+  type PublicPart,
+} from "@agentlee/shared";
 import { Link } from "react-router";
 import { files } from "../api.js";
 import { useFileViewHref } from "../files/context.js";
@@ -11,6 +17,7 @@ import { sourceNoteOf, type SourceNoteParts } from "../citations/source-note.js"
 import { markerNumbers } from "../citations/markdown.js";
 import { citationNoteOf, citationView } from "../citations/segments.js";
 import { ArtifactCard } from "../artifacts/ArtifactCard.js";
+import { FinanceTable } from "./FinanceChart.js";
 import { ResearchCard } from "./ResearchCard.js";
 import { ScheduleCard } from "../schedules/ScheduleCard.js";
 import { proposalIds } from "../schedules/format.js";
@@ -112,8 +119,6 @@ function Tools({
   );
 }
 
-const fmt = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 6 });
-
 type Cell = string | number | null | undefined;
 /** Column order: numbers by value, text by Korean collation; empty cells last either way. */
 export function compareCells(a: Cell, b: Cell, dir: 1 | -1): number {
@@ -125,7 +130,7 @@ export function compareCells(a: Cell, b: Cell, dir: 1 | -1): number {
 }
 
 /**
- * Structured table part (finance, #31): numbers right-aligned, sortable by any column (click the header again to
+ * Structured table part (finance, #31): numbers right-aligned and exact (every digit, #306), sortable by any column (click the header again to
  * reverse; the original order comes back on the third click). A finance table carries a source and an as-of column
  * on every row and is the same data as its `table` artifact (CSV download there).
  */
@@ -170,7 +175,7 @@ export function TableView({ t }: { t: TablePart }) {
                 const v = r[c.key];
                 return (
                   <td key={c.key} className={numeric[i] ? "num" : undefined}>
-                    {v === null || v === undefined ? "—" : typeof v === "number" ? fmt.format(v) : v}
+                    {v === null || v === undefined ? "—" : typeof v === "number" ? exactNumber(v) : v}
                   </td>
                 );
               })}
@@ -237,8 +242,13 @@ const PartView = memo(function PartView({
       return sources ? (
         <SourceNote citation={sources.citation} finance={sources.finance} text={text} markId={cite?.markId} />
       ) : null;
+    // A finance table with the chart made from the same numbers (#306): the chart above, the table one switch away.
     case "table":
-      return <TableView t={part} />;
+      return part.chart ? (
+        <FinanceTable part={part} chart={part.chart} renderTable={(t) => <TableView t={t} />} />
+      ) : (
+        <TableView t={part} />
+      );
     case "divider":
       return <DividerView d={part} />;
     // An artifact the reply made or changed (#28): a card that opens the artifact page (#172).

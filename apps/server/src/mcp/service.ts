@@ -1924,8 +1924,14 @@ export class McpService {
     if (!r.ok) return { ok: false, code: r.code };
     const built = buildFinanceArtifacts(r.data, data.title);
     try {
-      const table = store.create(scope, { kind: "table", title: built.table.title, table: built.table.data });
-      const chart = store.create(scope, { kind: "chart", title: built.chart.title, chart: built.chart.spec });
+      // Both artifacts and the record of their pair in one transaction (#306): all three or none. The chart is drawn
+      // in the answer for price lines, comparisons and candles; a financials bar chart stays cards and the table.
+      const { table, chart } = store.createFinanceSet(
+        scope,
+        { title: built.table.title, table: built.table.data },
+        { title: built.chart.title, chart: built.chart.spec },
+        r.data.kind !== "financials",
+      );
       const ref = (a: typeof table) => ({
         artifactId: a.artifact.id,
         version: a.version.version,
@@ -1939,7 +1945,7 @@ export class McpService {
             table: { ...ref(table), title: table.artifact.title, rows: built.table.data.rows.length },
             chartArtifact: { ...ref(chart), title: chart.artifact.title },
             shown:
-              "The table and the chart are already shown to the user (artifact cards and the table in the answer). Do not repeat the rows; summarise with the labels of sources.",
+              "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last close and the return with the labels of sources.",
           }),
         ),
       };

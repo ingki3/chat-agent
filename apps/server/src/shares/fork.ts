@@ -80,12 +80,16 @@ export function remapParts(parts: readonly MessagePart[], ids: IdMap): MessagePa
         return [{ type: "artifact_ref", artifactId: to.id, ...(to.version ? { version: to.version } : {}) }];
       }
       case "table": {
-        const { artifactId, artifactVersion, ...rest } = p;
+        const { artifactId, artifactVersion, chart, ...rest } = p;
         const to = artifactId ? version(artifactId, artifactVersion) : undefined;
+        // The chart drawn with it (#306): the copy's chart version while the copy has the table's too (the pair), or
+        // none — never the original's id.
+        const drawn = chart && to?.version ? version(chart.artifactId, chart.version) : undefined;
         return [
           {
             ...rest,
             ...(to ? { artifactId: to.id, ...(to.version ? { artifactVersion: to.version } : {}) } : {}),
+            ...(drawn?.version ? { chart: { artifactId: drawn.id, version: drawn.version } } : {}),
           },
         ];
       }

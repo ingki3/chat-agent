@@ -47,6 +47,8 @@ export type PriceRow = {
   high: number | null;
   low: number | null;
   close: number;
+  /** Traded shares (#306): null where the source gave none (0 is a day without a trade). */
+  volume?: number | null;
   meta: Meta;
 };
 export type SymbolData = { symbol: string; market: StockMarket; currency: string; rows: PriceRow[] };
@@ -100,6 +102,8 @@ const metaOf = (o: Record<string, unknown>): Meta | undefined => {
   return m.success ? { ...m.data, label: financeLabel(m.data) } : undefined;
 };
 const numOrNull = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+/** A traded quantity: a whole, non-negative, safe number, else unknown (#306). */
+const volumeOf = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
 const rowsOf = (out: unknown): Record<string, unknown>[] => {
   const rows = (out as { rows?: unknown } | null)?.rows;
   return Array.isArray(rows)
@@ -115,7 +119,17 @@ export function priceRows(out: unknown, start: string): PriceRow[] {
       const close = numOrNull(r.close);
       const date = typeof r.date === "string" ? r.date : "";
       if (!meta || close === null || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < start) return [];
-      return [{ date, open: numOrNull(r.open), high: numOrNull(r.high), low: numOrNull(r.low), close, meta }];
+      return [
+        {
+          date,
+          open: numOrNull(r.open),
+          high: numOrNull(r.high),
+          low: numOrNull(r.low),
+          close,
+          volume: volumeOf(r.volume),
+          meta,
+        },
+      ];
     })
     .sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -312,11 +326,16 @@ function buildPrices(
   const fx = !!ds.fx;
 
   // ---- table: one row per symbol and day, every figure with its source and as-of
-  const columns = ["날짜", "종목", "시장", "통화", "시가", "고가", "저가", "종가", "수익률(%)"];
+  const columns = ["날짜", "종목", "시장", "통화", "시가", "고가", "저가", "종가", "거래량", "수익률(%)"];
+  // A converted candle chart draws converted OHLC: the table has them too (#306), from the same computation.
+  const convertedOhlc = fx && ds.kind === "candle";
+  const ohlcCols = (c: Currency) => (convertedOhlc ? [`시가(${c})`, `고가(${c})`, `저가(${c})`] : []);
   if (fx)
     columns.push(
       "USD/KRW",
+      ...ohlcCols("KRW"),
       "종가(KRW)",
+      ...ohlcCols("USD"),
       "종가(USD)",
       "수익률 원화 기준(%)",
       "수익률 달러 기준(%)",
@@ -338,12 +357,17 @@ function buildPrices(
       r.high,
       r.low,
       r.close,
+      r.volume ?? null,
       c.ret[s.currency] ?? null,
     ];
+    /** Converted open, high and low of a candle row (the close is its own column), null where there is none. */
+    const ohlcIn = (b: Currency) => (convertedOhlc ? (c.ohlc[b]?.slice(0, 3) ?? [null, null, null]) : []);
     if (fx)
       cells.push(
         c.fx?.close ?? null,
+        ...ohlcIn("KRW"),
         c.close.KRW ?? null,
+        ...ohlcIn("USD"),
         c.close.USD ?? null,
         c.ret.KRW ?? null,
         c.ret.USD ?? null,
@@ -361,10 +385,19 @@ function buildPrices(
       const byDate = new Map(cs.map((c) => [c.date, c]));
       const pick = (c: Computed | undefined) =>
         c ? (ds.kind === "compare" ? (c.ret[b] ?? null) : (c.close[b] ?? null)) : null;
+      // Volumes (#306): the 거래량 column, shares in every basis; none at all → no volume panel.
+      const volume = labels.map((d) => byDate.get(d)?.row.volume ?? null);
+      // A value that is not the day's final close names its as-of (#306: 장중 · 지연), as its row's 기준 시각 does.
+      const asOf = labels.map((d) => {
+        const m = byDate.get(d)?.row.meta;
+        return m && m.kind !== "close" ? whenOf(m) : null;
+      });
       return {
         name: s.symbol,
         values: labels.map((d) => pick(byDate.get(d))),
         ...(ds.kind === "candle" ? { ohlc: labels.map((d) => byDate.get(d)?.ohlc[b] ?? null) } : {}),
+        ...(ds.kind === "candle" && volume.some((v) => v !== null) ? { volume } : {}),
+        ...(asOf.some((a) => a !== null) ? { asOf } : {}),
       };
     });
   const unitOf = (basis: string | undefined) =>
