@@ -343,6 +343,18 @@ export function ChatPage() {
   useEffect(() => {
     if (missing) outbox.targetGone(id);
   }, [missing, id, outbox]);
+  // Not readable by this account (403: a share turned off): what it held for it never goes — to the tray (#308).
+  const unreadable = conv.error instanceof ApiError && conv.error.status === 403;
+  useEffect(() => {
+    if (unreadable) outbox.refuseHeld(id, errorText(conv.error), "forbidden");
+  }, [unreadable, id, outbox, conv.error]);
+  // Its thread is on screen: its unknown messages show there (not in the tray).
+  const showing = !conv.isError;
+  useEffect(() => {
+    if (!showing) return;
+    outbox.view(id, true);
+    return () => outbox.view(id, false);
+  }, [showing, id, outbox]);
   /** A reader of a shared conversation, or before ownership is known: sent as before (the text stays until it is). */
   const send = (text: string, fileIds: string[]) =>
     start(() => conversations.send(id, text, {}, fileIds, undefined, outbox.account)).then(() =>
@@ -387,11 +399,12 @@ export function ChatPage() {
     const t = setTimeout(() => {
       for (const key of heldHere.split(",")) {
         if (owner) void go(key);
-        else outbox.fail(key, "refused", errorText(new ApiError(403, "forbidden")), "forbidden");
+        // A reader of a shared conversation cannot send here: never sent — to the tray, with the reason.
+        else outbox.refuseHeld(id, errorText(new ApiError(403, "forbidden")), "forbidden");
       }
     }, 0);
     return () => clearTimeout(t);
-  }, [owner, heldHere, go, outbox]);
+  }, [owner, heldHere, go, outbox, id]);
   // "다이어그램 고치기" (#182): the fix request goes as a new message of this conversation, like the composer's
   // send — only while no run is in progress.
   const fixDiagram = useMemo<DiagramFix>(
@@ -840,8 +853,8 @@ export function NewChatPage() {
   // the next new-chat screen.
   const outgoing = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
   const [draft] = useState(() => `d-${crypto.randomUUID()}`);
-  // This screen's first messages, and messages of deleted conversations (an unknown one is sent again from here).
-  const pending = pendingOf(outgoing, (e) => e.draft === draft || (e.gone && e.draft === null), undefined);
+  // This screen's first messages (while their conversation is being made).
+  const pending = pendingOf(outgoing, (e) => e.draft === draft, undefined);
   const held = useRef<Handover>({ text: "", chips: [] });
   const keepDraft = useCallback((d: Handover) => {
     held.current = d;
@@ -849,12 +862,10 @@ export function NewChatPage() {
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
-    outbox.openScreen(draft);
     return () => {
       alive.current = false;
-      outbox.closeScreen(draft);
     };
-  }, [outbox, draft]);
+  }, []);
   /**
    * Every write checks the account right before it starts: the sign-in being checked again — it waits (the text
    * stays stored); signed out or another account — nothing more is written.
@@ -900,55 +911,6 @@ export function NewChatPage() {
       navigate(`/c/${id}`, { state: { handover: held.current } satisfies HandoverState });
     await sendEntry(qc, outbox, key);
   };
-  /**
-   * Refused messages that have no conversation to go back to come back here: a first message of a screen that is
-   * gone, refused before its conversation was made; one whose conversation was deleted (whatever the refusal).
-   */
-  const takesBack = useCallback(
-    (e: Outgoing) =>
-      e.draft === draft || (e.target === null && e.draft !== null && !outbox.isScreenOpen(e.draft)) || e.gone,
-    [draft, outbox],
-  );
-  // Messages not settled (refused, unknown) waiting on a conversation this tab may never open again: is it still
-  // there? Looked at when this screen opens, when the tab comes back into view and when the conversation list is read
-  // again (a failed look is tried again then too). Deleted (the server's 404 `not_found`): they come here (#308).
-  const waitingTargets = [
-    ...new Set(
-      outgoing.flatMap((e) =>
-        (e.state === "refused" || e.state === "unknown") && !e.gone && !e.confirmed && e.target
-          ? [e.target]
-          : [],
-      ),
-    ),
-  ].join(",");
-  const [lookAgain, setLookAgain] = useState(0);
-  useEffect(() => {
-    const again = () => {
-      if (document.visibilityState !== "hidden") setLookAgain((n) => n + 1);
-    };
-    window.addEventListener("focus", again);
-    document.addEventListener("visibilitychange", again);
-    const stop = qc.getQueryCache().subscribe((ev) => {
-      if (
-        ev.type === "updated" &&
-        ev.action.type === "success" &&
-        ev.query.queryKey[0] === CONVERSATIONS_KEY[0]
-      )
-        again();
-    });
-    return () => {
-      window.removeEventListener("focus", again);
-      document.removeEventListener("visibilitychange", again);
-      stop();
-    };
-  }, [qc]);
-  useEffect(() => {
-    for (const t of waitingTargets ? waitingTargets.split(",") : []) {
-      void conversations.get(t).catch((err: unknown) => {
-        if (isGone(err)) outbox.targetGone(t);
-      });
-    }
-  }, [waitingTargets, lookAgain, outbox]);
   // A conversation made here and found deleted: the next send makes a new one.
   const goneTarget = outgoing.find((e) => e.gone)?.target ?? null;
   useEffect(() => {
@@ -1017,7 +979,7 @@ export function NewChatPage() {
       </div>
       <Composer
         busy={false}
-        outgoing={{ target: null, draft, go, takesBack }}
+        outgoing={{ target: null, draft, go }}
         onDraft={keepDraft}
         autoFocus
         chip={<RuntimeChip settings={start} options={usable.data} onChange={change} />}
@@ -1317,8 +1279,6 @@ function Composer(props: {
         target: string | null;
         draft: string | null;
         go: (key: string) => Promise<unknown>;
-        /** Refused messages this composer takes back besides its own (the new chat: those nobody else can). */
-        takesBack?: (e: Outgoing) => boolean;
       }
     | undefined;
   /** Told what it holds now, unsent (the new chat hands it over when it moves to its conversation). */
@@ -1356,6 +1316,8 @@ function Composer(props: {
     // Once, on mount: the hand-over is this composer's from now on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  /** This composer instance (#308): its own sends' refusals come back to it by itself; the tray may hand it others. */
+  const [composerId] = useState(() => `c-${crypto.randomUUID()}`);
   /** A send without the outbox (`sendAndWait`), or a 깊이 조사 question, on its way. */
   const [waiting, setWaiting] = useState(false);
   /** The legacy send's guard (an Enter and a click in the same instant send once). */
@@ -1444,6 +1406,7 @@ function Composer(props: {
         input: q.text,
         fileIds,
         attachments: chips,
+        composer: composerId,
       },
       hold,
     );
@@ -1455,26 +1418,25 @@ function Composer(props: {
   };
   // A send the server refused (or that failed before its request) comes back: at once if the composer is empty (no
   // text, no chips), else on "입력창으로" once it is — what was typed or attached since is never mixed in (#308).
+  // #308 RY6: only this composer, still mounted, takes back by itself what it sent and the server refused (its
+  // conversation still there) — everything else goes to the account's tray, never into another screen by itself.
   // Locked (the sign-in being checked again, or a write refused for another account): nothing comes back meanwhile.
-  const back =
-    out && !outbox.locked
-      ? outgoing.find(
-          (e) =>
-            e.state === "refused" &&
-            // Its conversation is gone: never taken here (this screen goes with it) — the new chat does.
-            ((owns(e) && !e.gone) || !!out.takesBack?.(e)),
-        )
-      : undefined;
+  const back = !outbox.locked
+    ? outgoing.find((e) => e.state === "refused" && e.composer === composerId && !e.gone)
+    : undefined;
   const restoring = useRef<string | null>(null);
-  const giveBack = async (e: Outgoing) => {
-    if (restoring.current) return;
+  /** Takes an entry back into this composer (its own refusal, or one the tray hands over): true once it is in. */
+  const giveBack = async (e: Outgoing): Promise<boolean> => {
+    if (restoring.current) return false;
     restoring.current = e.key;
     try {
       let chips = e.attachments;
       let note = e.error ?? "";
-      // Taken back from elsewhere (another new-chat screen, a conversation deleted meanwhile): its files belong to
-      // that conversation — named, never attached here.
-      if (chips.length && (!owns(e) || e.gone)) {
+      // Files fit only where they were uploaded: this composer's own send, or the conversation this composer is for.
+      // Elsewhere (another screen, a deleted conversation) they are named, never attached here.
+      const filesFit =
+        !e.gone && (e.composer === composerId || (!!out && out.draft === null && out.target === e.target));
+      if (chips.length && !filesFit) {
         note += ` (다시 붙일 수 없는 파일: ${chips.map((a) => a.name).join(", ")})`;
         chips = [];
       }
@@ -1484,7 +1446,7 @@ function Composer(props: {
         const list = await filesApi.list(e.target).catch(() => null);
         if (!list) {
           outbox.patch(e.key, { error: CHECK_FILES_TEXT });
-          return;
+          return false;
         }
         const unsent = new Set(list.flatMap((f) => (f.messageId === null ? [f.id] : [])));
         const kept = chips.filter((a) => !!a.file && unsent.has(a.file.id));
@@ -1493,12 +1455,13 @@ function Composer(props: {
         chips = kept;
       }
       // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
-      if (!alive.current || !outbox.get(e.key) || occupiedNow.current || outbox.locked) return;
+      if (!alive.current || !outbox.get(e.key) || occupiedNow.current || outbox.locked) return false;
       outbox.remove(e.key);
       setDeferred(IDLE);
       setText(e.input);
       attach.restore(chips);
       setError(note || null);
+      return true;
     } finally {
       restoring.current = null;
     }
@@ -1512,6 +1475,13 @@ function Composer(props: {
   useEffect(() => {
     if (back) onBack(back);
   }, [back]);
+  // On screen (#308): the tray may hand this composer an entry, while it is empty.
+  const takeFromTray = useEffectEvent((e: Outgoing) => giveBack(e));
+  const slotTarget = out && out.draft === null ? out.target : null;
+  useEffect(() => {
+    outbox.setComposer(composerId, { target: slotTarget, empty: !occupied, take: (e) => takeFromTray(e) });
+  }, [outbox, composerId, slotTarget, occupied]);
+  useEffect(() => () => outbox.setComposer(composerId, null), [outbox, composerId]);
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
     if (!props.research || !text.trim()) return;
@@ -1542,8 +1512,10 @@ function Composer(props: {
   };
   // Free again (the run confirmed ended, and the owner known): a queued Enter goes now, as it was — only if the
   // composer still holds it.
-  const ready = !props.busy && !sending && !attach.uploading && !props.ownerUnknown;
+  // Not while locked (#308 RY8): the queue stays as it is until the account is known again.
+  const ready = !props.busy && !sending && !attach.uploading && !props.ownerUnknown && !outbox.locked;
   const onReady = useEffectEvent(() => {
+    if (outbox.locked) return;
     const step = free(deferred, { text, fileIds: attach.ready });
     setDeferred(step.next);
     if (step.send) deliver(step.send);

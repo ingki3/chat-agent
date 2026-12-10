@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useState, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { SERVICE_NAME, type AuthState } from "@agentlee/shared";
@@ -19,6 +19,7 @@ import { FileViewerPage } from "./files/FileViewer.js";
 import { legacyPanelTarget, type ArtifactFrom } from "./artifacts/ArtifactCard.js";
 import { clearAfter } from "./chat/after-run.js";
 import { Outbox, OutboxContext } from "./chat/outbox.js";
+import { SendTray } from "./chat/SendTray.js";
 import { watchVisibleBuild } from "./build-version.js";
 import { StaleBuildBanner } from "./StaleBuildBanner.js";
 
@@ -221,15 +222,31 @@ function AccountData({
   }, [client, outbox]);
   useEffect(() => {
     outbox.setLocked(locked);
-  }, [outbox, locked, authAt]);
-  // A write of this account refused for another session's (#308): its screens lock at once — before the sign-in read
-  // says who it is now — and nothing of it comes back into a composer meanwhile.
+  }, [outbox, locked]);
+  // A write of this account refused for another session's (#308 RY7): its screens lock at once — before the sign-in
+  // read says who it is now — and nothing of it comes back meanwhile. Only a sign-in read *started after* the latest
+  // such 409 that finds this same account unlocks (an earlier answer, arriving late, never does).
+  const confirmSame = useEffectEvent(() => {
+    const gen = outbox.mismatchGen;
+    void auth.state().then(
+      (st) => {
+        if (st.user?.id === account) outbox.clearMismatch(gen);
+      },
+      () => undefined,
+    );
+  });
   useEffect(() => {
     setAccountMismatchHandler((claimed) => {
-      if (claimed === account) outbox.mismatch();
+      if (claimed !== account) return;
+      outbox.mismatch();
+      confirmSame();
     });
     return () => setAccountMismatchHandler(() => {});
   }, [outbox, account]);
+  // The sign-in read again meanwhile (the lock screen's 다시 확인, another tab): a fresh look from now.
+  useEffect(() => {
+    if (outbox.mismatched) confirmSame();
+  }, [outbox, authAt]);
   const shut = useSyncExternalStore(outbox.subscribe, () => outbox.locked);
   useEffect(() => {
     setAccountLocked(shut);
@@ -244,6 +261,7 @@ function AccountData({
             no clicks, nothing read out; only the lock screen can. */}
         <div className="account-frame" inert={shut} aria-hidden={shut || undefined}>
           {children}
+          <SendTray />
         </div>
         {shut && lockScreen}
       </OutboxContext.Provider>

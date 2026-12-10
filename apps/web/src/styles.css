@@ -463,6 +463,39 @@ h2 {
   overflow-wrap: anywhere;
 }
 /* #308: the same account's sign-in being checked again — the screens stay (messages on their way are kept), covered. */
+/* #308: "보내지 못한 글" — the account's tray of messages nothing on screen takes care of. */
+.send-tray {
+  position: fixed;
+  right: 16px;
+  top: calc(64px + env(safe-area-inset-top));
+  z-index: 50;
+  max-width: min(360px, calc(100vw - 32px));
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 12%);
+}
+.send-tray ul {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow: auto;
+}
+.send-tray li {
+  padding: 6px 4px;
+  border-top: 1px solid var(--line);
+}
+.send-tray .tray-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.send-tray .row {
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
 .account-frame {
   display: contents;
 }

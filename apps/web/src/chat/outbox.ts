@@ -35,6 +35,11 @@ export type Outgoing = {
    * once it belongs to a conversation (`attach`), and for a conversation's own composer.
    */
   draft: string | null;
+  /**
+   * The composer it was sent from (one id per composer instance): only that composer, still mounted, takes a refusal
+   * back by itself. Anything else unsettled goes to the account's tray (`trayOf`) — no other screen takes it.
+   */
+  composer: string | null;
   /** What is sent (trimmed); emptied once the server has answered. */
   text: string;
   /** As typed: what the composer gets back on a refusal; emptied once the server has answered. */
@@ -102,7 +107,17 @@ export function sentChips(items: readonly Attachment[], fileIds: readonly string
   );
 }
 
-type NewEntry = Pick<Outgoing, "key" | "target" | "draft" | "text" | "input" | "fileIds" | "attachments">;
+type NewEntry = Pick<Outgoing, "key" | "target" | "draft" | "text" | "input" | "fileIds" | "attachments"> &
+  Partial<Pick<Outgoing, "composer">>;
+
+/** A mounted composer, as the tray sees it: whether it is empty, and how it takes an entry back. */
+export type ComposerSlot = {
+  /** The conversation it uploads to (its files fit there); null for the new chat. */
+  target: string | null;
+  empty: boolean;
+  /** Puts the entry's text (and its files, when they fit) into the composer; false when it cannot now. */
+  take: (e: Outgoing) => Promise<boolean>;
+};
 
 /** Whether the list already shows this entry's message. */
 export function listed(e: Outgoing, rows: readonly Message[]): boolean {
@@ -137,8 +152,6 @@ export class Outbox {
   readonly #tags = new Map<string, Promise<string>>();
   /** Keys whose request is on its way: one request per key at a time (Enter, "다시 보내기", the #141 queue). */
   readonly #posting = new Set<string>();
-  /** The new-chat screens on view. */
-  readonly #screens = new Set<string>();
   /** Per conversation, the run a send of this tab started last (`active-run` answers from before it are not taken). */
   readonly #started = new Map<string, { runId: string; at: number }>();
   /** Runs whose end this tab has seen: a late send answer never follows one again. */
@@ -181,6 +194,7 @@ export class Outbox {
     this.#set([
       ...this.#items,
       {
+        composer: null,
         ...e,
         tag: null,
         state: held ? "held" : "sending",
@@ -273,12 +287,12 @@ export class Outbox {
           ? [e]
           : e.confirmed
             ? []
-            : // A held one was never sent: simply given back (on the new-chat screen).
+            : // A held one was never sent: simply given back (to the tray).
               [
                 {
                   ...e,
                   gone: true,
-                  ...(e.state === "held" ? { state: "refused" as const, error: null } : {}),
+                  ...(e.state === "held" ? { state: "refused" as const, error: null, composer: null } : {}),
                 },
               ],
       ),
@@ -298,19 +312,37 @@ export class Outbox {
   get locked() {
     return this.#locked || this.#mismatch;
   }
-  mismatch() {
-    if (this.#mismatch) return;
-    this.#mismatch = true;
+  #mismatchGen = 0;
+  /** A 409 `account_mismatch`: locked, and a new generation — only a sign-in read started after it may unlock. */
+  mismatch(): number {
+    this.#mismatchGen++;
+    if (!this.#mismatch) {
+      this.#mismatch = true;
+      this.#set([...this.#items]);
+    }
+    return this.#mismatchGen;
+  }
+  get mismatchGen() {
+    return this.#mismatchGen;
+  }
+  /**
+   * A sign-in read started at generation `gen` (after that 409) found this same account: unlocked — unless another
+   * 409 came meanwhile.
+   */
+  clearMismatch(gen: number) {
+    if (!this.#mismatch || gen !== this.#mismatchGen) return;
+    this.#mismatch = false;
+    if (!this.locked) for (const fn of this.#unlocked.splice(0)) fn();
     this.#set([...this.#items]);
   }
   get mismatched() {
     return this.#mismatch;
   }
-  /** The sign-in being checked again (`true`), or known again for this account (`false`: a mismatch is over too). */
+  /** The sign-in being checked again (its read failing): `true`; known again: `false` (a mismatch stays locked until
+   * `clearMismatch`). */
   setLocked(locked: boolean) {
     const was = this.locked;
     this.#locked = locked;
-    if (!locked) this.#mismatch = false;
     if (!this.locked) for (const fn of this.#unlocked.splice(0)) fn();
     if (was !== this.locked) this.#set([...this.#items]); // screens read `locked` again
   }
@@ -347,18 +379,50 @@ export class Outbox {
     return new Set(this.#items.flatMap((e) => e.fileIds));
   }
 
-  /** A new-chat screen is on view. */
-  openScreen(draft: string) {
-    this.#screens.add(draft);
+  readonly #composers = new Map<string, ComposerSlot>();
+  readonly #views = new Map<string, number>();
+
+  /** A composer is mounted (or tells it has changed): the tray may offer it what it holds. */
+  setComposer(id: string, slot: ComposerSlot | null) {
+    if (slot) this.#composers.set(id, slot);
+    else this.#composers.delete(id);
+    this.#set([...this.#items]);
   }
 
-  /** It goes. */
-  closeScreen(draft: string) {
-    this.#screens.delete(draft);
+  hasComposer(id: string | null): boolean {
+    return !!id && this.#composers.has(id);
   }
 
-  isScreenOpen(draft: string): boolean {
-    return this.#screens.has(draft);
+  /** The composer on screen that can take a message back now: mounted and empty (the latest one). */
+  usableComposer(): ComposerSlot | undefined {
+    return [...this.#composers.values()].reverse().find((c) => c.empty);
+  }
+
+  /** A conversation's thread is on screen (its unknown messages show there, with 다시 보내기). */
+  view(target: string, on: boolean) {
+    const n = (this.#views.get(target) ?? 0) + (on ? 1 : -1);
+    if (n > 0) this.#views.set(target, n);
+    else this.#views.delete(target);
+    this.#set([...this.#items]);
+  }
+
+  viewing(target: string | null): boolean {
+    return !!target && this.#views.has(target);
+  }
+
+  /**
+   * Held messages of a conversation that turned out not to be writable (a shared reader's, 403): never sent — given
+   * back to the tray with the reason.
+   */
+  refuseHeld(target: string, error: string, code: string) {
+    if (!this.#items.some((e) => e.target === target && e.state === "held")) return;
+    this.#set(
+      this.#items.map((e) =>
+        e.target === target && e.state === "held"
+          ? { ...e, state: "refused" as const, error, code, composer: null }
+          : e,
+      ),
+    );
   }
 
   /** The new chat's first message has its conversation: it belongs to it from now on (shown and sent there). */
@@ -388,6 +452,20 @@ export class Outbox {
     this.#posting.clear();
     this.#set([]);
   }
+}
+
+/**
+ * The account's tray (#308 RY6): messages sent that nothing on screen takes care of — refused ones whose composer is
+ * gone (or whose conversation is), held ones refused (404, 403, a shared reader's), unknown ones of a deleted
+ * conversation or of one not on screen. They leave it only when taken back into a composer, thrown away, or accepted.
+ */
+export function trayOf(o: Outbox, items: readonly Outgoing[]): Outgoing[] {
+  return items.filter((e) => {
+    if (e.confirmed) return false;
+    if (e.state === "refused") return e.gone || !o.hasComposer(e.composer);
+    if (e.state === "unknown") return e.gone || !o.viewing(e.target);
+    return false;
+  });
 }
 
 /** What a thread shows after its list: entries of `mine` not in the list yet (a refused one is the composer's). */

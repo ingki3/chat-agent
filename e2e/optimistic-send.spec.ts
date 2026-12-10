@@ -38,6 +38,23 @@ async function openChat(page: Page, baseURL: string, title: string) {
   return c;
 }
 
+/**
+ * The account's tray of sent messages nothing on screen takes care of (#308 RY6): it has `text` — opened, and the
+ * message put into the (empty) composer on screen. `noResend`: it offers no 다시 보내기 (its conversation is gone).
+ */
+async function fromTray(page: Page, text: string, opts: { noResend?: boolean } = {}) {
+  const tray = page.getByTestId("send-tray");
+  await expect(tray).toBeVisible();
+  const toggle = tray.getByRole("button", { name: /보내지 못한 글/ });
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  const item = tray.getByTestId("tray-item").filter({ hasText: text });
+  await expect(item).toBeVisible();
+  if (opts.noResend) await expect(item.getByRole("button", { name: "다시 보내기" })).toHaveCount(0);
+  await item.getByRole("button", { name: "입력창으로" }).click();
+  await expect(box(page)).toHaveValue(text);
+  await expect(item).toHaveCount(0);
+}
+
 /** Lets FakeRuntime's `/gate <name>` reply go on (sent from a conversation of its own). */
 async function releaseGate(page: Page, baseURL: string, name: string) {
   const c = await newConversation(page.request, baseURL, `release ${name}`);
@@ -745,8 +762,9 @@ for (const stay of [false, true])
     await page.waitForTimeout(800);
     // The deleted conversation's own composer never takes it (it goes with that screen).
     if (stay) await expect(box(page)).toHaveValue("");
+    // In the account's tray (not put back by any screen by itself), taken into the new chat's composer.
     await openNewChat(page, isMobile);
-    await expect(box(page)).toHaveValue("지워진 대화로 간 글");
+    await fromTray(page, "지워진 대화로 간 글", { noResend: true });
     await expect(
       page.getByRole("alert").filter({ hasText: "다시 붙일 수 없는 파일: 잃을첨부.txt" }),
     ).toBeVisible();
@@ -948,7 +966,7 @@ test("new chat: a first message that failed before its conversation was made, af
   go.open();
   await page.waitForTimeout(500);
   await openNewChat(page, isMobile);
-  await expect(box(page)).toHaveValue("만들기 전 실패 글");
+  await fromTray(page, "만들기 전 실패 글");
   await expect(page.getByRole("alert").filter({ hasText: "입력값을 확인하세요" })).toBeVisible();
   await expect(pendingRows(page)).toHaveCount(0);
   await page.unrouteAll({ behavior: "ignoreErrors" });
@@ -1118,7 +1136,7 @@ test("the sign-in check fails for a while: the screens are covered, nothing sent
 });
 
 for (const kind of ["refused", "unknown"] as const)
-  test(`a ${kind} message whose conversation is then deleted: the new-chat screen has it (${kind === "unknown" ? "다시 보내기 → 404 → back" : "back at once"})`, async ({
+  test(`a ${kind} message whose conversation is then deleted: it is in the tray, taken into the new chat`, async ({
     page,
     baseURL,
     isMobile,
@@ -1173,12 +1191,7 @@ for (const kind of ["refused", "unknown"] as const)
     await refocus(page);
     await expect(page.getByText("대화를 열 수 없어요")).toBeVisible();
     await openNewChat(page, isMobile);
-    if (kind === "unknown") {
-      const unknown = page.getByTestId("send-unknown");
-      await expect(unknown).toBeVisible();
-      await unknown.getByRole("button", { name: "다시 보내기" }).click();
-    }
-    await expect(box(page)).toHaveValue("지워진 대화의 글 은행");
+    await fromTray(page, "지워진 대화의 글 은행", { noResend: true });
     await expect(pendingRows(page)).toHaveCount(0);
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
@@ -1248,8 +1261,9 @@ test("new chat: its settings refused after its conversation was made (screen lef
   await openFromSidebar(page, isMobile, other.id);
   settings.open();
   await page.waitForTimeout(500);
+  // Its screen is gone: in the tray; taken into that conversation's composer, its file with it.
   await openFromSidebar(page, isMobile, settings.id());
-  await expect(box(page)).toHaveValue("설정 거절될 글");
+  await fromTray(page, "설정 거절될 글");
   await expect(chips(page)).toHaveCount(1);
   await expect(chips(page).first()).toContainText("함께갈.txt");
   await expect(page.getByRole("alert").filter({ hasText: "허용되지 않은 모델" })).toBeVisible();
@@ -1275,7 +1289,8 @@ test("new chat: its conversation deleted before its settings — refused, back h
     (await page.request.delete(`/api/conversations/${first}`, { headers: csrf(baseURL!) })).status(),
   ).toBe(200);
   settings.open();
-  await expect(box(page)).toHaveValue("다시 만들 대화의 글");
+  // Refused because its conversation is gone: the tray (never put back by itself), taken here.
+  await fromTray(page, "다시 만들 대화의 글", { noResend: true });
   await expect(page).toHaveURL(/\/$/);
   await page.unroute(/\/api\/conversations\/[^/]+\/settings$/);
   await box(page).press("Enter");
@@ -1316,7 +1331,8 @@ test("new chat: its first send refused while another tab's reply makes an artifa
     ).status(),
   ).toBe(201);
   go.open();
-  await expect(box(page)).toHaveValue("거절될 첫 글");
+  // The composer that sent it (the new chat's) is gone: in the tray, taken into this conversation's composer.
+  await fromTray(page, "거절될 첫 글");
   await page.waitForTimeout(5_500);
   await refocus(page);
   await expect(reply(page)).toHaveAttribute("data-status", "streaming");
@@ -1441,7 +1457,7 @@ test("a refused message waiting beside new text, then the conversation deleted f
   await page.getByRole("menuitem", { name: "삭제" }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator(".topbar .title")).toHaveText("새 대화");
-  await expect(box(page)).toHaveValue("메뉴 삭제 뒤 찾을 글");
+  await fromTray(page, "메뉴 삭제 뒤 찾을 글", { noResend: true });
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -1533,7 +1549,7 @@ test("new chat: the chip's preview refused after a file made the conversation (s
   go.open();
   await page.waitForTimeout(500);
   await openFromSidebar(page, isMobile, target);
-  await expect(box(page)).toHaveValue("미리보기 거절될 글");
+  await fromTray(page, "미리보기 거절될 글");
   await expect(chips(page)).toHaveCount(1);
   await expect(chips(page).first()).toContainText("미리보기첨부.txt");
   await page.unrouteAll({ behavior: "ignoreErrors" });
@@ -1584,8 +1600,9 @@ test("a proxy's 404 page for the conversation is not a deletion: the refused mes
   await expect(box(page)).toHaveValue("");
   proxy = false;
   // Still its own: back on it, its composer (empty now) takes it back.
+  // Not deleted: in the tray (its composer went with the error page), taken back on its own conversation.
   await openFromSidebar(page, isMobile, c.id);
-  await expect(box(page)).toHaveValue("프록시 뒤에 남을 글");
+  await fromTray(page, "프록시 뒤에 남을 글");
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -1709,7 +1726,7 @@ test("refused off screen, then its conversation deleted in another tab: the new-
     (await page.request.delete(`/api/conversations/${c.id}`, { headers: csrf(baseURL!) })).status(),
   ).toBe(200);
   await openNewChat(page, isMobile);
-  await expect(box(page)).toHaveValue("화면 밖에서 거절될 글");
+  await fromTray(page, "화면 밖에서 거절될 글", { noResend: true });
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -1762,7 +1779,7 @@ test("held before the owner was known, and the conversation turns out deleted (4
   go.open();
   await expect(page.getByText("대화를 열 수 없어요")).toBeVisible();
   await openNewChat(page, isMobile);
-  await expect(box(page)).toHaveValue("읽기 전에 쓴 글 개암");
+  await fromTray(page, "읽기 전에 쓴 글 개암", { noResend: true });
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -1790,10 +1807,177 @@ test("unknown off screen, then its conversation deleted: the new-chat screen fin
     (await page.request.delete(`/api/conversations/${target}`, { headers: csrf(baseURL!) })).status(),
   ).toBe(200);
   await openNewChat(page, isMobile);
-  const unknown = page.getByTestId("send-unknown");
-  await expect(unknown).toBeVisible();
-  await unknown.getByRole("button", { name: "다시 보내기" }).click();
-  await expect(box(page)).toHaveValue("미확인으로 남을 글 머루");
+  await fromTray(page, "미확인으로 남을 글 머루", { noResend: true });
   await expect(pendingRows(page)).toHaveCount(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("RY7: a 409 account_mismatch locks at once; a sign-in answer from before it never unlocks — only a fresh one does", async ({
+  page,
+}) => {
+  await useAccount(page, SON);
+  await page.goto("/");
+  await expect(page.getByTestId("whoami")).toHaveText(SON.name);
+  const seen = gate();
+  const go = gate();
+  await page.route(/\/api\/conversations$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  let holdAuth = false;
+  const heldAuth: Route[] = [];
+  await page.route("**/api/auth/state", (route) => (holdAuth ? void heldAuth.push(route) : route.fallback()));
+  await box(page).fill("아들의 글 앵두나무");
+  await box(page).press("Enter");
+  await seen.p;
+  // A sign-in read started before the 409 (still the son's session): held.
+  holdAuth = true;
+  await page.waitForTimeout(5_500);
+  await refocus(page);
+  await expect.poll(() => heldAuth.length).toBeGreaterThan(0);
+  const early = heldAuth.splice(0);
+  // Another tab signs in as mom; the son's write is refused.
+  await useAccount(page, MOM);
+  go.open();
+  const lock = page.getByTestId("auth-lock");
+  await expect(lock).toBeVisible();
+  for (const frame of await page.locator(".account-frame").all())
+    await expect(frame).toHaveAttribute("inert", "");
+  await expect(box(page)).toHaveValue("");
+  // The early answer (the son, from before the 409) arrives: still locked, the text nowhere.
+  for (const r of early) await r.fallback();
+  await page.waitForTimeout(800);
+  await expect(lock).toBeVisible();
+  await expect(box(page)).toHaveValue("");
+  await expect(page.getByText("아들의 글 앵두나무")).toHaveCount(0);
+  // The fresh reads (mom's) answer: mom's screens, without the son's text.
+  holdAuth = false;
+  for (const r of heldAuth.splice(0)) await r.fallback();
+  await expect(page.getByTestId("whoami")).toHaveText(MOM.name, { timeout: 10_000 });
+  await expect(page.getByText("아들의 글 앵두나무")).toHaveCount(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("a shared reader's Enter held before the owner was known: never sent — in the tray with the reason", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const owner = await newMember(browser, baseURL!, "r8-owner");
+  const viewer = await newMember(browser, baseURL!, "r8-viewer");
+  await signIn(page, baseURL!, owner);
+  const conv = await newConversation(page.request, baseURL!, `공유 보류 ${tag()}`);
+  expect(
+    (
+      await page.request.post(`/api/conversations/${conv.id}/shares`, {
+        data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+        headers: csrf(baseURL!),
+      })
+    ).status(),
+  ).toBe(201);
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const vpage = await ctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  const go = gate();
+  await vpage.route(`**/api/conversations/${conv.id}`, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    await go.p;
+    await route.fallback();
+  });
+  let posts = 0;
+  vpage.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${conv.id}/messages`)
+      posts++;
+  });
+  await vpage.goto(`/c/${conv.id}`);
+  await box(vpage).fill("읽기만 하는 사람의 글");
+  await box(vpage).press("Enter");
+  await expect(vpage.getByTestId("queued-send")).toBeVisible();
+  go.open();
+  const tray = vpage.getByTestId("send-tray");
+  await expect(tray).toBeVisible();
+  await tray.getByRole("button", { name: /보내지 못한 글/ }).click();
+  await expect(tray.getByTestId("tray-item")).toContainText("권한이 없어요");
+  await fromTray(vpage, "읽기만 하는 사람의 글");
+  expect(posts).toBe(0);
+  await ctx.close();
+});
+
+test("held, then the screen left before the owner was known, and the conversation deleted: the tray has it", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const other = await newConversation(page.request, baseURL!, `보류 중 떠난 곳 ${tag()}`);
+  const c = await newConversation(page.request, baseURL!, `보류 중 지워질 ${tag()}`);
+  const go = gate();
+  let firstGet = true;
+  await page.route(`**/api/conversations/${c.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !firstGet) return route.fallback();
+    firstGet = false;
+    await go.p;
+    await route.fallback();
+  });
+  await page.goto(`/c/${c.id}`);
+  await box(page).fill("떠나기 전 보류한 글");
+  await box(page).press("Enter");
+  await expect(page.getByTestId("queued-send")).toBeVisible();
+  await openFromSidebar(page, isMobile, other.id);
+  expect(
+    (await page.request.delete(`/api/conversations/${c.id}`, { headers: csrf(baseURL!) })).status(),
+  ).toBe(200);
+  go.open();
+  await refocus(page);
+  await openNewChat(page, isMobile);
+  await fromTray(page, "떠나기 전 보류한 글", { noResend: true });
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("refused off screen, then deleted, then back on that conversation's address: nothing is consumed — the tray has it", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const other = await newConversation(page.request, baseURL!, `잠깐 들른 ${tag()}`);
+  const c = await openChat(page, baseURL!, "돌아올 지운 대화");
+  const name = `o308-${tag()}`;
+  const seen = gate();
+  const go = gate();
+  let first = true;
+  await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
+    if (route.request().method() !== "POST" || !first) return route.fallback();
+    first = false;
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  await box(page).fill("돌아와도 남을 글");
+  await box(page).press("Enter");
+  await seen.p;
+  expect(
+    (
+      await page.request.post(`/api/conversations/${c.id}/messages`, {
+        data: { text: `/gate ${name}` },
+        headers: csrf(baseURL!),
+      })
+    ).status(),
+  ).toBe(201);
+  await openFromSidebar(page, isMobile, other.id);
+  go.open(); // refused (409) while this tab is elsewhere
+  await page.waitForTimeout(500);
+  await releaseGate(page, baseURL!, name);
+  await idle(page, c.id);
+  expect(
+    (await page.request.delete(`/api/conversations/${c.id}`, { headers: csrf(baseURL!) })).status(),
+  ).toBe(200);
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/c/${c.id}$`));
+  await page.waitForTimeout(800);
+  await openNewChat(page, isMobile);
+  await fromTray(page, "돌아와도 남을 글");
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

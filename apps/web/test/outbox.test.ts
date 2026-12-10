@@ -13,6 +13,7 @@ import {
   pendingOf,
   replaced,
   sentChips,
+  trayOf,
   type SendResult,
 } from "../src/chat/outbox.js";
 
@@ -491,12 +492,19 @@ describe("the sign-in checked again", () => {
     expect(post).toHaveBeenCalledOnce();
   });
 
-  it("a write refused for another account locks at once; a fresh read of this same account unlocks", () => {
+  it("a write refused for another account locks at once; only a read started after the latest 409 unlocks", () => {
     const o = new Outbox("u-son");
     expect(o.locked).toBe(false);
-    o.mismatch();
+    const first = o.mismatch();
     expect(o.locked).toBe(true);
+    // The ordinary sign-in lock clearing says nothing about the mismatch.
     o.setLocked(false);
+    expect(o.locked).toBe(true);
+    // Another 409 meanwhile: a read started before it (generation `first`) does not unlock.
+    const second = o.mismatch();
+    o.clearMismatch(first);
+    expect(o.locked).toBe(true);
+    o.clearMismatch(second);
     expect(o.locked).toBe(false);
   });
 
@@ -512,18 +520,45 @@ describe("the sign-in checked again", () => {
   });
 });
 
-describe("new-chat screens", () => {
-  it("a first message belongs to its conversation once it is made; no other screen takes it", () => {
+describe("the tray (#308 RY6)", () => {
+  it("holds what no mounted composer or open thread takes care of — and only those", () => {
     const o = new Outbox();
-    o.openScreen("d1");
+    o.setComposer("c-here", { target: "c1", empty: true, take: async () => true });
+    o.add(entry("k-own", { composer: "c-here" }));
+    o.fail("k-own", "refused", "아직 답하는 중이에요.", "run_in_progress");
+    o.add(entry("k-left", { composer: "c-gone" }));
+    o.fail("k-left", "refused", "아직 답하는 중이에요.", "run_in_progress");
+    o.add(entry("k-gone", { composer: "c-here" }));
+    o.fail("k-gone", "refused", "찾을 수 없어요.", "not_found", true);
+    o.add(entry("k-unk", { target: "c2" }));
+    o.fail("k-unk", "unknown", "x", null);
+    o.add(entry("k-held", { target: "c3" }), true);
+    const tray = () => trayOf(o, o.snapshot()).map((e) => e.key);
+    // Its own composer (still mounted) takes "k-own"; "k-unk" is unknown with its thread not on screen.
+    expect(tray()).toEqual(["k-left", "k-gone", "k-unk"]);
+    o.view("c2", true);
+    expect(tray()).toEqual(["k-left", "k-gone"]);
+    o.setComposer("c-here", null);
+    expect(tray()).toEqual(["k-own", "k-left", "k-gone"]);
+    // A held message of a conversation not writable for this account: never sent, in the tray.
+    o.refuseHeld("c3", "권한이 없어요.", "forbidden");
+    expect(o.get("k-held")).toMatchObject({ state: "refused", composer: null });
+    expect(tray()).toContain("k-held");
+  });
+
+  it("offers the composer on screen only while it is empty", () => {
+    const o = new Outbox();
+    o.setComposer("c-1", { target: null, empty: false, take: async () => true });
+    expect(o.usableComposer()).toBeUndefined();
+    o.setComposer("c-1", { target: null, empty: true, take: async () => true });
+    expect(o.usableComposer()).toBeDefined();
+  });
+
+  it("a first message belongs to its conversation once it is made", () => {
+    const o = new Outbox();
     o.add(entry("k-1", { target: null, draft: "d1" }));
-    o.closeScreen("d1");
-    o.openScreen("d2");
-    expect(o.get("k-1")?.draft).toBe("d1"); // never moved to d2
     o.attach("k-1", "c9");
     expect(o.get("k-1")).toMatchObject({ target: "c9", draft: null });
-    expect(o.isScreenOpen("d1")).toBe(false);
-    expect(o.isScreenOpen("d2")).toBe(true);
   });
 });
 
