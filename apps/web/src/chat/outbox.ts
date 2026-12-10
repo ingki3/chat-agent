@@ -578,6 +578,8 @@ export function trayOf(o: Outbox, items: readonly Outgoing[]): Outgoing[] {
     if (e.confirmed) return false;
     // Put back into a composer still on screen: shown folded ("입력창에 있음"); that composer gone, shown again.
     if (e.restoredTo) return true;
+    // Its conversation deleted: here, whatever it was doing (never a bubble — r12/r13).
+    if (e.gone) return true;
     // Refused: its own composer (still there) offers one at a time — the first; any other is here.
     if (e.state === "refused") {
       if (e.gone || !restorable(e) || !o.offers(e.composer)) return true;
@@ -669,10 +671,16 @@ export async function dispatchSend(
   // owner check sends nothing. (An unknown one may still go with its own key: the server answers that key once.)
   const cur = o.get(key);
   if (cur?.restoredTo && cur.state === "refused") return "busy";
-  // Its conversation found deleted: nothing more goes (the tray has it) — r12.
-  if (cur?.gone) return "gone";
   if (!o.claim(key)) return "busy";
   try {
+    // Its conversation found deleted: nothing more goes (the tray has it) — r12. Not sent yet (no request of it can be
+    // on its way: this key is claimed here): refused, so it can be put back into a composer; possibly stored once
+    // (uncertain): it stays so — 복사·버리기 only (r13).
+    const at = o.get(key);
+    if (at?.gone) {
+      if (at.state === "sending" || at.state === "held") o.patch(key, { state: "refused" });
+      return "gone";
+    }
     if (offline()) return heldOffline(o, key);
     o.patch(key, { state: "sending", error: null, code: null });
     let r: SendResult;
@@ -685,7 +693,7 @@ export async function dispatchSend(
       const now = o.get(key);
       if (!now) return "gone";
       if (now.gone) {
-        o.patch(key, { state: now.uncertain ? "unknown" : "refused" });
+        o.patch(key, { state: "refused" });
         return "gone";
       }
       r = await steps.post(now);

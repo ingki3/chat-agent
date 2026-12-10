@@ -596,6 +596,13 @@ h2 {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+/* A sent message's notices (#308): a line of their own above the buttons — never squeezed between them. */
+.composer .bar > [data-testid="send-refused"],
+.composer .bar > [data-testid="research-maybe-asked"] {
+  flex: 1 1 100%;
+  order: -1;
 }
 /* Attachments (#22): chips above the input, a dashed outline while files are dragged over. */
 .composer .box.dragging {

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Browser, type Page, type Route } from "@playwright/test";
 import { ADMIN, MOM, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 
 /**
@@ -2912,4 +2912,214 @@ test("r12: a 깊이 조사 question from the new chat failing before its request
   await expect(item.getByTestId("tray-status")).not.toContainText("깊이 조사");
   await expect(item.getByRole("button", { name: "입력창으로" })).toBeEnabled();
   await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+/** A context of `who`'s own, the size of this project's (a reader's screen beside the owner's). */
+async function otherContext(browser: Browser, baseURL: string, isMobile: boolean) {
+  return browser.newContext({
+    baseURL,
+    ...(isMobile ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {}),
+  });
+}
+
+/** A conversation of `owner` shared (live) with `viewer`. */
+async function sharedWith(page: Page, baseURL: string, viewerId: string, title: string) {
+  const conv = await newConversation(page.request, baseURL, `${title} ${tag()}`);
+  expect(
+    (
+      await page.request.post(`/api/conversations/${conv.id}/shares`, {
+        data: { target: { audience: "users", userIds: [viewerId] }, mode: "live" },
+        headers: csrf(baseURL),
+      })
+    ).status(),
+  ).toBe(201);
+  return conv;
+}
+
+test("r13: a shared reader's Enter (the owner known): nothing optimistic — the text stays, read-only, while it is asked; refused (403): still there — one POST, nothing stored", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const owner = await newMember(browser, baseURL!, "r13-owner");
+  const viewer = await newMember(browser, baseURL!, "r13-viewer");
+  await signIn(page, baseURL!, owner);
+  const conv = await sharedWith(page, baseURL!, viewer.id, "독자 제출");
+  const ctx = await otherContext(browser, baseURL!, isMobile);
+  const vpage = await ctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  await vpage.goto(`/c/${conv.id}`);
+  await expect(vpage.locator(".topbar .title")).toContainText(conv.title);
+  const seen = gate();
+  const go = gate();
+  let posts = 0;
+  await vpage.route(`**/api/conversations/${conv.id}/messages`, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posts++;
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  await box(vpage).fill("독자가 보낸 글 자몽");
+  await box(vpage).press("Enter");
+  await seen.p;
+  // Nothing left the composer: the text stays, and cannot be changed nor sent again while it is asked.
+  await expect(box(vpage)).toHaveValue("독자가 보낸 글 자몽");
+  await expect(box(vpage)).not.toBeEditable();
+  await box(vpage).press("x");
+  await box(vpage).press("Enter");
+  await expect(box(vpage)).toHaveValue("독자가 보낸 글 자몽");
+  await expect(pendingRows(vpage)).toHaveCount(0);
+  go.open();
+  await expect(vpage.getByRole("alert").filter({ hasText: "권한이 없어요" })).toBeVisible();
+  await expect(box(vpage)).toHaveValue("독자가 보낸 글 자몽");
+  await expect(box(vpage)).toBeEditable();
+  await vpage.waitForTimeout(500);
+  expect(posts).toBe(1);
+  expect(await stored(page, conv.id, "독자가 보낸 글 자몽")).toBe(0);
+  await ctx.close();
+});
+
+test("r13: new chat — its settings answered late while its conversation is deleted here: never moved there; nothing sent — refused, into the composer again", async ({
+  page,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  await page.goto("/");
+  await page
+    .getByTestId("file-input")
+    .setInputFiles([{ name: "설정뒤삭제.txt", mimeType: "text/plain", buffer: Buffer.from("s") }]);
+  await expect(chips(page).first()).toHaveAttribute("data-status", "done");
+  // The chip changed after the file made the conversation: a settings PUT — done by the server, its answer held.
+  const chip = page.locator("#runtime-chip");
+  await expect(chip).toContainText("Claude Code · Opus 5.5");
+  await chip.click();
+  await page
+    .getByRole("dialog", { name: "런타임·모델 선택" })
+    .getByLabel("모델")
+    .selectOption({ label: "Fake Small" });
+  await expect(chip).toContainText("Fake Small");
+  await page.keyboard.press("Escape");
+  const seen = gate();
+  const go = gate();
+  let id = "";
+  await page.route(/\/api\/conversations\/[^/]+\/settings$/, async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    id = new URL(route.request().url()).pathname.split("/")[3]!;
+    const response = await route.fetch();
+    seen.open();
+    await go.p;
+    await route.fulfill({ response });
+  });
+  let posts = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /^\/api\/conversations\/[^/]+\/messages$/.test(new URL(r.url()).pathname))
+      posts++;
+  });
+  await box(page).fill("설정 뒤 지워질 대화의 글");
+  await box(page).press("Enter");
+  await seen.p;
+  // Deleted from its menu here (the sidebar) before the settings' answer arrives.
+  if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+  page.once("dialog", (d) => void d.accept());
+  await page
+    .locator(".conv")
+    .filter({ has: page.locator(`a[href="/c/${id}"]`) })
+    .getByRole("button", { name: /메뉴$/ })
+    .click();
+  await page.getByRole("menuitem", { name: "삭제" }).click();
+  await expect(page.locator(`a[href="/c/${id}"]`)).toHaveCount(0);
+  const close = page.getByRole("button", { name: "메뉴 닫기" });
+  if (isMobile && (await close.isVisible())) await close.click();
+  go.open();
+  await page.waitForTimeout(800);
+  // Never moved to the deleted address; nothing sent; back into this composer from the tray.
+  await expect(page).toHaveURL(/\/$/);
+  await fromTray(page, "설정 뒤 지워질 대화의 글", { noResend: true });
+  expect(posts).toBe(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+for (const where of ["composer", "tray"] as const)
+  test(`r13: a 깊이 조사 question whose outcome is unknown, thrown away (${where}): the guard and the tray's row go together — the same text goes afresh, once`, async ({
+    page,
+    baseURL,
+  }) => {
+    const who = await newMember(page.context().browser()!, baseURL!, `o308-r13-${where}`);
+    await signIn(page, baseURL!, who);
+    const c = await newConversation(page.request, baseURL!, `조사 버리기 ${tag()}`);
+    await page.goto(`/c/${c.id}`);
+    await expect(page.locator(".topbar .title")).toHaveText(c.title);
+    const text = `버리고 다시 쓸 글 ${where}`;
+    await refuse(page, baseURL!, c.id, text);
+    // The question never reaches the server: its outcome unknown all the same.
+    await page.route(`**/api/conversations/${c.id}/research`, (route) => route.abort("connectionreset"));
+    await page.getByTestId("research-start").click();
+    const notice = page.getByTestId("research-maybe-asked");
+    await expect(notice).toBeVisible();
+    const tray = page.getByTestId("send-tray");
+    await tray.getByRole("button", { name: /보내지 못한 글/ }).click();
+    const item = tray.getByTestId("tray-item").filter({ hasText: text });
+    await expect(item.getByTestId("tray-status")).toHaveText(
+      "깊이 조사 질문으로 보냈는지 확인하지 못했어요.",
+    );
+    // Kept as long as it is not thrown away: Enter sends nothing.
+    await box(page).press("Enter");
+    await page.waitForTimeout(300);
+    expect(await stored(page, c.id, text)).toBe(0);
+    if (where === "composer") {
+      await notice.getByRole("button", { name: "버리기" }).click();
+      await expect(box(page)).toHaveValue("");
+      await box(page).fill(text);
+    } else await item.getByRole("button", { name: "버리기" }).click();
+    await expect(notice).toHaveCount(0);
+    await expect(item).toHaveCount(0);
+    await expect(box(page)).toHaveValue(text);
+    await box(page).press("Enter");
+    await expect.poll(() => stored(page, c.id, text)).toBe(1);
+    await expect(reply(page)).toHaveAttribute("data-status", "complete");
+    expect(await stored(page, c.id, text)).toBe(1);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+
+test("r13: a held Enter cancelled, the screen left, then the conversation found shared: the tray gives the reason", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const owner = await newMember(browser, baseURL!, "r13c-owner");
+  const viewer = await newMember(browser, baseURL!, "r13c-viewer");
+  await signIn(page, baseURL!, owner);
+  const conv = await sharedWith(page, baseURL!, viewer.id, "떠난 뒤 공유 확인");
+  const ctx = await otherContext(browser, baseURL!, isMobile);
+  const vpage = await ctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  const go = gate();
+  await vpage.route(`**/api/conversations/${conv.id}`, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    await go.p;
+    await route.fallback();
+  });
+  let posts = 0;
+  vpage.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${conv.id}/messages`)
+      posts++;
+  });
+  await vpage.goto(`/c/${conv.id}`);
+  await box(vpage).fill("취소하고 떠난 글 모과");
+  await box(vpage).press("Enter");
+  const queued = vpage.getByTestId("queued-send");
+  await expect(queued).toBeVisible();
+  await queued.getByRole("button", { name: "취소" }).click();
+  await openNewChat(vpage, isMobile);
+  go.open();
+  const tray = vpage.getByTestId("send-tray");
+  await tray.getByRole("button", { name: /보내지 못한 글/ }).click();
+  const item = tray.getByTestId("tray-item").filter({ hasText: "취소하고 떠난 글 모과" });
+  await expect(item.getByTestId("tray-status")).toHaveText("권한이 없어요.");
+  await vpage.waitForTimeout(300);
+  expect(posts).toBe(0);
+  await ctx.close();
 });

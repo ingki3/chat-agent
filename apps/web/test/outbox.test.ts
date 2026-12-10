@@ -702,6 +702,27 @@ describe("the tray (#308 RY6)", () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it("r13: a first send whose conversation was deleted before any request: refused (back into a composer); once possibly stored: never", async () => {
+    const o = new Outbox();
+    o.add(entry("k-new"));
+    o.targetGone("c1");
+    const post = vi.fn();
+    expect(await dispatchSend(o, "k-new", { post, accepted: () => {} })).toBe("gone");
+    expect(post).not.toHaveBeenCalled();
+    expect(o.get("k-new")).toMatchObject({ state: "refused", gone: true, uncertain: false });
+    expect(restorable(o.get("k-new"))).toBe(true);
+    expect(trayOf(o, o.snapshot()).map((e) => e.key)).toEqual(["k-new"]);
+    // Possibly stored once: its key kept, uncertain — never into a composer.
+    o.add(entry("k-unk", { target: "c2" }));
+    o.fail("k-unk", "unknown", "x", null);
+    o.patch("k-unk", { state: "sending" });
+    o.targetGone("c2");
+    expect(await dispatchSend(o, "k-unk", { post, accepted: () => {} })).toBe("gone");
+    expect(o.get("k-unk")).toMatchObject({ gone: true, uncertain: true });
+    expect(restorable(o.get("k-unk"))).toBe(false);
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("offers the composer on screen only while it is empty", () => {
     const o = new Outbox();
     o.setComposer("c-1", { target: null, empty: false, take: async () => true, writable: true });

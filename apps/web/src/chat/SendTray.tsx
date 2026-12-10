@@ -113,8 +113,11 @@ export function SendTray() {
             .filter((e) => e.target === t && e.state === "held" && !outbox.viewing(t));
           // Each still held right now (one taken into a composer meanwhile is that composer's to send).
           if (c.owned !== true) {
-            // A reader of a shared conversation cannot send there: never sent — kept here, with the reason.
-            outbox.refuseHeld(t, errorText(new ApiError(403, "forbidden")), "forbidden");
+            // A reader of a shared conversation cannot send there: never sent — kept here, with the reason (a held one
+            // cancelled before it was known, too — r13).
+            const why = errorText(new ApiError(403, "forbidden"));
+            outbox.refuseHeld(t, why, "forbidden");
+            outbox.markForbidden(t, why);
             return;
           }
           for (const e of held) if (outbox.get(e.key)?.state === "held") void sendEntry(qc, outbox, e.key);
@@ -123,8 +126,10 @@ export function SendTray() {
           if (outbox.closed) return;
           if (isGone(err)) outbox.targetGone(t);
           else if (!current()) return;
-          else if (err instanceof ApiError && err.status === 403)
+          else if (err instanceof ApiError && err.status === 403) {
             outbox.refuseHeld(t, errorText(err), "forbidden");
+            outbox.markForbidden(t, errorText(err));
+          }
           // Anything else: looked at again on 다시 확인, the next focus or list read.
           else setUnchecked((s) => new Set(s).add(t));
         },
@@ -135,6 +140,7 @@ export function SendTray() {
   if (outbox.locked || !tray.length) return null;
   const slot = outbox.usableComposer();
   const status = (e: Outgoing): { head: string; detail: string | null } => {
+    if (e.gone) return { head: "대화가 지워졌어요.", detail: e.error };
     if (e.state === "sending") return { head: "보내는 중…", detail: null };
     if (e.state === "held")
       return {
@@ -147,7 +153,6 @@ export function SendTray() {
         head: "깊이 조사 질문으로 보냈는지 확인하지 못했어요.",
         detail: "복사해서 확인한 뒤 다시 써 주세요.",
       };
-    if (e.gone) return { head: "대화가 지워졌어요.", detail: e.error };
     if (e.state === "unknown") return { head: "전송 여부를 확인하지 못했어요.", detail: e.error };
     return { head: e.error || "보내지 못했어요.", detail: null };
   };

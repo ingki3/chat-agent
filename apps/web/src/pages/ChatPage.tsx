@@ -113,8 +113,6 @@ const handoverOf = (state: unknown): Handover | undefined => {
   return h && typeof h.text === "string" && Array.isArray(h.chips) ? h : undefined;
 };
 
-const MAYBE_ASKED_TEXT =
-  "깊이 조사 질문으로 보냈는지 확인하지 못했어요. 대화에서 확인한 뒤, 고쳐 쓰거나 복사·버리기를 해 주세요.";
 const LOCKED_TEXT = "로그인을 확인하는 중이에요. 잠시 뒤에 보내 주세요.";
 const CHECK_FILES_TEXT = "첨부 파일을 확인하지 못했어요. '입력창으로'를 눌러 다시 확인해 주세요.";
 const FULL_TEXT = "보내지 못한 메시지가 너무 많아요. 위의 메시지를 먼저 정리해 주세요.";
@@ -923,7 +921,16 @@ export function NewChatPage() {
       outbox.fail(key, "refused", errorText(err), errorCode(err), gone);
       return;
     }
-    if (!outbox.get(key)) return;
+    const now = outbox.get(key);
+    if (!now) return;
+    // Its conversation deleted meanwhile (its menu here, or found by a read): nothing of it was sent — refused, so it
+    // comes back (the tray: 입력창으로), never a move to a deleted address; the next send makes a new one (r13).
+    // Possibly stored already (uncertain): it keeps its key and stays so (복사·버리기).
+    if (now.gone) {
+      created.current = null;
+      outbox.fail(key, "refused", "", null, true);
+      return;
+    }
     outbox.attach(key, id);
     void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     // Only the screen that sent it, still on view, and still where it was (a link clicked meanwhile wins).
@@ -1354,9 +1361,13 @@ function Composer(props: {
    * A 깊이 조사 question whose answer was lost (it may be asked): exactly what it sent. While the composer holds just
    * that, neither Enter nor 깊이 조사 sends it again — changed, it is a new message (r12).
    */
-  const [maybeAsked, setMaybeAsked] = useState<{ text: string; fileIds: string[] } | null>(null);
+  const [maybeAsked, setMaybeAsked] = useState<{ text: string; fileIds: string[]; keys: string[] } | null>(
+    null,
+  );
+  /** (Thrown away — its 버리기 here, or the tray's for the messages it took: the same text may be sent afresh, r13.) */
   const isMaybeAsked = (t: string, ids: readonly string[]) =>
     !!maybeAsked &&
+    (!maybeAsked.keys.length || maybeAsked.keys.some((k) => !!outbox.get(k))) &&
     maybeAsked.text === t.trim() &&
     maybeAsked.fileIds.length === ids.length &&
     maybeAsked.fileIds.every((f) => ids.includes(f));
@@ -1365,6 +1376,11 @@ function Composer(props: {
     waitingNow.current = v;
     setWaitingState(v);
   };
+  /**
+   * A send without the outbox on its way (a shared reader's: no optimistic path, 확정 5): the composer keeps exactly
+   * what it sent — read-only, nothing queued, no file in or out — until the server answers (r13).
+   */
+  const [holding, setHolding] = useState(false);
   /** The legacy send's guard (an Enter and a click in the same instant send once). */
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -1419,6 +1435,7 @@ function Composer(props: {
   const sendAndWait = async (q: Queued) => {
     if (!props.onSend) return;
     inFlight.current = true;
+    setHolding(true);
     setWaiting(true);
     setError(null);
     const fileIds = [...q.fileIds];
@@ -1435,6 +1452,7 @@ function Composer(props: {
         void attach.reconcile().catch(() => undefined);
     } finally {
       inFlight.current = false;
+      setHolding(false);
       setWaiting(false);
     }
   };
@@ -1444,7 +1462,8 @@ function Composer(props: {
    */
   const deliver = (q: Queued) => {
     if (inFlight.current) return;
-    if (isMaybeAsked(q.text, q.fileIds)) return setError(MAYBE_ASKED_TEXT);
+    // (Its notice beside the composer says why, with 복사·버리기.)
+    if (isMaybeAsked(q.text, q.fileIds)) return;
     // The sign-in is being checked again: nothing new is decided until it is known — whichever way it would go.
     if (outbox.locked) return setError(LOCKED_TEXT);
     if (!out) return void sendAndWait(q);
@@ -1583,7 +1602,7 @@ function Composer(props: {
   /** Sends the composer's text and files as a 깊이 조사 question (never queued: a plan card comes first). */
   const startResearch = async () => {
     if (!props.research || !text.trim()) return;
-    if (isMaybeAsked(text, attach.ready)) return setError(MAYBE_ASKED_TEXT);
+    if (isMaybeAsked(text, attach.ready)) return;
     setWaiting(true);
     setError(null);
     const fileIds = [...attach.ready];
@@ -1603,13 +1622,15 @@ function Composer(props: {
       // question now — copied or thrown away, and what is still in the composer unchanged is not sent again (r12).
       const how = firstOutcome(e) === "refused" ? "refused" : "unknown";
       outbox.researched(took, how);
-      if (how === "unknown") setMaybeAsked({ text: asked.trim(), fileIds });
+      if (how === "unknown") setMaybeAsked({ text: asked.trim(), fileIds, keys: took });
       setError(errorText(failureOf(e)));
     } finally {
       setWaiting(false);
     }
   };
   const submit = () => {
+    // A send without the outbox on its way: nothing else goes (nor is queued) until it is answered.
+    if (!out && inFlight.current) return;
     const step = enter(deferred, {
       text,
       fileIds: attach.ready,
@@ -1639,10 +1660,12 @@ function Composer(props: {
   }, [ready, deferred]);
   // Another file in or out changes what would be sent: a queued Enter is dropped (#141).
   const addFiles = (picked: Iterable<File>) => {
+    if (holding) return;
     setDeferred(IDLE);
     attach.add(picked);
   };
   const removeFile = (key: string) => {
+    if (holding) return;
     setDeferred(IDLE);
     attach.remove(key);
   };
@@ -1697,6 +1720,8 @@ function Composer(props: {
           onKeyDown={onKey}
           rows={2}
           autoFocus={props.autoFocus}
+          readOnly={holding}
+          aria-busy={holding || undefined}
         />
         <div className="bar">
           <AttachButton onPick={addFiles} />
@@ -1741,6 +1766,9 @@ function Composer(props: {
                 type="button"
                 className="ghost small"
                 onClick={() => {
+                  // Thrown away by the user: the question, and the messages it took (the tray's rows) — together.
+                  for (const k of maybeAsked?.keys ?? []) outbox.remove(k);
+                  setMaybeAsked(null);
                   setError(null);
                   setText("");
                   attach.sent([...attach.ready]);
