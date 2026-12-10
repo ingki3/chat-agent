@@ -58,7 +58,7 @@ import { useStickToBottom } from "../chat/scroll.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
 import { sendEntry, settleFromList } from "../chat/send.js";
-import { OFFLINE_TEXT, sentChips, pendingOf, useOutbox, type Outgoing } from "../chat/outbox.js";
+import { OFFLINE_TEXT, isGone, sentChips, pendingOf, useOutbox, type Outgoing } from "../chat/outbox.js";
 import { TopBar } from "../Shell.js";
 import { CONVERSATIONS_KEY, ConvMenu } from "../Sidebar.js";
 import { ResearchToggle } from "../citations/ResearchToggle.js";
@@ -337,6 +337,9 @@ export function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const tookHandover = useCallback(() => setHandedOver(undefined), []);
+  // An Enter before the owner was known (#308): kept here — the composer may go and come back (the read failing,
+  // then answering) — and sent once the owner is known.
+  const [held, setHeld] = useState<Handover | null>(null);
   // Deleted (its read answers 404): what was sent to it is the new chat's to take care of (#308).
   // Only the server's own answer says so (a proxy's 404 page is not a deleted conversation).
   const missing =
@@ -346,7 +349,7 @@ export function ChatPage() {
   }, [missing, id, outbox]);
   /** A reader of a shared conversation, or before ownership is known: sent as before (the text stays until it is). */
   const send = (text: string, fileIds: string[]) =>
-    start(() => conversations.send(id, text, {}, fileIds)).then(() =>
+    start(() => conversations.send(id, text, {}, fileIds, undefined, outbox.account)).then(() =>
       qc.invalidateQueries({ queryKey: ["files", id] }),
     );
   const pending = pendingOf(outgoing, (e) => e.target === id, list);
@@ -593,7 +596,7 @@ export function ChatPage() {
       .catch(() => {});
   }, [newResult, resultLoaded, linkOk, resultId, id, qc]);
   const changeSettings = async (change: ChangeSettingsRequest) => {
-    const c = await conversations.changeSettings(id, change);
+    const c = await conversations.changeSettings(id, change, outbox.account);
     qc.setQueryData(["conversation", id], c);
     setNotice(null);
   };
@@ -705,7 +708,9 @@ export function ChatPage() {
         onSend={send}
         outgoing={conv.data?.owned === true ? { target: id, draft: null, go } : undefined}
         ownerUnknown={!conv.data}
-        initial={handedOver}
+        held={held}
+        onHold={setHeld}
+        initial={handedOver ?? held ?? undefined}
         onInitialTaken={tookHandover}
         onStop={lost ? undefined : stop}
         chip={
@@ -803,7 +808,7 @@ export function NewChatPage() {
         // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the sign-in
         // being checked again: waits for it (#308).
         if (!(await outbox.ready())) throw new Error("signed out");
-        const c: Conversation = await conversations.create(asRequest(settled));
+        const c: Conversation = await conversations.create(asRequest(settled), outbox.account);
         qc.setQueryData(["conversation", c.id], c);
         // Listed at once (#308): a message refused before it moves there is found there (with its files).
         void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
@@ -865,22 +870,25 @@ export function NewChatPage() {
       const change = made.with !== chosen ? asRequest(chosen) : undefined;
       if (change) {
         await stillHere();
-        qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change));
+        qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change, outbox.account));
       }
       await stillHere();
     } catch (err) {
       if (outbox.closed) return;
-      // Its conversation was deleted meanwhile: the next send makes a new one.
-      if (errorCode(err) === "not_found") created.current = null;
+      // Its conversation was deleted meanwhile (the server says so): the next send makes a new one.
+      const gone = isGone(err);
+      if (gone) created.current = null;
       // Nothing was sent: back to the composer — here; with this screen gone, in its conversation (its files are
       // there), or on the next new-chat screen when it has none.
-      outbox.fail(key, "refused", errorText(err), errorCode(err));
+      outbox.fail(key, "refused", errorText(err), errorCode(err), gone);
       return;
     }
     if (!outbox.get(key)) return;
     outbox.attach(key, id);
     void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-    if (alive.current) navigate(`/c/${id}`, { state: { handover: held.current } satisfies HandoverState });
+    // Only the screen that sent it, still on view, and still where it was (a link clicked meanwhile wins).
+    if (alive.current && window.location.pathname === "/")
+      navigate(`/c/${id}`, { state: { handover: held.current } satisfies HandoverState });
     await sendEntry(qc, outbox, key);
   };
   /**
@@ -892,6 +900,21 @@ export function NewChatPage() {
       e.draft === draft || (e.target === null && e.draft !== null && !outbox.isScreenOpen(e.draft)) || e.gone,
     [draft, outbox],
   );
+  // Refused messages still waiting for a conversation this tab may never open again: is it still there? Deleted
+  // (the server's 404 `not_found`) — they come back here (#308).
+  const refusedTargets = [
+    ...new Set(outgoing.flatMap((e) => (e.state === "refused" && !e.gone && e.target ? [e.target] : []))),
+  ].join(",");
+  const checkedTargets = useRef(new Set<string>());
+  useEffect(() => {
+    for (const t of refusedTargets ? refusedTargets.split(",") : []) {
+      if (checkedTargets.current.has(t)) continue;
+      checkedTargets.current.add(t);
+      void conversations.get(t).catch((err: unknown) => {
+        if (isGone(err)) outbox.targetGone(t);
+      });
+    }
+  }, [refusedTargets, outbox]);
   // A conversation made here and found deleted: the next send makes a new one.
   const goneTarget = outgoing.find((e) => e.gone)?.target ?? null;
   useEffect(() => {
@@ -907,7 +930,8 @@ export function NewChatPage() {
     const made = await make();
     const id = made.id;
     const change = made.with !== chosen ? asRequest(chosen) : undefined;
-    if (change) qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change));
+    if (change)
+      qc.setQueryData(["conversation", id], await conversations.changeSettings(id, change, outbox.account));
     await research.start(id, text, fileIds);
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     navigate(`/c/${id}`);
@@ -1270,6 +1294,9 @@ function Composer(props: {
    * owner's send can keep its one key from the first attempt (#308).
    */
   ownerUnknown?: boolean;
+  /** An Enter made before the owner was known, kept by the conversation page until it can go (#308). */
+  held?: Handover | null;
+  onHold?: (h: Handover | null) => void;
   /** What the new chat handed over as it moved here: the composer starts with it, and says so (`onInitialTaken`). */
   initial?: Handover | undefined;
   onInitialTaken?: () => void;
@@ -1360,11 +1387,11 @@ function Composer(props: {
    */
   const deliver = (q: Queued) => {
     if (inFlight.current) return;
+    // The sign-in is being checked again: nothing new is decided until it is known — whichever way it would go.
+    if (outbox.locked) return setError(LOCKED_TEXT);
     if (props.ownerUnknown) return setError(LOADING_TEXT);
     if (!out) return void sendAndWait(q);
     if (ownSending()) return;
-    // The sign-in is being checked again: nothing new is decided until it is known.
-    if (outbox.locked) return setError(LOCKED_TEXT);
     // Known to be offline: nothing could go — the text stays where it is.
     if (!navigator.onLine) return setError(OFFLINE_TEXT);
     const fileIds = [...q.fileIds];
@@ -1466,15 +1493,31 @@ function Composer(props: {
       fileIds: attach.ready,
       sending: sending || inFlight.current || ownSending(),
       uploading: attach.uploading,
-      // Whose conversation it is not known yet: the Enter waits (queued, as in #141) and goes once it is (#308).
-      busy: props.busy || !!props.ownerUnknown,
-      finishing: !!props.finishing || !!props.ownerUnknown,
+      busy: props.busy,
+      finishing: !!props.finishing,
     });
+    // Whose conversation it is not known yet: the Enter is held by the conversation page (it outlives this composer
+    // if the read fails and comes back) and goes once the owner is known (#308).
+    if (step.send && props.ownerUnknown && props.onHold) {
+      setDeferred(IDLE);
+      return props.onHold({ text: step.send.text, chips: sentChips(attach.items, step.send.fileIds) });
+    }
     setDeferred(step.next);
     if (step.send) deliver(step.send);
   };
+  const { held: heldSend, onHold } = props;
+  const sendHeld = useEffectEvent((h: Handover) => {
+    onHold?.(null);
+    deliver({ text: h.text, fileIds: h.chips.flatMap((c) => (c.file ? [c.file.id] : [])) });
+  });
+  useEffect(() => {
+    if (!heldSend || props.ownerUnknown || outbox.locked) return;
+    // A task of its own (as the #141 queue): sent once, as it was held.
+    const t = setTimeout(() => sendHeld(heldSend), 0);
+    return () => clearTimeout(t);
+  }, [heldSend, props.ownerUnknown, outbox.locked]);
   // Free again (the run confirmed ended): a queued Enter goes now, as it was — only if the composer still holds it.
-  const ready = !props.busy && !sending && !attach.uploading && !props.ownerUnknown;
+  const ready = !props.busy && !sending && !attach.uploading;
   const onReady = useEffectEvent(() => {
     const step = free(deferred, { text, fileIds: attach.ready });
     setDeferred(step.next);
@@ -1489,10 +1532,12 @@ function Composer(props: {
   // Another file in or out changes what would be sent: a queued Enter is dropped (#141).
   const addFiles = (picked: Iterable<File>) => {
     setDeferred(IDLE);
+    if (heldSend) onHold?.(null);
     attach.add(picked);
   };
   const removeFile = (key: string) => {
     setDeferred(IDLE);
+    if (heldSend) onHold?.(null);
     attach.remove(key);
   };
   const stop = props.onStop
@@ -1542,6 +1587,7 @@ function Composer(props: {
           onChange={(e) => {
             setText(e.target.value);
             setDeferred(IDLE);
+            if (heldSend) onHold?.(null); // changed: what was held is not what would go
           }}
           onKeyDown={onKey}
           rows={2}
@@ -1556,10 +1602,16 @@ function Composer(props: {
           )}
           {deferred.queued && (
             <span className="muted small" role="status" data-testid="queued-send">
-              {props.ownerUnknown
-                ? "대화를 불러오는 중이에요. 불러오면 바로 보낼게요."
-                : "답변을 마무리하는 중이에요. 끝나면 바로 보낼게요."}{" "}
+              답변을 마무리하는 중이에요. 끝나면 바로 보낼게요.{" "}
               <button type="button" className="ghost small" onClick={() => setDeferred(IDLE)}>
+                취소
+              </button>
+            </span>
+          )}
+          {heldSend && (
+            <span className="muted small" role="status" data-testid="queued-send">
+              대화를 불러오는 중이에요. 불러오면 바로 보낼게요.{" "}
+              <button type="button" className="ghost small" onClick={() => onHold?.(null)}>
                 취소
               </button>
             </span>

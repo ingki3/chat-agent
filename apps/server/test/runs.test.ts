@@ -256,6 +256,44 @@ describe("runs: send and stream", () => {
     );
   });
 
+  it("#308: a write decided for another account is refused (409 account_mismatch), nothing written, its key unspent", async () => {
+    const { app, f, mom, conversation, send, waitRun } = await start();
+    const c = conversation();
+    const other = { "x-agentlee-account": f.users.shared.id };
+    const k = { "idempotency-key": "k-308-account-key" };
+    const refused = await send(c.id, "다른 계정의 글", { ...other, ...k });
+    expect([refused.statusCode, refused.json().error]).toEqual([409, "account_mismatch"]);
+    expect(app.conversations!.messages(c.id, { limit: 100 })).toHaveLength(0);
+    // Conversation create and settings: refused the same way, nothing changed.
+    const before = app.conversations!.list(f.users.owner.id, { limit: 100 }).items.length;
+    const created = await mom.post("/api/conversations", {}, other);
+    expect([created.statusCode, created.json().error]).toEqual([409, "account_mismatch"]);
+    expect(app.conversations!.list(f.users.owner.id, { limit: 100 }).items.length).toBe(before);
+    const put = await app.inject({
+      method: "PUT",
+      url: `/api/conversations/${c.id}/settings`,
+      headers: {
+        host: "localhost:3000",
+        cookie: f.cookies.owner,
+        origin: "http://localhost:3000",
+        "x-agent-lee": "1",
+        "content-type": "application/json",
+        ...other,
+      },
+      payload: { model: "x" },
+    });
+    expect([put.statusCode, put.json().error]).toEqual([409, "account_mismatch"]);
+    // The same key, for the right account: written once.
+    const mine = { "x-agentlee-account": f.users.owner.id, ...k };
+    const ok = await send(c.id, "내 글", mine);
+    expect(ok.statusCode).toBe(201);
+    await waitRun(ok.json().run.id);
+    expect((await send(c.id, "내 글", mine)).statusCode).toBe(200);
+    expect(app.conversations!.messages(c.id, { limit: 100 }).filter((m) => m.role === "user")).toHaveLength(
+      1,
+    );
+  });
+
   it("#308: a send refused for a run in progress keeps nothing of its key — the same key goes through later", async () => {
     const { conversation, send, waitRun } = await start({ script: () => [{ delayMs: 200 }, { text: "끝" }] });
     const c = conversation();

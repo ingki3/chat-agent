@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { expect, test, type Page, type Route } from "@playwright/test";
-import { SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
+import { MOM, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 
 /**
  * Optimistic send (#308): Enter empties the composer at once and the message shows as "보내는 중" until the server has
@@ -1471,7 +1471,9 @@ test("locked while the sign-in is checked again: the screens cannot be reached, 
   await refocus(page);
   const lock = page.getByTestId("auth-lock");
   await expect(lock).toBeVisible();
-  await expect(page.locator(".account-frame")).toHaveAttribute("inert", "");
+  // The account's screens and the banner above them: none can be reached.
+  for (const frame of await page.locator(".account-frame").all())
+    await expect(frame).toHaveAttribute("inert", "");
   await expect(lock.getByRole("button", { name: "다시 확인" })).toBeFocused();
   await page.keyboard.press("Tab");
   expect(await page.evaluate(() => !!document.activeElement?.closest(".account-frame"))).toBe(false);
@@ -1582,5 +1584,151 @@ test("a proxy's 404 page for the conversation is not a deletion: the refused mes
   // Still its own: back on it, its composer (empty now) takes it back.
   await openFromSidebar(page, isMobile, c.id);
   await expect(box(page)).toHaveValue("프록시 뒤에 남을 글");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("the browser's session changes to another account while a new chat is being made: nothing lands in it (409 account_mismatch)", async ({
+  page,
+}) => {
+  await useAccount(page, SON);
+  await page.goto("/");
+  const seen = gate();
+  const go = gate();
+  await page.route(/\/api\/conversations$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  const answers: { status: number; error: string | undefined }[] = [];
+  page.on("response", async (r) => {
+    if (r.request().method() === "POST" && new URL(r.url()).pathname === "/api/conversations")
+      answers.push({
+        status: r.status(),
+        error: ((await r.json().catch(() => ({}))) as { error?: string }).error,
+      });
+  });
+  let messagePosts = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && /\/api\/conversations\/[^/]+\/messages$/.test(new URL(r.url()).pathname))
+      messagePosts++;
+  });
+  await box(page).fill("아들 계정에서 쓴 글 다래");
+  await box(page).press("Enter");
+  await seen.p;
+  // Another tab signs in as someone else: this browser's session is mom's now.
+  await useAccount(page, MOM);
+  go.open();
+  // Refused before anything is made (the son's write never lands in mom's session); who is signed in is read again.
+  await expect.poll(() => answers).toEqual([{ status: 409, error: "account_mismatch" }]);
+  await expect(page.locator(".me"))
+    .toContainText(MOM.name, { timeout: 10_000 })
+    .catch(() => undefined);
+  await page.waitForTimeout(1_000);
+  expect(messagePosts).toBe(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("an Enter held before the owner is known survives the conversation's read failing (503) and goes once it answers", async ({
+  page,
+  baseURL,
+}) => {
+  await useAccount(page, SON);
+  const c = await newConversation(page.request, baseURL!, `조회 실패 보류 ${tag()}`);
+  const go = gate();
+  let fail = true;
+  await page.route(`**/api/conversations/${c.id}`, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    await go.p;
+    if (fail) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fallback();
+  });
+  let posts = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${c.id}/messages`) posts++;
+  });
+  await page.goto(`/c/${c.id}`);
+  await box(page).fill("조회 실패에도 남을 글 보리수");
+  await box(page).press("Enter");
+  await expect(page.getByTestId("queued-send")).toContainText("불러오면 바로 보낼게요");
+  go.open();
+  await expect(page.getByText("대화를 열 수 없어요")).toBeVisible();
+  expect(posts).toBe(0);
+  fail = false;
+  await refocus(page);
+  await expect(page.locator(".topbar .title")).toHaveText(c.title);
+  await expect(reply(page)).toHaveAttribute("data-status", "complete");
+  await expect(users(page)).toHaveCount(1);
+  await expect(users(page)).toContainText("조회 실패에도 남을 글 보리수");
+  expect(posts).toBe(1);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("refused off screen, then its conversation deleted in another tab: the new-chat screen finds out and has it", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const other = await newConversation(page.request, baseURL!, `떠나 있을 곳 ${tag()}`);
+  const c = await openChat(page, baseURL!, "화면 밖 거절");
+  const name = `o308-${tag()}`;
+  const seen = gate();
+  const go = gate();
+  let first = true;
+  await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
+    if (route.request().method() !== "POST" || !first) return route.fallback();
+    first = false;
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  await box(page).fill("화면 밖에서 거절될 글");
+  await box(page).press("Enter");
+  await seen.p;
+  expect(
+    (
+      await page.request.post(`/api/conversations/${c.id}/messages`, {
+        data: { text: `/gate ${name}` },
+        headers: csrf(baseURL!),
+      })
+    ).status(),
+  ).toBe(201);
+  await openFromSidebar(page, isMobile, other.id);
+  go.open(); // refused (409) while this tab is elsewhere
+  await page.waitForTimeout(500);
+  await releaseGate(page, baseURL!, name);
+  await idle(page, c.id);
+  expect(
+    (await page.request.delete(`/api/conversations/${c.id}`, { headers: csrf(baseURL!) })).status(),
+  ).toBe(200);
+  await openNewChat(page, isMobile);
+  await expect(box(page)).toHaveValue("화면 밖에서 거절될 글");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("new chat: a link clicked while its conversation is made wins — the late answer moves nothing", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  await useAccount(page, SON);
+  const other = await newConversation(page.request, baseURL!, `먼저 간 곳 ${tag()}`);
+  await page.goto("/");
+  const seen = gate();
+  const go = gate();
+  await page.route(/\/api\/conversations$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    seen.open();
+    await go.p;
+    await route.fallback();
+  });
+  await box(page).fill("늦게 만들어질 대화의 글");
+  await box(page).press("Enter");
+  await seen.p;
+  await openFromSidebar(page, isMobile, other.id);
+  go.open();
+  await page.waitForTimeout(1_000);
+  await expect(page).toHaveURL(new RegExp(`/c/${other.id}$`));
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

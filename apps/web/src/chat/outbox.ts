@@ -79,6 +79,10 @@ export const failureOf = (e: unknown) => (e instanceof PreSendError ? e.reason :
  * have been written: no answer at all, a proxy's page (code `unknown`), another 5xx, an answer that could not be read.
  * A later attempt of an `unknown` send is never `refused`: its first request may still reach the server.
  */
+/** The server's own word that the conversation is deleted: HTTP 404 with its code `not_found` (never a proxy's 404). */
+export const isGone = (e: unknown): boolean =>
+  e instanceof ApiError && e.status === 404 && e.code === "not_found";
+
 export function firstOutcome(e: unknown): "refused" | "unknown" {
   if (e instanceof PreSendError) return "refused";
   if (!(e instanceof ApiError) || e.code === "unknown") return "unknown";
@@ -140,7 +144,11 @@ export class Outbox {
   #closed = false;
   readonly #now: () => number;
 
-  constructor(now: () => number = Date.now) {
+  /** `account`: the user id it belongs to — every write of its sends says so (the server refuses another one's). */
+  constructor(
+    readonly account?: string,
+    now: () => number = Date.now,
+  ) {
     this.#now = now;
   }
 
@@ -166,7 +174,8 @@ export class Outbox {
 
   /** False when it cannot be kept (closed, or full): the composer keeps its text then. */
   add(e: NewEntry): boolean {
-    if (this.#closed || this.#items.length >= OUTBOX_LIMIT) return false;
+    // Accepted ones (waiting only to be replaced by the list) do not count: the cap is for messages not settled.
+    if (this.#closed || this.#items.filter((x) => !x.confirmed).length >= OUTBOX_LIMIT) return false;
     this.#set([
       ...this.#items,
       {
@@ -235,7 +244,8 @@ export class Outbox {
     });
   }
 
-  fail(key: string, state: "unknown" | "refused", error: string, code: string | null) {
+  /** `gone`: the failure itself proved the conversation deleted (`isGone` — the server's 404 `not_found`). */
+  fail(key: string, state: "unknown" | "refused", error: string, code: string | null, gone = false) {
     const e = this.get(key);
     if (!e) return;
     this.patch(key, {
@@ -243,7 +253,7 @@ export class Outbox {
       error,
       code,
       uncertain: e.uncertain || state === "unknown",
-      gone: e.gone || code === "not_found",
+      gone: e.gone || gone,
     });
   }
 
@@ -254,6 +264,7 @@ export class Outbox {
   targetGone(conversationId: string) {
     const hit = this.#items.filter((e) => e.target === conversationId);
     if (!hit.length) return;
+    for (const e of hit) if (e.confirmed) this.#tags.delete(e.key);
     this.#set(
       this.#items.flatMap((e) =>
         e.target !== conversationId ? [e] : e.confirmed ? [] : [{ ...e, gone: true }],
@@ -272,8 +283,10 @@ export class Outbox {
     return this.#locked;
   }
   setLocked(locked: boolean) {
+    if (this.#locked === locked) return;
     this.#locked = locked;
     if (!locked) for (const fn of this.#unlocked.splice(0)) fn();
+    this.#set([...this.#items]); // screens read `locked` again
   }
   /**
    * Before every write of a send (making the conversation, its settings, the message): waits while the sign-in is
@@ -438,9 +451,9 @@ export async function dispatchSend(
       // Shown by a list read meanwhile (written after all), or the account is gone: nothing to say.
       if (!cur || cur.confirmed || o.closed) return "gone";
       // Once unknown, only a missing conversation settles it as refused: whatever the first request did went with it.
-      const gone = err instanceof ApiError && err.status === 404 && err.code === "not_found";
+      const gone = isGone(failureOf(err));
       const state = cur.uncertain && !gone ? "unknown" : firstOutcome(err);
-      o.fail(key, state, errorText(failureOf(err)), errorCode(failureOf(err)));
+      o.fail(key, state, errorText(failureOf(err)), errorCode(failureOf(err)), gone);
       if (state === "unknown") steps.unknown?.(ref);
       return state;
     }

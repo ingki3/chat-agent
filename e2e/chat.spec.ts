@@ -355,10 +355,12 @@ const replyStatus = (body: unknown) =>
     ?.status;
 const UNFINISHED = ["pending", "streaming"];
 /** The page's `active-run` answer that says no run is in progress. */
-const noRunAnswer = (page: Page) =>
+const noRunAnswer = (page: Page, conversationId?: string) =>
   page.waitForResponse(
     async (r) =>
-      r.url().endsWith("/active-run") && r.ok() && ((await r.json()) as { run: unknown }).run === null,
+      r.url().endsWith(conversationId ? `/conversations/${conversationId}/active-run` : "/active-run") &&
+      r.ok() &&
+      ((await r.json()) as { run: unknown }).run === null,
     {
       timeout: 20_000,
     },
@@ -388,6 +390,12 @@ test("a reply that ends while the new conversation's first messages read is on i
   let first: string | undefined;
   let reads = 0;
   let captured = false;
+  let ended: Promise<unknown> | undefined;
+  const capturedGate = (() => {
+    let open!: () => void;
+    const p = new Promise<void>((r) => (open = r));
+    return { p, open };
+  })();
   await page.route("**/api/conversations/*/messages*", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
     if (captured) {
@@ -403,7 +411,10 @@ test("a reply that ends while the new conversation's first messages read is on i
     captured = true;
     reads++;
     first = replyStatus(body);
-    // Only now may the run end.
+    // The end is waited for from now on, for this conversation only (#308: the new chat's own earlier reads may have
+    // said "no run" before its message was sent) — then the run may end.
+    ended = noRunAnswer(page, new URL(route.request().url()).pathname.split("/")[3]);
+    capturedGate.open();
     await releaseGate(page, baseURL!, gate);
     // Released by the next read; without one (the bug), let go late so the stale answer shows.
     await new Promise<void>((r) => {
@@ -412,10 +423,10 @@ test("a reply that ends while the new conversation's first messages read is on i
     });
     await route.fulfill({ response: res, json: body });
   });
-  const ended = noRunAnswer(page);
   await page.goto("/");
   await send(page, `/gate ${gate}`);
   await page.waitForURL(/\/c\/[^/]+$/);
+  await capturedGate.p;
   await ended;
   expect(UNFINISHED).toContain(first);
   expect(reads).toBeGreaterThan(1);

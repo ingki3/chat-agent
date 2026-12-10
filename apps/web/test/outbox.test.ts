@@ -125,6 +125,25 @@ describe("the outbox", () => {
     expect(o.snapshot().map((e) => e.key)).toEqual(["k-c"]);
   });
 
+  it("accepted ones do not count toward the cap", () => {
+    const o = new Outbox();
+    for (let i = 1; i <= OUTBOX_LIMIT; i++) {
+      o.add(entry(`k-${i}`));
+      o.confirm(`k-${i}`, msg(`m-${i}`));
+    }
+    expect(o.add(entry("k-more"))).toBe(true);
+  });
+
+  it("a 502 that carries a `not_found` code is not a deletion", async () => {
+    const o = new Outbox();
+    o.add(entry("k-1"));
+    const post = vi.fn(async () => {
+      throw new ApiError(502, "not_found");
+    });
+    expect(await dispatchSend(o, "k-1", { post, accepted: () => {} })).toBe("unknown");
+    expect(o.get("k-1")?.gone).toBe(false);
+  });
+
   it("a refused send is the composer's, not the thread's; its files stay held until it is done", () => {
     const o = new Outbox();
     o.add(entry("k-r", { fileIds: ["f1", "f2"] }));
@@ -389,7 +408,10 @@ describe("a deleted conversation", () => {
       ["k-other", false],
     ]);
     o.add(entry("k-n", { target: "c3" }));
+    // Only the verified decision (the server's 404 `not_found`, passed explicitly) marks it gone — not the code alone.
     o.fail("k-n", "refused", "찾을 수 없어요.", "not_found");
+    expect(o.get("k-n")?.gone).toBe(false);
+    o.fail("k-n", "refused", "찾을 수 없어요.", "not_found", true);
     expect(o.get("k-n")?.gone).toBe(true);
   });
 

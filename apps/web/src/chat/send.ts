@@ -87,7 +87,7 @@ const watched = (qc: QueryClient, id: string) =>
 
 export function sendEntry(qc: QueryClient, o: Outbox, key: string) {
   return dispatchSend(o, key, {
-    post: (e) => conversations.send(e.target!, e.text, {}, [...e.fileIds], e.key),
+    post: (e) => conversations.send(e.target!, e.text, {}, [...e.fileIds], e.key, o.account),
     // Its run is followed — unless the list showed the message first (the run was read then), its end was seen
     // already, or something newer is followed: the run is read again instead.
     follow: async (r, ref: SendRef) => {
@@ -110,6 +110,8 @@ export function sendEntry(qc: QueryClient, o: Outbox, key: string) {
       // A list read after the answer, on screen, without it: replaced in another tab meanwhile — not shown again.
       const q = qc.getQueryCache().find({ queryKey: messagesKey(id) });
       if (q && q.getObserversCount() > 0 && q.state.status === "success") o.dropConfirmed(ref.key);
+      // Nobody shows that conversation: accepted is all there is to know — the list is read when it opens.
+      else if (!watched(qc, id)) o.dropConfirmed(ref.key);
     },
     // No answer: the list may show it all the same (written after all) — read it again, and the run. With no screen
     // on it, the list is read here.

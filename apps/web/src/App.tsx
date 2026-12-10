@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { SERVICE_NAME, type AuthState } from "@agentlee/shared";
@@ -27,14 +27,33 @@ const authClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true } },
 });
 
+/**
+ * #308: whether the signed-in account's screens are locked (its sign-in being checked again) — the banner above them
+ * is locked with them (nothing outside the lock screen takes the focus).
+ */
+let accountLocked = false;
+const lockListeners = new Set<() => void>();
+const setAccountLocked = (locked: boolean) => {
+  if (accountLocked === locked) return;
+  accountLocked = locked;
+  for (const fn of [...lockListeners]) fn();
+};
+const subscribeLock = (fn: () => void) => {
+  lockListeners.add(fn);
+  return () => void lockListeners.delete(fn);
+};
+
 export function App() {
+  const locked = useSyncExternalStore(subscribeLock, () => accountLocked);
   // The tab shown again: is the server still on this page's build (#262)?
   useEffect(() => watchVisibleBuild(), []);
   return (
     <QueryClientProvider client={authClient}>
       {/* The banner above every screen, signed in or not; what is below it takes the rest of the height. */}
       <div className="app-frame">
-        <StaleBuildBanner />
+        <div className="account-frame" inert={locked} aria-hidden={locked || undefined}>
+          <StaleBuildBanner />
+        </div>
         <BrowserRouter>
           <AuthGate />
         </BrowserRouter>
@@ -94,6 +113,7 @@ function AuthGate() {
     // read, nothing is sent — but its messages on their way are kept until the account is known again.
     <AccountData
       key={data.user.id}
+      account={data.user.id}
       locked={isError}
       lockScreen={
         <div
@@ -160,10 +180,13 @@ function OuterLogin({ state, onDone }: { state: AuthState; onDone: (s: AuthState
 }
 
 function AccountData({
+  account,
   children,
   locked,
   lockScreen,
 }: {
+  /** The signed-in user's id (#308: the writes of its sends carry it). */
+  account: string;
   children: ReactNode;
   locked: boolean;
   /** Shown over the account's screens while its sign-in is being checked again (#308). */
@@ -177,7 +200,7 @@ function AccountData({
   );
   // Messages on their way (#308): this account's only — the text typed is dropped with it, and a late answer of one of
   // its sends starts nothing more.
-  const [outbox] = useState(() => new Outbox());
+  const [outbox] = useState(() => new Outbox(account));
   useEffect(() => {
     outbox.open();
     return () => {
@@ -185,10 +208,12 @@ function AccountData({
       // Notices kept for the chat screens of this account (#172 review) go with it too.
       clearAfter();
       outbox.close();
+      setAccountLocked(false);
     };
   }, [client, outbox]);
   useEffect(() => {
     outbox.setLocked(locked);
+    setAccountLocked(locked);
     // Open dialogs (`showModal`, on top of everything — a public link's one-time address among them) close: nothing
     // of the account stays readable or usable while it is not known to be this one.
     if (locked) for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
