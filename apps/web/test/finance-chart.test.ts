@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
 import { autoShowRef, chartFrameHeight, chartOf, isChartReady } from "../src/chat/finance-chart.js";
-import { Rounds, backIntoView, nextGeneration, onReadStart } from "../src/rounds.js";
+import { Rounds, backIntoView, countingFetch, nextGeneration } from "../src/rounds.js";
 
 /**
  * The finance chart in an answer (#306): the table part names the chart `finance_chart` made (ids only); the screen
@@ -232,28 +232,20 @@ describe("frames follow what was confirmed, in memory (#306 review)", () => {
 });
 
 describe("the page's read starts (#306 review)", () => {
-  it("every start counts: overlapping reads of the conversation and its messages, and a read cancelled and started again", async () => {
-    const qc = new QueryClient();
+  it("every request attempt counts — React Query's automatic retry too", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } });
     let n = 0;
-    const stop = onReadStart(
-      qc,
-      (k) => (k[0] === "conversation" || k[0] === "messages") && k[1] === "c1",
+    let calls = 0;
+    const fn = countingFetch(
+      async () => {
+        if (calls++ === 0) throw new Error("once");
+        return "ok";
+      },
       () => n++,
     );
-    const hang = () => new Promise<never>(() => {});
-    void qc.fetchQuery({ queryKey: ["messages", "c1"], queryFn: hang }).catch(() => {});
-    void qc.fetchQuery({ queryKey: ["conversation", "c1"], queryFn: hang }).catch(() => {});
-    await new Promise((r) => setTimeout(r, 0));
-    expect(n).toBe(2); // the second start, while the first read still runs, is not lost
-    await qc.cancelQueries({ queryKey: ["conversation", "c1"] });
-    void qc.fetchQuery({ queryKey: ["conversation", "c1"], queryFn: hang }).catch(() => {});
-    await new Promise((r) => setTimeout(r, 0));
-    expect(n).toBe(3);
-    // Another conversation's reads never count.
-    void qc.fetchQuery({ queryKey: ["messages", "c2"], queryFn: hang }).catch(() => {});
-    await new Promise((r) => setTimeout(r, 0));
-    expect(n).toBe(3);
-    stop();
+    await qc.fetchQuery({ queryKey: ["messages", "c1"], queryFn: fn, retry: 1, retryDelay: 0 });
+    expect(calls).toBe(2);
+    expect(n).toBe(2);
     qc.clear();
   });
 });
@@ -303,14 +295,52 @@ describe("resume and continuous rounds (stale-while-revalidate for continuous vi
     await tick();
     r.next("resume"); // back after being away
     expect(r.state().confirmed).toBe(false);
-    r.next("continuous"); // the list's re-read starts meanwhile
+    r.next("continuous"); // the list's re-read starts meanwhile: coalesced, nothing shows early
+    expect(asked).toHaveLength(2);
     expect(r.state().confirmed).toBe(false);
-    asked[1]!.resolve("old"); // the resume round's answer arrives late: an earlier round's
-    await tick();
-    expect(r.state().confirmed).toBe(false);
-    asked[2]!.resolve("v2"); // a request started after the resume trigger
+    asked[1]!.resolve("v2"); // the resume round's own answer
     await tick();
     expect(r.state()).toMatchObject({ confirmed: true, data: "v2" });
+    // …and the coalesced continuous read follows right after it, showing v2 meanwhile.
+    expect(asked).toHaveLength(3);
+    expect(r.state().confirmed).toBe(true);
+    // A resume trigger invalidates a slower earlier answer at once.
+    r.next("resume");
+    asked[2]!.resolve("late");
+    await tick();
+    expect(r.state()).toMatchObject({ confirmed: false, data: "v2" });
+  });
+
+  it("continuous reads never throw a slow answer away: one in flight, the next is a single follow-up", async () => {
+    const { r, asked } = setup();
+    r.next("resume");
+    asked[0]!.resolve("v1");
+    await tick();
+    r.next("continuous"); // a live share's 5 s read
+    for (let k = 0; k < 4; k++) r.next("continuous"); // more 5 s reads while its answer is slow
+    expect(asked).toHaveLength(2); // still one request on its way
+    asked[1]!.resolve("v1-masked");
+    await tick();
+    expect(r.state()).toMatchObject({ confirmed: true, data: "v1-masked" }); // applied, not discarded
+    expect(asked).toHaveLength(3); // one follow-up
+    asked[2]!.reject(new Error("403"));
+    await tick();
+    expect(r.state().confirmed).toBe(false);
+  });
+
+  it("another key (a version switch) is a resume round, and nothing confirmed for the old key counts for the new", async () => {
+    const { r, asked } = setup();
+    r.next("resume", "a:2");
+    asked[0]!.resolve("v2");
+    await tick();
+    expect(r.state("a:2").confirmed).toBe(true);
+    // The first render with the new key, before its round started: not confirmed.
+    expect(r.state("a:1").confirmed).toBe(false);
+    r.next("continuous", "a:1"); // even a continuous trigger with a new key is a resume round
+    expect(r.state("a:1").confirmed).toBe(false);
+    asked[1]!.resolve("v1");
+    await tick();
+    expect(r.state("a:1")).toMatchObject({ confirmed: true, data: "v1" });
   });
 
   it("nothing shows before the first answer, whatever the kind", async () => {

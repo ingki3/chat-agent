@@ -1,9 +1,9 @@
 import { useEffect, useRef } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate } from "react-router";
 import { artifactPath, type PublicPart } from "@agentlee/shared";
 import { artifacts } from "../api.js";
-import { KIND_ICON, KIND_LABEL, artifactErrorText } from "./viewer.js";
-import { useRounds } from "../rounds.js";
+import { KIND_ICON, KIND_LABEL, artifactErrorText, artifactKey } from "./viewer.js";
 import { autoShowRef } from "../chat/finance-chart.js";
 
 /**
@@ -122,9 +122,11 @@ const plainClick = (e: React.MouseEvent) =>
  * goes to the same place, and nothing is intercepted or deferred.
  */
 export function ArtifactCard({ id, version }: { id: string; version: number | undefined }) {
-  // Read in confirmation rounds like the answer's chart (#306 review): its title shows only once the current round's
-  // own read is in — a fixed one meanwhile (on return, offline), never a title cached from before a rescrub.
-  const { data, error, confirmed } = useRounds(() => artifacts.get(id), { key: id });
+  const { data, error } = useQuery({
+    queryKey: artifactKey(id),
+    queryFn: () => artifacts.get(id),
+    retry: false,
+  });
   const { pathname } = useLocation();
   const shown = version ?? data?.latestVersion;
   const info = data?.versions.find((x) => x.version === shown);
@@ -158,7 +160,7 @@ export function ArtifactCard({ id, version }: { id: string; version: number | un
         {data ? KIND_ICON[data.kind] : "🧩"}
       </span>
       <span className="grow">
-        <b>{confirmed ? (info?.title ?? data?.title ?? "아티팩트") : "아티팩트"}</b>
+        <b>{info?.title ?? data?.title ?? "아티팩트"}</b>
         <span className="small muted">
           {data ? `${KIND_LABEL[data.kind]} 아티팩트 · ` : ""}
           {shown ? `v${shown} ${shown === 1 ? "만듦" : info?.revertedFrom ? "복원" : "새 버전"}` : ""}

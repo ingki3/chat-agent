@@ -245,6 +245,25 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     refetchOnMount: false,
     refetchOnWindowFocus: false,
   });
+
+  if (query.isSuccess && !loaded) setLoaded(true);
+  const data = query.data;
+  const [own, setOwn] = useState<number | undefined>();
+  const chosen = control ? control.version : own;
+  const setPicked = control ? control.setVersion : setOwn;
+  const picked = data?.versions.some((v) => v.version === chosen) ? chosen : undefined;
+  // A pinned version the viewer no longer has: a notice in its place, never the newest instead (#306 review).
+  const missing = !!data && !!control?.pinned && chosen !== undefined && picked === undefined;
+  const [exporting, setExporting] = useState<ArtifactExportFormat | undefined>();
+  const [exportError, setExportError] = useState<string | undefined>();
+  const revert = useMutation({
+    mutationFn: (version: number) => artifacts.revert(id, version),
+    onSuccess: (d) => {
+      qc.setQueryData(key, d);
+      setPicked(undefined);
+    },
+  });
+  const version = data && !missing ? (picked ?? data.latestVersion) : undefined;
   // Never trusted from the cache (#306 replan RX2): on mount, window focus, the tab shown again and back online, a
   // round cancels any read on its way and reads the detail again; the title and the body show only once the current
   // round's own read succeeded (`confirmed`), so a document or title from before a rescrub is not shown again.
@@ -266,27 +285,11 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
           if (!isCancelledError(e) || k >= 3) throw e;
         }
     },
-    { enabled: !revoked, key: id },
+    // Confirmed for this artifact **and version**: another version is a resume round, and nothing confirmed for the
+    // one before shows for it, from its first render on (#306 review).
+    { enabled: !revoked, key: `${id}:${version ?? "-"}` },
   );
   const confirmed = check.confirmed && !query.isError;
-  if (query.isSuccess && !loaded) setLoaded(true);
-  const data = query.data;
-  const [own, setOwn] = useState<number | undefined>();
-  const chosen = control ? control.version : own;
-  const setPicked = control ? control.setVersion : setOwn;
-  const picked = data?.versions.some((v) => v.version === chosen) ? chosen : undefined;
-  // A pinned version the viewer no longer has: a notice in its place, never the newest instead (#306 review).
-  const missing = !!data && !!control?.pinned && chosen !== undefined && picked === undefined;
-  const [exporting, setExporting] = useState<ArtifactExportFormat | undefined>();
-  const [exportError, setExportError] = useState<string | undefined>();
-  const revert = useMutation({
-    mutationFn: (version: number) => artifacts.revert(id, version),
-    onSuccess: (d) => {
-      qc.setQueryData(key, d);
-      setPicked(undefined);
-    },
-  });
-  const version = data && !missing ? (picked ?? data.latestVersion) : undefined;
   const [owner, setOwner] = useState(false);
   useAccessWatch(id, {
     shown: loaded,

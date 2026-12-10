@@ -1,5 +1,4 @@
 import { createContext, useContext, useEffect, useReducer, useRef, useState } from "react";
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 /**
  * Confirmation rounds (#306 replan RX2): what a screen shows from a server read — an answer's finance chart or table,
@@ -30,10 +29,20 @@ export type RoundState<T> = {
 
 export class Rounds<T> {
   private n = 0;
-  private last: { n: number; ok: true; data: T } | { n: number; ok: false; error: unknown } | undefined;
+  private last:
+    | { n: number; key: unknown; ok: true; data: T }
+    | { n: number; key: unknown; ok: false; error: unknown }
+    | undefined;
   private kept: T | undefined;
+  /** What the last confirmed content was read for (an artifact and version): it shows only for that. */
+  private keptKey: unknown;
   /** The last confirmed content may stay on screen while the current round runs. */
   private showing = false;
+  /** The current round's request is on its way. */
+  private inflight = false;
+  /** A continuous round was asked for while one ran: started right after it settles. */
+  private followUp = false;
+  private key: unknown;
   constructor(
     private fetch: () => Promise<T>,
     private readonly changed: () => void = () => {},
@@ -44,9 +53,24 @@ export class Rounds<T> {
     this.fetch = fetch;
   }
 
-  /** A new round: its own fresh request; whatever an earlier one still brings is ignored. */
-  next(kind: RoundKind = "resume"): void {
+  /**
+   * A new round: its own fresh request. A resume round (or another `key`) invalidates whatever an earlier one still
+   * brings; a continuous round asked for while another runs is coalesced — that one's answer is applied, then one
+   * more continuous request follows (a slow answer is never thrown away by the next list read).
+   */
+  next(kind: RoundKind = "resume", key: unknown = this.key): void {
+    if (key !== this.key) kind = "resume";
+    if (kind === "continuous" && this.inflight) {
+      this.followUp = true;
+      return;
+    }
+    this.start(kind, key);
+  }
+
+  private start(kind: RoundKind, key: unknown): void {
     const n = ++this.n;
+    this.key = key;
+    this.inflight = true;
     // A resume round hides until its own answer; a continuous one keeps what shows (never unhides a resume's wait).
     if (kind === "resume") this.showing = false;
     this.changed();
@@ -63,19 +87,29 @@ export class Rounds<T> {
   }
 
   private settle(n: number, r: { ok: true; data: T } | { ok: false; error: unknown }) {
-    if (n !== this.n) return; // an earlier round's answer
-    this.last = { n, ...r };
-    if (r.ok) this.kept = r.data;
+    if (n !== this.n) return; // superseded by a resume round (or another key)
+    this.last = { n, key: this.key, ...r };
+    if (r.ok) {
+      this.kept = r.data;
+      this.keptKey = this.key;
+    }
     this.showing = r.ok;
+    this.inflight = false;
     this.changed();
+    if (this.followUp) {
+      this.followUp = false;
+      this.start("continuous", this.key);
+    }
   }
 
-  state(): RoundState<T> {
+  /** The state for `key` (what the screen shows now): nothing read for another key is ever confirmed for it. */
+  state(key: unknown = this.key): RoundState<T> {
     const cur = this.last?.n === this.n ? this.last : undefined;
+    const confirmed = cur ? cur.ok : this.showing;
     return {
-      confirmed: cur ? cur.ok : this.showing,
+      confirmed: confirmed && key === this.key && this.keptKey === key,
       data: cur?.ok ? cur.data : this.kept,
-      error: cur && !cur.ok ? cur.error : undefined,
+      error: cur && !cur.ok && cur.key === key ? cur.error : undefined,
       round: this.n,
     };
   }
@@ -91,38 +125,23 @@ export class Rounds<T> {
 export const RecheckTick = createContext<{ tick: unknown; hold: boolean }>({ tick: 0, hold: false });
 
 /**
- * A counter that goes up at **every** read start of a query `match` picks (#306 review): each fetch the query cache
- * reports — also one that overlaps another query's read, and a read cancelled and started again.
+ * The page's read starts (#306 review): `count` goes up at every actual request its list reads make — each query
+ * function calls `bump` as it starts — including React Query's automatic retries (each attempt runs the function
+ * again), overlapping reads, and a read cancelled and started again.
  */
-export function useReadStarts(match: (key: readonly unknown[]) => boolean): number {
-  const qc = useQueryClient();
-  const [n, setN] = useState(0);
-  const matchRef = useRef(match);
-  useEffect(() => {
-    matchRef.current = match;
-  });
-  useEffect(
-    () =>
-      onReadStart(
-        qc,
-        (k) => matchRef.current(k),
-        () => setN((x) => x + 1),
-      ),
-    [qc],
-  );
-  return n;
+export function useReadStarts(): { count: number; bump: () => void } {
+  const [count, setCount] = useState(0);
+  const [bump] = useState(() => () => setCount((x) => x + 1));
+  return { count, bump };
 }
 
-/** Calls `fn` at every read start of a query `match` picks; returns the unsubscribe. */
-export function onReadStart(
-  qc: QueryClient,
-  match: (key: readonly unknown[]) => boolean,
-  fn: () => void,
-): () => void {
-  return qc.getQueryCache().subscribe((e) => {
-    if (e.type === "updated" && e.action.type === "fetch" && match(e.query.queryKey)) fn();
-  });
-}
+/** `fn`, calling `onStart` each time it runs (every request attempt of a query function, retries included). */
+export const countingFetch =
+  <A extends unknown[], R>(fn: (...a: A) => R, onStart: () => void) =>
+  (...a: A): R => {
+    onStart();
+    return fn(...a);
+  };
 
 /**
  * Bumps a frame's generation when what it shows changes as confirmed (#306 review: the version's content hash and its
@@ -167,53 +186,60 @@ export function useRounds<T>(
   opts: { enabled?: boolean; el?: React.RefObject<Element | null>; key?: unknown } = {},
 ): RoundState<T> & { next: (kind?: RoundKind) => void } {
   const on = opts.enabled ?? true;
+  const key = opts.key;
   const [, render] = useReducer((x: number) => x + 1, 0);
   const [rounds] = useState(() => new Rounds<T>(fetch, render));
   useEffect(() => {
     rounds.use(fetch);
   });
   const { tick, hold } = useContext(RecheckTick);
-  // Mount, a new key (another version): a resume round. The page's re-read: a continuous one.
+  // Mount, a new key (another artifact or version): a resume round — and until it is in, nothing read for the key
+  // before shows, from the very first render with the new key (`state(key)` compares it).
   useEffect(() => {
-    if (on) rounds.next("resume");
-  }, [on, rounds, opts.key]);
+    if (on) rounds.next("resume", key);
+  }, [on, rounds, key]);
+  // The page's re-read: a continuous round.
   const ticked = useRef(tick);
   useEffect(() => {
     if (ticked.current === tick) return;
     ticked.current = tick;
-    if (on) rounds.next("continuous");
-  }, [on, rounds, tick]);
+    if (on) rounds.next("continuous", key);
+  }, [on, rounds, tick, key]);
   useEffect(() => {
     if (!on) return;
-    // Away (a blur, the tab hidden) and back: a resume round; a focus or "visible" without having been away is only
-    // a continuous one. Back online: resume.
-    let away = false;
-    const left = () => {
-      away = true;
+    // Away and back is a resume round — the tab hidden then shown, the window blurred then focused — tracked apart,
+    // and from mount (a tab opened in the background, a window without focus). A focus or "visible" without having
+    // been away is only a continuous one. Back online is a resume round and never uses up a pending return.
+    let hidden = document.visibilityState !== "visible";
+    let blurred = typeof document.hasFocus === "function" && !document.hasFocus();
+    const blur = () => {
+      blurred = true;
     };
-    const back = () => {
+    const focus = () => {
+      if (document.visibilityState !== "visible") return;
+      rounds.next(blurred || hidden ? "resume" : "continuous", key);
+      blurred = false;
+    };
+    const visibility = () => {
       if (document.visibilityState !== "visible") {
-        away = true;
+        hidden = true;
         return;
       }
-      rounds.next(away ? "resume" : "continuous");
-      away = false;
+      rounds.next(hidden ? "resume" : "continuous", key);
+      hidden = false;
     };
-    const online = () => {
-      away = false;
-      rounds.next("resume");
-    };
-    window.addEventListener("blur", left);
-    window.addEventListener("focus", back);
+    const online = () => rounds.next("resume", key);
+    window.addEventListener("blur", blur);
+    window.addEventListener("focus", focus);
     window.addEventListener("online", online);
-    document.addEventListener("visibilitychange", back);
+    document.addEventListener("visibilitychange", visibility);
     return () => {
-      window.removeEventListener("blur", left);
-      window.removeEventListener("focus", back);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("focus", focus);
       window.removeEventListener("online", online);
-      document.removeEventListener("visibilitychange", back);
+      document.removeEventListener("visibilitychange", visibility);
     };
-  }, [on, rounds]);
+  }, [on, rounds, key]);
   const el = opts.el;
   useEffect(() => {
     const target = el?.current;
@@ -223,11 +249,11 @@ export function useRounds<T>(
       // In time order: an out → in within one batch is a return into view too.
       const r = backIntoView(out, es);
       out = r.out;
-      if (r.back) rounds.next("resume"); // back into view: checked again before it shows
+      if (r.back) rounds.next("resume", key); // back into view: checked again before it shows
     });
     io.observe(target);
     return () => io.disconnect();
-  }, [on, rounds, el]);
-  const st = rounds.state();
-  return { ...st, confirmed: st.confirmed && !hold, next: (kind?: RoundKind) => rounds.next(kind) };
+  }, [on, rounds, el, key]);
+  const st = rounds.state(key);
+  return { ...st, confirmed: st.confirmed && !hold, next: (kind?: RoundKind) => rounds.next(kind, key) };
 }

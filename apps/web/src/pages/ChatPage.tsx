@@ -109,9 +109,15 @@ export function ChatPage() {
   const qc = useQueryClient();
   // Read again every minute while visible (review #116): a schedule result arriving in the open conversation is
   // noticed here, whatever the sidebar shows (a search, another page).
+  // Every request of the conversation's and its messages' reads (retries too) starts a check of its finance charts
+  // and tables (#306 replan RX1).
+  const readStarts = useReadStarts();
   const conv = useQuery({
     queryKey: ["conversation", id],
-    queryFn: () => conversations.get(id),
+    queryFn: () => {
+      readStarts.bump();
+      return conversations.get(id);
+    },
     refetchInterval: 60_000,
   });
   // Newest page first; "이전 메시지 보기" loads older pages (shown above).
@@ -120,6 +126,7 @@ export function ChatPage() {
     // The signal reaches the request: when the screen goes, a read still on its way is cancelled with it. Pages read by
     // the settle loop also get a time limit each (a hung request fails, the loop tries again); others wait.
     queryFn: async ({ pageParam, signal }) => {
+      readStarts.bump();
       const page = pageSignal(qc, id, signal);
       try {
         return await conversations.messages(id, pageParam, page.signal);
@@ -354,9 +361,7 @@ export function ChatPage() {
   // The conversation's own re-reads (#306 replan RX1): every start of a read of it or of its messages (every 60 s, on
   // focus, as answers arrive) starts a new check of its finance charts and tables; while such a read is paused
   // (offline) nothing they read before shows.
-  const recheckStarts = useReadStarts(
-    (k) => (k[0] === "conversation" || k[0] === "messages") && k[1] === id && k.length === 2,
-  );
+  const recheckStarts = readStarts.count;
   const recheckHold = conv.fetchStatus === "paused" || messages.fetchStatus === "paused";
   const recheckTick = useMemo(
     () => ({ tick: recheckStarts, hold: recheckHold }),

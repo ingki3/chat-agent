@@ -202,6 +202,8 @@ function ChartFrame({
   // The round in which a refused frame's load **started**: no new try in that round; a newer round loads the
   // original again in a new frame at once (#306 review — access may be back).
   const [failedRound, setFailedRound] = useState<number | undefined>(undefined);
+  // A refusal of a reload whose start is not known: the detail and the original are checked once more first.
+  const [recheck, setRecheck] = useState(0);
   const ok = r.confirmed && !!spec;
   // A new frame whenever the version's content hash or title changes as confirmed (compared in memory; nothing of
   // them goes into the address — the original is `no-store`); none before the first confirmation.
@@ -221,7 +223,7 @@ function ChartFrame({
       <Frame
         // A new frame per version, confirmed content and title (a page shown before a rescrub never stays on screen),
         // and per refused try (a newer round loads it again).
-        key={`${id}:${version}:${generation}:${failedRound ?? 0}`}
+        key={`${id}:${version}:${generation}:${failedRound ?? 0}:${recheck}`}
         src={artifactRawPath(id, version)}
         round={r.round}
         title={info.title}
@@ -230,7 +232,11 @@ function ChartFrame({
         version={version}
         hidden={!ok}
         onLoaded={setLoaded}
-        onFailed={setFailedRound}
+        onFailed={(at) => {
+          if (at !== undefined) return setFailedRound(at);
+          setRecheck((c) => c + 1);
+          r.next("resume");
+        }}
       />
     );
   }
@@ -267,15 +273,12 @@ function Frame({
   version: number;
   hidden: boolean;
   onLoaded: (loaded: boolean) => void;
-  onFailed: (round: number) => void;
+  onFailed: (round: number | undefined) => void;
 }) {
-  // The first load starts with the frame; a later one (the document reloaded) in the round current then.
-  const [loadRound, setLoadRound] = useState(round);
-  const roundNow = useRef(round);
+  // The first load starts with the frame, in `round`. A later one (the document reloaded on its own) started at a
+  // moment not known here: its refusal is reported without a round (checked again once before any notice).
+  const [loadRound, setLoadRound] = useState<number | undefined>(round);
   const loads = useRef(0);
-  useEffect(() => {
-    roundNow.current = round;
-  });
   const frame = useRef<HTMLIFrameElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // The current document's ready message came before its load event (`said`), or its load event came first and the
@@ -321,7 +324,7 @@ function Frame({
       onLoad={() => {
         // Every document on its own: this one counts only if it said so itself.
         clearTimeout(timer.current);
-        if (loads.current++ > 0) setLoadRound(roundNow.current);
+        if (loads.current++ > 0) setLoadRound(undefined);
         if (said.current) {
           said.current = false;
           return;

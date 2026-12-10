@@ -244,9 +244,13 @@ function NotifyToggle({ id, on }: { id: string; on: boolean }) {
 export function SharedViewPage({ id }: { id: string }) {
   const qc = useQueryClient();
   const [gone, setGone] = useState(false);
+  const readStarts = useReadStarts();
   const view = useQuery({
     queryKey: [...SHARES_KEY, "view", id],
-    queryFn: () => shares.view(id),
+    queryFn: () => {
+      readStarts.bump(); // every request (retries too) starts a check of its charts and tables (#306)
+      return shares.view(id);
+    },
     retry: false,
     refetchInterval: (q) => (q.state.data?.share.mode === "live" && !gone ? 5000 : false),
     enabled: !gone,
@@ -259,9 +263,7 @@ export function SharedViewPage({ id }: { id: string }) {
     return () => clearInterval(t);
   }, []);
   const recheckHold = view.fetchStatus === "paused";
-  const viewReads = useReadStarts(
-    (k) => k.length === 3 && k[0] === SHARES_KEY[0] && k[1] === "view" && k[2] === id,
-  );
+  const viewReads = readStarts.count;
   const recheck = useMemo(
     () => ({ tick: `${minute}:${viewReads}`, hold: recheckHold }),
     [minute, viewReads, recheckHold],

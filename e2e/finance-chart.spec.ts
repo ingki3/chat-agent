@@ -223,11 +223,10 @@ test("offline when the tab comes back: the chart and '크게 보기' stay away u
   await answerChart(reply);
   await page.context().setOffline(true);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  // The round's own request cannot be made: nothing of the chart, no way to its page — and the cards show no title
-  // read before (a fixed one, or the refusal).
+  // The round's own request cannot be made: nothing of the chart, no way to its page. (The cards' title freshness is
+  // the app-wide #313.)
   await expect(reply.locator('[data-testid="finance-chart"][data-state="ready"]')).toHaveCount(0);
   await expect(reply.getByTestId("finance-chart-open")).toHaveCount(0);
-  await expect(reply.getByTestId("artifact-card").filter({ hasText: "캔들 차트" })).toHaveCount(0);
   await page.context().setOffline(false);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(reply.getByTestId("finance-chart")).toHaveAttribute("data-state", "ready", {
