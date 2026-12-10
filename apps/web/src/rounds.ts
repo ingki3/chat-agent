@@ -18,8 +18,12 @@ import { isCancelledError, type QueryClient } from "@tanstack/react-query";
  */
 export type RoundKind = "resume" | "continuous";
 
-/** What a round's read is told: its number, and whether it is still the current round of a screen still there. */
-export type RoundRead = { n: number; current: () => boolean };
+/**
+ * What a round's read is told: its number, whether it is still the current round of a screen still there, and a
+ * signal aborted the moment it no longer is (replaced, or the screen gone) — a wait on it is released then, without
+ * touching the request itself (another screen may be reading the same query).
+ */
+export type RoundRead = { n: number; current: () => boolean; signal: AbortSignal };
 
 export type RoundState<T> = {
   /** What `data` holds may be shown: this round's own answer, or (a continuous round on its way) the last one. */
@@ -47,8 +51,12 @@ export class Rounds<T> {
   /** A continuous round was asked for while one ran: started right after it settles. */
   private followUp = false;
   private key: unknown;
-  /** The screen is gone: no read waits for anything any more. */
+  /** The screen is gone: no read waits for anything any more, nothing settles, nothing new starts. */
   private disposed = false;
+  /** The lifetime the screen's effects run in (a new one each setup — React's StrictMode sets them up twice). */
+  private life = 0;
+  /** The current round's own abort: released when it is replaced or the screen goes. */
+  private abort: AbortController | undefined;
   /** The kind of the current round. */
   private kind: RoundKind = "resume";
   constructor(
@@ -56,9 +64,19 @@ export class Rounds<T> {
     private readonly changed: () => void = () => {},
   ) {}
 
-  /** The screen is gone. */
+  /** A new lifetime (the screen's effects set up): answers of an older lifetime stay invalid. */
+  open(): void {
+    this.life++;
+    this.disposed = false;
+  }
+
+  /** The screen is gone (or its effects cleaned up): the current round's wait is released, no follow-up starts. */
   dispose(): void {
     this.disposed = true;
+    this.followUp = false;
+    this.inflight = false;
+    this.abort?.abort();
+    this.abort = undefined;
   }
 
   /** The read of the next rounds (the screen hands in its current one). */
@@ -72,6 +90,7 @@ export class Rounds<T> {
    * more continuous request follows (a slow answer is never thrown away by the next list read).
    */
   next(kind: RoundKind = "resume", key: unknown = this.key): void {
+    if (this.disposed) return;
     if (key !== this.key) kind = "resume";
     if (kind === "continuous" && this.inflight) {
       this.followUp = true;
@@ -82,26 +101,36 @@ export class Rounds<T> {
 
   private start(kind: RoundKind, key: unknown): void {
     const n = ++this.n;
+    const life = this.life;
     this.key = key;
     this.kind = kind;
     this.inflight = true;
+    // The round before is replaced: its wait (if any) is released.
+    this.abort?.abort();
+    const abort = new AbortController();
+    this.abort = abort;
     // A resume round hides until its own answer; a continuous one keeps what shows (never unhides a resume's wait).
     if (kind === "resume") this.showing = false;
     this.changed();
     let p: Promise<T>;
     try {
-      p = this.fetch({ n, current: () => !this.disposed && n === this.n });
+      p = this.fetch({
+        n,
+        current: () => !this.disposed && life === this.life && n === this.n,
+        signal: abort.signal,
+      });
     } catch (error) {
       p = Promise.reject(error);
     }
     p.then(
-      (data) => this.settle(n, { ok: true, data }),
-      (error: unknown) => this.settle(n, { ok: false, error }),
+      (data) => this.settle(n, life, { ok: true, data }),
+      (error: unknown) => this.settle(n, life, { ok: false, error }),
     );
   }
 
-  private settle(n: number, r: { ok: true; data: T } | { ok: false; error: unknown }) {
-    if (n !== this.n) return; // superseded by a resume round (or another key)
+  private settle(n: number, life: number, r: { ok: true; data: T } | { ok: false; error: unknown }) {
+    // Superseded (a resume round, another key), or of a lifetime that is over: never settles, never starts a read.
+    if (this.disposed || life !== this.life || n !== this.n) return;
     this.last = { n, key: this.key, ...r };
     if (r.ok) {
       this.kept = r.data;
@@ -214,7 +243,11 @@ export function useRounds<T>(
   useEffect(() => {
     rounds.use(fetch);
   });
-  useEffect(() => () => rounds.dispose(), [rounds]);
+  // Each setup of the screen's effects is a lifetime of its own (StrictMode runs setup, cleanup, setup).
+  useEffect(() => {
+    rounds.open();
+    return () => rounds.dispose();
+  }, [rounds]);
   const { tick, hold } = useContext(RecheckTick);
   // Mount, a new key (another artifact or version): a resume round — and until it is in, nothing read for the key
   // before shows, from the very first render with the new key (`state(key)` compares it).
@@ -296,12 +329,35 @@ export async function readFresh<T>(
   queryFn: () => Promise<T>,
   join: boolean,
   current: () => boolean = () => true,
+  signal?: AbortSignal,
 ): Promise<T> {
   if (!join) await qc.cancelQueries({ queryKey, exact: true });
-  for (;;)
+  for (;;) {
+    if (signal?.aborted || !current()) throw new DOMException("round over", "AbortError");
     try {
-      return await qc.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false });
+      return await released(qc.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false }), signal);
     } catch (e) {
       if (!isCancelledError(e) || !current()) throw e;
     }
+  }
+}
+
+/** `p`, or a rejection as soon as `signal` aborts (the wait is released; `p` itself goes on for whoever else waits). */
+function released<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(new DOMException("round over", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const off = () => reject(new DOMException("round over", "AbortError"));
+    signal.addEventListener("abort", off, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", off);
+        resolve(v);
+      },
+      (e: unknown) => {
+        signal.removeEventListener("abort", off);
+        reject(e);
+      },
+    );
+  });
 }

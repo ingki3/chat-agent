@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
-import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver, onlineManager } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
@@ -480,5 +480,106 @@ describe("a round's read replaced again and again by refetches (#306 review)", (
     await qc.cancelQueries({ queryKey: key, exact: true });
     expect(await p).toBeInstanceOf(Error);
     qc.clear();
+  });
+});
+
+describe("a screen's lifetimes (#306 review: StrictMode, closing a screen)", () => {
+  const flush = () => new Promise((res) => setTimeout(res, 0));
+
+  it("StrictMode's setup → cleanup → setup: the second lifetime shows the last success after several invalidations", async () => {
+    const qc = new QueryClient();
+    const key = ["artifact", "s1"];
+    qc.setQueryData(key, { title: "캐시의 제목" });
+    const pending: ((v: { title: string }) => void)[] = [];
+    const read = () => new Promise<{ title: string }>((resolve) => pending.push(resolve));
+    const page = new QueryObserver(qc, { queryKey: key, queryFn: read, staleTime: 0, retry: false });
+    const stop = page.subscribe(() => {});
+    const r = new Rounds<{ title: string }>(({ n, current, signal }) =>
+      readFresh(qc, key, read, n === 1, current, signal),
+    );
+    // React's StrictMode in development: the effects are set up, cleaned up and set up again.
+    r.open();
+    r.next("resume", "s1:1");
+    r.dispose();
+    r.open();
+    r.next("resume", "s1:1");
+    await flush();
+    for (let i = 0; i < 3; i++) {
+      void qc.invalidateQueries({ queryKey: key, exact: true });
+      await flush();
+    }
+    expect(r.state("s1:1").confirmed).toBe(false);
+    pending.at(-1)!({ title: "마지막 제목" });
+    await flush();
+    await flush();
+    expect(r.state("s1:1")).toMatchObject({ confirmed: true, data: { title: "마지막 제목" } });
+    stop();
+    qc.clear();
+  });
+
+  it("closed screens never pile up waits offline, nor settle when the connection is back", async () => {
+    const qc = new QueryClient();
+    const key = ["artifact", "s2"];
+    qc.setQueryData(key, { title: "캐시의 제목" });
+    onlineManager.setOnline(false);
+    try {
+      let settled = 0;
+      const waits: Promise<unknown>[] = [];
+      let reads = 0;
+      const read = async () => {
+        reads++;
+        return { title: "새 제목" };
+      };
+      for (let i = 0; i < 12; i++) {
+        const r = new Rounds<{ title: string }>(
+          ({ current, signal }) => {
+            const w = readFresh(qc, key, read, false, current, signal);
+            waits.push(w.catch((e: unknown) => e));
+            return w;
+          },
+          () => settled++,
+        );
+        r.open();
+        r.next("resume", "s2:1");
+        const before = settled;
+        r.dispose(); // the viewer closed while offline
+        await flush();
+        expect(settled).toBe(before); // nothing settled after closing
+      }
+      // Every wait was released when its screen closed (none still pending).
+      const results = await Promise.all(waits);
+      expect(results.every((e) => e instanceof DOMException && e.name === "AbortError")).toBe(true);
+      const after = settled;
+      onlineManager.setOnline(true);
+      await flush();
+      await flush();
+      expect(settled).toBe(after); // no closed screen settles on reconnect
+      expect(reads).toBeLessThanOrEqual(1); // the paused query reads once for whoever is left (none waits)
+    } finally {
+      onlineManager.setOnline(true);
+      qc.clear();
+    }
+  });
+
+  it("closing with a follow-up scheduled: no second read", async () => {
+    const pending: ((v: string) => void)[] = [];
+    let reads = 0;
+    const r = new Rounds<string>(() => {
+      reads++;
+      return new Promise<string>((resolve) => pending.push(resolve));
+    });
+    r.open();
+    r.next("resume");
+    pending[0]!("v1");
+    await flush();
+    r.next("continuous"); // on its way
+    r.next("continuous"); // a follow-up scheduled
+    expect(reads).toBe(2);
+    r.dispose(); // the screen goes
+    pending[1]!("v2");
+    await flush();
+    expect(reads).toBe(2);
+    r.next("resume"); // nothing starts on a closed screen
+    expect(reads).toBe(2);
   });
 });
