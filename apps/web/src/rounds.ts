@@ -75,7 +75,7 @@ export class Rounds<T> {
     this.disposed = true;
     this.followUp = false;
     this.inflight = false;
-    this.abort?.abort();
+    this.abort?.abort("round over"); // a plain reason: nothing of the round in it
     this.abort = undefined;
   }
 
@@ -106,7 +106,7 @@ export class Rounds<T> {
     this.kind = kind;
     this.inflight = true;
     // The round before is replaced: its wait (if any) is released.
-    this.abort?.abort();
+    this.abort?.abort("round over"); // a plain reason: nothing of the round in it
     const abort = new AbortController();
     this.abort = abort;
     // A resume round hides until its own answer; a continuous one keeps what shows (never unhides a resume's wait).
@@ -363,32 +363,39 @@ const waiting = new WeakMap<Promise<unknown>, Set<Waiter>>();
 /** How many rounds wait on `p` now (tests). */
 export const waitersOn = (p: Promise<unknown> | undefined): number => (p ? (waiting.get(p)?.size ?? 0) : 0);
 
+/**
+ * The one completion callback of `p` (#306 review): it holds only `p`'s waiter set — never a round's signal or the
+ * round itself — so a read paused offline keeps no closed screen alive.
+ */
+function settleWaiters(p: Promise<unknown>, all: Set<Waiter>): void {
+  p.then(
+    (v) => {
+      const ws = [...all];
+      all.clear();
+      for (const w of ws) w.resolve(v);
+    },
+    (e: unknown) => {
+      const ws = [...all];
+      all.clear();
+      for (const w of ws) w.reject(e);
+    },
+  );
+}
+
 /** `p`, or a rejection as soon as `signal` aborts (the wait is released; `p` itself goes on for whoever else waits). */
 function released<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return p;
   if (signal.aborted) return Promise.reject(roundOver());
-  let set = waiting.get(p);
-  if (!set) {
-    const all = new Set<Waiter>();
-    set = all;
+  let all = waiting.get(p);
+  if (!all) {
+    all = new Set<Waiter>();
     waiting.set(p, all);
-    p.then(
-      (v) => {
-        const ws = [...all];
-        all.clear();
-        for (const w of ws) w.resolve(v);
-      },
-      (e: unknown) => {
-        const ws = [...all];
-        all.clear();
-        for (const w of ws) w.reject(e);
-      },
-    );
+    settleWaiters(p, all);
   }
-  const all = set;
+  const set = all;
   return new Promise<T>((resolve, reject) => {
     const off = () => {
-      all.delete(w);
+      set.delete(w);
       reject(roundOver());
     };
     const w: Waiter = {
@@ -401,7 +408,7 @@ function released<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T>
         reject(e);
       },
     };
-    all.add(w);
+    set.add(w);
     signal.addEventListener("abort", off, { once: true });
   });
 }

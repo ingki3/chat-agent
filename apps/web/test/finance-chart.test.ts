@@ -635,3 +635,51 @@ describe("waits on a read paused offline (#306 review)", () => {
     }
   });
 });
+
+describe("a paused read keeps no closed screen alive (#306 review)", () => {
+  const gc = (globalThis as { gc?: () => void }).gc;
+  // Runs where the collector can be asked for (`node --expose-gc`, e.g. NODE_OPTIONS=--expose-gc); skipped elsewhere.
+  it.skipIf(typeof gc !== "function")(
+    "screens opened and closed offline are collectable before the connection is back",
+    async () => {
+      const qc = new QueryClient();
+      qc.mount();
+      onlineManager.setOnline(false);
+      const key = ["artifact", "g1"];
+      qc.setQueryData(key, { title: "캐시의 제목" });
+      const page = new QueryObserver(qc, {
+        queryKey: key,
+        queryFn: () => new Promise<{ title: string }>(() => {}),
+        staleTime: 0,
+        retry: false,
+      });
+      const stop = page.subscribe(() => {});
+      const refs: WeakRef<object>[] = [];
+      try {
+        await new Promise((res) => setTimeout(res, 0));
+        for (let i = 0; i < 5; i++) {
+          let r: Rounds<{ title: string }> | undefined = new Rounds<{ title: string }>(
+            ({ current, signal }) =>
+              readFresh(qc, key, () => new Promise<{ title: string }>(() => {}), true, current, signal),
+          );
+          r.open();
+          r.next("resume", `g1:${i}`);
+          await new Promise((res) => setTimeout(res, 0));
+          r.dispose();
+          refs.push(new WeakRef(r));
+          r = undefined;
+        }
+        for (let k = 0; k < 5; k++) {
+          await new Promise((res) => setTimeout(res, 0));
+          gc!();
+        }
+        expect(refs.filter((x) => x.deref() !== undefined)).toHaveLength(0);
+      } finally {
+        stop();
+        onlineManager.setOnline(true);
+        qc.clear();
+        qc.unmount();
+      }
+    },
+  );
+});
