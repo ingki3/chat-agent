@@ -51,7 +51,7 @@ test("the answer shows its web picture from the server's own copy, with caption 
   await signIn(page, baseURL!, owner);
   const w = watch(page, baseURL!);
   const conv = await newConversation(page.request, baseURL!, `그림 ${crypto.randomUUID().slice(0, 6)}`);
-  await sayAndWait(page.request, baseURL!, conv.id, "/cite image");
+  await sayAndWait(page.request, baseURL!, conv.id, "/cite image 사진 보여줘");
   await page.goto(`/c/${conv.id}`);
   const reply = page.getByTestId("assistant").last();
   await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 15_000 });
@@ -93,7 +93,7 @@ test("a youth viewer of a shared answer sees the caption and the source link, ne
   const youth = await newMember(browser, baseURL!, "webimg-youth", true);
   await signIn(page, baseURL!, owner);
   const conv = await newConversation(page.request, baseURL!, `그림 공유 ${crypto.randomUUID().slice(0, 6)}`);
-  await sayAndWait(page.request, baseURL!, conv.id, "/cite image");
+  await sayAndWait(page.request, baseURL!, conv.id, "/cite image 사진 보여줘");
   const r = await page.request.post(`/api/conversations/${conv.id}/shares`, {
     data: { target: { audience: "users", userIds: [youth.id] }, mode: "live" },
     headers: csrf(baseURL!),

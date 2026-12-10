@@ -401,12 +401,11 @@ export function Parts({
         m.set(p.figure.n, { fileId: p.fileId, figure: p.figure });
     return m;
   }, [parts]);
+  // The same parse the text's markdown makes (`figureMarkers`, no shortcut on the raw text: `&#91;그림 1&#93;` is the
+  // same marker) — only for an answer that has figures.
   const placed = useMemo(
-    () =>
-      new Set(
-        parts.flatMap((p) => (p.type === "text" && p.text.includes("[그림") ? figureMarkers(p.text) : [])),
-      ),
-    [parts],
+    () => new Set(figures.size ? parts.flatMap((p) => (p.type === "text" ? figureMarkers(p.text) : [])) : []),
+    [parts, figures],
   );
   const figureCtx = useMemo(
     () => (visual && (figures.size > 0 || streaming) ? { figures, pending: streaming } : null),

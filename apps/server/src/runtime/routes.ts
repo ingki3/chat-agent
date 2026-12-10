@@ -4,7 +4,7 @@ import { toMessage, type ConversationStore } from "../conversations/store.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { AttachmentError } from "../files/store.js";
 import { openSse } from "../sse.js";
-import { projectEvent, sharedWith, viewOf } from "../shares/projection.js";
+import { projectEvent, sharedWith, viewOf, withholdWebEvent } from "../shares/projection.js";
 import type { StreamEvent } from "@agentlee/shared";
 import {
   IdempotencyConflictError,
@@ -135,7 +135,12 @@ export function registerRunRoutes(
       const send = (seq: number, data: { type: string }) => {
         if (seq <= sent) return; // replay and live overlap: never twice
         sent = seq;
-        const out = viewer ? projectEvent(data as StreamEvent, youthNow()) : data;
+        // A youth account's own run (#307: a fork's history is not streamed, but its age is read now) the same.
+        const out = viewer
+          ? projectEvent(data as StreamEvent, youthNow())
+          : youthNow()
+            ? withholdWebEvent(data as StreamEvent)
+            : data;
         if (out) stream.send(out.type, out, seq);
       };
       // Subscribe before replaying so nothing emitted in between is lost; duplicates are skipped by seq.

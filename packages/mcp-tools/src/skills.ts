@@ -71,7 +71,19 @@ export type SkillSpec = SkillInfo & {
    * with the picture's address (`imageUrl`) and its page (`link`, also one of `searchHits`). The host keeps the
    * address on the server, takes it out of the item and puts a handle in its place (`imageHandle`).
    */
-  imageHits?(output: unknown): { item: Record<string, unknown>; imageUrl: string; pageUrl: string }[];
+  imageHits?(output: unknown): ImageHit[];
+};
+
+/**
+ * One image search result (#307): its item, its index in the output's `images`, the picture's address and its
+ * thumbnail's (normalized, the fragment dropped — what a request asks for) and its independent page.
+ */
+export type ImageHit = {
+  item: Record<string, unknown>;
+  index: number;
+  imageUrl: string;
+  thumbnailUrl?: string;
+  pageUrl: string;
 };
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
@@ -234,12 +246,18 @@ export function isGoogleRedirect(raw: string): boolean {
 }
 
 /** An absolute http(s) address in its normalized form, or undefined. */
-function normalUrl(v: unknown): string | undefined {
+/**
+ * An absolute http(s) address in its normalized form **without its fragment** — the resource a request asks for (a
+ * fragment is never sent: `#x` does not make another page) — or undefined.
+ */
+export function requestUrl(v: unknown): string | undefined {
   const s = str(v);
   if (!s) return undefined;
   try {
     const u = new URL(s);
-    return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : undefined;
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+    u.hash = "";
+    return u.toString();
   } catch {
     return undefined;
   }
@@ -252,12 +270,13 @@ function normalUrl(v: unknown): string | undefined {
  */
 export function imageResultOf(
   x: Record<string, unknown>,
-): { pageUrl: string; imageUrl?: string } | undefined {
-  const pageUrl = normalUrl(x.link);
+): { pageUrl: string; imageUrl?: string; thumbnailUrl?: string } | undefined {
+  const pageUrl = requestUrl(x.link);
   if (!pageUrl || isGoogleRedirect(pageUrl)) return undefined;
-  const imageUrl = normalUrl(x.imageUrl);
-  if (pageUrl === imageUrl || pageUrl === normalUrl(x.thumbnailUrl)) return undefined;
-  return { pageUrl, ...(imageUrl ? { imageUrl } : {}) };
+  const imageUrl = requestUrl(x.imageUrl);
+  const thumbnailUrl = requestUrl(x.thumbnailUrl);
+  if (pageUrl === imageUrl || pageUrl === thumbnailUrl) return undefined;
+  return { pageUrl, ...(imageUrl ? { imageUrl } : {}), ...(thumbnailUrl ? { thumbnailUrl } : {}) };
 }
 
 /** Results one search-google output registers as sources at most (a page of each kind is ~10). */
@@ -357,12 +376,20 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
     const list = (output as Record<string, unknown>).images;
     if (!Array.isArray(list)) return [];
     return list
-      .flatMap((item: unknown) => {
+      .flatMap((item: unknown, index): ImageHit[] => {
         if (!item || typeof item !== "object" || Array.isArray(item)) return [];
         const x = item as Record<string, unknown>;
         const r = imageResultOf(x);
         if (!r?.imageUrl) return [];
-        return [{ item: x, imageUrl: r.imageUrl, pageUrl: r.pageUrl }];
+        return [
+          {
+            item: x,
+            index,
+            imageUrl: r.imageUrl,
+            ...(r.thumbnailUrl ? { thumbnailUrl: r.thumbnailUrl } : {}),
+            pageUrl: r.pageUrl,
+          },
+        ];
       })
       .slice(0, SERPER_HITS_MAX);
   },

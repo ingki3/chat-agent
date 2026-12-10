@@ -92,6 +92,22 @@ export function projectPart(p: MessagePart, withheld?: (fileId: string) => boole
 }
 
 /**
+ * 답변 안 출처 이미지 (#307 확정 3): a message as a youth account gets it — every web picture withheld (caption and
+ * source link kept). Also for its **own** conversations: a fork made while it was an adult one keeps the pictures'
+ * files and marks, and the account's age is read now, at every request.
+ */
+export function withholdWebFigures<M extends { parts: MessagePart[] }>(m: M): M {
+  if (!m.parts.some((p) => p.type === "file_ref" && p.figure)) return m;
+  return { ...m, parts: m.parts.map((p) => projectPart(p, () => true) ?? p) };
+}
+
+/** A stream event as a youth account gets it in its own conversation (#307): web pictures withheld. */
+export function withholdWebEvent(e: StreamEvent): StreamEvent {
+  if (e.type !== "part_update" || e.part.type !== "file_ref" || !e.part.figure) return e;
+  return { ...e, part: { ...e.part, figure: { ...e.part.figure, withheld: true } } } as StreamEvent;
+}
+
+/**
  * A stream event as a shared viewer gets it: no raw tool output, never a reasoning part. Null: not sent.
  * `withholdWebImages` (#307 확정 3): a youth viewer — every web picture of the stream is withheld.
  */

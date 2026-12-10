@@ -443,7 +443,7 @@ export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
           contentType: "text/html",
           text: p.text,
           truncated: false,
-          ...(p.image ? { image: p.image } : {}),
+          ...(p.image ? { images: [{ ...p.image, raw: p.image.url }] } : {}),
         };
     }
     if (job.op === "image") {

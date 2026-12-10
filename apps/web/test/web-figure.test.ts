@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { FileFigure, PublicPart } from "@agentlee/shared";
+import { figureMarkers, type FileFigure, type PublicPart } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
 import { Parts } from "../src/chat/Parts.js";
 import { AnswerFigures, type FigureRef } from "../src/chat/WebFigure.js";
@@ -63,6 +63,22 @@ describe("figure markers in an answer (#307)", () => {
     // under the answer.
     expect(imgSources(under).length).toBeLessThanOrEqual(1);
     expect(under.split('data-testid="web-figure"').length - 1).toBeLessThanOrEqual(1);
+  });
+
+  it("a marker written with character references (`&#91;그림 1&#93;`) is the same marker for body and preview", () => {
+    const text = "설명이에요.\n\n&#91;그림 1&#93;";
+    expect(imgSources(render(text, [one]))).toEqual([`/api/files/${one.fileId}/content?inline=1`]);
+    const under = renderToStaticMarkup(
+      createElement(Parts, {
+        parts: [
+          { type: "text", text },
+          { type: "file_ref", fileId: one.fileId, figure: one.figure },
+        ],
+        visual: true,
+      }),
+    );
+    expect(under.split('data-testid="web-figure"').length - 1).toBeLessThanOrEqual(1);
+    expect(figureMarkers(text)).toEqual([1]);
   });
 
   it("only the answer's own numbers, only standalone paragraphs; never an outside address", () => {

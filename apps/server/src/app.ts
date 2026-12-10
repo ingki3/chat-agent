@@ -1447,6 +1447,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         if (!youtube.sweep()) logEvent(app.log, "warn", "youtube.sweep_failed");
         if (!sweepSpeechScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
         if (!sweepWebImageScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
+        // The picture decoder's check (#307) only after its scratch folder was swept (never inside a sweep).
+        void mcp.webImages?.warm();
         startSelfCheck();
         // Worker job folders of the last process (#122), then the worker account's checks.
         if (!sweepWorkerScratch(config.dataDir, workerAccount))
@@ -1460,6 +1462,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       app.addHook("onReady", async () => {
         startSelfCheck();
         startWorkerChecks();
+        // No sweep here (not this folder's own database): the picture decoder's check starts once ready (#307).
+        void mcp.webImages?.warm();
       });
     }
     // Family sharing (#29): the one projection every shared read goes through (shares/projection.ts). Before the

@@ -106,7 +106,13 @@ import {
   type WebWorker,
 } from "../web/service.js";
 import type { PdfReader } from "../web/pdf.js";
-import { shapeImageResults, WebImages, type ImageDecoder } from "../web/images.js";
+import {
+  noteRawImages,
+  rawImagesOf,
+  shapeImageResults,
+  WebImages,
+  type ImageDecoder,
+} from "../web/images.js";
 import type { Db } from "../db/client.js";
 import type { FileStore } from "../files/store.js";
 import { findPassages } from "../citations/passages.js";
@@ -528,7 +534,11 @@ export function sandboxedSkillRunner(o: SandboxedRunnerOptions = {}): SkillRunne
     // A skill must never hand a secret back to the model (an API echoing its key, a debug print): its own
     // secrets exactly (refused if any is left), then every other secret the server knows (review round 23).
     const res = redactOutput(r.stdout, secretValues);
-    return res.ok ? { ok: true, output: scrubKnownDeep(res.output) } : res;
+    if (!res.ok) return res;
+    const output = scrubKnownDeep(res.output);
+    // Image results (#307): judged here, on what the skill printed (before masking and normalizing).
+    if (skill.imageHits) noteRawImages(output, r.stdout, secretValues);
+    return { ok: true, output };
   };
 }
 
@@ -820,8 +830,6 @@ export class McpService {
             onStop: (scope, fn) => this.tokens.onRevoke(scope.runId, fn),
           })
         : undefined;
-    // The decoder's check starts now: the tool is offered once it succeeded (#307 review).
-    void this.webImages?.warm();
     this.tools = [
       ...(this.web
         ? [
@@ -1180,8 +1188,14 @@ export class McpService {
         const r = await this.call(byName.get(name), input, scope, runSkill);
         // The guard's refusal is told to the model as an ordinary failure (no oracle for which value is a secret,
         // #113 round 1); the log and the admin's error list keep why.
+        // What the model gets, masked once more right before it goes — after the image results were reshaped from
+        // their fields (#307 review: a normalized link may spell a registered value).
         const shown: SkillResult =
-          !r.ok && r.code === SKILL_SECRET_BLOCKED ? { ok: false, code: "skill_failed" } : r;
+          !r.ok && r.code === SKILL_SECRET_BLOCKED
+            ? { ok: false, code: "skill_failed" }
+            : r.ok
+              ? { ok: true, output: scrubKnownDeep(r.output, { tail: false }) }
+              : r;
         logEvent(this.opts.log, r.ok ? "info" : "warn", "skill.finished", {
           userId: scope.userId,
           conversationId: scope.conversationId,
@@ -2082,20 +2096,33 @@ export class McpService {
         : Promise.resolve<SkillResult>({ ok: false, code: "skill_quota" }),
     );
     if (!r) return { ok: false, code: "skill_busy" };
-    if (r.ok && skill.searchHits && this.web) this.registerHits(skill, r.output, scope);
+    const registered =
+      r.ok && skill.searchHits && this.web
+        ? this.registerHits(skill, r.output, scope)
+        : new Map<object, string>();
     // Image results (#307): their addresses kept on the server (or dropped) and taken out of what the model gets.
     if (r.ok && skill.imageHits) {
       const hits = skill.imageHits(r.output);
-      if (this.webImages) this.webImages.searchImages(scope, r.output, hits);
-      else shapeImageResults(r.output, hits, () => undefined);
+      if (this.webImages)
+        this.webImages.searchImages(scope, r.output, hits, registered, rawImagesOf(r.output));
+      else shapeImageResults(r.output, hits, registered, () => undefined);
     }
     return r;
   }
 
-  /** A search skill's results become sources (#50); each item gets its `sourceId` (null when not stored). */
-  private registerHits(skill: BundledSkill, output: unknown, scope: ToolScope): void {
-    for (const { item, hit } of skill.searchHits?.(output) ?? [])
-      item.sourceId = this.web?.registerHit(skill.name, hit, scope)?.id ?? null;
+  /**
+   * A search skill's results become sources (#50); each item gets its `sourceId` (null when not stored). Returns the
+   * items this call registered with their ids (#307: image handles come from this map only — never from a `sourceId`
+   * the provider sent).
+   */
+  private registerHits(skill: BundledSkill, output: unknown, scope: ToolScope): Map<object, string> {
+    const registered = new Map<object, string>();
+    for (const { item, hit } of skill.searchHits?.(output) ?? []) {
+      const id = this.web?.registerHit(skill.name, hit, scope)?.id ?? null;
+      item.sourceId = id;
+      if (id) registered.set(item, id);
+    }
+    return registered;
   }
 
   /**

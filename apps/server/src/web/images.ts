@@ -5,6 +5,7 @@ import zlib from "node:zlib";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
+import { requestUrl, type ImageHit } from "@agentlee/mcp-tools/skills";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
 import {
   asksForPictures,
@@ -468,26 +469,35 @@ export function figureOf(r: WebImageRow): FileFigure {
 // Candidates and the tool
 
 /** The fields of an image search result the model gets — an allow-list: never an address of the picture. */
-const IMAGE_RESULT_FIELDS = [
-  "position",
-  "sourceId",
-  "source",
-  "domain",
-  "imageWidth",
-  "imageHeight",
-] as const;
+const IMAGE_RESULT_FIELDS = ["position", "source", "domain", "imageWidth", "imageHeight"] as const;
+
+/** Whether a text is (or holds) the picture's or its thumbnail's address — in any form a request would use. */
+function namesPicture(
+  v: string,
+  hit: Pick<ImageHit, "imageUrl" | "thumbnailUrl">,
+  raw: readonly string[],
+): boolean {
+  const t = v.trim();
+  if (!t) return false;
+  const req = requestUrl(t);
+  const own = [hit.imageUrl, hit.thumbnailUrl].filter((x): x is string => !!x);
+  if (req && own.includes(req)) return true;
+  return [...own, ...raw].some((u) => u.length >= 8 && t.includes(u.replace(/\/$/, "")));
+}
 
 /**
  * search-google `type: "images"` (#307): the output's `images` rebuilt from an allow-list of fields. Only results with
- * an independent page (`hits`: `link` not the picture itself — mcp-tools `imageResultOf`) stay; each keeps its page
- * (`link`, normalized) and, when its page became a source (`sourceId`) and `keep` takes its picture as a candidate of
- * the run, an `imageHandle`. The picture's address, its thumbnail's and anything else never reach the model. The
- * results' titles (the pages' words) go in one external-content block (`imageTitles`), never as fields of their own.
+ * an independent page (`hits`: `link` not the picture itself, compared as requests — mcp-tools `imageResultOf`) stay;
+ * each keeps its page (`link`, normalized, no fragment), its `sourceId` **only from `registered`** (the sources this
+ * call registered — never a value the provider sent) and, when `keep` takes its picture as a candidate of the run, an
+ * `imageHandle`. A field whose value is the picture's or its thumbnail's address is left out too (`namesPicture`).
+ * The results' titles (the pages' words) go in one external-content block (`imageTitles`).
  */
 export function shapeImageResults(
   output: unknown,
-  hits: { item: Record<string, unknown>; imageUrl: string; pageUrl: string }[],
-  keep: (imageUrl: string, pageUrl: string) => string | undefined,
+  hits: ImageHit[],
+  registered: ReadonlyMap<object, string>,
+  keep: (hit: ImageHit) => string | undefined,
 ): void {
   if (!output || typeof output !== "object" || Array.isArray(output)) return;
   const o = output as Record<string, unknown>;
@@ -499,21 +509,60 @@ export function shapeImageResults(
     const h = x && typeof x === "object" ? byItem.get(x as Record<string, unknown>) : undefined;
     if (!h) continue;
     const item = h.item;
-    const handle = typeof item.sourceId === "string" ? keep(h.imageUrl, h.pageUrl) : undefined;
+    const raw = [item.imageUrl, item.thumbnailUrl].filter((v): v is string => typeof v === "string");
+    const sourceId = registered.get(item);
+    const handle = sourceId ? keep(h) : undefined;
     const out: Record<string, unknown> = { link: h.pageUrl };
     for (const k of IMAGE_RESULT_FIELDS) {
       const v = item[k];
-      if (typeof v === "string" || typeof v === "number") out[k] = v;
+      if (typeof v === "number" || (typeof v === "string" && !namesPicture(v, h, raw))) out[k] = v;
     }
+    if (sourceId) out.sourceId = sourceId;
     if (handle) out.imageHandle = handle;
     const title = typeof item.title === "string" ? item.title.trim() : "";
-    if (title) titles.push(`[${handle ?? `#${shaped.length + 1}`}] ${cut(title, 200)}`);
+    if (title && !namesPicture(title, h, raw))
+      titles.push(`[${handle ?? `#${shaped.length + 1}`}] ${cut(title, 200)}`);
     shaped.push(out);
   }
   o.images = shaped;
   if (titles.length)
     o.imageTitles = frameExternal({ source: "search:search-google:images", content: titles.join("\n") });
 }
+
+/** A search image result as the skill printed it (#307): its raw picture address and the executor's verdict. */
+export type RawImage = { url?: string; refused: boolean };
+const RAW_IMAGES = new WeakMap<object, readonly (RawImage | undefined)[]>();
+
+/**
+ * The executor's verdict on each image result of a skill's output (#307 review: inside its trust boundary, on what
+ * the skill printed — before any secret is masked or an address normalized): refused when the picture's address, its
+ * thumbnail's or its page carries a known or configured secret. Kept beside the masked output (`rawImagesOf`).
+ */
+export function noteRawImages(output: unknown, stdout: string, secrets: readonly string[]): void {
+  if (!output || typeof output !== "object") return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return;
+  }
+  const list = (parsed as { images?: unknown } | null)?.images;
+  if (!Array.isArray(list)) return;
+  RAW_IMAGES.set(
+    output,
+    list.map((x): RawImage | undefined => {
+      if (!x || typeof x !== "object") return undefined;
+      const o = x as Record<string, unknown>;
+      const texts = [o.imageUrl, o.thumbnailUrl, o.link].filter((v): v is string => typeof v === "string");
+      const url = typeof o.imageUrl === "string" ? o.imageUrl : undefined;
+      return { ...(url ? { url } : {}), refused: carriesSecret(texts, { config: secrets }) };
+    }),
+  );
+}
+
+/** The executor's verdicts on an output's image results (`noteRawImages`), if it made any. */
+export const rawImagesOf = (output: unknown) =>
+  output && typeof output === "object" ? RAW_IMAGES.get(output) : undefined;
 
 /** The masking markers a value carries once a secret was taken out of it (skill output, known secrets). */
 const MASKS = ["[redacted]", "[숨김]"];
@@ -538,6 +587,8 @@ type Candidate = {
   conversationId: string;
   /** The picture's address (checked when taken; memory only, never stored or shown). */
   url: string;
+  /** The address as written (the page's meta value, the skill's raw output): checked again right before the attach. */
+  raw: string[];
   pageUrl: string;
   site: string;
 };
@@ -631,8 +682,12 @@ export class WebImages {
     return this.readying;
   }
 
-  /** Checks the decoder now (the tool is offered once this succeeded). */
+  /** Set by `warm`: before it, no check runs (the app starts it after the scratch folder was swept). */
+  private warmed = false;
+
+  /** Checks the decoder now (the tool is offered once this succeeded); later checks may then start on their own. */
   async warm(): Promise<boolean> {
+    this.warmed = true;
     const d = this.decoder();
     return d ? this.ensureReady(d) : false;
   }
@@ -654,7 +709,7 @@ export class WebImages {
     const d = this.decoder();
     if (!d) return false;
     const s = this.readyState;
-    if (!s || (!s.ok && this.now() - s.at >= READY_RETRY_MS)) void this.ensureReady(d);
+    if (this.warmed && (!s || (!s.ok && this.now() - s.at >= READY_RETRY_MS))) void this.ensureReady(d);
     return !!s?.ok;
   }
 
@@ -710,6 +765,8 @@ export class WebImages {
     const page = checkUrl(c.pageUrl);
     if (!page.ok) return undefined;
     const pageUrl = page.url.toString();
+    // The source link is shown and stored: never one that carries a secret (masking would leave a broken link).
+    if (masked(pageUrl) || carriesSecret([c.pageUrl, pageUrl])) return undefined;
     // The page must be a page: never the picture's own address (it would be shown as the source link).
     if (pageUrl === url) return undefined;
     // What is stored and shown must fit (`FileFigure.pageUrl`), masked as it will be.
@@ -736,6 +793,7 @@ export class WebImages {
       userId: scope.userId,
       conversationId: scope.conversationId,
       url,
+      raw: [...new Set(raws)],
       pageUrl,
       site: cut(siteOfUrl(pageUrl), 200),
     });
@@ -743,13 +801,28 @@ export class WebImages {
     return handle;
   }
 
-  /** search-google `type: "images"` (#307): the results shaped (`shapeImageResults`), the addresses kept here. */
+  /**
+   * search-google `type: "images"` (#307): the results shaped (`shapeImageResults`), the addresses kept here. `raw`:
+   * the executor's verdict on each result as the skill printed it, before masking or normalizing
+   * (`rawImagesOf`) — a result it refused gets no handle; an accepted one keeps its raw address, checked again before
+   * the attach.
+   */
   searchImages(
     scope: ToolScope,
     output: unknown,
-    hits: { item: Record<string, unknown>; imageUrl: string; pageUrl: string }[],
+    hits: ImageHit[],
+    registered: ReadonlyMap<object, string>,
+    raw: readonly (RawImage | undefined)[] | undefined,
   ): void {
-    shapeImageResults(output, hits, (url, pageUrl) => this.candidate(scope, { url, rawUrl: url, pageUrl }));
+    shapeImageResults(output, hits, registered, (h) => {
+      const r = raw?.[h.index];
+      if (raw && (!r || r.refused)) return undefined;
+      return this.candidate(scope, {
+        url: h.imageUrl,
+        rawUrl: r?.url ?? (typeof h.item.imageUrl === "string" ? h.item.imageUrl : h.imageUrl),
+        pageUrl: h.pageUrl,
+      });
+    });
   }
 
   /** A run's candidates and answers gone (its tokens were revoked: it ended). */
@@ -857,7 +930,7 @@ export class WebImages {
     t: { decoder: ImageDecoder; web: WebService; files: FileStore },
   ): Promise<SkillResult> {
     // Checked again right before anything goes out (a secret registered since the candidate was taken).
-    if (carriesSecret(urlTexts(cand.url))) return { ok: false, code: "web_secret_blocked" };
+    if (carriesSecret([...cand.raw, ...urlTexts(cand.url)])) return { ok: false, code: "web_secret_blocked" };
     if (!(await this.ensureReady(t.decoder))) return { ok: false, code: "web_image_unavailable" };
     // Asked before every hop is requested, before the decode, and inside the file lock right before the store:
     // the run still open and the account still an active adult (확정 3 — an account made a youth one meanwhile

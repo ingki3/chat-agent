@@ -260,6 +260,11 @@ export class FileStore {
       .get(fileId, fileId);
   }
 
+  /** Whether this file is a web picture's copy (#307: its `web_images` mark — kept by forks). */
+  isWebImage(fileId: string): boolean {
+    return !!this.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(fileId);
+  }
+
   /** Absolute path of a file's bytes (where it should be — reads and writes go through `storeDir`). */
   pathOf(f: Pick<FileRow, "userId" | "conversationId" | "id">): string {
     return this.paths.uploadedFile(f.userId, f.conversationId, f.id);

@@ -19,7 +19,7 @@ import { idempotencyKey, MessageNotFoundError, startRun } from "../runtime/route
 import type { RunManager } from "../runtime/runs.js";
 import { AttachmentError, type FileStore } from "../files/store.js";
 import { settingsOf, toConversation, toMessage, type ConversationStore } from "./store.js";
-import { sharedWith, viewOf } from "../shares/projection.js";
+import { sharedWith, viewOf, withholdWebFigures } from "../shares/projection.js";
 
 const KIND = "conversation";
 const conv = (action: "read" | "write" | "delete") => ({ resource: { kind: KIND, action } });
@@ -236,8 +236,10 @@ export function registerConversationRoutes(
         });
       }
       const page = store.messagePage(req.params.id, { before: q.before, limit: q.limit });
+      // A youth account's own conversation (#307 확정 3, a fork made while it was an adult one): web pictures withheld.
+      const youth = req.ctx.user?.youth === true;
       return reply.header("Cache-Control", "no-store").send({
-        items: page.items.map(toMessage),
+        items: page.items.map((m) => (youth ? withholdWebFigures(toMessage(m)) : toMessage(m))),
         nextBefore: page.hasMore ? page.items[0]!.seq : null,
       });
     },
@@ -363,7 +365,10 @@ export function registerConversationRoutes(
         return reply.header("Cache-Control", "no-store").send({ items });
       }
       if (!versions.length) return notFound(reply);
-      return reply.header("Cache-Control", "no-store").send({ items: versions.map(toMessage) });
+      const youth = req.ctx.user?.youth === true;
+      return reply.header("Cache-Control", "no-store").send({
+        items: versions.map((m) => (youth ? withholdWebFigures(toMessage(m)) : toMessage(m))),
+      });
     },
   );
 }

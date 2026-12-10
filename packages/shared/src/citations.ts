@@ -422,7 +422,6 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
 export function figureMarkers(text: string): number[] {
   const out: number[] = [];
   for (const block of splitBlocks(text)) {
-    if (!block.includes("[그림")) continue;
     // Read as the screen reads it (`rehypeFigureMarks`): a paragraph whose only content is one text — escapes
     // resolved (`\[그림 1\]` is the same text), a link or emphasis is not one.
     for (const n of parseBlock(block).children) {

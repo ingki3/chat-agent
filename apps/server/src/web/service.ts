@@ -606,18 +606,27 @@ export class WebService {
     const excerpt = pdf ? stripGapMarks(cutText) : cutText;
     // The page's representative picture (#307): a handle of the run — never its address. Its description is the
     // page's words: in the external-content block only.
-    const img = r.image as { url?: unknown; raw?: unknown; alt?: unknown } | undefined;
-    const imageHandle =
-      !pdf && img && typeof img.url === "string"
-        ? this.opts.pageImage?.(scope, {
-            url: img.url,
-            // The address as the page wrote it: checked for secrets too.
-            ...(typeof img.raw === "string" ? { rawUrl: img.raw } : {}),
-            pageUrl: row.finalUrl ?? row.url,
-            site: row.site,
-            sourceId: row.id,
-          })
-        : undefined;
+    // Its candidates in priority order (worker.mjs `pageImages`): the first that passes the server's checks.
+    type PageImage = { url?: unknown; raw?: unknown; alt?: unknown };
+    const list = (Array.isArray(r.images) ? (r.images as unknown[]) : []).slice(0, 6) as PageImage[];
+    let imageHandle: string | undefined;
+    let img: PageImage | undefined;
+    if (!pdf)
+      for (const c of list) {
+        if (!c || typeof c !== "object" || typeof c.url !== "string") continue;
+        imageHandle = this.opts.pageImage?.(scope, {
+          url: c.url,
+          // The address as the page wrote it: checked for secrets too.
+          ...(typeof c.raw === "string" ? { rawUrl: c.raw } : {}),
+          pageUrl: row.finalUrl ?? row.url,
+          site: row.site,
+          sourceId: row.id,
+        });
+        if (imageHandle) {
+          img = c;
+          break;
+        }
+      }
     // The description is the page's words: known secrets masked before it is cut (a secret across the cut would
     // otherwise leave its start), then cut to its shown length.
     const alt = typeof img?.alt === "string" ? cut(scrubKnown(img.alt), 200) : "";

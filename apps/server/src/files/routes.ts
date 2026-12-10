@@ -247,7 +247,9 @@ export function registerFileRoutes(
     async (req, reply) => {
       const p = viewOf(app, req, { conversationId: req.params.id });
       if (p === null) return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
-      const all = store.list(req.params.id);
+      // A youth account (#307 확정 3): no web picture's copy, in its own conversations either (a fork's).
+      const youth = req.ctx.user?.youth === true;
+      const all = store.list(req.params.id).filter((f) => !youth || !store.isWebImage(f.id));
       // A shared viewer (#29): the projection's files only.
       const items = p
         ? all.filter((f) => p.files.has(f.id)).map((f) => app.sharing!.file(f, p))
@@ -335,10 +337,16 @@ export function registerFileRoutes(
   });
 
   const read = { resource: { kind: FILE_KIND, action: "read" as const } };
+  /**
+   * 답변 안 출처 이미지 (#307 확정 3): a web picture's copy is never served to a youth account — its own (a fork made
+   * while it was an adult one, the mark kept) as well as a share's; the account's age is read at every request.
+   */
+  const withheld = (req: { ctx: { user?: { youth?: unknown } | undefined } }, f: { id: string }) =>
+    req.ctx.user?.youth === true && store.isWebImage(f.id);
   app.get<{ Params: { id: string } }>("/api/files/:id", { config: read }, async (req, reply) => {
     const f = store.get(req.params.id)!;
     const p = viewOf(app, req, { fileIn: f.conversationId });
-    if (p === null || (p && !p.files.has(f.id)))
+    if (p === null || (p && !p.files.has(f.id)) || withheld(req, f))
       return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
     return reply.header("Cache-Control", "no-store").send(p ? app.sharing!.file(f, p) : toUploadedFile(f));
   });
@@ -351,7 +359,7 @@ export function registerFileRoutes(
       const f = store.get(req.params.id)!;
       // A shared viewer (#29): the loader let them in only for a file of their projection; checked again here.
       const p = viewOf(app, req, { fileIn: f.conversationId });
-      if (p === null || (p && !p.files.has(f.id)))
+      if (p === null || (p && !p.files.has(f.id)) || withheld(req, f))
         return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
       // An MP4 only when it is a video job's checked result (#238 stage 3, review item 8): never an upload. Asked before
       // the file is opened (review r7: a failed read here leaves no descriptor open).
@@ -400,7 +408,7 @@ export function registerFileRoutes(
         const f = store.get(req.params.id)!;
         // The same check as the original (#29): a shared viewer for a file of their projection only.
         const p = viewOf(app, req, { fileIn: f.conversationId });
-        if (p === null || (p && !p.files.has(f.id)))
+        if (p === null || (p && !p.files.has(f.id)) || withheld(req, f))
           return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
         const from = Math.max(0, Math.min(1e7, Number.parseInt(req.query.from ?? "0", 10) || 0));
         const limit = Math.max(1, Math.min(500, Number.parseInt(req.query.limit ?? "200", 10) || 200));
@@ -428,7 +436,7 @@ export function registerFileRoutes(
     }>("/api/files/:id/view", { config: read }, async (req, reply) => {
       const f = store.get(req.params.id)!;
       const p = viewOf(app, req, { fileIn: f.conversationId });
-      if (p === null || (p && !p.files.has(f.id)))
+      if (p === null || (p && !p.files.has(f.id)) || withheld(req, f))
         return reply.code(403).header("Cache-Control", "no-store").send({ error: "forbidden" });
       const loc = req.query.loc === undefined ? undefined : parseLocParam(req.query.loc);
       if (req.query.loc !== undefined && !loc)

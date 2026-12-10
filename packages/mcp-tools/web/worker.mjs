@@ -442,14 +442,33 @@ export function htmlToText(fragment) {
 /** Longest address of a page's picture we keep (the server's `MAX_URL`). */
 const MAX_IMAGE_URL = 2048;
 
+/** Candidates of a page's representative picture handed to the server at most (in order). */
+export const MAX_PAGE_IMAGES = 6;
+
+/** Every `content` of the meta tags whose `attr` is `value`, in document order (at most `max`). */
+function metaContents(html, attr, value, max) {
+  const out = [];
+  const re = /<meta\b[^>]*>/gi;
+  const a = new RegExp(`\\b${attr}\\s*=\\s*["']?${value.replace(/[.:]/g, "\\$&")}["'\\s/>]`, "i");
+  let m;
+  while ((m = re.exec(html)) && out.length < max) {
+    if (!a.test(m[0])) continue;
+    const c = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(m[0]);
+    if (c) out.push(decodeEntities(c[1] ?? c[2] ?? c[3] ?? "").trim());
+  }
+  return out;
+}
+
 /**
- * The page's representative picture (#307): the first usable one of `og:image:secure_url`, `og:image`,
- * `twitter:image`, `twitter:image:src` — absolute (against the page's final address), http(s), no credentials, at
- * most 2048 characters — and its description (`og:image:alt` / `twitter:image:alt`). Undefined when
- * there is none. Only its address is read here: the server decides whether it is ever fetched.
+ * The page's representative picture candidates (#307), in priority order — every `og:image:secure_url`, then every
+ * `og:image`, then `twitter:image`, `twitter:image:src` (a page may repeat one; the first may be unusable) — each
+ * absolute (against the page's final address), http(s), no credentials, at most 2048 characters, with the address as
+ * the page wrote it (`raw`: the server checks it too) and the description (`og:image:alt` / `twitter:image:alt`, cut
+ * generously: the server masks known secrets first, then cuts it). At most `MAX_PAGE_IMAGES`, no address twice. The
+ * server takes the first that passes its own checks; nothing is fetched here.
  * @param {string} html @param {URL} url
  */
-export function pageImage(html, url) {
+export function pageImages(html, url) {
   const keys = [
     ["property", "og:image:secure_url"],
     ["property", "og:image"],
@@ -458,32 +477,38 @@ export function pageImage(html, url) {
     ["property", "twitter:image"],
     ["name", "twitter:image:src"],
   ];
-  for (const [attr, key] of keys) {
-    const raw = metaContent(html, attr, key);
-    if (!raw) continue;
-    let u;
-    try {
-      u = new URL(raw, url);
-    } catch {
-      continue;
+  const alt = (
+    metaContent(html, "property", "og:image:alt") ??
+    metaContent(html, "name", "twitter:image:alt") ??
+    ""
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+  const altOut = alt ? { alt: Array.from(alt).slice(0, 1000).join("") } : {};
+  const out = [];
+  const seen = new Set();
+  for (const [attr, key] of keys)
+    for (const raw of metaContents(html, attr, key, MAX_PAGE_IMAGES * 2)) {
+      if (out.length >= MAX_PAGE_IMAGES) return out;
+      if (!raw) continue;
+      let u;
+      try {
+        u = new URL(raw, url);
+      } catch {
+        continue;
+      }
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      if (u.username || u.password) continue;
+      const href = u.toString();
+      if (href.length > MAX_IMAGE_URL || seen.has(href)) continue;
+      seen.add(href);
+      out.push({ url: href, raw: raw.slice(0, MAX_IMAGE_URL * 2), ...altOut });
     }
-    if (u.protocol !== "http:" && u.protocol !== "https:") continue;
-    if (u.username || u.password) continue;
-    const href = u.toString();
-    if (href.length > MAX_IMAGE_URL) continue;
-    const alt = (
-      metaContent(html, "property", "og:image:alt") ??
-      metaContent(html, "name", "twitter:image:alt") ??
-      ""
-    )
-      .replace(/\s+/g, " ")
-      .trim();
-    // The address as the page wrote it goes along (`raw`: the server checks it too, #307 review). The description is
-    // cut generously here: the server masks known secrets in it first, then cuts it to its shown length.
-    return { url: href, raw, ...(alt ? { alt: Array.from(alt).slice(0, 1000).join("") } : {}) };
-  }
-  return undefined;
+  return out;
 }
+
+/** The first usable candidate of `pageImages`, or undefined. */
+export const pageImage = (html, url) => pageImages(html, url)[0];
 
 /**
  * Title, site, publication date and readable text of an HTML page.
@@ -519,8 +544,8 @@ export function extractHtml(html, url) {
   let text = htmlToText(dropBlocks(main ?? body, CHROME));
   // A page whose chrome-free text is nearly empty (an app shell): fall back to everything visible.
   if (text.length < 200 && main === undefined) text = htmlToText(body);
-  const image = pageImage(html, url);
-  return { title: title || undefined, site, publishedAt, text, ...(image ? { image } : {}) };
+  const images = pageImages(html, url);
+  return { title: title || undefined, site, publishedAt, text, ...(images.length ? { images } : {}) };
 }
 
 /** Character set from the Content-Type header or a `<meta charset>`; utf-8 when unknown or unsupported. */
