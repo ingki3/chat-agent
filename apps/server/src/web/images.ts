@@ -19,7 +19,7 @@ import { removeTree } from "../python/service.js";
 import { carriesSecret, urlTexts } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { storagePaths } from "../storage/paths.js";
-import { cut } from "./sources.js";
+import { cut, IMAGE_PROVIDER_SUFFIX } from "./sources.js";
 import { checkUrl, type WebCode, type WebService } from "./service.js";
 
 /**
@@ -528,6 +528,13 @@ export function noteRawImages(output: unknown, stdout: string, secrets: readonly
 export const rawImagesOf = (output: unknown) =>
   output && typeof output === "object" ? RAW_IMAGES.get(output) : undefined;
 
+/** An address as a request asks for it: without its fragment (never sent). */
+function requestOnly(u: URL): string {
+  const x = new URL(u.toString());
+  x.hash = "";
+  return x.toString();
+}
+
 /** The masking markers a value carries once a secret was taken out of it (skill output, known secrets). */
 const MASKS = ["[redacted]", "[숨김]"];
 /**
@@ -734,13 +741,17 @@ export class WebImages {
     if (raws.some(masked)) return undefined;
     const checked = checkUrl(c.url);
     if (!checked.ok) return undefined;
-    const url = checked.url.toString();
-    if (masked(url) || carriesSecret([...raws, ...urlTexts(url)])) return undefined;
+    const full = checked.url.toString();
+    if (masked(full) || carriesSecret([...raws, ...urlTexts(full)])) return undefined;
     const page = checkUrl(c.pageUrl);
     if (!page.ok) return undefined;
-    const pageUrl = page.url.toString();
+    const fullPage = page.url.toString();
     // The source link is shown and stored: never one that carries a secret (masking would leave a broken link).
-    if (masked(pageUrl) || carriesSecret([c.pageUrl, pageUrl])) return undefined;
+    if (masked(fullPage) || carriesSecret([c.pageUrl, fullPage])) return undefined;
+    // From here on both are what a request asks for — the fragment is never sent (review r6): the same article read
+    // as `/story` and `/story#section` is one candidate, and `og:image="#cover"` is the page itself.
+    const url = requestOnly(checked.url);
+    const pageUrl = requestOnly(page.url);
     // The page must be a page: never the picture's own address (it would be shown as the source link).
     if (pageUrl === url) return undefined;
     // What is stored and shown must fit (`FileFigure.pageUrl`), masked as it will be.
@@ -841,7 +852,12 @@ export class WebImages {
     const site = siteOfUrl(pageUrl);
     let id: string | undefined;
     try {
-      id = web.registerHit(provider, { url: pageUrl, title: site, site }, scope)?.id;
+      // Its own kind of source row (`IMAGE_PROVIDER_SUFFIX`): never a web search's row of the same link, nor reused by one.
+      id = web.registerHit(
+        `${provider}${IMAGE_PROVIDER_SUFFIX}`,
+        { url: pageUrl, title: site, site },
+        scope,
+      )?.id;
     } catch {
       id = undefined;
     }

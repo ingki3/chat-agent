@@ -1540,6 +1540,68 @@ describe("review r5 (#307)", () => {
   });
 });
 
+// ---------------------------------------------------------------------------------------------------- review r6
+
+describe("review r6 (#307)", () => {
+  it("the same article read with and without a fragment: one handle, one file; a picture that is the page itself is skipped", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    const story = (img: string) =>
+      `<!doctype html><html><head><title>기사</title>${img}</head><body><article><p>${"글이에요. ".repeat(40)}</p></article></body></html>`;
+    fx.routes.set("/story", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: story(`<meta property="og:image" content="/pic.png">`),
+    });
+    fx.routes.set("/cover", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: story(
+        `<meta property="og:image" content="#cover"><meta name="twitter:image" content="/pic.png">`,
+      ),
+    });
+    fx.routes.set("/pic.png", {
+      headers: { "content-type": "image/png" },
+      body: solidPng(90, 60, [7, 7, 7]),
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(
+      c.id,
+      t.steps([
+        { call: "web_fetch", input: { url: "http://public.test/story" } },
+        { call: "web_fetch", input: { url: "http://public.test/story#section" } },
+        { call: "web_image_attach", input: { image: "$0.imageHandle", caption: "그림" } },
+        { call: "web_image_attach", input: { image: "$1.imageHandle", caption: "그림" } },
+        { call: "web_fetch", input: { url: "http://public.test/cover" } },
+        { text: "[그림 1]" },
+      ]),
+    );
+    expect(r.outputs[0]).toHaveProperty("imageHandle", "w1");
+    expect(r.outputs[1]).toHaveProperty("imageHandle", "w1");
+    expect(r.outputs[2]).toMatchObject({ figure: 1 });
+    expect(r.outputs[3]).toMatchObject({ figure: 1 });
+    expect(t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get()).toEqual({ n: 1 });
+    // `#cover` is the page itself: skipped, the Twitter picture offered instead (a picture of another page: w2).
+    expect(r.outputs[4]).toHaveProperty("imageHandle", "w2");
+  });
+
+  it("web search results of the same link keep one row, whatever their snippets", async () => {
+    let n = 0;
+    const t = await start({
+      serper: () => ({ organic: [{ title: "기사", link: "https://page.test/a", snippet: `요약 ${n++}` }] }),
+    });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const search = { call: "skill_search-google", input: { query: "산" } };
+    const r = await t.send(c.id, t.steps([search, search, { text: "끝" }]));
+    const ids = r.outputs.map((o) => (o as { organic: { sourceId: string }[] }).organic[0]!.sourceId);
+    expect(ids[0]).toBe(ids[1]);
+    expect(
+      t.db.$client.prepare("SELECT count(*) AS n FROM sources WHERE conversation_id = ?").get(c.id),
+    ).toEqual({
+      n: 1,
+    });
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------- real ffmpeg
 
 const realTools =

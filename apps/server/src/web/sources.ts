@@ -117,6 +117,13 @@ export function toSource(r: SourceRow): Source {
 }
 
 /**
+ * The provider of an image search's page source (#307): the skill's name with this suffix — its row is the server's
+ * own (address, host as title and site), never one a web search made of the same link, nor reused by one.
+ */
+export const IMAGE_PROVIDER_SUFFIX = ":images";
+export const isImageProvider = (provider: string) => provider.endsWith(IMAGE_PROVIDER_SUFFIX);
+
+/**
  * Sources of conversations (#50). A source is written only for the run's own user and conversation, and only if
  * that user owns the conversation — the scope comes from the run-scoped token, this is the second check.
  * The same page (same URL and the same text) or the same search link in one conversation keeps its first id, so a
@@ -222,9 +229,9 @@ export class SourceStore {
 
   /**
    * Stores a search result (no body). Undefined when the scope does not own the conversation. An earlier row of the
-   * same link is reused (citations point at it, it never changes) only when it is the same result — title, site,
-   * date and snippet (#307 review r4·r5): a web search's title of a page never stands for a picture's
-   * source, and an image result's server-made row never stands for a web search's result (either order).
+   * same link is reused (citations point at it, it never changes), as always — but an image search's page
+   * (#307, its provider marked `IMAGE_PROVIDER_SUFFIX`, registered from the server's own values) and a web search's
+   * result are kinds of their own: neither ever reuses the other's row (either order).
    */
   addSearchResult(scope: SourceScope, raw: SearchInput): SourceRow | undefined {
     if (!this.owns(scope)) return undefined;
@@ -241,15 +248,8 @@ export class SourceStore {
         ),
       )
       .all();
-    const snippet = s.snippet ? cut(s.snippet, SOURCE_LIMITS.snippet) : null;
-    // Any provider's (a skill and the same skill as a web_search provider name it differently): the result itself.
-    const same = rows.find(
-      (r) =>
-        r.title === cut(s.title, SOURCE_LIMITS.title) &&
-        r.site === cut(s.site, SOURCE_LIMITS.site) &&
-        r.snippet === snippet &&
-        r.publishedAt === (s.publishedAt ?? null),
-    );
+    const image = isImageProvider(s.provider);
+    const same = rows.find((r) => isImageProvider(r.provider) === image);
     if (same) return same;
     return this.db
       .insert(sources)
