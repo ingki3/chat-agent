@@ -178,8 +178,10 @@ function ChartFrame({
   // The content of a version is the same for the same hash: read again only when the hash changed.
   const contents = useRef(new Map<string, ArtifactVersionContent>());
   const r = useRounds<ChartRead>(
-    async () => {
+    async ({ current }) => {
       const detail = await artifacts.get(id);
+      // The round ended meanwhile (replaced, or the chart gone): no read of the content for it.
+      if (!current()) throw new DOMException("round over", "AbortError");
       const info = detail.versions.find((v) => v.version === version);
       if (detail.kind !== "chart" || !info || info.redacted) return { detail, content: undefined };
       let content = contents.current.get(info.contentHash);

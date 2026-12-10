@@ -333,31 +333,75 @@ export async function readFresh<T>(
 ): Promise<T> {
   if (!join) await qc.cancelQueries({ queryKey, exact: true });
   for (;;) {
-    if (signal?.aborted || !current()) throw new DOMException("round over", "AbortError");
+    if (signal?.aborted || !current()) throw roundOver();
+    // A read on its way (the screen's own mount read, or one that replaced ours) is joined through its own promise —
+    // one per read, however many rounds wait on it; otherwise a fresh read.
+    const query = qc.getQueryCache().find({ queryKey, exact: true });
+    const onItsWay =
+      query && query.state.fetchStatus !== "idle" ? (query.promise as Promise<T> | undefined) : undefined;
     try {
-      return await released(qc.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false }), signal);
+      return await released(
+        onItsWay ?? qc.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false }),
+        signal,
+      );
     } catch (e) {
       if (!isCancelledError(e) || !current()) throw e;
     }
   }
 }
 
+const roundOver = () => new DOMException("round over", "AbortError");
+
+type Waiter = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
+/**
+ * The rounds waiting on one read's promise (#306 review): a single completion callback per promise, however many
+ * rounds wait — a round whose screen closes (or is replaced) leaves the set at once, so a read paused offline never
+ * holds closed screens until the connection is back.
+ */
+const waiting = new WeakMap<Promise<unknown>, Set<Waiter>>();
+
+/** How many rounds wait on `p` now (tests). */
+export const waitersOn = (p: Promise<unknown> | undefined): number => (p ? (waiting.get(p)?.size ?? 0) : 0);
+
 /** `p`, or a rejection as soon as `signal` aborts (the wait is released; `p` itself goes on for whoever else waits). */
 function released<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return p;
-  if (signal.aborted) return Promise.reject(new DOMException("round over", "AbortError"));
-  return new Promise<T>((resolve, reject) => {
-    const off = () => reject(new DOMException("round over", "AbortError"));
-    signal.addEventListener("abort", off, { once: true });
+  if (signal.aborted) return Promise.reject(roundOver());
+  let set = waiting.get(p);
+  if (!set) {
+    const all = new Set<Waiter>();
+    set = all;
+    waiting.set(p, all);
     p.then(
       (v) => {
-        signal.removeEventListener("abort", off);
-        resolve(v);
+        const ws = [...all];
+        all.clear();
+        for (const w of ws) w.resolve(v);
       },
       (e: unknown) => {
+        const ws = [...all];
+        all.clear();
+        for (const w of ws) w.reject(e);
+      },
+    );
+  }
+  const all = set;
+  return new Promise<T>((resolve, reject) => {
+    const off = () => {
+      all.delete(w);
+      reject(roundOver());
+    };
+    const w: Waiter = {
+      resolve: (v) => {
+        signal.removeEventListener("abort", off);
+        resolve(v as T);
+      },
+      reject: (e) => {
         signal.removeEventListener("abort", off);
         reject(e);
       },
-    );
+    };
+    all.add(w);
+    signal.addEventListener("abort", off, { once: true });
   });
 }

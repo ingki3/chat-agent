@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { ARTIFACT_CHART_READY_MESSAGE, type ChartSpec, type PublicPart } from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
 import { autoShowRef, chartFrameHeight, chartOf, isChartReady } from "../src/chat/finance-chart.js";
-import { Rounds, backIntoView, countingFetch, nextGeneration, readFresh } from "../src/rounds.js";
+import { Rounds, backIntoView, countingFetch, nextGeneration, readFresh, waitersOn } from "../src/rounds.js";
 
 /**
  * The finance chart in an answer (#306): the table part names the chart `finance_chart` made (ids only); the screen
@@ -581,5 +581,57 @@ describe("a screen's lifetimes (#306 review: StrictMode, closing a screen)", () 
     expect(reads).toBe(2);
     r.next("resume"); // nothing starts on a closed screen
     expect(reads).toBe(2);
+  });
+});
+
+describe("waits on a read paused offline (#306 review)", () => {
+  const flush = () => new Promise((res) => setTimeout(res, 0));
+  it("one callback per read: closed viewers leave no waiter, and none of them settles on reconnect", async () => {
+    const qc = new QueryClient();
+    qc.mount(); // follows the connection as the app's client does
+    const key = ["artifact", "w1"];
+    qc.setQueryData(key, { title: "캐시의 제목" });
+    onlineManager.setOnline(false);
+    let release: ((v: { title: string }) => void) | undefined;
+    const read = () => new Promise<{ title: string }>((r) => (release = r));
+    // The page's detail query: its read is paused offline.
+    const page = new QueryObserver(qc, { queryKey: key, queryFn: read, staleTime: 0, retry: false });
+    const stop = page.subscribe(() => {});
+    try {
+      await flush();
+      const query = qc.getQueryCache().find({ queryKey: key, exact: true })!;
+      expect(query.state.fetchStatus).toBe("paused");
+      const paused = query.promise!;
+      let settled = 0;
+      for (let i = 0; i < 10; i++) {
+        const r = new Rounds<{ title: string }>(
+          ({ current, signal }) => readFresh(qc, key, read, true, current, signal),
+          () => settled++,
+        );
+        r.open();
+        r.next("resume", "w1:1");
+        await flush();
+        expect(waitersOn(paused)).toBe(1); // this viewer waits on the paused read (joined, not a new one)
+        const before = settled;
+        r.dispose(); // closed
+        await flush();
+        expect(waitersOn(paused)).toBe(0); // its waiter is gone at once
+        expect(settled).toBe(before);
+      }
+      const after = settled;
+      onlineManager.setOnline(true);
+      // A paused read starts its request only once online again.
+      for (let i = 0; i < 20 && typeof release !== "function"; i++) await flush();
+      release!({ title: "새 제목" });
+      await flush();
+      await flush();
+      expect(settled).toBe(after); // no closed viewer settles
+      expect(qc.getQueryData<{ title: string }>(key)?.title).toBe("새 제목"); // the page's read itself went on
+    } finally {
+      stop();
+      onlineManager.setOnline(true);
+      qc.clear();
+      qc.unmount();
+    }
   });
 });
