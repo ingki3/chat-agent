@@ -15,7 +15,8 @@ import { workFolders, type AudioRunner } from "../src/audio/runner.js";
 import { AudioFallbackSwitch, AudioTranscriber } from "../src/audio/service.js";
 import { createTestDb } from "../src/db/client.js";
 import { meetingPieces, meetings } from "../src/db/schema.js";
-import { placeSegments, quietestCut, readWavPcm, wavOf } from "../src/meetings/pcm.js";
+import { msBytes, placeSegments, quietestCut, readWavPcm, wavOf } from "../src/meetings/pcm.js";
+import { speechInput } from "../src/meetings/provisional.js";
 import { emptySpeakers, speakerOf, stitchWindow, type Turn } from "../src/meetings/speakers.js";
 import { isWebm } from "../src/meetings/service.js";
 import { HOLD, holdSplit, maskMeeting, maskStream, renderHeld, type Held } from "../src/meetings/redact.js";
@@ -123,14 +124,20 @@ describe("pure parts", () => {
     expect(isWebm(matroska)).toBe(false);
   });
 
-  it("the e2e runner makes a tone with a quiet stretch near its end", async () => {
+  it("the e2e runner makes a tone with a quiet stretch near its end — speech to the confirmed check in every unit (#282)", async () => {
     const dir = tmp();
     fs.mkdirSync(path.join(dir, "out"));
     const r = fixtureMeetingRunner(4);
     const c = await r.convert({ env: FAKE_ENV, workdir: dir, input: "x" });
     expect(c.ok && c.seconds).toBe(4);
     const pcm = readWavPcm(path.join(dir, "out", "audio.wav"))!;
-    expect(quietestCut(pcm, { lookMs: 3000, windowMs: 200 })).toBeGreaterThan(2_800);
+    const cut = quietestCut(pcm, { lookMs: 3000, windowMs: 200 })!;
+    expect(cut).toBeGreaterThan(2_800);
+    // A piece's unit, a carried one, the last tail, a last piece to its end: each is speech, sent whole.
+    const head = pcm.subarray(0, msBytes(cut));
+    const rest = pcm.subarray(msBytes(cut));
+    for (const unit of [head, Buffer.concat([rest, head]), rest, Buffer.concat([rest, pcm])])
+      expect(speechInput(unit)?.input.length).toBe(unit.length);
   });
 });
 

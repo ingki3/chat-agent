@@ -8,6 +8,7 @@ import {
   type FinanceNotePart,
   type MessagePart,
 } from "@agentlee/shared";
+import { isInvestmentTool } from "../instructions/assemble.js";
 import { sourceKindOf } from "../sources/provenance.js";
 
 /**
@@ -23,8 +24,11 @@ import { sourceKindOf } from "../sources/provenance.js";
  *   an intraday value, the time with its zone) in the same sentence or in a sentence without figures of the same
  *   paragraph (a header or a footnote). A figure that equals a tool value must name *that* value's source and date.
  *   The check only says what to warn about; whether there is a note at all is decided by the tool calls alone;
- * - returns a `finance_note` part with the sources, what was missing, and the disclaimer. The chat screen shows it
- *   in the answer's one source note, with the citation note (`citations/checker.ts`) if there is one.
+ * - returns a `finance_note` part with the sources, what was missing, and the investment disclaimer — only when the
+ *   answer called an investment tool (#256, `isInvestmentTool`: any finance tool but the exchange rate, a failed
+ *   call too). An answer whose only finance tool was `fx_usdkrw` keeps its sources and warning, with the disclaimer
+ *   `""` (none). The chat screen shows the note in the answer's one source note, with the citation note
+ *   (`citations/checker.ts`) if there is one.
  * The note is the server's, after the runtime's text: a runtime cannot leave it out or word it away.
  */
 
@@ -35,6 +39,8 @@ export type FinanceValue = { n: number; source: FinanceSource };
 export type FinanceEvidence = {
   /** A finance tool was called. */
   used: boolean;
+  /** An investment finance tool was called (#256: any but the exchange rate — a failed or refused call counts). */
+  investment: boolean;
   sources: FinanceSource[];
   values: FinanceValue[];
   /** Codes, tickers, names and other identifiers in the calls and results: not figures in the answer. */
@@ -107,9 +113,12 @@ function walkResult(x: unknown, values: FinanceValue[], ids: Set<string>, depth 
 export function financeEvidence(parts: readonly MessagePart[]): FinanceEvidence {
   const calls = new Map<string, string>();
   const ids = new Set<string>();
+  // By the calls, never their results: a call that failed was still made (as for `used`).
+  let investment = false;
   for (const p of parts)
     if (p.type === "tool_call" && sourceKindOf(p.name) === "finance") {
       calls.set(p.id, p.name);
+      if (isInvestmentTool(p.name)) investment = true;
       for (const v of Object.values(asObject(p.input) ?? {})) if (typeof v === "string") ids.add(v);
     }
   const sources = new Map<string, FinanceSource>();
@@ -135,6 +144,7 @@ export function financeEvidence(parts: readonly MessagePart[]): FinanceEvidence 
   }
   return {
     used: calls.size > 0,
+    investment,
     sources: [...sources.values()],
     values,
     identifiers: [...ids],
@@ -403,7 +413,9 @@ export const answerText = (parts: readonly MessagePart[]): string =>
 
 /**
  * The note for an answer, or undefined when none is due: only when the answer called a finance tool (and wrote
- * something). The figures it states are then checked against what *this* answer's finance tools returned.
+ * something). The figures it states are then checked against what *this* answer's finance tools returned. The
+ * investment disclaimer only when it called an investment tool (#256); otherwise `""` — an empty string, not a
+ * missing field: every web build already open reads it with the schema it has and shows no disclaimer.
  */
 export function financeNote(parts: readonly MessagePart[]): FinanceNotePart | undefined {
   const text = answerText(parts);
@@ -416,6 +428,6 @@ export function financeNote(parts: readonly MessagePart[]): FinanceNotePart | un
     type: "finance_note",
     sources: ev.sources.slice(0, FINANCE_NOTE_MAX_SOURCES),
     missing,
-    disclaimer: FINANCE_DISCLAIMER,
+    disclaimer: ev.investment ? FINANCE_DISCLAIMER : "",
   };
 }

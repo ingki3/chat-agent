@@ -7,7 +7,13 @@ import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { FINANCE_DISCLAIMER, financeLabel, FinanceMeta, type MessagePart } from "@agentlee/shared";
-import { FINANCE_TOOLS, type FinanceToolInfo } from "@agentlee/mcp-tools/finance";
+import { skillToolName } from "@agentlee/mcp-tools";
+import {
+  FINANCE_CHART_TOOL,
+  FINANCE_TOOLS,
+  FX_USDKRW_TOOL,
+  type FinanceToolInfo,
+} from "@agentlee/mcp-tools/finance";
 import { SELFTEST_SKILL, SKILL_CATALOGUE } from "@agentlee/mcp-tools/skills";
 import { UserStore } from "../src/auth/users.js";
 import { createTestDb } from "../src/db/client.js";
@@ -24,7 +30,7 @@ import { checkAnswer, financeEvidence, figuresOf, financeNote } from "../src/fin
 import { checkRecords, finalize, marketStamp } from "../src/finance/records.js";
 import { allowed, FINANCE_CODES, FinanceService } from "../src/finance/service.js";
 import { TOOL_IMPLS } from "../src/finance/providers.js";
-import { isFinanceTool } from "../src/instructions/assemble.js";
+import { FINANCE_SKILLS, isFinanceTool, isInvestmentTool } from "../src/instructions/assemble.js";
 import { startEgressProxy } from "../src/isolation/egress.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { McpService } from "../src/mcp/service.js";
@@ -260,9 +266,11 @@ describe("finance tools replay their recorded answers (#30)", () => {
       // No secret in what the model gets.
       expect(JSON.stringify(r.result)).not.toContain(SECRETS.OPENDART_API_KEY);
       if (r.result.ok) {
-        const out = r.result.output as { sources: unknown[]; warnings: string[]; disclaimer: string };
+        const out = r.result.output as { sources: unknown[]; warnings: string[]; disclaimer?: string };
         expect(out.warnings).toEqual([]);
-        expect(out.disclaimer).toBe(FINANCE_DISCLAIMER);
+        // #256 (C6): the exchange rate's result has no disclaimer; every other finance tool's result has it.
+        if (fixture.tool === "fx_usdkrw") expect(out).not.toHaveProperty("disclaimer");
+        else expect(out.disclaimer).toBe(FINANCE_DISCLAIMER);
       }
       await expect(JSON.stringify(r.result, null, 1) + "\n").toMatchFileSnapshot(
         `__snapshots__/finance/${name}.json`,
@@ -717,6 +725,40 @@ describe("who gets the finance tools (#30, FR-1.6)", () => {
     }
     expect(isFinanceTool("web_fetch")).toBe(false);
   });
+
+  it("#256: investment tools — every finance tool but fx_usdkrw, prefixed or not; finance_* and the finance skills too", () => {
+    const prefixed = (n: string) => `mcp__agentlee__${n}`;
+    expect(FX_USDKRW_TOOL).toBe("fx_usdkrw");
+    // The exchange rate is the one finance tool that is not an investment tool — in both name forms.
+    expect(FINANCE_TOOLS.filter((t) => !isInvestmentTool(t.name)).map((t) => t.name)).toEqual(["fx_usdkrw"]);
+    expect(FINANCE_TOOLS.filter((t) => !isInvestmentTool(prefixed(t.name))).map((t) => t.name)).toEqual([
+      "fx_usdkrw",
+    ]);
+    expect(isFinanceTool("fx_usdkrw")).toBe(true);
+    // `finance_*` (finance_chart) and the finance skills called directly: investment tools, whatever they were asked.
+    for (const n of [FINANCE_CHART_TOOL.name, "finance_anything", ...FINANCE_SKILLS.map(skillToolName)]) {
+      expect(isInvestmentTool(n), n).toBe(true);
+      expect(isInvestmentTool(prefixed(n)), n).toBe(true);
+    }
+    for (const e of SKILL_CATALOGUE) expect(isInvestmentTool(skillToolName(e.name)), e.name).toBe(e.finance);
+    // Not a finance tool, so not an investment tool — another MCP server's tool of the same name neither.
+    for (const n of [
+      "web_fetch",
+      "artifact_create",
+      "fx_eurkrw",
+      "mcp__other__us_quote",
+      "mcp__other__fx_usdkrw",
+    ])
+      expect(isInvestmentTool(n), n).toBe(false);
+  });
+
+  it("#256 (C6): the exchange rate's result carries no disclaimer; every other finance tool's result does", () => {
+    for (const name of [...FINANCE_TOOLS.map((t) => t.name), FINANCE_CHART_TOOL.name]) {
+      const out = finalize(name, {});
+      if (name === "fx_usdkrw") expect(out, name).not.toHaveProperty("disclaimer");
+      else expect(out, name).toMatchObject({ disclaimer: FINANCE_DISCLAIMER });
+    }
+  });
 });
 
 // ---- the answer check ---------------------------------------------------------------------------------------
@@ -734,6 +776,14 @@ describe("finance output check (#30)", () => {
     name: "삼성전자",
     price: { value: 206000, ...naver },
   });
+  // #256: the exchange rate (the `fx_usdkrw-saturday` fixture's rate) and the production answer — a GPU cost in won.
+  const fxMeta = meta("Yahoo Finance", "2026-11-13T16:59:00-05:00", "America/New_York");
+  const fxOut = finalize("fx_usdkrw", {
+    pair: "USD/KRW",
+    rate: { value: 1462.35, unit: "KRW per USD", ...fxMeta },
+  });
+  const GPU = "GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요.";
+  const GPU_CITED = `Yahoo Finance · 2026-11-13 16:59 ET 종가 환율 1,462.35원 기준으로, ${GPU}`;
   const parts = (text: string, outputs: unknown[], name = "mcp__agentlee__us_quote"): MessagePart[] => [
     ...outputs.flatMap((output, i): MessagePart[] => [
       { type: "tool_call", id: `c${i}`, name, input: {} },
@@ -818,7 +868,7 @@ describe("finance output check (#30)", () => {
     ).toEqual([]);
   });
 
-  it("the note: sources of the run's finance results, what was missing, and always the disclaimer", () => {
+  it("the note: sources of the run's finance results, what was missing, and the disclaimer (an investment tool)", () => {
     const n = financeNote(parts("AAPL은 349.8달러예요.", [usOut]))!;
     expect(n).toEqual({
       type: "finance_note",
@@ -869,6 +919,77 @@ describe("finance output check (#30)", () => {
       missing: [],
       disclaimer: FINANCE_DISCLAIMER,
     });
+  });
+
+  it("#256: the exchange rate alone — its source, as-of and warning as before, and no disclaimer", () => {
+    const note = (missing: string[]) => ({
+      type: "finance_note",
+      sources: [src(fxMeta)],
+      missing,
+      disclaimer: "",
+    });
+    // Both name forms (the real adapters store the bare name, the fake runtime the prefixed one).
+    for (const name of ["fx_usdkrw", "mcp__agentlee__fx_usdkrw"]) {
+      expect(financeNote(parts(GPU, [fxOut], name)), name).toEqual(note(["source", "as_of"]));
+      expect(financeNote(parts(GPU_CITED, [fxOut], name)), name).toEqual(note([]));
+    }
+    // Any input (daily closes too): the same tool.
+    const ranged: MessagePart[] = [
+      { type: "tool_call", id: "r", name: "fx_usdkrw", input: { range: "1mo" } },
+      { type: "tool_result", callId: "r", output: fxOut },
+      { type: "text", text: GPU_CITED },
+    ];
+    expect(financeNote(ranged)).toEqual(note([]));
+    // A failed exchange-rate call: still a finance answer (the note), still no investment tool (no disclaimer).
+    const failed: MessagePart[] = [
+      { type: "tool_call", id: "f", name: "fx_usdkrw", input: {} },
+      { type: "tool_result", callId: "f", output: { error: "finance_unavailable" }, isError: true },
+      { type: "text", text: "환율을 가져오지 못했어요." },
+    ];
+    expect(financeNote(failed)).toEqual({ type: "finance_note", sources: [], missing: [], disclaimer: "" });
+    // Only the tool calls decide, never the answer's words: an investment-sounding answer, or one that writes the
+    // disclaimer itself.
+    for (const text of [`${GPU} 삼성전자 매수를 추천해요.`, `${GPU}\n\n${FINANCE_DISCLAIMER}`])
+      expect(financeNote(parts(text, [fxOut], "fx_usdkrw"))?.disclaimer, text).toBe("");
+    // An answer with no text gets no note, as before (명세 v2).
+    expect(financeNote(parts("", [fxOut], "fx_usdkrw"))).toBeUndefined();
+    expect(financeNote(parts(" \n", [fxOut], "fx_usdkrw"))).toBeUndefined();
+  });
+
+  it("#256: any investment tool — alone, with the exchange rate, or failed — keeps the disclaimer", () => {
+    const call = (id: string, name: string): MessagePart => ({ type: "tool_call", id, name, input: {} });
+    const fx: MessagePart[] = [call("x", "fx_usdkrw"), { type: "tool_result", callId: "x", output: fxOut }];
+    const said: MessagePart = { type: "text", text: "조회했어요." };
+    const investment = [
+      ...FINANCE_TOOLS.map((t) => t.name).filter((n) => n !== "fx_usdkrw"),
+      FINANCE_CHART_TOOL.name,
+      ...FINANCE_SKILLS.map(skillToolName),
+    ];
+    // The 18 other finance tools, finance_chart and the 4 finance skills called directly.
+    expect(investment).toHaveLength(23);
+    for (const bare of investment)
+      for (const name of [bare, `mcp__agentlee__${bare}`]) {
+        // Alone — with no result at all: the call decides.
+        expect(financeNote([call("a", name), said])?.disclaimer, name).toBe(FINANCE_DISCLAIMER);
+        // With the exchange rate, after it or before it.
+        expect(financeNote([...fx, call("a", name), said])?.disclaimer, name).toBe(FINANCE_DISCLAIMER);
+        expect(financeNote([call("a", name), ...fx, said])?.disclaimer, name).toBe(FINANCE_DISCLAIMER);
+      }
+    // The investment call failed and the exchange rate answered: an investment tool was still called.
+    const failedQuote: MessagePart[] = [
+      { type: "tool_call", id: "q", name: "us_quote", input: { symbol: "AAPL" } },
+      { type: "tool_result", callId: "q", output: { error: "finance_not_found" }, isError: true },
+      ...fx,
+      { type: "text", text: GPU_CITED },
+    ];
+    expect(financeNote(failedQuote)).toEqual({
+      type: "finance_note",
+      sources: [src(fxMeta)],
+      missing: [],
+      disclaimer: FINANCE_DISCLAIMER,
+    });
+    // An answer with no text gets no note, as before (명세 v2).
+    expect(financeNote([call("a", "us_quote"), ...fx])).toBeUndefined();
   });
 
   it("identifiers never take a price with them (review #93 round 2)", () => {

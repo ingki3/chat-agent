@@ -8,7 +8,8 @@ import type { LiveWorker, LiveWorkerFactory } from "./live-worker.js";
 
 /**
  * The FAKE_RUNTIME (development and e2e) server's meeting runner (#273): no program runs. "Decoding" a piece makes
- * `seconds` of a synthetic tone with a quiet stretch shortly before its end (so the silence cut has something to
+ * `seconds` of a synthetic voice-like tone (bursts three times a second, so the confirmed path's speech check takes
+ * every unit of it for speech — #282) with a quiet stretch shortly before its end (so the silence cut has something to
  * find); "Whisper" answers two numbered sentences per unit; "Nemotron" two speakers, one per half of the window.
  * Never ffmpeg, never a model, never the network.
  */
@@ -20,13 +21,18 @@ export const FIXTURE_AUDIO_ENV: AudioEnv = {
 };
 export const fixtureAudioState = (): AudioState => ({ state: "available", env: FIXTURE_AUDIO_ENV });
 
+/** A 440 Hz burst of 200 ms every third of a second: its gaps (133 ms) are shorter than the cut's 200 ms window. */
+const BURST_PERIOD = Math.round(RATE / 3);
+const BURST_ON = Math.round(0.2 * RATE);
+
 function tone(seconds: number): Buffer {
   const n = Math.round(seconds * RATE);
   const pcm = Buffer.alloc(n * 2);
   const quietFrom = Math.max(0, n - Math.round(1.2 * RATE));
   const quietTo = Math.max(0, n - Math.round(0.8 * RATE));
   for (let i = 0; i < n; i++) {
-    const v = i >= quietFrom && i < quietTo ? 0 : Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / RATE));
+    const quiet = (i >= quietFrom && i < quietTo) || i % BURST_PERIOD >= BURST_ON;
+    const v = quiet ? 0 : Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / RATE));
     pcm.writeInt16LE(v, i * 2);
   }
   return pcm;

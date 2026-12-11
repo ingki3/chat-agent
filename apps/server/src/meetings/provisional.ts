@@ -53,7 +53,7 @@ const SAMPLES_PER_MS = RATE / 1000;
 /** The samples a piece may hold at most (its nominal length and the decoder's slack, P5). */
 export const PIECE_SAMPLES_MAX = (MEETING_LIMITS.pieceSeconds + MEETING_LIMITS.pieceSlackSeconds) * RATE;
 
-// ---- the hallucination guard (P3, review Q9) ----
+// ---- the speech check (P3, review Q9) — the confirmed units' too (#282) ----
 
 /** 20 ms frames. */
 const GUARD_FRAME = 320;
@@ -64,12 +64,17 @@ const GUARD_FRAME = 320;
  *   every other sample (≈0.5), a voice's vowels a few times per period (≈0.02–0.1, still ≈0.05 under noise 15 dB
  *   below it). So noise of any length and level, between silences too, is not speech;
  * - **modulated**: `GUARD_REL_DB` above a quieter frame on each side within `GUARD_SIDE_FRAMES` (600 ms) — speech rises
- *   and falls by the syllable, a steady low hum does not. A frame without its right side yet (the newest 600 ms) waits
- *   a tick.
- * Chosen by the synthetic tests (meetings-provisional.test.ts): silence or a quiet room × white noise of 0.3–5 s ×
- * −55/−45/−35 dBFS is never sent; quiet syllables (−45 dBFS), speech over −35 dBFS noise and a short last word are.
- * **A saving only** (PR #293 replan RT5): a low hum or a steady tone may pass and be sent — what is never shown is the
- * output filter's (`hallucinated`).
+ *   and falls by the syllable, a steady low hum does not. A frame without its right side yet (the newest 600 ms of a
+ *   provisional window) waits a tick. A confirmed unit (#282) is complete and waits for nothing: such a frame counts
+ *   only when a quieter frame lies to its right inside the unit (its end is no quiet frame) — sound running to the
+ *   unit's end is still sent whole while it stops less than `GUARD_KEEP_SILENCE_MS` after a frame that counted.
+ * Chosen by the synthetic tests (meetings-provisional.test.ts, meetings-silence.test.ts): silence or a quiet room ×
+ * white noise of 0.3–5 s × −55/−45/−35 dBFS is never sent; quiet syllables (−45 dBFS), speech over −35 dBFS noise and a
+ * short last word are. One rule for both paths: `speechInput`.
+ * - Provisional: **a saving only** (PR #293 replan RT5) — a low hum or a steady tone may pass and be sent; what is never
+ *   shown is the output filter's (`hallucinated`).
+ * - Confirmed (#282): the only rule against sentences made of silence — no output filter there (a said "감사합니다."
+ *   stays); a low hum or a steady tone may still pass and be sent (best effort).
  */
 const GUARD_ABS_DB = -50;
 const GUARD_MAX_ZCR = 0.25;
@@ -137,6 +142,21 @@ export function speechIn(pcm: Buffer): Speech {
   }
   const keep = lastVoiced ? Math.min(n, lastVoiced + GUARD_KEEP_SILENCE_MS * SAMPLES_PER_MS) : 0;
   return { voicedMs: voiced / SAMPLES_PER_MS, lastVoiced, keep };
+}
+
+/**
+ * The speech check's one rule, for a provisional call and a confirmed unit alike (P3; #282): less speech than
+ * `GUARD_MIN_VOICED_MS` — nothing to send; else the speech found and the input — the PCM up to its last speech and
+ * `GUARD_KEEP_SILENCE_MS` more, cut at its end only (times in it stay the PCM's own). `detect` is `speechIn` (the meeting
+ * tests' scripted pieces give a stand-in: their constant runs are no sound to judge).
+ */
+export function speechInput(
+  pcm: Buffer,
+  detect: (pcm: Buffer) => Speech = speechIn,
+): { speech: Speech; input: Buffer } | undefined {
+  const speech = detect(pcm);
+  if (speech.voicedMs < GUARD_MIN_VOICED_MS) return undefined;
+  return { speech, input: pcm.subarray(0, speech.keep * 2) };
 }
 
 export type RawSegment = { start: number; end: number; text: string };
@@ -421,8 +441,8 @@ export class LiveTail {
 
   /**
    * The next call, if one is due (RT4): at least `minTailMs` held; at least `minNewMs` received since the last call; the
-   * newest `windowMs`; speech in it (`speechIn`, a saving only — RT5) ending after the last call's input end less
-   * `GUARD_END_MS`; the input cut after its last speech. Undefined otherwise.
+   * newest `windowMs`; speech in it (`speechInput`, a saving only here — RT5) ending after the last call's input end
+   * less `GUARD_END_MS`; the input cut after its last speech. Undefined otherwise.
    */
   plan(): LivePlan | undefined {
     const total = this.held();
@@ -438,8 +458,9 @@ export class LiveTail {
     // Only the chunks the window reaches, copied once (PR #293 r4: never the whole held run); the input is a view of it.
     const reach = this.chunks.filter((c) => c.at + (c.pcm.length >> 1) > from);
     const window = Buffer.concat(reach.map((c) => c.pcm)).subarray((from - reach[0]!.at) * 2);
-    const sp = speechIn(window);
-    if (sp.voicedMs < GUARD_MIN_VOICED_MS) return undefined;
+    const said = speechInput(window);
+    if (!said) return undefined;
+    const sp = said.speech;
     if (
       this.calledInput !== undefined &&
       from + sp.lastVoiced <= this.calledInput - GUARD_END_MS * SAMPLES_PER_MS
@@ -454,7 +475,7 @@ export class LiveTail {
       from,
       to: from + sp.keep,
       pieces,
-      pcm: window.subarray(0, sp.keep * 2),
+      pcm: said.input,
       inputMs: sp.keep / SAMPLES_PER_MS,
       rawEnd: runTo,
     };

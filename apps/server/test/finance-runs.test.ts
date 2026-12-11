@@ -21,7 +21,7 @@ import { finalize } from "../src/finance/records.js";
 import { RuntimeRegistry, type RuntimeAdapter } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
-import { FakeRuntime, type FakeScript, defaultScript } from "../src/runtime/fake.js";
+import { FakeRuntime, type FakeScript, type FakeStep, defaultScript } from "../src/runtime/fake.js";
 import { RunManager } from "../src/runtime/runs.js";
 import { replayQuery, sdk, type ReplayLog } from "./helpers/claude-replay.js";
 import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
@@ -32,7 +32,8 @@ import { createFamily } from "./helpers/permission-matrix.js";
 /**
  * The common finance output check under the run manager (#30, #185): every answer that called a finance tool — any
  * user, scheduled runs, either runtime — ends with the server's note (sources, as-of, what the answer left out, the
- * disclaimer); an answer that called none gets none, whatever came before it in the conversation (#185).
+ * disclaimer — #256: only when it called an investment tool, not for the exchange rate alone); an answer that called
+ * none gets none, whatever came before it in the conversation (#185).
  * Completion criterion: "AAPL, 005930 현재가" in both runtimes → 출처·기준 시각·면책.
  */
 
@@ -49,8 +50,10 @@ const tmp = () => {
 
 const SATURDAY = Date.parse("2026-11-14T10:00:00+09:00");
 const exchanges = loadFixtures()
-  .filter((f) => f.name === "us_quote-saturday" || f.name === "kr_quote-saturday")
+  .filter((f) => ["us_quote-saturday", "kr_quote-saturday", "fx_usdkrw-saturday"].includes(f.name))
   .flatMap((f) => f.fixture.exchanges);
+/** #256: the exchange rate's source and as-of (the `fx_usdkrw-saturday` fixture, and FakeRuntime `/finance fx`). */
+const FX_LABEL = "Yahoo Finance · 2026-11-13 16:59 ET 종가";
 
 async function start(runtimes: RuntimeRegistry) {
   const db = createTestDb();
@@ -113,6 +116,51 @@ const fake = (script: FakeScript = defaultScript) => {
   r.register(new FakeRuntime({ script }));
   return r;
 };
+
+/** A request as the signed-in screen sends it (origin and CSRF header on a write). */
+function request(app: App, cookie: string, method: "GET" | "POST", url: string, payload?: object) {
+  return app.inject({
+    method,
+    url,
+    headers: {
+      host: "localhost:3000",
+      cookie,
+      ...(method === "POST"
+        ? { origin: "http://localhost:3000", [CSRF_HEADER]: "1", "content-type": "application/json" }
+        : {}),
+    },
+    ...(payload ? { payload } : {}),
+  });
+}
+
+type Family = Awaited<ReturnType<typeof createFamily>>;
+type Listed = { role: string; parts: MessagePart[] };
+
+/**
+ * The finance note of a conversation's last answer read again (#256, C4·C5): as the owner opens it again and as the
+ * family member it is shared with sees it (`GET /api/shares/:id/view`).
+ */
+async function readAgain(app: App, f: Family, conversationId: string) {
+  const mine = await request(app, f.cookies.owner, "GET", `/api/conversations/${conversationId}/messages`);
+  expect(mine.statusCode, mine.body).toBe(200);
+  const share = await request(app, f.cookies.owner, "POST", `/api/conversations/${conversationId}/shares`, {
+    target: { audience: "users", userIds: [f.users.shared.id] },
+    mode: "live",
+  });
+  expect(share.statusCode, share.body).toBe(201);
+  const shareId = (share.json() as { id: string }).id;
+  const view = await request(app, f.cookies.shared, "GET", `/api/shares/${shareId}/view`);
+  expect(view.statusCode, view.body).toBe(200);
+  const noteOf = (messages: Listed[]) =>
+    messages
+      .filter((m) => m.role === "assistant")
+      .at(-1)
+      ?.parts.find((p) => p.type === "finance_note");
+  return {
+    reread: noteOf((mine.json() as { items: Listed[] }).items),
+    shared: noteOf((view.json() as { messages: Listed[] }).messages),
+  };
+}
 
 describe("finance output check under the run manager (#30)", () => {
   it("an answer that used a finance tool gets the note — flagged when it left out source and as-of", async () => {
@@ -282,6 +330,173 @@ describe("finance output check under the run manager (#30)", () => {
   });
 });
 
+// ---- #256: the exchange rate alone --------------------------------------------------------------------------
+
+describe("#256: an answer whose only finance tool was the exchange rate — no investment disclaimer", () => {
+  const fxNote = (missing: string[]) => ({
+    type: "finance_note",
+    sources: [expect.objectContaining({ label: FX_LABEL })],
+    missing,
+    disclaimer: "",
+  });
+
+  it("its source, as-of and warning as before, no disclaimer — streamed, stored, read again and shared the same", async () => {
+    const { app, f, send } = await start(fake());
+    for (const [command, missing] of [
+      ["/finance fx", ["source", "as_of"]],
+      ["/finance fx cited", []],
+    ] as const) {
+      const c = app.conversations!.create(f.users.owner.id);
+      const r = await send(f.cookies.owner, c.id, command);
+      expect(r.run.status, command).toBe("done");
+      expect(r.note, command).toEqual(fxNote([...missing]));
+      // The tool's own result has no disclaimer either (C6): the FakeRuntime builds it as the tool does.
+      const result = r.parts.find((p) => p.type === "tool_result");
+      expect(result?.output, command).toMatchObject({ tool: "fx_usdkrw", pair: "USD/KRW" });
+      expect(result?.output, command).not.toHaveProperty("disclaimer");
+      // Streamed before `done` (the last part update), stored, opened again and seen by the person it is shared with.
+      expect(r.events.filter((e) => e.type === "part_update").at(-1), command).toMatchObject({
+        part: r.note,
+      });
+      expect(await readAgain(app, f, c.id), command).toEqual({ reread: r.note, shared: r.note });
+    }
+  });
+
+  it("with an investment tool too — answered or failed — the disclaimer stays (C2)", async () => {
+    const failedQuote: FakeStep = {
+      tool: "mcp__agentlee__us_quote",
+      ms: 0,
+      input: { symbol: "AAPL" },
+      output: { error: "finance_not_found" },
+      isError: true,
+    };
+    const script: FakeScript = (input, memory) => {
+      const fx = defaultScript({ ...input, text: "/finance fx cited" }, memory);
+      const quote = defaultScript({ ...input, text: "/finance" }, memory)[0]!;
+      if (input.text === "시세와 환율") return [quote, ...fx];
+      if (input.text === "환율과 실패한 시세") return [fx[0]!, failedQuote, ...fx.slice(1)];
+      return defaultScript(input, memory);
+    };
+    const { app, f, send } = await start(fake(script));
+    for (const text of ["시세와 환율", "환율과 실패한 시세"]) {
+      const c = app.conversations!.create(f.users.owner.id);
+      const r = await send(f.cookies.owner, c.id, text);
+      expect(r.run.status, text).toBe("done");
+      expect(r.note?.disclaimer, text).toBe(FINANCE_DISCLAIMER);
+      expect(
+        r.note?.sources.map((s) => s.label),
+        text,
+      ).toContain(FX_LABEL);
+    }
+  });
+
+  it("review 1: a refused exchange-rate call and an unbacked [1] — both notes stored, the finance one with nothing to show", async () => {
+    const script: FakeScript = (input, memory) =>
+      input.text === "환율 2년치"
+        ? [
+            {
+              tool: "mcp__agentlee__fx_usdkrw",
+              ms: 0,
+              input: { range: "2y" },
+              output: { error: "finance_bad_input" },
+              isError: true,
+            },
+            { text: "환율을 가져오지 못했어요[1]." },
+          ]
+        : defaultScript(input, memory);
+    const { app, f, send } = await start(fake(script));
+    const c = app.conversations!.create(f.users.owner.id);
+    const r = await send(f.cookies.owner, c.id, "환율 2년치");
+    expect(r.run.status).toBe("done");
+    // No source, no warning, no disclaimer — and the citation note flags the marker: the screen shows that notice
+    // alone (apps/web/test/source-note.test.ts, "#256 review 1").
+    expect(r.note).toEqual({ type: "finance_note", sources: [], missing: [], disclaimer: "" });
+    expect(r.parts.find((p) => p.type === "citation_note")).toMatchObject({
+      unbacked: true,
+      markers: [{ n: 1 }],
+    });
+  });
+
+  it("a scheduled run follows the same rule", async () => {
+    const { app, f } = await start(fake());
+    const c = app.conversations!.create(f.users.owner.id);
+    const r = app.runs!.begin({
+      conversationId: c.id,
+      userId: f.users.owner.id,
+      purpose: "schedule",
+      prepare: () => ({
+        user: app.conversations!.append(c.id, {
+          role: "user",
+          parts: [{ type: "text", text: "/finance fx" }],
+        }),
+        assistant: app.conversations!.append(c.id, { role: "assistant", parts: [], status: "pending" }),
+      }),
+    });
+    const done = await waitRun(app, r.run.id);
+    expect(done.note).toEqual(fxNote(["source", "as_of"]));
+  });
+
+  it("a partial answer recovered after a restart follows the same rule", async () => {
+    const hang: FakeScript = (input, memory) => [
+      ...defaultScript({ ...input, text: "/finance fx" }, memory),
+      { delayMs: 60_000 },
+    ];
+    const { app, db, f } = await start(fake(hang));
+    const c = app.conversations!.create(f.users.owner.id);
+    const r = app.runs!.begin({
+      conversationId: c.id,
+      userId: f.users.owner.id,
+      prepare: () => ({
+        user: app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "x" }] }),
+        assistant: app.conversations!.append(c.id, { role: "assistant", parts: [], status: "pending" }),
+      }),
+    });
+    for (let i = 0; i < 300; i++) {
+      const parts = app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[];
+      if (parts.some((p) => p.type === "text" && p.text.includes("146만"))) break;
+      await new Promise((res) => setTimeout(res, 10));
+    }
+    // The process dies mid-run: a new manager over the same database recovers it.
+    const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+    expect(manager.recover()).toBe(1);
+    expect(manager.get(r.run.id)).toMatchObject({ status: "failed", errorCode: "server_restart" });
+    const parts = app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[];
+    expect(parts.find((p) => p.type === "finance_note")).toEqual(fxNote(["source", "as_of"]));
+  });
+
+  it("an answer stored before #256 — the exchange rate alone, with the disclaimer — reads as it was stored (C5)", async () => {
+    const { app, f } = await start(fake());
+    const c = app.conversations!.create(f.users.owner.id);
+    const stored: FinanceNotePart = {
+      type: "finance_note",
+      sources: [
+        {
+          source: "Yahoo Finance",
+          asOf: "2026-11-13T16:59:00-05:00",
+          timeZone: "America/New_York",
+          delayed: false,
+          kind: "close",
+          label: FX_LABEL,
+        },
+      ],
+      missing: ["source", "as_of"],
+      disclaimer: FINANCE_DISCLAIMER,
+    };
+    app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "GPU 비용을 원화로" }] });
+    app.conversations!.append(c.id, {
+      role: "assistant",
+      status: "complete",
+      parts: [
+        { type: "tool_call", id: "c1", name: "fx_usdkrw", input: {} },
+        { type: "tool_result", callId: "c1", output: { tool: "fx_usdkrw", pair: "USD/KRW" } },
+        { type: "text", text: "GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요." },
+        stored,
+      ],
+    });
+    expect(await readAgain(app, f, c.id)).toEqual({ reread: stored, shared: stored });
+  });
+});
+
 // ---- both runtimes ------------------------------------------------------------------------------------------
 
 const PROMPT = "AAPL, 005930 현재가";
@@ -293,6 +508,12 @@ const CALLS = [
 const CLAUDE_ANSWER =
   "AAPL은 349.80달러(Yahoo Finance · 2026-11-13 16:00 ET 종가), 삼성전자(005930)는 206,000원(네이버 증권 · 2026-11-13 15:30 KST 종가)이에요. 오늘은 토요일이라 금요일 종가예요.";
 const CODEX_ANSWER = "AAPL은 349.80달러, 삼성전자는 206,000원이에요.";
+/** #256, the production case: a GPU cost converted to won with the exchange rate alone (a real `fx_usdkrw` call). */
+const FX_PROMPT = "GPU 서버 한 달 1,000달러면 원화로 얼마야?";
+const FX_CALL = { id: "x1", tool: "fx_usdkrw", args: {} };
+const CLAUDE_FX_ANSWER =
+  "Yahoo Finance · 2026-11-13 16:59 ET 종가 환율 1,462.35원 기준으로, GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요.";
+const CODEX_FX_ANSWER = "GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요.";
 
 /** The adapter as the default runtime id's stand-in (connection choice is tested in connections.test.ts). */
 const unwired = (a: RuntimeAdapter): RuntimeAdapter => ({
@@ -317,6 +538,12 @@ function claude(): RuntimeAdapter {
           sdk.init({ session: crypto.randomUUID() }),
           ...CALLS.map((c) => liveCall(c.id, c.tool, c.args) as unknown as SDKMessage),
           sdk.delta(CLAUDE_ANSWER),
+          sdk.result(),
+        ],
+        [FX_PROMPT]: [
+          sdk.init({ session: crypto.randomUUID() }),
+          liveCall(FX_CALL.id, FX_CALL.tool, FX_CALL.args) as unknown as SDKMessage,
+          sdk.delta(CLAUDE_FX_ANSWER),
           sdk.result(),
         ],
       },
@@ -345,6 +572,16 @@ function codex(): RuntimeAdapter {
           messages: [
             ...CALLS.map((c) => liveCall(c.id, c.tool, c.args) as unknown as Record<string, unknown>),
             cx.delta(CODEX_ANSWER),
+            cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
+            cx.completed("completed"),
+          ],
+        },
+        [FX_PROMPT]: {
+          threadId: cx.threadId,
+          turnId: cx.turnId,
+          messages: [
+            liveCall(FX_CALL.id, FX_CALL.tool, FX_CALL.args) as unknown as Record<string, unknown>,
+            cx.delta(CODEX_FX_ANSWER),
             cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
             cx.completed("completed"),
           ],
@@ -395,6 +632,46 @@ describe('"AAPL, 005930 현재가" in both runtimes (#30 completion criterion)',
     }
     expect(results["claude-code"]!.note!.missing).toEqual([]);
     expect(results.codex!.note!.missing).toEqual(["source", "as_of"]);
+  });
+
+  it("#256: Claude Code and Codex — a real fx_usdkrw call alone: the name as stored, the rate's source and as-of, no disclaimer", async () => {
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(unwired(claude()));
+    runtimes.register(unwired(codex()));
+    const { app, f, send } = await start(runtimes);
+    for (const [rt, missing] of [
+      ["claude-code", []],
+      ["codex", ["source", "as_of"]],
+    ] as const) {
+      const c = app.conversations!.create(f.users.owner.id);
+      const r = await send(f.cookies.owner, c.id, FX_PROMPT, rt);
+      expect(r.run.status, rt).toBe("done");
+      expect(r.run.runtime).toBe(rt);
+      // The names the real adapters store: Claude's without our prefix (claude.ts strips it), Codex's `item.tool`.
+      expect(
+        r.parts.flatMap((p) => (p.type === "tool_call" ? [p.name] : [])),
+        rt,
+      ).toEqual(["fx_usdkrw"]);
+      // The tool really answered through our MCP server — its own result has no disclaimer (C6).
+      const results = r.parts.flatMap((p) => (p.type === "tool_result" ? [p] : []));
+      expect(
+        results.map((o) => o.isError ?? false),
+        rt,
+      ).toEqual([false]);
+      const out = results[0]!.output as Record<string, unknown>;
+      expect(out.rate, rt).toMatchObject({
+        value: 1462.35,
+        asOf: "2026-11-13T16:59:00-05:00",
+        kind: "close",
+      });
+      expect(out, rt).not.toHaveProperty("disclaimer");
+      expect(r.note, rt).toEqual({
+        type: "finance_note",
+        sources: [expect.objectContaining({ label: FX_LABEL })],
+        missing: [...missing],
+        disclaimer: "",
+      });
+    }
   });
 
   it("the son (youth, default skills) is not offered the finance tools in either runtime", async () => {
