@@ -179,6 +179,7 @@ import { registerMeetingRoutes } from "./meetings/routes.js";
 import { fixtureAudioState, fixtureLiveWorker, fixtureMeetingRunner } from "./meetings/fixture.js";
 import type { TranslationLimits } from "./meetings/translate.js";
 import { sandboxedLiveWorker, type LiveWorkerFactory } from "./meetings/live-worker.js";
+import type { Speech } from "./meetings/provisional.js";
 import { MemoryDocs } from "./memory/service.js";
 import { claimIfStale, linkMemoryDeletion, reclaimStaleSessions } from "./memory/linkage.js";
 import { registerMemoryRoutes } from "./memory/routes.js";
@@ -425,6 +426,8 @@ export type BuildOptions = {
     translation?: Partial<TranslationLimits>;
     /** #286: the provisional worker (default: the sandboxed `live.py`; FAKE_RUNTIME a scripted one; tests none). */
     liveWorker?: LiveWorkerFactory;
+    /** #282: the confirmed units' speech check (default `speechIn`; tests: the scripted pieces' stand-in). */
+    speech?: (pcm: Buffer) => Speech;
   };
   /**
    * 미디어 생성 (#238): OpenRouter's answers (tests mock it; the FAKE_RUNTIME e2e run uses a scripted one — no
@@ -1372,6 +1375,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       log: app.log,
       ...(opts.meetings?.now ? { now: opts.meetings.now } : {}),
       ...(opts.meetings?.freeBytes ? { freeBytes: opts.meetings.freeBytes } : {}),
+      ...(opts.meetings?.speech ? { speech: opts.meetings.speech } : {}),
       limits: {
         // The e2e run's 4-second pieces leave a provisional line about 0.4 s of each piece (a 2-second tail, not within
         // 1.5 s of the next piece): a tick of 2 s may never fall in it, whatever the run — 200 ms always does (#286).
