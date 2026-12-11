@@ -368,6 +368,47 @@ describe("#282 through the service (its own default check, a recording fake runn
     expect(await t.view(id)).toMatchObject({ recordedSeconds: 60, transcribedUntilMs: 60_000 });
   });
 
+  it("C2·C3: a last tail with speech, then more than 0.5 s of silence — one call; the sound sent ends at most 0.5 s after the last speech; times on the meeting's timeline; a segment past the sound sent dropped, one over it cut", async () => {
+    const rec = recorder((secs) => [
+      { start: 0.4, end: 1.3, text: "마지막 말이에요." },
+      { start: secs - 0.3, end: secs + 2, text: "넘치는 끝" },
+      { start: secs + 0.3, end: secs + 1, text: "없는 말" },
+    ]);
+    const t = await start({ speech: "production", runner: rec.runner });
+    const m = await t.create();
+    const id = m.conversation.id;
+    // Silence to 27.4 s (the cut: 27.1 s), 1.2 s of speech — its last syllable ends at 28.48 s — then 1.4 s of silence.
+    const p1 = s16(cat(silence(27_400), syllables(1200, -30), silence(1400)));
+    await t.upload(m, 1, Buffer.concat([WEBM_HEAD, p1]));
+    await t.idle();
+    // Its unit (0–27.1 s) is silence: no call.
+    expect(rec.sent).toEqual([]);
+    expect(rows(t, id)[0]!.cutMs).toBe(27_100);
+    // 회의 종료 after it: piece 1 is the last, its tail (27.1–30 s) transcribed on its own — one call.
+    expect((await t.finish(m, 1)).statusCode).toBe(200);
+    await t.idle();
+    expect(rec.sent).toHaveLength(1);
+    const sent = rec.sent[0]!;
+    const lastSpeech = 0.3 + 1.08;
+    expect(seconds(sent)).toBeGreaterThan(lastSpeech + 0.4);
+    expect(seconds(sent)).toBeLessThanOrEqual(lastSpeech + 0.5 + 0.02);
+    expect(sent.equals(p1.subarray(27_100 * 32, 27_100 * 32 + sent.length))).toBe(true);
+    const sentMs = Math.round(seconds(sent) * 1000);
+    // On the meeting's timeline from the cut (27.1 s); past the sound sent dropped, over it cut.
+    expect((await t.segments(id)).map((s) => [s.text, s.startMs, s.endMs])).toEqual([
+      ["마지막 말이에요.", 27_500, 28_400],
+      ["넘치는 끝", 27_100 + sentMs - 300, 27_100 + sentMs],
+    ]);
+    expect(rows(t, id).map((r) => [r.status, r.errorCode, r.cutMs, r.durationMs])).toEqual([
+      ["done", null, null, 30_000],
+    ]);
+    expect(await t.view(id)).toMatchObject({
+      errorCode: null,
+      recordedSeconds: 30,
+      transcribedUntilMs: 30_000,
+    });
+  });
+
   it("no state kept: after a restart on the same data the same pieces give the same calls and sound sent (the last process's meeting is stopped, never sent again)", async () => {
     const db = createTestDb();
     const dataDir = path.join(tmp(), "data");
