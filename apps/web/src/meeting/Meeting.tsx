@@ -185,6 +185,11 @@ export function MeetingStart(props: {
    * it would use (공용으로 쓰기 too), its Haiku and its limit — and asked again whenever it changes.
    */
   selection?: ChatSettings | null | undefined;
+  /**
+   * The chip's choice is still being computed by the server (a runtime picked before the defaults came, #312): 확인 중
+   * — never the defaults' answer meanwhile; asked for the confirmed settings once they come.
+   */
+  checking?: boolean | undefined;
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -193,7 +198,7 @@ export function MeetingStart(props: {
   const access = useQuery({
     queryKey: translationAccessKey(sel),
     queryFn: () => meetingsApi.translationAccess(sel),
-    enabled: !!state.data?.enabled && (!sel || sel.runtime === "claude-code"),
+    enabled: !!state.data?.enabled && !props.checking && (!sel || sel.runtime === "claude-code"),
   });
   const [starting, setStarting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -206,13 +211,15 @@ export function MeetingStart(props: {
   if (!s?.enabled) return null;
   // The chip's own choice is asked about (RA9): its answer, or 확인 중 / 확인 실패 — never the default's meanwhile.
   const claudeChoice = !!sel && sel.runtime === "claude-code";
-  const choiceAccess = !claudeChoice
-    ? s.translation
-    : access.isError
-      ? { available: false, reason: START_CHECK_FAILED }
-      : access.data === undefined
-        ? { available: false, reason: START_CHECKING }
-        : (access.data ?? { available: false, reason: START_CHECK_FAILED });
+  const choiceAccess = props.checking
+    ? { available: false, reason: START_CHECKING }
+    : !claudeChoice
+      ? s.translation
+      : access.isError
+        ? { available: false, reason: START_CHECK_FAILED }
+        : access.data === undefined
+          ? { available: false, reason: START_CHECKING }
+          : (access.data ?? { available: false, reason: START_CHECK_FAILED });
   const noTranslation = startTranslationReason(props.runtime ?? sel?.runtime, choiceAccess);
   // Lock L3: standard features only; where they are missing the tab choices are off and say why.
   const noTab = tabAudioSupport();

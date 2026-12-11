@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { SKILL_SECRET_NAMES } from "@agentlee/mcp-tools/skills";
+import { EXTERNAL_KEY_NAMES } from "./external-keys.js";
 import { isInside } from "./fs-safety.js";
 import { parseMetricsAddress, type MetricsAddress } from "./observability/tunnel.js";
 
@@ -277,6 +278,13 @@ export function loadConfig(
     throw new Error(
       "Invalid configuration — FAKE_RUNTIME and FAKE_RUNTIME_CODEX are for development and the e2e run only, never with NODE_ENV=production (the e2e run sets FAKE_RUNTIME_IN_PRODUCTION=e2e)",
     );
+  // The e2e run never starts with an external key (#312, S3; the list: external-keys.ts): checked here, before anything
+  // is opened or set up — by name only, never a value.
+  if (c.FAKE_RUNTIME_IN_PRODUCTION === "e2e") {
+    const keys = EXTERNAL_KEY_NAMES.filter((name) => !!source[name]);
+    if (keys.length)
+      throw new Error(`Invalid configuration — the e2e run takes no external keys; set: ${keys.join(", ")}`);
+  }
   const dataDir = path.resolve(baseDir, c.DATA_DIR);
   const masterKeyPath = path.resolve(baseDir, c.MASTER_KEY_PATH);
   if (isInside(masterKeyPath, dataDir)) {

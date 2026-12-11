@@ -229,3 +229,237 @@ for (const [from, to] of DIRECTIONS) {
     await ctx.close();
   });
 }
+
+/**
+ * #312: the new-chat chip used before the defaults have come (a slow network — `switchTo` right after opening "/"
+ * above). The pick is asked of the server at once with no base (its own start settings for this user), the chip shows
+ * it meanwhile, and the conversation is made with what the server confirmed: the last pick wins over late defaults.
+ */
+function gate() {
+  let open!: () => void;
+  const p = new Promise<void>((r) => (open = r));
+  return { p, open };
+}
+const chip = (page: Page) => page.locator("#runtime-chip");
+
+/** Picks `rt` on the chip, its popover left open. */
+async function pick(page: Page, rt: Rt) {
+  await chip(page).click();
+  await page
+    .getByRole("dialog", { name: "런타임·모델 선택" })
+    .getByRole("radio", { name: LABEL[rt] })
+    .click();
+}
+
+async function conversationRuntime(page: Page) {
+  const r = await page.request.get(`/api/conversations/${conversationId(page)}`);
+  return ((await r.json()) as { settings: { runtime: string } | null }).settings?.runtime;
+}
+
+test("a runtime picked on the new-chat chip before the defaults arrive is kept, and the chat is made with it (#312)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "early-pick");
+  await signIn(page, baseURL!, me);
+  // The defaults' answer and the chip's preview both held.
+  const defaultsAsked = gate();
+  const defaultsGo = gate();
+  await page.route("**/api/settings/defaults", async (route) => {
+    defaultsAsked.open();
+    await defaultsGo.p;
+    await route.continue();
+  });
+  const previews: unknown[] = [];
+  const previewGo = gate();
+  await page.route("**/api/settings/preview", async (route) => {
+    previews.push(route.request().postDataJSON());
+    await previewGo.p;
+    await route.continue();
+  });
+  await page.goto("/");
+  await defaultsAsked.p;
+  await pick(page, "codex");
+  // Shown at once, and asked of the server with no base.
+  await expect(chip(page)).toContainText("Codex");
+  await expect.poll(() => previews).toEqual([{ base: null, change: { runtime: "codex" } }]);
+  // The defaults arrive after it: the chip keeps the pick.
+  const defaultsAnswered = page.waitForResponse((r) => r.url().endsWith("/api/settings/defaults"));
+  defaultsGo.open();
+  expect((await defaultsAnswered).status()).toBe(200);
+  await expect(chip(page)).toContainText("Codex");
+  await expect(chip(page)).not.toContainText("Claude Code");
+  // Sent while the preview is still on its way: the message waits for it, the chat is made with what it confirms.
+  await page.keyboard.press("Escape");
+  await page.getByLabel("메시지 입력").fill("기본값보다 먼저 고른 런타임");
+  await page.getByRole("button", { name: "보내기" }).click();
+  previewGo.open();
+  await page.waitForURL(/\/c\/[^/]+$/);
+  await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete", {
+    timeout: 30_000,
+  });
+  expect(await conversationRuntime(page)).toBe("codex");
+  expect((await lastReply(page)).runtime).toBe("codex");
+});
+
+test("the defaults never coming: the runtime picked is still computed by the server, kept, and the chat made with it (#312)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "no-defaults");
+  await signIn(page, baseURL!, me);
+  await page.route("**/api/settings/defaults", (route) => route.abort("connectionrefused"));
+  await page.goto("/");
+  const previewed = page.waitForResponse((r) => r.url().endsWith("/api/settings/preview"));
+  await pick(page, "codex");
+  expect((await previewed).status()).toBe(200);
+  await expect(chip(page)).toContainText("Codex");
+  await expect(page.getByRole("dialog", { name: "런타임·모델 선택" }).getByRole("alert")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await ask(page, "기본값 없이 고른 런타임");
+  await page.waitForURL(/\/c\/[^/]+$/);
+  expect(await conversationRuntime(page)).toBe("codex");
+  expect((await lastReply(page)).runtime).toBe("codex");
+});
+
+for (const when of ["approved", "still computed"] as const) {
+  test(`a late \`start: null\` while the early pick is ${when}: the chip and the composer stay, and the message goes out with it (#312)`, async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const me = await newMember(browser, baseURL!, `late-null-${when === "approved" ? "a" : "c"}`);
+    await signIn(page, baseURL!, me);
+    // The defaults answer late, with nothing to start on — as for an account whose only way is the shared connection
+    // while its own is at its limit (the chip offers 공용으로 쓰기, the preview approves it): the server's own answer,
+    // its `start` null.
+    const defaultsAsked = gate();
+    const defaultsGo = gate();
+    await page.route("**/api/settings/defaults", async (route) => {
+      defaultsAsked.open();
+      await defaultsGo.p;
+      const res = await route.fetch();
+      const headers: Record<string, string> = { ...res.headers() };
+      delete headers["content-length"];
+      const body = (await res.json()) as Record<string, unknown>;
+      await route.fulfill({ status: res.status(), headers, json: { ...body, start: null } });
+    });
+    const previewGo = gate();
+    await page.route("**/api/settings/preview", async (route) => {
+      if (when === "still computed") await previewGo.p;
+      await route.continue();
+    });
+    await page.goto("/");
+    await defaultsAsked.p;
+    const previewed = page.waitForResponse((r) => r.url().endsWith("/api/settings/preview"));
+    await pick(page, "codex");
+    if (when === "approved") expect((await previewed).status()).toBe(200);
+    const defaultsAnswered = page.waitForResponse((r) => r.url().endsWith("/api/settings/defaults"));
+    defaultsGo.open();
+    expect(((await (await defaultsAnswered).json()) as { start: unknown }).start).toBeNull();
+    // The page has had time to apply it: still the chat — its chip and composer, not '쓸 수 있는 런타임이 없어요'.
+    await page.waitForTimeout(500);
+    await expect(page.getByTestId("no-runtime")).toHaveCount(0);
+    await expect(chip(page)).toContainText("Codex");
+    await expect(page.getByLabel("메시지 입력")).toBeVisible();
+    if (when === "still computed") {
+      previewGo.open();
+      expect((await previewed).status()).toBe(200);
+      await expect(chip(page)).toContainText("Codex");
+      await expect(page.getByTestId("no-runtime")).toHaveCount(0);
+    }
+    await page.keyboard.press("Escape");
+    await ask(page, "기본값이 비어 늦게 와도 고른 런타임으로");
+    await page.waitForURL(/\/c\/[^/]+$/);
+    expect(await conversationRuntime(page)).toBe("codex");
+    expect((await lastReply(page)).runtime).toBe("codex");
+  });
+}
+
+test("a late `start: null`, then the early pick refused: the chip says why, the text stays, the first send stops (#312)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "late-null-refused");
+  await signIn(page, baseURL!, me);
+  // The defaults answer late with nothing to start on (the server's own answer, its `start` null); then the pick is
+  // refused, as the server refuses a runtime the account may not use.
+  const defaultsAsked = gate();
+  const defaultsGo = gate();
+  await page.route("**/api/settings/defaults", async (route) => {
+    defaultsAsked.open();
+    await defaultsGo.p;
+    const res = await route.fetch();
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    const body = (await res.json()) as Record<string, unknown>;
+    await route.fulfill({ status: res.status(), headers, json: { ...body, start: null } });
+  });
+  const previewGo = gate();
+  await page.route("**/api/settings/preview", async (route) => {
+    await previewGo.p;
+    await route.fulfill({
+      status: 403,
+      headers: { "cache-control": "no-store" },
+      json: { error: "runtime_not_allowed" },
+    });
+  });
+  let made = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === "/api/conversations") made++;
+  });
+  await page.goto("/");
+  await defaultsAsked.p;
+  const text = "거절된 선택으로 쓴 글";
+  await page.getByLabel("메시지 입력").fill(text);
+  await pick(page, "codex");
+  const defaultsAnswered = page.waitForResponse((r) => r.url().endsWith("/api/settings/defaults"));
+  defaultsGo.open();
+  expect(((await (await defaultsAnswered).json()) as { start: unknown }).start).toBeNull();
+  const refused = page.waitForResponse((r) => r.url().endsWith("/api/settings/preview"));
+  previewGo.open();
+  expect((await refused).status()).toBe(403);
+  // As any failed preview: the chip says why — and the screen, with what was typed, stays.
+  await expect(page.getByRole("dialog", { name: "런타임·모델 선택" }).getByRole("alert")).toHaveText(
+    "허용되지 않은 런타임이에요.",
+  );
+  await expect(page.getByTestId("no-runtime")).toHaveCount(0);
+  await expect(page.getByLabel("메시지 입력")).toHaveValue(text);
+  // The first send stops: nothing is made, and the text comes back into the composer with why.
+  await page.getByRole("button", { name: "보내기" }).click();
+  await expect(page.getByRole("dialog", { name: "런타임·모델 선택" })).toHaveCount(0);
+  await expect(page.getByRole("alert").filter({ hasText: "허용되지 않은 런타임이에요." })).toBeVisible();
+  await expect(page.getByLabel("메시지 입력")).toHaveValue(text);
+  await expect(page).toHaveURL(/\/$/);
+  expect(made).toBe(0);
+});
+
+test("a runtime picked before the defaults, its preview failing: the chip says why and drops it, as any failed preview (#312)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "early-fail");
+  await signIn(page, baseURL!, me);
+  const defaultsAsked = gate();
+  const defaultsGo = gate();
+  await page.route("**/api/settings/defaults", async (route) => {
+    defaultsAsked.open();
+    await defaultsGo.p;
+    await route.continue();
+  });
+  await page.route("**/api/settings/preview", (route) => route.abort("connectionrefused"));
+  await page.goto("/");
+  await defaultsAsked.p;
+  await pick(page, "codex");
+  await expect(page.getByRole("dialog", { name: "런타임·모델 선택" }).getByRole("alert")).toHaveText(
+    "서버에 연결하지 못했어요.",
+  );
+  await expect(chip(page)).not.toContainText("Codex");
+  // Nothing was chosen: the defaults, once they come, are what the chip shows.
+  defaultsGo.open();
+  await expect(chip(page)).toContainText("Claude Code");
+});

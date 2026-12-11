@@ -132,10 +132,13 @@ export const differs = (
 export class ChipChoice<S> {
   private good: S | null = null;
   private pending: Promise<S | null> = Promise.resolve(null);
-  constructor(private readonly preview: (base: S, change: ChangeSettingsRequest) => Promise<S>) {}
+  constructor(private readonly preview: (base: S | null, change: ChangeSettingsRequest) => Promise<S>) {}
 
-  /** Previews `change` on the latest choice (or `start`); resolves with the new choice. */
-  change(start: S, change: ChangeSettingsRequest): Promise<S> {
+  /**
+   * Previews `change` on the latest choice (or `start`); resolves with the new choice. `start` null — nothing known
+   * yet, e.g. a change made before the defaults came (#312): the server computes it on the user's own start settings.
+   */
+  change(start: S | null, change: ChangeSettingsRequest): Promise<S> {
     const next = this.pending
       .catch(() => this.good)
       .then((prev) => this.preview(prev ?? start, change))
