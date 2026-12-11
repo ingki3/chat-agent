@@ -74,9 +74,11 @@ import {
   LiveGate,
   LiveTail,
   PIECE_SAMPLES_MAX,
+  speechInput,
   type FrameResult,
   type LivePlan,
   type LiveTicket,
+  type Speech,
 } from "./provisional.js";
 import type { LiveAnswer, LiveWorker, LiveWorkerFactory } from "./live-worker.js";
 import {
@@ -107,10 +109,12 @@ import {
  * slot — independent of `audio_transcribe`'s (whose busy answer is unchanged). Pieces go strictly in order: ffmpeg
  * decodes the piece in its sandbox (its length checked), the unit to transcribe runs from the quiet point the last
  * piece was cut at to the quietest 200 ms of this piece's last 3 s (the last piece: to its end), MLX Whisper
- * transcribes it (never OpenRouter: a local failure marks the piece failed), segment times past the unit are cut or
- * dropped, known secrets go (the unit's text joined with the piece before, so a secret said across the cut is found
- * too), and the last 180 s are labelled with speakers (Nemotron), their numbers carried over from the window before
- * (`speakers.ts`). Logs carry fixed codes, numbers and times only — never a word of the meeting.
+ * transcribes it (never OpenRouter: a local failure marks the piece failed) — #282: only a unit with speech, up to
+ * 0.5 s after its last speech (the provisional path's speech check); one without is done with no sentence — segment
+ * times past the sound sent are cut or dropped, known secrets go (the unit's text joined with the piece before, so a
+ * secret said across the cut is found too), and the last 180 s are labelled with speakers (Nemotron), their numbers
+ * carried over from the window before (`speakers.ts`). Logs carry fixed codes, numbers and times only — never a word
+ * of the meeting.
  *
  * **No recovery** (확정 사항 4): at start every recording of another process is `stopped`; what was transcribed stays,
  * pieces not transcribed are discarded. A recording whose pieces stop coming is stopped too (a closed tab).
@@ -234,6 +238,11 @@ export type MeetingServiceOptions = {
    * provisional line is made and the live route refuses (`meeting_live_off`).
    */
   liveWorker?: LiveWorkerFactory;
+  /**
+   * #282: the speech check of a confirmed unit — default `speechIn`, the provisional path's own (one rule:
+   * `speechInput`). Tests only: a stand-in for the scripted pieces, whose constant runs are no sound to judge.
+   */
+  speech?: (pcm: Buffer) => Speech;
 };
 
 /**
@@ -3542,11 +3551,17 @@ export class MeetingService {
     const unitStartMs = carryPcm && prev ? prev.at + prev.cutMs! : offsetMs;
     const unitMs = bytesMs(unit.length);
 
-    // 3. Whisper on this Mac — a failure is the piece's (no outside fallback for a meeting).
+    // 3. Whisper on this Mac — a failure is the piece's (no outside fallback for a meeting). #282: only a unit with
+    //    speech is sent, up to 0.5 s after its last speech (`speechInput`, the provisional path's one check — cut at
+    //    its end only, so Whisper's times stay the unit's); one without is done with no sentence, its length, cut and
+    //    place as they are. No list of invented phrases here: a said "감사합니다." stays.
     let segments: Segment[] = [];
-    if (unitMs >= 100) {
+    const said = unitMs >= 100 ? speechInput(unit, this.o.speech) : undefined;
+    if (said) {
+      // Whisper's times past the sound sent are its own invention: cut or dropped there.
+      const sentMs = bytesMs(said.input.length);
       const wav = path.join(f.out, "unit.wav");
-      fs.writeFileSync(wav, wavOf(unit), { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(wav, wavOf(said.input), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
           { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
@@ -3559,7 +3574,7 @@ export class MeetingService {
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", { offsetMs, durationMs });
       // #287: under 자동 감지, the language Whisper detected for this unit, on each of its segments.
       const lang = meeting.sourceLang === "auto" ? words.language : undefined;
-      segments = placeSegments(words.segments, unitStartMs, unitMs).map((s) => ({
+      segments = placeSegments(words.segments, unitStartMs, sentMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: null,
@@ -3604,9 +3619,12 @@ export class MeetingService {
     const tail = pcm.subarray(Math.min(pcm.length, msBytes(cut)));
     const unitMs = bytesMs(tail.length);
     let segments: Segment[] = [];
-    if (unitMs >= 100) {
+    // #282: the same speech check as a piece's unit. None: no call — the piece keeps its words, its cut cleared below.
+    const said = unitMs >= 100 ? speechInput(tail, this.o.speech) : undefined;
+    if (said) {
+      const sentMs = bytesMs(said.input.length);
       const wav = path.join(workFolders(workdir).out, "unit.wav");
-      fs.writeFileSync(wav, wavOf(tail), { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(wav, wavOf(said.input), { flag: "wx", mode: 0o600 });
       const words = await untilStopped(
         this.o.runner.transcribe(
           { env, workdir, wav, language: sttLanguage(meeting), threshold: AUDIO_LIMITS.threshold.default },
@@ -3618,7 +3636,7 @@ export class MeetingService {
       if (!words.ok) return this.failPiece(row, "meeting_stt_failed", {});
       const live = this.get(meetingId)?.liveSpeakers ?? emptySpeakers();
       const lang = meeting.sourceLang === "auto" ? words.language : undefined;
-      segments = placeSegments(words.segments, row.at + cut, unitMs).map((s) => ({
+      segments = placeSegments(words.segments, row.at + cut, sentMs).map((s) => ({
         ...s,
         text: s.text.slice(0, MEETING_LIMITS.segmentChars),
         speaker: speakerOf(live.turns, s.start, s.end),
