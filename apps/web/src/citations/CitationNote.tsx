@@ -166,7 +166,8 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
  *
  * A citation note without sources (`unbacked`, #185 — the answer used no source, its `[n]` cite nothing) is no
  * source: its markers are flagged ⚠️ in the text, and here it is one short notice, never a source box (unless the
- * answer has a finance part, whose box then carries the notice).
+ * answer has a finance part with something to show, whose box then carries the notice — #256: an exchange-rate note
+ * may have nothing, and then the notice stands alone).
  */
 export function SourceNote({
   citation,
@@ -200,7 +201,10 @@ export function SourceNote({
   ).length;
   const financeMissing = financeWarning(finance);
   const disclaimer = finance?.disclaimer;
-  if (!views.length && !data.length && !missingCount && !financeMissing && !disclaimer) return null;
+  // Nothing for a box (#256 review 1: an exchange-rate note can have no source, no warning and no disclaimer — a
+  // refused call under an answer without figures): the unbacked notice alone, as without a finance part.
+  if (!views.length && !data.length && !missingCount && !financeMissing && !disclaimer)
+    return unbacked ? unbackedNotice : null;
   const summary = sourceSummary(views);
   const total = views.length + data.length;
   const summaryText = views.length

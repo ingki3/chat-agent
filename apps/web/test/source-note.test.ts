@@ -168,6 +168,46 @@ describe("the answer's source note (#185)", () => {
     expect(both).toContain('data-testid="citation-summary">출처 2개<');
   });
 
+  it("#256 review 1: a finance note with nothing to show and an unbacked [1] — the notice once, no disclaimer", () => {
+    const text = "환율을 가져오지 못했어요[1].";
+    const unbacked: CitationNotePart = {
+      type: "citation_note",
+      citations: [
+        {
+          n: 1,
+          status: "unknown_source",
+          sourceId: null,
+          title: null,
+          site: null,
+          url: null,
+          publishedAt: null,
+          quote: null,
+        },
+      ],
+      missing: [],
+      markers: [{ n: 1, start: 13, end: 16 }],
+      unbacked: true,
+    };
+    // A refused exchange-rate call under an answer without figures: no source, no warning, no disclaimer.
+    const empty: FinanceNotePart = { type: "finance_note", sources: [], missing: [], disclaimer: "" };
+    const orders: PublicPart[][] = [
+      [{ type: "text", text }, empty, unbacked],
+      [{ type: "text", text }, unbacked, empty],
+    ];
+    for (const parts of orders) {
+      const html = render(parts);
+      expect(count(html, "citation-unbacked")).toBe(1);
+      expect(count(html, "source-disclaimer")).toBe(0);
+      // Nothing for a box: the notice alone, as for an answer without a finance part.
+      expect(count(html, "source-note")).toBe(0);
+    }
+    // With the rate's source and as-of: the box, the notice in it, still no disclaimer.
+    const withRate = render([{ type: "text", text }, { ...finance(), disclaimer: "" }, unbacked]);
+    expect(count(withRate, "source-note")).toBe(1);
+    expect(count(withRate, "citation-unbacked")).toBe(1);
+    expect(count(withRate, "source-disclaimer")).toBe(0);
+  });
+
   it("no note part: no box", () => {
     expect(sourceNoteOf([{ type: "text", text: "349.8달러 [1]" }])).toBeUndefined();
     expect(render([{ type: "text", text: "349.8달러" }])).not.toContain("source-note");

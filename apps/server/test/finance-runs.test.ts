@@ -390,6 +390,33 @@ describe("#256: an answer whose only finance tool was the exchange rate — no i
     }
   });
 
+  it("review 1: a refused exchange-rate call and an unbacked [1] — both notes stored, the finance one with nothing to show", async () => {
+    const script: FakeScript = (input, memory) =>
+      input.text === "환율 2년치"
+        ? [
+            {
+              tool: "mcp__agentlee__fx_usdkrw",
+              ms: 0,
+              input: { range: "2y" },
+              output: { error: "finance_bad_input" },
+              isError: true,
+            },
+            { text: "환율을 가져오지 못했어요[1]." },
+          ]
+        : defaultScript(input, memory);
+    const { app, f, send } = await start(fake(script));
+    const c = app.conversations!.create(f.users.owner.id);
+    const r = await send(f.cookies.owner, c.id, "환율 2년치");
+    expect(r.run.status).toBe("done");
+    // No source, no warning, no disclaimer — and the citation note flags the marker: the screen shows that notice
+    // alone (apps/web/test/source-note.test.ts, "#256 review 1").
+    expect(r.note).toEqual({ type: "finance_note", sources: [], missing: [], disclaimer: "" });
+    expect(r.parts.find((p) => p.type === "citation_note")).toMatchObject({
+      unbacked: true,
+      markers: [{ n: 1 }],
+    });
+  });
+
   it("a scheduled run follows the same rule", async () => {
     const { app, f } = await start(fake());
     const c = app.conversations!.create(f.users.owner.id);
