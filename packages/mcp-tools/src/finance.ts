@@ -54,6 +54,12 @@ export const SEC_HOSTS = ["www.sec.gov", "data.sec.gov"] as const;
 const NUMBERS =
   "Every number comes with source, asOf (time with offset), delayed and kind (close = 종가, intraday = 장중): quote them with the number, e.g. '네이버 증권 · 2026-11-13 15:30 KST 종가'. On weekends and market holidays the latest trading day's close is returned.";
 
+/**
+ * The exchange-rate tool (FR-7.3: for comparing Korean and US stocks and converting amounts only). Its one name: the
+ * only finance tool that is not an investment tool (#256 — no investment disclaimer for an answer that used it alone).
+ */
+export const FX_USDKRW_TOOL = "fx_usdkrw";
+
 export const FINANCE_TOOLS: readonly FinanceToolInfo[] = [
   {
     name: "kr_quote",
@@ -97,7 +103,7 @@ export const FINANCE_TOOLS: readonly FinanceToolInfo[] = [
     input: { code: krCode },
   },
   {
-    name: "fx_usdkrw",
+    name: FX_USDKRW_TOOL,
     skill: "kr-stock-skill",
     hosts: YAHOO_CHART_HOSTS,
     description: `USD/KRW exchange rate (Yahoo Finance) — only for comparing Korean and US stocks or converting to won. With range, also the daily closes (rows, newest first). ${NUMBERS}`,

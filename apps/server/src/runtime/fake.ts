@@ -7,6 +7,8 @@ import {
   type FinanceMeta,
   type RuntimeId,
 } from "@agentlee/shared";
+import { FX_USDKRW_TOOL } from "@agentlee/mcp-tools/finance";
+import { finalize, val, type Stamp } from "../finance/records.js";
 import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
   CITATION_SCENARIOS,
@@ -54,6 +56,9 @@ import {
  *   /finance [cited]   scripted finance tool results (AAPL, 005930 — fixed numbers, no network) and an answer that
  *                     leaves out (or, with `cited`, states) the sources and as-of dates: the run manager's finance
  *                     check then adds its note (#30)
+ *   /finance fx [cited]   the exchange rate alone (#256): one scripted `fx_usdkrw` result (the `fx_usdkrw-saturday`
+ *                     fixture's rate, built as the tool builds it) and a cloud GPU cost converted to won — the note
+ *                     has the rate's source and as-of, the warning unless `cited`, and no investment disclaimer
  *   "AAPL, 005930 6개월 비교 차트" (symbols + 차트; 비교·캔들·가격·재무, 1개월·3개월·6개월·1년)   a real call of our
  *                     `finance_chart` (#31): the table and chart artifacts, the table part and the finance note
  *                     come from the server (FAKE_RUNTIME=1 answers the finance URLs with synthetic data)
@@ -311,6 +316,34 @@ function financeSteps(cited: boolean): FakeStep[] {
     },
   ];
 }
+
+/**
+ * `/finance fx [cited]` (#256, see the header comment): the production case — a cloud GPU cost converted to won with
+ * the exchange rate alone. The result is the `fx_usdkrw-saturday` fixture's rate, made by `val`/`finalize` as the tool
+ * makes it (providers.ts `fxUsdKrw`) — so it carries no `disclaimer` either.
+ */
+function financeFxSteps(cited: boolean): FakeStep[] {
+  const stamp: Stamp = {
+    source: "Yahoo Finance",
+    asOf: "2026-11-13T16:59:00-05:00",
+    timeZone: "America/New_York",
+    delayed: false,
+    kind: "close",
+  };
+  return [
+    {
+      tool: `${OUR_TOOL_PREFIX}${FX_USDKRW_TOOL}`,
+      ms: 0,
+      input: {},
+      output: finalize(FX_USDKRW_TOOL, { pair: "USD/KRW", rate: val(1462.35, stamp, "KRW per USD") }),
+    },
+    {
+      text: cited
+        ? "Yahoo Finance · 2026-11-13 16:59 ET 종가 환율 1,462.35원 기준으로, GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요."
+        : "GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요.",
+    },
+  ];
+}
 /**
  * A finance chart request in plain words (#31): "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월". Symbols are
  * 6-digit codes and capital tickers; the rest picks the chart and the range. Undefined for any other text.
@@ -515,8 +548,8 @@ export const defaultScript: FakeScript = (input, memory) => {
   if (remembered) return remembered;
   const cite = citationSteps(t);
   if (cite) return cite;
-  const fin = /^\/finance(\s+cited)?$/.exec(t);
-  if (fin) return financeSteps(!!fin[1]);
+  const fin = /^\/finance(\s+fx)?(\s+cited)?$/.exec(t);
+  if (fin) return fin[1] ? financeFxSteps(!!fin[2]) : financeSteps(!!fin[2]);
   const artifact = artifactSteps(t);
   if (artifact) return artifact;
   const schedule = scheduleSteps(t);

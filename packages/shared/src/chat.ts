@@ -85,6 +85,11 @@ export const FinanceNotePart = z.object({
   type: z.literal("finance_note"),
   sources: z.array(FinanceSource).max(FINANCE_NOTE_MAX_SOURCES),
   missing: z.array(FinanceMissing),
+  /**
+   * The investment disclaimer — or `""` (none, shown as nothing) under an answer whose only finance tool was the
+   * exchange rate (#256). An empty string, not an optional field: web builds already open parse messages with this
+   * schema, and every one since #185 shows only a non-empty disclaimer. Notes stored before #256 keep theirs.
+   */
   disclaimer: z.string(),
 });
 export type FinanceNotePart = z.infer<typeof FinanceNotePart>;
