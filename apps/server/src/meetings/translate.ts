@@ -4,6 +4,7 @@ import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   limitApplies,
+  MEETING_LIMITS,
   MEETING_TRANSLATION_MODEL,
   type ChatSettings,
   type MeetingCode,
@@ -26,7 +27,14 @@ import {
   type UsageReport,
 } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
-import { knownMasks, type KnownSecrets } from "../secrets/known.js";
+import {
+  KNOWN_PLACEHOLDER,
+  knownMasks,
+  knownSafeEnd,
+  knownPieceAtStart,
+  TAIL_MIN,
+  type KnownSecrets,
+} from "../secrets/known.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import type { UsageAttempt } from "../usage/store.js";
 import { maskTexts } from "./redact.js";
@@ -91,7 +99,7 @@ export type TranslationLimits = {
   /** Batches tried for a line before it says 번역 실패, and the wait before the next (doubled each time). */
   attempts: number;
   backoffMs: number;
-  /** Batches running on the whole server at once. */
+  /** Batches running on the whole server at once (#300: a provisional call among them — at most one, A3). */
   concurrent: number;
   /** One batch at most this long. */
   batchMs: number;
@@ -151,6 +159,21 @@ export type TranslationHost = {
   get(id: string): MeetingRow | undefined;
   /** The masked lines now (undefined: the meeting is gone). */
   lines(id: string): TranslationLine[] | undefined;
+  /**
+   * #300 (A1): the provisional text as it may be sent now (masked as shown, from where its translation may begin up to
+   * its safe end), with the tail and generation it is of — undefined: none shown.
+   */
+  liveSource?(id: string): LiveSrc | undefined;
+  /**
+   * #300 (RQ2): THE check of the provisional translation — the page's own masking of this moment (the snapshot's cells
+   * in the order shown, `maskReturned`) with the span to send (`p`: a range of the provisional text) and the
+   * translation (`translation`) in their places: `dirty` — masked there, or a known value (whole, cut off, begun at the
+   * end or at the span's end — raw and as each cell is written in JSON) touches them, or the provisional text is not
+   * shown as said; `hold` — only a beginning at the page's end, past them (looked at again later); else `clean`.
+   */
+  fastCheck?(id: string, o: FastCheck): FastAnswer;
+  /** #300 (PR #302 r18): many spans of the provisional text judged on one read of the page (`fastCheck` each). */
+  fastChecks?(id: string, ps: readonly (readonly [number, number])[]): FastAnswer[];
   /** The switch. */
   enabled(): boolean;
   /** The owner's account is active. */
@@ -169,6 +192,13 @@ export type TranslationHost = {
 };
 
 type MeetingRow = typeof meetings.$inferSelect;
+export type FastCheck = { p?: readonly [number, number]; translation?: string };
+export type FastVerdict = "clean" | "hold" | "dirty";
+/**
+ * The host's answer (PR #302 r17): a verdict, or `unread` — the page could not be read (the meeting's state, an
+ * exception): never clean; while a result is adopted, the adoption fails (`liveAdopted` withdraws and stops the call).
+ */
+export type FastAnswer = FastVerdict | "unread";
 
 /** The Claude adapter, Haiku, the connection: everything a batch is sent with. */
 type Access =
@@ -223,6 +253,66 @@ type Job = {
 
 /** An answer received whose write failed (P2): kept with its job (its fingerprint) and only the write tried again. */
 type Unsaved = { job: Job; answer: Map<string, string> | undefined; tries: number; at: number };
+
+/**
+ * #300 (A2): a meeting's provisional translation — display only, never stored: the source last adopted (`prev`), the
+ * prefix of it translated (`covered`) and its translations in order, the agreed prefix still to reach (`want`), the
+ * one call under way. Of one target, pin and boundary (`key`) and one tail generation; anything else withdraws it.
+ */
+/** A provisional text as the translator reads it (`TranslationHost.liveSource`). */
+type LiveSrc = {
+  full: string;
+  from: number;
+  observed: number;
+  held: string;
+  tail: object;
+  gen: number;
+  /** Longer than the page shows (cut there): never translated (PR #302 r5). */
+  cut?: boolean;
+};
+/** Its source: from where its translation may begin (RP3: P's own coordinates — never cut at a safe end). */
+const sourceOf = (src: LiveSrc) => src.full.slice(src.from);
+
+type LiveState = {
+  key: string;
+  tail: object;
+  gen: number;
+  /**
+   * The result adopted before (its whole provisional text, as Whisper gave it — RP3) and the page's judgment of that
+   * moment for each of its sentence ends (P's own coordinates: the span from its first sentence still to send up to
+   * that end — PR #302 r4, r10): a span is sent only where both results' judgments allow it.
+   */
+  prev: { src: LiveSrc; judged: Map<number, { start: number; verdict: FastVerdict }> } | undefined;
+  covered: string;
+  parts: string[];
+  /** How its translations are joined on the page (none for Japanese and Chinese). */
+  sep: string;
+  /** RQ2: kept but not shown — only a beginning of a value at the page's end (looked at again; no call meanwhile). */
+  hold: boolean;
+  want: string;
+  /** Where in `want` its sentences to send begin (after what is covered, and what both results recognized). */
+  wantFrom: number;
+  /** An agreed prefix whose call failed: not asked again until more is agreed. */
+  failed: string;
+  job: LiveJob | undefined;
+};
+
+type LiveJob = {
+  id: string;
+  meetingId: string;
+  abort: AbortController;
+  access: Ok;
+  cred: { base: number | null; authType: "api_key" | "subscription" };
+  state: LiveState;
+  target: MeetingTargetLang;
+  /** The source's translated prefix when it was planned, the agreed prefix it reaches, where its sentences begin. */
+  from: string;
+  want: string;
+  start: number;
+  /** When its answer's stream ended (its session's clean-up after it is not part of the reception delay — A6). */
+  received?: number;
+  done?: Promise<void>;
+};
 
 type Row = typeof meetingTranslations.$inferSelect;
 /** A target boundary (T5): from this line on, this target — on the approval given with it (RA2). */
@@ -320,6 +410,17 @@ function maskSerialized(text: string, registry: KnownSecrets): string {
 }
 
 /**
+ * #300 (RP1): what a fast path sends, field by field — no word masked already, no known value whole or begun (a prefix
+ * of any length at its end), raw and as `JSON.stringify` writes it (a lone surrogate's `\uXXXX` too).
+ */
+export function fieldsClean(fields: readonly string[], registry: KnownSecrets): boolean {
+  const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+  const begun = (t: string) =>
+    knownMasks(t, { all: true, tail: true, registry }).length > 0 || knownSafeEnd(t, registry) < t.length;
+  return fields.every((f) => !f.includes(KNOWN_PLACEHOLDER) && !begun(f) && !begun(esc(f)));
+}
+
+/**
  * The turn exactly as it is sent (r9 P1-1), checked whole — tag and JSON included — with the standard masking: a
  * known value in it masks the fields it came from (in their serialized form) and the turn is made again; still one
  * there (across fields): undefined — the batch is not sent.
@@ -354,6 +455,12 @@ export function readAnswer(text: string): Map<string, string> | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** #300 (A): a line's answer as it may be shown — trimmed, not empty, not out of all proportion to the line (#287's). */
+function answerText(answer: Map<string, string> | undefined, l: TranslationLine): string | undefined {
+  const raw = answer?.get(key(l))?.trim();
+  return raw && raw.length <= Math.max(400, l.text.length * 4 + 200) ? raw : undefined;
 }
 
 /** The fingerprint of what a batch sent (T3): the source language, the target, every line's id, language and masked words. */
@@ -434,12 +541,76 @@ const samePin = (a: Approval, b: Approval) =>
   (a.connectionId ?? null) === (b.connectionId ?? null) &&
   (a.credentialVersion ?? null) === (b.credentialVersion ?? null);
 
+/** Sentence ends (A1): `.?!…` (ASCII and their full-width forms), `。` — and the closing marks that may follow one. */
+const SENTENCE_END = new Set([".", "?", "!", "…", "。", "？", "！", "．"]);
+const CJK_END = new Set(["。", "？", "！", "．"]);
+const CLOSERS = new Set(['"', "'", "”", "’", ")", "）", "」", "』", "】", "]", "》", "〉"]);
+const isBlank = (c: string | undefined) => c !== undefined && /\s/.test(c);
+const isDigit = (c: string | undefined) => c !== undefined && c >= "0" && c <= "9";
+
+/**
+ * #300 (A1): the complete sentences two consecutive adopted results agree on — their common prefix up to its last
+ * sentence end. A full-width end (`。？！`) ends a sentence by itself (Japanese and Chinese run sentences on without a
+ * space); any other one only before a blank — in both, or where one result ends and the other goes on with a blank, or
+ * at the very end of both (never right after a digit there: `3.` may become `3.5`). A `.` before a digit is never one.
+ * "" when there is none.
+ */
+export function agreedSentences(a: string, b: string): string {
+  const ends = sentenceEnds(a, b);
+  return a.slice(0, ends.at(-1) ?? 0);
+}
+
+/** Whether `text` (as it reads now, alone) has a sentence end right at `at` — by `agreedSentences`' rules. */
+export function sentenceEndAt(text: string, at: number): boolean {
+  return at > 0 && at <= text.length && sentenceEnds(text, text).includes(at);
+}
+
+/** Every sentence end (in order) of the common prefix of two texts, by `agreedSentences`' rules. */
+function sentenceEnds(a: string, b: string): number[] {
+  let n = 0;
+  const max = Math.min(a.length, b.length);
+  while (n < max && a.charCodeAt(n) === b.charCodeAt(n)) n++;
+  const cp = a.slice(0, n);
+  const out: number[] = [];
+  const end = (j: number) => {
+    if (out.at(-1) !== j) out.push(j);
+  };
+  for (let i = 0; i < cp.length; i++) {
+    const c = cp[i]!;
+    if (!SENTENCE_END.has(c)) continue;
+    let j = i + 1;
+    while (j < cp.length && (SENTENCE_END.has(cp[j]!) || CLOSERS.has(cp[j]!))) j++;
+    if (CJK_END.has(c)) {
+      end(j);
+      continue;
+    }
+    if (j < cp.length) {
+      if (isBlank(cp[j])) end(j);
+      continue;
+    }
+    // At the common prefix's end: each result ends there or goes on with a blank (`3.` at both ends: maybe `3.5`).
+    const na = j < a.length ? a[j] : undefined;
+    const nb = j < b.length ? b[j] : undefined;
+    if ((na !== undefined && !isBlank(na)) || (nb !== undefined && !isBlank(nb))) continue;
+    if (na === undefined && nb === undefined && c === "." && isDigit(cp[i - 1])) continue;
+    end(j);
+  }
+  return out;
+}
+
 export class MeetingTranslator {
   private readonly limits: TranslationLimits;
   /** Meetings this process translates (made with a target, or given one): a restart forgets them. */
   private readonly active = new Set<string>();
-  /** The batch under way per meeting. */
+  /** The batch under way per meeting (confirmed lines). */
   private readonly jobs = new Map<string, Job>();
+  /** #300 (A2): the provisional translation per recording meeting (display only). */
+  private readonly live = new Map<string, LiveState>();
+  /**
+   * #300 (A3): meetings whose batch is under way or just started, or one that could be sent now but did not start this
+   * pass (no place) — no provisional call of the meeting goes ahead of it.
+   */
+  private readonly pending = new Set<string>();
   /** Per meeting: raised whenever what was sent may no longer be right — a job (or kept answer) of an older one is dropped. */
   private readonly gens = new Map<string, number>();
   /**
@@ -886,6 +1057,7 @@ export class MeetingTranslator {
   /** Not translated any more here: its batch stopped, its answer (kept or coming) never stored. Halts stay. */
   drop(meetingId: string, code?: MeetingCode): void {
     this.stopJob(meetingId, code);
+    this.liveReset(meetingId);
     this.gens.delete(meetingId);
     this.unsaved.delete(meetingId);
     this.sent.delete(meetingId);
@@ -897,7 +1069,13 @@ export class MeetingTranslator {
 
   /** Everything stopped (the switch off): no meeting is translated any more by this process. */
   dropAll(): void {
-    for (const id of new Set([...this.active, ...this.jobs.keys(), ...this.unsaved.keys()])) this.drop(id);
+    for (const id of new Set([
+      ...this.active,
+      ...this.jobs.keys(),
+      ...this.unsaved.keys(),
+      ...this.live.keys(),
+    ]))
+      this.drop(id);
   }
 
   private stopJob(meetingId: string, code?: MeetingCode, invalidated = false): void {
@@ -938,6 +1116,9 @@ export class MeetingTranslator {
         this.count(u.job, -1);
         this.unsaved.delete(id);
       }
+    // #300 (A2): every provisional translation withdrawn at once, its call stopped (a translated phrase may hold the
+    // new value in another form — masking what it says is not enough).
+    for (const id of [...this.live.keys()]) this.liveReset(id);
   }
 
   /** Meetings that have stored translations (a registration masks each of them whole). */
@@ -1174,6 +1355,43 @@ export class MeetingTranslator {
     return out;
   }
 
+  /**
+   * #300 (A4, PR #302 r5–r7, r11): what the provisional translation waits for — a translation still to come before it:
+   * of a confirmed line (`confirmed` — not shown till it is final: a stored translation, its approval revoked, its tries
+   * used up with no call under way), or only of a held line (`held` — its translation comes once it is confirmed). None:
+   * every line before it final.
+   */
+  private waiting(m: MeetingRow, lines: readonly TranslationLine[]): "confirmed" | "held" | undefined {
+    const id = m.conversationId;
+    const targets = this.targets(id);
+    const rows = new Map(this.rows(id).map((r) => [rowKey(r), r]));
+    const busy = new Set<string>();
+    for (const j of [this.jobs.get(id), this.unsaved.get(id)?.job])
+      for (const l of j?.plan.lines ?? []) busy.add(key(l));
+    let held = false;
+    for (const [i, l] of lines.entries()) {
+      const b = this.boundaryOf(targets, l);
+      const target = b?.targetLang;
+      if (!b || !target || l.lang === target || b.revoked) continue;
+      if (!l.released) {
+        held = true;
+        continue;
+      }
+      const r = rows.get(key(l));
+      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
+      if (ok && r.status === "done" && r.text !== null) continue;
+      if (busy.has(key(l)) || this.tries(id, this.triesKey(lines, i, b), r, ok).n < this.limits.attempts)
+        return "confirmed";
+    }
+    return held ? "held" : undefined;
+  }
+
+  /** #300: the provisional text the provisional translation reads — none while it is cut on the page. */
+  private liveSrc(id: string): LiveSrc | undefined {
+    const src = this.host.liveSource?.(id);
+    return src && !src.cut ? src : undefined;
+  }
+
   // ---- the work ----
 
   /**
@@ -1189,6 +1407,7 @@ export class MeetingTranslator {
       this.dropAll();
       return;
     }
+    this.pending.clear();
     for (const id of [...this.active]) {
       try {
         this.stepOne(id);
@@ -1200,6 +1419,22 @@ export class MeetingTranslator {
         });
       }
     }
+    // #300 (A3): the provisional translation after every confirmed batch was given its place.
+    try {
+      this.liveStep();
+    } catch (e) {
+      logEvent(this.host.log, "warn", "meeting.translation_failed", {
+        meetingCode: "meeting_translation_failed",
+        err: e,
+      });
+    }
+  }
+
+  /** Batches running on the whole server (the meetings' batches and provisional calls). */
+  private busy(): number {
+    let n = this.jobs.size;
+    for (const st of this.live.values()) if (st.job) n++;
+    return n;
   }
 
   /** A job's own verdict: active, sendable, on its approval and with the model and effort it was started with. */
@@ -1222,15 +1457,22 @@ export class MeetingTranslator {
     if (job) {
       const j = this.jobVerdict(m, job, true);
       if (j !== "ok") this.stopJob(id, "meeting_translation_unavailable", true);
+      // #300 (A3): its batch under way, and what it sends next — before any provisional call of the meeting.
+      else this.pending.add(id);
       return;
     }
     const v = this.evaluate(m, { apply: true });
     if (v.state !== "active") return this.drop(id);
     const kept = this.unsaved.get(id);
-    if (kept) return this.saveAgain(id, kept);
+    if (kept) {
+      this.saveAgain(id, kept);
+      // #300 (A3, PR #302 r11, r12): the rest of its confirmed work goes on the next pass — no provisional call of the
+      // meeting before it.
+      this.pending.add(id);
+      return;
+    }
     const state = `${m.status}:${m.transcriptVersion}:${m.targetLang ?? ""}:${m.translationConnectionId ?? ""}`;
     if (this.idleAt.get(id) === state) return;
-    if (this.jobs.size >= this.limits.concurrent) return;
     const lines = this.host.lines(id);
     if (!lines) return this.drop(id);
     const { plan, waiting } = this.plan(m, lines, v);
@@ -1243,7 +1485,13 @@ export class MeetingTranslator {
       this.idleAt.set(id, state);
       return;
     }
+    // #300 (A3): no place on the server now — pending: no provisional call goes before it.
+    if (this.busy() >= this.limits.concurrent) {
+      this.pending.add(id);
+      return;
+    }
     this.launch(m, plan.access, plan);
+    this.pending.add(id);
   }
 
   private saveAgain(id: string, u: Unsaved): void {
@@ -1534,13 +1782,32 @@ export class MeetingTranslator {
     );
   }
 
+  /** #300 (P3): one `meeting.translation_live` per call, whichever way it ended (an exception too). */
+  private logLive(
+    meetingId: string,
+    kind: "provisional",
+    code: MeetingCode | null,
+    count: number,
+    started: number,
+    ended?: number,
+  ): void {
+    logEvent(this.host.log, code ? "warn" : "info", "meeting.translation_live", {
+      conversationId: meetingId,
+      meetingLive: kind,
+      count: code ? 0 : count,
+      durationMs: (ended ?? this.host.now()) - started,
+      ...(code ? { meetingCode: code } : {}),
+    });
+  }
+
   /**
    * The runtime answered a usage limit: not a failed try. Its scope and absolute end are computed once by the common
    * rule (RA7) and held for that connection and credential (RB1), then recorded (tried again while the credential is
    * the same).
    */
-  private limitReached(job: Job, info: LimitInfo): void {
-    this.count(job, -1);
+  private limitReached(job: Job | LiveJob, info: LimitInfo): void {
+    // #300 (A3): a provisional call's limit is the connection's too (shared) — it counts no try of any line.
+    if ("plan" in job) this.count(job, -1);
     const conn = job.access.connectionId;
     const now = this.host.now();
     // r9 P2-1: answered for the key it was sent with — that key replaced since, the limit is not the new one's.
@@ -1743,32 +2010,537 @@ export class MeetingTranslator {
     return { done, failed };
   }
 
+  // ---- #300 (A): the provisional translation (display only, never stored) ----
+
+  /**
+   * Where a meeting's provisional translation may go now (A1, A5): active (RF2) on its pin, a target that is not the
+   * stated source language (`auto`: allowed), the latest boundary of that target and pin not revoked — with the key it
+   * is kept under (a change of any of them withdraws it).
+   */
+  private liveContext(
+    m: MeetingRow,
+  ): { key: string; target: MeetingTargetLang; verdict: Extract<Verdict, { state: "active" }> } | undefined {
+    if (m.targetLang === null || !m.translationPinned) return undefined;
+    if (m.sourceLang !== "auto" && m.sourceLang === m.targetLang) return undefined;
+    const v = this.evaluate(m, { apply: false });
+    if (v.state !== "active") return undefined;
+    const b = this.targets(m.conversationId).at(-1);
+    if (!b || b.revoked || b.targetLang !== m.targetLang || !samePin(b, v.approval)) return undefined;
+    return {
+      key: `${m.targetLang}|${b.fromSeq}.${b.fromIndex}|${b.connectionId ?? ""}|${b.credentialVersion ?? ""}`,
+      target: m.targetLang,
+      verdict: v,
+    };
+  }
+
+  /**
+   * An adopted provisional result (A1, A2 — never a second read of the same one): its source compared with the one
+   * adopted before; the complete sentences both agree on, past what is translated already, are what to translate next.
+   * A source that no longer begins with what was translated (an earlier sentence changed, the window moved) withdraws
+   * the translation; another target, pin, boundary or tail generation starts over.
+   */
+  liveAdopted(meetingId: string): void {
+    try {
+      this.liveAdopt(meetingId);
+    } catch (e) {
+      // An adopted result that could not be judged (a read failed): what was translated is no longer known to hold —
+      // its answer withdrawn and a call under way stopped (PR #302 r15); the next adopted result starts over.
+      this.liveReset(meetingId);
+      throw e;
+    }
+  }
+
+  private liveAdopt(meetingId: string): void {
+    if (this.closed) return;
+    // The result before is this one's pair only once this one is judged: taken out before anything is read, so a
+    // failure on the way (the meeting, its targets, its source or its page unread) leaves none — the next adopted
+    // result starts a new pair (PR #302 r13, r14: never two results apart agreed on).
+    const was = this.live.get(meetingId);
+    const kept = was?.prev;
+    if (was) {
+      was.prev = undefined;
+      was.want = "";
+    }
+    const m = this.host.get(meetingId);
+    const ctx = m && this.liveContext(m);
+    const src = ctx ? this.liveSrc(meetingId) : undefined;
+    if (!ctx || !src) return this.liveReset(meetingId);
+    let st = this.live.get(meetingId);
+    if (!st || st.key !== ctx.key || st.tail !== src.tail || st.gen !== src.gen) {
+      this.liveReset(meetingId);
+      st = {
+        key: ctx.key,
+        tail: src.tail,
+        gen: src.gen,
+        prev: undefined,
+        covered: "",
+        parts: [],
+        sep: ctx.target === "ja" || ctx.target === "zh" ? "" : " ",
+        hold: false,
+        want: "",
+        wantFrom: 0,
+        failed: "",
+        job: undefined,
+      };
+      this.live.set(meetingId, st);
+    }
+    // What is translated, and what a call under way reaches, must still be in the source and still end a sentence
+    // there (a sentence end the ASR took back — `예시. 다음` → `예시.한국` — withdraws it).
+    const text = sourceOf(src);
+    const prev = st === was ? kept : undefined;
+    const holds = (prefix: string) => !prefix || this.liveHolds(src, prefix);
+    if (!holds(st.covered)) this.liveWithdraw(meetingId, st);
+    if (st.job && !holds(st.job.want)) this.liveStop(st);
+    // The translation shown judged again on the page of this moment (RQ2 — not left for a read to find).
+    if (st.parts.length) this.liveJudge(meetingId, st, src, undefined, true);
+    // RQ2: this result's sentence spans judged on the page of its moment (the page's own masking) and kept with it —
+    // a span is sent only where both results' judgments allow it (PR #302 r10); judged again right before the call.
+    const begin = (b: number) => {
+      while (b < src.full.length && /\s/.test(src.full[b]!)) b++;
+      return b;
+    };
+    const ownEnds = sentenceEnds(src.full, src.full);
+    const ownAfter = Math.max(src.from + st.covered.length, src.from, src.observed);
+    const ownStart = [0, ...ownEnds].map(begin).find((b) => b >= ownAfter);
+    const own = ownStart === undefined ? [] : ownEnds.filter((e) => e > ownStart);
+    const agree = !!prev;
+    // The sentences on the whole provisional text (P's own coordinates, PR #302 r7): sent from the first one that
+    // begins where both results recognized the words themselves and after both results' approval start (PR #302 r8),
+    // and after what is covered — never the tail of a sentence begun before (a line kept on screen from an older
+    // window, or before the source).
+    const all = agree ? sentenceEnds(prev.src.full, src.full) : [];
+    const after = Math.max(
+      src.from + st.covered.length,
+      src.from,
+      prev?.src.from ?? 0,
+      prev?.src.observed ?? 0,
+      src.observed,
+    );
+    // A sentence begins after an agreed end and the blanks after it (or at P's start).
+    const first = [0, ...all].map(begin).find((b) => b >= after);
+    const start = first === undefined ? text.length : first - src.from;
+    // The last agreed sentence end whose span may be sent (an earlier one when a later may not).
+    const ends = all.map((e) => e - src.from).filter((e) => e > start);
+    const safe = knownSafeEnd(src.held + src.full, this.host.registry) - src.held.length - src.from;
+    // The spans worth judging on the page: each that passes everything else — the result before allowed it at its
+    // moment, from no later a start (a narrower one is no less clean); a wider one (its start moved back since — a
+    // commit) waits for the next adoption (PR #302 r11).
+    const sendable = ends.filter((end) => {
+      const field = text.slice(start, end).trim();
+      if (!field || !text.startsWith(st.covered) || end > safe) return false;
+      if (!fieldsClean([field], this.host.registry)) return false;
+      const before = prev?.judged.get(src.from + end);
+      return before?.verdict === "clean" && before.start <= src.from + start;
+    });
+    // All of them — this result's own sentence spans (kept for the next) and those — on one read of the page (PR #302
+    // r18); a page it cannot read fails the adoption.
+    const vs = this.fastMany(
+      meetingId,
+      [
+        ...own.map((e) => [ownStart!, e] as const),
+        ...sendable.map((end) => [src.from + start, src.from + end] as const),
+      ],
+      true,
+    );
+    const judged = new Map<number, { start: number; verdict: FastVerdict }>();
+    own.forEach((e, k) => judged.set(e, { start: ownStart!, verdict: vs[k]! }));
+    const now = new Map(sendable.map((end, k) => [end, vs[own.length + k]!]));
+    st.prev = { src, judged };
+    st.want = "";
+    for (let k = ends.length - 1; k >= 0; k--) {
+      const end = ends[k]!;
+      const v = now.get(end);
+      if (v === undefined) continue;
+      // Only a beginning of a value at the page's end, past it: not now (an earlier end would wait the same).
+      if (v === "hold") break;
+      if (v === "dirty") continue;
+      st.want = text.slice(0, end);
+      st.wantFrom = start;
+      break;
+    }
+    // A failed prefix is not asked again — only that same content (PR #302 r1).
+    if (st.failed && st.want !== st.failed) st.failed = "";
+    // Asked at once (a pass: the meetings' batches are given their places first — A3), not at the next tick.
+    if (st.want.length > Math.max(st.wantFrom, st.covered.length) && st.want !== st.failed && !st.job)
+      this.step();
+  }
+
+  /**
+   * A confirmed commit (A2, RT1): the provisional translation is withdrawn (its call stopped) — what it translated is
+   * on its way to confirmed lines. The source last adopted stays the one the next adopted result is compared with
+   * (consecutive results — a commit is none).
+   */
+  liveCommitted(meetingId: string): void {
+    const st = this.live.get(meetingId);
+    if (st) this.liveWithdraw(meetingId, st);
+  }
+
+  /**
+   * RQ2: the translation shown discarded for good — a known value touches it or what it was sent of: its call stopped,
+   * what it covered never sent or shown again without a new call (the confirmed lines bring their own translations).
+   */
+  private liveDiscard(meetingId: string, st: LiveState): void {
+    this.liveStop(st);
+    const had = st.parts.length > 0;
+    st.parts = [];
+    st.want = "";
+    st.hold = false;
+    if (had) this.host.changed(meetingId);
+  }
+
+  /**
+   * RQ2: the translation (`shown`, else the one kept) on the page of this moment — the page's own masking with it in
+   * its slot and what it was sent of (the covered words): `dirty` — discarded for good; `hold` — kept, not shown, no
+   * call meanwhile; `clean` — may be shown.
+   */
+  private liveJudge(
+    meetingId: string,
+    st: LiveState,
+    src: LiveSrc,
+    shown?: string,
+    adopting = false,
+  ): "clean" | "hold" | "dirty" {
+    const translation = shown ?? st.parts.join(st.sep);
+    const v = this.fast(meetingId, { p: [src.from, src.from + st.covered.length], translation }, adopting);
+    if (v === "dirty") this.liveDiscard(meetingId, st);
+    else st.hold = v === "hold";
+    return v;
+  }
+
+  /**
+   * The host's page check (`fastCheck`): a page it could not read is never clean — `dirty` (nothing sent or shown),
+   * and while a result is adopted, the adoption fails (thrown: `liveAdopted` resets — PR #302 r17).
+   */
+  /** `fast` for many spans on one read of the page (an adoption's sentence spans — PR #302 r18). */
+  private fastMany(
+    meetingId: string,
+    ps: readonly (readonly [number, number])[],
+    adopting = false,
+  ): FastVerdict[] {
+    // Each span once (PR #302 r19: two results agreeing on the same sentences ask about the same spans twice).
+    const key = ([a, b]: readonly [number, number]) => `${a}:${b}`;
+    const at = new Map<string, number>();
+    const once: (readonly [number, number])[] = [];
+    for (const p of ps)
+      if (!at.has(key(p))) {
+        at.set(key(p), once.length);
+        once.push(p);
+      }
+    const vs = this.host.fastChecks
+      ? this.host.fastChecks(meetingId, once)
+      : once.map((p) => this.host.fastCheck?.(meetingId, { p }) ?? "clean");
+    if (vs.length !== once.length || vs.includes("unread")) {
+      if (adopting) throw new Error("meeting page unread");
+      return ps.map(() => "dirty");
+    }
+    return ps.map((p) => vs[at.get(key(p))!] as FastVerdict);
+  }
+
+  private fast(meetingId: string, o: FastCheck, adopting = false): FastVerdict {
+    const v = this.host.fastCheck?.(meetingId, o) ?? "clean";
+    if (v !== "unread") return v;
+    if (adopting) throw new Error("meeting page unread");
+    return "dirty";
+  }
+
+  /** The translation shown withdrawn (its call stopped); the agreement goes on from the source. */
+  private liveWithdraw(meetingId: string, st: LiveState): void {
+    this.liveStop(st);
+    const had = st.parts.length > 0;
+    st.covered = "";
+    st.hold = false;
+    st.parts = [];
+    st.want = "";
+    st.wantFrom = 0;
+    st.failed = "";
+    if (had) this.host.changed(meetingId);
+  }
+
+  private liveStop(st: LiveState): void {
+    const job = st.job;
+    if (!job) return;
+    st.job = undefined;
+    if (!job.abort.signal.aborted) job.abort.abort();
+  }
+
+  /**
+   * A meeting's provisional translation gone (A2: a commit, the tail reset or dropped, a registration, the target or its
+   * pin changed, the translation dropped) — its call stopped, its answer never shown. Synchronous; never throws.
+   */
+  liveReset(meetingId: string): void {
+    const st = this.live.get(meetingId);
+    if (!st) return;
+    this.live.delete(meetingId);
+    this.liveStop(st);
+    if (st.parts.length) this.host.changed(meetingId);
+  }
+
+  /**
+   * The provisional translation to show beside a snapshot's provisional text (A4) — its source read at that very
+   * snapshot: of the same tail generation, still beginning with what was translated, the translation still allowed
+   * (RF2, the same key). Undefined: none.
+   */
+  liveShown(meetingId: string, tail: object): string | undefined {
+    const st = this.live.get(meetingId);
+    const src = this.liveSrc(meetingId);
+    if (!st?.parts.length || !src || st.tail !== tail || src.tail !== tail || st.gen !== src.gen)
+      return undefined;
+    const m = this.host.get(meetingId);
+    const ctx = m && this.liveContext(m);
+    if (!ctx || ctx.key !== st.key) return undefined;
+    const shown = st.parts.join(st.sep);
+    // While what it translated still reads the same — else withdrawn; longer than the page shows (never cut there):
+    // discarded, what it covered not asked again.
+    if (!this.liveHolds(src, st.covered)) {
+      this.liveWithdraw(meetingId, st);
+      return undefined;
+    }
+    if (shown.length > MEETING_LIMITS.segmentChars) {
+      this.liveDiscard(meetingId, st);
+      return undefined;
+    }
+    // RQ2: and the page of this moment, this translation in its slot — dirty: discarded; only a beginning at the
+    // page's end: kept, not shown. In order (PR #302 r6): shown only once every line before it has its final
+    // translation — else it waits.
+    if (this.liveJudge(meetingId, st, src, shown) !== "clean") return undefined;
+    // In order: a confirmed line's translation still to come — not shown yet. Only a held line's (it comes once the
+    // line is confirmed, a commit that withdraws this first): shown unless it begins with a piece of a known value
+    // (TAIL_MIN on, in any form the scan reads — that translation may make the value with it, whole or cut off: PR #302
+    // r11, r12) — then kept hidden till it is final.
+    const wait = this.waiting(m!, this.host.lines(meetingId) ?? []);
+    if (wait === "confirmed") return undefined;
+    if (wait === "held" && (encodedStart(shown) || knownPieceAtStart(shown, this.host.registry)))
+      return undefined;
+    return shown;
+  }
+
+  /** What was agreed reads the same at the start of the source now (P's own coordinates) and still ends a sentence. */
+  private liveHolds(src: LiveSrc, prefix: string): boolean {
+    const text = sourceOf(src);
+    return text.slice(0, prefix.length) === prefix && sentenceEndAt(text, prefix.length);
+  }
+
+  /**
+   * A3: one provisional call on the whole server at most, only where the meetings' batches left a place (they
+   * are given theirs first, every pass), never for a meeting whose confirmed work waits, sendable now (RF2) on its pin.
+   */
+  private liveStep(): void {
+    if (this.closed) return;
+    for (const st of this.live.values()) if (st.job) return;
+    if (this.busy() >= this.limits.concurrent) return;
+    for (const [id, st] of [...this.live]) {
+      if (st.want.length <= Math.max(st.wantFrom, st.covered.length) || st.want === st.failed || st.hold)
+        continue;
+      // Confirmed or early work of this meeting that could go now but did not start this pass (PR #302 r1): first.
+      if (this.pending.has(id) || this.unsaved.has(id)) continue;
+      const m = this.host.get(id);
+      const ctx = m && this.liveContext(m);
+      if (!m || !ctx || ctx.key !== st.key) {
+        this.liveReset(id);
+        continue;
+      }
+      if (!ctx.verdict.access.ok) continue;
+      this.liveLaunch(m, st, ctx.verdict.access, ctx.target);
+      return;
+    }
+  }
+
+  private liveLaunch(m: MeetingRow, st: LiveState, access: Ok, target: MeetingTargetLang): void {
+    const job: LiveJob = {
+      id: crypto.randomUUID(),
+      meetingId: m.conversationId,
+      abort: new AbortController(),
+      access,
+      cred: {
+        base: this.baseOf(access.connectionId),
+        authType: (access.connectionId && this.deps.credential?.(access.connectionId)?.authType) || "api_key",
+      },
+      state: st,
+      target,
+      from: st.covered,
+      want: st.want,
+      start: Math.max(st.wantFrom, st.covered.length),
+    };
+    st.job = job;
+    const started = this.host.now();
+    // One `meeting.translation_live` per call at its answer's receipt (RQ2 — the reception delay), whichever way it
+    // ended (P3 of PR #302 r2: an exception too).
+    job.done = this.liveRun(job, m.ownerId, m.sourceLang)
+      .then((code) => this.logLive(job.meetingId, "provisional", code, 1, started, job.received))
+      .catch((e: unknown) => {
+        logEvent(this.host.log, "warn", "meeting.translation_failed", {
+          conversationId: job.meetingId,
+          meetingCode: "meeting_translation_failed",
+          err: e,
+        });
+        this.logLive(job.meetingId, "provisional", "meeting_translation_failed", 0, started, job.received);
+      })
+      .finally(() => {
+        if (st.job === job) st.job = undefined;
+      });
+  }
+
+  /** The call is still the meeting's: not stopped, its state the meeting's and its own. */
+  private liveCurrent(job: LiveJob): boolean {
+    return (
+      !this.closed &&
+      !job.abort.signal.aborted &&
+      this.live.get(job.meetingId) === job.state &&
+      job.state.job === job &&
+      job.state.covered === job.from
+    );
+  }
+
+  /**
+   * Its check now (RF2): still the meeting's call, the same key (target, pin, boundary), sendable, on the connection,
+   * model and effort it began with; and its source read again — of the same tail generation and still beginning with
+   * the agreed prefix it reaches. The text to send (only the new sentences — no context, A1), or undefined.
+   */
+  private liveInput(job: LiveJob, send = true): { m: MeetingRow; text: string } | "hold" | undefined {
+    if (!this.liveCurrent(job)) return undefined;
+    const m = this.host.get(job.meetingId);
+    const ctx = m && this.liveContext(m);
+    if (!m || !ctx || ctx.key !== job.state.key) return undefined;
+    // RF2 judged with the effort it was given: "not now" (a policy, a permission, a limit — that effort not allowed
+    // for a while) at its send is not a failure — sent again later, with the effort allowed then (PR #302 r11, r12).
+    const now = this.evaluate(m, { apply: false, effort: job.access.effort });
+    if (now.state !== "active") return undefined;
+    if (!now.access.ok) return send ? "hold" : undefined;
+    const a = now.access;
+    if ((a.connectionId ?? null) !== (job.access.connectionId ?? null)) return undefined;
+    if (a.model !== job.access.model) return undefined;
+    if (a.effort !== job.access.effort) return send ? "hold" : undefined;
+    const src = this.liveSrc(job.meetingId);
+    if (!src || src.tail !== job.state.tail || src.gen !== job.state.gen) return undefined;
+    // The agreed span in P's own coordinates: the same words up to its end, still a sentence end, before the safe end,
+    // its field clean, and the page's own masking clean on it (RQ2 — only a beginning at the page's end: not now).
+    const text = job.want.slice(job.start).trim();
+    if (!text || !this.liveHolds(src, job.want)) return undefined;
+    // At its answer's receipt: only that it is still the same — the page is judged by `liveJudge` (RQ2: a hold keeps it).
+    if (!send) return { m, text };
+    if (!fieldsClean([text], this.host.registry)) return undefined;
+    const safe = knownSafeEnd(src.held + src.full, this.host.registry) - src.held.length - src.from;
+    if (job.want.length > safe) return undefined;
+    const p = [src.from + job.start, src.from + job.want.length] as const;
+    const v = this.fast(job.meetingId, { p });
+    // Only a beginning of a value at the page's end, past it: not now — not a failure (PR #302 r10).
+    if (v !== "clean") return v === "hold" ? "hold" : undefined;
+    return { m, text };
+  }
+
+  /** One provisional call; its end's fixed code (null: shown) — logged once by `liveLaunch`. */
+  private async liveRun(
+    job: LiveJob,
+    ownerId: string,
+    source: MeetingSourceLang,
+  ): Promise<MeetingCode | null> {
+    const line = (text: string): TranslationLine => ({ seq: 0, index: 0, text, released: true, lang: null });
+    let sent: string | undefined;
+    let held = false;
+    const out = await oneShot(
+      {
+        runId: `meeting-translation:${job.id}`,
+        userId: ownerId,
+        conversationId: job.meetingId,
+        access: job.access,
+        ms: this.limits.batchMs,
+        signal: job.abort.signal,
+        ended: () => {
+          job.received = this.host.now();
+        },
+        // After the session opened (P0): the check and the source read again — the same agreed sentences, or nothing
+        // is sent; the turn exactly as sent, checked whole.
+        text: () => {
+          const input = this.liveInput(job);
+          if (input === "hold") held = true;
+          if (!input || input === "hold") return undefined;
+          const turn = safeTranslationTurn(
+            { source, target: job.target, context: [], lines: [line(input.text)] },
+            this.host.registry,
+          );
+          if (turn !== undefined) sent = input.text;
+          return turn;
+        },
+      },
+      { usage: this.deps.usage, forgetSession: this.deps.forgetSession, log: this.host.log },
+    );
+    if (out.ended === "limited") {
+      this.limitReached(job, out.limit ?? {});
+      return "meeting_translation_limited";
+    }
+    // Nothing sent (its check or its source no longer allowed it, the runtime not started): that same content is not
+    // asked again — never a session opened again and again for the same sentences.
+    if (sent === undefined) {
+      // Held at its send (only a beginning at the page's end, or RF2 "not now"): the same sentences go again with the
+      // next clean adoption (PR #302 r10, r11) — never marked failed.
+      if (this.liveCurrent(job)) {
+        if (held) job.state.want = "";
+        else job.state.failed = job.want;
+      }
+      return "meeting_translation_unavailable";
+    }
+    if (out.ended === "aborted") return "meeting_translation_failed";
+    const text = out.ended === "done" ? answerText(readAnswer(out.text), line(sent)) : undefined;
+    // Shown only while nothing changed meanwhile (A2): its call, its key and pin, the agreed prefix still in the source.
+    const still = this.liveInput(job, false);
+    if (text === undefined || !still || still === "hold") {
+      if (this.liveCurrent(job)) job.state.failed = job.want;
+      return "meeting_translation_failed";
+    }
+    const st = job.state;
+    st.job = undefined;
+    st.covered = job.want;
+    // Longer than the page shows with what is shown before it: not shown — discarded, what it covered not asked again.
+    const all = [...st.parts, text].join(st.sep);
+    if (all.length > MEETING_LIMITS.segmentChars) {
+      this.liveDiscard(job.meetingId, st);
+      return "meeting_translation_failed";
+    }
+    // RQ2: the page of this moment with it in its slot — dirty: discarded (what it covered not asked again); only a
+    // beginning at the page's end: kept, not shown yet.
+    const src = this.liveSrc(job.meetingId)!;
+    if (this.liveJudge(job.meetingId, st, src, all) === "dirty") return "meeting_translation_failed";
+    st.parts = [...st.parts, text];
+    this.host.changed(job.meetingId);
+    return null;
+  }
+
+  /** Every job's end (the meetings' batches, provisional calls). */
+  private dones(): Promise<void>[] {
+    const out: Promise<void>[] = [];
+    for (const j of this.jobs.values()) if (j.done) out.push(j.done);
+    for (const st of this.live.values()) if (st.job?.done) out.push(st.job.done);
+    return out;
+  }
+
   async idle(): Promise<void> {
     for (let i = 0; i < 1000; i++) {
       this.step();
-      const running = [...this.jobs.values()].map((j) => j.done);
+      const running = this.dones();
       if (!running.length) return;
       await Promise.all(running);
     }
   }
 
   running(): number {
-    return this.jobs.size;
+    return this.busy();
   }
 
+  /** What is kept per meeting (tests): `unsaved` counts the provisional translations too. */
   tracked(): { active: number; gens: number; jobs: number; unsaved: number } {
     return {
       active: this.active.size,
       gens: this.gens.size,
-      jobs: this.jobs.size,
-      unsaved: this.unsaved.size,
+      jobs: this.busy(),
+      unsaved: this.unsaved.size + this.live.size,
     };
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    const running = [...this.jobs.values()].map((j) => j.done);
+    const running = this.dones();
     for (const id of [...this.jobs.keys()]) this.stopJob(id);
+    for (const id of [...this.live.keys()]) this.liveReset(id);
     this.active.clear();
     this.unsaved.clear();
     await Promise.race([Promise.all(running), new Promise((r) => setTimeout(r, 3000).unref())]);
@@ -1779,6 +2551,104 @@ export class MeetingTranslator {
  * What a read returns (RB4, RC2), masked the one standard way: its texts in the order they are shown (each line's
  * words, then its translation) joined, `knownMasks` once over it, the ranges mapped back to each text.
  */
+/**
+ * #300 (RQ2): the page's cells in the order shown, with what is sent or shown marked (`marks`: a range
+ * of a cell) — raw and as each cell is written in JSON, joined: `dirty` — a masked word in a marked range, a known
+ * value (whole, cut off from 8 characters on, or begun at the end — any length) touching one, or one begun where the
+ * marks end (the page cut there); `hold` — only a beginning at the page's end, past every mark; else `clean`.
+ */
+/**
+ * #300 (PR #302 r15, user decision): an answer whose first `TAIL_MIN` code units are all of an encoding's alphabet
+ * (hex, base64 of both kinds, percent bytes, escapes) — after held lines only, it stays hidden without the exact check
+ * (`knownPieceAtStart`): their translation still to come may end inside a value written that way, which the confirmed
+ * masking would hide with the answer's start. Rarer forms of a split at the line boundary — #297.
+ */
+export function encodedStart(text: string): boolean {
+  return text.length >= TAIL_MIN && /^[A-Za-z0-9+/=_\-%\\{}]+$/.test(text.slice(0, TAIL_MIN));
+}
+
+/**
+ * The page's cells prepared once for many `judgePrepared` (PR #302 r18: every sentence span of an adoption judged on
+ * one read): per form (as it is, and each cell as JSON writes it), the joined text, where each cell begins, the
+ * standard masking's ranges over it and its safe end.
+ */
+export type PreparedCells = {
+  texts: readonly string[];
+  registry: KnownSecrets;
+  forms: {
+    form: (t: string) => string;
+    joined: string;
+    at: number[];
+    hits: [number, number][];
+    end: number;
+  }[];
+};
+
+export function prepareCells(texts: readonly string[], registry: KnownSecrets): PreparedCells {
+  const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+  return {
+    texts,
+    registry,
+    forms: [(t: string) => t, esc].map((form) => {
+      let joined = "";
+      const at: number[] = [];
+      for (const t of texts) {
+        at.push(joined.length);
+        joined += form(t);
+      }
+      at.push(joined.length);
+      return {
+        form,
+        joined,
+        at,
+        hits: knownMasks(joined, { all: true, tail: true, registry }),
+        end: knownSafeEnd(joined, registry),
+      };
+    }),
+  };
+}
+
+export function judgeCells(
+  texts: readonly string[],
+  marks: readonly (readonly [number, number] | undefined)[],
+  registry: KnownSecrets,
+): FastVerdict {
+  return judgePrepared(prepareCells(texts, registry), marks);
+}
+
+export function judgePrepared(
+  prepared: PreparedCells,
+  marks: readonly (readonly [number, number] | undefined)[],
+): FastVerdict {
+  const { texts, registry } = prepared;
+  let hold = false;
+  // The cells right beside what is marked (not marked themselves): a match touching one is dirty too — the held words
+  // before the provisional text may complete a value with the translation before them (PR #302 r14).
+  const beside = new Set<number>();
+  for (const [i, mk] of marks.entries())
+    if (mk) for (const n of [i - 1, i + 1]) if (n >= 0 && n < texts.length && !marks[n]) beside.add(n);
+  for (const { form, joined, at, hits, end } of prepared.forms) {
+    const spans: [number, number][] = [];
+    const near: [number, number][] = [];
+    for (const i of beside) near.push([at[i]!, at[i + 1]!]);
+    for (const [i, mk] of marks.entries()) {
+      if (!mk) continue;
+      const t = texts[i]!;
+      if (t.slice(mk[0], mk[1]).includes(KNOWN_PLACEHOLDER)) return "dirty";
+      spans.push([at[i]! + form(t.slice(0, mk[0])).length, at[i]! + form(t.slice(0, mk[1])).length]);
+    }
+    if (hits.some(([a, b]) => [...spans, ...near].some(([x, y]) => a < y && x < b))) return "dirty";
+    // A beginning of a value ending where what is marked ends (what is sent — the page may go on after it, PR #302 r9).
+    const last = Math.max(0, ...spans.map(([, y]) => y));
+    if (last > 0 && knownSafeEnd(joined.slice(0, last), registry) < last) return "dirty";
+    if (end < joined.length) {
+      if (spans.some(([, y]) => end < y)) return "dirty";
+      hold = true;
+    }
+  }
+  return hold ? "hold" : "clean";
+}
+
 export function maskReturned(texts: readonly string[], registry: KnownSecrets): string[] {
   return maskTranslationTexts(texts, registry);
 }
@@ -1807,6 +2677,8 @@ type ShotSpec = {
   signal: AbortSignal;
   /** The turn's text, read right before it is sent — undefined: nothing is sent. */
   text: () => string | undefined;
+  /** #300 (A6): told when the answer's stream ended, before the session's clean-up. */
+  ended?: () => void;
 };
 type ShotEnd = "done" | "aborted" | "timeout" | "failed" | "limited";
 
@@ -1942,6 +2814,7 @@ async function oneShot(
         });
     });
   const first = await Promise.race([work, stoppedNow]);
+  spec.ended?.();
   if (first === "stopped") return { ended: ended!, text: "", ...(limit ? { limit } : {}) };
   await Promise.race([cleanup, stoppedNow, new Promise<void>((r) => setTimeout(r, 3000).unref())]);
   return first;

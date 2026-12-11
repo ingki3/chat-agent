@@ -521,7 +521,7 @@ export function panelProvisional(
   own: boolean,
   v: Pick<MeetingView, "status"> | undefined,
   mine: Pick<RecorderState, "phase"> | null,
-): { text: string; off: boolean } {
+): { text: string; off: boolean; translation?: string } {
   const p = stream?.p ?? null;
   return shownProvisional(p && !own ? { text: "", ...(p.off ? { off: true } : {}) } : p, v, mine);
 }
@@ -535,11 +535,16 @@ export function shownProvisional(
   p: MeetingProvisional | null,
   v: Pick<MeetingView, "status"> | undefined,
   mine: Pick<RecorderState, "phase"> | null,
-): { text: string; off: boolean } {
+): { text: string; off: boolean; translation?: string } {
   const none = { text: "", off: false };
   if (!p || v?.status !== "recording") return none;
   if (mine && mine.phase !== "recording") return none;
-  return { text: p.text, off: p.off === true && !p.text };
+  // #300 (A4): its provisional translation only with its text (the same snapshot, the same rules).
+  return {
+    text: p.text,
+    off: p.off === true && !p.text,
+    ...(p.text && p.translation ? { translation: p.translation } : {}),
+  };
 }
 
 /** This tab's microphone level, read ten times a second while it records here (null: no meter to show). */
@@ -1043,6 +1048,7 @@ export function MeetingPanel({
         lines={shownLines}
         provisional={provisional.text}
         provisionalOff={provisional.off}
+        provisionalTranslation={provisional.translation ?? ""}
         head={transcriptHead(v)}
         folded={folded}
         onFold={onFold}
@@ -1086,6 +1092,7 @@ export const followKey = (
   lines: readonly MeetingLine[],
   provisional = "",
   provisionalOff = false,
+  provisionalTranslation = "",
 ): string => {
   const last = lines.at(-1);
   // #287: a translation coming under a line lengthens the list too.
@@ -1094,13 +1101,15 @@ export const followKey = (
   ).length;
   // #286 stage 2: the provisional text at the end too; the notice of lines turned off alone too (PR #293 r11).
   // The provisional text itself (PR #293 r14): a replacement of the same length changes what is shown too.
-  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisionalOff ? 1 : 0}:${provisional}`;
+  // #300 (A4): its provisional translation too (it grows under the provisional text).
+  return `${lines.length}:${last?.id ?? ""}:${last?.kind === "speech" ? last.text.length : 0}:${translated}:${provisionalOff ? 1 : 0}:${provisional}:${provisionalTranslation}`;
 };
 
 export function Transcript({
   lines,
   provisional = "",
   provisionalOff = false,
+  provisionalTranslation = "",
   head,
   folded,
   onFold,
@@ -1111,6 +1120,8 @@ export function Transcript({
   provisional?: string;
   /** The provisional lines are off for this meeting (too many failures): said so — the recording goes on. */
   provisionalOff?: boolean;
+  /** #300 (A4): the server's provisional translation of it, drawn as it is (hidden with the translations). */
+  provisionalTranslation?: string;
   head: string;
   folded: boolean;
   onFold: () => void;
@@ -1118,7 +1129,7 @@ export function Transcript({
 }) {
   const box = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const key = followKey(lines, provisional, provisionalOff);
+  const key = followKey(lines, provisional, provisionalOff, hideTranslation ? "" : provisionalTranslation);
   useLayoutEffect(() => {
     const el = box.current;
     if (el && follow.current) el.scrollTop = el.scrollHeight;
@@ -1186,6 +1197,22 @@ export function Transcript({
               <span className="meeting-provisional-text" data-testid="meeting-provisional-text">
                 {provisional}
               </span>
+              {/* #300 (A4): the provisional translation — dimmed under it, said to be provisional; hidden by choice.
+                  The confirmed line's own translation (or 번역 중) replaces it once its words are confirmed. */}
+              {provisionalTranslation.length > 0 && !hideTranslation && (
+                <span
+                  className="meeting-translation meeting-provisional-translation"
+                  data-testid="meeting-provisional-translation"
+                >
+                  <span className="meeting-provisional-label">(잠정)</span>{" "}
+                  <span
+                    className="meeting-provisional-translation-text"
+                    data-testid="meeting-provisional-translation-text"
+                  >
+                    {provisionalTranslation}
+                  </span>
+                </span>
+              )}
             </p>
           )}
           {provisionalOff && (

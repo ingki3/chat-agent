@@ -370,7 +370,7 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   await expect(target).toHaveValue("");
   await expect(target).toBeEnabled();
   await expect(start.getByTestId("meeting-translation-notice")).toContainText(
-    "번역을 켜면 대본이 지금 선택된 Claude 연결로 전송돼요",
+    "번역을 켜면 대본과 받아쓰는 중인 문장이 지금 선택된 Claude 연결로 전송돼요",
   );
   await target.selectOption("en");
   await start.getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
@@ -414,16 +414,11 @@ test("실시간 번역 (#287): chosen at the start, under each confirmed line, h
   await expect(panel.getByTestId("meeting-translation-target")).toHaveCount(0);
 });
 
-test("실시간 잠정 문장 (#286): dimmed '받아쓰는 중…' after the confirmed lines, then replaced by the confirmed ones", async ({
-  page,
-  browser,
-  baseURL,
-}) => {
-  test.setTimeout(120_000);
-  await setSwitch(browser, baseURL!, true);
-  await member(page, browser, baseURL!, "meeting-provisional");
-  // The microphone: a synthetic voice-like signal (a 220 Hz tone gated three times a second) made in the page — into a
-  // stream only, never to the speakers — so the provisional tap's speech check passes (the fake device only beeps).
+/**
+ * The microphone: a synthetic voice-like signal (a 220 Hz tone gated three times a second) made in the page — into a
+ * stream only, never to the speakers — so the provisional tap's speech check passes (the fake device only beeps).
+ */
+async function voiceMic(page: Page) {
   await page.addInitScript(() => {
     const media = navigator.mediaDevices;
     const original = media.getUserMedia.bind(media);
@@ -452,13 +447,24 @@ test("실시간 잠정 문장 (#286): dimmed '받아쓰는 중…' after the con
       return out.stream;
     };
   });
+}
+
+test("실시간 잠정 문장 (#286): dimmed '받아쓰는 중…' after the confirmed lines, then replaced by the confirmed ones", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  await setSwitch(browser, baseURL!, true);
+  await member(page, browser, baseURL!, "meeting-provisional");
+  await voiceMic(page);
   await page.goto("/");
   await page.getByTestId("meeting-start").getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
   await expect(page).toHaveURL(/\/c\/[^/?]+$/);
   const id = new URL(page.url()).pathname.split("/")[2]!;
   const panel = page.getByTestId("meeting-side").getByTestId("meeting-panel");
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
-  // The e2e server's provisional worker (FAKE_RUNTIME) answers `잠정 받아쓰기 <n>`: shown dimmed at the end.
+  // The e2e server's provisional worker (FAKE_RUNTIME) answers `잠정 받아쓰기 <n>번`: shown dimmed at the end.
   const provisional = panel.getByTestId("meeting-provisional");
   await expect(provisional).toContainText("받아쓰는 중…", { timeout: 60_000 });
   await expect(provisional).toContainText(/잠정 받아쓰기 \d+/);
@@ -492,4 +498,78 @@ test("실시간 잠정 문장 (#286): dimmed '받아쓰는 중…' after the con
   expect(stop.status()).toBe(200);
   await expect(panel.getByTestId("meeting-status")).toHaveText("멈춤", { timeout: 20_000 });
   await expect(provisional).toHaveCount(0);
+});
+
+test("잠정 번역 (#300): an agreed provisional sentence translated under '받아쓰는 중…' as '(잠정)', then the confirmed lines' own translations — never stored or read", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  await setSwitch(browser, baseURL!, true);
+  await member(page, browser, baseURL!, "meeting-live-translation");
+  await voiceMic(page);
+  await page.goto("/");
+  const start = page.getByTestId("meeting-start");
+  await start.getByTestId("meeting-target-lang").selectOption("en");
+  await start.getByRole("button", { name: "🎙️ 회의록 모드로 시작" }).click();
+  await expect(page).toHaveURL(/\/c\/[^/?]+$/);
+  const id = new URL(page.url()).pathname.split("/")[2]!;
+  const panel = page.getByTestId("meeting-side").getByTestId("meeting-panel");
+  await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
+  // The e2e run's 4-second pieces leave a provisional line a fraction of each piece: every provisional translation the
+  // page draws is recorded as it appears (its text and how it is drawn), not looked for at one moment.
+  await page.evaluate(() => {
+    const seen: { text: string; label: string; whiteSpace: string }[] = [];
+    (window as unknown as { __liveTr: typeof seen }).__liveTr = seen;
+    const look = () => {
+      for (const el of document.querySelectorAll('[data-testid="meeting-provisional-translation"]')) {
+        const text = el.querySelector('[data-testid="meeting-provisional-translation-text"]');
+        if (!text) continue;
+        seen.push({
+          text: text.textContent ?? "",
+          label: el.textContent ?? "",
+          whiteSpace: getComputedStyle(text).whiteSpace,
+        });
+      }
+    };
+    new MutationObserver(look).observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+  const seen = () =>
+    page.evaluate(
+      () =>
+        (window as unknown as { __liveTr: { text: string; label: string; whiteSpace: string }[] }).__liveTr,
+    );
+  // The e2e server's provisional worker begins every answer with the same sentence (`회의 안건을 정리해요.`): two results
+  // in a row agree on it — translated (the scripted runtime's `[en] …`), dimmed under the provisional text.
+  await expect
+    .poll(async () => (await seen()).map((x) => x.text), { timeout: 60_000 })
+    .toContain("[en] 회의 안건을 정리해요.");
+  const drawn = (await seen()).find((x) => x.text === "[en] 회의 안건을 정리해요.")!;
+  expect(drawn.label).toContain("(잠정)");
+  expect(drawn.whiteSpace).toBe("pre-wrap");
+  // The confirmed lines come with their own translations (the provisional sentence is never one of them).
+  const done = panel.locator('[data-testid="meeting-translation"][data-state="done"]');
+  await expect(done.first()).toContainText("[en] 가짜 받아쓰기", { timeout: 60_000 });
+  for (const text of await panel.getByTestId("meeting-line").allInnerTexts())
+    expect(text).not.toContain("회의 안건을 정리해요");
+  // Never stored, never in the plain reads.
+  const tr = await (await page.request.get(`/api/meetings/${id}/transcript`)).json();
+  expect(JSON.stringify(tr)).not.toContain("회의 안건을 정리해요");
+  expect(JSON.stringify(tr)).toContain("[en] 가짜 받아쓰기");
+  const view = await (await page.request.get(`/api/meetings/${id}`)).json();
+  expect(JSON.stringify(view)).not.toContain("회의 안건을 정리해요");
+  // Stopped (one recording per server): no provisional line, no provisional translation left.
+  const stop = await page.request.post(`/api/meetings/${id}/stop`, {
+    data: { reason: "user" },
+    headers: csrf(baseURL!),
+  });
+  expect(stop.status()).toBe(200);
+  await expect(panel.getByTestId("meeting-status")).toHaveText("멈춤", { timeout: 20_000 });
+  await expect(panel.getByTestId("meeting-provisional")).toHaveCount(0);
+  await expect(panel.getByTestId("meeting-provisional-translation")).toHaveCount(0);
 });

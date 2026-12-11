@@ -433,7 +433,24 @@ describe("sources (#50)", () => {
         site: "a",
       })!.id,
     ).toBe(s.id);
-    expect(f.sources.list(f.c.id).map((r) => r.id)).toEqual([a.id, b.id, s.id]);
+    // An image search's page (#307, its own kind of row): never the web search's row of the same link, nor reused by
+    // one — whichever came first.
+    const img = f.sources.addSearchResult(f.scope, {
+      provider: "search-google:images",
+      url: "http://a.test/x",
+      title: "a.test",
+      site: "a.test",
+    })!;
+    expect(img.id).not.toBe(s.id);
+    expect(
+      f.sources.addSearchResult(f.scope, {
+        provider: "google-news",
+        url: "http://a.test/x",
+        title: "t3",
+        site: "a",
+      })!.id,
+    ).toBe(s.id);
+    expect(f.sources.list(f.c.id).map((r) => r.id)).toEqual([a.id, b.id, s.id, img.id]);
     // The citation check (#25) reads a source by id within its conversation only.
     expect(f.sources.get(f.c.id, a.id)!.body).toBe("본문");
     const other = f.conversations.create(f.mom.id);

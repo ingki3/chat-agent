@@ -4,6 +4,7 @@ import { Link, useLocation, useNavigate } from "react-router";
 import { artifactPath, type PublicPart } from "@agentlee/shared";
 import { artifacts } from "../api.js";
 import { KIND_ICON, KIND_LABEL, artifactErrorText, artifactKey } from "./viewer.js";
+import { autoShowRef } from "../chat/finance-chart.js";
 
 /**
  * Artifacts from the chat (#28, #172): a card in the reply opens the artifact on its own page (`/a/:id`, the
@@ -85,21 +86,29 @@ export function returningFrom(id: string) {
 const startedHere = new Set<string>();
 const shown = new Set<string>();
 export const markStartedHere = (runId: string) => void startedHere.add(runId);
+/**
+ * #308: replies (assistant message ids) of this tab's own sends, known from the list before the send's answer names
+ * the run (the reply right after the user message found by its send tag). Their run is one started here.
+ */
+const repliesHere = new Set<string>();
+export const markReplyStartedHere = (assistantMessageId: string) => void repliesHere.add(assistantMessageId);
 
 /**
  * PRD FR-6.1 "바로 보인다" (#172): while a run started here streams in the open conversation, the first artifact
  * it names (made, or a new version) is shown on its page — the chat is left for the artifact page, which leads
- * back. Pushed onto the history: "back" returns to the conversation.
+ * back. Pushed onto the history: "back" returns to the conversation. Not a finance table or chart (#306): those are
+ * shown in the answer itself, so the chat stays and their cards open them on request (`autoShowRef`).
  */
 export function useAutoShow(
-  live: { runId: string; parts: readonly PublicPart[] } | null | undefined,
+  live: { runId: string; messageId?: string; parts: readonly PublicPart[] } | null | undefined,
   conversationId: string,
 ) {
   const navigate = useNavigate();
   useEffect(() => {
+    if (live?.messageId && repliesHere.delete(live.messageId)) startedHere.add(live.runId);
     if (!live || !startedHere.has(live.runId) || shown.has(live.runId)) return;
-    const ref = live.parts.find((p) => p.type === "artifact_ref");
-    if (ref?.type !== "artifact_ref") return;
+    const ref = autoShowRef(live.parts);
+    if (!ref) return;
     shown.add(live.runId);
     opener = { id: ref.artifactId, version: ref.version };
     void navigate(artifactLink(ref.artifactId), {

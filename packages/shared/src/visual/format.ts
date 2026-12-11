@@ -34,6 +34,13 @@ export function formatNumber(v: number): string {
   return grouped(/e/.test(s) ? unitsText(toUnits(v)) : s);
 }
 
+/**
+ * Any finite number with every digit `String(v)` has — never rounded (#306: a finance tooltip or table cell) — and
+ * thousands separators on its integer part as those screens always had: `0.30000000000000004`, `1,234,567.5`. A
+ * number JavaScript writes in exponent form stays in it (`1e-13`, `-2.5e+21`): no new written-out form appears.
+ */
+export const exactNumber = (v: number): string => grouped(String(v));
+
 /** A computed value in decimal units (rule 2). */
 export const formatUnits = (u: bigint): string => grouped(unitsText(u));
 

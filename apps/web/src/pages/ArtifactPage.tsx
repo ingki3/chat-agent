@@ -30,6 +30,8 @@ export function ArtifactPage({ id }: { id: string }) {
   const intent = Number(cv);
   const v = useArtifactViewer(id, {
     version: pinned ?? (Number.isInteger(intent) && intent > 0 ? intent : undefined),
+    // `?v=N` is a pin: a version this viewer no longer has is a notice, not the newest (#306 review).
+    pinned: pinned !== undefined,
     setVersion: (next) =>
       setParams(
         (prev) => {

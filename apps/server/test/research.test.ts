@@ -2764,7 +2764,7 @@ describe("깊이 조사: live progress — activity, phase, last activity (#232)
       ],
     });
     expect(cap).toMatchObject({ notes: 2, dropped: 1 });
-  });
+  }, 15_000); // Two research runs end to end: 5.2 s on a busy CI shard (PR #302) — not a slow path of its own.
 
   it("제외 is always what was submitted but not kept: past the cap in one run, and a duplicate removed on restore", async () => {
     // One more good note than the cap in one run (the cap is 2 here — 12 in use): the cap kept, one left out.

@@ -6,6 +6,7 @@ import {
   EditMessageRequest,
   ListConversationsQuery,
   ListMessagesQuery,
+  type Message,
   RegenerateRequest,
   SendMessageRequest,
   UpdateConversationRequest,
@@ -19,7 +20,7 @@ import { idempotencyKey, MessageNotFoundError, startRun } from "../runtime/route
 import type { RunManager } from "../runtime/runs.js";
 import { AttachmentError, type FileStore } from "../files/store.js";
 import { settingsOf, toConversation, toMessage, type ConversationStore } from "./store.js";
-import { sharedWith, viewOf } from "../shares/projection.js";
+import { sharedWith, viewOf, withholdWebFigures } from "../shares/projection.js";
 
 const KIND = "conversation";
 const conv = (action: "read" | "write" | "delete") => ({ resource: { kind: KIND, action } });
@@ -236,8 +237,38 @@ export function registerConversationRoutes(
         });
       }
       const page = store.messagePage(req.params.id, { before: q.before, limit: q.limit });
+      // #308: the owner's own sends carry their tag (a list read that comes before a send's answer shows it once); an
+      // edited message carries the tags of the versions it replaced (a send whose answer was lost, edited elsewhere).
+      const users = page.items.filter((m) => m.role === "user");
+      const replacedIds = new Map<string, string[]>();
+      for (const m of users) {
+        const ids: string[] = [];
+        for (let cur = m.replaces, i = 0; cur && i < 50; i++) {
+          ids.push(cur);
+          cur = store.message(req.params.id, cur)?.replaces ?? null;
+        }
+        if (ids.length) replacedIds.set(m.id, ids);
+      }
+      const tags = runs.sendTags(req.params.id, [
+        ...users.map((m) => m.id),
+        ...[...replacedIds.values()].flat(),
+      ]);
+      // A youth account's own conversation (#307 확정 3, a fork made while it was an adult one): web pictures withheld.
       return reply.header("Cache-Control", "no-store").send({
-        items: page.items.map(toMessage),
+        items: page.items.map((m) => {
+          const out: Message = withholdWebFigures(toMessage(m), req.ctx.user);
+          if (m.role !== "user") return out;
+          const tag = tags.get(m.id);
+          const replaced = (replacedIds.get(m.id) ?? []).flatMap((r) => {
+            const t = tags.get(r);
+            return t ? [t] : [];
+          });
+          return {
+            ...out,
+            ...(tag ? { sendTag: tag } : {}),
+            ...(replaced.length ? { replacedSendTags: replaced } : {}),
+          };
+        }),
         nextBefore: page.hasMore ? page.items[0]!.seq : null,
       });
     },
@@ -266,27 +297,34 @@ export function registerConversationRoutes(
       const body = parse(SendMessageRequest, req.body, reply);
       const k = body && key(req, reply);
       if (!body || k === false) return reply;
-      return startRun(reply, runs, store, {
-        conversationId: req.params.id,
-        userId: req.ctx.user!.id,
-        idempotencyKey: k,
-        choice: choiceOf(body),
-        // Counted in the summary decision (#45): it goes to the runtime with the context.
-        inputText: body.text,
-        prepare: (divider) => {
-          divider();
-          // Files sent with it (#22): unsent files of this conversation, else nothing is created (400).
-          const fileIds = body.fileIds ?? [];
-          if (fileIds.length && !files) throw new AttachmentError();
-          const refs = files ? files.refs(req.params.id, fileIds) : [];
-          const user = store.append(req.params.id, {
-            role: "user",
-            parts: [{ type: "text", text: body.text }, ...refs],
-          });
-          files?.attach(req.params.id, user.id, fileIds);
-          return { user, assistant: pending(req.params.id) };
+      return startRun(
+        reply,
+        runs,
+        store,
+        {
+          conversationId: req.params.id,
+          userId: req.ctx.user!.id,
+          idempotencyKey: k,
+          choice: choiceOf(body),
+          // Counted in the summary decision (#45): it goes to the runtime with the context.
+          inputText: body.text,
+          prepare: (divider) => {
+            divider();
+            // Files sent with it (#22): unsent files of this conversation, else nothing is created (400).
+            const fileIds = body.fileIds ?? [];
+            if (fileIds.length && !files) throw new AttachmentError();
+            const refs = files ? files.refs(req.params.id, fileIds) : [];
+            const user = store.append(req.params.id, {
+              role: "user",
+              parts: [{ type: "text", text: body.text }, ...refs],
+            });
+            files?.attach(req.params.id, user.id, fileIds);
+            return { user, assistant: pending(req.params.id) };
+          },
         },
-      });
+        201,
+        req.ctx.user,
+      );
     },
   );
 
@@ -316,6 +354,7 @@ export function registerConversationRoutes(
           },
         },
         200,
+        req.ctx.user,
       );
     },
   );
@@ -344,6 +383,7 @@ export function registerConversationRoutes(
           },
         },
         200,
+        req.ctx.user,
       );
     },
   );
@@ -363,7 +403,9 @@ export function registerConversationRoutes(
         return reply.header("Cache-Control", "no-store").send({ items });
       }
       if (!versions.length) return notFound(reply);
-      return reply.header("Cache-Control", "no-store").send({ items: versions.map(toMessage) });
+      return reply.header("Cache-Control", "no-store").send({
+        items: versions.map((m) => withholdWebFigures(toMessage(m), req.ctx.user)),
+      });
     },
   );
 }

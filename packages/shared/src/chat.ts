@@ -4,6 +4,7 @@ import { RuntimeId } from "./runtime.js";
 import { FINANCE_NOTE_MAX_SOURCES, FinanceMissing, FinanceSource } from "./finance.js";
 import { CitationNotePart } from "./citations.js";
 import { FILE_LIMITS } from "./files.js";
+import { FileFigure } from "./web-images.js";
 
 /**
  * Runtime-neutral message and stream formats (#11, PRD D8). Both runtime adapters (#15, #16) translate their
@@ -32,11 +33,18 @@ export const ArtifactRefPart = z.object({
   type: z.literal("artifact_ref"),
   artifactId: z.string(),
   version: z.number().int().positive().optional(),
+  /**
+   * A table or chart a `finance_chart` call stored as the pair drawn in the answer (#306), marked by the server from
+   * the first card on: the screen shows it in the answer and never leaves the chat for it by itself.
+   */
+  finance: z.literal(true).optional(),
 });
 export const FileRefPart = z.object({
   type: z.literal("file_ref"),
   fileId: z.string(),
   name: z.string().optional(),
+  /** A web picture of the answer (#307): its figure number, caption and source — from the server's own record. */
+  figure: FileFigure.optional(),
 });
 /** Structured table (finance etc.): columns, rows, where it came from and as of when. */
 export const TablePart = z.object({
@@ -49,6 +57,13 @@ export const TablePart = z.object({
   artifactId: z.string().optional(),
   /** The version of that artifact this part shows (#31: replaced when the same run stores a newer one). */
   artifactVersion: z.number().int().positive().optional(),
+  /**
+   * The chart `finance_chart` made in the same call from the same numbers (#306): drawn above the table in the
+   * answer. Only its id and exact version — never the chart's data: the screen reads that version through the
+   * artifact routes (access checks, the secrets known now). Set by the server only while both this table version and
+   * that chart version are the pair the tool stored; an edit of either one drops it.
+   */
+  chart: z.object({ artifactId: z.string().min(1), version: z.number().int().positive() }).optional(),
 });
 /** `── 여기부터 Codex · ○○ ──` and "앞부분은 요약해서 넘겼어요" markers. */
 export const DividerPart = z.object({
@@ -126,8 +141,33 @@ export const Message = z.object({
   /** The earlier version this message replaced (edit / regenerate), if any. */
   replaces: z.string().nullable(),
   createdAt: z.number(),
+  /**
+   * #308: on a user message of the owner's own list only — which send wrote it (`sendTag` of that send's
+   * Idempotency-Key). The sending tab knows it before the send's answer comes, so a list read that arrives first
+   * shows the message once. Never the key itself, never to a shared reader.
+   */
+  sendTag: z.string().optional(),
+  /**
+   * #308: on an edited user message of the owner's own list — the send tags of the versions it replaced (oldest last).
+   * A tab whose send's answer was lost learns from it that the send was written, then edited elsewhere.
+   */
+  replacedSendTags: z.array(z.string()).optional(),
 });
 export type Message = z.infer<typeof Message>;
+
+/**
+ * #308: what `Message.sendTag` is for a send — derived from what the server stores of its key (`sha256:<hex>` of the
+ * key, round 27), hashed again so the list shows neither the key nor the stored value: hex SHA-256 of
+ * `SEND_TAG_PREFIX + "sha256:" + hex SHA-256(key)`, its first 32 characters. Web Crypto (the browser, Node 22).
+ */
+export const SEND_TAG_PREFIX = "send-tag:";
+export async function sendTagOfKey(key: string): Promise<string> {
+  const hex = async (text: string) =>
+    [...new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  return (await hex(`${SEND_TAG_PREFIX}sha256:${await hex(key)}`)).slice(0, 32);
+}
 
 export const ConversationKind = z.enum(["normal", "schedule", "fork", "meeting"]);
 

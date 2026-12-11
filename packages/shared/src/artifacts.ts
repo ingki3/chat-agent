@@ -44,6 +44,19 @@ const ChartSeries = z.strictObject({
     )
     .max(ARTIFACT_LIMITS.chartLabels)
     .optional(),
+  /**
+   * `candle` (#306): the traded quantity per label (shares — the same in every basis), null where the source gave
+   * none; `0` is a day without a trade. Drawn as the volume panel under the candles.
+   */
+  volume: z
+    .array(z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable())
+    .max(ARTIFACT_LIMITS.chartLabels)
+    .optional(),
+  /**
+   * The as-of label of a value that is not that day's final close (#306: "2026-11-13 10:12 KST 장중 (지연)"), null
+   * for the others — shown with the value in the tooltip.
+   */
+  asOf: z.array(label(100).nullable()).max(ARTIFACT_LIMITS.chartLabels).optional(),
 });
 export type ChartSeries = z.infer<typeof ChartSeries>;
 
@@ -81,14 +94,18 @@ export type ChartSpec = z.infer<typeof ChartSpec>;
 
 /**
  * Every series of a chart (its own and its views') has one value per label, a candle chart's an OHLC per label —
- * what the schema cannot say on its own.
+ * what the schema cannot say on its own. Volumes (#306) belong to candles only, one per label; as-of labels one per
+ * label.
  */
 export function chartShapeOk(c: ChartSpec): boolean {
   const all = [...c.series, ...(c.views ?? []).flatMap((v) => v.series)];
+  const n = c.labels.length;
   return all.every(
     (s) =>
-      s.values.length === c.labels.length &&
-      (c.type === "candle" ? s.ohlc?.length === c.labels.length : s.ohlc === undefined),
+      s.values.length === n &&
+      (c.type === "candle" ? s.ohlc?.length === n : s.ohlc === undefined) &&
+      (s.volume === undefined || (c.type === "candle" && s.volume.length === n)) &&
+      (s.asOf === undefined || s.asOf.length === n),
   );
 }
 
@@ -212,6 +229,12 @@ export type RevertArtifactRequest = z.infer<typeof RevertArtifactRequest>;
  * Exactly `{ type: ARTIFACT_ESCAPE_MESSAGE }`, from the frame on screen.
  */
 export const ARTIFACT_ESCAPE_MESSAGE = "agentlee:escape";
+/**
+ * A chart page served in the app's frame says it has loaded (#306): exactly `{ type: ARTIFACT_CHART_READY_MESSAGE }`,
+ * sent once by the server's own page. An answer's chart frame that loads without it (a refused original — 403, 404,
+ * 409 — is no chart page) is replaced by a notice.
+ */
+export const ARTIFACT_CHART_READY_MESSAGE = "agentlee:chart-ready";
 
 /** In-app address of an artifact, and of one version's sandboxed original. */
 export const artifactPath = (id: string) => `/a/${encodeURIComponent(id)}`;

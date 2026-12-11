@@ -61,6 +61,7 @@ export function registerResearchRoutes(
       contentKey: (sourceId) => engine.contentKeyFor(row.conversationId, sourceId),
       live: engine.progressOf(row.id),
       boot: engine.boot,
+      fileCount: engine.eligibleFileIds(row).length,
     });
   const refused = (reply: FastifyReply, e: unknown) => {
     if (e instanceof ResearchError)

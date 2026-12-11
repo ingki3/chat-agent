@@ -65,7 +65,7 @@ import { McpService, type McpServiceOptions } from "./mcp/service.js";
 import { mcpOptionsFromConfig, registerSkillRoutes } from "./mcp/routes.js";
 import { SourceStore } from "./web/sources.js";
 import { CitationStore } from "./citations/store.js";
-import { fixtureWebWorker } from "./runtime/fake-citations.js";
+import { FIXTURE_IMAGES, fixtureWebWorker } from "./runtime/fake-citations.js";
 import { sandboxedWorker } from "./web/service.js";
 import { ArtifactStore } from "./artifacts/store.js";
 import { registerArtifactRoutes, type AppPage } from "./artifacts/routes.js";
@@ -127,6 +127,14 @@ import { accountFromConfig, type ProbeRunner } from "./python/account.js";
 import { workerAccountFromConfig, type WorkerKind } from "./workers/account.js";
 import { accountOrSandboxDocRunner } from "./workers/docgen.js";
 import { extractorPdfReader } from "./web/pdf.js";
+import {
+  figureOf,
+  fixtureImageDecoder,
+  sandboxedImageDecoder,
+  sweepWebImageScratch,
+  WebImageStore,
+  type ImageDecoder,
+} from "./web/images.js";
 import { accountOrSandboxExtractor } from "./workers/extract.js";
 import {
   computeFingerprints,
@@ -322,7 +330,12 @@ export type BuildOptions = {
    * Web tool overrides (tests: an in-process worker, stub proxies and providers), merged into the web options
    * that hold the app's own source and citation stores.
    */
-  web?: Partial<Omit<NonNullable<McpServiceOptions["web"]>, "sources" | "citations">>;
+  web?: Partial<Omit<NonNullable<McpServiceOptions["web"]>, "sources" | "citations" | "images">>;
+  /**
+   * 답변 안 출처 이미지 (#307): the picture decoder (default: the sandboxed ffmpeg beside AUDIO_FFMPEG; the e2e server a
+   * scripted one; tests none unless given).
+   */
+  webImageDecoder?: () => ImageDecoder | undefined;
   /** SSE timing overrides (tests). */
   sse?: { heartbeatMs?: number };
   /** User-admin overrides (tests). */
@@ -397,6 +410,8 @@ export type BuildOptions = {
    * FAKE_RUNTIME server a scripted one), what this server can run (default: `audioState`; in tests nothing, unless
    * given), `start`: run the worker as the lock-holding start does (`dataLock`), shorter waits, a clock, free space.
    */
+  /** Tests: the connection store's clock (its usage limits recorded and compared) — the meetings' clock with it. */
+  connectionsNow?: () => number;
   meetings?: {
     runner?: AudioRunner;
     state?: () => AudioState;
@@ -631,7 +646,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     app.addHook("onClose", async () => accessSync.close());
     registerAccessRoutes(app, { users, access: accessSync, config });
     // Runtime connections (#17): credentials encrypted with the master key, resolved per run by the adapters.
-    const connectionStore = new ConnectionStore(opts.db!, masterKey, config.dataDir);
+    const connectionStore = new ConnectionStore(
+      opts.db!,
+      masterKey,
+      config.dataDir,
+      opts.connectionsNow ? { now: opts.connectionsNow } : {},
+    );
     // ChatGPT logins (#18): tokens refreshed by the server, never by a runtime process.
     const chatgptTokens = new ChatgptTokenService(connectionStore, {
       log: app.log,
@@ -1154,6 +1174,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     // Citations (#25): `cite` checks against the stored page text; the run's note reads them back. `file_cite`
     // (#48) numbers file citations in the same sequence.
     const citations = new CitationStore(opts.db!);
+    // 답변 안 출처 이미지 (#307): the web pictures' marks (figure, caption, source) beside their files.
+    const webImageStore = new WebImageStore(opts.db!);
     // 내 지침 (#144): AGENT, SOUL, USER, MEMORY — read for every new session, edited from the settings screens; the
     // conversation tool's bundles (#145) change USER and MEMORY through the same store.
     const memory = new MemoryDocs(
@@ -1172,6 +1194,21 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         pdf: webPdf,
         // The FakeRuntime mode (e2e, local tries) answers the citation fixture pages in-process (no network).
         ...(config.fakeRuntime ? { worker: fixtureWebWorker(sandboxedWorker()) } : {}),
+        // 답변 안 출처 이미지 (#307): the decoder is ffmpeg beside AUDIO_FFMPEG, sandboxed (resolved again now and
+        // then: ffmpeg may be installed or removed while the server runs). Tests: none unless given; the e2e server: a
+        // scripted one (no program runs).
+        images: {
+          db: opts.db!,
+          files: () => app.files,
+          decoder:
+            opts.webImageDecoder ??
+            (config.env === "test"
+              ? () => undefined
+              : config.fakeRuntime
+                ? // Only the fixture's registered synthetic pictures (fixture-citations `FIXTURE_IMAGES`).
+                  () => fixtureImageDecoder(FIXTURE_IMAGES.values())
+                : () => sandboxedImageDecoder({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg })),
+        },
         ...opts.web,
       },
       artifacts,
@@ -1238,15 +1275,26 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       // history's messages (an upload not sent yet, or sent with a message an edit cut, is not) — the same files the
       // file tools serve that run (#53).
       // Files the run made (#49): a download chip under the reply.
-      generatedFiles: (conversationId, messageId) =>
-        (app.files?.generatedOf(conversationId, messageId) ?? []).map((f) => ({ id: f.id, name: f.name })),
+      // A web picture (#307) carries its figure (its `web_images` row): placed in the answer by its marker.
+      generatedFiles: (conversationId, messageId) => {
+        const made = app.files?.generatedOf(conversationId, messageId) ?? [];
+        const figures = webImageStore.ofFiles(made.map((f) => f.id));
+        return made.map((f) => {
+          const w = figures.get(f.id);
+          return { id: f.id, name: f.name, ...(w ? { figure: figureOf(w) } : {}) };
+        });
+      },
+      // Never a web picture's copy (#307): no text source, so not in a fresh session's "uploaded files" either — the
+      // same rule as the file tools (`FileTools`).
       contextFiles: (conversationId) =>
-        (app.files?.list(conversationId) ?? []).map((f) => ({
-          id: f.id,
-          name: f.name,
-          kind: f.kind,
-          messageId: f.messageId,
-        })),
+        (app.files?.list(conversationId) ?? [])
+          .filter((f) => !app.files!.isWebImage(f.id))
+          .map((f) => ({
+            id: f.id,
+            name: f.name,
+            kind: f.kind,
+            messageId: f.messageId,
+          })),
       // The conversation's sources for the cited-source references (#53): only ids `cite` knows, with whether their
       // text is stored.
       contextSources: (conversationId, ids) => sources.citable(conversationId, ids),
@@ -1402,6 +1450,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         if (!audio.sweep()) logEvent(app.log, "warn", "audio.sweep_failed");
         if (!youtube.sweep()) logEvent(app.log, "warn", "youtube.sweep_failed");
         if (!sweepSpeechScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
+        if (!sweepWebImageScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
+        // The picture decoder's check (#307) only after its scratch folder was swept (never inside a sweep).
+        void mcp.webImages?.warm();
         startSelfCheck();
         // Worker job folders of the last process (#122), then the worker account's checks.
         if (!sweepWorkerScratch(config.dataDir, workerAccount))
@@ -1415,6 +1466,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       app.addHook("onReady", async () => {
         startSelfCheck();
         startWorkerChecks();
+        // No sweep here (not this folder's own database): the picture decoder's check starts once ready (#307).
+        void mcp.webImages?.warm();
       });
     }
     // Family sharing (#29): the one projection every shared read goes through (shares/projection.ts). Before the

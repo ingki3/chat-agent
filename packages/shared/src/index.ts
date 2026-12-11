@@ -39,6 +39,7 @@ export * from "./meeting-live.js";
 export * from "./build.js";
 export * from "./visual/index.js";
 export * from "./visible.js";
+export * from "./web-images.js";
 
 /** Response of `GET /api/health`. Shared by server and web so both sides agree on the shape. */
 export const HealthResponse = z.object({
@@ -55,6 +56,12 @@ export const SERVICE_NAME = "Agent Lee";
 
 /** State-changing API calls must carry this header (plus a same-origin `Origin`), see apps/server/src/auth/csrf.ts. */
 export const CSRF_HEADER = "x-agent-lee";
+/**
+ * #308: the account a write is made for, as the page believes it — a write this page decided for one account never
+ * lands in another one's session (another tab signed in as someone else meanwhile): refused with 409
+ * `account_mismatch`, nothing written.
+ */
+export const ACCOUNT_HEADER = "x-agentlee-account";
 export const PASSWORD_MIN = 10;
 export const PASSWORD_MAX = 256;
 
@@ -248,6 +255,8 @@ export type UserSkillsResponse = z.infer<typeof UserSkillsResponse>;
 /** Error codes returned as `{ error }` by the auth layer. */
 export type AuthError =
   | "bad_host"
+  /** #308: the write was decided for another account than this session's (`ACCOUNT_HEADER`). */
+  | "account_mismatch"
   | "access_denied"
   | "access_not_configured"
   | "access_email_mismatch"

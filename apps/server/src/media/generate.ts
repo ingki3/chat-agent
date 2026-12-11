@@ -694,6 +694,9 @@ export class MediaGenerator {
         .get();
       if (!m?.active || !REFERENCE_KINDS.has(f.kind) || f.bytes > MEDIA_TOOL_LIMITS.referenceBytes)
         throw bad();
+      // A web picture's copy (#307 확정 4, `web_images`): never sent on to an outside generation model — in a fork
+      // too (the copy keeps the mark).
+      if (this.o.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(f.id)) throw bad();
       const data = readStored(ctx.store, f);
       const kind = data ? imageKindOf(data) : undefined;
       if (!data || kind !== f.kind) throw bad();

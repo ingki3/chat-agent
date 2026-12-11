@@ -11,6 +11,7 @@ import {
   fenceFor,
   fenced,
   type ArtifactViewer,
+  useArtifactViewer,
 } from "../src/artifacts/viewer.js";
 import { splitBlocks } from "../src/chat/blocks.js";
 import { AFTER_RUN_LIMITS, afterSize, clearAfter, keepAfter, takeAfter } from "../src/chat/after-run.js";
@@ -96,6 +97,8 @@ describe("a redacted version (#53 review)", () => {
       version: 1,
       title: "표",
       owner: false,
+      // Confirmed (#306): a frame is made only from a confirmed detail.
+      confirmed: true,
       revert: { isPending: false, isError: false },
     } as never);
     expect(html).toContain('data-testid="artifact-frame"');
@@ -143,7 +146,7 @@ describe("markdown and code artifacts (#172)", () => {
 
   it("is rendered by the app from the version's text — no frame, no raw original", () => {
     const qc = new QueryClient();
-    qc.setQueryData([...artifactKey("m1"), "v", 1], { version: 1, kind: "markdown", content: "# 제목" });
+    qc.setQueryData([...artifactKey("m1"), "v", 1, "h"], { version: 1, kind: "markdown", content: "# 제목" });
     const html = render(viewed(1) as never, qc);
     expect(html).toContain('data-testid="artifact-text"');
     expect(html).toContain('data-kind="markdown"');
@@ -215,7 +218,7 @@ describe("code artifacts as one fenced block (review #175)", () => {
   it("the page renders such a code artifact", () => {
     const content = "` ".repeat(200_000);
     const qc = new QueryClient();
-    qc.setQueryData([...artifactKey("c1"), "v", 1], { version: 1, kind: "code", content });
+    qc.setQueryData([...artifactKey("c1"), "v", 1, "h"], { version: 1, kind: "code", content });
     const html = render(
       {
         data: {
@@ -534,5 +537,136 @@ describe("a card is a link to where it opens (review #175 5차)", () => {
     expect(
       resolveCardVersion("1", { latestVersion: 3, versions: [{ version: 2 }, { version: 3 }] }),
     ).toBeUndefined();
+  });
+});
+
+describe("an explicit pin the viewer no longer has (#306 review)", () => {
+  const detail = {
+    id: "a1",
+    conversationId: "c1",
+    messageId: null,
+    runId: null,
+    kind: "chart" as const,
+    title: "차트",
+    language: null,
+    latestVersion: 2,
+    createdAt: 1,
+    updatedAt: 1,
+    // A shared viewer's projection: v2 only.
+    versions: [
+      {
+        version: 2,
+        contentHash: "h2",
+        bytes: 1,
+        title: "차트",
+        language: null,
+        runId: null,
+        revertedFrom: null,
+        createdAt: 1,
+      },
+    ],
+  };
+  const page = (version: number, pinned: boolean) => {
+    function Page() {
+      const v = useArtifactViewer("a1", { version, setVersion: () => {}, pinned });
+      return createElement(ViewerBody, { v });
+    }
+    const qc = new QueryClient();
+    qc.setQueryData(artifactKey("a1"), detail);
+    return renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(MemoryRouter, null, createElement(Page)),
+      ),
+    );
+  };
+  it("?v=1 when only v2 is there: a notice, never v2 in its place; a card intent still follows the newest", () => {
+    const pinned = page(1, true);
+    expect(pinned).toContain('data-testid="artifact-version-missing"');
+    expect(pinned).not.toContain("<iframe");
+    expect(pinned).not.toContain("/v/2/");
+    const intent = page(1, false);
+    expect(intent).not.toContain("artifact-version-missing");
+    // Until the detail was confirmed, no frame is made at all (nothing from a cached value).
+    expect(intent).not.toContain("<iframe");
+    expect(intent).toContain("불러오는 중");
+  });
+});
+
+describe("a document artifact before the detail is confirmed again (#306 review)", () => {
+  const data = {
+    id: "d1",
+    conversationId: "c1",
+    messageId: null,
+    runId: null,
+    kind: "document" as const,
+    title: "문서",
+    language: null,
+    latestVersion: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    versions: [
+      {
+        version: 1,
+        contentHash: "hd",
+        bytes: 1,
+        title: "문서",
+        language: null,
+        runId: null,
+        revertedFrom: null,
+        createdAt: 1,
+      },
+    ],
+  };
+  it("shows no file name until confirmed, and reads the reference again under the confirmed content hash", () => {
+    const qc = new QueryClient();
+    qc.setQueryData([...artifactKey("d1"), "v", 1, "document", "hd"], {
+      fileId: "f1",
+      name: "보고서-이름.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const before = render(
+      {
+        data,
+        version: 1,
+        title: "아티팩트",
+        confirmed: false,
+        revert: { isPending: false, isError: false },
+      } as never,
+      qc,
+    );
+    expect(before).not.toContain("보고서-이름");
+    expect(before).not.toContain("document-download");
+    const after = render(
+      {
+        data,
+        version: 1,
+        title: "문서",
+        confirmed: true,
+        revert: { isPending: false, isError: false },
+      } as never,
+      qc,
+    );
+    expect(after).toContain("보고서-이름.docx");
+    // A reference cached under another hash (before a rescrub) is never the one shown.
+    const old = new QueryClient();
+    old.setQueryData([...artifactKey("d1"), "v", 1, "document"], {
+      fileId: "f1",
+      name: "옛-이름.docx",
+      mimeType: "x/y",
+    });
+    expect(
+      render(
+        {
+          data,
+          version: 1,
+          title: "문서",
+          confirmed: true,
+          revert: { isPending: false, isError: false },
+        } as never,
+        old,
+      ),
+    ).not.toContain("옛-이름");
   });
 });

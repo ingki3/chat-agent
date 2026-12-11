@@ -78,7 +78,7 @@ describe("P2-1: an older key's late limit is dropped", () => {
   it("the key replaced (and tested) while a batch waited, its limit answered after: the new key is not limited", async () => {
     const t = await app({
       needsConnection: true,
-      hook: { translate: () => [{ gate: "r9-key" }, { limit: "limit", resetsAt: Date.now() + 3_600_000 }] },
+      hook: { translate: () => [{ gate: "r9-key" }, { limit: "limit", resetsAt: t.clock.t + 3_600_000 }] },
     });
     closers.push(async () => releaseGate("r9-key"));
     const c = connect(t);
@@ -115,11 +115,11 @@ describe("P2-2: a hold at the write counts no try", () => {
     const store = t.app.connections!.store;
     for (let i = 1; i <= 3; i++) {
       await inFlight(t, i);
-      store.recordLimit(c.personal, `model:${MEETING_TRANSLATION_MODEL}`, Date.now() + 3_600_000, Date.now());
+      store.recordLimit(c.personal, `model:${MEETING_TRANSLATION_MODEL}`, t.clock.t + 3_600_000, t.clock.t);
       releaseGate(`r9-wait-${i}`);
       await vi.waitFor(() => expect(t.app.meetings!.translationRunning()).toBe(0));
       expect(rows(t, id)).toHaveLength(0);
-      store.clearLimits(c.personal, { model: MEETING_TRANSLATION_MODEL, startedAt: Date.now() + 1 });
+      store.clearLimits(c.personal, { model: MEETING_TRANSLATION_MODEL, startedAt: t.clock.t + 1 });
       t.app.meetings!.wake();
     }
     expect((await shown(t, id))["1.0"]).not.toEqual({ lang: "en", state: "failed" });
@@ -153,7 +153,7 @@ describe("P2-3: a restart during the final pass never halts a translation that w
       family: t.f,
       runtime: rt,
       script: { texts: TEXTS },
-      translation: { backoffMs: 0 },
+      translation: { backoffMs: 0, early: false },
     });
     await later.idle();
     expect(later.app.meetings!.get(id)?.translationHalted).toBeNull();

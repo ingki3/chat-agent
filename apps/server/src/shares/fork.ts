@@ -14,6 +14,7 @@ import type { FileRow, FileStore } from "../files/store.js";
 import { isRedactedContent, scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { snippetKey } from "../citations/store.js";
 import type { SourceStore } from "../web/sources.js";
+import { WebImageStore } from "../web/images.js";
 import type { ForkSource } from "./projection.js";
 import type { ShareRow } from "./store.js";
 
@@ -72,7 +73,9 @@ export function remapParts(parts: readonly MessagePart[], ids: IdMap): MessagePa
         ];
       case "file_ref": {
         const id = ids.file.get(p.fileId);
-        return id ? [{ ...p, fileId: id }] : [];
+        if (id) return [{ ...p, fileId: id }];
+        // A web picture not copied (a youth forker, #307 확정 3): its caption and source link stay, no file.
+        return p.figure ? [{ ...p, fileId: "", figure: { ...p.figure, withheld: true } }] : [];
       }
       case "artifact_ref": {
         const to = version(p.artifactId, p.version);
@@ -80,12 +83,16 @@ export function remapParts(parts: readonly MessagePart[], ids: IdMap): MessagePa
         return [{ type: "artifact_ref", artifactId: to.id, ...(to.version ? { version: to.version } : {}) }];
       }
       case "table": {
-        const { artifactId, artifactVersion, ...rest } = p;
+        const { artifactId, artifactVersion, chart, ...rest } = p;
         const to = artifactId ? version(artifactId, artifactVersion) : undefined;
+        // The chart drawn with it (#306): the copy's chart version while the copy has the table's too (the pair), or
+        // none — never the original's id.
+        const drawn = chart && to?.version ? version(chart.artifactId, chart.version) : undefined;
         return [
           {
             ...rest,
             ...(to ? { artifactId: to.id, ...(to.version ? { artifactVersion: to.version } : {}) } : {}),
+            ...(drawn?.version ? { chart: { artifactId: drawn.id, version: drawn.version } } : {}),
           },
         ];
       }
@@ -192,11 +199,14 @@ export class ForkService {
           };
           const to = { userId: forkerId, conversationId: c.id };
           // Files first (the messages' parts name them), without a message until those exist.
+          const webImages = new WebImageStore(db);
           for (const f of source.files) {
             const copy = files.copyFrom(f, to);
             if (!copy) continue;
             made.push(copy);
             ids.file.set(f.id, copy.id);
+            // A web picture's copy keeps its mark, figure and source (#307 확정 4).
+            webImages.copy(f.id, copy.id);
           }
           // Artifacts: the visible versions only; a document version whose file is not in the copy is left out.
           const artifactMessage = new Map<string, string>();

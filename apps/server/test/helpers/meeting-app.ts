@@ -279,6 +279,8 @@ export async function start(o: Opts = {}) {
       runtimes: registry,
       runs: { flushMs: 0 },
       logStream: log.stream,
+      // One clock for the meetings and the connection store (a usage limit recorded and compared on the same time).
+      connectionsNow: () => clock.t,
       ...o.app,
       meetings: {
         ...(o.recheckMs ? { recheckMs: o.recheckMs } : {}),

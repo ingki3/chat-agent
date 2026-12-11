@@ -207,7 +207,7 @@ function Shape({ s, paint }: { s: VzShape; paint: (p: Paint) => string }) {
 }
 
 /** The width the chart is laid out at: its column's, followed as it changes. */
-function useWidth(ref: RefObject<HTMLElement | null>): number {
+export function useWidth(ref: RefObject<HTMLElement | null>): number {
   const [w, setW] = useState(640);
   useLayoutEffect(() => {
     const el = ref.current;

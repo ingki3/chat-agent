@@ -636,7 +636,7 @@ describe("guards: limits, pictures, secrets, validation (#49)", () => {
   });
 
   it("pictures: own PNG sent in this conversation only — never another user's, another conversation's, an unsent one or a PDF", async () => {
-    const { app, f, scope, c, svc, upload, send, api } = await direct();
+    const { app, db, f, scope, c, svc, upload, send, api } = await direct();
     const own = await upload(f.cookies.owner, c.id, "사진.png", png(40, 30));
     await send(f.cookies.owner, c.id, "사진 보냄", { fileIds: [own.id] });
     const unsent = await upload(f.cookies.owner, c.id, "안보냄.png", png(10, 10));
@@ -660,6 +660,15 @@ describe("guards: limits, pictures, secrets, validation (#49)", () => {
       expect(await create(svc, scope, img(id)), id).toEqual({ ok: false, code: "doc_image_not_found" });
     expect(await create(svc, scope, img(pdf.id))).toEqual({ ok: false, code: "doc_image_unsupported" });
     expect(await create(svc, scope, img(big.id))).toEqual({ ok: false, code: "doc_image_too_large" });
+    // A web picture's copy (#307, `web_images`): never put into a document (its file would carry it past the mark).
+    const web = await upload(f.cookies.owner, c.id, "웹.png", png(12, 12));
+    await send(f.cookies.owner, c.id, "웹 그림", { fileIds: [web.id] });
+    db.$client
+      .prepare(
+        "INSERT INTO web_images (file_id, figure, caption, site, page_url, width, height, created_at) VALUES (?, 1, 'c', 'example.org', 'https://example.org/', 8, 8, 0)",
+      )
+      .run(web.id);
+    expect(await create(svc, scope, img(web.id))).toEqual({ ok: false, code: "doc_image_unsupported" });
     // A file whose bytes changed on disk after it was stored (its hash no longer matches): not used.
     const tampered = await upload(f.cookies.owner, c.id, "바뀐.png", png(10, 10));
     await send(f.cookies.owner, c.id, "x", { fileIds: [tampered.id] });

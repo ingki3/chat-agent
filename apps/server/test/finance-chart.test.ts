@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ChartSpec, chartShapeOk, TableData, type FinanceMeta } from "@agentlee/shared";
+import {
+  ARTIFACT_CHART_READY_MESSAGE,
+  ChartSpec,
+  chartShapeOk,
+  TableData,
+  type FinanceMeta,
+} from "@agentlee/shared";
 import { FINANCE_CHART_TOOL, FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import type { MessagePart } from "@agentlee/shared";
 import { RAW_JOB_LIMITS } from "../src/web/service.js";
@@ -18,6 +24,10 @@ import {
 import { FinanceService, splitJobs } from "../src/finance/service.js";
 import { fakeBars, fixtureFinanceWorker } from "../src/runtime/fake-finance.js";
 import {
+  CHART_READY_BRIDGE,
+  CHART_READY_HASH,
+  ESCAPE_BRIDGE,
+  ESCAPE_BRIDGE_HASH,
   chartPage,
   chartSvg,
   escapeHtml,
@@ -277,12 +287,24 @@ describe("chart page (#31)", () => {
     );
     // Sources and the rate under the chart.
     expect(html).toContain('<ul class="src" aria-label="출처·기준 시각"><li>AAPL: Yahoo Finance');
-    // The served page: no script but the Escape bridge in the app's frame.
+    // The served page: no script but the chart-ready message (#306) and the Escape bridge in the app's frame — each
+    // allowed by its hash, nothing else; the ready script sends one fixed message only.
     const served = serveVersion("chart", b.chart.title, JSON.stringify(b.chart.spec), {
       escapeBridge: true,
     })!;
-    expect(served.body.match(/<script>/g)).toHaveLength(1);
+    expect(served.body.match(/<script>/g)).toHaveLength(2);
+    expect(served.body.endsWith(CHART_READY_BRIDGE + ESCAPE_BRIDGE)).toBe(true);
     expect(served.csp).toHaveLength(1);
+    expect(served.csp[0]).toContain(CHART_READY_HASH);
+    expect(served.csp[0]).toContain(ESCAPE_BRIDGE_HASH);
+    expect(CHART_READY_BRIDGE).toBe(
+      `<script>if(window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_CHART_READY_MESSAGE}"},"*")</script>`,
+    );
+    // Not in a download, nor in a table's page.
+    expect(serveVersion("chart", "t", JSON.stringify(b.chart.spec))!.body).not.toContain("<script");
+    expect(
+      serveVersion("table", "t", JSON.stringify(b.table.data), { escapeBridge: true })!.body,
+    ).not.toContain(ARTIFACT_CHART_READY_MESSAGE);
     // The download SVG carries the sources too.
     expect(chartSvg(b.chart.spec)).toMatch(/<text[^>]*>출처 AAPL: Yahoo Finance/);
   });
@@ -538,5 +560,351 @@ describe("a candle day without open/high/low (review #111 round 2, P3)", () => {
     expect(full.chart.spec.notes ?? []).not.toContain(
       "시가·고가·저가가 없는 날은 캔들 없이 종가만 있어요(툴팁에 표시).",
     );
+  });
+});
+
+// ---- #306: the answer's chart — volumes, exact tooltips, whole sources, as-of marks ------------------------
+
+const closeMeta = (date: string) => ({
+  source: "Yahoo Finance",
+  asOf: `${date}T16:00:00-05:00`,
+  timeZone: "America/New_York",
+  delayed: false,
+  kind: "close" as const,
+  label: `Yahoo Finance · ${date} 16:00 ET 종가`,
+});
+
+describe("volumes: the 거래량 column is the candle chart's volume panel (#306)", () => {
+  it("NVDA candle 3개월: every volume of the chart is the row's 거래량, in both bases", async () => {
+    const b = buildFinanceArtifacts(
+      await dataset({ symbols: ["NVDA"], chart: "candle", range: "3mo", currency: "KRW" }),
+    );
+    const t = b.table.data;
+    const spec = b.chart.spec;
+    expect(ChartSpec.safeParse(spec).success && chartShapeOk(spec)).toBe(true);
+    const [di, vi] = [t.columns.indexOf("날짜"), t.columns.indexOf("거래량")];
+    expect(vi).toBe(t.columns.indexOf("종가") + 1);
+    for (const set of [spec.series, spec.views![0]!.series]) {
+      const s = set[0]!;
+      expect(s.volume).toHaveLength(spec.labels.length);
+      s.volume!.forEach((v, i) => {
+        const row = t.rows.find((r) => r[di] === spec.labels[i])!;
+        expect(v, spec.labels[i]).toBe(row[vi]);
+      });
+    }
+    // Shares, not money: the same in 원화 기준 and 달러 기준.
+    expect(spec.views![0]!.series[0]!.volume).toEqual(spec.series[0]!.volume);
+  });
+
+  it("converted candles: the table has the converted open/high/low of the same computation (review P1)", async () => {
+    const b = buildFinanceArtifacts(
+      await dataset({ symbols: ["NVDA"], chart: "candle", range: "1mo", currency: "KRW" }),
+    );
+    const t = b.table.data;
+    const spec = b.chart.spec;
+    expect(spec.seriesLabel).toBe("원화 기준");
+    const col = (c: string) => t.columns.indexOf(c);
+    for (const [series, cur] of [
+      [spec.series[0]!, "KRW"],
+      [spec.views![0]!.series[0]!, "USD"],
+    ] as const)
+      series.ohlc!.forEach((q, i) => {
+        const row = t.rows.find((r) => r[col("날짜")] === spec.labels[i])!;
+        const cells = [`시가(${cur})`, `고가(${cur})`, `저가(${cur})`, `종가(${cur})`].map(
+          (c) => row[col(c)],
+        );
+        expect(q, `${cur} ${spec.labels[i]}`).toEqual(cells.some((c) => c === null) ? null : cells);
+      });
+    // A comparison has no converted OHLC columns (it draws closes and returns only).
+    const cmp = buildFinanceArtifacts(await dataset({ symbols: ["AAPL", "005930"], range: "1mo" }));
+    expect(cmp.table.data.columns).not.toContain("시가(KRW)");
+    expect(cmp.table.data.columns).toContain("거래량");
+  });
+
+  it("0 and a missing volume are different: 0 is a cell and no bar, missing is empty; none at all → no panel", () => {
+    const rows = [
+      {
+        date: "2026-11-11",
+        open: 10,
+        high: 12,
+        low: 9,
+        close: 11,
+        volume: 1_500_000,
+        meta: closeMeta("2026-11-11"),
+      },
+      {
+        date: "2026-11-12",
+        open: 11,
+        high: 12,
+        low: 10,
+        close: 10,
+        volume: 0,
+        meta: closeMeta("2026-11-12"),
+      },
+      {
+        date: "2026-11-13",
+        open: 10,
+        high: 11,
+        low: 9,
+        close: 10.5,
+        volume: null,
+        meta: closeMeta("2026-11-13"),
+      },
+    ];
+    const ds = (r: typeof rows): FinanceDataset => ({
+      kind: "candle",
+      range: "1mo",
+      currency: undefined,
+      fx: undefined,
+      symbols: [{ symbol: "AAPL", market: "US", currency: "USD", rows: r }],
+    });
+    const b = buildFinanceArtifacts(ds(rows));
+    const vi = b.table.data.columns.indexOf("거래량");
+    expect(b.table.data.rows.map((r) => r[vi])).toEqual([1_500_000, 0, null]);
+    expect(b.chart.spec.series[0]!.volume).toEqual([1_500_000, 0, null]);
+    const svg = chartSvg(b.chart.spec);
+    expect(svg.match(/class="vol"/g)).toHaveLength(1); // 0: no bar
+    expect(svg).toContain("거래량 1,500,000");
+    expect(svg).toContain("거래량 0");
+    expect(svg).toContain("거래량 없음");
+    expect(svg).toMatch(/class="vol-tick"[^>]*>\d/);
+    // No volume at all: no panel, no 거래량 in the tooltips (the table still has the empty column).
+    const none = buildFinanceArtifacts(ds(rows.map((r) => ({ ...r, volume: null }))));
+    expect(none.chart.spec.series[0]!.volume).toBeUndefined();
+    expect(chartSvg(none.chart.spec)).not.toContain("거래량");
+    // The store refuses a volume that is not a whole non-negative number, or does not fit the labels.
+    const spec = b.chart.spec;
+    const bad = (volume: unknown) => () =>
+      encodeBody("chart", { chart: { ...spec, series: [{ ...spec.series[0]!, volume }] } });
+    expect(bad([1, 2])).toThrow();
+    expect(bad([1, -2, 3])).toThrow();
+    expect(bad([1, 2.5, 3])).toThrow();
+    expect(() =>
+      encodeBody("chart", {
+        chart: { type: "line", labels: ["a"], series: [{ name: "s", values: [1], volume: [1] }] },
+      }),
+    ).toThrow(); // volumes are a candle chart's
+    expect(encodeBody("chart", { chart: spec }).content).toContain('"volume"');
+  });
+
+  it("zoom windows cut the volumes at the same index as the candles", async () => {
+    const b = buildFinanceArtifacts(await dataset({ symbols: ["005930"], chart: "candle", range: "6mo" }));
+    const spec = b.chart.spec;
+    const html = chartPage(b.chart.title, spec);
+    const zooms = zoomWindows(spec);
+    expect(zooms.map((z) => z.label)).toEqual(["전체", "3개월", "1개월"]);
+    for (const [zi, z] of zooms.entries()) {
+      const view = html.slice(html.indexOf(`class="cv v0 z${zi}"`)).split('<div class="cv ')[0]!;
+      const n = spec.labels.length - z.start;
+      const bars = spec.series[0]!.volume!.slice(z.start).filter((v) => v !== null && v > 0).length;
+      expect(view.match(/class="candle"/g), z.label).toHaveLength(n);
+      expect(view.match(/class="vol"/g), z.label).toHaveLength(bars);
+    }
+  });
+});
+
+describe("tooltips and sources are never cut (#306)", () => {
+  it("a tooltip shows the value exactly as the spec has it, not rounded to 4 decimals", () => {
+    const spec: ChartSpec = {
+      type: "line",
+      unit: "USD",
+      labels: ["2026-11-12", "2026-11-13"],
+      series: [{ name: "X", values: [0.123456789, 1234567.891] }],
+    };
+    const svg = chartSvg(spec);
+    expect(svg).toContain("X: 0.123456789 USD");
+    expect(svg).toContain("X: 1,234,567.891 USD");
+  });
+
+  it("any finite value the chart schema takes: every digit of String(v) in the tooltip and the table cell (review P1)", () => {
+    for (const [v, text] of [
+      [1e-13, "1e-13"],
+      [-1.25e-10, "-1.25e-10"],
+      [2.5e21, "2.5e+21"],
+      [0.30000000000000004, "0.30000000000000004"],
+      [1234567.891, "1,234,567.891"],
+    ] as const) {
+      const spec: ChartSpec = {
+        type: "bar",
+        unit: "USD",
+        labels: ["2025-09-27"],
+        series: [{ name: "AAPL", values: [v] }],
+      };
+      expect(ChartSpec.safeParse(spec).success).toBe(true);
+      expect(chartSvg(spec)).toContain(`AAPL · 2025-09-27: ${text} USD</title>`);
+      // The table page: the same digits (no separators there, as before).
+      expect(tableHtml({ columns: ["값"], rows: [[v]] })).toContain(
+        `<td class="n">${text.replace(/,/g, "")}</td>`,
+      );
+    }
+  });
+
+  it("a date before the first exchange rate: no converted price, but its volume is still read (review P2)", () => {
+    const usd = (date: string) => closeMeta(date);
+    const b = buildFinanceArtifacts({
+      kind: "candle",
+      range: "1mo",
+      currency: "KRW",
+      fx: [
+        {
+          date: "2026-11-13",
+          close: 1400,
+          meta: { ...usd("2026-11-13"), label: "Yahoo Finance · 2026-11-13 17:00 ET 종가" },
+        },
+      ],
+      symbols: [
+        {
+          symbol: "AAPL",
+          market: "US",
+          currency: "USD",
+          rows: [
+            {
+              date: "2026-11-12",
+              open: 10,
+              high: 12,
+              low: 9,
+              close: 11,
+              volume: 123,
+              meta: usd("2026-11-12"),
+            },
+            {
+              date: "2026-11-13",
+              open: 11,
+              high: 12,
+              low: 10,
+              close: 12,
+              volume: 456,
+              meta: usd("2026-11-13"),
+            },
+          ],
+        },
+      ],
+    });
+    expect(b.chart.spec.series[0]!.values).toEqual([null, 16800]);
+    const svg = chartSvg(b.chart.spec);
+    expect(svg.match(/class="vol"/g)).toHaveLength(2);
+    expect(svg.match(/class="hit"/g)).toHaveLength(2);
+    expect(svg).toContain("2026-11-12\nAAPL: 환산 가격 없음 · 거래량 123</title>");
+  });
+
+  it("a long source line wraps under the drawing in full (no 140-character cut)", () => {
+    const long = `AAPL: Yahoo Finance · 2026-05-14 ~ 2026-11-13 16:00 ET 종가 ${"가나다라마바사 ".repeat(20)}끝`;
+    const spec: ChartSpec = {
+      type: "line",
+      labels: ["a", "b"],
+      series: [{ name: "X", values: [1, 2] }],
+      sources: [long],
+    };
+    const svg = chartSvg(spec);
+    const texts = [...svg.matchAll(/<text x="8" [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]!);
+    expect(texts.length).toBeGreaterThan(1);
+    expect(texts.join(" ").replace(/\s+/g, " ")).toBe(`출처 ${long}`.replace(/\s+/g, " "));
+    // The drawing grows with its lines (the viewBox holds them all).
+    const h = Number(/viewBox="0 0 760 (\d+)"/.exec(svg)![1]);
+    expect(h).toBe(420 + texts.length * 16);
+  });
+
+  it("an intraday value names its as-of in the tooltip, as its row's 기준 시각 does; a close does not", () => {
+    const live = {
+      source: "네이버 증권",
+      asOf: "2026-11-13T10:12:00+09:00",
+      timeZone: "Asia/Seoul",
+      delayed: true,
+      kind: "intraday" as const,
+      label: "네이버 증권 · 2026-11-13 10:12 KST 장중 (지연)",
+    };
+    const kr = (date: string) => ({
+      ...live,
+      asOf: `${date}T15:30:00+09:00`,
+      delayed: false,
+      kind: "close" as const,
+      label: `네이버 증권 · ${date} 15:30 KST 종가`,
+    });
+    const b = buildFinanceArtifacts({
+      kind: "candle",
+      range: "1mo",
+      currency: undefined,
+      fx: undefined,
+      symbols: [
+        {
+          symbol: "005930",
+          market: "KR",
+          currency: "KRW",
+          rows: [
+            {
+              date: "2026-11-12",
+              open: 100,
+              high: 110,
+              low: 90,
+              close: 105,
+              volume: 10,
+              meta: kr("2026-11-12"),
+            },
+            { date: "2026-11-13", open: 105, high: 108, low: 101, close: 107, volume: 4, meta: live },
+          ],
+        },
+      ],
+    });
+    expect(b.chart.spec.series[0]!.asOf).toEqual([null, "2026-11-13 10:12 KST 장중 (지연)"]);
+    expect(b.table.data.rows.at(-1)!.at(-1)).toBe("2026-11-13 10:12 KST 장중 (지연)");
+    const svg = chartSvg(b.chart.spec);
+    expect(svg).toContain("종가 107 KRW · 거래량 4 · 2026-11-13 10:12 KST 장중 (지연)");
+    expect(svg).toMatch(/종가 105 KRW · 거래량 10<\/title>/);
+    // All closes: no as-of labels in the chart.
+    const closes = buildFinanceArtifacts({
+      kind: "line",
+      range: "1mo",
+      currency: undefined,
+      fx: undefined,
+      symbols: [
+        {
+          symbol: "005930",
+          market: "KR",
+          currency: "KRW",
+          rows: [
+            {
+              date: "2026-11-12",
+              open: 100,
+              high: 110,
+              low: 90,
+              close: 105,
+              volume: 10,
+              meta: kr("2026-11-12"),
+            },
+          ],
+        },
+      ],
+    });
+    expect(closes.chart.spec.series[0]!.asOf).toBeUndefined();
+  });
+
+  it("a day with a close but no open/high/low is drawn as its close only (a dot, no candle)", () => {
+    const b = buildFinanceArtifacts({
+      kind: "candle",
+      range: "1mo",
+      currency: undefined,
+      fx: undefined,
+      symbols: [
+        {
+          symbol: "AAPL",
+          market: "US",
+          currency: "USD",
+          rows: [
+            { date: "2026-11-12", open: 10, high: 12, low: 9, close: 11, meta: closeMeta("2026-11-12") },
+            {
+              date: "2026-11-13",
+              open: null,
+              high: null,
+              low: null,
+              close: 20,
+              meta: closeMeta("2026-11-13"),
+            },
+          ],
+        },
+      ],
+    });
+    const svg = chartSvg(b.chart.spec);
+    expect(svg.match(/class="candle"/g)).toHaveLength(1);
+    expect(svg.match(/class="close-only"/g)).toHaveLength(1);
   });
 });

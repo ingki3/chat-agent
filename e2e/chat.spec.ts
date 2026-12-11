@@ -355,10 +355,12 @@ const replyStatus = (body: unknown) =>
     ?.status;
 const UNFINISHED = ["pending", "streaming"];
 /** The page's `active-run` answer that says no run is in progress. */
-const noRunAnswer = (page: Page) =>
+const noRunAnswer = (page: Page, conversationId?: string) =>
   page.waitForResponse(
     async (r) =>
-      r.url().endsWith("/active-run") && r.ok() && ((await r.json()) as { run: unknown }).run === null,
+      r.url().endsWith(conversationId ? `/conversations/${conversationId}/active-run` : "/active-run") &&
+      r.ok() &&
+      ((await r.json()) as { run: unknown }).run === null,
     {
       timeout: 20_000,
     },
@@ -387,16 +389,28 @@ test("a reply that ends while the new conversation's first messages read is on i
   let held: (() => void) | undefined;
   let first: string | undefined;
   let reads = 0;
+  let captured = false;
+  const capturedGate = (() => {
+    let open!: () => void;
+    const p = new Promise<void>((r) => (open = r));
+    return { p, open };
+  })();
   await page.route("**/api/conversations/*/messages*", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
-    if (++reads > 1) {
+    if (captured) {
+      reads++;
       held?.();
       return route.continue();
     }
     const res = await route.fetch();
     const body: unknown = await res.json();
+    // #308: the new chat opens its conversation as soon as it is made — a read from before its message was written
+    // (no reply in it yet) is not the one this test is about.
+    if (replyStatus(body) === undefined) return route.fulfill({ response: res, json: body });
+    captured = true;
+    reads++;
     first = replyStatus(body);
-    // Only now may the run end.
+    capturedGate.open();
     await releaseGate(page, baseURL!, gate);
     // Released by the next read; without one (the bug), let go late so the stale answer shows.
     await new Promise<void>((r) => {
@@ -405,13 +419,14 @@ test("a reply that ends while the new conversation's first messages read is on i
     });
     await route.fulfill({ response: res, json: body });
   });
-  const ended = noRunAnswer(page);
   await page.goto("/");
   await send(page, `/gate ${gate}`);
   await page.waitForURL(/\/c\/[^/]+$/);
-  await ended;
+  await capturedGate.p;
   expect(UNFINISHED).toContain(first);
-  expect(reads).toBeGreaterThan(1);
+  // #308: no "no run" answer is taken as the end (the new chat's own reads may say so before its message is sent):
+  // the screen reads the messages again after the end — a new read, not the held one joined…
+  await expect.poll(() => reads, { timeout: 20_000 }).toBeGreaterThan(1);
   // After the screen read that no run is in progress: the saved reply, complete.
   await expect(reply(page)).toHaveAttribute("data-status", "complete");
   await expect(reply(page)).toContainText("끝났어요");

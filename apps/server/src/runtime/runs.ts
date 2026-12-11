@@ -6,9 +6,11 @@ import {
   MEMORY_TRIMMED_CODE,
   MEMORY_TRIMMED_TEXT,
   redactSecrets,
+  SEND_TAG_PREFIX,
   utf8Bytes,
   type CitationEntry,
   type CitationNotePart,
+  type FileFigure,
   type FinanceNotePart,
   StreamEvent,
   TableData,
@@ -187,6 +189,9 @@ const sha256 = (text: string) => crypto.createHash("sha256").update(text).digest
 /** What `runs.idempotency_key` holds: the client's key hashed (it is only ever compared). */
 export const idempotencyHash = (key: string) =>
   "sha256:" + crypto.createHash("sha256").update(key, "utf8").digest("hex");
+
+/** #308: a send's tag in its owner's message list, from the stored hash (`sendTagOfKey` of the key, shared). */
+export const sendTagOfHash = (stored: string) => sha256(SEND_TAG_PREFIX + stored).slice(0, 32);
 
 /**
  * What a runtime is handed, scrubbed again right before it is handed over (round 24): the history and prompt were
@@ -389,7 +394,10 @@ export type RunManagerOptions = {
    * Files the run made with `doc_create` (#49): those linked to its reply message (files/store.ts `generatedOf`).
    * Each gets a download chip (`file_ref`) under the reply when the run ends.
    */
-  generatedFiles?: (conversationId: string, messageId: string) => { id: string; name: string }[];
+  generatedFiles?: (
+    conversationId: string,
+    messageId: string,
+  ) => { id: string; name: string; figure?: FileFigure | undefined }[];
   /** The conversation's uploaded files for a fresh session's context (#45), from the file store (#22). */
   contextFiles?: (
     conversationId: string,
@@ -525,6 +533,28 @@ export class RunManager {
       .from(runs)
       .where(and(eq(runs.conversationId, conversationId), inArray(runs.status, ["queued", "running"])))
       .get();
+  }
+
+  /**
+   * #308: the send tag of each of these user messages that a keyed send wrote (its run's stored key hash, hashed
+   * again) — for the owner's message list only, so a list read that comes before the send's answer is matched.
+   */
+  sendTags(conversationId: string, userMessageIds: readonly string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!userMessageIds.length) return out;
+    const rows = this.db
+      .select({ userMessageId: runs.userMessageId, key: runs.idempotencyKey })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.conversationId, conversationId),
+          inArray(runs.userMessageId, [...userMessageIds]),
+          isNotNull(runs.idempotencyKey),
+        ),
+      )
+      .all();
+    for (const r of rows) if (r.userMessageId && r.key) out.set(r.userMessageId, sendTagOfHash(r.key));
+    return out;
   }
 
   /** The run started with this idempotency key (stored as its SHA-256 only, round 27: the key is client text). */
@@ -1042,8 +1072,21 @@ export class RunManager {
     } catch {
       return;
     }
+    // The finance table and chart a `finance_chart` call stored (#306, financials bars too): marked from their first
+    // card on, whatever tool ends first, so a run started here never leaves the chat for them.
+    let finance = new Set<string>();
+    try {
+      finance = new Set(this.artifacts.financePairs(row.id).flatMap((p) => [p.tableId, p.chartId]));
+    } catch {
+      // unmarked cards rather than no cards
+    }
     for (const ref of refs) {
-      const part: MessagePart = { type: "artifact_ref", artifactId: ref.artifactId, version: ref.version };
+      const part: MessagePart = {
+        type: "artifact_ref",
+        artifactId: ref.artifactId,
+        version: ref.version,
+        ...(finance.has(ref.artifactId) ? { finance: true as const } : {}),
+      };
       const at = parts.findIndex((p) => p.type === "artifact_ref" && p.artifactId === ref.artifactId);
       if (at === -1) {
         parts.push(part);
@@ -1061,7 +1104,7 @@ export class RunManager {
    * store (rows our tool wrote for this run's reply), never from the runtime's own report. Never breaks a reply.
    */
   private syncFileRefs(row: RunRow, parts: MessagePart[]): void {
-    let made: { id: string; name: string }[];
+    let made: { id: string; name: string; figure?: FileFigure | undefined }[];
     try {
       made = this.opts.generatedFiles?.(row.conversationId, row.assistantMessageId) ?? [];
     } catch {
@@ -1069,7 +1112,13 @@ export class RunManager {
     }
     for (const f of made) {
       if (parts.some((p) => p.type === "file_ref" && p.fileId === f.id)) continue;
-      const part: MessagePart = { type: "file_ref", fileId: f.id, name: f.name };
+      // A web picture (#307): its figure number, caption and source — from the server's own record.
+      const part: MessagePart = {
+        type: "file_ref",
+        fileId: f.id,
+        name: f.name,
+        ...(f.figure ? { figure: f.figure } : {}),
+      };
       parts.push(part);
       const partIndex = parts.filter((p) => p.type !== "reasoning").length - 1;
       this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });
@@ -1083,8 +1132,19 @@ export class RunManager {
    * One part per artifact, naming the version it shows (`artifactVersion`): when this run stores a newer version
    * (an `artifact_update` later in the same run), the part is replaced in place and streamed again, like the card
    * (review #111). Another run's versions never touch this answer (`refsOfRun` is this run's). Never breaks a reply.
+   *
+   * The chart drawn above it (#306): the part names (`chart`, ids only) the chart version the same call stored —
+   * taken from the pair that call recorded itself (`financePairs`, never inferred from the runtime's report; a
+   * recorded table gets its part even when no result reached the run), for price lines, comparisons and candles, and
+   * only while this run's newest versions of the table and the chart are still exactly that pair. An edit of either one
+   * in the same run breaks the pair: the part names no chart from then on (the chart's card stays), at its index —
+   * also when the edited table cannot be read (rescrubbed): the part then keeps its rows and only loses the chart.
+   * Each table on its own: one that fails never stops the others.
    */
   private syncFinanceTables(row: RunRow, parts: MessagePart[]): void {
+    let ids: string[];
+    let refs: { artifactId: string; version: number }[];
+    let pairs: ReturnType<ArtifactStore["financePairs"]>;
     try {
       const calls = new Set(
         parts.flatMap((p) =>
@@ -1093,43 +1153,90 @@ export class RunManager {
             : [],
         ),
       );
-      if (!calls.size) return;
-      const refs = this.artifacts.refsOfRun(row.conversationId, row.id);
-      const ids = new Set<string>();
+      pairs = this.artifacts.financePairs(row.id);
+      if (!calls.size && !pairs.length) return;
+      refs = this.artifacts.refsOfRun(row.conversationId, row.id);
+      // The tables the calls recorded themselves come first — also when no result reached the run (stopped or
+      // recovered between the store and the tool's end, review #309 r2) — then those a result names (as before).
+      const found = new Set<string>(pairs.map((p) => p.tableId));
       for (const p of parts) {
         if (p.type !== "tool_result" || p.isError || !calls.has(p.callId)) continue;
         const out = (typeof p.output === "string" ? safeJson(p.output) : p.output) as {
           table?: { artifactId?: unknown };
         } | null;
         const id = out?.table?.artifactId;
-        if (typeof id === "string") ids.add(id);
+        if (typeof id === "string") found.add(id);
       }
-      for (const id of ids) {
-        const ref = refs.find((r) => r.artifactId === id);
-        const a = ref && this.artifacts.get(id);
-        if (!ref || !a || a.kind !== "table") continue;
-        const at = parts.findIndex((q) => q.type === "table" && q.artifactId === id);
-        if (at !== -1 && (parts[at] as { artifactVersion?: number }).artifactVersion === ref.version)
-          continue;
-        const v = this.artifacts.version(id, ref.version);
-        const data = v && TableData.safeParse(JSON.parse(v.content));
-        if (!data?.success) continue;
-        const part: MessagePart = {
-          type: "table",
-          artifactId: id,
-          artifactVersion: ref.version,
-          columns: data.data.columns.map((label, i) => ({ key: `c${i}`, label })),
-          rows: data.data.rows.map((r) => Object.fromEntries(r.map((cell, i) => [`c${i}`, cell]))),
-        };
-        if (at === -1) parts.push(part);
-        else parts[at] = part;
-        const i = at === -1 ? parts.length - 1 : at;
-        const partIndex = parts.slice(0, i + 1).filter((q) => q.type !== "reasoning").length - 1;
-        this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });
-      }
+      ids = [...found];
     } catch {
-      // no table part rather than no reply (the artifact card is there)
+      return; // no table part rather than no reply (the artifact card is there)
     }
+    for (const id of ids)
+      try {
+        this.syncFinanceTable(
+          row,
+          parts,
+          id,
+          refs,
+          pairs.find((p) => p.tableId === id),
+        );
+      } catch {
+        // this table only
+      }
+  }
+
+  private syncFinanceTable(
+    row: RunRow,
+    parts: MessagePart[],
+    id: string,
+    refs: { artifactId: string; version: number }[],
+    pair: ReturnType<ArtifactStore["financePairs"]>[number] | undefined,
+  ): void {
+    const ref = refs.find((r) => r.artifactId === id);
+    const a = ref && this.artifacts.get(id);
+    if (!ref || !a || a.kind !== "table") return;
+    // The pair holds while this run's newest table and chart versions are the ones the call recorded — and only a
+    // price line, comparison or candle chart is drawn in the answer (financials bars stay cards).
+    const chart =
+      pair?.inlineChart &&
+      pair.tableVersion === ref.version &&
+      refs.some((r) => r.artifactId === pair.chartId && r.version === pair.chartVersion)
+        ? { artifactId: pair.chartId, version: pair.chartVersion }
+        : undefined;
+    const at = parts.findIndex((q) => q.type === "table" && q.artifactId === id);
+    const shown = at === -1 ? undefined : (parts[at] as Extract<MessagePart, { type: "table" }>);
+    const sameChart =
+      shown?.chart?.artifactId === chart?.artifactId && shown?.chart?.version === chart?.version;
+    if (shown && shown.artifactVersion === ref.version && sameChart) return;
+    let data: TableData | undefined;
+    try {
+      const v = this.artifacts.version(id, ref.version);
+      const parsed = v ? TableData.safeParse(JSON.parse(v.content)) : undefined;
+      data = parsed?.success ? parsed.data : undefined;
+    } catch {
+      data = undefined; // unreadable (a rescrubbed version is no JSON)
+    }
+    let part: MessagePart;
+    if (data)
+      part = {
+        type: "table",
+        artifactId: id,
+        artifactVersion: ref.version,
+        columns: data.columns.map((label, i) => ({ key: `c${i}`, label })),
+        rows: data.rows.map((r) => Object.fromEntries(r.map((cell, i) => [`c${i}`, cell]))),
+        ...(chart ? { chart } : {}),
+      };
+    else if (shown?.chart && !chart) {
+      // The new table cannot be read: the part keeps its rows, but the pair is gone — no chart any more.
+      const { chart: _gone, ...rest } = shown;
+      void _gone;
+      part = rest;
+    } else return;
+    if (at === -1) parts.push(part);
+    else parts[at] = part;
+    const i = at === -1 ? parts.length - 1 : at;
+    const partIndex = parts.slice(0, i + 1).filter((q) => q.type !== "reasoning").length - 1;
+    this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });
   }
 
   private pushNote(row: RunRow, parts: MessagePart[], note: FinanceNotePart | CitationNotePart): void {

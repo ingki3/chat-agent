@@ -1,4 +1,5 @@
 import type { WebWorker } from "../web/service.js";
+import { solidPng } from "../web/images.js";
 
 /**
  * Citation fixtures (#25): pretend pages and search results, and the scenarios that cite them. Used by the
@@ -14,7 +15,15 @@ import type { WebWorker } from "../web/service.js";
 export const FIXTURE_HOST = "fixture.agentlee.test";
 const u = (p: string) => `https://${FIXTURE_HOST}${p}`;
 
-export type FixturePage = { url: string; title: string; site: string; publishedAt?: string; text: string };
+export type FixturePage = {
+  url: string;
+  title: string;
+  site: string;
+  publishedAt?: string;
+  text: string;
+  /** Its representative picture (#307: og:image), as worker.mjs `pageImage` reports it. */
+  image?: { url: string; alt?: string };
+};
 
 export const FIXTURE_PAGES: readonly FixturePage[] = [
   {
@@ -46,6 +55,22 @@ export const FIXTURE_PAGES: readonly FixturePage[] = [
   },
 ];
 
+/**
+ * 답변 안 출처 이미지 (#307): a travel page with a representative picture, and the picture itself — a synthetic PNG
+ * made here (no network, no real photo). Its EXIF-free bytes are what the fixture worker answers for its address.
+ */
+export const IMAGE_PAGE: FixturePage = {
+  url: u("/travel/seongsan.html"),
+  title: "성산일출봉 여행 안내",
+  site: "여행 안내소",
+  text: "성산일출봉은 제주도 동쪽 끝에 있는 오름이다.\n정상까지는 걸어서 25분쯤 걸린다.",
+  image: { url: u("/img/seongsan.png"), alt: "바다 위로 솟은 성산일출봉" },
+};
+/** Fixture pictures by address (#307). */
+export const FIXTURE_IMAGES: ReadonlyMap<string, Buffer> = new Map([
+  [IMAGE_PAGE.image!.url, solidPng(320, 200, [70, 140, 90])],
+]);
+
 /** Thirty news pages (#150: an answer with many sources — the compact display). */
 export const MANY_PAGES: readonly FixturePage[] = Array.from({ length: 30 }, (_, i) => {
   const k = i + 1;
@@ -75,7 +100,7 @@ export const FIXTURE_SEARCH: Readonly<
 };
 
 export type CitationCall = {
-  tool: "web_search" | "web_fetch" | "sources_list" | "cite";
+  tool: "web_search" | "web_fetch" | "sources_list" | "cite" | "web_image_attach";
   input: Record<string, unknown>;
   /** Text the FakeRuntime writes before this call (the model narrating its work between calls, #202). */
   before?: string;
@@ -298,6 +323,27 @@ export const CITATION_SCENARIOS = {
     ].join("\n"),
   },
   /**
+   * 답변 안 출처 이미지 (#307): a page read, its picture added (the server fetches, checks and stores it), the answer
+   * places it with its marker between cited paragraphs. The browser loads only the stored copy.
+   */
+  image: {
+    calls: [
+      { tool: "web_fetch", input: { url: IMAGE_PAGE.url } },
+      { tool: "web_image_attach", input: { image: "$0.imageHandle", caption: "성산일출봉 전경" } },
+      {
+        tool: "cite",
+        input: { sourceId: "$0.sourceId", snippet: "성산일출봉은 제주도 동쪽 끝에 있는 오름이다." },
+      },
+    ],
+    answer: [
+      "성산일출봉은 제주도 동쪽 끝에 있는 오름이에요[1].",
+      "",
+      "[그림 1]",
+      "",
+      "사진처럼 바다 쪽으로 솟아 있어요.",
+    ].join("\n"),
+  },
+  /**
    * A follow-up that cites pages fetched in an earlier answer of the same conversation (after `conflict`): found
    * with sources_list, checked again against the stored text. `[3]` was never cited in this answer.
    */
@@ -383,7 +429,7 @@ export function resolveRefs(input: unknown, outputs: (id: string) => unknown): u
  * fails as unreachable). Only for the FakeRuntime mode and tests.
  */
 export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
-  const pages = new Map([...FIXTURE_PAGES, ...MANY_PAGES].map((p) => [p.url, p]));
+  const pages = new Map([...FIXTURE_PAGES, ...MANY_PAGES, IMAGE_PAGE].map((p) => [p.url, p]));
   return async (job, proxy) => {
     if (job.op === "fetch") {
       const p = pages.get(job.url);
@@ -397,7 +443,15 @@ export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
           contentType: "text/html",
           text: p.text,
           truncated: false,
+          ...(p.image ? { images: [{ ...p.image, raw: p.image.url }] } : {}),
         };
+    }
+    if (job.op === "image") {
+      // Only the registered synthetic pictures: any other picture job fails here, before any network (#307 review).
+      const b = FIXTURE_IMAGES.get(job.url);
+      return b
+        ? { ok: true, finalUrl: job.url, status: 200, kind: "png", image: b.toString("base64") }
+        : { ok: false, code: "web_unreachable" };
     }
     if (job.op === "search") {
       const hits = FIXTURE_SEARCH[job.query];

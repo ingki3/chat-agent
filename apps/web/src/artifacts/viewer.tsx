@@ -16,6 +16,7 @@ import { ShareButton } from "../shares/ShareDialog.js";
 import { PublicLinkButton } from "../public-links/PublicLinkDialog.js";
 import { RichText } from "../chat/RichText.js";
 import { onStreamOpen } from "../build-version.js";
+import { readFresh, useGeneration, useRounds } from "../rounds.js";
 
 /**
  * The artifact viewer of the `/a/:id` page (#27, #172): the sandboxed frame — or, for markdown and code, the chat's
@@ -149,7 +150,15 @@ async function serverExport(id: string, version: number, format: ArtifactExportF
 export type ArtifactViewer = ReturnType<typeof useArtifactViewer>;
 
 /** Who holds the chosen version: the artifact page keeps it in the address (`?v=`); undefined = the newest. */
-export type VersionControl = { version: number | undefined; setVersion: (v: number | undefined) => void };
+export type VersionControl = {
+  version: number | undefined;
+  setVersion: (v: number | undefined) => void;
+  /**
+   * `version` is an explicit pin (`?v=N`, e.g. an answer's finance chart, #306): when the artifact no longer has it for
+   * this viewer (gone, or outside their share), a notice — never another version in its place.
+   */
+  pinned?: boolean;
+};
 
 /**
  * One artifact as a viewer shows it. The chosen version is the viewer's own, or `control`'s (the panel's address).
@@ -231,13 +240,20 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     queryFn: () => artifacts.get(id),
     retry: false,
     enabled: !revoked,
+    // Re-read in confirmation rounds below, never on the cache's own schedule.
+    staleTime: 0,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
   });
+
   if (query.isSuccess && !loaded) setLoaded(true);
   const data = query.data;
   const [own, setOwn] = useState<number | undefined>();
   const chosen = control ? control.version : own;
   const setPicked = control ? control.setVersion : setOwn;
   const picked = data?.versions.some((v) => v.version === chosen) ? chosen : undefined;
+  // A pinned version the viewer no longer has: a notice in its place, never the newest instead (#306 review).
+  const missing = !!data && !!control?.pinned && chosen !== undefined && picked === undefined;
   const [exporting, setExporting] = useState<ArtifactExportFormat | undefined>();
   const [exportError, setExportError] = useState<string | undefined>();
   const revert = useMutation({
@@ -247,7 +263,26 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
       setPicked(undefined);
     },
   });
-  const version = data ? (picked ?? data.latestVersion) : undefined;
+  const version = data && !missing ? (picked ?? data.latestVersion) : undefined;
+  // Never trusted from the cache (#306 replan RX2): on mount, window focus, the tab shown again and back online, a
+  // round cancels any read on its way and reads the detail again; the title and the body show only once the current
+  // round's own read succeeded (`confirmed`), so a document or title from before a rescrub is not shown again.
+  // A detail read on its way before this page mounted (a card's, another screen's) may carry what was true before a
+  // rescrub: the first round never takes it (#306 review).
+  const [readBeforeMount] = useState(() => qc.getQueryState(key)?.fetchStatus === "fetching");
+  const check = useRounds(
+    // The first round joins the read this page starts as it mounts (one read, not two) unless one was on its way
+    // before; any later round cancels a read on its way and reads again.
+    ({ n, current, signal }) =>
+      readFresh(qc, key, () => artifacts.get(id), n === 1 && !readBeforeMount, current, signal),
+    // Confirmed for this artifact **and version**: another version is a resume round, and nothing confirmed for the
+    // one before shows for it, from its first render on (#306 review).
+    // An explicit pin (`?v=N`) is the key from the first round on: no round for an unknown version first.
+    { enabled: !revoked, key: `${id}:${(control?.pinned ? control.version : version) ?? "-"}` },
+  );
+  // A detail read paused offline (an invalidation, a run followed) is not a confirmation either (#306 review): the title
+  // is the fixed one and the body hidden until a round succeeds again (back online).
+  const confirmed = check.confirmed && !query.isError && query.fetchStatus !== "paused";
   const [owner, setOwner] = useState(false);
   useAccessWatch(id, {
     shown: loaded,
@@ -257,7 +292,8 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     onOwner: () => setOwner(true),
   });
   const info = data?.versions.find((v) => v.version === version);
-  const title = info?.title ?? data?.title ?? "";
+  // A fixed title until the detail is confirmed again (a title masked since must not show from the cache).
+  const title = confirmed ? (info?.title ?? data?.title ?? "") : "아티팩트";
   // A chart's PNG is drawn here first; the server renders it only when that fails. Everything else is the server's.
   const exportAs = async (format: ArtifactExportFormat) => {
     if (!data || version === undefined) return;
@@ -285,6 +321,10 @@ export function useArtifactViewer(id: string, control?: VersionControl) {
     data: revoked ? undefined : data,
     error: query.error,
     version,
+    /** The pinned version is not (or no longer) there for this viewer. */
+    missing,
+    /** The detail was read after the screen last came back: the body may show what it names. */
+    confirmed,
     title,
     pick,
     revert,
@@ -352,7 +392,8 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
           </span>
         )}
         {v.owner && (
-          <ShareButton item={{ kind: "artifact", id: data.id, title: data.title }} className="small ghost" />
+          // The title as confirmed again (a fixed one until then, #306 review).
+          <ShareButton item={{ kind: "artifact", id: data.id, title: v.title }} className="small ghost" />
         )}
         {v.owner && !redacted && data.kind !== "document" && (
           <PublicLinkButton artifactId={data.id} version={version} title={v.title} className="small ghost" />
@@ -388,14 +429,26 @@ export function ArtifactToolbar({ v }: { v: ArtifactViewer }) {
  * A `document` artifact (#49): the generated file it names, as a download of the original (#22's route — owner
  * only, never shown inline). The preview comes with the file viewer (#24).
  */
-function DocumentBody({ id, version }: { id: string; version: number }) {
+function DocumentBody({
+  id,
+  version,
+  hash,
+  confirmed,
+}: {
+  id: string;
+  version: number;
+  /** The version's content hash as last checked: a rescrubbed reference is read again (#306 review). */
+  hash: string;
+  /** The detail was read again since the screen came back: only then is the file's name shown. */
+  confirmed: boolean;
+}) {
   // Its own key: the cached value is the document reference, not the version's content.
   const query = useQuery({
-    queryKey: [...artifactKey(id), "v", version, "document"],
+    queryKey: [...artifactKey(id), "v", version, "document", hash],
     queryFn: () => artifacts.document(id, version),
     retry: false,
   });
-  const ref = query.data;
+  const ref = confirmed ? query.data : undefined;
   return (
     <div className="empty">
       {ref ? (
@@ -406,7 +459,7 @@ function DocumentBody({ id, version }: { id: string; version: number }) {
         </p>
       ) : (
         <p>
-          {!query.isError
+          {!query.isError || !confirmed
             ? "문서를 불러오는 중이에요."
             : query.error instanceof ResponseReadError
               ? errorText(query.error) // an answer (or its document reference) this page cannot read (#262)
@@ -448,14 +501,20 @@ function TextBody({
   version,
   kind,
   language,
+  hash,
+  hidden,
 }: {
   id: string;
   version: number;
   kind: "markdown" | "code";
   language: string | null;
+  /** The version's content hash as last checked: a rescrubbed version is read again (#306 review). */
+  hash: string;
+  /** The detail is being read again: nothing of the version is shown meanwhile. */
+  hidden: boolean;
 }) {
   const query = useQuery({
-    queryKey: [...artifactKey(id), "v", version],
+    queryKey: [...artifactKey(id), "v", version, hash],
     queryFn: () => artifacts.version(id, version),
     retry: false,
   });
@@ -470,7 +529,13 @@ function TextBody({
   const lang = language && /^[a-z0-9+#._-]+$/.test(language) ? language : "";
   const text = kind === "markdown" ? content : fenced(content, lang);
   return (
-    <div className="artifact-doc" data-testid="artifact-text" data-kind={kind} data-version={version}>
+    <div
+      className="artifact-doc"
+      data-testid="artifact-text"
+      data-kind={kind}
+      data-version={version}
+      style={hidden ? { visibility: "hidden" } : undefined}
+    >
       <RichText text={text} visual={kind === "markdown"} />
     </div>
   );
@@ -489,7 +554,15 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
   if (v.revoked) return <ArtifactRevoked />;
   if (!data || version === undefined) return null;
   if (isRedactedVersion(v)) return <ArtifactRedacted />;
-  if (data.kind === "document") return <DocumentBody id={data.id} version={version} />;
+  if (data.kind === "document")
+    return (
+      <DocumentBody
+        id={data.id}
+        version={version}
+        hash={data.versions.find((x) => x.version === version)?.contentHash ?? ""}
+        confirmed={v.confirmed}
+      />
+    );
   if (data.kind === "markdown" || data.kind === "code")
     return (
       <TextBody
@@ -498,15 +571,52 @@ export function ArtifactBody({ v }: { v: ArtifactViewer }) {
         version={version}
         kind={data.kind}
         language={data.versions.find((x) => x.version === version)?.language ?? data.language}
+        hash={data.versions.find((x) => x.version === version)?.contentHash ?? ""}
+        hidden={!v.confirmed}
       />
     );
+  const shown = data.versions.find((x) => x.version === version);
+  return (
+    <OriginalFrame
+      id={data.id}
+      version={version}
+      title={v.title}
+      // The artifact and version are part of what is confirmed: a restored version with the same title and content is
+      // still another frame, made only once it is confirmed (#306 review).
+      signature={shown ? `${data.id}:${version}\u0000${shown.contentHash}\u0000${shown.title}` : ""}
+      confirmed={v.confirmed}
+    />
+  );
+}
+
+/**
+ * The sandboxed original of a version (#306 review): a new frame whenever the version's content hash or title changes
+ * as confirmed (compared in memory — nothing of them goes into the address; the original is `no-store`), so a
+ * document from before a rescrub (the page shows the title too) never stays on screen; none before the first
+ * confirmation, and hidden while a check runs.
+ */
+function OriginalFrame({
+  id,
+  version,
+  title,
+  signature,
+  confirmed,
+}: {
+  id: string;
+  version: number;
+  title: string;
+  signature: string;
+  confirmed: boolean;
+}) {
+  const generation = useGeneration(signature, confirmed);
+  if (!generation) return <div className="empty muted">불러오는 중…</div>;
   return (
     <iframe
-      // A new frame per version: nothing of one version's document carries over to the next.
-      key={`${data.id}:${version}`}
+      key={`${id}:${version}:${generation}`}
       className="artifact-frame"
-      title={v.title}
-      src={artifactRawPath(data.id, version)}
+      title={title}
+      src={artifactRawPath(id, version)}
+      style={confirmed ? undefined : { visibility: "hidden" }}
       sandbox={ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
       data-testid="artifact-frame"
@@ -528,6 +638,12 @@ export function ViewerBody({ v }: { v: ArtifactViewer }) {
       </div>
     );
   if (!v.data) return <div className="empty muted">불러오는 중…</div>;
+  if (v.missing)
+    return (
+      <div className="empty" role="alert" data-testid="artifact-version-missing">
+        <p>이 버전은 볼 수 없어요. 지워졌거나 더 이상 나에게 공유되지 않아요.</p>
+      </div>
+    );
   return (
     <>
       <ArtifactToolbar v={v} />

@@ -37,7 +37,9 @@ export type Step = { next: Deferred; send: Queued | null };
 
 /** Enter (or "보내기"): send now, queue, hint, or nothing to send. */
 export function enter(s: Deferred, c: EnterContext): Step {
-  if (!c.text.trim() || c.sending) return { next: s, send: null };
+  if (!c.text.trim()) return { next: s, send: null };
+  // #308: the previous message is still on its way (the composer already empty): a new one waits for its reply.
+  if (c.sending) return { next: { queued: s.queued, hint: "busy" }, send: null };
   if (c.uploading) return { next: { queued: null, hint: "uploading" }, send: null };
   const now: Queued = { text: c.text, fileIds: [...c.fileIds] };
   if (!c.busy) return { next: IDLE, send: now };

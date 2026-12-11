@@ -370,8 +370,9 @@ export class ResearchEngine {
           runtime: "claude-code",
         });
         // The job reads the files of this question and the conversation's earlier ones (#211 decision 5).
+        // Never a web picture's copy (#307): no text source (it is never extracted), so no input of the job either.
         const earlier = (files?.list(conv.id) ?? [])
-          .filter((f) => f.messageId !== null && !fileIds.includes(f.id))
+          .filter((f) => f.messageId !== null && !fileIds.includes(f.id) && !files?.isWebImage(f.id))
           .map((f) => f.id);
         const row = store.create({
           id,
@@ -416,7 +417,7 @@ export class ResearchEngine {
     if (!plan) throw new ResearchError("research_state", 409);
     this.stillClaude(row);
     if (this.busy(userId)) throw new ResearchError("research_busy", 409);
-    const hasFiles = fileIdsOf(row).length > 0;
+    const hasFiles = this.eligibleFileIds(row).length > 0;
     const subQuestions = (edits ?? plan.subQuestions).slice(0, this.limits.maxSubQuestions).map((q, i) => ({
       id: `q${i + 1}`,
       question: q.question.trim().slice(0, RESEARCH_LIMITS.subQuestionChars),
@@ -822,8 +823,21 @@ export class ResearchEngine {
     return wanted.filter((t) => mine.has(t));
   }
 
-  private files(row: ResearchJobRow): AttachedFile[] {
+  /**
+   * The job's files that can be its input: its stored list, each one that the file tools' rule lets the job read now
+   * (`FileTools.fileFor` — the owner's, of a message still active, not a web picture's copy, #307 review r5). The one
+   * list for the card (its count), the approval and the steps — also for a job stored before.
+   */
+  eligibleFileIds(row: ResearchJobRow): string[] {
     const ids = fileIdsOf(row);
+    const tools = this.deps.fileTools;
+    if (!ids.length || !tools) return [];
+    const scope = { conversationId: row.conversationId, userId: row.ownerId };
+    return ids.filter((id) => !!tools.fileFor(scope, id));
+  }
+
+  private files(row: ResearchJobRow): AttachedFile[] {
+    const ids = this.eligibleFileIds(row);
     if (!ids.length || !this.deps.fileTools) return [];
     const scope = { conversationId: row.conversationId, userId: row.ownerId };
     return ids.flatMap((fid) => {

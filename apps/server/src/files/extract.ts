@@ -539,6 +539,8 @@ export class FileExtracts {
   /** Queues a file for extraction (a pending row first, so readers see `pending`). */
   enqueue(fileId: string): void {
     if (this.closed) return;
+    // A web picture's copy (#307, replan RZ4): never extracted (no OCR) — its text is no source, for anyone.
+    if (this.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(fileId)) return;
     this.db.$client
       .prepare(
         `INSERT INTO file_extracts (file_id, status, extractor, updated_at) SELECT id, 'pending', ?, ? FROM files

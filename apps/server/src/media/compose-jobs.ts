@@ -584,6 +584,10 @@ export class ComposeJobs {
           `${w.where}: not a file of this conversation (file_list)`,
         );
       if (!inputKindOf(f.kind)) throw new ToolError("compose_input_kind", `${w.where}: a ${f.kind} file`);
+      // A web picture's copy (#307, `web_images`): never an input — the video would carry it past the web mark
+      // (a youth viewer of a share, 확정 3).
+      if (this.o.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(f.id))
+        throw new ToolError("compose_input_kind", `${w.where}: a picture added from the web`);
       bytes += f.bytes;
       rows.set(w.id, f);
     }

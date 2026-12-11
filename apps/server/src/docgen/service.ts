@@ -103,6 +103,10 @@ export class DocGenService {
       .get();
     if (!m?.active) throw new DocError("doc_image_not_found");
     if (!PICTURE_KINDS.has(f.kind)) throw new DocError("doc_image_unsupported");
+    // A web picture's copy (#307, `web_images`): never put into a generated document — that file would carry it
+    // past the web mark (a youth viewer of a share, 확정 3; a reference input, 확정 4).
+    if (this.opts.db.$client.prepare("SELECT 1 FROM web_images WHERE file_id = ?").get(f.id))
+      throw new DocError("doc_image_unsupported");
     if (f.bytes > DOC_LIMITS.imageBytes) throw new DocError("doc_image_too_large");
     return f;
   }

@@ -66,6 +66,24 @@ export type SkillSpec = SkillInfo & {
    * writes its id into the item as `sourceId` (the item is an object of the parsed output).
    */
   searchHits?(output: unknown): { item: Record<string, unknown>; hit: SearchHit }[];
+  /**
+   * The picture results in a successful output (#307, search-google `type: "images"`): each item of the parsed output
+   * with the picture's address (`imageUrl`) and its page (`link`, also one of `searchHits`). The host keeps the
+   * address on the server, takes it out of the item and puts a handle in its place (`imageHandle`).
+   */
+  imageHits?(output: unknown): ImageHit[];
+};
+
+/**
+ * One image search result (#307): its item, its index in the output's `images`, the picture's address and its
+ * thumbnail's (normalized, the fragment dropped — what a request asks for) and its independent page.
+ */
+export type ImageHit = {
+  item: Record<string, unknown>;
+  index: number;
+  imageUrl: string;
+  thumbnailUrl?: string;
+  pageUrl: string;
 };
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
@@ -207,7 +225,7 @@ export const KR_STOCK_SKILL: SkillSpec = {
   timeoutMs: 40_000,
 };
 
-/** Serper's API host (#171): the search, news and video endpoints and `/resolve`. */
+/** Serper's API host (#171): the search, news, video and image (#307) endpoints and `/resolve`. */
 export const SERPER_HOST = "google.serper.dev";
 
 /**
@@ -227,6 +245,192 @@ export function isGoogleRedirect(raw: string): boolean {
   return /(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$/.test(host) && /^\/(goto|url)\/?$/i.test(u.pathname);
 }
 
+/**
+ * THE identity of an address (#307 review r7): the request the web worker actually sends for it — scheme, host as
+ * the `Host` header carries it (lower case, no default port) and the request target (path and query, worker.mjs
+ * `wireRequest`). So a fragment (never sent) and an empty query (`/a?`, the same request as `/a`) make no other
+ * address. Undefined for anything that is not an absolute http(s) address. Every identity check of web pictures uses
+ * it: a page against its picture, a handle reused, a page against every picture of a search answer.
+ */
+export function requestKey(v: unknown): string | undefined {
+  const s = typeof v === "string" ? v.trim() : v instanceof URL ? v.toString() : "";
+  if (!s) return undefined;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+    return `${u.protocol}//${u.host}${u.pathname}${u.search}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a raw address is an absolute http(s) one without user information (`user:pass@`). */
+function plainAddress(v: unknown): boolean {
+  if (typeof v !== "string" || !v.trim()) return false;
+  try {
+    const u = new URL(v.trim());
+    return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+/** A picture address as a request asks for it: absolute, or scheme-relative (`//host/path`) read as https. */
+function pictureKey(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const t = v.trim();
+  return requestKey(t) ?? (t.startsWith("//") ? requestKey(`https:${t}`) : undefined);
+}
+
+/**
+ * A URL-shaped text as the request it names, without its scheme (`host/path?query`): absolute, scheme-relative or
+ * scheme-less (`host/path`, read as https). Undefined when it names none. Both sides of the picture comparison are
+ * also compared in this form (review r12: `…/풍경.jpg` and `…/%ED%92%8D%EA%B2%BD.jpg` are one request).
+ */
+function addressKey(v: string): string | undefined {
+  const t = v.trim();
+  if (!t) return undefined;
+  // Spaces inside (a decoded `my photo.jpg`) are encoded by the URL serialization, not a reason to skip (r13).
+  const key = pictureKey(t) ?? (/^[a-z][a-z0-9+.-]*:/i.test(t) ? undefined : requestKey(`https://${t}`));
+  return key?.replace(/^https?:\/\//i, "");
+}
+
+/**
+ * The forms of picture addresses a page link must not hold: every raw value as written — whether or not it is a
+ * usable address (review r10: a scheme-relative `//host/path` of a result that gets no handle still counts) — plus,
+ * when it normalizes, as a request asks for it (with and without its scheme — review r12); each also without its
+ * scheme. No length minimum (review r9).
+ */
+function pictureForms(values: unknown[]): string[] {
+  return [
+    ...new Set(
+      values
+        .flatMap((v) => {
+          if (typeof v !== "string") return [];
+          const key = pictureKey(v);
+          const bare = addressKey(v);
+          return [v.trim(), ...(key ? [key] : []), ...(bare ? [bare] : [])];
+        })
+        .flatMap((v) => [v, v.replace(/^(https?:)?\/\//i, "")])
+        .filter((v) => v.length > 0),
+    ),
+  ];
+}
+
+/**
+ * The pieces of an address read on their own: the whole, its path segments, its query and fragment, every query
+ * name and value (split at `&` and `;`, the value after its first `=` — a URL inside stays whole), and every piece
+ * between separators.
+ */
+function addressPieces(f: string): string[] {
+  const out = [f, ...f.split(/[/?&=#;]/)];
+  const hash = f.indexOf("#");
+  const q = f.indexOf("?");
+  const body = hash >= 0 ? f.slice(0, hash) : f;
+  if (hash >= 0) out.push(f.slice(hash + 1));
+  const parts = [
+    q >= 0 && (hash < 0 || q < hash) ? body.slice(q + 1) : "",
+    hash >= 0 ? f.slice(hash + 1) : "",
+  ];
+  if (q >= 0 && (hash < 0 || q < hash)) out.push(...body.slice(0, q).split("/"));
+  for (const part of parts)
+    if (part) {
+      out.push(part);
+      for (const pair of part.split(/[&;]/)) {
+        const eq = pair.indexOf("=");
+        out.push(pair);
+        if (eq >= 0) out.push(pair.slice(0, eq), pair.slice(eq + 1));
+      }
+    }
+  return out;
+}
+
+/**
+ * Whether a page link holds one of these picture forms — as written or percent-decoded (twice), any case. The whole
+ * address and each of its pieces (`addressPieces`) are decoded on their own (review r11), and a piece that cannot
+ * be decoded counts as holding one: such a page is never a source (fail closed). Every URL-shaped form is compared
+ * as the request it names too (`addressKey`, review r12) — a percent-encoded and a plain spelling of one picture
+ * match.
+ */
+function holdsPicture(link: string, pageKey: string, pictures: readonly string[]): boolean {
+  if (!pictures.length) return false;
+  const forms = new Set([link, pageKey]);
+  let next = [link, pageKey];
+  for (let i = 0; i < 2; i++) {
+    const found: string[] = [];
+    for (const f of next)
+      for (const piece of addressPieces(f)) {
+        let d: string;
+        let form: string;
+        try {
+          d = decodeURIComponent(piece);
+          // As a form value too (application/x-www-form-urlencoded: `+` is a space — review r13).
+          form = decodeURIComponent(piece.replace(/\+/g, " "));
+        } catch {
+          return true;
+        }
+        for (const v of [piece, d, form])
+          if (!forms.has(v)) {
+            forms.add(v);
+            found.push(v);
+          }
+      }
+    next = found;
+  }
+  // Each form as a request, and every address inside it as one too (from each `scheme://` or `//` to the end — an
+  // address written unencoded in a path or a value: `/proxy/https://IMG.test:443/a.jpg`).
+  for (const f of [...forms])
+    for (const m of [{ index: 0 }, ...f.matchAll(/(?:https?:)?\/\//gi)]) {
+      const key = addressKey(f.slice(m.index));
+      if (key) forms.add(key);
+    }
+  const low = [...forms].map((f) => f.toLowerCase());
+  return pictures.some((v) => low.some((f) => f.includes(v.toLowerCase())));
+}
+
+/**
+ * An image search result's page and picture (#307): its page (`link`) only when it is an independent page — not a
+ * Google redirect, its addresses plain (absolute http(s), no user information — judged on the raw values before any
+ * normalizing, review r8), its page not a picture of the answer and not holding one (`pictures`: every picture and
+ * thumbnail of the whole answer, as written and as requested — review r7·r8; default: its own). Such a result is
+ * neither a source nor shown to the model (the link would hand it a picture's address).
+ */
+export function imageResultOf(
+  x: Record<string, unknown>,
+  pictures: readonly string[] = pictureForms([x.imageUrl, x.thumbnailUrl]),
+): { pageUrl: string; imageUrl?: string; thumbnailUrl?: string } | undefined {
+  // A page address longer than a source keeps is no page — refused before it is parsed or split (review r13); its
+  // picture and thumbnail still count in the whole answer's comparison (`pictures` is built by the caller).
+  if (typeof x.link !== "string" || x.link.length > SERPER_PAGE_LINK_MAX) return undefined;
+  if (!plainAddress(x.link)) return undefined;
+  if (x.imageUrl !== undefined && !plainAddress(x.imageUrl)) return undefined;
+  if (
+    x.thumbnailUrl !== undefined &&
+    x.thumbnailUrl !== null &&
+    x.thumbnailUrl !== "" &&
+    !plainAddress(x.thumbnailUrl)
+  )
+    return undefined;
+  const pageUrl = requestKey(x.link);
+  if (!pageUrl || isGoogleRedirect(pageUrl)) return undefined;
+  const imageUrl = requestKey(x.imageUrl);
+  const thumbnailUrl = requestKey(x.thumbnailUrl);
+  if (pageUrl === imageUrl || pageUrl === thumbnailUrl) return undefined;
+  // A page whose own address is or holds a picture of the answer (a viewer page `…?u=<picture>`), as written or
+  // percent-encoded: showing or storing it would hand the address on — not a page of its own.
+  if (holdsPicture(String(x.link), pageUrl, pictures)) return undefined;
+  return { pageUrl, ...(imageUrl ? { imageUrl } : {}), ...(thumbnailUrl ? { thumbnailUrl } : {}) };
+}
+
+/** Longest page address of an image result (the server's `WEB_IMAGE_LIMITS.pageUrlChars`). */
+export const SERPER_PAGE_LINK_MAX = 2048;
+
+/**
+ * Image results one search-google answer may hold at all (review r9): more is no answer we take (none of its results
+ * is used) — so the comparison of every page with every picture of the answer stays bounded.
+ */
+export const SERPER_IMAGES_MAX = 100;
+
 /** Results one search-google output registers as sources at most (a page of each kind is ~10). */
 const SERPER_HITS_MAX = 30;
 
@@ -239,10 +443,13 @@ const SERPER_HITS_MAX = 30;
 export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   name: "search-google",
   description:
-    "Google web, news and video search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable result gets a sourceId. Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.",
+    "Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable web, news or video result gets a sourceId. Type images (only when the user asked for pictures) answers only {images: [{imageHandle, position, domain, imageWidth, imageHeight}]} — no titles, links or addresses; add a picture with web_image_attach. Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.",
   input: {
     query: text(300).describe("Search words (Google operators such as site: or quotes are allowed)."),
-    type: z.enum(["search", "news", "videos"]).optional().describe("search = web (default), news, videos."),
+    type: z
+      .enum(["search", "news", "videos", "images"])
+      .optional()
+      .describe("search = web (default), news, videos, images (pictures, #307)."),
     gl: z
       .string()
       .regex(/^[a-z]{2}$/)
@@ -278,10 +485,14 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   // A search right after another can wait for /resolve (the script sleeps up to 35 s once for `retryAfter`).
   timeoutMs: 60_000,
   maxCallsPerRun: 5,
-  // { organic | news | videos: [{ title, link, snippet, date?, source?, ... }], searchParameters, credits }
+  // { organic | news | videos | images: [{ title, link, snippet, date?, source?, ... }], searchParameters, credits }
+  // An image result (#307) is { title, imageUrl, imageWidth, imageHeight, thumbnailUrl, source, domain, link, ... }:
+  // its page (`link`) is the source.
   searchHits: (output) => {
     if (!output || typeof output !== "object" || Array.isArray(output)) return [];
     const o = output as Record<string, unknown>;
+    // Image results (#307) are not here: the server registers their pages itself, from its own values, once it has
+    // judged each one (web/images.ts `searchImage`).
     return (["organic", "news", "videos"] as const)
       .flatMap((k) => {
         const list = o[k];
@@ -292,7 +503,7 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
           const url = str(x.link);
           const title = str(x.title);
           if (!url || !title || isGoogleRedirect(url)) return [];
-          const site = str(x.source);
+          const site = str(x.source) ?? str(x.domain);
           const publishedAt = str(x.date);
           const snippet = str(x.snippet);
           return [
@@ -308,6 +519,44 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
             },
           ];
         });
+      })
+      .slice(0, SERPER_HITS_MAX);
+  },
+  imageHits: (output) => {
+    if (!output || typeof output !== "object" || Array.isArray(output)) return [];
+    const list = (output as Record<string, unknown>).images;
+    if (!Array.isArray(list) || list.length > SERPER_IMAGES_MAX) return [];
+    // Every picture and thumbnail of the whole answer (review r7·r8): a result whose page is or holds any of them —
+    // its own or another result's — is no page of its own.
+    const all = pictureForms(
+      list.flatMap((item: unknown) =>
+        item && typeof item === "object"
+          ? [(item as Record<string, unknown>).imageUrl, (item as Record<string, unknown>).thumbnailUrl]
+          : [],
+      ),
+    );
+    const pictures = new Set(
+      list.flatMap((item: unknown) => {
+        if (!item || typeof item !== "object") return [];
+        const x = item as Record<string, unknown>;
+        return [pictureKey(x.imageUrl), pictureKey(x.thumbnailUrl)].filter((k): k is string => !!k);
+      }),
+    );
+    return list
+      .flatMap((item: unknown, index): ImageHit[] => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+        const x = item as Record<string, unknown>;
+        const r = imageResultOf(x, all);
+        if (!r?.imageUrl || pictures.has(r.pageUrl)) return [];
+        return [
+          {
+            item: x,
+            index,
+            imageUrl: r.imageUrl,
+            ...(r.thumbnailUrl ? { thumbnailUrl: r.thumbnailUrl } : {}),
+            pageUrl: r.pageUrl,
+          },
+        ];
       })
       .slice(0, SERPER_HITS_MAX);
   },

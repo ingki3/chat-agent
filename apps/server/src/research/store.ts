@@ -253,6 +253,8 @@ export function toResearchJob(
     contentKey?: ((sourceId: string) => string | undefined) | undefined;
     /** The engine's live progress (#232) and this process's id (`boot`). */
     live?: LiveProgress | undefined;
+    /** How many of its files can be its input (#307: web pictures' copies left out — engine `eligibleFileIds`). */
+    fileCount?: number | undefined;
     boot?: string | undefined;
   },
 ): ResearchJob {
@@ -310,7 +312,7 @@ export function toResearchJob(
       row.activeMs + (row.approvedAt !== null ? (row.endedAt ?? opts.now) - row.approvedAt : 0),
     ),
     deadlineAt: row.deadlineAt,
-    files: fileIdsOf(row).length,
+    files: opts.fileCount ?? fileIdsOf(row).length,
     result: resultOf(row),
     errorCode: (row.errorCode as ResearchErrorCode | null) ?? null,
     createdAt: row.createdAt,

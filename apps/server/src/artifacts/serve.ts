@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import {
+  ARTIFACT_CHART_READY_MESSAGE,
   ARTIFACT_ESCAPE_MESSAGE,
+  axisLabels,
   csvText,
+  exactNumber,
+  niceTicks,
+  wrapText,
   type ArtifactKind,
   type ChartSeries,
   type ChartSpec,
@@ -204,7 +209,14 @@ const DOWN = "#2f6fb0";
 
 const fmt = (v: number) =>
   Math.abs(v) >= 1e6 || (Math.abs(v) < 1e-3 && v !== 0) ? v.toExponential(2) : `${+v.toFixed(3)}`;
-const tip = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 4 });
+/**
+ * A value in a tooltip: every digit the spec has, `String(v)`'s (#306: a converted 0.12345 USD close is never rounded
+ * to a few decimals; `1e-13` stays `1e-13`), with thousands separators as before.
+ */
+const tip = { format: exactNumber };
+/** Footer lines (sources, notes) of the drawing: font size, and the width they wrap at (never cut, #306). */
+const FOOTER_FONT = 11;
+const FOOTER_LINES = 20;
 
 /** What one drawing shows: a chart's own series or one of its views, over all labels or a zoomed window. */
 type Drawing = {
@@ -215,9 +227,16 @@ type Drawing = {
   unit?: string | undefined;
   labels: readonly string[];
   series: readonly ChartSeries[];
-  /** Text lines under the plot (the download carries the sources this way). */
+  /** Text lines under the plot (the download carries the sources this way); long ones wrap. */
   footer?: readonly string[];
 };
+
+/** Up to two volume ticks from 0 (만·억 when exact, #265's axis rule), as `[value, label]`. */
+function volumeTicks(max: number): [number, string][] {
+  const t = niceTicks(0, max, 2, true);
+  const labels = axisLabels(t);
+  return t.ticks.map((v, i) => [v, labels[i]!] as [number, string]);
+}
 
 /**
  * Draws one chart as an SVG document fragment (no script). Every text — title, labels, series names, tooltips,
@@ -226,11 +245,20 @@ type Drawing = {
  */
 function drawSvg(d: Drawing): string {
   const W = 760;
-  const footer = (d.footer ?? []).map((l) => l.slice(0, 140));
+  // Every source and note in full (#306: a finance source line is never cut) — wrapped to the drawing's width.
+  const footer = (d.footer ?? []).flatMap((l) => wrapText(l, FOOTER_FONT, W - 16, FOOTER_LINES));
   const H = 420 + footer.length * 16;
   const m = { top: d.title ? 40 : 16, right: 16, bottom: 64 + footer.length * 16, left: 72 };
   const pw = W - m.left - m.right;
   const ph = H - m.top - m.bottom;
+  // Candles with volumes (#306): the volume panel takes the plot's lower quarter, on its own axis from 0.
+  const volumes =
+    d.type === "candle"
+      ? d.series.flatMap((s) => (s.volume ?? []).filter((v): v is number => v !== null))
+      : [];
+  const volH = volumes.length ? Math.round(ph * 0.25) : 0;
+  const gap = volumes.length ? 18 : 0;
+  const priceH = ph - volH - gap;
   const vals = d.series.flatMap((s) => [
     ...s.values.filter((v): v is number => v !== null),
     ...(d.type === "candle" ? (s.ohlc ?? []).flatMap((q) => (q ? [q[1], q[2]] : [])) : []),
@@ -248,7 +276,7 @@ function drawSvg(d: Drawing): string {
   const pad = (hi - lo) * 0.05;
   if (d.type !== "bar" || hi > 0) hi += pad;
   if (d.type !== "bar" || lo < 0) lo -= pad;
-  const y = (v: number) => m.top + ph - ((v - lo) / (hi - lo)) * ph;
+  const y = (v: number) => m.top + priceH - ((v - lo) / (hi - lo)) * priceH;
   const n = d.labels.length;
   const band = pw / n;
   const x = (i: number) => m.left + band * (i + 0.5);
@@ -264,6 +292,21 @@ function drawSvg(d: Drawing): string {
     Math.abs(v) >= 1e9 || (Math.abs(v) < 1e-3 && v !== 0)
       ? fmt(v)
       : v.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: 0 });
+  // The volume panel: its own ticks from 0, under the candles.
+  const vTicks = volumes.length ? volumeTicks(Math.max(...volumes)) : [];
+  const vMax = vTicks.at(-1)?.[0] || 1;
+  const vBase = m.top + ph;
+  const vy = (v: number) => vBase - (v / vMax) * volH;
+  if (volumes.length) {
+    parts.push(
+      `<line class="vol-sep" x1="${m.left}" x2="${W - m.right}" y1="${(vBase - volH - gap / 2).toFixed(2)}" y2="${(vBase - volH - gap / 2).toFixed(2)}" stroke="#8886" stroke-width="1"/>`,
+      `<text x="${m.left + 4}" y="${(vBase - volH + 10).toFixed(2)}" font-size="10" opacity=".7">거래량</text>`,
+    );
+    for (const [v, label] of vTicks)
+      parts.push(
+        `<text class="vol-tick" x="${m.left - 6}" y="${(vy(v) + 4).toFixed(2)}" text-anchor="end" font-size="10">${escapeHtml(label)}</text>`,
+      );
+  }
   for (let t = 0; t <= 4; t++) {
     const v = lo + ((hi - lo) * t) / 4;
     parts.push(
@@ -293,15 +336,34 @@ function drawSvg(d: Drawing): string {
       });
     } else if (d.type === "candle") {
       const bw = Math.max(Math.min((band * 0.7) / k, 14), 1);
+      const cxOf = (i: number) => x(i) - (band * 0.35 * (k - 1)) / Math.max(k, 1) + bw * si;
       (s.ohlc ?? []).forEach((q, i) => {
-        if (!q) return;
+        const cx = cxOf(i);
+        if (!q) {
+          // A day with a close but no open/high/low: its close only, as a dot (no candle, review #111).
+          const v = s.values[i];
+          if (v !== null && v !== undefined)
+            parts.push(
+              `<circle class="close-only" cx="${cx.toFixed(2)}" cy="${y(v).toFixed(2)}" r="2.5" fill="#888"/>`,
+            );
+          return;
+        }
         const [o, h, l, c] = q;
-        const cx = x(i) - (band * 0.35 * (k - 1)) / Math.max(k, 1) + bw * si;
         const col = c >= o ? UP : DOWN;
         const top = Math.min(y(o), y(c));
         parts.push(
           `<line class="wick" x1="${cx.toFixed(2)}" x2="${cx.toFixed(2)}" y1="${y(h).toFixed(2)}" y2="${y(l).toFixed(2)}" stroke="${col}" stroke-width="1"/>`,
           `<rect class="candle" x="${(cx - bw / 2).toFixed(2)}" y="${top.toFixed(2)}" width="${bw.toFixed(2)}" height="${Math.max(Math.abs(y(o) - y(c)), 0.8).toFixed(2)}" fill="${col}"/>`,
+        );
+      });
+      // Volume bars (#306): the day's colour (rising red, falling blue; grey without a candle), none for 0.
+      (s.volume ?? []).forEach((v, i) => {
+        if (v === null || v <= 0) return;
+        const q = s.ohlc?.[i];
+        const col = q ? (q[3] >= q[0] ? UP : DOWN) : "#888";
+        const cx = cxOf(i);
+        parts.push(
+          `<rect class="vol" x="${(cx - bw / 2).toFixed(2)}" y="${vy(v).toFixed(2)}" width="${bw.toFixed(2)}" height="${Math.max(vBase - vy(v), 0.8).toFixed(2)}" fill="${col}" fill-opacity=".45"/>`,
         );
       });
     } else {
@@ -320,20 +382,29 @@ function drawSvg(d: Drawing): string {
     parts.push(
       `<line x1="${m.left}" x2="${W - m.right}" y1="${y(0)}" y2="${y(0)}" stroke="#888" stroke-width="1"/>`,
     );
-  // Hover bands (line and candle): the date and every series' value there.
+  // Hover bands (line and candle): the date and every series' value there — exact (#306), with the volume and,
+  // for a value that is not the day's final close, its as-of (장중 · 지연).
   if (d.type !== "bar")
     d.labels.forEach((l, i) => {
       const lines = d.series.flatMap((s) => {
+        const vol = s.volume
+          ? ` · 거래량 ${s.volume[i] === null || s.volume[i] === undefined ? "없음" : tip.format(s.volume[i])}`
+          : "";
+        const asOf = s.asOf?.[i] ? ` · ${s.asOf[i]}` : "";
         const q = d.type === "candle" ? s.ohlc?.[i] : undefined;
         if (q)
           return [
-            `${s.name}: 시가 ${tip.format(q[0])} · 고가 ${tip.format(q[1])} · 저가 ${tip.format(q[2])} · 종가 ${tip.format(q[3])}${unit}`,
+            `${s.name}: 시가 ${tip.format(q[0])} · 고가 ${tip.format(q[1])} · 저가 ${tip.format(q[2])} · 종가 ${tip.format(q[3])}${unit}${vol}${asOf}`,
           ];
         const v = s.values[i];
-        if (v === null || v === undefined) return [];
+        if (v === null || v === undefined)
+          // No price in this basis (a date before the first exchange rate): its volume is still read (#306).
+          return s.volume?.[i] !== null && s.volume?.[i] !== undefined
+            ? [`${s.name}: 환산 가격 없음 · 거래량 ${tip.format(s.volume[i])}${asOf}`]
+            : [];
         // A candle day with a close but no open/high/low: no candle is drawn — say why (review #111).
         const none = d.type === "candle" ? " (시가·고가·저가 없음)" : "";
-        return [`${s.name}: ${tip.format(v)}${unit}${none}`];
+        return [`${s.name}: ${tip.format(v)}${unit}${none}${vol}${asOf}`];
       });
       if (!lines.length) return;
       parts.push(
@@ -350,7 +421,7 @@ function drawSvg(d: Drawing): string {
     );
   footer.forEach((l, i) =>
     parts.push(
-      `<text x="8" y="${H - 6 - (footer.length - 1 - i) * 16}" font-size="11">${escapeHtml(l)}</text>`,
+      `<text x="8" y="${H - 6 - (footer.length - 1 - i) * 16}" font-size="${FOOTER_FONT}">${escapeHtml(l)}</text>`,
     ),
   );
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${escapeHtml(d.title ?? "chart")}" font-family="system-ui,sans-serif" fill="currentColor">${parts.join("")}</svg>`;
@@ -443,10 +514,13 @@ export function chartPage(title: string, spec: ChartSpec): string {
       yLabel: set.yLabel,
       unit: set.unit,
       labels: spec.labels.slice(start),
+      // A window is the same values (never re-based), volumes and as-of labels at the same indexes (#306).
       series: set.series.map((s) => ({
         name: s.name,
         values: s.values.slice(start),
         ...(s.ohlc ? { ohlc: s.ohlc.slice(start) } : {}),
+        ...(s.volume ? { volume: s.volume.slice(start) } : {}),
+        ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
       })),
     });
   };
@@ -524,6 +598,14 @@ const ESCAPE_SCRIPT = `addEventListener("keydown",function(e){if(e.key==="Escape
 export const ESCAPE_BRIDGE = `<script>${ESCAPE_SCRIPT}</script>`;
 /** The bridge's `script-src` source. */
 export const ESCAPE_BRIDGE_HASH = hashOf(ESCAPE_SCRIPT);
+/**
+ * A chart page in the app's frame says it has loaded (#306, `ARTIFACT_CHART_READY_MESSAGE`): the answer's chart frame
+ * shows only a page that said so — a refused original (403, 404, 409: no such script) becomes its notice. One fixed
+ * message, nothing else; allowed by its hash like the Escape bridge, before it.
+ */
+const CHART_READY_SCRIPT = `if(window.parent!==window)window.parent.postMessage({type:"${ARTIFACT_CHART_READY_MESSAGE}"},"*")`;
+export const CHART_READY_BRIDGE = `<script>${CHART_READY_SCRIPT}</script>`;
+export const CHART_READY_HASH = hashOf(CHART_READY_SCRIPT);
 
 const PRE_STYLE =
   "pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,Menlo,monospace}";
@@ -575,8 +657,10 @@ export function serveVersion(
       return opts.escapeBridge
         ? {
             type: "text/html; charset=utf-8",
-            body: body + ESCAPE_BRIDGE,
-            csp: [artifactCsp([ESCAPE_BRIDGE_HASH])],
+            body: body + (kind === "chart" ? CHART_READY_BRIDGE : "") + ESCAPE_BRIDGE,
+            csp: [
+              artifactCsp(kind === "chart" ? [CHART_READY_HASH, ESCAPE_BRIDGE_HASH] : [ESCAPE_BRIDGE_HASH]),
+            ],
           }
         : { type: "text/html; charset=utf-8", body, csp: none };
     }

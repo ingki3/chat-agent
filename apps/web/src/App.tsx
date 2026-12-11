@@ -1,8 +1,8 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useState, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { SERVICE_NAME, type AuthState } from "@agentlee/shared";
-import { access, auth, errorText, setUnauthenticatedHandler } from "./api.js";
+import { access, auth, errorText, setAccountMismatchHandler, setUnauthenticatedHandler } from "./api.js";
 import { AccessLogin, AdminEmailConfirm, Card, ChangePassword, Login, Setup } from "./auth-screens.js";
 import { AdminPage } from "./pages/AdminPage.js";
 import { ArtifactPage } from "./pages/ArtifactPage.js";
@@ -18,6 +18,8 @@ import { Shell } from "./Shell.js";
 import { FileViewerPage } from "./files/FileViewer.js";
 import { legacyPanelTarget, type ArtifactFrom } from "./artifacts/ArtifactCard.js";
 import { clearAfter } from "./chat/after-run.js";
+import { Outbox, OutboxContext } from "./chat/outbox.js";
+import { SendTray } from "./chat/SendTray.js";
 import { watchVisibleBuild } from "./build-version.js";
 import { StaleBuildBanner } from "./StaleBuildBanner.js";
 
@@ -26,14 +28,33 @@ const authClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true } },
 });
 
+/**
+ * #308: whether the signed-in account's screens are locked (its sign-in being checked again) — the banner above them
+ * is locked with them (nothing outside the lock screen takes the focus).
+ */
+let accountLocked = false;
+const lockListeners = new Set<() => void>();
+const setAccountLocked = (locked: boolean) => {
+  if (accountLocked === locked) return;
+  accountLocked = locked;
+  for (const fn of [...lockListeners]) fn();
+};
+const subscribeLock = (fn: () => void) => {
+  lockListeners.add(fn);
+  return () => void lockListeners.delete(fn);
+};
+
 export function App() {
+  const locked = useSyncExternalStore(subscribeLock, () => accountLocked);
   // The tab shown again: is the server still on this page's build (#262)?
   useEffect(() => watchVisibleBuild(), []);
   return (
     <QueryClientProvider client={authClient}>
       {/* The banner above every screen, signed in or not; what is below it takes the rest of the height. */}
       <div className="app-frame">
-        <StaleBuildBanner />
+        <div className="account-frame" inert={locked} aria-hidden={locked || undefined}>
+          <StaleBuildBanner />
+        </div>
         <BrowserRouter>
           <AuthGate />
         </BrowserRouter>
@@ -65,7 +86,7 @@ function ArtifactRoute() {
 
 function AuthGate() {
   const qc = useQueryClient();
-  const { data, isError, error } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
+  const { data, isError, error, dataUpdatedAt } = useQuery({ queryKey: AUTH_KEY, queryFn: auth.state });
   useNotificationOpen();
   const set = (s: AuthState) => {
     qc.setQueryData(AUTH_KEY, s);
@@ -78,9 +99,9 @@ function AuthGate() {
     return () => authChannel?.removeEventListener("message", recheck);
   }, [qc]);
 
-  // A failed re-check must not leave the previous account's screens up.
-  // What failed, as everywhere else: no answer, or one this page cannot read (another build: reload, #262).
-  if (isError) return <Card title={SERVICE_NAME}>{errorText(error)}</Card>;
+  // What failed, as everywhere else: no answer, or one this page cannot read (another build: reload, #262). Never
+  // signed in yet: just that.
+  if (isError && !data?.user) return <Card title={SERVICE_NAME}>{errorText(error)}</Card>;
   if (!data) return <Card title={SERVICE_NAME}>불러오는 중…</Card>;
   if (data.setupRequired) return <Setup state={data} onDone={set} />;
   if (!data.user)
@@ -88,8 +109,35 @@ function AuthGate() {
   if (data.user.mustChangePassword) return <ChangePassword onDone={set} temporary />;
   const isAdmin = data.user.role === "admin";
   return (
-    // Keyed by account: switching accounts throws away every cached list, message and open stream.
-    <AccountData key={data.user.id}>
+    // Keyed by account: switching accounts throws away every cached list, message and open stream. A failed re-check
+    // of the same account (#308) never does: its screens are covered and locked — nothing on them can be used or
+    // read, nothing is sent — but its messages on their way are kept until the account is known again.
+    <AccountData
+      key={data.user.id}
+      account={data.user.id}
+      locked={isError}
+      authAt={dataUpdatedAt}
+      lockScreen={
+        <div
+          className="auth-lock"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="로그인 확인"
+          data-testid="auth-lock"
+        >
+          <Card title={SERVICE_NAME}>
+            <p>
+              {isError
+                ? errorText(error)
+                : "이 브라우저의 로그인 계정이 바뀌었어요. 누구인지 확인하는 중이에요…"}
+            </p>
+            <button type="button" autoFocus onClick={() => void qc.invalidateQueries({ queryKey: AUTH_KEY })}>
+              다시 확인
+            </button>
+          </Card>
+        </div>
+      }
+    >
       <Routes>
         <Route element={<Shell user={data.user} onSignedOut={set} />}>
           <Route index element={<NewChatPage />} />
@@ -137,22 +185,100 @@ function OuterLogin({ state, onDone }: { state: AuthState; onDone: (s: AuthState
   return <AccessLogin state={state} onDone={onDone} />;
 }
 
-function AccountData({ children }: { children: ReactNode }) {
+function AccountData({
+  account,
+  authAt,
+  children,
+  locked,
+  lockScreen,
+}: {
+  /** The signed-in user's id (#308: the writes of its sends carry it). */
+  account: string;
+  children: ReactNode;
+  locked: boolean;
+  /** When the sign-in was last read (a fresh read of this same account ends a write's `account_mismatch` lock). */
+  authAt: number;
+  /** Shown over the account's screens while its sign-in is being checked again (#308). */
+  lockScreen: ReactNode;
+}) {
   const [client] = useState(
     () =>
       new QueryClient({
         defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true, staleTime: 5_000 } },
       }),
   );
-  useEffect(
-    () => () => {
+  // Messages on their way (#308): this account's only — the text typed is dropped with it, and a late answer of one of
+  // its sends starts nothing more.
+  const [outbox] = useState(() => new Outbox(account));
+  useEffect(() => {
+    outbox.open();
+    return () => {
       client.clear();
       // Notices kept for the chat screens of this account (#172 review) go with it too.
       clearAfter();
-    },
-    [client],
+      outbox.close();
+      setAccountLocked(false);
+    };
+  }, [client, outbox]);
+  useEffect(() => {
+    outbox.setLocked(locked);
+  }, [outbox, locked]);
+  // A write of this account refused for another session's (#308 RY7): its screens lock at once — before the sign-in
+  // read says who it is now — and nothing of it comes back meanwhile. Only a sign-in read *started after* the latest
+  // such 409 that finds this same account unlocks (an earlier answer, arriving late, never does).
+  const confirmSame = useEffectEvent(() => {
+    const gen = outbox.mismatchGen;
+    // The sign-in answer the page went by when this read started: a newer one applied since wins over this one.
+    const since = authClient.getQueryState(AUTH_KEY)?.dataUpdatedAt;
+    void auth.state().then(
+      (st) => {
+        if (gen !== outbox.mismatchGen) return; // a newer 409 starts its own read
+        // This account's data gone meanwhile (another account's screens now), or a newer sign-in answer applied:
+        // this late answer changes nothing — never another account's screens or store.
+        if (outbox.closed || authClient.getQueryState(AUTH_KEY)?.dataUpdatedAt !== since) return;
+        if (st.user?.id === account) outbox.clearMismatch(gen);
+        // Another account, or signed out: this account's store is closed at once, and this read is what the page
+        // goes by from here (that account's screens, or the sign-in) — nothing of this one is shown or restored again.
+        else {
+          outbox.close();
+          authClient.setQueryData(AUTH_KEY, st);
+        }
+      },
+      () => undefined,
+    );
+  });
+  useEffect(() => {
+    setAccountMismatchHandler((claimed) => {
+      if (claimed !== account) return;
+      outbox.mismatch();
+      confirmSame();
+    });
+    return () => setAccountMismatchHandler(() => {});
+  }, [outbox, account]);
+  // The sign-in read again meanwhile (the lock screen's 다시 확인, another tab): a fresh look from now.
+  useEffect(() => {
+    if (outbox.mismatched) confirmSame();
+  }, [outbox, authAt]);
+  const shut = useSyncExternalStore(outbox.subscribe, () => outbox.locked);
+  useEffect(() => {
+    setAccountLocked(shut);
+    // Open dialogs (`showModal`, on top of everything — a public link's one-time address among them) close: nothing
+    // of the account stays readable or usable while it is not known to be this one.
+    if (shut) for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
+  }, [shut]);
+  return (
+    <QueryClientProvider client={client}>
+      <OutboxContext.Provider value={outbox}>
+        {/* Locked: the screens stay mounted (their messages on their way are kept) but cannot be reached — no focus,
+            no clicks, nothing read out; only the lock screen can. */}
+        <div className="account-frame" inert={shut} aria-hidden={shut || undefined}>
+          {children}
+          <SendTray />
+        </div>
+        {shut && lockScreen}
+      </OutboxContext.Provider>
+    </QueryClientProvider>
   );
-  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
 /** One schedule screen per schedule: an edit form never carries over to another one. */

@@ -21,6 +21,8 @@ import { FakeRuntime, type FakeScript } from "../src/runtime/fake.js";
 import { RunManager } from "../src/runtime/runs.js";
 import {
   CDN_ALLOW_LIST,
+  CHART_READY_BRIDGE,
+  CHART_READY_HASH,
   ESCAPE_BRIDGE,
   ESCAPE_BRIDGE_HASH,
   artifactCsp,
@@ -956,10 +958,11 @@ describe("artifact routes (#27)", () => {
     expect(m.body.endsWith(ESCAPE_BRIDGE)).toBe(true);
     const ch = await raw(chart);
     expect(ch.body).toContain("<svg");
-    // In the app's frame the server-drawn page allows exactly one script: the Escape bridge (#28).
-    expect(ch.headers["content-security-policy"]).toBe(artifactCsp([ESCAPE_BRIDGE_HASH]));
-    expect(ch.body.endsWith(ESCAPE_BRIDGE)).toBe(true);
-    expect(ch.body.split("<script").length).toBe(2);
+    // In the app's frame the server-drawn chart page allows exactly two scripts, each by its hash: the chart-ready
+    // message (#306 — the answer's chart frame shows only a page that sent it) and the Escape bridge (#28).
+    expect(ch.headers["content-security-policy"]).toBe(artifactCsp([CHART_READY_HASH, ESCAPE_BRIDGE_HASH]));
+    expect(ch.body.endsWith(CHART_READY_BRIDGE + ESCAPE_BRIDGE)).toBe(true);
+    expect(ch.body.split("<script").length).toBe(3);
     const t = await raw(table);
     expect(t.body).toContain("<td>=cmd</td>");
     const csv = await get(app, `/a/${table}/v/1/download`, f.cookies.owner);

@@ -66,12 +66,18 @@ describe("Enter while the composer cannot send yet (#141)", () => {
     expect(free(twice.next, q).send).toEqual(q);
   });
 
-  it("nothing to send (empty, already sending) changes nothing", () => {
+  it("nothing to send (empty) changes nothing", () => {
     const queued = { queued: q, hint: null };
-    for (const c of [ctx({ text: "  \n" }), ctx({ sending: true })]) {
-      expect(enter(IDLE, c)).toEqual({ next: IDLE, send: null });
-      expect(enter(queued, c)).toEqual({ next: queued, send: null });
-    }
+    const c = ctx({ text: "  \n" });
+    expect(enter(IDLE, c)).toEqual({ next: IDLE, send: null });
+    expect(enter(queued, c)).toEqual({ next: queued, send: null });
+    expect(enter(IDLE, ctx({ text: "", sending: true }))).toEqual({ next: IDLE, send: null });
+  });
+
+  it("#308: a new text while the previous message is on its way says so and sends nothing", () => {
+    expect(enter(IDLE, ctx({ sending: true }))).toEqual({ next: { queued: null, hint: "busy" }, send: null });
+    const queued = { queued: q, hint: null };
+    expect(enter(queued, ctx({ sending: true }))).toEqual({ next: { queued: q, hint: "busy" }, send: null });
   });
 
   it("free without a queued Enter sends nothing", () => {
