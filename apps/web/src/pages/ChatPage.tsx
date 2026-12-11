@@ -826,6 +826,9 @@ export function NewChatPage() {
   // A runtime picked before anything was known (#312: nothing chosen, no defaults yet), while the server computes it:
   // the chip shows it (its model not known yet) — the defaults arriving meanwhile are not the choice.
   const [picked, setPicked] = useState<ChatSettings | null>(null);
+  // Such a pick the server refused (or could not be asked about): its failure stays on view — the chip's error, what
+  // was typed, the send stopped once — even when the defaults turn out to have nothing to start on (#312).
+  const [pickFailed, setPickFailed] = useState(false);
   const start = chosen ?? (picked ? null : (defaults.data?.start ?? null));
   const shown = picked ?? start;
   // Every chip change is previewed by the server; a send waits for the latest result (review #101 4차).
@@ -991,13 +994,17 @@ export function NewChatPage() {
     if (early) setPicked(early);
     try {
       setChosen(await choice.change(start, c));
+    } catch (e) {
+      if (early) setPickFailed(true);
+      throw e;
     } finally {
       if (early) setPicked(null);
     }
   };
-  // Nothing the defaults could start with — and no choice made here either, neither one still being computed nor one
-  // the server approved (#312: e.g. only on the shared connection while the personal one is at its limit).
-  if (defaults.data && defaults.data.start === null && !chosen && !picked)
+  // Nothing the defaults could start with — and no choice made here either: none still being computed, none the server
+  // approved (#312: e.g. only on the shared connection while the personal one is at its limit), none it refused (its
+  // failure stays on view: the chip's error, the text typed, the send stopped once).
+  if (defaults.data && defaults.data.start === null && !chosen && !picked && !pickFailed)
     return (
       <>
         <TopBar title={<span className="muted">새 대화</span>} />

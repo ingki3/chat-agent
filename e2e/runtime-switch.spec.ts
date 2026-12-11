@@ -378,6 +378,65 @@ for (const when of ["approved", "still computed"] as const) {
   });
 }
 
+test("a late `start: null`, then the early pick refused: the chip says why, the text stays, the first send stops (#312)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const me = await newMember(browser, baseURL!, "late-null-refused");
+  await signIn(page, baseURL!, me);
+  // The defaults answer late with nothing to start on (the server's own answer, its `start` null); then the pick is
+  // refused, as the server refuses a runtime the account may not use.
+  const defaultsAsked = gate();
+  const defaultsGo = gate();
+  await page.route("**/api/settings/defaults", async (route) => {
+    defaultsAsked.open();
+    await defaultsGo.p;
+    const res = await route.fetch();
+    const headers: Record<string, string> = { ...res.headers() };
+    delete headers["content-length"];
+    const body = (await res.json()) as Record<string, unknown>;
+    await route.fulfill({ status: res.status(), headers, json: { ...body, start: null } });
+  });
+  const previewGo = gate();
+  await page.route("**/api/settings/preview", async (route) => {
+    await previewGo.p;
+    await route.fulfill({
+      status: 403,
+      headers: { "cache-control": "no-store" },
+      json: { error: "runtime_not_allowed" },
+    });
+  });
+  let made = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === "/api/conversations") made++;
+  });
+  await page.goto("/");
+  await defaultsAsked.p;
+  const text = "거절된 선택으로 쓴 글";
+  await page.getByLabel("메시지 입력").fill(text);
+  await pick(page, "codex");
+  const defaultsAnswered = page.waitForResponse((r) => r.url().endsWith("/api/settings/defaults"));
+  defaultsGo.open();
+  expect(((await (await defaultsAnswered).json()) as { start: unknown }).start).toBeNull();
+  const refused = page.waitForResponse((r) => r.url().endsWith("/api/settings/preview"));
+  previewGo.open();
+  expect((await refused).status()).toBe(403);
+  // As any failed preview: the chip says why — and the screen, with what was typed, stays.
+  await expect(page.getByRole("dialog", { name: "런타임·모델 선택" }).getByRole("alert")).toHaveText(
+    "허용되지 않은 런타임이에요.",
+  );
+  await expect(page.getByTestId("no-runtime")).toHaveCount(0);
+  await expect(page.getByLabel("메시지 입력")).toHaveValue(text);
+  // The first send stops: nothing is made, and the text comes back into the composer with why.
+  await page.getByRole("button", { name: "보내기" }).click();
+  await expect(page.getByRole("dialog", { name: "런타임·모델 선택" })).toHaveCount(0);
+  await expect(page.getByRole("alert").filter({ hasText: "허용되지 않은 런타임이에요." })).toBeVisible();
+  await expect(page.getByLabel("메시지 입력")).toHaveValue(text);
+  await expect(page).toHaveURL(/\/$/);
+  expect(made).toBe(0);
+});
+
 test("a runtime picked before the defaults, its preview failing: the chip says why and drops it, as any failed preview (#312)", async ({
   page,
   browser,

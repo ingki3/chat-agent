@@ -37,10 +37,28 @@ const e2eRun = (dir: string) => ({
   BACKUP_DIR: path.join(dir, "backups"),
 });
 
-/** A Node process started from a test, answering which external keys it holds (argv: the names). */
-const LIST = `process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]).filter((n) => !!process.env[n])))`;
+/**
+ * Runs `script` in a Node process started from this test, and reads its answer — the external keys it holds — from
+ * fd 3, a channel of its own: never from its stdout, where dotenv's own diagnostics (DOTENV_DEBUG) are written too.
+ */
+function childAnswer(
+  script: string,
+  args: string[],
+  o: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): string[] {
+  const r = spawnSync(process.execPath, ["-e", script, ...args], {
+    ...o,
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+    encoding: "utf8",
+  });
+  expect(r.status, r.stderr).toBe(0);
+  return JSON.parse(String(r.output[3])) as string[];
+}
+const ANSWER = `require("fs").writeSync(3, JSON.stringify(NAMES.filter((n) => !!process.env[n])))`;
+/** Which external keys the process holds (argv: the names). */
+const LIST = `const NAMES = JSON.parse(process.argv[1]); ${ANSWER}`;
 /** The same after loading a `.env` the way the server's env.ts does — a path, nothing else (argv: the file, the names). */
-const LOAD_THEN_LIST = `require("dotenv").config({ path: process.argv[1], quiet: true }); process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).filter((n) => !!process.env[n])))`;
+const LOAD_THEN_LIST = `require("dotenv").config({ path: process.argv[1], quiet: true }); const NAMES = JSON.parse(process.argv[2]); ${ANSWER}`;
 
 describe("no external key reaches a test (#312)", () => {
   it("the list (external-keys.ts) is what the config reads — runtime credentials, skill secrets — and the SDKs' own", () => {
@@ -71,14 +89,8 @@ describe("no external key reaches a test (#312)", () => {
   });
 
   it("nor does a process a test starts — with this environment spread (workers, isolation, audio, backup) or inherited", () => {
-    for (const env of [{ env: { ...process.env } }, {}]) {
-      const r = spawnSync(process.execPath, ["-e", LIST, JSON.stringify(EXTERNAL_KEY_NAMES)], {
-        ...env,
-        encoding: "utf8",
-      });
-      expect(r.status, r.stderr).toBe(0);
-      expect(JSON.parse(r.stdout)).toEqual([]);
-    }
+    for (const o of [{ env: { ...process.env } }, {}])
+      expect(childAnswer(LIST, [JSON.stringify(EXTERNAL_KEY_NAMES)], o)).toEqual([]);
   });
 
   it("a `.env` cannot fill them in — here, or in a process loading it as the server and its CLIs do", () => {
@@ -87,20 +99,14 @@ describe("no external key reaches a test (#312)", () => {
     const env = { ...process.env };
     dotenv.config({ path: file, processEnv: env, quiet: true });
     expect(keysIn(env)).toEqual([]);
-    const child = (extra: Record<string, string>) => {
-      const r = spawnSync(
-        process.execPath,
-        ["-e", LOAD_THEN_LIST, file, JSON.stringify(EXTERNAL_KEY_NAMES)],
-        {
-          cwd: path.join(REPO_ROOT, "apps", "server"),
-          env: { ...process.env, ...extra },
-          encoding: "utf8",
-        },
-      );
-      expect(r.status, r.stderr).toBe(0);
-      return JSON.parse(r.stdout) as string[];
-    };
+    const child = (extra: Record<string, string>) =>
+      childAnswer(LOAD_THEN_LIST, [file, JSON.stringify(EXTERNAL_KEY_NAMES)], {
+        cwd: path.join(REPO_ROOT, "apps", "server"),
+        env: { ...process.env, ...extra },
+      });
     expect(child({})).toEqual([]);
+    // dotenv's diagnostics on (they go to stdout): the same answer.
+    expect(child({ DOTENV_DEBUG: "true" })).toEqual([]);
     // Why both settings matter: dotenv told to override (a shell's DOTENV_OVERRIDE=true), or the keys deleted
     // instead of emptied — every one of them would be filled in.
     expect(child({ DOTENV_OVERRIDE: "true" })).toEqual([...EXTERNAL_KEY_NAMES]);
