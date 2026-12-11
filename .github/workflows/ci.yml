@@ -109,6 +109,11 @@ jobs:
           echo "falling back to installing the browser without system packages" >&2
           pnpm exec playwright install --only-shell chromium
       - run: pnpm test --shard=${{ matrix.shard }}/4
+        # #312 (S3): external keys in the environment never reach a test — tried on every run, with synthetic ones.
+        env:
+          OPENROUTER_API_KEY: synthetic-ci-not-a-key
+          SERPER_API_KEY: synthetic-ci-not-a-key
+          GEMINI_API_KEY: synthetic-ci-not-a-key
 
   # The required check `test`: passes only when every shard passed (or all were skipped for a documentation-only PR).
   test:
@@ -193,6 +198,10 @@ jobs:
       - run: pnpm e2e ${{ matrix.args }}
         env:
           E2E_HEAVY_ALONE: ${{ matrix.heavy_alone || '0' }}
+          # #312 (S3): synthetic external keys in the environment — the e2e server would refuse to start with one.
+          OPENROUTER_API_KEY: synthetic-ci-not-a-key
+          SERPER_API_KEY: synthetic-ci-not-a-key
+          GEMINI_API_KEY: synthetic-ci-not-a-key
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

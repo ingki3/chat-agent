@@ -156,7 +156,10 @@ export function RuntimeChip(props: {
                       )
                     }
                   >
-                    {!model && <option value="">(지금은 쓸 수 없는 모델)</option>}
+                    {/* No model yet: a runtime picked before anything was known, being computed (#312). */}
+                    {!model && (
+                      <option value="">{s?.model ? "(지금은 쓸 수 없는 모델)" : "불러오는 중…"}</option>
+                    )}
                     {option.models.map((m) => {
                       const lim = modelLimit(option, m.id, now);
                       return (
