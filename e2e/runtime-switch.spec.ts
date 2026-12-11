@@ -324,6 +324,60 @@ test("the defaults never coming: the runtime picked is still computed by the ser
   expect((await lastReply(page)).runtime).toBe("codex");
 });
 
+for (const when of ["approved", "still computed"] as const) {
+  test(`a late \`start: null\` while the early pick is ${when}: the chip and the composer stay, and the message goes out with it (#312)`, async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const me = await newMember(browser, baseURL!, `late-null-${when === "approved" ? "a" : "c"}`);
+    await signIn(page, baseURL!, me);
+    // The defaults answer late, with nothing to start on — as for an account whose only way is the shared connection
+    // while its own is at its limit (the chip offers 공용으로 쓰기, the preview approves it): the server's own answer,
+    // its `start` null.
+    const defaultsAsked = gate();
+    const defaultsGo = gate();
+    await page.route("**/api/settings/defaults", async (route) => {
+      defaultsAsked.open();
+      await defaultsGo.p;
+      const res = await route.fetch();
+      const headers: Record<string, string> = { ...res.headers() };
+      delete headers["content-length"];
+      const body = (await res.json()) as Record<string, unknown>;
+      await route.fulfill({ status: res.status(), headers, json: { ...body, start: null } });
+    });
+    const previewGo = gate();
+    await page.route("**/api/settings/preview", async (route) => {
+      if (when === "still computed") await previewGo.p;
+      await route.continue();
+    });
+    await page.goto("/");
+    await defaultsAsked.p;
+    const previewed = page.waitForResponse((r) => r.url().endsWith("/api/settings/preview"));
+    await pick(page, "codex");
+    if (when === "approved") expect((await previewed).status()).toBe(200);
+    const defaultsAnswered = page.waitForResponse((r) => r.url().endsWith("/api/settings/defaults"));
+    defaultsGo.open();
+    expect(((await (await defaultsAnswered).json()) as { start: unknown }).start).toBeNull();
+    // The page has had time to apply it: still the chat — its chip and composer, not '쓸 수 있는 런타임이 없어요'.
+    await page.waitForTimeout(500);
+    await expect(page.getByTestId("no-runtime")).toHaveCount(0);
+    await expect(chip(page)).toContainText("Codex");
+    await expect(page.getByLabel("메시지 입력")).toBeVisible();
+    if (when === "still computed") {
+      previewGo.open();
+      expect((await previewed).status()).toBe(200);
+      await expect(chip(page)).toContainText("Codex");
+      await expect(page.getByTestId("no-runtime")).toHaveCount(0);
+    }
+    await page.keyboard.press("Escape");
+    await ask(page, "기본값이 비어 늦게 와도 고른 런타임으로");
+    await page.waitForURL(/\/c\/[^/]+$/);
+    expect(await conversationRuntime(page)).toBe("codex");
+    expect((await lastReply(page)).runtime).toBe("codex");
+  });
+}
+
 test("a runtime picked before the defaults, its preview failing: the chip says why and drops it, as any failed preview (#312)", async ({
   page,
   browser,

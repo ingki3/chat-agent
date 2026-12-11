@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { SKILL_SECRET_NAMES } from "@agentlee/mcp-tools/skills";
+import { EXTERNAL_KEY_NAMES } from "./external-keys.js";
 import { isInside } from "./fs-safety.js";
 import { parseMetricsAddress, type MetricsAddress } from "./observability/tunnel.js";
 
@@ -174,25 +175,6 @@ const ConfigSchema = z.object({
   ),
 });
 
-/** The runtime credentials this config reads, for the one-time import (docs/ops.md §11). */
-const RUNTIME_KEY_NAMES = [
-  "CLAUDE_API_KEY",
-  "CLAUDE_OAUTH_TOKEN",
-  "CODEX_API_KEY",
-] as const satisfies readonly (keyof typeof ConfigSchema.shape)[];
-
-/**
- * Every external provider key (#312, principle S3): what this config reads — the runtime credentials and the skills'
- * secrets — and what the runtime SDKs read from the environment by themselves. The test runs set each of them to ""
- * (`apps/server/test/setup/no-external-keys.ts`); the e2e run refuses to start with any of them (`loadConfig`).
- */
-export const EXTERNAL_KEY_NAMES: readonly string[] = [
-  ...RUNTIME_KEY_NAMES,
-  ...SKILL_SECRET_NAMES,
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-];
-
 /** A `WEB_SEARCH_PROVIDERS` name (web/service.ts `SEARCH_PROVIDER_NAMES`). */
 type WebSearchProvider = "google" | "google-news" | "duckduckgo";
 
@@ -296,8 +278,8 @@ export function loadConfig(
     throw new Error(
       "Invalid configuration — FAKE_RUNTIME and FAKE_RUNTIME_CODEX are for development and the e2e run only, never with NODE_ENV=production (the e2e run sets FAKE_RUNTIME_IN_PRODUCTION=e2e)",
     );
-  // The e2e run never starts with an external key (#312, S3): checked here, before anything is opened or set up —
-  // by name only, never a value.
+  // The e2e run never starts with an external key (#312, S3; the list: external-keys.ts): checked here, before anything
+  // is opened or set up — by name only, never a value.
   if (c.FAKE_RUNTIME_IN_PRODUCTION === "e2e") {
     const keys = EXTERNAL_KEY_NAMES.filter((name) => !!source[name]);
     if (keys.length)

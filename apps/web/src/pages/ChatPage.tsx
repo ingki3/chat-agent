@@ -995,7 +995,9 @@ export function NewChatPage() {
       if (early) setPicked(null);
     }
   };
-  if (defaults.data && defaults.data.start === null)
+  // Nothing the defaults could start with — and no choice made here either, neither one still being computed nor one
+  // the server approved (#312: e.g. only on the shared connection while the personal one is at its limit).
+  if (defaults.data && defaults.data.start === null && !chosen && !picked)
     return (
       <>
         <TopBar title={<span className="muted">새 대화</span>} />
@@ -1031,6 +1033,7 @@ export function NewChatPage() {
               settings={async () => asRequest(await choice.settled())}
               runtime={shown?.runtime}
               selection={start}
+              checking={picked !== null}
             />
           </div>
         )}

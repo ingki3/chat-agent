@@ -5,19 +5,17 @@ import path from "node:path";
 import dotenv from "dotenv";
 import { afterEach, describe, expect, it } from "vitest";
 import { SKILL_SECRET_NAMES } from "@agentlee/mcp-tools/skills";
-import { EXTERNAL_KEY_NAMES, loadConfig, REPO_ROOT } from "../src/config.js";
-import { NO_EXTERNAL_KEYS } from "./setup/no-external-keys.js";
+import { loadConfig, REPO_ROOT } from "../src/config.js";
+import { EXTERNAL_KEY_NAMES } from "../src/external-keys.js";
+import { NoExternalKeys, TEST_ENV, assertNoExternalKeys, keysIn } from "./setup/no-external-keys.js";
 
 /**
  * #312 (principle S3): even with external keys in the shell, a test process — and every process a test starts — gets
- * none (vitest's globalSetup), and the e2e server refuses to start with one. Synthetic values only; names only in
- * every message.
+ * none (vitest.config.ts empties them as it loads), dotenv is never let to refill them from a `.env`, and the e2e
+ * server refuses to start with one. Synthetic values only; names only in every message.
  */
 
 const SYNTHETIC = "synthetic-312-not-a-key";
-/** The external keys `env` holds a value for, by name. */
-const withValue = (env: Record<string, string | undefined>) =>
-  EXTERNAL_KEY_NAMES.filter((name) => !!env[name]);
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -39,11 +37,13 @@ const e2eRun = (dir: string) => ({
   BACKUP_DIR: path.join(dir, "backups"),
 });
 
-/** A Node process started from this test, answering which external keys it holds. */
+/** A Node process started from a test, answering which external keys it holds (argv: the names). */
 const LIST = `process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]).filter((n) => !!process.env[n])))`;
+/** The same after loading a `.env` the way the server's env.ts does — a path, nothing else (argv: the file, the names). */
+const LOAD_THEN_LIST = `require("dotenv").config({ path: process.argv[1], quiet: true }); process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).filter((n) => !!process.env[n])))`;
 
 describe("no external key reaches a test (#312)", () => {
-  it("the list: the keys the config reads — runtime credentials and skill secrets — and the SDKs' own", () => {
+  it("the list (external-keys.ts) is what the config reads — runtime credentials, skill secrets — and the SDKs' own", () => {
     expect([...EXTERNAL_KEY_NAMES].sort()).toEqual(
       [
         ...SKILL_SECRET_NAMES,
@@ -54,18 +54,20 @@ describe("no external key reaches a test (#312)", () => {
         "OPENAI_API_KEY",
       ].sort(),
     );
+    expect(new Set(EXTERNAL_KEY_NAMES).size).toBe(EXTERNAL_KEY_NAMES.length);
     // Each one the config reads is taken from the environment by it.
     const all = loadConfig(Object.fromEntries(EXTERNAL_KEY_NAMES.map((name) => [name, SYNTHETIC])));
     expect(Object.keys(all.skillSecrets).sort()).toEqual([...SKILL_SECRET_NAMES].sort());
     expect(all.claude).toEqual({ apiKey: SYNTHETIC, oauthToken: SYNTHETIC });
     expect(all.codex).toEqual({ apiKey: SYNTHETIC });
     // Empty is "not configured".
-    const none = loadConfig({ ...NO_EXTERNAL_KEYS });
+    const none = loadConfig({ ...TEST_ENV });
     expect([none.skillSecrets, none.claude, none.codex]).toEqual([{}, undefined, undefined]);
   });
 
-  it("this test process holds none of them", () => {
-    expect(withValue(process.env)).toEqual([]);
+  it("this test process holds none of them, and dotenv may not override a set variable in it", () => {
+    expect(keysIn(process.env)).toEqual([]);
+    expect(process.env.DOTENV_OVERRIDE).toBe("false");
   });
 
   it("nor does a process a test starts — with this environment spread (workers, isolation, audio, backup) or inherited", () => {
@@ -79,17 +81,50 @@ describe("no external key reaches a test (#312)", () => {
     }
   });
 
-  it("a `.env` cannot fill them in: dotenv keeps a variable that is set, empty too", () => {
+  it("a `.env` cannot fill them in — here, or in a process loading it as the server and its CLIs do", () => {
     const file = path.join(tmp(), ".env");
     fs.writeFileSync(file, EXTERNAL_KEY_NAMES.map((name) => `${name}=${SYNTHETIC}`).join("\n"));
     const env = { ...process.env };
     dotenv.config({ path: file, processEnv: env, quiet: true });
-    expect(withValue(env)).toEqual([]);
-    // Deleted instead, every one of them would be.
+    expect(keysIn(env)).toEqual([]);
+    const child = (extra: Record<string, string>) => {
+      const r = spawnSync(
+        process.execPath,
+        ["-e", LOAD_THEN_LIST, file, JSON.stringify(EXTERNAL_KEY_NAMES)],
+        {
+          cwd: path.join(REPO_ROOT, "apps", "server"),
+          env: { ...process.env, ...extra },
+          encoding: "utf8",
+        },
+      );
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(r.stdout) as string[];
+    };
+    expect(child({})).toEqual([]);
+    // Why both settings matter: dotenv told to override (a shell's DOTENV_OVERRIDE=true), or the keys deleted
+    // instead of emptied — every one of them would be filled in.
+    expect(child({ DOTENV_OVERRIDE: "true" })).toEqual([...EXTERNAL_KEY_NAMES]);
     const deleted = { ...process.env };
     for (const name of EXTERNAL_KEY_NAMES) delete deleted[name];
     dotenv.config({ path: file, processEnv: deleted, quiet: true });
-    expect(withValue(deleted)).toEqual([...EXTERNAL_KEY_NAMES]);
+    expect(keysIn(deleted)).toEqual([...EXTERNAL_KEY_NAMES]);
+  });
+
+  it("the vitest runner is checked at its first step (a reporter's onInit): a key, or dotenv's override, fails the run", () => {
+    expect(() => new NoExternalKeys().onInit()).not.toThrow();
+    expect(() => assertNoExternalKeys({ ...TEST_ENV, OPENROUTER_API_KEY: SYNTHETIC }, "the runner")).toThrow(
+      "external keys in the runner (#312): OPENROUTER_API_KEY",
+    );
+    expect(() => assertNoExternalKeys({ ...TEST_ENV, DOTENV_OVERRIDE: "true" }, "the runner")).toThrow(
+      'DOTENV_OVERRIDE is not "false" in the runner (#312)',
+    );
+    let message = "";
+    try {
+      assertNoExternalKeys({ ...TEST_ENV, SERPER_API_KEY: SYNTHETIC }, "the runner");
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toBe("external keys in the runner (#312): SERPER_API_KEY"); // never the value
   });
 
   it("the e2e run refuses to start with any of them — by name, never the value", () => {
@@ -106,7 +141,7 @@ describe("no external key reaches a test (#312)", () => {
     for (const name of EXTERNAL_KEY_NAMES)
       expect(() => loadConfig({ ...run, [name]: SYNTHETIC }), name).toThrow(`set: ${name}`);
     // Empty: it starts. Not the e2e run: as before.
-    expect(() => loadConfig({ ...run, ...NO_EXTERNAL_KEYS })).not.toThrow();
+    expect(() => loadConfig({ ...run, ...TEST_ENV })).not.toThrow();
     expect(loadConfig({ OPENROUTER_API_KEY: SYNTHETIC }).skillSecrets.OPENROUTER_API_KEY).toBe(SYNTHETIC);
   });
 

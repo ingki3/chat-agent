@@ -2,11 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defineConfig, devices } from "@playwright/test";
-import { NO_EXTERNAL_KEYS } from "./apps/server/test/setup/no-external-keys.js";
+import { TEST_ENV, noExternalKeys } from "./apps/server/test/setup/no-external-keys.js";
 
 // No external key reaches the e2e run (#312, S3): emptied as this config loads — the workers start without them — and
-// given empty to the server below, which refuses to start with one (`loadConfig`).
-Object.assign(process.env, NO_EXTERNAL_KEYS);
+// given empty to the server below (dotenv told not to override them), which refuses to start with one (`loadConfig`).
+noExternalKeys();
 
 const PORT = Number(process.env.E2E_PORT ?? 3100);
 /** Backups (#37) never go into the repository: a throwaway folder in the system temp dir, emptied per run. */
@@ -129,7 +129,7 @@ export default defineConfig({
     command: `rm -rf .e2e "${BACKUP_DIR}" && node apps/server/dist/cli/keygen.js && node apps/server/dist/index.js`,
     url: `http://127.0.0.1:${PORT}/api/health`,
     env: {
-      ...NO_EXTERNAL_KEYS,
+      ...TEST_ENV,
       NODE_ENV: "production",
       PORT: String(PORT),
       DATA_DIR: "./.e2e/data",
