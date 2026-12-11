@@ -155,7 +155,8 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
 /**
  * The answer's one source note (#185, #150): every source the answer used, the same way for every kind — numbered
  * citations of web pages and files (`citation_note`) and recorded data sources such as finance results
- * (`finance_note`), what is missing, and the investment disclaimer when a finance source was used.
+ * (`finance_note`), what is missing, and the investment disclaimer when the server stored one (#256: an answer whose
+ * only finance tool was the exchange rate has `""` — nothing to show).
  * - The warnings come first: paragraphs without a citation (#202: one line with the count — the paragraphs are
  *   marked in the answer, never repeated here), figures without their source and as-of time.
  * - The list is folded behind a summary row ("출처 N개 · 모두 확인됨 ▸"). Only verified citations fold: a source

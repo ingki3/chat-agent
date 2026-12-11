@@ -5,6 +5,7 @@ import {
   type FinanceKind,
   type FinanceSource,
 } from "@agentlee/shared";
+import { isInvestmentTool } from "../instructions/assemble.js";
 import {
   closeInstant,
   FX_TIME_ZONE,
@@ -214,7 +215,11 @@ export function checkRecords(data: unknown): { sources: FinanceSource[]; missing
   return { sources: [...sources.values()], missing };
 }
 
-/** The result a finance tool returns: its data, the distinct sources of its numbers, warnings and the disclaimer. */
+/**
+ * The result a finance tool returns: its data, the distinct sources of its numbers, warnings and — from an investment
+ * tool only (#256, `isInvestmentTool`, the rule of the answer's note too) — the disclaimer. The exchange rate's result
+ * has none: an amount converted to won is no investment advice.
+ */
 export function finalize(tool: string, data: Record<string, unknown>) {
   const { sources, missing } = checkRecords(data);
   return {
@@ -222,7 +227,7 @@ export function finalize(tool: string, data: Record<string, unknown>) {
     ...data,
     sources,
     warnings: missing ? ["finance_meta_missing"] : [],
-    disclaimer: FINANCE_DISCLAIMER,
+    ...(isInvestmentTool(tool) ? { disclaimer: FINANCE_DISCLAIMER } : {}),
   };
 }
 

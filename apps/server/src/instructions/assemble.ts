@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { skillToolName } from "@agentlee/mcp-tools";
-import { FINANCE_TOOL_NAMES } from "@agentlee/mcp-tools/finance";
+import { FINANCE_TOOL_NAMES, FX_USDKRW_TOOL } from "@agentlee/mcp-tools/finance";
 import { OUR_TOOL_PREFIX } from "../runtime/lockdown.js";
 
 /**
@@ -83,9 +83,25 @@ export const FINANCE_SKILLS = [
 ] as const;
 const FINANCE_TOOLS = new Set<string>(FINANCE_SKILLS.map(skillToolName));
 
+/** A tool name without the runtime prefix. */
+const bareName = (name: string) =>
+  name.startsWith(OUR_TOOL_PREFIX) ? name.slice(OUR_TOOL_PREFIX.length) : name;
+
 export function isFinanceTool(name: string): boolean {
-  const bare = name.startsWith(OUR_TOOL_PREFIX) ? name.slice(OUR_TOOL_PREFIX.length) : name;
+  const bare = bareName(name);
   return FINANCE_TOOLS.has(bare) || FINANCE_TOOL_NAMES.has(bare) || bare.startsWith("finance_");
+}
+
+/**
+ * An investment finance tool (#256, FR-7.8): every finance tool but the exchange rate (`fx_usdkrw`, FR-7.3 — for
+ * comparing and converting only). The one rule for the investment disclaimer, wherever it is decided: the answer's
+ * source note (`financeNote` — an answer gets the disclaimer only when it called one of these; a failed call counts)
+ * and a tool result's own `disclaimer` field (`finalize`). The finance skills called directly and `finance_*`
+ * (`finance_chart`) are investment tools whatever they were asked (conservative: a skill may have looked up the rate
+ * only).
+ */
+export function isInvestmentTool(name: string): boolean {
+  return isFinanceTool(name) && bareName(name) !== FX_USDKRW_TOOL;
 }
 
 /** Today in Seoul as YYYY-MM-DD — the model needs it to date recent facts (FR-5.4). */

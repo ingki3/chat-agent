@@ -110,6 +110,28 @@ describe("the answer's source note (#185)", () => {
     expect(html).toContain(FINANCE_DISCLAIMER);
   });
 
+  it('#256: a note with the disclaimer "" (the exchange rate alone) — data rows and the warning, no disclaimer', () => {
+    const fx: FinanceNotePart = { ...finance(["source", "as_of"]), disclaimer: "" };
+    const alone = render([{ type: "text", text: "GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요." }, fx]);
+    expect(count(alone, "source-note")).toBe(1);
+    expect(count(alone, "source-data")).toBe(2);
+    expect(count(alone, "source-as-of")).toBe(2);
+    expect(count(alone, "finance-missing")).toBe(1);
+    expect(count(alone, "source-disclaimer")).toBe(0);
+    expect(alone).not.toContain(FINANCE_DISCLAIMER);
+    // A numbered citation in the same box changes nothing about it.
+    const both = render([{ type: "text", text: TEXT }, fx, citation]);
+    expect(count(both, "source-note")).toBe(1);
+    expect(count(both, "source-data")).toBe(2);
+    expect(count(both, "source-disclaimer")).toBe(0);
+    // No source, no warning and no disclaimer (a failed exchange-rate call, an answer without figures): no box.
+    const none = render([
+      { type: "text", text: "환율을 가져오지 못했어요." },
+      { ...fx, sources: [], missing: [] },
+    ]);
+    expect(count(none, "source-note")).toBe(0);
+  });
+
   it("an answer whose [n] cite nothing (unbacked): the marker flagged in the text, a notice, no source box", () => {
     const text = "최신 수출은 32% 증가했다[1].";
     const unbacked: CitationNotePart = {

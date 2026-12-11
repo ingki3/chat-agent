@@ -114,7 +114,18 @@ describe("templates", () => {
     expect(common).toContain("시간에 따라 바뀌는 자료(시세·환율, 뉴스·최신 사실)에는 기준 시각(날짜");
     expect(common).toContain("다시 조회하거나 앞 답변의 출처 번호를 붙인다");
     const finance = defaultTemplates().finance;
-    expect(finance.version).toBe(6);
+    expect(finance.version).toBe(7);
+    // #256 (finance@7, C6): the disclaimer only under an answer that used an investment finance tool — not under an
+    // amount converted with the exchange rate alone; the server's note follows the same rule.
+    expect(finance.body).toContain(
+      "투자용 금융 도구(환율 `fx_usdkrw`가 아닌 금융 도구 — `kr_*`·`us_*`·`dart_disclosures`·`sec_*`·`finance_chart`, 금융 스킬)의 결과를 쓴 답변 하단에 짧은 면책 문구를 붙인다",
+    );
+    expect(finance.body).toContain("서버도 그런 답변에는 출처·기준 시각과 함께 자동으로 붙인다.");
+    expect(finance.body).toContain(
+      "금융 도구 가운데 환율(`fx_usdkrw`)만 써서 금액을 환산한 답변(예: 달러 비용을 원화로)에는 면책 문구를 붙이지 않는다. 서버도 그 답변에는 환율의 출처·기준 시각만 붙인다.",
+    );
+    expect(finance.body).not.toContain("금융 도구 결과를 쓴 답변 하단에 짧은 면책 문구를 붙인다");
+    expect(finance.body).not.toContain("서버도 그 답변에 출처·기준 시각과 함께 자동으로 붙인다");
     expect(finance.body).toContain("**금융 도구 결과를 답변에 쓸 때**");
     expect(finance.body).not.toContain("모든 숫자");
     // #187: 관심 종목 was removed — no watchlist line, and the finance tools stay.
@@ -265,7 +276,7 @@ describe("assembly", () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
             "common@13",
-            ...(kind === "finance" ? ["finance@6"] : []),
+            ...(kind === "finance" ? ["finance@7"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
           ]);
@@ -690,7 +701,7 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@13,finance@6");
+    expect(run.instructions).toBe("common@13,finance@7");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
     expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@13");

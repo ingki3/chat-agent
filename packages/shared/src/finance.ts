@@ -26,7 +26,10 @@ export type FinanceMeta = z.infer<typeof FinanceMeta>;
 export const FinanceSource = FinanceMeta.extend({ label: z.string().min(1).max(160) });
 export type FinanceSource = z.infer<typeof FinanceSource>;
 
-/** Shown in the source note of an answer that used a finance tool — and only of such an answer (FR-7.8, #185). */
+/**
+ * Shown in the source note of an answer that used an investment finance tool — and only of such an answer (FR-7.8,
+ * #185; #256: not of an answer whose only finance tool was the exchange rate).
+ */
 export const FINANCE_DISCLAIMER =
   "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다.";
 
