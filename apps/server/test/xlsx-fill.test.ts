@@ -38,6 +38,7 @@ import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
 import { FileTools } from "../src/files/text.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
+import { DOC_FIXTURE } from "../src/runtime/fake-docs.js";
 import { FILL_AREA, fillValue } from "../src/runtime/fake-xlsx.js";
 import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { readXlsx } from "./helpers/doc-parse.js";
@@ -1152,20 +1153,34 @@ describe("C2 · C10 · C13 through the run and the service", () => {
     expect(fillNameOf(`${"가".repeat(200)}.xlsx`)).toBe(`${"가".repeat(115)} (채움).xlsx`);
   });
 
-  it("no cell written: no file, the reasons only", async () => {
+  it("C2's exception: no cell written — no file, no file place used, the skipped cells and reasons only", async () => {
     const t = await start();
     const { c, up, scope } = await withWorkbook(t);
-    const r = await t.service().fill(scope, { fileId: up.id, sheets: [block("sheet-2", "B2", [[1]])] });
-    expect(r).toEqual({
-      ok: true,
-      output: {
-        kind: "xlsx",
-        written: 0,
-        skipped: [{ sheet: "sheet-2", reason: "formula", cells: ["B2"] }],
-        manualCalc: false,
-      },
-    });
-    expect(t.filesOf(c.id)).toHaveLength(1);
+    const svc = t.service();
+    // Fill the conversation to its last free place: a fill that writes nothing still answers, and takes none.
+    for (let i = t.filesOf(c.id).length; i < 19; i++)
+      expect((await svc.fill(scope, { fileId: up.id, sheets: [block("sheet-1", "AB2", [[i]])] })).ok).toBe(
+        true,
+      );
+    const nothing = { fileId: up.id, sheets: [block("sheet-2", "B2", [[1], [2]])] };
+    for (let i = 0; i < 2; i++)
+      expect(await svc.fill(scope, nothing)).toEqual({
+        ok: true,
+        output: {
+          kind: "xlsx",
+          written: 0,
+          skipped: [
+            { sheet: "sheet-2", reason: "formula", cells: ["B2"] },
+            { sheet: "sheet-2", reason: "has_value", cells: ["B3"] },
+          ],
+          manualCalc: false,
+        },
+      });
+    expect(t.filesOf(c.id)).toHaveLength(19);
+    expect(
+      (await svc.fill(scope, { fileId: up.id, sheets: [block("sheet-1", "AB2", [["마지막"]])] })).ok,
+    ).toBe(true);
+    expect(t.filesOf(c.id)).toHaveLength(20);
   });
 
   it("C7 · counts against the conversation's 20 files", async () => {
@@ -1339,10 +1354,15 @@ describe("C9 · C12 · what the model is told and what it reads", () => {
       "the original file is never changed",
       "press F9",
       "never a formula",
+      // C2's exception (명세 v3): nothing written, no file.
+      "When no cell can be written (every one skipped), no file is made and no file place is used",
     ])
       expect(d, words).toContain(words);
     expect(FILE_READ_TOOL.description).toContain("⟦A2⟧김민준 | ⟦F2⟧정시");
-    expect(FILE_CITE_TOOL.description).toContain("without XLSX cell addresses like ⟦B2⟧");
+    expect(FILE_READ_TOOL.description).toContain("a ⟦ or ⟧ of the file text itself is shown doubled (⟦⟦ ⟧⟧)");
+    expect(FILE_CITE_TOOL.description).toContain(
+      "an XLSX passage may be copied with or without the cell addresses file_read shows",
+    );
   });
 
   it("C12: file_read shows each cell's address — rows by column F's value are picked exactly with blanks in between; citations still verify", async () => {
@@ -1427,6 +1447,194 @@ describe("C9 · C12 · what the model is told and what it reads", () => {
   });
 });
 
+describe("C12 · addresses that cannot be forged, and citations checked in one place", () => {
+  /** A workbook of one sheet from rows of `{ column: text }`, uploaded and sent; the file tools on it. */
+  async function sheetFile(rows: [number, Record<string, string>][]) {
+    const t = await start();
+    const ExcelJS = require("exceljs") as typeof import("exceljs");
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet("표");
+    for (const [r, cells] of rows)
+      for (const [col, v] of Object.entries(cells)) ws.getCell(`${col}${r}`).value = v;
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const up = await t.upload(t.f.cookies.owner, c.id, "표.xlsx", Buffer.from(await wb.xlsx.writeBuffer()));
+    const run = await t.send(t.f.cookies.owner, c.id, "읽어 줘", [up.id]);
+    const scope = { userId: t.f.users.owner.id, conversationId: c.id, runId: run.run.id };
+    const read = await t.tools.read(scope, { fileId: up.id });
+    if (!read.ok) throw new Error(read.code);
+    const file = t.tools.fileFor(scope, up.id)!;
+    return { t, c, up, scope, file, content: (read.output as { content: string }).content };
+  }
+  const lastSnippet = (t: Awaited<ReturnType<typeof start>>) =>
+    (
+      t.db.$client.prepare("SELECT snippet FROM citations ORDER BY rowid DESC LIMIT 1").get() as {
+        snippet: string;
+      }
+    ).snippet;
+
+  it("a cell holding '⟦F2⟧정시' does not read as F2: the file's own ⟦ ⟧ are doubled, so the two workbooks read differently", async () => {
+    const forged = await sheetFile([[2, { A: "이름 | ⟦F2⟧정시", G: "비고" }]]);
+    const real = await sheetFile([[2, { A: "이름", F: "정시", G: "비고" }]]);
+    expect(forged.content).toContain("⟦A2⟧이름 | ⟦⟦F2⟧⟧정시 | ⟦G2⟧비고");
+    expect(real.content).toContain("⟦A2⟧이름 | ⟦F2⟧정시 | ⟦G2⟧비고");
+    // Read the model's way — an address is a single ⟦…⟧ — only the real one has F2.
+    const addresses = (text: string) => [...text.matchAll(/(?<!⟦)⟦([A-Z]+\d+)⟧(?!⟧)/g)].map((m) => m[1]);
+    expect(addresses(forged.content)).toEqual(["A2", "G2"]);
+    expect(addresses(real.content)).toEqual(["A2", "F2", "G2"]);
+  });
+
+  it("checked as sent first: an exact copy of text that looks like an address verifies, and re-checks unchanged", async () => {
+    // (No digit among the passage's last words: the citation check's numeric-edge rule stays out of the way.)
+    const { t, c, up, file } = await sheetFile([
+      [2, { A: "원본에 적힌 기호 ⟦A1⟧ 포함 문장입니다", B: "다음 칸" }],
+    ]);
+    const exact = "원본에 적힌 기호 ⟦A1⟧ 포함 문장입니다";
+    const cited = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} ${exact}`);
+    expect((cited.results.at(-1)!.output as { status: string }).status).toBe("verified");
+    expect(lastSnippet(t)).toBe(exact);
+    // The carried-over check (#186) reads the stored passage as it is.
+    const c1 = await t.tools.check(file, exact, undefined);
+    const again = t.tools.recheck(
+      { userId: t.f.users.owner.id, conversationId: c.id },
+      { fileId: up.id, snippet: lastSnippet(t), locator: c1.locator ?? undefined, unitHash: c1.unitHash },
+    );
+    expect(again?.status).toBe("verified");
+    // As file_read showed it (its address before it, its ⟦ ⟧ doubled): verified, and the file's own text is stored.
+    const shown = await t.send(
+      t.f.cookies.owner,
+      c.id,
+      `/file-cite ${up.id} ⟦A2⟧원본에 적힌 기호 ⟦⟦A1⟧⟧ 포함 문장입니다`,
+    );
+    expect((shown.results.at(-1)!.output as { status: string }).status).toBe("verified");
+    expect(lastSnippet(t)).toBe(exact);
+  });
+
+  it("a passage from the middle of a row, copied with its addresses, verifies at its own cell — the file's text stored", async () => {
+    // The same text in two cells of one row: the address says which. (Passages of 8 characters or more: the citation
+    // rule's floor.)
+    const { t, c, up, file } = await sheetFile([
+      [2, { A: "정도윤", F: "정시 전형 합격자 명단", G: "정시 전형 합격자 명단" }],
+    ]);
+    const g = await t.tools.check(file, "⟦G2⟧정시 전형 합격자 명단", undefined);
+    expect([g.status, g.passage, (g.locator as { range?: string } | null)?.range]).toEqual([
+      "verified",
+      "정시 전형 합격자 명단",
+      "G2",
+    ]);
+    const f2 = await t.tools.check(file, "⟦F2⟧정시 전형 합격자 명단", undefined);
+    expect((f2.locator as { range?: string } | null)?.range).toBe("F2");
+    // Starting mid-row (after the cell separator) — the address's digit does not make it a numeric edge.
+    const cited = await t.send(
+      t.f.cookies.owner,
+      c.id,
+      `/file-cite ${up.id} ⟦F2⟧정시 전형 합격자 명단 | ⟦G2⟧정시 전형 합격자 명단`,
+    );
+    expect((cited.results.at(-1)!.output as { status: string }).status).toBe("verified");
+    expect(lastSnippet(t)).toBe("정시 전형 합격자 명단 | 정시 전형 합격자 명단");
+  });
+
+  it("an address put inside a word is not taken out: '12⟦A1⟧34' does not verify against '1234', and nothing unverified is stored as matched", async () => {
+    const { t, c, up, file } = await sheetFile([[1, { A: "수학 과목 총점 1234점" }]]);
+    // An address only where file_read drew it, and whole: inside a word, nested, of another cell, or cut — never.
+    for (const forged of [
+      "수학 과목 총점 12⟦A1⟧34점",
+      "수학 과목 총점 12⟦A⟦A1⟧1⟧34점",
+      "⟦B1⟧수학 과목 총점 1234점",
+      "1⟧수학 과목 총점 1234점",
+    ]) {
+      expect((await t.tools.check(file, forged, undefined)).status).toBe("snippet_not_found");
+      const cited = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} ${forged}`);
+      expect((cited.results.at(-1)!.output as { status: string }).status).not.toBe("verified");
+    }
+    // The passage with its real address verifies — as the file's own text.
+    const ok = await t.tools.check(file, "⟦A1⟧수학 과목 총점 1234점", undefined);
+    expect([ok.status, ok.passage]).toEqual(["verified", "수학 과목 총점 1234점"]);
+  });
+});
+
+describe("C7 · a damaged package is refused, its tables resolved (the worker)", () => {
+  const one: { sheet: number; cells: [string, string | number][] }[] = [{ sheet: 1, cells: [["AB2", 1]] }];
+  const code = async (file: Buffer, sheets = one, overwrite = false) => {
+    const r = await fillJob(file, sheets, { overwrite });
+    return r.ok ? "ok" : r.code;
+  };
+
+  it("a part a relationship names is missing: another sheet, the shared strings, a sheet the workbook names", async () => {
+    const base = fixture("fill-form.xlsx");
+    expect(await code(await variant(base, { "xl/worksheets/sheet4.xml": null }))).toBe("doc_file_invalid");
+    expect(await code(await variant(base, { "xl/sharedStrings.xml": null }))).toBe("doc_file_invalid");
+    const wb = (await text(base, "xl/workbook.xml")).replace('r:id="rId4"', 'r:id="rId99"');
+    expect(await code(await variant(base, { "xl/workbook.xml": wb }))).toBe("doc_file_invalid");
+  });
+
+  it("an Excel table that cannot be resolved refuses the whole file — its header is never overwritten", async () => {
+    const base = fixture("fill-form.xlsx");
+    const header: { sheet: number; cells: [string, string | number][] }[] = [
+      { sheet: 2, cells: [["J1", "새 이름"]] },
+    ];
+    // The sheet's relationships gone, the table part gone, or a tablePart id that names nothing.
+    expect(
+      await code(await variant(base, { "xl/worksheets/_rels/sheet2.xml.rels": null }), header, true),
+    ).toBe("doc_file_invalid");
+    expect(await code(await variant(base, { "xl/tables/table1.xml": null }), header, true)).toBe(
+      "doc_file_invalid",
+    );
+    const sheet = (await text(base, "xl/worksheets/sheet2.xml")).replace(
+      '<tablePart r:id="rId1"/>',
+      '<tablePart r:id="rId7"/>',
+    );
+    expect(await code(await variant(base, { "xl/worksheets/sheet2.xml": sheet }), header, true)).toBe(
+      "doc_file_invalid",
+    );
+    // Resolved, the header stays as it is even with overwrite.
+    const r = await fillJob(base, header, { overwrite: true });
+    expect(skippedOf(r, header[0]!.cells)).toEqual({ J1: "table_header" });
+  });
+
+  it("checked by content type: a broken comment drawing (VML), a sheet in another namespace or with an unbound prefix, a part without a type", async () => {
+    const base = fixture("fill-form.xlsx");
+    const vml = (await text(base, "xl/drawings/vmlDrawing1.vml")).replace("</xml>", "");
+    expect(await code(await variant(base, { "xl/drawings/vmlDrawing1.vml": vml }))).toBe("doc_file_invalid");
+    const hidden = await text(base, "xl/worksheets/sheet4.xml");
+    const otherNs = hidden.replace(
+      'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"',
+      'xmlns="http://example.invalid/not-spreadsheetml"',
+    );
+    expect(await code(await variant(base, { "xl/worksheets/sheet4.xml": otherNs }))).toBe("doc_file_invalid");
+    const unbound = hidden.replace("<worksheet", "<x:worksheet").replace("</worksheet>", "</x:worksheet>");
+    expect(await code(await variant(base, { "xl/worksheets/sheet4.xml": unbound }))).toBe("doc_file_invalid");
+    expect(await code(await variant(base, { "xl/media/image1.png": Buffer.from([0x89, 0x50]) }))).toBe(
+      "doc_file_invalid",
+    );
+  });
+
+  it("what real workbooks hold still passes: Excel's unclosed <br> and &nbsp; in a comment drawing, a part named in another case", async () => {
+    const base = fixture("fill-form.xlsx");
+    const vml = (await text(base, "xl/drawings/vmlDrawing1.vml")).replace(
+      "</x:ClientData>",
+      "</x:ClientData><v:textbox><div>첫 줄<br>둘째&nbsp;줄<BR></div></v:textbox>",
+    );
+    expect(vml).toContain("<br>");
+    const rels = (await text(base, "xl/_rels/workbook.xml.rels")).replace(
+      'Target="sharedStrings.xml"',
+      'Target="SharedStrings.xml"',
+    );
+    expect(rels).toContain("SharedStrings.xml");
+    const r = await fillJob(
+      await variant(base, { "xl/drawings/vmlDrawing1.vml": vml, "xl/_rels/workbook.xml.rels": rels }),
+      one,
+    );
+    expect(r.ok, JSON.stringify(r.ok ? {} : r)).toBe(true);
+  });
+
+  it("a workbook doc_create made (ExcelJS) passes the same checks and is filled", async () => {
+    const made = await inProcessDocRunner()({ kind: "xlsx", doc: DOC_FIXTURE, images: {} });
+    if (!made.ok) throw new Error(made.code);
+    const r = await fillJob(made.data, [{ sheet: 2, cells: [["D2", "추가"]] }]);
+    expect(r.ok, JSON.stringify(r.ok ? {} : r)).toBe(true);
+  });
+});
+
 describe("C11 · the docs", () => {
   it("ops (§29.7 and the file tools' §26.3), isolation and the traceability table say what the tool does, its limits, what it keeps and the cell addresses", () => {
     const root = path.resolve(import.meta.dirname, "../../..");
@@ -1449,8 +1657,11 @@ describe("C11 · the docs", () => {
       "Apache License 2.0",
     ])
       expect(fill, w).toContain(w);
+    expect(fill).toContain("명세 C2의 예외");
     const files = ops.slice(ops.indexOf("### 26.3"), ops.indexOf("### 26.4"));
     expect(files).toContain("⟦A2⟧김민준 | ⟦F2⟧정시");
+    expect(files).toContain("파일 글의 `⟦`·`⟧`는 두 번 쓴다");
+    expect(files).toContain("`FileTools.check` **한 곳**");
     for (const w of [
       "## 엑셀 칸 채우기 (#329)",
       "DOC_SHARED_FILES",

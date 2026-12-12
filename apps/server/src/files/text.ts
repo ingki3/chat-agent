@@ -9,7 +9,7 @@ import {
   type UnitLocator,
 } from "@agentlee/shared";
 import type { ToolScope } from "@agentlee/mcp-tools";
-import { findSnippetAt } from "../citations/verify.js";
+import { findSnippetAt, normalizeSnippet, normalizeWithMap } from "../citations/verify.js";
 import type { ConversationStore } from "../conversations/store.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { toFileExtract, type FileExtracts, type SegmentRow } from "./extract.js";
@@ -198,8 +198,8 @@ const clean = (r: Result): Result =>
   r.ok ? { ok: true, output: scrubKnownDeep(r.output, { tail: false }) } : r;
 
 /**
- * One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. `labels`: an
- * XLSX row's cell addresses, each shown right before its cell's text (`[offset in text, "⟦B2⟧"]`, #329 C12).
+ * One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. `row`: an XLSX
+ * row's stored unit, shown with its cell addresses (`shownRow`, #329 C12) — made when the part is shown.
  */
 type Part = {
   seq: number;
@@ -207,65 +207,97 @@ type Part = {
   locator: FileLocator;
   sheetNo: number | undefined;
   text: string;
-  labels?: [number, string][] | undefined;
+  row?: { seg: SegmentRow; loc: StoredLoc; shown?: Shown | null } | undefined;
 };
+
+/**
+ * A unit as shown: its text; where each stored character begins in it, its address first (`starts`), and where its own
+ * text begins (`own` — after its address, the same place when it has none); index `text.length` of both: the end.
+ */
+type Shown = { text: string; starts: Int32Array; own: Int32Array };
 
 /** A cell address as `file_read` shows it before an XLSX cell's text (#329, C12) — not file text. */
 export const cellLabel = (ref: string) => `⟦${ref}⟧`;
 const CELL_REF = /^[A-Z]{1,3}[1-9][0-9]{0,6}$/;
-const CELL_LABELS = /⟦[A-Z]{1,3}[1-9][0-9]{0,6}⟧ ?/g;
+const OPEN = "⟦";
+const CLOSE = "⟧";
 
 /**
- * A passage of an XLSX file with the cell addresses `file_read` showed taken out (C12): they are not the file's text,
- * so a snippet copied with them is checked — and stored — as the text it is. Other kinds unchanged.
+ * An XLSX row as `file_read` shows it (#329, C12): each cell's address `⟦B2⟧` right before the cell's text, and every
+ * `⟦` or `⟧` of the file's own text doubled — so a single `⟦…⟧` is always an address the server drew, never the file's
+ * text (a cell holding "⟦F2⟧정시" shows "⟦⟦F2⟧⟧정시", unlike an F2 holding "정시"). The addresses come from the stored
+ * marks (the extractor's `range` of each cell, #48): the stored text, search and citations stay as they are, and
+ * files already extracted get them too. Undefined — shown as stored — for any other unit, for a row whose cell places
+ * a secret's removal cost (`approximate`), and when no mark is a plain address.
  */
-export const withoutCellLabels = (f: Pick<FileRow, "kind">, snippet: string): string =>
-  f.kind === "xlsx" ? snippet.replace(CELL_LABELS, "") : snippet;
-
-/**
- * The cell addresses of an XLSX row, from its stored marks (the extractor's `range` of each cell, #48): none for any
- * other unit, for a row whose marks a secret's removal cost (`approximate`), or for a mark that is not a plain address.
- * Shown when the row is read — the stored text, search and citations stay as they are, and files already extracted
- * get them too.
- */
-function cellLabels(seg: SegmentRow, loc: StoredLoc): [number, string][] | undefined {
+function shownRow(seg: SegmentRow, loc: StoredLoc): Shown | undefined {
   if (loc.kind !== "cell_range" || loc.sheetNo === undefined || seg.approximate) return undefined;
-  const out: [number, string][] = [];
+  const text = seg.text;
+  const labels = new Map<number, string>();
   for (const [s, , f] of marksOf(seg))
-    if (typeof f.range === "string" && CELL_REF.test(f.range) && s >= 0 && s < seg.text.length)
-      out.push([s, cellLabel(f.range)]);
-  return out.length ? out.sort((a, b) => a[0] - b[0]) : undefined;
-}
-
-/** The text of `p` from `from` to `to` as shown: each cell's address right before its text. */
-function shownText(p: Part, from: number, to: number): string {
-  if (!p.labels) return p.text.slice(from, to);
+    if (typeof f.range === "string" && CELL_REF.test(f.range) && s >= 0 && s < text.length && !labels.has(s))
+      labels.set(s, cellLabel(f.range));
+  if (!labels.size) return undefined;
+  const starts = new Int32Array(text.length + 1);
+  const own = new Int32Array(text.length + 1);
   let out = "";
-  let at = from;
-  for (const [s, label] of p.labels) {
-    if (s < from || s >= to) continue;
-    out += p.text.slice(at, s) + label;
-    at = s;
+  for (let i = 0; i < text.length; i++) {
+    starts[i] = out.length;
+    const label = labels.get(i);
+    if (label) out += label;
+    own[i] = out.length;
+    const ch = text[i]!;
+    out += ch === OPEN || ch === CLOSE ? ch + ch : ch;
   }
-  return out + p.text.slice(at, to);
+  starts[text.length] = own[text.length] = out.length;
+  return { text: out, starts, own };
 }
 
 /**
- * How far `p` can be shown from `offset` within `room` characters, its addresses counted (they are part of what the
- * model gets — `READ_CHARS` bounds the output, not only the file's text): the end in the stored text.
+ * The stored offset a place in the shown text stands for — when it is between whole things: right before an address,
+ * or right before (or after) a stored character's own text. Undefined inside an address or between a doubled ⟦ ⟧
+ * (an address is all or nothing, #329 C12).
+ */
+function storedOffset(shown: Shown, i: number): number | undefined {
+  let lo = 0;
+  let hi = shown.starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (shown.starts[mid]! <= i) lo = mid;
+    else hi = mid - 1;
+  }
+  return i === shown.starts[lo] || i === shown.own[lo] ? lo : undefined;
+}
+
+/** `p` as shown, when it is an XLSX row with addresses (made once). */
+function shownOf(p: Part): Shown | undefined {
+  if (!p.row) return undefined;
+  if (p.row.shown === undefined) p.row.shown = shownRow(p.row.seg, p.row.loc) ?? null;
+  return p.row.shown ?? undefined;
+}
+
+/** The text of `p` from `from` to `to` (stored offsets) as shown. */
+function shownText(p: Part, from: number, to: number): string {
+  const s = shownOf(p);
+  return s ? s.text.slice(s.starts[from], s.starts[to]) : p.text.slice(from, to);
+}
+
+/**
+ * How far `p` can be shown from `offset` within `room` characters, what the server adds counted (it is part of what
+ * the model gets — `READ_CHARS` bounds the output, not only the file's text): the end in the stored text.
  */
 function shownEnd(p: Part, offset: number, room: number): number {
-  let budget = room;
-  let at = offset;
-  for (const [s, label] of p.labels ?? []) {
-    if (s < offset) continue;
-    if (s - at >= budget) return at + budget;
-    budget -= s - at;
-    at = s;
-    if (label.length > budget) return at;
-    budget -= label.length;
+  const s = shownOf(p);
+  if (!s) return Math.min(p.text.length, offset + room);
+  const limit = s.starts[offset]! + room;
+  let lo = offset;
+  let hi = p.text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (s.starts[mid]! <= limit) lo = mid;
+    else hi = mid - 1;
   }
-  return Math.min(p.text.length, at + budget);
+  return lo;
 }
 /** `file_read`'s cursor: `<seq>.<sub>.<offset>` — the part and the character inside it to go on from. */
 const CURSOR = /^(\d{1,9})\.(\d{1,6})\.(\d{1,9})$/;
@@ -433,7 +465,7 @@ export class FileTools {
           locator: segmentLocator(f, seg),
           sheetNo: loc.sheetNo,
           text: seg.text,
-          labels: cellLabels(seg, loc),
+          row: loc.kind === "cell_range" && loc.sheetNo !== undefined ? { seg, loc } : undefined,
         });
     }
     // Resume after the cursor: earlier parts skipped, the cursor's part from its offset.
@@ -587,7 +619,7 @@ export class FileTools {
    * or none when its place was lost to a secret's removal (never a wrong one, review #107).
    */
   async check(f: FileRow, snippet: string, page: number | undefined): Promise<CheckResult> {
-    return this.match(f, await this.ready(f), withoutCellLabels(f, snippet), page);
+    return this.match(f, await this.ready(f), snippet, page);
   }
 
   /**
@@ -616,7 +648,7 @@ export class FileTools {
     const at = input.locator;
     if (!at || !input.unitHash || at.fileId !== file.id || at.fileRevision !== file.sha256) return no;
     // The row's whole passage (as stored, already scrubbed — again with the secrets known now); never cut.
-    const snippet = scrubKnown(withoutCellLabels(file, input.snippet));
+    const snippet = scrubKnown(input.snippet);
     for (const seg of this.extracts.segments(file.id)) {
       if (!sameUnitAddress(unitAddressOf(file, seg), at) || unitHashOf(seg) !== input.unitHash) continue;
       // The unit is byte for byte (text and marks) the one verified: the passage found in it is at the row's place.
@@ -643,7 +675,27 @@ export class FileTools {
         : [...segs.filter((s) => s.unit === page), ...segs.filter((s) => s.unit !== page)];
     for (const seg of ordered) {
       const m = findSnippetAt(seg.text, snippet);
-      if (m.found) return verifiedAt(seg, m, locate(f, seg, m.start, m.end));
+      if (m.found) return verifiedAt(seg, m, locate(f, seg, m.start, m.end), snippet);
+    }
+    // XLSX (#329 C12), only when the passage as sent is not in the text: it may be the passage as `file_read` showed it
+    // — the addresses it drew, the file's own ⟦ ⟧ doubled. Each place it stands in a row as shown (spaces and quote
+    // marks as any check reads them), from whole thing to whole thing, is taken back to the stored text; that passage
+    // — the file's own text, at that very place — is checked by the same rules as any other, and is what is cited.
+    if (f.kind === "xlsx" && /[⟦⟧]/.test(snippet)) {
+      const want = normalizeSnippet(snippet);
+      for (const seg of want ? ordered : []) {
+        const shown = shownRow(seg, locOf(seg));
+        if (!shown) continue;
+        const { norm, from, to } = normalizeWithMap(shown.text);
+        for (let at = norm.indexOf(want); at !== -1; at = norm.indexOf(want, at + 1)) {
+          const start = storedOffset(shown, from[at]!);
+          const end = storedOffset(shown, to[at + want.length - 1]!);
+          if (start === undefined || end === undefined || start >= end) continue;
+          const passage = seg.text.slice(start, end);
+          const m = findSnippetAt(seg.text, passage, undefined, { within: [start, end] });
+          if (m.found) return verifiedAt(seg, m, locate(f, seg, m.start, m.end), passage);
+        }
+      }
     }
     return { status: "snippet_not_found", quote: null, locator: null, unitHash: null };
   }
@@ -660,6 +712,11 @@ export type CheckResult = {
    * spans several lines, so it is not the line shown). Verified passages only.
    */
   unit?: number | undefined;
+  /**
+   * The passage that was matched, as a citation stores it (verified passages only): the snippet as sent — or, for one
+   * copied with the cell addresses `file_read` drew (#329 C12), the file's own text it stands for.
+   */
+  passage?: string | undefined;
 };
 
 /**
@@ -681,6 +738,7 @@ function verifiedAt(
   seg: SegmentRow,
   m: { quote: string; start: number; end: number },
   where: FileLocator | undefined,
+  passage: string,
 ): VerifiedMatch {
   // The verified unit's own sheet number goes with the locator (the model's sheet id comes from it).
   const sheetNo = locOf(seg).sheetNo;
@@ -697,6 +755,7 @@ function verifiedAt(
       : null,
     unitHash: unitHashOf(seg),
     unit: seg.unit,
+    passage,
   };
 }
 

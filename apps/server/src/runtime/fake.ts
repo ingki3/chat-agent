@@ -13,6 +13,7 @@ import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
   CITATION_SCENARIOS,
   IMAGE_QUESTION,
+  refValue,
   resolveRefs,
   type CitationScenario,
   type CitationScenarioName,
@@ -144,18 +145,6 @@ export type FakeStep =
   | { release: string };
 
 export type FakeScript = (input: TurnInput, memory: string[]) => FakeStep[];
-
-/** A finite number at `$<i>.<path>` of this turn's call outputs (`textRefs`), or undefined. */
-function numberAt(ref: string, outputs: (i: string) => unknown): number | undefined {
-  const m = /^\$([\w-]+)\.([\w.]+)$/.exec(ref);
-  if (!m) return undefined;
-  let v: unknown = outputs(m[1]!);
-  for (const k of m[2]!.split(".")) {
-    if (!v || typeof v !== "object") return undefined;
-    v = (v as Record<string, unknown>)[k];
-  }
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-}
 
 /**
  * The connection test prompt (#17), answered like a real runtime would: our tool, the verification skill (its
@@ -939,11 +928,13 @@ export class FakeRuntime implements RuntimeAdapter {
               if (step.text) yield { type: "text_delta", text: step.text };
             } else if ("textRefs" in step) {
               const text = step.textRefs.replace(/\{\{(\$[\w-]+\.[\w.]+)\}\}/g, (m, ref: string) => {
-                const v = resolveRefs(ref, (i) => outputs[Number(i)]);
-                if (typeof v === "string" && v !== ref) return v;
-                // A count the tool answered (#329: how many cells xlsx_fill wrote).
-                const n = numberAt(ref, (i) => outputs[Number(i)]);
-                return n === undefined ? m : String(n);
+                const v = refValue(ref, (i) => outputs[Number(i)]);
+                // A string, or a count the tool answered (#329: how many cells xlsx_fill wrote).
+                return typeof v === "string"
+                  ? v
+                  : typeof v === "number" && Number.isFinite(v)
+                    ? String(v)
+                    : m;
               });
               raw += text;
               reply.text = raw.trim();

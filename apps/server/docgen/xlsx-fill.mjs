@@ -45,6 +45,50 @@ const OFFICE_DOCUMENT = `${REL}/officeDocument`;
 const WORKSHEET = `${REL}/worksheet`;
 const TABLE = `${REL}/table`;
 const WORKBOOK_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const WORKSHEET_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+const VML_TYPE = "application/vnd.openxmlformats-officedocument.vmlDrawing";
+/** The root element a part of a known content type must have: its namespace and local name. */
+const ROOTS = new Map([
+  [WORKBOOK_TYPE, [MAIN, "workbook"]],
+  [WORKSHEET_TYPE, [MAIN, "worksheet"]],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml", [MAIN, "chartsheet"]],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml", [MAIN, "sst"]],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml", [MAIN, "styleSheet"]],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml", [MAIN, "table"]],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml", [MAIN, "comments"]],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml", [MAIN, "calcChain"]],
+  [
+    "application/vnd.openxmlformats-officedocument.drawing+xml",
+    ["http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing", "wsDr"],
+  ],
+  [
+    "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+    ["http://schemas.openxmlformats.org/drawingml/2006/chart", "chartSpace"],
+  ],
+  [
+    "application/vnd.openxmlformats-officedocument.theme+xml",
+    ["http://schemas.openxmlformats.org/drawingml/2006/main", "theme"],
+  ],
+  ["application/vnd.openxmlformats-package.relationships+xml", [PKG_REL, "Relationships"]],
+  [
+    "application/vnd.openxmlformats-package.core-properties+xml",
+    ["http://schemas.openxmlformats.org/package/2006/metadata/core-properties", "coreProperties"],
+  ],
+  [
+    "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+    ["http://schemas.openxmlformats.org/officeDocument/2006/extended-properties", "Properties"],
+  ],
+]);
+/** Parts read as XML: an XML content type, or VML. */
+const isXmlType = (type) => /[+/]xml$/i.test(type) || type === VML_TYPE;
+/**
+ * A comment drawing (VML) as XML. Excel has written HTML's unclosed `<br>` and `&nbsp;` into it: read as `<br/>` and
+ * U+00A0, as other OOXML readers do — anything else must be well-formed XML with its namespaces, like every part.
+ */
+const vmlText = (b) =>
+  textOf(b)
+    .replace(/<br\s*>/gi, "<br/>")
+    .replaceAll("&nbsp;", "&#160;");
 /** Macro projects (`.xlsm`'s workbook type, `vbaProject.bin`) and binary workbooks are not filled. */
 const MACRO_TYPE = /macroEnabled|vbaProject|binary/i;
 const CFB = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
@@ -318,8 +362,11 @@ function contentTypes(SaxesParser, xml) {
   };
 }
 
-/** A part's relationships: id → type and the resolved part name (external targets left out). */
-function relationships(SaxesParser, xml, base) {
+/**
+ * A part's relationships: id → type and the resolved part name (external targets left out). `exists`: every internal
+ * target must be a part of the package (a relationship to a missing part refuses the file).
+ */
+function relationships(SaxesParser, xml, base, exists) {
   const out = new Map();
   walk(SaxesParser, xml, {
     open(t, _s, _e, stack) {
@@ -336,6 +383,7 @@ function relationships(SaxesParser, xml, base) {
         // A part named outside the package: not a workbook we read.
         throw invalid();
       }
+      if (exists && !exists(part)) throw invalid();
       out.set(id, { type: String(attr(t, "Type") ?? ""), target: part });
     },
   });
@@ -387,6 +435,18 @@ function tableHeader(SaxesParser, xml) {
   return header;
 }
 
+/**
+ * One XML part checked from its bytes (a piece at a time): well-formed XML 1.0 with its namespaces (every prefix
+ * bound), UTF-8, no DTD — and, for a known content type, the root element that type calls for.
+ */
+function checkPart(SaxesParser, buf, root) {
+  walkBytes(SaxesParser, buf, {
+    open(t, stack) {
+      if (stack.length === 1 && root && (t.uri !== root[0] || t.local !== root[1])) throw invalid();
+    },
+  });
+}
+
 // ---- the sheet -------------------------------------------------------------------------------------------------
 
 /**
@@ -407,6 +467,7 @@ function scanSheet(SaxesParser, buf, targetRows) {
     rows: new Map(),
     missing: new Map(), // a target row the sheet does not have → where it goes
     cells: 0,
+    tables: [], // the relationship ids of its Excel tables (`tableParts`)
   };
   let prevRow = 0;
   let row; // the current row: { r, target }
@@ -445,6 +506,12 @@ function scanSheet(SaxesParser, buf, targetRows) {
       }
       if (depth === 3 && isMain(parent, "mergeCells") && isMain(t, "mergeCell")) {
         f.merges.push(rangeAt(attr(t, "ref")));
+        return;
+      }
+      if (depth === 3 && isMain(parent, "tableParts") && isMain(t, "tablePart")) {
+        const id = attr(t, "id", REL);
+        if (!id) throw invalid();
+        f.tables.push(id);
         return;
       }
       if (depth === 3 && isMain(parent, "sheetData")) {
@@ -857,38 +924,54 @@ export async function fillXlsx(fill, ctx) {
   const wbXml = textOf(need(main));
   const wb = workbookOf(SaxesParser, wbXml);
   const wbRels = relationships(SaxesParser, textOf(need(relsOf(main))), dirOf(main));
+  // A part of the package by its name (OPC names are compared without case). Every sheet the workbook names is one.
+  const names = new Set(zip.names.map((n) => n.toLowerCase()));
+  const exists = (n) => names.has(n.toLowerCase());
+  for (const id of wb.sheets) {
+    const rel = id === undefined ? undefined : wbRels.get(id);
+    if (!rel || !exists(rel.target)) throw invalid();
+  }
 
-  // The target sheets (by their place in the workbook, as file_read names them) and their tables' header rows.
+  // The target sheets (by their place in the workbook, as file_read names them), their relationships and the header
+  // rows of their Excel tables (each table part read here: a sheet's `tableParts` must all be found among them).
   const parts = new Set();
   const sheets = job.sheets.map((s) => {
     const id = wb.sheets[s.sheet - 1];
     const rel = id === undefined ? undefined : wbRels.get(id);
     if (!rel || rel.type !== WORKSHEET || !zip.has(rel.target)) throw new DocError("doc_sheet_not_found");
-    if (parts.has(rel.target)) throw invalid();
+    if (types.of(rel.target) !== WORKSHEET_TYPE || parts.has(rel.target)) throw invalid();
     parts.add(rel.target);
     read(rel.target);
-    const headers = [];
     const own = read(relsOf(rel.target));
-    if (own)
-      for (const r of relationships(SaxesParser, textOf(own), dirOf(rel.target)).values())
-        if (r.type === TABLE) {
-          const h = tableHeader(SaxesParser, textOf(need(r.target)));
-          if (h) headers.push(h);
-        }
-    return { ...s, part: rel.target, headers };
+    const rels = own ? relationships(SaxesParser, textOf(own), dirOf(rel.target), exists) : undefined;
+    const tables = new Map();
+    for (const [rid, r] of rels ?? [])
+      if (r.type === TABLE) tables.set(rid, tableHeader(SaxesParser, textOf(need(r.target))));
+    return { ...s, part: rel.target, tables };
   });
 
-  // Every other entry once (C7): its size and CRC, and every XML part well-formed (the parts read above were
-  // parsed by their readers; the target sheets are parsed below).
+  // Every entry once (C7): its size and CRC; a content type for every part; every XML part (by its content type, VML
+  // included — `vmlText`) well-formed with its namespaces, in UTF-8, without a DTD, and for a known type with the root
+  // that type calls for; every internal relationship's target a part of the package. The target sheets are parsed by
+  // their own reader below.
   for (const name of zip.names) {
-    if (kept.has(name)) continue;
-    let b;
-    try {
-      b = zip.read(name);
-    } catch (e) {
-      throw fromZip(e);
+    let b = kept.get(name);
+    if (!b)
+      try {
+        b = zip.read(name);
+      } catch (e) {
+        throw fromZip(e);
+      }
+    if (name === "[Content_Types].xml" || name.endsWith("/")) continue;
+    const type = types.of(name);
+    if (!type) throw invalid();
+    if (parts.has(name) || !isXmlType(type)) continue;
+    if (type === VML_TYPE) walk(SaxesParser, vmlText(b));
+    else checkPart(SaxesParser, b, ROOTS.get(type));
+    if (/(^|\/)_rels\/[^/]*\.rels$/.test(name)) {
+      const source = name.replace(/(^|\/)_rels\/([^/]*)\.rels$/, "$1$2");
+      relationships(SaxesParser, textOf(b), dirOf(source), exists);
     }
-    if (/\.(xml|rels)$/i.test(name)) walk(SaxesParser, textOf(b), {}, false);
   }
 
   // The edits.
@@ -905,7 +988,10 @@ export async function fillXlsx(fill, ctx) {
       byRow.set(c.row, cols);
     }
     const facts = scanSheet(SaxesParser, sheet, byRow);
-    const { edits, written, skipped, inserted } = sheetEdits(facts, s.cells, s.headers, job.overwrite);
+    // Every Excel table the sheet has must be one its relationships name (else its header could not be kept).
+    if (facts.tables.some((rid) => !s.tables.has(rid))) throw invalid();
+    const headers = [...s.tables.values()].filter((h) => h !== undefined);
+    const { edits, written, skipped, inserted } = sheetEdits(facts, s.cells, headers, job.overwrite);
     report.written.push(...written);
     report.skipped.push(...skipped);
     if (edits.length) {

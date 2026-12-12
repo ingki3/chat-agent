@@ -491,7 +491,14 @@ export function cutOutsideGap(text: string, max: number): string {
  * `gaps`: the text is a web PDF's as the PDF reader stored it (#234) — its `PAGE_GAP` marks are honoured. Never for
  * attachments or other pages: a U+E000 there is ordinary text (review #237 5차).
  */
-export type SnippetOptions = { gaps?: boolean };
+export type SnippetOptions = {
+  gaps?: boolean;
+  /**
+   * Only a passage inside `[start, end)` of the text (original offsets) — the one place a caller already knows the
+   * passage is (#329 C12: an XLSX cell named by its address), never an earlier copy of the same words.
+   */
+  within?: readonly [number, number];
+};
 
 /** Whether a stored web source's text carries PDF gap marks (the PDF path stores `application/pdf`). */
 export const hasGapMarks = (contentType: string | null | undefined) => contentType === "application/pdf";
@@ -542,7 +549,7 @@ export function findSnippetAt(
   const ranges = opts.gaps === true ? gapRanges(body) : [];
   // A wrapped snippet is first looked for as it was sent, quotes and all; only then without them.
   for (const want of forms.wrapped === undefined ? [forms.stripped] : [forms.wrapped, forms.stripped]) {
-    const m = matchIn(body, page.n, page.d, want, ranges);
+    const m = matchIn(body, page.n, page.d, want, ranges, opts.within);
     if (m !== undefined) return { found: true, ...m };
   }
   return { found: false, reason: "not_found" };
@@ -558,6 +565,7 @@ function matchIn(
   dec: Decoded,
   want: string,
   gaps: readonly [number, number][],
+  within?: readonly [number, number],
 ): { quote: string; start: number; end: number } | undefined {
   const last = lastChar(want);
   // A numeric edge: a digit in the first / last two tokens, or a sign or currency sign at the start.
@@ -571,6 +579,7 @@ function matchIn(
     if (before !== "" && before !== " " && !BOUNDARY_PUNCT.test(before)) continue;
     const start = from[at]!;
     const end = to[at + want.length - 1]!;
+    if (within && (start < within[0] || end > within[1])) continue;
     // Never on any part of the mark of a page that was not read, nor across it (#234, review #237 2·3차).
     if (gaps.length && gaps.some(([a, b]) => a < end && start < b)) continue;
     // A numeric edge must be a clause edge (review #97 round 22): the number's whole clause is quoted. A sign

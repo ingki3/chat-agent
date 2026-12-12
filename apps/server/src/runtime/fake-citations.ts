@@ -455,16 +455,25 @@ export const CITATION_SCENARIOS = {
 } satisfies Record<string, CitationScenario>;
 export type CitationScenarioName = keyof typeof CITATION_SCENARIOS;
 
-/** Resolves `"$<i>.<path>"` strings of an input against earlier outputs (see the header comment). */
+/**
+ * The value a `"$<i>.<path>"` reference names in earlier outputs — the one lookup of every reference (`resolveRefs`,
+ * the FakeRuntime's `textRefs`); `undefined` when it is not a reference or the path leads nowhere.
+ */
+export function refValue(ref: string, outputs: (id: string) => unknown): unknown {
+  const m = /^\$([\w-]+)\.([\w.]+)$/.exec(ref);
+  if (!m) return undefined;
+  let v: unknown = outputs(m[1]!);
+  for (const k of m[2]!.split(".")) {
+    if (!v || typeof v !== "object") return undefined;
+    v = (v as Record<string, unknown>)[k];
+  }
+  return v;
+}
+
+/** Resolves `"$<i>.<path>"` strings of an input against earlier outputs (see the header comment): strings only. */
 export function resolveRefs(input: unknown, outputs: (id: string) => unknown): unknown {
   if (typeof input === "string") {
-    const m = /^\$([\w-]+)\.([\w.]+)$/.exec(input);
-    if (!m) return input;
-    let v: unknown = outputs(m[1]!);
-    for (const k of m[2]!.split(".")) {
-      if (!v || typeof v !== "object") return input;
-      v = (v as Record<string, unknown>)[k];
-    }
+    const v = refValue(input, outputs);
     return typeof v === "string" ? v : input;
   }
   if (Array.isArray(input)) return input.map((x) => resolveRefs(x, outputs));
