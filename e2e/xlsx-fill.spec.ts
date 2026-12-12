@@ -38,11 +38,20 @@ test("올린 엑셀 → 블록 입력 한 번으로 3,780칸 → 결과 파일 �
     },
   ]);
   await expect(page.getByTestId("attachment").first()).toHaveAttribute("data-status", "done");
-  await page.getByLabel("메시지 입력").fill("/xlsx-fill");
-  await page.getByLabel("메시지 입력").press("Enter");
-
-  const reply = page.getByTestId("assistant").last();
-  await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 60_000 });
+  const replies = page.getByTestId("assistant");
+  // The server runs at most two document jobs at once (DOC_SLOTS, as for doc_create): when the other tests of this run
+  // hold both, the tool answers `doc_busy` and makes nothing — the next turn asks again, as the agent would. Each turn
+  // is still ONE block call of the 3,780 cells, and the conversation ends with exactly one result file (checked below).
+  const reply = replies.last();
+  for (let attempt = 1; ; attempt++) {
+    const before = await replies.count();
+    await page.getByLabel("메시지 입력").fill("/xlsx-fill");
+    await page.getByLabel("메시지 입력").press("Enter");
+    await expect(replies).toHaveCount(before + 1, { timeout: 30_000 });
+    await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 60_000 });
+    if (attempt === 8 || !(await reply.textContent())?.includes("doc_busy")) break;
+    await page.waitForTimeout(400 * attempt);
+  }
   await expect(reply).toContainText("3780칸을 채운 사본을 만들었어요");
   const chip = reply.getByTestId("file-ref");
   await expect(chip).toHaveCount(1);
