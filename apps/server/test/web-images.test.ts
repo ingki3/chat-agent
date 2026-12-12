@@ -33,7 +33,7 @@ import {
 } from "../src/runtime/fake-citations.js";
 import { missingUnits } from "../src/citations/checker.js";
 import { speechTools } from "../src/media/speech-audio.js";
-import { knownSecrets, scrubKnownDeep } from "../src/secrets/known.js";
+import { knownSecrets, scrubKnown, scrubKnownDeep } from "../src/secrets/known.js";
 import { WEB_CODES as LOGGABLE_WEB_CODES } from "../src/observability/policy.js";
 import { WEB_CODES, WebService } from "../src/web/service.js";
 import { SourceStore } from "../src/web/sources.js";
@@ -375,6 +375,8 @@ async function start(
     fixture?: WebFixture;
     /** search-google (#307 image search): a stand-in for the skill's process (its Serper JSON), recording calls. */
     serper?: (input: Record<string, unknown>) => unknown;
+    /** The picture decoder's clock (#328 review r2: its cached lookup expiring). Default `Date.now`. */
+    clock?: () => number;
   } = {},
 ) {
   const db = createTestDb();
@@ -425,9 +427,38 @@ async function start(
           }
         : { skills: [SELFTEST_SKILL], egress: () => stub },
       webImageDecoder: o.decoder ?? (() => fixtureImageDecoder()),
+      ...(o.clock ? { webImagesNow: o.clock } : {}),
     },
   );
   closers.push(() => app.close());
+  /**
+   * Tokens issued for runs the run manager never ends (#330 review r2) — a tool list's, a deep-research step's: each is
+   * a known secret of this process until revoked, so they are revoked at the end (and a test can check that).
+   */
+  const virtual: { runId: string; token: string }[] = [];
+  const issueVirtual = (scope: {
+    userId: string;
+    conversationId: string;
+    runId: string;
+    skills?: readonly string[];
+  }) => {
+    const token = app.runs!.mcpTokens.issue(scope);
+    virtual.push({ runId: scope.runId, token });
+    return token;
+  };
+  /** Revokes them; how many are left afterwards — still valid, or still masked as a known secret. */
+  const revokeVirtual = () => {
+    for (const v of virtual) app.runs!.mcpTokens.revokeRun(v.runId);
+    const left = virtual.filter(
+      (v) =>
+        app.runs!.mcpTokens.verify(v.token) !== undefined ||
+        app.runs!.mcpTokens.hasRun(v.runId) ||
+        scrubKnown(v.token) !== v.token,
+    ).length;
+    virtual.length = 0;
+    return left;
+  };
+  closers.push(() => void revokeVirtual());
   // The decoder's check first: the tool is offered once it succeeded.
   await app.mcp!.webImages?.warm();
   const f = await createFamily(app);
@@ -496,7 +527,10 @@ async function start(
     const j = (await res.json()) as { result?: { content?: { text?: string }[] } };
     return j.result?.content?.[0]?.text ?? JSON.stringify(j);
   };
-  /** The tools our MCP server registers for a fresh token of this scope: name → the description the model is shown. */
+  /**
+   * The tools our MCP server registers for a fresh token of this scope (a virtual run's: revoked at the end): name →
+   * the description the model is shown.
+   */
   const listed = async (scope: {
     userId: string;
     conversationId: string;
@@ -504,7 +538,7 @@ async function start(
     skills?: readonly string[];
   }) => {
     const { url } = await app.mcp!.endpoint();
-    const token = app.runs!.mcpTokens.issue(scope);
+    const token = issueVirtual(scope);
     const res = await fetch(url, {
       method: "POST",
       headers: {
@@ -517,7 +551,7 @@ async function start(
     const j = (await res.json()) as { result?: { tools?: { name: string; description?: string }[] } };
     return new Map((j.result?.tools ?? []).map((x) => [x.name, x.description ?? ""]));
   };
-  return { app, db, f, api, send, post, wait, steps, raw, listed };
+  return { app, db, f, api, send, post, wait, steps, raw, listed, issueVirtual, revokeVirtual };
 }
 
 const figuresOf = (parts: MessagePart[]) =>
@@ -2238,24 +2272,33 @@ describe("#328: pictures unless the turn refuses them", () => {
   });
   const countPictures = (t: Awaited<ReturnType<typeof start>>) =>
     t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get();
+  /**
+   * Tests of many end-to-end turns or tool lists (17 sentences, 11 refusals, four pictures twice, four scopes): allow
+   * for a loaded machine — CI's runner went past vitest's default 5 s with the 17 turns (#330 review r2).
+   */
+  const MANY_TURNS_MS = 30_000;
 
-  it("C1: 17 sentences that refuse nothing — a handle, the image search runs, the attach stores the picture", async () => {
-    const calls: unknown[] = [];
-    const t = await start({ serper: serperOf(calls) });
-    for (const text of NOT_REFUSALS) {
-      said(text, [search, fetchPage, attach("$1.imageHandle"), { text: "[그림 1]" }]);
-      const c = t.app.conversations!.create(t.f.users.owner.id);
-      const r = await t.send(c.id, text);
-      expect(r.run.status, text).toBe("done");
-      expect(r.outputs[0], text).toMatchObject({ images: [{ imageHandle: "w1", domain: "page.test" }] });
-      expect(r.outputs[1], text).toMatchObject({ imageHandle: "w2" });
-      expect(r.outputs[2], text).toMatchObject({ figure: 1, marker: "[그림 1]" });
-      expect(figuresOf(r.parts), text).toHaveLength(1);
-    }
-    // Every turn's image search ran (one paid call each).
-    expect(calls).toHaveLength(NOT_REFUSALS.length);
-    expect(countPictures(t)).toEqual({ n: NOT_REFUSALS.length });
-  });
+  it(
+    "C1: 17 sentences that refuse nothing — a handle, the image search runs, the attach stores the picture",
+    async () => {
+      const calls: unknown[] = [];
+      const t = await start({ serper: serperOf(calls) });
+      for (const text of NOT_REFUSALS) {
+        said(text, [search, fetchPage, attach("$1.imageHandle"), { text: "[그림 1]" }]);
+        const c = t.app.conversations!.create(t.f.users.owner.id);
+        const r = await t.send(c.id, text);
+        expect(r.run.status, text).toBe("done");
+        expect(r.outputs[0], text).toMatchObject({ images: [{ imageHandle: "w1", domain: "page.test" }] });
+        expect(r.outputs[1], text).toMatchObject({ imageHandle: "w2" });
+        expect(r.outputs[2], text).toMatchObject({ figure: 1, marker: "[그림 1]" });
+        expect(figuresOf(r.parts), text).toHaveLength(1);
+      }
+      // Every turn's image search ran (one paid call each).
+      expect(calls).toHaveLength(NOT_REFUSALS.length);
+      expect(countPictures(t)).toEqual({ n: NOT_REFUSALS.length });
+    },
+    MANY_TURNS_MS,
+  );
 
   it("C1: an image search result's own picture is attached in a turn with no picture word", async () => {
     const calls: unknown[] = [];
@@ -2277,29 +2320,33 @@ describe("#328: pictures unless the turn refuses them", () => {
     });
   });
 
-  it("C2: the 11 refusals — no handle, no paid search, the attach refused; the next turn is not refused", async () => {
-    const calls: unknown[] = [];
-    const t = await start({ serper: serperOf(calls) });
-    for (const text of REFUSALS) {
-      said(text, [search, fetchPage, attach("w1"), { text: "끝" }]);
+  it(
+    "C2: the 11 refusals — no handle, no paid search, the attach refused; the next turn is not refused",
+    async () => {
+      const calls: unknown[] = [];
+      const t = await start({ serper: serperOf(calls) });
+      for (const text of REFUSALS) {
+        said(text, [search, fetchPage, attach("w1"), { text: "끝" }]);
+        const c = t.app.conversations!.create(t.f.users.owner.id);
+        const r = await t.send(c.id, text);
+        expect(r.outputs[0], text).toMatchObject({ error: "skill_not_allowed" });
+        expect(r.outputs[1], text).not.toHaveProperty("imageHandle");
+        expect(r.outputs[2], text).toMatchObject({ error: "web_image_refused" });
+        expect(figuresOf(r.parts), text).toHaveLength(0);
+      }
+      expect(calls).toHaveLength(0);
+      expect(countPictures(t)).toEqual({ n: 0 });
+      // A refusal holds for its own turn: the next one in the same conversation may add a picture.
       const c = t.app.conversations!.create(t.f.users.owner.id);
-      const r = await t.send(c.id, text);
-      expect(r.outputs[0], text).toMatchObject({ error: "skill_not_allowed" });
-      expect(r.outputs[1], text).not.toHaveProperty("imageHandle");
-      expect(r.outputs[2], text).toMatchObject({ error: "web_image_refused" });
-      expect(figuresOf(r.parts), text).toHaveLength(0);
-    }
-    expect(calls).toHaveLength(0);
-    expect(countPictures(t)).toEqual({ n: 0 });
-    // A refusal holds for its own turn: the next one in the same conversation may add a picture.
-    const c = t.app.conversations!.create(t.f.users.owner.id);
-    const first = await t.send(c.id, REFUSALS[0]!);
-    expect(first.outputs[2]).toMatchObject({ error: "web_image_refused" });
-    said("에펠탑은 어떻게 생겼어?", [fetchPage, attach("$0.imageHandle"), { text: "[그림 1]" }]);
-    const next = await t.send(c.id, "에펠탑은 어떻게 생겼어?");
-    expect(next.outputs[0]).toMatchObject({ imageHandle: "w1" });
-    expect(next.outputs[1]).toMatchObject({ figure: 1 });
-  });
+      const first = await t.send(c.id, REFUSALS[0]!);
+      expect(first.outputs[2]).toMatchObject({ error: "web_image_refused" });
+      said("에펠탑은 어떻게 생겼어?", [fetchPage, attach("$0.imageHandle"), { text: "[그림 1]" }]);
+      const next = await t.send(c.id, "에펠탑은 어떻게 생겼어?");
+      expect(next.outputs[0]).toMatchObject({ imageHandle: "w1" });
+      expect(next.outputs[1]).toMatchObject({ figure: 1 });
+    },
+    MANY_TURNS_MS,
+  );
 
   it("C3: both tool descriptions say when to add pictures (a–e) and, where the attach tool is, what to do when it could not (f)", () => {
     for (const s of [
@@ -2331,39 +2378,86 @@ describe("#328: pictures unless the turn refuses them", () => {
       expect(d).not.toMatch(/only when the user asked/i);
   });
 
-  it("C3: what a run is registered — search-google says (f) exactly where web_image_attach is registered too", async () => {
-    const t = await start({ serper: serperOf([]) });
-    const owner = t.f.users.owner.id;
-    const c = t.app.conversations!.create(owner);
-    const turn = { userId: owner, conversationId: c.id, runId: "run-328-c3" };
-    const search = "skill_search-google";
-    // An adult's run with the decoder ready: both tools, both with (a–e) and (f).
-    const adult = await t.listed(turn);
-    expect(adult.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(true);
-    expect(adult.get(WEB_IMAGE_ATTACH_TOOL.name)).toContain(WEB_IMAGE_MISSED);
-    expect(adult.get(search)).toBe(SEARCH_GOOGLE_SKILL.pictureDescription);
-    // A scheduled run's scope: no picture tool, so search-google says (a–e) only.
-    const scheduled = await t.listed({ ...turn, skills: ["search-google"] });
-    expect(scheduled.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
-    expect(scheduled.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
-    // A youth account: the same.
-    t.app.users!.setYouth(owner, true);
-    const youth = await t.listed(turn);
-    expect(youth.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
-    expect(youth.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
-    // No decoder here: the same.
-    const none = await start({ decoder: () => undefined, serper: serperOf([]) });
-    const n = none.app.conversations!.create(none.f.users.owner.id);
-    const plain = await none.listed({
-      userId: none.f.users.owner.id,
-      conversationId: n.id,
-      runId: "run-328-c3n",
-    });
-    expect(plain.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
-    expect(plain.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
-    for (const d of [scheduled.get(search), youth.get(search), plain.get(search)])
-      expect(d).not.toContain(WEB_IMAGE_MISSED);
-  });
+  it(
+    "C3: what a run is registered — search-google says (f) exactly where web_image_attach is registered too",
+    async () => {
+      const t = await start({ serper: serperOf([]) });
+      const owner = t.f.users.owner.id;
+      const c = t.app.conversations!.create(owner);
+      const turn = { userId: owner, conversationId: c.id, runId: "run-328-c3" };
+      const search = "skill_search-google";
+      // An adult's run with the decoder ready: both tools, both with (a–e) and (f).
+      const adult = await t.listed(turn);
+      expect(adult.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(true);
+      expect(adult.get(WEB_IMAGE_ATTACH_TOOL.name)).toContain(WEB_IMAGE_MISSED);
+      expect(adult.get(search)).toBe(SEARCH_GOOGLE_SKILL.pictureDescription);
+      // A scheduled run's scope: no picture tool, so search-google says (a–e) only.
+      const scheduled = await t.listed({ ...turn, skills: ["search-google"] });
+      expect(scheduled.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
+      expect(scheduled.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
+      // A youth account: the same.
+      t.app.users!.setYouth(owner, true);
+      const youth = await t.listed(turn);
+      expect(youth.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
+      expect(youth.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
+      // No decoder here: the same.
+      const none = await start({ decoder: () => undefined, serper: serperOf([]) });
+      const n = none.app.conversations!.create(none.f.users.owner.id);
+      const plain = await none.listed({
+        userId: none.f.users.owner.id,
+        conversationId: n.id,
+        runId: "run-328-c3n",
+      });
+      expect(plain.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
+      expect(plain.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
+      for (const d of [scheduled.get(search), youth.get(search), plain.get(search)])
+        expect(d).not.toContain(WEB_IMAGE_MISSED);
+      // The virtual runs' tokens are gone: none valid, none still masked as a known secret (#330 review r2).
+      expect(t.revokeVirtual()).toBe(0);
+      expect(none.revokeVirtual()).toBe(0);
+    },
+    MANY_TURNS_MS,
+  );
+
+  it(
+    "C3: one list decides once — a decoder gone just as its cached lookup expires still gives a consistent pair",
+    async () => {
+      // The decoder's clock: fixed, or (`stepping`) one millisecond further at every read — so within one tool list
+      // the first look at the decoder is at the cached lookup's last valid moment and any later one just past it
+      // (#330 review r2: the list looked twice, and the pair disagreed).
+      let at = 1_000_000;
+      let stepping = false;
+      let gone = false;
+      const t = await start({
+        decoder: () => (gone ? undefined : fixtureImageDecoder()),
+        clock: () => (stepping ? at++ : at),
+        serper: serperOf([]),
+      });
+      const owner = t.f.users.owner.id;
+      const c = t.app.conversations!.create(owner);
+      const scope = { userId: owner, conversationId: c.id, runId: "run-328-r2" };
+      const search = "skill_search-google";
+      // Looked up (and checked) at `at` by `warm`: both tools, both with (f).
+      const before = await t.listed(scope);
+      expect(before.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(true);
+      expect(before.get(search)).toBe(SEARCH_GOOGLE_SKILL.pictureDescription);
+      // 60 s later exactly (the cached lookup's last valid moment) the decoder is gone; the clock steps from here.
+      at += 60_000;
+      gone = true;
+      stepping = true;
+      const mid = await t.listed(scope);
+      stepping = false;
+      expect(mid.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(true);
+      expect(mid.get(WEB_IMAGE_ATTACH_TOOL.name)).toContain(WEB_IMAGE_MISSED);
+      expect(mid.get(search)).toBe(SEARCH_GOOGLE_SKILL.pictureDescription);
+      // The next list looks again, past the cache: the decoder is gone for both.
+      const after = await t.listed(scope);
+      expect(after.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
+      expect(after.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
+      expect(t.revokeVirtual()).toBe(0);
+    },
+    MANY_TURNS_MS,
+  );
 
   it("C4: without a decoder, a turn that asks gets no tool, no handle and no image search (no paid call)", async () => {
     const calls: unknown[] = [];
@@ -2393,7 +2487,7 @@ describe("#328: pictures unless the turn refuses them", () => {
     // to read) with a live token.
     const scheduled = { ...turn, skills: ["search-google"] };
     const research = { ...turn, runId: `research:${id}:q1` };
-    t.app.runs!.mcpTokens.issue(research);
+    t.issueVirtual(research);
     const images = t.app.mcp!.webImages!;
     const cand = {
       url: "https://img.test/c4.png",
@@ -2418,43 +2512,52 @@ describe("#328: pictures unless the turn refuses them", () => {
     expect(calls).toHaveLength(1);
     releaseGate("c4-scope");
     await t.wait(id);
+    // The research step's token is gone too (#330 review r2).
+    expect(t.revokeVirtual()).toBe(0);
   });
 
-  it("C5: a distinct fourth valid picture is web_image_limit, asked or not; the same handle again is its figure", async () => {
-    const fx = await startWebFixture();
-    closers.push(() => fx.close());
-    const t = await start({ fixture: fx });
-    for (const n of [1, 2, 3, 4]) {
-      fx.routes.set(`/c5-${n}.html`, {
-        headers: { "content-type": "text/html; charset=utf-8" },
-        body: html(`<meta property="og:image" content="/c5-${n}.png">`),
-      });
-      fx.routes.set(`/c5-${n}.png`, {
-        headers: { "content-type": "image/png" },
-        body: solidPng(100 + n * 10, 90, [n * 50, 90, 140]),
-      });
-    }
-    const turn: FakeStep[] = [
-      ...[1, 2, 3, 4].map((n) => ({ call: "web_fetch", input: { url: `http://public.test/c5-${n}.html` } })),
-      ...[0, 1, 2, 3].map((i) => attach(`$${i}.imageHandle`, `그림 ${i + 1}`)),
-      attach("$0.imageHandle", "그림 1"),
-      { text: "[그림 1]\n\n[그림 2]\n\n[그림 3]" },
-    ];
-    for (const text of ["에펠탑은 어떻게 생겼어?", "사진 4장 보여줘"]) {
-      said(text, turn);
-      const c = t.app.conversations!.create(t.f.users.owner.id);
-      const r = await t.send(c.id, text);
-      expect(
-        r.outputs.slice(0, 4).map((o) => o.imageHandle),
-        text,
-      ).toEqual(["w1", "w2", "w3", "w4"]);
-      expect(r.outputs.slice(4, 7), text).toMatchObject([{ figure: 1 }, { figure: 2 }, { figure: 3 }]);
-      expect(r.outputs[7], text).toMatchObject({ error: "web_image_limit" });
-      expect(r.outputs[8], text).toMatchObject({ figure: 1 });
-      expect(figuresOf(r.parts), text).toHaveLength(WEB_IMAGE_LIMITS.perAnswer);
-    }
-    expect(fx.leaks).toEqual([]);
-  });
+  it(
+    "C5: a distinct fourth valid picture is web_image_limit, asked or not; the same handle again is its figure",
+    async () => {
+      const fx = await startWebFixture();
+      closers.push(() => fx.close());
+      const t = await start({ fixture: fx });
+      for (const n of [1, 2, 3, 4]) {
+        fx.routes.set(`/c5-${n}.html`, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+          body: html(`<meta property="og:image" content="/c5-${n}.png">`),
+        });
+        fx.routes.set(`/c5-${n}.png`, {
+          headers: { "content-type": "image/png" },
+          body: solidPng(100 + n * 10, 90, [n * 50, 90, 140]),
+        });
+      }
+      const turn: FakeStep[] = [
+        ...[1, 2, 3, 4].map((n) => ({
+          call: "web_fetch",
+          input: { url: `http://public.test/c5-${n}.html` },
+        })),
+        ...[0, 1, 2, 3].map((i) => attach(`$${i}.imageHandle`, `그림 ${i + 1}`)),
+        attach("$0.imageHandle", "그림 1"),
+        { text: "[그림 1]\n\n[그림 2]\n\n[그림 3]" },
+      ];
+      for (const text of ["에펠탑은 어떻게 생겼어?", "사진 4장 보여줘"]) {
+        said(text, turn);
+        const c = t.app.conversations!.create(t.f.users.owner.id);
+        const r = await t.send(c.id, text);
+        expect(
+          r.outputs.slice(0, 4).map((o) => o.imageHandle),
+          text,
+        ).toEqual(["w1", "w2", "w3", "w4"]);
+        expect(r.outputs.slice(4, 7), text).toMatchObject([{ figure: 1 }, { figure: 2 }, { figure: 3 }]);
+        expect(r.outputs[7], text).toMatchObject({ error: "web_image_limit" });
+        expect(r.outputs[8], text).toMatchObject({ figure: 1 });
+        expect(figuresOf(r.parts), text).toHaveLength(WEB_IMAGE_LIMITS.perAnswer);
+      }
+      expect(fx.leaks).toEqual([]);
+    },
+    MANY_TURNS_MS,
+  );
 });
 
 // ---------------------------------------------------------------------------------------------------- real ffmpeg

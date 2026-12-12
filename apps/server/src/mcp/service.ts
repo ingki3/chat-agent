@@ -727,7 +727,13 @@ export type WebOptions = {
    * 답변 안 출처 이미지 (#307): `web_image_attach` and the candidates it uses (web/images.ts). Without it (or without a
    * decoder here) the tool is not offered and no picture address is kept.
    */
-  images?: { db: Db; files: () => FileStore | undefined; decoder: () => ImageDecoder | undefined };
+  images?: {
+    db: Db;
+    files: () => FileStore | undefined;
+    decoder: () => ImageDecoder | undefined;
+    /** The clock of the decoder's lookup and checks (tests: when its cached lookup expires). Default `Date.now`. */
+    now?: () => number;
+  };
 };
 
 /**
@@ -825,6 +831,7 @@ export class McpService {
             files: images.files,
             web: () => this.web,
             decoder: images.decoder,
+            ...(images.now ? { now: images.now } : {}),
             users: this.users,
             alive: (scope) => this.tokens.hasRun(scope.runId),
             onStop: (scope, fn) => this.tokens.onRevoke(scope.runId, fn),
@@ -1123,11 +1130,19 @@ export class McpService {
   /**
    * The skills one run may use, as it is shown them: a skill's `pictureDescription` in a run that has
    * `web_image_attach` (#328 C3 f: search-google then also says what to do when a wanted picture could not be added).
+   * `tools`: the host tools the same MCP list registered — then that list's own decision is read, never made again
+   * (#328 review r2: the decoder's cached lookup may expire between the two, and the pair would disagree).
    */
-  private skillsFor(userId: string, scope?: Pick<ToolScope, "skills">): BundledSkill[] {
+  private skillsFor(
+    userId: string,
+    scope?: Pick<ToolScope, "skills">,
+    tools?: readonly ServerToolInfo[],
+  ): BundledSkill[] {
     const s = { userId, skills: scope?.skills };
     const allowed = this.skills.filter((k) => this.mayUse(s, k.name));
-    if (!allowed.some((k) => k.pictureDescription) || !this.pictureTool(s)) return allowed;
+    if (!allowed.some((k) => k.pictureDescription)) return allowed;
+    const pictures = tools ? tools.some((t) => t.name === WEB_IMAGE_ATTACH_TOOL.name) : this.pictureTool(s);
+    if (!pictures) return allowed;
     return allowed.map((k) => (k.pictureDescription ? { ...k, description: k.pictureDescription } : k));
   }
 
@@ -1191,7 +1206,7 @@ export class McpService {
         return u?.active ? u.name : undefined;
       },
       skills: this.skills,
-      skillsFor: (userId, scope) => this.skillsFor(userId, scope),
+      skillsFor: (userId, scope, tools) => this.skillsFor(userId, scope, tools),
       runSkill: async (name, input, scope) => {
         // A 깊이 조사 step's own limits (#211): its tools only, its call budget — refused before anything runs.
         const limited = this.tokens.take(scope.runId, name);

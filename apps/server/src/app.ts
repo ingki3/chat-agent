@@ -337,6 +337,8 @@ export type BuildOptions = {
    * scripted one; tests none unless given).
    */
   webImageDecoder?: () => ImageDecoder | undefined;
+  /** The picture decoder's clock (tests: its cached lookup expiring, #328 review r2). Default `Date.now`. */
+  webImagesNow?: () => number;
   /** SSE timing overrides (tests). */
   sse?: { heartbeatMs?: number };
   /** User-admin overrides (tests). */
@@ -1211,6 +1213,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
                 ? // Only the fixture's registered synthetic pictures (fixture-citations `FIXTURE_IMAGES`).
                   () => fixtureImageDecoder(FIXTURE_IMAGES.values())
                 : () => sandboxedImageDecoder({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg })),
+          ...(opts.webImagesNow ? { now: opts.webImagesNow } : {}),
         },
         ...opts.web,
       },
