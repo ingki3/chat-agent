@@ -155,7 +155,8 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
 /**
  * The answer's one source note (#185, #150): every source the answer used, the same way for every kind — numbered
  * citations of web pages and files (`citation_note`) and recorded data sources such as finance results
- * (`finance_note`), what is missing, and the investment disclaimer when a finance source was used.
+ * (`finance_note`), what is missing, and the investment disclaimer when the server stored one (#256: an answer whose
+ * only finance tool was the exchange rate has `""` — nothing to show).
  * - The warnings come first: paragraphs without a citation (#202: one line with the count — the paragraphs are
  *   marked in the answer, never repeated here), figures without their source and as-of time.
  * - The list is folded behind a summary row ("출처 N개 · 모두 확인됨 ▸"). Only verified citations fold: a source
@@ -165,7 +166,8 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
  *
  * A citation note without sources (`unbacked`, #185 — the answer used no source, its `[n]` cite nothing) is no
  * source: its markers are flagged ⚠️ in the text, and here it is one short notice, never a source box (unless the
- * answer has a finance part, whose box then carries the notice).
+ * answer has a finance part with something to show, whose box then carries the notice — #256: an exchange-rate note
+ * may have nothing, and then the notice stands alone).
  */
 export function SourceNote({
   citation,
@@ -199,7 +201,10 @@ export function SourceNote({
   ).length;
   const financeMissing = financeWarning(finance);
   const disclaimer = finance?.disclaimer;
-  if (!views.length && !data.length && !missingCount && !financeMissing && !disclaimer) return null;
+  // Nothing for a box (#256 review 1: an exchange-rate note can have no source, no warning and no disclaimer — a
+  // refused call under an answer without figures): the unbacked notice alone, as without a finance part.
+  if (!views.length && !data.length && !missingCount && !financeMissing && !disclaimer)
+    return unbacked ? unbackedNotice : null;
   const summary = sourceSummary(views);
   const total = views.length + data.length;
   const summaryText = views.length

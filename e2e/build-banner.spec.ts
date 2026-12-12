@@ -15,6 +15,13 @@ const NARROW = { width: 390, height: 844 };
 const banner = (page: Page) => page.getByTestId("build-banner");
 const composer = (page: Page) => page.getByLabel("메시지 입력");
 
+// Before the page closes, the routes registered by then are removed and their running handlers finish (#312): one
+// still in `route.fetch()` when the test ends — a read the page made last, e.g. after the tab was shown again —
+// would fail with "route.fetch: Test ended".
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 /** Document loads of the main frame: the first page load, a reload, an intentional outer-login reload. */
 function countLoads(page: Page) {
   const n = { count: 0 };

@@ -20,6 +20,7 @@ import { readWavPcm, wavOf, RATE } from "../../src/meetings/pcm.js";
 import type { MeetingLimits } from "../../src/meetings/service.js";
 import type { TranslationLimits } from "../../src/meetings/translate.js";
 import type { LiveWorkerFactory } from "../../src/meetings/live-worker.js";
+import type { Speech } from "../../src/meetings/provisional.js";
 import { RuntimeRegistry } from "../../src/runtime/adapter.js";
 import { FakeRuntime } from "../../src/runtime/fake.js";
 import { createFamily, PW, type Family } from "./permission-matrix.js";
@@ -241,7 +242,23 @@ export type Opts = {
   translation?: Partial<TranslationLimits>;
   /** #286: the provisional worker (a fake — never a process); none: provisional lines are off. */
   liveWorker?: LiveWorkerFactory;
+  /**
+   * #282: `"production"` — the confirmed units' speech check as the app runs it (the service is given none: its own
+   * default). Otherwise the scripted pieces' stand-in, `WHOLE_UNIT`.
+   */
+  speech?: "production";
 };
+
+/**
+ * #282: the confirmed units' speech check for the scripted pieces — their constant runs are no sound to the real check
+ * (it hears silence in them), so every unit counts as speech and is sent whole, as these tests always had it. The
+ * check itself is tested with real synthetic sound and `start({ speech: "production" })` (meetings-silence.test.ts).
+ */
+export const WHOLE_UNIT = (pcm: Buffer): Speech => ({
+  voicedMs: Number.POSITIVE_INFINITY,
+  lastVoiced: pcm.length >> 1,
+  keep: pcm.length >> 1,
+});
 
 export async function signInAgain(app: Awaited<ReturnType<typeof buildApp>>, f: Family): Promise<Family> {
   const cookies = {} as Family["cookies"];
@@ -286,6 +303,7 @@ export async function start(o: Opts = {}) {
         ...(o.recheckMs ? { recheckMs: o.recheckMs } : {}),
         ...(o.translation ? { translation: o.translation } : {}),
         ...(o.liveWorker ? { liveWorker: o.liveWorker } : {}),
+        ...(o.speech === "production" ? {} : { speech: WHOLE_UNIT }),
         runner: s.runner,
         state: o.state ?? AVAILABLE,
         start: true,

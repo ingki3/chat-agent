@@ -617,8 +617,13 @@ describe("replan 3 (RT8): the shown text is the masked text — every case of th
     while (closers.length) await closers.pop()!();
     return result;
   }
+  /**
+   * No part of a masked value in what is shown: the event's words — its transcript and provisional lines, where a
+   * value said can be — and the page's text. Not the whole event (#312): its `view` holds the conversation's random
+   * id, which can hold "233" by chance, and only ids, the clock's numbers and codes besides.
+   */
   const none = (r: { ev: MeetingStreamEvent; text: string }, parts: string[]) => {
-    const json = JSON.stringify(r.ev);
+    const json = JSON.stringify({ transcript: r.ev.transcript, provisional: r.ev.provisional });
     for (const part of parts) {
       expect(json, part).not.toContain(part);
       expect(r.text, part).not.toContain(part);
@@ -656,6 +661,21 @@ describe("replan 3 (RT8): the shown text is the masked text — every case of th
     const r = await shown(["[21,  34,", "55, 89, 144, 233]"], { values: [VALUE] });
     expect(r.ev.provisional).toEqual({ text: "[숨김]" });
     none(r, ["21,", "34,", "55, 89", "233"]);
+  });
+
+  it("#312: the value's digits in the conversation's id are no leak — the value in the words still is", async () => {
+    const VALUE = "[21,  34, 55, 89, 144, 233]";
+    const r = await shown(["[21,  34,", "55, 89, 144, 233]"], { values: [VALUE] });
+    const ev = { ...r.ev, view: { ...r.ev.view, conversationId: "00000000-0000-4000-8000-000000000233" } };
+    none({ ev, text: r.text }, ["21,", "34,", "55, 89", "233"]);
+    // The same value's end in a line shown, or in the held words: found.
+    const provisional = { ...ev, provisional: { text: "55, 89, 144, 233]" } };
+    expect(() => none({ ev: provisional, text: r.text }, ["233"])).toThrow();
+    const tail = {
+      ...ev,
+      transcript: { ...ev.transcript, liveTail: [{ seq: 1, index: 0, text: "144, 233]" }] },
+    };
+    expect(() => none({ ev: tail, text: r.text }, ["233"])).toThrow();
   });
 
   it("the held words and the text (13th): the value's start held, the rest provisional with its runs of spaces", async () => {

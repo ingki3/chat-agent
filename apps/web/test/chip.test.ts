@@ -146,8 +146,9 @@ describe("ChipChoice: a send waits for the preview (review #101 4차)", () => {
   const start: S = { runtime: "claude-code", model: "claude-opus-5-5" };
   /** A preview the test resolves by hand. */
   const manual = () => {
-    const calls: { base: S; change: object; resolve: (s: S) => void; reject: (e: unknown) => void }[] = [];
-    const preview = (base: S, change: object) =>
+    const calls: { base: S | null; change: object; resolve: (s: S) => void; reject: (e: unknown) => void }[] =
+      [];
+    const preview = (base: S | null, change: object) =>
       new Promise<S>((resolve, reject) => calls.push({ base, change, resolve, reject }));
     return { calls, preview };
   };
@@ -201,5 +202,36 @@ describe("ChipChoice: a send waits for the preview (review #101 4차)", () => {
     void c.change(start, { model: "gpt-6-luna" });
     await new Promise((r) => setTimeout(r, 0));
     expect(m.calls[2]!.base).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+  });
+
+  it("#312 a change made before anything is known goes in at once with no base (the server's start settings); a send waits for it", async () => {
+    const m = manual();
+    const c = new ChipChoice<S>(m.preview);
+    const picked = c.change(null, { runtime: "codex" });
+    let sent: S | null | undefined;
+    const send = c.settled().then((s) => (sent = s));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(m.calls.map((x) => [x.base, x.change])).toEqual([[null, { runtime: "codex" }]]);
+    expect(sent).toBeUndefined(); // waiting for it
+    m.calls[0]!.resolve({ runtime: "codex", model: "gpt-6.1-sol" });
+    expect(await picked).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+    await send;
+    expect(sent).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+    // The defaults come late: the next change still builds on the pick.
+    void c.change(start, { model: "gpt-6-luna" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(m.calls[1]!.base).toEqual({ runtime: "codex", model: "gpt-6.1-sol" });
+  });
+
+  it("#312 its preview failing: as any failed preview — the send stops once, then goes with the last good choice (none)", async () => {
+    const m = manual();
+    const c = new ChipChoice<S>(m.preview);
+    const picked = c.change(null, { runtime: "codex" });
+    picked.catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    m.calls[0]!.reject(new Error("connection_failed"));
+    await expect(picked).rejects.toThrow("connection_failed");
+    await expect(c.settled()).rejects.toThrow("connection_failed");
+    expect(await c.settled()).toBeNull();
   });
 });

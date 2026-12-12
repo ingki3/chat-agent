@@ -823,7 +823,14 @@ export function NewChatPage() {
   const defaults = useQuery({ queryKey: ["settings", "defaults"], queryFn: settingsApi.defaults });
   const usable = useUsableRuntimes();
   const [chosen, setChosen] = useState<ChatSettings | null>(null);
-  const start = chosen ?? defaults.data?.start ?? null;
+  // A runtime picked before anything was known (#312: nothing chosen, no defaults yet), while the server computes it:
+  // the chip shows it (its model not known yet) — the defaults arriving meanwhile are not the choice.
+  const [picked, setPicked] = useState<ChatSettings | null>(null);
+  // Such a pick the server refused (or could not be asked about): its failure stays on view — the chip's error, what
+  // was typed, the send stopped once — even when the defaults turn out to have nothing to start on (#312).
+  const [pickFailed, setPickFailed] = useState(false);
+  const start = chosen ?? (picked ? null : (defaults.data?.start ?? null));
+  const shown = picked ?? start;
   // Every chip change is previewed by the server; a send waits for the latest result (review #101 4차).
   const [choice] = useState(() => new ChipChoice<ChatSettings>(settingsApi.preview));
   const asRequest = (c: ChatSettings | null): ChangeSettingsRequest | undefined =>
@@ -975,12 +982,29 @@ export function NewChatPage() {
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     navigate(`/c/${id}`);
   };
-  // The server computes the choice (the same rules as the conversation is created with, limits included).
+  // The server computes the choice (the same rules as the conversation is created with, limits included). Made
+  // before anything was known (#312): it goes into the queue at once with no base — the server computes it on the
+  // user's own start settings, and a send waits for it — the last choice winning over defaults that come late. Its
+  // preview failing: as any failed preview (the chip says why, a send stops once).
   const change = async (c: ChangeSettingsRequest) => {
-    if (!start) return;
-    setChosen(await choice.change(start, c));
+    const early: ChatSettings | null =
+      !start && c.runtime
+        ? { runtime: c.runtime, model: "", effort: null, useShared: c.useShared ?? false }
+        : null;
+    if (early) setPicked(early);
+    try {
+      setChosen(await choice.change(start, c));
+    } catch (e) {
+      if (early) setPickFailed(true);
+      throw e;
+    } finally {
+      if (early) setPicked(null);
+    }
   };
-  if (defaults.data && defaults.data.start === null)
+  // Nothing the defaults could start with — and no choice made here either: none still being computed, none the server
+  // approved (#312: e.g. only on the shared connection while the personal one is at its limit), none it refused (its
+  // failure stays on view: the chip's error, the text typed, the send stopped once).
+  if (defaults.data && defaults.data.start === null && !chosen && !picked && !pickFailed)
     return (
       <>
         <TopBar title={<span className="muted">새 대화</span>} />
@@ -1014,8 +1038,9 @@ export function NewChatPage() {
             {/* 회의록 모드 (#273): a meeting conversation of its own — a draft made by a file stays as it is. */}
             <MeetingStart
               settings={async () => asRequest(await choice.settled())}
-              runtime={start?.runtime}
+              runtime={shown?.runtime}
               selection={start}
+              checking={picked !== null}
             />
           </div>
         )}
@@ -1025,13 +1050,13 @@ export function NewChatPage() {
         outgoing={{ target: null, draft, go }}
         onDraft={keepDraft}
         autoFocus
-        chip={<RuntimeChip settings={start} options={usable.data} onChange={change} />}
+        chip={<RuntimeChip settings={shown} options={usable.data} onChange={change} />}
         conversation={conversation}
         existingFiles={NO_FILES}
         research={{
           start: startResearch,
           // Claude conversations only (#211 decision 3): the chip's choice decides.
-          ...(start && start.runtime !== "claude-code"
+          ...(shown && shown.runtime !== "claude-code"
             ? { disabled: "깊이 조사는 Claude 대화에서만 쓸 수 있어요" }
             : {}),
         }}

@@ -129,6 +129,7 @@ function startScreen(
     access?: { available: boolean; reason: string | null };
     failed?: boolean;
   },
+  checking = false,
 ) {
   const client = new QueryClient();
   if (choice?.access) client.setQueryData(translationAccessKey(choice.selection), choice.access);
@@ -158,6 +159,7 @@ function startScreen(
           settings: async () => undefined,
           runtime,
           ...(choice ? { selection: choice.selection } : {}),
+          ...(checking ? { checking } : {}),
         }),
       ),
     ),
@@ -333,6 +335,29 @@ it("PR #289 RA9: the chip's choice not answered yet — 확인 중; its asking f
   expect(between(failed, "meeting-translation-reason")).toEqual([
     "이 선택으로 번역할 수 있는지 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
   ]);
+});
+
+it("#312: a runtime picked before the defaults, still being computed — 확인 중, never the defaults' answer", () => {
+  // The defaults are Codex: the account's own answer says translation is Claude's only.
+  const codexDefaults = { translation: { available: false, reason: "meeting_translation_runtime" } };
+  const claudePick = startScreen(codexDefaults, "claude-code", undefined, true);
+  expect(between(claudePick, "meeting-translation-reason")).toEqual([
+    "이 선택으로 번역할 수 있는지 확인하는 중이에요.",
+  ]);
+  expect(claudePick).toMatch(
+    /disabled=""[^>]*data-testid="meeting-target-lang"|data-testid="meeting-target-lang"[^>]*disabled=""/,
+  );
+  // Without it, the Claude chip would stand beside the defaults' answer.
+  expect(between(startScreen(codexDefaults, "claude-code"), "meeting-translation-reason")).toEqual([
+    "번역은 Claude 런타임으로 진행하는 회의에서만 쓸 수 있어요.",
+  ]);
+  // A Codex pick says why at once: translation is Claude's only, whatever is computed.
+  expect(
+    between(
+      startScreen({ translation: { available: true, reason: null } }, "codex", undefined, true),
+      "meeting-translation-reason",
+    ),
+  ).toEqual(["번역은 Claude 런타임으로 진행하는 회의에서만 쓸 수 있어요."]);
 });
 
 it("PR #289 RC1 (was RB5's 다시 켜기): halted is for good — its reason and 새 회의에서, no button, the choice off", () => {
