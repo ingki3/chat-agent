@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { WEB_IMAGE_LIMITS } from "@agentlee/shared";
 import { citeSnippet, type ServerToolInfo } from "./index.js";
-import { SAFE_TEXT } from "./skills.js";
+import { SAFE_TEXT, WEB_IMAGE_WHEN } from "./skills.js";
 
 /**
  * Web tools of the common MCP server (#50, PRD FR-5.1·5.2·5.7): what the model sees. How they run — the sandboxed
@@ -72,11 +72,12 @@ export const WEB_FIND_TOOL: ServerToolInfo = {
 /**
  * 답변 안 출처 이미지 (#307): a picture of a page read in this answer (web_fetch's `imageHandle`) or of an image search
  * result (search-google `type: "images"`, each result's `imageHandle`), fetched by the server, checked, re-encoded
- * and stored with the answer. The model never handles the picture's address: only the server's handle.
+ * and stored with the answer. The model never handles the picture's address: only the server's handle. Whether to add
+ * one is the model's call (#328, `WEB_IMAGE_WHEN`); the server refuses a turn whose user message says no.
  */
 export const WEB_IMAGE_ATTACH_TOOL: ServerToolInfo = {
   name: "web_image_attach",
-  description: `Adds a picture from the web to this answer — only when the user asked for pictures, photos or images (at most ${WEB_IMAGE_LIMITS.perAnswer} per answer). image: an imageHandle from web_fetch (a page read in this answer) or from search-google with type "images". The server fetches the picture, checks it and stores a copy; the user sees it with your caption and a link to its source page. Returns {figure, marker}: write the marker (e.g. "[그림 1]") alone on its own line, as a paragraph by itself, where the picture belongs — never an image URL or image markdown. caption: a short description in your own words of what the picture shows (no claims that need a citation). Never use a picture that is sexual, violent, hateful or shows private people without need.`,
+  description: `Adds a picture from the web to this answer. ${WEB_IMAGE_WHEN} If the user wanted a picture and you could not add one, say so briefly in the answer. image: an imageHandle from web_fetch (a page read in this answer) or from search-google with type "images". The server fetches the picture, checks it and stores a copy; the user sees it with your caption and a link to its source page. Returns {figure, marker}: write the marker (e.g. "[그림 1]") alone on its own line, as a paragraph by itself, where the picture belongs — never an image URL or image markdown. caption: a short description in your own words of what the picture shows (no claims that need a citation). Never use a picture that is sexual, violent, hateful or shows private people without need.`,
   input: {
     image: z
       .string()

@@ -4,15 +4,27 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { asksForPictures, CSRF_HEADER, FileRefPart, type MessagePart, type Run } from "@agentlee/shared";
-import { requestKey, SEARCH_GOOGLE_SKILL, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
+import {
+  CSRF_HEADER,
+  FileRefPart,
+  refusesPictures,
+  WEB_IMAGE_LIMITS,
+  type MessagePart,
+  type Run,
+} from "@agentlee/shared";
+import { requestKey, SEARCH_GOOGLE_SKILL, SELFTEST_SKILL, WEB_IMAGE_WHEN } from "@agentlee/mcp-tools/skills";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, releaseGate, typedText, type FakeStep } from "../src/runtime/fake.js";
-import { CITATION_SCENARIOS, fixtureWebWorker, IMAGE_PAGE } from "../src/runtime/fake-citations.js";
+import {
+  CITATION_SCENARIOS,
+  fixtureWebWorker,
+  IMAGE_PAGE,
+  IMAGE_QUESTION,
+} from "../src/runtime/fake-citations.js";
 import { missingUnits } from "../src/citations/checker.js";
 import { speechTools } from "../src/media/speech-audio.js";
 import { knownSecrets, scrubKnownDeep } from "../src/secrets/known.js";
@@ -74,6 +86,44 @@ function withChunk(png: Buffer, type: string, data: Buffer): Buffer {
   const ihdrEnd = 8 + 12 + 13;
   return Buffer.concat([png.subarray(0, ihdrEnd), chunk(type, data), png.subarray(ihdrEnd)]);
 }
+
+/**
+ * The rule table of docs/ops.md §17.4 (#328, replan RZ5): the 11 refusals, and the 17 sentences that refuse nothing —
+ * the 14 that used to be the only requests (#307), two that used not to be (talking about pictures, no picture word)
+ * and a question with no picture word.
+ */
+const REFUSALS = [
+  "사진 없이 설명해 줘",
+  "사진 첨부하지 마세요",
+  "사진을 포함하지 말아 줘",
+  "이미지 빼고 요약해 줘",
+  "사진은 필요 없어",
+  "그림 넣지 마",
+  "사진은 안 넣어도 돼",
+  "without images please",
+  "no pictures",
+  "don't show any photos",
+  "do not include images",
+];
+const NOT_REFUSALS = [
+  "사진 보여줘",
+  "사진 2장 보여줘",
+  "사진 두 장 보여줘",
+  "사진 몇 장 찾아 줘",
+  "제주 사진 3장만 보여줘",
+  "에펠탑 사진 좀 보여줘",
+  "사진도 같이 넣어 줘",
+  "사진이 있으면 보여줘",
+  "이미지 있어?",
+  "그림으로 보여줘",
+  "show me a photo",
+  "find two images of Seoul",
+  "pictures of Jeju please",
+  "explain with images",
+  "날씨 알려줘",
+  "이미지 파일 형식의 차이만 설명해 줘",
+  "에펠탑은 어떻게 생겼어?",
+];
 
 // ---------------------------------------------------------------------------------------------------- the worker
 
@@ -266,41 +316,15 @@ describe("checks of a fetched picture (#307)", () => {
     expect(SEARCH_GOOGLE_SKILL.args({ query: "q", type: "images" })).toContain("--type=images");
   });
 
-  // The rule table of docs/ops.md §17.4 (replan RZ5): every example here must hold.
-  it("asking for pictures: the rule table — saying no wins, a picture word with a providing verb asks", () => {
-    for (const t of [
-      "사진 보여줘",
-      "사진 2장 보여줘",
-      "사진 두 장 보여줘",
-      "사진 몇 장 찾아 줘",
-      "제주 사진 3장만 보여줘",
-      "에펠탑 사진 좀 보여줘",
-      "사진도 같이 넣어 줘",
-      "사진이 있으면 보여줘",
-      "이미지 있어?",
-      "그림으로 보여줘",
-      "show me a photo",
-      "find two images of Seoul",
-      "pictures of Jeju please",
-      "explain with images",
-    ])
-      expect(asksForPictures(t), t).toBe(true);
-    for (const t of [
-      "사진 없이 설명해 줘",
-      "이미지 파일 형식의 차이만 설명해 줘",
-      "사진 첨부하지 마세요",
-      "사진을 포함하지 말아 줘",
-      "이미지 빼고 요약해 줘",
-      "사진은 필요 없어",
-      "그림 넣지 마",
-      "사진은 안 넣어도 돼",
-      "without images please",
-      "no pictures",
-      "don't show any photos",
-      "do not include images",
-      "날씨 알려줘",
-    ])
-      expect(asksForPictures(t), t).toBe(false);
+  // The rule table of docs/ops.md §17.4 (#328, replan RZ5): every example here must hold.
+  it("refusing pictures: the rule table — 11 refusals; asking, talking about pictures or no picture word refuse nothing", () => {
+    for (const t of REFUSALS) expect(refusesPictures(t), t).toBe(true);
+    for (const t of NOT_REFUSALS) expect(refusesPictures(t), t).toBe(false);
+    expect(REFUSALS).toHaveLength(11);
+    expect(NOT_REFUSALS).toHaveLength(17);
+    // The FakeRuntime's question (e2e, C6) has no picture word and refuses nothing.
+    expect(IMAGE_QUESTION).not.toMatch(/사진|이미지|그림|짤|image|picture|photo|pic/i);
+    expect(refusesPictures(IMAGE_QUESTION)).toBe(false);
   });
 
   it("log codes: the web tools' codes are the loggable ones", () => {
@@ -315,10 +339,21 @@ const WRITE = { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
 
 /** Turns registered by name (`/named <key>`): the user's message is only that (no picture words in it). */
 const NAMED = new Map<string, FakeStep[]>();
+/**
+ * Turns registered by the user's exact text (#328, `said`): the message is the sentence itself — no command, no
+ * script text — so the server's turn rule judges exactly that sentence.
+ */
+const SAID = new Map<string, FakeStep[]>();
+const said = (text: string, steps: FakeStep[]) => {
+  SAID.set(text, steps);
+  closers.push(() => SAID.delete(text));
+};
 
 /** `/steps <json>`: a turn of real tool calls and texts, as written. */
 const script = (input: { text: string }): FakeStep[] => {
   const t = typedText(input.text).trim();
+  const exact = SAID.get(t);
+  if (exact) return exact;
   if (t.startsWith("/named ")) return NAMED.get(t.slice(7)) ?? [{ text: "없음" }];
   if (t.startsWith("/steps ")) return JSON.parse(t.slice(7).split("\n")[0]!) as FakeStep[];
   if (t.startsWith("/cite image")) {
@@ -422,11 +457,17 @@ async function start(
     }
     throw new Error("run did not end");
   };
-  /** A turn of these steps; `ask`: its message also asks for pictures (확정 2), on a line of its own. */
+  /**
+   * A turn of these steps; `ask`: its message also asks for pictures, on a line of its own (#307 확정 2 needed it;
+   * since #328 only a refusal matters — kept so these tests hold for a turn that asks, too).
+   */
   const steps = (s: FakeStep[], ask = true) => `/steps ${JSON.stringify(s)}${ask ? "\n사진 보여줘" : ""}`;
-  /** One tool call to our MCP server with a fresh token of this run: the exact text the model would get. */
+  /**
+   * One tool call to our MCP server with a fresh token of this scope (a run's, or narrower: `skills`, as a scheduled
+   * run's token carries): the exact text the model would get.
+   */
   const raw = async (
-    scope: { userId: string; conversationId: string; runId: string },
+    scope: { userId: string; conversationId: string; runId: string; skills?: readonly string[] },
     name: string,
     args: unknown,
   ) => {
@@ -773,17 +814,19 @@ describe("review round 1 (#307): what the model gets, who may, and when", () => 
   const page = (fx: WebFixture, p: string, head: string, body = "산은 높고 물은 깊다. ".repeat(20)) =>
     fx.routes.set(p, { headers: { "content-type": "text/html; charset=utf-8" }, body: html(head, body) });
 
-  it("only when the user asked: no handle and no attach in a turn without a picture request", async () => {
+  // #328 replaced "only when the user asked": a turn without a picture request is not refused.
+  it("a turn with no picture word at all (#328): a handle, and the attach stores the picture", async () => {
     const t = await start();
     const c = t.app.conversations!.create(t.f.users.owner.id);
     NAMED.set("plain-attach", [
       { call: "web_fetch", input: { url: IMAGE_PAGE.url } },
       { call: "web_image_attach", input: { image: "w1", caption: "x" } },
-      { text: "끝" },
+      { text: "[그림 1]" },
     ]);
     const r = await t.send(c.id, "/named plain-attach");
-    expect(r.outputs[0]).not.toHaveProperty("imageHandle");
-    expect(r.outputs[1]).toMatchObject({ error: "web_image_not_requested" });
+    expect(r.outputs[0]).toMatchObject({ imageHandle: "w1" });
+    expect(r.outputs[1]).toMatchObject({ figure: 1, marker: "[그림 1]" });
+    expect(figuresOf(r.parts)).toHaveLength(1);
   });
 
   it("the model's own text: page text and picture description masked before they are cut (raw MCP answer)", async () => {
@@ -885,7 +928,8 @@ describe("review round 1 (#307): what the model gets, who may, and when", () => 
     expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id)).not.toContain(WEB_IMAGE_ATTACH_TOOL.name);
   });
 
-  it("image search: refused for a youth account or a turn without a picture request — before the skill runs", async () => {
+  // A turn that refuses pictures, or one that does not ask: the #328 tests below (C1, C2).
+  it("image search: refused for a youth account — before the skill runs; a web search is unchanged", async () => {
     const calls: Record<string, unknown>[] = [];
     const t = await start({
       serper: (input) => {
@@ -910,32 +954,6 @@ describe("review round 1 (#307): what the model gets, who may, and when", () => 
     const out = JSON.stringify(asked.outputs[0]);
     expect(out).not.toContain("img.test");
     expect(asked.outputs[0]).toMatchObject({ images: [{ imageHandle: "w1", domain: "page.test" }] });
-    NAMED.set("plain-search", [search, { text: "끝" }]);
-    const plain = await t.send(c.id, "/named plain-search");
-    expect(plain.outputs[0]).toMatchObject({ error: "skill_not_allowed" });
-    // Said without pictures, or talking about pictures: no search budget, no handle, no attach.
-    for (const said of [
-      "사진 없이 설명해 줘",
-      "이미지 파일 형식의 차이만 설명해 줘",
-      "사진 첨부하지 마세요",
-      "사진을 포함하지 말아 줘",
-    ]) {
-      const r = await t.send(
-        c.id,
-        `${t.steps(
-          [
-            search,
-            { call: "web_fetch", input: { url: IMAGE_PAGE.url } },
-            { call: "web_image_attach", input: { image: "w1", caption: "x" } },
-            { text: "끝" },
-          ],
-          false,
-        )}\n${said}`,
-      );
-      expect(r.outputs[0], said).toMatchObject({ error: "skill_not_allowed" });
-      expect(r.outputs[1], said).not.toHaveProperty("imageHandle");
-      expect(r.outputs[2], said).toMatchObject({ error: "web_image_not_requested" });
-    }
     t.app.users!.setYouth(t.f.users.owner.id, true);
     const youth = await t.send(c.id, t.steps([search, { text: "사진이에요." }]));
     expect(youth.outputs[0]).toMatchObject({ error: "skill_not_allowed" });
@@ -1307,9 +1325,12 @@ describe("review r4 (#307)", () => {
     expect(r.outputs[0]).toMatchObject({ site: "public.test" });
   });
 
-  it("regenerate: the picture request is read from the message the runtime answers (allowed and refused)", async () => {
+  it("regenerate: the turn is read from the message the runtime answers (no picture word: allowed; refused)", async () => {
     const t = await start();
     const c = t.app.conversations!.create(t.f.users.owner.id);
+    // #328: the question has no picture word; the runtime adds the page's picture on its own judgment.
+    const sc = CITATION_SCENARIOS.image;
+    said(IMAGE_QUESTION, [...sc.calls.map((x) => ({ call: x.tool, input: x.input })), { text: sc.answer }]);
     const regen = async (messageId: string) => {
       const res = await t.api(
         t.f.cookies.owner,
@@ -1320,7 +1341,7 @@ describe("review r4 (#307)", () => {
       expect(res.statusCode, res.body).toBe(200);
       return t.wait((res.json() as { run: Run }).run.id);
     };
-    const asked = await t.send(c.id, "/cite image 사진 2장 보여줘");
+    const asked = await t.send(c.id, IMAGE_QUESTION);
     expect(figuresOf(asked.parts)).toHaveLength(1);
     const again = await regen(asked.run.assistantMessageId);
     expect(again.outputs[1]).toMatchObject({ figure: 1 });
@@ -1338,7 +1359,7 @@ describe("review r4 (#307)", () => {
       text: refusedSteps,
     });
     const refused = await t.wait((res.json() as { run: Run }).run.id);
-    expect(refused.outputs[1]).toMatchObject({ error: "web_image_not_requested" });
+    expect(refused.outputs[1]).toMatchObject({ error: "web_image_refused" });
     const res2 = await t.api(
       t.f.cookies.owner,
       "POST",
@@ -1347,7 +1368,7 @@ describe("review r4 (#307)", () => {
     );
     const refusedAgain = await t.wait((res2.json() as { run: Run }).run.id);
     expect(refusedAgain.outputs[0]).not.toHaveProperty("imageHandle");
-    expect(refusedAgain.outputs[1]).toMatchObject({ error: "web_image_not_requested" });
+    expect(refusedAgain.outputs[1]).toMatchObject({ error: "web_image_refused" });
   });
 
   it("a fresh session's file list, a research card's files and the text viewer leave web pictures out", async () => {
@@ -2162,6 +2183,210 @@ describe("review r13 (#307)", () => {
     expect(pageImages(html, base).map((i) => i.raw)).toEqual(["/cover.png"]);
     // Linear: a few milliseconds; a second search to the end per comment took seconds here.
     expect(performance.now() - start).toBeLessThan(400);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------- #328
+
+/**
+ * 답변 그림 조건 완화 (#328): whether to add a picture is the model's call; the server refuses only a turn whose user
+ * message says no (`refusesPictures`), besides the exclusions it had — a youth account, a scheduled run, no decoder
+ * (web/images.ts `denial`, the one decision of candidates, image search and the attach).
+ */
+describe("#328: pictures unless the turn refuses them", () => {
+  const html = (head: string) =>
+    `<!doctype html><html><head><meta charset="utf-8"><title>글</title>${head}</head><body><article><p>${"산은 높고 물은 깊다. ".repeat(20)}</p></article></body></html>`;
+  /** search-google's image answer (a stand-in for Serper, recording calls): one result whose page is not the picture. */
+  const serperOf =
+    (calls: unknown[], imageUrl = "https://img.test/a.jpg", link = "https://page.test/a") =>
+    (input: Record<string, unknown>) => {
+      calls.push(input);
+      return { images: [{ title: "산", imageUrl, link, source: "page.test" }] };
+    };
+  const search: FakeStep = { call: "skill_search-google", input: { query: "산", type: "images" } };
+  const fetchPage: FakeStep = { call: "web_fetch", input: { url: IMAGE_PAGE.url } };
+  const attach = (image: string, caption = "그림"): FakeStep => ({
+    call: "web_image_attach",
+    input: { image, caption },
+  });
+  const countPictures = (t: Awaited<ReturnType<typeof start>>) =>
+    t.db.$client.prepare("SELECT count(*) AS n FROM web_images").get();
+
+  it("C1: 17 sentences that refuse nothing — a handle, the image search runs, the attach stores the picture", async () => {
+    const calls: unknown[] = [];
+    const t = await start({ serper: serperOf(calls) });
+    for (const text of NOT_REFUSALS) {
+      said(text, [search, fetchPage, attach("$1.imageHandle"), { text: "[그림 1]" }]);
+      const c = t.app.conversations!.create(t.f.users.owner.id);
+      const r = await t.send(c.id, text);
+      expect(r.run.status, text).toBe("done");
+      expect(r.outputs[0], text).toMatchObject({ images: [{ imageHandle: "w1", domain: "page.test" }] });
+      expect(r.outputs[1], text).toMatchObject({ imageHandle: "w2" });
+      expect(r.outputs[2], text).toMatchObject({ figure: 1, marker: "[그림 1]" });
+      expect(figuresOf(r.parts), text).toHaveLength(1);
+    }
+    // Every turn's image search ran (one paid call each).
+    expect(calls).toHaveLength(NOT_REFUSALS.length);
+    expect(countPictures(t)).toEqual({ n: NOT_REFUSALS.length });
+  });
+
+  it("C1: an image search result's own picture is attached in a turn with no picture word", async () => {
+    const calls: unknown[] = [];
+    // The result's picture is the fixture's registered one (the fixture worker answers it — no network).
+    const t = await start({ serper: serperOf(calls, IMAGE_PAGE.image!.url, "https://page.test/seongsan") });
+    const text = "에펠탑은 어떻게 생겼어?";
+    said(text, [search, attach("$0.images.0.imageHandle", "검색한 그림"), { text: "[그림 1]" }]);
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(c.id, text);
+    expect(calls).toHaveLength(1);
+    expect(r.outputs[0]).toMatchObject({ images: [{ imageHandle: "w1", domain: "page.test" }] });
+    expect(r.outputs[1]).toMatchObject({ figure: 1, marker: "[그림 1]", width: 320, height: 200 });
+    const [ref] = figuresOf(r.parts);
+    expect(ref!.figure).toMatchObject({
+      n: 1,
+      caption: "검색한 그림",
+      site: "page.test",
+      pageUrl: "https://page.test/seongsan",
+    });
+  });
+
+  it("C2: the 11 refusals — no handle, no paid search, the attach refused; the next turn is not refused", async () => {
+    const calls: unknown[] = [];
+    const t = await start({ serper: serperOf(calls) });
+    for (const text of REFUSALS) {
+      said(text, [search, fetchPage, attach("w1"), { text: "끝" }]);
+      const c = t.app.conversations!.create(t.f.users.owner.id);
+      const r = await t.send(c.id, text);
+      expect(r.outputs[0], text).toMatchObject({ error: "skill_not_allowed" });
+      expect(r.outputs[1], text).not.toHaveProperty("imageHandle");
+      expect(r.outputs[2], text).toMatchObject({ error: "web_image_refused" });
+      expect(figuresOf(r.parts), text).toHaveLength(0);
+    }
+    expect(calls).toHaveLength(0);
+    expect(countPictures(t)).toEqual({ n: 0 });
+    // A refusal holds for its own turn: the next one in the same conversation may add a picture.
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const first = await t.send(c.id, REFUSALS[0]!);
+    expect(first.outputs[2]).toMatchObject({ error: "web_image_refused" });
+    said("에펠탑은 어떻게 생겼어?", [fetchPage, attach("$0.imageHandle"), { text: "[그림 1]" }]);
+    const next = await t.send(c.id, "에펠탑은 어떻게 생겼어?");
+    expect(next.outputs[0]).toMatchObject({ imageHandle: "w1" });
+    expect(next.outputs[1]).toMatchObject({ figure: 1 });
+  });
+
+  it("C3: both tool descriptions say when to add pictures; only the attach tool says what to do when it could not", () => {
+    for (const s of [
+      "when the user wants to see pictures", // (a)
+      "when one clearly helps the explanation", // (b)
+      "what something looks like: a place, a building, an artwork, a product, an animal or a plant",
+      "No decorative pictures and no two of the same thing", // (c)
+      "only as many as the explanation needs",
+      "None when the user said not to add pictures", // (d)
+      `at most ${WEB_IMAGE_LIMITS.perAnswer} per answer`, // (e)
+    ])
+      expect(WEB_IMAGE_WHEN, s).toContain(s);
+    const missed = "If the user wanted a picture and you could not add one, say so briefly in the answer."; // (f)
+    expect(WEB_IMAGE_ATTACH_TOOL.description).toContain(WEB_IMAGE_WHEN);
+    expect(WEB_IMAGE_ATTACH_TOOL.description).toContain(missed);
+    expect(SEARCH_GOOGLE_SKILL.description).toContain(WEB_IMAGE_WHEN);
+    expect(SEARCH_GOOGLE_SKILL.description).toContain(
+      "Type images finds pictures for web_image_attach (refused in a run without that tool)",
+    );
+    // (f) only where the picture tool is (spec default): search-google is listed in runs without it as well.
+    expect(SEARCH_GOOGLE_SKILL.description).not.toContain(missed);
+    for (const d of [WEB_IMAGE_ATTACH_TOOL.description, SEARCH_GOOGLE_SKILL.description])
+      expect(d).not.toMatch(/only when the user asked/i);
+  });
+
+  it("C4: without a decoder, a turn that asks gets no tool, no handle and no image search (no paid call)", async () => {
+    const calls: unknown[] = [];
+    const t = await start({ decoder: () => undefined, serper: serperOf(calls) });
+    expect(t.app.mcp!.toolNamesFor(t.f.users.owner.id)).not.toContain(WEB_IMAGE_ATTACH_TOOL.name);
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    // `steps` adds "사진 보여줘": the turn asks.
+    const r = await t.send(c.id, t.steps([search, fetchPage, { text: "글만 있어요." }]));
+    expect(r.run.status).toBe("done");
+    expect(r.outputs[0]).toMatchObject({ error: "skill_not_allowed" });
+    expect(r.outputs[1]).not.toHaveProperty("imageHandle");
+    expect(calls).toHaveLength(0);
+    // Control: a web search (not images) of the same skill still runs.
+    await t.send(c.id, t.steps([{ call: "skill_search-google", input: { query: "산" } }, { text: "끝" }]));
+    expect(calls).toHaveLength(1);
+  });
+
+  it("C4: a scheduled run's scope or a run with no chat turn keeps no candidate and gets no image search; a normal turn does", async () => {
+    const calls: unknown[] = [];
+    const t = await start({ serper: serperOf(calls) });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    // A normal turn that asks for pictures, held open so its scope stays live.
+    const id = await t.post(c.id, t.steps([{ text: "볼게요." }, { gate: "c4-scope" }, { text: "끝" }]));
+    for (let i = 0; i < 200 && !t.app.runs!.get(id); i++) await new Promise((r) => setTimeout(r, 10));
+    const turn = { userId: t.f.users.owner.id, conversationId: c.id, runId: id };
+    // The same turn with a schedule's skill scope; and a deep-research step's scope (no run row, so no user message
+    // to read) with a live token.
+    const scheduled = { ...turn, skills: ["search-google"] };
+    const research = { ...turn, runId: `research:${id}:q1` };
+    t.app.runs!.mcpTokens.issue(research);
+    const images = t.app.mcp!.webImages!;
+    const cand = {
+      url: "https://img.test/c4.png",
+      rawUrl: "https://img.test/c4.png",
+      pageUrl: "https://page.test/c4",
+    };
+    expect(images.denial(scheduled)).toBe("web_not_allowed");
+    expect(images.candidate(scheduled, cand)).toBeUndefined();
+    expect(images.denial(research)).toBe("web_image_refused");
+    expect(images.candidate(research, cand)).toBeUndefined();
+    // Image search with the scheduled run's token: refused before the skill runs.
+    expect(await t.raw(scheduled, "skill_search-google", { query: "산", type: "images" })).toContain(
+      "skill_not_allowed",
+    );
+    expect(calls).toHaveLength(0);
+    // Control: the same turn in its own scope may — the same candidate is kept, the same search runs.
+    expect(images.denial(turn)).toBeUndefined();
+    expect(images.candidate(turn, cand)).toBe("w1");
+    expect(await t.raw(turn, "skill_search-google", { query: "산", type: "images" })).toContain(
+      '"imageHandle":"w2"',
+    );
+    expect(calls).toHaveLength(1);
+    releaseGate("c4-scope");
+    await t.wait(id);
+  });
+
+  it("C5: a distinct fourth valid picture is web_image_limit, asked or not; the same handle again is its figure", async () => {
+    const fx = await startWebFixture();
+    closers.push(() => fx.close());
+    const t = await start({ fixture: fx });
+    for (const n of [1, 2, 3, 4]) {
+      fx.routes.set(`/c5-${n}.html`, {
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: html(`<meta property="og:image" content="/c5-${n}.png">`),
+      });
+      fx.routes.set(`/c5-${n}.png`, {
+        headers: { "content-type": "image/png" },
+        body: solidPng(100 + n * 10, 90, [n * 50, 90, 140]),
+      });
+    }
+    const turn: FakeStep[] = [
+      ...[1, 2, 3, 4].map((n) => ({ call: "web_fetch", input: { url: `http://public.test/c5-${n}.html` } })),
+      ...[0, 1, 2, 3].map((i) => attach(`$${i}.imageHandle`, `그림 ${i + 1}`)),
+      attach("$0.imageHandle", "그림 1"),
+      { text: "[그림 1]\n\n[그림 2]\n\n[그림 3]" },
+    ];
+    for (const text of ["에펠탑은 어떻게 생겼어?", "사진 4장 보여줘"]) {
+      said(text, turn);
+      const c = t.app.conversations!.create(t.f.users.owner.id);
+      const r = await t.send(c.id, text);
+      expect(
+        r.outputs.slice(0, 4).map((o) => o.imageHandle),
+        text,
+      ).toEqual(["w1", "w2", "w3", "w4"]);
+      expect(r.outputs.slice(4, 7), text).toMatchObject([{ figure: 1 }, { figure: 2 }, { figure: 3 }]);
+      expect(r.outputs[7], text).toMatchObject({ error: "web_image_limit" });
+      expect(r.outputs[8], text).toMatchObject({ figure: 1 });
+      expect(figuresOf(r.parts), text).toHaveLength(WEB_IMAGE_LIMITS.perAnswer);
+    }
+    expect(fx.leaks).toEqual([]);
   });
 });
 

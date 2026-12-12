@@ -70,6 +70,11 @@ export const IMAGE_PAGE: FixturePage = {
 export const FIXTURE_IMAGES: ReadonlyMap<string, Buffer> = new Map([
   [IMAGE_PAGE.image!.url, solidPng(320, 200, [70, 140, 90])],
 ]);
+/**
+ * A question with no picture word (#328) that the FakeRuntime answers with the `image` scenario: whether to add a
+ * picture is the runtime's call — the server refuses only a turn whose user message says no.
+ */
+export const IMAGE_QUESTION = "성산일출봉은 어떻게 생겼어?";
 
 /** Thirty news pages (#150: an answer with many sources — the compact display). */
 export const MANY_PAGES: readonly FixturePage[] = Array.from({ length: 30 }, (_, i) => {

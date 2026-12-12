@@ -2082,12 +2082,14 @@ export class McpService {
     // The schema, then the wrapper's own argument rules (e.g. a code that does not fit the command).
     if (!parsed.success || !skill.args(parsed.data as Record<string, unknown>))
       return { ok: false, code: "skill_bad_input" };
-    // Image search (#307): only for a run that may add web pictures and whose user asked for pictures — refused
-    // before the run's budget is touched or anything runs (a youth account never pays for one, 확정 2·3).
+    // Image search (#307, #328): only for a run that may add web pictures now — web/images.ts `denial`, the one
+    // decision of candidates and the attach (an active adult account, no skill scope, the decoder ready, a turn that
+    // does not refuse pictures) — refused before the run's budget is touched or anything runs (a youth account or a
+    // refusing turn never pays for one, 확정 3).
     if (
       skill.imageHits &&
       (parsed.data as { type?: unknown }).type === "images" &&
-      !(this.webImages?.offered(scope) && this.webImages.requested(scope))
+      (!this.webImages || this.webImages.denial(scope))
     )
       return { ok: false, code: "skill_not_allowed" };
     // Each call is a process: cap them so one batch or one runtime cannot exhaust the machine.

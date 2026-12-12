@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { WEB_IMAGE_LIMITS } from "@agentlee/shared";
 import type { SkillInfo } from "./index.js";
 
 /**
@@ -435,6 +436,14 @@ export const SERPER_IMAGES_MAX = 100;
 const SERPER_HITS_MAX = 30;
 
 /**
+ * When to add a web picture to an answer (#328, C3 a–e) — the model's call; the server refuses only a turn whose
+ * user message says no (`refusesPictures`). One text for both tools that add or find pictures: `web_image_attach`
+ * (web.ts, which also says what to do when a wanted picture could not be added — that tool's runs only) and
+ * search-google's images (listed in runs without the picture tool too, where its image search is refused).
+ */
+export const WEB_IMAGE_WHEN = `Add a picture when the user wants to see pictures, or when one clearly helps the explanation — what something looks like: a place, a building, an artwork, a product, an animal or a plant. No decorative pictures and no two of the same thing: only as many as the explanation needs, at most ${WEB_IMAGE_LIMITS.perAnswer} per answer. None when the user said not to add pictures (e.g. "사진 없이", "no pictures"): the server refuses them then.`;
+
+/**
  * `search-google` — Google web, news and video search through the Serper API (#171). `scripts/serper_search.py`
  * (standard library urllib): POST JSON to `google.serper.dev/<search|news|videos>` with the key in the `X-API-KEY`
  * header, then `/resolve` (free, same host) when a link is still a Google redirect. `--raw` prints Serper's JSON
@@ -442,14 +451,13 @@ const SERPER_HITS_MAX = 30;
  */
 export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   name: "search-google",
-  description:
-    "Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable web, news or video result gets a sourceId. Type images (only when the user asked for pictures) answers only {images: [{imageHandle, position, domain, imageWidth, imageHeight}]} — no titles, links or addresses; add a picture with web_image_attach. Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.",
+  description: `Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable web, news or video result gets a sourceId. Type images finds pictures for web_image_attach (refused in a run without that tool) and answers only {images: [{imageHandle, position, domain, imageWidth, imageHeight}]} — no titles, links or addresses; add a picture with web_image_attach. ${WEB_IMAGE_WHEN} Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.`,
   input: {
     query: text(300).describe("Search words (Google operators such as site: or quotes are allowed)."),
     type: z
       .enum(["search", "news", "videos", "images"])
       .optional()
-      .describe("search = web (default), news, videos, images (pictures, #307)."),
+      .describe("search = web (default), news, videos, images (pictures for web_image_attach, #307)."),
     gl: z
       .string()
       .regex(/^[a-z]{2}$/)
