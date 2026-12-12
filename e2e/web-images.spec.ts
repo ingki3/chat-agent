@@ -8,6 +8,7 @@ import {
   type Page,
 } from "@playwright/test";
 import { FIXTURE_PICTURES, PICTURE_COLOURS } from "../apps/server/src/runtime/fixture-pictures.js";
+import { WEB_IMAGE_LIMITS } from "../packages/shared/src/index.js";
 import { csrf, newConversation, newMember, signIn } from "./helpers.js";
 
 /**
@@ -92,12 +93,21 @@ function ruleBox(p: Picture, column: number, limits: Limits) {
   return { ratio, width, height: width / ratio };
 }
 
-/** A figure's picture, loaded: its box (CSS px), the column its figure stands in, its fit and its own size. */
-async function measure(figure: Locator) {
+/**
+ * A figure's picture once loaded — or, `failed`, once its request has failed (nothing decoded): its box (CSS px), the
+ * column its figure stands in, its fit and its own size.
+ */
+async function measure(figure: Locator, failed = false) {
   const img = figure.getByTestId("web-figure-image");
   await img.scrollIntoViewIfNeeded();
   await expect
-    .poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0))
+    .poll(() =>
+      img.evaluate(
+        (el: HTMLImageElement, failed) =>
+          el.complete && (failed ? el.naturalWidth === 0 : el.naturalWidth > 0),
+        failed,
+      ),
+    )
     .toBe(true);
   return img.evaluate((el: HTMLImageElement) => {
     const box = el.getBoundingClientRect();
@@ -113,11 +123,14 @@ async function measure(figure: Locator) {
   });
 }
 
-/** C1·C3: the rule's box (±1 px, its ratio within 2%) under `limits` — within the column and limits, never enlarged. */
-async function expectBox(figure: Locator, p: Picture, limits: Limits, what: string) {
-  const m = await measure(figure);
+/**
+ * C1·C3: the rule's box (±1 px, its ratio within 2%) under `limits` — within the column and limits, never enlarged.
+ * `failed`: its request failed — the box is still the stored size's (no picture to measure against).
+ */
+async function expectBox(figure: Locator, p: Picture, limits: Limits, what: string, failed = false) {
+  const m = await measure(figure, failed);
   const want = ruleBox(p, m.column, limits);
-  expect(m.natural, what).toEqual({ width: p.width, height: p.height });
+  if (!failed) expect(m.natural, what).toEqual({ width: p.width, height: p.height });
   expect(Math.abs(m.width / m.height / want.ratio - 1), `${what}: ratio`).toBeLessThanOrEqual(0.02);
   expect(Math.abs(m.width - want.width), `${what}: width ${m.width}, not ${want.width}`).toBeLessThanOrEqual(
     1,
@@ -243,12 +256,19 @@ async function decoderPage(browser: Browser) {
   return (await browser.newContext()).newPage();
 }
 
-/** A new member's conversation with `/cite shapes` answered, open in `page`. */
-async function shapesAnswer(page: Page, browser: Browser, baseURL: string, label: string) {
+/** A new member's conversation with `/cite shapes` answered, open in `page` (`beforeOpen`: before it is opened). */
+async function shapesAnswer(
+  page: Page,
+  browser: Browser,
+  baseURL: string,
+  label: string,
+  beforeOpen?: (conversationId: string) => Promise<void>,
+) {
   const owner = await newMember(browser, baseURL, label);
   await signIn(page, baseURL, owner);
   const conv = await newConversation(page.request, baseURL, `모양 ${crypto.randomUUID().slice(0, 6)}`);
   await sayAndWait(page.request, baseURL, conv.id, "/cite shapes");
+  await beforeOpen?.(conv.id);
   await page.goto(`/c/${conv.id}`);
   const reply = page.getByTestId("assistant").last();
   await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 15_000 });
@@ -446,6 +466,53 @@ test("#332 a picture whose size is missing, or one the server cannot store, is o
     await expectDrawn(decoder, figure, p, whole(p), what);
   }
   await decoder.context().close();
+});
+
+test("#332 a picture whose request fails keeps its box: the stored size's ratio within the limits — also with the longest caption as the text shown in its place, and small limits", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(90_000);
+  // The longest caption the server keeps, with spaces as a sentence has them: a failed picture shows it in its place.
+  const caption = "성산일출봉 해돋이와 바다 풍경 ".repeat(20).slice(0, WEB_IMAGE_LIMITS.captionChars);
+  const { figures } = await shapesAnswer(page, browser, baseURL!, "fig-failed", async (conversationId) => {
+    // Every request for a stored copy fails, as on a dropped connection (before the page has asked for any).
+    await page.route(/\/api\/files\/[^/]+\/content\?inline=1$/, (route) => route.abort("connectionfailed"));
+    await page.route(new RegExp(`/api/conversations/${conversationId}/messages\\?`), async (route) => {
+      const res = await route.fetch();
+      const json = (await res.json()) as unknown;
+      const visit = (v: unknown): void => {
+        if (Array.isArray(v)) return v.forEach(visit);
+        if (!v || typeof v !== "object") return;
+        const o = v as Record<string, unknown>;
+        const f = o.figure as Record<string, unknown> | undefined;
+        if (f && typeof f === "object") f.caption = caption;
+        Object.values(o).forEach(visit);
+      };
+      visit(json);
+      await route.fulfill({ response: res, json });
+    });
+  });
+  for (const limits of [DEFAULT_LIMITS, { width: 200, height: 200 }]) {
+    if (limits !== DEFAULT_LIMITS) {
+      await page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [LIMITS_KEY, JSON.stringify(limits)]);
+      await page.reload();
+      await expect(figures).toHaveCount(3, { timeout: 15_000 });
+    }
+    for (const [i, [p, fit]] of SHAPES.entries()) {
+      const img = figures.nth(i).getByTestId("web-figure-image");
+      await expect(img).toHaveAttribute("data-fit", fit);
+      await expect(img).toHaveAttribute("alt", caption);
+      await expectBox(
+        figures.nth(i),
+        p,
+        limits,
+        `그림 ${i + 1} 불러오지 못함 ${limits.width}·${limits.height}`,
+        true,
+      );
+    }
+  }
 });
 
 test("#332 설정 → 화면 → 답변 그림 최대 크기: applied by 적용 or Enter (not while typing) at once without a reload, kept in this browser, out-of-range values not kept, 기본값으로, a broken stored side falls back alone", async ({

@@ -23,6 +23,11 @@
   aspect-ratio: var(--figure-ratio);
   object-fit: cover;
   object-position: 50% 50%;
+  /*
+   * A picture that fails to load shows its caption (alt) in its place as text: clipped there, never growing the box
+   * past its ratio (a box that is not clipped would grow to fit a long caption).
+   */
+  overflow: hidden;
 }
 .web-figure-image[data-fit="top"] {
   object-position: 50% 0;
