@@ -538,9 +538,22 @@ describe("C5 · recalculated when Excel opens it — as the workbook was set", (
       '<calcPr calcId="191029" fullCalcOnLoad="1"/>',
       false,
     ],
+    // A workbook set to manual calculation is never touched (the user's setting, 명세 C5): said so, F9 in the answer.
     [
-      "manual calculation (kept manual, said so)",
+      "manual calculation without the flag: calcPr untouched",
       '<calcPr calcId="191029" calcMode="manual"/>',
+      '<calcPr calcId="191029" calcMode="manual"/>',
+      true,
+    ],
+    [
+      "manual calculation with the flag off: calcPr untouched",
+      '<calcPr calcId="191029" calcMode="manual" fullCalcOnLoad="0"/>',
+      '<calcPr calcId="191029" calcMode="manual" fullCalcOnLoad="0"/>',
+      true,
+    ],
+    [
+      "manual calculation with the flag on: calcPr untouched",
+      '<calcPr calcId="191029" calcMode="manual" fullCalcOnLoad="1"/>',
       '<calcPr calcId="191029" calcMode="manual" fullCalcOnLoad="1"/>',
       true,
     ],
@@ -554,6 +567,13 @@ describe("C5 · recalculated when Excel opens it — as the workbook was set", (
       if (!r.ok) throw new Error(r.code);
       expect(r.report!.manualCalc).toBe(manual);
       expect(await text(r.data, "xl/workbook.xml")).toBe(wb.replace(from, to));
+      // Manual: the workbook part byte for byte (its compressed entry's CRC and size too).
+      if (manual) {
+        const { openZip } = await zipReader();
+        const a = openZip(before).info("xl/workbook.xml")!;
+        const b = openZip(r.data).info("xl/workbook.xml")!;
+        expect([b.crc, b.usize]).toEqual([a.crc, a.usize]);
+      }
     });
 });
 
@@ -1833,6 +1853,102 @@ describe("C7 · a damaged package is refused, its tables resolved (the worker)",
     if (!made.ok) throw new Error(made.code);
     const r = await fillJob(made.data, [{ sheet: 2, cells: [["D2", "추가"]] }]);
     expect(r.ok, JSON.stringify(r.ok ? {} : r)).toBe(true);
+  });
+});
+
+describe("C7 · the structure to the letter (review round 3)", () => {
+  const one: { sheet: number; cells: [string, string | number][] }[] = [{ sheet: 1, cells: [["AB2", 1]] }];
+  const code = async (file: Buffer, sheets = one) => {
+    const r = await fillJob(file, sheets);
+    return r.ok ? "ok" : r.code;
+  };
+  const base = () => fixture("fill-form.xlsx");
+
+  it("a .vml part is a VML drawing by its content type — declared a sheet with a wrong root, it is refused", async () => {
+    const types = await text(base(), "[Content_Types].xml");
+    const spoof = await variant(base(), {
+      "[Content_Types].xml": types.replace(
+        "</Types>",
+        '<Override PartName="/xl/extra/sheet4.vml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+      ),
+      "xl/extra/sheet4.vml": "<wrong/>",
+    });
+    expect(await code(spoof)).toBe("doc_file_invalid");
+  });
+
+  it("every relationship has an id of its own and a type — an external one reusing a sheet's id, one without a type", async () => {
+    const rels = await text(base(), "xl/_rels/workbook.xml.rels");
+    const external = rels.replace(
+      "</Relationships>",
+      '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.invalid/" TargetMode="External"/></Relationships>',
+    );
+    const untyped = rels.replace(
+      ' Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"',
+      "",
+    );
+    expect(untyped).not.toContain("/styles");
+    for (const r of [external, untyped])
+      expect(await code(await variant(base(), { "xl/_rels/workbook.xml.rels": r }))).toBe("doc_file_invalid");
+  });
+
+  it("document properties by their kind: the core properties named custom properties — refused", async () => {
+    const pkg = await text(base(), "_rels/.rels");
+    const swapped = pkg.replace(
+      "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
+      "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties",
+    );
+    expect(swapped).toContain("custom-properties");
+    expect(await code(await variant(base(), { "_rels/.rels": swapped }))).toBe("doc_file_invalid");
+  });
+
+  it("a part or an extension declared twice with two types — refused, whatever the case of its name", async () => {
+    const types = await text(base(), "[Content_Types].xml");
+    const open = types.indexOf(">", types.indexOf("<Types")) + 1;
+    // Each conflicting declaration comes first: the file's own (right) one is the last — never simply the one kept.
+    for (const extra of [
+      '<Override PartName="/xl/worksheets/sheet4.xml" ContentType="image/png"/>',
+      '<Override PartName="/XL/Worksheets/SHEET4.xml" ContentType="image/png"/>',
+      '<Default Extension="XML" ContentType="image/png"/>',
+    ])
+      expect(
+        await code(
+          await variant(base(), { "[Content_Types].xml": types.slice(0, open) + extra + types.slice(open) }),
+        ),
+        extra,
+      ).toBe("doc_file_invalid");
+  });
+
+  it("the sheet written: an array formula without its range, a shared formula without its master — refused; another sheet's are copied as they are", async () => {
+    const sheet2 = await text(base(), "xl/worksheets/sheet2.xml");
+    const cases = [
+      sheet2.replace('<f t="array" ref="D2:D4">', '<f t="array">'),
+      sheet2.replace('<f t="shared" ref="C3:C5" si="0">', '<f t="shared" si="0">'),
+      sheet2.replace('<c r="C5"><f t="shared" si="0"/>', '<c r="C5"><f t="shared" si="7"/>'),
+    ];
+    for (const broken of cases) {
+      expect(broken).not.toBe(sheet2);
+      const file = await variant(base(), { "xl/worksheets/sheet2.xml": broken });
+      expect(await code(file, [{ sheet: 2, cells: [["D3", 1]] }])).toBe("doc_file_invalid");
+      expect(await code(file)).toBe("ok");
+    }
+  });
+
+  it("XML 1.0 only, on both readers: a part declared XML 1.1 (where `&#x1;` is a character) — refused", async () => {
+    const v11 = (xml: string) => xml.replace('<?xml version="1.0"', '<?xml version="1.1"');
+    const styles = await text(base(), "xl/styles.xml");
+    const wb = await text(base(), "xl/workbook.xml");
+    const sheet1 = await text(base(), "xl/worksheets/sheet1.xml");
+    const types = await text(base(), "[Content_Types].xml");
+    expect(styles).toContain('<?xml version="1.0"');
+    expect(types).toContain('<?xml version="1.0"');
+    for (const change of [
+      // The byte reader (any part, the sheet written) and the string reader (the content types: read by it only).
+      { "xl/styles.xml": v11(styles).replace("</styleSheet>", "<!-- &#x1; --></styleSheet>") },
+      { "xl/workbook.xml": v11(wb) },
+      { "xl/worksheets/sheet1.xml": v11(sheet1) },
+      { "[Content_Types].xml": v11(types) },
+    ])
+      expect(await code(await variant(base(), change))).toBe("doc_file_unsupported");
   });
 });
 

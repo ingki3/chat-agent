@@ -78,6 +78,10 @@ const ROOTS = new Map([
     "application/vnd.openxmlformats-officedocument.extended-properties+xml",
     ["http://schemas.openxmlformats.org/officeDocument/2006/extended-properties", "Properties"],
   ],
+  [
+    "application/vnd.openxmlformats-officedocument.custom-properties+xml",
+    ["http://schemas.openxmlformats.org/officeDocument/2006/custom-properties", "Properties"],
+  ],
 ]);
 /** An XML content type (`…/xml`, `…+xml`). */
 const XML_TYPE = /[+/]xml$/;
@@ -111,6 +115,14 @@ const TARGET_TYPES = new Map([
   [
     `${PKG_REL}/metadata/core-properties`,
     (t) => t === "application/vnd.openxmlformats-package.core-properties+xml",
+  ],
+  [
+    `${REL}/metadata/core-properties`,
+    (t) => t === "application/vnd.openxmlformats-package.core-properties+xml",
+  ],
+  [
+    `${REL}/custom-properties`,
+    (t) => t === "application/vnd.openxmlformats-officedocument.custom-properties+xml",
   ],
   [`${PKG_REL}/metadata/thumbnail`, image],
 ]);
@@ -176,6 +188,8 @@ function walk(SaxesParser, xml, h = {}, xmlns = true) {
     throw invalid();
   });
   p.on("xmldecl", (d) => {
+    // XML 1.0 in UTF-8 only (C7): another version reads other characters (1.1 takes `&#x1;`).
+    if (d.version !== undefined && d.version !== "1.0") throw new DocError("doc_file_unsupported");
     if (d.encoding !== undefined && !/^utf-?8$/i.test(d.encoding)) throw new DocError("doc_file_unsupported");
   });
   p.on("opentag", (t) => {
@@ -232,6 +246,8 @@ function walkBytes(SaxesParser, buf, h) {
     throw invalid();
   });
   p.on("xmldecl", (d) => {
+    // XML 1.0 in UTF-8 only (C7): another version reads other characters (1.1 takes `&#x1;`).
+    if (d.version !== undefined && d.version !== "1.0") throw new DocError("doc_file_unsupported");
     if (d.encoding !== undefined && !/^utf-?8$/i.test(d.encoding)) throw new DocError("doc_file_unsupported");
   });
   p.on("opentag", (t) => {
@@ -380,10 +396,18 @@ function contentTypes(SaxesParser, xml) {
         if (t.uri !== CONTENT_TYPES || t.local !== "Types") throw invalid();
         root = true;
       } else if (stack.length === 2 && t.uri === CONTENT_TYPES) {
-        // Media types are compared without case.
+        // Media types are compared without case; an extension or a part declared twice with two types is not a
+        // package (C7 — never the last one kept).
         const type = String(attr(t, "ContentType") ?? "").toLowerCase();
-        if (t.local === "Default") defaults.set(String(attr(t, "Extension") ?? "").toLowerCase(), type);
-        else if (t.local === "Override") overrides.set(String(attr(t, "PartName") ?? "").toLowerCase(), type);
+        const [map, key] =
+          t.local === "Default"
+            ? [defaults, String(attr(t, "Extension") ?? "").toLowerCase()]
+            : t.local === "Override"
+              ? [overrides, String(attr(t, "PartName") ?? "").toLowerCase()]
+              : [undefined, ""];
+        if (!map) return;
+        if (!key || (map.has(key) && map.get(key) !== type)) throw invalid();
+        map.set(key, type);
       }
     },
   });
@@ -398,18 +422,24 @@ function contentTypes(SaxesParser, xml) {
 
 /**
  * A part's relationships: id → its type and target — the package entry it names (`entry`: OPC names compared without
- * case; `found` false when there is none) — external targets left out. Two relationships with one id refuse the file.
+ * case; `found` false when there is none) — external targets left out. Every relationship, an external one too, has
+ * an id of its own, a type and a target (C7): one missing, or one id twice, refuses the file.
  */
 function relationships(SaxesParser, xml, base, entry) {
   const out = new Map();
+  const ids = new Set();
   walk(SaxesParser, xml, {
     open(t, _s, _e, stack) {
       if (stack.length === 1 && (t.uri !== PKG_REL || t.local !== "Relationships")) throw invalid();
       if (stack.length !== 2 || t.uri !== PKG_REL || t.local !== "Relationship") return;
-      if (attr(t, "TargetMode") === "External") return;
       const id = attr(t, "Id");
+      const type = attr(t, "Type");
       const target = attr(t, "Target");
-      if (!id || target === undefined) throw invalid();
+      const mode = attr(t, "TargetMode");
+      if (!id || !type || target === undefined || ids.has(id)) throw invalid();
+      if (mode !== undefined && mode !== "Internal" && mode !== "External") throw invalid();
+      ids.add(id);
+      if (mode === "External") return;
       let part;
       try {
         part = resolvePart(base, target);
@@ -417,9 +447,8 @@ function relationships(SaxesParser, xml, base, entry) {
         // A part named outside the package: not a workbook we read.
         throw invalid();
       }
-      if (out.has(id)) throw invalid();
       const name = entry(part);
-      out.set(id, { type: String(attr(t, "Type") ?? ""), target: name ?? part, found: name !== undefined });
+      out.set(id, { type, target: name ?? part, found: name !== undefined });
     },
   });
   return out;
@@ -507,7 +536,8 @@ function scanSheet(SaxesParser, buf, targetRows) {
     missing: new Map(), // a target row the sheet does not have → where it goes
     cells: 0,
     tables: [], // the relationship ids of its Excel tables (`tableParts`)
-    shared: { max: -1, bad: false }, // the shared strings its cells name: the highest index, a value not an index
+    // The shared strings its cells name (the highest index, a value not an index) and its shared formulas (`si`).
+    shared: { max: -1, bad: false, masters: new Set(), used: new Set() },
   };
   let prevRow = 0;
   let row; // the current row: { r, target }
@@ -619,8 +649,20 @@ function scanSheet(SaxesParser, buf, targetRows) {
           if (cell) cell.formula = true;
           const kind = attr(t, "t");
           const ref = attr(t, "ref");
-          // An array formula or a data table owns its whole range, not only the cell that holds it.
-          if ((kind === "array" || kind === "dataTable") && ref !== undefined) f.arrays.push(rangeAt(ref));
+          // An array formula or a data table owns its whole range, not only the cell that holds it: one without its
+          // range cannot be kept out of (C7 — the sheet is refused, never written inside an area not known).
+          if (kind === "array" || kind === "dataTable") {
+            if (ref === undefined) throw invalid();
+            f.arrays.push(rangeAt(ref));
+          } else if (kind === "shared") {
+            // A shared formula: its master (with the range) and the cells that use it, each by its `si`.
+            const si = attr(t, "si");
+            if (si === undefined || !/^\d{1,9}$/.test(si)) throw invalid();
+            if (ref !== undefined) {
+              if (f.shared.masters.has(si)) throw invalid();
+              f.shared.masters.add(si);
+            } else f.shared.used.add(si);
+          }
         } else if (cell && (isMain(t, "v") || isMain(t, "is"))) inValue++;
       } else if (depth > 5 && cell && inValue) inValue++;
     },
@@ -654,6 +696,8 @@ function scanSheet(SaxesParser, buf, targetRows) {
     },
   });
   if (!f.sheetData) throw invalid();
+  // Every shared formula a cell uses has its master in the sheet (else its formula cannot be told).
+  for (const si of f.shared.used) if (!f.shared.masters.has(si)) throw invalid();
   return f;
 }
 
@@ -795,26 +839,26 @@ function splice(xml, edits) {
 
 /**
  * The workbook's recalculation flag (C5): `fullCalcOnLoad="1"` on `calcPr` — added, or a `0` made `1`; a missing
- * `calcPr` is inserted where CT_Workbook puts it. Nothing else changes; a workbook set to manual calculation stays
- * manual (`manual`: the answer tells the user to recalculate).
+ * `calcPr` is inserted where CT_Workbook puts it. Nothing else changes. A workbook set to manual calculation is not
+ * touched at all — its `calcPr` stays byte for byte (the user's setting); `manual` tells the answer to say "F9".
  */
 function calcEdits(xml, wb) {
-  const manual = wb.calc?.mode === "manual";
+  if (wb.calc?.mode === "manual") return { edits: [], manual: true };
   if (!wb.calc) {
     const at = wb.insertAt ?? wb.rootClose;
     if (at === undefined) throw invalid();
-    return { edits: [[at, at, `<${wb.prefix}calcPr fullCalcOnLoad="1"/>`]], manual };
+    return { edits: [[at, at, `<${wb.prefix}calcPr fullCalcOnLoad="1"/>`]], manual: false };
   }
   const { start, end, self, full } = wb.calc;
-  if (full === "1" || full === "true") return { edits: [], manual };
+  if (full === "1" || full === "true") return { edits: [], manual: false };
   const tag = xml.slice(start, end);
   if (full !== undefined) {
     const m = /(\sfullCalcOnLoad\s*=\s*)(["'])[^"']*\2/.exec(tag);
     if (!m) throw invalid();
-    return { edits: [[start + m.index, start + m.index + m[0].length, `${m[1]}"1"`]], manual };
+    return { edits: [[start + m.index, start + m.index + m[0].length, `${m[1]}"1"`]], manual: false };
   }
   const at = start + (self ? tag.lastIndexOf("/") : tag.length - 1);
-  return { edits: [[at, at, ' fullCalcOnLoad="1"']], manual };
+  return { edits: [[at, at, ' fullCalcOnLoad="1"']], manual: false };
 }
 
 // ---- reading the result again ----------------------------------------------------------------------------------
@@ -1045,9 +1089,10 @@ export async function fillXlsx(fill, ctx) {
     const xml = XML_TYPE.test(type);
     if ((ext === "rels") !== (type === RELS_TYPE)) throw invalid();
     if (ext === "xml" && !xml && type !== VML_TYPE) throw invalid();
-    if (ext === "vml" && !xml && type !== VML_TYPE) throw invalid();
+    if (ext === "vml" && type !== VML_TYPE) throw invalid();
     if (parts.has(name)) continue;
-    if (ext === "vml" || type === VML_TYPE) walk(SaxesParser, vmlText(b));
+    // VML's leniency (`vmlText`) for a part that is VML by its content type only; any other is checked as XML.
+    if (type === VML_TYPE) walk(SaxesParser, vmlText(b));
     else if (xml) {
       const n = checkPart(SaxesParser, b, ROOTS.get(type));
       if (name === sst?.target) strings = n;
