@@ -9,7 +9,7 @@ import {
   type UnitLocator,
 } from "@agentlee/shared";
 import type { ToolScope } from "@agentlee/mcp-tools";
-import { findSnippetAt, normalizeSnippet, normalizeWithMap } from "../citations/verify.js";
+import { findSnippetAt } from "../citations/verify.js";
 import type { ConversationStore } from "../conversations/store.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { toFileExtract, type FileExtracts, type SegmentRow } from "./extract.js";
@@ -198,8 +198,8 @@ const clean = (r: Result): Result =>
   r.ok ? { ok: true, output: scrubKnownDeep(r.output, { tail: false }) } : r;
 
 /**
- * One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. `row`: an XLSX
- * row's stored unit, shown with its cell addresses (`shownRow`, #329 C12) — made when the part is shown.
+ * One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. `xlsx`: a unit
+ * of an XLSX file — shown as `shownXlsx` draws it (#329 C12), made when the part is shown.
  */
 type Part = {
   seq: number;
@@ -207,73 +207,73 @@ type Part = {
   locator: FileLocator;
   sheetNo: number | undefined;
   text: string;
-  row?: { seg: SegmentRow; loc: StoredLoc; shown?: Shown | null } | undefined;
+  xlsx?: { seg: SegmentRow; loc: StoredLoc; shown?: Shown | null } | undefined;
 };
 
-/**
- * A unit as shown: its text; where each stored character begins in it, its address first (`starts`), and where its own
- * text begins (`own` — after its address, the same place when it has none); index `text.length` of both: the end.
- */
-type Shown = { text: string; starts: Int32Array; own: Int32Array };
+/** A unit as shown: its text, and where each stored character begins in it, its address first (`starts[length]`: the end). */
+type Shown = { text: string; starts: Int32Array };
 
 /** A cell address as `file_read` shows it before an XLSX cell's text (#329, C12) — not file text. */
 export const cellLabel = (ref: string) => `⟦${ref}⟧`;
 const CELL_REF = /^[A-Z]{1,3}[1-9][0-9]{0,6}$/;
-const OPEN = "⟦";
-const CLOSE = "⟧";
+const MARK = /[⟦⟧]/;
 
 /**
- * An XLSX row as `file_read` shows it (#329, C12): each cell's address `⟦B2⟧` right before the cell's text, and every
- * `⟦` or `⟧` of the file's own text doubled — so a single `⟦…⟧` is always an address the server drew, never the file's
- * text (a cell holding "⟦F2⟧정시" shows "⟦⟦F2⟧⟧정시", unlike an F2 holding "정시"). The addresses come from the stored
- * marks (the extractor's `range` of each cell, #48): the stored text, search and citations stay as they are, and
- * files already extracted get them too. Undefined — shown as stored — for any other unit, for a row whose cell places
- * a secret's removal cost (`approximate`), and when no mark is a plain address.
+ * XLSX file text as the file tools show it (#329 C12): every `⟦` and `⟧` of the file doubled, so a single `⟦…⟧` in what
+ * the model reads of an XLSX file — rows, a row whose cell places were lost, a sheet's name, a search hit — is always a
+ * cell address the server drew, never the file's text.
  */
-function shownRow(seg: SegmentRow, loc: StoredLoc): Shown | undefined {
-  if (loc.kind !== "cell_range" || loc.sheetNo === undefined || seg.approximate) return undefined;
+export const escapeMarks = (text: string): string =>
+  MARK.test(text) ? text.replace(/[⟦⟧]/g, (c) => c + c) : text;
+
+/**
+ * Whether a passage holds what the file tools draw for an XLSX file — a cell address (`⟦B2⟧`) or a ⟦ ⟧ of the file
+ * doubled — rather than the file's own text (#329 C12). `file_cite` refuses such a passage when the file does not have
+ * it as sent (`cite_cell_address`): addresses find and name cells, a citation is the cell's own text.
+ */
+export const hasDisplayMarks = (f: Pick<FileRow, "kind">, snippet: string): boolean =>
+  f.kind === "xlsx" && /⟦⟦|⟧⟧|⟦[A-Z]{1,3}[1-9][0-9]{0,6}⟧/.test(snippet);
+
+/**
+ * A unit of an XLSX file as `file_read` shows it (#329, C12): the file's ⟦ ⟧ doubled (`escapeMarks`) and — in a row
+ * whose cell places are known — each cell's address `⟦B2⟧` right before the cell's text. A cell holding "⟦F2⟧정시"
+ * shows "⟦⟦F2⟧⟧정시", unlike an F2 holding "정시". The addresses come from the stored marks (the extractor's `range` of
+ * each cell, #48): the stored text, search and citations stay as they are, and files already extracted get them too.
+ * A row whose cell places a secret's removal cost (`approximate`) has no addresses, its marks still doubled. Undefined
+ * — shown as stored — when there is nothing to draw.
+ */
+function shownXlsx(seg: SegmentRow, loc: StoredLoc): Shown | undefined {
   const text = seg.text;
   const labels = new Map<number, string>();
-  for (const [s, , f] of marksOf(seg))
-    if (typeof f.range === "string" && CELL_REF.test(f.range) && s >= 0 && s < text.length && !labels.has(s))
-      labels.set(s, cellLabel(f.range));
-  if (!labels.size) return undefined;
+  if (loc.kind === "cell_range" && loc.sheetNo !== undefined && !seg.approximate)
+    for (const [s, , f] of marksOf(seg))
+      if (
+        typeof f.range === "string" &&
+        CELL_REF.test(f.range) &&
+        s >= 0 &&
+        s < text.length &&
+        !labels.has(s)
+      )
+        labels.set(s, cellLabel(f.range));
+  if (!labels.size && !MARK.test(text)) return undefined;
   const starts = new Int32Array(text.length + 1);
-  const own = new Int32Array(text.length + 1);
   let out = "";
   for (let i = 0; i < text.length; i++) {
     starts[i] = out.length;
     const label = labels.get(i);
     if (label) out += label;
-    own[i] = out.length;
     const ch = text[i]!;
-    out += ch === OPEN || ch === CLOSE ? ch + ch : ch;
+    out += MARK.test(ch) ? ch + ch : ch;
   }
-  starts[text.length] = own[text.length] = out.length;
-  return { text: out, starts, own };
+  starts[text.length] = out.length;
+  return { text: out, starts };
 }
 
-/**
- * The stored offset a place in the shown text stands for — when it is between whole things: right before an address,
- * or right before (or after) a stored character's own text. Undefined inside an address or between a doubled ⟦ ⟧
- * (an address is all or nothing, #329 C12).
- */
-function storedOffset(shown: Shown, i: number): number | undefined {
-  let lo = 0;
-  let hi = shown.starts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (shown.starts[mid]! <= i) lo = mid;
-    else hi = mid - 1;
-  }
-  return i === shown.starts[lo] || i === shown.own[lo] ? lo : undefined;
-}
-
-/** `p` as shown, when it is an XLSX row with addresses (made once). */
+/** `p` as shown, when it is a unit of an XLSX file with something to draw (made once). */
 function shownOf(p: Part): Shown | undefined {
-  if (!p.row) return undefined;
-  if (p.row.shown === undefined) p.row.shown = shownRow(p.row.seg, p.row.loc) ?? null;
-  return p.row.shown ?? undefined;
+  if (!p.xlsx) return undefined;
+  if (p.xlsx.shown === undefined) p.xlsx.shown = shownXlsx(p.xlsx.seg, p.xlsx.loc) ?? null;
+  return p.xlsx.shown ?? undefined;
 }
 
 /** The text of `p` from `from` to `to` (stored offsets) as shown. */
@@ -465,7 +465,7 @@ export class FileTools {
           locator: segmentLocator(f, seg),
           sheetNo: loc.sheetNo,
           text: seg.text,
-          row: loc.kind === "cell_range" && loc.sheetNo !== undefined ? { seg, loc } : undefined,
+          xlsx: f.kind === "xlsx" ? { seg, loc } : undefined,
         });
     }
     // Resume after the cursor: earlier parts skipped, the cursor's part from its offset.
@@ -518,8 +518,9 @@ export class FileTools {
               .map((p) => {
                 const own = locatorLabel(p.locator) || NO_PLACE;
                 const model = forModel(p.locator, p.sheetNo).label;
-                // The sheet's own name only here, inside the block.
-                const head = own === model ? own : `${model} — ${p.locator.sheet}`;
+                // The sheet's own name only here, inside the block — an XLSX sheet's ⟦ ⟧ doubled like its cells'.
+                const name = f.kind === "xlsx" ? escapeMarks(p.locator.sheet ?? "") : p.locator.sheet;
+                const head = own === model ? own : `${model} — ${name}`;
                 const cont = p.offset > 0 ? ` (계속, ${p.offset}자부터)` : "";
                 return `[${head}${cont}]\n${shownText(p, p.offset, p.end)}`;
               })
@@ -570,13 +571,19 @@ export class FileTools {
       const [s, e] = sentenceAround(h.seg.text, h.at, h.at + h.len);
       const locator = locate(h.file, h.seg, s, e);
       const sheetNo = locOf(h.seg).sheetNo;
+      // An XLSX file's text and sheet names with their ⟦ ⟧ doubled, as file_read shows them (#329 C12).
+      const xlsx = h.file.kind === "xlsx";
+      const text = h.seg.text.slice(s, e);
+      const label =
+        locator &&
+        locatorLabel(xlsx && locator.sheet ? { ...locator, sheet: escapeMarks(locator.sheet) } : locator);
       return {
         file: h.file,
         locator,
         model: locator ? forModel(locator, sheetNo) : undefined,
-        text: h.seg.text.slice(s, e),
+        text: xlsx ? escapeMarks(text) : text,
         // No place told → none shown, in the block too (review #107 2차).
-        own: locator ? locatorLabel(locator) || NO_PLACE : NO_PLACE,
+        own: label || NO_PLACE,
       };
     });
     return clean({
@@ -675,27 +682,7 @@ export class FileTools {
         : [...segs.filter((s) => s.unit === page), ...segs.filter((s) => s.unit !== page)];
     for (const seg of ordered) {
       const m = findSnippetAt(seg.text, snippet);
-      if (m.found) return verifiedAt(seg, m, locate(f, seg, m.start, m.end), snippet);
-    }
-    // XLSX (#329 C12), only when the passage as sent is not in the text: it may be the passage as `file_read` showed it
-    // — the addresses it drew, the file's own ⟦ ⟧ doubled. Each place it stands in a row as shown (spaces and quote
-    // marks as any check reads them), from whole thing to whole thing, is taken back to the stored text; that passage
-    // — the file's own text, at that very place — is checked by the same rules as any other, and is what is cited.
-    if (f.kind === "xlsx" && /[⟦⟧]/.test(snippet)) {
-      const want = normalizeSnippet(snippet);
-      for (const seg of want ? ordered : []) {
-        const shown = shownRow(seg, locOf(seg));
-        if (!shown) continue;
-        const { norm, from, to } = normalizeWithMap(shown.text);
-        for (let at = norm.indexOf(want); at !== -1; at = norm.indexOf(want, at + 1)) {
-          const start = storedOffset(shown, from[at]!);
-          const end = storedOffset(shown, to[at + want.length - 1]!);
-          if (start === undefined || end === undefined || start >= end) continue;
-          const passage = seg.text.slice(start, end);
-          const m = findSnippetAt(seg.text, passage, undefined, { within: [start, end] });
-          if (m.found) return verifiedAt(seg, m, locate(f, seg, m.start, m.end), passage);
-        }
-      }
+      if (m.found) return verifiedAt(seg, m, locate(f, seg, m.start, m.end));
     }
     return { status: "snippet_not_found", quote: null, locator: null, unitHash: null };
   }
@@ -712,11 +699,6 @@ export type CheckResult = {
    * spans several lines, so it is not the line shown). Verified passages only.
    */
   unit?: number | undefined;
-  /**
-   * The passage that was matched, as a citation stores it (verified passages only): the snippet as sent — or, for one
-   * copied with the cell addresses `file_read` drew (#329 C12), the file's own text it stands for.
-   */
-  passage?: string | undefined;
 };
 
 /**
@@ -738,7 +720,6 @@ function verifiedAt(
   seg: SegmentRow,
   m: { quote: string; start: number; end: number },
   where: FileLocator | undefined,
-  passage: string,
 ): VerifiedMatch {
   // The verified unit's own sheet number goes with the locator (the model's sheet id comes from it).
   const sheetNo = locOf(seg).sheetNo;
@@ -755,7 +736,6 @@ function verifiedAt(
       : null,
     unitHash: unitHashOf(seg),
     unit: seg.unit,
-    passage,
   };
 }
 

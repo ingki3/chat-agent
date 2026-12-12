@@ -38,7 +38,7 @@ import {
   type FileRow,
   type FileStore,
 } from "../files/store.js";
-import { xmlHoldsSecret } from "../references/docx-check.js";
+import { fragmentCheck } from "../references/docx-check.js";
 import { knownSecrets, scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import {
   DOC_WORKER_DIR,
@@ -352,6 +352,8 @@ export class DocGenService {
     if (f.bytes > XLSX_FILL_LIMITS.fileBytes) throw fileRefusal("doc_file_too_large");
     const file = this.read(store, f, "doc_file_not_found").toString("base64");
     const overwrite = req.overwrite === true;
+    // The written cells' XML is checked as a reference export's parts are (one check, C8).
+    const xmlHoldsSecret = await fragmentCheck();
 
     for (let attempt = 0; ; attempt++) {
       const job: XlsxFillJob = {

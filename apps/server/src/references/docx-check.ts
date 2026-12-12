@@ -41,6 +41,18 @@ const hit = (s: string) => scrubKnown(s, { tail: false }) !== s;
 export type XmlPart = { name: string; xml: string; text: string; attrs: string[] };
 
 /**
+ * One XML part or fragment taken apart the way it is checked: its raw text, its text content (the worker's own reader,
+ * `xmlText` — tags removed, entities decoded) and its attribute values (decoded).
+ */
+function xmlPart(name: string, xml: string, xmlText: Verify["xmlText"]): XmlPart {
+  const attrs = [...xml.matchAll(/=\s*"([^"]*)"|=\s*'([^']*)'/g)].map((m) => decode(m[1] ?? m[2] ?? ""));
+  return { name, xml, text: xmlText(xml), attrs };
+}
+
+/** The three judgements, against the registry as it is now: in the raw text, in the text content, in an attribute. */
+const holdsSecret = (p: XmlPart): boolean => hit(p.xml) || hit(p.text) || p.attrs.some(hit);
+
+/**
  * Every XML part of the file, read in full (the asynchronous step) — before anything is checked, so a value
  * registered while a later part is read is still checked against the earlier ones. Undefined for a bad ZIP.
  */
@@ -56,24 +68,22 @@ export async function readParts(buf: Buffer): Promise<XmlPart[] | undefined> {
   for (const name of Object.keys(zip.files)) {
     const f = zip.file(name);
     if (!f || !/\.(xml|rels)$/i.test(name)) continue;
-    const xml = await f.async("string");
-    const attrs = [...xml.matchAll(/=\s*"([^"]*)"|=\s*'([^']*)'/g)].map((m) => decode(m[1] ?? m[2] ?? ""));
-    out.push({ name, xml, text: xmlText(xml), attrs });
+    out.push(xmlPart(name, await f.async("string"), xmlText));
   }
   return out;
 }
 
 /** Synchronous: whether any part holds a known secret of the registry as it is now (raw, as text, in an attribute). */
-export const partsHoldSecret = (parts: readonly XmlPart[]): boolean =>
-  parts.some((p) => hit(p.xml) || hit(p.text) || p.attrs.some(hit));
+export const partsHoldSecret = (parts: readonly XmlPart[]): boolean => parts.some(holdsSecret);
 
 /**
- * One XML fragment checked the same three ways as a part (raw, as text — tags removed, entities decoded — and its
- * attribute values), synchronously against the registry as it is now: the cells `xlsx_fill` wrote (#329, C8).
+ * XML fragments checked exactly as a part is — taken apart by `xmlPart`, judged by `holdsSecret` — the cells
+ * `xlsx_fill` wrote (#329, C8). The worker's reader is loaded first; the check it returns is synchronous (against the
+ * registry as it is when it runs).
  */
-export function xmlHoldsSecret(xml: string): boolean {
-  const attrs = [...xml.matchAll(/=\s*"([^"]*)"|=\s*'([^']*)'/g)].map((m) => decode(m[1] ?? m[2] ?? ""));
-  return hit(xml) || hit(decode(xml.replace(/<[^>]*>/g, ""))) || attrs.some(hit);
+export async function fragmentCheck(): Promise<(xml: string) => boolean> {
+  const { xmlText } = await verify();
+  return (xml) => holdsSecret(xmlPart("", xml, xmlText));
 }
 
 /** The registry's state: a new object whenever a value is registered or removed (the compiled matcher). */

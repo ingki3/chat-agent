@@ -78,7 +78,7 @@ import {
   FILE_SEARCH_TOOL,
   FILE_TOOLS,
 } from "@agentlee/mcp-tools/files";
-import type { FileTools } from "../files/text.js";
+import { hasDisplayMarks, type FileTools } from "../files/text.js";
 import { CiteRefused, type CitationStore } from "../citations/store.js";
 import { ArtifactError, type ArtifactBody, type ArtifactStore } from "../artifacts/store.js";
 import type { ServerToolInfo } from "@agentlee/mcp-tools";
@@ -1852,11 +1852,17 @@ export class McpService {
     const file = files.tools.fileFor(scope, d.fileId!);
     // Looked for before the citation is numbered (an extraction still running is waited for, bounded).
     const found = file ? await files.tools.check(file, d.snippet!, d.page) : undefined;
+    // What the file tools draw for an XLSX file — a cell address `⟦B2⟧`, a ⟦ ⟧ of the file doubled (#329 C12) — is not
+    // the file's text: a passage holding it that the file does not have as sent is refused and nothing is registered,
+    // so the model cites the cell's own text. Every other passage is checked and stored as before.
+    if (file && found?.status === "snippet_not_found" && hasDisplayMarks(file, d.snippet!))
+      return { ok: false, code: "cite_cell_address" };
     try {
-      // What was matched is what is stored — `check` is the one place that decides it (#329 C12: a passage copied with
-      // the XLSX cell addresses file_read drew is the file's own text it stands for).
-      const snippet = found?.passage ?? d.snippet!;
-      const r = files.citations.citeFile(scope, { fileId: file?.id ?? null, snippet }, () => found!);
+      const r = files.citations.citeFile(
+        scope,
+        { fileId: file?.id ?? null, snippet: d.snippet! },
+        () => found!,
+      );
       // The model's view of the place: a sheet by id, never its name (file text, review #107).
       const where = r.locator && file ? files.tools.modelLocator(r.locator) : undefined;
       return {

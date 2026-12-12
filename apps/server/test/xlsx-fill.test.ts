@@ -726,7 +726,7 @@ async function bigWorkbook(rows = 80_000): Promise<Buffer> {
   const z = new JSZip();
   z.file(
     "[Content_Types].xml",
-    '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+    '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>',
   );
   z.file(
     "_rels/.rels",
@@ -1359,9 +1359,17 @@ describe("C9 · C12 · what the model is told and what it reads", () => {
     ])
       expect(d, words).toContain(words);
     expect(FILE_READ_TOOL.description).toContain("⟦A2⟧김민준 | ⟦F2⟧정시");
-    expect(FILE_READ_TOOL.description).toContain("a ⟦ or ⟧ of the file text itself is shown doubled (⟦⟦ ⟧⟧)");
+    expect(FILE_READ_TOOL.description).toContain(
+      "a ⟦ or ⟧ of the file text itself (sheet names too) is shown doubled (⟦⟦ ⟧⟧)",
+    );
+    expect(FILE_READ_TOOL.description).toContain(
+      "they are not file text — leave them out of a file_cite snippet",
+    );
     expect(FILE_CITE_TOOL.description).toContain(
-      "an XLSX passage may be copied with or without the cell addresses file_read shows",
+      "for XLSX cite the cell text itself — without the cell addresses file_read shows (⟦B2⟧)",
+    );
+    expect(FILE_CITE_TOOL.description).toContain(
+      "a passage holding an address is refused with cite_cell_address",
     );
   });
 
@@ -1397,14 +1405,15 @@ describe("C9 · C12 · what the model is told and what it reads", () => {
       .filter((line) => /⟦F\d+⟧정시(?: |$)/.test(line))
       .map((line) => /⟦A(\d+)⟧/.exec(line)![1]);
     expect(picked).toEqual(["2", "3", "6"]);
-    // A snippet copied with the addresses still verifies, and the stored one has none.
-    const cited = await t.send(
+    // A citation is the cells' own text (명세 v4): with the addresses it is refused, without them it verifies.
+    const withAddresses = await t.send(
       t.f.cookies.owner,
       c.id,
       `/file-cite ${up.id} ⟦A6⟧정도윤 | ⟦F6⟧정시 | ⟦G6⟧비고 있음`,
     );
-    const res = cited.results.at(-1)!.output as { status: string };
-    expect(res.status).toBe("verified");
+    expect(withAddresses.results.at(-1)!.output).toEqual({ error: "cite_cell_address" });
+    const cited = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} 정도윤 | 정시 | 비고 있음`);
+    expect((cited.results.at(-1)!.output as { status: string }).status).toBe("verified");
     const stored = t.db.$client
       .prepare("SELECT snippet FROM citations ORDER BY rowid DESC LIMIT 1")
       .get() as {
@@ -1447,13 +1456,13 @@ describe("C9 · C12 · what the model is told and what it reads", () => {
   });
 });
 
-describe("C12 · addresses that cannot be forged, and citations checked in one place", () => {
+describe("C12 · addresses that cannot be forged on any path; a citation is the cells' own text (명세 v4)", () => {
   /** A workbook of one sheet from rows of `{ column: text }`, uploaded and sent; the file tools on it. */
-  async function sheetFile(rows: [number, Record<string, string>][]) {
+  async function sheetFile(rows: [number, Record<string, string>][], sheetName = "표") {
     const t = await start();
     const ExcelJS = require("exceljs") as typeof import("exceljs");
     const wb = new ExcelJS.Workbook();
-    const ws = wb.addWorksheet("표");
+    const ws = wb.addWorksheet(sheetName);
     for (const [r, cells] of rows)
       for (const [col, v] of Object.entries(cells)) ws.getCell(`${col}${r}`).value = v;
     const c = t.app.conversations!.create(t.f.users.owner.id);
@@ -1483,10 +1492,42 @@ describe("C12 · addresses that cannot be forged, and citations checked in one p
     expect(addresses(real.content)).toEqual(["A2", "F2", "G2"]);
   });
 
-  it("checked as sent first: an exact copy of text that looks like an address verifies, and re-checks unchanged", async () => {
+  const addresses = (text: string) => [...text.matchAll(/(?<!⟦)⟦([A-Z]+\d+)⟧(?!⟧)/g)].map((m) => m[1]);
+  const citations = (t: Awaited<ReturnType<typeof start>>) =>
+    (t.db.$client.prepare("SELECT count(*) AS n FROM citations").get() as { n: number }).n;
+
+  it("a row whose cell places were lost and a sheet's name double the file's ⟦ ⟧ too — in file_read and file_search", async () => {
+    // A registered value across two cells costs the row its cell places (approximate): no addresses then, and its
+    // text still cannot pass for one.
+    const secret = "acct329 | span329";
+    knownSecrets.add(secret);
+    try {
+      const { t, scope, up, content } = await sheetFile(
+        [
+          [2, { A: "⟦F2⟧정시 메모 acct329", B: "span329 끝" }],
+          [3, { A: "보통 행", B: "⟦B3⟧둘째" }],
+        ],
+        "⟦A1⟧명단",
+      );
+      expect(content).toContain(`⟦⟦F2⟧⟧정시 메모 ${KNOWN_PLACEHOLDER} 끝`);
+      expect(content).toContain("⟦A3⟧보통 행 | ⟦B3⟧⟦⟦B3⟧⟧둘째");
+      expect(content).toContain("— ⟦⟦A1⟧⟧명단]");
+      expect(addresses(content)).toEqual(["A3", "B3"]);
+      const found = await t.tools.search(scope, { query: "정시 메모", fileId: up.id });
+      if (!found.ok) throw new Error(found.code);
+      const hits = (found.output as { content: string }).content;
+      expect(hits).toContain("⟦⟦A1⟧⟧명단");
+      expect(hits).toContain("⟦⟦F2⟧⟧정시 메모");
+      expect(addresses(hits)).toEqual([]);
+    } finally {
+      knownSecrets.remove(secret);
+    }
+  });
+
+  it("the cells' own text is cited as before: an exact copy holding address-like text verifies, is stored as sent and re-checks", async () => {
     // (No digit among the passage's last words: the citation check's numeric-edge rule stays out of the way.)
     const { t, c, up, file } = await sheetFile([
-      [2, { A: "원본에 적힌 기호 ⟦A1⟧ 포함 문장입니다", B: "다음 칸" }],
+      [2, { A: "원본에 적힌 기호 ⟦A1⟧ 포함 문장입니다", B: "다음 칸", C: "괄호 ⟦메모⟧ 안의 글도 있습니다" }],
     ]);
     const exact = "원본에 적힌 기호 ⟦A1⟧ 포함 문장입니다";
     const cited = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} ${exact}`);
@@ -1499,56 +1540,56 @@ describe("C12 · addresses that cannot be forged, and citations checked in one p
       { fileId: up.id, snippet: lastSnippet(t), locator: c1.locator ?? undefined, unitHash: c1.unitHash },
     );
     expect(again?.status).toBe("verified");
-    // As file_read showed it (its address before it, its ⟦ ⟧ doubled): verified, and the file's own text is stored.
-    const shown = await t.send(
-      t.f.cookies.owner,
-      c.id,
-      `/file-cite ${up.id} ⟦A2⟧원본에 적힌 기호 ⟦⟦A1⟧⟧ 포함 문장입니다`,
-    );
-    expect((shown.results.at(-1)!.output as { status: string }).status).toBe("verified");
-    expect(lastSnippet(t)).toBe(exact);
+    // As file_read shows it (its address before it, its ⟦ ⟧ doubled) it is not the file's text: refused, nothing
+    // registered.
+    const before = citations(t);
+    for (const shown of [
+      "⟦A2⟧원본에 적힌 기호 ⟦⟦A1⟧⟧ 포함 문장입니다",
+      "원본에 적힌 기호 ⟦⟦A1⟧⟧ 포함 문장입니다",
+      // Doubled brackets around what is no address: still what file_read drew, not the file's text.
+      "괄호 ⟦⟦메모⟧⟧ 안의 글도 있습니다",
+    ]) {
+      const r = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} ${shown}`);
+      expect(r.results.at(-1)!.output).toEqual({ error: "cite_cell_address" });
+    }
+    expect(citations(t)).toBe(before);
+    // Written once, as the file has it: verified.
+    const once = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} 괄호 ⟦메모⟧ 안의 글도 있습니다`);
+    expect((once.results.at(-1)!.output as { status: string }).status).toBe("verified");
   });
 
-  it("a passage from the middle of a row, copied with its addresses, verifies at its own cell — the file's text stored", async () => {
-    // The same text in two cells of one row: the address says which. (Passages of 8 characters or more: the citation
-    // rule's floor.)
-    const { t, c, up, file } = await sheetFile([
-      [2, { A: "정도윤", F: "정시 전형 합격자 명단", G: "정시 전형 합격자 명단" }],
-    ]);
-    const g = await t.tools.check(file, "⟦G2⟧정시 전형 합격자 명단", undefined);
-    expect([g.status, g.passage, (g.locator as { range?: string } | null)?.range]).toEqual([
-      "verified",
-      "정시 전형 합격자 명단",
-      "G2",
-    ]);
-    const f2 = await t.tools.check(file, "⟦F2⟧정시 전형 합격자 명단", undefined);
-    expect((f2.locator as { range?: string } | null)?.range).toBe("F2");
-    // Starting mid-row (after the cell separator) — the address's digit does not make it a numeric edge.
-    const cited = await t.send(
-      t.f.cookies.owner,
-      c.id,
-      `/file-cite ${up.id} ⟦F2⟧정시 전형 합격자 명단 | ⟦G2⟧정시 전형 합격자 명단`,
-    );
-    expect((cited.results.at(-1)!.output as { status: string }).status).toBe("verified");
-    expect(lastSnippet(t)).toBe("정시 전형 합격자 명단 | 정시 전형 합격자 명단");
-  });
-
-  it("an address put inside a word is not taken out: '12⟦A1⟧34' does not verify against '1234', and nothing unverified is stored as matched", async () => {
+  it("a passage with addresses is refused and takes no number — forged, nested, another cell's or cut alike; a file other than XLSX has no addresses", async () => {
     const { t, c, up, file } = await sheetFile([[1, { A: "수학 과목 총점 1234점" }]]);
-    // An address only where file_read drew it, and whole: inside a word, nested, of another cell, or cut — never.
+    const before = citations(t);
     for (const forged of [
+      "⟦A1⟧수학 과목 총점 1234점",
       "수학 과목 총점 12⟦A1⟧34점",
       "수학 과목 총점 12⟦A⟦A1⟧1⟧34점",
       "⟦B1⟧수학 과목 총점 1234점",
-      "1⟧수학 과목 총점 1234점",
     ]) {
       expect((await t.tools.check(file, forged, undefined)).status).toBe("snippet_not_found");
       const cited = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} ${forged}`);
-      expect((cited.results.at(-1)!.output as { status: string }).status).not.toBe("verified");
+      expect(cited.results.at(-1)!.output, forged).toEqual({ error: "cite_cell_address" });
     }
-    // The passage with its real address verifies — as the file's own text.
-    const ok = await t.tools.check(file, "⟦A1⟧수학 과목 총점 1234점", undefined);
-    expect([ok.status, ok.passage]).toEqual(["verified", "수학 과목 총점 1234점"]);
+    expect(citations(t)).toBe(before);
+    // Without them: verified, stored as sent; the next number.
+    const ok = await t.send(t.f.cookies.owner, c.id, `/file-cite ${up.id} 수학 과목 총점 1234점`);
+    expect((ok.results.at(-1)!.output as { status: string; n: number }).status).toBe("verified");
+    expect(lastSnippet(t)).toBe("수학 과목 총점 1234점");
+    // A text file's ⟦A1⟧ is its own text: not found as usual, never refused for an address.
+    const txt = await t.upload(
+      t.f.cookies.owner,
+      c.id,
+      "메모.txt",
+      Buffer.from("메모의 첫 문장은 여기에 있습니다\n"),
+    );
+    await t.send(t.f.cookies.owner, c.id, "읽어 줘", [txt.id]);
+    const plain = await t.send(
+      t.f.cookies.owner,
+      c.id,
+      `/file-cite ${txt.id} ⟦A1⟧메모의 첫 문장은 여기에 있습니다`,
+    );
+    expect((plain.results.at(-1)!.output as { status: string }).status).toBe("snippet_not_found");
   });
 });
 
@@ -1559,10 +1600,16 @@ describe("C7 · a damaged package is refused, its tables resolved (the worker)",
     return r.ok ? "ok" : r.code;
   };
 
-  it("a part a relationship names is missing: another sheet, the shared strings, a sheet the workbook names", async () => {
+  it("a part a relationship names is missing: another sheet, the shared strings, the calculation chain, a chart, a sheet the workbook names", async () => {
     const base = fixture("fill-form.xlsx");
-    expect(await code(await variant(base, { "xl/worksheets/sheet4.xml": null }))).toBe("doc_file_invalid");
-    expect(await code(await variant(base, { "xl/sharedStrings.xml": null }))).toBe("doc_file_invalid");
+    for (const gone of [
+      "xl/worksheets/sheet4.xml",
+      "xl/sharedStrings.xml",
+      // Parts only a relationship names (no sheet, no string the sheet written needs).
+      "xl/calcChain.xml",
+      "xl/charts/chart1.xml",
+    ])
+      expect(await code(await variant(base, { [gone]: null })), gone).toBe("doc_file_invalid");
     const wb = (await text(base, "xl/workbook.xml")).replace('r:id="rId4"', 'r:id="rId99"');
     expect(await code(await variant(base, { "xl/workbook.xml": wb }))).toBe("doc_file_invalid");
   });
@@ -1627,6 +1674,160 @@ describe("C7 · a damaged package is refused, its tables resolved (the worker)",
     expect(r.ok, JSON.stringify(r.ok ? {} : r)).toBe(true);
   });
 
+  it("every sheet the workbook names is a sheet of its own kind: one at the styles, two sharing a relationship or a part — refused; a chart sheet — kept", async () => {
+    const base = fixture("fill-form.xlsx");
+    const wb = await text(base, "xl/workbook.xml");
+    const rels = await text(base, "xl/_rels/workbook.xml.rels");
+    const hidden = '<sheet name="숨김" sheetId="4" state="hidden" r:id="rId4"/>';
+    expect(wb).toContain(hidden);
+    for (const change of [
+      { "xl/workbook.xml": wb.replace(hidden, hidden.replace("rId4", "rId5")) },
+      { "xl/workbook.xml": wb.replace(hidden, hidden.replace("rId4", "rId3")) },
+      {
+        "xl/_rels/workbook.xml.rels": rels.replace(
+          'Target="worksheets/sheet4.xml"',
+          'Target="worksheets/sheet3.xml"',
+        ),
+      },
+    ])
+      expect(await code(await variant(base, change))).toBe("doc_file_invalid");
+    // A chart sheet is a sheet too: filled around, never written (it has no cells).
+    const charts = {
+      "xl/workbook.xml": wb.replace("</sheets>", '<sheet name="차트" sheetId="5" r:id="rId8"/></sheets>'),
+      "xl/_rels/workbook.xml.rels": rels.replace(
+        "</Relationships>",
+        '<Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>',
+      ),
+      "[Content_Types].xml": (await text(base, "[Content_Types].xml")).replace(
+        "</Types>",
+        '<Override PartName="/xl/chartsheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"/></Types>',
+      ),
+      "xl/chartsheets/sheet1.xml":
+        '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews></chartsheet>',
+    };
+    const withChart = await variant(base, charts);
+    expect(await code(withChart)).toBe("ok");
+    expect(await code(withChart, [{ sheet: 5, cells: [["A1", 1]] }])).toBe("doc_sheet_not_found");
+  });
+
+  it("a part's content type agrees with its name and with the relationship to it: a broken sheet declared an image, a sheet declared the styles, plain-XML shared strings — refused", async () => {
+    const base = fixture("fill-form.xlsx");
+    const types = await text(base, "[Content_Types].xml");
+    const sheet4 =
+      '<Override PartName="/xl/worksheets/sheet4.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>';
+    const sst =
+      '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>';
+    expect(types).toContain(sheet4);
+    expect(types).toContain(sst);
+    const broken = (await text(base, "xl/worksheets/sheet4.xml")).replace("</worksheet>", "");
+    for (const change of [
+      // The case review round 2 found: a sheet that is not XML, declared as a picture.
+      {
+        "[Content_Types].xml": types.replace(
+          sheet4,
+          sheet4.replace(/ContentType="[^"]*"/, 'ContentType="image/png"'),
+        ),
+        "xl/worksheets/sheet4.xml": broken,
+      },
+      {
+        "[Content_Types].xml": types.replace(
+          sheet4,
+          sheet4.replace(
+            /ContentType="[^"]*"/,
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"',
+          ),
+        ),
+      },
+      { "[Content_Types].xml": types.replace(sst, "") },
+      {
+        "[Content_Types].xml": types.replace(
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+          '<Default Extension="rels" ContentType="application/xml"/>',
+        ),
+      },
+      {
+        "[Content_Types].xml": types.replace(
+          "</Types>",
+          '<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-package.relationships+xml"/></Types>',
+        ),
+      },
+      // A part no relationship names, by its name XML, declared a picture — and broken.
+      {
+        "[Content_Types].xml": types.replace(
+          "</Types>",
+          '<Override PartName="/xl/notes/orphan.xml" ContentType="image/png"/></Types>',
+        ),
+        "xl/notes/orphan.xml": "<notes><unclosed></notes>",
+      },
+      // One relationship id twice in a relationships part.
+      {
+        "xl/_rels/workbook.xml.rels": (await text(base, "xl/_rels/workbook.xml.rels")).replace(
+          'Id="rId7"',
+          'Id="rId5"',
+        ),
+      },
+    ])
+      expect(await code(await variant(base, change))).toBe("doc_file_invalid");
+  });
+
+  it("part names are found without case, the same entry for checking and for reading; two entries alike but for case — refused", async () => {
+    const base = fixture("fill-form.xlsx");
+    const rels = await text(base, "xl/_rels/workbook.xml.rels");
+    const cased = await variant(base, {
+      "xl/_rels/workbook.xml.rels": rels.replace(
+        'Target="worksheets/sheet1.xml"',
+        'Target="Worksheets/Sheet1.xml"',
+      ),
+      "xl/worksheets/_rels/sheet2.xml.rels": (
+        await text(base, "xl/worksheets/_rels/sheet2.xml.rels")
+      ).replace('Target="../tables/table1.xml"', 'Target="../Tables/TABLE1.xml"'),
+    });
+    const r = await fillJob(
+      cased,
+      [
+        { sheet: 1, cells: [["AB2", "대소문자"]] },
+        { sheet: 2, cells: [["J1", "새 이름"]] },
+      ],
+      { overwrite: true },
+    );
+    if (!r.ok) throw new Error(r.code);
+    const out = await unzip(r.data);
+    expect([...out.keys()]).toEqual([...(await unzip(cased)).keys()]);
+    expect(
+      writtenCell(sheetView(out.get("xl/worksheets/sheet1.xml")!.toString("utf8")).cells.get("AB2")!)!.value,
+    ).toBe("대소문자");
+    expect(
+      skippedOf(r, [
+        ["AB2", 0],
+        ["J1", 0],
+      ]),
+    ).toEqual({ J1: "table_header" });
+    expect(await code(await variant(base, { "xl/Styles.xml": await text(base, "xl/styles.xml") }))).toBe(
+      "doc_file_invalid",
+    );
+  });
+
+  it("the sheet written names only shared strings that are there; a sheet not written is copied as it is (명세 v4)", async () => {
+    const base = fixture("fill-form.xlsx");
+    const sst = await text(base, "xl/sharedStrings.xml");
+    const items = sst.match(/<si>[\s\S]*?<\/si>/g)!;
+    expect(items).toHaveLength(72);
+    // 64 strings: sheet 1 names up to 63, sheets 2 and 3 more.
+    const short = await variant(base, {
+      "xl/sharedStrings.xml": sst.slice(0, sst.indexOf("<si>")) + items.slice(0, 64).join("") + "</sst>",
+    });
+    expect(await code(short)).toBe("ok");
+    expect(await code(short, [{ sheet: 2, cells: [["N2", 1]] }])).toBe("doc_file_invalid");
+    const sheet4 = await text(base, "xl/worksheets/sheet4.xml");
+    for (const cell of ['<c r="A1" t="s"><v>500</v></c>', '<c r="A1" t="s"><v>x</v></c>']) {
+      const named = await variant(base, {
+        "xl/worksheets/sheet4.xml": sheet4.replace('<c r="A1"><v>42</v></c>', cell),
+      });
+      expect(await code(named, [{ sheet: 4, cells: [["B1", 1]] }]), cell).toBe("doc_file_invalid");
+      expect(await code(named), cell).toBe("ok");
+    }
+  });
+
   it("a workbook doc_create made (ExcelJS) passes the same checks and is filled", async () => {
     const made = await inProcessDocRunner()({ kind: "xlsx", doc: DOC_FIXTURE, images: {} });
     if (!made.ok) throw new Error(made.code);
@@ -1658,10 +1859,18 @@ describe("C11 · the docs", () => {
     ])
       expect(fill, w).toContain(w);
     expect(fill).toContain("명세 C2의 예외");
+    // The structural checks' boundary (명세 v4 C7) and the measured runtime (review round 2 ⑩).
+    expect(fill).toContain("**검사는 구조까지다(명세 v4 C7).**");
+    expect(fill).toContain("**보지 않는 것(명세 v4, 사용자 확정):** 쓰지 않는 시트의 내용 오류");
+    expect(fill).toContain("운영 서버는 **node 22.22.0**으로 돈다");
+    expect(fill).toContain("**578–583MiB**");
+    expect(fill).toContain("node를 올리기 전에 최악 입력을 다시 잰다");
     const files = ops.slice(ops.indexOf("### 26.3"), ops.indexOf("### 26.4"));
     expect(files).toContain("⟦A2⟧김민준 | ⟦F2⟧정시");
     expect(files).toContain("파일 글의 `⟦`·`⟧`는 두 번 쓴다");
-    expect(files).toContain("`FileTools.check` **한 곳**");
+    expect(files).toContain("**인용은 칸의 글 그대로만 받는다(명세 v4).**");
+    expect(files).toContain("`cite_cell_address`");
+    expect(iso).toContain("**쓰지 않는 시트의 내용 오류는 보지 않는다**");
     for (const w of [
       "## 엑셀 칸 채우기 (#329)",
       "DOC_SHARED_FILES",
