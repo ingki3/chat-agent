@@ -54,13 +54,13 @@ import { checkUrl, type WebCode, type WebService } from "./service.js";
 export const WEB_IMAGE_CHECKS = {
   /** Bytes of a picture as fetched (worker.mjs `maxImageBytes`). */
   maxBytes: 5 * 1024 * 1024,
-  minSide: 48,
+  minSide: WEB_IMAGE_LIMITS.minSide,
   maxSide: 8192,
   maxPixels: 40_000_000,
   /** Long side ÷ short side at most. */
-  maxAspect: 8,
-  /** The stored copy's long side at most. */
-  outSide: 1600,
+  maxAspect: WEB_IMAGE_LIMITS.maxAspect,
+  /** The stored copy's long side at most (the screen boxes pictures by these sizes, #332). */
+  outSide: WEB_IMAGE_LIMITS.storedMaxSide,
   /** The stored copy's bytes at most (ffmpeg's `-fs` stops it a little over; checked again after). */
   outBytes: 5 * 1024 * 1024,
   decodeTimeoutMs: 15_000,
@@ -166,8 +166,15 @@ export type ImageDecoder = {
 /** The output kind of an input kind: a photo stays JPEG; PNG and WebP (transparency) become PNG. */
 export const outputKind = (k: ImageKind): "png" | "jpg" => (k === "jpg" ? "jpg" : "png");
 
-/** A PNG of one colour, `w`×`h` (RGB, no metadata) — the readiness check's input and the e2e fixture's picture. */
-export function solidPng(w: number, h: number, rgb: [number, number, number]): Buffer {
+/**
+ * A PNG of `w`×`h` (RGB, no metadata), each pixel the colour `paint(x, y)` gives — the readiness check's input (one
+ * colour, `solidPng`) and the e2e fixture's pictures (coloured bands, #332).
+ */
+export function paintedPng(
+  w: number,
+  h: number,
+  paint: (x: number, y: number) => readonly [number, number, number],
+): Buffer {
   const chunk = (type: string, data: Buffer) => {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(data.length);
@@ -181,15 +188,19 @@ export function solidPng(w: number, h: number, rgb: [number, number, number]): B
   ihdr.writeUInt32BE(h, 4);
   ihdr[8] = 8; // bit depth
   ihdr[9] = 2; // RGB
-  const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(w * 3)]);
-  for (let x = 0; x < w; x++) row.set(rgb, 1 + x * 3);
-  const raw = Buffer.concat(Array.from({ length: h }, () => row));
+  const raw = Buffer.alloc(h * (1 + w * 3)); // each row: filter type 0 (none), then its pixels
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set(paint(x, y), y * (1 + w * 3) + 1 + x * 3);
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", ihdr),
     chunk("IDAT", zlib.deflateSync(raw)),
     chunk("IEND", Buffer.alloc(0)),
   ]);
+}
+
+/** A PNG of one colour, `w`×`h` — the readiness check's input (the same bytes as before `paintedPng`, #332). */
+export function solidPng(w: number, h: number, rgb: readonly [number, number, number]): Buffer {
+  return paintedPng(w, h, () => rgb);
 }
 
 /** The ffmpeg run of one decode (exported for tests): `in/in.<ext>` → `out/out.<ext>`, nothing else. */

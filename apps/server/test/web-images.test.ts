@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,10 +28,13 @@ import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, releaseGate, typedText, type FakeStep } from "../src/runtime/fake.js";
 import {
   CITATION_SCENARIOS,
+  fixtureImages,
   fixtureWebWorker,
   IMAGE_PAGE,
   IMAGE_QUESTION,
+  SHAPE_PAGES,
 } from "../src/runtime/fake-citations.js";
+import { FIXTURE_PICTURES } from "../src/runtime/fixture-pictures.js";
 import { missingUnits } from "../src/citations/checker.js";
 import { speechTools } from "../src/media/speech-audio.js";
 import { knownSecrets, scrubKnown, scrubKnownDeep } from "../src/secrets/known.js";
@@ -265,6 +269,32 @@ describe("checks of a fetched picture (#307)", () => {
       code: "web_bad_content",
     });
     expect(checkOutput(solidPng(1600, 900, [0, 0, 0]), "png")).toMatchObject({ ok: true });
+  });
+
+  it("#332: the readiness check's PNG keeps its bytes (paintedPng); the e2e's coloured pictures are sound stored sizes", () => {
+    const sha = (b: Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+    // Pinned before `solidPng` became `paintedPng` with one colour: the decoder's readiness input is unchanged.
+    expect(sha(solidPng(64, 48, [40, 120, 200]))).toBe(
+      "7d35df7e568a7e9d984ea79e34802900915427bebb7baaefcb924070d8efb030",
+    );
+    expect(sha(solidPng(320, 200, [70, 140, 90]))).toBe(
+      "f82bdfe5d55d15e271ab02eef29d94957e336aa5a8051d124a3313718925122f",
+    );
+    expect(sha(solidPng(3, 2, [1, 2, 3]))).toBe(
+      "af69f659d6aff8fc321109f3652203c69f91bedf2561e0d10f26bb665554c224",
+    );
+    // The FakeRuntime's pictures (e2e): what the server would store, at their sizes, each page its own.
+    const pictured = [
+      [IMAGE_PAGE, FIXTURE_PICTURES.seongsan],
+      [SHAPE_PAGES[0]!, FIXTURE_PICTURES.tall],
+      [SHAPE_PAGES[1]!, FIXTURE_PICTURES.narrow],
+      [SHAPE_PAGES[2]!, FIXTURE_PICTURES.wide],
+    ] as const;
+    expect(fixtureImages().size).toBe(pictured.length);
+    for (const [page, p] of pictured) {
+      const png = fixtureImages().get(page.image!.url)!;
+      expect(checkOutput(png, "png"), page.url).toMatchObject({ ok: true, width: p.width, height: p.height });
+    }
   });
 
   it("the decode runs sandboxed: no network, its own folders only, time, memory and output limits", () => {

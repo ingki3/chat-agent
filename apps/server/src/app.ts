@@ -65,7 +65,7 @@ import { McpService, type McpServiceOptions } from "./mcp/service.js";
 import { mcpOptionsFromConfig, registerSkillRoutes } from "./mcp/routes.js";
 import { SourceStore } from "./web/sources.js";
 import { CitationStore } from "./citations/store.js";
-import { FIXTURE_IMAGES, fixtureWebWorker } from "./runtime/fake-citations.js";
+import { fixtureImages, fixtureWebWorker } from "./runtime/fake-citations.js";
 import { sandboxedWorker } from "./web/service.js";
 import { ArtifactStore } from "./artifacts/store.js";
 import { registerArtifactRoutes, type AppPage } from "./artifacts/routes.js";
@@ -1210,8 +1210,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
             (config.env === "test"
               ? () => undefined
               : config.fakeRuntime
-                ? // Only the fixture's registered synthetic pictures (fixture-citations `FIXTURE_IMAGES`).
-                  () => fixtureImageDecoder(FIXTURE_IMAGES.values())
+                ? // Only the fixture's registered synthetic pictures (fake-citations `fixtureImages`).
+                  () => fixtureImageDecoder(fixtureImages().values())
                 : () => sandboxedImageDecoder({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg })),
           ...(opts.webImagesNow ? { now: opts.webImagesNow } : {}),
         },
