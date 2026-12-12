@@ -55,7 +55,8 @@ export const WEB_CODES = [
   "web_image_none",
   "web_image_limit",
   "web_image_file_limit",
-  "web_image_not_requested",
+  // #328: the turn's user message refuses pictures (before #328 `web_image_not_requested`).
+  "web_image_refused",
 ] as const;
 export type WebCode = (typeof WEB_CODES)[number];
 const KNOWN = new Set<string>(WEB_CODES);
