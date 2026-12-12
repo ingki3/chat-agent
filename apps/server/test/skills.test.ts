@@ -582,6 +582,8 @@ describe("per-user skills (FR-1.6, #21)", () => {
       "memory_list",
       "memory_propose",
       "doc_create",
+      // 올린 엑셀 칸 채우기 (#329): offered with doc_create.
+      "xlsx_fill",
       // File tools (#48): everyone's, on their own conversation's uploads.
       "file_list",
       "file_read",

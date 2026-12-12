@@ -159,7 +159,7 @@ export function docInputProblem(doc: DocContent): "doc_bad_input" | "doc_too_lar
   return undefined;
 }
 
-/** Outcome codes of `doc_create` (shown to the model as `{ error }`, logged as `docCode`). */
+/** Outcome codes of `doc_create` and `xlsx_fill` (shown to the model as `{ error }`, logged as `docCode`). */
 export const DOC_CODES = [
   "doc_not_allowed",
   "doc_bad_input",
@@ -177,5 +177,156 @@ export const DOC_CODES = [
   "doc_limit",
   "doc_busy",
   "doc_unavailable",
+  // xlsx_fill (#329): the input workbook.
+  "doc_file_not_found",
+  "doc_file_unsupported",
+  "doc_file_encrypted",
+  "doc_file_invalid",
+  "doc_file_too_large",
+  "doc_sheet_not_found",
 ] as const;
 export type DocCode = (typeof DOC_CODES)[number];
+
+// ---- xlsx_fill (#329) ------------------------------------------------------------------------------------------
+
+/**
+ * Filling chosen cells of an Excel workbook of the conversation (#329): the agent names cells — a list, or blocks (a
+ * start cell and a table of values) — and gets a NEW conversation file in which only those cells changed. Bounds of
+ * one call; the MCP request itself is at most 1 MB (packages/mcp-tools MAX_BODY_BYTES), so many cells fit only with
+ * short values. The document worker keeps the same numbers (apps/server/docgen/xlsx-fill.mjs `FILL_LIMITS`, tested).
+ */
+export const XLSX_FILL_LIMITS = {
+  /** The workbook as stored (zipped). */
+  fileBytes: 10 * 1024 * 1024,
+  /** All entries of the package together once unzipped (one entry included). */
+  unzippedBytes: 100 * 1024 * 1024,
+  /** Entries of the package. */
+  entries: 5_000,
+  /** Unzipped / zipped of an entry above 1 MiB (an ordinary XML part is about 10:1). */
+  ratio: 400,
+  /** Cells written by one call: listed cells and block values together (a block's `null` is not a cell). */
+  cells: 20_000,
+  /** Values of all blocks of one call, `null` included, before they are expanded. */
+  blockEntries: 100_000,
+  /** Sheets one call names. */
+  sheets: 50,
+  /** One value, and all text values together (as `doc_create`'s table cells). */
+  valueChars: DOC_LIMITS.cellChars,
+  totalChars: DOC_LIMITS.totalChars,
+} as const;
+
+/** Excel's last column (XFD) and row. */
+export const XLSX_MAX_COLUMN = 16_384;
+export const XLSX_MAX_ROW = 1_048_576;
+
+/** Why a designated cell was not written (C3): always for the first three, without `overwrite` for the last. */
+export const XLSX_SKIP_REASONS = ["formula", "merged", "table_header", "has_value"] as const;
+export type XlsxSkipReason = (typeof XLSX_SKIP_REASONS)[number];
+
+/** A cell's address as the tool takes it: column letters and a row number (`AB12`) — no `$`, no sheet. */
+export const XLSX_CELL_REF = /^([A-Z]{1,3})([1-9][0-9]{0,6})$/;
+
+/** Row and column (1-based) of an address inside Excel's grid; undefined otherwise. */
+export function parseCellRef(ref: string): { row: number; col: number } | undefined {
+  const m = XLSX_CELL_REF.exec(ref);
+  if (!m) return undefined;
+  let col = 0;
+  for (const ch of m[1]!) col = col * 26 + (ch.charCodeAt(0) - 64);
+  const row = Number(m[2]);
+  return col <= XLSX_MAX_COLUMN && row <= XLSX_MAX_ROW ? { row, col } : undefined;
+}
+
+/** The address of a 1-based row and column (`2, 28` → `AB2`). */
+export function cellRef(row: number, col: number): string {
+  let s = "";
+  for (let x = col; x > 0; x = Math.floor((x - 1) / 26)) s = String.fromCharCode(65 + ((x - 1) % 26)) + s;
+  return `${s}${row}`;
+}
+
+/**
+ * A value to write: a number (a numeric cell) or text (always a text cell — never a formula, whatever it starts
+ * with). XML-safe characters only, as every document text; an empty string is no value (a block leaves a cell out
+ * with `null`).
+ */
+export const XlsxValue = z.union([
+  z.string().min(1).max(XLSX_FILL_LIMITS.valueChars).regex(TEXT),
+  z.number().finite(),
+]);
+export type XlsxValue = z.infer<typeof XlsxValue>;
+
+/** One designated cell after expansion: the sheet's place in the workbook (`sheet-<n>`), row, column and value. */
+export type XlsxTarget = { sheetNo: number; row: number; col: number; value: XlsxValue };
+
+/** A call's sheets as the tool takes them (packages/mcp-tools `XLSX_FILL_TOOL`): cells, blocks or both. */
+export type XlsxFillSheet = {
+  sheet: string;
+  cells?: { cell: string; value: XlsxValue }[] | undefined;
+  blocks?: { start: string; rows: (XlsxValue | null)[][] }[] | undefined;
+};
+
+/**
+ * The designated cells of a call (C13): each sheet's listed cells in order, then its blocks expanded row by row from
+ * their start cell (`null` leaves a cell out; rows may differ in length). One list, whatever the input form — the
+ * same checks and the same file follow. The code when the call is not acceptable: `doc_bad_input` (a sheet named
+ * twice or with nothing, an address outside the grid, a cell named twice), `doc_too_large` (over the limits).
+ */
+export function expandXlsxFill(
+  sheets: readonly XlsxFillSheet[],
+): { targets: XlsxTarget[] } | { problem: "doc_bad_input" | "doc_too_large" } {
+  const targets: XlsxTarget[] = [];
+  const seenSheets = new Set<number>();
+  const seen = new Set<string>();
+  let entries = 0;
+  let chars = 0;
+  const add = (sheetNo: number, row: number, col: number, value: XlsxValue): boolean => {
+    const key = `${sheetNo}:${row}:${col}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    targets.push({ sheetNo, row, col, value });
+    if (typeof value === "string") chars += value.length;
+    return true;
+  };
+  for (const s of sheets) {
+    const m = /^sheet-([1-9][0-9]{0,4})$/.exec(s.sheet);
+    if (!m) return { problem: "doc_bad_input" };
+    const sheetNo = Number(m[1]);
+    if (seenSheets.has(sheetNo) || (!s.cells?.length && !s.blocks?.length))
+      return { problem: "doc_bad_input" };
+    seenSheets.add(sheetNo);
+    for (const c of s.cells ?? []) {
+      const at = parseCellRef(c.cell);
+      if (!at || !add(sheetNo, at.row, at.col, c.value)) return { problem: "doc_bad_input" };
+    }
+    for (const b of s.blocks ?? []) {
+      const at = parseCellRef(b.start);
+      if (!at) return { problem: "doc_bad_input" };
+      for (const [i, values] of b.rows.entries()) {
+        entries += values.length;
+        if (entries > XLSX_FILL_LIMITS.blockEntries) return { problem: "doc_too_large" };
+        for (const [j, value] of values.entries()) {
+          if (value === null) continue;
+          const row = at.row + i;
+          const col = at.col + j;
+          if (row > XLSX_MAX_ROW || col > XLSX_MAX_COLUMN || !add(sheetNo, row, col, value))
+            return { problem: "doc_bad_input" };
+        }
+      }
+    }
+    if (targets.length > XLSX_FILL_LIMITS.cells) return { problem: "doc_too_large" };
+  }
+  if (!targets.length) return { problem: "doc_bad_input" };
+  if (chars > XLSX_FILL_LIMITS.totalChars) return { problem: "doc_too_large" };
+  return { targets };
+}
+
+/** Fixed words the model gets with a refusal of the input workbook (C7, D8): what to ask the user for. */
+export const XLSX_FILL_HINTS: Partial<Record<DocCode, string>> = {
+  doc_file_encrypted:
+    "암호가 걸린 엑셀 파일이라 열 수 없어요. 엑셀에서 암호를 푼 뒤 다시 올려 달라고 안내하세요.",
+  doc_file_unsupported:
+    "칸을 채울 수 있는 파일은 매크로가 없는 표준 엑셀 통합 문서(.xlsx)뿐이에요. 엑셀에서 'Excel 통합 문서(*.xlsx)'로 다시 저장해 올려 달라고 안내하세요.",
+  doc_file_too_large:
+    "파일이 너무 커요(압축 10MB, 풀었을 때 100MB, 내부 항목 5,000개까지). 필요한 시트만 남긴 파일을 올려 달라고 안내하세요.",
+  doc_file_invalid:
+    "파일이 손상됐거나 읽을 수 없는 구조예요. 엑셀에서 열어 다시 저장한 뒤 올려 달라고 안내하세요.",
+};

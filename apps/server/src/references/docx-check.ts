@@ -67,6 +67,15 @@ export async function readParts(buf: Buffer): Promise<XmlPart[] | undefined> {
 export const partsHoldSecret = (parts: readonly XmlPart[]): boolean =>
   parts.some((p) => hit(p.xml) || hit(p.text) || p.attrs.some(hit));
 
+/**
+ * One XML fragment checked the same three ways as a part (raw, as text — tags removed, entities decoded — and its
+ * attribute values), synchronously against the registry as it is now: the cells `xlsx_fill` wrote (#329, C8).
+ */
+export function xmlHoldsSecret(xml: string): boolean {
+  const attrs = [...xml.matchAll(/=\s*"([^"]*)"|=\s*'([^']*)'/g)].map((m) => decode(m[1] ?? m[2] ?? ""));
+  return hit(xml) || hit(decode(xml.replace(/<[^>]*>/g, ""))) || attrs.some(hit);
+}
+
 /** The registry's state: a new object whenever a value is registered or removed (the compiled matcher). */
 export const registryState = () => knownSecrets.matcher();
 

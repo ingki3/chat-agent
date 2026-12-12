@@ -23,6 +23,7 @@ import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import {
+  DOC_SHARED_FILES,
   DOC_WORKER_DIR,
   docLibraries,
   docRunOptions,
@@ -337,14 +338,16 @@ describe("generated files open with the title, table and paragraph (#49 fixture 
 });
 
 describe("the sandboxed worker (#42)", () => {
-  it("reads only its folder, the pinned packages and the font; writes nothing; no network; one env flag", () => {
+  it("reads only its folder, the extractor's ZIP reader, the pinned packages and the font; writes nothing; no network; one env flag", () => {
     const o = docRunOptions({ kind: "pdf", doc: DOC_FIXTURE, images: {} }, "/usr/local/bin/node");
     expect(o.read).toEqual([]);
     expect(o.write).toEqual([]);
     expect(o.network).toBe("none");
     expect(o.env).toEqual({ AGENTLEE_DOC_WORKER: "1" });
     expect(o.trusted![0]).toBe(DOC_WORKER_DIR);
-    for (const p of o.trusted!.slice(1)) expect(p).toMatch(/node_modules/);
+    // The extractor's ZIP reader (#329 xlsx_fill): those two program files of its folder, nothing else of it.
+    expect(o.trusted!.slice(1, 3)).toEqual(DOC_SHARED_FILES);
+    for (const p of o.trusted!.slice(3)) expect(p).toMatch(/node_modules/);
     const job = JSON.parse(o.stdin!) as { modules: Record<string, string>; fonts: Record<string, string> };
     expect(Object.keys(job.modules).sort()).toEqual([
       "docx",

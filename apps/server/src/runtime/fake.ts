@@ -19,6 +19,7 @@ import {
 } from "./fake-citations.js";
 import { messageText, renderPriorContext, SUMMARY_MARKER } from "./context.js";
 import { docScenario } from "./fake-docs.js";
+import { xlsxFillScenario } from "./fake-xlsx.js";
 import { pythonScenario, type PythonScenario } from "./fake-python.js";
 import { FILE_SCENARIOS, type FileScenarioName } from "./fake-files.js";
 import { readReferences, switchSteps, type ReadReferences } from "./fake-switch.js";
@@ -82,6 +83,9 @@ import {
  *   /doc <kind> [<fileId>]   "이 내용을 <kind> 보고서로" (#49): real calls of `doc_create` (the report of
  *                     `fake-docs.ts`, with the picture `fileId` when given) and `artifact_create` (a `document`
  *                     artifact of that file); kind docx|xlsx|pptx|pdf, or hwp for the refusal
+ *   /xlsx-fill        "이 엑셀의 AB~BC 열을 채워 줘" (#329): real calls of `file_list` and ONE `xlsx_fill` — a block of
+ *                     135 × 28 values (AB2:BC136 of the conversation's first upload, `fake-xlsx.ts`) — and an answer
+ *                     quoting how many cells it wrote
  *   /python <scenario> [<fileId>]   a real call of our `python_run` (#47) with the fixed code of `fake-python.ts`
  *                     (sum — of the given CSV, writing 합계.csv —, loop, net) and a short answer
  *   /audio <fileId> [nodiarize]   a real call of our `audio_transcribe` (#173) on that audio file, and a short answer
@@ -140,6 +144,18 @@ export type FakeStep =
   | { release: string };
 
 export type FakeScript = (input: TurnInput, memory: string[]) => FakeStep[];
+
+/** A finite number at `$<i>.<path>` of this turn's call outputs (`textRefs`), or undefined. */
+function numberAt(ref: string, outputs: (i: string) => unknown): number | undefined {
+  const m = /^\$([\w-]+)\.([\w.]+)$/.exec(ref);
+  if (!m) return undefined;
+  let v: unknown = outputs(m[1]!);
+  for (const k of m[2]!.split(".")) {
+    if (!v || typeof v !== "object") return undefined;
+    v = (v as Record<string, unknown>)[k];
+  }
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
 
 /**
  * The connection test prompt (#17), answered like a real runtime would: our tool, the verification skill (its
@@ -568,6 +584,14 @@ export const defaultScript: FakeScript = (input, memory) => {
       { text: sc.answer },
     ];
   }
+  if (t === "/xlsx-fill") {
+    const sc = xlsxFillScenario();
+    return [
+      { text: "엑셀 칸을 채울게요. " },
+      ...sc.calls.map((c) => ({ call: c.tool, input: c.input })),
+      { textRefs: sc.answer },
+    ];
+  }
   const py = /^\/python\s+(sum|loop|net)(?:\s+(\S+))?$/.exec(t);
   if (py) {
     const sc = pythonScenario(py[1] as PythonScenario, py[2]);
@@ -916,7 +940,10 @@ export class FakeRuntime implements RuntimeAdapter {
             } else if ("textRefs" in step) {
               const text = step.textRefs.replace(/\{\{(\$[\w-]+\.[\w.]+)\}\}/g, (m, ref: string) => {
                 const v = resolveRefs(ref, (i) => outputs[Number(i)]);
-                return typeof v === "string" && v !== ref ? v : m;
+                if (typeof v === "string" && v !== ref) return v;
+                // A count the tool answered (#329: how many cells xlsx_fill wrote).
+                const n = numberAt(ref, (i) => outputs[Number(i)]);
+                return n === undefined ? m : String(n);
               });
               raw += text;
               reply.text = raw.trim();

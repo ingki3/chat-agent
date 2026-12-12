@@ -197,8 +197,76 @@ type Result = { ok: true; output: unknown } | { ok: false; code: string };
 const clean = (r: Result): Result =>
   r.ok ? { ok: true, output: scrubKnownDeep(r.output, { tail: false }) } : r;
 
-/** One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. */
-type Part = { seq: number; sub: number; locator: FileLocator; sheetNo: number | undefined; text: string };
+/**
+ * One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. `labels`: an
+ * XLSX row's cell addresses, each shown right before its cell's text (`[offset in text, "⟦B2⟧"]`, #329 C12).
+ */
+type Part = {
+  seq: number;
+  sub: number;
+  locator: FileLocator;
+  sheetNo: number | undefined;
+  text: string;
+  labels?: [number, string][] | undefined;
+};
+
+/** A cell address as `file_read` shows it before an XLSX cell's text (#329, C12) — not file text. */
+export const cellLabel = (ref: string) => `⟦${ref}⟧`;
+const CELL_REF = /^[A-Z]{1,3}[1-9][0-9]{0,6}$/;
+const CELL_LABELS = /⟦[A-Z]{1,3}[1-9][0-9]{0,6}⟧ ?/g;
+
+/**
+ * A passage of an XLSX file with the cell addresses `file_read` showed taken out (C12): they are not the file's text,
+ * so a snippet copied with them is checked — and stored — as the text it is. Other kinds unchanged.
+ */
+export const withoutCellLabels = (f: Pick<FileRow, "kind">, snippet: string): string =>
+  f.kind === "xlsx" ? snippet.replace(CELL_LABELS, "") : snippet;
+
+/**
+ * The cell addresses of an XLSX row, from its stored marks (the extractor's `range` of each cell, #48): none for any
+ * other unit, for a row whose marks a secret's removal cost (`approximate`), or for a mark that is not a plain address.
+ * Shown when the row is read — the stored text, search and citations stay as they are, and files already extracted
+ * get them too.
+ */
+function cellLabels(seg: SegmentRow, loc: StoredLoc): [number, string][] | undefined {
+  if (loc.kind !== "cell_range" || loc.sheetNo === undefined || seg.approximate) return undefined;
+  const out: [number, string][] = [];
+  for (const [s, , f] of marksOf(seg))
+    if (typeof f.range === "string" && CELL_REF.test(f.range) && s >= 0 && s < seg.text.length)
+      out.push([s, cellLabel(f.range)]);
+  return out.length ? out.sort((a, b) => a[0] - b[0]) : undefined;
+}
+
+/** The text of `p` from `from` to `to` as shown: each cell's address right before its text. */
+function shownText(p: Part, from: number, to: number): string {
+  if (!p.labels) return p.text.slice(from, to);
+  let out = "";
+  let at = from;
+  for (const [s, label] of p.labels) {
+    if (s < from || s >= to) continue;
+    out += p.text.slice(at, s) + label;
+    at = s;
+  }
+  return out + p.text.slice(at, to);
+}
+
+/**
+ * How far `p` can be shown from `offset` within `room` characters, its addresses counted (they are part of what the
+ * model gets — `READ_CHARS` bounds the output, not only the file's text): the end in the stored text.
+ */
+function shownEnd(p: Part, offset: number, room: number): number {
+  let budget = room;
+  let at = offset;
+  for (const [s, label] of p.labels ?? []) {
+    if (s < offset) continue;
+    if (s - at >= budget) return at + budget;
+    budget -= s - at;
+    at = s;
+    if (label.length > budget) return at;
+    budget -= label.length;
+  }
+  return Math.min(p.text.length, at + budget);
+}
 /** `file_read`'s cursor: `<seq>.<sub>.<offset>` — the part and the character inside it to go on from. */
 const CURSOR = /^(\d{1,9})\.(\d{1,6})\.(\d{1,9})$/;
 
@@ -365,6 +433,7 @@ export class FileTools {
           locator: segmentLocator(f, seg),
           sheetNo: loc.sheetNo,
           text: seg.text,
+          labels: cellLabels(seg, loc),
         });
     }
     // Resume after the cursor: earlier parts skipped, the cursor's part from its offset.
@@ -380,11 +449,16 @@ export class FileTools {
         next = { cursor: `${p.seq}.${p.sub}.${offset}` };
         break;
       }
-      let end = Math.min(p.text.length, offset + room);
+      let end = shownEnd(p, offset, room);
       // Never half a surrogate pair.
       if (end < p.text.length && end > offset && /[\uD800-\uDBFF]/.test(p.text[end - 1]!)) end--;
+      if (end === offset && offset < p.text.length) {
+        // Not even its next address fits in what is left: this part starts the next call.
+        next = { cursor: `${p.seq}.${p.sub}.${offset}` };
+        break;
+      }
       shown.push({ ...p, offset, end });
-      used += end - offset;
+      used += shownText(p, offset, end).length;
       if (end < p.text.length) {
         next = { cursor: `${p.seq}.${p.sub}.${end}` };
         break;
@@ -415,7 +489,7 @@ export class FileTools {
                 // The sheet's own name only here, inside the block.
                 const head = own === model ? own : `${model} — ${p.locator.sheet}`;
                 const cont = p.offset > 0 ? ` (계속, ${p.offset}자부터)` : "";
-                return `[${head}${cont}]\n${p.text.slice(p.offset, p.end)}`;
+                return `[${head}${cont}]\n${shownText(p, p.offset, p.end)}`;
               })
               .join("\n\n") || "(no text in this range)",
         }),
@@ -513,7 +587,7 @@ export class FileTools {
    * or none when its place was lost to a secret's removal (never a wrong one, review #107).
    */
   async check(f: FileRow, snippet: string, page: number | undefined): Promise<CheckResult> {
-    return this.match(f, await this.ready(f), snippet, page);
+    return this.match(f, await this.ready(f), withoutCellLabels(f, snippet), page);
   }
 
   /**
@@ -542,7 +616,7 @@ export class FileTools {
     const at = input.locator;
     if (!at || !input.unitHash || at.fileId !== file.id || at.fileRevision !== file.sha256) return no;
     // The row's whole passage (as stored, already scrubbed — again with the secrets known now); never cut.
-    const snippet = scrubKnown(input.snippet);
+    const snippet = scrubKnown(withoutCellLabels(file, input.snippet));
     for (const seg of this.extracts.segments(file.id)) {
       if (!sameUnitAddress(unitAddressOf(file, seg), at) || unitHashOf(seg) !== input.unitHash) continue;
       // The unit is byte for byte (text and marks) the one verified: the passage found in it is at the row's place.
