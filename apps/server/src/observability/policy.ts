@@ -311,8 +311,17 @@ export const isFileCode = member(FILE_CODES);
 /** Extraction outcomes (#48): `extract_ok` or one of the fixed `EXTRACT_CODES`. */
 export const EXTRACT_LOG_CODES = set(["extract_ok", ...EXTRACT_CODES]);
 export const isExtractCode = member(EXTRACT_LOG_CODES);
-/** File tool outcomes (#48): why a call did not succeed, or the status of a `file_cite`. */
-export const FILE_TOOL_CODES = set(["file_not_allowed", "file_not_found", "file_bad_input", ...CITE_CODES]);
+/**
+ * File tool outcomes (#48): why a call did not succeed, or the status of a `file_cite` — `cite_cell_address`: an XLSX
+ * passage holding a cell address the file tools drew (#329 C12).
+ */
+export const FILE_TOOL_CODES = set([
+  "file_not_allowed",
+  "file_not_found",
+  "file_bad_input",
+  "cite_cell_address",
+  ...CITE_CODES,
+]);
 export const isFileToolCode = member(FILE_TOOL_CODES);
 
 /** Backup outcomes (#37, backup/backup.ts `BACKUP_CODES` — a test keeps the two equal). */
