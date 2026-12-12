@@ -58,7 +58,7 @@ import {
   type ArtifactKind,
   type ScheduleProposalToolOutput,
 } from "@agentlee/shared";
-import { DOC_CREATE_TOOL, DOC_TOOLS } from "@agentlee/mcp-tools/docgen";
+import { DOC_CREATE_TOOL, DOC_TOOLS, XLSX_FILL_TOOL } from "@agentlee/mcp-tools/docgen";
 import type { DocGenService } from "../docgen/service.js";
 import { PYTHON_RUN_TOOL, PYTHON_TOOLS, type PythonToolInfo } from "@agentlee/mcp-tools/python";
 import { PYTHON_SKILL } from "@agentlee/shared";
@@ -78,7 +78,7 @@ import {
   FILE_SEARCH_TOOL,
   FILE_TOOLS,
 } from "@agentlee/mcp-tools/files";
-import type { FileTools } from "../files/text.js";
+import { hasDisplayMarks, type FileTools } from "../files/text.js";
 import { CiteRefused, type CitationStore } from "../citations/store.js";
 import { ArtifactError, type ArtifactBody, type ArtifactStore } from "../artifacts/store.js";
 import type { ServerToolInfo } from "@agentlee/mcp-tools";
@@ -1550,8 +1550,9 @@ export class McpService {
           // What the model gets, masked once more right before it goes (secrets registered meanwhile).
           return { ok: true, output: scrubKnownDeep(r.output, { tail: false }) };
         }
-        if (name === DOC_CREATE_TOOL.name) {
-          const r = await this.callDocTool(input, scope);
+        if (name === DOC_CREATE_TOOL.name || name === XLSX_FILL_TOOL.name) {
+          const fill = name === XLSX_FILL_TOOL.name;
+          const r = await this.callDocTool(input, scope, fill);
           logEvent(this.opts.log, r.ok ? "info" : "warn", "doc.finished", {
             userId: scope.userId,
             conversationId: scope.conversationId,
@@ -1559,9 +1560,9 @@ export class McpService {
             tool: name,
             status: r.ok ? "ok" : "error",
             durationMs: now() - t0,
-            // The fixed outcome and the format only: never the title, the blocks or the file name.
+            // The fixed outcome and the format only: never the title, the blocks, the cells, the values or a file name.
             docCode: r.ok ? "doc_ok" : r.code,
-            ...(typeof input.kind === "string" ? { docKind: input.kind } : {}),
+            ...(fill ? { docKind: "xlsx" } : typeof input.kind === "string" ? { docKind: input.kind } : {}),
           });
           return r;
         }
@@ -1719,14 +1720,24 @@ export class McpService {
   }
 
   /**
-   * `doc_create` (#49): active user, then a process slot like a skill (the document is made by a sandboxed worker),
-   * then the service — which checks the input, writes only into the token's own conversation after checking that
-   * the token's user owns it, and links the file to the run's reply. Content is never logged.
+   * `doc_create` (#49) and `xlsx_fill` (#329): active user, then a process slot like a skill (the file is made by a
+   * sandboxed worker), then the service — which checks the input, reads only a file the run may read (`xlsx_fill`),
+   * writes only into the token's own conversation after checking that the token's user owns it, and links the file to
+   * the run's reply. Content is never logged.
    */
-  private async callDocTool(input: Record<string, unknown>, scope: ToolScope): Promise<SkillResult> {
+  private async callDocTool(
+    input: Record<string, unknown>,
+    scope: ToolScope,
+    fill = false,
+  ): Promise<SkillResult> {
     const docs = this.opts.docs;
     if (!docs || !this.users.byId(scope.userId)?.active) return { ok: false, code: "doc_not_allowed" };
-    return (await this.withSlot(scope, () => docs.create(scope, input))) ?? { ok: false, code: "doc_busy" };
+    return (
+      (await this.withSlot(scope, () => (fill ? docs.fill(scope, input) : docs.create(scope, input)))) ?? {
+        ok: false,
+        code: "doc_busy",
+      }
+    );
   }
 
   /**
@@ -1841,6 +1852,11 @@ export class McpService {
     const file = files.tools.fileFor(scope, d.fileId!);
     // Looked for before the citation is numbered (an extraction still running is waited for, bounded).
     const found = file ? await files.tools.check(file, d.snippet!, d.page) : undefined;
+    // What the file tools draw for an XLSX file — a cell address `⟦B2⟧`, a ⟦ ⟧ of the file doubled (#329 C12) — is not
+    // the file's text: a passage holding it that the file does not have as sent is refused and nothing is registered,
+    // so the model cites the cell's own text. Every other passage is checked and stored as before.
+    if (file && found?.status === "snippet_not_found" && hasDisplayMarks(file, d.snippet!))
+      return { ok: false, code: "cite_cell_address" };
     try {
       const r = files.citations.citeFile(
         scope,

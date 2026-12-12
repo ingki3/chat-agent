@@ -65,7 +65,7 @@ import { McpService, type McpServiceOptions } from "./mcp/service.js";
 import { mcpOptionsFromConfig, registerSkillRoutes } from "./mcp/routes.js";
 import { SourceStore } from "./web/sources.js";
 import { CitationStore } from "./citations/store.js";
-import { FIXTURE_IMAGES, fixtureWebWorker } from "./runtime/fake-citations.js";
+import { fixtureImages, fixtureWebWorker } from "./runtime/fake-citations.js";
 import { sandboxedWorker } from "./web/service.js";
 import { ArtifactStore } from "./artifacts/store.js";
 import { registerArtifactRoutes, type AppPage } from "./artifacts/routes.js";
@@ -948,13 +948,16 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
             config.dataDir,
             () => sameUidUse("docgen"),
           ));
-    // Every document worker run (doc_create and the reference export) takes one of the same slots.
+    // Every document worker run (doc_create, xlsx_fill and the reference export) takes one of the same slots.
     const docSlots = new DocSlots(docRunner);
+    // xlsx_fill (#329) reads a workbook the run may read by the file tools' own rule (made below).
+    const fileScope: { tools?: FileTools } = {};
     const docs = new DocGenService({
       db: opts.db!,
       files: () => app.files,
       runner: docRunner,
       slots: docSlots,
+      fileFor: (scope, fileId) => fileScope.tools?.fileFor(scope, fileId),
     });
     // Uploads (#22): `files/<user>/<conversation>/<id>`, every change inside the file-write lock (#37).
     const fileStore = new FileStore(opts.db!, config.dataDir, app.fileWrites, app.conversations!, opts.files);
@@ -1189,6 +1192,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     );
     const memoryProposals = new MemoryProposals(opts.db!, memory.store);
     const fileTools = new FileTools(fileStore, fileExtracts, app.conversations!);
+    fileScope.tools = fileTools;
     const mcp = new McpService(mcpTokens, users, {
       log: app.log,
       files: { tools: fileTools, citations },
@@ -1210,8 +1214,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
             (config.env === "test"
               ? () => undefined
               : config.fakeRuntime
-                ? // Only the fixture's registered synthetic pictures (fixture-citations `FIXTURE_IMAGES`).
-                  () => fixtureImageDecoder(FIXTURE_IMAGES.values())
+                ? // Only the fixture's registered synthetic pictures (fake-citations `fixtureImages`).
+                  () => fixtureImageDecoder(fixtureImages().values())
                 : () => sandboxedImageDecoder({ dataDir: config.dataDir, ffmpegPath: config.audioFfmpeg })),
           ...(opts.webImagesNow ? { now: opts.webImagesNow } : {}),
         },

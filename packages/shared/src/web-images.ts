@@ -18,6 +18,14 @@ export const WEB_IMAGE_LIMITS = {
   captionChars: 120,
   /** Characters of a source page address as stored and shown (`FileFigure.pageUrl`). */
   pageUrlChars: 2048,
+  /**
+   * A picture's sides and shape (the server's checks, `WEB_IMAGE_CHECKS`): each side at least 48 px, the stored copy's
+   * long side at most 1600 px (re-encoded down to it), long side ÷ short side at most 8 — so a stored picture's size is
+   * always within them. The screen shows any other size as "no size" (#332).
+   */
+  minSide: 48,
+  storedMaxSide: 1600,
+  maxAspect: 8,
 } as const;
 
 /**

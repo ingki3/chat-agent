@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { DOC_LIMITS, type DocContent, type DocKind } from "@agentlee/shared";
+import { DOC_LIMITS, XLSX_FILL_LIMITS, type DocContent, type DocKind } from "@agentlee/shared";
 import type { Config } from "../config.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 
@@ -18,6 +18,14 @@ import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolati
 /** Folder of the worker (the same from src/ and dist/). */
 export const DOC_WORKER_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../docgen");
 export const DOC_WORKER_ENTRY = path.join(DOC_WORKER_DIR, "worker.mjs");
+/**
+ * The extractor's checked ZIP reader the worker's `xlsx_fill` reads workbooks with (#329, D1 — one reader with the
+ * zip-bomb, CRC and name checks): two program files of the sibling worker folder, readable by this sandbox too. The
+ * worker account's bundle has both folders side by side and its launcher trusts the whole program tree.
+ */
+export const DOC_SHARED_FILES = ["zip.mjs", "errors.mjs"].map((f) =>
+  path.resolve(DOC_WORKER_DIR, "../extract", f),
+);
 
 /** The packages the worker imports (by absolute file URL, `modules` of the job). */
 export const DOC_PACKAGES = ["docx", "exceljs", "pptxgenjs", "pdfkit", "jszip", "saxes"] as const;
@@ -31,15 +39,44 @@ export const DOC_WORKER_LIMITS = {
   maxOutputBytes: Math.ceil((DOC_LIMITS.outputBytes * 4) / 3) + 64 * 1024,
 };
 
-export type DocJob = {
+/** A document to make (`doc_create`, the reference export). */
+export type DocCreateJob = {
   kind: DocKind;
   doc: DocContent;
   /** Pictures by file id: their kind and bytes (base64), read by the server through the file store's checks. */
   images: Record<string, { kind: "png" | "jpg"; data: string }>;
 };
 
+/**
+ * Chosen cells of a conversation's workbook filled (`xlsx_fill`, #329): the file as stored (base64, read by the server
+ * through the store's checks), the cells by sheet (the sheet's place in the workbook) with the server's own number
+ * `i` of each, and whether cells with a value are replaced.
+ */
+export type XlsxFillJob = {
+  kind: "xlsx_fill";
+  fill: {
+    file: string;
+    overwrite: boolean;
+    sheets: { sheet: number; cells: { i: number; row: number; col: number; value: string | number }[] }[];
+  };
+};
+
+export type DocJob = DocCreateJob | XlsxFillJob;
+
+/**
+ * What a fill wrote: `[i, xml]` — the exact `<c>` of each written cell (checked against the known secrets right before
+ * the file is stored); `[i, reason]` — each cell left as it was (`XLSX_SKIP_REASONS` by number); whether the workbook
+ * calculates by hand.
+ */
+export type XlsxFillReport = {
+  written: [number, string][];
+  skipped: [number, number][];
+  manualCalc: boolean;
+};
+
 export type DocRunResult =
-  { ok: true; data: Buffer; checks: Record<string, number> } | { ok: false; code: string };
+  | { ok: true; data: Buffer; checks: Record<string, number>; report?: XlsxFillReport }
+  | { ok: false; code: string };
 
 export type DocRunner = (job: DocJob) => Promise<DocRunResult>;
 
@@ -124,7 +161,7 @@ export function docRunOptions(job: DocJob, node = fs.realpathSync(process.execPa
     cwd: DOC_WORKER_DIR,
     env: { AGENTLEE_DOC_WORKER: "1" },
     read: [],
-    trusted: [DOC_WORKER_DIR, ...libs.folders],
+    trusted: [DOC_WORKER_DIR, ...DOC_SHARED_FILES, ...libs.folders],
     write: [],
     network: "none",
     stdin: JSON.stringify({ ...job, modules: libs.modules, fonts: libs.fonts }),
@@ -144,13 +181,36 @@ export function workerResult(r: RunResult): DocRunResult {
   } catch {
     return { ok: false, code: "doc_failed" };
   }
-  if (out?.ok === true && typeof out.data === "string")
+  if (out?.ok === true && typeof out.data === "string") {
+    const report = reportOf((out as { report?: unknown }).report);
     return {
       ok: true,
       data: Buffer.from(out.data, "base64"),
       checks: checksOf(out.checks),
+      ...(report ? { report } : {}),
     };
+  }
   return { ok: false, code: typeof out?.code === "string" && CODE.test(out.code) ? out.code : "doc_failed" };
+}
+
+/** A written cell's XML is short: an address, a style, the type and at most one value's escaped text. */
+const CELL_XML_MAX = 64 + 12 * XLSX_FILL_LIMITS.valueChars;
+
+/** The worker's fill report, when it has that shape (bounded); anything else is none (the service refuses then). */
+export function reportOf(v: unknown): XlsxFillReport | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const r = v as { written?: unknown; skipped?: unknown; manualCalc?: unknown };
+  const pairs = (a: unknown, ok: (x: unknown) => boolean) =>
+    Array.isArray(a) &&
+    a.length <= XLSX_FILL_LIMITS.cells &&
+    a.every((p) => Array.isArray(p) && p.length === 2 && Number.isInteger(p[0]) && p[0] >= 0 && ok(p[1]));
+  if (
+    !pairs(r.written, (x) => typeof x === "string" && x.length <= CELL_XML_MAX) ||
+    !pairs(r.skipped, (x) => Number.isInteger(x) && (x as number) >= 0 && (x as number) <= 9) ||
+    typeof r.manualCalc !== "boolean"
+  )
+    return undefined;
+  return r as XlsxFillReport;
 }
 
 const checksOf = (v: unknown): Record<string, number> =>
@@ -177,7 +237,7 @@ export function sandboxedDocRunner(): DocRunner {
 }
 
 type Worker = {
-  run(job: unknown): Promise<{ buf: Buffer; checks: Record<string, number> }>;
+  run(job: unknown): Promise<{ buf: Buffer; checks: Record<string, number>; report?: unknown }>;
   DocError: new (code: string) => Error & { code: string };
 };
 
@@ -203,10 +263,12 @@ export function inProcessDocRunner(): DocRunner {
     const common = (await import(pathToFileURL(path.join(DOC_WORKER_DIR, "common.mjs")).href)) as Worker;
     try {
       // Through JSON like the sandboxed run: the worker sees exactly what it would get on stdin.
-      const { buf, checks } = await worker.run(
+      const { buf, checks, report } = await worker.run(
         JSON.parse(JSON.stringify({ ...job, modules: libs.modules, fonts: libs.fonts })),
       );
-      return { ok: true, data: buf, checks: checksOf(checks) };
+      // Through JSON too, like the sandboxed run's stdout.
+      const r = report === undefined ? undefined : reportOf(JSON.parse(JSON.stringify(report)));
+      return { ok: true, data: buf, checks: checksOf(checks), ...(r ? { report: r } : {}) };
     } catch (e) {
       return {
         ok: false,

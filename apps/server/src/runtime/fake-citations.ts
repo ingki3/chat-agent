@@ -1,5 +1,6 @@
 import type { WebWorker } from "../web/service.js";
-import { solidPng } from "../web/images.js";
+import { paintedPng } from "../web/images.js";
+import { FIXTURE_PICTURES, PICTURE_COLOURS, type FixturePicture } from "./fixture-pictures.js";
 
 /**
  * Citation fixtures (#25): pretend pages and search results, and the scenarios that cite them. Used by the
@@ -66,10 +67,39 @@ export const IMAGE_PAGE: FixturePage = {
   text: "성산일출봉은 제주도 동쪽 끝에 있는 오름이다.\n정상까지는 걸어서 25분쯤 걸린다.",
   image: { url: u("/img/seongsan.png"), alt: "바다 위로 솟은 성산일출봉" },
 };
-/** Fixture pictures by address (#307). */
-export const FIXTURE_IMAGES: ReadonlyMap<string, Buffer> = new Map([
-  [IMAGE_PAGE.image!.url, solidPng(320, 200, [70, 140, 90])],
-]);
+/** #332: pages with pictures of other shapes — tall (3:5), narrow (1:5) and wide (8:1), in that order. */
+const SHAPES = [
+  ["tall", "세로로 긴 그림 (3:5)"],
+  ["narrow", "아주 가는 그림 (1:5)"],
+  ["wide", "아주 넓은 그림 (8:1)"],
+] as const;
+export const SHAPE_PAGES: readonly FixturePage[] = SHAPES.map(([name, title]) => ({
+  url: u(`/shapes/${name}.html`),
+  title,
+  site: "모양 시험",
+  text: `${title}이 있는 페이지다.`,
+  image: { url: u(`/img/${name}.png`) },
+}));
+const PICTURED: readonly (readonly [FixturePage, FixturePicture])[] = [
+  [IMAGE_PAGE, FIXTURE_PICTURES.seongsan],
+  [SHAPE_PAGES[0]!, FIXTURE_PICTURES.tall],
+  [SHAPE_PAGES[1]!, FIXTURE_PICTURES.narrow],
+  [SHAPE_PAGES[2]!, FIXTURE_PICTURES.wide],
+];
+let fixtureImageMap: ReadonlyMap<string, Buffer> | undefined;
+/**
+ * Fixture pictures by address (#307, #332: coloured blocks, `fixture-pictures.ts`) — painted when first asked for (by
+ * the FakeRuntime's server), never as this module loads.
+ */
+export function fixtureImages(): ReadonlyMap<string, Buffer> {
+  fixtureImageMap ??= new Map(
+    PICTURED.map(([page, p]) => [
+      page.image!.url,
+      paintedPng(p.width, p.height, (x, y) => PICTURE_COLOURS[p.paint(x, y)]),
+    ]),
+  );
+  return fixtureImageMap;
+}
 /**
  * A question with no picture word (#328) that the FakeRuntime answers with the `image` scenario: whether to add a
  * picture is the runtime's call — the server refuses only a turn whose user message says no.
@@ -349,6 +379,20 @@ export const CITATION_SCENARIOS = {
     ].join("\n"),
   },
   /**
+   * 답변 그림 비율 (#332): three pages read and their pictures added — tall (3:5), narrow (1:5) and wide (8:1) — each
+   * placed by its marker: how the screen boxes and crops each is what the e2e reads back.
+   */
+  shapes: {
+    calls: [
+      ...SHAPE_PAGES.map((p) => ({ tool: "web_fetch" as const, input: { url: p.url } })),
+      ...SHAPE_PAGES.map((p, i) => ({
+        tool: "web_image_attach" as const,
+        input: { image: `$${i}.imageHandle`, caption: p.title },
+      })),
+    ],
+    answer: ["모양이 다른 그림 세 장이에요.", "", "[그림 1]", "", "[그림 2]", "", "[그림 3]"].join("\n"),
+  },
+  /**
    * A follow-up that cites pages fetched in an earlier answer of the same conversation (after `conflict`): found
    * with sources_list, checked again against the stored text. `[3]` was never cited in this answer.
    */
@@ -411,16 +455,25 @@ export const CITATION_SCENARIOS = {
 } satisfies Record<string, CitationScenario>;
 export type CitationScenarioName = keyof typeof CITATION_SCENARIOS;
 
-/** Resolves `"$<i>.<path>"` strings of an input against earlier outputs (see the header comment). */
+/**
+ * The value a `"$<i>.<path>"` reference names in earlier outputs — the one lookup of every reference (`resolveRefs`,
+ * the FakeRuntime's `textRefs`); `undefined` when it is not a reference or the path leads nowhere.
+ */
+export function refValue(ref: string, outputs: (id: string) => unknown): unknown {
+  const m = /^\$([\w-]+)\.([\w.]+)$/.exec(ref);
+  if (!m) return undefined;
+  let v: unknown = outputs(m[1]!);
+  for (const k of m[2]!.split(".")) {
+    if (!v || typeof v !== "object") return undefined;
+    v = (v as Record<string, unknown>)[k];
+  }
+  return v;
+}
+
+/** Resolves `"$<i>.<path>"` strings of an input against earlier outputs (see the header comment): strings only. */
 export function resolveRefs(input: unknown, outputs: (id: string) => unknown): unknown {
   if (typeof input === "string") {
-    const m = /^\$([\w-]+)\.([\w.]+)$/.exec(input);
-    if (!m) return input;
-    let v: unknown = outputs(m[1]!);
-    for (const k of m[2]!.split(".")) {
-      if (!v || typeof v !== "object") return input;
-      v = (v as Record<string, unknown>)[k];
-    }
+    const v = refValue(input, outputs);
     return typeof v === "string" ? v : input;
   }
   if (Array.isArray(input)) return input.map((x) => resolveRefs(x, outputs));
@@ -434,7 +487,7 @@ export function resolveRefs(input: unknown, outputs: (id: string) => unknown): u
  * fails as unreachable). Only for the FakeRuntime mode and tests.
  */
 export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
-  const pages = new Map([...FIXTURE_PAGES, ...MANY_PAGES, IMAGE_PAGE].map((p) => [p.url, p]));
+  const pages = new Map([...FIXTURE_PAGES, ...MANY_PAGES, IMAGE_PAGE, ...SHAPE_PAGES].map((p) => [p.url, p]));
   return async (job, proxy) => {
     if (job.op === "fetch") {
       const p = pages.get(job.url);
@@ -453,7 +506,7 @@ export function fixtureWebWorker(fallback?: WebWorker): WebWorker {
     }
     if (job.op === "image") {
       // Only the registered synthetic pictures: any other picture job fails here, before any network (#307 review).
-      const b = FIXTURE_IMAGES.get(job.url);
+      const b = fixtureImages().get(job.url);
       return b
         ? { ok: true, finalUrl: job.url, status: 200, kind: "png", image: b.toString("base64") }
         : { ok: false, code: "web_unreachable" };

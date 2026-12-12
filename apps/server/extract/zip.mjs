@@ -59,8 +59,10 @@ export function resolvePart(baseDir, target) {
 }
 
 /**
- * Opens an archive held in `buf`. Returns `{ names, has(name), read(name) }`; `read` inflates one entry (checked
- * sizes, CRC) and counts it against the archive's total. Every refusal is an `ExtractError` with a fixed code.
+ * Opens an archive held in `buf`. Returns `{ names, has(name), read(name), info(name) }`; `read` inflates one entry
+ * (checked sizes, CRC) and counts it against the archive's total; `info` is what the central directory says of an
+ * entry (`{ crc, usize }` — checked only once it is read). Every refusal is an `ExtractError` with a fixed code.
+ * The document worker's `xlsx_fill` (#329) reads workbooks through this same reader.
  */
 export function openZip(buf, limits = ZIP_LIMITS) {
   if (buf.length < 22) throw new ExtractError("extract_zip_invalid");
@@ -151,5 +153,9 @@ export function openZip(buf, limits = ZIP_LIMITS) {
     if (total > limits.maxTotalBytes) throw new ExtractError("extract_too_large");
     return out;
   };
-  return { names: [...entries.keys()], has: (n) => entries.has(n), read };
+  const info = (name) => {
+    const e = entries.get(name);
+    return e ? { crc: e.crc, usize: e.usize } : undefined;
+  };
+  return { names: [...entries.keys()], has: (n) => entries.has(n), read, info };
 }

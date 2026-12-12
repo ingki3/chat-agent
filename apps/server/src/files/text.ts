@@ -197,8 +197,108 @@ type Result = { ok: true; output: unknown } | { ok: false; code: string };
 const clean = (r: Result): Result =>
   r.ok ? { ok: true, output: scrubKnownDeep(r.output, { tail: false }) } : r;
 
-/** One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. */
-type Part = { seq: number; sub: number; locator: FileLocator; sheetNo: number | undefined; text: string };
+/**
+ * One part of a `file_read`: a unit (or one line of a run of lines) and where it is in the file's order. `xlsx`: a unit
+ * of an XLSX file — shown as `shownXlsx` draws it (#329 C12), made when the part is shown.
+ */
+type Part = {
+  seq: number;
+  sub: number;
+  locator: FileLocator;
+  sheetNo: number | undefined;
+  text: string;
+  xlsx?: { seg: SegmentRow; loc: StoredLoc; shown?: Shown | null } | undefined;
+};
+
+/** A unit as shown: its text, and where each stored character begins in it, its address first (`starts[length]`: the end). */
+type Shown = { text: string; starts: Int32Array };
+
+/** A cell address as `file_read` shows it before an XLSX cell's text (#329, C12) — not file text. */
+export const cellLabel = (ref: string) => `⟦${ref}⟧`;
+const CELL_REF = /^[A-Z]{1,3}[1-9][0-9]{0,6}$/;
+const MARK = /[⟦⟧]/;
+
+/**
+ * XLSX file text as the file tools show it (#329 C12): every `⟦` and `⟧` of the file doubled, so a single `⟦…⟧` in what
+ * the model reads of an XLSX file — rows, a row whose cell places were lost, a sheet's name, a search hit — is always a
+ * cell address the server drew, never the file's text.
+ */
+export const escapeMarks = (text: string): string =>
+  MARK.test(text) ? text.replace(/[⟦⟧]/g, (c) => c + c) : text;
+
+/**
+ * Whether a passage holds what the file tools draw for an XLSX file — a cell address (`⟦B2⟧`) or a ⟦ ⟧ of the file
+ * doubled — rather than the file's own text (#329 C12). `file_cite` refuses such a passage when the file does not have
+ * it as sent (`cite_cell_address`): addresses find and name cells, a citation is the cell's own text.
+ */
+export const hasDisplayMarks = (f: Pick<FileRow, "kind">, snippet: string): boolean =>
+  f.kind === "xlsx" && /⟦⟦|⟧⟧|⟦[A-Z]{1,3}[1-9][0-9]{0,6}⟧/.test(snippet);
+
+/**
+ * A unit of an XLSX file as `file_read` shows it (#329, C12): the file's ⟦ ⟧ doubled (`escapeMarks`) and — in a row
+ * whose cell places are known — each cell's address `⟦B2⟧` right before the cell's text. A cell holding "⟦F2⟧정시"
+ * shows "⟦⟦F2⟧⟧정시", unlike an F2 holding "정시". The addresses come from the stored marks (the extractor's `range` of
+ * each cell, #48): the stored text, search and citations stay as they are, and files already extracted get them too.
+ * A row whose cell places a secret's removal cost (`approximate`) has no addresses, its marks still doubled. Undefined
+ * — shown as stored — when there is nothing to draw.
+ */
+function shownXlsx(seg: SegmentRow, loc: StoredLoc): Shown | undefined {
+  const text = seg.text;
+  const labels = new Map<number, string>();
+  if (loc.kind === "cell_range" && loc.sheetNo !== undefined && !seg.approximate)
+    for (const [s, , f] of marksOf(seg))
+      if (
+        typeof f.range === "string" &&
+        CELL_REF.test(f.range) &&
+        s >= 0 &&
+        s < text.length &&
+        !labels.has(s)
+      )
+        labels.set(s, cellLabel(f.range));
+  if (!labels.size && !MARK.test(text)) return undefined;
+  const starts = new Int32Array(text.length + 1);
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    starts[i] = out.length;
+    const label = labels.get(i);
+    if (label) out += label;
+    const ch = text[i]!;
+    out += MARK.test(ch) ? ch + ch : ch;
+  }
+  starts[text.length] = out.length;
+  return { text: out, starts };
+}
+
+/** `p` as shown, when it is a unit of an XLSX file with something to draw (made once). */
+function shownOf(p: Part): Shown | undefined {
+  if (!p.xlsx) return undefined;
+  if (p.xlsx.shown === undefined) p.xlsx.shown = shownXlsx(p.xlsx.seg, p.xlsx.loc) ?? null;
+  return p.xlsx.shown ?? undefined;
+}
+
+/** The text of `p` from `from` to `to` (stored offsets) as shown. */
+function shownText(p: Part, from: number, to: number): string {
+  const s = shownOf(p);
+  return s ? s.text.slice(s.starts[from], s.starts[to]) : p.text.slice(from, to);
+}
+
+/**
+ * How far `p` can be shown from `offset` within `room` characters, what the server adds counted (it is part of what
+ * the model gets — `READ_CHARS` bounds the output, not only the file's text): the end in the stored text.
+ */
+function shownEnd(p: Part, offset: number, room: number): number {
+  const s = shownOf(p);
+  if (!s) return Math.min(p.text.length, offset + room);
+  const limit = s.starts[offset]! + room;
+  let lo = offset;
+  let hi = p.text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (s.starts[mid]! <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
 /** `file_read`'s cursor: `<seq>.<sub>.<offset>` — the part and the character inside it to go on from. */
 const CURSOR = /^(\d{1,9})\.(\d{1,6})\.(\d{1,9})$/;
 
@@ -365,6 +465,7 @@ export class FileTools {
           locator: segmentLocator(f, seg),
           sheetNo: loc.sheetNo,
           text: seg.text,
+          xlsx: f.kind === "xlsx" ? { seg, loc } : undefined,
         });
     }
     // Resume after the cursor: earlier parts skipped, the cursor's part from its offset.
@@ -380,11 +481,16 @@ export class FileTools {
         next = { cursor: `${p.seq}.${p.sub}.${offset}` };
         break;
       }
-      let end = Math.min(p.text.length, offset + room);
+      let end = shownEnd(p, offset, room);
       // Never half a surrogate pair.
       if (end < p.text.length && end > offset && /[\uD800-\uDBFF]/.test(p.text[end - 1]!)) end--;
+      if (end === offset && offset < p.text.length) {
+        // Not even its next address fits in what is left: this part starts the next call.
+        next = { cursor: `${p.seq}.${p.sub}.${offset}` };
+        break;
+      }
       shown.push({ ...p, offset, end });
-      used += end - offset;
+      used += shownText(p, offset, end).length;
       if (end < p.text.length) {
         next = { cursor: `${p.seq}.${p.sub}.${end}` };
         break;
@@ -412,10 +518,11 @@ export class FileTools {
               .map((p) => {
                 const own = locatorLabel(p.locator) || NO_PLACE;
                 const model = forModel(p.locator, p.sheetNo).label;
-                // The sheet's own name only here, inside the block.
-                const head = own === model ? own : `${model} — ${p.locator.sheet}`;
+                // The sheet's own name only here, inside the block — an XLSX sheet's ⟦ ⟧ doubled like its cells'.
+                const name = f.kind === "xlsx" ? escapeMarks(p.locator.sheet ?? "") : p.locator.sheet;
+                const head = own === model ? own : `${model} — ${name}`;
                 const cont = p.offset > 0 ? ` (계속, ${p.offset}자부터)` : "";
-                return `[${head}${cont}]\n${p.text.slice(p.offset, p.end)}`;
+                return `[${head}${cont}]\n${shownText(p, p.offset, p.end)}`;
               })
               .join("\n\n") || "(no text in this range)",
         }),
@@ -464,13 +571,19 @@ export class FileTools {
       const [s, e] = sentenceAround(h.seg.text, h.at, h.at + h.len);
       const locator = locate(h.file, h.seg, s, e);
       const sheetNo = locOf(h.seg).sheetNo;
+      // An XLSX file's text and sheet names with their ⟦ ⟧ doubled, as file_read shows them (#329 C12).
+      const xlsx = h.file.kind === "xlsx";
+      const text = h.seg.text.slice(s, e);
+      const label =
+        locator &&
+        locatorLabel(xlsx && locator.sheet ? { ...locator, sheet: escapeMarks(locator.sheet) } : locator);
       return {
         file: h.file,
         locator,
         model: locator ? forModel(locator, sheetNo) : undefined,
-        text: h.seg.text.slice(s, e),
+        text: xlsx ? escapeMarks(text) : text,
         // No place told → none shown, in the block too (review #107 2차).
-        own: locator ? locatorLabel(locator) || NO_PLACE : NO_PLACE,
+        own: label || NO_PLACE,
       };
     });
     return clean({
