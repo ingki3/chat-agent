@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { WEB_IMAGE_LIMITS } from "@agentlee/shared";
 import { citeSnippet, type ServerToolInfo } from "./index.js";
-import { SAFE_TEXT, WEB_IMAGE_WHEN } from "./skills.js";
+import { SAFE_TEXT, WEB_IMAGE_MISSED, WEB_IMAGE_WHEN } from "./skills.js";
 
 /**
  * Web tools of the common MCP server (#50, PRD FR-5.1·5.2·5.7): what the model sees. How they run — the sandboxed
@@ -77,7 +77,7 @@ export const WEB_FIND_TOOL: ServerToolInfo = {
  */
 export const WEB_IMAGE_ATTACH_TOOL: ServerToolInfo = {
   name: "web_image_attach",
-  description: `Adds a picture from the web to this answer. ${WEB_IMAGE_WHEN} If the user wanted a picture and you could not add one, say so briefly in the answer. image: an imageHandle from web_fetch (a page read in this answer) or from search-google with type "images". The server fetches the picture, checks it and stores a copy; the user sees it with your caption and a link to its source page. Returns {figure, marker}: write the marker (e.g. "[그림 1]") alone on its own line, as a paragraph by itself, where the picture belongs — never an image URL or image markdown. caption: a short description in your own words of what the picture shows (no claims that need a citation). Never use a picture that is sexual, violent, hateful or shows private people without need.`,
+  description: `Adds a picture from the web to this answer. ${WEB_IMAGE_WHEN} ${WEB_IMAGE_MISSED} image: an imageHandle from web_fetch (a page read in this answer) or from search-google with type "images". The server fetches the picture, checks it and stores a copy; the user sees it with your caption and a link to its source page. Returns {figure, marker}: write the marker (e.g. "[그림 1]") alone on its own line, as a paragraph by itself, where the picture belongs — never an image URL or image markdown. caption: a short description in your own words of what the picture shows (no claims that need a citation). Never use a picture that is sexual, violent, hateful or shows private people without need.`,
   input: {
     image: z
       .string()

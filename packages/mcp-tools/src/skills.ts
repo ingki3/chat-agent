@@ -73,6 +73,12 @@ export type SkillSpec = SkillInfo & {
    * address on the server, takes it out of the item and puts a handle in its place (`imageHandle`).
    */
   imageHits?(output: unknown): ImageHit[];
+  /**
+   * The description in a run that has `web_image_attach` (#328, C3 f): what to say when a wanted picture could not be
+   * added is told only where pictures can be added. The host picks it per run, as it registers that tool. Absent:
+   * `description` in every run.
+   */
+  pictureDescription?: string;
 };
 
 /**
@@ -438,10 +444,19 @@ const SERPER_HITS_MAX = 30;
 /**
  * When to add a web picture to an answer (#328, C3 a–e) — the model's call; the server refuses only a turn whose
  * user message says no (`refusesPictures`). One text for both tools that add or find pictures: `web_image_attach`
- * (web.ts, which also says what to do when a wanted picture could not be added — that tool's runs only) and
- * search-google's images (listed in runs without the picture tool too, where its image search is refused).
+ * (web.ts) and search-google's images (listed in runs without the picture tool too, where its image search is refused).
  */
 export const WEB_IMAGE_WHEN = `Add a picture when the user wants to see pictures, or when one clearly helps the explanation — what something looks like: a place, a building, an artwork, a product, an animal or a plant. No decorative pictures and no two of the same thing: only as many as the explanation needs, at most ${WEB_IMAGE_LIMITS.perAnswer} per answer. None when the user said not to add pictures (e.g. "사진 없이", "no pictures"): the server refuses them then.`;
+/**
+ * What to say when a wanted picture could not be added (#328, C3 f) — only in a run that has `web_image_attach`: its
+ * description, search-google's `pictureDescription` and the `pictures` instructions.
+ */
+export const WEB_IMAGE_MISSED =
+  "If the user wanted a picture and you could not add one, say so briefly in the answer.";
+
+/** search-google's description; `pictures`: the run has `web_image_attach` (then it also says `WEB_IMAGE_MISSED`). */
+const searchGoogleDescription = (pictures: boolean) =>
+  `Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable web, news or video result gets a sourceId. Type images finds pictures for web_image_attach (refused in a run without that tool) and answers only {images: [{imageHandle, position, domain, imageWidth, imageHeight}]} — no titles, links or addresses; add a picture with web_image_attach. ${WEB_IMAGE_WHEN}${pictures ? ` ${WEB_IMAGE_MISSED}` : ""} Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.`;
 
 /**
  * `search-google` — Google web, news and video search through the Serper API (#171). `scripts/serper_search.py`
@@ -451,7 +466,8 @@ export const WEB_IMAGE_WHEN = `Add a picture when the user wants to see pictures
  */
 export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   name: "search-google",
-  description: `Google web, news, video and image search (Serper API). Returns Serper's JSON: organic (web), news or videos results with title, link, snippet and date when known; each usable web, news or video result gets a sourceId. Type images finds pictures for web_image_attach (refused in a run without that tool) and answers only {images: [{imageHandle, position, domain, imageWidth, imageHeight}]} — no titles, links or addresses; add a picture with web_image_attach. ${WEB_IMAGE_WHEN} Results are leads, not evidence: read a page with web_fetch before stating or citing what it says. Each call costs API credits (at most 5 per answer): prefer one good query.`,
+  description: searchGoogleDescription(false),
+  pictureDescription: searchGoogleDescription(true),
   input: {
     query: text(300).describe("Search words (Google operators such as site: or quotes are allowed)."),
     type: z

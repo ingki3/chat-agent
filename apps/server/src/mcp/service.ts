@@ -1083,7 +1083,7 @@ export class McpService {
     return [
       ...this.tools.filter((t) => memory || !MEMORY_TOOLS.includes(t)),
       // 답변 안 출처 이미지 (#307): a decoder here, an active non-youth account, no skill scope.
-      ...(this.webImages?.offered(s) ? [WEB_IMAGE_ATTACH_TOOL] : []),
+      ...(this.pictureTool(s) ? [WEB_IMAGE_ATTACH_TOOL] : []),
       ...(this.pythonAvailable() ? this.pythonTools.filter((t) => this.mayUse(s, t.skill)) : []),
       ...(this.opts.audio?.state() === "available"
         ? this.audioTools.filter((t) => this.mayUse(s, t.skill))
@@ -1115,8 +1115,20 @@ export class McpService {
     return skills.some((s) => this.allows(userId, s));
   }
 
+  /** Whether a run of this scope has `web_image_attach` (#307): its tool list and its skills' descriptions follow it. */
+  private pictureTool(scope: Pick<ToolScope, "userId" | "skills">): boolean {
+    return !!this.webImages?.offered(scope);
+  }
+
+  /**
+   * The skills one run may use, as it is shown them: a skill's `pictureDescription` in a run that has
+   * `web_image_attach` (#328 C3 f: search-google then also says what to do when a wanted picture could not be added).
+   */
   private skillsFor(userId: string, scope?: Pick<ToolScope, "skills">): BundledSkill[] {
-    return this.skills.filter((s) => this.mayUse({ userId, skills: scope?.skills }, s.name));
+    const s = { userId, skills: scope?.skills };
+    const allowed = this.skills.filter((k) => this.mayUse(s, k.name));
+    if (!allowed.some((k) => k.pictureDescription) || !this.pictureTool(s)) return allowed;
+    return allowed.map((k) => (k.pictureDescription ? { ...k, description: k.pictureDescription } : k));
   }
 
   /** The PRD §7 catalogue with each skill's state here (the admin screen is #35). */

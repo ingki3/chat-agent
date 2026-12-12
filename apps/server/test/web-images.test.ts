@@ -12,7 +12,13 @@ import {
   type MessagePart,
   type Run,
 } from "@agentlee/shared";
-import { requestKey, SEARCH_GOOGLE_SKILL, SELFTEST_SKILL, WEB_IMAGE_WHEN } from "@agentlee/mcp-tools/skills";
+import {
+  requestKey,
+  SEARCH_GOOGLE_SKILL,
+  SELFTEST_SKILL,
+  WEB_IMAGE_MISSED,
+  WEB_IMAGE_WHEN,
+} from "@agentlee/mcp-tools/skills";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -490,7 +496,28 @@ async function start(
     const j = (await res.json()) as { result?: { content?: { text?: string }[] } };
     return j.result?.content?.[0]?.text ?? JSON.stringify(j);
   };
-  return { app, db, f, api, send, post, wait, steps, raw };
+  /** The tools our MCP server registers for a fresh token of this scope: name → the description the model is shown. */
+  const listed = async (scope: {
+    userId: string;
+    conversationId: string;
+    runId: string;
+    skills?: readonly string[];
+  }) => {
+    const { url } = await app.mcp!.endpoint();
+    const token = app.runs!.mcpTokens.issue(scope);
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const j = (await res.json()) as { result?: { tools?: { name: string; description?: string }[] } };
+    return new Map((j.result?.tools ?? []).map((x) => [x.name, x.description ?? ""]));
+  };
+  return { app, db, f, api, send, post, wait, steps, raw, listed };
 }
 
 const figuresOf = (parts: MessagePart[]) =>
@@ -2274,7 +2301,7 @@ describe("#328: pictures unless the turn refuses them", () => {
     expect(next.outputs[1]).toMatchObject({ figure: 1 });
   });
 
-  it("C3: both tool descriptions say when to add pictures; only the attach tool says what to do when it could not", () => {
+  it("C3: both tool descriptions say when to add pictures (a–e) and, where the attach tool is, what to do when it could not (f)", () => {
     for (const s of [
       "when the user wants to see pictures", // (a)
       "when one clearly helps the explanation", // (b)
@@ -2285,17 +2312,57 @@ describe("#328: pictures unless the turn refuses them", () => {
       `at most ${WEB_IMAGE_LIMITS.perAnswer} per answer`, // (e)
     ])
       expect(WEB_IMAGE_WHEN, s).toContain(s);
-    const missed = "If the user wanted a picture and you could not add one, say so briefly in the answer."; // (f)
-    expect(WEB_IMAGE_ATTACH_TOOL.description).toContain(WEB_IMAGE_WHEN);
-    expect(WEB_IMAGE_ATTACH_TOOL.description).toContain(missed);
-    expect(SEARCH_GOOGLE_SKILL.description).toContain(WEB_IMAGE_WHEN);
-    expect(SEARCH_GOOGLE_SKILL.description).toContain(
-      "Type images finds pictures for web_image_attach (refused in a run without that tool)",
+    expect(WEB_IMAGE_MISSED).toBe(
+      "If the user wanted a picture and you could not add one, say so briefly in the answer.", // (f)
     );
-    // (f) only where the picture tool is (spec default): search-google is listed in runs without it as well.
-    expect(SEARCH_GOOGLE_SKILL.description).not.toContain(missed);
-    for (const d of [WEB_IMAGE_ATTACH_TOOL.description, SEARCH_GOOGLE_SKILL.description])
+    expect(WEB_IMAGE_ATTACH_TOOL.description).toContain(`${WEB_IMAGE_WHEN} ${WEB_IMAGE_MISSED}`);
+    // search-google: its description in a run with web_image_attach says (f) too; the plain one (runs without the
+    // picture tool — a youth account, a scheduled run, no decoder) says (a–e) only. Nothing else differs.
+    const withTool = SEARCH_GOOGLE_SKILL.pictureDescription!;
+    expect(withTool).toContain(`${WEB_IMAGE_WHEN} ${WEB_IMAGE_MISSED}`);
+    expect(SEARCH_GOOGLE_SKILL.description).toContain(WEB_IMAGE_WHEN);
+    expect(SEARCH_GOOGLE_SKILL.description).not.toContain(WEB_IMAGE_MISSED);
+    expect(withTool.replace(` ${WEB_IMAGE_MISSED}`, "")).toBe(SEARCH_GOOGLE_SKILL.description);
+    for (const d of [SEARCH_GOOGLE_SKILL.description, withTool])
+      expect(d).toContain(
+        "Type images finds pictures for web_image_attach (refused in a run without that tool)",
+      );
+    for (const d of [WEB_IMAGE_ATTACH_TOOL.description, SEARCH_GOOGLE_SKILL.description, withTool])
       expect(d).not.toMatch(/only when the user asked/i);
+  });
+
+  it("C3: what a run is registered — search-google says (f) exactly where web_image_attach is registered too", async () => {
+    const t = await start({ serper: serperOf([]) });
+    const owner = t.f.users.owner.id;
+    const c = t.app.conversations!.create(owner);
+    const turn = { userId: owner, conversationId: c.id, runId: "run-328-c3" };
+    const search = "skill_search-google";
+    // An adult's run with the decoder ready: both tools, both with (a–e) and (f).
+    const adult = await t.listed(turn);
+    expect(adult.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(true);
+    expect(adult.get(WEB_IMAGE_ATTACH_TOOL.name)).toContain(WEB_IMAGE_MISSED);
+    expect(adult.get(search)).toBe(SEARCH_GOOGLE_SKILL.pictureDescription);
+    // A scheduled run's scope: no picture tool, so search-google says (a–e) only.
+    const scheduled = await t.listed({ ...turn, skills: ["search-google"] });
+    expect(scheduled.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
+    expect(scheduled.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
+    // A youth account: the same.
+    t.app.users!.setYouth(owner, true);
+    const youth = await t.listed(turn);
+    expect(youth.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
+    expect(youth.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
+    // No decoder here: the same.
+    const none = await start({ decoder: () => undefined, serper: serperOf([]) });
+    const n = none.app.conversations!.create(none.f.users.owner.id);
+    const plain = await none.listed({
+      userId: none.f.users.owner.id,
+      conversationId: n.id,
+      runId: "run-328-c3n",
+    });
+    expect(plain.has(WEB_IMAGE_ATTACH_TOOL.name)).toBe(false);
+    expect(plain.get(search)).toBe(SEARCH_GOOGLE_SKILL.description);
+    for (const d of [scheduled.get(search), youth.get(search), plain.get(search)])
+      expect(d).not.toContain(WEB_IMAGE_MISSED);
   });
 
   it("C4: without a decoder, a turn that asks gets no tool, no handle and no image search (no paid call)", async () => {
