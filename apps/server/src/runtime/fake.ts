@@ -12,6 +12,7 @@ import { finalize, val, type Stamp } from "../finance/records.js";
 import { OUR_TOOL_PREFIX, type McpConnection } from "./lockdown.js";
 import {
   CITATION_SCENARIOS,
+  IMAGE_QUESTION,
   resolveRefs,
   type CitationScenario,
   type CitationScenarioName,
@@ -72,6 +73,8 @@ import {
  *   /cite <scenario>   real calls of our web and citation tools on the fixture pages (`fake-citations.ts`:
  *                     conflict, insufficient, partial, advice, reuse) and the scenario's answer with `[n]` markers: the run
  *                     manager's citation check then adds its note (#25)
+ *   "성산일출봉은 어떻게 생겼어?" (`IMAGE_QUESTION`)   the `image` scenario of /cite (#328: a question with no
+ *                     picture word — the runtime adds the page's picture on its own judgment)
  *   /cite-id <sourceId> <snippet>   one real `cite` of that id (e.g. another conversation's) and a cited sentence
  *   "매일 아침 8시 시장 브리핑" (매일/평일 + 시 + 브리핑·예약·알려줘)   a real call of our `schedule_create` with a
  *                     daily (or weekday) schedule at that hour, then a reply pointing at the confirmation card (#55)
@@ -409,10 +412,11 @@ export const FAKE_XSS = [
 
 /** `/cite <scenario>` and `/cite-id <sourceId> <snippet>` (see the header comment), or undefined. */
 function citationSteps(t: string): FakeStep[] | undefined {
-  // A request may follow the scenario's name (`/cite image 사진 보여줘` — #307: pictures only when asked).
-  const named = /^\/cite\s+(\w+)(?:\s+[^\n]*)?$/.exec(t);
-  if (named && Object.hasOwn(CITATION_SCENARIOS, named[1]!)) {
-    const sc: CitationScenario = CITATION_SCENARIOS[named[1] as CitationScenarioName];
+  // Words may follow the scenario's name (`/cite image 사진 보여줘`); `IMAGE_QUESTION` is the `image` scenario with no
+  // picture word and no command in the user's text (#328).
+  const name = t === IMAGE_QUESTION ? "image" : /^\/cite\s+(\w+)(?:\s+[^\n]*)?$/.exec(t)?.[1];
+  if (name && Object.hasOwn(CITATION_SCENARIOS, name)) {
+    const sc: CitationScenario = CITATION_SCENARIOS[name as CitationScenarioName];
     return [
       ...sc.calls.flatMap((c) => [
         ...(c.before ? [{ text: c.before }] : []),

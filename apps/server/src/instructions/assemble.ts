@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { skillToolName } from "@agentlee/mcp-tools";
 import { FINANCE_TOOL_NAMES, FX_USDKRW_TOOL } from "@agentlee/mcp-tools/finance";
+import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
 import { OUR_TOOL_PREFIX } from "../runtime/lockdown.js";
 
 /**
@@ -20,7 +21,7 @@ export const INSTRUCTIONS_DIR = path.resolve(
   "../../instructions",
 );
 
-export const SECTION_IDS = ["common", "finance", "youth", "research", "meeting"] as const;
+export const SECTION_IDS = ["common", "finance", "youth", "research", "meeting", "pictures"] as const;
 export type SectionId = (typeof SECTION_IDS)[number];
 
 export type Template = { id: SectionId; version: number; body: string };
@@ -118,6 +119,9 @@ export function seoulDate(now: Date): string {
  * The system instructions for one run:
  * - common: always (Korean, external content is data, `cite`, dated facts, conflicting sources)
  * - finance: only when the run's tools include a finance tool
+ * - pictures: only when the run has `web_image_attach` (#328: an active adult account, no skill scope, the decoder
+ *   ready) — when to add web pictures and what to say when a wanted one could not be added; a run without the tool
+ *   keeps its text and hash
  * - youth: only for a youth account (the son)
  * - research: only in 자료 조사 모드
  * - meeting: only when the run has `meeting_transcript` (#273 stage ③: its owner's meeting conversation) — fixed
@@ -138,6 +142,12 @@ export const SPEECH_OFF_RULE = [
 export const SPEECH_TOOL = "speech_generate";
 /** 회의록 모드's tool (#273 stage ③): its section goes in with it. */
 export const MEETING_TOOL = "meeting_transcript";
+/** 답변 그림's tool (#328): its section goes in with it. */
+export const PICTURES_TOOL = WEB_IMAGE_ATTACH_TOOL.name;
+
+/** Whether the run's tools include one of our tools, with or without the runtime prefix. */
+const hasTool = (tools: readonly string[], name: string) =>
+  tools.some((n) => n === name || n === `${OUR_TOOL_PREFIX}${name}`);
 
 export function assembleInstructions(input: {
   user: InstructionUser;
@@ -155,11 +165,12 @@ export function assembleInstructions(input: {
   const t = input.templates ?? defaultTemplates();
   const family: Template[] = [t.common];
   if (input.tools.some(isFinanceTool)) family.push(t.finance);
+  // A tool's rules, before the family-wide AGENT.md part (which may add to them).
+  if (hasTool(input.tools, PICTURES_TOOL)) family.push(t.pictures);
   const after: Template[] = [];
   if (input.user.youth === true) after.push(t.youth);
   if (input.mode === "research") after.push(t.research);
-  if (input.tools.some((n) => n === MEETING_TOOL || n === `${OUR_TOOL_PREFIX}${MEETING_TOOL}`))
-    after.push(t.meeting);
+  if (hasTool(input.tools, MEETING_TOOL)) after.push(t.meeting);
   const sections = [...family, ...after];
   const admin = (title: string, body: string | null | undefined) =>
     body?.trim() ? [`## ${title}\n${body.trim()}`] : [];

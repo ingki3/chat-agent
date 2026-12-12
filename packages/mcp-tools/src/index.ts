@@ -46,9 +46,11 @@ export type McpHost = {
   skills: readonly SkillInfo[];
   /**
    * The skills one user may use right now (FR-1.6). Only these are listed and callable on that user's requests;
-   * `runSkill` checks again (a permission can change while a run is going).
+   * `runSkill` checks again (a permission can change while a run is going). `tools`: the host tools the same list
+   * registers (`toolsFor`, given by the list it builds) — a skill's description may follow them, so one list never
+   * decides twice (#328: search-google's picture note goes with `web_image_attach`).
    */
-  skillsFor(userId: string, scope?: ToolScope): readonly SkillInfo[];
+  skillsFor(userId: string, scope?: ToolScope, tools?: readonly ServerToolInfo[]): readonly SkillInfo[];
   runSkill(name: string, input: Record<string, unknown>, scope: ToolScope): Promise<SkillResult>;
   /** Told about every answered tool call (the connection test #17 checks that our server really served them). */
   onToolCall?(tool: string, scope: ToolScope, ok: boolean): void;
@@ -129,7 +131,9 @@ function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
     },
   );
 
-  for (const tool of host.toolsFor?.(scope.userId, scope) ?? host.tools ?? []) {
+  // The host's tools of this list, decided once: the skills below are described by the same list (#328 review r2).
+  const tools = host.toolsFor?.(scope.userId, scope) ?? host.tools ?? [];
+  for (const tool of tools) {
     server.registerTool(
       tool.name,
       { description: tool.description, inputSchema: z.strictObject(tool.input) },
@@ -143,7 +147,7 @@ function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
     );
   }
 
-  for (const skill of host.skillsFor(scope.userId, scope)) {
+  for (const skill of host.skillsFor(scope.userId, scope, tools)) {
     server.registerTool(
       skillToolName(skill.name),
       // Strict: an argument the skill does not define is refused, not silently dropped.

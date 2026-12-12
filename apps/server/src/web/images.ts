@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
 import { requestKey, type ImageHit } from "@agentlee/mcp-tools/skills";
 import { WEB_IMAGE_ATTACH_TOOL } from "@agentlee/mcp-tools/web";
-import { asksForPictures, FILE_LIMITS, FileFigure, figureMarker, WEB_IMAGE_LIMITS } from "@agentlee/shared";
+import { FILE_LIMITS, FileFigure, figureMarker, refusesPictures, WEB_IMAGE_LIMITS } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, runs } from "../db/schema.js";
 import { FileAddCancelledError, FileLimitError, type FileRow, type FileStore } from "../files/store.js";
@@ -25,14 +25,17 @@ import { checkUrl, type WebCode, type WebService } from "./service.js";
 /**
  * 답변 안 출처 이미지 (#307). A picture of the web reaches an answer only like this:
  *
+ * 0. **May this run add pictures now** — one decision (`denial`) for every path below: an active, non-youth account,
+ *    no skill scope (a scheduled run), the decoder ready, and a turn whose user message does not refuse pictures
+ *    (#328: whether to add one is the model's call; a turn whose message cannot be read gets none).
  * 1. **Candidates** — the representative picture of a page read in this answer (`web_fetch`: og:image → twitter:image,
  *    worker.mjs `pageImage`) or an image search result (search-google `type: "images"`). Its address is checked when
  *    it is taken (the server's URL check, and no known secret in it — `carriesSecret` on its texts: a candidate that
  *    carries one is dropped, never requested) and kept **in memory, for the run** — the model gets a handle (`w1`…),
  *    never the address. A run's candidates go when its tokens are revoked (the run ended).
- * 2. **`web_image_attach`** — the model asks for a handle with its caption. Before anything is requested: an active,
- *    non-youth account, no skill scope (a scheduled run: nobody asked), the run still open with its reply, the answer's
- *    3 pictures (확정 2), a place among the conversation's files. Then the address is checked again (and the egress
+ * 2. **`web_image_attach`** — the model asks for a handle with its caption. Before anything is requested: the run may
+ *    add pictures (step 0), the run still open with its reply, the answer's 3 pictures (확정 2), a place among the
+ *    conversation's files. Then the address is checked again (and the egress
  *    guard checks it, and every redirect hop, before it is sent — web/service.ts `follow`) and fetched through the
  *    public-only proxy, at most 5 MiB.
  * 3. **Checks** — the bytes are PNG, JPEG or WebP by their signature (and by their type, when one was declared), not
@@ -667,9 +670,9 @@ export class WebImages {
   }
 
   /**
-   * Whether this run may add web pictures (the tool is offered, candidates are kept): a decoder here whose check
-   * **succeeded** (until it does, or after a runtime failure, the tool is not offered — the check runs meanwhile), an
-   * active account that is not a youth account (확정 3), and no skill scope (a scheduled run).
+   * Whether the tool is offered to this run (its tool list; `denial` adds the turn for candidates and calls): a
+   * decoder here whose check **succeeded** (until it does, or after a runtime failure, the tool is not offered — the
+   * check runs meanwhile), an active account that is not a youth account (확정 3), and no skill scope (a scheduled run).
    */
   offered(scope: Pick<ToolScope, "userId" | "skills">): boolean {
     if (scope.skills) return false;
@@ -681,15 +684,17 @@ export class WebImages {
     return !!s?.ok;
   }
 
-  private readonly asked = new Map<string, { at: number; yes: boolean }>();
+  /** Per run: whether its turn refuses pictures (read once — the turn's message is the run's). */
+  private readonly turns = new Map<string, { at: number; refused: boolean }>();
   /**
-   * Whether the run's user message asks for pictures (확정 2, `asksForPictures` — documented, simple): image search
-   * and `web_image_attach` only then; otherwise no candidate is kept either.
+   * Whether the run's turn refuses pictures (#328, `refusesPictures` — documented, simple): its user message says no
+   * outright. A run whose turn has no user message to read — no run row with its reply (a deep-research step, a
+   * connection test) — or whose read fails is refused too: the closed side, as before #328.
    */
-  requested(scope: Pick<ToolScope, "runId" | "conversationId">): boolean {
-    const known = this.asked.get(scope.runId);
-    if (known) return known.yes;
-    let yes: boolean;
+  private refused(scope: Pick<ToolScope, "runId" | "conversationId">): boolean {
+    const known = this.turns.get(scope.runId);
+    if (known) return known.refused;
+    let refused: boolean;
     try {
       // The message the runtime takes as the turn's input (runs.ts `execute`): the last active user message before
       // the reply — also for a regenerated answer, whose run has no user message of its own (#307 review).
@@ -703,24 +708,42 @@ export class WebImages {
            ORDER BY u.seq DESC LIMIT 1`,
         )
         .get(scope.runId, scope.conversationId) as { parts: string } | undefined;
-      const parts = r ? (JSON.parse(r.parts) as { type?: unknown; text?: unknown }[]) : [];
-      const text = parts
-        .flatMap((p) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : []))
-        .join("\n");
-      yes = asksForPictures(text);
+      if (!r) refused = true;
+      else {
+        const parts = JSON.parse(r.parts) as { type?: unknown; text?: unknown }[];
+        const text = parts
+          .flatMap((p) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : []))
+          .join("\n");
+        refused = refusesPictures(text);
+      }
     } catch {
-      yes = false;
+      refused = true;
     }
     const t = this.now();
-    this.asked.set(scope.runId, { at: t, yes });
-    if (this.asked.size > 500)
-      for (const [k, v] of this.asked) if (t - v.at > 6 * 3600_000) this.asked.delete(k);
-    return yes;
+    this.turns.set(scope.runId, { at: t, refused });
+    if (this.turns.size > 500)
+      for (const [k, v] of this.turns) if (t - v.at > 6 * 3600_000) this.turns.delete(k);
+    return refused;
   }
 
   /**
-   * A candidate's checks (step 1): its normalized parts, or undefined when the run may not add pictures (or its user did not
-   * ask for any), the address is refused — the URL check; a known secret in the address as written (`rawUrl`), in
+   * Whether this run may add web pictures now (#328) — the one decision every path asks: a candidate (`validate`), a
+   * page's adopted picture (`pinnedPage`), the attach, and image search (mcp/service.ts). Undefined: it may; else why
+   * not — `web_not_allowed` (a scheduled run's skill scope, or not an active adult account: 확정 3),
+   * `web_image_unavailable` (no decoder here, or its check has not succeeded), `web_image_refused` (the turn's user
+   * message refuses pictures, or there is no turn to read).
+   */
+  denial(
+    scope: Pick<ToolScope, "userId" | "skills" | "runId" | "conversationId">,
+  ): "web_not_allowed" | "web_image_unavailable" | "web_image_refused" | undefined {
+    if (!this.offered(scope))
+      return this.adult(scope.userId) && !scope.skills ? "web_image_unavailable" : "web_not_allowed";
+    return this.refused(scope) ? "web_image_refused" : undefined;
+  }
+
+  /**
+   * A candidate's checks (step 1): its normalized parts, or undefined when the run may not add pictures now
+   * (`denial`), the address is refused — the URL check; a known secret in the address as written (`rawUrl`), in
    * its absolute form or its parts; a masking marker in it (it carried a secret before the server saw it) — the page
    * address is the picture itself or too long to keep, or the run has its candidates already. Nothing refused here is
    * ever requested. The same picture of the same page again: the same handle.
@@ -729,7 +752,7 @@ export class WebImages {
     scope: ToolScope,
     c: { url: string; rawUrl: string | undefined; pageUrl: string },
   ): { url: string; raw: string[]; pageUrl: string } | undefined {
-    if (!this.offered(scope) || !this.requested(scope)) return undefined;
+    if (this.denial(scope)) return undefined;
     // No address as written to judge (replan RZ3): fail closed.
     if (c.rawUrl === undefined) return undefined;
     const raws = [c.url, c.rawUrl];
@@ -782,7 +805,7 @@ export class WebImages {
     const run = this.candidates.get(scope.runId);
     const pinned = pageKey ? run?.pages.get(pageKey) : undefined;
     if (!pinned || !run?.byHandle.has(pinned)) return undefined;
-    return this.offered(scope) && this.requested(scope) ? pinned : "";
+    return this.denial(scope) ? "" : pinned;
   }
 
   /**
@@ -900,7 +923,7 @@ export class WebImages {
     run?.off();
     this.candidates.delete(runId);
     this.perRun.delete(runId);
-    this.asked.delete(runId);
+    this.turns.delete(runId);
     for (const k of [...this.done.keys()]) if (k.startsWith(`${runId}\n`)) this.done.delete(k);
   }
 
@@ -929,20 +952,17 @@ export class WebImages {
 
   /**
    * `web_image_attach` (step 2–5). Codes: `web_bad_input`, `web_not_allowed`, `web_image_unavailable`,
-   * `web_image_none` (no such handle in this run), `web_image_limit` (the answer has its 3), `web_image_file_limit`
-   * (the conversation's files are full), the fetch's own (`web_blocked`, `web_http_error`, `web_too_large`, …) and
-   * `web_secret_blocked` (the caller shows it as `web_blocked`).
+   * `web_image_refused` (the turn's user message refuses pictures — `denial`), `web_image_none` (no such handle in
+   * this run), `web_image_limit` (the answer has its 3), `web_image_file_limit` (the conversation's files are full),
+   * the fetch's own (`web_blocked`, `web_http_error`, `web_too_large`, …) and `web_secret_blocked` (the caller shows it
+   * as `web_blocked`).
    */
   async attach(scope: ToolScope, raw: Record<string, unknown>): Promise<SkillResult> {
     const parsed = z.strictObject(WEB_IMAGE_ATTACH_TOOL.input).safeParse(raw);
     if (!parsed.success) return { ok: false, code: "web_bad_input" };
     const input = parsed.data as { image: string; caption: string };
-    if (!this.offered(scope))
-      return this.adult(scope.userId) && !scope.skills
-        ? { ok: false, code: "web_image_unavailable" }
-        : { ok: false, code: "web_not_allowed" };
-    // 확정 2: only when the user asked for pictures in this turn.
-    if (!this.requested(scope)) return { ok: false, code: "web_image_not_requested" };
+    const denied = this.denial(scope);
+    if (denied) return { ok: false, code: denied };
     const decoder = this.decoder();
     const web = this.o.web();
     const files = this.o.files();

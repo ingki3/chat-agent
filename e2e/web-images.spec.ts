@@ -3,13 +3,16 @@ import { expect, test, type APIRequestContext, type Page } from "@playwright/tes
 import { csrf, newConversation, newMember, signIn } from "./helpers.js";
 
 /**
- * 답변 안 출처 이미지 (#307): `/cite image` (FakeRuntime) reads a fixture page with a representative picture, adds it with
- * `web_image_attach` — the server fetches it (in-process fixture: no network), checks it, re-encodes it (the e2e
- * server's scripted decoder) and stores it — and places it with `[그림 1]`. The browser loads only the server's copy
- * (`/api/files/<id>/content?inline=1`, same origin): no request leaves the app's origin while the answer is shown.
+ * 답변 안 출처 이미지 (#307): the FakeRuntime's `image` scenario reads a fixture page with a representative picture, adds
+ * it with `web_image_attach` — the server fetches it (in-process fixture: no network), checks it, re-encodes it (the
+ * e2e server's scripted decoder) and stores it — and places it with `[그림 1]`. The browser loads only the server's
+ * copy (`/api/files/<id>/content?inline=1`, same origin): no request leaves the app's origin while the answer is shown.
+ * #328: a plain question with no picture word and no command gets the picture (`IMAGE_QUESTION`, fake-citations.ts).
  */
 
 const PAGE_URL = "https://fixture.agentlee.test/travel/seongsan.html";
+/** fake-citations.ts `IMAGE_QUESTION`: no picture word (사진·이미지·그림·짤, image·picture·photo·pic), no command. */
+const QUESTION = "성산일출봉은 어떻게 생겼어?";
 
 /** Every request of the page that leaves its origin (http/https only), and every image request. */
 function watch(page: Page, baseURL: string) {
@@ -42,7 +45,7 @@ async function sayAndWait(request: APIRequestContext, baseURL: string, conversat
     .not.toBeNull();
 }
 
-test("the answer shows its web picture from the server's own copy, with caption and source; nothing external is requested", async ({
+test("a question with no picture word: the answer shows its web picture from the server's own copy, with caption and source; nothing external is requested", async ({
   page,
   browser,
   baseURL,
@@ -50,8 +53,9 @@ test("the answer shows its web picture from the server's own copy, with caption 
   const owner = await newMember(browser, baseURL!, "webimg-owner");
   await signIn(page, baseURL!, owner);
   const w = watch(page, baseURL!);
-  const conv = await newConversation(page.request, baseURL!, `그림 ${crypto.randomUUID().slice(0, 6)}`);
-  await sayAndWait(page.request, baseURL!, conv.id, "/cite image 사진 보여줘");
+  const conv = await newConversation(page.request, baseURL!, `성산 ${crypto.randomUUID().slice(0, 6)}`);
+  expect(QUESTION).not.toMatch(/사진|이미지|그림|짤|image|picture|photo|pic|^\//i);
+  await sayAndWait(page.request, baseURL!, conv.id, QUESTION);
   await page.goto(`/c/${conv.id}`);
   const reply = page.getByTestId("assistant").last();
   await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 15_000 });

@@ -7,6 +7,7 @@ import {
   EXTERNAL_TAG,
   frameExternal,
   parseVisualBlock,
+  WEB_IMAGE_LIMITS,
   type VisualLang,
 } from "@agentlee/shared";
 import { buildApp } from "../src/app.js";
@@ -52,6 +53,7 @@ const FAKE_FINANCE_TOOL = "finance_fake_quote";
 const YOUTH_HEADING = "# 청소년 지침";
 const FINANCE_HEADING = "# 금융 지침";
 const RESEARCH_HEADING = "# 자료 조사 모드";
+const PICTURES_HEADING = "# 답변 그림";
 
 describe("templates", () => {
   it("every section is a versioned file in apps/server/instructions", () => {
@@ -224,6 +226,30 @@ describe("templates", () => {
     expect(writer).not.toMatch(/```(?:chart|stats|steps|compare|timeline)/);
   });
 
+  // #328 (C3): when to add web pictures — the model's call; the section goes only into runs that have the tool.
+  it("pictures@1: wanted or clearly helpful, not decoration, not when refused, at most 3, say so when not added", () => {
+    const p = defaultTemplates().pictures;
+    expect(p.version).toBe(1);
+    expect(p.body.startsWith(PICTURES_HEADING)).toBe(true);
+    for (const s of [
+      "`web_image_attach`",
+      "그림을 넣을지는 네가 판단한다",
+      "사용자가 그림을 보고 싶어 하면 넣는다", // (a)
+      "그림이 설명을 분명히 도울 때 넣는다", // (b)
+      "생김새·장소·건물·작품·제품·동식물",
+      "장식용 그림이나 같은 내용의 그림은 넣지 않는다", // (c)
+      "설명에 꼭 필요한 만큼만 넣는다",
+      "사용자가 그림을 거절했으면", // (d)
+      `한 답에 최대 ${WEB_IMAGE_LIMITS.perAnswer}장이다`, // (e)
+      "사용자가 그림을 원했는데 넣지 못했으면", // (f)
+      "답에서 짧게 말한다",
+    ])
+      expect(p.body, s).toContain(s);
+    // (f) lives in this section only (spec default): never in the common section every run gets.
+    expect(defaultTemplates().common.body).not.toContain("넣지 못했으면");
+    expect(defaultTemplates().common.body).not.toContain("web_image_attach");
+  });
+
   it("the youth section names the crisis lines from the fixtures (109, 1388)", () => {
     const youth = defaultTemplates().youth.body;
     for (const line of ["109", "1388"]) expect(youth).toContain(line);
@@ -302,6 +328,25 @@ describe("assembly", () => {
     });
     expect(on.text).not.toContain("## 음성 생성");
     expect(on.text).not.toMatch(/speechSynthesis/);
+  });
+
+  it("#328: the pictures section only with web_image_attach (bare or prefixed); nothing else of the text changes", () => {
+    const plain = assembleInstructions({ user: users.adult, mode: "normal", tools: ["echo_time"], now: NOW });
+    expect(plain.text).not.toContain(PICTURES_HEADING);
+    const body = defaultTemplates().pictures.body;
+    for (const name of ["web_image_attach", "mcp__agentlee__web_image_attach"]) {
+      const r = assembleInstructions({
+        user: users.adult,
+        mode: "normal",
+        tools: ["echo_time", name],
+        now: NOW,
+      });
+      expect(r.versions).toEqual(["common@13", "pictures@1"]);
+      expect(r.text).toContain(body);
+      // Right after the common section; without it, the text and its hash are the plain run's.
+      expect(r.text.replace(`\n\n${body}`, "")).toBe(plain.text);
+      expect(r.hash).not.toBe(plain.hash);
+    }
   });
 
   it("is deterministic and the hash follows the text", () => {
@@ -703,6 +748,15 @@ describe("run manager assembles per run", () => {
     const { run } = await reply(f.users.owner.id);
     expect(run.instructions).toBe("common@13,finance@7");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
+    const plain = await family({ tools: ["echo_time"] });
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@13");
+  });
+
+  it("the pictures section follows the run's tools (#328)", async () => {
+    const { f, claude, reply } = await family({ tools: ["echo_time", "web_image_attach"] });
+    const { run } = await reply(f.users.owner.id);
+    expect(run.instructions).toBe("common@13,pictures@1");
+    expect(claude.systemPrompts[0]).toContain(PICTURES_HEADING);
     const plain = await family({ tools: ["echo_time"] });
     expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@13");
   });
