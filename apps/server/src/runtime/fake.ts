@@ -71,8 +71,9 @@ import {
  *                     `@@tool@@` is a 1.5 s tool call there (the answer's text in two parts, #265)
  *   /secrettool       a tool call whose input and output carry secret-looking fields (#14)
  *   /cite <scenario>   real calls of our web and citation tools on the fixture pages (`fake-citations.ts`:
- *                     conflict, insufficient, partial, advice, reuse) and the scenario's answer with `[n]` markers: the run
- *                     manager's citation check then adds its note (#25)
+ *                     conflict, insufficient, partial, advice, reuse, image, shapes …) and the scenario's answer with `[n]`
+ *                     markers: the run manager's citation check then adds its note (#25); `shapes` adds three pictures
+ *                     of other shapes — 3:5, 1:5, 8:1 (#332)
  *   "성산일출봉은 어떻게 생겼어?" (`IMAGE_QUESTION`)   the `image` scenario of /cite (#328: a question with no
  *                     picture word — the runtime adds the page's picture on its own judgment)
  *   /cite-id <sourceId> <snippet>   one real `cite` of that id (e.g. another conversation's) and a cited sentence

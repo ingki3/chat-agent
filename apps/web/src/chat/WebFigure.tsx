@@ -1,5 +1,5 @@
-import { createContext } from "react";
-import type { FileFigure } from "@agentlee/shared";
+import { createContext, type CSSProperties } from "react";
+import { WEB_IMAGE_LIMITS, type FileFigure } from "@agentlee/shared";
 import { files } from "../api.js";
 import "./web-figure.css";
 
@@ -31,10 +31,43 @@ function pageHref(u: string): string | undefined {
   }
 }
 
+/** The box's ratio (width ÷ height) is kept within 1:4 … 4:1 (#332). */
+export const FIGURE_RATIO_LIMIT = 4;
+
+/**
+ * How a picture of a stored size is boxed (#332): `ratio` — its own width ÷ height limited to 1:4 … 4:1 (a limit itself
+ * is not cut); `crop` — beyond them only the excess is cut, a tall picture keeping its top, a wide one its centre;
+ * `naturalWidth` — the box's width at the picture's own scale, which it is never drawn wider than. The rest of the
+ * sizing is web-figure.css (the column, the 설정 limits).
+ */
+export type FigureBox = { ratio: number; crop: "top" | "center" | null; naturalWidth: number };
+
+/** A side of a size the server can have stored: a whole number of px, 48–1600. */
+const storedSide = (v: unknown): v is number =>
+  Number.isInteger(v) &&
+  (v as number) >= WEB_IMAGE_LIMITS.minSide &&
+  (v as number) <= WEB_IMAGE_LIMITS.storedMaxSide;
+
+/**
+ * The box of a picture by its stored size — or undefined, "no size" (C4: drawn only shrunk to the limits, its own ratio
+ * kept, nothing cut), when there is none or it is one the server cannot have stored (a side outside 48–1600 px, or
+ * beyond 8:1).
+ */
+export function figureBox(width: unknown, height: unknown): FigureBox | undefined {
+  if (!storedSide(width) || !storedSide(height)) return undefined;
+  if (Math.max(width, height) > WEB_IMAGE_LIMITS.maxAspect * Math.min(width, height)) return undefined;
+  const k = FIGURE_RATIO_LIMIT;
+  // Whole numbers compared as products: exactly 1:4 or 4:1 is within the limits.
+  if (width * k < height) return { ratio: 1 / k, crop: "top", naturalWidth: width };
+  if (width > height * k) return { ratio: k, crop: "center", naturalWidth: height * k };
+  return { ratio: width / height, crop: null, naturalWidth: width };
+}
+
 export function WebFigure({ fig }: { fig: FigureRef }) {
   const { figure } = fig;
   const href = pageHref(figure.pageUrl);
   const site = figure.site || (href ? new URL(href).hostname : "");
+  const box = figureBox(figure.width, figure.height);
   return (
     <figure className="web-figure" data-testid="web-figure" data-figure={figure.n}>
       {figure.withheld || !fig.fileId ? (
@@ -50,7 +83,18 @@ export function WebFigure({ fig }: { fig: FigureRef }) {
             loading="lazy"
             decoding="async"
             referrerPolicy="no-referrer"
-            {...(figure.width && figure.height ? { width: figure.width, height: figure.height } : {})}
+            // #332: a stored size boxes it (whole, or cut keeping its top or centre); no usable size — "free", only
+            // shrunk (no size attributes then: they would fix its width).
+            {...(box ? { width: figure.width, height: figure.height } : {})}
+            data-fit={box ? (box.crop ?? "whole") : "free"}
+            style={
+              box
+                ? ({
+                    "--figure-ratio": String(box.ratio),
+                    "--figure-natural-width": `${box.naturalWidth}px`,
+                  } as CSSProperties)
+                : undefined
+            }
             data-testid="web-figure-image"
           />
         </a>
