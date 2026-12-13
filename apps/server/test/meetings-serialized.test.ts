@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { batchFp } from "../src/meetings/translate.js";
 import { releaseGate, typedText } from "../src/runtime/fake.js";
-import { knownMasks } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownMasks } from "../src/secrets/known.js";
 import { closers, start } from "./helpers/meeting-app.js";
 import {
   answerWith,
@@ -397,5 +397,54 @@ describe("a piece's segments: a new write and the re-mask store the same (PR #34
     const fresh = segsOf().filter(([seq]) => !remasked.some(([s]) => s === seq));
     expect(fresh.length).toBeGreaterThan(0);
     expect(fresh.map(([, x]) => x)).toEqual(fresh.map(() => "[]"));
+  });
+});
+
+describe("a segment's words put together before its replacement is decided (PR #346 r6)", () => {
+  // Every piece's words begin alike: a value at that start is in each segment's words, nowhere else.
+  const SAME = (tag: string) => `공통297 ${tag} ${"가".repeat(140)}`;
+  const TEXTS_SAME = Object.fromEntries(
+    [100, 101, 200, 201, 300, 301, 400, 401].map((v) => [v, SAME(String(v))]),
+  ) as Record<number, string>;
+  const wordsOf = (
+    t: { db: { $client: { prepare(q: string): { all(id: string): unknown[] } } } },
+    id: string,
+  ) =>
+    (
+      t.db.$client
+        .prepare("select seq, segments from meeting_pieces where meeting_id = ? order by seq")
+        .all(id) as {
+        seq: number;
+        segments: string | null;
+      }[]
+    ).map((r) => [r.seq, (JSON.parse(r.segments ?? "[]") as { text: string }[]).map((x) => x.text)] as const);
+
+  it("a value only empty words hold: no segment written now is masked (the re-mask of the whole words masks none either)", async () => {
+    const t = await app({ texts: TEXTS_SAME });
+    const m = await create(t, {});
+    await upload(t, m, [1, 2]);
+    register('"text":"",');
+    await t.app.storedRescrub!.idle();
+    await upload(t, m, [3, 4]);
+    const words = wordsOf(t, m.conversation.id);
+    expect(words.length).toBeGreaterThanOrEqual(4);
+    for (const [, texts] of words)
+      for (const x of texts) {
+        expect(x.startsWith("공통297")).toBe(true);
+        expect(x).not.toContain(KNOWN_PLACEHOLDER);
+      }
+  });
+
+  it("a value at a segment's words' start: the segment the mask alone — words held back are never added after it", async () => {
+    const t = await app({ texts: TEXTS_SAME });
+    const m = await create(t, {});
+    await upload(t, m, [1, 2]);
+    register('"text":"공통297');
+    await t.app.storedRescrub!.idle();
+    // Piece 3 written now; piece 2's held words come with it, piece 3's with piece 4.
+    await upload(t, m, [3, 4]);
+    const words = wordsOf(t, m.conversation.id);
+    expect(words.length).toBeGreaterThanOrEqual(4);
+    for (const [, texts] of words) for (const x of texts) expect(x).toBe(KNOWN_PLACEHOLDER);
   });
 });

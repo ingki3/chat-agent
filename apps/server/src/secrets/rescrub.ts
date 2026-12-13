@@ -773,12 +773,26 @@ export class StoredRescrub {
             if (!next.fixed) unfixed++;
             else if (next.value !== v) set[c.name] = next.value;
           }
-          if (Object.keys(set).length)
-            changes.push({
-              rowid: row._rowid as number,
-              set: { ...set, ...(t.derived?.({ ...row, ...set }, sql) ?? {}) },
-              before: row,
-            });
+          if (Object.keys(set).length) {
+            // #297 (PR #346 r6): what is really stored — the columns after what is derived from them (an artifact
+            // version's content checked against its kind, its unreadable state included) — checked once more. A column
+            // still holding a value is not written, nor what is derived with it, and the row is not cleaned (counted).
+            const derived = t.derived?.({ ...row, ...set }, sql) ?? {};
+            const final: Record<string, unknown> = { ...set, ...derived };
+            const held = t.columns.filter(
+              (c) =>
+                typeof final[c.name] === "string" &&
+                storedHolds(final[c.name] as string, c.kind, this.registry),
+            );
+            if (held.length) {
+              unfixed++;
+              for (const c of held) delete final[c.name];
+              if (held.some((c) => Object.hasOwn(derived, c.name)))
+                for (const k of Object.keys(derived)) delete final[k];
+            }
+            if (Object.keys(final).length)
+              changes.push({ rowid: row._rowid as number, set: final, before: row });
+          }
         }
         if (changes.length) this.dirty = true;
         if (changes.length)

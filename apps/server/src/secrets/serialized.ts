@@ -4,13 +4,17 @@ import { maskTexts } from "../meetings/redact.js";
 import {
   KNOWN_PLACEHOLDER,
   knownMasks,
+  knownSafeEnd,
   knownSecrets,
+  MAX_KNOWN_LENGTH,
+  mergeRanges,
   scrubKnown,
   scrubKnownDeep,
   scrubParts,
   SETTLE_ROUNDS,
   type KnownSecrets,
   type PartsScrubCache,
+  wellFormed,
 } from "./known.js";
 
 export { SETTLE_ROUNDS };
@@ -76,9 +80,41 @@ export class SecretBlocked extends Error {
   }
 }
 
-/** Known values in a final string: complete values, every occurrence (overlapping ones too). */
+/**
+ * Known values in a final string: complete values, every occurrence (overlapping ones too) — in the form it is written
+ * in too (PR #346 r6: a lone surrogate goes as U+FFFD into SQLite and every UTF-8 output, `wellFormed`).
+ */
 export function finalHits(text: string, registry: KnownSecrets = knownSecrets): [number, number][] {
-  return knownMasks(text, { all: true, tail: false, registry });
+  const hits = knownMasks(text, { all: true, tail: false, registry });
+  const wf = wellFormed(text);
+  return wf === text ? hits : mergeRanges([...hits, ...knownMasks(wf, { all: true, tail: false, registry })]);
+}
+
+/**
+ * #297 (PR #346 r6): one output stream as its bytes really leave the process — an SSE response, app-server's stdin,
+ * the log. Each unit is checked with what was written right before it that could still be part of a known value
+ * (`knownSafeEnd`), in the form it is written in (`finalHits`): a value across two units is found too, not only one
+ * inside a unit.
+ */
+export class OutputGate {
+  private tail = "";
+  constructor(private readonly registry: KnownSecrets = knownSecrets) {}
+
+  /** The known values `unit`, written now, would hold or complete: their ranges in `unit`. None: it may go. */
+  hits(unit: string): [number, number][] {
+    if (!this.registry.matcher()) return [];
+    const at = this.tail.length;
+    return finalHits(this.tail + unit, this.registry)
+      .filter(([, b]) => b > at)
+      .map(([a, b]): [number, number] => [Math.max(a, at) - at, b - at]);
+  }
+
+  /** `unit` was written. */
+  wrote(unit: string): void {
+    const text = this.tail + unit;
+    const keep = this.registry.matcher() ? knownSafeEnd(text, this.registry) : text.length;
+    this.tail = text.slice(Math.max(keep, text.length - 4 * MAX_KNOWN_LENGTH));
+  }
 }
 
 /** A number token of a JSON text (outside its strings): `[a, b)`, and the object key it is the value of — for a number
@@ -760,8 +796,12 @@ export function finalText(
 ): string {
   const registry = opts.registry ?? knownSecrets;
   if (!registry.matcher() || !text) return text;
+  // PR #346 r6: checked in the form SQLite stores (a lone surrogate as U+FFFD, `wellFormed`; the same positions).
+  const wf = wellFormed(text);
   const masks = opts.cache
-    ? opts.cache.grownMasks(opts.name ?? "text", text, registry, true)
-    : knownMasks(text, { registry });
-  return masks.length ? scrubKnown(text, { registry }) : text;
+    ? opts.cache.grownMasks(opts.name ?? "text", wf, registry, true)
+    : knownMasks(wf, { registry });
+  return masks.length || (wf !== text && knownMasks(text, { registry }).length)
+    ? scrubKnown(text, { registry })
+    : text;
 }

@@ -2,7 +2,8 @@ import type { FastifyReply } from "fastify";
 import { APP_BUILD_HEADER } from "@agentlee/shared";
 import { BASE_HEADERS } from "./headers.js";
 import { logEvent } from "./logging.js";
-import { contentHits, finalHits, SECRET_BLOCKED, scrubForJson } from "./secrets/serialized.js";
+import { reflectedHeader } from "./secrets/http.js";
+import { contentHits, finalHits, OutputGate, SECRET_BLOCKED, scrubForJson } from "./secrets/serialized.js";
 
 /**
  * #297: one event's frame as it is written — its data checked as JSON text (field by field), then the frame whole; a
@@ -73,7 +74,8 @@ export function openSse(
 ): SseStream {
   reply.hijack();
   const res = reply.raw;
-  const build = reply.server.appBuild;
+  // #297 (PR #346 r6): a header that can reflect data, as the response hook writes it (this answer skips the hook).
+  const build = reply.server.appBuild ? reflectedHeader(reply.server.appBuild) : undefined;
   res.writeHead(200, {
     ...BASE_HEADERS,
     ...(build ? { [APP_BUILD_HEADER]: build } : {}),
@@ -99,11 +101,22 @@ export function openSse(
       if (!closed) onDrain();
     });
   };
+  /**
+   * #297 (PR #346 r6): each unit as the client really gets it — with what was written right before it (`OutputGate`:
+   * a value across two units is found too). One that would hold or complete a known value is not written (false).
+   */
+  const gate = new OutputGate();
+  const put = (chunk: string): boolean => {
+    if (gate.hits(chunk).length) return false;
+    write(chunk);
+    gate.wrote(chunk);
+    return true;
+  };
   // The opening comment through the same write (PR #293 r10): refused, the stream starts blocked — its first state is
-  // read at the drain.
-  write(": open\n\n");
+  // read at the drain. A fixed text (PR #346 r6): never masked — left out when it would be a known value.
+  put(": open\n\n");
   const heartbeat = setInterval(() => {
-    if (!closed && !blocked) write(": hb\n\n");
+    if (!closed && !blocked) put(": hb\n\n");
   }, opts.heartbeatMs ?? SSE_HEARTBEAT_MS);
   const finish = () => {
     if (closed) return;
@@ -123,11 +136,10 @@ export function openSse(
     send(event, data, id) {
       if (closed) return;
       const frame = sseFrame(event, data, id, opts.serverNumbers);
-      if (frame === undefined) {
+      if (frame === undefined || !put(frame)) {
         logEvent(reply.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
         return end();
       }
-      write(frame);
     },
     close: end,
     get closed() {

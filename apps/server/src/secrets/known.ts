@@ -1072,6 +1072,27 @@ function stripped(text: string): View {
   return out.done();
 }
 
+/**
+ * #297 (PR #346 r6): a text as it is really written — SQLite stores, and every UTF-8 output sends, each lone surrogate
+ * as U+FFFD (the replacement character). One code unit for one: a range found in it is the same range of the text.
+ */
+export function wellFormed(text: string): string {
+  return /[\uD800-\uDFFF]/.test(text)
+    ? text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD")
+    : text;
+}
+
+/** Ranges sorted and merged (overlapping or touching ones as one). */
+export function mergeRanges(ranges: readonly [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [a, b] of [...ranges].sort((x, y) => x[0] - y[0] || x[1] - y[1])) {
+    const last = out.at(-1);
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
 function apply(text: string, ranges: [number, number][], upTo: number): string {
   let out = "";
   let at = 0;
@@ -1097,7 +1118,9 @@ function settled(text: string, first: [number, number][], opts: { tail?: boolean
     if (!r.length) return cur;
     cur = apply(cur, r, cur.length);
   }
-  return knownMasks(cur, opts).length ? KNOWN_PLACEHOLDER : cur;
+  // PR #346 r6: the cap's own text checked too — none at all when even it would be one.
+  if (!knownMasks(cur, opts).length) return cur;
+  return knownMasks(KNOWN_PLACEHOLDER, opts).length ? "" : KNOWN_PLACEHOLDER;
 }
 
 /**
@@ -1106,14 +1129,21 @@ function settled(text: string, first: [number, number][], opts: { tail?: boolean
  * again until no known value is left in it (#297 ㉯).
  */
 export function scrubKnown(text: string, opts: { tail?: boolean; registry?: KnownSecrets } = {}): string {
-  const r = knownMasks(text, opts);
-  return r.length ? settled(text, r, opts) : text;
+  const wf = wellFormed(text);
+  if (wf === text) {
+    const r = knownMasks(text, opts);
+    return r.length ? settled(text, r, opts) : text;
+  }
+  // #297 (PR #346 r6): a lone surrogate is written as U+FFFD (`wellFormed`) — the text checked, and masked, in the form
+  // it is stored and sent in too (unchanged, it goes as it is: written, it is that form).
+  const r = mergeRanges([...knownMasks(text, opts), ...knownMasks(wf, opts)]);
+  return r.length ? settled(wf, r, opts) : text;
 }
 
 /**
  * `scrubKnown` for a header value or a URL: the marker percent-encoded, so the result stays ASCII — checked again as
  * it is written (the encoded marker is longer: only the round cap ends a text that keeps changing, and then the result
- * is the encoded marker alone).
+ * is the encoded marker alone — or nothing, when that itself is a known value).
  */
 export function scrubKnownAscii(
   text: string,
@@ -1128,7 +1158,10 @@ export function scrubKnownAscii(
     r = knownMasks(cur, opts);
     if (!r.length) return cur;
   }
-  return encodeURIComponent(KNOWN_PLACEHOLDER);
+  // PR #346 r6: the cap (the encoded marker alone) checked as it is written too — "" when even it would be a known
+  // value: the caller leaves that output out (a header removed).
+  const cap = encodeURIComponent(KNOWN_PLACEHOLDER);
+  return knownMasks(cap, opts).length ? "" : cap;
 }
 
 /** The ranges `scrubKnown` masks (sorted, merged; a cut-off secret at the end runs to the end). */

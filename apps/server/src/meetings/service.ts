@@ -2105,6 +2105,18 @@ export class MeetingService {
   }
 
   /**
+   * Masked words added to the segments they belong to (`segs`, copies) — PR #346 r6: the text a segment stores is put
+   * together before its replacement is decided (`storedSegs`), and never added to a segment its replacement took whole
+   * (its words the mask alone): what the re-mask of the whole text stores too.
+   */
+  private static addWords(segs: Segment[], ws: readonly Write[]): void {
+    for (const w of ws) {
+      const s = segs[w.index];
+      if (s && s.text !== KNOWN_PLACEHOLDER) s.text += w.text;
+    }
+  }
+
+  /**
    * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
    * the transcript's). Stored words only grow — as every write of them, through `storedSegs` (never refused).
    */
@@ -2115,7 +2127,7 @@ export class MeetingService {
       const r = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, rowId)).get();
       if (!r?.segments) continue;
       const segs = r.segments.map((x) => ({ ...x }));
-      for (const w of ws) if (segs[w.index]) segs[w.index]!.text += w.text;
+      MeetingService.addWords(segs, ws);
       this.o.db
         .update(meetingPieces)
         .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
@@ -3727,20 +3739,30 @@ export class MeetingService {
         const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
         if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
         const own = append ? (now.segments ?? []) : [];
-        // The new segments stored with no words yet: their words are appended below (or held).
-        const fresh = segments.map((x) => ({ ...x, text: "" }));
         const r = maskStream(
           this.held.get(meetingId),
           segments.map((x, i) => ({ rowId: row.id, index: own.length + i, raw: x.text })),
           false,
         );
+        // PR #346 r6: this row's words (what is not held) put into its segments before anything is decided — the row
+        // stored once, with its text (never a replacement made of empty words and then added to); words of earlier
+        // rows (held there before) appended to those.
+        const segs = [...own.map((x) => ({ ...x })), ...segments.map((x) => ({ ...x, text: "" }))];
+        MeetingService.addWords(
+          segs,
+          r.writes.filter((w) => w.rowId === row.id),
+        );
         const v = this.bump(meetingId);
         this.o.db
           .update(meetingPieces)
-          .set({ ...set, segments: this.storedSegs([...own, ...fresh]), version: v, updatedAt: t })
+          .set({ ...set, segments: this.storedSegs(segs), version: v, updatedAt: t })
           .where(eq(meetingPieces.id, row.id))
           .run();
-        this.appendWords(r.writes, v, t);
+        this.appendWords(
+          r.writes.filter((w) => w.rowId !== row.id),
+          v,
+          t,
+        );
         held = r.held;
         return true;
       })

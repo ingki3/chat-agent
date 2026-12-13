@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import Database from "better-sqlite3";
 import { renderPriorContext } from "./context.js";
 import { scrubKnown } from "../secrets/known.js";
-import { fixedText, scrubForJson } from "../secrets/serialized.js";
+import { OutputGate, scrubForJson } from "../secrets/serialized.js";
 import { runIsolated, spawnIsolated, type SpawnIsolatedOptions } from "../isolation/sandbox.js";
 import {
   ExitUnconfirmedError,
@@ -370,6 +370,8 @@ export class Rpc {
   private buf = "";
   private nextId = 1;
   private readonly pending = new Map<number, { resolve(m: RpcMessage): void; reject(e: Error): void }>();
+  /** What app-server's stdin really got — its lines and their terminators, one after the other (PR #346 r6). */
+  private readonly out = new OutputGate();
   exited = false;
   constructor(
     private readonly child: CodexChild,
@@ -437,24 +439,31 @@ export class Rpc {
    */
   private write(m: RpcMessage, credential = false): boolean {
     if (this.exited) return false;
-    let line: string;
-    if (credential) line = JSON.stringify(m);
-    else {
-      const checked = scrubForJson(m);
-      if (!checked.ok) return false;
-      line = JSON.stringify(checked.value);
-    }
-    this.child.stdin.write(line + "\n");
+    if (credential) return this.put(JSON.stringify(m), true);
+    const checked = scrubForJson(m);
+    return checked.ok && this.put(JSON.stringify(checked.value));
+  }
+
+  /**
+   * #297 (PR #346 r6): one line as app-server's stdin really gets it — its terminator included, with what was written
+   * right before it (`OutputGate`: a value across two lines is found too). One that would hold or complete a known value
+   * is not written (false). `credential`: written as it is (a credential for its own process, on purpose).
+   */
+  private put(line: string, credential = false): boolean {
+    if (this.exited) return false;
+    const unit = line + "\n";
+    if (!credential && this.out.hits(unit).length) return false;
+    this.child.stdin.write(unit);
+    this.out.wrote(unit);
     return true;
   }
 
   /**
-   * #297 (PR #346 r5): our own fixed answer to a request of app-server — an error with a fixed message, a fixed body:
-   * never masked, its line checked as it is written (`fixedText`); one holding a known value is not written.
+   * #297 (PR #346 r5, r6): our own fixed answer to a request of app-server — an error with a fixed message, a fixed
+   * body: never masked, its line checked as it is written (`put`); one holding a known value is not written.
    */
   private answerError(id: number | string, code: number, message: string): void {
-    const line = fixedText(JSON.stringify({ id, error: { code, message } }));
-    if (line && !this.exited) this.child.stdin.write(line + "\n");
+    this.put(JSON.stringify({ id, error: { code, message } }));
   }
 
   request(method: string, params: Json, opts: { credential?: boolean } = {}): Promise<Json> {
@@ -494,8 +503,12 @@ export class Rpc {
     });
   }
 
-  notify(method: string, params: Json) {
-    this.write({ method, params });
+  /**
+   * A fixed notification of ours (`initialized`) — a fixed body (PR #346 r6): never masked, its line checked as it is
+   * written (`put`). False: it could not go (the caller fails the session).
+   */
+  notify(method: string, params: Json): boolean {
+    return this.put(JSON.stringify({ method, params }));
   }
 }
 
@@ -715,7 +728,7 @@ export class CodexAdapter implements RuntimeAdapter {
         clientInfo: { name: "agentlee", title: null, version: "0.1.0" },
         capabilities: { experimentalApi: false, requestAttestation: false },
       });
-      rpc.notify("initialized", {});
+      if (!rpc.notify("initialized", {})) throw new RuntimeFailure("runtime_error");
       try {
         await rpc.request("thread/delete", { threadId });
       } catch (e) {
@@ -930,7 +943,7 @@ export class CodexAdapter implements RuntimeAdapter {
         // every notification and item is still checked against the pinned protocol table (fail closed).
         capabilities: { experimentalApi: chatgpt !== undefined, requestAttestation: false },
       });
-      rpc.notify("initialized", {});
+      if (!rpc.notify("initialized", {})) throw new RuntimeFailure("runtime_error");
       cancelled();
       if (chatgpt) {
         // A token about to expire is refreshed first: one refused request fewer.

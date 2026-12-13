@@ -171,7 +171,7 @@ import { logEvent, loggerOptions, rotatingFile } from "./logging.js";
 import { ErrorLog } from "./observability/errors.js";
 import { registerRoutePattern } from "./observability/policy.js";
 import { registerErrorHandling, registerErrorRoutes } from "./observability/routes.js";
-import { registerResponseScrub } from "./secrets/http.js";
+import { registerResponseScrub, scrubResponse } from "./secrets/http.js";
 import { StoredRescrub, type RescrubOptions } from "./secrets/rescrub.js";
 import { ConversationPurge, type PurgeOptions } from "./conversations/purge.js";
 import { MeetingService, MeetingSwitch, type MeetingLimits } from "./meetings/service.js";
@@ -565,7 +565,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       reply.headers(BASE_HEADERS).header("Cache-Control", "no-store");
       if (config.env === "production") reply.header("Content-Security-Policy", APP_CSP);
       if (appBuild && isApiPath(req.url)) reply.header(APP_BUILD_HEADER, appBuild);
-      return reply.code(400).send({ error: "invalid_request" });
+      // #297 (PR #346 r6): past every hook — through the response hook's own check here (its fixed code never masked).
+      reply.code(400).type("application/json; charset=utf-8");
+      return reply.send(scrubResponse(reply, JSON.stringify({ error: "invalid_request" })));
     },
   });
   const startedAt = Date.now();

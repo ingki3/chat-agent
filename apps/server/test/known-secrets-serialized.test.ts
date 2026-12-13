@@ -77,7 +77,8 @@ import {
   textHolds,
   toolResultFinal,
 } from "../src/secrets/serialized.js";
-import { sseFrame } from "../src/sse.js";
+import { openSse, sseFrame } from "../src/sse.js";
+import { loggerOptions } from "../src/logging.js";
 import { applyEvent, emptyLive } from "../../web/src/chat/stream.js";
 import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
 import { createFamily } from "./helpers/permission-matrix.js";
@@ -2271,4 +2272,187 @@ describe("every fixed body through one rule: never masked again, its empty form 
     expect(await spent()).toEqual([true, "{}"]);
     expect(t.db.$client.prepare("select count(*) as n from research_jobs").get()).toEqual({ n: 0 });
   });
+});
+
+describe("the true output boundary: the bytes that leave the process or are stored (PR #346 r6)", () => {
+  it("① the log as written: a fixed field that is a registered value left out of its record, and a value across two records — the records kept", async () => {
+    const stream = new PassThrough();
+    let out = "";
+    stream.on("data", (c: Buffer) => (out += c.toString("utf8")));
+    const http = Fastify({ logger: loggerOptions(stream) });
+    registerResponseScrub(http);
+    http.get("/missing", async (_req, reply) => reply.code(404).send({ error: "nf297log" }));
+    await http.ready();
+    closers.push(() => http.close());
+    expect((await http.inject({ method: "GET", url: "/missing" })).statusCode).toBe(404);
+    await vi.waitFor(() => expect(out).toContain("request completed"));
+    expect(out.split("\n").some((l) => l.endsWith('"msg":"incoming request"}'))).toBe(true);
+    out = "";
+    // The route's code and the fixed refusal code (an allowed field), and a value only the end of one record and the
+    // start of the next hold.
+    const across = '"msg":"incoming request"}\n{"level":40';
+    register("nf297log", SECRET_BLOCKED, across);
+    const r = await http.inject({ method: "GET", url: "/missing" });
+    expect([r.statusCode, r.body]).toEqual([500, ""]);
+    await vi.waitFor(() => expect(out).toContain("request completed"));
+    expect(holds(out)).toBe(false);
+    // The refusal is still logged — its fixed code left out.
+    const blocked = out.split("\n").find((l) => l.includes('"msg":"secrets.payload_blocked"'));
+    expect(blocked).toBeDefined();
+    expect(blocked).not.toContain("errorCode");
+  });
+
+  it("② an answer Fastify makes before routing: through the response hook's own check — its code never masked", async () => {
+    const app = await buildApp(loadConfig({ NODE_ENV: "test" }), { db: createTestDb(), logger: false });
+    apps.push(app);
+    const bad = async () => {
+      const r = await app.inject({ method: "GET", url: "/api/x/%ZZ" });
+      return [r.statusCode, r.body];
+    };
+    expect(await bad()).toEqual([400, '{"error":"invalid_request"}']);
+    register("invalid_request");
+    expect(await bad()).toEqual([500, JSON.stringify({ error: SECRET_BLOCKED })]);
+    register(SECRET_BLOCKED);
+    expect(await bad()).toEqual([500, ""]);
+  });
+
+  it("③ an SSE response's bytes: the opening comment and each frame checked with what was written right before them", async () => {
+    const http = Fastify();
+    http.get("/sse", (_req, reply) => {
+      const s = openSse(reply, { heartbeatMs: 60_000 });
+      s.send("x", { a: 1 }, 1);
+      s.close();
+    });
+    await http.ready();
+    closers.push(() => http.close());
+    const body = async () => (await http.inject({ method: "GET", url: "/sse" })).body;
+    expect(await body()).toBe(': open\n\nid: 1\nevent: x\ndata: {"a":1}\n\n');
+    // The opening comment itself a registered value: not written (a fixed text, never masked); the frame goes.
+    register(": open\n\n");
+    expect(await body()).toBe('id: 1\nevent: x\ndata: {"a":1}\n\n');
+    knownSecrets.remove(registered.pop());
+    // A value across the comment's end and the frame's start: the frame is not written — the stream ends.
+    register("\n\nid: 1\nevent");
+    expect(await body()).toBe(": open\n\n");
+  });
+
+  it("④⑤ Codex's stdin as written: a line with its terminator, and our fixed notification never masked", async () => {
+    const codex = async () => {
+      const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "codex-297-"));
+      closers.push(() => fs.rmSync(root, { recursive: true, force: true }));
+      const log = newLog();
+      const model = CODEX_MODELS[0]!.id;
+      const a = new CodexAdapter({
+        connection: () => ({
+          id: "c1",
+          dir: path.join(root, "conn"),
+          auth: { kind: "api_key", apiKey: "sk-proj-T297KEY" + "x".repeat(30) },
+        }),
+        spawn: replaySpawn({ x: { ...cx.answer("a b c d e f g h"), interruptAt: 9 } }, log, {
+          serverRequestAt: { prompt: "x", method: "item/commandExecution/requestApproval" },
+        }),
+        bundledCatalog: async () => ({
+          models: CODEX_MODELS.map((m) => ({ slug: m.id, base_instructions: "You are Codex." })),
+        }),
+        executable: "/nonexistent/codex",
+      });
+      let code: unknown;
+      try {
+        const s = await a.start({
+          conversationId: "c-297",
+          userId: "u-mom",
+          history: [],
+          systemPrompt: "지침",
+          model,
+          tools: [],
+          mcp: { url: "http://127.0.0.1:45678/mcp", token: "run-token-297" },
+        } as unknown as StartContext);
+        for await (const e of s.turn({ text: "x", model }).events) void e;
+      } catch (e) {
+        code = (e as { code?: unknown }).code;
+      }
+      // The bytes app-server's stdin got: each line and its terminator, one after the other.
+      return { code, stdin: log.lines.map((l) => `${l}\n`).join(""), answers: log.answers };
+    };
+    const before = await codex();
+    expect(before.code).toBe("runtime_policy");
+    expect(before.answers.filter((x) => x.id === 9999)).toHaveLength(1);
+    // ④ The fixed answer's end and the line's terminator: no field and no line alone holds it.
+    register('Agent Lee"}}\n');
+    const after = await codex();
+    expect(after.code).toBe("runtime_policy");
+    expect(after.answers.filter((x) => x.id === 9999)).toEqual([]);
+    expect(holds(after.stdin)).toBe(false);
+    // ⑤ Our fixed notification's name: never sent masked — the session cannot open (runtime_error).
+    register("initialized");
+    const refused = await codex();
+    expect(refused.code).toBe("runtime_error");
+    expect(holds(refused.stdin)).toBe(false);
+    expect(refused.stdin).not.toContain(KNOWN_PLACEHOLDER);
+  });
+
+  it("⑥ a header at the masking cap: its replacement checked too — the header left out when even that is a known value", async () => {
+    const http = Fastify();
+    registerResponseScrub(http);
+    http.get("/go", async (_req, reply) => reply.redirect("/next?k=SYN297loc", 303));
+    await http.ready();
+    closers.push(() => http.close());
+    const go = async () => (await http.inject({ method: "GET", url: "/go" })).headers.location;
+    expect(await go()).toBe("/next?k=SYN297loc");
+    register("SYN297loc");
+    expect(await go()).toBe(`/next?k=${encodeURIComponent(KNOWN_PLACEHOLDER)}`);
+    register(encodeURIComponent(KNOWN_PLACEHOLDER));
+    expect(await go()).toBeUndefined();
+  });
+
+  it("⑦ search text and an automatic title as SQLite stores them (a lone surrogate as U+FFFD): checked in that form", () => {
+    const db = createTestDb();
+    const users = new UserStore(db, new AppEvents());
+    const mom = users.create({ email: "m297s@example.com", name: "엄마", role: "member", passwordHash: "x" });
+    const store = new ConversationStore(db);
+    const conv = store.create(mom.id);
+    register("�SYN297sq");
+    // Holds the value only once its lone surrogate is written as U+FFFD.
+    const text = "앞 \uD800SYN297sq 뒤";
+    expect(holds(text)).toBe(false);
+    store.append(conv.id, { role: "user", parts: [{ type: "text", text }] });
+    const row = db.$client
+      .prepare(
+        "select m.search_text as s, c.title as t from messages m join conversations c on c.id = m.conversation_id where c.id = ?",
+      )
+      .get(conv.id) as { s: string; t: string };
+    for (const v of [row.s, row.t]) {
+      expect(holds(v)).toBe(false);
+      expect(v).toContain(KNOWN_PLACEHOLDER);
+    }
+  });
+
+  it("⑧ an artifact version as stored, after its kind's check: the fixed unreadable text itself a known value — never stored (a new version refused, a stored one left and counted)", async () => {
+    const t = await filesApp();
+    const scope = { userId: t.f.users.owner.id, conversationId: t.conv.id, runId: "r297" };
+    const chart = {
+      chart: {
+        type: "candle",
+        labels: ["d"],
+        series: [{ name: "s", values: [123456790], ohlc: [[123456789, 123456799, 123456780, 123456790]] }],
+      },
+    };
+    t.app.artifacts!.create(scope, { kind: "chart", title: "차트", ...chart } as never);
+    const marker = () =>
+      (
+        t.db.$client
+          .prepare(
+            "select count(*) as n from artifact_versions where instr(content, 'agentlee:artifact-redacted') > 0",
+          )
+          .get() as { n: number }
+      ).n;
+    // A number of its data (masked, the chart no longer fits its kind: the unreadable text) and that text's own words.
+    register("123456799", "agentlee:artifact-redacted");
+    await vi.waitFor(() => expect(t.app.storedRescrub!.failed()).toBeGreaterThan(0), { timeout: 10_000 });
+    expect(marker()).toBe(0);
+    expect(() => t.app.artifacts!.create(scope, { kind: "chart", title: "차트", ...chart } as never)).toThrow(
+      "artifact_redacted",
+    );
+    expect(marker()).toBe(0);
+  }, 20_000);
 });
