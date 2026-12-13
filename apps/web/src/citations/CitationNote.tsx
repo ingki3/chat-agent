@@ -132,9 +132,15 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
   const jump = () => {
     const marks = missingMarks(markId);
     if (!marks.length) return;
-    const el = marks[next.current % marks.length]!;
+    const at = next.current % marks.length;
+    const el = marks[at]!;
     next.current = (next.current + 1) % marks.length;
-    release?.();
+    // Made again on a thread drawn again (its conversation read again), until the user moves or sends.
+    release?.(() => {
+      const again = missingMarks(markId)[at];
+      again?.scrollIntoView({ block: "center" });
+      return !!again;
+    });
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.focus({ preventScroll: true });
   };

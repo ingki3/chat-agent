@@ -1,6 +1,6 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
-import { countJumps, followed, jumpButton, settled, still, wheelUp } from "./thread-follow-helpers.js";
+import { followed, instrument, jumpButton, settled, still, wheelUp } from "./thread-follow-helpers.js";
 
 /**
  * 회의록 모드 (#273 stages ②, ③ and ④) in desktop Chromium with a fake microphone (`--use-fake-device-for-media-stream`: a
@@ -318,7 +318,7 @@ test("start → the live panel (SSE, never polled) → a question while recordin
     await new Promise((r) => setTimeout(r, 800));
     await route.continue();
   });
-  await countJumps(d);
+  await instrument(d);
   await d.goto(`/c/${id}`);
   const box2 = d.getByLabel("메시지 입력");
   await box2.fill("초안 그대로");
@@ -356,13 +356,13 @@ test("start → the live panel (SSE, never polled) → a question while recordin
       await box2.fill("/long 150");
       await box2.press("Enter");
     },
-    { ref: "send", words: true },
+    { ref: "send", text: "/long 150", words: [50, 100] },
   );
   await direct.close();
 
   // At 390 px from the start: the list folded, the bar, the notice and the composer shown — and a question works.
   await page.setViewportSize({ width: 390, height: 844 });
-  await countJumps(page);
+  await instrument(page);
   await page.goto(`/c/${id}`);
   const narrow = page.getByTestId("meeting-panel");
   await expect(narrow.getByTestId("meeting-status")).toHaveText("완료");
@@ -387,7 +387,7 @@ test("start → the live panel (SSE, never polled) → a question while recordin
       await box3.fill("/long 150");
       await box3.press("Enter");
     },
-    { ref: "send", words: true },
+    { ref: "send", text: "/long 150", words: [50, 100] },
   );
 });
 

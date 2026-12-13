@@ -2,15 +2,12 @@ import { expect, test, type Page } from "@playwright/test";
 import { SON, useAccount } from "./helpers.js";
 import {
   box,
-  countJumps,
-  gap,
+  instrument,
   jumpButton,
-  jumps,
   openSeeded,
-  readingPlace,
+  readUpThenBack,
   scrollTop,
   seedConversation,
-  settled,
   still,
   thread,
 } from "./thread-follow-helpers.js";
@@ -44,30 +41,19 @@ async function dragScrollbarUp(page: Page, px: number) {
   await page.mouse.up();
 }
 
-const lastWord = (page: Page) =>
-  page
-    .getByTestId("assistant")
-    .nth(3)
-    .evaluate((el) =>
-      Math.max(0, ...[...(el.textContent ?? "").matchAll(/단어(\d+)/g)].map((m) => Number(m[1]))),
-    );
-
 for (const when of ["before", "growing"] as const)
   test(`C3 scrollbar · ${when === "before" ? "보낸 직후 답이 시작되기 전" : "답이 자라는 중"}: 스크롤바를 끌어 올리면 멈추고 읽던 자리가 남으며, 버튼으로 돌아가면 다시 따라간다`, async ({
     page,
     baseURL,
   }, info) => {
     test.skip(info.project.name !== "desktop", "a scrollbar to drag: the desktop project");
-    test.setTimeout(120_000);
+    test.setTimeout(150_000);
     await useAccount(page, SON);
-    await countJumps(page);
+    await instrument(page);
     const c = await seedConversation(page, baseURL!, "스크롤바");
     await openSeeded(page, c.id);
     const width = await thread(page).evaluate((el) => (el as HTMLElement).offsetWidth - el.clientWidth);
-    test.skip(
-      width === 0,
-      "no scrollbar to drag in this browser (width 0): spec v2 C3 takes CI's run as evidence",
-    );
+    test.skip(width === 0, "no scrollbar to drag in this browser (width 0)");
     // Lets the held send go (nothing to let go otherwise).
     let go = (): void => {};
     if (when === "before") {
@@ -78,7 +64,7 @@ for (const when of ["before", "growing"] as const)
         return route.fallback();
       });
     }
-    await box(page).fill("/long 200");
+    await box(page).fill("/long 300");
     await box(page).press("Enter");
     const reply = page.getByTestId("assistant").nth(3);
     if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
@@ -88,20 +74,7 @@ for (const when of ["before", "growing"] as const)
     await expect(jumpButton(page)).toBeVisible({ timeout: 500 });
     await still(page);
     expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
-    const place = await readingPlace(page);
     go();
-    const n = await lastWord(page);
-    await expect(reply).toContainText(`단어${n + 50}`, { timeout: 20_000 });
-    expect(Math.abs(await place.shift()), "reading place moved (px)").toBeLessThanOrEqual(2);
-    await expect(jumpButton(page)).toBeVisible();
-    const added0 = await jumps(page);
-    await jumpButton(page).click();
-    await expect.poll(() => gap(page), { timeout: 500, intervals: [10, 20, 40] }).toBeLessThanOrEqual(80);
-    const m = await lastWord(page);
-    await expect(reply).toContainText(`단어${m + 50}`, { timeout: 20_000 });
-    await expect.poll(() => gap(page), { timeout: 250, intervals: [10, 20, 40] }).toBeLessThanOrEqual(80);
-    await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 30_000 });
-    await expect.poll(() => gap(page), { timeout: 1000, intervals: [50, 100] }).toBeLessThanOrEqual(2);
-    expect((await jumps(page)) - added0, "times ↓ 맨 아래로 was added").toBe(0);
-    await settled(page, c.id);
+    await expect(reply).toContainText("단어5", { timeout: 15_000 });
+    await readUpThenBack(page, c.id, reply);
   });

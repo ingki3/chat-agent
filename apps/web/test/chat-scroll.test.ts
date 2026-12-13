@@ -3,20 +3,22 @@ import {
   Follower,
   GESTURE_MS,
   NEAR,
+  ThreadBinding,
   bindFollower,
-  keyMoves,
-  movedBeyondLayout,
-  wheelMoves,
+  keyWay,
+  wheelWay,
   type Clock,
+  type Mark,
   type ScrollBox,
   type Surroundings,
 } from "../src/chat/scroll.js";
 
 /**
- * The thread's following (#279, spec v2): only the user moving the thread (during a gesture, beyond what a change of
- * sizes explains) or the page moving it on purpose (`release`) stops it; only the user coming back down or `toBottom`
- * starts it again. The browser's anchoring and clamping, and late scroll events of the follower's own moves, never
- * count — they stopped the following right after a send (134–380 px from the end, "↓ 맨 아래로" shown).
+ * The thread's following (#279, spec v2). The user's movement is how far the shown content moved on screen during
+ * their gesture; only that (up by more than NEAR, ending more than NEAR from the bottom, never with an input saying
+ * "down") or the page's move on purpose (`release`) stops it; only a step of the user's down ending within NEAR of the
+ * bottom, or `toBottom`, starts it again. The browser's anchoring and clamping, growth below, and late scroll events
+ * never count — they stopped the following right after a send (134–380 px from the end, "↓ 맨 아래로" shown).
  */
 
 /** Something events are added to and taken off (counted, to see that a let-go thread keeps none). */
@@ -37,9 +39,15 @@ class Listeners {
   }
 }
 
-/** A thread: its content's height, its own height, and where it is scrolled to — clamped as a browser does. */
+/**
+ * A thread: its content's height, its own height, where it is scrolled to (clamped as a browser does), and the piece of
+ * content shown in its middle when a gesture starts — placed in the content, so its place on screen is that minus the
+ * scroll.
+ */
 class Box extends Listeners implements ScrollBox {
   private top = 0;
+  private piece = 0;
+  private gone = false;
   constructor(
     public height: number,
     public client: number,
@@ -61,23 +69,33 @@ class Box extends Listeners implements ScrollBox {
   scrollTo(o: { top: number }) {
     this.scrollTop = o.top;
   }
+  mark(): Mark {
+    this.piece = this.top + this.client / 2;
+    this.gone = false;
+    return () => (this.gone ? null : { top: this.piece - this.top, bottom: this.piece - this.top + 40 });
+  }
   /** px from its end. */
   get gap() {
     return this.height - this.top - this.client;
   }
-  /** Content below the view grows (or shrinks) by `dy`: a shrink at the end clamps the view, with no event. */
+  /** Content below the shown piece grows (or shrinks) by `dy`: a shrink at the end clamps the view, with no event. */
   grow(dy: number) {
     this.height += dy;
     this.scrollTop = this.top;
   }
-  /** Content above the view changes by `dy`: the browser's anchoring keeps what is shown, moving by as much. */
+  /** Content above the shown piece changes by `dy`: the browser's anchoring keeps what is shown, moving by as much. */
   growAbove(dy: number) {
     this.height += dy;
+    this.piece += dy;
     this.scrollTop = this.top + dy;
   }
-  /** The user (or the page) moves the view by `dy` (negative: up). */
+  /** The user moves the view by `dy` (negative: up). */
   move(dy: number) {
     this.scrollTop = this.top + dy;
+  }
+  /** The watched piece is replaced (a bubble by its message). */
+  replace() {
+    this.gone = true;
   }
 }
 
@@ -124,17 +142,24 @@ function following(height = 3000, client = 600) {
   return { box, clock, f, away: () => reported.at(-1) ?? false };
 }
 
+/** The user scrolls by `dy` in `steps` scroll events (negative: up). */
+function scroll(box: Box, f: Follower, dy: number, steps = 1) {
+  for (let i = 0; i < steps; i++) {
+    box.move(dy / steps);
+    f.scrolled();
+  }
+}
+
 describe("no input, no stopping (spec C1·C2)", () => {
   it("the recorded case: buttons go (clamped, no event), the new turn comes, anchoring's event far from the end", () => {
     const { box, f, away } = following();
     box.grow(-12); // the previous answer's buttons go while at the end: clamped, no scroll event
     box.grow(146); // the new turn, in the same frame
-    box.growAbove(0);
     expect(box.gap).toBeGreaterThan(NEAR);
     f.scrolled(); // the event the browser sends then — read as the user leaving, before #279
     expect(f.following).toBe(true);
     expect(away()).toBe(false);
-    f.resized(); // the size change it came with
+    f.resized();
     expect(box.gap).toBe(0);
   });
 
@@ -149,34 +174,13 @@ describe("no input, no stopping (spec C1·C2)", () => {
       expect(box.gap).toBe(0);
     }
   });
-
-  it("a wheel turned down at the end (nothing moves) with a late event meanwhile: still following", () => {
-    const { box, clock, f } = following();
-    f.input(); // the wheel: a gesture
-    box.grow(134);
-    f.scrolled();
-    expect(f.following).toBe(true);
-    clock.tick(GESTURE_MS);
-    expect(box.gap).toBe(0); // caught up once the gesture was over
-  });
-
-  it("only moves beyond what sizes explain count: anchoring and clamping never do", () => {
-    const at = (top: number, height: number, client = 600) => ({ top, height, client });
-    expect(movedBeyondLayout(at(2400, 3000), at(2388, 2988))).toBe(false); // anchored by the 12 px that went above
-    expect(movedBeyondLayout(at(2400, 3000), at(2400, 3134))).toBe(false); // grew below: not moved at all
-    expect(movedBeyondLayout(at(2400, 3000), at(2388, 3134))).toBe(false); // both at once
-    expect(movedBeyondLayout(at(2400, 3000), at(2400, 3000, 640))).toBe(false); // the thread's own height
-    expect(movedBeyondLayout(at(2400, 3000), at(2100, 3000))).toBe(true); // 300 px by the user
-    expect(movedBeyondLayout(at(2400, 3000), at(2280, 3024))).toBe(true); // 120 px while a line wrapped (24 px)
-  });
 });
 
 describe("the user moves the thread (spec C3)", () => {
   it("a wheel up stops it: the button shows, new content never moves the view; toBottom follows again", () => {
     const { box, clock, f, away } = following();
-    f.input();
-    box.move(-300);
-    f.scrolled();
+    f.input("up");
+    scroll(box, f, -300, 6);
     expect(f.following).toBe(false);
     expect(away()).toBe(true);
     const top = box.scrollTop;
@@ -192,11 +196,82 @@ describe("the user moves the thread (spec C3)", () => {
     expect(away()).toBe(false);
   });
 
+  it("a wheel's scroll applied before its event comes (the browser scrolls first): still the user's", () => {
+    const { box, f, away } = following();
+    box.move(-300); // the compositor moved the view…
+    f.input("up"); // …then the wheel's event, in the next frame
+    f.scrolled();
+    expect(f.following).toBe(false);
+    expect(away()).toBe(true);
+  });
+
+  for (const sizeFirst of [false, true])
+    for (const grows of [400, 24])
+      it(`300 px up while the content below grows ${grows} px — ${sizeFirst ? "the size change" : "the scroll event"} first (review r1 #1)`, () => {
+        const { box, clock, f, away } = following();
+        f.input("up");
+        box.move(-300);
+        if (sizeFirst) {
+          box.grow(grows);
+          f.resized();
+          f.scrolled();
+        } else {
+          f.scrolled();
+          box.grow(grows);
+          f.resized();
+        }
+        expect(f.following).toBe(false);
+        expect(away()).toBe(true);
+        clock.tick(GESTURE_MS * 2);
+        expect(box.gap).toBeGreaterThan(300); // never pulled back to the end
+      });
+
+  it("a wheel down at the end never stops it — the answer grows 200 px meanwhile, the view goes 60 px down (review r1 #2)", () => {
+    const { box, clock, f, away } = following();
+    f.input("down");
+    box.grow(200); // not pulled during the gesture
+    f.resized();
+    scroll(box, f, 60, 3);
+    expect(box.gap).toBe(140);
+    expect(f.following).toBe(true);
+    expect(away()).toBe(false);
+    clock.tick(GESTURE_MS);
+    expect(box.gap).toBe(0); // caught up once the gesture was over
+  });
+
+  it("…and a touch (no way said) going down while the answer grows: the content moves up on screen, still following", () => {
+    const { box, clock, f } = following();
+    f.input();
+    box.grow(200);
+    f.resized();
+    scroll(box, f, 60, 3);
+    expect(f.following).toBe(true);
+    clock.tick(GESTURE_MS);
+    expect(box.gap).toBe(0);
+  });
+
+  it("300 px up in 1 px steps stops it; coming back from 81 to 80 px starts it again, the button gone with it (review r1 #3)", () => {
+    const { box, f, away } = following();
+    f.input("up");
+    scroll(box, f, -300, 300);
+    expect(f.following).toBe(false);
+    expect(away()).toBe(true);
+    // Down to 81 px from the end, then the last pixel: within NEAR, by the user.
+    f.input("down");
+    scroll(box, f, 300 - (NEAR + 1), 300 - (NEAR + 1));
+    expect(box.gap).toBe(NEAR + 1);
+    expect(f.following).toBe(false);
+    expect(away()).toBe(true);
+    scroll(box, f, 1);
+    expect(box.gap).toBe(NEAR);
+    expect(f.following).toBe(true);
+    expect(away()).toBe(false);
+  });
+
   it("less than NEAR up keeps following: not pulled during the gesture, back at the end once it is over", () => {
     const { box, clock, f, away } = following();
-    f.input();
-    box.move(-50);
-    f.scrolled();
+    f.input("up");
+    scroll(box, f, -50, 5);
     expect(f.following).toBe(true);
     box.grow(100);
     f.resized();
@@ -210,15 +285,12 @@ describe("the user moves the thread (spec C3)", () => {
     const { box, clock, f } = following();
     f.input(); // touchstart
     f.input(); // touchmove
-    box.move(-40);
-    f.scrolled();
+    scroll(box, f, -40);
     expect(f.following).toBe(true);
-    box.move(-60);
-    f.scrolled();
+    scroll(box, f, -60);
     expect(f.following).toBe(false);
     clock.tick(200); // the finger lifted; the fling goes on
-    box.move(-50);
-    f.scrolled();
+    scroll(box, f, -50);
     clock.tick(GESTURE_MS - 1);
     box.grow(200);
     f.resized();
@@ -230,27 +302,35 @@ describe("the user moves the thread (spec C3)", () => {
 
   it("back within NEAR of the end by the user: following again", () => {
     const { box, f, away } = following();
-    f.input();
-    box.move(-500);
-    f.scrolled();
+    f.input("up");
+    scroll(box, f, -500, 5);
     expect(f.following).toBe(false);
-    f.input();
-    box.move(450);
-    f.scrolled();
+    f.input("down");
+    scroll(box, f, 450, 5);
     expect(f.following).toBe(true);
     expect(away()).toBe(false);
   });
 
-  it("inputs that move nothing — Tab, a press on the margin, a tap — never stop it, sizes changing meanwhile", () => {
+  it("a watched piece replaced mid-gesture (a bubble by its message): the movement goes on being measured", () => {
+    const { box, f } = following();
+    f.input("up");
+    scroll(box, f, -50);
+    box.replace();
+    scroll(box, f, -10); // something else watched from here
+    scroll(box, f, -100, 2);
+    expect(f.following).toBe(false);
+  });
+
+  it("inputs that move nothing — Tab, a press on the margin, a tap — never stop it, heights changing meanwhile (review r1 #7)", () => {
     const { box, clock, f } = following();
     f.input(); // Tab: the focus went on in the composer
-    box.growAbove(-12);
+    box.growAbove(-100); // above: 100 px less (anchored); below: 120 px more — 20 px more in all
     f.scrolled();
-    box.grow(200);
+    box.grow(120);
     f.scrolled();
     f.resized();
     expect(f.following).toBe(true);
-    expect(box.gap).toBe(200); // not pulled during the gesture…
+    expect(box.gap).toBe(120); // not pulled during the gesture…
     clock.tick(GESTURE_MS);
     expect(box.gap).toBe(0); // …caught up after it
     f.press(true); // a press on the thread's margin, held while the answer grows
@@ -267,18 +347,35 @@ describe("the user moves the thread (spec C3)", () => {
     expect(f.following).toBe(true);
   });
 
-  it("scrolling keys count outside fields only; Tab anywhere; a wheel needs a vertical turn without Ctrl", () => {
-    for (const k of ["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]) {
-      expect(keyMoves(k, false)).toBe(true);
-      expect(keyMoves(k, true)).toBe(false); // the composer's caret
+  it("at the end, content shrinking under a gesture clamps the view down on screen: not the user leaving", () => {
+    const { box, f } = following();
+    f.input();
+    box.grow(-300); // e.g. a long answer replaced by a short one: the view clamped
+    f.scrolled();
+    expect(f.following).toBe(true);
+  });
+
+  it("scrolling keys count outside fields only, with their way; Tab anywhere, no way; a wheel needs a vertical turn", () => {
+    for (const [k, way] of [
+      ["PageUp", "up"],
+      ["Home", "up"],
+      ["ArrowUp", "up"],
+      ["PageDown", "down"],
+      ["End", "down"],
+      ["ArrowDown", "down"],
+    ] as const) {
+      expect(keyWay(k, false, false)).toBe(way);
+      expect(keyWay(k, false, true)).toBe(false); // the composer's caret
     }
-    expect(keyMoves("Tab", true)).toBe(true);
-    expect(keyMoves("Enter", false)).toBe(false);
-    expect(keyMoves("a", false)).toBe(false);
-    expect(wheelMoves({ deltaY: -100, ctrlKey: false })).toBe(true);
-    expect(wheelMoves({ deltaY: 100, ctrlKey: false })).toBe(true);
-    expect(wheelMoves({ deltaY: -100, ctrlKey: true })).toBe(false); // a pinch: zoom
-    expect(wheelMoves({ deltaY: 0, ctrlKey: false })).toBe(false); // sideways
+    expect(keyWay(" ", false, false)).toBe("down");
+    expect(keyWay(" ", true, false)).toBe("up");
+    expect(keyWay(" ", false, true)).toBe(false);
+    expect(keyWay("Tab", false, true)).toBe(null);
+    expect(keyWay("Enter", false, false)).toBe(false);
+    expect(wheelWay({ deltaY: -100, ctrlKey: false })).toBe("up");
+    expect(wheelWay({ deltaY: 100, ctrlKey: false })).toBe("down");
+    expect(wheelWay({ deltaY: -100, ctrlKey: true })).toBe(false); // a pinch: zoom
+    expect(wheelWay({ deltaY: 0, ctrlKey: false })).toBe(false); // sideways
   });
 });
 
@@ -313,14 +410,12 @@ describe("a move on purpose: release (spec C4)", () => {
     f.press(false);
     f.release();
     expect(f.following).toBe(false);
-    box.move(-30); // early: still within NEAR of the end
-    f.scrolled();
+    scroll(box, f, -30); // early: still within NEAR of the end
     box.grow(50);
     f.resized();
     f.scrolled();
     expect(f.following).toBe(false);
-    box.move(-800); // midway
-    f.scrolled();
+    scroll(box, f, -800); // midway
     box.grow(120);
     f.resized();
     expect(f.following).toBe(false);
@@ -336,15 +431,12 @@ describe("a move on purpose: release (spec C4)", () => {
   it("resumed by the user coming back down, or by toBottom", () => {
     const { box, f } = following();
     f.release();
-    box.move(-1000);
-    f.scrolled();
-    f.input();
-    box.move(990);
-    f.scrolled();
+    scroll(box, f, -1000);
+    f.input("down");
+    scroll(box, f, 990, 3);
     expect(f.following).toBe(true);
     f.release();
-    box.move(-1000);
-    f.scrolled();
+    scroll(box, f, -1000);
     f.toBottom();
     expect(f.following).toBe(true);
     expect(box.gap).toBe(0);
@@ -354,8 +446,9 @@ describe("a move on purpose: release (spec C4)", () => {
     const { box, f } = following();
     f.input(); // a tap on the jump button
     f.release();
-    box.move(-20); // the smooth move's first steps, within NEAR
-    f.scrolled();
+    scroll(box, f, -20); // the smooth move's first steps, within NEAR
+    expect(f.following).toBe(false);
+    scroll(box, f, 25); // and back within NEAR: still the page's, not resumed
     expect(f.following).toBe(false);
   });
 });
@@ -379,6 +472,8 @@ function surroundings(clock: Clock) {
   return { around, win, doc, watched, resize: (el: object) => watched.get(el)?.() };
 }
 
+const asEl = (b: Box) => b as unknown as HTMLElement;
+
 describe("binding (spec C5): a thread drawn again is bound again, the old one let go", () => {
   it("watches its thread and content, and lets every listener, observer and timer go when unbound", () => {
     const clock = new FakeClock();
@@ -386,7 +481,7 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
     const a = new Box(3000, 600);
     const aInner = {};
     const away: boolean[] = [];
-    const first = bindFollower(a as unknown as HTMLElement, aInner as Element, (v) => away.push(v), s.around);
+    const first = bindFollower(asEl(a), aInner as Element, (v) => away.push(v), s.around, undefined, a);
     expect(a.gap).toBe(0); // starts at the end
     a.grow(200);
     s.resize(aInner);
@@ -405,7 +500,7 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
 
     const b = new Box(4000, 600);
     const bInner = {};
-    bindFollower(b as unknown as HTMLElement, bInner as Element, (v) => away.push(v), s.around);
+    bindFollower(asEl(b), bInner as Element, (v) => away.push(v), s.around, undefined, b);
     expect(b.gap).toBe(0);
     b.grow(300);
     s.resize(bInner);
@@ -423,7 +518,7 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
       const s = surroundings(clock);
       const el = new Box(3000, 600);
       const inner = {};
-      bindFollower(el as unknown as HTMLElement, inner as Element, () => {}, s.around);
+      bindFollower(asEl(el), inner as Element, () => {}, s.around, undefined, el);
       el.emit("pointerdown", { pointerType: "mouse" });
       el.grow(300);
       s.resize(inner);
@@ -436,8 +531,7 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
     const clock = new FakeClock();
     const s = surroundings(clock);
     const el = new Box(3000, 600);
-    const inner = {};
-    bindFollower(el as unknown as HTMLElement, inner as Element, () => {}, s.around);
+    bindFollower(asEl(el), {} as Element, () => {}, s.around, undefined, el);
     el.emit("pointerdown", { pointerType: "touch" });
     expect(clock.pending).toBe(0); // a touch's gesture comes from its touch events
   });
@@ -446,14 +540,91 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
     const clock = new FakeClock();
     const s = surroundings(clock);
     const el = new Box(3000, 600);
-    bindFollower(el as unknown as HTMLElement, {} as Element, () => {}, s.around);
+    bindFollower(asEl(el), {} as Element, () => {}, s.around, undefined, el);
     const field = { matches: (sel: string) => sel.includes("textarea") };
-    s.doc.emit("keydown", { key: "ArrowUp", target: field });
+    s.doc.emit("keydown", { key: "ArrowUp", shiftKey: false, target: field });
     expect(clock.pending).toBe(0);
-    s.doc.emit("keydown", { key: "PageUp", target: { matches: () => false } });
+    s.doc.emit("keydown", { key: "PageUp", shiftKey: false, target: { matches: () => false } });
     expect(clock.pending).toBe(1);
     clock.tick(GESTURE_MS);
-    s.doc.emit("keydown", { key: "Tab", target: field });
+    s.doc.emit("keydown", { key: "Tab", shiftKey: false, target: field });
     expect(clock.pending).toBe(1);
+  });
+});
+
+describe("a move on purpose survives a thread drawn again (review r1 #8)", () => {
+  /** A binding whose thread is drawn again on demand (the conversation read again after its read failed). */
+  function bound() {
+    const clock = new FakeClock();
+    const s = surroundings(clock);
+    const away: boolean[] = [];
+    const binding = new ThreadBinding(
+      (v) => away.push(v),
+      () => s.around,
+      (el) => el as unknown as Box,
+    );
+    let thread = new Box(3000, 600);
+    binding.content({} as HTMLElement);
+    binding.scroller(asEl(thread));
+    return {
+      binding,
+      away,
+      thread: () => thread,
+      redraw: () => {
+        binding.scroller(null);
+        binding.content(null);
+        thread = new Box(3000, 600);
+        binding.content({} as HTMLElement);
+        binding.scroller(asEl(thread));
+      },
+    };
+  }
+  /** A result link's move: there (500 px from the top), made again on whatever thread is shown. */
+  const linkTo = (b: ReturnType<typeof bound>) => {
+    let made = 0;
+    const again = () => {
+      b.thread().scrollTop = 500;
+      made++;
+      return true;
+    };
+    b.binding.release(again);
+    again();
+    return () => made;
+  };
+
+  it("drawn again while the link's move stands: there again, not following, the button shown", () => {
+    const b = bound();
+    const made = linkTo(b);
+    b.redraw();
+    expect(made()).toBe(2);
+    expect(b.thread().scrollTop).toBe(500);
+    b.thread().grow(400);
+    b.thread().emit("scroll");
+    expect(b.thread().scrollTop).toBe(500); // not pulled down
+    expect(b.away.at(-1)).toBe(true);
+  });
+
+  it("the user moved meanwhile, or sent: drawn again at the end, following", () => {
+    const moved = bound();
+    linkTo(moved);
+    moved.thread().emit("wheel", { deltaY: 120, ctrlKey: false });
+    moved.thread().move(100);
+    moved.thread().emit("scroll");
+    moved.redraw();
+    expect(moved.thread().gap).toBe(0);
+
+    const sent = bound();
+    linkTo(sent);
+    sent.binding.toBottom();
+    sent.redraw();
+    expect(sent.thread().gap).toBe(0);
+  });
+
+  it("its target gone from the thread drawn again: at the end, following", () => {
+    const b = bound();
+    b.binding.release(() => false);
+    b.redraw();
+    expect(b.thread().gap).toBe(0);
+    expect(b.away.at(-1)).toBe(false);
   });
 });

@@ -564,9 +564,15 @@ export function ChatPage() {
     const el = document.getElementById(`m-${target}`);
     if (!el) return;
     scrolledTo.current = linkKey;
-    // Moved there on purpose: the thread stops following, so new content never pulls it back down (#279).
-    release();
-    el.scrollIntoView({ block: "start" });
+    // Moved there on purpose: the thread stops following, so new content never pulls it back down — and a thread drawn
+    // again (the conversation read again after its read failed) comes back here, until the user moves or sends (#279).
+    const goThere = () => {
+      const m = document.getElementById(`m-${target}`);
+      m?.scrollIntoView({ block: "start" });
+      return !!m;
+    };
+    release(goThere);
+    goThere();
   }, [
     target,
     found,

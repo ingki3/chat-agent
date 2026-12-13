@@ -638,7 +638,7 @@ test("follows the reply at the bottom, stops when scrolled up, ↓ brings it bac
   expect(await thread.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
   expect(await gap()).toBeLessThan(80);
   // The user's own scrolling — the wheel, or a finger on a phone (#279: a move made by code never counts as theirs).
-  await scrollUp(page, 5000, isMobile);
+  await scrollUp(page, 1500, isMobile);
   await still(page);
   await expect(page.getByRole("button", { name: "↓ 맨 아래로" })).toBeVisible();
   await expect(reply(page)).toContainText("단어220", { timeout: 15_000 });

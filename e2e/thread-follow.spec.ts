@@ -1,16 +1,17 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { MOM, SON, csrf, newMember, signIn, useAccount } from "./helpers.js";
 import {
   box,
-  countJumps,
   followed,
   gap,
+  instrument,
   jumpButton,
-  jumps,
+  lastWord,
   openSeeded,
   pageUp,
+  placeStart,
   post,
-  readingPlace,
+  readUpThenBack,
   refocus,
   runEnded,
   scrollTop,
@@ -28,7 +29,7 @@ import {
  * never shows unless the user moved the thread away — the browser's own corrections (anchoring and clamping when
  * heights change) and late scroll events never count as the user. Places the user or the page chose stay: reading up
  * while it streams (wheel, PageUp, touch), a result link, a jump to an uncited paragraph. Every send is measured on its
- * own answer (thread-follow-helpers.ts `followed`, C1 ①–④).
+ * own answer, in the page, frame by frame (thread-follow-helpers.ts `followed`, C1 ①–④).
  */
 
 const send = async (page: Page, text: string) => {
@@ -38,17 +39,19 @@ const send = async (page: Page, text: string) => {
 
 async function seeded(page: Page, baseURL: string, title: string, who = SON) {
   await useAccount(page, who);
-  await countJumps(page);
+  await instrument(page);
   const c = await seedConversation(page, baseURL, title);
   await openSeeded(page, c.id);
   return c;
 }
 
+const WORDS = [50, 100];
+
 test("C1: 긴 대화에서 연속 3번 보내도 매번 맨 아래에 붙어 따라가고 '↓ 맨 아래로'가 나오지 않는다", async ({
   page,
   baseURL,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(150_000);
   const c = await seeded(page, baseURL!, "따라가기 C1");
   // A reply streamed word by word, one that comes in big chunks (many words a frame, as a real reply often does),
   // and word by word again.
@@ -57,14 +60,14 @@ test("C1: 긴 대화에서 연속 3번 보내도 매번 맨 아래에 붙어 따
       page,
       () => c.id,
       () => send(page, text),
-      { ref: "send", words: true },
+      { ref: "send", text, words: WORDS },
     );
 });
 
 test("C2a: 새 대화 화면에서 보낸 첫 요청 — 대화 화면의 스레드가 처음 연결된 때부터", async ({ page }) => {
   test.setTimeout(90_000);
   await useAccount(page, SON);
-  await countJumps(page);
+  await instrument(page);
   await page.goto("/");
   let id = "";
   await box(page).fill("/long 400");
@@ -74,10 +77,9 @@ test("C2a: 새 대화 화면에서 보낸 첫 요청 — 대화 화면의 스레
     async () => {
       await box(page).press("Enter");
       await page.waitForURL(/\/c\/[^/#?]+$/);
-      await thread(page).waitFor();
       id = new URL(page.url()).pathname.split("/c/")[1]!;
     },
-    { ref: "send", words: true },
+    { ref: "thread", text: "/long 400", words: WORDS },
   );
   // The answer outgrew the thread: following it was needed.
   expect(await thread(page).evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
@@ -91,7 +93,7 @@ test("C2b: 스레드보다 긴 요청 글 — 말풍선의 아래 끝이 보이�
     page,
     () => c.id,
     () => send(page, text),
-    { ref: "send", words: true },
+    { ref: "send", text, words: WORDS },
   );
   const bubble = (await page.getByTestId("user-message").last().boundingBox())!;
   expect(bubble.height).toBeGreaterThan((await thread(page).boundingBox())!.height);
@@ -106,19 +108,35 @@ test("C2c: 전송 확인을 못 한 요청 — 그 순간에도 맨 아래, 이�
     lose = false;
     return route.abort("connectionreset");
   });
-  const added0 = await jumps(page);
-  await send(page, "/long 120");
+  const text = "/long 120";
+  // The lost send: its bubble at the bottom within 0.5 s, the button never shown, "다시 보내기" there to press.
+  await page.evaluate((t) => {
+    (window as unknown as { __follow: { begin: (s: unknown) => void } }).__follow.begin({
+      ref: "send",
+      text: t,
+      fresh: true,
+      words: [],
+      answerId: null,
+    });
+  }, text);
+  await send(page, text);
   const unknown = page.getByTestId("send-unknown");
   await expect(unknown).toBeVisible({ timeout: 15_000 });
-  await expect.poll(() => gap(page), { timeout: 500 }).toBeLessThanOrEqual(80);
+  const lost = await page.evaluate(() =>
+    (
+      window as unknown as { __follow: { result: () => { first: number | null; jumps: number } } }
+    ).__follow.result(),
+  );
+  expect(lost.first, "① ≤ 80 px with the bubble's bottom in view, ms after it showed").not.toBeNull();
+  expect(lost.first!).toBeLessThanOrEqual(500);
+  expect(lost.jumps).toBe(0);
   const retry = unknown.getByRole("button", { name: "다시 보내기" });
   await expect(retry).toBeInViewport();
-  expect(await jumps(page)).toBe(added0);
   await followed(
     page,
     () => c.id,
     () => retry.click(),
-    { ref: "send", words: true },
+    { ref: "act", text, words: WORDS },
   );
 });
 
@@ -145,14 +163,10 @@ test("C2d: 답 마무리 중 누른 Enter — 실제로 자동 전송된 때부�
     page,
     () => c.id,
     async () => {
-      const posted = page.waitForRequest(
-        (r) => r.method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${c.id}/messages`,
-      );
       holding = false;
       for (const r of held.splice(0)) await r.continue();
-      await posted;
     },
-    { ref: "send", words: true },
+    { ref: "post", text: "/long 120", words: WORDS },
   );
 });
 
@@ -170,13 +184,17 @@ test("C2f: 위로 올려 읽던 중 보내면 보내기가 이긴다 — 맨 아
     page,
     () => c.id,
     () => send(page, "/long 120"),
-    { ref: "send", words: true },
+    {
+      ref: "send",
+      text: "/long 120",
+      words: WORDS,
+    },
   );
   await expect(jumpButton(page)).toHaveCount(0);
 });
 
 /** The user scrolls (their own input) until `target` is fully in the thread's view. */
-async function scrollToSee(page: Page, target: ReturnType<Page["locator"]>, mobile: boolean) {
+async function scrollToSee(page: Page, target: Locator, mobile: boolean) {
   for (let i = 0; i < 15; i++) {
     if (
       await target.evaluate((el) => {
@@ -207,7 +225,7 @@ test("C2g: ✎ 수정 후 다시 보내기 — 서버가 받아 새 답 칸이 �
     page,
     () => c.id,
     () => page.locator(".editbox").getByRole("button", { name: "다시 보내기" }).click(),
-    { ref: "answer", words: true },
+    { ref: "answer", words: WORDS },
   );
 });
 
@@ -218,7 +236,11 @@ test("C2h: ↻ 다시 생성 — 서버가 받아 새 답 칸이 보인 때부�
     page,
     () => c.id,
     () => send(page, "/long 120"),
-    { ref: "send", words: true },
+    {
+      ref: "send",
+      text: "/long 120",
+      words: WORDS,
+    },
   );
   const again = page.getByTestId("assistant").last().getByRole("button", { name: "↻ 다시 생성" });
   await expect(again).toBeInViewport();
@@ -226,7 +248,7 @@ test("C2h: ↻ 다시 생성 — 서버가 받아 새 답 칸이 보인 때부�
     page,
     () => c.id,
     () => again.click(),
-    { ref: "answer", words: true },
+    { ref: "answer", words: WORDS },
   );
 });
 
@@ -234,14 +256,12 @@ test("C2i: 다이어그램 고치기 — 서버가 받아 새 답 칸이 보인 
   test.setTimeout(120_000);
   const c = await seeded(page, baseURL!, "다이어그램 고치기");
   const broken = "flowchart TD\n  A[시작 --> B((";
+  const text = `/mdecho\n그림입니다.\n\n\`\`\`mermaid\n${broken}\n\`\`\``;
   await followed(
     page,
     () => c.id,
-    () => send(page, `/mdecho\n그림입니다.\n\n\`\`\`mermaid\n${broken}\n\`\`\``),
-    {
-      ref: "send",
-      words: false,
-    },
+    () => send(page, text),
+    { ref: "send", text },
   );
   const fix = page.getByTestId("assistant").last().getByTestId("mermaid-fix");
   await expect(fix).toBeEnabled({ timeout: 20_000 });
@@ -250,7 +270,7 @@ test("C2i: 다이어그램 고치기 — 서버가 받아 새 답 칸이 보인 
     page,
     () => c.id,
     () => fix.click(),
-    { ref: "answer", words: false },
+    { ref: "answer" },
   );
 });
 
@@ -260,7 +280,7 @@ test("C2j: 대화를 불러오는 중에 누른 Enter — 소유가 확인되어
 }) => {
   test.setTimeout(90_000);
   await useAccount(page, SON);
-  await countJumps(page);
+  await instrument(page);
   const c = await seedConversation(page, baseURL!, "보류 전송");
   // The conversation's own read waits: whose conversation it is stays unknown meanwhile (its messages show).
   let open!: () => void;
@@ -278,22 +298,10 @@ test("C2j: 대화를 불러오는 중에 누른 Enter — 소유가 확인되어
   await followed(
     page,
     () => c.id,
-    async () => {
-      const posted = page.waitForRequest(
-        (r) => r.method() === "POST" && new URL(r.url()).pathname === `/api/conversations/${c.id}/messages`,
-      );
-      open();
-      await posted;
-    },
-    { ref: "send", words: true },
+    async () => open(),
+    { ref: "post", text: "/long 120", words: WORDS },
   );
 });
-
-/** The highest "단어N" an answer shows. */
-const lastWord = (reply: ReturnType<Page["locator"]>) =>
-  reply.evaluate((el) =>
-    Math.max(0, ...[...(el.textContent ?? "").matchAll(/단어(\d+)/g)].map((m) => Number(m[1]))),
-  );
 
 const C3_INPUTS = [
   { input: "wheel", project: "desktop" },
@@ -308,7 +316,7 @@ for (const { input, project } of C3_INPUTS)
       baseURL,
     }, info) => {
       test.skip(info.project.name !== project, `${input}: the ${project} project`);
-      test.setTimeout(120_000);
+      test.setTimeout(150_000);
       const c = await seeded(page, baseURL!, `올려 읽기 ${input}`);
       // Lets the held send go (nothing to let go otherwise).
       let go = (): void => {};
@@ -321,7 +329,7 @@ for (const { input, project } of C3_INPUTS)
           return route.fallback();
         });
       }
-      await send(page, "/long 200");
+      await send(page, "/long 300");
       const reply = page.getByTestId("assistant").nth(3);
       if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
       else await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
@@ -337,24 +345,9 @@ for (const { input, project } of C3_INPUTS)
         await still(page);
       }
       expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
-      const place = await readingPlace(page);
       go();
-      // 50 more words while the user reads up there: the place stays, the button too.
-      const n = await lastWord(reply).catch(() => 0);
-      await expect(reply).toContainText(`단어${n + 50}`, { timeout: 20_000 });
-      expect(Math.abs(await place.shift()), "reading place moved (px)").toBeLessThanOrEqual(2);
-      await expect(jumpButton(page)).toBeVisible();
-      // Back by the button: following again (C1 ②–④ from here).
-      const added0 = await jumps(page);
-      await jumpButton(page).click();
-      await expect.poll(() => gap(page), { timeout: 500, intervals: [10, 20, 40] }).toBeLessThanOrEqual(80);
-      const m = await lastWord(reply);
-      await expect(reply).toContainText(`단어${m + 50}`, { timeout: 20_000 });
-      await expect.poll(() => gap(page), { timeout: 250, intervals: [10, 20, 40] }).toBeLessThanOrEqual(80);
-      await expect(reply).toHaveAttribute("data-status", "complete", { timeout: 30_000 });
-      await expect.poll(() => gap(page), { timeout: 1000, intervals: [50, 100] }).toBeLessThanOrEqual(2);
-      expect((await jumps(page)) - added0, "times ↓ 맨 아래로 was added").toBe(0);
-      await settled(page, c.id);
+      await expect(reply).toContainText("단어5", { timeout: 15_000 });
+      await readUpThenBack(page, c.id, reply);
     });
 
 test("C3 (움직임 없는 입력): 답이 자라는 중의 Tab·여백 누름·탭은 따라가기를 끄지 않는다", async ({
@@ -381,7 +374,11 @@ test("C3 (움직임 없는 입력): 답이 자라는 중의 Tab·여백 누름·
     page,
     () => c.id,
     () => send(page, "/long 150"),
-    { ref: "send", words: true },
+    {
+      ref: "send",
+      text: "/long 150",
+      words: WORDS,
+    },
   );
   await noise;
 });
@@ -428,7 +425,7 @@ for (const cached of [false, true])
     test.setTimeout(120_000);
     const me = await newMember(browser, baseURL!, "follow-link");
     await signIn(page, baseURL!, me);
-    await countJumps(page);
+    await instrument(page);
     const r = await scheduleResult(page, baseURL!);
     for (let i = 0; i < 3; i++) await post(page.request, baseURL!, r.id, "/burst 300");
     const target = page.locator(`[id="${r.url.split("#")[1]}"]`);
@@ -446,7 +443,10 @@ for (const cached of [false, true])
     } else await page.goto(r.url);
     await expect(target).toBeInViewport({ timeout: 10_000 });
     await expect(jumpButton(page)).toBeVisible();
-    // The list read again with a new answer in it (stale after 5 s, read on returning to the tab): the target stays.
+    await still(page);
+    // The list read again with a new answer in it (stale after 5 s, read on returning to the tab): the target stays —
+    // followed in every frame meanwhile.
+    const place = await placeStart(page);
     const h0 = await thread(page).evaluate((el) => el.scrollHeight);
     const tag = `꼬리-${Date.now()}`;
     await post(page.request, baseURL!, r.id, `/burst 200 ${tag}`);
@@ -454,9 +454,44 @@ for (const cached of [false, true])
     await refocus(page);
     await expect(page.getByText(tag)).toHaveCount(1, { timeout: 10_000 });
     expect(await thread(page).evaluate((el) => el.scrollHeight)).toBeGreaterThan(h0);
+    expect(await place.end(), "the shown place's largest move while the list grew (px)").toBeLessThanOrEqual(
+      2,
+    );
     await expect(target).toBeInViewport();
     await expect(jumpButton(page)).toBeVisible();
   });
+
+test("C4a+C5: 결과 링크로 옮긴 뒤 대화 읽기가 실패했다 같은 화면에서 회복돼도 그 메시지로 돌아간다 (리뷰 1회차 #8)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  const me = await newMember(browser, baseURL!, "follow-link-again");
+  await signIn(page, baseURL!, me);
+  await instrument(page);
+  const r = await scheduleResult(page, baseURL!);
+  for (let i = 0; i < 3; i++) await post(page.request, baseURL!, r.id, "/burst 300");
+  const target = page.locator(`[id="${r.url.split("#")[1]}"]`);
+  let fail = false;
+  await page.route(`**/api/conversations/${r.id}`, async (route) => {
+    if (route.request().method() !== "GET" || !fail) return route.fallback();
+    return route.fulfill({ status: 503, json: { error: "unavailable" } });
+  });
+  await page.goto(r.url);
+  await expect(target).toBeInViewport({ timeout: 10_000 });
+  await still(page);
+  // The conversation's read fails (the thread goes), then succeeds on the same screen (a thread drawn again).
+  fail = true;
+  await page.waitForTimeout(5_500);
+  await refocus(page);
+  await expect(page.getByText("대화를 열 수 없어요")).toBeVisible({ timeout: 15_000 });
+  fail = false;
+  await refocus(page);
+  await expect(page.getByTestId("assistant")).toHaveCount(4, { timeout: 15_000 });
+  await expect(target).toBeInViewport();
+  await expect(jumpButton(page)).toBeVisible();
+});
 
 test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 옮기면 그 자리에 남는다", async ({
   page,
@@ -464,7 +499,7 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
 }) => {
   test.setTimeout(120_000);
   await useAccount(page, MOM);
-  await countJumps(page);
+  await instrument(page);
   await page.goto("/");
   await send(page, "/cite partial");
   await page.waitForURL(/\/c\/[^/#?]+$/);
@@ -484,8 +519,10 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
   await expect(mark).toBeFocused();
   await expect(mark).toBeInViewport();
   await still(page);
+  const place = await placeStart(page);
   const n = await lastWord(reply);
   await expect(reply).toContainText(`단어${n + 50}`, { timeout: 20_000 });
+  expect(await place.end(), "the shown place's largest move over 50 words (px)").toBeLessThanOrEqual(2);
   await expect(mark).toBeInViewport();
   await runEnded(page.request, id);
 });
@@ -496,7 +533,7 @@ test("C5: 대화 읽기가 실패했다가 같은 화면에서 다시 읽히면,
 }) => {
   test.setTimeout(90_000);
   await useAccount(page, SON);
-  await countJumps(page);
+  await instrument(page);
   const c = await seedConversation(page, baseURL!, "조회 실패 회복");
   let fail = true;
   let open!: () => void;
@@ -525,6 +562,10 @@ test("C5: 대화 읽기가 실패했다가 같은 화면에서 다시 읽히면,
     page,
     () => c.id,
     () => send(page, "/long 150"),
-    { ref: "send", words: true },
+    {
+      ref: "send",
+      text: "/long 150",
+      words: WORDS,
+    },
   );
 });
