@@ -3,10 +3,11 @@ import { csrf, newConversation } from "./helpers.js";
 
 /**
  * Measuring the thread's following (#279, spec v2 C1 ①–④) — shared by thread-follow*.spec.ts, chat.spec.ts and
- * meeting.spec.ts. Everything is recorded in the page, frame by frame, from before the request is made (`instrument`,
- * `followed`): the real moments (the send, the thread's first connection, the new answer's insertion) and the distance
- * from the bottom in the rendered frame where each thing first shows. The user's own scrolling is real input here (a
- * wheel, a touch, a key, a scrollbar drag): a move made by code or by the browser never counts as the user's.
+ * meeting.spec.ts. Everything is recorded in the page, for every rendered frame, from before the request is made
+ * (`instrument`, `followed`): the real moments (the Enter or the click that sent, the page's POST of the message, the
+ * thread's first connection, the new answer's insertion, its completion) and the distance from the bottom in each frame
+ * as painted. The user's own scrolling is real input here (a wheel, a touch, a key, a scrollbar drag): a move made by
+ * code or by the browser never counts as the user's.
  */
 
 export const box = (page: Page) => page.getByLabel("메시지 입력");
@@ -22,16 +23,26 @@ export const refocus = (page: Page) =>
 
 /** What the in-page probe watches for one request (see `instrument`). */
 type WatchSpec = {
-  /** The reference moment for ①: the request's bubble inserted (`send`), the page's request (`post`), the thread's first connection (`thread`), the new answer inserted (`answer`), or the call itself (`act`). */
-  ref: "send" | "post" | "thread" | "answer" | "act";
+  /**
+   * The reference moment for ①: the Enter (or 보내기 click) in the composer (`send`); the page's POST of a message to
+   * `conv` (`post`: a send the page makes by itself — #141's queued one, a held one); the thread's first connection
+   * (`thread`); the new answer inserted (`answer`); a click on `selector` (`click`).
+   */
+  ref: "send" | "post" | "thread" | "answer" | "click";
   /** The request's text: its bubble (the latest with this text) must have its bottom edge in view for ①. */
   text: string | null;
-  /** For `send`: the bubble must be a new one (this request's, not an earlier one with the same text). */
+  /** For `send`: the bubble must be this request's (none of its keys an earlier bubble's). */
   fresh: boolean;
   /** Words whose first frame is recorded (②). */
   words: number[];
-  /** An answer already shown to watch (its id); otherwise the first new one. */
+  /** For `click`: words counted from the answer's last word at the click (②). */
+  wordsAfter: number[];
+  /** An answer already shown to watch (its element id); otherwise the first one whose id is new. */
   answerId: string | null;
+  /** For `post`: the conversation. */
+  conv: string | null;
+  /** For `click`: what is clicked. */
+  selector: string | null;
 };
 
 type Watched = {
@@ -39,33 +50,65 @@ type Watched = {
   first: number | null;
   firstGap: number | null;
   at: Record<string, { t: number; gap: number }>;
-  done: { t: number; gap: number } | null;
+  done: number | null;
   done2: number | null;
   jumps: number;
   frames: number;
+  words: number[];
+  unknown: { t: number; gap: number; bubbleIn: boolean; retryIn: boolean } | null;
+  since: number | null;
 };
 
 /**
  * Installs the probe (before the page loads). It keeps, as `window.__follow`: the times the "↓ 맨 아래로" button was
- * added, the page's POSTs to a conversation (its real sends), the thread's connections, the insertion time of every
- * question bubble and answer — and measures the thread in every rendered frame: after the page's own resize observer
- * (its follower) where sizes changed (an observer of its own, created after the page's), two frames after a change
- * otherwise. `begin` sets what one request is measured on; `placeStart`/`placeEnd` follow one message's place on
- * screen (C3).
+ * added, the page's POSTs, the thread's connections — and a record of every rendered frame: taken in the frame's
+ * animation callback, taken again by an observer of its own (created after the page's, so it is told after the page's
+ * follower moved) in a frame where sizes changed, and counted at the next frame as the frame painted. `begin` sets what
+ * one request is measured on — its moments are noted as they happen (the Enter, the click, the POST, the answer's
+ * insertion and its completion); `placeStart`/`placeEnd` follow one message's place on screen (C3·C4).
  */
 export async function instrument(page: Page) {
   await page.addInitScript(() => {
     const now = () => performance.now();
-    type El = Element & { __added?: number };
+    type Watch = {
+      ref: string;
+      text: string | null;
+      fresh: boolean;
+      words: number[];
+      wordsAfter: number[];
+      conv: string | null;
+      selector: string | null;
+      started: number;
+      t0: number | null;
+      usersBefore: Set<string>;
+      answersBefore: Set<string>;
+      answerId: string | null;
+      first: number | null;
+      firstGap: number | null;
+      at: Record<string, { t: number; gap: number }>;
+      doneAt: number | null;
+      done2: number | null;
+      frames: number;
+      unknown: { t: number; gap: number; bubbleIn: boolean; retryIn: boolean } | null;
+    };
+    type Frame = {
+      t: number;
+      gap: number;
+      bubbleIn: boolean;
+      answerIn: boolean;
+      word: number;
+      unknown: { bubbleIn: boolean; retryIn: boolean } | null;
+      place: number | null;
+    };
     const S = {
       jumps: [] as number[],
       posts: [] as [number, string][],
       threads: [] as number[],
-      watch: null as null | Record<string, unknown>,
+      watch: null as Watch | null,
       place: null as null | { el: Element; top: number; max: number },
       // Placeholders, set below.
       begin: (() => {}) as (spec: Record<string, unknown>) => void,
-      placeStart: () => {},
+      placeStart: (() => 0) as (answerId: string | null) => number,
       placeEnd: () => null as number | null,
       result: () => null as unknown,
     };
@@ -77,15 +120,28 @@ export async function instrument(page: Page) {
         const method = String(
           init?.method ?? (input instanceof Request ? input.method : "GET"),
         ).toUpperCase();
-        if (method === "POST" && url.includes("/api/conversations/")) S.posts.push([now(), url]);
+        if (method === "POST") {
+          S.posts.push([now(), new URL(url, location.href).pathname]);
+          moments();
+        }
       } catch {
         /* the page's request goes on regardless */
       }
       return fetch0.call(this, input, init);
     };
+    const keysOf = (el: Element) => (el.getAttribute("data-key") ?? "").split(" ").filter(Boolean);
+    const textOf = (u: Element) => (u.querySelector(".bubble")?.textContent ?? "").trim();
+    const lastWordIn = (el: Element) =>
+      Math.max(0, ...[...(el.textContent ?? "").matchAll(/단어(\d+)/g)].map((m) => Number(m[1])));
+    const answerOf = (w: Watch) => (w.answerId ? document.getElementById(w.answerId) : null);
+    const inside = (el: Element, tb: DOMRect, whole: boolean) => {
+      const r = el.getBoundingClientRect();
+      return whole ? r.bottom <= tb.bottom + 1 && r.bottom >= tb.top : r.top < tb.bottom && r.bottom > tb.top;
+    };
     let thread: Element | null = null;
     let ro: ResizeObserver | null = null;
-    let dirty = 0;
+    /** This frame's record, until the next frame counts it. */
+    let pending: Frame | null = null;
     const attach = () => {
       const t = document.querySelector('[data-testid="thread"]');
       if (t === thread) return;
@@ -95,165 +151,193 @@ export async function instrument(page: Page) {
       if (!t) return;
       S.threads.push(now());
       // Made after the page's own observer of the thread: in every frame it is told after the page's follower moved.
-      ro = new ResizeObserver(() => frame());
+      ro = new ResizeObserver(() => {
+        pending = look();
+      });
       ro.observe(t);
       const col = t.querySelector(".col");
       if (col) ro.observe(col);
     };
-    const stamp = (n: Element) => {
-      for (const el of [n, ...n.querySelectorAll('[data-testid="user-message"],[data-testid="assistant"]')]) {
-        if (!el.matches('[data-testid="user-message"],[data-testid="assistant"]')) continue;
-        const at = ((el as El).__added ??= now());
-        // The reference moment, the instant it is inserted: this request's bubble, or the new answer.
-        const w = S.watch as null | Watch;
-        if (!w || w.t0 !== null) continue;
-        if (
-          w.ref === "send" &&
-          el.matches('[data-testid="user-message"]') &&
-          !w.usersBefore.has(el) &&
-          textOf(el) === w.text
-        )
-          w.t0 = at;
-        if (w.ref === "answer" && el.matches('[data-testid="assistant"]') && !w.answersBefore.has(el)) {
-          w.t0 = at;
-          w.answer = el;
+    /** The request's moments as they happen: its new answer (by id) and its insertion, its completion, a POST, the thread. */
+    const moments = () => {
+      const w = S.watch;
+      if (!w) return;
+      if (!w.answerId) {
+        const a = [...document.querySelectorAll('[data-testid="assistant"]')].find(
+          (el) => el.id && !w.answersBefore.has(el.id),
+        );
+        if (a) {
+          w.answerId = a.id;
+          if (w.ref === "answer" && w.t0 === null) w.t0 = now();
         }
       }
+      if (w.t0 === null && w.ref === "post")
+        w.t0 =
+          S.posts.find(
+            ([at, path]) => at >= w.started && path === `/api/conversations/${w.conv}/messages`,
+          )?.[0] ?? null;
+      if (w.t0 === null && w.ref === "thread") w.t0 = S.threads.find((at) => at >= w.started) ?? null;
+      if (w.doneAt === null && answerOf(w)?.getAttribute("data-status") === "complete") w.doneAt = now();
     };
     new MutationObserver((records) => {
-      dirty = 2;
       for (const r of records)
         for (const n of r.addedNodes)
-          if (n instanceof Element) {
-            if (n.matches(".jump") || n.querySelector(".jump")) S.jumps.push(now());
-            stamp(n);
-          }
+          if (n instanceof Element && (n.matches(".jump") || n.querySelector(".jump"))) S.jumps.push(now());
       attach();
+      moments();
     }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
-    const textOf = (u: Element) => (u.querySelector(".bubble")?.textContent ?? "").trim();
-    const inside = (el: Element, tb: DOMRect, whole: boolean) => {
-      const r = el.getBoundingClientRect();
-      return whole ? r.bottom <= tb.bottom + 1 && r.bottom >= tb.top : r.top < tb.bottom && r.bottom > tb.top;
-    };
-    const frame = () => {
-      dirty = 0;
-      if (!thread || !thread.isConnected) return;
-      const t = now();
-      const th = thread as HTMLElement;
-      const gapNow = th.scrollHeight - th.scrollTop - th.clientHeight;
-      const tb = th.getBoundingClientRect();
-      const p = S.place;
-      if (p) {
-        const dev = p.el.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
-        p.max = Math.max(p.max, dev);
-      }
-      const w = S.watch as null | (Record<string, unknown> & Watch);
-      if (w) watchFrame(w, t, gapNow, tb);
-    };
-    type Watch = {
-      ref: string;
-      text: string | null;
-      fresh: boolean;
-      words: number[];
-      started: number;
-      t0: number | null;
-      usersBefore: Set<Element>;
-      answersBefore: Set<Element>;
-      answer: Element | null;
-      first: number | null;
-      firstGap: number | null;
-      at: Record<string, { t: number; gap: number }>;
-      done: { t: number; gap: number } | null;
-      done2: number | null;
-      frames: number;
-    };
+    // The user's own moments: the Enter in the composer, a click (보내기, or what `begin` names).
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        const w = S.watch;
+        const el = e.target as Element | null;
+        const enter = e.key === "Enter" && !e.shiftKey && !e.isComposing;
+        if (w?.ref === "send" && w.t0 === null && enter && el?.id === "composer-input") w.t0 = now();
+      },
+      { capture: true },
+    );
+    document.addEventListener(
+      "click",
+      (e) => {
+        const w = S.watch;
+        const el = e.target instanceof Element ? e.target : null;
+        if (!w || w.t0 !== null || !el) return;
+        const button = el.closest("button");
+        if (w.ref === "send" && button?.closest(".composer") && button.textContent?.trim() === "보내기")
+          w.t0 = now();
+        if (w.ref === "click" && w.selector && el.closest(w.selector)) {
+          w.t0 = now();
+          // ② from the words the answer showed at the click.
+          const a = answerOf(w);
+          const base = a ? lastWordIn(a) : 0;
+          w.words = w.wordsAfter.map((n) => base + n);
+        }
+      },
+      { capture: true },
+    );
     const bubbleOf = (w: Watch) => {
       if (!w.text || !thread) return null;
       const all = [...thread.querySelectorAll('[data-testid="user-message"]')].filter(
-        (u) => textOf(u) === w.text && (!w.fresh || !w.usersBefore.has(u)),
+        (u) => textOf(u) === w.text && (!w.fresh || !keysOf(u).some((k) => w.usersBefore.has(k))),
       );
       return all.at(-1) ?? null;
     };
-    const watchFrame = (w: Watch, t: number, gapNow: number, tb: DOMRect) => {
-      w.frames++;
-      if (!w.answer && thread)
-        w.answer =
-          [...thread.querySelectorAll('[data-testid="assistant"]')].find((a) => !w.answersBefore.has(a)) ??
-          null;
-      if (w.t0 === null) {
-        if (w.ref === "post") w.t0 = S.posts.find(([at]) => at >= w.started)?.[0] ?? null;
-        else if (w.ref === "thread") w.t0 = S.threads.find((at) => at >= w.started) ?? null;
-      }
-      if (w.t0 === null) return;
-      const since = t - w.t0;
-      // ① within 0.5 s: ≤ 80 px from the bottom, the request's bubble's bottom edge (or the new answer) in view.
-      if (w.first === null && since <= 500 && gapNow <= 80) {
-        const b = w.text ? bubbleOf(w) : null;
-        const ok =
-          w.ref === "answer"
-            ? !!w.answer && inside(w.answer, tb, false)
-            : w.text
-              ? !!b && inside(b, tb, true)
-              : true;
-        if (ok) {
-          w.first = since;
-          w.firstGap = gapNow;
+    /** The thread as it is now. */
+    const look = (): Frame | null => {
+      if (!thread || !thread.isConnected) return null;
+      const th = thread as HTMLElement;
+      const tb = th.getBoundingClientRect();
+      const f: Frame = {
+        t: now(),
+        gap: th.scrollHeight - th.scrollTop - th.clientHeight,
+        bubbleIn: false,
+        answerIn: false,
+        word: 0,
+        unknown: null,
+        place: null,
+      };
+      const w = S.watch;
+      if (w) {
+        const b = bubbleOf(w);
+        f.bubbleIn = !!b && inside(b, tb, true);
+        const a = answerOf(w);
+        f.answerIn = !!a && inside(a, tb, false);
+        f.word = a ? lastWordIn(a) : 0;
+        const u = th.querySelector('[data-testid="send-unknown"]');
+        if (u) {
+          const bubble = u.closest('[data-testid="user-message"]');
+          const retry = u.querySelector("button");
+          f.unknown = {
+            bubbleIn: !!bubble && inside(bubble, tb, true),
+            retryIn: !!retry && inside(retry, tb, true),
+          };
         }
       }
-      if (!w.answer) return;
+      const p = S.place;
+      if (p) f.place = p.el.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
+      return f;
+    };
+    /** A frame as painted. */
+    const count = (f: Frame) => {
+      if (S.place && f.place !== null) S.place.max = Math.max(S.place.max, f.place);
+      const w = S.watch;
+      if (!w) return;
+      w.frames++;
+      if (w.t0 === null || f.t < w.t0) return;
+      const since = f.t - w.t0;
+      // ① within 0.5 s: ≤ 80 px from the bottom, the request's bubble's bottom edge (or the new answer) in view.
+      if (w.first === null && since <= 500 && f.gap <= 80) {
+        const ok = w.ref === "answer" ? f.answerIn : w.text ? f.bubbleIn : true;
+        if (ok) {
+          w.first = since;
+          w.firstGap = f.gap;
+        }
+      }
       // ② the frame where each word first shows.
-      const text = w.answer.textContent ?? "";
-      for (const n of w.words)
-        if (!w.at[n] && new RegExp(`단어${n}(?![0-9])`).test(text)) w.at[n] = { t: since, gap: gapNow };
-      // ③ complete, then ≤ 2 px.
-      if (!w.done && w.answer.getAttribute("data-status") === "complete") w.done = { t: since, gap: gapNow };
-      if (w.done && w.done2 === null && gapNow <= 2) w.done2 = since - w.done.t;
+      for (const n of w.words) if (!w.at[n] && f.word >= n) w.at[n] = { t: since, gap: f.gap };
+      // ③ the first frame ≤ 2 px from the answer's completion on.
+      if (w.doneAt !== null && w.done2 === null && f.t >= w.doneAt && f.gap <= 2) w.done2 = f.t - w.doneAt;
+      // C2c: the first frame showing that the send was not confirmed.
+      if (f.unknown && !w.unknown) w.unknown = { t: since, gap: f.gap, ...f.unknown };
     };
     const loop = () => {
-      if (dirty > 0) dirty--;
-      else frame();
+      if (pending) count(pending);
+      pending = look();
       requestAnimationFrame(loop);
     };
     requestAnimationFrame(loop);
     S.begin = (spec) => {
       const s = spec as unknown as WatchSpec & Record<string, unknown>;
-      const t = now();
       S.watch = {
         ...s,
-        started: t,
-        t0: s.ref === "act" ? t : null,
-        usersBefore: new Set(document.querySelectorAll('[data-testid="user-message"]')),
-        answersBefore: new Set(document.querySelectorAll('[data-testid="assistant"]')),
-        answer: s.answerId ? document.getElementById(String(s.answerId)) : null,
+        started: now(),
+        t0: null,
+        usersBefore: new Set(
+          [...document.querySelectorAll('[data-testid="user-message"]')].flatMap((u) => keysOf(u)),
+        ),
+        answersBefore: new Set(
+          [...document.querySelectorAll('[data-testid="assistant"]')].map((a) => a.id).filter(Boolean),
+        ),
+        answerId: s.answerId,
         first: null,
         firstGap: null,
         at: {},
-        done: null,
+        doneAt: null,
         done2: null,
         frames: 0,
+        unknown: null,
       };
+      // A frame taken before this request is not its own.
+      pending = null;
     };
     S.result = () => {
-      const w = S.watch as null | Watch;
+      const w = S.watch;
       if (!w) return null;
       return {
         t0: w.t0,
         first: w.first,
         firstGap: w.firstGap,
         at: w.at,
-        done: w.done,
+        done: w.doneAt,
         done2: w.done2,
         frames: w.frames,
+        words: w.words,
+        unknown: w.unknown,
         jumps: w.t0 === null ? -1 : S.jumps.filter((at) => at >= (w.t0 as number)).length,
+        /** ms since the reference moment, now (① is decided once it is past 500). */
+        since: w.t0 === null ? null : now() - w.t0,
       };
     };
-    S.placeStart = () => {
-      if (!thread) return;
+    S.placeStart = (answerId) => {
+      const a = answerId ? document.getElementById(answerId) : null;
+      if (!thread) return 0;
       const tb = thread.getBoundingClientRect();
       const el = [...thread.querySelectorAll(".msg")].find(
         (m) => m.getBoundingClientRect().bottom > tb.top + 4,
       );
       S.place = el ? { el, top: el.getBoundingClientRect().top, max: 0 } : null;
+      return a ? lastWordIn(a) : 0;
     };
     S.placeEnd = () => {
       const p = S.place;
@@ -309,15 +393,46 @@ export async function openSeeded(page: Page, id: string) {
 }
 
 export type Followed = NonNullable<Awaited<ReturnType<typeof readWatch>>>;
-const readWatch = (page: Page) =>
+export const readWatch = (page: Page) =>
   page.evaluate(
     () => (window as unknown as { __follow: { result: () => unknown } }).__follow.result() as Watched | null,
   );
 
+/** Starts measuring one request (see `WatchSpec`) — before what makes it. */
+export async function begin(
+  page: Page,
+  o: {
+    ref: WatchSpec["ref"];
+    text?: string;
+    words?: number[];
+    wordsAfter?: number[];
+    answerId?: string;
+    conv?: string;
+    selector?: string;
+  },
+) {
+  const spec: WatchSpec = {
+    ref: o.ref,
+    text: o.text?.trim() ?? null,
+    fresh: o.ref === "send",
+    words: o.words ?? [],
+    wordsAfter: o.wordsAfter ?? [],
+    answerId: o.answerId ?? null,
+    conv: o.conv ?? null,
+    selector: o.selector ?? null,
+  };
+  expect(spec.ref !== "post" || !!spec.conv, "a POST is the conversation's").toBe(true);
+  expect(spec.ref !== "click" || !!spec.selector, "a click on what").toBe(true);
+  await page.evaluate(
+    (s) => (window as unknown as { __follow: { begin: (s: unknown) => void } }).__follow.begin(s),
+    spec,
+  );
+}
+
 /**
  * One request measured on its own answer (spec C1 ①–④), from the page's own record: `begin` before the action, then
  * `act`. ① within 0.5 s of the reference moment (`ref`, see `WatchSpec`) ≤ 80 px from the bottom with the request's
- * bubble's bottom edge in view (or, `answer`, the new answer in view); ② in the frame where each of `words` first
+ * bubble's bottom edge in view (or, `answer`, the new answer in view); ② in the frame where each of the words first
  * shows, ≤ 80 px; ③ within 1 s of the answer's completion, ≤ 2 px; ④ "↓ 맨 아래로" added 0 times from the reference
  * moment. The run is settled before returning.
  */
@@ -325,24 +440,9 @@ export async function followed(
   page: Page,
   id: () => string,
   act: () => Promise<void>,
-  o: {
-    ref: WatchSpec["ref"];
-    text?: string;
-    words?: number[];
-    answerId?: string;
-  },
+  o: Parameters<typeof begin>[1],
 ): Promise<Followed> {
-  const spec: WatchSpec = {
-    ref: o.ref,
-    text: o.text?.trim() ?? null,
-    fresh: o.ref === "send",
-    words: o.words ?? [],
-    answerId: o.answerId ?? null,
-  };
-  await page.evaluate(
-    (s) => (window as unknown as { __follow: { begin: (s: unknown) => void } }).__follow.begin(s),
-    spec,
-  );
+  await begin(page, o);
   await act();
   await expect
     .poll(async () => (await readWatch(page))?.done ?? null, {
@@ -360,7 +460,7 @@ export async function followed(
     "① ≤ 80 px with the request (or the answer) in view, ms after the reference moment",
   ).not.toBeNull();
   expect(w.first!).toBeLessThanOrEqual(500);
-  for (const n of spec.words) {
+  for (const n of w.words) {
     expect(w.at[n], `② 단어${n} seen`).toBeDefined();
     expect(w.at[n]!.gap, `② 단어${n}: px from the bottom in its frame`).toBeLessThanOrEqual(80);
   }
@@ -371,12 +471,20 @@ export async function followed(
   return w;
 }
 
-/** C3: one message's place on screen, followed in every frame until `end` (its largest move, px). */
-export async function placeStart(page: Page) {
-  await page.evaluate(() =>
-    (window as unknown as { __follow: { placeStart: () => void } }).__follow.placeStart(),
+/**
+ * C3·C4: the place on screen of the message shown at the thread's top, followed in every frame until `end` (its largest
+ * move, px); `word`: the last word `answerId`'s answer showed at that moment (0 when there is none yet).
+ */
+export async function placeStart(page: Page, answerId: string | null = null) {
+  const word = await page.evaluate(
+    (a) =>
+      (window as unknown as { __follow: { placeStart: (a: string | null) => number } }).__follow.placeStart(
+        a,
+      ),
+    answerId,
   );
   return {
+    word,
     end: () =>
       page.evaluate(() =>
         (window as unknown as { __follow: { placeEnd: () => number | null } }).__follow.placeEnd(),
@@ -468,32 +576,29 @@ export async function pageUp(page: Page) {
   await page.keyboard.press("PageUp");
 }
 
-/** The highest "단어N" an answer shows. */
-export const lastWord = (reply: Locator) =>
-  reply.evaluate((el) =>
-    Math.max(0, ...[...(el.textContent ?? "").matchAll(/단어(\d+)/g)].map((m) => Number(m[1]))),
-  );
-
 /**
- * C3 once the user is up there: 50 more words while the same message's place is followed in every frame (its largest
- * move ≤ 2 px), the button shown; back by the button, the answer followed again — ①–④ from the press, ② at 50 and 100
- * more words.
+ * C3 once the user is up there, the reading place followed since `place` (started before the answer could move it):
+ * the 50 words after the place was taken come with its largest move ≤ 2 px, the button shown; back by the button, the
+ * answer followed again — ①–④ from the click, ② at 50 and 100 words after the last one shown at the click.
  */
-export async function readUpThenBack(page: Page, id: string, reply: Locator) {
-  const place = await placeStart(page);
-  const n = await lastWord(reply);
-  await expect(reply).toContainText(`단어${n + 50}`, { timeout: 20_000 });
+export async function readUpThenBack(
+  page: Page,
+  id: string,
+  reply: Locator,
+  place: Awaited<ReturnType<typeof placeStart>>,
+) {
+  await expect(reply).toContainText(`단어${place.word + 50}`, { timeout: 20_000 });
   expect(await place.end(), "reading place's largest move over 50 words (px)").toBeLessThanOrEqual(2);
   await expect(jumpButton(page)).toBeVisible();
-  const m = await lastWord(reply);
   await followed(
     page,
     () => id,
     () => jumpButton(page).click(),
     {
-      ref: "act",
+      ref: "click",
+      selector: ".jump button",
       answerId: (await reply.getAttribute("id"))!,
-      words: [m + 50, m + 100],
+      wordsAfter: [50, 100],
     },
   );
 }

@@ -1096,14 +1096,19 @@ const UserMessage = memo(function UserMessage({
   canEdit,
   onEdit,
   pending,
+  sendKey,
 }: {
   m: Message;
   canEdit: boolean;
   onEdit: (messageId: string, text: string) => Promise<void>;
   /** #308: the send's answer, shown until the list has it. */
   pending?: "sent";
+  /** …and its send's key: the bubble it replaced is found again by it (#279 `threadBox`). */
+  sendKey?: string;
 }) {
   const text = textOf(publicParts(m.parts));
+  // What the thread's follower finds this message by when React replaces its element (#279).
+  const keys = sendKey ? `${m.id} ${sendKey}` : m.id;
   const [editing, setEditing] = useState<string | null>(null);
   // Keyboard users keep their place: cancelling returns to "✎ 수정", sending moves on to the composer.
   const editButton = useRef<HTMLButtonElement>(null);
@@ -1136,7 +1141,7 @@ const UserMessage = memo(function UserMessage({
   };
   if (editing !== null)
     return (
-      <div className="msg user editing" data-testid="user-message">
+      <div className="msg user editing" data-testid="user-message" data-key={keys}>
         <div className="editbox">
           <textarea
             aria-label="메시지 수정"
@@ -1176,7 +1181,7 @@ const UserMessage = memo(function UserMessage({
     );
   const fileRefs = m.parts.flatMap((p) => (p.type === "file_ref" ? [p] : []));
   return (
-    <div className="msg user" data-testid="user-message" data-pending={pending}>
+    <div className="msg user" data-testid="user-message" data-pending={pending} data-key={keys}>
       <div className="bubble">{text}</div>
       {fileRefs.length > 0 && (
         <div className="files row">
@@ -1205,9 +1210,15 @@ const noEdit = async () => {};
  * "다시 보내기" (the same send: the server writes it once).
  */
 function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boolean; onRetry: () => void }) {
-  if (e.confirmed) return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" />;
+  if (e.confirmed)
+    return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" sendKey={e.key} />;
   return (
-    <div className={`msg user pending ${e.state}`} data-testid="user-message" data-pending={e.state}>
+    <div
+      className={`msg user pending ${e.state}`}
+      data-testid="user-message"
+      data-pending={e.state}
+      data-key={e.key}
+    >
       <div className="bubble">{e.text}</div>
       {e.attachments.length > 0 && (
         <div className="files row">
@@ -1263,6 +1274,7 @@ const AssistantMessage = memo(function AssistantMessage({
   return (
     <div
       id={`m-${m.id}`}
+      data-key={m.id}
       className={`msg assistant${streaming ? " streaming" : ""}`}
       data-testid="assistant"
       data-status={lost ? "lost" : status}

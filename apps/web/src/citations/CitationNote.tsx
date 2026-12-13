@@ -132,15 +132,24 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
   const jump = () => {
     const marks = missingMarks(markId);
     if (!marks.length) return;
-    const at = next.current % marks.length;
-    const el = marks[at]!;
+    const el = marks[next.current % marks.length]!;
     next.current = (next.current + 1) % marks.length;
-    // Made again on a thread drawn again (its conversation read again), until the user moves or sends.
-    release?.(() => {
-      const again = missingMarks(markId)[at];
-      again?.scrollIntoView({ block: "center" });
-      return !!again;
-    });
+    // Made again on a thread drawn again (its conversation read again), until the user moves or sends: the answer by
+    // its message's id and the paragraph by its place in it — the marks' own id is drawn anew with the answer (#279).
+    const answer = el.closest<HTMLElement>('[data-testid="assistant"]');
+    const answerId = answer?.id;
+    const nth = answer ? [...answer.querySelectorAll("[data-cite-missing]")].indexOf(el) : -1;
+    release?.(
+      answerId && nth >= 0
+        ? () => {
+            const again = document
+              .getElementById(answerId)
+              ?.querySelectorAll<HTMLElement>("[data-cite-missing]")[nth];
+            again?.scrollIntoView({ block: "center" });
+            return !!again;
+          }
+        : undefined,
+    );
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.focus({ preventScroll: true });
   };

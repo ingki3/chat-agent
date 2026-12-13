@@ -2,16 +2,21 @@ import { createContext, useState } from "react";
 
 /** px from the bottom that still counts as "at the bottom". */
 export const NEAR = 80;
-/**
- * A user's gesture lasts this long after its last input — or after the last movement it made (a wheel's animation, a
- * fling).
- */
+/** A user's gesture lasts this long after its last input, or after the last scroll it made (a wheel's animation, a fling). */
 export const GESTURE_MS = 300;
+/**
+ * A scroll seen before any input is kept this long for the input it may belong to (the browser can apply a wheel's or a
+ * finger's scroll before it hands their event to the page); with no input by then it was not the user's.
+ */
+export const LOOSE_MS = 100;
+/** Real movement: this many px in all. The fractions of every event add up — no event is ever dropped on its own. */
+export const REAL = 1;
 
-/** Where a piece of the shown content is: its top and bottom, px from the thread's top edge. */
-export type Spot = { top: number; bottom: number };
-/** A piece of the shown content, watched: where it is now — null once it is not on the page any more. */
-export type Mark = () => Spot | null;
+/**
+ * A piece of the shown content, watched: its top now, px from the thread's top edge — null once it is gone with nothing
+ * in its place.
+ */
+export type Mark = () => number | null;
 
 /** What the follower reads and moves: the thread (tests give a fake). */
 export type ScrollBox = {
@@ -19,7 +24,7 @@ export type ScrollBox = {
   readonly scrollHeight: number;
   readonly clientHeight: number;
   scrollTo(o: { top: number }): void;
-  /** A piece of the content shown in the thread's middle now, to see how far the content moves on screen. */
+  /** The piece of content to watch from here (`threadBox`: the first at or below the thread's top edge). */
   mark(): Mark | null;
 };
 
@@ -41,45 +46,79 @@ const distance = (b: ScrollBox) => b.scrollHeight - b.scrollTop - b.clientHeight
 /** Which way an input means to move the thread, when it says so (a wheel's turn, a key); null when it does not. */
 export type Way = "up" | "down" | null;
 
+/** Two measures of one move counted only as far as both go the same way. */
+const agree = (a: number, b: number) =>
+  a > 0 && b > 0 ? Math.min(a, b) : a < 0 && b < 0 ? Math.max(a, b) : 0;
+
+/**
+ * The phase the thread's movement is in: nothing moving (`idle`); moved with no input yet (`loose`: the user's if an
+ * input comes within LOOSE_MS, else the browser's — or, after `release`, the page's own move, never the user's); a
+ * user's gesture (`gesture`: from an input until GESTURE_MS after the last input or the last scroll it made, a pressed
+ * mouse button holding it open).
+ */
+type Phase = "idle" | "loose" | "gesture";
+
 /**
  * The thread's following (FR-3.1, #279).
  *
- * The user's movement is how far the shown content moved on screen during their gesture (a wheel, a scrolling key or
- * Tab, a touch, a mouse press on the thread — and the scrolling they set off, up to `GESTURE_MS` after it stops): a
- * piece of the content in the thread's middle is watched, its place kept up to date at every scroll event and change
- * of size outside gestures — so a gesture counts from where it was before the input (a wheel's scroll is applied by
- * the browser before its event comes) — and never re-based during one. The browser's own corrections never move it —
- * anchoring keeps the shown content in place while heights change above it, and growth below moves nothing — so
- * neither the size changes nor the order in which a scroll event and a size change arrive count as the user's.
+ * **Movement.** At every scroll event, change of size and input the follower sees how far the thread moved since it
+ * last looked (+: the content down on screen, the view up). It counts a move only as far as two measures agree — the
+ * scroll position, and the place on screen of a piece of the content (the first one at or below the thread's top
+ * edge, below the browser's anchor; re-found by its message's key when React replaces it) — so a change of height,
+ * which moves only one of them (anchoring moves the scroll position and keeps the content; a change between the anchor
+ * and the piece moves the content alone), never counts. With the piece gone and nothing in its place, the scroll
+ * position alone. A move up that ends at the very end while the thread got shorter (its content less, itself taller) is
+ * the browser clamping it: never counted.
  *
- * Only two things stop the following: the user moving the content down on screen (the view up) by more than NEAR in
- * one gesture, ending more than NEAR from the bottom — never with an input that says "down" — and the page moving the
- * thread on purpose (`release`: a result link, a jump to a paragraph). Only two things start it again: a step of the
- * user's down ending within NEAR of the bottom, and `toBottom` (a send, "↓ 맨 아래로", a thread just bound). Scroll
- * events with no gesture change nothing.
+ * **Phases.** Movement with no gesture is `loose` (kept for the input that may come), and an input's gesture takes it
+ * as its own. In a gesture the movement adds up, fractions too: how far it has risen (from its lowest point) and come
+ * down (from its highest) since its segment started — a gesture, a stop or a resume starts one.
  *
- * While it follows, every change of size (the content's or the thread's own) brings the thread to its end — never
- * during a gesture (the user is not fought); once the gesture is over it catches up.
+ * **Decisions — the only ones.** Stop following: a gesture's rise over NEAR, ending more than NEAR from the bottom, or
+ * the page's move on purpose (`release`: a result link, a jump to a paragraph). Follow again: a gesture's way down
+ * ending within NEAR of the bottom, or `toBottom` (a send, "↓ 맨 아래로", a thread just bound). Nothing else changes it
+ * — no scroll event, change of size or input on its own.
+ *
+ * **Following.** At every change of size (the content's or the thread's own) the thread goes to its end, at once —
+ * unless the user's real move up is under way (a gesture's rise of REAL px or more), an input that says "up" has not
+ * moved anything yet (up to GESTURE_MS: a key's or a wheel's scroll starts a frame later), or a loose move up would
+ * stop the following once an input claims it (a rise over NEAR, kept up to LOOSE_MS). Inputs that move nothing — or
+ * move it down — never hold it, nor does a smaller loose move (the browser's clamp when a send's buttons go). When the
+ * movement is over, the thread catches up.
  */
 export class Follower {
   private follows = true;
-  /** The gesture lasts until then (clock time); a pressed mouse button holds it open meanwhile. */
-  private until = Number.NEGATIVE_INFINITY;
+  private phase: Phase = "idle";
+  /** The loose movement is the page's own move (after `release`). */
+  private page = false;
   private pressed = false;
+  /** The phase lasts until then (clock time); a pressed mouse button holds a gesture open meanwhile. */
+  private until = Number.NEGATIVE_INFINITY;
+  /** An input that says "up" holds the thread until then, before anything has moved. */
+  private wants = Number.NEGATIVE_INFINITY;
   private timer: unknown = null;
   /** The button as last reported (null: not yet). */
   private shown: boolean | null = null;
-  /** The gesture's way (its last input that said one), the content it watches, where that was last seen, how far it moved. */
-  private way: Way = null;
+  /** The piece watched, where it was, where the thread was scrolled to and how tall it all was when last seen. */
   private mark: Mark | null = null;
-  private at: number | null = null;
+  private top: number | null = null;
+  private at = 0;
+  private height = 0;
+  private client = 0;
+  /** The phase's movement; its lowest and highest since the segment started; its least and most in all. */
   private moved = 0;
+  private low = 0;
+  private high = 0;
+  private least = 0;
+  private most = 0;
+  /** `userMoved` already called for this phase. */
+  private told = false;
 
   constructor(
     private readonly box: ScrollBox,
     private readonly setAway: (away: boolean) => void,
     private readonly clock: Clock = browserClock,
-    /** Told whenever the user moves the thread (the page's move on purpose no longer stands). */
+    /** Told once per gesture that the user moved the thread (REAL px or more): the page's move on purpose no longer stands. */
     private readonly userMoved: () => void = () => {},
   ) {}
 
@@ -87,110 +126,167 @@ export class Follower {
     return this.follows;
   }
 
-  /** A send, "↓ 맨 아래로", a thread just bound: following again, at the end. A gesture in progress is over. */
+  /** A send, "↓ 맨 아래로", a thread just bound: following again, at the end. Any movement in progress is over. */
   toBottom() {
-    this.endGesture();
+    this.stop();
     this.follows = true;
     this.end();
-    this.see();
     this.show();
   }
 
-  /** The page moves the thread on purpose: not following until the user comes back down, or asks to. */
+  /**
+   * The page moves the thread on purpose — call it just before the move: not following until the user comes back down
+   * or asks to. Whatever moves the thread from here until it is still is the page's.
+   */
   release() {
-    this.endGesture();
+    this.stop();
     this.follows = false;
+    this.begin("loose", true);
+    this.hold(LOOSE_MS);
     this.show();
   }
 
   /** A user input that may move the thread — `way` when it says which (a wheel's turn, a key). */
   input(way: Way = null) {
-    this.begin();
-    if (way) this.way = way;
-    this.extend();
+    // Its scroll may have come before it: the loose movement is this gesture's — unless it is the page's own move,
+    // which keeps what it moved so far (seen or not) and ends here.
+    if (this.phase === "loose" && !this.page) this.phase = "gesture";
+    else if (this.phase !== "gesture") {
+      if (this.phase === "loose") this.take();
+      this.begin("gesture", false);
+    }
+    // Only the last input says what the user means: an earlier "up" is dropped by any other one.
+    this.wants = way === "up" ? this.clock.now() + GESTURE_MS : Number.NEGATIVE_INFINITY;
+    this.hold(GESTURE_MS);
+    this.look("input");
   }
 
   /** A mouse button pressed on the thread (true); released anywhere, cancelled, or the window left (false). */
   press(down: boolean) {
     if (down) {
-      this.begin();
+      this.input();
       this.pressed = true;
       this.cancelTimer();
     } else if (this.pressed) {
       this.pressed = false;
-      this.extend();
+      this.hold(GESTURE_MS);
     }
   }
 
   /** A scroll event. */
   scrolled() {
-    if (this.inGesture()) this.track();
-    else this.see();
-    this.show();
+    this.look("scroll");
   }
 
   /** The content or the thread itself changed size. */
   resized() {
-    if (!this.inGesture()) {
-      if (this.follows) this.end();
-      this.see();
+    this.look("size");
+  }
+
+  /**
+   * Let go (its thread unbound, still in the page): the user's movement it has not seen yet — a scroll whose event did
+   * not come before the thread went — counts first; no timer left behind.
+   */
+  dispose() {
+    if (this.phase === "gesture" || (this.phase === "loose" && !this.page)) {
+      this.add(this.take());
+      this.tell();
     }
+    this.phase = "idle";
+    this.pressed = false;
+    this.until = this.wants = Number.NEGATIVE_INFINITY;
+    this.cancelTimer();
+  }
+
+  private look(kind: "scroll" | "size" | "input") {
+    const m = this.take();
+    if (this.phase === "idle" && m !== 0) {
+      this.begin("loose", false);
+      this.hold(LOOSE_MS);
+    }
+    if (this.phase !== "idle") {
+      this.add(m);
+      // A wheel's animation, a fling: the movement goes on while it scrolls.
+      if (kind === "scroll" && m !== 0) this.hold(this.phase === "gesture" ? GESTURE_MS : LOOSE_MS);
+      if (this.phase === "gesture") this.decide();
+    }
+    if (kind === "size") this.catchUp();
     this.show();
   }
 
-  /** Let go (its thread unbound): no timer left behind. */
-  dispose() {
-    this.endGesture();
+  /** How far the thread moved since last seen (+: the view went up), as counted (see the class); then from here. */
+  private take() {
+    const top = this.mark?.() ?? null;
+    const b = this.box;
+    const scrolled = this.at - b.scrollTop;
+    let m = top === null || this.top === null ? scrolled : agree(top - this.top, scrolled);
+    const shorter = b.scrollHeight < this.height || b.clientHeight > this.client;
+    if (m > 0 && shorter && distance(b) < 1) m = 0;
+    this.watch();
+    return m;
   }
 
-  private inGesture() {
-    return this.pressed || this.clock.now() < this.until;
-  }
-
-  /** A gesture starts (none in progress): from where the watched content was last seen, before this input. */
-  private begin() {
-    if (this.inGesture()) return;
-    this.way = null;
-    this.moved = 0;
-    if (!this.mark || this.at === null) this.see();
-  }
-
-  /** Outside a gesture: where the watched content is now — another piece once it is gone or off the thread's middle. */
-  private see() {
-    const spot = this.mark?.() ?? null;
-    const middle = this.box.clientHeight / 2;
-    if (spot && spot.top <= middle && spot.bottom >= middle) this.at = spot.top;
-    else this.watch();
-  }
-
+  /** From here: the piece to watch now, where it is, where the thread is scrolled to, how tall it all is. */
   private watch() {
-    this.mark = this.box.mark();
-    this.at = this.mark?.()?.top ?? null;
+    const b = this.box;
+    this.mark = b.mark();
+    this.top = this.mark?.() ?? null;
+    this.at = b.scrollTop;
+    this.height = b.scrollHeight;
+    this.client = b.clientHeight;
   }
 
-  /** How far the user moved the content on screen since last seen — and what that decides. */
-  private track() {
-    const now = this.mark?.()?.top ?? null;
-    if (now === null || this.at === null) {
-      // What it watched is gone (a bubble replaced by its message): watch something else from here.
-      this.watch();
-      return;
-    }
-    const step = now - this.at;
-    this.at = now;
-    if (Math.abs(step) < 0.5) return;
-    this.moved += step;
-    this.userMoved();
-    // A wheel's animation, a fling: the gesture goes on while it moves.
-    this.extend();
+  private begin(phase: Phase, page: boolean) {
+    this.phase = phase;
+    this.page = page;
+    this.moved = this.low = this.high = this.least = this.most = 0;
+    this.told = false;
+  }
+
+  private add(m: number) {
+    this.moved += m;
+    this.low = Math.min(this.low, this.moved);
+    this.high = Math.max(this.high, this.moved);
+    this.least = Math.min(this.least, this.moved);
+    this.most = Math.max(this.most, this.moved);
+  }
+
+  /** The gesture's movement decides — the only place that stops or resumes the following besides the page's calls. */
+  private decide() {
+    this.tell();
     const d = distance(this.box);
     if (this.follows) {
-      if (this.way !== "down" && this.moved > NEAR && d > NEAR) this.follows = false;
-    } else if (step < 0 && d <= NEAR) this.follows = true;
+      if (this.moved - this.low > NEAR && d > NEAR) {
+        this.follows = false;
+        this.segment();
+      }
+    } else if (this.high - this.moved > 0 && d <= NEAR) {
+      this.follows = true;
+      this.segment();
+    }
   }
 
-  private extend() {
-    this.until = Math.max(this.until, this.clock.now() + GESTURE_MS);
+  private segment() {
+    this.low = this.high = this.moved;
+  }
+
+  private tell() {
+    if (this.told || this.most - this.least < REAL) return;
+    this.told = true;
+    this.userMoved();
+  }
+
+  /** Following: to the end — unless the user's move up is under way, may be (loose, over NEAR), or is about to be. */
+  private catchUp() {
+    if (!this.follows) return;
+    const rise = this.moved - this.low;
+    if (this.phase === "gesture" && (rise >= REAL || this.clock.now() < this.wants)) return;
+    if (this.phase === "loose" && rise > NEAR) return;
+    this.end();
+  }
+
+  private hold(ms: number) {
+    this.until = Math.max(this.until, this.clock.now() + ms);
     if (!this.pressed) this.arm();
   }
 
@@ -199,20 +295,31 @@ export class Follower {
     this.timer = this.clock.later(() => this.settle(), Math.max(0, this.until - this.clock.now()));
   }
 
-  /** The gesture's time is up: still following, the thread catches up with what came meanwhile. */
+  /**
+   * The phase's time is up: the movement is over — what it moved and was not seen yet is its own (the page's move whose
+   * event did not come in time stays the page's); still following, the thread catches up with what came meanwhile.
+   */
   private settle() {
     this.timer = null;
     if (this.pressed) return;
     if (this.clock.now() < this.until) return this.arm();
-    if (this.follows) this.end();
-    this.see();
+    this.add(this.take());
+    if (this.phase === "gesture") this.decide();
+    this.phase = "idle";
+    this.page = false;
+    this.wants = Number.NEGATIVE_INFINITY;
+    this.catchUp();
     this.show();
   }
 
-  private endGesture() {
+  /** Whatever was moving is over, and the thread is watched from where it is. */
+  private stop() {
+    this.phase = "idle";
+    this.page = false;
     this.pressed = false;
-    this.until = Number.NEGATIVE_INFINITY;
+    this.until = this.wants = Number.NEGATIVE_INFINITY;
     this.cancelTimer();
+    this.watch();
   }
 
   private cancelTimer() {
@@ -220,8 +327,11 @@ export class Follower {
     this.timer = null;
   }
 
+  /** To the end (the follower's own move: never counted), with nothing risen from there. */
   private end() {
     this.box.scrollTo({ top: this.box.scrollHeight });
+    this.watch();
+    this.low = this.moved;
   }
 
   private show() {
@@ -287,11 +397,30 @@ const browserSurroundings = (): Surroundings => ({
   clock: browserClock,
 });
 
+/** What the thread's pieces are known by (`data-key`): a message's id; a bubble on its way, its send's key (and id). */
+const keysOf = (el: Element) => (el.getAttribute("data-key") ?? "").split(" ").filter(Boolean);
+
 /**
- * The thread as the follower sees it: its scroll, and a piece of its content — the block of `inner` that crosses the
- * thread's middle (a message, kept by React from frame to frame), placed against the thread's top edge.
+ * The piece of `inner` to watch: the first laid-out one whose top is at or below `edge` (the thread's top edge, px in
+ * the page) — so the browser's scroll anchor (the first piece that shows at the top) is never below it — or, when the
+ * last one reaches over the edge, that one.
  */
-const threadBox = (el: HTMLElement, inner: Element): ScrollBox => ({
+const pieceAt = (inner: Element, edge: number): Element | null => {
+  let pick: Element | null = null;
+  for (let c = inner.lastElementChild; c; c = c.previousElementSibling) {
+    const r = c.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue; // not laid out
+    if (r.top < edge - 0.5) return pick ?? c;
+    pick = c;
+  }
+  return pick;
+};
+
+/**
+ * The thread as the follower sees it: its scroll, and a piece of its content (`pieceAt`) placed against the thread's
+ * top edge. A piece React replaced (a bubble by its message: `data-key` shared) is found again by its keys.
+ */
+export const threadBox = (el: HTMLElement, inner: Element): ScrollBox => ({
   get scrollTop() {
     return el.scrollTop;
   },
@@ -306,25 +435,25 @@ const threadBox = (el: HTMLElement, inner: Element): ScrollBox => ({
   },
   scrollTo: (o) => el.scrollTo(o),
   mark: () => {
-    const box = el.getBoundingClientRect();
-    const middle = box.top + box.height / 2;
-    let node: Element | null = null;
-    for (const child of inner.children)
-      if (child.getBoundingClientRect().bottom > middle) {
-        node = child;
-        break;
-      }
-    node ??= inner.lastElementChild;
+    let node = pieceAt(inner, el.getBoundingClientRect().top);
     if (!node) return null;
-    const watched = node;
+    let keys = keysOf(node);
     return () => {
-      if (!watched.isConnected) return null;
-      const top = el.getBoundingClientRect().top;
-      const r = watched.getBoundingClientRect();
-      return { top: r.top - top, bottom: r.bottom - top };
+      if (!node!.isConnected) {
+        const next = keys.length
+          ? [...inner.children].find((c) => keysOf(c).some((k) => keys.includes(k)))
+          : undefined;
+        if (!next) return null;
+        node = next;
+        keys = [...new Set([...keys, ...keysOf(next)])];
+      }
+      return node!.getBoundingClientRect().top - el.getBoundingClientRect().top;
     };
   },
 });
+
+/** Told by a bound follower: the user moved the thread; its content or the thread changed size (after it followed). */
+export type FollowHooks = { userMoved?: () => void; resized?: () => void };
 
 /**
  * A follower for `el` (the scrolling thread) and `inner` (the content that grows in it): their sizes, the thread's scroll
@@ -336,10 +465,10 @@ export function bindFollower(
   inner: Element,
   setAway: (away: boolean) => void,
   around: Surroundings = browserSurroundings(),
-  userMoved?: () => void,
+  hooks: FollowHooks = {},
   box: ScrollBox = threadBox(el, inner),
 ) {
-  const f = new Follower(box, setAway, around.clock, userMoved);
+  const f = new Follower(box, setAway, around.clock, hooks.userMoved);
   const onScroll = () => f.scrolled();
   const onWheel = (e: Event) => {
     const way = wheelWay(e as WheelEvent);
@@ -356,8 +485,12 @@ export function bindFollower(
     const way = keyWay(k.key, k.shiftKey, typingIn(k.target));
     if (way !== false) f.input(way);
   };
+  const onResize = () => {
+    f.resized();
+    hooks.resized?.();
+  };
   const passive = { passive: true } as const;
-  const stopObserving = around.observe([inner, el], () => f.resized());
+  const stopObserving = around.observe([inner, el], onResize);
   el.addEventListener("scroll", onScroll, passive);
   el.addEventListener("wheel", onWheel, passive);
   el.addEventListener("touchstart", onTouch, passive);
@@ -380,14 +513,18 @@ export function bindFollower(
   return { follower: f, unbind };
 }
 
-/** The page's own move of the thread, made again on a thread drawn again: true when it could be (its target is there). */
+/**
+ * The page's own move of the thread, made again on a thread drawn again: true when it could be (its target is there —
+ * nothing is moved otherwise).
+ */
 export type Again = () => boolean;
 
 /**
  * A conversation's thread as React hands it over (callback refs `scroller` and `content`): bound whenever both are there,
  * bound again — the old one let go — when it is drawn again (its conversation read again after the read failed). The
- * page's last move on purpose (`release(again)`) is made again on such a thread, so a result link's place survives it;
- * it no longer stands once the user moves the thread themselves or sends (`toBottom`).
+ * page's last move on purpose (`release(again)`) is made again on such a thread, as soon as its target is there — at
+ * the end, following, until then; it no longer stands once the user moves the thread themselves (also just before the
+ * old thread went) or sends (`toBottom`).
  */
 export class ThreadBinding {
   private el: HTMLElement | null = null;
@@ -395,6 +532,8 @@ export class ThreadBinding {
   private follower: Follower | null = null;
   private unbind: (() => void) | null = null;
   private again: Again | null = null;
+  /** The page's move is to be made again on this thread (its target not there yet). */
+  private due = false;
 
   constructor(
     private readonly setAway: (away: boolean) => void,
@@ -413,16 +552,23 @@ export class ThreadBinding {
   };
 
   readonly toBottom = () => {
-    this.again = null;
+    this.forget();
     this.follower?.toBottom();
   };
 
   readonly release = (again?: Again) => {
     this.again = again ?? null;
+    this.due = false;
     this.follower?.release();
   };
 
+  private forget() {
+    this.again = null;
+    this.due = false;
+  }
+
   private rebind() {
+    // The old follower, let go, tells first whether the user moved it.
     this.unbind?.();
     this.unbind = null;
     this.follower = null;
@@ -432,15 +578,22 @@ export class ThreadBinding {
       this.inner,
       this.setAway,
       this.around?.(),
-      () => (this.again = null),
+      { userMoved: () => this.forget(), resized: () => this.restore() },
       this.boxOf(this.el, this.inner),
     );
     this.follower = b.follower;
     this.unbind = b.unbind;
-    if (!this.again) return;
-    // Drawn again while the page's move stood: there again, not following.
-    b.follower.release();
-    if (!this.again()) this.toBottom();
+    this.due = !!this.again;
+    this.restore();
+  }
+
+  /** Drawn again while the page's move stood: made again once its target is there — there, not following. */
+  private restore() {
+    if (!this.due || !this.again || !this.follower) return;
+    if (!this.again()) return;
+    this.due = false;
+    // After the move: it is the page's, where the thread now is.
+    this.follower.release();
   }
 }
 

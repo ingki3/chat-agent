@@ -1,17 +1,18 @@
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { MOM, SON, csrf, newMember, signIn, useAccount } from "./helpers.js";
 import {
+  begin,
   box,
   followed,
   gap,
   instrument,
   jumpButton,
-  lastWord,
   openSeeded,
   pageUp,
   placeStart,
   post,
   readUpThenBack,
+  readWatch,
   refocus,
   runEnded,
   scrollTop,
@@ -109,34 +110,35 @@ test("C2c: 전송 확인을 못 한 요청 — 그 순간에도 맨 아래, 이�
     return route.abort("connectionreset");
   });
   const text = "/long 120";
-  // The lost send: its bubble at the bottom within 0.5 s, the button never shown, "다시 보내기" there to press.
-  await page.evaluate((t) => {
-    (window as unknown as { __follow: { begin: (s: unknown) => void } }).__follow.begin({
-      ref: "send",
-      text: t,
-      fresh: true,
-      words: [],
-      answerId: null,
-    });
-  }, text);
+  // The lost send: its bubble at the bottom within 0.5 s of the Enter, the button never shown — and in the first frame
+  // that says it was not confirmed, still at the bottom with the bubble and its "다시 보내기" in view.
+  await begin(page, { ref: "send", text });
   await send(page, text);
   const unknown = page.getByTestId("send-unknown");
   await expect(unknown).toBeVisible({ timeout: 15_000 });
-  const lost = await page.evaluate(() =>
-    (
-      window as unknown as { __follow: { result: () => { first: number | null; jumps: number } } }
-    ).__follow.result(),
-  );
-  expect(lost.first, "① ≤ 80 px with the bubble's bottom in view, ms after it showed").not.toBeNull();
+  // Its first frame saying so, and ① decided (seen, or 0.5 s past).
+  await expect
+    .poll(async () => {
+      const w = await readWatch(page);
+      return !!w?.unknown && (w.first !== null || (w.since ?? 0) > 520);
+    })
+    .toBe(true);
+  const lost = (await readWatch(page))!;
+  test.info().annotations.push({ type: "lost", description: JSON.stringify(lost) });
+  expect(lost.first, "① ≤ 80 px with the bubble's bottom in view, ms after the Enter").not.toBeNull();
   expect(lost.first!).toBeLessThanOrEqual(500);
+  expect(lost.unknown!.gap, "px from the bottom when it said so").toBeLessThanOrEqual(80);
+  expect(lost.unknown!.bubbleIn, "its bubble's bottom in view then").toBe(true);
+  expect(lost.unknown!.retryIn, "다시 보내기 in view then").toBe(true);
   expect(lost.jumps).toBe(0);
   const retry = unknown.getByRole("button", { name: "다시 보내기" });
   await expect(retry).toBeInViewport();
+  // Measured again from the click itself.
   await followed(
     page,
     () => c.id,
     () => retry.click(),
-    { ref: "act", text, words: WORDS },
+    { ref: "click", selector: '[data-testid="send-unknown"] button', text, words: WORDS },
   );
 });
 
@@ -166,7 +168,7 @@ test("C2d: 답 마무리 중 누른 Enter — 실제로 자동 전송된 때부�
       holding = false;
       for (const r of held.splice(0)) await r.continue();
     },
-    { ref: "post", text: "/long 120", words: WORDS },
+    { ref: "post", conv: c.id, text: "/long 120", words: WORDS },
   );
 });
 
@@ -299,7 +301,7 @@ test("C2j: 대화를 불러오는 중에 누른 Enter — 소유가 확인되어
     page,
     () => c.id,
     async () => open(),
-    { ref: "post", text: "/long 120", words: WORDS },
+    { ref: "post", conv: c.id, text: "/long 120", words: WORDS },
   );
 });
 
@@ -333,6 +335,7 @@ for (const { input, project } of C3_INPUTS)
       const reply = page.getByTestId("assistant").nth(3);
       if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
       else await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
+      const replyId = when === "growing" ? await reply.getAttribute("id") : null;
       const top0 = await scrollTop(page);
       if (input === "wheel") await wheelUp(page, 600);
       else if (input === "touch") await touchUp(page, 600);
@@ -345,9 +348,10 @@ for (const { input, project } of C3_INPUTS)
         await still(page);
       }
       expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
+      // The reading place, from here — before the held send goes and its answer comes.
+      const place = await placeStart(page, replyId);
       go();
-      await expect(reply).toContainText("단어5", { timeout: 15_000 });
-      await readUpThenBack(page, c.id, reply);
+      await readUpThenBack(page, c.id, reply, place);
     });
 
 test("C3 (움직임 없는 입력): 답이 자라는 중의 Tab·여백 누름·탭은 따라가기를 끄지 않는다", async ({
@@ -519,9 +523,8 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
   await expect(mark).toBeFocused();
   await expect(mark).toBeInViewport();
   await still(page);
-  const place = await placeStart(page);
-  const n = await lastWord(reply);
-  await expect(reply).toContainText(`단어${n + 50}`, { timeout: 20_000 });
+  const place = await placeStart(page, await reply.getAttribute("id"));
+  await expect(reply).toContainText(`단어${place.word + 50}`, { timeout: 20_000 });
   expect(await place.end(), "the shown place's largest move over 50 words (px)").toBeLessThanOrEqual(2);
   await expect(mark).toBeInViewport();
   await runEnded(page.request, id);
