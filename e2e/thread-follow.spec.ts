@@ -343,16 +343,20 @@ for (const { input, project } of C3_INPUTS)
       // before the held send goes and its answer comes.
       const place = await readingPlace(page, replyId);
       const top0 = await scrollTop(page);
-      await place.move(async () => {
-        if (input === "wheel") await wheelUp(page, 600);
-        else if (input === "touch") await touchUp(page, 600);
-        else await pageUp(page);
-      });
+      // A finger is held still before it lets go (`touchUp`); the wheel's and PageUp's scroll comes after the input.
+      await place.move(
+        async () => {
+          if (input === "wheel") await wheelUp(page, 600);
+          else if (input === "touch") await touchUp(page, 600);
+          else await pageUp(page);
+        },
+        input === "touch" ? "held" : "scrolls",
+      );
       await expect(jumpButton(page)).toBeVisible({ timeout: 500 });
       await still(page);
       // A page of a short thread can be under 300 px: the user presses again (focus still in the thread).
       for (let i = 0; input === "pageUp" && i < 2 && top0 - (await scrollTop(page)) < 300; i++) {
-        await place.move(() => page.keyboard.press("PageUp"));
+        await place.move(() => page.keyboard.press("PageUp"), "scrolls");
         await still(page);
       }
       expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
@@ -524,7 +528,7 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
   await expect(reply).toContainText("단어10", { timeout: 15_000 });
   // The reading place: where the jump's smooth scroll ended (the first frame at its highest point), through 50 more words.
   const place = await readingPlace(page, await reply.getAttribute("id"));
-  await place.move(() => (isMobile ? warn.tap() : warn.click()));
+  await place.move(() => (isMobile ? warn.tap() : warn.click()), "scrolls");
   // The first uncited paragraph, focused and brought into view (CitationNote's jump, a smooth scroll).
   const mark = cited.getByTestId("citation-missing").first();
   await expect(mark).toBeFocused();

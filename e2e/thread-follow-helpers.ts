@@ -66,16 +66,17 @@ type Watched = {
  * animation callback, taken again by an observer of its own (created after the page's, so it is told after the page's
  * follower moved) in a frame where sizes changed, and counted at the next frame as the frame painted. `begin` sets what
  * one request is measured on — its moments are noted as they happen (the Enter, the click, the POST, the answer's
- * insertion and its completion). The reading place (C3·C4): `placeArm`, then a move up made between `placeMove("start")`
- * and `placeMove("end")` (the test's own input, or the click that has the page move the thread). Every frame from the
- * move's start is kept — its scroll position, the answer's last word shown, where each message is. The move ended at the
- * first frame where the thread reached the move's highest point (its smallest scroll position since the move began;
- * the first frame after the move's input when it did not go up): the place is the message shown at the thread's top in
- * that frame, and every frame from there is judged against it — the ones already kept as well as the ones to come, so a
- * push right after the move's end is in. When to work it out does not change where it starts: once the thread has been
- * still for 3 frames and 200 ms after the input (or 2 s after it, still or not). `placeResult(n)` judges the frames up
- * to and including the first one showing `n` more words; `placeNow`/`placeStop` follow it from now until the frame
- * painted last has been counted.
+ * insertion and its completion). The reading place (C3·C4): `placeArm`, then a move up whose input is made between
+ * `placeMove("start")` and `placeMove("end")` (the test's own input, or the click that has the page move the thread). The
+ * place is the message shown at the thread's top where the move ended, and every frame from there is judged against it
+ * — a move either way, whenever it comes; nothing after that point moves it. Where the move ended depends on how its
+ * input ends: `held` (a drag or a finger held still before it lets go — the thread has caught up when it does) — the
+ * thread as it is at the input's end, taken then; `scrolls` (the wheel, a key, a jump's smooth scroll — its scroll comes
+ * after the input returns, at once or animated) — the frame where that scroll came to rest: from the input's end, the
+ * frames once the thread has gone up from where the move began, up to the last one before the first frame that goes no
+ * further up (the thread at the input's end, should it not go up within 2 s). `placeResult(n)` judges the frames up to
+ * and including the first one showing `n` more words; `placeNow`/`placeStop` follow it from now until the frame painted
+ * last has been counted.
  */
 export async function instrument(page: Page) {
   await page.addInitScript(() => {
@@ -110,18 +111,20 @@ export async function instrument(page: Page) {
       unknown: { bubbleIn: boolean; retryIn: boolean } | null;
       place: number | null;
       placeWord: number;
-      /** The thread's scroll position, its top edge, and — during a move — each message with its top and bottom edges. */
+      /** The thread's scroll position, its top edge, and — while a move's end is found — each message's top and bottom. */
       top: number;
       tbTop: number;
       msgs: [Element, number, number][] | null;
     };
-    /** A frame kept during a move: its time, scroll position, the answer's last word shown, the thread's top, messages. */
+    /** The thread at a moment: the time, its scroll position, the answer's last word shown, its top edge, its messages. */
     type Kept = { t: number; top: number; word: number; tbTop: number; msgs: [Element, number, number][] };
     type Place = {
       /** Armed: waiting for a move and its end; on: followed from where the move ended. */
       mode: "armed" | "on";
-      /** The frames kept since the move began (null: no move under way). */
-      kept: Kept[] | null;
+      /** How the move's input ends (see `instrument`). */
+      ends: "held" | "scrolls";
+      /** `scrolls`: the thread at the input's end, then each frame since, until the scroll came to rest (else null). */
+      after: Kept[] | null;
       /** The scroll position when the move began; when its input was over (`placeMove("end")`). */
       fromTop: number;
       dueAt: number;
@@ -149,7 +152,7 @@ export async function instrument(page: Page) {
       begin: (() => {}) as (spec: Record<string, unknown>) => void,
       placeArm: (() => {}) as (answerId: string | null) => void,
       placeNow: () => {},
-      placeMove: (() => {}) as (phase: "start" | "end") => void,
+      placeMove: (() => {}) as (phase: "start" | "end", ends?: "held" | "scrolls") => void,
       placeMode: () => null as string | null,
       placeResult: (() => null) as (n: number) => unknown,
       placeStop: () => Promise.resolve(null) as Promise<number | null>,
@@ -210,20 +213,32 @@ export async function instrument(page: Page) {
       p.word0 = a ? lastWordIn(a) : 0;
       p.frames = [];
       p.mode = "on";
-      p.kept = null;
+      p.after = null;
       p.startedAt = now();
     };
+    /** Each message in the thread now, with its top and bottom edges. */
+    const msgsOf = (th: Element) =>
+      [...th.querySelectorAll(".msg")].map((m): [Element, number, number] => {
+        const r = m.getBoundingClientRect();
+        return [m, r.top, r.bottom];
+      });
+    /** The thread as it is now (a move's input has just ended). */
+    const snapshot = (p: Place): Kept => {
+      const th = thread as HTMLElement | null;
+      const a = placeAnswer(p);
+      return {
+        t: now(),
+        top: th?.scrollTop ?? 0,
+        word: a ? lastWordIn(a) : 0,
+        tbTop: th ? th.getBoundingClientRect().top : 0,
+        msgs: th ? msgsOf(th) : [],
+      };
+    };
     /**
-     * The move's end, worked out from the frames kept: the first frame at the move's highest point (the first after
-     * its input when it did not go up). The place is the message shown at the thread's top there; every kept frame from
-     * there is judged against it, and the frames to come are judged as they are counted.
+     * The place, where the move ended (`kept[end]`): the message shown at the thread's top there. It and every frame kept
+     * after it are judged against it, and the frames to come as they are counted; nothing later moves it.
      */
-    const takePlace = (p: Place, kept: Kept[]) => {
-      const highest = Math.min(...kept.map((k) => k.top));
-      const end =
-        p.fromTop - highest >= 1
-          ? kept.findIndex((k) => Math.abs(k.top - highest) < 0.5)
-          : kept.findIndex((k) => k.t > p.dueAt);
+    const takePlace = (p: Place, kept: Kept[], end: number) => {
       const k0 = kept[end]!;
       const ref = k0.msgs.find(([, , bottom]) => bottom > k0.tbTop + 4) ?? null;
       p.el = ref ? ref[0] : null;
@@ -234,7 +249,7 @@ export async function instrument(page: Page) {
         return [k.word, m ? Math.abs(m[1] - ref![1]) : Infinity];
       });
       p.startedAt = k0.t;
-      p.kept = null;
+      p.after = null;
       p.mode = "on";
     };
     const attach = () => {
@@ -363,27 +378,22 @@ export async function instrument(page: Page) {
         f.placeWord = a ? lastWordIn(a) : 0;
         if (p.mode === "on")
           f.place = p.el?.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
-        else if (p.kept)
-          f.msgs = [...th.querySelectorAll(".msg")].map((m) => {
-            const r = m.getBoundingClientRect();
-            return [m, r.top, r.bottom];
-          });
+        else if (p.after) f.msgs = msgsOf(th);
       }
       return f;
     };
     /** A frame as painted. */
     const count = (f: Frame) => {
       const p = S.place;
-      if (p?.kept && f.msgs) {
-        // During a move (a frame taken before it began has no messages kept: not the move's).
-        const kept = p.kept;
+      if (p?.after && f.msgs && f.t > p.dueAt) {
+        // `scrolls`: a frame after the input's end. Its scroll is under way once the thread has gone up from where the
+        // move began, and came to rest at the frame before the first one after that which goes no further up.
+        const kept = p.after;
         kept.push({ t: f.t, top: f.top, word: f.placeWord, tbTop: f.tbTop, msgs: f.msgs });
-        if (f.t > p.dueAt) {
-          let last = kept.length - 1;
-          while (last > 0 && Math.abs(kept[last]!.top - kept[last - 1]!.top) < 0.5) last--;
-          const still = kept.length - 1 - last >= 3 && f.t - kept[last]!.t >= 200;
-          if (still || f.t - p.dueAt >= 2000) takePlace(p, kept);
-        }
+        const i = kept.length - 1;
+        const under = kept.findIndex((k) => k.top < p.fromTop - 0.5);
+        if (under >= 0 && i > under && kept[i]!.top >= kept[i - 1]!.top - 0.01) takePlace(p, kept, i - 1);
+        else if (under < 0 && f.t - p.dueAt >= 2000) takePlace(p, kept, 0);
       } else if (p?.mode === "on" && f.place !== null && f.t > p.startedAt) {
         // Only frames taken since the place was taken: one taken before is measured against the place before.
         p.frames.push([f.placeWord, f.place]);
@@ -464,7 +474,8 @@ export async function instrument(page: Page) {
     S.placeArm = (answerId) => {
       S.place = {
         mode: "armed",
-        kept: null,
+        ends: "scrolls",
+        after: null,
         fromTop: 0,
         dueAt: Number.POSITIVE_INFINITY,
         answerId,
@@ -483,17 +494,24 @@ export async function instrument(page: Page) {
       S.placeArm(null);
       startPlace(S.place!);
     };
-    S.placeMove = (phase) => {
+    S.placeMove = (phase, ends = "scrolls") => {
       const p = S.place;
       if (!p) return;
       if (phase === "start") {
         // Another move: the place is taken again where it ends.
         p.mode = "armed";
-        p.kept = [];
+        p.ends = ends;
+        p.after = null;
         p.frames = [];
         p.fromTop = (thread as HTMLElement | null)?.scrollTop ?? 0;
         p.dueAt = Number.POSITIVE_INFINITY;
-      } else p.dueAt = now();
+        return;
+      }
+      // The input's end: `held` — the place is the thread now; `scrolls` — from now until its scroll came to rest.
+      const k0 = snapshot(p);
+      p.dueAt = k0.t;
+      if (p.ends === "held") takePlace(p, [k0], 0);
+      else p.after = [k0];
     };
     S.placeMode = () => S.place?.mode ?? null;
     S.placeResult = (n) => {
@@ -645,31 +663,35 @@ export async function followed(
 type Probe = {
   placeArm: (answerId: string | null) => void;
   placeNow: () => void;
-  placeMove: (phase: "start" | "end") => void;
+  placeMove: (phase: "start" | "end", ends?: "held" | "scrolls") => void;
   placeMode: () => string | null;
   placeResult: (n: number) => { max: number; word0: number; target: number; frames: number } | null;
   placeStop: () => Promise<number | null>;
 };
 /**
- * C3·C4b: the reading place after a move up. `move(act)`: the move — the test's own input, or the click that has the
- * page move the thread — made by `act`, every frame from its start kept; called again for another move, the place is
- * taken again after that one. `over(n)`: the largest move (px) of the message shown at the thread's top, from the frame
- * where the last move ended (the first frame at its highest point) through the first frame showing `n` more words of
- * `answerId` (none: the first answer not shown yet when armed), every frame between them included — all counted in the
- * page.
+ * C3·C4b: the reading place after a move up. `move(act, ends)`: the move's input — the test's own, or the click that has
+ * the page move the thread — made by `act`; `ends` says how it ends: `held` (a drag or a finger held still before it lets
+ * go: the place is the thread at that moment) or `scrolls` (the wheel, a key, a jump's smooth scroll: the place is where
+ * that scroll came to rest). Called again for another move, the place is taken again after that one. `over(n)`: the
+ * largest move (px), either way, of the message shown at the thread's top, from where the last move ended through the
+ * first frame showing `n` more words of `answerId` (none: the first answer not shown yet when armed), every frame
+ * between them included — all counted in the page.
  */
 export async function readingPlace(page: Page, answerId: string | null = null) {
   await page.evaluate((a) => (window as unknown as { __follow: Probe }).__follow.placeArm(a), answerId);
   return {
-    move: async (act: () => Promise<unknown>) => {
-      await page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMove("start"));
+    move: async (act: () => Promise<unknown>, ends: "held" | "scrolls") => {
+      await page.evaluate(
+        (e) => (window as unknown as { __follow: Probe }).__follow.placeMove("start", e),
+        ends,
+      );
       await act();
       await page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMove("end"));
     },
     over: async (n: number) => {
       await expect
         .poll(() => page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMode()), {
-          message: "the move's end never worked out (no frame after its input)",
+          message: "the move never came to rest (no frame after its input)",
         })
         .toBe("on");
       await expect
@@ -765,6 +787,27 @@ export async function touchUp(page: Page, px: number) {
   } finally {
     await cdp.detach();
   }
+}
+
+/**
+ * The user drags the thread's scrollbar thumb so the content moves up by about `px`, and holds it still for 120 ms before
+ * letting go: the thread has caught up with the thumb when the drag ends (without the hold, its last step can land a
+ * frame after the release — `readingPlace`'s `held`). Needs classic scrollbars (`thread-follow-scrollbar.spec.ts`).
+ */
+export async function dragScrollbarUp(page: Page, px: number) {
+  const g = await thread(page).evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const bar = (el as HTMLElement).offsetWidth - el.clientWidth;
+    const track = el.clientHeight;
+    const thumb = Math.max(24, (el.clientHeight / el.scrollHeight) * track);
+    const thumbTop = (el.scrollTop / (el.scrollHeight - el.clientHeight)) * (track - thumb);
+    return { x: r.right - bar / 2, y: r.top + thumbTop + thumb / 2, perPx: el.scrollHeight / track };
+  });
+  await page.mouse.move(g.x, g.y);
+  await page.mouse.down();
+  await page.mouse.move(g.x, g.y - px / g.perPx, { steps: 12 });
+  await page.waitForTimeout(120);
+  await page.mouse.up();
 }
 
 /** The user scrolls up by about `px`: a finger on a phone, the wheel elsewhere. */
