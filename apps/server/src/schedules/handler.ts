@@ -20,6 +20,7 @@ import {
   type RunRow as ChatRunRow,
 } from "../runtime/runs.js";
 import { scrubKnown } from "../secrets/known.js";
+import { SECRET_BLOCKED, SecretBlocked } from "../secrets/serialized.js";
 import type { ExecuteOutcome, RunOutcome, ScheduleHandler, ScheduleRunContext } from "./engine.js";
 import type { ScheduleRow, ScheduleStore } from "./store.js";
 
@@ -336,10 +337,23 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
           const text =
             `**예약 실행 실패** — ${reason}.` +
             (attempts > 1 ? "\n\n2분 뒤 한 번 더 시도했지만 실패했어요." : "");
-          messageId = conversations.append(conversationId, {
-            role: "assistant",
-            parts: [{ type: "text", text }],
-          }).id;
+          try {
+            messageId = conversations.append(conversationId, {
+              role: "assistant",
+              parts: [{ type: "text", text }],
+            }).id;
+          } catch (e) {
+            // #297 (PR #346 r2): refused for good — a known value its parts cannot be rid of, the same reason the run's
+            // answer was refused. The failed result is recorded without a message (the run is notified and finished as
+            // any other); a database error still throws (the step is tried again).
+            if (!(e instanceof SecretBlocked)) throw e;
+            logEvent(this.deps.log, "warn", "secrets.payload_blocked", {
+              scheduleId: ctx.scheduleId,
+              runId: ctx.runId,
+              errorCode: SECRET_BLOCKED,
+            });
+            messageId = null;
+          }
         }
         if (shown) conversations.markNewResult(conversationId, messageId);
       }

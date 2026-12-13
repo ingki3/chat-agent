@@ -3,9 +3,11 @@ import {
   EXTRACT_CODE_TEXT,
   FileLocator,
   frameExternal,
+  LocatorKind,
   locatorLabel,
   type CitationStatus,
   type FileExtract,
+  type FileKind,
   type UnitLocator,
 } from "@agentlee/shared";
 import type { ToolScope } from "@agentlee/mcp-tools";
@@ -63,7 +65,50 @@ export type CitedLocator = FileLocator & { sheetNo?: number | undefined; textHas
 /** The `textHash` of a unit's text up to `end`. */
 export const prefixHash = (text: string, end: number) =>
   crypto.createHash("sha256").update(text.slice(0, end), "utf8").digest("hex");
-const locOf = (seg: Pick<SegmentRow, "locator">): StoredLoc => JSON.parse(seg.locator) as StoredLoc;
+/**
+ * The kind of place a unit of this file has when its stored locator holds none it can be read as — the neutral value a
+ * known value's removal left (#297, PR #346 r2: `{}`), or anything malformed: its file's own kind of unit, with no
+ * number (labelled "위치 알 수 없음"). Viewers, the file tools and citations then get a locator of their schema.
+ */
+export const NO_PLACE_KIND: Readonly<Record<FileKind, LocatorKind>> = {
+  pdf: "page",
+  hwp: "paragraph",
+  hwpx: "paragraph",
+  docx: "paragraph",
+  xlsx: "cell_range",
+  pptx: "slide",
+  csv: "line",
+  txt: "line",
+  md: "line",
+  png: "ocr_box",
+  jpg: "ocr_box",
+  webp: "ocr_box",
+  m4a: "line",
+  mp3: "line",
+  wav: "line",
+  mp4: "line",
+};
+
+/**
+ * A unit's stored locator — the one reader of `file_segments.locator`. One without a kind it can be read as (#297's
+ * neutral value, PR #346 r2): no place, of its file's kind of unit when the file is known (`NO_PLACE_KIND`).
+ */
+const locOf = (seg: Pick<SegmentRow, "locator">, fileKind?: FileKind): StoredLoc => {
+  let l: unknown;
+  try {
+    l = JSON.parse(seg.locator) as unknown;
+  } catch {
+    l = undefined;
+  }
+  if (
+    l &&
+    typeof l === "object" &&
+    !Array.isArray(l) &&
+    LocatorKind.safeParse((l as { kind?: unknown }).kind).success
+  )
+    return l as StoredLoc;
+  return (fileKind ? { kind: NO_PLACE_KIND[fileKind] } : {}) as StoredLoc;
+};
 
 export const isBox = (b: unknown): b is [number, number, number, number] =>
   Array.isArray(b) && b.length === 4 && b.every((x) => typeof x === "number" && x >= 0 && x <= 1);
@@ -105,15 +150,15 @@ export function forModel(
   return { locator, label: locatorLabel({ ...rest, ...(sheetNo ? { sheet: `${sheetNo}번째 시트` } : {}) }) };
 }
 
-/** The locator of a whole segment (a page, a row, a slide …). */
-export function segmentLocator(file: Pick<FileRow, "id" | "sha256">, seg: SegmentRow): FileLocator {
-  const { sheetNo: _n, ...loc } = locOf(seg);
+/** The locator of a whole segment (a page, a row, a slide …) — of no place when its stored one cannot be read. */
+export function segmentLocator(file: Pick<FileRow, "id" | "sha256" | "kind">, seg: SegmentRow): FileLocator {
+  const { sheetNo: _n, ...loc } = locOf(seg, file.kind);
   void _n;
   return (
     valid({ ...loc, fileId: file.id, fileRevision: file.sha256 }) ?? {
       fileId: file.id,
       fileRevision: file.sha256,
-      kind: loc.kind,
+      kind: LocatorKind.safeParse(loc.kind).success ? loc.kind : NO_PLACE_KIND[file.kind],
     }
   );
 }
@@ -126,7 +171,7 @@ export function segmentLocator(file: Pick<FileRow, "id" | "sha256">, seg: Segmen
  * where the passage is. An approximate page, row or slide keeps its own locator only (no box, no range).
  */
 export function locate(
-  file: Pick<FileRow, "id" | "sha256">,
+  file: Pick<FileRow, "id" | "sha256" | "kind">,
   seg: SegmentRow,
   start: number,
   end: number,
@@ -430,7 +475,7 @@ export class FileTools {
     }
     const parts: Part[] = [];
     for (const seg of this.extracts.segments(f.id)) {
-      const loc = locOf(seg);
+      const loc = locOf(seg, f.kind);
       if (wantSheet !== undefined && loc.sheetNo !== wantSheet) continue;
       if (loc.kind === "line") {
         // A run of lines: each line on its own, those in the range only.
@@ -743,7 +788,7 @@ function verifiedAt(
 export type UnitAddress = { locator: FileLocator; sheetNo?: number | undefined; lines: readonly number[] };
 
 /** `seg`'s address (see `sameUnitAddress`). */
-export function unitAddressOf(f: Pick<FileRow, "id" | "sha256">, seg: SegmentRow): UnitAddress {
+export function unitAddressOf(f: Pick<FileRow, "id" | "sha256" | "kind">, seg: SegmentRow): UnitAddress {
   return {
     locator: segmentLocator(f, seg),
     sheetNo: locOf(seg).sheetNo,

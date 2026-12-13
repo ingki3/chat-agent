@@ -19,7 +19,7 @@ import { fileExtracts, fileSegments } from "../db/schema.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { knownSecrets, scrubKnownDeep, type KnownSecrets } from "../secrets/known.js";
-import { columnSchema, keptStructure, scrubForJson } from "../secrets/serialized.js";
+import { columnSpec, keptStructure, scrubForJson } from "../secrets/serialized.js";
 import {
   capText,
   capUnit,
@@ -785,24 +785,28 @@ export function extractRowsFor(db: Db, fileRows: readonly FileRow[]): Map<string
 
 /**
  * #297: a unit's locator as it is stored — `loc`, the extractor's `raw` masked by value and its sheet name capped:
- * kept only with its structure (PR #346 r1 P1-1: `keptStructure` with the column's schema — a position number masked
- * is not a locator) and checked as JSON text (field by field). Not clean even so, the sheet name (its one text of the
- * file) goes, and then the empty locator (a structural column's neutral value).
+ * kept only with its structure (PR #346 r1 P1-1, r2: `keptStructure` with the column's spec — only the sheet name may
+ * have changed, every place and the kind byte for byte) and checked as JSON text (field by field). Not clean even so,
+ * the sheet name (its one text of the file) goes, then every place (its kind alone: read as "위치 알 수 없음"), and last
+ * the empty locator (the readers give it its file's kind, files/text.ts `locOf`).
  */
 function storedLocator(raw: object, loc: object): string {
-  const schema = columnSchema(LOCATOR_COLUMN);
+  const spec = columnSpec(LOCATOR_COLUMN);
+  const plain = (o: object) => JSON.parse(JSON.stringify(o)) as Record<string, unknown>;
   const without = (o: object) => {
     const x: Record<string, unknown> = { ...o };
     delete x.sheet;
     return x;
   };
+  const kind = (raw as { kind?: unknown }).kind;
+  const kindOnly = typeof kind === "string" ? { kind } : {};
   for (const [before, candidate] of [
     [raw, loc],
     [without(raw), without(loc)],
+    [kindOnly, kindOnly],
   ] as const) {
-    if (!keptStructure(JSON.parse(JSON.stringify(before)), JSON.parse(JSON.stringify(candidate)), schema))
-      continue;
-    const r = scrubForJson(candidate, schema ? { schema } : {});
+    if (!keptStructure(plain(before), plain(candidate), spec)) continue;
+    const r = scrubForJson(candidate, { spec });
     if (r.ok) return JSON.stringify(r.value);
   }
   return "{}";

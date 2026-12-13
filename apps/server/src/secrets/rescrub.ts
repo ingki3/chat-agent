@@ -28,13 +28,14 @@ import {
   scrubKnown,
 } from "./known.js";
 import {
-  columnSchema,
+  columnSpec,
   finalHits,
   jsonHolds,
   keptStructure,
   scrubArrayForJson,
   scrubForJson,
   SEGMENT_NUMBERS,
+  SEGMENT_SPEC,
   storedJson,
   storedParts,
 } from "./serialized.js";
@@ -133,23 +134,56 @@ const LOCATOR = "file_segments.locator";
 
 /**
  * #297: a run event's data as it is stored — `data`, the stored `before` masked by value, kept only with its structure
- * (`keptStructure`, `StreamEvent`) and checked as JSON text (field by field); else a neutral empty delta of its message
- * (a replay shows nothing for it). Undefined: not even that is clean.
+ * (`keptStructure`: its body text only, `StreamEvent`) and checked as JSON text (field by field); else a neutral empty
+ * delta of its message (a replay shows nothing for it) — of no message when its id is what holds the value (PR #346
+ * r2: never an id rewritten). Undefined: not even that is clean.
  */
 function eventAsStored(before: unknown, data: unknown, registry: KnownSecrets): string | undefined {
-  const schema = columnSchema("run_events.data");
-  if (keptStructure(before, data, schema)) {
-    const fin = scrubForJson(data, { registry, ...(schema ? { schema } : {}) });
+  const spec = columnSpec("run_events.data");
+  if (keptStructure(before, data, spec)) {
+    const fin = scrubForJson(data, { registry, spec });
     if (fin.ok) return JSON.stringify(fin.value);
   }
-  const messageId = (data as { messageId?: unknown } | null)?.messageId;
-  const neutral = JSON.stringify({
-    type: "delta",
-    messageId: typeof messageId === "string" ? messageId : "",
-    partIndex: 0,
-    text: "",
-  });
-  return jsonHolds(neutral, registry) ? undefined : neutral;
+  const neutral = (messageId: string) => JSON.stringify({ type: "delta", messageId, partIndex: 0, text: "" });
+  const id = (before as { messageId?: unknown } | null)?.messageId;
+  for (const n of [...(typeof id === "string" ? [neutral(id)] : []), neutral("")])
+    if (!jsonHolds(n, registry)) return n;
+  return undefined;
+}
+
+/**
+ * #297 (PR #346 r2): the research jobs among `changes` whose plan (once approved or awaited) or checkpoint (while it
+ * researches or writes) this pass replaced by its neutral value — the job cannot go on, and a card waiting for an
+ * approval of no plan would wait for good: one not ended yet ends failed in the same write, its version raised (the
+ * card's newest state). `plan_failed` for a plan lost at the approval, `runtime_error` otherwise. Their ids.
+ */
+function researchLost(
+  sql: Db["$client"],
+  changes: readonly { rowid: number; set: Record<string, unknown> }[],
+): string[] {
+  const out: string[] = [];
+  for (const { rowid, set } of changes) {
+    const planGone = Object.hasOwn(set, "plan") && set.plan === null;
+    const stateGone = Object.hasOwn(set, "state") && set.state === NEUTRAL["research_jobs.state"];
+    if (!planGone && !stateGone) continue;
+    const row = sql.prepare("select id, status from research_jobs where rowid = ?").get(rowid) as
+      { id: string; status: string } | undefined;
+    if (!row) continue;
+    const open =
+      (planGone && ["awaiting_approval", "researching", "writing"].includes(row.status)) ||
+      (stateGone && ["researching", "writing"].includes(row.status));
+    if (!open) continue;
+    const code = planGone && row.status === "awaiting_approval" ? "plan_failed" : "runtime_error";
+    const at = Date.now();
+    const r = sql
+      .prepare(
+        `update research_jobs set status = 'failed', error_code = ?, ended_at = ?, updated_at = ?, version = version + 1
+         where rowid = ? and status = ?`,
+      )
+      .run(code, at, at, rowid, row.status);
+    if (r.changes) out.push(row.id);
+  }
+  return out;
 }
 
 const CHUNK = 200;
@@ -175,6 +209,21 @@ function neutralOf(kind: RescrubKind, column: string | undefined): string | null
   if (kind === "content") return REDACTED_CONTENT;
   if (kind === "parts") return PARTS_NEUTRAL;
   return column !== undefined && Object.hasOwn(NEUTRAL, column) ? NEUTRAL[column]! : "{}";
+}
+
+/**
+ * The neutral values a stored value may become, best first (PR #346 r2): a unit's locator keeps its kind (no place —
+ * "위치 알 수 없음", still a locator its readers take) before the empty one; every other column has one.
+ */
+function neutralsOf(v: string, kind: RescrubKind, column: string | undefined): (string | null)[] {
+  if (column !== LOCATOR) return [neutralOf(kind, column)];
+  let k: unknown;
+  try {
+    k = (JSON.parse(v) as { kind?: unknown } | null)?.kind;
+  } catch {
+    k = undefined;
+  }
+  return [...(typeof k === "string" ? [JSON.stringify({ kind: k })] : []), neutralOf(kind, column)];
 }
 
 /** Whether a value as it is stored still holds a known value (the final string — #297). */
@@ -206,17 +255,27 @@ function rescrubValue(
         kind === "parts" && Array.isArray(parsed)
           ? storedParts(parsed as MessagePart[], { registry })
           : storedJson(parsed, { registry, ...(column === undefined ? {} : { column }) });
-      next = !fin.ok ? neutralOf(kind, column) : fin.value === parsed ? v : JSON.stringify(fin.value);
+      next = !fin.ok
+        ? (neutralsOf(v, kind, column).find((n) => !storedHolds(n, kind, registry)) ??
+          neutralOf(kind, column))
+        : fin.value === parsed
+          ? v
+          : JSON.stringify(fin.value);
     } catch {
       next = scrubKnown(v, { registry });
     }
   if (!storedHolds(next, kind, registry)) return { value: next, fixed: true };
-  const neutral = neutralOf(kind, column);
-  return storedHolds(neutral, kind, registry) ? { value: v, fixed: false } : { value: neutral, fixed: true };
+  const neutral = neutralsOf(v, kind, column).find((n) => !storedHolds(n, kind, registry));
+  return neutral === undefined ? { value: v, fixed: false } : { value: neutral, fixed: true };
 }
 
 export type RescrubOptions = {
   registry?: KnownSecrets;
+  /**
+   * #297 (PR #346 r2): research jobs this pass ended — their plan or checkpoint replaced by its neutral value, the row
+   * failed in that same write (`researchLost`). The engine stops their live work and tells subscribers and the owner.
+   */
+  research?: { lost(ids: readonly string[]): void };
   /** 회의록 모드 (#273): masks one meeting whole, its held words included (`MeetingService.remask`). */
   meetings?: { remask(meetingId: string, o: { look?: KnownSecrets; inTx?: () => void }): boolean };
   /** Wait before a pass (registrations in a burst share one). */
@@ -605,7 +664,7 @@ export class StoredRescrub {
           ? scrubArrayForJson(
               next,
               (x) => (x.text === KNOWN_PLACEHOLDER ? x : { ...x, text: KNOWN_PLACEHOLDER }),
-              { registry: this.registry, serverNumbers: SEGMENT_NUMBERS },
+              { registry: this.registry, serverNumbers: SEGMENT_NUMBERS, spec: SEGMENT_SPEC },
             )
           : { ok: true as const, value: next };
         const json = JSON.stringify(fin.ok ? fin.value : []);
@@ -646,6 +705,7 @@ export class StoredRescrub {
     const hit = (text: string) => scrubKnown(text, { registry: look, tail: false }) !== text;
     const sql = this.db.$client;
     let unfixed = 0;
+    const lost: string[] = [];
     for (const t of RESCRUB_TABLES) {
       // A parts column is also looked at as its text parts joined, and its reasoning parts joined (round 27: a
       // secret split around a tool call is in neither part on its own) — computed in SQL, nothing parsed here.
@@ -706,8 +766,17 @@ export class StoredRescrub {
                 .run(...names.map((n) => set[n] as string | number | null), rowid);
             }
             for (const tr of triggers) sql.exec(tr.sql);
+            if (t.table === "research_jobs") lost.push(...researchLost(sql, changes));
             markPending(sql);
           })();
+        if (lost.length) {
+          const ids = lost.splice(0);
+          try {
+            this.opts.research?.lost(ids);
+          } catch (e) {
+            logEvent(this.opts.log, "warn", "error", { err: e });
+          }
+        }
         after = rows.at(-1)!._rowid as number;
         await tick();
       }

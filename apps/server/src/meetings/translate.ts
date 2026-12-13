@@ -1319,7 +1319,7 @@ export class MeetingTranslator {
       return k < range.length && this.turnFpMemo(source, r.targetLang, range, k) === r.sourceFp;
     }
     if (batchFp(source, r.targetLang, range) !== r.sourceFp) return false;
-    const splits = this.legacySplits(r, range, all);
+    const splits = this.legacySplits(r, range, lines, all);
     // None it could have had (its lines or targets are not as they were): not valid.
     if (!splits.length) return false;
     for (const k of splits)
@@ -1329,17 +1329,28 @@ export class MeetingTranslator {
 
   /**
    * The context/lines splits (context line counts) a batch stored before #297 could have had — `plan`'s own rules (PR
-   * #346 r1 P1-3): at most `context` lines of context and `lines` lines translated, the translated ones within `chars`
-   * (the first always), every line of it of the row's approval (its target boundary, RF1 — the context's lines too, and
-   * the translated ones all of that one boundary), and never one that takes a target still stored for context (its
-   * batch's first stored row, `firstTarget`). Which one it was is not stored: the row stays valid only if the turn of
-   * every one of them needs nothing masked (the conservative rule); with none of them, it is not valid.
+   * #346 r1 P1-3, r2): for each candidate, its first translated line's context is computed from the whole list of lines
+   * as `plan` builds it (the lines right before it of its approval, up to the cap) and must be exactly the stored
+   * range's lines before that line — a shorter context than `plan` would have filled is no candidate. The translated
+   * lines are all of the row's approval (its target boundary, RF1), at most `lines` of them within `chars` (the first
+   * always), and never one taken for context that is a target still stored of the batch (`firstTarget`). The lines
+   * before the range are taken as they are now (pieces arrive in order; a hole filled before the range since leaves no
+   * candidate, and the row is not valid). Which one it was is not stored: the row stays valid only if the turn of every
+   * candidate needs nothing masked (the conservative rule); with none of them, it is not valid.
    */
-  private legacySplits(r: Row, range: readonly TranslationLine[], all?: RowSet): number[] {
-    const pos = (x: { seq: number; index: number }) =>
-      range.findIndex((l) => l.seq === x.seq && l.index === x.index);
+  private legacySplits(
+    r: Row,
+    range: readonly TranslationLine[],
+    lines: readonly TranslationLine[],
+    all?: RowSet,
+  ): number[] {
+    const same = (a: { seq: number; index: number }, b: { seq: number; index: number }) =>
+      a.seq === b.seq && a.index === b.index;
+    const pos = (x: { seq: number; index: number }) => range.findIndex((l) => same(l, x));
     const own = pos({ seq: r.seq, index: r.lineIndex });
     if (own < 0) return [];
+    const start = lines.findIndex((l) => same(l, range[0]!));
+    if (start < 0) return [];
     const first = pos(this.firstTarget(r, all));
     const targets = this.targetsMemo(r.meetingId, all);
     const b = this.boundaryOf(targets, { seq: r.seq, index: r.lineIndex });
@@ -1351,11 +1362,15 @@ export class MeetingTranslator {
     const out: number[] = [];
     const top = Math.min(this.limits.context, first >= 0 ? Math.min(first, own) : own);
     for (let k = Math.max(0, range.length - this.limits.lines); k <= top; k++) {
-      const lines = range.slice(k);
-      if (!lines.every(sameBoundary)) continue;
-      let chars = lines[0]!.text.length;
+      // The context `plan` gives this first line (`plan`: the `context` lines before it, of its approval).
+      const i = start + k;
+      const context = lines.slice(Math.max(0, i - this.limits.context), i).filter((x) => this.within(b, x));
+      if (context.length !== k || (k > 0 && !same(context[0]!, range[0]!))) continue;
+      const batch = range.slice(k);
+      if (!batch.every(sameBoundary)) continue;
+      let chars = batch[0]!.text.length;
       let fits = true;
-      for (const l of lines.slice(1)) {
+      for (const l of batch.slice(1)) {
         if (chars + l.text.length > this.limits.chars) {
           fits = false;
           break;

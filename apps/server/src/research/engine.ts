@@ -6,7 +6,7 @@ import {
   ResearchBackendId,
   type FileLocator,
   type MessagePart,
-  type ResearchErrorCode,
+  ResearchErrorCode,
   type ResearchPhase,
   type ResearchPlan,
   type ResearchScope,
@@ -34,7 +34,7 @@ import type { PublishInput } from "../notifications/compose.js";
 import type { RuntimeAdapter, RuntimeRegistry, UsageReport } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
 import { scrubKnown } from "../secrets/known.js";
-import { SecretBlocked } from "../secrets/serialized.js";
+import { SECRET_BLOCKED, SecretBlocked } from "../secrets/serialized.js";
 import type { UsageAttempt } from "../usage/store.js";
 import type { SourceStore } from "../web/sources.js";
 import { activityOf, type LiveActivity } from "./activity.js";
@@ -197,6 +197,8 @@ type RunCtx = {
 };
 
 const ACTIVE: ResearchStatus[] = ["planning", "researching", "writing"];
+/** Every state a job is not ended in (the owner's actions wait in two of them). */
+const OPEN: ResearchStatus[] = ["planning", "clarifying", "awaiting_approval", "researching", "writing"];
 /** The writer needs at least this much: less, and the report is the verified passages themselves. */
 const MIN_WRITE_MS = 30_000;
 /** The outline step before the writer (#233): at most this, a fifth of the writing budget, at least the minimum. */
@@ -545,7 +547,13 @@ export class ResearchEngine {
     let ok: boolean;
     try {
       ok = this.deps.store.update(id, patch, from);
-    } catch {
+    } catch (e) {
+      // #297 (PR #346 r2): a plan or checkpoint a known value cannot be taken out of is never stored — the job cannot go
+      // on from it: it ends failed now, never left in a state nothing moves on from.
+      if (e instanceof SecretBlocked) {
+        this.refused(id, live);
+        return false;
+      }
       ok = false; // the database is going (shutdown): the next start resumes from the last checkpoint
     }
     if (ok) {
@@ -1591,6 +1599,55 @@ export class ResearchEngine {
         },
         { dedupeKey: `research:${row.id}:end` },
       );
+  }
+
+  /**
+   * #297 (PR #346 r2): a job whose plan or checkpoint could not be stored (`save`): failed from whatever open state it
+   * is in — `plan_failed` while its plan is made or awaits approval, `runtime_error` after — its live work stopped.
+   */
+  private refused(id: string, live?: Live): void {
+    const row = this.get(id);
+    if (!row || !OPEN.includes(row.status)) return;
+    logEvent(this.deps.log, "warn", "secrets.payload_blocked", { researchId: id, errorCode: SECRET_BLOCKED });
+    const code: ResearchErrorCode = ["planning", "clarifying", "awaiting_approval"].includes(row.status)
+      ? "plan_failed"
+      : "runtime_error";
+    let ok: boolean;
+    try {
+      ok = this.deps.store.update(id, { status: "failed", errorCode: code, endedAt: this.clock.now() }, OPEN);
+    } catch {
+      ok = false; // the database is going: the next start's recovery ends it
+    }
+    if (!ok) return;
+    live?.abort.abort();
+    this.ended(id, code);
+  }
+
+  /**
+   * #297 (PR #346 r2): jobs the rescrub ended in the write that replaced their plan or checkpoint by its neutral value
+   * (`secrets/rescrub.ts` `researchLost`): their live work stops; subscribers and the owner are told.
+   */
+  lost(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.live.get(id)?.abort.abort();
+      const row = this.get(id);
+      if (row?.status !== "failed") continue;
+      const code = ResearchErrorCode.safeParse(row.errorCode);
+      this.ended(id, code.success ? code.data : "runtime_error");
+    }
+  }
+
+  /** A job just failed outside `fail` (`refused`, `lost`): its card, the log and the owner's notice. */
+  private ended(id: string, code: ResearchErrorCode): void {
+    this.changed(id);
+    const row = this.get(id);
+    if (!row) return;
+    logEvent(this.deps.log, "warn", "research.failed", {
+      userId: row.ownerId,
+      researchId: id,
+      researchCode: code,
+    });
+    this.notifyFailed(row, code);
   }
 
   private fail(id: string, code: ResearchErrorCode, live?: Live): void {

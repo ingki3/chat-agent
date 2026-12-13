@@ -631,6 +631,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       log: app.log,
       // 회의록 모드 (#273): each meeting masked whole, the words it holds back included.
       meetings: { remask: (id, o) => app.meetings?.remask(id, o) ?? false },
+      // #297 (PR #346 r2): research jobs whose plan or checkpoint was replaced end failed — the engine is told.
+      research: { lost: (ids) => app.research?.lost(ids) },
       ...opts.rescrub,
     });
     app.decorate("storedRescrub", storedRescrub);

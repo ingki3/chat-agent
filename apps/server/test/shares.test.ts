@@ -1731,14 +1731,22 @@ describe("fork — remapParts (#52)", () => {
 });
 
 describe("#297: a forked file citation's locator goes through its column's final check (P1-8)", () => {
-  it("the copy's locator holds no registered value — masked in its JSON form, still a locator of the copy's file", async () => {
+  it("the copy's locator holds none of the five forms — each masked in its JSON form, still a locator of the copy's file", async () => {
     // The background rescrub waits: the original row still holds it when the fork copies it.
     const w = await start({ rescrub: { delayMs: 600_000 } });
     const c = w.app.conversations!.create(w.f.users.owner.id, { title: "보고서" });
     const f1 = await w.upload(c.id, "첫째.txt", "첫째 파일");
     const t1 = await w.say(c.id, "첫 질문", [f1]);
-    const raw = 'SYN297bb"';
-    const value = 'SYN297bb\\"'; // what the JSON text holds: `SYN297bb\"`
+    // [registered value (what the JSON text holds), raw text]: a backslash, a quote, a control escape, a \u escape, a
+    // lone surrogate.
+    const forms: [string, string][] = [
+      ["SYN297aa\\\\", "SYN297aa\\"],
+      ['SYN297bb\\"', 'SYN297bb"'],
+      ["SYN297cc\\n", "SYN297cc\n"],
+      ["SYN297dd\\u0001", "SYN297dd\u0001"],
+      ["SYN297ee\\ud800", "SYN297ee\ud800"],
+    ];
+    const raw = forms.map(([, r]) => `앞 ${r} 뒤`).join(" / ");
     const rev = "a".repeat(64);
     const snippet = "첫째 파일의 구절이에요 그대로 인용";
     const rowId = crypto.randomUUID();
@@ -1798,7 +1806,7 @@ describe("#297: a forked file citation's locator goes through its column's final
       mode: "snapshot",
       boundaryMessageId: t1.assistant.id,
     });
-    knownSecrets.add(value);
+    for (const [v] of forms) knownSecrets.add(v);
     try {
       expect(
         JSON.stringify(
@@ -1814,14 +1822,14 @@ describe("#297: a forked file citation's locator goes through its column's final
         .all(fork.id) as { locator: string | null }[];
       expect(rows.length).toBe(1);
       const stored = rows[0]!.locator!;
-      expect(stored).not.toContain(value);
-      expect(stored).not.toContain("SYN297bb");
+      for (const [v] of forms) expect(stored).not.toContain(v);
+      expect(stored).not.toContain("SYN297");
       const loc = JSON.parse(stored) as { fileId: string; sheet: string; range: string };
-      expect(loc.sheet).toBe("표 [숨김] 끝");
+      expect(loc.sheet).toBe(`표 ${forms.map(() => "앞 [숨김] 뒤").join(" / ")} 끝`);
       expect(loc.range).toBe("B2");
       expect(loc.fileId).not.toBe(f1);
     } finally {
-      knownSecrets.remove(value);
+      for (const [v] of forms) knownSecrets.remove(v);
     }
   });
 });

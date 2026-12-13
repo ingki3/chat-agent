@@ -15,6 +15,8 @@ import {
   ComposeTimeline,
   CSRF_HEADER,
   FileLocator,
+  FileViewResponse,
+  locatorLabel,
   MessagePart,
   ResearchPlan,
   type Run,
@@ -194,7 +196,7 @@ describe("scrubForJson — the common check (C1, C6, C8)", () => {
   it("a changed value the column's schema refuses is not written (D3·D4)", () => {
     register(FORMS[0]![1]);
     const schema = (v: unknown) => (v as { kind?: unknown }).kind === FORMS[0]![2];
-    expect(scrubForJson({ kind: FORMS[0]![2] }, { schema }).ok).toBe(false);
+    expect(scrubForJson({ kind: FORMS[0]![2] }, { spec: { schema } }).ok).toBe(false);
     // Without a schema the same masking is kept (a string changed, nothing else).
     expect(scrubForJson({ kind: FORMS[0]![2] }).ok).toBe(true);
   });
@@ -440,10 +442,125 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
     const loc = { kind: "page", page: 12345678 };
     expect(storedJson(loc, { column: "file_segments.locator" }).ok).toBe(false);
     // The same masking where the schema takes it (free content): kept.
-    expect(storedJson({ any: 12345678 }, { schema: () => true })).toEqual({
+    expect(storedJson({ any: 12345678 }, { spec: { schema: () => true, free: { any: "any" } } })).toEqual({
       ok: true,
       value: { any: KNOWN_PLACEHOLDER },
     });
+  });
+});
+
+describe("ids and structure fields stay byte for byte — only body text is masked (C1, C6, PR #346 r2)", () => {
+  /** Registered inside ids only: a value a string schema would take masked. */
+  const ID = "SYNID297x";
+
+  it("a message part: a file chip whose id holds it is replaced, one whose name holds it masked — its id kept", async () => {
+    register(ID);
+    const { app, db, f } = await runApp(() => []);
+    const conv = app.conversations!.create(f.users.owner.id);
+    const row = app.conversations!.append(conv.id, {
+      role: "assistant",
+      parts: [
+        { type: "file_ref", fileId: `f-${ID}`, name: "보고서.pdf" },
+        { type: "file_ref", fileId: "f-2", name: `보고서 ${ID}.pdf` },
+        { type: "artifact_ref", artifactId: `a-${ID}`, version: 1 },
+        { type: "research", jobId: `r-${ID}` },
+      ],
+    });
+    const stored = JSON.parse(
+      (db.$client.prepare("select parts from messages where id = ?").get(row.id) as { parts: string }).parts,
+    ) as unknown;
+    expect(MessagePart.array().safeParse(stored).success).toBe(true);
+    expect(stored).toEqual([
+      { type: "text", text: KNOWN_PLACEHOLDER },
+      { type: "file_ref", fileId: "f-2", name: `보고서 ${KNOWN_PLACEHOLDER}.pdf` },
+      { type: "text", text: KNOWN_PLACEHOLDER },
+      { type: "text", text: KNOWN_PLACEHOLDER },
+    ]);
+  });
+
+  it("a run event: its text masked, its message id never — an event whose id holds it is not kept", () => {
+    register(ID);
+    const delta = storedJson(
+      { type: "delta", messageId: "m-1", partIndex: 0, text: `글 ${ID}` },
+      { column: "run_events.data", tail: false },
+    );
+    expect(delta).toEqual({
+      ok: true,
+      value: { type: "delta", messageId: "m-1", partIndex: 0, text: `글 ${KNOWN_PLACEHOLDER}` },
+    });
+    for (const e of [
+      { type: "done", messageId: `m-${ID}`, status: "complete" },
+      { type: "delta", messageId: `m-${ID}`, partIndex: 0, text: "글" },
+      { type: "tool_end", messageId: "m-1", callId: `c-${ID}`, output: { ok: true } },
+    ])
+      expect(storedJson(e, { column: "run_events.data", tail: false }).ok, e.type).toBe(false);
+    // A tool's output is free content: masked there.
+    expect(
+      storedJson(
+        { type: "tool_end", messageId: "m-1", callId: "c-1", output: { id: `x-${ID}` } },
+        { column: "run_events.data", tail: false },
+      ),
+    ).toEqual({
+      ok: true,
+      value: { type: "tool_end", messageId: "m-1", callId: "c-1", output: { id: `x-${KNOWN_PLACEHOLDER}` } },
+    });
+  });
+
+  it("a research plan, a checkpoint and a timeline: a reference holding it refuses the write; body text masked", async () => {
+    register(ID);
+    const { app, db, f } = await runApp(() => []);
+    const conv = app.conversations!.create(f.users.owner.id);
+    const msg = app.conversations!.append(conv.id, { role: "assistant", parts: [] });
+    const store = new ResearchStore(db);
+    const job = store.create({
+      conversationId: conv.id,
+      ownerId: f.users.owner.id,
+      messageId: msg.id,
+      question: "질문",
+      fileIds: [],
+      backend: "claude-code",
+    });
+    const withId = {
+      ...PLAN,
+      subQuestions: [{ ...PLAN.subQuestions[0]!, id: `q${ID}`.slice(0, 16) }, PLAN.subQuestions[1]!],
+    };
+    expect(() => store.update(job.id, { plan: withId })).toThrow(SecretBlocked);
+    const note = STATE();
+    note.questions[0]!.found[0]!.id = `n-${ID}`;
+    expect(() => store.update(job.id, { state: note })).toThrow(SecretBlocked);
+    const named = STATE();
+    named.questions[0]!.found[0]!.claim = `주장 ${ID}`;
+    store.update(job.id, { plan: { ...PLAN, title: `제목 ${ID}` }, state: named });
+    const row = store.get(job.id)!;
+    expect(planOf(row)!.title).toBe(`제목 ${KNOWN_PLACEHOLDER}`);
+    expect(stateOf(row).questions[0]!.found[0]).toMatchObject({
+      id: "n1",
+      claim: `주장 ${KNOWN_PLACEHOLDER}`,
+    });
+    expect(() =>
+      app.media!.compose.recordEnded({
+        conversationId: conv.id,
+        ownerId: f.users.owner.id,
+        messageId: msg.id,
+        timeline: { clips: [{ fileId: `f-${ID}`, durationSec: 2 }] },
+      }),
+    ).toThrow(SecretBlocked);
+  });
+
+  it("the rescrub: an event whose message id holds it becomes the neutral delta of no message", async () => {
+    const db = createTestDb();
+    db.$client.pragma("foreign_keys = OFF");
+    db.$client
+      .prepare("insert into run_events (run_id, seq, data, created_at) values ('run1', 0, ?, 0)")
+      .run(JSON.stringify({ type: "done", messageId: `m-${ID}`, status: "complete" }));
+    db.$client.pragma("foreign_keys = ON");
+    register(ID);
+    const app = await buildApp(loadConfig({ NODE_ENV: "test" }), { db, logger: false });
+    apps.push(app);
+    await app.storedRescrub!.idle();
+    expect((db.$client.prepare("select data from run_events").get() as { data: string }).data).toBe(
+      JSON.stringify({ type: "delta", messageId: "", partIndex: 0, text: "" }),
+    );
   });
 });
 
@@ -686,7 +803,10 @@ describe("rows stored before the fix are cleaned by the start's rescrub (C7)", (
     expect(one<{ t: string }>("select timeline_json as t from compose_jobs").t).toBe("{}");
     expect(one<{ l: string | null }>("select locator as l from citations where id = 'cit-a'").l).toBeNull();
     expect(one<{ l: string | null }>("select locator as l from citations where id = 'cit-b'").l).toBeNull();
-    expect(one<{ l: string }>("select locator as l from file_segments where file_id = 'f1'").l).toBe("{}");
+    // A unit's locator keeps its kind (no place — PR #346 r2: still a locator its readers take).
+    expect(one<{ l: string }>("select locator as l from file_segments where file_id = 'f1'").l).toBe(
+      '{"kind":"page"}',
+    );
     expect(one<{ t: string }>("select text as t from file_segments where file_id = 'f2'").t).toBe(
       `본문 ${KNOWN_PLACEHOLDER} 끝`,
     );
@@ -784,9 +904,9 @@ describe("MCP results and Codex's JSON-RPC lines (C3)", () => {
   });
 });
 
-describe("web push (C2)", () => {
-  it("the payload sent holds no form", async () => {
-    register(...VALUES);
+describe("web push (C2, C4)", () => {
+  it("the payload sent holds no form and no value a mask made", async () => {
+    register(...VALUES, A, B);
     const sent: string[] = [];
     const db = createTestDb();
     const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
@@ -821,7 +941,7 @@ describe("web push (C2)", () => {
     app.notifications!.publish(user.id, {
       kind: "schedule_succeeded",
       scheduleName: RAWS.slice(0, 60),
-      summary: RAWS,
+      summary: `${RAWS} ${CHAIN}`,
       url: "/",
     });
     await app.notifications!.settled();
@@ -912,35 +1032,59 @@ describe("citation locators (C1, C6, P1-5, P1-8)", () => {
   }
   const SNIP = "파일의 구절이에요 열두 번째 칸";
 
-  it("a new file citation: its locator stored masked and still a locator; one that cannot keep its structure, none", () => {
-    register(FORMS[1]![1], "12345678");
+  it("a new file citation, each of the five forms in its sheet name: stored masked, still a locator; a reference or a position holding one, none", () => {
+    register(...VALUES, "12345678", "SYNID297x");
     const c = cites();
-    const cell = (extra: object) => () => ({
-      status: "verified" as const,
-      quote: SNIP,
-      locator: {
-        fileId: "file-297",
-        fileRevision: REV,
-        kind: "cell_range" as const,
-        sheet: `표 ${FORMS[1]![2]} 끝`,
-        range: "B2",
-        sheetNo: 2,
-        ...extra,
-      } as FileLocator & { sheetNo: number },
-    });
-    c.store.citeFile(c.scope, { fileId: "file-297", snippet: SNIP }, cell({}));
-    const id = (c.db.$client.prepare("select id from citations").get() as { id: string }).id;
-    const stored = c.locatorOf(id)!;
-    expect(holds(stored)).toBe(false);
-    const loc = JSON.parse(stored) as Record<string, unknown>;
-    expect(FileLocator.safeParse(loc).success).toBe(true);
-    expect([loc.sheet, loc.range, loc.sheetNo]).toEqual([`표 ${KNOWN_PLACEHOLDER} 끝`, "B2", 2]);
+    const cell =
+      (sheet: string, extra: object = {}) =>
+      () => ({
+        status: "verified" as const,
+        quote: SNIP,
+        locator: {
+          fileId: "file-297",
+          fileRevision: REV,
+          kind: "cell_range" as const,
+          sheet,
+          range: "B2",
+          sheetNo: 2,
+          ...extra,
+        } as FileLocator & { sheetNo: number },
+      });
+    const rowOf = (snippet: string) =>
+      c.db.$client.prepare("select locator from citations where snippet = ?").get(snippet) as {
+        locator: string | null;
+      };
+    for (const [name, , raw] of FORMS) {
+      const snippet = `${SNIP} ${name}`;
+      c.store.citeFile(c.scope, { fileId: "file-297", snippet }, cell(`표 ${raw} 끝`));
+      const stored = rowOf(snippet).locator!;
+      expect(holds(stored), name).toBe(false);
+      const loc = JSON.parse(stored) as Record<string, unknown>;
+      expect(FileLocator.safeParse(loc).success, name).toBe(true);
+      // Only the sheet's name changed: the references and the place byte for byte.
+      expect([loc.fileId, loc.fileRevision, loc.kind, loc.sheet, loc.range, loc.sheetNo], name).toEqual([
+        "file-297",
+        REV,
+        "cell_range",
+        `표 ${KNOWN_PLACEHOLDER} 끝`,
+        "B2",
+        2,
+      ]);
+    }
     // A position number holding a numeric value (the schema wants a number): the neutral value, null.
-    c.store.citeFile(c.scope, { fileId: "file-297", snippet: `${SNIP} 둘째` }, cell({ page: 12345678 }));
-    const second = c.db.$client
-      .prepare("select locator from citations where snippet like ?")
-      .get("%둘째") as { locator: string | null };
-    expect(second.locator).toBeNull();
+    c.store.citeFile(
+      c.scope,
+      { fileId: "file-297", snippet: `${SNIP} 숫자` },
+      cell("표", { page: 12345678 }),
+    );
+    expect(rowOf(`${SNIP} 숫자`).locator).toBeNull();
+    // A reference holding a value (PR #346 r2: a string schema would take `[숨김]` for a file id): none either.
+    c.store.citeFile(
+      c.scope,
+      { fileId: "file-297", snippet: `${SNIP} 참조` },
+      cell("표", { fileId: "f-SYNID297x" }),
+    );
+    expect(rowOf(`${SNIP} 참조`).locator).toBeNull();
   });
 
   it("dropping a check hash writes each locator through the final check — read back from SQLite", () => {
@@ -1006,62 +1150,137 @@ function zipOf(entries: Record<string, string>): Buffer {
   return Buffer.concat([...locals, cd, end]);
 }
 
-/** An XLSX of one sheet with this name and one row of inline cells. */
-function xlsxOf(sheet: string, cells: string[]): Buffer {
+/**
+ * An XLSX of these sheets (name, one row of inline cells). A control character goes as a numeric character reference
+ * (the extractor decodes `&#1;`… — not a surrogate's, which it refuses: XML forbids it).
+ */
+function xlsxOf(sheets: [string, string[]][]): Buffer {
   const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   const SML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-  const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
-  return zipOf({
+  const esc = (t: string) =>
+    t
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/"/g, "&quot;")
+      .replace(/[^\u0020-\u{10ffff}]/gu, (c) => `&#${c.charCodeAt(0)};`);
+  const entries: Record<string, string> = {
     "[Content_Types].xml": "<Types/>",
-    "xl/workbook.xml": `<workbook xmlns="${SML}" xmlns:r="${REL}"><sheets><sheet name="${esc(sheet)}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
-    "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="rId1" Type="${REL}/worksheet" Target="worksheets/s1.xml"/></Relationships>`,
-    "xl/worksheets/s1.xml": `<worksheet xmlns="${SML}"><sheetData><row r="1">${cells
+    "xl/workbook.xml": `<workbook xmlns="${SML}" xmlns:r="${REL}"><sheets>${sheets
+      .map(([name], i) => `<sheet name="${esc(name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`)
+      .join("")}</sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": `<Relationships>${sheets
+      .map(
+        (_, i) =>
+          `<Relationship Id="rId${i + 1}" Type="${REL}/worksheet" Target="worksheets/s${i + 1}.xml"/>`,
+      )
+      .join("")}</Relationships>`,
+  };
+  sheets.forEach(([, cells], i) => {
+    entries[`xl/worksheets/s${i + 1}.xml`] = `<worksheet xmlns="${SML}"><sheetData><row r="1">${cells
       .map((c, k) => `<c r="${String.fromCharCode(65 + k)}1" t="inlineStr"><is><t>${esc(c)}</t></is></c>`)
-      .join("")}</row></sheetData></worksheet>`,
+      .join("")}</row></sheetData></worksheet>`;
   });
+  return zipOf(entries);
 }
 
-describe("extracted files (C1, P1-8)", () => {
-  it("a unit's locator as the extraction stores it: the sheet name masked, still a locator", async () => {
-    register(FORMS[1]![1]);
-    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "x297-"));
-    closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const db = createTestDb();
-    const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: path.join(dir, "data") }), {
-      db,
-      logger: false,
-      extract: { runner: inProcessExtractor(() => ocrCapability(path.join(dir, "ocr"))) },
-    });
-    apps.push(app);
-    const f = await createFamily(app);
-    const conv = app.conversations!.create(f.users.owner.id);
+/** An app with the in-process extractor and a data folder of its own; `upload` sends a file as the owner. */
+async function filesApp(extra: Partial<BuildOptions> = {}) {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "x297-"));
+  closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = createTestDb();
+  const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: path.join(dir, "data") }), {
+    db,
+    logger: false,
+    extract: { runner: inProcessExtractor(() => ocrCapability(path.join(dir, "ocr"))) },
+    ...extra,
+  });
+  apps.push(app);
+  const f = await createFamily(app);
+  const conv = app.conversations!.create(f.users.owner.id);
+  const headers = {
+    host: "localhost:3000",
+    cookie: f.cookies.owner,
+    origin: "http://localhost:3000",
+    [CSRF_HEADER]: "1",
+  };
+  const upload = async (name: string, payload: Buffer) => {
     const res = await app.inject({
       method: "POST",
       url: `/api/conversations/${conv.id}/files`,
       headers: {
-        host: "localhost:3000",
-        cookie: f.cookies.owner,
-        origin: "http://localhost:3000",
-        [CSRF_HEADER]: "1",
+        ...headers,
         "content-type": "application/octet-stream",
-        "x-file-name": encodeURIComponent("book.xlsx"),
+        "x-file-name": encodeURIComponent(name),
         "x-upload-id": crypto.randomUUID(),
       },
-      payload: xlsxOf(`표 ${FORMS[1]![2]}`, ["가", "나"]),
+      payload,
     });
     expect(res.statusCode, res.body).toBe(201);
-    const fileId = (res.json() as { id: string }).id;
+    const id = (res.json() as { id: string }).id;
     await app.fileExtracts!.idle();
-    const rows = db.$client.prepare("select locator from file_segments where file_id = ?").all(fileId) as {
-      locator: string;
-    }[];
-    expect(rows.length).toBeGreaterThan(0);
-    for (const r of rows) {
-      expect(holds(r.locator)).toBe(false);
-      const loc = JSON.parse(r.locator) as Record<string, unknown>;
-      expect(loc.sheet).toBe(`표 ${KNOWN_PLACEHOLDER}`);
-      expect(loc.kind).toBeDefined();
-    }
+    return id;
+  };
+  const locators = (fileId: string) =>
+    (
+      db.$client.prepare("select locator from file_segments where file_id = ? order by seq").all(fileId) as {
+        locator: string;
+      }[]
+    ).map((r) => r.locator);
+  return { app, db, f, conv, headers, upload, locators };
+}
+
+/** The forms an XLSX sheet name can carry: not a lone surrogate (no XML character reference or UTF-8 byte spells one). */
+const SHEET_FORMS = FORMS.filter(([name]) => name !== "lone surrogate");
+
+describe("extracted files (C1, P1-8)", () => {
+  it("a unit's locator as the extraction stores it, each form an XLSX sheet name can carry: the name masked, the rest as it was", async () => {
+    expect(SHEET_FORMS.map(([name]) => name)).toEqual([
+      "doubled backslash",
+      "backslash and quote",
+      "control escape",
+      "unicode escape",
+    ]);
+    register(...SHEET_FORMS.map(([, v]) => v));
+    const t = await filesApp();
+    const fileId = await t.upload(
+      "book.xlsx",
+      xlsxOf(SHEET_FORMS.map(([, , raw]): [string, string[]] => [`표 ${raw}`, ["가", "나"]])),
+    );
+    const locs = t.locators(fileId).map((l) => {
+      expect(holds(l)).toBe(false);
+      return JSON.parse(l) as Record<string, unknown>;
+    });
+    // One row a sheet, each sheet's name masked (so it did reach the store), its kind, number, row and range kept.
+    expect(locs.map((l) => [l.kind, l.sheet, l.sheetNo, l.range])).toEqual(
+      SHEET_FORMS.map((_, i) => ["cell_range", `표 ${KNOWN_PLACEHOLDER}`, i + 1, "A1:B1"]),
+    );
+  });
+
+  it("a unit whose locator cannot be stored as it is keeps its kind alone; the viewer, a citation's place and the tools read no place", async () => {
+    const t = await filesApp();
+    const text = Buffer.from("첫 줄이에요\n둘째 줄이에요\n");
+    const id = await t.upload("memo.txt", text);
+    // A value only the whole locator's structure holds (what follows its kind: its place and the closing brace).
+    const [whole] = t.locators(id) as [string];
+    const after = whole.slice(whole.indexOf('"kind":"line"') + '"kind":"line"'.length);
+    expect(after.length).toBeGreaterThanOrEqual(8);
+    register(after);
+    const again = await t.upload("memo2.txt", text);
+    // Not its place (that is what held it), its kind alone: still a locator its readers take.
+    expect(t.locators(again)).toEqual(t.locators(id).map(() => '{"kind":"line"}'));
+    knownSecrets.remove(registered.pop());
+    // A unit stored with the empty neutral value (`{}`, not even its kind could stay): no place of the file's kind.
+    t.db.$client.prepare("update file_segments set locator = '{}' where file_id = ?").run(id);
+    const view = await t.app.inject({ method: "GET", url: `/api/files/${id}/view`, headers: t.headers });
+    expect(view.statusCode, view.body).toBe(200);
+    const parsed = FileViewResponse.safeParse(view.json());
+    expect(parsed.success, JSON.stringify(parsed.error?.issues ?? [])).toBe(true);
+    const items = parsed.success ? parsed.data.items : [];
+    expect(items.length).toBeGreaterThan(0);
+    for (const it of items)
+      expect(it.locator).toEqual({ fileId: id, fileRevision: expect.any(String), kind: "line" });
+    // Its label: no place.
+    expect(locatorLabel(items[0]!.locator)).toBe("");
   });
 
   it("a mask that makes another value, inside one marked line: masked again, the other lines' marks where they were (㉯)", () => {
@@ -1185,10 +1404,10 @@ describe("what the model runtimes receive (C3, P1-6, P1-8)", () => {
     return { app, rt, received, say, run };
   }
 
-  it("기억 정리: the request the runtime gets holds no form", async () => {
+  it("기억 정리: the request the runtime gets holds no form and no value a mask made", async () => {
     const t = await dreamingApp();
-    t.say(`기억해 ${RAWS}`);
-    register(...VALUES);
+    t.say(`기억해 ${RAWS} ${CHAIN}`);
+    register(...VALUES, A, B);
     const r = await t.run();
     // Ran (nothing to change): not refused.
     expect([r.status, r.code]).toEqual(["unchanged", null]);
@@ -1235,10 +1454,10 @@ describe("what the model runtimes receive (C3, P1-6, P1-8)", () => {
     return { r, received };
   }
 
-  it("깊이 조사: the step's turn the runtime gets holds no form", async () => {
-    register(...VALUES);
+  it("깊이 조사: the step's turn the runtime gets holds no form and no value a mask made", async () => {
+    register(...VALUES, A, B);
     const { r, received } = await step(() =>
-      notesBlock([{ id: "n1", claim: `주장 ${RAWS}`, quote: `인용 ${RAWS}` }]),
+      notesBlock([{ id: "n1", claim: `주장 ${RAWS} ${CHAIN}`, quote: `인용 ${RAWS}` }]),
     );
     expect(r.ended).toBe("done");
     expect(received.length).toBe(1);
@@ -1287,11 +1506,11 @@ describe("MCP results — success, error and hint (C3, P1-8)", () => {
       };
   }
 
-  it("each kind of result reaches the client masked; one that cannot be: the fixed error", async () => {
-    register(...VALUES);
+  it("each kind of result reaches the client masked (no value a mask made either); one that cannot be: the fixed error", async () => {
+    register(...VALUES, A, B);
     const call = await serve(async (_name, input) => {
-      if (input.mode === "ok") return { ok: true, output: { text: RAWS, n: 3 } };
-      if (input.mode === "hint") return { ok: false, code: "skill_failed", hint: RAWS };
+      if (input.mode === "ok") return { ok: true, output: { text: `${RAWS} ${CHAIN}`, n: 3 } };
+      if (input.mode === "hint") return { ok: false, code: "skill_failed", hint: `${RAWS} ${CHAIN}` };
       if (input.mode === "across") return { ok: true, output: { a: "alpha", b: "omega297" } };
       return { ok: false, code: `실패 ${RAWS}` };
     });
@@ -1363,6 +1582,144 @@ describe("the clean-up mark (C7, P1-8)", () => {
       await scrub.idle();
       db.$client.close();
     }
+  });
+});
+
+describe("nothing to mask: what is stored and sent is byte for byte as before (C8)", () => {
+  /** Registered, and in nothing written here. */
+  const UNRELATED = "UNRELATED297zz";
+
+  it("every structured column's text is the plain serialization of what was written", async () => {
+    register(UNRELATED);
+    const { app, db, f } = await runApp(() => []);
+    const conv = app.conversations!.create(f.users.owner.id);
+    const sql = db.$client;
+    const parts = MessagePart.array().parse([
+      { type: "text", text: `글 ${RAWS} 끝` },
+      { type: "tool_call", id: "c1", name: "web_search", input: { q: "검색어\n둘째" } },
+      { type: "tool_result", callId: "c1", output: { items: [{ n: 12345678, t: "\u0001" }] } },
+      { type: "file_ref", fileId: "f-1", name: "보고서.pdf" },
+    ]);
+    const msg = app.conversations!.append(conv.id, { role: "assistant", parts });
+    expect(
+      (sql.prepare("select parts from messages where id = ?").get(msg.id) as { parts: string }).parts,
+    ).toBe(JSON.stringify(parts));
+    app.conversations!.updateMessage(msg.id, { parts: [...parts, { type: "text", text: "더" }] });
+    expect(
+      (sql.prepare("select parts from messages where id = ?").get(msg.id) as { parts: string }).parts,
+    ).toBe(JSON.stringify([...parts, { type: "text", text: "더" }]));
+    for (const e of [
+      { type: "delta", messageId: "m-1", partIndex: 0, text: RAWS },
+      { type: "tool_end", messageId: "m-1", callId: "c1", output: { a: [1, "\\"] } },
+      { type: "done", messageId: "m-1", status: "complete" },
+    ]) {
+      const r = storedJson(e, { column: "run_events.data", tail: false });
+      expect(r.ok && r.value).toBe(e); // the same object: written as JSON.stringify writes it
+    }
+    const store = new ResearchStore(db);
+    const job = store.create({
+      conversationId: conv.id,
+      ownerId: f.users.owner.id,
+      messageId: msg.id,
+      question: "질문",
+      fileIds: [],
+      backend: "claude-code",
+    });
+    store.update(job.id, { plan: PLAN, state: STATE() });
+    const row = sql.prepare("select plan, state from research_jobs where id = ?").get(job.id) as {
+      plan: string;
+      state: string;
+    };
+    expect([row.plan, row.state]).toEqual([JSON.stringify(PLAN), JSON.stringify(STATE())]);
+    const timeline = {
+      clips: [{ fileId: "f-1", durationSec: 2 }],
+      subtitles: [{ startSec: 0, endSec: 1, text: RAWS }],
+    };
+    const jobId = app.media!.compose.recordEnded({
+      conversationId: conv.id,
+      ownerId: f.users.owner.id,
+      messageId: msg.id,
+      timeline,
+    });
+    expect(
+      (sql.prepare("select timeline_json as t from compose_jobs where id = ?").get(jobId) as { t: string }).t,
+    ).toBe(JSON.stringify(timeline));
+    const locator = {
+      fileId: "file-1",
+      fileRevision: "d".repeat(64),
+      kind: "cell_range" as const,
+      sheet: `표 ${FORMS[1]![2]}`,
+      range: "B2",
+      sheetNo: 2,
+    };
+    const scope = { userId: f.users.owner.id, conversationId: conv.id, runId: crypto.randomUUID() };
+    new CitationStore(db).citeFile(
+      scope,
+      { fileId: "file-1", snippet: "파일의 구절이에요 그대로 인용" },
+      () => ({
+        status: "verified",
+        quote: "파일의 구절이에요 그대로 인용",
+        locator,
+      }),
+    );
+    expect(
+      (sql.prepare("select locator from citations where file_id = 'file-1'").get() as { locator: string })
+        .locator,
+    ).toBe(JSON.stringify(locator));
+  });
+
+  it("an extracted file's locators: the same bytes with and without a value registered", async () => {
+    const t = await filesApp();
+    const book = xlsxOf([[`표 ${FORMS[1]![2]}`, ["가", "나"]]]);
+    const before = t.locators(await t.upload("a.xlsx", book));
+    register(UNRELATED);
+    const after = t.locators(await t.upload("b.xlsx", book));
+    expect(after.length).toBeGreaterThan(0);
+    expect(after).toEqual(before);
+  });
+
+  it("Codex's JSON-RPC lines: the same bytes with and without a value registered", async () => {
+    const lines = async () => {
+      const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "codex-297-"));
+      closers.push(() => fs.rmSync(root, { recursive: true, force: true }));
+      const log = newLog();
+      const model = CODEX_MODELS[0]!.id;
+      const a = new CodexAdapter({
+        connection: () => ({
+          id: "c1",
+          dir: path.join(root, "conn"),
+          auth: { kind: "api_key", apiKey: "sk-proj-C8" + "y".repeat(30) },
+        }),
+        spawn: replaySpawn({ [RAWS]: [cx.delta("ok"), cx.completed("completed")] }, log),
+        bundledCatalog: async () => ({
+          models: CODEX_MODELS.map((m) => ({ slug: m.id, base_instructions: "You are Codex." })),
+        }),
+        executable: "/nonexistent/codex",
+      });
+      const s = await a.start({
+        conversationId: "c-297",
+        userId: "u-mom",
+        history: [{ role: "user", parts: [{ type: "text", text: RAWS }] }],
+        systemPrompt: `지침 ${RAWS}`,
+        model,
+        tools: ["echo_time"],
+        mcp: { url: "http://127.0.0.1:45678/mcp", token: "run-token-297" },
+      } as unknown as StartContext);
+      for await (const e of s.turn({ text: RAWS, model }).events) void e;
+      expect(log.errors).toEqual([]);
+      // The replay's own thread ids count up across runs: the one difference that is not ours.
+      return log.lines.map((l) =>
+        l
+          .split(root)
+          .join("<root>")
+          .replace(/"threadId":"[^"]*"/g, '"threadId":"<thread>"'),
+      );
+    };
+    const before = await lines();
+    register(UNRELATED);
+    const after = await lines();
+    expect(after.length).toBeGreaterThan(2);
+    expect(after).toEqual(before);
   });
 });
 

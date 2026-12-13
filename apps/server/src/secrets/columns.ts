@@ -595,8 +595,9 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
 /**
  * #297: the JSON columns with user, model or transcript text, and every write of each — through the final check of its
  * JSON text (secrets/serialized.ts): masked value by value with its keys kept, held to its structure (`keptStructure`
- * with `columnSchema`), then its text checked as stored. The rescrub checks them the same way (`rescrubValue`, with a
- * neutral value per column when a value cannot be masked in place).
+ * with `columnSpec`: only the column's body text fields may change, every id, kind, number and reference byte for byte,
+ * and its schema still accepts it), then its text checked as stored. The rescrub checks them the same way
+ * (`rescrubValue`, with a neutral value per column when a value cannot be masked in place — the readers of each take it).
  */
 export const FINAL_JSON_COLUMNS: Record<string, string> = {
   "messages.parts": "ConversationStore.append / updateMessage (storedParts)",
@@ -607,7 +608,8 @@ export const FINAL_JSON_COLUMNS: Record<string, string> = {
   "research_jobs.state": "ResearchStore.create / update (jsonForStore)",
   "citations.locator":
     "CitationStore.citeFile, fork copy (jsonOrNull); forgetCitedTextHashes (each locator written again on a file's rescrub and re-extraction, jsonOrNull)",
-  "file_segments.locator": "FileExtracts.store (storedLocator, after the sheet name is capped); rescrubFiles",
+  "file_segments.locator":
+    "FileExtracts.store (storedLocator, after the sheet name is capped; its kind alone when not even that); rescrubFiles — read by files/text.ts locOf only",
   "compose_jobs.timeline_json": "ComposeJobs.prepare / recordEnded (jsonForStore)",
   "finance_results.evidence": "none since #185 (the rescrub checks it, neutral value {})",
 };

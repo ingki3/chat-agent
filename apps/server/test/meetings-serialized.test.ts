@@ -78,6 +78,28 @@ describe("a meeting's words as stored and shown (C1, C2)", () => {
   });
 });
 
+describe("nothing to mask: a meeting's words stored byte for byte as before (C8)", () => {
+  it("the same segments with and without an unrelated value registered", async () => {
+    const t = await app({});
+    const segs = async () => {
+      const m = await create(t, {});
+      await upload(t, m, [1, 2]);
+      expect((await t.finish(m, 2)).statusCode).toBe(200);
+      await t.settle(m.conversation.id);
+      return (
+        t.db.$client
+          .prepare("select segments from meeting_pieces where meeting_id = ? order by seq")
+          .all(m.conversation.id) as { segments: string | null }[]
+      ).map((r) => r.segments);
+    };
+    const before = await segs();
+    register("UNRELATED297zz");
+    const after = await segs();
+    expect(after.some((x) => x?.includes("둘째"))).toBe(true);
+    expect(after).toEqual(before);
+  });
+});
+
 describe("translations (C5)", () => {
   it("ⓐ the last masking before a translation is stored makes no other value", async () => {
     register(A, B);
@@ -207,6 +229,72 @@ describe("translations (C5)", () => {
     expect(rt.turnLog.filter((x) => isTranslation(x.input))).toHaveLength(0);
     expect(JSON.stringify(rows({ ...later, rt } as never, id))).not.toContain("BOOT297");
     expect(JSON.stringify(await later.transcript(id))).not.toContain("BOOT297");
+  });
+
+  it("ⓑ rows stored before #297 at the default batch size: a shorter context than the batch filled is no candidate (P1-3, PR #346 r2)", async () => {
+    let n = 0;
+    const t = await app({
+      hook: {
+        translate: (x) =>
+          answerWith(x, Object.fromEntries(sentBody(x).lines.map((l) => [l.id, `DEF297-${l.id}-${++n}`]))),
+      },
+    });
+    const m = await create(t, { sourceLang: "ko", targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1, 2, 3, 4]);
+    expect((await t.finish(m, 4)).statusCode).toBe(200);
+    await t.settle(id);
+    await t.app.meetings!.translationIdle();
+    // A batch whose context the builder filled to the cap (3), starting after the meeting's first line.
+    const first = sentBody(turns(t)[0]!.input).lines[0]!.id;
+    const full = turns(t)
+      .map((x) => sentBody(x.input))
+      .find((b) => b.context.length === 3 && b.context[0]!.id !== first);
+    expect(full, "a batch with a full context after the first line").toBeDefined();
+    const [, c1, c2] = full!.context as [
+      { id: string; text: string },
+      { id: string; text: string },
+      { id: string; text: string },
+    ];
+    const line = (x: { id: string; text: string }) => {
+      const [seq, index] = x.id.split(".").map(Number) as [number, number];
+      return { seq, index, text: x.text, released: true, lang: "ko" as const };
+    };
+    // Every row of that batch as stored before #297.
+    const legacy = batchFp("ko", "en", [...full!.context, ...full!.lines].map(line));
+    const update = t.db.$client.prepare(
+      "update meeting_translations set source_fp = ? where meeting_id = ? and seq = ? and line_index = ?",
+    );
+    for (const l of full!.lines) {
+      const [seq, index] = l.id.split(".").map(Number) as [number, number];
+      expect(update.run(legacy, id, seq, index).changes).toBe(1);
+    }
+    const kept = rows(t, id)
+      .filter((r) => full!.lines.some((l) => l.id === `${r.seq}.${r.line_index}`))
+      .map((r) => r.text);
+    expect(kept.length).toBe(full!.lines.length);
+    const before = turns(t).length;
+    // A value only a shorter context makes (two of its three lines, the third translated): a split the builder never
+    // made for this batch — its lines before the range were there to fill the context.
+    const value = `${c1.text.slice(-1)}"}],"lines":[{"id":"${c2.id}"`;
+    expect(
+      turns(t).some((x) => x.input.includes(value) && sentBody(x.input).lines[0]!.id === full!.lines[0]!.id),
+    ).toBe(false);
+    register(value);
+    await t.app.storedRescrub!.idle();
+    await t.app.meetings!.translationIdle();
+    // Still valid: kept as they were, shown, never sent again.
+    const now = rows(t, id)
+      .filter((r) => full!.lines.some((l) => l.id === `${r.seq}.${r.line_index}`))
+      .map((r) => r.text);
+    expect(now).toEqual(kept);
+    const shownText = JSON.stringify(await t.transcript(id));
+    for (const k of kept) expect(shownText).toContain(k!);
+    expect(
+      turns(t)
+        .slice(before)
+        .filter((x) => sentBody(x.input).lines.some((l) => full!.lines.some((f) => f.id === l.id))),
+    ).toEqual([]);
   });
 
   it("ⓑ a row stored before #297 (its split not stored): judged on the splits its batch could have had only (P1-3)", async () => {

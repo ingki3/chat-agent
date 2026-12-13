@@ -3209,3 +3209,75 @@ describe("깊이 조사: live progress — activity, phase, last activity (#232)
     }
   });
 });
+
+describe("#297: a plan, a checkpoint or a report that cannot be kept ends the job (PR #346 r2)", () => {
+  const registered = (v: string) => {
+    knownSecrets.add(v);
+    closers.push(() => knownSecrets.remove(v));
+  };
+  const view = async (t: Awaited<ReturnType<typeof start>>, id: string) => {
+    const r = await t.api(t.f.cookies.owner, "GET", `/api/research/${id}`);
+    expect(r.statusCode, r.body).toBe(200);
+    return ResearchJob.parse(r.json());
+  };
+  const failedNotices = (t: Awaited<ReturnType<typeof start>>) =>
+    t.db.$client
+      .prepare("select kind from notifications where user_id = ? and kind = 'research_failed'")
+      .all(t.f.users.owner.id).length;
+
+  it("a plan the rescrub replaces while it awaits approval: failed (plan_failed), its version up, the card's GET and 승인 as a page sees them, the owner told", async () => {
+    const t = await start();
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    const before = await view(t, job.id);
+    expect(before.plan?.subQuestions.length).toBe(2);
+    // A value only the plan's structure holds (between its two sub-questions): no field can be masked to take it out.
+    registered(`"},{"id":"q2","question":"`);
+    await t.app.storedRescrub!.idle();
+    const after = await view(t, job.id);
+    expect([after.status, after.errorCode, after.plan]).toEqual(["failed", "plan_failed", null]);
+    expect(after.version).toBeGreaterThan(before.version);
+    // The card renders its failed state (not the plan review), and 승인 is refused as for any ended job.
+    const approve = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(approve.statusCode).toBe(409);
+    await until(() => failedNotices(t) === 1, "the failure notice");
+  });
+
+  it("edits whose plan cannot be stored: 승인 refused and the job failed (plan_failed) — never left waiting", async () => {
+    const t = await start();
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    // Only a third web sub-question makes it (the plan's structure between the second and the third).
+    registered(`"scope":"web"},{"id":"q3"`);
+    const subQuestions = ["첫째 질문이에요", "둘째 질문이에요", "셋째 질문이에요"].map((question) => ({
+      question,
+      scope: "web",
+    }));
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, { subQuestions });
+    expect(r.statusCode).toBe(409);
+    const now = await view(t, job.id);
+    expect([now.status, now.errorCode]).toEqual(["failed", "plan_failed"]);
+    await until(() => failedNotices(t) === 1, "the failure notice");
+  });
+
+  it("a report whose card cannot be stored: the job fails (runtime_error) — no result, no report kept, the card as it was", async () => {
+    const t = await start();
+    const { conversationId, job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    // A text part's own structure: the card with the report's summary (a text part) can never be stored — nor its
+    // `[숨김]` replacement.
+    registered('{"type":"text","text":"');
+    const ok = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(ok.statusCode, ok.body).toBe(200);
+    await statusIs(t.app, job.id, "failed");
+    const end = await view(t, job.id);
+    expect([end.status, end.errorCode, end.result]).toEqual(["failed", "runtime_error", null]);
+    const artifacts = t.db.$client
+      .prepare("select count(*) as n from artifacts where conversation_id = ?")
+      .get(conversationId) as { n: number };
+    expect(artifacts.n).toBe(0);
+    expect(t.app.conversations!.messageById(job.messageId)!.parts).toEqual([
+      { type: "research", jobId: job.id },
+    ]);
+  });
+});

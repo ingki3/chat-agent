@@ -53,6 +53,7 @@ import {
   SECRET_BLOCKED,
   SecretBlocked,
   SEGMENT_NUMBERS,
+  SEGMENT_SPEC,
 } from "../secrets/serialized.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
@@ -2113,15 +2114,17 @@ export class MeetingService {
       segs,
       (x) => (x.text === KNOWN_PLACEHOLDER ? x : { ...x, text: KNOWN_PLACEHOLDER }),
       // A chance match of a numeric secret in a segment's times or speaker number (the server's) is not counted.
-      { registry: this.o.registry ?? knownSecrets, serverNumbers: SEGMENT_NUMBERS },
+      { registry: this.o.registry ?? knownSecrets, serverNumbers: SEGMENT_NUMBERS, spec: SEGMENT_SPEC },
     );
   }
 
   /**
    * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
-   * the transcript's). Stored words only grow.
+   * the transcript's). Stored words only grow. `lenient` (the meeting's end or stop — PR #346 r2: a write refused there
+   * would hold the meeting back for good): a row the words cannot be added to safely keeps its stored words, without
+   * them (logged), instead of refusing the write.
    */
-  private appendWords(writes: readonly Write[], v: number, t: number): void {
+  private appendWords(writes: readonly Write[], v: number, t: number, lenient = false): void {
     const byRow = new Map<string, Write[]>();
     for (const w of writes) byRow.set(w.rowId, [...(byRow.get(w.rowId) ?? []), w]);
     for (const [rowId, ws] of byRow) {
@@ -2129,15 +2132,28 @@ export class MeetingService {
       if (!r?.segments) continue;
       const segs = r.segments.map((x) => ({ ...x }));
       for (const w of ws) if (segs[w.index]) segs[w.index]!.text += w.text;
+      let safe: Segment[];
+      if (lenient) {
+        const c = this.checkedSegments(segs);
+        if (!c.ok) {
+          logEvent(this.o.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
+          continue;
+        }
+        safe = c.value;
+      } else safe = this.safeSegments(segs);
       this.o.db
         .update(meetingPieces)
-        .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
+        .set({ segments: safe, version: v, updatedAt: t })
         .where(eq(meetingPieces.id, rowId))
         .run();
     }
   }
 
-  /** Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). */
+  /**
+   * Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). Never
+   * refused (PR #346 r2: the end and the stop must go through): a row masked in place that cannot be stored safely
+   * gets the rescrub's value (`remaskedSegments`), held words that cannot be added are left out.
+   */
   private flushHeld(meetingId: string): void {
     // Memory is left as it is: the caller forgets the held words once this transaction committed (review r5).
     const held = this.held.get(meetingId);
@@ -2158,12 +2174,12 @@ export class MeetingService {
       setImmediate(() => this.o.cleanup?.());
       this.o.db
         .update(meetingPieces)
-        .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
+        .set({ segments: this.remaskedSegments(segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, p.id))
         .run();
     }
     const r = maskStream(whole.held, [], true);
-    this.appendWords(r.writes, v, t);
+    this.appendWords(r.writes, v, t, true);
   }
 
   /**
@@ -2463,9 +2479,17 @@ export class MeetingService {
       if (
         e instanceof RunAccessDenied ||
         e instanceof NotConversationOwnerError ||
-        e instanceof IdempotencyConflictError
+        e instanceof IdempotencyConflictError ||
+        // #297 (PR #346 r2): its request refused for good (a known value its parts cannot be rid of) — decided too, never
+        // tried again on every pass.
+        e instanceof SecretBlocked
       ) {
         // Decided: through the ledger (review r7, rule B) — later ticks only write it again.
+        if (e instanceof SecretBlocked)
+          logEvent(this.o.log, "warn", "secrets.payload_blocked", {
+            conversationId: id,
+            errorCode: SECRET_BLOCKED,
+          });
         this.requestFail(m, "meeting_minutes_failed");
         return;
       }

@@ -80,7 +80,7 @@ function viewMarks(marks: readonly Mark[] | null, length: number): ViewMark[] {
 }
 
 /** One segment as the viewer gets it. Its text and locator are already scrubbed (`FileExtracts.segments`). */
-export function viewSegment(file: Pick<FileRow, "id" | "sha256">, seg: SegmentRow): ViewSegment {
+export function viewSegment(file: Pick<FileRow, "id" | "sha256" | "kind">, seg: SegmentRow): ViewSegment {
   const approximate = !!seg.approximate;
   return {
     seq: seg.seq,

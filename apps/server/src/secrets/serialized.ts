@@ -28,7 +28,8 @@ export { SETTLE_ROUNDS };
  *    speaker numbers and counters) are not counted: a numeric secret's chance match there (#342);
  * 2. a value found: every string value masked where its own JSON form holds a known value (`maskSerialized`) — keys,
  *    numbers and the structure are never rewritten, and the result is kept only while it keeps its structure
- *    (`keptStructure`: the schema of its column still accepts it) — serialized again and checked again;
+ *    (`keptStructure`: nothing changed but its column's body text fields — every id, kind, number and reference byte
+ *    for byte — and the column's schema still accepts it) — serialized again and checked again;
  * 3. still one there (across fields, in an object key or in the structure): the payload is refused (`{ ok: false }`);
  *    each caller ends it its own way (the column's approved replacement, a refused write, a closed stream, a fixed
  *    error).
@@ -224,15 +225,59 @@ function sameShape(a: unknown, b: unknown, strict: boolean, depth: number): bool
 }
 
 /**
- * #297 (PR #346 r1 P1-1): whether `after` — `before` with values masked — kept `before`'s structure: the same keys and
- * array lengths, and the column's schema accepts it whenever it accepted `before` (a value in a field of its own form
- * — a number, an id, a cell reference, an enum — masked: not kept). Without a schema, or one an older row's shape
- * already fails: nothing but string values may have changed.
+ * Where a structured value's body text is — what a masking may change (PR #346 r2: a string schema cannot keep a
+ * reference as it was). `"text"`: this string; `"any"`: everything under it (free content: a tool's input or output, a
+ * table's cells); `[item]`: each item of an array; `{ key: … }`: those fields of an object (of an array: those
+ * positions); a function: chosen by the value (a union by its `type`). Every value it does not name — an id, a kind,
+ * a number, a reference, a hash — must stay byte for byte as it was.
  */
-export function keptStructure(before: unknown, after: unknown, schema?: Accepts): boolean {
+export type Free =
+  "text" | "any" | readonly [Free] | { readonly [key: string]: Free } | ((v: unknown) => Free | undefined);
+
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Whether `after` differs from `before` only where `free` names body text. */
+function onlyFree(before: unknown, after: unknown, free: Free | undefined, depth: number): boolean {
   if (before === after) return true;
-  const decided = schema !== undefined && schema(before);
-  return sameShape(before, after, !decided, 0) && (!decided || schema(after));
+  if (depth > 128) return false;
+  if (typeof free === "function") return onlyFree(before, after, free(before), depth);
+  if (free === undefined) return sameJson(before, after);
+  if (free === "any") return true;
+  if (free === "text") return typeof before === "string" && typeof after === "string";
+  if (Array.isArray(free)) {
+    if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length) return false;
+    return before.every((x, i) => onlyFree(x, after[i], (free as readonly [Free])[0], depth + 1));
+  }
+  const field = (k: string): Free | undefined =>
+    Object.hasOwn(free, k) ? (free as Record<string, Free>)[k] : undefined;
+  if (Array.isArray(before)) {
+    if (!Array.isArray(after) || before.length !== after.length) return false;
+    return before.every((x, i) => onlyFree(x, after[i], field(String(i)), depth + 1));
+  }
+  if (!isRecord(before) || !isRecord(after)) return false;
+  const keys = Object.keys(before);
+  return (
+    keys.length === Object.keys(after).length &&
+    keys.every((k) => Object.hasOwn(after, k) && onlyFree(before[k], after[k], field(k), depth + 1))
+  );
+}
+
+/** What a structured column's masked value is held to: its schema and its body text fields. */
+export type ColumnSpec = { schema?: Accepts; free?: Free };
+
+/**
+ * #297 (PR #346 r1 P1-1, r2): whether `after` — `before` with values masked — kept `before`'s structure: the same keys
+ * and array lengths; with `free`, nothing changed but its body text fields (every id, kind, number and reference byte
+ * for byte as it was); and the column's schema accepts it whenever it accepted `before`. Without `free` (a column with
+ * no body text named, an older row's shape): nothing but string values may have changed.
+ */
+export function keptStructure(before: unknown, after: unknown, spec: ColumnSpec = {}): boolean {
+  if (before === after) return true;
+  if (spec.free !== undefined && !onlyFree(before, after, spec.free, 0)) return false;
+  const decided = spec.schema !== undefined && spec.schema(before);
+  return (
+    sameShape(before, after, !decided && spec.free === undefined, 0) && (!decided || spec.schema!(after))
+  );
 }
 
 /** A citation's locator as `citations.locator` keeps it (files/text.ts `CitedLocator`). */
@@ -241,29 +286,124 @@ const CitedLocator = FileLocator.extend({
   textHash: z.string().optional(),
 });
 /** A unit's locator as `file_segments.locator` keeps it (files/text.ts `StoredLoc`). */
-const UnitLocator = FileLocator.omit({ fileId: true, fileRevision: true }).extend({
+export const UnitLocator = FileLocator.omit({ fileId: true, fileRevision: true }).extend({
   sheetNo: z.number().int().optional(),
   split: z.boolean().optional(),
 });
 const PART = accepts(MessagePart);
 
-/**
- * The schema of each structured column (FINAL_JSON_COLUMNS): what a masked value of it must still be. One without
- * (`research_jobs.state`, `meeting_pieces.segments`, `finance_results.evidence`): only its string values may change.
- */
-const COLUMN_SCHEMA: Readonly<Record<string, Accepts>> = {
-  "messages.parts": arrayOf(PART),
-  "run_events.data": accepts(StreamEvent),
-  "research_jobs.plan": accepts(ResearchPlan),
-  "compose_jobs.timeline_json": accepts(ComposeTimeline),
-  "citations.locator": accepts(CitedLocator),
-  "file_segments.locator": accepts(UnitLocator),
+/** A file locator's body text: the sheet's name (file text). Its file, revision, kind and places are references. */
+const LOCATOR_FREE: Free = { sheet: "text" };
+
+/** A message part's body text, by its type (`MessagePart`). Ids, kinds, versions, positions and figures' sizes stay. */
+const PART_FREE = (p: unknown): Free | undefined => {
+  switch ((p as { type?: unknown } | null)?.type) {
+    case "text":
+    case "reasoning":
+      return { text: "text" };
+    case "tool_call":
+      return { input: "any" };
+    case "tool_result":
+      return { output: "any" };
+    case "citation_ref":
+      return { label: "text" };
+    case "file_ref":
+      return { name: "text", figure: { caption: "text", site: "text", pageUrl: "text" } };
+    case "table":
+      return { columns: [{ label: "text", unit: "text" }], rows: ["any"], source: "text", asOf: "text" };
+    case "divider":
+      return { label: "text" };
+    case "finance_note":
+      return { sources: [{ source: "text", label: "text" }], disclaimer: "text" };
+    case "citation_note":
+      return {
+        citations: [
+          {
+            title: "text",
+            site: "text",
+            url: "text",
+            publishedAt: "text",
+            quote: "text",
+            locator: LOCATOR_FREE,
+          },
+        ],
+      };
+    default:
+      // artifact_ref, research and anything unknown: references only.
+      return undefined;
+  }
 };
 
-/** The schema a column's masked values are held to (undefined: none — only string values may change). */
-export function columnSchema(column: string): Accepts | undefined {
-  return Object.hasOwn(COLUMN_SCHEMA, column) ? COLUMN_SCHEMA[column] : undefined;
+/** A run event's body text, by its type (`StreamEvent`). */
+const EVENT_FREE = (e: unknown): Free | undefined => {
+  switch ((e as { type?: unknown } | null)?.type) {
+    case "delta":
+      return { text: "text" };
+    case "tool_start":
+      return { input: "any" };
+    case "tool_end":
+      return { output: "any" };
+    case "part_update":
+      return { part: PART_FREE };
+    case "notice":
+    case "error":
+      return { message: "text" };
+    default:
+      return undefined;
+  }
+};
+
+/** A meeting's stored segment (`meeting_pieces.segments` item): its words; times, speaker and language stay. */
+const SEGMENT_FREE: Free = { text: "text" };
+const SEGMENT = accepts(
+  z.object({
+    start: z.number(),
+    end: z.number(),
+    text: z.string(),
+    speaker: z.number().nullable(),
+    lang: z.string().optional(),
+  }),
+);
+
+/** A research checkpoint's body text (`JobState`): questions, notes' claims, quotes, titles and places, the outline. */
+const STATE_FREE: Free = {
+  questions: [
+    {
+      question: "text",
+      found: [{ claim: "text", quote: "text", title: "text", place: "text" }],
+      unverified: [(v: unknown) => (typeof v === "string" ? "text" : { claim: "text" })],
+    },
+  ],
+  outline: [{ 0: "text", 1: "text", 2: "text" }],
+};
+
+/**
+ * Each structured column (FINAL_JSON_COLUMNS): its schema and its body text — what a masked value of it must still be.
+ * `finance_results.evidence` (not written since #185, no reader) names none: only its string values may change.
+ */
+const COLUMN: Readonly<Record<string, ColumnSpec>> = {
+  "messages.parts": { schema: arrayOf(PART), free: [PART_FREE] },
+  "run_events.data": { schema: accepts(StreamEvent), free: EVENT_FREE },
+  "research_jobs.plan": {
+    schema: accepts(ResearchPlan),
+    free: { title: "text", subQuestions: [{ question: "text" }] },
+  },
+  "research_jobs.state": { free: STATE_FREE },
+  "compose_jobs.timeline_json": { schema: accepts(ComposeTimeline), free: { subtitles: [{ text: "text" }] } },
+  "citations.locator": { schema: accepts(CitedLocator), free: LOCATOR_FREE },
+  "file_segments.locator": { schema: accepts(UnitLocator), free: LOCATOR_FREE },
+  "meeting_pieces.segments": { schema: arrayOf(SEGMENT), free: [SEGMENT_FREE] },
+};
+
+/** What a column's masked values are held to (empty: only string values may change). */
+export function columnSpec(column: string): ColumnSpec {
+  return Object.hasOwn(COLUMN, column) ? COLUMN[column]! : {};
 }
+
+/** A message part's own spec (one item of `messages.parts`). */
+export const PART_SPEC: ColumnSpec = { schema: PART, free: PART_FREE };
+/** A meeting segment's own spec (one item of `meeting_pieces.segments`). */
+export const SEGMENT_SPEC: ColumnSpec = { schema: SEGMENT, free: SEGMENT_FREE };
 
 /**
  * The number fields of a meeting's stored segments the server made (the times, the speaker number): a numeric secret's
@@ -301,8 +441,8 @@ export type JsonCheck<T> = { ok: true; value: T } | { ok: false };
 
 type CheckOptions = {
   registry?: KnownSecrets;
-  /** The schema the value must still satisfy (`keptStructure`). */
-  schema?: Accepts;
+  /** What the value must still be (`keptStructure`): its schema and body text fields. */
+  spec?: ColumnSpec;
   /** Its number fields made by the server (`contentHits`). */
   serverNumbers?: ReadonlySet<string>;
 };
@@ -327,7 +467,7 @@ export function scrubForJson<T>(value: T, opts: CheckOptions = {}): JsonCheck<T>
   try {
     const plain = JSON.parse(json) as unknown;
     out = mapStrings(plain, (s) => maskSerialized(s, registry));
-    if (!keptStructure(plain, out, opts.schema)) return { ok: false };
+    if (!keptStructure(plain, out, opts.spec)) return { ok: false };
     again = JSON.stringify(out);
   } catch {
     return { ok: false };
@@ -338,9 +478,10 @@ export function scrubForJson<T>(value: T, opts: CheckOptions = {}): JsonCheck<T>
 }
 
 /**
- * #297 (PR #346 r1 P1-1): a structured column's value as it is stored — masked value by value (`scrubKnownDeep` with
- * its keys kept), the result held to the column's structure (`keptStructure`, `columnSchema`), then its JSON text
- * checked (`scrubForJson`). `{ ok: false }`: the caller writes the column's approved replacement, or refuses the write.
+ * #297 (PR #346 r1 P1-1, r2): a structured column's value as it is stored — masked value by value (`scrubKnownDeep`
+ * with its keys kept), the result held to the column's structure (`keptStructure`, `columnSpec`: only its body text may
+ * have changed, its schema still accepts it), then its JSON text checked (`scrubForJson`). `{ ok: false }`: the caller
+ * writes the column's approved replacement, or refuses the write.
  */
 export function storedJson<T>(
   value: T,
@@ -348,10 +489,10 @@ export function storedJson<T>(
 ): JsonCheck<T> {
   const registry = opts.registry ?? knownSecrets;
   if (!registry.matcher()) return { ok: true, value };
-  const schema = opts.schema ?? (opts.column === undefined ? undefined : columnSchema(opts.column));
+  const spec = opts.spec ?? (opts.column === undefined ? {} : columnSpec(opts.column));
   const check = {
     registry,
-    ...(schema ? { schema } : {}),
+    spec,
     ...(opts.serverNumbers ? { serverNumbers: opts.serverNumbers } : {}),
   };
   let json: string | undefined;
@@ -369,7 +510,7 @@ export function storedJson<T>(
     ...(opts.tail === undefined ? {} : { tail: opts.tail }),
   });
   if (masked === plain) return scrubForJson(value, check);
-  if (!keptStructure(plain, masked, schema)) return { ok: false };
+  if (!keptStructure(plain, masked, spec)) return { ok: false };
   return scrubForJson(masked as T, check);
 }
 
@@ -414,8 +555,8 @@ export function itemsTouched(
 }
 
 /**
- * An array column made safe (`scrubForJson`), and when that is refused, each item masked on its own (with `schema`, the
- * schema of one item) and each item a match still touches replaced by `fallback(item)` — the column's approved
+ * An array column made safe (`scrubForJson`), and when that is refused, each item masked on its own (with `spec`, the
+ * spec of one item) and each item a match still touches replaced by `fallback(item)` — the column's approved
  * replacement — again while that changes something (at most `SETTLE_ROUNDS` rounds), the result checked as it will be
  * written. `{ ok: false }`: not even that is clean (the caller refuses the write, or keeps the row for another pass).
  */
@@ -426,15 +567,19 @@ export function scrubArrayForJson<T>(
 ): JsonCheck<T[]> {
   const registry = opts.registry ?? knownSecrets;
   const numbers = opts.serverNumbers ? { serverNumbers: opts.serverNumbers } : {};
+  const item = opts.spec ?? {};
   const whole = scrubForJson(items as T[], {
     registry,
     ...numbers,
-    ...(opts.schema ? { schema: arrayOf(opts.schema) } : {}),
+    spec: {
+      ...(item.schema ? { schema: arrayOf(item.schema) } : {}),
+      ...(item.free !== undefined ? { free: [item.free] as const } : {}),
+    },
   });
   if (whole.ok) return whole;
   // Each item masked where it can be (keeping its structure), then the items still touched replaced.
   let cur = items.map((x) => {
-    const one = scrubForJson(x, { registry, ...numbers, ...(opts.schema ? { schema: opts.schema } : {}) });
+    const one = scrubForJson(x, { registry, ...numbers, spec: item });
     return one.ok ? one.value : x;
   });
   for (let round = 0; round < SETTLE_ROUNDS; round++) {
@@ -465,8 +610,8 @@ const placeholderPart = (): MessagePart => ({ type: "text", text: KNOWN_PLACEHOL
 
 /**
  * A message's parts as they will be stored (`messages.parts`): masked value by value (`scrubParts`, keys kept — with
- * `cache` only what changed since the last save, #155), a part whose masking broke its structure (`keptStructure` with
- * `MessagePart`) replaced by a `[숨김]` text part, then their JSON text checked whole — with `cache` only from just
+ * `cache` only what changed since the last save, #155), a part whose masking changed more than its body text or broke
+ * its schema (`keptStructure` with `PART_SPEC`) replaced by a `[숨김]` text part, then their JSON text checked whole — with `cache` only from just
  * before where it grew. A value there: masked field by field, a part it still touches replaced the same way
  * (`scrubArrayForJson`). `{ ok: false }`: not even that is clean.
  */
@@ -480,13 +625,15 @@ export function storedParts(
   const kept =
     masked === parts
       ? parts
-      : masked.map((p, k) => (p === parts[k] || keptStructure(parts[k], p, PART) ? p : placeholderPart()));
+      : masked.map((p, k) =>
+          p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : placeholderPart(),
+        );
   const json = JSON.stringify(kept);
   const masks = opts.cache
     ? opts.cache.grownMasks("parts", json, registry, false)
     : finalHits(json, registry);
   if (!masks.length) return { ok: true, value: kept };
-  return scrubArrayForJson(kept, placeholderPart, { registry, schema: PART });
+  return scrubArrayForJson(kept, placeholderPart, { registry, spec: PART_SPEC });
 }
 
 /**
