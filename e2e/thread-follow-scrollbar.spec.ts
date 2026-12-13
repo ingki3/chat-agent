@@ -71,10 +71,11 @@ for (const when of ["before", "growing"] as const)
     if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
     else await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
     const replyId = when === "growing" ? await reply.getAttribute("id") : null;
-    // The reading place: taken where the drag's scroll ends (before the held send goes and its answer comes).
+    // The reading place: where the drag's scroll ended (the first frame at its highest point), judged from there on —
+    // before the held send goes and its answer comes.
     const place = await readingPlace(page, replyId);
     const top0 = await scrollTop(page);
-    await dragScrollbarUp(page, 600);
+    await place.move(() => dragScrollbarUp(page, 600));
     await expect(jumpButton(page)).toBeVisible({ timeout: 500 });
     await still(page);
     expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);

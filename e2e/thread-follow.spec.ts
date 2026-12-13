@@ -339,17 +339,20 @@ for (const { input, project } of C3_INPUTS)
       if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
       else await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
       const replyId = when === "growing" ? await reply.getAttribute("id") : null;
-      // The reading place: taken where the user's scroll ends (before the held send goes and its answer comes).
+      // The reading place: where the user's scroll ended (the first frame at its highest point), judged from there on —
+      // before the held send goes and its answer comes.
       const place = await readingPlace(page, replyId);
       const top0 = await scrollTop(page);
-      if (input === "wheel") await wheelUp(page, 600);
-      else if (input === "touch") await touchUp(page, 600);
-      else await pageUp(page);
+      await place.move(async () => {
+        if (input === "wheel") await wheelUp(page, 600);
+        else if (input === "touch") await touchUp(page, 600);
+        else await pageUp(page);
+      });
       await expect(jumpButton(page)).toBeVisible({ timeout: 500 });
       await still(page);
       // A page of a short thread can be under 300 px: the user presses again (focus still in the thread).
       for (let i = 0; input === "pageUp" && i < 2 && top0 - (await scrollTop(page)) < 300; i++) {
-        await page.keyboard.press("PageUp");
+        await place.move(() => page.keyboard.press("PageUp"));
         await still(page);
       }
       expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
@@ -519,10 +522,9 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
   await send(page, "/long 200");
   const reply = page.getByTestId("assistant").nth(1);
   await expect(reply).toContainText("단어10", { timeout: 15_000 });
-  // The reading place: taken where the jump's smooth scroll ends, followed through 50 more words.
+  // The reading place: where the jump's smooth scroll ended (the first frame at its highest point), through 50 more words.
   const place = await readingPlace(page, await reply.getAttribute("id"));
-  if (isMobile) await warn.tap();
-  else await warn.click();
+  await place.move(() => (isMobile ? warn.tap() : warn.click()));
   // The first uncited paragraph, focused and brought into view (CitationNote's jump, a smooth scroll).
   const mark = cited.getByTestId("citation-missing").first();
   await expect(mark).toBeFocused();

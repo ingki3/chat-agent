@@ -66,10 +66,16 @@ type Watched = {
  * animation callback, taken again by an observer of its own (created after the page's, so it is told after the page's
  * follower moved) in a frame where sizes changed, and counted at the next frame as the frame painted. `begin` sets what
  * one request is measured on — its moments are noted as they happen (the Enter, the click, the POST, the answer's
- * insertion and its completion). The reading place (C3·C4): `placeArm` before a move — the place is then taken at the
- * end of that move (the first `scrollend` after the user's last input) and followed in every frame from there, each
- * frame's deviation and word kept; `placeResult(n)` judges the frames up to and including the first one showing `n`
- * more words; `placeNow`/`placeStop` follow it from now until the frame painted last has been counted.
+ * insertion and its completion). The reading place (C3·C4): `placeArm`, then a move up made between `placeMove("start")`
+ * and `placeMove("end")` (the test's own input, or the click that has the page move the thread). Every frame from the
+ * move's start is kept — its scroll position, the answer's last word shown, where each message is. The move ended at the
+ * first frame where the thread reached the move's highest point (its smallest scroll position since the move began;
+ * the first frame after the move's input when it did not go up): the place is the message shown at the thread's top in
+ * that frame, and every frame from there is judged against it — the ones already kept as well as the ones to come, so a
+ * push right after the move's end is in. When to work it out does not change where it starts: once the thread has been
+ * still for 3 frames and 200 ms after the input (or 2 s after it, still or not). `placeResult(n)` judges the frames up
+ * to and including the first one showing `n` more words; `placeNow`/`placeStop` follow it from now until the frame
+ * painted last has been counted.
  */
 export async function instrument(page: Page) {
   await page.addInitScript(() => {
@@ -104,10 +110,21 @@ export async function instrument(page: Page) {
       unknown: { bubbleIn: boolean; retryIn: boolean } | null;
       place: number | null;
       placeWord: number;
+      /** The thread's scroll position, its top edge, and — during a move — each message with its top and bottom edges. */
+      top: number;
+      tbTop: number;
+      msgs: [Element, number, number][] | null;
     };
+    /** A frame kept during a move: its time, scroll position, the answer's last word shown, the thread's top, messages. */
+    type Kept = { t: number; top: number; word: number; tbTop: number; msgs: [Element, number, number][] };
     type Place = {
-      /** Armed: waiting for the move to end; on: followed from its end. */
+      /** Armed: waiting for a move and its end; on: followed from where the move ended. */
       mode: "armed" | "on";
+      /** The frames kept since the move began (null: no move under way). */
+      kept: Kept[] | null;
+      /** The scroll position when the move began; when its input was over (`placeMove("end")`). */
+      fromTop: number;
+      dueAt: number;
       /** The answer whose words count (null until the first answer not shown when armed). */
       answerId: string | null;
       before: Set<string>;
@@ -126,14 +143,13 @@ export async function instrument(page: Page) {
       threads: [] as number[],
       watch: null as Watch | null,
       place: null as Place | null,
-      /** When the user last gave an input (a key, the wheel, a touch, a mouse button, a drag). */
-      lastInputAt: Number.NEGATIVE_INFINITY,
       /** S1: a send's key (`newKey`: `k-…`, an Idempotency-Key header's value) was ever in a piece's `data-key`. */
       keyInPage: false,
       // Placeholders, set below.
       begin: (() => {}) as (spec: Record<string, unknown>) => void,
       placeArm: (() => {}) as (answerId: string | null) => void,
       placeNow: () => {},
+      placeMove: (() => {}) as (phase: "start" | "end") => void,
       placeMode: () => null as string | null,
       placeResult: (() => null) as (n: number) => unknown,
       placeStop: () => Promise.resolve(null) as Promise<number | null>,
@@ -178,36 +194,56 @@ export async function instrument(page: Page) {
       if (a) p.answerId = a.id;
       return a ?? null;
     };
-    /** From here: the message shown at the thread's top, where it is, the words its answer shows. */
+    /** The message shown at the thread's top now, and where. */
+    const topMessage = (th: Element) => {
+      const tb = th.getBoundingClientRect();
+      const el =
+        [...th.querySelectorAll(".msg")].find((m) => m.getBoundingClientRect().bottom > tb.top + 4) ?? null;
+      return { el, top: el ? el.getBoundingClientRect().top : 0 };
+    };
+    /** From now (C4a): the message shown at the thread's top, where it is, the words its answer shows. */
     const startPlace = (p: Place) => {
-      const tb = thread?.getBoundingClientRect();
-      const el = tb
-        ? ([...thread!.querySelectorAll(".msg")].find((m) => m.getBoundingClientRect().bottom > tb.top + 4) ??
-          null)
-        : null;
+      const ref = thread ? topMessage(thread) : { el: null, top: 0 };
       const a = placeAnswer(p);
-      p.el = el;
-      p.top = el ? el.getBoundingClientRect().top : 0;
+      p.el = ref.el;
+      p.top = ref.top;
       p.word0 = a ? lastWordIn(a) : 0;
       p.frames = [];
       p.mode = "on";
+      p.kept = null;
       p.startedAt = now();
     };
-    /** A move ended: the first end after the user's last input is where the reading place starts (again). */
-    const onScrollEnd = () => {
-      const p = S.place;
-      if (!p || p.stop) return;
-      if (p.mode === "armed" || p.startedAt < S.lastInputAt) startPlace(p);
+    /**
+     * The move's end, worked out from the frames kept: the first frame at the move's highest point (the first after
+     * its input when it did not go up). The place is the message shown at the thread's top there; every kept frame from
+     * there is judged against it, and the frames to come are judged as they are counted.
+     */
+    const takePlace = (p: Place, kept: Kept[]) => {
+      const highest = Math.min(...kept.map((k) => k.top));
+      const end =
+        p.fromTop - highest >= 1
+          ? kept.findIndex((k) => Math.abs(k.top - highest) < 0.5)
+          : kept.findIndex((k) => k.t > p.dueAt);
+      const k0 = kept[end]!;
+      const ref = k0.msgs.find(([, , bottom]) => bottom > k0.tbTop + 4) ?? null;
+      p.el = ref ? ref[0] : null;
+      p.top = ref ? ref[1] : 0;
+      p.word0 = k0.word;
+      p.frames = kept.slice(end).map((k) => {
+        const m = ref ? k.msgs.find(([el]) => el === ref[0]) : undefined;
+        return [k.word, m ? Math.abs(m[1] - ref![1]) : Infinity];
+      });
+      p.startedAt = k0.t;
+      p.kept = null;
+      p.mode = "on";
     };
     const attach = () => {
       const t = document.querySelector('[data-testid="thread"]');
       if (t === thread) return;
-      thread?.removeEventListener("scrollend", onScrollEnd);
       thread = t;
       ro?.disconnect();
       ro = null;
       if (!t) return;
-      t.addEventListener("scrollend", onScrollEnd);
       S.threads.push(now());
       // Made after the page's own observer of the thread: in every frame it is told after the page's follower moved.
       ro = new ResizeObserver(() => {
@@ -245,27 +281,6 @@ export async function instrument(page: Page) {
       attach();
       moments();
     }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
-    // The user's inputs, whatever they are on (a move of theirs ends after the last one).
-    const input = () => {
-      S.lastInputAt = now();
-    };
-    for (const type of [
-      "keydown",
-      "wheel",
-      "touchstart",
-      "touchmove",
-      "touchend",
-      "pointerdown",
-      "pointerup",
-    ])
-      document.addEventListener(type, input, { capture: true, passive: true });
-    document.addEventListener(
-      "pointermove",
-      (e) => {
-        if ((e as PointerEvent).buttons) input();
-      },
-      { capture: true, passive: true },
-    );
     // The user's own moments: the Enter in the composer, a click (보내기, or what `begin` names).
     document.addEventListener(
       "keydown",
@@ -319,6 +334,9 @@ export async function instrument(page: Page) {
         unknown: null,
         place: null,
         placeWord: 0,
+        top: th.scrollTop,
+        tbTop: tb.top,
+        msgs: null,
       };
       if ([...th.querySelectorAll("[data-key]")].some((el) => keysOf(el).some((k) => k.startsWith("k-"))))
         S.keyInPage = true;
@@ -340,18 +358,34 @@ export async function instrument(page: Page) {
         }
       }
       const p = S.place;
-      if (p?.mode === "on") {
-        f.place = p.el?.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
+      if (p) {
         const a = placeAnswer(p);
         f.placeWord = a ? lastWordIn(a) : 0;
+        if (p.mode === "on")
+          f.place = p.el?.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
+        else if (p.kept)
+          f.msgs = [...th.querySelectorAll(".msg")].map((m) => {
+            const r = m.getBoundingClientRect();
+            return [m, r.top, r.bottom];
+          });
       }
       return f;
     };
     /** A frame as painted. */
     const count = (f: Frame) => {
       const p = S.place;
-      // Only frames taken since the place was (re)taken: one taken before measured against the place before.
-      if (p?.mode === "on" && f.place !== null && f.t >= p.startedAt) {
+      if (p?.kept && f.msgs) {
+        // During a move (a frame taken before it began has no messages kept: not the move's).
+        const kept = p.kept;
+        kept.push({ t: f.t, top: f.top, word: f.placeWord, tbTop: f.tbTop, msgs: f.msgs });
+        if (f.t > p.dueAt) {
+          let last = kept.length - 1;
+          while (last > 0 && Math.abs(kept[last]!.top - kept[last - 1]!.top) < 0.5) last--;
+          const still = kept.length - 1 - last >= 3 && f.t - kept[last]!.t >= 200;
+          if (still || f.t - p.dueAt >= 2000) takePlace(p, kept);
+        }
+      } else if (p?.mode === "on" && f.place !== null && f.t > p.startedAt) {
+        // Only frames taken since the place was taken: one taken before is measured against the place before.
         p.frames.push([f.placeWord, f.place]);
         if (p.stop) {
           p.stop(Math.max(0, ...p.frames.map(([, d]) => d)));
@@ -430,6 +464,9 @@ export async function instrument(page: Page) {
     S.placeArm = (answerId) => {
       S.place = {
         mode: "armed",
+        kept: null,
+        fromTop: 0,
+        dueAt: Number.POSITIVE_INFINITY,
         answerId,
         before: new Set(
           [...document.querySelectorAll('[data-testid="assistant"]')].map((a) => a.id).filter(Boolean),
@@ -445,6 +482,18 @@ export async function instrument(page: Page) {
     S.placeNow = () => {
       S.placeArm(null);
       startPlace(S.place!);
+    };
+    S.placeMove = (phase) => {
+      const p = S.place;
+      if (!p) return;
+      if (phase === "start") {
+        // Another move: the place is taken again where it ends.
+        p.mode = "armed";
+        p.kept = [];
+        p.frames = [];
+        p.fromTop = (thread as HTMLElement | null)?.scrollTop ?? 0;
+        p.dueAt = Number.POSITIVE_INFINITY;
+      } else p.dueAt = now();
     };
     S.placeMode = () => S.place?.mode ?? null;
     S.placeResult = (n) => {
@@ -596,23 +645,31 @@ export async function followed(
 type Probe = {
   placeArm: (answerId: string | null) => void;
   placeNow: () => void;
+  placeMove: (phase: "start" | "end") => void;
   placeMode: () => string | null;
   placeResult: (n: number) => { max: number; word0: number; target: number; frames: number } | null;
   placeStop: () => Promise<number | null>;
 };
 /**
- * C3·C4b: the reading place after a move — armed before it (an input of the user's, or a click that has the page move
- * the thread). `over(n)`: the largest move (px) of the message shown at the thread's top, from the frame where the move
- * ended (the first `scrollend` after the user's last input) through the first frame showing `n` more words of `answerId`
- * (none: the first answer not shown yet when armed), every frame between them included — all counted in the page.
+ * C3·C4b: the reading place after a move up. `move(act)`: the move — the test's own input, or the click that has the
+ * page move the thread — made by `act`, every frame from its start kept; called again for another move, the place is
+ * taken again after that one. `over(n)`: the largest move (px) of the message shown at the thread's top, from the frame
+ * where the last move ended (the first frame at its highest point) through the first frame showing `n` more words of
+ * `answerId` (none: the first answer not shown yet when armed), every frame between them included — all counted in the
+ * page.
  */
 export async function readingPlace(page: Page, answerId: string | null = null) {
   await page.evaluate((a) => (window as unknown as { __follow: Probe }).__follow.placeArm(a), answerId);
   return {
+    move: async (act: () => Promise<unknown>) => {
+      await page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMove("start"));
+      await act();
+      await page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMove("end"));
+    },
     over: async (n: number) => {
       await expect
         .poll(() => page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMode()), {
-          message: "the move never ended (no scrollend after the last input)",
+          message: "the move's end never worked out (no frame after its input)",
         })
         .toBe("on");
       await expect
