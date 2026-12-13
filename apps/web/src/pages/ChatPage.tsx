@@ -54,7 +54,7 @@ import {
 import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-send.js";
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
-import { useStickToBottom } from "../chat/scroll.js";
+import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
 import { sendEntry, settleFromList } from "../chat/send.js";
@@ -310,7 +310,9 @@ export function ChatPage() {
     return () => clearInterval(t);
   }, [lost]);
 
-  const { scroller, content, away, toBottom } = useStickToBottom();
+  // Following the bottom (#279): a send moves there (`toBottom` — at once for the composer's sends, once the server
+  // took it for an edit, a regenerate or a diagram fix); a result link moves away on purpose (`release`).
+  const { scroller, content, away, toBottom, release } = useStickToBottom();
 
   /** send / edit / regenerate: the response names the run that writes the reply. */
   const start = useCallback(
@@ -562,6 +564,8 @@ export function ChatPage() {
     const el = document.getElementById(`m-${target}`);
     if (!el) return;
     scrolledTo.current = linkKey;
+    // Moved there on purpose: the thread stops following, so new content never pulls it back down (#279).
+    release();
     el.scrollIntoView({ block: "start" });
   }, [
     target,
@@ -575,6 +579,7 @@ export function ChatPage() {
     searchStopped,
     foundOnce,
     messagesLoading,
+    release,
   ]);
   const retrySearch = () => {
     // The page is asked for (and counted) by the search effect, once the list is not being read.
@@ -649,67 +654,70 @@ export function ChatPage() {
   const chat = (
     <>
       <div className="thread" data-testid="thread" ref={scroller}>
-        {/* File citations and file chips open this conversation's file viewer (#24). */}
-        <FileViewContext.Provider value={id}>
-          <DiagramFixContext.Provider value={fixDiagram}>
-            <div className="col" ref={content}>
-              {conv.data?.kind === "fork" && (
-                <p className="notice info small" data-testid="fork-notice">
-                  가족이 공유한 내용을 복사한 내 대화예요. 여기서 이어가도 원래 대화는 바뀌지 않아요.
-                </p>
-              )}
-              {messages.hasNextPage && (
-                <button
-                  type="button"
-                  className="ghost small older"
-                  disabled={messages.isFetchingNextPage}
-                  onClick={loadOlder}
-                >
-                  {messages.isFetchingNextPage ? "불러오는 중…" : "이전 메시지 보기"}
-                </button>
-              )}
-              {messages.isError && (
-                <div className="notice err" role="alert">
-                  메시지를 불러오지 못했어요. {errorText(messages.error)}{" "}
-                  <button type="button" className="small" onClick={() => void messages.refetch()}>
-                    다시 시도
+        {/* A jump inside an answer (to an uncited paragraph) stops the following there (#279). */}
+        <ThreadFollow.Provider value={release}>
+          {/* File citations and file chips open this conversation's file viewer (#24). */}
+          <FileViewContext.Provider value={id}>
+            <DiagramFixContext.Provider value={fixDiagram}>
+              <div className="col" ref={content}>
+                {conv.data?.kind === "fork" && (
+                  <p className="notice info small" data-testid="fork-notice">
+                    가족이 공유한 내용을 복사한 내 대화예요. 여기서 이어가도 원래 대화는 바뀌지 않아요.
+                  </p>
+                )}
+                {messages.hasNextPage && (
+                  <button
+                    type="button"
+                    className="ghost small older"
+                    disabled={messages.isFetchingNextPage}
+                    onClick={loadOlder}
+                  >
+                    {messages.isFetchingNextPage ? "불러오는 중…" : "이전 메시지 보기"}
                   </button>
-                </div>
-              )}
-              {list?.map((m) =>
-                m.role === "user" ? (
-                  <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} />
-                ) : m.role === "system" ? (
-                  <SystemMessage key={m.id} m={m} />
-                ) : m.role === "assistant" ? (
-                  <AssistantMessage
-                    key={m.id}
-                    m={m}
-                    live={live && m.id === live.messageId ? live : null}
-                    after={after[m.id]}
-                    // A 깊이 조사 card (#211) is not an answer to regenerate.
-                    canRegenerate={
-                      !busy && m.id === lastAssistant?.id && !m.parts.some((p) => p.type === "research")
-                    }
-                    onRegenerate={regenerate}
-                    onReconnect={reconnect}
-                    onStop={stop}
+                )}
+                {messages.isError && (
+                  <div className="notice err" role="alert">
+                    메시지를 불러오지 못했어요. {errorText(messages.error)}{" "}
+                    <button type="button" className="small" onClick={() => void messages.refetch()}>
+                      다시 시도
+                    </button>
+                  </div>
+                )}
+                {list?.map((m) =>
+                  m.role === "user" ? (
+                    <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} />
+                  ) : m.role === "system" ? (
+                    <SystemMessage key={m.id} m={m} />
+                  ) : m.role === "assistant" ? (
+                    <AssistantMessage
+                      key={m.id}
+                      m={m}
+                      live={live && m.id === live.messageId ? live : null}
+                      after={after[m.id]}
+                      // A 깊이 조사 card (#211) is not an answer to regenerate.
+                      canRegenerate={
+                        !busy && m.id === lastAssistant?.id && !m.parts.some((p) => p.type === "research")
+                      }
+                      onRegenerate={regenerate}
+                      onReconnect={reconnect}
+                      onStop={stop}
+                    />
+                  ) : null,
+                )}
+                {pending.map((e) => (
+                  <PendingMessage
+                    key={e.key}
+                    e={e}
+                    canRetry={!busy}
+                    onRetry={() => {
+                      if (!outbox.locked) void go(e.key);
+                    }}
                   />
-                ) : null,
-              )}
-              {pending.map((e) => (
-                <PendingMessage
-                  key={e.key}
-                  e={e}
-                  canRetry={!busy}
-                  onRetry={() => {
-                    if (!outbox.locked) void go(e.key);
-                  }}
-                />
-              ))}
-            </div>
-          </DiagramFixContext.Provider>
-        </FileViewContext.Provider>
+                ))}
+              </div>
+            </DiagramFixContext.Provider>
+          </FileViewContext.Provider>
+        </ThreadFollow.Provider>
       </div>
       {away && (
         <div className="jump">

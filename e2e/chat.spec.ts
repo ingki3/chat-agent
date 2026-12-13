@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { SON, csrf, newConversation, useAccount } from "./helpers.js";
+import { scrollUp, still } from "./thread-follow-helpers.js";
 
 /** Chat screen (#14) against FakeRuntime: see apps/server/src/runtime/fake.ts for the `/…` commands. */
 
@@ -626,6 +627,7 @@ test("editing with the keyboard: Escape returns focus to ✎ 수정, sending mov
 test("follows the reply at the bottom, stops when scrolled up, ↓ brings it back", async ({
   page,
   baseURL,
+  isMobile,
 }) => {
   await page.setViewportSize({ width: page.viewportSize()!.width, height: 420 });
   await openChat(page, baseURL!, "스크롤");
@@ -635,7 +637,9 @@ test("follows the reply at the bottom, stops when scrolled up, ↓ brings it bac
   await expect(reply(page)).toContainText("단어150", { timeout: 15_000 });
   expect(await thread.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
   expect(await gap()).toBeLessThan(80);
-  await thread.evaluate((el) => el.scrollTo({ top: 0 }));
+  // The user's own scrolling — the wheel, or a finger on a phone (#279: a move made by code never counts as theirs).
+  await scrollUp(page, 5000, isMobile);
+  await still(page);
   await expect(page.getByRole("button", { name: "↓ 맨 아래로" })).toBeVisible();
   await expect(reply(page)).toContainText("단어220", { timeout: 15_000 });
   expect(await thread.evaluate((el) => el.scrollTop)).toBeLessThan(50); // left where the user put it

@@ -21,7 +21,7 @@ PRD v0.6의 모든 항목이 어느 이슈에서 구현되고 어떻게 검증�
 | FR-2.4 | 사이드바 "가족 공유" 묶음 | #13, #52 | E | 🟨 (#52 공유받은 항목·공유한 사람·시각·"새로" — `e2e/share-screens.spec.ts`. 머지 후 ✅) |
 | FR-2.5 | 프로젝트 (v1.1 선택) | #64 (v1.1 백로그) | — | v1.1 |
 | FR-2.6 | 새로고침·다른 기기에서 이어짐 | #11, #12, #13 | E | 🟨 |
-| FR-3.1 | 스트리밍, 중지 | #12, #14, #15, #16 | I, E, M | 🟨 (#14 화면·FakeRuntime E2E, 실제 런타임은 #15·#16) |
+| FR-3.1 | 스트리밍, 중지 | #12, #14, #15, #16, #279 | U, I, E, M | 🟨 (#14 화면·FakeRuntime E2E, 실제 런타임은 #15·#16. #279 보낸 뒤 맨 아래 따라가기·사용자 이동만 해제 — `apps/web/test/chat-scroll.test.ts`·`e2e/thread-follow.spec.ts`·`e2e/thread-follow-scrollbar.spec.ts`, ops §56) |
 | FR-3.2 | 마크다운·표·코드·수식·링크, mermaid 다이어그램 | #14, #182 | U, E | 🟨 (#14 구현·U·E, 머지 대기. #182 ` ```mermaid ` → `<img src="blob:…">` 다이어그램(채팅·`/a/:id`), mermaid는 샌드박스 프레임(`/mermaid-frame`, 불투명 출처, 자기 요청·WebRTC 차단 — 오염 프레임 e2e)에서만, 닫는 펜스 뒤에만·한 번에 하나·시간 제한·원본 2만 자·SVG 크기 상한, init·머리말 제거·`strict`·HTML 라벨 끔, 원본 전환·복사·SVG/PNG·확대·다크 모드, 실패 시 "다이어그램 고치기", mermaid는 별도 청크(빌드 검사), 지침 `common@8` — `mermaid.test.ts`·`e2e/mermaid.spec.ts`. 서버 원본·PDF는 #183) |
 | FR-3.3 | 다시 생성, 수정 후 다시 보내기 | #11, #14, #45 | I, E | 🟨 (#14 화면·E2E. #45 수정·재생성 뒤 새 세션에 잘린 기록 그대로 — FakeRuntime·두 런타임 녹화 재생 `context.test.ts`·`context-replay.test.ts`) |
 | FR-3.4 | 도구 진행 상태와 상세 | #14 | E | 🟨 (#14 구현·E, 비밀 필드 제거 U·I, 알려진 비밀 값 가림 — 등록부 하나·인코딩·청크 분할 성질 시험 I, 머지 대기) |

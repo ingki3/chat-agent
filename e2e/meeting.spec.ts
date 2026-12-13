@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
+import { countJumps, followed, jumpButton, settled, still, wheelUp } from "./thread-follow-helpers.js";
 
 /**
  * 회의록 모드 (#273 stages ②, ③ and ④) in desktop Chromium with a fake microphone (`--use-fake-device-for-media-stream`: a
@@ -317,27 +318,51 @@ test("start → the live panel (SSE, never polled) → a question while recordin
     await new Promise((r) => setTimeout(r, 800));
     await route.continue();
   });
+  await countJumps(d);
   await d.goto(`/c/${id}`);
   const box2 = d.getByLabel("메시지 입력");
   await box2.fill("초안 그대로");
   await expect(d.getByTestId("meeting-side")).toBeVisible();
   await expect(box2).toHaveValue("초안 그대로");
-  // A question in the finished meeting is answered (the general thread's auto-follow is chat.spec.ts's — and #279's),
-  // then stopped. The minutes' card above and the answer are there to see.
+  // A question in the finished meeting is answered, then stopped. The minutes' card above and the answer are there to
+  // see: the user scrolls up to the card with the wheel (#279: only the user's own moves stop the following) and comes
+  // back down with "↓ 맨 아래로".
   await sendMessage(d, "/long 400");
   const long = d.getByTestId("assistant").last();
   await expect(long).toContainText("단어120", { timeout: 20_000 });
   const card = d.getByTestId("artifact-card").last();
-  await card.scrollIntoViewIfNeeded();
+  const cardShown = () =>
+    card.evaluate((el) => {
+      const t = document.querySelector('[data-testid="thread"]')!.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      return r.bottom > t.top && r.top < t.bottom;
+    });
+  for (let i = 0; i < 20 && !(await cardShown()); i++) {
+    await wheelUp(d, 300);
+    await still(d);
+  }
   await expect(card).toBeInViewport();
-  await long.scrollIntoViewIfNeeded();
+  // Scrolled away from the end (the card was not in view by itself): back down by the button.
+  if (await jumpButton(d).isVisible()) await jumpButton(d).click();
   await expect(long).toBeInViewport();
   await d.getByRole("button", { name: "■ 중지" }).click();
   await expect(long).toHaveAttribute("data-status", "stopped");
+  await settled(d, id);
+  // A long answer to its end beside the panel (#279 spec v2 C2e): ①–④ on its own answer.
+  await followed(
+    d,
+    () => id,
+    async () => {
+      await box2.fill("/long 150");
+      await box2.press("Enter");
+    },
+    { ref: "send", words: true },
+  );
   await direct.close();
 
   // At 390 px from the start: the list folded, the bar, the notice and the composer shown — and a question works.
   await page.setViewportSize({ width: 390, height: 844 });
+  await countJumps(page);
   await page.goto(`/c/${id}`);
   const narrow = page.getByTestId("meeting-panel");
   await expect(narrow.getByTestId("meeting-status")).toHaveText("완료");
@@ -352,6 +377,18 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   expect(n.said).toBe(n.returned);
   await narrow.getByTestId("meeting-fold").click();
   await expect(narrow.getByTestId("meeting-line").first()).toContainText("[00:00]");
+  // A long answer to its end below the panel (#279 spec v2 C2e): ①–④ on its own answer.
+  await settled(page, id);
+  const box3 = page.getByLabel("메시지 입력");
+  await followed(
+    page,
+    () => id,
+    async () => {
+      await box3.fill("/long 150");
+      await box3.press("Enter");
+    },
+    { ref: "send", words: true },
+  );
 });
 
 test("실시간 번역 (#287): chosen at the start, under each confirmed line, hidden by choice, changed while it records", async ({
