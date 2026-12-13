@@ -1215,12 +1215,12 @@ describe("threadBox: the piece watched — below the browser's anchor — found 
   it("a bubble replaced by its message (a key shared), then by the list's message: its place still measured; no key shared: gone", () => {
     const c = column([
       { h: 500, key: "a1" },
-      { h: 900, key: "send-1" },
+      { h: 900, key: "tag-1" },
     ]);
     c.scrollTo(450);
     const mark = c.box.mark()!;
     expect(mark()).toBe(50);
-    c.replace(1, "m2 send-1"); // the server's answer: its message, and the send's key
+    c.replace(1, "m2 tag-1"); // the server's answer: its message, and the send's tag
     c.scrollTo(150); // the user moved 300 px up meanwhile
     expect(mark()).toBe(350);
     c.replace(1, "m2"); // the list read again

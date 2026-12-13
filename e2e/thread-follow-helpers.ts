@@ -57,6 +57,7 @@ type Watched = {
   words: number[];
   unknown: { t: number; gap: number; bubbleIn: boolean; retryIn: boolean } | null;
   since: number | null;
+  keyInPage: boolean;
 };
 
 /**
@@ -65,7 +66,10 @@ type Watched = {
  * animation callback, taken again by an observer of its own (created after the page's, so it is told after the page's
  * follower moved) in a frame where sizes changed, and counted at the next frame as the frame painted. `begin` sets what
  * one request is measured on — its moments are noted as they happen (the Enter, the click, the POST, the answer's
- * insertion and its completion); `placeStart`/`placeEnd` follow one message's place on screen (C3·C4).
+ * insertion and its completion). The reading place (C3·C4): `placeArm` before a move — the place is then taken at the
+ * end of that move (the first `scrollend` after the user's last input) and followed in every frame from there, each
+ * frame's deviation and word kept; `placeResult(n)` judges the frames up to and including the first one showing `n`
+ * more words; `placeNow`/`placeStop` follow it from now until the frame painted last has been counted.
  */
 export async function instrument(page: Page) {
   await page.addInitScript(() => {
@@ -99,17 +103,40 @@ export async function instrument(page: Page) {
       word: number;
       unknown: { bubbleIn: boolean; retryIn: boolean } | null;
       place: number | null;
+      placeWord: number;
+    };
+    type Place = {
+      /** Armed: waiting for the move to end; on: followed from its end. */
+      mode: "armed" | "on";
+      /** The answer whose words count (null until the first answer not shown when armed). */
+      answerId: string | null;
+      before: Set<string>;
+      el: Element | null;
+      top: number;
+      word0: number;
+      startedAt: number;
+      /** Each counted frame since: the answer's last word shown, the place's distance from where it was (px). */
+      frames: [number, number][];
+      /** Resolves once the frame painted when it was asked for has been counted. */
+      stop: null | ((max: number) => void);
     };
     const S = {
       jumps: [] as number[],
       posts: [] as [number, string][],
       threads: [] as number[],
       watch: null as Watch | null,
-      place: null as null | { el: Element; top: number; max: number },
+      place: null as Place | null,
+      /** When the user last gave an input (a key, the wheel, a touch, a mouse button, a drag). */
+      lastInputAt: Number.NEGATIVE_INFINITY,
+      /** S1: a send's key (`newKey`: `k-…`, an Idempotency-Key header's value) was ever in a piece's `data-key`. */
+      keyInPage: false,
       // Placeholders, set below.
       begin: (() => {}) as (spec: Record<string, unknown>) => void,
-      placeStart: (() => 0) as (answerId: string | null) => number,
-      placeEnd: () => null as number | null,
+      placeArm: (() => {}) as (answerId: string | null) => void,
+      placeNow: () => {},
+      placeMode: () => null as string | null,
+      placeResult: (() => null) as (n: number) => unknown,
+      placeStop: () => Promise.resolve(null) as Promise<number | null>,
       result: () => null as unknown,
     };
     (window as unknown as { __follow: typeof S }).__follow = S;
@@ -142,13 +169,45 @@ export async function instrument(page: Page) {
     let ro: ResizeObserver | null = null;
     /** This frame's record, until the next frame counts it. */
     let pending: Frame | null = null;
+    /** The answer a reading place counts the words of: the one named, or the first not shown when it was armed. */
+    const placeAnswer = (p: Place) => {
+      if (p.answerId) return document.getElementById(p.answerId);
+      const a = [...document.querySelectorAll('[data-testid="assistant"]')].find(
+        (el) => el.id && !p.before.has(el.id),
+      );
+      if (a) p.answerId = a.id;
+      return a ?? null;
+    };
+    /** From here: the message shown at the thread's top, where it is, the words its answer shows. */
+    const startPlace = (p: Place) => {
+      const tb = thread?.getBoundingClientRect();
+      const el = tb
+        ? ([...thread!.querySelectorAll(".msg")].find((m) => m.getBoundingClientRect().bottom > tb.top + 4) ??
+          null)
+        : null;
+      const a = placeAnswer(p);
+      p.el = el;
+      p.top = el ? el.getBoundingClientRect().top : 0;
+      p.word0 = a ? lastWordIn(a) : 0;
+      p.frames = [];
+      p.mode = "on";
+      p.startedAt = now();
+    };
+    /** A move ended: the first end after the user's last input is where the reading place starts (again). */
+    const onScrollEnd = () => {
+      const p = S.place;
+      if (!p || p.stop) return;
+      if (p.mode === "armed" || p.startedAt < S.lastInputAt) startPlace(p);
+    };
     const attach = () => {
       const t = document.querySelector('[data-testid="thread"]');
       if (t === thread) return;
+      thread?.removeEventListener("scrollend", onScrollEnd);
       thread = t;
       ro?.disconnect();
       ro = null;
       if (!t) return;
+      t.addEventListener("scrollend", onScrollEnd);
       S.threads.push(now());
       // Made after the page's own observer of the thread: in every frame it is told after the page's follower moved.
       ro = new ResizeObserver(() => {
@@ -186,6 +245,27 @@ export async function instrument(page: Page) {
       attach();
       moments();
     }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
+    // The user's inputs, whatever they are on (a move of theirs ends after the last one).
+    const input = () => {
+      S.lastInputAt = now();
+    };
+    for (const type of [
+      "keydown",
+      "wheel",
+      "touchstart",
+      "touchmove",
+      "touchend",
+      "pointerdown",
+      "pointerup",
+    ])
+      document.addEventListener(type, input, { capture: true, passive: true });
+    document.addEventListener(
+      "pointermove",
+      (e) => {
+        if ((e as PointerEvent).buttons) input();
+      },
+      { capture: true, passive: true },
+    );
     // The user's own moments: the Enter in the composer, a click (보내기, or what `begin` names).
     document.addEventListener(
       "keydown",
@@ -208,10 +288,12 @@ export async function instrument(page: Page) {
           w.t0 = now();
         if (w.ref === "click" && w.selector && el.closest(w.selector)) {
           w.t0 = now();
-          // ② from the words the answer showed at the click.
-          const a = answerOf(w);
-          const base = a ? lastWordIn(a) : 0;
-          w.words = w.wordsAfter.map((n) => base + n);
+          // ② counted from the words the answer showed at the click — only when asked so (`wordsAfter`).
+          if (w.wordsAfter.length) {
+            const a = answerOf(w);
+            const base = a ? lastWordIn(a) : 0;
+            w.words = w.wordsAfter.map((n) => base + n);
+          }
         }
       },
       { capture: true },
@@ -236,7 +318,10 @@ export async function instrument(page: Page) {
         word: 0,
         unknown: null,
         place: null,
+        placeWord: 0,
       };
+      if ([...th.querySelectorAll("[data-key]")].some((el) => keysOf(el).some((k) => k.startsWith("k-"))))
+        S.keyInPage = true;
       const w = S.watch;
       if (w) {
         const b = bubbleOf(w);
@@ -255,12 +340,24 @@ export async function instrument(page: Page) {
         }
       }
       const p = S.place;
-      if (p) f.place = p.el.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
+      if (p?.mode === "on") {
+        f.place = p.el?.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
+        const a = placeAnswer(p);
+        f.placeWord = a ? lastWordIn(a) : 0;
+      }
       return f;
     };
     /** A frame as painted. */
     const count = (f: Frame) => {
-      if (S.place && f.place !== null) S.place.max = Math.max(S.place.max, f.place);
+      const p = S.place;
+      // Only frames taken since the place was (re)taken: one taken before measured against the place before.
+      if (p?.mode === "on" && f.place !== null && f.t >= p.startedAt) {
+        p.frames.push([f.placeWord, f.place]);
+        if (p.stop) {
+          p.stop(Math.max(0, ...p.frames.map(([, d]) => d)));
+          S.place = null;
+        }
+      }
       const w = S.watch;
       if (!w) return;
       w.frames++;
@@ -327,23 +424,44 @@ export async function instrument(page: Page) {
         jumps: w.t0 === null ? -1 : S.jumps.filter((at) => at >= (w.t0 as number)).length,
         /** ms since the reference moment, now (① is decided once it is past 500). */
         since: w.t0 === null ? null : now() - w.t0,
+        keyInPage: S.keyInPage,
       };
     };
-    S.placeStart = (answerId) => {
-      const a = answerId ? document.getElementById(answerId) : null;
-      if (!thread) return 0;
-      const tb = thread.getBoundingClientRect();
-      const el = [...thread.querySelectorAll(".msg")].find(
-        (m) => m.getBoundingClientRect().bottom > tb.top + 4,
-      );
-      S.place = el ? { el, top: el.getBoundingClientRect().top, max: 0 } : null;
-      return a ? lastWordIn(a) : 0;
+    S.placeArm = (answerId) => {
+      S.place = {
+        mode: "armed",
+        answerId,
+        before: new Set(
+          [...document.querySelectorAll('[data-testid="assistant"]')].map((a) => a.id).filter(Boolean),
+        ),
+        el: null,
+        top: 0,
+        word0: 0,
+        startedAt: Number.NEGATIVE_INFINITY,
+        frames: [],
+        stop: null,
+      };
     };
-    S.placeEnd = () => {
+    S.placeNow = () => {
+      S.placeArm(null);
+      startPlace(S.place!);
+    };
+    S.placeMode = () => S.place?.mode ?? null;
+    S.placeResult = (n) => {
       const p = S.place;
-      S.place = null;
-      return p ? p.max : null;
+      if (p?.mode !== "on") return null;
+      const target = p.word0 + n;
+      const i = p.frames.findIndex(([word]) => word >= target);
+      if (i < 0) return null;
+      const upto = p.frames.slice(0, i + 1);
+      return { max: Math.max(0, ...upto.map(([, d]) => d)), word0: p.word0, target, frames: upto.length };
     };
+    S.placeStop = () =>
+      new Promise((resolve) => {
+        const p = S.place;
+        if (p?.mode !== "on") return resolve(null);
+        p.stop = resolve;
+      });
   });
 }
 
@@ -455,6 +573,10 @@ export async function followed(
   const w = (await readWatch(page))!;
   test.info().annotations.push({ type: "turn", description: JSON.stringify(w) });
   expect(w.t0, "the reference moment").not.toBeNull();
+  // S1: no send's key (a request header's value) in the page, in any frame so far.
+  expect(w.keyInPage, "a send's key in a data-key").toBe(false);
+  // ② on every word asked for (counted from the click when `wordsAfter`): none ever dropped from the list.
+  expect(w.words.length, "② the words measured").toBe(o.wordsAfter?.length || o.words?.length || 0);
   expect(
     w.first,
     "① ≤ 80 px with the request (or the answer) in view, ms after the reference moment",
@@ -471,24 +593,51 @@ export async function followed(
   return w;
 }
 
+type Probe = {
+  placeArm: (answerId: string | null) => void;
+  placeNow: () => void;
+  placeMode: () => string | null;
+  placeResult: (n: number) => { max: number; word0: number; target: number; frames: number } | null;
+  placeStop: () => Promise<number | null>;
+};
 /**
- * C3·C4: the place on screen of the message shown at the thread's top, followed in every frame until `end` (its largest
- * move, px); `word`: the last word `answerId`'s answer showed at that moment (0 when there is none yet).
+ * C3·C4b: the reading place after a move — armed before it (an input of the user's, or a click that has the page move
+ * the thread). `over(n)`: the largest move (px) of the message shown at the thread's top, from the frame where the move
+ * ended (the first `scrollend` after the user's last input) through the first frame showing `n` more words of `answerId`
+ * (none: the first answer not shown yet when armed), every frame between them included — all counted in the page.
  */
-export async function placeStart(page: Page, answerId: string | null = null) {
-  const word = await page.evaluate(
-    (a) =>
-      (window as unknown as { __follow: { placeStart: (a: string | null) => number } }).__follow.placeStart(
-        a,
-      ),
-    answerId,
-  );
+export async function readingPlace(page: Page, answerId: string | null = null) {
+  await page.evaluate((a) => (window as unknown as { __follow: Probe }).__follow.placeArm(a), answerId);
   return {
-    word,
-    end: () =>
-      page.evaluate(() =>
-        (window as unknown as { __follow: { placeEnd: () => number | null } }).__follow.placeEnd(),
-      ),
+    over: async (n: number) => {
+      await expect
+        .poll(() => page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMode()), {
+          message: "the move never ended (no scrollend after the last input)",
+        })
+        .toBe("on");
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              (k) => (window as unknown as { __follow: Probe }).__follow.placeResult(k) !== null,
+              n,
+            ),
+          { timeout: 20_000, message: `${n} more words never shown` },
+        )
+        .toBe(true);
+      return (await page.evaluate(
+        (k) => (window as unknown as { __follow: Probe }).__follow.placeResult(k),
+        n,
+      ))!;
+    },
+  };
+}
+
+/** C4a: the reading place from now — `end()` once the frame painted last has been counted (its largest move, px). */
+export async function placeStart(page: Page) {
+  await page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeNow());
+  return {
+    end: () => page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeStop()),
   };
 }
 
@@ -577,18 +726,22 @@ export async function pageUp(page: Page) {
 }
 
 /**
- * C3 once the user is up there, the reading place followed since `place` (started before the answer could move it):
- * the 50 words after the place was taken come with its largest move ≤ 2 px, the button shown; back by the button, the
- * answer followed again — ①–④ from the click, ② at 50 and 100 words after the last one shown at the click.
+ * C3 once the user is up there: from the end of their scroll through 50 more words, the reading place's largest move
+ * ≤ 2 px (`readingPlace`, armed before the scroll), the button shown; back by the button, the answer followed again —
+ * ①–④ from the click, ② at 50 and 100 words after the last one shown at the click.
  */
 export async function readUpThenBack(
   page: Page,
   id: string,
   reply: Locator,
-  place: Awaited<ReturnType<typeof placeStart>>,
+  place: Awaited<ReturnType<typeof readingPlace>>,
 ) {
-  await expect(reply).toContainText(`단어${place.word + 50}`, { timeout: 20_000 });
-  expect(await place.end(), "reading place's largest move over 50 words (px)").toBeLessThanOrEqual(2);
+  const r = await place.over(50);
+  test.info().annotations.push({ type: "reading place", description: JSON.stringify(r) });
+  expect(
+    r.max,
+    "reading place's largest move from the end of the scroll through 50 more words (px)",
+  ).toBeLessThanOrEqual(2);
   await expect(jumpButton(page)).toBeVisible();
   await followed(
     page,

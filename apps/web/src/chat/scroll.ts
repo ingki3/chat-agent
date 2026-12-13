@@ -483,7 +483,10 @@ const browserSurroundings = (): Surroundings => ({
   clock: browserClock,
 });
 
-/** What the thread's pieces are known by (`data-key`): a message's id; a bubble on its way, its send's key (and id). */
+/**
+ * What the thread's pieces are known by (`data-key`): a message's id; a bubble on its way and its message, the send's
+ * tag (`sendTagOfKey`, a hash — never the send's key, which is a request header's value).
+ */
 const keysOf = (el: Element) => (el.getAttribute("data-key") ?? "").split(" ").filter(Boolean);
 
 /**

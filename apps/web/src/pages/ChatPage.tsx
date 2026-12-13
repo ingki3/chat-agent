@@ -1096,19 +1096,21 @@ const UserMessage = memo(function UserMessage({
   canEdit,
   onEdit,
   pending,
-  sendKey,
+  sendTag,
 }: {
   m: Message;
   canEdit: boolean;
   onEdit: (messageId: string, text: string) => Promise<void>;
   /** #308: the send's answer, shown until the list has it. */
   pending?: "sent";
-  /** …and its send's key: the bubble it replaced is found again by it (#279 `threadBox`). */
-  sendKey?: string;
+  /** …and its send's tag (`sendTagOfKey`): the bubble it replaced is found again by it (#279 `threadBox`). */
+  sendTag?: string | null;
 }) {
   const text = textOf(publicParts(m.parts));
-  // What the thread's follower finds this message by when React replaces its element (#279).
-  const keys = sendKey ? `${m.id} ${sendKey}` : m.id;
+  // What the thread's follower finds this message by when React replaces its element (#279): its id, and the send's
+  // tag — never the send's key itself (a request header's value, never in the page).
+  const tag = m.sendTag ?? sendTag;
+  const keys = tag ? `${m.id} ${tag}` : m.id;
   const [editing, setEditing] = useState<string | null>(null);
   // Keyboard users keep their place: cancelling returns to "✎ 수정", sending moves on to the composer.
   const editButton = useRef<HTMLButtonElement>(null);
@@ -1211,13 +1213,14 @@ const noEdit = async () => {};
  */
 function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boolean; onRetry: () => void }) {
   if (e.confirmed)
-    return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" sendKey={e.key} />;
+    return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" sendTag={e.tag} />;
   return (
     <div
       className={`msg user pending ${e.state}`}
       data-testid="user-message"
       data-pending={e.state}
-      data-key={e.key}
+      // The send's tag, as its message in the list carries it (#279): never its key.
+      data-key={e.tag ?? undefined}
     >
       <div className="bubble">{e.text}</div>
       {e.attachments.length > 0 && (

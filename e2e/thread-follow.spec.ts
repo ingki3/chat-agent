@@ -11,6 +11,7 @@ import {
   pageUp,
   placeStart,
   post,
+  readingPlace,
   readUpThenBack,
   readWatch,
   refocus,
@@ -133,13 +134,15 @@ test("C2c: 전송 확인을 못 한 요청 — 그 순간에도 맨 아래, 이�
   expect(lost.jumps).toBe(0);
   const retry = unknown.getByRole("button", { name: "다시 보내기" });
   await expect(retry).toBeInViewport();
-  // Measured again from the click itself.
-  await followed(
+  // Measured again from the click itself — ② at both words of its answer.
+  const retried = await followed(
     page,
     () => c.id,
     () => retry.click(),
     { ref: "click", selector: '[data-testid="send-unknown"] button', text, words: WORDS },
   );
+  expect(retried.words, "② the retry's words").toEqual(WORDS);
+  for (const n of WORDS) expect(retried.at[n], `② the retry's 단어${n}`).toBeDefined();
 });
 
 test("C2d: 답 마무리 중 누른 Enter — 실제로 자동 전송된 때부터 (#141)", async ({ page, baseURL }) => {
@@ -336,6 +339,8 @@ for (const { input, project } of C3_INPUTS)
       if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
       else await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
       const replyId = when === "growing" ? await reply.getAttribute("id") : null;
+      // The reading place: taken where the user's scroll ends (before the held send goes and its answer comes).
+      const place = await readingPlace(page, replyId);
       const top0 = await scrollTop(page);
       if (input === "wheel") await wheelUp(page, 600);
       else if (input === "touch") await touchUp(page, 600);
@@ -348,8 +353,6 @@ for (const { input, project } of C3_INPUTS)
         await still(page);
       }
       expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
-      // The reading place, from here — before the held send goes and its answer comes.
-      const place = await placeStart(page, replyId);
       go();
       await readUpThenBack(page, c.id, reply, place);
     });
@@ -516,16 +519,20 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
   await send(page, "/long 200");
   const reply = page.getByTestId("assistant").nth(1);
   await expect(reply).toContainText("단어10", { timeout: 15_000 });
+  // The reading place: taken where the jump's smooth scroll ends, followed through 50 more words.
+  const place = await readingPlace(page, await reply.getAttribute("id"));
   if (isMobile) await warn.tap();
   else await warn.click();
   // The first uncited paragraph, focused and brought into view (CitationNote's jump, a smooth scroll).
   const mark = cited.getByTestId("citation-missing").first();
   await expect(mark).toBeFocused();
   await expect(mark).toBeInViewport();
-  await still(page);
-  const place = await placeStart(page, await reply.getAttribute("id"));
-  await expect(reply).toContainText(`단어${place.word + 50}`, { timeout: 20_000 });
-  expect(await place.end(), "the shown place's largest move over 50 words (px)").toBeLessThanOrEqual(2);
+  const r = await place.over(50);
+  test.info().annotations.push({ type: "reading place", description: JSON.stringify(r) });
+  expect(
+    r.max,
+    "the shown place's largest move from the jump's end through 50 more words (px)",
+  ).toBeLessThanOrEqual(2);
   await expect(mark).toBeInViewport();
   await runEnded(page.request, id);
 });
