@@ -132,6 +132,7 @@ import {
   MEETING_LIVE_SAMPLE_HEADER,
   MEETING_LIVE_SEQ_HEADER,
   LiveFrameResponse,
+  FILE_LIMITS,
   MEETING_SHA_HEADER,
   MeetingAdmin,
   MeetingsState,
@@ -865,6 +866,13 @@ export function newKey(): string {
   return `k-${crypto.randomUUID()}`;
 }
 
+/**
+ * The conversation file limit (#340, FR-4.6), said the same way in all three places — the composer's check before an
+ * upload, the server's refusal (`too_many_files`) and the 📎 button: files the agent made take places too, and what to
+ * do when they are all taken.
+ */
+export const TOO_MANY_FILES_TEXT = `한 대화의 파일은 ${FILE_LIMITS.perConversation}개까지예요(에이전트가 만든 파일 포함). 다 차면 새 대화에서 이어서 해 주세요.`;
+
 const MESSAGES: Record<string, string> = {
   invalid_share_target: "가족 계정에게만 공유할 수 있어요.",
   share_boundary_not_found: "고른 메시지를 이 대화에서 찾지 못했어요.",
@@ -906,7 +914,7 @@ const MESSAGES: Record<string, string> = {
   backup_disk_full: "디스크가 가득 차서 백업하지 못했어요.",
   shutting_down: "서버가 다시 시작하는 중이에요. 잠시 뒤에 다시 시도하세요.",
   file_too_large: "파일이 너무 커요. 한 파일에 50MB까지 올릴 수 있어요.",
-  too_many_files: "한 대화에 파일은 20개까지 올릴 수 있어요.",
+  too_many_files: TOO_MANY_FILES_TEXT,
   file_type_unsupported:
     "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG만 올릴 수 있어요.",
   file_type_mismatch: "파일 내용이 확장자와 달라요. 원래 형식 그대로 올려 주세요.",

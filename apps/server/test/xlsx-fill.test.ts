@@ -10,6 +10,7 @@ import type JSZipType from "jszip";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CSRF_HEADER,
+  DOC_TOO_MANY_FILES_HINT,
   XLSX_FILL_HINTS,
   XLSX_FILL_LIMITS,
   cellRef,
@@ -1214,6 +1215,8 @@ describe("C2 · C10 · C13 through the run and the service", () => {
     expect(await svc.fill(scope, { fileId: up.id, sheets: [block("sheet-1", "AB2", [[1]])] })).toEqual({
       ok: false,
       code: "doc_too_many_files",
+      // The same fixed words as doc_create's (#340).
+      hint: DOC_TOO_MANY_FILES_HINT,
     });
   });
 

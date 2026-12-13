@@ -983,6 +983,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       { log: app.log, onReplaced: () => storedRescrub.cleanup(), ...opts.extract },
     );
     app.decorate("fileExtracts", fileExtracts);
+    // A file the agent made (#340) is read like an upload once it is stored — documents, python outputs, transcripts,
+    // media: one callback for every maker (`FileStore.addGenerated`).
+    fileStore.onGenerated((row) => fileExtracts.enqueue(row.id));
     // PDF pages of web_fetch (#234): the same extractor and sandbox, without OCR (a scan has no text to read).
     const noOcr = (): OcrCapability => ({ available: false, reason: "not used for web pages" });
     const webPdf = extractorPdfReader(
@@ -1053,7 +1056,6 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
               return k ? openRouterClient({ apiKey: k.key, ...mediaFetch }) : undefined;
             },
       },
-      extract: (id) => fileExtracts.enqueue(id),
     });
     app.addHook("preClose", async () => audio.close());
     // youtube_audio_fetch (#191): offered once `pnpm youtube:install` ran, with ffmpeg and SKILL_PYTHON. Its only
@@ -1601,6 +1603,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       new RuntimeScheduleHandler({
         store: scheduleStore,
         conversations: app.conversations!,
+        files: fileStore,
         runs: runManager,
         notifications: () => app.notifications,
         sharedResult: (r) => notifyResultSubscribers(sharing, app.notifications, r),

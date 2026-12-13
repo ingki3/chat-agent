@@ -2787,3 +2787,51 @@ print JSON::PP->new->encode(\\@out);
     );
   },
 );
+
+describe("python_run: a leading BOM (#340)", () => {
+  it("C9 · a BOM the code wrote stays (csv, txt, md — the bytes as written), none is added; a BOM alone, two BOMs, markup after one and bad UTF-8 are not text", async () => {
+    const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+    const wrote: Record<string, Buffer> = {
+      "bom.csv": Buffer.concat([BOM, Buffer.from("이름,금액\r\n김철수,1000\r\n")]),
+      "bom.txt": Buffer.concat([BOM, Buffer.from("경비 메모\n")]),
+      "bom.md": Buffer.concat([BOM, Buffer.from("# 요약\n")]),
+      "plain.csv": Buffer.from("a,b\n1,2\n"),
+      "only.csv": BOM,
+      "twice.csv": Buffer.concat([BOM, BOM, Buffer.from("a,b\n")]),
+      "markup.md": Buffer.concat([BOM, Buffer.from("<html><body>x</body></html>\n")]),
+      "bad.txt": Buffer.concat([BOM, Buffer.from([0xc3, 0x28])]),
+    };
+    const s = scripted((job) => {
+      for (const [name, b] of Object.entries(wrote)) fs.writeFileSync(path.join(job.workdir, name), b);
+      return report();
+    });
+    const t = await start({ runner: s.runner });
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const r = await t.send(t.f.cookies.owner, c.id, "/python sum");
+    const out = outputOf(r).output as {
+      files: { fileId: string; name: string }[];
+      skipped: { name: string; reason: string }[];
+    };
+    expect(out.files.map((x) => x.name)).toEqual(["bom.csv", "bom.md", "bom.txt", "plain.csv"]);
+    for (const x of out.files) {
+      const want = wrote[x.name]!;
+      const dl = await t.download(t.f.cookies.owner, x.fileId);
+      expect(dl.statusCode, x.name).toBe(200);
+      expect(dl.rawPayload.equals(want), x.name).toBe(true);
+      expect(t.app.files!.get(x.fileId)!.sha256, x.name).toBe(
+        crypto.createHash("sha256").update(want).digest("hex"),
+      );
+    }
+    expect([...out.skipped].sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+      { name: "bad.txt", reason: "not_text" },
+      { name: "markup.md", reason: "not_text" },
+      { name: "only.csv", reason: "not_text" },
+      { name: "twice.csv", reason: "not_text" },
+    ]);
+  });
+
+  it('C9 · the description says a CSV for Excel is written with encoding="utf-8-sig" (its BOM stays)', () => {
+    expect(PYTHON_RUN_TOOL.description).toContain('encoding="utf-8-sig"');
+    expect(PYTHON_RUN_TOOL.description).toContain("keeps a leading BOM");
+  });
+});

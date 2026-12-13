@@ -86,7 +86,9 @@ const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const ERROR_TYPE = /^[A-Za-z_][A-Za-z0-9_.]{0,99}$/;
 const OUTPUT_KINDS: ReadonlySet<string> = new Set(PYTHON_OUTPUT_KINDS);
 const MAX_DEPTH = 3;
-const UTF8 = new TextDecoder("utf-8", { fatal: true });
+/** Valid UTF-8 only; a leading BOM stays in the text (#340), so a stored output keeps the bytes the code wrote. */
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const BOM = "\uFEFF";
 
 /** At most `n` code points of `t` from the start (`end`: from the end). */
 function cut(t: string, n: number, end = false): { text: string; cut: boolean } {
@@ -512,7 +514,8 @@ export function writeInputCopy(fd: number, dest: string, bytes: number, sha256: 
 /**
  * The new or changed text files of the working folder, in name order — read through a no-follow open, a plain
  * file with one link only (a hard link could be someone else's file), at most `outputBytes`, valid UTF-8 without
- * NUL. Hidden entries (`.tmp` …) are not looked at; an input copy left as it was is not an output.
+ * NUL, with at most one leading BOM — kept in the text (#340). Hidden entries (`.tmp` …) are not looked at; an input
+ * copy left as it was is not an output.
  */
 export function collectOutputs(
   workdir: string,
@@ -607,7 +610,9 @@ function readOutput(
       skip(rel, "not_text");
       return undefined;
     }
-    if (!text || text.includes("\0")) {
+    // Empty — a BOM alone is no text — or NUL, or more than one leading BOM (#340): the content check that follows
+    // looks past one BOM only, so a second one could hide markup from it.
+    if (!text || text === BOM || text.startsWith(BOM + BOM) || text.includes("\0")) {
       skip(rel, "not_text");
       return undefined;
     }

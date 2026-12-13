@@ -1,7 +1,14 @@
-import { publicParts, type MessagePart, type RunChoice, type ScheduleRunCode } from "@agentlee/shared";
+import {
+  FILE_LIMITS,
+  publicParts,
+  type MessagePart,
+  type RunChoice,
+  type ScheduleRunCode,
+} from "@agentlee/shared";
 import { RunAccessDenied, type RunAccess } from "../connections/access.js";
 import { RUNTIME_LABEL } from "../connections/store.js";
 import type { ConversationStore, MessageRow } from "../conversations/store.js";
+import type { FileStore } from "../files/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import type { PublishInput } from "../notifications/compose.js";
 import type { RuntimeRegistry } from "../runtime/adapter.js";
@@ -92,6 +99,11 @@ export const replyText = (m: MessageRow | undefined) =>
 export type RuntimeScheduleHandlerDeps = {
   store: ScheduleStore;
   conversations: ConversationStore;
+  /**
+   * The conversations' files (#22): a result conversation whose places are all taken (#340 — uploads and made files
+   * alike, `FILE_LIMITS.perConversation`) gets no more runs (`conversationFor`).
+   */
+  files: Pick<FileStore, "placesTaken">;
   runs: RunManager;
   /** Late-bound: the notification service is made after the engine (app.ts). */
   notifications: () => Publisher | undefined;
@@ -133,15 +145,31 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
   }
 
   /**
-   * The schedule's result conversation: the stored one while it is still the owner's schedule conversation,
-   * otherwise a new one (first run, or the owner deleted it) — found or made in one transaction.
+   * The schedule's result conversation: the stored one while it is still the owner's schedule conversation with a free
+   * file place, otherwise a new one — first run, the owner deleted it, or (#340) its places are all taken. A full one
+   * stays as it is (its messages, files and shares); the runs go on in the new one, which has none of the earlier
+   * results as context. Found or made in one transaction — the one place this is decided (a run's start, and a result
+   * saved without an attempt).
+   *
+   * `attempt`: the attempt asking (a run's start). An attempt already recorded keeps its own conversation even when
+   * it is full by now (#340 review 1: the same attempt asked again after its first call took the last place) — its
+   * conversation run is begun once per attempt, in that conversation; the switch is decided for a new attempt only.
    */
-  conversationFor(row: ScheduleRow): string {
-    const { store, conversations } = this.deps;
+  conversationFor(row: ScheduleRow, attempt?: { runId: string; attempt: number }): string {
+    const { store, conversations, files } = this.deps;
     return store.transaction(() => {
       const s = store.byId(row.id) ?? row;
-      const c = s.conversation_id ? conversations.get(s.conversation_id) : undefined;
-      if (c && c.ownerId === s.owner_id && c.kind === "schedule") return c.id;
+      const ours = (id: string | null | undefined) => {
+        const c = id ? conversations.get(id) : undefined;
+        return c && c.ownerId === s.owner_id && c.kind === "schedule" ? c : undefined;
+      };
+      const recorded = attempt
+        ? store.attempts(attempt.runId).find((a) => a.attempt === attempt.attempt)
+        : undefined;
+      const same = ours(recorded?.conversation_id);
+      if (same) return same.id;
+      const c = ours(s.conversation_id);
+      if (c && files.placesTaken(c.id) < FILE_LIMITS.perConversation) return c.id;
       const made = conversations.create(s.owner_id, {
         title: s.name,
         kind: "schedule",
@@ -156,7 +184,7 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
     const { store, conversations, runs } = this.deps;
     const row = store.byId(ctx.scheduleId);
     if (!row || row.owner_id !== ctx.ownerId) return { ok: false, code: "handler_error" };
-    const conversationId = this.conversationFor(row);
+    const conversationId = this.conversationFor(row, { runId: ctx.runId, attempt: ctx.attempt });
     // The schedule's runtime·model·effort, checked for its owner as an explicit choice of a run (403 → not_allowed):
     // a schedule never runs with more than its creator may use now.
     const choice: RunChoice = { runtime: row.runtime, ...scheduleRequest(row) };

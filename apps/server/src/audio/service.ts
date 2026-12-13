@@ -84,8 +84,6 @@ export type AudioServiceOptions = {
   watchMs?: number;
   /** Tests only: replaces the working-folder measurement. */
   measure?: typeof folderUsage;
-  /** Reads the stored transcript's text in the background (#48), so `file_read` has it at once. */
-  extract?: (fileId: string) => void;
   slots?: { total: number; perUser: number };
 };
 
@@ -533,7 +531,8 @@ export class AudioTranscriber {
           }
         },
       });
-      this.opts.extract?.(row.id);
+      // Its text is read in the background like every made file's (#340, `FileStore.onGenerated`), so `file_read`
+      // has it at once.
       return {
         fileId: row.id,
         name: row.name,

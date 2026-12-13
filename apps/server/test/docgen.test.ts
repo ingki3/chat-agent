@@ -9,6 +9,7 @@ import {
   CSRF_HEADER,
   DOC_CODES,
   DOC_HWP_HINT,
+  DOC_TOO_MANY_FILES_HINT,
   DOC_UNSUPPORTED_TEXT_HINT,
   DOC_LIMITS,
   FILE_KINDS,
@@ -634,7 +635,12 @@ describe("guards: limits, pictures, secrets, validation (#49)", () => {
     for (let i = 0; i < FILE_LIMITS.perConversation - 1; i++)
       await upload(f.cookies.owner, c.id, `${i}.txt`, Buffer.from("x"));
     expect((await create(svc, scope, {})).ok).toBe(true);
-    expect(await create(svc, scope, {})).toEqual({ ok: false, code: "doc_too_many_files" });
+    // With fixed words on what to tell the user (#340): made files take places like uploads.
+    expect(await create(svc, scope, {})).toEqual({
+      ok: false,
+      code: "doc_too_many_files",
+      hint: DOC_TOO_MANY_FILES_HINT,
+    });
     expect(app.files!.count(c.id)).toBe(FILE_LIMITS.perConversation);
   });
 
