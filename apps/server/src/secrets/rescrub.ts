@@ -28,16 +28,16 @@ import {
   scrubKnown,
 } from "./known.js";
 import {
-  columnSpec,
   finalHits,
   jsonHolds,
-  keptStructure,
-  scrubArrayForJson,
-  scrubForJson,
+  REPLACED_COLUMNS,
+  replacementOf,
   SEGMENT_NUMBERS,
-  SEGMENT_SPEC,
   storedJson,
+  storedOrReplaced,
   storedParts,
+  storedSegments,
+  type ReplacedColumn,
 } from "./serialized.js";
 
 /**
@@ -130,18 +130,17 @@ export const RESCRUB_TABLES: readonly Table[] = (() => {
   return [...byTable].map(([table, columns]) => ({ table, columns, ...DERIVED[table] }));
 })();
 
-const LOCATOR = "file_segments.locator";
+const LOCATOR = "file_segments.locator" as const;
 
 /**
- * #297: a run event's data as it is stored — `data`, the stored `before` masked by value, kept only with its structure
- * (`keptStructure`: its body text only, `StreamEvent`) and checked as JSON text (field by field). Null: it cannot be —
- * the event is left out (PR #346 r3, the user's decision: a replay goes on with the others; no stand-in event, which a
- * page would apply and so change what it shows).
+ * #297: a run event's data as it is stored — `data`, the stored `before` masked by value (as one run's stream), through
+ * the one function a new event is stored through too (`storedJson` with its column, `RunManager.emit` — PR #346 r5):
+ * kept only with its structure (its body text only, `StreamEvent`) and checked as JSON text (field by field). Null: it
+ * cannot be — the event is left out, new or stored (PR #346 r3, the user's decision: a replay goes on with the others;
+ * no stand-in event, which a page would apply and so change what it shows).
  */
 function eventAsStored(before: unknown, data: unknown, registry: KnownSecrets): string | null {
-  const spec = columnSpec("run_events.data");
-  if (!keptStructure(before, data, spec)) return null;
-  const fin = scrubForJson(data, { registry, spec });
+  const fin = storedJson(before, { column: "run_events.data", after: data, registry });
   return fin.ok ? JSON.stringify(fin.value) : null;
 }
 
@@ -157,8 +156,8 @@ function researchLost(
 ): string[] {
   const out: string[] = [];
   for (const { rowid, set } of changes) {
-    const planGone = Object.hasOwn(set, "plan") && set.plan === null;
-    const stateGone = Object.hasOwn(set, "state") && set.state === NEUTRAL["research_jobs.state"];
+    const planGone = Object.hasOwn(set, "plan") && set.plan === replacementOf("research_jobs.plan");
+    const stateGone = Object.hasOwn(set, "state") && set.state === replacementOf("research_jobs.state");
     if (!planGone && !stateGone) continue;
     const row = sql.prepare("select id, status from research_jobs where rowid = ?").get(rowid) as
       { id: string; status: string } | undefined;
@@ -249,34 +248,20 @@ const CHUNK = 200;
 const tick = () => new Promise<void>((r) => setImmediate(r));
 
 /**
- * #297 (the user's decision, 2026-12-13): what a stored value becomes when it cannot be masked in place — a text the
- * mask, an artifact version unreadable, a message's parts one masked text part, and a structured column an empty or
- * neutral value of its own form (here, by column; `{}` otherwise).
+ * #297 (the user's decision, 2026-12-13): what a stored value becomes when not even its masked form is clean — a text
+ * the mask, an artifact version unreadable, and a structured column its approved replacement: secrets/serialized.ts
+ * `replacementOf`, the one table its new writes take it from too (PR #346 r5 — a message's parts one masked text part,
+ * a unit's locator no place `{}`, read as the existing no-location path by files/text.ts `placeOf`).
  */
-const NEUTRAL: Record<string, string | null> = {
-  "finance_results.evidence": "{}",
-  "citations.locator": null,
-  "research_jobs.plan": null,
-  "research_jobs.state": "{}",
-  "compose_jobs.timeline_json": "{}",
-  "file_segments.locator": "{}",
-};
-const PARTS_NEUTRAL = JSON.stringify([{ type: "text", text: KNOWN_PLACEHOLDER }]);
-
 function neutralOf(kind: RescrubKind, column: string | undefined): string | null {
   if (kind === "text") return KNOWN_PLACEHOLDER;
   if (kind === "content") return REDACTED_CONTENT;
-  if (kind === "parts") return PARTS_NEUTRAL;
-  return column !== undefined && Object.hasOwn(NEUTRAL, column) ? NEUTRAL[column]! : "{}";
+  if (kind === "parts") return replacementOf("messages.parts");
+  return isReplaced(column) ? replacementOf(column) : "{}";
 }
 
-/**
- * The neutral value a stored value may become (PR #346 r3, the user's decision: forms the readers already take — a
- * unit's locator no place, `{}`, read as the existing no-location path by files/text.ts `placeOf`).
- */
-function neutralsOf(_v: string, kind: RescrubKind, column: string | undefined): (string | null)[] {
-  return [neutralOf(kind, column)];
-}
+const isReplaced = (column: string | undefined): column is ReplacedColumn =>
+  column !== undefined && (REPLACED_COLUMNS as readonly string[]).includes(column);
 
 /** Whether a value as it is stored still holds a known value (the final string — #297). */
 function storedHolds(v: string | null, kind: RescrubKind, registry: KnownSecrets): boolean {
@@ -302,23 +287,22 @@ function rescrubValue(
     try {
       const parsed = JSON.parse(v) as unknown;
       // Masked by value with its structure kept (PR #346 r1 P1-1: keys as they are, the column's schema), then checked
-      // as stored; a value that cannot keep both is replaced by the column's neutral value.
-      const fin =
-        kind === "parts" && Array.isArray(parsed)
-          ? storedParts(parsed as MessagePart[], { registry })
-          : storedJson(parsed, { registry, ...(column === undefined ? {} : { column }) });
-      next = !fin.ok
-        ? (neutralsOf(v, kind, column).find((n) => !storedHolds(n, kind, registry)) ??
-          neutralOf(kind, column))
-        : fin.value === parsed
-          ? v
-          : JSON.stringify(fin.value);
+      // as stored; a value that cannot keep both: the column's approved replacement — through the very functions its new
+      // writes store through (PR #346 r5: `storedParts`, `storedOrReplaced`), so the two never differ.
+      if (kind === "parts" && Array.isArray(parsed)) {
+        const fin = storedParts(parsed as MessagePart[], { registry });
+        next = !fin.ok ? neutralOf(kind, column) : fin.value === parsed ? v : JSON.stringify(fin.value);
+      } else if (isReplaced(column)) next = storedOrReplaced(column, parsed, { registry, text: v });
+      else {
+        const fin = storedJson(parsed, { registry });
+        next = !fin.ok ? neutralOf(kind, column) : fin.value === parsed ? v : JSON.stringify(fin.value);
+      }
     } catch {
       next = scrubKnown(v, { registry });
     }
   if (!storedHolds(next, kind, registry)) return { value: next, fixed: true };
-  const neutral = neutralsOf(v, kind, column).find((n) => !storedHolds(n, kind, registry));
-  return neutral === undefined ? { value: v, fixed: false } : { value: neutral, fixed: true };
+  const neutral = neutralOf(kind, column);
+  return storedHolds(neutral, kind, registry) ? { value: v, fixed: false } : { value: neutral, fixed: true };
 }
 
 export type RescrubOptions = {
@@ -580,7 +564,7 @@ export class StoredRescrub {
         unfixed += locators.filter((l) => l && !l.fixed).length;
         const locatorOf = (i: number) => {
           const l = locators[i];
-          return l?.fixed ? (l.value ?? NEUTRAL[LOCATOR]!) : rows[i]!.locator;
+          return l?.fixed ? (l.value ?? replacementOf(LOCATOR)!) : rows[i]!.locator;
         };
         // A file with a unit cut for display is not scrubbed in place (the cut part is not there): it is extracted
         // again from its original bytes (`FileExtracts.reextractCut`, called when the secret was registered).
@@ -708,22 +692,16 @@ export class StoredRescrub {
               )
               .get(meetingId) as { v: number } | undefined
           )?.v ?? 0);
-      // #297: each row's final result first (masked words, then checked as stored — `meetings/service.ts`
-      // `remaskedSegments`), and only from it whether the row, its version and the clean-up mark change.
+      // #297: each row's final result first (masked words, then checked as stored — `storedSegments`, as
+      // `meetings/service.ts` stores them), and only from it whether the row, its version and the clean-up mark change.
       rows.forEach((r, k) => {
         const next = parsed[k]!.map((x) => {
           const text = clean[i++]!;
           return typeof x.text === "string" ? { ...x, text } : x;
         });
         if (r.segments === null) return;
-        const fin = hit
-          ? scrubArrayForJson(
-              next,
-              (x) => (x.text === KNOWN_PLACEHOLDER ? x : { ...x, text: KNOWN_PLACEHOLDER }),
-              { registry: this.registry, serverNumbers: SEGMENT_NUMBERS, spec: SEGMENT_SPEC },
-            )
-          : { ok: true as const, value: next };
-        const json = JSON.stringify(fin.ok ? fin.value : []);
+        // PR #346 r5: through the one function every new write of them stores through too (`storedSegments`).
+        const json = JSON.stringify(hit ? storedSegments(next, this.registry) : next);
         if (json === r.segments) return;
         sql
           .prepare(`update meeting_pieces set segments = ?, version = ? where id = ?`)

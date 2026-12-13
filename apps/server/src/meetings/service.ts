@@ -49,11 +49,10 @@ import {
 import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
 import {
   jsonHolds,
-  scrubArrayForJson,
   SECRET_BLOCKED,
   SecretBlocked,
   SEGMENT_NUMBERS,
-  SEGMENT_SPEC,
+  storedSegments,
 } from "../secrets/serialized.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
@@ -2092,39 +2091,24 @@ export class MeetingService {
   }
 
   /**
-   * #297: a piece's segments as they will be stored — their JSON text checked whole (secrets/serialized.ts): a value
-   * only that text holds is masked in the words it came from; a segment it still touches keeps its times and speaker,
-   * its words the mask alone. Not clean even so: the write is refused (`SecretBlocked` — the step's own failure path).
+   * #297 (PR #346 r5): a piece's segments as they will be stored — every write here (new segments, their words, the
+   * speakers, the held words) and the re-mask alike, through the one function the rescrub stores them through too
+   * (secrets/serialized.ts `storedSegments`): a segment a value touches keeps its times and speaker, its words the mask
+   * alone; not clean even so, the column's approved replacement — no segments (logged with its fixed code). Never
+   * refused: a meeting never stops on it.
    */
-  private safeSegments(segs: Segment[]): Segment[] {
-    const r = this.checkedSegments(segs);
-    if (r.ok) return r.value;
-    logEvent(this.o.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
-    throw new SecretBlocked();
-  }
-
-  /** The masking (`remask`, the rescrub) of stored segments: as `safeSegments`, and none at all when not even that. */
-  private remaskedSegments(segs: Segment[]): Segment[] {
-    const r = this.checkedSegments(segs);
-    return r.ok ? r.value : [];
-  }
-
-  private checkedSegments(segs: Segment[]) {
-    return scrubArrayForJson(
-      segs,
-      (x) => (x.text === KNOWN_PLACEHOLDER ? x : { ...x, text: KNOWN_PLACEHOLDER }),
-      // A chance match of a numeric secret in a segment's times or speaker number (the server's) is not counted.
-      { registry: this.o.registry ?? knownSecrets, serverNumbers: SEGMENT_NUMBERS, spec: SEGMENT_SPEC },
-    );
+  private storedSegs(segs: Segment[]): Segment[] {
+    const out = storedSegments(segs, this.o.registry ?? knownSecrets);
+    if (segs.length && !out.length)
+      logEvent(this.o.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
+    return out;
   }
 
   /**
    * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
-   * the transcript's). Stored words only grow. `lenient` (the meeting's end or stop — PR #346 r2: a write refused there
-   * would hold the meeting back for good): a row the words cannot be added to safely keeps its stored words, without
-   * them (logged), instead of refusing the write.
+   * the transcript's). Stored words only grow — as every write of them, through `storedSegs` (never refused).
    */
-  private appendWords(writes: readonly Write[], v: number, t: number, lenient = false): void {
+  private appendWords(writes: readonly Write[], v: number, t: number): void {
     const byRow = new Map<string, Write[]>();
     for (const w of writes) byRow.set(w.rowId, [...(byRow.get(w.rowId) ?? []), w]);
     for (const [rowId, ws] of byRow) {
@@ -2132,18 +2116,9 @@ export class MeetingService {
       if (!r?.segments) continue;
       const segs = r.segments.map((x) => ({ ...x }));
       for (const w of ws) if (segs[w.index]) segs[w.index]!.text += w.text;
-      let safe: Segment[];
-      if (lenient) {
-        const c = this.checkedSegments(segs);
-        if (!c.ok) {
-          logEvent(this.o.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
-          continue;
-        }
-        safe = c.value;
-      } else safe = this.safeSegments(segs);
       this.o.db
         .update(meetingPieces)
-        .set({ segments: safe, version: v, updatedAt: t })
+        .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, rowId))
         .run();
     }
@@ -2151,8 +2126,7 @@ export class MeetingService {
 
   /**
    * Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). Never
-   * refused (PR #346 r2: the end and the stop must go through): a row masked in place that cannot be stored safely
-   * gets the rescrub's value (`remaskedSegments`), held words that cannot be added are left out.
+   * refused (PR #346 r2: the end and the stop must go through): every row as `storedSegs` stores it (PR #346 r5).
    */
   private flushHeld(meetingId: string): void {
     // Memory is left as it is: the caller forgets the held words once this transaction committed (review r5).
@@ -2174,12 +2148,12 @@ export class MeetingService {
       setImmediate(() => this.o.cleanup?.());
       this.o.db
         .update(meetingPieces)
-        .set({ segments: this.remaskedSegments(segs), version: v, updatedAt: t })
+        .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, p.id))
         .run();
     }
     const r = maskStream(whole.held, [], true);
-    this.appendWords(r.writes, v, t, true);
+    this.appendWords(r.writes, v, t);
   }
 
   /**
@@ -2211,7 +2185,7 @@ export class MeetingService {
         const finals = rows.map((p) => {
           if (!p.segments) return p.segments;
           const segs = p.segments.map((x) => ({ ...x, text: r.stored[k++]! }));
-          return hit ? this.remaskedSegments(segs) : segs;
+          return hit ? this.storedSegs(segs) : segs;
         });
         const differs = rows.map(
           (p, i) => !!p.segments && JSON.stringify(finals[i]) !== JSON.stringify(p.segments),
@@ -2953,7 +2927,7 @@ export class MeetingService {
           if (!changed) continue;
           this.o.db
             .update(meetingPieces)
-            .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
+            .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
             .where(eq(meetingPieces.id, r.id))
             .run();
         }
@@ -3763,7 +3737,7 @@ export class MeetingService {
         const v = this.bump(meetingId);
         this.o.db
           .update(meetingPieces)
-          .set({ ...set, segments: this.safeSegments([...own, ...fresh]), version: v, updatedAt: t })
+          .set({ ...set, segments: this.storedSegs([...own, ...fresh]), version: v, updatedAt: t })
           .where(eq(meetingPieces.id, row.id))
           .run();
         this.appendWords(r.writes, v, t);
@@ -3863,7 +3837,7 @@ export class MeetingService {
             v ??= this.bump(meetingId);
             this.o.db
               .update(meetingPieces)
-              .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
+              .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
               .where(eq(meetingPieces.id, r.id))
               .run();
           }

@@ -43,13 +43,29 @@ export { SETTLE_ROUNDS };
 export const SECRET_BLOCKED = "secret_blocked";
 
 /**
+ * #297 (PR #346 r4, r5): the one rule of a fixed body — one the server makes of its own constants only (a refusal, a
+ * fixed error answer): never masked (a masked fixed code is no fixed code), only its text checked as it goes; holding a
+ * registered value, its empty form — nothing at all.
+ */
+export function fixedText(text: string, registry: KnownSecrets = knownSecrets): string {
+  return finalHits(text, registry).length ? "" : text;
+}
+
+/**
  * #297 (PR #346 r4): the body of an answer refused for a known value — the one maker of it (the HTTP hook's own refusal
- * and a route's, the research start): the fixed `{"error":"secret_blocked"}`, or nothing at all when that very text
- * holds a registered value (never the fixed body masked again).
+ * and a route's, the research start): the fixed `{"error":"secret_blocked"}`, or nothing at all (`fixedText`).
  */
 export function blockedBody(registry: KnownSecrets = knownSecrets): string {
-  const body = JSON.stringify({ error: SECRET_BLOCKED });
-  return finalHits(body, registry).length ? "" : body;
+  return fixedText(JSON.stringify({ error: SECRET_BLOCKED }), registry);
+}
+
+/**
+ * #297 (PR #346 r5): the same refusal as an MCP tool result (sent with `isError`) — the fixed `{ error: "secret_blocked" }`,
+ * or its empty form `{}` when that text holds a registered value: `blockedBody`'s text, never masked again.
+ */
+export function blockedResult(registry: KnownSecrets = knownSecrets): Record<string, string> {
+  const body = blockedBody(registry);
+  return body ? (JSON.parse(body) as Record<string, string>) : {};
 }
 
 /** A write refused because a known value could not be taken out of what it would store (`SECRET_BLOCKED`). */
@@ -415,6 +431,22 @@ export const PART_SPEC: ColumnSpec = { schema: PART, free: PART_FREE };
 /** A meeting segment's own spec (one item of `meeting_pieces.segments`). */
 export const SEGMENT_SPEC: ColumnSpec = { schema: SEGMENT, free: SEGMENT_FREE };
 
+/** An error answer — an HTTP error body, an MCP error result: an object whose `error` is a code (a string). */
+export const isErrorAnswer = (v: unknown): v is { error: string } =>
+  isRecord(v) && typeof v.error === "string";
+
+/**
+ * #297 (PR #346 r5): what an error answer's masking may change — everything in it but its `error`, the server's fixed
+ * code (a hint, a detail, a job's view are its body text). A code a value would change is never masked: the answer is
+ * refused instead, and the refusal is a fixed body of its own (`blockedBody`, `blockedResult`).
+ */
+export const ERROR_ANSWER: ColumnSpec = {
+  free: (v) =>
+    isRecord(v)
+      ? Object.fromEntries(Object.keys(v).flatMap((k) => (k === "error" ? [] : [[k, "any" as const]])))
+      : undefined,
+};
+
 /**
  * The number fields of a meeting's stored segments the server made (the times, the speaker number): a numeric secret's
  * chance match in one is not counted (`contentHits`).
@@ -489,16 +521,17 @@ export function scrubForJson<T>(value: T, opts: CheckOptions = {}): JsonCheck<T>
 
 /**
  * #297 (PR #346 r1 P1-1, r2): a structured column's value as it is stored — masked value by value (`scrubKnownDeep`
- * with its keys kept), the result held to the column's structure (`keptStructure`, `columnSpec`: only its body text may
- * have changed, its schema still accepts it), then its JSON text checked (`scrubForJson`). `{ ok: false }`: the caller
- * writes the column's approved replacement, or refuses the write.
+ * with its keys kept; `after`: the writer's own masked form of it, a file unit's locator with its sheet name capped
+ * too), the result held to the column's structure (`keptStructure`, `columnSpec`: only its body text may have changed,
+ * its schema still accepts it), then its JSON text checked (`scrubForJson`). `{ ok: false }`: the caller writes the
+ * column's approved replacement (`storedOrReplaced`), refuses the write, or leaves the event out.
  */
 export function storedJson<T>(
   value: T,
-  opts: CheckOptions & { column?: string; tail?: boolean } = {},
+  opts: CheckOptions & { column?: string; tail?: boolean; after?: T } = {},
 ): JsonCheck<T> {
   const registry = opts.registry ?? knownSecrets;
-  if (!registry.matcher()) return { ok: true, value };
+  if (!registry.matcher()) return { ok: true, value: opts.after ?? value };
   const spec = opts.spec ?? (opts.column === undefined ? {} : columnSpec(opts.column));
   const check = {
     registry,
@@ -514,11 +547,14 @@ export function storedJson<T>(
   if (json === undefined) return { ok: true, value };
   // The value as it will be read back (its JSON form): what is masked, compared and checked.
   const plain = JSON.parse(json) as unknown;
-  const masked = scrubKnownDeep(plain, {
-    registry,
-    keys: false,
-    ...(opts.tail === undefined ? {} : { tail: opts.tail }),
-  });
+  const masked =
+    opts.after !== undefined
+      ? (JSON.parse(JSON.stringify(opts.after)) as unknown)
+      : scrubKnownDeep(plain, {
+          registry,
+          keys: false,
+          ...(opts.tail === undefined ? {} : { tail: opts.tail }),
+        });
   if (masked === plain) return scrubForJson(value, check);
   if (!keptStructure(plain, masked, spec)) return { ok: false };
   return scrubForJson(masked as T, check);
@@ -534,13 +570,75 @@ export function jsonForStore(
   return JSON.stringify(r.value);
 }
 
-/** A nullable JSON column's text as it is stored (`storedJson`) — its neutral value (null) when it cannot be made safe. */
-export function jsonOrNull(
+/** A message part's approved replacement (spec v5 table, the user's decision): one masked text part, for that part. */
+export const replacementPart = (): MessagePart => ({ type: "text", text: KNOWN_PLACEHOLDER });
+
+/** A meeting segment's approved replacement (spec v5 table): its words masked — its times, speaker and language kept. */
+export const replacementSegment = <S extends { text?: unknown }>(s: S): S =>
+  s.text === KNOWN_PLACEHOLDER ? s : { ...s, text: KNOWN_PLACEHOLDER };
+
+/**
+ * #297 (spec v5 table — the user's decision; PR #346 r5): each structured column's approved replacement as stored — what
+ * a value that cannot be masked in place becomes. The one table a new write and the re-mask (secrets/rescrub.ts) both
+ * take it from, so the two never differ. A message's parts and a piece's segments first replace only the part or
+ * segment a value touches (`replacementPart`, `replacementSegment`): this is their whole value when not even that is
+ * clean. A run event has none — it is left out (`storedJson` with its column), new or stored. A new write that would
+ * keep nothing of what it was — a research plan or checkpoint, a composition's timeline, a message's parts past their
+ * parts' replacement — is refused instead (`jsonForStore`, `SecretBlocked`: spec C6); a row already stored gets it.
+ */
+const REPLACEMENT = {
+  "messages.parts": JSON.stringify([replacementPart()]),
+  "meeting_pieces.segments": "[]",
+  "citations.locator": null,
+  "file_segments.locator": "{}",
+  "research_jobs.plan": null,
+  "research_jobs.state": "{}",
+  "compose_jobs.timeline_json": "{}",
+  "finance_results.evidence": "{}",
+} as const satisfies Record<string, string | null>;
+
+/** A structured column with an approved replacement (every JSON column but `run_events.data`). */
+export type ReplacedColumn = keyof typeof REPLACEMENT;
+export const REPLACED_COLUMNS = Object.keys(REPLACEMENT) as readonly ReplacedColumn[];
+
+/** A column's approved replacement as stored (`REPLACEMENT`). */
+export function replacementOf(column: ReplacedColumn): string | null {
+  return REPLACEMENT[column];
+}
+
+/**
+ * #297 (PR #346 r5): a structured column's text as stored — masked in place with its structure kept (`storedJson`;
+ * `after`: the writer's own masked form), else the column's approved replacement (`replacementOf`). The one function a
+ * new write of a column that takes its replacement (a citation's locator, an extracted unit's locator) and the re-mask
+ * of every such column store through. `text`: the value's stored text, given back as it is when nothing changed.
+ */
+export function storedOrReplaced(
+  column: ReplacedColumn,
   value: unknown,
-  opts: CheckOptions & { column?: string; tail?: boolean } = {},
+  opts: { after?: unknown; registry?: KnownSecrets; tail?: boolean; text?: string } = {},
 ): string | null {
-  const r = storedJson(value, opts);
-  return r.ok ? JSON.stringify(r.value) : null;
+  const { text, ...rest } = opts;
+  const r = storedJson(value, { ...rest, column });
+  if (!r.ok) return replacementOf(column);
+  return text !== undefined && r.value === value ? text : JSON.stringify(r.value);
+}
+
+/**
+ * #297 (PR #346 r5): a piece's segments as stored (`meeting_pieces.segments`) — every write of them and the re-mask
+ * alike: their JSON text checked whole; a value only that text holds masked in the words it came from; a segment it
+ * still touches replaced (`replacementSegment`); not clean even so, the column's replacement: no segments. Never refused.
+ * A chance match of a numeric secret in a segment's times or speaker number (the server's) is not counted.
+ */
+export function storedSegments<S extends { text?: unknown }>(
+  segs: readonly S[],
+  registry: KnownSecrets = knownSecrets,
+): S[] {
+  const r = scrubArrayForJson(segs, replacementSegment, {
+    registry,
+    serverNumbers: SEGMENT_NUMBERS,
+    spec: SEGMENT_SPEC,
+  });
+  return r.ok ? r.value : (JSON.parse(replacementOf("meeting_pieces.segments")!) as S[]);
 }
 
 /** The items of a JSON array whose serialized text a known value (not a server number's chance match) touches. */
@@ -607,16 +705,21 @@ export function scrubArrayForJson<T>(
 
 /**
  * An MCP tool result's value as the model gets it (#297, C3 — success, error, hint and `echo_time` alike): masked
- * value by value, then checked as the JSON text it becomes. Undefined: it cannot be sent (the package sends the fixed
- * error instead, `McpHost.finalize`).
+ * value by value, then checked as the JSON text it becomes; an error result's code is never masked (PR #346 r5,
+ * `ERROR_ANSWER`). Undefined: it cannot be sent (the package sends the host's refusal instead, `blockedResult`).
  */
-export function toolResultFinal(value: unknown, registry: KnownSecrets = knownSecrets): unknown {
+export function toolResultFinal(
+  value: unknown,
+  opts: { isError?: boolean; registry?: KnownSecrets } = {},
+): unknown {
+  const registry = opts.registry ?? knownSecrets;
+  if (opts.isError && isErrorAnswer(value)) {
+    const r = storedJson(value, { spec: ERROR_ANSWER, tail: false, registry });
+    return r.ok ? r.value : undefined;
+  }
   const checked = scrubForJson(scrubKnownDeep(value, { tail: false, registry }), { registry });
   return checked.ok ? checked.value : undefined;
 }
-
-/** A message's parts' approved replacement for one part (#297 user decision): one masked text part. */
-const placeholderPart = (): MessagePart => ({ type: "text", text: KNOWN_PLACEHOLDER });
 
 /**
  * A message's parts as they will be stored (`messages.parts`): masked value by value (`scrubParts`, keys kept — with
@@ -636,14 +739,14 @@ export function storedParts(
     masked === parts
       ? parts
       : masked.map((p, k) =>
-          p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : placeholderPart(),
+          p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : replacementPart(),
         );
   const json = JSON.stringify(kept);
   const masks = opts.cache
     ? opts.cache.grownMasks("parts", json, registry, false)
     : finalHits(json, registry);
   if (!masks.length) return { ok: true, value: kept };
-  return scrubArrayForJson(kept, placeholderPart, { registry, spec: PART_SPEC });
+  return scrubArrayForJson(kept, replacementPart, { registry, spec: PART_SPEC });
 }
 
 /**

@@ -69,9 +69,20 @@ export type McpHost = {
   runTool?(name: string, input: Record<string, unknown>, scope: ToolScope): Promise<SkillResult>;
   /**
    * #297: every result's value as it is sent — success, error, hint, `echo_time` — made safe as the JSON text it becomes
-   * (the host's check of the final serialized string); undefined: it cannot be sent (a fixed error goes instead).
+   * (the host's check of the final serialized string; an error's code is never masked); undefined: it cannot be sent
+   * (the host's refusal goes instead, `blocked`).
    */
-  finalize?(value: unknown): unknown;
+  finalize?(value: unknown, isError: boolean): unknown;
+  /**
+   * #297 (PR #346 r5): what goes in place of a result `finalize` refused, as an error — the host's one refusal (the fixed
+   * `{ error: "secret_blocked" }`, or `{}` when that very text holds a known value: never masked again). Default `{}`.
+   */
+  blocked?(): unknown;
+  /**
+   * #297 (PR #346 r5): this endpoint's own fixed refusals of a request (not found, a wrong host, no token…) as they go —
+   * never masked: the text, or "" when it holds a known value. Default: as it is.
+   */
+  fixedText?(text: string): string;
 };
 
 /** Tool names this server offers (adapters list them as allowed; runtimes see `mcp__agentlee__<name>`). */
@@ -105,16 +116,14 @@ const text = (value: unknown, isError = false) => ({
 });
 
 /**
- * A result as it is sent (#297): through the host's `finalize` first; one it refuses goes as the fixed error
- * `secret_blocked` (itself checked), and an empty object when not even that may go.
+ * A result as it is sent (#297): through the host's `finalize` first; one it refuses goes as the host's refusal
+ * (`blocked`: the fixed error, or `{}` — PR #346 r5: a fixed body is never masked again), an error.
  */
 function resultOf(host: McpHost) {
   return (value: unknown, isError = false) => {
     if (!host.finalize) return text(value, isError);
-    const v = host.finalize(value);
-    if (v !== undefined) return text(v, isError);
-    const blocked = host.finalize({ error: "secret_blocked" });
-    return text(blocked ?? {}, true);
+    const v = host.finalize(value, isError);
+    return v === undefined ? text(host.blocked?.() ?? {}, true) : text(v, isError);
   };
 }
 
@@ -186,9 +195,16 @@ function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-function deny(res: http.ServerResponse, status: number, error: string, extra: Record<string, string> = {}) {
+function deny(
+  host: McpHost,
+  res: http.ServerResponse,
+  status: number,
+  error: string,
+  extra: Record<string, string> = {},
+) {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...extra });
-  res.end(JSON.stringify({ error }));
+  const body = JSON.stringify({ error });
+  res.end(host.fixedText ? host.fixedText(body) : body);
 }
 
 function readBody(req: http.IncomingMessage): Promise<Buffer | undefined> {
@@ -217,28 +233,28 @@ export function createMcpHandler(host: McpHost, port: () => number) {
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (url.pathname !== MCP_PATH) return deny(res, 404, "not_found");
+      if (url.pathname !== MCP_PATH) return deny(host, res, 404, "not_found");
       // Only a client on this machine that addressed us directly (not a web page via a rebinding hostname).
       const hostHeader = req.headers.host ?? "";
       const m = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(hostHeader);
       if (!m || !LOOPBACK_HOSTS.has(m[1]!.toLowerCase()) || Number(m[2]) !== port())
-        return deny(res, 403, "forbidden_host");
-      if (req.headers.origin !== undefined) return deny(res, 403, "forbidden_origin");
-      if (req.method !== "POST") return deny(res, 405, "method_not_allowed", { allow: "POST" });
+        return deny(host, res, 403, "forbidden_host");
+      if (req.headers.origin !== undefined) return deny(host, res, 403, "forbidden_origin");
+      if (req.method !== "POST") return deny(host, res, 405, "method_not_allowed", { allow: "POST" });
 
       const auth = req.headers.authorization;
       const token =
         typeof auth === "string" && /^Bearer [A-Za-z0-9_-]+$/.test(auth) ? auth.slice(7) : undefined;
       const scope = token ? host.authenticate(token) : undefined;
-      if (!token || !scope) return deny(res, 401, "unauthorized", { "www-authenticate": "Bearer" });
+      if (!token || !scope) return deny(host, res, 401, "unauthorized", { "www-authenticate": "Bearer" });
 
       const raw = await readBody(req);
-      if (!raw) return deny(res, 413, "too_large");
+      if (!raw) return deny(host, res, 413, "too_large");
       let body: unknown;
       try {
         body = JSON.parse(raw.toString("utf8"));
       } catch {
-        return deny(res, 400, "invalid_json");
+        return deny(host, res, 400, "invalid_json");
       }
 
       const server = serverFor(host, token, scope);
@@ -251,7 +267,7 @@ export function createMcpHandler(host: McpHost, port: () => number) {
       await server.connect(transport);
       await transport.handleRequest(req, res, body);
     } catch {
-      if (!res.headersSent) deny(res, 500, "internal");
+      if (!res.headersSent) deny(host, res, 500, "internal");
       else res.destroy();
     }
   };

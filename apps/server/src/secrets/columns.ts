@@ -241,7 +241,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   // that file's stored text changes — the file rescrub and re-extraction (`forgetCitedTextHashes`, review #123 2차;
   // #297: each locator written again through the column's final check).
   "citations.locator": {
-    write: "CitationStore.citeFile, fork copy, forgetCitedTextHashes (jsonOrNull)",
+    write: "CitationStore.citeFile, fork copy, forgetCitedTextHashes (storedOrReplaced)",
     rescrub: "deep",
   },
   // #186 review 4차: a hash of the cited unit's text and marks — no value to mask; a rescrub changes the unit's text,
@@ -271,7 +271,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "file_extracts.ocr": ENUM,
   "file_extracts.extractor": { exempt: "the extractor's version tag (a server constant)" },
   "file_segments.file_id": ID,
-  "file_segments.locator": { write: "FileExtracts.store (storedLocator)", rescrub: "deep" },
+  "file_segments.locator": { write: "FileExtracts.store (storedLocator: storedOrReplaced)", rescrub: "deep" },
   "file_segments.text": { write: "FileExtracts.store (scrubKnown)", rescrub: "text" },
   "file_segments.marks": {
     exempt: "offsets, boxes, column numbers and cell references the extractor computed (no file text)",
@@ -597,19 +597,22 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
  * JSON text (secrets/serialized.ts): masked value by value with its keys kept, held to its structure (`keptStructure`
  * with `columnSpec`: only the column's body text fields may change, every id, kind, number and reference byte for byte,
  * and its schema still accepts it), then its text checked as stored. The rescrub checks them the same way
- * (`rescrubValue`, with a neutral value per column when a value cannot be masked in place — the readers of each take it).
+ * (`rescrubValue`): a value that cannot be masked in place gets the column's approved replacement (secrets/serialized.ts
+ * `replacementOf`, PR #346 r5) — the very functions below store new writes too, so a new write and the rescrub never
+ * differ; a new write that would keep nothing of what it was (a research plan or checkpoint, a timeline, a message's
+ * parts past their parts' replacement) is refused instead (spec C6). The readers of each take it.
  */
 export const FINAL_JSON_COLUMNS: Record<string, string> = {
   "messages.parts": "ConversationStore.append / updateMessage (storedParts)",
   "run_events.data": "RunManager.emit (storedJson)",
   "meeting_pieces.segments":
-    "MeetingService.safeSegments (every write) / remaskedSegments (remask, rescrub) — times and speaker numbers are the server's (SEGMENT_NUMBERS)",
+    "MeetingService.storedSegs (every write and the remask: storedSegments, never refused — the rescrub's too) — times and speaker numbers are the server's (SEGMENT_NUMBERS)",
   "research_jobs.plan": "ResearchStore.update (jsonForStore)",
   "research_jobs.state": "ResearchStore.create / update (jsonForStore)",
   "citations.locator":
-    "CitationStore.citeFile, fork copy (jsonOrNull); forgetCitedTextHashes (each locator written again on a file's rescrub and re-extraction, jsonOrNull)",
+    "CitationStore.citeFile, fork copy (storedOrReplaced); forgetCitedTextHashes (each locator written again on a file's rescrub and re-extraction, storedOrReplaced)",
   "file_segments.locator":
-    "FileExtracts.store (storedLocator, after the sheet name is capped; no place `{}` when not even that); rescrubFiles — read by files/text.ts placeOf only",
+    "FileExtracts.store (storedLocator: storedOrReplaced, after the sheet name is capped; no place `{}` when not even that — as rescrubFiles) — read by files/text.ts placeOf only",
   "compose_jobs.timeline_json": "ComposeJobs.prepare / recordEnded (jsonForStore)",
-  "finance_results.evidence": "none since #185 (the rescrub checks it, neutral value {})",
+  "finance_results.evidence": "none since #185 (the rescrub checks it, its replacement {})",
 };

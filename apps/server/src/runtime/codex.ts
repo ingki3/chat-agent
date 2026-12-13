@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import Database from "better-sqlite3";
 import { renderPriorContext } from "./context.js";
 import { scrubKnown } from "../secrets/known.js";
-import { scrubForJson } from "../secrets/serialized.js";
+import { fixedText, scrubForJson } from "../secrets/serialized.js";
 import { runIsolated, spawnIsolated, type SpawnIsolatedOptions } from "../isolation/sandbox.js";
 import {
   ExitUnconfirmedError,
@@ -415,10 +415,10 @@ export class Rpc {
           answer.then(
             // The one answer taken is a ChatGPT session's token refresh: a credential for its own process.
             (result) => this.write({ id, result }, true),
-            () => this.write({ id, error: { code: -32000, message: "refused by Agent Lee" } }),
+            () => this.answerError(id, -32000, "refused by Agent Lee"),
           );
         else {
-          this.write({ id, error: { code: -32601, message: "not supported by Agent Lee" } });
+          this.answerError(id, -32601, "not supported by Agent Lee");
           this.handlers.serverRequest(m.method);
         }
       } else if (m.id !== undefined) {
@@ -446,6 +446,15 @@ export class Rpc {
     }
     this.child.stdin.write(line + "\n");
     return true;
+  }
+
+  /**
+   * #297 (PR #346 r5): our own fixed answer to a request of app-server — an error with a fixed message, a fixed body:
+   * never masked, its line checked as it is written (`fixedText`); one holding a known value is not written.
+   */
+  private answerError(id: number | string, code: number, message: string): void {
+    const line = fixedText(JSON.stringify({ id, error: { code, message } }));
+    if (line && !this.exited) this.child.stdin.write(line + "\n");
   }
 
   request(method: string, params: Json, opts: { credential?: boolean } = {}): Promise<Json> {

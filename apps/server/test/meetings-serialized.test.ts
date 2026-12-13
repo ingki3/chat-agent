@@ -361,3 +361,41 @@ describe("translations (C5)", () => {
     ).toEqual([]);
   });
 });
+
+describe("a piece's segments: a new write and the re-mask store the same (PR #346 r5 — the sweep, list (나))", () => {
+  it("a value only the structure between two segments holds: no segments — a stored piece re-masked and a piece written now alike, never refused", async () => {
+    const t = await app({});
+    const m = await create(t, {});
+    const id = m.conversation.id;
+    const segsOf = () =>
+      (
+        t.db.$client
+          .prepare("select seq, segments from meeting_pieces where meeting_id = ? order by seq")
+          .all(id) as {
+          seq: number;
+          segments: string | null;
+        }[]
+      ).map((r) => [r.seq, r.segments] as const);
+    const count = (x: string | null) => (JSON.parse(x ?? "[]") as unknown[]).length;
+    // Two pieces: the second holds the first one's tail and its own words — two segments.
+    await upload(t, m, [1, 2]);
+    const two = segsOf().find(([, x]) => count(x) === 2);
+    expect(two).toBeDefined();
+    // Between the two segments: no segment's words hold it — not even each touched one's words masked.
+    const at = two![1]!.indexOf("},{");
+    const between = two![1]!.slice(at, at + '},{"start":'.length);
+    expect(between).toBe('},{"start":');
+    register(between);
+    await t.app.storedRescrub!.idle();
+    // The stored piece: the column's replacement (secrets/serialized.ts `replacementOf`), no segments; the piece of one
+    // segment as it was.
+    const remasked = segsOf();
+    expect(remasked.find(([seq]) => seq === two![0])![1]).toBe("[]");
+    expect(remasked.filter(([seq]) => seq !== two![0]).every(([, x]) => count(x) === 1)).toBe(true);
+    // A piece written now (its words and the next one's head — two segments): the same, never refused.
+    await upload(t, m, [3]);
+    const fresh = segsOf().filter(([seq]) => !remasked.some(([s]) => s === seq));
+    expect(fresh.length).toBeGreaterThan(0);
+    expect(fresh.map(([, x]) => x)).toEqual(fresh.map(() => "[]"));
+  });
+});

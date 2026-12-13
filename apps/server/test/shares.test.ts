@@ -34,6 +34,7 @@ import { remapParts } from "../src/shares/fork.js";
 import { snippetKey } from "../src/citations/store.js";
 import { citationNote } from "../src/citations/checker.js";
 import { knownSecrets } from "../src/secrets/known.js";
+import { replacementOf } from "../src/secrets/serialized.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -1731,7 +1732,7 @@ describe("fork — remapParts (#52)", () => {
 });
 
 describe("#297: a forked file citation's locator goes through its column's final check (P1-8)", () => {
-  it("the copy's locator holds none of the five forms — each masked in its JSON form, still a locator of the copy's file", async () => {
+  it("the copy's locator holds none of the five forms — each masked in its JSON form, still a locator of the copy's file; one only its structure holds: the column's replacement, as the re-mask stores it (PR #346 r5)", async () => {
     // The background rescrub waits: the original row still holds it when the fork copies it.
     const w = await start({ rescrub: { delayMs: 600_000 } });
     const c = w.app.conversations!.create(w.f.users.owner.id, { title: "보고서" });
@@ -1750,30 +1751,45 @@ describe("#297: a forked file citation's locator goes through its column's final
     const rev = "a".repeat(64);
     const snippet = "첫째 파일의 구절이에요 그대로 인용";
     const rowId = crypto.randomUUID();
+    const pageId = crypto.randomUUID();
+    const pageSnippet = "첫째 파일의 다른 구절이에요";
     const sql = w.db.$client;
-    sql
-      .prepare(
-        `insert into citations (id, run_id, conversation_id, user_id, n, source_id, status, snippet, snippet_key, quote,
-           file_id, locator, unit_hash, complete) values (?, ?, ?, ?, 2, null, 'verified', ?, ?, ?, ?, ?, null, 1)`,
-      )
-      .run(
-        rowId,
-        t1.run.id,
-        c.id,
-        w.f.users.owner.id,
-        snippet,
-        snippetKey(snippet),
-        snippet,
-        f1,
-        JSON.stringify({
-          fileId: f1,
-          fileRevision: rev,
-          kind: "cell_range",
-          sheet: `표 ${raw} 끝`,
-          range: "B2",
-          sheetNo: 2,
-        }),
-      );
+    const insert = sql.prepare(
+      `insert into citations (id, run_id, conversation_id, user_id, n, source_id, status, snippet, snippet_key, quote,
+         file_id, locator, unit_hash, complete) values (?, ?, ?, ?, ?, null, 'verified', ?, ?, ?, ?, ?, null, 1)`,
+    );
+    // A second one whose place only the locator's structure holds once registered (`"page":297}`).
+    insert.run(
+      pageId,
+      t1.run.id,
+      c.id,
+      w.f.users.owner.id,
+      3,
+      pageSnippet,
+      snippetKey(pageSnippet),
+      pageSnippet,
+      f1,
+      JSON.stringify({ fileId: f1, fileRevision: rev, kind: "page", page: 297 }),
+    );
+    insert.run(
+      rowId,
+      t1.run.id,
+      c.id,
+      w.f.users.owner.id,
+      2,
+      snippet,
+      snippetKey(snippet),
+      snippet,
+      f1,
+      JSON.stringify({
+        fileId: f1,
+        fileRevision: rev,
+        kind: "cell_range",
+        sheet: `표 ${raw} 끝`,
+        range: "B2",
+        sheetNo: 2,
+      }),
+    );
     const note = {
       type: "citation_note",
       missing: [],
@@ -1792,6 +1808,19 @@ describe("#297: a forked file citation's locator goes through its column's final
           locator: { fileId: f1, fileRevision: rev, kind: "cell_range", range: "B2" },
           citationId: rowId,
         },
+        {
+          n: 3,
+          status: "verified",
+          sourceId: null,
+          title: "첫째.txt",
+          site: "297쪽",
+          url: null,
+          publishedAt: null,
+          quote: pageSnippet,
+          fileId: f1,
+          locator: { fileId: f1, fileRevision: rev, kind: "page", page: 297 },
+          citationId: pageId,
+        },
       ],
     };
     const parts = w.app.conversations!.messageById(t1.assistant.id)!.parts as object[];
@@ -1807,6 +1836,7 @@ describe("#297: a forked file citation's locator goes through its column's final
       boundaryMessageId: t1.assistant.id,
     });
     for (const [v] of forms) knownSecrets.add(v);
+    knownSecrets.add('"page":297}');
     try {
       expect(
         JSON.stringify(
@@ -1818,9 +1848,11 @@ describe("#297: a forked file citation's locator goes through its column's final
       expect(r.statusCode, r.body).toBe(201);
       const fork = r.json<Fork>().conversation;
       const rows = sql
-        .prepare("select locator from citations where conversation_id = ? and file_id is not null")
+        .prepare("select locator from citations where conversation_id = ? and file_id is not null order by n")
         .all(fork.id) as { locator: string | null }[];
-      expect(rows.length).toBe(1);
+      expect(rows.length).toBe(2);
+      // The place only its structure holds: the column's approved replacement (no place), as the re-mask stores it.
+      expect(rows[1]!.locator).toBe(replacementOf("citations.locator"));
       const stored = rows[0]!.locator!;
       for (const [v] of forms) expect(stored).not.toContain(v);
       expect(stored).not.toContain("SYN297");
@@ -1830,6 +1862,7 @@ describe("#297: a forked file citation's locator goes through its column's final
       expect(loc.fileId).not.toBe(f1);
     } finally {
       for (const [v] of forms) knownSecrets.remove(v);
+      knownSecrets.remove('"page":297}');
     }
   });
 });

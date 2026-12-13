@@ -1,7 +1,16 @@
 import type { FastifyInstance } from "fastify";
 import { logEvent } from "../logging.js";
 import { knownSecrets, scrubKnown, scrubKnownAscii, scrubKnownDeep } from "./known.js";
-import { blockedBody, finalHits, jsonHolds, SECRET_BLOCKED, scrubForJson } from "./serialized.js";
+import {
+  blockedBody,
+  ERROR_ANSWER,
+  finalHits,
+  isErrorAnswer,
+  jsonHolds,
+  SECRET_BLOCKED,
+  scrubForJson,
+  storedJson,
+} from "./serialized.js";
 
 /** Content types whose bodies are text (scrubbed); anything else (PNG, PDF, fonts) is binary and left alone. */
 const TEXTUAL = /json|^text\/|svg|xml|javascript|ecmascript|csv|markdown|x-www-form-urlencoded/i;
@@ -53,8 +62,14 @@ export function registerResponseScrub(app: FastifyInstance): void {
     let json = false;
     if (/json/i.test(type))
       try {
-        // #297: re-serialized, then checked as it goes — a value only its JSON text holds masked field by field.
-        const checked = scrubForJson(scrubKnownDeep(JSON.parse(body) as unknown, { tail: false }));
+        // #297: re-serialized, then checked as it goes — a value only its JSON text holds masked field by field. An
+        // error answer's code is the server's fixed code (PR #346 r5): never masked — a value that would change it
+        // refuses the answer instead (`ERROR_ANSWER`).
+        const parsed = JSON.parse(body) as unknown;
+        const checked =
+          reply.statusCode >= 400 && isErrorAnswer(parsed)
+            ? storedJson(parsed, { spec: ERROR_ANSWER, tail: false })
+            : scrubForJson(scrubKnownDeep(parsed, { tail: false }));
         json = true;
         if (checked.ok) out = JSON.stringify(checked.value);
         else {

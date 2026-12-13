@@ -19,7 +19,7 @@ import { fileExtracts, fileSegments } from "../db/schema.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { knownSecrets, scrubKnownDeep, type KnownSecrets } from "../secrets/known.js";
-import { columnSpec, keptStructure, scrubForJson } from "../secrets/serialized.js";
+import { storedOrReplaced } from "../secrets/serialized.js";
 import {
   capText,
   capUnit,
@@ -784,29 +784,15 @@ export function extractRowsFor(db: Db, fileRows: readonly FileRow[]): Map<string
 }
 
 /**
- * #297: a unit's locator as it is stored — `loc`, the extractor's `raw` masked by value and its sheet name capped:
- * kept only with its structure (PR #346 r1 P1-1, r2: `keptStructure` with the column's spec — only the sheet name may
- * have changed, every place and the kind byte for byte) and checked as JSON text (field by field). Not clean even so,
- * the sheet name (its one text of the file) goes, and last no place: `{}` (the column cannot be empty — PR #346 r3, the
- * user's decision: its one reader, files/text.ts `placeOf`, gives every consumer the existing no-location path).
+ * #297: a unit's locator as it is stored — `loc`, the extractor's `raw` masked by value and its sheet name capped, kept
+ * only with its structure (PR #346 r1 P1-1, r2: only the sheet name may have changed, every place and the kind byte for
+ * byte) and checked as JSON text (field by field); else the column's approved replacement, no place (`{}` — the column
+ * cannot be empty; its one reader, files/text.ts `placeOf`, gives every consumer the existing no-location path). PR #346
+ * r5: the one function the re-mask stores a unit's locator through too (`storedOrReplaced`) — a new extraction never
+ * keeps a part of a locator the re-mask would not (no second try without the sheet name).
  */
 function storedLocator(raw: object, loc: object): string {
-  const spec = columnSpec(LOCATOR_COLUMN);
-  const plain = (o: object) => JSON.parse(JSON.stringify(o)) as Record<string, unknown>;
-  const without = (o: object) => {
-    const x: Record<string, unknown> = { ...o };
-    delete x.sheet;
-    return x;
-  };
-  for (const [before, candidate] of [
-    [raw, loc],
-    [without(raw), without(loc)],
-  ] as const) {
-    if (!keptStructure(plain(before), plain(candidate), spec)) continue;
-    const r = scrubForJson(candidate, { spec });
-    if (r.ok) return JSON.stringify(r.value);
-  }
-  return "{}";
+  return storedOrReplaced(LOCATOR_COLUMN, raw, { after: loc })!;
 }
 
-const LOCATOR_COLUMN = "file_segments.locator";
+const LOCATOR_COLUMN = "file_segments.locator" as const;

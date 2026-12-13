@@ -94,7 +94,7 @@ import type { SkillSwitches } from "./switches.js";
 import type { PythonRuntime } from "./python.js";
 import type { SourceStore } from "../web/sources.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
-import { toolResultFinal } from "../secrets/serialized.js";
+import { blockedResult, fixedText, toolResultFinal } from "../secrets/serialized.js";
 import {
   DUCKDUCKGO_HOSTS,
   duckDuckGoProvider,
@@ -1206,8 +1206,11 @@ export class McpService {
         const u = this.users.byId(id);
         return u?.active ? u.name : undefined;
       },
-      // #297: every result as the JSON text the model gets — success, error, hint and `echo_time` alike.
-      finalize: (value) => toolResultFinal(value),
+      // #297: every result as the JSON text the model gets — success, error, hint and `echo_time` alike; an error's code
+      // never masked. One refused: the one refusal (PR #346 r5), as every fixed body here (`fixedText`).
+      finalize: (value, isError) => toolResultFinal(value, { isError }),
+      blocked: () => blockedResult(),
+      fixedText: (text) => fixedText(text),
       skills: this.skills,
       skillsFor: (userId, scope, tools) => this.skillsFor(userId, scope, tools),
       runSkill: async (name, input, scope) => {
