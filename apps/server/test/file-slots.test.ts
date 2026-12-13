@@ -417,3 +417,66 @@ describe("C6 a made file stored right before a stop is read at the next start", 
     expect(again.app.fileExtracts!.get(row.id)!.characters).toBeGreaterThan(0);
   });
 });
+
+describe("the extraction queue leaves no file pending — a file queued as a drain ends (#340 review 1)", () => {
+  /** Synthetic bytes of kinds without text: the queue settles them at once, without the extractor. */
+  const MP3 = Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00synthetic", "latin1");
+  const MP4 = Buffer.from("\x00\x00\x00\x18ftypisom\x00\x00\x00\x00synthetic", "latin1");
+  async function until(ok: () => boolean, ms = 8000): Promise<void> {
+    const end = Date.now() + ms;
+    while (!ok()) {
+      if (Date.now() > end) throw new Error("timed out");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+  const stateOf = (app: App, id: string) => app.fileExtracts!.get(id)?.status ?? "pending";
+
+  it("a made MP3, then one tick later a made MP4: both settled", async () => {
+    const t = await withFamily();
+    const at = reply(t.app, t.f.users.owner.id);
+    const first = addMade(t.app, at, "mp3", MP3);
+    await Promise.resolve();
+    const second = addMade(t.app, at, "mp4", MP4);
+    const rows = await Promise.all([first, second]);
+    await t.app.fileExtracts!.idle();
+    expect(rows.map((r) => stateOf(t.app, r.id))).toEqual(["failed", "failed"]);
+    expect(t.app.fileExtracts!.get(rows[1].id)).toMatchObject({ code: "extract_unsupported" });
+  });
+
+  it("a made MP3, then one tick later a made TXT — and again with an MD: each one read", async () => {
+    const t = await withFamily();
+    const at = reply(t.app, t.f.users.owner.id);
+    for (const [kind, text] of [
+      ["txt", "경비 메모 — 숙박 480000\n"],
+      ["md", "# 요약\n\n총 경비는 104만 6천 원\n"],
+    ] as const) {
+      const first = addMade(t.app, at, "mp3", MP3);
+      await Promise.resolve();
+      const second = addMade(t.app, at, kind, Buffer.from(text));
+      const [, row] = await Promise.all([first, second]);
+      await t.app.fileExtracts!.idle();
+      expect(stateOf(t.app, row.id), kind).toBe("ok");
+    }
+  });
+
+  it("behind a backup: a made MP3 and an uploaded TXT wait, then are stored — both settled, the upload read", async () => {
+    const t = await withFamily();
+    const owner = t.f.cookies.owner;
+    const at = reply(t.app, t.f.users.owner.id);
+    // The backup's hold of the file-write lock; its waiting writers are watched (the lock's own list, read-only).
+    const waiting = () =>
+      (t.app.fileWrites as unknown as { waitingWriters: unknown[] }).waitingWriters.length;
+    let release!: () => void;
+    const backup = t.app.fileWrites.exclusive(() => new Promise<void>((r) => (release = r)));
+    const made = addMade(t.app, at, "mp3", MP3);
+    const upload = t.uploadRaw(owner, at.conversationId, "메모.txt", "경비 메모\n");
+    await until(() => waiting() === 2);
+    release();
+    await backup;
+    const [row, up] = await Promise.all([made, upload]);
+    expect(up.statusCode, up.body).toBe(201);
+    await t.app.fileExtracts!.idle();
+    expect(t.app.fileExtracts!.get(row.id)).toMatchObject({ status: "failed", code: "extract_unsupported" });
+    expect(stateOf(t.app, up.json<UploadedFile>().id)).toBe("ok");
+  });
+});

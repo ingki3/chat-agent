@@ -554,7 +554,20 @@ export class FileExtracts {
       )
       .run(EXTRACTOR_VERSION, this.now(), fileId);
     if (!this.queue.includes(fileId)) this.queue.push(fileId);
-    this.running ??= this.drain().finally(() => (this.running = undefined));
+    this.start();
+  }
+
+  /**
+   * Drains the queue unless a drain is running. Its end and the release of `running` are one step (#340 review 1): a
+   * file queued after the drain's last look at the queue but before the release saw a drain running and started none
+   * — it is picked up here by a new drain instead of staying `pending` (and `idle()` waits for that one too).
+   */
+  private start(): void {
+    if (this.running || this.closed) return;
+    this.running = this.drain().finally(() => {
+      this.running = undefined;
+      if (this.queue.length) this.start();
+    });
   }
 
   /**

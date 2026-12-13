@@ -150,19 +150,26 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
    * stays as it is (its messages, files and shares); the runs go on in the new one, which has none of the earlier
    * results as context. Found or made in one transaction — the one place this is decided (a run's start, and a result
    * saved without an attempt).
+   *
+   * `attempt`: the attempt asking (a run's start). An attempt already recorded keeps its own conversation even when
+   * it is full by now (#340 review 1: the same attempt asked again after its first call took the last place) — its
+   * conversation run is begun once per attempt, in that conversation; the switch is decided for a new attempt only.
    */
-  conversationFor(row: ScheduleRow): string {
+  conversationFor(row: ScheduleRow, attempt?: { runId: string; attempt: number }): string {
     const { store, conversations, files } = this.deps;
     return store.transaction(() => {
       const s = store.byId(row.id) ?? row;
-      const c = s.conversation_id ? conversations.get(s.conversation_id) : undefined;
-      if (
-        c &&
-        c.ownerId === s.owner_id &&
-        c.kind === "schedule" &&
-        files.placesTaken(c.id) < FILE_LIMITS.perConversation
-      )
-        return c.id;
+      const ours = (id: string | null | undefined) => {
+        const c = id ? conversations.get(id) : undefined;
+        return c && c.ownerId === s.owner_id && c.kind === "schedule" ? c : undefined;
+      };
+      const recorded = attempt
+        ? store.attempts(attempt.runId).find((a) => a.attempt === attempt.attempt)
+        : undefined;
+      const same = ours(recorded?.conversation_id);
+      if (same) return same.id;
+      const c = ours(s.conversation_id);
+      if (c && files.placesTaken(c.id) < FILE_LIMITS.perConversation) return c.id;
       const made = conversations.create(s.owner_id, {
         title: s.name,
         kind: "schedule",
@@ -177,7 +184,7 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
     const { store, conversations, runs } = this.deps;
     const row = store.byId(ctx.scheduleId);
     if (!row || row.owner_id !== ctx.ownerId) return { ok: false, code: "handler_error" };
-    const conversationId = this.conversationFor(row);
+    const conversationId = this.conversationFor(row, { runId: ctx.runId, attempt: ctx.attempt });
     // The schedule's runtime·model·effort, checked for its owner as an explicit choice of a run (403 → not_allowed):
     // a schedule never runs with more than its creator may use now.
     const choice: RunChoice = { runtime: row.runtime, ...scheduleRequest(row) };

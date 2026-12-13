@@ -201,6 +201,45 @@ const reply = (...lines: string[]): FakeStep[] => [
 ];
 const fail: FakeStep[] = [{ usage: { inputTokens: 3, outputTokens: 0 } }, { fail: "boom" }];
 
+// ---- #340: runs that make documents in a result conversation with few places left ----
+
+/** `doc_create` of one small report — a real call through our MCP server with the run's token. */
+const makeDoc: FakeStep = {
+  call: "doc_create",
+  input: { kind: "docx", title: "주간 보고", blocks: [{ type: "paragraph", text: "이번 주 요약" }] },
+};
+type World = Awaited<ReturnType<typeof world>>;
+/** Presses "바로 실행" and waits until the run is saved and its notification sent; the run's row. */
+const runSaved = async (t: World, scheduleId: string) => {
+  const r = await t.req("owner", "POST", `/api/schedules/${scheduleId}/run`);
+  expect(r.statusCode, r.body).toBe(201);
+  const run = ScheduleRun.parse(r.json().run);
+  await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null, 20_000);
+  return t.runRow(run.id);
+};
+const conversationOf = async (t: World, scheduleId: string) =>
+  Schedule.parse((await t.req("owner", "GET", `/api/schedules/${scheduleId}`)).json()).conversationId!;
+const upload = async (t: World, conversationId: string, name: string, body: string) => {
+  const r = await t.app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationId}/files`,
+    headers: {
+      host: "localhost:3000",
+      origin: "http://localhost:3000",
+      [CSRF_HEADER]: "1",
+      cookie: t.f!.cookies.owner,
+      "content-type": "application/octet-stream",
+      "x-file-name": encodeURIComponent(name),
+      "x-upload-id": crypto.randomUUID(),
+    },
+    payload: Buffer.from(body),
+  });
+  expect(r.statusCode, r.body).toBe(201);
+};
+/** Every tool result of every message (active or not) of the conversation. */
+const toolResults = (t: World, conversationId: string) =>
+  t.messagesOf(conversationId, true).flatMap((m) => m.parts.filter((p) => p.type === "tool_result"));
+
 describe("schedule runs in the result conversation (#56)", () => {
   it("success: a new message in the owner's schedule conversation, the history, '새 결과' and one notification", async () => {
     const t = await world({ script: () => reply("첫 줄 요약", "둘째 줄", "셋째 줄은 알림에 없음") });
@@ -480,6 +519,51 @@ describe("schedule runs in the result conversation (#56)", () => {
     await t.inner.notify(ctx, out, s2);
     expect(t.notes(t.f!.users.owner.id)).toHaveLength(1);
   });
+
+  it("#340 · the same attempt asked again after its first call took the conversation's last place: the same run, no new conversation", async () => {
+    const turns = scripted((n) => (n === 1 ? reply("첫 결과") : [makeDoc, ...reply("보고서를 만들었어요")]));
+    const t = await world({ docs: true, script: turns.script });
+    const made = Schedule.parse((await t.req("owner", "POST", "/api/schedules", create)).json());
+    // A first run makes the result conversation; the owner's uploads leave it one free place.
+    expect((await runSaved(t, made.id)).status).toBe("succeeded");
+    const convId = await conversationOf(t, made.id);
+    for (let i = 1; i < FILE_LIMITS.perConversation; i++)
+      await upload(t, convId, `메모${i}.txt`, `메모 ${i}\n`);
+    expect(t.app.files!.placesTaken(convId)).toBe(FILE_LIMITS.perConversation - 1);
+    // The attempt, claimed at once (as the engine would), so the running engine leaves it to this test.
+    const row = t.app.schedules!.store.manual(made.id, Date.now())!;
+    expect(t.app.schedules!.store.claim(row.id, Date.now())).toBe(true);
+    const ctx: ScheduleRunContext = {
+      runId: row.id,
+      runKey: row.run_key,
+      scheduleId: made.id,
+      ownerId: t.f!.users.owner.id,
+      schedule: made,
+      scheduledAt: row.scheduled_at,
+      trigger: "manual",
+      attempt: 1,
+      signal: new AbortController().signal,
+    };
+    const a = await t.inner.execute(ctx);
+    expect(a.ok).toBe(true);
+    // Its document took the last place.
+    expect(t.app.files!.placesTaken(convId)).toBe(FILE_LIMITS.perConversation);
+    const conversations = () =>
+      (t.sql.prepare("SELECT count(*) AS n FROM conversations").get() as { n: number }).n;
+    const before = conversations();
+    // Asked again: the attempt keeps its conversation — the same run, no empty new conversation, no run_failed.
+    const b = await t.inner.execute(ctx);
+    expect(b).toEqual(a);
+    expect(conversations()).toBe(before);
+    expect(t.app.schedules!.store.byId(made.id)!.conversation_id).toBe(convId);
+    expect(t.chatRuns(convId)).toHaveLength(2);
+    // The next attempt (a new one) decides afresh: the full conversation is left for a new one.
+    const next = { ...ctx, attempt: 2 };
+    expect((await t.inner.execute(next)).ok).toBe(true);
+    const moved = t.app.schedules!.store.byId(made.id)!.conversation_id!;
+    expect(moved).not.toBe(convId);
+    expect(t.messagesOf(moved).map((m) => m.role)).toEqual(["user", "assistant"]);
+  }, 60_000);
 });
 
 describe("crash at any step (#56 on the #33 contract)", () => {
@@ -963,43 +1047,6 @@ describe("a result saved after it left the history is no '새 결과' (review #1
 });
 
 describe("#340 a result conversation whose file places are all taken: the next run goes on in a new one", () => {
-  /** `doc_create` of one small report — a real call through our MCP server with the run's token. */
-  const makeDoc: FakeStep = {
-    call: "doc_create",
-    input: { kind: "docx", title: "주간 보고", blocks: [{ type: "paragraph", text: "이번 주 요약" }] },
-  };
-  type World = Awaited<ReturnType<typeof world>>;
-  /** Presses "바로 실행" and waits until the run is saved and its notification sent; the run's row. */
-  const runOnce = async (t: World, scheduleId: string) => {
-    const r = await t.req("owner", "POST", `/api/schedules/${scheduleId}/run`);
-    expect(r.statusCode, r.body).toBe(201);
-    const run = ScheduleRun.parse(r.json().run);
-    await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null, 20_000);
-    return t.runRow(run.id);
-  };
-  const conversationOf = async (t: World, scheduleId: string) =>
-    Schedule.parse((await t.req("owner", "GET", `/api/schedules/${scheduleId}`)).json()).conversationId!;
-  const upload = async (t: World, conversationId: string, name: string, body: string) => {
-    const r = await t.app.inject({
-      method: "POST",
-      url: `/api/conversations/${conversationId}/files`,
-      headers: {
-        host: "localhost:3000",
-        origin: "http://localhost:3000",
-        [CSRF_HEADER]: "1",
-        cookie: t.f!.cookies.owner,
-        "content-type": "application/octet-stream",
-        "x-file-name": encodeURIComponent(name),
-        "x-upload-id": crypto.randomUUID(),
-      },
-      payload: Buffer.from(body),
-    });
-    expect(r.statusCode, r.body).toBe(201);
-  };
-  /** Every tool result of every message (active or not) of the conversation. */
-  const toolResults = (t: World, conversationId: string) =>
-    t.messagesOf(conversationId, true).flatMap((m) => m.parts.filter((p) => p.type === "tool_result"));
-
   it("C1 · a document every run, 25 runs: 1–20 in the first conversation, 21–25 in one new one — 25 stored, none refused, the first one's 20 kept", async () => {
     const t = await world({ docs: true, script: () => [makeDoc, ...reply("보고서를 만들었어요")] });
     const made = await t.req("owner", "POST", "/api/schedules", create);
@@ -1007,7 +1054,7 @@ describe("#340 a result conversation whose file places are all taken: the next r
     const s = Schedule.parse(made.json());
     const used: string[] = [];
     for (let i = 0; i < 25; i++) {
-      expect((await runOnce(t, s.id)).status).toBe("succeeded");
+      expect((await runSaved(t, s.id)).status).toBe("succeeded");
       used.push(await conversationOf(t, s.id));
     }
     const [first, second] = [...new Set(used)] as [string, string];
@@ -1037,13 +1084,13 @@ describe("#340 a result conversation whose file places are all taken: the next r
     const t = await world({ docs: true, script: turns.script });
     const made = await t.req("owner", "POST", "/api/schedules", create);
     const s = Schedule.parse(made.json());
-    expect((await runOnce(t, s.id)).status).toBe("succeeded");
+    expect((await runSaved(t, s.id)).status).toBe("succeeded");
     const first = await conversationOf(t, s.id);
     // The owner fills its places with uploads (not sent — they take places all the same).
     for (let i = 0; i < FILE_LIMITS.perConversation; i++)
       await upload(t, first, `메모${i}.txt`, `메모 ${i}\n`);
     expect(t.app.files!.placesTaken(first)).toBe(FILE_LIMITS.perConversation);
-    expect((await runOnce(t, s.id)).status).toBe("succeeded");
+    expect((await runSaved(t, s.id)).status).toBe("succeeded");
     const second = await conversationOf(t, s.id);
     expect(second).not.toBe(first);
     // The run's turn and its document are in the new conversation.
