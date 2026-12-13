@@ -11,6 +11,11 @@ export const GESTURE_MS = 300;
 export const LOOSE_MS = 100;
 /** Real movement: this many px in all. The fractions of every event add up — no event is ever dropped on its own. */
 export const REAL = 1;
+/**
+ * A press's click comes after it is let go — a tap's is placed by the browser only once the finger lifts: the thread
+ * stays still this long after.
+ */
+export const CLICK_MS = 100;
 
 /**
  * A piece of the shown content, watched: its top now, px from the thread's top edge — null once it is gone with nothing
@@ -70,9 +75,12 @@ type Phase = "idle" | "loose" | "gesture";
  * position alone. A move up that ends at the very end while the thread got shorter (its content less, itself taller) is
  * the browser clamping it: never counted.
  *
- * **Phases.** Movement with no gesture is `loose` (kept for the input that may come), and an input's gesture takes it
- * as its own. In a gesture the movement adds up, fractions too: how far it has risen (from its lowest point) and come
- * down (from its highest) since its segment started — a gesture, a stop or a resume starts one.
+ * **Phases.** Movement with no gesture is `loose`, kept for the input that may come: a wheel's turn or a finger's move
+ * takes it as its gesture's own (the browser can apply their scroll before their event comes). Nothing else scrolls
+ * before its event — a key, a mouse press, a finger touching down — so none of those ever takes it (the page focusing
+ * a card, a scroll into view, then a click: never the user's move). In a gesture the movement adds up, fractions too:
+ * how far it has risen (from its lowest point) and come down (from its highest) since its segment started — a gesture,
+ * a stop or a resume starts one.
  *
  * **Decisions — the only ones.** Stop following: a gesture's rise over NEAR, ending more than NEAR from the bottom, or
  * the page's move on purpose (`release`: a result link, a jump to a paragraph). Follow again: a gesture's way down
@@ -80,11 +88,14 @@ type Phase = "idle" | "loose" | "gesture";
  * — no scroll event, change of size or input on its own.
  *
  * **Following.** At every change of size (the content's or the thread's own) the thread goes to its end, at once —
- * unless the user's real move up is under way (a gesture's rise of REAL px or more), an input that says "up" has not
- * moved anything yet (up to GESTURE_MS: a key's or a wheel's scroll starts a frame later), or a loose move up would
- * stop the following once an input claims it (a rise over NEAR, kept up to LOOSE_MS). Inputs that move nothing — or
- * move it down — never hold it, nor does a smaller loose move (the browser's clamp when a send's buttons go). When the
- * movement is over, the thread catches up.
+ * unless the user's real move up is under way (a gesture's rise of REAL px or more), a loose move up would stop the
+ * following once an input claims it (a rise over NEAR, kept up to LOOSE_MS), or for a short while that never outlasts
+ * GESTURE_MS: an input that says "up" has not moved anything yet (a key's or a wheel's scroll starts a frame later), or
+ * a press is down (a mouse button, a finger on the thread — and CLICK_MS after it is let go: a click or a tap lands
+ * where it was pressed). Inputs that move nothing — or move it down — never hold it longer, nor does a smaller loose
+ * move (the browser's clamp when a send's buttons go). When the hold is over, the thread catches up with the changes
+ * of size it kept back — only those: a scroll with nothing changing size is never undone (the browser's find, a screen
+ * reader: back down at the next change).
  */
 export class Follower {
   private follows = true;
@@ -96,7 +107,13 @@ export class Follower {
   private until = Number.NEGATIVE_INFINITY;
   /** An input that says "up" holds the thread until then, before anything has moved. */
   private wants = Number.NEGATIVE_INFINITY;
+  /** A press (a mouse button, a finger) holds the thread still until then, or until let go. */
+  private still = Number.NEGATIVE_INFINITY;
   private timer: unknown = null;
+  /** Runs when `wants` and `still` are over: the thread catches up then. */
+  private graceTimer: unknown = null;
+  /** A change of size came while the thread was held: it goes to its end once the hold is over. */
+  private owed = false;
   /** The button as last reported (null: not yet). */
   private shown: boolean | null = null;
   /** The piece watched, where it was, where the thread was scrolled to and how tall it all was when last seen. */
@@ -146,11 +163,14 @@ export class Follower {
     this.show();
   }
 
-  /** A user input that may move the thread — `way` when it says which (a wheel's turn, a key). */
-  input(way: Way = null) {
-    // Its scroll may have come before it: the loose movement is this gesture's — unless it is the page's own move,
-    // which keeps what it moved so far (seen or not) and ends here.
-    if (this.phase === "loose" && !this.page) this.phase = "gesture";
+  /**
+   * A user input that may move the thread — `way` when it says which (a wheel's turn, a key); `early` when its scroll
+   * can come before its event (a wheel's turn, a finger's move).
+   */
+  input(way: Way = null, early = false) {
+    // An early input's scroll may have come first: the loose movement is its gesture's — never the page's own move.
+    // Any other input scrolls only after it: what moved before (seen or not) is not its own, and is over.
+    if (this.phase === "loose" && !this.page && early) this.phase = "gesture";
     else if (this.phase !== "gesture") {
       if (this.phase === "loose") this.take();
       this.begin("gesture", false);
@@ -159,18 +179,32 @@ export class Follower {
     this.wants = way === "up" ? this.clock.now() + GESTURE_MS : Number.NEGATIVE_INFINITY;
     this.hold(GESTURE_MS);
     this.look("input");
+    this.graceEnds();
   }
 
-  /** A mouse button pressed on the thread (true); released anywhere, cancelled, or the window left (false). */
+  /**
+   * A mouse button pressed on the thread (true) — the gesture lasts while it is down, the thread held still for its
+   * click; released anywhere, cancelled, or the window left (false).
+   */
   press(down: boolean) {
     if (down) {
       this.input();
       this.pressed = true;
       this.cancelTimer();
+      this.keepStill();
     } else if (this.pressed) {
       this.pressed = false;
       this.hold(GESTURE_MS);
+      this.letGo();
     }
+  }
+
+  /** A finger touching the thread (true: the thread held still for its tap), lifted or cancelled (false). */
+  touch(down: boolean) {
+    if (down) {
+      this.input();
+      this.keepStill();
+    } else this.letGo();
   }
 
   /** A scroll event. */
@@ -184,18 +218,19 @@ export class Follower {
   }
 
   /**
-   * Let go (its thread unbound, still in the page): the user's movement it has not seen yet — a scroll whose event did
-   * not come before the thread went — counts first; no timer left behind.
+   * Let go (its thread unbound, still in the page): the gesture's movement it has not seen yet — a scroll whose event
+   * did not come before the thread went — counts first; no timer left behind.
    */
   dispose() {
-    if (this.phase === "gesture" || (this.phase === "loose" && !this.page)) {
+    if (this.phase === "gesture") {
       this.add(this.take());
       this.tell();
     }
     this.phase = "idle";
     this.pressed = false;
-    this.until = this.wants = Number.NEGATIVE_INFINITY;
+    this.until = this.wants = this.still = Number.NEGATIVE_INFINITY;
     this.cancelTimer();
+    this.cancelGrace();
   }
 
   private look(kind: "scroll" | "size" | "input") {
@@ -210,7 +245,7 @@ export class Follower {
       if (kind === "scroll" && m !== 0) this.hold(this.phase === "gesture" ? GESTURE_MS : LOOSE_MS);
       if (this.phase === "gesture") this.decide();
     }
-    if (kind === "size") this.catchUp();
+    if (kind === "size") this.follow();
     this.show();
   }
 
@@ -276,13 +311,59 @@ export class Follower {
     this.userMoved();
   }
 
-  /** Following: to the end — unless the user's move up is under way, may be (loose, over NEAR), or is about to be. */
-  private catchUp() {
-    if (!this.follows) return;
+  /** Whether the thread is held: the user's move up under way, may be (loose, over NEAR), about to be, or a click. */
+  private held() {
     const rise = this.moved - this.low;
-    if (this.phase === "gesture" && (rise >= REAL || this.clock.now() < this.wants)) return;
-    if (this.phase === "loose" && rise > NEAR) return;
-    this.end();
+    const now = this.clock.now();
+    return (
+      // A press's click, whatever phase the movement is in (its gesture may be over before the click comes).
+      now < this.still ||
+      (this.phase === "gesture" && (rise >= REAL || now < this.wants)) ||
+      (this.phase === "loose" && rise > NEAR)
+    );
+  }
+
+  /** A change of size, following: to the end — held, once the hold is over. */
+  private follow() {
+    if (!this.follows) return;
+    if (this.held()) this.owed = true;
+    else this.end();
+  }
+
+  /** A hold is over: the changes of size it kept back are caught up with (nothing else moves the thread). */
+  private catchUp() {
+    if (this.owed && this.follows && !this.held()) this.end();
+  }
+
+  /** Held still for a click or a tap: until let go, never longer than GESTURE_MS. */
+  private keepStill() {
+    this.still = this.clock.now() + GESTURE_MS;
+    this.graceEnds();
+  }
+
+  /** Let go: still a little longer — its click or tap is placed after — then caught up (`graceEnds`). */
+  private letGo() {
+    if (this.still === Number.NEGATIVE_INFINITY) return;
+    this.still = this.clock.now() + CLICK_MS;
+    this.graceEnds();
+  }
+
+  /** When the grace (an "up" not moved yet, a press held still) is over with nothing else coming: catch up then. */
+  private graceEnds() {
+    this.cancelGrace();
+    const at = Math.max(this.wants, this.still);
+    const now = this.clock.now();
+    if (at <= now) return;
+    this.graceTimer = this.clock.later(() => {
+      this.graceTimer = null;
+      this.catchUp();
+      this.show();
+    }, at - now);
+  }
+
+  private cancelGrace() {
+    if (this.graceTimer !== null) this.clock.cancel(this.graceTimer);
+    this.graceTimer = null;
   }
 
   private hold(ms: number) {
@@ -308,6 +389,8 @@ export class Follower {
     this.phase = "idle";
     this.page = false;
     this.wants = Number.NEGATIVE_INFINITY;
+    // A press's click may still be coming: its stillness outlasts the gesture.
+    this.graceEnds();
     this.catchUp();
     this.show();
   }
@@ -317,8 +400,10 @@ export class Follower {
     this.phase = "idle";
     this.page = false;
     this.pressed = false;
-    this.until = this.wants = Number.NEGATIVE_INFINITY;
+    this.owed = false;
+    this.until = this.wants = this.still = Number.NEGATIVE_INFINITY;
     this.cancelTimer();
+    this.cancelGrace();
     this.watch();
   }
 
@@ -327,11 +412,12 @@ export class Follower {
     this.timer = null;
   }
 
-  /** To the end (the follower's own move: never counted), with nothing risen from there. */
+  /** To the end (the follower's own move: never counted), with nothing risen from there and nothing owed. */
   private end() {
     this.box.scrollTo({ top: this.box.scrollHeight });
     this.watch();
     this.low = this.moved;
+    this.owed = false;
   }
 
   private show() {
@@ -472,11 +558,13 @@ export function bindFollower(
   const onScroll = () => f.scrolled();
   const onWheel = (e: Event) => {
     const way = wheelWay(e as WheelEvent);
-    if (way !== false) f.input(way);
+    if (way !== false) f.input(way, true);
   };
-  const onTouch = () => f.input();
+  const onTouchStart = () => f.touch(true);
+  const onTouchMove = () => f.input(null, true);
+  const onTouchEnd = () => f.touch(false);
   const onDown = (e: Event) => {
-    // Touches are gestures of their own (above): a tap that moves nothing never stops the following anyway.
+    // A finger's press comes as touch events (above).
     if ((e as PointerEvent).pointerType !== "touch") f.press(true);
   };
   const onUp = () => f.press(false);
@@ -493,8 +581,11 @@ export function bindFollower(
   const stopObserving = around.observe([inner, el], onResize);
   el.addEventListener("scroll", onScroll, passive);
   el.addEventListener("wheel", onWheel, passive);
-  el.addEventListener("touchstart", onTouch, passive);
-  el.addEventListener("touchmove", onTouch, passive);
+  el.addEventListener("touchstart", onTouchStart, passive);
+  el.addEventListener("touchmove", onTouchMove, passive);
+  // A finger lifted off a piece no longer in the page is never told here: its hold ends by itself (GESTURE_MS).
+  el.addEventListener("touchend", onTouchEnd, passive);
+  el.addEventListener("touchcancel", onTouchEnd, passive);
   el.addEventListener("pointerdown", onDown, passive);
   for (const type of ["pointerup", "pointercancel", "blur"]) around.win.addEventListener(type, onUp);
   around.doc.addEventListener("keydown", onKey, { capture: true });
@@ -503,8 +594,10 @@ export function bindFollower(
     stopObserving();
     el.removeEventListener("scroll", onScroll);
     el.removeEventListener("wheel", onWheel);
-    el.removeEventListener("touchstart", onTouch);
-    el.removeEventListener("touchmove", onTouch);
+    el.removeEventListener("touchstart", onTouchStart);
+    el.removeEventListener("touchmove", onTouchMove);
+    el.removeEventListener("touchend", onTouchEnd);
+    el.removeEventListener("touchcancel", onTouchEnd);
     el.removeEventListener("pointerdown", onDown);
     for (const type of ["pointerup", "pointercancel", "blur"]) around.win.removeEventListener(type, onUp);
     around.doc.removeEventListener("keydown", onKey, { capture: true });

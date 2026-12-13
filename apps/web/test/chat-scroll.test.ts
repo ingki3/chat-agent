@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLICK_MS,
   Follower,
   GESTURE_MS,
   LOOSE_MS,
@@ -205,6 +206,19 @@ describe("no input: nothing stops it (spec C1·C2)", () => {
     expect(away()).toBe(false);
   });
 
+  it("a scroll no input made, with nothing changing size, is never undone — the next change of size brings the thread down", () => {
+    const { box, clock, f, away } = following();
+    box.move(-300); // the browser's find, a screen reader
+    f.scrolled();
+    clock.tick(GESTURE_MS * 3);
+    expect(box.gap).toBe(300);
+    expect(f.following).toBe(true);
+    expect(away()).toBe(false);
+    box.grow(20);
+    f.resized();
+    expect(box.gap).toBe(0);
+  });
+
   it("a loose move up past NEAR is held for an input up to LOOSE_MS; none comes: at the end, still following", () => {
     const { box, clock, f, away } = following();
     box.move(-300); // a scroll with no input (the browser's find, a screen reader)
@@ -265,31 +279,31 @@ describe("the user moves it up: it stops (spec C3)", () => {
 
   const ORDERS: Record<string, (b: Box, f: Follower) => void> = {
     "its input, then its scroll": (b, f) => {
-      f.input("up");
+      f.input("up", true);
       b.move(-300);
       f.scrolled();
     },
     "scrolled before its input is handled (the browser first)": (b, f) => {
       b.move(-300);
-      f.input("up");
+      f.input("up", true);
       f.scrolled();
     },
     "its scroll event before its input": (b, f) => {
       b.move(-300);
       f.scrolled();
-      f.input("up");
+      f.input("up", true);
     },
     "the observer between its scroll and its input": (b, f) => {
       b.move(-300);
       f.resized();
-      f.input("up");
+      f.input("up", true);
       f.scrolled();
     },
     "the observer, with the answer grown, between its scroll and its input": (b, f) => {
       b.move(-300);
       b.grow(24);
       f.resized();
-      f.input("up");
+      f.input("up", true);
       f.scrolled();
     },
   };
@@ -360,12 +374,14 @@ describe("the user moves it up: it stops (spec C3)", () => {
       f.input("down"); // a wheel's turn down, PageDown: nothing to move at the end
       clock.tick(100);
       if (second === "the scrollbar") f.press(true);
+      else f.touch(true);
       for (let i = 0; i < 10; i++) {
-        if (second === "a finger") f.input(); // touchstart, touchmove
+        if (second === "a finger") f.input(null, true); // touchmove
         box.move(-30);
         f.scrolled();
       }
       if (second === "the scrollbar") f.press(false);
+      else f.touch(false);
       expect(f.following).toBe(false);
       expect(away()).toBe(true);
     });
@@ -479,12 +495,13 @@ describe("the user moves it up: it stops (spec C3)", () => {
 
   it("a touch drag that moves it stops it; the fling after the finger lifts keeps the gesture going", () => {
     const { box, clock, f } = following();
-    f.input(); // touchstart
-    f.input(); // touchmove
+    f.touch(true);
+    f.input(null, true); // touchmove
     scroll(box, f, -40);
     expect(f.following).toBe(true);
     scroll(box, f, -60);
     expect(f.following).toBe(false);
+    f.touch(false);
     clock.tick(200); // the finger lifted; the fling goes on
     scroll(box, f, -50);
     clock.tick(GESTURE_MS - 1);
@@ -545,21 +562,78 @@ describe("inputs that move nothing never hold it (review r2 #e)", () => {
     expect(away()).toBe(false);
   });
 
-  it("a mouse held on the thread's margin while it grows: at the end after every growth", () => {
-    const { box, clock, f } = following();
-    f.press(true);
-    for (let i = 0; i < 5; i++) {
+  for (const how of ["a mouse button", "a finger"] as const)
+    it(`${how} held on the thread's margin while it grows: still for a click's time (GESTURE_MS), then at the end after every growth`, () => {
+      const { box, clock, f } = following();
+      const down = (d: boolean) => (how === "a mouse button" ? f.press(d) : f.touch(d));
+      down(true);
       box.grow(100);
       f.resized();
-      expect(box.gap).toBe(0);
-      clock.tick(250);
-    }
+      expect(box.gap).toBe(100); // a click lands where it was pressed
+      clock.tick(GESTURE_MS);
+      expect(box.gap).toBe(0); // its time is over: caught up, though still held
+      for (let i = 0; i < 4; i++) {
+        box.grow(100);
+        f.resized();
+        expect(box.gap).toBe(0);
+        clock.tick(250);
+      }
+      down(false);
+      expect(f.following).toBe(true);
+    });
+
+  it("a click or a tap: held while down and CLICK_MS after it is let go (its click comes then), then at the end", () => {
+    const { box, clock, f } = following();
+    f.press(true);
+    box.grow(80);
+    f.resized();
+    expect(box.gap).toBe(80);
     f.press(false);
+    expect(box.gap).toBe(80);
+    clock.tick(CLICK_MS);
+    expect(box.gap).toBe(0);
+    f.touch(true); // a tap
+    box.grow(80);
+    f.resized();
+    f.touch(false);
+    expect(box.gap).toBe(80);
+    clock.tick(CLICK_MS);
+    expect(box.gap).toBe(0);
+    expect(f.following).toBe(true);
+  });
+
+  it("a finger held a while, then lifted as its gesture ends: the click's stillness outlasts the gesture", () => {
+    const { box, clock, f } = following();
+    f.touch(true);
+    clock.tick(250);
+    f.touch(false); // its stillness: until 350
+    box.grow(80);
+    f.resized();
+    clock.tick(60); // the gesture is over at 300
+    expect(box.gap).toBe(80);
+    clock.tick(40); // 350: the click's time is over
+    expect(box.gap).toBe(0);
+    expect(f.following).toBe(true);
+  });
+
+  it("a tap right after a scroll no input made (a scroll into view): the thread does not move when the finger lifts", () => {
+    const { box, clock, f } = following();
+    box.move(-50);
+    f.scrolled();
+    const top = box.scrollTop;
+    f.touch(true);
+    f.touch(false); // the browser places the tap's click now, where the finger was
+    expect(box.scrollTop).toBe(top);
+    clock.tick(CLICK_MS);
+    expect(box.scrollTop).toBe(top); // nothing changed size: nothing to follow
+    box.grow(10);
+    f.resized();
+    expect(box.gap).toBe(0); // not the user's move: followed at the next change
     expect(f.following).toBe(true);
   });
 
   it("Tab, a tap, a touch that does not move — with heights changing above and below (review r1 #7): at the end at once", () => {
-    const { box, f, away } = following();
+    const { box, clock, f, away } = following();
     f.input(); // Tab: the focus went on in the composer
     box.growAbove(-100); // above: 100 px less (anchored); below: 120 px more — 20 px more in all
     f.scrolled();
@@ -568,7 +642,9 @@ describe("inputs that move nothing never hold it (review r2 #e)", () => {
     f.resized();
     expect(f.following).toBe(true);
     expect(box.gap).toBe(0);
-    f.input(); // a tap
+    f.touch(true); // a tap: still for its click, CLICK_MS after the finger lifts
+    f.touch(false);
+    clock.tick(CLICK_MS);
     box.grow(120);
     f.resized();
     expect(box.gap).toBe(0);
@@ -592,11 +668,12 @@ describe("inputs that move nothing never hold it (review r2 #e)", () => {
     f.resized();
     expect(box.gap).toBe(0);
     f.input("up");
-    f.press(true); // a press, a touch: another device, its own way
+    f.press(true); // a click: another device, its own way — the "up" is dropped
+    f.press(false);
+    clock.tick(CLICK_MS); // the click's own stillness
     box.grow(50);
     f.resized();
     expect(box.gap).toBe(0);
-    f.press(false);
     expect(f.following).toBe(true);
   });
 });
@@ -641,16 +718,17 @@ describe("the browser's changes of layout are never the user's (review r2 P2)", 
 });
 
 describe("a mouse press (review: released outside, cancelled, the window left)", () => {
-  it("holds the gesture with no timer, never the thread by itself; its release anywhere starts one, run once; disposing leaves none", () => {
+  it("holds the gesture open with no timer of its own (the click's stillness ends by itself); its release starts one, run once; disposing leaves none", () => {
     const { box, clock, f } = following();
     f.press(true);
+    expect(clock.pending).toBe(1); // the click's stillness
     clock.tick(5000);
     expect(clock.pending).toBe(0);
     box.grow(400);
     f.resized();
-    expect(box.gap).toBe(0); // nothing moved: followed
+    expect(box.gap).toBe(0); // held long, nothing moved: followed
     f.press(false);
-    expect(clock.pending).toBe(1);
+    expect(clock.pending).toBe(2); // the gesture's end, and its click's stillness
     clock.tick(GESTURE_MS);
     expect(clock.pending).toBe(0);
     f.press(false); // a second release (pointerup, then blur): nothing more
@@ -721,6 +799,13 @@ describe("a move on purpose: release (spec C4)", () => {
     f.scrolled();
     expect(told()).toBe(0);
     expect(f.following).toBe(false);
+    f.release();
+    scroll(box, f, -500); // a smooth jump under way…
+    f.input("up", true); // …when the wheel turns: only the wheel's own scroll is the user's
+    expect(told()).toBe(0);
+    box.move(-30);
+    f.scrolled();
+    expect(told()).toBe(1);
   });
 
   it("…nor when its scroll event came only after it was over: the next input starts from where the page left it", () => {
@@ -729,12 +814,45 @@ describe("a move on purpose: release (spec C4)", () => {
     box.move(-1000); // an instant jump; its event not handled within LOOSE_MS
     clock.tick(LOOSE_MS);
     f.scrolled();
-    f.input(); // a tap
+    f.input(null, true); // a finger's move right after
     expect(told()).toBe(0);
     expect(f.following).toBe(false);
     box.move(-30); // the user's own move from there
     f.scrolled();
     expect(told()).toBe(1);
+  });
+});
+
+describe("only a wheel's turn or a finger's move takes the scroll before it (review r2: e2e card click)", () => {
+  for (const how of ["a mouse press", "a key saying up", "a finger touching down", "Tab"] as const)
+    it(`a scroll no input made (the page focusing a card, a scroll into view), then ${how}: never theirs — following, no button`, () => {
+      const { box, clock, f, away, told } = following();
+      box.move(-300);
+      f.scrolled();
+      if (how === "a mouse press") f.press(true);
+      else if (how === "a key saying up") f.input("up");
+      else if (how === "a finger touching down") f.touch(true);
+      else f.input();
+      expect(f.following).toBe(true);
+      expect(away()).toBe(false);
+      expect(told()).toBe(0);
+      if (how === "a mouse press") f.press(false);
+      if (how === "a finger touching down") f.touch(false);
+      clock.tick(GESTURE_MS * 2);
+      box.grow(10);
+      f.resized();
+      expect(box.gap).toBe(0); // not the user's: followed at the next change
+    });
+
+  it("…while a wheel's turn or a finger's move right after it takes it: stopped", () => {
+    for (const early of ["wheel", "finger"] as const) {
+      const { box, f, away } = following();
+      box.move(-300);
+      f.scrolled();
+      f.input(early === "wheel" ? "up" : null, true);
+      expect(f.following).toBe(false);
+      expect(away()).toBe(true);
+    }
   });
 });
 
@@ -772,7 +890,7 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
     s.resize(aInner);
     expect(a.gap).toBe(0); // followed
     a.emit("wheel", { deltaY: -120, ctrlKey: false });
-    expect(clock.pending).toBe(1);
+    expect(clock.pending).toBe(2); // its gesture, and the grace of its way up
     first.unbind();
     expect(a.count()).toBe(0);
     expect(s.win.count()).toBe(0);
@@ -823,12 +941,12 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
       const away: boolean[] = [];
       bindFollower(asEl(el), {} as Element, (v) => away.push(v), s.around, {}, el);
       el.emit("pointerdown", { pointerType: "mouse" });
-      expect(clock.pending).toBe(0); // held: no timer
+      expect(clock.pending).toBe(1); // held open: no timer but the click's stillness
       el.move(-300); // the scrollbar dragged
       el.emit("scroll");
       expect(away.at(-1)).toBe(true);
       s.win.emit(end);
-      expect(clock.pending).toBe(1);
+      expect(clock.pending).toBe(2); // the gesture's end, and its click's stillness
       clock.tick(GESTURE_MS);
       expect(clock.pending).toBe(0);
     }
@@ -840,6 +958,30 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
     expect(clock.pending).toBe(0); // a touch's gesture comes from its touch events
   });
 
+  it("a finger: touching down holds the thread still for its tap until lifted; a finger's move takes the scroll just before it", () => {
+    const clock = new FakeClock();
+    const s = surroundings(clock);
+    const el = new Box(3000, 600);
+    const inner = {};
+    const away: boolean[] = [];
+    bindFollower(asEl(el), inner as Element, (v) => away.push(v), s.around, {}, el);
+    el.emit("touchstart");
+    el.grow(100);
+    s.resize(inner);
+    expect(el.gap).toBe(100);
+    el.emit("touchend");
+    expect(el.gap).toBe(100); // its tap's click comes now
+    clock.tick(CLICK_MS);
+    expect(el.gap).toBe(0);
+    clock.tick(GESTURE_MS);
+    el.move(-300); // the finger's scroll, its touchmove handled after it
+    el.emit("scroll");
+    expect(away.at(-1)).toBe(false);
+    el.emit("touchmove");
+    expect(away.at(-1)).toBe(true);
+    el.emit("touchcancel");
+  });
+
   it("keys: a scrolling key outside a field opens a gesture, inside one it does not; Tab does", () => {
     const clock = new FakeClock();
     const s = surroundings(clock);
@@ -849,7 +991,7 @@ describe("binding (spec C5): a thread drawn again is bound again, the old one le
     s.doc.emit("keydown", { key: "ArrowUp", shiftKey: false, target: field });
     expect(clock.pending).toBe(0);
     s.doc.emit("keydown", { key: "PageUp", shiftKey: false, target: { matches: () => false } });
-    expect(clock.pending).toBe(1);
+    expect(clock.pending).toBe(2); // its gesture, and the grace of its way up
     clock.tick(GESTURE_MS);
     s.doc.emit("keydown", { key: "Tab", shiftKey: false, target: field });
     expect(clock.pending).toBe(1);
@@ -1113,7 +1255,6 @@ class Walk {
   readonly clock = new FakeClock();
   readonly f: Follower;
   private readonly reported: boolean[] = [];
-  private pressed = false;
   constructor(
     private readonly r: () => number,
     readonly name: string,
@@ -1169,40 +1310,75 @@ class Walk {
     if (this.chance(0.3)) this.f.scrolled(); // …or after it
     this.check("layout");
   }
-  /** An input that moves nothing: a turn or key down at the end, Tab, a tap, a still touch, a mouse pressed or let go. */
+  /** A mouse button or a finger down, since when, and when the last one was let go (a click's stillness). */
+  private down: "mouse" | "finger" | null = null;
+  private downAt = 0;
+  private upAt = Number.NEGATIVE_INFINITY;
+  /** Whether a press may hold the thread still now: down GESTURE_MS at most, and CLICK_MS after it was let go. */
+  get stillHeld() {
+    const now = this.clock.now();
+    return (this.down !== null && now - this.downAt < GESTURE_MS) || now - this.upAt < CLICK_MS;
+  }
+  private press(how: "mouse" | "finger" | null) {
+    if (how === this.down) return;
+    if (this.down !== null) this.upAt = this.clock.now();
+    if (this.down === "mouse") this.f.press(false);
+    if (this.down === "finger") this.f.touch(false);
+    this.down = how;
+    this.downAt = this.clock.now();
+    if (how === "mouse") this.f.press(true);
+    if (how === "finger") this.f.touch(true);
+  }
+  /** An input that moves nothing: a turn or key down at the end, Tab, a tap, a click, a mouse or finger held or let go. */
   idle() {
-    switch (this.pick(["down", "none", "press"] as const)) {
+    switch (this.pick(["down", "none", "click", "tap", "hold", "lift"] as const)) {
       case "down":
-        this.f.input("down");
+        this.f.input("down", this.chance(0.5));
         this.box.move(this.pick([40, 120])); // at the end: nothing moves
         this.f.scrolled();
         break;
       case "none":
         this.f.input();
         break;
-      case "press":
-        this.pressed = !this.pressed;
-        this.f.press(this.pressed);
+      case "click":
+        this.press("mouse");
+        this.press(null);
+        break;
+      case "tap":
+        this.press("finger");
+        this.press(null);
+        break;
+      case "hold":
+        this.press(this.pick(["mouse", "finger"] as const));
+        break;
+      case "lift":
+        this.press(null);
         break;
     }
     this.check("an input that moves nothing");
   }
   letGo() {
-    if (!this.pressed) return;
-    this.pressed = false;
-    this.f.press(false);
+    this.press(null);
   }
-  /** One move of the user's by `dy` with `device`, its input and events in `order`. */
+  /**
+   * One move of the user's by `dy` with `device`, its input and events in `order` — the orders each device can make: a
+   * wheel's turn or a finger's move may scroll before its event is handled, a key scrolls after it, a mouse drag after
+   * its press.
+   */
   step(device: Device, dy: number, order: Order) {
     const way: Way = device === "wheel" || device === "key" ? (dy < 0 ? "up" : "down") : null;
+    if (device === "drag") this.press("mouse");
+    if (device === "touch") this.press("finger");
+    const early = device === "wheel" || device === "touch";
     const input = () => {
-      if (device !== "drag") this.f.input(way);
+      if (device !== "drag") this.f.input(way, early);
     };
-    if (device === "drag" && !this.pressed) {
-      this.pressed = true;
-      this.f.press(true);
-    }
-    if (order === "input first") {
+    if (!early) {
+      input();
+      this.box.move(dy);
+      if (order === "observer first") this.f.resized();
+      this.f.scrolled();
+    } else if (order === "input first") {
       input();
       this.box.move(dy);
       this.f.scrolled();
@@ -1277,10 +1453,12 @@ describe("every combination, as seeded walks (review r2: one model)", () => {
       for (let i = 0; i < 60; i++) {
         if (w.chance(0.5)) w.idle();
         w.layout();
-        expect(w.box.gap, `${w.name} step ${i}`).toBe(0);
+        // At the end at once — but for a click's stillness while a press is down (GESTURE_MS at most).
+        if (!w.stillHeld) expect(w.box.gap, `${w.name} step ${i}`).toBe(0);
         expect(w.f.following).toBe(true);
         expect(w.away).toBe(false);
         w.clock.tick(w.pick([0, 16, 50, 250, 400]));
+        if (!w.stillHeld) expect(w.box.gap, `${w.name} step ${i}, after`).toBe(0);
       }
     }
   });
