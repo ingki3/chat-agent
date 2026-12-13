@@ -40,6 +40,8 @@ const turnOf = (t: RecordedTurn | Json[]): RecordedTurn => ({
 export type ReplayLog = {
   spawns: SpawnIsolatedOptions[];
   requests: { method: string; params: Json }[];
+  /** #297: every line the adapter wrote to the app-server, exactly as written. */
+  lines: string[];
   /** Whether CODEX_HOME/auth.json still existed when `account/read` came (a device login reads it first). */
   authJsonAtRead?: boolean;
   /** Our answers to the app-server's requests (`$refresh` in a recording), in order. */
@@ -52,6 +54,7 @@ export type ReplayLog = {
 export const newLog = (): ReplayLog => ({
   spawns: [],
   requests: [],
+  lines: [],
   answers: [],
   errors: [],
   kills: 0,
@@ -240,6 +243,7 @@ export function replaySpawn(
       while ((i = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, i);
         buf = buf.slice(i + 1);
+        log.lines.push(line);
         const m = JSON.parse(line) as {
           id?: number;
           method?: string;

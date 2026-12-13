@@ -3209,3 +3209,283 @@ describe("깊이 조사: live progress — activity, phase, last activity (#232)
     }
   });
 });
+
+describe("#297: a plan, a checkpoint or a report that cannot be kept ends the job (PR #346 r2)", () => {
+  const registered = (v: string) => {
+    knownSecrets.add(v);
+    closers.push(() => knownSecrets.remove(v));
+  };
+  const view = async (t: Awaited<ReturnType<typeof start>>, id: string) => {
+    const r = await t.api(t.f.cookies.owner, "GET", `/api/research/${id}`);
+    expect(r.statusCode, r.body).toBe(200);
+    return ResearchJob.parse(r.json());
+  };
+  const failedNotices = (t: Awaited<ReturnType<typeof start>>) =>
+    t.db.$client
+      .prepare("select kind from notifications where user_id = ? and kind = 'research_failed'")
+      .all(t.f.users.owner.id).length;
+
+  it("a plan the rescrub replaces while it awaits approval: failed (plan_failed), its version up, the card's GET and 승인 as a page sees them, the owner told", async () => {
+    const t = await start();
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    const before = await view(t, job.id);
+    expect(before.plan?.subQuestions.length).toBe(2);
+    // A value only the plan's structure holds (between its two sub-questions): no field can be masked to take it out.
+    registered(`"},{"id":"q2","question":"`);
+    await t.app.storedRescrub!.idle();
+    const after = await view(t, job.id);
+    expect([after.status, after.errorCode, after.plan]).toEqual(["failed", "plan_failed", null]);
+    expect(after.version).toBeGreaterThan(before.version);
+    // The card renders its failed state (not the plan review), and 승인 is refused as for any ended job.
+    const approve = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(approve.statusCode).toBe(409);
+    await until(() => failedNotices(t) === 1, "the failure notice");
+  });
+
+  it("edits whose plan cannot be stored: 승인 refused and the job failed (plan_failed) — never left waiting", async () => {
+    const t = await start();
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    // Only a third web sub-question makes it (the plan's structure between the second and the third).
+    registered(`"scope":"web"},{"id":"q3"`);
+    const subQuestions = ["첫째 질문이에요", "둘째 질문이에요", "셋째 질문이에요"].map((question) => ({
+      question,
+      scope: "web",
+    }));
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, { subQuestions });
+    expect(r.statusCode).toBe(409);
+    const now = await view(t, job.id);
+    expect([now.status, now.errorCode]).toEqual(["failed", "plan_failed"]);
+    await until(() => failedNotices(t) === 1, "the failure notice");
+  });
+
+  it("a report whose card cannot be stored: the job fails (runtime_error) — no result, no report kept, the card as it was", async () => {
+    const t = await start();
+    const { conversationId, job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    // A text part's own structure: the card with the report's summary (a text part) can never be stored — nor its
+    // `[숨김]` replacement.
+    registered('{"type":"text","text":"');
+    const ok = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(ok.statusCode, ok.body).toBe(200);
+    await statusIs(t.app, job.id, "failed");
+    const end = await view(t, job.id);
+    expect([end.status, end.errorCode, end.result]).toEqual(["failed", "runtime_error", null]);
+    const artifacts = t.db.$client
+      .prepare("select count(*) as n from artifacts where conversation_id = ?")
+      .get(conversationId) as { n: number };
+    expect(artifacts.n).toBe(0);
+    expect(t.app.conversations!.messageById(job.messageId)!.parts).toEqual([
+      { type: "research", jobId: job.id },
+    ]);
+  });
+});
+
+describe("#297: the research card's reference (PR #346 r3)", () => {
+  const registered = (v: string) => {
+    knownSecrets.add(v);
+    closers.push(() => knownSecrets.remove(v));
+  };
+
+  it("a card that could not keep its job's reference when made: no job, nothing written, the fixed code", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id).id;
+    // Only the card part's own structure holds it: the card would be stored as a masked text part.
+    registered('[{"type":"research","jobId":"');
+    const res = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${c}/research`, {
+      text: "10월 반도체 수출을 깊이 조사해 줘",
+    });
+    expect([res.statusCode, res.json()]).toEqual([500, { error: "secret_blocked" }]);
+    expect(t.db.$client.prepare("select count(*) as n from research_jobs").get()).toEqual({ n: 0 });
+    expect(t.app.conversations!.messages(c, { limit: 10 })).toEqual([]);
+  });
+
+  it("a card a re-mask replaces while its job awaits approval: the job failed (plan_failed) in that write, its version up, the owner told", async () => {
+    const t = await start();
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    const before = t.app.research!.get(job.id)!;
+    // A value inside the job's id: the card's reference cannot keep it (an id is never masked in place).
+    registered(job.id.slice(0, 13));
+    await t.app.storedRescrub!.idle();
+    expect(t.app.conversations!.messageById(job.messageId)!.parts).toEqual([
+      { type: "text", text: "[숨김]" },
+    ]);
+    const after = t.app.research!.get(job.id)!;
+    expect([after.status, after.errorCode]).toEqual(["failed", "plan_failed"]);
+    expect(after.version).toBe(before.version + 1);
+    const approve = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(approve.statusCode).toBe(409);
+    await until(
+      () =>
+        t.db.$client
+          .prepare("select kind from notifications where user_id = ? and kind = 'research_failed'")
+          .all(t.f.users.owner.id).length === 1,
+      "the failure notice",
+    );
+  });
+});
+
+describe("#297: the card at the report's finalize, and the one refusal body (PR #346 r4)", () => {
+  const registered = (v: string) => {
+    knownSecrets.add(v);
+    closers.push(() => knownSecrets.remove(v));
+  };
+
+  /**
+   * A job stopped while writing, with verified notes and no time left to write (its report is made from the notes —
+   * no model step): resumed by the next start's `recover()`, it goes straight to the report's finalize.
+   */
+  async function writingCheckpoint() {
+    const db = createTestDb();
+    const clock = new ManualClock();
+    const t1 = await start({ db, clock });
+    const owner = t1.f.users.owner.id;
+    const conversationId = t1.app.conversations!.create(owner).id;
+    const question = "10월 반도체 수출을 깊이 조사해 줘";
+    t1.app.conversations!.append(conversationId, { role: "user", parts: [{ type: "text", text: question }] });
+    const jobId = crypto.randomUUID();
+    const card = t1.app.conversations!.append(conversationId, {
+      role: "assistant",
+      parts: [{ type: "research", jobId }],
+      runtime: "claude-code",
+    });
+    const body = "가나다 신문은 10월 반도체 수출이 32% 증가했다고 보도했어요. 업계도 같은 흐름이라고 봤어요.";
+    const page = new SourceStore(db).addPage(
+      { userId: owner, conversationId, runId: `research:${jobId}:q1` },
+      {
+        url: "https://news.example/297",
+        finalUrl: "https://news.example/297",
+        title: "수출 기사",
+        site: "news.example",
+        contentType: "text/html",
+        body,
+        truncated: false,
+      },
+    )!;
+    const store = new ResearchStore(db);
+    store.create({
+      id: jobId,
+      conversationId,
+      ownerId: owner,
+      messageId: card.id,
+      question,
+      fileIds: [],
+      backend: "claude",
+    });
+    const quote = "10월 반도체 수출이 32% 증가했다고 보도했어요";
+    store.update(jobId, {
+      status: "writing",
+      plan: {
+        title: "10월 반도체 수출 조사",
+        subQuestions: [
+          { id: "q1", question: "10월 반도체 수출 증가율은 얼마인가", scope: "web" },
+          { id: "q2", question: "수출 증가의 배경은 무엇인가", scope: "web" },
+        ],
+        estimateMinutes: 10,
+        backend: "claude",
+      },
+      state: {
+        stage: "write",
+        round: 0,
+        reflected: 0,
+        timedOut: false,
+        scopes: ["web"],
+        questions: [
+          {
+            id: "q1",
+            question: "10월 반도체 수출 증가율은 얼마인가",
+            scope: "web",
+            round: 0,
+            status: "done",
+            sources: 1,
+            dropped: 0,
+            found: [
+              {
+                id: "n1",
+                claim: "10월 반도체 수출은 32% 늘었다",
+                quote,
+                sourceId: page.id,
+                title: "수출 기사",
+              },
+            ],
+          },
+        ],
+      },
+      approvedAt: clock.now(),
+      deadlineAt: clock.now(),
+    });
+    await t1.app.close();
+    const resume = () => start({ db, clock, family: false });
+    const reports = () =>
+      (
+        db.$client
+          .prepare("select count(*) as n from artifacts where conversation_id = ?")
+          .get(conversationId) as {
+          n: number;
+        }
+      ).n;
+    return { db, jobId, cardId: card.id, resume, reports };
+  }
+
+  it("a value spanning the card and its summary: the finalize keeps nothing — failed (runtime_error), no result, no report, the card as it was", async () => {
+    // As it goes with nothing in the way: done, the card kept, one report.
+    const ok = await writingCheckpoint();
+    registered("UNRELATED297zz");
+    const t1 = await ok.resume();
+    const done = await statusIs(t1.app, ok.jobId, "done", "failed");
+    expect([done.status, ok.reports()]).toEqual(["done", 1]);
+    expect(t1.app.conversations!.messageById(ok.cardId)!.parts[0]).toEqual({
+      type: "research",
+      jobId: ok.jobId,
+    });
+    // The card and the report's summary side by side make it: stored, the card's reference would be a masked part.
+    const w = await writingCheckpoint();
+    registered('"},{"type":"text","text":"**깊이 조사 보고서');
+    const t2 = await w.resume();
+    const end = await statusIs(t2.app, w.jobId, "done", "failed");
+    expect([end.status, end.errorCode, end.result]).toEqual(["failed", "runtime_error", null]);
+    expect(w.reports()).toBe(0);
+    expect(t2.app.conversations!.messageById(w.cardId)!.parts).toEqual([
+      { type: "research", jobId: w.jobId },
+    ]);
+  });
+
+  it("the research start's refusal and the response hook's: one maker — the same answer, empty once the fixed body itself holds a value", async () => {
+    const t = await start();
+    const conversationId = t.app.conversations!.create(t.f.users.owner.id).id;
+    // A card stored before: its messages' answer holds the card's structure once that is a known value.
+    t.app.conversations!.append(conversationId, {
+      role: "assistant",
+      parts: [{ type: "research", jobId: "r-297" }],
+    });
+    registered('[{"type":"research","jobId":"');
+    const both = async () => {
+      const refused = await t.api(
+        t.f.cookies.owner,
+        "POST",
+        `/api/conversations/${conversationId}/research`,
+        {
+          text: "10월 반도체 수출을 깊이 조사해 줘",
+        },
+      );
+      const hook = await t.api(t.f.cookies.owner, "GET", `/api/conversations/${conversationId}/messages`);
+      return [
+        [refused.statusCode, refused.body],
+        [hook.statusCode, hook.body],
+      ];
+    };
+    expect(await both()).toEqual([
+      [500, '{"error":"secret_blocked"}'],
+      [500, '{"error":"secret_blocked"}'],
+    ]);
+    // The fixed body holding a value itself: nothing at all, from both (never masked again into `[숨김]`).
+    registered("secret_blocked");
+    expect(await both()).toEqual([
+      [500, ""],
+      [500, ""],
+    ]);
+    expect(t.db.$client.prepare("select count(*) as n from research_jobs").get()).toEqual({ n: 0 });
+  });
+});

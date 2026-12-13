@@ -161,6 +161,8 @@ export type FileStoreOptions = {
 export class FileStore {
   readonly paths: StoragePaths;
   private readonly now: () => number;
+  /** Called with every made file once its row is committed (`onGenerated`). */
+  private generated: ((row: FileRow) => void) | undefined;
 
   constructor(
     private readonly db: Db,
@@ -174,6 +176,16 @@ export class FileStore {
     // A deleted conversation's files go right after its rows (the route holds the lock around both).
     // What could not go now stays a job of the delete and is retried (#54, conversations/purge.ts).
     conversations.onDeleted((c) => void this.removeConversationFiles(c.ownerId, c.id));
+  }
+
+  /**
+   * The one callback after a made file is stored (#340): app.ts queues its text for extraction here, so every maker
+   * that stores through `addGenerated` — documents, python outputs, transcripts, media, web pictures (the extractor
+   * leaves those out) — is read like an upload. Called after the row committed; a callback that throws never undoes
+   * the file (it is then queued at the next start, `FileExtracts.resume`).
+   */
+  onGenerated(callback: (row: FileRow) => void): void {
+    this.generated = callback;
   }
 
   get(id: string): FileRow | undefined {
@@ -420,10 +432,11 @@ export class FileStore {
    * linked to the reply that made it (`messageId`, the run's assistant message) and without an upload id — so it is
    * never a composer file (cannot be attached to another message or removed with ✕) and it reaches a later
    * session's context while that reply is in the history (#45). It takes one of the conversation's
-   * `FILE_LIMITS.perConversation` places, checked in the same statement as the insert (`FileLimitError`).
-   * `tmp` is gone afterwards either way. `guard`: asked inside the file-write lock, right before the rename and the
-   * insert — false (or a throw) stores nothing (`FileAddCancelledError`). A writer that waited behind a backup
-   * re-checks there whether it may still store (#173 review 2: an interrupted run).
+   * `FILE_LIMITS.perConversation` places, checked in the same statement as the insert (`FileLimitError`), and once
+   * stored its text is queued for extraction (`onGenerated`, #340). `tmp` is gone afterwards either way. `guard`:
+   * asked inside the file-write lock, right before the rename and the insert — false (or a throw) stores nothing
+   * (`FileAddCancelledError`). A writer that waited behind a backup re-checks there whether it may still store (#173
+   * review 2: an interrupted run).
    */
   async addGenerated(input: {
     userId: string;
@@ -461,7 +474,7 @@ export class FileStore {
       sha256: input.sha256,
       createdAt: this.now(),
     };
-    return this.lock.write(() => {
+    const stored = await this.lock.write(() => {
       let allowed: boolean;
       try {
         allowed = input.guard?.() ?? true;
@@ -528,6 +541,14 @@ export class FileStore {
       if (!added) throw new FileLimitError();
       return row;
     });
+    // Committed (#340): its text is read in the background like an upload's. A failing callback leaves the stored file
+    // as it is — without an extraction row, which the next start queues (`FileExtracts.resume`).
+    try {
+      this.generated?.(stored);
+    } catch {
+      // queued at the next start
+    }
+    return stored;
   }
 
   /**

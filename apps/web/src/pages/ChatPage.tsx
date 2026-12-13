@@ -54,7 +54,7 @@ import {
 import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-send.js";
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
-import { useStickToBottom } from "../chat/scroll.js";
+import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
 import { sendEntry, settleFromList } from "../chat/send.js";
@@ -310,7 +310,9 @@ export function ChatPage() {
     return () => clearInterval(t);
   }, [lost]);
 
-  const { scroller, content, away, toBottom } = useStickToBottom();
+  // Following the bottom (#279): a send moves there (`toBottom` — at once for the composer's sends, once the server
+  // took it for an edit, a regenerate or a diagram fix); a result link moves away on purpose (`release`).
+  const { scroller, content, away, toBottom, release } = useStickToBottom();
 
   /** send / edit / regenerate: the response names the run that writes the reply. */
   const start = useCallback(
@@ -562,7 +564,15 @@ export function ChatPage() {
     const el = document.getElementById(`m-${target}`);
     if (!el) return;
     scrolledTo.current = linkKey;
-    el.scrollIntoView({ block: "start" });
+    // Moved there on purpose: the thread stops following, so new content never pulls it back down — and a thread drawn
+    // again (the conversation read again after its read failed) comes back here, until the user moves or sends (#279).
+    const goThere = () => {
+      const m = document.getElementById(`m-${target}`);
+      m?.scrollIntoView({ block: "start" });
+      return !!m;
+    };
+    release(goThere);
+    goThere();
   }, [
     target,
     found,
@@ -575,6 +585,7 @@ export function ChatPage() {
     searchStopped,
     foundOnce,
     messagesLoading,
+    release,
   ]);
   const retrySearch = () => {
     // The page is asked for (and counted) by the search effect, once the list is not being read.
@@ -649,67 +660,70 @@ export function ChatPage() {
   const chat = (
     <>
       <div className="thread" data-testid="thread" ref={scroller}>
-        {/* File citations and file chips open this conversation's file viewer (#24). */}
-        <FileViewContext.Provider value={id}>
-          <DiagramFixContext.Provider value={fixDiagram}>
-            <div className="col" ref={content}>
-              {conv.data?.kind === "fork" && (
-                <p className="notice info small" data-testid="fork-notice">
-                  가족이 공유한 내용을 복사한 내 대화예요. 여기서 이어가도 원래 대화는 바뀌지 않아요.
-                </p>
-              )}
-              {messages.hasNextPage && (
-                <button
-                  type="button"
-                  className="ghost small older"
-                  disabled={messages.isFetchingNextPage}
-                  onClick={loadOlder}
-                >
-                  {messages.isFetchingNextPage ? "불러오는 중…" : "이전 메시지 보기"}
-                </button>
-              )}
-              {messages.isError && (
-                <div className="notice err" role="alert">
-                  메시지를 불러오지 못했어요. {errorText(messages.error)}{" "}
-                  <button type="button" className="small" onClick={() => void messages.refetch()}>
-                    다시 시도
+        {/* A jump inside an answer (to an uncited paragraph) stops the following there (#279). */}
+        <ThreadFollow.Provider value={release}>
+          {/* File citations and file chips open this conversation's file viewer (#24). */}
+          <FileViewContext.Provider value={id}>
+            <DiagramFixContext.Provider value={fixDiagram}>
+              <div className="col" ref={content}>
+                {conv.data?.kind === "fork" && (
+                  <p className="notice info small" data-testid="fork-notice">
+                    가족이 공유한 내용을 복사한 내 대화예요. 여기서 이어가도 원래 대화는 바뀌지 않아요.
+                  </p>
+                )}
+                {messages.hasNextPage && (
+                  <button
+                    type="button"
+                    className="ghost small older"
+                    disabled={messages.isFetchingNextPage}
+                    onClick={loadOlder}
+                  >
+                    {messages.isFetchingNextPage ? "불러오는 중…" : "이전 메시지 보기"}
                   </button>
-                </div>
-              )}
-              {list?.map((m) =>
-                m.role === "user" ? (
-                  <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} />
-                ) : m.role === "system" ? (
-                  <SystemMessage key={m.id} m={m} />
-                ) : m.role === "assistant" ? (
-                  <AssistantMessage
-                    key={m.id}
-                    m={m}
-                    live={live && m.id === live.messageId ? live : null}
-                    after={after[m.id]}
-                    // A 깊이 조사 card (#211) is not an answer to regenerate.
-                    canRegenerate={
-                      !busy && m.id === lastAssistant?.id && !m.parts.some((p) => p.type === "research")
-                    }
-                    onRegenerate={regenerate}
-                    onReconnect={reconnect}
-                    onStop={stop}
+                )}
+                {messages.isError && (
+                  <div className="notice err" role="alert">
+                    메시지를 불러오지 못했어요. {errorText(messages.error)}{" "}
+                    <button type="button" className="small" onClick={() => void messages.refetch()}>
+                      다시 시도
+                    </button>
+                  </div>
+                )}
+                {list?.map((m) =>
+                  m.role === "user" ? (
+                    <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} />
+                  ) : m.role === "system" ? (
+                    <SystemMessage key={m.id} m={m} />
+                  ) : m.role === "assistant" ? (
+                    <AssistantMessage
+                      key={m.id}
+                      m={m}
+                      live={live && m.id === live.messageId ? live : null}
+                      after={after[m.id]}
+                      // A 깊이 조사 card (#211) is not an answer to regenerate.
+                      canRegenerate={
+                        !busy && m.id === lastAssistant?.id && !m.parts.some((p) => p.type === "research")
+                      }
+                      onRegenerate={regenerate}
+                      onReconnect={reconnect}
+                      onStop={stop}
+                    />
+                  ) : null,
+                )}
+                {pending.map((e) => (
+                  <PendingMessage
+                    key={e.key}
+                    e={e}
+                    canRetry={!busy}
+                    onRetry={() => {
+                      if (!outbox.locked) void go(e.key);
+                    }}
                   />
-                ) : null,
-              )}
-              {pending.map((e) => (
-                <PendingMessage
-                  key={e.key}
-                  e={e}
-                  canRetry={!busy}
-                  onRetry={() => {
-                    if (!outbox.locked) void go(e.key);
-                  }}
-                />
-              ))}
-            </div>
-          </DiagramFixContext.Provider>
-        </FileViewContext.Provider>
+                ))}
+              </div>
+            </DiagramFixContext.Provider>
+          </FileViewContext.Provider>
+        </ThreadFollow.Provider>
       </div>
       {away && (
         <div className="jump">
@@ -1082,14 +1096,21 @@ const UserMessage = memo(function UserMessage({
   canEdit,
   onEdit,
   pending,
+  sendTag,
 }: {
   m: Message;
   canEdit: boolean;
   onEdit: (messageId: string, text: string) => Promise<void>;
   /** #308: the send's answer, shown until the list has it. */
   pending?: "sent";
+  /** …and its send's tag (`sendTagOfKey`): the bubble it replaced is found again by it (#279 `threadBox`). */
+  sendTag?: string | null;
 }) {
   const text = textOf(publicParts(m.parts));
+  // What the thread's follower finds this message by when React replaces its element (#279): its id, and the send's
+  // tag — never the send's key itself (a request header's value, never in the page).
+  const tag = m.sendTag ?? sendTag;
+  const keys = tag ? `${m.id} ${tag}` : m.id;
   const [editing, setEditing] = useState<string | null>(null);
   // Keyboard users keep their place: cancelling returns to "✎ 수정", sending moves on to the composer.
   const editButton = useRef<HTMLButtonElement>(null);
@@ -1122,7 +1143,7 @@ const UserMessage = memo(function UserMessage({
   };
   if (editing !== null)
     return (
-      <div className="msg user editing" data-testid="user-message">
+      <div className="msg user editing" data-testid="user-message" data-key={keys}>
         <div className="editbox">
           <textarea
             aria-label="메시지 수정"
@@ -1162,7 +1183,7 @@ const UserMessage = memo(function UserMessage({
     );
   const fileRefs = m.parts.flatMap((p) => (p.type === "file_ref" ? [p] : []));
   return (
-    <div className="msg user" data-testid="user-message" data-pending={pending}>
+    <div className="msg user" data-testid="user-message" data-pending={pending} data-key={keys}>
       <div className="bubble">{text}</div>
       {fileRefs.length > 0 && (
         <div className="files row">
@@ -1191,9 +1212,16 @@ const noEdit = async () => {};
  * "다시 보내기" (the same send: the server writes it once).
  */
 function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boolean; onRetry: () => void }) {
-  if (e.confirmed) return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" />;
+  if (e.confirmed)
+    return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" sendTag={e.tag} />;
   return (
-    <div className={`msg user pending ${e.state}`} data-testid="user-message" data-pending={e.state}>
+    <div
+      className={`msg user pending ${e.state}`}
+      data-testid="user-message"
+      data-pending={e.state}
+      // The send's tag, as its message in the list carries it (#279): never its key.
+      data-key={e.tag ?? undefined}
+    >
       <div className="bubble">{e.text}</div>
       {e.attachments.length > 0 && (
         <div className="files row">
@@ -1249,6 +1277,7 @@ const AssistantMessage = memo(function AssistantMessage({
   return (
     <div
       id={`m-${m.id}`}
+      data-key={m.id}
       className={`msg assistant${streaming ? " streaming" : ""}`}
       data-testid="assistant"
       data-status={lost ? "lost" : status}

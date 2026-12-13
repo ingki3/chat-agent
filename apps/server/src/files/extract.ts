@@ -19,6 +19,7 @@ import { fileExtracts, fileSegments } from "../db/schema.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { knownSecrets, scrubKnownDeep, type KnownSecrets } from "../secrets/known.js";
+import { storedOrReplaced } from "../secrets/serialized.js";
 import {
   capText,
   capUnit,
@@ -61,6 +62,12 @@ export const EXTRACT_LIMITS = {
   maxOutputBytes: 64 * 1024 * 1024,
 };
 export const OCR_KINDS: ReadonlySet<FileKind> = new Set(["pdf", "png", "jpg"]);
+/**
+ * Kinds the worker has no extractor for (its `default` case, worker.mjs) — WebP pictures, audio and video (#340).
+ * Settled as `extract_unsupported` without starting the worker: it reads the whole file first (a made video may be
+ * 1 GB) and answers one over the upload size with `extract_changed`, which would tell the user the wrong thing.
+ */
+export const NO_TEXT_KINDS: ReadonlySet<FileKind> = new Set(["webp", "m4a", "mp3", "wav", "mp4"]);
 
 /** What the worker answers. */
 export type WorkerSegment = {
@@ -548,7 +555,20 @@ export class FileExtracts {
       )
       .run(EXTRACTOR_VERSION, this.now(), fileId);
     if (!this.queue.includes(fileId)) this.queue.push(fileId);
-    this.running ??= this.drain().finally(() => (this.running = undefined));
+    this.start();
+  }
+
+  /**
+   * Drains the queue unless a drain is running. Its end and the release of `running` are one step (#340 review 1): a
+   * file queued after the drain's last look at the queue but before the release saw a drain running and started none
+   * — it is picked up here by a new drain instead of staying `pending` (and `idle()` waits for that one too).
+   */
+  private start(): void {
+    if (this.running || this.closed) return;
+    this.running = this.drain().finally(() => {
+      this.running = undefined;
+      if (this.queue.length) this.start();
+    });
   }
 
   /**
@@ -643,6 +663,8 @@ export class FileExtracts {
     const started = this.now();
     let result: WorkerResult;
     if (attempts > MAX_ATTEMPTS) result = { ok: false, code: "extract_failed" };
+    // No text to read in it (#340): the worker is not started — the answer it would give a file of the upload size.
+    else if (NO_TEXT_KINDS.has(file.kind)) result = { ok: false, code: "extract_unsupported" };
     else {
       // The checked store folder (never a link) and the file in it; the sandbox reads that real path only.
       const dir = this.store.storeDir(file.userId, file.conversationId);
@@ -695,7 +717,9 @@ export class FileExtracts {
           const s = capUnit(scrubbed);
           // A sheet name comes whole: scrubbed whole, then capped for display (review #107 9차). A capped name is
           // stored with a gap, like a capped text: the unit counts as cut (a later secret extracts it again).
-          const loc = scrubKnownDeep(seg.loc, { tail: false }) as WorkerSegment["loc"];
+          // #297 (PR #346 r1 P1-1): masked with its keys kept — its structure is checked as it is stored.
+          const masked = scrubKnownDeep(seg.loc, { tail: false, keys: false }) as WorkerSegment["loc"];
+          const loc = masked === seg.loc ? { ...seg.loc } : masked;
           let nameCut = false;
           if (typeof loc.sheet === "string") {
             const capped = capText(loc.sheet, MAX_SHEET_NAME);
@@ -708,7 +732,7 @@ export class FileExtracts {
             file.id,
             count++,
             seg.unit,
-            JSON.stringify(loc),
+            storedLocator(seg.loc, loc),
             s.text,
             s.marks ? JSON.stringify(s.marks) : null,
             s.approximate ? 1 : 0,
@@ -758,3 +782,17 @@ export function extractRowsFor(db: Db, fileRows: readonly FileRow[]): Map<string
   }
   return out;
 }
+
+/**
+ * #297: a unit's locator as it is stored — `loc`, the extractor's `raw` masked by value and its sheet name capped, kept
+ * only with its structure (PR #346 r1 P1-1, r2: only the sheet name may have changed, every place and the kind byte for
+ * byte) and checked as JSON text (field by field); else the column's approved replacement, no place (`{}` — the column
+ * cannot be empty; its one reader, files/text.ts `placeOf`, gives every consumer the existing no-location path). PR #346
+ * r5: the one function the re-mask stores a unit's locator through too (`storedOrReplaced`) — a new extraction never
+ * keeps a part of a locator the re-mask would not (no second try without the sheet name).
+ */
+function storedLocator(raw: object, loc: object): string {
+  return storedOrReplaced(LOCATOR_COLUMN, raw, { after: loc })!;
+}
+
+const LOCATOR_COLUMN = "file_segments.locator" as const;

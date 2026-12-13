@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import Database from "better-sqlite3";
 import { renderPriorContext } from "./context.js";
 import { scrubKnown } from "../secrets/known.js";
+import { OutputGate, scrubForJson } from "../secrets/serialized.js";
 import { runIsolated, spawnIsolated, type SpawnIsolatedOptions } from "../isolation/sandbox.js";
 import {
   ExitUnconfirmedError,
@@ -369,6 +370,8 @@ export class Rpc {
   private buf = "";
   private nextId = 1;
   private readonly pending = new Map<number, { resolve(m: RpcMessage): void; reject(e: Error): void }>();
+  /** What app-server's stdin really got — its lines and their terminators, one after the other (PR #346 r6). */
+  private readonly out = new OutputGate();
   exited = false;
   constructor(
     private readonly child: CodexChild,
@@ -412,11 +415,12 @@ export class Rpc {
         const answer = this.handlers.answer?.(m.method, m.params ?? {});
         if (answer)
           answer.then(
-            (result) => this.write({ id, result }),
-            () => this.write({ id, error: { code: -32000, message: "refused by Agent Lee" } }),
+            // The one answer taken is a ChatGPT session's token refresh: a credential for its own process.
+            (result) => this.write({ id, result }, true),
+            () => this.answerError(id, -32000, "refused by Agent Lee"),
           );
         else {
-          this.write({ id, error: { code: -32601, message: "not supported by Agent Lee" } });
+          this.answerError(id, -32601, "not supported by Agent Lee");
           this.handlers.serverRequest(m.method);
         }
       } else if (m.id !== undefined) {
@@ -427,11 +431,42 @@ export class Rpc {
     }
   }
 
-  private write(m: RpcMessage) {
-    if (!this.exited) this.child.stdin.write(JSON.stringify(m) + "\n");
+  /**
+   * One line to app-server. #297: a line with the user's and the model's words (instructions, history, a turn) is
+   * checked as it is written — JSON's escaping can make a registered value no field holds — and masked field by field;
+   * one a known value cannot be taken out of is not written (false). `credential`: a login or a token refresh hands a
+   * credential to its own process on purpose — written as it is (and never logged).
+   */
+  private write(m: RpcMessage, credential = false): boolean {
+    if (this.exited) return false;
+    if (credential) return this.put(JSON.stringify(m), true);
+    const checked = scrubForJson(m);
+    return checked.ok && this.put(JSON.stringify(checked.value));
   }
 
-  request(method: string, params: Json): Promise<Json> {
+  /**
+   * #297 (PR #346 r6): one line as app-server's stdin really gets it — its terminator included, with what was written
+   * right before it (`OutputGate`: a value across two lines is found too). One that would hold or complete a known value
+   * is not written (false). `credential`: written as it is (a credential for its own process, on purpose).
+   */
+  private put(line: string, credential = false): boolean {
+    if (this.exited) return false;
+    const unit = line + "\n";
+    if (!credential && this.out.hits(unit).length) return false;
+    this.child.stdin.write(unit);
+    this.out.wrote(unit);
+    return true;
+  }
+
+  /**
+   * #297 (PR #346 r5, r6): our own fixed answer to a request of app-server — an error with a fixed message, a fixed
+   * body: never masked, its line checked as it is written (`put`); one holding a known value is not written.
+   */
+  private answerError(id: number | string, code: number, message: string): void {
+    this.put(JSON.stringify({ id, error: { code, message } }));
+  }
+
+  request(method: string, params: Json, opts: { credential?: boolean } = {}): Promise<Json> {
     if (this.exited) return Promise.reject(new RuntimeFailure("runtime_error"));
     const id = this.nextId++;
     return new Promise<Json>((resolve, reject) => {
@@ -459,12 +494,21 @@ export class Rpc {
           reject(e);
         },
       });
-      this.write({ id, method, params });
+      if (!this.write({ id, method, params }, opts.credential)) {
+        // Not written (#297): failed at once, as a request app-server never answered would be.
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new RuntimeFailure("runtime_error"));
+      }
     });
   }
 
-  notify(method: string, params: Json) {
-    this.write({ method, params });
+  /**
+   * A fixed notification of ours (`initialized`) — a fixed body (PR #346 r6): never masked, its line checked as it is
+   * written (`put`). False: it could not go (the caller fails the session).
+   */
+  notify(method: string, params: Json): boolean {
+    return this.put(JSON.stringify({ method, params }));
   }
 }
 
@@ -684,7 +728,7 @@ export class CodexAdapter implements RuntimeAdapter {
         clientInfo: { name: "agentlee", title: null, version: "0.1.0" },
         capabilities: { experimentalApi: false, requestAttestation: false },
       });
-      rpc.notify("initialized", {});
+      if (!rpc.notify("initialized", {})) throw new RuntimeFailure("runtime_error");
       try {
         await rpc.request("thread/delete", { threadId });
       } catch (e) {
@@ -899,22 +943,30 @@ export class CodexAdapter implements RuntimeAdapter {
         // every notification and item is still checked against the pinned protocol table (fail closed).
         capabilities: { experimentalApi: chatgpt !== undefined, requestAttestation: false },
       });
-      rpc.notify("initialized", {});
+      if (!rpc.notify("initialized", {})) throw new RuntimeFailure("runtime_error");
       cancelled();
       if (chatgpt) {
         // A token about to expire is refreshed first: one refused request fewer.
         const exp = tokenExpiry(tokens!.accessToken);
         if (exp !== undefined && exp < Date.now() + REFRESH_AHEAD_MS) await refreshTokens();
         cancelled();
-        const login = await rpc.request("account/login/start", {
-          type: "chatgptAuthTokens",
-          accessToken: tokens!.accessToken,
-          chatgptAccountId: tokens!.accountId,
-          chatgptPlanType: tokens!.planType,
-        });
+        const login = await rpc.request(
+          "account/login/start",
+          {
+            type: "chatgptAuthTokens",
+            accessToken: tokens!.accessToken,
+            chatgptAccountId: tokens!.accountId,
+            chatgptPlanType: tokens!.planType,
+          },
+          { credential: true },
+        );
         if (login.type !== "chatgptAuthTokens") throw new RuntimeFailure("runtime_auth");
       } else if (conn.auth.kind === "api_key") {
-        const login = await rpc.request("account/login/start", { type: "apiKey", apiKey: conn.auth.apiKey });
+        const login = await rpc.request(
+          "account/login/start",
+          { type: "apiKey", apiKey: conn.auth.apiKey },
+          { credential: true },
+        );
         if (login.type !== "apiKey") throw new RuntimeFailure("runtime_auth");
       }
       cancelled();

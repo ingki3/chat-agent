@@ -11,7 +11,8 @@ import type { FileWriteLock } from "../backup/lock.js";
 import type { ConversationRow, ConversationStore } from "../conversations/store.js";
 import type { Db } from "../db/client.js";
 import type { FileRow, FileStore } from "../files/store.js";
-import { isRedactedContent, scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { isRedactedContent, scrubKnown } from "../secrets/known.js";
+import { storedOrReplaced } from "../secrets/serialized.js";
 import { snippetKey } from "../citations/store.js";
 import type { SourceStore } from "../web/sources.js";
 import { WebImageStore } from "../web/images.js";
@@ -377,7 +378,7 @@ function copyCitationRows(
     if (r.locator && fileId) {
       const parsed = safeJson(r.locator);
       if (parsed && typeof parsed === "object")
-        locator = JSON.stringify(scrubKnownDeep({ ...(parsed as Record<string, unknown>), fileId }));
+        locator = storedOrReplaced("citations.locator", { ...(parsed as Record<string, unknown>), fileId });
     }
     const snippet = scrubKnown(r.snippet);
     const copy = crypto.randomUUID();

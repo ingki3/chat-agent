@@ -8,7 +8,10 @@ import { z } from "zod";
 export const FILE_LIMITS = {
   /** Per file (FR-4.6 초안: 50MB — inside Cloudflare's 100MB request limit). */
   bytes: 50 * 1024 * 1024,
-  /** Per conversation (FR-4.6 초안: 20개), attached or not yet sent. */
+  /**
+   * Per conversation (FR-4.6 초안: 20개): every file of it — uploads (sent or not), files the agent made (#340) and
+   * fork copies, a regenerated answer's too — and the places held by video and composition jobs (`placesTaken`).
+   */
   perConversation: 20,
   /** Characters of a file name kept (code points). */
   nameChars: 200,

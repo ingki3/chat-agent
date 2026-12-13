@@ -47,6 +47,13 @@ import {
   type RunRow,
 } from "../runtime/runs.js";
 import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import {
+  jsonHolds,
+  SECRET_BLOCKED,
+  SecretBlocked,
+  SEGMENT_NUMBERS,
+  storedSegments,
+} from "../secrets/serialized.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
@@ -557,6 +564,12 @@ export class MeetingService {
    * process's memory only, never logged; stored when the meeting ends or stops, lost with a restart.
    */
   private readonly held = new Map<string, Held>();
+  /**
+   * #297 (PR #346 r7): the segments a replacement took whole, by meeting and piece row — known from the replacement
+   * itself (`storedSegments`), never from a text equal to the mask (a speaker's own words may begin with it). Held words
+   * are never added to them. In memory, as the held words are; gone with them.
+   */
+  private readonly replaced = new Map<string, Map<string, Set<number>>>();
   private readonly offRegistered: () => void;
   /**
    * The one ledger of ends asked for (PR #278 replan 2, RE1): every path that ends a meeting — a stop (the user's, the
@@ -2069,6 +2082,7 @@ export class MeetingService {
   private afterStop(conversationId: string, code: MeetingCode): void {
     // Its held words were stored by the stop's own transaction (committed now).
     this.held.delete(conversationId);
+    this.replaced.delete(conversationId);
     // #287 (T4): a stopped meeting is translated no further — its batch stopped, its answer never stored.
     this.translator?.drop(conversationId);
     if (
@@ -2084,26 +2098,69 @@ export class MeetingService {
   }
 
   /**
-   * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
-   * the transcript's). Stored words only grow.
+   * #297 (PR #346 r5): a piece's segments as they will be stored — every write here (new segments, their words, the
+   * speakers, the held words) and the re-mask alike, through the one function the rescrub stores them through too
+   * (secrets/serialized.ts `storedSegments`): a segment a value touches keeps its times and speaker, its words the mask
+   * alone; not clean even so, the column's approved replacement — no segments (logged with its fixed code). Never
+   * refused: a meeting never stops on it.
    */
-  private appendWords(writes: readonly Write[], v: number, t: number): void {
+  private storedSegs(meetingId: string, rowId: string, segs: Segment[]): Segment[] {
+    const out = storedSegments(segs, this.o.registry ?? knownSecrets);
+    if (segs.length && !out.segments.length)
+      logEvent(this.o.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
+    if (out.replaced.size) {
+      const rows = this.replaced.get(meetingId) ?? new Map<string, Set<number>>();
+      const marks = rows.get(rowId) ?? new Set<number>();
+      for (const k of out.replaced) marks.add(k);
+      rows.set(rowId, marks);
+      this.replaced.set(meetingId, rows);
+    }
+    return out.segments;
+  }
+
+  /**
+   * Masked words added to the segments they belong to (`segs`, copies) — PR #346 r6: the text a segment stores is put
+   * together before its replacement is decided (`storedSegs`), and never added to a segment its replacement took whole
+   * (its words the mask alone): what the re-mask of the whole text stores too. PR #346 r7: a segment taken whole is one
+   * the replacement marked (`marks`) and still the mask alone — a speaker's words that begin with the mask's text get
+   * the rest of their words.
+   */
+  private static addWords(segs: Segment[], ws: readonly Write[], marks?: ReadonlySet<number>): void {
+    for (const w of ws) {
+      const s = segs[w.index];
+      if (s && !(marks?.has(w.index) && s.text === KNOWN_PLACEHOLDER)) s.text += w.text;
+    }
+  }
+
+  /** What `addWords` holds to for a piece row: the segments a replacement took whole. */
+  private marksOf(meetingId: string, rowId: string): ReadonlySet<number> | undefined {
+    return this.replaced.get(meetingId)?.get(rowId);
+  }
+
+  /**
+   * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
+   * the transcript's). Stored words only grow — as every write of them, through `storedSegs` (never refused).
+   */
+  private appendWords(meetingId: string, writes: readonly Write[], v: number, t: number): void {
     const byRow = new Map<string, Write[]>();
     for (const w of writes) byRow.set(w.rowId, [...(byRow.get(w.rowId) ?? []), w]);
     for (const [rowId, ws] of byRow) {
       const r = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, rowId)).get();
       if (!r?.segments) continue;
       const segs = r.segments.map((x) => ({ ...x }));
-      for (const w of ws) if (segs[w.index]) segs[w.index]!.text += w.text;
+      MeetingService.addWords(segs, ws, this.marksOf(meetingId, rowId));
       this.o.db
         .update(meetingPieces)
-        .set({ segments: segs, version: v, updatedAt: t })
+        .set({ segments: this.storedSegs(meetingId, rowId, segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, rowId))
         .run();
     }
   }
 
-  /** Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). */
+  /**
+   * Inside a transaction: the held characters stored, masked (the meeting ends or stops — 확정 사항 4 keeps them). Never
+   * refused (PR #346 r2: the end and the stop must go through): every row as `storedSegs` stores it (PR #346 r5).
+   */
   private flushHeld(meetingId: string): void {
     // Memory is left as it is: the caller forgets the held words once this transaction committed (review r5).
     const held = this.held.get(meetingId);
@@ -2124,12 +2181,12 @@ export class MeetingService {
       setImmediate(() => this.o.cleanup?.());
       this.o.db
         .update(meetingPieces)
-        .set({ segments: segs, version: v, updatedAt: t })
+        .set({ segments: this.storedSegs(meetingId, p.id, segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, p.id))
         .run();
     }
     const r = maskStream(whole.held, [], true);
-    this.appendWords(r.writes, v, t);
+    this.appendWords(meetingId, r.writes, v, t);
   }
 
   /**
@@ -2149,26 +2206,39 @@ export class MeetingService {
         let hit = true;
         if (o.look) {
           const joined = texts.join("") + (held?.parts.map((p) => p.raw).join("") ?? "");
-          hit = knownMasks(joined, { tail: true, all: true, registry: o.look }).length > 0;
+          // #297: the rows as they are stored too — a value only their JSON text holds.
+          hit =
+            knownMasks(joined, { tail: true, all: true, registry: o.look }).length > 0 ||
+            rows.some((p) => !!p.segments && jsonHolds(JSON.stringify(p.segments), o.look, SEGMENT_NUMBERS));
         }
         const r = hit ? maskMeeting(texts, held) : { stored: texts, held };
-        if (hit && r.stored.some((x, i) => x !== texts[i])) {
+        // #297: the final result first — each row's segments with the masked words, as they will be stored — and only
+        // from it what changed (the rows, the versions, the clean-up mark, the translations' lines).
+        let k = 0;
+        const finals = rows.map((p) => {
+          if (!p.segments) return p.segments;
+          const segs = p.segments.map((x) => ({ ...x, text: r.stored[k++]! }));
+          return hit ? this.storedSegs(id, p.id, segs) : segs;
+        });
+        const differs = rows.map(
+          (p, i) => !!p.segments && JSON.stringify(finals[i]) !== JSON.stringify(p.segments),
+        );
+        if (differs.some(Boolean)) {
           const v = this.bump(id);
           const t = this.now();
-          let k = 0;
-          for (const p of rows) {
-            const segs = (p.segments ?? []).map((x) => ({ ...x, text: r.stored[k++]! }));
-            if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+          rows.forEach((p, i) => {
+            if (!differs[i]) return;
             this.o.db
               .update(meetingPieces)
-              .set({ segments: segs, version: v, updatedAt: t })
+              .set({ segments: finals[i]!, version: v, updatedAt: t })
               .where(eq(meetingPieces.id, p.id))
               .run();
-          }
+          });
           changed = true;
           this.markCleanup();
           o.inTx?.();
         }
+        const stored = finals.flatMap((segs) => (segs ?? []).map((x) => x.text));
         // #287 (T3, P1, P2): in the same transaction, with the lines as they read after it — the translations whose
         // source reads differently now removed, the rest masked as one text in line order, and every piece whose
         // shown lines changed given the new version.
@@ -2178,7 +2248,9 @@ export class MeetingService {
           const tail = renderHeld(r.held).flatMap((w) =>
             seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
           );
-          const tr = this.translator.remaskInTx(id, this.linesOf(m, rows, r.stored, tail), o.look);
+          // The rows as they now are (a row emptied by its neutral value has no lines left).
+          const now = rows.map((p, i) => ({ ...p, segments: finals[i] ?? p.segments }));
+          const tr = this.translator.remaskInTx(id, this.linesOf(m, now, stored, tail), o.look);
           if (tr.changed) {
             changed = true;
             removed = tr.removed;
@@ -2302,6 +2374,7 @@ export class MeetingService {
     if (c.kind !== "meeting") return;
     this.closeFollowers(c.id);
     this.held.delete(c.id);
+    this.replaced.delete(c.id);
     this.keptPending.delete(c.id);
     this.pendingEnds.delete(c.id);
     this.liveMinutes.delete(c.id);
@@ -2414,9 +2487,17 @@ export class MeetingService {
       if (
         e instanceof RunAccessDenied ||
         e instanceof NotConversationOwnerError ||
-        e instanceof IdempotencyConflictError
+        e instanceof IdempotencyConflictError ||
+        // #297 (PR #346 r2): its request refused for good (a known value its parts cannot be rid of) — decided too, never
+        // tried again on every pass.
+        e instanceof SecretBlocked
       ) {
         // Decided: through the ledger (review r7, rule B) — later ticks only write it again.
+        if (e instanceof SecretBlocked)
+          logEvent(this.o.log, "warn", "secrets.payload_blocked", {
+            conversationId: id,
+            errorCode: SECRET_BLOCKED,
+          });
         this.requestFail(m, "meeting_minutes_failed");
         return;
       }
@@ -2880,7 +2961,7 @@ export class MeetingService {
           if (!changed) continue;
           this.o.db
             .update(meetingPieces)
-            .set({ segments: segs, version: v, updatedAt: t })
+            .set({ segments: this.storedSegs(conversationId, r.id, segs), version: v, updatedAt: t })
             .where(eq(meetingPieces.id, r.id))
             .run();
         }
@@ -3308,7 +3389,10 @@ export class MeetingService {
         })
         .immediate();
       // Its held words went in with the meeting's end (committed now).
-      if (ended) this.held.delete(m.conversationId);
+      if (ended) {
+        this.held.delete(m.conversationId);
+        this.replaced.delete(m.conversationId);
+      }
       if (ended || missing.length) this.changed(m.conversationId);
       if (ended)
         logEvent(this.o.log, "info", "meeting.ended", {
@@ -3680,20 +3764,32 @@ export class MeetingService {
         const now = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, row.id)).get();
         if (!now || (append ? now.status !== "done" : now.status !== "transcribing")) return false;
         const own = append ? (now.segments ?? []) : [];
-        // The new segments stored with no words yet: their words are appended below (or held).
-        const fresh = segments.map((x) => ({ ...x, text: "" }));
         const r = maskStream(
           this.held.get(meetingId),
           segments.map((x, i) => ({ rowId: row.id, index: own.length + i, raw: x.text })),
           false,
         );
+        // PR #346 r6: this row's words (what is not held) put into its segments before anything is decided — the row
+        // stored once, with its text (never a replacement made of empty words and then added to); words of earlier
+        // rows (held there before) appended to those.
+        const segs = [...own.map((x) => ({ ...x })), ...segments.map((x) => ({ ...x, text: "" }))];
+        MeetingService.addWords(
+          segs,
+          r.writes.filter((w) => w.rowId === row.id),
+          this.marksOf(meetingId, row.id),
+        );
         const v = this.bump(meetingId);
         this.o.db
           .update(meetingPieces)
-          .set({ ...set, segments: [...own, ...fresh], version: v, updatedAt: t })
+          .set({ ...set, segments: this.storedSegs(meetingId, row.id, segs), version: v, updatedAt: t })
           .where(eq(meetingPieces.id, row.id))
           .run();
-        this.appendWords(r.writes, v, t);
+        this.appendWords(
+          meetingId,
+          r.writes.filter((w) => w.rowId !== row.id),
+          v,
+          t,
+        );
         held = r.held;
         return true;
       })
@@ -3790,7 +3886,7 @@ export class MeetingService {
             v ??= this.bump(meetingId);
             this.o.db
               .update(meetingPieces)
-              .set({ segments: segs, version: v, updatedAt: t })
+              .set({ segments: this.storedSegs(meetingId, r.id, segs), version: v, updatedAt: t })
               .where(eq(meetingPieces.id, r.id))
               .run();
           }

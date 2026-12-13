@@ -13,7 +13,7 @@ import { findSnippetAt } from "../citations/verify.js";
 import { scrubKnown } from "../secrets/known.js";
 import type { SegmentRow } from "./extract.js";
 import { parseMarks, type Mark } from "./scrub.js";
-import { isBox, prefixHash, sameUnitAddress, segmentLocator, union } from "./text.js";
+import { isBox, placeOf, prefixHash, sameUnitAddress, segmentLocator, union } from "./text.js";
 import type { FileRow } from "./store.js";
 
 /**
@@ -51,15 +51,6 @@ export type CitedPassage = {
 /** What the viewer knows of each unit now, by `seq`: its `unitHashOf` and its sheet's number (#186 review 4·5차). */
 export type UnitsNow = ReadonlyMap<number, { hash: string; sheetNo: number | undefined }>;
 
-type StoredLoc = { split?: unknown };
-const storedSplit = (seg: Pick<SegmentRow, "locator">): boolean => {
-  try {
-    return (JSON.parse(seg.locator) as StoredLoc).split === true;
-  } catch {
-    return false;
-  }
-};
-
 /** The known fields of a mark only (cells, lines, boxes) — nothing else a stored mark might carry. */
 function viewMarks(marks: readonly Mark[] | null, length: number): ViewMark[] {
   const out: ViewMark[] = [];
@@ -80,8 +71,11 @@ function viewMarks(marks: readonly Mark[] | null, length: number): ViewMark[] {
 }
 
 /** One segment as the viewer gets it. Its text and locator are already scrubbed (`FileExtracts.segments`). */
-export function viewSegment(file: Pick<FileRow, "id" | "sha256">, seg: SegmentRow): ViewSegment {
-  const approximate = !!seg.approximate;
+export function viewSegment(file: Pick<FileRow, "id" | "sha256" | "kind">, seg: SegmentRow): ViewSegment {
+  // A unit of no place (#297, `placeOf` — the one reader): served as an approximate one of no place, its kind alone.
+  const place = placeOf(seg);
+  const approximate = !!seg.approximate || !place;
+  const sheetNo = sheetNoOf(place);
   return {
     seq: seg.seq,
     locator: segmentLocator(file, seg),
@@ -90,18 +84,14 @@ export function viewSegment(file: Pick<FileRow, "id" | "sha256">, seg: SegmentRo
     marks: approximate ? [] : viewMarks(parseMarks(seg.marks), seg.text.length),
     approximate,
     cut: !!seg.cut,
-    split: storedSplit(seg),
-    ...(sheetNoOf(seg) !== undefined ? { sheetNo: sheetNoOf(seg) } : {}),
+    split: place?.split === true,
+    ...(sheetNo !== undefined ? { sheetNo } : {}),
   };
 }
 
-const sheetNoOf = (seg: SegmentRow): number | undefined => {
-  try {
-    const n = (JSON.parse(seg.locator) as { sheetNo?: unknown }).sheetNo;
-    return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : undefined;
-  } catch {
-    return undefined;
-  }
+const sheetNoOf = (place: { sheetNo?: unknown } | undefined): number | undefined => {
+  const n = place?.sheetNo;
+  return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : undefined;
 };
 
 /** Sheet names are file text: compared as served (scrubbed with the secrets known now). */

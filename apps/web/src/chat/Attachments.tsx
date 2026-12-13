@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FILE_ACCEPT, FILE_LIMITS, fileKindOf, type UploadedFile } from "@agentlee/shared";
 import { useQueryClient } from "@tanstack/react-query";
-import { errorText, files as filesApi } from "../api.js";
+import { errorText, files as filesApi, TOO_MANY_FILES_TEXT } from "../api.js";
 import { watchExtract } from "./extract-watch.js";
 
 /**
@@ -31,7 +31,8 @@ export function precheck(file: File, taken: number): string | undefined {
     return "지원하지 않는 형식이에요 (PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG).";
   if (file.size > FILE_LIMITS.bytes) return "50MB를 넘어서 올릴 수 없어요.";
   if (file.size === 0) return "빈 파일이에요.";
-  if (taken >= FILE_LIMITS.perConversation) return "한 대화에 파일은 20개까지예요.";
+  // Files the agent made in this conversation are among `taken` too (#340: the same words as the server's refusal).
+  if (taken >= FILE_LIMITS.perConversation) return TOO_MANY_FILES_TEXT;
   return undefined;
 }
 
@@ -337,7 +338,7 @@ export function AttachButton({ onPick, disabled }: { onPick: (files: File[]) => 
         type="button"
         className="ghost"
         aria-label="파일 첨부"
-        title="파일 첨부 (파일당 50MB, 대화당 20개)"
+        title={`파일 첨부 (파일당 50MB) · ${TOO_MANY_FILES_TEXT}`}
         disabled={disabled}
         onClick={() => input.current?.click()}
       >

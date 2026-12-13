@@ -10,6 +10,7 @@ import {
   type UsageReport,
 } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
+import { SECRET_BLOCKED, textHolds } from "../secrets/serialized.js";
 import type { UsageAttempt } from "../usage/store.js";
 import type { Clock } from "./clock.js";
 
@@ -166,6 +167,9 @@ export async function runStep(spec: StepSpec, deps: StepDeps): Promise<StepResul
         return snapshot();
       }
       const turnText = typeof spec.text === "function" ? spec.text() : spec.text;
+      // #297: the turn exactly as it is sent, checked whole (its JSON lines' escaping, the syntax between fields) — one a
+      // known value is left in is not sent (the step fails as a runtime error).
+      if (textHolds(turnText)) throw new Error(SECRET_BLOCKED);
       turn = session.turn({ text: turnText, model: spec.model, effort: spec.effort ?? undefined });
       for await (const ev of turn.events) {
         if (ended) break;

@@ -788,7 +788,7 @@ export function sentenceEndMarkers(
 }
 
 /**
- * A line right after a table that says where it is from: `출처: …`, `(자료: …)`, `※ …`, `표 1. …`, `표 1 전형별 인원`.
+ * A line right after a table that says where it is from: `출처: …`, `(자료: …)`, `※ …`, `표 1. …`, `표 1 노선별 요금`.
  */
 const CAPTION = /^[\s*_(（[]*(?:(?:출처|자료|근거|source|표)\s*[:：.)\]]|표\s*\d+(?=[\s:：.)\]]))|^\s*※/iu;
 /** The visible line under a drawn chart or card that cites it: `출처: …` (or `(출처: …)`) only. */
@@ -904,7 +904,7 @@ function endsPart(text: string, start: number, end: number): boolean {
   const k = lastMark(text, start, end);
   if (k < start || !/[…:：]/u.test(text[k]!)) return false;
   // `09:` then `30` in the next part is a time (review 8·9·10차) — only the strict H:MM / HH:MM form: one or two
-  // digits, the colon, exactly two digits, then no digit. `변경안 2:` then `2027학년도…` is a stop.
+  // digits, the colon, exactly two digits, then no digit. `변경안 2:` then `2027년…` is a stop.
   // Any decimal digits (`０９：３０` too) and either colon (review 10차); the hour is read within this paragraph only.
   if (text[k] === "…") return true;
   const time =

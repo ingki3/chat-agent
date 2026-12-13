@@ -8,6 +8,7 @@ import type { SkillResult, ToolScope } from "@agentlee/mcp-tools";
 import { DOC_CREATE_TOOL, XLSX_FILL_TOOL } from "@agentlee/mcp-tools/docgen";
 import {
   DOC_HWP_HINT,
+  DOC_TOO_MANY_FILES_HINT,
   DOC_UNSUPPORTED_TEXT_HINT,
   DOC_KINDS,
   DOC_LIMITS,
@@ -288,7 +289,8 @@ export class DocGenService {
           ...(guard ? { guard } : {}),
         });
       } catch (e) {
-        if (e instanceof FileLimitError) throw new DocError("doc_too_many_files");
+        // Made files take places like uploads: fixed words on what to tell the user (#340).
+        if (e instanceof FileLimitError) throw new DocError("doc_too_many_files", DOC_TOO_MANY_FILES_HINT);
         if (e instanceof FileAddCancelledError) throw new DocError("doc_failed");
         // The reply or the conversation went while the file was being made (their foreign keys).
         if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_FOREIGNKEY")

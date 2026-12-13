@@ -27,6 +27,7 @@ import {
   type UsageReport,
 } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
+import { SECRET_BLOCKED, textHolds } from "../secrets/serialized.js";
 import type { UsageAttempt } from "../usage/store.js";
 import { ALLOWED, gatherInput, resumeCheckpoint, type PackedInput } from "./input.js";
 import { dreamingRequest, dreamingSystemPrompt, parseDreamingOutput, type DocItems } from "./prompt.js";
@@ -55,7 +56,15 @@ const OUTPUT_RESERVE = 16_000;
 const OUTPUT_MAX = 100_000;
 
 export type DreamingFailureCode =
-  "no_connection" | "connection_limited" | "runtime_auth" | "model_error" | "timeout" | "too_large";
+  | "no_connection"
+  | "connection_limited"
+  | "runtime_auth"
+  | "model_error"
+  | "timeout"
+  | "too_large"
+  // #297: the request holds a known value its fields could not be masked out of — not sent (stored and shown as
+  // `model_error`, logged as `secret_blocked`).
+  | "secret_blocked";
 
 export type RunRequest = {
   userId: string;
@@ -223,7 +232,17 @@ export class DreamingRunner {
       return await this.attempt(req, runId, counts, end, prompt.content);
     } catch (e) {
       if (e instanceof Gone) return end("failed", "interrupted");
-      const code = e instanceof Failed ? e.code : "model_error";
+      let code: string = e instanceof Failed ? e.code : "model_error";
+      // #297: a request a known value could not be taken out of — logged with its own fixed code; recorded and shown
+      // as the existing model failure (no new screen wording).
+      if (code === "secret_blocked") {
+        logEvent(this.deps.log, "warn", "secrets.payload_blocked", {
+          userId: req.userId,
+          runId,
+          errorCode: SECRET_BLOCKED,
+        });
+        code = "model_error";
+      }
       try {
         store.finishRun(runId, "failed", code, counts);
       } catch {
@@ -555,6 +574,8 @@ export class DreamingRunner {
       });
       startedId = session.externalSessionId;
       if (timedOut) throw new Failed("timeout");
+      // #297: the request exactly as it is sent, checked whole (its JSON's escaping, the syntax between fields).
+      if (textHolds(a.request)) throw new Failed("secret_blocked");
       turn = session.turn({ text: a.request, model: a.model, effort: a.effort });
       for await (const ev of turn.events) {
         if (ev.type === "text_delta") {
