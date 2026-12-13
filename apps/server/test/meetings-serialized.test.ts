@@ -448,3 +448,26 @@ describe("a segment's words put together before its replacement is decided (PR #
     for (const [, texts] of words) for (const x of texts) expect(x).toBe(KNOWN_PLACEHOLDER);
   });
 });
+
+describe("a speaker's words that begin with the mask's own text are kept whole (PR #346 r7, C8)", () => {
+  // Nothing registered: words that begin with `[숨김]`, the rest held back at the hold's boundary (128) or either side.
+  for (const n of [127, 128, 129])
+    it(`${n} characters after it: every segment stored with all its words`, async () => {
+      const words = `${KNOWN_PLACEHOLDER}${"가".repeat(n)}`;
+      const t = await app({ texts: Object.fromEntries([100, 101, 200, 201].map((v) => [v, words])) });
+      const m = await create(t, {});
+      const id = m.conversation.id;
+      await upload(t, m, [1, 2]);
+      expect((await t.finish(m, 2)).statusCode).toBe(200);
+      await t.settle(id);
+      const stored = (
+        t.db.$client
+          .prepare("select segments from meeting_pieces where meeting_id = ? order by seq")
+          .all(id) as {
+          segments: string | null;
+        }[]
+      ).flatMap((r) => (JSON.parse(r.segments ?? "[]") as { text: string }[]).map((x) => x.text));
+      expect(stored.length).toBeGreaterThanOrEqual(3);
+      for (const x of stored) expect(x).toBe(words);
+    });
+});

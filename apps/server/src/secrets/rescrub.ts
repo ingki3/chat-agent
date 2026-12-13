@@ -701,7 +701,7 @@ export class StoredRescrub {
         });
         if (r.segments === null) return;
         // PR #346 r5: through the one function every new write of them stores through too (`storedSegments`).
-        const json = JSON.stringify(hit ? storedSegments(next, this.registry) : next);
+        const json = JSON.stringify(hit ? storedSegments(next, this.registry).segments : next);
         if (json === r.segments) return;
         sql
           .prepare(`update meeting_pieces set segments = ?, version = ? where id = ?`)

@@ -564,6 +564,12 @@ export class MeetingService {
    * process's memory only, never logged; stored when the meeting ends or stops, lost with a restart.
    */
   private readonly held = new Map<string, Held>();
+  /**
+   * #297 (PR #346 r7): the segments a replacement took whole, by meeting and piece row — known from the replacement
+   * itself (`storedSegments`), never from a text equal to the mask (a speaker's own words may begin with it). Held words
+   * are never added to them. In memory, as the held words are; gone with them.
+   */
+  private readonly replaced = new Map<string, Map<string, Set<number>>>();
   private readonly offRegistered: () => void;
   /**
    * The one ledger of ends asked for (PR #278 replan 2, RE1): every path that ends a meeting — a stop (the user's, the
@@ -2076,6 +2082,7 @@ export class MeetingService {
   private afterStop(conversationId: string, code: MeetingCode): void {
     // Its held words were stored by the stop's own transaction (committed now).
     this.held.delete(conversationId);
+    this.replaced.delete(conversationId);
     // #287 (T4): a stopped meeting is translated no further — its batch stopped, its answer never stored.
     this.translator?.drop(conversationId);
     if (
@@ -2097,40 +2104,54 @@ export class MeetingService {
    * alone; not clean even so, the column's approved replacement — no segments (logged with its fixed code). Never
    * refused: a meeting never stops on it.
    */
-  private storedSegs(segs: Segment[]): Segment[] {
+  private storedSegs(meetingId: string, rowId: string, segs: Segment[]): Segment[] {
     const out = storedSegments(segs, this.o.registry ?? knownSecrets);
-    if (segs.length && !out.length)
+    if (segs.length && !out.segments.length)
       logEvent(this.o.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
-    return out;
+    if (out.replaced.size) {
+      const rows = this.replaced.get(meetingId) ?? new Map<string, Set<number>>();
+      const marks = rows.get(rowId) ?? new Set<number>();
+      for (const k of out.replaced) marks.add(k);
+      rows.set(rowId, marks);
+      this.replaced.set(meetingId, rows);
+    }
+    return out.segments;
   }
 
   /**
    * Masked words added to the segments they belong to (`segs`, copies) — PR #346 r6: the text a segment stores is put
    * together before its replacement is decided (`storedSegs`), and never added to a segment its replacement took whole
-   * (its words the mask alone): what the re-mask of the whole text stores too.
+   * (its words the mask alone): what the re-mask of the whole text stores too. PR #346 r7: a segment taken whole is one
+   * the replacement marked (`marks`) and still the mask alone — a speaker's words that begin with the mask's text get
+   * the rest of their words.
    */
-  private static addWords(segs: Segment[], ws: readonly Write[]): void {
+  private static addWords(segs: Segment[], ws: readonly Write[], marks?: ReadonlySet<number>): void {
     for (const w of ws) {
       const s = segs[w.index];
-      if (s && s.text !== KNOWN_PLACEHOLDER) s.text += w.text;
+      if (s && !(marks?.has(w.index) && s.text === KNOWN_PLACEHOLDER)) s.text += w.text;
     }
+  }
+
+  /** What `addWords` holds to for a piece row: the segments a replacement took whole. */
+  private marksOf(meetingId: string, rowId: string): ReadonlySet<number> | undefined {
+    return this.replaced.get(meetingId)?.get(rowId);
   }
 
   /**
    * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
    * the transcript's). Stored words only grow — as every write of them, through `storedSegs` (never refused).
    */
-  private appendWords(writes: readonly Write[], v: number, t: number): void {
+  private appendWords(meetingId: string, writes: readonly Write[], v: number, t: number): void {
     const byRow = new Map<string, Write[]>();
     for (const w of writes) byRow.set(w.rowId, [...(byRow.get(w.rowId) ?? []), w]);
     for (const [rowId, ws] of byRow) {
       const r = this.o.db.select().from(meetingPieces).where(eq(meetingPieces.id, rowId)).get();
       if (!r?.segments) continue;
       const segs = r.segments.map((x) => ({ ...x }));
-      MeetingService.addWords(segs, ws);
+      MeetingService.addWords(segs, ws, this.marksOf(meetingId, rowId));
       this.o.db
         .update(meetingPieces)
-        .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
+        .set({ segments: this.storedSegs(meetingId, rowId, segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, rowId))
         .run();
     }
@@ -2160,12 +2181,12 @@ export class MeetingService {
       setImmediate(() => this.o.cleanup?.());
       this.o.db
         .update(meetingPieces)
-        .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
+        .set({ segments: this.storedSegs(meetingId, p.id, segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, p.id))
         .run();
     }
     const r = maskStream(whole.held, [], true);
-    this.appendWords(r.writes, v, t);
+    this.appendWords(meetingId, r.writes, v, t);
   }
 
   /**
@@ -2197,7 +2218,7 @@ export class MeetingService {
         const finals = rows.map((p) => {
           if (!p.segments) return p.segments;
           const segs = p.segments.map((x) => ({ ...x, text: r.stored[k++]! }));
-          return hit ? this.storedSegs(segs) : segs;
+          return hit ? this.storedSegs(id, p.id, segs) : segs;
         });
         const differs = rows.map(
           (p, i) => !!p.segments && JSON.stringify(finals[i]) !== JSON.stringify(p.segments),
@@ -2353,6 +2374,7 @@ export class MeetingService {
     if (c.kind !== "meeting") return;
     this.closeFollowers(c.id);
     this.held.delete(c.id);
+    this.replaced.delete(c.id);
     this.keptPending.delete(c.id);
     this.pendingEnds.delete(c.id);
     this.liveMinutes.delete(c.id);
@@ -2939,7 +2961,7 @@ export class MeetingService {
           if (!changed) continue;
           this.o.db
             .update(meetingPieces)
-            .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
+            .set({ segments: this.storedSegs(conversationId, r.id, segs), version: v, updatedAt: t })
             .where(eq(meetingPieces.id, r.id))
             .run();
         }
@@ -3367,7 +3389,10 @@ export class MeetingService {
         })
         .immediate();
       // Its held words went in with the meeting's end (committed now).
-      if (ended) this.held.delete(m.conversationId);
+      if (ended) {
+        this.held.delete(m.conversationId);
+        this.replaced.delete(m.conversationId);
+      }
       if (ended || missing.length) this.changed(m.conversationId);
       if (ended)
         logEvent(this.o.log, "info", "meeting.ended", {
@@ -3751,14 +3776,16 @@ export class MeetingService {
         MeetingService.addWords(
           segs,
           r.writes.filter((w) => w.rowId === row.id),
+          this.marksOf(meetingId, row.id),
         );
         const v = this.bump(meetingId);
         this.o.db
           .update(meetingPieces)
-          .set({ ...set, segments: this.storedSegs(segs), version: v, updatedAt: t })
+          .set({ ...set, segments: this.storedSegs(meetingId, row.id, segs), version: v, updatedAt: t })
           .where(eq(meetingPieces.id, row.id))
           .run();
         this.appendWords(
+          meetingId,
           r.writes.filter((w) => w.rowId !== row.id),
           v,
           t,
@@ -3859,7 +3886,7 @@ export class MeetingService {
             v ??= this.bump(meetingId);
             this.o.db
               .update(meetingPieces)
-              .set({ segments: this.storedSegs(segs), version: v, updatedAt: t })
+              .set({ segments: this.storedSegs(meetingId, r.id, segs), version: v, updatedAt: t })
               .where(eq(meetingPieces.id, r.id))
               .run();
           }

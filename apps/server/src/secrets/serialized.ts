@@ -664,17 +664,26 @@ export function storedOrReplaced(
  * alike: their JSON text checked whole; a value only that text holds masked in the words it came from; a segment it
  * still touches replaced (`replacementSegment`); not clean even so, the column's replacement: no segments. Never refused.
  * A chance match of a numeric secret in a segment's times or speaker number (the server's) is not counted.
+ * `replaced` (PR #346 r7): the segments the replacement took whole — known from the replacement itself, never from their
+ * text (a speaker's own words may well begin with the mask's text).
  */
 export function storedSegments<S extends { text?: unknown }>(
   segs: readonly S[],
   registry: KnownSecrets = knownSecrets,
-): S[] {
-  const r = scrubArrayForJson(segs, replacementSegment, {
-    registry,
-    serverNumbers: SEGMENT_NUMBERS,
-    spec: SEGMENT_SPEC,
-  });
-  return r.ok ? r.value : (JSON.parse(replacementOf("meeting_pieces.segments")!) as S[]);
+): { segments: S[]; replaced: ReadonlySet<number> } {
+  const made = new Set<S>();
+  const r = scrubArrayForJson(
+    segs,
+    (x) => {
+      const y = replacementSegment(x);
+      made.add(y);
+      return y;
+    },
+    { registry, serverNumbers: SEGMENT_NUMBERS, spec: SEGMENT_SPEC },
+  );
+  if (!r.ok)
+    return { segments: JSON.parse(replacementOf("meeting_pieces.segments")!) as S[], replaced: new Set() };
+  return { segments: r.value, replaced: new Set(r.value.flatMap((x, k) => (made.has(x) ? [k] : []))) };
 }
 
 /** The items of a JSON array whose serialized text a known value (not a server number's chance match) touches. */
