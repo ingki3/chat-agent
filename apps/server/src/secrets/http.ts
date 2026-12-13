@@ -1,10 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { logEvent } from "../logging.js";
 import { knownSecrets, scrubKnown, scrubKnownAscii, scrubKnownDeep } from "./known.js";
-import { finalHits, jsonHolds, SECRET_BLOCKED, scrubForJson } from "./serialized.js";
-
-/** #297: the fixed body of a JSON answer a known value could not be taken out of. */
-const BLOCKED_BODY = JSON.stringify({ error: SECRET_BLOCKED });
+import { blockedBody, finalHits, jsonHolds, SECRET_BLOCKED, scrubForJson } from "./serialized.js";
 
 /** Content types whose bodies are text (scrubbed); anything else (PNG, PDF, fonts) is binary and left alone. */
 const TEXTUAL = /json|^text\/|svg|xml|javascript|ecmascript|csv|markdown|x-www-form-urlencoded/i;
@@ -63,7 +60,8 @@ export function registerResponseScrub(app: FastifyInstance): void {
         else {
           logEvent(reply.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
           reply.code(500);
-          out = BLOCKED_BODY;
+          // The one maker of it (a route's refusal too): the fixed body, or nothing when it holds a value itself.
+          out = blockedBody();
         }
       } catch {
         // not JSON after all: the text scrub stands

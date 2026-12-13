@@ -42,6 +42,16 @@ export { SETTLE_ROUNDS };
 /** The fixed code of a payload that could not be made safe (logs, the fixed error body). */
 export const SECRET_BLOCKED = "secret_blocked";
 
+/**
+ * #297 (PR #346 r4): the body of an answer refused for a known value — the one maker of it (the HTTP hook's own refusal
+ * and a route's, the research start): the fixed `{"error":"secret_blocked"}`, or nothing at all when that very text
+ * holds a registered value (never the fixed body masked again).
+ */
+export function blockedBody(registry: KnownSecrets = knownSecrets): string {
+  const body = JSON.stringify({ error: SECRET_BLOCKED });
+  return finalHits(body, registry).length ? "" : body;
+}
+
 /** A write refused because a known value could not be taken out of what it would store (`SECRET_BLOCKED`). */
 export class SecretBlocked extends Error {
   readonly code = SECRET_BLOCKED;

@@ -374,8 +374,7 @@ export class ResearchEngine {
         });
         // #297 (PR #346 r3): the card must hold the job as it was asked — its approve and cancel are on it. Replaced by
         // a masked part (a known value its id could not keep), the job is not made: all of it rolled back.
-        const stored = card.parts as MessagePart[];
-        if (!stored.some((p) => p.type === "research" && p.jobId === id)) throw new SecretBlocked();
+        if (!this.cardHolds(card.id, id)) throw new SecretBlocked();
         // The job reads the files of this question and the conversation's earlier ones (#211 decision 5).
         // Never a web picture's copy (#307): no text source (it is never extracted), so no input of the job either.
         const earlier = (files?.list(conv.id) ?? [])
@@ -1568,11 +1567,12 @@ export class ResearchEngine {
           timedOut: state.timedOut,
           fallback: r.fallback,
         };
-        // #297 (PR #346 r1 P1-4): the card's message refused (a known value its parts cannot be rid of) — not done: all
-        // of it rolled back, the job fails (`kick`).
+        // #297 (PR #346 r1 P1-4, r4): the card's message refused (a known value its parts cannot be rid of) or stored
+        // without the job's card (its reference replaced by a masked part) — not done: all of it rolled back (the
+        // report, the result), the job fails (`kick`: runtime_error). The same check as when the job was made.
         if (
           conversations.messageById(row.messageId) &&
-          !conversations.updateMessage(row.messageId, { parts })
+          (!conversations.updateMessage(row.messageId, { parts }) || !this.cardHolds(row.messageId, row.id))
         )
           throw new SecretBlocked();
         if (
@@ -1639,6 +1639,16 @@ export class ResearchEngine {
       const code = ResearchErrorCode.safeParse(row.errorCode);
       this.ended(id, code.success ? code.data : "runtime_error");
     }
+  }
+
+  /**
+   * #297 (PR #346 r3, r4): whether a job's card message, as stored, still holds the job — the one check of a job's
+   * making and of its report's finalize (the card's approve, cancel and result are on it). A card whose reference a
+   * known value replaced (a masked text part, `storedParts`) holds no job.
+   */
+  private cardHolds(messageId: string, jobId: string): boolean {
+    const parts = (this.deps.conversations.messageById(messageId)?.parts ?? []) as MessagePart[];
+    return parts.some((p) => p.type === "research" && p.jobId === jobId);
   }
 
   /** A job just failed outside `fail` (`refused`, `lost`): its card, the log and the owner's notice. */
