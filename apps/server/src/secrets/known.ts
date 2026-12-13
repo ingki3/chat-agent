@@ -1072,6 +1072,27 @@ function stripped(text: string): View {
   return out.done();
 }
 
+/**
+ * #297 (PR #346 r6): a text as it is really written — SQLite stores, and every UTF-8 output sends, each lone surrogate
+ * as U+FFFD (the replacement character). One code unit for one: a range found in it is the same range of the text.
+ */
+export function wellFormed(text: string): string {
+  return /[\uD800-\uDFFF]/.test(text)
+    ? text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD")
+    : text;
+}
+
+/** Ranges sorted and merged (overlapping or touching ones as one). */
+export function mergeRanges(ranges: readonly [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [a, b] of [...ranges].sort((x, y) => x[0] - y[0] || x[1] - y[1])) {
+    const last = out.at(-1);
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
 function apply(text: string, ranges: [number, number][], upTo: number): string {
   let out = "";
   let at = 0;
@@ -1084,22 +1105,63 @@ function apply(text: string, ranges: [number, number][], upTo: number): string {
 }
 
 /**
- * Masks every known secret in a finished text. With `tail` (the default), a match the text ends inside that already
- * holds `TAIL_MIN` characters of a secret is masked too (a cut-off secret is still a leak).
+ * #297 ㉯: rounds of masking a masked text again — a mask can complete another known value with what is around it
+ * (`a[숨김]b` registered too). It ends when a round changes nothing; past this many, the whole text is the mask.
  */
-export function scrubKnown(text: string, opts: { tail?: boolean; registry?: KnownSecrets } = {}): string {
-  const r = knownMasks(text, opts);
-  return r.length ? apply(text, r, text.length) : text;
+export const SETTLE_ROUNDS = 16;
+
+/** `text` with `first` (its masks) applied, then masked again while that changes it (`SETTLE_ROUNDS`). */
+function settled(text: string, first: [number, number][], opts: { tail?: boolean; registry?: KnownSecrets }) {
+  let cur = apply(text, first, text.length);
+  for (let round = 0; round < SETTLE_ROUNDS; round++) {
+    const r = knownMasks(cur, opts);
+    if (!r.length) return cur;
+    cur = apply(cur, r, cur.length);
+  }
+  // PR #346 r6: the cap's own text checked too — none at all when even it would be one.
+  if (!knownMasks(cur, opts).length) return cur;
+  return knownMasks(KNOWN_PLACEHOLDER, opts).length ? "" : KNOWN_PLACEHOLDER;
 }
 
-/** `scrubKnown` for a header value or a URL: the marker percent-encoded, so the result stays ASCII. */
+/**
+ * Masks every known secret in a finished text. With `tail` (the default), a match the text ends inside that already
+ * holds `TAIL_MIN` characters of a secret is masked too (a cut-off secret is still a leak). The masked text is checked
+ * again until no known value is left in it (#297 ㉯).
+ */
+export function scrubKnown(text: string, opts: { tail?: boolean; registry?: KnownSecrets } = {}): string {
+  const wf = wellFormed(text);
+  if (wf === text) {
+    const r = knownMasks(text, opts);
+    return r.length ? settled(text, r, opts) : text;
+  }
+  // #297 (PR #346 r6): a lone surrogate is written as U+FFFD (`wellFormed`) — the text checked, and masked, in the form
+  // it is stored and sent in too (unchanged, it goes as it is: written, it is that form).
+  const r = mergeRanges([...knownMasks(text, opts), ...knownMasks(wf, opts)]);
+  return r.length ? settled(wf, r, opts) : text;
+}
+
+/**
+ * `scrubKnown` for a header value or a URL: the marker percent-encoded, so the result stays ASCII — checked again as
+ * it is written (the encoded marker is longer: only the round cap ends a text that keeps changing, and then the result
+ * is the encoded marker alone — or nothing, when that itself is a known value).
+ */
 export function scrubKnownAscii(
   text: string,
   opts: { tail?: boolean; registry?: KnownSecrets } = {},
 ): string {
-  const r = knownMasks(text, opts);
+  const ascii = (t: string) => t.split(KNOWN_PLACEHOLDER).join(encodeURIComponent(KNOWN_PLACEHOLDER));
+  let r = knownMasks(text, opts);
   if (!r.length) return text;
-  return apply(text, r, text.length).split(KNOWN_PLACEHOLDER).join(encodeURIComponent(KNOWN_PLACEHOLDER));
+  let cur = text;
+  for (let round = 0; round <= SETTLE_ROUNDS; round++) {
+    cur = ascii(apply(cur, r, cur.length));
+    r = knownMasks(cur, opts);
+    if (!r.length) return cur;
+  }
+  // PR #346 r6: the cap (the encoded marker alone) checked as it is written too — "" when even it would be a known
+  // value: the caller leaves that output out (a header removed).
+  const cap = encodeURIComponent(KNOWN_PLACEHOLDER);
+  return knownMasks(cap, opts).length ? "" : cap;
 }
 
 /** The ranges `scrubKnown` masks (sorted, merged; a cut-off secret at the end runs to the end). */
@@ -1373,17 +1435,68 @@ export class PartsScrubCache {
   private textScans = new Map<number, ScanState>();
   /** Per part type: the joined pass's texts, their joined text, and its scan state. */
   private joined = new Map<string, { texts: string[]; joined: string; scan: ScanState | undefined }>();
+  /**
+   * #297: texts checked whole as they are written (the parts' JSON text, the search text) — per name, a prefix of the
+   * last one that ends at a stable point, and its scan state: the next one is scanned from just before where it grew.
+   */
+  private finals = new Map<string, { text: string; state: ScanState }>();
+
+  /** Whether object keys are scrubbed too (`scrubKnownDeep`'s `keys`) — the parts remembered are for one of the two. */
+  private keys = true;
 
   /** Starts one `scrubParts` call: everything is forgotten when the registry changed since the last one. */
-  begin(registry: KnownSecrets): void {
+  begin(registry: KnownSecrets, keys = true): void {
+    this.reset(registry);
+    if (keys !== this.keys) {
+      this.keys = keys;
+      this.parts.clear();
+    }
+    this.nextParts = new Map();
+  }
+
+  private reset(registry: KnownSecrets): void {
     if (registry !== this.registry || registry.generation !== this.gen) {
       this.registry = registry;
       this.gen = registry.generation;
       this.parts.clear();
       this.textScans.clear();
       this.joined.clear();
+      this.finals.clear();
     }
-    this.nextParts = new Map();
+  }
+
+  /**
+   * #297: the masks of `text` as `knownMasks(text, { tail })` finds them (the same ranges — `knownMasksFrom`'s
+   * contract), scanning only from just before where it grew since the last text checked under `name`. Kept for the next
+   * one: the longest prefix of this text whose end is stable (`stableTail`), at most `RESCAN_BACK` before its end — a
+   * text written again with its end changed (a JSON text's closing brackets after a grown text part, a part added)
+   * still starts with it. Only for a text where nothing was found (the state of one with a hit is not kept).
+   */
+  grownMasks(name: string, text: string, registry: KnownSecrets, tail: boolean): [number, number][] {
+    this.reset(registry);
+    const prev = this.finals.get(name);
+    // Not the closing brackets and quotes at its end: they move when the text before them grows (a JSON array's `]`
+    // becomes `,{…}]`, a grown last string's `"}]` moves on).
+    let cut = text.length;
+    while (cut > 0 && /["\]}]/.test(text[cut - 1]!)) cut--;
+    const floor = Math.max(0, cut - RESCAN_BACK);
+    while (cut > floor && !stableTail(text.slice(0, cut))) cut--;
+    let base: ScanState | undefined;
+    if (cut > 0 && stableTail(text.slice(0, cut))) {
+      const anchor = text.slice(0, cut);
+      const r = knownMasksFrom(
+        anchor,
+        prev && anchor.startsWith(prev.text) ? prev.state : undefined,
+        registry,
+        tail,
+      );
+      if (r.masks.length || !r.state) this.finals.delete(name);
+      else {
+        base = r.state;
+        this.finals.set(name, { text: anchor, state: r.state });
+      }
+    } else this.finals.delete(name);
+    return knownMasksFrom(text, base, registry, tail).masks;
   }
 
   end(): void {
@@ -1408,11 +1521,12 @@ export class PartsScrubCache {
     let r: P;
     if ((q.type === "text" || q.type === "reasoning") && typeof q.text === "string") {
       const { text, ...rest } = q;
-      const restOut = scrubKnownDeep(rest, { registry: this.registry! });
+      const restOut = scrubKnownDeep(rest, { registry: this.registry!, keys: this.keys });
       const { masks, state } = knownMasksFrom(text, this.textScans.get(k), this.registry!, false);
       if (state) this.textScans.set(k, state);
       else this.textScans.delete(k);
-      const textOut = masks.length ? apply(text, masks, text.length) : text;
+      // Masked again while that changes it (#297 ㉯) — as `scrubKnown` does without the cache.
+      const textOut = masks.length ? settled(text, masks, { registry: this.registry!, tail: false }) : text;
       r = restOut === rest && textOut === text ? p : ({ ...restOut, text: textOut } as P);
     } else {
       this.textScans.delete(k);
@@ -1454,11 +1568,11 @@ export class PartsScrubCache {
  */
 export function scrubParts<P>(
   parts: P[],
-  opts: { registry?: KnownSecrets; cache?: PartsScrubCache } = {},
+  opts: { registry?: KnownSecrets; cache?: PartsScrubCache; keys?: boolean } = {},
 ): P[] {
   const { cache, ...rest } = opts;
   if (!cache) return scrubPartsWith(parts, rest);
-  cache.begin(rest.registry ?? knownSecrets);
+  cache.begin(rest.registry ?? knownSecrets, rest.keys !== false);
   try {
     return scrubPartsWith(parts, rest, cache);
   } finally {
@@ -1466,7 +1580,11 @@ export function scrubParts<P>(
   }
 }
 
-function scrubPartsWith<P>(parts: P[], opts: { registry?: KnownSecrets }, cache?: PartsScrubCache): P[] {
+function scrubPartsWith<P>(
+  parts: P[],
+  opts: { registry?: KnownSecrets; keys?: boolean },
+  cache?: PartsScrubCache,
+): P[] {
   if (!(opts.registry ?? knownSecrets).matcher()) return parts;
   // Every value on its own — but a text or reasoning part's text only for complete matches: whether its end is a
   // cut-off secret is judged on the joined text (round 27: a part ending in a secret's first letters stays).
@@ -1476,7 +1594,10 @@ function scrubPartsWith<P>(parts: P[], opts: { registry?: KnownSecrets }, cache?
     if ((q.type === "text" || q.type === "reasoning") && typeof q.text === "string") {
       const { text, ...rest } = q;
       const restOut = scrubKnownDeep(rest, opts);
-      const textOut = scrubKnown(text, { ...opts, tail: false });
+      const textOut = scrubKnown(text, {
+        ...(opts.registry ? { registry: opts.registry } : {}),
+        tail: false,
+      });
       return restOut === rest && textOut === text ? p : ({ ...restOut, text: textOut } as P);
     }
     return scrubKnownDeep(p, opts);
@@ -1504,10 +1625,15 @@ function scrubPartsWith<P>(parts: P[], opts: { registry?: KnownSecrets }, cache?
   return out;
 }
 
-/** `scrubKnown` on every string (and object key) of a JSON-like value. Returns the same value when nothing changed. */
+/**
+ * `scrubKnown` on every string (and object key) of a JSON-like value. Returns the same value when nothing changed.
+ * `keys: false` (#297, a stored structured column): object keys are left as they are — a key that holds a known value
+ * is then found in the value's JSON text, and the value refused (`secrets/serialized.ts`), never stored with a key
+ * rewritten.
+ */
 export function scrubKnownDeep<T>(
   value: T,
-  opts: { tail?: boolean; registry?: KnownSecrets; numberMask?: string | null } = {},
+  opts: { tail?: boolean; registry?: KnownSecrets; numberMask?: string | null; keys?: boolean } = {},
 ): T {
   if (!(opts.registry ?? knownSecrets).matcher()) return value;
   const walk = (v: unknown, depth: number): unknown => {
@@ -1547,7 +1673,7 @@ export function scrubKnownDeep<T>(
     let changed = false;
     const out: Record<string, unknown> = {};
     for (const [k, x] of Object.entries(v)) {
-      const k2 = scrubKnown(k, opts);
+      const k2 = opts.keys === false ? k : scrubKnown(k, opts);
       const y = walk(x, depth + 1);
       if (k2 !== k || y !== x) changed = true;
       out[k2] = y;

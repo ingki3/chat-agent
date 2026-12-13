@@ -21,7 +21,13 @@ import { SHARED_BODY } from "../src/notifications/compose.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb, type Db } from "../src/db/client.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
-import { defaultScript, FakeRuntime, type FakeScript, type FakeStep } from "../src/runtime/fake.js";
+import {
+  defaultScript,
+  FakeRuntime,
+  releaseGate,
+  type FakeScript,
+  type FakeStep,
+} from "../src/runtime/fake.js";
 import type { ScheduleHandler, ScheduleRunContext } from "../src/schedules/engine.js";
 import { RuntimeScheduleHandler } from "../src/schedules/handler.js";
 import { clock } from "../src/notifications/compose.js";
@@ -1103,4 +1109,69 @@ describe("#340 a result conversation whose file places are all taken: the next r
     expect(kept.length).toBe(FILE_LIMITS.perConversation);
     expect(kept.every((f) => f.uploadId !== null)).toBe(true);
   });
+});
+
+describe("#297: a result that cannot be stored at all still ends the run (PR #346 r2)", () => {
+  /** Only a text part's own structure holds it: the answer, and the failure notice after it, can never be stored. */
+  const STRUCTURE = '[{"type":"text","text":"';
+  const add = (v: string) => {
+    knownSecrets.add(v);
+    closers.push(() => knownSecrets.remove(v));
+  };
+
+  it("the answer refused mid-run, the retry's too, then the failure notice: failed, saved without a message, notified, finished", async () => {
+    const gate = `s297-${crypto.randomUUID()}`;
+    closers.push(() => releaseGate(gate));
+    const turns = scripted((n) => (n === 1 ? [{ text: "처음 " }, { gate }, ...reply("끝")] : reply("둘째")));
+    const t = await world({ script: turns.script });
+    const { s, run } = await runNow(t);
+    let conv = "";
+    // The first attempt's partial answer stored (the run waits at its gate).
+    await until(() => {
+      const a = t.sql
+        .prepare("select conversation_id as c from schedule_attempts where schedule_run_id = ?")
+        .get(run.id) as { c: string } | undefined;
+      conv = a?.c ?? "";
+      return !!conv && t.text(t.messagesOf(conv).at(-1)?.parts ?? []).includes("처음");
+    }, 20_000);
+    add(STRUCTURE);
+    releaseGate(gate);
+    await until(() => t.finished(run.id) && t.runRow(run.id).notified_at !== null, 20_000);
+    const row = t.runRow(run.id);
+    expect([row.status, row.result_ref]).toEqual(["failed", null]);
+    // Both attempts' chat runs failed (their answers refused); the owner was told the schedule failed.
+    expect(t.chatRuns(conv).map((r) => r.status)).toEqual(["failed", "failed"]);
+    expect(t.notes(t.f!.users.owner.id).map((n) => n.kind)).toEqual(["schedule_failed"]);
+    // No "새 결과" for a result of no message (PR #346 r3): nothing an ack without a message could stand for.
+    expect(t.app.conversations!.get(conv)).toMatchObject({ newResultAt: null, newResultMessageId: null });
+    // The next result, a real one, is marked — and only its own ack clears it, never another's.
+    knownSecrets.remove(STRUCTURE);
+    const next = await runSaved(t, s.id);
+    expect(next.status).toBe("succeeded");
+    const marked = t.app.conversations!.get(conv)!;
+    expect(marked.newResultMessageId).toBe(next.result_ref);
+    expect(t.app.conversations!.clearNewResult(conv, "an-older-result")).toBe(false);
+    expect(t.app.conversations!.get(conv)!.newResultMessageId).toBe(next.result_ref);
+    expect(t.app.conversations!.clearNewResult(conv, next.result_ref!)).toBe(true);
+  });
+
+  it("in a new conversation after the full one (#340): the same — failed, saved without a message, notified, finished", async () => {
+    const t = await world({ docs: true, script: () => reply("결과") });
+    const made = await t.req("owner", "POST", "/api/schedules", create);
+    expect(made.statusCode).toBe(201);
+    const s = Schedule.parse(made.json());
+    expect((await runSaved(t, s.id)).status).toBe("succeeded");
+    const first = await conversationOf(t, s.id);
+    for (let i = 0; i < FILE_LIMITS.perConversation; i++)
+      await upload(t, first, `메모${i}.txt`, `메모 ${i}\n`);
+    add(STRUCTURE);
+    const row = await runSaved(t, s.id);
+    expect([row.status, row.result_ref]).toEqual(["failed", null]);
+    const second = await conversationOf(t, s.id);
+    expect(second).not.toBe(first);
+    expect(t.notes(t.f!.users.owner.id).map((n) => n.kind)).toEqual([
+      "schedule_succeeded",
+      "schedule_failed",
+    ]);
+  }, 60_000);
 });

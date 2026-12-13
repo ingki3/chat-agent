@@ -28,6 +28,7 @@ import { validPushEndpoint } from "./endpoint.js";
 import { DEFAULT_TIME_ZONE, inQuietHours, isTimeZone } from "./quiet.js";
 import type { VapidKeys } from "./vapid.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { SECRET_BLOCKED, scrubForJson } from "../secrets/serialized.js";
 
 type Row = typeof notifications.$inferSelect;
 
@@ -242,12 +243,16 @@ export class NotificationService {
         : { ...bundle(rows.map((r) => r.title)), tag: `bundle-${first.id}` };
     const targets = this.targets(userId);
     // Scrubbed again at the last moment: a secret registered while the notification was held (quiet hours).
-    const json = JSON.stringify(scrubKnownDeep(payload));
+    // #297: and checked as it is sent (its JSON text); one a known value cannot be taken out of is not sent (unsent).
+    const checked = scrubForJson(scrubKnownDeep(payload));
+    if (!checked.ok)
+      logEvent(this.log, "warn", "secrets.payload_blocked", { userId, errorCode: SECRET_BLOCKED });
+    const json = checked.ok ? JSON.stringify(checked.value) : undefined;
     let delivered = 0;
     await Promise.all(
-      targets.map(async ({ id, target }) => {
+      (json === undefined ? [] : targets).map(async ({ id, target }) => {
         try {
-          await this.sender(target, json);
+          await this.sender(target, json!);
           delivered++;
           this.db
             .update(pushSubscriptions)

@@ -19,6 +19,7 @@ import { fileExtracts, fileSegments } from "../db/schema.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { knownSecrets, scrubKnownDeep, type KnownSecrets } from "../secrets/known.js";
+import { storedOrReplaced } from "../secrets/serialized.js";
 import {
   capText,
   capUnit,
@@ -716,7 +717,9 @@ export class FileExtracts {
           const s = capUnit(scrubbed);
           // A sheet name comes whole: scrubbed whole, then capped for display (review #107 9차). A capped name is
           // stored with a gap, like a capped text: the unit counts as cut (a later secret extracts it again).
-          const loc = scrubKnownDeep(seg.loc, { tail: false }) as WorkerSegment["loc"];
+          // #297 (PR #346 r1 P1-1): masked with its keys kept — its structure is checked as it is stored.
+          const masked = scrubKnownDeep(seg.loc, { tail: false, keys: false }) as WorkerSegment["loc"];
+          const loc = masked === seg.loc ? { ...seg.loc } : masked;
           let nameCut = false;
           if (typeof loc.sheet === "string") {
             const capped = capText(loc.sheet, MAX_SHEET_NAME);
@@ -729,7 +732,7 @@ export class FileExtracts {
             file.id,
             count++,
             seg.unit,
-            JSON.stringify(loc),
+            storedLocator(seg.loc, loc),
             s.text,
             s.marks ? JSON.stringify(s.marks) : null,
             s.approximate ? 1 : 0,
@@ -779,3 +782,17 @@ export function extractRowsFor(db: Db, fileRows: readonly FileRow[]): Map<string
   }
   return out;
 }
+
+/**
+ * #297: a unit's locator as it is stored — `loc`, the extractor's `raw` masked by value and its sheet name capped, kept
+ * only with its structure (PR #346 r1 P1-1, r2: only the sheet name may have changed, every place and the kind byte for
+ * byte) and checked as JSON text (field by field); else the column's approved replacement, no place (`{}` — the column
+ * cannot be empty; its one reader, files/text.ts `placeOf`, gives every consumer the existing no-location path). PR #346
+ * r5: the one function the re-mask stores a unit's locator through too (`storedOrReplaced`) — a new extraction never
+ * keeps a part of a locator the re-mask would not (no second try without the sheet name).
+ */
+function storedLocator(raw: object, loc: object): string {
+  return storedOrReplaced(LOCATOR_COLUMN, raw, { after: loc })!;
+}
+
+const LOCATOR_COLUMN = "file_segments.locator" as const;

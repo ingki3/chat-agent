@@ -32,10 +32,12 @@ import {
   knownMasks,
   knownSafeEnd,
   knownPieceAtStart,
+  SETTLE_ROUNDS,
   TAIL_MIN,
   type KnownSecrets,
 } from "../secrets/known.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
+import { maskSerialized } from "../secrets/serialized.js";
 import type { UsageAttempt } from "../usage/store.js";
 import { maskTexts } from "./redact.js";
 
@@ -248,6 +250,8 @@ type Job = {
   /** Its send was counted as a try; `invalidated`: dropped because its input or approvals changed (RA6). */
   counted: boolean;
   invalidated: boolean;
+  /** #297 (C5ⓑ): the fingerprint of the turn it sent (`turnFpOf`) — stored as its rows' `source_fp`. */
+  sentFp?: string;
   done?: Promise<void>;
 };
 
@@ -316,6 +320,9 @@ type LiveJob = {
 
 type Row = typeof meetingTranslations.$inferSelect;
 /** A target boundary (T5): from this line on, this target — on the approval given with it (RA2). */
+/** The stored rows judged together (one read, one pass) — what the judgment's memos are kept for. */
+type RowSet = ReadonlyMap<string, Row> | readonly Row[];
+
 type Target = {
   fromSeq: number;
   fromIndex: number;
@@ -383,33 +390,6 @@ export function translationTurn(p: {
 }
 
 /**
- * A text masked where its JSON form (the escaped characters between its quotes) holds a known value (r9 P1-1: a
- * backslash and a quote may make a value only once serialized). The ranges found in the escaped form are mapped back
- * to the characters they came from.
- */
-function maskSerialized(text: string, registry: KnownSecrets): string {
-  const rawAt: number[] = [];
-  const rawEnd: number[] = [];
-  let escaped = "";
-  let i = 0;
-  for (const ch of text) {
-    const e = JSON.stringify(ch).slice(1, -1);
-    for (let k = 0; k < e.length; k++) {
-      rawAt.push(i);
-      rawEnd.push(i + ch.length);
-    }
-    escaped += e;
-    i += ch.length;
-  }
-  const hits = knownMasks(escaped, { all: true, registry });
-  if (!hits.length) return text;
-  return maskTexts(
-    [text],
-    hits.map(([a, b]) => ({ a: rawAt[a]!, b: rawEnd[b - 1]!, marker: true })),
-  )[0]!;
-}
-
-/**
  * #300 (RP1): what a fast path sends, field by field — no word masked already, no known value whole or begun (a prefix
  * of any length at its end), raw and as `JSON.stringify` writes it (a lone surrogate's `\uXXXX` too).
  */
@@ -436,6 +416,24 @@ export function safeTranslationTurn(
   const again = translationTurn({ ...p, context: fix(p.context), lines: fix(p.lines) });
   return knownMasks(again, { all: true, registry }).length ? undefined : again;
 }
+
+/**
+ * #297 (C5ⓑ): a batch's fingerprint from the turn exactly as it goes (`safeTranslationTurn` — tags, keys, the syntax
+ * between lines and the context/lines split), with the count of its context lines so a stored batch is judged on the
+ * same turn again: at a registration, at every read and right before its answer is stored. A value registered later
+ * that only the turn's JSON form holds — one line's, or across two fields — changes it, as a change of the masked
+ * words does. Undefined: the turn would not be sent now.
+ */
+export function turnFpOf(turn: string, contextLines: number): string {
+  return `t2.${contextLines}.${crypto.createHash("sha256").update(turn).digest("hex")}`;
+}
+
+export function turnFp(p: Parameters<typeof translationTurn>[0], registry: KnownSecrets): string | undefined {
+  const turn = safeTranslationTurn(p, registry);
+  return turn === undefined ? undefined : turnFpOf(turn, p.context.length);
+}
+
+const TURN_FP = /^t2\.(\d+)\.[0-9a-f]{64}$/;
 
 const Answer = z.object({
   translations: z.array(z.object({ id: z.string().max(40), text: z.string() })).max(200),
@@ -482,12 +480,24 @@ export function batchFp(
  * the rescrub.
  */
 export function maskTranslationTexts(texts: readonly string[], registry: KnownSecrets): string[] {
-  const ranges = knownMasks(texts.join(""), { tail: true, all: true, registry }).map(([a, b]) => ({
-    a,
-    b,
-    marker: true,
-  }));
-  return ranges.length ? maskTexts(texts, ranges) : [...texts];
+  const rangesOf = (ts: readonly string[]) =>
+    knownMasks(ts.join(""), { tail: true, all: true, registry }).map(([a, b]) => ({ a, b, marker: true }));
+  let cur = [...texts];
+  // Masked again while that changes them (#297 ㉯: a mask can complete another value); at the cap, every text a
+  // value still touches is the mask alone.
+  for (let round = 0; round <= SETTLE_ROUNDS; round++) {
+    const ranges = rangesOf(cur);
+    if (!ranges.length) return cur;
+    if (round === SETTLE_ROUNDS) {
+      let o = 0;
+      const spans = cur.map((t): [number, number] => [o, (o += t.length)]);
+      return cur.map((t, i) =>
+        ranges.some((r) => r.a < spans[i]![1] && spans[i]![0] < r.b) ? KNOWN_PLACEHOLDER : t,
+      );
+    }
+    cur = maskTexts(cur, ranges);
+  }
+  return cur;
 }
 
 /**
@@ -1047,10 +1057,14 @@ export class MeetingTranslator {
     return this.active.has(meetingId);
   }
 
-  /** After a registration made translations stale: made again — only when the verdict says active. */
+  /**
+   * After a registration made translations stale: made again — only when the verdict says active, and only for a
+   * meeting of this start. #297 (the approved restart rule): a meeting of an earlier start keeps today's stop rule — its
+   * stale translations are only removed, never sent again from here.
+   */
   private reschedule(meetingId: string): void {
     const m = this.host.get(meetingId);
-    if (!m) return;
+    if (!m || m.boot !== this.host.boot) return;
     if (this.evaluate(m, { apply: true }).state === "active") this.activate(meetingId);
   }
 
@@ -1098,21 +1112,23 @@ export class MeetingTranslator {
    */
   registered(): void {
     this.idleAt.clear();
-    const stale = (id: string, plan: Planned) => {
+    const stale = (id: string, plan: Planned, sent: string | undefined) => {
       try {
         const lines = this.host.lines(id);
         const m = this.host.get(id);
         if (!lines || !m) return true;
         const now = this.rangeOf(lines, plan.context[0] ?? plan.lines[0]!, plan.lines.at(-1)!);
-        return !now || batchFp(m.sourceLang, plan.target, now) !== plan.fp;
+        if (!now || batchFp(m.sourceLang, plan.target, now) !== plan.fp) return true;
+        // #297 (C5ⓑ): a turn already sent, judged on that turn as it would go now.
+        return !!sent && this.planTurnFp(m.sourceLang, plan, now) !== sent;
       } catch {
         return true;
       }
     };
     for (const [id, job] of [...this.jobs])
-      if (stale(id, job.plan)) this.stopJob(id, "meeting_translation_failed", true);
+      if (stale(id, job.plan, job.sentFp)) this.stopJob(id, "meeting_translation_failed", true);
     for (const [id, u] of [...this.unsaved])
-      if (stale(id, u.job.plan)) {
+      if (stale(id, u.job.plan, u.job.sentFp)) {
         this.count(u.job, -1);
         this.unsaved.delete(id);
       }
@@ -1145,7 +1161,7 @@ export class MeetingTranslator {
     if (!m) return { changed: false, removed: false };
     const rows = this.rows(meetingId).sort(byLine);
     if (!rows.length) return { changed: false, removed: false };
-    const stale = rows.filter((r) => !this.valid(m.sourceLang, r, lines));
+    const stale = rows.filter((r) => !this.valid(m.sourceLang, r, lines, rows));
     const gone = new Set(stale.map(rowKey));
     const kept = rows.filter((r) => !gone.has(rowKey(r)) && r.text !== null);
     const seqs = new Set<number>();
@@ -1283,13 +1299,157 @@ export class MeetingTranslator {
     return range.every((l) => l.released) ? range : undefined;
   }
 
-  private valid(source: MeetingSourceLang, r: Row, lines: readonly TranslationLine[]): boolean {
+  /**
+   * A stored batch still valid for these lines. #297 (C5ⓑ): judged on the turn it sent — rebuilt from the lines now,
+   * with the same context/lines split (`TURN_FP`), it must be that same turn (a value registered since that only its
+   * JSON form holds changes it). A row stored before #297 keeps its masked-words fingerprint and must also make a turn
+   * that needs nothing masked now with every split its batch could have had (`legacySplits` — not stored then): it
+   * never stays valid with a value its turn held.
+   */
+  private valid(source: MeetingSourceLang, r: Row, lines: readonly TranslationLine[], all?: RowSet): boolean {
     const range = this.rangeOf(
       lines,
       { seq: r.ctxSeq, index: r.ctxIndex },
       { seq: r.endSeq, index: r.endIndex },
     );
-    return !!range && batchFp(source, r.targetLang, range) === r.sourceFp;
+    if (!range) return false;
+    const v2 = TURN_FP.exec(r.sourceFp);
+    if (v2) {
+      const k = Number(v2[1]);
+      return k < range.length && this.turnFpMemo(source, r.targetLang, range, k) === r.sourceFp;
+    }
+    if (batchFp(source, r.targetLang, range) !== r.sourceFp) return false;
+    const splits = this.legacySplits(r, range, lines, all);
+    // None it could have had (its lines or targets are not as they were): not valid.
+    if (!splits.length) return false;
+    for (const k of splits)
+      if (this.turnFpMemo(source, r.targetLang, range, k, true) !== "clean") return false;
+    return true;
+  }
+
+  /**
+   * The context/lines splits (context line counts) a batch stored before #297 could have had — `plan`'s own rules (PR
+   * #346 r1 P1-3, r2): for each candidate, its first translated line's context is computed from the whole list of lines
+   * as `plan` builds it (the lines right before it of its approval, up to the cap) and must be exactly the stored
+   * range's lines before that line — a shorter context than `plan` would have filled is no candidate. The translated
+   * lines are all of the row's approval (its target boundary, RF1), at most `lines` of them within `chars` (the first
+   * always), and never one taken for context that is a target still stored of the batch (`firstTarget`). The lines
+   * before the range are taken as they are now (pieces arrive in order; a hole filled before the range since leaves no
+   * candidate, and the row is not valid). Which one it was is not stored: the row stays valid only if the turn of every
+   * candidate needs nothing masked (the conservative rule); with none of them, it is not valid.
+   */
+  private legacySplits(
+    r: Row,
+    range: readonly TranslationLine[],
+    lines: readonly TranslationLine[],
+    all?: RowSet,
+  ): number[] {
+    const same = (a: { seq: number; index: number }, b: { seq: number; index: number }) =>
+      a.seq === b.seq && a.index === b.index;
+    const pos = (x: { seq: number; index: number }) => range.findIndex((l) => same(l, x));
+    const own = pos({ seq: r.seq, index: r.lineIndex });
+    if (own < 0) return [];
+    const start = lines.findIndex((l) => same(l, range[0]!));
+    if (start < 0) return [];
+    const first = pos(this.firstTarget(r, all));
+    const targets = this.targetsMemo(r.meetingId, all);
+    const b = this.boundaryOf(targets, { seq: r.seq, index: r.lineIndex });
+    const sameBoundary = (l: TranslationLine) => {
+      const x = this.boundaryOf(targets, l);
+      return !!b && !!x && x.fromSeq === b.fromSeq && x.fromIndex === b.fromIndex;
+    };
+    if (!b || !range.every((l) => this.within(b, l))) return [];
+    const out: number[] = [];
+    const top = Math.min(this.limits.context, first >= 0 ? Math.min(first, own) : own);
+    for (let k = Math.max(0, range.length - this.limits.lines); k <= top; k++) {
+      // The context `plan` gives this first line (`plan`: the `context` lines before it, of its approval).
+      const i = start + k;
+      const context = lines.slice(Math.max(0, i - this.limits.context), i).filter((x) => this.within(b, x));
+      if (context.length !== k || (k > 0 && !same(context[0]!, range[0]!))) continue;
+      const batch = range.slice(k);
+      if (!batch.every(sameBoundary)) continue;
+      let chars = batch[0]!.text.length;
+      let fits = true;
+      for (const l of batch.slice(1)) {
+        if (chars + l.text.length > this.limits.chars) {
+          fits = false;
+          break;
+        }
+        chars += l.text.length;
+      }
+      if (fits) out.push(k);
+    }
+    return out;
+  }
+
+  /** Rows judged together (a read, a pass): the meeting's target boundaries, read once for them. */
+  private targetsJudged = new WeakMap<object, Target[]>();
+
+  private targetsMemo(meetingId: string, all?: RowSet): Target[] {
+    if (!all) return this.targets(meetingId);
+    let t = this.targetsJudged.get(all);
+    if (!t) this.targetsJudged.set(all, (t = this.targets(meetingId)));
+    return t;
+  }
+
+  /** Rows judged together (a read, a pass): the first target still stored of each batch, by its batch's key. */
+  private firstsMemo = new WeakMap<object, Map<string, { seq: number; index: number }>>();
+
+  /** The earliest stored row of `r`'s batch (its range, fingerprint and target) — `r` itself when none is earlier. */
+  private firstTarget(r: Row, all?: RowSet): { seq: number; index: number } {
+    const batch = (x: Row) =>
+      `${x.ctxSeq}.${x.ctxIndex}-${x.endSeq}.${x.endIndex}|${x.targetLang}|${x.sourceFp}`;
+    const source = all ?? this.rows(r.meetingId);
+    let firsts = typeof source === "object" ? this.firstsMemo.get(source) : undefined;
+    if (!firsts) {
+      firsts = new Map();
+      for (const x of source instanceof Map ? source.values() : (source as readonly Row[])) {
+        const k = batch(x);
+        const f = firsts.get(k);
+        if (!f || x.seq < f.seq || (x.seq === f.seq && x.lineIndex < f.index))
+          firsts.set(k, { seq: x.seq, index: x.lineIndex });
+      }
+      this.firstsMemo.set(source, firsts);
+    }
+    return firsts.get(batch(r)) ?? { seq: r.seq, index: r.lineIndex };
+  }
+
+  /** `turnFp` of a plan's lines read now (its own split). */
+  private planTurnFp(source: MeetingSourceLang, plan: Planned, now: readonly TranslationLine[]) {
+    return this.turnFpMemo(source, plan.target, now, plan.context.length);
+  }
+
+  /** Turns judged under the registry's current generation (a read judges every row of a batch alike). */
+  private turnMemo = new Map<string, string | undefined>();
+  private turnMemoGen = -1;
+
+  /**
+   * The fingerprint of the turn `range` makes with `k` context lines (`turnFp`) — or, `raw`: `"clean"` when that turn
+   * needs nothing masked. Remembered per turn text for the registry's generation.
+   */
+  private turnFpMemo(
+    source: MeetingSourceLang,
+    target: MeetingTargetLang,
+    range: readonly TranslationLine[],
+    k: number,
+    raw = false,
+  ): string | undefined {
+    const registry = this.host.registry;
+    if (registry.generation !== this.turnMemoGen || this.turnMemo.size > 4096) {
+      this.turnMemo.clear();
+      this.turnMemoGen = registry.generation;
+    }
+    const p = { source, target, context: range.slice(0, k), lines: range.slice(k) };
+    const text = translationTurn(p);
+    const memoKey = `${raw ? "r" : "s"}${k}\u0000${text}`;
+    if (this.turnMemo.has(memoKey)) return this.turnMemo.get(memoKey);
+    const out = raw
+      ? knownMasks(text, { all: true, registry }).length
+        ? "held"
+        : "clean"
+      : turnFp(p, registry);
+    this.turnMemo.set(memoKey, out);
+    return out;
   }
 
   private tries(meetingId: string, triesKey: string, r: Row | undefined, rowOk: boolean) {
@@ -1323,7 +1483,7 @@ export class MeetingTranslator {
       const target = b?.targetLang;
       if (!b || !target || l.lang === target) continue;
       const r = rows.get(key(l));
-      const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines);
+      const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines, rows);
       const done = ok && r.status === "done" && r.text !== null;
       // A revoked approval (RC1): its connection gone or its credential replaced — 번역 실패 even when translated;
       // halted for another reason or turned off — what was translated stays shown, the rest 번역 실패. A halt the
@@ -1378,7 +1538,7 @@ export class MeetingTranslator {
         continue;
       }
       const r = rows.get(key(l));
-      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
+      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines, rows);
       if (ok && r.status === "done" && r.text !== null) continue;
       if (busy.has(key(l)) || this.tries(id, this.triesKey(lines, i, b), r, ok).n < this.limits.attempts)
         return "confirmed";
@@ -1549,7 +1709,7 @@ export class MeetingTranslator {
     const target = b?.targetLang;
     if (!b || !target || l.lang === target || b.revoked) return null;
     const r = rows.get(key(l));
-    const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
+    const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines, rows);
     if (ok && r.status === "done") return null;
     const k = this.triesKey(lines, i, b);
     const t = this.tries(m.conversationId, k, r, ok);
@@ -1716,6 +1876,7 @@ export class MeetingTranslator {
             this.host.registry,
           );
           if (turn === undefined) unsafe = true;
+          else job.sentFp = turnFpOf(turn, plan.context.length);
           return turn;
         },
       },
@@ -1906,7 +2067,9 @@ export class MeetingTranslator {
           wait = j === "wait";
           return false;
         }
-        if (!this.sameNow(job, m)) {
+        const now = this.sameNow(job, m);
+        // #297 (C5ⓑ): the turn it sent, judged again as it would go now (a value registered meanwhile).
+        if (!now || (job.sentFp && this.planTurnFp(m.sourceLang, plan, now) !== job.sentFp)) {
           this.idleAt.delete(id);
           return false;
         }
@@ -1943,7 +2106,7 @@ export class MeetingTranslator {
             lineIndex: l.index,
             targetLang: plan.target,
             text: text ?? null,
-            sourceFp: plan.fp,
+            sourceFp: job.sentFp ?? plan.fp,
             ctxSeq: ctx.seq,
             ctxIndex: ctx.index,
             endSeq: end.seq,
@@ -1960,19 +2123,10 @@ export class MeetingTranslator {
           ordered.map((r) => r.text!),
           this.host.registry,
         );
-        // r9 P1-1: what is stored is checked as stored — each row's final text — and masked further if a value is in it.
+        // r9 P1-1: what is stored is checked as stored — each row's final text — and masked further while a value is in
+        // it (#297 ㉯: a mask can make another one).
         ordered.forEach((r, i) => {
-          const text = masked[i]!;
-          const left = knownMasks(text, { all: true, registry: this.host.registry });
-          next.set(rowKey(r), {
-            ...r,
-            text: left.length
-              ? maskTexts(
-                  [text],
-                  left.map(([a, b]) => ({ a, b, marker: true })),
-                )[0]!
-              : text,
-          });
+          next.set(rowKey(r), { ...r, text: maskTranslationTexts([masked[i]!], this.host.registry)[0]! });
         });
         const seqs = new Set<number>();
         for (const [k, r] of next) {

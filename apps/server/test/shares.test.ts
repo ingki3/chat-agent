@@ -34,6 +34,7 @@ import { remapParts } from "../src/shares/fork.js";
 import { snippetKey } from "../src/citations/store.js";
 import { citationNote } from "../src/citations/checker.js";
 import { knownSecrets } from "../src/secrets/known.js";
+import { replacementOf } from "../src/secrets/serialized.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -52,7 +53,7 @@ const script: FakeScript = (input) => [
   { text: `답: ${input.text}` },
 ];
 
-async function start(o: { runner?: DocRunner } = {}) {
+async function start(o: { runner?: DocRunner; rescrub?: { delayMs: number } } = {}) {
   const db = createTestDb();
   const runtimes = new RuntimeRegistry();
   runtimes.register(new FakeRuntime({ script }));
@@ -65,6 +66,7 @@ async function start(o: { runner?: DocRunner } = {}) {
     sse: { heartbeatMs: 1000 },
     renderer: { render: async () => ({ ok: true, body: Buffer.from("png"), type: "image/png" }) },
     ...(o.runner ? { docs: { runner: o.runner } } : {}),
+    ...(o.rescrub ? { rescrub: o.rescrub } : {}),
   });
   apps.push(app);
   app.addHook("onClose", async () => fs.rmSync(dataDir, { recursive: true, force: true }));
@@ -175,7 +177,7 @@ async function start(o: { runner?: DocRunner } = {}) {
  * turn 2 — after the boundary, but before the share — sends F2, makes A v2 and cites S2; the owner then reverts A to
  * v1 (v3, a copy no message made).
  */
-async function snapshotWorld(o: { runner?: DocRunner } = {}) {
+async function snapshotWorld(o: { runner?: DocRunner; rescrub?: { delayMs: number } } = {}) {
   const w = await start(o);
   const c = w.app.conversations!.create(w.f.users.owner.id, { title: "과학 보고서" });
   const f1 = await w.upload(c.id, "첫째.txt", "첫째 파일");
@@ -1726,5 +1728,141 @@ describe("fork — remapParts (#52)", () => {
     expect(cites[0]!.locator?.charRange).toEqual([3, 9]);
     expect(JSON.stringify(out)).not.toMatch(/"c[1-4]"/);
     expect(CitationNotePart.parse(note)).toEqual(note);
+  });
+});
+
+describe("#297: a forked file citation's locator goes through its column's final check (P1-8)", () => {
+  it("the copy's locator holds none of the five forms — each masked in its JSON form, still a locator of the copy's file; one only its structure holds: the column's replacement, as the re-mask stores it (PR #346 r5)", async () => {
+    // The background rescrub waits: the original row still holds it when the fork copies it.
+    const w = await start({ rescrub: { delayMs: 600_000 } });
+    const c = w.app.conversations!.create(w.f.users.owner.id, { title: "보고서" });
+    const f1 = await w.upload(c.id, "첫째.txt", "첫째 파일");
+    const t1 = await w.say(c.id, "첫 질문", [f1]);
+    // [registered value (what the JSON text holds), raw text]: a backslash, a quote, a control escape, a \u escape, a
+    // lone surrogate.
+    const forms: [string, string][] = [
+      ["SYN297aa\\\\", "SYN297aa\\"],
+      ['SYN297bb\\"', 'SYN297bb"'],
+      ["SYN297cc\\n", "SYN297cc\n"],
+      ["SYN297dd\\u0001", "SYN297dd\u0001"],
+      ["SYN297ee\\ud800", "SYN297ee\ud800"],
+    ];
+    const raw = forms.map(([, r]) => `앞 ${r} 뒤`).join(" / ");
+    const rev = "a".repeat(64);
+    const snippet = "첫째 파일의 구절이에요 그대로 인용";
+    const rowId = crypto.randomUUID();
+    const pageId = crypto.randomUUID();
+    const pageSnippet = "첫째 파일의 다른 구절이에요";
+    const sql = w.db.$client;
+    const insert = sql.prepare(
+      `insert into citations (id, run_id, conversation_id, user_id, n, source_id, status, snippet, snippet_key, quote,
+         file_id, locator, unit_hash, complete) values (?, ?, ?, ?, ?, null, 'verified', ?, ?, ?, ?, ?, null, 1)`,
+    );
+    // A second one whose place only the locator's structure holds once registered (`"page":297}`).
+    insert.run(
+      pageId,
+      t1.run.id,
+      c.id,
+      w.f.users.owner.id,
+      3,
+      pageSnippet,
+      snippetKey(pageSnippet),
+      pageSnippet,
+      f1,
+      JSON.stringify({ fileId: f1, fileRevision: rev, kind: "page", page: 297 }),
+    );
+    insert.run(
+      rowId,
+      t1.run.id,
+      c.id,
+      w.f.users.owner.id,
+      2,
+      snippet,
+      snippetKey(snippet),
+      snippet,
+      f1,
+      JSON.stringify({
+        fileId: f1,
+        fileRevision: rev,
+        kind: "cell_range",
+        sheet: `표 ${raw} 끝`,
+        range: "B2",
+        sheetNo: 2,
+      }),
+    );
+    const note = {
+      type: "citation_note",
+      missing: [],
+      markers: [],
+      citations: [
+        {
+          n: 2,
+          status: "verified",
+          sourceId: null,
+          title: "첫째.txt",
+          site: "B2",
+          url: null,
+          publishedAt: null,
+          quote: snippet,
+          fileId: f1,
+          locator: { fileId: f1, fileRevision: rev, kind: "cell_range", range: "B2" },
+          citationId: rowId,
+        },
+        {
+          n: 3,
+          status: "verified",
+          sourceId: null,
+          title: "첫째.txt",
+          site: "297쪽",
+          url: null,
+          publishedAt: null,
+          quote: pageSnippet,
+          fileId: f1,
+          locator: { fileId: f1, fileRevision: rev, kind: "page", page: 297 },
+          citationId: pageId,
+        },
+      ],
+    };
+    const parts = w.app.conversations!.messageById(t1.assistant.id)!.parts as object[];
+    w.db
+      .update(messages)
+      .set({ parts: [...parts, note] as Message["parts"] })
+      .where(eq(messages.id, t1.assistant.id))
+      .run();
+    // Shared after: the row is the snapshot's (a note of the boundary's answer names it).
+    const share = await w.share(c.id, {
+      target: { audience: "users", userIds: [w.f.users.shared.id] },
+      mode: "snapshot",
+      boundaryMessageId: t1.assistant.id,
+    });
+    for (const [v] of forms) knownSecrets.add(v);
+    knownSecrets.add('"page":297}');
+    try {
+      expect(
+        JSON.stringify(
+          (sql.prepare("select locator from citations where id = ?").get(rowId) as { locator: string })
+            .locator,
+        ),
+      ).toContain("SYN297bb");
+      const r = await w.viewer.send("POST", `/api/shares/${share.id}/fork`);
+      expect(r.statusCode, r.body).toBe(201);
+      const fork = r.json<Fork>().conversation;
+      const rows = sql
+        .prepare("select locator from citations where conversation_id = ? and file_id is not null order by n")
+        .all(fork.id) as { locator: string | null }[];
+      expect(rows.length).toBe(2);
+      // The place only its structure holds: the column's approved replacement (no place), as the re-mask stores it.
+      expect(rows[1]!.locator).toBe(replacementOf("citations.locator"));
+      const stored = rows[0]!.locator!;
+      for (const [v] of forms) expect(stored).not.toContain(v);
+      expect(stored).not.toContain("SYN297");
+      const loc = JSON.parse(stored) as { fileId: string; sheet: string; range: string };
+      expect(loc.sheet).toBe(`표 ${forms.map(() => "앞 [숨김] 뒤").join(" / ")} 끝`);
+      expect(loc.range).toBe("B2");
+      expect(loc.fileId).not.toBe(f1);
+    } finally {
+      for (const [v] of forms) knownSecrets.remove(v);
+      knownSecrets.remove('"page":297}');
+    }
   });
 });

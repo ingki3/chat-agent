@@ -60,6 +60,7 @@ import {
   isScheduleStep,
   isScheduleTrigger,
 } from "./observability/policy.js";
+import { OutputGate } from "./secrets/serialized.js";
 
 /**
  * Log policy (PRD NFR 관측성·개인정보, issue #46). Logs carry *who / what / how long / how it ended* — never
@@ -214,6 +215,10 @@ export const LOG_EVENTS = [
   "secrets.rescrub_checkpoint_busy",
   // Settling the clean-up markers after a checkpoint failed (e.g. no space for the write): retried (#111 round 6).
   "secrets.rescrub_cleanup_failed",
+  // #297: a payload a known value could not be taken out of was not stored or sent (fixed code, no content).
+  "secrets.payload_blocked",
+  // #297: stored rows the rescrub could not clean even with a safe replacement — their values stay pending (count only).
+  "secrets.rescrub_unfixed",
   // The one-time compaction for secure_delete ran at start-up (#111): duration only.
   "storage.compacted",
   // The compaction did not run (most likely no free space for the rewrite): error class only; retried next start.
@@ -495,26 +500,68 @@ export function sanitizeRecord(record: Obj): Obj {
   return out;
 }
 
+/** Each field of a record and where it is in the record's JSON line (its key and value as written). */
+function fieldSpans(rec: Obj): [string, number, number][] {
+  const out: [string, number, number][] = [];
+  let at = 1;
+  for (const [k, v] of Object.entries(rec)) {
+    if (v === undefined) continue;
+    if (out.length) at += 1;
+    const part = `${JSON.stringify(k)}:${JSON.stringify(v)}`;
+    out.push([k, at, at + part.length]);
+    at += part.length;
+  }
+  return out;
+}
+
+/**
+ * #297 (PR #346 r6): a record's line as it is written, through the log's own `OutputGate` — even a fixed field (an
+ * allowed code: `errorCode: "secret_blocked"`) can be a registered value: a field a known value touches (with what was
+ * written right before the line) is left out, until none is; not clean even so (the record's own structure), the
+ * record is not written. Undefined: nothing to write.
+ */
+export function gatedLine(gate: OutputGate, rec: Obj): string | undefined {
+  let cur = rec;
+  for (let round = 0; round <= Object.keys(rec).length; round++) {
+    const line = `${JSON.stringify(cur)}\n`;
+    const hits = gate.hits(line);
+    if (!hits.length) return line;
+    const touched = new Set(
+      fieldSpans(cur)
+        .filter(([, a, b]) => hits.some(([x, y]) => x < b && a < y))
+        .map(([k]) => k),
+    );
+    if (!touched.size) return undefined;
+    cur = Object.fromEntries(Object.entries(cur).filter(([k]) => !touched.has(k)));
+  }
+  return undefined;
+}
+
 /**
  * Final gate in front of the real destination: re-parses each JSON line and applies `sanitizeRecord`.
- * This also covers child-logger bindings, which pino serialises without calling the log formatter.
+ * This also covers child-logger bindings, which pino serialises without calling the log formatter. #297: and each
+ * line as it is written holds no known value (`gatedLine`).
  */
 export function sanitizingStream(dest: NodeJS.WritableStream = process.stdout): Writable {
   // Buffer until a newline (and across UTF-8 boundaries) so a record split over several chunks is
   // only parsed once it is complete — a fragment must never be emitted as its own record.
   const decoder = new StringDecoder("utf8");
   let pending = "";
+  const gate = new OutputGate();
   const emit = (line: string) => {
     if (!line.trim()) return;
-    let out: string;
+    let rec: Obj;
     try {
       const parsed: unknown = JSON.parse(line);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a record");
-      out = JSON.stringify(sanitizeRecord(parsed as Obj));
+      rec = sanitizeRecord(parsed as Obj);
     } catch {
-      out = JSON.stringify({ level: 50, time: Date.now(), msg: "log.line_dropped" });
+      rec = { level: 50, time: Date.now(), msg: "log.line_dropped" };
     }
-    dest.write(out + "\n");
+    const out = gatedLine(gate, rec);
+    if (out === undefined) return;
+    dest.write(out);
+    gate.wrote(out);
   };
   return new Writable({
     write(chunk, _enc, cb) {

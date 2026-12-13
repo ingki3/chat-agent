@@ -9,7 +9,17 @@ import {
   type ResearchSubQuestion,
 } from "@agentlee/shared";
 import { INSTRUCTIONS_DIR } from "../instructions/assemble.js";
+import { scrubForJson } from "../secrets/serialized.js";
 import { claimKeyOf, type ResearchNote } from "./store.js";
+
+/**
+ * #297: one JSON line of a turn as the model gets it — a value only its JSON text holds masked field by field (the whole
+ * turn is checked again where it is sent, `step.ts`).
+ */
+const jsonLine = (v: unknown): string => {
+  const checked = scrubForJson(v);
+  return JSON.stringify(checked.ok ? checked.value : v);
+};
 
 /**
  * 깊이 조사's step prompts (#211): versioned Markdown in `apps/server/instructions/deep-research/` with the same header
@@ -154,7 +164,7 @@ export function subagentTurn(input: {
 /** Notes as the lead and the writer see them: page and file text, so inside an external-content block. */
 export function notesBlock(notes: readonly ResearchNote[]): string {
   const lines = notes.map((n) =>
-    JSON.stringify({
+    jsonLine({
       note: n.id,
       claim: n.claim,
       quote: n.quote,
@@ -293,7 +303,7 @@ export function writerTurn(input: {
   const outline = input.outline?.sections.length
     ? frameExternal({
         source: "research-outline",
-        content: input.outline.sections.map((s) => JSON.stringify(s)).join("\n"),
+        content: input.outline.sections.map((s) => jsonLine(s)).join("\n"),
       })
     : undefined;
   return [

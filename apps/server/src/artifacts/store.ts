@@ -27,6 +27,7 @@ import {
   scrubKnown,
   scrubKnownDeep,
 } from "../secrets/known.js";
+import { finalHits } from "../secrets/serialized.js";
 
 /**
  * A version as read (round 26): its content scrubbed by kind — canonical JSON value by value, so it stays valid —
@@ -398,6 +399,11 @@ export class ArtifactStore {
       at: number;
     },
   ): ArtifactVersionRow {
+    // #297 (PR #346 r6): what is really stored — after the kind's check (`scrubStored`, its unreadable state included)
+    // — checked once more: a version that would store a known value (even the fixed unreadable text, registered) is
+    // not written.
+    if ([v.title, v.content, v.language ?? ""].some((x) => finalHits(x).length > 0))
+      throw new ArtifactError("artifact_redacted");
     return tx
       .insert(artifactVersions)
       .values({
