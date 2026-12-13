@@ -572,6 +572,11 @@ export async function openSeeded(page: Page, id: string) {
   await page.goto(`/c/${id}`);
   await expect(page.getByTestId("assistant")).toHaveCount(3);
   await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
+  // The answers drawn by the Markdown renderer, its chunk loaded (`RichText`): until then they show as plain text, and
+  // the late swap reflows the thread — 188 px shorter here, the browser's anchoring then moving it — which moved a
+  // reading place 62.56 px when the user's move came first (C3 wheel, the send held; #279 review round 4). Not the
+  // follower's: a page still being drawn is not where a move is measured.
+  await expect(thread(page).locator('[data-testid="assistant"] .md.plain')).toHaveCount(0);
   await settled(page, id);
   expect(await thread(page).evaluate((el) => el.scrollHeight >= 2 * el.clientHeight)).toBe(true);
   await expect.poll(() => gap(page)).toBeLessThanOrEqual(2);
