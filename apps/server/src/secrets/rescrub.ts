@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { MessagePart, StreamEvent } from "@agentlee/shared";
+import type { MessagePart } from "@agentlee/shared";
 import { snippetKey } from "../citations/store.js";
 import { checkStructured } from "../artifacts/store.js";
 import type { ArtifactKind } from "@agentlee/shared";
@@ -26,10 +26,18 @@ import {
   scrubContent,
   scrubEventSequence,
   scrubKnown,
-  scrubKnownDeep,
-  scrubParts,
 } from "./known.js";
-import { finalHits, finalParts, jsonHolds, scrubArrayForJson, scrubForJson } from "./serialized.js";
+import {
+  columnSchema,
+  finalHits,
+  jsonHolds,
+  keptStructure,
+  scrubArrayForJson,
+  scrubForJson,
+  SEGMENT_NUMBERS,
+  storedJson,
+  storedParts,
+} from "./serialized.js";
 
 /**
  * Background rescrub of stored rows (review rounds 25–26): when a secret that may already be stored is registered
@@ -124,14 +132,15 @@ export const RESCRUB_TABLES: readonly Table[] = (() => {
 const LOCATOR = "file_segments.locator";
 
 /**
- * #297: a run event's data as it is stored — checked as JSON text (field by field), else a neutral empty delta of its
- * message (a replay shows nothing for it). Undefined: not even that is clean.
+ * #297: a run event's data as it is stored — `data`, the stored `before` masked by value, kept only with its structure
+ * (`keptStructure`, `StreamEvent`) and checked as JSON text (field by field); else a neutral empty delta of its message
+ * (a replay shows nothing for it). Undefined: not even that is clean.
  */
-function eventAsStored(data: unknown, registry: KnownSecrets): string | undefined {
-  const fin = scrubForJson(data, { registry });
-  if (fin.ok) {
-    const json = JSON.stringify(fin.value);
-    if (StreamEvent.safeParse(fin.value).success || fin.value === data) return json;
+function eventAsStored(before: unknown, data: unknown, registry: KnownSecrets): string | undefined {
+  const schema = columnSchema("run_events.data");
+  if (keptStructure(before, data, schema)) {
+    const fin = scrubForJson(data, { registry, ...(schema ? { schema } : {}) });
+    if (fin.ok) return JSON.stringify(fin.value);
   }
   const messageId = (data as { messageId?: unknown } | null)?.messageId;
   const neutral = JSON.stringify({
@@ -191,13 +200,12 @@ function rescrubValue(
   else
     try {
       const parsed = JSON.parse(v) as unknown;
+      // Masked by value with its structure kept (PR #346 r1 P1-1: keys as they are, the column's schema), then checked
+      // as stored; a value that cannot keep both is replaced by the column's neutral value.
       const fin =
         kind === "parts" && Array.isArray(parsed)
-          ? finalParts(scrubParts(parsed, { registry }), {
-              registry,
-              parse: (x) => MessagePart.array().parse(x) as unknown[],
-            })
-          : scrubForJson(scrubKnownDeep(parsed, { registry }), { registry });
+          ? storedParts(parsed as MessagePart[], { registry })
+          : storedJson(parsed, { registry, ...(column === undefined ? {} : { column }) });
       next = !fin.ok ? neutralOf(kind, column) : fin.value === parsed ? v : JSON.stringify(fin.value);
     } catch {
       next = scrubKnown(v, { registry });
@@ -510,7 +518,7 @@ export class StoredRescrub {
             changed = true;
           });
           // The viewer's check hashes over the old text go with it (#24, review #123 2차).
-          if (changed) forgetCitedTextHashes(sql, file_id);
+          if (changed) forgetCitedTextHashes(sql, file_id, this.registry);
           // Like every masked row (review #111): the old text may still be in WAL frames and old pages until a
           // TRUNCATE checkpoint — recorded in the same transaction, so a restart resumes the clean-up.
           if (changed) markPending(sql);
@@ -571,7 +579,7 @@ export class StoredRescrub {
       const hit =
         (texts.length > 0 &&
           knownMasks(texts.join(""), { tail: true, all: true, registry: look }).length > 0) ||
-        rows.some((r) => r.segments !== null && jsonHolds(r.segments, look));
+        rows.some((r) => r.segments !== null && jsonHolds(r.segments, look, SEGMENT_NUMBERS));
       const clean = hit ? maskMeeting(texts, undefined, this.registry).stored : texts;
       let i = 0;
       let changed = false;
@@ -597,9 +605,7 @@ export class StoredRescrub {
           ? scrubArrayForJson(
               next,
               (x) => (x.text === KNOWN_PLACEHOLDER ? x : { ...x, text: KNOWN_PLACEHOLDER }),
-              {
-                registry: this.registry,
-              },
+              { registry: this.registry, serverNumbers: SEGMENT_NUMBERS },
             )
           : { ok: true as const, value: next };
         const json = JSON.stringify(fin.ok ? fin.value : []);
@@ -735,8 +741,8 @@ export class StoredRescrub {
         this.dirty = true;
         sql.transaction(() => {
           markPending(sql);
-          for (const e of scrubbed) {
-            const next = eventAsStored(e.data, this.registry);
+          for (const [k, e] of scrubbed.entries()) {
+            const next = eventAsStored(events[k]!.data, e.data, this.registry);
             if (next === undefined) unfixed++;
             else if (next !== e.raw)
               sql

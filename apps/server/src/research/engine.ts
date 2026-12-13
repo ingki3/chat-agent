@@ -34,6 +34,7 @@ import type { PublishInput } from "../notifications/compose.js";
 import type { RuntimeAdapter, RuntimeRegistry, UsageReport } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
 import { scrubKnown } from "../secrets/known.js";
+import { SecretBlocked } from "../secrets/serialized.js";
 import type { UsageAttempt } from "../usage/store.js";
 import type { SourceStore } from "../web/sources.js";
 import { activityOf, type LiveActivity } from "./activity.js";
@@ -1555,7 +1556,13 @@ export class ResearchEngine {
           timedOut: state.timedOut,
           fallback: r.fallback,
         };
-        if (conversations.messageById(row.messageId)) conversations.updateMessage(row.messageId, { parts });
+        // #297 (PR #346 r1 P1-4): the card's message refused (a known value its parts cannot be rid of) — not done: all
+        // of it rolled back, the job fails (`kick`).
+        if (
+          conversations.messageById(row.messageId) &&
+          !conversations.updateMessage(row.messageId, { parts })
+        )
+          throw new SecretBlocked();
         if (
           !this.deps.store.update(row.id, { status: "done", state, result, endedAt: this.clock.now() }, [
             "writing",

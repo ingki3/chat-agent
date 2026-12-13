@@ -13,7 +13,7 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { researchJobs } from "../db/schema.js";
-import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { scrubKnown } from "../secrets/known.js";
 import { jsonForStore } from "../secrets/serialized.js";
 import type { ReportOutline } from "./prompts.js";
 import { activityView, type LiveActivity } from "./activity.js";
@@ -370,7 +370,7 @@ export class ResearchStore {
         question: scrubKnown(input.question),
         fileIds: JSON.stringify(input.fileIds),
         // #297: checked as stored (the first write too).
-        state: jsonForStore(emptyState()),
+        state: jsonForStore(emptyState(), { column: "research_jobs.state" }),
         createdAt: at,
         updatedAt: at,
       })
@@ -419,8 +419,8 @@ export class ResearchStore {
     if (patch.clarifyAnswer !== undefined)
       set.clarifyAnswer = patch.clarifyAnswer === null ? null : scrubKnown(patch.clarifyAnswer);
     if (patch.plan !== undefined)
-      set.plan = patch.plan === null ? null : jsonForStore(scrubKnownDeep(patch.plan));
-    if (patch.state !== undefined) set.state = jsonForStore(scrubKnownDeep(patch.state));
+      set.plan = patch.plan === null ? null : jsonForStore(patch.plan, { column: "research_jobs.plan" });
+    if (patch.state !== undefined) set.state = jsonForStore(patch.state, { column: "research_jobs.state" });
     if (patch.result !== undefined) set.result = patch.result === null ? null : JSON.stringify(patch.result);
     if (patch.errorCode !== undefined) set.errorCode = patch.errorCode;
     if (patch.activeMs !== undefined) set.activeMs = patch.activeMs;

@@ -53,7 +53,7 @@ import {
   scrubParts,
   StreamScrubber,
 } from "../secrets/known.js";
-import { SECRET_BLOCKED, scrubForJson } from "../secrets/serialized.js";
+import { SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
@@ -966,9 +966,8 @@ export class RunManager {
     // Last net for every event stored and streamed (review round 23): no known secret, whatever produced it.
     // Text deltas were scrubbed with their holdback already; `tail: false` keeps them as they are. #297: and none in the
     // event's JSON text as it is stored and streamed — one that cannot be taken out leaves the event out.
-    const checked = scrubForJson(StreamEvent.parse(scrubKnownDeep(event, { tail: false })), {
-      parse: (v) => StreamEvent.parse(v),
-    });
+    // PR #346 r1 P1-1: masked with its structure kept (keys as they are, `StreamEvent` still accepting it).
+    const checked = storedJson(StreamEvent.parse(event), { column: "run_events.data", tail: false });
     if (!checked.ok) {
       logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
       return;
@@ -1003,7 +1002,13 @@ export class RunManager {
     if (!row) return this.drop(runId, live);
     this.releaseHeld(row, live);
     this.attachNoteTo(row, live.parts);
-    this.conversations.updateMessage(row.assistantMessageId, { parts: live.parts });
+    // #297: an answer a known value could not be taken out of is not stored — then the run did not succeed (whatever
+    // part of it was stored before stays as it was): failed, the cause logged with its fixed code.
+    if (!this.conversations.updateMessage(row.assistantMessageId, { parts: live.parts })) {
+      logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
+      status = "failed";
+      code = "runtime_error";
+    }
     this.finish(row, status, code);
     void closeSession(live);
   }

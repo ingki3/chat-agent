@@ -65,7 +65,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "messages.id": ID,
   "messages.conversation_id": ID,
   "messages.role": ENUM,
-  "messages.parts": { write: "ConversationStore.append / updateMessage (scrubParts)", rescrub: "parts" },
+  "messages.parts": { write: "ConversationStore.append / updateMessage (storedParts)", rescrub: "parts" },
   "messages.search_text": { write: "ConversationStore (from the scrubbed parts)", rescrub: "text" },
   "messages.runtime": ENUM,
   "messages.model": ENUM,
@@ -101,7 +101,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "conversation_summaries.run_id": ID,
   "run_events.run_id": ID,
   "run_events.data": {
-    write: "RunManager.emit (every event), replay as one stream",
+    write: "RunManager.emit (every event, storedJson), replay as one stream",
     rescrub: "deep",
   },
   "runs.id": ID,
@@ -238,8 +238,12 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   // File citations (#48): the cited upload, and where the passage is (the sheet name of an XLSX cell is file text).
   "citations.file_id": ID,
   // Its `textHash` (#24) is a hash over the cited unit's text: no value to mask, so it is dropped instead whenever
-  // that file's stored text changes — the file rescrub and re-extraction (`forgetCitedTextHashes`, review #123 2차).
-  "citations.locator": { write: "CitationStore.citeFile (scrubKnownDeep)", rescrub: "deep" },
+  // that file's stored text changes — the file rescrub and re-extraction (`forgetCitedTextHashes`, review #123 2차;
+  // #297: each locator written again through the column's final check).
+  "citations.locator": {
+    write: "CitationStore.citeFile, fork copy, forgetCitedTextHashes (jsonOrNull)",
+    rescrub: "deep",
+  },
   // #186 review 4차: a hash of the cited unit's text and marks — no value to mask; a rescrub changes the unit's text,
   // so the hash simply stops matching (the carried number and the viewer's exact range are then not claimed).
   "citations.unit_hash": HASH,
@@ -267,7 +271,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "file_extracts.ocr": ENUM,
   "file_extracts.extractor": { exempt: "the extractor's version tag (a server constant)" },
   "file_segments.file_id": ID,
-  "file_segments.locator": { write: "FileExtracts.store (scrubKnownDeep)", rescrub: "deep" },
+  "file_segments.locator": { write: "FileExtracts.store (storedLocator)", rescrub: "deep" },
   "file_segments.text": { write: "FileExtracts.store (scrubKnown)", rescrub: "text" },
   "file_segments.marks": {
     exempt: "offsets, boxes, column numbers and cell references the extractor computed (no file text)",
@@ -499,8 +503,8 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "research_jobs.file_ids": { exempt: "file ids (JSON array, checked against the conversation's files)" },
   "research_jobs.clarify_question": { write: "ResearchStore.update (scrubKnown)", rescrub: "text" },
   "research_jobs.clarify_answer": { write: "ResearchStore.update (scrubKnown)", rescrub: "text" },
-  "research_jobs.plan": { write: "ResearchStore.update (scrubKnownDeep)", rescrub: "deep" },
-  "research_jobs.state": { write: "ResearchStore.update (scrubKnownDeep)", rescrub: "deep" },
+  "research_jobs.plan": { write: "ResearchStore.update (jsonForStore)", rescrub: "deep" },
+  "research_jobs.state": { write: "ResearchStore.create / update (jsonForStore)", rescrub: "deep" },
   "research_jobs.result": { exempt: "ids, counts and flags only (JSON)" },
   "research_jobs.error_code": ENUM,
   // 영상 생성 (#238 stage 3, review item 6): the prompt is the user's text — checked by the egress predicate before the
@@ -534,7 +538,7 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "compose_jobs.run_id": ID,
   "compose_jobs.status": ENUM,
   "compose_jobs.timeline_json": {
-    write: "ComposeJobs.prepare (carriesSecret, scrubKnownDeep)",
+    write: "ComposeJobs.prepare (carriesSecret, jsonForStore)",
     rescrub: "deep",
   },
   "compose_jobs.plan_json": {
@@ -589,18 +593,21 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
 };
 
 /**
- * #297: the JSON columns with user, model or transcript text, and where each is written through the final check of its
- * JSON text (secrets/serialized.ts). The rescrub checks them the same way (`rescrubValue`, with a neutral value per
- * column when a value cannot be masked in place).
+ * #297: the JSON columns with user, model or transcript text, and every write of each — through the final check of its
+ * JSON text (secrets/serialized.ts): masked value by value with its keys kept, held to its structure (`keptStructure`
+ * with `columnSchema`), then its text checked as stored. The rescrub checks them the same way (`rescrubValue`, with a
+ * neutral value per column when a value cannot be masked in place).
  */
 export const FINAL_JSON_COLUMNS: Record<string, string> = {
-  "messages.parts": "ConversationStore.append / updateMessage (finalParts)",
-  "run_events.data": "RunManager.emit (scrubForJson)",
-  "meeting_pieces.segments": "MeetingService.safeSegments (every write) / remaskedSegments (remask, rescrub)",
+  "messages.parts": "ConversationStore.append / updateMessage (storedParts)",
+  "run_events.data": "RunManager.emit (storedJson)",
+  "meeting_pieces.segments":
+    "MeetingService.safeSegments (every write) / remaskedSegments (remask, rescrub) — times and speaker numbers are the server's (SEGMENT_NUMBERS)",
   "research_jobs.plan": "ResearchStore.update (jsonForStore)",
   "research_jobs.state": "ResearchStore.create / update (jsonForStore)",
-  "citations.locator": "CitationStore.citeFile, fork copy (jsonOrNull)",
-  "file_segments.locator": "FileExtracts.store (storedLocator, after the sheet name is capped)",
-  "compose_jobs.timeline_json": "ComposeJobs.prepare (jsonForStore)",
+  "citations.locator":
+    "CitationStore.citeFile, fork copy (jsonOrNull); forgetCitedTextHashes (each locator written again on a file's rescrub and re-extraction, jsonOrNull)",
+  "file_segments.locator": "FileExtracts.store (storedLocator, after the sheet name is capped); rescrubFiles",
+  "compose_jobs.timeline_json": "ComposeJobs.prepare / recordEnded (jsonForStore)",
   "finance_results.evidence": "none since #185 (the rescrub checks it, neutral value {})",
 };

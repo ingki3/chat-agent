@@ -26,6 +26,7 @@ import {
 } from "@agentlee/shared";
 import type { UserStore } from "../auth/users.js";
 import { requestStillAllowed, watchAccess } from "../authz/resources.js";
+import { MEETING_STREAM_NUMBERS } from "../secrets/serialized.js";
 import { openSse } from "../sse.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { toConversation } from "../conversations/store.js";
@@ -256,6 +257,8 @@ export function registerMeetingRoutes(
       const stream = openSse(reply, {
         ...(deps.heartbeatMs === undefined ? {} : { heartbeatMs: deps.heartbeatMs }),
         onDrain: () => push(),
+        // #297: the snapshot's numbers are the server's (times, counters, versions, speaker numbers).
+        serverNumbers: MEETING_STREAM_NUMBERS,
       });
       const stopWatching = watchAccess(app, req, () => stream.close());
       stream.onClose(stopWatching);

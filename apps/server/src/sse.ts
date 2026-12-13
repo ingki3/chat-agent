@@ -6,10 +6,16 @@ import { contentHits, finalHits, SECRET_BLOCKED, scrubForJson } from "./secrets/
 
 /**
  * #297: one event's frame as it is written — its data checked as JSON text (field by field), then the frame whole; a
- * match outside the data's number tokens left: undefined (the stream ends instead).
+ * match left (but a chance one in a number field the stream declares the server's, `serverNumbers`): undefined (the
+ * stream ends instead).
  */
-export function sseFrame(event: string, data: unknown, id?: number): string | undefined {
-  const checked = scrubForJson(data);
+export function sseFrame(
+  event: string,
+  data: unknown,
+  id?: number,
+  serverNumbers?: ReadonlySet<string>,
+): string | undefined {
+  const checked = scrubForJson(data, serverNumbers ? { serverNumbers } : {});
   if (!checked.ok) return undefined;
   const head = `${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: `;
   const json = JSON.stringify(checked.value);
@@ -19,7 +25,7 @@ export function sseFrame(event: string, data: unknown, id?: number): string | un
   const end = head.length + json.length;
   if (hits.some(([a, b]) => a < head.length || b > end)) return undefined;
   const inData = hits.map(([a, b]): [number, number] => [a - head.length, b - head.length]);
-  return contentHits(json, inData).length ? undefined : frame;
+  return contentHits(json, inData, serverNumbers).length ? undefined : frame;
 }
 
 /** Comment line interval. Keeps Cloudflare (Proxy Read Timeout, 125 s by default) and browsers from timing out. */
@@ -58,6 +64,11 @@ export function openSse(
      * state of that moment. Without it the stream writes as it always did.
      */
     onDrain?: () => void;
+    /**
+     * #297: the number fields of this stream's data the server makes (a meeting's times and counters): a numeric
+     * secret's chance match in one does not end the stream. Every other number is checked.
+     */
+    serverNumbers?: ReadonlySet<string>;
   } = {},
 ): SseStream {
   reply.hijack();
@@ -111,7 +122,7 @@ export function openSse(
   return {
     send(event, data, id) {
       if (closed) return;
-      const frame = sseFrame(event, data, id);
+      const frame = sseFrame(event, data, id, opts.serverNumbers);
       if (frame === undefined) {
         logEvent(reply.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
         return end();

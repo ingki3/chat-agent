@@ -198,10 +198,11 @@ describe("P1-5 (RC3): a restart that cut a translation halts it, whatever the mi
     await later.app.storedRescrub!.idle();
     later.app.meetings!.wake();
     await later.app.meetings!.translationIdle();
-    // Nothing of the halted meeting is sent again; the one translated before the restart is made again (kept).
+    // Nothing of either earlier-start meeting is sent again (#297, the approved restart rule): not the halted one, and
+    // not the one translated before the restart — its stale translation is only removed.
     const sessions = rt2.contexts.filter((x) => x.model === MEETING_TRANSLATION_MODEL);
     expect(sessions.filter((x) => x.conversationId === id)).toEqual([]);
-    expect(sessions.filter((x) => x.conversationId === done.conversation.id).length).toBeGreaterThan(0);
+    expect(sessions.filter((x) => x.conversationId === done.conversation.id)).toEqual([]);
     expect((await shown({ ...later, rt: rt2 } as never, id))["2.1"]).toEqual({ lang: "en", state: "failed" });
   });
 });

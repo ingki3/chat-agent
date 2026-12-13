@@ -131,7 +131,7 @@ describe("P2-2: a hold at the write counts no try", () => {
 });
 
 describe("P2-3: a restart during the final pass never halts a translation that was done", () => {
-  it("every line translated, the app restarted while the speakers were set: not halted; a late registration makes them again", async () => {
+  it("every line translated, the app restarted while the speakers were set: not halted; a late registration only removes the stale ones (#297: not sent again)", async () => {
     const t = await app({ script: { finalBlock: new Promise<void>(() => {}) } });
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
@@ -161,8 +161,10 @@ describe("P2-3: a restart during the final pass never halts a translation that w
     await later.app.storedRescrub!.idle();
     later.app.meetings!.wake();
     await later.app.meetings!.translationIdle();
-    expect(rt.contexts.filter((x) => x.model === MEETING_TRANSLATION_MODEL).length).toBeGreaterThan(0);
-    expect((await shown({ ...later, rt } as never, id))["1.0"]).toMatchObject({ text: expect.any(String) });
+    // #297 (the approved restart rule): a meeting of an earlier start is never translated again here — the line's
+    // stale translation is removed, nothing is sent.
+    expect(rt.contexts.filter((x) => x.model === MEETING_TRANSLATION_MODEL)).toEqual([]);
+    expect("text" in ((await shown({ ...later, rt } as never, id))["1.0"] ?? {})).toBe(false);
   });
 });
 

@@ -5,7 +5,7 @@ import type { Db } from "../db/client.js";
 import { citations, conversations, files, sources } from "../db/schema.js";
 import type { SourceScope } from "../web/sources.js";
 import { findSnippet, hasGapMarks, normalizeSnippet } from "./verify.js";
-import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { scrubKnown } from "../secrets/known.js";
 import { jsonOrNull } from "../secrets/serialized.js";
 
 export type CitationRow = typeof citations.$inferSelect;
@@ -183,7 +183,7 @@ export class CitationStore {
     const unitHash = found.status === "verified" ? (found.unitHash ?? null) : null;
     const quote = found.quote === null ? null : scrubKnown(found.quote);
     // #297: checked as stored; a locator a known value cannot be taken out of is left out (its neutral value).
-    const locator = found.locator ? jsonOrNull(scrubKnownDeep(found.locator)) : null;
+    const locator = found.locator ? jsonOrNull(found.locator, { column: "citations.locator" }) : null;
     return this.db.transaction(
       () => {
         const again = this.existing(scope.runId, key, null, fileId);

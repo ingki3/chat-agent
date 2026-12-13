@@ -631,7 +631,7 @@ export class ComposeJobs {
             runId: scope.runId,
             status: "preparing",
             // Checked above (no known secret); scrubbed like every stored user text (and again by the rescrub).
-            timelineJson: jsonForStore(scrubKnownDeep(timeline)),
+            timelineJson: jsonForStore(timeline, { column: "compose_jobs.timeline_json" }),
             durationMs: 0,
             width: 0,
             height: 0,
@@ -669,7 +669,7 @@ export class ComposeJobs {
         runId: "recorded",
         status: "failed",
         errorCode: "compose_failed",
-        timelineJson: jsonForStore(scrubKnownDeep(v.timeline)),
+        timelineJson: jsonForStore(v.timeline, { column: "compose_jobs.timeline_json" }),
         durationMs: 2000,
         width: 1280,
         height: 720,

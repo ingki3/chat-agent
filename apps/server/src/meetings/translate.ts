@@ -320,6 +320,9 @@ type LiveJob = {
 
 type Row = typeof meetingTranslations.$inferSelect;
 /** A target boundary (T5): from this line on, this target — on the approval given with it (RA2). */
+/** The stored rows judged together (one read, one pass) — what the judgment's memos are kept for. */
+type RowSet = ReadonlyMap<string, Row> | readonly Row[];
+
 type Target = {
   fromSeq: number;
   fromIndex: number;
@@ -1054,10 +1057,14 @@ export class MeetingTranslator {
     return this.active.has(meetingId);
   }
 
-  /** After a registration made translations stale: made again — only when the verdict says active. */
+  /**
+   * After a registration made translations stale: made again — only when the verdict says active, and only for a
+   * meeting of this start. #297 (the approved restart rule): a meeting of an earlier start keeps today's stop rule — its
+   * stale translations are only removed, never sent again from here.
+   */
   private reschedule(meetingId: string): void {
     const m = this.host.get(meetingId);
-    if (!m) return;
+    if (!m || m.boot !== this.host.boot) return;
     if (this.evaluate(m, { apply: true }).state === "active") this.activate(meetingId);
   }
 
@@ -1154,7 +1161,7 @@ export class MeetingTranslator {
     if (!m) return { changed: false, removed: false };
     const rows = this.rows(meetingId).sort(byLine);
     if (!rows.length) return { changed: false, removed: false };
-    const stale = rows.filter((r) => !this.valid(m.sourceLang, r, lines));
+    const stale = rows.filter((r) => !this.valid(m.sourceLang, r, lines, rows));
     const gone = new Set(stale.map(rowKey));
     const kept = rows.filter((r) => !gone.has(rowKey(r)) && r.text !== null);
     const seqs = new Set<number>();
@@ -1296,10 +1303,10 @@ export class MeetingTranslator {
    * A stored batch still valid for these lines. #297 (C5ⓑ): judged on the turn it sent — rebuilt from the lines now,
    * with the same context/lines split (`TURN_FP`), it must be that same turn (a value registered since that only its
    * JSON form holds changes it). A row stored before #297 keeps its masked-words fingerprint and must also make a turn
-   * that needs nothing masked now, whatever its split was (not stored then) — so it never stays valid with a value its
-   * turn held.
+   * that needs nothing masked now with every split its batch could have had (`legacySplits` — not stored then): it
+   * never stays valid with a value its turn held.
    */
-  private valid(source: MeetingSourceLang, r: Row, lines: readonly TranslationLine[]): boolean {
+  private valid(source: MeetingSourceLang, r: Row, lines: readonly TranslationLine[], all?: RowSet): boolean {
     const range = this.rangeOf(
       lines,
       { seq: r.ctxSeq, index: r.ctxIndex },
@@ -1312,9 +1319,84 @@ export class MeetingTranslator {
       return k < range.length && this.turnFpMemo(source, r.targetLang, range, k) === r.sourceFp;
     }
     if (batchFp(source, r.targetLang, range) !== r.sourceFp) return false;
-    for (let k = 0; k < range.length; k++)
+    const splits = this.legacySplits(r, range, all);
+    // None it could have had (its lines or targets are not as they were): not valid.
+    if (!splits.length) return false;
+    for (const k of splits)
       if (this.turnFpMemo(source, r.targetLang, range, k, true) !== "clean") return false;
     return true;
+  }
+
+  /**
+   * The context/lines splits (context line counts) a batch stored before #297 could have had — `plan`'s own rules (PR
+   * #346 r1 P1-3): at most `context` lines of context and `lines` lines translated, the translated ones within `chars`
+   * (the first always), every line of it of the row's approval (its target boundary, RF1 — the context's lines too, and
+   * the translated ones all of that one boundary), and never one that takes a target still stored for context (its
+   * batch's first stored row, `firstTarget`). Which one it was is not stored: the row stays valid only if the turn of
+   * every one of them needs nothing masked (the conservative rule); with none of them, it is not valid.
+   */
+  private legacySplits(r: Row, range: readonly TranslationLine[], all?: RowSet): number[] {
+    const pos = (x: { seq: number; index: number }) =>
+      range.findIndex((l) => l.seq === x.seq && l.index === x.index);
+    const own = pos({ seq: r.seq, index: r.lineIndex });
+    if (own < 0) return [];
+    const first = pos(this.firstTarget(r, all));
+    const targets = this.targetsMemo(r.meetingId, all);
+    const b = this.boundaryOf(targets, { seq: r.seq, index: r.lineIndex });
+    const sameBoundary = (l: TranslationLine) => {
+      const x = this.boundaryOf(targets, l);
+      return !!b && !!x && x.fromSeq === b.fromSeq && x.fromIndex === b.fromIndex;
+    };
+    if (!b || !range.every((l) => this.within(b, l))) return [];
+    const out: number[] = [];
+    const top = Math.min(this.limits.context, first >= 0 ? Math.min(first, own) : own);
+    for (let k = Math.max(0, range.length - this.limits.lines); k <= top; k++) {
+      const lines = range.slice(k);
+      if (!lines.every(sameBoundary)) continue;
+      let chars = lines[0]!.text.length;
+      let fits = true;
+      for (const l of lines.slice(1)) {
+        if (chars + l.text.length > this.limits.chars) {
+          fits = false;
+          break;
+        }
+        chars += l.text.length;
+      }
+      if (fits) out.push(k);
+    }
+    return out;
+  }
+
+  /** Rows judged together (a read, a pass): the meeting's target boundaries, read once for them. */
+  private targetsJudged = new WeakMap<object, Target[]>();
+
+  private targetsMemo(meetingId: string, all?: RowSet): Target[] {
+    if (!all) return this.targets(meetingId);
+    let t = this.targetsJudged.get(all);
+    if (!t) this.targetsJudged.set(all, (t = this.targets(meetingId)));
+    return t;
+  }
+
+  /** Rows judged together (a read, a pass): the first target still stored of each batch, by its batch's key. */
+  private firstsMemo = new WeakMap<object, Map<string, { seq: number; index: number }>>();
+
+  /** The earliest stored row of `r`'s batch (its range, fingerprint and target) — `r` itself when none is earlier. */
+  private firstTarget(r: Row, all?: RowSet): { seq: number; index: number } {
+    const batch = (x: Row) =>
+      `${x.ctxSeq}.${x.ctxIndex}-${x.endSeq}.${x.endIndex}|${x.targetLang}|${x.sourceFp}`;
+    const source = all ?? this.rows(r.meetingId);
+    let firsts = typeof source === "object" ? this.firstsMemo.get(source) : undefined;
+    if (!firsts) {
+      firsts = new Map();
+      for (const x of source instanceof Map ? source.values() : (source as readonly Row[])) {
+        const k = batch(x);
+        const f = firsts.get(k);
+        if (!f || x.seq < f.seq || (x.seq === f.seq && x.lineIndex < f.index))
+          firsts.set(k, { seq: x.seq, index: x.lineIndex });
+      }
+      this.firstsMemo.set(source, firsts);
+    }
+    return firsts.get(batch(r)) ?? { seq: r.seq, index: r.lineIndex };
   }
 
   /** `turnFp` of a plan's lines read now (its own split). */
@@ -1386,7 +1468,7 @@ export class MeetingTranslator {
       const target = b?.targetLang;
       if (!b || !target || l.lang === target) continue;
       const r = rows.get(key(l));
-      const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines);
+      const ok = !!r && r.targetLang === target && l.released && this.valid(m.sourceLang, r, lines, rows);
       const done = ok && r.status === "done" && r.text !== null;
       // A revoked approval (RC1): its connection gone or its credential replaced — 번역 실패 even when translated;
       // halted for another reason or turned off — what was translated stays shown, the rest 번역 실패. A halt the
@@ -1441,7 +1523,7 @@ export class MeetingTranslator {
         continue;
       }
       const r = rows.get(key(l));
-      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
+      const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines, rows);
       if (ok && r.status === "done" && r.text !== null) continue;
       if (busy.has(key(l)) || this.tries(id, this.triesKey(lines, i, b), r, ok).n < this.limits.attempts)
         return "confirmed";
@@ -1612,7 +1694,7 @@ export class MeetingTranslator {
     const target = b?.targetLang;
     if (!b || !target || l.lang === target || b.revoked) return null;
     const r = rows.get(key(l));
-    const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines);
+    const ok = !!r && r.targetLang === target && this.valid(m.sourceLang, r, lines, rows);
     if (ok && r.status === "done") return null;
     const k = this.triesKey(lines, i, b);
     const t = this.tries(m.conversationId, k, r, ok);

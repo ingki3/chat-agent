@@ -27,7 +27,7 @@ import {
   type UsageReport,
 } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
-import { textHolds } from "../secrets/serialized.js";
+import { SECRET_BLOCKED, textHolds } from "../secrets/serialized.js";
 import type { UsageAttempt } from "../usage/store.js";
 import { ALLOWED, gatherInput, resumeCheckpoint, type PackedInput } from "./input.js";
 import { dreamingRequest, dreamingSystemPrompt, parseDreamingOutput, type DocItems } from "./prompt.js";
@@ -62,7 +62,8 @@ export type DreamingFailureCode =
   | "model_error"
   | "timeout"
   | "too_large"
-  // #297: the request holds a known value its fields could not be masked out of — not sent.
+  // #297: the request holds a known value its fields could not be masked out of — not sent (stored and shown as
+  // `model_error`, logged as `secret_blocked`).
   | "secret_blocked";
 
 export type RunRequest = {
@@ -231,7 +232,17 @@ export class DreamingRunner {
       return await this.attempt(req, runId, counts, end, prompt.content);
     } catch (e) {
       if (e instanceof Gone) return end("failed", "interrupted");
-      const code = e instanceof Failed ? e.code : "model_error";
+      let code: string = e instanceof Failed ? e.code : "model_error";
+      // #297: a request a known value could not be taken out of — logged with its own fixed code; recorded and shown
+      // as the existing model failure (no new screen wording).
+      if (code === "secret_blocked") {
+        logEvent(this.deps.log, "warn", "secrets.payload_blocked", {
+          userId: req.userId,
+          runId,
+          errorCode: SECRET_BLOCKED,
+        });
+        code = "model_error";
+      }
       try {
         store.finishRun(runId, "failed", code, counts);
       } catch {

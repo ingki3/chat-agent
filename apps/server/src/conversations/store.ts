@@ -13,7 +13,7 @@ import {
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
 import { PartsScrubCache, scrubKnown, scrubParts } from "../secrets/known.js";
-import { finalParts, finalText, SecretBlocked } from "../secrets/serialized.js";
+import { finalText, SecretBlocked, storedParts } from "../secrets/serialized.js";
 import { SUMMARY_SWITCH_NOTE } from "../runtime/context.js";
 
 export type ConversationRow = typeof conversations.$inferSelect;
@@ -110,8 +110,6 @@ export function toMessage(m: MessageRow): Message {
     createdAt: m.createdAt,
   };
 }
-
-const partsOf = (v: unknown) => MessagePart.array().parse(v);
 
 const searchTextOf = (parts: MessagePart[]) =>
   publicParts(parts)
@@ -459,7 +457,7 @@ export class ConversationStore {
       if (!conv) throw new Error("conversation not found");
       // Known secrets are never stored (review round 23): not in a message, not in the title made from it — and not in
       // the parts' JSON text as stored (#297); one that cannot be taken out is not written.
-      const fin = finalParts(scrubParts(MessagePart.array().parse(m.parts)), { parse: partsOf });
+      const fin = storedParts(MessagePart.array().parse(m.parts));
       if (!fin.ok) throw new SecretBlocked();
       const parts = fin.value;
       const t = this.now();
@@ -503,7 +501,10 @@ export class ConversationStore {
     })();
   }
 
-  /** Updates a message being generated (parts so far, final status). */
+  /**
+   * Updates a message being generated (parts so far, final status). False: its parts were not written — a known value
+   * could not be taken out of them (#297); the message keeps what it had and the caller decides what that means.
+   */
   updateMessage(
     id: string,
     patch: {
@@ -514,7 +515,7 @@ export class ConversationStore {
       effort?: string | null;
       connectionId?: string | null;
     },
-  ): void {
+  ): boolean {
     let parts: MessagePart[] | undefined;
     let searchText: string | undefined;
     if (patch.parts) {
@@ -522,10 +523,7 @@ export class ConversationStore {
       if (!cache) this.partsScrub.set(patch.parts, (cache = new PartsScrubCache()));
       // #297: the parts' JSON text and the search text checked as they are stored — from where they grew (#155). Parts
       // a known value cannot be taken out of are not written (the message keeps what it had).
-      const fin = finalParts(scrubParts(MessagePart.array().parse(patch.parts), { cache }), {
-        parse: partsOf,
-        cache,
-      });
+      const fin = storedParts(MessagePart.array().parse(patch.parts), { cache });
       if (fin.ok) {
         parts = fin.value;
         searchText = finalText(searchTextOf(parts), { cache, name: "search" });
@@ -539,8 +537,8 @@ export class ConversationStore {
       ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
       ...(patch.connectionId !== undefined ? { connectionId: patch.connectionId } : {}),
     };
-    if (!Object.keys(set).length) return;
-    this.db.update(messages).set(set).where(eq(messages.id, id)).run();
+    if (Object.keys(set).length) this.db.update(messages).set(set).where(eq(messages.id, id)).run();
+    return !patch.parts || parts !== undefined;
   }
 
   messageById(id: string): MessageRow | undefined {

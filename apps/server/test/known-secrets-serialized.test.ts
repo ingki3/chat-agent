@@ -3,20 +3,46 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import zlib from "node:zlib";
 import Fastify from "fastify";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CSRF_HEADER, type MessagePart, type Run } from "@agentlee/shared";
-import { buildApp } from "../src/app.js";
+import { z } from "zod";
+import { startMcpServer, type McpHost } from "@agentlee/mcp-tools";
+import {
+  ComposeTimeline,
+  CSRF_HEADER,
+  FileLocator,
+  MessagePart,
+  ResearchPlan,
+  type Run,
+} from "@agentlee/shared";
+import { buildApp, type BuildOptions } from "../src/app.js";
+import { CitationStore } from "../src/citations/store.js";
 import { loadConfig } from "../src/config.js";
-import { createTestDb, type Db } from "../src/db/client.js";
-import { dreamingRequest } from "../src/dreaming/prompt.js";
+import { ConversationStore } from "../src/conversations/store.js";
+import { UserStore } from "../src/auth/users.js";
+import { AppEvents } from "../src/events.js";
+import { createTestDb, openDb, runMigrations, type Db } from "../src/db/client.js";
+import { dreamingDate } from "../src/dreaming/engine.js";
+import { DREAMING_MARKER, dreamingRequest } from "../src/dreaming/prompt.js";
+import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
+import { forgetCitedTextHashes, scrubFile, type Mark } from "../src/files/scrub.js";
 import { maskTranslationTexts } from "../src/meetings/translate.js";
+import { realClock } from "../src/research/clock.js";
 import { notesBlock } from "../src/research/prompts.js";
-import { ResearchStore } from "../src/research/store.js";
+import { runStep } from "../src/research/step.js";
+import { planOf, ResearchStore, stateOf, type JobState } from "../src/research/store.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
-import { FakeRuntime, type FakeStep } from "../src/runtime/fake.js";
+import {
+  defaultScript,
+  FakeRuntime,
+  releaseGate,
+  type FakeScript,
+  type FakeStep,
+} from "../src/runtime/fake.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { McpService } from "../src/mcp/service.js";
 import type { StartContext } from "../src/runtime/adapter.js";
@@ -32,14 +58,18 @@ import {
   scrubKnown,
   scrubKnownAscii,
 } from "../src/secrets/known.js";
+import { CLEANUP_PENDING_KEY, StoredRescrub } from "../src/secrets/rescrub.js";
 import {
-  finalParts,
   maskSerialized,
+  MEETING_STREAM_NUMBERS,
   scrubArrayForJson,
   scrubForJson,
   SECRET_BLOCKED,
   SecretBlocked,
+  storedJson,
+  storedParts,
   textHolds,
+  toolResultFinal,
 } from "../src/secrets/serialized.js";
 import { sseFrame } from "../src/sse.js";
 import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
@@ -124,11 +154,24 @@ describe("scrubForJson — the common check (C1, C6, C8)", () => {
     expect(scrubForJson({ [`k ${FORMS[1]![2]} k`]: 1 }).ok).toBe(false);
   });
 
-  it("a match wholly inside a number token is a server number's chance match — not refused (numbers masked by value elsewhere)", () => {
+  it("number tokens are checked too: only a field the payload declares the server's is a chance match (P1-6)", () => {
     register("12345678");
-    const v = { at: 1765612345678, text: "ok" };
-    const r = scrubForJson(v);
+    // Any number — a model's chart value, a tool's output — holding it: refused (a number is never rewritten here).
+    expect(scrubForJson({ at: 1765612345678, text: "ok" }).ok).toBe(false);
+    expect(scrubForJson({ points: [1, 12345678] }).ok).toBe(false);
+    // A meeting stream's own times and counters: not counted (the server made them).
+    const v = { view: { startedAt: 1765612345678, version: 3 }, text: "ok" };
+    const r = scrubForJson(v, { serverNumbers: MEETING_STREAM_NUMBERS });
     expect(r.ok && r.value).toBe(v);
+    // The same digits in a string of that payload are masked as ever.
+    const w = scrubForJson(
+      { view: { startedAt: 1 }, text: "번호 12345678 끝" },
+      { serverNumbers: MEETING_STREAM_NUMBERS },
+    );
+    expect(w.ok && JSON.stringify(w.value)).not.toContain("12345678");
+    // A frame of a stream that declares none: the stream ends; the meeting stream's: sent.
+    expect(sseFrame("x", { at: 1765612345678 })).toBeUndefined();
+    expect(sseFrame("meeting", v, 1, MEETING_STREAM_NUMBERS)).toContain("1765612345678");
   });
 
   it("across two fields (JSON syntax between them): refused; an array's touched items replaced and checked again", () => {
@@ -150,16 +193,10 @@ describe("scrubForJson — the common check (C1, C6, C8)", () => {
 
   it("a changed value the column's schema refuses is not written (D3·D4)", () => {
     register(FORMS[0]![1]);
-    const r = scrubForJson(
-      { kind: FORMS[0]![2] },
-      {
-        parse: (v) => {
-          if ((v as { kind: string }).kind !== FORMS[0]![2]) throw new Error("schema");
-          return v as { kind: string };
-        },
-      },
-    );
-    expect(r.ok).toBe(false);
+    const schema = (v: unknown) => (v as { kind?: unknown }).kind === FORMS[0]![2];
+    expect(scrubForJson({ kind: FORMS[0]![2] }, { schema }).ok).toBe(false);
+    // Without a schema the same masking is kept (a string changed, nothing else).
+    expect(scrubForJson({ kind: FORMS[0]![2] }).ok).toBe(true);
   });
 });
 
@@ -214,7 +251,7 @@ describe("the parts' final check from where they grew (#155) — the same answer
   });
 });
 
-async function runApp(steps: () => FakeStep[]) {
+async function runApp(steps: () => FakeStep[], extra: Partial<BuildOptions> = {}) {
   const db = createTestDb();
   const runtimes = new RuntimeRegistry();
   runtimes.register(new FakeRuntime({ script: steps }));
@@ -223,6 +260,7 @@ async function runApp(steps: () => FakeStep[]) {
     logger: false,
     runtimes,
     runs: { flushMs: 0 },
+    ...extra,
   });
   apps.push(app);
   const f = await createFamily(app);
@@ -290,14 +328,42 @@ describe("stores and sends of a chat run (C1, C2, C4)", () => {
   });
 });
 
-describe("hand-serialized JSON columns (C1, C6)", () => {
-  it("research plan and state: masked as stored; the first state checked too", async () => {
-    register(...VALUES);
+/** A valid plan and checkpoint whose words hold every raw form. */
+const PLAN: ResearchPlan = ResearchPlan.parse({
+  title: `계획 ${FORMS[1]![2]} 제목`,
+  subQuestions: [
+    { id: "q1", question: `첫 질문 ${RAWS}`, scope: "web" },
+    { id: "q2", question: "둘째 질문", scope: "files" },
+  ],
+  estimateMinutes: 10,
+  backend: "claude",
+});
+const STATE = (page = 3): JobState => ({
+  stage: "research",
+  round: 0,
+  reflected: -1,
+  timedOut: false,
+  questions: [
+    {
+      id: "q1",
+      question: `첫 질문 ${RAWS}`,
+      scope: "web",
+      round: 0,
+      status: "done",
+      sources: 1,
+      dropped: 0,
+      found: [{ id: "n1", claim: `주장 ${RAWS}`, quote: `인용 ${RAWS}`, page }],
+    },
+  ],
+});
+
+describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)", () => {
+  async function job() {
     const { app, db, f } = await runApp(() => []);
     const conv = app.conversations!.create(f.users.owner.id);
     const msg = app.conversations!.append(conv.id, { role: "assistant", parts: [] });
     const store = new ResearchStore(db);
-    const job = store.create({
+    const row = store.create({
       conversationId: conv.id,
       ownerId: f.users.owner.id,
       messageId: msg.id,
@@ -305,16 +371,79 @@ describe("hand-serialized JSON columns (C1, C6)", () => {
       fileIds: [],
       backend: "claude-code",
     });
-    store.update(job.id, {
-      plan: { questions: [{ text: RAWS }] } as never,
-      state: { stage: "plan", round: 0, reflected: -1, questions: [RAWS], timedOut: false } as never,
-    });
-    const row = db.$client.prepare("select plan, state from research_jobs where id = ?").get(job.id) as {
-      plan: string;
-      state: string;
-    };
-    expect(holds(row.plan)).toBe(false);
+    const read = () => store.get(row.id)!;
+    return { app, db, store, id: row.id, read };
+  }
+
+  it("research plan and state: masked as stored, still a plan and a checkpoint the reader takes", async () => {
+    register(...VALUES);
+    const { store, id, read } = await job();
+    store.update(id, { plan: PLAN, state: STATE() });
+    const row = read();
+    expect(holds(row.plan!)).toBe(false);
     expect(holds(row.state)).toBe(false);
+    // The reader's own parse: the plan comes back (not null), its words masked, its structure as it was.
+    const plan = planOf(row);
+    expect(plan).not.toBeNull();
+    expect(plan!.subQuestions.map((q) => [q.id, q.scope])).toEqual([
+      ["q1", "web"],
+      ["q2", "files"],
+    ]);
+    expect(plan!.title).toContain("제목");
+    expect(plan!.subQuestions[0]!.question).toContain(KNOWN_PLACEHOLDER);
+    const state = stateOf(row);
+    expect(state.questions[0]!.found[0]).toMatchObject({ id: "n1", page: 3 });
+    expect(state.questions[0]!.found[0]!.claim).toContain("뒷말");
+  });
+
+  it("a fixed key or a structural number holding a value: never rewritten — the write is refused, the row as it was", async () => {
+    const { store, id, read } = await job();
+    store.update(id, { plan: PLAN, state: STATE() });
+    const before = read();
+    // A key of the plan's own schema.
+    register("estimateMinutes");
+    expect(() => store.update(id, { plan: PLAN })).toThrow(SecretBlocked);
+    knownSecrets.remove(registered.pop());
+    // A number of the checkpoint (a column without a schema: only its strings may change).
+    register("12345678");
+    expect(() => store.update(id, { state: STATE(12345678) })).toThrow(SecretBlocked);
+    const after = read();
+    expect([after.plan, after.state]).toEqual([before.plan, before.state]);
+  });
+
+  it("a message part a value breaks the structure of: replaced by a masked text part — the rest kept, every part valid", async () => {
+    const { app, db, f } = await runApp(() => []);
+    const conv = app.conversations!.create(f.users.owner.id);
+    register("12345678");
+    const row = app.conversations!.append(conv.id, {
+      role: "assistant",
+      parts: [
+        { type: "text", text: "앞 12345678 뒤" },
+        { type: "artifact_ref", artifactId: "a297", version: 12345678 },
+        { type: "artifact_ref", artifactId: "a298", version: 2 },
+      ],
+    });
+    const stored = JSON.parse(
+      (db.$client.prepare("select parts from messages where id = ?").get(row.id) as { parts: string }).parts,
+    ) as unknown;
+    expect(MessagePart.array().safeParse(stored).success).toBe(true);
+    expect(stored).toEqual([
+      { type: "text", text: `앞 ${KNOWN_PLACEHOLDER} 뒤` },
+      { type: "text", text: KNOWN_PLACEHOLDER },
+      { type: "artifact_ref", artifactId: "a298", version: 2 },
+    ]);
+  });
+
+  it("storedJson: a key is never rewritten; a number where the schema wants one is not kept", () => {
+    register(FORMS[1]![1], "12345678");
+    expect(storedJson({ [`k ${FORMS[1]![2]}`]: 1 }).ok).toBe(false);
+    const loc = { kind: "page", page: 12345678 };
+    expect(storedJson(loc, { column: "file_segments.locator" }).ok).toBe(false);
+    // The same masking where the schema takes it (free content): kept.
+    expect(storedJson({ any: 12345678 }, { schema: () => true })).toEqual({
+      ok: true,
+      value: { any: KNOWN_PLACEHOLDER },
+    });
   });
 });
 
@@ -387,9 +516,10 @@ describe("model-bound JSON the server builds (C3)", () => {
     expect(holds(notes)).toBe(false);
     register('alpha297"}\n{"note":"omega');
     expect(textHolds('{"claim":"alpha297"}\n{"note":"omega"}')).toBe(true);
-    // A server number's chance match (digits only) is not a reason to refuse.
+    // Digits only count too (P1-6): a turn carries user and model text.
     register("12345678");
-    expect(textHolds('{"page":12345678}')).toBe(false);
+    expect(textHolds('{"page":12345678}')).toBe(true);
+    expect(textHolds("번호 12345678 끝")).toBe(true);
   });
 });
 
@@ -411,15 +541,23 @@ describe("blocked payloads end safely, with a fixed code only (C6)", () => {
     expect(parts).toEqual([{ type: "text", text: "처음" }]);
   });
 
-  it("finalParts: a part a match touches is replaced by a masked text part, checked again", () => {
-    register('alpha297"},{"type":"text","text":"omega');
+  it("storedParts: a part a match touches is replaced by a masked text part, checked again", () => {
+    // Begins in the structure between two parts: no field can be masked to take it out.
+    register('"},{"type":"text","text":"omega297');
     const parts: MessagePart[] = [
-      { type: "text", text: "alpha297" },
-      { type: "text", text: "omega" },
+      { type: "text", text: "alpha" },
+      { type: "text", text: "omega297" },
+      { type: "text", text: "keep" },
     ];
-    const r = finalParts(parts, { parse: (v) => v as MessagePart[] });
+    const r = storedParts(parts);
     expect(r.ok).toBe(true);
-    expect(holds(JSON.stringify(r.ok && r.value))).toBe(false);
+    const out = r.ok ? r.value : [];
+    expect(holds(JSON.stringify(out))).toBe(false);
+    expect(out).toEqual([
+      { type: "text", text: KNOWN_PLACEHOLDER },
+      { type: "text", text: KNOWN_PLACEHOLDER },
+      { type: "text", text: "keep" },
+    ]);
   });
 });
 
@@ -432,9 +570,8 @@ describe("rows stored before the fix are cleaned by the start's rescrub (C7)", (
     return db;
   }
 
-  it("JSON columns, a cut file's locators and run events: masked or a neutral value; the clean-up checkpointed", async () => {
+  it("JSON columns, a cut file's locators and run events: masked in place, still of their form; the clean-up checkpointed", async () => {
     const parts = JSON.stringify([{ type: "text", text: RAWS }]);
-    const deep = JSON.stringify({ text: RAWS });
     const db = await withRows((d) => {
       const sql = d.$client;
       sql
@@ -446,7 +583,7 @@ describe("rows stored before the fix are cleaned by the start's rescrub (C7)", (
         .prepare(
           "insert into research_jobs (id, conversation_id, owner_id, message_id, status, backend, question, file_ids, plan, state, created_at, updated_at) values ('r1','c1','u1','m1','planning','claude-code','q','[]',?,?,0,0)",
         )
-        .run(deep, deep);
+        .run(JSON.stringify(PLAN), JSON.stringify(STATE()));
       sql
         .prepare(
           "insert into file_segments (file_id, seq, unit, locator, text, marks, approximate, cut, ends_early) values ('f1', 0, 'page', ?, '본문', null, 0, 1, 0)",
@@ -464,12 +601,19 @@ describe("rows stored before the fix are cleaned by the start's rescrub (C7)", (
     const msg = sql.prepare("select parts from messages where id = 'm1'").get() as { parts: string };
     expect(holds(msg.parts)).toBe(false);
     expect(msg.parts).toContain("뒷말");
-    const job = sql.prepare("select plan, state from research_jobs where id = 'r1'").get() as {
+    const job = sql.prepare("select * from research_jobs where id = 'r1'").get() as {
       plan: string;
       state: string;
     };
     expect(holds(job.plan)).toBe(false);
     expect(holds(job.state)).toBe(false);
+    // Still what the readers take (P1-1): the plan parses, the checkpoint keeps its numbers.
+    const plan = planOf({ plan: job.plan } as never);
+    expect(plan?.subQuestions.map((q) => q.id)).toEqual(["q1", "q2"]);
+    expect(stateOf({ state: job.state } as never).questions[0]!.found[0]).toMatchObject({
+      id: "n1",
+      page: 3,
+    });
     const loc = sql.prepare("select locator, text from file_segments where file_id = 'f1'").get() as {
       locator: string;
       text: string;
@@ -482,6 +626,74 @@ describe("rows stored before the fix are cleaned by the start's rescrub (C7)", (
     expect(
       sql.prepare("select 1 from settings where key = 'secrets.file_cleanup_pending'").get(),
     ).toBeUndefined();
+  });
+
+  it("a row that cannot be masked in place: exactly its column's approved replacement; a file's citations written again through the check", async () => {
+    const REV = "e".repeat(64);
+    const across = (o: object) => JSON.stringify({ ...o, a: "alpha", b: "omega297" });
+    const db = await withRows((d) => {
+      const sql = d.$client;
+      const msg = sql.prepare(
+        "insert into messages (id, conversation_id, seq, role, parts, search_text, status, revision, active, created_at) values (?,'c1',?,'assistant',?,'','complete',1,1,0)",
+      );
+      msg.run("m1", 1, JSON.stringify([{ type: "text", text: "x", a: "alpha", b: "omega297" }]));
+      sql
+        .prepare(
+          "insert into research_jobs (id, conversation_id, owner_id, message_id, status, backend, question, file_ids, plan, state, created_at, updated_at) values ('r1','c1','u1','m1','planning','claude-code','q','[]',?,?,0,0)",
+        )
+        .run(across({ title: "t" }), across({ stage: "plan" }));
+      sql
+        .prepare(
+          "insert into compose_jobs (id, conversation_id, owner_id, message_id, run_id, status, timeline_json, duration_ms, width, height, clips, subtitles, boot, created_at, updated_at) values ('j1','c1','u1','m1','r','failed',?,0,0,0,1,0,'b',0,0)",
+        )
+        .run(across({ clips: [] }));
+      const cite = sql.prepare(
+        `insert into citations (id, run_id, conversation_id, user_id, n, source_id, status, snippet, snippet_key, quote,
+           file_id, locator, unit_hash, complete) values (?, 'run1', 'c1', 'u1', ?, null, 'verified', 's', ?, null, ?, ?, null, 1)`,
+      );
+      cite.run("cit-a", 1, "k1", "f1", across({ kind: "page" }));
+      // A file whose text a plain value is in: its rescrub drops this citation's check hash — the fields left side by
+      // side then make the other value (`"page":7}`).
+      cite.run(
+        "cit-b",
+        2,
+        "k2",
+        "f2",
+        `{"fileId":"f2","fileRevision":"${REV}","kind":"page","page":7,"textHash":"${"d".repeat(64)}"}`,
+      );
+      const seg = sql.prepare(
+        "insert into file_segments (file_id, seq, unit, locator, text, marks, approximate, cut, ends_early) values (?, 0, 'page', ?, ?, null, 0, ?, 0)",
+      );
+      seg.run("f1", across({ kind: "page" }), "본문", 1);
+      seg.run("f2", JSON.stringify({ kind: "page", page: 7 }), "본문 PLAIN297xyz 끝", 0);
+      sql
+        .prepare("insert into run_events (run_id, seq, data, created_at) values ('run1', 0, ?, 0)")
+        .run(across({ type: "delta", messageId: "m1", partIndex: 0, text: "x" }));
+    });
+    register(ACROSS, "PLAIN297xyz", '"page":7}');
+    const app = await buildApp(loadConfig({ NODE_ENV: "test" }), { db, logger: false });
+    apps.push(app);
+    await app.storedRescrub!.idle();
+    const sql = db.$client;
+    const one = <T>(q: string) => sql.prepare(q).get() as T;
+    expect(one<{ parts: string }>("select parts from messages where id = 'm1'").parts).toBe(
+      JSON.stringify([{ type: "text", text: KNOWN_PLACEHOLDER }]),
+    );
+    expect(
+      one<{ plan: string | null; state: string }>("select plan, state from research_jobs").plan,
+    ).toBeNull();
+    expect(one<{ state: string }>("select state from research_jobs").state).toBe("{}");
+    expect(one<{ t: string }>("select timeline_json as t from compose_jobs").t).toBe("{}");
+    expect(one<{ l: string | null }>("select locator as l from citations where id = 'cit-a'").l).toBeNull();
+    expect(one<{ l: string | null }>("select locator as l from citations where id = 'cit-b'").l).toBeNull();
+    expect(one<{ l: string }>("select locator as l from file_segments where file_id = 'f1'").l).toBe("{}");
+    expect(one<{ t: string }>("select text as t from file_segments where file_id = 'f2'").t).toBe(
+      `본문 ${KNOWN_PLACEHOLDER} 끝`,
+    );
+    expect(one<{ d: string }>("select data as d from run_events").d).toBe(
+      JSON.stringify({ type: "delta", messageId: "m1", partIndex: 0, text: "" }),
+    );
+    expect(app.storedRescrub!.failed()).toBe(0);
   });
 
   it("a row not clean even with its neutral value: not done — its count logged, the values looked for again", async () => {
@@ -615,6 +827,542 @@ describe("web push (C2)", () => {
     await app.notifications!.settled();
     expect(sent.length).toBe(1);
     expect(holds(sent[0]!)).toBe(false);
+  });
+});
+
+describe("an answer that cannot be stored: the run fails (C6, P1-4)", () => {
+  /** Only the parts' JSON structure holds it (keys and syntax): no field can be masked. */
+  const STRUCTURE = '[{"type":"text","text":"';
+
+  async function heldRun(before: FakeStep[]) {
+    const gate = `g297-${crypto.randomUUID()}`;
+    closers.push(() => releaseGate(gate));
+    const t = await runApp(() => [...before, { gate }, { text: "끝" }]);
+    const { run } = await t.send("go");
+    return { ...t, run, gate };
+  }
+
+  const finalState = (t: Awaited<ReturnType<typeof heldRun>>) => {
+    const msg = t.app.conversations!.messageById(t.run.assistantMessageId)!;
+    return { status: msg.status, parts: msg.parts };
+  };
+
+  it("with a partial answer stored before: failed, the message an error that keeps the part it had", async () => {
+    const t = await heldRun([{ text: "처음 " }]);
+    await vi.waitFor(() =>
+      expect(t.app.conversations!.messageById(t.run.assistantMessageId)!.parts).toEqual([
+        { type: "text", text: "처음 " },
+      ]),
+    );
+    register(STRUCTURE);
+    releaseGate(t.gate);
+    const r = await t.waitRun(t.run.id);
+    expect([r.status, r.errorCode]).toEqual(["failed", "runtime_error"]);
+    expect(finalState(t)).toEqual({ status: "error", parts: [{ type: "text", text: "처음 " }] });
+  });
+
+  it("with nothing stored before: failed, no part at all", async () => {
+    const t = await heldRun([]);
+    await vi.waitFor(() => expect(t.app.runs!.get(t.run.id)?.status).toBe("running"));
+    register(STRUCTURE);
+    releaseGate(t.gate);
+    const r = await t.waitRun(t.run.id);
+    expect([r.status, r.errorCode]).toEqual(["failed", "runtime_error"]);
+    expect(finalState(t)).toEqual({ status: "error", parts: [] });
+  });
+});
+
+describe("right after a registration, before the rescrub (C2, P1-8)", () => {
+  it("the messages answer and the run's SSE replay mask what the rows still hold", async () => {
+    // The background rescrub waits (it would clean the rows first): what goes out is the final check's alone.
+    const { app, db, headers, send, waitRun } = await runApp(() => [{ text: `${RAWS} 끝.` }], {
+      rescrub: { delayMs: 600_000 },
+    });
+    const { run, conv } = await send("go");
+    expect((await waitRun(run.id)).status).toBe("done");
+    register(...VALUES);
+    const parts = (
+      db.$client.prepare("select parts from messages where id = ?").get(run.assistantMessageId) as {
+        parts: string;
+      }
+    ).parts;
+    expect(holds(parts)).toBe(true); // the stored row still holds them
+    const msgs = await app.inject({ method: "GET", url: `/api/conversations/${conv.id}/messages`, headers });
+    expect(msgs.statusCode).toBe(200);
+    expect(msgs.body).toContain("뒷말");
+    expect(holds(msgs.body)).toBe(false);
+    const sse = await app.inject({ method: "GET", url: `/api/runs/${run.id}/events`, headers });
+    expect(sse.body).toContain("event:");
+    expect(holds(sse.body)).toBe(false);
+  });
+});
+
+describe("citation locators (C1, C6, P1-5, P1-8)", () => {
+  const REV = "c".repeat(64);
+  function cites() {
+    const db = createTestDb();
+    const users = new UserStore(db, new AppEvents());
+    const mom = users.create({ email: "m297@example.com", name: "엄마", role: "member", passwordHash: "x" });
+    const conv = new ConversationStore(db).create(mom.id);
+    const scope = { userId: mom.id, conversationId: conv.id, runId: crypto.randomUUID() };
+    const locatorOf = (id: string) =>
+      (db.$client.prepare("select locator from citations where id = ?").get(id) as { locator: string | null })
+        .locator;
+    return { db, store: new CitationStore(db), scope, locatorOf };
+  }
+  const SNIP = "파일의 구절이에요 열두 번째 칸";
+
+  it("a new file citation: its locator stored masked and still a locator; one that cannot keep its structure, none", () => {
+    register(FORMS[1]![1], "12345678");
+    const c = cites();
+    const cell = (extra: object) => () => ({
+      status: "verified" as const,
+      quote: SNIP,
+      locator: {
+        fileId: "file-297",
+        fileRevision: REV,
+        kind: "cell_range" as const,
+        sheet: `표 ${FORMS[1]![2]} 끝`,
+        range: "B2",
+        sheetNo: 2,
+        ...extra,
+      } as FileLocator & { sheetNo: number },
+    });
+    c.store.citeFile(c.scope, { fileId: "file-297", snippet: SNIP }, cell({}));
+    const id = (c.db.$client.prepare("select id from citations").get() as { id: string }).id;
+    const stored = c.locatorOf(id)!;
+    expect(holds(stored)).toBe(false);
+    const loc = JSON.parse(stored) as Record<string, unknown>;
+    expect(FileLocator.safeParse(loc).success).toBe(true);
+    expect([loc.sheet, loc.range, loc.sheetNo]).toEqual([`표 ${KNOWN_PLACEHOLDER} 끝`, "B2", 2]);
+    // A position number holding a numeric value (the schema wants a number): the neutral value, null.
+    c.store.citeFile(c.scope, { fileId: "file-297", snippet: `${SNIP} 둘째` }, cell({ page: 12345678 }));
+    const second = c.db.$client
+      .prepare("select locator from citations where snippet like ?")
+      .get("%둘째") as { locator: string | null };
+    expect(second.locator).toBeNull();
+  });
+
+  it("dropping a check hash writes each locator through the final check — read back from SQLite", () => {
+    const c = cites();
+    const insert = c.db.$client.prepare(
+      `insert into citations (id, run_id, conversation_id, user_id, n, source_id, status, snippet, snippet_key, quote,
+         file_id, locator, unit_hash, complete) values (?, ?, ?, ?, ?, null, 'verified', ?, ?, ?, 'file-297', ?, null, 1)`,
+    );
+    c.db.$client.pragma("foreign_keys = OFF");
+    const loc = (page: number) =>
+      `{"fileId":"file-297","fileRevision":"${REV}","kind":"page","page":${page},"textHash":"${"d".repeat(64)}"}`;
+    insert.run("cit-1", c.scope.runId, c.scope.conversationId, c.scope.userId, 1, SNIP, "k1", SNIP, loc(7));
+    insert.run("cit-2", c.scope.runId, c.scope.conversationId, c.scope.userId, 2, SNIP, "k2", SNIP, loc(8));
+    c.db.$client.pragma("foreign_keys = ON");
+    // Only the fields left side by side once the hash goes make it (`"page":7}`).
+    register('"page":7}');
+    expect(holds(loc(7))).toBe(false);
+    forgetCitedTextHashes(c.db.$client, "file-297");
+    expect(c.locatorOf("cit-1")).toBeNull();
+    const kept = JSON.parse(c.locatorOf("cit-2")!) as Record<string, unknown>;
+    expect(kept).toEqual({ fileId: "file-297", fileRevision: REV, kind: "page", page: 8 });
+    expect(FileLocator.safeParse(kept).success).toBe(true);
+  });
+});
+
+/** A ZIP of stored entries — enough for an XLSX the extractor reads. */
+function zipOf(entries: Record<string, string>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(entries)) {
+    const n = Buffer.from(name, "utf8");
+    const data = Buffer.from(text, "utf8");
+    const crc = zlib.crc32(data) >>> 0;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(n.length, 26);
+    locals.push(local, n, data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x800, 8);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(n.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, n);
+    offset += 30 + n.length + data.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(Object.keys(entries).length, 8);
+  end.writeUInt16LE(Object.keys(entries).length, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+/** An XLSX of one sheet with this name and one row of inline cells. */
+function xlsxOf(sheet: string, cells: string[]): Buffer {
+  const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const SML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+  return zipOf({
+    "[Content_Types].xml": "<Types/>",
+    "xl/workbook.xml": `<workbook xmlns="${SML}" xmlns:r="${REL}"><sheets><sheet name="${esc(sheet)}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="rId1" Type="${REL}/worksheet" Target="worksheets/s1.xml"/></Relationships>`,
+    "xl/worksheets/s1.xml": `<worksheet xmlns="${SML}"><sheetData><row r="1">${cells
+      .map((c, k) => `<c r="${String.fromCharCode(65 + k)}1" t="inlineStr"><is><t>${esc(c)}</t></is></c>`)
+      .join("")}</row></sheetData></worksheet>`,
+  });
+}
+
+describe("extracted files (C1, P1-8)", () => {
+  it("a unit's locator as the extraction stores it: the sheet name masked, still a locator", async () => {
+    register(FORMS[1]![1]);
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "x297-"));
+    closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const db = createTestDb();
+    const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: path.join(dir, "data") }), {
+      db,
+      logger: false,
+      extract: { runner: inProcessExtractor(() => ocrCapability(path.join(dir, "ocr"))) },
+    });
+    apps.push(app);
+    const f = await createFamily(app);
+    const conv = app.conversations!.create(f.users.owner.id);
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${conv.id}/files`,
+      headers: {
+        host: "localhost:3000",
+        cookie: f.cookies.owner,
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+        "content-type": "application/octet-stream",
+        "x-file-name": encodeURIComponent("book.xlsx"),
+        "x-upload-id": crypto.randomUUID(),
+      },
+      payload: xlsxOf(`표 ${FORMS[1]![2]}`, ["가", "나"]),
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const fileId = (res.json() as { id: string }).id;
+    await app.fileExtracts!.idle();
+    const rows = db.$client.prepare("select locator from file_segments where file_id = ?").all(fileId) as {
+      locator: string;
+    }[];
+    expect(rows.length).toBeGreaterThan(0);
+    for (const r of rows) {
+      expect(holds(r.locator)).toBe(false);
+      const loc = JSON.parse(r.locator) as Record<string, unknown>;
+      expect(loc.sheet).toBe(`표 ${KNOWN_PLACEHOLDER}`);
+      expect(loc.kind).toBeDefined();
+    }
+  });
+
+  it("a mask that makes another value, inside one marked line: masked again, the other lines' marks where they were (㉯)", () => {
+    const reg = new KnownSecrets();
+    reg.add(A);
+    reg.add(B);
+    const lines = ["첫줄", `Kc${A}Rd 둘째`, "셋째"];
+    const text = lines.join("\n");
+    let at = 0;
+    const marks: Mark[] = lines.map((l, i) => {
+      const m: Mark = [at, at + l.length, { line: i + 1 }];
+      at += l.length + 1;
+      return m;
+    });
+    const [out] = scrubFile([{ text, marks }], reg);
+    expect(holds(out!.text, reg)).toBe(false);
+    expect(out!.text).not.toContain("Kc");
+    expect(out!.approximate).toBe(false);
+    const got = out!.marks!.map(([a, b, d]) => [out!.text.slice(a, b), d]);
+    expect(got).toEqual([
+      ["첫줄", { line: 1 }],
+      [`${KNOWN_PLACEHOLDER} 둘째`, { line: 2 }],
+      ["셋째", { line: 3 }],
+    ]);
+  });
+});
+
+describe("a composition's timeline (C1, P1-8)", () => {
+  it("stored masked by the real write, still a timeline", async () => {
+    register(...VALUES);
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "c297-"));
+    closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const db = createTestDb();
+    const app = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: path.join(dir, "data") }), {
+      db,
+      logger: false,
+    });
+    apps.push(app);
+    const f = await createFamily(app);
+    const conv = app.conversations!.create(f.users.owner.id);
+    const msg = app.conversations!.append(conv.id, { role: "assistant", parts: [] });
+    const id = app.media!.compose.recordEnded({
+      conversationId: conv.id,
+      ownerId: f.users.owner.id,
+      messageId: msg.id,
+      timeline: {
+        clips: [{ fileId: crypto.randomUUID(), durationSec: 2 }],
+        subtitles: [{ startSec: 0, endSec: 1, text: RAWS }],
+      },
+    });
+    const tl = (
+      db.$client.prepare("select timeline_json as t from compose_jobs where id = ?").get(id) as {
+        t: string;
+      }
+    ).t;
+    expect(holds(tl)).toBe(false);
+    expect(tl).toContain("뒷말");
+    expect(ComposeTimeline.safeParse(JSON.parse(tl)).success).toBe(true);
+  });
+});
+
+/** A FakeRuntime that runs `onStart` as a session opens — after the turn's text is built, before it is sent. */
+class HookedRuntime extends FakeRuntime {
+  onStart: (() => void) | undefined;
+  override async start(ctx: StartContext) {
+    this.onStart?.();
+    return super.start(ctx);
+  }
+}
+
+describe("what the model runtimes receive (C3, P1-6, P1-8)", () => {
+  const T0 = Date.UTC(2026, 11, 12, 18, 0, 0);
+
+  async function dreamingApp() {
+    const received: string[] = [];
+    const script: FakeScript = (input, mem) => {
+      if (!input.text.startsWith(DREAMING_MARKER)) return defaultScript(input, mem);
+      received.push(input.text);
+      return [
+        { text: JSON.stringify({ decisions: [] }) },
+        { usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.0001 } },
+      ];
+    };
+    const rt = new HookedRuntime({ script });
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(rt);
+    const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
+      db: createTestDb(),
+      logger: false,
+      runtimes,
+      runs: { flushMs: 0 },
+      dreaming: { now: () => T0, maxSleepMs: 3_600_000, timeoutMs: 5000 },
+      notifications: { now: () => T0 },
+    });
+    apps.push(app);
+    await app.ready();
+    const f = await createFamily(app);
+    const d = app.dreaming!;
+    const FAKE = { runtime: "claude-code" as const, connectionId: null, model: "fake-large" };
+    d.store.setConfig({ enabled: true, tokenCap: 300_000, allowed: [FAKE] });
+    d.store.setSettings(f.users.owner.id, {
+      enabled: true,
+      time: "03:00",
+      runtime: FAKE.runtime,
+      connectionId: null,
+      model: FAKE.model,
+    });
+    const c = app.conversations!.create(f.users.owner.id, {}).id;
+    const say = (text: string) => {
+      app.conversations!.append(c, { role: "user", parts: [{ type: "text", text }] });
+      app.conversations!.append(c, { role: "assistant", parts: [{ type: "text", text: "네" }] });
+    };
+    const run = async () =>
+      (await d.runner.run({
+        userId: f.users.owner.id,
+        date: dreamingDate(T0),
+        attempt: 1,
+        trigger: "manual",
+        idemKey: `t297:${crypto.randomUUID()}`,
+      }))!;
+    return { app, rt, received, say, run };
+  }
+
+  it("기억 정리: the request the runtime gets holds no form", async () => {
+    const t = await dreamingApp();
+    t.say(`기억해 ${RAWS}`);
+    register(...VALUES);
+    const r = await t.run();
+    // Ran (nothing to change): not refused.
+    expect([r.status, r.code]).toEqual(["unchanged", null]);
+    expect(t.received.length).toBe(1);
+    expect(t.received[0]).toContain("뒷말");
+    expect(holds(t.received[0]!)).toBe(false);
+  });
+
+  it("기억 정리: a value registered after the request was made, right before it goes (digits only): never sent — the existing failure", async () => {
+    const t = await dreamingApp();
+    t.say("내 번호는 98765432 이에요");
+    t.rt.onStart = () => register("98765432");
+    const r = await t.run();
+    expect([r.status, r.code]).toEqual(["failed", "model_error"]);
+    expect(t.received).toEqual([]);
+  });
+
+  async function step(text: () => string) {
+    const received: string[] = [];
+    const rt = new FakeRuntime({
+      script: (input) => {
+        received.push(input.text);
+        return [{ text: "ok" }];
+      },
+    });
+    const r = await runStep(
+      {
+        stepId: `research:j297:${crypto.randomUUID()}`,
+        userId: "u297",
+        conversationId: "c297",
+        adapter: rt,
+        connectionId: null,
+        connectionVersion: null,
+        model: "fake-large",
+        effort: null,
+        systemPrompt: "조사",
+        text,
+        tools: [],
+        ms: 10_000,
+        signal: new AbortController().signal,
+      },
+      { mcpTokens: new McpTokens(), clock: realClock },
+    );
+    return { r, received };
+  }
+
+  it("깊이 조사: the step's turn the runtime gets holds no form", async () => {
+    register(...VALUES);
+    const { r, received } = await step(() =>
+      notesBlock([{ id: "n1", claim: `주장 ${RAWS}`, quote: `인용 ${RAWS}` }]),
+    );
+    expect(r.ended).toBe("done");
+    expect(received.length).toBe(1);
+    expect(received[0]).toContain("뒷말");
+    expect(holds(received[0]!)).toBe(false);
+  });
+
+  it("깊이 조사: a value registered while the turn is made, right before it goes (digits only): never sent", async () => {
+    const { r, received } = await step(() => {
+      register("98765432");
+      return "노트: 번호 98765432 끝";
+    });
+    expect([r.ended, r.error]).toEqual(["failed", "runtime_error"]);
+    expect(received).toEqual([]);
+  });
+});
+
+describe("MCP results — success, error and hint (C3, P1-8)", () => {
+  async function serve(run: McpHost["runTool"]) {
+    const tool = { name: "t297", description: "test", input: { mode: z.string() } };
+    const host: McpHost = {
+      authenticate: (token) =>
+        token === "tok297" ? { userId: "u297", conversationId: "c297", runId: "r297" } : undefined,
+      userName: () => "엄마",
+      skills: [],
+      skillsFor: () => [],
+      runSkill: async () => ({ ok: false, code: "skill_not_allowed" }),
+      tools: [tool],
+      toolsFor: () => [tool],
+      ...(run ? { runTool: run } : {}),
+      finalize: (v) => toolResultFinal(v),
+    };
+    const server = await startMcpServer(host);
+    closers.push(() => server.close());
+    const client = new Client({ name: "t297", version: "0.0.0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: { headers: { Authorization: "Bearer tok297" } },
+      }),
+    );
+    closers.push(() => client.close());
+    return async (mode: string) =>
+      (await client.callTool({ name: "t297", arguments: { mode } })) as {
+        content: { text: string }[];
+        isError?: boolean;
+      };
+  }
+
+  it("each kind of result reaches the client masked; one that cannot be: the fixed error", async () => {
+    register(...VALUES);
+    const call = await serve(async (_name, input) => {
+      if (input.mode === "ok") return { ok: true, output: { text: RAWS, n: 3 } };
+      if (input.mode === "hint") return { ok: false, code: "skill_failed", hint: RAWS };
+      if (input.mode === "across") return { ok: true, output: { a: "alpha", b: "omega297" } };
+      return { ok: false, code: `실패 ${RAWS}` };
+    });
+    const ok = await call("ok");
+    expect(ok.isError).toBeFalsy();
+    expect(ok.content[0]!.text).toContain("뒷말");
+    expect(holds(ok.content[0]!.text)).toBe(false);
+    const hint = await call("hint");
+    expect(hint.isError).toBe(true);
+    expect(hint.content[0]!.text).toContain("skill_failed");
+    expect(hint.content[0]!.text).toContain("뒷말");
+    expect(holds(hint.content[0]!.text)).toBe(false);
+    const err = await call("error");
+    expect(err.isError).toBe(true);
+    expect(holds(err.content[0]!.text)).toBe(false);
+    register(ACROSS);
+    const across = await call("across");
+    expect(across.isError).toBe(true);
+    expect(JSON.parse(across.content[0]!.text)).toEqual({ error: SECRET_BLOCKED });
+  });
+});
+
+describe("the clean-up mark (C7, P1-8)", () => {
+  it("set while the database files may still hold the old text, cleared once a checkpoint went through", async () => {
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "m297-"));
+    closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "agentlee.db");
+    const db = openDb(file);
+    runMigrations(db);
+    const value = FORMS[1]![1];
+    const sql = db.$client;
+    sql
+      .prepare("insert into users (id, email, name, role) values ('u', 'u@example.invalid', 'u', 'member')")
+      .run();
+    sql.prepare("insert into conversations (id, owner_id, title) values ('c', 'u', 't')").run();
+    sql
+      .prepare(
+        "insert into messages (id, conversation_id, seq, role, parts, search_text, status, revision, active, created_at) values ('m','c',1,'assistant',?,'','complete',1,1,0)",
+      )
+      .run(JSON.stringify([{ type: "text", text: `앞 ${FORMS[1]![2]} 뒤` }]));
+    sql.pragma("wal_checkpoint(TRUNCATE)");
+    const reader = new Database(file, { timeout: 0 });
+    reader.exec("BEGIN");
+    reader.prepare("select * from messages").get();
+    const filesHold = () =>
+      [file, `${file}-wal`, `${file}-shm`].some(
+        (f) => fs.existsSync(f) && fs.readFileSync(f).includes(Buffer.from(value)),
+      );
+    const mark = () => sql.prepare("select value from settings where key = ?").get(CLEANUP_PENDING_KEY);
+    const reg = new KnownSecrets();
+    const scrub = new StoredRescrub(db, { registry: reg, delayMs: 1, retryMs: 20, maxRetryMs: 40 });
+    try {
+      expect(mark()).toBeUndefined();
+      reg.add(value);
+      // The row is masked, but a reader holds the checkpoint back: the mark stays.
+      await vi.waitFor(() => expect(scrub.failed()).toBeGreaterThan(0), { timeout: 10_000 });
+      const parts = (sql.prepare("select parts from messages where id = 'm'").get() as { parts: string })
+        .parts;
+      expect(holds(parts, reg)).toBe(false);
+      expect(mark()).toEqual({ value: "1" });
+      reader.exec("ROLLBACK");
+      reader.close();
+      await scrub.idle();
+      expect(mark()).toBeUndefined();
+      expect(filesHold()).toBe(false);
+    } finally {
+      if (reader.open) reader.close();
+      scrub.close();
+      await scrub.idle();
+      db.$client.close();
+    }
   });
 });
 

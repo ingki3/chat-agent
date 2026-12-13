@@ -1,15 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { releaseGate } from "../src/runtime/fake.js";
+import { batchFp } from "../src/meetings/translate.js";
+import { releaseGate, typedText } from "../src/runtime/fake.js";
 import { knownMasks } from "../src/secrets/known.js";
-import { closers } from "./helpers/meeting-app.js";
+import { closers, start } from "./helpers/meeting-app.js";
 import {
   answerWith,
   app,
   create,
   feed,
   inFlight,
+  isTranslation,
   register,
   rows,
+  runtime,
   TEXTS,
   turns,
   upload,
@@ -40,10 +43,20 @@ const A = "SYN297ffAB";
 const B = "Kc[숨김]Rd";
 
 const holds = (s: string) => knownMasks(s, { all: true, tail: false }).length > 0;
+/** Registered (P1-7): the value is found whole in itself. */
+const isRegistered = (v: string) =>
+  knownMasks(v, { all: true, tail: false }).some(([a, b]) => a === 0 && b === v.length);
+/** A translation turn's JSON body (its context and lines as sent). */
+const sentBody = (input: string) =>
+  JSON.parse(typedText(input).trim().split("\n")[1]!) as {
+    context: { id: string; text: string }[];
+    lines: { id: string; text: string }[];
+  };
 
 describe("a meeting's words as stored and shown (C1, C2)", () => {
   it("segments, the transcript answer and the live stream hold no form", async () => {
     register(...VALUES);
+    expect(VALUES.filter(isRegistered)).toHaveLength(5);
     const t = await app({ texts: { ...TEXTS, 100: `${RAWS} ${"가".repeat(40)}` } });
     const m = await create(t, {});
     const id = m.conversation.id;
@@ -68,6 +81,7 @@ describe("a meeting's words as stored and shown (C1, C2)", () => {
 describe("translations (C5)", () => {
   it("ⓐ the last masking before a translation is stored makes no other value", async () => {
     register(A, B);
+    expect([A, B].filter(isRegistered)).toHaveLength(2);
     const t = await app({ hook: { translate: (x) => answerWith(x, { "1.0": `앞 Kc${A}Rd 뒤` }) } });
     const m = await create(t, { targetLang: "en" });
     await feed(t, m, [1, 2]);
@@ -76,28 +90,39 @@ describe("translations (C5)", () => {
     for (const r of rs) if (r.text) expect(holds(r.text)).toBe(false);
   });
 
-  it("ⓑ a value only the sent turn's JSON held, registered after: that batch's translation hidden, sent again masked", async () => {
+  it("ⓑ a value only the sent turn's JSON held, registered after: that batch's translation hidden, sent again masked — once", async () => {
     const [value, raw] = FORMS[1]!;
     let answers = 0;
     const t = await app({
       texts: { ...TEXTS, 100: `${raw} ${"가".repeat(140)}` },
+      // One line a batch, no context: only line 1.0's turn holds it.
+      limits: { lines: 1, context: 0 },
       hook: { translate: (x) => answerWith(x, { "1.0": `OLD297-${++answers}` }) },
     });
     const m = await create(t, { targetLang: "en" });
     const id = m.conversation.id;
     await feed(t, m, [1, 2]);
+    expect((await t.finish(m, 2)).statusCode).toBe(200);
+    await t.settle(id);
+    await t.app.meetings!.translationIdle();
     expect(JSON.stringify(rows(t, id))).toContain("OLD297-1");
-    const sent = turns(t).find((x) => x.input.includes("1.0"))!.input;
-    expect(sent).toContain(value); // the turn as it went held it (not registered then)
+    const before = turns(t).length;
+    // The turn as it went held it (not registered then) — that one only.
+    expect(turns(t).filter((x) => x.input.includes(value))).toHaveLength(1);
     register(value);
+    expect(isRegistered(value)).toBe(true);
     await t.app.storedRescrub!.idle();
     await t.app.meetings!.translationIdle();
     // The first translation is gone (its input held the value), shown nowhere.
     const tr = await t.transcript(id);
     expect(JSON.stringify(tr)).not.toContain("OLD297-1");
     expect(JSON.stringify(rows(t, id))).not.toContain("OLD297-1");
-    // Sent again — this time the turn as it goes holds no registered value.
-    for (const x of turns(t).slice(1)) expect(holds(x.input)).toBe(false);
+    // Sent again exactly once — line 1.0 alone, the turn as it goes holding no registered value — and kept.
+    const again = turns(t).slice(before);
+    expect(again).toHaveLength(1);
+    expect(sentBody(again[0]!.input).lines.map((l) => l.id)).toEqual(["1.0"]);
+    expect(holds(again[0]!.input)).toBe(false);
+    expect(JSON.stringify(rows(t, id))).toContain(`OLD297-${before + 1}`);
   });
 
   it("ⓑ across two lines' fields (the JSON syntax between them), registered after: that translation hidden", async () => {
@@ -143,6 +168,108 @@ describe("translations (C5)", () => {
     expect(JSON.stringify(await t.transcript(id))).not.toContain("FLIGHT297");
     // Sent again with the value masked in the turn as it goes: that answer is the one kept.
     expect(JSON.stringify(rows(t, id))).toContain("AGAIN297-");
-    for (const x of turns(t).slice(1)) expect(holds(x.input)).toBe(false);
+    const again = turns(t).slice(1);
+    expect(again.length).toBeGreaterThan(0);
+    expect(again.filter((x) => sentBody(x.input).lines.some((l) => l.id === "1.0"))).toHaveLength(1);
+    for (const x of again) expect(holds(x.input)).toBe(false);
+  });
+
+  it("ⓑ restarted: a meeting of the earlier start is never sent again — its stale translations only removed (P1-2)", async () => {
+    const [value, raw] = FORMS[1]!;
+    const texts = { ...TEXTS, 100: `${raw} ${"가".repeat(140)}` };
+    const t = await app({ texts, hook: { translate: (x) => answerWith(x, { "1.0": "BOOT297" }) } });
+    const m = await create(t, { targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1, 2]);
+    expect((await t.finish(m, 2)).statusCode).toBe(200);
+    await t.settle(id);
+    await t.app.meetings!.translationIdle();
+    expect(JSON.stringify(rows(t, id))).toContain("BOOT297");
+    expect(turns(t).some((x) => x.input.includes(value))).toBe(true);
+    await t.app.close();
+    closers.pop();
+    const rt = runtime({});
+    const later = await start({
+      db: t.db,
+      dataDir: t.dataDir,
+      family: t.f,
+      runtime: rt,
+      script: { texts },
+      translation: { backoffMs: 0 },
+    });
+    await later.idle();
+    expect(later.app.meetings!.get(id)?.translationHalted).toBeNull();
+    register(value);
+    await later.app.storedRescrub!.idle();
+    later.app.meetings!.wake();
+    await later.app.meetings!.translationIdle();
+    // Not one translation turn from this start; the stale translation is removed, not made again.
+    expect(rt.turnLog.filter((x) => isTranslation(x.input))).toHaveLength(0);
+    expect(JSON.stringify(rows({ ...later, rt } as never, id))).not.toContain("BOOT297");
+    expect(JSON.stringify(await later.transcript(id))).not.toContain("BOOT297");
+  });
+
+  it("ⓑ a row stored before #297 (its split not stored): judged on the splits its batch could have had only (P1-3)", async () => {
+    let n = 0;
+    const t = await app({
+      limits: { lines: 1 },
+      hook: {
+        // Every answer its own (a line made again reads differently).
+        translate: (x) =>
+          answerWith(x, Object.fromEntries(sentBody(x).lines.map((l) => [l.id, `LEG297-${l.id}-${++n}`]))),
+      },
+    });
+    const m = await create(t, { sourceLang: "ko", targetLang: "en" });
+    const id = m.conversation.id;
+    await feed(t, m, [1, 2]);
+    expect((await t.finish(m, 2)).statusCode).toBe(200);
+    await t.settle(id);
+    await t.app.meetings!.translationIdle();
+    // One line a batch, the lines before it as context (up to the cap): the third batch has two lines of context.
+    const bodies = turns(t).map((x) => sentBody(x.input));
+    const third = bodies.find((b) => b.context.length === 2)!;
+    expect(third.lines).toHaveLength(1);
+    const [c0, c1] = third.context as [{ id: string; text: string }, { id: string; text: string }];
+    const row = third.lines[0]!.id;
+    const line = (x: { id: string; text: string }) => {
+      const [seq, index] = x.id.split(".").map(Number) as [number, number];
+      return { seq, index, text: x.text, released: true, lang: "ko" as const };
+    };
+    // That row's fingerprint as stored before #297: the masked words, no split.
+    const legacy = batchFp("ko", "en", [...third.context, ...third.lines].map(line));
+    const [seq, index] = row.split(".").map(Number) as [number, number];
+    expect(
+      t.db.$client
+        .prepare(
+          "update meeting_translations set source_fp = ? where meeting_id = ? and seq = ? and line_index = ?",
+        )
+        .run(legacy, id, seq, index).changes,
+    ).toBe(1);
+    const kept = rows(t, id).find((r) => `${r.seq}.${r.line_index}` === row)!.text!;
+    expect(kept).toMatch(new RegExp(`^LEG297-${row.replace(".", "\\.")}-`));
+    expect(JSON.stringify(await t.transcript(id))).toContain(kept);
+    const before = turns(t).length;
+    // A value only one split makes: c1 translated with c0 alone as its context — c1's own batch (its row is judged on
+    // it), and a split the legacy row's batch never had (c1 was its context, not a line it translated).
+    const value = `${c0.text.slice(-1)}"}],"lines":[{"id":"${c1.id}"`;
+    expect(
+      turns(t)
+        .filter((x) => x.input.includes(value))
+        .map((x) => sentBody(x.input).lines[0]!.id),
+    ).toEqual([c1.id]);
+    register(value);
+    await t.app.storedRescrub!.idle();
+    await t.app.meetings!.translationIdle();
+    // c1's own translation went (its turn held the value); the legacy row's turn never did: still valid — kept as it
+    // was, shown, and not sent again.
+    const stored = JSON.stringify(rows(t, id));
+    expect(stored).not.toContain(`LEG297-${c1.id}-`);
+    expect(stored).toContain(kept);
+    expect(JSON.stringify(await t.transcript(id))).toContain(kept);
+    expect(
+      turns(t)
+        .slice(before)
+        .filter((x) => sentBody(x.input).lines.some((l) => l.id === row)),
+    ).toEqual([]);
   });
 });

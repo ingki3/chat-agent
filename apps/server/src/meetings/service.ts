@@ -47,7 +47,13 @@ import {
   type RunRow,
 } from "../runtime/runs.js";
 import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
-import { jsonHolds, scrubArrayForJson, SECRET_BLOCKED, SecretBlocked } from "../secrets/serialized.js";
+import {
+  jsonHolds,
+  scrubArrayForJson,
+  SECRET_BLOCKED,
+  SecretBlocked,
+  SEGMENT_NUMBERS,
+} from "../secrets/serialized.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
@@ -2106,7 +2112,8 @@ export class MeetingService {
     return scrubArrayForJson(
       segs,
       (x) => (x.text === KNOWN_PLACEHOLDER ? x : { ...x, text: KNOWN_PLACEHOLDER }),
-      { registry: this.o.registry ?? knownSecrets },
+      // A chance match of a numeric secret in a segment's times or speaker number (the server's) is not counted.
+      { registry: this.o.registry ?? knownSecrets, serverNumbers: SEGMENT_NUMBERS },
     );
   }
 
@@ -2179,7 +2186,7 @@ export class MeetingService {
           // #297: the rows as they are stored too — a value only their JSON text holds.
           hit =
             knownMasks(joined, { tail: true, all: true, registry: o.look }).length > 0 ||
-            rows.some((p) => !!p.segments && jsonHolds(JSON.stringify(p.segments), o.look));
+            rows.some((p) => !!p.segments && jsonHolds(JSON.stringify(p.segments), o.look, SEGMENT_NUMBERS));
         }
         const r = hit ? maskMeeting(texts, held) : { stored: texts, held };
         // #297: the final result first — each row's segments with the masked words, as they will be stored — and only

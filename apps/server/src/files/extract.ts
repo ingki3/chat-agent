@@ -19,7 +19,7 @@ import { fileExtracts, fileSegments } from "../db/schema.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { knownSecrets, scrubKnownDeep, type KnownSecrets } from "../secrets/known.js";
-import { scrubForJson } from "../secrets/serialized.js";
+import { columnSchema, keptStructure, scrubForJson } from "../secrets/serialized.js";
 import {
   capText,
   capUnit,
@@ -717,7 +717,9 @@ export class FileExtracts {
           const s = capUnit(scrubbed);
           // A sheet name comes whole: scrubbed whole, then capped for display (review #107 9차). A capped name is
           // stored with a gap, like a capped text: the unit counts as cut (a later secret extracts it again).
-          const loc = scrubKnownDeep(seg.loc, { tail: false }) as WorkerSegment["loc"];
+          // #297 (PR #346 r1 P1-1): masked with its keys kept — its structure is checked as it is stored.
+          const masked = scrubKnownDeep(seg.loc, { tail: false, keys: false }) as WorkerSegment["loc"];
+          const loc = masked === seg.loc ? { ...seg.loc } : masked;
           let nameCut = false;
           if (typeof loc.sheet === "string") {
             const capped = capText(loc.sheet, MAX_SHEET_NAME);
@@ -730,7 +732,7 @@ export class FileExtracts {
             file.id,
             count++,
             seg.unit,
-            storedLocator(loc),
+            storedLocator(seg.loc, loc),
             s.text,
             s.marks ? JSON.stringify(s.marks) : null,
             s.approximate ? 1 : 0,
@@ -782,16 +784,28 @@ export function extractRowsFor(db: Db, fileRows: readonly FileRow[]): Map<string
 }
 
 /**
- * #297: a unit's locator as it is stored, after its sheet name was capped — checked as JSON text (field by field); not
- * clean even so, the sheet name (its one text of the file) goes, and then the empty locator (a structural column's
- * neutral value).
+ * #297: a unit's locator as it is stored — `loc`, the extractor's `raw` masked by value and its sheet name capped:
+ * kept only with its structure (PR #346 r1 P1-1: `keptStructure` with the column's schema — a position number masked
+ * is not a locator) and checked as JSON text (field by field). Not clean even so, the sheet name (its one text of the
+ * file) goes, and then the empty locator (a structural column's neutral value).
  */
-function storedLocator(loc: object): string {
-  const noSheet: Record<string, unknown> = { ...loc };
-  delete noSheet.sheet;
-  for (const candidate of [loc, noSheet, {}]) {
-    const r = scrubForJson(candidate);
+function storedLocator(raw: object, loc: object): string {
+  const schema = columnSchema(LOCATOR_COLUMN);
+  const without = (o: object) => {
+    const x: Record<string, unknown> = { ...o };
+    delete x.sheet;
+    return x;
+  };
+  for (const [before, candidate] of [
+    [raw, loc],
+    [without(raw), without(loc)],
+  ] as const) {
+    if (!keptStructure(JSON.parse(JSON.stringify(before)), JSON.parse(JSON.stringify(candidate)), schema))
+      continue;
+    const r = scrubForJson(candidate, schema ? { schema } : {});
     if (r.ok) return JSON.stringify(r.value);
   }
   return "{}";
 }
+
+const LOCATOR_COLUMN = "file_segments.locator";

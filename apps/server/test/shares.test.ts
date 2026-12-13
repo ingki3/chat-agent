@@ -52,7 +52,7 @@ const script: FakeScript = (input) => [
   { text: `답: ${input.text}` },
 ];
 
-async function start(o: { runner?: DocRunner } = {}) {
+async function start(o: { runner?: DocRunner; rescrub?: { delayMs: number } } = {}) {
   const db = createTestDb();
   const runtimes = new RuntimeRegistry();
   runtimes.register(new FakeRuntime({ script }));
@@ -65,6 +65,7 @@ async function start(o: { runner?: DocRunner } = {}) {
     sse: { heartbeatMs: 1000 },
     renderer: { render: async () => ({ ok: true, body: Buffer.from("png"), type: "image/png" }) },
     ...(o.runner ? { docs: { runner: o.runner } } : {}),
+    ...(o.rescrub ? { rescrub: o.rescrub } : {}),
   });
   apps.push(app);
   app.addHook("onClose", async () => fs.rmSync(dataDir, { recursive: true, force: true }));
@@ -175,7 +176,7 @@ async function start(o: { runner?: DocRunner } = {}) {
  * turn 2 — after the boundary, but before the share — sends F2, makes A v2 and cites S2; the owner then reverts A to
  * v1 (v3, a copy no message made).
  */
-async function snapshotWorld(o: { runner?: DocRunner } = {}) {
+async function snapshotWorld(o: { runner?: DocRunner; rescrub?: { delayMs: number } } = {}) {
   const w = await start(o);
   const c = w.app.conversations!.create(w.f.users.owner.id, { title: "과학 보고서" });
   const f1 = await w.upload(c.id, "첫째.txt", "첫째 파일");
@@ -1726,5 +1727,101 @@ describe("fork — remapParts (#52)", () => {
     expect(cites[0]!.locator?.charRange).toEqual([3, 9]);
     expect(JSON.stringify(out)).not.toMatch(/"c[1-4]"/);
     expect(CitationNotePart.parse(note)).toEqual(note);
+  });
+});
+
+describe("#297: a forked file citation's locator goes through its column's final check (P1-8)", () => {
+  it("the copy's locator holds no registered value — masked in its JSON form, still a locator of the copy's file", async () => {
+    // The background rescrub waits: the original row still holds it when the fork copies it.
+    const w = await start({ rescrub: { delayMs: 600_000 } });
+    const c = w.app.conversations!.create(w.f.users.owner.id, { title: "보고서" });
+    const f1 = await w.upload(c.id, "첫째.txt", "첫째 파일");
+    const t1 = await w.say(c.id, "첫 질문", [f1]);
+    const raw = 'SYN297bb"';
+    const value = 'SYN297bb\\"'; // what the JSON text holds: `SYN297bb\"`
+    const rev = "a".repeat(64);
+    const snippet = "첫째 파일의 구절이에요 그대로 인용";
+    const rowId = crypto.randomUUID();
+    const sql = w.db.$client;
+    sql
+      .prepare(
+        `insert into citations (id, run_id, conversation_id, user_id, n, source_id, status, snippet, snippet_key, quote,
+           file_id, locator, unit_hash, complete) values (?, ?, ?, ?, 2, null, 'verified', ?, ?, ?, ?, ?, null, 1)`,
+      )
+      .run(
+        rowId,
+        t1.run.id,
+        c.id,
+        w.f.users.owner.id,
+        snippet,
+        snippetKey(snippet),
+        snippet,
+        f1,
+        JSON.stringify({
+          fileId: f1,
+          fileRevision: rev,
+          kind: "cell_range",
+          sheet: `표 ${raw} 끝`,
+          range: "B2",
+          sheetNo: 2,
+        }),
+      );
+    const note = {
+      type: "citation_note",
+      missing: [],
+      markers: [],
+      citations: [
+        {
+          n: 2,
+          status: "verified",
+          sourceId: null,
+          title: "첫째.txt",
+          site: "B2",
+          url: null,
+          publishedAt: null,
+          quote: snippet,
+          fileId: f1,
+          locator: { fileId: f1, fileRevision: rev, kind: "cell_range", range: "B2" },
+          citationId: rowId,
+        },
+      ],
+    };
+    const parts = w.app.conversations!.messageById(t1.assistant.id)!.parts as object[];
+    w.db
+      .update(messages)
+      .set({ parts: [...parts, note] as Message["parts"] })
+      .where(eq(messages.id, t1.assistant.id))
+      .run();
+    // Shared after: the row is the snapshot's (a note of the boundary's answer names it).
+    const share = await w.share(c.id, {
+      target: { audience: "users", userIds: [w.f.users.shared.id] },
+      mode: "snapshot",
+      boundaryMessageId: t1.assistant.id,
+    });
+    knownSecrets.add(value);
+    try {
+      expect(
+        JSON.stringify(
+          (sql.prepare("select locator from citations where id = ?").get(rowId) as { locator: string })
+            .locator,
+        ),
+      ).toContain("SYN297bb");
+      const r = await w.viewer.send("POST", `/api/shares/${share.id}/fork`);
+      expect(r.statusCode, r.body).toBe(201);
+      const fork = r.json<Fork>().conversation;
+      const rows = sql
+        .prepare("select locator from citations where conversation_id = ? and file_id is not null")
+        .all(fork.id) as { locator: string | null }[];
+      expect(rows.length).toBe(1);
+      const stored = rows[0]!.locator!;
+      expect(stored).not.toContain(value);
+      expect(stored).not.toContain("SYN297bb");
+      const loc = JSON.parse(stored) as { fileId: string; sheet: string; range: string };
+      expect(loc.sheet).toBe("표 [숨김] 끝");
+      expect(loc.range).toBe("B2");
+      expect(loc.fileId).not.toBe(f1);
+    } finally {
+      knownSecrets.remove(value);
+    }
   });
 });

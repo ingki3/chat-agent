@@ -1,4 +1,6 @@
+import type Database from "better-sqlite3";
 import { KNOWN_PLACEHOLDER, knownMasks, SETTLE_ROUNDS, type KnownSecrets } from "../secrets/known.js";
+import { jsonOrNull } from "../secrets/serialized.js";
 
 /**
  * Known secrets out of a file's extracted text (#48, review #107): all its units together, in document order,
@@ -227,15 +229,35 @@ export function parseMarks(raw: unknown): Mark[] | null {
  * value would tell the value (review #123 2차). Called wherever a file's stored text changes after a citation could
  * have been made: the background rescrub of the file and its re-extraction. Those citations then open as the unit
  * ("unverified"), never as an exact range.
+ *
+ * #297 (PR #346 r1 P1-5): each locator written again goes through the column's final check (`jsonOrNull`: masked with
+ * its structure kept, its JSON text checked as stored) — the fields left side by side can make a registered value —
+ * and one that cannot be made safe becomes the column's neutral value (null). One transaction: all of a file's
+ * citations or none.
  */
-export function forgetCitedTextHashes(
-  sql: { prepare(sql: string): { run(...args: unknown[]): unknown } },
-  fileId: string,
-) {
-  sql
+export function forgetCitedTextHashes(sql: Database.Database, fileId: string, registry?: KnownSecrets) {
+  const rows = sql
     .prepare(
-      `UPDATE citations SET locator = json_remove(locator, '$.textHash')
+      `SELECT id, locator FROM citations
        WHERE file_id = ? AND locator IS NOT NULL AND json_valid(locator) AND json_extract(locator, '$.textHash') IS NOT NULL`,
     )
-    .run(fileId);
+    .all(fileId) as { id: string; locator: string }[];
+  if (!rows.length) return;
+  const update = sql.prepare(`UPDATE citations SET locator = ? WHERE id = ?`);
+  sql.transaction(() => {
+    for (const r of rows) {
+      let next: string | null = null;
+      try {
+        const loc = JSON.parse(r.locator) as unknown;
+        if (loc && typeof loc === "object" && !Array.isArray(loc)) {
+          const rest: Record<string, unknown> = { ...(loc as Record<string, unknown>) };
+          delete rest.textHash;
+          next = jsonOrNull(rest, { column: "citations.locator", ...(registry ? { registry } : {}) });
+        }
+      } catch {
+        // `json_valid` said it is JSON: not reached
+      }
+      update.run(next, r.id);
+    }
+  })();
 }

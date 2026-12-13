@@ -1408,9 +1408,16 @@ export class PartsScrubCache {
    */
   private finals = new Map<string, { text: string; state: ScanState }>();
 
+  /** Whether object keys are scrubbed too (`scrubKnownDeep`'s `keys`) — the parts remembered are for one of the two. */
+  private keys = true;
+
   /** Starts one `scrubParts` call: everything is forgotten when the registry changed since the last one. */
-  begin(registry: KnownSecrets): void {
+  begin(registry: KnownSecrets, keys = true): void {
     this.reset(registry);
+    if (keys !== this.keys) {
+      this.keys = keys;
+      this.parts.clear();
+    }
     this.nextParts = new Map();
   }
 
@@ -1481,7 +1488,7 @@ export class PartsScrubCache {
     let r: P;
     if ((q.type === "text" || q.type === "reasoning") && typeof q.text === "string") {
       const { text, ...rest } = q;
-      const restOut = scrubKnownDeep(rest, { registry: this.registry! });
+      const restOut = scrubKnownDeep(rest, { registry: this.registry!, keys: this.keys });
       const { masks, state } = knownMasksFrom(text, this.textScans.get(k), this.registry!, false);
       if (state) this.textScans.set(k, state);
       else this.textScans.delete(k);
@@ -1528,11 +1535,11 @@ export class PartsScrubCache {
  */
 export function scrubParts<P>(
   parts: P[],
-  opts: { registry?: KnownSecrets; cache?: PartsScrubCache } = {},
+  opts: { registry?: KnownSecrets; cache?: PartsScrubCache; keys?: boolean } = {},
 ): P[] {
   const { cache, ...rest } = opts;
   if (!cache) return scrubPartsWith(parts, rest);
-  cache.begin(rest.registry ?? knownSecrets);
+  cache.begin(rest.registry ?? knownSecrets, rest.keys !== false);
   try {
     return scrubPartsWith(parts, rest, cache);
   } finally {
@@ -1540,7 +1547,11 @@ export function scrubParts<P>(
   }
 }
 
-function scrubPartsWith<P>(parts: P[], opts: { registry?: KnownSecrets }, cache?: PartsScrubCache): P[] {
+function scrubPartsWith<P>(
+  parts: P[],
+  opts: { registry?: KnownSecrets; keys?: boolean },
+  cache?: PartsScrubCache,
+): P[] {
   if (!(opts.registry ?? knownSecrets).matcher()) return parts;
   // Every value on its own — but a text or reasoning part's text only for complete matches: whether its end is a
   // cut-off secret is judged on the joined text (round 27: a part ending in a secret's first letters stays).
@@ -1550,7 +1561,10 @@ function scrubPartsWith<P>(parts: P[], opts: { registry?: KnownSecrets }, cache?
     if ((q.type === "text" || q.type === "reasoning") && typeof q.text === "string") {
       const { text, ...rest } = q;
       const restOut = scrubKnownDeep(rest, opts);
-      const textOut = scrubKnown(text, { ...opts, tail: false });
+      const textOut = scrubKnown(text, {
+        ...(opts.registry ? { registry: opts.registry } : {}),
+        tail: false,
+      });
       return restOut === rest && textOut === text ? p : ({ ...restOut, text: textOut } as P);
     }
     return scrubKnownDeep(p, opts);
@@ -1578,10 +1592,15 @@ function scrubPartsWith<P>(parts: P[], opts: { registry?: KnownSecrets }, cache?
   return out;
 }
 
-/** `scrubKnown` on every string (and object key) of a JSON-like value. Returns the same value when nothing changed. */
+/**
+ * `scrubKnown` on every string (and object key) of a JSON-like value. Returns the same value when nothing changed.
+ * `keys: false` (#297, a stored structured column): object keys are left as they are — a key that holds a known value
+ * is then found in the value's JSON text, and the value refused (`secrets/serialized.ts`), never stored with a key
+ * rewritten.
+ */
 export function scrubKnownDeep<T>(
   value: T,
-  opts: { tail?: boolean; registry?: KnownSecrets; numberMask?: string | null } = {},
+  opts: { tail?: boolean; registry?: KnownSecrets; numberMask?: string | null; keys?: boolean } = {},
 ): T {
   if (!(opts.registry ?? knownSecrets).matcher()) return value;
   const walk = (v: unknown, depth: number): unknown => {
@@ -1621,7 +1640,7 @@ export function scrubKnownDeep<T>(
     let changed = false;
     const out: Record<string, unknown> = {};
     for (const [k, x] of Object.entries(v)) {
-      const k2 = scrubKnown(k, opts);
+      const k2 = opts.keys === false ? k : scrubKnown(k, opts);
       const y = walk(x, depth + 1);
       if (k2 !== k || y !== x) changed = true;
       out[k2] = y;

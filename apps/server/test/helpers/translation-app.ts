@@ -167,9 +167,11 @@ export const joinedShown = (s: Record<string, { text?: string }>) =>
     })
     .map(([, v]) => v.text ?? "")
     .join("");
-export function register(value: string) {
-  knownSecrets.add(value);
-  closers.push(() => knownSecrets.remove(value));
+export function register(...values: string[]) {
+  for (const value of values) {
+    knownSecrets.add(value);
+    closers.push(() => knownSecrets.remove(value));
+  }
 }
 /** Until the first translation turn is in flight (held at its gate). */
 export const inFlight = (t: { rt: FakeRuntime }, n = 1) => vi.waitFor(() => expect(turns(t)).toHaveLength(n));
