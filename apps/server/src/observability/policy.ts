@@ -62,6 +62,8 @@ export type ErrorCategory = "app" | "db" | "network" | "runtime" | "tool" | "lim
 /** Every error code the server produces (classifyError and the run manager). */
 export const ERROR_CODES = set([
   "internal_error",
+  // #297: a payload a known value could not be taken out of (secrets/serialized.ts `SECRET_BLOCKED`).
+  "secret_blocked",
   "bad_request",
   "timeout",
   "db_busy",

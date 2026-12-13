@@ -214,6 +214,10 @@ export const LOG_EVENTS = [
   "secrets.rescrub_checkpoint_busy",
   // Settling the clean-up markers after a checkpoint failed (e.g. no space for the write): retried (#111 round 6).
   "secrets.rescrub_cleanup_failed",
+  // #297: a payload a known value could not be taken out of was not stored or sent (fixed code, no content).
+  "secrets.payload_blocked",
+  // #297: stored rows the rescrub could not clean even with a safe replacement — their values stay pending (count only).
+  "secrets.rescrub_unfixed",
   // The one-time compaction for secure_delete ran at start-up (#111): duration only.
   "storage.compacted",
   // The compaction did not run (most likely no free space for the rewrite): error class only; retried next start.

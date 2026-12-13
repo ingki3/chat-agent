@@ -185,6 +185,7 @@ export const DREAMING_CODE_LABEL: Record<string, string> = {
   inactive: "비활성 계정",
   paused: "꺼져 있어 멈춤",
   too_large: "입력이 토큰 상한을 넘음",
+  secret_blocked: "비밀 값이 들어 있어 보내지 않음",
 };
 
 /** One line of `DREAMS.md` (the user's own run history — counts, time and result only, spec §10.4). */

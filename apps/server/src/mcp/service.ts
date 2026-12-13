@@ -94,6 +94,7 @@ import type { SkillSwitches } from "./switches.js";
 import type { PythonRuntime } from "./python.js";
 import type { SourceStore } from "../web/sources.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { scrubForJson } from "../secrets/serialized.js";
 import {
   DUCKDUCKGO_HOSTS,
   duckDuckGoProvider,
@@ -1204,6 +1205,11 @@ export class McpService {
       userName: (id) => {
         const u = this.users.byId(id);
         return u?.active ? u.name : undefined;
+      },
+      // #297: every result as the JSON text the model gets — success, error, hint and `echo_time` alike.
+      finalize: (value) => {
+        const checked = scrubForJson(scrubKnownDeep(value, { tail: false }));
+        return checked.ok ? checked.value : undefined;
       },
       skills: this.skills,
       skillsFor: (userId, scope, tools) => this.skillsFor(userId, scope, tools),

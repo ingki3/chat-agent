@@ -53,6 +53,7 @@ import {
   scrubParts,
   StreamScrubber,
 } from "../secrets/known.js";
+import { SECRET_BLOCKED, scrubForJson } from "../secrets/serialized.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
@@ -963,8 +964,16 @@ export class RunManager {
 
   private emit(runId: string, event: StreamEvent): void {
     // Last net for every event stored and streamed (review round 23): no known secret, whatever produced it.
-    // Text deltas were scrubbed with their holdback already; `tail: false` keeps them as they are.
-    const data = StreamEvent.parse(scrubKnownDeep(event, { tail: false }));
+    // Text deltas were scrubbed with their holdback already; `tail: false` keeps them as they are. #297: and none in the
+    // event's JSON text as it is stored and streamed — one that cannot be taken out leaves the event out.
+    const checked = scrubForJson(StreamEvent.parse(scrubKnownDeep(event, { tail: false })), {
+      parse: (v) => StreamEvent.parse(v),
+    });
+    if (!checked.ok) {
+      logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
+      return;
+    }
+    const data = checked.value;
     const seq = this.db.$client
       .transaction(() => {
         const r = this.db

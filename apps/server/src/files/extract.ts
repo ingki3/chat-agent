@@ -19,6 +19,7 @@ import { fileExtracts, fileSegments } from "../db/schema.js";
 import { runIsolated, type RunIsolatedOptions, type RunResult } from "../isolation/sandbox.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { knownSecrets, scrubKnownDeep, type KnownSecrets } from "../secrets/known.js";
+import { scrubForJson } from "../secrets/serialized.js";
 import {
   capText,
   capUnit,
@@ -729,7 +730,7 @@ export class FileExtracts {
             file.id,
             count++,
             seg.unit,
-            JSON.stringify(loc),
+            storedLocator(loc),
             s.text,
             s.marks ? JSON.stringify(s.marks) : null,
             s.approximate ? 1 : 0,
@@ -778,4 +779,19 @@ export function extractRowsFor(db: Db, fileRows: readonly FileRow[]): Map<string
     if (row) out.set(f.id, row);
   }
   return out;
+}
+
+/**
+ * #297: a unit's locator as it is stored, after its sheet name was capped — checked as JSON text (field by field); not
+ * clean even so, the sheet name (its one text of the file) goes, and then the empty locator (a structural column's
+ * neutral value).
+ */
+function storedLocator(loc: object): string {
+  const noSheet: Record<string, unknown> = { ...loc };
+  delete noSheet.sheet;
+  for (const candidate of [loc, noSheet, {}]) {
+    const r = scrubForJson(candidate);
+    if (r.ok) return JSON.stringify(r.value);
+  }
+  return "{}";
 }

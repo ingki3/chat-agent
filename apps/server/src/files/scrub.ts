@@ -1,4 +1,4 @@
-import { KNOWN_PLACEHOLDER, knownMasks, type KnownSecrets } from "../secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownMasks, SETTLE_ROUNDS, type KnownSecrets } from "../secrets/known.js";
 
 /**
  * Known secrets out of a file's extracted text (#48, review #107): all its units together, in document order,
@@ -49,6 +49,29 @@ export const UNIT_SEPARATOR = "\n";
  * there to join.
  */
 export function scrubFile(units: readonly Unit[], registry?: KnownSecrets): ScrubbedSegment[] {
+  let out = scrubFileOnce(units, registry);
+  if (out.every((s, i) => s.text === units[i]!.text)) return out;
+  // #297 ㉯: the masked text checked again — a mask can complete another known value with what is around it; the marks
+  // follow each round. At the round cap, a unit still changing is the mask alone (its marks gone).
+  for (let round = 0; round < SETTLE_ROUNDS; round++) {
+    const next = scrubFileOnce(
+      out.map((s, i) => ({ text: s.text, marks: s.marks, endsEarly: units[i]!.endsEarly })),
+      registry,
+    );
+    if (next.every((s, i) => s.text === out[i]!.text)) return out;
+    out = next.map((s, i) => ({ ...s, approximate: s.approximate || out[i]!.approximate }));
+  }
+  const last = scrubFileOnce(
+    out.map((s, i) => ({ text: s.text, marks: s.marks, endsEarly: units[i]!.endsEarly })),
+    registry,
+  );
+  return out.map((s, i) =>
+    last[i]!.text === s.text ? s : { text: KNOWN_PLACEHOLDER, marks: null, approximate: true },
+  );
+}
+
+/** One round of `scrubFile`. */
+function scrubFileOnce(units: readonly Unit[], registry?: KnownSecrets): ScrubbedSegment[] {
   const out: ScrubbedSegment[] = [];
   let from = 0;
   for (let i = 0; i < units.length; i++)

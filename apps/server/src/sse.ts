@@ -1,6 +1,26 @@
 import type { FastifyReply } from "fastify";
 import { APP_BUILD_HEADER } from "@agentlee/shared";
 import { BASE_HEADERS } from "./headers.js";
+import { logEvent } from "./logging.js";
+import { contentHits, finalHits, SECRET_BLOCKED, scrubForJson } from "./secrets/serialized.js";
+
+/**
+ * #297: one event's frame as it is written — its data checked as JSON text (field by field), then the frame whole; a
+ * match outside the data's number tokens left: undefined (the stream ends instead).
+ */
+export function sseFrame(event: string, data: unknown, id?: number): string | undefined {
+  const checked = scrubForJson(data);
+  if (!checked.ok) return undefined;
+  const head = `${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: `;
+  const json = JSON.stringify(checked.value);
+  const frame = `${head}${json}\n\n`;
+  const hits = finalHits(frame);
+  if (!hits.length) return frame;
+  const end = head.length + json.length;
+  if (hits.some(([a, b]) => a < head.length || b > end)) return undefined;
+  const inData = hits.map(([a, b]): [number, number] => [a - head.length, b - head.length]);
+  return contentHits(json, inData).length ? undefined : frame;
+}
 
 /** Comment line interval. Keeps Cloudflare (Proxy Read Timeout, 125 s by default) and browsers from timing out. */
 export const SSE_HEARTBEAT_MS = 15_000;
@@ -82,16 +102,23 @@ export function openSse(
   };
   res.on("close", finish);
 
+  const end = () => {
+    if (closed) return;
+    finish();
+    res.end();
+  };
+
   return {
     send(event, data, id) {
       if (closed) return;
-      write(`${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      const frame = sseFrame(event, data, id);
+      if (frame === undefined) {
+        logEvent(reply.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
+        return end();
+      }
+      write(frame);
     },
-    close() {
-      if (closed) return;
-      finish();
-      res.end();
-    },
+    close: end,
     get closed() {
       return closed;
     },

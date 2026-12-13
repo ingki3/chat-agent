@@ -13,6 +13,7 @@ import {
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
 import { PartsScrubCache, scrubKnown, scrubParts } from "../secrets/known.js";
+import { finalParts, finalText, SecretBlocked } from "../secrets/serialized.js";
 import { SUMMARY_SWITCH_NOTE } from "../runtime/context.js";
 
 export type ConversationRow = typeof conversations.$inferSelect;
@@ -109,6 +110,8 @@ export function toMessage(m: MessageRow): Message {
     createdAt: m.createdAt,
   };
 }
+
+const partsOf = (v: unknown) => MessagePart.array().parse(v);
 
 const searchTextOf = (parts: MessagePart[]) =>
   publicParts(parts)
@@ -454,8 +457,11 @@ export class ConversationStore {
     return this.db.$client.transaction(() => {
       const conv = this.get(conversationId);
       if (!conv) throw new Error("conversation not found");
-      // Known secrets are never stored (review round 23): not in a message, not in the title made from it.
-      const parts = scrubParts(MessagePart.array().parse(m.parts));
+      // Known secrets are never stored (review round 23): not in a message, not in the title made from it — and not in
+      // the parts' JSON text as stored (#297); one that cannot be taken out is not written.
+      const fin = finalParts(scrubParts(MessagePart.array().parse(m.parts)), { parse: partsOf });
+      if (!fin.ok) throw new SecretBlocked();
+      const parts = fin.value;
       const t = this.now();
       const row: MessageRow = {
         id: crypto.randomUUID(),
@@ -463,7 +469,7 @@ export class ConversationStore {
         seq: conv.nextSeq,
         role: m.role,
         parts,
-        searchText: searchTextOf(parts),
+        searchText: finalText(searchTextOf(parts)),
         runtime: m.runtime ?? null,
         model: m.model ?? null,
         effort: m.effort ?? null,
@@ -487,7 +493,7 @@ export class ConversationStore {
           nextSeq: conv.nextSeq + 1,
           updatedAt: t,
           ...(m.runtime ? { lastRuntime: m.runtime } : {}),
-          ...(firstUserText?.type === "text" ? { title: autoTitle(firstUserText.text) } : {}),
+          ...(firstUserText?.type === "text" ? { title: finalText(autoTitle(firstUserText.text)) } : {}),
         })
         .where(eq(conversations.id, conversationId))
         .run();
@@ -510,23 +516,31 @@ export class ConversationStore {
     },
   ): void {
     let parts: MessagePart[] | undefined;
+    let searchText: string | undefined;
     if (patch.parts) {
       let cache = this.partsScrub.get(patch.parts);
       if (!cache) this.partsScrub.set(patch.parts, (cache = new PartsScrubCache()));
-      parts = scrubParts(MessagePart.array().parse(patch.parts), { cache });
+      // #297: the parts' JSON text and the search text checked as they are stored — from where they grew (#155). Parts
+      // a known value cannot be taken out of are not written (the message keeps what it had).
+      const fin = finalParts(scrubParts(MessagePart.array().parse(patch.parts), { cache }), {
+        parse: partsOf,
+        cache,
+      });
+      if (fin.ok) {
+        parts = fin.value;
+        searchText = finalText(searchTextOf(parts), { cache, name: "search" });
+      }
     }
-    this.db
-      .update(messages)
-      .set({
-        ...(parts ? { parts, searchText: searchTextOf(parts) } : {}),
-        ...(patch.status ? { status: patch.status } : {}),
-        ...(patch.runtime ? { runtime: patch.runtime } : {}),
-        ...(patch.model ? { model: patch.model } : {}),
-        ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
-        ...(patch.connectionId !== undefined ? { connectionId: patch.connectionId } : {}),
-      })
-      .where(eq(messages.id, id))
-      .run();
+    const set = {
+      ...(parts ? { parts, searchText: searchText! } : {}),
+      ...(patch.status ? { status: patch.status } : {}),
+      ...(patch.runtime ? { runtime: patch.runtime } : {}),
+      ...(patch.model ? { model: patch.model } : {}),
+      ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+      ...(patch.connectionId !== undefined ? { connectionId: patch.connectionId } : {}),
+    };
+    if (!Object.keys(set).length) return;
+    this.db.update(messages).set(set).where(eq(messages.id, id)).run();
   }
 
   messageById(id: string): MessageRow | undefined {

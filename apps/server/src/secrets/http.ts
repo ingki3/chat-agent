@@ -1,5 +1,10 @@
 import type { FastifyInstance } from "fastify";
+import { logEvent } from "../logging.js";
 import { knownSecrets, scrubKnown, scrubKnownAscii, scrubKnownDeep } from "./known.js";
+import { finalHits, jsonHolds, SECRET_BLOCKED, scrubForJson } from "./serialized.js";
+
+/** #297: the fixed body of a JSON answer a known value could not be taken out of. */
+const BLOCKED_BODY = JSON.stringify({ error: SECRET_BLOCKED });
 
 /** Content types whose bodies are text (scrubbed); anything else (PNG, PDF, fonts) is binary and left alone. */
 const TEXTUAL = /json|^text\/|svg|xml|javascript|ecmascript|csv|markdown|x-www-form-urlencoded/i;
@@ -48,12 +53,23 @@ export function registerResponseScrub(app: FastifyInstance): void {
     const text = scrubKnown(body, { tail: false });
     if (text === body) return payload;
     let out = text;
+    let json = false;
     if (/json/i.test(type))
       try {
-        out = JSON.stringify(scrubKnownDeep(JSON.parse(body) as unknown, { tail: false }));
+        // #297: re-serialized, then checked as it goes — a value only its JSON text holds masked field by field.
+        const checked = scrubForJson(scrubKnownDeep(JSON.parse(body) as unknown, { tail: false }));
+        json = true;
+        if (checked.ok) out = JSON.stringify(checked.value);
+        else {
+          logEvent(reply.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
+          reply.code(500);
+          out = BLOCKED_BODY;
+        }
       } catch {
         // not JSON after all: the text scrub stands
       }
+    // The body as it goes, once more (the fixed error body too): anything still there — nothing at all.
+    if (json ? jsonHolds(out) : finalHits(out).length > 0) out = "";
     if (reply.hasHeader("content-length")) reply.header("content-length", Buffer.byteLength(out, "utf8"));
     return buffer ? Buffer.from(out, "utf8") : out;
   });

@@ -47,6 +47,7 @@ import {
   type RunRow,
 } from "../runtime/runs.js";
 import { KNOWN_PLACEHOLDER, knownMasks, knownSecrets, type KnownSecrets } from "../secrets/known.js";
+import { jsonHolds, scrubArrayForJson, SECRET_BLOCKED, SecretBlocked } from "../secrets/serialized.js";
 import { isInside } from "../fs-safety.js";
 import { CLEANUP_PENDING_KEY, setKey } from "../secrets/markers.js";
 import { storagePaths } from "../storage/paths.js";
@@ -2084,6 +2085,32 @@ export class MeetingService {
   }
 
   /**
+   * #297: a piece's segments as they will be stored — their JSON text checked whole (secrets/serialized.ts): a value
+   * only that text holds is masked in the words it came from; a segment it still touches keeps its times and speaker,
+   * its words the mask alone. Not clean even so: the write is refused (`SecretBlocked` — the step's own failure path).
+   */
+  private safeSegments(segs: Segment[]): Segment[] {
+    const r = this.checkedSegments(segs);
+    if (r.ok) return r.value;
+    logEvent(this.o.log, "warn", "secrets.payload_blocked", { errorCode: SECRET_BLOCKED });
+    throw new SecretBlocked();
+  }
+
+  /** The masking (`remask`, the rescrub) of stored segments: as `safeSegments`, and none at all when not even that. */
+  private remaskedSegments(segs: Segment[]): Segment[] {
+    const r = this.checkedSegments(segs);
+    return r.ok ? r.value : [];
+  }
+
+  private checkedSegments(segs: Segment[]) {
+    return scrubArrayForJson(
+      segs,
+      (x) => (x.text === KNOWN_PLACEHOLDER ? x : { ...x, text: KNOWN_PLACEHOLDER }),
+      { registry: this.o.registry ?? knownSecrets },
+    );
+  }
+
+  /**
    * Inside a transaction: masked words appended to the segments they belong to (each row written once, its version
    * the transcript's). Stored words only grow.
    */
@@ -2097,7 +2124,7 @@ export class MeetingService {
       for (const w of ws) if (segs[w.index]) segs[w.index]!.text += w.text;
       this.o.db
         .update(meetingPieces)
-        .set({ segments: segs, version: v, updatedAt: t })
+        .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, rowId))
         .run();
     }
@@ -2124,7 +2151,7 @@ export class MeetingService {
       setImmediate(() => this.o.cleanup?.());
       this.o.db
         .update(meetingPieces)
-        .set({ segments: segs, version: v, updatedAt: t })
+        .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
         .where(eq(meetingPieces.id, p.id))
         .run();
     }
@@ -2149,26 +2176,39 @@ export class MeetingService {
         let hit = true;
         if (o.look) {
           const joined = texts.join("") + (held?.parts.map((p) => p.raw).join("") ?? "");
-          hit = knownMasks(joined, { tail: true, all: true, registry: o.look }).length > 0;
+          // #297: the rows as they are stored too — a value only their JSON text holds.
+          hit =
+            knownMasks(joined, { tail: true, all: true, registry: o.look }).length > 0 ||
+            rows.some((p) => !!p.segments && jsonHolds(JSON.stringify(p.segments), o.look));
         }
         const r = hit ? maskMeeting(texts, held) : { stored: texts, held };
-        if (hit && r.stored.some((x, i) => x !== texts[i])) {
+        // #297: the final result first — each row's segments with the masked words, as they will be stored — and only
+        // from it what changed (the rows, the versions, the clean-up mark, the translations' lines).
+        let k = 0;
+        const finals = rows.map((p) => {
+          if (!p.segments) return p.segments;
+          const segs = p.segments.map((x) => ({ ...x, text: r.stored[k++]! }));
+          return hit ? this.remaskedSegments(segs) : segs;
+        });
+        const differs = rows.map(
+          (p, i) => !!p.segments && JSON.stringify(finals[i]) !== JSON.stringify(p.segments),
+        );
+        if (differs.some(Boolean)) {
           const v = this.bump(id);
           const t = this.now();
-          let k = 0;
-          for (const p of rows) {
-            const segs = (p.segments ?? []).map((x) => ({ ...x, text: r.stored[k++]! }));
-            if (segs.every((x, i) => x.text === p.segments![i]!.text)) continue;
+          rows.forEach((p, i) => {
+            if (!differs[i]) return;
             this.o.db
               .update(meetingPieces)
-              .set({ segments: segs, version: v, updatedAt: t })
+              .set({ segments: finals[i]!, version: v, updatedAt: t })
               .where(eq(meetingPieces.id, p.id))
               .run();
-          }
+          });
           changed = true;
           this.markCleanup();
           o.inTx?.();
         }
+        const stored = finals.flatMap((segs) => (segs ?? []).map((x) => x.text));
         // #287 (T3, P1, P2): in the same transaction, with the lines as they read after it — the translations whose
         // source reads differently now removed, the rest masked as one text in line order, and every piece whose
         // shown lines changed given the new version.
@@ -2178,7 +2218,9 @@ export class MeetingService {
           const tail = renderHeld(r.held).flatMap((w) =>
             seqOf.has(w.rowId) ? [{ seq: seqOf.get(w.rowId)!, index: w.index, text: w.text }] : [],
           );
-          const tr = this.translator.remaskInTx(id, this.linesOf(m, rows, r.stored, tail), o.look);
+          // The rows as they now are (a row emptied by its neutral value has no lines left).
+          const now = rows.map((p, i) => ({ ...p, segments: finals[i] ?? p.segments }));
+          const tr = this.translator.remaskInTx(id, this.linesOf(m, now, stored, tail), o.look);
           if (tr.changed) {
             changed = true;
             removed = tr.removed;
@@ -2880,7 +2922,7 @@ export class MeetingService {
           if (!changed) continue;
           this.o.db
             .update(meetingPieces)
-            .set({ segments: segs, version: v, updatedAt: t })
+            .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
             .where(eq(meetingPieces.id, r.id))
             .run();
         }
@@ -3690,7 +3732,7 @@ export class MeetingService {
         const v = this.bump(meetingId);
         this.o.db
           .update(meetingPieces)
-          .set({ ...set, segments: [...own, ...fresh], version: v, updatedAt: t })
+          .set({ ...set, segments: this.safeSegments([...own, ...fresh]), version: v, updatedAt: t })
           .where(eq(meetingPieces.id, row.id))
           .run();
         this.appendWords(r.writes, v, t);
@@ -3790,7 +3832,7 @@ export class MeetingService {
             v ??= this.bump(meetingId);
             this.o.db
               .update(meetingPieces)
-              .set({ segments: segs, version: v, updatedAt: t })
+              .set({ segments: this.safeSegments(segs), version: v, updatedAt: t })
               .where(eq(meetingPieces.id, r.id))
               .run();
           }

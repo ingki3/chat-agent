@@ -7,6 +7,12 @@
  *
  * Rescrub kinds: `text` a plain string; `deep` JSON, value by value; `parts` a message's parts (text parts as one
  * text); `content` an artifact version's content (canonical JSON for chart/table/document, else text).
+ *
+ * #297: what is stored is checked as it is stored — the final string, not only each value before it is serialized
+ * (JSON's escaping and a mask can each make a registered value; secrets/serialized.ts). A text column's masking is
+ * repeated until nothing is left (`scrubKnown`); a JSON column with user, model or transcript text is written through
+ * the final check of its JSON text — `FINAL_JSON_COLUMNS` below names where, and the test keeps it equal to the
+ * columns rescrubbed as JSON (`deep`, `parts`).
  */
 export type RescrubKind = "text" | "deep" | "parts" | "content";
 export type ColumnRule = { write: string; rescrub: RescrubKind } | { exempt: string };
@@ -580,4 +586,21 @@ export const TEXT_COLUMNS: Record<string, ColumnRule> = {
   "meeting_translations.source_fp": HASH,
   "meeting_translations.status": ENUM,
   "meeting_translations.error_code": ENUM,
+};
+
+/**
+ * #297: the JSON columns with user, model or transcript text, and where each is written through the final check of its
+ * JSON text (secrets/serialized.ts). The rescrub checks them the same way (`rescrubValue`, with a neutral value per
+ * column when a value cannot be masked in place).
+ */
+export const FINAL_JSON_COLUMNS: Record<string, string> = {
+  "messages.parts": "ConversationStore.append / updateMessage (finalParts)",
+  "run_events.data": "RunManager.emit (scrubForJson)",
+  "meeting_pieces.segments": "MeetingService.safeSegments (every write) / remaskedSegments (remask, rescrub)",
+  "research_jobs.plan": "ResearchStore.update (jsonForStore)",
+  "research_jobs.state": "ResearchStore.create / update (jsonForStore)",
+  "citations.locator": "CitationStore.citeFile, fork copy (jsonOrNull)",
+  "file_segments.locator": "FileExtracts.store (storedLocator, after the sheet name is capped)",
+  "compose_jobs.timeline_json": "ComposeJobs.prepare (jsonForStore)",
+  "finance_results.evidence": "none since #185 (the rescrub checks it, neutral value {})",
 };

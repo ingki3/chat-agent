@@ -29,6 +29,7 @@ import { logEvent, type EventLogger } from "../logging.js";
 import type { PublishInput } from "../notifications/compose.js";
 import { carriesSecret } from "../secrets/egress.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
+import { jsonForStore } from "../secrets/serialized.js";
 import { storagePaths } from "../storage/paths.js";
 import {
   checkInputs,
@@ -630,7 +631,7 @@ export class ComposeJobs {
             runId: scope.runId,
             status: "preparing",
             // Checked above (no known secret); scrubbed like every stored user text (and again by the rescrub).
-            timelineJson: JSON.stringify(scrubKnownDeep(timeline)),
+            timelineJson: jsonForStore(scrubKnownDeep(timeline)),
             durationMs: 0,
             width: 0,
             height: 0,
@@ -668,7 +669,7 @@ export class ComposeJobs {
         runId: "recorded",
         status: "failed",
         errorCode: "compose_failed",
-        timelineJson: JSON.stringify(scrubKnownDeep(v.timeline)),
+        timelineJson: jsonForStore(scrubKnownDeep(v.timeline)),
         durationMs: 2000,
         width: 1280,
         height: 720,

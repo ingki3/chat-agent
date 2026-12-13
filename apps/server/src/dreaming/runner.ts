@@ -27,6 +27,7 @@ import {
   type UsageReport,
 } from "../runtime/adapter.js";
 import type { SessionRef } from "../runtime/runs.js";
+import { textHolds } from "../secrets/serialized.js";
 import type { UsageAttempt } from "../usage/store.js";
 import { ALLOWED, gatherInput, resumeCheckpoint, type PackedInput } from "./input.js";
 import { dreamingRequest, dreamingSystemPrompt, parseDreamingOutput, type DocItems } from "./prompt.js";
@@ -55,7 +56,14 @@ const OUTPUT_RESERVE = 16_000;
 const OUTPUT_MAX = 100_000;
 
 export type DreamingFailureCode =
-  "no_connection" | "connection_limited" | "runtime_auth" | "model_error" | "timeout" | "too_large";
+  | "no_connection"
+  | "connection_limited"
+  | "runtime_auth"
+  | "model_error"
+  | "timeout"
+  | "too_large"
+  // #297: the request holds a known value its fields could not be masked out of — not sent.
+  | "secret_blocked";
 
 export type RunRequest = {
   userId: string;
@@ -555,6 +563,8 @@ export class DreamingRunner {
       });
       startedId = session.externalSessionId;
       if (timedOut) throw new Failed("timeout");
+      // #297: the request exactly as it is sent, checked whole (its JSON's escaping, the syntax between fields).
+      if (textHolds(a.request)) throw new Failed("secret_blocked");
       turn = session.turn({ text: a.request, model: a.model, effort: a.effort });
       for await (const ev of turn.events) {
         if (ev.type === "text_delta") {

@@ -1084,22 +1084,51 @@ function apply(text: string, ranges: [number, number][], upTo: number): string {
 }
 
 /**
+ * #297 ㉯: rounds of masking a masked text again — a mask can complete another known value with what is around it
+ * (`a[숨김]b` registered too). It ends when a round changes nothing; past this many, the whole text is the mask.
+ */
+export const SETTLE_ROUNDS = 16;
+
+/** `text` with `first` (its masks) applied, then masked again while that changes it (`SETTLE_ROUNDS`). */
+function settled(text: string, first: [number, number][], opts: { tail?: boolean; registry?: KnownSecrets }) {
+  let cur = apply(text, first, text.length);
+  for (let round = 0; round < SETTLE_ROUNDS; round++) {
+    const r = knownMasks(cur, opts);
+    if (!r.length) return cur;
+    cur = apply(cur, r, cur.length);
+  }
+  return knownMasks(cur, opts).length ? KNOWN_PLACEHOLDER : cur;
+}
+
+/**
  * Masks every known secret in a finished text. With `tail` (the default), a match the text ends inside that already
- * holds `TAIL_MIN` characters of a secret is masked too (a cut-off secret is still a leak).
+ * holds `TAIL_MIN` characters of a secret is masked too (a cut-off secret is still a leak). The masked text is checked
+ * again until no known value is left in it (#297 ㉯).
  */
 export function scrubKnown(text: string, opts: { tail?: boolean; registry?: KnownSecrets } = {}): string {
   const r = knownMasks(text, opts);
-  return r.length ? apply(text, r, text.length) : text;
+  return r.length ? settled(text, r, opts) : text;
 }
 
-/** `scrubKnown` for a header value or a URL: the marker percent-encoded, so the result stays ASCII. */
+/**
+ * `scrubKnown` for a header value or a URL: the marker percent-encoded, so the result stays ASCII — checked again as
+ * it is written (the encoded marker is longer: only the round cap ends a text that keeps changing, and then the result
+ * is the encoded marker alone).
+ */
 export function scrubKnownAscii(
   text: string,
   opts: { tail?: boolean; registry?: KnownSecrets } = {},
 ): string {
-  const r = knownMasks(text, opts);
+  const ascii = (t: string) => t.split(KNOWN_PLACEHOLDER).join(encodeURIComponent(KNOWN_PLACEHOLDER));
+  let r = knownMasks(text, opts);
   if (!r.length) return text;
-  return apply(text, r, text.length).split(KNOWN_PLACEHOLDER).join(encodeURIComponent(KNOWN_PLACEHOLDER));
+  let cur = text;
+  for (let round = 0; round <= SETTLE_ROUNDS; round++) {
+    cur = ascii(apply(cur, r, cur.length));
+    r = knownMasks(cur, opts);
+    if (!r.length) return cur;
+  }
+  return encodeURIComponent(KNOWN_PLACEHOLDER);
 }
 
 /** The ranges `scrubKnown` masks (sorted, merged; a cut-off secret at the end runs to the end). */
@@ -1373,17 +1402,61 @@ export class PartsScrubCache {
   private textScans = new Map<number, ScanState>();
   /** Per part type: the joined pass's texts, their joined text, and its scan state. */
   private joined = new Map<string, { texts: string[]; joined: string; scan: ScanState | undefined }>();
+  /**
+   * #297: texts checked whole as they are written (the parts' JSON text, the search text) — per name, a prefix of the
+   * last one that ends at a stable point, and its scan state: the next one is scanned from just before where it grew.
+   */
+  private finals = new Map<string, { text: string; state: ScanState }>();
 
   /** Starts one `scrubParts` call: everything is forgotten when the registry changed since the last one. */
   begin(registry: KnownSecrets): void {
+    this.reset(registry);
+    this.nextParts = new Map();
+  }
+
+  private reset(registry: KnownSecrets): void {
     if (registry !== this.registry || registry.generation !== this.gen) {
       this.registry = registry;
       this.gen = registry.generation;
       this.parts.clear();
       this.textScans.clear();
       this.joined.clear();
+      this.finals.clear();
     }
-    this.nextParts = new Map();
+  }
+
+  /**
+   * #297: the masks of `text` as `knownMasks(text, { tail })` finds them (the same ranges — `knownMasksFrom`'s
+   * contract), scanning only from just before where it grew since the last text checked under `name`. Kept for the next
+   * one: the longest prefix of this text whose end is stable (`stableTail`), at most `RESCAN_BACK` before its end — a
+   * text written again with its end changed (a JSON text's closing brackets after a grown text part, a part added)
+   * still starts with it. Only for a text where nothing was found (the state of one with a hit is not kept).
+   */
+  grownMasks(name: string, text: string, registry: KnownSecrets, tail: boolean): [number, number][] {
+    this.reset(registry);
+    const prev = this.finals.get(name);
+    // Not the closing brackets and quotes at its end: they move when the text before them grows (a JSON array's `]`
+    // becomes `,{…}]`, a grown last string's `"}]` moves on).
+    let cut = text.length;
+    while (cut > 0 && /["\]}]/.test(text[cut - 1]!)) cut--;
+    const floor = Math.max(0, cut - RESCAN_BACK);
+    while (cut > floor && !stableTail(text.slice(0, cut))) cut--;
+    let base: ScanState | undefined;
+    if (cut > 0 && stableTail(text.slice(0, cut))) {
+      const anchor = text.slice(0, cut);
+      const r = knownMasksFrom(
+        anchor,
+        prev && anchor.startsWith(prev.text) ? prev.state : undefined,
+        registry,
+        tail,
+      );
+      if (r.masks.length || !r.state) this.finals.delete(name);
+      else {
+        base = r.state;
+        this.finals.set(name, { text: anchor, state: r.state });
+      }
+    } else this.finals.delete(name);
+    return knownMasksFrom(text, base, registry, tail).masks;
   }
 
   end(): void {
@@ -1412,7 +1485,8 @@ export class PartsScrubCache {
       const { masks, state } = knownMasksFrom(text, this.textScans.get(k), this.registry!, false);
       if (state) this.textScans.set(k, state);
       else this.textScans.delete(k);
-      const textOut = masks.length ? apply(text, masks, text.length) : text;
+      // Masked again while that changes it (#297 ㉯) — as `scrubKnown` does without the cache.
+      const textOut = masks.length ? settled(text, masks, { registry: this.registry!, tail: false }) : text;
       r = restOut === rest && textOut === text ? p : ({ ...restOut, text: textOut } as P);
     } else {
       this.textScans.delete(k);

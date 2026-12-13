@@ -67,6 +67,11 @@ export type McpHost = {
    */
   toolsFor?(userId: string, scope?: ToolScope): readonly ServerToolInfo[];
   runTool?(name: string, input: Record<string, unknown>, scope: ToolScope): Promise<SkillResult>;
+  /**
+   * #297: every result's value as it is sent — success, error, hint, `echo_time` — made safe as the JSON text it becomes
+   * (the host's check of the final serialized string); undefined: it cannot be sent (a fixed error goes instead).
+   */
+  finalize?(value: unknown): unknown;
 };
 
 /** Tool names this server offers (adapters list them as allowed; runtimes see `mcp__agentlee__<name>`). */
@@ -99,9 +104,24 @@ const text = (value: unknown, isError = false) => ({
   ...(isError ? { isError: true } : {}),
 });
 
+/**
+ * A result as it is sent (#297): through the host's `finalize` first; one it refuses goes as the fixed error
+ * `secret_blocked` (itself checked), and an empty object when not even that may go.
+ */
+function resultOf(host: McpHost) {
+  return (value: unknown, isError = false) => {
+    if (!host.finalize) return text(value, isError);
+    const v = host.finalize(value);
+    if (v !== undefined) return text(v, isError);
+    const blocked = host.finalize({ error: "secret_blocked" });
+    return text(blocked ?? {}, true);
+  };
+}
+
 /** A fresh MCP server bound to one authenticated request (stateless transport: one server per HTTP request). */
 function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: "0.1.0" });
+  const result = resultOf(host);
   // A run can end (and its token be revoked) while a tool is working: its result then goes nowhere.
   const stillValid = () => {
     const s = host.authenticate(token);
@@ -117,12 +137,12 @@ function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
     },
     async () => {
       const name = host.userName(scope.userId);
-      if (!name || !stillValid()) return text({ error: "unauthorized" }, true);
-      if (host.mayCall && !host.mayCall("echo_time", scope)) return text({ error: "not_allowed" }, true);
+      if (!name || !stillValid()) return result({ error: "unauthorized" }, true);
+      if (host.mayCall && !host.mayCall("echo_time", scope)) return result({ error: "not_allowed" }, true);
       const now = (host.now ?? (() => new Date()))();
       const timeZone = host.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
       host.onToolCall?.("echo_time", scope, true);
-      return text({
+      return result({
         now: now.toISOString(),
         local: now.toLocaleString("ko-KR", { timeZone }),
         timeZone,
@@ -138,11 +158,11 @@ function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
       tool.name,
       { description: tool.description, inputSchema: z.strictObject(tool.input) },
       async (input: Record<string, unknown>) => {
-        if (!stillValid() || !host.runTool) return text({ error: "unauthorized" }, true);
+        if (!stillValid() || !host.runTool) return result({ error: "unauthorized" }, true);
         const r = await host.runTool(tool.name, input, scope);
-        if (!stillValid()) return text({ error: "unauthorized" }, true);
+        if (!stillValid()) return result({ error: "unauthorized" }, true);
         host.onToolCall?.(tool.name, scope, r.ok);
-        return r.ok ? text(r.output) : text({ error: r.code, ...(r.hint ? { hint: r.hint } : {}) }, true);
+        return r.ok ? result(r.output) : result({ error: r.code, ...(r.hint ? { hint: r.hint } : {}) }, true);
       },
     );
   }
@@ -153,11 +173,11 @@ function serverFor(host: McpHost, token: string, scope: ToolScope): McpServer {
       // Strict: an argument the skill does not define is refused, not silently dropped.
       { description: skill.description, inputSchema: z.strictObject(skill.input) },
       async (input: Record<string, unknown>) => {
-        if (!stillValid()) return text({ error: "unauthorized" }, true);
+        if (!stillValid()) return result({ error: "unauthorized" }, true);
         const r = await host.runSkill(skill.name, input, scope);
-        if (!stillValid()) return text({ error: "unauthorized" }, true);
+        if (!stillValid()) return result({ error: "unauthorized" }, true);
         host.onToolCall?.(skillToolName(skill.name), scope, r.ok);
-        return r.ok ? text(r.output) : text({ error: r.code }, true);
+        return r.ok ? result(r.output) : result({ error: r.code }, true);
       },
     );
   }
