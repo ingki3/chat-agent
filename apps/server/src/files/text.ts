@@ -236,8 +236,8 @@ export const hasDisplayMarks = (f: Pick<FileRow, "kind">, snippet: string): bool
 
 /**
  * A unit of an XLSX file as `file_read` shows it (#329, C12): the file's ⟦ ⟧ doubled (`escapeMarks`) and — in a row
- * whose cell places are known — each cell's address `⟦B2⟧` right before the cell's text. A cell holding "⟦F2⟧정시"
- * shows "⟦⟦F2⟧⟧정시", unlike an F2 holding "정시". The addresses come from the stored marks (the extractor's `range` of
+ * whose cell places are known — each cell's address `⟦B2⟧` right before the cell's text. A cell holding "⟦F2⟧완료"
+ * shows "⟦⟦F2⟧⟧완료", unlike an F2 holding "완료". The addresses come from the stored marks (the extractor's `range` of
  * each cell, #48): the stored text, search and citations stay as they are, and files already extracted get them too.
  * A row whose cell places a secret's removal cost (`approximate`) has no addresses, its marks still doubled. Undefined
  * — shown as stored — when there is nothing to draw.

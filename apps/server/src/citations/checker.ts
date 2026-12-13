@@ -124,7 +124,7 @@ const FOUND = /(?:것을|걸|점을|사실을|내용을)\s/u;
 /**
  * A progress note (#202, user decision 2026-11-19 — by position, not by wording): the text right before a tool call
  * — a unit that ends where a tool call comes, only blank space between — of at most 160 characters, with no digit
- * and no `[n]`. Whatever it says ("파일을 읽어 볼게요.", "엑셀 두 개를 다 읽었어요. 이제 학과별 입결 시트를 확인하고
+ * and no `[n]`. Whatever it says ("파일을 읽어 볼게요.", "엑셀 두 개를 다 읽었어요. 이제 노선별 요금 시트를 확인하고
  * 있어요."), it is not flagged. Accepted residual risk: a short sentence with no figure that states a fact right
  * before a tool call is not flagged either (`docs/decisions/sources.md` 7절). The same text anywhere else — the
  * last paragraph, or followed by more text before the call — is checked.
@@ -167,7 +167,7 @@ export function progressNoteEnds(parts: readonly MessagePart[]): number[] {
   return out;
 }
 
-/** A closing offer or question (#202): "원하시면 학과별로 비교해 드릴게요.", "어느 전형이 더 궁금하세요?" */
+/** A closing offer or question (#202): "원하시면 노선별로 비교해 드릴게요.", "어느 노선이 더 궁금하세요?" */
 const OFFER_END =
   /(?:드릴까요|할까요|볼까요|드릴게요|드리겠습니다|해\s*드릴게요|말씀해\s*주세요|말씀해주세요|알려\s*주세요|알려주세요|물어보세요|물어봐\s*주세요|궁금하세요|궁금하신가요|원하세요|원하시나요|필요하세요|필요하신가요|있으세요|있으신가요|괜찮으세요|어떠세요|어떨까요)[.!?？…~]*$/u;
 /** The conditional an offer starts with ("원하시면", "필요하시면", "더 궁금한 점이 있으면"). */

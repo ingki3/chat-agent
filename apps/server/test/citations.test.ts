@@ -1611,7 +1611,7 @@ describe("citationNote", () => {
     const askedBefore = asked.length;
     const twoParts: MessagePart[] = [
       { type: "text", text: "$$\na=b\n$$" },
-      { type: "text", text: "모집은 마감됐어요[1].\n\n다른 사실이에요." },
+      { type: "text", text: "신청은 마감됐어요[1].\n\n다른 사실이에요." },
     ];
     const split = citationNote(f.run(f.c.id).runId, twoParts, store, carry)!;
     expect(split.citations.map((c) => [c.n, c.status])).toEqual([[1, "verified"]]);
@@ -1774,46 +1774,46 @@ describe("citationNote", () => {
       { type: "tool_result", callId: id, output: {}, isError: false },
     ];
     const ANSWER = [
-      "## 지원 전략 요약",
+      "## 이용 안내 요약",
       "",
-      "2025학년도 학종 경쟁률은 12.3대 1이었어요[1].",
+      "2025년 간선 평균 배차 간격은 12.3분이었어요[1].",
       "",
-      "아래는 전형별 입결이에요[2]:",
+      "아래는 노선별 요금이에요[2]:",
       "",
-      "| 전형 | 모집단위 | 70%컷 |",
+      "| 노선 | 구간 | 요금 |",
       "|---|---|---|",
-      "| 학종 | 경영학과 | 2.1 |",
-      "| 교과 | 경영학과 | 1.8 |",
+      "| 간선 | 시내 | 1500 |",
+      "| 지선 | 시내 | 1200 |",
       "",
-      "- **학종:** 서류 비중이 커요[3]",
-      "- **교과:** 최저 기준이 있어요",
+      "- **간선:** 배차 간격이 길어요[3]",
+      "- **지선:** 환승 할인이 있어요",
       "",
       "| 구분 | 2025 | 2026 |",
       "| --- | --- | --- |",
-      "| 모집인원 | 30 | 28 |",
+      "| 운행 대수 | 30 | 28 |",
       "",
       "출처: 2026 시행계획[4]",
       "",
-      "정시 모집인원은 2026학년도에 5명 줄었어요.",
+      "심야버스 운행 대수는 2026년에 5대 줄었어요.",
       "",
-      "학과별 경쟁률은 다음과 같아요.",
+      "노선별 배차 간격은 다음과 같아요.",
       "",
-      "학과 | 경쟁률",
+      "노선 | 간격",
       "--- | ---",
-      "경영 | 10",
+      "간선 | 10",
       "",
-      "제 판단으로는 학종이 가장 현실적인 선택이에요. 내신 2.0이면 안정권이라는 게 제 추정이에요.",
+      "제 판단으로는 간선이 가장 현실적인 선택이에요. 요금이 2.0배여도 감당할 만하다는 게 제 추정이에요.",
       "",
-      "- **추천:** 제 생각에는 학종 위주로 준비하시는 게 좋아요.",
+      "- **추천:** 제 생각에는 간선 위주로 이용하시는 게 좋아요.",
       "",
-      "학종을 준비하는 게 좋아요.",
+      "간선을 이용하는 게 좋아요.",
       "",
-      "원하시면 학과별로 더 자세히 비교해 드릴게요. 어느 전형이 더 궁금하세요?",
+      "원하시면 노선별로 더 자세히 비교해 드릴게요. 어느 노선이 더 궁금하세요?",
     ].join("\n");
     const parts: MessagePart[] = [
-      ...text("첨부하신 입결 파일을 읽어 볼게요.\n\n"),
+      ...text("첨부하신 요금 파일을 읽어 볼게요.\n\n"),
       ...read("r1"),
-      ...text("엑셀 두 개를 다 읽었어요. 이제 학과별 입결 시트를 확인하고 있어요.\n\n"),
+      ...text("엑셀 두 개를 다 읽었어요. 이제 노선별 요금 시트를 확인하고 있어요.\n\n"),
       ...read("r2"),
       ...text(ANSWER),
     ];
@@ -1824,13 +1824,13 @@ describe("citationNote", () => {
 
     it("only the factual paragraphs without a marker are flagged; a table is one unit", () => {
       expect(missingOf(parts)).toEqual([
-        "- **교과:** 최저 기준이 있어요",
-        "정시 모집인원은 2026학년도에 5명 줄었어요.",
-        "학과별 경쟁률은 다음과 같아요.",
+        "- **지선:** 환승 할인이 있어요",
+        "심야버스 운행 대수는 2026년에 5대 줄었어요.",
+        "노선별 배차 간격은 다음과 같아요.",
         // A table no marker covers: flagged once, as a whole (rows without a leading `|` too).
-        "학과 | 경쟁률\n--- | ---\n경영 | 10",
+        "노선 | 간격\n--- | ---\n간선 | 10",
         // Advice that does not say it is an opinion is still checked (the instructions ask to say so).
-        "학종을 준비하는 게 좋아요.",
+        "간선을 이용하는 게 좋아요.",
       ]);
     });
 
@@ -1845,19 +1845,19 @@ describe("citationNote", () => {
       ]);
       // An opinion paragraph with a sentence that does not say so, or framing in other words: checked.
       for (const p of [
-        "제 판단으로는 학종이 나아요. 교과 최저는 수능 최저가 있어요.",
-        "학종이 유리해요. 제 추정이에요.",
-        "학종이 유리하다고 봐요.",
+        "제 판단으로는 간선이 나아요. 지선 요금은 환승 할인이 있어요.",
+        "간선이 유리해요. 제 추정이에요.",
+        "간선이 유리하다고 봐요.",
       ])
         expect(missingOf([...read("a"), ...text(`가[1].\n\n${p}`)]), p).toEqual([p]);
       // An offer that is not the end, or one that states something.
       expect(
-        missingOf([...read("a"), ...text("원하시면 더 비교해 드릴게요.\n\n논술 전형은 없어요.\n\n가[1].")]),
-      ).toEqual(["원하시면 더 비교해 드릴게요.", "논술 전형은 없어요."]);
+        missingOf([...read("a"), ...text("원하시면 더 비교해 드릴게요.\n\n심야 노선은 없어요.\n\n가[1].")]),
+      ).toEqual(["원하시면 더 비교해 드릴게요.", "심야 노선은 없어요."]);
       for (const p of [
-        "A대는 논술이 없는데 괜찮으세요?",
-        "경쟁률이 열두 대 일이에요. 더 볼까요?",
-        "2명 더 뽑아요, 지원해 볼까요?",
+        "A노선은 심야 운행이 없는데 괜찮으세요?",
+        "배차 간격이 열두 분이에요. 더 볼까요?",
+        "2대 더 늘려요, 이용해 볼까요?",
       ])
         expect(missingOf([...read("a"), ...text(`가[1].\n\n${p}`)]), p).toEqual([p]);
       // A table: a marker elsewhere in the paragraph before, or a short cited sentence after that is no caption.
@@ -1865,39 +1865,39 @@ describe("citationNote", () => {
       expect(
         missingOf([...read("a"), ...text(`자료는 시행계획이에요[1]. 아래 표를 보세요.\n\n${table}`)]),
       ).toEqual([table]);
-      expect(missingOf([...read("a"), ...text(`${table}\n\n그래서 학종이 유리해요[1].`)])).toEqual([table]);
+      expect(missingOf([...read("a"), ...text(`${table}\n\n그래서 간선이 유리해요[1].`)])).toEqual([table]);
     });
 
     it("review 1차: facts in progress-like, opinion-like and offer-like shapes stay flagged", () => {
       // A sentence without the framing, bold or glued to the one before; a lone mark.
       for (const p of [
-        "제 판단으로는 학종이 유리해요. **올해 모집은 끝났습니다.**",
-        "제 판단으로는 학종이 유리해요.올해 모집은 끝났습니다.",
-        "**제 판단으로는 학종이 유리해요.** 올해 모집은 끝났습니다.",
-        "- **올해 모집은 끝났습니다.** 제 판단으로는 학종이 유리해요.",
+        "제 판단으로는 간선이 유리해요. **올해 신청은 끝났습니다.**",
+        "제 판단으로는 간선이 유리해요.올해 신청은 끝났습니다.",
+        "**제 판단으로는 간선이 유리해요.** 올해 신청은 끝났습니다.",
+        "- **올해 신청은 끝났습니다.** 제 판단으로는 간선이 유리해요.",
       ])
         expect(missingOf([...read("a"), ...text(`가[1].\n\n${p}`)]), p).toEqual([p]);
       // Framed in every sentence, a numbered item or a labelled one: an opinion.
       for (const p of [
-        "1. 제 생각에는 학종이 나아요.",
-        "- **추천:** 제 생각에는 학종이 나아요.",
-        "제 판단으로는 학종이 유리해요.교과는 어렵다는 게 제 추정이에요.",
+        "1. 제 생각에는 간선이 나아요.",
+        "- **추천:** 제 생각에는 간선이 나아요.",
+        "제 판단으로는 간선이 유리해요.지선은 불편하다는 게 제 추정이에요.",
       ])
         expect(missingOf([...read("a"), ...text(`가[1].\n\n${p}`)]), p).toEqual([]);
       // An offer glued to a statement.
-      expect(missingOf([...read("a"), ...text("가[1].\n\n올해 모집이 마감되었습니다.더 볼까요?")])).toEqual([
-        "올해 모집이 마감되었습니다.더 볼까요?",
+      expect(missingOf([...read("a"), ...text("가[1].\n\n올해 신청이 마감되었습니다.더 볼까요?")])).toEqual([
+        "올해 신청이 마감되었습니다.더 볼까요?",
       ]);
     });
 
     it("review 1차: a GFM table is one unit (rows without an outer `|` too); a table before is not a sentence before", () => {
-      const mixed = "전형 | 인원\n|---|---|\n학종 | 30\n교과 | 20";
-      expect(missingOf([...read("a"), ...text(`입결은 아래와 같아요[1].\n\n${mixed}`)])).toEqual([]);
+      const mixed = "노선 | 대수\n|---|---|\n간선 | 30\n지선 | 20";
+      expect(missingOf([...read("a"), ...text(`운행 대수는 아래와 같아요[1].\n\n${mixed}`)])).toEqual([]);
       expect(missingOf([...read("a"), ...text(`${mixed}\n\n가[1].`)])).toEqual([mixed]);
       // Two tables in a row: the first one's last cell does not cover the second.
       const price = "| 품목 | 가격 |\n|---|---|\n| 사과 | 1000[1] |";
-      const grades = "| 과목 | 등급 |\n|---|---|\n| 국어 | 2 |";
-      expect(missingOf([...read("a"), ...text(`${price}\n\n${grades}`)])).toEqual([grades]);
+      const buses = "| 노선 | 대수 |\n|---|---|\n| 간선 | 2 |";
+      expect(missingOf([...read("a"), ...text(`${price}\n\n${buses}`)])).toEqual([buses]);
       // The sentence right before: glued sentences are two — only the last one counts.
       const table = "| a | b |\n|---|---|\n| 1 | 2 |";
       expect(
@@ -1908,29 +1908,29 @@ describe("citationNote", () => {
     it("review 2차: one sentence boundary everywhere", () => {
       // A sentence glued after punctuation is a sentence, a digit or a letter next.
       for (const p of [
-        "제 판단으로는 학종이 유리해요.2027년 모집은 끝났습니다.",
-        "제 판단으로는 학종이 유리해요!30명이 합격했습니다.",
-        "제 판단으로는 학종이 유리해요.KAIST도 같아요.",
+        "제 판단으로는 간선이 유리해요.2027년 신청은 끝났습니다.",
+        "제 판단으로는 간선이 유리해요!30명이 탑승했습니다.",
+        "제 판단으로는 간선이 유리해요.KTX도 같아요.",
       ])
         expect(missingOf([...read("a"), ...text(`가[1].\n\n${p}`)]), p).toEqual([p]);
       // Not a boundary: a period inside a word or a number.
-      for (const p of ["제 생각에는 Node.js가 적합해요.", "제 판단으로는 3.5등급이면 충분해요."])
+      for (const p of ["제 생각에는 Node.js가 적합해요.", "제 판단으로는 3.5시간이면 충분해요."])
         expect(missingOf([...read("a"), ...text(`가[1].\n\n${p}`)]), p).toEqual([]);
       // The sentence right before a table: the last one, glued to a digit; closing emphasis belongs to it.
       const table = "| a | b |\n|---|---|\n| 1 | 2 |";
       expect(
-        missingOf([...read("a"), ...text(`지원자가 늘었어요[1].2027년 기준은 다음과 같아요.\n\n${table}`)]),
+        missingOf([...read("a"), ...text(`이용자가 늘었어요[1].2027년 기준은 다음과 같아요.\n\n${table}`)]),
       ).toEqual([table]);
-      expect(missingOf([...read("a"), ...text(`**입결은 다음과 같아요[1].**\n\n${table}`)])).toEqual([]);
+      expect(missingOf([...read("a"), ...text(`**요금은 다음과 같아요[1].**\n\n${table}`)])).toEqual([]);
     });
 
     it("review 2차: the blocks are the renderer's — table shapes, CRLF, HTML after a table", () => {
-      const lead = "입결은 아래와 같아요[1].\n\n";
+      const lead = "요금은 아래와 같아요[1].\n\n";
       for (const t of [
         "| a | b |\n|-|-|\n| 1 | 2 |",
         "a | b\n-|-\n1 | 2",
         "| a | b |\r\n|---|---|\r\n| 1 | 2 |",
-        "모집 인원\n|---|\n30명",
+        "운행 대수\n|---|\n30대",
       ])
         expect(missingOf([...read("a"), ...text(lead + t)]), JSON.stringify(t)).toEqual([]);
       // CRLF: ranges are offsets of the text as stored.
@@ -1938,13 +1938,13 @@ describe("citationNote", () => {
       expect(missingOf([...read("a"), ...text(crlf)])).toEqual(["나는 출처가 없어요."]);
       // Raw HTML right after a cited table is its own block (shown as text outside the table): checked.
       expect(
-        missingOf([...read("a"), ...text(`${lead}| a |\n|---|\n| 1 |\n<div>추가 합격자는 없습니다.</div>`)]),
-      ).toEqual(["<div>추가 합격자는 없습니다.</div>"]);
+        missingOf([...read("a"), ...text(`${lead}| a |\n|---|\n| 1 |\n<div>추가 운행은 없습니다.</div>`)]),
+      ).toEqual(["<div>추가 운행은 없습니다.</div>"]);
     });
 
     it("review 3차: each text part is parsed on its own, as the screen renders it — in every branch", () => {
       const math = "가[1].\n\n$$\na=b\n$$";
-      const after = "모집은 마감됐어요[1].\n\n다른 사실이에요.";
+      const after = "신청은 마감됐어요[1].\n\n다른 사실이에요.";
       const fetch: MessagePart[] = [
         { type: "tool_call", id: "w", name: "mcp__agentlee__web_fetch", input: {} },
         { type: "tool_result", callId: "w", output: {}, isError: false },
@@ -1974,22 +1974,22 @@ describe("citationNote", () => {
         [],
       );
       expect(
-        missingOf([...text("모집은 30명이에요.\n"), ...read("r"), ...text("뒤 문장이에요[1].")]),
-      ).toEqual(["모집은 30명이에요."]);
+        missingOf([...text("좌석은 30석이에요.\n"), ...read("r"), ...text("뒤 문장이에요[1].")]),
+      ).toEqual(["좌석은 30석이에요."]);
     });
 
     it("review 3차: full-width stop, footnotes", () => {
       // `．` (U+FF0E) ends a sentence: an opinion with a fact after it, and the sentence right before a table.
-      const p = "제 판단으로는 학종이 유리해요．2027년 모집은 끝났습니다.";
+      const p = "제 판단으로는 간선이 유리해요．2027년 신청은 끝났습니다.";
       expect(missingOf([...read("a"), ...text(`가[1].\n\n${p}`)])).toEqual([p]);
       const table = "| a | b |\n|---|---|\n| 1 | 2 |";
       expect(
-        missingOf([...read("a"), ...text(`지원자가 늘었어요[1]．기준은 다음과 같아요.\n\n${table}`)]),
+        missingOf([...read("a"), ...text(`이용자가 늘었어요[1]．기준은 다음과 같아요.\n\n${table}`)]),
       ).toEqual([table]);
       // A footnote nothing refers to is not shown: no unit, and its [1] covers no table after it.
       const hidden = "[^unused]: 다른 자료라고 합니다[1].";
-      const shown = "| 모집 | 인원 |\n|---|---|\n| 일반 | 30명 |";
-      expect(missingOf([...read("a"), ...text(`## 입결\n\n${hidden}\n\n${shown}`)])).toEqual([shown]);
+      const shown = "| 노선 | 대수 |\n|---|---|\n| 일반 | 30대 |";
+      expect(missingOf([...read("a"), ...text(`## 운행\n\n${hidden}\n\n${shown}`)])).toEqual([shown]);
       expect(missingOf([...read("a"), ...text(`가[2].\n\n[^unused]: 출처 없는 각주예요.`)])).toEqual([]);
       // A shown footnote is checked, but its text does not cover a body table (nor the reverse).
       const withRef = `가[2].[^1]\n\n[^1]: 각주의 사실이에요[1].\n\n${shown}`;
@@ -2003,15 +2003,15 @@ describe("citationNote", () => {
       const between = (note: string) =>
         missingOf([...read("a"), ...text(`${note}\n\n`), ...read("b"), ...text("가[1].")]);
       for (const note of [
-        "엑셀 두 개를 다 읽었어요. 이제 학과별 입결 시트를 확인하고 있어요.",
+        "엑셀 두 개를 다 읽었어요. 이제 노선별 요금 시트를 확인하고 있어요.",
         "엑셀 두 개를 다 읽었어요.",
-        "이제 학과별 입결 시트를 확인하고 있어요.",
+        "이제 노선별 요금 시트를 확인하고 있어요.",
         // The accepted residual risk (user decision 2026-11-19): a short, figure-free fact right before a tool call.
-        "교육부 역시 지원서를 다시 검토하고 있어요.",
+        "구청 역시 요금표를 다시 검토하고 있어요.",
       ])
         expect(between(note), note).toEqual([]);
       // The same sentence anywhere else is checked: the last paragraph, or followed by more text before the call.
-      const fact = "교육부 역시 지원서를 다시 검토하고 있어요.";
+      const fact = "구청 역시 요금표를 다시 검토하고 있어요.";
       expect(missingOf([...read("a"), ...text(`가[1].\n\n${fact}`)])).toEqual([fact]);
       expect(
         missingOf([
@@ -2025,15 +2025,15 @@ describe("citationNote", () => {
       expect(
         missingOf([
           ...read("a"),
-          ...text("교육부는 2027년 지원서를 검토하고 있어요.\n\n"),
+          ...text("구청은 2027년 요금표를 검토하고 있어요.\n\n"),
           ...read("b"),
           ...text("가[1]."),
         ]),
-      ).toEqual(["교육부는 2027년 지원서를 검토하고 있어요."]);
-      const table = "| 모집 | 인원 |\n|---|---|\n| 일반 | 30명 |";
+      ).toEqual(["구청은 2027년 요금표를 검토하고 있어요."]);
+      const table = "| 노선 | 대수 |\n|---|---|\n| 일반 | 30대 |";
       // A tool row between the sentence and the table: the sentence is not the one right before it on the screen.
       expect(
-        missingOf([...read("a"), ...text("작년 선발 인원이에요[1].\n\n"), ...read("b"), ...text(table)]),
+        missingOf([...read("a"), ...text("작년 운행 대수예요[1].\n\n"), ...read("b"), ...text(table)]),
       ).toEqual([table]);
       // A footnote definition between them is not shown there: the body sentence is still right before the table.
       expect(
@@ -2057,7 +2057,7 @@ describe("citationNote", () => {
     });
 
     it("review 5차: a table's neighbours are its own part's fragments and its own footnote; nested definitions", () => {
-      const table = "| 모집 | 인원 |\n|---|---|\n| 일반 | 30명 |";
+      const table = "| 노선 | 대수 |\n|---|---|\n| 일반 | 30대 |";
       // Table → caption without a marker → tool row → a cited sentence joined to the caption: the table is not
       // covered (the marker is in the next part).
       expect(
@@ -2088,7 +2088,7 @@ describe("citationNote", () => {
     });
 
     it("review 6차: neighbours from each part's own blocks; parts as stored; any digit; one sentence end", () => {
-      const table = "| 모집 | 인원 |\n|---|---|\n| 일반 | 30명 |";
+      const table = "| 노선 | 대수 |\n|---|---|\n| 일반 | 30대 |";
       // Three parts: the caption below the table is the table's part's own block, whatever is joined to it after.
       expect(
         missingOf([
@@ -2124,17 +2124,17 @@ describe("citationNote", () => {
       ).toEqual(["반도체 수출은 늘었어요."]);
       // Full-width digits are digits.
       expect(
-        missingOf([...read("a"), ...text("정원은 ３０명입니다.\n\n"), ...read("b"), ...text("가[1].")]),
-      ).toEqual(["정원은 ３０명입니다."]);
+        missingOf([...read("a"), ...text("좌석은 ３０석입니다.\n\n"), ...read("b"), ...text("가[1].")]),
+      ).toEqual(["좌석은 ３０석입니다."]);
       // A part that ends a sentence inside closing brackets is its own paragraph; `3.` then `5%` is one number.
       expect(
         missingOf([
           ...read("a"),
-          ...text("공고에는 「모집은 30명입니다.」"),
+          ...text("공고에는 「좌석은 30석입니다.」"),
           ...read("b"),
           ...text("후속이에요[1]."),
         ]),
-      ).toEqual(["공고에는 「모집은 30명입니다.」"]);
+      ).toEqual(["공고에는 「좌석은 30석입니다.」"]);
       expect(missingOf([...read("a"), ...text("금리는 3."), ...read("b"), ...text("5%예요[1].")])).toEqual(
         [],
       );
@@ -2160,13 +2160,13 @@ describe("citationNote", () => {
         ).toEqual(["올해는 50명입니다."]);
       // A lead-in cut mid-sentence joins the paragraph before it; a list or table after it is still its list.
       const table = "| a | b |\n|---|---|\n| 1 | 2 |";
-      for (const after of [table, "- 학종이에요[1]"])
+      for (const after of [table, "- 간선이에요[1]"])
         expect(
           missingOf([
             ...read("a"),
-            ...text("2027학년도 모집 "),
+            ...text("2027년도 운행 "),
             ...read("b"),
-            ...text(`인원[1]:\n\n${after}`),
+            ...text(`차량 대수[1]:\n\n${after}`),
           ]),
           after,
         ).toEqual([]);
@@ -2177,14 +2177,14 @@ describe("citationNote", () => {
       expect(
         missingOf([
           ...read("a"),
-          ...text("올해 정원은 30명"),
+          ...text("올해 좌석은 30석"),
           card,
-          ...text("주요 전형은 다음과 같아요[1]:\n\n- 학종 위주예요"),
+          ...text("주요 노선은 다음과 같아요[1]:\n\n- 간선 위주예요"),
         ]),
-      ).toEqual(["올해 정원은 30명", "- 학종 위주예요"]);
+      ).toEqual(["올해 좌석은 30석", "- 간선 위주예요"]);
       // Across a tool row only, the same text is one paragraph cut mid-sentence (and its marker covers it).
       expect(
-        missingOf([...read("a"), ...text("올해 정원은 30명"), ...read("b"), ...text("이에요[1].")]),
+        missingOf([...read("a"), ...text("올해 좌석은 30석"), ...read("b"), ...text("이에요[1].")]),
       ).toEqual([]);
       // `09:` then `30…` across a tool call: a time, one paragraph. A colon after a letter stops the part.
       expect(
@@ -2200,16 +2200,16 @@ describe("citationNote", () => {
       expect(
         missingOf([
           ...read("a"),
-          ...text("올해 정원은 30명"),
+          ...text("올해 좌석은 30석"),
           card,
           ...text(" "),
           ...read("b"),
-          ...text("주요 전형은 다음과 같아요[1]:\n\n- 학종 위주예요"),
+          ...text("주요 노선은 다음과 같아요[1]:\n\n- 간선 위주예요"),
         ]),
-      ).toEqual(["올해 정원은 30명", "- 학종 위주예요"]);
-      // `변경안 2:` then `2027학년도…`: not a time — a stop.
+      ).toEqual(["올해 좌석은 30석", "- 간선 위주예요"]);
+      // `변경안 2:` then `2027년…`: not a time — a stop.
       expect(
-        missingOf([...read("a"), ...text("변경안 2:"), ...read("b"), ...text("2027학년도부터 적용돼요[1].")]),
+        missingOf([...read("a"), ...text("변경안 2:"), ...read("b"), ...text("2027년부터 적용돼요[1].")]),
       ).toEqual(["변경안 2:"]);
       // H:MM and HH:MM are times: one paragraph.
       for (const [a, b] of [
@@ -2245,11 +2245,11 @@ describe("citationNote", () => {
       const table = "| a | b |\n|---|---|\n| 1 | 2 |";
       for (const t of [
         "| a | b |\n|---|---|\n| 1[1] | 2 |",
-        `입결은 아래 표와 같아요[1].\n\n${table}`,
-        `### 2025 입결[1]\n\n${table}`,
-        `${table}\n\n*표 1. 2025 입결[1]*`,
-        `${table}\n\n표 1 전형별 인원[1]`,
-        `${table}\n\n표 2: 전형별 인원[1]`,
+        `요금은 아래 표와 같아요[1].\n\n${table}`,
+        `### 2025 요금[1]\n\n${table}`,
+        `${table}\n\n*표 1. 2025 요금[1]*`,
+        `${table}\n\n표 1 노선별 요금[1]`,
+        `${table}\n\n표 2: 노선별 요금[1]`,
         `${table}\n\n(자료: 2026 시행계획[1])`,
       ])
         expect(missingOf([...read("a"), ...text(t)]), t).toEqual([]);

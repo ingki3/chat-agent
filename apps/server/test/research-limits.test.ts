@@ -146,8 +146,8 @@ function service(f: ReturnType<typeof family>, pdf?: PdfReader) {
 }
 
 const PLAN_PAGES = [
-  "2027학년도 대학입학전형 시행계획\n이 계획은 대학입학전형의 기본 사항을 정한다.",
-  "수시모집 원서 접수는 2026년 9월 8일부터 12일까지 진행된다.\n정시모집 원서 접수는 2026년 12월 29일부터 31일까지이다.",
+  "2027년도 시내버스 요금 시행계획\n이 계획은 시내버스 요금의 기본 사항을 정한다.",
+  "마을버스 요금 조정은 2026년 9월 8일부터 12일까지 진행된다.\n심야버스 요금 조정은 2026년 12월 29일부터 31일까지이다.",
 ];
 
 // PDFs made and read in the test, large texts, many rows: room for a loaded CI machine (the per-test 30 s stand too).
@@ -168,10 +168,10 @@ describe("web_fetch reads PDFs with the document extractor (#234)", { timeout: 3
     const read = await reader(bytes);
     expect(read.ok).toBe(true);
     const text = (read as { text: string }).text;
-    expect(text).toContain("2027학년도 대학입학전형 시행계획");
-    expect(text).toContain("정시모집 원서 접수는 2026년 12월 29일부터 31일까지이다.");
+    expect(text).toContain("2027년도 시내버스 요금 시행계획");
+    expect(text).toContain("심야버스 요금 조정은 2026년 12월 29일부터 31일까지이다.");
     // Pages in order, the temporary copy gone.
-    expect(text.indexOf("시행계획")).toBeLessThan(text.indexOf("수시모집"));
+    expect(text.indexOf("시행계획")).toBeLessThan(text.indexOf("마을버스"));
     expect(fs.readdirSync(dir)).toEqual([]);
 
     const f = family();
@@ -187,7 +187,7 @@ describe("web_fetch reads PDFs with the document extractor (#234)", { timeout: 3
     const [row] = f.sources.list(f.c.id);
     expect(row).toMatchObject({ kind: "page", contentType: "application/pdf", title: "2027 시행계획.pdf" });
     expect(String(r.body.content)).toContain("title: 2027 시행계획.pdf");
-    expect(row!.body).toContain("수시모집 원서 접수는 2026년 9월 8일부터 12일까지 진행된다.");
+    expect(row!.body).toContain("마을버스 요금 조정은 2026년 9월 8일부터 12일까지 진행된다.");
   });
 
   it("a PDF is named by its own metadata title, else by its file name (review #237 13차)", async () => {
@@ -367,7 +367,7 @@ describe("web_fetch reads PDFs with the document extractor (#234)", { timeout: 3
   }, 30_000);
 
   it("a PDF's counts and web_find places are of the visible text (the marks' U+E000 left out)", async () => {
-    const stored = `앞쪽 문장이다.\n\n${PAGE_GAP}\n\n뒤쪽의 정시모집 문장이다.`;
+    const stored = `앞쪽 문장이다.\n\n${PAGE_GAP}\n\n뒤쪽의 심야버스 문장이다.`;
     const visible = stored.replaceAll(GAP_MARK, "");
     const reader: PdfReader = async () => ({ ok: true, text: stored, truncated: true, unread: true });
     fx.routes.set("/marks.pdf", { headers: { "content-type": "application/pdf" }, body: "%PDF-1.7 x" });
@@ -376,7 +376,7 @@ describe("web_fetch reads PDFs with the document extractor (#234)", { timeout: 3
     const fetched = await call("web_fetch", { url: "http://public.test/marks.pdf" });
     expect(fetched.body.characters).toBe(visible.length);
     expect(f.sources.listFor(f.scope)!.map((r) => toSource(r).characters)).toEqual([visible.length]);
-    const found = await call("web_find", { sourceId: String(fetched.body.sourceId), query: "정시모집 문장" });
+    const found = await call("web_find", { sourceId: String(fetched.body.sourceId), query: "심야버스 문장" });
     expect(found.body.characters).toBe(visible.length);
     const [hit] = found.body.results as { at: number }[];
     expect(hit!.at).toBe(visible.indexOf("뒤쪽"));
@@ -673,8 +673,8 @@ describe("web_find searches a fetched page's whole stored text (#234)", { timeou
   const long = [
     "<html><head><title>긴 시행계획</title></head><body><article>",
     `<p>${"이 문서는 앞부분의 일반 안내이다. ".repeat(700)}</p>`,
-    "<p>정시모집 원서 접수는 2026년 12월 29일부터 31일까지이다. 접수는 대학별 누리집에서 한다.</p>",
-    "<p>수시모집 합격자 발표는 2026년 12월 12일까지 마친다.</p>",
+    "<p>심야버스 요금 조정은 2026년 12월 29일부터 31일까지이다. 안내는 구청별 누리집에서 한다.</p>",
+    "<p>마을버스 개편안 발표는 2026년 12월 12일까지 마친다.</p>",
     "</article></body></html>",
   ].join("");
 
@@ -685,9 +685,9 @@ describe("web_find searches a fetched page's whole stored text (#234)", { timeou
     const fetched = await call("web_fetch", { url: "http://public.test/long.html" });
     const sourceId = String(fetched.body.sourceId);
     expect(Number(fetched.body.characters)).toBeGreaterThan(EXCERPT_CHARS);
-    expect(String(fetched.body.content)).not.toContain("정시모집");
+    expect(String(fetched.body.content)).not.toContain("심야버스");
 
-    const phrase = await call("web_find", { sourceId, query: "정시모집   원서 접수" });
+    const phrase = await call("web_find", { sourceId, query: "심야버스   요금 조정" });
     expect(phrase.isError).toBe(false);
     expect(phrase.body).toMatchObject({ sourceId, status: "find_found", matches: 1 });
     const results = phrase.body.results as { n: number; at: number; phrase: boolean }[];
@@ -695,20 +695,20 @@ describe("web_find searches a fetched page's whole stored text (#234)", { timeou
     expect(results[0]!.phrase).toBe(true);
     expect(results[0]!.at).toBeGreaterThan(EXCERPT_CHARS);
     const content = String(phrase.body.content);
-    expect(content).toContain("정시모집 원서 접수는 2026년 12월 29일부터 31일까지이다.");
+    expect(content).toContain("심야버스 요금 조정은 2026년 12월 29일부터 31일까지이다.");
     expect(content.match(/<\/external_content>/g)).toHaveLength(1);
 
     // Keywords, not a phrase: the sentence with most of them (a particle on the page's word is fine).
-    const words = await call("web_find", { sourceId, query: "합격자 발표 수시모집" });
-    expect(String(words.body.content)).toContain("수시모집 합격자 발표는 2026년 12월 12일까지 마친다.");
-    const none = await call("web_find", { sourceId, query: "등록금 환불" });
+    const words = await call("web_find", { sourceId, query: "개편안 발표 마을버스" });
+    expect(String(words.body.content)).toContain("마을버스 개편안 발표는 2026년 12월 12일까지 마친다.");
+    const none = await call("web_find", { sourceId, query: "분실물 보상" });
     expect(none.body).toMatchObject({ status: "find_none", matches: 0, results: [] });
 
     // Another conversation's (another user's) token cannot read this page; an unknown id is unknown.
-    expect((await call("web_find", { sourceId, query: "정시모집" }, f.sonScope)).body).toMatchObject({
+    expect((await call("web_find", { sourceId, query: "심야버스" }, f.sonScope)).body).toMatchObject({
       error: "unknown_source",
     });
-    expect((await call("web_find", { sourceId: "nope", query: "정시모집" })).body).toMatchObject({
+    expect((await call("web_find", { sourceId: "nope", query: "심야버스" })).body).toMatchObject({
       error: "unknown_source",
     });
     expect((await call("web_find", { sourceId, query: "a\u0007b" })).isError).toBe(true);

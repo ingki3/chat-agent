@@ -612,7 +612,7 @@ test("contrast in saved SVGs (#200 review): timeline lines, a twelve-slice pie, 
     "기타",
   ];
   const sources = [
-    "timeline\n  title 연혁\n  section 초기\n    2021 : 이사\n    2022 : 입학\n  section 최근\n    2024 : 차\n    2025 : 졸업",
+    "timeline\n  title 연혁\n  section 초기\n    2021 : 이사\n    2022 : 이직\n  section 최근\n    2024 : 차\n    2025 : 졸업",
     `pie title 지출\n${slices.map((s, i) => `  "${s}" : ${20 - i}`).join("\n")}`,
     "gantt\n  title 이사\n  dateFormat YYYY-MM-DD\n  section 준비\n  짐 정리 :a1, 2026-11-01, 3d\n  계약 마감 :vert, v1, 2026-11-02, 0d\n  이삿날 :after a1, 2d",
   ];
@@ -642,7 +642,7 @@ test("contrast in saved SVGs (#200 review): timeline lines, a twelve-slice pie, 
     // its text at 4.5:1 or more as drawn — no brightening filter on the events.
     expect(timeline.timelineLines.length).toBeGreaterThan(0);
     expect(timeline.boxes.map((b) => b.label).sort()).toEqual(
-      ["초기", "최근", "2021", "2022", "2024", "2025", "이사", "입학", "차", "졸업"].sort(),
+      ["초기", "최근", "2021", "2022", "2024", "2025", "이사", "이직", "차", "졸업"].sort(),
     );
     for (const b of timeline.boxes) {
       expect(contrast(b.text, b.under), `${mode} ${b.label}: ${b.text} on ${b.under}`).toBeGreaterThanOrEqual(
