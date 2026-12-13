@@ -40,12 +40,12 @@ describe("web_find passages", () => {
     for (const p of r.passages) expect(p.text.length).toBeLessThanOrEqual(700);
     expect(findPassages(text, "   ", 5)).toEqual({ total: 0, passages: [] });
     // A phrase across the split of a long sentence without spaces (400 characters a piece) is still found.
-    const solid = `${"가".repeat(396)}대학입학전형시행계획${"나".repeat(50)}`;
+    const solid = `${"가".repeat(396)}시내버스요금시행계획${"나".repeat(50)}`;
     expect(solid.length).toBe(456);
-    const hit = findPassages(solid, "대학입학전형시행계획", 5);
+    const hit = findPassages(solid, "시내버스요금시행계획", 5);
     expect(hit.total).toBe(1);
     expect(hit.passages[0]!.phrase).toBe(true);
-    expect(hit.passages[0]!.text).toContain("대학입학전형시행계획");
+    expect(hit.passages[0]!.text).toContain("시내버스요금시행계획");
   });
 });
 
@@ -261,19 +261,19 @@ describe("a retry's hints name only its scope's tools (#234)", () => {
 
 describe("web_find review #237 6차", () => {
   it("a phrase in a stretch longer than a passage: the passage holds all of it, context around it", () => {
-    const body = `${"가".repeat(389)}대학입학전형 시행계획${"나".repeat(400)}`;
-    const r = findPassages(body, "대학입학전형 시행계획", 5);
+    const body = `${"가".repeat(389)}시내버스요금 시행계획${"나".repeat(400)}`;
+    const r = findPassages(body, "시내버스요금 시행계획", 5);
     expect(r.total).toBe(1);
     const p = r.passages[0]!;
     expect(p.phrase).toBe(true);
-    expect(p.text).toContain("대학입학전형 시행계획");
+    expect(p.text).toContain("시내버스요금 시행계획");
     expect(p.end - p.start).toBeLessThanOrEqual(700);
     expect(p.start).toBeGreaterThan(0);
     expect(p.end).toBeLessThan(body.length);
   });
 
   it("a decomposed (NFD) page matches a composed query — alone and across the old 400-character split", () => {
-    const phrase = "대학입학전형시행계획";
+    const phrase = "시내버스요금시행계획";
     const nfd = phrase.normalize("NFD");
     const alone = `올해 ${nfd}을 발표했다.`;
     const one = findPassages(alone, phrase, 5);
