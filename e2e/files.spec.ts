@@ -136,6 +136,9 @@ test("checked before upload: over 50MB, an unsupported type and the 21st file fa
   await expect(chips(page)).toHaveCount(21);
   await expect(chips(page).nth(20)).toHaveAttribute("data-status", "failed");
   await expect(chips(page).nth(20)).toContainText("20개");
+  // #340: the agent's files count too, and what to do then.
+  await expect(chips(page).nth(20)).toContainText("에이전트가 만든 파일");
+  await expect(chips(page).nth(20)).toContainText("새 대화에서 이어서");
   for (let i = 0; i < 20; i++) await expect(chips(page).nth(i)).toHaveAttribute("data-status", "done");
   expect(uploads).toBe(20);
 });

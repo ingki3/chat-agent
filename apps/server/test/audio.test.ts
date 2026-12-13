@@ -480,6 +480,9 @@ describe("audio_transcribe: a call (#173)", () => {
     expect(md).toContain("# 회의 — 대본");
     expect(md).toContain("**[00:00:05] speaker_2:** 네, 반갑습니다.");
     expect(md).not.toContain("외부 전사");
+    // Its text is read without a file tool (#340): the one callback of every made file queues it.
+    await t.app.fileExtracts!.idle();
+    expect(t.app.fileExtracts!.get(tf.fileId)).toMatchObject({ status: "ok" });
     // The working folder is gone.
     expect(fs.readdirSync(path.join(t.dataDir, "audio-scratch"))).toEqual([]);
     // The log: fixed values only — never the file id, its name or a word.

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { FILE_LIMITS } from "./files.js";
 
 /**
  * Document generation (#49, PRD FR-4.4·4.7·5.6): the agent makes a report, a table or a slide deck as a real file
@@ -17,6 +18,13 @@ export const DOC_REFUSED_KINDS = ["hwp", "hwpx"] as const;
 /** What the model is told when it asks for HWP (fixed words, FR-4.4). */
 export const DOC_HWP_HINT =
   "한글(HWP·HWPX) 파일은 만들 수 없어요. 같은 내용을 DOCX(한글에서도 열려요)나 PDF로 만들 수 있어요 — kind를 docx 또는 pdf로 다시 요청하세요.";
+
+/**
+ * What the model is told when the conversation's file places are all taken (`doc_too_many_files` of `doc_create` and
+ * `xlsx_fill`, fixed words, #340): made files take places like uploads; the user goes on in a new conversation, and a
+ * schedule's next run moves to a new one by itself — no file is promised (its input may stay behind).
+ */
+export const DOC_TOO_MANY_FILES_HINT = `이 대화의 파일 자리(${FILE_LIMITS.perConversation}개 — 올린 파일과 에이전트가 만든 파일을 합쳐서)가 다 찼어요. 이 대화에서는 파일을 더 만들 수 없으니, 사용자에게 새 대화에서 이어서 하자고 알리세요. 예약이면 다음 회차는 새 예약 대화에서 실행돼요.`;
 
 /** What the model is told when a PPTX holds characters whose width cannot be bounded (fixed words, #49). */
 export const DOC_UNSUPPORTED_TEXT_HINT =

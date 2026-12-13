@@ -1,7 +1,14 @@
-import { publicParts, type MessagePart, type RunChoice, type ScheduleRunCode } from "@agentlee/shared";
+import {
+  FILE_LIMITS,
+  publicParts,
+  type MessagePart,
+  type RunChoice,
+  type ScheduleRunCode,
+} from "@agentlee/shared";
 import { RunAccessDenied, type RunAccess } from "../connections/access.js";
 import { RUNTIME_LABEL } from "../connections/store.js";
 import type { ConversationStore, MessageRow } from "../conversations/store.js";
+import type { FileStore } from "../files/store.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import type { PublishInput } from "../notifications/compose.js";
 import type { RuntimeRegistry } from "../runtime/adapter.js";
@@ -92,6 +99,11 @@ export const replyText = (m: MessageRow | undefined) =>
 export type RuntimeScheduleHandlerDeps = {
   store: ScheduleStore;
   conversations: ConversationStore;
+  /**
+   * The conversations' files (#22): a result conversation whose places are all taken (#340 — uploads and made files
+   * alike, `FILE_LIMITS.perConversation`) gets no more runs (`conversationFor`).
+   */
+  files: Pick<FileStore, "placesTaken">;
   runs: RunManager;
   /** Late-bound: the notification service is made after the engine (app.ts). */
   notifications: () => Publisher | undefined;
@@ -133,15 +145,24 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
   }
 
   /**
-   * The schedule's result conversation: the stored one while it is still the owner's schedule conversation,
-   * otherwise a new one (first run, or the owner deleted it) — found or made in one transaction.
+   * The schedule's result conversation: the stored one while it is still the owner's schedule conversation with a free
+   * file place, otherwise a new one — first run, the owner deleted it, or (#340) its places are all taken. A full one
+   * stays as it is (its messages, files and shares); the runs go on in the new one, which has none of the earlier
+   * results as context. Found or made in one transaction — the one place this is decided (a run's start, and a result
+   * saved without an attempt).
    */
   conversationFor(row: ScheduleRow): string {
-    const { store, conversations } = this.deps;
+    const { store, conversations, files } = this.deps;
     return store.transaction(() => {
       const s = store.byId(row.id) ?? row;
       const c = s.conversation_id ? conversations.get(s.conversation_id) : undefined;
-      if (c && c.ownerId === s.owner_id && c.kind === "schedule") return c.id;
+      if (
+        c &&
+        c.ownerId === s.owner_id &&
+        c.kind === "schedule" &&
+        files.placesTaken(c.id) < FILE_LIMITS.perConversation
+      )
+        return c.id;
       const made = conversations.create(s.owner_id, {
         title: s.name,
         kind: "schedule",

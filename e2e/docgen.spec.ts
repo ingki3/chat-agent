@@ -59,6 +59,12 @@ test("'이 내용을 DOCX 보고서로' → the reply's download chip → the fi
   expect(doc.paragraphs[0]).toBe(TITLE);
   expect(doc.text).toContain("가족 네 명이 제주도 동쪽을 중심으로 여행했다.");
   expect(doc.tables[0]![1]).toEqual(["숙박", "480000", "3박"]);
+
+  // #340: its "보기" shows the report's text — read in the background like an upload, with no file tool asked.
+  await reply.getByTestId("file-ref-open").click();
+  const view = page.getByTestId("file-view");
+  await expect(view).toContainText("가족 네 명이 제주도 동쪽을 중심으로 여행했다.", { timeout: 30_000 });
+  await expect(view).not.toContainText("파일의 글자를 읽는 중이에요");
 });
 
 test("PDF: Korean text is in the file (embedded font) and HWP is refused with a guidance message", async ({
