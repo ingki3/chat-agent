@@ -16,10 +16,10 @@ import {
   CSRF_HEADER,
   FileLocator,
   FileViewResponse,
-  locatorLabel,
   MessagePart,
   ResearchPlan,
   type Run,
+  type StreamEvent,
 } from "@agentlee/shared";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { CitationStore } from "../src/citations/store.js";
@@ -32,6 +32,7 @@ import { dreamingDate } from "../src/dreaming/engine.js";
 import { DREAMING_MARKER, dreamingRequest } from "../src/dreaming/prompt.js";
 import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
 import { forgetCitedTextHashes, scrubFile, type Mark } from "../src/files/scrub.js";
+import { FileTools } from "../src/files/text.js";
 import { maskTranslationTexts } from "../src/meetings/translate.js";
 import { realClock } from "../src/research/clock.js";
 import { notesBlock } from "../src/research/prompts.js";
@@ -74,6 +75,7 @@ import {
   toolResultFinal,
 } from "../src/secrets/serialized.js";
 import { sseFrame } from "../src/sse.js";
+import { applyEvent, emptyLive } from "../../web/src/chat/stream.js";
 import { cx, newLog, replaySpawn } from "./helpers/codex-replay.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
@@ -547,20 +549,22 @@ describe("ids and structure fields stay byte for byte — only body text is mask
     ).toThrow(SecretBlocked);
   });
 
-  it("the rescrub: an event whose message id holds it becomes the neutral delta of no message", async () => {
+  it("the rescrub: an event whose message id holds it is left out (no stand-in event), the others kept", async () => {
     const db = createTestDb();
     db.$client.pragma("foreign_keys = OFF");
-    db.$client
-      .prepare("insert into run_events (run_id, seq, data, created_at) values ('run1', 0, ?, 0)")
-      .run(JSON.stringify({ type: "done", messageId: `m-${ID}`, status: "complete" }));
+    const add = db.$client.prepare(
+      "insert into run_events (run_id, seq, data, created_at) values ('run1', ?, ?, 0)",
+    );
+    add.run(0, JSON.stringify({ type: "delta", messageId: "m-1", partIndex: 0, text: "앞" }));
+    add.run(1, JSON.stringify({ type: "done", messageId: `m-${ID}`, status: "complete" }));
     db.$client.pragma("foreign_keys = ON");
     register(ID);
     const app = await buildApp(loadConfig({ NODE_ENV: "test" }), { db, logger: false });
     apps.push(app);
     await app.storedRescrub!.idle();
-    expect((db.$client.prepare("select data from run_events").get() as { data: string }).data).toBe(
-      JSON.stringify({ type: "delta", messageId: "", partIndex: 0, text: "" }),
-    );
+    expect(db.$client.prepare("select seq, data from run_events order by seq").all()).toEqual([
+      { seq: 0, data: JSON.stringify({ type: "delta", messageId: "m-1", partIndex: 0, text: "앞" }) },
+    ]);
   });
 });
 
@@ -803,16 +807,13 @@ describe("rows stored before the fix are cleaned by the start's rescrub (C7)", (
     expect(one<{ t: string }>("select timeline_json as t from compose_jobs").t).toBe("{}");
     expect(one<{ l: string | null }>("select locator as l from citations where id = 'cit-a'").l).toBeNull();
     expect(one<{ l: string | null }>("select locator as l from citations where id = 'cit-b'").l).toBeNull();
-    // A unit's locator keeps its kind (no place — PR #346 r2: still a locator its readers take).
-    expect(one<{ l: string }>("select locator as l from file_segments where file_id = 'f1'").l).toBe(
-      '{"kind":"page"}',
-    );
+    // A unit's locator: no place (`{}` — the column cannot be empty; its one reader gives the no-location path).
+    expect(one<{ l: string }>("select locator as l from file_segments where file_id = 'f1'").l).toBe("{}");
     expect(one<{ t: string }>("select text as t from file_segments where file_id = 'f2'").t).toBe(
       `본문 ${KNOWN_PLACEHOLDER} 끝`,
     );
-    expect(one<{ d: string }>("select data as d from run_events").d).toBe(
-      JSON.stringify({ type: "delta", messageId: "m1", partIndex: 0, text: "" }),
-    );
+    // An event that cannot be kept is left out (PR #346 r3, the user's decision): no stand-in a page would apply.
+    expect(one<{ n: number }>("select count(*) as n from run_events").n).toBe(0);
     expect(app.storedRescrub!.failed()).toBe(0);
   });
 
@@ -1256,7 +1257,7 @@ describe("extracted files (C1, P1-8)", () => {
     );
   });
 
-  it("a unit whose locator cannot be stored as it is keeps its kind alone; the viewer, a citation's place and the tools read no place", async () => {
+  it("a unit whose locator cannot be stored as it is: no place (`{}`) — not its kind, not its sheet", async () => {
     const t = await filesApp();
     const text = Buffer.from("첫 줄이에요\n둘째 줄이에요\n");
     const id = await t.upload("memo.txt", text);
@@ -1266,21 +1267,7 @@ describe("extracted files (C1, P1-8)", () => {
     expect(after.length).toBeGreaterThanOrEqual(8);
     register(after);
     const again = await t.upload("memo2.txt", text);
-    // Not its place (that is what held it), its kind alone: still a locator its readers take.
-    expect(t.locators(again)).toEqual(t.locators(id).map(() => '{"kind":"line"}'));
-    knownSecrets.remove(registered.pop());
-    // A unit stored with the empty neutral value (`{}`, not even its kind could stay): no place of the file's kind.
-    t.db.$client.prepare("update file_segments set locator = '{}' where file_id = ?").run(id);
-    const view = await t.app.inject({ method: "GET", url: `/api/files/${id}/view`, headers: t.headers });
-    expect(view.statusCode, view.body).toBe(200);
-    const parsed = FileViewResponse.safeParse(view.json());
-    expect(parsed.success, JSON.stringify(parsed.error?.issues ?? [])).toBe(true);
-    const items = parsed.success ? parsed.data.items : [];
-    expect(items.length).toBeGreaterThan(0);
-    for (const it of items)
-      expect(it.locator).toEqual({ fileId: id, fileRevision: expect.any(String), kind: "line" });
-    // Its label: no place.
-    expect(locatorLabel(items[0]!.locator)).toBe("");
+    expect(t.locators(again)).toEqual(t.locators(id).map(() => "{}"));
   });
 
   it("a mask that makes another value, inside one marked line: masked again, the other lines' marks where they were (㉯)", () => {
@@ -1305,6 +1292,198 @@ describe("extracted files (C1, P1-8)", () => {
       [`${KNOWN_PLACEHOLDER} 둘째`, { line: 2 }],
       ["셋째", { line: 3 }],
     ]);
+  });
+});
+
+describe("a unit of no place, through every consumer (PR #346 r3: one reader, the existing no-location path)", () => {
+  const NO_PLACE_LABEL = "위치 알 수 없음";
+  /** The stored forms read as no place: the neutral `{}`, a kind alone (no position), anything malformed. */
+  const forms = (kind: string) => [
+    ["{}", "{}"],
+    ["kind alone", JSON.stringify({ kind })],
+    ["malformed", "not json"],
+  ];
+
+  async function consumers(name: string, body: string, kind: string, query: string, snippet: string) {
+    const t = await filesApp();
+    const id = await t.upload(name, Buffer.from(body));
+    const msg = t.app.conversations!.append(t.conv.id, {
+      role: "user",
+      parts: [{ type: "text", text: "x" }],
+    });
+    t.app.files!.attach(t.conv.id, msg.id, [id]);
+    const tools = new FileTools(t.app.files!, t.app.fileExtracts!, t.app.conversations!);
+    const cites = new CitationStore(t.db);
+    const scope = { userId: t.f.users.owner.id, conversationId: t.conv.id, runId: crypto.randomUUID() };
+    const view = async () => {
+      const r = await t.app.inject({ method: "GET", url: `/api/files/${id}/view`, headers: t.headers });
+      expect(r.statusCode, r.body).toBe(200);
+      const parsed = FileViewResponse.safeParse(r.json());
+      expect(parsed.success, JSON.stringify(parsed.error?.issues ?? [])).toBe(true);
+      return parsed.success ? parsed.data.items : [];
+    };
+    const read = async () => {
+      const r = await tools.read(scope, { fileId: id });
+      expect(r.ok).toBe(true);
+      return (
+        r as { output: { items: { locator: Record<string, unknown>; label: string }[]; content: string } }
+      ).output;
+    };
+    const search = async () => {
+      const r = await tools.search(scope, { query });
+      expect(r.ok).toBe(true);
+      return (r as { output: { hits: { locator: unknown; label: unknown }[]; content: string } }).output;
+    };
+    const cite = async () => {
+      const file = tools.fileFor(scope, id)!;
+      const found = await tools.check(file, snippet, undefined);
+      const r = cites.citeFile(
+        { ...scope, runId: crypto.randomUUID() },
+        { fileId: id, snippet },
+        () => found,
+      );
+      const stored = (
+        t.db.$client
+          .prepare(
+            "select locator from citations where id = (select id from citations order by rowid desc limit 1)",
+          )
+          .get() as {
+          locator: string | null;
+        }
+      ).locator;
+      return { found, r, stored };
+    };
+    /** Stores this locator for every unit, and makes the read cache read again (as a re-mask does). */
+    const store = (locator: string) => {
+      t.db.$client.prepare("update file_segments set locator = ? where file_id = ?").run(locator, id);
+      t.db.$client.prepare("update file_extracts set updated_at = updated_at + 1 where file_id = ?").run(id);
+    };
+    const none = { fileId: id, fileRevision: expect.any(String), kind };
+    return { id, view, read, search, cite, store, none };
+  }
+
+  it("TXT: with its place, lines; with none of the three forms, no line anywhere — viewer, file_read, file_search, citations", async () => {
+    const c = await consumers(
+      "memo.txt",
+      "첫 줄이에요 그대로\n둘째 줄의 구절이에요 확인\n",
+      "line",
+      "둘째",
+      "둘째 줄의 구절이에요 확인",
+    );
+    // Its place: lines (what no place must not give back from the marks).
+    expect((await c.read()).content).toContain("2번째 줄");
+    expect((await c.search()).hits[0]!.locator).toMatchObject({ kind: "line", line: 2 });
+    expect((await c.cite()).found).toMatchObject({ status: "verified", locator: { kind: "line", line: 2 } });
+    for (const [name, locator] of forms("line")) {
+      c.store(locator!);
+      for (const it of await c.view()) {
+        expect(it.locator, name).toEqual(c.none);
+        expect([it.marks, it.approximate], name).toEqual([[], true]);
+      }
+      const read = await c.read();
+      expect(
+        read.items.map((x) => [x.locator, x.label]),
+        name,
+      ).toEqual([[c.none, NO_PLACE_LABEL]]);
+      expect(read.content, name).not.toContain("번째 줄");
+      expect(read.content, name).toContain(`[${NO_PLACE_LABEL}]`);
+      const search = await c.search();
+      expect(
+        search.hits.map((h) => [h.locator, h.label]),
+        name,
+      ).toEqual([[null, null]]);
+      expect(search.content, name).toContain(NO_PLACE_LABEL);
+      const cited = await c.cite();
+      expect([cited.found.status, cited.found.locator], name).toEqual(["verified", null]);
+      expect(cited.stored, name).toBeNull();
+    }
+  });
+
+  it("a real CSV: with its place, rows; with none of the three forms, no row anywhere — and of its own kind (cell_range)", async () => {
+    const c = await consumers(
+      "table.csv",
+      "이름,점수\n민준의 점수표 메모,92\n",
+      "cell_range",
+      "민준의",
+      "민준의 점수표 메모",
+    );
+    expect((await c.read()).items.map((x) => x.locator)).toEqual([
+      expect.objectContaining({ kind: "cell_range", row: 1 }),
+      expect.objectContaining({ kind: "cell_range", row: 2 }),
+    ]);
+    expect((await c.search()).hits[0]!.locator).toMatchObject({ kind: "cell_range", row: 2 });
+    for (const [name, locator] of forms("cell_range")) {
+      c.store(locator!);
+      for (const it of await c.view()) {
+        expect(it.locator, name).toEqual(c.none);
+        expect([it.marks, it.approximate], name).toEqual([[], true]);
+      }
+      const read = await c.read();
+      expect(
+        read.items.map((x) => [x.locator, x.label]),
+        name,
+      ).toEqual([
+        [c.none, NO_PLACE_LABEL],
+        [c.none, NO_PLACE_LABEL],
+      ]);
+      expect(read.content, name).not.toMatch(/\d행|⟦/);
+      const search = await c.search();
+      expect(
+        search.hits.map((h) => [h.locator, h.label]),
+        name,
+      ).toEqual([[null, null]]);
+      const cited = await c.cite();
+      expect([cited.found.status, cited.found.locator], name).toEqual(["verified", null]);
+      expect(cited.stored, name).toBeNull();
+    }
+  });
+});
+
+describe("the extracts' read cache follows a re-mask (PR #346 r3)", () => {
+  it("units read just before the re-mask are read again after it — never the locator it replaced", async () => {
+    const t = await filesApp({ rescrub: { delayMs: 300 } });
+    const id = await t.upload("memo.txt", Buffer.from("첫 줄이에요\n둘째 줄이에요\n"));
+    const [whole] = t.locators(id) as [string];
+    // Only the locator's structure holds it: the re-mask replaces it with no place.
+    register(whole.slice(whole.indexOf('"kind":"line"') + '"kind":"line"'.length));
+    // Read now, the registration counted in the cache's stamp, before the re-mask has run.
+    expect(t.app.fileExtracts!.segments(id).map((x) => x.locator)).toEqual([whole]);
+    await t.app.storedRescrub!.idle();
+    expect(t.locators(id)).toEqual(["{}"]);
+    expect(t.app.fileExtracts!.segments(id).map((x) => x.locator)).toEqual(["{}"]);
+  });
+});
+
+describe("run events a re-mask cannot keep are left out — the page's own reducer replays the rest in order (PR #346 r3)", () => {
+  it("a notice after a tool's call and result, its code holding a value: gone, the answer's text still after the tool", async () => {
+    const ID = "SYNID297ev";
+    const events: StreamEvent[] = [
+      { type: "tool_start", messageId: "m1", callId: "c1", name: "web_search", input: { q: "검색" } },
+      { type: "tool_end", messageId: "m1", callId: "c1", output: { ok: true } },
+      { type: "notice", level: "info", code: `notice-${ID}`, message: "안내" },
+      { type: "delta", messageId: "m1", partIndex: 2, text: "끝" },
+    ];
+    const db = createTestDb();
+    db.$client.pragma("foreign_keys = OFF");
+    const add = db.$client.prepare(
+      "insert into run_events (run_id, seq, data, created_at) values ('run1', ?, ?, 0)",
+    );
+    events.forEach((e, i) => add.run(i, JSON.stringify(e)));
+    db.$client.pragma("foreign_keys = ON");
+    register(ID);
+    const app = await buildApp(loadConfig({ NODE_ENV: "test" }), { db, logger: false });
+    apps.push(app);
+    await app.storedRescrub!.idle();
+    const stored = (
+      db.$client.prepare("select data from run_events order by seq").all() as { data: string }[]
+    ).map((r) => JSON.parse(r.data) as StreamEvent);
+    expect(stored).toEqual([events[0], events[1], events[3]]);
+    const replay = stored.reduce(applyEvent, emptyLive("run1", "m1"));
+    expect(replay.parts.map((p) => p.type)).toEqual(["tool_call", "tool_result", "text"]);
+    // The same as the stream without that event.
+    expect(replay.parts).toEqual(
+      [events[0], events[1], events[3]].reduce(applyEvent, emptyLive("run1", "m1")).parts,
+    );
   });
 });
 

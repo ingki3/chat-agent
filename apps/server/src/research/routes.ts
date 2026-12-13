@@ -13,6 +13,7 @@ import { toMessage, type ConversationStore } from "../conversations/store.js";
 import { AttachmentError } from "../files/store.js";
 import { sharedWith } from "../shares/projection.js";
 import { openSse } from "../sse.js";
+import { SECRET_BLOCKED, SecretBlocked } from "../secrets/serialized.js";
 import { ResearchError, type ResearchEngine } from "./engine.js";
 import { toResearchJob, type ResearchJobRow } from "./store.js";
 
@@ -69,6 +70,9 @@ export function registerResearchRoutes(
     if (e instanceof RunAccessDenied)
       return reply.code(403).header("Cache-Control", "no-store").send({ error: e.code });
     if (e instanceof AttachmentError) return reply.code(400).send({ error: "invalid_attachment" });
+    // #297: a write a known value could not be taken out of (its card's reference) — the fixed code, nothing made.
+    if (e instanceof SecretBlocked)
+      return reply.code(500).header("Cache-Control", "no-store").send({ error: SECRET_BLOCKED });
     throw e;
   };
 

@@ -609,7 +609,7 @@ export const FINAL_JSON_COLUMNS: Record<string, string> = {
   "citations.locator":
     "CitationStore.citeFile, fork copy (jsonOrNull); forgetCitedTextHashes (each locator written again on a file's rescrub and re-extraction, jsonOrNull)",
   "file_segments.locator":
-    "FileExtracts.store (storedLocator, after the sheet name is capped; its kind alone when not even that); rescrubFiles — read by files/text.ts locOf only",
+    "FileExtracts.store (storedLocator, after the sheet name is capped; no place `{}` when not even that); rescrubFiles — read by files/text.ts placeOf only",
   "compose_jobs.timeline_json": "ComposeJobs.prepare / recordEnded (jsonForStore)",
   "finance_results.evidence": "none since #185 (the rescrub checks it, neutral value {})",
 };

@@ -43,8 +43,9 @@ const LINES_PER_SEGMENT = 40;
 /** The label of a place that cannot be told (an approximate run of lines). */
 const NO_PLACE = "위치 알 수 없음";
 
-const marksOf = (seg: Pick<SegmentRow, "marks">): Mark[] => {
-  if (!seg.marks) return [];
+/** A unit's finer places (its marks) — none for a unit of no place (`placeOf`): a place is never rebuilt from them. */
+const marksOf = (seg: Pick<SegmentRow, "marks" | "locator">): Mark[] => {
+  if (!seg.marks || !placeOf(seg)) return [];
   try {
     const m = JSON.parse(seg.marks) as unknown;
     return Array.isArray(m) ? (m as Mark[]) : [];
@@ -66,9 +67,9 @@ export type CitedLocator = FileLocator & { sheetNo?: number | undefined; textHas
 export const prefixHash = (text: string, end: number) =>
   crypto.createHash("sha256").update(text.slice(0, end), "utf8").digest("hex");
 /**
- * The kind of place a unit of this file has when its stored locator holds none it can be read as — the neutral value a
- * known value's removal left (#297, PR #346 r2: `{}`), or anything malformed: its file's own kind of unit, with no
- * number (labelled "위치 알 수 없음"). Viewers, the file tools and citations then get a locator of their schema.
+ * The kind a unit of this file is shown with when it has no place (`placeOf`): its file's own kind of unit — as
+ * every extractor writes it for that kind of file (a CSV's rows are `cell_range`, extract/text.mjs) — with no number,
+ * labelled "위치 알 수 없음". Only where a locator object must be given (the viewer's unit, a `file_read` part).
  */
 export const NO_PLACE_KIND: Readonly<Record<FileKind, LocatorKind>> = {
   pdf: "page",
@@ -77,7 +78,7 @@ export const NO_PLACE_KIND: Readonly<Record<FileKind, LocatorKind>> = {
   docx: "paragraph",
   xlsx: "cell_range",
   pptx: "slide",
-  csv: "line",
+  csv: "cell_range",
   txt: "line",
   md: "line",
   png: "ocr_box",
@@ -89,26 +90,39 @@ export const NO_PLACE_KIND: Readonly<Record<FileKind, LocatorKind>> = {
   mp4: "line",
 };
 
+/** The position a unit locator of this kind always holds as the extractors write it (a paragraph or an image's OCR may have none). */
+const POSITION: Readonly<Partial<Record<LocatorKind, "page" | "line" | "table" | "row" | "slide">>> = {
+  page: "page",
+  line: "line",
+  table: "table",
+  cell_range: "row",
+  slide: "slide",
+};
+
 /**
- * A unit's stored locator — the one reader of `file_segments.locator`. One without a kind it can be read as (#297's
- * neutral value, PR #346 r2): no place, of its file's kind of unit when the file is known (`NO_PLACE_KIND`).
+ * #297 (PR #346 r3, the user's decision): the ONE reader of `file_segments.locator` — a unit's place, or undefined:
+ * no place. No place is the stored `{}` (a known value's removal left nothing it could keep), anything malformed or of
+ * a kind it does not know, and a locator without the position its kind always holds (its kind alone). Every consumer —
+ * the viewer, `file_read`, `file_search`, a citation's check and what it stores, the carried-over number's address —
+ * takes the existing no-location path for it, and none rebuilds a place from the unit's marks (`marksOf` gives none).
  */
-const locOf = (seg: Pick<SegmentRow, "locator">, fileKind?: FileKind): StoredLoc => {
+export function placeOf(seg: Pick<SegmentRow, "locator">): StoredLoc | undefined {
   let l: unknown;
   try {
     l = JSON.parse(seg.locator) as unknown;
   } catch {
-    l = undefined;
+    return undefined;
   }
-  if (
-    l &&
-    typeof l === "object" &&
-    !Array.isArray(l) &&
-    LocatorKind.safeParse((l as { kind?: unknown }).kind).success
-  )
-    return l as StoredLoc;
-  return (fileKind ? { kind: NO_PLACE_KIND[fileKind] } : {}) as StoredLoc;
-};
+  if (!l || typeof l !== "object" || Array.isArray(l)) return undefined;
+  const kind = LocatorKind.safeParse((l as { kind?: unknown }).kind);
+  if (!kind.success) return undefined;
+  const need = POSITION[kind.data];
+  if (need !== undefined) {
+    const v = (l as Record<string, unknown>)[need];
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1) return undefined;
+  }
+  return l as StoredLoc;
+}
 
 export const isBox = (b: unknown): b is [number, number, number, number] =>
   Array.isArray(b) && b.length === 4 && b.every((x) => typeof x === "number" && x >= 0 && x <= 1);
@@ -150,17 +164,17 @@ export function forModel(
   return { locator, label: locatorLabel({ ...rest, ...(sheetNo ? { sheet: `${sheetNo}번째 시트` } : {}) }) };
 }
 
-/** The locator of a whole segment (a page, a row, a slide …) — of no place when its stored one cannot be read. */
+/**
+ * The locator of a whole segment (a page, a row, a slide …). A unit of no place (`placeOf`): its file's kind of unit
+ * alone — nothing else claimed, labelled "위치 알 수 없음" (the viewer and `file_read` need one).
+ */
 export function segmentLocator(file: Pick<FileRow, "id" | "sha256" | "kind">, seg: SegmentRow): FileLocator {
-  const { sheetNo: _n, ...loc } = locOf(seg, file.kind);
+  const place = placeOf(seg);
+  const none = { fileId: file.id, fileRevision: file.sha256, kind: NO_PLACE_KIND[file.kind] };
+  if (!place) return none;
+  const { sheetNo: _n, ...loc } = place;
   void _n;
-  return (
-    valid({ ...loc, fileId: file.id, fileRevision: file.sha256 }) ?? {
-      fileId: file.id,
-      fileRevision: file.sha256,
-      kind: LocatorKind.safeParse(loc.kind).success ? loc.kind : NO_PLACE_KIND[file.kind],
-    }
-  );
+  return valid({ ...loc, fileId: file.id, fileRevision: file.sha256 }) ?? { ...none, kind: loc.kind };
 }
 
 /**
@@ -176,6 +190,9 @@ export function locate(
   start: number,
   end: number,
 ): FileLocator | undefined {
+  // No place (#297): the existing no-location path — no locator at all, nothing rebuilt from the marks.
+  const place = placeOf(seg);
+  if (!place) return undefined;
   const own = segmentLocator(file, seg);
   if (seg.approximate) return own.kind === "line" ? undefined : own;
   const base = { ...own } as Record<string, unknown>;
@@ -198,7 +215,7 @@ export function locate(
     base.charRange = [start, end];
   } else base.charRange = [start, end];
   // A piece of a split paragraph or row (review #120): its offsets are not the whole unit's — none claimed.
-  if (locOf(seg).split === true) delete base.charRange;
+  if (place.split === true) delete base.charRange;
   return valid(base) ?? own;
 }
 
@@ -401,7 +418,7 @@ export class FileTools {
         kind: f.kind,
         bytes: f.bytes,
         extract: this.describe(extract),
-        firstLocator: first ? forModel(segmentLocator(f, first), locOf(first).sheetNo).locator : null,
+        firstLocator: first ? forModel(segmentLocator(f, first), placeOf(first)?.sheetNo).locator : null,
       };
     });
     return clean({
@@ -475,9 +492,10 @@ export class FileTools {
     }
     const parts: Part[] = [];
     for (const seg of this.extracts.segments(f.id)) {
-      const loc = locOf(seg, f.kind);
-      if (wantSheet !== undefined && loc.sheetNo !== wantSheet) continue;
-      if (loc.kind === "line") {
+      // A unit of no place (`placeOf`) is read whole, of its file's kind of unit, with no number of its own.
+      const place = placeOf(seg);
+      if (wantSheet !== undefined && place?.sheetNo !== wantSheet) continue;
+      if ((place?.kind ?? NO_PLACE_KIND[f.kind]) === "line") {
         // A run of lines: each line on its own, those in the range only.
         const marks = marksOf(seg);
         if (!marks.length) {
@@ -508,9 +526,9 @@ export class FileTools {
           seq: seg.seq,
           sub: 0,
           locator: segmentLocator(f, seg),
-          sheetNo: loc.sheetNo,
+          sheetNo: place?.sheetNo,
           text: seg.text,
-          xlsx: f.kind === "xlsx" ? { seg, loc } : undefined,
+          xlsx: f.kind === "xlsx" && place ? { seg, loc: place } : undefined,
         });
     }
     // Resume after the cursor: earlier parts skipped, the cursor's part from its offset.
@@ -615,7 +633,7 @@ export class FileTools {
     const top = hits.slice(0, max).map((h) => {
       const [s, e] = sentenceAround(h.seg.text, h.at, h.at + h.len);
       const locator = locate(h.file, h.seg, s, e);
-      const sheetNo = locOf(h.seg).sheetNo;
+      const sheetNo = placeOf(h.seg)?.sheetNo;
       // An XLSX file's text and sheet names with their ⟦ ⟧ doubled, as file_read shows them (#329 C12).
       const xlsx = h.file.kind === "xlsx";
       const text = h.seg.text.slice(s, e);
@@ -767,7 +785,7 @@ function verifiedAt(
   where: FileLocator | undefined,
 ): VerifiedMatch {
   // The verified unit's own sheet number goes with the locator (the model's sheet id comes from it).
-  const sheetNo = locOf(seg).sheetNo;
+  const sheetNo = placeOf(seg)?.sheetNo;
   return {
     status: "verified",
     quote: m.quote,
@@ -791,7 +809,7 @@ export type UnitAddress = { locator: FileLocator; sheetNo?: number | undefined; 
 export function unitAddressOf(f: Pick<FileRow, "id" | "sha256" | "kind">, seg: SegmentRow): UnitAddress {
   return {
     locator: segmentLocator(f, seg),
-    sheetNo: locOf(seg).sheetNo,
+    sheetNo: placeOf(seg)?.sheetNo,
     lines: marksOf(seg).flatMap((m) => (typeof m[2].line === "number" ? [m[2].line] : [])),
   };
 }

@@ -134,21 +134,15 @@ const LOCATOR = "file_segments.locator";
 
 /**
  * #297: a run event's data as it is stored — `data`, the stored `before` masked by value, kept only with its structure
- * (`keptStructure`: its body text only, `StreamEvent`) and checked as JSON text (field by field); else a neutral empty
- * delta of its message (a replay shows nothing for it) — of no message when its id is what holds the value (PR #346
- * r2: never an id rewritten). Undefined: not even that is clean.
+ * (`keptStructure`: its body text only, `StreamEvent`) and checked as JSON text (field by field). Null: it cannot be —
+ * the event is left out (PR #346 r3, the user's decision: a replay goes on with the others; no stand-in event, which a
+ * page would apply and so change what it shows).
  */
-function eventAsStored(before: unknown, data: unknown, registry: KnownSecrets): string | undefined {
+function eventAsStored(before: unknown, data: unknown, registry: KnownSecrets): string | null {
   const spec = columnSpec("run_events.data");
-  if (keptStructure(before, data, spec)) {
-    const fin = scrubForJson(data, { registry, spec });
-    if (fin.ok) return JSON.stringify(fin.value);
-  }
-  const neutral = (messageId: string) => JSON.stringify({ type: "delta", messageId, partIndex: 0, text: "" });
-  const id = (before as { messageId?: unknown } | null)?.messageId;
-  for (const n of [...(typeof id === "string" ? [neutral(id)] : []), neutral("")])
-    if (!jsonHolds(n, registry)) return n;
-  return undefined;
+  if (!keptStructure(before, data, spec)) return null;
+  const fin = scrubForJson(data, { registry, spec });
+  return fin.ok ? JSON.stringify(fin.value) : null;
 }
 
 /**
@@ -159,7 +153,7 @@ function eventAsStored(before: unknown, data: unknown, registry: KnownSecrets): 
  */
 function researchLost(
   sql: Db["$client"],
-  changes: readonly { rowid: number; set: Record<string, unknown> }[],
+  changes: readonly { rowid: number; set: Record<string, unknown>; before: Record<string, unknown> }[],
 ): string[] {
   const out: string[] = [];
   for (const { rowid, set } of changes) {
@@ -182,6 +176,71 @@ function researchLost(
       )
       .run(code, at, at, rowid, row.status);
     if (r.changes) out.push(row.id);
+  }
+  return out;
+}
+
+/**
+ * #297 (PR #346 r3): a file whose stored units this pass changed is read again — its extraction row's time moves on,
+ * the stamp of the extracts' read cache (files/extract.ts `scrubbedFile`): a unit read just before (with the value's
+ * registration already counted in the cache's stamp) is not served from memory as it was.
+ */
+function readAgain(sql: Db["$client"], fileId: string): void {
+  sql
+    .prepare("update file_extracts set updated_at = max(updated_at + 1, ?) where file_id = ?")
+    .run(Date.now(), fileId);
+}
+
+/** The research jobs a message's parts (JSON text) hold a card of. */
+function cardsOf(parts: unknown): Set<string> {
+  const out = new Set<string>();
+  if (typeof parts !== "string") return out;
+  try {
+    const v = JSON.parse(parts) as unknown;
+    if (Array.isArray(v))
+      for (const p of v as { type?: unknown; jobId?: unknown }[])
+        if (p?.type === "research" && typeof p.jobId === "string") out.add(p.jobId);
+  } catch {
+    // not JSON: no card
+  }
+  return out;
+}
+
+/**
+ * #297 (PR #346 r3): the research jobs whose card this pass replaced (a message's research part became a masked text
+ * part — a known value its job's id could not keep). Its approve and cancel are on that card: a job not ended yet ends
+ * failed in the same write, its version raised (`plan_failed` while planned or awaiting approval, `runtime_error`
+ * after); the engine is told after (`research.lost`). Their ids.
+ */
+function researchCardsLost(
+  sql: Db["$client"],
+  changes: readonly { rowid: number; set: Record<string, unknown>; before: Record<string, unknown> }[],
+): string[] {
+  const out: string[] = [];
+  for (const { set, before } of changes) {
+    if (!Object.hasOwn(set, "parts")) continue;
+    const now = cardsOf(set.parts);
+    for (const id of cardsOf(before.parts)) {
+      if (now.has(id)) continue;
+      const row = sql.prepare("select status from research_jobs where id = ?").get(id) as
+        { status: string } | undefined;
+      if (
+        !row ||
+        !["planning", "clarifying", "awaiting_approval", "researching", "writing"].includes(row.status)
+      )
+        continue;
+      const code = ["planning", "clarifying", "awaiting_approval"].includes(row.status)
+        ? "plan_failed"
+        : "runtime_error";
+      const at = Date.now();
+      const r = sql
+        .prepare(
+          `update research_jobs set status = 'failed', error_code = ?, ended_at = ?, updated_at = ?, version = version + 1
+           where id = ? and status = ?`,
+        )
+        .run(code, at, at, id, row.status);
+      if (r.changes) out.push(id);
+    }
   }
   return out;
 }
@@ -212,18 +271,11 @@ function neutralOf(kind: RescrubKind, column: string | undefined): string | null
 }
 
 /**
- * The neutral values a stored value may become, best first (PR #346 r2): a unit's locator keeps its kind (no place —
- * "위치 알 수 없음", still a locator its readers take) before the empty one; every other column has one.
+ * The neutral value a stored value may become (PR #346 r3, the user's decision: forms the readers already take — a
+ * unit's locator no place, `{}`, read as the existing no-location path by files/text.ts `placeOf`).
  */
-function neutralsOf(v: string, kind: RescrubKind, column: string | undefined): (string | null)[] {
-  if (column !== LOCATOR) return [neutralOf(kind, column)];
-  let k: unknown;
-  try {
-    k = (JSON.parse(v) as { kind?: unknown } | null)?.kind;
-  } catch {
-    k = undefined;
-  }
-  return [...(typeof k === "string" ? [JSON.stringify({ kind: k })] : []), neutralOf(kind, column)];
+function neutralsOf(_v: string, kind: RescrubKind, column: string | undefined): (string | null)[] {
+  return [neutralOf(kind, column)];
 }
 
 /** Whether a value as it is stored still holds a known value (the final string — #297). */
@@ -542,7 +594,10 @@ export class StoredRescrub {
                 .run(locatorOf(i), file_id, r.seq);
               changed = true;
             });
-            if (changed) markPending(sql);
+            if (changed) {
+              readAgain(sql, file_id);
+              markPending(sql);
+            }
           })();
           if (changed) this.dirty = true;
           continue;
@@ -578,6 +633,7 @@ export class StoredRescrub {
           });
           // The viewer's check hashes over the old text go with it (#24, review #123 2차).
           if (changed) forgetCitedTextHashes(sql, file_id, this.registry);
+          if (changed) readAgain(sql, file_id);
           // Like every masked row (review #111): the old text may still be in WAL frames and old pages until a
           // TRUNCATE checkpoint — recorded in the same transaction, so a restart resumes the clean-up.
           if (changed) markPending(sql);
@@ -726,7 +782,8 @@ export class StoredRescrub {
           .prepare(`select rowid as _rowid, ${cols} from "${t.table}" where rowid > ? order by rowid limit ?`)
           .all(after, CHUNK) as Record<string, unknown>[];
         if (!rows.length) break;
-        const changes: { rowid: number; set: Record<string, unknown> }[] = [];
+        const changes: { rowid: number; set: Record<string, unknown>; before: Record<string, unknown> }[] =
+          [];
         for (const row of rows) {
           const set: Record<string, unknown> = {};
           for (const c of t.columns) {
@@ -742,6 +799,7 @@ export class StoredRescrub {
             changes.push({
               rowid: row._rowid as number,
               set: { ...set, ...(t.derived?.({ ...row, ...set }, sql) ?? {}) },
+              before: row,
             });
         }
         if (changes.length) this.dirty = true;
@@ -767,6 +825,7 @@ export class StoredRescrub {
             }
             for (const tr of triggers) sql.exec(tr.sql);
             if (t.table === "research_jobs") lost.push(...researchLost(sql, changes));
+            if (t.table === "messages") lost.push(...researchCardsLost(sql, changes));
             markPending(sql);
           })();
         if (lost.length) {
@@ -812,7 +871,8 @@ export class StoredRescrub {
           markPending(sql);
           for (const [k, e] of scrubbed.entries()) {
             const next = eventAsStored(events[k]!.data, e.data, this.registry);
-            if (next === undefined) unfixed++;
+            if (next === null)
+              sql.prepare(`delete from run_events where run_id = ? and seq = ?`).run(run_id, e.seq);
             else if (next !== e.raw)
               sql
                 .prepare(`update run_events set data = ? where run_id = ? and seq = ?`)

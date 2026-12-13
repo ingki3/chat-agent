@@ -353,6 +353,9 @@ export class RuntimeScheduleHandler implements ScheduleHandler {
               errorCode: SECRET_BLOCKED,
             });
             messageId = null;
+            // No "새 결과" for it (PR #346 r3): a mark of no message would be cleared by any page's ack — also one that
+            // comes after a newer result was marked. The owner is told by the notification.
+            shown = false;
           }
         }
         if (shown) conversations.markNewResult(conversationId, messageId);

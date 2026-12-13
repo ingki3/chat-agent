@@ -3281,3 +3281,48 @@ describe("#297: a plan, a checkpoint or a report that cannot be kept ends the jo
     ]);
   });
 });
+
+describe("#297: the research card's reference (PR #346 r3)", () => {
+  const registered = (v: string) => {
+    knownSecrets.add(v);
+    closers.push(() => knownSecrets.remove(v));
+  };
+
+  it("a card that could not keep its job's reference when made: no job, nothing written, the fixed code", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id).id;
+    // Only the card part's own structure holds it: the card would be stored as a masked text part.
+    registered('[{"type":"research","jobId":"');
+    const res = await t.api(t.f.cookies.owner, "POST", `/api/conversations/${c}/research`, {
+      text: "10월 반도체 수출을 깊이 조사해 줘",
+    });
+    expect([res.statusCode, res.json()]).toEqual([500, { error: "secret_blocked" }]);
+    expect(t.db.$client.prepare("select count(*) as n from research_jobs").get()).toEqual({ n: 0 });
+    expect(t.app.conversations!.messages(c, { limit: 10 })).toEqual([]);
+  });
+
+  it("a card a re-mask replaces while its job awaits approval: the job failed (plan_failed) in that write, its version up, the owner told", async () => {
+    const t = await start();
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    const before = t.app.research!.get(job.id)!;
+    // A value inside the job's id: the card's reference cannot keep it (an id is never masked in place).
+    registered(job.id.slice(0, 13));
+    await t.app.storedRescrub!.idle();
+    expect(t.app.conversations!.messageById(job.messageId)!.parts).toEqual([
+      { type: "text", text: "[숨김]" },
+    ]);
+    const after = t.app.research!.get(job.id)!;
+    expect([after.status, after.errorCode]).toEqual(["failed", "plan_failed"]);
+    expect(after.version).toBe(before.version + 1);
+    const approve = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(approve.statusCode).toBe(409);
+    await until(
+      () =>
+        t.db.$client
+          .prepare("select kind from notifications where user_id = ? and kind = 'research_failed'")
+          .all(t.f.users.owner.id).length === 1,
+      "the failure notice",
+    );
+  });
+});

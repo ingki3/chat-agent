@@ -1124,7 +1124,7 @@ describe("#297: a result that cannot be stored at all still ends the run (PR #34
     closers.push(() => releaseGate(gate));
     const turns = scripted((n) => (n === 1 ? [{ text: "처음 " }, { gate }, ...reply("끝")] : reply("둘째")));
     const t = await world({ script: turns.script });
-    const { run } = await runNow(t);
+    const { s, run } = await runNow(t);
     let conv = "";
     // The first attempt's partial answer stored (the run waits at its gate).
     await until(() => {
@@ -1142,6 +1142,17 @@ describe("#297: a result that cannot be stored at all still ends the run (PR #34
     // Both attempts' chat runs failed (their answers refused); the owner was told the schedule failed.
     expect(t.chatRuns(conv).map((r) => r.status)).toEqual(["failed", "failed"]);
     expect(t.notes(t.f!.users.owner.id).map((n) => n.kind)).toEqual(["schedule_failed"]);
+    // No "새 결과" for a result of no message (PR #346 r3): nothing an ack without a message could stand for.
+    expect(t.app.conversations!.get(conv)).toMatchObject({ newResultAt: null, newResultMessageId: null });
+    // The next result, a real one, is marked — and only its own ack clears it, never another's.
+    knownSecrets.remove(STRUCTURE);
+    const next = await runSaved(t, s.id);
+    expect(next.status).toBe("succeeded");
+    const marked = t.app.conversations!.get(conv)!;
+    expect(marked.newResultMessageId).toBe(next.result_ref);
+    expect(t.app.conversations!.clearNewResult(conv, "an-older-result")).toBe(false);
+    expect(t.app.conversations!.get(conv)!.newResultMessageId).toBe(next.result_ref);
+    expect(t.app.conversations!.clearNewResult(conv, next.result_ref!)).toBe(true);
   });
 
   it("in a new conversation after the full one (#340): the same — failed, saved without a message, notified, finished", async () => {

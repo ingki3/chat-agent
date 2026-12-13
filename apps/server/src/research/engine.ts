@@ -372,6 +372,10 @@ export class ResearchEngine {
           parts: [{ type: "research", jobId: id }],
           runtime: "claude-code",
         });
+        // #297 (PR #346 r3): the card must hold the job as it was asked — its approve and cancel are on it. Replaced by
+        // a masked part (a known value its id could not keep), the job is not made: all of it rolled back.
+        const stored = card.parts as MessagePart[];
+        if (!stored.some((p) => p.type === "research" && p.jobId === id)) throw new SecretBlocked();
         // The job reads the files of this question and the conversation's earlier ones (#211 decision 5).
         // Never a web picture's copy (#307): no text source (it is never extracted), so no input of the job either.
         const earlier = (files?.list(conv.id) ?? [])
