@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useId, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router";
 import {
   CITATION_MISSING_MARK,
@@ -7,6 +7,7 @@ import {
   type CitationNotePart,
   type FinanceNotePart,
 } from "@agentlee/shared";
+import { ThreadFollow } from "../chat/scroll.js";
 import { useFileViewHref } from "../files/context.js";
 import { CitationMarkers } from "./CitationMarker.js";
 import { segments, sourceLinkText, sourceSummary, sourceViews, type CitationView } from "./segments.js";
@@ -114,6 +115,8 @@ function DataSourceRow({ d }: { d: DataSourceView }) {
  */
 function MissingSummary({ count, markId }: { count: number; markId: string | undefined }) {
   const next = useRef(0);
+  // In a conversation's thread: the jump stops its following, so a reply still growing never pulls it back (#279).
+  const release = useContext(ThreadFollow);
   const text = citationMissingText(count);
   const ready = useSyncExternalStore(
     subscribeMarks,
@@ -131,6 +134,22 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
     if (!marks.length) return;
     const el = marks[next.current % marks.length]!;
     next.current = (next.current + 1) % marks.length;
+    // Made again on a thread drawn again (its conversation read again), until the user moves or sends: the answer by
+    // its message's id and the paragraph by its place in it — the marks' own id is drawn anew with the answer (#279).
+    const answer = el.closest<HTMLElement>('[data-testid="assistant"]');
+    const answerId = answer?.id;
+    const nth = answer ? [...answer.querySelectorAll("[data-cite-missing]")].indexOf(el) : -1;
+    release?.(
+      answerId && nth >= 0
+        ? () => {
+            const again = document
+              .getElementById(answerId)
+              ?.querySelectorAll<HTMLElement>("[data-cite-missing]")[nth];
+            again?.scrollIntoView({ block: "center" });
+            return !!again;
+          }
+        : undefined,
+    );
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.focus({ preventScroll: true });
   };
