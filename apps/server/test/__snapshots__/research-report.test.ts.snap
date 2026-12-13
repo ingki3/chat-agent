@@ -277,11 +277,11 @@ exports[`cleanReport: the review corpus (#212) > cleans all 23 inputs as approve
 
 exports[`the step prompts (versioned like the system instructions) > has every prompt with its header, numbers filled in 1`] = `
 {
-  "outline": "outline@1",
+  "outline": "outline@2",
   "plan": "plan@2",
   "reflect": "reflect@3",
   "subagent": "subagent@5",
-  "writer": "writer@5",
+  "writer": "writer@6",
 }
 `;
 

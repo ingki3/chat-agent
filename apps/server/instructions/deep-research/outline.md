@@ -1,6 +1,6 @@
 ---
 id: outline
-version: 1
+version: 2
 ---
 # 깊이 조사: 보고서 개요 (리드)
 

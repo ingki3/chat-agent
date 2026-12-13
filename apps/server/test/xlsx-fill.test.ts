@@ -1403,7 +1403,8 @@ describe("C9 · C12 · what the model is told and what it reads", () => {
     const ws = wb.addWorksheet("반");
     ws.getCell("A1").value = "이름";
     ws.getCell("F1").value = "상태";
-    // Blanks shift the positions: by position, row 3's 완료 would look like column E, row 4's 대기 like column F.
+    // Blanks are left out of a row, so the order of its values cannot tell their columns: row 2's 완료 is its
+    // 3rd value, row 3's its 2nd. Only the addresses pick rows 2, 3 and 6 — row 4's 완료 is in G, row 5's F is 대기.
     const rows: [number, Record<string, string>][] = [
       [2, { A: "김민준", B: "1", F: "완료" }],
       [3, { A: "이서연", F: "완료" }],

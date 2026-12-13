@@ -1,6 +1,6 @@
 ---
 id: writer
-version: 5
+version: 6
 ---
 # 깊이 조사: 보고서 작성
 
