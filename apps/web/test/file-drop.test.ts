@@ -6,10 +6,12 @@ import {
   claim,
   decide,
   modalOpen,
+  newDrag,
   ownDragType,
   splitDrop,
   type Cover,
   type DropRegistry,
+  type DropSurroundings,
   type Dropped,
 } from "../src/chat/file-drop.js";
 
@@ -235,7 +237,7 @@ function setup(state: { blocked?: boolean; target?: boolean } = {}) {
   const taken: Dropped[] = [];
   let notices = 0;
   const s = { blocked: false, target: true, ...state };
-  const stop = bindFileDrop({
+  const surroundings: DropSurroundings = {
     win,
     timer,
     own: OWN,
@@ -243,7 +245,14 @@ function setup(state: { blocked?: boolean; target?: boolean } = {}) {
     target: () => (s.target ? (d: Dropped) => void taken.push(d) : null),
     cover: (c) => void covers.push(c),
     notice: () => void notices++,
-  });
+  };
+  // The drag so far belongs to the page's cover: listeners put on again take it over (review 3).
+  const drag = newDrag();
+  let stop = bindFileDrop(surroundings, drag);
+  const again = () => {
+    stop();
+    stop = bindFileDrop(surroundings, drag);
+  };
   const fire = (type: string, target: object, dt: FakeTransfer): FakeEvent => {
     const e: FakeEvent = {
       type,
@@ -265,7 +274,8 @@ function setup(state: { blocked?: boolean; target?: boolean } = {}) {
     taken,
     notices: () => notices,
     s,
-    stop,
+    stop: () => stop(),
+    again,
     count,
     captures,
     timers: () => timers.size,
@@ -423,17 +433,43 @@ describe("bindFileDrop", () => {
     expect(t.covers).toEqual(["attach", "off", "attach", "off"]);
   });
 
-  it("letting go takes its cover down: listeners put on again in the middle of a drag never leave one up (review 2)", () => {
+  it("listeners put on again in the middle of a drag take it over: the cover stays until the drag leaves (reviews 2·3)", () => {
     const t = setup();
+    const thread = el("thread");
     const dt = transfer(["Files"]);
-    t.fire("dragenter", el("thread"), dt);
+    t.fire("dragenter", thread, dt);
+    t.again();
+    // Up as before, one set of listeners, its watch started afresh.
     expect(t.covers).toEqual(["attach"]);
-    t.stop();
+    expect(t.count()).toBe(6);
+    expect(t.timers()).toBe(1);
+    // Leaving the window from where it came in: taken down — never left up.
+    t.fire("dragleave", thread, dt);
     expect(t.covers).toEqual(["attach", "off"]);
     expect(t.timers()).toBe(0);
-    // Nothing shown: letting go says nothing.
+  });
+
+  it(`listeners put on again start the watch afresh: ${WATCH_MS} ms without dragover still takes the cover down (review 3)`, () => {
+    const t = setup();
+    t.fire("dragenter", el("thread"), transfer(["Files"]));
+    t.advance(WATCH_MS - 1);
+    t.again();
+    t.advance(WATCH_MS - 1);
+    expect(t.covers).toEqual(["attach"]);
+    t.advance(1);
+    expect(t.covers).toEqual(["attach", "off"]);
+  });
+
+  it("stopping for good (the page's cover gone with them) leaves no watch running", () => {
+    const t = setup();
+    t.fire("dragenter", el("thread"), transfer(["Files"]));
+    t.stop();
+    expect(t.count()).toBe(0);
+    expect(t.timers()).toBe(0);
+    // Nothing shown and nothing entered: put on again, they start no watch.
     const quiet = setup();
-    quiet.stop();
+    quiet.again();
+    expect(quiet.timers()).toBe(0);
     expect(quiet.covers).toEqual([]);
   });
 

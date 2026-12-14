@@ -5,8 +5,10 @@ import {
   browserTimer,
   claim,
   modalOpen,
+  newDrag,
   ownDragType,
   type Cover,
+  type DragState,
   type DropRegistry,
   type DropTake,
 } from "./file-drop.js";
@@ -47,19 +49,24 @@ export function FileDropLayer({ registry }: { registry: DropRegistry }) {
   const [cover, setCover] = useState<Cover>("off");
   // Each drop on a screen without a composer (a new number): the notice shows for NOTICE_MS from the last one.
   const [notice, setNotice] = useState<number | null>(null);
+  // The drag in progress, this cover's: listeners put on again (StrictMode, a change of what they read) carry it on.
+  const drag = useRef<DragState | null>(null);
   // On the window from the commit that shows the shell to the one that takes it away, like the composers' claims: a
   // file dropped on the first screen at once is never left to the browser.
   useLayoutEffect(
     () =>
-      bindFileDrop({
-        win: window,
-        timer: browserTimer,
-        own: OWN,
-        blocked: () => outbox.locked || modalOpen(document),
-        target: () => registry.current?.take ?? null,
-        cover: setCover,
-        notice: () => setNotice((n) => (n ?? 0) + 1),
-      }),
+      bindFileDrop(
+        {
+          win: window,
+          timer: browserTimer,
+          own: OWN,
+          blocked: () => outbox.locked || modalOpen(document),
+          target: () => registry.current?.take ?? null,
+          cover: setCover,
+          notice: () => setNotice((n) => (n ?? 0) + 1),
+        },
+        (drag.current ??= newDrag()),
+      ),
     [outbox, registry],
   );
   useEffect(() => {

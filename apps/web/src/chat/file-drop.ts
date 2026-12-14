@@ -123,18 +123,26 @@ export type DropSurroundings = {
 export const WATCH_MS = 1000;
 
 /**
+ * A drag over the page as far as it got: the elements it entered and has not left, and the cover shown for it. It
+ * belongs to the cover (one per page), not to a set of listeners (#361 review 3): listeners put on again — StrictMode's
+ * second run of the effects, a change of what they read — carry it on, their watch started afresh. Only the drag
+ * ends it: its leave out of the window, its drop or end, or the watch.
+ */
+export type DragState = { inside: Set<EventTarget>; shown: Cover };
+export const newDrag = (): DragState => ({ inside: new Set(), shown: "off" });
+
+/**
  * Listens on the window (capture: before anything on the page) and returns the function that stops. The drag is over
  * the page while some element it entered has not been left — `dragenter` of the next element comes before
  * `dragleave` of the last one — so leaving the window is seen whatever element it leaves from, the first one it
- * entered (the cover not drawn yet) or the cover.
+ * entered (the cover not drawn yet) or the cover. `drag`: the drag so far, when these listeners take over from others.
  */
-export function bindFileDrop(s: DropSurroundings): () => void {
-  const inside = new Set<EventTarget>();
-  let shown: Cover = "off";
+export function bindFileDrop(s: DropSurroundings, drag: DragState = newDrag()): () => void {
+  const { inside } = drag;
   let watch: unknown = null;
   const show = (c: Cover) => {
-    if (c === shown) return;
-    shown = c;
+    if (c === drag.shown) return;
+    drag.shown = c;
     s.cover(c);
   };
   const stopWatch = () => {
@@ -216,12 +224,13 @@ export function bindFileDrop(s: DropSurroundings): () => void {
     ["drop", onDrop],
     ["dragend", onEnd],
   ];
+  // Taking over a drag already shown: its watch starts again here (the last listeners' stopped with them).
+  if (drag.shown !== "off") arm();
   for (const [type, fn] of on) s.win.addEventListener(type, fn, true);
   return () => {
     for (const [type, fn] of on) s.win.removeEventListener(type, fn, true);
-    // The cover goes with these listeners (#361 review 2): ones put on again — what they read changed, or StrictMode's
-    // second run — start with nothing entered, so a cover left up here would never be taken down. A drag still over
-    // the page shows it again with its next `dragover`.
-    hide();
+    // The drag goes on with the listeners put on next, cover and all (review 3) — or ends with the page's cover,
+    // gone with it. Only the watch stops here.
+    stopWatch();
   };
 }

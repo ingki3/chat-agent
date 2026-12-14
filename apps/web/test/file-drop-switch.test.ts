@@ -138,4 +138,21 @@ describe("the listeners' life (#361 review 2)", () => {
     await page.caughtUp();
     expect(shownWith("drop-layer").length, "covers in the page").toBe(0);
   });
+
+  it("StrictMode: a drag in before the listeners are put on again stays covered until it leaves (review 3)", async () => {
+    open(true);
+    current = "A";
+    const entered = new Promise<boolean>((resolve) =>
+      onShown.set("A", () => resolve(fire(page.win, "dragenter"))),
+    );
+    const ran = page.caughtUp();
+    expect(await entered, "enter taken").toBe(true);
+    await ran;
+    // The listeners put on again since — no dragover, no leave: the drag is still over the page.
+    await page.caughtUp();
+    expect(shownWith("drop-layer").length, "covers before the leave").toBe(1);
+    fire(page.win, "dragleave");
+    await page.caughtUp();
+    expect(shownWith("drop-layer").length, "covers after the leave").toBe(0);
+  });
 });
