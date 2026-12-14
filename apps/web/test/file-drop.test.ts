@@ -43,19 +43,67 @@ describe("decide", () => {
 });
 
 describe("modalOpen (supplement ①)", () => {
-  const doc = (els: string[]) => ({
-    querySelectorAll: (() =>
-      els.map((sel) => ({ matches: (s: string) => s === sel }))) as unknown as Document["querySelectorAll"],
+  /** An element as the page has it: its tag, classes and attributes. */
+  type El = { tag: string; cls?: string[]; attrs?: Record<string, string> };
+  /**
+   * Whether `el` matches `selector` — compound selectors (`tag`, `.class`, `[attr]`, `[attr="value"]`) joined by
+   * commas, all the check uses. Any other selector throws: a change of the check's selectors is read, never passed by.
+   */
+  const matches = (el: El, selector: string) =>
+    selector.split(",").some((part) => {
+      const m = /^([a-z]+)?((?:\.[\w-]+|\[[\w-]+(?:="[^"]*")?\])*)$/.exec(part.trim());
+      if (!m || !part.trim()) throw new Error(`a selector this fake does not read: ${part.trim()}`);
+      if (m[1] && m[1] !== el.tag) return false;
+      for (const [, cls, attr, value] of m[2]!.matchAll(/\.([\w-]+)|\[([\w-]+)(?:="([^"]*)")?\]/g)) {
+        if (cls && !el.cls?.includes(cls)) return false;
+        if (attr) {
+          const has = el.attrs?.[attr];
+          if (has === undefined || (value !== undefined && has !== value)) return false;
+        }
+      }
+      return true;
+    });
+  /** A document of these elements: `querySelectorAll` answers by the selector it is given. */
+  const doc = (els: El[]) => ({
+    querySelectorAll: ((selector: string) =>
+      els
+        .filter((el) => matches(el, selector))
+        .map((el) => ({
+          matches: (s: string) => matches(el, s),
+        }))) as unknown as Document["querySelectorAll"],
+  });
+  // As the app draws them (ReferencesExport.tsx, MermaidBlock.tsx, App.tsx, Sidebar.tsx).
+  const references: El = { tag: "dialog", cls: ["refs-dialog"], attrs: { open: "" } };
+  const closedDialog: El = { tag: "dialog", cls: ["refs-dialog"] };
+  const zoom: El = { tag: "div", cls: ["mmd-zoom"], attrs: { role: "dialog", "aria-modal": "true" } };
+  const lock: El = { tag: "div", cls: ["auth-lock"], attrs: { role: "alertdialog", "aria-modal": "true" } };
+  const openDrawer: El = {
+    tag: "aside",
+    cls: ["side", "drawer-open"],
+    attrs: { role: "dialog", "aria-modal": "true" },
+  };
+  const sidebar: El = { tag: "aside", cls: ["side"] };
+  const notModal: El = { tag: "div", attrs: { role: "dialog", "aria-modal": "false" } };
+
+  it("the fake reads selectors as a browser does", () => {
+    expect(matches(zoom, '[aria-modal="true"]')).toBe(true);
+    expect(matches(notModal, '[aria-modal="true"]')).toBe(false);
+    expect(matches(closedDialog, "dialog[open]")).toBe(false);
+    expect(matches(openDrawer, "aside.side")).toBe(true);
+    expect(matches(zoom, "aside.side")).toBe(false);
+    expect(() => matches(zoom, "main > div")).toThrow();
   });
   it("an open dialog or an aria-modal window (diagram zoom, sign-in lock) covers the screens", () => {
     expect(modalOpen(doc([]))).toBe(false);
-    expect(modalOpen(doc(["dialog"]))).toBe(true);
-    expect(modalOpen(doc(["div.mmd-zoom"]))).toBe(true);
-    expect(modalOpen(doc(["div.auth-lock"]))).toBe(true);
+    expect(modalOpen(doc([sidebar, notModal, closedDialog]))).toBe(false);
+    expect(modalOpen(doc([references]))).toBe(true);
+    expect(modalOpen(doc([zoom]))).toBe(true);
+    expect(modalOpen(doc([lock]))).toBe(true);
   });
   it("the narrow screen's open sidebar drawer does not — a drop on it attaches", () => {
-    expect(modalOpen(doc(["aside.side"]))).toBe(false);
-    expect(modalOpen(doc(["aside.side", "dialog"]))).toBe(true);
+    expect(modalOpen(doc([openDrawer]))).toBe(false);
+    expect(modalOpen(doc([openDrawer, references]))).toBe(true);
+    expect(modalOpen(doc([openDrawer, zoom]))).toBe(true);
   });
 });
 

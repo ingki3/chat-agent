@@ -2,14 +2,18 @@ import crypto from "node:crypto";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { ADMIN, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 import {
+  armSwitchDrop,
   countAfter,
+  coverAfterLeave,
   dataTransfer,
   dropLog,
   dropOn,
   fileCount,
   filesTransfer,
   fire,
+  inAndOut,
   lastAt,
+  lateLeave,
   pageNow,
   runCommand,
   tag,
@@ -123,6 +127,33 @@ test("C1 — a file dropped anywhere on the conversation screen attaches once, t
   expect(await fileCount(page.request, c.id)).toBe(places.length);
 });
 
+test("C1 — right after a switch to another conversation, a drop goes to the conversation now on screen (review 1)", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const who = await newMember(browser, baseURL!, "drop-switch-conv");
+  await signIn(page, baseURL!, who);
+  const b = await newConversation(page.request, baseURL!, `옮겨 간 대화 ${tag()}`);
+  const a = await newConversation(page.request, baseURL!, `떠난 대화 ${tag()}`);
+  await page.goto(`/c/${a.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(a.title);
+  if (isMobile) await openDrawer(page);
+  // The sidebar's link: a switch inside the page (the router's transition), the drop the moment B is in the page.
+  const landed = await armSwitchDrop(page, "옮긴뒤-놓기.txt", "new composer");
+  await page.getByTestId("sidebar").getByTestId("conv").filter({ hasText: b.title }).click();
+  expect(await landed()).toEqual({ path: `/c/${b.id}`, prevented: true });
+  await expect(page.locator(".topbar .title")).toHaveText(b.title);
+  // Soft: a run where the conversation left takes the drop records where the file went.
+  await expect.soft(chips(page), "chips on screen (B)").toHaveCount(1, { timeout: 2_000 });
+  await expect.soft(chips(page).first(), "the chip").toContainText("옮긴뒤-놓기.txt", { timeout: 2_000 });
+  await expect.soft
+    .poll(() => fileCount(page.request, b.id), { message: "files of B (on screen)", timeout: 3_000 })
+    .toBe(1);
+  expect.soft(await fileCount(page.request, a.id), "files of A (left)").toBe(0);
+});
+
 for (const place of ["guide", "sidebar", "composer"] as const)
   test(`C2 — new conversation screen: a file dropped on the ${place} makes the conversation and goes with the first message`, async ({
     page,
@@ -183,19 +214,18 @@ for (const where of ["conversation", "new conversation"] as const)
     const cover = page.getByTestId("drop-layer");
     const dt = await filesTransfer(page, [{ name: "덮개.txt", text: "덮개 시험" }]);
 
-    // (a1) In on an element and out of the window from that same element — through nothing else, before the cover
-    // is even drawn (both events in one go) …
+    // (a1) In on an element and out of the window from that same element — through nothing else — before the cover
+    // is painted: both events in one go (nothing drawn between them), then the leave the moment the cover is put in
+    // the page. Timed in the page as fired: if it showed, it is gone within 0.1 s of the leave, and not back after it.
+    for (const how of ["one go", "as drawn"] as const) {
+      const { entered, left, drawn } = await inAndOut(target, dt, how);
+      expect(drawn, `a1 ${how}: the leave came as the cover was drawn`).toBe(how === "as drawn");
+      await page.waitForTimeout(500);
+      expect(coverAfterLeave(await dropLog(page), entered, left), `a1 ${how}`).toEqual([]);
+      await expect(cover).toHaveCount(0);
+    }
+    // … and once it is painted.
     let since = await pageNow(page);
-    await target.evaluate((el, d) => {
-      for (const type of ["dragenter", "dragleave"])
-        el.dispatchEvent(new DragEvent(type, { dataTransfer: d, bubbles: true, cancelable: true }));
-    }, dt);
-    await page.waitForTimeout(150);
-    let log = await dropLog(page);
-    expect(countAfter(log, "note:on", since), "a1 before drawn: on").toBe(countAfter(log, "note:off", since));
-    await expect(page.getByText(COVER)).toHaveCount(0);
-    // … and once it is drawn.
-    since = await pageNow(page);
     await fire(target, "dragenter", dt);
     const enter = lastAt(await dropLog(page), "fire:dragenter")!;
     const on = await waitFor(page, "note:on", since);
@@ -206,6 +236,8 @@ for (const where of ["conversation", "new conversation"] as const)
     const left = lastAt(await dropLog(page), "fire:dragleave")!;
     const off = await waitFor(page, "note:off", left);
     expect(off - left, "a1: gone within 0.1 s").toBeLessThanOrEqual(100);
+    await page.waitForTimeout(500);
+    expect(coverAfterLeave(await dropLog(page), enter, left), "a1 painted").toEqual([]);
 
     // (a2) In on the element, onto the cover (as a browser goes once it is drawn), out of the window from the cover.
     since = await pageNow(page);
@@ -219,6 +251,8 @@ for (const where of ["conversation", "new conversation"] as const)
     const leftCover = lastAt(await dropLog(page), "fire:dragleave")!;
     const off2 = await waitFor(page, "note:off", leftCover);
     expect(off2 - leftCover, "a2: gone within 0.1 s").toBeLessThanOrEqual(100);
+    await page.waitForTimeout(500);
+    expect(coverAfterLeave(await dropLog(page), since, leftCover), "a2").toEqual([]);
 
     // (b) In, then dropped: gone within 0.1 s, the file taken.
     since = await pageNow(page);
@@ -238,10 +272,35 @@ for (const where of ["conversation", "new conversation"] as const)
       for (const type of ["dragenter", "dragover", "dragleave"] as const) await fire(target, type, tdt);
     }
     await page.waitForTimeout(200);
-    log = await dropLog(page);
+    const log = await dropLog(page);
     expect(countAfter(log, "note:on", since)).toBe(0);
     expect(countAfter(log, "layer:on", since)).toBe(0);
   });
+
+test("C3 (a1) check — a cover gone 130 ms after the leave fails it (a synthetic late hide)", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const who = await newMember(browser, baseURL!, "drop-c3-late");
+  await signIn(page, baseURL!, who);
+  await watchDropUi(page);
+  await lateLeave(page, 130);
+  const c = await newConversation(page.request, baseURL!, `늦은 덮개 ${tag()}`);
+  await page.goto(`/c/${c.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(c.title);
+  const dt = await filesTransfer(page, [{ name: "덮개.txt", text: "덮개 시험" }]);
+  for (const how of ["one go", "as drawn"] as const) {
+    const { entered, left, drawn } = await inAndOut(page.getByTestId("thread"), dt, how);
+    expect(drawn, `a1 ${how}: the leave came as the cover was drawn`).toBe(how === "as drawn");
+    await page.waitForTimeout(500);
+    const problems = coverAfterLeave(await dropLog(page), entered, left);
+    console.log(`C3 a1 ${how}, hidden 130 ms late: ${problems.join("; ")}`);
+    expect(problems, `a1 ${how}: the check fails`).toContainEqual(
+      expect.stringMatching(/^gone \d+ ms after leaving$/),
+    );
+  }
+});
 
 test("C4 — text, links and drags that start on the page attach nothing and keep the browser's default", async ({
   page,
@@ -357,6 +416,69 @@ for (const screen of SCREENS)
     await expect(chips(page)).toHaveCount(0);
     expect(countAfter(await dropLog(page), "note:on", since)).toBe(0);
   });
+
+test("C5 — right after a switch to a screen without a composer, a drop gives the notice — the conversation left takes nothing (review 1)", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  const who = await newMember(browser, baseURL!, "drop-switch-settings");
+  await signIn(page, baseURL!, who);
+  const c = await newConversation(page.request, baseURL!, `떠난 대화 ${tag()}`);
+  await page.goto(`/c/${c.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(c.title);
+  const uploads = countUploads(page);
+  if (isMobile) await openDrawer(page);
+  const landed = await armSwitchDrop(page, "설정에-놓기.txt", "no composer");
+  await page.getByTestId("sidebar").locator('a[href="/settings"]').click();
+  expect(await landed()).toEqual({ path: "/settings", prevented: true });
+  // Soft: a run where the conversation left takes the drop records each of these.
+  await expect.soft(page.getByTestId("drop-notice"), "the notice").toHaveText(NOTICE, { timeout: 2_000 });
+  await page.waitForTimeout(1_000);
+  expect.soft(uploads.n, "uploads").toBe(0);
+  expect.soft(await fileCount(page.request, c.id), "files of the conversation left").toBe(0);
+  await expect.soft(chips(page), "chips").toHaveCount(0);
+});
+
+test("C5 — the notice over the top bar takes no press: the button under it still works (narrow screen)", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  test.skip(!isMobile, "only a narrow screen's top bar has a button under the notice");
+  await useAccount(page, SON);
+  const c = await newConversation(page.request, baseURL!, `안내 아래 ${tag()}`);
+  const id = await upload(page.request, baseURL!, c.id, "아래.txt");
+  await page.goto(`/c/${c.id}/files/${id}`);
+  const back = page.getByTestId("file-view-back");
+  await expect(back).toBeVisible();
+  const r = await dropOn(
+    page.locator("main.main"),
+    await filesTransfer(page, [{ name: "엉뚱한곳.txt", text: "x" }]),
+  );
+  expect(r).toMatchObject({ over: false, drop: false });
+  const notice = page.getByTestId("drop-notice");
+  await expect(notice).toHaveText(NOTICE);
+  const n = (await notice.boundingBox())!;
+  const b = (await back.boundingBox())!;
+  // Where the notice lies over the file viewer's "← 대화로".
+  const x0 = Math.max(n.x, b.x);
+  const x1 = Math.min(n.x + n.width, b.x + b.width);
+  const y0 = Math.max(n.y, b.y);
+  const y1 = Math.min(n.y + n.height, b.y + b.height);
+  expect(Math.min(x1 - x0, y1 - y0), "the notice lies over the button").toBeGreaterThan(8);
+  const [x, y] = [(x0 + x1) / 2, (y0 + y1) / 2];
+  // A press there reaches the button under the notice, not the notice.
+  const hit = await page.evaluate(
+    ([x, y]) => document.elementFromPoint(x!, y!)?.closest('[data-testid="file-view-back"]') !== null,
+    [x, y],
+  );
+  expect(hit, "the button is what a press there reaches").toBe(true);
+  await expect(notice).toBeVisible();
+  await page.touchscreen.tap(x, y);
+  await expect(page).toHaveURL(new RegExp(`/c/${c.id}$`));
+});
 
 for (const cover of ["references dialog", "sign-in check"] as const)
   test(`C5 — the ${cover} open over the conversation: the drop is blocked only — no file, no notice`, async ({
