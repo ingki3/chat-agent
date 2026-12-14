@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { expect, test, type Locator, type Page, type Request } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { ADMIN, SON, csrf, newConversation, newMember, signIn, useAccount } from "./helpers.js";
 import {
   armSwitchDrop,
@@ -51,15 +51,27 @@ function countUploads(page: Page) {
   return seen;
 }
 
-/** Reads of the conversation's file list the page makes from now on: started, and ended (answered or not). */
-function listReads(page: Page, conversationId: string) {
-  const n = { started: 0, done: 0 };
-  const mine = (r: Request) =>
-    r.method() === "GET" && new URL(r.url()).pathname === `/api/conversations/${conversationId}/files`;
-  page.on("request", (r) => void (mine(r) && n.started++));
-  page.on("requestfinished", (r) => void (mine(r) && n.done++));
-  page.on("requestfailed", (r) => void (mine(r) && n.done++));
-  return n;
+/**
+ * The conversation's file traffic the page has from now on, as answered: the ids of its stored uploads (201), and
+ * each answer to a read of its list — whether it came back and the file ids it held.
+ */
+function fileTraffic(page: Page, conversationId: string) {
+  const seen = { uploaded: [] as string[], lists: [] as { ok: boolean; ids: string[] }[] };
+  const path = `/api/conversations/${conversationId}/files`;
+  page.on("response", (r) => {
+    if (new URL(r.url()).pathname !== path) return;
+    const method = r.request().method();
+    if (method === "POST" && r.status() === 201)
+      void r.json().then((f: { id: string }) => void seen.uploaded.push(f.id));
+    if (method !== "GET") return;
+    if (!r.ok()) return void seen.lists.push({ ok: false, ids: [] });
+    void r.json().then(
+      (body: { items: { id: string }[] }) =>
+        void seen.lists.push({ ok: true, ids: body.items.map((f) => f.id) }),
+      () => void seen.lists.push({ ok: false, ids: [] }),
+    );
+  });
+  return seen;
 }
 
 /** After a drop: exactly one more chip, `done`, named as the file — within 2 s of the drop. */
@@ -151,7 +163,7 @@ test("C1 — right after a switch to another conversation, a drop goes to the co
   await page.goto(`/c/${a.id}`);
   await expect(page.locator(".topbar .title")).toHaveText(a.title);
   if (isMobile) await openDrawer(page);
-  const reads = listReads(page, b.id);
+  const traffic = fileTraffic(page, b.id);
   // The sidebar's link: a switch inside the page (the router's transition), the drop the moment B is in the page.
   const landed = await armSwitchDrop(page, "옮긴뒤-놓기.txt", "new composer");
   await page.getByTestId("sidebar").getByTestId("conv").filter({ hasText: b.title }).click();
@@ -167,16 +179,23 @@ test("C1 — right after a switch to another conversation, a drop goes to the co
     .poll(() => fileCount(page.request, b.id), { message: "files of B (on screen)", timeout: 3_000 })
     .toBe(1);
   expect.soft(await fileCount(page.request, a.id), "files of A (left)").toBe(0);
-  // Once all is in — B's list read in the page after the upload, none on its way, what it brought drawn — still one
-  // chip (review 2: a list back before the upload's answer once made it two).
+  // Once the page has B's list back holding the uploaded file — a list answer that came back, not just one that
+  // ended — still one chip, done, as long as it is watched (review 2: a list back before the upload's answer once
+  // made it two; review 3: a failed read is no such list).
+  await expect.soft.poll(() => traffic.uploaded.length, { message: "B's upload stored" }).toBe(1);
+  const id = traffic.uploaded[0];
   await expect.soft
-    .poll(() => reads.started > 0 && reads.done === reads.started, { message: "B's list reads ended" })
+    .poll(() => traffic.lists.some((l) => l.ok && !!id && l.ids.includes(id)), {
+      message: "a list of B back with the file",
+    })
     .toBe(true);
-  await page.waitForTimeout(300);
-  await expect.soft(chips(page), "chips once all is in").toHaveCount(1, { timeout: 100 });
-  await expect
-    .soft(chips(page).and(page.locator('[data-status="done"]')), "done chips")
-    .toHaveCount(1, { timeout: 100 });
+  for (let i = 0; i < 10; i++) {
+    await page.waitForTimeout(50);
+    expect
+      .soft(await chips(page).count(), `chips once B's list holds the file (+${(i + 1) * 50} ms)`)
+      .toBe(1);
+    expect.soft(await chips(page).and(page.locator('[data-status="done"]')).count(), "done chips").toBe(1);
+  }
 });
 
 for (const place of ["guide", "sidebar", "composer"] as const)
