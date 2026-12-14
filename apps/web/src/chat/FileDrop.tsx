@@ -26,15 +26,20 @@ export const NOTICE_MS = 5000;
 /** This page's own drags carry this type (a new one per page load): never taken for files from outside. */
 const OWN = ownDragType(crypto.randomUUID().replace(/-/g, ""));
 
-/** Makes this composer the one a drop anywhere on the screen goes to, while it is mounted. */
+/**
+ * Makes this composer the one a drop anywhere on the screen goes to, exactly while it is on screen: claimed in the
+ * commit that shows it and let go in the commit that removes it (layout effects). Never in `useEffect` — React runs
+ * those in a later task, and a drop in between (right after a switch of screens) would reach the screen just left: the
+ * conversation left behind, or a screen without a composer taking a file (#361 review 1).
+ */
 export function useDropTarget(take: DropTake) {
   const reg = useContext(FileDropContext);
-  // The latest handler (its composer's state), set when the screen shows it.
+  // The latest handler (its composer's state), set in the same commit.
   const latest = useRef(take);
   useLayoutEffect(() => {
     latest.current = take;
   });
-  useEffect(() => (reg ? claim(reg, (d) => latest.current(d)) : undefined), [reg]);
+  useLayoutEffect(() => (reg ? claim(reg, (d) => latest.current(d)) : undefined), [reg]);
 }
 
 export function FileDropLayer({ registry }: { registry: DropRegistry }) {
@@ -42,7 +47,9 @@ export function FileDropLayer({ registry }: { registry: DropRegistry }) {
   const [cover, setCover] = useState<Cover>("off");
   // Each drop on a screen without a composer (a new number): the notice shows for NOTICE_MS from the last one.
   const [notice, setNotice] = useState<number | null>(null);
-  useEffect(
+  // On the window from the commit that shows the shell to the one that takes it away, like the composers' claims: a
+  // file dropped on the first screen at once is never left to the browser.
+  useLayoutEffect(
     () =>
       bindFileDrop({
         win: window,
