@@ -12,7 +12,7 @@ import {
 
 /**
  * SYNTHETIC finance data for the FakeRuntime mode and tests (#31) — never real prices. The 6-month comparison
- * ("AAPL, 005930 6개월 비교 차트") needs daily histories of a US and a Korean stock and the USD/KRW daily closes;
+ * ("AAPL, 005930 6개월 비교 차트") needs daily histories of a US and a Korean stock and the USD/KRW daily rates;
  * until real recordings exist (they wait on the user's network run, docs/ops.md §19.5) this answers the finance
  * tools' own URLs (Yahoo chart API, Naver price pages, quote and search) with deterministic random walks in the
  * shapes of the live APIs. `fixtureFinanceWorker` serves **only** these: any other URL fails as unreachable, so in the

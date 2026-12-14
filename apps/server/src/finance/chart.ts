@@ -16,7 +16,7 @@ import type { FinanceCode } from "./providers.js";
 
 /**
  * Finance table and chart from one data set (#31, PRD FR-7.5·7.6, 수용 기준 4). `finance_chart` fetches the prices
- * (or US financial figures) and, when Korean and US stocks are mixed, the USD/KRW daily closes through the finance
+ * (or US financial figures) and, when Korean and US stocks are mixed, the USD/KRW daily rates through the finance
  * tools; `buildFinanceArtifacts` then computes every figure **once** — converted closes, returns — and writes the
  * same numbers into the table rows and the chart series. The chart's end points therefore are table cells
  * (test: finance-chart.test.ts "chart end points = table values").
@@ -238,7 +238,10 @@ export async function fetchDataset(
 
 // ---- one computation for the table and the chart ----------------------------------------------------------
 
-/** The latest daily USD/KRW close on or before `date` (none before the first one: never extrapolated). */
+/**
+ * The latest daily USD/KRW row on or before `date` — a finished day's close, or for the last row the running day's
+ * value (장중, #324 review round 6) — none before the first one: never extrapolated.
+ */
 export function fxOn(fx: readonly FxRow[], date: string): FxRow | undefined {
   let found: FxRow | undefined;
   for (const r of fx) {
@@ -437,7 +440,7 @@ function buildPrices(
   if (ds.fx) {
     const last = ds.fx.at(-1)!;
     notes.push(
-      `환율: ${last.meta.source} USD/KRW 일별 종가 — 각 날짜의 종가를 그날(현지 날짜) 이하의 가장 최근 환율로 환산. 최근 환율 ${last.close} (${whenOf(last.meta)})`,
+      `환율: ${last.meta.source} USD/KRW 일별 환율 — 각 날짜의 값을 그날(현지 날짜) 이하의 가장 최근 환율로 환산. 최근 환율 ${last.close} (${whenOf(last.meta)})`,
     );
   }
   if (ds.kind === "compare") notes.push("수익률은 기간 첫 거래일 종가 대비(%)");

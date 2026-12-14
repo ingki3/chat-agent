@@ -505,7 +505,7 @@ const fxUsdKrw: ToolImpl = {
 };
 
 /**
- * USD/KRW daily closes (#31), newest first. Yahoo's FX bars are UTC days; a finished day's close is stamped at that
+ * USD/KRW daily rates (#31), newest first. Yahoo's FX bars are UTC days; a finished day's close is stamped at that
  * day's 17:00 New York (the FX day's end, `fxDayCloseStamp`), the latest bar with the quote's own stamp. Every stamp
  * says `market: "FX"`: the labels show KST, the row's `date` stays the bar's date (#324 — the conversion uses it).
  */

@@ -112,7 +112,7 @@ export const FINANCE_TOOLS: readonly FinanceToolInfo[] = [
     name: FX_USDKRW_TOOL,
     skill: "kr-stock-skill",
     hosts: YAHOO_CHART_HOSTS,
-    description: `USD/KRW exchange rate (Yahoo Finance) — only for comparing Korean and US stocks or converting to won. With range, also the daily closes (rows, newest first). ${NUMBERS} ${FX_DAYS}`,
+    description: `USD/KRW exchange rate (Yahoo Finance) — only for comparing Korean and US stocks or converting to won. With range, also the daily rates (rows, newest first: a finished day's close; the latest row can be an intraday value). ${NUMBERS} ${FX_DAYS}`,
     input: {
       range: z
         .enum(["1mo", "3mo", "6mo", "1y"])

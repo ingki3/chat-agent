@@ -177,7 +177,7 @@ describe("one data set → table and chart (#31)", () => {
       expect.stringMatching(/^005930: 네이버 증권 · 2026-05-1\d ~ 2026-11-13 15:30 KST 종가$/),
     ]);
     expect(b.chart.spec.notes?.[0]).toMatch(
-      /^환율: Yahoo Finance USD\/KRW 일별 종가 .* \(2026-11-13 종가 \(11-14 07:00 KST\)\)$/,
+      /^환율: Yahoo Finance USD\/KRW 일별 환율 .* \(2026-11-13 종가 \(11-14 07:00 KST\)\)$/,
     );
     // A finished day's rate names its own date — the date the conversion used, never after the row's (#324).
     for (const r of t.rows) {
@@ -207,6 +207,12 @@ describe("one data set → table and chart (#31)", () => {
       expect(r[col("USD/KRW")]).toBe(used?.close ?? null);
       if (used) expect(used.date <= String(r[col("날짜")])).toBe(true);
     }
+    // Review round 6: the memo calls the rows daily rates, not closes — the latest one here is 장중, with its label.
+    const when = last.meta.label.slice("Yahoo Finance · ".length);
+    expect(buildFinanceArtifacts(ds).chart.spec.notes?.[0]).toBe(
+      `환율: Yahoo Finance USD/KRW 일별 환율 — 각 날짜의 값을 그날(현지 날짜) 이하의 가장 최근 환율로 환산. 최근 환율 ${last.close} (${when})`,
+    );
+    expect(when).toMatch(/^2026-12-15 \d{2}:\d{2} KST 장중 \(지연\)$/);
   });
 
   it("#324 (C4): dates, rates, converted closes and returns are what they were before the rate's labels moved to KST", async () => {

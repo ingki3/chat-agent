@@ -96,6 +96,11 @@ describe("templates", () => {
     );
     expect(finance).toContain("휴장(뉴욕 시각 금 17:00 ~ 일 17:00) 동안에는 마지막 값이 종가다");
     expect(fx).not.toContain("a trade at or after the close confirms it");
+    // Review round 6: its rows are daily rates — a finished day's close, the latest row maybe intraday.
+    expect(fx).toContain(
+      "the daily rates (rows, newest first: a finished day's close; the latest row can be an intraday value)",
+    );
+    expect(fx).not.toContain("daily closes");
     // Both show the rate in KST with the FX day's date.
     expect(fx).toContain("'Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)'");
     expect(finance).toContain('"Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)"');
