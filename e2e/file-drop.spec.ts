@@ -307,13 +307,13 @@ const SCREENS: { name: string; open: (page: Page, baseURL: string) => Promise<Lo
     name: "artifact page",
     open: async (page, baseURL) => {
       const c = await newConversation(page.request, baseURL, `아티팩트 ${tag()}`);
-      await runCommand(page.request, baseURL, c.id, "/artifact markdown 놓기 메모\n# 메모");
+      await runCommand(page.request, baseURL, c.id, "/artifact html 놓기 메모\n<h1>메모</h1>");
       const list = (await (await page.request.get(`/api/conversations/${c.id}/artifacts`)).json()) as {
         items: { id: string }[];
       };
       await page.goto(`/a/${list.items[0]!.id}`);
-      await expect(page.getByTestId("artifact-frame")).toBeVisible();
-      // The body is a frame (a document of its own): the drop goes on the screen around it.
+      // An HTML artifact's body is a sandboxed frame — a document of its own: the drop goes on the screen around it.
+      await expect(page.getByTestId("artifact-frame")).toHaveAttribute("sandbox", "allow-scripts");
       return page.locator(".topbar");
     },
   },
