@@ -56,6 +56,7 @@ import {
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { knownSecrets } from "../src/secrets/known.js";
+import { messageText } from "../src/runtime/context.js";
 
 /**
  * 깊이 조사 (#211) end to end on the FakeRuntime (`fake-research.ts`): the plan card before any search, approval
@@ -3532,8 +3533,8 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     });
   /** A sentence of `n` characters once its marker is out: `n - 1` of `ch`, its citation, a period — and as shown. */
   const cited = (n: number, ch: string) => `${ch.repeat(n - 1)}[c].`;
-  /** As the stored message writes it: plain text, its periods escaped (`\\.` — these fixtures hold no other ASCII marks). */
-  const shown = (n: number, ch: string) => `${ch.repeat(n - 1)}\\.`;
+  /** As the card shows it: plain text, the marker out. */
+  const shown = (n: number, ch: string) => `${ch.repeat(n - 1)}.`;
   /** A job of the owner run to its report: the card message's text, the report, and where they are. */
   const done = async (t: Awaited<ReturnType<typeof start>>) => {
     const { conversationId, job } = await begin(t);
@@ -3543,11 +3544,24 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     const row = await statusIs(t.app, job.id, "done");
     const result = JSON.parse(row.result!) as { artifactId: string; citations: number; removed: number };
     const parts = t.app.conversations!.messageById(job.messageId)!.parts as MessagePart[];
+    // Round 4: the preview is a text part of its own marked `plain` (shown as written), right after the markdown
+    // line that leads it; the lines around it are markdown.
+    const texts = parts.filter((p): p is Extract<MessagePart, { type: "text" }> => p.type === "text");
+    const at = texts.findIndex((p) => p.plain);
+    expect(texts.filter((p) => p.plain).length).toBeLessThanOrEqual(1);
+    if (at >= 0) {
+      expect(at).toBe(1);
+      expect(texts[0]!.text.endsWith(`\n\n${LEAD}`)).toBe(true);
+    }
     return {
       conversationId,
       messageId: job.messageId,
+      parts,
       head: `**깊이 조사 보고서**를 만들었어요 — 하위 질문 2개, 보고서에 인용한 출처 ${result.citations}개, 확인하지 못해 뺀 문장 ${result.removed}개.`,
-      text: (parts[1] as { text: string }).text,
+      /** The card's text parts as the chat copies them (`textOf`: one blank line between parts). */
+      text: texts.map((p) => p.text).join("\n\n"),
+      /** The plain part (the preview), or "" when there is none. */
+      preview: at >= 0 ? texts[at]!.text : "",
       content: t.app.artifacts!.version(result.artifactId, 1)!.content,
     };
   };
@@ -3558,7 +3572,7 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     const t = await start({ script: writing(() => lengths.map((n, i) => cited(n, CHARS[i]!)).join(" ")) });
     const r = await done(t);
     const summary = lengths.map((n, i) => shown(n, CHARS[i]!)).join(" ");
-    expect(Array.from(summary.replaceAll("\\.", "."))).toHaveLength(1500);
+    expect(Array.from(summary)).toHaveLength(1500);
     expect(r.text).toBe(`${r.head}\n\n${LEAD}\n\n${summary}`);
   });
 
@@ -3581,7 +3595,7 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
       .slice(0, 6)
       .map((n, i) => shown(n, CHARS[i]!))
       .join(" ");
-    expect(Array.from(six.replaceAll("\\.", "."))).toHaveLength(1420);
+    expect(Array.from(six)).toHaveLength(1420);
     expect(r.text).toBe(`${r.head}\n\n${LEAD}\n\n${six}\n\n${MORE}`);
     for (const [i, n] of lengths.entries()) expect(r.content).toContain(`${CHARS[i]!.repeat(n - 1)}[1].`);
   });
@@ -3641,7 +3655,7 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     // (가)·(나): one kept in the first sentence (masked whole), one in the sentence the cut leaves out.
     summary = `${kept} ${"가".repeat(200)}[c]. ${gone} ${"나".repeat(1400)}[c].`;
     const a = await done(t);
-    expect(a.text).toBe(`${a.head}\n\n${LEAD}\n\n\\[숨김\\] ${"가".repeat(200)}\\.\n\n${MORE}`);
+    expect(a.text).toBe(`${a.head}\n\n${LEAD}\n\n[숨김] ${"가".repeat(200)}.\n\n${MORE}`);
     await clean(a, [kept, gone]);
     // (다): a value with a sentence end in it, where the cut would fall — masked whole before any cut.
     summary = `${"가".repeat(100)}[c] ${C}. ${D} ${"나".repeat(1500)}[c].`;
@@ -3651,12 +3665,12 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     // (라): a value whole only once the markers are out (`A[1]. B[1].`): the first sentence ends after A.
     summary = `${"가".repeat(100)}[c]. ${A}[c]. ${B}${"나".repeat(1500)}[c].`;
     const c = await done(t);
-    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(100)}\\.\n\n${MORE}`);
+    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(100)}.\n\n${MORE}`);
     await clean(c, [A, B]);
     // (마): a value whole only once the marks are gone (`X**Y**`): the plain text is masked again before the cut.
     summary = `${X}**${Y}**[c]. ${"나".repeat(1500)}[c].`;
     const e = await done(t);
-    expect(e.text).toBe(`${e.head}\n\n${LEAD}\n\n\\[숨김\\]\\.\n\n${MORE}`);
+    expect(e.text).toBe(`${e.head}\n\n${LEAD}\n\n[숨김].\n\n${MORE}`);
     await clean(e, [X, Y]);
   }, 20_000); // Three research runs end to end: over the default under a heavy machine load.
 
@@ -3672,12 +3686,63 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     ].join("\n\n");
     const d = await done(t);
     expect(d.text).toBe(
-      `${d.head}\n\n${LEAD}\n\n수출은 증가\\.\n\n수출 증가\\.\n\n수출 증가\\.\n\n수출이 늘었다\\. 수입도 늘었다\\.\n\n수출이 늘었다\\.`,
+      `${d.head}\n\n${LEAD}\n\n수출은 증가.\n수출 증가.\n수출 증가.\n수출이 늘었다. 수입도 늘었다.\n수출이 늘었다.`,
     );
     summary = `결과는[c] \` 완료. \` ${"나".repeat(1494)}[c].`;
     const f = await done(t);
-    expect(f.text).toBe(`${f.head}\n\n${LEAD}\n\n결과는 완료\\.\n\n${MORE}`);
+    expect(f.text).toBe(`${f.head}\n\n${LEAD}\n\n결과는 완료.\n\n${MORE}`);
   }, 15_000); // Two research runs end to end.
+
+  it("C6 · the preview is a text part marked plain: found by search, read by the runtime and sent as written (round 4)", async () => {
+    const preview =
+      "수출 증가율은 3.5%였어요. 도구는 Node.js예요. 가격은 1,234원이에요. 기준일은 2026-01-01이에요.";
+    const t = await start({ script: writing(() => preview.replaceAll("요.", "요[c].")) });
+    const r = await done(t);
+    expect(r.parts).toEqual([
+      expect.objectContaining({ type: "research" }),
+      { type: "text", text: `${r.head}\n\n${LEAD}` },
+      { type: "text", text: preview, plain: true },
+      expect.objectContaining({ type: "artifact_ref" }),
+    ]);
+    // Conversation search finds the card by what it shows (its words were in no other message or title).
+    for (const q of ["3.5%", "Node.js", "1,234원", "2026-01-01"]) {
+      const res = await t.api(t.f.cookies.owner, "GET", `/api/conversations?q=${encodeURIComponent(q)}`);
+      expect(res.statusCode, q).toBe(200);
+      const ids = (res.json() as { items: { id: string }[] }).items.map((c) => c.id);
+      expect(ids, q).toContain(r.conversationId);
+    }
+    // The runtime's context (later turns) reads it as written: no escapes.
+    const context = messageText(t.app.conversations!.messageById(r.messageId)!.parts as MessagePart[]);
+    expect(context).toContain(preview);
+    expect(context).not.toContain("\\");
+    // The API hands out the mark (the web draws the part as text; copying it gives it as written).
+    const api = await t.api(t.f.cookies.owner, "GET", `/api/conversations/${r.conversationId}/messages`);
+    const card = (api.json() as { items: { id: string; parts: MessagePart[] }[] }).items.find(
+      (m) => m.id === r.messageId,
+    );
+    expect(card?.parts).toContainEqual({ type: "text", text: preview, plain: true });
+  });
+
+  it("C1·C6 · review round 4's counterexamples M–P, as stored: a link GFM finds, code addresses, no-break spaces, CR", async () => {
+    let summary = "";
+    const t = await start({ script: writing(() => summary) });
+    summary = [
+      "수출은 www&#46;example.org 참고 **증가**[c].",
+      "출처는 `https://example.org` 입니다[c].",
+      "연락처는 `a@b.org` 입니다[c].",
+      "수출이 늘었다&nbsp;[c].",
+      "금액&#13;다음 줄[c].",
+    ].join("\n\n");
+    const m = await done(t);
+    expect(m.preview).toBe(
+      "수출은 www.example.org 참고 증가.\n출처는 https://example.org 입니다.\n연락처는 a@b.org 입니다.\n수출이 늘었다.\n금액\n다음 줄.",
+    );
+    expect(m.text).not.toContain(MORE);
+    // Exactly 1,500 characters once the no-break space before the marker is gone: whole, no notice.
+    summary = `${"가".repeat(1499)}&nbsp;[c].`;
+    const o = await done(t);
+    expect(o.text).toBe(`${o.head}\n\n${LEAD}\n\n${"가".repeat(1499)}.`);
+  }, 20_000); // Two research runs end to end.
 
   it("C2·C6 · review round 3's counterexamples G–L, as stored: plain text, nothing of the markdown left", async () => {
     let summary = "";
@@ -3691,14 +3756,14 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     ].join("\n\n");
     const g = await done(t);
     expect(g.text).toBe(
-      `${g.head}\n\n${LEAD}\n\n수출은 증가\\.\n\n수출 증가\\.\n\n수출 증가\\.\n\n수출은 🖼 그림 증가\\.\n\n수출이 늘었다\\.`,
+      `${g.head}\n\n${LEAD}\n\n수출은 증가.\n수출 증가.\n수출 증가.\n수출은 🖼 그림 증가.\n수출이 늘었다.`,
     );
     summary = `결과는[c] [완료&#46;](https://example.org) ${"나".repeat(1494)}[c].`;
     const k = await done(t);
-    expect(k.text).toBe(`${k.head}\n\n${LEAD}\n\n결과는 완료\\.\n\n${MORE}`);
+    expect(k.text).toBe(`${k.head}\n\n${LEAD}\n\n결과는 완료.\n\n${MORE}`);
     summary = `결과는[c] \`  완료.  \` ${"나".repeat(1494)}[c].`;
     const l = await done(t);
-    expect(l.text).toBe(`${l.head}\n\n${LEAD}\n\n결과는 완료\\.\n\n${MORE}`);
+    expect(l.text).toBe(`${l.head}\n\n${LEAD}\n\n결과는 완료.\n\n${MORE}`);
   }, 20_000); // Three research runs end to end.
 
   it("C2·C6 · review round 1's counterexamples A–C, as stored: code at a sentence end, a marker-only emphasis, a sub-heading", async () => {
@@ -3707,13 +3772,13 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     const long = `${"나".repeat(1494)}[c].`;
     summary = `결과는[c] \`완료.\` ${long}`;
     const a = await done(t);
-    expect(a.text).toBe(`${a.head}\n\n${LEAD}\n\n결과는 완료\\.\n\n${MORE}`);
+    expect(a.text).toBe(`${a.head}\n\n${LEAD}\n\n결과는 완료.\n\n${MORE}`);
     summary = `수출이 늘었다 **[c]**. ${long}`;
     const b = await done(t);
-    expect(b.text).toBe(`${b.head}\n\n${LEAD}\n\n수출이 늘었다\\.\n\n${MORE}`);
+    expect(b.text).toBe(`${b.head}\n\n${LEAD}\n\n수출이 늘었다.\n\n${MORE}`);
     summary = `${"가".repeat(1479)}[c].\n\n### 수출이 늘었다[c]. 수입도 계속해서 늘었다[c].\n\n본문은 이어져요[c].`;
     const c = await done(t);
-    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(1479)}\\.\n\n수출이 늘었다\\.\n\n${MORE}`);
+    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(1479)}.\n수출이 늘었다.\n\n${MORE}`);
   }, 20_000); // Three research runs end to end.
 });
 

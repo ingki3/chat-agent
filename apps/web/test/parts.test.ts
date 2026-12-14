@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { REDACTED, type PublicPart, type StreamEvent } from "@agentlee/shared";
-import { Parts, segments, summarize } from "../src/chat/Parts.js";
+import { Parts, segments, summarize, textOf } from "../src/chat/Parts.js";
 import { applyEvent, emptyLive } from "../src/chat/stream.js";
 
 const render = (parts: PublicPart[], streaming = false) =>
@@ -118,5 +118,47 @@ describe("Parts", () => {
     expect(html).toContain("여기부터");
     expect(html).toContain("Codex · gpt-6.1-sol");
     expect(html).toContain("앞부분은 요약해서 넘겼어요");
+  });
+});
+
+describe("a text part marked plain (#242 round 4 — a 깊이 조사 card's summary)", () => {
+  const text = [
+    "출처는 https://example.org 와 www.example.org, 연락처는 a@b.org 입니다.",
+    "*별* _밑줄_ `코드` <b>굵게</b> [링크](https://example.org) &amp; $x$",
+    "# 제목 같은 줄",
+    "1. 목록 같은 줄",
+  ].join("\n");
+  /** As React writes text: `&`, `<`, `>`, `"`, `'` escaped, line breaks as they are. */
+  const escaped = (t: string) =>
+    t
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#x27;");
+
+  it("is drawn as written — no link, mail link, emphasis, code, heading, list or HTML — its line breaks kept", async () => {
+    // The markdown renderer is a lazy chunk: drawn once (its loading starts), loaded, then drawn for real.
+    render([{ type: "text", text: "x" }]);
+    await import("../src/chat/Markdown.js");
+    await new Promise((r) => setTimeout(r, 0));
+    // The same text unmarked is markdown (the renderer is really there): links, a mail link, emphasis, a heading.
+    const md = render([{ type: "text", text }]);
+    expect(md).toContain('href="https://example.org"');
+    expect(md).toContain("mailto:a@b.org");
+    expect(md).toContain("<em>별</em>");
+    // Marked plain: one block of the text itself, in `.md.plain` (white-space: pre-wrap keeps its lines).
+    expect(render([{ type: "text", text, plain: true }])).toBe(
+      `<div class="md plain">${escaped(text)}</div>`,
+    );
+  });
+
+  it("is copied as written", () => {
+    expect(
+      textOf([
+        { type: "text", text: "**깊이 조사 보고서**를 만들었어요." },
+        { type: "text", text: "3.5% Node.js 1,234원 2026-01-01", plain: true },
+      ]),
+    ).toBe("**깊이 조사 보고서**를 만들었어요.\n\n3.5% Node.js 1,234원 2026-01-01");
   });
 });

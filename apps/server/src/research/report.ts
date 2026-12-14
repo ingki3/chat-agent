@@ -539,10 +539,12 @@ export function renderReport(r: ReportInput): string {
 /**
  * Markdown as the plain text a reader sees (#242, the card's summary): the words the screen shows, piece by piece
  * (`shownPieces` — a link's words, `🖼 …` for an image, a code span as it shows, a character reference as what it
- * stands for), without the citation markers the screen draws as chips (`shownTokens`, as `piecesMarkers` reads them —
- * never in a link or code), each taken with the spaces right before it. One line per block, list item and heading;
- * spaces run together and trimmed, empty lines dropped. `from`–`to`: only what that part of `markdown` shows — parsed
- * whole, so a reference written elsewhere in it still reads as it does there.
+ * stands for, a link GFM finds in decoded text), without the citation markers the screen draws as chips
+ * (`shownTokens`, as `piecesMarkers` reads them — never in a link or code), each taken with the spaces of any kind
+ * right before it (a line break stays). Line breaks of any kind made LF; one line per block, list item and heading;
+ * the spaces in a line (U+00A0 and the like too) run together and trimmed; empty lines dropped. `from`–`to`: only
+ * what that part of `markdown` shows — parsed whole, so a reference written elsewhere in it still reads as it does
+ * there.
  */
 export function plainText(markdown: string, from = 0, to = markdown.length): string {
   let text = "";
@@ -557,13 +559,14 @@ export function plainText(markdown: string, from = 0, to = markdown.length): str
   let out = "";
   let at = 0;
   for (const [a, b] of gone) {
-    out += text.slice(at, a).replace(/[ \t]+$/, "");
+    out += text.slice(at, a).replace(/[^\S\r\n]+$/, "");
     at = b;
   }
   out += text.slice(at);
   return out
+    .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((l) => l.replace(/[ \t]+/g, " ").trim())
+    .map((l) => l.replace(/[^\S\n]+/g, " ").trim())
     .filter(Boolean)
     .join("\n");
 }
@@ -581,17 +584,4 @@ export function previewOf(plain: string, limit: number): { text: string; cut: bo
     end = s.end;
   }
   return { text: plain.slice(0, end).trimEnd(), cut: true };
-}
-
-/**
- * Plain text as markdown that shows it as written (#242): every ASCII punctuation character escaped (CommonMark lets
- * any be) — no emphasis, link, code, list, heading, table or HTML can come of it — and each line a paragraph of its
- * own, so its line breaks stay on screen.
- */
-export function plainMarkdown(text: string): string {
-  return text
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => l.replace(/[!-/:-@[-`{-~]/g, "\\$&"))
-    .join("\n\n");
 }

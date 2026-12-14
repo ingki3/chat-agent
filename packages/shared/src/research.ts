@@ -50,7 +50,7 @@ export const RESEARCH_LIMITS = {
   clarifyChars: 1000,
   /**
    * The card message's preview of the report's "요약" section (#242): its first whole sentences within this many
-   * characters (code points of the markdown as written, markers taken out).
+   * characters — code points of the text a reader sees (no markdown, no citation markers; a line break is one).
    */
   summaryChars: 1500,
 } as const;

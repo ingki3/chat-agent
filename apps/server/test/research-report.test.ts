@@ -15,11 +15,10 @@ import {
   stepPrompt,
   writerTurn,
 } from "../src/research/prompts.js";
-import { RESEARCH_LIMITS } from "@agentlee/shared";
+import { MessagePart, RESEARCH_LIMITS } from "@agentlee/shared";
 import {
   cleanReport,
   isTopicLabel,
-  plainMarkdown,
   previewOf,
   renderReport,
   reportSourceKey,
@@ -33,6 +32,8 @@ import { MARKDOWN_STYLE, markdownHtml } from "../src/artifacts/markdown.js";
 import { KnownSecrets, scrubContent } from "../src/secrets/known.js";
 import { pickNotes, summaryOf } from "../src/research/engine.js";
 import { claimKeyOf, emptyState, restoreOutline, storeOutline } from "../src/research/store.js";
+import { projectPart } from "../src/shares/projection.js";
+import { remapParts } from "../src/shares/fork.js";
 
 /**
  * 깊이 조사's pure parts (#211): the removal of what has no verified citation (decision 4), the report around it, and
@@ -1076,14 +1077,6 @@ describe("cleanReport: the review corpus (#212)", () => {
 
 /** A sentence of `n` characters (code points): `n - 1` of `ch`, then a period. */
 const sentence = (n: number, ch = "가") => `${ch.repeat(n - 1)}.`;
-/** How micromark writes paragraphs of plain text: one `<p>` a line, `&`, `<`, `>`, `"` escaped. */
-const paragraphs = (lines: string[]) =>
-  lines
-    .map(
-      (l) =>
-        `<p>${l.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")}</p>`,
-    )
-    .join("\n");
 
 describe("the card's summary preview (#242): plain text, whole sentences within the limit", () => {
   const L = RESEARCH_LIMITS.summaryChars;
@@ -1145,23 +1138,6 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
     ).toBe("수출은 크게 늘었다.");
   });
 
-  it("C6 · plain text is written so the chat shows it as it is: ASCII punctuation escaped, one paragraph a line", () => {
-    const plain = [
-      "1. 순서 *별* _밑줄_ #해시 [링크](https://example.org) `코드` <b>굵게</b> a|b ~취소~ $x$ &amp; 2) 끝",
-      "> 인용 같은 줄",
-      "# 제목 같은 줄",
-      "- 목록 같은 줄",
-      "---",
-      "www.example.org https://example.org 메일 a@b.org",
-    ];
-    const md = plainMarkdown(plain.join("\n"));
-    expect(md.split("\n\n")).toHaveLength(plain.length);
-    expect(
-      md.startsWith("1\\. 순서 \\*별\\* \\_밑줄\\_ \\#해시 \\[링크\\]\\(https\\:\\/\\/example\\.org\\)"),
-    ).toBe(true);
-    expect(markdownHtml(md)).toBe(paragraphs(plain));
-  });
-
   it("C6 · a summary showing characters markdown would read (in code, escaped) keeps them as written", () => {
     const summary = [
       "`1. 순서` 그리고 \\*별\\* \\_밑줄\\_ \\#해시 \\[링크\\](주소) `` `코드` `` \\<b> a\\|b 끝[1].",
@@ -1177,12 +1153,20 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
       "- 목록 같은 줄이에요.",
       "2) 끝",
     ];
-    const plain = summaryOf(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`);
-    expect(plain).toBe(lines.join("\n"));
-    expect(markdownHtml(plainMarkdown(plain))).toBe(paragraphs(lines));
+    // As written: the stored text is this text itself, in a part marked `plain` (the web draws it as text).
+    expect(summaryOf(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`)).toBe(lines.join("\n"));
   });
 
-  it("C6 · review rounds 1–3's counterexamples (A–L) come out as plain text, nothing of their markdown left", () => {
+  it("C6 · a text part marked plain keeps its mark as stored, shared and forked", () => {
+    const part = { type: "text" as const, text: "3.5% https://example.org\n*별*", plain: true as const };
+    expect(MessagePart.parse(part)).toEqual(part);
+    expect(MessagePart.parse({ type: "text", text: "a" })).toEqual({ type: "text", text: "a" });
+    expect(projectPart(part)).toEqual(part);
+    const ids = { message: new Map(), file: new Map(), artifact: new Map(), source: new Map() };
+    expect(remapParts([part], ids)).toEqual([part]);
+  });
+
+  it("C6 · review rounds 1–4's counterexamples (A–P) come out as plain text, nothing of their markdown left", () => {
     const cites = new Map([cite(1)]);
     const long = `${"나".repeat(1494)}[1].`;
     const cases: [string, string, string[], boolean][] = [
@@ -1208,6 +1192,22 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
       ["J", "수출이 **[1]&#32;** 늘었다.", ["수출이 늘었다."], false],
       ["K", `결과는[1] [완료&#46;](https://example.org) ${long}`, ["결과는 완료."], true],
       ["L", `결과는[1] \`  완료.  \` ${long}`, ["결과는 완료."], true],
+      // Round 4: a link GFM finds in decoded text, with the text around it (M); an address or mail in code (N — the
+      // web shows the part as text); a no-break space before a marker (O), at the limit too; a line break written as
+      // a character reference (P, CR — and CRLF).
+      ["M", "수출은 www&#46;example.org 참고 **증가**[1].", ["수출은 www.example.org 참고 증가."], false],
+      ["N-1", "출처는 `https://example.org` 입니다[1].", ["출처는 https://example.org 입니다."], false],
+      ["N-2", "연락처는 `a@b.org` 입니다[1].", ["연락처는 a@b.org 입니다."], false],
+      ["O-1", "수출이 늘었다&nbsp;[1].", ["수출이 늘었다."], false],
+      ["O-2", `${"가".repeat(1499)}&nbsp;[1].`, [`${"가".repeat(1499)}.`], false],
+      [
+        "O-3",
+        "수출이&#x2003;늘었다&#x3000;[1]. 수입도&nbsp;&nbsp;늘었다[1].",
+        ["수출이 늘었다. 수입도 늘었다."],
+        false,
+      ],
+      ["P-1", "금액&#13;다음 줄[1].", ["금액", "다음 줄."], false],
+      ["P-2", "금액&#13;&#10;다음 줄[1].", ["금액", "다음 줄."], false],
     ];
     for (const [name, summary, lines, cut] of cases) {
       const preview = previewOf(
@@ -1215,7 +1215,6 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
         L,
       );
       expect(preview, name).toEqual({ text: lines.join("\n"), cut });
-      expect(markdownHtml(plainMarkdown(preview.text)), name).toBe(paragraphs(lines));
     }
   });
 });

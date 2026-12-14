@@ -64,7 +64,6 @@ import {
   codeSpan,
   oneLine,
   groupSources,
-  plainMarkdown,
   plainText,
   previewOf,
   renderReport,
@@ -1543,13 +1542,15 @@ export class ResearchEngine {
     });
     // #242: the summary as plain text — the body masked through the known secrets, its 요약 as the reader sees it, that
     // text masked again (markers or marks taken out can make a known value whole: `A[1]. B[1].`, `AB**CD**`), only
-    // then cut, and written so the chat shows it as it is.
+    // then cut. It is a text part of its own marked `plain` (shown as written — no markdown, links or HTML), between
+    // the markdown lines above and below it.
     const preview = previewOf(scrubKnown(summaryOf(scrubKnown(r.body))), this.limits.summaryChars);
-    const text = [
-      `**깊이 조사 보고서**를 만들었어요 — 하위 질문 ${state.questions.length}개, 보고서에 인용한 출처 ${r.sources.length}개, 확인하지 못해 뺀 문장 ${r.removed}개.${state.timedOut ? " 시간 상한(30분)으로 일부만 조사했어요." : ""}`,
-      ...(preview.text ? [`보고서 요약 (출처는 보고서에 있어요):\n\n${plainMarkdown(preview.text)}`] : []),
-      ...(preview.cut ? [SUMMARY_MORE_TEXT] : []),
-    ].join("\n\n");
+    const head = `**깊이 조사 보고서**를 만들었어요 — 하위 질문 ${state.questions.length}개, 보고서에 인용한 출처 ${r.sources.length}개, 확인하지 못해 뺀 문장 ${r.removed}개.${state.timedOut ? " 시간 상한(30분)으로 일부만 조사했어요." : ""}`;
+    const texts: MessagePart[] = [
+      { type: "text", text: preview.text ? `${head}\n\n보고서 요약 (출처는 보고서에 있어요):` : head },
+      ...(preview.text ? [{ type: "text" as const, text: preview.text, plain: true as const }] : []),
+      ...(preview.cut ? [{ type: "text" as const, text: SUMMARY_MORE_TEXT }] : []),
+    ];
     state.stage = "end";
     const runId = `research:${row.id}`;
     // One transaction (review 1): the report, its link to the card, the card's message and `done` — all or nothing. A
@@ -1575,7 +1576,7 @@ export class ResearchEngine {
         artifacts.linkMessage(made.artifact.id, row.messageId);
         const parts: MessagePart[] = [
           { type: "research", jobId: row.id },
-          { type: "text", text },
+          ...texts,
           { type: "artifact_ref", artifactId: made.artifact.id, version: made.version.version },
         ];
         const result = {
