@@ -43,7 +43,18 @@ type WatchSpec = {
   conv: string | null;
   /** For `click`: what is clicked. */
   selector: string | null;
+  /**
+   * A 🔬 깊이 조사 question (#344): the answer is its card — ① needs the card's whole message in view (its bottom edge,
+   * in the same frame as the distance), ② is each change of the card's stage (`data-status`), and the answer is over
+   * once that card is `done` with its report card in the same message (never its message's own `complete`, which it
+   * has from the start).
+   */
+  research: boolean;
 };
+
+/** A stage of a 🔬 card as seen: its `data-status`, when it first showed (ms after the reference moment) and how long
+ * until a frame within 0.5 s of it was ≤ 80 px from the bottom (null: none was). */
+export type Stage = { status: string; t: number; ok: number | null };
 
 type Watched = {
   t0: number | null;
@@ -58,6 +69,10 @@ type Watched = {
   unknown: { t: number; gap: number; bubbleIn: boolean; retryIn: boolean } | null;
   since: number | null;
   keyInPage: boolean;
+  research: boolean;
+  stages: Stage[];
+  /** The first frame from the reference moment with no "↓ 맨 아래로" (ms after it; null: none yet). */
+  jumpGone: number | null;
 };
 
 /**
@@ -101,7 +116,12 @@ export async function instrument(page: Page) {
       done2: number | null;
       frames: number;
       unknown: { t: number; gap: number; bubbleIn: boolean; retryIn: boolean } | null;
+      research: boolean;
+      stages: { status: string; t: number; ok: number | null }[];
+      jumpGone: number | null;
     };
+    /** A word of a message (`단어N` of the message with that id) and its line's top edge (px, the page) in a frame. */
+    type WordAt = { msg: string; n: number; top: number };
     type Frame = {
       t: number;
       gap: number;
@@ -115,12 +135,44 @@ export async function instrument(page: Page) {
       top: number;
       tbTop: number;
       msgs: [Element, number, number][] | null;
+      /** "↓ 맨 아래로" shown; the answer's whole message in view; a 🔬 card's stage and its report card. */
+      jump: boolean;
+      answerWhole: boolean;
+      status: string | null;
+      report: boolean;
+      /** Plain-text fallbacks in the thread (`.md.plain`); an answer at least partly in view. */
+      plain: number;
+      answersIn: boolean;
+      /** The element `window.__followTarget` names: its top edge (px, the page), and whether it is in the thread's view. */
+      targetTop: number | null;
+      targetIn: boolean;
+      /** A user's message whose text holds `window.__followText` is in the thread (its bubble on its way, or listed). */
+      textIn: boolean;
+      /**
+       * While a move's end is found in words: the first word at or below the thread's top edge in this frame, and where
+       * each word that was such a first word in an earlier frame of the move is in this one (keyed `msg n`).
+       */
+      wordAt: WordAt | null;
+      cands: Record<string, number> | null;
     };
     /** The thread at a moment: the time, its scroll position, the answer's last word shown, its top edge, its messages. */
-    type Kept = { t: number; top: number; word: number; tbTop: number; msgs: [Element, number, number][] };
+    type Kept = {
+      t: number;
+      top: number;
+      word: number;
+      tbTop: number;
+      msgs: [Element, number, number][];
+      wordAt: WordAt | null;
+      cands: Record<string, number>;
+      jump: boolean;
+    };
     type Place = {
       /** Armed: waiting for a move and its end; on: followed from where the move ended. */
       mode: "armed" | "on";
+      /** What the place is (#358): the message at the thread's top (#279) or the word there (its line). */
+      unit: "msg" | "word";
+      /** The word, when that is the unit (null: none found where the move ended — the place then reads Infinity). */
+      word: WordAt | null;
       /** How the move's input ends (see `instrument`). */
       ends: "held" | "scrolls";
       /** `scrolls`: the thread at the input's end, then each frame since, until the scroll came to rest (else null). */
@@ -135,10 +187,26 @@ export async function instrument(page: Page) {
       top: number;
       word0: number;
       startedAt: number;
-      /** Each counted frame since: the answer's last word shown, the place's distance from where it was (px). */
-      frames: [number, number][];
+      /**
+       * Each counted frame since: the answer's last word shown, the place's distance from where it was (px), the frame's
+       * time and whether "↓ 맨 아래로" showed in it.
+       */
+      frames: [number, number, number, boolean][];
       /** Resolves once the frame painted when it was asked for has been counted. */
       stop: null | ((max: number) => void);
+      /** Word unit, while the move's end is found: every word that was the first at the thread's top in a kept frame. */
+      cands: WordAt[];
+    };
+    /** One painted frame of the page as a whole (#358): kept for the last minute or so. */
+    type Logged = {
+      t: number;
+      gap: number;
+      jump: boolean;
+      plain: number;
+      answersIn: boolean;
+      targetTop: number | null;
+      targetIn: boolean;
+      textIn: boolean;
     };
     const S = {
       jumps: [] as number[],
@@ -148,16 +216,32 @@ export async function instrument(page: Page) {
       place: null as Place | null,
       /** S1: a send's key (`newKey`: `k-…`, an Idempotency-Key header's value) was ever in a piece's `data-key`. */
       keyInPage: false,
+      /** Every painted frame (#358), oldest first. */
+      log: [] as Logged[],
+      now,
       // Placeholders, set below.
       begin: (() => {}) as (spec: Record<string, unknown>) => void,
-      placeArm: (() => {}) as (answerId: string | null) => void,
-      placeNow: () => {},
+      placeArm: (() => {}) as (answerId: string | null, unit?: "msg" | "word") => void,
+      placeNow: (() => {}) as (unit?: "msg" | "word") => void,
       placeMove: (() => {}) as (phase: "start" | "end", ends?: "held" | "scrolls") => void,
       placeMode: () => null as string | null,
       placeResult: (() => null) as (n: number) => unknown,
       placeStop: () => Promise.resolve(null) as Promise<number | null>,
+      /** The place's frames up to time `t` (page clock) — null until a frame at or after it has been counted. */
+      placeUntil: (() => null) as (t: number) => unknown,
       result: () => null as unknown,
+      /**
+       * When the page had the renderer's chunk (`/assets/Markdown-*`, its .js and its .css: the later `responseEnd`) and
+       * the conversation's first page of messages (its first `responseEnd`) — null for what it has not had.
+       */
+      assets: (() => null) as (conv: string) => unknown,
     };
+    // Every request of the run is kept (the default buffer holds 250, a long page makes more).
+    try {
+      performance.setResourceTimingBufferSize(100_000);
+    } catch {
+      /* an old browser: the default buffer */
+    }
     (window as unknown as { __follow: typeof S }).__follow = S;
     const fetch0 = window.fetch;
     window.fetch = function (input: RequestInfo | URL, init?: RequestInit) {
@@ -180,6 +264,48 @@ export async function instrument(page: Page) {
     const lastWordIn = (el: Element) =>
       Math.max(0, ...[...(el.textContent ?? "").matchAll(/단어(\d+)/g)].map((m) => Number(m[1])));
     const answerOf = (w: Watch) => (w.answerId ? document.getElementById(w.answerId) : null);
+    /** Words (`단어N`, the fake runtime's) of a message, with their line's top edge — each from its own text `Range`. */
+    const wordsOf = function* (m: Element) {
+      const walker = document.createTreeWalker(m, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = node.textContent ?? "";
+        if (!text.includes("단어")) continue;
+        for (const match of text.matchAll(/단어(\d+)/g)) {
+          const r = document.createRange();
+          r.setStart(node, match.index);
+          r.setEnd(node, match.index + match[0].length);
+          yield { n: Number(match[1]), top: r.getBoundingClientRect().top };
+        }
+      }
+    };
+    /** The reading place in words now: the first word at or below the thread's top edge, of the message there. */
+    const wordAt = (th: Element): WordAt | null => {
+      const tb = th.getBoundingClientRect();
+      const m = [...th.querySelectorAll(".msg")].find((x) => x.getBoundingClientRect().bottom > tb.top + 4);
+      // Only a message known by its id (an answer) can be found again.
+      if (!m || !m.id) return null;
+      for (const w of wordsOf(m)) if (w.top >= tb.top - 0.5) return { msg: m.id, n: w.n, top: w.top };
+      return null;
+    };
+    /** Where that word is now (its line's top edge, px), found again in its message; null when it is not there. */
+    const wordTop = (w: WordAt): number | null => {
+      const m = document.getElementById(w.msg);
+      if (!m) return null;
+      for (const x of wordsOf(m)) if (x.n === w.n) return x.top;
+      return null;
+    };
+    const wordKey = (w: WordAt) => `${w.msg} ${w.n}`;
+    /** Word unit, while a move's end is found: this frame's first word, and where every candidate so far is now. */
+    const candsNow = (p: Place, th: Element): { wordAt: WordAt | null; cands: Record<string, number> } => {
+      const at = wordAt(th);
+      if (at && !p.cands.some((c) => wordKey(c) === wordKey(at))) p.cands.push(at);
+      const cands: Record<string, number> = {};
+      for (const c of p.cands) {
+        const top = wordTop(c);
+        if (top !== null) cands[wordKey(c)] = top;
+      }
+      return { wordAt: at, cands };
+    };
     const inside = (el: Element, tb: DOMRect, whole: boolean) => {
       const r = el.getBoundingClientRect();
       return whole ? r.bottom <= tb.bottom + 1 && r.bottom >= tb.top : r.top < tb.bottom && r.bottom > tb.top;
@@ -210,6 +336,7 @@ export async function instrument(page: Page) {
       const a = placeAnswer(p);
       p.el = ref.el;
       p.top = ref.top;
+      p.word = p.unit === "word" && thread ? wordAt(thread) : null;
       p.word0 = a ? lastWordIn(a) : 0;
       p.frames = [];
       p.mode = "on";
@@ -226,12 +353,16 @@ export async function instrument(page: Page) {
     const snapshot = (p: Place): Kept => {
       const th = thread as HTMLElement | null;
       const a = placeAnswer(p);
+      const words = p.unit === "word" && th ? candsNow(p, th) : { wordAt: null, cands: {} };
       return {
         t: now(),
         top: th?.scrollTop ?? 0,
         word: a ? lastWordIn(a) : 0,
         tbTop: th ? th.getBoundingClientRect().top : 0,
         msgs: th ? msgsOf(th) : [],
+        wordAt: words.wordAt,
+        cands: words.cands,
+        jump: !!document.querySelector(".jump"),
       };
     };
     /**
@@ -244,9 +375,17 @@ export async function instrument(page: Page) {
       p.el = ref ? ref[0] : null;
       p.top = ref ? ref[1] : 0;
       p.word0 = k0.word;
+      // In words: the word first at the top in that very frame, and where it was in each kept frame — all as recorded
+      // in those frames, never found again in a page that has changed since.
+      p.word = p.unit === "word" ? k0.wordAt : null;
+      const w = p.word;
       p.frames = kept.slice(end).map((k) => {
+        if (p.unit === "word") {
+          const top = w ? k.cands[wordKey(w)] : undefined;
+          return [k.word, top === undefined ? Infinity : Math.abs(top - w!.top), k.t, k.jump];
+        }
         const m = ref ? k.msgs.find(([el]) => el === ref[0]) : undefined;
-        return [k.word, m ? Math.abs(m[1] - ref![1]) : Infinity];
+        return [k.word, m ? Math.abs(m[1] - ref![1]) : Infinity, k.t, k.jump];
       });
       p.startedAt = k0.t;
       p.after = null;
@@ -287,7 +426,9 @@ export async function instrument(page: Page) {
             ([at, path]) => at >= w.started && path === `/api/conversations/${w.conv}/messages`,
           )?.[0] ?? null;
       if (w.t0 === null && w.ref === "thread") w.t0 = S.threads.find((at) => at >= w.started) ?? null;
-      if (w.doneAt === null && answerOf(w)?.getAttribute("data-status") === "complete") w.doneAt = now();
+      // (A 🔬 card's message is complete from the start: its end is its card's, counted per frame.)
+      if (!w.research && w.doneAt === null && answerOf(w)?.getAttribute("data-status") === "complete")
+        w.doneAt = now();
     };
     new MutationObserver((records) => {
       for (const r of records)
@@ -352,7 +493,30 @@ export async function instrument(page: Page) {
         top: th.scrollTop,
         tbTop: tb.top,
         msgs: null,
+        jump: !!document.querySelector(".jump"),
+        answerWhole: false,
+        status: null,
+        report: false,
+        plain: th.querySelectorAll(".md.plain").length,
+        answersIn: [...th.querySelectorAll('[data-testid="assistant"]')].some((a) => inside(a, tb, false)),
+        targetTop: null,
+        targetIn: false,
+        textIn: false,
+        wordAt: null,
+        cands: null,
       };
+      const watched = (window as unknown as { __followText?: string }).__followText;
+      if (watched)
+        f.textIn = [...th.querySelectorAll('[data-testid="user-message"] .bubble')].some((b) =>
+          (b.textContent ?? "").includes(watched),
+        );
+      const target = (window as unknown as { __followTarget?: string }).__followTarget;
+      const te = target ? document.getElementById(target) : null;
+      if (te) {
+        const r = te.getBoundingClientRect();
+        f.targetTop = r.top;
+        f.targetIn = r.top < tb.bottom && r.bottom > tb.top;
+      }
       if ([...th.querySelectorAll("[data-key]")].some((el) => keysOf(el).some((k) => k.startsWith("k-"))))
         S.keyInPage = true;
       const w = S.watch;
@@ -361,7 +525,12 @@ export async function instrument(page: Page) {
         f.bubbleIn = !!b && inside(b, tb, true);
         const a = answerOf(w);
         f.answerIn = !!a && inside(a, tb, false);
+        f.answerWhole = !!a && inside(a, tb, true);
         f.word = a ? lastWordIn(a) : 0;
+        if (w.research && a) {
+          f.status = a.querySelector('[data-testid="research-card"]')?.getAttribute("data-status") ?? null;
+          f.report = !!a.querySelector('[data-testid="artifact-card"]');
+        }
         const u = th.querySelector('[data-testid="send-unknown"]');
         if (u) {
           const bubble = u.closest('[data-testid="user-message"]');
@@ -376,27 +545,57 @@ export async function instrument(page: Page) {
       if (p) {
         const a = placeAnswer(p);
         f.placeWord = a ? lastWordIn(a) : 0;
-        if (p.mode === "on")
+        if (p.mode === "on" && p.unit === "word") {
+          const top = p.word ? wordTop(p.word) : null;
+          f.place = top === null ? Infinity : Math.abs(top - p.word!.top);
+        } else if (p.mode === "on")
           f.place = p.el?.isConnected ? Math.abs(p.el.getBoundingClientRect().top - p.top) : Infinity;
-        else if (p.after) f.msgs = msgsOf(th);
+        else if (p.after) {
+          f.msgs = msgsOf(th);
+          if (p.unit === "word") {
+            const c = candsNow(p, th);
+            f.wordAt = c.wordAt;
+            f.cands = c.cands;
+          }
+        }
       }
       return f;
     };
     /** A frame as painted. */
     const count = (f: Frame) => {
+      S.log.push({
+        t: f.t,
+        gap: f.gap,
+        jump: f.jump,
+        plain: f.plain,
+        answersIn: f.answersIn,
+        targetTop: f.targetTop,
+        targetIn: f.targetIn,
+        textIn: f.textIn,
+      });
+      if (S.log.length > 6000) S.log.splice(0, S.log.length - 6000);
       const p = S.place;
       if (p?.after && f.msgs && f.t > p.dueAt) {
         // `scrolls`: a frame after the input's end. Its scroll is under way once the thread has gone up from where the
         // move began, and came to rest at the frame before the first one after that which goes no further up.
         const kept = p.after;
-        kept.push({ t: f.t, top: f.top, word: f.placeWord, tbTop: f.tbTop, msgs: f.msgs });
+        kept.push({
+          t: f.t,
+          top: f.top,
+          word: f.placeWord,
+          tbTop: f.tbTop,
+          msgs: f.msgs,
+          wordAt: f.wordAt,
+          cands: f.cands ?? {},
+          jump: f.jump,
+        });
         const i = kept.length - 1;
         const under = kept.findIndex((k) => k.top < p.fromTop - 0.5);
         if (under >= 0 && i > under && kept[i]!.top >= kept[i - 1]!.top - 0.01) takePlace(p, kept, i - 1);
         else if (under < 0 && f.t - p.dueAt >= 2000) takePlace(p, kept, 0);
       } else if (p?.mode === "on" && f.place !== null && f.t > p.startedAt) {
         // Only frames taken since the place was taken: one taken before is measured against the place before.
-        p.frames.push([f.placeWord, f.place]);
+        p.frames.push([f.placeWord, f.place, f.t, f.jump]);
         if (p.stop) {
           p.stop(Math.max(0, ...p.frames.map(([, d]) => d)));
           S.place = null;
@@ -407,8 +606,23 @@ export async function instrument(page: Page) {
       w.frames++;
       if (w.t0 === null || f.t < w.t0) return;
       const since = f.t - w.t0;
+      if (w.jumpGone === null && !f.jump) w.jumpGone = since;
+      if (w.research) {
+        // ① within 0.5 s: ≤ 80 px from the bottom with the card's whole message in view — in one frame.
+        if (w.first === null && since <= 500 && f.gap <= 80 && f.answerWhole) {
+          w.first = since;
+          w.firstGap = f.gap;
+        }
+        // ② each stage of the card as it first shows; how soon, within 0.5 s of it, a frame was ≤ 80 px.
+        if (f.status !== null && f.status !== w.stages.at(-1)?.status)
+          w.stages.push({ status: f.status, t: since, ok: null });
+        for (const st of w.stages)
+          if (st.ok === null && since - st.t <= 500 && f.gap <= 80) st.ok = since - st.t;
+        // Over: the card done, with its report card in the same message.
+        if (w.doneAt === null && f.status === "done" && f.report) w.doneAt = f.t;
+      }
       // ① within 0.5 s: ≤ 80 px from the bottom, the request's bubble's bottom edge (or the new answer) in view.
-      if (w.first === null && since <= 500 && f.gap <= 80) {
+      else if (w.first === null && since <= 500 && f.gap <= 80) {
         const ok = w.ref === "answer" ? f.answerIn : w.text ? f.bubbleIn : true;
         if (ok) {
           w.first = since;
@@ -448,6 +662,9 @@ export async function instrument(page: Page) {
         done2: null,
         frames: 0,
         unknown: null,
+        research: !!s.research,
+        stages: [],
+        jumpGone: null,
       };
       // A frame taken before this request is not its own.
       pending = null;
@@ -469,11 +686,17 @@ export async function instrument(page: Page) {
         /** ms since the reference moment, now (① is decided once it is past 500). */
         since: w.t0 === null ? null : now() - w.t0,
         keyInPage: S.keyInPage,
+        research: w.research,
+        stages: w.stages,
+        jumpGone: w.jumpGone,
       };
     };
-    S.placeArm = (answerId) => {
+    S.placeArm = (answerId, unit = "msg") => {
       S.place = {
         mode: "armed",
+        unit,
+        word: null,
+        cands: [],
         ends: "scrolls",
         after: null,
         fromTop: 0,
@@ -490,8 +713,8 @@ export async function instrument(page: Page) {
         stop: null,
       };
     };
-    S.placeNow = () => {
-      S.placeArm(null);
+    S.placeNow = (unit = "msg") => {
+      S.placeArm(null, unit);
       startPlace(S.place!);
     };
     S.placeMove = (phase, ends = "scrolls") => {
@@ -505,6 +728,8 @@ export async function instrument(page: Page) {
         p.frames = [];
         p.fromTop = (thread as HTMLElement | null)?.scrollTop ?? 0;
         p.dueAt = Number.POSITIVE_INFINITY;
+        p.word = null;
+        p.cands = [];
         return;
       }
       // The input's end: `held` — the place is the thread now; `scrolls` — from now until its scroll came to rest.
@@ -529,6 +754,31 @@ export async function instrument(page: Page) {
         if (p?.mode !== "on") return resolve(null);
         p.stop = resolve;
       });
+    S.placeUntil = (t) => {
+      const p = S.place;
+      if (p?.mode !== "on") return null;
+      const i = p.frames.findIndex(([, , ft]) => ft >= t);
+      if (i < 0) return null;
+      const upto = p.frames.slice(0, i + 1);
+      return {
+        max: Math.max(0, ...upto.map(([, d]) => d)),
+        frames: upto.length,
+        from: p.startedAt,
+        jumpEvery: upto.every(([, , , j]) => j),
+        word: p.word,
+      };
+    };
+    S.assets = (conv) => {
+      const all = performance.getEntriesByType("resource") as PerformanceResourceTiming[];
+      const path = (e: PerformanceResourceTiming) => new URL(e.name, location.href).pathname;
+      const chunk = all.filter((e) => /^\/assets\/Markdown-[^/]+\.(js|css)$/.test(path(e)));
+      const list = all.filter((e) => path(e) === `/api/conversations/${conv}/messages`);
+      return {
+        chunkEnd: chunk.length ? Math.max(...chunk.map((e) => e.responseEnd)) : null,
+        chunkFiles: chunk.length,
+        messagesEnd: list.length ? Math.min(...list.map((e) => e.responseEnd)) : null,
+      };
+    };
   });
 }
 
@@ -572,11 +822,7 @@ export async function openSeeded(page: Page, id: string) {
   await page.goto(`/c/${id}`);
   await expect(page.getByTestId("assistant")).toHaveCount(3);
   await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete");
-  // The answers drawn by the Markdown renderer, its chunk loaded (`RichText`): until then they show as plain text, and
-  // the late swap reflows the thread — 188 px shorter here, the browser's anchoring then moving it — which moved a
-  // reading place 62.56 px when the user's move came first (C3 wheel, the send held; #279 review round 4). Not the
-  // follower's: a page still being drawn is not where a move is measured.
-  await expect(thread(page).locator('[data-testid="assistant"] .md.plain')).toHaveCount(0);
+  // (#358: no wait for the Markdown renderer here any more — the first display waits for it.)
   await settled(page, id);
   expect(await thread(page).evaluate((el) => el.scrollHeight >= 2 * el.clientHeight)).toBe(true);
   await expect.poll(() => gap(page)).toBeLessThanOrEqual(2);
@@ -599,9 +845,11 @@ export async function begin(
     answerId?: string;
     conv?: string;
     selector?: string;
+    research?: boolean;
   },
 ) {
   const spec: WatchSpec = {
+    research: !!o.research,
     ref: o.ref,
     text: o.text?.trim() ?? null,
     fresh: o.ref === "send",
@@ -665,13 +913,76 @@ export async function followed(
   return w;
 }
 
+/** A 🔬 card's stages, in the order a job goes through them (#211). */
+const STAGES = ["planning", "clarifying", "awaiting_approval", "researching", "writing", "done"];
+
+/**
+ * What is wrong with one 🔬 question's measure (#344 spec C1 ①–④) — nothing: [].
+ * ① within 0.5 s of the reference moment ≤ 80 px with the card's whole message in view, in one frame; "↓ 맨 아래로"
+ * gone within 0.5 s of it (when it showed); ② every stage the card showed, in order and none twice, ≤ 80 px within
+ * 0.5 s of showing — the plan to approve, a stage of the research and the end among them; ③ the end (the card done,
+ * its report card in the same message) ≤ 2 px within 1 s; ④ the button added 0 times from the reference moment on.
+ */
+export function researchProblems(w: Followed): string[] {
+  const out: string[] = [];
+  if (w.t0 === null) out.push("no reference moment");
+  if (w.keyInPage) out.push("a send's key in a data-key");
+  if (w.first === null || w.first > 500)
+    out.push(`① not ≤ 80 px with the card's whole message in view within 0.5 s (${w.first})`);
+  if (w.jumpGone === null || w.jumpGone > 500)
+    out.push(`"↓ 맨 아래로" still showing 0.5 s after the reference moment (${w.jumpGone})`);
+  const seen = w.stages.map((st) => st.status);
+  for (const need of ["awaiting_approval", "done"])
+    if (!seen.includes(need)) out.push(`② stage ${need} never seen`);
+  if (!seen.includes("researching") && !seen.includes("writing")) out.push("② no stage of the research seen");
+  const at = seen.map((st) => STAGES.indexOf(st));
+  if (at.some((x, i) => x < 0 || (i > 0 && x <= at[i - 1]!)))
+    out.push(`② stages out of order or twice: ${seen.join(" → ")}`);
+  for (const st of w.stages)
+    if (st.ok === null || st.ok > 500) out.push(`② stage ${st.status}: not ≤ 80 px within 0.5 s`);
+  if (w.done === null) out.push("③ the card never seen done with its report");
+  else if (w.done2 === null || w.done2 > 1000) out.push(`③ not ≤ 2 px within 1 s of the end (${w.done2})`);
+  if (w.jumps !== 0) out.push(`④ "↓ 맨 아래로" added ${w.jumps} times`);
+  return out;
+}
+
+/**
+ * #344: one 🔬 question measured on its card (spec C1, C2): `begin` before `act` (which asks it); the plan approved once
+ * the card shows it; then until the card is done with its report, and 1 s more. `ref`: the new answer's insertion
+ * (`answer` — the card drawn: the server took the question) or the thread's first connection (`thread`, a new chat).
+ */
+export async function followedResearch(page: Page, act: () => Promise<unknown>, ref: "answer" | "thread") {
+  await begin(page, { ref, research: true });
+  await act();
+  const card = page.getByTestId("research-card").last();
+  await expect(card).toHaveAttribute("data-status", "awaiting_approval", { timeout: 20_000 });
+  await card.getByTestId("research-approve").click();
+  await expect
+    .poll(async () => (await readWatch(page))?.done ?? null, {
+      timeout: 90_000,
+      message: "the card never seen done with its report",
+    })
+    .not.toBeNull();
+  // ③'s second.
+  await page.waitForTimeout(1100);
+  const w = (await readWatch(page))!;
+  test.info().annotations.push({ type: "research", description: JSON.stringify(w) });
+  expect(researchProblems(w)).toEqual([]);
+  return w;
+}
+
+/** A word of an answer and its line's top edge (px) — the reading place in words (#358). */
+export type WordAt = { msg: string; n: number; top: number };
+/** The place's frames up to a moment (#358): their largest move (px), how many, from when, "↓ 맨 아래로" in every one. */
+export type Until = { max: number; frames: number; from: number; jumpEvery: boolean; word: WordAt | null };
 type Probe = {
-  placeArm: (answerId: string | null) => void;
-  placeNow: () => void;
+  placeArm: (answerId: string | null, unit?: "msg" | "word") => void;
+  placeNow: (unit?: "msg" | "word") => void;
   placeMove: (phase: "start" | "end", ends?: "held" | "scrolls") => void;
   placeMode: () => string | null;
   placeResult: (n: number) => { max: number; word0: number; target: number; frames: number } | null;
   placeStop: () => Promise<number | null>;
+  placeUntil: (t: number) => Until | null;
 };
 /**
  * C3·C4b: the reading place after a move up. `move(act, ends)`: the move's input — the test's own, or the click that has
@@ -682,8 +993,11 @@ type Probe = {
  * first frame showing `n` more words of `answerId` (none: the first answer not shown yet when armed), every frame
  * between them included — all counted in the page.
  */
-export async function readingPlace(page: Page, answerId: string | null = null) {
-  await page.evaluate((a) => (window as unknown as { __follow: Probe }).__follow.placeArm(a), answerId);
+export async function readingPlace(page: Page, answerId: string | null = null, unit: "msg" | "word" = "msg") {
+  await page.evaluate(([a, u]) => (window as unknown as { __follow: Probe }).__follow.placeArm(a, u), [
+    answerId,
+    unit,
+  ] as const);
   return {
     move: async (act: () => Promise<unknown>, ends: "held" | "scrolls") => {
       await page.evaluate(
@@ -714,15 +1028,130 @@ export async function readingPlace(page: Page, answerId: string | null = null) {
         n,
       ))!;
     },
+    /** #358: from where the move ended through the first frame counted at or after `t` (the page's clock). */
+    until: (t: number) => placeUntil(page, t),
+    /** When the move ended (the place's own frame, the page's clock). */
+    endedAt: async () => {
+      await expect
+        .poll(() => page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeMode()), {
+          message: "the move never came to rest (no frame after its input)",
+        })
+        .toBe("on");
+      return page.evaluate(
+        () =>
+          (window as unknown as { __follow: { place: { startedAt: number } | null } }).__follow.place!
+            .startedAt,
+      );
+    },
   };
 }
 
-/** C4a: the reading place from now — `end()` once the frame painted last has been counted (its largest move, px). */
-export async function placeStart(page: Page) {
-  await page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeNow());
+/** The place's frames through the first one counted at or after `t` (page clock), once there is such a frame. */
+async function placeUntil(page: Page, t: number): Promise<Until> {
+  await expect
+    .poll(
+      () =>
+        page.evaluate((x) => (window as unknown as { __follow: Probe }).__follow.placeUntil(x) !== null, t),
+      { timeout: 20_000, message: "no frame counted at the window's end" },
+    )
+    .toBe(true);
+  return (await page.evaluate((x) => (window as unknown as { __follow: Probe }).__follow.placeUntil(x), t))!;
+}
+
+/**
+ * C4a: the reading place from now — `end()` once the frame painted last has been counted (its largest move, px);
+ * `until(t)` (#358): through the first frame counted at or after `t`. `unit`: the message at the top (#279) or the
+ * word there (#358).
+ */
+export async function placeStart(page: Page, unit: "msg" | "word" = "msg") {
+  await page.evaluate((u) => (window as unknown as { __follow: Probe }).__follow.placeNow(u), unit);
   return {
     end: () => page.evaluate(() => (window as unknown as { __follow: Probe }).__follow.placeStop()),
+    until: (t: number) => placeUntil(page, t),
   };
+}
+
+/** One painted frame of the page (#358, the instrument's log). */
+export type Logged = {
+  t: number;
+  gap: number;
+  jump: boolean;
+  plain: number;
+  answersIn: boolean;
+  targetTop: number | null;
+  targetIn: boolean;
+  textIn: boolean;
+};
+/** The painted frames from `t` on (the page's clock). */
+export const logSince = (page: Page, t = 0) =>
+  page.evaluate(
+    (x) => (window as unknown as { __follow: { log: Logged[] } }).__follow.log.filter((f) => f.t >= x),
+    t,
+  );
+/** The page's clock now. */
+export const pageNow = (page: Page) => page.evaluate(() => performance.now());
+/** Waits for the first painted frame with an answer in view (checked every frame); its time (the page's clock). */
+export async function firstAnswerAt(page: Page, timeout = 15_000): Promise<number> {
+  const t = await page.waitForFunction(
+    () =>
+      (window as unknown as { __follow: { log: Logged[] } }).__follow.log.find((f) => f.answersIn)?.t ?? null,
+    undefined,
+    { polling: "raf", timeout },
+  );
+  return (await t.jsonValue()) as number;
+}
+/** Waits until the page's clock is past `t` and a frame at or after it has been painted and counted. */
+export async function frameAfter(page: Page, t: number, timeout = 15_000) {
+  await page.waitForFunction(
+    (x) => (window as unknown as { __follow: { log: Logged[] } }).__follow.log.some((f) => f.t >= x),
+    t,
+    { polling: "raf", timeout },
+  );
+}
+/**
+ * When the page had the renderer's chunk (both files) and the conversation's first page of messages, from its own
+ * resource timing (`responseEnd`, the page's clock) — null for what it has not had.
+ */
+export const assetTimes = (page: Page, conv: string) =>
+  page.evaluate(
+    (c) =>
+      (
+        window as unknown as {
+          __follow: {
+            assets: (c: string) => {
+              chunkEnd: number | null;
+              chunkFiles: number;
+              messagesEnd: number | null;
+            };
+          };
+        }
+      ).__follow.assets(c),
+    conv,
+  );
+
+/**
+ * #358: the Markdown renderer's chunk (`/assets/Markdown-*`, its .js and its .css) answered `ms` late — or never
+ * (`null`: held until the page goes). The service worker must be blocked (`test.use({ serviceWorkers: "block" })`), or
+ * it would answer from its cache.
+ */
+export async function holdRenderer(page: Page, ms: number | null) {
+  await page.route(/\/assets\/Markdown-[^/]+\.(js|css)$/, async (route) => {
+    if (ms === null) return new Promise<void>(() => {});
+    await new Promise((r) => setTimeout(r, ms));
+    await route.continue();
+  });
+}
+
+/**
+ * #358 C4: a conversation of four answers of different shapes — headings, a list, a table, code and math (`/md`) and
+ * paragraphs with bold words (`/burst`) in turn — the last a `/burst` answer at least twice the thread's height (the
+ * thread's top lands in its words after a move up).
+ */
+export async function seedMixed(page: Page, baseURL: string, title: string) {
+  const c = await newConversation(page.request, baseURL, `${title} ${Date.now()}`);
+  for (const text of ["/md", "/burst 300", "/md", "/burst 900"])
+    await post(page.request, baseURL, c.id, text);
+  return c;
 }
 
 /**

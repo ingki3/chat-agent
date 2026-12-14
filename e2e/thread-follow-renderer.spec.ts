@@ -1,0 +1,343 @@
+import { expect, test, type Page } from "@playwright/test";
+import { SON, csrf, newMember, signIn, useAccount } from "./helpers.js";
+import {
+  assetTimes,
+  box,
+  firstAnswerAt,
+  frameAfter,
+  holdRenderer,
+  instrument,
+  logSince,
+  pageNow,
+  post,
+  readingPlace,
+  runEnded,
+  scrollTop,
+  seedMixed,
+  thread,
+  touchUp,
+  wheelUp,
+} from "./thread-follow-helpers.js";
+
+/**
+ * #358 (spec v2): a conversation opened on a page whose Markdown renderer has not come yet (a chunk of its own) no
+ * longer shows its answers as plain text to redraw them a moment later under the reader: its first display waits for
+ * the renderer — at most 2 s after its list was read, then as plain text (C8) — unless the user's own send shows it at
+ * once. So a place the user scrolled to right after opening (C4), the message a result link brought into view (C5) and
+ * the end of the thread (C6) stay where they are when the renderer comes. The renderer's chunk is held back here (the
+ * service worker blocked, or it would answer from its cache), the page's own frames and resource timings measure.
+ */
+test.use({ serviceWorkers: "block" });
+
+/** How late the renderer's chunk comes in C4–C6 (spec v2: 1.0 s, the same before and after the fix). */
+const LATE = 1000;
+
+async function seededAs(page: Page, baseURL: string, title: string) {
+  await useAccount(page, SON);
+  await instrument(page);
+  return seedMixed(page, baseURL, title);
+}
+
+const INPUTS = [
+  { input: "wheel", project: "desktop" },
+  { input: "touch", project: "mobile" },
+] as const;
+
+for (const { input, project } of INPUTS)
+  test(`C4 ${input}: 처음 연 대화에서 곧바로 올려 읽으면, 렌더러가 늦게 와도 읽던 글줄이 움직이지 않는다`, async ({
+    page,
+    baseURL,
+  }, info) => {
+    test.skip(info.project.name !== project, `${input}: the ${project} project`);
+    test.setTimeout(120_000);
+    const c = await seededAs(page, baseURL!, `렌더러 C4 ${input}`);
+    await holdRenderer(page, LATE);
+    await page.goto(`/c/${c.id}`);
+    const shownAt = await firstAnswerAt(page);
+    const place = await readingPlace(page, null, "word");
+    const top0 = await scrollTop(page);
+    const startAt = await pageNow(page);
+    expect(
+      startAt - shownAt,
+      "the move starts within 0.5 s of the answers' first display (ms)",
+    ).toBeLessThanOrEqual(500);
+    // A finger's move in one stroke (about 0.5 s): longer strokes ended after a renderer 1 s late had come.
+    await place.move(
+      () => (input === "wheel" ? wheelUp(page, 600) : touchUp(page, 340)),
+      input === "touch" ? "held" : "scrolls",
+    );
+    const endedAt = await place.endedAt();
+    expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
+    await expect
+      .poll(async () => (await assetTimes(page, c.id)).chunkEnd, {
+        message: "the renderer's chunk never came",
+      })
+      .not.toBeNull();
+    const assets = await assetTimes(page, c.id);
+    // From where the move ended to 1 s after the later of that and the chunk's arrival.
+    const r = await place.until(Math.max(endedAt, assets.chunkEnd!) + 1000);
+    info.annotations.push({
+      type: "reading place",
+      description: JSON.stringify({ ...r, shownAt, startAt, endedAt, ...assets }),
+    });
+    expect(r.word, "a word at the thread's top where the move ended").not.toBeNull();
+    expect(r.max, "the reading place's largest move, in words (px)").toBeLessThanOrEqual(2);
+    expect(r.jumpEvery, "↓ 맨 아래로 in every frame").toBe(true);
+    await expect(thread(page).locator(".md.plain")).toHaveCount(0);
+  });
+
+test("C5: 결과 주소로 새로 연 페이지 — 렌더러가 늦게 와도 대상 메시지가 움직이지 않는다", async ({
+  page,
+  baseURL,
+}, info) => {
+  test.setTimeout(150_000);
+  const c = await seededAs(page, baseURL!, "렌더러 C5");
+  // The target: an answer after the four of C4, with long ones after it (opened at the end, it is out of view).
+  await post(page.request, baseURL!, c.id, "/burst 300");
+  for (let i = 0; i < 2; i++) await post(page.request, baseURL!, c.id, "/burst 900");
+  const items = (
+    (await (await page.request.get(`/api/conversations/${c.id}/messages`)).json()) as {
+      items: { id: string; role: string }[];
+    }
+  ).items;
+  const answers = items.filter((m) => m.role === "assistant");
+  expect(answers).toHaveLength(7);
+  const target = `m-${answers[4]!.id}`;
+  await holdRenderer(page, LATE);
+  await page.addInitScript(
+    (t) => ((window as unknown as { __followTarget: string }).__followTarget = t),
+    target,
+  );
+  await page.goto(`/c/${c.id}#${target}`);
+  await expect(page.locator(`[id="${target}"]`)).toBeInViewport({ timeout: 10_000 });
+  await expect
+    .poll(async () => (await assetTimes(page, c.id)).chunkEnd, { message: "the renderer's chunk never came" })
+    .not.toBeNull();
+  const assets = await assetTimes(page, c.id);
+  const log0 = await logSince(page);
+  const i0 = log0.findIndex((f) => f.targetIn);
+  expect(i0, "the target in view").toBeGreaterThanOrEqual(0);
+  const end = Math.max(log0[i0]!.t, assets.chunkEnd!) + 1000;
+  await frameAfter(page, end);
+  const log = await logSince(page, log0[i0]!.t);
+  const window = log.slice(0, log.findIndex((f) => f.t >= end) + 1);
+  const top0 = window[0]!.targetTop!;
+  const max = Math.max(
+    ...window.map((f) => (f.targetTop === null ? Infinity : Math.abs(f.targetTop - top0))),
+  );
+  // "↓ 맨 아래로" after the link's move (as before: its state is drawn a frame or so after the move).
+  const on = window.findIndex((f) => f.jump);
+  const noButton = window.filter((f) => !f.jump).map((f) => Math.round(f.t - window[0]!.t));
+  info.annotations.push({
+    type: "target",
+    description: JSON.stringify({ max, frames: window.length, from: window[0]!.t, end, noButton, ...assets }),
+  });
+  expect(
+    window.every((f) => f.targetIn),
+    "the target in view in every frame",
+  ).toBe(true);
+  expect(max, "the target's largest move (px)").toBeLessThanOrEqual(2);
+  // Far from the end: the button shows within 100 ms of the target coming into view, then in every frame.
+  if (window.every((f) => f.gap > 80)) {
+    expect(on, "↓ 맨 아래로 shown").toBeGreaterThanOrEqual(0);
+    expect(window[on]!.t - window[0]!.t, "↓ 맨 아래로 within 100 ms (ms)").toBeLessThanOrEqual(100);
+    expect(
+      window.slice(on).every((f) => f.jump),
+      "↓ 맨 아래로 in every frame since",
+    ).toBe(true);
+  }
+  await expect(thread(page).locator(".md.plain")).toHaveCount(0);
+});
+
+test("C6: 처음 연 대화를 맨 아래에서 — 렌더러가 늦게 와도 맨 아래에 남는다", async ({
+  page,
+  baseURL,
+}, info) => {
+  test.setTimeout(120_000);
+  const c = await seededAs(page, baseURL!, "렌더러 C6");
+  await holdRenderer(page, LATE);
+  await page.goto(`/c/${c.id}`);
+  const shownAt = await firstAnswerAt(page);
+  await expect
+    .poll(async () => (await assetTimes(page, c.id)).chunkEnd, { message: "the renderer's chunk never came" })
+    .not.toBeNull();
+  const assets = await assetTimes(page, c.id);
+  const from = Math.max(shownAt, assets.chunkEnd!);
+  await frameAfter(page, from + 1000);
+  const log = await logSince(page);
+  const atEnd = log.find((f) => f.t >= from && f.gap <= 2);
+  info.annotations.push({
+    type: "end",
+    description: JSON.stringify({ shownAt, from, atEnd: atEnd?.t ?? null, ...assets }),
+  });
+  expect(atEnd, "≤ 2 px from the bottom").toBeDefined();
+  expect(atEnd!.t - from, "within 1 s (ms)").toBeLessThanOrEqual(1000);
+  expect(
+    log.filter((f) => f.t <= from + 1000).some((f) => f.jump),
+    "↓ 맨 아래로 shown",
+  ).toBe(false);
+  await expect(thread(page).locator(".md.plain")).toHaveCount(0);
+});
+
+test("C8a: 렌더러가 오지 않으면 목록 응답 뒤 2초에 평문으로 보인다", async ({ page, baseURL }, info) => {
+  test.setTimeout(120_000);
+  const c = await seededAs(page, baseURL!, "렌더러 C8a");
+  await holdRenderer(page, null);
+  await page.goto(`/c/${c.id}`);
+  const shownAt = await firstAnswerAt(page);
+  const assets = await assetTimes(page, c.id);
+  const first = (await logSince(page, shownAt))[0]!;
+  const wait = shownAt - assets.messagesEnd!;
+  info.annotations.push({ type: "first display", description: JSON.stringify({ wait, ...assets }) });
+  expect(assets.chunkEnd, "the chunk held back").toBeNull();
+  expect(wait, "from the list's response (ms)").toBeGreaterThanOrEqual(1700);
+  expect(wait).toBeLessThanOrEqual(2300);
+  expect(first.plain, "as plain text, in that very frame").toBeGreaterThan(0);
+});
+
+test("C8b: 첫 표시 실측 — 렌더러를 늦추지 않으면 목록 응답 뒤 얼마 만에 답이 보이나", async ({
+  page,
+  baseURL,
+}, info) => {
+  test.setTimeout(120_000);
+  const c = await seededAs(page, baseURL!, "렌더러 C8b");
+  await page.goto(`/c/${c.id}`);
+  const shownAt = await firstAnswerAt(page);
+  const assets = await assetTimes(page, c.id);
+  const first = (await logSince(page, shownAt))[0]!;
+  const wait = shownAt - assets.messagesEnd!;
+  info.annotations.push({
+    type: "first display",
+    description: JSON.stringify({ wait, plain: first.plain, ...assets }),
+  });
+  expect(wait, "within the cap (ms)").toBeLessThanOrEqual(2300);
+});
+
+test("첫 표시를 기다리는 동안 보낸 글은 말풍선이나 목록으로 프레임마다 보이고, 목록은 바로 보인다", async ({
+  page,
+  baseURL,
+}, info) => {
+  test.setTimeout(120_000);
+  const c = await seededAs(page, baseURL!, "렌더러 보내기");
+  await holdRenderer(page, null);
+  const text = `첫 표시 전 보내기 ${Date.now()}`;
+  await page.addInitScript((t) => ((window as unknown as { __followText: string }).__followText = t), text);
+  await page.goto(`/c/${c.id}`);
+  // The list read, nothing drawn: the first display waits for the renderer.
+  await expect.poll(async () => (await assetTimes(page, c.id)).messagesEnd).not.toBeNull();
+  expect(
+    (await logSince(page)).some((f) => f.answersIn),
+    "drawn before the renderer",
+  ).toBe(false);
+  await box(page).fill(text);
+  const t0 = await pageNow(page);
+  await box(page).press("Enter");
+  const shownAt = await firstAnswerAt(page);
+  expect(shownAt - t0, "the list shown at once (ms)").toBeLessThanOrEqual(500);
+  await expect(page.getByTestId("assistant")).toHaveCount(5, { timeout: 30_000 });
+  await expect(page.getByTestId("assistant").last()).toHaveAttribute("data-status", "complete", {
+    timeout: 30_000,
+  });
+  await runEnded(page.request, c.id);
+  const done = await pageNow(page);
+  await frameAfter(page, done + 500);
+  const log = await logSince(page, t0);
+  const first = log.findIndex((f) => f.textIn);
+  info.annotations.push({ type: "sent", description: JSON.stringify({ first: log[first]?.t, t0, shownAt }) });
+  expect(first, "the sent text shown").toBeGreaterThanOrEqual(0);
+  expect(log[first]!.t - t0, "within 0.5 s (ms)").toBeLessThanOrEqual(500);
+  expect(
+    log.slice(first).every((f) => f.textIn),
+    "the sent text in every frame since (its bubble, then the list)",
+  ).toBe(true);
+});
+
+/** A schedule's result in a conversation of its own (FR-8.3): "새 결과" until it is seen. */
+async function scheduleResult(page: Page, baseURL: string) {
+  const s = (await (
+    await page.request.post("/api/schedules", {
+      data: { name: "첫 표시 결과", prompt: "결과 하나", timing: { type: "daily", time: "08:00" } },
+      headers: csrf(baseURL),
+    })
+  ).json()) as { id: string };
+  expect((await page.request.post(`/api/schedules/${s.id}/run`, { headers: csrf(baseURL) })).status()).toBe(
+    201,
+  );
+  await expect
+    .poll(
+      async () => {
+        const runs = (await (await page.request.get(`/api/schedules/${s.id}/runs`)).json()) as {
+          runs: { status: string; resultSavedAt: number | null }[];
+        };
+        return runs.runs[0]?.status === "succeeded" && runs.runs[0].resultSavedAt !== null;
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+  return ((await (await page.request.get(`/api/schedules/${s.id}`)).json()) as { conversationId: string })
+    .conversationId;
+}
+
+const newResult = async (page: Page, id: string) =>
+  ((await (await page.request.get(`/api/conversations/${id}`)).json()) as { newResult: boolean }).newResult;
+
+test("예약 결과는 그려진 뒤에 읽음 — 첫 표시 전에 떠나면 '새 결과'가 남는다", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(150_000);
+  const me = await newMember(browser, baseURL!, "first-display-result");
+  await signIn(page, baseURL!, me);
+  await instrument(page);
+  const id = await scheduleResult(page, baseURL!);
+  // Earlier answers too: the list needs the renderer.
+  for (const text of ["/md", "/burst 300"]) await post(page.request, baseURL!, id, text);
+  expect(await newResult(page, id)).toBe(true);
+  await holdRenderer(page, null);
+  await page.goto(`/c/${id}`);
+  await expect.poll(async () => (await assetTimes(page, id)).messagesEnd).not.toBeNull();
+  expect(
+    (await logSince(page)).some((f) => f.answersIn),
+    "drawn before the renderer",
+  ).toBe(false);
+  // Left before it was shown (inside the app), past the cap: still a new result.
+  await page.evaluate(() => {
+    history.pushState(null, "", "/");
+    dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await page.waitForTimeout(2500);
+  expect(await newResult(page, id), "seen without being shown").toBe(true);
+  // Shown (another tab of the same account, the renderer not held): seen.
+  const again = await browser.newContext({ baseURL: baseURL!, serviceWorkers: "block" });
+  try {
+    await again.addCookies(await page.context().cookies());
+    const p2 = await again.newPage();
+    await p2.goto(`/c/${id}`);
+    await expect(p2.getByTestId("assistant").first()).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => newResult(p2, id), { timeout: 15_000 }).toBe(false);
+  } finally {
+    await again.close();
+  }
+});
+
+// (A fresh conversation for the account's own new-chat flow is not gated: nothing in its list needs the renderer.)
+test("새 대화의 첫 요청은 기다리지 않는다 — 렌더러를 붙잡아도 말풍선과 답 칸이 바로 보인다", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await useAccount(page, SON);
+  await instrument(page);
+  await holdRenderer(page, null);
+  await page.goto("/");
+  const text = `새 대화 첫 요청 ${Date.now()}`;
+  await box(page).fill(text);
+  await box(page).press("Enter");
+  await page.waitForURL(/\/c\/[^/#?]+$/);
+  await expect(page.getByTestId("user-message").last()).toContainText(text);
+  await expect(page.getByTestId("assistant")).toHaveCount(1, { timeout: 15_000 });
+  const id = new URL(page.url()).pathname.split("/c/")[1]!;
+  await runEnded(page.request, id);
+  // Its answer, with the renderer held: plain text (as before #358).
+  await expect(thread(page).locator(".md.plain").first()).toBeVisible();
+});
