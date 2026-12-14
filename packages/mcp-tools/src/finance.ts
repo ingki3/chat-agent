@@ -52,7 +52,13 @@ export const DART_HOSTS = ["opendart.fss.or.kr"] as const;
 export const SEC_HOSTS = ["www.sec.gov", "data.sec.gov"] as const;
 
 const NUMBERS =
-  "Every number comes with source, asOf (time with offset), delayed and kind (close = 종가, intraday = 장중): quote them with the number, e.g. '네이버 증권 · 2026-11-13 15:30 KST 종가'. On weekends and market holidays the values are the latest trading day's: its close when a trade at or after the close confirms it, otherwise its last intraday value (delayed) — say which. '조회 기준' in a label: that time is when it was asked, not a trade's time.";
+  "Every number comes with source, asOf (time with offset), delayed and kind (close = 종가, intraday = 장중): quote them with the number, e.g. '네이버 증권 · 2026-11-13 15:30 KST 종가'.";
+/** Stocks and indices (#310): when a session's value is its close. Not the exchange rate's rule (`FX_DAYS`). */
+const MARKET_DAYS =
+  "Stocks and indices: on weekends and market holidays the values are the latest trading day's — its close when a trade at or after the close confirms it, otherwise its last intraday value (delayed); say which. '조회 기준' in a label: that time is when it was asked, not a trade's time.";
+/** The exchange rate (#324): its own week, and its labels in KST. */
+const FX_DAYS =
+  "The rate trades around the clock on weekdays; while its market is shut (Friday 17:00 to Sunday 17:00 New York time) its last value is the close. Its labels show Korean time (KST); a close keeps its FX day's date, e.g. 'Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)'.";
 
 /**
  * The exchange-rate tool (FR-7.3: for comparing Korean and US stocks and converting amounts only). Its one name: the
@@ -65,21 +71,21 @@ export const FINANCE_TOOLS: readonly FinanceToolInfo[] = [
     name: "kr_quote",
     skill: "kr-stock-skill",
     hosts: NAVER_STOCK_HOSTS,
-    description: `Korean stock (KOSPI/KOSDAQ) latest price, change and trading status from Naver 증권. ${NUMBERS}`,
+    description: `Korean stock (KOSPI/KOSDAQ) latest price, change and trading status from Naver 증권. ${NUMBERS} ${MARKET_DAYS}`,
     input: { code: krCode },
   },
   {
     name: "kr_index",
     skill: "kr-stock-skill",
     hosts: NAVER_STOCK_HOSTS,
-    description: `Korean index level and change (KOSPI, KOSDAQ, KOSPI200) from Naver 증권. ${NUMBERS}`,
+    description: `Korean index level and change (KOSPI, KOSDAQ, KOSPI200) from Naver 증권. ${NUMBERS} ${MARKET_DAYS}`,
     input: { index: z.enum(["KOSPI", "KOSDAQ", "KPI200"]) },
   },
   {
     name: "kr_history",
     skill: "kr-stock-skill",
     hosts: NAVER_STOCK_HOSTS,
-    description: `Daily prices (open, high, low, close, volume) of a Korean stock or ETF, newest first, from Naver 증권. ${NUMBERS}`,
+    description: `Daily prices (open, high, low, close, volume) of a Korean stock or ETF, newest first, from Naver 증권. ${NUMBERS} ${MARKET_DAYS}`,
     input: {
       code: krCode,
       days: z.number().int().min(1).max(120).optional().describe("Trading days, default 20."),
@@ -99,14 +105,14 @@ export const FINANCE_TOOLS: readonly FinanceToolInfo[] = [
     name: "kr_etf",
     skill: "kr-stock-skill",
     hosts: NAVER_STOCK_HOSTS,
-    description: `Korean ETF latest price and change from Naver 증권 (the code must be an ETF). ${NUMBERS}`,
+    description: `Korean ETF latest price and change from Naver 증권 (the code must be an ETF). ${NUMBERS} ${MARKET_DAYS}`,
     input: { code: krCode },
   },
   {
     name: FX_USDKRW_TOOL,
     skill: "kr-stock-skill",
     hosts: YAHOO_CHART_HOSTS,
-    description: `USD/KRW exchange rate (Yahoo Finance) — only for comparing Korean and US stocks or converting to won. With range, also the daily closes (rows, newest first). ${NUMBERS}`,
+    description: `USD/KRW exchange rate (Yahoo Finance) — only for comparing Korean and US stocks or converting to won. With range, also the daily closes (rows, newest first). ${NUMBERS} ${FX_DAYS}`,
     input: {
       range: z
         .enum(["1mo", "3mo", "6mo", "1y"])
@@ -118,28 +124,28 @@ export const FINANCE_TOOLS: readonly FinanceToolInfo[] = [
     name: "us_quote",
     skill: "us-stock-skill",
     hosts: YAHOO_CHART_HOSTS,
-    description: `US stock or ETF latest price, change, day range and volume from Yahoo Finance. ${NUMBERS}`,
+    description: `US stock or ETF latest price, change, day range and volume from Yahoo Finance. ${NUMBERS} ${MARKET_DAYS}`,
     input: { symbol: usSymbol },
   },
   {
     name: "us_index",
     skill: "us-stock-skill",
     hosts: YAHOO_CHART_HOSTS,
-    description: `US index level and change from Yahoo Finance (SP500, NASDAQ, DOW, RUSSELL2000, VIX). ${NUMBERS}`,
+    description: `US index level and change from Yahoo Finance (SP500, NASDAQ, DOW, RUSSELL2000, VIX). ${NUMBERS} ${MARKET_DAYS}`,
     input: { index: z.enum(["SP500", "NASDAQ", "DOW", "RUSSELL2000", "VIX"]) },
   },
   {
     name: "us_company",
     skill: "us-stock-skill",
     hosts: YAHOO_SESSION_HOSTS,
-    description: `US company profile (name, sector, industry, country, website, employees, market cap) from Yahoo Finance. ${NUMBERS}`,
+    description: `US company profile (name, sector, industry, country, website, employees, market cap) from Yahoo Finance. ${NUMBERS} ${MARKET_DAYS}`,
     input: { symbol: usSymbol },
   },
   {
     name: "us_history",
     skill: "us-stock-skill",
     hosts: YAHOO_CHART_HOSTS,
-    description: `US stock price history (open, high, low, close, volume), newest first, from Yahoo Finance. ${NUMBERS}`,
+    description: `US stock price history (open, high, low, close, volume), newest first, from Yahoo Finance. ${NUMBERS} ${MARKET_DAYS}`,
     input: {
       symbol: usSymbol,
       range: z.enum(["1mo", "3mo", "6mo", "1y", "2y", "5y"]).optional().describe("Default 3mo."),
@@ -167,21 +173,21 @@ export const FINANCE_TOOLS: readonly FinanceToolInfo[] = [
     name: "us_valuation",
     skill: "us-stock-skill",
     hosts: YAHOO_SESSION_HOSTS,
-    description: `US stock valuation (market cap, trailing/forward P/E, P/B, P/S, EV/EBITDA, dividend yield, beta) from Yahoo Finance. ${NUMBERS}`,
+    description: `US stock valuation (market cap, trailing/forward P/E, P/B, P/S, EV/EBITDA, dividend yield, beta) from Yahoo Finance. ${NUMBERS} ${MARKET_DAYS}`,
     input: { symbol: usSymbol },
   },
   {
     name: "us_technicals",
     skill: "us-stock-skill",
     hosts: YAHOO_CHART_HOSTS,
-    description: `US stock technical indicators computed from Yahoo Finance daily closes: SMA 20/50/200, RSI 14, MACD (12, 26, 9). ${NUMBERS}`,
+    description: `US stock technical indicators computed from Yahoo Finance daily closes: SMA 20/50/200, RSI 14, MACD (12, 26, 9). ${NUMBERS} ${MARKET_DAYS}`,
     input: { symbol: usSymbol },
   },
   {
     name: "us_screener",
     skill: "us-stock-skill",
     hosts: YAHOO_SESSION_HOSTS,
-    description: `Yahoo Finance predefined US stock screens (day_gainers, day_losers, most_actives, undervalued_large_caps, growth_technology_stocks). ${NUMBERS}`,
+    description: `Yahoo Finance predefined US stock screens (day_gainers, day_losers, most_actives, undervalued_large_caps, growth_technology_stocks). ${NUMBERS} ${MARKET_DAYS}`,
     input: {
       screen: z.enum([
         "day_gainers",

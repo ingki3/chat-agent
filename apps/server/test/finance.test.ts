@@ -1368,6 +1368,21 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     // ⑤ another date — and a KST time with the New York date (two zones mixed) is no as-of either
     expect(missing("Yahoo Finance 12월 10일 기준 환율 1,462.35원", sat)).toEqual(["as_of"]);
     expect(missing("Yahoo Finance 2026-12-14 09:58 KST 기준 환율 1,462.35원", live)).toEqual(["as_of"]);
+    // Review round 1: a close written with an explicit zone must have that zone's date — Friday 16:59 New York is
+    // Saturday 06:59 in Seoul, so the Korean date with "ET" and the New York date with "KST" are a day off.
+    expect(missing("Yahoo Finance 12월 12일 16:59 ET 기준 환율 1,462.35원", sat)).toEqual(["as_of"]);
+    expect(missing("Yahoo Finance 12월 11일 06:59 KST 기준 환율 1,462.35원", sat)).toEqual(["as_of"]);
+    // A date alone (either zone's) and the label as the label function writes it — spaces aside — still count.
+    expect(missing("Yahoo Finance 12월 12일 기준 환율 1,462.35원", sat)).toEqual([]);
+    expect(missing("Yahoo Finance 12월 11일 기준 환율 1,462.35원", sat)).toEqual([]);
+    expect(missing("Yahoo Finance · 2026-12-11 종가(12-12 06:59 KST) 환율 1,462.35원", sat)).toEqual([]);
+    expect(missing("Yahoo Finance 2026-12-11 16:59 ET (12월 12일 06:59 KST) 환율 1,462.35원", sat)).toEqual(
+      [],
+    );
+    // The label with the wrong bracket date (or a wrong leading date) is not the label of this close.
+    expect(missing("Yahoo Finance · 2026-12-10 종가 (12-12 06:59 KST) 환율 1,462.35원", sat)).toEqual([
+      "as_of",
+    ]);
   });
 
   // ---- #310(1): the latest trading day's history row -------------------------------------------------------
@@ -1492,6 +1507,133 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     expect(quote.warnings).toEqual(["finance_meta_missing"]);
     const other = await outOf("us_history-after-close", withTrade("2026-12-10T15:59:00-05:00"));
     expect(rowStamps(other)[0]).toEqual(rowStamps(none)[0]);
+    // Review round 1: the quote over the same answer — the chart has Friday's bar, the trade is Thursday's: no as-of.
+    const otherQuote = await outOf("us_quote-after-close", withTrade("2026-12-10T15:59:00-05:00"));
+    expect(otherQuote.price).toMatchObject({ value: 346.1, asOf: null, metaMissing: ["asOf"] });
+    expect(otherQuote.warnings).toEqual(["finance_meta_missing"]);
+    // A source that lags (no bar of the latest trading day yet) keeps its own time — marked stale, as before.
+    const lagging = await outOf("us_quote-after-close", (ex) => {
+      const c = chartOf(withTrade("2026-12-10T15:59:00-05:00")(ex)[0]!);
+      c.timestamp = c.timestamp.slice(0, -1);
+      for (const q of c.indicators.quote) for (const k of Object.keys(q)) q[k] = q[k]!.slice(0, -1);
+      return ex;
+    });
+    expect(lagging.price).toMatchObject({ asOf: "2026-12-10T15:59:00-05:00", kind: "intraday", stale: true });
+  });
+
+  /** The chart answer with any value as its last-trade time. */
+  const withRawTrade = (v: unknown) => (ex: Exchange[]) => {
+    chartOf(ex[0]!).meta.regularMarketTime = v;
+    return ex;
+  };
+
+  it("review round 1 (C9·C17): a Yahoo time is whole seconds as a number in a Date's range — anything else is no time, never a crash", async () => {
+    // 1797022800 is 2026-12-11 16:00 New York: as a number it is that day's close.
+    const at = await outOf("us_history-after-close", withRawTrade(1797022800));
+    expect(rowStamps(at)[0]).toMatchObject({ asOf: "2026-12-11T16:00:00-05:00", kind: "close" });
+    // quoteSummary's `{ raw }` form of the same number reads the same.
+    const raw = await outOf("us_quote-after-close", withRawTrade({ raw: 1797022800 }));
+    expect(raw.price).toMatchObject({ asOf: "2026-12-11T16:00:00-05:00", kind: "close" });
+    for (const v of ["1797022800%", "1797022800", 1797022800.5, 1e13, -1e13, null, true]) {
+      const hist = await outOf("us_history-after-close", withRawTrade(v));
+      expect(rowStamps(hist)[0], String(v)).toMatchObject({
+        asOf: "2026-12-11T16:02:00-05:00",
+        queried: true,
+      });
+      const quote = await outOf("us_quote-after-close", withRawTrade(v));
+      expect(quote.price, String(v)).toMatchObject({ asOf: null, metaMissing: ["asOf"] });
+      expect(quote.warnings, String(v)).toEqual(["finance_meta_missing"]);
+      const fxq = await outOf("fx_usdkrw-saturday-december", withRawTrade(v));
+      expect(fxq.rate, String(v)).toMatchObject({ asOf: null, metaMissing: ["asOf"] });
+    }
+  });
+
+  it("review round 1 (C12·C13): a Korean trade time must be a real date and time — 2026-06-31 does not roll over to July 1", async () => {
+    // Wednesday 2026-07-01, asked 15:32: the quote says 15:30 on "June 31", which a lenient reader takes for July 1.
+    const july = (tradedAt: string) => (ex: Exchange[]) => {
+      const rows = ex.find((e) => e.url.includes("/price"))!.body as Record<string, unknown>[];
+      rows[0]!.localTradedAt = "2026-07-01";
+      rows[1]!.localTradedAt = "2026-06-30";
+      rows[2]!.localTradedAt = "2026-06-29";
+      return withQuote((b) => (b.localTradedAt = tradedAt))(ex);
+    };
+    const asked = "2026-07-01T15:32:00+09:00";
+    const ok = await outOf("kr_history-after-close", july("2026-07-01T15:30:00+09:00"), asked);
+    expect(rowStamps(ok)[0]).toMatchObject({
+      date: "2026-07-01",
+      asOf: "2026-07-01T15:30:00+09:00",
+      kind: "close",
+    });
+    for (const bad of [
+      "2026-06-31T15:30:00+09:00",
+      "2026-02-29T15:30:00+09:00",
+      "2026-07-01T24:00:00+09:00",
+      "2026-07-01T15:60:00+09:00",
+      "2026-07-01T15:30:60+09:00",
+      "2026-07-01T15:30:00+24:00",
+      "2026-07-01T15:30:00+09:60",
+    ]) {
+      const hist = await outOf("kr_history-after-close", july(bad), asked);
+      expect(rowStamps(hist)[0], bad).toEqual({
+        date: "2026-07-01",
+        asOf: "2026-07-01T15:32:00+09:00",
+        timeZone: "Asia/Seoul",
+        kind: "intraday",
+        delayed: true,
+        stale: true,
+        queried: true,
+      });
+      const f = fixtureOf("kr_history-after-close");
+      const q = await replay(
+        "kr_quote",
+        july(bad)(structuredClone(f.exchanges)).filter((e) => e.url.endsWith("/basic")),
+        { code: "005930" },
+        asked,
+      );
+      if (!q.result.ok) throw new Error(q.result.code);
+      const quote = q.result.output as Record<string, unknown>;
+      expect(quote.price, bad).toMatchObject({ asOf: null, metaMissing: ["asOf"] });
+      expect(quote.warnings, bad).toEqual(["finance_meta_missing"]);
+    }
+    // A history row whose date is no calendar date is left out (D3), as a row without a date.
+    const badRow = await outOf("kr_history-after-close", (ex) => {
+      const rows = ex.find((e) => e.url.includes("/price"))!.body as Record<string, unknown>[];
+      rows[1]!.localTradedAt = "2026-02-30";
+      return ex;
+    });
+    expect(rowsOf(badRow).map((r) => r.date)).toEqual(["2026-12-14", "2026-12-10"]);
+  });
+
+  it("review round 1 (C3·C16): a daily bar without a valid time has no day — `previous` gets no as-of (flagged), the rows leave it out, no 1970", async () => {
+    // The December Saturday: Thursday's bar (the previous close) with a `null` time.
+    const undatedPrev = await outOf("fx_usdkrw-saturday-december", (ex) => {
+      (chartOf(ex[0]!).timestamp as unknown[])[3] = null;
+      return ex;
+    });
+    expect(undatedPrev.previous).toMatchObject({ value: 1459.4, asOf: null, metaMissing: ["asOf"] });
+    expect(undatedPrev.warnings).toEqual(["finance_meta_missing"]);
+    expect(JSON.stringify(undatedPrev)).not.toContain("1970");
+    // The year of daily closes: an undated bar (null, a string, out of range) is left out; the others are as they were.
+    const before = rowsOf(await outOf("fx_usdkrw-range-dst"));
+    for (const v of [null, "1764979200", 1e13]) {
+      const rows = rowsOf(
+        await outOf("fx_usdkrw-range-dst", (ex) => {
+          (chartOf(ex[0]!).timestamp as unknown[])[2] = v;
+          return ex;
+        }),
+      );
+      expect(
+        rows.map((r) => r.date),
+        String(v),
+      ).toEqual(before.map((r) => r.date).filter((d) => d !== "2026-07-15"));
+      expect(JSON.stringify(rows), String(v)).not.toContain("1970");
+    }
+    // A US daily history with an undated bar: the row is left out, the call does not fail.
+    const us = await outOf("us_history-after-close", (ex) => {
+      (chartOf(ex[0]!).timestamp as unknown[])[1] = null;
+      return ex;
+    });
+    expect(rowsOf(us).map((r) => r.date)).toEqual(["2026-12-11", "2026-12-10", "2026-12-09", "2026-12-07"]);
   });
 
   it("C12: a Korean session — the history's row takes the quote's trade (one label); without a confirmed trade it is 조회 기준", async () => {

@@ -12,6 +12,7 @@ import {
 } from "@agentlee/shared";
 import { isInvestmentTool } from "../instructions/assemble.js";
 import { sourceKindOf } from "../sources/provenance.js";
+import { FX_TIME_ZONE } from "./calendar.js";
 
 /**
  * The finance part of an answer's source note (#30, #185, PRD FR-7.6·7.8). Finance results are one kind of source
@@ -360,18 +361,38 @@ function namesTime(text: string, asOf: string, timeZone: string): boolean {
   return time && zone;
 }
 
+/** An exchange rate's close as its label writes it (#324): "2026-12-11 종가 (12-12 06:59 KST)". */
+const FX_CLOSE_LABEL = /(\d{4}-\d{2}-\d{2})\s*종가\s*\(\s*(\d{1,2})-(\d{1,2})\s+\d{1,2}:\d{2}\s*KST\s*\)/g;
+
 /**
  * The source's as-of is named: its date (and for an intraday value its time with its zone). An exchange rate (#324)
- * is shown in KST but stamped in New York time: either zone's spelling of that one instant counts — the date and the
- * time of the same zone.
+ * is stamped in New York time and shown in KST — either zone's spelling of that one instant counts, the date (and
+ * time) of one zone:
+ * - intraday: the date and the time with the words of the same zone;
+ * - a close: its label as written (the FX day's date, and in brackets the date in Korea), or one zone's date alone —
+ *   but not a date written with only the other zone's words (review round 1: "12월 12일 16:59 ET" or "12월 11일 06:59
+ *   KST" for Friday 16:59 New York = Saturday 06:59 Seoul is a day off).
  */
 function hasAsOf(text: string, s: FinanceSource): boolean {
-  const forms = [{ asOf: s.asOf, zone: s.timeZone }];
-  if (s.market === "FX")
-    forms.push({ asOf: isoLocal(Date.parse(s.asOf), FX_DISPLAY_TIME_ZONE), zone: FX_DISPLAY_TIME_ZONE });
-  return forms.some(
-    (f) => namesDate(text, f.asOf) && (s.kind !== "intraday" || namesTime(text, f.asOf, f.zone)),
-  );
+  if (s.market !== "FX")
+    return namesDate(text, s.asOf) && (s.kind !== "intraday" || namesTime(text, s.asOf, s.timeZone));
+  const t = Date.parse(s.asOf);
+  const ny = { asOf: isoLocal(t, FX_TIME_ZONE), zone: FX_TIME_ZONE };
+  const kst = { asOf: isoLocal(t, FX_DISPLAY_TIME_ZONE), zone: FX_DISPLAY_TIME_ZONE };
+  if (s.kind === "intraday")
+    return [ny, kst].some((f) => namesDate(text, f.asOf) && namesTime(text, f.asOf, f.zone));
+  for (const m of text.matchAll(FX_CLOSE_LABEL))
+    if (
+      m[1] === ny.asOf.slice(0, 10) &&
+      Number(m[2]) === Number(kst.asOf.slice(5, 7)) &&
+      Number(m[3]) === Number(kst.asOf.slice(8, 10))
+    )
+      return true;
+  const says = (zone: string) => ZONE_WORDS[zone]!.test(text);
+  return [
+    [ny, kst],
+    [kst, ny],
+  ].some(([f, other]) => namesDate(text, f!.asOf) && !(says(other!.zone) && !says(f!.zone)));
 }
 
 /** Same number as written, within the precision it was written with (the sign may be said in words). */

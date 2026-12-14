@@ -179,10 +179,33 @@ describe("one data set → table and chart (#31)", () => {
     expect(b.chart.spec.notes?.[0]).toMatch(
       /^환율: Yahoo Finance USD\/KRW 일별 종가 .* \(2026-11-13 종가 \(11-14 07:00 KST\)\)$/,
     );
-    // Every converted row names the rate of its own date (the conversion's date, #324: not a day later).
+    // A finished day's rate names its own date — the date the conversion used, never after the row's (#324).
     for (const r of t.rows) {
       const rate = r[col("환율 출처·기준 시각")];
-      if (typeof rate === "string") expect(rate.slice(16, 26) <= String(r[col("날짜")])).toBe(true);
+      if (typeof rate === "string" && rate.includes(" 종가 ("))
+        expect(rate.slice(16, 26) <= String(r[col("날짜")])).toBe(true);
+    }
+  });
+
+  it("#324 review round 1 (C4): the last daily rate while its market is open is labelled 장중 in KST — its Korean date may be after the row's; the conversion still uses the row's date or before", async () => {
+    // Tuesday 2026-12-15 10:00 KST = Monday 20:00 in New York: the FX market is open; the latest bar is Monday's.
+    const now = Date.parse("2026-12-15T10:00:00+09:00");
+    const ds = await dataset({ symbols: ["AAPL", "005930"], range: "1mo" }, now);
+    if (ds.kind === "financials" || !ds.fx) throw new Error("no fx");
+    const t = buildFinanceArtifacts(ds).table.data;
+    const col = (c: string) => t.columns.indexOf(c);
+    const last = ds.fx.at(-1)!;
+    expect(last.date).toBe("2026-12-14");
+    expect(last.meta).toMatchObject({ kind: "intraday", market: "FX" });
+    expect(last.meta.label).toMatch(/^Yahoo Finance · 2026-12-15 \d{2}:\d{2} KST 장중 \(지연\)$/);
+    const row = t.rows.find((r) => r[col("날짜")] === "2026-12-14" && r[col("종목")] === "005930")!;
+    expect(row[col("환율 출처·기준 시각")]).toBe(last.meta.label);
+    expect(row[col("USD/KRW")]).toBe(last.close);
+    // Every row's rate is the latest daily rate on or before its date (`fxOn`), whatever its label shows.
+    for (const r of t.rows) {
+      const used = fxOn(ds.fx, String(r[col("날짜")]));
+      expect(r[col("USD/KRW")]).toBe(used?.close ?? null);
+      if (used) expect(used.date <= String(r[col("날짜")])).toBe(true);
     }
   });
 

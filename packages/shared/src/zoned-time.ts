@@ -75,3 +75,40 @@ export function localDate(ms: number, timeZone: string): string {
   const p = localParts(ms, timeZone);
   return `${p.y}-${pad(p.m)}-${pad(p.d)}`;
 }
+
+/**
+ * A real calendar date "YYYY-MM-DD": month lengths and leap years checked (2027-02-29, 2027-04-31 are not). Here since
+ * #310, next to `isoInstant` (the schedules use it too).
+ */
+export function isCalendarDate(v: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (mo < 1 || mo > 12 || d < 1) return false;
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1]!;
+  return d <= days;
+}
+
+const ISO_PARTS =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d{1,3})?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * An ISO date-time with its offset (`2026-12-14T10:14:55+09:00`, or `Z`) as an instant (ms) — only when it is a real
+ * calendar date (`isCalendarDate`) and wall time with a valid offset (#310 review). `Date.parse` would roll
+ * `2026-06-31` over to July.
+ */
+export function isoInstant(s: string): number | undefined {
+  const m = ISO_PARTS.exec(s);
+  if (!m || !isCalendarDate(`${m[1]}-${m[2]}-${m[3]}`)) return undefined;
+  const [hh, mi, ss] = [Number(m[4]), Number(m[5]), Number(m[6] ?? "0")];
+  if (hh > 23 || mi > 59 || ss > 59) return undefined;
+  let offset = 0;
+  if (m[8]) {
+    const [oh, om] = [Number(m[9]), Number(m[10])];
+    if (oh > 23 || om > 59) return undefined;
+    offset = (m[8] === "-" ? -1 : 1) * (oh * 60 + om);
+  }
+  const wall = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), hh, mi, ss);
+  return wall + Math.round(Number(m[7] ?? "0") * 1000) - offset * 60_000;
+}

@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { financeAsOfLabel, financeLabel, FinanceMeta, isoLocal, localDate } from "../src/index.js";
+import {
+  financeAsOfLabel,
+  financeLabel,
+  FinanceMeta,
+  isCalendarDate,
+  isoInstant,
+  isoLocal,
+  localDate,
+} from "../src/index.js";
 
 /** #324·#310: how a finance as-of reads — the exchange rate in KST, a time that is only when the tool asked. */
 
@@ -81,5 +89,52 @@ describe("finance labels (#324, #310)", () => {
       delayed: false,
       kind: "close",
     });
+  });
+});
+
+describe("source times (#310 review round 1)", () => {
+  it("isoInstant reads an ISO date-time with its offset only when that date and time exist — never rolled over", () => {
+    expect(isoInstant("2026-12-14T10:14:55+09:00")).toBe(Date.parse("2026-12-14T01:14:55Z"));
+    expect(isoInstant("2026-12-14T10:14+09:00")).toBe(Date.parse("2026-12-14T01:14:00Z"));
+    expect(isoInstant("2026-12-14T01:14:55.250Z")).toBe(Date.parse("2026-12-14T01:14:55.250Z"));
+    expect(isoInstant("2026-11-13T16:00:00-05:00")).toBe(Date.parse("2026-11-13T21:00:00Z"));
+    // Month ends and a leap day that exist.
+    expect(isoInstant("2026-06-30T15:30:00+09:00")).toBe(Date.parse("2026-06-30T06:30:00Z"));
+    expect(isoInstant("2028-02-29T15:30:00+09:00")).toBe(Date.parse("2028-02-29T06:30:00Z"));
+    for (const bad of [
+      "2026-06-31T15:30:00+09:00",
+      "2026-04-31T09:00:00+09:00",
+      "2026-02-29T15:30:00+09:00",
+      "2100-02-29T15:30:00+09:00",
+      "2026-13-01T09:00:00+09:00",
+      "2026-00-10T09:00:00+09:00",
+      "2026-12-00T09:00:00+09:00",
+      "2026-12-32T09:00:00+09:00",
+      "2026-12-14T24:00:00+09:00",
+      "2026-12-14T23:60:00+09:00",
+      "2026-12-14T23:59:60+09:00",
+      "2026-12-14T10:00:00+24:00",
+      "2026-12-14T10:00:00+09:60",
+      "2026-12-14",
+      "2026-12-14T10:00:00",
+      "2026-12-14 10:00:00+09:00",
+      "2026-12-14T10:00:00+0900",
+    ])
+      expect(isoInstant(bad), bad).toBeUndefined();
+  });
+
+  it("isCalendarDate: month lengths and leap years (moved here from the schedules, unchanged)", () => {
+    for (const ok of ["2024-02-29", "2028-02-29", "2000-02-29", "2026-12-31", "2026-04-30"])
+      expect(isCalendarDate(ok), ok).toBe(true);
+    for (const bad of [
+      "2026-02-29",
+      "1900-02-29",
+      "2026-06-31",
+      "2026-04-31",
+      "2026-13-01",
+      "2026-12-32",
+      "2026-1-01",
+    ])
+      expect(isCalendarDate(bad), bad).toBe(false);
   });
 });

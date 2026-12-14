@@ -1,4 +1,4 @@
-import { frameExternal, ISO_WITH_OFFSET } from "@agentlee/shared";
+import { frameExternal, isCalendarDate, isoInstant } from "@agentlee/shared";
 import type { RawResponse, RawStep } from "../web/service.js";
 import {
   FX_TIME_ZONE,
@@ -6,6 +6,7 @@ import {
   localDate,
   previousTradingDay,
   SESSIONS,
+  sessionDayOf,
   zonedInstant,
 } from "./calendar.js";
 import {
@@ -84,10 +85,15 @@ type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj | undefined =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : undefined;
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-const sec = (v: unknown): number | undefined => {
-  const n = num(v);
-  return n === null ? undefined : n * 1000;
-};
+/**
+ * A Yahoo time (#310 review): whole seconds as a number — or quoteSummary's `{ raw }` of one — inside what a `Date`
+ * can hold. Anything else (a string such as "1797022800%", a fraction, a year far out of range) is no time at all:
+ * the generic number reader would accept it, or the date formatting would throw on it.
+ */
+function yahooTime(v: unknown): number | undefined {
+  const n = v && typeof v === "object" && "raw" in v ? (v as { raw: unknown }).raw : v;
+  return typeof n === "number" && Number.isSafeInteger(n) && Math.abs(n) <= 8.64e12 ? n * 1000 : undefined;
+}
 
 // ---- Naver 증권 (kr-stock-skill's source) -------------------------------------------------------------------
 
@@ -96,15 +102,13 @@ const NAVER_API = "https://m.stock.naver.com/api";
 
 /**
  * The last trade of a Naver quote (`basic` — #310: one reader for the quote and the history): its time only when it is
- * a date-time with its offset (a bare date is no time), the delay only when it is a finite number of minutes ≥ 0.
+ * a real date and time with its offset (a bare date is no time, `2026-06-31` no date — `isoInstant`), the delay only
+ * when it is a finite number of minutes ≥ 0.
  */
 function naverTrade(b: Obj): { t: number | undefined; delayMinutes: number | undefined } {
-  const at =
-    typeof b.localTradedAt === "string" && ISO_WITH_OFFSET.test(b.localTradedAt) ? b.localTradedAt : "";
-  const t = at ? Date.parse(at) : NaN;
   const d = obj(b.stockExchangeType)?.delayTime;
   return {
-    t: Number.isFinite(t) ? t : undefined,
+    t: typeof b.localTradedAt === "string" ? isoInstant(b.localTradedAt) : undefined,
     delayMinutes: typeof d === "number" && Number.isFinite(d) && d >= 0 ? d : undefined,
   };
 }
@@ -219,7 +223,8 @@ const krHistory: ToolImpl = {
     const found = pages.slice(0, Number(i.days ?? 20)).flatMap((x) => {
       const o = obj(x);
       const day = typeof o?.localTradedAt === "string" ? o.localTradedAt.slice(0, 10) : "";
-      if (!o || !/^\d{4}-\d{2}-\d{2}$/.test(day) || seen.has(day)) return [];
+      // A row whose date is no calendar date (`2026-06-31`) is left out, as one without a date (#310 review).
+      if (!o || !isCalendarDate(day) || seen.has(day)) return [];
       seen.add(day);
       return [{ day, o }];
     });
@@ -292,7 +297,8 @@ const SESSION: RawStep[] = [
 
 type Chart = {
   meta: Obj;
-  timestamps: number[];
+  /** Each bar's start (ms) — undefined where the source gave no valid Yahoo time (`yahooTime`, #310 review). */
+  timestamps: (number | undefined)[];
   quote: { open: unknown[]; high: unknown[]; low: unknown[]; close: unknown[]; volume: unknown[] };
 };
 
@@ -309,7 +315,7 @@ function chartOf(r: RawResponse | undefined): { ok: true; c: Chart } | { ok: fal
     ok: true,
     c: {
       meta,
-      timestamps: arr(res.timestamp).map((t) => Number(t) * 1000),
+      timestamps: arr(res.timestamp).map(yahooTime),
       quote: {
         open: arr(q.open),
         high: arr(q.high),
@@ -322,22 +328,42 @@ function chartOf(r: RawResponse | undefined): { ok: true; c: Chart } | { ok: fal
 }
 
 /** The close before the session `day` (from the daily bars), or the chart's previous close. */
-function previousClose(c: Chart, market: "US" | "FX", day: string | undefined): number | null {
-  const tz = market === "US" ? SESSIONS.US.timeZone : "UTC";
+function previousClose(c: Chart, day: string | undefined): number | null {
   for (let i = c.timestamps.length - 1; i >= 0; i--) {
-    const d = localDate(c.timestamps[i]!, tz);
     const close = num(c.quote.close[i]);
     if (close === null) continue;
-    if (day === undefined ? i < c.timestamps.length - 1 : d < day) return close;
+    if (day === undefined) {
+      if (i < c.timestamps.length - 1) return close;
+      continue;
+    }
+    // A bar without a valid time has no day to compare (#310 review).
+    const t = c.timestamps[i];
+    if (t !== undefined && localDate(t, SESSIONS.US.timeZone) < day) return close;
   }
   return num(c.meta.previousClose) ?? num(c.meta.chartPreviousClose);
 }
 
+/**
+ * The stamp of a US chart's latest value (quote, index, technicals): the last trade's time (`yahooTime`) — unless the
+ * chart has the latest trading day's bar and that trade belongs to another trading day (#310 review, C17): the bars
+ * and the trade then disagree about the value's day, so it gets no as-of (`finance_meta_missing`), as the history's
+ * latest row is then "조회 기준" (`historyRowStamp`).
+ */
+function chartTradeStamp(c: Chart, ctx: FinanceCtx): Stamp {
+  const latest = latestTradingDay("US", ctx.now);
+  const t = yahooTime(c.meta.regularMarketTime);
+  const hasLatestBar = c.timestamps.some(
+    (x) => x !== undefined && localDate(x, SESSIONS.US.timeZone) === latest,
+  );
+  const disagrees = t !== undefined && hasLatestBar && sessionDayOf("US", t) !== latest;
+  return marketStamp({ market: "US", t: disagrees ? undefined : t, now: ctx.now, source: YAHOO });
+}
+
 function quoteData(c: Chart, ctx: FinanceCtx, unit: string, symbol: string) {
   const m = c.meta;
-  const stamp = marketStamp({ market: "US", t: sec(m.regularMarketTime), now: ctx.now, source: YAHOO });
+  const stamp = chartTradeStamp(c, ctx);
   const price = num(m.regularMarketPrice);
-  const prev = previousClose(c, "US", stamp.tradingDay);
+  const prev = previousClose(c, stamp.tradingDay);
   const change = price !== null && prev !== null ? round(price - prev) : null;
   const pct = change !== null && prev ? round((change / prev) * 100, 3) : num(m.regularMarketChangePercent);
   return {
@@ -397,16 +423,25 @@ const usIndex: ToolImpl = {
  * own previous close, whose day is not known: no as-of (`finance_meta_missing`), never a guessed one.
  */
 function fxPrevious(c: Chart, ctx: FinanceCtx): { value: number | null; stamp: Stamp } {
+  const undated: Stamp = {
+    source: YAHOO,
+    asOf: null,
+    timeZone: FX_TIME_ZONE,
+    delayed: false,
+    kind: "close",
+    market: "FX",
+  };
   for (let k = c.timestamps.length - 2; k >= 0; k--) {
     const close = num(c.quote.close[k]);
-    if (close !== null)
-      return { value: close, stamp: fxDayCloseStamp(YAHOO, localDate(c.timestamps[k]!, "UTC"), ctx.now) };
+    if (close === null) continue;
+    // The bar's time not valid (#310 review: `null` is no 1970-01-01): its day is unknown — no as-of, flagged.
+    const t = c.timestamps[k];
+    return {
+      value: close,
+      stamp: t === undefined ? undated : fxDayCloseStamp(YAHOO, localDate(t, "UTC"), ctx.now),
+    };
   }
-  const value = num(c.meta.previousClose) ?? num(c.meta.chartPreviousClose);
-  return {
-    value,
-    stamp: { source: YAHOO, asOf: null, timeZone: FX_TIME_ZONE, delayed: false, kind: "close", market: "FX" },
-  };
+  return { value: num(c.meta.previousClose) ?? num(c.meta.chartPreviousClose), stamp: undated };
 }
 
 const fxUsdKrw: ToolImpl = {
@@ -415,7 +450,12 @@ const fxUsdKrw: ToolImpl = {
     const c = chartOf(rounds[0]?.[0]);
     if (!c.ok) return fail(c.code);
     const m = c.c.meta;
-    const stamp = marketStamp({ market: "FX", t: sec(m.regularMarketTime), now: ctx.now, source: YAHOO });
+    const stamp = marketStamp({
+      market: "FX",
+      t: yahooTime(m.regularMarketTime),
+      now: ctx.now,
+      source: YAHOO,
+    });
     const rate = num(m.regularMarketPrice);
     const previous = fxPrevious(c.c, ctx);
     const prev = previous.value;
@@ -445,8 +485,10 @@ function fxRows(c: Chart, latest: Stamp, ctx: FinanceCtx): Obj[] {
   const last = c.timestamps.length - 1;
   for (let k = last; k >= 0 && rows.length < HISTORY_ROWS; k--) {
     const close = num(c.quote.close[k]);
-    if (close === null) continue;
-    const date = localDate(c.timestamps[k]!, "UTC");
+    const t = c.timestamps[k];
+    // A bar without a close, or without a valid time (no day to put it on — #310 review), is left out.
+    if (close === null || t === undefined) continue;
+    const date = localDate(t, "UTC");
     const stamp = k === last ? latest : fxDayCloseStamp(YAHOO, date, ctx.now);
     rows.push({ date, close: round(close), ...rowMeta(stamp) });
   }
@@ -465,12 +507,16 @@ const usHistory: ToolImpl = {
     const { meta, timestamps, quote } = c.c;
     const tz = SESSIONS.US.timeZone;
     const interval = String(i.interval ?? "1d");
-    const last = sec(meta.regularMarketTime);
+    const last = yahooTime(meta.regularMarketTime);
+    /** The start of the next bar with a valid time, if any. */
+    const nextStart = (k: number) => timestamps.slice(k + 1).find((x) => x !== undefined);
     const rows: Obj[] = [];
     for (let k = timestamps.length - 1; k >= 0 && rows.length < HISTORY_ROWS; k--) {
       const close = num(quote.close[k]);
-      if (close === null) continue;
-      const start = localDate(timestamps[k]!, tz);
+      const t = timestamps[k];
+      // A bar without a close, or without a valid time (no day to put it on — #310 review), is left out.
+      if (close === null || t === undefined) continue;
+      const start = localDate(t, tz);
       let stamp: Stamp;
       if (interval === "1d")
         // The latest trading day's row by the last trade, like the quote (#310); the others as before.
@@ -481,13 +527,19 @@ const usHistory: ToolImpl = {
           source: YAHOO,
           trade: { t: last },
         });
-      else if (k === timestamps.length - 1)
-        // The running week / month ends with the latest value.
-        stamp = marketStamp({ market: "US", t: last, now: ctx.now, source: YAHOO });
       else {
-        // A finished week / month closes on the trading day before the next period starts.
-        const next = localDate(timestamps[k + 1]!, tz);
-        stamp = dayStamp({ market: "US", day: previousTradingDay("US", next), now: ctx.now, source: YAHOO });
+        const next = nextStart(k);
+        stamp =
+          next === undefined
+            ? // The running week / month ends with the latest value.
+              marketStamp({ market: "US", t: last, now: ctx.now, source: YAHOO })
+            : // A finished week / month closes on the trading day before the next period starts.
+              dayStamp({
+                market: "US",
+                day: previousTradingDay("US", localDate(next, tz)),
+                now: ctx.now,
+                source: YAHOO,
+              });
       }
       const m = rowMeta(stamp);
       rows.push({
@@ -551,12 +603,7 @@ const usTechnicals: ToolImpl = {
     if (!c.ok) return fail(c.code);
     const closes = c.c.quote.close.map(num).filter((x): x is number => x !== null);
     if (closes.length < 30) return fail("finance_not_found");
-    const quote = marketStamp({
-      market: "US",
-      t: sec(c.c.meta.regularMarketTime),
-      now: ctx.now,
-      source: YAHOO,
-    });
+    const quote = chartTradeStamp(c.c, ctx);
     const computed: Stamp = { ...quote, source: `${YAHOO} (Agent Lee 계산)`, kind: "computed" };
     const e12 = emaSeries(closes, 12);
     const e26 = emaSeries(closes, 26);
@@ -607,7 +654,7 @@ function priceStamp(s: Obj, ctx: FinanceCtx): { stamp: Stamp; price: Obj } {
     price,
     stamp: marketStamp({
       market: "US",
-      t: sec(price.regularMarketTime),
+      t: yahooTime(price.regularMarketTime),
       now: ctx.now,
       source: YAHOO,
     }),
@@ -615,7 +662,7 @@ function priceStamp(s: Obj, ctx: FinanceCtx): { stamp: Stamp; price: Obj } {
 }
 const today = (ctx: FinanceCtx) => localDate(ctx.now, SESSIONS.US.timeZone);
 const ymdOf = (v: unknown): string | undefined => {
-  const t = sec(v);
+  const t = yahooTime(v);
   return t === undefined ? undefined : new Date(t).toISOString().slice(0, 10);
 };
 
@@ -813,7 +860,7 @@ const usScreener: ToolImpl = {
         const delay = num(o.exchangeDataDelayedBy);
         const s = marketStamp({
           market: "US",
-          t: sec(o.regularMarketTime),
+          t: yahooTime(o.regularMarketTime),
           now: ctx.now,
           source: YAHOO,
           delayMinutes: delay ?? undefined,
