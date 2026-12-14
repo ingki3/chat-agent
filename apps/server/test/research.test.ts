@@ -331,11 +331,12 @@ describe("깊이 조사: plan → approve → research → verified report", () 
     // An interpretive sentence citing the facts it builds on stays, as does the 시사점 section (#233).
     expect(content).toContain("어느 자료인지 밝혀 인용하는 편이 안전해요[1][2].");
     expect(content).toContain("## 시사점\n\n- 수치를 쓸 때: 보도와 통계 중 어느 쪽인지 함께 밝혀요[1][2].");
-    // The card's message: the summary and the report's card.
+    // The card's message: its lines, the summary as a plain part of its own (#242), and the report's card.
     const card = t.app.conversations!.messageById(done.messageId)!.parts as MessagePart[];
-    expect(card.map((p) => p.type)).toEqual(["research", "text", "artifact_ref"]);
+    expect(card.map((p) => p.type)).toEqual(["research", "text", "text", "artifact_ref"]);
     expect((card[1] as { text: string }).text).toContain("확인하지 못해 뺀 문장 2개");
-    expect((card[1] as { text: string }).text).not.toMatch(/\[\d\]/);
+    expect(card[2]).toMatchObject({ type: "text", plain: true });
+    for (const p of card.slice(1, 3)) expect((p as { text: string }).text).not.toMatch(/\[\d\]/);
     // Usage is recorded per step as 깊이 조사.
     const usage = t.db.$client
       .prepare("select count(*) as n from usage_records where purpose = 'research'")
