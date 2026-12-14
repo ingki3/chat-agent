@@ -1,16 +1,30 @@
 import { expect, test, type Page } from "@playwright/test";
 import {
+  SHAPE,
+  TARGET,
   assetTimes,
   begin,
+  closingFrame,
   dragScrollbarUp,
+  firstInputAt,
+  frameAfter,
   instrument,
+  logSince,
   pageNow,
   pageUp,
   placeStart,
   readingPlace,
   readWatch,
   researchProblems,
+  seedShape,
+  seedShapeProblems,
+  targetVerdict,
+  targetWindow,
   thread,
+  touchUp,
+  waitFromList,
+  wheelUp,
+  type Logged,
 } from "./thread-follow-helpers.js";
 
 /**
@@ -307,9 +321,10 @@ for (const { ends, after, at } of WORD_CASES)
 
 /**
  * #358 — the reading place in words when the thread's top edge cuts through a line: that line is the one being read,
- * so its first word is the place (not the first word of the line under it). Lines of words, each a block of its own,
- * the edge through line 20 (8 px of its 24 above the edge); then only that line moved 30 px (a transform: the lines
- * under it stay) — it reads 30 px — or only the line under it — it reads ≤ 2 px.
+ * however little of it is below the edge, so its first word is the place (not the first word of the line under it).
+ * Lines of words, each a block of its own, the edge through line 20 — 8 px of its 24 above the edge, or all of it but
+ * its first word's last 0.25 px (the scroll to a whole pixel, the rest by a transform of the content); then only that
+ * line moved 30 px (a transform: the lines under it stay) — it reads 30 px — or only the line under it — it reads ≤ 2 px.
  */
 const LINES_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0}
@@ -324,40 +339,66 @@ html,body{margin:0}
 </div></div>
 </body></html>`;
 
-for (const moved of ["edge", "under"] as const)
-  test(`읽던 자리 계측, 글 단위: 위쪽 끝에 걸친 줄 — ${moved === "edge" ? "그 줄만 움직이면 잰다" : "아래 줄만 움직이면 그대로"}`, async ({
-    page,
-  }, info) => {
-    test.skip(info.project.name !== "desktop", "the page's own probe: once");
-    await page.route("**/__thread-follow-lines", (route) =>
-      route.fulfill({ contentType: "text/html; charset=utf-8", body: LINES_PAGE }),
-    );
-    await instrument(page);
-    await page.goto("/__thread-follow-lines");
-    await expect
-      .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
-      .toBeGreaterThan(0);
-    // The edge through line 20 (its words 단어96–단어100): 8 px of it above the thread's top edge.
-    const cut = await thread(page).evaluate((el) => {
-      const line = el.querySelectorAll<HTMLElement>(".line")[19]!;
-      el.scrollTop = line.offsetTop + 8;
-      return { top: line.getBoundingClientRect().top - el.getBoundingClientRect().top };
+for (const cut of ["8px", "0.25px"] as const)
+  for (const moved of ["edge", "under"] as const)
+    test(`읽던 자리 계측, 글 단위: 위쪽 끝에 걸친 줄(${cut === "8px" ? "줄의 8px가 위" : "단어의 0.25px만 아래"}) — ${moved === "edge" ? "그 줄만 움직이면 잰다" : "아래 줄만 움직이면 그대로"}`, async ({
+      page,
+    }, info) => {
+      test.skip(info.project.name !== "desktop", "the page's own probe: once");
+      await page.route("**/__thread-follow-lines", (route) =>
+        route.fulfill({ contentType: "text/html; charset=utf-8", body: LINES_PAGE }),
+      );
+      await instrument(page);
+      await page.goto("/__thread-follow-lines");
+      await expect
+        .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
+        .toBeGreaterThan(0);
+      // The edge through line 20 (its words 단어96–단어100).
+      const at = await thread(page).evaluate((el, how) => {
+        const edge = () => el.getBoundingClientRect().top;
+        const lines = el.querySelectorAll<HTMLElement>(".line");
+        // A line's first word, its own text range (단어96: 4 characters; 단어101 too).
+        const first = (line: HTMLElement) => {
+          const r = document.createRange();
+          r.setStart(line.firstChild!, 0);
+          r.setEnd(line.firstChild!, 4);
+          return r.getBoundingClientRect();
+        };
+        const line = lines[19]!;
+        if (how === "8px") el.scrollTop = line.offsetTop + 8;
+        else {
+          const bottom = first(line).bottom - edge() + el.scrollTop;
+          const whole = Math.ceil(bottom - 0.25);
+          el.scrollTop = whole;
+          el.querySelector<HTMLElement>(".col")!.style.transform = `translateY(${whole + 0.25 - bottom}px)`;
+        }
+        return {
+          lineTop: line.getBoundingClientRect().top - edge(),
+          wordBottom: first(line).bottom - edge(),
+          nextTop: first(lines[20]!).top - edge(),
+        };
+      }, cut);
+      test.info().annotations.push({ type: "cut", description: JSON.stringify(at) });
+      if (cut === "8px") expect(at.lineTop, "line 20's top above the edge (px)").toBeCloseTo(-8, 0);
+      else {
+        expect(at.wordBottom, "단어96's bottom just under the edge (px)").toBeGreaterThan(0);
+        expect(at.wordBottom).toBeLessThan(0.5);
+      }
+      expect(at.nextTop, "the next line's first word under the edge (px)").toBeGreaterThan(0);
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const place = await placeStart(page, "word");
+      await page.evaluate((which) => {
+        const lines = document.querySelectorAll<HTMLElement>(".line");
+        lines[which === "edge" ? 19 : 20]!.style.transform = "translateY(30px)";
+      }, moved);
+      const r = await place.until((await pageNow(page)) + 300);
+      test.info().annotations.push({ type: "reading place", description: JSON.stringify(r) });
+      expect(r.word?.n, "the first word of the line the edge cuts through").toBe(96);
+      if (moved === "edge") {
+        expect(r.max, "that line moved (px)").toBeGreaterThanOrEqual(28);
+        expect(r.max).toBeLessThanOrEqual(32);
+      } else expect(r.max, "the line under it moved, not the place (px)").toBeLessThanOrEqual(2);
     });
-    expect(cut.top, "line 20's top above the edge (px)").toBeCloseTo(-8, 0);
-    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-    const place = await placeStart(page, "word");
-    await page.evaluate((which) => {
-      const lines = document.querySelectorAll<HTMLElement>(".line");
-      lines[which === "edge" ? 19 : 20]!.style.transform = "translateY(30px)";
-    }, moved);
-    const r = await place.until((await pageNow(page)) + 300);
-    test.info().annotations.push({ type: "reading place", description: JSON.stringify(r) });
-    expect(r.word?.n, "the first word of the line the edge cuts through").toBe(96);
-    if (moved === "edge") {
-      expect(r.max, "that line moved (px)").toBeGreaterThanOrEqual(28);
-      expect(r.max).toBeLessThanOrEqual(32);
-    } else expect(r.max, "the line under it moved, not the place (px)").toBeLessThanOrEqual(2);
-  });
 
 /**
  * #358 — when the page had the renderer's chunk (`assetTimes`): only once both its files have answered — the later
@@ -621,3 +662,257 @@ for (const { name, steps, problems, done, cardAt, doneFrom } of CARD_CASES)
     }
     expect(researchProblems(w)).toEqual(problems);
   });
+
+/**
+ * #358 C5 — the target's measure (`targetWindow`, `targetVerdict`), on a page of its own: a thread whose content after
+ * the target can be cut, no follower; the link's move brings the target 100 px under the thread's top (far from the
+ * end, or 50 px from it with the content after it cut), "↓ 맨 아래로" drawn a frame later (not when near). Then, from a
+ * window of 1 s: kept still; the thread moved 14 px for one frame and back, 300 ms or 900 ms in; the button gone for one
+ * frame; the button gone for one frame and, in another, the thread 50 px from its end (the content after it cut, the
+ * target where it was).
+ */
+const TARGET_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0}
+[data-testid="thread"]{height:500px;width:420px;overflow-y:auto;overflow-anchor:none}
+.msg{min-height:300px;border-bottom:1px solid #ccc;box-sizing:border-box}
+#filler{height:3000px}
+</style></head><body>
+<div data-testid="thread"><div class="col">
+${Array.from({ length: 10 }, (_, i) => `<div class="msg">메시지 ${i + 1}</div>`).join("\n")}
+<div class="msg" id="m-target">대상</div>
+<div id="filler"></div>
+</div></div>
+<script>
+const thread = document.querySelector('[data-testid="thread"]');
+const target = document.getElementById("m-target");
+const filler = document.getElementById("filler");
+const button = (on) => {
+  const b = document.querySelector(".jump");
+  if (on && !b) document.body.append(Object.assign(document.createElement("div"), { className: "jump", textContent: "↓ 맨 아래로" }));
+  if (!on && b) b.remove();
+};
+// One frame: changed in an animation frame (so painted), put back in the next.
+const oneFrame = (change, back) => requestAnimationFrame(() => { change(); requestAnimationFrame(back); });
+const later = (ms, f) => setTimeout(f, ms);
+window.go = (kind) => {
+  if (kind === "near") filler.style.height = "150px";
+  thread.scrollTop = target.offsetTop - 100;
+  if (kind !== "near") requestAnimationFrame(() => button(true));
+  const move = () => oneFrame(() => (thread.scrollTop += 14), () => (thread.scrollTop -= 14));
+  if (kind === "move") later(300, move);
+  if (kind === "moveLate") later(900, move);
+  if (kind === "noButton" || kind === "noButtonNear") later(300, () => oneFrame(() => button(false), () => button(true)));
+  if (kind === "noButtonNear")
+    later(600, () => oneFrame(() => (filler.style.height = "150px"), () => (filler.style.height = "3000px")));
+};
+</script></body></html>`;
+
+const TARGET_CASES = [
+  { kind: "stay", name: "그대로", far: true, problems: [] },
+  { kind: "move", name: "한 프레임 14px 이동 후 복귀", far: true, problems: [TARGET.moved] },
+  { kind: "moveLate", name: "창 후반 한 프레임 14px 이동 후 복귀", far: true, problems: [TARGET.moved] },
+  { kind: "noButton", name: "버튼이 한 프레임 빠짐", far: true, problems: [TARGET.gone] },
+  {
+    kind: "noButtonNear",
+    name: "버튼이 한 프레임 빠지고, 다른 프레임은 맨 아래 50px",
+    far: true,
+    problems: [TARGET.gone],
+  },
+  { kind: "near", name: "맨 아래 50px에서 들어옴 — 버튼 없어도 됨", far: false, problems: [] },
+] as const;
+
+for (const { kind, name, far, problems } of TARGET_CASES)
+  test(`결과 링크 대상 계측: ${name}`, async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop", "the page's own probe: once");
+    await page.route("**/__thread-follow-target", (route) =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: TARGET_PAGE }),
+    );
+    await page.addInitScript(
+      () => ((window as unknown as { __followTarget: string }).__followTarget = "m-target"),
+    );
+    await instrument(page);
+    await page.goto("/__thread-follow-target");
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
+      .toBeGreaterThan(0);
+    await page.evaluate((k) => (window as unknown as { go: (k: string) => void }).go(k), kind);
+    await expect.poll(async () => (await logSince(page)).some((f) => f.targetIn)).toBe(true);
+    const from = (await logSince(page)).find((f) => f.targetIn)!.t;
+    await frameAfter(page, from + 1000);
+    const win = targetWindow(await logSince(page), from + 1000);
+    expect(win, "the window").not.toBeNull();
+    const v = targetVerdict(win!);
+    test.info().annotations.push({ type: "target", description: JSON.stringify(v) });
+    expect(v.far, "far from the end as it came into view").toBe(far);
+    expect(v.problems).toEqual(problems);
+    if (kind === "move" || kind === "moveLate") {
+      expect(v.max, "the one frame's move (px)").toBeGreaterThanOrEqual(13);
+      expect(v.max).toBeLessThanOrEqual(15);
+    }
+  });
+
+/** A synthetic C5 record (review round 2's): a frame every 16 ms from the target's coming into view, through 1 s. */
+const record = (edit: (f: Logged, i: number) => void = () => {}): Logged[] =>
+  Array.from({ length: 64 }, (_, i) => {
+    const f: Logged = {
+      t: 1000 + i * 16,
+      gap: 900,
+      jump: i > 0,
+      plain: 0,
+      answersIn: true,
+      targetTop: 100,
+      targetIn: true,
+      textIn: false,
+    };
+    edit(f, i);
+    return f;
+  });
+const RECORDS: { name: string; log: Logged[]; far: boolean; problems: string[] }[] = [
+  { name: "그대로", log: record(), far: true, problems: [] },
+  { name: "2px 이동", log: record((f, i) => i === 20 && (f.targetTop = 102)), far: true, problems: [] },
+  {
+    name: "한 프레임 14px 이동 후 복귀",
+    log: record((f, i) => i === 20 && (f.targetTop = 114)),
+    far: true,
+    problems: [TARGET.moved],
+  },
+  {
+    name: "창 후반 14px 이동 후 복귀",
+    log: record((f, i) => i === 58 && (f.targetTop = 86)),
+    far: true,
+    problems: [TARGET.moved],
+  },
+  {
+    name: "대상 요소 사라짐",
+    log: record((f, i) => i === 30 && Object.assign(f, { targetTop: null, targetIn: false })),
+    far: true,
+    problems: [TARGET.out, TARGET.moved],
+  },
+  {
+    name: "버튼 한 프레임 누락, 모든 프레임 80px 초과",
+    log: record((f, i) => i === 30 && (f.jump = false)),
+    far: true,
+    problems: [TARGET.gone],
+  },
+  {
+    name: "버튼 누락과 다른 프레임의 하단 거리 80px",
+    log: record((f, i) => {
+      if (i === 30) f.jump = false;
+      if (i === 40) f.gap = 80;
+    }),
+    far: true,
+    problems: [TARGET.gone],
+  },
+  {
+    name: "버튼이 0.1초 넘게 늦음",
+    log: record((f, i) => (f.jump = i > 8)),
+    far: true,
+    problems: [TARGET.late],
+  },
+  {
+    name: "들어올 때 맨 아래 80px 이내 — 버튼 없어도 됨",
+    log: record((f) => Object.assign(f, { gap: 60, jump: false })),
+    far: false,
+    problems: [],
+  },
+];
+
+test("판정 함수: 결과 링크 대상(C5)의 합성 기록", () => {
+  test.skip(test.info().project.name !== "desktop", "pure functions: once");
+  for (const { name, log, far, problems } of RECORDS) {
+    const win = targetWindow(log, log.at(-1)!.t);
+    expect(win, name).not.toBeNull();
+    const v = targetVerdict(win!);
+    expect(v.far, `${name}: far`).toBe(far);
+    expect(v.problems, name).toEqual(problems);
+  }
+});
+
+test("판정 함수: 창 끝의 평문 대체는 그 프레임의 기록으로, 첫 표시 시간은 기록된 목록 응답에서만, 대화 모양은 끝난 답으로", () => {
+  test.skip(test.info().project.name !== "desktop", "pure functions: once");
+  const f = (t: number, plain: number): Logged => ({
+    t,
+    gap: 0,
+    jump: false,
+    plain,
+    answersIn: true,
+    targetTop: null,
+    targetIn: false,
+    textIn: false,
+  });
+  // Review round 2's record: four fallbacks still in the window's closing frame (2,108 ms), gone at 2,412 ms.
+  expect(closingFrame([f(1500, 4), f(2108, 4), f(2412, 0)], 2100)?.plain).toBe(4);
+  expect(closingFrame([f(1500, 4), f(2108, 0), f(2412, 0)], 2100)?.plain).toBe(0);
+  expect(closingFrame([f(1500, 0)], 2100), "no frame at the window's end yet").toBeNull();
+  // C8: nothing to measure from without the list's response recorded before the first display.
+  expect(waitFromList(2110, null)).toBeNull();
+  expect(waitFromList(180, 0)).toBeNull();
+  expect(waitFromList(180, 250)).toBeNull();
+  expect(waitFromList(2110, 100)).toBe(2010);
+  // The spec's conversation: finished answers counted, the last one finished.
+  const shape = { top: 0, content: 4000, view: 600, answers: 4, finished: 4, last: 1500, lastFinished: true };
+  expect(seedShapeProblems(shape)).toEqual([]);
+  expect(seedShapeProblems({ ...shape, finished: 3, lastFinished: false })).toEqual([
+    SHAPE.few,
+    SHAPE.lastOpen,
+  ]);
+  expect(seedShapeProblems({ ...shape, content: 1100, last: 1100 })).toEqual([SHAPE.short, SHAPE.lastShort]);
+});
+
+/**
+ * #358 C4·C6·C8 — the seeded conversation as drawn (`seedShape`): its answers counted by their `data-status` — four
+ * finished, or three finished and one still on its way (the last).
+ */
+const shapePage = (last: string) => `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0}
+[data-testid="thread"]{height:600px;width:420px;overflow-y:auto}
+.msg{min-height:1300px;border-bottom:1px solid #ccc}
+</style></head><body>
+<div data-testid="thread"><div class="col">
+${["complete", "complete", "complete", last]
+  .map(
+    (s, i) =>
+      `<div class="msg assistant" data-testid="assistant" data-status="${s}" id="s-${i + 1}">답 ${i + 1}</div>`,
+  )
+  .join("\n")}
+</div></div></body></html>`;
+
+for (const last of ["complete", "streaming"] as const)
+  test(`대화 모양 계측: 끝난 답 3개 뒤 마지막 답 ${last}`, async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop", "the page's own probe: once");
+    await page.route("**/__thread-follow-shape", (route) =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: shapePage(last) }),
+    );
+    await page.goto("/__thread-follow-shape");
+    const s = await seedShape(page);
+    test.info().annotations.push({ type: "shape", description: JSON.stringify(s) });
+    expect(s.answers).toBe(4);
+    expect(seedShapeProblems(s)).toEqual(last === "complete" ? [] : [SHAPE.few, SHAPE.lastOpen]);
+  });
+
+/**
+ * #358 C4 — the move's input as the page had it (`firstInputAt`): its own wheel (desktop) or touchstart (a finger,
+ * mobile), never the moment the test asked for it — here 300 ms before it does.
+ */
+test("입력 시각 계측: 페이지가 받은 첫 휠·touchstart", async ({ page }, info) => {
+  await page.route("**/__thread-follow-input", (route) =>
+    route.fulfill({ contentType: "text/html; charset=utf-8", body: WORDS_PAGE }),
+  );
+  await instrument(page);
+  await page.goto("/__thread-follow-input");
+  await thread(page).evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
+    .toBeGreaterThan(0);
+  expect(await firstInputAt(page), "no input yet").toBeNull();
+  const asked = await pageNow(page);
+  await page.waitForTimeout(300);
+  const mobile = info.project.name === "mobile";
+  await (mobile ? touchUp(page, 200) : wheelUp(page, 200));
+  // (A wheel reaches the page's listener a moment after the call returns: the browser scrolls first.)
+  await expect.poll(() => firstInputAt(page), { message: "the input never reached the page" }).not.toBeNull();
+  const first = await firstInputAt(page);
+  test.info().annotations.push({ type: "input", description: JSON.stringify({ asked, first }) });
+  expect(first?.type).toBe(mobile ? "touchstart" : "wheel");
+  expect(first!.t - asked, "the page's own event, after the wait (ms)").toBeGreaterThanOrEqual(300);
+});

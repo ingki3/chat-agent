@@ -222,6 +222,8 @@ export async function instrument(page: Page) {
       keyInPage: false,
       /** Every painted frame (#358), oldest first. */
       log: [] as Logged[],
+      /** The user's scrolling input as the page had it (#358 C4): each `wheel` and `touchstart` — when, which. */
+      inputs: [] as [number, string][],
       now,
       // Placeholders, set below.
       begin: (() => {}) as (spec: Record<string, unknown>) => void,
@@ -289,16 +291,16 @@ export async function instrument(page: Page) {
     };
     /**
      * The reading place in words now: the first word reaching below the thread's top edge — a line the edge cuts
-     * through first (the one being read), else the first line under it — in the first message reaching below it whose
-     * words do.
+     * through first (the one being read, however little of it is below the edge), else the first line under it — in the
+     * first message reaching below it whose words do.
      */
     const wordAt = (th: Element): WordAt | null => {
       const tb = th.getBoundingClientRect();
       for (const m of th.querySelectorAll(".msg")) {
-        if (m.getBoundingClientRect().bottom <= tb.top + 0.5) continue;
+        if (m.getBoundingClientRect().bottom <= tb.top) continue;
         // Only a message known by its id (an answer) can be found again.
         if (!m.id) return null;
-        for (const w of wordsOf(m)) if (w.bottom > tb.top + 0.5) return { msg: m.id, n: w.n, top: w.top };
+        for (const w of wordsOf(m)) if (w.bottom > tb.top) return { msg: m.id, n: w.n, top: w.top };
         // Only its padding below the edge: the next message's words.
       }
       return null;
@@ -485,6 +487,10 @@ export async function instrument(page: Page) {
       },
       { capture: true },
     );
+    // The user's scrolling input (#358 C4): when the page itself had each wheel or touchstart — never when a test asked
+    // for it (finding the element, moving the mouse, opening a CDP session come first).
+    for (const type of ["wheel", "touchstart"])
+      document.addEventListener(type, () => S.inputs.push([now(), type]), { capture: true, passive: true });
     const bubbleOf = (w: Watch) => {
       if (!w.text || !thread) return null;
       const all = [...thread.querySelectorAll('[data-testid="user-message"]')].filter(
@@ -804,7 +810,7 @@ export async function instrument(page: Page) {
       );
       const js = chunk.filter((e) => path(e).endsWith(".js"));
       const css = chunk.filter((e) => path(e).endsWith(".css"));
-      const list = all.filter((e) => path(e) === `/api/conversations/${conv}/messages`);
+      const list = all.filter((e) => path(e) === `/api/conversations/${conv}/messages` && e.responseEnd > 0);
       return {
         chunkEnd: js.length && css.length ? Math.max(...chunk.map((e) => e.responseEnd)) : null,
         chunkFiles: chunk.length,
@@ -1157,6 +1163,80 @@ export async function frameAfter(page: Page, t: number, timeout = 15_000) {
     { polling: "raf", timeout },
   );
 }
+/** The frame that closes a window ending at `end` (the page's clock): the first painted one counted at or after it. */
+export const closingFrame = (log: Logged[], end: number) => log.find((f) => f.t >= end) ?? null;
+/**
+ * #358 C4: the page's first scrolling input — its first `wheel` or `touchstart`, when the page had it (its clock) — or
+ * null before any.
+ */
+export const firstInputAt = (page: Page) =>
+  page.evaluate(() => {
+    const first = (window as unknown as { __follow: { inputs: [number, string][] } }).__follow.inputs[0];
+    return first ? { t: first[0], type: first[1] } : null;
+  });
+/**
+ * #358 C8: ms from the list's response to the first display — only from a response the page recorded (its
+ * `responseEnd`, above 0) no later than that display; null when there is none to measure from.
+ */
+export function waitFromList(shownAt: number, messagesEnd: number | null): number | null {
+  if (messagesEnd === null || !(messagesEnd > 0) || messagesEnd > shownAt) return null;
+  return shownAt - messagesEnd;
+}
+
+/**
+ * #358 C5: the painted frames from the target's coming into view (the first with it in the thread's view) through the
+ * first one counted at or after `end` (the page's clock) — null until there is such a frame.
+ */
+export function targetWindow(log: Logged[], end: number): Logged[] | null {
+  const i0 = log.findIndex((f) => f.targetIn);
+  if (i0 < 0) return null;
+  const j = log.findIndex((f, i) => i >= i0 && f.t >= end);
+  return j < 0 ? null : log.slice(i0, j + 1);
+}
+/** What can be wrong with C5's window (`targetVerdict`). */
+export const TARGET = {
+  out: "the target out of the thread's view in a frame",
+  moved: "the target's top edge moved more than 2 px",
+  never: "↓ 맨 아래로 never shown (the target far from the end)",
+  late: "↓ 맨 아래로 later than 100 ms after the target came into view",
+  gone: "↓ 맨 아래로 missing in a frame since it showed",
+} as const;
+export type TargetVerdict = {
+  /** The target's top edge: its largest move from where it came into view (px). */
+  max: number;
+  frames: number;
+  /** More than 80 px from the end in the frame it came into view: "↓ 맨 아래로" is due. */
+  far: boolean;
+  /** "↓ 맨 아래로" first shown (ms after the target came into view; null: never). */
+  on: number | null;
+  /** The frames without it (ms after the target came into view). */
+  noButton: number[];
+  problems: string[];
+};
+/**
+ * C5 judged on its window (`targetWindow`): the target in view in every frame, its top edge moved ≤ 2 px; when it came
+ * into view more than 80 px from the end — decided in that frame, never by a later one — "↓ 맨 아래로" within 100 ms of
+ * it, then in every frame of the window.
+ */
+export function targetVerdict(win: Logged[]): TargetVerdict {
+  const first = win[0]!;
+  const top0 = first.targetTop;
+  const max = Math.max(
+    0,
+    ...win.map((f) => (f.targetTop === null || top0 === null ? Infinity : Math.abs(f.targetTop - top0))),
+  );
+  const far = first.gap > 80;
+  const i = win.findIndex((f) => f.jump);
+  const on = i < 0 ? null : win[i]!.t - first.t;
+  const problems: string[] = [];
+  if (!win.every((f) => f.targetIn)) problems.push(TARGET.out);
+  if (max > 2) problems.push(TARGET.moved);
+  if (far && on === null) problems.push(TARGET.never);
+  if (far && on !== null && on > 100) problems.push(TARGET.late);
+  if (far && i >= 0 && !win.slice(i).every((f) => f.jump)) problems.push(TARGET.gone);
+  const noButton = win.filter((f) => !f.jump).map((f) => Math.round(f.t - first.t));
+  return { max, frames: win.length, far, on, noButton, problems };
+}
 /**
  * When the page had the renderer's chunk (both files) and the conversation's first page of messages, from its own
  * resource timing (`responseEnd`, the page's clock) — null for what it has not had.
@@ -1206,31 +1286,69 @@ export async function seedMixed(page: Page, baseURL: string, title: string) {
 }
 
 /**
- * The seeded conversation as drawn: the thread's scroll position, its content's and its view's heights, its answers,
- * the last one's height.
+ * The seeded conversation as drawn: the thread's scroll position, its content's and its view's heights, its answers and
+ * those finished (`data-status="complete"` — not one still on its way, stopped or failed), the last one's height and
+ * whether it finished.
  */
-export type SeedShape = { top: number; content: number; view: number; answers: number; last: number };
+export type SeedShape = {
+  top: number;
+  content: number;
+  view: number;
+  answers: number;
+  finished: number;
+  last: number;
+  lastFinished: boolean;
+};
 export const seedShape = (page: Page): Promise<SeedShape> =>
   thread(page).evaluate((el) => {
     const answers = [...el.querySelectorAll('[data-testid="assistant"]')];
+    const done = (a: Element | undefined) => a?.getAttribute("data-status") === "complete";
     return {
       top: el.scrollTop,
       content: el.scrollHeight,
       view: el.clientHeight,
       answers: answers.length,
+      finished: answers.filter((a) => done(a)).length,
       last: answers.at(-1)?.getBoundingClientRect().height ?? 0,
+      lastFinished: done(answers.at(-1)),
     };
   });
 
+/** What keeps a seeded conversation from being the spec's C4 one (`expectSeedShape`). */
+export const SHAPE = {
+  few: "fewer than 4 finished answers",
+  lastOpen: "the last answer not finished",
+  short: "the content less than twice the thread's height",
+  lastShort: "the last answer less than twice the thread's height",
+} as const;
+export function seedShapeProblems(s: SeedShape): string[] {
+  const out: string[] = [];
+  if (s.finished < 4) out.push(SHAPE.few);
+  if (!s.lastFinished) out.push(SHAPE.lastOpen);
+  if (s.content < 2 * s.view) out.push(SHAPE.short);
+  if (s.last < 2 * s.view) out.push(SHAPE.lastShort);
+  return out;
+}
 /**
- * The spec's C4 conversation, checked as drawn: four finished answers or more, twice the thread's height or more, its
- * last answer too.
+ * The spec's C4 conversation, checked as drawn: four finished answers or more, the last one finished too, twice the
+ * thread's height or more, its last answer too.
  */
 export function expectSeedShape(s: SeedShape) {
-  expect(s.answers, "finished answers").toBeGreaterThanOrEqual(4);
-  expect(s.content, "the content twice the thread's height or more (px)").toBeGreaterThanOrEqual(2 * s.view);
-  expect(s.last, "the last answer twice the thread's height or more (px)").toBeGreaterThanOrEqual(2 * s.view);
+  expect(seedShapeProblems(s), `the spec's conversation as drawn: ${JSON.stringify(s)}`).toEqual([]);
 }
+/** #358 C5: the answers drawn above the element `id` (in the document's order), and how many of them finished. */
+export const answersAbove = (page: Page, id: string) =>
+  thread(page).evaluate((el, t) => {
+    const target = document.getElementById(t);
+    const above = [...el.querySelectorAll('[data-testid="assistant"]')].filter(
+      (a) =>
+        !!target && a !== target && !!(a.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING),
+    );
+    return {
+      answers: above.length,
+      finished: above.filter((a) => a.getAttribute("data-status") === "complete").length,
+    };
+  }, id);
 
 /**
  * Waits until the thread has not scrolled for 400 ms (a wheel's, a key's or a fling's animation over — one that stalls
