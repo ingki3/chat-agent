@@ -461,16 +461,17 @@ export function ChatPage() {
       setResearchAsked(true);
       const r = await research.start(id, text, fileIds);
       const card = Message.safeParse(r.assistant);
-      if (card.success) cardDue.current = card.data.id;
+      const due = card.success ? card.data.id : null;
+      if (due) cardDue.current = due;
+      // Its files are read again on their own: the move waits for the list's read only.
+      const files = qc.invalidateQueries({ queryKey: ["files", id] });
       // A read sent from now on (a first read still on its way would not have the card, reread.ts).
-      await Promise.all([
-        rereadQuery(qc, ["messages", id]),
-        qc.invalidateQueries({ queryKey: ["files", id] }),
-      ]);
-      // That read did not bring it (it failed): no move when some later read does, long after.
+      await rereadQuery(qc, ["messages", id]);
+      // That read did not bring this card (it failed): no move when some later read does, long after.
       const read = qc.getQueryData<{ pages: { items: { id: string }[] }[] }>(["messages", id]);
-      const due = cardDue.current;
-      if (due && !read?.pages.some((pg) => pg.items.some((m) => m.id === due))) cardDue.current = null;
+      if (due && cardDue.current === due && !read?.pages.some((pg) => pg.items.some((m) => m.id === due)))
+        cardDue.current = null;
+      await files;
     },
     [id, qc],
   );
@@ -631,8 +632,10 @@ export function ChatPage() {
   const resultId = newResult ? (conv.data?.newResultMessageId ?? null) : null;
   const settled = messages.isSuccess && !messages.isFetching && !!list;
   const resultLoaded = settled && (resultId === null || !!list?.some((m) => m.id === resultId));
-  // …and is shown (#358: while the first display waits, the result is not seen — leaving then keeps "새 결과").
-  const resultShown = resultLoaded && !!shown;
+  // …and drawn (#358): the thread on screen — not the "can't open" view of a failed read of the conversation — with the
+  // result in its shown list. While the first display waits it is not seen: leaving then keeps "새 결과".
+  const resultShown =
+    resultLoaded && !conv.isError && !!shown && (resultId === null || shown.some((m) => m.id === resultId));
   const linkOk = !target || found || foundOnce;
   // The link's own search (searching / found / stopped; the hash stays after it is found): only while it is
   // searching, or stopped on this very result, does it stand in for the refresh below — a found link, or a newer

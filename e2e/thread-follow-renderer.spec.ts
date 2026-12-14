@@ -3,6 +3,7 @@ import { SON, csrf, newMember, signIn, useAccount } from "./helpers.js";
 import {
   assetTimes,
   box,
+  expectSeedShape,
   firstAnswerAt,
   frameAfter,
   holdRenderer,
@@ -12,8 +13,8 @@ import {
   post,
   readingPlace,
   runEnded,
-  scrollTop,
   seedMixed,
+  seedShape,
   thread,
   touchUp,
   wheelUp,
@@ -55,7 +56,10 @@ for (const { input, project } of INPUTS)
     await page.goto(`/c/${c.id}`);
     const shownAt = await firstAnswerAt(page);
     const place = await readingPlace(page, null, "word");
-    const top0 = await scrollTop(page);
+    // The spec's conversation as drawn (four answers or more, twice the thread's height, its last answer too).
+    const shape = await seedShape(page);
+    expectSeedShape(shape);
+    const top0 = shape.top;
     const startAt = await pageNow(page);
     expect(
       startAt - shownAt,
@@ -67,7 +71,7 @@ for (const { input, project } of INPUTS)
       input === "touch" ? "held" : "scrolls",
     );
     const endedAt = await place.endedAt();
-    expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
+    expect(top0 - (await seedShape(page)).top, "moved up by the user (px)").toBeGreaterThanOrEqual(300);
     await expect
       .poll(async () => (await assetTimes(page, c.id)).chunkEnd, {
         message: "the renderer's chunk never came",
@@ -181,6 +185,8 @@ test("C6: 처음 연 대화를 맨 아래에서 — 렌더러가 늦게 와도 �
     "↓ 맨 아래로 shown",
   ).toBe(false);
   await expect(thread(page).locator(".md.plain")).toHaveCount(0);
+  // C4's conversation, as the spec has it.
+  expectSeedShape(await seedShape(page));
 });
 
 test("C8a: 렌더러가 오지 않으면 목록 응답 뒤 2초에 평문으로 보인다", async ({ page, baseURL }, info) => {
@@ -197,6 +203,7 @@ test("C8a: 렌더러가 오지 않으면 목록 응답 뒤 2초에 평문으로 
   expect(wait, "from the list's response (ms)").toBeGreaterThanOrEqual(1700);
   expect(wait).toBeLessThanOrEqual(2300);
   expect(first.plain, "as plain text, in that very frame").toBeGreaterThan(0);
+  expectSeedShape(await seedShape(page));
 });
 
 test("C8b: 첫 표시 실측 — 렌더러를 늦추지 않으면 목록 응답 뒤 얼마 만에 답이 보이나", async ({
@@ -215,6 +222,7 @@ test("C8b: 첫 표시 실측 — 렌더러를 늦추지 않으면 목록 응답 
     description: JSON.stringify({ wait, plain: first.plain, ...assets }),
   });
   expect(wait, "within the cap (ms)").toBeLessThanOrEqual(2300);
+  expectSeedShape(await seedShape(page));
 });
 
 test("첫 표시를 기다리는 동안 보낸 글은 말풍선이나 목록으로 프레임마다 보이고, 목록은 바로 보인다", async ({
@@ -323,6 +331,62 @@ test("예약 결과는 그려진 뒤에 읽음 — 첫 표시 전에 떠나면 '
   } finally {
     await again.close();
   }
+});
+
+test("예약 결과 — 대화를 다시 읽지 못해 스레드 대신 '열 수 없어요'가 보이는 동안 목록이 와도 '새 결과'가 남는다", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(150_000);
+  const me = await newMember(browser, baseURL!, "first-display-result-missing");
+  await signIn(page, baseURL!, me);
+  await instrument(page);
+  const id = await scheduleResult(page, baseURL!);
+  for (const text of ["/md", "/burst 300"]) await post(page.request, baseURL!, id, text);
+  expect(await newResult(page, id)).toBe(true);
+  // The conversation's reads: the first answered, later ones refused (the query's own retry too).
+  let convReads = 0;
+  let refuse = false;
+  await page.route(
+    (u) => u.pathname === `/api/conversations/${id}`,
+    (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      convReads++;
+      if (!refuse) return route.continue();
+      return route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "unavailable", message: "synthetic" } }),
+      });
+    },
+  );
+  // Its list's first read held until the conversation's read has failed.
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  let held = 0;
+  await page.route(
+    (u) => u.pathname === `/api/conversations/${id}/messages`,
+    async (route) => {
+      if (route.request().method() === "GET" && held++ === 0) await gate;
+      await route.continue().catch(() => {});
+    },
+  );
+  await page.goto(`/c/${id}`);
+  await expect.poll(() => convReads).toBeGreaterThan(0);
+  await expect.poll(() => held).toBeGreaterThan(0);
+  // Read again once it is stale (5 s): the window shown again — refused, so the thread goes ("열 수 없어요").
+  await page.waitForTimeout(5_500);
+  refuse = true;
+  await page.evaluate(() => dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByRole("heading", { name: "대화를 열 수 없어요" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("thread")).toHaveCount(0);
+  // The list comes now, the renderer too (not held): past the first display's cap, still a new result.
+  release();
+  await expect.poll(async () => (await assetTimes(page, id)).messagesEnd, { timeout: 15_000 }).not.toBeNull();
+  await page.waitForTimeout(2500);
+  await expect(page.getByTestId("thread")).toHaveCount(0);
+  expect(await newResult(page, id), "seen while its thread was not on screen").toBe(true);
 });
 
 // (A fresh conversation for the account's own new-chat flow is not gated: nothing in its list needs the renderer.)

@@ -44,10 +44,10 @@ type WatchSpec = {
   /** For `click`: what is clicked. */
   selector: string | null;
   /**
-   * A 🔬 깊이 조사 question (#344): the answer is its card — ① needs the bottom edge of the card's message in view (in
-   * the same frame as the distance), ② is each change of the card's stage (`data-status`), and the answer is over
-   * once that card is `done` with its report card in the same message (never its message's own `complete`, which it
-   * has from the start).
+   * A 🔬 깊이 조사 question (#344): the answer is its card — ① needs the card itself there with its bottom edge in view
+   * (in the same frame as the distance; its message can be drawn before it), ② is each change of the card's stage
+   * (`data-status`), and the answer is over once that card is `done` with the summary text and the report card in the
+   * same answer, in one frame (never its message's own `complete`, which it has from the start).
    */
   research: boolean;
 };
@@ -135,10 +135,14 @@ export async function instrument(page: Page) {
       top: number;
       tbTop: number;
       msgs: [Element, number, number][] | null;
-      /** "↓ 맨 아래로" shown; the bottom edge of the answer's message in view; a 🔬 card's stage and its report card. */
+      /**
+       * "↓ 맨 아래로" shown; a 🔬 answer's card (`research-card`) there with its bottom edge in view, the card's stage,
+       * the answer's summary text (a text part drawn outside the card) and its report card (`artifact-card`).
+       */
       jump: boolean;
-      answerWhole: boolean;
+      cardWhole: boolean;
       status: string | null;
+      summary: boolean;
       report: boolean;
       /** Plain-text fallbacks in the thread (`.md.plain`); an answer at least partly in view. */
       plain: number;
@@ -149,8 +153,8 @@ export async function instrument(page: Page) {
       /** A user's message whose text holds `window.__followText` is in the thread (its bubble on its way, or listed). */
       textIn: boolean;
       /**
-       * While a move's end is found in words: the first word at or below the thread's top edge in this frame, and where
-       * each word that was such a first word in an earlier frame of the move is in this one (keyed `msg n`).
+       * While a move's end is found in words: the first word reaching below the thread's top edge in this frame, and
+       * where each word that was such a first word in an earlier frame of the move is in this one (keyed `msg n`).
        */
       wordAt: WordAt | null;
       cands: Record<string, number> | null;
@@ -231,8 +235,9 @@ export async function instrument(page: Page) {
       placeUntil: (() => null) as (t: number) => unknown,
       result: () => null as unknown,
       /**
-       * When the page had the renderer's chunk (`/assets/Markdown-*`, its .js and its .css: the later `responseEnd`) and
-       * the conversation's first page of messages (its first `responseEnd`) — null for what it has not had.
+       * When the page had the renderer's chunk (`/assets/Markdown-*`: its .js and its .css both answered — the later
+       * `responseEnd`; null while either has not, whichever came first) and the conversation's first page of messages
+       * (its first `responseEnd`) — null for what it has not had.
        */
       assets: (() => null) as (conv: string) => unknown,
     };
@@ -264,7 +269,10 @@ export async function instrument(page: Page) {
     const lastWordIn = (el: Element) =>
       Math.max(0, ...[...(el.textContent ?? "").matchAll(/단어(\d+)/g)].map((m) => Number(m[1])));
     const answerOf = (w: Watch) => (w.answerId ? document.getElementById(w.answerId) : null);
-    /** Words (`단어N`, the fake runtime's) of a message, with their line's top edge — each from its own text `Range`. */
+    /**
+     * Words (`단어N`, the fake runtime's) of a message, with their line's top and bottom edges — each from its own text
+     * `Range`, in reading order.
+     */
     const wordsOf = function* (m: Element) {
       const walker = document.createTreeWalker(m, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -274,17 +282,25 @@ export async function instrument(page: Page) {
           const r = document.createRange();
           r.setStart(node, match.index);
           r.setEnd(node, match.index + match[0].length);
-          yield { n: Number(match[1]), top: r.getBoundingClientRect().top };
+          const b = r.getBoundingClientRect();
+          yield { n: Number(match[1]), top: b.top, bottom: b.bottom };
         }
       }
     };
-    /** The reading place in words now: the first word at or below the thread's top edge, of the message there. */
+    /**
+     * The reading place in words now: the first word reaching below the thread's top edge — a line the edge cuts
+     * through first (the one being read), else the first line under it — in the first message reaching below it whose
+     * words do.
+     */
     const wordAt = (th: Element): WordAt | null => {
       const tb = th.getBoundingClientRect();
-      const m = [...th.querySelectorAll(".msg")].find((x) => x.getBoundingClientRect().bottom > tb.top + 4);
-      // Only a message known by its id (an answer) can be found again.
-      if (!m || !m.id) return null;
-      for (const w of wordsOf(m)) if (w.top >= tb.top - 0.5) return { msg: m.id, n: w.n, top: w.top };
+      for (const m of th.querySelectorAll(".msg")) {
+        if (m.getBoundingClientRect().bottom <= tb.top + 0.5) continue;
+        // Only a message known by its id (an answer) can be found again.
+        if (!m.id) return null;
+        for (const w of wordsOf(m)) if (w.bottom > tb.top + 0.5) return { msg: m.id, n: w.n, top: w.top };
+        // Only its padding below the edge: the next message's words.
+      }
       return null;
     };
     /** Where that word is now (its line's top edge, px), found again in its message; null when it is not there. */
@@ -494,8 +510,9 @@ export async function instrument(page: Page) {
         tbTop: tb.top,
         msgs: null,
         jump: !!document.querySelector(".jump"),
-        answerWhole: false,
+        cardWhole: false,
         status: null,
+        summary: false,
         report: false,
         plain: th.querySelectorAll(".md.plain").length,
         answersIn: [...th.querySelectorAll('[data-testid="assistant"]')].some((a) => inside(a, tb, false)),
@@ -525,10 +542,16 @@ export async function instrument(page: Page) {
         f.bubbleIn = !!b && inside(b, tb, true);
         const a = answerOf(w);
         f.answerIn = !!a && inside(a, tb, false);
-        f.answerWhole = !!a && inside(a, tb, true);
         f.word = a ? lastWordIn(a) : 0;
         if (w.research && a) {
-          f.status = a.querySelector('[data-testid="research-card"]')?.getAttribute("data-status") ?? null;
+          // The card itself (not its message: the message can be drawn before its card is).
+          const card = a.querySelector('[data-testid="research-card"]');
+          f.cardWhole = !!card && inside(card, tb, true);
+          f.status = card?.getAttribute("data-status") ?? null;
+          // The summary: text the answer draws outside its card (`.md`, plain text too), not empty.
+          f.summary = [...a.querySelectorAll(".md")].some(
+            (el) => !el.closest('[data-testid="research-card"]') && (el.textContent ?? "").trim() !== "",
+          );
           f.report = !!a.querySelector('[data-testid="artifact-card"]');
         }
         const u = th.querySelector('[data-testid="send-unknown"]');
@@ -608,8 +631,8 @@ export async function instrument(page: Page) {
       const since = f.t - w.t0;
       if (w.jumpGone === null && !f.jump) w.jumpGone = since;
       if (w.research) {
-        // ① within 0.5 s: ≤ 80 px from the bottom with the bottom edge of the card's message in view — in one frame.
-        if (w.first === null && since <= 500 && f.gap <= 80 && f.answerWhole) {
+        // ① within 0.5 s: ≤ 80 px from the bottom with the card there and its bottom edge in view — in one frame.
+        if (w.first === null && since <= 500 && f.gap <= 80 && f.cardWhole) {
           w.first = since;
           w.firstGap = f.gap;
         }
@@ -618,8 +641,8 @@ export async function instrument(page: Page) {
           w.stages.push({ status: f.status, t: since, ok: null });
         for (const st of w.stages)
           if (st.ok === null && since - st.t <= 500 && f.gap <= 80) st.ok = since - st.t;
-        // Over: the card done, with its report card in the same message.
-        if (w.doneAt === null && f.status === "done" && f.report) w.doneAt = f.t;
+        // Over: the card done, with the summary text and the report card in the same answer — in one frame.
+        if (w.doneAt === null && f.status === "done" && f.summary && f.report) w.doneAt = f.t;
       }
       // ① within 0.5 s: ≤ 80 px from the bottom, the request's bubble's bottom edge (or the new answer) in view.
       else if (w.first === null && since <= 500 && f.gap <= 80) {
@@ -775,11 +798,18 @@ export async function instrument(page: Page) {
     S.assets = (conv) => {
       const all = performance.getEntriesByType("resource") as PerformanceResourceTiming[];
       const path = (e: PerformanceResourceTiming) => new URL(e.name, location.href).pathname;
-      const chunk = all.filter((e) => /^\/assets\/Markdown-[^/]+\.(js|css)$/.test(path(e)));
+      // An entry is added once its response has ended (one with no end yet, or none at all, is not there).
+      const chunk = all.filter(
+        (e) => /^\/assets\/Markdown-[^/]+\.(js|css)$/.test(path(e)) && e.responseEnd > 0,
+      );
+      const js = chunk.filter((e) => path(e).endsWith(".js"));
+      const css = chunk.filter((e) => path(e).endsWith(".css"));
       const list = all.filter((e) => path(e) === `/api/conversations/${conv}/messages`);
       return {
-        chunkEnd: chunk.length ? Math.max(...chunk.map((e) => e.responseEnd)) : null,
+        chunkEnd: js.length && css.length ? Math.max(...chunk.map((e) => e.responseEnd)) : null,
         chunkFiles: chunk.length,
+        chunkJs: js.length ? Math.max(...js.map((e) => e.responseEnd)) : null,
+        chunkCss: css.length ? Math.max(...css.map((e) => e.responseEnd)) : null,
         messagesEnd: list.length ? Math.min(...list.map((e) => e.responseEnd)) : null,
       };
     };
@@ -922,17 +952,18 @@ const STAGES = ["planning", "clarifying", "awaiting_approval", "researching", "w
 
 /**
  * What is wrong with one 🔬 question's measure (#344 spec C1 ①–④) — nothing: [].
- * ① within 0.5 s of the reference moment ≤ 80 px with the card message's bottom edge in view, in one frame; "↓ 맨 아래로"
- * gone within 0.5 s of it (when it showed); ② every stage the card showed, in order and none twice, ≤ 80 px within
- * 0.5 s of showing — the plan to approve, a stage of the research and the end among them; ③ the end (the card done,
- * its report card in the same message) ≤ 2 px within 1 s; ④ the button added 0 times from the reference moment on.
+ * ① within 0.5 s of the reference moment ≤ 80 px with the card there and its bottom edge in view, in one frame;
+ * "↓ 맨 아래로" gone within 0.5 s of it (when it showed); ② every stage the card showed, in order and none twice, ≤ 80 px
+ * within 0.5 s of showing — the plan to approve, a stage of the research and the end among them; ③ the end (the card
+ * done, the summary text and the report card in the same answer) ≤ 2 px within 1 s; ④ the button added 0 times from
+ * the reference moment on.
  */
 export function researchProblems(w: Followed): string[] {
   const out: string[] = [];
   if (w.t0 === null) out.push("no reference moment");
   if (w.keyInPage) out.push("a send's key in a data-key");
   if (w.first === null || w.first > 500)
-    out.push(`① not ≤ 80 px with the card message's bottom edge in view within 0.5 s (${w.first})`);
+    out.push(`① not ≤ 80 px with the card's bottom edge in view within 0.5 s (${w.first})`);
   if (w.jumpGone === null || w.jumpGone > 500)
     out.push(`"↓ 맨 아래로" still showing 0.5 s after the reference moment (${w.jumpGone})`);
   const seen = w.stages.map((st) => st.status);
@@ -944,7 +975,7 @@ export function researchProblems(w: Followed): string[] {
     out.push(`② stages out of order or twice: ${seen.join(" → ")}`);
   for (const st of w.stages)
     if (st.ok === null || st.ok > 500) out.push(`② stage ${st.status}: not ≤ 80 px within 0.5 s`);
-  if (w.done === null) out.push("③ the card never seen done with its report");
+  if (w.done === null) out.push("③ the card never seen done with its summary and report");
   else if (w.done2 === null || w.done2 > 1000) out.push(`③ not ≤ 2 px within 1 s of the end (${w.done2})`);
   if (w.jumps !== 0) out.push(`④ "↓ 맨 아래로" added ${w.jumps} times`);
   return out;
@@ -952,8 +983,9 @@ export function researchProblems(w: Followed): string[] {
 
 /**
  * #344: one 🔬 question measured on its card (spec C1, C2): `begin` before `act` (which asks it); the plan approved once
- * the card shows it; then until the card is done with its report, and 1 s more. `ref`: the new answer's insertion
- * (`answer` — the card drawn: the server took the question) or the thread's first connection (`thread`, a new chat).
+ * the card shows it; then until the card is done with its summary and report, and 1 s more. `ref`: the new answer's
+ * insertion (`answer` — the card drawn: the server took the question) or the thread's first connection (`thread`, a
+ * new chat).
  */
 export async function followedResearch(page: Page, act: () => Promise<unknown>, ref: "answer" | "thread") {
   await begin(page, { ref, research: true });
@@ -964,7 +996,7 @@ export async function followedResearch(page: Page, act: () => Promise<unknown>, 
   await expect
     .poll(async () => (await readWatch(page))?.done ?? null, {
       timeout: 90_000,
-      message: "the card never seen done with its report",
+      message: "the card never seen done with its summary and report",
     })
     .not.toBeNull();
   // ③'s second.
@@ -1138,6 +1170,8 @@ export const assetTimes = (page: Page, conv: string) =>
             assets: (c: string) => {
               chunkEnd: number | null;
               chunkFiles: number;
+              chunkJs: number | null;
+              chunkCss: number | null;
               messagesEnd: number | null;
             };
           };
@@ -1169,6 +1203,33 @@ export async function seedMixed(page: Page, baseURL: string, title: string) {
   for (const text of ["/md", "/burst 300", "/md", "/burst 900"])
     await post(page.request, baseURL, c.id, text);
   return c;
+}
+
+/**
+ * The seeded conversation as drawn: the thread's scroll position, its content's and its view's heights, its answers,
+ * the last one's height.
+ */
+export type SeedShape = { top: number; content: number; view: number; answers: number; last: number };
+export const seedShape = (page: Page): Promise<SeedShape> =>
+  thread(page).evaluate((el) => {
+    const answers = [...el.querySelectorAll('[data-testid="assistant"]')];
+    return {
+      top: el.scrollTop,
+      content: el.scrollHeight,
+      view: el.clientHeight,
+      answers: answers.length,
+      last: answers.at(-1)?.getBoundingClientRect().height ?? 0,
+    };
+  });
+
+/**
+ * The spec's C4 conversation, checked as drawn: four finished answers or more, twice the thread's height or more, its
+ * last answer too.
+ */
+export function expectSeedShape(s: SeedShape) {
+  expect(s.answers, "finished answers").toBeGreaterThanOrEqual(4);
+  expect(s.content, "the content twice the thread's height or more (px)").toBeGreaterThanOrEqual(2 * s.view);
+  expect(s.last, "the last answer twice the thread's height or more (px)").toBeGreaterThanOrEqual(2 * s.view);
 }
 
 /**

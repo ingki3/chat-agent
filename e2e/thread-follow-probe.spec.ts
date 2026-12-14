@@ -1,9 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 import {
+  assetTimes,
   begin,
   dragScrollbarUp,
   instrument,
+  pageNow,
   pageUp,
+  placeStart,
   readingPlace,
   readWatch,
   researchProblems,
@@ -303,10 +306,121 @@ for (const { ends, after, at } of WORD_CASES)
   });
 
 /**
- * #344 — a 🔬 card's measure (`begin({ research: true })`): its message is `complete` from the start (the app's), its
- * stages are its card's `data-status`, its end the card `done` with its report card in the same message. A page of
- * its own: the card inserted (the reference moment) and taken through stages, the thread brought to its end after
- * each — or left 300 px up for 700 ms in one stage, a stage skipped, done with no report, the report before done.
+ * #358 — the reading place in words when the thread's top edge cuts through a line: that line is the one being read,
+ * so its first word is the place (not the first word of the line under it). Lines of words, each a block of its own,
+ * the edge through line 20 (8 px of its 24 above the edge); then only that line moved 30 px (a transform: the lines
+ * under it stay) — it reads 30 px — or only the line under it — it reads ≤ 2 px.
+ */
+const LINES_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0}
+[data-testid="thread"]{position:relative;height:600px;width:420px;overflow-y:auto;overflow-anchor:none}
+.line{margin:0;height:24px;line-height:24px;white-space:nowrap}
+</style></head><body>
+<div data-testid="thread"><div class="col">
+<div class="msg assistant" data-testid="assistant" id="lines-1">${Array.from(
+  { length: 60 },
+  (_, i) => `<p class="line">${Array.from({ length: 5 }, (_, j) => `단어${i * 5 + j + 1}`).join(" ")}</p>`,
+).join("")}</div>
+</div></div>
+</body></html>`;
+
+for (const moved of ["edge", "under"] as const)
+  test(`읽던 자리 계측, 글 단위: 위쪽 끝에 걸친 줄 — ${moved === "edge" ? "그 줄만 움직이면 잰다" : "아래 줄만 움직이면 그대로"}`, async ({
+    page,
+  }, info) => {
+    test.skip(info.project.name !== "desktop", "the page's own probe: once");
+    await page.route("**/__thread-follow-lines", (route) =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: LINES_PAGE }),
+    );
+    await instrument(page);
+    await page.goto("/__thread-follow-lines");
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
+      .toBeGreaterThan(0);
+    // The edge through line 20 (its words 단어96–단어100): 8 px of it above the thread's top edge.
+    const cut = await thread(page).evaluate((el) => {
+      const line = el.querySelectorAll<HTMLElement>(".line")[19]!;
+      el.scrollTop = line.offsetTop + 8;
+      return { top: line.getBoundingClientRect().top - el.getBoundingClientRect().top };
+    });
+    expect(cut.top, "line 20's top above the edge (px)").toBeCloseTo(-8, 0);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const place = await placeStart(page, "word");
+    await page.evaluate((which) => {
+      const lines = document.querySelectorAll<HTMLElement>(".line");
+      lines[which === "edge" ? 19 : 20]!.style.transform = "translateY(30px)";
+    }, moved);
+    const r = await place.until((await pageNow(page)) + 300);
+    test.info().annotations.push({ type: "reading place", description: JSON.stringify(r) });
+    expect(r.word?.n, "the first word of the line the edge cuts through").toBe(96);
+    if (moved === "edge") {
+      expect(r.max, "that line moved (px)").toBeGreaterThanOrEqual(28);
+      expect(r.max).toBeLessThanOrEqual(32);
+    } else expect(r.max, "the line under it moved, not the place (px)").toBeLessThanOrEqual(2);
+  });
+
+/**
+ * #358 — when the page had the renderer's chunk (`assetTimes`): only once both its files have answered — the later
+ * one's end, whichever comes first; never while one of them has not.
+ */
+const ASSETS_PAGE = `<!doctype html><html><head><meta charset="utf-8"></head><body>자원 계측</body></html>`;
+const ASSET_CASES = [
+  { name: "JS만 오고 CSS는 오지 않음", js: 200, css: null },
+  { name: "CSS가 먼저, JS가 나중", js: 1200, css: 200 },
+  { name: "JS가 먼저, CSS가 나중", js: 200, css: 1200 },
+] as const;
+
+for (const { name, js, css } of ASSET_CASES)
+  test(`렌더러 청크 도착 계측: ${name}`, async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop", "the page's own probe: once");
+    await page.route("**/__thread-follow-assets", (route) =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: ASSETS_PAGE }),
+    );
+    await page.route(/\/assets\/Markdown-probe\.(js|css)$/, async (route) => {
+      const ms = route.request().url().endsWith(".js") ? js : css;
+      if (ms === null) return new Promise<void>(() => {});
+      await new Promise((r) => setTimeout(r, ms));
+      await route.fulfill({ contentType: "text/plain; charset=utf-8", body: "/* probe */" }).catch(() => {});
+    });
+    await instrument(page);
+    await page.goto("/__thread-follow-assets");
+    const t0 = await page.evaluate(() => {
+      const t = performance.now();
+      for (const f of ["/assets/Markdown-probe.js", "/assets/Markdown-probe.css"])
+        void fetch(f).catch(() => {});
+      return t;
+    });
+    // The first file in, the other not yet: not had.
+    await page.waitForTimeout(700);
+    let a = await assetTimes(page, "probe");
+    expect(a.chunkFiles, "one of the two answered").toBe(1);
+    expect(a.chunkEnd, "not had with one file").toBeNull();
+    if (css === null) {
+      await page.waitForTimeout(1500);
+      a = await assetTimes(page, "probe");
+      expect(a.chunkCss, "the CSS never answered").toBeNull();
+      expect(a.chunkEnd, "never had with the JS alone").toBeNull();
+      return;
+    }
+    await expect
+      .poll(async () => (await assetTimes(page, "probe")).chunkEnd, { timeout: 10_000 })
+      .not.toBeNull();
+    a = await assetTimes(page, "probe");
+    test.info().annotations.push({ type: "assets", description: JSON.stringify({ ...a, t0 }) });
+    const later = js > css ? a.chunkJs! : a.chunkCss!;
+    expect(a.chunkEnd, "the later file's end").toBe(later);
+    expect(a.chunkEnd! - t0, "no earlier than the later file was sent (ms)").toBeGreaterThanOrEqual(
+      Math.max(js, css),
+    );
+  });
+
+/**
+ * #344 — a 🔬 card's measure (`begin({ research: true })`): its message is `complete` from the start (the app's), ①
+ * needs the card itself with its bottom edge in view, its stages are its card's `data-status`, its end the card `done`
+ * with the summary text (outside the card) and the report card in the same answer. A page of its own: the card's
+ * message inserted (the reference moment) — its card with it, or 600 ms later — and taken through stages, the thread
+ * brought to its end after each; or left 300 px up for 700 ms in one stage, a stage skipped, done with no report, done
+ * with no summary (text inside the card only), the summary 600 ms after done, the report before done.
  */
 const CARD_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0}
@@ -320,26 +434,46 @@ ${Array.from({ length: 6 }, (_, i) => `<div class="msg">메시지 ${i + 1}</div>
 <script>
 const thread = document.querySelector('[data-testid="thread"]');
 const end = () => (thread.scrollTop = thread.scrollHeight);
-// Steps: [ms, status | null, report?, away?]
-window.card = (steps) => {
+// Steps: [ms, status | null, parts?, away?] — parts: "summary" (the answer's text, after the card), "report" (its
+// report card, last), "cardText" (text inside the card: not a summary). \`cardAt\`: the card drawn that long after
+// its message.
+window.card = (steps, cardAt = 0) => {
   const m = document.createElement("div");
   m.className = "msg assistant";
   m.dataset.testid = "assistant";
   m.dataset.status = "complete";
   m.id = "m-card";
-  m.innerHTML = '<div data-testid="research-card"></div>';
-  const card = m.firstChild;
+  const card = document.createElement("div");
+  card.dataset.testid = "research-card";
   document.querySelector(".col").append(m);
-  end();
   const t0 = performance.now();
-  for (const [ms, status, report, away] of steps)
+  const attach = () => {
+    m.prepend(card);
+    end();
+  };
+  if (cardAt > 0) setTimeout(attach, cardAt);
+  else attach();
+  end();
+  for (const [ms, status, parts = [], away] of steps)
     setTimeout(() => {
       if (status) {
         card.dataset.status = status;
         card.append(Object.assign(document.createElement("div"), { className: "stage", textContent: status }));
       }
-      if (report) m.append(Object.assign(document.createElement("div"), { textContent: "보고서" }), Object.assign(document.createElement("div"), { className: "stage" }));
-      if (report) m.lastChild.dataset.testid = "artifact-card";
+      for (const part of parts) {
+        if (part === "summary")
+          m.insertBefore(
+            Object.assign(document.createElement("div"), { className: "md stage", textContent: "깊이 조사 보고서 요약" }),
+            m.querySelector('[data-testid="artifact-card"]'),
+          );
+        else if (part === "cardText")
+          card.append(Object.assign(document.createElement("div"), { className: "md", textContent: "카드 안의 글" }));
+        else {
+          const report = Object.assign(document.createElement("div"), { className: "stage", textContent: "보고서" });
+          report.dataset.testid = "artifact-card";
+          m.append(report);
+        }
+      }
       if (away) {
         thread.scrollTop -= 300;
         setTimeout(end, 700);
@@ -348,8 +482,20 @@ window.card = (steps) => {
 };
 </script></body></html>`;
 
-type Step = [number, string | null, boolean?, boolean?];
-const CARD_CASES: { name: string; steps: Step[]; problems: string[]; done: boolean }[] = [
+type Part = "summary" | "report" | "cardText";
+type Step = [number, string | null, Part[]?, boolean?];
+const ENDED: Part[] = ["summary", "report"];
+const NEVER_OVER = "③ the card never seen done with its summary and report";
+const CARD_CASES: {
+  name: string;
+  steps: Step[];
+  problems: string[];
+  done: boolean;
+  /** The card drawn this long after its message (ms). */
+  cardAt?: number;
+  /** Its end seen no earlier than this (ms after the reference moment). */
+  doneFrom?: number;
+}[] = [
   {
     name: "계획·승인·조사·작성·끝",
     steps: [
@@ -357,7 +503,7 @@ const CARD_CASES: { name: string; steps: Step[]; problems: string[]; done: boole
       [300, "awaiting_approval"],
       [600, "researching"],
       [900, "writing"],
-      [1200, "done", true],
+      [1200, "done", ENDED],
     ],
     problems: [],
     done: true,
@@ -367,9 +513,9 @@ const CARD_CASES: { name: string; steps: Step[]; problems: string[]; done: boole
     steps: [
       [0, "planning"],
       [300, "awaiting_approval"],
-      [600, "researching", false, true],
+      [600, "researching", [], true],
       [1500, "writing"],
-      [1800, "done", true],
+      [1800, "done", ENDED],
     ],
     problems: ["② stage researching: not ≤ 80 px within 0.5 s"],
     done: true,
@@ -380,34 +526,72 @@ const CARD_CASES: { name: string; steps: Step[]; problems: string[]; done: boole
       [0, "planning"],
       [300, "awaiting_approval"],
       [600, "researching"],
-      [900, "done"],
+      [900, "done", ["summary"]],
     ],
-    problems: ["③ the card never seen done with its report"],
+    problems: [NEVER_OVER],
     done: false,
+  },
+  {
+    name: "요약 없는 끝 — 카드 안의 글만",
+    steps: [
+      [0, "planning"],
+      [300, "awaiting_approval"],
+      [600, "researching"],
+      [900, "done", ["report", "cardText"]],
+    ],
+    problems: [NEVER_OVER],
+    done: false,
+  },
+  {
+    name: "요약이 끝보다 600ms 늦게",
+    steps: [
+      [0, "planning"],
+      [300, "awaiting_approval"],
+      [600, "researching"],
+      [900, "done", ["report"]],
+      [1500, null, ["summary"]],
+    ],
+    problems: [],
+    done: true,
+    doneFrom: 1450,
   },
   {
     name: "보고서가 먼저, 끝은 나중",
     steps: [
       [0, "planning"],
       [300, "awaiting_approval"],
-      [600, "researching", true],
-      [1200, "done"],
+      [600, "researching", ["report"]],
+      [1200, "done", ["summary"]],
     ],
     problems: [],
     done: true,
+    doneFrom: 1150,
   },
   {
     name: "계획 확인·조사 단계를 건너뜀",
     steps: [
       [0, "planning"],
-      [300, "done", true],
+      [300, "done", ENDED],
     ],
     problems: ["② stage awaiting_approval never seen", "② no stage of the research seen"],
     done: true,
   },
+  {
+    name: "카드가 메시지보다 600ms 늦게",
+    cardAt: 600,
+    steps: [
+      [600, "planning"],
+      [900, "awaiting_approval"],
+      [1200, "researching"],
+      [1500, "writing"],
+      [1800, "done", ENDED],
+    ],
+    problems: ["① not ≤ 80 px with the card's bottom edge in view within 0.5 s (null)"],
+    done: true,
+  },
 ];
 
-for (const { name, steps, problems, done } of CARD_CASES)
+for (const { name, steps, problems, done, cardAt, doneFrom } of CARD_CASES)
   test(`깊이 조사 카드 계측: ${name}`, async ({ page }, info) => {
     test.skip(info.project.name !== "desktop", "the page's own probe: once");
     await page.route("**/__thread-follow-card", (route) =>
@@ -420,15 +604,20 @@ for (const { name, steps, problems, done } of CARD_CASES)
       .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
       .toBeGreaterThan(0);
     await begin(page, { ref: "answer", research: true });
-    await page.evaluate((s) => (window as unknown as { card: (s: Step[]) => void }).card(s), steps);
+    await page.evaluate(
+      ([s, at]) => (window as unknown as { card: (s: Step[], at: number) => void }).card(s, at),
+      [steps, cardAt ?? 0] as const,
+    );
     await page.waitForTimeout(steps.at(-1)![0] + 1600);
     const w = (await readWatch(page))!;
     test.info().annotations.push({ type: "research", description: JSON.stringify(w) });
     expect(w.done !== null, "its end seen").toBe(done);
-    // The message's own `complete` never ended it: only the card done with its report.
+    // The message's own `complete` never ended it: only the card done with its summary and report, in one frame.
     if (w.done !== null) {
       const doneStage = w.stages.find((st) => st.status === "done")!;
       expect(w.done - w.t0!).toBeGreaterThanOrEqual(doneStage.t - 1);
+      if (doneFrom !== undefined)
+        expect(w.done - w.t0!, "not before the last of the three").toBeGreaterThanOrEqual(doneFrom);
     }
     expect(researchProblems(w)).toEqual(problems);
   });

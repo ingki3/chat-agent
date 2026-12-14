@@ -3,9 +3,11 @@ import { csrf, newConversation, newMember, signIn } from "./helpers.js";
 import {
   box,
   followedResearch,
+  frameAfter,
   gap,
   instrument,
   jumpButton,
+  logSince,
   openSeeded,
   pageNow,
   placeStart,
@@ -41,6 +43,12 @@ async function seeded(page: Page, baseURL: string) {
   for (const text of ["/burst 300", "/burst 300", "/burst 900"])
     await post(page.request, baseURL, c.id, text);
   await openSeeded(page, c.id);
+  const t = await page
+    .getByTestId("thread")
+    .evaluate((el) => ({ content: el.scrollHeight, view: el.clientHeight }));
+  expect(t.content, "the conversation twice the thread's height or more (px)").toBeGreaterThanOrEqual(
+    2 * t.view,
+  );
   return c;
 }
 
@@ -102,6 +110,81 @@ test("C2b: 스레드보다 긴 질문(2,000자 이내)도 카드의 아래 끝�
   const h = await question.evaluate((el) => el.getBoundingClientRect().height);
   const th = await page.getByTestId("thread").evaluate((el) => el.clientHeight);
   test.info().annotations.push({ type: "heights", description: JSON.stringify({ question: h, thread: th }) });
+  expect(h, "the question taller than the thread (px)").toBeGreaterThan(th);
+});
+
+test("🔬 뒤 목록 다시 읽기가 실패하면, 파일 목록 읽기가 아직이어도 나중 읽기가 가져온 카드로 끌어내리지 않는다", async ({
+  page,
+  baseURL,
+  isMobile,
+}) => {
+  test.setTimeout(150_000);
+  await member(page, baseURL!, "research-reread-failed");
+  const c = await seeded(page, baseURL!);
+  await readUp(page, isMobile);
+  // After the question: the list's read refused (and its retry), the files' read held until the end.
+  let asked = false;
+  let refused = 0;
+  let filesHeld = 0;
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  await page.route(
+    (u) => u.pathname === `/api/conversations/${c.id}/research`,
+    async (route) => {
+      asked = true;
+      await route.continue();
+    },
+  );
+  await page.route(
+    (u) => u.pathname === `/api/conversations/${c.id}/messages`,
+    async (route) => {
+      if (route.request().method() === "GET" && asked && refused < 2) {
+        refused++;
+        return route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "unavailable", message: "synthetic" } }),
+        });
+      }
+      await route.continue();
+    },
+  );
+  await page.route(
+    (u) => u.pathname === `/api/conversations/${c.id}/files`,
+    async (route) => {
+      if (asked) {
+        filesHeld++;
+        await gate;
+      }
+      await route.continue().catch(() => {});
+    },
+  );
+  try {
+    await box(page).fill(QUESTION);
+    const t0 = await pageNow(page);
+    await page.getByTestId("research-start").click();
+    // The server took it; both reads of the list after it failed — its card not drawn, the files' read on its way.
+    await expect.poll(() => refused, { timeout: 15_000 }).toBe(2);
+    await expect(page.getByText("메시지를 불러오지 못했어요")).toHaveCount(1, { timeout: 15_000 });
+    await expect(page.getByTestId("research-card")).toHaveCount(0);
+    expect(filesHeld, "the files' read held").toBeGreaterThan(0);
+    // A later read (the window shown again) brings the card: the thread stays where the user reads.
+    await page.evaluate(() => dispatchEvent(new Event("visibilitychange")));
+    await expect(page.getByTestId("research-card")).toHaveCount(1, { timeout: 15_000 });
+    const cardAt = await pageNow(page);
+    await frameAfter(page, cardAt + 1000);
+    const log = await logSince(page, t0);
+    const near = log.filter((f) => f.gap <= 300).map((f) => Math.round(f.t - t0));
+    const noButton = log.filter((f) => !f.jump).map((f) => Math.round(f.t - t0));
+    test.info().annotations.push({
+      type: "reread failed",
+      description: JSON.stringify({ frames: log.length, cardAt: cardAt - t0, near, noButton }),
+    });
+    expect(near, "frames within 300 px of the end (ms after the click)").toEqual([]);
+    expect(noButton, "frames without ↓ 맨 아래로 (ms after the click)").toEqual([]);
+  } finally {
+    release();
+  }
 });
 
 test("C3: 다른 깊이 조사가 진행 중이면 거절 — 오류는 입력창에, 글은 그대로, 읽던 자리와 버튼도 그대로", async ({
