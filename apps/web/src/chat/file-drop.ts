@@ -219,6 +219,9 @@ export function bindFileDrop(s: DropSurroundings): () => void {
   for (const [type, fn] of on) s.win.addEventListener(type, fn, true);
   return () => {
     for (const [type, fn] of on) s.win.removeEventListener(type, fn, true);
-    stopWatch();
+    // The cover goes with these listeners (#361 review 2): ones put on again — what they read changed, or StrictMode's
+    // second run — start with nothing entered, so a cover left up here would never be taken down. A drag still over
+    // the page shows it again with its next `dragover`.
+    hide();
   };
 }

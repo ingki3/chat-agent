@@ -423,6 +423,20 @@ describe("bindFileDrop", () => {
     expect(t.covers).toEqual(["attach", "off", "attach", "off"]);
   });
 
+  it("letting go takes its cover down: listeners put on again in the middle of a drag never leave one up (review 2)", () => {
+    const t = setup();
+    const dt = transfer(["Files"]);
+    t.fire("dragenter", el("thread"), dt);
+    expect(t.covers).toEqual(["attach"]);
+    t.stop();
+    expect(t.covers).toEqual(["attach", "off"]);
+    expect(t.timers()).toBe(0);
+    // Nothing shown: letting go says nothing.
+    const quiet = setup();
+    quiet.stop();
+    expect(quiet.covers).toEqual([]);
+  });
+
   it("the screen decides at each event: a composer gone before the drop gives the notice instead", () => {
     const t = setup();
     const thread = el("thread");

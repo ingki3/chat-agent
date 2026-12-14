@@ -59,10 +59,18 @@ const discarded = new Set<string>();
 const discardKey = (f: UploadedFile) => f.uploadId ?? f.id;
 
 /**
+ * A composer's uploads under way, by upload id (#361 review 2), with the file once a list of the conversation has
+ * shown it. The server stores a file before it answers its upload, so a list read meanwhile can hold it: that file is
+ * the upload's own chip — never restored as a second one, never counted twice toward the 20. Kept until the upload
+ * ends: should its answer be lost, the listed file comes back as that list would have brought it.
+ */
+export type UnderWay = Map<string, UploadedFile | null>;
+
+/**
  * Chips for the conversation's unsent files this composer has not shown yet (uploaded before a reload or on
  * another device): marked as shown in `seen`, handed to `register` (the composer's list), and only then each
  * watched until its extraction is final (`watch`) — so a file the server cannot read says so after a reload too
- * (review #120).
+ * (review #120). A file of an upload under way here (`underWay`) is that upload's chip: noted, not restored.
  */
 export function restoreChips(
   existing: readonly UploadedFile[],
@@ -71,10 +79,14 @@ export function restoreChips(
   watch: (key: string, fileId: string) => void,
   /** #308: files of a message on its way (not attached yet on the server) — never offered to be sent again. */
   held: ReadonlySet<string> = new Set(),
+  underWay?: UnderWay,
 ): Attachment[] {
-  const back = existing.filter(
-    (f) => f.messageId === null && !seen.has(f.id) && !discarded.has(discardKey(f)) && !held.has(f.id),
-  );
+  const back: UploadedFile[] = [];
+  for (const f of existing) {
+    if (f.messageId !== null || seen.has(f.id) || discarded.has(discardKey(f)) || held.has(f.id)) continue;
+    if (f.uploadId !== null && underWay?.has(f.uploadId)) underWay.set(f.uploadId, f);
+    else back.push(f);
+  }
   const out = back.map((f): Attachment => ({
     key: `a${++seq}`,
     name: f.name,
@@ -144,24 +156,24 @@ export function useAttachments(
   useEffect(() => {
     for (const a of handed) if (a.file) watch(a.key, a.file.id);
   }, [handed, watch]);
+  /** This composer's uploads under way (#361 review 2): their files are those chips, whatever a list says first. */
+  const underWay = useRef<UnderWay>(new Map());
+  const register = useCallback((restored: Attachment[]) => {
+    itemsRef.current = [...restored, ...itemsRef.current];
+    setItems((xs) => [...restored, ...xs]);
+  }, []);
   useEffect(() => {
-    restoreChips(
-      existing,
-      seen.current,
-      (restored) => {
-        itemsRef.current = [...restored, ...itemsRef.current];
-        setItems((xs) => [...restored, ...xs]);
-      },
-      watch,
-      heldRef.current?.(),
-    );
-  }, [existing, watch]);
+    restoreChips(existing, seen.current, register, watch, heldRef.current?.(), underWay.current);
+  }, [existing, register, watch]);
 
   const add = useCallback(
     (picked: Iterable<File>, folders = 0) => {
       const mine = new Set(itemsRef.current.flatMap((x) => (x.file ? [x.file.id] : [])));
+      // A listed file of an upload under way here is counted as that upload's chip, not again.
+      const ours = (f: UploadedFile) =>
+        mine.has(f.id) || (f.uploadId !== null && underWay.current.has(f.uploadId));
       let taken =
-        existing.filter((f) => !mine.has(f.id) && !gone.current.has(f.id)).length +
+        existing.filter((f) => !ours(f) && !gone.current.has(f.id)).length +
         itemsRef.current.filter((x) => x.status !== "failed").length;
       const next: { a: Attachment; file: File }[] = [];
       for (const file of picked) {
@@ -181,16 +193,20 @@ export function useAttachments(
       setItems((xs) => [...xs, ...next.map((n) => n.a), ...refused]);
       for (const { a, file } of next) {
         if (a.status === "failed") continue;
+        const uploadId = a.uploadId!;
+        underWay.current.set(uploadId, null);
         void (async () => {
           try {
             const id = await conversation();
             // Cancelled while the conversation was being made: never sent at all (review #102 7차).
-            if (discarded.has(a.uploadId!)) {
+            if (discarded.has(uploadId)) {
+              underWay.current.delete(uploadId);
               cancelled.current.delete(a.key);
               return;
             }
-            const uploaded = await filesApi.upload(id, file, a.uploadId!);
+            const uploaded = await filesApi.upload(id, file, uploadId);
             seen.current.add(uploaded.id);
+            underWay.current.delete(uploadId);
             // Removed while it was uploading: the server was told at once, by upload id (review #102 6차) — it
             // discards the upload, or deletes it if it was already stored. The list is fetched again once the
             // cancel is done.
@@ -209,14 +225,20 @@ export function useAttachments(
             patch(a.key, { status: "done", file: uploaded, name: uploaded.name });
             watch(a.key, uploaded.id);
           } catch (e) {
+            const listed = underWay.current.get(uploadId);
+            underWay.current.delete(uploadId);
             // Cancelled (the server answers `upload_cancelled`) or failed after the chip went: nothing to show.
             if (cancelled.current.delete(a.key)) return;
             patch(a.key, { status: "failed", error: errorText(e) });
+            // Stored all the same — a list showed it while this ran, its answer was lost on the way: it comes back
+            // as that list would have brought it.
+            if (listed && alive.current)
+              restoreChips([listed], seen.current, register, watch, heldRef.current?.());
           }
         })();
       }
     },
-    [conversation, existing, qc, watch],
+    [conversation, existing, qc, register, watch],
   );
 
   const remove = useCallback((key: string) => {
