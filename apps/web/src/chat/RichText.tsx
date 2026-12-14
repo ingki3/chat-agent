@@ -7,35 +7,33 @@ import type { MarkdownCite } from "./Markdown.js";
  * chunk) the text stays readable as plain text with a "다시 시도" button; a retry loads the chunk afresh for
  * every reply that failed.
  *
- * The chunk is asked for once per page, by whoever needs it first — an answer drawn, or the chat screen before it
- * draws its first answers (`loadRenderer`, #358) — and all of them wait for that one request. Once it is here, text
- * drawn from then on is drawn by it at once: a `lazy` component met for the first time can suspend even when its
- * module is already loaded, and its plain fallback would be replaced a moment later (the thread moving under the
- * reader).
+ * The chunk is asked for once per try, by whoever needs it first — an answer drawn, or the chat screen before it
+ * draws its first answers (`loadRenderer`, #358) — and all of them wait for that one request. A try that failed stays
+ * failed for all of them until 다시 시도 starts the next: asked again on its own while the chunk still fails, its
+ * script would be fetched without its stylesheet (the loader asks for that once) and stay failed for the page, leaving
+ * 다시 시도 nothing to load (e2e `chat.spec.ts` "markdown chunk"). Once it is here, text drawn from then on is drawn by
+ * it at once: a `lazy` component met for the first time can suspend even when its module is already loaded, and its
+ * plain fallback would be replaced a moment later (the thread moving under the reader).
  */
 type MarkdownModule = typeof import("./Markdown.js");
+/** This try's request (null: none yet, or 다시 시도 has started the next). */
 let pending: Promise<MarkdownModule> | null = null;
 let Loaded: MarkdownModule["default"] | null = null;
 const load = () =>
-  (pending ??= import("./Markdown.js").then(
-    (m) => {
-      Loaded = m.default;
-      return m;
-    },
-    (e: unknown) => {
-      // Not here: the next try asks again.
-      pending = null;
-      throw e;
-    },
-  ));
+  (pending ??= import("./Markdown.js").then((m) => {
+    Loaded = m.default;
+    return m;
+  }));
 let Markdown = lazy(load);
 const waiting = new Set<() => void>();
-function retry() {
+/** 다시 시도: the next try — the chunk asked for afresh, every reply that failed drawn again. */
+export function retryRenderer() {
+  pending = null;
   Markdown = lazy(load); // a rejected lazy() stays rejected: start over with a new one
   for (const reset of [...waiting]) reset();
 }
 
-/** Starts loading the renderer (the answers' own request — one per page): settles once it is here or could not come. */
+/** Starts loading the renderer (the answers' own request — one per try): settles once it is here or could not come. */
 export const loadRenderer = (): Promise<void> =>
   load().then(
     () => undefined,
@@ -85,7 +83,7 @@ class Boundary extends Component<Props, { failed: boolean }> {
           <PlainText text={text} />
           <div className="notice warn fx small" role="status">
             <span>서식을 불러오지 못해 글자만 보여드려요.</span>
-            <button type="button" className="small" onClick={retry}>
+            <button type="button" className="small" onClick={retryRenderer}>
               다시 시도
             </button>
           </div>

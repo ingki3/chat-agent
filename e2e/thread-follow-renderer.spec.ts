@@ -82,7 +82,11 @@ for (const { input, project } of INPUTS)
     });
     expect(r.word, "a word at the thread's top where the move ended").not.toBeNull();
     expect(r.max, "the reading place's largest move, in words (px)").toBeLessThanOrEqual(2);
-    expect(r.jumpEvery, "↓ 맨 아래로 in every frame").toBe(true);
+    // "↓ 맨 아래로" (as in C5: its state is drawn a frame or so after the scroll that moved the thread away) within 100 ms
+    // of where the move ended, then in every frame.
+    expect(r.jumpOn, "↓ 맨 아래로 shown").not.toBeNull();
+    expect(r.jumpOn!, "↓ 맨 아래로 within 100 ms (ms)").toBeLessThanOrEqual(100);
+    expect(r.jumpKept, "↓ 맨 아래로 in every frame since").toBe(true);
     await expect(thread(page).locator(".md.plain")).toHaveCount(0);
   });
 

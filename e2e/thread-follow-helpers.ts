@@ -760,11 +760,15 @@ export async function instrument(page: Page) {
       const i = p.frames.findIndex(([, , ft]) => ft >= t);
       if (i < 0) return null;
       const upto = p.frames.slice(0, i + 1);
+      const on = upto.findIndex(([, , , j]) => j);
       return {
         max: Math.max(0, ...upto.map(([, d]) => d)),
         frames: upto.length,
         from: p.startedAt,
         jumpEvery: upto.every(([, , , j]) => j),
+        jumpOn: on < 0 ? null : upto[on]![2] - p.startedAt,
+        jumpKept: on >= 0 && upto.slice(on).every(([, , , j]) => j),
+        noButton: upto.filter(([, , , j]) => !j).map(([, , t]) => Math.round(t - p.startedAt)),
         word: p.word,
       };
     };
@@ -974,7 +978,20 @@ export async function followedResearch(page: Page, act: () => Promise<unknown>, 
 /** A word of an answer and its line's top edge (px) — the reading place in words (#358). */
 export type WordAt = { msg: string; n: number; top: number };
 /** The place's frames up to a moment (#358): their largest move (px), how many, from when, "↓ 맨 아래로" in every one. */
-export type Until = { max: number; frames: number; from: number; jumpEvery: boolean; word: WordAt | null };
+export type Until = {
+  max: number;
+  frames: number;
+  /** The window's first frame (the page's clock). */
+  from: number;
+  /** "↓ 맨 아래로" in every frame of the window. */
+  jumpEvery: boolean;
+  /** …its first frame showing it (ms after the window's first; null: none), every frame since showing it too. */
+  jumpOn: number | null;
+  jumpKept: boolean;
+  /** The frames without it (ms after the window's first). */
+  noButton: number[];
+  word: WordAt | null;
+};
 type Probe = {
   placeArm: (answerId: string | null, unit?: "msg" | "word") => void;
   placeNow: (unit?: "msg" | "word") => void;
