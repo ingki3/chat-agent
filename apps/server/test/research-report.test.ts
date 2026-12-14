@@ -1166,7 +1166,7 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
     expect(remapParts([part], ids)).toEqual([part]);
   });
 
-  it("C6 · review rounds 1–4's counterexamples (A–P) come out as plain text, nothing of their markdown left", () => {
+  it("C6 · review rounds 1–5's counterexamples (A–Q) come out as plain text, nothing of their markdown left", () => {
     const cites = new Map([cite(1)]);
     const long = `${"나".repeat(1494)}[1].`;
     const cases: [string, string, string[], boolean][] = [
@@ -1208,6 +1208,11 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
       ],
       ["P-1", "금액&#13;다음 줄[1].", ["금액", "다음 줄."], false],
       ["P-2", "금액&#13;&#10;다음 줄[1].", ["금액", "다음 줄."], false],
+      // Round 5: U+0085 (NEL) is Unicode `White_Space` but not JavaScript's `\s` — before a marker, two in a row
+      // (one space), and before the marker of a sentence exactly at the limit.
+      ["Q-1", "수출이 늘었다\u0085[1].", ["수출이 늘었다."], false],
+      ["Q-2", "수입\u0085\u0085증가[1].", ["수입 증가."], false],
+      ["Q-3", `${"가".repeat(1499)}\u0085[1].`, [`${"가".repeat(1499)}.`], false],
     ];
     for (const [name, summary, lines, cut] of cases) {
       const preview = previewOf(

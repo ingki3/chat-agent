@@ -540,9 +540,10 @@ export function renderReport(r: ReportInput): string {
  * Markdown as the plain text a reader sees (#242, the card's summary): the words the screen shows, piece by piece
  * (`shownPieces` — a link's words, `🖼 …` for an image, a code span as it shows, a character reference as what it
  * stands for, a link GFM finds in decoded text), without the citation markers the screen draws as chips
- * (`shownTokens`, as `piecesMarkers` reads them — never in a link or code), each taken with the spaces of any kind
- * right before it (a line break stays). Line breaks of any kind made LF; one line per block, list item and heading;
- * the spaces in a line (U+00A0 and the like too) run together and trimmed; empty lines dropped. `from`–`to`: only
+ * (`shownTokens`, as `piecesMarkers` reads them — never in a link or code), each taken with the spaces right before
+ * it. A space is any Unicode `White_Space` but a line break (CR, LF): U+0085 and U+00A0 too — JavaScript's `\s` misses
+ * the first. Line breaks of any kind made LF; one line per block, list item and heading; the spaces in a line run
+ * together and trimmed; empty lines dropped. `from`–`to`: only
  * what that part of `markdown` shows — parsed whole, so a reference written elsewhere in it still reads as it does
  * there.
  */
@@ -559,14 +560,14 @@ export function plainText(markdown: string, from = 0, to = markdown.length): str
   let out = "";
   let at = 0;
   for (const [a, b] of gone) {
-    out += text.slice(at, a).replace(/[^\S\r\n]+$/, "");
+    out += text.slice(at, a).replace(/[^\P{White_Space}\r\n]+$/u, "");
     at = b;
   }
   out += text.slice(at);
   return out
     .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((l) => l.replace(/[^\S\n]+/g, " ").trim())
+    .map((l) => l.replace(/[^\P{White_Space}\n]+/gu, " ").trim())
     .filter(Boolean)
     .join("\n");
 }

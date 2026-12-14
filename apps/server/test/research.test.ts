@@ -45,7 +45,7 @@ const withPages = (extra: readonly (FixturePage & { finalUrl?: string })[]): Web
 import { RESEARCH_FIXTURE, researchSteps } from "../src/runtime/fake-research.js";
 import { ACTIVITY_LABEL, activityOf } from "../src/research/activity.js";
 import { ResearchStore, shown, toResearchJob, type QuestionRecord } from "../src/research/store.js";
-import { ACTIVITY_EMIT_MS } from "../src/research/engine.js";
+import { ACTIVITY_EMIT_MS, summaryOf } from "../src/research/engine.js";
 import {
   defaultScript,
   FakeRuntime,
@@ -607,8 +607,11 @@ describe("깊이 조사: the 30-minute cap, stop and restart", () => {
     expect(content).not.toMatch(/[\u2060\u200B-\u200D\uFEFF]/);
     expect(content).toContain("확인된 원문 구절을 하위 질문별로 그대로 정리했어요");
     expect(content).not.toContain("쓰는 중");
-    // C4 (#242): no 요약 section in the fallback — the card's message is its first line alone, no notice.
+    // C4 (#242): no 요약 section in the fallback — the card's message is its first line alone: one text part (no
+    // preview, no notice) between the card and the report.
     const card = t.app.conversations!.messageById(done.messageId)!.parts as MessagePart[];
+    expect(card.map((p) => p.type)).toEqual(["research", "text", "artifact_ref"]);
+    expect(card[1]).not.toHaveProperty("plain");
     expect((card[1] as { text: string }).text).toMatch(/^\*\*깊이 조사 보고서\*\*를 만들었어요 — [^\n]+$/);
   });
 
@@ -3627,14 +3630,15 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
   });
 
   it("C5 · a known value near the cut never reaches the message — kept, left out, cut through, or whole only once its markers are out", async () => {
-    const piece = () => crypto.randomBytes(6).toString("base64url");
     const registered = (v: string) => {
       knownSecrets.add(v);
       closers.push(() => knownSecrets.remove(v));
       return v;
     };
-    const [kept, gone] = [registered(`kept-${piece()}`), registered(`gone-${piece()}`)];
-    const [C, D, A, B, X, Y] = [piece(), piece(), piece(), piece(), piece(), piece()];
+    // Fixed synthetic values of letters and digits only (round 5): the markdown around them always parses as written
+    // (a random `-` or `_` next to `**` would leave the marks as text).
+    const [kept, gone] = [registered("keptQ7rK2mLp"), registered("goneW3nH8tJx")];
+    const [C, D, A, B, X, Y] = ["Cv9Ls4Qe", "Dk2Pw7Rz", "Am5Tx1Gb", "Bn8Yh3Fu", "Xc6Jq0Ws", "Yt4Mv9Ld"];
     registered(`${C}. ${D}`);
     registered(`${A}. ${B}`);
     registered(`${X}${Y}`);
@@ -3669,6 +3673,8 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(100)}.\n\n${MORE}`);
     await clean(c, [A, B]);
     // (마): a value whole only once the marks are gone (`X**Y**`): the plain text is masked again before the cut.
+    // Unmasked, what a reader sees of it is `XY` indeed.
+    expect(summaryOf(`## 요약\n\n${X}**${Y}**[1].`)).toBe(`${X}${Y}.`);
     summary = `${X}**${Y}**[c]. ${"나".repeat(1500)}[c].`;
     const e = await done(t);
     expect(e.text).toBe(`${e.head}\n\n${LEAD}\n\n[숨김].\n\n${MORE}`);
@@ -3724,7 +3730,7 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     expect(card?.parts).toContainEqual({ type: "text", text: preview, plain: true });
   });
 
-  it("C1·C6 · review round 4's counterexamples M–P, as stored: a link GFM finds, code addresses, no-break spaces, CR", async () => {
+  it("C1·C6 · review rounds 4–5's counterexamples M–Q, as stored: a link GFM finds, code addresses, Unicode spaces, CR", async () => {
     let summary = "";
     const t = await start({ script: writing(() => summary) });
     summary = [
@@ -3733,17 +3739,23 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
       "연락처는 `a@b.org` 입니다[c].",
       "수출이 늘었다&nbsp;[c].",
       "금액&#13;다음 줄[c].",
+      "수입이 줄었다\u0085[c].",
+      "수입\u0085\u0085증가[c].",
     ].join("\n\n");
     const m = await done(t);
     expect(m.preview).toBe(
-      "수출은 www.example.org 참고 증가.\n출처는 https://example.org 입니다.\n연락처는 a@b.org 입니다.\n수출이 늘었다.\n금액\n다음 줄.",
+      "수출은 www.example.org 참고 증가.\n출처는 https://example.org 입니다.\n연락처는 a@b.org 입니다.\n수출이 늘었다.\n금액\n다음 줄.\n수입이 줄었다.\n수입 증가.",
     );
     expect(m.text).not.toContain(MORE);
     // Exactly 1,500 characters once the no-break space before the marker is gone: whole, no notice.
     summary = `${"가".repeat(1499)}&nbsp;[c].`;
     const o = await done(t);
     expect(o.text).toBe(`${o.head}\n\n${LEAD}\n\n${"가".repeat(1499)}.`);
-  }, 20_000); // Two research runs end to end.
+    // …and once U+0085 (Unicode `White_Space`, not JavaScript's `\s`) before the marker is gone (round 5).
+    summary = `${"가".repeat(1499)}\u0085[c].`;
+    const q = await done(t);
+    expect(q.text).toBe(`${q.head}\n\n${LEAD}\n\n${"가".repeat(1499)}.`);
+  }, 20_000); // Three research runs end to end.
 
   it("C2·C6 · review round 3's counterexamples G–L, as stored: plain text, nothing of the markdown left", async () => {
     let summary = "";
