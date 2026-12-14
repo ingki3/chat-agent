@@ -2071,7 +2071,7 @@ export class McpService {
             table: { ...ref(table), title: table.artifact.title, rows: built.table.data.rows.length },
             chartArtifact: { ...ref(chart), title: chart.artifact.title },
             shown:
-              "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last close and the return with the labels of sources.",
+              "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last value and the return with the labels of sources (the last value is a close only when its label says 종가).",
           }),
         ),
       };

@@ -72,8 +72,17 @@ export type FinanceOptions = {
   now?: () => number;
 };
 
-/** At most this many worker rounds per call (SEC by ticker: the CIK, then the submissions). */
+/**
+ * At most this many worker rounds per call (SEC by ticker: the CIK, then the submissions; the Korean history: the
+ * price pages, then the quote's trade time — #310).
+ */
 const MAX_ROUNDS = 2;
+
+/**
+ * Codes of a request the server refused after checking it (`runJob`: a host outside the tool's list, too many
+ * redirects, a known secret in it): they end the call even in an optional round (#310) — never read as "no answer".
+ */
+const REFUSALS: ReadonlySet<FinanceCode> = new Set(["finance_blocked", "finance_bad_input"]);
 
 /**
  * The whole call's time (#113 review round 3): every round, job and approval stop shares it. Each job gets what is
@@ -146,6 +155,32 @@ export class FinanceService {
     return { ok: false, code: "finance_failed" };
   }
 
+  /** One round's jobs, in order, on the tool's own proxy; the first failure (or exception) is the round's. */
+  private async runRound(
+    tool: FinanceToolInfo,
+    jobs: RawStep[][],
+    secrets: Readonly<Record<string, string>>,
+    deadline: number,
+  ): Promise<{ ok: true; responses: RawResponse[] } | { ok: false; code: FinanceCode }> {
+    let proxy;
+    try {
+      proxy = await this.proxyFor(tool);
+    } catch {
+      return { ok: false, code: "finance_unavailable" };
+    }
+    const responses: RawResponse[] = [];
+    try {
+      for (const steps of jobs) {
+        const r = await this.runJob(tool, steps, proxy, secrets, deadline);
+        if (!r.ok) return r;
+        responses.push(...r.responses);
+      }
+    } catch {
+      return { ok: false, code: "finance_failed" };
+    }
+    return { ok: true, responses };
+  }
+
   /** Runs one validated call. Never throws: a fixed `finance_*` code on failure. */
   async run(tool: FinanceToolInfo, input: Record<string, unknown>): Promise<SkillResult> {
     const impl = TOOL_IMPLS[tool.name];
@@ -163,15 +198,9 @@ export class FinanceService {
         // Defence in depth: the plan names only the tool's hosts over HTTPS (the proxy refuses the rest anyway).
         if (!plan.steps.every((s) => allowed(s.url, tool.hosts)))
           return { ok: false, code: "finance_blocked" };
-        let proxy;
-        try {
-          proxy = await this.proxyFor(tool);
-        } catch {
-          return { ok: false, code: "finance_unavailable" };
-        }
         // Egress guard (review #111): no known secret leaves in a URL or header of any step — raw or in any encoding
         // the shared matcher knows (URL encoding, base64, hex, a cut-off tail). A configured secret is allowed only
-        // in its one place (`carriesKnownSecret`). Refused before any job exists.
+        // in its one place (`carriesKnownSecret`). Refused before any job exists — an optional round too.
         if (plan.steps.some((s) => carriesKnownSecret(s, tool.name, secrets)))
           return { ok: false, code: "finance_bad_input" };
         // The worker takes at most RAW_JOB_LIMITS.maxSteps steps a job (review #111: a 1-year KRX history is 5 pages):
@@ -179,13 +208,14 @@ export class FinanceService {
         // in one job's cookie jar, so a plan that has them must fit in one job.
         const jobs = splitJobs(plan.steps);
         if (!jobs) return { ok: false, code: "finance_bad_input" };
-        const responses: RawResponse[] = [];
-        for (const steps of jobs) {
-          const r = await this.runJob(tool, steps, proxy, secrets, deadline);
-          if (!r.ok) return r;
-          responses.push(...r.responses);
-        }
-        rounds.push(responses);
+        const r = await this.runRound(tool, jobs, secrets, deadline);
+        if (!r.ok) {
+          // An optional round (#310: the Korean history's trade time) that could not be had — the proxy, the network,
+          // the time, the worker — is a round without responses: `parse` decides without it. A refusal of a request
+          // the server checked (another host, a redirect elsewhere, a secret in it) still ends the call.
+          if (!plan.optional || REFUSALS.has(r.code)) return r;
+          rounds.push([]);
+        } else rounds.push(r.responses);
         const parsed = impl.parse(rounds, input, ctx);
         if ("next" in parsed) {
           plan = parsed.next;

@@ -4,9 +4,26 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
 import {
+  ArtifactRefPart,
+  CitationNotePart,
+  CitationRefPart,
   CSRF_HEADER,
+  DividerPart,
+  FileRefPart,
   FINANCE_DISCLAIMER,
+  FinanceKind,
+  FinanceMissing,
+  ISO_WITH_OFFSET,
+  Message,
+  ReasoningPart,
+  ResearchPart,
+  SharedView,
+  TablePart,
+  TextPart,
+  ToolCallPart,
+  ToolResultPart,
   type FinanceNotePart,
   type MessagePart,
   type Run,
@@ -52,8 +69,14 @@ const SATURDAY = Date.parse("2026-11-14T10:00:00+09:00");
 const exchanges = loadFixtures()
   .filter((f) => ["us_quote-saturday", "kr_quote-saturday", "fx_usdkrw-saturday"].includes(f.name))
   .flatMap((f) => f.fixture.exchanges);
-/** #256: the exchange rate's source and as-of (the `fx_usdkrw-saturday` fixture, and FakeRuntime `/finance fx`). */
-const FX_LABEL = "Yahoo Finance · 2026-11-13 16:59 ET 종가";
+/**
+ * #256: the exchange rate's source and as-of (the `fx_usdkrw-saturday` fixture, and FakeRuntime `/finance fx`) — since
+ * #324 in KST, the close with its own date. `FX_LABEL_BEFORE`: the same rate as answers stored before #324 have it.
+ */
+const FX_LABEL = "Yahoo Finance · 2026-11-13 종가 (11-14 06:59 KST)";
+const FX_LABEL_BEFORE = "Yahoo Finance · 2026-11-13 16:59 ET 종가";
+/** #324 (C16): the fixture's `previous` — Thursday's close, no longer the rate's own stamp. */
+const FX_PREVIOUS_LABEL = "Yahoo Finance · 2026-11-12 종가 (11-13 07:00 KST)";
 
 async function start(runtimes: RuntimeRegistry) {
   const db = createTestDb();
@@ -476,7 +499,7 @@ describe("#256: an answer whose only finance tool was the exchange rate — no i
           timeZone: "America/New_York",
           delayed: false,
           kind: "close",
-          label: FX_LABEL,
+          label: FX_LABEL_BEFORE,
         },
       ],
       missing: ["source", "as_of"],
@@ -494,6 +517,191 @@ describe("#256: an answer whose only finance tool was the exchange rate — no i
       ],
     });
     expect(await readAgain(app, f, c.id)).toEqual({ reread: stored, shared: stored });
+  });
+});
+
+// ---- #324: answers stored before it, web builds from before it -------------------------------------------------
+
+/**
+ * The finance part as a web build from before #324 (`8edcef0`) reads it: the stamp's five fields and the label. The
+ * rest of that build's message schemas is the current one (#324 changed only `FinanceMeta`), so these are its
+ * `Message` and `SharedView` — what an open tab parses the message list and the shared view with.
+ */
+const BeforeFinanceNotePart = z.object({
+  type: z.literal("finance_note"),
+  sources: z
+    .array(
+      z.object({
+        source: z.string().trim().min(1).max(80),
+        asOf: z.string().regex(ISO_WITH_OFFSET),
+        timeZone: z.string().min(1).max(64),
+        delayed: z.boolean(),
+        kind: FinanceKind,
+        label: z.string().min(1).max(160),
+      }),
+    )
+    .max(12),
+  missing: z.array(FinanceMissing),
+  disclaimer: z.string(),
+});
+const BeforeMessage = Message.extend({
+  parts: z.array(
+    z.discriminatedUnion("type", [
+      TextPart,
+      ToolCallPart,
+      ToolResultPart,
+      CitationRefPart,
+      ArtifactRefPart,
+      FileRefPart,
+      TablePart,
+      DividerPart,
+      BeforeFinanceNotePart,
+      CitationNotePart,
+      ResearchPart,
+      ReasoningPart,
+    ]),
+  ),
+});
+const BeforeSharedView = SharedView.extend({ messages: z.array(BeforeMessage) });
+
+describe("#324: answers stored before it and web builds from before it", () => {
+  /** The last assistant message's parts in a message list. */
+  const lastAnswer = (items: Listed[]) => items.filter((m) => m.role === "assistant").at(-1)!.parts;
+
+  it("C6: a stored answer keeps its ET labels — its note, its table part and its chart version: reread, shared, forked", async () => {
+    const { app, f } = await start(fake());
+    const c = app.conversations!.create(f.users.owner.id);
+    const RATE = "Yahoo Finance · 2026-11-13 17:00 ET 종가";
+    const note: FinanceNotePart = {
+      type: "finance_note",
+      sources: [
+        {
+          source: "Yahoo Finance",
+          asOf: "2026-11-13T17:00:00-05:00",
+          timeZone: "America/New_York",
+          delayed: false,
+          kind: "close",
+          label: RATE,
+        },
+      ],
+      missing: [],
+      disclaimer: FINANCE_DISCLAIMER,
+    };
+    const table: MessagePart = {
+      type: "table",
+      columns: [
+        { key: "c0", label: "날짜" },
+        { key: "c1", label: "환율 출처·기준 시각" },
+      ],
+      rows: [{ c0: "2026-11-13", c1: RATE }],
+    };
+    const spec = {
+      type: "line",
+      title: "AAPL, 005930 6개월 수익률 비교",
+      labels: ["2026-11-12", "2026-11-13"],
+      series: [{ name: "AAPL", values: [1.2, 2.4] }],
+      sources: ["AAPL: Yahoo Finance · 2026-05-14 ~ 2026-11-13 16:00 ET 종가"],
+      notes: ["환율: Yahoo Finance USD/KRW 일별 종가 — 최근 환율 1462.35 (2026-11-13 17:00 ET 종가)"],
+    };
+    const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
+    const chart = app.artifacts!.create(scope, { kind: "chart", title: spec.title, chart: spec }).artifact;
+    app.conversations!.append(c.id, {
+      role: "user",
+      parts: [{ type: "text", text: "AAPL, 005930 6개월 비교" }],
+    });
+    app.conversations!.append(c.id, {
+      role: "assistant",
+      status: "complete",
+      parts: [{ type: "text", text: "같은 데이터로 비교했어요." }, table, note],
+    });
+    const stored = [{ type: "text", text: "같은 데이터로 비교했어요." }, table, note];
+    // Reread by the owner, and seen through a live share.
+    const mine = await request(app, f.cookies.owner, "GET", `/api/conversations/${c.id}/messages`);
+    expect(lastAnswer((mine.json() as { items: Listed[] }).items)).toEqual(stored);
+    const share = await request(app, f.cookies.owner, "POST", `/api/conversations/${c.id}/shares`, {
+      target: { audience: "users", userIds: [f.users.shared.id] },
+      mode: "live",
+    });
+    expect(share.statusCode, share.body).toBe(201);
+    const shareId = (share.json() as { id: string }).id;
+    const view = await request(app, f.cookies.shared, "GET", `/api/shares/${shareId}/view`);
+    expect(lastAnswer((view.json() as { messages: Listed[] }).messages)).toEqual(stored);
+    // Forked: the copy's parts are the stored ones.
+    const fork = await request(app, f.cookies.shared, "POST", `/api/shares/${shareId}/fork`, {});
+    expect(fork.statusCode, fork.body).toBe(201);
+    const forkId = (fork.json() as { conversation: { id: string } }).conversation.id;
+    const copied = await request(app, f.cookies.shared, "GET", `/api/conversations/${forkId}/messages`);
+    expect(lastAnswer((copied.json() as { items: Listed[] }).items)).toEqual(stored);
+    // The chart version: as stored, for the owner and through a share of the chart.
+    const version = async (cookie: string) => {
+      const r = await request(app, cookie, "GET", `/api/artifacts/${chart.id}/versions/1`);
+      expect(r.statusCode, r.body).toBe(200);
+      return JSON.parse((r.json() as { content: string }).content) as typeof spec;
+    };
+    expect(await version(f.cookies.owner)).toMatchObject({ sources: spec.sources, notes: spec.notes });
+    const chartShare = await request(app, f.cookies.owner, "POST", `/api/artifacts/${chart.id}/shares`, {
+      target: { audience: "users", userIds: [f.users.shared.id] },
+      mode: "live",
+    });
+    expect(chartShare.statusCode, chartShare.body).toBe(201);
+    expect(await version(f.cookies.shared)).toMatchObject({ sources: spec.sources, notes: spec.notes });
+  });
+
+  it("C7: a build from before #324 reads the new answers — the message list and the shared view parse, the labels show", async () => {
+    const { app, f, send } = await start(fake());
+    const c = app.conversations!.create(f.users.owner.id);
+    const r = await send(f.cookies.owner, c.id, "/finance fx cited");
+    expect(r.note).toMatchObject({ sources: [{ label: FX_LABEL, market: "FX" }] });
+    // An answer whose history row was only the time asked (#310: `queried`), as the server stores it.
+    const queried: FinanceNotePart = {
+      type: "finance_note",
+      sources: [
+        {
+          source: "네이버 증권",
+          asOf: "2026-12-14T10:15:00+09:00",
+          timeZone: "Asia/Seoul",
+          delayed: true,
+          kind: "intraday",
+          queried: true,
+          label: "네이버 증권 · 2026-12-14 10:15 KST 조회 기준 장중 (지연)",
+        },
+      ],
+      missing: [],
+      disclaimer: FINANCE_DISCLAIMER,
+    };
+    app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "삼성전자 최근 3일" }] });
+    app.conversations!.append(c.id, {
+      role: "assistant",
+      status: "complete",
+      parts: [{ type: "text", text: "최근 3일이에요." }, queried],
+    });
+    const mine = await request(app, f.cookies.owner, "GET", `/api/conversations/${c.id}/messages`);
+    expect(mine.statusCode, mine.body).toBe(200);
+    const share = await request(app, f.cookies.owner, "POST", `/api/conversations/${c.id}/shares`, {
+      target: { audience: "users", userIds: [f.users.shared.id] },
+      mode: "live",
+    });
+    const view = await request(
+      app,
+      f.cookies.shared,
+      "GET",
+      `/api/shares/${(share.json() as { id: string }).id}/view`,
+    );
+    expect(view.statusCode, view.body).toBe(200);
+    const items = (mine.json() as { items: unknown[] }).items;
+    // Both builds read them: the current one keeps the new fields, the one before drops them and shows the label.
+    for (const [schemaName, list] of [
+      ["current", Message.array().parse(items)],
+      ["before #324", BeforeMessage.array().parse(items)],
+      ["shared, current", SharedView.parse(view.json()).messages],
+      ["shared, before #324", BeforeSharedView.parse(view.json()).messages],
+    ] as const) {
+      const notes = list.flatMap((m) => m.parts.filter((p) => p.type === "finance_note"));
+      expect(
+        notes.map((n) => n.sources.map((x) => x.label)),
+        schemaName,
+      ).toEqual([[FX_LABEL], ["네이버 증권 · 2026-12-14 10:15 KST 조회 기준 장중 (지연)"]]);
+    }
   });
 });
 
@@ -665,9 +873,14 @@ describe('"AAPL, 005930 현재가" in both runtimes (#30 completion criterion)',
         kind: "close",
       });
       expect(out, rt).not.toHaveProperty("disclaimer");
+      // #324: the rate in KST, and `previous` with Thursday's own close (C16). Claude's answer quotes the rate the way
+      // labels read before #324 ("… 16:59 ET 종가") — the same instant in New York time: no warning (C5).
       expect(r.note, rt).toEqual({
         type: "finance_note",
-        sources: [expect.objectContaining({ label: FX_LABEL })],
+        sources: [
+          expect.objectContaining({ label: FX_LABEL, market: "FX" }),
+          expect.objectContaining({ label: FX_PREVIOUS_LABEL, market: "FX" }),
+        ],
         missing: [...missing],
         disclaimer: "",
       });

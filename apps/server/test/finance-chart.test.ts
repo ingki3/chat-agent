@@ -164,8 +164,9 @@ describe("one data set → table and chart (#31)", () => {
     for (const r of t.rows) {
       expect(r[col("출처")]).toMatch(/^(Yahoo Finance|네이버 증권)$/);
       expect(r[col("기준 시각")]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} (ET|KST) 종가$/);
+      // #324 (C4): the rate's own date and, in brackets, when that close was in Korea.
       expect(r[col("환율 출처·기준 시각")]).toMatch(
-        /^Yahoo Finance · \d{4}-\d{2}-\d{2} \d{2}:\d{2} ET 종가$/,
+        /^Yahoo Finance · \d{4}-\d{2}-\d{2} 종가 \(\d{2}-\d{2} \d{2}:\d{2} KST\)$/,
       );
     }
     // Friday's close on Saturday (#30 rule), the last row of each.
@@ -176,7 +177,25 @@ describe("one data set → table and chart (#31)", () => {
       expect.stringMatching(/^005930: 네이버 증권 · 2026-05-1\d ~ 2026-11-13 15:30 KST 종가$/),
     ]);
     expect(b.chart.spec.notes?.[0]).toMatch(
-      /^환율: Yahoo Finance USD\/KRW 일별 종가 .* \(2026-11-13 17:00 ET 종가\)$/,
+      /^환율: Yahoo Finance USD\/KRW 일별 종가 .* \(2026-11-13 종가 \(11-14 07:00 KST\)\)$/,
+    );
+    // Every converted row names the rate of its own date (the conversion's date, #324: not a day later).
+    for (const r of t.rows) {
+      const rate = r[col("환율 출처·기준 시각")];
+      if (typeof rate === "string") expect(rate.slice(16, 26) <= String(r[col("날짜")])).toBe(true);
+    }
+  });
+
+  it("#324 (C4): dates, rates, converted closes and returns are what they were before the rate's labels moved to KST", async () => {
+    const t = buildFinanceArtifacts(await dataset({ symbols: ["AAPL", "005930"] })).table.data;
+    // Every column but the source and as-of ones, as the code before #324 (8edcef0) made them: the snapshot file was
+    // written from that code and is never regenerated for this change.
+    const asOf = ["환율 출처·기준 시각", "출처", "기준 시각"];
+    const columns = t.columns.filter((c) => !asOf.includes(c));
+    const rows = t.rows.map((r) => columns.map((c) => r[t.columns.indexOf(c)]));
+    expect(rows.length).toBeGreaterThan(200);
+    await expect(JSON.stringify({ columns, rows }, null, 1) + "\n").toMatchFileSnapshot(
+      "__snapshots__/finance-chart/compare-6mo-numbers.json",
     );
   });
 

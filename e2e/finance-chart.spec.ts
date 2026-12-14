@@ -82,6 +82,9 @@ test('"AAPL, 005930 6개월 비교 차트": the chart in the answer, the table p
   await expect(frame.locator(".src li")).toHaveCount(2);
   await expect(frame.locator(".src")).toContainText("AAPL: Yahoo Finance");
   await expect(frame.locator(".note").first()).toContainText("환율: Yahoo Finance USD/KRW");
+  // #324 (C4): the rate's as-of in KST (a close keeps its own date, an open market's tick its KST time) — not ET.
+  await expect(frame.locator(".note").first()).toContainText(/\(\d{4}-\d{2}-\d{2} [^)]*KST[^)]*\)/);
+  await expect(frame.locator(".note").first()).not.toContainText(" ET ");
   await expect(frame.locator(".v0.z0")).toBeVisible();
   await expect(frame.locator(".v1.z0")).toBeHidden();
   await frame.locator("label[for=cv1]").click(); // 달러 기준

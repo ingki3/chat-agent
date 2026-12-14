@@ -1,9 +1,11 @@
 import {
   FINANCE_DISCLAIMER,
   FINANCE_NOTE_MAX_SOURCES,
+  FX_DISPLAY_TIME_ZONE,
   FinanceMeta,
   FinanceSource,
   financeLabel,
+  isoLocal,
   type FinanceMissing,
   type FinanceNotePart,
   type MessagePart,
@@ -195,6 +197,10 @@ const ETF_WORDS = [
 ].join("|");
 
 const NOT_FIGURES: RegExp[] = [
+  // The KST moment in an exchange rate's close label, "2026-11-25 종가 (11-26 07:00 KST)" (#324): before the time
+  // pattern below takes its time and leaves "11-26" as two numbers — a label quoted as a paragraph's header must
+  // stay a sentence without figures.
+  /\(\s*\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s*KST\s*\)/g,
   /\d{4}\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?/g,
   /\d{1,2}\s*월\s*\d{1,2}\s*일/g,
   /(?<![\d.,])\d{1,2}\/\d{1,2}(?![\d/])/g,
@@ -354,8 +360,19 @@ function namesTime(text: string, asOf: string, timeZone: string): boolean {
   return time && zone;
 }
 
-const hasAsOf = (text: string, s: FinanceSource) =>
-  namesDate(text, s.asOf) && (s.kind !== "intraday" || namesTime(text, s.asOf, s.timeZone));
+/**
+ * The source's as-of is named: its date (and for an intraday value its time with its zone). An exchange rate (#324)
+ * is shown in KST but stamped in New York time: either zone's spelling of that one instant counts — the date and the
+ * time of the same zone.
+ */
+function hasAsOf(text: string, s: FinanceSource): boolean {
+  const forms = [{ asOf: s.asOf, zone: s.timeZone }];
+  if (s.market === "FX")
+    forms.push({ asOf: isoLocal(Date.parse(s.asOf), FX_DISPLAY_TIME_ZONE), zone: FX_DISPLAY_TIME_ZONE });
+  return forms.some(
+    (f) => namesDate(text, f.asOf) && (s.kind !== "intraday" || namesTime(text, f.asOf, f.zone)),
+  );
+}
 
 /** Same number as written, within the precision it was written with (the sign may be said in words). */
 function sameNumber(figure: Figure, v: number): boolean {

@@ -24,11 +24,13 @@ import {
   isTradingDay,
   latestTradingDay,
   sessionDayOf,
+  zonedInstant,
   CALENDAR_YEARS,
 } from "../src/finance/calendar.js";
+import { buildFinanceArtifacts, fetchDataset } from "../src/finance/chart.js";
 import { checkAnswer, financeEvidence, figuresOf, financeNote } from "../src/finance/checker.js";
-import { checkRecords, finalize, marketStamp } from "../src/finance/records.js";
-import { allowed, FINANCE_CODES, FinanceService } from "../src/finance/service.js";
+import { checkRecords, finalize, marketStamp, val } from "../src/finance/records.js";
+import { allowed, FINANCE_CODES, FinanceService, type FinanceWorker } from "../src/finance/service.js";
 import { TOOL_IMPLS } from "../src/finance/providers.js";
 import { FINANCE_SKILLS, isFinanceTool, isInvestmentTool } from "../src/instructions/assemble.js";
 import { startEgressProxy } from "../src/isolation/egress.js";
@@ -1086,5 +1088,569 @@ describe("finance output check (#30)", () => {
     expect(
       checkAnswer("21만원 (Yahoo Finance 2026-11-13)", { ...near, sources: [...near.sources, src(yahoo)] }),
     ).toEqual(["source", "as_of"]);
+  });
+});
+
+// ---- #324 (exchange rate in KST) · #310(1) (the latest trading day's history row) ---------------------------
+
+/** A Yahoo chart answer in the fixtures' shape, for synthetic bars (`t`: the bar's start, ISO with offset). */
+function yahooChart(
+  symbol: string,
+  bars: readonly { t: string; close: number }[],
+  regularMarketTime: string | undefined,
+  currency = "USD",
+) {
+  const closes = bars.map((b) => b.close);
+  return {
+    chart: {
+      result: [
+        {
+          meta: {
+            currency,
+            symbol,
+            exchangeName: "NMS",
+            fullExchangeName: "NasdaqGS",
+            instrumentType: "EQUITY",
+            ...(regularMarketTime ? { regularMarketTime: Math.floor(T(regularMarketTime) / 1000) } : {}),
+            exchangeTimezoneName: "America/New_York",
+            regularMarketPrice: closes.at(-1),
+            longName: `${symbol} (SYNTHETIC)`,
+          },
+          timestamp: bars.map((b) => Math.floor(T(b.t) / 1000)),
+          indicators: {
+            quote: [
+              { open: closes, high: closes, low: closes, close: closes, volume: closes.map(() => 1000) },
+            ],
+          },
+        },
+      ],
+      error: null,
+    },
+  };
+}
+const chartExchange = (symbol: string, range: string, interval: string, body: unknown): Exchange => ({
+  url: `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=false`,
+  status: 200,
+  contentType: "application/json",
+  body,
+});
+/** The stamp fields of a result's rows (what a label is made from). */
+const rowStamps = (out: Record<string, unknown>) =>
+  (out.rows as Record<string, unknown>[]).map((r) => ({
+    date: r.date,
+    asOf: r.asOf,
+    timeZone: r.timeZone,
+    kind: r.kind,
+    delayed: r.delayed,
+    ...(r.stale ? { stale: r.stale } : {}),
+    ...(r.queried ? { queried: r.queried } : {}),
+  }));
+
+describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's history row", () => {
+  const ok = async (name: string, exchanges: Exchange[], input: Record<string, unknown>, now: string) => {
+    const r = await replay(name, exchanges, input, now);
+    if (!r.result.ok) throw new Error(r.result.code);
+    expect(r.missing).toEqual([]);
+    return r.result.output as Record<string, unknown>;
+  };
+
+  it("C14·C17: weekly and monthly rows, and a daily row other than the latest trading day's, keep their stamps", async () => {
+    // Fixed from the code before #310(1) (8edcef0): the snapshot file was written from it and is not regenerated.
+    const weeks = [
+      { t: "2026-11-16T09:30:00-05:00", close: 340 },
+      { t: "2026-11-23T09:30:00-05:00", close: 342 },
+      { t: "2026-11-30T09:30:00-05:00", close: 345 },
+      { t: "2026-12-07T09:30:00-05:00", close: 347.5 },
+    ];
+    const weekly = await ok(
+      "us_history",
+      [chartExchange("AAPL", "3mo", "1wk", yahooChart("AAPL", weeks, "2026-12-11T15:56:00-05:00"))],
+      { symbol: "AAPL", range: "3mo", interval: "1wk" },
+      "2026-12-11T16:02:00-05:00",
+    );
+    const months = [
+      { t: "2026-09-01T09:30:00-04:00", close: 320 },
+      { t: "2026-10-01T09:30:00-04:00", close: 330 },
+      { t: "2026-11-02T09:30:00-05:00", close: 340 },
+      { t: "2026-12-01T09:30:00-05:00", close: 347.5 },
+    ];
+    const monthly = await ok(
+      "us_history",
+      [chartExchange("AAPL", "6mo", "1mo", yahooChart("AAPL", months, "2026-12-11T15:56:00-05:00"))],
+      { symbol: "AAPL", range: "6mo", interval: "1mo" },
+      "2026-12-11T16:02:00-05:00",
+    );
+    // Monday before the open: Friday is the latest trading day; a row dated today (before its session) is not it.
+    const days = [
+      { t: "2026-12-10T09:30:00-05:00", close: 344 },
+      { t: "2026-12-11T09:30:00-05:00", close: 346 },
+      { t: "2026-12-14T09:30:00-05:00", close: 346.5 },
+    ];
+    const preOpen = await ok(
+      "us_history",
+      [chartExchange("AAPL", "1mo", "1d", yahooChart("AAPL", days, "2026-12-14T07:59:00-05:00"))],
+      { symbol: "AAPL", range: "1mo", interval: "1d" },
+      "2026-12-14T08:00:00-05:00",
+    );
+    await expect(
+      JSON.stringify(
+        { weekly: rowStamps(weekly), monthly: rowStamps(monthly), preOpen: rowStamps(preOpen) },
+        null,
+        1,
+      ) + "\n",
+    ).toMatchFileSnapshot("__snapshots__/finance-history/other-rows.json");
+  });
+  // ---- #324: the exchange rate in KST ------------------------------------------------------------------------
+
+  const fixtureOf = (name: string) => fixtures.find((f) => f.name === name)!.fixture;
+  /** A fixture's call — its answers edited first (on a copy) — or at another moment. */
+  async function outOf(name: string, edit?: (ex: Exchange[]) => Exchange[], now?: string) {
+    const f = fixtureOf(name);
+    const exchanges = edit ? edit(structuredClone(f.exchanges)) : f.exchanges;
+    const r = await replay(f.tool, exchanges, f.input, now ?? f.now);
+    if (!r.result.ok) throw new Error(r.result.code);
+    return r.result.output as Record<string, unknown>;
+  }
+  const labelsOf = (out: Record<string, unknown>) => (out.sources as { label: string }[]).map((x) => x.label);
+  const rowsOf = (out: Record<string, unknown>) => out.rows as Record<string, unknown>[];
+  /** The stamp fields of one value or row, for comparing two results field by field. */
+  const fields = (v: unknown) => {
+    const o = v as Record<string, unknown>;
+    return {
+      source: o.source,
+      asOf: o.asOf,
+      timeZone: o.timeZone,
+      kind: o.kind,
+      delayed: o.delayed,
+      stale: o.stale,
+      queried: o.queried,
+    };
+  };
+  type ChartBody = {
+    chart: {
+      result: {
+        meta: Record<string, unknown>;
+        timestamp: number[];
+        indicators: { quote: Record<string, unknown[]>[] };
+      }[];
+    };
+  };
+  const chartOf = (e: Exchange) => (e.body as ChartBody).chart.result[0]!;
+  /** The chart answer with another last-trade time (or none). */
+  const withTrade = (time: string | undefined) => (ex: Exchange[]) => {
+    const meta = chartOf(ex[0]!).meta;
+    if (time === undefined) delete meta.regularMarketTime;
+    else meta.regularMarketTime = Math.floor(T(time) / 1000);
+    return ex;
+  };
+  /** The Naver quote answer (`basic`) of a Korean history fixture, edited. */
+  const withQuote =
+    (edit: (body: Record<string, unknown>, e: Exchange) => void) =>
+    (ex: Exchange[]): Exchange[] => {
+      const e = ex.find((x) => x.url.endsWith("/basic"))!;
+      edit(e.body as Record<string, unknown>, e);
+      return ex;
+    };
+  const withoutQuote = (ex: Exchange[]) => ex.filter((x) => !x.url.endsWith("/basic"));
+
+  it("C1: the exchange rate while its market is open — the same instant shown in KST; the stamp stays in New York time", async () => {
+    const out = await outOf("fx_usdkrw-intraday");
+    expect(out.rate).toMatchObject({
+      value: 1468.2,
+      timeZone: "America/New_York",
+      kind: "intraday",
+      delayed: true,
+      market: "FX",
+    });
+    expect(T((out.rate as { asOf: string }).asOf)).toBe(T("2026-12-15T00:58:00Z"));
+    expect(labelsOf(out)).toEqual([
+      "Yahoo Finance · 2026-12-15 09:58 KST 장중 (지연)",
+      // `previous` (C16): Monday's close, its date and when that was in Korea.
+      "Yahoo Finance · 2026-12-14 종가 (12-15 07:00 KST)",
+    ]);
+    for (const l of labelsOf(out)) expect(l).not.toMatch(/\bET\b/);
+  });
+
+  it("C2·C16: a December Saturday — Friday's close with its date and the KST time; `previous` is Thursday's close", async () => {
+    const out = await outOf("fx_usdkrw-saturday-december");
+    expect(out.rate).toMatchObject({
+      value: 1462.35,
+      asOf: "2026-12-11T16:59:00-05:00",
+      kind: "close",
+      delayed: false,
+      market: "FX",
+    });
+    // Before #324 `previous` carried the rate's own stamp (Friday 16:59); it is Thursday's close (17:00 New York).
+    expect(out.previous).toMatchObject({
+      value: 1459.4,
+      asOf: "2026-12-10T17:00:00-05:00",
+      kind: "close",
+      delayed: false,
+      market: "FX",
+    });
+    expect(labelsOf(out)).toEqual([
+      "Yahoo Finance · 2026-12-11 종가 (12-12 06:59 KST)",
+      "Yahoo Finance · 2026-12-10 종가 (12-11 07:00 KST)",
+    ]);
+    expect(out.warnings).toEqual([]);
+    // One daily bar only: the previous close is the chart's own, whose day is not known — no as-of, flagged.
+    const one = await outOf("fx_usdkrw-saturday-december", (ex) => {
+      const c = chartOf(ex[0]!);
+      c.timestamp = c.timestamp.slice(-1);
+      for (const q of c.indicators.quote) for (const k of Object.keys(q)) q[k] = q[k]!.slice(-1);
+      return ex;
+    });
+    expect(one.previous).toMatchObject({ value: 1452.3, asOf: null, metaMissing: ["asOf"] });
+    expect(one.warnings).toEqual(["finance_meta_missing"]);
+    expect(labelsOf(one)).toEqual(["Yahoo Finance · 2026-12-11 종가 (12-12 06:59 KST)"]);
+  });
+
+  it("C3: daily closes keep their dates; each label's KST time is that date's 17:00 in New York (07:00 in winter, 06:00 in summer)", async () => {
+    const out = await outOf("fx_usdkrw-range-dst");
+    const rows = rowsOf(out);
+    expect(rows.map((r) => [r.date, financeLabel(FinanceMeta.parse(r))])).toEqual([
+      ["2026-12-15", "Yahoo Finance · 2026-12-15 09:58 KST 장중 (지연)"],
+      ["2026-12-14", "Yahoo Finance · 2026-12-14 종가 (12-15 07:00 KST)"],
+      ["2026-11-25", "Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)"],
+      ["2026-11-02", "Yahoo Finance · 2026-11-02 종가 (11-03 07:00 KST)"],
+      ["2026-10-30", "Yahoo Finance · 2026-10-30 종가 (10-31 06:00 KST)"],
+      ["2026-07-15", "Yahoo Finance · 2026-07-15 종가 (07-16 06:00 KST)"],
+      ["2026-03-09", "Yahoo Finance · 2026-03-09 종가 (03-10 06:00 KST)"],
+      ["2026-03-06", "Yahoo Finance · 2026-03-06 종가 (03-07 07:00 KST)"],
+    ]);
+    // The stamps are what they were: 17:00 New York of the row's date, written in New York time.
+    for (const r of rows.slice(1))
+      expect(r.asOf).toBe(
+        isoLocal(zonedInstant(String(r.date), "17:00", "America/New_York"), "America/New_York"),
+      );
+  });
+
+  it("C5: the rate's as-of in KST or in ET; its close label as a paragraph's header covers the figures below it", () => {
+    const sat = marketStamp({
+      market: "FX",
+      t: T("2026-12-11T16:59:00-05:00"),
+      now: T("2026-12-12T11:00:00+09:00"),
+      source: "Yahoo Finance",
+    });
+    const live = marketStamp({
+      market: "FX",
+      t: T("2026-12-15T09:58:00+09:00"),
+      now: T("2026-12-15T10:00:00+09:00"),
+      source: "Yahoo Finance",
+    });
+    const SAT = financeLabel(sat as FinanceMeta);
+    const LIVE = financeLabel(live as FinanceMeta);
+    expect(SAT).toBe("Yahoo Finance · 2026-12-11 종가 (12-12 06:59 KST)");
+    expect(LIVE).toBe("Yahoo Finance · 2026-12-15 09:58 KST 장중 (지연)");
+    const missing = (text: string, stamp: typeof sat) =>
+      financeNote([
+        { type: "tool_call", id: "x", name: "fx_usdkrw", input: {} },
+        {
+          type: "tool_result",
+          callId: "x",
+          output: finalize("fx_usdkrw", { pair: "USD/KRW", rate: val(1462.35, stamp, "KRW per USD") }),
+        },
+        { type: "text", text },
+      ])!.missing;
+    // ① the label as it is
+    expect(missing(`${SAT} 환율 1,462.35원 기준으로 1,000달러는 약 146만 원이에요.`, sat)).toEqual([]);
+    expect(missing(`${LIVE} 환율 1,462.35원이에요.`, live)).toEqual([]);
+    // ② the label as the paragraph's header: a sentence without figures — the bracketed KST moment is no figure
+    expect(figuresOf(SAT)).toEqual([]);
+    expect(missing(`${SAT} 기준\n- 환율 1,462.35원\n- GPU 서버 한 달 1,000달러는 약 146만 원`, sat)).toEqual(
+      [],
+    );
+    // ③ the same instant in New York time
+    expect(missing("Yahoo Finance · 2026-12-14 19:58 ET 장중 환율 1,462.35원", live)).toEqual([]);
+    expect(missing("Yahoo Finance 2026-12-11 종가 기준 환율 1,462.35원", sat)).toEqual([]);
+    // ④ the close's date in Korea
+    expect(missing("Yahoo Finance 12월 12일 06:59 KST 기준 환율 1,462.35원", sat)).toEqual([]);
+    // ⑤ another date — and a KST time with the New York date (two zones mixed) is no as-of either
+    expect(missing("Yahoo Finance 12월 10일 기준 환율 1,462.35원", sat)).toEqual(["as_of"]);
+    expect(missing("Yahoo Finance 2026-12-14 09:58 KST 기준 환율 1,462.35원", live)).toEqual(["as_of"]);
+  });
+
+  // ---- #310(1): the latest trading day's history row -------------------------------------------------------
+
+  it("C9: 16:02 with a 15:56 last trade — the quote, the history's row and the chart's summary hold one stamp", async () => {
+    const quote = await outOf("us_quote-after-close");
+    const hist = await outOf("us_history-after-close");
+    const want = {
+      source: "Yahoo Finance",
+      asOf: "2026-12-11T15:56:00-05:00",
+      timeZone: "America/New_York",
+      kind: "intraday",
+      delayed: true,
+      stale: true,
+      queried: undefined,
+    };
+    const label = "Yahoo Finance · 2026-12-11 15:56 ET 장중 (지연)";
+    expect(fields(quote.price)).toEqual(want);
+    expect(rowsOf(hist)[0]!.date).toBe("2026-12-11");
+    expect(fields(rowsOf(hist)[0])).toEqual(want);
+    expect(labelsOf(quote)).toEqual([label]);
+    expect(labelsOf(hist)[0]).toBe(label);
+    // finance_chart over the same answer: the table's 기준 시각 and the last point carry the as-of part (the source
+    // has its own column and line); the model's summary keeps the whole stamp, `stale` too, and the label.
+    const f = fixtureOf("us_history-after-close");
+    const svc = new FinanceService(replayWorker(f.exchanges).worker, async () => PROXY, {
+      now: () => T(f.now),
+    });
+    const ds = await fetchDataset(
+      { symbols: ["AAPL"], chart: "line", range: "1mo" },
+      (tool, input) => svc.run(toolOf(tool), input),
+      () => true,
+      T(f.now),
+    );
+    if (!ds.ok) throw new Error(ds.code);
+    const b = buildFinanceArtifacts(ds.data);
+    const t = b.table.data;
+    expect(t.rows.at(-1)![t.columns.indexOf("기준 시각")]).toBe("2026-12-11 15:56 ET 장중 (지연)");
+    expect(t.rows.at(-1)![t.columns.indexOf("출처")]).toBe("Yahoo Finance");
+    expect(b.chart.spec.series[0]!.asOf?.at(-1)).toBe("2026-12-11 15:56 ET 장중 (지연)");
+    const summary = finalize("finance_chart", b.summary);
+    const items = summary.items as { lastClose: unknown }[];
+    expect(fields(items[0]!.lastClose)).toEqual(want);
+    expect(labelsOf(summary)).toContain(label);
+    expect(JSON.stringify([quote, hist, b, summary])).not.toContain("2026-12-11 16:00 ET 종가");
+  });
+
+  it("C10: 16:20 with a 16:00:00 trade is the close in both; on the 13:00 early close 12:58 is 장중, 13:00:00 the close", async () => {
+    const at = "2026-12-11T16:20:00-05:00";
+    const hist = await outOf("us_history-after-close", withTrade("2026-12-11T16:00:00-05:00"), at);
+    const quote = await outOf("us_quote-after-close", withTrade("2026-12-11T16:00:00-05:00"), at);
+    expect(rowStamps(hist)[0]).toEqual({
+      date: "2026-12-11",
+      asOf: "2026-12-11T16:00:00-05:00",
+      timeZone: "America/New_York",
+      kind: "close",
+      delayed: false,
+    });
+    expect(fields(rowsOf(hist)[0])).toEqual(fields(quote.price));
+    expect(labelsOf(hist)[0]).toBe("Yahoo Finance · 2026-12-11 16:00 ET 종가");
+    const early = await outOf("us_history-early-close");
+    expect(rowStamps(early)[0]).toEqual({
+      date: "2026-11-27",
+      asOf: "2026-11-27T12:58:00-05:00",
+      timeZone: "America/New_York",
+      kind: "intraday",
+      delayed: true,
+      stale: true,
+    });
+    expect(labelsOf(early)[0]).toBe("Yahoo Finance · 2026-11-27 12:58 ET 장중 (지연)");
+    const closed = await outOf("us_history-early-close", withTrade("2026-11-27T13:00:00-05:00"));
+    expect(rowStamps(closed)[0]).toMatchObject({
+      asOf: "2026-11-27T13:00:00-05:00",
+      kind: "close",
+      delayed: false,
+    });
+    // The day before Thanksgiving's Friday and the rest: closes as before.
+    expect(rowStamps(early).slice(1)).toEqual(rowStamps(closed).slice(1));
+  });
+
+  it("C11: on Saturday a Friday 15:59:58 last trade is Friday's 장중 (지연) in the quote and in the history", async () => {
+    const hist = await outOf("us_history-saturday-early");
+    const f = fixtureOf("us_history-saturday-early");
+    const q = await replay(
+      "us_quote",
+      [{ ...f.exchanges[0]!, url: f.exchanges[0]!.url.replace("range=1mo", "range=5d") }],
+      { symbol: "AAPL" },
+      f.now,
+    );
+    if (!q.result.ok) throw new Error(q.result.code);
+    const quote = q.result.output as Record<string, unknown>;
+    expect(rowsOf(hist)[0]!.date).toBe("2026-12-11");
+    expect(fields(rowsOf(hist)[0])).toEqual(fields(quote.price));
+    expect(rowStamps(hist)[0]).toMatchObject({
+      asOf: "2026-12-11T15:59:58-05:00",
+      kind: "intraday",
+      delayed: true,
+      stale: true,
+    });
+    expect(labelsOf(hist)[0]).toBe("Yahoo Finance · 2026-12-11 15:59 ET 장중 (지연)");
+  });
+
+  it("C17: no US trade time, or one of another trading day — the quote has no as-of (flagged), the history's latest row is 조회 기준 in ET", async () => {
+    const none = await outOf("us_history-after-close", withTrade(undefined));
+    expect(rowStamps(none)[0]).toEqual({
+      date: "2026-12-11",
+      asOf: "2026-12-11T16:02:00-05:00",
+      timeZone: "America/New_York",
+      kind: "intraday",
+      delayed: true,
+      stale: true,
+      queried: true,
+    });
+    expect(labelsOf(none)[0]).toBe("Yahoo Finance · 2026-12-11 16:02 ET 조회 기준 장중 (지연)");
+    expect(rowStamps(none)[1]).toMatchObject({
+      date: "2026-12-10",
+      asOf: "2026-12-10T16:00:00-05:00",
+      kind: "close",
+    });
+    const quote = await outOf("us_quote-after-close", withTrade(undefined));
+    expect(quote.price).toMatchObject({ asOf: null, metaMissing: ["asOf"] });
+    expect(quote.warnings).toEqual(["finance_meta_missing"]);
+    const other = await outOf("us_history-after-close", withTrade("2026-12-10T15:59:00-05:00"));
+    expect(rowStamps(other)[0]).toEqual(rowStamps(none)[0]);
+  });
+
+  it("C12: a Korean session — the history's row takes the quote's trade (one label); without a confirmed trade it is 조회 기준", async () => {
+    const hist = await outOf("kr_history-intraday");
+    const f = fixtureOf("kr_history-intraday");
+    const q = await replay(
+      "kr_quote",
+      f.exchanges.filter((e) => e.url.endsWith("/basic")),
+      { code: "005930" },
+      f.now,
+    );
+    if (!q.result.ok) throw new Error(q.result.code);
+    const quote = q.result.output as Record<string, unknown>;
+    expect(rowsOf(hist)[0]!.date).toBe("2026-12-14");
+    expect(fields(rowsOf(hist)[0])).toEqual(fields(quote.price));
+    expect(rowStamps(hist)[0]).toEqual({
+      date: "2026-12-14",
+      asOf: "2026-12-14T10:14:55+09:00",
+      timeZone: "Asia/Seoul",
+      kind: "intraday",
+      delayed: false,
+    });
+    expect(labelsOf(quote)).toEqual(["네이버 증권 · 2026-12-14 10:14 KST 장중"]);
+    expect(labelsOf(hist)[0]).toBe("네이버 증권 · 2026-12-14 10:14 KST 장중");
+    const queried = {
+      date: "2026-12-14",
+      asOf: "2026-12-14T10:15:00+09:00",
+      timeZone: "Asia/Seoul",
+      kind: "intraday",
+      delayed: true,
+      queried: true,
+    };
+    const prices = (out: Record<string, unknown>) => rowsOf(out).map((r) => [r.date, r.close, r.volume]);
+    for (const [what, edit] of [
+      ["no quote answer", withoutQuote],
+      ["HTTP 500", withQuote((_, e) => (e.status = 500))],
+      ["another price", withQuote((b) => (b.closePrice = "207,000"))],
+      ["a date without a time", withQuote((b) => (b.localTradedAt = "2026-12-14"))],
+      ["a time without its offset", withQuote((b) => (b.localTradedAt = "2026-12-14T10:14:55"))],
+      ["another trading day", withQuote((b) => (b.localTradedAt = "2026-12-11T15:30:00+09:00"))],
+      ["another stock", withQuote((b) => (b.itemCode = "000660"))],
+    ] as const) {
+      const out = await outOf("kr_history-intraday", edit);
+      expect(rowStamps(out)[0], what).toEqual(queried);
+      expect(labelsOf(out)[0], what).toBe("네이버 증권 · 2026-12-14 10:15 KST 조회 기준 장중 (지연)");
+      expect(prices(out), what).toEqual(prices(hist));
+    }
+    // A delay that is no finite number ≥ 0 is read as delayed — by the quote and by the history alike.
+    const neg = withQuote((b) => ((b.stockExchangeType as Record<string, unknown>).delayTime = -5));
+    const histNeg = await outOf("kr_history-intraday", neg);
+    expect(rowStamps(histNeg)[0]).toEqual({ ...rowStamps(hist)[0], delayed: true });
+    const qNeg = await replay(
+      "kr_quote",
+      neg(structuredClone(f.exchanges)).filter((e) => e.url.endsWith("/basic")),
+      {
+        code: "005930",
+      },
+      f.now,
+    );
+    if (!qNeg.result.ok) throw new Error(qNeg.result.code);
+    expect(fields((qNeg.result.output as Record<string, unknown>).price)).toEqual(fields(rowsOf(histNeg)[0]));
+  });
+
+  it("C12: the quote's round cannot be had — the proxy, an exception, the time — the history still comes, 조회 기준; a refused redirect ends the call", async () => {
+    const f = fixtureOf("kr_history-intraday");
+    const base = replayWorker(f.exchanges).worker;
+    const quoteJob = (job: { steps: { url: string }[] }) => job.steps.some((x) => x.url.endsWith("/basic"));
+    const call = (worker: FinanceWorker, proxyFor = async () => PROXY, now = () => T(f.now)) =>
+      new FinanceService(worker, proxyFor, { now }).run(toolOf("kr_history"), f.input);
+    const queried = async (r: Promise<Awaited<ReturnType<typeof call>>>) => {
+      const res = await r;
+      if (!res.ok) throw new Error(res.code);
+      const out = res.output as Record<string, unknown>;
+      expect(rowStamps(out)[0]).toMatchObject({ asOf: "2026-12-14T10:15:00+09:00", queried: true });
+      expect(rowsOf(out)).toHaveLength(3);
+    };
+    let proxies = 0;
+    await queried(
+      call(base, async () => {
+        if (++proxies > 1) throw new Error("no proxy for the second round");
+        return PROXY;
+      }),
+    );
+    await queried(
+      call(async (job, proxy) => {
+        if (quoteJob(job)) throw new Error("the worker failed");
+        return base(job, proxy);
+      }),
+    );
+    // The call's 60 seconds are spent when the quote would be asked (the clock: the call, round 1, then late).
+    let reads = 0;
+    await queried(call(base, undefined, () => T(f.now) + (reads++ < 2 ? 0 : 61_000)));
+    // A redirect to another host is refused — never read as "no answer".
+    const away = "https://example.com/elsewhere";
+    const refused = await call(async (job, proxy) =>
+      quoteJob(job)
+        ? {
+            ok: true,
+            responses: [],
+            pause: {
+              reason: "redirect",
+              step: 0,
+              url: away,
+              request: { url: away, target: "/elsewhere", headers: {} },
+              jar: [],
+              vars: [],
+              seen: [],
+            },
+          }
+        : base(job, proxy),
+    );
+    expect(refused).toEqual({ ok: false, code: "finance_blocked" });
+  });
+
+  it("C13: after the Korean close — 15:19:59 stays 장중 (지연), 15:30:00 is the close; on Saturday without the quote, 조회 기준", async () => {
+    const after = await outOf("kr_history-after-close");
+    expect(rowStamps(after)[0]).toEqual({
+      date: "2026-12-14",
+      asOf: "2026-12-14T15:19:59+09:00",
+      timeZone: "Asia/Seoul",
+      kind: "intraday",
+      delayed: true,
+      stale: true,
+    });
+    expect(labelsOf(after)[0]).toBe("네이버 증권 · 2026-12-14 15:19 KST 장중 (지연)");
+    const closed = await outOf(
+      "kr_history-after-close",
+      withQuote((b) => (b.localTradedAt = "2026-12-14T15:30:00+09:00")),
+    );
+    expect(rowStamps(closed)[0]).toEqual({
+      date: "2026-12-14",
+      asOf: "2026-12-14T15:30:00+09:00",
+      timeZone: "Asia/Seoul",
+      kind: "close",
+      delayed: false,
+    });
+    const unconfirmed = await outOf("kr_history-after-close", withoutQuote);
+    expect(labelsOf(unconfirmed)[0]).toBe("네이버 증권 · 2026-12-14 15:32 KST 조회 기준 장중 (지연)");
+    // Saturday: Friday's row with the quote's after-close trade is Friday's close (the `kr_history` fixture) …
+    const sat = await outOf("kr_history");
+    expect(rowStamps(sat)[0]).toEqual({
+      date: "2026-11-13",
+      asOf: "2026-11-13T15:30:00+09:00",
+      timeZone: "Asia/Seoul",
+      kind: "close",
+      delayed: false,
+    });
+    // … and without the quote it is not confirmed: 조회 기준, its date the day asked; the other rows as before.
+    const satNone = await outOf("kr_history", withoutQuote);
+    expect(rowStamps(satNone)[0]).toEqual({
+      date: "2026-11-13",
+      asOf: "2026-11-14T11:00:00+09:00",
+      timeZone: "Asia/Seoul",
+      kind: "intraday",
+      delayed: true,
+      stale: true,
+      queried: true,
+    });
+    expect(labelsOf(satNone)[0]).toBe("네이버 증권 · 2026-11-14 11:00 KST 조회 기준 장중 (지연)");
+    expect(rowStamps(satNone).slice(1)).toEqual(rowStamps(sat).slice(1));
   });
 });

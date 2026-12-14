@@ -52,7 +52,7 @@ export const DART_HOSTS = ["opendart.fss.or.kr"] as const;
 export const SEC_HOSTS = ["www.sec.gov", "data.sec.gov"] as const;
 
 const NUMBERS =
-  "Every number comes with source, asOf (time with offset), delayed and kind (close = 종가, intraday = 장중): quote them with the number, e.g. '네이버 증권 · 2026-11-13 15:30 KST 종가'. On weekends and market holidays the latest trading day's close is returned.";
+  "Every number comes with source, asOf (time with offset), delayed and kind (close = 종가, intraday = 장중): quote them with the number, e.g. '네이버 증권 · 2026-11-13 15:30 KST 종가'. On weekends and market holidays the values are the latest trading day's: its close when a trade at or after the close confirms it, otherwise its last intraday value (delayed) — say which. '조회 기준' in a label: that time is when it was asked, not a trade's time.";
 
 /**
  * The exchange-rate tool (FR-7.3: for comparing Korean and US stocks and converting amounts only). Its one name: the
@@ -258,7 +258,7 @@ export const FINANCE_CHART_TOOL: FinanceComposedToolInfo = {
   name: "finance_chart",
   skills: ["kr-stock-skill", "us-stock-skill"],
   description:
-    "Makes a finance table and a chart from the same data in one call (Korean and US stocks mixed) and saves both as artifacts the user sees: a `table` artifact (sortable, CSV download, a source and as-of column on every row) and a `chart` artifact (tooltips, zoom, 원화/달러 기준 switch with the exchange rate's as-of time). chart: compare = return % from the first day (default for several symbols), line = price (default for one), candle = OHLC of one symbol, financials = US annual/quarterly figures as bars. The server draws a price, comparison or candle chart in the answer itself, above the table — do not draw it again. Use it when the user asks for a chart, a period, a trend or a comparison of stock prices (candle when they say 봉 or 캔들), not for a single current price; do not draw finance charts with artifact_create or a ```chart block. The result has each symbol's first and last close and return with their sources and as-of times — quote them with those labels.",
+    "Makes a finance table and a chart from the same data in one call (Korean and US stocks mixed) and saves both as artifacts the user sees: a `table` artifact (sortable, CSV download, a source and as-of column on every row) and a `chart` artifact (tooltips, zoom, 원화/달러 기준 switch with the exchange rate's as-of time). chart: compare = return % from the first day (default for several symbols), line = price (default for one), candle = OHLC of one symbol, financials = US annual/quarterly figures as bars. The server draws a price, comparison or candle chart in the answer itself, above the table — do not draw it again. Use it when the user asks for a chart, a period, a trend or a comparison of stock prices (candle when they say 봉 or 캔들), not for a single current price; do not draw finance charts with artifact_create or a ```chart block. The result has each symbol's first and last value and return with their sources and as-of times — quote them with those labels (the last value is a close only when its label says 종가).",
   input: {
     symbols: z.array(chartSymbol).min(1).max(5),
     chart: z.enum(["compare", "line", "candle", "financials"]).optional(),

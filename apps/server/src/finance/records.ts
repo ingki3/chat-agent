@@ -37,6 +37,10 @@ export type Stamp = {
   tradingDay?: string;
   /** The value is from before the latest trading day (the source lags). */
   stale?: boolean;
+  /** An exchange-rate value (#324): labelled in KST (shared `financeAsOfLabel`), its `asOf` in New York time. */
+  market?: "FX";
+  /** `asOf` is when the tool asked, not a trade's time (#310): labelled "조회 기준", never a close. */
+  queried?: true;
 };
 
 export type Value = Stamp & { value: number | null; unit?: string };
@@ -56,6 +60,8 @@ export function rowMeta(stamp: Stamp): Omit<Stamp, "tradingDay"> {
     delayed: stamp.delayed,
     kind: stamp.kind,
     ...(stamp.stale ? { stale: true } : {}),
+    ...(stamp.market ? { market: stamp.market } : {}),
+    ...(stamp.queried ? { queried: true as const } : {}),
   };
 }
 
@@ -70,7 +76,8 @@ export function rowMeta(stamp: Stamp): Omit<Stamp, "tradingDay"> {
  * - Otherwise it is a **장중 value with its own time**, never relabelled: delayed when the source says so (or does
  *   not say), and — once the session is over or the value is not from today's open session — `delayed` and
  *   `stale`: the close is not known yet (a 15:40 US value fetched at 16:01 stays "15:40 장중 (지연)").
- * FX trades around the clock: its value keeps its own time; it is the close only while the FX market is shut.
+ * FX trades around the clock: its value keeps its own time; it is the close only while the FX market is shut. Its
+ * stamp says `market: "FX"`: the label shows the instant in KST (#324), the `asOf` stays in New York time.
  */
 export function marketStamp(o: {
   market: Market;
@@ -84,15 +91,15 @@ export function marketStamp(o: {
   const intradayDelay = o.delayMinutes === undefined ? true : o.delayMinutes > 0;
   if (o.market === "FX") {
     const timeZone = o.timeZone ?? FX_TIME_ZONE;
+    const fx = { source: o.source, timeZone, market: "FX" as const };
     if (o.t === undefined || !Number.isFinite(o.t))
-      return { source: o.source, asOf: null, timeZone, delayed: false, kind: "close" };
+      return { ...fx, asOf: null, delayed: false, kind: "close" };
     const asOf = isoLocal(o.t, timeZone);
-    if (!isOpen("FX", o.now)) return { source: o.source, asOf, timeZone, delayed: false, kind: "close" };
+    if (!isOpen("FX", o.now)) return { ...fx, asOf, delayed: false, kind: "close" };
     const fresh = o.now - o.t < 2 * 3600_000;
     return {
-      source: o.source,
+      ...fx,
       asOf,
-      timeZone,
       delayed: fresh ? intradayDelay : true,
       kind: "intraday",
       ...(fresh ? {} : { stale: true }),
@@ -127,7 +134,11 @@ export function marketStamp(o: {
   };
 }
 
-/** The close of a given trading day (a history row) — or the live stamp when that day is today's open session. */
+/**
+ * The close of a given trading day (a history row, a finished week or month) — or the live stamp when that day is
+ * today's open session. A daily history row goes through `historyRowStamp` (#310), which leaves to this every row but
+ * the latest trading day's.
+ */
 export function dayStamp(o: {
   market: "KRX" | "US";
   day: string;
@@ -157,6 +168,62 @@ export function dayStamp(o: {
   };
 }
 
+/**
+ * The stamp of a daily history row (#310): the row of the latest trading day is judged like a quote — by the
+ * source's last trade (`trade.t`), with `marketStamp`, so the same trade gets the same label in the quote and in the
+ * history (the close only when that trade is at or after the session's close). When there is no trade time, or it
+ * belongs to another trading day, the row is not confirmed: it is stamped with the time the tool asked, labelled
+ * "조회 기준" — never written as if that were a trade's time. Every other row keeps `dayStamp` (a past day's close;
+ * a row dated after the latest trading day as before).
+ */
+export function historyRowStamp(o: {
+  market: "KRX" | "US";
+  day: string;
+  now: number;
+  source: string;
+  /** The source's last trade: its time (ms) and the delay the source states (minutes), when known and valid. */
+  trade?: { t: number | undefined; delayMinutes?: number | undefined } | undefined;
+}): Stamp {
+  if (o.day !== latestTradingDay(o.market, o.now))
+    return dayStamp({ market: o.market, day: o.day, now: o.now, source: o.source });
+  const t = o.trade?.t;
+  if (t !== undefined && Number.isFinite(t) && sessionDayOf(o.market, t) === o.day)
+    return marketStamp({
+      market: o.market,
+      t,
+      now: o.now,
+      source: o.source,
+      delayMinutes: o.trade?.delayMinutes,
+    });
+  const { timeZone } = SESSIONS[o.market];
+  const live = isOpen(o.market, o.now) && o.day === localDate(o.now, timeZone);
+  return {
+    source: o.source,
+    asOf: isoLocal(o.now, timeZone),
+    timeZone,
+    delayed: true,
+    kind: "intraday",
+    tradingDay: o.day,
+    queried: true,
+    ...(live ? {} : { stale: true }),
+  };
+}
+
+/**
+ * The close of a finished FX day (#31, #324): Yahoo's FX bars are UTC days; the day's close is stamped at that date's
+ * 17:00 New York time (the FX day's end, `FX_TIME_ZONE`) — or when asked, if that is earlier.
+ */
+export function fxDayCloseStamp(source: string, ymd: string, now: number): Stamp {
+  return {
+    source,
+    asOf: isoLocal(Math.min(zonedInstant(ymd, "17:00", FX_TIME_ZONE), now), FX_TIME_ZONE),
+    timeZone: FX_TIME_ZONE,
+    delayed: false,
+    kind: "close",
+    market: "FX",
+  };
+}
+
 /** A figure of a period or a date (financial statements, estimates): stamped with that date. */
 export function dateStamp(source: string, ymd: string, timeZone: string, kind: FinanceKind): Stamp {
   return {
@@ -183,7 +250,8 @@ export { FX_TIME_ZONE };
 
 // ---- the check before a result leaves --------------------------------------------------------------------
 
-const META_KEYS = ["source", "asOf", "timeZone", "delayed", "kind"] as const;
+/** What a label is made of: the five fields every stamp has, and the two optional ones (#324, #310). */
+const META_KEYS = ["source", "asOf", "timeZone", "delayed", "kind", "market", "queried"] as const;
 
 /**
  * Checks every record (object with an own `asOf`) of a tool's data: a complete stamp adds its source to the
@@ -200,7 +268,10 @@ export function checkRecords(data: unknown): { sources: FinanceSource[]; missing
     }
     const o = x as Record<string, unknown>;
     if (Object.prototype.hasOwnProperty.call(o, "asOf")) {
-      const r = FinanceMeta.safeParse(Object.fromEntries(META_KEYS.map((k) => [k, o[k]])));
+      // Only the keys the record has: an optional one it lacks is not made `undefined` in what the sources carry.
+      const r = FinanceMeta.safeParse(
+        Object.fromEntries(META_KEYS.flatMap((k) => (o[k] === undefined ? [] : [[k, o[k]]]))),
+      );
       if (r.success) {
         const label = financeLabel(r.data);
         if (!sources.has(label)) sources.set(label, { ...r.data, label });

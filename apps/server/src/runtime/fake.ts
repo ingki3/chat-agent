@@ -329,7 +329,8 @@ function financeSteps(cited: boolean): FakeStep[] {
 /**
  * `/finance fx [cited]` (#256, see the header comment): the production case — a cloud GPU cost converted to won with
  * the exchange rate alone. The result is the `fx_usdkrw-saturday` fixture's rate, made by `val`/`finalize` as the tool
- * makes it (providers.ts `fxUsdKrw`) — so it carries no `disclaimer` either.
+ * makes it (providers.ts `fxUsdKrw`) — so it carries no `disclaimer` either, and is labelled in KST (#324, `market`);
+ * the cited answer quotes that label.
  */
 function financeFxSteps(cited: boolean): FakeStep[] {
   const stamp: Stamp = {
@@ -338,6 +339,7 @@ function financeFxSteps(cited: boolean): FakeStep[] {
     timeZone: "America/New_York",
     delayed: false,
     kind: "close",
+    market: "FX",
   };
   return [
     {
@@ -348,7 +350,7 @@ function financeFxSteps(cited: boolean): FakeStep[] {
     },
     {
       text: cited
-        ? "Yahoo Finance · 2026-11-13 16:59 ET 종가 환율 1,462.35원 기준으로, GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요."
+        ? "Yahoo Finance · 2026-11-13 종가 (11-14 06:59 KST) 환율 1,462.35원 기준으로, GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요."
         : "GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요.",
     },
   ];

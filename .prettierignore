@@ -7,3 +7,6 @@ spike/
 .claude/
 # Finance replay snapshots (#30): written by vitest toMatchFileSnapshot, compared byte for byte.
 apps/server/test/__snapshots__/finance/
+# #324·#310 snapshots fixed from the code before the change (same kind: written by vitest, compared byte for byte).
+apps/server/test/__snapshots__/finance-chart/
+apps/server/test/__snapshots__/finance-history/

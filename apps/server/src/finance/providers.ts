@@ -1,10 +1,19 @@
-import { frameExternal } from "@agentlee/shared";
+import { frameExternal, ISO_WITH_OFFSET } from "@agentlee/shared";
 import type { RawResponse, RawStep } from "../web/service.js";
-import { FX_TIME_ZONE, isoLocal, localDate, previousTradingDay, SESSIONS, zonedInstant } from "./calendar.js";
+import {
+  FX_TIME_ZONE,
+  latestTradingDay,
+  localDate,
+  previousTradingDay,
+  SESSIONS,
+  zonedInstant,
+} from "./calendar.js";
 import {
   dateStamp,
   dayStamp,
   filingStamp,
+  fxDayCloseStamp,
+  historyRowStamp,
   marketStamp,
   num,
   round,
@@ -42,7 +51,12 @@ export type FinanceCtx = {
   /** OPENDART_API_KEY, SEC_USER_AGENT (from `.env`, SKILL_SECRET_NAMES). */
   secrets: Readonly<Record<string, string>>;
 };
-export type Plan = { steps: RawStep[] } | { refuse: FinanceCode };
+/**
+ * `optional` (#310): a round whose answer the call can do without — when its request cannot be made or fails on the
+ * way (proxy, network, time, the worker), `parse` gets that round with no response and decides; the checks before a
+ * request is sent (host, secrets, redirect targets) still refuse the whole call.
+ */
+export type Plan = { steps: RawStep[]; optional?: true } | { refuse: FinanceCode };
 export type Parsed =
   { ok: true; data: Record<string, unknown> } | { ok: false; code: FinanceCode } | { next: Plan };
 export type ToolImpl = {
@@ -70,11 +84,6 @@ type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj | undefined =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : undefined;
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-const ms = (s: unknown): number | undefined => {
-  if (typeof s !== "string") return undefined;
-  const t = Date.parse(s);
-  return Number.isFinite(t) ? t : undefined;
-};
 const sec = (v: unknown): number | undefined => {
   const n = num(v);
   return n === null ? undefined : n * 1000;
@@ -84,6 +93,21 @@ const sec = (v: unknown): number | undefined => {
 
 const NAVER = "네이버 증권";
 const NAVER_API = "https://m.stock.naver.com/api";
+
+/**
+ * The last trade of a Naver quote (`basic` — #310: one reader for the quote and the history): its time only when it is
+ * a date-time with its offset (a bare date is no time), the delay only when it is a finite number of minutes ≥ 0.
+ */
+function naverTrade(b: Obj): { t: number | undefined; delayMinutes: number | undefined } {
+  const at =
+    typeof b.localTradedAt === "string" && ISO_WITH_OFFSET.test(b.localTradedAt) ? b.localTradedAt : "";
+  const t = at ? Date.parse(at) : NaN;
+  const d = obj(b.stockExchangeType)?.delayTime;
+  return {
+    t: Number.isFinite(t) ? t : undefined,
+    delayMinutes: typeof d === "number" && Number.isFinite(d) && d >= 0 ? d : undefined,
+  };
+}
 
 /** Signed change: Naver gives the size and the direction separately on the basic API (signed on history rows). */
 function signed(size: number | null, direction: unknown): number | null {
@@ -108,13 +132,13 @@ function naverBasic(
   if (want === "index" ? end !== "index" : want === "etf" ? end !== "etf" : end !== "stock" && end !== "etf")
     return fail("finance_not_found");
   const ex = obj(b.stockExchangeType);
-  const delay = typeof ex?.delayTime === "number" ? ex.delayTime : undefined;
+  const trade = naverTrade(b);
   const stamp = marketStamp({
     market: "KRX",
-    t: ms(b.localTradedAt),
+    t: trade.t,
     now: ctx.now,
     source: NAVER,
-    delayMinutes: delay,
+    delayMinutes: trade.delayMinutes,
   });
   const dir = obj(b.compareToPreviousPrice)?.name;
   const unit = want === "index" ? "pt" : "KRW";
@@ -150,6 +174,24 @@ const krIndex: ToolImpl = {
 /** Rows of one Naver price page. */
 const KR_PAGE = 60;
 
+/**
+ * The trade a Naver quote answer (`basic`) confirms for the history row of `day` with close `close` (#310): the same
+ * stock, a 200 JSON answer, its price equal to the row's (a different price is another moment: not confirmed), and a
+ * valid trade time and delay (`naverTrade`). Undefined otherwise — the row is then "조회 기준".
+ */
+function krRowTrade(
+  r: RawResponse | undefined,
+  code: string,
+  close: number | null,
+): { t: number | undefined; delayMinutes: number | undefined } | undefined {
+  const j = json(r);
+  const b = j.ok ? obj(j.v) : undefined;
+  if (!b || txt(b.itemCode, 12) !== code) return undefined;
+  const price = num(b.closePrice);
+  if (price === null || close === null || price !== close) return undefined;
+  return naverTrade(b);
+}
+
 const krHistory: ToolImpl = {
   plan: (i) => {
     const days = Number(i.days ?? 20);
@@ -172,29 +214,38 @@ const krHistory: ToolImpl = {
       if (j.v.length < KR_PAGE) break; // the last page
     }
     if (!pages.length) return fail("finance_not_found");
+    const code = String(i.code);
     const seen = new Set<string>();
-    const rows = pages.slice(0, Number(i.days ?? 20)).flatMap((x) => {
+    const found = pages.slice(0, Number(i.days ?? 20)).flatMap((x) => {
       const o = obj(x);
       const day = typeof o?.localTradedAt === "string" ? o.localTradedAt.slice(0, 10) : "";
       if (!o || !/^\d{4}-\d{2}-\d{2}$/.test(day) || seen.has(day)) return [];
       seen.add(day);
-      const s = dayStamp({ market: "KRX", day, now: ctx.now, source: NAVER });
-      const meta = rowMeta(s);
-      return [
-        {
-          date: day,
-          open: num(o.openPrice),
-          high: num(o.highPrice),
-          low: num(o.lowPrice),
-          close: num(o.closePrice),
-          change: num(o.compareToPreviousClosePrice),
-          changePercent: num(o.fluctuationsRatio),
-          volume: num(o.accumulatedTradingVolume),
-          ...meta,
-        },
-      ];
+      return [{ day, o }];
     });
-    return { ok: true, data: { market: "KRX", code: String(i.code), currency: "KRW", unit: "KRW", rows } };
+    // The price pages give a date per row, no time (#310): the latest trading day's row is judged by the trade time of
+    // the quote answer (`basic`, same host) — asked in a second, optional round: without it the history still comes.
+    const latest = latestTradingDay("KRX", ctx.now);
+    const latestRow = found.find((f) => f.day === latest);
+    if (latestRow && rounds.length === 1)
+      return { next: { steps: [{ url: `${NAVER_API}/stock/${code}/basic` }], optional: true } };
+    const trade = latestRow && krRowTrade(rounds[1]?.[0], code, num(latestRow.o.closePrice));
+    const rows = found.map(({ day, o }) => {
+      const s = historyRowStamp({ market: "KRX", day, now: ctx.now, source: NAVER, trade });
+      const meta = rowMeta(s);
+      return {
+        date: day,
+        open: num(o.openPrice),
+        high: num(o.highPrice),
+        low: num(o.lowPrice),
+        close: num(o.closePrice),
+        change: num(o.compareToPreviousClosePrice),
+        changePercent: num(o.fluctuationsRatio),
+        volume: num(o.accumulatedTradingVolume),
+        ...meta,
+      };
+    });
+    return { ok: true, data: { market: "KRX", code, currency: "KRW", unit: "KRW", rows } };
   },
 };
 
@@ -340,6 +391,24 @@ const usIndex: ToolImpl = {
   },
 };
 
+/**
+ * The previous FX day's close (#324, W6): the close of the last daily bar before the latest one, stamped as that day's
+ * close (`fxDayCloseStamp`, as the daily rows are) — not with the latest quote's time. With no such bar, the chart's
+ * own previous close, whose day is not known: no as-of (`finance_meta_missing`), never a guessed one.
+ */
+function fxPrevious(c: Chart, ctx: FinanceCtx): { value: number | null; stamp: Stamp } {
+  for (let k = c.timestamps.length - 2; k >= 0; k--) {
+    const close = num(c.quote.close[k]);
+    if (close !== null)
+      return { value: close, stamp: fxDayCloseStamp(YAHOO, localDate(c.timestamps[k]!, "UTC"), ctx.now) };
+  }
+  const value = num(c.meta.previousClose) ?? num(c.meta.chartPreviousClose);
+  return {
+    value,
+    stamp: { source: YAHOO, asOf: null, timeZone: FX_TIME_ZONE, delayed: false, kind: "close", market: "FX" },
+  };
+}
+
 const fxUsdKrw: ToolImpl = {
   plan: (i) => ({ steps: [{ url: chartUrl("KRW=X", i.range ? String(i.range) : "5d", "1d") }] }),
   parse: (rounds, i, ctx) => {
@@ -348,14 +417,15 @@ const fxUsdKrw: ToolImpl = {
     const m = c.c.meta;
     const stamp = marketStamp({ market: "FX", t: sec(m.regularMarketTime), now: ctx.now, source: YAHOO });
     const rate = num(m.regularMarketPrice);
-    const prev = previousClose(c.c, "FX", undefined);
+    const previous = fxPrevious(c.c, ctx);
+    const prev = previous.value;
     const change = rate !== null && prev !== null ? round(rate - prev) : null;
     return {
       ok: true,
       data: {
         pair: "USD/KRW",
         rate: val(rate, stamp, "KRW per USD"),
-        previous: val(prev, stamp, "KRW per USD"),
+        previous: val(prev, previous.stamp, "KRW per USD"),
         change: val(change, stamp, "KRW"),
         changePercent: val(change !== null && prev ? round((change / prev) * 100, 3) : null, stamp, "%"),
         use: "한·미 주식 비교와 원화 환산에만 쓴다 (PRD FR-7.3).",
@@ -367,7 +437,8 @@ const fxUsdKrw: ToolImpl = {
 
 /**
  * USD/KRW daily closes (#31), newest first. Yahoo's FX bars are UTC days; a finished day's close is stamped at that
- * day's 17:00 New York (the FX day's end, `FX_TIME_ZONE`), the latest bar with the quote's own stamp.
+ * day's 17:00 New York (the FX day's end, `fxDayCloseStamp`), the latest bar with the quote's own stamp. Every stamp
+ * says `market: "FX"`: the labels show KST, the row's `date` stays the bar's date (#324 — the conversion uses it).
  */
 function fxRows(c: Chart, latest: Stamp, ctx: FinanceCtx): Obj[] {
   const rows: Obj[] = [];
@@ -376,16 +447,7 @@ function fxRows(c: Chart, latest: Stamp, ctx: FinanceCtx): Obj[] {
     const close = num(c.quote.close[k]);
     if (close === null) continue;
     const date = localDate(c.timestamps[k]!, "UTC");
-    const stamp: Stamp =
-      k === last
-        ? latest
-        : {
-            source: YAHOO,
-            asOf: isoLocal(Math.min(zonedInstant(date, "17:00", FX_TIME_ZONE), ctx.now), FX_TIME_ZONE),
-            timeZone: FX_TIME_ZONE,
-            delayed: false,
-            kind: "close",
-          };
+    const stamp = k === last ? latest : fxDayCloseStamp(YAHOO, date, ctx.now);
     rows.push({ date, close: round(close), ...rowMeta(stamp) });
   }
   return rows;
@@ -411,12 +473,13 @@ const usHistory: ToolImpl = {
       const start = localDate(timestamps[k]!, tz);
       let stamp: Stamp;
       if (interval === "1d")
-        stamp = dayStamp({
+        // The latest trading day's row by the last trade, like the quote (#310); the others as before.
+        stamp = historyRowStamp({
           market: "US",
           day: start,
           now: ctx.now,
           source: YAHOO,
-          ...(last ? { liveAt: last } : {}),
+          trade: { t: last },
         });
       else if (k === timestamps.length - 1)
         // The running week / month ends with the latest value.

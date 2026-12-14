@@ -1,0 +1,64 @@
+{
+  "tool": "fx_usdkrw",
+  "input": {
+    "range": "1y"
+  },
+  "now": "2026-12-15T10:00:00+09:00",
+  "synthetic": true,
+  "note": "SYNTHETIC — hand-made in the shape of the live API (checked 2026-11-11); replace with a recording: docs/ops.md §19.5",
+  "exchanges": [
+    {
+      "url": "https://query1.finance.yahoo.com/v8/finance/chart/KRW%3DX?range=1y&interval=1d&includePrePost=false",
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "chart": {
+          "result": [
+            {
+              "meta": {
+                "currency": "KRW",
+                "symbol": "KRW=X",
+                "exchangeName": "CCY",
+                "fullExchangeName": "CCY",
+                "instrumentType": "CURRENCY",
+                "regularMarketTime": 1797296280,
+                "gmtoffset": -18000,
+                "timezone": "EST",
+                "exchangeTimezoneName": "Europe/London",
+                "regularMarketPrice": 1468.2,
+                "regularMarketDayHigh": 1468.2,
+                "regularMarketDayLow": 1468.2,
+                "regularMarketVolume": 0,
+                "chartPreviousClose": 1430.5,
+                "dataGranularity": "1d",
+                "range": "1y",
+                "longName": "USD/KRW",
+                "shortName": "USD/KRW"
+              },
+              "timestamp": [
+                1772755200, 1773014400, 1784073600, 1793318400, 1793577600, 1795564800, 1797206400, 1797292800
+              ],
+              "indicators": {
+                "quote": [
+                  {
+                    "open": [1430.5, 1431.2, 1395.8, 1440.1, 1441.0, 1455.6, 1466.4, 1468.2],
+                    "high": [1430.5, 1431.2, 1395.8, 1440.1, 1441.0, 1455.6, 1466.4, 1468.2],
+                    "low": [1430.5, 1431.2, 1395.8, 1440.1, 1441.0, 1455.6, 1466.4, 1468.2],
+                    "close": [1430.5, 1431.2, 1395.8, 1440.1, 1441.0, 1455.6, 1466.4, 1468.2],
+                    "volume": [0, 0, 0, 0, 0, 0, 0, 0]
+                  }
+                ],
+                "adjclose": [
+                  {
+                    "adjclose": [1430.5, 1431.2, 1395.8, 1440.1, 1441.0, 1455.6, 1466.4, 1468.2]
+                  }
+                ]
+              }
+            }
+          ],
+          "error": null
+        }
+      }
+    }
+  ]
+}

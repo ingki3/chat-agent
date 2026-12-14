@@ -9,6 +9,7 @@ import {
   type StockMarket,
 } from "@agentlee/shared";
 import type { SkillResult } from "@agentlee/mcp-tools";
+import { z } from "zod";
 import { localDate } from "./calendar.js";
 import { round, val, type Stamp } from "./records.js";
 import type { FinanceCode } from "./providers.js";
@@ -39,8 +40,13 @@ export type ChartInput = {
   title?: string;
 };
 
+/**
+ * A source row's stamp as the chart keeps it: the label's fields, and `stale` (#310 review: a 장중 value after the
+ * session — the model's summary says so too, as the tool's own row did).
+ */
+const RowMeta = FinanceMeta.extend({ stale: z.literal(true).optional() });
 /** One stamped number of a source row (`meta` is that row's stamp). */
-type Meta = FinanceMeta & { label: string };
+type Meta = z.infer<typeof RowMeta> & { label: string };
 export type PriceRow = {
   date: string;
   open: number | null;
@@ -98,7 +104,7 @@ export function rangeStart(range: Range, now: number): string {
 }
 
 const metaOf = (o: Record<string, unknown>): Meta | undefined => {
-  const m = FinanceMeta.safeParse(o);
+  const m = RowMeta.safeParse(o);
   return m.success ? { ...m.data, label: financeLabel(m.data) } : undefined;
 };
 const numOrNull = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
@@ -301,12 +307,16 @@ export type BuiltArtifacts = {
   summary: Record<string, unknown>;
 };
 
+/** A row's stamp again (the summary's values): `stale`, the exchange rate's `market` and `queried` kept (#324, #310). */
 const stampOf = (m: Meta): Stamp => ({
   source: m.source,
   asOf: m.asOf,
   timeZone: m.timeZone,
   delayed: m.delayed,
   kind: m.kind,
+  ...(m.stale ? { stale: true } : {}),
+  ...(m.market ? { market: m.market } : {}),
+  ...(m.queried ? { queried: true as const } : {}),
 });
 
 /** Table and chart of a data set: every chart value is a cell of the table (same computation, same rounding). */
