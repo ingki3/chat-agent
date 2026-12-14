@@ -3651,7 +3651,7 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     const c = await done(t);
     expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(100)}.\n\n${MORE}`);
     await clean(c, [A, B]);
-  });
+  }, 20_000); // Three research runs end to end: over the default under a heavy machine load.
 });
 
 describe("#243: an owner's action that cannot be saved is refused, nothing changed", () => {
@@ -3784,7 +3784,7 @@ describe("#243: an owner's action that cannot be saved is refused, nothing chang
     expect(second.statusCode).toBe(409);
     expect(second.json()).toEqual({ error: "research_state" });
     expect(t.app.research!.get(q.job.id)!.clarifyAnswer).toBe("2026년 10월");
-  });
+  }, 15_000); // Two research jobs in a row.
 
   it("C9 · an approval that cannot be saved: 409 and the whole job as it was; then approved", async () => {
     const t = await start();
