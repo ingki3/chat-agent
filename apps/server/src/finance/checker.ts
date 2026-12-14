@@ -197,11 +197,59 @@ const ETF_WORDS = [
   "반도체",
 ].join("|");
 
+/**
+ * Markdown marks an answer may put in or around an exchange rate's label (#324 review round 7): bold, italic, strike
+ * and code — `**`, `__`, `~~`, `*`, `_`, `` ` ``. They are not what the answer reads.
+ */
+const MARKS = /\*\*|__|~~|\*|_|`/g;
+
+/**
+ * `text` as it reads — the marks dropped — with, for each character of the reading, its place in `text` (and one more
+ * for the end). The exchange rate's labels are found in this reading (`readMatches`), so a label with emphasis in it
+ * — "(12-12 **06:59** KST)", "**2026-12-11 종가** (…)" — is the plain label: no figures in it, the same pair of
+ * dates. One reading for the figures (`figuresOf`) and for the as-of (`hasAsOf`).
+ */
+function reading(text: string): { text: string; at: number[] } {
+  let read = "";
+  const at: number[] = [];
+  let i = 0;
+  const keep = (to: number) => {
+    for (; i < to; i++) {
+      read += text[i];
+      at.push(i);
+    }
+  };
+  for (const m of text.matchAll(MARKS)) {
+    keep(m.index);
+    i = m.index + m[0].length;
+  }
+  keep(text.length);
+  at.push(text.length);
+  return { text: read, at };
+}
+
+/** Where `re` (global) matches `text` as it reads: each match, with its place (start, end) in `text`. */
+function readMatches(text: string, re: RegExp) {
+  const r = reading(text);
+  return [...r.text.matchAll(re)].map((m) => ({
+    m,
+    start: r.at[m.index]!,
+    end: r.at[m.index + m[0].length - 1]! + 1,
+  }));
+}
+
+/** `text` with each of those places replaced by one space (the last first, so the others stay where they are). */
+function blankOut(text: string, places: readonly { start: number; end: number }[]): string {
+  let out = text;
+  for (const p of [...places].sort((a, b) => b.start - a.start))
+    out = `${out.slice(0, p.start)} ${out.slice(p.end)}`;
+  return out;
+}
+
+/** The KST moment in brackets of an exchange rate's close label (#324): "(11-26 07:00 KST)", "(11.26 07:00 KST)". */
+const FX_LABEL_MOMENT = /[(（]\s*\d{1,2}[-./]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?\s*KST\s*[)）]/g;
+
 const NOT_FIGURES: RegExp[] = [
-  // The KST moment in an exchange rate's close label, "2026-11-25 종가 (11-26 07:00 KST)" (#324) — in the shapes
-  // `FX_CLOSE_LABEL` reads ("(11.26 07:00 KST)" too): before the time pattern below takes its time and leaves "11-26"
-  // as two numbers — a label quoted as a paragraph's header must stay a sentence without figures.
-  /[(（]\s*\d{1,2}[-./]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?\s*KST\s*[)）]/g,
   /\d{4}\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?/g,
   /\d{1,2}\s*월\s*\d{1,2}\s*일/g,
   /(?<![\d.,])\d{1,2}\/\d{1,2}(?![\d/])/g,
@@ -269,6 +317,10 @@ export function figuresOf(text: string, identifiers: readonly string[] = []): Fi
     );
     t = t.replace(re, " ");
   }
+  // The KST moment of an exchange rate's close label, "2026-11-25 종가 (11-26 07:00 KST)" (#324), as the answer reads
+  // it — emphasis in it or not (review round 7): before the time pattern below takes its time and leaves "11-26" as
+  // two numbers — a label quoted as a paragraph's header must stay a sentence without figures.
+  t = blankOut(t, readMatches(t, FX_LABEL_MOMENT));
   for (const re of NOT_FIGURES) t = t.replace(re, " ");
   type Part = { n: number; mult: number; korean: boolean; tolerance: number; start: number; end: number };
   const parts: Part[] = [...t.matchAll(FIGURE)].flatMap((m) => {
@@ -364,6 +416,7 @@ function namesTime(text: string, asOf: string, timeZone: string): boolean {
 /**
  * An exchange rate's close as its label writes it (#324): "2026-12-11 종가 (12-12 06:59 KST)" — and the same shape
  * with other separators ("2026.12.11 종가 (12/12 06:59 KST)"). Groups: the FX day (y, m, d), the date in Korea (m, d).
+ * Matched on the text as it reads (`readMatches`), emphasis in the label or not (review round 7).
  */
 const FX_CLOSE_LABEL =
   /(\d{4})[-./](\d{1,2})[-./](\d{1,2})\s*종가\s*[(（]\s*(\d{1,2})[-./](\d{1,2})\s+\d{1,2}:\d{2}(?::\d{2})?\s*KST\s*[)）]/g;
@@ -386,7 +439,8 @@ function hasAsOf(text: string, s: FinanceSource): boolean {
   if (s.kind === "intraday")
     return [ny, kst].some((f) => namesDate(text, f.asOf) && namesTime(text, f.asOf, f.zone));
   const part = (iso: string, from: number, to: number) => Number(iso.slice(from, to));
-  for (const m of text.matchAll(FX_CLOSE_LABEL))
+  const labels = readMatches(text, FX_CLOSE_LABEL);
+  for (const { m } of labels)
     if (
       Number(m[1]) === part(ny.asOf, 0, 4) &&
       Number(m[2]) === part(ny.asOf, 5, 7) &&
@@ -395,7 +449,7 @@ function hasAsOf(text: string, s: FinanceSource): boolean {
       Number(m[5]) === part(kst.asOf, 8, 10)
     )
       return true;
-  const rest = text.replace(FX_CLOSE_LABEL, " ");
+  const rest = blankOut(text, labels);
   return [ny, kst].some((f) => namesDate(rest, f.asOf));
 }
 

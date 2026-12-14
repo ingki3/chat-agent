@@ -1581,6 +1581,56 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     ).toEqual([]);
   });
 
+  it("review round 7 (C5·C16): emphasis in or around a close label reads as the plain label — the same figures, the same pair", () => {
+    const now = T("2026-12-12T11:00:00+09:00");
+    const rate = marketStamp({
+      market: "FX",
+      t: T("2026-12-11T16:59:00-05:00"),
+      now,
+      source: "Yahoo Finance",
+    });
+    const prev = fxDayCloseStamp("Yahoo Finance", "2026-12-10", now);
+    const out = finalize("fx_usdkrw", {
+      pair: "USD/KRW",
+      rate: val(1462.35, rate, "KRW per USD"),
+      previous: val(1459.4, prev, "KRW per USD"),
+    });
+    const missing = (text: string) =>
+      financeNote([
+        { type: "tool_call", id: "x", name: "fx_usdkrw", input: {} },
+        { type: "tool_result", callId: "x", output: out },
+        { type: "text", text },
+      ])!.missing;
+    // The reviewer's two answers: Friday's label as a paragraph's header with its time in bold (a right answer), and
+    // with its date in bold over Thursday's `previous` (a wrong one).
+    expect(
+      missing("Yahoo Finance · 2026-12-11 종가 (12-12 **06:59** KST) 기준\n- 환율 1,462.35원\n- 약 146만 원"),
+    ).toEqual([]);
+    expect(
+      missing("Yahoo Finance · **2026-12-11 종가** (12-12 06:59 KST) 기준\n전날 환율은 1,459.40원이에요."),
+    ).toEqual(["as_of"]);
+    // Bold, italic, strike and code marks on the date, on the time and on the whole label: each reads as the plain one.
+    const marked = (label: string) => {
+      const time = label.match(/\d{2}:\d{2}/)![0];
+      return ["**", "__", "*", "_", "~~", "`"].flatMap((k) => [
+        `${k}${label.slice(0, 10)}${k}${label.slice(10)}`,
+        label.replace(time, `${k}${time}${k}`),
+        `${k}${label}${k}`,
+      ]);
+    };
+    for (const v of marked("2026-12-11 종가 (12-12 06:59 KST)")) {
+      expect(figuresOf(`Yahoo Finance · ${v} 기준`), v).toEqual([]);
+      expect(missing(`Yahoo Finance · ${v} 기준\n- 환율 1,462.35원\n- 약 146만 원`), v).toEqual([]);
+      expect(missing(`Yahoo Finance · ${v} 기준\n전날 환율은 1,459.40원이에요.`), v).toEqual(["as_of"]);
+    }
+    for (const v of marked("2026-12-10 종가 (12-11 07:00 KST)"))
+      expect(missing(`Yahoo Finance · ${v} 기준 전날 환율은 1,459.40원이에요.`), v).toEqual([]);
+    // A label of another pair stays another pair with emphasis in it (review round 2 ③).
+    expect(missing("Yahoo Finance · **2026-12-12 종가** (12-12 06:59 KST) 환율 1,462.35원")).toEqual([
+      "as_of",
+    ]);
+  });
+
   // ---- #310(1): the latest trading day's history row -------------------------------------------------------
 
   it("C9: 16:02 with a 15:56 last trade — the quote, the history's row and the chart's summary hold one stamp", async () => {
