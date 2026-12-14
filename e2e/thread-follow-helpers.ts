@@ -44,8 +44,9 @@ type WatchSpec = {
   /** For `click`: what is clicked. */
   selector: string | null;
   /**
-   * A 🔬 깊이 조사 question (#344): the answer is its card — ① needs the card itself there with its bottom edge in view
-   * (in the same frame as the distance; its message can be drawn before it), ② is each change of the card's stage
+   * A 🔬 깊이 조사 question (#344): the answer is its card — ① needs the card itself there with its bottom edge in view,
+   * exactly (no part of a pixel past the thread's bottom edge; in the same frame as the distance; its message can be
+   * drawn before it), ② is each change of the card's stage
    * (`data-status`), and the answer is over once that card is `done` with the summary text and the report card in the
    * same answer, in one frame (never its message's own `complete`, which it has from the start).
    */
@@ -86,8 +87,9 @@ type Watched = {
  * place is the message shown at the thread's top where the move ended, and every frame from there is judged against it
  * — a move either way, whenever it comes; nothing after that point moves it. Where the move ended depends on how its
  * input ends: `held` (a drag or a finger held still before it lets go — the thread has caught up when it does) — the
- * thread as it is at the input's end, taken then; `scrolls` (the wheel, a key, a jump's smooth scroll — its scroll comes
- * after the input returns, at once or animated) — the frame where that scroll came to rest: from the input's end, the
+ * thread as it is at the input's end, taken then (a finger's in the page itself, as it has the `touchend`); `scrolls`
+ * (the wheel, a key, a jump's smooth scroll — its scroll comes after the input returns, at once or animated) — the
+ * frame where that scroll came to rest: from the input's end, the
  * frames once the thread has gone up from where the move began, up to the last one before the first frame that goes no
  * further up (the thread at the input's end, should it not go up within 2 s). `placeResult(n)` judges the frames up to
  * and including the first one showing `n` more words; `placeNow`/`placeStop` follow it from now until the frame painted
@@ -106,6 +108,8 @@ export async function instrument(page: Page) {
       selector: string | null;
       started: number;
       t0: number | null;
+      /** The reference event's place in the order of noted events (`order`): a button added after it counts for ④. */
+      t0Order: number | null;
       usersBefore: Set<string>;
       answersBefore: Set<string>;
       answerId: string | null;
@@ -200,6 +204,13 @@ export async function instrument(page: Page) {
       stop: null | ((max: number) => void);
       /** Word unit, while the move's end is found: every word that was the first at the thread's top in a kept frame. */
       cands: WordAt[];
+      /** Between `placeMove("start")` and `placeMove("end")`: the move's input is being made. */
+      moving: boolean;
+      /**
+       * `held` by a finger: the place was taken in the page as it had the input's end (`touchend` — before anything
+       * else of that moment could move the thread); null: taken by `placeMove("end")`.
+       */
+      endedBy: string | null;
     };
     /** One painted frame of the page as a whole (#358): kept for the last minute or so. */
     type Logged = {
@@ -212,8 +223,15 @@ export async function instrument(page: Page) {
       targetIn: boolean;
       textIn: boolean;
     };
+    /**
+     * The order of noted events (#344 review round 3): a batch of DOM changes is told at once, after all of it, so the
+     * order of its records — not one time for all of them — says whether a button came after a request's answer or
+     * thread.
+     */
+    let order = 0;
     const S = {
-      jumps: [] as number[],
+      /** Each "↓ 맨 아래로" added: when, and its place in the order of noted events. */
+      jumps: [] as [number, number][],
       posts: [] as [number, string][],
       threads: [] as number[],
       watch: null as Watch | null,
@@ -328,6 +346,11 @@ export async function instrument(page: Page) {
       const r = el.getBoundingClientRect();
       return whole ? r.bottom <= tb.bottom + 1 && r.bottom >= tb.top : r.top < tb.bottom && r.bottom > tb.top;
     };
+    /** Its bottom edge in the thread's view, exactly — no pixel past the thread's bottom edge (a 🔬 card's ①). */
+    const bottomIn = (el: Element, tb: DOMRect) => {
+      const r = el.getBoundingClientRect();
+      return r.bottom <= tb.bottom && r.bottom >= tb.top;
+    };
     let thread: Element | null = null;
     let ro: ResizeObserver | null = null;
     /** This frame's record, until the next frame counts it. */
@@ -409,14 +432,15 @@ export async function instrument(page: Page) {
       p.after = null;
       p.mode = "on";
     };
-    const attach = () => {
+    /** The thread in the page now (its time noted when it is a new one, `at`); whether a new one was attached. */
+    const attach = (at = now()) => {
       const t = document.querySelector('[data-testid="thread"]');
-      if (t === thread) return;
+      if (t === thread) return false;
       thread = t;
       ro?.disconnect();
       ro = null;
-      if (!t) return;
-      S.threads.push(now());
+      if (!t) return false;
+      S.threads.push(at);
       // Made after the page's own observer of the thread: in every frame it is told after the page's follower moved.
       ro = new ResizeObserver(() => {
         pending = look();
@@ -424,36 +448,77 @@ export async function instrument(page: Page) {
       ro.observe(t);
       const col = t.querySelector(".col");
       if (col) ro.observe(col);
+      return true;
     };
-    /** The request's moments as they happen: its new answer (by id) and its insertion, its completion, a POST, the thread. */
-    const moments = () => {
+    /** The request's reference moment: now (`t`), next in the order of noted events (or at `inOrder`). */
+    const refAt = (w: Watch, t: number, inOrder?: number) => {
+      w.t0 = t;
+      w.t0Order = inOrder ?? ++order;
+    };
+    /** The first answer not shown before the request, in an element added (or anywhere, `el` the document). */
+    const newAnswerIn = (w: Watch, el: Element | Document) =>
+      [
+        ...(el instanceof Element && el.matches('[data-testid="assistant"]') ? [el] : []),
+        ...el.querySelectorAll('[data-testid="assistant"]'),
+      ].find((a) => a.id && !w.answersBefore.has(a.id)) ?? null;
+    /**
+     * The request's moments as they happen: its new answer (by id) and its insertion, its completion, a POST, the thread.
+     * `from`: the order the batch of DOM changes that called it began at — a moment found here, not by an added node of
+     * that batch (an id given later, say), is put first in it, so every button of the batch counts from it.
+     */
+    const moments = (from?: number) => {
       const w = S.watch;
       if (!w) return;
       if (!w.answerId) {
-        const a = [...document.querySelectorAll('[data-testid="assistant"]')].find(
-          (el) => el.id && !w.answersBefore.has(el.id),
-        );
+        const a = newAnswerIn(w, document);
         if (a) {
           w.answerId = a.id;
-          if (w.ref === "answer" && w.t0 === null) w.t0 = now();
+          if (w.ref === "answer" && w.t0 === null) refAt(w, now(), from);
         }
       }
-      if (w.t0 === null && w.ref === "post")
-        w.t0 =
-          S.posts.find(
-            ([at, path]) => at >= w.started && path === `/api/conversations/${w.conv}/messages`,
-          )?.[0] ?? null;
-      if (w.t0 === null && w.ref === "thread") w.t0 = S.threads.find((at) => at >= w.started) ?? null;
+      if (w.t0 === null && w.ref === "post") {
+        const at = S.posts.find(
+          ([t, path]) => t >= w.started && path === `/api/conversations/${w.conv}/messages`,
+        )?.[0];
+        if (at !== undefined) refAt(w, at);
+      }
+      if (w.t0 === null && w.ref === "thread") {
+        const at = S.threads.find((t) => t >= w.started);
+        if (at !== undefined) refAt(w, at, from);
+      }
       // (A 🔬 card's message is complete from the start: its end is its card's, counted per frame.)
       if (!w.research && w.doneAt === null && answerOf(w)?.getAttribute("data-status") === "complete")
         w.doneAt = now();
     };
     new MutationObserver((records) => {
+      const t = now();
+      const from = order;
+      // In the order of the batch's records: the thread attached and the request's answer inserted are noted where
+      // they come, so a button added after them in the same batch counts from them and one added before does not.
       for (const r of records)
-        for (const n of r.addedNodes)
-          if (n instanceof Element && (n.matches(".jump") || n.querySelector(".jump"))) S.jumps.push(now());
-      attach();
-      moments();
+        for (const n of r.addedNodes) {
+          if (!(n instanceof Element)) continue;
+          const w = S.watch;
+          const has = (sel: string) => n.matches(sel) || !!n.querySelector(sel);
+          if (
+            has('[data-testid="thread"]') &&
+            attach(t) &&
+            w?.ref === "thread" &&
+            w.t0 === null &&
+            t >= w.started
+          )
+            refAt(w, t);
+          if (w && !w.answerId && has('[data-testid="assistant"]')) {
+            const a = newAnswerIn(w, n);
+            if (a) {
+              w.answerId = a.id;
+              if (w.ref === "answer" && w.t0 === null) refAt(w, t);
+            }
+          }
+          if (has(".jump")) S.jumps.push([t, ++order]);
+        }
+      attach(t);
+      moments(from);
     }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
     // The user's own moments: the Enter in the composer, a click (보내기, or what `begin` names).
     document.addEventListener(
@@ -462,7 +527,7 @@ export async function instrument(page: Page) {
         const w = S.watch;
         const el = e.target as Element | null;
         const enter = e.key === "Enter" && !e.shiftKey && !e.isComposing;
-        if (w?.ref === "send" && w.t0 === null && enter && el?.id === "composer-input") w.t0 = now();
+        if (w?.ref === "send" && w.t0 === null && enter && el?.id === "composer-input") refAt(w, now());
       },
       { capture: true },
     );
@@ -474,9 +539,9 @@ export async function instrument(page: Page) {
         if (!w || w.t0 !== null || !el) return;
         const button = el.closest("button");
         if (w.ref === "send" && button?.closest(".composer") && button.textContent?.trim() === "보내기")
-          w.t0 = now();
+          refAt(w, now());
         if (w.ref === "click" && w.selector && el.closest(w.selector)) {
-          w.t0 = now();
+          refAt(w, now());
           // ② counted from the words the answer showed at the click — only when asked so (`wordsAfter`).
           if (w.wordsAfter.length) {
             const a = answerOf(w);
@@ -491,6 +556,21 @@ export async function instrument(page: Page) {
     // for it (finding the element, moving the mouse, opening a CDP session come first).
     for (const type of ["wheel", "touchstart"])
       document.addEventListener(type, () => S.inputs.push([now(), type]), { capture: true, passive: true });
+    // A finger's `held` move (#358 review round 3): its place is taken as the page has the finger's end — first, in the
+    // capture phase, before anything else of that moment (the page's own handlers, a frame, the test's next call) could
+    // move the thread. Each stroke's end takes it again; the last one's is the place.
+    document.addEventListener(
+      "touchend",
+      () => {
+        const p = S.place;
+        if (!p?.moving || p.ends !== "held") return;
+        const k0 = snapshot(p);
+        p.dueAt = k0.t;
+        takePlace(p, [k0], 0);
+        p.endedBy = "touchend";
+      },
+      { capture: true, passive: true },
+    );
     const bubbleOf = (w: Watch) => {
       if (!w.text || !thread) return null;
       const all = [...thread.querySelectorAll('[data-testid="user-message"]')].filter(
@@ -552,7 +632,7 @@ export async function instrument(page: Page) {
         if (w.research && a) {
           // The card itself (not its message: the message can be drawn before its card is).
           const card = a.querySelector('[data-testid="research-card"]');
-          f.cardWhole = !!card && inside(card, tb, true);
+          f.cardWhole = !!card && bottomIn(card, tb);
           f.status = card?.getAttribute("data-status") ?? null;
           // The summary: text the answer draws outside its card (`.md`, plain text too), not empty.
           f.summary = [...a.querySelectorAll(".md")].some(
@@ -637,7 +717,7 @@ export async function instrument(page: Page) {
       const since = f.t - w.t0;
       if (w.jumpGone === null && !f.jump) w.jumpGone = since;
       if (w.research) {
-        // ① within 0.5 s: ≤ 80 px from the bottom with the card there and its bottom edge in view — in one frame.
+        // ① within 0.5 s: ≤ 80 px from the bottom, the card there with its bottom edge in view (exactly), in one frame.
         if (w.first === null && since <= 500 && f.gap <= 80 && f.cardWhole) {
           w.first = since;
           w.firstGap = f.gap;
@@ -677,6 +757,7 @@ export async function instrument(page: Page) {
         ...s,
         started: now(),
         t0: null,
+        t0Order: null,
         usersBefore: new Set(
           [...document.querySelectorAll('[data-testid="user-message"]')].flatMap((u) => keysOf(u)),
         ),
@@ -711,7 +792,8 @@ export async function instrument(page: Page) {
         frames: w.frames,
         words: w.words,
         unknown: w.unknown,
-        jumps: w.t0 === null ? -1 : S.jumps.filter((at) => at >= (w.t0 as number)).length,
+        // Added after the reference event, in the order of noted events (in its own batch too).
+        jumps: w.t0Order === null ? -1 : S.jumps.filter(([, o]) => o > (w.t0Order as number)).length,
         /** ms since the reference moment, now (① is decided once it is past 500). */
         since: w.t0 === null ? null : now() - w.t0,
         keyInPage: S.keyInPage,
@@ -740,6 +822,8 @@ export async function instrument(page: Page) {
         startedAt: Number.NEGATIVE_INFINITY,
         frames: [],
         stop: null,
+        moving: false,
+        endedBy: null,
       };
     };
     S.placeNow = (unit = "msg") => {
@@ -759,9 +843,14 @@ export async function instrument(page: Page) {
         p.dueAt = Number.POSITIVE_INFINITY;
         p.word = null;
         p.cands = [];
+        p.moving = true;
+        p.endedBy = null;
         return;
       }
-      // The input's end: `held` — the place is the thread now; `scrolls` — from now until its scroll came to rest.
+      // The input's end: `held` — the place is the thread now (unless the page had a finger's end already: taken then);
+      // `scrolls` — from now until its scroll came to rest.
+      p.moving = false;
+      if (p.ends === "held" && p.endedBy) return;
       const k0 = snapshot(p);
       p.dueAt = k0.t;
       if (p.ends === "held") takePlace(p, [k0], 0);
@@ -912,7 +1001,8 @@ export async function begin(
  * `act`. ① within 0.5 s of the reference moment (`ref`, see `WatchSpec`) ≤ 80 px from the bottom with the request's
  * bubble's bottom edge in view (or, `answer`, the new answer in view); ② in the frame where each of the words first
  * shows, ≤ 80 px; ③ within 1 s of the answer's completion, ≤ 2 px; ④ "↓ 맨 아래로" added 0 times from the reference
- * moment. The run is settled before returning.
+ * moment (in the order the page had them: one added after it in the same batch of DOM changes counts too). The run is
+ * settled before returning.
  */
 export async function followed(
   page: Page,

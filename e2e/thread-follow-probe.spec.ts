@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import {
   SHAPE,
   TARGET,
+  answersAbove,
   assetTimes,
   begin,
   closingFrame,
@@ -915,4 +916,241 @@ test("입력 시각 계측: 페이지가 받은 첫 휠·touchstart", async ({ p
   test.info().annotations.push({ type: "input", description: JSON.stringify({ asked, first }) });
   expect(first?.type).toBe(mobile ? "touchstart" : "wheel");
   expect(first!.t - asked, "the page's own event, after the wait (ms)").toBeGreaterThanOrEqual(300);
+});
+
+/**
+ * #358 C4 — a finger's `held` move: its place is taken in the page as it has the `touchend` (review round 3), before
+ * anything else of that moment can move the thread. The words page, its thread moved by the page's own `touchend`
+ * handler (after the probe's, in the same event — before the test's touch call has even returned) 14 px or not at all:
+ * it reads 14 px, or ≤ 2 px.
+ */
+const TOUCH_PAGE = WORDS_PAGE.replace(
+  "</script>",
+  `thread.addEventListener("touchend", () => {
+  if (window.moveOnTouchEnd) thread.scrollTop += window.moveOnTouchEnd;
+});
+</script>`,
+);
+
+for (const moved of [0, 14] as const)
+  test(`읽던 자리 계측, 손가락: 뗀 순간에 ${moved ? "페이지가 14px 옮기면 잰다" : "그대로면 그대로"}`, async ({
+    page,
+  }, info) => {
+    test.skip(info.project.name !== "mobile", "a finger: the mobile project");
+    await page.route("**/__thread-follow-touch", (route) =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: TOUCH_PAGE }),
+    );
+    await instrument(page);
+    await page.goto("/__thread-follow-touch");
+    await thread(page).evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
+      .toBeGreaterThan(0);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.evaluate(
+      (px) => ((window as unknown as { moveOnTouchEnd: number }).moveOnTouchEnd = px),
+      moved,
+    );
+    const place = await readingPlace(page, null, "word");
+    await place.move(() => touchUp(page, 200), "held");
+    const endedBy = await page.evaluate(
+      () => (window as unknown as { __follow: { place: { endedBy: string | null } } }).__follow.place.endedBy,
+    );
+    expect(endedBy, "the place taken as the page had the finger's end").toBe("touchend");
+    const endedAt = await place.endedAt();
+    const r = await place.until(endedAt + 500);
+    test.info().annotations.push({ type: "reading place", description: JSON.stringify(r) });
+    expect(r.word, "a word at the top where the finger let go").not.toBeNull();
+    if (moved) {
+      expect(r.max, "moved by the page as the finger let go (px)").toBeGreaterThanOrEqual(12);
+      expect(r.max).toBeLessThanOrEqual(16);
+    } else expect(r.max, "kept still (px)").toBeLessThanOrEqual(2);
+  });
+
+/**
+ * #344 ④ — "↓ 맨 아래로" added after the request's reference event (its answer inserted, its thread attached) counts in
+ * the order the page had the changes (review round 3): one batch of DOM changes is told at once, after all of it. On a
+ * page of its own: the answer (or the thread) and the button added in one task — the button after it counts, the
+ * button before it does not — and a button already there before does not.
+ */
+const JUMP_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0}
+[data-testid="thread"]{height:400px;width:420px;overflow-y:auto}
+.msg{min-height:200px}
+</style></head><body><div id="root"></div>
+<script>
+const root = document.getElementById("root");
+const make = {
+  thread: () => {
+    const t = document.createElement("div");
+    t.dataset.testid = "thread";
+    t.innerHTML = '<div class="col"><div class="msg">메시지</div></div>';
+    root.append(t);
+  },
+  answer: () => {
+    const m = Object.assign(document.createElement("div"), { className: "msg assistant", id: "m-new", textContent: "새 답" });
+    m.dataset.testid = "assistant";
+    document.querySelector('[data-testid="thread"] .col').append(m);
+  },
+  button: () => document.body.append(Object.assign(document.createElement("div"), { className: "jump", textContent: "↓ 맨 아래로" })),
+};
+// Each in turn, in one task: one batch of DOM changes.
+window.add = (what) => { for (const w of what) make[w](); };
+</script></body></html>`;
+
+const JUMP_CASES = [
+  {
+    name: "답과 같은 묶음에서 답 뒤에 추가된 버튼",
+    ref: "answer",
+    before: ["thread"],
+    add: ["answer", "button"],
+    jumps: 1,
+  },
+  {
+    name: "답과 같은 묶음에서 답 앞에 추가된 버튼",
+    ref: "answer",
+    before: ["thread"],
+    add: ["button", "answer"],
+    jumps: 0,
+  },
+  { name: "답보다 먼저 있던 버튼", ref: "answer", before: ["thread", "button"], add: ["answer"], jumps: 0 },
+  {
+    name: "스레드와 같은 묶음에서 스레드 뒤에 추가된 버튼",
+    ref: "thread",
+    before: [],
+    add: ["thread", "button"],
+    jumps: 1,
+  },
+  { name: "스레드보다 먼저 있던 버튼", ref: "thread", before: ["button"], add: ["thread"], jumps: 0 },
+] as const;
+
+for (const { name, ref, before, add, jumps } of JUMP_CASES)
+  test(`버튼 추가 계측(④): ${name}`, async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop", "the page's own probe: once");
+    await page.route("**/__thread-follow-jump", (route) =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: JUMP_PAGE }),
+    );
+    await instrument(page);
+    await page.goto("/__thread-follow-jump");
+    const frames = () =>
+      page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    if (before.length)
+      await page.evaluate((b) => (window as unknown as { add: (w: string[]) => void }).add(b), [...before]);
+    await frames();
+    await begin(page, { ref });
+    await page.evaluate((a) => (window as unknown as { add: (w: string[]) => void }).add(a), [...add]);
+    await expect
+      .poll(async () => (await readWatch(page))?.jumps ?? -1, { message: "no reference event" })
+      .not.toBe(-1);
+    await frames();
+    const w = (await readWatch(page))!;
+    test
+      .info()
+      .annotations.push({ type: "jumps", description: JSON.stringify({ t0: w.t0, jumps: w.jumps }) });
+    expect(w.jumps, "buttons added after the reference event").toBe(jumps);
+  });
+
+/**
+ * #344 ① — a 🔬 card's bottom edge in view exactly (review round 3): no part of a pixel past the thread's bottom edge.
+ * The card's answer inserted and, in the same task, the thread moved so that the card's bottom edge is at the thread's
+ * bottom edge or 0.75 px under it (a whole-pixel scroll, the rest by a transform of the content), 38 px of content under
+ * it — the distance from the end ≤ 80 px — and left there: ① at once, or never.
+ */
+const EDGE_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0}
+[data-testid="thread"]{height:500px;width:420px;overflow-y:auto;overflow-anchor:none}
+.msg{min-height:300px;border-bottom:1px solid #ccc;box-sizing:border-box}
+.card{height:120px}
+</style></head><body>
+<div data-testid="thread"><div class="col">
+${Array.from({ length: 6 }, (_, i) => `<div class="msg">메시지 ${i + 1}</div>`).join("\n")}
+</div></div>
+<script>
+const thread = document.querySelector('[data-testid="thread"]');
+const col = thread.querySelector(".col");
+window.place = (beyond) => {
+  const m = Object.assign(document.createElement("div"), { id: "m-card" });
+  m.dataset.testid = "assistant";
+  m.dataset.status = "complete";
+  const card = Object.assign(document.createElement("div"), { className: "card" });
+  card.dataset.testid = "research-card";
+  card.dataset.status = "planning";
+  m.append(card);
+  col.append(m, Object.assign(document.createElement("div"), { style: "height:38px" }));
+  const edge = thread.getBoundingClientRect().bottom;
+  const bottom = card.getBoundingClientRect().bottom + thread.scrollTop;
+  const whole = Math.ceil(bottom - edge - beyond);
+  thread.scrollTop = whole;
+  col.style.transform = "translateY(" + (whole + edge + beyond - bottom) + "px)";
+  return { edge, bottom: card.getBoundingClientRect().bottom, gap: thread.scrollHeight - thread.scrollTop - thread.clientHeight };
+};
+</script></body></html>`;
+
+for (const beyond of [0, 0.75] as const)
+  test(`깊이 조사 카드 ① 계측: 카드 아래 끝이 스레드 아래 끝${beyond ? "보다 0.75px 아래 — 통과하지 않는다" : "과 같음 — 통과한다"}`, async ({
+    page,
+  }, info) => {
+    test.skip(info.project.name !== "desktop", "the page's own probe: once");
+    await page.route("**/__thread-follow-edge", (route) =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: EDGE_PAGE }),
+    );
+    await instrument(page);
+    await page.goto("/__thread-follow-edge");
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as Win).__follow.threads.length))
+      .toBeGreaterThan(0);
+    await begin(page, { ref: "answer", research: true });
+    const at = await page.evaluate(
+      (b) =>
+        (window as unknown as { place: (b: number) => { edge: number; bottom: number; gap: number } }).place(
+          b,
+        ),
+      beyond,
+    );
+    test.info().annotations.push({ type: "edge", description: JSON.stringify(at) });
+    expect(at.bottom - at.edge, "the card's bottom edge past the thread's (px)").toBe(beyond);
+    expect(at.gap, "px from the end").toBeLessThanOrEqual(80);
+    await page.waitForTimeout(800);
+    const w = (await readWatch(page))!;
+    test.info().annotations.push({ type: "research", description: JSON.stringify(w) });
+    if (beyond) expect(w.first, "① never (its bottom edge out of view)").toBeNull();
+    else {
+      expect(w.first, "① at once (its bottom edge on the thread's)").not.toBeNull();
+      expect(w.first!).toBeLessThanOrEqual(500);
+    }
+  });
+
+/**
+ * #358 C5 — the finished answers above a result link's target (`answersAbove`), on a page of its own: three finished
+ * and one on its way above it, two finished under it — three.
+ */
+const ABOVE_PAGE = `<!doctype html><html><head><meta charset="utf-8"></head><body>
+<div data-testid="thread"><div class="col">
+${[
+  ["a-1", "complete"],
+  ["a-2", "complete"],
+  ["a-3", "streaming"],
+  ["a-4", "complete"],
+  ["m-target", "complete"],
+  ["b-1", "complete"],
+  ["b-2", "complete"],
+]
+  .map(
+    ([id, s]) =>
+      `<div class="msg assistant" data-testid="assistant" data-status="${s}" id="${id}">답 ${id}</div>`,
+  )
+  .join("\n")}
+</div></div></body></html>`;
+
+test("결과 링크 대상 위의 끝난 답 계측: 위에 끝난 답 3개와 진행 중 1개, 아래에 끝난 답 2개 — 3개", async ({
+  page,
+}, info) => {
+  test.skip(info.project.name !== "desktop", "the page's own probe: once");
+  await page.route("**/__thread-follow-above", (route) =>
+    route.fulfill({ contentType: "text/html; charset=utf-8", body: ABOVE_PAGE }),
+  );
+  await page.goto("/__thread-follow-above");
+  const above = await answersAbove(page, "m-target");
+  test.info().annotations.push({ type: "above", description: JSON.stringify(above) });
+  expect(above).toEqual({ answers: 4, finished: 3 });
 });
