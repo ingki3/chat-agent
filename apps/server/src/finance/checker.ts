@@ -198,10 +198,10 @@ const ETF_WORDS = [
 ].join("|");
 
 const NOT_FIGURES: RegExp[] = [
-  // The KST moment in an exchange rate's close label, "2026-11-25 종가 (11-26 07:00 KST)" (#324): before the time
-  // pattern below takes its time and leaves "11-26" as two numbers — a label quoted as a paragraph's header must
-  // stay a sentence without figures.
-  /\(\s*\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s*KST\s*\)/g,
+  // The KST moment in an exchange rate's close label, "2026-11-25 종가 (11-26 07:00 KST)" (#324) — in the shapes
+  // `FX_CLOSE_LABEL` reads ("(11.26 07:00 KST)" too): before the time pattern below takes its time and leaves "11-26"
+  // as two numbers — a label quoted as a paragraph's header must stay a sentence without figures.
+  /[(（]\s*\d{1,2}[-./]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?\s*KST\s*[)）]/g,
   /\d{4}\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?/g,
   /\d{1,2}\s*월\s*\d{1,2}\s*일/g,
   /(?<![\d.,])\d{1,2}\/\d{1,2}(?![\d/])/g,
@@ -335,16 +335,26 @@ function namesSource(text: string, source: string): boolean {
 }
 
 /** The as-of date of a source written the ways an answer may write it: 2026-11-13, 2026.11.13, 11월 13일, 11/13. */
-function namesDate(text: string, asOf: string): boolean {
+function datePatterns(asOf: string): string[] {
   const [y, m, d] = asOf.slice(0, 10).split("-") as [string, string, string];
   const mm = String(Number(m));
   const dd = String(Number(d));
-  const pats = [
+  return [
     `${y}\\s*[-./년]\\s*0?${mm}\\s*[-./월]\\s*0?${dd}(?!\\d)`,
     `(?<!\\d)0?${mm}\\s*월\\s*0?${dd}\\s*일`,
     `(?<![\\d./-])0?${mm}[./]0?${dd}(?![\\d./])`,
   ];
-  return pats.some((p) => new RegExp(p).test(text));
+}
+
+function namesDate(text: string, asOf: string): boolean {
+  return datePatterns(asOf).some((p) => new RegExp(p).test(text));
+}
+
+/** Where the text writes the as-of's date (`namesDate`'s spellings): each occurrence's start and end. */
+function dateSpans(text: string, asOf: string): [number, number][] {
+  return datePatterns(asOf).flatMap((p) =>
+    [...text.matchAll(new RegExp(p, "g"))].map((x): [number, number] => [x.index, x.index + x[0].length]),
+  );
 }
 
 const ZONE_WORDS: Record<string, RegExp> = {
@@ -352,25 +362,58 @@ const ZONE_WORDS: Record<string, RegExp> = {
   "America/New_York": /\bE[SD]?T\b|뉴욕|미\s*동부/,
 };
 
+/** The as-of time (HH:MM) as an answer writes it: 09:58 or 9:58. */
+const timePattern = (asOf: string) => `(?<!\\d)0?${Number(asOf.slice(11, 13))}:${asOf.slice(14, 16)}(?!\\d)`;
+
 /** The as-of time (HH:MM) with its zone — required for an intraday value, whose time is part of the fact. */
 function namesTime(text: string, asOf: string, timeZone: string): boolean {
-  const hh = Number(asOf.slice(11, 13));
-  const mm = asOf.slice(14, 16);
-  const time = new RegExp(`(?<!\\d)0?${hh}:${mm}(?!\\d)`).test(text);
+  const time = new RegExp(timePattern(asOf)).test(text);
   const zone = (ZONE_WORDS[timeZone] ?? new RegExp(timeZone.replace(/[/]/g, "\\/"))).test(text);
   return time && zone;
 }
 
-/** An exchange rate's close as its label writes it (#324): "2026-12-11 종가 (12-12 06:59 KST)". */
-const FX_CLOSE_LABEL = /(\d{4}-\d{2}-\d{2})\s*종가\s*\(\s*(\d{1,2})-(\d{1,2})\s+\d{1,2}:\d{2}\s*KST\s*\)/g;
+/** Where the text writes the as-of's time (HH:MM): each occurrence's start and end. */
+function timeSpans(text: string, asOf: string): [number, number][] {
+  return [...text.matchAll(new RegExp(timePattern(asOf), "g"))].map((x) => [x.index, x.index + x[0].length]);
+}
+
+/**
+ * An exchange rate's close as its label writes it (#324): "2026-12-11 종가 (12-12 06:59 KST)" — and the same shape
+ * with other separators ("2026.12.11 종가 (12/12 06:59 KST)"). Groups: the FX day (y, m, d), the date in Korea (m, d).
+ */
+const FX_CLOSE_LABEL =
+  /(\d{4})[-./](\d{1,2})[-./](\d{1,2})\s*종가\s*[(（]\s*(\d{1,2})[-./](\d{1,2})\s+\d{1,2}:\d{2}(?::\d{2})?\s*KST\s*[)）]/g;
+
+/**
+ * A time zone written at a date or a time (#324 review round 2) — right before it ("뉴욕 시각 12월 11일", "KST 기준
+ * 12월 12일", "한국 시간으로 …") or right after it, past its weekday and time ("12월 11일(금) 16:59 ET", "12월 12일 오전
+ * 6시 59분 KST", "12월 12일 (KST)"). A place name elsewhere in the sentence ("서울 출장비"), or the zone of another
+ * date or time, is no zone of this one.
+ */
+const ZONE_AT: Record<string, string> = {
+  "Asia/Seoul": String.raw`KST|한국\s*시(?:간|각)|서울\s*시(?:간|각)`,
+  "America/New_York": String.raw`\bE[SD]?T\b|뉴욕\s*시(?:간|각)|미(?:국)?\s*동부(?:\s*시(?:간|각))?`,
+};
+const WEEKDAY = String.raw`(?:[(（]\s*[월화수목금토일](?:요일)?\s*[)）]|[월화수목금토일]요일)`;
+const CLOCK = String.raw`(?:(?:오전|오후|새벽|아침|낮|저녁|밤)\s*)?\d{1,2}(?::\d{2}(?::\d{2})?|\s*시(?:\s*\d{1,2}\s*분)?)`;
+function zoneAt(text: string, [start, end]: [number, number], zone: string): boolean {
+  const z = ZONE_AT[zone]!;
+  const after = new RegExp(
+    String.raw`^(?::\d{2})?\s*일?\s*(?:${WEEKDAY}\s*)?(?:${CLOCK}\s*)?(?:(?:종가|장중|기준)\s*)*[(（]?\s*(?:${z})`,
+  );
+  const before = new RegExp(String.raw`(?:${z})(?:\s*(?:기준|으로|로|[)）]|[,:]))*\s*$`);
+  return after.test(text.slice(end)) || before.test(text.slice(0, start));
+}
 
 /**
  * The source's as-of is named: its date (and for an intraday value its time with its zone). An exchange rate (#324)
  * is stamped in New York time and shown in KST — either zone's spelling of that one instant counts, the date (and
- * time) of one zone:
- * - intraday: the date and the time with the words of the same zone;
- * - a close: its label as written (the FX day's date, and in brackets the date in Korea), or one zone's date alone —
- *   but not a date written with only the other zone's words (review round 1: "12월 12일 16:59 ET" or "12월 11일 06:59
+ * time) of one zone. Only a zone written at that date or time counts (`zoneAt`, review round 2): "서울" elsewhere in
+ * the sentence, or another value's zone, changes nothing.
+ * - intraday: the date and the time of one zone, with that zone written at one of them and the other zone at neither;
+ * - a close: its label as written — the FX day's date and, in brackets, the date in Korea, checked as one pair; a
+ *   label of another pair names nothing, and its dates are not read again (review round 2) — or one zone's date,
+ *   unless the zone written at that date is the other one (review round 1: "12월 12일 16:59 ET" or "12월 11일 06:59
  *   KST" for Friday 16:59 New York = Saturday 06:59 Seoul is a day off).
  */
 function hasAsOf(text: string, s: FinanceSource): boolean {
@@ -379,20 +422,33 @@ function hasAsOf(text: string, s: FinanceSource): boolean {
   const t = Date.parse(s.asOf);
   const ny = { asOf: isoLocal(t, FX_TIME_ZONE), zone: FX_TIME_ZONE };
   const kst = { asOf: isoLocal(t, FX_DISPLAY_TIME_ZONE), zone: FX_DISPLAY_TIME_ZONE };
-  if (s.kind === "intraday")
-    return [ny, kst].some((f) => namesDate(text, f.asOf) && namesTime(text, f.asOf, f.zone));
-  for (const m of text.matchAll(FX_CLOSE_LABEL))
-    if (
-      m[1] === ny.asOf.slice(0, 10) &&
-      Number(m[2]) === Number(kst.asOf.slice(5, 7)) &&
-      Number(m[3]) === Number(kst.asOf.slice(8, 10))
-    )
-      return true;
-  const says = (zone: string) => ZONE_WORDS[zone]!.test(text);
-  return [
+  const readings = [
     [ny, kst],
     [kst, ny],
-  ].some(([f, other]) => namesDate(text, f!.asOf) && !(says(other!.zone) && !says(f!.zone)));
+  ] as const;
+  if (s.kind === "intraday")
+    return readings.some(([f, other]) =>
+      dateSpans(text, f.asOf).some((d) =>
+        timeSpans(text, f.asOf).some(
+          (t) =>
+            (zoneAt(text, d, f.zone) || zoneAt(text, t, f.zone)) &&
+            !zoneAt(text, d, other.zone) &&
+            !zoneAt(text, t, other.zone),
+        ),
+      ),
+    );
+  const part = (iso: string, from: number, to: number) => Number(iso.slice(from, to));
+  for (const m of text.matchAll(FX_CLOSE_LABEL))
+    if (
+      Number(m[1]) === part(ny.asOf, 0, 4) &&
+      Number(m[2]) === part(ny.asOf, 5, 7) &&
+      Number(m[3]) === part(ny.asOf, 8, 10) &&
+      Number(m[4]) === part(kst.asOf, 5, 7) &&
+      Number(m[5]) === part(kst.asOf, 8, 10)
+    )
+      return true;
+  const rest = text.replace(FX_CLOSE_LABEL, " ");
+  return readings.some(([f, other]) => dateSpans(rest, f.asOf).some((d) => !zoneAt(rest, d, other.zone)));
 }
 
 /** Same number as written, within the precision it was written with (the sign may be said in words). */

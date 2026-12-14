@@ -8,8 +8,9 @@ import { localDate, localParts, offsetMinutes } from "@agentlee/shared";
  * The rule the finance tools follow (records.ts, docs/ops.md §19.2): a value is the session's **종가** (close) only
  * when its own time is at or after that session's close — then it is stamped with the close time; otherwise it is a
  * **장중** (intraday) value with its own time, delayed once the session is over. On weekends and holidays the values
- * come from the latest trading day: a Saturday request shows Friday's close when the source's last trade is at or
- * after Friday's close, and otherwise Friday's last 장중 value (#310).
+ * come from the latest trading day — its close when the source's last trade is at or after that day's own close
+ * (16:00 ET, or 13:00 on an early close), and otherwise its last 장중 value (#310). That day is usually Friday for a
+ * Saturday request, but the trading day before a Friday holiday (Thursday) when Friday is one.
  *
  * Holidays are a maintained table (docs/ops.md §19.4: add next year's dates each December). A year outside the
  * table falls back to weekends only, and the value's own trading date from the source still decides the label.

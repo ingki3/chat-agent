@@ -6,6 +6,7 @@ import {
   isCalendarDate,
   isoInstant,
   isoLocal,
+  isSourceDate,
   localDate,
 } from "../src/index.js";
 
@@ -119,8 +120,38 @@ describe("source times (#310 review round 1)", () => {
       "2026-12-14T10:00:00",
       "2026-12-14 10:00:00+09:00",
       "2026-12-14T10:00:00+0900",
+      // Review round 2: a year Date.UTC would move (0099 → 1999), and years outside the supported 1970–2099.
+      "0099-12-14T15:30:00+09:00",
+      "1969-12-31T23:59:59Z",
+      "2100-01-01T00:00:00Z",
     ])
       expect(isoInstant(bad), bad).toBeUndefined();
+  });
+
+  it("isSourceDate: a calendar date of 1970–2099 — no other year, no rolled-over day", () => {
+    for (const ok of ["1970-01-01", "2026-12-14", "2028-02-29", "2099-12-31"])
+      expect(isSourceDate(ok), ok).toBe(true);
+    for (const bad of [
+      "0099-12-14",
+      "1969-12-31",
+      "2100-01-01",
+      "2026-02-29",
+      "2026-06-31",
+      "2026-12-14T00:00",
+    ])
+      expect(isSourceDate(bad), bad).toBe(false);
+  });
+
+  it("isoInstant keeps the year: what it reads, written again in the same zone, is the same text (1970–2099)", () => {
+    for (const s of [
+      "1970-01-01T09:00:00+09:00",
+      "2000-02-29T15:30:00+09:00",
+      "2026-12-14T10:14:55+09:00",
+      "2099-12-31T23:59:59+09:00",
+    ])
+      expect(isoLocal(isoInstant(s)!, "Asia/Seoul"), s).toBe(s);
+    expect(isoLocal(isoInstant("2099-12-31T23:59:59Z")!, "UTC")).toBe("2099-12-31T23:59:59+00:00");
+    expect(isoInstant("1970-01-01T00:00:00Z")).toBe(0);
   });
 
   it("isCalendarDate: month lengths and leap years (moved here from the schedules, unchanged)", () => {

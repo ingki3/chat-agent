@@ -160,7 +160,7 @@ describe("templates", () => {
     // #310·#324 (finance@8): on a weekend the latest trading day's value is its close only when a trade after the close
     // confirms it; "조회 기준" is the time asked; the last value of a chart is a close only when its label says so.
     expect(finance.body).toContain(
-      "주식·지수는 주말·휴장일에 최근 거래일의 값이 온다: 그날 장 마감 시각 이후의 체결이 확인되면 그날 종가(토요일이면 금요일 종가), 아니면 그날의 마지막 장중 값(지연)이다",
+      "주식·지수는 주말·휴장일에 최근 거래일의 값이 온다: 그날의 실제 장 마감 시각(조기 폐장일이면 그 시각) 이후의 체결이 확인되면 그날 종가, 아니면 그날의 마지막 장중 값(지연)이다",
     );
     expect(finance.body).toContain(
       '라벨의 "조회 기준"은 그 시각이 체결 시각이 아니라 조회한 시각이라는 뜻이다',

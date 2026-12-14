@@ -90,17 +90,38 @@ export function isCalendarDate(v: string): boolean {
   return d <= days;
 }
 
+/**
+ * The years a source's time may have (#310 review round 2): the finance tools look back five years at most, and every
+ * date conversion here works for these four-digit years. A time outside is no time — never converted, never adjusted
+ * (`Date.UTC` would read the year 0099 as 1999), never "the time asked".
+ */
+export const SOURCE_YEARS = { from: 1970, to: 2099 } as const;
+const SOURCE_FROM = Date.UTC(SOURCE_YEARS.from, 0, 1);
+const SOURCE_TO = Date.UTC(SOURCE_YEARS.to + 1, 0, 1);
+
+/** An instant (ms) inside `SOURCE_YEARS` (UTC). */
+export function isSourceTime(ms: number): boolean {
+  return Number.isFinite(ms) && ms >= SOURCE_FROM && ms < SOURCE_TO;
+}
+
+/** A source's date (`YYYY-MM-DD`): a calendar date (`isCalendarDate`) of `SOURCE_YEARS`. */
+export function isSourceDate(v: string): boolean {
+  const year = Number(v.slice(0, 4));
+  return isCalendarDate(v) && year >= SOURCE_YEARS.from && year <= SOURCE_YEARS.to;
+}
+
 const ISO_PARTS =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d{1,3})?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
 /**
  * An ISO date-time with its offset (`2026-12-14T10:14:55+09:00`, or `Z`) as an instant (ms) — only when it is a real
- * calendar date (`isCalendarDate`) and wall time with a valid offset (#310 review). `Date.parse` would roll
- * `2026-06-31` over to July.
+ * calendar date of `SOURCE_YEARS` (`isSourceDate`) and a wall time with a valid offset (#310 review rounds 1–2).
+ * `Date.parse` would roll `2026-06-31` over to July; `Date.UTC` would read the year 0099 as 1999.
  */
 export function isoInstant(s: string): number | undefined {
   const m = ISO_PARTS.exec(s);
-  if (!m || !isCalendarDate(`${m[1]}-${m[2]}-${m[3]}`)) return undefined;
+  if (!m || !isSourceDate(`${m[1]}-${m[2]}-${m[3]}`)) return undefined;
+  const year = Number(m[1]);
   const [hh, mi, ss] = [Number(m[4]), Number(m[5]), Number(m[6] ?? "0")];
   if (hh > 23 || mi > 59 || ss > 59) return undefined;
   let offset = 0;
@@ -109,6 +130,7 @@ export function isoInstant(s: string): number | undefined {
     if (oh > 23 || om > 59) return undefined;
     offset = (m[8] === "-" ? -1 : 1) * (oh * 60 + om);
   }
-  const wall = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), hh, mi, ss);
-  return wall + Math.round(Number(m[7] ?? "0") * 1000) - offset * 60_000;
+  const wall = Date.UTC(year, Number(m[2]) - 1, Number(m[3]), hh, mi, ss);
+  const t = wall + Math.round(Number(m[7] ?? "0") * 1000) - offset * 60_000;
+  return isSourceTime(t) ? t : undefined;
 }
