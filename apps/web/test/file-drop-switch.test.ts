@@ -1,96 +1,27 @@
-import { createElement as h, startTransition, useLayoutEffect } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createElement as h, useLayoutEffect } from "react";
+import { afterEach, describe, expect, it } from "vitest";
 import { FileDropContext, FileDropLayer, NOTICE_TEXT, useDropTarget } from "../src/chat/FileDrop.js";
 import type { DropRegistry, DropTake } from "../src/chat/file-drop.js";
+import { drop, fire, stage } from "./helpers/fake-page.js";
 
 /**
- * A drop right after a switch of screens (#361, review 1): React puts the new screen in the page in one commit and
- * runs the passive effects (`useEffect`) in a later task — a browser can hand a drop over in between. The composer's
- * claim and the window's listeners follow the commit itself, so a drop in that gap reaches the screen on view: the new
- * conversation's composer, or the notice of a screen without one — never the screen just left.
+ * A drop right after a switch of screens (#361, reviews 1 and 2): React puts the new screen in the page in one commit
+ * and runs the passive effects (`useEffect`) in a later task — a browser can hand a drop over in between. The
+ * composer's claim and the window's listeners follow the commit itself, so a drop in that gap reaches the screen on
+ * view: the new conversation's composer, or the notice of a screen without one — never the screen just left.
  *
- * React DOM and its scheduler run for real, the switches as transitions (the router makes every navigation one); the
- * page around them is a fake with only what React DOM and the drop layer touch. Each drop is fired from a microtask
- * queued while the new screen is committed: after the commit, before React's next task.
+ * React DOM and its scheduler run for real on a fake page (`helpers/fake-page.ts`); switches are transitions, as the
+ * router makes every navigation. A screen's drop is fired from a microtask queued while that very screen is committed:
+ * after its commit, before React's next task. Every other wait is on a commit React signals, never on time.
  */
-
-class FakeElement extends EventTarget {
-  readonly nodeType = 1;
-  readonly namespaceURI = "http://www.w3.org/1999/xhtml";
-  readonly nodeName: string;
-  readonly tagName: string;
-  readonly style = {};
-  readonly attrs = new Map<string, string>();
-  readonly kids: FakeElement[] = [];
-  readonly ownerDocument: FakeDocument;
-  textContent = "";
-  constructor(tag: string, doc: FakeDocument) {
-    super();
-    this.nodeName = this.tagName = tag.toUpperCase();
-    this.ownerDocument = doc;
-  }
-  setAttribute(name: string, value: string) {
-    this.attrs.set(name, String(value));
-  }
-  removeAttribute(name: string) {
-    this.attrs.delete(name);
-  }
-  appendChild(el: FakeElement) {
-    this.kids.push(el);
-    return el;
-  }
-  insertBefore(el: FakeElement, before: FakeElement | null) {
-    const i = before ? this.kids.indexOf(before) : -1;
-    this.kids.splice(i < 0 ? this.kids.length : i, 0, el);
-    return el;
-  }
-  removeChild(el: FakeElement) {
-    this.kids.splice(this.kids.indexOf(el), 1);
-    return el;
-  }
-}
-class FakeDocument extends EventTarget {
-  readonly nodeType = 9;
-  readonly activeElement = null;
-  readonly body = null;
-  readonly defaultView: FakeWindow;
-  constructor(win: FakeWindow) {
-    super();
-    this.defaultView = win;
-  }
-  createElement(tag: string) {
-    return new FakeElement(tag, this);
-  }
-  /** No modal is ever open here. */
-  querySelectorAll() {
-    return [];
-  }
-}
-class FakeWindow extends EventTarget {
-  readonly HTMLIFrameElement = class {};
-  readonly document: FakeDocument = new FakeDocument(this);
-}
-
-/** A file dragged in from outside and dropped on the window (enter, over, drop): whether its default was prevented. */
-function drop(win: EventTarget, name: string): boolean {
-  const dataTransfer = { types: ["Files"], files: [new File(["x"], name)], dropEffect: "none" };
-  let prevented = false;
-  for (const type of ["dragenter", "dragover", "drop"]) {
-    const e = Object.assign(new Event(type, { cancelable: true }), { dataTransfer });
-    win.dispatchEvent(e);
-    prevented = e.defaultPrevented;
-  }
-  return prevented;
-}
 
 /** What each conversation's composer took: "A ← a.txt". */
 const took: string[] = [];
 const takes: Record<string, DropTake> = {};
 const takeOf = (id: string) =>
   (takes[id] ??= ({ files }) => took.push(`${id} ← ${files.map((f) => f.name).join(", ")}`));
-/** Run once, as the next screen is committed. */
-const onShown: { run: ((id: string) => void) | null } = { run: null };
+/** Run once, as the screen of that id is committed (a screen never runs another screen's). */
+const onShown = new Map<string, () => void>();
 
 function Composer({ take }: { take: DropTake }) {
   useDropTarget(take);
@@ -100,77 +31,111 @@ function Composer({ take }: { take: DropTake }) {
 /** A screen: a conversation (its composer) or the settings (none). */
 function Screen({ id }: { id: string }) {
   useLayoutEffect(() => {
-    const run = onShown.run;
-    onShown.run = null;
-    if (run) queueMicrotask(() => run(id));
+    const run = onShown.get(id);
+    onShown.delete(id);
+    if (run) queueMicrotask(run);
   }, [id]);
   return id === "settings" ? null : h(Composer, { take: takeOf(id) });
 }
 
-let win: FakeWindow;
-let box: FakeElement;
-let root: Root;
-let reg: DropRegistry;
-
-const tree = (id: string) =>
-  h(
-    FileDropContext.Provider,
-    { value: reg },
-    h(Screen, { key: id, id }),
-    h(FileDropLayer, { registry: reg }),
+let current = "A";
+let page: ReturnType<typeof stage>;
+/** The app on the fake page: the screen of `current`, the drop layer beside it. */
+function open(strict = false) {
+  const reg: DropRegistry = { current: null };
+  page = stage(
+    () =>
+      h(
+        FileDropContext.Provider,
+        { value: reg },
+        h(Screen, { key: current, id: current }),
+        h(FileDropLayer, { registry: reg }),
+      ),
+    strict,
   );
-/** Until React has done all it has to (its later tasks too). */
-const settle = () => new Promise((r) => setTimeout(r, 30));
-/** The screen shown — as a transition, as the router does, or not — with a file dropped the moment it is committed. */
+  return page;
+}
+/** The screen `id` shown — as a transition, as the router does, or not — with a file dropped the moment it is in. */
 const showAndDrop = (id: string, transition: boolean) =>
   new Promise<boolean>((resolve) => {
-    onShown.run = (shown) => resolve(drop(win, `on-${shown}.txt`));
-    const render = () => root.render(tree(id));
-    if (transition) startTransition(render);
-    else render();
+    onShown.set(id, () => resolve(drop(page.win, `on-${id}.txt`)));
+    current = id;
+    if (transition) page.switchTo();
+    else page.render();
   });
-const notices = () =>
-  box.kids.filter((k) => k.attrs.get("data-testid") === "drop-notice").map((k) => k.textContent);
+/** The screen `id` shown, its commit and passive effects all done. */
+const show = (id: string) => {
+  current = id;
+  return page.caughtUp();
+};
+const shownWith = (testid: string) => page.box.kids.filter((k) => k.attrs.get("data-testid") === testid);
 
-beforeEach(() => {
-  win = new FakeWindow();
-  Object.assign(globalThis, { window: win, document: win.document });
-  box = win.document.createElement("div");
-  root = createRoot(box as unknown as Element);
-  reg = { current: null };
+afterEach(() => {
+  page.unmount();
   took.length = 0;
-});
-
-afterEach(async () => {
-  root.unmount();
-  // React's tasks still due (a failed test leaves some) run on the fakes before they go.
-  await settle();
-  const g = globalThis as unknown as Record<string, unknown>;
-  delete g.window;
-  delete g.document;
+  onShown.clear();
 });
 
 describe("a drop right after a switch of screens reaches the screen on view (#361 review 1)", () => {
   it("the first screen: a drop as soon as it is committed is taken — the window's listeners come with it", async () => {
+    open();
     expect(await showAndDrop("A", false), "default prevented").toBe(true);
-    await settle();
     expect(took).toEqual(["A ← on-A.txt"]);
   });
 
   it("conversation A → B (a transition): the drop goes to B, never to A", async () => {
-    root.render(tree("A"));
-    await settle();
+    open();
+    await show("A");
     expect(await showAndDrop("B", true), "default prevented").toBe(true);
-    await settle();
     expect(took).toEqual(["B ← on-B.txt"]);
   });
 
   it("conversation → settings (a transition): no composer takes the drop — the notice says where to drop", async () => {
-    root.render(tree("B"));
-    await settle();
+    open();
+    await show("B");
     expect(await showAndDrop("settings", true), "default prevented").toBe(true);
-    await settle();
     expect(took).toEqual([]);
-    expect(notices()).toEqual([NOTICE_TEXT]);
+    await page.caughtUp();
+    expect(shownWith("drop-notice").map((k) => k.textContent)).toEqual([NOTICE_TEXT]);
+  });
+});
+
+describe("the listeners' life (#361 review 2)", () => {
+  it("the shell gone, nothing listens: a drop is left to the browser", async () => {
+    open();
+    await show("A");
+    page.unmount();
+    expect(drop(page.win, "after.txt"), "default prevented").toBe(false);
+    expect(took).toEqual([]);
+  });
+
+  it("StrictMode runs every effect twice: still one set of listeners — B takes a drop once, A never", async () => {
+    open(true);
+    await show("A");
+    expect(await showAndDrop("B", true), "default prevented").toBe(true);
+    expect(took).toEqual(["B ← on-B.txt"]);
+    // After B's own second run of its effects too.
+    await page.caughtUp();
+    expect(drop(page.win, "again.txt")).toBe(true);
+    expect(took).toEqual(["B ← on-B.txt", "B ← again.txt"]);
+    page.unmount();
+    expect(drop(page.win, "after.txt"), "default prevented once gone").toBe(false);
+    expect(took).toHaveLength(2);
+  });
+
+  it("StrictMode: a drag in before the listeners are put on again and out after — no cover is left up", async () => {
+    open(true);
+    current = "A";
+    // In the moment after the first commit; StrictMode's second run of the effects comes with the passive ones.
+    const entered = new Promise<boolean>((resolve) =>
+      onShown.set("A", () => resolve(fire(page.win, "dragenter"))),
+    );
+    const ran = page.caughtUp();
+    expect(await entered, "enter taken").toBe(true);
+    await ran;
+    // Out of the window, from where it came in.
+    fire(page.win, "dragleave");
+    await page.caughtUp();
+    expect(shownWith("drop-layer").length, "covers in the page").toBe(0);
   });
 });
