@@ -164,8 +164,9 @@ describe("one data set → table and chart (#31)", () => {
     for (const r of t.rows) {
       expect(r[col("출처")]).toMatch(/^(Yahoo Finance|네이버 증권)$/);
       expect(r[col("기준 시각")]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} (ET|KST) 종가$/);
+      // #324 (C4): the rate's own date and, in brackets, when that close was in Korea.
       expect(r[col("환율 출처·기준 시각")]).toMatch(
-        /^Yahoo Finance · \d{4}-\d{2}-\d{2} \d{2}:\d{2} ET 종가$/,
+        /^Yahoo Finance · \d{4}-\d{2}-\d{2} 종가 \(\d{2}-\d{2} \d{2}:\d{2} KST\)$/,
       );
     }
     // Friday's close on Saturday (#30 rule), the last row of each.
@@ -176,7 +177,54 @@ describe("one data set → table and chart (#31)", () => {
       expect.stringMatching(/^005930: 네이버 증권 · 2026-05-1\d ~ 2026-11-13 15:30 KST 종가$/),
     ]);
     expect(b.chart.spec.notes?.[0]).toMatch(
-      /^환율: Yahoo Finance USD\/KRW 일별 종가 .* \(2026-11-13 17:00 ET 종가\)$/,
+      /^환율: Yahoo Finance USD\/KRW 일별 환율 .* \(2026-11-13 종가 \(11-14 07:00 KST\)\)$/,
+    );
+    // A finished day's rate names its own date — the date the conversion used, never after the row's (#324).
+    for (const r of t.rows) {
+      const rate = r[col("환율 출처·기준 시각")];
+      if (typeof rate === "string" && rate.includes(" 종가 ("))
+        expect(rate.slice(16, 26) <= String(r[col("날짜")])).toBe(true);
+    }
+  });
+
+  it("#324 review round 1 (C4): the last daily rate while its market is open is labelled 장중 in KST — its Korean date may be after the row's; the conversion still uses the row's date or before", async () => {
+    // Tuesday 2026-12-15 10:00 KST = Monday 20:00 in New York: the FX market is open; the latest bar is Monday's.
+    const now = Date.parse("2026-12-15T10:00:00+09:00");
+    const ds = await dataset({ symbols: ["AAPL", "005930"], range: "1mo" }, now);
+    if (ds.kind === "financials" || !ds.fx) throw new Error("no fx");
+    const t = buildFinanceArtifacts(ds).table.data;
+    const col = (c: string) => t.columns.indexOf(c);
+    const last = ds.fx.at(-1)!;
+    expect(last.date).toBe("2026-12-14");
+    expect(last.meta).toMatchObject({ kind: "intraday", market: "FX" });
+    expect(last.meta.label).toMatch(/^Yahoo Finance · 2026-12-15 \d{2}:\d{2} KST 장중 \(지연\)$/);
+    const row = t.rows.find((r) => r[col("날짜")] === "2026-12-14" && r[col("종목")] === "005930")!;
+    expect(row[col("환율 출처·기준 시각")]).toBe(last.meta.label);
+    expect(row[col("USD/KRW")]).toBe(last.close);
+    // Every row's rate is the latest daily rate on or before its date (`fxOn`), whatever its label shows.
+    for (const r of t.rows) {
+      const used = fxOn(ds.fx, String(r[col("날짜")]));
+      expect(r[col("USD/KRW")]).toBe(used?.close ?? null);
+      if (used) expect(used.date <= String(r[col("날짜")])).toBe(true);
+    }
+    // Review round 6: the memo calls the rows daily rates, not closes — the latest one here is 장중, with its label.
+    const when = last.meta.label.slice("Yahoo Finance · ".length);
+    expect(buildFinanceArtifacts(ds).chart.spec.notes?.[0]).toBe(
+      `환율: Yahoo Finance USD/KRW 일별 환율 — 각 날짜의 값을 그날(현지 날짜) 이하의 가장 최근 환율로 환산. 최근 환율 ${last.close} (${when})`,
+    );
+    expect(when).toMatch(/^2026-12-15 \d{2}:\d{2} KST 장중 \(지연\)$/);
+  });
+
+  it("#324 (C4): dates, rates, converted closes and returns are what they were before the rate's labels moved to KST", async () => {
+    const t = buildFinanceArtifacts(await dataset({ symbols: ["AAPL", "005930"] })).table.data;
+    // Every column but the source and as-of ones, as the code before #324 (8edcef0) made them: the snapshot file was
+    // written from that code and is never regenerated for this change.
+    const asOf = ["환율 출처·기준 시각", "출처", "기준 시각"];
+    const columns = t.columns.filter((c) => !asOf.includes(c));
+    const rows = t.rows.map((r) => columns.map((c) => r[t.columns.indexOf(c)]));
+    expect(rows.length).toBeGreaterThan(200);
+    await expect(JSON.stringify({ columns, rows }, null, 1) + "\n").toMatchFileSnapshot(
+      "__snapshots__/finance-chart/compare-6mo-numbers.json",
     );
   });
 

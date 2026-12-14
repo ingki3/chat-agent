@@ -1,0 +1,64 @@
+{
+  "tool": "us_history",
+  "input": {
+    "symbol": "AAPL",
+    "range": "1mo",
+    "interval": "1d"
+  },
+  "now": "2026-12-11T16:02:00-05:00",
+  "synthetic": true,
+  "note": "SYNTHETIC — hand-made in the shape of the live API (checked 2026-11-11); replace with a recording: docs/ops.md §19.5",
+  "exchanges": [
+    {
+      "url": "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=1mo&interval=1d&includePrePost=false",
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "chart": {
+          "result": [
+            {
+              "meta": {
+                "currency": "USD",
+                "symbol": "AAPL",
+                "exchangeName": "NMS",
+                "fullExchangeName": "NasdaqGS",
+                "instrumentType": "EQUITY",
+                "regularMarketTime": 1797022560,
+                "gmtoffset": -18000,
+                "timezone": "EST",
+                "exchangeTimezoneName": "America/New_York",
+                "regularMarketPrice": 346.1,
+                "regularMarketDayHigh": 346.1,
+                "regularMarketDayLow": 346.1,
+                "regularMarketVolume": 44000000,
+                "chartPreviousClose": 341.2,
+                "dataGranularity": "1d",
+                "range": "1mo",
+                "longName": "Apple Inc.",
+                "shortName": "Apple Inc."
+              },
+              "timestamp": [1796653800, 1796740200, 1796826600, 1796913000, 1796999400],
+              "indicators": {
+                "quote": [
+                  {
+                    "open": [341.2, 343.9, 342.5, 344.0, 346.1],
+                    "high": [341.2, 343.9, 342.5, 344.0, 346.1],
+                    "low": [341.2, 343.9, 342.5, 344.0, 346.1],
+                    "close": [341.2, 343.9, 342.5, 344.0, 346.1],
+                    "volume": [40000000, 41000000, 42000000, 43000000, 44000000]
+                  }
+                ],
+                "adjclose": [
+                  {
+                    "adjclose": [341.2, 343.9, 342.5, 344.0, 346.1]
+                  }
+                ]
+              }
+            }
+          ],
+          "error": null
+        }
+      }
+    }
+  ]
+}

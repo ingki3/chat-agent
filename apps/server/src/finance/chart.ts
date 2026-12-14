@@ -9,13 +9,14 @@ import {
   type StockMarket,
 } from "@agentlee/shared";
 import type { SkillResult } from "@agentlee/mcp-tools";
+import { z } from "zod";
 import { localDate } from "./calendar.js";
 import { round, val, type Stamp } from "./records.js";
 import type { FinanceCode } from "./providers.js";
 
 /**
  * Finance table and chart from one data set (#31, PRD FR-7.5·7.6, 수용 기준 4). `finance_chart` fetches the prices
- * (or US financial figures) and, when Korean and US stocks are mixed, the USD/KRW daily closes through the finance
+ * (or US financial figures) and, when Korean and US stocks are mixed, the USD/KRW daily rates through the finance
  * tools; `buildFinanceArtifacts` then computes every figure **once** — converted closes, returns — and writes the
  * same numbers into the table rows and the chart series. The chart's end points therefore are table cells
  * (test: finance-chart.test.ts "chart end points = table values").
@@ -39,8 +40,13 @@ export type ChartInput = {
   title?: string;
 };
 
+/**
+ * A source row's stamp as the chart keeps it: the label's fields, and `stale` (#310 review: a 장중 value after the
+ * session — the model's summary says so too, as the tool's own row did).
+ */
+const RowMeta = FinanceMeta.extend({ stale: z.literal(true).optional() });
 /** One stamped number of a source row (`meta` is that row's stamp). */
-type Meta = FinanceMeta & { label: string };
+type Meta = z.infer<typeof RowMeta> & { label: string };
 export type PriceRow = {
   date: string;
   open: number | null;
@@ -98,7 +104,7 @@ export function rangeStart(range: Range, now: number): string {
 }
 
 const metaOf = (o: Record<string, unknown>): Meta | undefined => {
-  const m = FinanceMeta.safeParse(o);
+  const m = RowMeta.safeParse(o);
   return m.success ? { ...m.data, label: financeLabel(m.data) } : undefined;
 };
 const numOrNull = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
@@ -232,7 +238,10 @@ export async function fetchDataset(
 
 // ---- one computation for the table and the chart ----------------------------------------------------------
 
-/** The latest daily USD/KRW close on or before `date` (none before the first one: never extrapolated). */
+/**
+ * The latest daily USD/KRW row on or before `date` — a finished day's close, or for the last row the running day's
+ * value (장중, #324 review round 6) — none before the first one: never extrapolated.
+ */
 export function fxOn(fx: readonly FxRow[], date: string): FxRow | undefined {
   let found: FxRow | undefined;
   for (const r of fx) {
@@ -301,12 +310,16 @@ export type BuiltArtifacts = {
   summary: Record<string, unknown>;
 };
 
+/** A row's stamp again (the summary's values): `stale`, the exchange rate's `market` and `queried` kept (#324, #310). */
 const stampOf = (m: Meta): Stamp => ({
   source: m.source,
   asOf: m.asOf,
   timeZone: m.timeZone,
   delayed: m.delayed,
   kind: m.kind,
+  ...(m.stale ? { stale: true } : {}),
+  ...(m.market ? { market: m.market } : {}),
+  ...(m.queried ? { queried: true as const } : {}),
 });
 
 /** Table and chart of a data set: every chart value is a cell of the table (same computation, same rounding). */
@@ -427,7 +440,7 @@ function buildPrices(
   if (ds.fx) {
     const last = ds.fx.at(-1)!;
     notes.push(
-      `환율: ${last.meta.source} USD/KRW 일별 종가 — 각 날짜의 종가를 그날(현지 날짜) 이하의 가장 최근 환율로 환산. 최근 환율 ${last.close} (${whenOf(last.meta)})`,
+      `환율: ${last.meta.source} USD/KRW 일별 환율 — 각 날짜의 값을 그날(현지 날짜) 이하의 가장 최근 환율로 환산. 최근 환율 ${last.close} (${whenOf(last.meta)})`,
     );
   }
   if (ds.kind === "compare") notes.push("수익률은 기간 첫 거래일 종가 대비(%)");

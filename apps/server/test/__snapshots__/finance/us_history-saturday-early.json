@@ -1,0 +1,122 @@
+{
+ "ok": true,
+ "output": {
+  "tool": "us_history",
+  "market": "US",
+  "symbol": "AAPL",
+  "currency": "USD",
+  "interval": "1d",
+  "rows": [
+   {
+    "date": "2026-12-11",
+    "open": 346.1,
+    "high": 346.1,
+    "low": 346.1,
+    "close": 346.1,
+    "volume": 44000000,
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-11T15:59:58-05:00",
+    "timeZone": "America/New_York",
+    "delayed": true,
+    "kind": "intraday",
+    "stale": true
+   },
+   {
+    "date": "2026-12-10",
+    "open": 344,
+    "high": 344,
+    "low": 344,
+    "close": 344,
+    "volume": 43000000,
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-10T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close"
+   },
+   {
+    "date": "2026-12-09",
+    "open": 342.5,
+    "high": 342.5,
+    "low": 342.5,
+    "close": 342.5,
+    "volume": 42000000,
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-09T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close"
+   },
+   {
+    "date": "2026-12-08",
+    "open": 343.9,
+    "high": 343.9,
+    "low": 343.9,
+    "close": 343.9,
+    "volume": 41000000,
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-08T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close"
+   },
+   {
+    "date": "2026-12-07",
+    "open": 341.2,
+    "high": 341.2,
+    "low": 341.2,
+    "close": 341.2,
+    "volume": 40000000,
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-07T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close"
+   }
+  ],
+  "sources": [
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-11T15:59:58-05:00",
+    "timeZone": "America/New_York",
+    "delayed": true,
+    "kind": "intraday",
+    "label": "Yahoo Finance · 2026-12-11 15:59 ET 장중 (지연)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-10T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "label": "Yahoo Finance · 2026-12-10 16:00 ET 종가"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-09T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "label": "Yahoo Finance · 2026-12-09 16:00 ET 종가"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-08T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "label": "Yahoo Finance · 2026-12-08 16:00 ET 종가"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-07T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "label": "Yahoo Finance · 2026-12-07 16:00 ET 종가"
+   }
+  ],
+  "warnings": [],
+  "disclaimer": "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다."
+ }
+}

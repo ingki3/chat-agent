@@ -3,6 +3,7 @@ import { RAW_JOB_LIMITS, type RawResponse } from "../web/service.js";
 import {
   closeInstant,
   FX_TIME_ZONE,
+  isoLocal,
   isTradingDay,
   localDate,
   openInstant,
@@ -11,10 +12,10 @@ import {
 
 /**
  * SYNTHETIC finance data for the FakeRuntime mode and tests (#31) — never real prices. The 6-month comparison
- * ("AAPL, 005930 6개월 비교 차트") needs daily histories of a US and a Korean stock and the USD/KRW daily closes;
+ * ("AAPL, 005930 6개월 비교 차트") needs daily histories of a US and a Korean stock and the USD/KRW daily rates;
  * until real recordings exist (they wait on the user's network run, docs/ops.md §19.5) this answers the finance
- * tools' own URLs (Yahoo chart API, Naver price pages and search) with deterministic random walks in the shapes of
- * the live APIs. `fixtureFinanceWorker` serves **only** these: any other URL fails as unreachable, so in the
+ * tools' own URLs (Yahoo chart API, Naver price pages, quote and search) with deterministic random walks in the
+ * shapes of the live APIs. `fixtureFinanceWorker` serves **only** these: any other URL fails as unreachable, so in the
  * FakeRuntime mode no synthetic number is ever mixed with a real one and nothing reaches the network.
  *
  * A series is the same whatever day it is asked: it walks from a fixed start (2025-01-02) one trading day at a time
@@ -187,6 +188,32 @@ function naverPrice(code: string, size: number, page: number, now: number): RawR
   return ok(rows);
 }
 
+/**
+ * Naver's quote answer (`basic`) of a stock: the latest closed session's close, traded at that session's close —
+ * what the history's latest row is checked against (#310), so the synthetic charts end on a confirmed close.
+ */
+function naverBasic(code: string, now: number): RawResponse | undefined {
+  if (SERIES[code]?.kind !== "KRX") return undefined;
+  const bars = fakeBars(code, now);
+  const last = bars.at(-1);
+  if (!last) return undefined;
+  const prev = bars.at(-2);
+  const change = prev ? last.close - prev.close : 0;
+  return ok({
+    itemCode: code,
+    stockName: `${KR_NAMES.find(([c]) => c === code)?.[1] ?? code} (SYNTHETIC)`,
+    stockEndType: "stock",
+    stockExchangeName: "KOSPI",
+    stockExchangeType: { code: "KS", name: "KOSPI", delayTime: 0 },
+    closePrice: won(last.close),
+    compareToPreviousClosePrice: won(Math.abs(change)),
+    compareToPreviousPrice: { name: change > 0 ? "RISING" : change < 0 ? "FALLING" : "UNCHANGED" },
+    fluctuationsRatio: prev ? ((change / prev.close) * 100).toFixed(2) : "0.00",
+    localTradedAt: isoLocal(closeInstant("KRX", last.date), "Asia/Seoul"),
+    marketStatus: "CLOSE",
+  });
+}
+
 function naverSearch(q: string): RawResponse {
   const items = KR_NAMES.filter(([code, name]) => name.includes(q) || code.startsWith(q)).map(
     ([code, name, typeCode]) => ({ code, name, typeCode, category: "stock", nationCode: "KOR" }),
@@ -209,6 +236,8 @@ export function fakeFinanceResponse(raw: string, now: number): RawResponse | und
     return yahooChart(decodeURIComponent(m[1]!), u.searchParams.get("range") ?? "3mo", now);
   }
   if (u.hostname === "m.stock.naver.com") {
+    const basic = /^\/api\/stock\/(\d{6})\/basic$/.exec(u.pathname);
+    if (basic) return naverBasic(basic[1]!, now);
     const m = /^\/api\/stock\/(\d{6})\/price$/.exec(u.pathname);
     const size = Number(u.searchParams.get("pageSize"));
     const page = Number(u.searchParams.get("page"));

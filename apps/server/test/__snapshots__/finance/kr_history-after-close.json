@@ -1,0 +1,86 @@
+{
+ "ok": true,
+ "output": {
+  "tool": "kr_history",
+  "market": "KRX",
+  "code": "005930",
+  "currency": "KRW",
+  "unit": "KRW",
+  "rows": [
+   {
+    "date": "2026-12-14",
+    "open": 206000,
+    "high": 206500,
+    "low": 206000,
+    "close": 206500,
+    "change": 500,
+    "changePercent": 0.24,
+    "volume": 15000000,
+    "source": "네이버 증권",
+    "asOf": "2026-12-14T15:19:59+09:00",
+    "timeZone": "Asia/Seoul",
+    "delayed": true,
+    "kind": "intraday",
+    "stale": true
+   },
+   {
+    "date": "2026-12-11",
+    "open": 205500,
+    "high": 206000,
+    "low": 205500,
+    "close": 206000,
+    "change": 500,
+    "changePercent": 0.24,
+    "volume": 15000000,
+    "source": "네이버 증권",
+    "asOf": "2026-12-11T15:30:00+09:00",
+    "timeZone": "Asia/Seoul",
+    "delayed": false,
+    "kind": "close"
+   },
+   {
+    "date": "2026-12-10",
+    "open": 204000,
+    "high": 205500,
+    "low": 204000,
+    "close": 205500,
+    "change": 1500,
+    "changePercent": 0.74,
+    "volume": 15000000,
+    "source": "네이버 증권",
+    "asOf": "2026-12-10T15:30:00+09:00",
+    "timeZone": "Asia/Seoul",
+    "delayed": false,
+    "kind": "close"
+   }
+  ],
+  "sources": [
+   {
+    "source": "네이버 증권",
+    "asOf": "2026-12-14T15:19:59+09:00",
+    "timeZone": "Asia/Seoul",
+    "delayed": true,
+    "kind": "intraday",
+    "label": "네이버 증권 · 2026-12-14 15:19 KST 장중 (지연)"
+   },
+   {
+    "source": "네이버 증권",
+    "asOf": "2026-12-11T15:30:00+09:00",
+    "timeZone": "Asia/Seoul",
+    "delayed": false,
+    "kind": "close",
+    "label": "네이버 증권 · 2026-12-11 15:30 KST 종가"
+   },
+   {
+    "source": "네이버 증권",
+    "asOf": "2026-12-10T15:30:00+09:00",
+    "timeZone": "Asia/Seoul",
+    "delayed": false,
+    "kind": "close",
+    "label": "네이버 증권 · 2026-12-10 15:30 KST 종가"
+   }
+  ],
+  "warnings": [],
+  "disclaimer": "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다."
+ }
+}

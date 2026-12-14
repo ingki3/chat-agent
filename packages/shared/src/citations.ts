@@ -584,10 +584,19 @@ export function shownMarkers(text: string, partStarts: readonly number[] = [0]):
   return textParts(text, partStarts).flatMap((p) => piecesMarkers(text, p.pieces));
 }
 
+/**
+ * What a reader sees of `text` (one text part), piece by piece, as the screen parses it (#242: a summary as plain
+ * text) — the links GFM finds in decoded text included (`unplaced`).
+ */
+export function shownPieces(text: string): Piece[] {
+  return textParts(text, [0], { unplaced: true })[0]!.pieces;
+}
+
 /** The answer's text parts (`partStarts`) and each one's pieces — each part parsed on its own, as the screen does. */
 function textParts(
   text: string,
   partStarts: readonly number[],
+  opts: { unplaced?: boolean } = {},
 ): { start: number; end: number; pieces: Piece[] }[] {
   const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
     (a, b) => a - b,
@@ -608,7 +617,7 @@ function textParts(
           synthetic: true,
           boundary: true,
         });
-      pieces.push(...blockPieces(parseBlock(block), at));
+      pieces.push(...blockPieces(parseBlock(block), at, opts));
       at += block.length;
     }
     return { start, end, pieces };

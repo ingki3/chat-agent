@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,7 +22,7 @@ import {
   type ChangeSettingsRequest,
   type ChatSettings,
   type Conversation,
-  type Message,
+  Message,
   type Run,
   type StartRunResponse,
   type UploadedFile,
@@ -55,6 +56,7 @@ import { IDLE, enter, free, type Deferred, type Queued } from "../chat/deferred-
 import { DividerView, FileRef, Parts, RUNTIME_LABEL, textOf } from "../chat/Parts.js";
 import { RuntimeChip } from "../chat/RuntimeChip.js";
 import { ThreadFollow, useStickToBottom } from "../chat/scroll.js";
+import { useFirstDisplay } from "../chat/first-display.js";
 import { useRunStream, type LiveReply } from "../chat/stream.js";
 import { takeAfter, type AfterRun } from "../chat/after-run.js";
 import { sendEntry, settleFromList } from "../chat/send.js";
@@ -300,6 +302,17 @@ export function ChatPage() {
   const sendingHere = outgoing.some((e) => e.target === id && e.state === "sending" && !e.confirmed);
   // A lost stream does not keep the conversation busy: edit, regenerate and send are available again.
   const busy = (!!live && !lost) || starting || sendingHere;
+  // 🔬 asked here (#344): like a send, it shows the list at once (#358).
+  const [researchAsked, setResearchAsked] = useState(false);
+  // The list as shown (#358): on a page whose Markdown renderer has not come yet, the first display waits for it (at
+  // most 2 s) — unless this conversation's own message is on its way (a bubble now: sending, answered, unconfirmed —
+  // the new chat's too), or an edit or 🔬 started here. The reads, the settling and a result link's search use `list`.
+  const shown = useFirstDisplay(
+    list,
+    pendingOf(outgoing, (e) => e.target === id, undefined).length > 0 || starting || researchAsked,
+  )
+    ? list
+    : undefined;
   // The reply has its `done` but the run is not read as ended yet (#141): an Enter now is sent once it is.
   const finishing = !!live && !lost && live.status !== undefined;
   // A lost stream: the run is looked at now and then — an answer that it is over settles it like any end.
@@ -373,7 +386,8 @@ export function ChatPage() {
     start(() => conversations.send(id, text, {}, fileIds, undefined, outbox.account)).then(() =>
       qc.invalidateQueries({ queryKey: ["files", id] }),
     );
-  const pending = pendingOf(outgoing, (e) => e.target === id, list);
+  // Bubbles for what the shown list does not have yet (#358: while it waits, every one of this conversation's).
+  const pending = pendingOf(outgoing, (e) => e.target === id, shown);
   const listData = messages.data;
   // The list as read: the entries it shows are done (their files count as sent; a run shown first is read again).
   useEffect(() => {
@@ -439,16 +453,35 @@ export function ChatPage() {
     [busy, id, start],
   );
   // 🔬 깊이 조사 (#211): the question becomes a user message and the plan card; the job runs on the server.
+  // #344: the card its answer names moves the thread to the bottom once it is drawn (as a regenerate's answer does) —
+  // never a question refused or unanswered (its error shows in the composer, the thread stays where it is).
+  const cardDue = useRef<string | null>(null);
   const startResearch = useCallback(
     async (text: string, fileIds: string[]) => {
-      await research.start(id, text, fileIds);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["messages", id] }),
-        qc.invalidateQueries({ queryKey: ["files", id] }),
-      ]);
+      setResearchAsked(true);
+      const r = await research.start(id, text, fileIds);
+      const card = Message.safeParse(r.assistant);
+      const due = card.success ? card.data.id : null;
+      if (due) cardDue.current = due;
+      // Its files are read again on their own: the move waits for the list's read only.
+      const files = qc.invalidateQueries({ queryKey: ["files", id] });
+      // A read sent from now on (a first read still on its way would not have the card, reread.ts).
+      await rereadQuery(qc, ["messages", id]);
+      // That read did not bring this card (it failed): no move when some later read does, long after.
+      const read = qc.getQueryData<{ pages: { items: { id: string }[] }[] }>(["messages", id]);
+      if (due && cardDue.current === due && !read?.pages.some((pg) => pg.items.some((m) => m.id === due)))
+        cardDue.current = null;
+      await files;
     },
     [id, qc],
   );
+  // In the commit that draws the card: the thread goes to its end before the frame is painted, once.
+  useLayoutEffect(() => {
+    const card = cardDue.current;
+    if (!card || !shown?.some((m) => m.id === card)) return;
+    cardDue.current = null;
+    toBottom();
+  });
   // How many files the conversation already has (the 20-per-conversation limit counts sent ones too).
   const fileList = useQuery({ queryKey: ["files", id], queryFn: () => filesApi.list(id) });
   const conversationId = useCallback(async () => id, [id]);
@@ -599,6 +632,10 @@ export function ChatPage() {
   const resultId = newResult ? (conv.data?.newResultMessageId ?? null) : null;
   const settled = messages.isSuccess && !messages.isFetching && !!list;
   const resultLoaded = settled && (resultId === null || !!list?.some((m) => m.id === resultId));
+  // …and drawn (#358): the thread on screen — not the "can't open" view of a failed read of the conversation — with the
+  // result in its shown list. While the first display waits it is not seen: leaving then keeps "새 결과".
+  const resultShown =
+    resultLoaded && !conv.isError && !!shown && (resultId === null || shown.some((m) => m.id === resultId));
   const linkOk = !target || found || foundOnce;
   // The link's own search (searching / found / stopped; the hash stays after it is found): only while it is
   // searching, or stopped on this very result, does it stand in for the refresh below — a found link, or a newer
@@ -636,7 +673,7 @@ export function ChatPage() {
     }
   });
   useEffect(() => {
-    if (!newResult || !resultLoaded || !linkOk) return;
+    if (!newResult || !resultShown || !linkOk) return;
     void conversations
       .resultSeen(id, resultId ?? undefined)
       .then((c) => {
@@ -646,7 +683,7 @@ export function ChatPage() {
         return qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
       })
       .catch(() => {});
-  }, [newResult, resultLoaded, linkOk, resultId, id, qc]);
+  }, [newResult, resultShown, linkOk, resultId, id, qc]);
   const changeSettings = async (change: ChangeSettingsRequest) => {
     const c = await conversations.changeSettings(id, change, outbox.account);
     qc.setQueryData(["conversation", id], c);
@@ -671,7 +708,7 @@ export function ChatPage() {
                     가족이 공유한 내용을 복사한 내 대화예요. 여기서 이어가도 원래 대화는 바뀌지 않아요.
                   </p>
                 )}
-                {messages.hasNextPage && (
+                {messages.hasNextPage && shown && (
                   <button
                     type="button"
                     className="ghost small older"
@@ -689,7 +726,7 @@ export function ChatPage() {
                     </button>
                   </div>
                 )}
-                {list?.map((m) =>
+                {shown?.map((m) =>
                   m.role === "user" ? (
                     <UserMessage key={m.id} m={m} canEdit={!busy} onEdit={edit} />
                   ) : m.role === "system" ? (

@@ -11,7 +11,15 @@ import { FileFigure } from "./web-images.js";
  * own events into these; the UI, history, sharing and context building only ever see these.
  */
 
-export const TextPart = z.object({ type: z.literal("text"), text: z.string() });
+export const TextPart = z.object({
+  type: z.literal("text"),
+  text: z.string(),
+  /**
+   * Shown as written (#242 — a 깊이 조사 card's summary, server-written only): no Markdown, links or HTML, its line
+   * breaks kept. A build without the field drops it and shows the text as Markdown.
+   */
+  plain: z.literal(true).optional(),
+});
 export const ToolCallPart = z.object({
   type: z.literal("tool_call"),
   id: z.string(),

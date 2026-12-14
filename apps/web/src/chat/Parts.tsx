@@ -10,7 +10,7 @@ import {
 import { Link } from "react-router";
 import { files } from "../api.js";
 import { useFileViewHref } from "../files/context.js";
-import { RichText } from "./RichText.js";
+import { PlainText, RichText } from "./RichText.js";
 import type { MarkdownCite } from "./Markdown.js";
 import { CitationMarkers } from "../citations/CitationMarker.js";
 import { SourceNote } from "../citations/CitationNote.js";
@@ -240,7 +240,12 @@ const PartView = memo(function PartView({
 }) {
   switch (part.type) {
     case "text":
-      return <RichText text={part.text} cite={cite} offset={offset} visual={visual} live={live} />;
+      // A text part marked `plain` (#242 — a 깊이 조사 card's summary): as written, never read as markdown.
+      return part.plain ? (
+        <PlainText text={part.text} />
+      ) : (
+        <RichText text={part.text} cite={cite} offset={offset} visual={visual} live={live} />
+      );
     // The source note (#185): a citation note and a finance note of the same answer are one "출처" box.
     case "citation_note":
     case "finance_note":

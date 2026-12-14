@@ -1,10 +1,17 @@
+import { localDate, localParts, offsetMinutes } from "@agentlee/shared";
+
 /**
  * Market calendars and local time (#30, PRD FR-7.6): which day is a trading day, when a session opens and
- * closes, and how an instant is written in a market's own time zone with its offset.
+ * closes, and how an instant is written in a market's own time zone with its offset (`isoLocal` and the other
+ * wall-clock helpers live in `@agentlee/shared` since #324 — the labels are drawn there — and are re-exported here).
  *
- * The rule the finance tools follow: a value is **장중** (intraday) only while its market is open and the value is
- * from today's session; otherwise it is that session's **종가** (close), stamped with the session's close time.
- * On weekends and holidays that is the latest trading day — a Saturday request shows Friday's close.
+ * The rule the finance tools follow (records.ts, docs/ops.md §19.2): a value is the session's **종가** (close) only
+ * when its own time is at or after that session's close — then it is stamped with the close time; otherwise it is a
+ * **장중** (intraday) value with its own time, delayed once the session is over. On weekends and holidays the values
+ * come from the latest trading day — its close when the source's last trade is at or after that day's own close
+ * (16:00 ET, or 13:00 on an early close), and otherwise its last 장중 value (#310). That day is usually Friday for a
+ * Saturday request; when Friday is a holiday it is the latest trading day before it — further back over a run of
+ * holidays (KRX: Saturday 2026-09-26 → Wednesday 09-23, Saturday 2027-01-02 → Wednesday 2026-12-30).
  *
  * Holidays are a maintained table (docs/ops.md §19.4: add next year's dates each December). A year outside the
  * table falls back to weekends only, and the value's own trading date from the source still decides the label.
@@ -17,7 +24,10 @@ export const SESSIONS: Record<"KRX" | "US", Session> = {
   KRX: { timeZone: "Asia/Seoul", open: "09:00", close: "15:30" },
   US: { timeZone: "America/New_York", open: "09:30", close: "16:00" },
 };
-/** FX trades around the clock on weekdays: closed from Friday 17:00 to Sunday 17:00 New York time. */
+/**
+ * FX trades around the clock on weekdays: closed from Friday 17:00 to Sunday 17:00 New York time, and its day ends at
+ * 17:00 New York time. Exchange-rate stamps keep New York time; their labels show the same instant in KST (#324).
+ */
 export const FX_TIME_ZONE = "America/New_York";
 
 /** Years the holiday tables cover. */
@@ -134,69 +144,9 @@ const HOLIDAYS: Record<"KRX" | "US", ReadonlySet<string>> = { KRX: KRX_HOLIDAYS,
 
 // ---- local time --------------------------------------------------------------------------------------------
 
-type Parts = { y: number; m: number; d: number; hh: number; mm: number; ss: number; weekday: number };
-const fmtCache = new Map<string, Intl.DateTimeFormat>();
-function fmt(timeZone: string): Intl.DateTimeFormat {
-  let f = fmtCache.get(timeZone);
-  if (!f) {
-    f = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hourCycle: "h23",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      weekday: "short",
-    });
-    fmtCache.set(timeZone, f);
-  }
-  return f;
-}
-const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-
-/** Wall-clock parts of an instant in a time zone. */
-export function localParts(ms: number, timeZone: string): Parts {
-  const p = Object.fromEntries(
-    fmt(timeZone)
-      .formatToParts(new Date(ms))
-      .map((x) => [x.type, x.value]),
-  );
-  return {
-    y: Number(p.year),
-    m: Number(p.month),
-    d: Number(p.day),
-    hh: Number(p.hour),
-    mm: Number(p.minute),
-    ss: Number(p.second),
-    weekday: WEEKDAYS[p.weekday!] ?? 0,
-  };
-}
+export { isoLocal, localDate, localParts, offsetMinutes } from "@agentlee/shared";
 
 const pad = (n: number, w = 2) => String(n).padStart(w, "0");
-
-/** Offset of the time zone at that instant, in minutes east of UTC. */
-export function offsetMinutes(ms: number, timeZone: string): number {
-  const p = localParts(ms, timeZone);
-  const asUtc = Date.UTC(p.y, p.m - 1, p.d, p.hh, p.mm, p.ss);
-  return Math.round((asUtc - Math.floor(ms / 1000) * 1000) / 60_000);
-}
-
-/** `2026-11-13T15:30:00+09:00` — the instant written in that time zone, with its offset. */
-export function isoLocal(ms: number, timeZone: string): string {
-  const p = localParts(ms, timeZone);
-  const off = offsetMinutes(ms, timeZone);
-  const sign = off < 0 ? "-" : "+";
-  const a = Math.abs(off);
-  return `${p.y}-${pad(p.m)}-${pad(p.d)}T${pad(p.hh)}:${pad(p.mm)}:${pad(p.ss)}${sign}${pad(Math.floor(a / 60))}:${pad(a % 60)}`;
-}
-
-/** The local date (YYYY-MM-DD) of an instant in a time zone. */
-export function localDate(ms: number, timeZone: string): string {
-  const p = localParts(ms, timeZone);
-  return `${p.y}-${pad(p.m)}-${pad(p.d)}`;
-}
 
 /** The instant of a wall-clock time (`HH:MM`) on a local date in a time zone. */
 export function zonedInstant(ymd: string, hhmm: string, timeZone: string): number {
@@ -261,8 +211,10 @@ export function isOpen(market: Market, now: number): boolean {
 }
 
 /**
- * The latest trading day at `now`: today once its session has opened, otherwise the trading day before
- * (a Saturday → Friday, a Monday before the open → the Friday before, a holiday → the day before it).
+ * The latest trading day at `now`: today once its session has opened, otherwise the latest trading day before
+ * today — for a Saturday usually Friday, and when Friday is a holiday the latest trading day before it (over a run of
+ * holidays, further back: Saturday 2026-09-26 → Wednesday 09-23 on KRX); the same for a Monday before the open and for
+ * a holiday. Its close is that day's own close time (`closeInstant`: 13:00 ET on an early close).
  */
 export function latestTradingDay(market: "KRX" | "US", now: number): string {
   const today = localDate(now, SESSIONS[market].timeZone);

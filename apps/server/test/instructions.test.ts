@@ -10,6 +10,7 @@ import {
   WEB_IMAGE_LIMITS,
   type VisualLang,
 } from "@agentlee/shared";
+import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
@@ -86,6 +87,50 @@ describe("templates", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("#324 review round 1 (C15): the exchange rate's tool description and the finance section say the same", () => {
+    const finance = defaultTemplates().finance.body;
+    const fx = FINANCE_TOOLS.find((t) => t.name === "fx_usdkrw")!.description;
+    // The rate: a close while its market is shut — never the stocks' "a trade at or after the close" rule.
+    expect(fx).toContain(
+      "while its market is shut (Friday 17:00 to Sunday 17:00 New York time) its last value is the close",
+    );
+    expect(finance).toContain("휴장(뉴욕 시각 금 17:00 ~ 일 17:00) 동안에는 마지막 값이 종가다");
+    expect(fx).not.toContain("a trade at or after the close confirms it");
+    // Review round 6: its rows are daily rates — a finished day's close, the latest row maybe intraday.
+    expect(fx).toContain(
+      "the daily rates (rows, newest first: a finished day's close; the latest row can be an intraday value)",
+    );
+    expect(fx).not.toContain("daily closes");
+    // Both show the rate in KST with the FX day's date.
+    expect(fx).toContain("'Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)'");
+    expect(finance).toContain('"Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)"');
+    // The stocks' and indices' rule is in every price tool's description, and in the section for them only.
+    const prices = FINANCE_TOOLS.filter(
+      (t) => /^(kr|us)_/.test(t.name) && !["kr_search", "us_financials", "us_earnings"].includes(t.name),
+    );
+    expect(prices.map((t) => t.name).sort()).toEqual(
+      [
+        "kr_etf",
+        "kr_history",
+        "kr_index",
+        "kr_quote",
+        "us_company",
+        "us_history",
+        "us_index",
+        "us_quote",
+        "us_screener",
+        "us_technicals",
+        "us_valuation",
+      ].sort(),
+    );
+    for (const t of prices) {
+      expect(t.description, t.name).toContain("Stocks and indices: on weekends and market holidays");
+      expect(t.description, t.name).toContain("a trade at or after the close confirms it");
+      expect(t.description, t.name).not.toContain("Friday 17:00 to Sunday 17:00");
+    }
+    expect(finance).toContain("주식·지수는 주말·휴장일에 최근 거래일의 값이 온다");
+  });
+
   it("the common section carries the injection, Korean, cite, date and conflict rules (FR-5.4)", () => {
     const common = defaultTemplates().common.body;
     expect(common).toContain("한국어");
@@ -116,7 +161,23 @@ describe("templates", () => {
     expect(common).toContain("시간에 따라 바뀌는 자료(시세·환율, 뉴스·최신 사실)에는 기준 시각(날짜");
     expect(common).toContain("다시 조회하거나 앞 답변의 출처 번호를 붙인다");
     const finance = defaultTemplates().finance;
-    expect(finance.version).toBe(7);
+    expect(finance.version).toBe(8);
+    // #310·#324 (finance@8): on a weekend the latest trading day's value is its close only when a trade after the close
+    // confirms it; "조회 기준" is the time asked; the last value of a chart is a close only when its label says so.
+    expect(finance.body).toContain(
+      "주식·지수는 주말·휴장일에 최근 거래일의 값이 온다: 그날의 실제 장 마감 시각(조기 폐장일이면 그 시각) 이후의 체결이 확인되면 그날 종가, 아니면 그날의 마지막 장중 값(지연)이다",
+    );
+    expect(finance.body).toContain(
+      '라벨의 "조회 기준"은 그 시각이 체결 시각이 아니라 조회한 시각이라는 뜻이다',
+    );
+    expect(finance.body).toContain('마지막 값은 라벨이 "종가"일 때만 종가라고 쓴다');
+    expect(finance.body).not.toContain("주말·휴장일에는 최근 거래일 종가가 온다");
+    expect(finance.body).not.toContain("처음·마지막 종가");
+    // #324 review round 1: the exchange rate's own rule — its market's week, not the stocks' session close.
+    expect(finance.body).toContain(
+      "환율(`fx_usdkrw`)은 평일 내내 거래되고, 휴장(뉴욕 시각 금 17:00 ~ 일 17:00) 동안에는 마지막 값이 종가다",
+    );
+    expect(finance.body).toContain("환율 라벨은 한국 시각(KST)이고, 종가는 그 환율 하루의 날짜를 쓴다");
     // #256 (finance@7, C6): the disclaimer only under an answer that used an investment finance tool — not under an
     // amount converted with the exchange rate alone; the server's note follows the same rule.
     expect(finance.body).toContain(
@@ -302,7 +363,7 @@ describe("assembly", () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
             "common@13",
-            ...(kind === "finance" ? ["finance@7"] : []),
+            ...(kind === "finance" ? ["finance@8"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
           ]);
@@ -746,7 +807,7 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@13,finance@7");
+    expect(run.instructions).toBe("common@13,finance@8");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
     expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@13");

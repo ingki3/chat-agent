@@ -1,0 +1,91 @@
+{
+  "tool": "kr_history",
+  "input": {
+    "code": "005930",
+    "days": 3
+  },
+  "now": "2026-12-14T15:32:00+09:00",
+  "synthetic": true,
+  "note": "SYNTHETIC — hand-made in the shape of the live API (checked 2026-11-11); replace with a recording: docs/ops.md §19.5",
+  "exchanges": [
+    {
+      "url": "https://m.stock.naver.com/api/stock/005930/price?pageSize=3&page=1",
+      "status": 200,
+      "contentType": "application/json",
+      "body": [
+        {
+          "localTradedAt": "2026-12-14",
+          "closePrice": "206,500",
+          "compareToPreviousClosePrice": "500",
+          "compareToPreviousPrice": {
+            "name": "RISING"
+          },
+          "fluctuationsRatio": "0.24",
+          "openPrice": "206,000",
+          "highPrice": "206,500",
+          "lowPrice": "206,000",
+          "accumulatedTradingVolume": 15000000
+        },
+        {
+          "localTradedAt": "2026-12-11",
+          "closePrice": "206,000",
+          "compareToPreviousClosePrice": "500",
+          "compareToPreviousPrice": {
+            "name": "RISING"
+          },
+          "fluctuationsRatio": "0.24",
+          "openPrice": "205,500",
+          "highPrice": "206,000",
+          "lowPrice": "205,500",
+          "accumulatedTradingVolume": 15000000
+        },
+        {
+          "localTradedAt": "2026-12-10",
+          "closePrice": "205,500",
+          "compareToPreviousClosePrice": "1,500",
+          "compareToPreviousPrice": {
+            "name": "RISING"
+          },
+          "fluctuationsRatio": "0.74",
+          "openPrice": "204,000",
+          "highPrice": "205,500",
+          "lowPrice": "204,000",
+          "accumulatedTradingVolume": 15000000
+        }
+      ]
+    },
+    {
+      "url": "https://m.stock.naver.com/api/stock/005930/basic",
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "stockEndType": "stock",
+        "itemCode": "005930",
+        "reutersCode": "005930",
+        "stockName": "삼성전자",
+        "closePrice": "206,500",
+        "compareToPreviousClosePrice": "500",
+        "compareToPreviousPrice": {
+          "code": "2",
+          "text": "상승",
+          "name": "RISING"
+        },
+        "fluctuationsRatio": "0.24",
+        "marketStatus": "OPEN",
+        "localTradedAt": "2026-12-14T15:19:59+09:00",
+        "stockExchangeType": {
+          "code": "KS",
+          "zoneId": "Asia/Seoul",
+          "nationType": "KOR",
+          "delayTime": 0,
+          "startTime": "0900",
+          "endTime": "1530",
+          "nameKor": "코스피",
+          "nameEng": "KOSPI",
+          "name": "KOSPI"
+        },
+        "stockExchangeName": "KOSPI"
+      }
+    }
+  ]
+}
