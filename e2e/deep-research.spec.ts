@@ -36,26 +36,26 @@ const STATE_TEXT = "이 깊이 조사는 지금 그렇게 할 수 없어요. 화
 
 /**
  * Answers the card's `action` with 409 (`forward`: once the server has done it) and counts the card's reads of that
- * job — `GET /api/research/:id`, its id from the request answered, never its progress stream — after the latest 409.
+ * job — `GET /api/research/:id`, never its progress stream — from the moment the page has the 409 (its `response`
+ * event, the job's id from its address).
  */
 async function refusing(page: Page, action: "stop" | "clarify", forward = false) {
-  const gets: string[] = [];
-  page.on("request", (r) => {
-    if (r.method() === "GET") gets.push(new URL(r.url()).pathname);
-  });
   const url = new RegExp(`/api/research/[^/]+/${action}$`);
-  const last = { job: "", from: -1 };
+  const seen = { job: "", reads: 0 };
+  page.on("response", (res) => {
+    const at = new URL(res.url()).pathname;
+    if (res.status() !== 409 || res.request().method() !== "POST" || !url.test(at)) return;
+    seen.job = at.slice(0, at.lastIndexOf("/"));
+    seen.reads = 0;
+  });
+  page.on("request", (r) => {
+    if (seen.job && r.method() === "GET" && new URL(r.url()).pathname === seen.job) seen.reads++;
+  });
   await page.route(url, async (route) => {
-    const id = new URL(route.request().url()).pathname.split("/")[3]!;
     if (forward) await route.fetch();
-    last.job = `/api/research/${id}`;
-    last.from = gets.length;
     await route.fulfill(REFUSED);
   });
-  return {
-    url,
-    reads: () => (last.from < 0 ? 0 : gets.slice(last.from).filter((g) => g === last.job).length),
-  };
+  return { url, reads: () => seen.reads };
 }
 
 test("plan card: edit and approve, live progress, then the verified report", async ({ page, baseURL }) => {

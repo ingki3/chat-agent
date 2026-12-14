@@ -1,12 +1,12 @@
 import {
   citationMarkers,
   citationUnits,
+  emptiedEmphasis,
   inlineLeaves,
   plainTextRanges,
   sentenceSpans,
   type CitationMarker,
   type CitationUnit,
-  type InlineLeaf,
   type TextRange,
 } from "@agentlee/shared";
 import { markdownHtml } from "../artifacts/markdown.js";
@@ -53,13 +53,6 @@ export type CleanResult = {
   /** Old number → new number (one per source: several old numbers may share one), in the new order. */
   numbering: { from: number; to: number }[];
 };
-
-/**
- * Where a removal left spaces, they are tidied: none before punctuation or a closing mark (`CLOSE`, at what follows),
- * none after an opening one (`OPEN`, at what precedes) — one space at most.
- */
-const CLOSE = /^(\*\*|__|~~|[*_\]).,!?。])/u;
-const OPEN = /(?:^|[\s([])(\*\*|__|~~|[*_[])$/u;
 
 /** A line's list or quote marker and an item's leading bold label (`- **배경:** …`): kept with the line. */
 const LINE_PREFIX =
@@ -271,6 +264,8 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     let out = "";
     let at = from;
     let cut = false;
+    const CLOSE = /^(\*\*|__|~~|[*_\]).,!?。])/u;
+    const OPEN = /(?:^|[\s([])(\*\*|__|~~|[*_[])$/u;
     const write = (end: number) => {
       let k = at;
       if (cut) {
@@ -436,11 +431,26 @@ function summaryEnds(src: string): number[] {
     }
     let shown = "";
     const pieces = leaves.map((l) => {
-      const raw = src.slice(from + l.start, from + l.end);
-      const fence =
-        l.type === "inlineCode" || l.type === "inlineMath" ? (/^(?:`+|\$+)/.exec(raw)?.[0].length ?? 0) : 0;
-      const p = { at: shown.length, start: from + l.start + fence, end: from + l.end - fence, l };
-      shown += src.slice(p.start, p.end);
+      let start = from + l.start;
+      let end = from + l.end;
+      if (l.type === "inlineCode" || l.type === "inlineMath") {
+        // What the span shows (CommonMark): between its fences, one space off each end when both ends have one and
+        // it is not all spaces (`` ` 완료. ` `` shows `완료.`).
+        const fence = /^(?:`+|\$+)/.exec(src.slice(start, end))?.[0].length ?? 0;
+        start += fence;
+        end -= fence;
+        if (
+          end - start > 2 &&
+          src[start] === " " &&
+          src[end - 1] === " " &&
+          /[^ ]/.test(src.slice(start, end))
+        ) {
+          start++;
+          end--;
+        }
+      }
+      const p = { at: shown.length, start, end, l };
+      shown += src.slice(start, end);
       return p;
     });
     for (const s of sentenceSpans(shown)) {
@@ -458,55 +468,27 @@ function summaryEnds(src: string): number[] {
 }
 
 /**
- * `text` without the citation markers at `gone` (#242, the card's summary): the spaces a removal leaves tidied as the
- * report's cleanup tidies them (`CLOSE`, `OPEN`), and an inline node — emphasis, strong, strikethrough — left with
- * nothing to show goes whole (`**[1]**` leaves no `****`).
+ * `text` without the citation markers at `gone` (#242, the card's summary): each marker taken out with the spaces and
+ * tabs right before it, nothing after it (`늘었다 [1].` → `늘었다.`, `- [1] **수출**` → `- **수출**` — a list's or a
+ * heading's own space stays); then each emphasis, strong or strikethrough that would show nothing goes whole the same
+ * way, at any depth (`emptiedEmphasis`: `늘었다 **[1]**.` → `늘었다.`, `**늘었다 *[1]***` → `**늘었다**`).
  */
 export function withoutMarkers(text: string, gone: readonly TextRange[]): string {
   if (!gone.length) return text;
-  const del: [number, number][] = gone.map((g) => [g.start, g.end]);
-  const removed = (k: number) => gone.some((g) => k >= g.start && k < g.end);
-  let lineStart = 0;
-  for (const line of text.split("\n")) {
-    const [from, to] = lineWords(line, lineStart);
-    lineStart += line.length + 1;
-    const tops = new Map<number, InlineLeaf[]>();
-    for (const l of inlineLeaves(text.slice(from, to)) ?? [])
-      tops.set(l.top, [...(tops.get(l.top) ?? []), l]);
-    for (const ls of tops.values()) {
-      const top = ls[0]!;
-      if (top.topType === "text") continue;
-      let any = false;
-      let left = false;
-      for (const l of ls)
-        for (let k = from + l.start; k < from + l.end; k++)
-          if (removed(k)) any = true;
-          else if (!/\s/.test(text[k]!)) left = true;
-      if (any && !left) del.push([from + top.topStart, from + top.topEnd]);
-    }
-  }
-  del.sort((x, y) => x[0] - y[0]);
+  const spans = [...gone, ...emptiedEmphasis(text, gone)]
+    .map((r) => {
+      let start = r.start;
+      while (start > 0 && (text[start - 1] === " " || text[start - 1] === "\t")) start--;
+      return [start, r.end] as const;
+    })
+    .sort((x, y) => x[0] - y[0]);
   let out = "";
   let at = 0;
-  let cut = false;
-  const write = (end: number) => {
-    let k = at;
-    if (cut) {
-      cut = false;
-      if (/[ \t]$/.test(out) || !out || OPEN.test(out)) while (k < end && /[ \t]/.test(text[k]!)) k++;
-      if (k >= end || text[k] === "\n" || CLOSE.test(text.slice(k, end))) out = out.replace(/[ \t]+$/, "");
-    }
-    out += text.slice(k, end);
-  };
-  for (const [a, b] of del) {
-    if (a > at) write(a);
-    if (b > at) {
-      at = b;
-      cut = true;
-    }
+  for (const [a, b] of spans) {
+    if (a > at) out += text.slice(at, a);
+    at = Math.max(at, b);
   }
-  write(text.length);
-  return out;
+  return out + text.slice(at);
 }
 
 /**

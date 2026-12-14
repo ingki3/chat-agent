@@ -674,6 +674,40 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
 }
 
 /**
+ * The emphasis, strong and strikethrough nodes of `text` — any block, any depth — that would show nothing but spaces
+ * once the ranges `removed` are taken out: the outermost of each nest, in order (#242: citation markers taken out of a
+ * report's summary leave no `****`, also not inside other emphasis — `**늘었다 *[1]***`). Decided on the parse of
+ * `text` as written: taking characters out first would change how the delimiters pair.
+ */
+export function emptiedEmphasis(text: string, removed: readonly TextRange[]): TextRange[] {
+  const gone = (k: number) => removed.some((r) => k >= r.start && k < r.end);
+  /** Whether a node shows anything but spaces once `removed` is out (code, math, raw HTML, a note mark always do). */
+  const shows = (n: Nodes): boolean => {
+    if (n.type === "text") {
+      const s = startOf(n);
+      const e = endOf(n);
+      if (s === undefined || e === undefined) return /\S/.test(n.value);
+      for (let k = s; k < e; k++) if (!gone(k) && /\S/.test(text[k]!)) return true;
+      return false;
+    }
+    if (n.type === "image" || n.type === "imageReference") return !!n.alt?.trim();
+    if ("children" in n) return (n.children as Nodes[]).some(shows);
+    return n.type !== "break";
+  };
+  const out: TextRange[] = [];
+  const walk = (n: Nodes) => {
+    if (n.type === "emphasis" || n.type === "strong" || n.type === "delete") {
+      const s = startOf(n);
+      const e = endOf(n);
+      if (s !== undefined && e !== undefined && !shows(n)) return void out.push({ start: s, end: e });
+    }
+    if ("children" in n) for (const c of n.children) walk(c as Nodes);
+  };
+  walk(parseBlock(text));
+  return out;
+}
+
+/**
  * Where the shown text is plain text (#211 review 3): the ranges of the parser's `text` nodes (per screen block, as
  * `citationUnits` parses them), outside every link, link reference, image and definition — so a `[n]` there is
  * written text, not a link's label or address, an autolink (`<https://…/[1]>`) or code.

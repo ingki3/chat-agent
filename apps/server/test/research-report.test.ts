@@ -1188,6 +1188,44 @@ describe("the card's summary preview (#242): whole sentences within the limit", 
     ).toBe("수출이 늘었다. 가. 나. 다 **늘었다**.");
   });
 
+  it("C6 · a marker goes with the spaces before it, nothing after — a list's or heading's space stays (round 2: D)", () => {
+    const of = (s: string) => summaryOf(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`);
+    expect(of("수출은 [1] __증가__.")).toBe("수출은 __증가__.");
+    expect(of("- [1] **수출** 증가.")).toBe("- **수출** 증가.");
+    expect(of("### [1] **수출** 증가.\n\n본문이에요[1].")).toBe("### **수출** 증가.\n\n본문이에요.");
+    expect(of("수출이 늘었다. [1] **수입**도 늘었다[1].")).toBe("수출이 늘었다. **수입**도 늘었다.");
+  });
+
+  it("C6 · emphasis left with nothing goes whole at any depth (round 2: E)", () => {
+    const of = (s: string) => summaryOf(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`);
+    expect(of("수출이 **늘었다 *[1]***.")).toBe("수출이 **늘었다**.");
+    expect(of("수출이 늘었다 ***[1]***. 수입은 ~~*[2]*~~ 줄었다.")).toBe("수출이 늘었다. 수입은 줄었다.");
+  });
+
+  it("C6 · a code span shows what CommonMark shows — a space off each end (round 2: F)", () => {
+    expect(previewOf(`결과는 \` 완료. \` ${sentence(1495, "나")}`, L)).toEqual({
+      text: "결과는 ` 완료. `",
+      cut: true,
+    });
+  });
+
+  it("C2·C6 · review round 2's counterexamples D–F through the report's own cleanup", () => {
+    const cites = new Map([cite(1)]);
+    const summary = (s: string) =>
+      summaryOf(cleanReport(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`, cites).body);
+    expect(
+      summary(
+        "수출은 [1] __증가__.\n\n- [1] **수출** 증가.\n\n### [1] **수출** 증가.\n\n수출이 늘었다. [1] **수입**도 늘었다[1].\n\n수출이 **늘었다 *[1]***.",
+      ),
+    ).toBe(
+      "수출은 __증가__.\n\n- **수출** 증가.\n\n### **수출** 증가.\n\n수출이 늘었다. **수입**도 늘었다.\n\n수출이 **늘었다**.",
+    );
+    expect(previewOf(summary(`결과는[1] \` 완료. \` ${"나".repeat(1494)}[1].`), L)).toEqual({
+      text: "결과는 ` 완료. `",
+      cut: true,
+    });
+  });
+
   it("C2·C6 · review round 1's counterexamples A–C through the report's own cleanup", () => {
     const cites = new Map([cite(1)]);
     const preview = (summary: string) =>

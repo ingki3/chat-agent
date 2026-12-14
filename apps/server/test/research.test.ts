@@ -3653,6 +3653,25 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     await clean(c, [A, B]);
   }, 20_000); // Three research runs end to end: over the default under a heavy machine load.
 
+  it("C2·C6 · review round 2's counterexamples D–F, as stored: spaces after a marker, nested emphasis, a padded code span", async () => {
+    let summary = "";
+    const t = await start({ script: writing(() => summary) });
+    summary = [
+      "수출은 [c] __증가__.",
+      "- [c] **수출** 증가.",
+      "### [c] **수출** 증가.",
+      "수출이 늘었다. [c] **수입**도 늘었다[c].",
+      "수출이 **늘었다 *[c]***.",
+    ].join("\n\n");
+    const d = await done(t);
+    expect(d.text).toBe(
+      `${d.head}\n\n${LEAD}\n\n수출은 __증가__.\n\n- **수출** 증가.\n\n### **수출** 증가.\n\n수출이 늘었다. **수입**도 늘었다.\n\n수출이 **늘었다**.`,
+    );
+    summary = `결과는[c] \` 완료. \` ${"나".repeat(1494)}[c].`;
+    const f = await done(t);
+    expect(f.text).toBe(`${f.head}\n\n${LEAD}\n\n결과는 \` 완료. \`\n\n${MORE}`);
+  }, 15_000); // Two research runs end to end.
+
   it("C2·C6 · review round 1's counterexamples A–C, as stored: code at a sentence end, a marker-only emphasis, a sub-heading", async () => {
     let summary = "";
     const t = await start({ script: writing(() => summary) });
