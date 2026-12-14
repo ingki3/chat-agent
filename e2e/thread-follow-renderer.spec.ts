@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { SON, csrf, newMember, signIn, useAccount } from "./helpers.js";
+import { csrf, newMember, signIn } from "./helpers.js";
 import {
   assetTimes,
   box,
@@ -33,8 +33,16 @@ test.use({ serviceWorkers: "block" });
 /** How late the renderer's chunk comes in C4–C6 (spec v2: 1.0 s, the same before and after the fix). */
 const LATE = 1000;
 
+/**
+ * An account of its own, signed in: its conversations never show in another test's sidebar (a title there is a menu
+ * button's name — "… 메뉴" — that a role query by a part of its text would also find).
+ */
+async function member(page: Page, baseURL: string, label: string) {
+  await signIn(page, baseURL, await newMember(page.context().browser()!, baseURL, label));
+}
+
 async function seededAs(page: Page, baseURL: string, title: string) {
-  await useAccount(page, SON);
+  await member(page, baseURL, "first-display");
   await instrument(page);
   return seedMixed(page, baseURL, title);
 }
@@ -230,7 +238,7 @@ test("첫 표시를 기다리는 동안 보낸 글은 말풍선이나 목록으�
   baseURL,
 }, info) => {
   test.setTimeout(120_000);
-  const c = await seededAs(page, baseURL!, "렌더러 보내기");
+  const c = await seededAs(page, baseURL!, "렌더러 첫 표시 전 전송");
   await holdRenderer(page, null);
   const text = `첫 표시 전 보내기 ${Date.now()}`;
   await page.addInitScript((t) => ((window as unknown as { __followText: string }).__followText = t), text);
@@ -392,9 +400,10 @@ test("예약 결과 — 대화를 다시 읽지 못해 스레드 대신 '열 수
 // (A fresh conversation for the account's own new-chat flow is not gated: nothing in its list needs the renderer.)
 test("새 대화의 첫 요청은 기다리지 않는다 — 렌더러를 붙잡아도 말풍선과 답 칸이 바로 보인다", async ({
   page,
+  baseURL,
 }) => {
   test.setTimeout(120_000);
-  await useAccount(page, SON);
+  await member(page, baseURL!, "first-display-new");
   await instrument(page);
   await holdRenderer(page, null);
   await page.goto("/");
