@@ -584,6 +584,11 @@ export function shownMarkers(text: string, partStarts: readonly number[] = [0]):
   return textParts(text, partStarts).flatMap((p) => piecesMarkers(text, p.pieces));
 }
 
+/** What a reader sees of `text` (one text part), piece by piece, as the screen parses it (#242: a summary as plain text). */
+export function shownPieces(text: string): Piece[] {
+  return textParts(text, [0])[0]!.pieces;
+}
+
 /** The answer's text parts (`partStarts`) and each one's pieces — each part parsed on its own, as the screen does. */
 function textParts(
   text: string,
@@ -622,12 +627,10 @@ export type CitationMarker = TextRange & { n: number };
  * pieces in order — each text node (and each inline code or math span, whole; an image's description) with its source
  * range, and the top-level inline node it belongs to (a text of its own, or a link, emphasis, strong, strikethrough,
  * image …). A link's address is never a shown piece. Undefined when the line is not one paragraph (it reads as a list, a quote …).
- * `type`: what the piece itself is — a code or math span's range holds its fences (#242: what it shows is between them).
  */
 export type InlineLeaf = {
   start: number;
   end: number;
-  type: "text" | "inlineCode" | "inlineMath" | "image";
   top: number;
   topType: string;
   topStart: number;
@@ -651,7 +654,6 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
           out.push({
             start: at,
             end: at + n.alt.length,
-            type: "image",
             top: i,
             topType: top.type,
             topStart: ts,
@@ -663,47 +665,13 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
         const s0 = startOf(n);
         const e0 = endOf(n);
         if (s0 !== undefined && e0 !== undefined)
-          out.push({ start: s0, end: e0, type: n.type, top: i, topType: top.type, topStart: ts, topEnd: te });
+          out.push({ start: s0, end: e0, top: i, topType: top.type, topStart: ts, topEnd: te });
         return;
       }
       if ("children" in n) for (const c of n.children) walk(c as Nodes);
     };
     walk(top);
   }
-  return out;
-}
-
-/**
- * The emphasis, strong and strikethrough nodes of `text` — any block, any depth — that would show nothing but spaces
- * once the ranges `removed` are taken out: the outermost of each nest, in order (#242: citation markers taken out of a
- * report's summary leave no `****`, also not inside other emphasis — `**늘었다 *[1]***`). Decided on the parse of
- * `text` as written: taking characters out first would change how the delimiters pair.
- */
-export function emptiedEmphasis(text: string, removed: readonly TextRange[]): TextRange[] {
-  const gone = (k: number) => removed.some((r) => k >= r.start && k < r.end);
-  /** Whether a node shows anything but spaces once `removed` is out (code, math, raw HTML, a note mark always do). */
-  const shows = (n: Nodes): boolean => {
-    if (n.type === "text") {
-      const s = startOf(n);
-      const e = endOf(n);
-      if (s === undefined || e === undefined) return /\S/.test(n.value);
-      for (let k = s; k < e; k++) if (!gone(k) && /\S/.test(text[k]!)) return true;
-      return false;
-    }
-    if (n.type === "image" || n.type === "imageReference") return !!n.alt?.trim();
-    if ("children" in n) return (n.children as Nodes[]).some(shows);
-    return n.type !== "break";
-  };
-  const out: TextRange[] = [];
-  const walk = (n: Nodes) => {
-    if (n.type === "emphasis" || n.type === "strong" || n.type === "delete") {
-      const s = startOf(n);
-      const e = endOf(n);
-      if (s !== undefined && e !== undefined && !shows(n)) return void out.push({ start: s, end: e });
-    }
-    if ("children" in n) for (const c of n.children) walk(c as Nodes);
-  };
-  walk(parseBlock(text));
   return out;
 }
 

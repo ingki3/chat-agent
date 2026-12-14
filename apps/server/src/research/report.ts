@@ -1,13 +1,12 @@
 import {
   citationMarkers,
   citationUnits,
-  emptiedEmphasis,
   inlineLeaves,
   plainTextRanges,
   sentenceSpans,
+  shownPieces,
+  shownTokens,
   type CitationMarker,
-  type CitationUnit,
-  type TextRange,
 } from "@agentlee/shared";
 import { markdownHtml } from "../artifacts/markdown.js";
 import { urlKey } from "../references/collect.js";
@@ -167,26 +166,16 @@ function lineSentences(
 // eslint-disable-next-line no-control-regex -- a NUL can never be in the cleaned text (it is stripped first)
 const HELD = /\u0000(\d{1,3})\u0000/g;
 
-/**
- * The citation markers written in `text` as the report reads them: in the parser's plain text only — never a link's
- * label or address, an autolink, or code (#211 review 3). The report's cleanup keeps or drops these; the card's summary
- * takes out these and only these (#242: a `[1]` in code or a link stays).
- */
-export function writtenMarkers(
-  text: string,
-  // The units as before #265 (R4): a report is not drawn with charts or callouts, its cleanup must not change.
-  units: readonly CitationUnit[] = citationUnits(text, [0], new Set(), { visual: false }),
-): CitationMarker[] {
-  const plain = plainTextRanges(text);
-  return citationMarkers(text, units).filter((m) => plain.some((r) => m.start >= r.start && m.end <= r.end));
-}
-
 export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitation>): CleanResult {
   // eslint-disable-next-line no-control-regex -- NUL marks the held markers below: never one of the writer's own
   const src = text.replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
   // The units as before #265 (R4): a report is not drawn with charts or callouts, its cleanup must not change.
   const units = citationUnits(src, [0], new Set(), { visual: false });
-  const markers = writtenMarkers(src, units);
+  // Written markers only: inside the parser's plain text — never a link's label or address, an autolink, or code.
+  const plain = plainTextRanges(src);
+  const markers = citationMarkers(src, units).filter((m) =>
+    plain.some((r) => m.start >= r.start && m.end <= r.end),
+  );
   const isMarker = (start: number, end: number) => markers.some((m) => m.start === start && m.end === end);
   const ok = (m: CitationMarker) => cites.get(m.n)?.verified === true;
   let removed = 0;
@@ -200,7 +189,7 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
    */
   const cleanLine = (from: number, to: number, labels: boolean): string | undefined => {
     const leaves = inlineLeaves(src.slice(from, to)) ?? [
-      { start: 0, end: to - from, type: "text", top: 0, topType: "text", topStart: 0, topEnd: to - from },
+      { start: 0, end: to - from, top: 0, topType: "text", topStart: 0, topEnd: to - from },
     ];
     let shown = "";
     const map = leaves.map((l) => {
@@ -377,135 +366,6 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
 const HELD_RUN = /\u0000\d{1,3}\u0000(?:[ \t]*\u0000\d{1,3}\u0000)*/g;
 
 /**
- * The card message's preview of the report's "요약" (#242): its first whole sentences that fit in `limit` characters
- * (code points of the markdown as written) — `cut` when a sentence was left out (the message then says where the rest
- * is). It ends only where a sentence ends outside emphasis, a link and code (`summaryEnds`), and only where the text up
- * to there reads as it does in the whole summary (`readsAsIn`): never a mark left open, never a word added — the
- * preview is the summary's own beginning. None fits (the first sentence is longer than `limit`): no preview, `cut`.
- */
-export function previewOf(summary: string, limit: number): { text: string; cut: boolean } {
-  const all = summary.trim();
-  if (Array.from(all).length <= limit) return { text: all, cut: false };
-  const plain = plainTextRanges(all);
-  const ends = summaryEnds(all);
-  for (let i = ends.length - 1; i >= 0; i--) {
-    const text = all.slice(0, ends[i]).trimEnd();
-    if (text && Array.from(text).length <= limit && readsAsIn(plain, text)) return { text, cut: true };
-  }
-  return { text: "", cut: true };
-}
-
-/**
- * Where a summary line's words are, as the report's cleanup reads the line (#242): an ATX heading's words
- * (`headingContent`), else the line past its list or quote marker and leading label (`LINE_PREFIX`).
- */
-function lineWords(line: string, lineStart: number): [number, number] {
-  if (/^[ \t]*#{1,6}(?:[ \t]|$)/.test(line)) {
-    const h = headingContent(line);
-    return [lineStart + h.start, lineStart + h.end];
-  }
-  return [lineStart + LINE_PREFIX.exec(line)![0].length, lineStart + line.length];
-}
-
-/**
- * Where a summary may end (#242), in order: after each sentence of each line, its words as the report's cleanup reads
- * them (`lineWords` — a heading's words too, sentence by sentence), shown by the parser (`inlineLeaves`), its sentences
- * by `sentenceSpans` on those words. A code or math span shows what is between its fences: a sentence may end with it
- * (결과는 `완료.` ends after its closing backtick). A sentence whose last shown character is plain text ends right
- * after it; one whose last character is the last shown one of a link, emphasis, code … ends after that node, its
- * closing mark or address included (the next sentence may follow at once: `[끝.](https://…)다음`); one that ends inside
- * such a node — the node goes on into the next sentence — is no place to end. A line the parser does not read as words
- * ends where it ends.
- */
-function summaryEnds(src: string): number[] {
-  const out = new Set<number>();
-  let lineStart = 0;
-  for (const line of src.split("\n")) {
-    const [from, to] = lineWords(line, lineStart);
-    lineStart += line.length + 1;
-    if (!src.slice(from, to).trim()) continue;
-    const leaves = inlineLeaves(src.slice(from, to));
-    if (!leaves?.length) {
-      out.add(to);
-      continue;
-    }
-    let shown = "";
-    const pieces = leaves.map((l) => {
-      let start = from + l.start;
-      let end = from + l.end;
-      if (l.type === "inlineCode" || l.type === "inlineMath") {
-        // What the span shows (CommonMark): between its fences, one space off each end when both ends have one and
-        // it is not all spaces (`` ` 완료. ` `` shows `완료.`).
-        const fence = /^(?:`+|\$+)/.exec(src.slice(start, end))?.[0].length ?? 0;
-        start += fence;
-        end -= fence;
-        if (
-          end - start > 2 &&
-          src[start] === " " &&
-          src[end - 1] === " " &&
-          /[^ ]/.test(src.slice(start, end))
-        ) {
-          start++;
-          end--;
-        }
-      }
-      const p = { at: shown.length, start, end, l };
-      shown += src.slice(start, end);
-      return p;
-    });
-    for (const s of sentenceSpans(shown)) {
-      // The piece holding the sentence's last shown character, and the place right after that character.
-      const k = pieces.findIndex((p) => p.at < s.end && s.end <= p.at + (p.end - p.start));
-      const p = pieces[k];
-      if (!p) continue;
-      const end = p.start + (s.end - p.at);
-      if (p.l.topType === "text") out.add(end);
-      else if (end === p.end && pieces.slice(k + 1).every((q) => q.l.top !== p.l.top))
-        out.add(from + p.l.topEnd);
-    }
-  }
-  return [...out].sort((a, b) => a - b);
-}
-
-/**
- * `text` without the citation markers at `gone` (#242, the card's summary): each marker taken out with the spaces and
- * tabs right before it, nothing after it (`늘었다 [1].` → `늘었다.`, `- [1] **수출**` → `- **수출**` — a list's or a
- * heading's own space stays); then each emphasis, strong or strikethrough that would show nothing goes whole the same
- * way, at any depth (`emptiedEmphasis`: `늘었다 **[1]**.` → `늘었다.`, `**늘었다 *[1]***` → `**늘었다**`).
- */
-export function withoutMarkers(text: string, gone: readonly TextRange[]): string {
-  if (!gone.length) return text;
-  const spans = [...gone, ...emptiedEmphasis(text, gone)]
-    .map((r) => {
-      let start = r.start;
-      while (start > 0 && (text[start - 1] === " " || text[start - 1] === "\t")) start--;
-      return [start, r.end] as const;
-    })
-    .sort((x, y) => x[0] - y[0]);
-  let out = "";
-  let at = 0;
-  for (const [a, b] of spans) {
-    if (a > at) out += text.slice(at, a);
-    at = Math.max(at, b);
-  }
-  return out + text.slice(at);
-}
-
-/**
- * Whether `text`, the beginning of a summary whose plain text pieces are `plain`, reads as it does there (#242): its
- * own pieces are those of the summary up to where it ends. Ended inside emphasis, a link or code that its line alone
- * did not show as one (emphasis over two lines), a mark left open would read as text there.
- */
-function readsAsIn(plain: readonly TextRange[], text: string): boolean {
-  const pieces = (rs: readonly TextRange[]) =>
-    rs.flatMap((r) => {
-      const end = Math.min(r.end, text.length);
-      return r.start < end ? [`${r.start}-${end}`] : [];
-    });
-  return pieces(plain).join() === pieces(plainTextRanges(text)).join();
-}
-
-/**
  * One report source (#233), the same for the writer's report and the fallback: a file by its id; a page by its
  * address as the references de-duplicate it (`urlKey` — no fragment, the query kept), else by the source's id.
  */
@@ -674,4 +534,64 @@ export function renderReport(r: ReportInput): string {
     `## 출처\n\n${src.length ? src.join("\n") : "- (없음)"}`,
     `## 한계\n\n${limits.join("\n")}`,
   ].join("\n\n");
+}
+
+/**
+ * Markdown as the plain text a reader sees (#242, the card's summary): the words the screen shows, piece by piece
+ * (`shownPieces` — a link's words, `🖼 …` for an image, a code span as it shows, a character reference as what it
+ * stands for), without the citation markers the screen draws as chips (`shownTokens`, as `piecesMarkers` reads them —
+ * never in a link or code), each taken with the spaces right before it. One line per block, list item and heading;
+ * spaces run together and trimmed, empty lines dropped. `from`–`to`: only what that part of `markdown` shows — parsed
+ * whole, so a reference written elsewhere in it still reads as it does there.
+ */
+export function plainText(markdown: string, from = 0, to = markdown.length): string {
+  let text = "";
+  const gone: [number, number][] = [];
+  for (const p of shownPieces(markdown)) {
+    if (p.start < from || p.end > to) continue;
+    if (!p.link && !p.code)
+      for (const t of shownTokens(markdown.slice(p.start, p.end), p.value, p.raw))
+        gone.push([text.length + t.index, text.length + t.index + t.end - t.start]);
+    text += p.value;
+  }
+  let out = "";
+  let at = 0;
+  for (const [a, b] of gone) {
+    out += text.slice(at, a).replace(/[ \t]+$/, "");
+    at = b;
+  }
+  out += text.slice(at);
+  return out
+    .split("\n")
+    .map((l) => l.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * The card message's preview of the report's "요약" (#242): its plain text's first whole sentences (`sentenceSpans`,
+ * a line's end ending one too) within `limit` characters (code points) — `cut` when a sentence was left out (the message
+ * then says where the rest is). The first sentence longer than `limit`: no preview, `cut`.
+ */
+export function previewOf(plain: string, limit: number): { text: string; cut: boolean } {
+  if (Array.from(plain).length <= limit) return { text: plain, cut: false };
+  let end = 0;
+  for (const s of sentenceSpans(plain)) {
+    if (Array.from(plain.slice(0, s.end)).length > limit) break;
+    end = s.end;
+  }
+  return { text: plain.slice(0, end).trimEnd(), cut: true };
+}
+
+/**
+ * Plain text as markdown that shows it as written (#242): every ASCII punctuation character escaped (CommonMark lets
+ * any be) — no emphasis, link, code, list, heading, table or HTML can come of it — and each line a paragraph of its
+ * own, so its line breaks stay on screen.
+ */
+export function plainMarkdown(text: string): string {
+  return text
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => l.replace(/[!-/:-@[-`{-~]/g, "\\$&"))
+    .join("\n\n");
 }

@@ -64,11 +64,11 @@ import {
   codeSpan,
   oneLine,
   groupSources,
+  plainMarkdown,
+  plainText,
   previewOf,
   renderReport,
   reportSourceKey,
-  withoutMarkers,
-  writtenMarkers,
   type ReportCitation,
   type ReportSource,
 } from "./report.js";
@@ -1541,13 +1541,13 @@ export class ResearchEngine {
       unanswered,
       questions: state.questions.length,
     });
-    // #242: the summary as the card shows it — the body masked through the known secrets, the section's markers out,
-    // the section masked whole again (a value its markers stood inside is whole only now: `A[1]. B[1].`), and only
-    // then cut: never a piece of a known value at the cut.
+    // #242: the summary as plain text — the body masked through the known secrets, its 요약 as the reader sees it, that
+    // text masked again (markers or marks taken out can make a known value whole: `A[1]. B[1].`, `AB**CD**`), only
+    // then cut, and written so the chat shows it as it is.
     const preview = previewOf(scrubKnown(summaryOf(scrubKnown(r.body))), this.limits.summaryChars);
     const text = [
       `**깊이 조사 보고서**를 만들었어요 — 하위 질문 ${state.questions.length}개, 보고서에 인용한 출처 ${r.sources.length}개, 확인하지 못해 뺀 문장 ${r.removed}개.${state.timedOut ? " 시간 상한(30분)으로 일부만 조사했어요." : ""}`,
-      ...(preview.text ? [`보고서 요약 (출처는 보고서에 있어요):\n\n${preview.text}`] : []),
+      ...(preview.text ? [`보고서 요약 (출처는 보고서에 있어요):\n\n${plainMarkdown(preview.text)}`] : []),
       ...(preview.cut ? [SUMMARY_MORE_TEXT] : []),
     ].join("\n\n");
     state.stage = "end";
@@ -1838,20 +1838,15 @@ export function pickNotes(s: JobState, max: number): ResearchNote[] {
 }
 
 /**
- * The report's "요약" section without its citation markers — only the markers the report itself reads as such
- * (`writtenMarkers`: a `[1]` in code or a link stays, #242), taken out as `withoutMarkers` does (`늘었다 [1].` →
- * `늘었다.`, `**[1]**` gone whole). The card message's preview is cut from it (`previewOf`).
+ * The report's "요약" section as plain text (#242): what a reader sees of it, its citation markers gone (`plainText`).
+ * The card message's preview is cut from it (`previewOf`).
  */
 export function summaryOf(body: string): string {
   // The heading may keep a verified marker (`## 요약[1]`).
   const m = /(?:^|\n)##\s*요약(?:\s*\[\d{1,3}\])*[ \t]*\n([\s\S]*?)(?=\n##\s|$)/.exec(body);
   if (!m) return "";
   const end = m.index + m[0].length;
-  const start = end - m[1]!.length;
-  const gone = writtenMarkers(body)
-    .filter((k) => k.start >= start && k.end <= end)
-    .map((k) => ({ start: k.start - start, end: k.end - start }));
-  return withoutMarkers(body.slice(start, end), gone).trim();
+  return plainText(body, end - m[1]!.length, end);
 }
 
 /** The conversation answers with Claude (or has no settings yet: Claude is the service default). */

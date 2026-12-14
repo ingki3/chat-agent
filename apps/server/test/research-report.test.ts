@@ -19,6 +19,7 @@ import { RESEARCH_LIMITS } from "@agentlee/shared";
 import {
   cleanReport,
   isTopicLabel,
+  plainMarkdown,
   previewOf,
   renderReport,
   reportSourceKey,
@@ -1075,11 +1076,20 @@ describe("cleanReport: the review corpus (#212)", () => {
 
 /** A sentence of `n` characters (code points): `n - 1` of `ch`, then a period. */
 const sentence = (n: number, ch = "가") => `${ch.repeat(n - 1)}.`;
+/** How micromark writes paragraphs of plain text: one `<p>` a line, `&`, `<`, `>`, `"` escaped. */
+const paragraphs = (lines: string[]) =>
+  lines
+    .map(
+      (l) =>
+        `<p>${l.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")}</p>`,
+    )
+    .join("\n");
 
-describe("the card's summary preview (#242): whole sentences within the limit", () => {
+describe("the card's summary preview (#242): plain text, whole sentences within the limit", () => {
   const L = RESEARCH_LIMITS.summaryChars;
+  const of = (s: string) => summaryOf(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`);
 
-  it("C1 · a summary within the limit is kept as it is — 1,500 characters exactly, counted in code points", () => {
+  it("C1 · a summary within the limit is kept whole — 1,500 characters exactly, counted in code points", () => {
     expect(L).toBe(1500);
     const short = "10월 반도체 수출은 크게 늘었어요. 증가율은 자료마다 달라요.";
     expect(previewOf(short, L)).toEqual({ text: short, cut: false });
@@ -1097,148 +1107,115 @@ describe("the card's summary preview (#242): whole sentences within the limit", 
     expect(previewOf(parts.join(" "), L)).toEqual({ text: parts.slice(0, 9).join(" "), cut: true });
   });
 
-  it("C2 · nine sentences of 2,100 characters: the first six (1,420), as a paragraph and as a list", () => {
+  it("C2 · nine sentences of 2,100 characters: the first six (1,420), as one paragraph and as lines", () => {
     const lengths = [236, 236, 236, 236, 236, 235, 189, 244, 244];
     const parts = lengths.map((n, i) => sentence(n, "가나다라마바사아자"[i]));
     expect(Array.from(parts.join(" "))).toHaveLength(2100);
     expect(Array.from(parts.slice(0, 6).join(" "))).toHaveLength(1420);
     expect(Array.from(parts.slice(0, 7).join(" "))).toHaveLength(1610);
     expect(previewOf(parts.join(" "), L)).toEqual({ text: parts.slice(0, 6).join(" "), cut: true });
-    // The same as a list: line by line, each item a sentence.
-    const item = (p: string) => `- ${p}`;
-    expect(previewOf(parts.map(item).join("\n"), L)).toEqual({
-      text: parts.slice(0, 6).map(item).join("\n"),
-      cut: true,
-    });
+    // A list in the summary is a line an item: a line's end ends a sentence too.
+    expect(previewOf(parts.join("\n"), L)).toEqual({ text: parts.slice(0, 6).join("\n"), cut: true });
+    expect(of(parts.map((p) => `- ${p.slice(0, -1)}[1].`).join("\n"))).toBe(parts.join("\n"));
   });
 
   it("C3 · a first sentence longer than the limit: no preview, only the notice", () => {
     expect(previewOf(`${sentence(1600)} ${sentence(20, "나")}`, L)).toEqual({ text: "", cut: true });
   });
 
-  it("C6 · emphasis over two sentences is no place to end: one sentence fewer, or the notice alone", () => {
-    // `가나.` ends inside the emphasis; the emphasis ends with `다라.`.
-    expect(previewOf("**가나. 다라.** 마바사.", 15)).toEqual({ text: "**가나. 다라.**", cut: true });
-    expect(previewOf("**가나. 다라.** 마바사.", 10)).toEqual({ text: "", cut: true });
-    expect(previewOf("가나. **다라. 마바.** 사아.", 12)).toEqual({ text: "가나.", cut: true });
-    expect(previewOf("가나. **다라. 마바.** 사아.", 18)).toEqual({
-      text: "가나. **다라. 마바.**",
-      cut: true,
-    });
-    // Emphasis that ends with its sentence ends after its closing mark.
-    expect(previewOf("**가나.** 다라.", 8)).toEqual({ text: "**가나.**", cut: true });
-  });
-
-  it("C6 · a link followed at once by the next sentence ends after its address", () => {
-    const link = "[끝.](https://example.org/a)";
-    expect(previewOf(`${link}다음 문장이에요. 셋째 문장이에요.`, Array.from(link).length + 3)).toEqual({
-      text: link,
-      cut: true,
-    });
-    // A sentence that ends inside a link's words goes on to the link's end.
-    expect(previewOf("[가나. 다라.](https://example.org/b) 마바.", 12)).toEqual({ text: "", cut: true });
-  });
-
-  it("C6 · code: a sentence ending with a code span ends after its closing backtick; a period inside it is no place to end", () => {
-    // Review round 1 (A): the code's last character ends the sentence.
-    expect(previewOf(`결과는 \`완료.\` ${sentence(1495, "나")}`, L)).toEqual({
-      text: "결과는 `완료.`",
-      cut: true,
-    });
-    // A period in the middle of the code: the sentence goes on to 이에요.
-    expect(previewOf("값은 `끝. 다음`이에요. 다음 문장이에요.", 12)).toEqual({ text: "", cut: true });
-    expect(previewOf("값은 `끝. 다음`이에요. 다음 문장이에요.", 15)).toEqual({
-      text: "값은 `끝. 다음`이에요.",
-      cut: true,
-    });
-    // The shared sentence rule (`sentenceSpans`): a period with words right after it still ends a sentence
-    // (`유리해요.2027년`) — here at the code's last character, so after its closing backtick.
-    expect(previewOf("값은 `끝.`이에요. 다음 문장이에요.", 10)).toEqual({ text: "값은 `끝.`", cut: true });
-  });
-
-  it("C6 · a sub-heading's words are read sentence by sentence, as the report's cleanup reads them", () => {
-    // Review round 1 (C): the heading's first sentence fits, its second does not.
-    const para = sentence(1480);
-    expect(previewOf(`${para}\n\n### 수출이 늘었다. 수입도 계속해서 늘었다.\n\n본문이에요.`, L)).toEqual({
-      text: `${para}\n\n### 수출이 늘었다.`,
-      cut: true,
-    });
-  });
-
-  it("C6 · emphasis over two lines is read as the whole summary reads it", () => {
-    // The first line alone reads `**` as text; cut there, the mark would be left open.
-    expect(previewOf("**가나.\n다라.** 마바.", 6)).toEqual({ text: "", cut: true });
-    expect(previewOf("**가나.\n다라.** 마바.", 12)).toEqual({ text: "**가나.\n다라.**", cut: true });
-  });
-
-  it("C6 · takes out only the citation markers the report reads: a [1] in code or a link's words stays", () => {
+  it("C6 · markdown comes out as the plain text a reader sees: paragraphs, lists, headings, emphasis, links, code, images, references", () => {
     expect(
-      summaryOf(
-        "## 요약[1]\n\n값은 `a[1]`이에요[1]. [표[2]](https://example.org/t) 참고 [2].\n\n## 다음\n\n본문[3].",
-      ),
-    ).toBe("값은 `a[1]`이에요. [표[2]](https://example.org/t) 참고.");
-  });
-
-  it("C6 · emphasis that held only a marker goes whole — no `****`; with words left it stays", () => {
-    // Review round 1 (B).
-    expect(
-      summaryOf(
-        "## 요약\n\n수출이 늘었다 **[1]**. 가 *[1]*. 나 ~~[2]~~. 다 **늘었다[1]**.\n\n## 다음\n\n본문[3].",
-      ),
-    ).toBe("수출이 늘었다. 가. 나. 다 **늘었다**.");
-  });
-
-  it("C6 · a marker goes with the spaces before it, nothing after — a list's or heading's space stays (round 2: D)", () => {
-    const of = (s: string) => summaryOf(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`);
-    expect(of("수출은 [1] __증가__.")).toBe("수출은 __증가__.");
-    expect(of("- [1] **수출** 증가.")).toBe("- **수출** 증가.");
-    expect(of("### [1] **수출** 증가.\n\n본문이에요[1].")).toBe("### **수출** 증가.\n\n본문이에요.");
-    expect(of("수출이 늘었다. [1] **수입**도 늘었다[1].")).toBe("수출이 늘었다. **수입**도 늘었다.");
-  });
-
-  it("C6 · emphasis left with nothing goes whole at any depth (round 2: E)", () => {
-    const of = (s: string) => summaryOf(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`);
-    expect(of("수출이 **늘었다 *[1]***.")).toBe("수출이 **늘었다**.");
-    expect(of("수출이 늘었다 ***[1]***. 수입은 ~~*[2]*~~ 줄었다.")).toBe("수출이 늘었다. 수입은 줄었다.");
-  });
-
-  it("C6 · a code span shows what CommonMark shows — a space off each end (round 2: F)", () => {
-    expect(previewOf(`결과는 \` 완료. \` ${sentence(1495, "나")}`, L)).toEqual({
-      text: "결과는 ` 완료. `",
-      cut: true,
-    });
-  });
-
-  it("C2·C6 · review round 2's counterexamples D–F through the report's own cleanup", () => {
-    const cites = new Map([cite(1)]);
-    const summary = (s: string) =>
-      summaryOf(cleanReport(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`, cites).body);
-    expect(
-      summary(
-        "수출은 [1] __증가__.\n\n- [1] **수출** 증가.\n\n### [1] **수출** 증가.\n\n수출이 늘었다. [1] **수입**도 늘었다[1].\n\n수출이 **늘었다 *[1]***.",
+      of(
+        "수출은 **크게** 늘었다[1]. [표](https://example.org/t)를 보면 `v1.2`가 맞다[2].\n\n- 항목 _하나_[1].\n\n1. 항목 둘[2].\n\n### 소제목이에요\n\n마침표를 참조로 썼다&#46; 그림 ![표 그림](https://example.org/i.png)도 있다[1].",
       ),
     ).toBe(
-      "수출은 __증가__.\n\n- **수출** 증가.\n\n### **수출** 증가.\n\n수출이 늘었다. **수입**도 늘었다.\n\n수출이 **늘었다**.",
+      "수출은 크게 늘었다. 표를 보면 v1.2가 맞다.\n항목 하나.\n항목 둘.\n소제목이에요\n마침표를 참조로 썼다. 그림 🖼 표 그림도 있다.",
     );
-    expect(previewOf(summary(`결과는[1] \` 완료. \` ${"나".repeat(1494)}[1].`), L)).toEqual({
-      text: "결과는 ` 완료. `",
-      cut: true,
-    });
+    // The markers the chat draws as chips go, with the spaces before them; a [1] in a link's words or in code stays.
+    expect(of("값은 `a[1]`이에요[1]. [표[2]](https://example.org/t) 참고 [2].")).toBe(
+      "값은 a[1]이에요. 표[2] 참고.",
+    );
+    expect(summaryOf("## 다른\n\n본문[1].")).toBe("");
+    // Read as the whole report reads it: a reference defined in another section is still a link, a footnote's
+    // definition elsewhere is not part of the summary.
+    expect(
+      summaryOf(
+        "## 요약\n\n수출은 [크게][a] 늘었다[^1][1].\n\n## 다음\n\n본문[1].\n\n[a]: https://example.org\n\n[^1]: 각주예요.",
+      ),
+    ).toBe("수출은 크게 늘었다.");
   });
 
-  it("C2·C6 · review round 1's counterexamples A–C through the report's own cleanup", () => {
-    const cites = new Map([cite(1)]);
-    const preview = (summary: string) =>
-      previewOf(summaryOf(cleanReport(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`, cites).body), L);
-    const long = `${"나".repeat(1494)}[1].`;
-    expect(preview(`결과는[1] \`완료.\` ${long}`)).toEqual({ text: "결과는 `완료.`", cut: true });
-    expect(preview(`수출이 늘었다 **[1]**. ${long}`)).toEqual({ text: "수출이 늘었다.", cut: true });
-    const para = `${"가".repeat(1479)}[1].`;
+  it("C6 · plain text is written so the chat shows it as it is: ASCII punctuation escaped, one paragraph a line", () => {
+    const plain = [
+      "1. 순서 *별* _밑줄_ #해시 [링크](https://example.org) `코드` <b>굵게</b> a|b ~취소~ $x$ &amp; 2) 끝",
+      "> 인용 같은 줄",
+      "# 제목 같은 줄",
+      "- 목록 같은 줄",
+      "---",
+      "www.example.org https://example.org 메일 a@b.org",
+    ];
+    const md = plainMarkdown(plain.join("\n"));
+    expect(md.split("\n\n")).toHaveLength(plain.length);
     expect(
-      preview(`${para}\n\n### 수출이 늘었다[1]. 수입도 계속해서 늘었다[1].\n\n본문은 이어져요[1].`),
-    ).toEqual({
-      text: `${"가".repeat(1479)}.\n\n### 수출이 늘었다.`,
-      cut: true,
-    });
+      md.startsWith("1\\. 순서 \\*별\\* \\_밑줄\\_ \\#해시 \\[링크\\]\\(https\\:\\/\\/example\\.org\\)"),
+    ).toBe(true);
+    expect(markdownHtml(md)).toBe(paragraphs(plain));
+  });
+
+  it("C6 · a summary showing characters markdown would read (in code, escaped) keeps them as written", () => {
+    const summary = [
+      "`1. 순서` 그리고 \\*별\\* \\_밑줄\\_ \\#해시 \\[링크\\](주소) `` `코드` `` \\<b> a\\|b 끝[1].",
+      "`> 인용 같은 줄`이에요.",
+      "`# 제목 같은 줄`이에요.",
+      "`- 목록 같은 줄`이에요.",
+      "`2) 끝`",
+    ].join("\n\n");
+    const lines = [
+      "1. 순서 그리고 *별* _밑줄_ #해시 [링크](주소) `코드` <b> a|b 끝.",
+      "> 인용 같은 줄이에요.",
+      "# 제목 같은 줄이에요.",
+      "- 목록 같은 줄이에요.",
+      "2) 끝",
+    ];
+    const plain = summaryOf(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`);
+    expect(plain).toBe(lines.join("\n"));
+    expect(markdownHtml(plainMarkdown(plain))).toBe(paragraphs(lines));
+  });
+
+  it("C6 · review rounds 1–3's counterexamples (A–L) come out as plain text, nothing of their markdown left", () => {
+    const cites = new Map([cite(1)]);
+    const long = `${"나".repeat(1494)}[1].`;
+    const cases: [string, string, string[], boolean][] = [
+      ["A", `결과는[1] \`완료.\` ${long}`, ["결과는 완료."], true],
+      ["B", "수출이 늘었다 **[1]**.", ["수출이 늘었다."], false],
+      [
+        "C",
+        `${"가".repeat(1479)}[1].\n\n### 수출이 늘었다[1]. 수입도 계속해서 늘었다[1].\n\n본문은 이어져요[1].`,
+        [`${"가".repeat(1479)}.`, "수출이 늘었다."],
+        true,
+      ],
+      ["D-1", "수출은 [1] __증가__.", ["수출은 증가."], false],
+      ["D-2", "- [1] **수출** 증가.", ["수출 증가."], false],
+      ["D-3", "### [1] **수출** 증가.\n\n본문이에요[1].", ["수출 증가.", "본문이에요."], false],
+      ["D-4", "수출이 늘었다. [1] **수입**도 늘었다[1].", ["수출이 늘었다. 수입도 늘었다."], false],
+      ["E", "수출이 **늘었다 *[1]***.", ["수출이 늘었다."], false],
+      ["F", `결과는[1] \` 완료. \` ${long}`, ["결과는 완료."], true],
+      ["G-1", "수출은 **[1] 증가**.", ["수출은 증가."], false],
+      ["G-2", `수출은 **[1] 증가했다. ${"나".repeat(1494)}[1].**`, ["수출은 증가했다."], true],
+      ["H-1", "- [1]수출 증가.", ["수출 증가."], false],
+      ["H-2", "### [1]수출 증가.\n\n본문이에요[1].", ["수출 증가.", "본문이에요."], false],
+      ["I", "수출은 **![](https://example.org/a[1])** 증가[1].", ["수출은 🖼 그림 증가."], false],
+      ["J", "수출이 **[1]&#32;** 늘었다.", ["수출이 늘었다."], false],
+      ["K", `결과는[1] [완료&#46;](https://example.org) ${long}`, ["결과는 완료."], true],
+      ["L", `결과는[1] \`  완료.  \` ${long}`, ["결과는 완료."], true],
+    ];
+    for (const [name, summary, lines, cut] of cases) {
+      const preview = previewOf(
+        summaryOf(cleanReport(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`, cites).body),
+        L,
+      );
+      expect(preview, name).toEqual({ text: lines.join("\n"), cut });
+      expect(markdownHtml(plainMarkdown(preview.text)), name).toBe(paragraphs(lines));
+    }
   });
 });
