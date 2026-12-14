@@ -54,7 +54,12 @@ const INVESTMENT_BOX: Box = {
   disclaimers: 1,
 };
 /** `/finance fx`: the exchange rate alone — the rate's source and as-of, the warning as before, no disclaimer. */
-const FX_BOX: Box = { sources: ["Yahoo Finance · 2026-11-13 16:59 ET 종가"], warning: true, disclaimers: 0 };
+/** #324: the rate's close in KST — its own date, and when that was in Korea. */
+const FX_BOX: Box = {
+  sources: ["Yahoo Finance · 2026-11-13 종가 (11-14 06:59 KST)"],
+  warning: true,
+  disclaimers: 0,
+};
 
 test("an answer without sources gets the note: sources with their as-of, a warning and the disclaimer", async ({
   page,

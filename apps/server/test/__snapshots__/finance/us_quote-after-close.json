@@ -1,0 +1,114 @@
+{
+ "ok": true,
+ "output": {
+  "tool": "us_quote",
+  "market": "US",
+  "symbol": "AAPL",
+  "name": "Apple Inc.",
+  "exchange": "NasdaqGS",
+  "currency": "USD",
+  "price": {
+   "value": 346.1,
+   "unit": "USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "previousClose": {
+   "value": 344,
+   "unit": "USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "change": {
+   "value": 2.1,
+   "unit": "USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "changePercent": {
+   "value": 0.61,
+   "unit": "%",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "dayHigh": {
+   "value": 346.1,
+   "unit": "USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "dayLow": {
+   "value": 346.1,
+   "unit": "USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "volume": {
+   "value": 44000000,
+   "unit": "shares",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "fiftyTwoWeekHigh": {
+   "value": null,
+   "unit": "USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "fiftyTwoWeekLow": {
+   "value": null,
+   "unit": "USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T15:56:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "stale": true
+  },
+  "tradingDay": "2026-12-11",
+  "sources": [
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-11T15:56:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": true,
+    "kind": "intraday",
+    "label": "Yahoo Finance · 2026-12-11 15:56 ET 장중 (지연)"
+   }
+  ],
+  "warnings": [],
+  "disclaimer": "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다."
+ }
+}

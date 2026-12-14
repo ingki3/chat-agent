@@ -1,0 +1,60 @@
+{
+  "tool": "fx_usdkrw",
+  "input": {},
+  "now": "2026-12-12T11:00:00+09:00",
+  "synthetic": true,
+  "note": "SYNTHETIC — hand-made in the shape of the live API (checked 2026-11-11); replace with a recording: docs/ops.md §19.5",
+  "exchanges": [
+    {
+      "url": "https://query1.finance.yahoo.com/v8/finance/chart/KRW%3DX?range=5d&interval=1d&includePrePost=false",
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "chart": {
+          "result": [
+            {
+              "meta": {
+                "currency": "KRW",
+                "symbol": "KRW=X",
+                "exchangeName": "CCY",
+                "fullExchangeName": "CCY",
+                "instrumentType": "CURRENCY",
+                "regularMarketTime": 1797026340,
+                "gmtoffset": -18000,
+                "timezone": "EST",
+                "exchangeTimezoneName": "Europe/London",
+                "regularMarketPrice": 1462.35,
+                "regularMarketDayHigh": 1462.35,
+                "regularMarketDayLow": 1462.35,
+                "regularMarketVolume": 0,
+                "chartPreviousClose": 1452.3,
+                "dataGranularity": "1d",
+                "range": "5d",
+                "longName": "USD/KRW",
+                "shortName": "USD/KRW"
+              },
+              "timestamp": [1796601600, 1796688000, 1796774400, 1796860800, 1796947200],
+              "indicators": {
+                "quote": [
+                  {
+                    "open": [1452.3, 1455.1, 1458.2, 1459.4, 1462.35],
+                    "high": [1452.3, 1455.1, 1458.2, 1459.4, 1462.35],
+                    "low": [1452.3, 1455.1, 1458.2, 1459.4, 1462.35],
+                    "close": [1452.3, 1455.1, 1458.2, 1459.4, 1462.35],
+                    "volume": [0, 0, 0, 0, 0]
+                  }
+                ],
+                "adjclose": [
+                  {
+                    "adjclose": [1452.3, 1455.1, 1458.2, 1459.4, 1462.35]
+                  }
+                ]
+              }
+            }
+          ],
+          "error": null
+        }
+      }
+    }
+  ]
+}

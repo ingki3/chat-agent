@@ -1,0 +1,205 @@
+{
+ "ok": true,
+ "output": {
+  "tool": "fx_usdkrw",
+  "pair": "USD/KRW",
+  "rate": {
+   "value": 1468.2,
+   "unit": "KRW per USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-14T19:58:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "market": "FX"
+  },
+  "previous": {
+   "value": 1466.4,
+   "unit": "KRW per USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-14T17:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close",
+   "market": "FX"
+  },
+  "change": {
+   "value": 1.8,
+   "unit": "KRW",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-14T19:58:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "market": "FX"
+  },
+  "changePercent": {
+   "value": 0.123,
+   "unit": "%",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-14T19:58:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": true,
+   "kind": "intraday",
+   "market": "FX"
+  },
+  "use": "한·미 주식 비교와 원화 환산에만 쓴다 (PRD FR-7.3).",
+  "rows": [
+   {
+    "date": "2026-12-15",
+    "close": 1468.2,
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-14T19:58:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": true,
+    "kind": "intraday",
+    "market": "FX"
+   },
+   {
+    "date": "2026-12-14",
+    "close": 1466.4,
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-14T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   },
+   {
+    "date": "2026-11-25",
+    "close": 1455.6,
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-25T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   },
+   {
+    "date": "2026-11-02",
+    "close": 1441,
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-02T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   },
+   {
+    "date": "2026-10-30",
+    "close": 1440.1,
+    "source": "Yahoo Finance",
+    "asOf": "2026-10-30T17:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   },
+   {
+    "date": "2026-07-15",
+    "close": 1395.8,
+    "source": "Yahoo Finance",
+    "asOf": "2026-07-15T17:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   },
+   {
+    "date": "2026-03-09",
+    "close": 1431.2,
+    "source": "Yahoo Finance",
+    "asOf": "2026-03-09T17:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   },
+   {
+    "date": "2026-03-06",
+    "close": 1430.5,
+    "source": "Yahoo Finance",
+    "asOf": "2026-03-06T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   }
+  ],
+  "sources": [
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-14T19:58:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": true,
+    "kind": "intraday",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-12-15 09:58 KST 장중 (지연)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-14T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-12-14 종가 (12-15 07:00 KST)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-25T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-11-25 종가 (11-26 07:00 KST)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-02T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-11-02 종가 (11-03 07:00 KST)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-10-30T17:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-10-30 종가 (10-31 06:00 KST)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-07-15T17:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-07-15 종가 (07-16 06:00 KST)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-03-09T17:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-03-09 종가 (03-10 06:00 KST)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-03-06T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-03-06 종가 (03-07 07:00 KST)"
+   }
+  ],
+  "warnings": []
+ }
+}

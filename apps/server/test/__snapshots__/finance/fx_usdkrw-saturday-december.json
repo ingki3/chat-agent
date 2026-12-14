@@ -1,0 +1,69 @@
+{
+ "ok": true,
+ "output": {
+  "tool": "fx_usdkrw",
+  "pair": "USD/KRW",
+  "rate": {
+   "value": 1462.35,
+   "unit": "KRW per USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T16:59:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close",
+   "market": "FX"
+  },
+  "previous": {
+   "value": 1459.4,
+   "unit": "KRW per USD",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-10T17:00:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close",
+   "market": "FX"
+  },
+  "change": {
+   "value": 2.95,
+   "unit": "KRW",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T16:59:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close",
+   "market": "FX"
+  },
+  "changePercent": {
+   "value": 0.202,
+   "unit": "%",
+   "source": "Yahoo Finance",
+   "asOf": "2026-12-11T16:59:00-05:00",
+   "timeZone": "America/New_York",
+   "delayed": false,
+   "kind": "close",
+   "market": "FX"
+  },
+  "use": "한·미 주식 비교와 원화 환산에만 쓴다 (PRD FR-7.3).",
+  "sources": [
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-11T16:59:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-12-11 종가 (12-12 06:59 KST)"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-12-10T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-12-10 종가 (12-11 07:00 KST)"
+   }
+  ],
+  "warnings": []
+ }
+}

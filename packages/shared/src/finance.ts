@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoLocal, localDate } from "./zoned-time.js";
 
 /**
  * Finance values (#30, PRD FR-7.6·7.8). Every number a finance tool returns carries where it came from and as of
@@ -19,6 +20,16 @@ export const FinanceMeta = z.object({
   timeZone: z.string().min(1).max(64),
   delayed: z.boolean(),
   kind: FinanceKind,
+  /**
+   * An exchange-rate value (#324): its `asOf` stays in New York time (the FX day ends there), and its label shows the
+   * same instant in KST. Optional, so a web build from before reads it (it drops the field) and shows the label.
+   */
+  market: z.literal("FX").optional(),
+  /**
+   * `asOf` is when the tool asked, not the time of a trade: the source gave none that could be trusted (#310 — the
+   * latest trading day's history row). Its label says so ("조회 기준"); it is never a close.
+   */
+  queried: z.literal(true).optional(),
 });
 export type FinanceMeta = z.infer<typeof FinanceMeta>;
 
@@ -61,11 +72,28 @@ export function financeLabel(m: FinanceMeta): string {
   return `${m.source} · ${financeAsOfLabel(m)}`;
 }
 
+/** The zone an exchange rate's as-of is shown in (#324: the users read Korean time). */
+export const FX_DISPLAY_TIME_ZONE = "Asia/Seoul";
+/** Where the FX day ends (17:00) — the date of an exchange rate's close. */
+const FX_DAY_TIME_ZONE = "America/New_York";
+
 /**
  * The as-of part of a finance source (#185: shown next to the source's name in the answer's source note):
  * "2026-11-13 16:00 ET 종가", "2026-11-13 10:12 KST 장중 (지연)", "2026-09-30 보고치".
+ * - An exchange rate (#324, `market: "FX"`) is shown in KST: "2026-12-15 09:58 KST 장중 (지연)". Its close keeps the
+ *   date of its FX day (which ends at 17:00 New York time) and says in brackets when that was in Korea:
+ *   "2026-11-25 종가 (11-26 07:00 KST)" — the date of the rate's table row, not one day later.
+ * - A time that is only when the tool asked (#310, `queried`): "2026-12-14 10:15 KST 조회 기준 장중 (지연)".
  */
 export function financeAsOfLabel(m: FinanceMeta): string {
+  const kind = `${KIND_LABEL[m.kind]}${m.delayed ? " (지연)" : ""}`;
+  if (m.market === "FX") {
+    const t = Date.parse(m.asOf);
+    const kst = isoLocal(t, FX_DISPLAY_TIME_ZONE);
+    if (m.kind === "close")
+      return `${localDate(t, FX_DAY_TIME_ZONE)} ${kind} (${kst.slice(5, 10)} ${kst.slice(11, 16)} KST)`;
+    return `${kst.slice(0, 10)} ${kst.slice(11, 16)} KST ${kind}`;
+  }
   const date = m.asOf.slice(0, 10);
   const time = m.asOf.slice(11, 16);
   const zone = ZONE_LABEL[m.timeZone] ?? m.timeZone;
@@ -75,7 +103,7 @@ export function financeAsOfLabel(m: FinanceMeta): string {
     m.kind === "estimate" ||
     (m.kind === "filing" && m.asOf.slice(11, 19) === "00:00:00");
   const when = dateOnly ? date : `${date} ${time} ${zone}`;
-  return `${when} ${KIND_LABEL[m.kind]}${m.delayed ? " (지연)" : ""}`;
+  return `${when} ${m.queried ? "조회 기준 " : ""}${kind}`;
 }
 
 // ---- Stock symbols (#31) --------------------------------------------------------------------------------------

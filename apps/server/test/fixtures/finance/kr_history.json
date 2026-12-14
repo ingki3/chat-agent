@@ -53,6 +53,39 @@
           "accumulatedTradingVolume": 19855892
         }
       ]
+    },
+    {
+      "url": "https://m.stock.naver.com/api/stock/005930/basic",
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "stockEndType": "stock",
+        "itemCode": "005930",
+        "reutersCode": "005930",
+        "stockName": "삼성전자",
+        "closePrice": "206,000",
+        "compareToPreviousClosePrice": "7,100",
+        "compareToPreviousPrice": {
+          "code": "2",
+          "text": "상승",
+          "name": "RISING"
+        },
+        "fluctuationsRatio": "3.57",
+        "marketStatus": "CLOSE",
+        "localTradedAt": "2026-11-13T15:58:20+09:00",
+        "stockExchangeType": {
+          "code": "KS",
+          "zoneId": "Asia/Seoul",
+          "nationType": "KOR",
+          "delayTime": 0,
+          "startTime": "0900",
+          "endTime": "1530",
+          "nameKor": "코스피",
+          "nameEng": "KOSPI",
+          "name": "KOSPI"
+        },
+        "stockExchangeName": "KOSPI"
+      }
     }
   ]
 }
