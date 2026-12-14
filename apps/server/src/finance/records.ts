@@ -70,9 +70,11 @@ export function rowMeta(stamp: Stamp): Omit<Stamp, "tradingDay"> {
  * - **Is it the close?** Only when `t` is at or after that session's close. A market state outside the regular
  *   session (Naver `CLOSE`, Yahoo `POST`) does not confirm it: a delayed feed can still be showing a 15:40 trade
  *   after 16:00 (review #93 round 2). None of our sources has an explicit "this is the close" field for a quote.
- *   Then it is 종가 (`close`) of the trading day `t` belongs to, stamped with the session's close time — on a
- *   weekend or holiday that is the latest trading day (a Saturday request shows Friday's close). A close is final,
- *   never delayed; `stale` when that day is before the latest trading day.
+ *   Then it is 종가 (`close`) of the trading day `t` belongs to, stamped with that day's own close time (13:00 ET
+ *   on an early close). On a weekend or holiday the values are the latest trading day's — usually Friday for a
+ *   Saturday request, the trading day before when Friday is a holiday — and still a close only when such a trade
+ *   confirms it (#310; a history row without that day's trade time is "조회 기준": `historyRowStamp`). A close is
+ *   final, never delayed; `stale` when that day is before the latest trading day.
  * - Otherwise it is a **장중 value with its own time**, never relabelled: delayed when the source says so (or does
  *   not say), and — once the session is over or the value is not from today's open session — `delayed` and
  *   `stale`: the close is not known yet (a 15:40 US value fetched at 16:01 stays "15:40 장중 (지연)").

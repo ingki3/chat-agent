@@ -210,8 +210,10 @@ export function isOpen(market: Market, now: number): boolean {
 }
 
 /**
- * The latest trading day at `now`: today once its session has opened, otherwise the trading day before
- * (a Saturday → Friday, a Monday before the open → the Friday before, a holiday → the day before it).
+ * The latest trading day at `now`: today once its session has opened, otherwise the trading day before it — for a
+ * Saturday usually Friday, but Thursday when that Friday is a holiday; a Monday before the open → the trading day
+ * before it; a holiday → the trading day before it. Its close is that day's own close time (`closeInstant`: 13:00 ET
+ * on an early close).
  */
 export function latestTradingDay(market: "KRX" | "US", now: number): string {
   const today = localDate(now, SESSIONS[market].timeZone);
