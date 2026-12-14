@@ -1368,10 +1368,6 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     // ⑤ another date — and a KST time with the New York date (two zones mixed) is no as-of either
     expect(missing("Yahoo Finance 12월 10일 기준 환율 1,462.35원", sat)).toEqual(["as_of"]);
     expect(missing("Yahoo Finance 2026-12-14 09:58 KST 기준 환율 1,462.35원", live)).toEqual(["as_of"]);
-    // Review round 1: a close written with an explicit zone must have that zone's date — Friday 16:59 New York is
-    // Saturday 06:59 in Seoul, so the Korean date with "ET" and the New York date with "KST" are a day off.
-    expect(missing("Yahoo Finance 12월 12일 16:59 ET 기준 환율 1,462.35원", sat)).toEqual(["as_of"]);
-    expect(missing("Yahoo Finance 12월 11일 06:59 KST 기준 환율 1,462.35원", sat)).toEqual(["as_of"]);
     // A date alone (either zone's) and the label as the label function writes it — spaces aside — still count.
     expect(missing("Yahoo Finance 12월 12일 기준 환율 1,462.35원", sat)).toEqual([]);
     expect(missing("Yahoo Finance 12월 11일 기준 환율 1,462.35원", sat)).toEqual([]);
@@ -1387,34 +1383,102 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     expect(missing("Yahoo Finance · 2026-12-12 종가 (12-12 06:59 KST) 환율 1,462.35원", sat)).toEqual([
       "as_of",
     ]);
-    // Review round 2 ②: only the zone written at the date counts — a place name elsewhere changes nothing.
-    expect(
-      missing("Yahoo Finance 12월 11일 종가 환율 1,462.35원으로 서울 출장비를 환산했어요.", sat),
-    ).toEqual([]);
-    expect(
-      missing("Yahoo Finance 12월 12일 16:59 ET 기준 환율 1,462.35원으로 서울 출장비를 환산했어요.", sat),
-    ).toEqual(["as_of"]);
-    expect(missing("Yahoo Finance 뉴욕 시각 12월 11일 종가 환율 1,462.35원", sat)).toEqual([]);
-    expect(missing("Yahoo Finance 한국 시간 12월 11일 종가 환율 1,462.35원", sat)).toEqual(["as_of"]);
-    expect(missing("Yahoo Finance 12월 12일 (KST) 기준 환율 1,462.35원", sat)).toEqual([]);
-    // … the same while the market is open: the zone at the date or the time, not "서울" or "뉴욕" elsewhere.
-    expect(
-      missing("Yahoo Finance 2026-12-15 09:58 장중 환율 1,462.35원으로 서울 출장비를 환산했어요.", live),
-    ).toEqual(["as_of"]);
-    expect(missing("Yahoo Finance 2026-12-15 09:58 ET 장중 환율 1,462.35원, 서울 지사 기준", live)).toEqual([
-      "as_of",
-    ]);
-    expect(missing("Yahoo Finance 한국 시간 12월 15일 오전 9:58 기준 환율 1,462.35원", live)).toEqual([]);
-    expect(
-      missing("Yahoo Finance 2026-12-14 19:58 장중 환율 1,462.35원으로 뉴욕 출장비를 환산했어요.", live),
-    ).toEqual(["as_of"]);
-    expect(missing("Yahoo Finance 뉴욕 시각 2026-12-14 19:58 장중 환율 1,462.35원", live)).toEqual([]);
-    // ③ the label's shape with other separators is still one pair — right or wrong as a pair; never a figure.
+    // … the label's shape with other separators is still one pair — right or wrong as a pair; never a figure.
     expect(missing("Yahoo Finance · 2026.12.11 종가 (12/12 06:59 KST) 환율 1,462.35원", sat)).toEqual([]);
     expect(missing("Yahoo Finance · 2026.12.12 종가 (12.12 06:59 KST) 환율 1,462.35원", sat)).toEqual([
       "as_of",
     ]);
     expect(figuresOf("Yahoo Finance · 2026.12.11 종가 (12.12 06:59 KST)")).toEqual([]);
+    // A zone word counts wherever the sentence has it (W7 decision: no pairing with the date or time) — correct
+    // answers with a place name, a zone in brackets or markdown emphasis need no warning (review rounds 2–3).
+    expect(
+      missing("Yahoo Finance 12월 11일 종가 환율 1,462.35원으로 서울 출장비를 환산했어요.", sat),
+    ).toEqual([]);
+    expect(missing("Yahoo Finance 뉴욕 시각 12월 11일 종가 환율 1,462.35원", sat)).toEqual([]);
+    expect(missing("Yahoo Finance 12월 12일 (KST) 기준 환율 1,462.35원", sat)).toEqual([]);
+    expect(
+      missing("Yahoo Finance 12월 12일 기준 미국 동부 출장비는 환율 1,462.35원으로 계산했어요.", sat),
+    ).toEqual([]);
+    expect(missing("Yahoo Finance · 2026-12-14 19:58 (뉴욕) 기준 환율은 1,462.35원입니다.", live)).toEqual(
+      [],
+    );
+    expect(missing("Yahoo Finance · 2026-12-15 09:58 (서울) 기준 환율은 1,462.35원입니다.", live)).toEqual(
+      [],
+    );
+    expect(missing("Yahoo Finance · 2026-12-14 **19:58** ET 장중 환율 1,462.35원", live)).toEqual([]);
+    expect(missing("Yahoo Finance 한국 시간 12월 15일 오전 9:58 기준 환율 1,462.35원", live)).toEqual([]);
+    expect(missing("Yahoo Finance 뉴욕 시각 2026-12-14 19:58 장중 환율 1,462.35원", live)).toEqual([]);
+    // … but a value while the market is open still needs its time and a zone word: none at all is no as-of.
+    expect(missing("Yahoo Finance 2026-12-15 09:58 장중 환율 1,462.35원", live)).toEqual(["as_of"]);
+  });
+
+  it("known gap #369 (W7 decision): a zone written with the other zone's date or time is accepted — the simplified check, pinned", () => {
+    // Friday 16:59 New York = Saturday 06:59 Seoul; Tuesday 09:58 Seoul = Monday 19:58 New York.
+    const sat = marketStamp({
+      market: "FX",
+      t: T("2026-12-11T16:59:00-05:00"),
+      now: T("2026-12-12T11:00:00+09:00"),
+      source: "Yahoo Finance",
+    });
+    const live = marketStamp({
+      market: "FX",
+      t: T("2026-12-15T09:58:00+09:00"),
+      now: T("2026-12-15T10:00:00+09:00"),
+      source: "Yahoo Finance",
+    });
+    const missing = (text: string, stamp: typeof sat) =>
+      financeNote([
+        { type: "tool_call", id: "x", name: "fx_usdkrw", input: {} },
+        {
+          type: "tool_result",
+          callId: "x",
+          output: finalize("fx_usdkrw", { pair: "USD/KRW", rate: val(1462.35, stamp, "KRW per USD") }),
+        },
+        { type: "text", text },
+      ])!.missing;
+    // Each pairs a date or time with the other zone, or leans on a zone word that belongs to something else. The
+    // answer checker does not pair zone words with dates (W7), so none of them is flagged — follow-up #369.
+    const gaps: [string, typeof sat, string][] = [
+      ["Yahoo Finance 12월 12일 16:59 ET 기준 환율 1,462.35원", sat, "#369: the Korean date with ET"],
+      ["Yahoo Finance 12월 11일 06:59 KST 기준 환율 1,462.35원", sat, "#369: the New York date with KST"],
+      [
+        "Yahoo Finance 12월 12일 16:59 ET 기준 환율 1,462.35원으로 서울 출장비를 환산했어요.",
+        sat,
+        "#369: the Korean date with ET, a place name elsewhere",
+      ],
+      [
+        "Yahoo Finance 한국 시간 12월 11일 종가 환율 1,462.35원",
+        sat,
+        "#369: the New York date in Korean time",
+      ],
+      [
+        "Yahoo Finance 2026-12-15 09:58 장중 환율 1,462.35원으로 서울 출장비를 환산했어요.",
+        live,
+        "#369: no zone at the time, a place name elsewhere",
+      ],
+      [
+        "Yahoo Finance 2026-12-15 09:58 ET 장중 환율 1,462.35원, 서울 지사 기준",
+        live,
+        "#369: the Korean time with ET",
+      ],
+      [
+        "Yahoo Finance 2026-12-14 19:58 장중 환율 1,462.35원으로 뉴욕 출장비를 환산했어요.",
+        live,
+        "#369: no zone at the time, a place name elsewhere",
+      ],
+      // Review round 3 ②·③: the same gap with emphasis or with a full Korean date.
+      [
+        "Yahoo Finance 12월 12일 **16:59** ET 기준 환율 1,462.35원",
+        sat,
+        "#369: the Korean date with ET, emphasis",
+      ],
+      [
+        "Yahoo Finance 뉴욕 시각 2026년 12월 12일 종가 환율 1,462.35원",
+        sat,
+        "#369: the Korean date in New York time",
+      ],
+    ];
+    for (const [text, stamp, gap] of gaps) expect(missing(text, stamp), gap).toEqual([]);
   });
 
   it("review round 2 (C5·C16): a close label names only its own pair — Friday's label does not cover Thursday's `previous`", () => {
