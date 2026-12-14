@@ -334,14 +334,20 @@ function namesSource(text: string, source: string): boolean {
   return ALIASES.some(([which, alias]) => which.test(source) && alias.test(text));
 }
 
-/** The as-of date of a source written the ways an answer may write it: 2026-11-13, 2026.11.13, 11월 13일, 11/13. */
+/**
+ * The as-of date of a source written the ways an answer may write it: 2026-11-13, 2026.11.13, 2026년 11월 13일 (or
+ * 26년 11월 13일), 11월 13일, 11/13. A month and day inside a date written with another year — "2025년 11월 13일" — is
+ * that other date: it is not read again as a date without a year (review round 4, stocks and the exchange rate
+ * alike). A quote without a year still counts.
+ */
 function namesDate(text: string, asOf: string): boolean {
   const [y, m, d] = asOf.slice(0, 10).split("-") as [string, string, string];
   const mm = String(Number(m));
   const dd = String(Number(d));
   const pats = [
     `${y}\\s*[-./년]\\s*0?${mm}\\s*[-./월]\\s*0?${dd}(?!\\d)`,
-    `(?<!\\d)0?${mm}\\s*월\\s*0?${dd}\\s*일`,
+    `(?<!\\d)${y.slice(2)}\\s*년\\s*0?${mm}\\s*월\\s*0?${dd}\\s*일`,
+    `(?<!\\d)(?<!\\d{2}\\s*년\\s*)0?${mm}\\s*월\\s*0?${dd}\\s*일`,
     `(?<![\\d./-])0?${mm}[./]0?${dd}(?![\\d./])`,
   ];
   return pats.some((p) => new RegExp(p).test(text));

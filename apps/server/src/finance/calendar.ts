@@ -10,7 +10,8 @@ import { localDate, localParts, offsetMinutes } from "@agentlee/shared";
  * **장중** (intraday) value with its own time, delayed once the session is over. On weekends and holidays the values
  * come from the latest trading day — its close when the source's last trade is at or after that day's own close
  * (16:00 ET, or 13:00 on an early close), and otherwise its last 장중 value (#310). That day is usually Friday for a
- * Saturday request, but the trading day before a Friday holiday (Thursday) when Friday is one.
+ * Saturday request; when Friday is a holiday it is the latest trading day before it — further back over a run of
+ * holidays (KRX: Saturday 2026-09-26 → Wednesday 09-23, Saturday 2027-01-02 → Wednesday 2026-12-30).
  *
  * Holidays are a maintained table (docs/ops.md §19.4: add next year's dates each December). A year outside the
  * table falls back to weekends only, and the value's own trading date from the source still decides the label.
@@ -210,10 +211,10 @@ export function isOpen(market: Market, now: number): boolean {
 }
 
 /**
- * The latest trading day at `now`: today once its session has opened, otherwise the trading day before it — for a
- * Saturday usually Friday, but Thursday when that Friday is a holiday; a Monday before the open → the trading day
- * before it; a holiday → the trading day before it. Its close is that day's own close time (`closeInstant`: 13:00 ET
- * on an early close).
+ * The latest trading day at `now`: today once its session has opened, otherwise the latest trading day before
+ * today — for a Saturday usually Friday, and when Friday is a holiday the latest trading day before it (over a run of
+ * holidays, further back: Saturday 2026-09-26 → Wednesday 09-23 on KRX); the same for a Monday before the open and for
+ * a holiday. Its close is that day's own close time (`closeInstant`: 13:00 ET on an early close).
  */
 export function latestTradingDay(market: "KRX" | "US", now: number): string {
   const today = localDate(now, SESSIONS[market].timeZone);

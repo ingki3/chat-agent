@@ -88,9 +88,30 @@ describe("market calendars (#30)", () => {
     // Monday before the open: still Friday.
     expect(latestTradingDay("KRX", T("2026-11-16T08:59:00+09:00"))).toBe("2026-11-13");
     expect(latestTradingDay("KRX", T("2026-11-16T09:00:00+09:00"))).toBe("2026-11-16");
-    // Saturday after a Friday holiday: Thursday.
+    // Saturday after a Friday holiday: the latest trading day before it (here Thursday).
     expect(latestTradingDay("KRX", T("2026-12-26T10:00:00+09:00"))).toBe("2026-12-24");
     expect(latestTradingDay("US", T("2026-11-27T08:00:00-05:00"))).toBe("2026-11-25");
+  });
+
+  it("a Friday holiday after a Thursday holiday: Saturday's latest trading day is the one before both (review round 4)", () => {
+    // 추석 2026-09-24 (Thu) and 09-25 (Fri): Saturday 09-26 → Wednesday 09-23, closed at its own 15:30.
+    expect(isTradingDay("KRX", "2026-09-24")).toBe(false);
+    expect(isTradingDay("KRX", "2026-09-25")).toBe(false);
+    expect(latestTradingDay("KRX", T("2026-09-26T10:00:00+09:00"))).toBe("2026-09-23");
+    expect(isoLocal(closeInstant("KRX", "2026-09-23"), "Asia/Seoul")).toBe("2026-09-23T15:30:00+09:00");
+    // The year-end closing day 2026-12-31 (Thu) and New Year 2027-01-01 (Fri): Saturday 2027-01-02 → Wednesday 12-30.
+    expect(isTradingDay("KRX", "2026-12-31")).toBe(false);
+    expect(isTradingDay("KRX", "2027-01-01")).toBe(false);
+    expect(latestTradingDay("KRX", T("2027-01-02T10:00:00+09:00"))).toBe("2026-12-30");
+    // A quote asked that Saturday whose last trade is Wednesday's 15:30 is Wednesday's close, not a day after it.
+    expect(
+      marketStamp({
+        market: "KRX",
+        t: T("2026-09-23T15:30:00+09:00"),
+        now: T("2026-09-26T10:00:00+09:00"),
+        source: "네이버 증권",
+      }),
+    ).toMatchObject({ asOf: "2026-09-23T15:30:00+09:00", kind: "close", tradingDay: "2026-09-23" });
   });
 
   it("sessions: open/close times, early closes, DST and the FX week", () => {
@@ -807,6 +828,11 @@ describe("finance output check (#30)", () => {
       "네이버 증권 2026년 11월 13일 206,000원",
     ])
       expect(check(ok), ok).toEqual([]);
+    // Review round 4: a month and day inside a date with another year is that date — not this one, read again.
+    expect(check("네이버 증권 2025년 11월 13일 206,000원")).toEqual(["as_of"]);
+    expect(check("네이버 증권 25년 11월 13일 206,000원")).toEqual(["as_of"]);
+    expect(check("네이버 증권 26년 11월 13일 206,000원")).toEqual([]);
+    expect(check("Yahoo Finance 2025년 11월 13일 종가 349.8달러")).toEqual(["as_of"]);
     // Another day is not the as-of date.
     expect(check("Yahoo 기준 11월 12일 349.8달러")).toEqual(["as_of"]);
     expect(check("Yahoo 기준 11/130 349.8달러")).toEqual(["as_of"]);
@@ -1410,6 +1436,25 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     expect(missing("Yahoo Finance 뉴욕 시각 2026-12-14 19:58 장중 환율 1,462.35원", live)).toEqual([]);
     // … but a value while the market is open still needs its time and a zone word: none at all is no as-of.
     expect(missing("Yahoo Finance 2026-12-15 09:58 장중 환율 1,462.35원", live)).toEqual(["as_of"]);
+    // Review round 4 (C5 ⑤): the year as written — the source's year counts, another year is another date (its month
+    // and day are not read again on their own), no year counts. For a close and for a value while open, both zones.
+    for (const [text, stamp, want] of [
+      ["Yahoo Finance · 2026년 12월 12일 기준 환율 1,462.35원", sat, []],
+      ["Yahoo Finance · 2026년 12월 11일 종가 환율 1,462.35원", sat, []],
+      ["Yahoo Finance · 26년 12월 12일 기준 환율 1,462.35원", sat, []],
+      ["Yahoo Finance · 2025년 12월 12일 기준 환율 1,462.35원", sat, ["as_of"]],
+      ["Yahoo Finance · 2025년 12월 11일 종가 환율 1,462.35원", sat, ["as_of"]],
+      ["Yahoo Finance · 25년 12월 12일 기준 환율 1,462.35원", sat, ["as_of"]],
+      ["Yahoo Finance · 2025-12-12 기준 환율 1,462.35원", sat, ["as_of"]],
+      ["Yahoo Finance · 12월 12일 기준 환율 1,462.35원", sat, []],
+      ["Yahoo Finance · 2026년 12월 15일 09:58 KST 환율 1,462.35원", live, []],
+      ["Yahoo Finance · 2026년 12월 14일 19:58 ET 환율 1,462.35원", live, []],
+      ["Yahoo Finance · 2025년 12월 15일 09:58 KST 환율 1,462.35원", live, ["as_of"]],
+      ["Yahoo Finance · 2025년 12월 14일 19:58 ET 환율 1,462.35원", live, ["as_of"]],
+      ["Yahoo Finance · 12월 15일 09:58 KST 환율 1,462.35원", live, []],
+      ["Yahoo Finance · 12월 14일 19:58 ET 환율 1,462.35원", live, []],
+    ] as const)
+      expect(missing(text, stamp), text).toEqual(want);
   });
 
   it("known gap #369 (W7 decision): a zone written with the other zone's date or time is accepted — the simplified check, pinned", () => {
