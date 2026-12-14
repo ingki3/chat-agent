@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
+import { dropOn, filesTransfer } from "./file-drop-helpers.js";
 import { followed, instrument, jumpButton, settled, still, wheelUp } from "./thread-follow-helpers.js";
 
 /**
@@ -154,6 +155,25 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   expect(q.returned).toMatch(/^\[\d{2}:\d{2}\]$/);
   expect(q.said).toBe(q.returned);
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
+
+  // #361 C1 ⑧: a file dropped on the meeting panel goes to this conversation's composer — once, default prevented.
+  // Taken out again afterwards: the rest of this test sends with an empty composer.
+  {
+    const chip = page.getByTestId("attachment");
+    const dropped = Date.now();
+    const r = await dropOn(
+      side,
+      await filesTransfer(page, [{ name: "회의-패널.txt", text: "패널에 놓은 메모" }]),
+    );
+    expect(r).toMatchObject({ over: false, drop: false });
+    await expect(chip).toHaveCount(1, { timeout: 2_000 });
+    await expect(chip).toHaveAttribute("data-status", "done", { timeout: 2_000 });
+    await expect(chip).toContainText("회의-패널.txt");
+    expect(Date.now() - dropped).toBeLessThanOrEqual(2_000);
+    expect(new URL(page.url()).pathname).toBe(`/c/${id}`);
+    await chip.getByRole("button", { name: /빼기/ }).click();
+    await expect(chip).toHaveCount(0);
+  }
 
   // Four more pages of this meeting (another window): this one, the oldest, is let go — and does not come back.
   const other = await browser.newContext({ baseURL: baseURL! });

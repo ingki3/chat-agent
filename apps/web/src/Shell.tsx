@@ -13,6 +13,8 @@ import type { AuthState, AuthUser } from "@agentlee/shared";
 import { NOTIFICATIONS_KEY } from "./api.js";
 import { PUSH_DEVICES_KEY, syncPush } from "./push.js";
 import { CONVERSATIONS_KEY, Sidebar } from "./Sidebar.js";
+import { FileDropContext, FileDropLayer } from "./chat/FileDrop.js";
+import type { DropRegistry } from "./chat/file-drop.js";
 
 type ShellCtx = { openDrawer: (trigger: HTMLElement) => void };
 const Ctx = createContext<ShellCtx>({ openDrawer: () => {} });
@@ -41,6 +43,8 @@ export function Shell({ user, onSignedOut }: { user: AuthUser; onSignedOut: (s: 
   }, []);
   const trigger = useRef<HTMLElement | null>(null);
   const aside = useRef<HTMLElement | null>(null);
+  // The composer on view claims it: a file dropped anywhere on the screen goes there (#361).
+  const [drops] = useState<DropRegistry>(() => ({ current: null }));
 
   // Focus goes back to ☰ once the drawer is closed (while it is open, the rest of the page is inert).
   const restoreFocus = useRef(false);
@@ -94,21 +98,25 @@ export function Shell({ user, onSignedOut }: { user: AuthUser; onSignedOut: (s: 
         },
       }}
     >
-      <div className={`app${drawer ? " drawer-on" : ""}`}>
-        <Sidebar
-          ref={aside}
-          user={user}
-          open={drawer}
-          onSignedOut={onSignedOut}
-          onClose={close}
-          // Picking anything in the drawer (a conversation, a shortcut) closes it.
-          onNavigate={() => setDrawer(false)}
-        />
-        {drawer && <div className="scrim" data-testid="scrim" onClick={close} />}
-        <main className="main" inert={drawer || undefined}>
-          <Outlet />
-        </main>
-      </div>
+      <FileDropContext.Provider value={drops}>
+        <div className={`app${drawer ? " drawer-on" : ""}`}>
+          <Sidebar
+            ref={aside}
+            user={user}
+            open={drawer}
+            onSignedOut={onSignedOut}
+            onClose={close}
+            // Picking anything in the drawer (a conversation, a shortcut) closes it.
+            onNavigate={() => setDrawer(false)}
+          />
+          {drawer && <div className="scrim" data-testid="scrim" onClick={close} />}
+          <main className="main" inert={drawer || undefined}>
+            <Outlet />
+          </main>
+          {/* Outside `main`: the open drawer makes `main` inert, and a drop on the drawer still attaches (#361). */}
+          <FileDropLayer registry={drops} />
+        </div>
+      </FileDropContext.Provider>
     </Ctx.Provider>
   );
 }

@@ -873,6 +873,14 @@ export function newKey(): string {
  */
 export const TOO_MANY_FILES_TEXT = `한 대화의 파일은 ${FILE_LIMITS.perConversation}개까지예요(에이전트가 만든 파일 포함). 다 차면 새 대화에서 이어서 해 주세요.`;
 
+/**
+ * The formats a file may be (#361 C14, FR-4.2), said the same way in both places — the composer's check before an
+ * upload and the server's refusal (`file_type_unsupported`). Representative names: 한글 = HWP·HWPX, 텍스트 = TXT·MD,
+ * 영상 = MP4·MOV (`FILE_KINDS`; a test keeps every kind named).
+ */
+export const UNSUPPORTED_TYPE_TEXT =
+  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)만 올릴 수 있어요.";
+
 const MESSAGES: Record<string, string> = {
   invalid_share_target: "가족 계정에게만 공유할 수 있어요.",
   share_boundary_not_found: "고른 메시지를 이 대화에서 찾지 못했어요.",
@@ -915,8 +923,7 @@ const MESSAGES: Record<string, string> = {
   shutting_down: "서버가 다시 시작하는 중이에요. 잠시 뒤에 다시 시도하세요.",
   file_too_large: "파일이 너무 커요. 한 파일에 50MB까지 올릴 수 있어요.",
   too_many_files: TOO_MANY_FILES_TEXT,
-  file_type_unsupported:
-    "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG만 올릴 수 있어요.",
+  file_type_unsupported: UNSUPPORTED_TYPE_TEXT,
   file_type_mismatch: "파일 내용이 확장자와 달라요. 원래 형식 그대로 올려 주세요.",
   file_empty: "빈 파일이에요.",
   file_attached: "이미 보낸 파일은 지울 수 없어요.",

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FILE_ACCEPT, FILE_LIMITS, fileKindOf, type UploadedFile } from "@agentlee/shared";
 import { useQueryClient } from "@tanstack/react-query";
-import { errorText, files as filesApi, TOO_MANY_FILES_TEXT } from "../api.js";
+import { errorText, files as filesApi, TOO_MANY_FILES_TEXT, UNSUPPORTED_TYPE_TEXT } from "../api.js";
 import { watchExtract } from "./extract-watch.js";
 
 /**
@@ -20,15 +20,20 @@ export type Attachment = {
   file?: UploadedFile;
   /** The server could not read the file's text (#23): said at once, the file still goes with the message. */
   notice?: string;
+  /** A dropped folder (#361): refused before anything is sent — no upload, no place taken, its name not shown. */
+  folder?: true;
 };
+
+/** What a dropped folder's chip says (#361; the zip issue #372 changes it once zips are taken). */
+export const FOLDER_TEXT = "폴더는 받지 않아요. 안의 파일을 골라서 놓아 주세요.";
 
 const sizeText = (n: number) =>
   n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`;
 
 /** Why a file cannot be sent, before uploading it; undefined when it may go. */
 export function precheck(file: File, taken: number): string | undefined {
-  if (!fileKindOf(file.name))
-    return "지원하지 않는 형식이에요 (PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG).";
+  // The same words as the server's refusal (`file_type_unsupported`, #361 C14).
+  if (!fileKindOf(file.name)) return UNSUPPORTED_TYPE_TEXT;
   if (file.size > FILE_LIMITS.bytes) return "50MB를 넘어서 올릴 수 없어요.";
   if (file.size === 0) return "빈 파일이에요.";
   // Files the agent made in this conversation are among `taken` too (#340: the same words as the server's refusal).
@@ -37,6 +42,11 @@ export function precheck(file: File, taken: number): string | undefined {
 }
 
 let seq = 0;
+
+/** The chip of a dropped folder (#361): failed from the start, so it neither uploads nor takes one of the places. */
+export function folderChip(): Attachment {
+  return { key: `a${++seq}`, name: "", bytes: 0, status: "failed", error: FOLDER_TEXT, folder: true };
+}
 
 /**
  * Uploads this browser session has cancelled or removed, by upload id (review #102 5·6차), shared by every composer:
@@ -148,7 +158,7 @@ export function useAttachments(
   }, [existing, watch]);
 
   const add = useCallback(
-    (picked: Iterable<File>) => {
+    (picked: Iterable<File>, folders = 0) => {
       const mine = new Set(itemsRef.current.flatMap((x) => (x.file ? [x.file.id] : [])));
       let taken =
         existing.filter((f) => !mine.has(f.id) && !gone.current.has(f.id)).length +
@@ -166,7 +176,9 @@ export function useAttachments(
         if (!error) taken++;
         next.push({ a, file });
       }
-      setItems((xs) => [...xs, ...next.map((n) => n.a)]);
+      // Folders dropped with them (#361): a refused chip each, after the files.
+      const refused = Array.from({ length: folders }, folderChip);
+      setItems((xs) => [...xs, ...next.map((n) => n.a), ...refused]);
       for (const { a, file } of next) {
         if (a.status === "failed") continue;
         void (async () => {
@@ -277,6 +289,7 @@ export function useAttachments(
  * before that — uploading, or refused before upload — only its type, never the name as picked (#308 review).
  */
 export function chipName(a: Attachment): string {
+  if (a.folder) return "폴더";
   if (a.file) return a.file.name;
   const kind = fileKindOf(a.name);
   return kind ? `${kind.toUpperCase()} 파일` : "파일";
