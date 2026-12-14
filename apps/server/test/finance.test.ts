@@ -828,11 +828,9 @@ describe("finance output check (#30)", () => {
       "네이버 증권 2026년 11월 13일 206,000원",
     ])
       expect(check(ok), ok).toEqual([]);
-    // Review round 4: a month and day inside a date with another year is that date — not this one, read again.
-    expect(check("네이버 증권 2025년 11월 13일 206,000원")).toEqual(["as_of"]);
-    expect(check("네이버 증권 25년 11월 13일 206,000원")).toEqual(["as_of"]);
-    expect(check("네이버 증권 26년 11월 13일 206,000원")).toEqual([]);
-    expect(check("Yahoo Finance 2025년 11월 13일 종가 349.8달러")).toEqual(["as_of"]);
+    // Review round 5: the date reading is production's (8edcef0) — a period at the end of a line ("보유 기간 10년")
+    // before a header without a year is no year of that header's date.
+    expect(check("11월 13일 네이버 증권 기준\n삼성전자 206,000원, 보유 기간 10년")).toEqual([]);
     // Another day is not the as-of date.
     expect(check("Yahoo 기준 11월 12일 349.8달러")).toEqual(["as_of"]);
     expect(check("Yahoo 기준 11/130 349.8달러")).toEqual(["as_of"]);
@@ -1436,28 +1434,25 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     expect(missing("Yahoo Finance 뉴욕 시각 2026-12-14 19:58 장중 환율 1,462.35원", live)).toEqual([]);
     // … but a value while the market is open still needs its time and a zone word: none at all is no as-of.
     expect(missing("Yahoo Finance 2026-12-15 09:58 장중 환율 1,462.35원", live)).toEqual(["as_of"]);
-    // Review round 4 (C5 ⑤): the year as written — the source's year counts, another year is another date (its month
-    // and day are not read again on their own), no year counts. For a close and for a value while open, both zones.
+    // Review rounds 4–5 (C5 ⑤): the source's year written out counts, so does no year; another year written as an ISO
+    // date is another date. A Korean date with another year is read as production reads it — the month and day
+    // count on their own: known gap #369 (round-5 decision), pinned in the next test.
     for (const [text, stamp, want] of [
       ["Yahoo Finance · 2026년 12월 12일 기준 환율 1,462.35원", sat, []],
       ["Yahoo Finance · 2026년 12월 11일 종가 환율 1,462.35원", sat, []],
-      ["Yahoo Finance · 26년 12월 12일 기준 환율 1,462.35원", sat, []],
-      ["Yahoo Finance · 2025년 12월 12일 기준 환율 1,462.35원", sat, ["as_of"]],
-      ["Yahoo Finance · 2025년 12월 11일 종가 환율 1,462.35원", sat, ["as_of"]],
-      ["Yahoo Finance · 25년 12월 12일 기준 환율 1,462.35원", sat, ["as_of"]],
+      ["Yahoo Finance · 2026년 12월 12일 기준\n환율 1,462.35원", sat, []],
       ["Yahoo Finance · 2025-12-12 기준 환율 1,462.35원", sat, ["as_of"]],
       ["Yahoo Finance · 12월 12일 기준 환율 1,462.35원", sat, []],
       ["Yahoo Finance · 2026년 12월 15일 09:58 KST 환율 1,462.35원", live, []],
       ["Yahoo Finance · 2026년 12월 14일 19:58 ET 환율 1,462.35원", live, []],
-      ["Yahoo Finance · 2025년 12월 15일 09:58 KST 환율 1,462.35원", live, ["as_of"]],
-      ["Yahoo Finance · 2025년 12월 14일 19:58 ET 환율 1,462.35원", live, ["as_of"]],
+      ["Yahoo Finance · 2025-12-15 09:58 KST 환율 1,462.35원", live, ["as_of"]],
       ["Yahoo Finance · 12월 15일 09:58 KST 환율 1,462.35원", live, []],
       ["Yahoo Finance · 12월 14일 19:58 ET 환율 1,462.35원", live, []],
     ] as const)
       expect(missing(text, stamp), text).toEqual(want);
   });
 
-  it("known gap #369 (W7 decision): a zone written with the other zone's date or time is accepted — the simplified check, pinned", () => {
+  it("known gap #369 (W7 and round-5 decisions): zone↔date pairing and the written year are not checked — the simplified check, pinned", () => {
     // Friday 16:59 New York = Saturday 06:59 Seoul; Tuesday 09:58 Seoul = Monday 19:58 New York.
     const sat = marketStamp({
       market: "FX",
@@ -1522,8 +1517,36 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
         sat,
         "#369: the Korean date in New York time",
       ],
+      // Round-5 decision: the date reading stays as in production — a month and day that match count on their own,
+      // whatever year is written before them (review rounds 4–5).
+      ["Yahoo Finance · 2025년 12월 12일 기준 환율 1,462.35원", sat, "#369: another year, Korean date"],
+      ["Yahoo Finance · 2025년 12월 11일 종가 환율 1,462.35원", sat, "#369: another year, the New York day"],
+      ["Yahoo Finance · 25년 12월 12일 기준 환율 1,462.35원", sat, "#369: another two-digit year"],
+      ["Yahoo Finance · 2025년 12/12 기준 환율 1,462.35원", sat, "#369: another year before a month/day"],
+      ["Yahoo Finance · 2025년 **12월 12일** 기준 환율 1,462.35원", sat, "#369: another year, emphasis"],
+      [
+        "Yahoo Finance · 2025년 12월 15일 09:58 KST 환율 1,462.35원",
+        live,
+        "#369: another year while open (KST)",
+      ],
+      [
+        "Yahoo Finance · 2025년 12월 14일 19:58 ET 환율 1,462.35원",
+        live,
+        "#369: another year while open (ET)",
+      ],
+      [
+        "Yahoo Finance · 2025년 12/15 09:58 KST 환율 1,462.35원",
+        live,
+        "#369: another year, month/day while open",
+      ],
     ];
     for (const [text, stamp, gap] of gaps) expect(missing(text, stamp), gap).toEqual([]);
+    // … and a two-digit year is read as a figure (production's reading): "26년 12월 12일 기준" is then no header, so
+    // the rate on the next line has neither its source nor its as-of (with "2026년" it is a header — see C5).
+    expect(
+      missing("Yahoo Finance · 26년 12월 12일 기준\n환율 1,462.35원", sat),
+      "#369: a two-digit year",
+    ).toEqual(["source", "as_of"]);
   });
 
   it("review round 2 (C5·C16): a close label names only its own pair — Friday's label does not cover Thursday's `previous`", () => {
