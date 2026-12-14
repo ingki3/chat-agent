@@ -15,7 +15,11 @@ function retry() {
   for (const reset of [...waiting]) reset();
 }
 
-const Plain = ({ text }: { text: string }) => <div className="md plain">{text}</div>;
+/**
+ * Text shown as written — no markdown, links or HTML, line breaks kept (`.md.plain`): the fallback below, and a text
+ * part marked `plain` (#242).
+ */
+export const PlainText = ({ text }: { text: string }) => <div className="md plain">{text}</div>;
 
 type Props = {
   text: string;
@@ -42,7 +46,7 @@ class Boundary extends Component<Props, { failed: boolean }> {
     if (this.state.failed)
       return (
         <>
-          <Plain text={text} />
+          <PlainText text={text} />
           <div className="notice warn fx small" role="status">
             <span>서식을 불러오지 못해 글자만 보여드려요.</span>
             <button type="button" className="small" onClick={retry}>
@@ -53,7 +57,7 @@ class Boundary extends Component<Props, { failed: boolean }> {
       );
     const Md = Markdown;
     return (
-      <Suspense fallback={<Plain text={text} />}>
+      <Suspense fallback={<PlainText text={text} />}>
         <Md
           text={text}
           {...(this.props.cite ? { cite: this.props.cite } : {})}

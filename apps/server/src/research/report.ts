@@ -4,6 +4,8 @@ import {
   inlineLeaves,
   plainTextRanges,
   sentenceSpans,
+  shownPieces,
+  shownTokens,
   type CitationMarker,
 } from "@agentlee/shared";
 import { markdownHtml } from "../artifacts/markdown.js";
@@ -532,4 +534,66 @@ export function renderReport(r: ReportInput): string {
     `## 출처\n\n${src.length ? src.join("\n") : "- (없음)"}`,
     `## 한계\n\n${limits.join("\n")}`,
   ].join("\n\n");
+}
+
+/**
+ * A space in the card's summary (#242): any Unicode `White_Space` but a line break (CR, LF) — U+0085 and U+00A0 too.
+ * U+FEFF is not one (JavaScript's `\s` and `trim` take it): a character, kept and counted, like any other.
+ */
+const SPACES = /[^\P{White_Space}\r\n]+/gu;
+const SPACES_AT_END = /[^\P{White_Space}\r\n]+$/u;
+const SPACES_AT_ENDS = /^[^\P{White_Space}\r\n]+|[^\P{White_Space}\r\n]+$/gu;
+
+/**
+ * Markdown as the plain text a reader sees (#242, the card's summary): the words the screen shows, piece by piece
+ * (`shownPieces` — a link's words, `🖼 …` for an image, a code span as it shows, a character reference as what it
+ * stands for, a link GFM finds in decoded text), without the citation markers the screen draws as chips
+ * (`shownTokens`, as `piecesMarkers` reads them — never in a link or code), each taken with the spaces (`SPACES`)
+ * right before it. Line breaks of any kind made LF; one line per block, list item and heading; a line's spaces
+ * trimmed at its ends and run together inside it; empty lines dropped. `from`–`to`: only what that part of `markdown`
+ * shows — parsed whole, so a reference written elsewhere in it still reads as it does there.
+ */
+export function plainText(markdown: string, from = 0, to = markdown.length): string {
+  let text = "";
+  const gone: [number, number][] = [];
+  for (const p of shownPieces(markdown)) {
+    if (p.start < from || p.end > to) continue;
+    if (!p.link && !p.code)
+      for (const t of shownTokens(markdown.slice(p.start, p.end), p.value, p.raw))
+        gone.push([text.length + t.index, text.length + t.index + t.end - t.start]);
+    text += p.value;
+  }
+  let out = "";
+  let at = 0;
+  for (const [a, b] of gone) {
+    out += text.slice(at, a).replace(SPACES_AT_END, "");
+    at = b;
+  }
+  out += text.slice(at);
+  return out
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.replace(SPACES_AT_ENDS, "").replace(SPACES, " "))
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * The card message's preview of the report's "요약" (#242): its plain text's first whole sentences (`sentenceSpans`,
+ * a line's end ending one too) within `limit` characters (code points) — `cut` when a sentence was left out (the message
+ * then says where the rest is). The first sentence longer than `limit`: no preview, `cut`. `sentenceSpans` trims a
+ * sentence as JavaScript does, U+FEFF too: the last sentence of a line ends at the line's end here (all that can stand
+ * between them is what the plain text kept — U+FEFF, and spaces between such), so no character is dropped at the cut.
+ */
+export function previewOf(plain: string, limit: number): { text: string; cut: boolean } {
+  if (Array.from(plain).length <= limit) return { text: plain, cut: false };
+  let end = 0;
+  for (const s of sentenceSpans(plain)) {
+    const eol = plain.indexOf("\n", s.end);
+    const lineEnd = eol < 0 ? plain.length : eol;
+    const cut = plain.slice(s.end, lineEnd).trim() === "" ? lineEnd : s.end;
+    if (Array.from(plain.slice(0, cut)).length > limit) break;
+    end = cut;
+  }
+  return { text: plain.slice(0, end), cut: true };
 }

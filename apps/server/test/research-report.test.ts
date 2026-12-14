@@ -15,9 +15,11 @@ import {
   stepPrompt,
   writerTurn,
 } from "../src/research/prompts.js";
+import { MessagePart, RESEARCH_LIMITS } from "@agentlee/shared";
 import {
   cleanReport,
   isTopicLabel,
+  previewOf,
   renderReport,
   reportSourceKey,
   groupSources,
@@ -30,6 +32,8 @@ import { MARKDOWN_STYLE, markdownHtml } from "../src/artifacts/markdown.js";
 import { KnownSecrets, scrubContent } from "../src/secrets/known.js";
 import { pickNotes, summaryOf } from "../src/research/engine.js";
 import { claimKeyOf, emptyState, restoreOutline, storeOutline } from "../src/research/store.js";
+import { projectPart } from "../src/shares/projection.js";
+import { remapParts } from "../src/shares/fork.js";
 
 /**
  * 깊이 조사's pure parts (#211): the removal of what has no verified citation (decision 4), the report around it, and
@@ -1068,5 +1072,184 @@ describe("cleanReport: the review corpus (#212)", () => {
     const cites = new Map([cite(1), cite(2)]);
     expect(REVIEW_CORPUS).toHaveLength(23);
     expect(REVIEW_CORPUS.map((input) => ({ input, ...cleanReport(input, cites) }))).toMatchSnapshot();
+  });
+});
+
+/** A sentence of `n` characters (code points): `n - 1` of `ch`, then a period. */
+const sentence = (n: number, ch = "가") => `${ch.repeat(n - 1)}.`;
+
+describe("the card's summary preview (#242): plain text, whole sentences within the limit", () => {
+  const L = RESEARCH_LIMITS.summaryChars;
+  const of = (s: string) => summaryOf(`## 요약\n\n${s}\n\n## 다음\n\n본문[1].`);
+
+  it("C1 · a summary within the limit is kept whole — 1,500 characters exactly, counted in code points", () => {
+    expect(L).toBe(1500);
+    const short = "10월 반도체 수출은 크게 늘었어요. 증가율은 자료마다 달라요.";
+    expect(previewOf(short, L)).toEqual({ text: short, cut: false });
+    const full = [sentence(150), ...Array.from({ length: 9 }, () => sentence(149, "나"))].join(" ");
+    expect(Array.from(full)).toHaveLength(1500);
+    expect(previewOf(full, L)).toEqual({ text: full, cut: false });
+    // 1,500 characters of two UTF-16 units each still fit.
+    const wide = `${"😀".repeat(1499)}.`;
+    expect(previewOf(wide, L)).toEqual({ text: wide, cut: false });
+  });
+
+  it("C2 · 1,501 characters: the last sentence is left out — no `…`, the notice is due", () => {
+    const parts = [sentence(151), ...Array.from({ length: 9 }, () => sentence(149, "나"))];
+    expect(Array.from(parts.join(" "))).toHaveLength(1501);
+    expect(previewOf(parts.join(" "), L)).toEqual({ text: parts.slice(0, 9).join(" "), cut: true });
+  });
+
+  it("C2 · nine sentences of 2,100 characters: the first six (1,420), as one paragraph and as lines", () => {
+    const lengths = [236, 236, 236, 236, 236, 235, 189, 244, 244];
+    const parts = lengths.map((n, i) => sentence(n, "가나다라마바사아자"[i]));
+    expect(Array.from(parts.join(" "))).toHaveLength(2100);
+    expect(Array.from(parts.slice(0, 6).join(" "))).toHaveLength(1420);
+    expect(Array.from(parts.slice(0, 7).join(" "))).toHaveLength(1610);
+    expect(previewOf(parts.join(" "), L)).toEqual({ text: parts.slice(0, 6).join(" "), cut: true });
+    // A list in the summary is a line an item: a line's end ends a sentence too.
+    expect(previewOf(parts.join("\n"), L)).toEqual({ text: parts.slice(0, 6).join("\n"), cut: true });
+    expect(of(parts.map((p) => `- ${p.slice(0, -1)}[1].`).join("\n"))).toBe(parts.join("\n"));
+  });
+
+  it("C3 · a first sentence longer than the limit: no preview, only the notice", () => {
+    expect(previewOf(`${sentence(1600)} ${sentence(20, "나")}`, L)).toEqual({ text: "", cut: true });
+  });
+
+  it("C6 · markdown comes out as the plain text a reader sees: paragraphs, lists, headings, emphasis, links, code, images, references", () => {
+    expect(
+      of(
+        "수출은 **크게** 늘었다[1]. [표](https://example.org/t)를 보면 `v1.2`가 맞다[2].\n\n- 항목 _하나_[1].\n\n1. 항목 둘[2].\n\n### 소제목이에요\n\n마침표를 참조로 썼다&#46; 그림 ![표 그림](https://example.org/i.png)도 있다[1].",
+      ),
+    ).toBe(
+      "수출은 크게 늘었다. 표를 보면 v1.2가 맞다.\n항목 하나.\n항목 둘.\n소제목이에요\n마침표를 참조로 썼다. 그림 🖼 표 그림도 있다.",
+    );
+    // The markers the chat draws as chips go, with the spaces before them; a [1] in a link's words or in code stays.
+    expect(of("값은 `a[1]`이에요[1]. [표[2]](https://example.org/t) 참고 [2].")).toBe(
+      "값은 a[1]이에요. 표[2] 참고.",
+    );
+    expect(summaryOf("## 다른\n\n본문[1].")).toBe("");
+    // Read as the whole report reads it: a reference defined in another section is still a link, a footnote's
+    // definition elsewhere is not part of the summary.
+    expect(
+      summaryOf(
+        "## 요약\n\n수출은 [크게][a] 늘었다[^1][1].\n\n## 다음\n\n본문[1].\n\n[a]: https://example.org\n\n[^1]: 각주예요.",
+      ),
+    ).toBe("수출은 크게 늘었다.");
+  });
+
+  it("C6 · a summary showing characters markdown would read (in code, escaped) keeps them as written", () => {
+    const summary = [
+      "`1. 순서` 그리고 \\*별\\* \\_밑줄\\_ \\#해시 \\[링크\\](주소) `` `코드` `` \\<b> a\\|b 끝[1].",
+      "`> 인용 같은 줄`이에요.",
+      "`# 제목 같은 줄`이에요.",
+      "`- 목록 같은 줄`이에요.",
+      "`2) 끝`",
+    ].join("\n\n");
+    const lines = [
+      "1. 순서 그리고 *별* _밑줄_ #해시 [링크](주소) `코드` <b> a|b 끝.",
+      "> 인용 같은 줄이에요.",
+      "# 제목 같은 줄이에요.",
+      "- 목록 같은 줄이에요.",
+      "2) 끝",
+    ];
+    // As written: the stored text is this text itself, in a part marked `plain` (the web draws it as text).
+    expect(summaryOf(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`)).toBe(lines.join("\n"));
+  });
+
+  it("C6 · U+FEFF is no space on the preview's own path: kept at a line's start and end, counted at the cut", () => {
+    const L = RESEARCH_LIMITS.summaryChars;
+    // Not taken off a line's start or end (JavaScript's `trim` would), nor by the spaces run together.
+    expect(summaryOf("## 요약\n\n앞이에요[1].\n\uFEFF수입[1].\n\n수출\uFEFF \uFEFF[1]")).toBe(
+      "앞이에요.\n\uFEFF수입.\n수출\uFEFF \uFEFF",
+    );
+    // A raw U+FEFF right at a block's start is that block's byte order mark to the parser (micromark — the chat parses
+    // block by block too): never shown, so not in the text. (The report's cleanup reads such a block the same way.)
+    expect(summaryOf("## 요약\n\n\uFEFF수입[1].")).toBe("수입.");
+    // Counted: 1 + 1,499 + 1 is 1,501 — the notice alone; and a cut after a line ending in U+FEFF keeps it.
+    expect(previewOf(`\uFEFF${"가".repeat(1499)}.`, L)).toEqual({ text: "", cut: true });
+    expect(previewOf(`${"가".repeat(999)}\uFEFF\n${"나".repeat(599)}.`, L)).toEqual({
+      text: `${"가".repeat(999)}\uFEFF`,
+      cut: true,
+    });
+    expect(previewOf(`${"가".repeat(998)}. \uFEFF\n${"나".repeat(599)}.`, L)).toEqual({
+      text: `${"가".repeat(998)}. \uFEFF`,
+      cut: true,
+    });
+  });
+
+  it("C6 · a text part marked plain keeps its mark as stored, shared and forked", () => {
+    const part = { type: "text" as const, text: "3.5% https://example.org\n*별*", plain: true as const };
+    expect(MessagePart.parse(part)).toEqual(part);
+    expect(MessagePart.parse({ type: "text", text: "a" })).toEqual({ type: "text", text: "a" });
+    expect(projectPart(part)).toEqual(part);
+    const ids = { message: new Map(), file: new Map(), artifact: new Map(), source: new Map() };
+    expect(remapParts([part], ids)).toEqual([part]);
+  });
+
+  it("C6 · review rounds 1–6's counterexamples (A–Q, T) come out as plain text, nothing of their markdown left", () => {
+    const cites = new Map([cite(1)]);
+    const long = `${"나".repeat(1494)}[1].`;
+    const cases: [string, string, string[], boolean][] = [
+      ["A", `결과는[1] \`완료.\` ${long}`, ["결과는 완료."], true],
+      ["B", "수출이 늘었다 **[1]**.", ["수출이 늘었다."], false],
+      [
+        "C",
+        `${"가".repeat(1479)}[1].\n\n### 수출이 늘었다[1]. 수입도 계속해서 늘었다[1].\n\n본문은 이어져요[1].`,
+        [`${"가".repeat(1479)}.`, "수출이 늘었다."],
+        true,
+      ],
+      ["D-1", "수출은 [1] __증가__.", ["수출은 증가."], false],
+      ["D-2", "- [1] **수출** 증가.", ["수출 증가."], false],
+      ["D-3", "### [1] **수출** 증가.\n\n본문이에요[1].", ["수출 증가.", "본문이에요."], false],
+      ["D-4", "수출이 늘었다. [1] **수입**도 늘었다[1].", ["수출이 늘었다. 수입도 늘었다."], false],
+      ["E", "수출이 **늘었다 *[1]***.", ["수출이 늘었다."], false],
+      ["F", `결과는[1] \` 완료. \` ${long}`, ["결과는 완료."], true],
+      ["G-1", "수출은 **[1] 증가**.", ["수출은 증가."], false],
+      ["G-2", `수출은 **[1] 증가했다. ${"나".repeat(1494)}[1].**`, ["수출은 증가했다."], true],
+      ["H-1", "- [1]수출 증가.", ["수출 증가."], false],
+      ["H-2", "### [1]수출 증가.\n\n본문이에요[1].", ["수출 증가.", "본문이에요."], false],
+      ["I", "수출은 **![](https://example.org/a[1])** 증가[1].", ["수출은 🖼 그림 증가."], false],
+      ["J", "수출이 **[1]&#32;** 늘었다.", ["수출이 늘었다."], false],
+      ["K", `결과는[1] [완료&#46;](https://example.org) ${long}`, ["결과는 완료."], true],
+      ["L", `결과는[1] \`  완료.  \` ${long}`, ["결과는 완료."], true],
+      // Round 4: a link GFM finds in decoded text, with the text around it (M); an address or mail in code (N — the
+      // web shows the part as text); a no-break space before a marker (O), at the limit too; a line break written as
+      // a character reference (P, CR — and CRLF).
+      ["M", "수출은 www&#46;example.org 참고 **증가**[1].", ["수출은 www.example.org 참고 증가."], false],
+      ["N-1", "출처는 `https://example.org` 입니다[1].", ["출처는 https://example.org 입니다."], false],
+      ["N-2", "연락처는 `a@b.org` 입니다[1].", ["연락처는 a@b.org 입니다."], false],
+      ["O-1", "수출이 늘었다&nbsp;[1].", ["수출이 늘었다."], false],
+      ["O-2", `${"가".repeat(1499)}&nbsp;[1].`, [`${"가".repeat(1499)}.`], false],
+      [
+        "O-3",
+        "수출이&#x2003;늘었다&#x3000;[1]. 수입도&nbsp;&nbsp;늘었다[1].",
+        ["수출이 늘었다. 수입도 늘었다."],
+        false,
+      ],
+      ["P-1", "금액&#13;다음 줄[1].", ["금액", "다음 줄."], false],
+      ["P-2", "금액&#13;&#10;다음 줄[1].", ["금액", "다음 줄."], false],
+      // Round 5: U+0085 (NEL) is Unicode `White_Space` but not JavaScript's `\s` — before a marker, two in a row
+      // (one space), and before the marker of a sentence exactly at the limit.
+      ["Q-1", "수출이 늘었다\u0085[1].", ["수출이 늘었다."], false],
+      ["Q-2", "수입\u0085\u0085증가[1].", ["수입 증가."], false],
+      ["Q-3", `${"가".repeat(1499)}\u0085[1].`, [`${"가".repeat(1499)}.`], false],
+      // Round 6: U+FEFF is no space (not Unicode `White_Space`, though JavaScript's `\s` and `trim` take it) — kept and
+      // counted before a marker, at a line's end and start (written or as a reference), at 1,501 characters, and at a
+      // cut after a line whose last sentence it ends.
+      ["T-1", "수출\uFEFF[1].", ["수출\uFEFF."], false],
+      ["T-2", "수출\uFEFF[1]", ["수출\uFEFF"], false],
+      ["T-3", "&#xFEFF;수출[1].", ["\uFEFF수출."], false],
+      ["T-4", "수입\uFEFF[1]\n\n수입&#xFEFF;[1].", ["수입\uFEFF", "수입\uFEFF."], false],
+      ["T-5", `&#xFEFF;${"가".repeat(1499)}[1].`, [], true],
+      ["T-6", `${"가".repeat(999)}\uFEFF[1]\n\n${"나".repeat(599)}[1].`, [`${"가".repeat(999)}\uFEFF`], true],
+    ];
+    for (const [name, summary, lines, cut] of cases) {
+      const preview = previewOf(
+        summaryOf(cleanReport(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`, cites).body),
+        L,
+      );
+      expect(preview, name).toEqual({ text: lines.join("\n"), cut });
+    }
   });
 });

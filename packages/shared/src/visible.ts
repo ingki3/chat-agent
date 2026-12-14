@@ -75,8 +75,13 @@ export function shownFootnotes(tree: Nodes): Map<FootnoteDef, string> {
   return shown;
 }
 
-/** The pieces of one parsed block whose source starts at `base` in the answer text. */
-export function blockPieces(tree: Nodes, base: number): Piece[] {
+/**
+ * The pieces of one parsed block whose source starts at `base` in the answer text. `unplaced` (#242 — what a reader
+ * sees, for a 깊이 조사 card's summary): the nodes a parse leaves without a source position — the links GFM finds in
+ * decoded text (`www&#46;example.org`) and the text around them — are pieces too, zero-width where the walk has got
+ * to (no source of their own: never a citation). Off, as every citation rule reads text, they are not.
+ */
+export function blockPieces(tree: Nodes, base: number, opts: { unplaced?: boolean } = {}): Piece[] {
   const out: Piece[] = [];
   const footnotes = shownFootnotes(tree);
   const mark = (at: number, value: string, boundary: false | "block" | "row" = false) =>
@@ -92,15 +97,24 @@ export function blockPieces(tree: Nodes, base: number): Piece[] {
     });
   const rowIndex = new Map<Nodes, number>();
   const rowCells = new Map<Nodes, number>();
+  // Where the walk has got to in the source (`unplaced`): the start of the node it is in, or the end of the last one.
+  let reached = base;
   const walk = (n: Nodes, link: boolean, url: string | undefined) => {
+    step(n, link, url);
+    const e = n.position?.end.offset;
+    if (e !== undefined) reached = Math.max(reached, base + e);
+  };
+  const step = (n: Nodes, link: boolean, url: string | undefined) => {
     if (n.type === "table") {
       n.children.forEach((r, k) => rowIndex.set(r, k));
       // A row's cells past the header's count are not drawn (as the renderer does): never shown (review 14).
       const cols = n.children[0]?.children.length ?? 0;
       for (const r of n.children) rowCells.set(r, cols);
     }
-    const s = n.position?.start.offset;
-    const e = n.position?.end.offset;
+    let s = n.position?.start.offset;
+    let e = n.position?.end.offset;
+    if (s !== undefined && e !== undefined) reached = Math.max(reached, base + s);
+    else if (opts.unplaced) s = e = reached - base;
     if (
       n.type === "definition" ||
       n.type === "footnoteDefinition" ||
