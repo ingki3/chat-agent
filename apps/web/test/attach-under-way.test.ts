@@ -37,14 +37,19 @@ let stored: UploadedFile[] = [];
 let listed: readonly UploadedFile[] = NO_FILES;
 /** The uploads' answers not given yet, in order: back (201) or lost on the way. */
 const answers: { back: () => void; lost: () => void }[] = [];
+/** The cancels' answers not given yet, in order. */
+const cancels: (() => void)[] = [];
+/** How many uploads the composer sent, and how many extraction reads. */
+const calls = { posts: 0, extracts: 0 };
 const conversation = async () => "B";
 
-/** What the composer holds after its last commit: its chips, the file ids a send would carry, its 📎 way in. */
-const now: { items: Attachment[]; ready: string[]; add: (picked: Iterable<File>) => void } = {
-  items: [],
-  ready: [],
-  add: () => {},
-};
+/** What the composer holds after its last commit: its chips, the file ids a send would carry, its 📎 and ✕. */
+const now: {
+  items: Attachment[];
+  ready: string[];
+  add: (picked: Iterable<File>) => void;
+  remove: (key: string) => void;
+} = { items: [], ready: [], add: () => {}, remove: () => {} };
 
 function Composer({ existing }: { existing: readonly UploadedFile[] }) {
   const a = useAttachments(conversation, existing);
@@ -53,6 +58,7 @@ function Composer({ existing }: { existing: readonly UploadedFile[] }) {
     now.items = a.items;
     now.ready = a.ready;
     now.add = a.add;
+    now.remove = a.remove;
   });
   return null;
 }
@@ -96,7 +102,10 @@ beforeEach(() => {
   stored = [];
   listed = NO_FILES;
   answers.length = 0;
+  cancels.length = 0;
+  calls.posts = calls.extracts = 0;
   vi.spyOn(files, "upload").mockImplementation((conversationId, picked, uploadId) => {
+    calls.posts++;
     // Stored at once (as the server does before it answers); the answer comes when the test says.
     const f = { ...row(`file-${stored.length + 1}`, picked.name, null, uploadId), conversationId };
     stored.push(f);
@@ -104,7 +113,20 @@ beforeEach(() => {
       answers.push({ back: () => resolve(f), lost: () => reject(new Error("network")) }),
     );
   });
-  vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
+  vi.spyOn(files, "extract").mockImplementation(async () => {
+    calls.extracts++;
+    return { status: "ok", code: null } as unknown as FileExtract;
+  });
+  // A cancel by upload id: the server lets the file go once the test answers.
+  vi.spyOn(files, "cancelUpload").mockImplementation(
+    (uploadId) =>
+      new Promise((resolve) =>
+        cancels.push(() => {
+          stored = stored.filter((f) => f.uploadId !== uploadId);
+          resolve(undefined);
+        }),
+      ),
+  );
 });
 
 afterEach(() => {
@@ -173,4 +195,89 @@ describe("a file under way when the conversation's list comes back is that uploa
     await settle();
     expect(now.items.map((x) => x.status)).toEqual(["uploading", "uploading"]);
   });
+});
+
+/** `n` files sent before (`보낸-1.txt` …), on the server and in the list. */
+const sentBefore = (n: number) => {
+  stored = Array.from({ length: n }, (_, i) => row(`sent-${i + 1}`, `보낸-${i + 1}.txt`, `m${i + 1}`, null));
+  listed = [...stored];
+};
+const statuses = () => now.items.map((x) => x.status);
+
+describe("an upload taken back while its cancel and its answer are on their way (#361 review 3)", () => {
+  /** One file picked and listed by the server, then its chip taken out: the cancel and the 201 not back. */
+  async function takenBack() {
+    open();
+    await settle();
+    now.add([file("뺀.txt")]);
+    await settle();
+    await listArrives();
+    now.remove(now.items[0]!.key);
+    await settle();
+    expect(now.items).toEqual([]);
+    expect(cancels).toHaveLength(1);
+  }
+
+  it("the list at 20 with it: the next file is refused before anything is sent", async () => {
+    sentBefore(19);
+    await takenBack();
+    now.add([file("다음.txt")]);
+    await settle();
+    expect(statuses()).toEqual(["failed"]);
+    expect(calls.posts, "uploads sent").toBe(1);
+  });
+
+  it("the list at 19 with it: of two more files, one goes", async () => {
+    sentBefore(18);
+    await takenBack();
+    now.add([file("다음1.txt"), file("다음2.txt")]);
+    await settle();
+    expect(statuses()).toEqual(["uploading", "failed"]);
+    expect(calls.posts, "uploads sent").toBe(2);
+  });
+
+  it("its cancel done: its place is free at once, before the list is read again", async () => {
+    sentBefore(19);
+    await takenBack();
+    cancels[0]!();
+    await settle();
+    now.add([file("다음.txt")]);
+    await settle();
+    expect(statuses()).toEqual(["uploading"]);
+    expect(calls.posts, "uploads sent").toBe(2);
+  });
+
+  it("read again after it was taken out, the list still holds it: its cancel done, its place is free all the same", async () => {
+    sentBefore(19);
+    await takenBack();
+    await listArrives();
+    cancels[0]!();
+    await settle();
+    now.add([file("다음.txt")]);
+    await settle();
+    expect(statuses()).toEqual(["uploading"]);
+    expect(calls.posts, "uploads sent").toBe(2);
+  });
+});
+
+describe("an answer lost after the file left the latest list: nothing comes back (#361 review 3)", () => {
+  const gone: [string, () => void][] = [
+    ["deleted on another device", () => void (stored = stored.filter((f) => f.id !== "file-1"))],
+    ["sent from another tab", () => void (stored = stored.map((f) => ({ ...f, messageId: "m9" })))],
+  ];
+  for (const [why, change] of gone)
+    it(`${why}: no chip comes back, no file to send, its extraction never read`, async () => {
+      open();
+      await settle();
+      now.add([file("고른.txt")]);
+      await settle();
+      await listArrives();
+      change();
+      await listArrives();
+      answers[0]!.lost();
+      await settle();
+      expect(statuses()).toEqual(["failed"]);
+      expect(now.ready).toEqual([]);
+      expect(calls.extracts, "extraction reads").toBe(0);
+    });
 });
