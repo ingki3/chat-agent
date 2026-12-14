@@ -13,6 +13,7 @@ import {
   instrument,
   logSince,
   pageNow,
+  plainPartsIn,
   post,
   readingPlace,
   runEnded,
@@ -24,6 +25,7 @@ import {
   touchUp,
   waitFromList,
   wheelUp,
+  type ListedPart,
 } from "./thread-follow-helpers.js";
 
 /**
@@ -131,11 +133,13 @@ test("C5: 결과 주소로 새로 연 페이지 — 렌더러가 늦게 와도 �
   for (let i = 0; i < 2; i++) await post(page.request, baseURL!, c.id, "/burst 900");
   const items = (
     (await (await page.request.get(`/api/conversations/${c.id}/messages`)).json()) as {
-      items: { id: string; role: string }[];
+      items: { id: string; role: string; parts?: ListedPart[] }[];
     }
   ).items;
   const answers = items.filter((m) => m.role === "assistant");
   expect(answers).toHaveLength(7);
+  // (No text part marked plain, #242: every `.md.plain` is the renderer's fallback.)
+  expect(plainPartsIn(items), "text parts marked plain").toBe(0);
   const target = `m-${answers[4]!.id}`;
   await holdRenderer(page, LATE);
   await page.addInitScript(

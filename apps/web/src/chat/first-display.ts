@@ -33,9 +33,15 @@ export const firstDisplayOpen = (s: FirstDisplayState) =>
 /** Whether the list waits for the renderer with the time running (FIRST_DISPLAY_MS from when this became true). */
 export const firstDisplayWaits = (s: FirstDisplayState) => !firstDisplayOpen(s) && s.listed;
 
-/** An answer whose text the renderer draws (a card, a tool call, a user's message: not). */
+/**
+ * An answer whose text the renderer draws (a card, a tool call, a user's message — and a text part marked plain, #242's
+ * 깊이 조사 요약 미리보기, drawn as written by `PlainText`: not).
+ */
 export const needsRenderer = (list: readonly Message[]) =>
-  list.some((m) => m.role === "assistant" && publicParts(m.parts).some((p) => p.type === "text" && !!p.text));
+  list.some(
+    (m) =>
+      m.role === "assistant" && publicParts(m.parts).some((p) => p.type === "text" && !p.plain && !!p.text),
+  );
 
 /**
  * Whether the conversation's list shows (see above): `list` as read (undefined until it is), `own` this conversation's

@@ -14,6 +14,7 @@ import {
   pageNow,
   pageUp,
   placeStart,
+  plainPartsIn,
   readingPlace,
   readWatch,
   researchProblems,
@@ -508,6 +509,14 @@ window.card = (steps, cardAt = 0) => {
             Object.assign(document.createElement("div"), { className: "md stage", textContent: "깊이 조사 보고서 요약" }),
             m.querySelector('[data-testid="artifact-card"]'),
           );
+        else if (part === "head" || part === "plain")
+          // #366's card message: its markdown line, then the 요약 미리보기 as a text part marked plain (\`.md.plain\`).
+          m.insertBefore(
+            Object.assign(document.createElement("div"), part === "head"
+              ? { className: "md stage", textContent: "깊이 조사 보고서를 만들었어요 — 보고서 요약 (출처는 보고서에 있어요):" }
+              : { className: "md plain stage", textContent: "요약 미리보기의 온전한 문장." }),
+            m.querySelector('[data-testid="artifact-card"]'),
+          );
         else if (part === "cardText")
           card.append(Object.assign(document.createElement("div"), { className: "md", textContent: "카드 안의 글" }));
         else {
@@ -524,7 +533,7 @@ window.card = (steps, cardAt = 0) => {
 };
 </script></body></html>`;
 
-type Part = "summary" | "report" | "cardText";
+type Part = "summary" | "report" | "cardText" | "head" | "plain";
 type Step = [number, string | null, Part[]?, boolean?];
 const ENDED: Part[] = ["summary", "report"];
 const NEVER_OVER = "③ the card never seen done with its summary and report";
@@ -617,6 +626,30 @@ const CARD_CASES: {
     ],
     problems: ["② stage awaiting_approval never seen", "② no stage of the research seen"],
     done: true,
+  },
+  {
+    name: "#366 꼴의 끝 — 머리 글·plain 요약 미리보기·보고서 카드가 한 번에",
+    steps: [
+      [0, "planning"],
+      [300, "awaiting_approval"],
+      [600, "researching"],
+      [900, "done", ["head", "plain", "report"]],
+    ],
+    problems: [],
+    done: true,
+    doneFrom: 850,
+  },
+  {
+    name: "plain 요약 미리보기만 카드 밖에 — 요약 글로 셈",
+    steps: [
+      [0, "planning"],
+      [300, "awaiting_approval"],
+      [600, "researching"],
+      [900, "done", ["plain", "report"]],
+    ],
+    problems: [],
+    done: true,
+    doneFrom: 850,
   },
   {
     name: "카드가 메시지보다 600ms 늦게",
@@ -850,6 +883,22 @@ test("판정 함수: 창 끝의 평문 대체는 그 프레임의 기록으로, 
   expect(waitFromList(180, 0)).toBeNull();
   expect(waitFromList(180, 250)).toBeNull();
   expect(waitFromList(2110, 100)).toBe(2010);
+  // #242's text parts marked plain (drawn like the renderer's fallback): counted in a conversation's messages.
+  expect(plainPartsIn([{ parts: [{ type: "text" }] }, { parts: [{ type: "research" }] }]), "none").toBe(0);
+  expect(
+    plainPartsIn([
+      { parts: [{ type: "text" }] },
+      {
+        parts: [
+          { type: "research" },
+          { type: "text" },
+          { type: "text", plain: true },
+          { type: "artifact_ref" },
+        ],
+      },
+    ]),
+    "a 깊이 조사 card's 요약 미리보기",
+  ).toBe(1);
   // The spec's conversation: finished answers counted, the last one finished.
   const shape = { top: 0, content: 4000, view: 600, answers: 4, finished: 4, last: 1500, lastFinished: true };
   expect(seedShapeProblems(shape)).toEqual([]);

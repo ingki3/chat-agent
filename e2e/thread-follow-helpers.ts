@@ -148,7 +148,11 @@ export async function instrument(page: Page) {
       status: string | null;
       summary: boolean;
       report: boolean;
-      /** Plain-text fallbacks in the thread (`.md.plain`); an answer at least partly in view. */
+      /**
+       * Plain-text fallbacks in the thread (`.md.plain` — the renderer's; a text part marked plain, #242's 요약 미리보기,
+       * is drawn the same way: the renderer tests' conversations have none, `plainPartsOf`); an answer at least partly in
+       * view.
+       */
       plain: number;
       answersIn: boolean;
       /** The element `window.__followTarget` names: its top edge (px, the page), and whether it is in the thread's view. */
@@ -1372,7 +1376,24 @@ export async function seedMixed(page: Page, baseURL: string, title: string) {
   const c = await newConversation(page.request, baseURL, `${title} ${Date.now()}`);
   for (const text of ["/md", "/burst 300", "/md", "/burst 900"])
     await post(page.request, baseURL, c.id, text);
+  // No text part marked plain (#242): every `.md.plain` its thread shows is the renderer's fallback.
+  expect(await plainPartsOf(page.request, c.id), "text parts marked plain").toBe(0);
   return c;
+}
+
+/** A message's parts as the API gives them (only what is read here). */
+export type ListedPart = { type: string; plain?: boolean };
+/**
+ * #242's text parts marked plain (a 깊이 조사 card's 요약 미리보기 — shown as written, `.md.plain`, as the renderer's
+ * plain-text fallback is) in a list of messages.
+ */
+export const plainPartsIn = (items: { parts?: ListedPart[] }[]) =>
+  items.reduce((n, m) => n + (m.parts ?? []).filter((p) => p.type === "text" && p.plain === true).length, 0);
+/** …in a conversation (its first page of messages, through the API). */
+export async function plainPartsOf(request: APIRequestContext, id: string) {
+  const r = await request.get(`/api/conversations/${id}/messages`);
+  expect(r.ok(), "the conversation's messages").toBe(true);
+  return plainPartsIn(((await r.json()) as { items: { parts?: ListedPart[] }[] }).items);
 }
 
 /**

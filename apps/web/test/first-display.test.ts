@@ -67,6 +67,24 @@ describe("the first display (#358)", () => {
     expect(needsRenderer([msg("assistant", [{ type: "research", jobId: "j" }])])).toBe(false);
     expect(needsRenderer([msg("assistant", [{ type: "text", text: "" }])])).toBe(false);
     expect(needsRenderer([msg("user", [{ type: "text", text: "**질문**" }])])).toBe(false);
+    // A text part marked plain (#242, a 깊이 조사 card's 요약 미리보기) is drawn as written: no renderer for it alone.
+    expect(
+      needsRenderer([
+        msg("assistant", [
+          { type: "research", jobId: "j" },
+          { type: "text", text: "미리보기", plain: true },
+        ]),
+      ]),
+    ).toBe(false);
+    expect(
+      needsRenderer([
+        msg("assistant", [
+          { type: "research", jobId: "j" },
+          { type: "text", text: "**깊이 조사 보고서**를 만들었어요" },
+          { type: "text", text: "미리보기", plain: true },
+        ]),
+      ]),
+    ).toBe(true);
     expect(needsRenderer([])).toBe(false);
     expect(
       needsRenderer([
