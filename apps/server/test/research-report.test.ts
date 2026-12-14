@@ -1157,6 +1157,27 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
     expect(summaryOf(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`)).toBe(lines.join("\n"));
   });
 
+  it("C6 · U+FEFF is no space on the preview's own path: kept at a line's start and end, counted at the cut", () => {
+    const L = RESEARCH_LIMITS.summaryChars;
+    // Not taken off a line's start or end (JavaScript's `trim` would), nor by the spaces run together.
+    expect(summaryOf("## 요약\n\n앞이에요[1].\n\uFEFF수입[1].\n\n수출\uFEFF \uFEFF[1]")).toBe(
+      "앞이에요.\n\uFEFF수입.\n수출\uFEFF \uFEFF",
+    );
+    // A raw U+FEFF right at a block's start is that block's byte order mark to the parser (micromark — the chat parses
+    // block by block too): never shown, so not in the text. (The report's cleanup reads such a block the same way.)
+    expect(summaryOf("## 요약\n\n\uFEFF수입[1].")).toBe("수입.");
+    // Counted: 1 + 1,499 + 1 is 1,501 — the notice alone; and a cut after a line ending in U+FEFF keeps it.
+    expect(previewOf(`\uFEFF${"가".repeat(1499)}.`, L)).toEqual({ text: "", cut: true });
+    expect(previewOf(`${"가".repeat(999)}\uFEFF\n${"나".repeat(599)}.`, L)).toEqual({
+      text: `${"가".repeat(999)}\uFEFF`,
+      cut: true,
+    });
+    expect(previewOf(`${"가".repeat(998)}. \uFEFF\n${"나".repeat(599)}.`, L)).toEqual({
+      text: `${"가".repeat(998)}. \uFEFF`,
+      cut: true,
+    });
+  });
+
   it("C6 · a text part marked plain keeps its mark as stored, shared and forked", () => {
     const part = { type: "text" as const, text: "3.5% https://example.org\n*별*", plain: true as const };
     expect(MessagePart.parse(part)).toEqual(part);
@@ -1166,7 +1187,7 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
     expect(remapParts([part], ids)).toEqual([part]);
   });
 
-  it("C6 · review rounds 1–5's counterexamples (A–Q) come out as plain text, nothing of their markdown left", () => {
+  it("C6 · review rounds 1–6's counterexamples (A–Q, T) come out as plain text, nothing of their markdown left", () => {
     const cites = new Map([cite(1)]);
     const long = `${"나".repeat(1494)}[1].`;
     const cases: [string, string, string[], boolean][] = [
@@ -1213,6 +1234,15 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
       ["Q-1", "수출이 늘었다\u0085[1].", ["수출이 늘었다."], false],
       ["Q-2", "수입\u0085\u0085증가[1].", ["수입 증가."], false],
       ["Q-3", `${"가".repeat(1499)}\u0085[1].`, [`${"가".repeat(1499)}.`], false],
+      // Round 6: U+FEFF is no space (not Unicode `White_Space`, though JavaScript's `\s` and `trim` take it) — kept and
+      // counted before a marker, at a line's end and start (written or as a reference), at 1,501 characters, and at a
+      // cut after a line whose last sentence it ends.
+      ["T-1", "수출\uFEFF[1].", ["수출\uFEFF."], false],
+      ["T-2", "수출\uFEFF[1]", ["수출\uFEFF"], false],
+      ["T-3", "&#xFEFF;수출[1].", ["\uFEFF수출."], false],
+      ["T-4", "수입\uFEFF[1]\n\n수입&#xFEFF;[1].", ["수입\uFEFF", "수입\uFEFF."], false],
+      ["T-5", `&#xFEFF;${"가".repeat(1499)}[1].`, [], true],
+      ["T-6", `${"가".repeat(999)}\uFEFF[1]\n\n${"나".repeat(599)}[1].`, [`${"가".repeat(999)}\uFEFF`], true],
     ];
     for (const [name, summary, lines, cut] of cases) {
       const preview = previewOf(

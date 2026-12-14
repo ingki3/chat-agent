@@ -3757,6 +3757,38 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     expect(q.text).toBe(`${q.head}\n\n${LEAD}\n\n${"가".repeat(1499)}.`);
   }, 20_000); // Three research runs end to end.
 
+  it("C1·C3·C6 · review round 6's counterexample T, as stored: U+FEFF is no space — kept and counted", async () => {
+    let summary = "";
+    const t = await start({ script: writing(() => summary) });
+    /** The card's plain part as the messages API hands it out ("" when there is none). */
+    const sent = async (r: Awaited<ReturnType<typeof done>>) => {
+      const api = await t.api(t.f.cookies.owner, "GET", `/api/conversations/${r.conversationId}/messages`);
+      const card = (api.json() as { items: { id: string; parts: MessagePart[] }[] }).items.find(
+        (m) => m.id === r.messageId,
+      );
+      const part = card?.parts.find((p) => p.type === "text" && p.plain);
+      return part?.type === "text" ? part.text : "";
+    };
+    // The reviewer's rows 1–3 and a reference before a marker: before a marker, at a line's end, at a line's start.
+    summary = ["수출\uFEFF[c].", "수입\uFEFF[c]", "&#xFEFF;수출[c].", "수입&#xFEFF;[c]."].join("\n\n");
+    const a = await done(t);
+    const lines = "수출\uFEFF.\n수입\uFEFF\n\uFEFF수출.\n수입\uFEFF.";
+    expect(a.preview).toBe(lines);
+    expect(await sent(a)).toBe(lines);
+    expect(a.text).not.toContain(MORE);
+    // Row 4: U+FEFF, 1,499 characters and the period are 1,501 — the notice alone.
+    summary = `&#xFEFF;${"가".repeat(1499)}[c].`;
+    const b = await done(t);
+    expect(b.text).toBe(`${b.head}\n\n${MORE}`);
+    expect(await sent(b)).toBe("");
+    // A cut after a line whose sentence ends in U+FEFF keeps it (that line is 1,000 characters, the next one 600).
+    summary = `${"가".repeat(999)}\uFEFF[c]\n\n${"나".repeat(599)}[c].`;
+    const c = await done(t);
+    expect(c.preview).toBe(`${"가".repeat(999)}\uFEFF`);
+    expect(await sent(c)).toBe(`${"가".repeat(999)}\uFEFF`);
+    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(999)}\uFEFF\n\n${MORE}`);
+  }, 20_000); // Three research runs end to end.
+
   it("C2·C6 · review round 3's counterexamples G–L, as stored: plain text, nothing of the markdown left", async () => {
     let summary = "";
     const t = await start({ script: writing(() => summary) });
