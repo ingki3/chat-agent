@@ -6,6 +6,7 @@ import {
   sentenceSpans,
   type CitationMarker,
   type CitationUnit,
+  type InlineLeaf,
   type TextRange,
 } from "@agentlee/shared";
 import { markdownHtml } from "../artifacts/markdown.js";
@@ -52,6 +53,13 @@ export type CleanResult = {
   /** Old number → new number (one per source: several old numbers may share one), in the new order. */
   numbering: { from: number; to: number }[];
 };
+
+/**
+ * Where a removal left spaces, they are tidied: none before punctuation or a closing mark (`CLOSE`, at what follows),
+ * none after an opening one (`OPEN`, at what precedes) — one space at most.
+ */
+const CLOSE = /^(\*\*|__|~~|[*_\]).,!?。])/u;
+const OPEN = /(?:^|[\s([])(\*\*|__|~~|[*_[])$/u;
 
 /** A line's list or quote marker and an item's leading bold label (`- **배경:** …`): kept with the line. */
 const LINE_PREFIX =
@@ -199,7 +207,7 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
    */
   const cleanLine = (from: number, to: number, labels: boolean): string | undefined => {
     const leaves = inlineLeaves(src.slice(from, to)) ?? [
-      { start: 0, end: to - from, top: 0, topType: "text", topStart: 0, topEnd: to - from },
+      { start: 0, end: to - from, type: "text", top: 0, topType: "text", topStart: 0, topEnd: to - from },
     ];
     let shown = "";
     const map = leaves.map((l) => {
@@ -263,8 +271,6 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     let out = "";
     let at = from;
     let cut = false;
-    const CLOSE = /^(\*\*|__|~~|[*_\]).,!?。])/u;
-    const OPEN = /(?:^|[\s([])(\*\*|__|~~|[*_[])$/u;
     const write = (end: number) => {
       let k = at;
       if (cut) {
@@ -395,21 +401,33 @@ export function previewOf(summary: string, limit: number): { text: string; cut: 
 }
 
 /**
- * Where a summary may end (#242), in order: after each sentence of each line, the line read as the report's cleanup
- * reads it — its list or quote marker and leading label apart (`LINE_PREFIX`), its shown words by the parser
- * (`inlineLeaves`), its sentences by `sentenceSpans` on those words. A sentence whose last shown character is plain
- * text ends right after it; one whose last character is the last shown one of a link, emphasis, code … ends after that
- * node, its closing mark or address included (the next sentence may follow at once: `[끝.](https://…)다음`); one
- * that ends inside such a node — the node goes on into the next sentence — is no place to end. A line the parser does
- * not read as one paragraph (a heading) ends only where it ends.
+ * Where a summary line's words are, as the report's cleanup reads the line (#242): an ATX heading's words
+ * (`headingContent`), else the line past its list or quote marker and leading label (`LINE_PREFIX`).
+ */
+function lineWords(line: string, lineStart: number): [number, number] {
+  if (/^[ \t]*#{1,6}(?:[ \t]|$)/.test(line)) {
+    const h = headingContent(line);
+    return [lineStart + h.start, lineStart + h.end];
+  }
+  return [lineStart + LINE_PREFIX.exec(line)![0].length, lineStart + line.length];
+}
+
+/**
+ * Where a summary may end (#242), in order: after each sentence of each line, its words as the report's cleanup reads
+ * them (`lineWords` — a heading's words too, sentence by sentence), shown by the parser (`inlineLeaves`), its sentences
+ * by `sentenceSpans` on those words. A code or math span shows what is between its fences: a sentence may end with it
+ * (결과는 `완료.` ends after its closing backtick). A sentence whose last shown character is plain text ends right
+ * after it; one whose last character is the last shown one of a link, emphasis, code … ends after that node, its
+ * closing mark or address included (the next sentence may follow at once: `[끝.](https://…)다음`); one that ends inside
+ * such a node — the node goes on into the next sentence — is no place to end. A line the parser does not read as words
+ * ends where it ends.
  */
 function summaryEnds(src: string): number[] {
   const out = new Set<number>();
   let lineStart = 0;
   for (const line of src.split("\n")) {
-    const from = lineStart + LINE_PREFIX.exec(line)![0].length;
-    const to = lineStart + line.length;
-    lineStart = to + 1;
+    const [from, to] = lineWords(line, lineStart);
+    lineStart += line.length + 1;
     if (!src.slice(from, to).trim()) continue;
     const leaves = inlineLeaves(src.slice(from, to));
     if (!leaves?.length) {
@@ -417,22 +435,78 @@ function summaryEnds(src: string): number[] {
       continue;
     }
     let shown = "";
-    const map = leaves.map((l) => {
-      const m = { at: shown.length, l };
-      shown += src.slice(from + l.start, from + l.end);
-      return m;
+    const pieces = leaves.map((l) => {
+      const raw = src.slice(from + l.start, from + l.end);
+      const fence =
+        l.type === "inlineCode" || l.type === "inlineMath" ? (/^(?:`+|\$+)/.exec(raw)?.[0].length ?? 0) : 0;
+      const p = { at: shown.length, start: from + l.start + fence, end: from + l.end - fence, l };
+      shown += src.slice(p.start, p.end);
+      return p;
     });
     for (const s of sentenceSpans(shown)) {
       // The piece holding the sentence's last shown character, and the place right after that character.
-      const k = map.findLastIndex((m) => m.at < s.end);
-      const { at, l } = map[k]!;
-      const end = from + l.start + (s.end - at);
-      if (l.topType === "text") out.add(end);
-      else if (end === from + l.end && map.slice(k + 1).every((m) => m.l.top !== l.top))
-        out.add(from + l.topEnd);
+      const k = pieces.findIndex((p) => p.at < s.end && s.end <= p.at + (p.end - p.start));
+      const p = pieces[k];
+      if (!p) continue;
+      const end = p.start + (s.end - p.at);
+      if (p.l.topType === "text") out.add(end);
+      else if (end === p.end && pieces.slice(k + 1).every((q) => q.l.top !== p.l.top))
+        out.add(from + p.l.topEnd);
     }
   }
   return [...out].sort((a, b) => a - b);
+}
+
+/**
+ * `text` without the citation markers at `gone` (#242, the card's summary): the spaces a removal leaves tidied as the
+ * report's cleanup tidies them (`CLOSE`, `OPEN`), and an inline node — emphasis, strong, strikethrough — left with
+ * nothing to show goes whole (`**[1]**` leaves no `****`).
+ */
+export function withoutMarkers(text: string, gone: readonly TextRange[]): string {
+  if (!gone.length) return text;
+  const del: [number, number][] = gone.map((g) => [g.start, g.end]);
+  const removed = (k: number) => gone.some((g) => k >= g.start && k < g.end);
+  let lineStart = 0;
+  for (const line of text.split("\n")) {
+    const [from, to] = lineWords(line, lineStart);
+    lineStart += line.length + 1;
+    const tops = new Map<number, InlineLeaf[]>();
+    for (const l of inlineLeaves(text.slice(from, to)) ?? [])
+      tops.set(l.top, [...(tops.get(l.top) ?? []), l]);
+    for (const ls of tops.values()) {
+      const top = ls[0]!;
+      if (top.topType === "text") continue;
+      let any = false;
+      let left = false;
+      for (const l of ls)
+        for (let k = from + l.start; k < from + l.end; k++)
+          if (removed(k)) any = true;
+          else if (!/\s/.test(text[k]!)) left = true;
+      if (any && !left) del.push([from + top.topStart, from + top.topEnd]);
+    }
+  }
+  del.sort((x, y) => x[0] - y[0]);
+  let out = "";
+  let at = 0;
+  let cut = false;
+  const write = (end: number) => {
+    let k = at;
+    if (cut) {
+      cut = false;
+      if (/[ \t]$/.test(out) || !out || OPEN.test(out)) while (k < end && /[ \t]/.test(text[k]!)) k++;
+      if (k >= end || text[k] === "\n" || CLOSE.test(text.slice(k, end))) out = out.replace(/[ \t]+$/, "");
+    }
+    out += text.slice(k, end);
+  };
+  for (const [a, b] of del) {
+    if (a > at) write(a);
+    if (b > at) {
+      at = b;
+      cut = true;
+    }
+  }
+  write(text.length);
+  return out;
 }
 
 /**

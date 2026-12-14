@@ -67,6 +67,7 @@ import {
   previewOf,
   renderReport,
   reportSourceKey,
+  withoutMarkers,
   writtenMarkers,
   type ReportCitation,
   type ReportSource,
@@ -1838,22 +1839,19 @@ export function pickNotes(s: JobState, max: number): ResearchNote[] {
 
 /**
  * The report's "요약" section without its citation markers — only the markers the report itself reads as such
- * (`writtenMarkers`: a `[1]` in code or a link stays, #242), each with the spaces right before it (`늘었다 [1].` →
- * `늘었다.`). The card message's preview is cut from it (`previewOf`).
+ * (`writtenMarkers`: a `[1]` in code or a link stays, #242), taken out as `withoutMarkers` does (`늘었다 [1].` →
+ * `늘었다.`, `**[1]**` gone whole). The card message's preview is cut from it (`previewOf`).
  */
 export function summaryOf(body: string): string {
   // The heading may keep a verified marker (`## 요약[1]`).
   const m = /(?:^|\n)##\s*요약(?:\s*\[\d{1,3}\])*[ \t]*\n([\s\S]*?)(?=\n##\s|$)/.exec(body);
   if (!m) return "";
   const end = m.index + m[0].length;
-  let at = end - m[1]!.length;
-  let out = "";
-  for (const k of [...writtenMarkers(body)].sort((a, b) => a.start - b.start)) {
-    if (k.start < at || k.end > end) continue;
-    out += body.slice(at, k.start).replace(/[ \t]+$/, "");
-    at = k.end;
-  }
-  return (out + body.slice(at, end)).trim();
+  const start = end - m[1]!.length;
+  const gone = writtenMarkers(body)
+    .filter((k) => k.start >= start && k.end <= end)
+    .map((k) => ({ start: k.start - start, end: k.end - start }));
+  return withoutMarkers(body.slice(start, end), gone).trim();
 }
 
 /** The conversation answers with Claude (or has no settings yet: Claude is the service default). */

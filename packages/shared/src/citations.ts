@@ -622,10 +622,12 @@ export type CitationMarker = TextRange & { n: number };
  * pieces in order — each text node (and each inline code or math span, whole; an image's description) with its source
  * range, and the top-level inline node it belongs to (a text of its own, or a link, emphasis, strong, strikethrough,
  * image …). A link's address is never a shown piece. Undefined when the line is not one paragraph (it reads as a list, a quote …).
+ * `type`: what the piece itself is — a code or math span's range holds its fences (#242: what it shows is between them).
  */
 export type InlineLeaf = {
   start: number;
   end: number;
+  type: "text" | "inlineCode" | "inlineMath" | "image";
   top: number;
   topType: string;
   topStart: number;
@@ -649,6 +651,7 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
           out.push({
             start: at,
             end: at + n.alt.length,
+            type: "image",
             top: i,
             topType: top.type,
             topStart: ts,
@@ -660,7 +663,7 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
         const s0 = startOf(n);
         const e0 = endOf(n);
         if (s0 !== undefined && e0 !== undefined)
-          out.push({ start: s0, end: e0, top: i, topType: top.type, topStart: ts, topEnd: te });
+          out.push({ start: s0, end: e0, type: n.type, top: i, topType: top.type, topStart: ts, topEnd: te });
         return;
       }
       if ("children" in n) for (const c of n.children) walk(c as Nodes);

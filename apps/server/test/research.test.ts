@@ -3652,6 +3652,21 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(100)}.\n\n${MORE}`);
     await clean(c, [A, B]);
   }, 20_000); // Three research runs end to end: over the default under a heavy machine load.
+
+  it("C2·C6 · review round 1's counterexamples A–C, as stored: code at a sentence end, a marker-only emphasis, a sub-heading", async () => {
+    let summary = "";
+    const t = await start({ script: writing(() => summary) });
+    const long = `${"나".repeat(1494)}[c].`;
+    summary = `결과는[c] \`완료.\` ${long}`;
+    const a = await done(t);
+    expect(a.text).toBe(`${a.head}\n\n${LEAD}\n\n결과는 \`완료.\`\n\n${MORE}`);
+    summary = `수출이 늘었다 **[c]**. ${long}`;
+    const b = await done(t);
+    expect(b.text).toBe(`${b.head}\n\n${LEAD}\n\n수출이 늘었다.\n\n${MORE}`);
+    summary = `${"가".repeat(1479)}[c].\n\n### 수출이 늘었다[c]. 수입도 계속해서 늘었다[c].\n\n본문은 이어져요[c].`;
+    const c = await done(t);
+    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(1479)}.\n\n### 수출이 늘었다.\n\n${MORE}`);
+  }, 20_000); // Three research runs end to end.
 });
 
 describe("#243: an owner's action that cannot be saved is refused, nothing changed", () => {
@@ -3694,10 +3709,11 @@ describe("#243: an owner's action that cannot be saved is refused, nothing chang
   });
 
   it("C7 · while planning too: refused, still planning — and the plan arrives", async () => {
+    const logs = logCapture();
     const script = scripted((x) =>
       x.startsWith(TURN_MARK.plan) ? [{ gate: "c7-plan" }, ...(researchSteps(x) ?? [])] : undefined,
     );
-    const t = await start({ script });
+    const t = await start({ script, logStream: logs.stream });
     const { job } = await begin(t);
     await until(() => t.counting.turns.some((x) => x.startsWith(TURN_MARK.plan)), "the plan step");
     const before = t.app.research!.get(job.id)!;
@@ -3712,6 +3728,29 @@ describe("#243: an owner's action that cannot be saved is refused, nothing chang
     releaseGate("c7-plan");
     await statusIs(t.app, job.id, "awaiting_approval");
     expect(failedNotices(t)).toBe(0);
+    expect(logs.lines.filter((l) => l.msg === "research.stopped")).toHaveLength(0);
+  });
+
+  it("C7 · while planning, once the database writes again, the next stop is saved: 200, one notice", async () => {
+    const logs = logCapture();
+    const script = scripted((x) =>
+      x.startsWith(TURN_MARK.plan) ? [{ gate: "c7-plan-again" }, ...(researchSteps(x) ?? [])] : undefined,
+    );
+    const t = await start({ script, logStream: logs.stream });
+    const { job } = await begin(t);
+    await until(() => t.counting.turns.some((x) => x.startsWith(TURN_MARK.plan)), "the plan step");
+    const f = failingWrites();
+    f.on = true;
+    expect((await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`)).statusCode).toBe(409);
+    f.on = false;
+    expect(t.app.research!.get(job.id)!.status).toBe("planning");
+    const ok = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`);
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ResearchJob.parse(ok.json()).status).toBe("stopped");
+    await t.app.research!.idle();
+    expect(t.app.research!.get(job.id)!.status).toBe("stopped");
+    expect(failedNotices(t)).toBe(1);
+    expect(logs.lines.filter((l) => l.msg === "research.stopped")).toHaveLength(1);
   });
 
   it("C7 · once the database writes again, the next stop of the still running job is saved: 200, one notice", async () => {
@@ -3763,7 +3802,15 @@ describe("#243: an owner's action that cannot be saved is refused, nothing chang
   });
 
   it("C9 · a late stop and a late answer are refused with nothing changed", async () => {
-    const t = await start({ script: holding("c9-run") });
+    // The sub-researchers wait at c9-run; the plan made with the answer waits at c9-plan (the job held in planning).
+    const script = scripted((x) =>
+      x.startsWith(TURN_MARK.subagent) && !x.includes(RETRY_MARK)
+        ? [{ gate: "c9-run" }, ...(researchSteps(x) ?? [])]
+        : x.startsWith(TURN_MARK.plan) && x.includes("사용자의 답:")
+          ? [{ gate: "c9-plan" }, ...(researchSteps(x) ?? [])]
+          : undefined,
+    );
+    const t = await start({ script });
     const job = await running(t);
     expect((await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`)).statusCode).toBe(200);
     const stopped = t.app.research!.get(job.id)!;
@@ -3778,12 +3825,21 @@ describe("#243: an owner's action that cannot be saved is refused, nothing chang
       answer: "2026년 10월",
     });
     expect(first.statusCode, first.body).toBe(200);
+    await until(
+      () =>
+        t.counting.turns.some((x) => x.startsWith(TURN_MARK.plan) && x.includes("사용자의 답: 2026년 10월")),
+      "the plan turn with the answer",
+    );
+    const planning = t.app.research!.get(q.job.id)!;
+    expect([planning.status, planning.clarifyAnswer]).toEqual(["planning", "2026년 10월"]);
     const second = await t.api(t.f.cookies.owner, "POST", `/api/research/${q.job.id}/clarify`, {
       answer: "2025년",
     });
     expect(second.statusCode).toBe(409);
     expect(second.json()).toEqual({ error: "research_state" });
-    expect(t.app.research!.get(q.job.id)!.clarifyAnswer).toBe("2026년 10월");
+    expect(t.app.research!.get(q.job.id)).toEqual(planning);
+    releaseGate("c9-plan");
+    await statusIs(t.app, q.job.id, "awaiting_approval");
   }, 15_000); // Two research jobs in a row.
 
   it("C9 · an approval that cannot be saved: 409 and the whole job as it was; then approved", async () => {

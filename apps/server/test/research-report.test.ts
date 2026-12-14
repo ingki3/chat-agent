@@ -1139,12 +1139,30 @@ describe("the card's summary preview (#242): whole sentences within the limit", 
     expect(previewOf("[가나. 다라.](https://example.org/b) 마바.", 12)).toEqual({ text: "", cut: true });
   });
 
-  it("C6 · a sentence end inside code is no place to end", () => {
-    expect(previewOf("값은 `끝.`이에요. 다음 문장이에요.", 13)).toEqual({
-      text: "값은 `끝.`이에요.",
+  it("C6 · code: a sentence ending with a code span ends after its closing backtick; a period inside it is no place to end", () => {
+    // Review round 1 (A): the code's last character ends the sentence.
+    expect(previewOf(`결과는 \`완료.\` ${sentence(1495, "나")}`, L)).toEqual({
+      text: "결과는 `완료.`",
       cut: true,
     });
-    expect(previewOf("값은 `끝.`이에요. 다음 문장이에요.", 10)).toEqual({ text: "", cut: true });
+    // A period in the middle of the code: the sentence goes on to 이에요.
+    expect(previewOf("값은 `끝. 다음`이에요. 다음 문장이에요.", 12)).toEqual({ text: "", cut: true });
+    expect(previewOf("값은 `끝. 다음`이에요. 다음 문장이에요.", 15)).toEqual({
+      text: "값은 `끝. 다음`이에요.",
+      cut: true,
+    });
+    // The shared sentence rule (`sentenceSpans`): a period with words right after it still ends a sentence
+    // (`유리해요.2027년`) — here at the code's last character, so after its closing backtick.
+    expect(previewOf("값은 `끝.`이에요. 다음 문장이에요.", 10)).toEqual({ text: "값은 `끝.`", cut: true });
+  });
+
+  it("C6 · a sub-heading's words are read sentence by sentence, as the report's cleanup reads them", () => {
+    // Review round 1 (C): the heading's first sentence fits, its second does not.
+    const para = sentence(1480);
+    expect(previewOf(`${para}\n\n### 수출이 늘었다. 수입도 계속해서 늘었다.\n\n본문이에요.`, L)).toEqual({
+      text: `${para}\n\n### 수출이 늘었다.`,
+      cut: true,
+    });
   });
 
   it("C6 · emphasis over two lines is read as the whole summary reads it", () => {
@@ -1159,5 +1177,30 @@ describe("the card's summary preview (#242): whole sentences within the limit", 
         "## 요약[1]\n\n값은 `a[1]`이에요[1]. [표[2]](https://example.org/t) 참고 [2].\n\n## 다음\n\n본문[3].",
       ),
     ).toBe("값은 `a[1]`이에요. [표[2]](https://example.org/t) 참고.");
+  });
+
+  it("C6 · emphasis that held only a marker goes whole — no `****`; with words left it stays", () => {
+    // Review round 1 (B).
+    expect(
+      summaryOf(
+        "## 요약\n\n수출이 늘었다 **[1]**. 가 *[1]*. 나 ~~[2]~~. 다 **늘었다[1]**.\n\n## 다음\n\n본문[3].",
+      ),
+    ).toBe("수출이 늘었다. 가. 나. 다 **늘었다**.");
+  });
+
+  it("C2·C6 · review round 1's counterexamples A–C through the report's own cleanup", () => {
+    const cites = new Map([cite(1)]);
+    const preview = (summary: string) =>
+      previewOf(summaryOf(cleanReport(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`, cites).body), L);
+    const long = `${"나".repeat(1494)}[1].`;
+    expect(preview(`결과는[1] \`완료.\` ${long}`)).toEqual({ text: "결과는 `완료.`", cut: true });
+    expect(preview(`수출이 늘었다 **[1]**. ${long}`)).toEqual({ text: "수출이 늘었다.", cut: true });
+    const para = `${"가".repeat(1479)}[1].`;
+    expect(
+      preview(`${para}\n\n### 수출이 늘었다[1]. 수입도 계속해서 늘었다[1].\n\n본문은 이어져요[1].`),
+    ).toEqual({
+      text: `${"가".repeat(1479)}.\n\n### 수출이 늘었다.`,
+      cut: true,
+    });
   });
 });
