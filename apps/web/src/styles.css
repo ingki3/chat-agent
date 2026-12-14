@@ -667,7 +667,8 @@ h2 {
   font-size: 16px;
   box-shadow: var(--shadow);
 }
-/* A drop on a screen without a composer (#361): said at the top for a few seconds. */
+/* A drop on a screen without a composer (#361): said at the top for a few seconds — over the top bar on a narrow
+   screen, so it never takes a click meant for what is under it. */
 .drop-notice.notice {
   position: fixed;
   top: 12px;
@@ -677,6 +678,7 @@ h2 {
   margin: 0;
   max-width: calc(100% - 32px);
   box-shadow: var(--shadow);
+  pointer-events: none;
 }
 .msg.user .files {
   justify-content: flex-end;
