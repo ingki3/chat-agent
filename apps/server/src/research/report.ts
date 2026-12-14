@@ -5,6 +5,8 @@ import {
   plainTextRanges,
   sentenceSpans,
   type CitationMarker,
+  type CitationUnit,
+  type TextRange,
 } from "@agentlee/shared";
 import { markdownHtml } from "../artifacts/markdown.js";
 import { urlKey } from "../references/collect.js";
@@ -164,16 +166,26 @@ function lineSentences(
 // eslint-disable-next-line no-control-regex -- a NUL can never be in the cleaned text (it is stripped first)
 const HELD = /\u0000(\d{1,3})\u0000/g;
 
+/**
+ * The citation markers written in `text` as the report reads them: in the parser's plain text only — never a link's
+ * label or address, an autolink, or code (#211 review 3). The report's cleanup keeps or drops these; the card's summary
+ * takes out these and only these (#242: a `[1]` in code or a link stays).
+ */
+export function writtenMarkers(
+  text: string,
+  // The units as before #265 (R4): a report is not drawn with charts or callouts, its cleanup must not change.
+  units: readonly CitationUnit[] = citationUnits(text, [0], new Set(), { visual: false }),
+): CitationMarker[] {
+  const plain = plainTextRanges(text);
+  return citationMarkers(text, units).filter((m) => plain.some((r) => m.start >= r.start && m.end <= r.end));
+}
+
 export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitation>): CleanResult {
   // eslint-disable-next-line no-control-regex -- NUL marks the held markers below: never one of the writer's own
   const src = text.replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
   // The units as before #265 (R4): a report is not drawn with charts or callouts, its cleanup must not change.
   const units = citationUnits(src, [0], new Set(), { visual: false });
-  // Written markers only: inside the parser's plain text — never a link's label or address, an autolink, or code.
-  const plain = plainTextRanges(src);
-  const markers = citationMarkers(src, units).filter((m) =>
-    plain.some((r) => m.start >= r.start && m.end <= r.end),
-  );
+  const markers = writtenMarkers(src, units);
   const isMarker = (start: number, end: number) => markers.some((m) => m.start === start && m.end === end);
   const ok = (m: CitationMarker) => cites.get(m.n)?.verified === true;
   let removed = 0;
@@ -362,6 +374,80 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
 // Markers side by side, or apart by spaces only (`[1] [3]`), are one run — as the chat's chips read them.
 // eslint-disable-next-line no-control-regex -- see HELD
 const HELD_RUN = /\u0000\d{1,3}\u0000(?:[ \t]*\u0000\d{1,3}\u0000)*/g;
+
+/**
+ * The card message's preview of the report's "요약" (#242): its first whole sentences that fit in `limit` characters
+ * (code points of the markdown as written) — `cut` when a sentence was left out (the message then says where the rest
+ * is). It ends only where a sentence ends outside emphasis, a link and code (`summaryEnds`), and only where the text up
+ * to there reads as it does in the whole summary (`readsAsIn`): never a mark left open, never a word added — the
+ * preview is the summary's own beginning. None fits (the first sentence is longer than `limit`): no preview, `cut`.
+ */
+export function previewOf(summary: string, limit: number): { text: string; cut: boolean } {
+  const all = summary.trim();
+  if (Array.from(all).length <= limit) return { text: all, cut: false };
+  const plain = plainTextRanges(all);
+  const ends = summaryEnds(all);
+  for (let i = ends.length - 1; i >= 0; i--) {
+    const text = all.slice(0, ends[i]).trimEnd();
+    if (text && Array.from(text).length <= limit && readsAsIn(plain, text)) return { text, cut: true };
+  }
+  return { text: "", cut: true };
+}
+
+/**
+ * Where a summary may end (#242), in order: after each sentence of each line, the line read as the report's cleanup
+ * reads it — its list or quote marker and leading label apart (`LINE_PREFIX`), its shown words by the parser
+ * (`inlineLeaves`), its sentences by `sentenceSpans` on those words. A sentence whose last shown character is plain
+ * text ends right after it; one whose last character is the last shown one of a link, emphasis, code … ends after that
+ * node, its closing mark or address included (the next sentence may follow at once: `[끝.](https://…)다음`); one
+ * that ends inside such a node — the node goes on into the next sentence — is no place to end. A line the parser does
+ * not read as one paragraph (a heading) ends only where it ends.
+ */
+function summaryEnds(src: string): number[] {
+  const out = new Set<number>();
+  let lineStart = 0;
+  for (const line of src.split("\n")) {
+    const from = lineStart + LINE_PREFIX.exec(line)![0].length;
+    const to = lineStart + line.length;
+    lineStart = to + 1;
+    if (!src.slice(from, to).trim()) continue;
+    const leaves = inlineLeaves(src.slice(from, to));
+    if (!leaves?.length) {
+      out.add(to);
+      continue;
+    }
+    let shown = "";
+    const map = leaves.map((l) => {
+      const m = { at: shown.length, l };
+      shown += src.slice(from + l.start, from + l.end);
+      return m;
+    });
+    for (const s of sentenceSpans(shown)) {
+      // The piece holding the sentence's last shown character, and the place right after that character.
+      const k = map.findLastIndex((m) => m.at < s.end);
+      const { at, l } = map[k]!;
+      const end = from + l.start + (s.end - at);
+      if (l.topType === "text") out.add(end);
+      else if (end === from + l.end && map.slice(k + 1).every((m) => m.l.top !== l.top))
+        out.add(from + l.topEnd);
+    }
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+/**
+ * Whether `text`, the beginning of a summary whose plain text pieces are `plain`, reads as it does there (#242): its
+ * own pieces are those of the summary up to where it ends. Ended inside emphasis, a link or code that its line alone
+ * did not show as one (emphasis over two lines), a mark left open would read as text there.
+ */
+function readsAsIn(plain: readonly TextRange[], text: string): boolean {
+  const pieces = (rs: readonly TextRange[]) =>
+    rs.flatMap((r) => {
+      const end = Math.min(r.end, text.length);
+      return r.start < end ? [`${r.start}-${end}`] : [];
+    });
+  return pieces(plain).join() === pieces(plainTextRanges(text)).join();
+}
 
 /**
  * One report source (#233), the same for the writer's report and the fallback: a file by its id; a page by its

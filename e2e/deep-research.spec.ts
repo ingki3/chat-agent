@@ -9,7 +9,13 @@ import { csrf, newConversation, newMember, signIn } from "./helpers.js";
  * its own (one job at a time per account; desktop and mobile run in parallel).
  */
 
-async function openResearch(page: Page, baseURL: string, label: string, text: string) {
+async function openResearch(
+  page: Page,
+  baseURL: string,
+  label: string,
+  text: string,
+  status: "awaiting_approval" | "clarifying" = "awaiting_approval",
+) {
   const who = await newMember(page.context().browser()!, baseURL, label);
   await signIn(page, baseURL, who);
   const conv = await newConversation(page.request, baseURL, "깊이 조사");
@@ -17,9 +23,25 @@ async function openResearch(page: Page, baseURL: string, label: string, text: st
   await page.getByLabel("메시지 입력").fill(text);
   await page.getByTestId("research-start").click();
   const card = page.getByTestId("research-card");
-  await expect(card).toHaveAttribute("data-status", "awaiting_approval", { timeout: 15_000 });
+  await expect(card).toHaveAttribute("data-status", status, { timeout: 15_000 });
   return card;
 }
+
+/** The card's reads of its job (`GET /api/research/:id`), apart from its progress stream (`…/events`). */
+function jobReads(page: Page): () => number {
+  let n = 0;
+  page.on("request", (r) => {
+    if (r.method() === "GET" && /^\/api\/research\/[^/]+$/.test(new URL(r.url()).pathname)) n++;
+  });
+  return () => n;
+}
+
+const REFUSED = {
+  status: 409,
+  contentType: "application/json",
+  body: JSON.stringify({ error: "research_state" }),
+};
+const STATE_TEXT = "이 깊이 조사는 지금 그렇게 할 수 없어요. 화면을 새로 고쳐 보세요.";
 
 test("plan card: edit and approve, live progress, then the verified report", async ({ page, baseURL }) => {
   const card = await openResearch(page, baseURL!, "research", "느린 조사: 10월 반도체 수출을 깊이 조사해 줘");
@@ -77,6 +99,62 @@ test("plan card: cancel, and 중지 while it runs", async ({ page, baseURL }) =>
   await second.getByTestId("research-stop").click();
   await expect(second).toHaveAttribute("data-status", "stopped");
   await expect(second.getByTestId("research-ended")).toHaveText("중지했어요");
+});
+
+test("중지 refused (409): the card reads the job again and says so; stopped meanwhile, it shows that", async ({
+  page,
+  baseURL,
+}) => {
+  const card = await openResearch(page, baseURL!, "research-409-stop", "아주 느린 조사: 반도체 수출 증가율");
+  await card.getByTestId("research-approve").click();
+  await expect(card.getByTestId("research-stop")).toBeVisible();
+  const reads = jobReads(page);
+  const stopUrl = /\/api\/research\/[^/]+\/stop$/;
+
+  // Refused, nothing changed: read again (not from the stream), the reason beside the button, which works again.
+  await page.route(stopUrl, (route) => route.fulfill(REFUSED));
+  const before = reads();
+  await card.getByTestId("research-stop").click();
+  await expect(card.getByRole("alert")).toHaveText(STATE_TEXT);
+  await expect.poll(reads).toBeGreaterThan(before);
+  await expect(card).toHaveAttribute("data-status", /researching|writing/);
+  await expect(card.getByTestId("research-stop")).toBeEnabled();
+
+  // Stopped on the server, the card told 409 (another tab's stop, an answer lost): read again, it says 중지했어요.
+  await page.unroute(stopUrl);
+  await page.route(stopUrl, async (route) => {
+    await route.fetch();
+    await route.fulfill(REFUSED);
+  });
+  const again = reads();
+  await card.getByTestId("research-stop").click();
+  await expect.poll(reads).toBeGreaterThan(again);
+  await expect(card).toHaveAttribute("data-status", "stopped");
+  await expect(card.getByTestId("research-ended")).toHaveText("중지했어요");
+  await expect(card.getByRole("alert")).toHaveCount(0);
+});
+
+test("답하기 refused (409): the card reads the job again, says so and keeps the answer", async ({
+  page,
+  baseURL,
+}) => {
+  const card = await openResearch(page, baseURL!, "research-409-clarify", "모호한 질문이에요", "clarifying");
+  const reads = jobReads(page);
+  const clarifyUrl = /\/api\/research\/[^/]+\/clarify$/;
+  await page.route(clarifyUrl, (route) => route.fulfill(REFUSED));
+  const box = card.getByRole("textbox", { name: "확인 질문에 답하기" });
+  await box.fill("2026년 10월");
+  const before = reads();
+  await card.getByRole("button", { name: "답하기" }).click();
+  await expect(card.getByRole("alert")).toHaveText(STATE_TEXT);
+  await expect.poll(reads).toBeGreaterThan(before);
+  await expect(card).toHaveAttribute("data-status", "clarifying");
+  await expect(box).toHaveValue("2026년 10월");
+
+  // Sent again with nothing in the way: the plan comes with the answer.
+  await page.unroute(clarifyUrl);
+  await card.getByRole("button", { name: "답하기" }).click();
+  await expect(card).toHaveAttribute("data-status", "awaiting_approval", { timeout: 15_000 });
 });
 
 test("a new chat can start with 깊이 조사: the conversation is made, the plan card waits", async ({

@@ -64,8 +64,10 @@ import {
   codeSpan,
   oneLine,
   groupSources,
+  previewOf,
   renderReport,
   reportSourceKey,
+  writtenMarkers,
   type ReportCitation,
   type ReportSource,
 } from "./report.js";
@@ -178,6 +180,9 @@ export const RESEARCH_FAILURE_TEXT: Record<ResearchErrorCode | "stopped", string
   runtime_policy: "런타임이 허용되지 않은 도구를 쓰려고 해서 멈췄어요",
   stopped: "중지했어요",
 };
+
+/** The card message's line under a summary preview that left sentences out (#242): the report card is right below. */
+export const SUMMARY_MORE_TEXT = "요약 전체는 아래 보고서에서 볼 수 있어요.";
 
 type Live = {
   conversationId: string;
@@ -403,7 +408,8 @@ export class ResearchEngine {
     if (row.status !== "clarifying") throw new ResearchError("research_state", 409);
     this.stillClaude(row);
     if (this.busy(userId)) throw new ResearchError("research_busy", 409);
-    this.save(id, { status: "planning", clarifyAnswer: answer }, ["clarifying"]);
+    // Planning starts only once the answer is saved (#243).
+    this.saveOwned(id, { status: "planning", clarifyAnswer: answer }, ["clarifying"]);
     this.kick(id);
     return this.get(id)!;
   }
@@ -447,7 +453,7 @@ export class ResearchEngine {
         dropped: 0,
       })),
     };
-    const ok = this.save(
+    this.saveOwned(
       id,
       {
         status: "researching",
@@ -458,7 +464,6 @@ export class ResearchEngine {
       },
       ["awaiting_approval"],
     );
-    if (!ok) throw new ResearchError("research_state", 409);
     logEvent(this.deps.log, "info", "research.approved", {
       userId,
       researchId: id,
@@ -474,25 +479,26 @@ export class ResearchEngine {
     if (!["planning", "clarifying", "awaiting_approval"].includes(row.status))
       throw new ResearchError("research_state", 409);
     // Its steps stop only once the cancel is saved; a cancel that could not be saved is refused and the job goes on.
-    const ok = this.save(id, { status: "cancelled", endedAt: this.clock.now() }, [
+    this.saveOwned(id, { status: "cancelled", endedAt: this.clock.now() }, [
       "planning",
       "clarifying",
       "awaiting_approval",
     ]);
-    if (!ok) throw new ResearchError("research_state", 409);
     this.live.get(id)?.abort.abort();
     return this.get(id)!;
   }
 
-  /** 중지 while it runs: every step stops, the job ends as stopped (research_failed notification). */
+  /**
+   * 중지 while it runs: every step stops, the job ends as stopped (research_failed notification) — once that is saved
+   * (#243); a stop that could not be saved is refused and the job goes on.
+   */
   stop(id: string, userId: string): ResearchJobRow {
     const row = this.owned(id, userId);
     if (!ACTIVE.includes(row.status)) throw new ResearchError("research_state", 409);
-    if (this.save(id, { status: "stopped", endedAt: this.clock.now() }, ACTIVE)) {
-      this.live.get(id)?.abort.abort();
-      logEvent(this.deps.log, "info", "research.stopped", { userId, researchId: id });
-      this.notifyFailed(this.get(id)!, "stopped");
-    }
+    this.saveOwned(id, { status: "stopped", endedAt: this.clock.now() }, ACTIVE);
+    this.live.get(id)?.abort.abort();
+    logEvent(this.deps.log, "info", "research.stopped", { userId, researchId: id });
+    this.notifyFailed(this.get(id)!, "stopped");
     return this.get(id)!;
   }
 
@@ -539,6 +545,14 @@ export class ResearchEngine {
     if (!row) throw new ResearchError("forbidden", 404);
     if (row.ownerId !== userId) throw new ResearchError("forbidden", 403);
     return row;
+  }
+
+  /**
+   * An owner's action (승인, 취소, 중지, 확인 답 — #232, #243): saved, or refused as `research_state` (409) with nothing
+   * changed — never answered as done. Its effects (steps stopped, the next step started, the notice) come after.
+   */
+  private saveOwned(id: string, patch: JobPatch, from: readonly ResearchStatus[]): void {
+    if (!this.save(id, patch, from)) throw new ResearchError("research_state", 409);
   }
 
   /**
@@ -1526,10 +1540,14 @@ export class ResearchEngine {
       unanswered,
       questions: state.questions.length,
     });
-    const summary = summaryOf(r.body);
+    // #242: the summary as the card shows it — the body masked through the known secrets, the section's markers out,
+    // the section masked whole again (a value its markers stood inside is whole only now: `A[1]. B[1].`), and only
+    // then cut: never a piece of a known value at the cut.
+    const preview = previewOf(scrubKnown(summaryOf(scrubKnown(r.body))), this.limits.summaryChars);
     const text = [
       `**깊이 조사 보고서**를 만들었어요 — 하위 질문 ${state.questions.length}개, 보고서에 인용한 출처 ${r.sources.length}개, 확인하지 못해 뺀 문장 ${r.removed}개.${state.timedOut ? " 시간 상한(30분)으로 일부만 조사했어요." : ""}`,
-      ...(summary ? [`보고서 요약 (출처는 보고서에 있어요):\n\n${summary}`] : []),
+      ...(preview.text ? [`보고서 요약 (출처는 보고서에 있어요):\n\n${preview.text}`] : []),
+      ...(preview.cut ? [SUMMARY_MORE_TEXT] : []),
     ].join("\n\n");
     state.stage = "end";
     const runId = `research:${row.id}`;
@@ -1818,13 +1836,24 @@ export function pickNotes(s: JobState, max: number): ResearchNote[] {
   return out;
 }
 
-/** The report's "요약" section without its markers (the chat message's preview), bounded. */
+/**
+ * The report's "요약" section without its citation markers — only the markers the report itself reads as such
+ * (`writtenMarkers`: a `[1]` in code or a link stays, #242), each with the spaces right before it (`늘었다 [1].` →
+ * `늘었다.`). The card message's preview is cut from it (`previewOf`).
+ */
 export function summaryOf(body: string): string {
   // The heading may keep a verified marker (`## 요약[1]`).
   const m = /(?:^|\n)##\s*요약(?:\s*\[\d{1,3}\])*[ \t]*\n([\s\S]*?)(?=\n##\s|$)/.exec(body);
-  const text = (m?.[1] ?? "").replace(/\s*\[\d{1,3}\]/g, "").trim();
-  const chars = Array.from(text);
-  return chars.length > 700 ? `${chars.slice(0, 699).join("")}…` : text;
+  if (!m) return "";
+  const end = m.index + m[0].length;
+  let at = end - m[1]!.length;
+  let out = "";
+  for (const k of [...writtenMarkers(body)].sort((a, b) => a.start - b.start)) {
+    if (k.start < at || k.end > end) continue;
+    out += body.slice(at, k.start).replace(/[ \t]+$/, "");
+    at = k.end;
+  }
+  return (out + body.slice(at, end)).trim();
 }
 
 /** The conversation answers with Claude (or has no settings yet: Claude is the service default). */

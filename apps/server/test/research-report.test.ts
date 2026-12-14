@@ -15,9 +15,11 @@ import {
   stepPrompt,
   writerTurn,
 } from "../src/research/prompts.js";
+import { RESEARCH_LIMITS } from "@agentlee/shared";
 import {
   cleanReport,
   isTopicLabel,
+  previewOf,
   renderReport,
   reportSourceKey,
   groupSources,
@@ -1068,5 +1070,94 @@ describe("cleanReport: the review corpus (#212)", () => {
     const cites = new Map([cite(1), cite(2)]);
     expect(REVIEW_CORPUS).toHaveLength(23);
     expect(REVIEW_CORPUS.map((input) => ({ input, ...cleanReport(input, cites) }))).toMatchSnapshot();
+  });
+});
+
+/** A sentence of `n` characters (code points): `n - 1` of `ch`, then a period. */
+const sentence = (n: number, ch = "가") => `${ch.repeat(n - 1)}.`;
+
+describe("the card's summary preview (#242): whole sentences within the limit", () => {
+  const L = RESEARCH_LIMITS.summaryChars;
+
+  it("C1 · a summary within the limit is kept as it is — 1,500 characters exactly, counted in code points", () => {
+    expect(L).toBe(1500);
+    const short = "10월 반도체 수출은 크게 늘었어요. 증가율은 자료마다 달라요.";
+    expect(previewOf(short, L)).toEqual({ text: short, cut: false });
+    const full = [sentence(150), ...Array.from({ length: 9 }, () => sentence(149, "나"))].join(" ");
+    expect(Array.from(full)).toHaveLength(1500);
+    expect(previewOf(full, L)).toEqual({ text: full, cut: false });
+    // 1,500 characters of two UTF-16 units each still fit.
+    const wide = `${"😀".repeat(1499)}.`;
+    expect(previewOf(wide, L)).toEqual({ text: wide, cut: false });
+  });
+
+  it("C2 · 1,501 characters: the last sentence is left out — no `…`, the notice is due", () => {
+    const parts = [sentence(151), ...Array.from({ length: 9 }, () => sentence(149, "나"))];
+    expect(Array.from(parts.join(" "))).toHaveLength(1501);
+    expect(previewOf(parts.join(" "), L)).toEqual({ text: parts.slice(0, 9).join(" "), cut: true });
+  });
+
+  it("C2 · nine sentences of 2,100 characters: the first six (1,420), as a paragraph and as a list", () => {
+    const lengths = [236, 236, 236, 236, 236, 235, 189, 244, 244];
+    const parts = lengths.map((n, i) => sentence(n, "가나다라마바사아자"[i]));
+    expect(Array.from(parts.join(" "))).toHaveLength(2100);
+    expect(Array.from(parts.slice(0, 6).join(" "))).toHaveLength(1420);
+    expect(Array.from(parts.slice(0, 7).join(" "))).toHaveLength(1610);
+    expect(previewOf(parts.join(" "), L)).toEqual({ text: parts.slice(0, 6).join(" "), cut: true });
+    // The same as a list: line by line, each item a sentence.
+    const item = (p: string) => `- ${p}`;
+    expect(previewOf(parts.map(item).join("\n"), L)).toEqual({
+      text: parts.slice(0, 6).map(item).join("\n"),
+      cut: true,
+    });
+  });
+
+  it("C3 · a first sentence longer than the limit: no preview, only the notice", () => {
+    expect(previewOf(`${sentence(1600)} ${sentence(20, "나")}`, L)).toEqual({ text: "", cut: true });
+  });
+
+  it("C6 · emphasis over two sentences is no place to end: one sentence fewer, or the notice alone", () => {
+    // `가나.` ends inside the emphasis; the emphasis ends with `다라.`.
+    expect(previewOf("**가나. 다라.** 마바사.", 15)).toEqual({ text: "**가나. 다라.**", cut: true });
+    expect(previewOf("**가나. 다라.** 마바사.", 10)).toEqual({ text: "", cut: true });
+    expect(previewOf("가나. **다라. 마바.** 사아.", 12)).toEqual({ text: "가나.", cut: true });
+    expect(previewOf("가나. **다라. 마바.** 사아.", 18)).toEqual({
+      text: "가나. **다라. 마바.**",
+      cut: true,
+    });
+    // Emphasis that ends with its sentence ends after its closing mark.
+    expect(previewOf("**가나.** 다라.", 8)).toEqual({ text: "**가나.**", cut: true });
+  });
+
+  it("C6 · a link followed at once by the next sentence ends after its address", () => {
+    const link = "[끝.](https://example.org/a)";
+    expect(previewOf(`${link}다음 문장이에요. 셋째 문장이에요.`, Array.from(link).length + 3)).toEqual({
+      text: link,
+      cut: true,
+    });
+    // A sentence that ends inside a link's words goes on to the link's end.
+    expect(previewOf("[가나. 다라.](https://example.org/b) 마바.", 12)).toEqual({ text: "", cut: true });
+  });
+
+  it("C6 · a sentence end inside code is no place to end", () => {
+    expect(previewOf("값은 `끝.`이에요. 다음 문장이에요.", 13)).toEqual({
+      text: "값은 `끝.`이에요.",
+      cut: true,
+    });
+    expect(previewOf("값은 `끝.`이에요. 다음 문장이에요.", 10)).toEqual({ text: "", cut: true });
+  });
+
+  it("C6 · emphasis over two lines is read as the whole summary reads it", () => {
+    // The first line alone reads `**` as text; cut there, the mark would be left open.
+    expect(previewOf("**가나.\n다라.** 마바.", 6)).toEqual({ text: "", cut: true });
+    expect(previewOf("**가나.\n다라.** 마바.", 12)).toEqual({ text: "**가나.\n다라.**", cut: true });
+  });
+
+  it("C6 · takes out only the citation markers the report reads: a [1] in code or a link's words stays", () => {
+    expect(
+      summaryOf(
+        "## 요약[1]\n\n값은 `a[1]`이에요[1]. [표[2]](https://example.org/t) 참고 [2].\n\n## 다음\n\n본문[3].",
+      ),
+    ).toBe("값은 `a[1]`이에요. [표[2]](https://example.org/t) 참고.");
   });
 });

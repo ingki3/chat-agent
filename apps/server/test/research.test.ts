@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { CSRF_HEADER, ResearchJob, type MessagePart } from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
@@ -145,6 +146,8 @@ async function start(
     dataDir?: string;
     /** More fixture pages (#234), answered in-process like the citation fixtures (`finalUrl`: a redirect's target). */
     pages?: (FixturePage & { finalUrl?: string })[];
+    /** The app's log lines go here (`logCapture`). */
+    logStream?: NodeJS.WritableStream;
   } = {},
 ) {
   const db = o.db ?? createTestDb();
@@ -158,6 +161,7 @@ async function start(
     {
       db,
       logger: false,
+      ...(o.logStream ? { logStream: o.logStream } : {}),
       runtimes,
       runs: { flushMs: 0 },
       web: {
@@ -229,6 +233,36 @@ const sourcesOf = (db: Db, conversationId: string) =>
       n: number;
     }
   ).n;
+
+/** Every research write fails while `on` (the database refusing), the rest of the app as usual. */
+const failingWrites = () => {
+  const update = ResearchStore.prototype.update;
+  const f = { on: false, refused: 0 };
+  ResearchStore.prototype.update = function (this: ResearchStore, ...args: Parameters<typeof update>) {
+    if (f.on) {
+      f.refused++;
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    }
+    return update.apply(this, args);
+  };
+  closers.push(() => {
+    ResearchStore.prototype.update = update;
+  });
+  return f;
+};
+
+/** The app's log lines (JSON), for the events a test counts. */
+function logCapture() {
+  const lines: Record<string, unknown>[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      for (const l of String(chunk).split("\n").filter(Boolean))
+        lines.push(JSON.parse(l) as Record<string, unknown>);
+      cb();
+    },
+  });
+  return { lines, stream };
+}
 
 describe("깊이 조사: plan → approve → research → verified report", () => {
   it("shows the plan first, searches only after approval, and removes what does not verify", async () => {
@@ -571,6 +605,9 @@ describe("깊이 조사: the 30-minute cap, stop and restart", () => {
     expect(content).not.toMatch(/[\u2060\u200B-\u200D\uFEFF]/);
     expect(content).toContain("확인된 원문 구절을 하위 질문별로 그대로 정리했어요");
     expect(content).not.toContain("쓰는 중");
+    // C4 (#242): no 요약 section in the fallback — the card's message is its first line alone, no notice.
+    const card = t.app.conversations!.messageById(done.messageId)!.parts as MessagePart[];
+    expect((card[1] as { text: string }).text).toMatch(/^\*\*깊이 조사 보고서\*\*를 만들었어요 — [^\n]+$/);
   });
 
   it("stops at the owner's 중지: every step ends, research_failed says so", async () => {
@@ -3073,23 +3110,6 @@ describe("깊이 조사: live progress — activity, phase, last activity (#232)
     expect(now.version).toBe(old.version);
   });
 
-  /** Every research write fails while `on` (the database refusing), the rest of the app as usual. */
-  const failingWrites = () => {
-    const update = ResearchStore.prototype.update;
-    const f = { on: false, refused: 0 };
-    ResearchStore.prototype.update = function (this: ResearchStore, ...args: Parameters<typeof update>) {
-      if (f.on) {
-        f.refused++;
-        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-      }
-      return update.apply(this, args);
-    };
-    closers.push(() => {
-      ResearchStore.prototype.update = update;
-    });
-    return f;
-  };
-
   it("a subscriber that throws never stops the job", async () => {
     const t = await start();
     const { job } = await begin(t);
@@ -3487,5 +3507,300 @@ describe("#297: the card at the report's finalize, and the one refusal body (PR 
       [500, ""],
     ]);
     expect(t.db.$client.prepare("select count(*) as n from research_jobs").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("#242: the card's summary preview — whole sentences within 1,500 characters", () => {
+  const LEAD = "보고서 요약 (출처는 보고서에 있어요):";
+  const MORE = "요약 전체는 아래 보고서에서 볼 수 있어요.";
+  /** The writer's notes as its turn gives them (one JSON object per line). */
+  const notesOf = (x: string) =>
+    [...x.matchAll(/^\{"note".*\}$/gm)].map((m) => JSON.parse(m[0]) as { quote: string });
+  /**
+   * The writer's report: `summary()` as its 요약 — each `[c]` there its citation of the 142억 passage (verified, page
+   * A) — and one sentence under 증가율 that stays. Its own citations as the default writer makes them.
+   */
+  const writing = (summary: () => string) =>
+    scripted((x) => {
+      if (!x.startsWith(TURN_MARK.writer)) return undefined;
+      const steps = researchSteps(x)!;
+      const c = `[${notesOf(x).findIndex((n) => n.quote.includes("142억")) + 1}]`;
+      steps[steps.length - 1] = {
+        text: `## 요약\n\n${summary().replaceAll("[c]", c)}\n\n## 증가율\n\n가나다 신문은 32% 증가로 보도했어요${c}.`,
+      };
+      return steps;
+    });
+  /** A sentence of `n` characters once its marker is out: `n - 1` of `ch`, its citation, a period — and as shown. */
+  const cited = (n: number, ch: string) => `${ch.repeat(n - 1)}[c].`;
+  const shown = (n: number, ch: string) => `${ch.repeat(n - 1)}.`;
+  /** A job of the owner run to its report: the card message's text, the report, and where they are. */
+  const done = async (t: Awaited<ReturnType<typeof start>>) => {
+    const { conversationId, job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    const ok = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(ok.statusCode, ok.body).toBe(200);
+    const row = await statusIs(t.app, job.id, "done");
+    const result = JSON.parse(row.result!) as { artifactId: string; citations: number; removed: number };
+    const parts = t.app.conversations!.messageById(job.messageId)!.parts as MessagePart[];
+    return {
+      conversationId,
+      messageId: job.messageId,
+      head: `**깊이 조사 보고서**를 만들었어요 — 하위 질문 2개, 보고서에 인용한 출처 ${result.citations}개, 확인하지 못해 뺀 문장 ${result.removed}개.`,
+      text: (parts[1] as { text: string }).text,
+      content: t.app.artifacts!.version(result.artifactId, 1)!.content,
+    };
+  };
+  const CHARS = "가나다라마바사아자차";
+
+  it("C1 · 1,500 characters: the whole summary, no notice", async () => {
+    const lengths = [150, ...Array<number>(9).fill(149)];
+    const t = await start({ script: writing(() => lengths.map((n, i) => cited(n, CHARS[i]!)).join(" ")) });
+    const r = await done(t);
+    const summary = lengths.map((n, i) => shown(n, CHARS[i]!)).join(" ");
+    expect(Array.from(summary)).toHaveLength(1500);
+    expect(r.text).toBe(`${r.head}\n\n${LEAD}\n\n${summary}`);
+  });
+
+  it("C2 · 1,501 characters: the last sentence left out, then the notice", async () => {
+    const lengths = [151, ...Array<number>(9).fill(149)];
+    const t = await start({ script: writing(() => lengths.map((n, i) => cited(n, CHARS[i]!)).join(" ")) });
+    const r = await done(t);
+    const nine = lengths
+      .slice(0, 9)
+      .map((n, i) => shown(n, CHARS[i]!))
+      .join(" ");
+    expect(r.text).toBe(`${r.head}\n\n${LEAD}\n\n${nine}\n\n${MORE}`);
+  });
+
+  it("C2 · nine sentences of 2,100 characters: the first six in the message, all nine in the report", async () => {
+    const lengths = [236, 236, 236, 236, 236, 235, 189, 244, 244];
+    const t = await start({ script: writing(() => lengths.map((n, i) => cited(n, CHARS[i]!)).join(" ")) });
+    const r = await done(t);
+    const six = lengths
+      .slice(0, 6)
+      .map((n, i) => shown(n, CHARS[i]!))
+      .join(" ");
+    expect(Array.from(six)).toHaveLength(1420);
+    expect(r.text).toBe(`${r.head}\n\n${LEAD}\n\n${six}\n\n${MORE}`);
+    for (const [i, n] of lengths.entries()) expect(r.content).toContain(`${CHARS[i]!.repeat(n - 1)}[1].`);
+  });
+
+  it("C3 · a first sentence longer than 1,500: the notice alone", async () => {
+    const t = await start({ script: writing(() => `${cited(1600, "가")} ${cited(20, "나")}`) });
+    const r = await done(t);
+    expect(r.text).toBe(`${r.head}\n\n${MORE}`);
+  });
+
+  it("C4 · the summary's sentences all removed: no preview, no notice — and the report as it always was", async () => {
+    const t = await start({
+      script: writing(() => "요약 문장에는 인용이 없어요."),
+      clock: new ManualClock(),
+    });
+    const r = await done(t);
+    expect(r.text).toBe(r.head);
+    const [P] = FIXTURE_PAGES as [FixturePage];
+    expect(r.content).toBe(
+      [
+        "# `10월 반도체 수출 조사`",
+        "> 깊이 조사 보고서 · 2026-11-19 · 하위 질문 2개 · 보고서에 인용한 출처 1개",
+        "## 증가율\n\n가나다 신문은 32% 증가로 보도했어요[1].",
+        `## 출처\n\n1. [\`${P.title}\`](<${P.url}>) — \`${P.site!}\`\n   - \`${RESEARCH_FIXTURE.growth}\``,
+        "## 한계\n\n- 서버가 원문과 대조해 확인하지 못한 문장 1개를 보고서에서 뺐어요.\n- 이 보고서는 조사 중에 가져온 공개 웹 페이지와 첨부 파일에서 **원문 구절이 확인된** 내용만 담아요. 확인 시점 이후 바뀐 내용은 반영되지 않아요.",
+      ].join("\n\n"),
+    );
+  });
+
+  it("C5 · a known value near the cut never reaches the message — kept, left out, cut through, or whole only once its markers are out", async () => {
+    const piece = () => crypto.randomBytes(6).toString("base64url");
+    const registered = (v: string) => {
+      knownSecrets.add(v);
+      closers.push(() => knownSecrets.remove(v));
+      return v;
+    };
+    const [kept, gone] = [registered(`kept-${piece()}`), registered(`gone-${piece()}`)];
+    const [C, D, A, B] = [piece(), piece(), piece(), piece()];
+    registered(`${C}. ${D}`);
+    registered(`${A}. ${B}`);
+    let summary = "";
+    const t = await start({ script: writing(() => summary) });
+    /** No 8 characters in a row of a value (`TAIL_MIN`) in the stored message, its search text or the API's answer. */
+    const clean = async (r: Awaited<ReturnType<typeof done>>, values: string[]) => {
+      const search = t.db.$client
+        .prepare("select search_text as s from messages where id = ?")
+        .get(r.messageId) as {
+        s: string;
+      };
+      const api = (await t.api(t.f.cookies.owner, "GET", `/api/conversations/${r.conversationId}/messages`))
+        .body;
+      for (const hay of [r.text, search.s, api])
+        for (const v of values)
+          for (let i = 0; i + 8 <= v.length; i++) expect(hay).not.toContain(v.slice(i, i + 8));
+    };
+    // (가)·(나): one kept in the first sentence (masked whole), one in the sentence the cut leaves out.
+    summary = `${kept} ${"가".repeat(200)}[c]. ${gone} ${"나".repeat(1400)}[c].`;
+    const a = await done(t);
+    expect(a.text).toBe(`${a.head}\n\n${LEAD}\n\n[숨김] ${"가".repeat(200)}.\n\n${MORE}`);
+    await clean(a, [kept, gone]);
+    // (다): a value with a sentence end in it, where the cut would fall — masked whole before any cut.
+    summary = `${"가".repeat(100)}[c] ${C}. ${D} ${"나".repeat(1500)}[c].`;
+    const b = await done(t);
+    expect(b.text).toBe(`${b.head}\n\n${MORE}`);
+    await clean(b, [C, D]);
+    // (라): a value whole only once the markers are out (`A[1]. B[1].`): the first sentence ends after A.
+    summary = `${"가".repeat(100)}[c]. ${A}[c]. ${B}${"나".repeat(1500)}[c].`;
+    const c = await done(t);
+    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(100)}.\n\n${MORE}`);
+    await clean(c, [A, B]);
+  });
+});
+
+describe("#243: an owner's action that cannot be saved is refused, nothing changed", () => {
+  const failedNotices = (t: Awaited<ReturnType<typeof start>>) =>
+    t.app.notifications!.list(t.f.users.owner.id).items.filter((n) => n.kind === "research_failed").length;
+  /** The sub-researchers wait at `gate` (a retry of a weak sub-question goes at once). */
+  const holding = (gate: string) =>
+    scripted((x) =>
+      x.startsWith(TURN_MARK.subagent) && !x.includes(RETRY_MARK)
+        ? [{ gate }, ...(researchSteps(x) ?? [])]
+        : undefined,
+    );
+  const running = async (t: Awaited<ReturnType<typeof start>>) => {
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    await until(() => t.counting.active === 2, "two running sub-researchers");
+    return job;
+  };
+
+  it("C7 · a stop that cannot be saved: 409, the job as it was, its steps going on to the report", async () => {
+    const logs = logCapture();
+    const t = await start({ script: holding("c7-run"), logStream: logs.stream });
+    const job = await running(t);
+    const before = t.app.research!.get(job.id)!;
+    const f = failingWrites();
+    f.on = true;
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`);
+    f.on = false;
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toEqual({ error: "research_state" });
+    expect(f.refused).toBe(1);
+    const after = t.app.research!.get(job.id)!;
+    expect([after.status, after.version, after.endedAt]).toEqual(["researching", before.version, null]);
+    expect(t.counting.active).toBe(2);
+    releaseGate("c7-run");
+    await statusIs(t.app, job.id, "done");
+    expect(failedNotices(t)).toBe(0);
+    expect(logs.lines.filter((l) => l.msg === "research.stopped")).toHaveLength(0);
+  });
+
+  it("C7 · while planning too: refused, still planning — and the plan arrives", async () => {
+    const script = scripted((x) =>
+      x.startsWith(TURN_MARK.plan) ? [{ gate: "c7-plan" }, ...(researchSteps(x) ?? [])] : undefined,
+    );
+    const t = await start({ script });
+    const { job } = await begin(t);
+    await until(() => t.counting.turns.some((x) => x.startsWith(TURN_MARK.plan)), "the plan step");
+    const before = t.app.research!.get(job.id)!;
+    const f = failingWrites();
+    f.on = true;
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`);
+    f.on = false;
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toEqual({ error: "research_state" });
+    const after = t.app.research!.get(job.id)!;
+    expect([after.status, after.version, after.endedAt]).toEqual(["planning", before.version, null]);
+    releaseGate("c7-plan");
+    await statusIs(t.app, job.id, "awaiting_approval");
+    expect(failedNotices(t)).toBe(0);
+  });
+
+  it("C7 · once the database writes again, the next stop of the still running job is saved: 200, one notice", async () => {
+    const logs = logCapture();
+    const t = await start({ script: holding("c7-again"), logStream: logs.stream });
+    const job = await running(t);
+    const f = failingWrites();
+    f.on = true;
+    expect((await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`)).statusCode).toBe(409);
+    f.on = false;
+    const ok = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`);
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ResearchJob.parse(ok.json()).status).toBe("stopped");
+    await until(() => t.counting.active === 0, "the sub-researchers to stop");
+    await t.app.research!.idle();
+    expect(failedNotices(t)).toBe(1);
+    expect(logs.lines.filter((l) => l.msg === "research.stopped")).toHaveLength(1);
+  });
+
+  it("C8 · an answer that cannot be saved: 409, still clarifying, no plan turn; sent again, it plans with it", async () => {
+    const logs = logCapture();
+    const t = await start({ logStream: logs.stream });
+    const { job } = await begin(t, "모호한 질문이에요");
+    await statusIs(t.app, job.id, "clarifying");
+    await t.app.research!.idle();
+    const before = t.app.research!.get(job.id)!;
+    const plans = () => t.counting.turns.filter((x) => x.startsWith(TURN_MARK.plan));
+    const n = plans().length;
+    const f = failingWrites();
+    f.on = true;
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/clarify`, {
+      answer: "2026년 10월",
+    });
+    f.on = false;
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toEqual({ error: "research_state" });
+    await t.app.research!.idle();
+    const after = t.app.research!.get(job.id)!;
+    expect([after.status, after.clarifyAnswer, after.version]).toEqual(["clarifying", null, before.version]);
+    expect(plans().length - n).toBe(0);
+    expect(logs.lines.filter((l) => l.msg === "research.failed")).toHaveLength(0);
+    const again = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/clarify`, {
+      answer: "2026년 10월",
+    });
+    expect(again.statusCode, again.body).toBe(200);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    expect(plans().length - n).toBe(1);
+    expect(plans().at(-1)).toContain("사용자의 답: 2026년 10월");
+  });
+
+  it("C9 · a late stop and a late answer are refused with nothing changed", async () => {
+    const t = await start({ script: holding("c9-run") });
+    const job = await running(t);
+    expect((await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`)).statusCode).toBe(200);
+    const stopped = t.app.research!.get(job.id)!;
+    const late = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/stop`);
+    expect(late.statusCode).toBe(409);
+    expect(late.json()).toEqual({ error: "research_state" });
+    expect(t.app.research!.get(job.id)).toEqual(stopped);
+    await t.app.research!.idle();
+    const q = await begin(t, "모호한 질문이에요");
+    await statusIs(t.app, q.job.id, "clarifying");
+    const first = await t.api(t.f.cookies.owner, "POST", `/api/research/${q.job.id}/clarify`, {
+      answer: "2026년 10월",
+    });
+    expect(first.statusCode, first.body).toBe(200);
+    const second = await t.api(t.f.cookies.owner, "POST", `/api/research/${q.job.id}/clarify`, {
+      answer: "2025년",
+    });
+    expect(second.statusCode).toBe(409);
+    expect(second.json()).toEqual({ error: "research_state" });
+    expect(t.app.research!.get(q.job.id)!.clarifyAnswer).toBe("2026년 10월");
+  });
+
+  it("C9 · an approval that cannot be saved: 409 and the whole job as it was; then approved", async () => {
+    const t = await start();
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    await t.app.research!.idle();
+    const before = t.app.research!.get(job.id)!;
+    const f = failingWrites();
+    f.on = true;
+    const r = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    f.on = false;
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toEqual({ error: "research_state" });
+    expect(t.app.research!.get(job.id)).toEqual(before);
+    const ok = await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(ResearchJob.parse(ok.json()).status).toBe("researching");
   });
 });

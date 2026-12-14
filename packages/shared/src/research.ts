@@ -48,6 +48,11 @@ export const RESEARCH_LIMITS = {
   questionChars: 2000,
   subQuestionChars: 300,
   clarifyChars: 1000,
+  /**
+   * The card message's preview of the report's "요약" section (#242): its first whole sentences within this many
+   * characters (code points of the markdown as written, markers taken out).
+   */
+  summaryChars: 1500,
 } as const;
 
 /** Where a sub-question is looked for: the web, the conversation's attached files, or both (#211 decision 5). */
