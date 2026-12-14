@@ -44,8 +44,8 @@ type WatchSpec = {
   /** For `click`: what is clicked. */
   selector: string | null;
   /**
-   * A 🔬 깊이 조사 question (#344): the answer is its card — ① needs the card's whole message in view (its bottom edge,
-   * in the same frame as the distance), ② is each change of the card's stage (`data-status`), and the answer is over
+   * A 🔬 깊이 조사 question (#344): the answer is its card — ① needs the bottom edge of the card's message in view (in
+   * the same frame as the distance), ② is each change of the card's stage (`data-status`), and the answer is over
    * once that card is `done` with its report card in the same message (never its message's own `complete`, which it
    * has from the start).
    */
@@ -135,7 +135,7 @@ export async function instrument(page: Page) {
       top: number;
       tbTop: number;
       msgs: [Element, number, number][] | null;
-      /** "↓ 맨 아래로" shown; the answer's whole message in view; a 🔬 card's stage and its report card. */
+      /** "↓ 맨 아래로" shown; the bottom edge of the answer's message in view; a 🔬 card's stage and its report card. */
       jump: boolean;
       answerWhole: boolean;
       status: string | null;
@@ -608,7 +608,7 @@ export async function instrument(page: Page) {
       const since = f.t - w.t0;
       if (w.jumpGone === null && !f.jump) w.jumpGone = since;
       if (w.research) {
-        // ① within 0.5 s: ≤ 80 px from the bottom with the card's whole message in view — in one frame.
+        // ① within 0.5 s: ≤ 80 px from the bottom with the bottom edge of the card's message in view — in one frame.
         if (w.first === null && since <= 500 && f.gap <= 80 && f.answerWhole) {
           w.first = since;
           w.firstGap = f.gap;
@@ -918,7 +918,7 @@ const STAGES = ["planning", "clarifying", "awaiting_approval", "researching", "w
 
 /**
  * What is wrong with one 🔬 question's measure (#344 spec C1 ①–④) — nothing: [].
- * ① within 0.5 s of the reference moment ≤ 80 px with the card's whole message in view, in one frame; "↓ 맨 아래로"
+ * ① within 0.5 s of the reference moment ≤ 80 px with the card message's bottom edge in view, in one frame; "↓ 맨 아래로"
  * gone within 0.5 s of it (when it showed); ② every stage the card showed, in order and none twice, ≤ 80 px within
  * 0.5 s of showing — the plan to approve, a stage of the research and the end among them; ③ the end (the card done,
  * its report card in the same message) ≤ 2 px within 1 s; ④ the button added 0 times from the reference moment on.
@@ -928,7 +928,7 @@ export function researchProblems(w: Followed): string[] {
   if (w.t0 === null) out.push("no reference moment");
   if (w.keyInPage) out.push("a send's key in a data-key");
   if (w.first === null || w.first > 500)
-    out.push(`① not ≤ 80 px with the card's whole message in view within 0.5 s (${w.first})`);
+    out.push(`① not ≤ 80 px with the card message's bottom edge in view within 0.5 s (${w.first})`);
   if (w.jumpGone === null || w.jumpGone > 500)
     out.push(`"↓ 맨 아래로" still showing 0.5 s after the reference moment (${w.jumpGone})`);
   const seen = w.stages.map((st) => st.status);

@@ -6,14 +6,44 @@ import type { MarkdownCite } from "./Markdown.js";
  * and until the chunk has loaded the text shows as plain text. If loading fails (offline, a deploy replaced the
  * chunk) the text stays readable as plain text with a "다시 시도" button; a retry loads the chunk afresh for
  * every reply that failed.
+ *
+ * The chunk is asked for once per page, by whoever needs it first — an answer drawn, or the chat screen before it
+ * draws its first answers (`loadRenderer`, #358) — and all of them wait for that one request. Once it is here, text
+ * drawn from then on is drawn by it at once: a `lazy` component met for the first time can suspend even when its
+ * module is already loaded, and its plain fallback would be replaced a moment later (the thread moving under the
+ * reader).
  */
-const load = () => import("./Markdown.js");
+type MarkdownModule = typeof import("./Markdown.js");
+let pending: Promise<MarkdownModule> | null = null;
+let Loaded: MarkdownModule["default"] | null = null;
+const load = () =>
+  (pending ??= import("./Markdown.js").then(
+    (m) => {
+      Loaded = m.default;
+      return m;
+    },
+    (e: unknown) => {
+      // Not here: the next try asks again.
+      pending = null;
+      throw e;
+    },
+  ));
 let Markdown = lazy(load);
 const waiting = new Set<() => void>();
 function retry() {
   Markdown = lazy(load); // a rejected lazy() stays rejected: start over with a new one
   for (const reset of [...waiting]) reset();
 }
+
+/** Starts loading the renderer (the answers' own request — one per page): settles once it is here or could not come. */
+export const loadRenderer = (): Promise<void> =>
+  load().then(
+    () => undefined,
+    () => undefined,
+  );
+
+/** The renderer is here: text drawn from now on is drawn by it at once. */
+export const rendererLoaded = () => Loaded !== null;
 
 /**
  * Text shown as written — no markdown, links or HTML, line breaks kept (`.md.plain`): the fallback below, and a text
@@ -31,10 +61,16 @@ type Props = {
 
 class Boundary extends Component<Props, { failed: boolean }> {
   override state = { failed: false };
+  /** What draws the text — chosen when it is first drawn, never changed while it is (nothing drawn is mounted again). */
+  private Md: MarkdownModule["default"] | typeof Markdown = Loaded ?? Markdown;
   static getDerivedStateFromError() {
     return { failed: true };
   }
-  private reset = () => this.setState({ failed: false });
+  private reset = () => {
+    if (!this.state.failed) return;
+    this.Md = Loaded ?? Markdown;
+    this.setState({ failed: false });
+  };
   override componentDidMount() {
     waiting.add(this.reset);
   }
@@ -55,7 +91,7 @@ class Boundary extends Component<Props, { failed: boolean }> {
           </div>
         </>
       );
-    const Md = Markdown;
+    const Md = this.Md;
     return (
       <Suspense fallback={<PlainText text={text} />}>
         <Md
