@@ -9,7 +9,6 @@ import {
   useState,
   useSyncExternalStore,
   type ClipboardEvent,
-  type DragEvent,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
@@ -42,6 +41,7 @@ import {
 import { AttachButton, AttachmentChips, useAttachments, type Attachment } from "../chat/Attachments.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
+import { useDropTarget } from "../chat/FileDrop.js";
 import { rereadQuery } from "../chat/reread.js";
 import { listBusy, olderStep, type OlderAsk } from "../chat/older-pages.js";
 import {
@@ -1492,7 +1492,6 @@ function Composer(props: {
   /** The legacy send's guard (an Enter and a click in the same instant send once). */
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const [dragging, setDragging] = useState(false);
   const held = useCallback(() => outbox.heldFiles(), [outbox]);
   const [initialChips] = useState(() => props.initial?.chips);
   const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips);
@@ -1766,12 +1765,15 @@ function Composer(props: {
     const t = setTimeout(onReady, 0);
     return () => clearTimeout(t);
   }, [ready, deferred]);
-  // Another file in or out changes what would be sent: a queued Enter is dropped (#141).
-  const addFiles = (picked: Iterable<File>) => {
+  // Another file in or out changes what would be sent: a queued Enter is dropped (#141). Folders dropped (#361) go the
+  // same way — under the same guards — and are refused on chips of their own.
+  const addFiles = (picked: Iterable<File>, folders = 0) => {
     if (holding) return;
     setDeferred(IDLE);
-    attach.add(picked);
+    attach.add(picked, folders);
   };
+  // A file dropped anywhere on this screen comes here (#361): the composer on view takes it.
+  useDropTarget(({ files, folders }) => addFiles(files, folders));
   const removeFile = (key: string) => {
     if (holding) return;
     setDeferred(IDLE);
@@ -1789,12 +1791,6 @@ function Composer(props: {
       submit();
     }
   };
-  const onDrop = (e: DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    setDragging(false);
-    addFiles(e.dataTransfer.files);
-  };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     // Pasted files (a screenshot, files copied in Finder) are attached; pasted text stays text.
     if (!e.clipboardData.files.length) return;
@@ -1803,17 +1799,8 @@ function Composer(props: {
   };
   return (
     <div className="composer">
-      <div
-        className={`box${dragging ? " dragging" : ""}`}
-        data-testid="composer"
-        onDragOver={(e) => {
-          if (!e.dataTransfer.types.includes("Files")) return;
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={onDrop}
-      >
+      {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
+      <div className="box" data-testid="composer">
         <AttachmentChips items={attach.items} onRemove={removeFile} />
         <textarea
           onPaste={onPaste}
