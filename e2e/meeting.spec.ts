@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { ADMIN, csrf, newConversation, newMember, sendMessage, signIn, useAccount } from "./helpers.js";
+import { dropOn, fileCount, filesTransfer } from "./file-drop-helpers.js";
 import { followed, instrument, jumpButton, settled, still, wheelUp } from "./thread-follow-helpers.js";
 
 /**
@@ -154,6 +155,34 @@ test("start → the live panel (SSE, never polled) → a question while recordin
   expect(q.returned).toMatch(/^\[\d{2}:\d{2}\]$/);
   expect(q.said).toBe(q.returned);
   await expect(panel.getByTestId("meeting-status")).toHaveText("녹음 중");
+
+  // #361 C1 ⑧: a file dropped on the meeting panel goes to this conversation's composer — once, default prevented,
+  // the server's list one longer. Soft checks, each on its own: a run without the drop's handling records every one of
+  // them (the defaults, the chips, the server's list). The chip is taken out again (when there is one) only after the
+  // server's list is checked: the rest of this test sends with an empty composer.
+  {
+    const chip = page.getByTestId("attachment");
+    const server = await fileCount(page.request, id);
+    const dropped = Date.now();
+    const r = await dropOn(
+      side,
+      await filesTransfer(page, [{ name: "회의-패널.txt", text: "패널에 놓은 메모" }]),
+    );
+    expect.soft(r.over, "C1 ⑧ dragover default prevented").toBe(false);
+    expect.soft(r.drop, "C1 ⑧ drop default prevented").toBe(false);
+    await expect.soft(chip, "C1 ⑧ chips").toHaveCount(1, { timeout: 2_000 });
+    await expect.soft(chip, "C1 ⑧ chip done").toHaveAttribute("data-status", "done", { timeout: 2_000 });
+    await expect.soft(chip, "C1 ⑧ chip name").toContainText("회의-패널.txt", { timeout: 100 });
+    expect.soft(Date.now() - dropped, "C1 ⑧ chip done within 2 s").toBeLessThanOrEqual(2_000);
+    await expect.soft
+      .poll(() => fileCount(page.request, id), { message: "C1 ⑧ server files", timeout: 2_000 })
+      .toBe(server + 1);
+    expect.soft(new URL(page.url()).pathname, "C1 ⑧ address").toBe(`/c/${id}`);
+    if (await chip.count()) {
+      await chip.getByRole("button", { name: /빼기/ }).click();
+      await expect(chip).toHaveCount(0);
+    }
+  }
 
   // Four more pages of this meeting (another window): this one, the oldest, is let go — and does not come back.
   const other = await browser.newContext({ baseURL: baseURL! });

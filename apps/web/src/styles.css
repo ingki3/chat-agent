@@ -604,11 +604,7 @@ h2 {
   flex: 1 1 100%;
   order: -1;
 }
-/* Attachments (#22): chips above the input, a dashed outline while files are dragged over. */
-.composer .box.dragging {
-  outline: 2px dashed var(--accent);
-  outline-offset: 2px;
-}
+/* Attachments (#22): chips above the input. Files dragged over the screen show the cover below instead (#361). */
 .attachments {
   list-style: none;
   margin: 0 0 6px;
@@ -642,6 +638,47 @@ h2 {
 .chip.attach button {
   padding: 0 4px;
   min-height: 0;
+}
+/* Files dragged over a screen (#361): one cover over everything while the drag lasts — above the drawer (40) and the
+   diagram zoom (60) — with the note where a composer takes the drop, invisible elsewhere (it still takes the drop,
+   over frames too). Its children never take events: the cover is the drag's one target once it is drawn. */
+.drop-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.drop-layer * {
+  pointer-events: none;
+}
+.drop-layer.attach {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  outline: 3px dashed var(--accent);
+  outline-offset: -10px;
+}
+.drop-note {
+  margin: 0;
+  padding: 14px 22px;
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--accent);
+  font-size: 16px;
+  box-shadow: var(--shadow);
+}
+/* A drop on a screen without a composer (#361): said at the top for a few seconds — over the top bar on a narrow
+   screen, so it never takes a click meant for what is under it. */
+.drop-notice.notice {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 70;
+  margin: 0;
+  max-width: calc(100% - 32px);
+  box-shadow: var(--shadow);
+  pointer-events: none;
 }
 .msg.user .files {
   justify-content: flex-end;
