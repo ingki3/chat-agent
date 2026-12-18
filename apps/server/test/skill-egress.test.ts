@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   GOOGLE_NEWS_SKILL,
   KR_STOCK_SKILL,
+  MAP_PLACES_SKILL,
   SELFTEST_SKILL,
   type BundledSkill,
 } from "@agentlee/mcp-tools/skills";
@@ -128,6 +129,87 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const s of SECRETS) knownSecrets.remove(s);
+});
+
+/**
+ * #364: two header secrets on one host — map-places-skill's Naver keys, `X-Naver-Client-Id` and `X-Naver-Client-Secret`.
+ * The head as urllib sends it (map_places.py `build_request`: its headers in order, title-cased by urllib, then
+ * `Connection`), whichever order the definition declares them in.
+ */
+describe("skillSendGate: two header secrets on one host (#364)", () => {
+  const NAVER_ID = "synthNaverId7Q2W9x";
+  const NAVER_SECRET = "synthNaverSecret4K8p";
+  const env = { NAVER_CLIENT_ID: NAVER_ID, NAVER_CLIENT_SECRET: NAVER_SECRET };
+  const host = "openapi.naver.com";
+  const naverWire = (lines: string[]) =>
+    JSON.stringify({
+      host,
+      data:
+        `GET /v1/search/local.json?query=%EC%B9%B4%ED%8E%98&display=5&start=1&sort=random HTTP/1.1\r\n` +
+        lines.map((l) => `${l}\r\n`).join("") +
+        "\r\n",
+    });
+  const head = (id = NAVER_ID, secret = NAVER_SECRET) => [
+    "Accept-Encoding: identity",
+    `Host: ${host}`,
+    `X-Naver-Client-Id: ${id}`,
+    `X-Naver-Client-Secret: ${secret}`,
+    "Accept: application/json",
+    "User-Agent: map-places-skill/1.0",
+    "Connection: close",
+  ];
+  const declared = (order: "id-first" | "secret-first"): BundledSkill => {
+    const [id, secret] = MAP_PLACES_SKILL.secrets;
+    return {
+      ...MAP_PLACES_SKILL,
+      secrets: order === "id-first" ? [id!, secret!] : [secret!, id!],
+      dir: "/nonexistent",
+      entry: "/nonexistent/map_places.py",
+    };
+  };
+  const approve = (skill: BundledSkill, ...lines: string[]) => {
+    const g = skillSendGate(skill, { query: "카페" }, env);
+    return lines.map((l) => g.approve(l));
+  };
+  beforeEach(() => {
+    knownSecrets.add(NAVER_ID, { fresh: true });
+    knownSecrets.add(NAVER_SECRET, { fresh: true });
+  });
+  afterEach(() => {
+    knownSecrets.remove(NAVER_ID);
+    knownSecrets.remove(NAVER_SECRET);
+  });
+
+  for (const order of ["id-first", "secret-first"] as const)
+    it(`both keys at their places go out, declared ${order}`, () => {
+      expect(approve(declared(order), naverWire(head()))).toEqual([true]);
+    });
+
+  it("the definition declares them in the request's own order (the order that failed before the fix)", () => {
+    expect(MAP_PLACES_SKILL.secrets.map((s) => s.place && "header" in s.place && s.place.header)).toEqual([
+      "X-Naver-Client-Id",
+      "X-Naver-Client-Secret",
+    ]);
+  });
+
+  for (const order of ["id-first", "secret-first"] as const)
+    it(`anything else is still refused, declared ${order}`, () => {
+      const skill = declared(order);
+      // A second header of either name, whatever its value.
+      expect(approve(skill, naverWire([...head(), `X-Naver-Client-Id: ${NAVER_ID}`]))).toEqual([false]);
+      expect(approve(skill, naverWire([...head(), "x-naver-client-secret: other"]))).toEqual([false]);
+      // A key in the wrong header, a key's line left with another value, a key elsewhere in the head.
+      expect(approve(skill, naverWire(head(NAVER_SECRET, NAVER_ID)))).toEqual([false]);
+      expect(approve(skill, naverWire([...head(), `X-Debug: ${NAVER_SECRET}`]))).toEqual([false]);
+      expect(
+        approve(
+          skill,
+          naverWire(head().map((l) => l.replace("Accept: application/json", `Accept: ${NAVER_ID}`))),
+        ),
+      ).toEqual([false]);
+      // Another host.
+      expect(approve(skill, naverWire(head()).replace(`"${host}"`, '"evil.example"'))).toEqual([false]);
+    });
 });
 
 describe("skillSendGate: the request as it goes on the wire", () => {
