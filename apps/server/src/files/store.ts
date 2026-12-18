@@ -851,6 +851,18 @@ export class FileStore {
     return !!this.db.$client.prepare(UPLOAD_TAKEN_SQL).get(...uploadTakenArgs(userId, uploadId));
   }
 
+  /**
+   * The file one upload id of this user stored on its own (`<id>` — never a zip's entries), or undefined. A big upload
+   * (#376) asked to finish again — its first answer lost on the way — answers with it.
+   */
+  byUpload(userId: string, uploadId: string): FileRow | undefined {
+    return this.db
+      .select()
+      .from(files)
+      .where(and(eq(files.userId, userId), eq(files.uploadId, uploadId)))
+      .get();
+  }
+
   /** Removes cancels older than `CANCEL_TTL_MS` (start-up and a timer, not only when someone cancels). */
   expireCancels(): number {
     return this.db.$client.prepare(CANCEL_SQL.expire).run(this.now() - CANCEL_TTL_MS).changes;

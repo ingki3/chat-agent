@@ -96,6 +96,7 @@ import {
   type OcrCapability,
 } from "./files/extract.js";
 import { FileTools } from "./files/text.js";
+import { BigUploads, type BigUploadsOptions } from "./files/big-upload.js";
 import { inProcessUnzipper, sandboxedUnzipper, ZipIntake, type UnzipRunner } from "./files/zip.js";
 import { pythonRuntimeEnv, scratchpadState, type ScratchpadState } from "./python/packages.js";
 import { sandboxedPythonRunner, type PythonRunner } from "./python/runner.js";
@@ -269,6 +270,8 @@ declare module "fastify" {
     fileWrites: FileWriteLock;
     /** Uploaded files (#22); undefined without a database. */
     files: FileStore | undefined;
+    /** Big audio and video uploads under way (#376); undefined without a database. */
+    bigUploads: BigUploads | undefined;
     /** Text extraction of uploads (#48); undefined without a database. */
     fileExtracts: FileExtracts | undefined;
     /** Daily backups (#37); undefined without BACKUP_DIR or with an in-memory database. */
@@ -524,6 +527,8 @@ export type BuildOptions = {
   extract?: FileExtractsOptions & { runner?: ExtractRunner; ocr?: () => OcrCapability };
   /** Zips (#372): a test's own unpacking runner, clock and step hook (never set by a real server). */
   zips?: { runner?: UnzipRunner; now?: () => number; onFormatChecked?: () => void };
+  /** Big uploads (#376): a test's limits, clock, free-space reading and failure hook (never set by a real server). */
+  bigUploads?: Pick<BigUploadsOptions, "limits" | "now" | "freeBytes" | "fault">;
 };
 
 /**
@@ -1032,6 +1037,18 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...(opts.zips?.now ? { now: opts.zips.now } : {}),
       ...(opts.zips?.onFormatChecked ? { onFormatChecked: opts.zips.onFormatChecked } : {}),
     });
+    // Big audio and video uploads (#376): sent in pieces, checked and stored as an upload is, then read like one.
+    const bigUploads = new BigUploads({
+      store: fileStore,
+      dataDir: config.dataDir,
+      log: app.log,
+      onStored: (row) => fileExtracts.enqueue(row.id),
+      ...opts.bigUploads,
+    });
+    app.decorate("bigUploads", bigUploads);
+    app.conversations!.onDeleted((c) => bigUploads.dropConversation(c.id));
+    app.addHook("onReady", async () => bigUploads.open());
+    app.addHook("onClose", async () => bigUploads.close());
     // A file the agent made (#340) is read like an upload once it is stored — documents, python outputs, transcripts,
     // media: one callback for every maker (`FileStore.addGenerated`).
     fileStore.onGenerated((row) => fileExtracts.enqueue(row.id));
@@ -1504,6 +1521,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     if (which === "own") deletion.reconcile();
     if (which === "own")
       app.addHook("onReady", async () => {
+        // Big uploads cut off by the last stop (#376 Q3 A): counted before the sweep below empties `uploads-tmp/`.
+        const dropped = bigUploads.leftovers();
+        if (dropped) logEvent(app.log, "info", "file.upload_dropped", { count: dropped });
         const count = await app.fileWrites.write(() => fileStore.sweep());
         if (count) logEvent(app.log, "info", "file.swept", { count });
         // python_run job folders of the last process (#47): nothing runs yet, so all are left-overs. Keep the
@@ -1561,7 +1581,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...(opts.sse?.heartbeatMs ? { heartbeatMs: opts.sse.heartbeatMs } : {}),
       ...(opts.meetings?.recheckMs ? { recheckMs: opts.meetings.recheckMs } : {}),
     });
-    registerFileRoutes(app, app.conversations!, fileStore, fileExtracts, zipIntake);
+    registerFileRoutes(app, app.conversations!, fileStore, fileExtracts, zipIntake, bigUploads);
     // Cancel records of uploads that never came expire after 6 hours (review #102 7차): at start and every 10 min.
     app.addHook("onReady", async () => void fileStore.expireCancels());
     const expireCancels = setInterval(() => fileStore.expireCancels(), 10 * 60_000);
@@ -1911,6 +1931,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     app.decorate("backups", undefined);
     app.decorate("storedRescrub", undefined);
     app.decorate("files", undefined);
+    app.decorate("bigUploads", undefined);
     app.decorate("schedules", undefined);
     app.decorate("scheduleProposals", undefined);
     app.decorate("fileExtracts", undefined);

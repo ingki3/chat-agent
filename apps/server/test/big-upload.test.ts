@@ -1,0 +1,900 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable, Writable } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ACCOUNT_HEADER, CSRF_HEADER, FILE_LIMITS, type UploadedFile } from "@agentlee/shared";
+import { buildApp, type BuildOptions } from "../src/app.js";
+import { initStorage } from "../src/bootstrap.js";
+import { loadConfig } from "../src/config.js";
+import { createTestDb } from "../src/db/client.js";
+import type { BigUploadLimits } from "../src/files/big-upload.js";
+import { BIG_UPLOADS } from "../src/files/big-upload.js";
+import { FILE_CODES } from "../src/files/routes.js";
+import { FILE_CODES as LOGGABLE_FILE_CODES } from "../src/observability/policy.js";
+import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { FakeRuntime } from "../src/runtime/fake.js";
+import { knownSecrets } from "../src/secrets/known.js";
+import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
+
+/**
+ * Big audio and video uploads (#376, spec v2 C1–C10): a start, pieces in order, a finish — checked and stored as an
+ * upload is. The rules are the same whatever the sizes, so these tests use small ones (`LIMITS`, a few KB — T6: each
+ * test well under 20 s); the real sizes (500 MB, 8 MB pieces) are measured in big-upload-size.test.ts.
+ */
+
+type App = Awaited<ReturnType<typeof buildApp>>;
+const closers: (() => Promise<unknown> | unknown)[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (closers.length) await closers.pop()!();
+});
+
+const LOCAL = { host: "localhost:3000" };
+const WRITE = { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
+const PIECE = 4096;
+const LIMITS: Partial<BigUploadLimits> = {
+  pieceBytes: PIECE,
+  smallBytes: 4096,
+  bigBytes: 20_000,
+  totalBytes: 200_000,
+  freeMargin: 1000,
+};
+const sha = (b: Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+
+/** An M4A of `n` bytes as the content check sees one (`ftyp` at 4), the rest a fixed pattern. */
+function m4a(n: number, fill = 7): Buffer {
+  const b = Buffer.alloc(n, fill);
+  Buffer.from([0, 0, 0, 0x18]).copy(b, 0);
+  Buffer.from("ftypM4A ").copy(b, 4);
+  return b;
+}
+const piecesOf = (b: Buffer, size = PIECE) => {
+  const out: Buffer[] = [];
+  for (let at = 0; at < b.length; at += size) out.push(b.subarray(at, at + size));
+  return out;
+};
+
+function tmp(): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-big-")));
+  closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function logCapture() {
+  const lines: Record<string, unknown>[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      for (const l of String(chunk).split("\n").filter(Boolean)) lines.push(JSON.parse(l));
+      cb();
+    },
+  });
+  return { lines, stream };
+}
+
+type Clock = { t: number };
+async function newApp(
+  o: {
+    file?: boolean;
+    dataDir?: string;
+    extra?: Partial<BuildOptions>;
+    clock?: Clock;
+    free?: () => number;
+    /** False: the family is already in this data folder's database (a restart). */
+    family?: boolean;
+  } = {},
+) {
+  const dataDir = o.dataDir ?? path.join(tmp(), "data");
+  const config = loadConfig({
+    NODE_ENV: "test",
+    DATA_DIR: dataDir,
+    MASTER_KEY_PATH: path.join(path.dirname(dataDir), "keys", "master.key"),
+    ISOLATION_IN_PROCESS_FOR_TESTS: "1",
+  });
+  const storage = o.file ? initStorage(config) : undefined;
+  const db = storage?.db ?? createTestDb();
+  const runtimes = new RuntimeRegistry();
+  runtimes.register(new FakeRuntime());
+  const log = logCapture();
+  const clock = o.clock;
+  const app = await buildApp(config, {
+    db,
+    ...(storage ? { masterKey: storage.masterKey } : {}),
+    runtimes,
+    logStream: log.stream,
+    ...o.extra,
+    bigUploads: {
+      limits: LIMITS,
+      ...(clock ? { now: () => clock.t } : {}),
+      freeBytes: o.free ?? (() => Number.MAX_SAFE_INTEGER),
+      ...o.extra?.bigUploads,
+    },
+  });
+  await app.ready();
+  closers.push(async () => {
+    await app.close();
+    storage?.db.$client.close();
+  });
+  const f = o.family === false ? undefined : await createFamily(app);
+  return { app, f: f!, dataDir, db, log: log.lines };
+}
+
+const start = (app: App, cookie: string, conversationId: string, body: Record<string, unknown>) =>
+  app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationId}/uploads`,
+    headers: { ...WRITE, cookie },
+    payload: body,
+  });
+const put = (
+  app: App,
+  cookie: string,
+  conversationId: string,
+  uploadId: string,
+  seq: number,
+  body: Buffer | Readable,
+  o: { sha?: string; headers?: Record<string, string> } = {},
+) =>
+  app.inject({
+    method: "PUT",
+    url: `/api/conversations/${conversationId}/uploads/${uploadId}/pieces/${seq}`,
+    headers: {
+      ...WRITE,
+      cookie,
+      "content-type": "application/octet-stream",
+      ...(o.sha !== undefined
+        ? { "x-piece-sha256": o.sha }
+        : Buffer.isBuffer(body)
+          ? { "x-piece-sha256": sha(body) }
+          : {}),
+      ...o.headers,
+    },
+    payload: body,
+  });
+const finish = (app: App, cookie: string, conversationId: string, uploadId: string, headers = {}) =>
+  app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationId}/uploads/${uploadId}/finish`,
+    headers: { ...WRITE, cookie, ...headers },
+  });
+const cancel = (app: App, cookie: string, uploadId: string) =>
+  app.inject({ method: "DELETE", url: `/api/uploads/${uploadId}`, headers: { ...WRITE, cookie } });
+
+/** Starts, sends every piece and finishes: the finish's answer. */
+async function sendAll(app: App, cookie: string, conversationId: string, file: Buffer, name = "녹음.m4a") {
+  const uploadId = crypto.randomUUID();
+  const s = await start(app, cookie, conversationId, { uploadId, name, bytes: file.length });
+  expect(s.statusCode, s.body).toBe(201);
+  for (const [k, p] of piecesOf(file).entries()) {
+    const r = await put(app, cookie, conversationId, uploadId, k + 1, p);
+    expect(r.statusCode, r.body).toBe(200);
+  }
+  return { uploadId, answer: await finish(app, cookie, conversationId, uploadId) };
+}
+
+const bigFiles = (dataDir: string) => {
+  try {
+    return fs.readdirSync(path.join(dataDir, "uploads-tmp")).filter((n) => n.endsWith(".big"));
+  } catch {
+    return [];
+  }
+};
+const uploadedLines = (log: Record<string, unknown>[]) => log.filter((l) => l.msg === "file.uploaded");
+
+describe("C1 start, pieces, finish: the stored file is the bytes sent", () => {
+  it("three pieces (the last one short): bytes, SHA-256, name, one log line, nothing left in uploads-tmp", async () => {
+    const { app, f, dataDir, log } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const file = m4a(10_000);
+    const { uploadId, answer } = await sendAll(app, f.cookies.owner, conv.id, file, "폴더/2시간‮ 녹음.m4a");
+    expect(answer.statusCode, answer.body).toBe(201);
+    const up = answer.json<UploadedFile>();
+    expect(up).toMatchObject({
+      conversationId: conv.id,
+      uploadId,
+      kind: "m4a",
+      bytes: 10_000,
+      messageId: null,
+    });
+    // The name as an upload's: the last segment, no bidi override.
+    expect(up.name).toBe("2시간 녹음.m4a");
+    const row = app.files!.get(up.id)!;
+    expect(row.sha256).toBe(sha(file));
+    expect(fs.readFileSync(app.files!.pathOf(row)).equals(file)).toBe(true);
+    expect(bigFiles(dataDir)).toEqual([]);
+    const lines = uploadedLines(log);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      fileCode: "file_ok",
+      userId: f.users.owner.id,
+      conversationId: conv.id,
+    });
+    // Fixed codes and ids only: never a name, a size or a piece count.
+    for (const key of ["name", "bytes", "size", "pieces", "received"])
+      expect(lines[0]).not.toHaveProperty(key);
+    expect(JSON.stringify(log)).not.toContain("녹음");
+    expect(JSON.stringify(log)).not.toContain("10000");
+    // Its text is read like an upload's (audio: no text, said at once).
+    await vi.waitFor(async () => {
+      const x = await app.inject({
+        method: "GET",
+        url: `/api/files/${up.id}/extract`,
+        headers: { ...LOCAL, cookie: f.cookies.owner },
+      });
+      expect(x.json<{ extract: { status: string } }>().extract.status).toBe("failed");
+    });
+  });
+
+  it("the size limit is the kind's: audio exactly at it starts, one byte more is 413; nothing is held", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const ok = await start(app, f.cookies.owner, conv.id, {
+      uploadId: crypto.randomUUID(),
+      name: "a.mp3",
+      bytes: 20_000,
+    });
+    expect(ok.statusCode, ok.body).toBe(201);
+    expect(ok.json()).toMatchObject({ pieceBytes: PIECE, pieces: 5, received: 0 });
+    const over = await start(app, f.cookies.owner, conv.id, {
+      uploadId: crypto.randomUUID(),
+      name: "a.mp3",
+      bytes: 20_001,
+    });
+    expect(over.statusCode).toBe(413);
+    expect(over.json()).toEqual({ error: "file_too_large" });
+  });
+
+  it("the real limits: 500 MB for audio and video, 50 MB for the rest, 8 MB pieces", () => {
+    expect(FILE_LIMITS.bigBytes).toBe(524_288_000);
+    expect(FILE_LIMITS.bytes).toBe(52_428_800);
+    expect(FILE_LIMITS.pieceBytes).toBe(8 * 1024 * 1024);
+    expect(BIG_UPLOADS).toMatchObject({ idleMs: 3_600_000, maxAgeMs: 21_600_000, perUser: 3 });
+  });
+});
+
+describe("C2(e) refusals: the format, the sizes, the order, the hash, the content", () => {
+  it("a start: unsupported 415, another kind over its limit 413, another kind under it 400, empty 400, bad id 400", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const go = (name: string, bytes: number, uploadId: string = crypto.randomUUID()) =>
+      start(app, f.cookies.owner, conv.id, { uploadId, name, bytes });
+    expect((await go("a.exe", 9000)).json()).toEqual({ error: "file_type_unsupported" });
+    expect((await go("a.exe", 9000)).statusCode).toBe(415);
+    for (const name of ["a.pdf", "a.txt", "a.png"]) {
+      const r = await go(name, 5000);
+      expect([r.statusCode, r.json()]).toEqual([413, { error: "file_too_large" }]);
+    }
+    expect((await go("a.pdf", 3000)).json()).toEqual({ error: "invalid_request" });
+    expect((await go("a.m4a", 0)).json()).toEqual({ error: "file_empty" });
+    expect((await go("a.m4a", 9000, "NOT-A-UUID")).json()).toEqual({ error: "invalid_request" });
+    const bad = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${conv.id}/uploads`,
+      headers: { ...WRITE, cookie: f.cookies.owner },
+      payload: { uploadId: crypto.randomUUID(), name: "a.m4a", bytes: 9000, extra: 1 },
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+
+  it("a piece: over 8 MB 413, the wrong size 400, out of order 409, a wrong hash 400 — each ends the upload", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const file = m4a(10_000);
+    const [p1, p2] = piecesOf(file);
+    const begin = async () => {
+      const uploadId = crypto.randomUUID();
+      expect(
+        (await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 })).statusCode,
+      ).toBe(201);
+      return uploadId;
+    };
+    const cases: [
+      string,
+      (id: string) => Promise<{ statusCode: number; json: () => unknown }>,
+      number,
+      string,
+    ][] = [
+      [
+        "over a piece",
+        (id) => put(app, f.cookies.owner, conv.id, id, 1, Buffer.alloc(PIECE + 1, 1)),
+        413,
+        "file_too_large",
+      ],
+      [
+        "wrong size",
+        (id) => put(app, f.cookies.owner, conv.id, id, 1, p1!.subarray(0, 100)),
+        400,
+        "upload_piece_size",
+      ],
+      ["out of order", (id) => put(app, f.cookies.owner, conv.id, id, 2, p2!), 409, "upload_piece_order"],
+      ["beyond the last", (id) => put(app, f.cookies.owner, conv.id, id, 9, p2!), 409, "upload_piece_order"],
+      [
+        "wrong hash",
+        (id) => put(app, f.cookies.owner, conv.id, id, 1, p1!, { sha: sha(p2!) }),
+        400,
+        "upload_piece_hash",
+      ],
+    ];
+    for (const [what, send, status, error] of cases) {
+      const id = await begin();
+      const r = await send(id);
+      expect([what, r.statusCode, r.json()]).toEqual([what, status, { error }]);
+      // Ended: a correct piece now is not taken.
+      const after = await put(app, f.cookies.owner, conv.id, id, 1, p1!);
+      expect([what, after.statusCode]).toEqual([what, 404]);
+    }
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect(app.files!.list(conv.id)).toEqual([]);
+  });
+
+  it("a piece without its hash, a bad id or a bad number: 400 and nothing changes", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    const p1 = piecesOf(m4a(10_000))[0]!;
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1, { sha: "" })).statusCode).toBe(400);
+    expect((await put(app, f.cookies.owner, conv.id, "not-a-uuid", 1, p1)).statusCode).toBe(400);
+    const r = await app.inject({
+      method: "PUT",
+      url: `/api/conversations/${conv.id}/uploads/${uploadId}/pieces/x`,
+      headers: {
+        ...WRITE,
+        cookie: f.cookies.owner,
+        "content-type": "application/octet-stream",
+        "x-piece-sha256": sha(p1),
+      },
+      payload: p1,
+    });
+    expect(r.statusCode).toBe(400);
+    // The upload is still there.
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1)).json()).toEqual({ received: PIECE });
+  });
+
+  it("finishing before every piece is 409 (kept); content not what the extension says is 415 (nothing stored)", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(10_000);
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    await put(app, f.cookies.owner, conv.id, uploadId, 1, piecesOf(file)[0]!);
+    const early = await finish(app, f.cookies.owner, conv.id, uploadId);
+    expect([early.statusCode, early.json()]).toEqual([409, { error: "upload_incomplete" }]);
+    for (const [k, p] of piecesOf(file).entries())
+      if (k > 0) expect((await put(app, f.cookies.owner, conv.id, uploadId, k + 1, p)).statusCode).toBe(200);
+    expect((await finish(app, f.cookies.owner, conv.id, uploadId)).statusCode).toBe(201);
+    // A PNG named .m4a.
+    const png = Buffer.alloc(9000, 1);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png);
+    const { answer } = await sendAll(app, f.cookies.owner, conv.id, png, "가짜.m4a");
+    expect([answer.statusCode, answer.json()]).toEqual([415, { error: "file_type_mismatch" }]);
+    expect(app.files!.list(conv.id)).toHaveLength(1);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+});
+
+describe("C3 the same request again: a lost answer changes nothing", () => {
+  it("the same start, the same piece, the same finish: one upload, one file, one log line", async () => {
+    const { app, f, log } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(10_000);
+    const body = { uploadId, name: "a.m4a", bytes: 10_000 };
+    expect((await start(app, f.cookies.owner, conv.id, body)).statusCode).toBe(201);
+    const [p1, p2, p3] = piecesOf(file);
+    await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!);
+    // The start again (its answer lost): where it stands.
+    const again = await start(app, f.cookies.owner, conv.id, body);
+    expect([again.statusCode, again.json()]).toMatchObject([200, { received: PIECE, pieces: 3 }]);
+    // The same id with another size: a client error, the upload untouched.
+    expect((await start(app, f.cookies.owner, conv.id, { ...body, bytes: 9999 })).statusCode).toBe(400);
+    // The same piece again: taken by its bytes' hash, nothing added.
+    const dup = await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!);
+    expect([dup.statusCode, dup.json()]).toEqual([200, { received: PIECE }]);
+    await put(app, f.cookies.owner, conv.id, uploadId, 2, p2!);
+    await put(app, f.cookies.owner, conv.id, uploadId, 3, p3!);
+    const one = await finish(app, f.cookies.owner, conv.id, uploadId);
+    const two = await finish(app, f.cookies.owner, conv.id, uploadId);
+    expect([one.statusCode, two.statusCode]).toEqual([201, 200]);
+    expect(two.json<UploadedFile>().id).toBe(one.json<UploadedFile>().id);
+    expect(app.files!.list(conv.id)).toHaveLength(1);
+    expect(uploadedLines(log)).toHaveLength(1);
+    // Asked from another conversation: not this one's.
+    const other = app.conversations!.create(f.users.owner.id);
+    expect((await finish(app, f.cookies.owner, other.id, uploadId)).statusCode).toBe(404);
+  });
+
+  it("an unfinished upload's id is its own: a one-request upload or a zip with it is refused (400), the upload goes on", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(10_000);
+    expect(
+      (await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 })).statusCode,
+    ).toBe(201);
+    for (const route of ["files", "zips"]) {
+      const r = await app.inject({
+        method: "POST",
+        url: `/api/conversations/${conv.id}/${route}`,
+        headers: {
+          ...WRITE,
+          cookie: f.cookies.owner,
+          "content-type": "application/octet-stream",
+          "x-file-name": encodeURIComponent(route === "files" ? "메모.txt" : "묶음.zip"),
+          "x-upload-id": uploadId,
+        },
+        payload: Buffer.from("PK\u0005\u0006".padEnd(22, "\u0000"), "latin1"),
+      });
+      expect([route, r.statusCode, r.json()]).toEqual([route, 400, { error: "invalid_request" }]);
+    }
+    expect(app.files!.list(conv.id)).toEqual([]);
+    for (const [k, p] of piecesOf(file).entries())
+      expect((await put(app, f.cookies.owner, conv.id, uploadId, k + 1, p)).statusCode).toBe(200);
+    expect((await finish(app, f.cookies.owner, conv.id, uploadId)).statusCode).toBe(201);
+    expect(app.files!.list(conv.id)).toHaveLength(1);
+  });
+
+  it("the same piece with other bytes ends the upload (409)", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    await put(app, f.cookies.owner, conv.id, uploadId, 1, piecesOf(m4a(10_000))[0]!);
+    const r = await put(app, f.cookies.owner, conv.id, uploadId, 1, piecesOf(m4a(10_000, 9))[0]!);
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "upload_piece_conflict" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+
+  it("an unknown upload is 404 with this server's boot id", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const s = await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    const boot = s.json<{ boot: string }>().boot;
+    const r = await finish(app, f.cookies.owner, conv.id, crypto.randomUUID());
+    expect([r.statusCode, r.json()]).toEqual([404, { error: "upload_not_found", boot }]);
+  });
+});
+
+describe("C4 cancel: by upload id, at once", () => {
+  it("before the start: the start is refused and the record resolved", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    const r = await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    expect(app.files!.isCancelled(f.users.owner.id, uploadId)).toBe(false);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+
+  it("between pieces: gone at once, a late piece or finish finds nothing; a late start is refused", async () => {
+    const { app, f, dataDir, log } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(10_000);
+    const body = { uploadId, name: "a.m4a", bytes: 10_000 };
+    await start(app, f.cookies.owner, conv.id, body);
+    await put(app, f.cookies.owner, conv.id, uploadId, 1, piecesOf(file)[0]!);
+    // Its file is named by whose upload it is (ids only — never a name or a size).
+    expect(bigFiles(dataDir)).toEqual([`${f.users.owner.id}.${uploadId}.big`]);
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    await vi.waitFor(() => expect(bigFiles(dataDir)).toEqual([]));
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 2, piecesOf(file)[1]!)).statusCode).toBe(404);
+    expect((await finish(app, f.cookies.owner, conv.id, uploadId)).statusCode).toBe(404);
+    // The record stays for a late start of it — which it refuses (and so resolves).
+    expect((await start(app, f.cookies.owner, conv.id, body)).json()).toEqual({ error: "upload_cancelled" });
+    expect(uploadedLines(log).map((l) => l.fileCode)).toContain("upload_cancelled");
+  });
+
+  it("while a piece comes in: its receive stops at once (409), nothing is kept", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    // A body that sends half a piece and then waits for ever.
+    const slow = new Readable({ read() {} });
+    slow.push(Buffer.alloc(PIECE / 2, 1));
+    const pending = put(app, f.cookies.owner, conv.id, uploadId, 1, slow, {
+      sha: sha(Buffer.alloc(PIECE, 1)),
+      headers: { "content-length": String(PIECE) },
+    });
+    await vi.waitFor(() =>
+      expect(fs.readdirSync(path.join(dataDir, "uploads-tmp")).some((n) => n.endsWith(".part"))).toBe(true),
+    );
+    const t0 = Date.now();
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    const r = await pending;
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    expect(fs.readdirSync(path.join(dataDir, "uploads-tmp"))).toEqual([]);
+  });
+
+  it("right before it is stored, or after: never kept (the store's cancel rule)", async () => {
+    let hold: (() => Promise<void>) | undefined;
+    const { app, f } = await newApp({ extra: { files: { beforeCommit: async () => hold?.() } } });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const file = m4a(10_000);
+    // During the finish: the store finds the record (not consumed before) and refuses.
+    const uploadId = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    for (const [k, p] of piecesOf(file).entries())
+      await put(app, f.cookies.owner, conv.id, uploadId, k + 1, p);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let arrived!: () => void;
+    const there = new Promise<void>((r) => (arrived = r));
+    hold = async () => {
+      arrived();
+      await held;
+    };
+    const pending = finish(app, f.cookies.owner, conv.id, uploadId);
+    await there;
+    hold = undefined;
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    release();
+    const r = await pending;
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    expect(app.files!.list(conv.id)).toEqual([]);
+    // After: the stored, unsent file is deleted (as an upload's).
+    const { uploadId: after, answer } = await sendAll(app, f.cookies.owner, conv.id, file);
+    expect(answer.statusCode).toBe(201);
+    expect((await cancel(app, f.cookies.owner, after)).statusCode).toBe(200);
+    expect(app.files!.list(conv.id)).toEqual([]);
+  });
+});
+
+describe("C5 kept an hour after the last piece, 6 hours in all, never across a restart", () => {
+  it("59 minutes after a piece the next one is taken; past an hour the upload is gone (410)", async () => {
+    const clock = { t: 1_000_000 };
+    const { app, f, dataDir, log } = await newApp({ clock });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [p1, p2, p3] = piecesOf(m4a(10_000));
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!);
+    clock.t += 59 * 60_000;
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 2, p2!)).statusCode).toBe(200);
+    clock.t += 60 * 60_000 + 1000;
+    const late = await put(app, f.cookies.owner, conv.id, uploadId, 3, p3!);
+    expect([late.statusCode, late.json()]).toEqual([410, { error: "upload_expired" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect(log.some((l) => l.msg === "file.upload_expired" && l.count === 1)).toBe(true);
+  });
+
+  it("pieces every 30 minutes: past 6 hours from its start it is gone all the same", async () => {
+    const clock = { t: 1_000_000 };
+    const { app, f } = await newApp({
+      clock,
+      extra: { bigUploads: { limits: { ...LIMITS, bigBytes: 200_000 } } },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(100_000);
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 100_000 });
+    const pieces = piecesOf(file);
+    let k = 0;
+    for (; k < 12; k++) {
+      expect((await put(app, f.cookies.owner, conv.id, uploadId, k + 1, pieces[k]!)).statusCode).toBe(200);
+      clock.t += 30 * 60_000;
+    }
+    clock.t += 1000;
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, k + 1, pieces[k]!)).json()).toEqual({
+      error: "upload_expired",
+    });
+  });
+
+  it("one nothing comes for is removed by the timer (a count in the log)", async () => {
+    const clock = { t: 1_000_000 };
+    const { app, f, dataDir, log } = await newApp({
+      clock,
+      extra: { bigUploads: { limits: { ...LIMITS, sweepMs: 20 } } },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    await start(app, f.cookies.owner, conv.id, {
+      uploadId: crypto.randomUUID(),
+      name: "a.m4a",
+      bytes: 10_000,
+    });
+    expect(bigFiles(dataDir)).toHaveLength(1);
+    clock.t += 60 * 60_000 + 1;
+    await vi.waitFor(() => expect(bigFiles(dataDir)).toEqual([]));
+    expect(log.some((l) => l.msg === "file.upload_expired" && l.count === 1)).toBe(true);
+  });
+
+  it("a restart (the folder's own database): the pieces go at start, a count is logged, the upload is unknown", async () => {
+    const dataDir = path.join(tmp(), "data");
+    const one = await newApp({ file: true, dataDir });
+    const conv = one.app.conversations!.create(one.f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const s = await start(one.app, one.f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    const firstBoot = s.json<{ boot: string }>().boot;
+    await put(one.app, one.f.cookies.owner, conv.id, uploadId, 1, piecesOf(m4a(10_000))[0]!);
+    await closers.pop()!();
+    expect(bigFiles(dataDir)).toHaveLength(1);
+    const two = await newApp({ file: true, dataDir, family: false });
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect(two.log.some((l) => l.msg === "file.upload_dropped" && l.count === 1)).toBe(true);
+    // The sweep's own count is of store files only.
+    expect(two.log.some((l) => l.msg === "file.swept")).toBe(false);
+    // The same account's session, in the same database.
+    const r = await finish(two.app, one.f.cookies.owner, conv.id, uploadId);
+    expect(r.statusCode).toBe(404);
+    expect(r.json<{ boot: string }>().boot).not.toBe(firstBoot);
+  });
+});
+
+describe("C6 room: three a user, the server's room, the disk", () => {
+  it("a fourth unfinished upload of one user is 429 (any tab or device)", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    for (let k = 0; k < 3; k++)
+      expect(
+        (
+          await start(app, f.cookies.owner, conv.id, {
+            uploadId: crypto.randomUUID(),
+            name: "a.m4a",
+            bytes: 9000,
+          })
+        ).statusCode,
+      ).toBe(201);
+    const r = await start(app, f.cookies.owner, conv.id, {
+      uploadId: crypto.randomUUID(),
+      name: "a.m4a",
+      bytes: 9000,
+    });
+    expect([r.statusCode, r.json()]).toEqual([429, { error: "too_many_uploads" }]);
+  });
+
+  it("at the server's room, two starts at once: one is taken, the other 507 (10 times)", async () => {
+    // Room for one upload of 10,000 bytes (+ its piece) and not two.
+    const { app, f } = await newApp({ extra: { bigUploads: { limits: { ...LIMITS, totalBytes: 20_000 } } } });
+    for (let n = 0; n < 10; n++) {
+      const a = app.conversations!.create(f.users.owner.id);
+      const b = app.conversations!.create(f.users.shared.id);
+      const ids = [crypto.randomUUID(), crypto.randomUUID()];
+      const [x, y] = await Promise.all([
+        start(app, f.cookies.owner, a.id, { uploadId: ids[0], name: "a.m4a", bytes: 10_000 }),
+        start(app, f.cookies.shared, b.id, { uploadId: ids[1], name: "b.m4a", bytes: 10_000 }),
+      ]);
+      expect([x.statusCode, y.statusCode].sort()).toEqual([201, 507]);
+      expect((x.statusCode === 507 ? x : y).json()).toEqual({ error: "upload_disk_full" });
+      // The room is free again for the next round.
+      if (x.statusCode === 201) await cancel(app, f.cookies.owner, ids[0]!);
+      else await cancel(app, f.cookies.shared, ids[1]!);
+      await vi.waitFor(() => expect(app.bigUploads!.size).toBe(0));
+    }
+  });
+
+  it("the disk: a start needs its size over the margin; a piece below the margin ends the upload (507)", async () => {
+    let free = 10_000 + 1000;
+    const { app, f, dataDir } = await newApp({ free: () => free });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const short = await start(app, f.cookies.owner, conv.id, {
+      uploadId: crypto.randomUUID(),
+      name: "a.m4a",
+      bytes: 10_001,
+    });
+    expect([short.statusCode, short.json()]).toEqual([507, { error: "upload_disk_full" }]);
+    const uploadId = crypto.randomUUID();
+    expect(
+      (await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 })).statusCode,
+    ).toBe(201);
+    free = 999;
+    const r = await put(app, f.cookies.owner, conv.id, uploadId, 1, piecesOf(m4a(10_000))[0]!);
+    expect([r.statusCode, r.json()]).toEqual([507, { error: "upload_disk_full" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+});
+
+describe("C8 who may: the conversation's owner, this session's account; names masked; codes logged", () => {
+  it("a shared viewer and a stranger get 403 at every step; another account's session 409; nothing is kept", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    shareWithShared(f, conv.id);
+    const uploadId = crypto.randomUUID();
+    for (const cookie of [f.cookies.shared, f.cookies.stranger]) {
+      expect((await start(app, cookie, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 })).statusCode).toBe(
+        403,
+      );
+      expect((await put(app, cookie, conv.id, uploadId, 1, m4a(PIECE))).statusCode).toBe(403);
+      expect((await finish(app, cookie, conv.id, uploadId)).statusCode).toBe(403);
+    }
+    // Without the CSRF header: refused before anything.
+    const noCsrf = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${conv.id}/uploads`,
+      headers: { ...LOCAL, cookie: f.cookies.owner },
+      payload: { uploadId, name: "a.m4a", bytes: 10_000 },
+    });
+    expect(noCsrf.statusCode).toBe(403);
+    // A write decided for another account (#308): refused, nothing started.
+    const other = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${conv.id}/uploads`,
+      headers: { ...WRITE, cookie: f.cookies.owner, [ACCOUNT_HEADER]: f.users.shared.id },
+      payload: { uploadId, name: "a.m4a", bytes: 10_000 },
+    });
+    expect([other.statusCode, other.json()]).toEqual([409, { error: "account_mismatch" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+
+  it("another user's upload id: their cancel, pieces and finish change nothing of the owner's upload", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const theirs = app.conversations!.create(f.users.stranger.id);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(10_000);
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    expect((await cancel(app, f.cookies.stranger, uploadId)).statusCode).toBe(200);
+    expect((await put(app, f.cookies.stranger, theirs.id, uploadId, 1, piecesOf(file)[0]!)).statusCode).toBe(
+      404,
+    );
+    expect((await finish(app, f.cookies.stranger, theirs.id, uploadId)).statusCode).toBe(404);
+    for (const [k, p] of piecesOf(file).entries())
+      expect((await put(app, f.cookies.owner, conv.id, uploadId, k + 1, p)).statusCode).toBe(200);
+    expect((await finish(app, f.cookies.owner, conv.id, uploadId)).statusCode).toBe(201);
+  });
+
+  it("a known secret in the name: masked in the row, the list and the answers; never in a log", async () => {
+    const { app, f, log } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const secret = `sk-ant-BIGNAMESECRET${"q".repeat(24)}`;
+    knownSecrets.add(secret);
+    closers.push(() => knownSecrets.remove(secret));
+    const { answer } = await sendAll(app, f.cookies.owner, conv.id, m4a(10_000), `회의-${secret}.m4a`);
+    expect(answer.statusCode).toBe(201);
+    const listed = await app.inject({
+      method: "GET",
+      url: `/api/conversations/${conv.id}/files`,
+      headers: { ...LOCAL, cookie: f.cookies.owner },
+    });
+    for (const text of [
+      answer.body,
+      listed.body,
+      JSON.stringify(app.files!.list(conv.id)),
+      JSON.stringify(log),
+    ])
+      expect(text).not.toContain(secret);
+    expect(answer.json<UploadedFile>().name).toContain("회의-");
+  });
+
+  it("every result code is loggable, and the two lists are the same", () => {
+    expect([...LOGGABLE_FILE_CODES].sort()).toEqual([...FILE_CODES].sort());
+  });
+});
+
+describe("C9 the conversation's 20 places", () => {
+  it("full: the start is refused (409); a place taken meanwhile: the finish is refused, nothing kept", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const add = (n: number) =>
+      Promise.all(
+        Array.from({ length: n }, (_, k) =>
+          app.inject({
+            method: "POST",
+            url: `/api/conversations/${conv.id}/files`,
+            headers: {
+              ...WRITE,
+              cookie: f.cookies.owner,
+              "content-type": "application/octet-stream",
+              "x-file-name": encodeURIComponent(`t${k}.txt`),
+              "x-upload-id": crypto.randomUUID(),
+            },
+            payload: Buffer.from(`file ${k}\n`),
+          }),
+        ),
+      );
+    await add(19);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(10_000);
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    for (const [k, p] of piecesOf(file).entries())
+      await put(app, f.cookies.owner, conv.id, uploadId, k + 1, p);
+    // Another tab takes the last place.
+    expect((await add(1))[0]!.statusCode).toBe(201);
+    const r = await finish(app, f.cookies.owner, conv.id, uploadId);
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "too_many_files" }]);
+    expect(app.files!.list(conv.id)).toHaveLength(20);
+    expect(bigFiles(dataDir)).toEqual([]);
+    const full = await start(app, f.cookies.owner, conv.id, {
+      uploadId: crypto.randomUUID(),
+      name: "b.m4a",
+      bytes: 9000,
+    });
+    expect([full.statusCode, full.json()]).toEqual([409, { error: "too_many_files" }]);
+  });
+
+  it("two big uploads finishing at once for the last place: exactly one is kept (10 times)", async () => {
+    const { app, f, db } = await newApp();
+    for (let n = 0; n < 10; n++) {
+      const conv = app.conversations!.create(f.users.owner.id);
+      for (let k = 0; k < 19; k++)
+        db.$client
+          .prepare(
+            `INSERT INTO files (id, user_id, conversation_id, message_id, upload_id, name, kind, media_type, bytes, sha256, created_at)
+             VALUES (?, ?, ?, NULL, NULL, ?, 'txt', 'text/plain', 1, '', ?)`,
+          )
+          .run(crypto.randomUUID(), f.users.owner.id, conv.id, `t${k}.txt`, Date.now());
+      const ids = [crypto.randomUUID(), crypto.randomUUID()];
+      const file = m4a(10_000);
+      for (const id of ids) {
+        await start(app, f.cookies.owner, conv.id, { uploadId: id, name: "a.m4a", bytes: 10_000 });
+        for (const [k, p] of piecesOf(file).entries()) await put(app, f.cookies.owner, conv.id, id, k + 1, p);
+      }
+      const rs = await Promise.all(ids.map((id) => finish(app, f.cookies.owner, conv.id, id)));
+      expect(rs.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+      expect(app.files!.list(conv.id)).toHaveLength(20);
+    }
+  });
+});
+
+describe("C10 the backup lock, write failures", () => {
+  it("a backup holding the lock: the finish waits and then stores; the pieces were never in a backup root", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = m4a(10_000);
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    for (const [k, p] of piecesOf(file).entries())
+      await put(app, f.cookies.owner, conv.id, uploadId, k + 1, p);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const backup = app.fileWrites.exclusive(() => held);
+    const pending = finish(app, f.cookies.owner, conv.id, uploadId);
+    let done = false;
+    void pending.then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(done).toBe(false);
+    release();
+    await backup;
+    expect((await pending).statusCode).toBe(201);
+  });
+
+  it("a piece that cannot be written, a store that fails: 500 upload_failed, nothing left anywhere", async () => {
+    let fail: "write" | "store" | undefined;
+    const { app, f, dataDir } = await newApp({
+      extra: {
+        bigUploads: {
+          fault: (step) => {
+            if (step === fail) throw Object.assign(new Error("injected"), { code: "EIO" });
+          },
+        },
+      },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const file = m4a(10_000);
+    fail = "write";
+    const a = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId: a, name: "a.m4a", bytes: 10_000 });
+    const r = await put(app, f.cookies.owner, conv.id, a, 1, piecesOf(file)[0]!);
+    expect([r.statusCode, r.json()]).toEqual([500, { error: "upload_failed" }]);
+    expect(fs.readdirSync(path.join(dataDir, "uploads-tmp"))).toEqual([]);
+    fail = "store";
+    const { answer } = await sendAll(app, f.cookies.owner, conv.id, file);
+    expect([answer.statusCode, answer.json()]).toEqual([500, { error: "upload_failed" }]);
+    expect(fs.readdirSync(path.join(dataDir, "uploads-tmp"))).toEqual([]);
+    expect(app.files!.list(conv.id)).toEqual([]);
+  });
+
+  it("50 MB and less, one request as before: a 51 MB text is still refused by its length (413)", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const r = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${conv.id}/files`,
+      headers: {
+        ...WRITE,
+        cookie: f.cookies.owner,
+        "content-type": "application/octet-stream",
+        "x-file-name": encodeURIComponent("큰.m4a"),
+        "x-upload-id": crypto.randomUUID(),
+        "content-length": String(51 * 1024 * 1024),
+      },
+      payload: Buffer.alloc(16),
+    });
+    expect([r.statusCode, r.json()]).toEqual([413, { error: "file_too_large" }]);
+  });
+});

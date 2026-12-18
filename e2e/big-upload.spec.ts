@@ -1,0 +1,843 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { csrf, newConversation, newMember, signIn } from "./helpers.js";
+
+/**
+ * Big audio and video uploads (#376, spec v2 C1·C2·C3·C4·C7·C9): a file over 50 MB goes in pieces of 8 MB from this
+ * page — a start, the pieces, a finish — one file at a time, and after a break it carries on from where the server
+ * is. The files are synthetic and sparse (their kind's head, then zeros: the server's content check reads the head
+ * only). Each test has an account of its own (the server allows three unfinished big uploads a user).
+ *
+ * The page's own `fetch` is watched (`watchUploads`): every start, piece and finish as the app sends it — what it is,
+ * its body's size — and the test's hands on them: a piece or a finish held until let go (so a test acts at 30–60 %),
+ * or an answer lost (the server got the request, the app sees the network fail). A break of the network itself is
+ * `page.route` (C3 (a)) and `context.setOffline` (C3 (c)). What reached the server: the requests the browser finished.
+ *
+ * @heavy: seconds of uploads each and two outages of 30 s and 2 min — in CI the `big-upload` shard (a server of its
+ * own, no retries: T5–T7); its time limits are each test's.
+ */
+
+test.use({ serviceWorkers: "block" });
+
+const MB = 1024 * 1024;
+const PIECE = 8 * MB;
+/** 120 MB: 15 pieces — piece 6 starts at 33 %. */
+const BIG = 120 * MB;
+const AT_33 = 6;
+const WAITING = "연결을 기다리는 중이에요. 연결되면 이어서 보낼게요.";
+const QUEUED = "차례를 기다리는 중";
+const TOO_MANY =
+  "한 대화의 파일은 20개까지예요(에이전트가 만든 파일 포함). 다 차면 새 대화에서 이어서 해 주세요.";
+/** Unfinished uploads on the e2e server (its DATA_DIR, playwright.config.ts): `<user>.<upload>.big`. */
+const UPLOADS_TMP = path.join(".e2e", "data", "uploads-tmp");
+
+const HEAD = {
+  m4a: Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypM4A ")]),
+  mp4: Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom")]),
+  mov: Buffer.concat([Buffer.from([0, 0, 0, 0x14]), Buffer.from("ftypqt  ")]),
+  mp3: Buffer.from("ID3\u0004\u0000\u0000\u0000\u0000\u0000\u0000", "latin1"),
+  wav: Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x24, 0, 0, 0]), Buffer.from("WAVE")]),
+  png: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  pdf: Buffer.from("%PDF-1.7\n"),
+};
+
+const tag = () => crypto.randomBytes(4).toString("hex");
+const chips = (page: Page) => page.getByTestId("attachment");
+
+/** A folder for this test's synthetic files, removed after it. */
+function scratch() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-e2e-big-upload-"));
+  return {
+    /** A sparse file of `bytes`: `head`, then zeros (nothing else is written). */
+    file(name: string, bytes: number, head: Buffer) {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, head);
+      fs.truncateSync(file, bytes);
+      return file;
+    },
+    remove: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+/** The SHA-256 of a file on disk, as `shasum -a 256` gives it. */
+async function sha256File(file: string) {
+  const h = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(file)) h.update(chunk as Buffer);
+  return h.digest("hex");
+}
+
+type Sent = { what: "start" | "piece" | "finish"; uploadId: string; seq: number; bytes: number; at: number };
+type ChipState = { el: number; at: number; status: string | null; progress: string | null };
+type Watch = {
+  log: Sent[];
+  hold: string[];
+  parked: string[];
+  release: Record<string, () => void>;
+  lose: string[];
+  chips: ChipState[];
+};
+
+/**
+ * Watches the page's big uploads from its first script on: every request of theirs as the app sends it, and every
+ * change of a chip's status and progress (in order, per chip element). Keys: `start`, `piece:<n>`, `finish`.
+ */
+async function watchUploads(page: Page) {
+  await page.addInitScript(() => {
+    const big: Watch = { log: [], hold: [], parked: [], release: {}, lose: [], chips: [] };
+    (window as unknown as { __big: Watch }).__big = big;
+    const real = window.fetch.bind(window);
+    const START = /^\/api\/conversations\/[^/]+\/uploads$/;
+    const PIECE_URL = /^\/api\/conversations\/[^/]+\/uploads\/([^/]+)\/pieces\/(\d+)$/;
+    const FINISH = /^\/api\/conversations\/[^/]+\/uploads\/([^/]+)\/finish$/;
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(href, location.href);
+      const method = (init?.method ?? "GET").toUpperCase();
+      let what: Sent["what"] | undefined;
+      let uploadId = "";
+      let seq = 0;
+      const piece = PIECE_URL.exec(url.pathname);
+      const finish = FINISH.exec(url.pathname);
+      if (method === "POST" && START.test(url.pathname)) {
+        what = "start";
+        try {
+          uploadId = (JSON.parse(String(init?.body)) as { uploadId: string }).uploadId;
+        } catch {
+          uploadId = "?";
+        }
+      } else if (method === "PUT" && piece) {
+        what = "piece";
+        uploadId = decodeURIComponent(piece[1]!);
+        seq = Number(piece[2]);
+      } else if (method === "POST" && finish) {
+        what = "finish";
+        uploadId = decodeURIComponent(finish[1]!);
+      }
+      if (!what) return real(input, init);
+      const key = what === "piece" ? `piece:${seq}` : what;
+      const held = big.hold.indexOf(key);
+      if (held >= 0) {
+        big.hold.splice(held, 1);
+        big.parked.push(key);
+        // Held until the test lets it go — or the app gives it up (its ✕, its deadline, offline).
+        await new Promise<void>((resolve, reject) => {
+          big.release[key] = resolve;
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+            once: true,
+          });
+        });
+      }
+      const body = init?.body;
+      const bytes =
+        body instanceof Blob
+          ? body.size
+          : typeof body === "string"
+            ? new TextEncoder().encode(body).length
+            : 0;
+      big.log.push({ what, uploadId, seq, bytes, at: Date.now() });
+      const lost = big.lose.indexOf(key);
+      if (lost >= 0) {
+        big.lose.splice(lost, 1);
+        // The server gets it and answers; the answer never reaches the app.
+        const r = await real(input, init);
+        await r.arrayBuffer().catch(() => undefined);
+        throw new TypeError("Failed to fetch");
+      }
+      return real(input, init);
+    };
+    const ids = new WeakMap<Element, number>();
+    const last = new WeakMap<Element, string>();
+    let n = 0;
+    new MutationObserver(() => {
+      for (const el of document.querySelectorAll('[data-testid="attachment"]')) {
+        if (!ids.has(el)) ids.set(el, ++n);
+        const status = el.getAttribute("data-status");
+        const progress = el.getAttribute("data-progress");
+        const now = `${status}|${progress}`;
+        if (last.get(el) === now) continue;
+        last.set(el, now);
+        big.chips.push({ el: ids.get(el)!, at: Date.now(), status, progress });
+      }
+    }).observe(document, { subtree: true, childList: true, attributes: true });
+  });
+}
+
+const sentLog = (page: Page) => page.evaluate(() => (window as unknown as { __big: Watch }).__big.log);
+const chipLog = (page: Page) => page.evaluate(() => (window as unknown as { __big: Watch }).__big.chips);
+/** The next request of this key is held until `release`. */
+const hold = (page: Page, key: string) =>
+  page.evaluate((k) => (window as unknown as { __big: Watch }).__big.hold.push(k), key);
+const parked = (page: Page, key: string) =>
+  page.waitForFunction((k) => (window as unknown as { __big: Watch }).__big.parked.includes(k), key);
+const release = (page: Page, key: string) =>
+  page.evaluate((k) => (window as unknown as { __big: Watch }).__big.release[k]?.(), key);
+/** The next request of this key reaches the server; its answer is lost on the way back. */
+const lose = (page: Page, key: string) =>
+  page.evaluate((k) => (window as unknown as { __big: Watch }).__big.lose.push(k), key);
+
+/** Pieces the server answered (the browser finished their request), by piece number, as they came. */
+function arrivals(page: Page) {
+  const got: { seq: number; at: number }[] = [];
+  page.on("requestfinished", (r) => {
+    const m = /\/uploads\/[^/]+\/pieces\/(\d+)$/.exec(new URL(r.url()).pathname);
+    if (m && r.method() === "PUT") got.push({ seq: Number(m[1]), at: Date.now() });
+  });
+  return got;
+}
+/** How many pieces reached the server more than once. */
+const twice = (got: { seq: number }[]) => {
+  const n = new Map<number, number>();
+  for (const g of got) n.set(g.seq, (n.get(g.seq) ?? 0) + 1);
+  return [...n.values()].filter((k) => k > 1).length;
+};
+
+/** Leaving the page now: whether the page asks first (its `beforeunload` prevented). */
+const leaveAsks = (page: Page) =>
+  page.evaluate(() => {
+    const e = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  });
+
+/** The unfinished upload's file on the server, if any. */
+const leftover = (uploadId: string) => {
+  try {
+    return fs.readdirSync(UPLOADS_TMP).filter((n) => n.endsWith(`.${uploadId}.big`));
+  } catch {
+    return [];
+  }
+};
+
+type Listed = { id: string; name: string; bytes: number; uploadId: string | null; messageId: string | null };
+async function listed(request: APIRequestContext, conversationId: string) {
+  const r = await request.get(`/api/conversations/${conversationId}/files`);
+  expect(r.status()).toBe(200);
+  return ((await r.json()) as { items: Listed[] }).items;
+}
+/** The stored file's bytes, as served. */
+async function servedSha(request: APIRequestContext, fileId: string) {
+  const r = await request.get(`/api/files/${fileId}/content`);
+  expect(r.status()).toBe(200);
+  return crypto
+    .createHash("sha256")
+    .update(await r.body())
+    .digest("hex");
+}
+async function uploadText(request: APIRequestContext, baseURL: string, conversationId: string, name: string) {
+  const r = await request.post(`/api/conversations/${conversationId}/files`, {
+    headers: {
+      ...csrf(baseURL),
+      "content-type": "application/octet-stream",
+      "x-file-name": encodeURIComponent(name),
+      "x-upload-id": crypto.randomUUID(),
+    },
+    data: Buffer.from(`메모 ${name}\n`),
+  });
+  expect(r.status(), await r.text()).toBe(201);
+}
+
+/** A fresh account in this page (its own unfinished uploads), watched from the first page on. */
+async function freshAccount(
+  page: Page,
+  browser: Parameters<typeof newMember>[0],
+  baseURL: string,
+  label: string,
+) {
+  await watchUploads(page);
+  const who = await newMember(browser, baseURL, label);
+  await signIn(page, baseURL, who);
+  return who;
+}
+async function openConversation(page: Page, baseURL: string, title: string) {
+  const c = await newConversation(page.request, baseURL, `${title} ${tag()}`);
+  await page.goto(`/c/${c.id}`);
+  await expect(page.locator(".topbar .title")).toHaveText(c.title);
+  return c;
+}
+/** Through the sidebar (a drawer on a narrow screen): no reload — the page and its uploads stay. */
+async function sidebarTo(page: Page, isMobile: boolean, link: RegExp | string) {
+  if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
+  await page.getByTestId("sidebar").getByRole("link", { name: link }).first().click();
+}
+async function send(page: Page, text: string) {
+  await page.getByLabel("메시지 입력").fill(text);
+  await page.getByLabel("메시지 입력").press("Enter");
+}
+/** The one upload this page started: its id, and every request of it as sent. */
+async function theUpload(page: Page) {
+  const log = await sentLog(page);
+  const ids = [...new Set(log.map((s) => s.uploadId))];
+  expect(ids).toHaveLength(1);
+  return { uploadId: ids[0]!, log };
+}
+
+test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
+  test.describe.configure({ retries: 0 });
+
+  test("C1 (a)·C7 (a)(d) — 120 MB M4A: pieces of 8 MB at most, '나눠 보내는 중 n%' never back and 100 before done, the page asks before leaving; sent, stored whole", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c1a");
+    const c = await openConversation(page, baseURL!, "큰 녹음");
+    const files = scratch();
+    try {
+      const file = files.file("회의 녹음.m4a", BIG, HEAD.m4a);
+      const want = await sha256File(file);
+      expect(await leaveAsks(page), "no big upload: the page does not ask").toBe(false);
+      await hold(page, "finish");
+      await page.getByTestId("file-input").setInputFiles(file);
+      await parked(page, "finish");
+      await expect(chips(page)).toHaveCount(1);
+      // Every piece in: 100 % while its finish is on its way.
+      await expect(chips(page).first()).toContainText("나눠 보내는 중 100%");
+      await expect(chips(page).first()).toHaveAttribute("data-status", "uploading");
+      expect(await leaveAsks(page), "a big upload under way: the page asks").toBe(true);
+      await release(page, "finish");
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 30_000 });
+      await expect(chips(page).first()).toContainText("회의 녹음.m4a");
+      expect(await leaveAsks(page), "done: the page no longer asks").toBe(false);
+
+      const { uploadId, log } = await theUpload(page);
+      expect(log.filter((s) => s.what === "piece").map((s) => s.seq)).toEqual(
+        Array.from({ length: 15 }, (_, i) => i + 1),
+      );
+      expect(Math.max(...log.map((s) => s.bytes)), "every request's body ≤ 8 MB").toBeLessThanOrEqual(PIECE);
+      // The progress as drawn: whole percents, never back, 100 last before done.
+      const states = await chipLog(page);
+      const mine = states.filter((s) => s.el === states[0]!.el);
+      const shown = mine.filter((s) => s.progress !== null).map((s) => Number(s.progress));
+      expect(shown.length).toBeGreaterThan(2);
+      expect(
+        [...shown].sort((a, b) => a - b),
+        "never back",
+      ).toEqual(shown);
+      const firstDone = mine.findIndex((s) => s.status === "done");
+      expect(mine.slice(0, firstDone).at(-1)?.progress).toBe("100");
+
+      await send(page, "이 녹음 봐 줘");
+      const sent = page.getByTestId("user-message").last();
+      await expect(sent.getByTestId("file-ref")).toHaveCount(1);
+      await expect(sent.getByTestId("file-ref")).toContainText("회의 녹음.m4a");
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({ bytes: BIG, uploadId, name: "회의 녹음.m4a" });
+      expect(items[0]!.messageId).not.toBeNull();
+      expect(await servedSha(page.request, items[0]!.id)).toBe(want);
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C1 (b) — on the new-chat screen: the file makes the conversation; after done, Enter sends it there", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C1 (b))");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c1b");
+    await page.goto("/");
+    await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
+    const files = scratch();
+    try {
+      const file = files.file("새 대화 녹음.m4a", BIG, HEAD.m4a);
+      const want = await sha256File(file);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await page.getByLabel("메시지 입력").fill("새 대화에 올린 녹음이야");
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      await page.getByLabel("메시지 입력").press("Enter");
+      await expect(page).toHaveURL(/\/c\/[^/?]+$/, { timeout: 15_000 });
+      const id = new URL(page.url()).pathname.split("/").pop()!;
+      await expect(page.getByTestId("user-message").getByTestId("file-ref")).toHaveCount(1);
+      const { uploadId } = await theUpload(page);
+      const items = await listed(page.request, id);
+      expect(items.map((f) => [f.uploadId, f.bytes])).toEqual([[uploadId, BIG]]);
+      expect(await servedSha(page.request, items[0]!.id)).toBe(want);
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C1 (b)·C7 — started on the new-chat screen, to settings and back: the same conversation, its chip and progress back; Enter sends it there", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (plan v2 P8)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-newchat-away");
+    await page.goto("/");
+    await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
+    const files = scratch();
+    try {
+      const file = files.file("떠났다 온 녹음.m4a", BIG, HEAD.m4a);
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await parked(page, `piece:${AT_33}`);
+      await sidebarTo(page, isMobile, /설정/);
+      await expect(page).toHaveURL(/\/settings$/);
+      await page.waitForTimeout(5_000);
+      await page.goBack();
+      await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
+      await expect(chips(page)).toHaveCount(1, { timeout: 1_000 });
+      await expect(chips(page).first()).toContainText(/나눠 보내는 중 \d+%/, { timeout: 1_000 });
+      await release(page, `piece:${AT_33}`);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      await expect(chips(page)).toHaveCount(1);
+      await send(page, "다녀와서 보내는 녹음");
+      await expect(page).toHaveURL(/\/c\/[^/?]+$/, { timeout: 15_000 });
+      const id = new URL(page.url()).pathname.split("/").pop()!;
+      await expect(page.getByTestId("user-message").getByTestId("file-ref")).toHaveCount(1);
+      // The conversation the upload went to: the one the message went to, the only one made.
+      const { uploadId } = await theUpload(page);
+      expect((await listed(page.request, id)).map((f) => f.uploadId)).toEqual([uploadId]);
+      const mine = (await (await page.request.get("/api/conversations")).json()) as {
+        items: { id: string }[];
+      };
+      expect(mine.items.map((x) => x.id)).toEqual([id]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C1 (c) — MP3·WAV·MP4·MOV of 60 MB at once: one at a time, the others '차례를 기다리는 중'; four done, four stored", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C1 (c))");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c1c");
+    const c = await openConversation(page, baseURL!, "큰 파일 넷");
+    const files = scratch();
+    try {
+      const picked = [
+        files.file("노래.mp3", 60 * MB, HEAD.mp3),
+        files.file("회의.wav", 60 * MB, HEAD.wav),
+        files.file("발표.mp4", 60 * MB, HEAD.mp4),
+        files.file("현장.MOV", 60 * MB, HEAD.mov),
+      ];
+      const want = await Promise.all(picked.map(sha256File));
+      await hold(page, "piece:2");
+      await page.getByTestId("file-input").setInputFiles(picked);
+      await parked(page, "piece:2");
+      await expect(chips(page)).toHaveCount(4);
+      await expect(chips(page).nth(0)).toContainText(/나눠 보내는 중 \d+%/);
+      for (let i = 1; i < 4; i++) await expect(chips(page).nth(i)).toContainText(QUEUED);
+      await release(page, "piece:2");
+      for (let i = 0; i < 4; i++)
+        await expect(chips(page).nth(i)).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      // One after the other: each upload's requests together, from its start to its finish.
+      const log = await sentLog(page);
+      const order = log.map((s) => s.uploadId);
+      const ids = [...new Set(order)];
+      expect(ids).toHaveLength(4);
+      for (const id of ids) {
+        const first = order.indexOf(id);
+        const lastAt = order.lastIndexOf(id);
+        expect(order.slice(first, lastAt + 1).every((x) => x === id)).toBe(true);
+      }
+      expect(Math.max(...log.map((s) => s.bytes))).toBeLessThanOrEqual(PIECE);
+      const items = await listed(page.request, c.id);
+      expect(items.map((f) => f.name).sort()).toEqual(
+        ["노래.mp3", "발표.mp4", "현장.MOV", "회의.wav"].sort(),
+      );
+      for (const [i, id] of ids.entries()) {
+        const f = items.find((x) => x.uploadId === id)!;
+        expect(await servedSha(page.request, f.id)).toBe(want[i]);
+        expect(leftover(id)).toEqual([]);
+      }
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C2 (a)(b)(c) — over 500 MB and a PDF over 50 MB refused before any request; an M4A whose content is a PNG refused after its pieces", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C2)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c2");
+    const c = await openConversation(page, baseURL!, "거절");
+    let posts = 0;
+    page.on("request", (r) => {
+      if (
+        r.method() !== "GET" &&
+        /\/api\/conversations\/[^/]+\/(files|uploads)/.test(new URL(r.url()).pathname)
+      )
+        posts++;
+    });
+    const files = scratch();
+    try {
+      await page.getByTestId("file-input").setInputFiles(files.file("너무 큰.m4a", 500 * MB + 1, HEAD.m4a));
+      await page.getByTestId("file-input").setInputFiles(files.file("큰 문서.pdf", 51 * MB, HEAD.pdf));
+      await expect(chips(page)).toHaveCount(2);
+      await expect(chips(page).nth(0)).toHaveAttribute("data-status", "failed");
+      await expect(chips(page).nth(0)).toHaveAttribute("title", "500MB를 넘어서 올릴 수 없어요.");
+      await expect(chips(page).nth(1)).toHaveAttribute("data-status", "failed");
+      await expect(chips(page).nth(1)).toHaveAttribute("title", "50MB를 넘어서 올릴 수 없어요.");
+      expect(posts, "refused before anything was sent").toBe(0);
+      for (let i = 0; i < 2; i++) await chips(page).nth(0).getByRole("button", { name: /빼기/ }).click();
+      await expect(chips(page)).toHaveCount(0);
+
+      await page.getByTestId("file-input").setInputFiles(files.file("그림인데.m4a", BIG, HEAD.png));
+      await expect(chips(page).first()).toHaveAttribute("data-status", "failed", { timeout: 60_000 });
+      await expect(chips(page).first()).toHaveAttribute(
+        "title",
+        "파일 내용이 확장자와 달라요. 원래 형식 그대로 올려 주세요.",
+      );
+      const { uploadId, log } = await theUpload(page);
+      expect(log.filter((s) => s.what === "piece")).toHaveLength(15);
+      expect(await listed(page.request, c.id)).toEqual([]);
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C3 (a) — every piece request cut for 30 s: '연결을 기다리는…' within 5 s, the next piece within 10 s of the way back; stored whole", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(120_000);
+    await freshAccount(page, browser, baseURL!, "big-c3a");
+    const c = await openConversation(page, baseURL!, "끊김");
+    const got = arrivals(page);
+    let cut = false;
+    await page.route("**/api/conversations/*/uploads/*/pieces/*", (route) =>
+      cut ? route.abort("internetdisconnected") : route.continue(),
+    );
+    const files = scratch();
+    try {
+      const file = files.file("끊겼던 녹음.m4a", BIG, HEAD.m4a);
+      const want = await sha256File(file);
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await parked(page, `piece:${AT_33}`);
+      cut = true;
+      const cutAt = Date.now();
+      await release(page, `piece:${AT_33}`);
+      await expect(chips(page).first()).toContainText(WAITING, { timeout: 5_000 });
+      await expect(chips(page).first()).toHaveAttribute("data-status", "uploading");
+      await page.waitForTimeout(Math.max(0, cutAt + 30_000 - Date.now()));
+      cut = false;
+      const backAt = Date.now();
+      await expect
+        .poll(() => got.some((g) => g.at >= backAt), {
+          timeout: 10_000,
+          message: "the next piece within 10 s",
+        })
+        .toBe(true);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      const { uploadId } = await theUpload(page);
+      expect(twice(got), "no piece reached the server twice").toBe(0);
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(1);
+      expect(await servedSha(page.request, items[0]!.id)).toBe(want);
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C3 (b) — a piece's answer lost after the server took it: sent again, one piece twice, one file, never back in progress", async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c3b");
+    const c = await openConversation(page, baseURL!, "응답 유실");
+    const got = arrivals(page);
+    const files = scratch();
+    try {
+      const file = files.file("다시 보낸 조각.m4a", BIG, HEAD.m4a);
+      const want = await sha256File(file);
+      await lose(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      const { uploadId } = await theUpload(page);
+      expect(got.filter((g) => g.seq === AT_33)).toHaveLength(2);
+      expect(twice(got)).toBe(1);
+      const states = await chipLog(page);
+      const shown = states.filter((s) => s.progress !== null).map((s) => Number(s.progress));
+      expect(
+        [...shown].sort((a, b) => a - b),
+        "never back",
+      ).toEqual(shown);
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(1);
+      expect(await servedSha(page.request, items[0]!.id)).toBe(want);
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C3 (c) — the browser offline for 2 min: waiting within 5 s, the next piece within 10 s of online; stored whole", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C3 (c))");
+    test.setTimeout(240_000);
+    await freshAccount(page, browser, baseURL!, "big-c3c");
+    const c = await openConversation(page, baseURL!, "오프라인");
+    const got = arrivals(page);
+    const files = scratch();
+    try {
+      const file = files.file("오프라인 녹음.m4a", BIG, HEAD.m4a);
+      const want = await sha256File(file);
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await parked(page, `piece:${AT_33}`);
+      await page.context().setOffline(true);
+      const offAt = Date.now();
+      await release(page, `piece:${AT_33}`);
+      await expect(chips(page).first()).toContainText(WAITING, { timeout: 5_000 });
+      await expect(chips(page).first()).toHaveAttribute("data-status", "uploading");
+      await page.waitForTimeout(Math.max(0, offAt + 120_000 - Date.now()));
+      await page.context().setOffline(false);
+      const backAt = Date.now();
+      await expect
+        .poll(() => got.some((g) => g.at >= backAt), {
+          timeout: 10_000,
+          message: "the next piece within 10 s",
+        })
+        .toBe(true);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      const { uploadId } = await theUpload(page);
+      expect(twice(got)).toBeLessThanOrEqual(1);
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(1);
+      expect(await servedSha(page.request, items[0]!.id)).toBe(want);
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      await page.context().setOffline(false);
+      files.remove();
+    }
+  });
+
+  test("C3 (d) — the start's answer and the finish's answer lost: both asked again, one file", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C3 (d), plan v2: a start's answer lost)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c3d");
+    const c = await openConversation(page, baseURL!, "마치기 유실");
+    const files = scratch();
+    try {
+      const file = files.file("마치기 다시.m4a", BIG, HEAD.m4a);
+      const want = await sha256File(file);
+      await lose(page, "start");
+      await lose(page, "finish");
+      await page.getByTestId("file-input").setInputFiles(file);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      const { uploadId, log } = await theUpload(page);
+      expect(log.filter((s) => s.what === "start")).toHaveLength(2);
+      expect(log.filter((s) => s.what === "finish")).toHaveLength(2);
+      // The start asked again goes on from where the server is: every piece once.
+      expect(log.filter((s) => s.what === "piece")).toHaveLength(15);
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(1);
+      expect(await servedSha(page.request, items[0]!.id)).toBe(want);
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C4 (a)(b) — ✕ at 33 %: the chip goes within 1 s, no piece after it, the server's pieces gone within 10 s, not back on reload; the same file again goes whole", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C4)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c4");
+    const c = await openConversation(page, baseURL!, "빼기");
+    const files = scratch();
+    try {
+      const file = files.file("뺄 녹음.m4a", BIG, HEAD.m4a);
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await parked(page, `piece:${AT_33}`);
+      const { uploadId } = await theUpload(page);
+      expect(leftover(uploadId)).toHaveLength(1);
+      await chips(page).first().getByRole("button", { name: /빼기/ }).click();
+      const removedAt = Date.now();
+      await expect(chips(page)).toHaveCount(0, { timeout: 1_000 });
+      await expect.poll(() => leftover(uploadId), { timeout: 10_000 }).toEqual([]);
+      await page.waitForTimeout(1_000);
+      const after = (await sentLog(page)).filter((s) => s.what === "piece" && s.at >= removedAt);
+      expect(after, "no piece request after ✕").toEqual([]);
+      expect(await listed(page.request, c.id)).toEqual([]);
+      await page.reload();
+      await expect(page.locator(".topbar .title")).toHaveText(c.title);
+      await page.waitForTimeout(1_000);
+      await expect(chips(page)).toHaveCount(0);
+
+      await page.getByTestId("file-input").setInputFiles(file);
+      await expect(chips(page)).toHaveCount(1);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      const again = (await sentLog(page)).filter((s) => s.what === "piece" && s.uploadId !== uploadId);
+      expect(again.map((s) => s.seq)).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.uploadId).not.toBe(uploadId);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C7 (b)(c) — to settings for 5 s and back, then to another conversation and back: the chip and its progress within 1 s each time; it went on meanwhile; one done chip, sent", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c7");
+    const other = await newConversation(page.request, baseURL!, `다른 대화 ${tag()}`);
+    const c = await openConversation(page, baseURL!, "화면 이동");
+    const files = scratch();
+    try {
+      const file = files.file("이동 중 녹음.m4a", BIG, HEAD.m4a);
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await parked(page, `piece:${AT_33}`);
+      // (b) settings for 5 s.
+      await sidebarTo(page, isMobile, /설정/);
+      await expect(page).toHaveURL(/\/settings$/);
+      await page.waitForTimeout(5_000);
+      await page.goBack();
+      await expect(page.locator(".topbar .title")).toHaveText(c.title);
+      await expect(chips(page)).toHaveCount(1, { timeout: 1_000 });
+      await expect(chips(page).first()).toContainText("나눠 보내는 중 33%", { timeout: 1_000 });
+      // (c) another conversation: it goes on there (held again at 60 %), that composer has no chip of it.
+      await hold(page, "piece:10");
+      await sidebarTo(page, isMobile, other.title);
+      await expect(page.locator(".topbar .title")).toHaveText(other.title);
+      await release(page, `piece:${AT_33}`);
+      await parked(page, "piece:10");
+      await page.waitForTimeout(500);
+      await expect(chips(page)).toHaveCount(0);
+      await page.goBack();
+      await expect(page.locator(".topbar .title")).toHaveText(c.title);
+      await expect(chips(page)).toHaveCount(1, { timeout: 1_000 });
+      await expect(chips(page).first()).toContainText("나눠 보내는 중 60%", { timeout: 1_000 });
+      await release(page, "piece:10");
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      await page.waitForTimeout(1_000);
+      await expect(chips(page)).toHaveCount(1);
+      await send(page, "옮겨 다니며 올린 녹음");
+      const sent = page.getByTestId("user-message").last();
+      await expect(sent.getByTestId("file-ref")).toHaveCount(1);
+      expect(await listed(page.request, other.id)).toEqual([]);
+      expect(await listed(page.request, c.id)).toHaveLength(1);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C9 (a)(b) — 20 files: refused before any request; 19 and another tab's file meanwhile: the finish refused with the places' words, 20 files, nothing left", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C9)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c9");
+    const full = await newConversation(page.request, baseURL!, `가득 ${tag()}`);
+    for (let i = 1; i <= 20; i++) await uploadText(page.request, baseURL!, full.id, `메모-${i}.txt`);
+    const files = scratch();
+    try {
+      const file = files.file("자리 없는 녹음.m4a", BIG, HEAD.m4a);
+      await page.goto(`/c/${full.id}`);
+      await expect(page.locator(".topbar .title")).toHaveText(full.title);
+      await expect(chips(page)).toHaveCount(20);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await expect(chips(page)).toHaveCount(21);
+      await expect(chips(page).last()).toHaveAttribute("data-status", "failed");
+      await expect(chips(page).last()).toHaveAttribute("title", TOO_MANY);
+      expect(await sentLog(page), "no request").toEqual([]);
+
+      const c = await newConversation(page.request, baseURL!, `한 자리 ${tag()}`);
+      for (let i = 1; i <= 19; i++) await uploadText(page.request, baseURL!, c.id, `메모-${i}.txt`);
+      await page.goto(`/c/${c.id}`);
+      await expect(page.locator(".topbar .title")).toHaveText(c.title);
+      await expect(chips(page)).toHaveCount(19);
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(file);
+      await parked(page, `piece:${AT_33}`);
+      // Another tab takes the last place meanwhile.
+      await uploadText(page.request, baseURL!, c.id, "다른 탭.txt");
+      await release(page, `piece:${AT_33}`);
+      // Its chip is the last (a list read meanwhile puts the other tab's file before it).
+      const big = chips(page).last();
+      await expect(big).toHaveAttribute("data-status", "failed", { timeout: 60_000 });
+      await expect(big).toHaveAttribute("title", TOO_MANY);
+      const { uploadId } = await theUpload(page);
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(20);
+      expect(items.map((f) => f.name)).toContain("다른 탭.txt");
+      expect(leftover(uploadId)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C8 (e) — a known secret in the name: the chip, the list and the page show the masked name only", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (plan v2 S4)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-secret");
+    // A synthetic key the server keeps (a personal connection): known to it from now on.
+    const secret = `sk-ant-e2e${crypto.randomBytes(16).toString("hex")}`;
+    const made = await page.request.post("/api/connections", {
+      data: { runtime: "claude-code", authType: "api_key", secret },
+      headers: csrf(baseURL!),
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    const c = await openConversation(page, baseURL!, "가린 이름");
+    const files = scratch();
+    try {
+      await page.getByTestId("file-input").setInputFiles(files.file(`회의-${secret}.m4a`, 60 * MB, HEAD.m4a));
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      await expect(chips(page).first()).toContainText("[숨김]");
+      await expect(page.locator("body")).not.toContainText(secret);
+      expect(await chips(page).first().getAttribute("title")).not.toContain(secret);
+      const items = await listed(page.request, c.id);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.name).not.toContain(secret);
+      expect(items[0]!.name).toContain("[숨김]");
+    } finally {
+      files.remove();
+    }
+  });
+});
