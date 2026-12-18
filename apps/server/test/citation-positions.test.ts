@@ -572,22 +572,24 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
     expect(r.removed).toBe(0);
   });
 
-  it("C3 · many U+FEFF on one long line: put back in time linear in the text", () => {
+  it("C3 · many U+FEFF on one long line: put back in time linear in the text", { timeout: 30000 }, () => {
     // 48,000 U+FEFF on a line of 144,000 characters: at most three times the time without them (#370 review 5; a
-    // search or a rewrite per U+FEFF took 4.5 and 6 times).
-    const plain = `${"x ".repeat(48000)}끝[1].`;
-    const marked = `${`x ${BOM}`.repeat(48000)}끝[1].`;
-    expect(cleanReport(marked, cites).body.split(BOM).join("")).toBe(cleanReport(plain, cites).body);
+    // search or a rewrite per U+FEFF took 4.5 and 6 times). Six runs take about 2 s here, about 5 s on a CI runner
+    // (over the 5 s default).
     const best = (t: string) => {
       let ms = Infinity;
+      let body = "";
       for (let i = 0; i < 3; i++) {
         const t0 = performance.now();
-        cleanReport(t, cites);
+        body = cleanReport(t, cites).body;
         ms = Math.min(ms, performance.now() - t0);
       }
-      return ms;
+      return { ms, body };
     };
-    expect(best(marked)).toBeLessThan(3 * best(plain) + 50);
+    const without = best(`${"x ".repeat(48000)}끝[1].`);
+    const marked = best(`${`x ${BOM}`.repeat(48000)}끝[1].`);
+    expect(marked.body.split(BOM).join("")).toBe(without.body);
+    expect(marked.ms).toBeLessThan(3 * without.ms + 50);
   });
 
   it("C3·C9 · 0–3 U+FEFF in nested list markers on one line: read from the innermost, as without them", () => {
