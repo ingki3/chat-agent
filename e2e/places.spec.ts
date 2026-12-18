@@ -48,9 +48,13 @@ async function answer(page: Page, text: string): Promise<Locator> {
   return reply;
 }
 
-/** The map of a list once drawn: the stand-in map inside its frame. */
+/**
+ * The map of a list once drawn: the stand-in map inside its frame. The map loads only once its box is on screen (C2):
+ * a list taller than the screen (long rows on a phone) leaves it above the answer's end, so it is scrolled to first.
+ */
 async function drawnMap(list: Locator): Promise<Frame> {
   const box = list.getByTestId("place-map");
+  await box.scrollIntoViewIfNeeded();
   await expect(box).toHaveAttribute("data-state", "loaded", { timeout: 15_000 });
   const el = box.getByTestId("place-map-frame");
   await expect(el).toHaveAttribute("sandbox", "allow-scripts");
@@ -58,6 +62,14 @@ async function drawnMap(list: Locator): Promise<Frame> {
   expect(frame).not.toBeNull();
   await expect(frame!.getByTestId("fake-map")).toBeVisible();
   return frame!;
+}
+
+/** The map's box on screen, if it is still there (it loads only when seen; a refused one may be gone already). */
+async function showMapBox(page: Page) {
+  await page
+    .getByTestId("place-map")
+    .scrollIntoViewIfNeeded({ timeout: 2_000 })
+    .catch(() => {});
 }
 
 const pins = (frame: Frame) =>
@@ -267,6 +279,7 @@ test("C4 (a)(b)(c)(e): no key, a missing script, a refused key, no coordinates �
   });
   await page.goto(`/c/${id}`);
   await expect(list.getByTestId("place-row")).toHaveCount(3);
+  await showMapBox(page);
   await expect(list.getByTestId("place-map")).toHaveCount(0, { timeout: 1_000 });
   await expect(list.getByTestId("place-map-failed")).toHaveCount(0);
   await expectOrdinaryList(list);
@@ -275,6 +288,7 @@ test("C4 (a)(b)(c)(e): no key, a missing script, a refused key, no coordinates �
   // (b) The map script missing (404): the note in the map's place, the list as in C1.
   await page.route(`**${SDK_PATH}*`, (route) => route.fulfill({ status: 404, body: "" }));
   await page.goto(`/c/${id}`);
+  await showMapBox(page);
   await expect(list.getByTestId("place-map-failed")).toHaveText(
     "지도를 불러오지 못했어요. 목록의 링크로 열 수 있어요.",
     { timeout: 10_000 },
@@ -291,6 +305,7 @@ test("C4 (a)(b)(c)(e): no key, a missing script, a refused key, no coordinates �
     await route.fulfill({ response: res, body: (await res.text()) + refuse });
   });
   await page.goto(`/c/${id}`);
+  await showMapBox(page);
   await expect(list.getByTestId("place-map-failed")).toBeVisible({ timeout: 10_000 });
   await expect(list.getByTestId("place-map-frame")).toHaveCount(0);
   await expectOrdinaryList(list);
@@ -335,6 +350,7 @@ test(
     await openNew(page, baseURL!);
     await answer(page, "/places 서울역 근처 카페");
     const list = page.getByTestId("place-list");
+    await showMapBox(page);
     await expect(list.getByTestId("place-map-frame")).toHaveCount(1);
     const made = Date.now();
     await expect(list.getByTestId("place-map-failed")).toBeVisible({ timeout: 13_000 });
