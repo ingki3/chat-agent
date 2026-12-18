@@ -10,6 +10,7 @@ import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { probeEvery } from "./helpers/probe.js";
 
 /**
  * Big uploads at their real sizes (#376 spec v2 C1·C10(b)): a 500 MB audio file in 8 MB pieces is stored whole, one
@@ -131,30 +132,14 @@ describe.skipIf(process.env.BIG_UPLOAD_SIZE !== "1")("big uploads at their real 
     { timeout: 180_000 },
     async () => {
       const srv = await server();
-      // Each probe has its time on a 100 ms grid from the first; its delay is measured from that time — so a stalled
-      // event loop (the probe's timer firing late) counts as well as a slow answer (review 1). A probe whose time has
-      // passed while the one before it was answered goes at once, from its own time.
-      let slowest = 0;
-      let asked = 0;
-      let polling = true;
-      const poll = (async () => {
-        const first = performance.now();
-        for (let k = 0; polling; k++) {
-          const due = first + k * 100;
-          const wait = due - performance.now();
-          if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-          if (!polling) break;
-          const h = await srv.app.inject({ method: "GET", url: "/api/health", headers: LOCAL });
-          expect(h.statusCode).toBe(200);
-          slowest = Math.max(slowest, performance.now() - due);
-          asked++;
-          // Times already past are skipped (one probe per 100 ms, never a burst after a stall).
-          k = Math.max(k, Math.floor((performance.now() - first) / 100));
-        }
-      })();
+      // Every 100 ms on a fixed grid, each delay from the time it was due (`probeEvery`): a stalled event loop counts
+      // as well as a slow answer, up to the probe due right before the finish answered (review 2).
+      const probes = probeEvery(100, async () => {
+        const h = await srv.app.inject({ method: "GET", url: "/api/health", headers: LOCAL });
+        expect(h.statusCode).toBe(200);
+      });
       const { done } = await sendBig(srv);
-      polling = false;
-      await poll;
+      const { slowest, count: asked } = await probes.stop();
       expect(done.statusCode, done.body).toBe(201);
       console.log(
         `big-upload-size: slowest other request ${Math.round(slowest)} ms after its time, of ${asked}`,

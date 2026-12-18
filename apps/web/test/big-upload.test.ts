@@ -18,9 +18,11 @@ import {
   BIG_TIMING,
   BigUploads,
   BigUploadsContext,
+  goesOn,
   isBreak,
   progressOf,
   type BigDeps,
+  type BigEntry,
 } from "../src/chat/big-upload.js";
 import { FakeWindow, stage } from "./helpers/fake-page.js";
 
@@ -398,8 +400,10 @@ const now: { items: Attachment[]; add: (p: Iterable<File>) => void; remove: (k: 
   remove: () => {},
 };
 let listed: UploadedFile[] = [];
+/** The conversation the composer shows (a new chat that stops going on with it: undefined). */
+let shown: string | undefined = "B";
 function Composer() {
-  const a = useAttachments(B, listed, undefined, undefined, { conversationId: "B" });
+  const a = useAttachments(B, listed, undefined, undefined, { conversationId: shown });
   useLayoutEffect(() => {
     now.items = a.items;
     now.add = a.add;
@@ -436,6 +440,7 @@ const chipIs = async (fn: (a: Attachment | undefined) => boolean) => {
 describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
   beforeEach(() => {
     listed = [];
+    shown = "B";
     Object.assign(now, { items: [], add: () => {}, remove: () => {} });
     vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
     vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined);
@@ -594,5 +599,223 @@ describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
     expect(now.items[0]!.error).toBe(errorText(new ApiError(507, "upload_disk_full")));
     expect(server.calls.filter((c) => c.what === "piece")).toHaveLength(1);
     expect(b.list()).toEqual([]);
+  });
+});
+
+// ---- Review 2 of #376: restoring a new chat's conversation — one rule (`goesOn`), and chips matched by upload.
+
+const row = (o: Partial<UploadedFile> & { uploadId: string | null }): UploadedFile => ({
+  id: `f-${o.uploadId ?? "x"}`,
+  conversationId: "NEW",
+  messageId: null,
+  name: "녹음.m4a",
+  kind: "m4a",
+  mediaType: "audio/mp4",
+  bytes: BIG,
+  createdAt: 1,
+  ...o,
+});
+
+describe("a new chat goes on with its conversation (#376 review 2 — `goesOn`)", () => {
+  /** That new chat's uploads (`ids`) and the account's uploads under way (`underWay`, as each call finds them). */
+  const tracking = (ids: () => string[], underWay: () => string[] = () => []) => ({
+    newChatUploads: () => new Set(ids()),
+    list: () => underWay().map((uploadId) => ({ uploadId, state: "sending" }) as BigEntry),
+  });
+
+  it("a read that fails for a break is read again — never taken for 'no' (it gave the conversation up); then its unsent file: yes", async () => {
+    let reads = 0;
+    const r = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(() => ["u1"]),
+      read: async () => {
+        reads++;
+        if (reads === 1) throw new TypeError("Failed to fetch");
+        if (reads === 2) throw new ApiError(503, "unknown");
+        if (reads === 3) throw new ApiError(429, "rate_limited");
+        return [row({ uploadId: "u1" })];
+      },
+      retryMs: 5,
+    });
+    expect(r.goesOn).toBe(true);
+    expect(reads).toBe(4);
+  });
+
+  it("no when it is gone (404) or refused (400), when anything was sent to it, when none of its files is left (another tab removed it)", async () => {
+    for (const [status, code] of [
+      [404, "not_found"],
+      [400, "invalid_request"],
+    ] as const) {
+      let reads = 0;
+      const r = await goesOn({
+        conversationId: "NEW",
+        uploads: tracking(() => ["u1"]),
+        read: async () => {
+          reads++;
+          throw new ApiError(status, code);
+        },
+        retryMs: 5,
+      });
+      expect([status, r.goesOn, r.stopped, reads]).toEqual([status, false, undefined, 1]);
+    }
+    const sent = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(() => ["u1"]),
+      read: async () => [row({ uploadId: "u1", messageId: "m1" })],
+    });
+    expect(sent.goesOn).toBe(false);
+    const removed = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(() => ["u1"]),
+      read: async () => [],
+    });
+    expect(removed.goesOn).toBe(false);
+    // A file of another upload there is not this new chat's.
+    const other = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(() => ["u1"]),
+      read: async () => [row({ uploadId: "u9" })],
+    });
+    expect(other.goesOn).toBe(false);
+  });
+
+  it("yes while one of its uploads is under way (its file not listed yet), or was when the list was asked for and finished meanwhile; no when it failed meanwhile", async () => {
+    const going = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(
+        () => ["u1"],
+        () => ["u1"],
+      ),
+      read: async () => [],
+    });
+    expect(going.goesOn).toBe(true);
+    // Under way when asked; done (and taken by the composer) before the answer came: its file may be newer than it.
+    let phase = "before";
+    const finished = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(
+        () => ["u1"],
+        () => (phase === "before" ? ["u1"] : []),
+      ),
+      read: async () => {
+        phase = "after";
+        return [];
+      },
+    });
+    expect(finished.goesOn).toBe(true);
+    // Failed meanwhile: no longer that new chat's.
+    phase = "before";
+    const failed = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(
+        () => (phase === "before" ? ["u1"] : []),
+        () => (phase === "before" ? ["u1"] : []),
+      ),
+      read: async () => {
+        phase = "after";
+        return [];
+      },
+    });
+    expect(failed.goesOn).toBe(false);
+    // Another upload under way (not that new chat's) does not count.
+    const others = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(
+        () => ["u1"],
+        () => ["u9"],
+      ),
+      read: async () => [],
+    });
+    expect(others.goesOn).toBe(false);
+  });
+
+  it("a screen gone while its read fails: stopped — nothing decided (the new chat's conversation is not given up)", async () => {
+    let stop = false;
+    const r = await goesOn({
+      conversationId: "NEW",
+      uploads: tracking(() => ["u1"]),
+      read: async () => {
+        stop = true;
+        throw new TypeError("Failed to fetch");
+      },
+      retryMs: 5,
+      stopped: () => stop,
+    });
+    expect(r).toEqual({ goesOn: false, stopped: true });
+  });
+
+  it("with the account's uploads: one under way from a new chat — yes in its conversation, and only there", async () => {
+    const server = fakeServer({ piece: 10 });
+    const hold = server.hold("n1", 1);
+    const { b } = uploads(server);
+    b.add({ uploadId: "n1", file: audio(25), conversation: async () => "NEW", fromNewChat: true });
+    await until(() => entry(b, "n1")?.state === "sending");
+    expect((await goesOn({ conversationId: "NEW", uploads: b, read: async () => [] })).goesOn).toBe(true);
+    expect([...b.newChatUploads("ELSE")]).toEqual([]);
+    expect((await goesOn({ conversationId: "ELSE", uploads: b, read: async () => [] })).goesOn).toBe(false);
+    hold();
+    b.close();
+  });
+});
+
+describe("restored chips are matched by their upload (#376 review 2)", () => {
+  beforeEach(() => {
+    listed = [];
+    shown = "B";
+    Object.assign(now, { items: [], add: () => {}, remove: () => {} });
+    vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
+  });
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it("a big file restored from an unsent list (no `big` on its chip), then sent from another tab: its chip goes and a new chat no longer goes on for it", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    b.add({ uploadId: "r1", file: audio(BIG), conversation: B, fromNewChat: true });
+    await until(() => entry(b, "r1")?.state === "done");
+    const stored = { ...entry(b, "r1")!.file! };
+    // Taken by a composer before (its chip went with it): only the list brings it back now.
+    b.take("r1");
+    expect(b.newChatConversation()).toBe("B");
+    listed = [stored];
+    await open(b);
+    expect(now.items.map((a) => [a.status, a.file?.uploadId, a.big])).toEqual([["done", "r1", undefined]]);
+    listed = [{ ...stored, messageId: "m-other-tab" }];
+    await settle();
+    expect(now.items).toEqual([]);
+    expect(b.newChatConversation()).toBeUndefined();
+  });
+
+  it("a new chat that stops going on with its conversation: the files restored from that conversation's list go from its composer too", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    // An unsent file of conversation B, restored from its list.
+    listed = [row({ uploadId: "z1", id: "f-z1", conversationId: "B" })];
+    await open(b);
+    expect(now.items.map((a) => [a.status, a.file?.id])).toEqual([["done", "f-z1"]]);
+    // The screen stops going on with B: neither its list nor its conversation any more.
+    listed = [];
+    shown = undefined;
+    await settle();
+    expect(now.items).toEqual([]);
+  });
+
+  it("chips brought in for a conversation the composer no longer shows (a new chat that does not go on): gone from it, their upload goes on", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    b.add({ uploadId: "w1", file: audio(BIG), conversation: B, fromNewChat: true });
+    const go = server.hold("w1", 2);
+    await until(() => seqs(server, "w1").includes(2));
+    await open(b);
+    expect(now.items.map((a) => a.uploadId)).toEqual(["w1"]);
+    shown = undefined;
+    await settle();
+    expect(now.items).toEqual([]);
+    expect(entry(b, "w1")?.state).toBe("sending");
+    go();
+    await until(() => entry(b, "w1")?.state === "done");
   });
 });

@@ -17,6 +17,7 @@ import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
+import { probeEvery } from "./helpers/probe.js";
 
 /**
  * Big audio and video uploads (#376, spec v2 C1–C10): a start, pieces in order, a finish — checked and stored as an
@@ -779,9 +780,20 @@ describe("C5 kept an hour after the last piece, 6 hours in all, never across a r
     expect(log.some((l) => l.msg === "file.upload_expired" && l.count === 1)).toBe(true);
   });
 
-  it("a piece coming in across the hour is not taken (410); the timer stops one still coming in past it (410)", async () => {
+  it("a piece coming in across the hour is not taken (410 — nothing of it written); the timer stops one still coming in past it (410)", async () => {
     const clock = { t: 1_000_000 };
-    const { app, f, dataDir } = await newApp({ clock });
+    let writes = 0;
+    const { app, f, dataDir } = await newApp({
+      clock,
+      extra: {
+        bigUploads: {
+          writeAt: async (fh, buf, offset, length, position) => {
+            writes++;
+            return (await fh.write(buf, offset, length, position)).bytesWritten;
+          },
+        },
+      },
+    });
     const conv = app.conversations!.create(f.users.owner.id);
     const [p1, p2] = piecesOf(m4a(10_000));
     for (const how of ["comes in after", "still coming in"] as const) {
@@ -796,10 +808,13 @@ describe("C5 kept an hour after the last piece, 6 hours in all, never across a r
       });
       await vi.waitFor(() => expect(partFiles(dataDir)).toHaveLength(1));
       clock.t += 60_000 + 1000;
+      const written = writes;
       if (how === "comes in after") rest(p2!.subarray(100));
       else expect(app.bigUploads!.sweep()).toBe(1);
       const r = await pending;
       expect([how, r.statusCode, r.json()]).toEqual([how, 410, { error: "upload_expired" }]);
+      // Refused as it came in — before its write in place (the check after that write is another one).
+      expect(writes).toBe(written);
       expect(bigFiles(dataDir)).toEqual([]);
       expect(fs.readdirSync(path.join(dataDir, "uploads-tmp"))).toEqual([]);
     }
@@ -1344,5 +1359,324 @@ describe("C10 the backup lock, write failures", () => {
       payload: Buffer.alloc(16),
     });
     expect([r.statusCode, r.json()]).toEqual([413, { error: "file_too_large" }]);
+  });
+});
+
+// ---- Review 2 of #376: the state model (docs/ops.md §24.1) — one test per finding, from the reviewer's reproductions.
+
+/** A one-request upload whose body is still coming in (a slow body): its answer once `rest` is sent. */
+function slowFile(app: App, cookie: string, conversationId: string, uploadId: string, name = "메모.txt") {
+  const { body, rest } = slowBody(Buffer.from("메모 "));
+  const answer = app.inject({
+    method: "POST",
+    url: `/api/conversations/${conversationId}/files`,
+    headers: {
+      ...WRITE,
+      cookie,
+      "content-type": "application/octet-stream",
+      "x-file-name": encodeURIComponent(name),
+      "x-upload-id": uploadId,
+    },
+    payload: body,
+  });
+  return { answer, rest: () => rest(Buffer.from("끝\n")) };
+}
+
+describe("review 2 — the upload id is its holder's: a cancel's record only the holder resolves", () => {
+  it("a file being received is cancelled (200); a big start with its id is refused (400) and leaves the record; the file is then refused (409), nothing stored", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = slowFile(app, f.cookies.owner, conv.id, uploadId);
+    await vi.waitFor(() => expect(partFiles(dataDir)).toHaveLength(1));
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    expect(app.files!.isCancelled(f.users.owner.id, uploadId)).toBe(true);
+    // Before: the big start took the record (409) and the file was stored (201).
+    const big = await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    expect([big.statusCode, big.json()]).toEqual([400, { error: "invalid_request" }]);
+    expect(app.files!.isCancelled(f.users.owner.id, uploadId)).toBe(true);
+    file.rest();
+    const r = await file.answer;
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    expect(app.files!.list(conv.id)).toEqual([]);
+    expect(app.files!.isCancelled(f.users.owner.id, uploadId)).toBe(false);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+
+  it("a start answered from a cancelled end of its id leaves alone the record of a file being received with that id: the file is refused (409), not stored", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const body = { uploadId, name: "a.m4a", bytes: 10_000 };
+    // A big upload of that id, cancelled: remembered as cancelled; its late start resolves its record.
+    expect((await start(app, f.cookies.owner, conv.id, body)).statusCode).toBe(201);
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    expect((await start(app, f.cookies.owner, conv.id, body)).statusCode).toBe(409);
+    expect(app.files!.isCancelled(f.users.owner.id, uploadId)).toBe(false);
+    // Then a file with that id, being received, and its cancel.
+    const file = slowFile(app, f.cookies.owner, conv.id, uploadId);
+    await vi.waitFor(() => expect(partFiles(dataDir)).toHaveLength(1));
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    // The start again: 409 from what it remembers — the file's record is the file's.
+    const again = await start(app, f.cookies.owner, conv.id, body);
+    expect([again.statusCode, again.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    expect(app.files!.isCancelled(f.users.owner.id, uploadId)).toBe(true);
+    file.rest();
+    const r = await file.answer;
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    expect(app.files!.list(conv.id)).toEqual([]);
+  });
+
+  it("a temporary file that cannot be made: the big upload ends (500, nothing left); a file's id is given back (the same id then goes)", async () => {
+    let fail = false;
+    const { app, f, dataDir } = await newApp({
+      extra: {
+        files: {
+          uploadFault: (step) => {
+            if (fail && step === "temp") throw Object.assign(new Error("injected"), { code: "EIO" });
+          },
+        },
+      },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    fail = true;
+    const r = await put(app, f.cookies.owner, conv.id, uploadId, 1, piecesOf(m4a(10_000))[0]!);
+    expect([r.statusCode, r.json()]).toEqual([500, { error: "upload_failed" }]);
+    expect(app.bigUploads!.size).toBe(0);
+    expect(bigFiles(dataDir)).toEqual([]);
+    // A one-request file: its request fails, its id is free again at once.
+    const fileId = crypto.randomUUID();
+    const send = () =>
+      app.inject({
+        method: "POST",
+        url: `/api/conversations/${conv.id}/files`,
+        headers: {
+          ...WRITE,
+          cookie: f.cookies.owner,
+          "content-type": "application/octet-stream",
+          "x-file-name": encodeURIComponent("메모.txt"),
+          "x-upload-id": fileId,
+        },
+        payload: Buffer.from("메모\n"),
+      });
+    expect((await send()).statusCode).toBe(500);
+    fail = false;
+    expect((await send()).statusCode).toBe(201);
+  });
+});
+
+describe("review 2 — one end for every final outcome: remembered, one line", () => {
+  it("a start refused for a cancel on record, sent again: 409 both times — never a session (it was 409 → 201); one line", async () => {
+    const { app, f, dataDir, log } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    const body = { uploadId, name: "a.m4a", bytes: 10_000 };
+    const one = await start(app, f.cookies.owner, conv.id, body);
+    const two = await start(app, f.cookies.owner, conv.id, body);
+    expect([one.statusCode, two.statusCode]).toEqual([409, 409]);
+    expect(app.bigUploads!.size).toBe(0);
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect(uploadedLines(log).map((l) => l.fileCode)).toEqual(["upload_cancelled"]);
+  });
+
+  it("a start too large, sent again: 413 both times and one `file.uploaded` line (it was two)", async () => {
+    const { app, f, log } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const body = { uploadId: crypto.randomUUID(), name: "a.m4a", bytes: 20_001 };
+    const one = await start(app, f.cookies.owner, conv.id, body);
+    const two = await start(app, f.cookies.owner, conv.id, body);
+    expect([one.statusCode, two.statusCode]).toEqual([413, 413]);
+    expect(uploadedLines(log).map((l) => l.fileCode)).toEqual(["file_too_large"]);
+  });
+
+  it("an upload past its time ends with its one `file.uploaded` line (upload_expired) — by the timer and by a request alike", async () => {
+    const clock = { t: 1_000_000 };
+    const { app, f, log } = await newApp({ clock });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const [a, b] = [crypto.randomUUID(), crypto.randomUUID()];
+    for (const uploadId of [a, b])
+      await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+    clock.t += 60 * 60_000 + 1000;
+    // b by a request of it, a by the timer.
+    expect((await put(app, f.cookies.owner, conv.id, b, 1, piecesOf(m4a(10_000))[0]!)).statusCode).toBe(410);
+    expect(app.bigUploads!.sweep()).toBe(1);
+    expect(uploadedLines(log).map((l) => l.fileCode)).toEqual(["upload_expired", "upload_expired"]);
+    // And their count: 1 (the request's) and 1 (the timer's).
+    expect(log.filter((l) => l.msg === "file.upload_expired").map((l) => l.count)).toEqual([1, 1]);
+  });
+
+  it("the memory of ends is bounded per user: at the bound a new start is 429 (logged, not remembered) — every end remembered keeps its answer for its 6 hours (410 never becomes 201)", async () => {
+    const clock = { t: 1_000_000 };
+    const { app, f, log } = await newApp({
+      clock,
+      extra: { bigUploads: { limits: { ...LIMITS, endedPerUser: 4 } } },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const expired = { uploadId: crypto.randomUUID(), name: "a.m4a", bytes: 10_000 };
+    expect((await start(app, f.cookies.owner, conv.id, expired)).statusCode).toBe(201);
+    clock.t += 60 * 60_000 + 1000;
+    expect(app.bigUploads!.sweep()).toBe(1);
+    // Three more ends (refusals at their start): the bound of 4 is reached.
+    for (let k = 0; k < 3; k++)
+      expect(
+        (
+          await start(app, f.cookies.owner, conv.id, {
+            uploadId: crypto.randomUUID(),
+            name: "a.m4a",
+            bytes: 20_001,
+          })
+        ).statusCode,
+      ).toBe(413);
+    const over = await start(app, f.cookies.owner, conv.id, {
+      uploadId: crypto.randomUUID(),
+      name: "a.m4a",
+      bytes: 10_000,
+    });
+    expect([over.statusCode, over.json()]).toEqual([429, { error: "too_many_uploads" }]);
+    expect(uploadedLines(log).at(-1)?.fileCode).toBe("too_many_uploads");
+    // The first end is still remembered: its start again is 410, not a new upload.
+    const again = await start(app, f.cookies.owner, conv.id, expired);
+    expect([again.statusCode, again.json()]).toEqual([410, { error: "upload_expired" }]);
+    // Another user is not held up by it.
+    const other = app.conversations!.create(f.users.shared.id);
+    expect(
+      (
+        await start(app, f.cookies.shared, other.id, {
+          uploadId: crypto.randomUUID(),
+          name: "a.m4a",
+          bytes: 10_000,
+        })
+      ).statusCode,
+    ).toBe(201);
+    // Past 6 hours the ends are forgotten: room again.
+    clock.t += 6 * 60 * 60_000 + 1000;
+    app.bigUploads!.sweep();
+    expect(
+      (
+        await start(app, f.cookies.owner, conv.id, {
+          uploadId: crypto.randomUUID(),
+          name: "a.m4a",
+          bytes: 10_000,
+        })
+      ).statusCode,
+    ).toBe(201);
+  });
+
+  it("a finish with the id of a plain upload (a TXT, a small M4A) is 404 — never that file (it was 200)", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    for (const [name, bytes] of [
+      ["메모.txt", Buffer.from("메모\n")],
+      ["짧은 녹음.m4a", m4a(1000)],
+    ] as const) {
+      const uploadId = crypto.randomUUID();
+      const r = await app.inject({
+        method: "POST",
+        url: `/api/conversations/${conv.id}/files`,
+        headers: {
+          ...WRITE,
+          cookie: f.cookies.owner,
+          "content-type": "application/octet-stream",
+          "x-file-name": encodeURIComponent(name),
+          "x-upload-id": uploadId,
+        },
+        payload: bytes,
+      });
+      expect(r.statusCode, r.body).toBe(201);
+      const fin = await finish(app, f.cookies.owner, conv.id, uploadId);
+      expect([name, fin.statusCode, fin.json<{ error: string }>().error]).toEqual([
+        name,
+        404,
+        "upload_not_found",
+      ]);
+    }
+  });
+});
+
+describe("review 2 — deadlines after every wait, room by each piece's real length", () => {
+  it("a write in place that crosses the hour after the last piece, or 6 hours after the start (6 h + 1 ms): 410, nothing kept (it was 200)", async () => {
+    for (const which of ["an hour after the last piece", "6 hours after the start"] as const) {
+      const clock = { t: 1_000_000 };
+      let during: (() => void) | undefined;
+      const { app, f, dataDir } = await newApp({
+        clock,
+        extra: {
+          bigUploads: {
+            // The hour out of the way for the 6-hour case.
+            limits: which === "6 hours after the start" ? { ...LIMITS, idleMs: 7 * 60 * 60_000 } : LIMITS,
+            writeAt: async (fh, buf, offset, length, position) => {
+              during?.();
+              return (await fh.write(buf, offset, length, position)).bytesWritten;
+            },
+          },
+        },
+      });
+      const conv = app.conversations!.create(f.users.owner.id);
+      const uploadId = crypto.randomUUID();
+      const [p1, p2] = piecesOf(m4a(10_000));
+      await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 10_000 });
+      expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!)).statusCode).toBe(200);
+      // Just before the deadline when piece 2 comes in; past it (by 1 ms) once it is written.
+      clock.t += which === "6 hours after the start" ? 6 * 60 * 60_000 - 1 : 60 * 60_000 - 1;
+      during = () => {
+        clock.t += 2;
+        during = undefined;
+      };
+      const r = await put(app, f.cookies.owner, conv.id, uploadId, 2, p2!);
+      expect([which, r.statusCode, r.json()]).toEqual([which, 410, { error: "upload_expired" }]);
+      expect(bigFiles(dataDir)).toEqual([]);
+      expect(app.bigUploads!.size).toBe(0);
+    }
+  });
+
+  it("a short last piece needs room for its own length (1,808 bytes, not a whole piece); the volume filling while a piece comes in: 507", async () => {
+    let free = Number.MAX_SAFE_INTEGER;
+    const { app, f, dataDir } = await newApp({ free: () => free });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const file = m4a(10_000);
+    const pieces = piecesOf(file);
+    expect(pieces.map((p) => p.length)).toEqual([4096, 4096, 1808]);
+    const a = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId: a, name: "a.m4a", bytes: 10_000 });
+    await put(app, f.cookies.owner, conv.id, a, 1, pieces[0]!);
+    await put(app, f.cookies.owner, conv.id, a, 2, pieces[1]!);
+    // The margin (1,000) and 3,000 bytes: the last piece's 1,808 fit (a whole piece would not).
+    free = 4000;
+    const last = await put(app, f.cookies.owner, conv.id, a, 3, pieces[2]!);
+    expect([last.statusCode, last.json()]).toEqual([200, { received: 10_000 }]);
+    expect((await finish(app, f.cookies.owner, conv.id, a)).statusCode).toBe(201);
+    // The volume fills while a piece comes in: looked at again once it is in.
+    free = Number.MAX_SAFE_INTEGER;
+    const b = crypto.randomUUID();
+    await start(app, f.cookies.owner, conv.id, { uploadId: b, name: "a.m4a", bytes: 10_000 });
+    const { body, rest } = slowBody(pieces[0]!.subarray(0, 100));
+    const pending = put(app, f.cookies.owner, conv.id, b, 1, body, {
+      sha: sha(pieces[0]!),
+      headers: { "content-length": String(PIECE) },
+    });
+    await vi.waitFor(() => expect(partFiles(dataDir)).toHaveLength(1));
+    free = 500;
+    rest(pieces[0]!.subarray(100));
+    const r = await pending;
+    expect([r.statusCode, r.json()]).toEqual([507, { error: "upload_disk_full" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+});
+
+describe("review 2 — the latency probe of C10(b) (big-upload-size.test.ts)", () => {
+  it("measures a stall right before it is stopped — the probe due during it still runs (it was dropped)", async () => {
+    const probes = probeEvery(50, async () => {});
+    await sleep(120);
+    // The event loop held for 300 ms, and the probes stopped right after (as a finish answering after a stall).
+    const until = performance.now() + 300;
+    while (performance.now() < until) {
+      // busy
+    }
+    const { slowest, count } = await probes.stop();
+    expect(slowest).toBeGreaterThanOrEqual(250);
+    expect(count).toBeGreaterThan(1);
   });
 });

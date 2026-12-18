@@ -185,8 +185,11 @@ export type FileStoreOptions = {
   beforeCommit?: () => Promise<void>;
   /** Tests only (#372): a zip's store fails at this step — moving entry `index` in, or the commit. */
   zipFault?: (step: "move" | "commit", index: number) => void;
-  /** Tests only (#376): an upload's store (`add`) fails at this step — moving the file in, or inserting its row. */
-  uploadFault?: (step: "rename" | "insert") => void;
+  /**
+   * Tests only (#376): a failure at this step — making an upload's temporary file (`tempFile`), or in its store
+   * (`add`): moving the file in, inserting its row.
+   */
+  uploadFault?: (step: "temp" | "rename" | "insert") => void;
 };
 
 /**
@@ -392,6 +395,7 @@ export class FileStore {
 
   /** A fresh temp file name for an upload being received (in `uploads-tmp/`, created owner-only). */
   tempFile(): string {
+    this.opts.uploadFault?.("temp");
     fs.mkdirSync(this.paths.uploadsTmp, { recursive: true, mode: 0o700 });
     return path.join(this.paths.uploadsTmp, `${crypto.randomUUID()}.part`);
   }

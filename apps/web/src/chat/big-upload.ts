@@ -201,6 +201,11 @@ export class BigUploads {
     return this.newChat && this.newChat.uploads.size > 0 ? this.newChat.conversationId : undefined;
   }
 
+  /** The new chat's big uploads in this conversation that are under way or whose file is still unsent there. */
+  newChatUploads(conversationId: string): ReadonlySet<string> {
+    return this.newChat?.conversationId === conversationId ? new Set(this.newChat.uploads) : new Set();
+  }
+
   /** Something was sent to it (or it went): a new chat starts a conversation of its own again. */
   forgetNewChat(conversationId?: string): void {
     if (!this.newChat || (conversationId !== undefined && this.newChat.conversationId !== conversationId))
@@ -412,6 +417,52 @@ export class BigUploads {
         : BIG_EXPIRED_TEXT;
     }
     return errorText(e);
+  }
+}
+
+const UNDER_WAY: ReadonlySet<BigEntry["state"]> = new Set(["queued", "sending", "finishing"]);
+
+/**
+ * Whether a new-chat screen goes on with the conversation a new chat's big upload made (#376 plan v2 P8, review 2) —
+ * read from the server afresh (`read`: never a cached list; another tab may have sent or removed its file meanwhile):
+ * - no: it is gone (404 or 403, or another refusal), or anything was sent to it (it is no new chat's any more), or none
+ *   of that new chat's big uploads is left — none under way here, and none of their files unsent in the list;
+ * - yes otherwise. One under way when the list was asked for and still that new chat's once it came (not failed, not
+ *   taken out, not sent) counts as left even if it finished meanwhile — its file may be newer than the list.
+ * A read that fails for a break (`isBreak`: the network, the server busy or restarting — 408, 429 and 5xx too) is not
+ * an answer: read again after `retryMs` while the screen is there (`stopped`: then `stopped: true`, decided nothing).
+ * The screen's send waits for the answer meanwhile, and its chips under way are shown at once.
+ */
+export async function goesOn(o: {
+  conversationId: string;
+  uploads: Pick<BigUploads, "newChatUploads" | "list">;
+  read: () => Promise<readonly UploadedFile[]>;
+  retryMs?: number;
+  stopped?: () => boolean;
+}): Promise<{ goesOn: boolean; list?: readonly UploadedFile[]; stopped?: true }> {
+  const underWay = () =>
+    new Set(o.uploads.list().flatMap((e) => (UNDER_WAY.has(e.state) ? [e.uploadId] : [])));
+  for (;;) {
+    const wasUnderWay = underWay();
+    let list: readonly UploadedFile[];
+    try {
+      list = await o.read();
+    } catch (e) {
+      const brief =
+        isBreak(e) || (e instanceof ApiError && (e.status === 408 || e.status === 429 || e.status >= 500));
+      if (!brief) return { goesOn: false };
+      if (o.stopped?.()) return { goesOn: false, stopped: true };
+      await new Promise((r) => setTimeout(r, o.retryMs ?? 2000));
+      if (o.stopped?.()) return { goesOn: false, stopped: true };
+      continue;
+    }
+    if (list.some((f) => f.messageId !== null)) return { goesOn: false, list };
+    // Its uploads now: one failed, taken out or sent meanwhile is no longer that new chat's.
+    const mine = o.uploads.newChatUploads(o.conversationId);
+    const now = underWay();
+    const unsent = list.some((f) => f.uploadId !== null && mine.has(f.uploadId.split(":")[0]!));
+    const left = [...mine].some((id) => wasUnderWay.has(id) || now.has(id));
+    return { goesOn: unsent || left, list };
   }
 }
 
