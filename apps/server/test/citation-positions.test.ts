@@ -439,13 +439,14 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
   });
 
   it("C3 · 0–3 U+FEFF the review 4 found: among citation markers, at the body's start, by emphasis", () => {
-    // Cleaned without the U+FEFF and put back (#370 review 4): a run of markers stays one run, the U+FEFF after it;
+    // Cleaned without the U+FEFF and put back (#370 review 4): a run of markers stays one run, the U+FEFF before it and
+    // the spaces before it (review 6);
     // against an emphasis mark run at any depth, on its outer side; spaces trimmed as without it.
     compare([
       [
         "between markers, the first unverified",
         (b) => `수입. [2] ${b} [1]`,
-        (b) => `수입. [1]${b}`,
+        (b) => `수입.${b} [1]`,
         0,
         (k) => `수입.${BOM.repeat(k)}`,
       ],
@@ -490,14 +491,14 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
         [
           "between markers, both verified, a sentence without one after",
           (b) => `수입. [1] ${b} [2] 수출.`,
-          (b) => `수입. [1][2]${b}`,
+          (b) => `수입.${b} [1][2]`,
           1,
           (k) => `수입.${BOM.repeat(k)}`,
         ],
         [
           "between markers, both verified, before the period",
           (b) => `수입[1] ${b} [2].`,
-          (b) => `수입[1][2]${b}.`,
+          (b) => `수입${b}[1][2].`,
           0,
           (k) => `수입${BOM.repeat(k)}.`,
         ],
@@ -543,10 +544,10 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
         `${k}`,
       ).toBe("앞.");
     }
-    // Before a marker, any of #242's spaces goes with it and the U+FEFF after it: 1,500 characters, whole.
+    // Before a marker, any of #242's spaces goes with it, the U+FEFF before those spaces: 1,500 characters, whole.
     for (const sp of [0x20, 0x85, 0xa0, 0x3000].map((c) => String.fromCharCode(c))) {
       const r = report(`${"가".repeat(1498)}${sp}${BOM}[1].`);
-      expect(r.body, `${sp.charCodeAt(0)}`).toContain(`${"가".repeat(1498)}${sp}[1]${BOM}.`);
+      expect(r.body, `${sp.charCodeAt(0)}`).toContain(`${"가".repeat(1498)}${BOM}${sp}[1].`);
       expect(r.preview, `${sp.charCodeAt(0)}`).toEqual({ text: `${"가".repeat(1498)}${BOM}.`, cut: false });
     }
     // Strong nested 8, 9 and 12 deep: the U+FEFF after the whole closing run, however many marks it has.
@@ -562,6 +563,86 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
     };
     compare([deep(8), deep(9), deep(12)]);
   });
+
+  it("C3 · 0–3 U+FEFF the review 6 found: by a citation marker before a link or a closing mark", () => {
+    const both = new Map<number, ReportCitation>([
+      [1, cites.get(1)!],
+      [
+        2,
+        {
+          n: 2,
+          verified: true,
+          kind: "web",
+          title: "출처 2",
+          url: "https://example.test/2",
+          quote: "구절 2",
+        },
+      ],
+    ]);
+    // Before the spaces before a marker, never after it (#370 review 6): right after a marker, a U+FEFF (a space to the
+    // parser) makes `www.` a link and the pieces of that text lose their places (the marker shows), or a mark after it
+    // close another emphasis.
+    for (const sp of [0x20, 0x85, 0xa0, 0x3000].map((c) => String.fromCharCode(c))) {
+      const name = `U+${sp.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`;
+      compare([
+        [
+          `${name} before a marker and a www. link`,
+          (b) => `가${sp}${b}[1]www.example.org`,
+          (b) => `가${b}${sp}[1]www.example.org`,
+          0,
+          (k) => `가${BOM.repeat(k)}www.example.org`,
+        ],
+      ]);
+      compare(
+        [
+          [
+            `${name} before a marker and a closing mark`,
+            (b) => `가 *나 **다${sp}${b}[1]*[2].*`,
+            (b) => `가 *나 **다${b}${sp}[1]*[2].*`,
+            0,
+            (k) => `가 나 **다${BOM.repeat(k)}.*`,
+          ],
+        ],
+        both,
+      );
+      // At 1,500 characters, the link after the marker: whole (it was cut, the marker showing).
+      expect(report(`${"가".repeat(1484)}${sp}${BOM}[1]www.example.org`).preview, name).toEqual({
+        text: `${"가".repeat(1484)}${BOM}www.example.org`,
+        cut: false,
+      });
+    }
+  });
+
+  it(
+    "C3 · U+FEFF at the inner side of deep emphasis: each place's outer side found once",
+    { timeout: 30000 },
+    () => {
+      // Depth and count grown together: the U+FEFF all at a closing run 400 and 800 deep, against the same text with them
+      // before the opening run (nothing to move). At most 1.5 times that, plus 50 ms (#370 review 6: the walk was repeated
+      // for every U+FEFF).
+      const best = (t: string) => {
+        let ms = Infinity;
+        let body = "";
+        for (let i = 0; i < 3; i++) {
+          const t0 = performance.now();
+          body = cleanReport(t, cites).body;
+          ms = Math.min(ms, performance.now() - t0);
+        }
+        return { ms, body };
+      };
+      for (const [depth, count] of [
+        [400, 40000],
+        [800, 160000],
+      ] as const) {
+        const m = "**".repeat(depth);
+        const run = BOM.repeat(count);
+        const moved = best(`앞[1]. ${m}다[1]. ${run}누락.${m} 뒤[1].`);
+        const still = best(`앞[1]. ${run}${m}다[1]. 누락.${m} 뒤[1].`);
+        expect(moved.body, `${depth}`).toBe(`앞[1]. ${m}다[1].${m}${run} 뒤[1].`);
+        expect(moved.ms, `${depth}`).toBeLessThan(1.5 * still.ms + 50);
+      }
+    },
+  );
 
   it("C5 · one line as long as the writer's output allows: cleaned as before, with or without U+FEFF", () => {
     // 130,009 characters on one line (#370 review 5: the positions overflowed an argument list).

@@ -461,16 +461,18 @@ function feffsOf(full: string): Feff[] {
 }
 
 /** A space as #242 reads one (any Unicode `White_Space` but a line break) at a text's end. */
-const SPACE_AT_END = /[^\P{White_Space}\r\n]$/u;
+const SPACE = /[^\P{White_Space}\r\n]/u;
 
 /**
  * Each U+FEFF put back into the cleaned blocks where it was (#370): before the next character kept of its line, or
  * after the last one kept before it; gone with its line when nothing of the line is kept, and not put before a heading's
- * words (the heading is written again, C9). Where the parser would read it against a mark — inside or at the inner
- * side of an emphasis, strong or strikethrough mark run (the parser's nodes, at any depth), inside a run of citation
- * markers or between the space before one (#242's spaces) and the run (the preview takes a marker with the spaces before
- * it) — it goes to the run's outer side: before an opening run, after a closing one or a run of markers, through any
- * number of runs side by side. Linear in the text and the U+FEFF: each line's start found once, each block written once.
+ * words (the heading is written again, C9). Where the parser would read it against a mark run — inside or at the
+ * inner side of an emphasis, strong or strikethrough mark run (the parser's nodes, at any depth) — it goes to the
+ * run's outer side: before an opening run, after a closing one, through any number of runs side by side. Inside a run
+ * of citation markers, right before one or among the spaces before it (#242's spaces: the preview takes a marker with
+ * them), it goes before those spaces — never after the run, where it would change what follows (a `www.` link, a
+ * closing mark: #370 review 6). Linear in the text and the U+FEFF: each line's start found once, each place's outer side
+ * found once, each block written once.
  */
 function placeFeffs(src: string, blocks: Placed[], feffs: readonly Feff[]): void {
   const lineStarts = [0];
@@ -536,14 +538,22 @@ function placeFeffs(src: string, blocks: Placed[], feffs: readonly Feff[]): void
       for (let p = r.close[0]; p < r.close[1]; p++) move[p] = r.close[1];
     }
     for (const m of b.text.matchAll(HELD_RUN)) {
-      const s = m.index;
-      const e = s + m[0].length;
-      for (let p = s + 1; p < e; p++) move[p] = e;
-      if (SPACE_AT_END.test(b.text.slice(0, s))) move[s] = e;
+      let w = m.index;
+      while (w > 0 && SPACE.test(b.text[w - 1]!)) w--;
+      for (let p = w + 1, e = m.index + m[0].length; p < e; p++) move[p] = w;
     }
-    const outside = (p: number) => {
-      for (let hops = 0; move[p]! >= 0 && hops <= b.text.length; hops++) p = move[p]!;
-      return p;
+    // Each place's outer side found once and kept for every U+FEFF that comes to it (the path walked once).
+    const outer = new Int32Array(b.text.length + 1).fill(-1);
+    const outside = (start: number) => {
+      const path: number[] = [];
+      let p = start;
+      while (move[p]! >= 0 && outer[p]! < 0 && path.length <= b.text.length) {
+        path.push(p);
+        p = move[p]!;
+      }
+      const end = outer[p]! >= 0 ? outer[p]! : p;
+      for (const q of path) outer[q] = end;
+      return end;
     };
     const placed = ps.map((p) => ({ ...p, i: outside(p.i) })).sort((x, y) => x.i - y.i || x.n - y.n);
     let t = "";
