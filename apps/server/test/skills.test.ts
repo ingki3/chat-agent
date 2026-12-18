@@ -169,6 +169,9 @@ describe("skill catalogue (#21, PRD §7)", () => {
     expect(SKILL_SECRET_NAMES).toEqual([
       "ALPHAVANTAGE_API_KEY",
       "GEMINI_API_KEY",
+      // #362: the place search's two header secrets (map-places-skill).
+      "NAVER_CLIENT_ID",
+      "NAVER_CLIENT_SECRET",
       "OPENDART_API_KEY",
       // #173: the audio transcription fallback (OpenRouter), used by the server itself — never handed to a skill.
       "OPENROUTER_API_KEY",
@@ -647,6 +650,7 @@ describe("server skill folder: install copies only listed files, refuses links a
     expect(states).toEqual({
       "google-news-search-skill": "installed",
       "kr-stock-skill": "not_installed",
+      "map-places-skill": "not_installed",
       "search-google": "not_installed",
     });
     // It runs from its pinned copy, not from the install folder.

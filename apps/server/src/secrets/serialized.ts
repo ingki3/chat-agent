@@ -372,7 +372,15 @@ const PART_FREE = (p: unknown): Free | undefined => {
     case "file_ref":
       return { name: "text", figure: { caption: "text", site: "text", pageUrl: "text" } };
     case "table":
-      return { columns: [{ label: "text", unit: "text" }], rows: ["any"], source: "text", asOf: "text" };
+      // A place list's links (#362) are body text too: a masked one is no link any more (the screen shows only the
+      // server's Google Maps form). Its coordinates are numbers — masking one is a change of structure (`[숨김]`).
+      return {
+        columns: [{ label: "text", unit: "text" }],
+        rows: ["any"],
+        source: "text",
+        asOf: "text",
+        map: { places: [{ url: "text" }] },
+      };
     case "divider":
       return { label: "text" };
     case "finance_note":

@@ -5,6 +5,7 @@ import { and, asc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
 import {
   MEMORY_TRIMMED_CODE,
   MEMORY_TRIMMED_TEXT,
+  placeTablePart,
   redactSecrets,
   SEND_TAG_PREFIX,
   utf8Bytes,
@@ -32,6 +33,7 @@ import type { Db } from "../db/client.js";
 import { runEvents, runs, users } from "../db/schema.js";
 import type { AppEvents } from "../events.js";
 import { McpTokens } from "../isolation/tokens.js";
+import type { PlaceLists } from "../places/lists.js";
 import {
   RuntimeFailure,
   SessionGoneError,
@@ -399,6 +401,11 @@ export type RunManagerOptions = {
     conversationId: string,
     messageId: string,
   ) => { id: string; name: string; figure?: FileFigure | undefined }[];
+  /**
+   * The place lists a run's place searches recorded (#362, the MCP service's `placeLists`): each becomes a `table` part
+   * of the answer once (`take`), at the tool's end or when the answer ends; a run's lists go when it ends.
+   */
+  placeLists?: Pick<PlaceLists, "take" | "release">;
   /** The conversation's uploaded files for a fresh session's context (#45), from the file store (#22). */
   contextFiles?: (
     conversationId: string,
@@ -1029,6 +1036,7 @@ export class RunManager {
     this.syncArtifactRefs(row, parts);
     this.syncFileRefs(row, parts);
     this.syncFinanceTables(row, parts);
+    this.syncPlaceLists(row, parts);
     if (!parts.some((p) => p.type === "finance_note")) {
       try {
         const note = financeNote(parts);
@@ -1140,6 +1148,26 @@ export class RunManager {
         name: f.name,
         ...(f.figure ? { figure: f.figure } : {}),
       };
+      parts.push(part);
+      const partIndex = parts.filter((p) => p.type !== "reasoning").length - 1;
+      this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });
+    }
+  }
+
+  /**
+   * The place lists of the reply (#362): each list a place search of this run recorded becomes a `table` part (its
+   * rows the places, its `map` field their pins and links) — handed out once by the record (`take`), so the tool's end
+   * and the answer's end never add it twice. Never breaks a reply.
+   */
+  private syncPlaceLists(row: RunRow, parts: MessagePart[]): void {
+    let lists: ReturnType<PlaceLists["take"]>;
+    try {
+      lists = this.opts.placeLists?.take(row.id) ?? [];
+    } catch {
+      return;
+    }
+    for (const l of lists) {
+      const part: MessagePart = placeTablePart(l.places, l.asOf);
       parts.push(part);
       const partIndex = parts.filter((p) => p.type !== "reasoning").length - 1;
       this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });
@@ -1282,6 +1310,7 @@ export class RunManager {
   /** Forgets a live run without recording anything (its rows are being deleted with the conversation). */
   private drop(runId: string, live: Live): void {
     this.mcpTokens.revokeRun(runId);
+    this.opts.placeLists?.release(runId);
     if (!live.session) live.abort.abort();
     live.settled = true;
     clearTimeout(live.graceTimer);
@@ -1304,6 +1333,8 @@ export class RunManager {
     }
     this.emit(r.id, { type: "done", messageId: r.assistantMessageId, status: messageStatus });
     this.mcpTokens.revokeRun(r.id);
+    // Its place lists are in the answer by now (`attachNoteTo`), or never will be (#362).
+    this.opts.placeLists?.release(r.id);
     this.db.update(runs).set({ status, errorCode, endedAt: this.now() }).where(eq(runs.id, r.id)).run();
     const live = this.live.get(r.id);
     this.live.delete(r.id);
@@ -1980,6 +2011,8 @@ export class RunManager {
           // An artifact tool has written by now: its card shows while the reply goes on (#28).
           this.syncArtifactRefs(run, parts);
           this.syncFinanceTables(run, parts);
+          // A place search has recorded its list by now (#362): the list shows while the reply goes on.
+          this.syncPlaceLists(run, parts);
           flush(true);
         } else if (ev.type === "usage") {
           // The attempt's usage so far: replaces the attempt's earlier report, in memory and in storage (#44).
