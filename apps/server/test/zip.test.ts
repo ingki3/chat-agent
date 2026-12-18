@@ -1040,11 +1040,15 @@ describe("reviews 2–5: ZIP64 only where it is, one end record, split archives"
     expect(filled.report?.written).toHaveLength(1);
   });
 
-  it("documents and workbooks whose archive comment holds end-record signatures, by the bytes from the signature to the end and by what the comment holds (reviews 3–5): what the upload, the extractor and xlsx_fill answer", async () => {
+  it("documents and workbooks whose archive comment holds end-record signatures — the measured examples of the decision record (reviews 3–6): what the upload stores, and what the upload, the extractor and xlsx_fill answer", async () => {
     const SIGNATURE = Buffer.from("PK\x05\x06", "latin1");
-    const rows: [string, Buffer][] = [
+    /** The document's own 22-byte end record, copied as its comment (review 6). */
+    const ownRecord = (buf: Buffer) => Buffer.from(buf.subarray(endRecordOf(buf), endRecordOf(buf) + 22));
+    const rows: [string, Buffer | ((buf: Buffer) => Buffer)][] = [
       ["4 bytes: the signature", SIGNATURE],
       ["21 bytes: the signature and 17 x", Buffer.concat([SIGNATURE, Buffer.alloc(17, 0x78)])],
+      // The upload's detector reads the copy, which points to the real directory: stored, as before #372.
+      ["22 bytes: a copy of the document's own end record", ownRecord],
       ["22 bytes: the signature and 18 x", Buffer.concat([SIGNATURE, Buffer.alloc(18, 0x78)])],
       [
         "28 bytes: words around both end signatures",
@@ -1052,7 +1056,7 @@ describe("reviews 2–5: ZIP64 only where it is, one end record, split archives"
       ],
       // Before #372 the extractor read this record's count (0x2020): too large there, damaged here.
       [
-        "24 bytes: the signature, 4 zero bytes and 20 spaces",
+        "28 bytes: the signature, 4 zero bytes and 20 spaces",
         Buffer.concat([SIGNATURE, Buffer.alloc(4), Buffer.alloc(20, 0x20)]),
       ],
       // The upload's detector takes the first (34 bytes to the end); the extractor the last (4 bytes to the end).
@@ -1065,8 +1069,12 @@ describe("reviews 2–5: ZIP64 only where it is, one end record, split archives"
     const dir = tmp();
     const out: Record<string, string> = {};
     for (const [what, comment] of rows) {
-      const docx = withArchiveComment(fs.readFileSync(path.join(EXTRACT_FIX, "sample.docx")), comment);
-      const xlsx = withArchiveComment(fs.readFileSync(path.join(XLSX_FIX, "fill-form.xlsx")), comment);
+      const commented = (file: string) => {
+        const plain = fs.readFileSync(file);
+        return withArchiveComment(plain, typeof comment === "function" ? comment(plain) : comment);
+      };
+      const docx = commented(path.join(EXTRACT_FIX, "sample.docx"));
+      const xlsx = commented(path.join(XLSX_FIX, "fill-form.xlsx"));
       const conv = app.conversations!.create(f.users.owner.id);
       // The upload — and when it stores the file, what reading it as an upload gives.
       const uploads: string[] = [];
@@ -1083,6 +1091,8 @@ describe("reviews 2–5: ZIP64 only where it is, one end record, split archives"
         const e = app.fileExtracts!.get(r.json<UploadedFile>().id);
         uploads.push(`201 ${e?.status} ${e?.code}`);
       }
+      // What the conversation holds: nothing after a refusal, both after two stores (review 6).
+      uploads.push(`files ${app.files!.list(conv.id).length}`);
       const extracted: string[] = [];
       for (const [file, body, kind] of [
         ["c.docx", docx, "docx"],
@@ -1108,15 +1118,16 @@ describe("reviews 2–5: ZIP64 only where it is, one end record, split archives"
         filled.ok ? "ok" : filled.code
       }`;
     }
-    const stored = "upload 201 failed extract_zip_invalid, 201 failed extract_zip_invalid";
-    const refused = "upload 415 file_type_mismatch, 415 file_type_mismatch";
+    const stored = "upload 201 failed extract_zip_invalid, 201 failed extract_zip_invalid, files 2";
+    const refused = "upload 415 file_type_mismatch, 415 file_type_mismatch, files 0";
     const read = "extractor extract_zip_invalid, extract_zip_invalid | xlsx_fill doc_file_invalid";
     expect(out).toEqual({
       "4 bytes: the signature": `${stored} | ${read}`,
       "21 bytes: the signature and 17 x": `${stored} | ${read}`,
+      "22 bytes: a copy of the document's own end record": `${stored} | ${read}`,
       "22 bytes: the signature and 18 x": `${refused} | ${read}`,
       "28 bytes: words around both end signatures": `${refused} | ${read}`,
-      "24 bytes: the signature, 4 zero bytes and 20 spaces": `${refused} | ${read}`,
+      "28 bytes: the signature, 4 zero bytes and 20 spaces": `${refused} | ${read}`,
       "two signatures, the last 4 bytes from the end": `${refused} | ${read}`,
     });
   });
