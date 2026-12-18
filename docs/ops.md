@@ -3101,6 +3101,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 | `e2e shard <n>-of-6` | desktop·mobile의 `@slow`가 아닌 시험, 시험 개수로 6등분 |
 | `e2e shard slow` | desktop·mobile의 `@slow` 시험(시험마다 `test.setTimeout`) — 늘어 7:00을 넘으면 `--shard`로 나눔 |
 | `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 탭 녹음 #277) |
+| `e2e shard big-upload` | 큰 음성·영상(#376): 끊김 30초·2분과 120MB 올리기 e2e(`@heavy @big-upload`, desktop-heavy·mobile-heavy — `heavy` 줄은 `--grep-invert @big-upload`)와 500MB 서버 시험(vitest, `BIG_UPLOAD_SIZE=1` — test 묶음에서는 건너뜀, 시험별 시간은 이 작업 로그에만), 자기 서버에서·재시도 없음·멈춤 상한 15분 |
 | `test`·`e2e` | 필수 검사 — 묶음이 모두 통과했거나, 문서만 바꾼 PR이라 건너뛰었을 때 통과 |
 | `summary` | 시간 표·경고, 20초 넘은 시험, 시험 수 |
 
