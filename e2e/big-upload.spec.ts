@@ -674,7 +674,7 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
   }) => {
     test.skip(isMobile, "desktop once (spec C4)");
     test.setTimeout(90_000);
-    await freshAccount(page, browser, baseURL!, "big-c4");
+    const who = await freshAccount(page, browser, baseURL!, "big-c4");
     const c = await openConversation(page, baseURL!, "빼기");
     const files = scratch();
     try {
@@ -684,8 +684,13 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
       await parked(page, `piece:${AT_33}`);
       const { uploadId } = await theUpload(page);
       expect(leftover(uploadId)).toHaveLength(1);
+      const cancelSent = page.waitForRequest(
+        (r) => r.method() === "DELETE" && new URL(r.url()).pathname === `/api/uploads/${uploadId}`,
+      );
       await chips(page).first().getByRole("button", { name: /빼기/ }).click();
       const removedAt = Date.now();
+      // The cancel says the account that started the upload (#308 — another session's would be refused).
+      expect((await cancelSent).headers()["x-agentlee-account"]).toBe(who.id);
       await expect(chips(page)).toHaveCount(0, { timeout: 1_000 });
       await expect.poll(() => leftover(uploadId), { timeout: 10_000 }).toEqual([]);
       await page.waitForTimeout(1_000);
@@ -755,6 +760,95 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
       await expect(sent.getByTestId("file-ref")).toHaveCount(1);
       expect(await listed(page.request, other.id)).toEqual([]);
       expect(await listed(page.request, c.id)).toHaveLength(1);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C7 (c) — finished while away and sent meanwhile from another tab: back here, no chip of it comes back", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 1)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-c7-tab");
+    const other = await newConversation(page.request, baseURL!, `다른 대화 ${tag()}`);
+    const c = await openConversation(page, baseURL!, "다른 탭");
+    const files = scratch();
+    try {
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(files.file("다른 탭 녹음.m4a", BIG, HEAD.m4a));
+      await parked(page, `piece:${AT_33}`);
+      await sidebarTo(page, isMobile, other.title);
+      await expect(page.locator(".topbar .title")).toHaveText(other.title);
+      await release(page, `piece:${AT_33}`);
+      // It finishes while this conversation's composer is away.
+      await expect.poll(async () => (await listed(page.request, c.id)).length, { timeout: 60_000 }).toBe(1);
+      // Another tab of the same account sends it.
+      const tab = await page.context().newPage();
+      await tab.goto(`/c/${c.id}`);
+      await expect(tab.getByTestId("attachment")).toHaveCount(1);
+      await expect(tab.getByTestId("attachment").first()).toHaveAttribute("data-status", "done");
+      await tab.getByLabel("메시지 입력").fill("다른 탭에서 보냄");
+      await tab.getByLabel("메시지 입력").press("Enter");
+      await expect(tab.getByTestId("user-message").last().getByTestId("file-ref")).toHaveCount(1);
+      await expect.poll(async () => (await listed(page.request, c.id))[0]?.messageId ?? null).not.toBeNull();
+      await tab.close();
+      // Back here: the list says it went — no chip of it (a stale list may show it for a moment).
+      await page.goBack();
+      await expect(page.locator(".topbar .title")).toHaveText(c.title);
+      await expect(chips(page)).toHaveCount(0, { timeout: 5_000 });
+      await page.waitForTimeout(1_000);
+      await expect(chips(page)).toHaveCount(0);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C4·P8 — a new chat's last big file taken out (✕): the next new chat starts a conversation of its own", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 1)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-newchat-cancel");
+    await page.goto("/");
+    await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
+    const mine = async () =>
+      (
+        (await (await page.request.get("/api/conversations")).json()) as { items: { id: string }[] }
+      ).items.map((x) => x.id);
+    const files = scratch();
+    try {
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(files.file("뺄 새 대화 녹음.m4a", BIG, HEAD.m4a));
+      await parked(page, `piece:${AT_33}`);
+      // The first file made the conversation.
+      const [first] = await mine();
+      expect(first).toBeDefined();
+      await chips(page).first().getByRole("button", { name: /빼기/ }).click();
+      await expect(chips(page)).toHaveCount(0, { timeout: 1_000 });
+      await sidebarTo(page, isMobile, /설정/);
+      await expect(page).toHaveURL(/\/settings$/);
+      await page.goBack();
+      await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
+      await expect(chips(page)).toHaveCount(0);
+      // A file here now makes a conversation of its own: nothing of the first one is left unsent.
+      await page
+        .getByTestId("file-input")
+        .setInputFiles([
+          { name: "메모.txt", mimeType: "text/plain", buffer: Buffer.from("새 대화의 메모\n") },
+        ]);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 15_000 });
+      const now = await mine();
+      expect(now).toHaveLength(2);
+      const second = now.find((id) => id !== first)!;
+      expect((await listed(page.request, second)).map((f) => f.name)).toEqual(["메모.txt"]);
+      expect(await listed(page.request, first!)).toEqual([]);
     } finally {
       files.remove();
     }

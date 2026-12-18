@@ -87,12 +87,13 @@ export const fileLimitOf = (kind: FileKind | undefined): number =>
   kind !== undefined && BIG_FILE_KINDS.has(kind) ? FILE_LIMITS.bigBytes : FILE_LIMITS.bytes;
 
 /**
- * Whether a file goes in pieces (#376): audio or video over the one-request limit (50 MB). Every other file — and
- * these up to 50 MB — goes as before, one request.
+ * Whether a file goes in pieces (#376): audio or video over the one-request limit (50 MB — `oneRequest`, which the
+ * server's tests make small). Every other file — and these up to that limit — goes as before, one request. The page
+ * decides with it; the server refuses a start in pieces that it does not say (one rule, D1).
  */
-export const isBigUpload = (name: string, size: number): boolean => {
+export const isBigUpload = (name: string, size: number, oneRequest: number = FILE_LIMITS.bytes): boolean => {
   const kind = fileKindOf(name);
-  return kind !== undefined && BIG_FILE_KINDS.has(kind) && size > FILE_LIMITS.bytes;
+  return kind !== undefined && BIG_FILE_KINDS.has(kind) && size > oneRequest;
 };
 
 /** Lower-cased extension of a name (after the last dot), or "" when it has none. */

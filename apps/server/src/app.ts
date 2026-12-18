@@ -528,7 +528,7 @@ export type BuildOptions = {
   /** Zips (#372): a test's own unpacking runner, clock and step hook (never set by a real server). */
   zips?: { runner?: UnzipRunner; now?: () => number; onFormatChecked?: () => void };
   /** Big uploads (#376): a test's limits, clock, free-space reading and failure hook (never set by a real server). */
-  bigUploads?: Pick<BigUploadsOptions, "limits" | "now" | "freeBytes" | "fault">;
+  bigUploads?: Pick<BigUploadsOptions, "limits" | "now" | "freeBytes" | "fault" | "writeAt">;
 };
 
 /**

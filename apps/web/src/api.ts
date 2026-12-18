@@ -1139,8 +1139,12 @@ export const files = {
         signal,
       ),
     ),
-  /** Cancels an upload on the server by its upload id — under way, stored or not yet arrived (review #102 6차). */
-  cancelUpload: async (uploadId: string) => call("DELETE", `/api/uploads/${enc(uploadId)}`),
+  /**
+   * Cancels an upload on the server by its upload id — under way, stored or not yet arrived (review #102 6차). A big
+   * upload's says the account that started it (#376: another session's is refused, nothing cancelled for it).
+   */
+  cancelUpload: async (uploadId: string, account?: string) =>
+    call("DELETE", `/api/uploads/${enc(uploadId)}`, undefined, accountHeader(account)),
   list: async (conversationId: string) =>
     read(FileListResponse, await ask("GET", `/api/conversations/${enc(conversationId)}/files`)).items,
   remove: async (id: string) => call("DELETE", `/api/files/${enc(id)}`),

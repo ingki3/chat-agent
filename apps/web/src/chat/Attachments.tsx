@@ -24,7 +24,7 @@ import {
   zipRefusalText,
   zipSkippedOf,
 } from "../api.js";
-import { useBigUploads } from "./big-upload.js";
+import { progressOf, useBigUploads } from "./big-upload.js";
 import { watchExtract } from "./extract-watch.js";
 
 /**
@@ -101,6 +101,14 @@ const discarded = new Set<string>();
  */
 export const uploadOf = (uploadId: string | null | undefined): string | undefined =>
   uploadId ? uploadId.split(":")[0] : undefined;
+
+/**
+ * The files a list shows as sent — from here or from another tab. A file that finished arriving after that list was
+ * read is never offered to be sent again when the list says it went: a zip's late answer (#372 review 1) and a big
+ * upload that finished while its composer was away (#376 review 1) alike.
+ */
+export const sentIn = (list: readonly UploadedFile[]): ReadonlySet<string> =>
+  new Set(list.flatMap((f) => (f.messageId !== null ? [f.id] : [])));
 
 /**
  * Whether this session discarded the file: by its own key (its upload id; files from before upload ids: the file id),
@@ -233,7 +241,16 @@ export function useAttachments(
   useEffect(() => {
     latest.current = existing;
     restoreChips(existing, seen.current, register, watch, heldRef.current?.(), underWay.current);
-  }, [existing, register, watch]);
+    // A big file that finished here while this composer was away, sent meanwhile from another tab (#376 review 1): the
+    // list now says so — its chip goes, as a zip's late answer never offers such a file.
+    const sent = sentIn(existing);
+    const went = itemsRef.current.filter((x) => x.big && x.file && sent.has(x.file.id));
+    if (!went.length) return;
+    const keys = new Set(went.map((x) => x.key));
+    itemsRef.current = itemsRef.current.filter((x) => !keys.has(x.key));
+    setItems((xs) => xs.filter((x) => !keys.has(x.key)));
+    for (const x of went) if (x.uploadId) big?.discard(x.uploadId);
+  }, [big, existing, register, watch]);
 
   const add = useCallback(
     (picked: Iterable<File>, folders = 0) => {
@@ -313,7 +330,7 @@ export function useAttachments(
               void qc.invalidateQueries({ queryKey: ["files", id] });
               // Its entries take the zip's chip's place, in zip order, each watched like an upload — but none the
               // latest list shows as sent already (from another tab, say: review 1), never offered to be sent again.
-              const sent = new Set(latest.current.flatMap((f) => (f.messageId !== null ? [f.id] : [])));
+              const sent = sentIn(latest.current);
               const entries = got.files
                 .filter((f) => !sent.has(f.id))
                 .map((f): Attachment => ({
@@ -381,13 +398,50 @@ export function useAttachments(
       if (!alive.current) return;
       for (const e of big.list()) {
         let chip = itemsRef.current.find((x) => x.uploadId === e.uploadId || x.file?.uploadId === e.uploadId);
-        if (!chip) {
-          if (
-            conversationId === undefined ||
-            e.conversationId !== conversationId ||
-            discarded.has(e.uploadId)
-          )
+        if (
+          !chip &&
+          (conversationId === undefined || e.conversationId !== conversationId || discarded.has(e.uploadId))
+        )
+          continue;
+        // Taken first: the news its taking sends finds it gone (and so does any composer after this one).
+        if ((e.state === "done" || e.state === "failed") && !big.take(e.uploadId)) continue;
+        if (e.state === "done" && e.file) {
+          const file = e.file;
+          seen.current.add(file.id);
+          underWay.current.delete(e.uploadId);
+          void qc.invalidateQueries({ queryKey: ["files", file.conversationId] });
+          // Sent meanwhile from another tab, as the latest list shows (#376 review 1): never offered again — no chip.
+          if (sentIn(latest.current).has(file.id)) {
+            big.discard(e.uploadId);
+            if (chip) {
+              const gone = chip.key;
+              itemsRef.current = itemsRef.current.filter((x) => x.key !== gone);
+              setItems((xs) => xs.filter((x) => x.key !== gone));
+            }
             continue;
+          }
+          const done = {
+            status: "done" as const,
+            file,
+            name: file.name,
+            bytes: file.bytes,
+            uploadId: e.uploadId,
+            big: true as const,
+            phase: undefined,
+            progress: undefined,
+          };
+          if (!chip) {
+            const added: Attachment = { key: `a${++seq}`, ...done };
+            itemsRef.current = [...itemsRef.current, added];
+            setItems((xs) => [...xs, added]);
+            watch(added.key, file.id);
+          } else if (chip.file?.id !== file.id) {
+            patch(chip.key, done);
+            watch(chip.key, file.id);
+          }
+          continue;
+        }
+        if (!chip) {
           chip = {
             key: `a${++seq}`,
             name: e.name,
@@ -401,32 +455,13 @@ export function useAttachments(
           itemsRef.current = [...itemsRef.current, added];
           setItems((xs) => [...xs, added]);
         }
-        const key = chip.key;
-        // Taken first: the news its taking sends finds it gone (and so does any composer after this one).
-        if ((e.state === "done" || e.state === "failed") && !big.take(e.uploadId)) continue;
-        if (e.state === "done" && e.file) {
-          const file = e.file;
-          seen.current.add(file.id);
+        if (e.state === "failed") {
           underWay.current.delete(e.uploadId);
-          if (chip.file?.id !== file.id) {
-            patch(key, {
-              status: "done",
-              file,
-              name: file.name,
-              bytes: file.bytes,
-              phase: undefined,
-              progress: undefined,
-            });
-            watch(key, file.id);
-          }
-          void qc.invalidateQueries({ queryKey: ["files", file.conversationId] });
-        } else if (e.state === "failed") {
-          underWay.current.delete(e.uploadId);
-          patch(key, { status: "failed", error: e.error ?? "", phase: undefined });
+          patch(chip.key, { status: "failed", error: e.error ?? "", phase: undefined });
         } else {
-          const progress = e.bytes ? Math.floor((e.received / e.bytes) * 100) : 0;
+          const progress = progressOf(e.received, e.bytes);
           const phase = e.waiting ? "waiting" : e.state === "queued" ? "queued" : "sending";
-          if (chip.progress !== progress || chip.phase !== phase) patch(key, { progress, phase });
+          if (chip.progress !== progress || chip.phase !== phase) patch(chip.key, { progress, phase });
         }
       }
     };
@@ -440,8 +475,13 @@ export function useAttachments(
       setItems((xs) => xs.filter((x) => x.key !== key));
       setNotes((ns) => ns.filter((n) => n.key !== key));
       if (!a || a.status === "failed") return;
-      // A big upload under way (#376): nothing more of it is sent; the server's cancel below ends it there.
-      if (a.big && a.uploadId && a.status === "uploading") big?.cancel(a.uploadId);
+      // A big upload (#376): under way — nothing more of it is sent, the server's cancel below ends it there; finished —
+      // its file is no longer an unsent attachment (a new chat no longer goes on with its conversation for it).
+      const own = a.uploadId ?? uploadOf(a.file?.uploadId);
+      if (own && a.status === "uploading") big?.cancel(own);
+      else if (own) big?.discard(own);
+      // Its cancel says the account that started it (another session's is refused — #308).
+      const bigOne = a.big === true || (a.file !== undefined && isBigUpload(a.file.name, a.file.bytes));
       // Cancelled on the server by upload id, whether the upload is under way, stored or not yet arrived (review #102
       // 6차) — a zip with all its entries (#372); a file from before upload ids, and one entry of a zip taken out alone,
       // by its file id. A failed cancel just leaves the file in the conversation (it comes back as a chip on the next
@@ -456,7 +496,11 @@ export function useAttachments(
       const done = () => {
         if (a.big && uploadId) underWay.current.delete(uploadId);
       };
-      const request = (uploadId ? filesApi.cancelUpload(uploadId) : filesApi.remove(fileId!)).then(
+      const request = (
+        uploadId
+          ? filesApi.cancelUpload(uploadId, bigOne ? big?.account : undefined)
+          : filesApi.remove(fileId!)
+      ).then(
         () => {
           // Their places are free at once: its file, or the ones the latest list shows for its upload (review 3).
           const listed = uploadId ? (underWay.current.get(uploadId) ?? []) : [];

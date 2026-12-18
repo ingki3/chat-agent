@@ -14,7 +14,14 @@ import {
   ResponseReadError,
 } from "../src/api.js";
 import { AttachmentChips, chipName, useAttachments, type Attachment } from "../src/chat/Attachments.js";
-import { BIG_TIMING, BigUploads, BigUploadsContext, isBreak, type BigDeps } from "../src/chat/big-upload.js";
+import {
+  BIG_TIMING,
+  BigUploads,
+  BigUploadsContext,
+  isBreak,
+  progressOf,
+  type BigDeps,
+} from "../src/chat/big-upload.js";
 import { FakeWindow, stage } from "./helpers/fake-page.js";
 
 /**
@@ -290,6 +297,58 @@ describe("the uploads of an account (#376)", () => {
     b.close();
   });
 
+  it("a new chat goes on with that conversation only while one of its big uploads is under way or unsent: not after the last ✕, a failure, a removal or a send", async () => {
+    const server = fakeServer();
+    server.fail.piece = [() => new ApiError(507, "upload_disk_full", { error: "upload_disk_full" })];
+    const { b } = uploads(server);
+    const NEW = async () => "NEW";
+    // A failure: nothing of it was stored.
+    b.add({ uploadId: "f1", file: audio(25), conversation: NEW, fromNewChat: true });
+    await until(() => entry(b, "f1")?.state === "failed");
+    expect(b.newChatConversation()).toBeUndefined();
+    // Two under way, both taken out (✕): the last one ends it.
+    const open = server.hold("c1", 1);
+    b.add({ uploadId: "c1", file: audio(25), conversation: NEW, fromNewChat: true });
+    b.add({ uploadId: "c2", file: audio(25), conversation: NEW, fromNewChat: true });
+    await until(() => b.newChatConversation() === "NEW");
+    b.cancel("c1");
+    expect(b.newChatConversation()).toBe("NEW");
+    b.cancel("c2");
+    expect(b.newChatConversation()).toBeUndefined();
+    open();
+    // Done, its chip taken by the composer: still unsent there — until its chip's ✕ (removal) …
+    b.add({ uploadId: "d1", file: audio(25), conversation: NEW, fromNewChat: true });
+    await until(() => entry(b, "d1")?.state === "done");
+    b.take("d1");
+    expect(b.newChatConversation()).toBe("NEW");
+    b.discard("d1");
+    expect(b.newChatConversation()).toBeUndefined();
+    // … or a send to it.
+    b.add({ uploadId: "s1", file: audio(25), conversation: NEW, fromNewChat: true });
+    await until(() => entry(b, "s1")?.state === "done");
+    expect(b.newChatConversation()).toBe("NEW");
+    b.forgetNewChat("NEW");
+    expect(b.newChatConversation()).toBeUndefined();
+    // Not a new chat's upload: never.
+    b.add({ uploadId: "o1", file: audio(25), conversation: NEW, fromNewChat: false });
+    await until(() => entry(b, "o1")?.state === "done");
+    expect(b.newChatConversation()).toBeUndefined();
+  });
+
+  it("progress is whole percents, rounded down, multiplied before divided: 232 MB of 400 MB is 58 (never 57.99…)", () => {
+    const MB = 1024 * 1024;
+    expect(progressOf(29 * 8 * MB, 400 * MB)).toBe(58);
+    expect(((29 * 8 * MB) / (400 * MB)) * 100).toBeLessThan(58);
+    // Every whole percent of a 400 MB file is that percent; a byte less is one less; the whole file is 100.
+    for (let pct = 1; pct <= 100; pct++) {
+      const at = (400 * MB * pct) / 100;
+      expect(progressOf(at, 400 * MB)).toBe(pct);
+      expect(progressOf(at - 1, 400 * MB)).toBe(pct - 1);
+    }
+    expect(progressOf(0, 400 * MB)).toBe(0);
+    expect(progressOf(0, 0)).toBe(0);
+  });
+
   it("closed, then opened again (React's StrictMode runs an effect's cleanup once first): it works as new", async () => {
     const server = fakeServer();
     server.fail.piece = [() => new TypeError("Failed to fetch")];
@@ -467,6 +526,30 @@ describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
     expect(b.list()).toEqual([]);
   });
 
+  it("finished while no composer was there and sent meanwhile from another tab: no chip — the list says it went (now, or when read again)", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    for (const when of ["now", "read again"] as const) {
+      const uploadId = `u-${when}`;
+      b.add({ uploadId, file: audio(BIG), conversation: B, fromNewChat: true });
+      await until(() => entry(b, uploadId)?.state === "done");
+      const sentThere = { ...entry(b, uploadId)!.file!, messageId: "m-other-tab" };
+      // The list as this composer has it when it mounts: already read again (now), or from before the send.
+      listed = when === "now" ? [sentThere] : [];
+      await open(b);
+      if (when === "read again") {
+        listed = [sentThere];
+        await settle();
+      }
+      expect([when, now.items]).toEqual([when, []]);
+      expect(b.list()).toEqual([]);
+      // Nor does a new chat go on with that conversation for it.
+      expect(b.newChatConversation()).toBeUndefined();
+      page!.unmount();
+      page = undefined;
+    }
+  });
+
   it("waiting its turn, and waiting after a break: said on the chips", async () => {
     const server = fakeServer({ piece: PIECE32 });
     server.fail.piece = [() => new TypeError("Failed to fetch")];
@@ -493,7 +576,8 @@ describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
     now.remove(now.items[0]!.key);
     await settle();
     expect(now.items).toEqual([]);
-    expect(files.cancelUpload).toHaveBeenCalledWith(uploadId);
+    // By its upload id, saying the account that started it (#308: another session's is refused).
+    expect(files.cancelUpload).toHaveBeenCalledWith(uploadId, "user-1");
     go();
     await new Promise((r) => setTimeout(r, 50));
     expect(server.calls.filter((c) => c.what === "finish")).toEqual([]);
