@@ -293,55 +293,59 @@ describe("knownMasksFrom: a text grown at its end, scanned from just before wher
     expect(knownMasksFrom(next, prev.state, reg, true).masks).toEqual([[0, 24]]);
   });
 
-  it("boundary fuzz: transform-sensitive characters at the end of a text and at the start of what follows", () => {
-    // Every encoding of two secrets, cut in the middle; between the halves, the last 4 characters of the first text
-    // and the first 4 of what is appended — exhaustive over the characters that change how a view reads (escapes,
-    // percent, hex digits, the `\n` strip, whitespace kinds, quotes), on one side at a time, then random on both.
-    const reg = new KnownSecrets();
-    const a = "abcdefghijklmno";
-    const b = 'a/b+c d%e\\f"155';
-    reg.add(a);
-    reg.add(b);
-    const encodings = [
-      Buffer.from(a).toString("base64"),
-      Buffer.from(a).toString("hex"),
-      encodeURIComponent(b),
-      JSON.stringify(JSON.stringify(b)).slice(1, -1),
-      [...b].map((c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")).join(""),
-    ];
-    const sensitive = ["\\", "%", "5", "C", "u", "x", "0", "n", "r", "t", " ", "\t", "\r", "\n", '"', "a"];
-    const core = ["\\", "%", "5", "C", "u", "n", " ", "\r", '"', "a"];
-    const fixedTails = ["", "\\", "\\\\", "%5", "%5C", "\\u00", "\\x5", " \\", "% ", "3%", "%2 ", "%E3%8"];
-    const fixedHeads = ["", "n", "\\n", "5C", "C", "u005c", "x5c", " "];
-    const words = (alphabet: string[], k: number): string[] =>
-      k === 0 ? [""] : words(alphabet, k - 1).flatMap((w) => alphabet.map((c) => w + c));
-    let cases = 0;
-    let short = 0;
-    const check = (e: string, tail: string, head: string, mode: boolean) => {
-      const c = e.length >> 1;
-      const first = "x " + e.slice(0, c) + tail;
-      const next = first + head + e.slice(c) + " y";
-      const prev = knownMasksFrom(first, undefined, reg, mode);
-      const before = scanStats.chars;
-      const got = knownMasksFrom(next, prev.state, reg, mode).masks;
-      if (scanStats.chars - before < next.length) short++;
-      cases++;
-      const want = knownMasks(next, { registry: reg, tail: mode });
-      if (JSON.stringify(got) !== JSON.stringify(want))
-        expect(got, JSON.stringify({ first, next, mode })).toEqual(want);
-    };
-    const four = words(core, 4);
-    let k = 0;
-    for (const e of encodings) {
-      for (const t of four) for (const h of fixedHeads) check(e, t, h, k++ % 2 === 0);
-      for (const h of four) for (const t of fixedTails) check(e, t, h, k++ % 2 === 0);
-    }
-    const r = rng(1592);
-    const pick = () => Array.from({ length: 4 }, () => sensitive[r(sensitive.length)]).join("");
-    for (let j = 0; j < 40_000; j++) check(encodings[r(encodings.length)]!, pick(), pick(), j % 2 === 0);
-    // Not only full scans: the short way was taken where the end was stable.
-    expect(short, `${short} of ${cases} took the short way`).toBeGreaterThan(cases / 10);
-  }, 300_000);
+  it(
+    "boundary fuzz: transform-sensitive characters at the end of a text and at the start of what follows",
+    { tags: ["slow"], timeout: 300_000 },
+    () => {
+      // Every encoding of two secrets, cut in the middle; between the halves, the last 4 characters of the first text
+      // and the first 4 of what is appended — exhaustive over the characters that change how a view reads (escapes,
+      // percent, hex digits, the `\n` strip, whitespace kinds, quotes), on one side at a time, then random on both.
+      const reg = new KnownSecrets();
+      const a = "abcdefghijklmno";
+      const b = 'a/b+c d%e\\f"155';
+      reg.add(a);
+      reg.add(b);
+      const encodings = [
+        Buffer.from(a).toString("base64"),
+        Buffer.from(a).toString("hex"),
+        encodeURIComponent(b),
+        JSON.stringify(JSON.stringify(b)).slice(1, -1),
+        [...b].map((c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")).join(""),
+      ];
+      const sensitive = ["\\", "%", "5", "C", "u", "x", "0", "n", "r", "t", " ", "\t", "\r", "\n", '"', "a"];
+      const core = ["\\", "%", "5", "C", "u", "n", " ", "\r", '"', "a"];
+      const fixedTails = ["", "\\", "\\\\", "%5", "%5C", "\\u00", "\\x5", " \\", "% ", "3%", "%2 ", "%E3%8"];
+      const fixedHeads = ["", "n", "\\n", "5C", "C", "u005c", "x5c", " "];
+      const words = (alphabet: string[], k: number): string[] =>
+        k === 0 ? [""] : words(alphabet, k - 1).flatMap((w) => alphabet.map((c) => w + c));
+      let cases = 0;
+      let short = 0;
+      const check = (e: string, tail: string, head: string, mode: boolean) => {
+        const c = e.length >> 1;
+        const first = "x " + e.slice(0, c) + tail;
+        const next = first + head + e.slice(c) + " y";
+        const prev = knownMasksFrom(first, undefined, reg, mode);
+        const before = scanStats.chars;
+        const got = knownMasksFrom(next, prev.state, reg, mode).masks;
+        if (scanStats.chars - before < next.length) short++;
+        cases++;
+        const want = knownMasks(next, { registry: reg, tail: mode });
+        if (JSON.stringify(got) !== JSON.stringify(want))
+          expect(got, JSON.stringify({ first, next, mode })).toEqual(want);
+      };
+      const four = words(core, 4);
+      let k = 0;
+      for (const e of encodings) {
+        for (const t of four) for (const h of fixedHeads) check(e, t, h, k++ % 2 === 0);
+        for (const h of four) for (const t of fixedTails) check(e, t, h, k++ % 2 === 0);
+      }
+      const r = rng(1592);
+      const pick = () => Array.from({ length: 4 }, () => sensitive[r(sensitive.length)]).join("");
+      for (let j = 0; j < 40_000; j++) check(encodings[r(encodings.length)]!, pick(), pick(), j % 2 === 0);
+      // Not only full scans: the short way was taken where the end was stable.
+      expect(short, `${short} of ${cases} took the short way`).toBeGreaterThan(cases / 10);
+    },
+  );
 
   it("a scan that ran out of work is never continued: the whole text again (an adversarial repeated prefix)", () => {
     const reg = new KnownSecrets();
@@ -550,22 +554,30 @@ describe("a run's saves scan in proportion to what it produced (#155 budget)", (
     return scanned;
   };
 
-  it("text between every tool call: still about 4× for 4× the calls (the joined text is scanned where it grew)", async () => {
-    register("SYNTH-BUDGET-155-never-in-output");
-    const small = await alternating(50);
-    const large = await alternating(200);
-    expect(small).toBeGreaterThan(0);
-    expect(large / small, `${small} → ${large} characters scanned`).toBeLessThan(5);
-  }, 120_000);
+  it(
+    "text between every tool call: still about 4× for 4× the calls (the joined text is scanned where it grew)",
+    { tags: ["slow"], timeout: 120_000 },
+    async () => {
+      register("SYNTH-BUDGET-155-never-in-output");
+      const small = await alternating(50);
+      const large = await alternating(200);
+      expect(small).toBeGreaterThan(0);
+      expect(large / small, `${small} → ${large} characters scanned`).toBeLessThan(5);
+    },
+  );
 
-  it("200 tool calls scan about 4× what 50 do (it was about 16×: every save rescanned every part)", async () => {
-    register("SYNTH-BUDGET-155-never-in-output");
-    const small = await run(50);
-    const large = await run(200);
-    // Characters handed to the matcher, not wall time: the same on a loaded CI runner. Linear ≈ 4×, quadratic ≈ 16×.
-    expect(small).toBeGreaterThan(0);
-    expect(large / small, `${small} → ${large} characters scanned`).toBeLessThan(5);
-  }, 120_000);
+  it(
+    "200 tool calls scan about 4× what 50 do (it was about 16×: every save rescanned every part)",
+    { tags: ["slow"], timeout: 120_000 },
+    async () => {
+      register("SYNTH-BUDGET-155-never-in-output");
+      const small = await run(50);
+      const large = await run(200);
+      // Characters handed to the matcher, not wall time: the same on a loaded CI runner. Linear ≈ 4×, quadratic ≈ 16×.
+      expect(small).toBeGreaterThan(0);
+      expect(large / small, `${small} → ${large} characters scanned`).toBeLessThan(5);
+    },
+  );
 
   it("a value registered mid-run is masked everywhere in the stored reply and in the replayed stream", async () => {
     const late = "SYNTH-MIDRUN-155-tool-output-value";

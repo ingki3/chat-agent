@@ -65,6 +65,8 @@ export function storagePaths(dataDir: string) {
     composeScratch: path.join(root, "compose-scratch"),
     /** `web_image_attach` decodes (#307): `web-image-scratch/<uuid>/{in,out}`, removed when the call ends and at start. */
     webImageScratch: path.join(root, "web-image-scratch"),
+    /** Zips being unpacked (#372): `zip-scratch/<uuid>/{in,out}`, removed when the upload ends and at start. */
+    zipScratch: path.join(root, "zip-scratch"),
     /**
      * 회의록 모드 (#273): the received pieces of each meeting and their decoded PCM, `meetings/<conversation id>/`.
      * Kept apart from every scratch folder (those are emptied at start) and outside every backup root; removed with

@@ -64,8 +64,12 @@ export default defineConfig({
   testDir: "e2e",
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
-  retries: process.env.CI ? 1 : 0,
-  reporter: process.env.CI ? [["github"], ["html", { open: "never" }]] : "list",
+  // Principle T7 (#377): no test is retried by itself — a failure shows; the failed job is re-run by hand, once.
+  retries: 0,
+  // In CI also every test's time, for the run summary and the shard's log (#377, principle T6).
+  reporter: process.env.CI
+    ? [["github"], ["html", { open: "never" }], ["json", { outputFile: "e2e-results.json" }]]
+    : "list",
   use: { baseURL: `http://127.0.0.1:${PORT}`, trace: "retain-on-failure" },
   projects: [
     // Creates the admin through the first-run screen and the family accounts; everything else depends on it.
@@ -141,6 +145,8 @@ export default defineConfig({
       FAKE_RUNTIME_CODEX: "1",
       // A meeting's final pass and minutes wait at gates the meeting e2e releases (#273 stage ④, e2e/meeting.spec.ts).
       FAKE_MEETING_HOLD: "1",
+      // A `hold-…` file's extraction waits 30 s (#372 C7(b): a zip is unpacked without waiting for it).
+      FAKE_EXTRACT_HOLD: "1",
       // Production mode with the scripted runtimes is refused unless this says it is the e2e run.
       FAKE_RUNTIME_IN_PRODUCTION: "e2e",
       // Public artifact links (#204, e2e/public-links.spec.ts).

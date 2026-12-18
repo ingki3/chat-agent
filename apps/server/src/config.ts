@@ -52,6 +52,12 @@ const ConfigSchema = z.object({
    */
   FAKE_MEETING_HOLD: z.enum(["0", "1"]).default("0"),
   /**
+   * The e2e run only (#372 C7(b), with FAKE_RUNTIME=1): the extraction of a file named `hold-…` waits 30 seconds (or
+   * until the file is deleted) — a long extraction in the queue, to show a zip is unpacked without waiting for it. Off
+   * unless explicitly "1".
+   */
+  FAKE_EXTRACT_HOLD: z.enum(["0", "1"]).default("0"),
+  /**
    * The e2e run only (#53 review): the e2e server runs as production (export browser, schedule engine — as the family
    * server does) with the scripted runtimes. With NODE_ENV=production, FAKE_RUNTIME / FAKE_RUNTIME_CODEX are refused
    * unless this is exactly "e2e". Never in the family server's `.env`.
@@ -192,6 +198,8 @@ export type Config = {
   fakeCodex: boolean;
   /** FAKE_MEETING_HOLD=1 (with FAKE_RUNTIME=1): a meeting's end waits at the e2e gates (#273 stage ④). */
   fakeMeetingHold: boolean;
+  /** FAKE_EXTRACT_HOLD=1 (with FAKE_RUNTIME=1): a `hold-…` file's extraction waits 30 s (#372 e2e). */
+  fakeExtractHold: boolean;
   /** `ISOLATION_IN_PROCESS_FOR_TESTS=1` (never in production — `loadConfig` refuses it). */
   isolationInProcessForTests: boolean;
   tempGateCode?: string | undefined;
@@ -319,6 +327,7 @@ export function loadConfig(
     fakeRuntime: c.FAKE_RUNTIME === "1",
     fakeCodex: c.FAKE_RUNTIME === "1" && c.FAKE_RUNTIME_CODEX === "1",
     fakeMeetingHold: c.FAKE_RUNTIME === "1" && c.FAKE_MEETING_HOLD === "1",
+    fakeExtractHold: c.FAKE_RUNTIME === "1" && c.FAKE_EXTRACT_HOLD === "1",
     isolationInProcessForTests: c.ISOLATION_IN_PROCESS_FOR_TESTS === "1" && c.NODE_ENV !== "production",
     tempGateCode: c.TEMP_GATE_CODE,
     publicHost: c.PUBLIC_HOST,

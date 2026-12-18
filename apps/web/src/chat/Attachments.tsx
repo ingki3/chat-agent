@@ -1,7 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FILE_ACCEPT, FILE_LIMITS, fileKindOf, type UploadedFile } from "@agentlee/shared";
+import {
+  FILE_ACCEPT,
+  FILE_LIMITS,
+  fileKindOf,
+  isZipName,
+  type UploadedFile,
+  type ZipSkipped,
+} from "@agentlee/shared";
 import { useQueryClient } from "@tanstack/react-query";
-import { errorText, files as filesApi, TOO_MANY_FILES_TEXT, UNSUPPORTED_TYPE_TEXT } from "../api.js";
+import {
+  errorText,
+  files as filesApi,
+  TOO_MANY_FILES_TEXT,
+  UNSUPPORTED_TYPE_TEXT,
+  ZIP_SKIP_TEXT,
+  zipRefusalText,
+  zipSkippedOf,
+} from "../api.js";
 import { watchExtract } from "./extract-watch.js";
 
 /**
@@ -22,18 +37,26 @@ export type Attachment = {
   notice?: string;
   /** A dropped folder (#361): refused before anything is sent — no upload, no place taken, its name not shown. */
   folder?: true;
+  /** A zip (#372): unpacked by the server — while it is, one chip; then a chip for each entry it took. */
+  zip?: true;
 };
 
-/** What a dropped folder's chip says (#361; the zip issue #372 changes it once zips are taken). */
-export const FOLDER_TEXT = "폴더는 받지 않아요. 안의 파일을 골라서 놓아 주세요.";
+/** What a dropped folder's chip says (#361, #372 C15): a folder is not taken — a zip of it is. */
+export const FOLDER_TEXT = "폴더는 받지 않아요. zip으로 묶어서 놓아 주세요.";
+
+/** The entries of one zip left out (#372 C8), said below the chips until a send or until closed. */
+export type ZipNote = { key: string; received: number; skipped: ZipSkipped[] };
+/** Entries listed by name in a zip's note; the rest are counted ('외 k개'). */
+export const ZIP_NOTE_NAMES = 10;
 
 const sizeText = (n: number) =>
   n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`;
 
 /** Why a file cannot be sent, before uploading it; undefined when it may go. */
 export function precheck(file: File, taken: number): string | undefined {
-  // The same words as the server's refusal (`file_type_unsupported`, #361 C14).
-  if (!fileKindOf(file.name)) return UNSUPPORTED_TYPE_TEXT;
+  // The same words as the server's refusal (`file_type_unsupported`, #361 C14). A zip (#372) is unpacked by the server:
+  // checked here as a file of its own — its entries are counted once it is open.
+  if (!fileKindOf(file.name) && !isZipName(file.name)) return UNSUPPORTED_TYPE_TEXT;
   if (file.size > FILE_LIMITS.bytes) return "50MB를 넘어서 올릴 수 없어요.";
   if (file.size === 0) return "빈 파일이에요.";
   // Files the agent made in this conversation are among `taken` too (#340: the same words as the server's refusal).
@@ -55,17 +78,30 @@ export function folderChip(): Attachment {
  * one. The server refuses them too (FileStore.refs).
  */
 const discarded = new Set<string>();
-/** A file's key in `discarded`: its upload id (files from before upload ids: the file id). */
-const discardKey = (f: UploadedFile) => f.uploadId ?? f.id;
 
 /**
- * A composer's uploads under way, by upload id (#361 reviews 2·3), each with its file as the latest list of the
- * conversation shows it — null when that list does not hold it unsent (not stored yet, deleted, or sent meanwhile).
- * The server stores a file before it answers its upload, so a list read meanwhile can hold it: that file is the
- * upload's own chip, never restored as a second one. Should the upload's answer be lost, the file comes back only
- * as the latest list has it.
+ * The upload a file came with: its upload id — or, for an entry of a zip (`<the zip's upload id>:<n>`, #372), the
+ * zip's. One upload may so hold several files; the zip's upload id stands for all of them.
  */
-export type UnderWay = Map<string, UploadedFile | null>;
+export const uploadOf = (uploadId: string | null | undefined): string | undefined =>
+  uploadId ? uploadId.split(":")[0] : undefined;
+
+/**
+ * Whether this session discarded the file: by its own key (its upload id; files from before upload ids: the file id),
+ * or by its upload's — a zip taken out with every entry (#372). A zip's entry taken out alone is discarded by its own
+ * upload id (`<zip>:<n>`), so its siblings stay.
+ */
+const isDiscarded = (f: UploadedFile) =>
+  discarded.has(f.uploadId ?? f.id) || (f.uploadId !== null && discarded.has(uploadOf(f.uploadId)!));
+
+/**
+ * A composer's uploads under way, by upload id (#361 reviews 2·3), each with its files as the latest list of the
+ * conversation shows them — none when that list does not hold them unsent (not stored yet, deleted, or sent
+ * meanwhile); a zip's entries are its files (#372). The server stores files before it answers their upload, so a list
+ * read meanwhile can hold them: they are the upload's own chip, never restored as more. Should the upload's answer be
+ * lost, they come back only as the latest list has them.
+ */
+export type UnderWay = Map<string, UploadedFile[]>;
 
 /**
  * Chips for the conversation's unsent files this composer has not shown yet (uploaded before a reload or on
@@ -84,12 +120,13 @@ export function restoreChips(
   underWay?: UnderWay,
 ): Attachment[] {
   const back: UploadedFile[] = [];
-  if (underWay) for (const uploadId of underWay.keys()) underWay.set(uploadId, null);
+  if (underWay) for (const uploadId of underWay.keys()) underWay.set(uploadId, []);
   for (const f of existing) {
     if (f.messageId !== null || seen.has(f.id) || held.has(f.id)) continue;
-    // Noted for its upload even when its chip was taken out: its cancel frees the place it holds (review 3).
-    if (f.uploadId !== null && underWay?.has(f.uploadId)) underWay.set(f.uploadId, f);
-    else if (!discarded.has(discardKey(f))) back.push(f);
+    // Noted for its upload even when its chip was taken out: its cancel frees the places they hold (review 3).
+    const upload = uploadOf(f.uploadId);
+    if (upload !== undefined && underWay?.has(upload)) underWay.get(upload)!.push(f);
+    else if (!isDiscarded(f)) back.push(f);
   }
   const out = back.map((f): Attachment => ({
     key: `a${++seq}`,
@@ -130,6 +167,8 @@ export function useAttachments(
   const gone = useRef(new Set<string>());
   /** Chips removed while their upload was still under way, with their cancel request (true: cancelled). */
   const cancelled = useRef(new Map<string, Promise<boolean>>());
+  /** Zips' entries left out (#372 C8), below the chips. */
+  const [notes, setNotes] = useState<ZipNote[]>([]);
   const patch = (key: string, p: Partial<Attachment>) =>
     setItems((xs) => xs.map((x) => (x.key === key ? { ...x, ...p } : x)));
   /** False once the composer is gone: its watches stop. */
@@ -166,7 +205,10 @@ export function useAttachments(
     itemsRef.current = [...restored, ...itemsRef.current];
     setItems((xs) => [...restored, ...xs]);
   }, []);
+  /** The conversation's latest list (#372 review 1: a zip's late answer is read against it). */
+  const latest = useRef(existing);
   useEffect(() => {
+    latest.current = existing;
     restoreChips(existing, seen.current, register, watch, heldRef.current?.(), underWay.current);
   }, [existing, register, watch]);
 
@@ -178,10 +220,21 @@ export function useAttachments(
       const uploading = new Set(
         itemsRef.current.flatMap((x) => (x.status === "uploading" && x.uploadId ? [x.uploadId] : [])),
       );
-      const ours = (f: UploadedFile) => mine.has(f.id) || (f.uploadId !== null && uploading.has(f.uploadId));
+      const ours = (f: UploadedFile) =>
+        mine.has(f.id) || (f.uploadId !== null && uploading.has(uploadOf(f.uploadId)!));
+      // A zip being unpacked (#372) holds as many places as the list already shows of it — one at least; its files
+      // sent meanwhile from another tab among them (review 1).
+      const listedOf = (uploadId: string) =>
+        existing.filter((f) => uploadOf(f.uploadId) === uploadId && !gone.current.has(f.id)).length;
+      const places = (x: Attachment) =>
+        x.status === "failed"
+          ? 0
+          : x.zip && x.status === "uploading"
+            ? Math.max(1, listedOf(x.uploadId!))
+            : 1;
       let taken =
         existing.filter((f) => !ours(f) && !gone.current.has(f.id)).length +
-        itemsRef.current.filter((x) => x.status !== "failed").length;
+        itemsRef.current.reduce((n, x) => n + places(x), 0);
       const next: { a: Attachment; file: File }[] = [];
       for (const file of picked) {
         const error = precheck(file, taken);
@@ -191,6 +244,7 @@ export function useAttachments(
           bytes: file.size,
           status: error ? "failed" : "uploading",
           ...(error ? { error } : { uploadId: crypto.randomUUID() }),
+          ...(isZipName(file.name) ? { zip: true as const } : {}),
         };
         if (!error) taken++;
         next.push({ a, file });
@@ -201,7 +255,7 @@ export function useAttachments(
       for (const { a, file } of next) {
         if (a.status === "failed") continue;
         const uploadId = a.uploadId!;
-        underWay.current.set(uploadId, null);
+        underWay.current.set(uploadId, []);
         void (async () => {
           try {
             const id = await conversation();
@@ -209,6 +263,37 @@ export function useAttachments(
             if (discarded.has(uploadId)) {
               underWay.current.delete(uploadId);
               cancelled.current.delete(a.key);
+              return;
+            }
+            if (a.zip) {
+              const got = await filesApi.uploadZip(id, file, uploadId);
+              for (const f of got.files) seen.current.add(f.id);
+              underWay.current.delete(uploadId);
+              const cancel = cancelled.current.get(a.key);
+              if (cancel) {
+                cancelled.current.delete(a.key);
+                if (await cancel) for (const f of got.files) gone.current.add(f.id);
+                void qc.invalidateQueries({ queryKey: ["files", id] });
+                return;
+              }
+              void qc.invalidateQueries({ queryKey: ["files", id] });
+              // Its entries take the zip's chip's place, in zip order, each watched like an upload — but none the
+              // latest list shows as sent already (from another tab, say: review 1), never offered to be sent again.
+              const sent = new Set(latest.current.flatMap((f) => (f.messageId !== null ? [f.id] : [])));
+              const entries = got.files
+                .filter((f) => !sent.has(f.id))
+                .map((f): Attachment => ({
+                  key: `a${++seq}`,
+                  name: f.name,
+                  bytes: f.bytes,
+                  status: "done",
+                  file: f,
+                }));
+              itemsRef.current = itemsRef.current.flatMap((x) => (x.key === a.key ? entries : [x]));
+              setItems((xs) => xs.flatMap((x) => (x.key === a.key ? entries : [x])));
+              for (const c of entries) watch(c.key, c.file!.id);
+              if (got.skipped.length && alive.current)
+                setNotes((ns) => [...ns, { key: a.key, received: got.files.length, skipped: got.skipped }]);
               return;
             }
             const uploaded = await filesApi.upload(id, file, uploadId);
@@ -233,15 +318,19 @@ export function useAttachments(
             patch(a.key, { status: "done", file: uploaded, name: uploaded.name });
             watch(a.key, uploaded.id);
           } catch (e) {
-            const listed = underWay.current.get(uploadId);
+            const listed = underWay.current.get(uploadId) ?? [];
             underWay.current.delete(uploadId);
             // Cancelled (the server answers `upload_cancelled`) or failed after the chip went: nothing to show.
             if (cancelled.current.delete(a.key)) return;
-            patch(a.key, { status: "failed", error: errorText(e) });
-            // Stored all the same — the latest list holds it unsent, its answer was lost on the way: it comes back
-            // as that list has it (never from an older one: deleted or sent meanwhile, it stays away — review 3).
-            if (listed && alive.current)
-              restoreChips([listed], seen.current, register, watch, heldRef.current?.());
+            patch(a.key, { status: "failed", error: a.zip ? zipRefusalText(e) : errorText(e) });
+            // A zip with nothing to take says why for each entry (#372 C9).
+            const skipped = a.zip ? zipSkippedOf(e) : [];
+            if (skipped.length && alive.current)
+              setNotes((ns) => [...ns, { key: a.key, received: 0, skipped }]);
+            // Stored all the same — the latest list holds them unsent, the answer was lost on the way: they come back
+            // as that list has them (never from an older one: deleted or sent meanwhile, they stay away — review 3).
+            if (listed.length && alive.current)
+              restoreChips(listed, seen.current, register, watch, heldRef.current?.());
           }
         })();
       }
@@ -252,27 +341,31 @@ export function useAttachments(
   const remove = useCallback((key: string) => {
     const a = itemsRef.current.find((x) => x.key === key);
     setItems((xs) => xs.filter((x) => x.key !== key));
+    setNotes((ns) => ns.filter((n) => n.key !== key));
     if (!a || a.status === "failed") return;
     // Cancelled on the server by upload id, whether the upload is under way, stored or not yet arrived (review #102
-    // 6차); a file from before upload ids by its file id. A failed cancel just leaves the file in the conversation
-    // (it comes back as a chip on the next visit). A removed file frees its place in the 20 once the server has
-    // cancelled it (review 2).
-    const uploadId = a.uploadId ?? a.file?.uploadId ?? undefined;
+    // 6차) — a zip with all its entries (#372); a file from before upload ids, and one entry of a zip taken out alone,
+    // by its file id. A failed cancel just leaves the file in the conversation (it comes back as a chip on the next
+    // visit). A removed file frees its place in the 20 once the server has cancelled it (review 2).
+    const entry = a.file?.uploadId?.includes(":") === true;
+    const uploadId = entry ? undefined : (a.uploadId ?? a.file?.uploadId ?? undefined);
     const fileId = a.file?.id;
-    const key2 = uploadId ?? fileId;
+    const key2 = entry ? a.file!.uploadId! : (uploadId ?? fileId);
     if (!key2) return;
     discarded.add(key2);
     const request = (uploadId ? filesApi.cancelUpload(uploadId) : filesApi.remove(fileId!)).then(
       () => {
-        // Its place is free at once: its file, or the one the latest list shows for its upload (review 3).
-        const listed = uploadId ? underWay.current.get(uploadId) : undefined;
-        for (const id of [fileId, listed?.id]) if (id) gone.current.add(id);
+        // Their places are free at once: its file, or the ones the latest list shows for its upload (review 3).
+        const listed = uploadId ? (underWay.current.get(uploadId) ?? []) : [];
+        for (const id of [fileId, ...listed.map((f) => f.id)]) if (id) gone.current.add(id);
         return true;
       },
       () => false,
     );
     if (a.status === "uploading") cancelled.current.set(key, request);
   }, []);
+  /** Closes a zip's note (#372). */
+  const dismissNote = useCallback((key: string) => setNotes((ns) => ns.filter((n) => n.key !== key)), []);
 
   /**
    * After a send: drops the chips of the files that went with it — only those (review #102 3차: files added while
@@ -281,6 +374,8 @@ export function useAttachments(
   const sent = useCallback((ids: readonly string[]) => {
     const went = new Set(ids);
     setItems((xs) => xs.filter((x) => !(x.file && went.has(x.file.id))));
+    // What a zip left out was said for this message.
+    setNotes([]);
   }, []);
   /**
    * #308: chips of a send the server refused come back (before the ones added since; named as the server names
@@ -313,9 +408,9 @@ export function useAttachments(
   const uploading = items.some((x) => x.status === "uploading");
   // Never a file this session has discarded (a chip restored from a list read before its delete finished).
   const ready = items.flatMap((x) =>
-    x.status === "done" && x.file && !discarded.has(discardKey(x.file)) ? [x.file.id] : [],
+    x.status === "done" && x.file && !isDiscarded(x.file) ? [x.file.id] : [],
   );
-  return { items, add, remove, sent, restore, reconcile, uploading, ready };
+  return { items, add, remove, sent, restore, reconcile, uploading, ready, notes, dismissNote };
 }
 
 /**
@@ -325,6 +420,7 @@ export function useAttachments(
 export function chipName(a: Attachment): string {
   if (a.folder) return "폴더";
   if (a.file) return a.file.name;
+  if (a.zip) return "ZIP 파일";
   const kind = fileKindOf(a.name);
   return kind ? `${kind.toUpperCase()} 파일` : "파일";
 }
@@ -350,7 +446,13 @@ export function AttachmentChips({
           <span aria-hidden>{a.status === "uploading" ? "⏳" : a.status === "failed" ? "⚠️" : "📎"}</span>
           <span className="attach-name">{chipName(a)}</span>
           <span className="muted">
-            {a.status === "uploading" ? "올리는 중…" : a.status === "failed" ? "실패" : sizeText(a.bytes)}
+            {a.status === "uploading"
+              ? a.zip
+                ? "압축 푸는 중"
+                : "올리는 중…"
+              : a.status === "failed"
+                ? "실패"
+                : sizeText(a.bytes)}
           </span>
           {a.status === "done" && a.notice && (
             <span className="attach-notice" role="status" data-testid="attachment-notice">
@@ -373,6 +475,49 @@ export function AttachmentChips({
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * What zips left out (#372 C8·C9): for each, how many entries it took and how many it did not, and each left out by
+ * the name the server gives it ('이름 — 이유'), the first `ZIP_NOTE_NAMES`, then how many more.
+ */
+export function ZipNotes({
+  notes,
+  onDismiss,
+}: {
+  notes: readonly ZipNote[];
+  onDismiss: (key: string) => void;
+}) {
+  if (!notes.length) return null;
+  return (
+    <div className="zip-notes">
+      {notes.map((n) => (
+        <div key={n.key} className="zip-note" role="status" data-testid="zip-note">
+          <p className="zip-note-head">
+            {n.received
+              ? `${n.received}개를 받았어요. ${n.skipped.length}개는 받지 않았어요.`
+              : `${n.skipped.length}개는 받지 않았어요.`}
+          </p>
+          <ul>
+            {n.skipped.slice(0, ZIP_NOTE_NAMES).map((s, i) => (
+              <li key={i} data-testid="zip-skipped">
+                {s.name} — {ZIP_SKIP_TEXT[s.reason]}
+              </li>
+            ))}
+          </ul>
+          {n.skipped.length > ZIP_NOTE_NAMES && <p>외 {n.skipped.length - ZIP_NOTE_NAMES}개</p>}
+          <button
+            type="button"
+            className="ghost small"
+            aria-label="알림 닫기"
+            onClick={() => onDismiss(n.key)}
+          >
+            ✕
+          </button>
+        </div>
+      ))}
+    </div>
   );
 }
 

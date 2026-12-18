@@ -389,6 +389,12 @@ export const APP_MATRIX: MatrixRow[] = [
     expect: { ...OWNER_ONLY, owner: 400 },
     fixture: conversation,
   },
+  // Zips (#372): the same write check as an upload — a shared viewer gets 403 and no file; real zips in zip.test.ts.
+  {
+    route: "POST /api/conversations/:id/zips",
+    expect: { ...OWNER_ONLY, owner: 400 },
+    fixture: conversation,
+  },
   { route: "GET /api/conversations/:id/files", expect: READ, fixture: conversation },
   { route: "GET /api/files/:id", expect: READ, fixture: sentFile },
   { route: "GET /api/files/:id/content", expect: READ, fixture: sentFile },

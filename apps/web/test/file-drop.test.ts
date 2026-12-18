@@ -152,7 +152,8 @@ describe("folder chips (C13)", () => {
     const a = folderChip();
     expect(a).toMatchObject({ status: "failed", error: FOLDER_TEXT, folder: true, bytes: 0 });
     expect(a.uploadId).toBeUndefined();
-    expect(FOLDER_TEXT).toBe("폴더는 받지 않아요. 안의 파일을 골라서 놓아 주세요.");
+    // #372 C15: a folder is still not taken — a zip of it is.
+    expect(FOLDER_TEXT).toBe("폴더는 받지 않아요. zip으로 묶어서 놓아 주세요.");
     expect(chipName({ ...a, name: "비밀폴더" })).toBe("폴더");
     expect(folderChip().key).not.toBe(a.key);
   });

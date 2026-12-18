@@ -1,0 +1,57 @@
+name: setup
+description: >-
+  pnpm, Node with the pnpm store cache, the workspace's dependencies and, when asked, a Playwright browser with its
+  cache (#377). One definition for ci.yml and cache.yml, so both use the very same cache keys and paths.
+inputs:
+  browser:
+    description: "none, shell (Chrome Headless Shell) or chromium (the full Chromium, with the shell)"
+    required: false
+    default: none
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with: { node-version-file: .node-version, cache: pnpm }
+    - shell: bash
+      run: pnpm install --frozen-lockfile
+    - if: inputs.browser != 'none'
+      id: pw
+      shell: bash
+      run: |
+        echo "version=$(node -p 'require("@playwright/test/package.json").version')" >> "$GITHUB_OUTPUT"
+        echo "image=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+    # The browser and the system packages' .deb files (the fonts: 22 MB that some runners' apt mirror serves at
+    # ~150 kB/s, minutes). Keyed on the Playwright version and the runner OS — not the image build, which differs
+    # between the runners of one run. `v2`: this layout's first key (#377), so a fresh shared cache shows the warm-up.
+    - if: inputs.browser != 'none'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/ms-playwright
+          ~/.cache/playwright-debs
+        key: playwright-${{ runner.os }}-${{ steps.pw.outputs.image }}-${{ steps.pw.outputs.version }}-${{ inputs.browser }}-v2
+    # The runner's apt mirror is sometimes unreachable; retry, then fall back to the browser alone (the ubuntu image
+    # already has Chrome's libraries). With the cache restored nothing is downloaded but apt's package index. These
+    # retries are the download's, not a test's (principle T7 is about tests).
+    - if: inputs.browser != 'none'
+      name: Install Playwright browser
+      shell: bash
+      env:
+        BROWSER: ${{ inputs.browser }}
+      run: |
+        only=()
+        if [ "$BROWSER" = shell ]; then only=(--only-shell); fi
+        # Cached .deb files go where apt looks first: apt-get then downloads only what is newer than them.
+        if ls ~/.cache/playwright-debs/*.deb >/dev/null 2>&1; then sudo cp ~/.cache/playwright-debs/*.deb /var/cache/apt/archives/; fi
+        for i in 1 2 3; do
+          if pnpm exec playwright install --with-deps "${only[@]}" chromium; then
+            mkdir -p ~/.cache/playwright-debs
+            cp /var/cache/apt/archives/*.deb ~/.cache/playwright-debs/ 2>/dev/null || true
+            exit 0
+          fi
+          echo "browser install with system packages failed (attempt $i); retrying" >&2
+          sleep 20
+        done
+        echo "falling back to installing the browser without system packages" >&2
+        pnpm exec playwright install "${only[@]}" chromium

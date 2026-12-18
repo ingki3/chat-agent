@@ -20,7 +20,7 @@
    "value": 350.25,
    "unit": "USD",
    "source": "Yahoo Finance",
-   "asOf": "2026-11-27T13:00:00-05:00",
+   "asOf": "2026-11-25T16:00:00-05:00",
    "timeZone": "America/New_York",
    "delayed": false,
    "kind": "close"
@@ -97,6 +97,14 @@
     "delayed": false,
     "kind": "close",
     "label": "Yahoo Finance · 2026-11-27 13:00 ET 종가"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-25T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "label": "Yahoo Finance · 2026-11-25 16:00 ET 종가"
    }
   ],
   "warnings": [],

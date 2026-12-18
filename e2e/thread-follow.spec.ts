@@ -49,43 +49,48 @@ async function seeded(page: Page, baseURL: string, title: string, who = SON) {
 
 const WORDS = [50, 100];
 
-test("C1: 긴 대화에서 연속 3번 보내도 매번 맨 아래에 붙어 따라가고 '↓ 맨 아래로'가 나오지 않는다", async ({
-  page,
-  baseURL,
-}) => {
-  test.setTimeout(150_000);
-  const c = await seeded(page, baseURL!, "따라가기 C1");
-  // A reply streamed word by word, one that comes in big chunks (many words a frame, as a real reply often does),
-  // and word by word again.
-  for (const text of ["/long 120", "/burst 400", "/long 120"])
+test(
+  "C1: 긴 대화에서 연속 3번 보내도 매번 맨 아래에 붙어 따라가고 '↓ 맨 아래로'가 나오지 않는다",
+  { tag: "@slow" },
+  async ({ page, baseURL }) => {
+    test.setTimeout(150_000);
+    const c = await seeded(page, baseURL!, "따라가기 C1");
+    // A reply streamed word by word, one that comes in big chunks (many words a frame, as a real reply often does),
+    // and word by word again.
+    for (const text of ["/long 120", "/burst 400", "/long 120"])
+      await followed(
+        page,
+        () => c.id,
+        () => send(page, text),
+        { ref: "send", text, words: WORDS },
+      );
+  },
+);
+
+test(
+  "C2a: 새 대화 화면에서 보낸 첫 요청 — 대화 화면의 스레드가 처음 연결된 때부터",
+  { tag: "@slow" },
+  async ({ page }) => {
+    test.setTimeout(90_000);
+    await useAccount(page, SON);
+    await instrument(page);
+    await page.goto("/");
+    let id = "";
+    await box(page).fill("/long 400");
     await followed(
       page,
-      () => c.id,
-      () => send(page, text),
-      { ref: "send", text, words: WORDS },
+      () => id,
+      async () => {
+        await box(page).press("Enter");
+        await page.waitForURL(/\/c\/[^/#?]+$/);
+        id = new URL(page.url()).pathname.split("/c/")[1]!;
+      },
+      { ref: "thread", text: "/long 400", words: WORDS },
     );
-});
-
-test("C2a: 새 대화 화면에서 보낸 첫 요청 — 대화 화면의 스레드가 처음 연결된 때부터", async ({ page }) => {
-  test.setTimeout(90_000);
-  await useAccount(page, SON);
-  await instrument(page);
-  await page.goto("/");
-  let id = "";
-  await box(page).fill("/long 400");
-  await followed(
-    page,
-    () => id,
-    async () => {
-      await box(page).press("Enter");
-      await page.waitForURL(/\/c\/[^/#?]+$/);
-      id = new URL(page.url()).pathname.split("/c/")[1]!;
-    },
-    { ref: "thread", text: "/long 400", words: WORDS },
-  );
-  // The answer outgrew the thread: following it was needed.
-  expect(await thread(page).evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
-});
+    // The answer outgrew the thread: following it was needed.
+    expect(await thread(page).evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  },
+);
 
 test("C2b: 스레드보다 긴 요청 글 — 말풍선의 아래 끝이 보이고 따라간다", async ({ page, baseURL }) => {
   test.setTimeout(90_000);
@@ -316,53 +321,54 @@ const C3_INPUTS = [
 
 for (const { input, project } of C3_INPUTS)
   for (const when of ["before", "growing"] as const)
-    test(`C3 ${input} · ${when === "before" ? "보낸 직후 답이 시작되기 전" : "답이 자라는 중"}: 위로 올리면 멈추고 읽던 자리가 남으며, 버튼으로 돌아가면 다시 따라간다`, async ({
-      page,
-      baseURL,
-    }, info) => {
-      test.skip(info.project.name !== project, `${input}: the ${project} project`);
-      test.setTimeout(150_000);
-      const c = await seeded(page, baseURL!, `올려 읽기 ${input}`);
-      // Lets the held send go (nothing to let go otherwise).
-      let go = (): void => {};
-      if (when === "before") {
-        // The send held back a moment at the network: the bubble shows, the answer has not started.
-        const p = new Promise<void>((r) => (go = r));
-        await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
-          if (route.request().method() !== "POST") return route.fallback();
-          await p;
-          return route.fallback();
-        });
-      }
-      await send(page, "/long 300");
-      const reply = page.getByTestId("assistant").nth(3);
-      if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
-      else await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
-      const replyId = when === "growing" ? await reply.getAttribute("id") : null;
-      // The reading place: where the user's scroll ended (the first frame at its highest point), judged from there on —
-      // before the held send goes and its answer comes.
-      const place = await readingPlace(page, replyId);
-      const top0 = await scrollTop(page);
-      // A finger is held still before it lets go (`touchUp`); the wheel's and PageUp's scroll comes after the input.
-      await place.move(
-        async () => {
-          if (input === "wheel") await wheelUp(page, 600);
-          else if (input === "touch") await touchUp(page, 600);
-          else await pageUp(page);
-        },
-        input === "touch" ? "held" : "scrolls",
-      );
-      await expect(jumpButton(page)).toBeVisible({ timeout: 500 });
-      await still(page);
-      // A page of a short thread can be under 300 px: the user presses again (focus still in the thread).
-      for (let i = 0; input === "pageUp" && i < 2 && top0 - (await scrollTop(page)) < 300; i++) {
-        await place.move(() => page.keyboard.press("PageUp"), "scrolls");
+    test(
+      `C3 ${input} · ${when === "before" ? "보낸 직후 답이 시작되기 전" : "답이 자라는 중"}: 위로 올리면 멈추고 읽던 자리가 남으며, 버튼으로 돌아가면 다시 따라간다`,
+      { tag: "@slow" },
+      async ({ page, baseURL }, info) => {
+        test.skip(info.project.name !== project, `${input}: the ${project} project`);
+        test.setTimeout(150_000);
+        const c = await seeded(page, baseURL!, `올려 읽기 ${input}`);
+        // Lets the held send go (nothing to let go otherwise).
+        let go = (): void => {};
+        if (when === "before") {
+          // The send held back a moment at the network: the bubble shows, the answer has not started.
+          const p = new Promise<void>((r) => (go = r));
+          await page.route(`**/api/conversations/${c.id}/messages`, async (route) => {
+            if (route.request().method() !== "POST") return route.fallback();
+            await p;
+            return route.fallback();
+          });
+        }
+        await send(page, "/long 300");
+        const reply = page.getByTestId("assistant").nth(3);
+        if (when === "growing") await expect(reply).toContainText("단어30", { timeout: 15_000 });
+        else await expect(page.getByTestId("user-message").last()).toHaveAttribute("data-pending", "sending");
+        const replyId = when === "growing" ? await reply.getAttribute("id") : null;
+        // The reading place: where the user's scroll ended (the first frame at its highest point), judged from there on —
+        // before the held send goes and its answer comes.
+        const place = await readingPlace(page, replyId);
+        const top0 = await scrollTop(page);
+        // A finger is held still before it lets go (`touchUp`); the wheel's and PageUp's scroll comes after the input.
+        await place.move(
+          async () => {
+            if (input === "wheel") await wheelUp(page, 600);
+            else if (input === "touch") await touchUp(page, 600);
+            else await pageUp(page);
+          },
+          input === "touch" ? "held" : "scrolls",
+        );
+        await expect(jumpButton(page)).toBeVisible({ timeout: 500 });
         await still(page);
-      }
-      expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
-      go();
-      await readUpThenBack(page, c.id, reply, place);
-    });
+        // A page of a short thread can be under 300 px: the user presses again (focus still in the thread).
+        for (let i = 0; input === "pageUp" && i < 2 && top0 - (await scrollTop(page)) < 300; i++) {
+          await place.move(() => page.keyboard.press("PageUp"), "scrolls");
+          await still(page);
+        }
+        expect(top0 - (await scrollTop(page)), "moved up by the user (px)").toBeGreaterThanOrEqual(300);
+        go();
+        await readUpThenBack(page, c.id, reply, place);
+      },
+    );
 
 test("C3 (움직임 없는 입력): 답이 자라는 중의 Tab·여백 누름·탭은 따라가기를 끄지 않는다", async ({
   page,

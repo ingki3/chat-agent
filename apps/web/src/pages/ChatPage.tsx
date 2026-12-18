@@ -38,7 +38,13 @@ import {
   newKey,
   research,
 } from "../api.js";
-import { AttachButton, AttachmentChips, useAttachments, type Attachment } from "../chat/Attachments.js";
+import {
+  AttachButton,
+  AttachmentChips,
+  useAttachments,
+  ZipNotes,
+  type Attachment,
+} from "../chat/Attachments.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
 import { useDropTarget } from "../chat/FileDrop.js";
@@ -1802,6 +1808,7 @@ function Composer(props: {
       {/* Files dropped on the box, or anywhere else on the screen, come through `useDropTarget` above (#361). */}
       <div className="box" data-testid="composer">
         <AttachmentChips items={attach.items} onRemove={removeFile} />
+        <ZipNotes notes={attach.notes} onDismiss={attach.dismissNote} />
         <textarea
           onPaste={onPaste}
           id={COMPOSER_INPUT}

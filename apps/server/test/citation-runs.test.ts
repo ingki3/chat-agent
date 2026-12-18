@@ -674,47 +674,51 @@ function codex(): RuntimeAdapter {
 }
 
 describe("the same citation scenarios in both runtimes (#25 completion criterion, 수용 기준 11)", () => {
-  it("Claude Code and Codex: real cite calls through our MCP server, the same note for each scenario", async () => {
-    const runtimes = new RuntimeRegistry();
-    runtimes.register(unwired(claude()));
-    runtimes.register(unwired(codex()));
-    const { app, f, send } = await start(runtimes);
-    const notes: Record<string, unknown[]> = {};
-    for (const rt of ["claude-code", "codex"]) {
-      const c = app.conversations!.create(f.users.owner.id);
-      const conflict = await send(f.cookies.owner, c.id, "/cite conflict", rt);
-      expect(conflict.run.runtime).toBe(rt);
-      // The tools really answered through our MCP server.
-      const results = conflict.parts.flatMap((p) => (p.type === "tool_result" ? [p] : []));
-      expect(
-        results.map((o) => o.isError ?? false),
-        rt,
-      ).toEqual([false, false, false, false, false]);
-      expectScenario("conflict", conflict, `${rt} conflict`);
-      const reuse = await send(f.cookies.owner, c.id, "/cite reuse", rt);
-      expectScenario("reuse", reuse, `${rt} reuse`);
-      // A follow-up that cites nothing (#150): the conflict answer's numbers carried over.
-      const recapConv = app.conversations!.create(f.users.owner.id);
-      await send(f.cookies.owner, recapConv.id, "/cite conflict", rt);
-      const recap = await send(f.cookies.owner, recapConv.id, "/cite recap", rt);
-      expectScenario("recap", recap, `${rt} recap`);
-      const rest = [recap];
-      for (const name of ["insufficient", "partial", "advice", "many", "visual"] as const) {
-        const conv = app.conversations!.create(f.users.owner.id);
-        if (name === "many") await send(f.cookies.owner, conv.id, "/cite fetchmany", rt);
-        const r = await send(f.cookies.owner, conv.id, `/cite ${name}`, rt);
-        expectScenario(name, r, `${rt} ${name}`);
-        rest.push(r);
-      }
-      // Source ids differ per conversation; everything else is the same in both runtimes.
-      notes[rt] = [conflict, reuse, ...rest].map((r) =>
-        JSON.parse(
-          JSON.stringify(r.note, (k, v: unknown) =>
-            (k === "sourceId" || k === "citationId") && v ? "<id>" : v,
+  it(
+    "Claude Code and Codex: real cite calls through our MCP server, the same note for each scenario",
+    { tags: ["slow"], timeout: 60_000 },
+    async () => {
+      const runtimes = new RuntimeRegistry();
+      runtimes.register(unwired(claude()));
+      runtimes.register(unwired(codex()));
+      const { app, f, send } = await start(runtimes);
+      const notes: Record<string, unknown[]> = {};
+      for (const rt of ["claude-code", "codex"]) {
+        const c = app.conversations!.create(f.users.owner.id);
+        const conflict = await send(f.cookies.owner, c.id, "/cite conflict", rt);
+        expect(conflict.run.runtime).toBe(rt);
+        // The tools really answered through our MCP server.
+        const results = conflict.parts.flatMap((p) => (p.type === "tool_result" ? [p] : []));
+        expect(
+          results.map((o) => o.isError ?? false),
+          rt,
+        ).toEqual([false, false, false, false, false]);
+        expectScenario("conflict", conflict, `${rt} conflict`);
+        const reuse = await send(f.cookies.owner, c.id, "/cite reuse", rt);
+        expectScenario("reuse", reuse, `${rt} reuse`);
+        // A follow-up that cites nothing (#150): the conflict answer's numbers carried over.
+        const recapConv = app.conversations!.create(f.users.owner.id);
+        await send(f.cookies.owner, recapConv.id, "/cite conflict", rt);
+        const recap = await send(f.cookies.owner, recapConv.id, "/cite recap", rt);
+        expectScenario("recap", recap, `${rt} recap`);
+        const rest = [recap];
+        for (const name of ["insufficient", "partial", "advice", "many", "visual"] as const) {
+          const conv = app.conversations!.create(f.users.owner.id);
+          if (name === "many") await send(f.cookies.owner, conv.id, "/cite fetchmany", rt);
+          const r = await send(f.cookies.owner, conv.id, `/cite ${name}`, rt);
+          expectScenario(name, r, `${rt} ${name}`);
+          rest.push(r);
+        }
+        // Source ids differ per conversation; everything else is the same in both runtimes.
+        notes[rt] = [conflict, reuse, ...rest].map((r) =>
+          JSON.parse(
+            JSON.stringify(r.note, (k, v: unknown) =>
+              (k === "sourceId" || k === "citationId") && v ? "<id>" : v,
+            ),
           ),
-        ),
-      );
-    }
-    expect(notes.codex).toEqual(notes["claude-code"]);
-  }, 60_000);
+        );
+      }
+      expect(notes.codex).toEqual(notes["claude-code"]);
+    },
+  );
 });

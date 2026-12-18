@@ -25,6 +25,7 @@ import {
   isWebCode,
   isArtifactCode,
   isFileCode,
+  isZipCode,
   isExtractCode,
   isFileToolCode,
   isExportCode,
@@ -198,6 +199,8 @@ export const LOG_EVENTS = [
   "backup.pruned",
   // Uploads (#22): fixed outcome code, duration and IDs — never the file name, its size class or its content.
   "file.uploaded",
+  // Zips (#372): fixed outcome code and counts only — never a name, a size, a time or any content.
+  "file.zip",
   "file.swept",
   // The start-up clean-up did not run: the database is not this data folder's own file (a link elsewhere).
   "file.sweep_skipped",
@@ -421,6 +424,10 @@ const FIELDS = new Map<string, Check>([
   /** Backups (#37): what started it and one of the fixed `backup_*` codes. */
   /** Uploads (#22): one of the fixed `file_*` codes — never the file's name or content. */
   ["fileCode", isFileCode],
+  /** Zips (#372): one of the fixed codes, and how many entries were taken and left out. */
+  ["zipCode", isZipCode],
+  ["received", isInt],
+  ["skipped", isInt],
   /** Extraction (#48): the file's id and one of the fixed codes; file tool calls: the outcome code. */
   ["fileId", isId],
   ["extractCode", isExtractCode],
@@ -768,6 +775,9 @@ export type LogFields = {
   attempt?: number;
   purpose?: string;
   fileCode?: string;
+  zipCode?: string;
+  received?: number;
+  skipped?: number;
   fileId?: string;
   extractCode?: string;
   fileToolCode?: string;

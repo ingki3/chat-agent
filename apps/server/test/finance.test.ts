@@ -321,8 +321,10 @@ describe("finance tools replay their recorded answers (#30)", () => {
     const us = await out("us_quote-saturday");
     expect(us.price).toMatchObject({ value: 349.8, asOf: "2026-11-13T16:00:00-05:00", kind: "close" });
     expect(us.change).toMatchObject({ value: -1.4 });
+    // #363: the previous close (Thursday's) has its own line.
     expect(us.sources).toEqual([
       expect.objectContaining({ label: "Yahoo Finance · 2026-11-13 16:00 ET 종가" }),
+      expect.objectContaining({ label: "Yahoo Finance · 2026-11-12 16:00 ET 종가" }),
     ]);
     const holiday = await out("kr_quote-holiday");
     expect(holiday.price).toMatchObject({ asOf: "2026-12-24T15:30:00+09:00", kind: "close" });
@@ -1649,7 +1651,8 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     expect(fields(quote.price)).toEqual(want);
     expect(rowsOf(hist)[0]!.date).toBe("2026-12-11");
     expect(fields(rowsOf(hist)[0])).toEqual(want);
-    expect(labelsOf(quote)).toEqual([label]);
+    // #363: the quote's previous close is Thursday's close — its own line after the value's.
+    expect(labelsOf(quote)).toEqual([label, "Yahoo Finance · 2026-12-10 16:00 ET 종가"]);
     expect(labelsOf(hist)[0]).toBe(label);
     // finance_chart over the same answer: the table's 기준 시각 and the last point carry the as-of part (the source
     // has its own column and line); the model's summary keeps the whole stamp, `stale` too, and the label.
@@ -2210,5 +2213,376 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     });
     expect(labelsOf(satNone)[0]).toBe("네이버 증권 · 2026-11-14 11:00 KST 조회 기준 장중 (지연)");
     expect(rowStamps(satNone).slice(1)).toEqual(rowStamps(sat).slice(1));
+  });
+});
+
+// ---- #363: the previous close of a US quote and index ----------------------------------------------------------
+
+describe("#363: a US quote's and index's previous close is the close of the day its value is from", () => {
+  type Quote = Record<string, unknown>;
+  type ChartResult = {
+    meta: Record<string, unknown>;
+    timestamp: unknown[];
+    indicators: { quote: Record<string, unknown[]>[]; adjclose?: { adjclose: unknown[] }[] };
+  };
+  const chartResult = (ex: Exchange[]) =>
+    (ex[0]!.body as { chart: { result: ChartResult[] } }).chart.result[0]!;
+  const sec = (iso: string) => Math.floor(T(iso) / 1000);
+  /** Removes bar `k` from every per-bar array of the answer. */
+  const dropBar = (r: ChartResult, k: number) => {
+    r.timestamp.splice(k, 1);
+    for (const col of Object.values(r.indicators.quote[0]!)) col.splice(k, 1);
+    for (const a of r.indicators.adjclose ?? []) a.adjclose.splice(k, 1);
+  };
+  /** Appends a bar (its prices all `close`). */
+  const addBar = (r: ChartResult, iso: string, close: number) => {
+    r.timestamp.push(sec(iso));
+    for (const [key, col] of Object.entries(r.indicators.quote[0]!))
+      col.push(key === "volume" ? 1000 : close);
+    for (const a of r.indicators.adjclose ?? []) a.adjclose.push(close);
+  };
+  const noTrade = (r: ChartResult) => {
+    delete r.meta.regularMarketTime;
+  };
+  /** A fixture's call, its chart answer edited first (on a copy). */
+  async function quoteOf(name: string, edit: (r: ChartResult) => void = () => {}): Promise<Quote> {
+    const f = fixtures.find((x) => x.name === name)!.fixture;
+    const exchanges = structuredClone(f.exchanges) as Exchange[];
+    edit(chartResult(exchanges));
+    const r = await replay(f.tool, exchanges, f.input, f.now);
+    if (!r.result.ok) throw new Error(r.result.code);
+    return r.result.output as Quote;
+  }
+  type Want = { asOf: string | null; kind: string; delayed: boolean; stale?: true; metaMissing?: string[] };
+  /** The stamp fields of a value, as the case table states them. */
+  const stampOf = (v: unknown): Want => {
+    const o = v as Record<string, unknown>;
+    return {
+      asOf: o.asOf as string | null,
+      kind: o.kind as string,
+      delayed: o.delayed as boolean,
+      ...(o.stale ? { stale: true as const } : {}),
+      ...(o.metaMissing ? { metaMissing: o.metaMissing as string[] } : {}),
+    };
+  };
+  /** A day's close: 16:00 ET, or the early close's time (all these days are in New York winter time). */
+  const closeOf = (day: string, hhmm = "16:00"): Want => ({
+    asOf: `${day}T${hhmm}:00-05:00`,
+    kind: "close",
+    delayed: false,
+  });
+  /** No as-of: the value is kept, flagged (`finance_meta_missing`). */
+  const UNKNOWN: Want = { asOf: null, kind: "close", delayed: false, metaMissing: ["asOf"] };
+  const INTRADAY_1113: Want = { asOf: "2026-11-13T11:14:30-05:00", kind: "intraday", delayed: true };
+  const FRIDAY_1113 = closeOf("2026-11-13");
+  const labelOf = (w: Want) =>
+    financeLabel({ source: "Yahoo Finance", timeZone: "America/New_York", ...w } as FinanceMeta);
+  const timesNull = (r: ChartResult, ks: number[]) => {
+    for (const k of ks) r.timestamp[k] = null;
+  };
+  const closesNull = (r: ChartResult, ks: number[]) => {
+    for (const k of ks) r.indicators.quote[0]!.close![k] = null;
+  };
+  const noFields = (r: ChartResult) => {
+    delete r.meta.previousClose;
+    delete r.meta.chartPreviousClose;
+  };
+
+  /**
+   * The spec's case table (명세 v2 '정답 기준', C12): the way the value is chosen — (가) the trade time gives the
+   * value's trading day D, (나) it does not — and the row of what was chosen. `price` is what the code before #363
+   * gives the current value for the same input (supplement ①).
+   */
+  type Case = {
+    cell: string;
+    fixture: string;
+    edit?: (r: ChartResult) => void;
+    prev: { value: number | null } & Want;
+    price: Want;
+  };
+  const CASES: Case[] = [
+    {
+      cell: "가·1a",
+      fixture: "us_quote-intraday",
+      prev: { value: 351.2, ...closeOf("2026-11-12") },
+      price: INTRADAY_1113,
+    },
+    {
+      cell: "가·1a",
+      fixture: "us_index",
+      prev: { value: 7140.2, ...closeOf("2026-11-12") },
+      price: FRIDAY_1113,
+    },
+    {
+      cell: "가·1b",
+      fixture: "us_quote-thanksgiving",
+      prev: { value: 350.25, ...closeOf("2026-11-25") },
+      price: closeOf("2026-11-27", "13:00"),
+    },
+    {
+      cell: "가·1c",
+      fixture: "us_quote-after-early-close",
+      prev: { value: 352.1, ...closeOf("2026-11-27", "13:00") },
+      price: { asOf: "2026-11-30T10:59:00-05:00", kind: "intraday", delayed: true },
+    },
+    {
+      cell: "가·1d",
+      fixture: "us_quote-intraday",
+      edit: (r) => dropBar(r, 3),
+      prev: { value: 348.51, ...closeOf("2026-11-11") },
+      price: INTRADAY_1113,
+    },
+    {
+      cell: "가·2",
+      fixture: "us_quote-intraday",
+      edit: (r) => {
+        r.timestamp[3] = sec("2026-11-07T09:30:00-05:00");
+      },
+      prev: { value: 351.2, ...UNKNOWN },
+      price: INTRADAY_1113,
+    },
+    {
+      cell: "가·3",
+      fixture: "us_quote-intraday",
+      edit: (r) => {
+        dropBar(r, 4);
+        addBar(r, "2026-11-16T09:30:00-05:00", 352);
+        r.meta.regularMarketTime = sec("2026-11-17T10:00:00-05:00");
+      },
+      prev: { value: 352, ...UNKNOWN },
+      price: { asOf: "2026-11-17T10:00:00-05:00", kind: "intraday", delayed: true, stale: true },
+    },
+    {
+      cell: "가·5",
+      fixture: "us_quote-intraday",
+      edit: (r) => {
+        timesNull(r, [0, 1, 2, 3]);
+        r.meta.previousClose = 351.2;
+      },
+      prev: { value: 351.2, ...UNKNOWN },
+      price: INTRADAY_1113,
+    },
+    {
+      cell: "가·5",
+      fixture: "us_index",
+      edit: (r) => {
+        timesNull(r, [0, 1, 2, 3]);
+        r.meta.previousClose = 7140.2;
+      },
+      prev: { value: 7140.2, ...UNKNOWN },
+      price: FRIDAY_1113,
+    },
+    {
+      cell: "가·6",
+      fixture: "us_quote-intraday",
+      edit: (r) => {
+        timesNull(r, [0, 1, 2, 3]);
+        noFields(r);
+      },
+      prev: { value: null, ...UNKNOWN },
+      price: INTRADAY_1113,
+    },
+    {
+      // Supplement ③: a price too large to be a finite number — no value, so no day to stamp either.
+      cell: "가·6",
+      fixture: "us_quote-intraday",
+      edit: (r) => {
+        r.indicators.quote[0]!.close![3] = "9".repeat(400);
+      },
+      prev: { value: null, ...UNKNOWN },
+      price: INTRADAY_1113,
+    },
+    {
+      cell: "나·1a",
+      fixture: "us_quote-after-close",
+      edit: noTrade,
+      prev: { value: 344, ...closeOf("2026-12-10") },
+      price: UNKNOWN,
+    },
+    {
+      // The trade disagrees with the bars (another trading day): the current value has no as-of (C17), as above.
+      cell: "나·1a",
+      fixture: "us_quote-after-close",
+      edit: (r) => {
+        r.meta.regularMarketTime = sec("2026-12-10T15:59:00-05:00");
+      },
+      prev: { value: 344, ...closeOf("2026-12-10") },
+      price: UNKNOWN,
+    },
+    {
+      cell: "나·1c",
+      fixture: "us_quote-after-early-close",
+      edit: noTrade,
+      prev: { value: 352.1, ...closeOf("2026-11-27", "13:00") },
+      price: UNKNOWN,
+    },
+    {
+      cell: "나·2",
+      fixture: "us_quote-after-close",
+      edit: (r) => {
+        noTrade(r);
+        r.timestamp[3] = sec("2026-12-06T09:30:00-05:00");
+      },
+      prev: { value: 344, ...UNKNOWN },
+      price: UNKNOWN,
+    },
+    {
+      cell: "나·3",
+      fixture: "us_quote-intraday",
+      edit: (r) => {
+        noTrade(r);
+        addBar(r, "2026-11-16T09:30:00-05:00", 352);
+      },
+      prev: { value: 350.4, ...UNKNOWN },
+      price: UNKNOWN,
+    },
+    {
+      cell: "나·4",
+      fixture: "us_quote-after-close",
+      edit: (r) => {
+        noTrade(r);
+        r.timestamp[3] = null;
+      },
+      prev: { value: 344, ...UNKNOWN },
+      price: UNKNOWN,
+    },
+    {
+      cell: "나·5",
+      fixture: "us_quote-after-close",
+      edit: (r) => {
+        noTrade(r);
+        closesNull(r, [0, 1, 2, 3]);
+        r.meta.previousClose = 344;
+      },
+      prev: { value: 344, ...UNKNOWN },
+      price: UNKNOWN,
+    },
+    {
+      cell: "나·6",
+      fixture: "us_quote-after-close",
+      edit: (r) => {
+        noTrade(r);
+        closesNull(r, [0, 1, 2, 3]);
+        noFields(r);
+      },
+      prev: { value: null, ...UNKNOWN },
+      price: UNKNOWN,
+    },
+  ];
+
+  it("C12: the cases are the spec's table — 15 cells, (가) 1a·1b·1c·1d·2·3·5·6 and (나) 1a·1c·2·3·4·5·6", () => {
+    expect([...new Set(CASES.map((c) => c.cell))].sort()).toEqual(
+      [
+        "가·1a",
+        "가·1b",
+        "가·1c",
+        "가·1d",
+        "가·2",
+        "가·3",
+        "가·5",
+        "가·6",
+        "나·1a",
+        "나·1c",
+        "나·2",
+        "나·3",
+        "나·4",
+        "나·5",
+        "나·6",
+      ].sort(),
+    );
+  });
+
+  it("C7 ①: the current value, its change and change percent keep the stamp the code before #363 gives them", async () => {
+    for (const c of CASES) {
+      const out = await quoteOf(c.fixture, c.edit);
+      const what = `${c.cell} ${c.fixture}`;
+      expect(stampOf(out.price), what).toEqual(c.price);
+      expect(stampOf(out.change), what).toEqual(c.price);
+      expect(stampOf(out.changePercent), what).toEqual(c.price);
+    }
+  });
+
+  it("C7·C8·C12: the previous close of each case — that day's close, or kept without an as-of and flagged", async () => {
+    for (const c of CASES) {
+      const out = await quoteOf(c.fixture, c.edit);
+      const what = `${c.cell} ${c.fixture}`;
+      const { value, ...want } = c.prev;
+      const prev = out.previousClose as Record<string, unknown>;
+      expect(prev.value, what).toBe(value);
+      expect(stampOf(prev), what).toEqual(want);
+      expect(prev, what).toMatchObject({ source: "Yahoo Finance", timeZone: "America/New_York" });
+      expect(prev, what).not.toHaveProperty("stale");
+      const unknown = c.prev.asOf === null || c.price.asOf === null;
+      expect(out.warnings, what).toEqual(unknown ? ["finance_meta_missing"] : []);
+      // Supplement ②: a line per complete stamp — two normally, one when one is unknown, none when both are.
+      const labels = [c.price, want].filter((w) => w.asOf !== null).map(labelOf);
+      expect(
+        (out.sources as { label: string }[]).map((s) => s.label),
+        what,
+      ).toEqual(labels);
+    }
+  });
+
+  it("C1~C6: the fixtures — the previous close's own label, the current value's as before, two source lines", async () => {
+    const cases: [string, string, string][] = [
+      [
+        "us_quote-intraday",
+        "Yahoo Finance · 2026-11-13 11:14 ET 장중 (지연)",
+        "Yahoo Finance · 2026-11-12 16:00 ET 종가",
+      ],
+      [
+        "us_quote-after-close",
+        "Yahoo Finance · 2026-12-11 15:56 ET 장중 (지연)",
+        "Yahoo Finance · 2026-12-10 16:00 ET 종가",
+      ],
+      [
+        "us_quote-saturday",
+        "Yahoo Finance · 2026-11-13 16:00 ET 종가",
+        "Yahoo Finance · 2026-11-12 16:00 ET 종가",
+      ],
+      [
+        "us_quote-thanksgiving",
+        "Yahoo Finance · 2026-11-27 13:00 ET 종가",
+        "Yahoo Finance · 2026-11-25 16:00 ET 종가",
+      ],
+      [
+        "us_quote-after-early-close",
+        "Yahoo Finance · 2026-11-30 10:59 ET 장중 (지연)",
+        "Yahoo Finance · 2026-11-27 13:00 ET 종가",
+      ],
+      ["us_index", "Yahoo Finance · 2026-11-13 16:00 ET 종가", "Yahoo Finance · 2026-11-12 16:00 ET 종가"],
+    ];
+    for (const [name, current, previous] of cases) {
+      const out = await quoteOf(name);
+      expect(labelOf(stampOf(out.previousClose)), name).toBe(previous);
+      for (const k of ["price", "change", "changePercent"])
+        expect(labelOf(stampOf(out[k])), `${name} ${k}`).toBe(current);
+      expect(
+        (out.sources as { label: string }[]).map((s) => s.label),
+        name,
+      ).toEqual([current, previous]);
+      expect(out.warnings, name).toEqual([]);
+    }
+    // The lagging source after the close (C2): the current value stays stale; the previous close never is.
+    const late = await quoteOf("us_quote-after-close");
+    expect(late.price).toMatchObject({ stale: true });
+    expect(late.previousClose).not.toHaveProperty("stale");
+  });
+
+  it("C9: the answer check asks for the previous close's own date", async () => {
+    const out = await quoteOf("us_quote-intraday");
+    const missing = (text: string) =>
+      financeNote([
+        { type: "tool_call", id: "q", name: "us_quote", input: { symbol: "AAPL" } },
+        { type: "tool_result", callId: "q", output: out },
+        { type: "text", text },
+      ])!.missing;
+    expect(missing("Yahoo Finance · 2026-11-12 16:00 ET 종가 기준 전일 종가는 351.20달러예요.")).toEqual([]);
+    expect(missing("전일 종가 351.20달러 (Yahoo Finance · 2026-11-13 11:14 ET 장중 (지연))")).toEqual([
+      "as_of",
+    ]);
+    expect(missing("Yahoo Finance · 2026-11-13 11:14 ET 장중 (지연) 기준 지금 값은 350.40달러예요.")).toEqual(
+      [],
+    );
   });
 });

@@ -831,8 +831,10 @@ describe('"AAPL, 005930 현재가" in both runtimes (#30 completion criterion)',
       expect(us!.price).toMatchObject({ value: 349.8, asOf: "2026-11-13T16:00:00-05:00", kind: "close" });
       expect(kr!.price).toMatchObject({ value: 206000, asOf: "2026-11-13T15:30:00+09:00", kind: "close" });
       expect(r.note, rt).toMatchObject({
+        // #363: the quote's previous close (Thursday's) has its own Yahoo line.
         sources: [
           expect.objectContaining({ label: "Yahoo Finance · 2026-11-13 16:00 ET 종가" }),
+          expect.objectContaining({ label: "Yahoo Finance · 2026-11-12 16:00 ET 종가" }),
           expect.objectContaining({ label: "네이버 증권 · 2026-11-13 15:30 KST 종가" }),
         ],
         disclaimer: FINANCE_DISCLAIMER,

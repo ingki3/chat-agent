@@ -260,7 +260,7 @@ describe("resource routes", () => {
     const declared = app.resources.routes.map((r) => `${r.method} ${r.url}`).sort();
     expect(declared).toEqual(APP_MATRIX.map((r) => r.route).sort());
     expect(await runMatrix(await createFamily(app), APP_MATRIX)).toEqual([]);
-  });
+  }, 20_000); // every route × every caller on the real app: 4.4–5.0 s on the CI's runners (5 s was the default)
 });
 
 describe("admin-only routes", () => {
