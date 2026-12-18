@@ -562,10 +562,12 @@ export function useAttachments(
       setItems((xs) => xs.filter((x) => !(x.file && went.has(x.file.id))));
       // What a zip left out was said for this message.
       setNotes([]);
-      // Something went to it: a new chat no longer picks this conversation up (#376).
-      if (conversationId !== undefined) big?.forgetNewChat(conversationId);
+      // Something went to it: a new chat no longer picks this conversation up (#376). The new-chat screen's own send
+      // says so once it is in its conversation (`NewChatPage`) — not here, before the screen has confirmed where it
+      // goes (review 2: its read right before the use must still find this new chat's uploads).
+      if (conversationId !== undefined && !fromNewChat) big?.forgetNewChat(conversationId);
     },
-    [big, conversationId],
+    [big, conversationId, fromNewChat],
   );
   /**
    * #308: chips of a send the server refused come back (before the ones added since; named as the server names

@@ -1129,6 +1129,8 @@ export function NewChatPage() {
       throw new PreSendError(e);
     }
     await research.start(id, text, fileIds);
+    // Something went to it: the next new chat starts a conversation of its own (#376).
+    big?.forgetNewChat(id);
     await qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     navigate(`/c/${id}`);
   };
