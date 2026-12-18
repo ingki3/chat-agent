@@ -5,13 +5,16 @@ import path from "node:path";
 import { Writable } from "node:stream";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CSRF_HEADER, FILE_LIMITS, type UploadedFile, type ZipSkipped } from "@agentlee/shared";
+import { CSRF_HEADER, FILE_LIMITS, parseCellRef, type UploadedFile, type ZipSkipped } from "@agentlee/shared";
 import { run as unzip } from "../extract/unzip.mjs";
+import { run as extractRun } from "../extract/worker.mjs";
+import { openZip } from "../extract/zip.mjs";
 import { decodeCp949, entryName, isQuietEntry } from "../extract/zip-names.mjs";
 import { buildApp, type BuildOptions } from "../src/app.js";
 import { initStorage } from "../src/bootstrap.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
+import { inProcessDocRunner } from "../src/docgen/runner.js";
 import { ZIP_CODES } from "../src/files/routes.js";
 import {
   entryVerdict,
@@ -33,6 +36,7 @@ import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { storagePaths } from "../src/storage/paths.js";
+import { UPLOAD_TAKEN_SQL } from "../src/files/store.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 
 /**
@@ -51,6 +55,14 @@ afterEach(async () => {
 });
 
 const FIX = path.resolve(import.meta.dirname, "../../../fixtures/zip");
+const EXTRACT_FIX = path.resolve(import.meta.dirname, "../../../fixtures/extract");
+const XLSX_FIX = path.resolve(import.meta.dirname, "../../../fixtures/xlsx");
+
+/** An archive's entries (name, inflated bytes) by the shared reader. */
+function openZipForTest(buf: Buffer): { name: string; data: Buffer }[] {
+  const z = openZip(buf);
+  return z.names.map((name: string) => ({ name, data: z.read(name) as Buffer }));
+}
 const fixture = (name: string) => fs.readFileSync(path.join(FIX, name));
 const LOCAL = { host: "localhost:3000" };
 const WRITE = { ...LOCAL, origin: "http://localhost:3000", [CSRF_HEADER]: "1" };
@@ -89,10 +101,11 @@ async function newApp(extra: Partial<BuildOptions> = {}) {
   const runtimes = new RuntimeRegistry();
   runtimes.register(new FakeRuntime());
   const log = logCapture();
-  const app = await buildApp(config, { db: createTestDb(), runtimes, logStream: log.stream, ...extra });
+  const db = createTestDb();
+  const app = await buildApp(config, { db, runtimes, logStream: log.stream, ...extra });
   closers.push(() => app.close());
   const f = await createFamily(app);
-  return { app, f, dataDir, log: log.lines };
+  return { app, f, dataDir, log: log.lines, db };
 }
 
 function postZip(
@@ -197,8 +210,15 @@ function makeZip(
     cdSize?: (actual: number) => number;
     /** The comment length the end record declares (no comment is written). */
     comment?: number;
-    /** A ZIP64 end of central directory locator right before the end record. */
-    locator?: boolean;
+    /**
+     * A ZIP64 end of central directory record and its locator between the directory and the end record — as a ZIP64
+     * archive has them (the end record itself plain here).
+     */
+    zip64?: boolean;
+    /** Bytes between the directory and the end record. */
+    between?: Buffer;
+    /** The end record's comment, written. */
+    archiveComment?: Buffer;
   } = {},
 ): Buffer {
   const parts: Buffer[] = [];
@@ -243,8 +263,25 @@ function makeZip(
     offset += 30 + name.length + localExtra.length + body.length;
   }
   const cd = Buffer.concat(central);
-  const locator = Buffer.alloc(end.locator ? 20 : 0);
-  if (end.locator) locator.writeUInt32LE(0x07064b50, 0);
+  const records: Buffer[] = [];
+  if (end.zip64) {
+    const record = Buffer.alloc(56);
+    record.writeUInt32LE(0x06064b50, 0);
+    record.writeBigUInt64LE(44n, 4);
+    record.writeUInt16LE(45, 12);
+    record.writeUInt16LE(45, 14);
+    record.writeBigUInt64LE(BigInt(entries.length), 24);
+    record.writeBigUInt64LE(BigInt(entries.length), 32);
+    record.writeBigUInt64LE(BigInt(cd.length), 40);
+    record.writeBigUInt64LE(BigInt(offset), 48);
+    const locator = Buffer.alloc(20);
+    locator.writeUInt32LE(0x07064b50, 0);
+    locator.writeBigUInt64LE(BigInt(offset + cd.length), 8);
+    locator.writeUInt32LE(1, 16);
+    records.push(record, locator);
+  }
+  if (end.between) records.push(end.between);
+  const comment = end.archiveComment ?? Buffer.alloc(0);
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(end.disk ?? 0, 4);
@@ -252,8 +289,8 @@ function makeZip(
   eocd.writeUInt16LE(end.count ?? entries.length, 10);
   eocd.writeUInt32LE(end.cdSize ? end.cdSize(cd.length) : cd.length, 12);
   eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(end.comment ?? 0, 20);
-  return Buffer.concat([...parts, cd, locator, eocd]);
+  eocd.writeUInt16LE(end.comment ?? comment.length, 20);
+  return Buffer.concat([...parts, cd, ...records, eocd, comment]);
 }
 
 /** Names as Python's `cp949` codec writes them, and that codec's whole two-byte table (make-fixtures.py). */
@@ -494,7 +531,7 @@ describe("C9 — a zip refused whole, with its reason", () => {
       ["central field", makeZip([OK_ENTRY, { ...plain, extra: ZIP64_FIELD }])],
       ["local field", makeZip([OK_ENTRY, { ...plain, localExtra: ZIP64_FIELD }])],
       ["local sizes", makeZip([OK_ENTRY, { ...plain, localSizes: 0xffffffff }])],
-      ["locator", makeZip([OK_ENTRY, plain], { locator: true })],
+      ["ZIP64 end record and locator", makeZip([OK_ENTRY, plain], { zip64: true })],
       ["entry disk 0xFFFF", makeZip([OK_ENTRY, { ...plain, diskStart: 0xffff }])],
       ["entry on disk 1", makeZip([OK_ENTRY, { ...plain, diskStart: 1 }])],
       // An entry left out (not a kind the app takes) is checked as much.
@@ -667,6 +704,178 @@ describe("C9 — a zip refused whole, with its reason", () => {
     ];
     for (const [code, reason, want] of table)
       expect(zipErrorOf(code, reason), `${code}/${reason}`).toBe(want);
+  });
+});
+
+describe("review 2: ZIP64 only where it is, split archives as such", () => {
+  /** A locator's signature and 16 bytes: what a ZIP64 locator would be, as the last bytes of the directory. */
+  const LOCATOR_BYTES = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16)]);
+  const LOCATOR_NAME = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16, 0x78)]);
+  /** Posts each zip to a fresh conversation: its answer and the names stored. */
+  async function posted(cases: [string, Buffer][]) {
+    const { app, f } = await newApp();
+    const out: Record<string, string> = {};
+    for (const [what, body] of cases) {
+      const conv = app.conversations!.create(f.users.owner.id);
+      const r = await postZip(app, f.cookies.owner, conv.id, body);
+      out[what] =
+        r.statusCode === 201
+          ? `201 ${r
+              .json<ZipAnswer>()
+              .files.map((x) => x.name)
+              .join(",")}`
+          : `${r.statusCode} ${r.json<{ error: string }>().error}`;
+    }
+    return out;
+  }
+
+  it("a locator's signature in the directory's own bytes is no locator — the last entry's comment, extra field or name: taken", async () => {
+    // A comment field as an extra field (id 0xCAFE) holding the bytes.
+    const extra = Buffer.concat([Buffer.from([0xfe, 0xca, LOCATOR_BYTES.length, 0x00]), LOCATOR_BYTES]);
+    const out = await posted([
+      // The standard tool's C7 zip, its last entry's comment ending in those bytes (make-fixtures.py).
+      ["c7, last comment", fixture("comment-locator.zip")],
+      ["last extra field", makeZip([OK_ENTRY, { name: "b.txt", data: text("b"), extra }])],
+      // A name ending in the bytes (no NUL in a name): an entry left out, the zip taken.
+      [
+        "last name",
+        makeZip([
+          OK_ENTRY,
+          { name: Buffer.concat([Buffer.from("b"), LOCATOR_NAME]), utf8: false, data: text("b") },
+        ]),
+      ],
+    ]);
+    expect(out["c7, last comment"]).toBe(
+      "201 보고서.pdf,표.xlsx,메모.txt,사진.png,같은이름.txt,같은이름 (2).txt",
+    );
+    expect(out["last extra field"]).toBe("201 메모.txt,b.txt");
+    expect(out["last name"]).toBe("201 메모.txt");
+  });
+
+  it("an archive comment holding both end signatures, and locator-like bytes after the directory that point at no ZIP64 record: taken", async () => {
+    const out = await posted([
+      ["archive comment", fixture("comment-signatures.zip")],
+      ["bytes after the directory", makeZip([OK_ENTRY], { between: LOCATOR_BYTES })],
+      [
+        "an end-record signature in the comment",
+        makeZip([OK_ENTRY], {
+          archiveComment: Buffer.concat([Buffer.from("PK\x05\x06", "latin1"), Buffer.alloc(30, 0x41)]),
+        }),
+      ],
+      [
+        // One that would fit: an empty archive's record (its own comment 2 bytes) with more of the comment after it.
+        "a whole end record in the comment",
+        makeZip([OK_ENTRY], {
+          archiveComment: Buffer.concat([
+            Buffer.from("PK\x05\x06", "latin1"),
+            Buffer.alloc(16),
+            Buffer.from([2, 0]),
+            Buffer.from("ok and more words after it"),
+          ]),
+        }),
+      ],
+    ]);
+    expect(out).toEqual({
+      "archive comment": "201 메모.txt",
+      "bytes after the directory": "201 메모.txt",
+      "an end-record signature in the comment": "201 메모.txt",
+      "a whole end record in the comment": "201 메모.txt",
+    });
+  });
+
+  it("a digital signature record closing the directory: taken (its length counted)", async () => {
+    const one = makeZip([OK_ENTRY]);
+    // The directory ends 22 bytes before the end; put the record there and count it in the directory's size.
+    const eocdAt = one.length - 22;
+    const signature = Buffer.concat([Buffer.from([0x50, 0x4b, 0x05, 0x05, 0x04, 0x00]), Buffer.from("sign")]);
+    const signed = Buffer.concat([one.subarray(0, eocdAt), signature, one.subarray(eocdAt)]);
+    signed.writeUInt32LE(
+      signed.readUInt32LE(signed.length - 22 + 12) + signature.length,
+      signed.length - 22 + 12,
+    );
+    expect(await posted([["signed", signed]])).toEqual({ signed: "201 메모.txt" });
+  });
+
+  it("the extractor and xlsx_fill read a document and a workbook whose last comment holds the bytes as they read the originals", async () => {
+    const original = (await extractRun({ path: path.join(EXTRACT_FIX, "sample.docx"), kind: "docx" })) as {
+      segments: unknown;
+    };
+    const commented = (await extractRun({ path: path.join(FIX, "comment-locator.docx"), kind: "docx" })) as {
+      segments: unknown;
+    };
+    expect(commented.segments).toEqual(original.segments);
+    // The workbook is xlsx_fill's own form (fixtures/xlsx/fill-form.xlsx).
+    const book = (await extractRun({ path: path.join(XLSX_FIX, "fill-form.xlsx"), kind: "xlsx" })) as {
+      segments: unknown;
+    };
+    const commentedBook = (await extractRun({
+      path: path.join(FIX, "comment-locator.xlsx"),
+      kind: "xlsx",
+    })) as {
+      segments: unknown;
+    };
+    expect(commentedBook.segments).toEqual(book.segments);
+    const fill = (file: Buffer) =>
+      inProcessDocRunner()({
+        kind: "xlsx_fill",
+        fill: {
+          file: file.toString("base64"),
+          overwrite: false,
+          sheets: [{ sheet: 1, cells: [{ i: 0, ...parseCellRef("AB2")!, value: "채움" }] }],
+        },
+      } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
+    const filled = await fill(fixture("comment-locator.xlsx"));
+    const filledOriginal = await fill(fs.readFileSync(path.join(XLSX_FIX, "fill-form.xlsx")));
+    // The same cell written, the same report and checks (the copy's bytes keep its own comment).
+    if (!filled.ok || !filledOriginal.ok) throw new Error("fill refused");
+    expect({ report: filled.report, checks: filled.checks }).toEqual({
+      report: filledOriginal.report,
+      checks: filledOriginal.checks,
+    });
+    expect(filled.report?.written).toHaveLength(1);
+  });
+
+  it("documents with ZIP64 marks in their local headers only (as force_zip64 writes them) are refused by the extractor and xlsx_fill too — the change the decision record states", async () => {
+    // Rewritten here from the originals' entries with each local header in ZIP64 form (as make-fixtures.py's zip64.zip).
+    const zip64Copy = (file: string) => {
+      const plain = fs.readFileSync(path.join(EXTRACT_FIX, file));
+      const entries = openZipForTest(plain);
+      return makeZip(
+        entries.map((e) => ({ name: e.name, data: e.data, localSizes: 0xffffffff, localExtra: ZIP64_FIELD })),
+      );
+    };
+    const dir = tmp();
+    fs.writeFileSync(path.join(dir, "z.docx"), zip64Copy("sample.docx"));
+    await expect(extractRun({ path: path.join(dir, "z.docx"), kind: "docx" })).rejects.toMatchObject({
+      code: "extract_zip_invalid",
+      reason: "zip64",
+    });
+    const r = await inProcessDocRunner()({
+      kind: "xlsx_fill",
+      fill: {
+        file: zip64Copy("../xlsx/fill-form.xlsx").toString("base64"),
+        overwrite: false,
+        sheets: [{ sheet: 1, cells: [{ i: 0, ...parseCellRef("AB2")!, value: "채움" }] }],
+      },
+    } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
+    expect(r).toEqual({ ok: false, code: "doc_file_invalid" });
+  });
+
+  it("Info-ZIP's split archive: its last volume (.zip) and its first (renamed .zip) are zip_unsupported; one made in split mode that fits one volume is taken", async () => {
+    expect(
+      await posted([
+        ["last volume", fixture("split.zip")],
+        ["first volume", fixture("split.z01")],
+        ["one volume", fixture("split-one.zip")],
+      ]),
+    ).toEqual({
+      "last volume": "422 zip_unsupported",
+      "first volume": "422 zip_unsupported",
+      "one volume": "201 memo.txt",
+    });
+    // Its middle volumes are data only: no zip at all.
+    const middle = fixture("split.z01").subarray(4 * 1024, 20 * 1024);
+    expect(await posted([["data only", middle]])).toEqual({ "data only": "415 file_type_mismatch" });
   });
 });
 
@@ -1220,6 +1429,54 @@ describe("the receiver's deadline, turns and failures", () => {
     expect(app.files!.list(conv.id)).toEqual([]);
     expect(storedFiles(app, f.users.owner.id, conv.id)).toEqual([]);
     expect(workFolders(dataDir)).toEqual([]);
+  });
+
+  for (const mixed of [false, true])
+    it(`its 60 seconds run out while the names left out are made ready (review 2, ${mixed ? "with a file to take" : "only entries left out"}): zip_timeout, nothing stored`, async () => {
+      const { app, f, dataDir } = await newApp();
+      const conv = app.conversations!.create(f.users.owner.id);
+      let clock = Date.now();
+      let named = 0;
+      const intake = new ZipIntake({
+        dataDir,
+        store: app.files!,
+        runner: inProcessUnzipper(),
+        now: () => clock,
+        // The tenth name made ready takes the zip past its 60 seconds.
+        onLeftOutName: () => {
+          if (++named === 10) clock += ZIP_INTAKE.timeoutMs + 1;
+        },
+      });
+      const leftOut = Array.from({ length: 30 }, (_, k): Entry => ({
+        name: `d${k}.exe`,
+        data: Buffer.from("MZ"),
+      }));
+      expect(
+        await intake.take({
+          userId: f.users.owner.id,
+          conversationId: conv.id,
+          uploadId: crypto.randomUUID(),
+          ...received(tmp(), makeZip(mixed ? [OK_ENTRY, ...leftOut] : leftOut)),
+          receivedAt: clock,
+        }),
+      ).toEqual({ ok: false, error: "zip_timeout" });
+      expect(named).toBe(10);
+      expect(app.files!.list(conv.id)).toEqual([]);
+      expect(storedFiles(app, f.users.owner.id, conv.id)).toEqual([]);
+      expect(workFolders(dataDir)).toEqual([]);
+    });
+
+  it("an upload id is looked up by both columns of its index, each way (review 2): never the user's other files", async () => {
+    const { db } = await newApp();
+    const plan = (
+      db.$client.prepare(`EXPLAIN QUERY PLAN ${UPLOAD_TAKEN_SQL}`).all("u", "x", "u", "x:", "x;") as {
+        detail: string;
+      }[]
+    ).map((r) => r.detail);
+    expect(plan.filter((d) => d.startsWith("SEARCH files"))).toEqual([
+      expect.stringMatching(/INDEX files_user_upload_idx \(user_id=\? AND upload_id=\?\)$/),
+      expect.stringMatching(/INDEX files_user_upload_idx \(user_id=\? AND upload_id>\? AND upload_id<\?\)$/),
+    ]);
   });
 
   for (const step of ["move", "commit"] as const)

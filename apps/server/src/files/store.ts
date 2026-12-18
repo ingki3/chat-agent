@@ -52,13 +52,18 @@ export class StoreLateError extends Error {
 }
 
 /**
- * The files of one upload id (#372): the upload's file (`<id>`), or a zip's files (`<id>:0`, `<id>:1` …) — by the
- * unique (user_id, upload_id) index, as a range (`:` < `;`). Arguments: `uploadRowsArgs`.
+ * Whether one upload id is a user's already (#372): the upload's file (`<id>`), or a zip's files (`<id>:0`, `<id>:1`
+ * …). Two lookups, each keyed by both columns of the unique (user_id, upload_id) index — the zip's as a range (`:` <
+ * `;`) — so a new id never walks the user's other files (review 2: one `OR` used the user column only). Arguments:
+ * `uploadTakenArgs`.
  */
-const UPLOAD_ROWS = "user_id = ? AND (upload_id = ? OR (upload_id >= ? AND upload_id < ?))";
-const uploadRowsArgs = (userId: string, uploadId: string) => [
+export const UPLOAD_TAKEN_SQL =
+  "SELECT 1 FROM files WHERE user_id = ? AND upload_id = ? " +
+  "UNION ALL SELECT 1 FROM files WHERE user_id = ? AND upload_id >= ? AND upload_id < ? LIMIT 1";
+const uploadTakenArgs = (userId: string, uploadId: string) => [
   userId,
   uploadId,
+  userId,
   `${uploadId}:`,
   `${uploadId};`,
 ];
@@ -843,9 +848,7 @@ export class FileStore {
 
   /** Some file of this user already came with this upload id — its own (`<id>`) or a zip's (`<id>:<n>`, #372). */
   uploadTaken(userId: string, uploadId: string): boolean {
-    return !!this.db.$client
-      .prepare(`SELECT 1 FROM files WHERE ${UPLOAD_ROWS} LIMIT 1`)
-      .get(...uploadRowsArgs(userId, uploadId));
+    return !!this.db.$client.prepare(UPLOAD_TAKEN_SQL).get(...uploadTakenArgs(userId, uploadId));
   }
 
   /** Removes cancels older than `CANCEL_TTL_MS` (start-up and a timer, not only when someone cancels). */

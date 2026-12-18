@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Builds the zip fixtures (#372) in this folder, with Python's standard library only:
+"""Builds the zip fixtures (#372) in this folder — Python's standard library, and Info-ZIP `zip` for the split
+archive (macOS has it at /usr/bin/zip):
 
     python3 -I fixtures/zip/make-fixtures.py
 
@@ -14,7 +15,10 @@ import io
 import json
 import os
 import random
+import shutil
 import struct
+import subprocess
+import tempfile
 import zipfile
 import zlib
 
@@ -49,6 +53,45 @@ def standard(entries):
                 info.external_attr = 0o100644 << 16
             z.writestr(info, data)
     return b.getvalue()
+
+
+# The signature of a ZIP64 end of central directory locator (and of the end record), as bytes in a comment.
+LOCATOR_SIG = b"PK\x06\x07"
+END_SIG = b"PK\x05\x06"
+
+
+def with_last_comment(data):
+    """The same zip rewritten by `zipfile` — entries, names, contents and methods kept — its last entry's comment
+    ending in the bytes of a ZIP64 locator's signature, so they lie 20 bytes before the end record (#372 review 2)."""
+    b = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(b, "w") as z:
+        infos = src.infolist()
+        for k, info in enumerate(infos):
+            copy = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            copy.compress_type = info.compress_type
+            copy.external_attr = info.external_attr
+            if k == len(infos) - 1:
+                copy.comment = b"note " + LOCATOR_SIG + bytes(16)
+            z.writestr(copy, src.read(info.filename))
+    return b.getvalue()
+
+
+def info_zip_split():
+    """A real split archive by Info-ZIP (`zip -s 64k`): its first volume, its last (`.zip`), and an archive made in
+    split mode that fits one volume (it starts with the split signature, its disks are 0)."""
+    zip_tool = shutil.which("zip") or "/usr/bin/zip"
+    rnd = random.Random(372)
+    with tempfile.TemporaryDirectory() as work:
+        files = {"memo.txt": b"split zip memo\n", "data.bin": bytes(rnd.getrandbits(8) for _ in range(150 * 1024))}
+        for name, data in files.items():
+            with open(os.path.join(work, name), "wb") as f:
+                f.write(data)
+            os.utime(os.path.join(work, name), (1797465600, 1797465600))
+        run = lambda *args: subprocess.run([zip_tool, "-q", "-X", *args], cwd=work, check=True)
+        run("-s", "64k", "split.zip", "memo.txt", "data.bin")
+        run("-s", "1m", "one.zip", "memo.txt")
+        read_out = lambda n: open(os.path.join(work, n), "rb").read()
+        return read_out("split.z01"), read_out("split.zip"), read_out("one.zip")
 
 
 def by_hand(entries):
@@ -158,6 +201,26 @@ def main():
         with z.open(info, "w", force_zip64=True) as f:
             f.write("ZIP64로 쓴 메모\n".encode())
     out("zip64.zip", b.getvalue())
+
+    # Review 2: a ZIP64 locator's signature that is a comment's bytes, not a locator — the C7 zip, a document, a
+    # workbook. And an archive comment holding both end signatures.
+    out("comment-locator.zip", with_last_comment(c7))
+    out("comment-locator.docx", with_last_comment(read("sample.docx")))
+    with open(os.path.join(HERE, "..", "xlsx", "fill-form.xlsx"), "rb") as f:
+        out("comment-locator.xlsx", with_last_comment(f.read()))
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        info = zipfile.ZipInfo("메모.txt", date_time=WHEN)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(info, "주석에 서명이 든 zip\n".encode())
+        z.comment = b"see " + END_SIG + b" and " + LOCATOR_SIG + b" in the comment"
+    out("comment-signatures.zip", b.getvalue())
+
+    # Review 2: a real split archive (Info-ZIP): its last volume, its first, and a one-volume "split mode" archive.
+    first, last, one = info_zip_split()
+    out("split.z01", first)
+    out("split.zip", last)
+    out("split-one.zip", one)
 
     # C11: two and four files to take.
     notes = [(n, ("%s 메모\n" % n).encode()) for n in ("가.txt", "나.txt", "다.txt", "라.txt")]

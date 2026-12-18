@@ -330,6 +330,8 @@ export type ZipIntakeOptions = {
   /** Called with every stored file, in zip order, once all of them are committed (app.ts queues the extraction). */
   onStored?: (row: FileRow) => void;
   now?: () => number;
+  /** Tests only (#372 review 2): called as each name left out is made ready to show (a test's clock moves there). */
+  onLeftOutName?: () => void;
 };
 
 export class ZipIntake {
@@ -406,11 +408,25 @@ export class ZipIntake {
         if ("skip" in verdict) skipped.push({ i: e.i, name: e.name, reason: verdict.skip });
         else wanted.push({ ...e, kind: verdict.kind });
       }
-      /** What was left out, in zip order, by the names the server shows. */
-      const said = (): ZipSkipped[] =>
-        [...skipped].sort((a, b) => a.i - b.i).map((x) => ({ name: skippedName(x.name), reason: x.reason }));
+      /**
+       * What was left out, in zip order, by the names the server shows (cleaned, known secrets masked) — made
+       * before any outcome is decided or anything stored, its 60 seconds looked at for each name and once more at
+       * the end (#372 review 2). Undefined: the time is over.
+       */
+      const leftOut = (): ZipSkipped[] | undefined => {
+        const out: ZipSkipped[] = [];
+        for (const x of [...skipped].sort((a, b) => a.i - b.i)) {
+          if (late()) return undefined;
+          this.o.onLeftOutName?.();
+          out.push({ name: skippedName(x.name), reason: x.reason });
+        }
+        return late() ? undefined : out;
+      };
       if (late()) return timedOut;
-      if (!wanted.length) return { ok: false, error: "zip_empty", skipped: said() };
+      if (!wanted.length) {
+        const said = leftOut();
+        return said ? { ok: false, error: "zip_empty", skipped: said } : timedOut;
+      }
 
       // 2. The entries it takes, inflated and checked like uploads.
       const got = await run({
@@ -437,7 +453,9 @@ export class ZipIntake {
         else taken.push({ name: w.name, kind: w.kind, bytes: w.size, sha256: checked.sha256, tmp: file });
       }
       if (late()) return timedOut;
-      if (!taken.length) return { ok: false, error: "zip_empty", skipped: said() };
+      const said = leftOut();
+      if (!said) return timedOut;
+      if (!taken.length) return { ok: false, error: "zip_empty", skipped: said };
       const names = zipFileNames(taken.map((x) => x.name));
       if (late()) return timedOut;
       let rows: FileRow[];
@@ -464,7 +482,7 @@ export class ZipIntake {
         } catch {
           // Stored all the same: a file without its extraction row is queued at the next start (`resume`).
         }
-      return { ok: true, files: rows, skipped: said() };
+      return { ok: true, files: rows, skipped: said };
     } finally {
       if (watch) clearInterval(watch);
       if (dir) removeTree(dir);

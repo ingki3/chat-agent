@@ -6,7 +6,8 @@
 // (zip slip): an archive that holds one is not a document we read.
 //
 // Refused: ZIP64 (any of its marks — #372 review 1: the end records, a central entry, a local header, an extra
-// field), multi-disk archives (the end record or an entry's own disk), encrypted entries, methods other than
+// field; a locator only where one can be — after the directory, pointing to a ZIP64 end record: review 2),
+// multi-disk archives (the end record or an entry's own disk; a split archive's first volume), encrypted entries, methods other than
 // stored/deflate, duplicate names, a central directory other than as long as the end record says, entries whose
 // local header or data lie outside the archive's data or overlap each other, sizes or CRC-32 that do not match. The
 // structure is checked for every entry when the archive is opened, whether the entry is ever read or not; an
@@ -52,8 +53,41 @@ const CEN = 0x02014b50;
 const LOC = 0x04034b50;
 /** The ZIP64 end of central directory locator, right before the end record of a ZIP64 archive. */
 const ZIP64_LOCATOR = 0x07064b50;
+/** The ZIP64 end of central directory record the locator points to. */
+const ZIP64_END = 0x06064b50;
 /** The ZIP64 extended information extra field. */
 const ZIP64_EXTRA = 0x0001;
+/** The first bytes of a split or spanned archive's first volume (APPNOTE 8.5.3). */
+const SPLIT = 0x08074b50;
+/** A digital signature record, which may close the central directory (APPNOTE 4.3.13). */
+const DIGITAL_SIGNATURE = 0x05054b50;
+
+/**
+ * Where an archive's end record is (#372 review 2): the one whose comment reaches the end of the bytes — a comment
+ * may hold the record's own signature — or else the last one whose comment lies inside them; -1 when there is none.
+ */
+export function findEndRecord(buf) {
+  let inside = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--) {
+    if (buf.readUInt32LE(i) !== EOCD) continue;
+    const end = i + 22 + buf.readUInt16LE(i + 20);
+    if (end === buf.length) return i;
+    if (inside < 0 && end <= buf.length) inside = i;
+  }
+  return inside;
+}
+
+/**
+ * A ZIP64 locator at `at` (#372 review 2): its signature, after the central directory (`cdEnd`) — not bytes of the
+ * directory itself, as the last entry's name, extra field or comment may be — and pointing to a ZIP64 end record
+ * before it.
+ */
+function zip64LocatorAt(buf, at, cdEnd) {
+  if (at < cdEnd || buf.readUInt32LE(at) !== ZIP64_LOCATOR) return false;
+  const record = buf.readBigUInt64LE(at + 8);
+  if (record < BigInt(cdEnd) || record + 56n > BigInt(at)) return false;
+  return buf.readUInt32LE(Number(record)) === ZIP64_END;
+}
 
 /** Whether an extra field area holds a ZIP64 field (read as id/size pairs; an area that is not one stops the look). */
 function hasZip64Extra(buf, from, length) {
@@ -126,21 +160,16 @@ export function resolvePart(baseDir, target) {
  */
 export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
   if (buf.length < 22) throw refuse("extract_zip_invalid", "damaged");
-  // The end record is in the last 64 KiB + 22 bytes (its comment is at most 65535 bytes).
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--)
-    if (buf.readUInt32LE(i) === EOCD) {
-      eocd = i;
-      break;
-    }
-  if (eocd < 0) throw refuse("extract_zip_invalid", "damaged");
+  // The end record is in the last 64 KiB + 22 bytes (its comment is at most 65535 bytes). None, and the split
+  // signature first: the first volume of an archive split in several (its end record is in the last one).
+  const eocd = findEndRecord(buf);
+  if (eocd < 0) throw refuse("extract_zip_invalid", buf.readUInt32LE(0) === SPLIT ? "split" : "damaged");
   const disk = buf.readUInt16LE(eocd + 4);
   const cdDisk = buf.readUInt16LE(eocd + 6);
   const countHere = buf.readUInt16LE(eocd + 8);
   const count = buf.readUInt16LE(eocd + 10);
   const cdSize = buf.readUInt32LE(eocd + 12);
   const cdOffset = buf.readUInt32LE(eocd + 16);
-  const commentLen = buf.readUInt16LE(eocd + 20);
   // ZIP64 (its 0xFFFF / 0xFFFFFFFF markers, or its locator right before this record) and spanned archives are not read.
   if (
     count === 0xffff ||
@@ -149,14 +178,13 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
     cdDisk === 0xffff ||
     cdSize === 0xffffffff ||
     cdOffset === 0xffffffff ||
-    (eocd >= 20 && buf.readUInt32LE(eocd - 20) === ZIP64_LOCATOR)
+    (eocd >= 20 && zip64LocatorAt(buf, eocd - 20, cdOffset + cdSize))
   )
     throw refuse("extract_zip_invalid", "zip64");
   if (disk !== 0 || cdDisk !== 0 || countHere !== count) throw refuse("extract_zip_invalid", "split");
   if (count > limits.maxEntries) throw refuse("extract_too_large", "entries");
-  // The directory and the record's own comment lie where the record says.
-  if (cdOffset + cdSize > eocd || eocd + 22 + commentLen > buf.length)
-    throw refuse("extract_zip_invalid", "damaged");
+  // The directory lies where the record says (and the record's comment inside the bytes: `findEndRecord`).
+  if (cdOffset + cdSize > eocd) throw refuse("extract_zip_invalid", "damaged");
 
   const entries = new Map();
   const listed = [];
@@ -222,7 +250,8 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
     entries.set(name, { method, crc, csize, usize, local, start });
     listed.push({ name, raw, utf8, usize, csize, dir: name.endsWith("/") });
   }
-  // The directory is exactly as long as the end record says.
+  // The directory is exactly as long as the end record says — a digital signature record may close it.
+  if (p + 6 <= cdEnd && buf.readUInt32LE(p) === DIGITAL_SIGNATURE) p += 6 + buf.readUInt16LE(p + 4);
   if (p !== cdEnd) throw refuse("extract_zip_invalid", "damaged");
   // No two entries share bytes (a local header and its data): one archive, one place for each.
   const spans = [...entries.values()].sort((a, b) => a.local - b.local);

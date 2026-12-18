@@ -24,7 +24,7 @@ import { attachment } from "../artifacts/serve.js";
 import { RAW_HEADERS } from "../artifacts/routes.js";
 import type { ConversationStore } from "../conversations/store.js";
 import { logEvent } from "../logging.js";
-import { contentMatches } from "./detect.js";
+import { contentMatches, isZipArchive } from "./detect.js";
 import { toFileExtract, type FileExtracts } from "./extract.js";
 import { segmentLocator, unitAddressOf, unitHashOf } from "./text.js";
 import { resolveTarget, VIEW_LIMIT, VIEW_MAX, viewSegment, viewWindow } from "./viewer.js";
@@ -134,19 +134,6 @@ const ZIP_STATUS: Record<ZipError, number> = {
   zip_timeout: 422,
   zip_unavailable: 503,
 };
-
-/** A ZIP file's first bytes: a local file header, or the end record of an empty archive. */
-const ZIP_HEADS = [Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from([0x50, 0x4b, 0x05, 0x06])];
-function startsAsZip(file: string): boolean {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  try {
-    const head = Buffer.alloc(4);
-    const n = fs.readSync(fd, head, 0, 4, 0);
-    return n === 4 && ZIP_HEADS.some((h) => h.equals(head));
-  } finally {
-    fs.closeSync(fd);
-  }
-}
 
 type ReceiveResult = { bytes: number; sha256: string } | "too_large" | "aborted";
 
@@ -451,7 +438,7 @@ export function registerFileRoutes(
             return fail(reply, "invalid_request", true);
           },
           taken: async (u) => {
-            if (!startsAsZip(u.tmp)) return answer("file_type_mismatch");
+            if (!isZipArchive(u.tmp)) return answer("file_type_mismatch");
             let r: ZipOutcome;
             try {
               r = await zips.take({
