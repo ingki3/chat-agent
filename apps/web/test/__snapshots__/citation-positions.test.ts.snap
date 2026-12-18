@@ -1,0 +1,80 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the screen kept from before #370's change: the same, byte for byte (C7) > chips and marked paragraphs of the chat corpus and the #242 summaries 1`] = `
+[
+  "<div class="md"><p>수출이 늘었다<sup data-chip="1"></sup>. 근거 없는 문장이다.</p><p>두 번째 문단이다<sup data-chip="2,3"></sup>.</p></div>",
+  "<div class="md"><h2>요약</h2><ul>
+<li>항목이다<sup data-chip="1"></sup></li>
+<li class="cite-missing-block" data-cite-missing="m" data-testid="citation-missing" tabindex="-1">근거 없는 항목<span class="cite-missing-badge" role="img" aria-label="출처 표시 없음" title="출처 표시 없음">⚠️</span></li>
+</ul><blockquote>
+<p>인용문이다<sup data-chip="2"></sup>.
+이어진다.</p>
+</blockquote></div>",
+  "<div class="md"><div class="tablewrap"><table><thead><tr><th>자료</th><th>값</th></tr></thead><tbody><tr><td>가</td><td>32%<sup data-chip="1"></sup></td></tr><tr><td>나</td><td>28%</td></tr></tbody></table></div><p>출처: 통계청<sup data-chip="2"></sup></p></div>",
+  "<div class="md"><div class="cite-missing-block cite-missing-table" data-cite-missing="m" data-testid="citation-missing" tabindex="-1"><span class="cite-missing-badge" role="img" aria-label="출처 표시 없음" title="출처 표시 없음">⚠️</span><div class="tablewrap"><table><thead><tr><th>가</th><th>나</th></tr></thead><tbody><tr><td>값</td><td>사실</td></tr></tbody></table></div></div></div>",
+  "<div class="md"><p>코드 <code>a[1]</code>와 링크 <a href="https://x.test" target="_blank" rel="noopener noreferrer">1</a>, 자동 <a href="https://x.test/%5B2%5D" target="_blank" rel="noopener noreferrer">https://x.test/[2]</a>도 있다<sup data-chip="3"></sup>.</p><div class="codeblk"><div class="ch"><span>code</span><button type="button" aria-label="코드 복사">⧉ 복사</button></div><pre><code>b[4]
+</code></pre></div></div>",
+  "<div class="md"><p>각주가 있다<sup><a href="#user-content-fn-1" target="_blank" rel="noopener noreferrer">1</a></sup> 그리고 표시<sup data-chip="2"></sup>.</p>
+<section data-footnotes="true" class="footnotes"><h2 class="sr-only" id="footnote-label">Footnotes</h2>
+<ol style="--marker-digits:1">
+<li id="user-content-fn-1">
+<p>각주 본문이다<sup data-chip="3"></sup>. <a href="#user-content-fnref-1" target="_blank" rel="noopener noreferrer">↩</a></p>
+</li>
+</ol>
+</section></div>",
+  "<div class="md"><p><a href="https://x.test/a.png" target="_blank" rel="noopener noreferrer" class="imglink">🖼 그림 99%</a> 설명이다<sup data-chip="1"></sup>.<br/>
+강제 줄바꿈 뒤다.</p></div>",
+  "<div class="md"><p>&lt;b&gt;99%&lt;/b&gt; 원문이다<sup data-chip="1"></sup>.</p>&lt;div&gt;블록 HTML<sup data-chip="2"></sup>&lt;/div&gt;<p>※ 출처가 부족해요.</p></div>",
+  "<div class="md"><ol start="10" style="--marker-digits:2">
+<li class="cite-missing-block" data-cite-missing="m" data-testid="citation-missing" tabindex="-1">
+<p>비교<span class="cite-missing-badge" role="img" aria-label="출처 표시 없음" title="출처 표시 없음">⚠️</span></p>
+<div class="tablewrap"><table><thead><tr><th>지역</th><th>값</th></tr></thead><tbody><tr><td>서울</td><td>40%<sup data-chip="1"></sup></td></tr></tbody></table></div>
+</li>
+</ol><blockquote>
+<p>💡 분석
+해석이다<sup data-chip="2"></sup>.</p>
+</blockquote></div>",
+  "<div class="md"><p><a href="https://x.test" target="_blank" rel="noopener noreferrer">정책</a>을 봤다<sup data-chip="1"></sup>.</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi>x</mi><mo stretchy="false">[</mo><mn>2</mn><mo stretchy="false">]</mo></mrow><annotation encoding="application/x-tex">x[2]</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em"></span><span class="mord mathnormal">x</span><span class="mopen">[</span><span class="mord">2</span><span class="mclose">]</span></span></span></span></span>
+<p class="cite-missing-block" data-cite-missing="m" data-testid="citation-missing" tabindex="-1">수식 <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo stretchy="false">[</mo><mn>3</mn><mo stretchy="false">]</mo></mrow><annotation encoding="application/x-tex">a[3]</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em"></span><span class="mord mathnormal">a</span><span class="mopen">[</span><span class="mord">3</span><span class="mclose">]</span></span></span></span>도 있다.<span class="cite-missing-badge" role="img" aria-label="출처 표시 없음" title="출처 표시 없음">⚠️</span></p></div>",
+  "<div class="md"><p>결과는<sup data-chip="1"></sup> <code>완료.</code> ⟦나×1494⟧<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출이 늘었다 <strong><sup data-chip="1"></sup></strong>.</p></div>",
+  "<div class="md"><p>⟦가×1479⟧<sup data-chip="1"></sup>.</p><h3>수출이 늘었다<sup data-chip="1"></sup>. 수입도 계속해서 늘었다<sup data-chip="1"></sup>.</h3><p>본문은 이어져요<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출은 <sup data-chip="1"></sup> <strong>증가</strong>.</p></div>",
+  "<div class="md"><ul>
+<li><sup data-chip="1"></sup> <strong>수출</strong> 증가.</li>
+</ul></div>",
+  "<div class="md"><h3><sup data-chip="1"></sup> <strong>수출</strong> 증가.</h3><p>본문이에요<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출이 늘었다. <sup data-chip="1"></sup> <strong>수입</strong>도 늘었다<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출이 <strong>늘었다 <em><sup data-chip="1"></sup></em></strong>.</p></div>",
+  "<div class="md"><p>결과는<sup data-chip="1"></sup> <code>완료.</code> ⟦나×1494⟧<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출은 <strong><sup data-chip="1"></sup> 증가</strong>.</p></div>",
+  "<div class="md"><p>수출은 <strong><sup data-chip="1"></sup> 증가했다. ⟦나×1494⟧<sup data-chip="1"></sup>.</strong></p></div>",
+  "<div class="md"><ul>
+<li><sup data-chip="1"></sup>수출 증가.</li>
+</ul></div>",
+  "<div class="md"><h3><sup data-chip="1"></sup>수출 증가.</h3><p>본문이에요<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출은 <strong><a href="https://example.org/a%5B1%5D" target="_blank" rel="noopener noreferrer" class="imglink">🖼 그림</a></strong> 증가<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출이 <strong><sup data-chip="1"></sup> </strong> 늘었다.</p></div>",
+  "<div class="md"><p>결과는<sup data-chip="1"></sup> <a href="https://example.org" target="_blank" rel="noopener noreferrer">완료.</a> ⟦나×1494⟧<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>결과는<sup data-chip="1"></sup> <code> 완료. </code> ⟦나×1494⟧<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출은 <a href="http://www.example.org" target="_blank" rel="noopener noreferrer">www.example.org</a> 참고 <strong>증가</strong><sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>출처는 <code>https://example.org</code> 입니다<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>연락처는 <code>a@b.org</code> 입니다<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출이 늘었다⟨U+00A0⟩<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>⟦가×1499⟧⟨U+00A0⟩<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출이⟨U+2003⟩늘었다⟨U+3000⟩<sup data-chip="1"></sup>. 수입도⟨U+00A0⟩⟨U+00A0⟩늘었다<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>금액⟨U+000D⟩다음 줄<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>금액⟨U+000D⟩
+다음 줄<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출이 늘었다⟨U+0085⟩<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수입⟨U+0085⟩⟨U+0085⟩증가<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>⟦가×1499⟧⟨U+0085⟩<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출⟨U+FEFF⟩<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수출⟨U+FEFF⟩<sup data-chip="1"></sup></p></div>",
+  "<div class="md"><p>⟨U+FEFF⟩수출<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>수입⟨U+FEFF⟩<sup data-chip="1"></sup></p><p>수입⟨U+FEFF⟩<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>⟨U+FEFF⟩⟦가×1499⟧<sup data-chip="1"></sup>.</p></div>",
+  "<div class="md"><p>⟦가×999⟧⟨U+FEFF⟩<sup data-chip="1"></sup></p><p>⟦나×599⟧<sup data-chip="1"></sup>.</p></div>",
+]
+`;
