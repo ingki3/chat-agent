@@ -635,18 +635,24 @@ function textParts(
     const pieces: Piece[] = [];
     let at = start;
     for (const block of splitBlocks(text.slice(start, end))) {
-      // Blocks begin a new line (what follows a marker at a block's end is that line's end).
-      if (pieces.length)
+      const tree = parseBlock(block);
+      // Blocks begin a new line (what follows a marker at a block's end is that line's end), where the block's first
+      // character is read: after a U+FEFF the parser skipped as a byte order mark, one in — the root's start, which
+      // `keepSourcePositions` moved with the rest — so the line and that character stand together, as without the
+      // U+FEFF (#370 review 8: a marker that begins the block was read after the line, not the sentence before it).
+      if (pieces.length) {
+        const first = at + (block.charCodeAt(0) === 0xfeff ? (tree.position?.start.offset ?? 0) : 0);
         pieces.push({
-          start: at,
-          end: at,
+          start: first,
+          end: first,
           value: "\n",
           link: true,
           code: true,
           synthetic: true,
           boundary: true,
         });
-      pieces.push(...blockPieces(parseBlock(block), at, opts));
+      }
+      pieces.push(...blockPieces(tree, at, opts));
       at += block.length;
     }
     return { start, end, pieces };

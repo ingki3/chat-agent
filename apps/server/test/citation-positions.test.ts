@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   RESEARCH_LIMITS,
+  type CitationEntry,
   citationMarkers,
   citationUnits,
   inlineLeaves,
@@ -11,7 +12,7 @@ import {
   splitBlocks,
   uncitedUnits,
 } from "@agentlee/shared";
-import { missingUnits } from "../src/citations/checker.js";
+import { type CitationCarry, citationNote, missingUnits } from "../src/citations/checker.js";
 import { summaryOf } from "../src/research/engine.js";
 import { cleanReport, previewOf, type ReportCitation } from "../src/research/report.js";
 import { CHAT_CITATION_CORPUS } from "./fixtures/chat-citation-corpus.js";
@@ -93,6 +94,53 @@ describe("results kept from before #370's change: the same, byte for byte (C5, C
 
 const BOM = "\uFEFF";
 
+/** An earlier answer's verified citation of the page `s1` (#150). */
+const earlier = (n: number): CitationEntry => ({
+  n,
+  status: "verified",
+  sourceId: "s1",
+  title: "출처 1",
+  site: "example.test",
+  url: "https://example.test/1",
+  publishedAt: null,
+  quote: "구절 1",
+  citationId: `cit-${n}`,
+});
+/** A run that used no source of its own; the earlier answer's citations checked again as they stand (`rowFor`, `recheck`). */
+const noSources = {
+  forRun: () => [],
+  rowFor: (_scope: unknown, id: string) => ({
+    id,
+    status: "verified",
+    sourceId: "s1",
+    snippet: "구절 1",
+    fileId: null,
+    locator: null,
+    unitHash: null,
+  }),
+  recheck: () => ({
+    status: "verified",
+    quote: "구절 1",
+    source: {
+      id: "s1",
+      title: "출처 1",
+      site: "example.test",
+      url: "https://example.test/1",
+      finalUrl: null,
+      publishedAt: null,
+    },
+  }),
+} as unknown as Parameters<typeof citationNote>[2];
+const carry: CitationCarry = { conversationId: "c1", userId: "u1", previous: () => [1, 2, 3].map(earlier) };
+/**
+ * The note of an answer with no source of its own (#185): its sentence-end markers carry the earlier answer's numbers
+ * (#150), or, without them, stand as unverified (`unbacked`, review #190).
+ */
+const notes = (t: string) => ({
+  carried: citationNote("run-1", [{ type: "text", text: t }], noSources, carry) ?? null,
+  unbacked: citationNote("run-1", [{ type: "text", text: t }], noSources) ?? null,
+});
+
 /** What the citation check reads of an answer, its blocks as where they start — the positions C8 compares. */
 const positions = (t: string) => {
   const units = citationUnits(t);
@@ -109,6 +157,7 @@ const positions = (t: string) => {
     shown: shownMarkers(t),
     pieces: shownPieces(t),
     missing: missingUnits(t, [{ type: "text", text: t }]),
+    ...notes(t),
   };
 };
 
@@ -155,6 +204,58 @@ describe("#370: a raw U+FEFF at a block's start — the parser's byte order mark
       const at = t.indexOf(BOM);
       expect(without(units, at), t).toEqual(citationUnits(t.replace(BOM, "")));
     }
+  });
+
+  it("C8 · a marker that begins a block after a sentence: the same sentence-end markers, carried numbers and unbacked note", () => {
+    // #370 review 8: the line between blocks stood at the U+FEFF, and the block's first character one later, so `[1]`
+    // there was read after that line, not after the sentence before it — no sentence-end marker: the carried number
+    // and the `unbacked` note were lost. The line stands where the block's first character is read, as without it.
+    const t = `앞.\n\n${BOM}[1]끝.`;
+    expect(sentenceEndMarkers(t, citationUnits(t))).toEqual([{ start: 5, end: 8, n: 1 }]);
+    expect(notes(t).carried).toMatchObject({
+      citations: [{ n: 1, status: "verified", citationId: "cit-1" }],
+      markers: [{ n: 1, start: 5, end: 8 }],
+    });
+    expect(notes(t).unbacked).toMatchObject({ unbacked: true, markers: [{ n: 1, start: 5, end: 8 }] });
+    // A later block, list, heading and quote blocks, CRLF: one U+FEFF at a block's start, then one at every block's
+    // start — every position read as without them.
+    const cases = [
+      "앞.\n\n[1]끝.",
+      "앞.\n\n[1]끝.\n\n뒤예요.\n\n[2]끝.",
+      "앞?\n\n[1]끝.",
+      "“앞.”\n\n[1]끝.",
+      "**앞.**\n\n[1]끝.",
+      "앞이에요.\n\n[1][2] 다음이에요.",
+      "앞.\n\n- 항목이에요[1]\n\n[2]끝.",
+      "앞.\n\n- [1]항목이에요.",
+      "앞.\n\n## 제목[1]\n\n[2]끝.",
+      "앞.\n\n> 인용이에요[1]\n\n[2]끝.",
+      "앞.\n\n> 인용.\n\n[1]끝.",
+      "앞.\r\n\r\n[1]끝.",
+      "앞.\r\n\r\n[1]\r\n\r\n뒤.\r\n\r\n[2]끝.",
+    ];
+    const read = (x: string) => ({ ends: sentenceEndMarkers(x, citationUnits(x)), ...notes(x) });
+    let found = 0;
+    for (const base of cases) {
+      const want = read(base);
+      found += want.ends.length;
+      const starts: number[] = [];
+      for (let at = 0, i = 0, blocks = splitBlocks(base); i < blocks.length; at += blocks[i]!.length, i++)
+        starts.push(at);
+      for (const places of [...starts.map((s) => [s]), starts]) {
+        let t2 = base;
+        for (const s of [...places].reverse()) t2 = `${t2.slice(0, s)}${BOM}${t2.slice(s)}`;
+        // Where each U+FEFF stands in `t2`; every position after one, one earlier.
+        const at = places.map((s, k) => s + k);
+        const back = JSON.parse(JSON.stringify(read(t2)), (key, x: unknown) =>
+          (key === "start" || key === "end") && typeof x === "number"
+            ? x - at.filter((p) => p < x).length
+            : x,
+        ) as unknown;
+        expect(back, `${JSON.stringify(base)} @ ${places.join(",")}`).toEqual(want);
+      }
+    }
+    expect(found).toBeGreaterThanOrEqual(15);
   });
 });
 

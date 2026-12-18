@@ -542,7 +542,8 @@ export function renderReport(r: ReportInput): string {
 
 /**
  * A space in the card's summary (#242): any Unicode `White_Space` but a line break (CR, LF) — U+0085 and U+00A0 too.
- * U+FEFF is not one (JavaScript's `\s` and `trim` take it): a character, kept and counted, like any other.
+ * U+FEFF is not one (JavaScript's `\s` and `trim` take it), and the summary has none: `plainText` takes each out
+ * (`FEFF`, #370 spec v5).
  */
 const SPACES = /[^\P{White_Space}\r\n]+/gu;
 const SPACES_AT_END = /[^\P{White_Space}\r\n]+$/u;
@@ -596,8 +597,9 @@ export function plainText(markdown: string, from = 0, to = markdown.length): str
  * The card message's preview of the report's "요약" (#242): its plain text's first whole sentences (`sentenceSpans`,
  * a line's end ending one too) within `limit` characters (code points) — `cut` when a sentence was left out (the message
  * then says where the rest is). The first sentence longer than `limit`: no preview, `cut`. `sentenceSpans` trims a
- * sentence as JavaScript does, U+FEFF too: the last sentence of a line ends at the line's end here (all that can stand
- * between them is what the plain text kept — U+FEFF, and spaces between such), so no character is dropped at the cut.
+ * sentence as JavaScript does (U+FEFF too), so the last sentence of a line is taken to the line's end when only such
+ * characters stand between them — no character is dropped at the cut. (A report's plain text has none there: no
+ * spaces at a line's end, and no U+FEFF since #370's spec v5.)
  */
 export function previewOf(plain: string, limit: number): { text: string; cut: boolean } {
   if (Array.from(plain).length <= limit) return { text: plain, cut: false };
