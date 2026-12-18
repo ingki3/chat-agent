@@ -3079,10 +3079,11 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 | `changes` | 문서만 바꾼 PR인지, 같은 트리의 기록이 있는지 |
 | `lint`·`typecheck` | 지금과 같음 |
 | `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
-| `test shard 1-of-4`~`4-of-4` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 4등분. `artifact-export.test.ts`는 경로로 뺌(CI에서는 셸 없이 불러오기도 못 함) |
+| `test shard 1-of-3`~`3-of-3` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 3등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), `file-tools.test.ts`(혼자 5~6분이라 따로 — T5) |
+| `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험) |
 | `test shard tagged` | 태그 `slow`(20초 넘는 시험)와 `browser`(실제 Chrome Headless Shell이 필요한 시험 — `artifact-export.test.ts` 머리의 `// @module-tag browser`). 셸은 이 작업만 설치 |
-| `e2e shard <n>-of-<N>` | desktop·mobile의 `@slow`가 아닌 시험 |
-| `e2e shard slow-<n>-of-<K>` | desktop·mobile의 `@slow` 시험(있을 때) |
+| `e2e shard <n>-of-6` | desktop·mobile의 `@slow`가 아닌 시험, 시험 개수로 6등분 |
+| `e2e shard slow` | desktop·mobile의 `@slow` 시험(시험마다 `test.setTimeout`) — 늘어 7:00을 넘으면 `--shard`로 나눔 |
 | `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 탭 녹음 #277) |
 | `test`·`e2e` | 필수 검사 — 묶음이 모두 통과했거나, 일부러 건너뛰었을 때(문서만·같은 트리) 통과 |
 | `summary` | 시간 표·경고, 20초 넘은 시험, 시험 수, 같은 트리 기록 |
