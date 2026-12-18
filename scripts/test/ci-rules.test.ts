@@ -37,6 +37,11 @@ describe("ci.yml (#377)", () => {
     expect(ci.match(/actions: read/g)).toHaveLength(2);
     expect(job("changes")).toContain("actions: read");
     expect(job("summary")).toContain("actions: read");
+    // A record's pull request (R2): only the job that checks the records reads them.
+    for (const scope of ["pull-requests: read", "issues: read"]) {
+      expect(ci.match(new RegExp(scope, "g"))).toHaveLength(1);
+      expect(job("changes")).toContain(scope);
+    }
   });
 
   it("S7: every action is local or pinned to a full commit SHA", () => {
@@ -133,6 +138,8 @@ describe("the test configs (#377)", () => {
   it("T7: no automatic retries — Playwright and Vitest, and no test file turns them on", () => {
     expect(read("playwright.config.ts")).toMatch(/\n {2}retries: 0,\n/);
     expect(read("vitest.config.ts")).toMatch(/\n {4}retry: 0,\n/);
+    // Nor a shard's command line (`--retries=0` may stay — e.g. a new row, docs/ops.md §57.2).
+    expect(ci).not.toMatch(/--retr(?:y|ies)[= ]*[1-9]/);
     const files = execFileSync(
       "git",
       ["ls-files", "e2e", ":(glob)apps/*/test/**", ":(glob)packages/*/test/**", "scripts/test"],

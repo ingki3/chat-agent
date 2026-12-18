@@ -28,12 +28,16 @@ jobs:
     permissions:
       contents: read
       actions: read # the earlier runs and their records (scripts/ci/reuse.mjs) — read only
+      pull-requests: read # a record's pull request: its base and head commits (R2) — read only
+      issues: read # that pull request's events: was its base ever changed (R2) — read only
     outputs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
       tree: ${{ steps.tree.outputs.tree }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       reuse_run: ${{ steps.reuse.outputs.run }}
     steps:
+      # Two commits deep: the merge and its two parents. scripts/ci/reuse.mjs fetches the history only when a record is
+      # to be checked (it merges that run's base and head with `git merge-tree`).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 2 }
       - id: diff
@@ -71,8 +75,8 @@ jobs:
             echo "no record of tree $TREE passing: everything runs"
             echo "같은 트리 \`$TREE\`의 성공 기록이 없어 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "the records could not be read: everything runs"
-            echo "같은 트리 기록을 읽지 못해 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
+            echo "the records could not be read or checked: everything runs"
+            echo "같은 트리 기록을 읽거나 확인하지 못해 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "reuse=false" >> "$GITHUB_OUTPUT"
 
@@ -98,6 +102,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      # Each row starts with its `id`, the shard's name: a reused run must have passed every one (scripts/ci/reuse.mjs
+      # reads them from here — R3).
       matrix:
         include:
           # The untagged tests, a third each (Vitest shards by file). Left out by path: artifact-export.test.ts (it
@@ -179,6 +185,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      # Each row starts with its `id`, as above (R3). A new row: docs/ops.md §57.2.
       matrix:
         include:
           # desktop and mobile, without the tests over 20 s (T6, tag `@slow`), a sixth each.
