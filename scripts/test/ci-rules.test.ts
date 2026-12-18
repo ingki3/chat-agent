@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -117,13 +117,57 @@ describe("the changes job (#377)", () => {
     expect(changes).toContain("BASE_REF: ${{ github.base_ref }}");
     expect(changes).toContain('docs_only=$(bash scripts/ci/changes.sh "$BASE_REF")');
   });
+
+  it("R2 takes a pull request into the branches ci.yml runs on — dev and main", () => {
+    expect(ci).toContain("  pull_request:\n    branches: [dev, main]\n");
+    expect(read("scripts/ci/reuse.mjs")).toContain('export const BASES = ["dev", "main"];');
+  });
 });
 
 describe("cache.yml (#377, guarantee ⑥)", () => {
+  /** The `run: |` script of the first step of cache.yml's job — the lines under it. */
+  function firstStep() {
+    const lines = cache.split("\n");
+    let i = lines.findIndex((l) => l === "    steps:") + 1;
+    while (lines[i]?.trim().startsWith("#")) i++;
+    const step: string[] = [];
+    for (; i < lines.length && (step.length === 0 || !/^ {6}- /.test(lines[i] ?? "")); i++)
+      step.push(lines[i] ?? "");
+    const run = step.findIndex((l) => l === "        run: |");
+    expect(run, "the first step runs a script").toBeGreaterThan(0);
+    return {
+      step: step.join("\n"),
+      script: step
+        .slice(run + 1)
+        .map((l) => l.slice(10))
+        .join("\n"),
+    };
+  }
+
   it("by hand only from main — a cache is saved for the run's own ref, and every pull request reads main's", () => {
-    expect(cache).toContain(
-      "if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'",
-    );
+    const { step } = firstStep();
+    expect(step).toContain("- name: By hand, main only");
+    expect(step).toContain("shell: bash");
+    // An expression's comparison ignores letter case (`refs/heads/Main` would pass): none compares the ref.
+    expect(cache).not.toMatch(/github\.ref\s*[!=]=/);
+  });
+
+  it.each([
+    ["workflow_dispatch", "refs/heads/main", 0],
+    ["workflow_dispatch", "refs/heads/Main", 1],
+    ["workflow_dispatch", "refs/heads/MAIN", 1],
+    ["workflow_dispatch", "refs/heads/dev", 1],
+    ["workflow_dispatch", "refs/heads/main-old", 1],
+    ["workflow_dispatch", "refs/tags/main", 1],
+    ["workflow_dispatch", "refs/tags/v1.0.0", 1],
+    ["push", "refs/heads/dev", 0],
+    ["schedule", "refs/heads/main", 0],
+  ])("its first step, %s on %s → exit %i (compared in Bash, case and all)", (event, ref, status) => {
+    const r = spawnSync("bash", ["-c", firstStep().script], {
+      env: { PATH: process.env.PATH ?? "", GITHUB_EVENT_NAME: event, GITHUB_REF: ref },
+    });
+    expect(r.status).toBe(status);
+    if (status) expect(r.stdout.toString()).toContain(`::error::손으로 돌릴 때는 main을 고르세요`);
   });
 
   it("warms the shared caches with the same setup as ci.yml and tests nothing", () => {

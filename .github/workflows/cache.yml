@@ -40,11 +40,16 @@ jobs:
         source: ${{ github.event_name == 'push' && fromJSON(format('["{0}"]', github.ref_name)) || fromJSON('["dev", "main"]') }}
         browser: [shell, chromium]
     steps:
-      # A cache is saved for the run's own ref: by hand, only main's run saves where every pull request reads.
-      - if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+      # A cache is saved for the run's own ref: by hand, only main's run saves where every pull request reads. Compared in
+      # Bash, letter case and all: an expression's `!=` ignores case, and `Main` is another branch
+      # (scripts/test/ci-rules.test.ts runs this step).
+      - name: By hand, main only
+        shell: bash
         run: |
-          echo "::error::손으로 돌릴 때는 main을 고르세요 — 캐시는 고른 브랜치에만 저장돼요(지금: $GITHUB_REF_NAME)."
-          exit 1
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::손으로 돌릴 때는 main을 고르세요 — 캐시는 고른 브랜치에만 저장돼요(지금: $GITHUB_REF)."
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { ref: "${{ matrix.source }}" }
       # The same steps as ci.yml's jobs: a key that exists is restored and nothing is saved; a new one is saved here.
