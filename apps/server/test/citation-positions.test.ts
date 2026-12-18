@@ -220,15 +220,31 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
     });
   });
 
+  /**
+   * [where, the summary with a run `b` of U+FEFF put in, its cleaned body, its count of removed sentences, its preview
+   * for `k` of them], each read for 0–3 U+FEFF: the body is the body without them, with them in place; the count and
+   * the numbers are the same (C3). The preview is what the screen shows: one U+FEFF at a block's start is the parser's
+   * byte order mark; any other is a character, kept and counted, and a marker after it is words.
+   */
+  type Placed = [string, (b: string) => string, (b: string) => string, number, (k: number) => string];
+  const compare = (cases: readonly Placed[]) => {
+    for (const [where, summary, body, removed, shows] of cases) {
+      const plain = report(summary(""));
+      for (const k of [0, 1, 2, 3]) {
+        const name = `${where} · ${k}`;
+        const r = report(summary(BOM.repeat(k)));
+        expect(r.body, name).toBe(`## 요약\n\n${body(BOM.repeat(k))}\n\n## 다음\n\n본문[1].`);
+        expect(r.removed, name).toBe(removed);
+        expect(r.numbering, name).toEqual(plain.numbering);
+        expect(r.preview, name).toEqual({ text: shows(k), cut: false });
+      }
+    }
+  };
+
   it("C3·C9 · 0–3 U+FEFF before, among or after a line's markers: the body as without, them in place", () => {
-    /**
-     * [where, the summary with a run `b` of U+FEFF put in, its cleaned body, its count of removed sentences, its
-     * preview for `k` of them]. The markers are read as without the run — no number is a sentence of its own
-     * (#370 review 2: `BB1.` lost its number and counted it). The preview is what the screen shows: one U+FEFF at a
-     * block's start is the parser's byte order mark; any other is a character, kept and counted, and a marker after
-     * it is words.
-     */
-    const cases: [string, (b: string) => string, (b: string) => string, number, (k: number) => string][] = [
+    // The markers are read as without the run — no number is a sentence of its own (#370 review 2: two U+FEFF
+    // before `1.` lost the number and counted it).
+    compare([
       [
         "before a number",
         (b) => `${b}1. 첫째예요[1].`,
@@ -313,18 +329,121 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
         1,
         (k) => `${BOM.repeat(k)}둘째예요.`,
       ],
-    ];
-    for (const [where, summary, body, removed, shows] of cases) {
-      const plain = report(summary(""));
-      for (const k of [0, 1, 2, 3]) {
-        const name = `${where} · ${k}`;
-        const r = report(summary(BOM.repeat(k)));
-        expect(r.body, name).toBe(`## 요약\n\n${body(BOM.repeat(k))}\n\n## 다음\n\n본문[1].`);
-        expect(r.removed, name).toBe(removed);
-        expect(r.numbering, name).toEqual(plain.numbering);
-        expect(r.preview, name).toEqual({ text: shows(k), cut: false });
-      }
-    }
+    ]);
+  });
+
+  it("C3 · 0–3 U+FEFF between sentences and beside a removed one: the spaces tidied as without them", () => {
+    // A U+FEFF is no character to the tidying a removal leaves (#370 review 2): it is stepped over and kept in place.
+    compare([
+      [
+        "between two sentences",
+        (b) => `앞이에요[1]. ${b}둘째예요[1].`,
+        (b) => `앞이에요[1]. ${b}둘째예요[1].`,
+        0,
+        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+      ],
+      [
+        "before a removed sentence",
+        (b) => `앞이에요[1]. ${b}첫째예요. 둘째예요[1].`,
+        (b) => `앞이에요[1]. ${b}둘째예요[1].`,
+        1,
+        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+      ],
+      [
+        "after a removed sentence",
+        (b) => `앞이에요[1]. 첫째예요.${b} 둘째예요[1].`,
+        (b) => `앞이에요[1]. ${b}둘째예요[1].`,
+        1,
+        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+      ],
+      [
+        "on both sides of a removed sentence",
+        (b) => `앞이에요[1]. ${b}첫째예요.${b} 둘째예요[1].`,
+        (b) => `앞이에요[1]. ${b}${b}둘째예요[1].`,
+        1,
+        (k) => `앞이에요. ${BOM.repeat(2 * k)}둘째예요.`,
+      ],
+      [
+        "before a removed sentence at the line's end",
+        (b) => `앞이에요[1]. ${b}첫째예요.`,
+        (b) => `앞이에요[1].${b}`,
+        1,
+        (k) => `앞이에요.${BOM.repeat(k)}`,
+      ],
+      [
+        "after a removed sentence at the line's end",
+        (b) => `앞이에요[1]. 첫째예요.${b}`,
+        (b) => `앞이에요[1].${b}`,
+        1,
+        (k) => `앞이에요.${BOM.repeat(k)}`,
+      ],
+      // Against an emphasis mark the removal brings it to, the U+FEFF goes to the mark's outer side: to the parser it
+      // is a space, and the mark would no longer close or open. What the screen shows is the same as with it in place.
+      [
+        "before a removed sentence and a closing mark",
+        (b) => `**앞이에요[1]. ${b}첫째예요.** 둘째예요[1].`,
+        (b) => `**앞이에요[1].**${b} 둘째예요[1].`,
+        1,
+        (k) => `앞이에요.${BOM.repeat(k)} 둘째예요.`,
+      ],
+      [
+        "after an opening mark and a removed sentence",
+        (b) => `앞이에요[1]. **첫째예요. ${b}둘째예요[1].**`,
+        (b) => `앞이에요[1]. ${b}**둘째예요[1].**`,
+        1,
+        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+      ],
+    ]);
+  });
+
+  it("C3·C9 · 0–3 U+FEFF in nested list markers on one line: read from the innermost, as without them", () => {
+    // Without the U+FEFF the line is a nested list, read from its innermost item as #242 reads one (`- 1. …` keeps
+    // `1. …`); the U+FEFF stays where the line now begins (#370 review 2: the number was taken for a sentence).
+    const number = (k: number, words: string) => (k <= 1 ? `${words}.` : `${BOM.repeat(k - 1)}1. ${words}.`);
+    compare([
+      [
+        "between the markers",
+        (b) => `- ${b}1. 첫째예요[1].`,
+        (b) => `${b}1. 첫째예요[1].`,
+        0,
+        (k) => number(k, "첫째예요"),
+      ],
+      [
+        "between the markers, a sentence without a marker first",
+        (b) => `- ${b}1. 첫째예요. 둘째예요[1].`,
+        (b) => `${b}1. 둘째예요[1].`,
+        1,
+        (k) => number(k, "둘째예요"),
+      ],
+      [
+        "between two bullets",
+        (b) => `- ${b}- 항목이에요[1].`,
+        (b) => `${b}- 항목이에요[1].`,
+        0,
+        (k) => (k <= 1 ? "항목이에요." : `${BOM.repeat(k - 1)}- 항목이에요.`),
+      ],
+      [
+        "before the outer marker",
+        (b) => `${b}- 1. 첫째예요[1].`,
+        (b) => `${b}1. 첫째예요[1].`,
+        0,
+        (k) => number(k, "첫째예요"),
+      ],
+      [
+        "between the markers, in a quote",
+        (b) => `> - ${b}1. 첫째예요[1].`,
+        (b) => `${b}1. 첫째예요[1].`,
+        0,
+        (k) => number(k, "첫째예요"),
+      ],
+      [
+        "between the inner number and its space",
+        (b) => `- 1.${b} 첫째예요[1].`,
+        (b) => `1.${b} 첫째예요[1].`,
+        0,
+        (k) => (k === 0 ? "첫째예요." : `1.${BOM.repeat(k)} 첫째예요.`),
+      ],
+    ]);
   });
 
   it("C9 · after a blank line an item joins the line before only if it is an item to the parser (one U+FEFF)", () => {

@@ -70,6 +70,13 @@ const LINE_PREFIX =
 const LIST_ITEM = /^\uFEFF?[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/;
 
 /**
+ * Two list markers or more at a line's start, with any U+FEFF, spaces and quote markers before and among them (#370):
+ * what is before the innermost marker (1), and that marker with its space (2).
+ */
+const NESTED =
+  /^([\uFEFF \t]*(?:>[\uFEFF \t]*)*(?:(?:[-*+]|\d{1,9}[.)])\uFEFF*[ \t][\uFEFF \t]*)+)((?:[-*+]|\d{1,9}[.)])\uFEFF*[ \t])/u;
+
+/**
  * A heading's sentence that only names something (a label: "증가 원인", "전력 시장(공급과 수요)", "2026년 통계"): it does
  * not end with sentence punctuation — looked for through closing quotes and brackets (`“수출이 줄었다.”` ends one).
  * Only a heading sentence that ends like a sentence states a fact and needs a verified marker. No guessing from word
@@ -267,12 +274,34 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     let cut = false;
     const CLOSE = /^(\*\*|__|~~|[*_\]).,!?。])/u;
     const OPEN = /(?:^|[\s([])(\*\*|__|~~|[*_[])$/u;
+    const MARK = /^(?:\*\*|__|~~|[*_])$/;
+    // A U+FEFF is no character to this tidying (#370): the spaces are tidied as without it, and it is stepped over and
+    // kept where it is — but not against an emphasis mark the removal brings it to (to the parser a U+FEFF is a space,
+    // and the mark would no longer open or close): there it goes to the mark's outer side.
     const write = (end: number) => {
       let k = at;
       if (cut) {
         cut = false;
-        if (/[ \t]$/.test(out) || !out || OPEN.test(out)) while (k < end && /[ \t]/.test(src[k]!)) k++;
-        if (CLOSE.test(src.slice(k, end))) out = out.replace(/[ \t]+$/, "");
+        let feffs = "";
+        const seen = out.replace(/\uFEFF/gu, "");
+        if (/[ \t]$/.test(seen) || !seen || OPEN.test(seen))
+          for (; k < end && /[ \t\uFEFF]/u.test(src[k]!); k++) if (src[k] === "\uFEFF") feffs += src[k];
+        const close = CLOSE.exec(src.slice(k, end));
+        if (close) out = out.replace(/[ \t\uFEFF]+$/u, (run) => run.replace(/[ \t]/g, ""));
+        const stay = /\uFEFF*$/u.exec(out)![0] + feffs;
+        const base = out.slice(0, out.length - stay.length + feffs.length);
+        const open = OPEN.exec(base);
+        if (
+          stay &&
+          close &&
+          MARK.test(close[1]!) &&
+          /^(?:$|[\s\p{P}\p{S}])/u.test(src.slice(k + close[1]!.length, end))
+        ) {
+          out = base + close[1] + stay;
+          k += close[1]!.length;
+        } else if (stay && open && MARK.test(open[1]!))
+          out = base.slice(0, base.length - open[1]!.length) + stay + open[1];
+        else out += feffs;
       }
       for (; k < end;) {
         const m = held.has(k) ? markers.find((x) => x.start === k) : undefined;
@@ -291,8 +320,9 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     }
     if (at < to) write(to);
     if (cut) out = out.replace(/[ \t]+$/, "");
-    // The #242 spaces only (#370): a U+FEFF at either end is the line's own.
-    const text = out.replace(SPACES_AT_ENDS, "");
+    // The #242 spaces only (#370), read as without U+FEFF: a U+FEFF at either end is the line's own, the spaces beside
+    // it go.
+    const text = out.replace(EDGE_RUNS, (run) => run.replace(/[^\uFEFF]/gu, ""));
     return text || undefined;
   };
   const blocks: Block[] = [];
@@ -332,12 +362,21 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     const begin = src.lastIndexOf("\n", u.start - 1) + 1;
     // A U+FEFF the parser took for a byte order mark (#370) is the line's own too: before the unit, like a `>`.
     const from = /^\uFEFF?[ \t>]*$/.test(src.slice(begin, u.start)) ? begin : u.start;
+    // What #242 leaves out before the unit on its line (a nested list's outer markers: `- 1. …` is read from `1.`): a
+    // U+FEFF there stays, where the line now begins (#370).
+    let lead = from === u.start ? src.slice(begin, u.start).replace(/[^\uFEFF]/gu, "") : "";
     const lines: string[] = [];
     let lineStart = from;
     for (const line of src.slice(from, u.end).split("\n")) {
-      const prefix = LINE_PREFIX.exec(line)![0];
-      const kept = cleanLine(lineStart + prefix.length, lineStart + line.length, false);
-      if (kept) lines.push(prefix + kept);
+      // Nested markers on the unit's first line that the parser reads as words only for a U+FEFF among them (#370:
+      // `- ` U+FEFF `1. …`): without it they are a nested list, read from its innermost marker as #242 reads one — what
+      // is before that marker goes, but its U+FEFF, which stays where the line now begins.
+      const nested = lineStart === from ? NESTED.exec(line) : null;
+      const inner = nested?.[0].includes("\uFEFF") ? nested[1]!.length : 0;
+      const prefix = LINE_PREFIX.exec(line.slice(inner))![0];
+      const kept = cleanLine(lineStart + inner + prefix.length, lineStart + line.length, false);
+      if (kept) lines.push(lead + line.slice(0, inner).replace(/[^\uFEFF]/gu, "") + prefix + kept);
+      lead = "";
       lineStart += line.length + 1;
     }
     if (lines.length) blocks.push({ text: lines.join("\n"), level: 0, item: LIST_ITEM.test(lines[0]!) });
@@ -560,6 +599,8 @@ export function renderReport(r: ReportInput): string {
 const SPACES = /[^\P{White_Space}\r\n]+/gu;
 const SPACES_AT_END = /[^\P{White_Space}\r\n]+$/u;
 const SPACES_AT_ENDS = /^[^\P{White_Space}\r\n]+|[^\P{White_Space}\r\n]+$/gu;
+/** Those spaces at either end of a line with any U+FEFF among them (#370: the U+FEFF stays, the spaces go). */
+const EDGE_RUNS = /^(?:[^\P{White_Space}\r\n]|\uFEFF)+|(?:[^\P{White_Space}\r\n]|\uFEFF)+$/gu;
 /** A character that shows: neither Unicode `White_Space` nor a format character (Cf). */
 const SHOWS = /[^\p{White_Space}\p{Cf}]/u;
 
