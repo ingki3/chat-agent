@@ -18,6 +18,7 @@ import {
   SKILL_CATALOGUE,
   type BundledSkill,
   type CatalogueStatus,
+  type PlaceListResult,
 } from "@agentlee/mcp-tools/skills";
 import {
   CITE_TOOL,
@@ -46,7 +47,8 @@ import {
 import { SCHEDULE_CREATE_TOOL } from "@agentlee/mcp-tools/schedules";
 import { MEMORY_LIST_TOOL, MEMORY_PROPOSE_TOOL, MEMORY_TOOLS } from "@agentlee/mcp-tools/memory";
 import { MEETING_TOOLS, MEETING_TRANSCRIPT_TOOL } from "@agentlee/mcp-tools/meeting";
-import { MemoryProposeInput } from "@agentlee/shared";
+import { MemoryProposeInput, placeAsOf } from "@agentlee/shared";
+import { PlaceLists } from "../places/lists.js";
 import type { MemoryProposals } from "../memory/proposals.js";
 import type { ScheduleProposalStore } from "../schedules/proposals.js";
 import { firstRunAfter, ScheduleInputError } from "../schedules/store.js";
@@ -265,6 +267,13 @@ export function skillPolicy(
 
 /** Why a networked skill call failed: a request it was about to send carried a secret (#129). The log's code. */
 export const SKILL_SECRET_BLOCKED = "skill_secret_blocked";
+
+/**
+ * What the model is told with a place search's places (#362, guideline rule G2): the screen already shows them — as a
+ * numbered list with map links and a map — so it does not write them out again.
+ */
+export const PLACES_SHOWN =
+  "These places are already shown to the user under your answer as a numbered list with map links and a map. Do not write their coordinates or links and do not list them again in full: refer to them by number or name.";
 
 /** Requests one skill call may send at most (each one asked for on the gate); beyond it every send is refused. */
 export const SKILL_SENDS_MAX = 16;
@@ -666,6 +675,13 @@ export type McpServiceOptions = {
   /** Egress proxy per skill (tests). Default: an `EgressService` for the skill's hosts. */
   egress?: (allow: readonly string[]) => Pick<EgressService, "endpoint" | "close">;
   runSkill?: SkillRunner;
+  /**
+   * Skills answered by a runner of their own, by name (#362: the FakeRuntime mode's scripted place search, no python
+   * and no network) — every other skill keeps the runner it would have had.
+   */
+  fixtureSkills?: { names: ReadonlySet<string>; run: SkillRunner };
+  /** The place lists of running answers (#362). Default: one of its own — the run manager must be given the same. */
+  places?: PlaceLists;
   now?: () => Date;
   timeZone?: string;
   /** Structured log (#46): one `skill.finished` per call — tool name, outcome code, duration, IDs. No content. */
@@ -800,6 +816,8 @@ export class McpService {
   /** Runs whose answered tool calls are being recorded (connection tests, #17). */
   private readonly watched = new Map<string, Set<string>>();
   private readonly runner: SkillRunner;
+  /** The place lists of running answers (#362): recorded here, put into the answers by the run manager. */
+  readonly placeLists: PlaceLists;
   /** Web search and fetch (#50), when configured. */
   readonly web: WebService | undefined;
   /** 답변 안 출처 이미지 (#307), when configured with the web tools. */
@@ -828,7 +846,7 @@ export class McpService {
     private readonly opts: McpServiceOptions = {},
   ) {
     this.skills = (opts.skills ?? BUNDLED_SKILLS).filter((s) => s.kind !== "python" || opts.python);
-    this.runner =
+    const runner =
       opts.runSkill ??
       sandboxedSkillRunner({
         ...(opts.limits ? { limits: opts.limits } : {}),
@@ -836,6 +854,12 @@ export class McpService {
         secrets: opts.secrets,
         proxy: (s) => this.proxyFor(s.name, s.hosts),
       });
+    const fixtures = opts.fixtureSkills;
+    this.runner = fixtures
+      ? (skill, input, scope) =>
+          fixtures.names.has(skill.name) ? fixtures.run(skill, input, scope) : runner(skill, input, scope)
+      : runner;
+    this.placeLists = opts.places ?? new PlaceLists();
     this.web = opts.web ? this.buildWeb(opts.web) : undefined;
     const images = opts.web?.images;
     this.webImages =
@@ -2141,6 +2165,31 @@ export class McpService {
     }
   }
 
+  /**
+   * What a place search answers (#362): a failure as its code; none found as an empty result of the server's own; the
+   * places recorded for the answer's list — not for a run already stopped (its tokens revoked: its answer is being
+   * closed, plan review) — and handed to the model as numbers, names, categories and addresses only.
+   */
+  private placeResult(res: PlaceListResult, scope: ToolScope): SkillResult {
+    if (res.kind === "error") return { ok: false, code: res.code };
+    if (res.kind === "empty") return { ok: true, output: { count: 0, places: [] } };
+    if (!this.tokens.wasRevoked(scope.runId))
+      this.placeLists.record(scope.runId, res.places, placeAsOf((this.opts.now?.() ?? new Date()).getTime()));
+    return {
+      ok: true,
+      output: {
+        count: res.places.length,
+        places: res.places.map((p, i) => ({
+          n: i + 1,
+          name: p.name,
+          category: p.category,
+          address: p.roadAddress || p.address,
+        })),
+        shown: PLACES_SHOWN,
+      },
+    };
+  }
+
   private async call(
     skill: BundledSkill | undefined,
     input: Record<string, unknown>,
@@ -2171,6 +2220,9 @@ export class McpService {
         : Promise.resolve<SkillResult>({ ok: false, code: "skill_quota" }),
     );
     if (!r) return { ok: false, code: "skill_busy" };
+    // A place search (#362): its output checked again, whatever the skill printed — its own failure is a failure, its
+    // places go to the answer's list, and the model gets only what it may repeat.
+    if (r.ok && skill.placeList) return this.placeResult(skill.placeList(r.output), scope);
     // Image results (#307, review r4): a **new** answer holding only the checked results — nothing else of the
     // provider's output (any field could spell a picture's address). Each result is judged (the executor's raw
     // verdict, its page link) before its page is registered from the server's own values; only this branch registers.

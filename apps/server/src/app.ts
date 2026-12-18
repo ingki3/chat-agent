@@ -1335,6 +1335,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       // Uploaded files of the conversation for a fresh session's context (#45): the run manager keeps those of the
       // history's messages (an upload not sent yet, or sent with a message an edit cut, is not) — the same files the
       // file tools serve that run (#53).
+      // A place search's list (#362): recorded by the MCP service, put into the answer by the run manager.
+      placeLists: mcp.placeLists,
       // Files the run made (#49): a download chip under the reply.
       // A web picture (#307) carries its figure (its `web_images` row): placed in the answer by its marker.
       generatedFiles: (conversationId, messageId) => {
