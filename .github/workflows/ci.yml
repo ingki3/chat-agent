@@ -59,11 +59,13 @@ jobs:
           if [ "$DOCS_ONLY" = true ]; then echo "reuse=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           if run=$(node scripts/ci/reuse.mjs "$TREE"); then
             if [ -n "$run" ]; then
+              echo "tree $TREE already passed every shard in run $run: the shards are skipped"
               echo "reuse=true" >> "$GITHUB_OUTPUT"
               echo "run=$run" >> "$GITHUB_OUTPUT"
               echo "같은 트리 \`$TREE\` — 실행 $run이 모든 시험 묶음을 통과해서, 그 결과를 다시 써요(원칙 T4)." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
+            echo "no record of tree $TREE passing: everything runs"
             echo "같은 트리 \`$TREE\`의 성공 기록이 없어 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "the records could not be read: everything runs"

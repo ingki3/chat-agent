@@ -228,7 +228,9 @@ export function summary(jobsDoc, resultsDir, env = process.env) {
       const over = s !== undefined && s > JOB_BUDGET_S;
       if (over)
         warnings.push(`::warning title=CI 시간 예산::${j.name} ${clock(s)} — 작업 예산 7:00을 넘었어요`);
-      md.push(`| ${j.name} | ${label} | ${s === undefined ? "—" : clock(s)} | ${over ? "넘음" : ""} |`);
+      // A matrix job skipped as a whole keeps its unexpanded name (`test shard ${{ matrix.id }}`): say "all".
+      const name = j.name.replace(/\$\{\{[^}]*\}\}/g, "(모두)");
+      md.push(`| ${name} | ${label} | ${s === undefined ? "—" : clock(s)} | ${over ? "넘음" : ""} |`);
     }
     const mine = jobs.filter(
       (j) =>
