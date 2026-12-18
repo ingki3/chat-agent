@@ -1,0 +1,170 @@
+import crypto from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { MAP_FRAME_PATH, MAP_MESSAGES } from "@agentlee/shared";
+
+/**
+ * The map frame (#362): the page `<iframe sandbox="allow-scripts" src="/map-frame">` loads to draw a place list's
+ * numbered pins on a Naver map, away from the app's document — the mermaid frame's model (mermaid-frame.ts) with the
+ * exceptions agreed for this frame only (#362 spec v2; docs/decisions/isolation.md "지도 프레임 (#362)"):
+ *
+ * - its scripts, pictures, styles, fonts and connections may go to Naver's map hosts — and only to them
+ *   (`NAVER_MAP_HOSTS`; #367 B2 and B4: `connect-src` is those hosts, not `'none'`);
+ * - Naver's map script is the provider's current one: no version pin, no integrity check (principle S7's exception —
+ *   pin it once the provider offers a fixed version);
+ * - the client id (`NCP_MAPS_CLIENT_ID`) is in the page: a key the browser sees by design (#367 B1's exception),
+ *   which Naver lets work only from the service URLs registered with it. It is never a known secret (that would mask
+ *   it out of this page) and never logged.
+ *
+ * Everything else is the mermaid frame's: `sandbox allow-scripts` (an opaque origin even if opened on its own — no
+ * cookies, storage or DOM of the app, no popups, no top-level navigation, no forms), no frames, workers or objects,
+ * `webrtc 'block'` and every `RTC…` constructor removed by the boot script before any other script runs, no DNS
+ * prefetch, only our pages may frame it, and a second policy that admits no external script but the map script
+ * hosts. Navigating itself elsewhere is the app's policy to refuse (production: `frame-src` falls to `'self'`); the
+ * development server sends no app policy (the same remaining path as the mermaid frame).
+ *
+ * The page holds no data. The app posts it the pins only — the list's numbers and coordinates, never names,
+ * addresses or the search words — and it answers with one of four states: `ready`, `loaded`, `failed`,
+ * `unavailable` (no client id configured). It reads the client id from its own `data-sdk` (the script's address), so
+ * its boot script — allowed by hash — is the same whatever the id.
+ */
+export { MAP_FRAME_PATH, MAP_MESSAGES };
+/** The scripted stand-in of Naver's map script (FAKE_MAP_SDK=1 with FAKE_RUNTIME=1: the e2e run, local tries). */
+export const FAKE_MAP_SDK_PATH = "/map-frame/fake-sdk.js";
+
+/**
+ * Naver Maps JavaScript API v3 — the address and the key parameter's name are to be confirmed against the provider's
+ * documents at the hand check (#362 C14).
+ */
+export const NAVER_MAP_SCRIPT = "https://oapi.map.naver.com/openapi/v3/maps.js";
+export const NAVER_MAP_KEY_PARAM = "ncpKeyId";
+
+/**
+ * The hosts the map frame may reach, by directive — Naver's own domains only. To be narrowed (or completed) from the
+ * provider's documents and the hand check's console (CSP violations name a blocked host); a wrong list only costs the
+ * map, never the list (the app shows the list and its links whatever the frame does).
+ */
+export const NAVER_MAP_HOSTS = {
+  script: ["https://oapi.map.naver.com", "https://*.pstatic.net"],
+  style: ["https://*.pstatic.net"],
+  img: ["https://*.pstatic.net", "https://*.naver.net", "https://*.naver.com"],
+  connect: ["https://oapi.map.naver.com", "https://*.naver.net", "https://*.pstatic.net"],
+  font: ["https://*.pstatic.net"],
+} as const;
+
+export type Hosts = { [K in keyof typeof NAVER_MAP_HOSTS]: readonly string[] };
+
+const BOOT = `(function(){var w=window;Object.getOwnPropertyNames(w).forEach(function(n){if(/^(webkit|moz)?RTC/.test(n)){try{Object.defineProperty(w,n,{value:undefined,writable:false,configurable:false});}catch(e){}}});var el=document.getElementById("map"),sdk=el.getAttribute("data-sdk"),started=false,state="",map=null;function post(t){parent.postMessage({type:"agentlee:map-"+t},"*");}if(!sdk){post("unavailable");return;}function fail(){if(state==="failed")return;state="failed";post("failed");}w.navermap_authFailure=fail;function ok(p){return !!p&&typeof p.n==="number"&&p.n>=1&&p.n<=5&&Math.floor(p.n)===p.n&&typeof p.lat==="number"&&typeof p.lng==="number"&&isFinite(p.lat)&&isFinite(p.lng)&&p.lat>=33&&p.lat<=39&&p.lng>=124&&p.lng<=132;}function draw(d){var pins=Array.isArray(d.pins)?d.pins.filter(ok).slice(0,5):[];if(!pins.length){fail();return;}var s=document.createElement("script");s.src=sdk;s.onerror=fail;s.onload=function(){if(state)return;try{var nm=w.naver&&w.naver.maps;if(!nm){fail();return;}var drag=d.drag===true,lo=[90,180],hi=[-90,-180];map=new nm.Map(el,{center:new nm.LatLng(pins[0].lat,pins[0].lng),zoom:16,scrollWheel:false,draggable:drag,pinchZoom:drag,zoomControl:true});pins.forEach(function(p){lo=[Math.min(lo[0],p.lat),Math.min(lo[1],p.lng)];hi=[Math.max(hi[0],p.lat),Math.max(hi[1],p.lng)];new nm.Marker({position:new nm.LatLng(p.lat,p.lng),map:map,title:String(p.n),icon:{content:'<div class="pin">'+p.n+'</div>'}});});if(pins.length>1)map.fitBounds(new nm.LatLngBounds(new nm.LatLng(lo[0],lo[1]),new nm.LatLng(hi[0],hi[1])));state="loaded";post("loaded");}catch(e){fail();}};document.head.appendChild(s);}addEventListener("message",function(e){if(e.source!==parent)return;var d=e.data;if(!d||typeof d!=="object")return;if(d.type==="agentlee:map-places"&&!started){started=true;draw(d);}else if(d.type==="agentlee:map-interact"&&map){var on=d.on===true;map.setOptions({draggable:on,pinchZoom:on});}});post("ready");})();`;
+
+const BOOT_HASH = `'sha256-${crypto.createHash("sha256").update(BOOT, "utf8").digest("base64")}'`;
+
+const STYLE =
+  "html,body{margin:0;height:100%;background:#eef1f4}#map{position:absolute;inset:0}.pin{min-width:22px;height:22px;padding:0 4px;box-sizing:border-box;border-radius:11px;background:#1f6feb;color:#fff;font:600 13px/22px system-ui,sans-serif;text-align:center;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.4)}";
+
+const attr = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** The frame's page: the map's box and the boot script; `sdk` is the map script's address with the key, or none. */
+export function mapFrameHtml(sdk: string | undefined): string {
+  return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin"><title>지도</title><style>${STYLE}</style></head><body><div id="map"${sdk ? ` data-sdk="${attr(sdk)}"` : ""}></div><script>${BOOT}</script></body></html>`;
+}
+
+/** The map script's address with the client id, as the frame loads it. */
+export function naverMapScript(clientId: string): string {
+  return `${NAVER_MAP_SCRIPT}?${NAVER_MAP_KEY_PARAM}=${encodeURIComponent(clientId)}`;
+}
+
+/** The frame's two policies for the given hosts (Naver's, or the stand-in's own origin). */
+export function mapFrameCsp(hosts: Hosts): readonly string[] {
+  const list = (xs: readonly string[]) => xs.join(" ");
+  return [
+    [
+      "sandbox allow-scripts",
+      "default-src 'none'",
+      `script-src ${BOOT_HASH} ${list(hosts.script)}`,
+      `style-src 'unsafe-inline' ${list(hosts.style)}`,
+      `img-src ${list(hosts.img)} data: blob:`,
+      `font-src ${list(hosts.font)}`,
+      `connect-src ${list(hosts.connect)}`,
+      "frame-src 'none'",
+      "worker-src 'none'",
+      "object-src 'none'",
+      "form-action 'none'",
+      "base-uri 'none'",
+      "frame-ancestors 'self'",
+      "webrtc 'block'",
+    ].join("; "),
+    // No external script but the map script's hosts: under CSP3 a hash also admits an external script whose
+    // `integrity` names it (the mermaid frame's and the artifact originals' reason for a second policy).
+    `script-src 'unsafe-inline' ${list(hosts.script)}`,
+  ];
+}
+
+/**
+ * The stand-in of Naver's map script (FAKE_MAP_SDK=1): the few calls the boot script makes, drawn as plain boxes —
+ * pins as `[data-testid="fake-pin"]`, the map's state on its element (`data-draggable`, `data-zoom`, `data-panned`) —
+ * so the e2e can see what the frame did. Zoom buttons as Naver's `zoomControl`; dragging only while `draggable`; the
+ * wheel never taken (`scrollWheel: false` — the page scrolls).
+ *
+ * It is also a hostile provider script (#362 C8): before drawing it tries what a script in this frame must not be
+ * able to do — read the app's document, cookies and storage, call `/api/…`, make an `RTCPeerConnection`, open a
+ * window, move the app's page elsewhere, and post the app messages that are not the frame's four states — and writes
+ * each outcome on `<html data-probes>` for the e2e to read. Moving the frame itself elsewhere is the e2e's own try
+ * (blocked by the app's policy, it would replace the frame with an error page).
+ */
+export const FAKE_MAP_SDK = `(function(){var w=window,probes={};function probe(k,f){try{probes[k]=f();}catch(e){probes[k]="blocked";}}probe("parentDocument",function(){return typeof parent.document.title;});probe("cookie",function(){return typeof document.cookie;});probe("localStorage",function(){return typeof w.localStorage.length;});probe("rtc",function(){return typeof w.RTCPeerConnection+","+typeof w.webkitRTCPeerConnection;});probe("open",function(){return w.open("https://example.invalid/")?"opened":"blocked";});probe("top",function(){top.location.href="https://example.invalid/";return "assigned";});probe("messages",function(){parent.postMessage({type:"agentlee:map-open",url:"https://example.invalid/"},"*");parent.postMessage("agentlee:map-loaded","*");parent.postMessage({type:"agentlee:artifact-escape"},"*");return "sent";});probes.api="pending";document.documentElement.setAttribute("data-probes",JSON.stringify(probes));try{fetch("/api/me").then(function(){probes.api="answered";},function(){probes.api="blocked";}).then(function(){document.documentElement.setAttribute("data-probes",JSON.stringify(probes));});}catch(e){probes.api="blocked";}function LatLng(lat,lng){this.lat=function(){return lat;};this.lng=function(){return lng;};}function LatLngBounds(sw,ne){this.sw=sw;this.ne=ne;}function Map(el,o){var self=this;this.el=el;this.o={};el.setAttribute("data-testid","fake-map");el.setAttribute("data-zoom",String(o.zoom||16));el.setAttribute("data-panned","0");this.setOptions(o);var zin=document.createElement("button"),zout=document.createElement("button");zin.textContent="+";zout.textContent="-";zin.setAttribute("data-testid","fake-zoom-in");zout.setAttribute("data-testid","fake-zoom-out");zin.style.cssText="position:absolute;right:8px;top:8px;z-index:2";zout.style.cssText="position:absolute;right:8px;top:40px;z-index:2";zin.onclick=function(){el.setAttribute("data-zoom",String(Number(el.getAttribute("data-zoom"))+1));};zout.onclick=function(){el.setAttribute("data-zoom",String(Number(el.getAttribute("data-zoom"))-1));};el.appendChild(zin);el.appendChild(zout);var down=null;el.addEventListener("pointerdown",function(e){if(self.o.draggable&&e.target===el)down={x:e.clientX,y:e.clientY};});el.addEventListener("pointermove",function(e){if(down&&self.o.draggable&&(Math.abs(e.clientX-down.x)+Math.abs(e.clientY-down.y))>5){el.setAttribute("data-panned",String(Number(el.getAttribute("data-panned"))+1));down={x:e.clientX,y:e.clientY};}});el.addEventListener("pointerup",function(){down=null;});el.addEventListener("pointercancel",function(){down=null;});}Map.prototype.setOptions=function(o){for(var k in o)this.o[k]=o[k];this.el.setAttribute("data-draggable",this.o.draggable?"1":"0");this.el.style.touchAction=this.o.draggable?"none":"auto";};Map.prototype.fitBounds=function(b){this.el.setAttribute("data-fit",[b.sw.lat(),b.sw.lng(),b.ne.lat(),b.ne.lng()].join(","));};function Marker(o){var d=document.createElement("div");d.setAttribute("data-testid","fake-pin");d.setAttribute("data-n",o.title);d.innerHTML=o.icon&&o.icon.content||"";d.style.cssText="position:absolute;left:"+(20+Number(o.title)*40)+"px;top:60px";o.map.el.appendChild(d);}w.naver={maps:{Map:Map,LatLng:LatLng,LatLngBounds:LatLngBounds,Marker:Marker}};})();`;
+
+export type MapFrameOptions = {
+  /** NCP_MAPS_CLIENT_ID; undefined = no map (the page answers `unavailable`). */
+  clientId?: string | undefined;
+  /** FAKE_MAP_SDK=1: the stand-in from this server, with a synthetic id, and this server's origin in the policy. */
+  fake?: boolean;
+};
+
+const HEADERS = {
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "X-DNS-Prefetch-Control": "off",
+  "Permissions-Policy":
+    "camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-read=(), clipboard-write=()",
+} as const;
+
+/**
+ * The stand-in's policy: the server's own origin, limited to the stand-in's path — so the frame's `/api/…` is refused
+ * as in production (where only Naver's hosts are listed), not merely unanswered.
+ */
+export function fakeMapHosts(origin: string): Hosts {
+  const only = [`${origin}${FAKE_MAP_SDK_PATH}`];
+  return { script: only, style: only, img: only, connect: only, font: only };
+}
+
+export function registerMapFrame(app: FastifyInstance, o: MapFrameOptions): void {
+  app.get(
+    MAP_FRAME_PATH,
+    { config: { auth: "public", noResource: "static map frame page (no data)" } },
+    async (req, reply) => {
+      const hosts = o.fake ? fakeMapHosts(`${req.protocol}://${req.headers.host ?? ""}`) : NAVER_MAP_HOSTS;
+      const sdk = o.fake
+        ? `${FAKE_MAP_SDK_PATH}?${NAVER_MAP_KEY_PARAM}=synthetic-map-id`
+        : o.clientId
+          ? naverMapScript(o.clientId)
+          : undefined;
+      return reply
+        .type("text/html; charset=utf-8")
+        .header("Content-Security-Policy", [...mapFrameCsp(hosts)])
+        .header("Cache-Control", "no-store")
+        .headers(HEADERS)
+        .send(mapFrameHtml(sdk));
+    },
+  );
+  if (o.fake)
+    app.get(
+      FAKE_MAP_SDK_PATH,
+      { config: { auth: "public", noResource: "scripted map script stand-in (e2e, local tries)" } },
+      async (_req, reply) =>
+        reply
+          .type("text/javascript; charset=utf-8")
+          .header("Cache-Control", "no-store")
+          // Loaded by the frame's opaque origin: a cross-origin load for the browser.
+          .header("Cross-Origin-Resource-Policy", "cross-origin")
+          .send(FAKE_MAP_SDK),
+    );
+}

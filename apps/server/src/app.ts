@@ -165,6 +165,7 @@ import { loadOrCreateVapidKeys } from "./notifications/vapid.js";
 import { AppEvents } from "./events.js";
 import { isApiPath, isApiRequest, isArtifactPath, isPublicLinkPath, routerPath } from "./paths.js";
 import { MERMAID_FRAME_PATH, registerMermaidFrame } from "./mermaid-frame.js";
+import { FAKE_MAP_SDK_PATH, MAP_FRAME_PATH, registerMapFrame } from "./map-frame.js";
 import type { Config } from "./config.js";
 import { registerDiag, type DiagOptions } from "./diag.js";
 import { isGatePath, registerGate, type GateOptions } from "./gate.js";
@@ -1956,6 +1957,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
 
   // The diagram frame (#182): its own sandboxing CSP, no data.
   registerMermaidFrame(app);
+  // The map frame (#362): its own sandboxing CSP with Naver's map hosts only, no data — the client id from `.env`, or
+  // the scripted stand-in in the e2e run and local tries.
+  registerMapFrame(app, { clientId: config.mapsClientId, fake: config.fakeMapSdk });
 
   if (config.diagStream) registerDiag(app, opts.diag);
 
@@ -1998,7 +2002,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         isGatePath(req.url) ||
         isArtifactPath(req.url) ||
         isPublicLinkPath(req.url) ||
-        routerPath(req.url) === MERMAID_FRAME_PATH
+        routerPath(req.url) === MERMAID_FRAME_PATH ||
+        routerPath(req.url) === MAP_FRAME_PATH ||
+        routerPath(req.url) === FAKE_MAP_SDK_PATH
       )
         return next();
       for (const [k, v] of Object.entries(BASE_HEADERS)) res.setHeader(k, v);

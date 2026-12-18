@@ -26,6 +26,7 @@ import { proposalIds } from "../schedules/format.js";
 import { MemoryCard } from "../instructions/MemoryCard.js";
 import { memoryProposalIds } from "../instructions/memory-card.js";
 import { VideoCard } from "./VideoCard.js";
+import { PlaceList } from "./places/PlaceList.js";
 import { videoJobIds } from "./video-card.js";
 import { ComposeCard } from "./ComposeCard.js";
 import { composeJobIds } from "./compose-card.js";
@@ -269,8 +270,10 @@ const PartView = memo(function PartView({
           streaming={streaming}
         />
       ) : null;
+    // A place list (#362): the places by number with their links, and their pins on a map in its own frame.
     // A finance table with the chart made from the same numbers (#306): the chart above, the table one switch away.
     case "table":
+      if (part.map) return <PlaceList part={{ ...part, map: part.map }} />;
       return part.chart ? (
         <FinanceTable part={part} chart={part.chart} renderTable={(t) => <TableView t={t} />} />
       ) : (
