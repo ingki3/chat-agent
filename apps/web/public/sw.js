@@ -39,6 +39,8 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname.startsWith("/artifact/")) return;
   // The diagram frame (#182): always from the server, with its own sandboxing CSP.
   if (url.pathname === "/mermaid-frame") return;
+  // The map frame (#362) and its stand-in script: the same.
+  if (url.pathname === "/map-frame" || url.pathname.startsWith("/map-frame/")) return;
   // Pages: network first (always the latest app), the cached shell when offline.
   if (req.mode === "navigate") {
     event.respondWith(fetch(req).catch(() => caches.match("/")));
