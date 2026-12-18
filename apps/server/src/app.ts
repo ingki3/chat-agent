@@ -96,6 +96,7 @@ import {
   type OcrCapability,
 } from "./files/extract.js";
 import { FileTools } from "./files/text.js";
+import { inProcessUnzipper, sandboxedUnzipper, ZipIntake, type UnzipRunner } from "./files/zip.js";
 import { pythonRuntimeEnv, scratchpadState, type ScratchpadState } from "./python/packages.js";
 import { sandboxedPythonRunner, type PythonRunner } from "./python/runner.js";
 import { PythonScratchpad } from "./python/service.js";
@@ -521,7 +522,35 @@ export type BuildOptions = {
    * language data, `ocrCapability`) and a clock.
    */
   extract?: FileExtractsOptions & { runner?: ExtractRunner; ocr?: () => OcrCapability };
+  /** Zips (#372): a test's own unpacking runner, clock and step hook (never set by a real server). */
+  zips?: { runner?: UnzipRunner; now?: () => number; onFormatChecked?: () => void };
 };
+
+/**
+ * FAKE_EXTRACT_HOLD (the e2e run, #372 C7(b)): the extraction of a file named `hold-…` waits 30 seconds first — a
+ * long extraction in the queue — or until that file is deleted (its test is done with it: the queue goes on at once,
+ * so other specs of the run wait no longer than they must). Any other file, and every server without the switch,
+ * extracts as before.
+ */
+function heldForE2e(runner: ExtractRunner, on: boolean, stored: (fileId: string) => boolean): ExtractRunner {
+  if (!on) return runner;
+  return async (job) => {
+    if (job.file.name.startsWith("hold-"))
+      await new Promise<void>((resolve) => {
+        const end = () => {
+          clearTimeout(t);
+          clearInterval(gone);
+          resolve();
+        };
+        const t = setTimeout(end, 30_000);
+        const gone = setInterval(() => {
+          if (!stored(job.file.id)) end();
+        }, 250);
+        job.signal.addEventListener("abort", end, { once: true });
+      });
+    return runner(job);
+  };
+}
 
 /**
  * The database is DATA_DIR's own `agentlee.db`: the opened file itself, links resolved (review #102 — an
@@ -973,20 +1002,36 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       opts.db!,
       fileStore,
       opts.extract?.runner ??
-        // A test machine without `sandbox-exec` (the Linux CI's e2e), explicitly: the worker in this process.
-        // Never in production — a real server always extracts in the sandbox.
-        (extractorKind(config) === "in-process"
-          ? inProcessExtractor(ocrNow)
-          : accountOrSandboxExtractor(
-              () => workerGates.verified("extract"),
-              sandboxedExtractor(ocrNow),
-              config.dataDir,
-              ocrNow,
-              () => sameUidUse("extract"),
-            )),
+        heldForE2e(
+          // A test machine without `sandbox-exec` (the Linux CI's e2e), explicitly: the worker in this process.
+          // Never in production — a real server always extracts in the sandbox.
+          extractorKind(config) === "in-process"
+            ? inProcessExtractor(ocrNow)
+            : accountOrSandboxExtractor(
+                () => workerGates.verified("extract"),
+                sandboxedExtractor(ocrNow),
+                config.dataDir,
+                ocrNow,
+                () => sameUidUse("extract"),
+              ),
+          config.fakeExtractHold,
+          (fileId) => !!fileStore.get(fileId),
+        ),
       { log: app.log, onReplaced: () => storedRescrub.cleanup(), ...opts.extract },
     );
     app.decorate("fileExtracts", fileExtracts);
+    // Zips (#372): unpacked in the same-UID sandbox with the extractor's ZIP reader (the worker account's launcher
+    // runs fixed kinds only), their entries stored all together and then read like uploads, in zip order.
+    const zipIntake = new ZipIntake({
+      dataDir: config.dataDir,
+      store: fileStore,
+      runner:
+        opts.zips?.runner ??
+        (extractorKind(config) === "in-process" ? inProcessUnzipper() : sandboxedUnzipper()),
+      onStored: (row) => fileExtracts.enqueue(row.id),
+      ...(opts.zips?.now ? { now: opts.zips.now } : {}),
+      ...(opts.zips?.onFormatChecked ? { onFormatChecked: opts.zips.onFormatChecked } : {}),
+    });
     // A file the agent made (#340) is read like an upload once it is stored — documents, python outputs, transcripts,
     // media: one callback for every maker (`FileStore.addGenerated`).
     fileStore.onGenerated((row) => fileExtracts.enqueue(row.id));
@@ -1468,6 +1513,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         if (!youtube.sweep()) logEvent(app.log, "warn", "youtube.sweep_failed");
         if (!sweepSpeechScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
         if (!sweepWebImageScratch(config.dataDir)) logEvent(app.log, "warn", "media.sweep_failed");
+        if (!zipIntake.sweep()) logEvent(app.log, "warn", "media.sweep_failed");
         // The picture decoder's check (#307) only after its scratch folder was swept (never inside a sweep).
         void mcp.webImages?.warm();
         startSelfCheck();
@@ -1515,7 +1561,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...(opts.sse?.heartbeatMs ? { heartbeatMs: opts.sse.heartbeatMs } : {}),
       ...(opts.meetings?.recheckMs ? { recheckMs: opts.meetings.recheckMs } : {}),
     });
-    registerFileRoutes(app, app.conversations!, fileStore, fileExtracts);
+    registerFileRoutes(app, app.conversations!, fileStore, fileExtracts, zipIntake);
     // Cancel records of uploads that never came expire after 6 hours (review #102 7차): at start and every 10 min.
     app.addHook("onReady", async () => void fileStore.expireCancels());
     const expireCancels = setInterval(() => fileStore.expireCancels(), 10 * 60_000);

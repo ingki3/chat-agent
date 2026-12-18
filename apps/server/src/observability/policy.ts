@@ -310,6 +310,30 @@ export const FILE_CODES = set([
 ]);
 export const isFileCode = member(FILE_CODES);
 
+/** Zip outcomes (#372, files/routes.ts `ZIP_CODES` — a test keeps the two equal). */
+export const ZIP_CODES = set([
+  "zip_ok",
+  "file_aborted",
+  "invalid_request",
+  "file_too_large",
+  "too_many_files",
+  "file_type_unsupported",
+  "file_type_mismatch",
+  "file_empty",
+  "file_attached",
+  "upload_cancelled",
+  "too_many_cancels",
+  "zip_path",
+  "zip_encrypted",
+  "zip_unreadable",
+  "zip_too_large",
+  "zip_empty",
+  "zip_no_room",
+  "zip_timeout",
+  "zip_unavailable",
+]);
+export const isZipCode = member(ZIP_CODES);
+
 /** Extraction outcomes (#48): `extract_ok` or one of the fixed `EXTRACT_CODES`. */
 export const EXTRACT_LOG_CODES = set(["extract_ok", ...EXTRACT_CODES]);
 export const isExtractCode = member(EXTRACT_LOG_CODES);

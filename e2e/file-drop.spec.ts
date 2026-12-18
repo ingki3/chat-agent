@@ -34,8 +34,9 @@ test.use({ serviceWorkers: "block" });
 
 const COVER = "여기에 놓으면 첨부돼요";
 const NOTICE = "파일은 대화 화면에서 놓아 주세요.";
+// zip is among them since #372 (unpacked by the server).
 const UNSUPPORTED =
-  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)만 올릴 수 있어요.";
+  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.";
 const TOO_MANY =
   "한 대화의 파일은 20개까지예요(에이전트가 만든 파일 포함). 다 차면 새 대화에서 이어서 해 주세요.";
 
@@ -617,7 +618,7 @@ test("C6 — 15 files sent, 7 dropped: 5 go, 2 fail on the limit; a shared reade
   }
 });
 
-test("C14 — an unsupported file dropped: the chip names every format the app takes (one text, no zip)", async ({
+test("C14 — an unsupported file dropped: the chip names every format the app takes (one text, zip too — #372)", async ({
   page,
   baseURL,
 }) => {

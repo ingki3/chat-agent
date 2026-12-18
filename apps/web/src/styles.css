@@ -639,6 +639,39 @@ h2 {
   padding: 0 4px;
   min-height: 0;
 }
+/* What a zip left out (#372 C8): below the chips, each entry by name with its reason, until a send or closed. */
+.zip-notes {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 6px;
+}
+.zip-note {
+  position: relative;
+  padding: 6px 30px 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.zip-note p,
+.zip-note ul {
+  margin: 0;
+}
+.zip-note ul {
+  padding-left: 18px;
+}
+.zip-note .zip-note-head {
+  color: var(--fg);
+}
+.zip-note button {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 0 4px;
+  min-height: 0;
+}
 /* Files dragged over a screen (#361): one cover over everything while the drag lasts — above the drawer (40) and the
    diagram zoom (60) — with the note where a composer takes the drop, invisible elsewhere (it still takes the drop,
    over frames too). Its children never take events: the cover is the drag's one target once it is drawn. */

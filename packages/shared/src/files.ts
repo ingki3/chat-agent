@@ -20,7 +20,8 @@ export const FILE_LIMITS = {
 /**
  * The supported formats (FR-4.2): PDF, HWP/HWPX, DOCX, XLSX/CSV, PPTX, TXT/MD, PNG/JPG/WebP images and — for
  * `audio_transcribe` (#173) — M4A/MP3/WAV audio and MP4 video (no text is extracted from those). Nothing else is
- * accepted — in particular no SVG, HTML or XML (active content), no archives and no executables. `exts` are the
+ * stored — in particular no SVG, HTML or XML (active content), no archives and no executables. A zip (#372) is not a
+ * kind either: its own route unpacks it and stores the entries of these kinds (`ZIP_ERRORS`). `exts` are the
  * extensions a name may end with; `mediaType` is what the server answers with (never the browser's guess).
  */
 export const FILE_KINDS = {
@@ -60,10 +61,14 @@ export const FileKind = z.enum(
 );
 export type FileKind = z.infer<typeof FileKind>;
 
-/** `accept` for the file picker: every allowed extension. */
-export const FILE_ACCEPT = Object.values(FILE_KINDS)
-  .flatMap((k) => k.exts.map((e) => `.${e}`))
-  .join(",");
+/** `accept` for the file picker: every allowed extension, and zips (#372 — unpacked by the server). */
+export const FILE_ACCEPT = [
+  ...Object.values(FILE_KINDS).flatMap((k) => k.exts.map((e) => `.${e}`)),
+  ".zip",
+].join(",");
+
+/** A zip by its name (#372): sent to `POST /api/conversations/:id/zips`, never stored as a file of its own. */
+export const isZipName = (name: string) => fileExtension(name) === "zip";
 
 /** Lower-cased extension of a name (after the last dot), or "" when it has none. */
 export function fileExtension(name: string): string {
@@ -97,6 +102,38 @@ export const FILE_ERRORS = [
 ] as const;
 export type FileError = (typeof FILE_ERRORS)[number];
 
+/**
+ * A zip refused whole (#372 C9·C11, `{ error }` of `POST /api/conversations/:id/zips`): 422 — a name that leaves the
+ * archive (`zip_path`), an encrypted entry, any other problem of its structure — ZIP64, split or spanned, another
+ * method, a duplicate path, a CRC or directory that does not match: one reason, `zip_unreadable` (spec v3, W7) —, past a
+ * size, ratio or count limit (`zip_too_large`), nothing to take
+ * (`zip_empty`, with `skipped`), unpacking past its time (`zip_timeout`); 409 `zip_no_room` with `remaining` (places
+ * left) and `entries` (files it holds); 503 `zip_unavailable` when the server could not unpack it at all (no sandbox,
+ * a run that failed — nothing about the zip). The upload codes (`FILE_ERRORS`) apply to the zip file itself.
+ */
+export const ZIP_ERRORS = [
+  "zip_path",
+  "zip_encrypted",
+  "zip_unreadable",
+  "zip_too_large",
+  "zip_empty",
+  "zip_no_room",
+  "zip_timeout",
+  "zip_unavailable",
+] as const;
+export type ZipError = (typeof ZIP_ERRORS)[number];
+
+/**
+ * Why an entry of a zip was left out (#372 C8), said next to its name: not a supported format, empty, its content is
+ * not what its extension says, a zip inside the zip (one level only), over the file size limit. Entries the OS adds
+ * (`__MACOSX/`, `._*`, `.DS_Store`, `Thumbs.db`) and folder entries are left out without a word.
+ */
+export const ZIP_SKIP_REASONS = ["unsupported", "empty", "mismatch", "nested", "too_large"] as const;
+export type ZipSkipReason = (typeof ZIP_SKIP_REASONS)[number];
+/** An entry left out: its name as the server shows names (cleaned, known secrets masked) and why. */
+export const ZipSkipped = z.object({ name: z.string(), reason: z.enum(ZIP_SKIP_REASONS) });
+export type ZipSkipped = z.infer<typeof ZipSkipped>;
+
 /** Header that carries the file name of an upload, percent-encoded UTF-8 (the body is the raw bytes). */
 export const FILE_NAME_HEADER = "x-file-name";
 /**
@@ -122,4 +159,7 @@ export const UploadedFile = z.object({
 });
 export type UploadedFile = z.infer<typeof UploadedFile>;
 export const FileListResponse = z.object({ items: z.array(UploadedFile) });
+/** A zip unpacked and taken (#372, 201): the files made from its entries in zip order, and the entries left out. */
+export const ZipUploadResponse = z.object({ files: z.array(UploadedFile), skipped: z.array(ZipSkipped) });
+export type ZipUploadResponse = z.infer<typeof ZipUploadResponse>;
 export type FileListResponse = z.infer<typeof FileListResponse>;
