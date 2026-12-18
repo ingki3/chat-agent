@@ -141,6 +141,9 @@ import {
   type MeetingSourceLang,
   type MeetingTargetLang,
   UploadPieceResponse,
+  ZipSkipped,
+  ZipUploadResponse,
+  type ZipSkipReason,
 } from "@agentlee/shared";
 import { noteResponseBuild, type BuildVerdict } from "./build-version.js";
 
@@ -876,10 +879,19 @@ export const TOO_MANY_FILES_TEXT = `한 대화의 파일은 ${FILE_LIMITS.perCon
 /**
  * The formats a file may be (#361 C14, FR-4.2), said the same way in both places — the composer's check before an
  * upload and the server's refusal (`file_type_unsupported`). Representative names: 한글 = HWP·HWPX, 텍스트 = TXT·MD,
- * 영상 = MP4·MOV (`FILE_KINDS`; a test keeps every kind named).
+ * 영상 = MP4·MOV (`FILE_KINDS`; a test keeps every kind named), and zip — unpacked into those (#372 C12).
  */
 export const UNSUPPORTED_TYPE_TEXT =
-  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)만 올릴 수 있어요.";
+  "지원하지 않는 형식이에요. PDF·한글·Word·Excel·CSV·PowerPoint·텍스트·PNG·JPG·WebP·음성(M4A·MP3·WAV)·영상(MP4·MOV)·zip만 올릴 수 있어요.";
+
+/** Why a zip's entry was left out (#372 C8), next to its name in the composer's notice. */
+export const ZIP_SKIP_TEXT: Record<ZipSkipReason, string> = {
+  unsupported: "지원하지 않는 형식",
+  empty: "빈 파일",
+  mismatch: "내용이 확장자와 다름",
+  nested: "압축 안의 압축은 풀지 않아요",
+  too_large: "50MB 넘음",
+};
 
 const MESSAGES: Record<string, string> = {
   invalid_share_target: "가족 계정에게만 공유할 수 있어요.",
@@ -924,6 +936,16 @@ const MESSAGES: Record<string, string> = {
   file_too_large: "파일이 너무 커요. 한 파일에 50MB까지 올릴 수 있어요.",
   too_many_files: TOO_MANY_FILES_TEXT,
   file_type_unsupported: UNSUPPORTED_TYPE_TEXT,
+  // Zips (#372 C9·C11): a zip refused whole.
+  zip_path: "zip 안 파일 이름에 허용되지 않는 경로가 있어요",
+  zip_encrypted: "암호가 걸린 zip은 받을 수 없어요",
+  zip_unsupported: "지원하지 않는 zip 형식이에요",
+  zip_damaged: "손상된 zip이에요",
+  zip_too_large: "너무 크거나 복잡한 zip이에요",
+  zip_empty: "zip에 받을 수 있는 파일이 없어요",
+  zip_no_room: "자리가 모자라요. 새 대화에서 이어서 해 주세요.",
+  zip_timeout: "시간이 너무 걸려 zip을 풀지 못했어요",
+  zip_unavailable: "지금은 zip을 풀 수 없어요. 잠시 뒤에 다시 놓아 주세요.",
   file_type_mismatch: "파일 내용이 확장자와 달라요. 원래 형식 그대로 올려 주세요.",
   file_empty: "빈 파일이에요.",
   file_attached: "이미 보낸 파일은 지울 수 없어요.",
@@ -990,6 +1012,23 @@ export function errorText(e: unknown): string {
   return MESSAGES[code] ?? CLIENT_MESSAGES[code] ?? `오류가 났어요 (${code})`;
 }
 
+/** A zip's refusal said with what its answer carries (#372 C11(a)): the places left and the files it holds. */
+export function zipRefusalText(e: unknown): string {
+  if (e instanceof ApiError && e.code === "zip_no_room") {
+    const b = e.body as { remaining?: unknown; entries?: unknown } | undefined;
+    if (Number.isInteger(b?.remaining) && Number.isInteger(b?.entries))
+      return `자리가 모자라요 — 남은 자리 ${String(b!.remaining)}개, zip 안 파일 ${String(b!.entries)}개. 새 대화에서 이어서 해 주세요.`;
+  }
+  return errorText(e);
+}
+
+/** The entries a refused zip left out, with why (`zip_empty`'s answer, #372 C9); none for any other answer. */
+export function zipSkippedOf(e: unknown): ZipSkipped[] {
+  if (!(e instanceof ApiError) || e.code !== "zip_empty") return [];
+  const parsed = ZipSkipped.array().safeParse((e.body as { skipped?: unknown } | undefined)?.skipped);
+  return parsed.success ? parsed.data : [];
+}
+
 /** Uploads (#22): one file per request, the raw bytes as the body and the name in a header. */
 export const files = {
   /** `uploadId`: the client's id for this upload (a fresh UUID), so it can be cancelled before it is known. */
@@ -997,6 +1036,18 @@ export const files = {
     read(
       UploadedFile,
       await ask("POST", `/api/conversations/${enc(conversationId)}/files`, file, {
+        [FILE_NAME_HEADER]: encodeURIComponent(file.name),
+        [UPLOAD_ID_HEADER]: uploadId,
+      }),
+    ),
+  /**
+   * A zip (#372): the server unpacks it and stores its entries as files of the conversation (all or none), in one
+   * request; cancelled like an upload, by `uploadId`.
+   */
+  uploadZip: async (conversationId: string, file: File, uploadId: string) =>
+    read(
+      ZipUploadResponse,
+      await ask("POST", `/api/conversations/${enc(conversationId)}/zips`, file, {
         [FILE_NAME_HEADER]: encodeURIComponent(file.name),
         [UPLOAD_ID_HEADER]: uploadId,
       }),

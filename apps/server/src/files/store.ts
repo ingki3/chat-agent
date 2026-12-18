@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, like, or } from "drizzle-orm";
 import { FILE_KINDS, FILE_LIMITS, type FileKind, type UploadedFile } from "@agentlee/shared";
 import type { FileWriteLock } from "../backup/lock.js";
 import type { ConversationStore } from "../conversations/store.js";
@@ -59,7 +59,8 @@ export class FileAddCancelledError extends Error {
 }
 
 export class FileLimitError extends Error {
-  constructor() {
+  /** `remaining`: the places left when several files were refused together (#372, `addAll`). */
+  constructor(readonly remaining?: number) {
     super("too_many_files");
     this.name = "FileLimitError";
   }
@@ -146,6 +147,8 @@ export type FileStoreOptions = {
   now?: () => number;
   /** Tests: runs once the upload is checked, right before its row and file are committed. */
   beforeCommit?: () => Promise<void>;
+  /** Tests only (#372): a zip's store fails at this step — moving entry `index` in, or the commit. */
+  zipFault?: (step: "move" | "commit", index: number) => void;
 };
 
 /**
@@ -351,6 +354,82 @@ export class FileStore {
   tempFile(): string {
     fs.mkdirSync(this.paths.uploadsTmp, { recursive: true, mode: 0o700 });
     return path.join(this.paths.uploadsTmp, `${crypto.randomUUID()}.part`);
+  }
+
+  /**
+   * The entries of one zip (#372), stored together or not at all: every checked entry (`tmp`, in the zip's working
+   * folder) moved into the store and its row added in one synchronous database transaction — the places counted and
+   * the rows inserted with nothing else in between — or, when the conversation has fewer places left than entries,
+   * none (`FileLimitError` with the places left). Refused as cancelled (`UploadCancelledError`) when the zip's
+   * upload was cancelled meanwhile. Each row's upload id is `<the zip's upload id>:<n>` (the index is unique per
+   * user), and its `createdAt` the zip's time plus its place, so the list keeps the zip's order. A failure on the way
+   * — a move, the commit — takes every moved file out again.
+   */
+  async addAll(input: {
+    userId: string;
+    conversationId: string;
+    uploadId: string;
+    createdAt: number;
+    entries: readonly { name: string; kind: FileKind; bytes: number; sha256: string; tmp: string }[];
+  }): Promise<FileRow[]> {
+    await this.opts.beforeCommit?.();
+    const rows: FileRow[] = input.entries.map((e, k) => ({
+      id: crypto.randomUUID(),
+      userId: input.userId,
+      conversationId: input.conversationId,
+      messageId: null,
+      uploadId: `${input.uploadId}:${k}`,
+      // Known secrets never reach a stored row (the names come masked; masked again here, as for an upload).
+      name: scrubKnown(e.name) || "file",
+      kind: e.kind,
+      mediaType: FILE_KINDS[e.kind].mediaType,
+      bytes: e.bytes,
+      sha256: e.sha256,
+      createdAt: input.createdAt + k,
+    }));
+    return this.lock.write(() => {
+      if (this.takeCancel(input.userId, input.uploadId)) throw new UploadCancelledError();
+      const left = FILE_LIMITS.perConversation - this.placesTaken(input.conversationId);
+      if (rows.length > left) throw new FileLimitError(Math.max(0, left));
+      const dir = this.storeDir(input.userId, input.conversationId, true);
+      if (!dir) throw new StoreLinkError();
+      const moved: FileRow[] = [];
+      try {
+        for (const [k, row] of rows.entries()) {
+          this.opts.zipFault?.("move", k);
+          fs.renameSync(input.entries[k]!.tmp, path.join(dir, row.id));
+          moved.push(row);
+        }
+        const insert = this.db.$client.prepare(
+          `INSERT INTO files (id, user_id, conversation_id, message_id, upload_id, name, kind, media_type, bytes,
+             sha256, created_at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        this.db.$client.transaction(() => {
+          // Counted again inside the transaction that adds them: no other write runs in between.
+          const free = FILE_LIMITS.perConversation - this.placesTaken(input.conversationId);
+          if (rows.length > free) throw new FileLimitError(Math.max(0, free));
+          for (const row of rows)
+            insert.run(
+              row.id,
+              row.userId,
+              row.conversationId,
+              row.uploadId,
+              row.name,
+              row.kind,
+              row.mediaType,
+              row.bytes,
+              row.sha256,
+              row.createdAt,
+            );
+          this.opts.zipFault?.("commit", rows.length);
+        })();
+      } catch (e) {
+        for (const row of moved) this.unlinkAndPrune(row);
+        throw e;
+      }
+      return rows;
+    });
   }
 
   /**
@@ -733,18 +812,25 @@ export class FileStore {
   async cancelUpload(userId: string, uploadId: string): Promise<"cancelled" | "attached" | "too_many"> {
     return this.lock.write(() => {
       const t = this.now();
-      // Keyed by the unique (user_id, upload_id) index.
-      const row = this.db
+      // Keyed by the unique (user_id, upload_id) index: the upload's file, or a zip's files (`<id>:<n>`, #372).
+      const rows = this.db
         .select()
         .from(files)
-        .where(and(eq(files.userId, userId), eq(files.uploadId, uploadId)))
-        .get();
-      if (row?.messageId) return "attached";
-      if (row) {
+        .where(
+          and(
+            eq(files.userId, userId),
+            or(eq(files.uploadId, uploadId), like(files.uploadId, `${uploadId}:%`)),
+          ),
+        )
+        .all();
+      if (rows.some((r) => r.messageId)) return "attached";
+      if (rows.length) {
         // Stored and unsent: resolved now — no record is kept (and none is left behind).
-        this.db.$client.prepare(CANCEL_SQL.drop).run(userId, uploadId);
-        this.db.delete(files).where(eq(files.id, row.id)).run();
-        this.unlinkAndPrune(row);
+        this.db.$client.transaction(() => {
+          this.db.$client.prepare(CANCEL_SQL.drop).run(userId, uploadId);
+          for (const row of rows) this.db.delete(files).where(eq(files.id, row.id)).run();
+        })();
+        for (const row of rows) this.unlinkAndPrune(row);
         return "cancelled";
       }
       // Not arrived (or still coming in): kept on record, also across a restart, until it comes or expires.

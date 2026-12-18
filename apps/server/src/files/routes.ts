@@ -7,14 +7,18 @@ import {
   FILE_LIMITS,
   FILE_NAME_HEADER,
   UPLOAD_ID_HEADER,
+  ZIP_ERRORS,
   fileKindOf,
   FileLocator,
+  isZipName,
   parseLocParam,
   type FileError,
   type FileKind,
   type FileListResponse,
   type FileTextResponse,
   type FileViewResponse,
+  type ZipError,
+  type ZipUploadResponse,
 } from "@agentlee/shared";
 import { attachment } from "../artifacts/serve.js";
 import { RAW_HEADERS } from "../artifacts/routes.js";
@@ -27,6 +31,7 @@ import { resolveTarget, VIEW_LIMIT, VIEW_MAX, viewSegment, viewWindow } from "./
 import { scrubKnownDeep } from "../secrets/known.js";
 import { sharedWith, viewOf } from "../shares/projection.js";
 import { FileLimitError, toUploadedFile, UPLOAD_ID, UploadCancelledError, type FileStore } from "./store.js";
+import type { ZipIntake } from "./zip.js";
 
 /** Resource kind of one uploaded file: its uploader, and shared viewers whose projection holds it (#29). */
 export const FILE_KIND = "file";
@@ -35,6 +40,14 @@ export const CONVERSATION_FILES_KIND = "conversation-files";
 
 /** Outcome codes of an upload, logged as `fileCode` (observability/policy.ts keeps the same list). */
 export const FILE_CODES = ["file_ok", "file_aborted", "invalid_request", ...FILE_ERRORS] as const;
+/** Outcome codes of a zip (#372), logged as `zipCode` (observability/policy.ts keeps the same list). */
+export const ZIP_CODES = [
+  "zip_ok",
+  "file_aborted",
+  "invalid_request",
+  ...FILE_ERRORS,
+  ...ZIP_ERRORS,
+] as const;
 
 /**
  * Kinds a browser may show in the page (`?inline=1`): raster images (PNG, JPG, WebP) and audio (M4A, MP3, WAV —
@@ -102,6 +115,31 @@ const ERROR_STATUS: Record<FileError | "invalid_request", number> = {
   too_many_cancels: 429,
   invalid_request: 400,
 };
+
+const ZIP_STATUS: Record<ZipError, number> = {
+  zip_path: 422,
+  zip_encrypted: 422,
+  zip_unsupported: 422,
+  zip_damaged: 422,
+  zip_too_large: 422,
+  zip_empty: 422,
+  zip_no_room: 409,
+  zip_timeout: 422,
+  zip_unavailable: 503,
+};
+
+/** A ZIP file's first bytes: a local file header, or the end record of an empty archive. */
+const ZIP_HEADS = [Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from([0x50, 0x4b, 0x05, 0x06])];
+function startsAsZip(file: string): boolean {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const head = Buffer.alloc(4);
+    const n = fs.readSync(fd, head, 0, 4, 0);
+    return n === 4 && ZIP_HEADS.some((h) => h.equals(head));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 type Received = { bytes: number; sha256: string } | "too_large" | "aborted";
 
@@ -207,6 +245,7 @@ export function registerFileRoutes(
   conversations: ConversationStore,
   store: FileStore,
   extracts?: FileExtracts,
+  zips?: ZipIntake,
 ): void {
   app.resources.register(FILE_KIND, (id) => {
     const f = store.get(id);
@@ -328,6 +367,98 @@ export function registerFileRoutes(
               return reply.code(404).header("Cache-Control", "no-store").send({ error: "not_found" });
             throw e;
           }
+        } finally {
+          fs.rmSync(tmp, { force: true });
+        }
+      },
+    );
+
+    // A zip (#372): received like an upload (the same checks of the zip file itself), then unpacked by `ZipIntake`
+    // — its entries become the conversation's files, all of them or none. 201 `ZipUploadResponse`.
+    scope.post<{ Params: { id: string } }>(
+      "/api/conversations/:id/zips",
+      { config: { resource: { kind: "conversation", action: "write" } } },
+      async (req, reply) => {
+        const userId = req.ctx.user!.id;
+        const conversationId = req.params.id;
+        // Fixed codes and counts only (#372): never a name, a size or a time of the zip or its entries.
+        const done = (zipCode: (typeof ZIP_CODES)[number], counts?: { received: number; skipped: number }) =>
+          logEvent(req.log, zipCode === "zip_ok" ? "info" : "warn", "file.zip", { zipCode, ...counts });
+        const refuse = (
+          error: ZipError | FileError | "invalid_request",
+          extra: Record<string, unknown> = {},
+          close = false,
+        ) => {
+          done(error);
+          const status = (ZIP_STATUS as Record<string, number>)[error] ?? ERROR_STATUS[error as FileError];
+          reply.code(status).header("Cache-Control", "no-store");
+          if (close) reply.header("Connection", "close");
+          return reply.send({ error, ...extra });
+        };
+        if (!zips) return refuse("zip_unavailable");
+        const type = String(req.headers["content-type"] ?? "")
+          .split(";")[0]!
+          .trim()
+          .toLowerCase();
+        if (type !== "application/octet-stream") return refuse("invalid_request", {}, true);
+        const name = decodeName(req.headers[FILE_NAME_HEADER]);
+        if (!name) return refuse("invalid_request", {}, true);
+        const uploadId = String(req.headers[UPLOAD_ID_HEADER] ?? "");
+        if (!UPLOAD_ID.test(uploadId)) return refuse("invalid_request", {}, true);
+        if (store.takeCancel(userId, uploadId)) return refuse("upload_cancelled", {}, true);
+        if (!isZipName(name)) return refuse("file_type_unsupported", {}, true);
+        const declared = Number(req.headers["content-length"] ?? NaN);
+        if (Number.isFinite(declared) && declared > FILE_LIMITS.bytes)
+          return refuse("file_too_large", {}, true);
+        // At least one place for it (the entries' count is known only once it is open: checked again then).
+        if (store.placesTaken(conversationId) >= FILE_LIMITS.perConversation)
+          return refuse("too_many_files", {}, true);
+        const body = req.body as Readable | undefined;
+        if (!body || typeof body.on !== "function") return refuse("file_empty");
+
+        const tmp = store.tempFile();
+        try {
+          const got = await receive(body, tmp, FILE_LIMITS.bytes);
+          if (got === "too_large") return refuse("file_too_large", {}, true);
+          if (got === "aborted") {
+            done("file_aborted");
+            return fail(reply, "invalid_request", true);
+          }
+          if (got.bytes === 0) return refuse("file_empty");
+          if (!startsAsZip(tmp)) return refuse("file_type_mismatch");
+          let r;
+          try {
+            r = await zips.take({
+              userId,
+              conversationId,
+              uploadId,
+              zip: tmp,
+              bytes: got.bytes,
+              receivedAt: Date.now(),
+            });
+          } catch (e) {
+            // As for an upload: the same upload id twice (unique per user) is a client error; the conversation went
+            // while the zip was coming in or being unpacked (its foreign key). Nothing of the zip was stored.
+            if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE")
+              return refuse("invalid_request");
+            if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_FOREIGNKEY") {
+              done("invalid_request");
+              return reply.code(404).header("Cache-Control", "no-store").send({ error: "not_found" });
+            }
+            throw e;
+          }
+          if (!r.ok) {
+            const extra = {
+              ...(r.skipped ? { skipped: r.skipped } : {}),
+              ...(r.error === "zip_no_room" ? { remaining: r.remaining, entries: r.entries } : {}),
+            };
+            return refuse(r.error, extra);
+          }
+          done("zip_ok", { received: r.files.length, skipped: r.skipped.length });
+          return reply
+            .code(201)
+            .header("Cache-Control", "no-store")
+            .send({ files: r.files.map(toUploadedFile), skipped: r.skipped } satisfies ZipUploadResponse);
         } finally {
           fs.rmSync(tmp, { force: true });
         }
