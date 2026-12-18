@@ -118,3 +118,34 @@ test("owner makes a link in the dialog; a logged-out visitor opens it; its scrip
   await expect(visitor.getByRole("alert")).toContainText("링크를 열 수 없어요");
   await stranger.close();
 });
+
+test("C11 (#362): addresses, coordinates and map links warn before publishing — not a block", async ({
+  page,
+  baseURL,
+}) => {
+  await useAccount(page, MOM);
+  const tag = crypto.randomUUID().slice(0, 8);
+  const conv = await newConversation(page.request, baseURL!, `위치 ${tag}`);
+  // A road address and a lot address, a coordinate pair, two map links of one host and that company's home page.
+  const content = [
+    `<h1>위치 ${tag}</h1>`,
+    "<p>도로명: 서울특별시 중구 합성대로 110</p>",
+    "<p>지번: 서울특별시 중구 예시동 2-2</p>",
+    "<p>좌표: 37.5547, 126.9707</p>",
+    '<p><a href="https://map.naver.com/p/search/a">지도 1</a> <a href="https://map.naver.com/p/search/b">지도 2</a></p>',
+    '<p><a href="https://www.naver.com/">홈</a></p>',
+  ].join("\n");
+  await runCommand(page.request, baseURL!, conv.id, `/artifact html 위치 ${tag}\n${content}`);
+  const list = (await (await page.request.get(`/api/conversations/${conv.id}/artifacts`)).json()) as {
+    items: { id: string }[];
+  };
+  await page.goto(`/a/${list.items[0]!.id}`);
+  await page.getByTestId("public-link-open").click();
+  const dialog = page.getByTestId("public-link-dialog");
+  await expect(dialog.getByTestId("public-link-warn")).toHaveText(
+    "위치 정보가 보여요: 주소 2개, 좌표 1개, 지도 링크 2개. 공개해도 되는지 확인하세요.",
+  );
+  await expect(dialog.getByTestId("public-link-block")).toHaveCount(0);
+  // A warning, not a block: the link can be made.
+  await expect(dialog.getByTestId("public-link-create")).toBeEnabled();
+});

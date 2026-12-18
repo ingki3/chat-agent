@@ -32,6 +32,15 @@ export function checkNotices(c: PublicLinkCheck): { level: "block" | "warn" | "i
     .join(", ");
   if (personal)
     out.push({ level: "warn", text: `개인 정보가 보여요: ${personal}. 공개해도 되는지 확인하세요.` });
+  // #362: where something is — addresses, coordinates, map links.
+  const place = [
+    c.addresses ? `주소 ${c.addresses}개` : "",
+    c.coordinates ? `좌표 ${c.coordinates}개` : "",
+    c.mapLinks ? `지도 링크 ${c.mapLinks}개` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  if (place) out.push({ level: "warn", text: `위치 정보가 보여요: ${place}. 공개해도 되는지 확인하세요.` });
   if (c.externalHosts.length)
     out.push({
       level: "info",

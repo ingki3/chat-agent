@@ -44,6 +44,10 @@ export const PublicLinkCheck = z.object({
   /** The first 100, sorted; `externalHostsMore` counts the rest. */
   externalHosts: z.array(z.string()),
   externalHostsMore: z.number().int().nonnegative(),
+  /** Korean addresses, coordinate pairs and map links it shows (#362) — left out when none. A warning, not a block. */
+  addresses: z.number().int().positive().optional(),
+  coordinates: z.number().int().positive().optional(),
+  mapLinks: z.number().int().positive().optional(),
 });
 export type PublicLinkCheck = z.infer<typeof PublicLinkCheck>;
 
