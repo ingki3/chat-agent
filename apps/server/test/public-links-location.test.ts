@@ -38,6 +38,25 @@ describe("map links: each link on its own, by its host and path", () => {
   });
 });
 
+describe("Google's /maps: wherever the address ends in its text (#362 round 1)", () => {
+  it.each([
+    ['<a href="https://www.google.com/maps">지도</a>', 1], // an attribute's quote
+    ["<a href='https://www.google.com/maps'>지도</a>", 1],
+    ["[지도](https://www.google.com/maps)", 1], // Markdown's closing bracket
+    ["https://www.google.com/maps https://www.google.com/maps", 2], // two, joined by a space
+    ["https://www.google.com/maps\nhttps://goo.gl/maps", 2],
+    ["지도: https://www.google.com/maps. 다음 문장", 1], // a sentence's full stop
+    ["https://www.google.com/maps?q=1", 1],
+    ["https://www.google.com/maps#x", 1],
+    ["https://www.google.com/maps/", 1],
+    ["https://www.google.com/mapsx", 0], // another segment
+    ["https://www.google.com/maps-old", 0],
+    ["https://www.google.com/maps.json", 0],
+  ] as const)("%s → %d", (text, n) => {
+    expect(countMapLinks(text)).toBe(n);
+  });
+});
+
 describe("addresses: road names with a building number, lots with a hyphenated number or 번지", () => {
   it.each([
     ["서울특별시 중구 합성대로 110", 1],

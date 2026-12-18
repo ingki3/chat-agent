@@ -3,7 +3,9 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   cleanPlaceText,
+  hasMask,
   inKorea,
+  oneMask,
   PLACE_LIMITS,
   placeQuery,
   WEB_IMAGE_LIMITS,
@@ -96,8 +98,16 @@ export type SkillSpec = SkillInfo & {
 };
 
 /** What `SkillSpec.placeList` makes of a place search's output (#362). */
+/**
+ * A place search's output as the server takes it (#362): the checked places, none, a failure's code — or `masked`: a
+ * mask (the registry's or the runner's own) sits where a coordinate was, so the list is shown only as the mask, the
+ * same as storage does with a part whose shape a mask changed (C15).
+ */
 export type PlaceListResult =
-  { kind: "places"; places: CheckedPlace[] } | { kind: "empty" } | { kind: "error"; code: string };
+  | { kind: "places"; places: CheckedPlace[] }
+  | { kind: "empty" }
+  | { kind: "masked" }
+  | { kind: "error"; code: string };
 
 /**
  * One image search result (#307): its item, its index in the output's `images`, the picture's address and its
@@ -643,20 +653,33 @@ export function placeListOf(output: unknown): PlaceListResult {
   const o = output as Record<string, unknown>;
   if (o.ok !== true) return { kind: "error", code: placeError(o) };
   if (!Array.isArray(o.places)) return { kind: "error", code: "place_bad_response" };
+  // A coordinate the runner masked (a number that was a secret's text): the whole list is the mask (C15).
+  const maskedAt = (v: unknown) => typeof v === "string" && hasMask(v);
+  if (
+    o.places.some(
+      (item: unknown) =>
+        !!item &&
+        typeof item === "object" &&
+        (maskedAt((item as Record<string, unknown>).lat) || maskedAt((item as Record<string, unknown>).lng)),
+    )
+  )
+    return { kind: "masked" };
+  // A provider string as the screen shows it: one mask marker (the runner's own is shown as the registry's).
+  const plain = (v: unknown, max: number) => cleanPlaceText(typeof v === "string" ? oneMask(v) : v, max);
   const places = o.places
     .flatMap((item: unknown): CheckedPlace[] => {
       if (!item || typeof item !== "object" || Array.isArray(item)) return [];
       const x = item as Record<string, unknown>;
-      const name = cleanPlaceText(x.name, PLACE_LIMITS.name);
-      const address = cleanPlaceText(x.address, PLACE_LIMITS.address);
-      const roadAddress = cleanPlaceText(x.roadAddress, PLACE_LIMITS.address);
+      const name = plain(x.name, PLACE_LIMITS.name);
+      const address = plain(x.address, PLACE_LIMITS.address);
+      const roadAddress = plain(x.roadAddress, PLACE_LIMITS.address);
       // Nothing to show or search for: not listed (#362 보충 ②).
       if (!name && !address && !roadAddress) return [];
       const at = inKorea(x.lat, x.lng);
       return [
         {
           name,
-          category: cleanPlaceText(x.category, PLACE_LIMITS.category),
+          category: plain(x.category, PLACE_LIMITS.category),
           address,
           roadAddress,
           lat: at ? (x.lat as number) : null,
@@ -680,11 +703,11 @@ export const MAP_PLACES_SKILL: SkillSpec = {
   name: "map-places-skill",
   description: MAP_PLACES_DESCRIPTION,
   input: {
+    // Any string here: the rules are `args`' (spaces folded first, then 1–100 characters, no control or format
+    // character, `SAFE_TEXT`) — a refusal is then `skill_bad_input` like every other, never the protocol's own
+    // invalid-arguments error (#362 C9).
     query: z
       .string()
-      .min(1)
-      .max(300)
-      .regex(SAFE_TEXT)
       .describe(
         `What and where, in the user's words (e.g. 서울역 근처 카페). 1–${PLACE_LIMITS.query} characters.`,
       ),
@@ -705,7 +728,7 @@ export const MAP_PLACES_SKILL: SkillSpec = {
   files: ["scripts/map_places.py"],
   args: (i) => {
     const query = placeQuery(i.query);
-    if (!query) return undefined;
+    if (!query || !SAFE_TEXT.test(query)) return undefined;
     return [
       "search",
       `--query=${query}`,
@@ -808,7 +831,8 @@ export const SKILL_CATALOGUE: readonly CatalogueEntry[] = [
   // Not in PRD §7: the user's skill (#191). youtube_audio_fetch: a server tool — pinned yt-dlp + deno behind an egress
   // proxy for YouTube's hosts only, the audio saved as a conversation file for audio_transcribe. Youth: off by default.
   entry("youtube-audio-download", "tools", { issue: "#191", youthHidden: true }),
-  // Not in PRD §7: added on request (#362). Naver Developers search keys in `.env`; a general skill (youth: on).
+  // Added to PRD §7 by #362 (the user's request, 2026-12-14). Naver Developers search keys in `.env`; a general skill
+  // (youth: on).
   entry("map-places-skill", "implemented", { secrets: ["NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET"] }),
 ];
 

@@ -1,7 +1,7 @@
 import { placeQuery } from "@agentlee/shared";
 import { MAP_PLACES_SKILL, type BundledSkill, type SkillSpec } from "@agentlee/mcp-tools/skills";
 import type { SkillResult } from "@agentlee/mcp-tools";
-import type { SkillRunner } from "../mcp/service.js";
+import { maskSkillOutput, type SkillRunner } from "../mcp/service.js";
 
 /**
  * SYNTHETIC place searches for the FakeRuntime mode and tests (#362) — never Naver. The scripted `map-places-skill`
@@ -123,9 +123,9 @@ export function fixturePlacesSkill(): { skill: BundledSkill; run: SkillRunner } 
     dir: "/fixture/map-places-skill",
     entry: "/fixture/map-places-skill/none",
   };
-  const run: SkillRunner = async (_skill, input): Promise<SkillResult> => ({
-    ok: true,
-    output: structuredClone(fixturePlaceOutput(placeQuery(input.query) ?? "")),
-  });
+  // Through the runner's own masking order (`maskSkillOutput`) as the document the skill would print — no secret of
+  // its own here, every secret the server knows masked as for a real run.
+  const run: SkillRunner = async (_skill, input): Promise<SkillResult> =>
+    maskSkillOutput(JSON.stringify(fixturePlaceOutput(placeQuery(input.query) ?? "")), []);
   return { skill, run };
 }

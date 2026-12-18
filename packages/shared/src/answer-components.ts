@@ -65,7 +65,8 @@ export const MAP_COMPONENT: AnswerComponent = {
       { file: "apps/server/test/places.test.ts", test: "refused search words never reach the skill" },
       { file: "apps/server/test/places.test.ts", test: "who gets it (C10)" },
       { file: "apps/server/test/places-runs.test.ts", test: "stored and streamed: text cells masked" },
-      { file: "apps/server/test/places-runs.test.ts", test: "a masked coordinate changes the structure" },
+      { file: "apps/server/test/places-runs.test.ts", test: "C15: a coordinate the runner masked" },
+      { file: "apps/server/test/places.test.ts", test: "C10 calls" },
       { file: "e2e/places.spec.ts", test: "C4 (a)(b)(c)(e)" },
       { file: "e2e/places.spec.ts", test: "C4 (d)(f)" },
       { file: "apps/web/test/map-frame.test.ts", test: "a late success changes nothing" },
@@ -86,10 +87,12 @@ export const MAP_COMPONENT: AnswerComponent = {
         test: "counted over the title and the content",
       },
       { file: "apps/server/test/places.test.ts", test: "who gets it (C10)" },
+      { file: "apps/server/test/places-runs.test.ts", test: "C8: the two search key values are nowhere" },
     ],
     // T6 what is not drawn, and why: search words, odd values from the provider, pins the frame checks again.
     T6: [
       { file: "apps/server/test/places.test.ts", test: "refuses blank, control and format characters" },
+      { file: "apps/server/test/places.test.ts", test: "C9 through MCP" },
       { file: "apps/server/test/places-runs.test.ts", test: "C9: odd values" },
       { file: "apps/server/test/map-frame.test.ts", test: "checks the pins again" },
       { file: "e2e/places.spec.ts", test: "C9: odd values" },

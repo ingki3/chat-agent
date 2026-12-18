@@ -82,23 +82,30 @@ describe("the frame's page (C8)", () => {
     const res = await app.inject({ method: "GET", url: MAP_FRAME_PATH });
     expect(res.statusCode).toBe(200);
     expect(res.headers["content-type"]).toMatch(/^text\/html/);
-    expect(res.headers["content-security-policy"]).toEqual([...mapFrameCsp(NAVER_MAP_HOSTS)]);
-    const [a, b] = mapFrameCsp(NAVER_MAP_HOSTS);
+    const [a, b] = res.headers["content-security-policy"] as string[];
+    expect([a, b]).toEqual([...mapFrameCsp(NAVER_MAP_HOSTS)]);
     const d = directives(a!);
     const boot = bootOf(res.body);
     const hash = `'sha256-${crypto.createHash("sha256").update(boot, "utf8").digest("base64")}'`;
-    // The hosts are the constants — every one https, none of our own origin, no bare wildcard.
-    expect(d.get("script-src")).toEqual([hash, ...NAVER_MAP_HOSTS.script]);
-    expect(d.get("img-src")).toEqual([...NAVER_MAP_HOSTS.img, "data:", "blob:"]);
-    expect(d.get("connect-src")).toEqual([...NAVER_MAP_HOSTS.connect]);
-    expect(d.get("style-src")).toEqual(["'unsafe-inline'", ...NAVER_MAP_HOSTS.style]);
-    expect(d.get("font-src")).toEqual([...NAVER_MAP_HOSTS.font]);
-    for (const host of Object.values(NAVER_MAP_HOSTS).flat())
-      expect(host).toMatch(/^https:\/\/[a-z0-9*.-]+$/);
+    // The hosts as decided — written out here, not read from the constant (#362 round 1): named hosts only, the map
+    // script's own and two static hosts for pictures; no style, font or other connection host. A host is added only
+    // after the hand check names it and the provider's documents confirm it (map-frame.ts `NAVER_MAP_HOSTS`).
+    expect(d.get("script-src")).toEqual([hash, "https://oapi.map.naver.com"]);
+    expect(d.get("img-src")).toEqual([
+      "https://oapi.map.naver.com",
+      "https://map.pstatic.net",
+      "https://ssl.pstatic.net",
+      "data:",
+      "blob:",
+    ]);
+    expect(d.get("connect-src")).toEqual(["https://oapi.map.naver.com"]);
+    expect(d.get("style-src")).toEqual(["'unsafe-inline'"]);
+    expect(d.get("font-src")).toEqual(["'none'"]);
+    // No wildcard anywhere, nothing of our own origin but who may frame it, no plain http.
     for (const [name, tokens] of d) {
       if (name !== "frame-ancestors") expect(tokens, name).not.toContain("'self'");
       expect(
-        tokens.filter((t) => t === "*" || t.startsWith("http:")),
+        tokens.filter((t) => t.includes("*") || t.startsWith("http:")),
         name,
       ).toEqual([]);
     }
@@ -116,7 +123,7 @@ describe("the frame's page (C8)", () => {
       expect(d.get(name), name).toEqual(value);
     expect(a).not.toContain("allow-same-origin");
     // Policy B: no external script but the map script's hosts (a hash alone would admit one by its integrity).
-    expect(b).toBe(`script-src 'unsafe-inline' ${NAVER_MAP_HOSTS.script.join(" ")}`);
+    expect(b).toBe("script-src 'unsafe-inline' https://oapi.map.naver.com");
     expect(res.headers["x-dns-prefetch-control"]).toBe("off");
     expect(res.headers["cross-origin-resource-policy"]).toBe("same-origin");
     expect(res.headers["permissions-policy"]).toContain("geolocation=()");
@@ -173,9 +180,12 @@ describe("the frame's page (C8)", () => {
     expect(res.headers["content-security-policy"]).toEqual([
       ...mapFrameCsp(fakeMapHosts("http://127.0.0.1:3206")),
     ]);
-    expect(directives(mapFrameCsp(fakeMapHosts("http://127.0.0.1:3206"))[0]!).get("connect-src")).toEqual([
-      `http://127.0.0.1:3206${FAKE_MAP_SDK_PATH}`,
-    ]);
+    // The stand-in's script address alone: no picture, style, font or connection host — its `/api` try is refused.
+    const fake = directives(mapFrameCsp(fakeMapHosts("http://127.0.0.1:3206"))[0]!);
+    expect(fake.get("script-src")!.slice(1)).toEqual([`http://127.0.0.1:3206${FAKE_MAP_SDK_PATH}`]);
+    expect(fake.get("connect-src")).toEqual(["'none'"]);
+    expect(fake.get("img-src")).toEqual(["data:", "blob:"]);
+    expect(fake.get("font-src")).toEqual(["'none'"]);
     expect(res.body).toContain(`data-sdk="${FAKE_MAP_SDK_PATH}?${NAVER_MAP_KEY_PARAM}=synthetic-map-id"`);
     const sdk = await app.inject({ method: "GET", url: FAKE_MAP_SDK_PATH });
     expect(sdk.statusCode).toBe(200);
@@ -367,17 +377,38 @@ describe("the frame's boot script (C4, C8)", () => {
     expect(f.said()).toEqual(["ready", "failed"]);
   });
 
-  it("'지도 움직이기': the parent's switch turns dragging and pinching on and off — nothing before the map", () => {
+  /** Every way the map moves or zooms, all off (a touch screen before '지도 움직이기') or all on. */
+  const MOVES = (on: boolean) => ({
+    draggable: on,
+    pinchZoom: on,
+    zoomControl: on,
+    keyboardShortcuts: on,
+    disableDoubleTapZoom: !on,
+    disableDoubleClickZoom: !on,
+    disableTwoFingerTapZoom: !on,
+  });
+
+  it("a touch screen: no drag and no zoom of any kind — buttons, pinch, taps — until '지도 움직이기' (C3, S7)", () => {
     const f = runFrame("/sdk.js?k=1");
     f.send({ type: MAP_MESSAGES.interact, on: true });
     f.send({ type: MAP_MESSAGES.places, pins: PINS, drag: false });
     f.naver();
     f.scripts[0]!.onload!();
-    expect(f.made.maps[0]!.o).toMatchObject({ draggable: false, pinchZoom: false });
+    expect(f.made.maps[0]!.o).toMatchObject({ ...MOVES(false), scrollWheel: false });
     f.send({ type: MAP_MESSAGES.interact, on: true });
-    expect(f.made.maps[0]!.o).toMatchObject({ draggable: true, pinchZoom: true });
-    f.send({ type: MAP_MESSAGES.interact, on: true }, { other: true });
+    expect(f.made.maps[0]!.o).toMatchObject({ ...MOVES(true), scrollWheel: false });
+    // Only the parent's own message turns it back off; another window's, or anything but `true`, is off.
+    f.send({ type: MAP_MESSAGES.interact, on: false }, { other: true });
+    expect(f.made.maps[0]!.o).toMatchObject(MOVES(true));
     f.send({ type: MAP_MESSAGES.interact, on: "yes" });
-    expect(f.made.maps[0]!.o).toMatchObject({ draggable: false, pinchZoom: false });
+    expect(f.made.maps[0]!.o).toMatchObject({ ...MOVES(false), scrollWheel: false });
+  });
+
+  it("a desktop: drag and the zoom buttons from the start; the wheel never (the page scrolls)", () => {
+    const f = runFrame("/sdk.js?k=1");
+    f.send({ type: MAP_MESSAGES.places, pins: PINS, drag: true });
+    f.naver();
+    f.scripts[0]!.onload!();
+    expect(f.made.maps[0]!.o).toMatchObject({ ...MOVES(true), scrollWheel: false });
   });
 });

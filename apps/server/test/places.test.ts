@@ -4,6 +4,8 @@ import {
   cleanPlaceText,
   inKorea,
   isPlaceMapUrl,
+  REDACTED,
+  SKILL_REDACTED,
   PLACE_LIMITS,
   placeMapUrl,
   placeQuery,
@@ -20,9 +22,11 @@ import { UserStore } from "../src/auth/users.js";
 import { ConversationStore } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
 import { McpTokens } from "../src/isolation/tokens.js";
-import { McpService, PLACES_SHOWN, type SkillRunner } from "../src/mcp/service.js";
+import { McpService, PLACES_HIDDEN, PLACES_SHOWN, type SkillRunner } from "../src/mcp/service.js";
 import { SkillSwitches } from "../src/mcp/switches.js";
+import { ErrorLog } from "../src/observability/errors.js";
 import { SKILL_CODES } from "../src/observability/policy.js";
+import type { EventLogger } from "../src/logging.js";
 import { PlaceLists } from "../src/places/lists.js";
 import { fixturePlaceOutput, fixturePlacesSkill, FIXTURE_PLACES } from "../src/runtime/fake-places.js";
 import { callOurTool } from "./helpers/live-mcp.js";
@@ -212,6 +216,15 @@ describe("McpService: the place search tool (#362)", () => {
     o: { output?: (query: string) => unknown; switches?: SkillSwitches; before?: () => Promise<void> } = {},
   ) => {
     const db = createTestDb();
+    /** Every log record the service writes: its level, event name and fields. */
+    const logs: { level: string; event: string; fields: Record<string, unknown> }[] = [];
+    const log = Object.fromEntries(
+      (["info", "warn", "error"] as const).map((level) => [
+        level,
+        (fields: Record<string, unknown>, event: string) => logs.push({ level, event, fields }),
+      ]),
+    ) as unknown as EventLogger;
+    const errors = new ErrorLog(db);
     const users = new UserStore(db);
     const adult = users.create({ email: "a@example.com", name: "어른", role: "member", passwordHash: "x" });
     const teen = users.create({ email: "t@example.com", name: "청소년", role: "member", passwordHash: "x" });
@@ -234,6 +247,8 @@ describe("McpService: the place search tool (#362)", () => {
       python: { exe: "/opt/py/bin/python3.12", root: "/opt/py" },
       runSkill: run,
       places: lists,
+      log,
+      errors,
       now: () => new Date("2026-12-19T01:00:00Z"),
       ...(o.switches ? { switches: o.switches } : {}),
     });
@@ -251,7 +266,7 @@ describe("McpService: the place search tool (#362)", () => {
       }
       return { isError: r.isError, out };
     };
-    return { svc, tokens, lists, scope, call, calls, adult, teen, listed };
+    return { svc, tokens, lists, scope, call, calls, adult, teen, listed, logs, errors, c };
   };
 
   it("places: the model gets numbers, names, categories and addresses only; the list is kept for the answer", async () => {
@@ -271,6 +286,7 @@ describe("McpService: the place search tool (#362)", () => {
     const kept = lists.take(scope.runId);
     expect(kept).toHaveLength(1);
     expect(kept[0]!.asOf).toBe("2026-12-19 10:00 KST");
+    if (!("places" in kept[0]!)) throw new Error("masked");
     expect(kept[0]!.places.map((p) => [p.lat, p.lng])).toEqual([
       [37.5547, 126.9707],
       [37.5512, 126.9688],
@@ -343,6 +359,174 @@ describe("McpService: the place search tool (#362)", () => {
     expect((await call({ query: "서울역" }, { ...scope, runId: crypto.randomUUID() })).isError).toBe(false);
   });
 
+  it("C9 through MCP: blank, control, format, shell and dash words, and too long after folding are skill_bad_input — never run", async () => {
+    const { call, calls, scope } = setup();
+    for (const query of [
+      "",
+      " ",
+      "\t",
+      "서울역\t카페",
+      "서울역\n카페",
+      "카페\u0007",
+      "카페\u200b",
+      "카페\u202e역",
+      "가".repeat(101),
+      `${"가".repeat(60)}${" ".repeat(500)}${"나".repeat(41)}`,
+      "카페; 서울역",
+      "카페 | 역",
+      "-서울역",
+      " ".repeat(PLACE_LIMITS.queryRaw) + "카페",
+    ]) {
+      const r = await call({ query }, { ...scope, runId: crypto.randomUUID() });
+      expect(r, JSON.stringify(query).slice(0, 40)).toEqual({
+        isError: true,
+        out: { error: "skill_bad_input" },
+      });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("C9 through MCP: long words that fold to 1–100 characters run, folded", async () => {
+    const { call, calls, scope } = setup();
+    const r = await call({ query: `  서울역${" ".repeat(400)}근처   카페  ` });
+    expect(r.isError).toBe(false);
+    const edge = await call(
+      { query: `${"가".repeat(60)}${" ".repeat(500)}${"나".repeat(39)}` },
+      { ...scope, runId: crypto.randomUUID() },
+    );
+    expect(edge.isError).toBe(false);
+    // The skill gets the input as given; its argument (`--query=`) is the folded words.
+    expect(calls).toHaveLength(2);
+    expect(MAP_PLACES_SKILL.args(calls[0]!)).toContain("--query=서울역 근처 카페");
+    expect(MAP_PLACES_SKILL.args(calls[1]!)).toContain(`--query=${"가".repeat(60)} ${"나".repeat(39)}`);
+  });
+
+  it("C7: every failure is logged as a failure by its code alone, and counted in the admin's failure list", async () => {
+    const { call, scope, logs, errors } = setup();
+    const cases = [
+      ["실패 401", "place_auth"],
+      ["실패 429", "place_quota"],
+      ["실패 시간 초과", "place_unavailable"],
+      ["실패 형식", "place_bad_response"],
+      ["실패 키 없음", "skill_unconfigured"],
+    ] as const;
+    for (const [words] of cases) await call({ query: words }, { ...scope, runId: crypto.randomUUID() });
+    await call({ query: "서울역 근처 카페" }, { ...scope, runId: crypto.randomUUID() });
+    const finished = logs.filter((l) => l.event === "skill.finished");
+    expect(finished.map((l) => [l.level, l.fields.status, l.fields.skillCode])).toEqual([
+      ...cases.map(([, code]) => ["warn", "error", code]),
+      ["info", "ok", undefined],
+    ]);
+    // Only who, which tool, how long and the code: no search words, no provider message, no place.
+    for (const l of finished)
+      expect(Object.keys(l.fields).sort()).toEqual(
+        [
+          "conversationId",
+          "durationMs",
+          "runId",
+          "status",
+          "tool",
+          "userId",
+          ...(l.fields.skillCode ? ["skillCode"] : []),
+        ].sort(),
+      );
+    expect(JSON.stringify(logs)).not.toMatch(/실패|합성|서울역|카페/);
+    // The admin's "스킬 실행 실패": by tool and code, one each; the success is not there.
+    expect(
+      errors
+        .skillFailures()
+        .map((f) => [f.tool, f.code, f.count])
+        .sort(),
+    ).toEqual(cases.map(([, code]) => [SKILL, code, 1]).sort());
+  });
+
+  it("C15: a mask where a coordinate was — the list is the mask; the runner's own mask is shown as the registry's", async () => {
+    const masked = (lat: unknown, lng: unknown) =>
+      placeListOf({
+        ok: true,
+        places: [
+          { name: "가", address: "주소", lat: 37.55, lng: 126.97 },
+          { name: "나", address: "주소", lat, lng },
+        ],
+      });
+    expect(masked(REDACTED, 126.97)).toEqual({ kind: "masked" });
+    expect(masked(37.55, `${SKILL_REDACTED}`)).toEqual({ kind: "masked" });
+    expect(masked("1.5", 126.97).kind).toBe("places");
+    // Text: one marker on screen, and no link from masked words — whichever mask it was.
+    const list = placeListOf({
+      ok: true,
+      places: [
+        { name: `합성 ${SKILL_REDACTED} 가게`, address: "서울특별시 중구 합성동 1-1" },
+        { name: "합성 서점", address: `서울 ${REDACTED} 2-2` },
+        { name: `합성 ${SKILL_REDACTED}`, address: "주소", lat: 37.5547, lng: 126.9707 },
+      ],
+    });
+    if (list.kind !== "places") throw new Error(list.kind);
+    expect(list.places.map((p) => p.name)).toEqual([
+      `합성 ${REDACTED} 가게`,
+      "합성 서점",
+      `합성 ${REDACTED}`,
+    ]);
+    expect(list.places.map((p) => placeMapUrl(p))).toEqual([
+      null,
+      null,
+      "https://www.google.com/maps/search/?api=1&query=37.5547000%2C126.9707000",
+    ]);
+    for (const mark of [REDACTED, SKILL_REDACTED])
+      expect(
+        isPlaceMapUrl(
+          `https://www.google.com/maps/search/?${new URLSearchParams({ api: "1", query: `가 ${mark}` })}`,
+        ),
+      ).toBe(false);
+  });
+
+  it("C15 at the service: a masked coordinate keeps a masked record; the model is told the list could not be shown", async () => {
+    const { call, lists, scope } = setup({
+      output: () => ({ ok: true, places: [{ name: "가", address: "주소", lat: REDACTED, lng: 126.97 }] }),
+    });
+    const r = await call({ query: "서울역" });
+    expect(r).toEqual({ isError: false, out: { count: 0, places: [], shown: PLACES_HIDDEN } });
+    expect(lists.take(scope.runId)).toEqual([{ asOf: "2026-12-19 10:00 KST", masked: true }]);
+  });
+
+  it("C10 calls: allowed for an adult, a youth account and a schedule that picked it; refused otherwise — never run", async () => {
+    const { tokens, svc, adult, teen, listed, calls, c } = setup();
+    const callAs = async (userId: string, skills?: string[]) => {
+      const { url } = await svc.endpoint();
+      const scope = {
+        userId,
+        conversationId: c.id,
+        runId: crypto.randomUUID(),
+        ...(skills ? { skills } : {}),
+      };
+      const r = await callOurTool(url, tokens.issue(scope), SKILL, { query: "서울역 근처 카페" });
+      return r.isError;
+    };
+    expect(await callAs(adult.id)).toBe(false);
+    expect(await callAs(teen.id)).toBe(false);
+    expect(await callAs(adult.id, ["map-places-skill"])).toBe(false);
+    expect(calls).toHaveLength(3);
+    expect(await callAs(listed.id)).toBe(true);
+    expect(await callAs(adult.id, ["search-google"])).toBe(true);
+    expect(calls).toHaveLength(3);
+    const off = new SkillSwitches();
+    off.set("map-places-skill", false);
+    const switched = setup({ switches: off });
+    const { url } = await switched.svc.endpoint();
+    const r = await callOurTool(
+      url,
+      switched.tokens.issue({
+        userId: switched.adult.id,
+        conversationId: switched.c.id,
+        runId: crypto.randomUUID(),
+      }),
+      SKILL,
+      { query: "서울역" },
+    );
+    expect(r.isError).toBe(true);
+    expect(switched.calls).toEqual([]);
+  });
+
   it("who gets it (C10): an adult and a youth account under 'all'; not a list without it, not when switched off", () => {
     const { svc, adult, teen, listed } = setup();
     expect(svc.toolNamesFor(adult.id)).toContain(SKILL);
@@ -413,11 +597,11 @@ describe("PlaceLists (#362 C16)", () => {
   it("each list once, in order; a run's lists go when it ends", () => {
     const l = new PlaceLists();
     const p = [{ name: "a", category: "", address: "", roadAddress: "", lat: null, lng: null }];
-    l.record("r1", p, "t1");
-    l.record("r1", p, "t2");
+    l.record("r1", { asOf: "t1", places: p });
+    l.record("r1", { asOf: "t2", masked: true });
     expect(l.take("r1").map((x) => x.asOf)).toEqual(["t1", "t2"]);
     expect(l.take("r1")).toEqual([]);
-    l.record("r1", p, "t3");
+    l.record("r1", { asOf: "t3", places: p });
     l.release("r1");
     expect(l.take("r1")).toEqual([]);
     expect(l.size).toBe(0);

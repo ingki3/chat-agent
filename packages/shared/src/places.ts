@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { REDACTED } from "./redact.js";
+import { REDACTED, SKILL_REDACTED } from "./redact.js";
 import { localParts } from "./zoned-time.js";
 
 /**
@@ -24,6 +24,8 @@ export const PLACE_LIMITS = {
   address: 200,
   /** The name and address a link without coordinates searches for. */
   mapQuery: 150,
+  /** The search words as the model may send them, before spaces are folded (longer: refused as `skill_bad_input`). */
+  queryRaw: 4_000,
 } as const;
 
 /** Korea, in degrees (edges included): the only coordinates a pin is drawn at. */
@@ -120,10 +122,17 @@ export function cleanPlaceText(v: unknown, max: number): string {
  * spaces folded, 1–`PLACE_LIMITS.query` characters. Undefined: refused.
  */
 export function placeQuery(v: unknown): string | undefined {
-  if (typeof v !== "string" || CONTROL_OR_FORMAT.test(v)) return undefined;
+  if (typeof v !== "string" || v.length > PLACE_LIMITS.queryRaw || CONTROL_OR_FORMAT.test(v))
+    return undefined;
   const q = v.split(/\s+/).join(" ").trim();
   return q && [...q].length <= PLACE_LIMITS.query ? q : undefined;
 }
+
+/** Whether a text holds a mask — the registry's (`REDACTED`) or the skill runner's own (`SKILL_REDACTED`). */
+export const hasMask = (t: string) => t.includes(REDACTED) || t.includes(SKILL_REDACTED);
+
+/** One mask for the screen: the skill runner's own marker shown as the registry's (#362 C15). */
+export const oneMask = (t: string) => t.split(SKILL_REDACTED).join(REDACTED);
 
 const degrees = (v: number) => v.toFixed(7);
 
@@ -140,6 +149,8 @@ export function placeMapUrl(
     query = `${degrees(p.lat)},${degrees(p.lng)}`;
   else {
     const words = [p.name, p.roadAddress || p.address].filter(Boolean).join(" ");
+    // Masked words make no link (#362 C15): the mask is not something to search for, and a link must never carry it.
+    if (hasMask(words)) return null;
     query = [...words].slice(0, PLACE_LIMITS.mapQuery).join("").trim();
     if (!query) return null;
   }
@@ -151,7 +162,7 @@ export function placeMapUrl(
  * secret was masked in (`[숨김]`, #362 C15) is not: the row then has no link.
  */
 export function isPlaceMapUrl(url: unknown): url is string {
-  if (typeof url !== "string" || url.length > 2000 || url.includes(REDACTED)) return false;
+  if (typeof url !== "string" || url.length > 2000 || hasMask(url)) return false;
   let u: URL;
   try {
     u = new URL(url);
@@ -168,7 +179,7 @@ export function isPlaceMapUrl(url: unknown): url is string {
     keys[1] === "query" &&
     u.searchParams.get("api") === "1" &&
     !!query &&
-    !query.includes(REDACTED)
+    !hasMask(query)
   );
 }
 

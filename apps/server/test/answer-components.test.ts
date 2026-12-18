@@ -14,6 +14,7 @@ import { REPO_ROOT } from "../src/config.js";
  */
 
 const read = (rel: string) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+const sha = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
 const LINES: TemplateLine[] = ["T1", "T2", "T3", "T4", "T5", "T6"];
 /** A test's name: `it(` or `test(`, then a quoted string — group 2 — up to the same quote. */
 const TEST_NAME = /\b(?:it|test)\(\s*(["'`])((?:(?!\1)[^\\]|\\.)*)\1/g;
@@ -61,6 +62,40 @@ describe("the registry (#367 F9 — C12)", () => {
     expect(MAP_PLACES_DESCRIPTION).toContain("If the search fails or finds nothing, say so briefly.");
   });
 
+  it("the document holds the #367 confirmed text unchanged — its evidence as file:line, its rules, its gap table", () => {
+    const doc = read("docs/decisions/answer-components.md");
+    const start = "<!-- #367 확정본 시작 -->\n";
+    const end = "<!-- #367 확정본 끝 -->";
+    const a = doc.indexOf(start);
+    const b = doc.indexOf(end);
+    expect(a).toBeGreaterThan(-1);
+    expect(b).toBeGreaterThan(a);
+    const body = doc.slice(a + start.length, b);
+    // The text the user accepted on 2026-12-18 (#367 spec v1, '규약 본문' — the map's skeleton entry aside, which the
+    // entry below fills). Never edited here: what changed since goes to the map entry and the change record.
+    expect(sha(body)).toBe("062ac94b2481fe65bd95a90f75518cf62e8ad3c9e820062ad4f16e4c244627f1");
+    expect(body).toContain("| F6 보안 경계 | B1~B7을 지키는 방법 | 줄마다 근거 file:line |");
+    expect(body).toContain("주소·좌표 없음 — `check.ts:161-190`");
+  });
+
+  it("the map entry's evidence: each `name` (`file:line`) is a file of the repository whose lines hold that name", () => {
+    const doc = read("docs/decisions/answer-components.md");
+    const f6 = doc
+      .slice(doc.indexOf("## 지도 항목"))
+      .split("\n")
+      .find((l) => l.startsWith("| F6 "))!;
+    const refs = [...f6.matchAll(/`([A-Za-z_][A-Za-z0-9_.]*)` \(`([^`:]+):(\d+)(?:-(\d+))?`\)/g)];
+    // Every B line with a reference of its own (B3 has none: not applicable).
+    expect(refs.length).toBeGreaterThanOrEqual(15);
+    for (const [, name, file, from, to] of refs) {
+      const lines = read(file!).split("\n");
+      const a = Number(from);
+      const b = Number(to ?? from);
+      expect(b, `${file}:${from}`).toBeLessThanOrEqual(lines.length);
+      expect(lines.slice(a - 1, b).join("\n"), `${name} at ${file}:${from}`).toContain(name!);
+    }
+  });
+
   it("the document has the map's entry with every field F1–F11 filled", () => {
     const doc = read("docs/decisions/answer-components.md");
     const entry = doc.slice(doc.indexOf("## 지도 항목"));
@@ -79,7 +114,6 @@ describe("the registry (#367 F9 — C12)", () => {
  * template version. Pinned here by their SHA-256: a later change to these sections bumps the template's version and
  * notes it in docs/ops.md §14 (G3), and updates its pin here.
  */
-const sha = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
 const versionOf = (t: string) => /^---\nid: ([a-z-]+)\nversion: (\d+)\n---\n/.exec(t)?.[2];
 function section(t: string, from: string, to: string): string {
   const a = t.indexOf(`\n${from}\n`);
