@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, inArray, isNull, like, or } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, or } from "drizzle-orm";
 import { FILE_KINDS, FILE_LIMITS, type FileKind, type UploadedFile } from "@agentlee/shared";
 import type { FileWriteLock } from "../backup/lock.js";
 import type { ConversationStore } from "../conversations/store.js";
@@ -31,6 +31,37 @@ export class UploadCancelledError extends Error {
     this.name = "UploadCancelledError";
   }
 }
+
+/**
+ * The upload id is already this user's — a file's (`<id>`) or a zip's (`<id>:<n>`, #372 review 1): one upload id is
+ * one upload, whatever its kind, so its cancel never reaches another upload's files. Nothing is kept (a client error).
+ */
+export class UploadIdTakenError extends Error {
+  constructor() {
+    super("upload_id_taken");
+    this.name = "UploadIdTakenError";
+  }
+}
+
+/** A zip's time (#372 Q2 A) ran out before its files were stored — while a backup held the lock, say: none is kept. */
+export class StoreLateError extends Error {
+  constructor() {
+    super("zip_timeout");
+    this.name = "StoreLateError";
+  }
+}
+
+/**
+ * The files of one upload id (#372): the upload's file (`<id>`), or a zip's files (`<id>:0`, `<id>:1` …) — by the
+ * unique (user_id, upload_id) index, as a range (`:` < `;`). Arguments: `uploadRowsArgs`.
+ */
+const UPLOAD_ROWS = "user_id = ? AND (upload_id = ? OR (upload_id >= ? AND upload_id < ?))";
+const uploadRowsArgs = (userId: string, uploadId: string) => [
+  userId,
+  uploadId,
+  `${uploadId}:`,
+  `${uploadId};`,
+];
 
 /** How long a cancel is remembered for an upload that has not arrived (longer than any upload can take). */
 export const CANCEL_TTL_MS = 6 * 3600_000;
@@ -371,6 +402,8 @@ export class FileStore {
     uploadId: string;
     createdAt: number;
     entries: readonly { name: string; kind: FileKind; bytes: number; sha256: string; tmp: string }[];
+    /** The zip's time is over (#372 Q2 A): looked at once the lock is held and right before the rows go in. */
+    late?: () => boolean;
   }): Promise<FileRow[]> {
     await this.opts.beforeCommit?.();
     const rows: FileRow[] = input.entries.map((e, k) => ({
@@ -389,6 +422,9 @@ export class FileStore {
     }));
     return this.lock.write(() => {
       if (this.takeCancel(input.userId, input.uploadId)) throw new UploadCancelledError();
+      // A backup may have held the lock past the zip's time.
+      if (input.late?.()) throw new StoreLateError();
+      if (this.uploadTaken(input.userId, input.uploadId)) throw new UploadIdTakenError();
       const left = FILE_LIMITS.perConversation - this.placesTaken(input.conversationId);
       if (rows.length > left) throw new FileLimitError(Math.max(0, left));
       const dir = this.storeDir(input.userId, input.conversationId, true);
@@ -400,6 +436,8 @@ export class FileStore {
           fs.renameSync(input.entries[k]!.tmp, path.join(dir, row.id));
           moved.push(row);
         }
+        // Still within its time right before the rows go in (the moves are undone below).
+        if (input.late?.()) throw new StoreLateError();
         const insert = this.db.$client.prepare(
           `INSERT INTO files (id, user_id, conversation_id, message_id, upload_id, name, kind, media_type, bytes,
              sha256, created_at)
@@ -468,6 +506,10 @@ export class FileStore {
       if (this.takeCancel(row.userId, input.uploadId)) {
         fs.rmSync(input.tmp, { force: true });
         throw new UploadCancelledError();
+      }
+      if (this.uploadTaken(row.userId, input.uploadId)) {
+        fs.rmSync(input.tmp, { force: true });
+        throw new UploadIdTakenError();
       }
       const dir = this.storeDir(row.userId, row.conversationId, true);
       if (!dir) throw new StoreLinkError();
@@ -799,6 +841,13 @@ export class FileStore {
     return true;
   }
 
+  /** Some file of this user already came with this upload id — its own (`<id>`) or a zip's (`<id>:<n>`, #372). */
+  uploadTaken(userId: string, uploadId: string): boolean {
+    return !!this.db.$client
+      .prepare(`SELECT 1 FROM files WHERE ${UPLOAD_ROWS} LIMIT 1`)
+      .get(...uploadRowsArgs(userId, uploadId));
+  }
+
   /** Removes cancels older than `CANCEL_TTL_MS` (start-up and a timer, not only when someone cancels). */
   expireCancels(): number {
     return this.db.$client.prepare(CANCEL_SQL.expire).run(this.now() - CANCEL_TTL_MS).changes;
@@ -812,14 +861,18 @@ export class FileStore {
   async cancelUpload(userId: string, uploadId: string): Promise<"cancelled" | "attached" | "too_many"> {
     return this.lock.write(() => {
       const t = this.now();
-      // Keyed by the unique (user_id, upload_id) index: the upload's file, or a zip's files (`<id>:<n>`, #372).
+      // Keyed by the unique (user_id, upload_id) index: the upload's file, or a zip's files (`<id>:<n>`, #372) — one
+      // upload id is only ever one of them (`uploadTaken`).
       const rows = this.db
         .select()
         .from(files)
         .where(
           and(
             eq(files.userId, userId),
-            or(eq(files.uploadId, uploadId), like(files.uploadId, `${uploadId}:%`)),
+            or(
+              eq(files.uploadId, uploadId),
+              and(gte(files.uploadId, `${uploadId}:`), lt(files.uploadId, `${uploadId};`)),
+            ),
           ),
         )
         .all();

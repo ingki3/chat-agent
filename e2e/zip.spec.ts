@@ -16,9 +16,6 @@ import { dropLog, dropOn, fileCount, lastAt, pageNow, runCommand, tag } from "./
 
 test.use({ serviceWorkers: "block" });
 
-// The ten-round tests and the held extraction keep the one server busy for many seconds: they are @heavy (run after
-// the others, as playwright.config.ts says), so the timing-sensitive specs never share the server with them.
-
 // The e2e server runs as in production (NODE_ENV=production), where the zip worker only ever runs in the macOS sandbox
 // (`sandbox-exec`). Elsewhere (the Linux CI) the same rules run in apps/server/test/zip.test.ts (the worker in process).
 test.skip(
@@ -217,77 +214,6 @@ test("C7 (a) — a zip dropped on the thread: one chip while it is unpacked, the
   await sixFilesAsInTheZip(page, baseURL!, c.id, "C7 (a)");
 });
 
-test(
-  "C7 (b) — dropped while another file is being read (its extraction held 30 s): unpacked without waiting for it",
-  { tag: "@heavy" },
-  async ({ page, baseURL, isMobile }) => {
-    test.skip(isMobile, "desktop once (spec C7 (b))");
-    test.setTimeout(240_000);
-    await useAccount(page, SON);
-    // A file the e2e server takes 30 s to read (FAKE_EXTRACT_HOLD, `hold-…`), in another conversation: the queue is busy.
-    const busy = await newConversation(page.request, baseURL!, `zip 긴 추출 ${tag()}`);
-    const held = await uploadBytes(
-      page.request,
-      baseURL!,
-      busy.id,
-      "hold-긴 추출.txt",
-      Buffer.from("오래 읽히는 메모\n"),
-    );
-    try {
-      expect((await extractOf(page.request, held)).status).toBe("pending");
-      const c = await newConversation(page.request, baseURL!, `zip 추출 중 ${tag()}`);
-      await openConversation(page, c);
-      await watchChips(page);
-      await dropOn(
-        page.getByTestId("thread"),
-        await zipTransfer(page, [{ name: "자료 묶음.zip", bytes: zipFile("c7.zip") }]),
-      );
-      const droppedAt = lastAt(await dropLog(page), "fire:drop")!;
-      await zipChipFirst(page, droppedAt, "C7 (b)");
-      await doneWithin10s(page, 6, droppedAt, "C7 (b)");
-      // Still being read: the zip did not wait for it.
-      expect((await extractOf(page.request, held)).status).toBe("pending");
-      // Done with it: the queue goes on (the hold ends when its file is deleted).
-      expect((await page.request.delete(`/api/files/${held}`, { headers: csrf(baseURL!) })).ok()).toBe(true);
-      await sixFilesAsInTheZip(page, baseURL!, c.id, "C7 (b)");
-    } finally {
-      await page.request.delete(`/api/files/${held}`, { headers: csrf(baseURL!) });
-    }
-  },
-);
-
-test("C7 (c) — moved to another conversation within 0.5 s of the drop, back 10 s later: its six files are there, in zip order", async ({
-  page,
-  baseURL,
-  isMobile,
-}) => {
-  test.skip(isMobile, "desktop once (spec C7 (c))");
-  test.setTimeout(240_000);
-  await useAccount(page, SON);
-  const other = await newConversation(page.request, baseURL!, `zip 다른 대화 ${tag()}`);
-  const c = await newConversation(page.request, baseURL!, `zip 옮기기 ${tag()}`);
-  await openConversation(page, c);
-  const conv = (title: string) => page.getByTestId("sidebar").getByTestId("conv").filter({ hasText: title });
-  await expect(conv(other.title)).toBeVisible();
-  await watchChips(page);
-  await dropOn(
-    page.getByTestId("thread"),
-    await zipTransfer(page, [{ name: "자료 묶음.zip", bytes: zipFile("c7.zip") }]),
-  );
-  const droppedAt = lastAt(await dropLog(page), "fire:drop")!;
-  await conv(other.title).click();
-  const movedAt = await pageNow(page);
-  expect(movedAt - droppedAt, "moved within 0.5 s of the drop").toBeLessThanOrEqual(500);
-  await zipChipFirst(page, droppedAt, "C7 (c)");
-  await expect(page).toHaveURL(new RegExp(`/c/${other.id}$`));
-  await page.waitForTimeout(10_000);
-  await conv(c.title).click();
-  await expect(page).toHaveURL(new RegExp(`/c/${c.id}$`));
-  await expect(chips(page)).toHaveCount(6);
-  for (let i = 0; i < 6; i++) await expect(chips(page).nth(i)).toHaveAttribute("data-status", "done");
-  await sixFilesAsInTheZip(page, baseURL!, c.id, "C7 (c)");
-});
-
 test("C8 — what a zip leaves out is said below the chips, by name with its reason; the entries an OS adds are not", async ({
   page,
   baseURL,
@@ -377,104 +303,6 @@ async function settledChips(page: Page) {
   );
 }
 
-test(
-  "C11 (b) — two tabs drop a zip of two files at the same moment, ten times: 19 files — one zip whole, the other none and why",
-  { tag: "@heavy" },
-  async ({ page, baseURL, isMobile }) => {
-    test.skip(isMobile, "desktop (spec C11 (b))");
-    test.setTimeout(300_000);
-    await useAccount(page, SON);
-    const tab2 = await page.context().newPage();
-    try {
-      for (let round = 1; round <= 10; round++) {
-        const where = `round ${round}`;
-        const c = await conversationHolding(page.request, baseURL!, 17);
-        await Promise.all([openConversation(page, c), openConversation(tab2, c)]);
-        const [one, two] = await Promise.all([
-          zipTransfer(page, [{ name: "둘.zip", bytes: zipFile("c11-two.zip") }]),
-          zipTransfer(tab2, [{ name: "둘.zip", bytes: zipFile("c11-two.zip") }]),
-        ]);
-        await Promise.all([dropOn(page.getByTestId("thread"), one), dropOn(tab2.getByTestId("thread"), two)]);
-        const seen = [...(await settledChips(page)), ...(await settledChips(tab2))];
-        expect(
-          seen.filter((s) => s.startsWith("failed|")),
-          where,
-        ).toEqual([`failed|ZIP 파일|${NO_ROOM(1, 2)}`]);
-        expect(seen.filter((s) => s.startsWith("done|")).length, where).toBeGreaterThanOrEqual(2);
-        expect(await fileCount(page.request, c.id), where).toBe(19);
-      }
-    } finally {
-      await tab2.close();
-    }
-  },
-);
-
-test(
-  "C11 (c) — one tab drops two zips of two files at once, ten times: 19 files — one zip whole, the other none and why",
-  { tag: "@heavy" },
-  async ({ page, baseURL, isMobile }) => {
-    test.skip(isMobile, "desktop (spec C11 (c))");
-    test.setTimeout(300_000);
-    await useAccount(page, SON);
-    for (let round = 1; round <= 10; round++) {
-      const where = `round ${round}`;
-      const c = await conversationHolding(page.request, baseURL!, 17);
-      await openConversation(page, c);
-      await dropOn(
-        page.getByTestId("thread"),
-        await zipTransfer(page, [
-          { name: "첫째.zip", bytes: zipFile("c11-two.zip") },
-          { name: "둘째.zip", bytes: zipFile("c11-two.zip") },
-        ]),
-      );
-      const seen = await settledChips(page);
-      expect(
-        seen.filter((s) => s.startsWith("failed|")),
-        where,
-      ).toEqual([`failed|ZIP 파일|${NO_ROOM(1, 2)}`]);
-      expect(
-        seen.filter((s) => s.startsWith("done|")),
-        where,
-      ).toEqual(["done|가.txt|", "done|나.txt|"]);
-      expect(await fileCount(page.request, c.id), where).toBe(19);
-    }
-  },
-);
-
-test("C12 (a) — the zip's ✕ while it is unpacked: no chip within 1 s, and no file 30 s later", async ({
-  page,
-  baseURL,
-  isMobile,
-}) => {
-  test.skip(isMobile, "desktop once (spec C12)");
-  test.setTimeout(90_000);
-  await useAccount(page, SON);
-  const c = await newConversation(page.request, baseURL!, `zip 취소 ${tag()}`);
-  await openConversation(page, c);
-  const cancels: string[] = [];
-  page.on("request", (r) => {
-    if (r.method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/uploads/"))
-      cancels.push(r.url());
-  });
-  await dropOn(
-    page.getByTestId("thread"),
-    await zipTransfer(page, [{ name: "자료 묶음.zip", bytes: zipFile("c7.zip") }]),
-  );
-  await expect(chips(page)).toHaveCount(1);
-  const button = page.getByRole("button", { name: "ZIP 파일 빼기" });
-  await button.click();
-  const clicked = Date.now();
-  await expect(chips(page)).toHaveCount(0, { timeout: 1_000 });
-  expect(Date.now() - clicked).toBeLessThanOrEqual(1_000);
-  await expect.poll(() => cancels.length).toBe(1);
-  for (const until = Date.now() + 30_000; Date.now() < until;) {
-    expect(await fileCount(page.request, c.id)).toBe(0);
-    await page.waitForTimeout(3_000);
-  }
-  expect(await fileCount(page.request, c.id)).toBe(0);
-  await expect(chips(page)).toHaveCount(0);
-});
-
 test("C12 (b) — picked with 📎 (its picker offers .zip): as when dropped", async ({
   page,
   baseURL,
@@ -516,4 +344,193 @@ test("C12 (c) — pasted into the message box: as when dropped", async ({ page, 
   await zipChipFirst(page, since, "C12 (c)");
   await doneWithin10s(page, 6, since, "C12 (c)");
   await sixFilesAsInTheZip(page, baseURL!, c.id, "C12 (c)");
+});
+
+// Tests over 20 s (T6) and the ones that load the one server for seconds: @heavy — run after the others, on their own
+// (playwright.config.ts), one after another here so the extraction queue C7 (b) needs empty is not filled by the
+// ten-round tests. Each sets its own time limit.
+test.describe("zip — heavy", { tag: "@heavy" }, () => {
+  test.describe.configure({ mode: "serial" });
+
+  test("C7 (b) — dropped while another file is being read (its extraction held 30 s, running from before the drop until after the zip is in): unpacked without waiting for it", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C7 (b))");
+    test.setTimeout(240_000);
+    await useAccount(page, SON);
+    const busy = await newConversation(page.request, baseURL!, `zip 긴 추출 ${tag()}`);
+    // The extraction queue empty first: it reads one file at a time, in order — a file read to the end means every
+    // file before it is done.
+    const before = await uploadBytes(page.request, baseURL!, busy.id, "먼저.txt", Buffer.from("앞선 메모\n"));
+    await settledExtract(page.request, before);
+    // Then a file the e2e server reads for 30 s (FAKE_EXTRACT_HOLD, `hold-…`): with nothing before it, it starts now.
+    const heldAt = Date.now();
+    const held = await uploadBytes(
+      page.request,
+      baseURL!,
+      busy.id,
+      "hold-긴 추출.txt",
+      Buffer.from("오래 읽히는 메모\n"),
+    );
+    try {
+      const c = await newConversation(page.request, baseURL!, `zip 추출 중 ${tag()}`);
+      await openConversation(page, c);
+      await watchChips(page);
+      // Well into its 30 s.
+      await page.waitForTimeout(Math.max(0, heldAt + 2_000 - Date.now()));
+      const dropAt = Date.now();
+      await dropOn(
+        page.getByTestId("thread"),
+        await zipTransfer(page, [{ name: "자료 묶음.zip", bytes: zipFile("c7.zip") }]),
+      );
+      const droppedAt = lastAt(await dropLog(page), "fire:drop")!;
+      await zipChipFirst(page, droppedAt, "C7 (b)");
+      await doneWithin10s(page, 6, droppedAt, "C7 (b)");
+      // The zip is in while that file is still being read…
+      expect((await extractOf(page.request, held)).status).toBe("pending");
+      // …which ends 30 s after it started: it had started before the drop (its 30 s held whole).
+      await expect
+        .poll(async () => (await extractOf(page.request, held)).status, { timeout: 60_000, intervals: [250] })
+        .not.toBe("pending");
+      const endedAt = Date.now();
+      expect(endedAt - heldAt, "its extraction held its 30 s").toBeGreaterThanOrEqual(30_000);
+      expect(endedAt - 30_000, "its extraction had started before the drop").toBeLessThanOrEqual(dropAt);
+      await sixFilesAsInTheZip(page, baseURL!, c.id, "C7 (b)");
+    } finally {
+      await page.request.delete(`/api/files/${held}`, { headers: csrf(baseURL!) });
+    }
+  });
+
+  test("C7 (c) — moved to another conversation within 0.5 s of the drop, back 10 s later: its six files are there, in zip order", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C7 (c))");
+    test.setTimeout(240_000);
+    await useAccount(page, SON);
+    const other = await newConversation(page.request, baseURL!, `zip 다른 대화 ${tag()}`);
+    const c = await newConversation(page.request, baseURL!, `zip 옮기기 ${tag()}`);
+    await openConversation(page, c);
+    const conv = (title: string) =>
+      page.getByTestId("sidebar").getByTestId("conv").filter({ hasText: title });
+    await expect(conv(other.title)).toBeVisible();
+    await watchChips(page);
+    await dropOn(
+      page.getByTestId("thread"),
+      await zipTransfer(page, [{ name: "자료 묶음.zip", bytes: zipFile("c7.zip") }]),
+    );
+    const droppedAt = lastAt(await dropLog(page), "fire:drop")!;
+    await conv(other.title).click();
+    const movedAt = await pageNow(page);
+    expect(movedAt - droppedAt, "moved within 0.5 s of the drop").toBeLessThanOrEqual(500);
+    await zipChipFirst(page, droppedAt, "C7 (c)");
+    await expect(page).toHaveURL(new RegExp(`/c/${other.id}$`));
+    await page.waitForTimeout(10_000);
+    await conv(c.title).click();
+    await expect(page).toHaveURL(new RegExp(`/c/${c.id}$`));
+    await expect(chips(page)).toHaveCount(6);
+    for (let i = 0; i < 6; i++) await expect(chips(page).nth(i)).toHaveAttribute("data-status", "done");
+    await sixFilesAsInTheZip(page, baseURL!, c.id, "C7 (c)");
+  });
+
+  test("C12 (a) — the zip's ✕ while it is unpacked: no chip within 1 s, and no file 30 s later", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (spec C12)");
+    test.setTimeout(90_000);
+    await useAccount(page, SON);
+    const c = await newConversation(page.request, baseURL!, `zip 취소 ${tag()}`);
+    await openConversation(page, c);
+    const cancels: string[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "DELETE" && new URL(r.url()).pathname.startsWith("/api/uploads/"))
+        cancels.push(r.url());
+    });
+    await dropOn(
+      page.getByTestId("thread"),
+      await zipTransfer(page, [{ name: "자료 묶음.zip", bytes: zipFile("c7.zip") }]),
+    );
+    await expect(chips(page)).toHaveCount(1);
+    const button = page.getByRole("button", { name: "ZIP 파일 빼기" });
+    await button.click();
+    const clicked = Date.now();
+    await expect(chips(page)).toHaveCount(0, { timeout: 1_000 });
+    expect(Date.now() - clicked).toBeLessThanOrEqual(1_000);
+    await expect.poll(() => cancels.length).toBe(1);
+    for (const until = Date.now() + 30_000; Date.now() < until;) {
+      expect(await fileCount(page.request, c.id)).toBe(0);
+      await page.waitForTimeout(3_000);
+    }
+    expect(await fileCount(page.request, c.id)).toBe(0);
+    await expect(chips(page)).toHaveCount(0);
+  });
+
+  test("C11 (b) — two tabs drop a zip of two files at the same moment, ten times: 19 files — one zip whole, the other none and why", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop (spec C11 (b))");
+    test.setTimeout(300_000);
+    await useAccount(page, SON);
+    const tab2 = await page.context().newPage();
+    try {
+      for (let round = 1; round <= 10; round++) {
+        const where = `round ${round}`;
+        const c = await conversationHolding(page.request, baseURL!, 17);
+        await Promise.all([openConversation(page, c), openConversation(tab2, c)]);
+        const [one, two] = await Promise.all([
+          zipTransfer(page, [{ name: "둘.zip", bytes: zipFile("c11-two.zip") }]),
+          zipTransfer(tab2, [{ name: "둘.zip", bytes: zipFile("c11-two.zip") }]),
+        ]);
+        await Promise.all([dropOn(page.getByTestId("thread"), one), dropOn(tab2.getByTestId("thread"), two)]);
+        const seen = [...(await settledChips(page)), ...(await settledChips(tab2))];
+        expect(
+          seen.filter((s) => s.startsWith("failed|")),
+          where,
+        ).toEqual([`failed|ZIP 파일|${NO_ROOM(1, 2)}`]);
+        expect(seen.filter((s) => s.startsWith("done|")).length, where).toBeGreaterThanOrEqual(2);
+        expect(await fileCount(page.request, c.id), where).toBe(19);
+      }
+    } finally {
+      await tab2.close();
+    }
+  });
+
+  test("C11 (c) — one tab drops two zips of two files at once, ten times: 19 files — one zip whole, the other none and why", async ({
+    page,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop (spec C11 (c))");
+    test.setTimeout(300_000);
+    await useAccount(page, SON);
+    for (let round = 1; round <= 10; round++) {
+      const where = `round ${round}`;
+      const c = await conversationHolding(page.request, baseURL!, 17);
+      await openConversation(page, c);
+      await dropOn(
+        page.getByTestId("thread"),
+        await zipTransfer(page, [
+          { name: "첫째.zip", bytes: zipFile("c11-two.zip") },
+          { name: "둘째.zip", bytes: zipFile("c11-two.zip") },
+        ]),
+      );
+      const seen = await settledChips(page);
+      expect(
+        seen.filter((s) => s.startsWith("failed|")),
+        where,
+      ).toEqual([`failed|ZIP 파일|${NO_ROOM(1, 2)}`]);
+      expect(
+        seen.filter((s) => s.startsWith("done|")),
+        where,
+      ).toEqual(["done|가.txt|", "done|나.txt|"]);
+      expect(await fileCount(page.request, c.id), where).toBe(19);
+    }
+  });
 });

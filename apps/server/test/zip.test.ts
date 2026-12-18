@@ -14,15 +14,16 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { ZIP_CODES } from "../src/files/routes.js";
 import {
+  entryVerdict,
   inProcessUnzipper,
   readUnzipAnswer,
   sandboxedUnzipper,
   unzipRunOptions,
   ZIP_INTAKE,
-  ZIP_KINDS,
   ZipIntake,
   zipErrorOf,
   zipFileNames,
+  type UnzipJob,
   type UnzipResult,
   type UnzipRunner,
 } from "../src/files/zip.js";
@@ -162,6 +163,8 @@ type Entry = {
   /** A string is written as UTF-8; a buffer is the name's own bytes. */
   name: string | Buffer;
   data?: Buffer;
+  /** The bytes written as its data, as they are (deflated already, say) — with `usize` and `crc` to say of them. */
+  body?: Buffer;
   /** Bit 11 (UTF-8 names): set unless false. */
   utf8?: boolean;
   /** 8 deflate (default), 0 stored, anything else as it is. */
@@ -171,9 +174,33 @@ type Entry = {
   usize?: number;
   csize?: number;
   crc?: number;
+  /** Extra fields: the central entry's, the local header's. */
+  extra?: Buffer;
+  localExtra?: Buffer;
+  /** What the local header says of both sizes (by default what the central entry says). */
+  localSizes?: number;
+  /** The disk the central entry says the entry starts on. */
+  diskStart?: number;
+  /** Where the central entry says its local header is (by default where it is). */
+  localAt?: number;
 };
 
-function makeZip(entries: readonly Entry[], end: { disk?: number; count?: number } = {}): Buffer {
+/** A ZIP64 extended information extra field (id 1) with two 8-byte sizes. */
+const ZIP64_FIELD = Buffer.concat([Buffer.from([0x01, 0x00, 0x10, 0x00]), Buffer.alloc(16)]);
+
+function makeZip(
+  entries: readonly Entry[],
+  end: {
+    disk?: number;
+    count?: number;
+    /** The directory size the end record declares, from the real one. */
+    cdSize?: (actual: number) => number;
+    /** The comment length the end record declares (no comment is written). */
+    comment?: number;
+    /** A ZIP64 end of central directory locator right before the end record. */
+    locator?: boolean;
+  } = {},
+): Buffer {
   const parts: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
@@ -181,21 +208,24 @@ function makeZip(entries: readonly Entry[], end: { disk?: number; count?: number
     const name = typeof e.name === "string" ? Buffer.from(e.name, "utf8") : e.name;
     const data = e.data ?? Buffer.alloc(0);
     const method = e.method ?? 8;
-    const body = method === 8 ? zlib.deflateRawSync(data) : data;
+    const body = e.body ?? (method === 8 ? zlib.deflateRawSync(data) : data);
     const flags = (e.utf8 === false ? 0 : 0x800) | (e.flags ?? 0);
     const crc = (e.crc ?? zlib.crc32(data)) >>> 0;
     const csize = (e.csize ?? body.length) >>> 0;
     const usize = (e.usize ?? data.length) >>> 0;
+    const extra = e.extra ?? Buffer.alloc(0);
+    const localExtra = e.localExtra ?? Buffer.alloc(0);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(method, 8);
     local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(csize, 18);
-    local.writeUInt32LE(usize, 22);
+    local.writeUInt32LE((e.localSizes ?? csize) >>> 0, 18);
+    local.writeUInt32LE((e.localSizes ?? usize) >>> 0, 22);
     local.writeUInt16LE(name.length, 26);
-    parts.push(local, name, body);
+    local.writeUInt16LE(localExtra.length, 28);
+    parts.push(local, name, localExtra, body);
     const c = Buffer.alloc(46);
     c.writeUInt32LE(0x02014b50, 0);
     c.writeUInt16LE(20, 4);
@@ -206,19 +236,24 @@ function makeZip(entries: readonly Entry[], end: { disk?: number; count?: number
     c.writeUInt32LE(csize, 20);
     c.writeUInt32LE(usize, 24);
     c.writeUInt16LE(name.length, 28);
-    c.writeUInt32LE(offset, 42);
-    central.push(c, name);
-    offset += 30 + name.length + body.length;
+    c.writeUInt16LE(extra.length, 30);
+    c.writeUInt16LE(e.diskStart ?? 0, 34);
+    c.writeUInt32LE(e.localAt ?? offset, 42);
+    central.push(c, name, extra);
+    offset += 30 + name.length + localExtra.length + body.length;
   }
   const cd = Buffer.concat(central);
+  const locator = Buffer.alloc(end.locator ? 20 : 0);
+  if (end.locator) locator.writeUInt32LE(0x07064b50, 0);
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(end.disk ?? 0, 4);
   eocd.writeUInt16LE(end.count ?? entries.length, 8);
   eocd.writeUInt16LE(end.count ?? entries.length, 10);
-  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(end.cdSize ? end.cdSize(cd.length) : cd.length, 12);
   eocd.writeUInt32LE(offset, 16);
-  return Buffer.concat([...parts, cd, eocd]);
+  eocd.writeUInt16LE(end.comment ?? 0, 20);
+  return Buffer.concat([...parts, cd, locator, eocd]);
 }
 
 /** Names as Python's `cp949` codec writes them, and that codec's whole two-byte table (make-fixtures.py). */
@@ -451,12 +486,80 @@ describe("C9 — a zip refused whole, with its reason", () => {
     });
   });
 
+  it("ZIP64 wherever it shows (review 1): the standard tool's, a central or local ZIP64 field, local sizes, the locator, an entry's disk", async () => {
+    const plain = { name: "b.txt", data: text("b") };
+    const out = await refusedAs([
+      // Python's zipfile with force_zip64: its marks are in the local header only.
+      ["standard tool", fixture("zip64.zip")],
+      ["central field", makeZip([OK_ENTRY, { ...plain, extra: ZIP64_FIELD }])],
+      ["local field", makeZip([OK_ENTRY, { ...plain, localExtra: ZIP64_FIELD }])],
+      ["local sizes", makeZip([OK_ENTRY, { ...plain, localSizes: 0xffffffff }])],
+      ["locator", makeZip([OK_ENTRY, plain], { locator: true })],
+      ["entry disk 0xFFFF", makeZip([OK_ENTRY, { ...plain, diskStart: 0xffff }])],
+      ["entry on disk 1", makeZip([OK_ENTRY, { ...plain, diskStart: 1 }])],
+      // An entry left out (not a kind the app takes) is checked as much.
+      [
+        "left out, local field",
+        makeZip([OK_ENTRY, { name: "d.exe", data: Buffer.from("MZ"), localExtra: ZIP64_FIELD }]),
+      ],
+    ]);
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unsupported"));
+    // Any other extra field is fine.
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const timestamp = Buffer.from([0x55, 0x54, 0x05, 0x00, 0x01, 0, 0, 0, 0]);
+    const ok = await postZip(
+      app,
+      f.cookies.owner,
+      conv.id,
+      makeZip([{ ...plain, extra: timestamp, localExtra: timestamp }]),
+    );
+    expect(ok.statusCode).toBe(201);
+  });
+
+  it("the directory as declared (review 1): its length, the end record's comment, every entry's place — read or not — and no two entries sharing bytes", async () => {
+    const two = [OK_ENTRY, { name: "b.txt", data: text("b") }];
+    const out = await refusedAs([
+      ["directory longer than read", makeZip(two, { cdSize: (n) => n + 4 })],
+      ["directory shorter than read", makeZip(two, { cdSize: (n) => n - 1 })],
+      ["comment past the end", makeZip(two, { comment: 10 })],
+      // Entries left out (a kind the app does not take, or empty) are never inflated: their places are checked all the same.
+      [
+        "left out, data past its place",
+        makeZip([OK_ENTRY, { name: "d.exe", data: Buffer.from("MZ"), csize: 4096 }]),
+      ],
+      ["left out, header out of the data", makeZip([OK_ENTRY, { name: "h.txt", localAt: 1 << 20 }])],
+      [
+        "left out, shares the first's bytes",
+        makeZip([OK_ENTRY, { name: "d.exe", data: Buffer.from("MZ"), localAt: 0 }]),
+      ],
+    ]);
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_damaged"));
+  });
+
   it("too large or too complex: 256 MiB declared in all, a ratio of 401 above 1 MiB, a header that lies, 5,001 entries", async () => {
+    // Six honest entries of 45 MB that deflate about 230:1 (one deflated body, six times): 270 MB in all.
+    let seed = 372;
+    const letter = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return 97 + (seed % 26);
+    };
+    const block = () => {
+      const b = Buffer.alloc(4096, 0x20);
+      for (let j = 0; j < 16; j++) b[j] = letter();
+      b[4095] = 0x0a;
+      return b;
+    };
+    const plain = Buffer.concat(Array.from({ length: (45 * MB) / 4096 }, block));
+    const body = zlib.deflateRawSync(plain);
+    const crc = zlib.crc32(plain);
     const declared = Array.from({ length: 6 }, (_, i): Entry => ({
       name: `t${i}.txt`,
-      usize: 45 * MB,
-      csize: (45 * MB) / 100,
+      body,
+      usize: plain.length,
+      crc,
     }));
+    expect(plain.length / body.length).toBeLessThan(400);
     const out = await refusedAs([
       ["total", makeZip(declared)],
       ["ratio 401", makeZip([OK_ENTRY, { name: "big.txt", usize: 401 * 5000, csize: 5000 }])],
@@ -484,9 +587,12 @@ describe("C9 — a zip refused whole, with its reason", () => {
     );
     expect(r.json()).toEqual({ error: "zip_too_large" });
     expect((inflate.mock.calls.at(-1)![1] as zlib.ZlibOptions).maxOutputLength).toBe(1025);
-    // The worker's reason for it.
+    // The worker's reason for it (its list inflates nothing; taking it does).
+    await expect(unzip({ mode: "list" }, { buffer: fixture("bomb.zip") })).resolves.toMatchObject({
+      ok: true,
+    });
     await expect(
-      unzip({ out: tmp(), kinds: ZIP_KINDS, entryBytes: FILE_LIMITS.bytes }, { buffer: fixture("bomb.zip") }),
+      unzip({ mode: "extract", out: tmp(), take: [0, 1] }, { buffer: fixture("bomb.zip") }),
     ).rejects.toMatchObject({
       code: "extract_too_large",
       reason: "bomb",
@@ -815,6 +921,130 @@ describe("C12 — taken back by its upload id: before, while and after it is unp
   });
 });
 
+describe("one upload id, one upload — a file's or a zip's (review 1)", () => {
+  /** Files in each of the user's conversations, by conversation. */
+  const counts = (app: App, ...ids: string[]) => ids.map((id) => app.files!.list(id).length);
+
+  it("a file's upload id is refused for a zip, in any conversation; the cancel takes the file only", async () => {
+    const { app, f } = await newApp();
+    const a = app.conversations!.create(f.users.owner.id);
+    const b = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const file = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${a.id}/files`,
+      headers: {
+        ...WRITE,
+        cookie: f.cookies.owner,
+        "content-type": "application/octet-stream",
+        "x-file-name": "메모.txt",
+        "x-upload-id": uploadId,
+      },
+      payload: text("메모"),
+    });
+    expect(file.statusCode).toBe(201);
+    const zip = await postZip(app, f.cookies.owner, b.id, fixture("c11-two.zip"), { uploadId });
+    expect(`${zip.statusCode} ${zip.json<{ error: string }>().error}`).toBe("400 invalid_request");
+    expect(counts(app, a.id, b.id)).toEqual([1, 0]);
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    expect(counts(app, a.id, b.id)).toEqual([0, 0]);
+  });
+
+  it("a zip's upload id is refused for a file, in any conversation; the cancel takes the zip's files only", async () => {
+    const { app, f } = await newApp();
+    const a = app.conversations!.create(f.users.owner.id);
+    const b = app.conversations!.create(f.users.owner.id);
+    const other = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    expect((await postZip(app, f.cookies.owner, b.id, fixture("c11-two.zip"), { uploadId })).statusCode).toBe(
+      201,
+    );
+    const file = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${a.id}/files`,
+      headers: {
+        ...WRITE,
+        cookie: f.cookies.owner,
+        "content-type": "application/octet-stream",
+        "x-file-name": "메모.txt",
+        "x-upload-id": uploadId,
+      },
+      payload: text("메모"),
+    });
+    expect(`${file.statusCode} ${file.json<{ error: string }>().error}`).toBe("400 invalid_request");
+    // Someone else's upload in a third conversation is not touched by this cancel.
+    expect((await upload(app, f.cookies.owner, other.id, "다른.txt", text("다른"))).statusCode).toBe(201);
+    expect(counts(app, a.id, b.id, other.id)).toEqual([0, 2, 1]);
+    expect((await cancel(app, f.cookies.owner, uploadId)).statusCode).toBe(200);
+    expect(counts(app, a.id, b.id, other.id)).toEqual([0, 0, 1]);
+  });
+
+  it("the store refuses it too, whichever comes first", async () => {
+    const { app, f } = await newApp();
+    expect(app.files!.uploadTaken(f.users.owner.id, crypto.randomUUID())).toBe(false);
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    await postZip(app, f.cookies.owner, conv.id, fixture("c11-two.zip"), { uploadId });
+    expect(app.files!.uploadTaken(f.users.owner.id, uploadId)).toBe(true);
+    // Another user's files are theirs: the same id is free for them.
+    expect(app.files!.uploadTaken(f.users.shared.id, uploadId)).toBe(false);
+  });
+});
+
+describe("one intake for files and zips (review 1): the same early refusals, the same way", () => {
+  it("type, name, upload id, a cancel on record, the declared length, no place left, no body: both routes answer alike", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const full = app.conversations!.create(f.users.owner.id);
+    for (let i = 0; i < FILE_LIMITS.perConversation; i++)
+      await upload(app, f.cookies.owner, full.id, `있던-${i}.txt`, text(String(i)));
+    const cancelled = crypto.randomUUID();
+    const cancelledZip = crypto.randomUUID();
+    await cancel(app, f.cookies.owner, cancelled);
+    await cancel(app, f.cookies.owner, cancelledZip);
+    const post = (
+      route: "files" | "zips",
+      over: Record<string, string> = {},
+      conversation = conv.id,
+      body: Buffer | undefined = text("x"),
+    ) =>
+      app.inject({
+        method: "POST",
+        url: `/api/conversations/${conversation}/${route}`,
+        headers: {
+          ...WRITE,
+          cookie: f.cookies.owner,
+          "content-type": "application/octet-stream",
+          "x-file-name": encodeURIComponent(route === "files" ? "메모.txt" : "묶음.zip"),
+          "x-upload-id": crypto.randomUUID(),
+          ...over,
+        },
+        ...(body ? { payload: body } : {}),
+      });
+    const cases: [string, (route: "files" | "zips") => ReturnType<typeof post>][] = [
+      ["type", (r) => post(r, { "content-type": "text/plain" })],
+      ["name", (r) => post(r, { "x-file-name": "" })],
+      ["upload id", (r) => post(r, { "x-upload-id": "not-a-uuid" })],
+      ["cancelled", (r) => post(r, { "x-upload-id": r === "files" ? cancelled : cancelledZip })],
+      ["format", (r) => post(r, { "x-file-name": r === "files" ? "묶음.zip" : "메모.txt" })],
+      [
+        "declared length",
+        (r) => post(r, { "content-length": String(FILE_LIMITS.bytes + 1) }, conv.id, Buffer.alloc(0)),
+      ],
+      ["no place", (r) => post(r, {}, full.id)],
+      ["empty", (r) => post(r, {}, conv.id, Buffer.alloc(0))],
+    ];
+    for (const [what, send] of cases) {
+      const a = await send("files");
+      const b = await send("zips");
+      expect(`${b.statusCode} ${b.json<{ error: string }>().error}`, what).toBe(
+        `${a.statusCode} ${a.json<{ error: string }>().error}`,
+      );
+    }
+    expect(app.files!.list(conv.id)).toEqual([]);
+  });
+});
+
 describe("the receiver's deadline, turns and failures", () => {
   /** A zip received into a file of its own (the route's temporary file). */
   function received(dir: string, body = fixture("c11-two.zip")) {
@@ -823,7 +1053,7 @@ describe("the receiver's deadline, turns and failures", () => {
     return { zip: file, bytes: body.length };
   }
 
-  it("60 seconds from when it was all received: past it before a turn, after the run, before the store — nothing stored", async () => {
+  it("60 seconds from when it was all received: past it before a turn, or after a run — nothing stored", async () => {
     const { app, f, dataDir } = await newApp();
     const conv = app.conversations!.create(f.users.owner.id);
     const dir = tmp();
@@ -853,7 +1083,7 @@ describe("the receiver's deadline, turns and failures", () => {
       error: "zip_timeout",
     });
     expect(runs).toBe(0);
-    // Received now: the run gets what is left of the 60 s; it ends past them — nothing is stored.
+    // Received now: its first run (the list) gets what is left of the 60 s and ends past them — nothing more runs.
     expect(
       await intake.take({ ...base, uploadId: crypto.randomUUID(), ...received(dir), receivedAt: clock }),
     ).toEqual({
@@ -873,14 +1103,18 @@ describe("the receiver's deadline, turns and failures", () => {
     const waiting: (() => void)[] = [];
     let running = 0;
     let most = 0;
+    const inProcess = inProcessUnzipper();
+    // A zip's first run (its list) waits until released; its second goes at once — the turn is held through both.
     const held: UnzipRunner = (job, o) =>
-      new Promise((resolve) => {
-        most = Math.max(most, ++running);
-        waiting.push(() => {
-          running--;
-          void inProcessUnzipper()(job, o).then(resolve);
-        });
-      });
+      job.mode === "extract"
+        ? inProcess(job, o)
+        : new Promise((resolve) => {
+            most = Math.max(most, ++running);
+            waiting.push(() => {
+              running--;
+              void inProcess(job, o).then(resolve);
+            });
+          });
     const go = () => waiting.splice(0).forEach((release) => release());
     const intake = new ZipIntake({ dataDir, store: app.files!, runner: held });
     const take = (receivedAt = Date.now()) =>
@@ -900,6 +1134,91 @@ describe("the receiver's deadline, turns and failures", () => {
     go();
     expect((await fourth).ok).toBe(true);
     expect(app.files!.list(conv.id)).toHaveLength(6);
+    expect(workFolders(dataDir)).toEqual([]);
+  });
+
+  it("only entries left out, past its 60 seconds (review 1): zip_timeout — not zip_empty", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    let clock = Date.now();
+    const inProcess = inProcessUnzipper();
+    const slow: UnzipRunner = async (job, o) => {
+      const r = await inProcess(job, o);
+      clock += ZIP_INTAKE.timeoutMs + 1;
+      return r;
+    };
+    const intake = new ZipIntake({ dataDir, store: app.files!, runner: slow, now: () => clock });
+    const onlyLeftOut = makeZip([{ name: "d.exe", data: Buffer.from("MZ") }, { name: "h.txt" }]);
+    expect(
+      await intake.take({
+        userId: f.users.owner.id,
+        conversationId: conv.id,
+        uploadId: crypto.randomUUID(),
+        ...received(tmp(), onlyLeftOut),
+        receivedAt: clock,
+      }),
+    ).toEqual({ ok: false, error: "zip_timeout" });
+    expect(workFolders(dataDir)).toEqual([]);
+  });
+
+  it("its 60 seconds run out while a backup holds the write lock (review 1): nothing stored once the lock comes", async () => {
+    const { app, f, dataDir } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    let clock = Date.now();
+    const intake = new ZipIntake({
+      dataDir,
+      store: app.files!,
+      runner: inProcessUnzipper(),
+      now: () => clock,
+    });
+    const storing = vi.spyOn(app.files!, "addAll");
+    let release!: () => void;
+    const backup = app.fileWrites.exclusive(() => new Promise<void>((resolve) => (release = resolve)));
+    const outcome = intake.take({
+      userId: f.users.owner.id,
+      conversationId: conv.id,
+      uploadId: crypto.randomUUID(),
+      ...received(tmp()),
+      receivedAt: clock,
+    });
+    // At the store, waiting for the lock: then 60 s and 1 ms after it was received, the backup ends.
+    await vi.waitFor(() => expect(storing).toHaveBeenCalledTimes(1));
+    clock += ZIP_INTAKE.timeoutMs + 1;
+    release();
+    await backup;
+    expect(await outcome).toEqual({ ok: false, error: "zip_timeout" });
+    expect(app.files!.list(conv.id)).toEqual([]);
+    expect(storedFiles(app, f.users.owner.id, conv.id)).toEqual([]);
+    expect(workFolders(dataDir)).toEqual([]);
+  });
+
+  it("its 60 seconds run out while its files are moved in (review 1): the moves undone, nothing stored", async () => {
+    let clock = Date.now();
+    const { app, f, dataDir } = await newApp({
+      files: {
+        zipFault: (at, index) => {
+          if (at === "move" && index === 1) clock += ZIP_INTAKE.timeoutMs + 1;
+        },
+      },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const intake = new ZipIntake({
+      dataDir,
+      store: app.files!,
+      runner: inProcessUnzipper(),
+      now: () => clock,
+    });
+    expect(
+      await intake.take({
+        userId: f.users.owner.id,
+        conversationId: conv.id,
+        uploadId: crypto.randomUUID(),
+        ...received(tmp()),
+        receivedAt: clock,
+      }),
+    ).toEqual({ ok: false, error: "zip_timeout" });
+    expect(app.files!.list(conv.id)).toEqual([]);
+    expect(storedFiles(app, f.users.owner.id, conv.id)).toEqual([]);
     expect(workFolders(dataDir)).toEqual([]);
   });
 
@@ -960,31 +1279,31 @@ describe("the receiver's deadline, turns and failures", () => {
 });
 
 describe("the run: what it may touch, and what its answer may say", () => {
-  it("sandboxed: reads the one zip, writes only its out folder, no network, no environment but its switch", () => {
-    const job = {
-      path: "/z/in/archive.zip",
-      out: "/z/out",
-      bytes: 10,
-      kinds: ZIP_KINDS,
-      entryBytes: FILE_LIMITS.bytes,
-    };
-    const o = unzipRunOptions(job, 42_000, "/node");
-    expect(o).toMatchObject({
-      command: "/node",
-      read: ["/z/in/archive.zip"],
-      write: ["/z/out"],
-      network: "none",
-      noFlagChanges: true,
-      env: { AGENTLEE_UNZIP_WORKER: "1" },
-      timeoutMs: 42_000,
-    });
-    expect(JSON.parse(o.stdin)).toEqual(job);
+  it("sandboxed: reads the one zip; the list writes nothing, the extract only its out folder; no network, no environment but its switch", () => {
+    const list: UnzipJob = { mode: "list", path: "/z/in/archive.zip", bytes: 10 };
+    const extract: UnzipJob = { ...list, mode: "extract", out: "/z/out", take: [0, 2] };
+    for (const [job, write] of [
+      [list, []],
+      [extract, ["/z/out"]],
+    ] as const) {
+      const o = unzipRunOptions(job, 42_000, "/node");
+      expect(o).toMatchObject({
+        command: "/node",
+        read: ["/z/in/archive.zip"],
+        write,
+        network: "none",
+        noFlagChanges: true,
+        env: { AGENTLEE_UNZIP_WORKER: "1" },
+        timeoutMs: 42_000,
+      });
+      expect(JSON.parse(o.stdin)).toEqual(job);
+    }
   });
 
   it("its outcomes: killed for time, memory or output, aborted, not started, an answer that cannot be read", async () => {
     const result = (r: Partial<RunResult>) => async () =>
       ({ code: 0, stdout: "", stderr: "", ...r }) as RunResult;
-    const job = { path: "x", out: "y", bytes: 1, kinds: ZIP_KINDS, entryBytes: 1 };
+    const job: UnzipJob = { mode: "list", path: "x", bytes: 1 };
     const o = { timeoutMs: 1000, signal: new AbortController().signal };
     expect(await sandboxedUnzipper(result({ killed: "timeout" }))(job, o)).toEqual({
       ok: false,
@@ -1016,72 +1335,126 @@ describe("the run: what it may touch, and what its answer may say", () => {
     });
   });
 
-  it("an answer is read strictly: a kind the app does not take, a size over the limit, an unknown reason — unreadable", () => {
-    const ok = (entries: unknown[]) => readUnzipAnswer(JSON.stringify({ ok: true, entries }));
+  it("an answer is read strictly for its run: a list of places once each with sizes the reader allows; written: exactly what was asked", () => {
+    const list: UnzipJob = { mode: "list", path: "x", bytes: 1 };
+    const extract: UnzipJob = { mode: "extract", path: "x", bytes: 1, out: "y", take: [0, 2] };
+    const answer = (job: UnzipJob, r: unknown) => readUnzipAnswer(JSON.stringify(r), job);
+    const unreadable = { ok: false, code: "unreadable" };
     expect(
-      ok([
-        { i: 0, name: "a.txt", kind: "txt", bytes: 3 },
-        { i: 1, name: "b.exe", skip: "unsupported" },
-      ]).ok,
+      answer(list, {
+        ok: true,
+        entries: [
+          { i: 0, name: "a.txt", size: 3 },
+          { i: 2, name: "b.exe", size: 0 },
+        ],
+      }).ok,
     ).toBe(true);
     for (const bad of [
-      { i: 0, name: "a.svg", kind: "svg", bytes: 3 },
-      { i: 0, name: "a.txt", kind: "txt", bytes: FILE_LIMITS.bytes + 1 },
-      { i: 0, name: "a.txt", kind: "txt", bytes: 0 },
-      { i: 0, name: "a.txt", skip: "other" },
-      { i: "0", name: "a.txt", kind: "txt", bytes: 3 },
-      { i: -1, name: "a.txt", kind: "txt", bytes: 3 },
+      [{ i: -1, name: "a.txt", size: 3 }],
+      [{ i: "0", name: "a.txt", size: 3 }],
+      [{ i: 0, name: 7, size: 3 }],
+      [{ i: 0, name: "a.txt", size: 256 * MB + 1 }],
+      [
+        { i: 0, name: "a.txt", size: 3 },
+        { i: 0, name: "b.txt", size: 3 },
+      ],
     ])
-      expect(ok([bad]), JSON.stringify(bad)).toEqual({ ok: false, code: "unreadable" });
-    // One place twice: the same out file would be taken twice.
+      expect(answer(list, { ok: true, entries: bad }), JSON.stringify(bad)).toEqual(unreadable);
     expect(
-      ok([
-        { i: 0, name: "a.txt", kind: "txt", bytes: 3 },
-        { i: 0, name: "b.txt", kind: "txt", bytes: 3 },
-      ]),
-    ).toEqual({ ok: false, code: "unreadable" });
-    expect(
-      readUnzipAnswer(JSON.stringify({ ok: false, code: "extract_zip_invalid", reason: "crc" })),
-    ).toEqual({
+      answer(extract, {
+        ok: true,
+        written: [
+          { i: 0, bytes: 3 },
+          { i: 2, bytes: 5 },
+        ],
+      }).ok,
+    ).toBe(true);
+    for (const bad of [
+      [{ i: 0, bytes: 3 }],
+      [
+        { i: 0, bytes: 3 },
+        { i: 1, bytes: 3 },
+      ],
+      [
+        { i: 0, bytes: 3 },
+        { i: 0, bytes: 3 },
+      ],
+      [
+        { i: 0, bytes: 0 },
+        { i: 2, bytes: 3 },
+      ],
+      [
+        { i: 0, bytes: FILE_LIMITS.bytes + 1 },
+        { i: 2, bytes: 3 },
+      ],
+    ])
+      expect(answer(extract, { ok: true, written: bad }), JSON.stringify(bad)).toEqual(unreadable);
+    expect(answer(list, { ok: true, written: [] })).toEqual(unreadable);
+    expect(answer(list, { ok: false, code: "extract_zip_invalid", reason: "crc" })).toEqual({
       ok: false,
       code: "extract_zip_invalid",
       reason: "crc",
     });
   });
 
+  it("what the app takes is decided here by the shared rules (review 1), never by a rule of the worker's", () => {
+    const cases: [string, number, unknown][] = [
+      ["보고서.PDF", 3, { kind: "pdf" }],
+      ["폴더/사진.JPEG", 3, { kind: "jpg" }],
+      ["archive.tar.md", 3, { kind: "md" }],
+      ["회의.MOV", 3, { kind: "mp4" }],
+      ["d.exe", 3, { skip: "unsupported" }],
+      ["README", 3, { skip: "unsupported" }],
+      [".pdf", 3, { skip: "unsupported" }],
+      ["안.ZIP", 3, { skip: "nested" }],
+      ["빈.exe", 0, { skip: "unsupported" }],
+      ["빈.txt", 0, { skip: "empty" }],
+      ["큰.txt", FILE_LIMITS.bytes + 1, { skip: "too_large" }],
+      ["딱.txt", FILE_LIMITS.bytes, { kind: "txt" }],
+    ];
+    for (const [name, size, want] of cases) expect(entryVerdict({ name, size }), name).toEqual(want);
+    // The worker's list says names and sizes only — no kind, no verdict.
+    return unzip({ mode: "list" }, { buffer: fixture("c8.zip") }).then((r: { entries: object[] }) => {
+      for (const e of r.entries) expect(Object.keys(e).sort()).toEqual(["i", "name", "size"]);
+    });
+  });
+
   it.skipIf(process.platform !== "darwin")(
-    "in the macOS sandbox: the same entries as in process; a name out of the archive and a lying header refused",
+    "in the macOS sandbox: the same list and the same files as in process; a name out of the archive and a lying header refused",
     async () => {
-      const run = async (body: Buffer, runner: UnzipRunner) => {
+      const both = async (body: Buffer, runner: UnzipRunner) => {
         const dir = tmp();
         fs.mkdirSync(path.join(dir, "in"));
         fs.mkdirSync(path.join(dir, "out"));
         const file = path.join(dir, "in", "archive.zip");
         fs.writeFileSync(file, body);
-        const r = await runner(
-          {
-            path: file,
-            out: path.join(dir, "out"),
-            bytes: body.length,
-            kinds: ZIP_KINDS,
-            entryBytes: FILE_LIMITS.bytes,
-          },
-          { timeoutMs: 30_000, signal: new AbortController().signal },
+        const o = { timeoutMs: 30_000, signal: new AbortController().signal };
+        const list = await runner({ mode: "list", path: file, bytes: body.length }, o);
+        if (!list.ok || !("entries" in list)) return { list };
+        const take = list.entries.filter((e) => "kind" in entryVerdict(e)).map((e) => e.i);
+        const got = await runner(
+          { mode: "extract", path: file, bytes: body.length, out: path.join(dir, "out"), take },
+          o,
         );
-        return { r, written: fs.readdirSync(path.join(dir, "out")).sort() };
+        return { list, got, written: fs.readdirSync(path.join(dir, "out")).sort() };
       };
-      const sandboxed = await run(fixture("c8.zip"), sandboxedUnzipper());
-      expect(sandboxed).toEqual(await run(fixture("c8.zip"), inProcessUnzipper()));
-      expect(sandboxed.r.ok).toBe(true);
-      expect((await run(fixture("path.zip"), sandboxedUnzipper())).r).toEqual({
+      const sandboxed = await both(fixture("c8.zip"), sandboxedUnzipper());
+      expect(sandboxed).toEqual(await both(fixture("c8.zip"), inProcessUnzipper()));
+      expect(sandboxed.got?.ok).toBe(true);
+      expect((await both(fixture("path.zip"), sandboxedUnzipper())).list).toEqual({
         ok: false,
         code: "extract_path_escape",
         reason: "path",
       });
-      expect((await run(fixture("bomb.zip"), sandboxedUnzipper())).r).toEqual({
+      expect((await both(fixture("bomb.zip"), sandboxedUnzipper())).got).toEqual({
         ok: false,
         code: "extract_too_large",
         reason: "bomb",
+      });
+      expect((await both(fixture("zip64.zip"), sandboxedUnzipper())).list).toEqual({
+        ok: false,
+        code: "extract_zip_invalid",
+        reason: "zip64",
       });
     },
     60_000,

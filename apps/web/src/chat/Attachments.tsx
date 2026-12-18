@@ -205,7 +205,10 @@ export function useAttachments(
     itemsRef.current = [...restored, ...itemsRef.current];
     setItems((xs) => [...restored, ...xs]);
   }, []);
+  /** The conversation's latest list (#372 review 1: a zip's late answer is read against it). */
+  const latest = useRef(existing);
   useEffect(() => {
+    latest.current = existing;
     restoreChips(existing, seen.current, register, watch, heldRef.current?.(), underWay.current);
   }, [existing, register, watch]);
 
@@ -219,11 +222,10 @@ export function useAttachments(
       );
       const ours = (f: UploadedFile) =>
         mine.has(f.id) || (f.uploadId !== null && uploading.has(uploadOf(f.uploadId)!));
-      // A zip being unpacked (#372) holds as many places as the list already shows of it — one at least.
+      // A zip being unpacked (#372) holds as many places as the list already shows of it — one at least; its files
+      // sent meanwhile from another tab among them (review 1).
       const listedOf = (uploadId: string) =>
-        existing.filter(
-          (f) => f.messageId === null && uploadOf(f.uploadId) === uploadId && !gone.current.has(f.id),
-        ).length;
+        existing.filter((f) => uploadOf(f.uploadId) === uploadId && !gone.current.has(f.id)).length;
       const places = (x: Attachment) =>
         x.status === "failed"
           ? 0
@@ -275,14 +277,18 @@ export function useAttachments(
                 return;
               }
               void qc.invalidateQueries({ queryKey: ["files", id] });
-              // Its entries take the zip's chip's place, in zip order, each watched like an upload.
-              const entries = got.files.map((f): Attachment => ({
-                key: `a${++seq}`,
-                name: f.name,
-                bytes: f.bytes,
-                status: "done",
-                file: f,
-              }));
+              // Its entries take the zip's chip's place, in zip order, each watched like an upload — but none the
+              // latest list shows as sent already (from another tab, say: review 1), never offered to be sent again.
+              const sent = new Set(latest.current.flatMap((f) => (f.messageId !== null ? [f.id] : [])));
+              const entries = got.files
+                .filter((f) => !sent.has(f.id))
+                .map((f): Attachment => ({
+                  key: `a${++seq}`,
+                  name: f.name,
+                  bytes: f.bytes,
+                  status: "done",
+                  file: f,
+                }));
               itemsRef.current = itemsRef.current.flatMap((x) => (x.key === a.key ? entries : [x]));
               setItems((xs) => xs.flatMap((x) => (x.key === a.key ? entries : [x])));
               for (const c of entries) watch(c.key, c.file!.id);

@@ -149,6 +149,16 @@ def main():
     out("path.zip", by_hand([memo, ("../x.txt", b"x\n", None)]))
     out("bomb.zip", by_hand([memo, ("bomb.txt", b" " * (10 * MB), 1024)]))
 
+    # ZIP64 (#372 review 1): a small file the standard tool writes with its ZIP64 extensions forced — the marks are in
+    # its local header only (sizes 0xFFFFFFFF and the ZIP64 extra field); its central entry and end record look plain.
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        info = zipfile.ZipInfo("메모.txt", date_time=WHEN)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with z.open(info, "w", force_zip64=True) as f:
+            f.write("ZIP64로 쓴 메모\n".encode())
+    out("zip64.zip", b.getvalue())
+
     # C11: two and four files to take.
     notes = [(n, ("%s 메모\n" % n).encode()) for n in ("가.txt", "나.txt", "다.txt", "라.txt")]
     out("c11-two.zip", standard(notes[:2]))

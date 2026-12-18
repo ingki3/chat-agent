@@ -442,6 +442,27 @@ describe("C11 — places", () => {
     expect(calls.posts, "uploads sent").toBe(0);
   });
 
+  it("its files sent from another tab meanwhile (review 1): they count as places, and its late answer never offers them again", async () => {
+    sentBefore(17);
+    open();
+    await settle();
+    next = { names: ["가.txt", "나.txt", "다.txt"] };
+    now.add([new File(["PK"], "묶음.zip")]);
+    await settle();
+    // Stored, then sent with a message in another tab, before this one heard back: the list shows them sent.
+    stored = stored.map((f) => (f.uploadId?.includes(":") ? { ...f, messageId: "m-other" } : f));
+    await listArrives();
+    now.add([file("1.txt")]);
+    await settle();
+    expect(statuses()).toEqual(["uploading", "failed"]);
+    expect(calls.posts, "uploads sent").toBe(0);
+    zips[0]!.back();
+    await settle();
+    expect(statuses()).toEqual(["failed"]);
+    expect(now.ready).toEqual([]);
+    expect(calls.extracts).toEqual([]);
+  });
+
   it("refused for room: the chip gives the places left and the files the zip holds (C11(a))", async () => {
     sentBefore(17);
     open();

@@ -5,8 +5,12 @@
 // disk, and an entry name that could point outside the archive (`../`, `/abs`, `C:`, `\`) refuses the whole file
 // (zip slip): an archive that holds one is not a document we read.
 //
-// Refused: ZIP64, multi-disk archives, encrypted entries, methods other than stored/deflate, duplicate names,
-// entries that overlap the central directory or each other's bounds, sizes or CRC-32 that do not match.
+// Refused: ZIP64 (any of its marks — #372 review 1: the end records, a central entry, a local header, an extra
+// field), multi-disk archives (the end record or an entry's own disk), encrypted entries, methods other than
+// stored/deflate, duplicate names, a central directory other than as long as the end record says, entries whose
+// local header or data lie outside the archive's data or overlap each other, sizes or CRC-32 that do not match. The
+// structure is checked for every entry when the archive is opened, whether the entry is ever read or not; an
+// entry's own CRC and size only when it is read.
 //
 // The zip receiver (#372, unzip.mjs) reads its archives through this same reader: every refusal carries one fixed
 // `reason` (below) so it can say which rule refused, and `entries` lists what the central directory says of each
@@ -46,6 +50,23 @@ export const ZIP_LIMITS = {
 const EOCD = 0x06054b50;
 const CEN = 0x02014b50;
 const LOC = 0x04034b50;
+/** The ZIP64 end of central directory locator, right before the end record of a ZIP64 archive. */
+const ZIP64_LOCATOR = 0x07064b50;
+/** The ZIP64 extended information extra field. */
+const ZIP64_EXTRA = 0x0001;
+
+/** Whether an extra field area holds a ZIP64 field (read as id/size pairs; an area that is not one stops the look). */
+function hasZip64Extra(buf, from, length) {
+  const end = from + length;
+  for (let q = from; q + 4 <= end;) {
+    const id = buf.readUInt16LE(q);
+    const size = buf.readUInt16LE(q + 2);
+    if (q + 4 + size > end) return false;
+    if (id === ZIP64_EXTRA) return true;
+    q += 4 + size;
+  }
+  return false;
+}
 
 /** Longest entry name, in characters. */
 export const MAX_NAME_CHARS = 1024;
@@ -119,19 +140,31 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
   const count = buf.readUInt16LE(eocd + 10);
   const cdSize = buf.readUInt32LE(eocd + 12);
   const cdOffset = buf.readUInt32LE(eocd + 16);
-  // ZIP64 (0xFFFF / 0xFFFFFFFF markers) and spanned archives are not read.
-  if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff)
+  const commentLen = buf.readUInt16LE(eocd + 20);
+  // ZIP64 (its 0xFFFF / 0xFFFFFFFF markers, or its locator right before this record) and spanned archives are not read.
+  if (
+    count === 0xffff ||
+    countHere === 0xffff ||
+    disk === 0xffff ||
+    cdDisk === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff ||
+    (eocd >= 20 && buf.readUInt32LE(eocd - 20) === ZIP64_LOCATOR)
+  )
     throw refuse("extract_zip_invalid", "zip64");
   if (disk !== 0 || cdDisk !== 0 || countHere !== count) throw refuse("extract_zip_invalid", "split");
   if (count > limits.maxEntries) throw refuse("extract_too_large", "entries");
-  if (cdOffset + cdSize > eocd) throw refuse("extract_zip_invalid", "damaged");
+  // The directory and the record's own comment lie where the record says.
+  if (cdOffset + cdSize > eocd || eocd + 22 + commentLen > buf.length)
+    throw refuse("extract_zip_invalid", "damaged");
 
   const entries = new Map();
   const listed = [];
   let declared = 0;
   let p = cdOffset;
+  const cdEnd = cdOffset + cdSize;
   for (let i = 0; i < count; i++) {
-    if (p + 46 > eocd || buf.readUInt32LE(p) !== CEN) throw refuse("extract_zip_invalid", "damaged");
+    if (p + 46 > cdEnd || buf.readUInt32LE(p) !== CEN) throw refuse("extract_zip_invalid", "damaged");
     const flags = buf.readUInt16LE(p + 8);
     const method = buf.readUInt16LE(p + 10);
     const crc = buf.readUInt32LE(p + 16);
@@ -139,10 +172,12 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
     const usize = buf.readUInt32LE(p + 24);
     const nameLen = buf.readUInt16LE(p + 28);
     const extraLen = buf.readUInt16LE(p + 30);
-    const commentLen = buf.readUInt16LE(p + 32);
+    const entryCommentLen = buf.readUInt16LE(p + 32);
+    const diskStart = buf.readUInt16LE(p + 34);
     const local = buf.readUInt32LE(p + 42);
-    const end = p + 46 + nameLen + extraLen + commentLen;
-    if (end > eocd) throw refuse("extract_zip_invalid", "damaged");
+    const end = p + 46 + nameLen + extraLen + entryCommentLen;
+    if (end > cdEnd) throw refuse("extract_zip_invalid", "damaged");
+    const zip64Extra = hasZip64Extra(buf, p + 46 + nameLen, extraLen);
     const raw = buf.subarray(p + 46, p + 46 + nameLen);
     const utf8 = (flags & 0x800) !== 0;
     // Bit 11: UTF-8 names; otherwise CP437 — read as latin1 (the names we look for are ASCII).
@@ -155,29 +190,53 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
     if (entries.has(name)) throw refuse("extract_zip_invalid", "duplicate");
     if (flags & 0x1) throw refuse("extract_zip_invalid", "encrypted");
     if (method !== 0 && method !== 8) throw refuse("extract_zip_invalid", "method");
-    if (csize === 0xffffffff || usize === 0xffffffff || local === 0xffffffff)
+    if (
+      csize === 0xffffffff ||
+      usize === 0xffffffff ||
+      local === 0xffffffff ||
+      diskStart === 0xffff ||
+      zip64Extra
+    )
       throw refuse("extract_zip_invalid", "zip64");
+    // The entry starts on another disk: part of a spanned archive.
+    if (diskStart !== 0) throw refuse("extract_zip_invalid", "split");
     if (method === 0 && csize !== usize) throw refuse("extract_zip_invalid", "damaged");
     if (usize > limits.maxEntryBytes) throw refuse("extract_too_large", "entry_size");
     if (usize > 1024 * 1024 && usize / Math.max(1, csize) > limits.maxRatio)
       throw refuse("extract_too_large", "ratio");
     declared += usize;
-    if (local + 30 > cdOffset) throw refuse("extract_zip_invalid", "damaged");
-    entries.set(name, { method, crc, csize, usize, local });
+    // Its local header, for every entry (read later or never): in the data area, not ZIP64, its data inside too.
+    if (local + 30 > cdOffset || buf.readUInt32LE(local) !== LOC)
+      throw refuse("extract_zip_invalid", "damaged");
+    const lName = buf.readUInt16LE(local + 26);
+    const lExtra = buf.readUInt16LE(local + 28);
+    const start = local + 30 + lName + lExtra;
+    if (start > cdOffset) throw refuse("extract_zip_invalid", "damaged");
+    if (
+      buf.readUInt32LE(local + 18) === 0xffffffff ||
+      buf.readUInt32LE(local + 22) === 0xffffffff ||
+      hasZip64Extra(buf, local + 30 + lName, lExtra)
+    )
+      throw refuse("extract_zip_invalid", "zip64");
+    if (start + csize > cdOffset) throw refuse("extract_zip_invalid", "damaged");
+    entries.set(name, { method, crc, csize, usize, local, start });
     listed.push({ name, raw, utf8, usize, csize, dir: name.endsWith("/") });
   }
+  // The directory is exactly as long as the end record says.
+  if (p !== cdEnd) throw refuse("extract_zip_invalid", "damaged");
+  // No two entries share bytes (a local header and its data): one archive, one place for each.
+  const spans = [...entries.values()].sort((a, b) => a.local - b.local);
+  for (let k = 1; k < spans.length; k++)
+    if (spans[k].local < spans[k - 1].start + spans[k - 1].csize)
+      throw refuse("extract_zip_invalid", "damaged");
   if (declared > limits.maxTotalBytes) throw refuse("extract_too_large", "total");
 
   let total = 0;
   const read = (name) => {
     const e = entries.get(name);
     if (!e) return undefined;
-    if (buf.readUInt32LE(e.local) !== LOC) throw refuse("extract_zip_invalid", "damaged");
-    const lName = buf.readUInt16LE(e.local + 26);
-    const lExtra = buf.readUInt16LE(e.local + 28);
-    const start = e.local + 30 + lName + lExtra;
-    if (start + e.csize > cdOffset) throw refuse("extract_zip_invalid", "damaged");
-    const data = buf.subarray(start, start + e.csize);
+    // Its place was checked when the archive was opened.
+    const data = buf.subarray(e.start, e.start + e.csize);
     let out;
     if (e.method === 0) out = data;
     else {

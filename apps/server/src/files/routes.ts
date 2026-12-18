@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import type { Readable } from "node:stream";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   FILE_ERRORS,
   FILE_LIMITS,
@@ -30,8 +30,15 @@ import { segmentLocator, unitAddressOf, unitHashOf } from "./text.js";
 import { resolveTarget, VIEW_LIMIT, VIEW_MAX, viewSegment, viewWindow } from "./viewer.js";
 import { scrubKnownDeep } from "../secrets/known.js";
 import { sharedWith, viewOf } from "../shares/projection.js";
-import { FileLimitError, toUploadedFile, UPLOAD_ID, UploadCancelledError, type FileStore } from "./store.js";
-import type { ZipIntake } from "./zip.js";
+import {
+  FileLimitError,
+  toUploadedFile,
+  UPLOAD_ID,
+  UploadCancelledError,
+  UploadIdTakenError,
+  type FileStore,
+} from "./store.js";
+import type { ZipIntake, ZipOutcome } from "./zip.js";
 
 /** Resource kind of one uploaded file: its uploader, and shared viewers whose projection holds it (#29). */
 export const FILE_KIND = "file";
@@ -141,20 +148,20 @@ function startsAsZip(file: string): boolean {
   }
 }
 
-type Received = { bytes: number; sha256: string } | "too_large" | "aborted";
+type ReceiveResult = { bytes: number; sha256: string } | "too_large" | "aborted";
 
 /**
  * Streams the request body into `dest` (created new, owner-only), counting and hashing as it goes — never more
  * than `max` bytes are written and the body is never held in memory. Over `max`: stops reading at once
  * ("too_large"); the caller answers and closes the connection, so the rest is never received.
  */
-export function receive(src: Readable, dest: string, max: number): Promise<Received> {
+export function receive(src: Readable, dest: string, max: number): Promise<ReceiveResult> {
   return new Promise((resolve, reject) => {
     const out = fs.createWriteStream(dest, { flags: "wx", mode: 0o600 });
     const hash = crypto.createHash("sha256");
     let bytes = 0;
     let settled = false;
-    const stop = (r: Received | Error) => {
+    const stop = (r: ReceiveResult | Error) => {
       if (settled) return;
       settled = true;
       src.off("data", onData);
@@ -210,6 +217,30 @@ export function receive(src: Readable, dest: string, max: number): Promise<Recei
     src.resume();
   });
 }
+
+/** A body an upload route took in (#22; a zip's too, #372): who sent it where, and the temporary file it is in. */
+type Received = { userId: string; conversationId: string; uploadId: string; name: string; tmp: string } & {
+  bytes: number;
+  sha256: string;
+};
+type Refusal = FileError | "invalid_request";
+
+/**
+ * A store's refusal as both upload routes answer it (#22, #372); "not_found" for a conversation that went while the
+ * body came in, undefined for an error neither route answers.
+ */
+function storeRefusal(e: unknown): Refusal | "not_found" | undefined {
+  if (e instanceof FileLimitError) return "too_many_files";
+  if (e instanceof UploadCancelledError) return "upload_cancelled";
+  // The same upload id twice — as a file or as a zip (#372 review 1): a client error.
+  if (e instanceof UploadIdTakenError || (e as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE")
+    return "invalid_request";
+  if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_FOREIGNKEY") return "not_found";
+  return undefined;
+}
+
+const notFound = (reply: FastifyReply) =>
+  reply.code(404).header("Cache-Control", "no-store").send({ error: "not_found" });
 
 function decodeName(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw || raw.length > 4096) return undefined;
@@ -296,8 +327,59 @@ export function registerFileRoutes(
     },
   );
 
-  // The upload route reads its body itself (streamed to disk): its own scope, with a parser that hands the
-  // request stream over untouched. Fastify's body limit does not apply to it — `receive` enforces ours.
+  /**
+   * What every upload goes through before its own checks (#22; a zip too — one intake, #372 review 1): the body's
+   * type, the name (`accepts`: the format the route takes), the upload id, a cancel already on record, the declared
+   * length, a free place (a zip: one at least — its files are counted once it is open); then the body, streamed into a
+   * temporary file (50 MB at most, not empty). `taken` checks and keeps what came, and answers; the temporary file
+   * goes afterwards whatever happened. Refusals go through `refuse` — each route logs its own event.
+   */
+  const intake = async (
+    req: FastifyRequest<{ Params: { id: string } }>,
+    o: {
+      accepts: (name: string) => boolean;
+      refuse: (error: Refusal, close: boolean) => FastifyReply;
+      aborted: () => FastifyReply;
+      taken: (u: Received) => Promise<FastifyReply>;
+    },
+  ): Promise<FastifyReply> => {
+    const userId = req.ctx.user!.id;
+    const conversationId = req.params.id;
+    const type = String(req.headers["content-type"] ?? "")
+      .split(";")[0]!
+      .trim()
+      .toLowerCase();
+    if (type !== "application/octet-stream") return o.refuse("invalid_request", true);
+    const name = decodeName(req.headers[FILE_NAME_HEADER]);
+    if (!name) return o.refuse("invalid_request", true);
+    const uploadId = String(req.headers[UPLOAD_ID_HEADER] ?? "");
+    if (!UPLOAD_ID.test(uploadId)) return o.refuse("invalid_request", true);
+    // Cancelled before it was even sent: nothing is read, and the cancel is resolved.
+    if (store.takeCancel(userId, uploadId)) return o.refuse("upload_cancelled", true);
+    if (!o.accepts(name)) return o.refuse("file_type_unsupported", true);
+    const declared = Number(req.headers["content-length"] ?? NaN);
+    if (Number.isFinite(declared) && declared > FILE_LIMITS.bytes) return o.refuse("file_too_large", true);
+    // Early answer for the common case; the store checks again (concurrent uploads).
+    if (store.placesTaken(conversationId) >= FILE_LIMITS.perConversation)
+      return o.refuse("too_many_files", true);
+    const body = req.body as Readable | undefined;
+    if (!body || typeof body.on !== "function") return o.refuse("file_empty", false);
+
+    const tmp = store.tempFile();
+    try {
+      const got = await receive(body, tmp, FILE_LIMITS.bytes);
+      if (got === "too_large") return o.refuse("file_too_large", true);
+      // The client went away mid-body: nobody reads this answer, but the request is finished properly.
+      if (got === "aborted") return o.aborted();
+      if (got.bytes === 0) return o.refuse("file_empty", false);
+      return await o.taken({ userId, conversationId, uploadId, name, tmp, ...got });
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  };
+
+  // The upload routes read their body themselves (streamed to disk): their own scope, with a parser that hands the
+  // request stream over untouched. Fastify's body limit does not apply to them — `receive` enforces ours.
   void app.register(async (scope) => {
     scope.removeAllContentTypeParsers();
     scope.addContentTypeParser("*", (_req, payload, done) => done(null, payload));
@@ -306,162 +388,104 @@ export function registerFileRoutes(
       { config: { resource: { kind: "conversation", action: "write" } } },
       async (req, reply) => {
         const started = Date.now();
-        const userId = req.ctx.user!.id;
-        const conversationId = req.params.id;
         const done = (fileCode: (typeof FILE_CODES)[number], level: "info" | "warn" = "warn") =>
           logEvent(req.log, level, "file.uploaded", {
-            userId,
-            conversationId,
+            userId: req.ctx.user!.id,
+            conversationId: req.params.id,
             fileCode,
             durationMs: Date.now() - started,
           });
-        const refuse = (error: FileError | "invalid_request", close = true) => {
+        const refuse = (error: Refusal, close: boolean) => {
           done(error);
           return fail(reply, error, close);
         };
-        const type = String(req.headers["content-type"] ?? "")
-          .split(";")[0]!
-          .trim()
-          .toLowerCase();
-        if (type !== "application/octet-stream") return refuse("invalid_request");
-        const name = decodeName(req.headers[FILE_NAME_HEADER]);
-        if (!name) return refuse("invalid_request");
-        const uploadId = String(req.headers[UPLOAD_ID_HEADER] ?? "");
-        if (!UPLOAD_ID.test(uploadId)) return refuse("invalid_request");
-        // Cancelled before it was even sent: nothing is read, and the cancel is resolved.
-        if (store.takeCancel(userId, uploadId)) return refuse("upload_cancelled");
-        const kind = fileKindOf(name);
-        if (!kind) return refuse("file_type_unsupported");
-        const declared = Number(req.headers["content-length"] ?? NaN);
-        if (Number.isFinite(declared) && declared > FILE_LIMITS.bytes) return refuse("file_too_large");
-        // Early answer for the common case; the insert checks again (concurrent uploads).
-        if (store.placesTaken(conversationId) >= FILE_LIMITS.perConversation) return refuse("too_many_files");
-        const body = req.body as Readable | undefined;
-        if (!body || typeof body.on !== "function") return refuse("file_empty", false);
-
-        const tmp = store.tempFile();
-        try {
-          const got = await receive(body, tmp, FILE_LIMITS.bytes);
-          if (got === "too_large") return refuse("file_too_large");
-          if (got === "aborted") {
-            // The client went away mid-body: nobody reads this answer, but the request is finished properly.
+        return intake(req, {
+          accepts: (name) => fileKindOf(name) !== undefined,
+          refuse,
+          aborted: () => {
             done("file_aborted");
             return fail(reply, "invalid_request", true);
-          }
-          if (got.bytes === 0) return refuse("file_empty", false);
-          if (!contentMatches(tmp, kind)) return refuse("file_type_mismatch", false);
-          try {
-            const row = await store.add({ userId, conversationId, uploadId, name, kind, ...got, tmp });
-            done("file_ok", "info");
-            // Its text is read in the background (#48); the file tools wait for it.
-            extracts?.enqueue(row.id);
-            return reply.code(201).header("Cache-Control", "no-store").send(toUploadedFile(row));
-          } catch (e) {
-            if (e instanceof FileLimitError) return refuse("too_many_files", false);
-            if (e instanceof UploadCancelledError) return refuse("upload_cancelled", false);
-            // The same upload id twice (unique per user): a client error.
-            if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE")
-              return refuse("invalid_request", false);
-            // The conversation went while the file was coming in (its foreign key).
-            if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_FOREIGNKEY")
-              return reply.code(404).header("Cache-Control", "no-store").send({ error: "not_found" });
-            throw e;
-          }
-        } finally {
-          fs.rmSync(tmp, { force: true });
-        }
+          },
+          taken: async (u) => {
+            const kind = fileKindOf(u.name)!;
+            if (!contentMatches(u.tmp, kind)) return refuse("file_type_mismatch", false);
+            try {
+              const row = await store.add({ ...u, kind });
+              done("file_ok", "info");
+              // Its text is read in the background (#48); the file tools wait for it.
+              extracts?.enqueue(row.id);
+              return reply.code(201).header("Cache-Control", "no-store").send(toUploadedFile(row));
+            } catch (e) {
+              const refusal = storeRefusal(e);
+              if (refusal === "not_found") return notFound(reply);
+              if (refusal) return refuse(refusal, false);
+              throw e;
+            }
+          },
+        });
       },
     );
 
-    // A zip (#372): received like an upload (the same checks of the zip file itself), then unpacked by `ZipIntake`
-    // — its entries become the conversation's files, all of them or none. 201 `ZipUploadResponse`.
+    // A zip (#372): the same intake as an upload, then — the zip file being one — unpacked by `ZipIntake`: its entries
+    // become the conversation's files, all of them or none. 201 `ZipUploadResponse`.
     scope.post<{ Params: { id: string } }>(
       "/api/conversations/:id/zips",
       { config: { resource: { kind: "conversation", action: "write" } } },
       async (req, reply) => {
-        const userId = req.ctx.user!.id;
-        const conversationId = req.params.id;
         // Fixed codes and counts only (#372): never a name, a size or a time of the zip or its entries.
         const done = (zipCode: (typeof ZIP_CODES)[number], counts?: { received: number; skipped: number }) =>
           logEvent(req.log, zipCode === "zip_ok" ? "info" : "warn", "file.zip", { zipCode, ...counts });
-        const refuse = (
-          error: ZipError | FileError | "invalid_request",
-          extra: Record<string, unknown> = {},
-          close = false,
-        ) => {
+        const answer = (error: ZipError | Refusal, extra: Record<string, unknown> = {}, close = false) => {
           done(error);
           const status = (ZIP_STATUS as Record<string, number>)[error] ?? ERROR_STATUS[error as FileError];
           reply.code(status).header("Cache-Control", "no-store");
           if (close) reply.header("Connection", "close");
           return reply.send({ error, ...extra });
         };
-        if (!zips) return refuse("zip_unavailable");
-        const type = String(req.headers["content-type"] ?? "")
-          .split(";")[0]!
-          .trim()
-          .toLowerCase();
-        if (type !== "application/octet-stream") return refuse("invalid_request", {}, true);
-        const name = decodeName(req.headers[FILE_NAME_HEADER]);
-        if (!name) return refuse("invalid_request", {}, true);
-        const uploadId = String(req.headers[UPLOAD_ID_HEADER] ?? "");
-        if (!UPLOAD_ID.test(uploadId)) return refuse("invalid_request", {}, true);
-        if (store.takeCancel(userId, uploadId)) return refuse("upload_cancelled", {}, true);
-        if (!isZipName(name)) return refuse("file_type_unsupported", {}, true);
-        const declared = Number(req.headers["content-length"] ?? NaN);
-        if (Number.isFinite(declared) && declared > FILE_LIMITS.bytes)
-          return refuse("file_too_large", {}, true);
-        // At least one place for it (the entries' count is known only once it is open: checked again then).
-        if (store.placesTaken(conversationId) >= FILE_LIMITS.perConversation)
-          return refuse("too_many_files", {}, true);
-        const body = req.body as Readable | undefined;
-        if (!body || typeof body.on !== "function") return refuse("file_empty");
-
-        const tmp = store.tempFile();
-        try {
-          const got = await receive(body, tmp, FILE_LIMITS.bytes);
-          if (got === "too_large") return refuse("file_too_large", {}, true);
-          if (got === "aborted") {
+        if (!zips) return answer("zip_unavailable");
+        return intake(req, {
+          accepts: isZipName,
+          refuse: (error, close) => answer(error, {}, close),
+          aborted: () => {
             done("file_aborted");
             return fail(reply, "invalid_request", true);
-          }
-          if (got.bytes === 0) return refuse("file_empty");
-          if (!startsAsZip(tmp)) return refuse("file_type_mismatch");
-          let r;
-          try {
-            r = await zips.take({
-              userId,
-              conversationId,
-              uploadId,
-              zip: tmp,
-              bytes: got.bytes,
-              receivedAt: Date.now(),
-            });
-          } catch (e) {
-            // As for an upload: the same upload id twice (unique per user) is a client error; the conversation went
-            // while the zip was coming in or being unpacked (its foreign key). Nothing of the zip was stored.
-            if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE")
-              return refuse("invalid_request");
-            if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_FOREIGNKEY") {
-              done("invalid_request");
-              return reply.code(404).header("Cache-Control", "no-store").send({ error: "not_found" });
+          },
+          taken: async (u) => {
+            if (!startsAsZip(u.tmp)) return answer("file_type_mismatch");
+            let r: ZipOutcome;
+            try {
+              r = await zips.take({
+                userId: u.userId,
+                conversationId: u.conversationId,
+                uploadId: u.uploadId,
+                zip: u.tmp,
+                bytes: u.bytes,
+                receivedAt: Date.now(),
+              });
+            } catch (e) {
+              // Nothing of the zip was stored.
+              const refusal = storeRefusal(e);
+              if (refusal === "not_found") {
+                done("invalid_request");
+                return notFound(reply);
+              }
+              if (refusal) return answer(refusal);
+              throw e;
             }
-            throw e;
-          }
-          if (!r.ok) {
-            const extra = {
-              ...(r.skipped ? { skipped: r.skipped } : {}),
-              ...(r.error === "zip_no_room" ? { remaining: r.remaining, entries: r.entries } : {}),
-            };
-            return refuse(r.error, extra);
-          }
-          done("zip_ok", { received: r.files.length, skipped: r.skipped.length });
-          return reply
-            .code(201)
-            .header("Cache-Control", "no-store")
-            .send({ files: r.files.map(toUploadedFile), skipped: r.skipped } satisfies ZipUploadResponse);
-        } finally {
-          fs.rmSync(tmp, { force: true });
-        }
+            if (!r.ok) {
+              const extra = {
+                ...(r.skipped ? { skipped: r.skipped } : {}),
+                ...(r.error === "zip_no_room" ? { remaining: r.remaining, entries: r.entries } : {}),
+              };
+              return answer(r.error, extra);
+            }
+            done("zip_ok", { received: r.files.length, skipped: r.skipped.length });
+            return reply
+              .code(201)
+              .header("Cache-Control", "no-store")
+              .send({ files: r.files.map(toUploadedFile), skipped: r.skipped } satisfies ZipUploadResponse);
+          },
+        });
       },
     );
   });
