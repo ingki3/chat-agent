@@ -174,7 +174,11 @@ describe("the test configs (#377)", () => {
           `it\\(\\s*${JSON.stringify(title).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*\\{ tags: \\["slow"\\], timeout: [\\d_]+ \\}`,
         ),
       );
-    expect(read("apps/server/test/artifact-export.test.ts").split("\n")[0]).toBe("// @module-tag browser");
+    // Spelled out in pieces: Vitest reads that pragma anywhere in a test file, so the whole of it here would tag this
+    // file `browser` too.
+    expect(read("apps/server/test/artifact-export.test.ts").split("\n")[0]).toBe(
+      ["//", "@module-tag", "browser"].join(" "),
+    );
     const config = read("vitest.config.ts");
     expect(config).toContain('name: "slow"');
     expect(config).toContain('name: "browser"');
