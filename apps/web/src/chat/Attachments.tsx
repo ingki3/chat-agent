@@ -241,15 +241,27 @@ export function useAttachments(
   useEffect(() => {
     latest.current = existing;
     restoreChips(existing, seen.current, register, watch, heldRef.current?.(), underWay.current);
-    // A big file that finished here while this composer was away, sent meanwhile from another tab (#376 review 1): the
-    // list now says so — its chip goes, as a zip's late answer never offers such a file.
+    // A finished file the list now shows as sent — from another tab — is never offered to be sent again (#376 review
+    // 2, the zip's rule): its chip goes, whichever way it came (restored from a list, added here, brought back from the
+    // account's uploads), matched by its file and by its upload — and a new chat no longer goes on for it.
     const sent = sentIn(existing);
-    const went = itemsRef.current.filter((x) => x.big && x.file && sent.has(x.file.id));
+    const sentUploads = new Set(
+      existing.flatMap((f) => (f.messageId !== null && f.uploadId ? [f.uploadId] : [])),
+    );
+    const went = itemsRef.current.filter(
+      (x) =>
+        x.status === "done" &&
+        x.file !== undefined &&
+        (sent.has(x.file.id) || (x.file.uploadId !== null && sentUploads.has(x.file.uploadId))),
+    );
     if (!went.length) return;
     const keys = new Set(went.map((x) => x.key));
     itemsRef.current = itemsRef.current.filter((x) => !keys.has(x.key));
     setItems((xs) => xs.filter((x) => !keys.has(x.key)));
-    for (const x of went) if (x.uploadId) big?.discard(x.uploadId);
+    for (const x of went) {
+      const own = x.uploadId ?? uploadOf(x.file?.uploadId);
+      if (own) big?.discard(own);
+    }
   }, [big, existing, register, watch]);
 
   const add = useCallback(
@@ -392,7 +404,25 @@ export function useAttachments(
   // Big uploads (#376): their chips follow the account's uploads — the ones added here, and (Q5 A) this conversation's
   // under way or finished while this composer was not mounted. A finished one becomes a chip like an upload's (its file
   // seen, its extraction watched); a failed one a failed chip; either is then taken off the account's list.
+  /** Chips the account's uploads brought in, by the conversation their upload belongs to. */
+  const broughtIn = useRef(new Map<string, string>());
+  /** The conversation this composer showed so far. */
+  const shownHere = useRef(conversationId);
   useEffect(() => {
+    // A conversation this composer no longer shows (a new chat that does not go on with it, #376 review 2): the chips
+    // brought in for it, and its files restored from its list, go from here — its uploads go on, and that
+    // conversation's composer shows them all.
+    const was = shownHere.current;
+    shownHere.current = conversationId;
+    const keys = new Set([...broughtIn.current].filter(([, c]) => c !== conversationId).map(([k]) => k));
+    if (was !== undefined && was !== conversationId)
+      for (const x of itemsRef.current)
+        if (x.status === "done" && x.file?.conversationId === was) keys.add(x.key);
+    if (keys.size) {
+      for (const k of keys) broughtIn.current.delete(k);
+      itemsRef.current = itemsRef.current.filter((x) => !keys.has(x.key));
+      setItems((xs) => xs.filter((x) => !keys.has(x.key)));
+    }
     if (!big) return;
     const sync = () => {
       if (!alive.current) return;
@@ -434,6 +464,7 @@ export function useAttachments(
             const added: Attachment = { key: `a${++seq}`, ...done };
             itemsRef.current = [...itemsRef.current, added];
             setItems((xs) => [...xs, added]);
+            if (e.conversationId !== undefined) broughtIn.current.set(added.key, e.conversationId);
             watch(added.key, file.id);
           } else if (chip.file?.id !== file.id) {
             patch(chip.key, done);
@@ -454,6 +485,7 @@ export function useAttachments(
           const added = chip;
           itemsRef.current = [...itemsRef.current, added];
           setItems((xs) => [...xs, added]);
+          if (e.conversationId !== undefined) broughtIn.current.set(added.key, e.conversationId);
         }
         if (e.state === "failed") {
           underWay.current.delete(e.uploadId);

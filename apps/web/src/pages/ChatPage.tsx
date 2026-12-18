@@ -45,7 +45,7 @@ import {
   ZipNotes,
   type Attachment,
 } from "../chat/Attachments.js";
-import { useBigUploads } from "../chat/big-upload.js";
+import { goesOn, useBigUploads } from "../chat/big-upload.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
 import { useDropTarget } from "../chat/FileDrop.js";
@@ -907,52 +907,95 @@ export function NewChatPage() {
    */
   const outbox = useOutbox();
   const big = useBigUploads();
-  // A big upload started on a new-chat screen whose file is under way or unsent there (#376 plan v2 P8 — the account's
-  // uploads keep that while one is left): this screen goes on with its conversation — its chips come back here and a
-  // send goes there. Only once its list shows nothing went to it (another tab may have sent it), and unless it was
-  // deleted meanwhile; else this screen starts a conversation of its own, as ever.
+  // A new chat's big upload whose file is under way or unsent (#376 plan v2 P8 — the account's uploads keep its
+  // conversation while one is left): this screen may go on with that conversation. One rule (review 2, `goesOn`):
+  // its uploads under way are shown at once; whether it goes on is read from the server afresh (never a cached list —
+  // another tab may have sent or removed its file) — a read that fails is read again, never taken for "no"; until it is
+  // decided, a send (and a file) waits for it. No: this screen starts a conversation of its own, as ever.
   const [candidate] = useState(() => {
     const id = big?.newChatConversation();
     return id !== undefined && !outbox.isDeleted(id) ? id : undefined;
   });
+  const [decision, setDecision] = useState<"pending" | "yes" | "no">(
+    candidate === undefined ? "no" : "pending",
+  );
   const candidateFiles = useQuery({
     queryKey: ["files", candidate],
     queryFn: () => filesApi.list(candidate!),
-    enabled: candidate !== undefined,
+    enabled: decision === "yes",
   });
-  const adoption = useRef<Promise<string | undefined> | null>(null);
-  const adopt = useCallback(
+  /** The screen's first read of it (what it shows): read again after a break while the screen is there. */
+  const decided = useRef<Promise<{ yes: boolean; stopped: boolean }> | null>(null);
+  const decide = useCallback(
     () =>
-      (adoption.current ??=
-        candidate === undefined
-          ? Promise.resolve(undefined)
-          : qc.fetchQuery({ queryKey: ["files", candidate], queryFn: () => filesApi.list(candidate) }).then(
-              (list) => (list.some((f) => f.messageId !== null) ? undefined : candidate),
-              () => undefined,
-            )),
-    [candidate, qc],
+      (decided.current ??=
+        candidate === undefined || !big
+          ? Promise.resolve({ yes: false, stopped: false })
+          : goesOn({
+              conversationId: candidate,
+              uploads: big,
+              read: () => filesApi.list(candidate),
+              stopped: () => !alive.current || outbox.closed,
+            }).then((r) => {
+              if (r.list) qc.setQueryData(["files", candidate], r.list);
+              return { yes: r.goesOn && !outbox.isDeleted(candidate), stopped: r.stopped === true };
+            })),
+    [big, candidate, outbox, qc],
   );
-  /** The conversation this screen goes on with, once decided (its chips are shown then). */
-  const [adopted, setAdopted] = useState<string | undefined>();
+  /** Answered already — by that first read, or by a later one right before a use (`confirm`, the fresher). */
+  const answered = useRef(false);
   useEffect(() => {
     if (candidate === undefined) return;
     let on = true;
-    void adopt().then((id) => {
-      // Something went to it meanwhile: no new chat goes on with it any more.
-      if (id === undefined) big?.forgetNewChat(candidate);
-      if (on) setAdopted(id);
+    void decide().then(({ yes, stopped }) => {
+      // Only while this screen is there (left before it was answered: nothing is given up — the next new chat reads
+      // again), and only as the first answer.
+      if (!on || stopped || answered.current) return;
+      answered.current = true;
+      // No new chat goes on with it any more.
+      if (!yes) big?.forgetNewChat(candidate);
+      setDecision(yes ? "yes" : "no");
     });
     return () => {
       on = false;
     };
-  }, [adopt, big, candidate]);
+  }, [big, candidate, decide]);
+  const confirming = useRef<Promise<boolean> | null>(null);
+  /**
+   * Right before this screen first puts anything into that conversation (a file, a send — `make`): read afresh once
+   * more, whatever the screen showed — another tab may have sent to it or taken its file out since (review 2: the
+   * target is confirmed when it is used). Read again after a break until there is an answer (the account closing ends
+   * it): a send waits for it. No: this screen starts a conversation of its own, and the chips it showed of that one go.
+   */
+  const confirm = useCallback(
+    () =>
+      (confirming.current ??= (async () => {
+        if (candidate === undefined || !big) return false;
+        const r = await goesOn({
+          conversationId: candidate,
+          uploads: big,
+          read: () => filesApi.list(candidate),
+          stopped: () => outbox.closed,
+        });
+        if (r.stopped) return false;
+        if (r.list) qc.setQueryData(["files", candidate], r.list);
+        const yes = r.goesOn && !outbox.isDeleted(candidate);
+        answered.current = true;
+        if (!yes) big.forgetNewChat(candidate);
+        if (alive.current) setDecision(yes ? "yes" : "no");
+        return yes;
+      })().finally(() => {
+        confirming.current = null;
+      })),
+    [big, candidate, outbox, qc],
+  );
   const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(null);
   const make = useCallback(async () => {
-    // Going on with a new chat's conversation of a big upload (#376): decided by its list first.
+    // Going on with a new chat's conversation of a big upload (#376): only once confirmed by a read made now.
     if (!created.current && candidate !== undefined) {
-      const id = await adopt();
-      if (id !== undefined && !created.current && !outbox.isDeleted(id))
-        created.current = Promise.resolve({ id, with: null });
+      const yes = await confirm();
+      if (yes && !created.current && !outbox.isDeleted(candidate))
+        created.current = Promise.resolve({ id: candidate, with: null });
     }
     // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made, never
     // a move to (or a send into) the deleted one (r14).
@@ -981,7 +1024,7 @@ export function NewChatPage() {
       created.current = p;
     }
     return created.current;
-  }, [adopt, candidate, choice, qc, outbox]);
+  }, [candidate, choice, confirm, qc, outbox]);
   const conversation = useCallback(async () => (await make()).id, [make]);
   // #308: Enter shows the first message here at once (this screen instance's entries: `draft`) while its
   // conversation is made (and its settings changed). As soon as the conversation exists the message belongs to it
@@ -1159,8 +1202,8 @@ export function NewChatPage() {
         autoFocus
         chip={<RuntimeChip settings={shown} options={usable.data} onChange={change} />}
         conversation={conversation}
-        existingFiles={adopted !== undefined ? (candidateFiles.data ?? NO_FILES) : NO_FILES}
-        bigConversation={adopted}
+        existingFiles={decision === "yes" ? (candidateFiles.data ?? NO_FILES) : NO_FILES}
+        bigConversation={decision !== "no" ? candidate : undefined}
         fromNewChat
         research={{
           start: startResearch,

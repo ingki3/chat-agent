@@ -166,10 +166,11 @@ export type ZipSkipped = z.infer<typeof ZipSkipped>;
  * carries this server's `boot`), 410 `upload_expired` — kept past its time (an hour without a piece, 6 hours in all),
  * 409 `upload_incomplete` (finished before every piece), `upload_piece_order` (a piece after a missing one),
  * `upload_piece_conflict` (a piece again with other bytes), 400 `upload_piece_size`, `upload_piece_hash` (the bytes
- * are not what the piece's SHA-256 says), 429 `too_many_uploads` (three unfinished big uploads already), 507
+ * are not what the piece's SHA-256 says), 429 `too_many_uploads` (three unfinished big uploads already — or, past all
+ * reason, a thousand that ended within 6 hours: the server's memory of how uploads ended is full for that user), 507
  * `upload_disk_full` (the server's room for unfinished uploads, or its disk, is short), 500 `upload_failed` (storing
- * it failed on the server). Every one of them ends the upload — the server keeps none of its pieces — except
- * `upload_incomplete`.
+ * it failed on the server). Every one of them is final: it ends the upload — the server keeps none of its pieces —
+ * and a later request of that upload gets the same answer (the server remembers how it ended for 6 hours).
  */
 export const BIG_UPLOAD_ERRORS = [
   "upload_not_found",

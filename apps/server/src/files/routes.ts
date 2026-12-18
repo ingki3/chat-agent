@@ -234,27 +234,43 @@ type Received = { userId: string; conversationId: string; uploadId: string; name
 type Refusal = FileError | "invalid_request";
 
 /**
- * The checks every upload makes before its body (#22; a zip's, #372; a big upload's start, #376 — one set, D1): the
- * upload id, a cancel already on record (resolved: the upload it was for has come), the format the route takes, the
- * declared size against `max`, a free place (the store checks it again). Undefined when it may come in. (An upload id
- * being received by another upload — a file, a zip, a big upload — is refused when the upload takes it:
- * `FileStore.reserveUpload`, #376.)
+ * The upload id's claim — the first thing every upload does with its id (#22; a zip, #372; a big upload's start,
+ * #376 — one rule for all three, D1; review 2 of #376):
+ * - "not_yours": a malformed id, or one another upload is being received with right now (a file, a zip or a big
+ *   upload — `FileStore.reserveUpload`). Nothing of that other upload is touched: least of all its cancel's record,
+ *   which belongs to it.
+ * - "upload_cancelled": the id is now this upload's, and a cancel of it is on record — resolved by this, the upload it
+ *   was for (the claim is already given back).
+ * - "claimed": the id is this upload's until it is given back (`FileStore.releaseUpload`) when the upload ends.
  */
-export function uploadPrecheck(
+export function claimUpload(
+  store: FileStore,
+  userId: string,
+  uploadId: string,
+): "not_yours" | "upload_cancelled" | "claimed" {
+  if (!UPLOAD_ID.test(uploadId) || !store.reserveUpload(userId, uploadId)) return "not_yours";
+  if (store.takeCancel(userId, uploadId)) {
+    store.releaseUpload(userId, uploadId);
+    return "upload_cancelled";
+  }
+  return "claimed";
+}
+
+/**
+ * The checks an upload makes before its body, once its id is claimed (#22; a zip's, #372; a big upload's start,
+ * #376 — one set, D1): the format the route takes, the declared size against `max`, a free place (the store checks it
+ * again). Undefined when it may come in.
+ */
+export function uploadChecks(
   store: FileStore,
   i: {
-    userId: string;
     conversationId: string;
-    uploadId: string;
     name: string;
     declared: number | undefined;
     accepts: (name: string) => boolean;
     max: number;
   },
 ): Refusal | undefined {
-  if (!UPLOAD_ID.test(i.uploadId)) return "invalid_request";
-  // Cancelled before it was even sent: nothing is read, and the cancel is resolved.
-  if (store.takeCancel(i.userId, i.uploadId)) return "upload_cancelled";
   if (!i.accepts(i.name)) return "file_type_unsupported";
   if (i.declared !== undefined && Number.isFinite(i.declared) && i.declared > i.max) return "file_too_large";
   // Early answer for the common case; the store checks again (concurrent uploads).
@@ -375,10 +391,11 @@ export function registerFileRoutes(
 
   /**
    * What every upload goes through before its own checks (#22; a zip too — one intake, #372 review 1): the body's
-   * type, the name (`accepts`: the format the route takes), the upload id, a cancel already on record, the declared
-   * length, a free place (a zip: one at least — its files are counted once it is open); then the body, streamed into a
-   * temporary file (50 MB at most, not empty). `taken` checks and keeps what came, and answers; the temporary file
-   * goes afterwards whatever happened. Refusals go through `refuse` — each route logs its own event.
+   * type, the name, the upload id's claim (`claimUpload` — given back when this request ends, however it ends), then
+   * the format the route takes (`accepts`), the declared length and a free place (a zip: one at least — its files are
+   * counted once it is open); then the body, streamed into a temporary file (50 MB at most, not empty). `taken` checks
+   * and keeps what came, and answers; the temporary file goes afterwards whatever happened. Refusals go through
+   * `refuse` — each route logs its own event.
    */
   const intake = async (
     req: FastifyRequest<{ Params: { id: string } }>,
@@ -399,24 +416,25 @@ export function registerFileRoutes(
     const name = decodeName(req.headers[FILE_NAME_HEADER]);
     if (!name) return o.refuse("invalid_request", true);
     const uploadId = String(req.headers[UPLOAD_ID_HEADER] ?? "");
-    const refusal = uploadPrecheck(store, {
-      userId,
-      conversationId,
-      uploadId,
-      name,
-      declared: Number(req.headers["content-length"] ?? NaN),
-      accepts: o.accepts,
-      max: FILE_LIMITS.bytes,
-    });
-    if (refusal) return o.refuse(refusal, true);
-    const body = req.body as Readable | undefined;
-    if (!body || typeof body.on !== "function") return o.refuse("file_empty", false);
-    // One upload id, one upload at a time (#376 review 1): a file, a zip or a big upload being received with it
-    // already — whichever came first — refuses this one; held until this request ends.
-    if (!store.reserveUpload(userId, uploadId)) return o.refuse("invalid_request", true);
-
-    const tmp = store.tempFile();
+    // One upload id, one upload at a time (#376): another upload being received with it refuses this one — before
+    // anything of that upload (its cancel's record) is looked at.
+    const claim = claimUpload(store, userId, uploadId);
+    if (claim === "not_yours") return o.refuse("invalid_request", true);
+    if (claim === "upload_cancelled") return o.refuse("upload_cancelled", true);
+    let tmp: string | undefined;
     try {
+      const refusal = uploadChecks(store, {
+        conversationId,
+        name,
+        declared: Number(req.headers["content-length"] ?? NaN),
+        accepts: o.accepts,
+        max: FILE_LIMITS.bytes,
+      });
+      if (refusal) return o.refuse(refusal, true);
+      const body = req.body as Readable | undefined;
+      if (!body || typeof body.on !== "function") return o.refuse("file_empty", false);
+      // Inside: whatever fails from here on, the claim is given back below (#376 review 2).
+      tmp = store.tempFile();
       const got = await receive(body, tmp, FILE_LIMITS.bytes);
       if (got === "too_large") return o.refuse("file_too_large", true);
       // The client went away mid-body: nobody reads this answer, but the request is finished properly.
@@ -424,7 +442,7 @@ export function registerFileRoutes(
       if (got.bytes === 0) return o.refuse("file_empty", false);
       return await o.taken({ userId, conversationId, uploadId, name, tmp, ...got });
     } finally {
-      fs.rmSync(tmp, { force: true });
+      if (tmp) fs.rmSync(tmp, { force: true });
       store.releaseUpload(userId, uploadId);
     }
   };
