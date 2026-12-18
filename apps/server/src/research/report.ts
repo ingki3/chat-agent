@@ -54,11 +54,20 @@ export type CleanResult = {
 };
 
 /**
- * A line's list or quote marker and an item's leading bold label (`- **배경:** …`): kept with the line — and a U+FEFF
- * that begins it (#370), as written, the marker read after it.
+ * A line's list or quote marker and an item's leading bold label (`- **배경:** …`): kept with the line, as written —
+ * with every U+FEFF before, among or right after its markers (#370), any number of them: the marker is read as it is
+ * without them, so a number never becomes a sentence of its own (`1.` judged, deleted and counted).
  */
 const LINE_PREFIX =
-  /^\uFEFF?[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(?:(?:\*\*|__)[^*_\n]{1,20}?[:：](?:\*\*|__)[ \t]*)?/u;
+  /^[\uFEFF \t]*(?:>[\uFEFF \t]*)*(?:(?:[-*+]|\d{1,9}[.)])\uFEFF*[ \t]+[\uFEFF \t]*)?(?:(?:\*\*|__)[^*_\n]{1,20}?[:：](?:\*\*|__)[ \t]*)?/u;
+
+/**
+ * A block that is a list item to the parser (#370): its marker after one U+FEFF at most — the byte order mark the
+ * parser takes at a block's start. A second U+FEFF is a character: the marker after it is words, and the line a
+ * paragraph (`LINE_PREFIX` still keeps it as written). Consecutive items are joined on consecutive lines (below);
+ * joining a following item to such a paragraph would make that item words too.
+ */
+const LIST_ITEM = /^\uFEFF?[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/;
 
 /**
  * A heading's sentence that only names something (a label: "증가 원인", "전력 시장(공급과 수요)", "2026년 통계"): it does
@@ -331,12 +340,7 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
       if (kept) lines.push(prefix + kept);
       lineStart += line.length + 1;
     }
-    if (lines.length)
-      blocks.push({
-        text: lines.join("\n"),
-        level: 0,
-        item: /^\uFEFF?[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/.test(lines[0]!),
-      });
+    if (lines.length) blocks.push({ text: lines.join("\n"), level: 0, item: LIST_ITEM.test(lines[0]!) });
   }
   // The body is final first (empty sections gone); only then are its markers numbered — no number of a dropped heading.
   const shown = dropEmptySections(blocks);

@@ -220,6 +220,139 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
     });
   });
 
+  it("C3·C9 · 0–3 U+FEFF before, among or after a line's markers: the body as without, them in place", () => {
+    /**
+     * [where, the summary with a run `b` of U+FEFF put in, its cleaned body, its count of removed sentences, its
+     * preview for `k` of them]. The markers are read as without the run — no number is a sentence of its own
+     * (#370 review 2: `BB1.` lost its number and counted it). The preview is what the screen shows: one U+FEFF at a
+     * block's start is the parser's byte order mark; any other is a character, kept and counted, and a marker after
+     * it is words.
+     */
+    const cases: [string, (b: string) => string, (b: string) => string, number, (k: number) => string][] = [
+      [
+        "before a number",
+        (b) => `${b}1. 첫째예요[1].`,
+        (b) => `${b}1. 첫째예요[1].`,
+        0,
+        (k) => (k <= 1 ? "첫째예요." : `${BOM.repeat(k - 1)}1. 첫째예요.`),
+      ],
+      [
+        "before a number, a sentence without a marker first",
+        (b) => `${b}1. 첫째예요. 둘째예요[1].`,
+        (b) => `${b}1. 둘째예요[1].`,
+        1,
+        (k) => (k <= 1 ? "둘째예요." : `${BOM.repeat(k - 1)}1. 둘째예요.`),
+      ],
+      [
+        "before a bullet",
+        (b) => `${b}- 항목이에요[1].`,
+        (b) => `${b}- 항목이에요[1].`,
+        0,
+        (k) => (k <= 1 ? "항목이에요." : `${BOM.repeat(k - 1)}- 항목이에요.`),
+      ],
+      [
+        "before a bullet, a sentence without a marker first",
+        (b) => `${b}- 첫째예요. 둘째예요[1].`,
+        (b) => `${b}- 둘째예요[1].`,
+        1,
+        (k) => (k <= 1 ? "둘째예요." : `${BOM.repeat(k - 1)}- 둘째예요.`),
+      ],
+      [
+        "a list's second line",
+        (b) => `1. 첫째예요[1].\n${b}2. 둘째예요[1].`,
+        (b) => `1. 첫째예요[1].\n${b}2. 둘째예요[1].`,
+        0,
+        (k) => (k === 0 ? "첫째예요.\n둘째예요." : `첫째예요.\n${BOM.repeat(k)}2. 둘째예요.`),
+      ],
+      [
+        "a paragraph's second line",
+        (b) => `**앞이에요[1].**\n${b}2. 둘째예요. 셋째예요[1].`,
+        (b) => `**앞이에요[1].**\n${b}2. 셋째예요[1].`,
+        1,
+        (k) => `앞이에요.\n${BOM.repeat(k)}2. 셋째예요.`,
+      ],
+      [
+        "after spaces",
+        (b) => `  ${b}1. 첫째예요[1].`,
+        (b) => `  ${b}1. 첫째예요[1].`,
+        0,
+        (k) => (k === 0 ? "첫째예요." : `${BOM.repeat(k)}1. 첫째예요.`),
+      ],
+      [
+        "after a quote's marker, a number",
+        (b) => `> ${b}1. 첫째예요. 둘째예요[1].`,
+        (b) => `> ${b}1. 둘째예요[1].`,
+        1,
+        (k) => (k === 0 ? "둘째예요." : `${BOM.repeat(k)}1. 둘째예요.`),
+      ],
+      [
+        "after a quote's marker, a bullet",
+        (b) => `> ${b}- 첫째예요. 둘째예요[1].`,
+        (b) => `> ${b}- 둘째예요[1].`,
+        1,
+        (k) => (k === 0 ? "둘째예요." : `${BOM.repeat(k)}- 둘째예요.`),
+      ],
+      [
+        "between a number and its space",
+        (b) => `1.${b} 첫째예요. 둘째예요[1].`,
+        (b) => `1.${b} 둘째예요[1].`,
+        1,
+        (k) => (k === 0 ? "둘째예요." : `1.${BOM.repeat(k)} 둘째예요.`),
+      ],
+      [
+        "between a bullet and its space",
+        (b) => `-${b} 첫째예요. 둘째예요[1].`,
+        (b) => `-${b} 둘째예요[1].`,
+        1,
+        (k) => (k === 0 ? "둘째예요." : `-${BOM.repeat(k)} 둘째예요.`),
+      ],
+      [
+        "after a bullet's space",
+        (b) => `- ${b}첫째예요. 둘째예요[1].`,
+        (b) => `- ${b}둘째예요[1].`,
+        1,
+        (k) => `${BOM.repeat(k)}둘째예요.`,
+      ],
+    ];
+    for (const [where, summary, body, removed, shows] of cases) {
+      const plain = report(summary(""));
+      for (const k of [0, 1, 2, 3]) {
+        const name = `${where} · ${k}`;
+        const r = report(summary(BOM.repeat(k)));
+        expect(r.body, name).toBe(`## 요약\n\n${body(BOM.repeat(k))}\n\n## 다음\n\n본문[1].`);
+        expect(r.removed, name).toBe(removed);
+        expect(r.numbering, name).toEqual(plain.numbering);
+        expect(r.preview, name).toEqual({ text: shows(k), cut: false });
+      }
+    }
+  });
+
+  it("C9 · after a blank line an item joins the line before only if it is an item to the parser (one U+FEFF)", () => {
+    for (const k of [0, 1, 2, 3]) {
+      const b = BOM.repeat(k);
+      // One U+FEFF is the parser's byte order mark: the items join (one line apart), as without it. After a second
+      // the line is a paragraph — joined to it, an item numbered 2 would be its words; the blank line stays, and the
+      // item stays an item.
+      const join = k <= 1 ? "\n" : "\n\n";
+      let r = report(`${b}1. 첫째예요[1].\n\n2. 둘째예요[1].`);
+      expect(r.body, `${k}`).toBe(
+        `## 요약\n\n${b}1. 첫째예요[1].${join}2. 둘째예요[1].\n\n## 다음\n\n본문[1].`,
+      );
+      expect(r.removed, `${k}`).toBe(0);
+      expect(r.preview, `${k}`).toEqual({
+        text: k <= 1 ? "첫째예요.\n둘째예요." : `${BOM.repeat(k - 1)}1. 첫째예요.\n둘째예요.`,
+        cut: false,
+      });
+      r = report(`${b}- 가[1].\n\n- 나[1].`);
+      expect(r.body, `${k}`).toBe(`## 요약\n\n${b}- 가[1].${join}- 나[1].\n\n## 다음\n\n본문[1].`);
+      expect(r.removed, `${k}`).toBe(0);
+      expect(r.preview, `${k}`).toEqual({
+        text: k <= 1 ? "가.\n나." : `${BOM.repeat(k - 1)}- 가.\n나.`,
+        cut: false,
+      });
+    }
+  });
+
   it("the body's first paragraph, before any heading, keeps its U+FEFF (the body is trimmed of spaces only)", () => {
     const r = cleanReport(
       `${BOM}앞 문단이에요[1].\n\n## 요약\n\n요약이에요[1].\n\n## 다음\n\n본문[1].`,
