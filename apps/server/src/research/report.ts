@@ -4,6 +4,7 @@ import {
   emphasisRuns,
   inlineLeaves,
   plainTextRanges,
+  splitBlocks,
   sentenceSpans,
   shownPieces,
   shownTokens,
@@ -310,7 +311,7 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
         if (m) {
           const h = `\u0000${m.n}\u0000`;
           out += h;
-          outAt.push(...new Array<number>(h.length).fill(m.start));
+          for (let i = 0; i < h.length; i++) outAt.push(m.start);
           k = m.end;
         } else {
           out += src[k];
@@ -362,7 +363,7 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
             : ["", ""];
       blocks.push({
         text: open + shown.text + close,
-        at: [...written(open), ...shown.at, ...written(close)],
+        at: written(open).concat(shown.at, written(close)),
         level,
         item: false,
         start: src.lastIndexOf("\n", u.start - 1) + 1,
@@ -388,7 +389,8 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
         }
         lines += prefix + kept.text;
         for (let i = 0; i < prefix.length; i++) at.push(lineStart + i);
-        at.push(...kept.at);
+        // One by one: a line may hold the writer's whole output (an argument list has a limit).
+        for (const x of kept.at) at.push(x);
       }
       lineStart += line.length + 1;
     }
@@ -439,83 +441,118 @@ function joint(src: string, before: Placed, block: Placed): string {
 
 /**
  * A U+FEFF of the writer's text (#370): the character of the text without them it stood before, and whether the
- * parser took it for a byte order mark (a block's first character: in no unit of the text).
+ * parser took it for a byte order mark — a block's first character, where the parser of each block (`splitBlocks`,
+ * as `citationUnits` reads the text) skips it.
  */
 type Feff = { at: number; bom: boolean };
 
 function feffsOf(full: string): Feff[] {
   if (!full.includes("\uFEFF")) return [];
-  const units = citationUnits(full, [0], new Set(), { visual: false });
+  const starts = new Set<number>();
+  let at = 0;
+  for (const block of splitBlocks(full)) {
+    starts.add(at);
+    at += block.length;
+  }
   const out: Feff[] = [];
   for (let x = 0; x < full.length; x++)
-    if (full[x] === "\uFEFF")
-      out.push({ at: x - out.length, bom: !units.some((u) => x >= u.start && x < u.end) });
+    if (full[x] === "\uFEFF") out.push({ at: x - out.length, bom: starts.has(x) });
   return out;
 }
+
+/** A space as #242 reads one (any Unicode `White_Space` but a line break) at a text's end. */
+const SPACE_AT_END = /[^\P{White_Space}\r\n]$/u;
 
 /**
  * Each U+FEFF put back into the cleaned blocks where it was (#370): before the next character kept of its line, or
  * after the last one kept before it; gone with its line when nothing of the line is kept, and not put before a heading's
  * words (the heading is written again, C9). Where the parser would read it against a mark — inside or at the inner
- * side of an emphasis, strong or strikethrough mark run (at any depth), inside a run of citation markers or between the
- * spaces before one and the run (the preview takes a marker with the spaces before it) — it goes to the run's outer
- * side: before an opening run, after a closing one or a run of markers.
+ * side of an emphasis, strong or strikethrough mark run (the parser's nodes, at any depth), inside a run of citation
+ * markers or between the space before one (#242's spaces) and the run (the preview takes a marker with the spaces before
+ * it) — it goes to the run's outer side: before an opening run, after a closing one or a run of markers, through any
+ * number of runs side by side. Linear in the text and the U+FEFF: each line's start found once, each block written once.
  */
 function placeFeffs(src: string, blocks: Placed[], feffs: readonly Feff[]): void {
-  const kept: { from: number; b: number; i: number }[] = [];
-  blocks.forEach((b, bi) =>
-    b.at.forEach((from, i) => {
-      if (from >= 0) kept.push({ from, b: bi, i });
-    }),
-  );
-  kept.sort((x, y) => x.from - y.from);
-  const put = blocks.map(() => [] as { i: number; bom: boolean; n: number }[]);
-  feffs.forEach((f, n) => {
-    const lineStart = src.lastIndexOf("\n", f.at - 1) + 1;
-    const eol = src.indexOf("\n", f.at);
-    const lineEnd = eol < 0 ? src.length : eol;
+  const lineStarts = [0];
+  for (let i = src.indexOf("\n"); i >= 0; i = src.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+  /** The first index of `a` (ascending) whose value is `v` or more. */
+  const first = (a: ArrayLike<number>, v: number) => {
     let lo = 0;
-    for (let hi = kept.length; lo < hi;) {
+    for (let hi = a.length; lo < hi;) {
       const mid = (lo + hi) >> 1;
-      if (kept[mid]!.from < f.at) lo = mid + 1;
+      if (a[mid]! < v) lo = mid + 1;
       else hi = mid;
     }
-    const next = kept[lo];
-    const prev = kept[lo - 1];
+    return lo;
+  };
+  // The kept characters, in the order of where they were written from — the cleanup writes in the text's order.
+  let size = 0;
+  for (const b of blocks) for (const x of b.at) if (x >= 0) size++;
+  let from = new Int32Array(size);
+  let blk = new Int32Array(size);
+  let idx = new Int32Array(size);
+  let n = 0;
+  let sorted = true;
+  blocks.forEach((b, bi) =>
+    b.at.forEach((x, i) => {
+      if (x < 0) return;
+      if (n && x < from[n - 1]!) sorted = false;
+      from[n] = x;
+      blk[n] = bi;
+      idx[n++] = i;
+    }),
+  );
+  if (!sorted) {
+    const order = Array.from({ length: size }, (_, i) => i).sort((x, y) => from[x]! - from[y]! || x - y);
+    from = Int32Array.from(order, (i) => from[i]!);
+    blk = Int32Array.from(order, (i) => blk[i]!);
+    idx = Int32Array.from(order, (i) => idx[i]!);
+  }
+  const put = blocks.map(() => [] as { i: number; bom: boolean; n: number }[]);
+  feffs.forEach((f, order) => {
+    const line = first(lineStarts, f.at + 1) - 1;
+    const lineStart = lineStarts[line]!;
+    const lineEnd = line + 1 < lineStarts.length ? lineStarts[line + 1]! - 1 : src.length;
+    const k = first(from, f.at);
     const to =
-      next && next.from < lineEnd
-        ? { b: next.b, i: next.i }
-        : prev && prev.from >= lineStart
-          ? { b: prev.b, i: prev.i + 1 }
+      k < size && from[k]! < lineEnd
+        ? { b: blk[k]!, i: idx[k]! }
+        : k > 0 && from[k - 1]! >= lineStart
+          ? { b: blk[k - 1]!, i: idx[k - 1]! + 1 }
           : undefined;
     if (!to) return;
     const words = blocks[to.b]!.words;
     if (words !== undefined && f.at <= words) return;
-    put[to.b]!.push({ i: to.i, bom: f.bom, n });
+    put[to.b]!.push({ i: to.i, bom: f.bom, n: order });
   });
   blocks.forEach((b, bi) => {
     const ps = put[bi]!;
     if (!ps.length) return;
+    // Where a U+FEFF would stand against a run, the place on that run's outer side (-1: none).
+    const move = new Int32Array(b.text.length + 1).fill(-1);
     // The runs as the final text has them: a held marker reads as `[n]` (the same length).
-    const runs = emphasisRuns(b.text.replace(HELD, (h) => `[${h.slice(1, -1)}]`));
-    const groups = [...b.text.matchAll(HELD_RUN)].map((m) => [m.index, m.index + m[0].length] as const);
+    for (const r of emphasisRuns(b.text.replace(HELD, (h) => `[${h.slice(1, -1)}]`))) {
+      for (let p = r.open[0] + 1; p <= r.open[1]; p++) move[p] = r.open[0];
+      for (let p = r.close[0]; p < r.close[1]; p++) move[p] = r.close[1];
+    }
+    for (const m of b.text.matchAll(HELD_RUN)) {
+      const s = m.index;
+      const e = s + m[0].length;
+      for (let p = s + 1; p < e; p++) move[p] = e;
+      if (SPACE_AT_END.test(b.text.slice(0, s))) move[s] = e;
+    }
     const outside = (p: number) => {
-      for (let round = 0; round < 8; round++) {
-        let q = p;
-        for (const r of runs)
-          if (q > r.open[0] && q <= r.open[1]) q = r.open[0];
-          else if (q >= r.close[0] && q < r.close[1]) q = r.close[1];
-        for (const [s, e] of groups)
-          if ((q > s && q < e) || (q === s && /[ \t]$/.test(b.text.slice(0, s)))) q = e;
-        if (q === p) break;
-        p = q;
-      }
+      for (let hops = 0; move[p]! >= 0 && hops <= b.text.length; hops++) p = move[p]!;
       return p;
     };
-    const placed = ps.map((p) => ({ ...p, i: outside(p.i) })).sort((x, y) => y.i - x.i || y.n - x.n);
-    let t = b.text;
-    for (const p of placed) t = t.slice(0, p.i) + "\uFEFF" + t.slice(p.i);
-    b.text = t;
+    const placed = ps.map((p) => ({ ...p, i: outside(p.i) })).sort((x, y) => x.i - y.i || x.n - y.n);
+    let t = "";
+    let at = 0;
+    for (const p of placed) {
+      t += b.text.slice(at, p.i) + "\uFEFF";
+      at = p.i;
+    }
+    b.text = t + b.text.slice(at);
     b.bom = placed.some((p) => p.i === 0 && p.bom);
   });
 }

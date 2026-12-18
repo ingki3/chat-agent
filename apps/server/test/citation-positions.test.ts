@@ -512,6 +512,84 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
     }
   });
 
+  it("C3 · 0–3 U+FEFF the review 5 found: by a heading's markers, after other spaces, in deep emphasis", () => {
+    const both = new Map<number, ReportCitation>([
+      [1, cites.get(1)!],
+      [
+        2,
+        {
+          n: 2,
+          verified: true,
+          kind: "web",
+          title: "출처 2",
+          url: "https://example.test/2",
+          quote: "구절 2",
+        },
+      ],
+    ]);
+    for (const k of [0, 1, 2, 3]) {
+      const b = BOM.repeat(k);
+      // The summary's heading keeps its markers, the U+FEFF after them: the section is still found (#370 review 5).
+      expect(
+        summaryOf(cleanReport(`## 요${b}약 [1]\n\n앞[1].\n\n## 다음\n\n본문[1].`, cites).body),
+        `${k}`,
+      ).toBe("앞.");
+      expect(
+        summaryOf(cleanReport(`## 요약 ${b}[1]\n\n앞[1].\n\n## 다음\n\n본문[1].`, cites).body),
+        `${k}`,
+      ).toBe("앞.");
+      expect(
+        summaryOf(cleanReport(`## 요약 [1] ${b} [2]\n\n앞[1].\n\n## 다음\n\n본문[1].`, both).body),
+        `${k}`,
+      ).toBe("앞.");
+    }
+    // Before a marker, any of #242's spaces goes with it and the U+FEFF after it: 1,500 characters, whole.
+    for (const sp of [0x20, 0x85, 0xa0, 0x3000].map((c) => String.fromCharCode(c))) {
+      const r = report(`${"가".repeat(1498)}${sp}${BOM}[1].`);
+      expect(r.body, `${sp.charCodeAt(0)}`).toContain(`${"가".repeat(1498)}${sp}[1]${BOM}.`);
+      expect(r.preview, `${sp.charCodeAt(0)}`).toEqual({ text: `${"가".repeat(1498)}${BOM}.`, cut: false });
+    }
+    // Strong nested 8, 9 and 12 deep: the U+FEFF after the whole closing run, however many marks it has.
+    const deep = (levels: number): Placed => {
+      const m = "**".repeat(levels);
+      return [
+        `strong ${levels} deep`,
+        (b) => `앞[1]. ${m}다[1]. ${b}누락.${m} 뒤[1].`,
+        (b) => `앞[1]. ${m}다[1].${m}${b} 뒤[1].`,
+        1,
+        (k) => `앞. 다.${BOM.repeat(k)} 뒤.`,
+      ];
+    };
+    compare([deep(8), deep(9), deep(12)]);
+  });
+
+  it("C5 · one line as long as the writer's output allows: cleaned as before, with or without U+FEFF", () => {
+    // 130,009 characters on one line (#370 review 5: the positions overflowed an argument list).
+    const line = `${"a".repeat(130000)} test[1].`;
+    expect(cleanReport(line, cites)).toEqual({ body: line, removed: 0, numbering: [{ from: 1, to: 1 }] });
+    const r = cleanReport(`${"a".repeat(65000)}${BOM}${"a".repeat(65000)} ${BOM}test[1].`, cites);
+    expect(r.body.split(BOM).join("")).toBe(line);
+    expect(r.removed).toBe(0);
+  });
+
+  it("C3 · many U+FEFF on one long line: put back in time linear in the text", () => {
+    // 48,000 U+FEFF on a line of 144,000 characters: at most three times the time without them (#370 review 5; a
+    // search or a rewrite per U+FEFF took 4.5 and 6 times).
+    const plain = `${"x ".repeat(48000)}끝[1].`;
+    const marked = `${`x ${BOM}`.repeat(48000)}끝[1].`;
+    expect(cleanReport(marked, cites).body.split(BOM).join("")).toBe(cleanReport(plain, cites).body);
+    const best = (t: string) => {
+      let ms = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now();
+        cleanReport(t, cites);
+        ms = Math.min(ms, performance.now() - t0);
+      }
+      return ms;
+    };
+    expect(best(marked)).toBeLessThan(3 * best(plain) + 50);
+  });
+
   it("C3·C9 · 0–3 U+FEFF in nested list markers on one line: read from the innermost, as without them", () => {
     // Without the U+FEFF the line is a nested list, read from its innermost item as #242 reads one (`- 1. …` keeps
     // `1. …`); the U+FEFF stays where the line now begins (#370 review 2: the number was taken for a sentence).
