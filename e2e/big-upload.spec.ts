@@ -262,6 +262,14 @@ async function sidebarTo(page: Page, isMobile: boolean, link: RegExp | string) {
   if (isMobile) await page.getByRole("button", { name: "메뉴 열기" }).click();
   await page.getByTestId("sidebar").getByRole("link", { name: link }).first().click();
 }
+/**
+ * On the settings screen — drawn, not only its address: a route change is a transition, and going back before the new
+ * screen is drawn keeps the one before it mounted (it never left).
+ */
+async function onSettings(page: Page) {
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.locator("#connections")).toBeVisible();
+}
 async function send(page: Page, text: string) {
   await page.getByLabel("메시지 입력").fill(text);
   await page.getByLabel("메시지 입력").press("Enter");
@@ -385,7 +393,7 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
       await page.getByTestId("file-input").setInputFiles(file);
       await parked(page, `piece:${AT_33}`);
       await sidebarTo(page, isMobile, /설정/);
-      await expect(page).toHaveURL(/\/settings$/);
+      await onSettings(page);
       await page.waitForTimeout(5_000);
       await page.goBack();
       await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
@@ -733,7 +741,7 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
       await parked(page, `piece:${AT_33}`);
       // (b) settings for 5 s.
       await sidebarTo(page, isMobile, /설정/);
-      await expect(page).toHaveURL(/\/settings$/);
+      await onSettings(page);
       await page.waitForTimeout(5_000);
       await page.goBack();
       await expect(page.locator(".topbar .title")).toHaveText(c.title);
@@ -833,7 +841,7 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
       await chips(page).first().getByRole("button", { name: /빼기/ }).click();
       await expect(chips(page)).toHaveCount(0, { timeout: 1_000 });
       await sidebarTo(page, isMobile, /설정/);
-      await expect(page).toHaveURL(/\/settings$/);
+      await onSettings(page);
       await page.goBack();
       await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
       await expect(chips(page)).toHaveCount(0);
