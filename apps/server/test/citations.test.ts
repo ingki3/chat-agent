@@ -32,6 +32,7 @@ import { McpService } from "../src/mcp/service.js";
 import { sanitizeRecord } from "../src/logging.js";
 import { FIXTURE_PAGES, fixtureWebWorker } from "../src/runtime/fake-citations.js";
 import { SourceStore } from "../src/web/sources.js";
+import { expectSameWithBom } from "./fixtures/bom-contrast.js";
 import { callOurTool } from "./helpers/live-mcp.js";
 
 /**
@@ -1745,6 +1746,8 @@ describe("citationNote", () => {
       { type: "tool_result", callId: "t", output: {}, isError: false },
     ];
     const missingOf = (parts: MessagePart[]) => {
+      // #370 C8: the same answer with a raw U+FEFF at each text part's start reads the same (review 9).
+      expectSameWithBom(parts);
       const t = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
       return citationNote(scope.runId, parts, f.cites)!.missing.map((r) => t.slice(r.start, r.end));
     };
@@ -1818,6 +1821,8 @@ describe("citationNote", () => {
       ...text(ANSWER),
     ];
     const missingOf = (ps: MessagePart[]) => {
+      // #370 C8: the same answer with a raw U+FEFF at each text part's start reads the same (review 9).
+      expectSameWithBom(ps);
       const t = ps.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
       return citationNote(crypto.randomUUID(), ps, f.cites)!.missing.map((r) => t.slice(r.start, r.end));
     };

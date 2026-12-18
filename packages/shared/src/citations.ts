@@ -295,6 +295,40 @@ export function keepSourcePositions(tree: Nodes, text: string): void {
   walk(tree);
 }
 
+/**
+ * The answer text as the parser reads it (#370 review 9): without each U+FEFF it skips as a byte order mark — a
+ * block's first character, each text part (`partStarts`) cut into blocks on its own, as every parse here does. A
+ * judgement on the words around a block's or a part's start — an expression before a marker, a part that ends a
+ * sentence or stops, a blank line between parts, a paragraph's words — reads this, so it reads what it would without
+ * that U+FEFF; `index` takes a position of the answer text to it. Positions it judges stay the answer text's.
+ */
+export type ReadText = { text: string; index: (at: number) => number };
+
+export function readText(text: string, partStarts: readonly number[] = [0]): ReadText {
+  const starts = [...new Set([0, ...partStarts.filter((n) => n > 0 && n < text.length)])].sort(
+    (a, b) => a - b,
+  );
+  const skipped: number[] = [];
+  starts.forEach((start, k) => {
+    let at = start;
+    for (const block of splitBlocks(text.slice(start, starts[k + 1] ?? text.length))) {
+      if (block.charCodeAt(0) === 0xfeff) skipped.push(at);
+      at += block.length;
+    }
+  });
+  if (!skipped.length) return { text, index: (at) => at };
+  let read = "";
+  let from = 0;
+  for (const at of skipped) {
+    read += text.slice(from, at);
+    from = at + 1;
+  }
+  return {
+    text: read + text.slice(from),
+    index: (at) => at - skipped.filter((s) => s < at).length,
+  };
+}
+
 const startOf = (n: Nodes) => n.position?.start.offset;
 const endOf = (n: Nodes) => n.position?.end.offset;
 
@@ -494,6 +528,8 @@ export function citationUnits(
     (a, b) => a - b,
   );
   const out: Unit[] = [];
+  // The joins below read the words as the parser does: a U+FEFF it skips at a part's start is no word (`readText`).
+  const read = readText(text, starts);
   starts.forEach((start, k) => {
     const part = text.slice(start, starts[k + 1] ?? text.length);
     let at = start;
@@ -517,12 +553,12 @@ export function citationUnits(
       first?.para &&
       (prev.kind === "body" || prev.kind === "lead_in") &&
       (first.kind === "body" || first.kind === "lead_in") &&
-      !endsPart(text, prev.start, prev.end) &&
-      !/\r?\n[ \t]*\r?\n/.test(text.slice(prev.end, first.start))
+      !endsPart(read.text, read.index(prev.start), read.index(prev.end)) &&
+      !/\r?\n[ \t]*\r?\n/.test(read.text.slice(read.index(prev.end), read.index(first.start)))
     ) {
       // The joined paragraph is a lead-in when its second half was one (a list or table follows it in its part)
       // and the whole still reads as one (one short line ending with a colon) — review 7차.
-      const joined = text.slice(prev.start, first.end).trim();
+      const joined = read.text.slice(read.index(prev.start), read.index(first.end)).trim();
       const lead = first.kind === "lead_in" && !/[\r\n]/.test(joined) && joined.length <= 120;
       prev.end = first.end;
       prev.kind = lead ? "lead_in" : "body";
@@ -807,6 +843,8 @@ export function sentenceEndMarkers(
   // parts, and the next part's first characters are not what follows a marker.
   const parts = textParts(text, partStarts).map((p) => ({ ...p, ...visibleIn(text, p.pieces, p) }));
   const partOf = (at: number) => parts.find((p) => at >= p.start && at < p.end) ?? parts.at(-1)!;
+  // What comes before a marker (`inExpression`) is read as the parser reads it (`readText`).
+  const read = readText(text, partStarts);
   const out: CitationMarker[] = [];
   for (let i = 0; i < all.length;) {
     const part = partOf(all[i]!.start);
@@ -824,7 +862,7 @@ export function sentenceEndMarkers(
       si >= 0 &&
       ((END.test(after) && !/[A-Za-z0-9_(]/.test(afterNext)) ||
         /[.!?。！？"”)]/u.test(before) ||
-        (lineRest !== null && before !== "" && !inExpression(text, all[i]!.start)));
+        (lineRest !== null && before !== "" && !inExpression(read.text, read.index(all[i]!.start))));
     if (atEnd) out.push(...all.slice(i, j + 1));
     i = j + 1;
   }
@@ -1003,8 +1041,12 @@ export function uncitedUnits(
   units: readonly CitationUnit[] = citationUnits(text),
   /** The answer's markers (`citationMarkers(text, units, partStarts)` — the chips, part by part). */
   markers: readonly CitationMarker[] = citationMarkers(text, units),
+  /** Where each text part starts: the words are read as the parser reads them (`readText`). */
+  partStarts: readonly number[] = [0],
 ): TextRange[] {
   const cited = (r: TextRange) => markers.some((m) => m.start >= r.start && m.end <= r.end);
+  const read = readText(text, partStarts);
+  const words = (r: TextRange) => read.text.slice(read.index(r.start), read.index(r.end));
   const blocks = units.filter((u) => !u.inline);
   const tableCited = (u: CitationUnit) => {
     // A drawn chart or card (#265 replan 2): its sentence before and its `출처:` line after, both found on the
@@ -1015,8 +1057,8 @@ export function uncitedUnits(
     // Only the first line right under it (#265 review: a sentence that follows without a blank line is the same
     // paragraph, but not the caption).
     const line = /^[^\r\n]*/.exec(text.slice(u.after.start, u.after.end))![0];
-    const t = line.trim();
     const range = { start: u.after.start, end: u.after.start + line.length };
+    const t = words(range).trim();
     // A table's caption keeps its 160-character limit.
     return t.length <= 160 && CAPTION.test(t) && cited(range);
   };
@@ -1025,7 +1067,7 @@ export function uncitedUnits(
       // A drawn chart or card (#265 R1): one unit, cited like a table; a steps block of opinion only, as a paragraph.
       if (u.visual) return !tableCited(u) && !(u.shown && isFramedOpinion(u.shown));
       if (u.kind !== "body" || cited(u)) return false;
-      const t = text.slice(u.start + (u.lead ?? 0), u.end);
+      const t = words({ start: u.start + (u.lead ?? 0), end: u.end });
       if (u.table) return !tableCited(u);
       return !isFramedOpinion(t);
     })

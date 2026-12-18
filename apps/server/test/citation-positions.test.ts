@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   RESEARCH_LIMITS,
-  type CitationEntry,
+  type MessagePart,
   citationMarkers,
   citationUnits,
   inlineLeaves,
@@ -12,9 +12,10 @@ import {
   splitBlocks,
   uncitedUnits,
 } from "@agentlee/shared";
-import { type CitationCarry, citationNote, missingUnits } from "../src/citations/checker.js";
+import { citationNote, missingUnits } from "../src/citations/checker.js";
 import { summaryOf } from "../src/research/engine.js";
 import { cleanReport, previewOf, type ReportCitation } from "../src/research/report.js";
+import { carry, checked, expectSameWithBom, noSources } from "./fixtures/bom-contrast.js";
 import { CHAT_CITATION_CORPUS } from "./fixtures/chat-citation-corpus.js";
 import { REPORT_SUMMARY_CASES } from "./fixtures/report-summary-corpus.js";
 
@@ -94,44 +95,6 @@ describe("results kept from before #370's change: the same, byte for byte (C5, C
 
 const BOM = "\uFEFF";
 
-/** An earlier answer's verified citation of the page `s1` (#150). */
-const earlier = (n: number): CitationEntry => ({
-  n,
-  status: "verified",
-  sourceId: "s1",
-  title: "출처 1",
-  site: "example.test",
-  url: "https://example.test/1",
-  publishedAt: null,
-  quote: "구절 1",
-  citationId: `cit-${n}`,
-});
-/** A run that used no source of its own; the earlier answer's citations checked again as they stand (`rowFor`, `recheck`). */
-const noSources = {
-  forRun: () => [],
-  rowFor: (_scope: unknown, id: string) => ({
-    id,
-    status: "verified",
-    sourceId: "s1",
-    snippet: "구절 1",
-    fileId: null,
-    locator: null,
-    unitHash: null,
-  }),
-  recheck: () => ({
-    status: "verified",
-    quote: "구절 1",
-    source: {
-      id: "s1",
-      title: "출처 1",
-      site: "example.test",
-      url: "https://example.test/1",
-      finalUrl: null,
-      publishedAt: null,
-    },
-  }),
-} as unknown as Parameters<typeof citationNote>[2];
-const carry: CitationCarry = { conversationId: "c1", userId: "u1", previous: () => [1, 2, 3].map(earlier) };
 /**
  * The note of an answer with no source of its own (#185): its sentence-end markers carry the earlier answer's numbers
  * (#150), or, without them, stand as unverified (`unbacked`, review #190).
@@ -256,6 +219,65 @@ describe("#370: a raw U+FEFF at a block's start — the parser's byte order mark
       }
     }
     expect(found).toBeGreaterThanOrEqual(15);
+  });
+
+  it("C8 · across text parts: what comes before a part begun with U+FEFF is read as the parser reads it", () => {
+    // #370 review 9: the U+FEFF the parser skips at a part's start was read as a character where a judgement looks
+    // across the part's start — an array index after an assignment became a citation (a carried number, an
+    // `unbacked` note), a number or a time cut by a tool call two paragraphs, a blank line between parts none.
+    const call = (id: string): MessagePart[] => [
+      { type: "tool_call", id, name: "mcp__agentlee__file_read", input: { fileId: "f1" } },
+      { type: "tool_result", callId: id, output: {}, isError: false },
+    ];
+    const of = (...texts: string[]): MessagePart[] =>
+      texts.flatMap((text, k) => [...(k ? call(`c${k}`) : []), { type: "text" as const, text }]);
+    // An expression cut by a tool call (other operators and brackets): `[1]` is no citation, as without the U+FEFF.
+    for (const texts of [
+      ["x = ", "a[1]"],
+      ["x += ", "a[1]"],
+      ["y == ", "b[2]"],
+      ["f(", "a[1]"],
+      ["m[0]", "[1]"],
+      ["x = ", "a", "[1]"],
+    ]) {
+      const parts = of(...texts);
+      const r = checked(parts);
+      expect([r.ends, r.carried, r.unbacked], texts.join(" / ")).toEqual([[], null, null]);
+      expectSameWithBom(parts);
+    }
+    // A paragraph cut by a tool call in a number, a time or a name — across three parts too: one paragraph, cited.
+    for (const texts of [
+      ["금리는 3.", "5%예요[1]."],
+      ["회의는 09:", "30에 시작해요[1]."],
+      ["회의는 ０９：", "３０에 시작해요[1]."],
+      ["버전은 Node.", "js 기준이에요[1]."],
+      ["금리는 3.", "5", "%예요[1]."],
+      ["회의는 0", "9:", "30에 시작해요[1]."],
+    ]) {
+      const parts = of(...texts);
+      const r = checked(parts);
+      expect(
+        r.units.filter((u) => !u.inline),
+        texts.join(" / "),
+      ).toHaveLength(1);
+      expect([r.missing, r.carried?.missing], texts.join(" / ")).toEqual([[], []]);
+      expectSameWithBom(parts);
+    }
+    // A blank line between parts (LF, CRLF, spaces, a blank part between): two paragraphs, the first flagged.
+    for (const texts of [
+      ["값은 1개\n", "\n다음[1]."],
+      ["값은 1개\r\n", "\r\n다음[1]."],
+      ["값은 1개\n", " \n다음[1]."],
+      ["값은 1개\n", "\n", "다음[1]."],
+    ]) {
+      const parts = of(...texts);
+      const t = texts.join("");
+      expect(
+        checked(parts).missing.map((u) => t.slice(u.start, u.end)),
+        texts.join(" / "),
+      ).toEqual(["값은 1개"]);
+      expectSameWithBom(parts);
+    }
   });
 });
 
