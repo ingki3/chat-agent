@@ -3069,28 +3069,20 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - **다른 시험 파일:** `e2e/thread-follow-scrollbar.spec.ts`(스크롤바 끌기)는 desktop만 돈다. headless의 `--hide-scrollbars`를 빼고 오버레이 스크롤바를 꺼서(`--disable-features=OverlayScrollbar,FluentOverlayScrollbar`) 폭이 있는 스크롤바를 실제로 끈다. `e2e/meeting.spec.ts`는 회의 대화 두 너비를, `e2e/chat.spec.ts`는 올려 읽기와 "↓ 맨 아래로"를 확인한다.
 - **시험에서의 사용자 스크롤:** 실제 입력(휠·키·스크롤바 끌기·CDP `Input.dispatchTouchEvent` 터치 획)으로 하고, 코드의 `scrollTo`·`scrollIntoViewIfNeeded`로 흉내 내지 않는다. CDP `Input.synthesizeScrollGesture`의 터치 제스처는 Linux headless Chromium에서 움직임 없이 누름·뗌만 보내 아무것도 스크롤하지 않는다(PR #352 CI, Playwright 1.65 이미지에서 확인). 그래서 쓰지 않는다.
 
-## 57. CI — PR에서만, 같은 트리는 한 번, 시간 예산, 느린 시험 따로, 재시도 없음 (#377)
+## 57. CI — PR에서만(병합 뒤 재시험 없음), 시간 예산, 느린 시험 따로, 재시도 없음 (#377)
 원칙 T4~T7(#317). 시험은 `.github/workflows/ci.yml`, 캐시 데우기는 `.github/workflows/cache.yml`, 두 워크플로가 함께 쓰는 설치 단계는 `.github/actions/setup/action.yml`이다.
 
 ### 57.1 언제 도는가 (T4)
 - `ci`는 dev·main 대상 PR에서만 돈다. 병합 뒤(push)에는 돌지 않는다 — dev는 최신 dev 위의 PR만 병합되고(브랜치 보호 strict), main은 dev만 받으므로(`main-source`) 병합 결과는 PR이 시험한 트리와 같다.
-- **같은 트리 재사용**: `changes` 작업이 PR 병합 커밋의 트리(`git rev-parse HEAD^{tree}`)로 기록 `ci-pass-<트리>`를 찾는다(`scripts/ci/reuse.mjs`).
-  - 기록은 test·e2e 묶음이 모두 통과한 실행의 `summary` 작업이 남기고, 90일 보관한다.
-  - 기록은 후보를 가리킬 뿐이다(기록의 이름과 올리기는 그 실행의 워크플로가 하고, PR은 워크플로를 바꿀 수 있다). 다시 쓰기 전에 GitHub에서 직접 읽어 셋을 모두 확인한다.
-    - (R1) 그 실행이 이 워크플로의 PR 실행이고, 이 저장소의 브랜치에서 왔고(포크 아님), 끝나서 통과함(실행 API).
-    - (R2) 그 실행이 시험한 병합 트리가 바로 이 트리임. PR 실행은 기준 브랜치의 커밋과 머리 커밋을 병합한 것을 시험하고, 그 병합의 `ci.yml`로 돈다. 머리 커밋과 브랜치는 실행 API에서, 기준 커밋은 GitHub의 PR 기록(PR API)에서 읽는다 — 그 브랜치에서 온 PR 가운데 머리가 그 커밋이고 실행보다 먼저 열린 것이 하나뿐이고, dev·main 대상이고, 기준을 바꾼 적이 없어야 한다(이슈 이벤트 API). 두 커밋을 `git merge-tree`로 병합해 이 트리와 같아야 한다 — 그러면 그 실행은 이 트리를 이 트리의 `ci.yml`, 곧 지금 실행과 같은 워크플로로 시험했다. 조상 관계는 따지지 않는다: 릴리즈 PR은 dev를 main에 병합하는데, main은 dev의 조상이 아니다(병합 커밋, 되돌려 합치지 않음). 다른 트리를 시험한 실행에 붙은 기록, `ci.yml`을 바꾼 PR이 남긴 기록, PR을 가릴 수 없는 실행(없음·여럿·실행 뒤에 열림·기준을 바꿈·다른 브랜치 대상), 충돌하는 병합은 다시 쓰지 않는다.
-    - (R3) 그 실행의 묶음이 이 트리의 `ci.yml` 행렬과 같음(작업 API, 시도마다 마지막 것): 두 행렬의 `id`마다 `test shard <id>`·`e2e shard <id>`가 한 번씩 있고 모두 통과함. 하나라도 빠졌거나 건너뛰었거나 실패·취소된 실행은 다시 쓰지 않는다.
-  - 새 기록부터 보고, 맞지 않으면 그다음 기록을 본다. 거절마다 이유를 `changes` 작업 로그에 남긴다. 기반 브랜치의 `ci.yml`과 따로 비교하지 않는 것은, R2에서 그 실행이 지금 실행과 같은 `ci.yml`로 돌았기 때문이다(그 파일을 믿을 수 없다면 다시 쓰지 않아도 지금 실행부터 믿을 수 없다).
-  - 같은 트리의 실행이 아직 진행 중이면 기다리지 않는다. 기록을 읽지 못하거나(실행·작업·PR·이벤트 API, 병합에 필요한 커밋을 받아 오지 못함) 만료됐으면 전부 돈다. `changes`는 커밋 2개 깊이로 체크아웃하고, 확인할 기록이 있을 때만 나머지 git 이력을 받아 온다(병합에 필요).
-  - 다시 쓰면 test·e2e 묶음을 건너뛰고, 필수 검사 `test`·`e2e`는 성공으로 보고된다(`scripts/ci/aggregate.sh`). lint·typecheck·build는 늘 돈다. 실행 요약에 다시 쓴 실행 번호와 트리가 보인다.
-- dev 대상의 문서만 바꾼 PR(#219)은 지금처럼 test·e2e 묶음을 건너뛴다. 이 성공은 기록을 남기지 않는다.
-- 릴리즈 PR(dev→main)은 문서만 바뀌었어도 '문서만'으로 건너뛰지 않는다(`scripts/ci/changes.sh`가 main 대상이면 언제나 `false`). 트리가 dev 머리와 같아서, 그 트리의 유효한 기록이 있으면 시험 결과를 다시 쓰고, 없으면(예: 문서만 바뀐 병합 뒤) 전부 돈다(계획 승인 보충 ③).
-- 필수 검사 이름(dev: lint·typecheck·test·build·e2e, main: 여기에 `main-source`)과 브랜치 보호는 바뀌지 않았다. `changes`·`summary` 두 작업만 실행 기록을 읽는 권한(`actions: read`)을 갖고, 기록의 PR을 확인하는 `changes`만 PR·이슈 기록을 읽는 권한(`pull-requests: read`·`issues: read`)을 갖는다. 쓰기 권한은 어디에도 없다.
+- **같은 트리 재사용은 아직 없다(#390)**: 이미 통과한 트리의 결과를 다시 쓰는 일(원칙 T4의 둘째 문장)은 #390에서 한다(2026-12-19 결정 — 실행 당시의 기준 커밋을 GitHub 기록으로 확정하는 문제가 남음). 그때까지 릴리즈 PR을 포함한 모든 PR이 test·e2e 묶음을 전부 돈다.
+- dev 대상의 문서만 바꾼 PR(#219)은 지금처럼 test·e2e 묶음을 건너뛰고, 필수 검사 `test`·`e2e`는 성공으로 보고된다(`scripts/ci/aggregate.sh`). lint·typecheck·build는 늘 돈다.
+- 릴리즈 PR(dev→main)은 문서만 바뀌었어도 '문서만'으로 건너뛰지 않고 전부 돈다(`scripts/ci/changes.sh`가 main 대상이면 언제나 `false`).
+- 필수 검사 이름(dev: lint·typecheck·test·build·e2e, main: 여기에 `main-source`)과 브랜치 보호는 바뀌지 않았다. 토큰 권한은 워크플로 전체가 `contents: read`이고, `summary`만 이 실행의 작업 기록을 읽는 `actions: read`(작업별 시간 표)를 더 갖는다. 쓰기 권한은 어디에도 없다.
 
 ### 57.2 작업
 | 작업 | 하는 일 |
 |---|---|
-| `changes` | 문서만 바꾼 PR인지, 같은 트리의 기록이 있는지 |
+| `changes` | dev 대상의 문서만 바꾼 PR인지 |
 | `lint`·`typecheck` | 지금과 같음 |
 | `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
 | `test shard 1-of-3`~`3-of-3` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 3등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), `file-tools.test.ts`(혼자 5~6분이라 따로 — T5) |
@@ -3099,11 +3091,11 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 | `e2e shard <n>-of-6` | desktop·mobile의 `@slow`가 아닌 시험, 시험 개수로 6등분 |
 | `e2e shard slow` | desktop·mobile의 `@slow` 시험(시험마다 `test.setTimeout`) — 늘어 7:00을 넘으면 `--shard`로 나눔 |
 | `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 탭 녹음 #277) |
-| `test`·`e2e` | 필수 검사 — 묶음이 모두 통과했거나, 일부러 건너뛰었을 때(문서만·같은 트리) 통과 |
-| `summary` | 시간 표·경고, 20초 넘은 시험, 시험 수, 같은 트리 기록 |
+| `test`·`e2e` | 필수 검사 — 묶음이 모두 통과했거나, 문서만 바꾼 PR이라 건너뛰었을 때 통과 |
+| `summary` | 시간 표·경고, 20초 넘은 시험, 시험 수 |
 
 - e2e 묶음은 빌드하지 않고 `build`의 산출물을 받아, 실행 번호와 커밋이 자기 것인지 확인한 뒤 시험한다. 실패한 작업만 다시 돌리면 같은 실행·같은 커밋의 빌드를 다시 쓴다.
-- **묶음을 더할 때**(예: #376의 `big-upload`): `test-shard`나 `e2e-shard` 행렬의 `include`에 한 줄을 더하고, 그 줄은 `id`로 시작한다(`- { id: "big-upload", args: "…", heavy_alone: "1" }`). 작업 이름(`e2e shard big-upload`)·시간 표·경고(T5)·시험별 시간 로그·결과 올리기는 행렬을 따라 저절로 붙고, 같은 트리 재사용의 R3도 이 행렬에서 묶음 목록을 읽으므로 따로 고칠 곳이 없다. 지킬 것:
+- **묶음을 더할 때**(예: #376의 `big-upload`): `test-shard`나 `e2e-shard` 행렬의 `include`에 `id`가 있는 줄을 하나 더한다(예: `id: big-upload`, `args: "…"`, `heavy_alone: "1"`). 작업 이름(`e2e shard big-upload`)·시간 표·경고(T5)·시험별 시간 로그·결과 올리기(`results-e2e-big-upload`)는 행렬을 따라 저절로 붙는다. 지킬 것:
   - 한 시험은 한 묶음에서만 돈다 — 새 줄이 가져가는 시험은 원래 돌던 줄에서 뺀다(예: `heavy` 줄에 `--grep-invert @big-upload`). 아니면 요약의 '시험 수'가 '두 번 돎'으로 적는다.
   - 20초 넘는 시험은 표시(`@slow`, 또는 따로 도는 `@heavy`)와 시험마다 시간 제한을 단다(T6). 재시도는 켜지 않는다(T7 — `retries: 0`·`--retries=0`은 써도 되고, 1 이상은 규칙 시험이 막는다).
   - 묶음도 작업 7:00 안이다(T5). 작업의 멈춤 방지 상한(`timeout-minutes`)은 예산과 별개라 줄마다 둬도 된다.
@@ -3138,7 +3130,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 모든 action을 나온 지 2주 지난 판의 커밋 SHA로 고정했다(지금의 `v4` 태그가 가리키는 커밋과 같음): `actions/checkout` v4.4.0, `pnpm/action-setup` v4.3.0, `actions/setup-node` v4.4.0, `actions/cache` v4.3.0, `actions/upload-artifact` v4.6.2, `actions/download-artifact` v4.3.0. 2주 규칙의 예외는 없다.
 
 ### 57.9 시험
-- `scripts/test/ci-reuse.test.ts` — 실제 git 저장소와 GitHub 응답 모형으로 기록 판정을 본다: R1(실패·취소·진행 중·포크·다른 워크플로·다른 이벤트·만료·읽기 실패), R2(dev가 앞서 나간 뒤의 병합 트리는 다시 씀, 머리 트리 이름을 단 기록·다시 앞서 나간 dev의 병합 이름을 단 기록·`ci.yml`을 바꾼 PR의 기록은 거절, 릴리즈 PR — main이 dev의 조상이 아닌 병합 — 은 다시 씀, PR을 가릴 수 없거나 충돌하거나 커밋을 받지 못하면 전부), R3(14개 모두면 다시 씀, 하나씩 빠짐·건너뜀 14+14개와 실패·취소·두 번·다른 묶음·잘린 목록은 거절, 묶음을 더한 트리는 그 묶음까지 필요), 필수 검사 판정. `ci-timing.test.ts`(시간 표·경계 6:59·7:00·7:01·9:59·10:00·10:01, 20초 넘은 시험, 시험 수), `ci-rules.test.ts`(워크플로·설정의 규칙: push 없음, 필수 검사 이름, 쓰기 권한 없음, SHA 고정, 빌드 한 번, 태그, `@slow` e2e 시험마다 제한, 재시도 0, 캐시 수동 실행의 첫 단계를 `main`·`Main`·`MAIN`·`dev`·태그로 실행), `docs-only.test.ts`(dev 대상 문서만 PR은 건너뜀, 같은 diff의 릴리즈 PR은 건너뛰지 않음).
+- `scripts/test/ci-timing.test.ts`(시간 표·경계 6:59·7:00·7:01·9:59·10:00·10:01, 20초 넘은 시험, 시험 수), `ci-rules.test.ts`(워크플로·설정의 규칙: push 없음, 필수 검사 이름, 최소 권한(`summary`의 `actions: read`만 더함), 같은 트리 재사용 경로 없음(#390), SHA 고정, 빌드 한 번, 태그, `@slow` e2e 시험마다 제한, 재시도 0, 캐시 수동 실행의 첫 단계를 `main`·`Main`·`MAIN`·`dev`·태그로 실행, 필수 검사 판정 `aggregate.sh`), `docs-only.test.ts`(dev 대상 문서만 PR은 건너뜀, 같은 diff의 릴리즈 PR은 건너뛰지 않음).
 
 ### 57.10 묶음 수의 근거 (2026-12-18, #377의 PR 실행)
 - 첫 측정(재시도 없음, e2e 5등분·vitest 4등분): e2e 일반 묶음 4:45~6:37, vitest 4-of-4 6:25(`file-tools.test.ts` 한 파일이 355초). 20초 넘은 e2e 시험은 회의 라이브 패널(52초)과 스레드 따라가기 C1·C2a·C3·스크롤바(20~25초)였다.

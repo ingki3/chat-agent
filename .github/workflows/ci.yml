@@ -2,11 +2,12 @@ name: ci
 
 # Pull requests only (#377, principle T4 — the same code is tested once). dev merges only a pull request on the latest
 # dev (branch protection: up to date) and main takes only dev (main-source), so a merge brings no tree that was not
-# tested: nothing runs after it. A tree that already passed every test and e2e shard reuses that run (the `changes` job,
-# scripts/ci/reuse.mjs); the required checks lint, typecheck, test, build and e2e keep their names either way. Every
-# job's time goes into the run summary, with a warning over budget (T5: a job 7:00, the run 10:00 —
-# scripts/ci/timing.mjs); tests over 20 s run in shards of their own (T6: vitest tag `slow`, e2e tag `@slow`); no test
-# is retried by itself (T7). The shared caches come from .github/workflows/cache.yml. docs/ops.md §57.
+# tested: nothing runs after it. Reusing the result of a tree that already passed waits for #390: until then every pull
+# request, a release one included, runs every shard — only a documentation-only one into dev skips them (#219). The
+# required checks lint, typecheck, test, build and e2e keep their names. Every job's time goes into the run summary,
+# with a warning over budget (T5: a job 7:00, the run 10:00 — scripts/ci/timing.mjs); tests over 20 s run in shards of
+# their own (T6: vitest tag `slow`, e2e tag `@slow`); no test is retried by itself (T7). The shared caches come from
+# .github/workflows/cache.yml. docs/ops.md §57.
 on:
   pull_request:
     branches: [dev, main]
@@ -19,25 +20,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # What this pull request needs. A documentation-only one (#219) and a tree that already passed every shard (#377) skip
-  # the test and e2e shards; the required checks `test` and `e2e` still report (scripts/ci/aggregate.sh). The diff:
-  # scripts/ci/changes.sh, what counts as documentation: scripts/ci/docs-only.sh (an allow-list) — tested in
-  # scripts/test/docs-only.test.ts; the reuse: scripts/test/ci-reuse.test.ts.
+  # What this pull request needs. A documentation-only one into dev (#219) skips the test and e2e shards; the required
+  # checks `test` and `e2e` still report (scripts/ci/aggregate.sh). The diff: scripts/ci/changes.sh, what counts as
+  # documentation: scripts/ci/docs-only.sh (an allow-list) — tested in scripts/test/docs-only.test.ts.
   changes:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read # the earlier runs and their records (scripts/ci/reuse.mjs) — read only
-      pull-requests: read # a record's pull request: its base and head commits (R2) — read only
-      issues: read # that pull request's events: was its base ever changed (R2) — read only
     outputs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
-      tree: ${{ steps.tree.outputs.tree }}
-      reuse: ${{ steps.reuse.outputs.reuse }}
-      reuse_run: ${{ steps.reuse.outputs.run }}
     steps:
-      # Two commits deep: the merge and its two parents. scripts/ci/reuse.mjs fetches the history only when a record is
-      # to be checked (it merges that run's base and head with `git merge-tree`).
+      # Two commits deep: the merge commit against its first parent, the base (scripts/ci/changes.sh).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 2 }
       - id: diff
@@ -47,38 +38,10 @@ jobs:
         run: |
           set -euo pipefail
           # Fails the job (and so `test` and `e2e`) if the changed files cannot be listed; see the script. A release
-          # pull request (into main) is never documentation only: it reuses a valid record of its tree or runs everything.
+          # pull request (into main) is never documentation only: it runs everything.
           docs_only=$(bash scripts/ci/changes.sh "$BASE_REF")
           if [ "$docs_only" = true ]; then echo "documentation only: the test and e2e shards are skipped"; fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
-      # The tree this run tests: the pull request's merge commit — the same tree is the same code (T4).
-      - id: tree
-        shell: bash
-        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-      - id: reuse
-        shell: bash
-        env:
-          DOCS_ONLY: ${{ steps.diff.outputs.docs_only }}
-          GH_TOKEN: ${{ github.token }}
-          TREE: ${{ steps.tree.outputs.tree }}
-        run: |
-          set -uo pipefail
-          if [ "$DOCS_ONLY" = true ]; then echo "reuse=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if run=$(node scripts/ci/reuse.mjs "$TREE"); then
-            if [ -n "$run" ]; then
-              echo "tree $TREE already passed every shard in run $run: the shards are skipped"
-              echo "reuse=true" >> "$GITHUB_OUTPUT"
-              echo "run=$run" >> "$GITHUB_OUTPUT"
-              echo "같은 트리 \`$TREE\` — 실행 $run이 모든 시험 묶음을 통과해서, 그 결과를 다시 써요(원칙 T4)." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            echo "no record of tree $TREE passing: everything runs"
-            echo "같은 트리 \`$TREE\`의 성공 기록이 없어 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "the records could not be read or checked: everything runs"
-            echo "같은 트리 기록을 읽거나 확인하지 못해 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
-          fi
-          echo "reuse=false" >> "$GITHUB_OUTPUT"
 
   lint:
     runs-on: ubuntu-latest
@@ -98,12 +61,11 @@ jobs:
   test-shard:
     name: test shard ${{ matrix.id }}
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.reuse != 'true'
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      # Each row starts with its `id`, the shard's name: a reused run must have passed every one (scripts/ci/reuse.mjs
-      # reads them from here — R3).
+      # A new row: docs/ops.md §57.2.
       matrix:
         include:
           # The untagged tests, a third each (Vitest shards by file). Left out by path: artifact-export.test.ts (it
@@ -140,7 +102,7 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
 
-  # The required check `test`: every shard passed, or all were skipped on purpose (documentation only, a reused tree).
+  # The required check `test`: every shard passed, or all were skipped on purpose (documentation only).
   test:
     needs: [changes, test-shard]
     if: always()
@@ -151,12 +113,11 @@ jobs:
       - env:
           CHANGES: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          REUSE: ${{ needs.changes.outputs.reuse }}
           SHARDS: ${{ needs.test-shard.result }}
-        run: bash scripts/ci/aggregate.sh "$CHANGES" "$DOCS_ONLY" "$REUSE" "$SHARDS"
+        run: bash scripts/ci/aggregate.sh "$CHANGES" "$DOCS_ONLY" "$SHARDS"
 
   # Built once for every e2e shard (#377): from this run's merge commit, kept 30 days — as long as GitHub re-runs a
-  # failed job, and a re-run reuses this build (same run, same commit). The shards check both.
+  # failed job, and a re-run takes this same build (same run, same commit). The shards check both.
   build:
     runs-on: ubuntu-latest
     steps:
@@ -181,11 +142,11 @@ jobs:
   e2e-shard:
     name: e2e shard ${{ matrix.id }}
     needs: [changes, build]
-    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.reuse != 'true'
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      # Each row starts with its `id`, as above (R3). A new row: docs/ops.md §57.2.
+      # A new row: docs/ops.md §57.2.
       matrix:
         include:
           # desktop and mobile, without the tests over 20 s (T6, tag `@slow`), a sixth each.
@@ -237,7 +198,7 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  # The required check `e2e`: every shard passed, or all were skipped on purpose (documentation only, a reused tree).
+  # The required check `e2e`: every shard passed, or all were skipped on purpose (documentation only).
   e2e:
     needs: [changes, e2e-shard]
     if: always()
@@ -248,40 +209,25 @@ jobs:
       - env:
           CHANGES: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          REUSE: ${{ needs.changes.outputs.reuse }}
           SHARDS: ${{ needs.e2e-shard.result }}
-        run: bash scripts/ci/aggregate.sh "$CHANGES" "$DOCS_ONLY" "$REUSE" "$SHARDS"
+        run: bash scripts/ci/aggregate.sh "$CHANGES" "$DOCS_ONLY" "$SHARDS"
 
-  # The run summary (#377): every job's time against the budget (T5), the tests over 20 s (T6), the test counts — and,
-  # when every test and e2e shard passed, the record that lets the same tree skip them next time (T4). The record counts
-  # only once the whole run has passed (scripts/ci/reuse.mjs asks the run itself).
+  # The run summary (#377): every job's time against the budget (T5), the tests over 20 s (T6), the test counts.
   summary:
     needs: [changes, lint, typecheck, build, test-shard, test, e2e-shard, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read # this run's jobs and their times — read only
+      actions: read # this run's jobs and their times (the table) — read only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { sparse-checkout: scripts/ci }
-      - if: needs.test-shard.result == 'success' && needs.e2e-shard.result == 'success'
-        env:
-          TREE: ${{ needs.changes.outputs.tree }}
-        run: echo "$TREE" > ci-pass.txt
-      - if: needs.test-shard.result == 'success' && needs.e2e-shard.result == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: ci-pass-${{ needs.changes.outputs.tree }}
-          path: ci-pass.txt
-          retention-days: 90
-          overwrite: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true # none for a documentation-only pull request or a reused tree
+        continue-on-error: true # none for a documentation-only pull request
         with: { pattern: results-*, path: results }
       - env:
           GH_TOKEN: ${{ github.token }}
-          REUSE_RUN: ${{ needs.changes.outputs.reuse_run }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           SELF_JOB: summary
         run: |

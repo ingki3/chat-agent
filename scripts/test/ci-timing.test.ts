@@ -195,23 +195,19 @@ describe("the run summary: time budgets (T5, C4)", () => {
     expect(first.warnings).toHaveLength(1);
   });
 
-  it("a reused tree's skipped shards name the run whose result was reused (C2)", () => {
-    const { markdown } = summary(
+  it("a documentation-only pull request: shards skipped, a matrix skipped as a whole shown as '(모두)' — no warning", () => {
+    const { markdown, warnings } = summary(
       [
-        { name: "test shard 1-of-4", conclusion: "skipped" },
+        { name: "test shard ${{ matrix.id }}", conclusion: "skipped" },
+        { name: "e2e shard ${{ matrix.id }}", conclusion: "skipped" },
         { name: "lint", conclusion: "success", seconds: 70 },
       ],
       {},
-      { REUSE_RUN: "4242" },
-    );
-    expect(markdown).toContain("| test shard 1-of-4 | 건너뜀 — 실행 4242의 결과를 다시 씀 | — |");
-    // A matrix skipped as a whole keeps its unexpanded name in GitHub's list.
-    const whole = summary(
-      [{ name: "e2e shard ${{ matrix.id }}", conclusion: "skipped" }],
       {},
-      { REUSE_RUN: "4242" },
     );
-    expect(whole.markdown).toContain("| e2e shard (모두) | 건너뜀 — 실행 4242의 결과를 다시 씀 | — |");
+    expect(markdown).toContain("| test shard (모두) | 건너뜀 | — |");
+    expect(markdown).toContain("| e2e shard (모두) | 건너뜀 | — |");
+    expect(warnings).toEqual([]);
   });
 
   it("no job list (the API failed) still gives a summary, and nothing from the environment is shown (S1)", () => {

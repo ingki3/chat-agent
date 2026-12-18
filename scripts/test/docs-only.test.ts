@@ -85,8 +85,8 @@ describe("docs-only classifier (#219)", () => {
     };
     // A normal documentation pull request (into dev): the shards are skipped (#219).
     expect(inRepo({ "README.md": "x\n" }, (_git, repo) => docs(repo), "dev").verdict).toBe("true");
-    // A release pull request (dev → main) with the same documentation-only diff: never skipped as documentation —
-    // it reuses a valid record of its very tree, or runs everything (supplement ③).
+    // A release pull request (dev → main) with the same documentation-only diff: never skipped as documentation — it
+    // runs everything (reusing a tree that already passed waits for #390).
     expect(inRepo({ "README.md": "x\n" }, (_git, repo) => docs(repo), "main").verdict).toBe("false");
   });
 

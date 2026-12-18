@@ -7,10 +7,10 @@
 //   node scripts/ci/timing.mjs summary <jobs.json> <results dir>
 //     The run summary: every job's time against its budget (7:00 a job, 10:00 the run), the tests over 20 s, and the
 //     test counts. Writes Markdown to $GITHUB_STEP_SUMMARY (stdout without it); warns (::warning) only when a budget is
-//     exceeded. Environment: RUN_ATTEMPT (this attempt), SELF_JOB (this job's name, left out), REUSE_RUN (the run a
-//     reused tree points to), GITHUB_WORKSPACE (paths are shown relative to it).
+//     exceeded. Environment: RUN_ATTEMPT (this attempt), SELF_JOB (this job's name, left out), GITHUB_WORKSPACE (paths
+//     are shown relative to it).
 //
-// Shown: job names, results, times, run ids, the tree, test names and their files — nothing from the environment (S1).
+// Shown: job names, results, times, run ids, test names and their files — nothing from the environment (S1).
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -211,7 +211,6 @@ function listResults(dir) {
 export function summary(jobsDoc, resultsDir, env = process.env) {
   const attempt = Number(env.RUN_ATTEMPT || 1);
   const self = env.SELF_JOB || "summary";
-  const reuseRun = env.REUSE_RUN || "";
   const jobs = (jobsDoc?.jobs ?? []).filter((j) => j.name !== self);
   const warnings = [];
   const md = ["## CI 시간 (원칙 T5 — 작업 7:00, 실행 10:00)", ""];
@@ -222,8 +221,6 @@ export function summary(jobsDoc, resultsDir, env = process.env) {
       const done = j.started_at && j.completed_at && j.conclusion !== "skipped";
       const s = done ? seconds(j.started_at, j.completed_at) : undefined;
       let label = RESULT_LABEL[j.conclusion] ?? (j.status === "completed" ? String(j.conclusion) : "진행 중");
-      if (j.conclusion === "skipped" && reuseRun && / shard /.test(j.name))
-        label = `건너뜀 — 실행 ${reuseRun}의 결과를 다시 씀`;
       // A job kept from an earlier attempt (a re-run of the failed jobs) is shown, but warned about only once — in its
       // own attempt's summary.
       const earlier = !!j.run_attempt && j.run_attempt !== attempt;

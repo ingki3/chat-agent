@@ -32,16 +32,15 @@ describe("ci.yml (#377)", () => {
       expect(job(id)).not.toMatch(/^ {4}name:/m);
   });
 
-  it("C12: no write permission anywhere; reading the runs is limited to the two jobs that read records", () => {
+  it("C12: the least permissions — contents: read for the workflow; only the summary also reads this run's jobs", () => {
     for (const text of [ci, cache, setup]) expect(text).not.toMatch(/:\s*write\b/);
-    expect(ci.match(/actions: read/g)).toHaveLength(2);
-    expect(job("changes")).toContain("actions: read");
+    expect(ci).toContain("\npermissions:\n  contents: read\n\n");
+    expect(cache).toContain("\npermissions:\n  contents: read\n\n");
+    // The summary's time table reads this run's jobs (the jobs API); nothing else reads the Actions records.
+    expect(ci.match(/actions: read/g)).toHaveLength(1);
     expect(job("summary")).toContain("actions: read");
-    // A record's pull request (R2): only the job that checks the records reads them.
-    for (const scope of ["pull-requests: read", "issues: read"]) {
-      expect(ci.match(new RegExp(scope, "g"))).toHaveLength(1);
-      expect(job("changes")).toContain(scope);
-    }
+    expect(ci.match(/^ {4}permissions:/gm)).toHaveLength(1);
+    expect(ci).not.toMatch(/pull-requests:|issues:|statuses:|checks:|id-token:/);
   });
 
   it("S7: every action is local or pinned to a full commit SHA", () => {
@@ -90,14 +89,20 @@ describe("ci.yml (#377)", () => {
     );
   });
 
-  it("T4: the record of a passed tree is left only when every test and e2e shard passed", () => {
-    const summary = job("summary");
-    expect(
-      summary.match(/if: needs\.test-shard\.result == 'success' && needs\.e2e-shard\.result == 'success'/g),
-    ).toHaveLength(2);
-    expect(summary).toContain("name: ci-pass-${{ needs.changes.outputs.tree }}");
-    expect(summary).toContain("retention-days: 90");
-    expect(summary).toContain("if: ${{ !cancelled() }}");
+  it("T4 (#390): no same-tree reuse yet — no record left or looked up, no reuse branch, no history fetched", () => {
+    for (const text of [
+      ci,
+      read("scripts/ci/aggregate.sh"),
+      read("scripts/ci/changes.sh"),
+      read("scripts/ci/timing.mjs"),
+    ])
+      expect(text).not.toMatch(/ci-pass|reuse|REUSE|merge-tree|unshallow|fetch-depth: 0/);
+    expect(fs.existsSync(path.join(root, "scripts/ci/reuse.mjs"))).toBe(false);
+    // Only a documentation-only pull request into dev skips the shards: a release one (into main) runs them all.
+    for (const id of ["test-shard", "e2e-shard"])
+      expect(job(id)).toContain("    if: needs.changes.outputs.docs_only != 'true'\n");
+    expect(job("changes")).toContain("with: { fetch-depth: 2 }");
+    expect(job("summary")).toContain("if: ${{ !cancelled() }}");
   });
 
   it("S3: the synthetic keys come from EXTERNAL_KEY_NAMES, not a copy of them", () => {
@@ -117,10 +122,23 @@ describe("the changes job (#377)", () => {
     expect(changes).toContain("BASE_REF: ${{ github.base_ref }}");
     expect(changes).toContain('docs_only=$(bash scripts/ci/changes.sh "$BASE_REF")');
   });
+});
 
-  it("R2 takes a pull request into the branches ci.yml runs on — dev and main", () => {
-    expect(ci).toContain("  pull_request:\n    branches: [dev, main]\n");
-    expect(read("scripts/ci/reuse.mjs")).toContain('export const BASES = ["dev", "main"];');
+describe("aggregate.sh — the required checks `test` and `e2e` (#219, #377)", () => {
+  const aggregate = (...args: string[]) =>
+    spawnSync("bash", [path.join(root, "scripts/ci/aggregate.sh"), ...args]).status;
+  it.each([
+    [["success", "false", "success"], 0], // every shard passed
+    [["success", "true", "skipped"], 0], // documentation only into dev (#219)
+    [["success", "false", "failure"], 1],
+    [["success", "false", "cancelled"], 1],
+    [["success", "false", "skipped"], 1], // skipped for no stated reason (e.g. the build failed)
+    [["success", "true", "failure"], 1],
+    [["failure", "true", "skipped"], 1], // the changes job failed: nothing says the shards may be skipped
+    [["skipped", "true", "skipped"], 1],
+    [["success", "", "skipped"], 1],
+  ])("%j → exit %i", (args, status) => {
+    expect(aggregate(...args)).toBe(status);
   });
 });
 

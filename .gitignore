@@ -20,4 +20,3 @@ test-results/
 vitest-results.json
 e2e-results.json
 build-info.txt
-ci-pass.txt
