@@ -15,7 +15,7 @@
   1. **운영 설정이 없는 작업 트리**: PR의 마지막 커밋을 체크아웃한 작업 트리에서 `pnpm install`·`pnpm build`. 그 루트에 `.env`가 없어야 한다 — 서버는 시작할 때 저장소 루트의 `.env`를 읽으므로(`apps/server/src/env.ts`) `env -i`로도 막히지 않는다. 있는지는 `test -e .env`의 결과로만 보고 내용은 보지 않는다.
   2. **설정 파일**: 저장소 밖의 `~/.agentlee-device-test/server.env`(폴더 700, 파일 600)를 사용자가 새로 쓴다 — 운영 `.env`를 복사하지 않는다. 넣는 이름(값은 이 문서에 적지 않음):
      - `NODE_ENV=production`, `PORT=3300`
-     - `DATA_DIR`·`BACKUP_DIR`·`MASTER_KEY_PATH` — `~/.agentlee-device-test` 아래의, `/`로 시작하는 전체 경로(설정 파일에서는 `~`가 풀리지 않는다). 키는 데이터 폴더 밖, 백업 폴더는 데이터 폴더·저장소 밖이어야 서버가 시작한다.
+     - `DATA_DIR`·`BACKUP_DIR`·`MASTER_KEY_PATH` — `~/.agentlee-device-test` 아래의, `/`로 시작하는 전체 경로(설정 파일에서는 `~`가 풀리지 않는다). 키는 데이터 폴더 밖, 백업 폴더는 데이터 폴더·저장소 밖이고 키를 담지 않아야 서버가 시작한다(예: 폴더 아래에 `data`·`backups`와 키 파일을 나란히).
      - `PUBLIC_HOST`(시험 주소의 호스트 이름), `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`(시험용 Access 앱의 AUD)
      - `ADMIN_EMAIL` — 시험 주소의 Access에 로그인할 이메일과 같게(첫 설정 화면은 이 이메일에만 열린다)
      - `FAKE_RUNTIME=1`, `FAKE_RUNTIME_IN_PRODUCTION=e2e` — 가짜 런타임(실제 모델·API 키 없이 보내기까지 된다)
