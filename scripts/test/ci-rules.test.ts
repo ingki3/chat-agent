@@ -63,7 +63,12 @@ describe("ci.yml (#377)", () => {
     for (const row of rows) {
       expect(row).toContain("--tags-filter '!slow && !browser'");
       expect(row).toContain("--exclude apps/server/test/artifact-export.test.ts");
+      // file-tools.test.ts has a shard of its own (T5): never in two.
+      expect(row).toContain("--exclude apps/server/test/file-tools.test.ts");
     }
+    expect(shard).toContain(
+      "args: \"apps/server/test/file-tools.test.ts --tags-filter '!slow && !browser'\"",
+    );
     expect(shard).toContain("args: \"--tags-filter 'slow || browser'\"");
     expect(ci.match(/browser: shell/g)).toHaveLength(1);
   });
@@ -72,9 +77,12 @@ describe("ci.yml (#377)", () => {
     for (const row of job("e2e-shard").match(
       /\{ id: "[^"]+", args: "--project=desktop --project=mobile[^"]*"/g,
     ) ?? []) {
-      if (/id: "slow-/.test(row)) expect(row).toContain("--grep @slow");
+      if (/id: "slow/.test(row)) expect(row).toContain("--grep @slow");
       else expect(row).toContain("--grep-invert @slow");
     }
+    expect(job("e2e-shard")).toContain(
+      '{ id: "slow", args: "--project=desktop --project=mobile --grep @slow" }',
+    );
   });
 
   it("T4: the record of a passed tree is left only when every test and e2e shard passed", () => {
