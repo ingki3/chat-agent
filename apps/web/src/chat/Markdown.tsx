@@ -131,7 +131,9 @@ export function rehypeFenceContainers() {
             // The item's content column as markdown counts it (#265 review 9: a task item's `[x] ` is content, not
             // indentation): its marker and the 1–4 spaces after it (one when the line goes on with more, or ends),
             // from where its parents' content begins on its line.
-            const lineStart = Math.max(src.lastIndexOf("\n", at - 1), src.lastIndexOf("\r", at - 1)) + 1;
+            let lineStart = Math.max(src.lastIndexOf("\n", at - 1), src.lastIndexOf("\r", at - 1)) + 1;
+            // The block's first line: a U+FEFF that begins it is the parser's byte order mark — no column (#370).
+            if (lineStart === 0 && src.charCodeAt(0) === 0xfeff) lineStart = 1;
             const before = src.slice(lineStart, at);
             const parent = consumed(stack, before, false);
             const m = /^([-*+]|\d{1,9}[.)])([ \t]*)/.exec(src.slice(at));

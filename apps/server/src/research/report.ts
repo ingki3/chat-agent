@@ -340,8 +340,15 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
   }
   // The body is final first (empty sections gone); only then are its markers numbered — no number of a dropped heading.
   const shown = dropEmptySections(blocks);
+  // Consecutive list items on consecutive lines — but not one that begins with a U+FEFF (#370): a byte order mark to
+  // the parser only at a block's start, it keeps the blank line before it; on the next line it would be text, and the
+  // item's marker words.
   const held = shown
-    .map((b, i) => (i === 0 ? "" : b.item && shown[i - 1]!.item ? "\n" : "\n\n") + b.text)
+    .map(
+      (b, i) =>
+        (i === 0 ? "" : b.item && shown[i - 1]!.item && !b.text.startsWith("\uFEFF") ? "\n" : "\n\n") +
+        b.text,
+    )
     .join("")
     // Unicode `White_Space` only (#370): a U+FEFF that begins the body stays.
     .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");

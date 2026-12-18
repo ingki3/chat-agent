@@ -162,43 +162,62 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
     ([, s]) => !/^(?:#|[-*+] |\d{1,9}[.)] |>|\||```| {4})/.test(s),
   );
 
-  it("(가) at the first paragraph's start: the same body with the U+FEFF where it was, the same count and preview", () => {
-    let kept = 0;
+  it("(가) at the first paragraph's start: the U+FEFF exactly there in the body; the same count, plain text and preview", () => {
+    expect(paragraphFirst).toHaveLength(30);
     for (const [name, summary] of paragraphFirst) {
       const plain = report(summary);
       const r = report(`${BOM}${summary}`);
-      expect(r.body.replace(BOM, ""), name).toBe(plain.body);
+      expect(r.body, name).toBe(plain.body.replace("## 요약\n\n", `## 요약\n\n${BOM}`));
       expect(r.removed, name).toBe(plain.removed);
       expect(r.numbering, name).toEqual(plain.numbering);
+      // At its block's start it is the parser's byte order mark: in no preview, never counted.
+      expect(r.plain, name).toBe(plain.plain);
       expect(r.preview, name).toEqual(plain.preview);
-      if (r.body.includes(BOM)) {
-        expect(r.body.startsWith(`## 요약\n\n${BOM}`), name).toBe(true);
-        kept++;
-      }
     }
-    expect(kept).toBeGreaterThanOrEqual(paragraphFirst.length - 2);
   });
 
-  it("(나) at a two-line paragraph's second line: the same body with the U+FEFF where it was; the preview keeps it", () => {
-    let kept = 0;
+  it("(나) at a two-line paragraph's second line: the U+FEFF exactly there in the body and the preview, counted", () => {
+    // The first line in bold: a link GFM finds in decoded text later in the paragraph (M) leaves a plain first line's
+    // marker no place, and the line goes (with or without the U+FEFF) — in bold it stays, so every case has two lines.
+    const FIRST = "**앞이에요[1].**";
     for (const [name, summary] of paragraphFirst) {
-      const two = `앞이에요[1].\n${summary}`;
-      const plain = report(two);
-      const r = report(`앞이에요[1].\n${BOM}${summary}`);
-      expect(r.body.replace(BOM, ""), name).toBe(plain.body);
+      const plain = report(`${FIRST}\n${summary}`);
+      const r = report(`${FIRST}\n${BOM}${summary}`);
+      expect(plain.body.startsWith(`## 요약\n\n${FIRST}\n`), name).toBe(true);
+      expect(r.body, name).toBe(plain.body.replace(`## 요약\n\n${FIRST}\n`, `## 요약\n\n${FIRST}\n${BOM}`));
       expect(r.removed, name).toBe(plain.removed);
       expect(r.numbering, name).toEqual(plain.numbering);
-      expect(r.plain.replace(BOM, ""), name).toBe(plain.plain);
-      // Where the summary's first line begins (its line before may go, as without the U+FEFF: M's first line).
-      // In the preview it shows at that line's start — unless that line now begins its block (a byte order mark there).
-      if (r.body.includes(BOM)) {
-        expect(r.body, name).toMatch(/\n\uFEFF/);
-        if (r.body.includes(`\n\n${BOM}`)) expect(r.plain, name).not.toContain(BOM);
-        else expect(r.plain, name).toMatch(/(?:^|\n)\uFEFF/);
-        kept++;
-      }
+      expect(plain.plain.startsWith("앞이에요.\n"), name).toBe(true);
+      const expected = plain.plain.replace("앞이에요.\n", `앞이에요.\n${BOM}`);
+      expect(r.plain, name).toBe(expected);
+      // The preview counts it: whole when it fits, else the whole sentences that fit — the same text, U+FEFF and all.
+      expect(r.preview, name).toEqual(previewOf(expected, RESEARCH_LIMITS.summaryChars));
+      if (r.preview.cut) expect(expected.startsWith(r.preview.text), name).toBe(true);
+      else expect(r.preview.text, name).toBe(expected);
     }
-    expect(kept).toBeGreaterThanOrEqual(paragraphFirst.length - 2);
+  });
+
+  it("C9 · a list after a blank line begun with U+FEFF stays its own block: the same preview, at 1,500 characters too", () => {
+    const cases = [
+      ["- 가[1].", "- 나[1]."],
+      ["1. 가[1].", "2. 나[1]."],
+      ["- 가[1].", `- ${"나".repeat(1496)}[1].`],
+    ] as const;
+    for (const [first, second] of cases) {
+      const plain = report(`${first}\n\n${second}`);
+      const r = report(`${first}\n\n${BOM}${second}`);
+      // Without it the items join as before (one line apart); with it the blank line stays, so it begins its block.
+      expect(plain.body, second).toContain(`${first}\n${second}`);
+      expect(r.body, second).toContain(`${first}\n\n${BOM}${second}`);
+      expect(r.removed, second).toBe(plain.removed);
+      expect(r.plain, second).toBe(plain.plain);
+      expect(r.preview, second).toEqual(plain.preview);
+    }
+    // Exactly 1,500 characters: whole on both sides (the U+FEFF is no character of the preview).
+    expect(report(`- 가[1].\n\n${BOM}- ${"나".repeat(1496)}[1].`).preview).toEqual({
+      text: `가.\n${"나".repeat(1496)}.`,
+      cut: false,
+    });
   });
 
   it("the body's first paragraph, before any heading, keeps its U+FEFF (the body is trimmed of spaces only)", () => {

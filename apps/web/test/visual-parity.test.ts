@@ -663,6 +663,15 @@ describe("review 7: tooltips inside the card, nearest-point targets, list + quot
     expect(app(left, true)).toContain("닫히지 않았어요");
     expect(app(`${left}\`\`\``, true)).toContain("닫히지 않았어요");
     expect(markdownHtml(`${left}\`\`\``)).not.toContain('class="vz vz-stats"');
+    // A list that begins with U+FEFF (#370): the parser's byte order mark, no column of the item's indentation — the
+    // same as without it, while streaming and once closed.
+    const bom = "\uFEFF";
+    expect(app(`${bom}${ordered}`, true)).toContain('data-state="pending"');
+    expect(app(`${bom}${ordered}\`\`\``, true)).toContain('data-visual-state="drawn"');
+    const dash = ["- > ```stats", `  > ${STAT}`, "  > "].join("\n");
+    expect(app(dash, true)).toContain('data-state="pending"');
+    expect(app(`${bom}${dash}`, true)).toContain('data-state="pending"');
+    expect(app(`${bom}${left}`, true)).toContain("닫히지 않았어요");
     // Earlier cases still hold.
     expect(app(["> ```stats", `> ${STAT}`, " > "].join("\n"), true)).toContain('data-state="pending"');
     expect(app(`- \`\`\`stats\n  ${STAT}\n> `, true)).toContain("닫히지 않았어요");
