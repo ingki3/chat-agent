@@ -396,6 +396,48 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
     ]);
   });
 
+  it("C3 · 0–3 U+FEFF where a removal meets an emphasis mark run: outside the run, as the parser reads it", () => {
+    // Whether a run opens or closes is the parser's emphasis, the whole run (#370 review 3: an opening `**` before `(`
+    // was taken for a closing one, and `***` was split): the U+FEFF goes before an opening run, after a closing one.
+    compare([
+      [
+        "a removed sentence, then an opening mark",
+        (b) => `앞이에요[1]. 근거 없음.${b} **수출이에요[1].**`,
+        (b) => `앞이에요[1].${b}**수출이에요[1].**`,
+        1,
+        (k) => `앞이에요.${BOM.repeat(k)}수출이에요.`,
+      ],
+      [
+        "a removed sentence, then an opening mark and a bracket",
+        (b) => `근거 없음.${b} **(수출)[1].**`,
+        (b) => `${b}**(수출)[1].**`,
+        1,
+        (k) => (k <= 1 ? "(수출)." : `${BOM.repeat(k - 1)}(수출).`),
+      ],
+      [
+        "a removed sentence, then an opening mark and a quote",
+        (b) => `앞이에요[1]. 근거 없음.${b} **“수출”[1].**`,
+        (b) => `앞이에요[1].${b}**“수출”[1].**`,
+        1,
+        (k) => `앞이에요.${BOM.repeat(k)}“수출”.`,
+      ],
+      [
+        "before a removed sentence, then a nested opening run",
+        (b) => `가[1]. ${b}누락. ***다[1].***`,
+        (b) => `가[1].${b}***다[1].***`,
+        1,
+        (k) => `가.${BOM.repeat(k)}다.`,
+      ],
+      [
+        "before a removed sentence that ends a nested run",
+        (b) => `***다예요[1]. ${b}누락이에요.*** 뒤예요[1].`,
+        (b) => `***다예요[1].***${b} 뒤예요[1].`,
+        1,
+        (k) => `다예요.${BOM.repeat(k)} 뒤예요.`,
+      ],
+    ]);
+  });
+
   it("C3·C9 · 0–3 U+FEFF in nested list markers on one line: read from the innermost, as without them", () => {
     // Without the U+FEFF the line is a nested list, read from its innermost item as #242 reads one (`- 1. …` keeps
     // `1. …`); the U+FEFF stays where the line now begins (#370 review 2: the number was taken for a sentence).

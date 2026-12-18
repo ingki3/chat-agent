@@ -272,12 +272,22 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     let out = "";
     let at = from;
     let cut = false;
+    /** Where the removal being tidied began. */
+    let gap = from;
     const CLOSE = /^(\*\*|__|~~|[*_\]).,!?。])/u;
     const OPEN = /(?:^|[\s([])(\*\*|__|~~|[*_[])$/u;
-    const MARK = /^(?:\*\*|__|~~|[*_])$/;
+    // Where the parser's emphasis, strong and strikethrough on this line begin and end — each a whole mark run.
+    const opens = new Set<number>();
+    const closes = new Set<number>();
+    for (const m of map)
+      if (m.leaf.topType === "emphasis" || m.leaf.topType === "strong" || m.leaf.topType === "delete") {
+        opens.add(from + m.leaf.topStart);
+        closes.add(from + m.leaf.topEnd);
+      }
     // A U+FEFF is no character to this tidying (#370): the spaces are tidied as without it, and it is stepped over and
-    // kept where it is — but not against an emphasis mark the removal brings it to (to the parser a U+FEFF is a space,
-    // and the mark would no longer open or close): there it goes to the mark's outer side.
+    // kept where it is — but not against a mark run the removal brings it to that opens or closes an emphasis as the
+    // parser reads it (to the parser a U+FEFF is a space, and the run would no longer open or close): there it goes to
+    // the run's outer side.
     const write = (end: number) => {
       let k = at;
       if (cut) {
@@ -286,21 +296,20 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
         const seen = out.replace(/\uFEFF/gu, "");
         if (/[ \t]$/.test(seen) || !seen || OPEN.test(seen))
           for (; k < end && /[ \t\uFEFF]/u.test(src[k]!); k++) if (src[k] === "\uFEFF") feffs += src[k];
-        const close = CLOSE.exec(src.slice(k, end));
-        if (close) out = out.replace(/[ \t\uFEFF]+$/u, (run) => run.replace(/[ \t]/g, ""));
+        if (CLOSE.test(src.slice(k, end)))
+          out = out.replace(/[ \t\uFEFF]+$/u, (run) => run.replace(/[ \t]/g, ""));
         const stay = /\uFEFF*$/u.exec(out)![0] + feffs;
         const base = out.slice(0, out.length - stay.length + feffs.length);
-        const open = OPEN.exec(base);
-        if (
-          stay &&
-          close &&
-          MARK.test(close[1]!) &&
-          /^(?:$|[\s\p{P}\p{S}])/u.test(src.slice(k + close[1]!.length, end))
-        ) {
-          out = base + close[1] + stay;
-          k += close[1]!.length;
-        } else if (stay && open && MARK.test(open[1]!))
-          out = base.slice(0, base.length - open[1]!.length) + stay + open[1];
+        // The mark run right after the removal, and the one right before it (past any U+FEFF).
+        const after = /^[*_~]+/.exec(src.slice(k, end))?.[0] ?? "";
+        let p = gap;
+        while (p > from && src[p - 1] === "\uFEFF") p--;
+        const before = /[*_~]+$/.exec(src.slice(from, p))?.[0] ?? "";
+        if (stay && after && closes.has(k + after.length)) {
+          out = base + after + stay;
+          k += after.length;
+        } else if (stay && before && opens.has(p - before.length) && base.endsWith(before))
+          out = base.slice(0, base.length - before.length) + stay + before;
         else out += feffs;
       }
       for (; k < end;) {
@@ -314,6 +323,7 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     for (const [a, b] of del) {
       if (a > at) write(a);
       if (b > at) {
+        if (!cut) gap = a;
         at = Math.max(at, b);
         cut = true;
       }
