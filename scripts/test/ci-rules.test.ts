@@ -197,4 +197,32 @@ describe("the test configs (#377)", () => {
     expect(config).toContain('name: "slow"');
     expect(config).toContain('name: "browser"');
   });
+
+  it("T6: every e2e test tagged @slow sets a time limit of its own first", () => {
+    const files = execFileSync("git", ["ls-files", "e2e"], { cwd: root })
+      .toString()
+      .split("\n")
+      .filter((f) => f.endsWith(".ts"));
+    const tagged: string[] = [];
+    for (const f of files) {
+      const text = read(f);
+      const all = text.match(/\{ tag: "@slow" \}/g)?.length ?? 0;
+      const limited =
+        text.match(
+          /\{ tag: "@slow" \},\s*async \([^)]*\)\s*=>\s*\{(?:\s*(?:\/\/[^\n]*|test\.skip\([^\n]*\);))*\s*test\.setTimeout\([\d_]+\);/g,
+        )?.length ?? 0;
+      expect(limited, f).toBe(all);
+      for (let n = 0; n < all; n++) tagged.push(f);
+    }
+    // meeting's live panel; thread-follow's C1, C2a and C3 (and its scrollbar case); optimistic-send's r11 that once
+    // stopped at 30 s (#325).
+    expect(tagged.sort()).toEqual([
+      "e2e/meeting.spec.ts",
+      "e2e/optimistic-send.spec.ts",
+      "e2e/thread-follow-scrollbar.spec.ts",
+      "e2e/thread-follow.spec.ts",
+      "e2e/thread-follow.spec.ts",
+      "e2e/thread-follow.spec.ts",
+    ]);
+  });
 });

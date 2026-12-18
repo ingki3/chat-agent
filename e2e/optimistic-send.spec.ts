@@ -2613,56 +2613,60 @@ test("r11: a refused message taken by a 깊이 조사 question, the screen left 
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
-test("r11: uncertain for life — its same-key retry refused (503) stays unknown, never put back into the composer; the next retry: stored once", async ({
-  page,
-  baseURL,
-}) => {
-  const c = await openChat(page, baseURL!, "503 뒤에도 같은 키");
-  const keys: string[] = [];
-  const statuses: number[] = [];
-  let n = 0;
-  let failReads = false;
-  const failing = async (route: Route) =>
-    failReads ? route.fulfill({ status: 500, json: { error: "internal" } }) : route.fallback();
-  await page.route(`**/api/conversations/${c.id}/active-run`, failing);
-  await page.route(
-    (u) => u.pathname === `/api/conversations/${c.id}/messages`,
-    async (route) => {
-      if (route.request().method() === "GET") return failing(route);
-      keys.push((await route.request().headerValue("idempotency-key")) ?? "");
-      n++;
-      if (n === 2) {
-        statuses.push(503);
-        return route.fulfill({ status: 503, json: { error: "shutting_down" } });
-      }
-      const response = await route.fetch();
-      statuses.push(response.status());
-      if (n === 1) {
-        failReads = true;
-        return route.abort("connectionreset"); // written, its answer lost
-      }
-      failReads = false;
-      return route.fulfill({ response });
-    },
-  );
-  await box(page).fill("한 번만 저장될 글 산수유");
-  await box(page).press("Enter");
-  const unknown = page.getByTestId("send-unknown");
-  await expect(unknown).toBeVisible();
-  await idle(page, c.id);
-  await unknown.getByRole("button", { name: "다시 보내기" }).click();
-  await expect.poll(() => statuses.length).toBe(2);
-  // Refused this time (503), but it may be stored: still unknown, the composer stays empty.
-  await expect(unknown).toBeVisible();
-  await expect(page.getByTestId("send-refused")).toHaveCount(0);
-  await expect(box(page)).toHaveValue("");
-  await unknown.getByRole("button", { name: "다시 보내기" }).click();
-  await expect.poll(() => statuses.length).toBe(3);
-  expect(new Set(keys).size).toBe(1);
-  expect(statuses).toEqual([201, 503, 200]);
-  expect(await stored(page, c.id, "한 번만 저장될 글 산수유")).toBe(1);
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-});
+test(
+  "r11: uncertain for life — its same-key retry refused (503) stays unknown, never put back into the composer; the next retry: stored once",
+  { tag: "@slow" },
+  async ({ page, baseURL }) => {
+    // About a second, but once it stopped at the 30 s limit (a mobile run — #325): a test that went over 20 s runs with
+    // the slow ones, within a limit of its own (T6, #377).
+    test.setTimeout(30_000);
+    const c = await openChat(page, baseURL!, "503 뒤에도 같은 키");
+    const keys: string[] = [];
+    const statuses: number[] = [];
+    let n = 0;
+    let failReads = false;
+    const failing = async (route: Route) =>
+      failReads ? route.fulfill({ status: 500, json: { error: "internal" } }) : route.fallback();
+    await page.route(`**/api/conversations/${c.id}/active-run`, failing);
+    await page.route(
+      (u) => u.pathname === `/api/conversations/${c.id}/messages`,
+      async (route) => {
+        if (route.request().method() === "GET") return failing(route);
+        keys.push((await route.request().headerValue("idempotency-key")) ?? "");
+        n++;
+        if (n === 2) {
+          statuses.push(503);
+          return route.fulfill({ status: 503, json: { error: "shutting_down" } });
+        }
+        const response = await route.fetch();
+        statuses.push(response.status());
+        if (n === 1) {
+          failReads = true;
+          return route.abort("connectionreset"); // written, its answer lost
+        }
+        failReads = false;
+        return route.fulfill({ response });
+      },
+    );
+    await box(page).fill("한 번만 저장될 글 산수유");
+    await box(page).press("Enter");
+    const unknown = page.getByTestId("send-unknown");
+    await expect(unknown).toBeVisible();
+    await idle(page, c.id);
+    await unknown.getByRole("button", { name: "다시 보내기" }).click();
+    await expect.poll(() => statuses.length).toBe(2);
+    // Refused this time (503), but it may be stored: still unknown, the composer stays empty.
+    await expect(unknown).toBeVisible();
+    await expect(page.getByTestId("send-refused")).toHaveCount(0);
+    await expect(box(page)).toHaveValue("");
+    await unknown.getByRole("button", { name: "다시 보내기" }).click();
+    await expect.poll(() => statuses.length).toBe(3);
+    expect(new Set(keys).size).toBe(1);
+    expect(statuses).toEqual([201, 503, 200]);
+    expect(await stored(page, c.id, "한 번만 저장될 글 산수유")).toBe(1);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  },
+);
 
 test("r11: a held Enter, then the screen left, the conversation found shared (200, not owned): kept in the tray with the reason, never sent", async ({
   page,
