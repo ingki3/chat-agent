@@ -7,10 +7,12 @@ import { afterEach, describe, expect, it } from "vitest";
 
 // #377 (principle T4): the same tree is tested once. scripts/ci/reuse.mjs finds an earlier run that passed every test
 // and e2e shard on this tree; scripts/ci/aggregate.sh lets the required checks `test` and `e2e` pass when the shards
-// were skipped on purpose. The GitHub API answers below have the REST API's shape (artifacts list, workflow run).
+// were skipped on purpose. The GitHub API answers below have the REST API's shape (artifacts list, workflow run, git
+// commit, the run's jobs).
 const CI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../ci");
 const REPO = "owner/app";
 const TREE = "a".repeat(40);
+const OTHER_TREE = "c".repeat(40);
 const RECORD = `ci-pass-${TREE}`;
 
 const dirs: string[] = [];
@@ -48,6 +50,11 @@ process.stdout.write(typeof a === "string" ? a : JSON.stringify(a));
 
 const artifactsPath = `repos/${REPO}/actions/artifacts?name=${RECORD}&per_page=100`;
 const runPath = (id: number) => `repos/${REPO}/actions/runs/${id}`;
+const jobsPath = (id: number) => `repos/${REPO}/actions/runs/${id}/jobs?filter=latest&per_page=100`;
+const commitPath = (sha: string) => `repos/${REPO}/git/commits/${sha}`;
+/** A run's head commit: a distinct 40-hex SHA per run id. */
+const headOf = (id: number) => id.toString(16).padStart(40, "b");
+
 function artifact(runId: number, created: string, more: Record<string, unknown> = {}) {
   return {
     id: runId * 10,
@@ -65,7 +72,7 @@ function artifact(runId: number, created: string, more: Record<string, unknown> 
       repository_id: 1,
       head_repository_id: 1,
       head_branch: "feat/x",
-      head_sha: "b".repeat(40),
+      head_sha: headOf(runId),
     },
     ...more,
   };
@@ -79,21 +86,54 @@ function run(id: number, more: Record<string, unknown> = {}) {
     status: "completed",
     conclusion: "success",
     head_branch: "feat/x",
-    head_sha: "b".repeat(40),
+    head_sha: headOf(id),
     run_attempt: 1,
     repository: { id: 1, full_name: REPO },
     head_repository: { id: 1, full_name: REPO },
     ...more,
   };
 }
+const commit = (sha: string, tree: string) => ({
+  sha,
+  tree: { sha: tree, url: "" },
+  parents: [],
+  message: "x",
+});
+const JOB_NAMES = [
+  "changes",
+  "lint",
+  "test shard 1-of-3",
+  "test shard tagged",
+  "build",
+  "e2e shard 1-of-6",
+  "e2e shard slow",
+  "summary",
+];
+function jobs(overrides: Record<string, string | null> = {}, names = JOB_NAMES) {
+  const list = names
+    .filter((n) => overrides[n] !== null)
+    .map((name, i) => ({
+      id: 900 + i,
+      name,
+      status: "completed",
+      conclusion: overrides[name] ?? "success",
+      run_attempt: 1,
+    }));
+  return { total_count: list.length, jobs: list };
+}
 const list = (...artifacts: unknown[]) => ({ total_count: artifacts.length, artifacts });
+/** Everything GitHub says about a run that may be reused: the run, its commit (with `tree`) and its jobs. */
+function sound(id: number, more: { run?: Record<string, unknown>; tree?: string; jobs?: unknown } = {}) {
+  return {
+    [runPath(id)]: run(id, more.run),
+    [commitPath(headOf(id))]: commit(headOf(id), more.tree ?? TREE),
+    [jobsPath(id)]: more.jobs ?? jobs(),
+  };
+}
 
 describe("reuse.mjs — an earlier run that passed this tree (#377, T4)", () => {
-  it("C2: a completed, passed pull request run of this workflow and repository is reused", () => {
-    const r = reuse({
-      [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")),
-      [runPath(101)]: run(101),
-    });
+  it("C2: a passed pull request run of this workflow and repository, whose commit is this tree and whose shards all passed", () => {
+    const r = reuse({ [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")), ...sound(101) });
     expect(r).toMatchObject({ status: 0, out: "101" });
   });
 
@@ -104,9 +144,9 @@ describe("reuse.mjs — an earlier run that passed this tree (#377, T4)", () => 
         artifact(205, "2026-12-18T05:00:00Z"),
         artifact(150, "2026-12-18T03:00:00Z"),
       ),
-      [runPath(205)]: run(205, { conclusion: "failure" }), // C3(a): uploaded, then another job failed
-      [runPath(150)]: run(150),
-      [runPath(101)]: run(101),
+      ...sound(205, { run: { conclusion: "failure" } }), // C3(a): uploaded, then another job failed
+      ...sound(150),
+      ...sound(101),
     });
     expect(r).toMatchObject({ status: 0, out: "150" });
   });
@@ -125,7 +165,52 @@ describe("reuse.mjs — an earlier run that passed this tree (#377, T4)", () => 
   ])("C3%s: not reused — everything runs", (_case, more) => {
     const r = reuse({
       [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")),
-      [runPath(101)]: run(101, more),
+      ...sound(101, { run: more }),
+    });
+    expect(r).toMatchObject({ status: 0, out: "" });
+  });
+
+  it("R2: a record named for this tree that another tree's run left (its commit is not this tree) is refused", () => {
+    const r = reuse({
+      [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")),
+      ...sound(101, { tree: OTHER_TREE }),
+    });
+    expect(r).toMatchObject({ status: 0, out: "" });
+  });
+
+  it("R2: a record left by a pull request that changed ci.yml — its run tested another tree, whatever the record says", () => {
+    // The pull request rewrote the workflow to upload `ci-pass-<this tree>` without testing: same repository, this
+    // workflow's path, a passed run, every job green — but its own commit carries the rewritten ci.yml.
+    const forged = sound(101, { tree: "d".repeat(40) });
+    const r = reuse({ [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")), ...forged });
+    expect(r).toMatchObject({ status: 0, out: "" });
+  });
+
+  it.each([
+    ["an e2e shard skipped", { "e2e shard slow": "skipped" }],
+    ["a test shard failed (the run's latest attempt)", { "test shard tagged": "failure" }],
+    ["a shard cancelled", { "e2e shard 1-of-6": "cancelled" }],
+    ["no e2e shard at all", { "e2e shard 1-of-6": null, "e2e shard slow": null }],
+    ["no test shard at all", { "test shard 1-of-3": null, "test shard tagged": null }],
+  ])("R3: a partial run — %s — is refused", (_case, overrides) => {
+    const r = reuse({
+      [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")),
+      ...sound(101, { jobs: jobs(overrides as Record<string, string | null>) }),
+    });
+    expect(r).toMatchObject({ status: 0, out: "" });
+  });
+
+  it("R3: a matrix skipped as a whole (its unexpanded job name) is no shard that passed", () => {
+    const skipped = jobs({}, [
+      "changes",
+      "test shard ${{ matrix.id }}",
+      "e2e shard ${{ matrix.id }}",
+      "summary",
+    ]);
+    for (const j of skipped.jobs) if (j.name.includes("shard")) j.conclusion = "skipped";
+    const r = reuse({
+      [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")),
+      ...sound(101, { jobs: skipped }),
     });
     expect(r).toMatchObject({ status: 0, out: "" });
   });
@@ -135,23 +220,33 @@ describe("reuse.mjs — an earlier run that passed this tree (#377, T4)", () => 
     expect(
       reuse({
         [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z", { expired: true })),
-        [runPath(101)]: run(101),
+        ...sound(101),
       }),
     ).toMatchObject({ status: 0, out: "" });
     expect(
       reuse({
-        [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z", { name: `ci-pass-${"c".repeat(40)}` })),
-        [runPath(101)]: run(101),
+        [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z", { name: `ci-pass-${OTHER_TREE}` })),
+        ...sound(101),
       }),
     ).toMatchObject({ status: 0, out: "" });
   });
 
-  it("C3(g): records that cannot be read exit 2 (the workflow then runs everything)", () => {
-    expect(reuse({})).toMatchObject({ status: 2, out: "" }); // the list request fails
-    expect(reuse({ [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")) })).toMatchObject({
+  it("C3(g): GitHub that cannot be read exits 2 (the workflow then runs everything)", () => {
+    const record = { [artifactsPath]: list(artifact(101, "2026-12-18T01:00:00Z")) };
+    const all = sound(101);
+    expect(reuse({})).toMatchObject({ status: 2, out: "" }); // the record list
+    expect(reuse({ ...record, ...all, [runPath(101)]: { fail: "502" } })).toMatchObject({
       status: 2,
       out: "",
-    }); // the run request fails
+    });
+    expect(reuse({ ...record, ...all, [commitPath(headOf(101))]: { fail: "502" } })).toMatchObject({
+      status: 2,
+      out: "",
+    });
+    expect(reuse({ ...record, ...all, [jobsPath(101)]: { fail: "502" } })).toMatchObject({
+      status: 2,
+      out: "",
+    });
     expect(reuse({ [artifactsPath]: "{not json" })).toMatchObject({ status: 2, out: "" });
     expect(reuse({ [artifactsPath]: list() }, "not-a-tree")).toMatchObject({ status: 2, out: "" });
   });
@@ -159,7 +254,7 @@ describe("reuse.mjs — an earlier run that passed this tree (#377, T4)", () => 
   it("a run with several records (re-uploaded on a re-run) is asked about once", () => {
     const r = reuse({
       [artifactsPath]: list(artifact(101, "2026-12-18T02:00:00Z"), artifact(101, "2026-12-18T01:00:00Z")),
-      [runPath(101)]: run(101, { run_attempt: 2 }),
+      ...sound(101, { run: { run_attempt: 2 } }),
     });
     expect(r).toMatchObject({ status: 0, out: "101" });
   });

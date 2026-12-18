@@ -38,10 +38,13 @@ jobs:
         with: { fetch-depth: 2 }
       - id: diff
         shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          # Fails the job (and so `test` and `e2e`) if the changed files cannot be listed; see the script.
-          docs_only=$(bash scripts/ci/changes.sh)
+          # Fails the job (and so `test` and `e2e`) if the changed files cannot be listed; see the script. A release
+          # pull request (into main) is never documentation only: it reuses a valid record of its tree or runs everything.
+          docs_only=$(bash scripts/ci/changes.sh "$BASE_REF")
           if [ "$docs_only" = true ]; then echo "documentation only: the test and e2e shards are skipped"; fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
       # The tree this run tests: the pull request's merge commit — the same tree is the same code (T4).

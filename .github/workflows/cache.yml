@@ -2,11 +2,14 @@ name: cache
 
 # #377 (principles T4, guarantee ⑥): the caches every pull request shares — the pnpm store and the two Playwright
 # browsers — made without testing anything. CI runs on pull requests only, and a cache a pull request saves is that pull
-# request's alone; this workflow saves them where every pull request reads them. It runs no test (T4 forbids testing a
-# merged tree again, not warming a cache).
+# request's alone; this workflow saves them where pull requests read them. It runs no test (T4 forbids testing a merged
+# tree again, not warming a cache). A cache is saved for the ref the run belongs to — checking out another branch does
+# not move it:
 # - push: when dev or main changes what the keys are made of, that branch's keys, saved for that branch.
-# - schedule (daily, on the default branch main) and by hand: dev's and main's keys alike, saved for main — which every
-#   pull request reads — so a new runner image or a cache unused for seven days is made good within a day.
+# - schedule (daily — GitHub may delay or drop a scheduled run) and by hand: dev's and main's keys alike, saved for main,
+#   the default branch, which every pull request reads. By hand, choose main: a run from any other branch stops.
+# What is guaranteed (supplement ④): once the shared cache for a key exists, the first pull request after it hits.
+
 on:
   push:
     branches: [dev, main]
@@ -37,6 +40,11 @@ jobs:
         source: ${{ github.event_name == 'push' && fromJSON(format('["{0}"]', github.ref_name)) || fromJSON('["dev", "main"]') }}
         browser: [shell, chromium]
     steps:
+      # A cache is saved for the run's own ref: by hand, only main's run saves where every pull request reads.
+      - if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::손으로 돌릴 때는 main을 고르세요 — 캐시는 고른 브랜치에만 저장돼요(지금: $GITHUB_REF_NAME)."
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { ref: "${{ matrix.source }}" }
       # The same steps as ci.yml's jobs: a key that exists is restored and nothing is saved; a new one is saved here.
