@@ -65,8 +65,8 @@ const cites = new Map<number, ReportCitation>([
   [1, { n: 1, verified: true, kind: "web", title: "출처 1", url: "https://example.test/1", quote: "구절 1" }],
 ]);
 /** A summary as the report cleans it, and its preview. */
-const report = (summary: string) => {
-  const r = cleanReport(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`, cites);
+const report = (summary: string, c: ReadonlyMap<number, ReportCitation> = cites) => {
+  const r = cleanReport(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`, c);
   const plain = summaryOf(r.body);
   return { ...r, plain, preview: previewOf(plain, RESEARCH_LIMITS.summaryChars) };
 };
@@ -227,12 +227,12 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
    * byte order mark; any other is a character, kept and counted, and a marker after it is words.
    */
   type Placed = [string, (b: string) => string, (b: string) => string, number, (k: number) => string];
-  const compare = (cases: readonly Placed[]) => {
+  const compare = (cases: readonly Placed[], c: ReadonlyMap<number, ReportCitation> = cites) => {
     for (const [where, summary, body, removed, shows] of cases) {
-      const plain = report(summary(""));
+      const plain = report(summary(""), c);
       for (const k of [0, 1, 2, 3]) {
         const name = `${where} · ${k}`;
-        const r = report(summary(BOM.repeat(k)));
+        const r = report(summary(BOM.repeat(k)), c);
         expect(r.body, name).toBe(`## 요약\n\n${body(BOM.repeat(k))}\n\n## 다음\n\n본문[1].`);
         expect(r.removed, name).toBe(removed);
         expect(r.numbering, name).toEqual(plain.numbering);
@@ -436,6 +436,80 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
         (k) => `다예요.${BOM.repeat(k)} 뒤예요.`,
       ],
     ]);
+  });
+
+  it("C3 · 0–3 U+FEFF the review 4 found: among citation markers, at the body's start, by emphasis", () => {
+    // Cleaned without the U+FEFF and put back (#370 review 4): a run of markers stays one run, the U+FEFF after it;
+    // against an emphasis mark run at any depth, on its outer side; spaces trimmed as without it.
+    compare([
+      [
+        "between markers, the first unverified",
+        (b) => `수입. [2] ${b} [1]`,
+        (b) => `수입. [1]${b}`,
+        0,
+        (k) => `수입.${BOM.repeat(k)}`,
+      ],
+      [
+        "in a nested strong at a strikethrough's end",
+        (b) => `~~나[1]. **다[1]. ${b}누락.** 라[1].~~`,
+        (b) => `~~나[1]. **다[1].**${b} 라[1].~~`,
+        1,
+        (k) => `나. 다.${BOM.repeat(k)} 라.`,
+      ],
+      [
+        "where a strong closes and a strikethrough opens",
+        (b) => `가[1]. **다[1]. ${b}누락.**~~끝[1].~~`,
+        (b) => `가[1]. **다[1].**${b}~~끝[1].~~`,
+        1,
+        (k) => `가. 다.${BOM.repeat(k)}끝.`,
+      ],
+      [
+        "after two removed sentences at a strong's start",
+        (b) => `앞[1]. **누락. 둘. ${b}확인[1].**`,
+        (b) => `앞[1]. ${b}**확인[1].**`,
+        2,
+        (k) => `앞. ${BOM.repeat(k)}확인.`,
+      ],
+    ]);
+    const both = new Map<number, ReportCitation>([
+      [1, cites.get(1)!],
+      [
+        2,
+        {
+          n: 2,
+          verified: true,
+          kind: "web",
+          title: "출처 2",
+          url: "https://example.test/2",
+          quote: "구절 2",
+        },
+      ],
+    ]);
+    compare(
+      [
+        [
+          "between markers, both verified, a sentence without one after",
+          (b) => `수입. [1] ${b} [2] 수출.`,
+          (b) => `수입. [1][2]${b}`,
+          1,
+          (k) => `수입.${BOM.repeat(k)}`,
+        ],
+        [
+          "between markers, both verified, before the period",
+          (b) => `수입[1] ${b} [2].`,
+          (b) => `수입[1][2]${b}.`,
+          0,
+          (k) => `수입${BOM.repeat(k)}.`,
+        ],
+      ],
+      both,
+    );
+    // At the body's start, before a space: the space goes as without the U+FEFF, the U+FEFF stays.
+    for (const k of [0, 1, 2, 3]) {
+      const r = cleanReport(`${BOM.repeat(k)} 앞[1].\n\n## 요약\n\n요약이에요[1].`, cites);
+      expect(r.body, `${k}`).toBe(`${BOM.repeat(k)}앞[1].\n\n## 요약\n\n요약이에요[1].`);
+      expect(r.removed, `${k}`).toBe(0);
+    }
   });
 
   it("C3·C9 · 0–3 U+FEFF in nested list markers on one line: read from the innermost, as without them", () => {
