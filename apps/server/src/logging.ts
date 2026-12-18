@@ -202,6 +202,9 @@ export const LOG_EVENTS = [
   // Zips (#372): fixed outcome code and counts only — never a name, a size, a time or any content.
   "file.zip",
   "file.swept",
+  // Big uploads (#376): unfinished ones removed after their time, and ones a stop cut off — how many only.
+  "file.upload_expired",
+  "file.upload_dropped",
   // The start-up clean-up did not run: the database is not this data folder's own file (a link elsewhere).
   "file.sweep_skipped",
   // Extraction (#48): fixed outcome code, duration and IDs — never the file name or its text.

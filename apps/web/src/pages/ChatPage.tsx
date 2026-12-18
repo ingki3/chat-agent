@@ -45,6 +45,7 @@ import {
   ZipNotes,
   type Attachment,
 } from "../chat/Attachments.js";
+import { useBigUploads } from "../chat/big-upload.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
 import { useDropTarget } from "../chat/FileDrop.js";
@@ -821,6 +822,7 @@ export function ChatPage() {
         }
         conversation={conversationId}
         existingFiles={fileList.data ?? NO_FILES}
+        bigConversation={id}
         research={
           conv.data?.owned === true
             ? {
@@ -903,8 +905,22 @@ export function NewChatPage() {
    * Made on the first file (uploads need a conversation) or on send, whichever comes first — once, with the chip's
    * choice at that moment. A failed create is not kept: the next file or send tries again (review #102 4차).
    */
-  const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(null);
   const outbox = useOutbox();
+  const big = useBigUploads();
+  // A big upload started on a new-chat screen and not sent anywhere yet (#376 plan v2): this screen goes on with its
+  // conversation — its chips come back here and a send goes there (unless it was deleted meanwhile).
+  const [adopted] = useState(() => {
+    const id = big?.newChatConversation();
+    return id !== undefined && !outbox.isDeleted(id) ? id : undefined;
+  });
+  const adoptedFiles = useQuery({
+    queryKey: ["files", adopted],
+    queryFn: () => filesApi.list(adopted!),
+    enabled: adopted !== undefined,
+  });
+  const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(
+    adopted !== undefined ? Promise.resolve({ id: adopted, with: null }) : null,
+  );
   const make = useCallback(async () => {
     // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made, never
     // a move to (or a send into) the deleted one (r14).
@@ -1005,6 +1021,8 @@ export function NewChatPage() {
       return;
     }
     outbox.attach(key, id);
+    // Sent to it: the next new chat starts a conversation of its own (#376).
+    big?.forgetNewChat(id);
     void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
     // Only the screen that sent it, still on view, and still where it was (a link clicked meanwhile wins).
     if (alive.current && window.location.pathname === "/")
@@ -1109,7 +1127,9 @@ export function NewChatPage() {
         autoFocus
         chip={<RuntimeChip settings={shown} options={usable.data} onChange={change} />}
         conversation={conversation}
-        existingFiles={NO_FILES}
+        existingFiles={adoptedFiles.data ?? NO_FILES}
+        bigConversation={adopted}
+        fromNewChat
         research={{
           start: startResearch,
           // Claude conversations only (#211 decision 3): the chip's choice decides.
@@ -1439,6 +1459,10 @@ function Composer(props: {
   conversation: () => Promise<string>;
   /** The conversation's files on the server (unsent ones are shown as chips). */
   existingFiles: readonly UploadedFile[];
+  /** Its conversation when known: its big uploads (#376) come back here as chips when it mounts again. */
+  bigConversation?: string | undefined;
+  /** The new-chat screen's composer: its big uploads are picked up again by the next new-chat screen. */
+  fromNewChat?: boolean;
   /**
    * 🔬 깊이 조사 (#211): the composer's text (and files) as a research question. `disabled`: the reason it cannot be
    * used here (a Codex conversation) — shown on the button. Absent: no button (a shared reader, the new-chat screen).
@@ -1500,7 +1524,10 @@ function Composer(props: {
   const [error, setError] = useState<string | null>(null);
   const held = useCallback(() => outbox.heldFiles(), [outbox]);
   const [initialChips] = useState(() => props.initial?.chips);
-  const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips);
+  const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips, {
+    conversationId: props.bigConversation,
+    fromNewChat: props.fromNewChat ?? false,
+  });
   const { onDraft } = props;
   const restoredHere = useSyncExternalStore(outbox.subscribe, outbox.snapshot)
     .flatMap((e) => (e.restoredTo === composerId ? [e.key] : []))

@@ -3,20 +3,28 @@ import {
   FILE_ACCEPT,
   FILE_LIMITS,
   fileKindOf,
+  fileLimitOf,
+  isBigUpload,
   isZipName,
   type UploadedFile,
   type ZipSkipped,
 } from "@agentlee/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  BIG_PROGRESS_TEXT,
+  BIG_QUEUED_TEXT,
+  BIG_WAITING_TEXT,
   errorText,
+  FILE_SIZE_LIMITS,
   files as filesApi,
+  overLimitText,
   TOO_MANY_FILES_TEXT,
   UNSUPPORTED_TYPE_TEXT,
   ZIP_SKIP_TEXT,
   zipRefusalText,
   zipSkippedOf,
 } from "../api.js";
+import { useBigUploads } from "./big-upload.js";
 import { watchExtract } from "./extract-watch.js";
 
 /**
@@ -39,6 +47,12 @@ export type Attachment = {
   folder?: true;
   /** A zip (#372): unpacked by the server — while it is, one chip; then a chip for each entry it took. */
   zip?: true;
+  /** Audio or video over 50 MB (#376): sent in pieces by the account's `BigUploads`, its chip following it. */
+  big?: true;
+  /** Its progress: the share of the file the server holds (whole percent, never back). */
+  progress?: number | undefined;
+  /** Waiting for its turn, or for the connection after a break (else: sending). */
+  phase?: "queued" | "waiting" | "sending" | undefined;
 };
 
 /** What a dropped folder's chip says (#361, #372 C15): a folder is not taken — a zip of it is. */
@@ -57,7 +71,9 @@ export function precheck(file: File, taken: number): string | undefined {
   // The same words as the server's refusal (`file_type_unsupported`, #361 C14). A zip (#372) is unpacked by the server:
   // checked here as a file of its own — its entries are counted once it is open.
   if (!fileKindOf(file.name) && !isZipName(file.name)) return UNSUPPORTED_TYPE_TEXT;
-  if (file.size > FILE_LIMITS.bytes) return "50MB를 넘어서 올릴 수 없어요.";
+  // The kind's limit (#376 Q1 A): audio and video 500 MB, every other file (a zip too) 50 MB.
+  const limit = isZipName(file.name) ? FILE_LIMITS.bytes : fileLimitOf(fileKindOf(file.name));
+  if (file.size > limit) return overLimitText(limit);
   if (file.size === 0) return "빈 파일이에요.";
   // Files the agent made in this conversation are among `taken` too (#340: the same words as the server's refusal).
   if (taken >= FILE_LIMITS.perConversation) return TOO_MANY_FILES_TEXT;
@@ -154,8 +170,15 @@ export function useAttachments(
   held?: () => ReadonlySet<string>,
   /** #308: chips the new chat hands over when it moves to its conversation (its uploaded, unsent files). */
   initial?: readonly Attachment[],
+  /**
+   * Big uploads (#376): `conversationId` — this composer's conversation when known (its big uploads come back here as
+   * chips when it mounts again, Q5 A); `fromNewChat` — the new-chat screen's (its next screen picks them up again).
+   */
+  opts: { conversationId?: string | undefined; fromNewChat?: boolean } = {},
 ) {
   const qc = useQueryClient();
+  const big = useBigUploads();
+  const { conversationId, fromNewChat = false } = opts;
   const [items, setItems] = useState<Attachment[]>(() => [...(initial ?? [])]);
   const itemsRef = useRef(items);
   useEffect(() => {
@@ -245,17 +268,28 @@ export function useAttachments(
           status: error ? "failed" : "uploading",
           ...(error ? { error } : { uploadId: crypto.randomUUID() }),
           ...(isZipName(file.name) ? { zip: true as const } : {}),
+          ...(!error && big && isBigUpload(file.name, file.size)
+            ? { big: true as const, phase: "queued" as const, progress: 0 }
+            : {}),
         };
         if (!error) taken++;
         next.push({ a, file });
       }
       // Folders dropped with them (#361): a refused chip each, after the files.
       const refused = Array.from({ length: folders }, folderChip);
-      setItems((xs) => [...xs, ...next.map((n) => n.a), ...refused]);
+      const added = [...next.map((n) => n.a), ...refused];
+      // Known at once (not only once drawn): a big upload's news, which may come first, finds its chip (#376).
+      itemsRef.current = [...itemsRef.current, ...added];
+      setItems((xs) => [...xs, ...added]);
       for (const { a, file } of next) {
         if (a.status === "failed") continue;
         const uploadId = a.uploadId!;
         underWay.current.set(uploadId, []);
+        // Audio or video over 50 MB (#376): the account's uploads send it in pieces; its chip follows them (below).
+        if (a.big && big) {
+          big.add({ uploadId, file, conversation, fromNewChat });
+          continue;
+        }
         void (async () => {
           try {
             const id = await conversation();
@@ -335,35 +369,110 @@ export function useAttachments(
         })();
       }
     },
-    [conversation, existing, qc, register, watch],
+    [big, conversation, existing, fromNewChat, qc, register, watch],
   );
 
-  const remove = useCallback((key: string) => {
-    const a = itemsRef.current.find((x) => x.key === key);
-    setItems((xs) => xs.filter((x) => x.key !== key));
-    setNotes((ns) => ns.filter((n) => n.key !== key));
-    if (!a || a.status === "failed") return;
-    // Cancelled on the server by upload id, whether the upload is under way, stored or not yet arrived (review #102
-    // 6차) — a zip with all its entries (#372); a file from before upload ids, and one entry of a zip taken out alone,
-    // by its file id. A failed cancel just leaves the file in the conversation (it comes back as a chip on the next
-    // visit). A removed file frees its place in the 20 once the server has cancelled it (review 2).
-    const entry = a.file?.uploadId?.includes(":") === true;
-    const uploadId = entry ? undefined : (a.uploadId ?? a.file?.uploadId ?? undefined);
-    const fileId = a.file?.id;
-    const key2 = entry ? a.file!.uploadId! : (uploadId ?? fileId);
-    if (!key2) return;
-    discarded.add(key2);
-    const request = (uploadId ? filesApi.cancelUpload(uploadId) : filesApi.remove(fileId!)).then(
-      () => {
-        // Their places are free at once: its file, or the ones the latest list shows for its upload (review 3).
-        const listed = uploadId ? (underWay.current.get(uploadId) ?? []) : [];
-        for (const id of [fileId, ...listed.map((f) => f.id)]) if (id) gone.current.add(id);
-        return true;
-      },
-      () => false,
-    );
-    if (a.status === "uploading") cancelled.current.set(key, request);
-  }, []);
+  // Big uploads (#376): their chips follow the account's uploads — the ones added here, and (Q5 A) this conversation's
+  // under way or finished while this composer was not mounted. A finished one becomes a chip like an upload's (its file
+  // seen, its extraction watched); a failed one a failed chip; either is then taken off the account's list.
+  useEffect(() => {
+    if (!big) return;
+    const sync = () => {
+      if (!alive.current) return;
+      for (const e of big.list()) {
+        let chip = itemsRef.current.find((x) => x.uploadId === e.uploadId || x.file?.uploadId === e.uploadId);
+        if (!chip) {
+          if (
+            conversationId === undefined ||
+            e.conversationId !== conversationId ||
+            discarded.has(e.uploadId)
+          )
+            continue;
+          chip = {
+            key: `a${++seq}`,
+            name: e.name,
+            bytes: e.bytes,
+            status: "uploading",
+            uploadId: e.uploadId,
+            big: true,
+          };
+          underWay.current.set(e.uploadId, []);
+          const added = chip;
+          itemsRef.current = [...itemsRef.current, added];
+          setItems((xs) => [...xs, added]);
+        }
+        const key = chip.key;
+        // Taken first: the news its taking sends finds it gone (and so does any composer after this one).
+        if ((e.state === "done" || e.state === "failed") && !big.take(e.uploadId)) continue;
+        if (e.state === "done" && e.file) {
+          const file = e.file;
+          seen.current.add(file.id);
+          underWay.current.delete(e.uploadId);
+          if (chip.file?.id !== file.id) {
+            patch(key, {
+              status: "done",
+              file,
+              name: file.name,
+              bytes: file.bytes,
+              phase: undefined,
+              progress: undefined,
+            });
+            watch(key, file.id);
+          }
+          void qc.invalidateQueries({ queryKey: ["files", file.conversationId] });
+        } else if (e.state === "failed") {
+          underWay.current.delete(e.uploadId);
+          patch(key, { status: "failed", error: e.error ?? "", phase: undefined });
+        } else {
+          const progress = e.bytes ? Math.floor((e.received / e.bytes) * 100) : 0;
+          const phase = e.waiting ? "waiting" : e.state === "queued" ? "queued" : "sending";
+          if (chip.progress !== progress || chip.phase !== phase) patch(key, { progress, phase });
+        }
+      }
+    };
+    sync();
+    return big.subscribe(sync);
+  }, [big, conversationId, qc, watch]);
+
+  const remove = useCallback(
+    (key: string) => {
+      const a = itemsRef.current.find((x) => x.key === key);
+      setItems((xs) => xs.filter((x) => x.key !== key));
+      setNotes((ns) => ns.filter((n) => n.key !== key));
+      if (!a || a.status === "failed") return;
+      // A big upload under way (#376): nothing more of it is sent; the server's cancel below ends it there.
+      if (a.big && a.uploadId && a.status === "uploading") big?.cancel(a.uploadId);
+      // Cancelled on the server by upload id, whether the upload is under way, stored or not yet arrived (review #102
+      // 6차) — a zip with all its entries (#372); a file from before upload ids, and one entry of a zip taken out alone,
+      // by its file id. A failed cancel just leaves the file in the conversation (it comes back as a chip on the next
+      // visit). A removed file frees its place in the 20 once the server has cancelled it (review 2).
+      const entry = a.file?.uploadId?.includes(":") === true;
+      const uploadId = entry ? undefined : (a.uploadId ?? a.file?.uploadId ?? undefined);
+      const fileId = a.file?.id;
+      const key2 = entry ? a.file!.uploadId! : (uploadId ?? fileId);
+      if (!key2) return;
+      discarded.add(key2);
+      // A big upload's chip (#376) has no request of its own here to wait for its cancel: the upload id is done with.
+      const done = () => {
+        if (a.big && uploadId) underWay.current.delete(uploadId);
+      };
+      const request = (uploadId ? filesApi.cancelUpload(uploadId) : filesApi.remove(fileId!)).then(
+        () => {
+          // Their places are free at once: its file, or the ones the latest list shows for its upload (review 3).
+          const listed = uploadId ? (underWay.current.get(uploadId) ?? []) : [];
+          for (const id of [fileId, ...listed.map((f) => f.id)]) if (id) gone.current.add(id);
+          done();
+          return true;
+        },
+        () => {
+          done();
+          return false;
+        },
+      );
+      if (a.status === "uploading" && !a.big) cancelled.current.set(key, request);
+    },
+    [big],
+  );
   /** Closes a zip's note (#372). */
   const dismissNote = useCallback((key: string) => setNotes((ns) => ns.filter((n) => n.key !== key)), []);
 
@@ -371,12 +480,17 @@ export function useAttachments(
    * After a send: drops the chips of the files that went with it — only those (review #102 3차: files added while
    * the send was under way stay as unsent chips).
    */
-  const sent = useCallback((ids: readonly string[]) => {
-    const went = new Set(ids);
-    setItems((xs) => xs.filter((x) => !(x.file && went.has(x.file.id))));
-    // What a zip left out was said for this message.
-    setNotes([]);
-  }, []);
+  const sent = useCallback(
+    (ids: readonly string[]) => {
+      const went = new Set(ids);
+      setItems((xs) => xs.filter((x) => !(x.file && went.has(x.file.id))));
+      // What a zip left out was said for this message.
+      setNotes([]);
+      // Something went to it: a new chat no longer picks this conversation up (#376).
+      if (conversationId !== undefined) big?.forgetNewChat(conversationId);
+    },
+    [big, conversationId],
+  );
   /**
    * #308: chips of a send the server refused come back (before the ones added since; named as the server names
    * them); a file already shown is not added twice.
@@ -441,6 +555,7 @@ export function AttachmentChips({
           className={`chip attach ${a.status}`}
           data-testid="attachment"
           data-status={a.status}
+          data-progress={a.big && a.status === "uploading" ? a.progress : undefined}
           title={a.error ?? a.notice ?? chipName(a)}
         >
           <span aria-hidden>{a.status === "uploading" ? "⏳" : a.status === "failed" ? "⚠️" : "📎"}</span>
@@ -449,7 +564,13 @@ export function AttachmentChips({
             {a.status === "uploading"
               ? a.zip
                 ? "압축 푸는 중"
-                : "올리는 중…"
+                : a.big
+                  ? a.phase === "queued"
+                    ? BIG_QUEUED_TEXT
+                    : a.phase === "waiting"
+                      ? BIG_WAITING_TEXT
+                      : BIG_PROGRESS_TEXT(a.progress ?? 0)
+                  : "올리는 중…"
               : a.status === "failed"
                 ? "실패"
                 : sizeText(a.bytes)}
@@ -530,7 +651,7 @@ export function AttachButton({ onPick, disabled }: { onPick: (files: File[]) => 
         type="button"
         className="ghost"
         aria-label="파일 첨부"
-        title={`파일 첨부 (파일당 50MB) · ${TOO_MANY_FILES_TEXT}`}
+        title={`파일 첨부 (${FILE_SIZE_LIMITS}) · ${TOO_MANY_FILES_TEXT}`}
         disabled={disabled}
         onClick={() => input.current?.click()}
       >

@@ -3,9 +3,12 @@ import fs from "node:fs";
 import type { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  BIG_UPLOAD_ERRORS,
+  BigUploadStart,
   FILE_ERRORS,
   FILE_LIMITS,
   FILE_NAME_HEADER,
+  PIECE_SHA_HEADER,
   UPLOAD_ID_HEADER,
   ZIP_ERRORS,
   fileKindOf,
@@ -38,6 +41,7 @@ import {
   UploadIdTakenError,
   type FileStore,
 } from "./store.js";
+import type { BigOutcome, BigUploads } from "./big-upload.js";
 import type { ZipIntake, ZipOutcome } from "./zip.js";
 
 /** Resource kind of one uploaded file: its uploader, and shared viewers whose projection holds it (#29). */
@@ -45,8 +49,17 @@ export const FILE_KIND = "file";
 /** Resource kind of a conversation's file list: the owner's full list; a shared viewer's projected one (#29). */
 export const CONVERSATION_FILES_KIND = "conversation-files";
 
-/** Outcome codes of an upload, logged as `fileCode` (observability/policy.ts keeps the same list). */
-export const FILE_CODES = ["file_ok", "file_aborted", "invalid_request", ...FILE_ERRORS] as const;
+/**
+ * Outcome codes of an upload, logged as `fileCode` — a big upload's own too (#376) — (observability/policy.ts keeps the
+ * same list).
+ */
+export const FILE_CODES = [
+  "file_ok",
+  "file_aborted",
+  "invalid_request",
+  ...FILE_ERRORS,
+  ...BIG_UPLOAD_ERRORS,
+] as const;
 /** Outcome codes of a zip (#372), logged as `zipCode` (observability/policy.ts keeps the same list). */
 export const ZIP_CODES = [
   "zip_ok",
@@ -139,9 +152,15 @@ type ReceiveResult = { bytes: number; sha256: string } | "too_large" | "aborted"
 /**
  * Streams the request body into `dest` (created new, owner-only), counting and hashing as it goes — never more
  * than `max` bytes are written and the body is never held in memory. Over `max`: stops reading at once
- * ("too_large"); the caller answers and closes the connection, so the rest is never received.
+ * ("too_large"); the caller answers and closes the connection, so the rest is never received. `signal` (a big
+ * upload's cancel, #376): stops reading the same way ("aborted") — the connection stays to carry the answer.
  */
-export function receive(src: Readable, dest: string, max: number): Promise<ReceiveResult> {
+export function receive(
+  src: Readable,
+  dest: string,
+  max: number,
+  signal?: AbortSignal,
+): Promise<ReceiveResult> {
   return new Promise((resolve, reject) => {
     const out = fs.createWriteStream(dest, { flags: "wx", mode: 0o600 });
     const hash = crypto.createHash("sha256");
@@ -150,6 +169,7 @@ export function receive(src: Readable, dest: string, max: number): Promise<Recei
     const stop = (r: ReceiveResult | Error) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", onAbort);
       src.off("data", onData);
       src.off("end", onEnd);
       src.off("error", onAbort);
@@ -195,6 +215,8 @@ export function receive(src: Readable, dest: string, max: number): Promise<Recei
       if (!src.readableEnded) stop("aborted");
     };
     out.on("error", (e) => stop(e));
+    if (signal?.aborted) return stop("aborted");
+    signal?.addEventListener("abort", onAbort, { once: true });
     src.on("data", onData);
     src.on("end", onEnd);
     src.on("error", onAbort);
@@ -212,10 +234,40 @@ type Received = { userId: string; conversationId: string; uploadId: string; name
 type Refusal = FileError | "invalid_request";
 
 /**
- * A store's refusal as both upload routes answer it (#22, #372); "not_found" for a conversation that went while the
- * body came in, undefined for an error neither route answers.
+ * The checks every upload makes before its body (#22; a zip's, #372; a big upload's start, #376 — one set, D1): the
+ * upload id, a cancel already on record (resolved: the upload it was for has come), the format the route takes, the
+ * declared size against `max`, a free place (the store checks it again). `held`: the upload id is an unfinished big
+ * upload's (#376) — one upload id is one upload, as `uploadTaken` says of stored ones. Undefined when it may come in.
  */
-function storeRefusal(e: unknown): Refusal | "not_found" | undefined {
+export function uploadPrecheck(
+  store: FileStore,
+  i: {
+    userId: string;
+    conversationId: string;
+    uploadId: string;
+    name: string;
+    declared: number | undefined;
+    accepts: (name: string) => boolean;
+    max: number;
+    held?: (userId: string, uploadId: string) => boolean;
+  },
+): Refusal | undefined {
+  if (!UPLOAD_ID.test(i.uploadId)) return "invalid_request";
+  // Cancelled before it was even sent: nothing is read, and the cancel is resolved.
+  if (store.takeCancel(i.userId, i.uploadId)) return "upload_cancelled";
+  if (i.held?.(i.userId, i.uploadId)) return "invalid_request";
+  if (!i.accepts(i.name)) return "file_type_unsupported";
+  if (i.declared !== undefined && Number.isFinite(i.declared) && i.declared > i.max) return "file_too_large";
+  // Early answer for the common case; the store checks again (concurrent uploads).
+  if (store.placesTaken(i.conversationId) >= FILE_LIMITS.perConversation) return "too_many_files";
+  return undefined;
+}
+
+/**
+ * A store's refusal as the upload routes answer it (#22, #372, #376); "not_found" for a conversation that went while
+ * the body came in, undefined for an error none of them answers.
+ */
+export function storeRefusal(e: unknown): Refusal | "not_found" | undefined {
   if (e instanceof FileLimitError) return "too_many_files";
   if (e instanceof UploadCancelledError) return "upload_cancelled";
   // The same upload id twice — as a file or as a zip (#372 review 1): a client error.
@@ -263,6 +315,7 @@ export function registerFileRoutes(
   store: FileStore,
   extracts?: FileExtracts,
   zips?: ZipIntake,
+  bigs?: BigUploads,
 ): void {
   app.resources.register(FILE_KIND, (id) => {
     const f = store.get(id);
@@ -295,6 +348,14 @@ export function registerFileRoutes(
     // The rest of a refused body is not wanted: the connection closes once the answer is out.
     if (close) reply.header("Connection", "close");
     return reply.send({ error });
+  };
+
+  /** A big upload's answer (#376): its body, or `{ error, …extra }` with the refusal's status. */
+  const bigAnswer = <T>(reply: FastifyReply, r: BigOutcome<T>, send: (body: T) => unknown, close = false) => {
+    reply.code(r.status).header("Cache-Control", "no-store");
+    if (r.ok) return reply.send(send(r.body));
+    if (close) reply.header("Connection", "close");
+    return reply.send({ error: r.error, ...r.extra });
   };
 
   app.get<{ Params: { id: string } }>(
@@ -339,15 +400,17 @@ export function registerFileRoutes(
     const name = decodeName(req.headers[FILE_NAME_HEADER]);
     if (!name) return o.refuse("invalid_request", true);
     const uploadId = String(req.headers[UPLOAD_ID_HEADER] ?? "");
-    if (!UPLOAD_ID.test(uploadId)) return o.refuse("invalid_request", true);
-    // Cancelled before it was even sent: nothing is read, and the cancel is resolved.
-    if (store.takeCancel(userId, uploadId)) return o.refuse("upload_cancelled", true);
-    if (!o.accepts(name)) return o.refuse("file_type_unsupported", true);
-    const declared = Number(req.headers["content-length"] ?? NaN);
-    if (Number.isFinite(declared) && declared > FILE_LIMITS.bytes) return o.refuse("file_too_large", true);
-    // Early answer for the common case; the store checks again (concurrent uploads).
-    if (store.placesTaken(conversationId) >= FILE_LIMITS.perConversation)
-      return o.refuse("too_many_files", true);
+    const refusal = uploadPrecheck(store, {
+      userId,
+      conversationId,
+      uploadId,
+      name,
+      declared: Number(req.headers["content-length"] ?? NaN),
+      accepts: o.accepts,
+      max: FILE_LIMITS.bytes,
+      held: (u, id) => bigs?.holds(u, id) ?? false,
+    });
+    if (refusal) return o.refuse(refusal, true);
     const body = req.body as Readable | undefined;
     if (!body || typeof body.on !== "function") return o.refuse("file_empty", false);
 
@@ -475,7 +538,74 @@ export function registerFileRoutes(
         });
       },
     );
+
+    // A big upload's piece (#376): `seq` from 1, the raw bytes as the body (`FILE_LIMITS.pieceBytes` at most) and their
+    // SHA-256 in `X-Piece-Sha256` — read with the uploads' one reader (`receive`) by `BigUploads.piece`.
+    scope.put<{ Params: { id: string; uploadId: string; seq: string } }>(
+      "/api/conversations/:id/uploads/:uploadId/pieces/:seq",
+      { config: { resource: { kind: "conversation", action: "write" } } },
+      async (req, reply) => {
+        const type = String(req.headers["content-type"] ?? "")
+          .split(";")[0]!
+          .trim()
+          .toLowerCase();
+        const sha = String(req.headers[PIECE_SHA_HEADER] ?? "").toLowerCase();
+        const seq = /^\d{1,6}$/.test(req.params.seq) ? Number(req.params.seq) : NaN;
+        const raw = req.headers["content-length"];
+        const declared = raw === undefined ? undefined : /^\d{1,12}$/.test(String(raw)) ? Number(raw) : NaN;
+        const body = req.body as Readable | undefined;
+        if (
+          !bigs ||
+          type !== "application/octet-stream" ||
+          !UPLOAD_ID.test(req.params.uploadId) ||
+          Number.isNaN(seq) ||
+          !/^[0-9a-f]{64}$/.test(sha) ||
+          Number.isNaN(declared) ||
+          !body ||
+          typeof body.on !== "function"
+        )
+          return fail(reply, "invalid_request", true);
+        const r = await bigs.piece({
+          userId: req.ctx.user!.id,
+          conversationId: req.params.id,
+          uploadId: req.params.uploadId,
+          seq,
+          declared,
+          sha,
+          body,
+        });
+        // The client went away mid-piece: nobody reads this answer (the piece is sent again; nothing changed).
+        if (r === "aborted") return fail(reply, "invalid_request", true);
+        return bigAnswer(reply, r, (b) => b, true);
+      },
+    );
   });
+
+  // A big upload (#376): its start — `{ uploadId, name, bytes }` (201 its state; the same start again 200) — and its
+  // finish (201 the file; asked again after it was stored, 200). Both JSON; the pieces are in the upload scope above.
+  app.post<{ Params: { id: string } }>(
+    "/api/conversations/:id/uploads",
+    { config: { resource: { kind: "conversation", action: "write" } } },
+    async (req, reply) => {
+      const body = BigUploadStart.safeParse(req.body ?? {});
+      if (!bigs || !body.success) return fail(reply, "invalid_request");
+      const r = bigs.start({ userId: req.ctx.user!.id, conversationId: req.params.id, ...body.data });
+      return bigAnswer(reply, r, (b) => b);
+    },
+  );
+  app.post<{ Params: { id: string; uploadId: string } }>(
+    "/api/conversations/:id/uploads/:uploadId/finish",
+    { config: { resource: { kind: "conversation", action: "write" } } },
+    async (req, reply) => {
+      if (!bigs || !UPLOAD_ID.test(req.params.uploadId)) return fail(reply, "invalid_request");
+      const r = await bigs.finish({
+        userId: req.ctx.user!.id,
+        conversationId: req.params.id,
+        uploadId: req.params.uploadId,
+      });
+      return bigAnswer(reply, r, (b) => toUploadedFile(b.row));
+    },
+  );
 
   const read = { resource: { kind: FILE_KIND, action: "read" as const } };
   /**
@@ -660,6 +790,8 @@ export function registerFileRoutes(
     async (req, reply) => {
       if (!UPLOAD_ID.test(req.params.uploadId)) return fail(reply, "invalid_request");
       const r = await store.cancelUpload(req.ctx.user!.id, req.params.uploadId);
+      // A big upload under way (#376): it stops at once and goes (its record stays for a late request of it).
+      bigs?.cancel(req.ctx.user!.id, req.params.uploadId);
       if (r === "attached") return fail(reply, "file_attached");
       if (r === "too_many") return fail(reply, "too_many_cancels");
       return reply.header("Cache-Control", "no-store").send({ ok: true });
