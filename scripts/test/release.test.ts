@@ -326,35 +326,39 @@ describe.skipIf(process.platform === "win32")("release.sh", () => {
     expect(fx.envState()).toBe(env0); // shared/.env never written
   }, 120_000);
 
-  it("switches back to the previous release when the new one fails health or serves stale assets", async () => {
-    const fx = await fixture();
-    ok(fx.run("install"));
-    const v1 = fx.current();
+  it(
+    "switches back to the previous release when the new one fails health or serves stale assets",
+    { tags: ["slow"], timeout: 120_000 },
+    async () => {
+      const fx = await fixture();
+      ok(fx.run("install"));
+      const v1 = fx.current();
 
-    fx.commit({ "mode.txt": "health-fail\n", "version.txt": "bad-health\n" }, "bad health");
-    const bad = fx.run("install");
-    expect(bad.status).toBe(1);
-    expect(bad.stderr).toMatch(/verify: failed — health: 503/);
-    expect(bad.stderr).toContain(`switching back to ${v1}`);
-    expect(bad.stderr).toContain(`rolled back to ${v1}`);
-    expect(fx.current()).toBe(v1);
-    expect(await fx.served()).toBe("v1");
-    const failed = fx.releases().find((n) => n !== v1)!;
-    expect(fs.existsSync(path.join(fx.agentHome, "releases", failed, ".failed"))).toBe(true);
+      fx.commit({ "mode.txt": "health-fail\n", "version.txt": "bad-health\n" }, "bad health");
+      const bad = fx.run("install");
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toMatch(/verify: failed — health: 503/);
+      expect(bad.stderr).toContain(`switching back to ${v1}`);
+      expect(bad.stderr).toContain(`rolled back to ${v1}`);
+      expect(fx.current()).toBe(v1);
+      expect(await fx.served()).toBe("v1");
+      const failed = fx.releases().find((n) => n !== v1)!;
+      expect(fs.existsSync(path.join(fx.agentHome, "releases", failed, ".failed"))).toBe(true);
 
-    // The case we hit: assets answered as text/html.
-    fx.commit({ "mode.txt": "html-assets\n", "version.txt": "stale\n" }, "stale assets");
-    const stale = fx.run("install");
-    expect(stale.status).toBe(1);
-    expect(stale.stderr).toMatch(/verify: failed — \/assets\/app-[0-9a-f]+\.(css|js): 200 text\/html/);
-    expect(fx.current()).toBe(v1);
-    expect(await fx.served()).toBe("v1");
+      // The case we hit: assets answered as text/html.
+      fx.commit({ "mode.txt": "html-assets\n", "version.txt": "stale\n" }, "stale assets");
+      const stale = fx.run("install");
+      expect(stale.status).toBe(1);
+      expect(stale.stderr).toMatch(/verify: failed — \/assets\/app-[0-9a-f]+\.(css|js): 200 text\/html/);
+      expect(fx.current()).toBe(v1);
+      expect(await fx.served()).toBe("v1");
 
-    // A failed release is never a rollback target, and prune removes failed ones first.
-    const p = fx.run("prune");
-    ok(p);
-    expect(fx.releases()).toEqual([v1]);
-  }, 120_000);
+      // A failed release is never a rollback target, and prune removes failed ones first.
+      const p = fx.run("prune");
+      ok(p);
+      expect(fx.releases()).toEqual([v1]);
+    },
+  );
 
   it("rolls back by hand, warns when the release being left added migrations, and prunes to --keep", async () => {
     const fx = await fixture();

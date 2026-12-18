@@ -16,3 +16,8 @@ playwright-report/
 test-results/
 .claude/worktrees/
 .e2e/
+# CI's per-test results (#377), written in CI only.
+vitest-results.json
+e2e-results.json
+build-info.txt
+ci-pass.txt

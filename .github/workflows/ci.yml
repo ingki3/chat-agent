@@ -1,9 +1,14 @@
 name: ci
 
+# Pull requests only (#377, principle T4 — the same code is tested once). dev merges only a pull request on the latest
+# dev (branch protection: up to date) and main takes only dev (main-source), so a merge brings no tree that was not
+# tested: nothing runs after it. A tree that already passed every test and e2e shard reuses that run (the `changes` job,
+# scripts/ci/reuse.mjs); the required checks lint, typecheck, test, build and e2e keep their names either way. Every
+# job's time goes into the run summary, with a warning over budget (T5: a job 7:00, the run 10:00 —
+# scripts/ci/timing.mjs); tests over 20 s run in shards of their own (T6: vitest tag `slow`, e2e tag `@slow`); no test
+# is retried by itself (T7). The shared caches come from .github/workflows/cache.yml. docs/ops.md §57.
 on:
   pull_request:
-    branches: [dev, main]
-  push:
     branches: [dev, main]
 
 permissions:
@@ -14,214 +19,255 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # #219: a pull request that changes only documentation skips the heavy test and e2e shards; the required checks
-  # `test` and `e2e` still report (success), so nothing is left pending. Pushes to dev and main always run everything.
-  # The diff: scripts/ci/changes.sh; what counts as documentation: scripts/ci/docs-only.sh (an allow-list). Both are
-  # tested in scripts/test/docs-only.test.ts.
+  # What this pull request needs. A documentation-only one (#219) and a tree that already passed every shard (#377) skip
+  # the test and e2e shards; the required checks `test` and `e2e` still report (scripts/ci/aggregate.sh). The diff:
+  # scripts/ci/changes.sh, what counts as documentation: scripts/ci/docs-only.sh (an allow-list) — tested in
+  # scripts/test/docs-only.test.ts; the reuse: scripts/test/ci-reuse.test.ts.
   changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the earlier runs and their records (scripts/ci/reuse.mjs) — read only
     outputs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
+      tree: ${{ steps.tree.outputs.tree }}
+      reuse: ${{ steps.reuse.outputs.reuse }}
+      reuse_run: ${{ steps.reuse.outputs.run }}
     steps:
-      - if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 2 }
       - id: diff
         shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" != "pull_request" ]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           # Fails the job (and so `test` and `e2e`) if the changed files cannot be listed; see the script.
           docs_only=$(bash scripts/ci/changes.sh)
           if [ "$docs_only" = true ]; then echo "documentation only: the test and e2e shards are skipped"; fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+      # The tree this run tests: the pull request's merge commit — the same tree is the same code (T4).
+      - id: tree
+        shell: bash
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - id: reuse
+        shell: bash
+        env:
+          DOCS_ONLY: ${{ steps.diff.outputs.docs_only }}
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ steps.tree.outputs.tree }}
+        run: |
+          set -uo pipefail
+          if [ "$DOCS_ONLY" = true ]; then echo "reuse=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if run=$(node scripts/ci/reuse.mjs "$TREE"); then
+            if [ -n "$run" ]; then
+              echo "reuse=true" >> "$GITHUB_OUTPUT"
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              echo "같은 트리 \`$TREE\` — 실행 $run이 모든 시험 묶음을 통과해서, 그 결과를 다시 써요(원칙 T4)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "같은 트리 \`$TREE\`의 성공 기록이 없어 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "the records could not be read: everything runs"
+            echo "같은 트리 기록을 읽지 못해 시험을 전부 돌려요." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "reuse=false" >> "$GITHUB_OUTPUT"
 
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with: { node-version-file: .node-version, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
       - run: pnpm lint
       - run: pnpm format:check
 
   typecheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with: { node-version-file: .node-version, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
       - run: pnpm typecheck
 
   test-shard:
-    name: test shard ${{ matrix.shard }}/4
+    name: test shard ${{ matrix.id }}
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with: { node-version-file: .node-version, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
-      - id: pw
-        run: |
-          echo "version=$(node -p 'require("@playwright/test/package.json").version')" >> "$GITHUB_OUTPUT"
-          echo "image=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
-      # The browser and the system packages' .deb files (the fonts: 22 MB that some runners' apt mirror serves at
-      # ~150 kB/s, minutes). Keyed on the Playwright version and the runner OS — not the image build, which differs
-      # between the runners of one run.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.cache/playwright-debs
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.image }}-${{ steps.pw.outputs.version }}-shell
-      # PNG/PDF export (#51): the renderer tests drive the real Chrome Headless Shell (they fail in CI without it).
-      # The runner's apt mirror is sometimes unreachable; retry, then fall back to the browser alone (the ubuntu image already has Chrome's libraries).
-      # With the cache restored nothing is downloaded but apt's package index.
-      - name: Install Playwright browser
-        run: |
-          # Cached .deb files go where apt looks first: apt-get then downloads only what is newer than them.
-          if ls ~/.cache/playwright-debs/*.deb >/dev/null 2>&1; then sudo cp ~/.cache/playwright-debs/*.deb /var/cache/apt/archives/; fi
-          for i in 1 2 3; do
-            if pnpm exec playwright install --with-deps --only-shell chromium; then
-              mkdir -p ~/.cache/playwright-debs
-              cp /var/cache/apt/archives/*.deb ~/.cache/playwright-debs/ 2>/dev/null || true
-              exit 0
-            fi
-            echo "browser install with system packages failed (attempt $i); retrying" >&2
-            sleep 20
-          done
-          echo "falling back to installing the browser without system packages" >&2
-          pnpm exec playwright install --only-shell chromium
-      - run: pnpm test --shard=${{ matrix.shard }}/4
-        # #312 (S3): external keys in the environment never reach a test — tried on every run, with synthetic ones.
-        env:
-          OPENROUTER_API_KEY: synthetic-ci-not-a-key
-          SERPER_API_KEY: synthetic-ci-not-a-key
-          GEMINI_API_KEY: synthetic-ci-not-a-key
-
-  # The required check `test`: passes only when every shard passed (or all were skipped for a documentation-only PR).
-  test:
-    needs: [changes, test-shard]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          CHANGES: ${{ needs.changes.result }}
-          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          SHARDS: ${{ needs.test-shard.result }}
-        run: |
-          echo "changes=$CHANGES docs_only=$DOCS_ONLY shards=$SHARDS"
-          if [ "$CHANGES" = "success" ] && [ "$DOCS_ONLY" = "true" ] && [ "$SHARDS" = "skipped" ]; then
-            echo "documentation only: tests skipped"; exit 0
-          fi
-          [ "$CHANGES" = "success" ] && [ "$SHARDS" = "success" ] || { echo "a test shard did not pass" >&2; exit 1; }
-
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with: { node-version-file: .node-version, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-
-  e2e-shard:
-    name: e2e shard ${{ matrix.id }}
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.reuse != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { id: "1-of-3", args: "--project=desktop --project=mobile --shard=1/3" }
-          - { id: "2-of-3", args: "--project=desktop --project=mobile --shard=2/3" }
-          - { id: "3-of-3", args: "--project=desktop --project=mobile --shard=3/3" }
+          # The untagged tests, a quarter each (Vitest shards by file). artifact-export.test.ts is left out by path: it
+          # needs the real Chrome Headless Shell even to load in CI, and only the tagged shard installs it.
+          - id: 1-of-4
+            args: "--shard=1/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts"
+          - id: 2-of-4
+            args: "--shard=2/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts"
+          - id: 3-of-4
+            args: "--shard=3/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts"
+          - id: 4-of-4
+            args: "--shard=4/4 --tags-filter '!slow && !browser' --exclude apps/server/test/artifact-export.test.ts"
+          # Tests over 20 s (T6, tag `slow`) and the real-browser tests (tag `browser`: the PNG/PDF export, #51).
+          - id: tagged
+            args: "--tags-filter 'slow || browser'"
+            browser: shell
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
+        with: { browser: "${{ matrix.browser || 'none' }}" }
+      # #312 (S3): every external key name in the environment, synthetic — the test configs must blank them all.
+      - run: pnpm exec tsx scripts/ci/synthetic-keys.ts >> "$GITHUB_ENV"
+      - run: pnpm test ${{ matrix.args }}
+      # Every test's time in this job's log (T6) — also when a test failed.
+      - if: always()
+        run: node scripts/ci/timing.mjs tests vitest vitest-results.json
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: results-test-${{ matrix.id }}
+          path: vitest-results.json
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
+  # The required check `test`: every shard passed, or all were skipped on purpose (documentation only, a reused tree).
+  test:
+    needs: [changes, test-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { sparse-checkout: scripts/ci }
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          REUSE: ${{ needs.changes.outputs.reuse }}
+          SHARDS: ${{ needs.test-shard.result }}
+        run: bash scripts/ci/aggregate.sh "$CHANGES" "$DOCS_ONLY" "$REUSE" "$SHARDS"
+
+  # Built once for every e2e shard (#377): from this run's merge commit, kept 30 days — as long as GitHub re-runs a
+  # failed job, and a re-run reuses this build (same run, same commit). The shards check both.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
+      - run: pnpm build
+      - run: printf 'run=%s\nsha=%s\n' "$GITHUB_RUN_ID" "$(git rev-parse HEAD)" > build-info.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-build
+          path: |
+            apps/server/dist
+            apps/web/dist
+            apps/web/dist-frame
+            packages/shared/dist
+            packages/mcp-tools/dist
+            build-info.txt
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+  e2e-shard:
+    name: e2e shard ${{ matrix.id }}
+    needs: [changes, build]
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.reuse != 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # desktop and mobile, without the tests over 20 s (T6, tag `@slow`), a fifth each.
+          - { id: "1-of-5", args: "--project=desktop --project=mobile --grep-invert @slow --shard=1/5" }
+          - { id: "2-of-5", args: "--project=desktop --project=mobile --grep-invert @slow --shard=2/5" }
+          - { id: "3-of-5", args: "--project=desktop --project=mobile --grep-invert @slow --shard=3/5" }
+          - { id: "4-of-5", args: "--project=desktop --project=mobile --grep-invert @slow --shard=4/5" }
+          - { id: "5-of-5", args: "--project=desktop --project=mobile --grep-invert @slow --shard=5/5" }
           # The @heavy tests on a server of their own (they never share it with the timing-sensitive specs, #150).
           - { id: "heavy", args: "--project=desktop-heavy --project=mobile-heavy", heavy_alone: "1" }
           # 회의록 모드's meeting-tab capture (#277): the full Chromium this job installs, a server of its own.
           - { id: "meeting-tab", args: "--project=meeting-tab", heavy_alone: "1" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with: { node-version-file: .node-version, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
-      - id: pw
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
+        with: { browser: chromium }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: e2e-build }
+      - name: Check the build is this run's, from this commit
         run: |
-          echo "version=$(node -p 'require("@playwright/test/package.json").version')" >> "$GITHUB_OUTPUT"
-          echo "image=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
-      # The browser and the system packages' .deb files (the fonts: 22 MB that some runners' apt mirror serves at
-      # ~150 kB/s, minutes). Keyed on the Playwright version and the runner OS — not the image build, which differs
-      # between the runners of one run.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.cache/playwright-debs
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.image }}-${{ steps.pw.outputs.version }}-chromium
-      # The runner's apt mirror is sometimes unreachable; retry, then fall back to the browser alone (the ubuntu image already has Chrome's libraries).
-      # With the cache restored nothing is downloaded but apt's package index.
-      - name: Install Playwright browser
-        run: |
-          # Cached .deb files go where apt looks first: apt-get then downloads only what is newer than them.
-          if ls ~/.cache/playwright-debs/*.deb >/dev/null 2>&1; then sudo cp ~/.cache/playwright-debs/*.deb /var/cache/apt/archives/; fi
-          for i in 1 2 3; do
-            if pnpm exec playwright install --with-deps chromium; then
-              mkdir -p ~/.cache/playwright-debs
-              cp /var/cache/apt/archives/*.deb ~/.cache/playwright-debs/ 2>/dev/null || true
-              exit 0
-            fi
-            echo "browser install with system packages failed (attempt $i); retrying" >&2
-            sleep 20
-          done
-          echo "falling back to installing the browser without system packages" >&2
-          pnpm exec playwright install chromium
-      - run: pnpm build
+          if ! grep -qx "run=$GITHUB_RUN_ID" build-info.txt || ! grep -qx "sha=$(git rev-parse HEAD)" build-info.txt; then
+            echo "the downloaded build is not this run's, from this commit:" >&2
+            cat build-info.txt >&2
+            exit 1
+          fi
+      # #312 (S3): every external key name in the environment, synthetic — the e2e server would refuse to start with one.
+      - run: pnpm exec tsx scripts/ci/synthetic-keys.ts >> "$GITHUB_ENV"
       - run: pnpm e2e ${{ matrix.args }}
         env:
           E2E_HEAVY_ALONE: ${{ matrix.heavy_alone || '0' }}
-          # #312 (S3): synthetic external keys in the environment — the e2e server would refuse to start with one.
-          OPENROUTER_API_KEY: synthetic-ci-not-a-key
-          SERPER_API_KEY: synthetic-ci-not-a-key
-          GEMINI_API_KEY: synthetic-ci-not-a-key
+      - if: always()
+        run: node scripts/ci/timing.mjs tests playwright e2e-results.json
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: results-e2e-${{ matrix.id }}
+          path: e2e-results.json
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-report-${{ matrix.id }}
           path: playwright-report/
           retention-days: 7
+          overwrite: true
 
-  # The required check `e2e`: passes only when every shard passed (or all were skipped for a documentation-only PR).
+  # The required check `e2e`: every shard passed, or all were skipped on purpose (documentation only, a reused tree).
   e2e:
     needs: [changes, e2e-shard]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { sparse-checkout: scripts/ci }
       - env:
           CHANGES: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          REUSE: ${{ needs.changes.outputs.reuse }}
           SHARDS: ${{ needs.e2e-shard.result }}
+        run: bash scripts/ci/aggregate.sh "$CHANGES" "$DOCS_ONLY" "$REUSE" "$SHARDS"
+
+  # The run summary (#377): every job's time against the budget (T5), the tests over 20 s (T6), the test counts — and,
+  # when every test and e2e shard passed, the record that lets the same tree skip them next time (T4). The record counts
+  # only once the whole run has passed (scripts/ci/reuse.mjs asks the run itself).
+  summary:
+    needs: [changes, lint, typecheck, build, test-shard, test, e2e-shard, e2e]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # this run's jobs and their times — read only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { sparse-checkout: scripts/ci }
+      - if: needs.test-shard.result == 'success' && needs.e2e-shard.result == 'success'
+        env:
+          TREE: ${{ needs.changes.outputs.tree }}
+        run: echo "$TREE" > ci-pass.txt
+      - if: needs.test-shard.result == 'success' && needs.e2e-shard.result == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-pass-${{ needs.changes.outputs.tree }}
+          path: ci-pass.txt
+          retention-days: 90
+          overwrite: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true # none for a documentation-only pull request or a reused tree
+        with: { pattern: results-*, path: results }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN: ${{ needs.changes.outputs.reuse_run }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SELF_JOB: summary
         run: |
-          echo "changes=$CHANGES docs_only=$DOCS_ONLY shards=$SHARDS"
-          if [ "$CHANGES" = "success" ] && [ "$DOCS_ONLY" = "true" ] && [ "$SHARDS" = "skipped" ]; then
-            echo "documentation only: e2e skipped"; exit 0
-          fi
-          [ "$CHANGES" = "success" ] && [ "$SHARDS" = "success" ] || { echo "an e2e shard did not pass" >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" > jobs.json || echo '{"jobs":[]}' > jobs.json
+          node scripts/ci/timing.mjs summary jobs.json results

@@ -1464,150 +1464,158 @@ describe("redactSecrets", () => {
     for (const text of kept) expect(redactString(text)).toBe(text);
   });
 
-  it("runs in linear time: 1 MB of adversarial input per pattern stays fast", () => {
-    const MB = 1 << 20;
-    const fill = (unit: string, size = MB) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
-    const inputs = [
-      "eyJabcdefgh-",
-      "eyJabcdefgh.abcdefgh-",
-      "eyJabcdefgh.abcdefgh.",
-      "sk-",
-      "sk-abc",
-      "ghp_aaaaaaaa-",
-      "github_pat_",
-      "xoxb-",
-      "AKIAAAAAAAAA",
-      "AIzaa-",
-      "Bearer ",
-      "Bearer a",
-      "Basic a",
-      "-----BEGIN PRIVATE KEY-----",
-      "-----BEGIN ",
-      "password=",
-      "password= a",
-      "a",
-      "a-",
-      '"password":"',
-      '"a":"\\',
-      '"a":',
-      '"aaaaaaaa',
-      "{",
-      "[",
-      "[{",
-      '{"a":',
-      '{"a":[',
-      '{"password":"',
-      '{"password":',
-      '{"a":"\\"',
-      '{"a":1,',
-      '{"',
-      "[1,",
-      "]}",
-      '"}{"',
-      '"{\\"',
-      '"{\\"a\\":\\"{\\\\\\"',
-      '{"a":"{\\"a\\":\\"{\\\\\\"a',
-      '"[',
-      '{"a":"[',
-      "\\u007b",
-      // many tiny JSON strings (opened one level deeper)
-      '"{\\"ab\\":12}"',
-      '"{\\"pin\\":1}"',
-      '["{\\"ab\\":12}",',
-      '{"a":"{\\"ab\\":12}",',
-      // pass C: secret names with and without separators, escaped names, brackets that never close
-      "password",
-      "password ",
-      '"password"',
-      "password:",
-      '"otp":"',
-      "pass\\u0077ord",
-      "pass\\\\\\u0077ord=",
-      '"password":[',
-      '\\"token\\":{',
-      // unbounded separator runs: a secret name, then a long run that never reaches a separator
-      '"password"' + " ".repeat(64),
-      '\\"otp\\"\\n\\t\\u0022 ',
-      "password\\\\\\\\",
-      // backslash runs (round 10: each run is consumed once)
-      "\\",
-      "\\\\u",
-      "\\\\\\u00",
-      '\\\\"password\\\\"',
-      "pass\\\\\\\\u003a",
-      // quoted keys (round 11): unterminated, mismatched forms, keys that run to a separator
-      '{"aaaaaaaa',
-      '{\\"a{"a{\\\\\\"a',
-      ',"pass.word',
-      "[\\u0022x",
-      '{"a":1,"',
-      // round 12: unmatched quote units of mixed depths, long names
-      '"\\"\\\\\\"\\u0022\\\\u0022',
-      '"' + "n".repeat(64),
-      '\\\\"x"',
-      // round 14: layer-heavy input (each decoded layer is one pass)
-      "\\\\\\\\",
-      "\\u005c",
-      "\\u0022:",
-      '\\\\\\"a\\\\\\":',
-      // #98: quote runs (the YAML '' merge, adjacent literals), strings inside a key's brackets, comments before
-      // one, Bash $'…' bodies
-      "'",
-      "''x",
-      "'a' ",
-      '"a" ',
-      '{["[" + ',
-      "{[`",
-      "{// x\n[a]: ",
-      ",//\n",
-      "$'\\x3d",
-      "$'a\\075",
-      // PR #134 review 1: bracket lines with no line comment (the lookback stays on its line)
-      "{\n[a]\n}\n",
-      ",'a' 'b': ",
-    ];
-    // Best of up to three (`expectLinear`): garbage collection and JIT pauses only ever add time.
-    for (const unit of inputs) {
-      const what = `pattern unit ${JSON.stringify(unit)}`;
-      // ~20–500 ms each here; the old quadratic patterns took minutes.
-      expectLinear(
-        (size) => fill(unit, size),
-        (x) => {
-          redactString(x);
-          redactString(`{${x}}`);
-        },
-        MB / 8,
-        MB,
-        what,
-      );
-    }
-  }, 240_000); // many 1 MB inputs, best of three, on a loaded machine: a time budget, not the check itself
-
-  it("runs in linear time on quoted JSON-looking strings nested 0–4 levels deep (review #78)", () => {
-    // Codex's input: 'stdout: ' + JSON.stringify('prefix ' + '"{a'.repeat(n)) was 15.3× slower for 4× input.
-    const wrap = (x: string, levels: number) => {
-      for (let k = 0; k < levels; k++) x = JSON.stringify(x);
-      return x;
-    };
-    const units = [
-      '"{a',
-      '"[a',
-      '"{',
-      '"[',
-      '\\"{a',
-      '"{\\"a',
-      '{"a":"{\\"b',
-      // both passes at once: broken quoted prefixes followed by real JSON
-      '"[\\"ok\\"] {"otp":1} ',
-      '"{\\"a {"password":"x"} "[',
-    ];
-    for (const unit of units)
-      for (let levels = 0; levels <= 4; levels++) {
-        const make = (n: number) =>
-          "stdout: " + wrap("prefix " + unit.repeat(Math.ceil(n / unit.length)), levels);
-        // 8× the input: linear ≈ 8×, quadratic ≈ 64× (`expectLinear`).
-        const what = `${JSON.stringify(unit)} at ${levels} levels`;
-        expectLinear(make, (x) => redactString(x), 32 << 10, 256 << 10, what);
+  it(
+    "runs in linear time: 1 MB of adversarial input per pattern stays fast",
+    { tags: ["slow"], timeout: 240_000 },
+    () => {
+      const MB = 1 << 20;
+      const fill = (unit: string, size = MB) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+      const inputs = [
+        "eyJabcdefgh-",
+        "eyJabcdefgh.abcdefgh-",
+        "eyJabcdefgh.abcdefgh.",
+        "sk-",
+        "sk-abc",
+        "ghp_aaaaaaaa-",
+        "github_pat_",
+        "xoxb-",
+        "AKIAAAAAAAAA",
+        "AIzaa-",
+        "Bearer ",
+        "Bearer a",
+        "Basic a",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN ",
+        "password=",
+        "password= a",
+        "a",
+        "a-",
+        '"password":"',
+        '"a":"\\',
+        '"a":',
+        '"aaaaaaaa',
+        "{",
+        "[",
+        "[{",
+        '{"a":',
+        '{"a":[',
+        '{"password":"',
+        '{"password":',
+        '{"a":"\\"',
+        '{"a":1,',
+        '{"',
+        "[1,",
+        "]}",
+        '"}{"',
+        '"{\\"',
+        '"{\\"a\\":\\"{\\\\\\"',
+        '{"a":"{\\"a\\":\\"{\\\\\\"a',
+        '"[',
+        '{"a":"[',
+        "\\u007b",
+        // many tiny JSON strings (opened one level deeper)
+        '"{\\"ab\\":12}"',
+        '"{\\"pin\\":1}"',
+        '["{\\"ab\\":12}",',
+        '{"a":"{\\"ab\\":12}",',
+        // pass C: secret names with and without separators, escaped names, brackets that never close
+        "password",
+        "password ",
+        '"password"',
+        "password:",
+        '"otp":"',
+        "pass\\u0077ord",
+        "pass\\\\\\u0077ord=",
+        '"password":[',
+        '\\"token\\":{',
+        // unbounded separator runs: a secret name, then a long run that never reaches a separator
+        '"password"' + " ".repeat(64),
+        '\\"otp\\"\\n\\t\\u0022 ',
+        "password\\\\\\\\",
+        // backslash runs (round 10: each run is consumed once)
+        "\\",
+        "\\\\u",
+        "\\\\\\u00",
+        '\\\\"password\\\\"',
+        "pass\\\\\\\\u003a",
+        // quoted keys (round 11): unterminated, mismatched forms, keys that run to a separator
+        '{"aaaaaaaa',
+        '{\\"a{"a{\\\\\\"a',
+        ',"pass.word',
+        "[\\u0022x",
+        '{"a":1,"',
+        // round 12: unmatched quote units of mixed depths, long names
+        '"\\"\\\\\\"\\u0022\\\\u0022',
+        '"' + "n".repeat(64),
+        '\\\\"x"',
+        // round 14: layer-heavy input (each decoded layer is one pass)
+        "\\\\\\\\",
+        "\\u005c",
+        "\\u0022:",
+        '\\\\\\"a\\\\\\":',
+        // #98: quote runs (the YAML '' merge, adjacent literals), strings inside a key's brackets, comments before
+        // one, Bash $'…' bodies
+        "'",
+        "''x",
+        "'a' ",
+        '"a" ',
+        '{["[" + ',
+        "{[`",
+        "{// x\n[a]: ",
+        ",//\n",
+        "$'\\x3d",
+        "$'a\\075",
+        // PR #134 review 1: bracket lines with no line comment (the lookback stays on its line)
+        "{\n[a]\n}\n",
+        ",'a' 'b': ",
+      ];
+      // Best of up to three (`expectLinear`): garbage collection and JIT pauses only ever add time.
+      for (const unit of inputs) {
+        const what = `pattern unit ${JSON.stringify(unit)}`;
+        // ~20–500 ms each here; the old quadratic patterns took minutes.
+        expectLinear(
+          (size) => fill(unit, size),
+          (x) => {
+            redactString(x);
+            redactString(`{${x}}`);
+          },
+          MB / 8,
+          MB,
+          what,
+        );
       }
-  }, 120_000);
+    },
+  ); // many 1 MB inputs, best of three, on a loaded machine: a time budget, not the check itself
+
+  it(
+    "runs in linear time on quoted JSON-looking strings nested 0–4 levels deep (review #78)",
+    { tags: ["slow"], timeout: 120_000 },
+    () => {
+      // Codex's input: 'stdout: ' + JSON.stringify('prefix ' + '"{a'.repeat(n)) was 15.3× slower for 4× input.
+      const wrap = (x: string, levels: number) => {
+        for (let k = 0; k < levels; k++) x = JSON.stringify(x);
+        return x;
+      };
+      const units = [
+        '"{a',
+        '"[a',
+        '"{',
+        '"[',
+        '\\"{a',
+        '"{\\"a',
+        '{"a":"{\\"b',
+        // both passes at once: broken quoted prefixes followed by real JSON
+        '"[\\"ok\\"] {"otp":1} ',
+        '"{\\"a {"password":"x"} "[',
+      ];
+      for (const unit of units)
+        for (let levels = 0; levels <= 4; levels++) {
+          const make = (n: number) =>
+            "stdout: " + wrap("prefix " + unit.repeat(Math.ceil(n / unit.length)), levels);
+          // 8× the input: linear ≈ 8×, quadratic ≈ 64× (`expectLinear`).
+          const what = `${JSON.stringify(unit)} at ${levels} levels`;
+          expectLinear(make, (x) => redactString(x), 32 << 10, 256 << 10, what);
+        }
+    },
+  );
 });

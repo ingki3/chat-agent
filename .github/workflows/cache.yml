@@ -1,0 +1,44 @@
+name: cache
+
+# #377 (principles T4, guarantee ⑥): the caches every pull request shares — the pnpm store and the two Playwright
+# browsers — made without testing anything. CI runs on pull requests only, and a cache a pull request saves is that pull
+# request's alone; this workflow saves them where every pull request reads them. It runs no test (T4 forbids testing a
+# merged tree again, not warming a cache).
+# - push: when dev or main changes what the keys are made of, that branch's keys, saved for that branch.
+# - schedule (daily, on the default branch main) and by hand: dev's and main's keys alike, saved for main — which every
+#   pull request reads — so a new runner image or a cache unused for seven days is made good within a day.
+on:
+  push:
+    branches: [dev, main]
+    paths:
+      - pnpm-lock.yaml
+      - package.json
+      - .node-version
+      - .github/actions/setup/**
+      - .github/workflows/cache.yml
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    name: warm ${{ matrix.source }} ${{ matrix.browser }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ github.event_name == 'push' && fromJSON(format('["{0}"]', github.ref_name)) || fromJSON('["dev", "main"]') }}
+        browser: [shell, chromium]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { ref: "${{ matrix.source }}" }
+      # The same steps as ci.yml's jobs: a key that exists is restored and nothing is saved; a new one is saved here.
+      - uses: ./.github/actions/setup
+        with: { browser: "${{ matrix.browser }}" }
