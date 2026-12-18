@@ -8,11 +8,12 @@
 // Refused: ZIP64 (any of its marks — #372 review 1: the end record, a central entry, a local header, an extra field;
 // its own end records, as anything between the central directory and the end record: review 3), multi-disk archives
 // (the end record or an entry's own disk), encrypted entries, methods other than stored/deflate, duplicate paths (the
-// same name, or the same name bytes whatever the UTF-8 flag says: review 3), a central directory that is not as long
-// as the end record says or does not end right where the end record starts, entries whose local header or data lie
-// outside the archive's data or overlap each other, sizes or CRC-32 that do not match. The structure is checked for
-// every entry when the archive is opened, whether the entry is ever read or not; an entry's own CRC and size only when
-// it is read.
+// same name bytes whatever the UTF-8 flag says: review 3 — and, for the readers that look entries up by name, the same
+// read name), an end-record signature with no whole record after it (review 4), a central directory that is not as
+// long as the end record says, does not end right where the end record starts or is too short for the entries it
+// counts, entries whose local header or data lie outside the archive's data or overlap each other, sizes or CRC-32
+// that do not match. The structure is checked for every entry when the archive is opened, whether the entry is ever
+// read or not; an entry's own CRC and size only when it is read.
 //
 // The zip receiver (#372, unzip.mjs) reads its archives through this same reader: every refusal carries one fixed
 // `reason` (below), and `entries` lists what the central directory says of each entry (its name's own bytes too). The
@@ -59,12 +60,13 @@ const DIGITAL_SIGNATURE = 0x05054b50;
 
 /**
  * Where an archive's end record is: the last end-record signature in the last 64 KiB + 22 bytes (its comment is at
- * most 65535 bytes); -1 when there is none. One rule, as before #372 (review 3 took back review 2's other one): the
- * upload detector (`detect.ts` `zipEntries`), Python's `zipfile` and JSZip (`xlsx_fill`'s writer) pick the same record —
- * so an archive comment holding the signature is refused by each of them alike.
+ * most 65535 bytes) — the true last one, however few bytes follow it (review 4: a signature in a comment's last 21
+ * bytes was not looked at, and the record before it was read). -1 when there is none. Python's `zipfile` and JSZip
+ * (`xlsx_fill`'s writer) take this same signature, so an archive comment holding one is refused by all of them; the
+ * upload detector (`detect.ts` `zipEntries`, #22) looks from 22 bytes before the end, as this reader did before.
  */
 function findEndRecord(buf) {
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--)
+  for (let i = buf.length - 4; i >= Math.max(0, buf.length - 22 - 0xffff); i--)
     if (buf.readUInt32LE(i) === EOCD) return i;
   return -1;
 }
@@ -133,15 +135,20 @@ export function resolvePart(baseDir, target) {
  * of an entry (`{ crc, usize }` — checked only once it is read). Every refusal is an `ExtractError` with a fixed code
  * and `reason`. The document worker's `xlsx_fill` (#329) reads workbooks through this same reader.
  *
- * `entries` (#372): in central-directory order, `{ name, raw, utf8, usize, csize, dir }` — `name` as `names` has it,
- * `raw` the name's own bytes, `utf8` its flag. `opts.shown(raw, utf8, index)`, when given, is the name a person will
- * see: the length limit then counts its characters (not the bytes of a name read one byte to a character); the path
- * check stays on the bytes.
+ * `entries` (#372): in central-directory order, `{ name, raw, utf8, usize, csize, dir }` — `name` read as `names` has
+ * it, `raw` the name's own bytes, `utf8` its flag — and `readAt(index)` reads one by its place. `opts.shown(raw, utf8,
+ * index)`, when given, is the name a person will see: the length limit then counts its characters (not the bytes of a
+ * name read one byte to a character); the path check stays on the bytes. `opts.byPlace` (the zip receiver): entries
+ * are told apart by their place, never by a read name — a duplicate is the same name bytes only (review 4: an
+ * unflagged CP949 `가/a.txt` and a UTF-8 `°¡/a.txt` read alike one byte to a character), and `names`, `has`, `read`
+ * and `info` find nothing.
  */
 export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
   if (buf.length < 22) throw refuse("extract_zip_invalid", "damaged");
   const eocd = findEndRecord(buf);
-  if (eocd < 0) throw refuse("extract_zip_invalid", "damaged");
+  // None, or the last signature with no whole record after it — a comment's bytes: refused, as Python's zipfile
+  // refuses it (review 4).
+  if (eocd < 0 || eocd + 22 > buf.length) throw refuse("extract_zip_invalid", "damaged");
   const commentLen = buf.readUInt16LE(eocd + 20);
   const disk = buf.readUInt16LE(eocd + 4);
   const cdDisk = buf.readUInt16LE(eocd + 6);
@@ -160,14 +167,23 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
   )
     throw refuse("extract_zip_invalid", "zip64");
   if (disk !== 0 || cdDisk !== 0 || countHere !== count) throw refuse("extract_zip_invalid", "split");
-  if (count > limits.maxEntries) throw refuse("extract_too_large", "entries");
-  // The directory ends right where the end record starts — nothing between them: a ZIP64 archive's own end record
-  // and locator are there, whatever they say (review 3: one whose locator pointed elsewhere was read as a plain zip) —
-  // and the record's comment lies inside the bytes (review 1).
-  if (cdOffset + cdSize !== eocd || eocd + 22 + commentLen > buf.length)
+  // The record holds before its count is believed (review 4: a comment's bytes read as a record were "too many
+  // entries"): its comment inside the bytes (review 1); the directory ending right where the record starts — nothing
+  // between them: a ZIP64 archive's own end record and locator are there, whatever they say (review 3); at least 46
+  // bytes for each entry it counts, and an entry header where it starts. Only then is the count a real one.
+  if (
+    eocd + 22 + commentLen > buf.length ||
+    cdOffset + cdSize !== eocd ||
+    cdSize < count * 46 ||
+    (count > 0 && buf.readUInt32LE(cdOffset) !== CEN)
+  )
     throw refuse("extract_zip_invalid", "damaged");
+  if (count > limits.maxEntries) throw refuse("extract_too_large", "entries");
 
-  const entries = new Map();
+  /** Every entry's record, by its place in the directory. */
+  const records = [];
+  /** Places by read name — the extractor's and `xlsx_fill`'s lookup (not kept by place: `opts.byPlace`). */
+  const byName = new Map();
   /** Names by their own bytes (review 3: the same bytes with and without the UTF-8 flag read as two names). */
   const raws = new Set();
   const listed = [];
@@ -199,7 +215,8 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
       : name.length > MAX_NAME_CHARS;
     if (!safeEntryPath(name) || tooLong) throw refuse("extract_path_escape", "path");
     const rawKey = raw.toString("latin1");
-    if (entries.has(name) || raws.has(rawKey)) throw refuse("extract_zip_invalid", "duplicate");
+    if (raws.has(rawKey) || (!opts.byPlace && byName.has(name)))
+      throw refuse("extract_zip_invalid", "duplicate");
     raws.add(rawKey);
     if (flags & 0x1) throw refuse("extract_zip_invalid", "encrypted");
     if (method !== 0 && method !== 8) throw refuse("extract_zip_invalid", "method");
@@ -232,23 +249,22 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
     )
       throw refuse("extract_zip_invalid", "zip64");
     if (start + csize > cdOffset) throw refuse("extract_zip_invalid", "damaged");
-    entries.set(name, { method, crc, csize, usize, local, start });
+    records.push({ method, crc, csize, usize, local, start });
+    if (!opts.byPlace) byName.set(name, i);
     listed.push({ name, raw, utf8, usize, csize, dir: name.endsWith("/") });
   }
   // The directory is exactly as long as the end record says — a digital signature record may close it.
   if (p + 6 <= cdEnd && buf.readUInt32LE(p) === DIGITAL_SIGNATURE) p += 6 + buf.readUInt16LE(p + 4);
   if (p !== cdEnd) throw refuse("extract_zip_invalid", "damaged");
   // No two entries share bytes (a local header and its data): one archive, one place for each.
-  const spans = [...entries.values()].sort((a, b) => a.local - b.local);
+  const spans = [...records].sort((a, b) => a.local - b.local);
   for (let k = 1; k < spans.length; k++)
     if (spans[k].local < spans[k - 1].start + spans[k - 1].csize)
       throw refuse("extract_zip_invalid", "damaged");
   if (declared > limits.maxTotalBytes) throw refuse("extract_too_large", "total");
 
   let total = 0;
-  const read = (name) => {
-    const e = entries.get(name);
-    if (!e) return undefined;
+  const readRecord = (e) => {
     // Its place was checked when the archive was opened.
     const data = buf.subarray(e.start, e.start + e.csize);
     let out;
@@ -273,9 +289,18 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
     if (total > limits.maxTotalBytes) throw refuse("extract_too_large", "total");
     return out;
   };
+  const at = (i) => (Number.isInteger(i) ? records[i] : undefined);
+  const read = (name) => {
+    const e = at(byName.get(name));
+    return e ? readRecord(e) : undefined;
+  };
+  const readAt = (i) => {
+    const e = at(i);
+    return e ? readRecord(e) : undefined;
+  };
   const info = (name) => {
-    const e = entries.get(name);
+    const e = at(byName.get(name));
     return e ? { crc: e.crc, usize: e.usize } : undefined;
   };
-  return { names: [...entries.keys()], entries: listed, has: (n) => entries.has(n), read, info };
+  return { names: [...byName.keys()], entries: listed, has: (n) => byName.has(n), read, readAt, info };
 }

@@ -35,7 +35,8 @@ export async function run(job, deps = {}) {
   const buf = deps.buffer ?? fs.readFileSync(job.path);
   if (buf.length > MAX_BYTES || (job.bytes !== undefined && buf.length !== job.bytes))
     throw new ExtractError("extract_changed");
-  const zip = openZip(buf, UNZIP_LIMITS, { shown: entryName });
+  // Entries by their place (review 4): two paths are two entries whenever their bytes differ, however they read.
+  const zip = openZip(buf, UNZIP_LIMITS, { shown: entryName, byPlace: true });
   const shown = (e) => !e.dir && !isQuietEntry(e.name);
   if (job.mode === "list") {
     const entries = [];
@@ -51,7 +52,7 @@ export async function run(job, deps = {}) {
       // Only entries the list showed, each once and no larger than an upload.
       if (!e || !shown(e) || e.usize > MAX_BYTES || written.some((w) => w.i === i))
         throw new ExtractError("extract_failed");
-      const data = zip.read(e.name);
+      const data = zip.readAt(i);
       fs.writeFileSync(path.join(job.out, String(i)), data, { flag: "wx", mode: 0o600 });
       written.push({ i, bytes: data.length });
     }

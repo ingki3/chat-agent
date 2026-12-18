@@ -792,7 +792,7 @@ describe("C9 — a zip refused whole, with its reason", () => {
   });
 });
 
-describe("reviews 2–3: ZIP64 only where it is, one end record, split archives", () => {
+describe("reviews 2–4: ZIP64 only where it is, one end record, split archives", () => {
   /** A locator's signature and 16 bytes: what a ZIP64 locator would be, as the last bytes of the directory. */
   const LOCATOR_BYTES = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16)]);
   const LOCATOR_NAME = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16, 0x78)]);
@@ -861,7 +861,7 @@ describe("reviews 2–3: ZIP64 only where it is, one end record, split archives"
     expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unreadable"));
   });
 
-  it("the end record is the last signature (review 3 — one rule, as before #372 and as the upload's detector, Python's zipfile and JSZip read it): an archive comment holding one is refused, nothing stored; other comments are taken", async () => {
+  it("the end record is the last signature (review 3, as Python's zipfile and JSZip read it): an archive comment holding one is refused, nothing stored; other comments are taken", async () => {
     const refused = await refusedAs([
       ["both end signatures", fixture("comment-signatures.zip")],
       [
@@ -890,6 +890,74 @@ describe("reviews 2–3: ZIP64 only where it is, one end record, split archives"
         ["the longest comment", makeZip([OK_ENTRY], { archiveComment: Buffer.alloc(0xffff, 0x41) })],
       ]),
     ).toEqual({ "a locator's signature": "201 메모.txt", "the longest comment": "201 메모.txt" });
+  });
+
+  it("the true last signature, however few bytes follow it (review 4): in a comment of 4, 21, 22, 23 bytes or the longest, at its start, middle or end — refused, nothing stored; comments of 0, 1, 4, 21, 22, 23 bytes and the longest without one are taken", async () => {
+    const c7 = fixture("c7.zip");
+    const SIGNATURE = Buffer.from("PK\x05\x06", "latin1");
+    /** A comment of `length` bytes of 'x', the end-record signature at `at` when given. */
+    const comment = (length: number, at?: number) => {
+      const b = Buffer.alloc(length, 0x78);
+      if (at !== undefined) SIGNATURE.copy(b, at);
+      return b;
+    };
+    const refused = await refusedAs([
+      ["4 bytes: the signature", withArchiveComment(c7, comment(4, 0))],
+      ["21 bytes, the signature first", withArchiveComment(c7, comment(21, 0))],
+      ["22 bytes, the signature first", withArchiveComment(c7, comment(22, 0))],
+      ["23 bytes, the signature first", withArchiveComment(c7, comment(23, 0))],
+      ["64 bytes, the signature at 20", withArchiveComment(c7, comment(64, 20))],
+      ["64 bytes, 22 bytes from the end", withArchiveComment(c7, comment(64, 42))],
+      ["64 bytes, 21 bytes from the end", withArchiveComment(c7, comment(64, 43))],
+      ["64 bytes, the last 4", withArchiveComment(c7, comment(64, 60))],
+      ["the longest, the signature first", withArchiveComment(c7, comment(0xffff, 0))],
+      ["the longest, in the middle", withArchiveComment(c7, comment(0xffff, 0x8000))],
+      ["the longest, 21 bytes from the end", withArchiveComment(c7, comment(0xffff, 0xffff - 21))],
+      ["the longest, the last 4", withArchiveComment(c7, comment(0xffff, 0xffff - 4))],
+    ]);
+    expect(Object.keys(refused)).toHaveLength(12);
+    expect(Object.values(refused)).toEqual(Object.keys(refused).map(() => "422 zip_unreadable"));
+    const taken = await posted([
+      ["no comment", c7],
+      ["1 byte", withArchiveComment(c7, comment(1))],
+      ["4 bytes", withArchiveComment(c7, comment(4))],
+      ["21 bytes", withArchiveComment(c7, comment(21))],
+      ["22 bytes", withArchiveComment(c7, comment(22))],
+      ["23 bytes", withArchiveComment(c7, comment(23))],
+      ["the longest", withArchiveComment(c7, comment(0xffff))],
+      ["three of the signature's bytes last", withArchiveComment(c7, Buffer.from("xxPK\x05", "latin1"))],
+    ]);
+    expect(Object.keys(taken)).toHaveLength(8);
+    expect(Object.values(taken)).toEqual(
+      Object.keys(taken).map(() => "201 보고서.pdf,표.xlsx,메모.txt,사진.png,같은이름.txt,같은이름 (2).txt"),
+    );
+  });
+
+  it("a record read from a comment's bytes is not believed for its count (review 4): zip_unreadable, never zip_too_large — nor a directory too short for the entries it counts; a real 5,001 is still zip_too_large (C9)", async () => {
+    const one = makeZip([OK_ENTRY]);
+    const out = await refusedAs([
+      [
+        "four zero bytes and twenty spaces after the signature",
+        withArchiveComment(
+          one,
+          Buffer.concat([Buffer.from("PK\x05\x06", "latin1"), Buffer.alloc(4), Buffer.alloc(20, 0x20)]),
+        ),
+      ],
+      [
+        "a count of 0x7FFF and nothing else",
+        withArchiveComment(
+          one,
+          Buffer.concat([
+            Buffer.from("PK\x05\x06", "latin1"),
+            Buffer.alloc(4),
+            Buffer.from([0xff, 0x7f, 0xff, 0x7f]),
+            Buffer.alloc(10),
+          ]),
+        ),
+      ],
+      ["a count of 5,001 for one entry", makeZip([OK_ENTRY], { count: 5001 })],
+    ]);
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unreadable"));
   });
 
   it("a digital signature record closing the directory: taken (its length counted)", async () => {
@@ -976,6 +1044,50 @@ describe("reviews 2–3: ZIP64 only where it is, one end record, split archives"
       },
     } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
     expect(r).toEqual({ ok: false, code: "doc_file_invalid" });
+  });
+
+  it("a document and a workbook whose comment ends in an end-record signature with fewer than 22 bytes after it (review 4): the upload stores them, as before #372 (its detector looks from 22 bytes before the end); the extractor refuses them (extract_zip_invalid) and xlsx_fill too (doc_file_invalid)", async () => {
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const dir = tmp();
+    for (const [what, comment] of [
+      ["4 bytes", Buffer.from("PK\x05\x06", "latin1")],
+      ["21 bytes", Buffer.concat([Buffer.from("PK\x05\x06", "latin1"), Buffer.alloc(17, 0x78)])],
+    ] as const) {
+      const docx = withArchiveComment(fs.readFileSync(path.join(EXTRACT_FIX, "sample.docx")), comment);
+      const xlsx = withArchiveComment(fs.readFileSync(path.join(XLSX_FIX, "fill-form.xlsx")), comment);
+      // The upload: stored (201), and read as a stored file is — refused by the extractor.
+      const ids: string[] = [];
+      for (const [name, body] of [
+        ["문서.docx", docx],
+        ["표.xlsx", xlsx],
+      ] as const) {
+        const r = await upload(app, f.cookies.owner, conv.id, name, body);
+        expect(r.statusCode, `${what} ${name}`).toBe(201);
+        ids.push(r.json<UploadedFile>().id);
+      }
+      await app.fileExtracts!.idle();
+      expect(
+        ids.map((id) => {
+          const e = app.fileExtracts!.get(id);
+          return `${e?.status} ${e?.code}`;
+        }),
+        what,
+      ).toEqual(["failed extract_zip_invalid", "failed extract_zip_invalid"]);
+      fs.writeFileSync(path.join(dir, "c.docx"), docx);
+      await expect(extractRun({ path: path.join(dir, "c.docx"), kind: "docx" })).rejects.toMatchObject({
+        code: "extract_zip_invalid",
+      });
+      const r = await inProcessDocRunner()({
+        kind: "xlsx_fill",
+        fill: {
+          file: xlsx.toString("base64"),
+          overwrite: false,
+          sheets: [{ sheet: 1, cells: [{ i: 0, ...parseCellRef("AB2")!, value: "채움" }] }],
+        },
+      } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
+      expect(r, what).toEqual({ ok: false, code: "doc_file_invalid" });
+    }
   });
 
   it("documents with ZIP64 marks in their local headers only (as force_zip64 writes them) are refused by the extractor and xlsx_fill too — the change the decision record states", async () => {
@@ -1068,6 +1180,81 @@ describe("C10 — names", () => {
         },
       ]),
     ).toEqual(["a.txt", "b.txt", "항목 3.pdf"]);
+  });
+
+  it("one file name in two folders whose names are in different encodings (review 4): both taken and numbered, in either order, each with its own bytes — entries are told apart by place, a duplicate only by its bytes", async () => {
+    const { app, f } = await newApp();
+    // CP949 '가' is B0 A1 — read one byte to a character, the same as UTF-8 '°¡'.
+    const cp949Ga = (rest: string): Entry["name"] => Buffer.concat([cp949("가"), Buffer.from(rest)]);
+    const cases: [string, Entry[]][] = [
+      [
+        "CP949 가/ then UTF-8 °¡/",
+        [
+          { name: cp949Ga("/a.txt"), utf8: false, data: text("하나") },
+          { name: "°¡/a.txt", data: text("둘") },
+        ],
+      ],
+      [
+        "UTF-8 °¡/ then CP949 가/",
+        [
+          { name: "°¡/a.txt", data: text("하나") },
+          { name: cp949Ga("/a.txt"), utf8: false, data: text("둘") },
+        ],
+      ],
+      [
+        "both UTF-8",
+        [
+          { name: "가/a.txt", data: text("하나") },
+          { name: "°¡/a.txt", data: text("둘") },
+        ],
+      ],
+      [
+        "one folder, two names in two encodings",
+        [
+          { name: cp949Ga("/a.txt"), utf8: false, data: text("하나") },
+          { name: "가/b.txt", data: text("둘") },
+        ],
+      ],
+      [
+        // Two paths that read alike but are not the same bytes: two entries (the rule is the bytes, spec v3 C9).
+        "one folder, one name in two encodings",
+        [
+          { name: cp949Ga("/a.txt"), utf8: false, data: text("하나") },
+          { name: "가/a.txt", data: text("둘") },
+        ],
+      ],
+    ];
+    const out: Record<string, string[]> = {};
+    for (const [what, entries] of cases) {
+      const conv = app.conversations!.create(f.users.owner.id);
+      const r = await postZip(app, f.cookies.owner, conv.id, makeZip(entries));
+      expect(r.statusCode, `${what}: ${r.body}`).toBe(201);
+      out[what] = [];
+      for (const x of r.json<ZipAnswer>().files) {
+        const c = await app.inject({
+          method: "GET",
+          url: `/api/files/${x.id}/content`,
+          headers: { ...LOCAL, cookie: f.cookies.owner },
+        });
+        out[what]!.push(`${x.name} ${c.rawPayload.toString("utf8").trim()}`);
+      }
+    }
+    expect(out).toEqual({
+      "CP949 가/ then UTF-8 °¡/": ["a.txt 하나", "a (2).txt 둘"],
+      "UTF-8 °¡/ then CP949 가/": ["a.txt 하나", "a (2).txt 둘"],
+      "both UTF-8": ["a.txt 하나", "a (2).txt 둘"],
+      "one folder, two names in two encodings": ["a.txt 하나", "b.txt 둘"],
+      "one folder, one name in two encodings": ["a.txt 하나", "a (2).txt 둘"],
+    });
+    // The extractor and xlsx_fill still look entries up by their read name: there the two read alike, one name twice.
+    expect(() =>
+      openZip(
+        makeZip([
+          { name: cp949Ga("/a.txt"), utf8: false, data: text("하나") },
+          { name: "°¡/a.txt", data: text("둘") },
+        ]),
+      ),
+    ).toThrow(expect.objectContaining({ code: "extract_zip_invalid", reason: "duplicate" }));
   });
 
   it("cut to 200 characters keeping the extension; control and bidi characters dropped; the length limit counts characters", async () => {
