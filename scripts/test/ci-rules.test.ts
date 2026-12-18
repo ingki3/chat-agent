@@ -21,9 +21,10 @@ function job(id: string) {
 }
 
 describe("ci.yml (#377)", () => {
-  it("T4: runs on pull requests only — nothing after a merge into dev or main", () => {
+  it("T4: runs on pull requests into dev and main only — nothing after a merge into either", () => {
     const on = ci.slice(ci.indexOf("\non:\n"), ci.indexOf("\npermissions:"));
-    expect(on).toContain("pull_request:");
+    // Exactly this trigger: a pull request into dev or into main (a release one), no other event or branch.
+    expect(on).toBe("\non:\n  pull_request:\n    branches: [dev, main]\n");
     expect(on).not.toMatch(/push|schedule|workflow_dispatch/);
   });
 
