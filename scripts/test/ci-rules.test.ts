@@ -106,7 +106,21 @@ describe("ci.yml (#377)", () => {
   });
 });
 
+describe("the changes job (#377)", () => {
+  it("tells the documentation-only script the base branch: a release pull request (into main) is never skipped as docs", () => {
+    const changes = job("changes");
+    expect(changes).toContain("BASE_REF: ${{ github.base_ref }}");
+    expect(changes).toContain('docs_only=$(bash scripts/ci/changes.sh "$BASE_REF")');
+  });
+});
+
 describe("cache.yml (#377, guarantee ⑥)", () => {
+  it("by hand only from main — a cache is saved for the run's own ref, and every pull request reads main's", () => {
+    expect(cache).toContain(
+      "if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'",
+    );
+  });
+
   it("warms the shared caches with the same setup as ci.yml and tests nothing", () => {
     expect(cache).toContain("uses: ./.github/actions/setup");
     expect(cache).not.toMatch(/pnpm (test|e2e|build)|vitest|playwright test/);

@@ -173,6 +173,28 @@ describe("the run summary: time budgets (T5, C4)", () => {
     expect(warnings).toEqual([]);
   });
 
+  it("a re-run's summary warns only about this attempt: a job kept from an earlier attempt over 7:00 is shown, not warned", () => {
+    const { markdown, warnings } = summary(
+      [
+        { name: "e2e shard 3-of-6", conclusion: "success", start: 0, seconds: 421, attempt: 1 }, // 7:01, kept from attempt 1
+        { name: "test shard 2-of-3", conclusion: "success", start: 7200, seconds: 23, attempt: 2 }, // the re-run, 0:23
+      ],
+      {},
+      { RUN_ATTEMPT: "2" },
+    );
+    expect(warnings).toEqual([]);
+    expect(markdown).toContain("| e2e shard 3-of-6 | 성공 (1번째 시도) | 7:01 | 넘음(앞 시도) |");
+    expect(markdown).toContain("| test shard 2-of-3 | 성공 | 0:23 |  |");
+    expect(markdown).toContain("실행 시간 0:23");
+    // The same jobs in attempt 1's own summary: the 7:01 job is warned about there.
+    const first = summary(
+      [{ name: "e2e shard 3-of-6", conclusion: "success", seconds: 421, attempt: 1 }],
+      {},
+      { RUN_ATTEMPT: "1" },
+    );
+    expect(first.warnings).toHaveLength(1);
+  });
+
   it("a reused tree's skipped shards name the run whose result was reused (C2)", () => {
     const { markdown } = summary(
       [

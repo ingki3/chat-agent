@@ -224,13 +224,18 @@ export function summary(jobsDoc, resultsDir, env = process.env) {
       let label = RESULT_LABEL[j.conclusion] ?? (j.status === "completed" ? String(j.conclusion) : "진행 중");
       if (j.conclusion === "skipped" && reuseRun && / shard /.test(j.name))
         label = `건너뜀 — 실행 ${reuseRun}의 결과를 다시 씀`;
-      if (j.run_attempt && j.run_attempt !== attempt) label += ` (${j.run_attempt}번째 시도)`;
+      // A job kept from an earlier attempt (a re-run of the failed jobs) is shown, but warned about only once — in its
+      // own attempt's summary.
+      const earlier = !!j.run_attempt && j.run_attempt !== attempt;
+      if (earlier) label += ` (${j.run_attempt}번째 시도)`;
       const over = s !== undefined && s > JOB_BUDGET_S;
-      if (over)
+      if (over && !earlier)
         warnings.push(`::warning title=CI 시간 예산::${j.name} ${clock(s)} — 작업 예산 7:00을 넘었어요`);
       // A matrix job skipped as a whole keeps its unexpanded name (`test shard ${{ matrix.id }}`): say "all".
       const name = j.name.replace(/\$\{\{[^}]*\}\}/g, "(모두)");
-      md.push(`| ${name} | ${label} | ${s === undefined ? "—" : clock(s)} | ${over ? "넘음" : ""} |`);
+      md.push(
+        `| ${name} | ${label} | ${s === undefined ? "—" : clock(s)} | ${over ? (earlier ? "넘음(앞 시도)" : "넘음") : ""} |`,
+      );
     }
     const mine = jobs.filter(
       (j) =>
