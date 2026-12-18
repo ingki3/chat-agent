@@ -5632,7 +5632,7 @@ exports[`results kept from before #370's change: the same, byte for byte (C5, C7
   {
     "body": "## 요약
 
-수출⟨U+FEFF⟩[1].
+수출[1].
 
 ## 다음
 
@@ -5644,17 +5644,17 @@ exports[`results kept from before #370's change: the same, byte for byte (C5, C7
         "to": 1,
       },
     ],
-    "plain": "수출⟨U+FEFF⟩.",
+    "plain": "수출.",
     "preview": {
       "cut": false,
-      "text": "수출⟨U+FEFF⟩.",
+      "text": "수출.",
     },
     "removed": 0,
   },
   {
     "body": "## 요약
 
-수출⟨U+FEFF⟩[1]
+수출[1]
 
 ## 다음
 
@@ -5666,10 +5666,10 @@ exports[`results kept from before #370's change: the same, byte for byte (C5, C7
         "to": 1,
       },
     ],
-    "plain": "수출⟨U+FEFF⟩",
+    "plain": "수출",
     "preview": {
       "cut": false,
-      "text": "수출⟨U+FEFF⟩",
+      "text": "수출",
     },
     "removed": 0,
   },
@@ -5688,17 +5688,17 @@ exports[`results kept from before #370's change: the same, byte for byte (C5, C7
         "to": 1,
       },
     ],
-    "plain": "⟨U+FEFF⟩수출.",
+    "plain": "수출.",
     "preview": {
       "cut": false,
-      "text": "⟨U+FEFF⟩수출.",
+      "text": "수출.",
     },
     "removed": 0,
   },
   {
     "body": "## 요약
 
-수입⟨U+FEFF⟩[1]
+수입[1]
 
 수입&#xFEFF;[1].
 
@@ -5712,12 +5712,12 @@ exports[`results kept from before #370's change: the same, byte for byte (C5, C7
         "to": 1,
       },
     ],
-    "plain": "수입⟨U+FEFF⟩
-수입⟨U+FEFF⟩.",
+    "plain": "수입
+수입.",
     "preview": {
       "cut": false,
-      "text": "수입⟨U+FEFF⟩
-수입⟨U+FEFF⟩.",
+      "text": "수입
+수입.",
     },
     "removed": 0,
   },
@@ -5736,17 +5736,17 @@ exports[`results kept from before #370's change: the same, byte for byte (C5, C7
         "to": 1,
       },
     ],
-    "plain": "⟨U+FEFF⟩⟦가×1499⟧.",
+    "plain": "⟦가×1499⟧.",
     "preview": {
-      "cut": true,
-      "text": "",
+      "cut": false,
+      "text": "⟦가×1499⟧.",
     },
     "removed": 0,
   },
   {
     "body": "## 요약
 
-⟦가×999⟧⟨U+FEFF⟩[1]
+⟦가×999⟧[1]
 
 ⟦나×599⟧[1].
 
@@ -5760,11 +5760,11 @@ exports[`results kept from before #370's change: the same, byte for byte (C5, C7
         "to": 1,
       },
     ],
-    "plain": "⟦가×999⟧⟨U+FEFF⟩
+    "plain": "⟦가×999⟧
 ⟦나×599⟧.",
     "preview": {
       "cut": true,
-      "text": "⟦가×999⟧⟨U+FEFF⟩",
+      "text": "⟦가×999⟧",
     },
     "removed": 0,
   },

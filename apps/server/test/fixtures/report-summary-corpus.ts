@@ -49,13 +49,14 @@ export const REPORT_SUMMARY_CASES: readonly [name: string, summary: string, line
     ["Q-1", "수출이 늘었다\u0085[1].", ["수출이 늘었다."], false],
     ["Q-2", "수입\u0085\u0085증가[1].", ["수입 증가."], false],
     ["Q-3", `${"가".repeat(1499)}\u0085[1].`, [`${"가".repeat(1499)}.`], false],
-    // Round 6: U+FEFF is no space (not Unicode `White_Space`, though JavaScript's `\s` and `trim` take it) — kept and
-    // counted before a marker, at a line's end and start (written or as a reference), at 1,501 characters, and at a
-    // cut after a line whose last sentence it ends.
-    ["T-1", "수출\uFEFF[1].", ["수출\uFEFF."], false],
-    ["T-2", "수출\uFEFF[1]", ["수출\uFEFF"], false],
-    ["T-3", "&#xFEFF;수출[1].", ["\uFEFF수출."], false],
-    ["T-4", "수입\uFEFF[1]\n\n수입&#xFEFF;[1].", ["수입\uFEFF", "수입\uFEFF."], false],
-    ["T-5", `&#xFEFF;${"가".repeat(1499)}[1].`, [], true],
-    ["T-6", `${"가".repeat(999)}\uFEFF[1]\n\n${"나".repeat(599)}[1].`, [`${"가".repeat(999)}\uFEFF`], true],
+    // Round 6: U+FEFF is no space (not Unicode `White_Space`, though JavaScript's `\s` and `trim` take it) — before a
+    // marker, at a line's end and start (written or as a reference), at 1,501 characters, and at a cut after a line
+    // whose last sentence it ends. #242 kept and counted it; since #370's spec v5 none is left — the report's cleanup
+    // takes out each one written, the preview what a reference stands for (T-5 is then 1,500 characters, whole).
+    ["T-1", "수출\uFEFF[1].", ["수출."], false],
+    ["T-2", "수출\uFEFF[1]", ["수출"], false],
+    ["T-3", "&#xFEFF;수출[1].", ["수출."], false],
+    ["T-4", "수입\uFEFF[1]\n\n수입&#xFEFF;[1].", ["수입", "수입."], false],
+    ["T-5", `&#xFEFF;${"가".repeat(1499)}[1].`, [`${"가".repeat(1499)}.`], false],
+    ["T-6", `${"가".repeat(999)}\uFEFF[1]\n\n${"나".repeat(599)}[1].`, ["가".repeat(999)], true],
   ];

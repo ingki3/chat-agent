@@ -1158,17 +1158,20 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
     expect(summaryOf(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`)).toBe(lines.join("\n"));
   });
 
-  it("C6 · U+FEFF is no space on the preview's own path: kept at a line's start and end, counted at the cut", () => {
+  it("C6 · U+FEFF on the preview's own path: none in the text since #370 (spec v5); previewOf counts what it is given", () => {
     const L = RESEARCH_LIMITS.summaryChars;
-    // Not taken off a line's start or end (JavaScript's `trim` would), nor by the spaces run together.
+    // #242 kept it — no space: not taken off a line's start or end, nor by the spaces run together — and counted it.
+    // Since #370's spec v5 the text is the one without it: written or a reference, by a marker's spaces too.
     expect(summaryOf("## 요약\n\n앞이에요[1].\n\uFEFF수입[1].\n\n수출\uFEFF \uFEFF[1]")).toBe(
-      "앞이에요.\n\uFEFF수입.\n수출\uFEFF \uFEFF",
+      "앞이에요.\n수입.\n수출",
     );
+    expect(summaryOf("## 요약\n\n가 &#xFEFF;[1]. 나&#xFEFF;다&#xFEFF; &#xFEFF; 라[1].")).toBe("가. 나다 라.");
     // A raw U+FEFF right at a block's start is that block's byte order mark to the parser (micromark — the chat parses
-    // block by block too): never shown, so not in the text. (The report's cleanup keeps such a sentence — and the
-    // U+FEFF — since #370; it used to drop the sentence.)
+    // block by block too): never shown, so not in the text. (The report's cleanup takes out every one written since
+    // #370 — it used to drop such a sentence.)
     expect(summaryOf("## 요약\n\n\uFEFF수입[1].")).toBe("수입.");
-    // Counted: 1 + 1,499 + 1 is 1,501 — the notice alone; and a cut after a line ending in U+FEFF keeps it.
+    // previewOf counts what it is given: 1 + 1,499 + 1 is 1,501 — the notice alone; and a cut after a line ending in
+    // U+FEFF keeps it.
     expect(previewOf(`\uFEFF${"가".repeat(1499)}.`, L)).toEqual({ text: "", cut: true });
     expect(previewOf(`${"가".repeat(999)}\uFEFF\n${"나".repeat(599)}.`, L)).toEqual({
       text: `${"가".repeat(999)}\uFEFF`,
@@ -1202,42 +1205,48 @@ describe("the card's summary preview (#242): plain text, whole sentences within 
   });
 });
 
-describe("#370: a raw U+FEFF at a line's start in the report, and lines with nothing that shows in the preview", () => {
+describe("#370 (spec v5): no U+FEFF in the report's body or its preview; lines with nothing that shows left out", () => {
   const L = RESEARCH_LIMITS.summaryChars;
   const BOM = "\uFEFF";
   const cites = new Map([cite(1)]);
   const clean = (summary: string) => cleanReport(`## 요약\n\n${summary}\n\n## 다음\n\n본문[1].`, cites);
   const preview = (summary: string) => previewOf(summaryOf(clean(summary).body), L);
+  /** Cleaned with its U+FEFF: the result without them, none left in the body. */
+  const same = (summary: string) => {
+    const r = clean(summary);
+    expect(r, summary).toEqual(clean(summary.split(BOM).join("")));
+    expect(r.body.includes(BOM), summary).toBe(false);
+    return r;
+  };
 
-  it("C1·C2·C9 · the sentence stays with its U+FEFF as written; a heading written again stays whole; lists as before", () => {
-    // C1: at a block's start — kept (it was dropped and counted), the U+FEFF too; the preview reads it as the screen.
-    let r = clean(`앞이에요[1].\n\n${BOM}수입[1].`);
-    expect(r.body).toBe(`## 요약\n\n앞이에요[1].\n\n${BOM}수입[1].\n\n## 다음\n\n본문[1].`);
+  it("C1·C2·C9 · the sentence stays and its U+FEFF goes; a heading stays whole; lists as without it", () => {
+    // C1: at a block's start — kept (it was dropped and counted), without the U+FEFF.
+    let r = same(`앞이에요[1].\n\n${BOM}수입[1].`);
+    expect(r.body).toBe("## 요약\n\n앞이에요[1].\n\n수입[1].\n\n## 다음\n\n본문[1].");
     expect(r.removed).toBe(0);
     expect(preview(`앞이에요[1].\n\n${BOM}수입[1].`)).toEqual({ text: "앞이에요.\n수입.", cut: false });
-    // C2: at a paragraph's second line — the U+FEFF stays, in the body and the preview (counted).
-    r = clean(`앞이에요[1].\n${BOM}수입[1].`);
-    expect(r.body).toBe(`## 요약\n\n앞이에요[1].\n${BOM}수입[1].\n\n## 다음\n\n본문[1].`);
+    // C2: at a paragraph's second line — the body and the preview without it (not counted).
+    r = same(`앞이에요[1].\n${BOM}수입[1].`);
+    expect(r.body).toBe("## 요약\n\n앞이에요[1].\n수입[1].\n\n## 다음\n\n본문[1].");
     expect(r.removed).toBe(0);
-    expect(preview(`앞이에요[1].\n${BOM}수입[1].`)).toEqual({ text: `앞이에요.\n${BOM}수입.`, cut: false });
-    // C9: a heading — whole (its last character was cut), written again without the U+FEFF; a list item and a numbered
-    // list — the U+FEFF before the marker, the items read as items (consecutive ones on consecutive lines).
-    r = clean(`${BOM}### 소제목[1]\n\n본문이에요[1].`);
+    expect(preview(`앞이에요[1].\n${BOM}수입[1].`)).toEqual({ text: "앞이에요.\n수입.", cut: false });
+    // C9: a heading — whole (its last character was cut); a list item and a numbered list — read as items
+    // (consecutive ones on consecutive lines).
+    r = same(`${BOM}### 소제목[1]\n\n본문이에요[1].`);
     expect(r.body).toBe("## 요약\n\n### 소제목[1]\n\n본문이에요[1].\n\n## 다음\n\n본문[1].");
     expect(r.removed).toBe(0);
     expect(preview(`${BOM}### 소제목[1]\n\n본문이에요[1].`)).toEqual({
       text: "소제목\n본문이에요.",
       cut: false,
     });
-    r = clean(`${BOM}- 항목이에요[1].`);
-    expect(r.body).toBe(`## 요약\n\n${BOM}- 항목이에요[1].\n\n## 다음\n\n본문[1].`);
+    r = same(`${BOM}- 항목이에요[1].`);
+    expect(r.body).toBe("## 요약\n\n- 항목이에요[1].\n\n## 다음\n\n본문[1].");
     expect(r.removed).toBe(0);
-    // After a list marker and at a line's end: the line is trimmed of the #242 spaces only, its U+FEFF kept.
-    r = clean(`- ${BOM}항목이에요[1].\n- 둘째예요[1].${BOM}`);
-    expect(r.body).toBe(`## 요약\n\n- ${BOM}항목이에요[1].\n- 둘째예요[1].${BOM}\n\n## 다음\n\n본문[1].`);
+    r = same(`- ${BOM}항목이에요[1].\n- 둘째예요[1].${BOM}`);
+    expect(r.body).toBe("## 요약\n\n- 항목이에요[1].\n- 둘째예요[1].\n\n## 다음\n\n본문[1].");
     expect(r.removed).toBe(0);
-    r = clean(`${BOM}1. 첫째예요[1].\n2. 둘째예요[1].`);
-    expect(r.body).toBe(`## 요약\n\n${BOM}1. 첫째예요[1].\n2. 둘째예요[1].\n\n## 다음\n\n본문[1].`);
+    r = same(`${BOM}1. 첫째예요[1].\n2. 둘째예요[1].`);
+    expect(r.body).toBe("## 요약\n\n1. 첫째예요[1].\n2. 둘째예요[1].\n\n## 다음\n\n본문[1].");
     expect(r.removed).toBe(0);
     expect(preview(`${BOM}1. 첫째예요[1].\n2. 둘째예요[1].`)).toEqual({
       text: "첫째예요.\n둘째예요.",
@@ -1263,9 +1272,16 @@ describe("#370: a raw U+FEFF at a line's start in the report, and lines with not
       text: "짧은 문장이에요.",
       cut: false,
     });
-    // A line with something that shows keeps its U+FEFF and counts it (#242).
-    expect(preview(`수입${BOM}[1]\n\n짧은 문장이에요[1].`)).toEqual({
-      text: `수입${BOM}\n짧은 문장이에요.`,
+    // ④ written: a U+FEFF line — a block of its own, or a paragraph's line — is out as well.
+    expect(preview(`${BOM}[1]\n\n짧은 문장이에요[1].`)).toEqual({ text: "짧은 문장이에요.", cut: false });
+    expect(preview(`짧은 문장이에요[1].\n${BOM}${BOM}\n또 짧은 문장이에요[1].`)).toEqual({
+      text: "짧은 문장이에요.\n또 짧은 문장이에요.",
+      cut: false,
+    });
+    // A line with something that shows: its U+FEFF — written or as a reference — is neither kept nor counted (spec v5;
+    // #242 kept and counted it).
+    expect(preview(`수입${BOM}[1]\n\n수입&#xFEFF;[1]\n\n짧은 문장이에요[1].`)).toEqual({
+      text: "수입\n수입\n짧은 문장이에요.",
       cut: false,
     });
   });

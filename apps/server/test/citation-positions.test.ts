@@ -21,7 +21,9 @@ import { REPORT_SUMMARY_CASES } from "./fixtures/report-summary-corpus.js";
  * #370: positions when a block begins with a U+FEFF the parser takes for a byte order mark. The answers here — the
  * chat corpus and the #242 summaries read as chat answers — begin no block with a raw U+FEFF (a U+FEFF inside a line or
  * at its end, T-1·2·4·6, stays as written). Their results were kept as snapshots from the code before #370's change
- * (`726d6ef`) and must stay the same, byte for byte (C5, C7).
+ * (`726d6ef`) and must stay the same, byte for byte (C5, C7) — but for the report and the preview of the six #242
+ * summaries with a U+FEFF (T-1…T-6), which hold none since #370's spec v5: only those rows' U+FEFF are gone, and T-5,
+ * 1,500 characters without it, is whole.
  */
 const ANSWERS: readonly string[] = [
   ...CHAT_CITATION_CORPUS,
@@ -156,64 +158,58 @@ describe("#370: a raw U+FEFF at a block's start — the parser's byte order mark
   });
 });
 
-describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the U+FEFF (C3)", () => {
+describe("#370 (spec v5): the report's cleanup and its preview take every U+FEFF out — the result is the one without them", () => {
   /** A paragraph first: the summaries that begin with neither a heading, a list, a quote, a table nor code. */
   const paragraphFirst = REPORT_SUMMARY_CASES.filter(
     ([, s]) => !/^(?:#|[-*+] |\d{1,9}[.)] |>|\||```| {4})/.test(s),
   );
+  const both = new Map<number, ReportCitation>([
+    [1, cites.get(1)!],
+    [
+      2,
+      { n: 2, verified: true, kind: "web", title: "출처 2", url: "https://example.test/2", quote: "구절 2" },
+    ],
+  ]);
 
-  it("(가) at the first paragraph's start: the U+FEFF exactly there in the body; the same count, plain text and preview", () => {
+  /**
+   * A summary cleaned with its U+FEFF: the result of the same summary without them — the body, the count, the numbers,
+   * the plain text and the preview (C2, C3) — and no U+FEFF in any of them (a reference `&#xFEFF;` stays in the body as
+   * written, the preview takes out what it stands for).
+   */
+  const same = (summary: string, c: ReadonlyMap<number, ReportCitation> = cites, name = summary) => {
+    const r = report(summary, c);
+    expect(r, name).toEqual(report(summary.split(BOM).join(""), c));
+    expect(`${r.body}${r.plain}${r.preview.text}`.includes(BOM), name).toBe(false);
+    return r;
+  };
+
+  it("(가) at the first paragraph's start: the result without it", () => {
     expect(paragraphFirst).toHaveLength(30);
-    for (const [name, summary] of paragraphFirst) {
-      const plain = report(summary);
-      const r = report(`${BOM}${summary}`);
-      expect(r.body, name).toBe(plain.body.replace("## 요약\n\n", `## 요약\n\n${BOM}`));
-      expect(r.removed, name).toBe(plain.removed);
-      expect(r.numbering, name).toEqual(plain.numbering);
-      // At its block's start it is the parser's byte order mark: in no preview, never counted.
-      expect(r.plain, name).toBe(plain.plain);
-      expect(r.preview, name).toEqual(plain.preview);
-    }
+    for (const [name, summary] of paragraphFirst) same(`${BOM}${summary}`, cites, name);
   });
 
-  it("(나) at a two-line paragraph's second line: the U+FEFF exactly there in the body and the preview, counted", () => {
+  it("(나) at a two-line paragraph's second line: the result without it", () => {
     // The first line in bold: a link GFM finds in decoded text later in the paragraph (M) leaves a plain first line's
     // marker no place, and the line goes (with or without the U+FEFF) — in bold it stays, so every case has two lines.
     const FIRST = "**앞이에요[1].**";
     for (const [name, summary] of paragraphFirst) {
-      const plain = report(`${FIRST}\n${summary}`);
-      const r = report(`${FIRST}\n${BOM}${summary}`);
-      expect(plain.body.startsWith(`## 요약\n\n${FIRST}\n`), name).toBe(true);
-      expect(r.body, name).toBe(plain.body.replace(`## 요약\n\n${FIRST}\n`, `## 요약\n\n${FIRST}\n${BOM}`));
-      expect(r.removed, name).toBe(plain.removed);
-      expect(r.numbering, name).toEqual(plain.numbering);
-      expect(plain.plain.startsWith("앞이에요.\n"), name).toBe(true);
-      const expected = plain.plain.replace("앞이에요.\n", `앞이에요.\n${BOM}`);
-      expect(r.plain, name).toBe(expected);
-      // The preview counts it: whole when it fits, else the whole sentences that fit — the same text, U+FEFF and all.
-      expect(r.preview, name).toEqual(previewOf(expected, RESEARCH_LIMITS.summaryChars));
-      if (r.preview.cut) expect(expected.startsWith(r.preview.text), name).toBe(true);
-      else expect(r.preview.text, name).toBe(expected);
+      const r = same(`${FIRST}\n${BOM}${summary}`, cites, name);
+      expect(r.body.startsWith(`## 요약\n\n${FIRST}\n`), name).toBe(true);
+      expect(r.plain.startsWith("앞이에요.\n"), name).toBe(true);
     }
   });
 
-  it("C9 · a list after a blank line begun with U+FEFF stays its own block: the same preview, at 1,500 characters too", () => {
+  it("C9 · a list after a blank line begun with U+FEFF: its items joined as without it, at 1,500 characters too", () => {
     const cases = [
       ["- 가[1].", "- 나[1]."],
       ["1. 가[1].", "2. 나[1]."],
       ["- 가[1].", `- ${"나".repeat(1496)}[1].`],
     ] as const;
-    for (const [first, second] of cases) {
-      const plain = report(`${first}\n\n${second}`);
-      const r = report(`${first}\n\n${BOM}${second}`);
-      // Without it the items join as before (one line apart); with it the blank line stays, so it begins its block.
-      expect(plain.body, second).toContain(`${first}\n${second}`);
-      expect(r.body, second).toContain(`${first}\n\n${BOM}${second}`);
-      expect(r.removed, second).toBe(plain.removed);
-      expect(r.plain, second).toBe(plain.plain);
-      expect(r.preview, second).toEqual(plain.preview);
-    }
-    // Exactly 1,500 characters: whole on both sides (the U+FEFF is no character of the preview).
+    for (const [first, second] of cases)
+      expect(same(`${first}\n\n${BOM}${second}`, cites, second).body, second).toContain(
+        `${first}\n${second}`,
+      );
+    // Exactly 1,500 characters: whole.
     expect(report(`- 가[1].\n\n${BOM}- ${"나".repeat(1496)}[1].`).preview).toEqual({
       text: `가.\n${"나".repeat(1496)}.`,
       cut: false,
@@ -221,269 +217,220 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
   });
 
   /**
-   * [where, the summary with a run `b` of U+FEFF put in, its cleaned body, its count of removed sentences, its preview
-   * for `k` of them], each read for 0–3 U+FEFF: the body is the body without them, with them in place; the count and
-   * the numbers are the same (C3). The preview is what the screen shows: one U+FEFF at a block's start is the parser's
-   * byte order mark; any other is a character, kept and counted, and a marker after it is words.
+   * [where, the summary with a run `b` of U+FEFF put in, its body cleaned without them, its count of removed sentences,
+   * its preview], each read for 0–3 U+FEFF: the same body, count, numbers and preview as without them, none left (C3).
    */
-  type Placed = [string, (b: string) => string, (b: string) => string, number, (k: number) => string];
-  const compare = (cases: readonly Placed[], c: ReadonlyMap<number, ReportCitation> = cites) => {
-    for (const [where, summary, body, removed, shows] of cases) {
-      const plain = report(summary(""), c);
+  type Case = [string, (b: string) => string, string, number, string];
+  const compare = (cases: readonly Case[], c: ReadonlyMap<number, ReportCitation> = cites) => {
+    for (const [where, summary, body, removed, shows] of cases)
       for (const k of [0, 1, 2, 3]) {
         const name = `${where} · ${k}`;
-        const r = report(summary(BOM.repeat(k)), c);
-        expect(r.body, name).toBe(`## 요약\n\n${body(BOM.repeat(k))}\n\n## 다음\n\n본문[1].`);
+        const r = same(summary(BOM.repeat(k)), c, name);
+        expect(r.body, name).toBe(`## 요약\n\n${body}\n\n## 다음\n\n본문[1].`);
         expect(r.removed, name).toBe(removed);
-        expect(r.numbering, name).toEqual(plain.numbering);
-        expect(r.preview, name).toEqual({ text: shows(k), cut: false });
+        expect(r.preview, name).toEqual({ text: shows, cut: false });
       }
-    }
   };
 
-  it("C3·C9 · 0–3 U+FEFF before, among or after a line's markers: the body as without, them in place", () => {
-    // The markers are read as without the run — no number is a sentence of its own (#370 review 2: two U+FEFF
-    // before `1.` lost the number and counted it).
+  it("C3·C9 · 0–3 U+FEFF before, among or after a line's markers: the result without them", () => {
+    // #370 review 2: two U+FEFF before `1.` lost the number and counted it.
     compare([
-      [
-        "before a number",
-        (b) => `${b}1. 첫째예요[1].`,
-        (b) => `${b}1. 첫째예요[1].`,
-        0,
-        (k) => (k <= 1 ? "첫째예요." : `${BOM.repeat(k - 1)}1. 첫째예요.`),
-      ],
+      ["before a number", (b) => `${b}1. 첫째예요[1].`, "1. 첫째예요[1].", 0, "첫째예요."],
       [
         "before a number, a sentence without a marker first",
         (b) => `${b}1. 첫째예요. 둘째예요[1].`,
-        (b) => `${b}1. 둘째예요[1].`,
+        "1. 둘째예요[1].",
         1,
-        (k) => (k <= 1 ? "둘째예요." : `${BOM.repeat(k - 1)}1. 둘째예요.`),
+        "둘째예요.",
       ],
-      [
-        "before a bullet",
-        (b) => `${b}- 항목이에요[1].`,
-        (b) => `${b}- 항목이에요[1].`,
-        0,
-        (k) => (k <= 1 ? "항목이에요." : `${BOM.repeat(k - 1)}- 항목이에요.`),
-      ],
+      ["before a bullet", (b) => `${b}- 항목이에요[1].`, "- 항목이에요[1].", 0, "항목이에요."],
       [
         "before a bullet, a sentence without a marker first",
         (b) => `${b}- 첫째예요. 둘째예요[1].`,
-        (b) => `${b}- 둘째예요[1].`,
+        "- 둘째예요[1].",
         1,
-        (k) => (k <= 1 ? "둘째예요." : `${BOM.repeat(k - 1)}- 둘째예요.`),
+        "둘째예요.",
       ],
       [
         "a list's second line",
         (b) => `1. 첫째예요[1].\n${b}2. 둘째예요[1].`,
-        (b) => `1. 첫째예요[1].\n${b}2. 둘째예요[1].`,
+        "1. 첫째예요[1].\n2. 둘째예요[1].",
         0,
-        (k) => (k === 0 ? "첫째예요.\n둘째예요." : `첫째예요.\n${BOM.repeat(k)}2. 둘째예요.`),
+        "첫째예요.\n둘째예요.",
       ],
       [
         "a paragraph's second line",
         (b) => `**앞이에요[1].**\n${b}2. 둘째예요. 셋째예요[1].`,
-        (b) => `**앞이에요[1].**\n${b}2. 셋째예요[1].`,
+        "**앞이에요[1].**\n2. 셋째예요[1].",
         1,
-        (k) => `앞이에요.\n${BOM.repeat(k)}2. 셋째예요.`,
+        "앞이에요.\n2. 셋째예요.",
       ],
+      // Taken out before anything else is read: between a CR and its LF it leaves one line break, as without it.
       [
-        "after spaces",
-        (b) => `  ${b}1. 첫째예요[1].`,
-        (b) => `  ${b}1. 첫째예요[1].`,
+        "between a CR and its LF",
+        (b) => `앞이에요[1].\r${b}\n둘째예요[1].`,
+        "앞이에요[1].\n둘째예요[1].",
         0,
-        (k) => (k === 0 ? "첫째예요." : `${BOM.repeat(k)}1. 첫째예요.`),
+        "앞이에요.\n둘째예요.",
       ],
+      ["after spaces", (b) => `  ${b}1. 첫째예요[1].`, "  1. 첫째예요[1].", 0, "첫째예요."],
       [
         "after a quote's marker, a number",
         (b) => `> ${b}1. 첫째예요. 둘째예요[1].`,
-        (b) => `> ${b}1. 둘째예요[1].`,
+        "> 1. 둘째예요[1].",
         1,
-        (k) => (k === 0 ? "둘째예요." : `${BOM.repeat(k)}1. 둘째예요.`),
+        "둘째예요.",
       ],
       [
         "after a quote's marker, a bullet",
         (b) => `> ${b}- 첫째예요. 둘째예요[1].`,
-        (b) => `> ${b}- 둘째예요[1].`,
+        "> - 둘째예요[1].",
         1,
-        (k) => (k === 0 ? "둘째예요." : `${BOM.repeat(k)}- 둘째예요.`),
+        "둘째예요.",
       ],
       [
         "between a number and its space",
         (b) => `1.${b} 첫째예요. 둘째예요[1].`,
-        (b) => `1.${b} 둘째예요[1].`,
+        "1. 둘째예요[1].",
         1,
-        (k) => (k === 0 ? "둘째예요." : `1.${BOM.repeat(k)} 둘째예요.`),
+        "둘째예요.",
       ],
       [
         "between a bullet and its space",
         (b) => `-${b} 첫째예요. 둘째예요[1].`,
-        (b) => `-${b} 둘째예요[1].`,
+        "- 둘째예요[1].",
         1,
-        (k) => (k === 0 ? "둘째예요." : `-${BOM.repeat(k)} 둘째예요.`),
+        "둘째예요.",
       ],
-      [
-        "after a bullet's space",
-        (b) => `- ${b}첫째예요. 둘째예요[1].`,
-        (b) => `- ${b}둘째예요[1].`,
-        1,
-        (k) => `${BOM.repeat(k)}둘째예요.`,
-      ],
+      ["after a bullet's space", (b) => `- ${b}첫째예요. 둘째예요[1].`, "- 둘째예요[1].", 1, "둘째예요."],
     ]);
   });
 
   it("C3 · 0–3 U+FEFF between sentences and beside a removed one: the spaces tidied as without them", () => {
-    // A U+FEFF is no character to the tidying a removal leaves (#370 review 2): it is stepped over and kept in place.
     compare([
       [
         "between two sentences",
         (b) => `앞이에요[1]. ${b}둘째예요[1].`,
-        (b) => `앞이에요[1]. ${b}둘째예요[1].`,
+        "앞이에요[1]. 둘째예요[1].",
         0,
-        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+        "앞이에요. 둘째예요.",
       ],
       [
         "before a removed sentence",
         (b) => `앞이에요[1]. ${b}첫째예요. 둘째예요[1].`,
-        (b) => `앞이에요[1]. ${b}둘째예요[1].`,
+        "앞이에요[1]. 둘째예요[1].",
         1,
-        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+        "앞이에요. 둘째예요.",
       ],
       [
         "after a removed sentence",
         (b) => `앞이에요[1]. 첫째예요.${b} 둘째예요[1].`,
-        (b) => `앞이에요[1]. ${b}둘째예요[1].`,
+        "앞이에요[1]. 둘째예요[1].",
         1,
-        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+        "앞이에요. 둘째예요.",
       ],
       [
         "on both sides of a removed sentence",
         (b) => `앞이에요[1]. ${b}첫째예요.${b} 둘째예요[1].`,
-        (b) => `앞이에요[1]. ${b}${b}둘째예요[1].`,
+        "앞이에요[1]. 둘째예요[1].",
         1,
-        (k) => `앞이에요. ${BOM.repeat(2 * k)}둘째예요.`,
+        "앞이에요. 둘째예요.",
       ],
       [
         "before a removed sentence at the line's end",
         (b) => `앞이에요[1]. ${b}첫째예요.`,
-        (b) => `앞이에요[1].${b}`,
+        "앞이에요[1].",
         1,
-        (k) => `앞이에요.${BOM.repeat(k)}`,
+        "앞이에요.",
       ],
       [
         "after a removed sentence at the line's end",
         (b) => `앞이에요[1]. 첫째예요.${b}`,
-        (b) => `앞이에요[1].${b}`,
+        "앞이에요[1].",
         1,
-        (k) => `앞이에요.${BOM.repeat(k)}`,
+        "앞이에요.",
       ],
-      // Against an emphasis mark the removal brings it to, the U+FEFF goes to the mark's outer side: to the parser it
-      // is a space, and the mark would no longer close or open. What the screen shows is the same as with it in place.
       [
         "before a removed sentence and a closing mark",
         (b) => `**앞이에요[1]. ${b}첫째예요.** 둘째예요[1].`,
-        (b) => `**앞이에요[1].**${b} 둘째예요[1].`,
+        "**앞이에요[1].** 둘째예요[1].",
         1,
-        (k) => `앞이에요.${BOM.repeat(k)} 둘째예요.`,
+        "앞이에요. 둘째예요.",
       ],
       [
         "after an opening mark and a removed sentence",
         (b) => `앞이에요[1]. **첫째예요. ${b}둘째예요[1].**`,
-        (b) => `앞이에요[1]. ${b}**둘째예요[1].**`,
+        "앞이에요[1]. **둘째예요[1].**",
         1,
-        (k) => `앞이에요. ${BOM.repeat(k)}둘째예요.`,
+        "앞이에요. 둘째예요.",
       ],
     ]);
   });
 
-  it("C3 · 0–3 U+FEFF where a removal meets an emphasis mark run: outside the run, as the parser reads it", () => {
-    // Whether a run opens or closes is the parser's emphasis, the whole run (#370 review 3: an opening `**` before `(`
-    // was taken for a closing one, and `***` was split): the U+FEFF goes before an opening run, after a closing one.
+  it("C3 · 0–3 U+FEFF where a removal meets an emphasis mark run: the result without them", () => {
+    // #370 review 3: an opening `**` before `(` was taken for a closing one, and `***` was split.
     compare([
       [
         "a removed sentence, then an opening mark",
         (b) => `앞이에요[1]. 근거 없음.${b} **수출이에요[1].**`,
-        (b) => `앞이에요[1].${b}**수출이에요[1].**`,
+        "앞이에요[1].**수출이에요[1].**",
         1,
-        (k) => `앞이에요.${BOM.repeat(k)}수출이에요.`,
+        "앞이에요.수출이에요.",
       ],
       [
         "a removed sentence, then an opening mark and a bracket",
         (b) => `근거 없음.${b} **(수출)[1].**`,
-        (b) => `${b}**(수출)[1].**`,
+        "**(수출)[1].**",
         1,
-        (k) => (k <= 1 ? "(수출)." : `${BOM.repeat(k - 1)}(수출).`),
+        "(수출).",
       ],
       [
         "a removed sentence, then an opening mark and a quote",
         (b) => `앞이에요[1]. 근거 없음.${b} **“수출”[1].**`,
-        (b) => `앞이에요[1].${b}**“수출”[1].**`,
+        "앞이에요[1].**“수출”[1].**",
         1,
-        (k) => `앞이에요.${BOM.repeat(k)}“수출”.`,
+        "앞이에요.“수출”.",
       ],
       [
         "before a removed sentence, then a nested opening run",
         (b) => `가[1]. ${b}누락. ***다[1].***`,
-        (b) => `가[1].${b}***다[1].***`,
+        "가[1].***다[1].***",
         1,
-        (k) => `가.${BOM.repeat(k)}다.`,
+        "가.다.",
       ],
       [
         "before a removed sentence that ends a nested run",
         (b) => `***다예요[1]. ${b}누락이에요.*** 뒤예요[1].`,
-        (b) => `***다예요[1].***${b} 뒤예요[1].`,
+        "***다예요[1].*** 뒤예요[1].",
         1,
-        (k) => `다예요.${BOM.repeat(k)} 뒤예요.`,
+        "다예요. 뒤예요.",
       ],
     ]);
   });
 
   it("C3 · 0–3 U+FEFF the review 4 found: among citation markers, at the body's start, by emphasis", () => {
-    // Cleaned without the U+FEFF and put back (#370 review 4): a run of markers stays one run, the U+FEFF before it and
-    // the spaces before it (review 6);
-    // against an emphasis mark run at any depth, on its outer side; spaces trimmed as without it.
     compare([
-      [
-        "between markers, the first unverified",
-        (b) => `수입. [2] ${b} [1]`,
-        (b) => `수입.${b} [1]`,
-        0,
-        (k) => `수입.${BOM.repeat(k)}`,
-      ],
+      ["between markers, the first unverified", (b) => `수입. [2] ${b} [1]`, "수입. [1]", 0, "수입."],
       [
         "in a nested strong at a strikethrough's end",
         (b) => `~~나[1]. **다[1]. ${b}누락.** 라[1].~~`,
-        (b) => `~~나[1]. **다[1].**${b} 라[1].~~`,
+        "~~나[1]. **다[1].** 라[1].~~",
         1,
-        (k) => `나. 다.${BOM.repeat(k)} 라.`,
+        "나. 다. 라.",
       ],
       [
         "where a strong closes and a strikethrough opens",
         (b) => `가[1]. **다[1]. ${b}누락.**~~끝[1].~~`,
-        (b) => `가[1]. **다[1].**${b}~~끝[1].~~`,
+        "가[1]. **다[1].**~~끝[1].~~",
         1,
-        (k) => `가. 다.${BOM.repeat(k)}끝.`,
+        "가. 다.끝.",
       ],
       [
         "after two removed sentences at a strong's start",
         (b) => `앞[1]. **누락. 둘. ${b}확인[1].**`,
-        (b) => `앞[1]. ${b}**확인[1].**`,
+        "앞[1]. **확인[1].**",
         2,
-        (k) => `앞. ${BOM.repeat(k)}확인.`,
-      ],
-    ]);
-    const both = new Map<number, ReportCitation>([
-      [1, cites.get(1)!],
-      [
-        2,
-        {
-          n: 2,
-          verified: true,
-          kind: "web",
-          title: "출처 2",
-          url: "https://example.test/2",
-          quote: "구절 2",
-        },
+        "앞. 확인.",
       ],
     ]);
     compare(
@@ -491,106 +438,79 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
         [
           "between markers, both verified, a sentence without one after",
           (b) => `수입. [1] ${b} [2] 수출.`,
-          (b) => `수입.${b} [1][2]`,
+          "수입. [1][2]",
           1,
-          (k) => `수입.${BOM.repeat(k)}`,
+          "수입.",
         ],
         [
           "between markers, both verified, before the period",
           (b) => `수입[1] ${b} [2].`,
-          (b) => `수입${b}[1][2].`,
+          "수입[1][2].",
           0,
-          (k) => `수입${BOM.repeat(k)}.`,
+          "수입.",
         ],
       ],
       both,
     );
-    // At the body's start, before a space: the space goes as without the U+FEFF, the U+FEFF stays.
+    // At the body's start, before a space: the space goes as without the U+FEFF, and the U+FEFF too.
     for (const k of [0, 1, 2, 3]) {
       const r = cleanReport(`${BOM.repeat(k)} 앞[1].\n\n## 요약\n\n요약이에요[1].`, cites);
-      expect(r.body, `${k}`).toBe(`${BOM.repeat(k)}앞[1].\n\n## 요약\n\n요약이에요[1].`);
-      expect(r.removed, `${k}`).toBe(0);
+      expect(r, `${k}`).toEqual({
+        body: "앞[1].\n\n## 요약\n\n요약이에요[1].",
+        removed: 0,
+        numbering: [{ from: 1, to: 1 }],
+      });
     }
   });
 
-  it("C3 · 0–3 U+FEFF the review 5 found: by a heading's markers, after other spaces, in deep emphasis", () => {
-    const both = new Map<number, ReportCitation>([
-      [1, cites.get(1)!],
-      [
-        2,
-        {
-          n: 2,
-          verified: true,
-          kind: "web",
-          title: "출처 2",
-          url: "https://example.test/2",
-          quote: "구절 2",
-        },
-      ],
-    ]);
+  it("C3 · 0–3 U+FEFF the review 5 found: in the summary's heading, after other spaces, in deep emphasis", () => {
     for (const k of [0, 1, 2, 3]) {
       const b = BOM.repeat(k);
-      // The summary's heading keeps its markers, the U+FEFF after them: the section is still found (#370 review 5).
-      expect(
-        summaryOf(cleanReport(`## 요${b}약 [1]\n\n앞[1].\n\n## 다음\n\n본문[1].`, cites).body),
-        `${k}`,
-      ).toBe("앞.");
-      expect(
-        summaryOf(cleanReport(`## 요약 ${b}[1]\n\n앞[1].\n\n## 다음\n\n본문[1].`, cites).body),
-        `${k}`,
-      ).toBe("앞.");
-      expect(
-        summaryOf(cleanReport(`## 요약 [1] ${b} [2]\n\n앞[1].\n\n## 다음\n\n본문[1].`, both).body),
-        `${k}`,
-      ).toBe("앞.");
+      // The summary's heading with its U+FEFF — in its word, before its markers, among them, after them (#370 review 7):
+      // the heading of the text without them, so the section is found.
+      for (const [head, c] of [
+        [`## 요${b}약 [1]`, cites],
+        [`## 요약 ${b}[1]`, cites],
+        [`## 요약 [1] ${b} [2]`, both],
+        [`## 요약 [1] ${b}`, cites],
+      ] as const) {
+        const text = `${head}\n\n앞[1].\n\n## 다음\n\n본문[1].`;
+        const r = cleanReport(text, c);
+        expect(r, `${head} · ${k}`).toEqual(cleanReport(text.split(BOM).join(""), c));
+        expect(r.body.includes(BOM), `${head} · ${k}`).toBe(false);
+        expect(summaryOf(r.body), `${head} · ${k}`).toBe("앞.");
+      }
     }
-    // Before a marker, any of #242's spaces goes with it, the U+FEFF before those spaces: 1,500 characters, whole.
+    // Before a marker, any of #242's spaces goes with it: 1,500 characters, whole.
     for (const sp of [0x20, 0x85, 0xa0, 0x3000].map((c) => String.fromCharCode(c))) {
-      const r = report(`${"가".repeat(1498)}${sp}${BOM}[1].`);
-      expect(r.body, `${sp.charCodeAt(0)}`).toContain(`${"가".repeat(1498)}${BOM}${sp}[1].`);
-      expect(r.preview, `${sp.charCodeAt(0)}`).toEqual({ text: `${"가".repeat(1498)}${BOM}.`, cut: false });
+      const r = same(`${"가".repeat(1498)}${sp}${BOM}[1].`, cites, `${sp.charCodeAt(0)}`);
+      expect(r.body, `${sp.charCodeAt(0)}`).toContain(`${"가".repeat(1498)}${sp}[1].`);
+      expect(r.preview, `${sp.charCodeAt(0)}`).toEqual({ text: `${"가".repeat(1498)}.`, cut: false });
     }
-    // Strong nested 8, 9 and 12 deep: the U+FEFF after the whole closing run, however many marks it has.
-    const deep = (levels: number): Placed => {
+    // Strong nested 8, 9 and 12 deep.
+    const deep = (levels: number): Case => {
       const m = "**".repeat(levels);
       return [
         `strong ${levels} deep`,
         (b) => `앞[1]. ${m}다[1]. ${b}누락.${m} 뒤[1].`,
-        (b) => `앞[1]. ${m}다[1].${m}${b} 뒤[1].`,
+        `앞[1]. ${m}다[1].${m} 뒤[1].`,
         1,
-        (k) => `앞. 다.${BOM.repeat(k)} 뒤.`,
+        "앞. 다. 뒤.",
       ];
     };
     compare([deep(8), deep(9), deep(12)]);
   });
 
   it("C3 · 0–3 U+FEFF the review 6 found: by a citation marker before a link or a closing mark", () => {
-    const both = new Map<number, ReportCitation>([
-      [1, cites.get(1)!],
-      [
-        2,
-        {
-          n: 2,
-          verified: true,
-          kind: "web",
-          title: "출처 2",
-          url: "https://example.test/2",
-          quote: "구절 2",
-        },
-      ],
-    ]);
-    // Before the spaces before a marker, never after it (#370 review 6): right after a marker, a U+FEFF (a space to the
-    // parser) makes `www.` a link and the pieces of that text lose their places (the marker shows), or a mark after it
-    // close another emphasis.
     for (const sp of [0x20, 0x85, 0xa0, 0x3000].map((c) => String.fromCharCode(c))) {
       const name = `U+${sp.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`;
       compare([
         [
           `${name} before a marker and a www. link`,
           (b) => `가${sp}${b}[1]www.example.org`,
-          (b) => `가${b}${sp}[1]www.example.org`,
+          `가${sp}[1]www.example.org`,
           0,
-          (k) => `가${BOM.repeat(k)}www.example.org`,
+          "가www.example.org",
         ],
       ]);
       compare(
@@ -598,163 +518,141 @@ describe("#370: the report cleanup keeps a sentence a raw U+FEFF begins, and the
           [
             `${name} before a marker and a closing mark`,
             (b) => `가 *나 **다${sp}${b}[1]*[2].*`,
-            (b) => `가 *나 **다${b}${sp}[1]*[2].*`,
+            `가 *나 **다${sp}[1]*[2].*`,
             0,
-            (k) => `가 나 **다${BOM.repeat(k)}.*`,
+            "가 나 **다.*",
           ],
         ],
         both,
       );
-      // At 1,500 characters, the link after the marker: whole (it was cut, the marker showing).
-      expect(report(`${"가".repeat(1484)}${sp}${BOM}[1]www.example.org`).preview, name).toEqual({
-        text: `${"가".repeat(1484)}${BOM}www.example.org`,
+      // At 1,500 characters, the link after the marker: whole.
+      expect(same(`${"가".repeat(1484)}${sp}${BOM}[1]www.example.org`, cites, name).preview, name).toEqual({
+        text: `${"가".repeat(1484)}www.example.org`,
         cut: false,
       });
     }
   });
 
-  it(
-    "C3 · U+FEFF at the inner side of deep emphasis: each place's outer side found once",
-    { timeout: 30000 },
-    () => {
-      // Depth and count grown together: the U+FEFF all at a closing run 400 and 800 deep, against the same text with them
-      // before the opening run (nothing to move). At most 1.5 times that, plus 50 ms (#370 review 6: the walk was repeated
-      // for every U+FEFF).
-      const best = (t: string) => {
-        let ms = Infinity;
-        let body = "";
-        for (let i = 0; i < 3; i++) {
-          const t0 = performance.now();
-          body = cleanReport(t, cites).body;
-          ms = Math.min(ms, performance.now() - t0);
-        }
-        return { ms, body };
-      };
-      for (const [depth, count] of [
-        [400, 40000],
-        [800, 160000],
-      ] as const) {
-        const m = "**".repeat(depth);
-        const run = BOM.repeat(count);
-        const moved = best(`앞[1]. ${m}다[1]. ${run}누락.${m} 뒤[1].`);
-        const still = best(`앞[1]. ${run}${m}다[1]. 누락.${m} 뒤[1].`);
-        expect(moved.body, `${depth}`).toBe(`앞[1]. ${m}다[1].${m}${run} 뒤[1].`);
-        expect(moved.ms, `${depth}`).toBeLessThan(1.5 * still.ms + 50);
-      }
-    },
-  );
-
-  it("C5 · one line as long as the writer's output allows: cleaned as before, with or without U+FEFF", () => {
-    // 130,009 characters on one line (#370 review 5: the positions overflowed an argument list).
-    const line = `${"a".repeat(130000)} test[1].`;
-    expect(cleanReport(line, cites)).toEqual({ body: line, removed: 0, numbering: [{ from: 1, to: 1 }] });
-    const r = cleanReport(`${"a".repeat(65000)}${BOM}${"a".repeat(65000)} ${BOM}test[1].`, cites);
-    expect(r.body.split(BOM).join("")).toBe(line);
-    expect(r.removed).toBe(0);
+  it("C3·C9 · 0–3 U+FEFF the review 7 found: by a list's or a heading's first marker, among markers, by a reference", () => {
+    // Put back, each of these changed what the parser read (a list became a paragraph, a heading words, a strong an
+    // emphasis) or what the preview counted (#370 review 7) — taken out, each is the text without it.
+    compare([
+      [
+        "before a bullet item's first marker",
+        (b) => `- ${b}[1]수출 증가.`,
+        "- [1]수출 증가.",
+        0,
+        "수출 증가.",
+      ],
+      [
+        "before a numbered item's first marker",
+        (b) => `1. ${b}[1]수출 증가.\n2. 수입[1].`,
+        "1. [1]수출 증가.\n2. 수입[1].",
+        0,
+        "수출 증가.\n수입.",
+      ],
+      ["after a space written as a reference", (b) => `가&nbsp; ${b}[1].`, "가&nbsp; [1].", 0, "가."],
+      [
+        "after U+0085 by a strong's closing mark",
+        (b) => `가 **나*\u0085${b}[1]**.`,
+        "가 **나*\u0085[1]**.",
+        0,
+        "가 나*.",
+      ],
+    ]);
+    compare(
+      [
+        [
+          "between a line's first markers",
+          (b) => `[1] ${b} [2]수출 증가.`,
+          "[1][2]수출 증가.",
+          0,
+          "수출 증가.",
+        ],
+        [
+          "between a heading's first markers",
+          (b) => `### [1] ${b} [2]수출 증가.\n\n본문이에요[1].`,
+          "### [1][2]수출 증가.\n\n본문이에요[1].",
+          0,
+          "수출 증가.\n본문이에요.",
+        ],
+        ["between markers in a strong", (b) => `가 **[1] ${b} [2]**.`, "가 **[1][2]**.", 0, "가."],
+      ],
+      both,
+    );
+    // At the preview's limit: the counts of the text without them (1,500 characters, whole — it was cut, or the other
+    // way round).
+    const g = (n: number) => "가".repeat(n);
+    for (const [summary, c, shows] of [
+      [`- ${BOM}[1]${g(1498)}.`, cites, `${g(1498)}.`],
+      [`${g(1498)}&nbsp; ${BOM}[1].`, cites, `${g(1498)}.`],
+      [`${g(1498)} **[1] ${BOM} [2]**.`, both, `${g(1498)}.`],
+      [`[1] ${BOM} [2]${g(1499)}.`, both, `${g(1499)}.`],
+    ] as const)
+      expect(same(summary, c).preview, summary.slice(0, 12)).toEqual({ text: shows, cut: false });
   });
 
-  it("C3 · many U+FEFF on one long line: put back in time linear in the text", { timeout: 30000 }, () => {
-    // 48,000 U+FEFF on a line of 144,000 characters: at most three times the time without them (#370 review 5; a
-    // search or a rewrite per U+FEFF took 4.5 and 6 times). Six runs take about 2 s here, about 5 s on a CI runner
-    // (over the 5 s default).
-    const best = (t: string) => {
-      let ms = Infinity;
-      let body = "";
-      for (let i = 0; i < 3; i++) {
-        const t0 = performance.now();
-        body = cleanReport(t, cites).body;
-        ms = Math.min(ms, performance.now() - t0);
-      }
-      return { ms, body };
-    };
-    const without = best(`${"x ".repeat(48000)}끝[1].`);
-    const marked = best(`${`x ${BOM}`.repeat(48000)}끝[1].`);
-    expect(marked.body.split(BOM).join("")).toBe(without.body);
-    expect(marked.ms).toBeLessThan(3 * without.ms + 50);
+  it("C5 · one line as long as the writer's output allows: cleaned as before, its U+FEFF taken out", () => {
+    // 130,009 characters on one line (#370 review 5: the positions overflowed an argument list).
+    const line = `${"a".repeat(130000)} test[1].`;
+    const result = { body: line, removed: 0, numbering: [{ from: 1, to: 1 }] };
+    expect(cleanReport(line, cites)).toEqual(result);
+    expect(cleanReport(`${"a".repeat(65000)}${BOM}${"a".repeat(65000)} ${BOM}test[1].`, cites)).toEqual(
+      result,
+    );
   });
 
   it("C3·C9 · 0–3 U+FEFF in nested list markers on one line: read from the innermost, as without them", () => {
     // Without the U+FEFF the line is a nested list, read from its innermost item as #242 reads one (`- 1. …` keeps
-    // `1. …`); the U+FEFF stays where the line now begins (#370 review 2: the number was taken for a sentence).
-    const number = (k: number, words: string) => (k <= 1 ? `${words}.` : `${BOM.repeat(k - 1)}1. ${words}.`);
+    // `1. …`; #370 review 2: the number was taken for a sentence).
     compare([
-      [
-        "between the markers",
-        (b) => `- ${b}1. 첫째예요[1].`,
-        (b) => `${b}1. 첫째예요[1].`,
-        0,
-        (k) => number(k, "첫째예요"),
-      ],
+      ["between the markers", (b) => `- ${b}1. 첫째예요[1].`, "1. 첫째예요[1].", 0, "첫째예요."],
       [
         "between the markers, a sentence without a marker first",
         (b) => `- ${b}1. 첫째예요. 둘째예요[1].`,
-        (b) => `${b}1. 둘째예요[1].`,
+        "1. 둘째예요[1].",
         1,
-        (k) => number(k, "둘째예요"),
+        "둘째예요.",
       ],
-      [
-        "between two bullets",
-        (b) => `- ${b}- 항목이에요[1].`,
-        (b) => `${b}- 항목이에요[1].`,
-        0,
-        (k) => (k <= 1 ? "항목이에요." : `${BOM.repeat(k - 1)}- 항목이에요.`),
-      ],
-      [
-        "before the outer marker",
-        (b) => `${b}- 1. 첫째예요[1].`,
-        (b) => `${b}1. 첫째예요[1].`,
-        0,
-        (k) => number(k, "첫째예요"),
-      ],
+      ["between two bullets", (b) => `- ${b}- 항목이에요[1].`, "- 항목이에요[1].", 0, "항목이에요."],
+      ["before the outer marker", (b) => `${b}- 1. 첫째예요[1].`, "1. 첫째예요[1].", 0, "첫째예요."],
       [
         "between the markers, in a quote",
         (b) => `> - ${b}1. 첫째예요[1].`,
-        (b) => `${b}1. 첫째예요[1].`,
+        "1. 첫째예요[1].",
         0,
-        (k) => number(k, "첫째예요"),
+        "첫째예요.",
       ],
       [
         "between the inner number and its space",
         (b) => `- 1.${b} 첫째예요[1].`,
-        (b) => `1.${b} 첫째예요[1].`,
+        "1. 첫째예요[1].",
         0,
-        (k) => (k === 0 ? "첫째예요." : `1.${BOM.repeat(k)} 첫째예요.`),
+        "첫째예요.",
       ],
     ]);
   });
 
-  it("C9 · after a blank line an item joins the line before only if it is an item to the parser (one U+FEFF)", () => {
+  it("C9 · after a blank line, items begun with U+FEFF join the item before as without them", () => {
     for (const k of [0, 1, 2, 3]) {
       const b = BOM.repeat(k);
-      // One U+FEFF is the parser's byte order mark: the items join (one line apart), as without it. After a second
-      // the line is a paragraph — joined to it, an item numbered 2 would be its words; the blank line stays, and the
-      // item stays an item.
-      const join = k <= 1 ? "\n" : "\n\n";
-      let r = report(`${b}1. 첫째예요[1].\n\n2. 둘째예요[1].`);
-      expect(r.body, `${k}`).toBe(
-        `## 요약\n\n${b}1. 첫째예요[1].${join}2. 둘째예요[1].\n\n## 다음\n\n본문[1].`,
-      );
+      let r = same(`${b}1. 첫째예요[1].\n\n2. 둘째예요[1].`);
+      expect(r.body, `${k}`).toBe("## 요약\n\n1. 첫째예요[1].\n2. 둘째예요[1].\n\n## 다음\n\n본문[1].");
       expect(r.removed, `${k}`).toBe(0);
-      expect(r.preview, `${k}`).toEqual({
-        text: k <= 1 ? "첫째예요.\n둘째예요." : `${BOM.repeat(k - 1)}1. 첫째예요.\n둘째예요.`,
-        cut: false,
-      });
-      r = report(`${b}- 가[1].\n\n- 나[1].`);
-      expect(r.body, `${k}`).toBe(`## 요약\n\n${b}- 가[1].${join}- 나[1].\n\n## 다음\n\n본문[1].`);
+      expect(r.preview, `${k}`).toEqual({ text: "첫째예요.\n둘째예요.", cut: false });
+      r = same(`${b}- 가[1].\n\n${b}- 나[1].`);
+      expect(r.body, `${k}`).toBe("## 요약\n\n- 가[1].\n- 나[1].\n\n## 다음\n\n본문[1].");
       expect(r.removed, `${k}`).toBe(0);
-      expect(r.preview, `${k}`).toEqual({
-        text: k <= 1 ? "가.\n나." : `${BOM.repeat(k - 1)}- 가.\n나.`,
-        cut: false,
-      });
+      expect(r.preview, `${k}`).toEqual({ text: "가.\n나.", cut: false });
     }
   });
 
-  it("the body's first paragraph, before any heading, keeps its U+FEFF (the body is trimmed of spaces only)", () => {
-    const r = cleanReport(
-      `${BOM}앞 문단이에요[1].\n\n## 요약\n\n요약이에요[1].\n\n## 다음\n\n본문[1].`,
-      cites,
-    );
-    expect(r.body).toBe(`${BOM}앞 문단이에요[1].\n\n## 요약\n\n요약이에요[1].\n\n## 다음\n\n본문[1].`);
-    expect(r.removed).toBe(0);
+  it("the body's first paragraph, before any heading: its U+FEFF taken out too", () => {
+    const text = "앞 문단이에요[1].\n\n## 요약\n\n요약이에요[1].\n\n## 다음\n\n본문[1].";
+    expect(cleanReport(`${BOM}${text}`, cites)).toEqual({
+      body: text,
+      removed: 0,
+      numbering: [{ from: 1, to: 1 }],
+    });
   });
 });

@@ -709,28 +709,6 @@ export function inlineLeaves(text: string): InlineLeaf[] | undefined {
 }
 
 /**
- * The mark runs of every emphasis, strong and strikethrough of one block, at any depth (#370): `open` from where the
- * node begins to where its first child does, `close` from where its last child ends to where the node does — what
- * the parser reads as opening and closing, never guessed from the characters around a run.
- */
-export function emphasisRuns(text: string): { open: [number, number]; close: [number, number] }[] {
-  const out: { open: [number, number]; close: [number, number] }[] = [];
-  const walk = (n: Nodes) => {
-    if ((n.type === "emphasis" || n.type === "strong" || n.type === "delete") && n.children.length) {
-      const s = startOf(n);
-      const e = endOf(n);
-      const a = startOf(n.children[0] as Nodes);
-      const b = endOf(n.children[n.children.length - 1] as Nodes);
-      if (s !== undefined && e !== undefined && a !== undefined && b !== undefined)
-        out.push({ open: [s, a], close: [b, e] });
-    }
-    if ("children" in n) for (const c of n.children) walk(c as Nodes);
-  };
-  walk(parseBlock(text));
-  return out;
-}
-
-/**
  * Where the shown text is plain text (#211 review 3): the ranges of the parser's `text` nodes (per screen block, as
  * `citationUnits` parses them), outside every link, link reference, image and definition — so a `[n]` there is
  * written text, not a link's label or address, an autolink (`<https://…/[1]>`) or code.

@@ -1843,8 +1843,8 @@ export function pickNotes(s: JobState, max: number): ResearchNote[] {
  * The card message's preview is cut from it (`previewOf`).
  */
 export function summaryOf(body: string): string {
-  // The heading may keep a verified marker (`## 요약[1]`), and a U+FEFF of the writer's in its word or after it (#370).
-  const m = /(?:^|\n)##\s*요\uFEFF*약(?:\s*\[\d{1,3}\])*[ \t\uFEFF]*\n([\s\S]*?)(?=\n##\s|$)/.exec(body);
+  // The heading may keep a verified marker (`## 요약[1]`).
+  const m = /(?:^|\n)##\s*요약(?:\s*\[\d{1,3}\])*[ \t]*\n([\s\S]*?)(?=\n##\s|$)/.exec(body);
   if (!m) return "";
   const end = m.index + m[0].length;
   return plainText(body, end - m[1]!.length, end);
