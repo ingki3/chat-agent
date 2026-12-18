@@ -1,0 +1,174 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { EXTERNAL_KEY_NAMES } from "../../apps/server/src/external-keys.js";
+
+// #377: the CI rules (principles T4–T7, S3, S7) as the workflow and config files must keep them — read as text.
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
+const ci = read(".github/workflows/ci.yml");
+const cache = read(".github/workflows/cache.yml");
+const setup = read(".github/actions/setup/action.yml");
+
+/** A top-level job's block in ci.yml (from `  <id>:` to the next job). */
+function job(id: string) {
+  const start = ci.indexOf(`\n  ${id}:\n`);
+  expect(start, `job ${id}`).toBeGreaterThan(0);
+  const next = ci.slice(start + 1).search(/\n {2}[a-z0-9-]+:\n/);
+  return next < 0 ? ci.slice(start) : ci.slice(start, start + 1 + next);
+}
+
+describe("ci.yml (#377)", () => {
+  it("T4: runs on pull requests only — nothing after a merge into dev or main", () => {
+    const on = ci.slice(ci.indexOf("\non:\n"), ci.indexOf("\npermissions:"));
+    expect(on).toContain("pull_request:");
+    expect(on).not.toMatch(/push|schedule|workflow_dispatch/);
+  });
+
+  it("C12: the required checks keep their names — lint, typecheck, test, build, e2e as job ids without a display name", () => {
+    for (const id of ["lint", "typecheck", "test", "build", "e2e"])
+      expect(job(id)).not.toMatch(/^ {4}name:/m);
+  });
+
+  it("C12: no write permission anywhere; reading the runs is limited to the two jobs that read records", () => {
+    for (const text of [ci, cache, setup]) expect(text).not.toMatch(/:\s*write\b/);
+    expect(ci.match(/actions: read/g)).toHaveLength(2);
+    expect(job("changes")).toContain("actions: read");
+    expect(job("summary")).toContain("actions: read");
+  });
+
+  it("S7: every action is local or pinned to a full commit SHA", () => {
+    for (const text of [ci, cache, setup])
+      for (const [, ref] of text.matchAll(/uses:\s*(\S+)/g))
+        expect(ref).toMatch(/^(\.\/\.github\/actions\/[a-z-]+|[\w.-]+\/[\w.-]+@[0-9a-f]{40})$/);
+  });
+
+  it("C10: one build per run, in the build job; the e2e shards download it and check its run and commit", () => {
+    expect(ci.match(/pnpm build/g)).toHaveLength(1);
+    expect(job("build")).toContain("pnpm build");
+    expect(job("build")).toMatch(/retention-days: 30/);
+    const e2e = job("e2e-shard");
+    expect(e2e).toContain("needs: [changes, build]");
+    expect(e2e).toContain("name: e2e-build");
+    expect(e2e).toContain('grep -qx "run=$GITHUB_RUN_ID" build-info.txt');
+    expect(e2e).toContain('grep -qx "sha=$(git rev-parse HEAD)" build-info.txt');
+  });
+
+  it("C10/T6: the untagged vitest shards leave the export tests out by path; only the tagged shard installs the shell", () => {
+    const shard = job("test-shard");
+    const rows = shard.match(/args: "--shard=\d\/\d[^"]*"/g) ?? [];
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) {
+      expect(row).toContain("--tags-filter '!slow && !browser'");
+      expect(row).toContain("--exclude apps/server/test/artifact-export.test.ts");
+    }
+    expect(shard).toContain("args: \"--tags-filter 'slow || browser'\"");
+    expect(ci.match(/browser: shell/g)).toHaveLength(1);
+  });
+
+  it("T6: the e2e shards of desktop and mobile leave the @slow tests out; the slow shards take only those", () => {
+    for (const row of job("e2e-shard").match(
+      /\{ id: "[^"]+", args: "--project=desktop --project=mobile[^"]*"/g,
+    ) ?? []) {
+      if (/id: "slow-/.test(row)) expect(row).toContain("--grep @slow");
+      else expect(row).toContain("--grep-invert @slow");
+    }
+  });
+
+  it("T4: the record of a passed tree is left only when every test and e2e shard passed", () => {
+    const summary = job("summary");
+    expect(
+      summary.match(/if: needs\.test-shard\.result == 'success' && needs\.e2e-shard\.result == 'success'/g),
+    ).toHaveLength(2);
+    expect(summary).toContain("name: ci-pass-${{ needs.changes.outputs.tree }}");
+    expect(summary).toContain("retention-days: 90");
+    expect(summary).toContain("if: ${{ !cancelled() }}");
+  });
+
+  it("S3: the synthetic keys come from EXTERNAL_KEY_NAMES, not a copy of them", () => {
+    for (const name of EXTERNAL_KEY_NAMES) expect(ci).not.toContain(`${name}:`);
+    expect(ci.match(/pnpm exec tsx scripts\/ci\/synthetic-keys\.ts >> "\$GITHUB_ENV"/g)).toHaveLength(2);
+    const tsx = path.join(root, "node_modules", ".bin", "tsx");
+    const out = execFileSync(tsx, [path.join(root, "scripts/ci/synthetic-keys.ts")], {
+      cwd: root,
+    }).toString();
+    expect(out.trim().split("\n")).toEqual(EXTERNAL_KEY_NAMES.map((n) => `${n}=synthetic-ci-not-a-key`));
+  });
+});
+
+describe("cache.yml (#377, guarantee ⑥)", () => {
+  it("warms the shared caches with the same setup as ci.yml and tests nothing", () => {
+    expect(cache).toContain("uses: ./.github/actions/setup");
+    expect(cache).not.toMatch(/pnpm (test|e2e|build)|vitest|playwright test/);
+    expect(cache).toMatch(/schedule:/);
+    expect(ci.match(/uses: \.\/\.github\/actions\/setup/g)?.length).toBeGreaterThan(0);
+  });
+});
+
+describe("the test configs (#377)", () => {
+  it("T7: no automatic retries — Playwright and Vitest, and no test file turns them on", () => {
+    expect(read("playwright.config.ts")).toMatch(/\n {2}retries: 0,\n/);
+    expect(read("vitest.config.ts")).toMatch(/\n {4}retry: 0,\n/);
+    const files = execFileSync(
+      "git",
+      ["ls-files", "e2e", ":(glob)apps/*/test/**", ":(glob)packages/*/test/**", "scripts/test"],
+      { cwd: root },
+    )
+      .toString()
+      .split("\n")
+      .filter((f) => /\.(ts|tsx|mjs|js)$/.test(f));
+    expect(files.length).toBeGreaterThan(100);
+    // The runners' own switches: Playwright's `describe.configure({ retries })` and a Vitest test's or suite's options
+    // `{ retry }` — not an app's own retries under test (a query client's `retry`, an SSE body's "retry: 100").
+    const playwright = /configure\(\s*\{[^}]*\bretries\s*:\s*[1-9]/;
+    const vitest =
+      /\b(?:it|test|describe)(?:\.\w+)*\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`)\s*,\s*\{[^}]*\bretry\s*:\s*[1-9]/;
+    const turnsOn = files.filter((f) => playwright.test(read(f)) || vitest.test(read(f)));
+    expect(turnsOn).toEqual([]);
+  });
+
+  it("T6: the seven tests over 20 s carry the tag `slow` with a time limit of their own; the export tests `browser`", () => {
+    const slow: [string, string][] = [
+      [
+        "packages/shared/test/redact.test.ts",
+        "runs in linear time: 1 MB of adversarial input per pattern stays fast",
+      ],
+      [
+        "packages/shared/test/redact.test.ts",
+        "runs in linear time on quoted JSON-looking strings nested 0–4 levels deep (review #78)",
+      ],
+      [
+        "apps/server/test/known-secrets-incremental.test.ts",
+        "boundary fuzz: transform-sensitive characters at the end of a text and at the start of what follows",
+      ],
+      [
+        "apps/server/test/known-secrets-incremental.test.ts",
+        "text between every tool call: still about 4× for 4× the calls (the joined text is scanned where it grew)",
+      ],
+      [
+        "apps/server/test/known-secrets-incremental.test.ts",
+        "200 tool calls scan about 4× what 50 do (it was about 16×: every save rescanned every part)",
+      ],
+      [
+        "scripts/test/release.test.ts",
+        "switches back to the previous release when the new one fails health or serves stale assets",
+      ],
+      [
+        "apps/server/test/citation-runs.test.ts",
+        "Claude Code and Codex: real cite calls through our MCP server, the same note for each scenario",
+      ],
+    ];
+    for (const [file, title] of slow)
+      expect(read(file)).toMatch(
+        new RegExp(
+          `it\\(\\s*${JSON.stringify(title).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*\\{ tags: \\["slow"\\], timeout: [\\d_]+ \\}`,
+        ),
+      );
+    expect(read("apps/server/test/artifact-export.test.ts").split("\n")[0]).toBe("// @module-tag browser");
+    const config = read("vitest.config.ts");
+    expect(config).toContain('name: "slow"');
+    expect(config).toContain('name: "browser"');
+  });
+});

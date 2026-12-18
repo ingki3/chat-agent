@@ -1,3 +1,6 @@
+// @module-tag browser
+// Every test here carries the tag `browser` (#377): in CI they run in the tagged shard, which alone installs the real
+// Chrome Headless Shell — the other shards leave this file out by path, so it never loads there (see the CI check below).
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import dgram from "node:dgram";
