@@ -1,0 +1,64 @@
+{
+  "tool": "us_quote",
+  "input": {
+    "symbol": "AAPL"
+  },
+  "now": "2026-11-30T11:00:00-05:00",
+  "synthetic": true,
+  "note": "SYNTHETIC — hand-made in the shape of the live API for #363: Monday after the Thanksgiving early close (2026-11-27 13:00 ET); replace with a recording: docs/ops.md §19.5",
+  "exchanges": [
+    {
+      "url": "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=5d&interval=1d&includePrePost=false",
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "chart": {
+          "result": [
+            {
+              "meta": {
+                "currency": "USD",
+                "symbol": "AAPL",
+                "exchangeName": "NMS",
+                "fullExchangeName": "NasdaqGS",
+                "instrumentType": "EQUITY",
+                "regularMarketTime": 1796054340,
+                "gmtoffset": -18000,
+                "timezone": "EST",
+                "exchangeTimezoneName": "America/New_York",
+                "regularMarketPrice": 353.4,
+                "fiftyTwoWeekHigh": 355.38,
+                "fiftyTwoWeekLow": 243.42,
+                "regularMarketDayHigh": 354.0,
+                "regularMarketDayLow": 351.9,
+                "regularMarketVolume": 18000000,
+                "chartPreviousClose": 331.9,
+                "dataGranularity": "1d",
+                "range": "5d",
+                "longName": "Apple Inc.",
+                "shortName": "Apple Inc."
+              },
+              "timestamp": [1795444200, 1795530600, 1795617000, 1795789800, 1796049000],
+              "indicators": {
+                "quote": [
+                  {
+                    "open": [345.9, 347.3, 349.6, 350.5, 352.3],
+                    "high": [348.2, 350.4, 351.0, 352.6, 354.0],
+                    "low": [345.1, 346.8, 349.0, 350.1, 351.9],
+                    "close": [347.0, 349.5, 350.25, 352.1, 353.4],
+                    "volume": [39000000, 40500000, 41200000, 21000000, 18000000]
+                  }
+                ],
+                "adjclose": [
+                  {
+                    "adjclose": [347.0, 349.5, 350.25, 352.1, 353.4]
+                  }
+                ]
+              }
+            }
+          ],
+          "error": null
+        }
+      }
+    }
+  ]
+}

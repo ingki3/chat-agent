@@ -1,7 +1,9 @@
 import { frameExternal, isoInstant, isSourceDate, isSourceTime } from "@agentlee/shared";
 import type { RawResponse, RawStep } from "../web/service.js";
 import {
+  closeInstant,
   FX_TIME_ZONE,
+  isTradingDay,
   latestTradingDay,
   localDate,
   previousTradingDay,
@@ -345,20 +347,56 @@ function chartOf(r: RawResponse | undefined): { ok: true; c: Chart } | { ok: fal
   };
 }
 
-/** The close before the session `day` (from the daily bars), or the chart's previous close. */
-function previousClose(c: Chart, day: string | undefined): number | null {
+/**
+ * The close before the session `day` (from the daily bars), or the chart's previous close — with the time of the bar
+ * it is from (#363): undefined when that bar has no valid time, or the value is the chart's field (or none).
+ */
+function previousClose(c: Chart, day: string | undefined): { value: number | null; t: number | undefined } {
   for (let i = c.timestamps.length - 1; i >= 0; i--) {
     const close = num(c.quote.close[i]);
     if (close === null) continue;
     if (day === undefined) {
-      if (i < c.timestamps.length - 1) return close;
+      if (i < c.timestamps.length - 1) return { value: close, t: c.timestamps[i] };
       continue;
     }
     // A bar without a valid time has no day to compare (#310 review).
     const t = c.timestamps[i];
-    if (t !== undefined && localDate(t, SESSIONS.US.timeZone) < day) return close;
+    if (t !== undefined && localDate(t, SESSIONS.US.timeZone) < day) return { value: close, t };
   }
-  return num(c.meta.previousClose) ?? num(c.meta.chartPreviousClose);
+  return { value: num(c.meta.previousClose) ?? num(c.meta.chartPreviousClose), t: undefined };
+}
+
+/**
+ * The US trading day of a daily bar that is over at `now` (#363): the bar's New York date when that is a trading day
+ * and its session's close (16:00, or the early close) has passed — else undefined: no close to stamp on that day.
+ */
+function usClosedDay(t: number | undefined, now: number): string | undefined {
+  if (t === undefined) return undefined;
+  const day = localDate(t, SESSIONS.US.timeZone);
+  return isTradingDay("US", day) && closeInstant("US", day) <= now ? day : undefined;
+}
+
+/**
+ * The previous close of a US quote or index (#363): stamped as the close of the day its value is from — the bar's
+ * trading day at that day's close (`dayStamp`, as the history's past rows), never with the latest value's time. When
+ * that day can't be told — the chart's previous-close field, a bar without a valid time, a date that is no trading day
+ * or whose session is not over, a value that is no finite number — the value has no as-of (`finance_meta_missing`):
+ * the exchange rate's `previous` rule (#324, `fxPrevious`).
+ */
+function usPreviousClose(
+  c: Chart,
+  ctx: FinanceCtx,
+  day: string | undefined,
+): { value: number | null; stamp: Stamp } {
+  const p = previousClose(c, day);
+  const closed = p.value !== null && Number.isFinite(p.value) ? usClosedDay(p.t, ctx.now) : undefined;
+  return {
+    value: p.value,
+    stamp:
+      closed === undefined
+        ? marketStamp({ market: "US", t: undefined, now: ctx.now, source: YAHOO })
+        : dayStamp({ market: "US", day: closed, now: ctx.now, source: YAHOO }),
+  };
 }
 
 /**
@@ -384,9 +422,10 @@ function quoteData(c: Chart, ctx: FinanceCtx, unit: string, symbol: string) {
   const m = c.meta;
   const stamp = chartTradeStamp(c, ctx);
   const price = num(m.regularMarketPrice);
-  const prev = previousClose(c, stamp.tradingDay);
-  const change = price !== null && prev !== null ? round(price - prev) : null;
-  const pct = change !== null && prev ? round((change / prev) * 100, 3) : num(m.regularMarketChangePercent);
+  const prev = usPreviousClose(c, ctx, stamp.tradingDay);
+  const change = price !== null && prev.value !== null ? round(price - prev.value) : null;
+  const pct =
+    change !== null && prev.value ? round((change / prev.value) * 100, 3) : num(m.regularMarketChangePercent);
   return {
     market: "US",
     symbol: txt(m.symbol, 12) ?? symbol,
@@ -394,7 +433,7 @@ function quoteData(c: Chart, ctx: FinanceCtx, unit: string, symbol: string) {
     exchange: txt(m.fullExchangeName, 30) ?? txt(m.exchangeName, 30) ?? null,
     currency: txt(m.currency, 6) ?? null,
     price: val(price, stamp, unit),
-    previousClose: val(prev, stamp, unit),
+    previousClose: val(prev.value, prev.stamp, unit),
     change: val(change, stamp, unit),
     changePercent: val(pct, stamp, "%"),
     dayHigh: val(num(m.regularMarketDayHigh), stamp, unit),
