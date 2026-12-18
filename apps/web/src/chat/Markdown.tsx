@@ -19,7 +19,7 @@ import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
 import type { CalloutType, TextRange } from "@agentlee/shared";
-import { CITATION_MISSING_MARK, figureNumber, isVisualLang } from "@agentlee/shared";
+import { CITATION_MISSING_MARK, figureNumber, isVisualLang, keepSourcePositions } from "@agentlee/shared";
 import { AnswerFigures, FigurePending, WebFigure } from "./WebFigure.js";
 import { remarkCallouts } from "./visual/callout.js";
 import { Callout, CalloutTitle, VisualFence } from "./visual/VisualBlock.js";
@@ -437,7 +437,18 @@ const components: Components = {
   },
 };
 
+/**
+ * remark plugin (#370): a block that begins with U+FEFF — which the parser skips as a byte order mark — keeps its
+ * source's positions, by the rule the server's citation check uses (`keepSourcePositions`): its chips, marked
+ * paragraphs, code blocks and callouts are found where they are written. First, before anything reads a position.
+ */
+function remarkSourcePositions() {
+  return (tree: Parameters<typeof keepSourcePositions>[0], file: { value?: unknown }) =>
+    keepSourcePositions(tree, typeof file.value === "string" ? file.value : "");
+}
+
 const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  remarkSourcePositions,
   remarkGfm,
   remarkMath,
   remarkHtmlAsText,

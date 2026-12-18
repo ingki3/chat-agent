@@ -53,9 +53,12 @@ export type CleanResult = {
   numbering: { from: number; to: number }[];
 };
 
-/** A line's list or quote marker and an item's leading bold label (`- **배경:** …`): kept with the line. */
+/**
+ * A line's list or quote marker and an item's leading bold label (`- **배경:** …`): kept with the line — and a U+FEFF
+ * that begins it (#370), as written, the marker read after it.
+ */
 const LINE_PREFIX =
-  /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(?:(?:\*\*|__)[^*_\n]{1,20}?[:：](?:\*\*|__)[ \t]*)?/u;
+  /^\uFEFF?[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(?:(?:\*\*|__)[^*_\n]{1,20}?[:：](?:\*\*|__)[ \t]*)?/u;
 
 /**
  * A heading's sentence that only names something (a label: "증가 원인", "전력 시장(공급과 수요)", "2026년 통계"): it does
@@ -279,7 +282,8 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     }
     if (at < to) write(to);
     if (cut) out = out.replace(/[ \t]+$/, "");
-    const text = out.trim();
+    // The #242 spaces only (#370): a U+FEFF at either end is the line's own.
+    const text = out.replace(SPACES_AT_ENDS, "");
     return text || undefined;
   };
   const blocks: Block[] = [];
@@ -317,7 +321,8 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
     // Body, lead-ins, disclaimers, list items, quotes: sentence by sentence, line by line — from the start of the unit's
     // line, so a quote's `>` (before the unit) stays with it.
     const begin = src.lastIndexOf("\n", u.start - 1) + 1;
-    const from = /^[ \t>]*$/.test(src.slice(begin, u.start)) ? begin : u.start;
+    // A U+FEFF the parser took for a byte order mark (#370) is the line's own too: before the unit, like a `>`.
+    const from = /^\uFEFF?[ \t>]*$/.test(src.slice(begin, u.start)) ? begin : u.start;
     const lines: string[] = [];
     let lineStart = from;
     for (const line of src.slice(from, u.end).split("\n")) {
@@ -330,7 +335,7 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
       blocks.push({
         text: lines.join("\n"),
         level: 0,
-        item: /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/.test(lines[0]!),
+        item: /^\uFEFF?[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/.test(lines[0]!),
       });
   }
   // The body is final first (empty sections gone); only then are its markers numbered — no number of a dropped heading.
@@ -338,7 +343,8 @@ export function cleanReport(text: string, cites: ReadonlyMap<number, ReportCitat
   const held = shown
     .map((b, i) => (i === 0 ? "" : b.item && shown[i - 1]!.item ? "\n" : "\n\n") + b.text)
     .join("")
-    .trim();
+    // Unicode `White_Space` only (#370): a U+FEFF that begins the body stays.
+    .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
   // One number per source (#233), in the order the sources first appear; a run of markers is written once each.
   const bySource = new Map<string, number>();
   const map = new Map<number, number>();
@@ -543,6 +549,8 @@ export function renderReport(r: ReportInput): string {
 const SPACES = /[^\P{White_Space}\r\n]+/gu;
 const SPACES_AT_END = /[^\P{White_Space}\r\n]+$/u;
 const SPACES_AT_ENDS = /^[^\P{White_Space}\r\n]+|[^\P{White_Space}\r\n]+$/gu;
+/** A character that shows: neither Unicode `White_Space` nor a format character (Cf). */
+const SHOWS = /[^\p{White_Space}\p{Cf}]/u;
 
 /**
  * Markdown as the plain text a reader sees (#242, the card's summary): the words the screen shows, piece by piece
@@ -570,12 +578,16 @@ export function plainText(markdown: string, from = 0, to = markdown.length): str
     at = b;
   }
   out += text.slice(at);
-  return out
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((l) => l.replace(SPACES_AT_ENDS, "").replace(SPACES, " "))
-    .filter(Boolean)
-    .join("\n");
+  return (
+    out
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((l) => l.replace(SPACES_AT_ENDS, "").replace(SPACES, " "))
+      // A line with nothing that shows — spaces and format characters (Unicode Cf: U+FEFF, U+200B …) only — is left
+      // out and not counted (#370), whether the preview is cut or not.
+      .filter((l) => SHOWS.test(l))
+      .join("\n")
+  );
 }
 
 /**

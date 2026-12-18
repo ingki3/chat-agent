@@ -258,13 +258,42 @@ function isDisclaimer(t: string): boolean {
  * One markdown block as the chat screen's renderer parses it (#202, review 2차): the same parser family as
  * react-markdown with remark-gfm and remark-math (mdast-util-from-markdown + the GFM and math extensions, the same
  * locked versions) — so tables, lists, quotes, code, math and raw HTML are the blocks the user sees, with their
- * source positions (UTF-16 offsets of the block, CRLF included).
+ * source positions (UTF-16 offsets of the block, CRLF included) — as the block is written, a leading U+FEFF too
+ * (`keepSourcePositions`).
  */
-const parseBlock = (text: string) =>
-  fromMarkdown(text, {
+const parseBlock = (text: string) => {
+  const tree = fromMarkdown(text, {
     extensions: [gfm(), math()],
     mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown()],
   });
+  keepSourcePositions(tree, text);
+  return tree;
+};
+
+/**
+ * #370: the parser (micromark) takes a U+FEFF that begins the text it parses for a byte order mark and skips it, so
+ * every position it gives is one short of the text's own. Moved back here — only when the parse shows it (the text
+ * begins with U+FEFF and the tree ends one short of the text), never assumed — so a block that begins with one is
+ * placed as written. The U+FEFF itself stays in no node, as on the screen (which parses the same way and calls this
+ * too). One rule for every parse of a block: the citation check, the report cleanup, the preview and the screen.
+ */
+export function keepSourcePositions(tree: Nodes, text: string): void {
+  if (text.charCodeAt(0) !== 0xfeff || tree.position?.end.offset !== text.length - 1) return;
+  const moved = new Set<object>();
+  const move = (p: { line: number; column: number; offset?: number | undefined } | undefined) => {
+    // A point object a parse shares between two nodes is moved once.
+    if (!p || moved.has(p)) return;
+    moved.add(p);
+    if (p.offset !== undefined) p.offset += 1;
+    if (p.line === 1) p.column += 1;
+  };
+  const walk = (n: Nodes) => {
+    move(n.position?.start);
+    move(n.position?.end);
+    if ("children" in n) for (const c of n.children) walk(c as Nodes);
+  };
+  walk(tree);
+}
 
 const startOf = (n: Nodes) => n.position?.start.offset;
 const endOf = (n: Nodes) => n.position?.end.offset;

@@ -1,9 +1,9 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { citationMarkers, citationUnits } from "@agentlee/shared";
+import { citationMarkers, citationUnits, type MessagePart } from "@agentlee/shared";
 import Markdown from "../src/chat/Markdown.js";
-import { missingUnits } from "../../server/src/citations/checker.js";
+import { citationNote, missingUnits } from "../../server/src/citations/checker.js";
 import { CHAT_CITATION_CORPUS } from "../../server/test/fixtures/chat-citation-corpus.js";
 import { REPORT_SUMMARY_CASES } from "../../server/test/fixtures/report-summary-corpus.js";
 
@@ -45,5 +45,63 @@ const screen = (text: string) => {
 describe("the screen kept from before #370's change: the same, byte for byte (C7)", () => {
   it("chips and marked paragraphs of the chat corpus and the #242 summaries", () => {
     expect(ANSWERS.map((t) => compact(screen(t)))).toMatchSnapshot();
+  });
+});
+
+describe("#370: a chat answer whose block begins with a raw U+FEFF, on the screen (C8)", () => {
+  const BOM = "\uFEFF";
+  /** The answer with a verified source [1], as the server notes it and the screen draws it: chips and marks. */
+  const observed = (text: string) => {
+    const parts = [
+      { type: "tool_call", id: "t", name: "web_fetch", input: {} },
+      { type: "text", text },
+    ] as unknown as MessagePart[];
+    const note = citationNote("r", parts, {
+      forRun: () => [
+        {
+          id: "r1",
+          n: 1,
+          status: "verified",
+          sourceId: "s1",
+          snippet: "통계 보고서 수치",
+          source: {
+            id: "s1",
+            title: "분기 통계",
+            site: "통계",
+            url: "https://example.org/report",
+            publishedAt: null,
+          },
+        },
+      ],
+    } as never)!;
+    const html = renderToStaticMarkup(
+      createElement(Markdown, {
+        text,
+        visual: true,
+        cite: {
+          numbers: new Set(note.markers.map((m) => m.n)),
+          markers: note.markers,
+          missing: note.missing,
+          markId: "r",
+          render: () => createElement("sup", { "data-chip": "yes" }),
+        },
+      }),
+    );
+    return { chips: (html.match(/data-chip/g) ?? []).length, html };
+  };
+
+  it("①②③: a chip at every `[1]` (2, 1, 1), no `[1]` left as text, no paragraph marked, no U+FEFF shown", () => {
+    const cases: [string, number][] = [
+      [`앞이에요[1].\n\n${BOM}수입[1]`, 2],
+      [`${BOM}수입[1]`, 1],
+      [`${BOM}## 제목\n\n본문[1].`, 1],
+    ];
+    for (const [text, chips] of cases) {
+      const r = observed(text);
+      expect(r.chips, text).toBe(chips);
+      expect(r.html, text).not.toContain("[1]");
+      expect(r.html, text).not.toContain("cite-missing");
+      expect(r.html, text).not.toContain(BOM);
+    }
   });
 });
