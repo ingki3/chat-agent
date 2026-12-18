@@ -185,6 +185,8 @@ export type FileStoreOptions = {
   beforeCommit?: () => Promise<void>;
   /** Tests only (#372): a zip's store fails at this step — moving entry `index` in, or the commit. */
   zipFault?: (step: "move" | "commit", index: number) => void;
+  /** Tests only (#376): an upload's store (`add`) fails at this step — moving the file in, or inserting its row. */
+  uploadFault?: (step: "rename" | "insert") => void;
 };
 
 /**
@@ -202,6 +204,8 @@ export class FileStore {
   private readonly now: () => number;
   /** Called with every made file once its row is committed (`onGenerated`). */
   private generated: ((row: FileRow) => void) | undefined;
+  /** Upload ids being received now, by user (#376): a file's, a zip's or a big upload's — one upload at a time each. */
+  private readonly receiving = new Set<string>();
 
   constructor(
     private readonly db: Db,
@@ -488,6 +492,8 @@ export class FileStore {
     bytes: number;
     sha256: string;
     tmp: string;
+    /** Checked inside the lock right before the file is moved in: true — nothing is stored (`StoreLateError`). */
+    late?: () => boolean;
   }): Promise<FileRow> {
     await this.opts.beforeCommit?.();
     const row: FileRow = {
@@ -516,12 +522,16 @@ export class FileStore {
         fs.rmSync(input.tmp, { force: true });
         throw new UploadIdTakenError();
       }
+      // Its time ran out, or it ended, while it waited for the lock (#376 — a backup may hold it).
+      if (input.late?.()) throw new StoreLateError();
       const dir = this.storeDir(row.userId, row.conversationId, true);
       if (!dir) throw new StoreLinkError();
       const dest = path.join(dir, row.id);
+      this.opts.uploadFault?.("rename");
       fs.renameSync(input.tmp, dest);
       let added = false;
       try {
+        this.opts.uploadFault?.("insert");
         // The count check and the insert are one statement: concurrent uploads cannot both take the last place.
         added =
           this.db.$client
@@ -861,6 +871,23 @@ export class FileStore {
       .from(files)
       .where(and(eq(files.userId, userId), eq(files.uploadId, uploadId)))
       .get();
+  }
+
+  /**
+   * Holds an upload id while its upload comes in (#376 review 1): a one-request upload, a zip and a big upload in
+   * pieces take it the same way, so two uploads of one id can never be under way together — whichever comes second is
+   * refused (`invalid_request`), in either order. False when it is held already. Released with `releaseUpload` when
+   * that upload ends, however it ends; a stored one is then known by its row (`uploadTaken`).
+   */
+  reserveUpload(userId: string, uploadId: string): boolean {
+    const key = `${userId}:${uploadId}`;
+    if (this.receiving.has(key)) return false;
+    this.receiving.add(key);
+    return true;
+  }
+
+  releaseUpload(userId: string, uploadId: string): void {
+    this.receiving.delete(`${userId}:${uploadId}`);
   }
 
   /** Removes cancels older than `CANCEL_TTL_MS` (start-up and a timer, not only when someone cancels). */

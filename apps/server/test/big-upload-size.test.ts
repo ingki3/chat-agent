@@ -131,24 +131,34 @@ describe.skipIf(process.env.BIG_UPLOAD_SIZE !== "1")("big uploads at their real 
     { timeout: 180_000 },
     async () => {
       const srv = await server();
+      // Each probe has its time on a 100 ms grid from the first; its delay is measured from that time — so a stalled
+      // event loop (the probe's timer firing late) counts as well as a slow answer (review 1). A probe whose time has
+      // passed while the one before it was answered goes at once, from its own time.
       let slowest = 0;
       let asked = 0;
       let polling = true;
       const poll = (async () => {
-        while (polling) {
-          const t0 = performance.now();
+        const first = performance.now();
+        for (let k = 0; polling; k++) {
+          const due = first + k * 100;
+          const wait = due - performance.now();
+          if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+          if (!polling) break;
           const h = await srv.app.inject({ method: "GET", url: "/api/health", headers: LOCAL });
           expect(h.statusCode).toBe(200);
-          slowest = Math.max(slowest, performance.now() - t0);
+          slowest = Math.max(slowest, performance.now() - due);
           asked++;
-          await new Promise((r) => setTimeout(r, 100));
+          // Times already past are skipped (one probe per 100 ms, never a burst after a stall).
+          k = Math.max(k, Math.floor((performance.now() - first) / 100));
         }
       })();
       const { done } = await sendBig(srv);
       polling = false;
       await poll;
       expect(done.statusCode, done.body).toBe(201);
-      console.log(`big-upload-size: slowest other request ${Math.round(slowest)} ms of ${asked}`);
+      console.log(
+        `big-upload-size: slowest other request ${Math.round(slowest)} ms after its time, of ${asked}`,
+      );
       expect(asked).toBeGreaterThan(0);
       expect(slowest).toBeLessThan(1000);
     },

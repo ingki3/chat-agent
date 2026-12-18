@@ -236,8 +236,9 @@ type Refusal = FileError | "invalid_request";
 /**
  * The checks every upload makes before its body (#22; a zip's, #372; a big upload's start, #376 — one set, D1): the
  * upload id, a cancel already on record (resolved: the upload it was for has come), the format the route takes, the
- * declared size against `max`, a free place (the store checks it again). `held`: the upload id is an unfinished big
- * upload's (#376) — one upload id is one upload, as `uploadTaken` says of stored ones. Undefined when it may come in.
+ * declared size against `max`, a free place (the store checks it again). Undefined when it may come in. (An upload id
+ * being received by another upload — a file, a zip, a big upload — is refused when the upload takes it:
+ * `FileStore.reserveUpload`, #376.)
  */
 export function uploadPrecheck(
   store: FileStore,
@@ -249,13 +250,11 @@ export function uploadPrecheck(
     declared: number | undefined;
     accepts: (name: string) => boolean;
     max: number;
-    held?: (userId: string, uploadId: string) => boolean;
   },
 ): Refusal | undefined {
   if (!UPLOAD_ID.test(i.uploadId)) return "invalid_request";
   // Cancelled before it was even sent: nothing is read, and the cancel is resolved.
   if (store.takeCancel(i.userId, i.uploadId)) return "upload_cancelled";
-  if (i.held?.(i.userId, i.uploadId)) return "invalid_request";
   if (!i.accepts(i.name)) return "file_type_unsupported";
   if (i.declared !== undefined && Number.isFinite(i.declared) && i.declared > i.max) return "file_too_large";
   // Early answer for the common case; the store checks again (concurrent uploads).
@@ -408,11 +407,13 @@ export function registerFileRoutes(
       declared: Number(req.headers["content-length"] ?? NaN),
       accepts: o.accepts,
       max: FILE_LIMITS.bytes,
-      held: (u, id) => bigs?.holds(u, id) ?? false,
     });
     if (refusal) return o.refuse(refusal, true);
     const body = req.body as Readable | undefined;
     if (!body || typeof body.on !== "function") return o.refuse("file_empty", false);
+    // One upload id, one upload at a time (#376 review 1): a file, a zip or a big upload being received with it
+    // already — whichever came first — refuses this one; held until this request ends.
+    if (!store.reserveUpload(userId, uploadId)) return o.refuse("invalid_request", true);
 
     const tmp = store.tempFile();
     try {
@@ -424,6 +425,7 @@ export function registerFileRoutes(
       return await o.taken({ userId, conversationId, uploadId, name, tmp, ...got });
     } finally {
       fs.rmSync(tmp, { force: true });
+      store.releaseUpload(userId, uploadId);
     }
   };
 
@@ -789,9 +791,10 @@ export function registerFileRoutes(
     { config: { noResource: "the caller's own upload id, looked up among the caller's files only" } },
     async (req, reply) => {
       if (!UPLOAD_ID.test(req.params.uploadId)) return fail(reply, "invalid_request");
-      const r = await store.cancelUpload(req.ctx.user!.id, req.params.uploadId);
-      // A big upload under way (#376): it stops at once and goes (its record stays for a late request of it).
+      // A big upload under way (#376): it stops and its pieces go at once — before the file-write lock below, which a
+      // backup may hold for a while. A finish of it waiting for that lock is settled by the record made below.
       bigs?.cancel(req.ctx.user!.id, req.params.uploadId);
+      const r = await store.cancelUpload(req.ctx.user!.id, req.params.uploadId);
       if (r === "attached") return fail(reply, "file_attached");
       if (r === "too_many") return fail(reply, "too_many_cancels");
       return reply.header("Cache-Control", "no-store").send({ ok: true });

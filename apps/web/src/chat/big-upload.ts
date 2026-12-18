@@ -90,13 +90,25 @@ type Job = BigEntry & {
 
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 
+/**
+ * A big upload's progress on its chip (#376 C7(a)): the share of the file the server holds, in whole percent, rounded
+ * down — multiplied before it is divided, so a share that is a whole percent is that percent (232 MB of 400 MB is 58,
+ * where 232 / 400 × 100 is 57.99… in floating point).
+ */
+export const progressOf = (received: number, bytes: number): number =>
+  bytes > 0 ? Math.floor((received * 100) / bytes) : 0;
+
 export class BigUploads {
   private readonly jobs = new Map<string, Job>();
   private readonly listeners = new Set<() => void>();
   private view: readonly BigEntry[] = [];
   private running = false;
   private closed = false;
-  private newChat: string | undefined;
+  /**
+   * The new-chat screen's conversation and its big uploads that are under way or whose file is still unsent there
+   * (plan v2 P8): the next new-chat screen goes on with that conversation only while one of them is left.
+   */
+  private newChat: { conversationId: string; uploads: Set<string> } | undefined;
   private wake: (() => void) | undefined;
   private leaving = false;
   private readonly deps: BigDeps;
@@ -133,7 +145,7 @@ export class BigUploads {
       (id) => {
         if (job.stopped || this.closed) return;
         job.conversationId = id;
-        if (job.fromNewChat) this.newChat = id;
+        if (job.fromNewChat) this.track(id, job.uploadId);
         this.changed();
       },
       // Its failure is the run's: said on its chip when its turn comes.
@@ -146,12 +158,21 @@ export class BigUploads {
 
   /** ✕ on its chip: nothing more of it is sent (the request under way is cut); the composer cancels it on the server. */
   cancel(uploadId: string): void {
+    this.untrack(uploadId);
     const job = this.jobs.get(uploadId);
     if (!job) return;
     job.stopped = true;
     job.abort?.abort();
     this.jobs.delete(uploadId);
     this.changed();
+  }
+
+  /**
+   * A finished big upload's file is no longer an unsent attachment of the new chat (its chip's ✕, or the latest list
+   * shows it sent — from another tab, say): no longer a reason for a new chat to go on with that conversation.
+   */
+  discard(uploadId: string): void {
+    this.untrack(uploadId);
   }
 
   /** A composer takes a finished (or failed) upload into its chips: it is no longer here. */
@@ -172,16 +193,20 @@ export class BigUploads {
   };
 
   /**
-   * The conversation a new-chat screen made for a big upload and that nothing was sent to yet: the next new-chat
-   * screen picks it up (its upload's chip, then its send — plan v2).
+   * The conversation a new-chat screen made for a big upload, while one of its big uploads there is under way or its
+   * file is still unsent (not removed, not failed, nothing sent to it): the next new-chat screen picks it up — its
+   * upload's chip, then its send (plan v2 P8). That screen still checks the conversation's list first (ChatPage).
    */
   newChatConversation(): string | undefined {
-    return this.newChat;
+    return this.newChat && this.newChat.uploads.size > 0 ? this.newChat.conversationId : undefined;
   }
 
   /** Something was sent to it (or it went): a new chat starts a conversation of its own again. */
   forgetNewChat(conversationId?: string): void {
-    if (conversationId === undefined || this.newChat === conversationId) this.newChat = undefined;
+    if (!this.newChat || (conversationId !== undefined && this.newChat.conversationId !== conversationId))
+      return;
+    this.newChat = undefined;
+    this.changed();
   }
 
   /** Open again after a `close` (React's StrictMode runs an effect's cleanup once before running it again). */
@@ -195,6 +220,7 @@ export class BigUploads {
   /** Signed out or another account: everything stops (their pieces go on the server after their time). */
   close(): void {
     this.closed = true;
+    this.newChat = undefined;
     for (const job of this.jobs.values()) {
       job.stopped = true;
       job.abort?.abort();
@@ -207,6 +233,16 @@ export class BigUploads {
   }
 
   // ---- inside ----
+
+  private track(conversationId: string, uploadId: string): void {
+    if (!this.newChat || this.newChat.conversationId !== conversationId)
+      this.newChat = { conversationId, uploads: new Set() };
+    this.newChat.uploads.add(uploadId);
+  }
+
+  private untrack(uploadId: string): void {
+    if (this.newChat?.uploads.delete(uploadId)) this.changed();
+  }
 
   private readonly onOnline = () => this.wake?.();
   /** Offline: the request under way is cut at once — a break, sent again once online. */
@@ -307,6 +343,8 @@ export class BigUploads {
       job.state = "failed";
       job.waiting = false;
       job.error = this.failure(job, e);
+      // Nothing of it was stored: no reason for a new chat to go on with its conversation.
+      this.newChat?.uploads.delete(job.uploadId);
       this.changed();
     } finally {
       job.abort = undefined;

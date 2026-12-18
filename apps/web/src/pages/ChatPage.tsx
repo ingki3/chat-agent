@@ -907,21 +907,53 @@ export function NewChatPage() {
    */
   const outbox = useOutbox();
   const big = useBigUploads();
-  // A big upload started on a new-chat screen and not sent anywhere yet (#376 plan v2): this screen goes on with its
-  // conversation — its chips come back here and a send goes there (unless it was deleted meanwhile).
-  const [adopted] = useState(() => {
+  // A big upload started on a new-chat screen whose file is under way or unsent there (#376 plan v2 P8 — the account's
+  // uploads keep that while one is left): this screen goes on with its conversation — its chips come back here and a
+  // send goes there. Only once its list shows nothing went to it (another tab may have sent it), and unless it was
+  // deleted meanwhile; else this screen starts a conversation of its own, as ever.
+  const [candidate] = useState(() => {
     const id = big?.newChatConversation();
     return id !== undefined && !outbox.isDeleted(id) ? id : undefined;
   });
-  const adoptedFiles = useQuery({
-    queryKey: ["files", adopted],
-    queryFn: () => filesApi.list(adopted!),
-    enabled: adopted !== undefined,
+  const candidateFiles = useQuery({
+    queryKey: ["files", candidate],
+    queryFn: () => filesApi.list(candidate!),
+    enabled: candidate !== undefined,
   });
-  const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(
-    adopted !== undefined ? Promise.resolve({ id: adopted, with: null }) : null,
+  const adoption = useRef<Promise<string | undefined> | null>(null);
+  const adopt = useCallback(
+    () =>
+      (adoption.current ??=
+        candidate === undefined
+          ? Promise.resolve(undefined)
+          : qc.fetchQuery({ queryKey: ["files", candidate], queryFn: () => filesApi.list(candidate) }).then(
+              (list) => (list.some((f) => f.messageId !== null) ? undefined : candidate),
+              () => undefined,
+            )),
+    [candidate, qc],
   );
+  /** The conversation this screen goes on with, once decided (its chips are shown then). */
+  const [adopted, setAdopted] = useState<string | undefined>();
+  useEffect(() => {
+    if (candidate === undefined) return;
+    let on = true;
+    void adopt().then((id) => {
+      // Something went to it meanwhile: no new chat goes on with it any more.
+      if (id === undefined) big?.forgetNewChat(candidate);
+      if (on) setAdopted(id);
+    });
+    return () => {
+      on = false;
+    };
+  }, [adopt, big, candidate]);
+  const created = useRef<Promise<{ id: string; with: ChatSettings | null }> | null>(null);
   const make = useCallback(async () => {
+    // Going on with a new chat's conversation of a big upload (#376): decided by its list first.
+    if (!created.current && candidate !== undefined) {
+      const id = await adopt();
+      if (id !== undefined && !created.current && !outbox.isDeleted(id))
+        created.current = Promise.resolve({ id, with: null });
+    }
     // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made, never
     // a move to (or a send into) the deleted one (r14).
     const before = created.current;
@@ -949,7 +981,7 @@ export function NewChatPage() {
       created.current = p;
     }
     return created.current;
-  }, [choice, qc, outbox]);
+  }, [adopt, candidate, choice, qc, outbox]);
   const conversation = useCallback(async () => (await make()).id, [make]);
   // #308: Enter shows the first message here at once (this screen instance's entries: `draft`) while its
   // conversation is made (and its settings changed). As soon as the conversation exists the message belongs to it
@@ -1127,7 +1159,7 @@ export function NewChatPage() {
         autoFocus
         chip={<RuntimeChip settings={shown} options={usable.data} onChange={change} />}
         conversation={conversation}
-        existingFiles={adoptedFiles.data ?? NO_FILES}
+        existingFiles={adopted !== undefined ? (candidateFiles.data ?? NO_FILES) : NO_FILES}
         bigConversation={adopted}
         fromNewChat
         research={{

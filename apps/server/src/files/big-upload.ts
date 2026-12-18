@@ -2,10 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import type { FileHandle } from "node:fs/promises";
 import {
   BIG_FILE_KINDS,
   FILE_LIMITS,
   fileKindOf,
+  isBigUpload,
   type BigUploadError,
   type BigUploadState,
   type FileError,
@@ -15,7 +17,7 @@ import { freeBytes as volumeFree } from "../audio/service.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { contentMatches } from "./detect.js";
 import { receive, storeRefusal, uploadPrecheck } from "./routes.js";
-import { UPLOAD_ID, type FileRow, type FileStore } from "./store.js";
+import { StoreLateError, UPLOAD_ID, type FileRow, type FileStore } from "./store.js";
 
 /**
  * Big audio and video uploads (#376, spec v2): a file of up to `FILE_LIMITS.bigBytes` sent in pieces of
@@ -31,13 +33,18 @@ import { UPLOAD_ID, type FileRow, type FileStore } from "./store.js";
  *   and stores it through `FileStore.add` — the cancel on record, the upload id, the conversation's places, the name's
  *   cleaning and masking, the file-write lock: all as for an upload. Asked again (its answer lost on the way), it
  *   answers with the file stored.
- * - One request of an upload at a time (`turn`); a cancel (`DELETE /api/uploads/:id` → `cancel`) is marked at once and
- *   ends the piece being received (its receive stops), then removes everything — never consuming the cancel's
- *   record: a late request of that upload still finds it (`FileStore.add`, a late start).
- * - Room: every unfinished upload holds its declared size and one piece (the one it may be receiving) of
- *   `totalBytes`, taken at its start and looked at again before every piece, with the data volume's free space.
- * - An upload is removed an hour after its last piece or 6 hours after its start (Q3 A) — looked at on every request,
- *   and every `sweepMs` for one nothing comes for.
+ * - One request of an upload at a time (`turn`). An upload ends in one place (`endNow`) and at once, whatever ends it —
+ *   stored, refused, cancelled (`DELETE /api/uploads/:id` → `cancel`, before that route waits for the file-write
+ *   lock), past its time, its conversation deleted: out of the map, its file gone, its upload id free, its one log
+ *   line. A request of it under way finds that after each step it waited for (a piece being received is stopped) and
+ *   answers how it ended; so does a late request (`ended`, kept for `maxAgeMs`) — never with a second log line. The
+ *   cancel's record is never consumed here: a late start of it resolves it, a finish waiting for the lock meets it in
+ *   `FileStore.add`.
+ * - Room: every unfinished upload holds its declared size and one piece of `totalBytes` from its start; every piece
+ *   needs the data volume's free space over the margin for itself and the pieces being received with it.
+ * - An upload ends an hour after its last piece or 6 hours after its start (Q3 A) — looked at on every request, when a
+ *   piece has come in, right before the file is stored (and inside the lock), and every `sweepMs` (which also stops a
+ *   piece still coming in).
  * - Logs: `file.uploaded` once per upload — its fixed code, duration and ids (never a name, a size or a piece count);
  *   `file.upload_expired` and `file.upload_dropped` with a count only.
  */
@@ -115,13 +122,16 @@ type Session = {
   lastAt: number;
   /** The upload's requests, one after the other. */
   turn: Promise<void>;
-  busy: boolean;
-  cancelled: boolean;
-  /** Stops the piece being received: a cancel ends its receive at once (the answer still goes out). */
+  /** Stops the piece being received: whatever ends the upload ends its receive at once (the answer still goes out). */
   stop?: AbortController | undefined;
-  /** How it ended (it is out of the map then): the answer a late request of it gets. */
+  /** How it ended (it is out of the map then): the answer a request of it still under way gets. */
   ended?: BigRefusal | "file_ok";
 };
+
+/** An upload that ended here: how, when, in which conversation — a late request of it is answered so. */
+type Ended = { how: BigRefusal | "file_ok"; at: number; conversationId: string };
+/** Ended uploads remembered at most (oldest first out); each is kept `maxAgeMs` anyway. */
+const ENDED_KEPT = 10_000;
 
 export type BigUploadsOptions = {
   store: FileStore;
@@ -133,8 +143,16 @@ export type BigUploadsOptions = {
   now?: () => number;
   /** The data volume's free bytes (tests). */
   freeBytes?: (dataDir: string) => number;
-  /** Tests only: a failure at this step — writing a piece in place, or right before the file is stored. */
-  fault?: (step: "write" | "store") => void;
+  /** Tests only: a failure at this step — writing a piece in place, the finish's fsync, right before the file is stored. */
+  fault?: (step: "write" | "fsync" | "store") => void;
+  /** Tests only: one write of a piece's bytes into the upload's file (it may write fewer than asked — a short write). */
+  writeAt?: (
+    fh: FileHandle,
+    buf: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ) => Promise<number>;
 };
 
 const keyOf = (userId: string, uploadId: string) => `${userId}:${uploadId}`;
@@ -144,7 +162,11 @@ export class BigUploads {
   readonly boot = crypto.randomUUID();
   readonly limits: BigUploadLimits;
   private readonly sessions = new Map<string, Session>();
+  private readonly ended = new Map<string, Ended>();
+  /** Pieces being received now (all uploads): each needs room on the data volume. */
+  private receiving = 0;
   private readonly now: () => number;
+  private readonly writeAt: NonNullable<BigUploadsOptions["writeAt"]>;
   private timer: NodeJS.Timeout | undefined;
 
   constructor(private readonly o: BigUploadsOptions) {
@@ -156,9 +178,13 @@ export class BigUploads {
       ...o.limits,
     };
     this.now = o.now ?? Date.now;
+    this.writeAt =
+      o.writeAt ??
+      (async (fh, buf, offset, length, position) =>
+        (await fh.write(buf, offset, length, position)).bytesWritten);
   }
 
-  /** Starts the look for uploads nothing comes for (every `sweepMs`). */
+  /** Starts the look for uploads past their time (every `sweepMs`). */
   open(): void {
     if (this.timer) return;
     this.timer = setInterval(() => this.sweep(), this.limits.sweepMs);
@@ -175,11 +201,6 @@ export class BigUploads {
     return kind !== undefined && BIG_FILE_KINDS.has(kind) ? this.limits.bigBytes : this.limits.smallBytes;
   }
 
-  /** Whether this upload id is one of this user's unfinished uploads (one upload id is one upload). */
-  holds(userId: string, uploadId: string): boolean {
-    return this.sessions.has(keyOf(userId, uploadId));
-  }
-
   /** Unfinished uploads (tests). */
   get size(): number {
     return this.sessions.size;
@@ -187,9 +208,12 @@ export class BigUploads {
 
   /**
    * `POST /api/conversations/:id/uploads` `{ uploadId, name, bytes }`. The same start again (its answer lost) gets the
-   * upload as it stands (200); a new one is checked as an upload is (`uploadPrecheck`: the upload id, a cancel on
-   * record, a supported format, the size — 500 MB for audio and video, which alone go this way —, a free place) and
-   * then for room: three unfinished uploads a user, `totalBytes` for all, the data volume's free space (201).
+   * upload as it stands (200) — unless a cancel of it is on record (409) or its time ran out meanwhile (410). A start of
+   * an upload that ended here gets how it ended. A new one is checked as an upload is (`uploadPrecheck`: the upload id,
+   * a cancel on record, a supported format, the size — 500 MB for audio and video —, a free place), must be one that
+   * goes in pieces (`isBigUpload`: audio or video over the one-request limit), and then needs room — three unfinished
+   * uploads a user, `totalBytes` for all, the data volume's free space — and its upload id free of any other upload
+   * being received (201).
    */
   start(i: {
     userId: string;
@@ -198,21 +222,27 @@ export class BigUploads {
     name: string;
     bytes: number;
   }): BigOutcome<BigUploadState> {
+    const key = keyOf(i.userId, i.uploadId);
     const started = this.now();
     const refuse = (error: BigRefusal) => {
       this.logEnd(i, error, started);
       return this.refusal(error);
     };
-    const s = this.sessions.get(keyOf(i.userId, i.uploadId));
+    const s = this.sessions.get(key);
     if (s) {
       // Cancelled meanwhile (its record is resolved by this late start): it ends as a cancel does.
-      if (this.o.store.takeCancel(i.userId, i.uploadId)) {
-        this.cancel(i.userId, i.uploadId);
-        return this.refusal("upload_cancelled");
-      }
-      if (s.conversationId === i.conversationId && s.name === i.name && s.bytes === i.bytes)
-        return { ok: true, status: 200, body: this.stateOf(s) };
-      return this.refusal("invalid_request");
+      if (this.o.store.takeCancel(i.userId, i.uploadId)) return this.endWith(s, "upload_cancelled");
+      if (s.conversationId !== i.conversationId || s.name !== i.name || s.bytes !== i.bytes)
+        return this.refusal("invalid_request");
+      if (this.expired(s)) return this.endWith(s, "upload_expired");
+      return { ok: true, status: 200, body: this.stateOf(s) };
+    }
+    // A late start of an upload that ended here: how it ended (logged then, never again). A cancel of it on record is
+    // resolved now — this is the late request it waited for.
+    const gone = this.endedOf(key);
+    if (gone) {
+      if (gone.how === "upload_cancelled") this.o.store.takeCancel(i.userId, i.uploadId);
+      return this.refusal(gone.how === "file_ok" ? "invalid_request" : gone.how);
     }
     const kind = fileKindOf(i.name);
     const refusal = uploadPrecheck(this.o.store, {
@@ -227,20 +257,29 @@ export class BigUploads {
     if (refusal) return refuse(refusal);
     // One upload id is one upload (#372 review 1): a file or a zip that came with it already.
     if (this.o.store.uploadTaken(i.userId, i.uploadId)) return refuse("invalid_request");
-    // Only audio and video go in pieces (D3): any other file is one request (`/files`).
-    if (kind === undefined || !BIG_FILE_KINDS.has(kind)) return refuse("invalid_request");
     if (i.bytes === 0) return refuse("file_empty");
+    // Only audio and video over the one-request limit go in pieces (D3 — the page's own rule): any other file, and
+    // these up to that limit, is one request (`/files`).
+    if (kind === undefined || !isBigUpload(i.name, i.bytes, this.limits.smallBytes))
+      return refuse("invalid_request");
     let mine = 0;
     for (const x of this.sessions.values()) if (x.userId === i.userId) mine++;
     if (mine >= this.limits.perUser) return refuse("too_many_uploads");
     if (!this.room(i.bytes + this.limits.pieceBytes, i.bytes)) return refuse("upload_disk_full");
+    // A file, a zip or another big upload being received with this id: one upload at a time (#376 review 1).
+    if (!this.o.store.reserveUpload(i.userId, i.uploadId)) return refuse("invalid_request");
     const dir = this.o.store.paths.uploadsTmp;
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    // Its own name: one upload of one user has one file — no other session can hold it (checked just above), so one
-    // left over is stale.
     const tmp = path.join(dir, `${i.userId}.${i.uploadId}.big`);
-    fs.rmSync(tmp, { force: true });
-    fs.closeSync(fs.openSync(tmp, "wx", 0o600));
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      // Its own name: one upload of one user has one file — no other upload holds this id (reserved just above), so
+      // one left over is stale.
+      fs.rmSync(tmp, { force: true });
+      fs.closeSync(fs.openSync(tmp, "wx", 0o600));
+    } catch {
+      this.o.store.releaseUpload(i.userId, i.uploadId);
+      return refuse("upload_failed");
+    }
     const t = this.now();
     const session: Session = {
       userId: i.userId,
@@ -257,16 +296,14 @@ export class BigUploads {
       createdAt: t,
       lastAt: t,
       turn: Promise.resolve(),
-      busy: false,
-      cancelled: false,
     };
-    this.sessions.set(keyOf(i.userId, i.uploadId), session);
+    this.sessions.set(key, session);
     return { ok: true, status: 201, body: this.stateOf(session) };
   }
 
   /**
    * `PUT …/uploads/:uploadId/pieces/:seq` — piece `seq` (from 1) of `bytes` declared, `sha` its SHA-256. "aborted" when
-   * the body was cut off (nothing changes: the piece is sent again).
+   * the client cut the body off (nothing changes: the piece is sent again).
    */
   async piece(i: {
     userId: string;
@@ -278,7 +315,7 @@ export class BigUploads {
     body: Readable;
   }): Promise<BigOutcome<{ received: number }> | "aborted"> {
     const s = this.sessions.get(keyOf(i.userId, i.uploadId));
-    if (!s || s.conversationId !== i.conversationId) return this.notFound();
+    if (!s || s.conversationId !== i.conversationId) return this.late(i);
     return this.inTurn(s, async () => {
       const early = this.lookAgain(s);
       if (early) return early;
@@ -291,10 +328,10 @@ export class BigUploads {
       if (i.declared !== undefined && i.declared !== expected) return this.endWith(s, "upload_piece_size");
       const next = s.shas.length + 1;
       if (i.seq > next) return this.endWith(s, "upload_piece_order");
-      // Its room is held since the start; looked at again before every piece, with the volume's free space.
-      if (!this.room(0, 0)) return this.endWith(s, "upload_disk_full");
+      // Room on the data volume for this piece, with every piece being received now (looked at and counted at once).
+      if (!this.pieceRoom()) return this.endWith(s, "upload_disk_full");
       const tmp = this.o.store.tempFile();
-      s.busy = true;
+      this.receiving++;
       s.stop = new AbortController();
       try {
         let got;
@@ -304,11 +341,14 @@ export class BigUploads {
           // The disk refused the piece (a write, its fsync).
           return this.endWith(s, "upload_failed");
         }
-        if (s.cancelled) return this.endWith(s, "upload_cancelled");
+        // Ended while it came in (cancelled, past its time, its conversation deleted): its receive was stopped.
+        if (s.ended) return this.endedAnswer(s);
         if (got === "aborted") return "aborted";
         if (got === "too_large") return this.endWith(s, "file_too_large");
         if (got.bytes !== expected) return this.endWith(s, "upload_piece_size");
         if (got.sha256 !== i.sha) return this.endWith(s, "upload_piece_hash");
+        // In only after its time (a piece that came in across the hour): never taken (Q3 A).
+        if (this.expired(s)) return this.endWith(s, "upload_expired");
         if (i.seq < next) {
           // The same piece again (its answer lost): the same bytes change nothing; other bytes end the upload.
           if (s.shas[i.seq - 1] !== got.sha256) return this.endWith(s, "upload_piece_conflict");
@@ -320,20 +360,21 @@ export class BigUploads {
           buf = await fs.promises.readFile(tmp);
           const fh = await fs.promises.open(s.tmp, "r+");
           try {
-            await fh.write(buf, 0, buf.length, this.limits.pieceBytes * (i.seq - 1));
+            await this.writeAll(fh, buf, this.limits.pieceBytes * (i.seq - 1));
           } finally {
             await fh.close();
           }
         } catch {
-          return this.endWith(s, "upload_failed");
+          return s.ended ? this.endedAnswer(s) : this.endWith(s, "upload_failed");
         }
+        if (s.ended) return this.endedAnswer(s);
         s.hash.update(buf);
         s.shas.push(got.sha256);
         s.received += got.bytes;
         s.lastAt = this.now();
         return { ok: true, status: 200, body: { received: s.received } };
       } finally {
-        s.busy = false;
+        this.receiving--;
         s.stop = undefined;
         fs.rmSync(tmp, { force: true });
       }
@@ -341,8 +382,9 @@ export class BigUploads {
   }
 
   /**
-   * `POST …/uploads/:uploadId/finish` — the whole file checked and stored (201). Asked again after it was stored (its
-   * answer lost), the file stored with this upload id in this conversation (200).
+   * `POST …/uploads/:uploadId/finish` — the whole file checked and stored (201). Asked again — after it was stored, or
+   * while the first ask was storing it (its answer lost, or the page's deadline) — the file stored with this upload id
+   * in this conversation (200). Every piece must be in: a finish without them ends the upload (409).
    */
   async finish(i: {
     userId: string;
@@ -350,17 +392,15 @@ export class BigUploads {
     uploadId: string;
   }): Promise<BigOutcome<{ row: FileRow; again: boolean }>> {
     const s = this.sessions.get(keyOf(i.userId, i.uploadId));
-    if (!s || s.conversationId !== i.conversationId) {
-      const row = this.o.store.byUpload(i.userId, i.uploadId);
-      if (row && row.conversationId === i.conversationId)
-        return { ok: true, status: 200, body: { row, again: true } };
-      return this.notFound();
-    }
+    if (!s || s.conversationId !== i.conversationId) return this.stored(i) ?? this.late(i);
     return this.inTurn(s, async () => {
+      // A finish asked twice at once: the first one stored it.
+      if (s.ended === "file_ok") return this.stored(i) ?? this.notFound();
       const early = this.lookAgain(s);
       if (early) return early;
-      if (s.received < s.bytes) return this.refusal("upload_incomplete");
+      if (s.received < s.bytes) return this.endWith(s, "upload_incomplete");
       try {
+        this.o.fault?.("fsync");
         const fh = await fs.promises.open(s.tmp, "r+");
         try {
           await fh.sync();
@@ -368,9 +408,17 @@ export class BigUploads {
           await fh.close();
         }
       } catch {
+        return s.ended ? this.endedAnswer(s) : this.endWith(s, "upload_failed");
+      }
+      if (s.ended) return this.endedAnswer(s);
+      let matches: boolean;
+      try {
+        matches = contentMatches(s.tmp, s.kind);
+      } catch {
         return this.endWith(s, "upload_failed");
       }
-      if (!contentMatches(s.tmp, s.kind)) return this.endWith(s, "file_type_mismatch");
+      if (!matches) return this.endWith(s, "file_type_mismatch");
+      if (this.expired(s)) return this.endWith(s, "upload_expired");
       let row: FileRow;
       try {
         this.o.fault?.("store");
@@ -383,8 +431,12 @@ export class BigUploads {
           bytes: s.bytes,
           sha256: s.hash.copy().digest("hex"),
           tmp: s.tmp,
+          // Ended, or past its time, while it waited for the file-write lock (a backup): nothing is stored.
+          late: () => s.ended !== undefined || this.expired(s),
         });
       } catch (e) {
+        if (s.ended) return this.endedAnswer(s);
+        if (e instanceof StoreLateError) return this.endWith(s, "upload_expired");
         return this.endWith(s, storeRefusal(e) ?? "upload_failed");
       }
       this.endNow(s, "file_ok");
@@ -394,40 +446,31 @@ export class BigUploads {
   }
 
   /**
-   * The cancel route (`DELETE /api/uploads/:uploadId`) took this upload's cancel: marked at once — the piece being
-   * received stops now — and everything goes once the request under way is done (its record stays: a late request of
-   * the same upload finds it).
+   * The cancel route (`DELETE /api/uploads/:uploadId`) for this user's upload: it ends at once — the piece being
+   * received stops, its file goes — before that route waits for the file-write lock (a backup may hold it). The record
+   * the route makes stays for a late request of it; a finish waiting for the lock meets it there.
    */
   cancel(userId: string, uploadId: string): void {
     const s = this.sessions.get(keyOf(userId, uploadId));
-    if (!s) return;
-    s.cancelled = true;
-    s.stop?.abort();
-    void this.inTurn(s, async () => {
-      this.endNow(s, "upload_cancelled");
-    });
+    if (s) this.endNow(s, "upload_cancelled");
   }
 
-  /** A conversation deleted: its unfinished uploads go with it. */
+  /** A conversation deleted: its unfinished uploads end with it. */
   dropConversation(conversationId: string): void {
-    for (const s of [...this.sessions.values()]) {
-      if (s.conversationId !== conversationId) continue;
-      s.cancelled = true;
-      s.stop?.abort();
-      void this.inTurn(s, async () => {
-        this.endNow(s, "upload_not_found");
-      });
-    }
+    for (const s of [...this.sessions.values()])
+      if (s.conversationId === conversationId) this.endNow(s, "upload_not_found");
   }
 
-  /** Uploads nothing came for within their time (Q3 A) go; how many. */
+  /** Uploads past their time (Q3 A) end — a piece still coming in is stopped —; how many. */
   sweep(): number {
     let n = 0;
     for (const s of [...this.sessions.values()])
-      if (!s.busy && this.expired(s)) {
+      if (this.expired(s)) {
         this.endNow(s, "upload_expired", false);
         n++;
       }
+    const old = this.now() - this.limits.maxAgeMs;
+    for (const [key, e] of this.ended) if (e.at < old) this.ended.delete(key);
     if (n) logEvent(this.o.log, "info", "file.upload_expired", { count: n });
     return n;
   }
@@ -465,19 +508,50 @@ export class BigUploads {
     return this.refusal("upload_not_found");
   }
 
+  /** The file this upload stored in this conversation, as a finish asked again answers (200). */
+  private stored(i: { userId: string; conversationId: string; uploadId: string }) {
+    const row = this.o.store.byUpload(i.userId, i.uploadId);
+    return row && row.conversationId === i.conversationId
+      ? { ok: true as const, status: 200, body: { row, again: true } }
+      : undefined;
+  }
+
+  /**
+   * A piece or a finish of no upload under way: how it ended here, if it did (in this conversation); a cancel of it on
+   * record (kept for a late start, which resolves it); else unknown here — 404 with this server's `boot` (another `boot`
+   * than its start's: the server restarted meanwhile).
+   */
+  private late(i: { userId: string; conversationId: string; uploadId: string }) {
+    const gone = this.endedOf(keyOf(i.userId, i.uploadId));
+    if (gone && gone.conversationId === i.conversationId && gone.how !== "file_ok")
+      return this.refusal(gone.how);
+    if (this.o.store.isCancelled(i.userId, i.uploadId)) return this.refusal("upload_cancelled");
+    return this.notFound();
+  }
+
+  private endedOf(key: string): Ended | undefined {
+    const e = this.ended.get(key);
+    if (e && e.at < this.now() - this.limits.maxAgeMs) {
+      this.ended.delete(key);
+      return undefined;
+    }
+    return e;
+  }
+
   private expired(s: Session): boolean {
     const t = this.now();
     return t - s.lastAt > this.limits.idleMs || t - s.createdAt > this.limits.maxAgeMs;
   }
 
-  /**
-   * Before a piece or the finish changes anything: ended meanwhile (the answer it ended with), cancelled — by the
-   * route or a record of it —, past its time.
-   */
+  /** A request of an upload that ended while it waited: how it ended (stored: it is no longer one under way). */
+  private endedAnswer(s: Session) {
+    return this.refusal(s.ended === undefined || s.ended === "file_ok" ? "upload_not_found" : s.ended);
+  }
+
+  /** Before a piece or the finish changes anything: ended meanwhile (how), a cancel of it on record, past its time. */
   private lookAgain(s: Session): BigOutcome<never> | undefined {
-    if (s.ended) return this.refusal(s.ended === "file_ok" ? "upload_not_found" : s.ended);
-    if (s.cancelled || this.o.store.isCancelled(s.userId, s.uploadId))
-      return this.endWith(s, "upload_cancelled");
+    if (s.ended) return this.endedAnswer(s);
+    if (this.o.store.isCancelled(s.userId, s.uploadId)) return this.endWith(s, "upload_cancelled");
     if (this.expired(s)) return this.endWith(s, "upload_expired");
     return undefined;
   }
@@ -491,6 +565,22 @@ export class BigUploads {
     return free >= this.limits.freeMargin + size;
   }
 
+  /** Free space over the margin for one more piece, with every piece being received now (their bytes not yet in). */
+  private pieceRoom(): boolean {
+    const free = (this.o.freeBytes ?? volumeFree)(this.o.dataDir);
+    return free >= this.limits.freeMargin + (this.receiving + 1) * this.limits.pieceBytes;
+  }
+
+  /** Every byte of `buf` written at `at` — a write may write fewer than asked; one that writes none is a failure. */
+  private async writeAll(fh: FileHandle, buf: Buffer, at: number): Promise<void> {
+    let done = 0;
+    while (done < buf.length) {
+      const n = await this.writeAt(fh, buf, done, buf.length - done, at + done);
+      if (!(n > 0)) throw new Error("a piece's write made no progress");
+      done += n;
+    }
+  }
+
   private inTurn<T>(s: Session, fn: () => Promise<T>): Promise<T> {
     const run = s.turn.then(fn, fn);
     s.turn = run.then(
@@ -500,17 +590,27 @@ export class BigUploads {
     return run;
   }
 
+  /** The upload ends now, if it has not already: the answer is how it ended — the first ending wins. */
   private endWith(s: Session, error: BigRefusal) {
     this.endNow(s, error);
-    return this.refusal(error);
+    return this.refusal(s.ended === undefined || s.ended === "file_ok" ? error : s.ended);
   }
 
-  /** The upload is over: out of the map, its file gone (unless stored), its one log line. */
+  /**
+   * The one place an upload ends, at once, whatever ends it: out of the map (remembered as ended), the piece being
+   * received stopped, its file gone (unless stored), its upload id free, its one log line.
+   */
   private endNow(s: Session, how: BigRefusal | "file_ok", log = true): void {
     if (s.ended) return;
     s.ended = how;
-    this.sessions.delete(keyOf(s.userId, s.uploadId));
+    const key = keyOf(s.userId, s.uploadId);
+    this.sessions.delete(key);
+    this.ended.delete(key);
+    this.ended.set(key, { how, at: this.now(), conversationId: s.conversationId });
+    while (this.ended.size > ENDED_KEPT) this.ended.delete(this.ended.keys().next().value!);
+    s.stop?.abort();
     if (how !== "file_ok") fs.rmSync(s.tmp, { force: true });
+    this.o.store.releaseUpload(s.userId, s.uploadId);
     if (!log) return;
     if (how === "upload_expired") logEvent(this.o.log, "info", "file.upload_expired", { count: 1 });
     else this.logEnd(s, how, s.createdAt);
