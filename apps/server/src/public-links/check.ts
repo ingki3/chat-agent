@@ -136,25 +136,112 @@ export function mentionedHosts(...texts: string[]): string[] {
       if (short) hosts.add(short);
     }
   };
-  for (const text of texts) {
-    let from = 0;
-    for (;;) {
-      const at = text.indexOf("//", from);
-      if (at === -1) break;
-      let i = at + 2;
-      while (i < text.length && (text[i] === "/" || text[i] === "\\")) i++;
-      const start = i;
-      while (i < text.length && i - start < AUTHORITY_MAX && !SPAN_END.test(text[i]!)) i++;
-      const span = text.slice(start, i);
+  for (const text of texts)
+    forEachUrlSpan(text, (span) => {
       for (const r of readings(span)) add(r);
       // (c) The span with tabs and newlines removed, read the same ways.
       const joined = span.replace(/[\t\r\n]/g, "");
       if (joined !== span) for (const r of readings(joined)) add(r);
-      from = Math.max(i, at + 2);
-    }
-  }
+    });
   return [...hosts].sort();
 }
+
+/**
+ * Every `//` of a text with the span after it (extra `/` and `\\` skipped; up to whitespace other than tab and newline,
+ * `/ ? # \\`, a quote, `<`, `>` or the backtick, at most `AUTHORITY_MAX` characters) and where that span ends. The scan
+ * resumes after the span, so no stretch of the text is read twice — linear (review #209). `mentionedHosts` and
+ * `countMapLinks` both read addresses this one way.
+ */
+function forEachUrlSpan(text: string, each: (span: string, end: number) => void): void {
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf("//", from);
+    if (at === -1) break;
+    let i = at + 2;
+    while (i < text.length && (text[i] === "/" || text[i] === "\\")) i++;
+    const start = i;
+    while (i < text.length && i - start < AUTHORITY_MAX && !SPAN_END.test(text[i]!)) i++;
+    each(text.slice(start, i), i);
+    from = Math.max(i, at + 2);
+  }
+}
+
+/** The path read after a link's host, at most (enough for `/maps…`). */
+const PATH_MAX = 64;
+/**
+ * Map services' own hosts (#362 Q4 B): a link to one of them is a map link whatever its path. Google's general hosts
+ * count only with a `/maps` path (`www.google.com/maps/…`, `goo.gl/maps/…`).
+ */
+export const MAP_LINK_HOSTS: ReadonlySet<string> = new Set([
+  "maps.app.goo.gl",
+  "map.naver.com",
+  "m.map.naver.com",
+  "map.kakao.com",
+  "m.map.kakao.com",
+  "openstreetmap.org",
+  "www.openstreetmap.org",
+  "osm.org",
+]);
+const GOOGLE_HOST = /^(?:www\.)?google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
+const GOOGLE_MAPS_HOST = /^maps\.google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
+
+/**
+ * Map links in a text (#362 Q4 B): every link — each occurrence on its own — whose host is a map service's, or a
+ * Google host with a `/maps` path. Read with the same scan as `mentionedHosts` (reading (a): the host right after
+ * `//`), so it stays linear.
+ */
+export function countMapLinks(...texts: string[]): number {
+  let n = 0;
+  for (const text of texts)
+    forEachUrlSpan(text, (span, end) => {
+      const host = asHost(hostRun(span))?.toLowerCase();
+      if (!host) return;
+      if (MAP_LINK_HOSTS.has(host) || GOOGLE_MAPS_HOST.test(host)) n++;
+      else if (GOOGLE_HOST.test(host) || host === "goo.gl")
+        n += /^\/maps(?:[/?#]|$)/.test(text.slice(end, end + PATH_MAX)) ? 1 : 0;
+    });
+  return n;
+}
+
+/**
+ * Korean addresses (#362 Q4 B; best effort, like the emails and phone numbers): a road name (two or more Hangul
+ * letters, maybe a number, ending in 로 or 길) and a building number (`합성대로 110`, `예시로35길 10-2`); or a lot
+ * (a name ending in 동, 리 or 가) with a hyphenated number or 번지 (`예시동 2-2`, `합성동 123번지`). Every quantifier
+ * bounded: linear.
+ */
+const ADDRESS =
+  /(?<![\p{L}\p{N}])\p{Script=Hangul}{2,19}(?:\d{1,3}번?)?(?:로|길)[ \t]?\d{1,5}(?:-\d{1,5})?(?![\p{L}\p{N}-])|(?<![\p{L}\p{N}])\p{Script=Hangul}{1,19}\d{0,2}(?:동|리|가)[ \t]?(?:\d{1,5}-\d{1,5}|\d{1,5}[ \t]?번지)(?![\p{N}-])/gu;
+/**
+ * Coordinates (#362 Q4 B): a pair of decimal numbers with four or more decimals — a latitude (−90…90) and a longitude
+ * (−180…180), in either order — joined by a comma, spaces or `%2C`; or labelled `lat`/`latitude` then `lng`/`lon`/
+ * `longitude` close after. Every quantifier bounded: linear.
+ */
+const DECIMAL = String.raw`-?\d{1,3}\.\d{4,12}`;
+const PAIR = new RegExp(
+  String.raw`(?<![\d.])(${DECIMAL})(?:[ \t]{0,3},[ \t]{0,3}|[ \t]{1,3}|%2C)(${DECIMAL})(?![\d.])`,
+  "gi",
+);
+const LABELLED = new RegExp(
+  String.raw`\blat(?:itude)?["']?[ \t]{0,3}[:=][ \t]{0,3}(${DECIMAL})[^\d\n]{1,24}?\b(?:lng|lon|longitude)["']?[ \t]{0,3}[:=][ \t]{0,3}(${DECIMAL})`,
+  "gi",
+);
+const isLat = (v: number) => v >= -90 && v <= 90;
+const isLng = (v: number) => v >= -180 && v <= 180;
+
+export function countCoordinates(...texts: string[]): number {
+  let n = 0;
+  for (const text of texts) {
+    for (const m of text.matchAll(PAIR)) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      if ((isLat(a) && isLng(b)) || (isLng(a) && isLat(b))) n++;
+    }
+    for (const m of text.matchAll(LABELLED)) if (isLat(Number(m[1])) && isLng(Number(m[2]))) n++;
+  }
+  return n;
+}
+
+export const countAddresses = (...texts: string[]) => texts.reduce((n, t) => n + countOf(ADDRESS, t), 0);
 
 const countOf = (re: RegExp, text: string) => text.match(re)?.length ?? 0;
 
@@ -166,6 +253,9 @@ const countOf = (re: RegExp, text: string) => text.match(re)?.length ?? 0;
  * - `externalHosts`: every external address the version names (`mentionedHosts` — over-inclusive by design); the
  *   public page may load from any of them (in fact only allow-listed CDN scripts load; the sandbox CSP blocks the
  *   rest), and a visitor's browser then tells that site it was there.
+ * - `addresses`, `coordinates`, `mapLinks` (#362 Q4 B): how many Korean addresses, coordinate pairs and map links it
+ *   shows — a warning only, best effort like the emails and phone numbers. Left out when none (an answer for a
+ *   version without them is exactly what it was before).
  */
 export function checkVersion(
   v: { version: number; title: string; content: string },
@@ -185,6 +275,14 @@ export function checkVersion(
         externalHosts: all.slice(0, HOSTS_LISTED),
         externalHostsMore: Math.max(0, all.length - HOSTS_LISTED),
       };
+    })(),
+    ...(() => {
+      const found = {
+        addresses: countAddresses(v.title, v.content),
+        coordinates: countCoordinates(v.title, v.content),
+        mapLinks: countMapLinks(v.title, v.content),
+      };
+      return Object.fromEntries(Object.entries(found).filter(([, n]) => n > 0));
     })(),
   };
 }
