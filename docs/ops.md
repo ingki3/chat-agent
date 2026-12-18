@@ -497,7 +497,7 @@ rm ~/.agentlee/probe-headers.txt
 
 ### 15.2 설치·확인
 ```
-pnpm skills:install                       # 허용 목록 스킬 모두 (google-news-search-skill, kr-stock-skill, search-google)
+pnpm skills:install                       # 허용 목록 스킬 모두 (google-news-search-skill, kr-stock-skill, search-google, map-places-skill)
 pnpm skills:install kr-stock-skill        # 하나만
 pnpm skills:status                        # 설치 상태·python·설정된 비밀 이름(값은 안 보임)
 ```
@@ -508,13 +508,13 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 - 관리자 API: `GET /api/admin/skills`는 §7 목록과 상태를 돌려준다(`available`·`not_installed`·`broken`·`needs_python`·`planned`·`document`).
 
 ### 15.3 비밀
-- `.env`에 이름 그대로 넣는다. 예: `ALPHAVANTAGE_API_KEY=…`(선택, `kr-stock-skill`의 `alpha-quote`만 쓴다), `SERPER_API_KEY=…`(`search-google`, #171 — 원본 스킬은 `~/.zshrc`의 값을 읽지만 서버는 `.env`의 값만 쓴다).
+- `.env`에 이름 그대로 넣는다. 예: `ALPHAVANTAGE_API_KEY=…`(선택, `kr-stock-skill`의 `alpha-quote`만 쓴다), `SERPER_API_KEY=…`(`search-google`, #171 — 원본 스킬은 `~/.zshrc`의 값을 읽지만 서버는 `.env`의 값만 쓴다), `NAVER_CLIENT_ID=…`·`NAVER_CLIENT_SECRET=…`(`map-places-skill`, #362 — 네이버 개발자센터 검색 API 애플리케이션의 두 키, 서버 전용). 지도 클라이언트 ID `NCP_MAPS_CLIENT_ID`는 스킬 비밀이 아니다(브라우저에 보이는 키 — §58).
 - 서버는 `SKILL_SECRET_NAMES`에 있는 이름만 읽는다. 그 값은 그 비밀을 선언한 스킬 프로세스의 환경 변수로만 넘긴다. 인자·로그·결과에는 남지 않는다.
 - 원본 스킬 폴더의 `config.json`·`.env`에 있는 키는 서버가 쓰지 않는다(복사하지 않는다). 쓰려면 `.env`로 옮긴다.
 - 키가 없는데 키가 필요한 호출이 오면 그 호출만 `skill_unconfigured`로 거절한다.
 
 ### 15.4 사용자별 스킬 (FR-1.6)
-- 기본은 모든 스킬(`"all"`)이다. 청소년 계정은 `"all"`이어도 금융 스킬과 `youtube-audio-download`(#191, §48)가 숨겨진다(#30, 19.4절) — 관리자가 그 계정에서 이름으로 켜야 제공된다. 어른 계정에서 금융 스킬을 숨기려면 금융이 아닌 스킬만 적는다.
+- 기본은 모든 스킬(`"all"`)이다. 청소년 계정은 `"all"`이어도 금융 스킬과 `youtube-audio-download`(#191, §48)가 숨겨진다(#30, 19.4절) — 관리자가 그 계정에서 이름으로 켜야 제공된다. 장소 검색 `map-places-skill`(#362, §58)은 일반 스킬이라 청소년 계정에도 켜져 있다. 어른 계정에서 금융 스킬을 숨기려면 금융이 아닌 스킬만 적는다.
   ```
   PUT /api/admin/users/<id>/skills   {"skills": ["google-news-search-skill"]}
   PUT /api/admin/users/<id>/skills   {"skills": "all"}
@@ -2022,7 +2022,7 @@ PRD FR-3.5("넘어가는 것: 대화 기록, 업로드 파일 목록, 이 대화
   - `http.client.HTTPConnection.send`를 감싼다: 연결이 아직 없으면 **먼저 연결한다**(http.client는 첫 send 안에서 늦게 연결한다 — 그래서 프록시 CONNECT가 요청 머리보다 먼저 승인·전송되고, 머리와 본문 사이에 끼지 않는다. 리뷰 #174 1차 P1). 그다음 소켓에 쓰기 직전, **바로 그 바이트**(스크립트가 합치고 urllib이 인코딩한 요청 줄·모든 헤더·본문, 프록시 CONNECT 포함 — TLS 전 평문)를 연결 호스트와 함께 JSON 한 줄로 **fd 3**에 쓰고 답을 읽는다. `1`이면 보내고, 그 밖(거부, fd 3이 없음, 읽기 실패)이면 `ConnectionError` — urllib에서는 `URLError`라 스크립트가 보통 네트워크 실패로 알린다. 원래 `send`는 클로저 안에만 있다.
 - **서버의 승인(`skillSendGate`):** 실행기가 fd 3 소켓을 받아(`runIsolated`의 `gate`, 샌드박스 안에서도 상속 소켓이라 동작 — macOS 시험) 줄마다
   - 연결 호스트가 그 스킬의 `hosts`인지,
-  - 스킬이 **선언한 자기 비밀은 선언한 자리 하나만** 빼고(`SkillSecret.place`: `kr-stock-skill` Alpha Vantage 키는 `www.alphavantage.co` 요청 대상의 첫 `apikey=<키>` 한 쌍 — 금융 DART 예외와 같은 규칙, 그 호출이 키를 받을 때(`when`)만. `search-google` Serper 키(#171)는 `google.serper.dev` 요청 머리의 첫 `X-API-KEY: <키>` 헤더 줄 하나 — 이름은 대소문자 무관(urllib은 `X-api-key`로 쓴다), 값은 정확히 그 키. 그 이름의 헤더가 둘 이상이면 값과 상관없이 거부 — 리뷰 #174 1차 P2),
+  - 스킬이 **선언한 자기 비밀은 선언한 자리 하나만** 빼고(`SkillSecret.place`: `kr-stock-skill` Alpha Vantage 키는 `www.alphavantage.co` 요청 대상의 첫 `apikey=<키>` 한 쌍 — 금융 DART 예외와 같은 규칙, 그 호출이 키를 받을 때(`when`)만. `search-google` Serper 키(#171)는 `google.serper.dev` 요청 머리의 첫 `X-API-KEY: <키>` 헤더 줄 하나 — 이름은 대소문자 무관(urllib은 `X-api-key`로 쓴다), 값은 정확히 그 키. 그 이름의 헤더가 둘 이상이면 값과 상관없이 거부 — 리뷰 #174 1차 P2. `map-places-skill`의 네이버 키 둘(#362)은 `openapi.naver.com` 요청 머리의 `X-Naver-Client-Id`·`X-Naver-Client-Secret` 줄 하나씩 — 한 호스트에 헤더 비밀이 둘이어도 선언 순서와 상관없이 둘 다 빠진다(#364: 지울 줄을 원래 번호로 모아 한 번에 거른다. 전에는 첫 줄을 지운 뒤 번호가 밀려 한 순서에서 거부됐다). 값이 서로 바뀐 줄·같은 이름 두 줄·다른 헤더(`Accept` 등)에 실은 키·다른 호스트는 거부),
   - **머리의 모든 헤더 줄은 필드 하나여야 한다**(리뷰 #174 2차): RFC 9110 토큰 이름, 이름 바로 뒤 콜론(앞에 공백 없음), 접힌 줄(obs-fold, SP·HTAB로 시작하는 줄) 없음, 줄 안의 CR·LF 없음. 하나라도 어기면 요청 전체를 거부한다 — `X-Debug: x␍␊ X-API-KEY: <키>`는 파서에게 X-Debug의 값이지 키 헤더가 아니다. 이름은 공백을 깎지 않고 그대로(대소문자만 무시) 센다.
   - 나머지 전체를 `carriesSecret`(UTF-8 바이트 뷰 포함, 등록부 + `.env`의 모든 스킬 비밀)으로 본다.
   - **본문(#171):** http.client는 POST 본문을 머리와 **따로** send한다. 그래서 승인은 머리의 `Content-Length` 하나가 알린 길이만큼의 본문이 **바로 다음 send 한 번에, 같은 호스트로** 오는 것만 받는다(짧거나 길거나 둘로 나뉘거나, 다른 호스트, `Transfer-Encoding`, `Content-Length` 둘, `SKILL_BODY_MAX` 192KB 초과는 거부). 본문은 그대로의 바이트와 함께, JSON이면 **풀어낸 문자열·키**로도 본다 — python `json.dumps`는 한글을 `\uXXXX`로 쓰므로 바이트만 보면 한글 비밀을 놓친다. 선언한 비밀은 본문에서는 예외가 없다(거부).
@@ -2034,7 +2034,7 @@ PRD FR-3.5("넘어가는 것: 대화 기록, 업로드 파일 목록, 이 대화
 
 ### 42.3 남는 경로 (범위 밖 — 이유)
 - **http.client 밖의 송신 (받아들인 한계, P3 — #135에서 유지):** 스크립트가 소켓을 직접 쓰거나(`socket`·`ssl.wrap_socket`·asyncio·`sendfile`), 부트의 패치를 되돌리거나(원래 `send`는 클로저에만 있지만 `inspect.getclosurevars`·GC 탐색으로 닿는다 — python 안에서 완전히 숨길 수는 없다), fd 3을 닫고 자기 socketpair로 바꾸면(리뷰 #132 2차 재현) 승인을 지나지 않는다. 지금 두 스크립트는 urllib만 쓰고, 실행되는 것은 검사·고정된 사본뿐이다(바뀌면 `skill_changed`). 스킬을 추가·갱신할 때 §15.5의 조건을 확인한다. 핀 검사는 내용이 그대로인지를 볼 뿐, HTTP 구현이 안전한지를 보증하지는 않는다.
-- **선언한 비밀의 원래 자리:** Alpha Vantage 키는 `www.alphavantage.co`의 `apikey=`로 나간다(목적). 다른 허용 호스트(`m.stock.naver.com`)·다른 매개변수·헤더·두 번째 쌍으로는 승인되지 않는다. Serper 키는 `google.serper.dev`의 `X-API-KEY` 헤더로 나간다(목적). URL·본문(base64 등 인코딩 포함)·다른 헤더·두 번째 `X-API-KEY`·키를 포함한 더 긴 값·다른 호스트로는 승인되지 않는다.
+- **선언한 비밀의 원래 자리:** Alpha Vantage 키는 `www.alphavantage.co`의 `apikey=`로 나간다(목적). 다른 허용 호스트(`m.stock.naver.com`)·다른 매개변수·헤더·두 번째 쌍으로는 승인되지 않는다. Serper 키는 `google.serper.dev`의 `X-API-KEY` 헤더로 나간다(목적). URL·본문(base64 등 인코딩 포함)·다른 헤더·두 번째 `X-API-KEY`·키를 포함한 더 긴 값·다른 호스트로는 승인되지 않는다. 네이버 검색 키 둘(#362)은 `openapi.naver.com`의 자기 헤더(`X-Naver-Client-Id`·`X-Naver-Client-Secret`)로만 나간다(목적). 같은 규칙으로 그 밖은 승인되지 않는다.
 - **먼저 연결하기의 남는 흔적(리뷰 #174 1차·2차):** 부트는 승인을 묻기 전에 연결을 연다. 운영에서는 그 연결이 스킬 전용 송신 프록시(로컬 포트)라서, 허용 호스트로의 DNS·TCP는 CONNECT가 승인된 뒤에만 일어난다. CONNECT 승인 뒤에는 TLS 핸드셰이크(SNI = 허용 호스트)까지 머리 승인 전에 끝난다. 그래서 머리가 거부되어도 허용 호스트와의 TLS 연결은 이미 있었을 수 있다. 요청 바이트는 하나도 나가지 않고, 연결에는 모델 입력이 없다(호스트는 정의의 고정값).
 - **거부된 본문 앞의 머리(#171):** 본문이 거부되면 그 앞의 머리(선언한 자리의 키 포함)는 이미 나갔다. 요청은 본문 없이 끊기므로 Serper는 그 요청을 처리하지 않는다. 머리에는 모델 입력이 없다(경로 `/search` 등 고정값, 키는 자기 자리).
 - **여러 요청에 걸친 재조립·마지막 검사 뒤 등록된 값·UTF-8이 아닌 멀티바이트 인코딩:** §40.1과 같은 결정으로 범위 밖.
@@ -2576,7 +2576,7 @@ YouTube가 바뀌면 오래된 yt-dlp는 자주 깨진다(봇 확인·`n` 값·�
 ### 49.2 쓰기 (가족)
 - 아티팩트 화면 도구 막대의 **🔗 공개 링크 만들기**(주인에게만, 켜져 있을 때만 보임). 대화상자는 "링크를 아는 사람은 누구나 로그인 없이 본다" 경고, 서버의 공개 전 확인 결과, 열어 둘 기간(1~365일, 기본 7일 — "만료 없음"은 없음)을 보여 준다. 만들면 주소가 **한 번만** 보인다(복사 단추). 잃어버리면 새로 만든다.
 - 고정되는 것은 **그 버전 하나**다. 뒤에 고친 내용은 보이지 않는다(새 버전을 보이려면 새 링크).
-- 공개 전 확인(서버): 그 버전의 저장된 제목·본문에 **알려진 비밀 값**(비밀 가림 검사기와 같은 목록)이 있으면 **만들 수 없다**(`public_link_secret`). 이메일 주소·전화번호는 개수만 경고, 제목·본문에 **나오는** 외부 주소(`https://호스트`·`http://`·`//호스트`, 어디에 있든 — 링크·글 속 언급까지 일부러 넓게 잡는다)는 "이 문서에 나오는 외부 주소 — 공개 페이지가 여기서 내용을 불러올 수 있음" 안내(실제로 불러오는 것은 허용 CDN 스크립트뿐 — 나머지는 샌드박스 CSP가 막는다). HTML·CSS를 해석하지 않으니 놓치는 주소가 없는 대신, 언급만 된 주소도 나온다. 대화상자에는 앞 10개와 "외 N개"가 보인다.
+- 공개 전 확인(서버): 그 버전의 저장된 제목·본문에 **알려진 비밀 값**(비밀 가림 검사기와 같은 목록)이 있으면 **만들 수 없다**(`public_link_secret`). 이메일 주소·전화번호는 개수만 경고, 주소·좌표·지도 링크도 개수만 경고(#362 — '위치 정보가 보여요: 주소 N개, 좌표 N개, 지도 링크 N개. 공개해도 되는지 확인하세요.' 도로명·지번 주소, 소수 넷째 자리 이상의 위도·경도 쌍, 지도 서비스 주소와 Google의 `/maps` 주소 — 링크는 나올 때마다 센다. 최선 노력이라 놓치거나 더 셀 수 있고, 막지는 않는다), 제목·본문에 **나오는** 외부 주소(`https://호스트`·`http://`·`//호스트`, 어디에 있든 — 링크·글 속 언급까지 일부러 넓게 잡는다)는 "이 문서에 나오는 외부 주소 — 공개 페이지가 여기서 내용을 불러올 수 있음" 안내(실제로 불러오는 것은 허용 CDN 스크립트뿐 — 나머지는 샌드박스 CSP가 막는다). HTML·CSS를 해석하지 않으니 놓치는 주소가 없는 대신, 언급만 된 주소도 나온다. 대화상자에는 앞 10개와 "외 N개"가 보인다.
 - 내 링크 목록: **가족 공유 화면(`/shared`) → 내 공개 링크**와 대화상자 아래 목록 — 상태(열림·만료·꺼짐), 조회 수·마지막 조회 시각, 만료, **링크 끄기**(즉시 404, 되살릴 수 없음).
 - 한도: 한 사람당 켜진 링크 20개(`public_link_limit`). 청소년 계정도 쓸 수 있다(경고·비밀 값 차단은 같다). 공유받은 사람은 만들 수 없다(내 것으로 복사한 뒤 그 복사본으로).
 - 방문자가 보는 것: 제목, 종류, 샌드박스 프레임 속 그 버전, 내려받기(원본 — HTML·MD·SVG·CSV·코드, HTML 페이지, 종류에 따라 PNG·PDF), 바닥글 "Agent Lee에서 공유됨 · 만료일". 대화·첨부·다른 버전·다른 아티팩트·이메일·이름은 보이지 않는다.
@@ -2999,7 +2999,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 
 ## 55. 시험의 외부 서비스 키 — 셸에 있어도 받지 않는다 (#312)
 원칙 S3. 셸에 실제 외부 서비스 키가 있어도 시험 코드를 돌리는 프로세스(vitest 워커, e2e 서버·워커, 그 자식)는 그 키 없이 시작한다.
-- **목록 한 곳:** `apps/server/src/external-keys.ts`의 `EXTERNAL_KEY_NAMES` — 설정이 읽는 런타임 자격 증명(`CLAUDE_API_KEY`·`CLAUDE_OAUTH_TOKEN`·`CODEX_API_KEY`)과 스킬 비밀(`SKILL_SECRET_NAMES`), SDK가 환경에서 직접 읽는 키(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`). 지금 11개. 다른 모듈을 읽지 않는 원본 그대로의 목록이라 두 시험 설정이 빌드 전에도 읽는다(`playwright test --list` 포함). `apps/server/test/no-external-keys.test.ts`가 이 목록이 설정이 읽는 키와 같은지 확인한다 — 스킬에 비밀을 더하거나 설정이 새 키를 읽으면 목록에 넣을 때까지 그 시험이 실패한다.
+- **목록 한 곳:** `apps/server/src/external-keys.ts`의 `EXTERNAL_KEY_NAMES` — 설정이 읽는 런타임 자격 증명(`CLAUDE_API_KEY`·`CLAUDE_OAUTH_TOKEN`·`CODEX_API_KEY`)과 스킬 비밀(`SKILL_SECRET_NAMES`), SDK가 환경에서 직접 읽는 키(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`), 그리고 지도 클라이언트 ID(`NCP_MAPS_CLIENT_ID`, #362 — 브라우저에 보이는 키지만 실제 키라 시험에는 들이지 않는다). 지금 14개(#362에서 `NAVER_CLIENT_ID`·`NAVER_CLIENT_SECRET`·`NCP_MAPS_CLIENT_ID`를 더함). 다른 모듈을 읽지 않는 원본 그대로의 목록이라 두 시험 설정이 빌드 전에도 읽는다(`playwright test --list` 포함). `apps/server/test/no-external-keys.test.ts`가 이 목록이 설정이 읽는 키와 같은지 확인한다 — 스킬에 비밀을 더하거나 설정이 새 키를 읽으면 목록에 넣을 때까지 그 시험이 실패한다.
 - **시험 환경:** `apps/server/test/setup/no-external-keys.ts`의 `TEST_ENV` — 이 이름들을 빈 값(`""`)으로, 그리고 `DOTENV_OVERRIDE=false`. 지우지 않고 비우는 것은 dotenv가 이미 있는 변수를 건드리지 않기 때문이고(지우면 서버의 dotenv가 저장소 `.env`로 다시 채운다), `DOTENV_OVERRIDE=false`는 dotenv가 덮어쓰기 여부를 환경(`DOTENV_OVERRIDE`, 없으면 `DOTENV_CONFIG_OVERRIDE`)에서 읽기 때문이다 — 셸이 `true`면 `.env`가 빈 값을 다시 채운다. 설정은 빈 값을 '미설정'으로 읽는다.
 - **vitest:** `vitest.config.ts`가 읽히는 동안(모듈을 평가할 때) 본 프로세스 환경을 `TEST_ENV`로 덮는다. 리포터·준비 파일·워커가 모두 그 뒤에 이 환경에서 시작한다. 리포터는 Vitest가 그 환경에서 쓰는 기본 목록(`configDefaults.reporters` — GitHub Actions에서는 `github-actions`까지, 그 작업 요약은 끔)에 `NoExternalKeys`를 더하고, CI에서는 시험별 시간을 쓰는 `json`(`vitest-results.json`, §57)을 더한 것이다. `NoExternalKeys`가 첫 단계(`onInit`)에서 러너를 다시 확인해, 키가 있거나 `DOTENV_OVERRIDE`가 `false`가 아니면 실행을 멈춘다(이름만 알림). 명령줄 `--reporter`로 리포터를 바꾸면 이 확인만 빠지고, 비우기는 그대로다.
 - **e2e:** `playwright.config.ts`가 읽힐 때 러너 환경을 같은 `TEST_ENV`로 덮고(워커가 물려받는다), e2e 서버에도 `TEST_ENV`를 준다. e2e 실행 표시(`FAKE_RUNTIME_IN_PRODUCTION=e2e`)가 있으면 서버는 이 이름 중 하나라도 값이 있을 때 시작하지 않는다 — `loadConfig`에서, 데이터 폴더나 공급자를 열기 전에, 이름만 알린다.
@@ -3136,3 +3136,32 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 ### 57.10 묶음 수의 근거 (2026-12-18, #377의 PR 실행)
 - 첫 측정(재시도 없음, e2e 5등분·vitest 4등분): e2e 일반 묶음 4:45~6:37, vitest 4-of-4 6:25(`file-tools.test.ts` 한 파일이 355초). 20초 넘은 e2e 시험은 회의 라이브 패널(52초)과 스레드 따라가기 C1·C2a·C3·스크롤바(20~25초)였다.
 - 지금 구성(e2e 6등분 + slow, vitest 3등분 + file-tools + tagged — 30초에서 한 번 멈춘 r11을 slow로 옮긴 뒤, dev `494db93` 위)의 판정 실행 3번(`374a7d4`·`c28c1fb`·`b405144`의 첫 시도): 가장 긴 작업 5:14~5:36, 실행 6:05~6:58(요약 작업 뺌), 러너 시간 합 54:39~56:31. 20초 넘은 시험은 모두 tagged·slow 묶음에 있었다(일반 묶음 0). 묶음이 7:00에 가까워지면 여기 숫자를 보고 묶음 수를 늘린다.
+
+## 58. 답변의 장소 목록과 지도 (#362)
+장소를 묻는 답에 서버가 검사한 장소 목록(번호·이름·분류·주소, 장소마다 '지도에서 보기' — 서버가 만든 Google 지도 링크, 아래 '출처: 네이버 지역 검색 · 기준: <조회 시각>')을 붙이고, 좌표가 있는 장소는 같은 번호의 핀으로 네이버 지도에 보인다. 목록이 먼저이고 지도는 더해지는 것이다 — 지도가 안 되어도 목록과 링크는 남는다. 결정 기록 `docs/decisions/isolation.md` '지도 프레임 (#362)', 규약 항목 `docs/decisions/answer-components.md` '지도 항목', 스킬 `docs/skills.md` `map-places-skill`.
+
+### 58.1 켜기 (관리자, 한 번 — 순서대로)
+1. **지도 키:** 네이버 클라우드 플랫폼(NCP) 콘솔에서 Maps 이용을 신청하고 Application을 만든다. 쓸 API는 **Dynamic Map(웹 동적 지도)** 하나 — Static Map·Geocoding·Directions는 켜지 않는다. Client ID를 확인한다(콘솔 표기는 공급자 화면 기준 — 'Key ID'일 수 있다).
+2. 같은 Application의 서비스 URL에 쓸 주소를 모두 등록한다: 운영 주소, 시험 주소(Access 뒤 주소), 로컬 개발 주소(포트 포함). 등록하지 않은 주소에서는 지도가 인증 실패로 안내 한 줄이 된다.
+3. **검색 키:** 네이버 개발자센터의 검색 API 애플리케이션 키 둘(Client ID·Client Secret)을 쓴다.
+4. 운영 `.env`에 이름 세 개를 넣는다 — `NCP_MAPS_CLIENT_ID`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`. 값은 직접 입력하고 화면·채팅·이슈에 붙여 넣지 않는다.
+5. 스킬 원본: `map-places-skill` 폴더(또는 그 폴더로 가는 링크 하나)를 관리자 스킬 폴더(`SKILL_SOURCES`) 바로 아래에 둔다(§15.1).
+6. 운영 설치 위치에서 `pnpm skills:install map-places-skill`, 이어서 `pnpm skills:status`로 `installed`와 비밀 이름 2개를 확인한다(값은 안 보인다).
+7. 서비스를 다시 시작한다(§5.3).
+8. 요금·한도: NCP 콘솔에서 Dynamic Map의 요금 단위·무료 범위·한도 알림을, 네이버 개발자센터에서 검색 API 하루 한도를 확인한다. 지도는 보이는 목록마다 한 번 불러오고, 주기적으로 다시 부르지 않는다.
+9. 손 확인: 데스크톱·휴대폰에서 '서울역 근처 카페'를 물어 목록·지도·확대·이동·링크를 보고, 개발자 도구 콘솔의 CSP 위반 줄(막힌 호스트)과 지도 인증 결과를 기록한다. 막힌 호스트가 있으면 `apps/server/src/map-frame.ts`의 `NAVER_MAP_HOSTS`를 고친다(공급자 문서와 맞춰서).
+
+### 58.2 동작
+- **검색:** 모델이 `skill_map-places-skill`을 부른다(한 답 3번까지 — 넘으면 `skill_quota`). 서버가 결과를 다시 검사하고(좌표는 한국 범위만, 글 정리·길이, 5곳까지, 공급자의 링크는 버리고 서버가 새로 만든다) 그 실행의 메모리에 둔 뒤, 도구가 끝날 때와 답이 끝날 때 답에 한 번만 붙인다(`table` 파트의 선택 필드 `map`). 모델은 번호·이름·분류·주소만 받는다. 실패는 고정 코드(`place_auth`·`place_quota`·`place_unavailable`·`place_bad_response`·`skill_unconfigured`·`skill_failed`)로 실패가 되고 목록은 붙지 않는다. 0건은 목록 없음.
+- **중지·재시작:** 중지 뒤 유예 안에 끝맺으면 그 전에 기록된 목록은 붙는다. 중지(토큰 회수) 뒤에 끝난 호출은 기록하지 않는다. 결과와 답에 붙는 사이에 서버가 다시 시작하면 그 목록은 잃는다(최선 노력).
+- **지도:** 목록이 처음 화면에 보일 때 격리 프레임(`/map-frame`)을 한 번 만들고 핀(번호·좌표)만 보낸다. 데스크톱은 끌기·확대 단추로 움직이고 마우스 휠은 대화를 스크롤한다. 휴대폰(터치)은 '지도 움직이기'를 누른 뒤에만 지도가 손가락을 받는다(그 전에는 대화 스크롤). 높이 240px(좁은 화면 200px).
+- **대체 표현:** 키(`NCP_MAPS_CLIENT_ID`) 없음 → 지도 자리 없이 목록만. 지도 스크립트 실패·인증 실패·처음 보인 뒤 10초 안에 그려지지 않음 → '지도를 불러오지 못했어요. 목록의 링크로 열 수 있어요.' 한 줄과 목록. 좌표 있는 장소가 없으면 지도 없이 목록.
+- **표면:** 가족 공유(청소년 열람자 포함)·포크 사본도 같다. 장소 목록은 메시지 파트라 아티팩트·공개 링크·PNG·PDF에는 들어가지 않는다. 이 기능 전의 빌드로 연 탭은 표(번호·이름·분류·주소)와 출처 줄만 보인다(새 버전 안내가 함께 뜬다).
+- **가림:** 알려진 비밀이 장소 이름·주소에 있으면 그 칸이 '[숨김]', 링크에 있으면 그 행은 링크 없음, 좌표에 닿으면 파트 전체가 '[숨김]'(목록·지도 없음).
+- **사용자별·예약:** 일반 스킬이다(§15.4). 예약 실행은 그 예약이 `map-places-skill`을 고른 경우만. 서버 스위치로 끄면 도구가 사라진다(지도만 끄려면 `NCP_MAPS_CLIENT_ID`를 비운다).
+
+### 58.3 로그·확인
+- 로그 `skill.finished`에 스킬 이름·결과 코드만 남는다(검색어·장소·좌표·키는 없음). 실패는 관리자 화면 "스킬 실행 실패"에 코드로 보인다.
+- 지도 클라이언트 ID는 지도 프레임 HTML에만 있다 — 로그·API 응답·메시지에는 없다.
+- 시험(합성 결과·가짜 지도 스크립트만, 실제 네이버 호출 없음): `apps/server/test/places.test.ts`·`places-runs.test.ts`·`map-frame.test.ts`·`answer-components.test.ts`·`public-links-location.test.ts`, `apps/web/test/place-list.test.ts`·`map-frame.test.ts`, `e2e/places.spec.ts`. e2e 서버는 `FAKE_MAP_SDK=1`(그리고 `FAKE_RUNTIME=1`)로 프레임이 이 서버의 `/map-frame/fake-sdk.js`(적대적으로 행동하는 대역)를 불러온다. 로컬에서 같은 장면은 FakeRuntime의 `/places <말>`(예: `/places 좌표 없는 장소`, `/places 실패 429` — `apps/server/src/runtime/fake-places.ts`).
+

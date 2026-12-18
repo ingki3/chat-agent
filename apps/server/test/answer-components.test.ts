@@ -1,0 +1,118 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { ANSWER_COMPONENTS, MAP_COMPONENT, PLACE_LIMITS, type TemplateLine } from "@agentlee/shared";
+import { MAP_PLACES_DESCRIPTION, MAP_PLACES_SKILL, SKILL_CATALOGUE } from "@agentlee/mcp-tools/skills";
+import { REPO_ROOT } from "../src/config.js";
+
+/**
+ * 답변 구성 요소 규약 (#367 v1, docs/decisions/answer-components.md) as code (#362 C12, C17): every component in the
+ * registry names, for each line of the common test template T1–T6, tests that exist; its limits are the ones the
+ * server enforces; its tool description carries the four things G2 asks for. And the map came without touching the
+ * instructions of the four earlier components (#367 C8).
+ */
+
+const read = (rel: string) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+const LINES: TemplateLine[] = ["T1", "T2", "T3", "T4", "T5", "T6"];
+/** A test's name: `it(` or `test(`, then a quoted string — group 2 — up to the same quote. */
+const TEST_NAME = /\b(?:it|test)\(\s*(["'`])((?:(?!\1)[^\\]|\\.)*)\1/g;
+
+describe("the registry (#367 F9 — C12)", () => {
+  it("each component names tests for T1–T6, and each named test is in its file", () => {
+    expect(ANSWER_COMPONENTS.map((c) => c.id)).toEqual(["map"]);
+    for (const c of ANSWER_COMPONENTS)
+      for (const line of LINES) {
+        expect(c.tests[line].length, `${c.id} ${line}`).toBeGreaterThan(0);
+        for (const t of c.tests[line]) {
+          const text = read(t.file);
+          // In a test's name: the string right after `it(` / `test(`, to its closing quote (other quotes inside it).
+          const named = [...text.matchAll(TEST_NAME)].some((m) => m[2]!.includes(t.test));
+          expect(named, `${c.id} ${line}: "${t.test}" in ${t.file}`).toBe(true);
+        }
+      }
+  });
+
+  it("T2, T4 and T6 test the map's own behaviour (C12): its tests, not only shared ones", () => {
+    const own = (line: TemplateLine) =>
+      MAP_COMPONENT.tests[line].filter((t) => /places|map-frame|place-list/.test(t.file)).length;
+    expect(own("T2")).toBeGreaterThan(0);
+    expect(own("T4")).toBeGreaterThan(0);
+    expect(own("T6")).toBeGreaterThan(0);
+  });
+
+  it("the map's limits and policies are the ones the server enforces", () => {
+    expect(MAP_COMPONENT.policy.maxPerAnswer).toBe(MAP_PLACES_SKILL.maxCallsPerRun);
+    expect(MAP_COMPONENT.policy.maxPerAnswer).toBe(PLACE_LIMITS.perAnswer);
+    expect(MAP_COMPONENT.policy.enforcedBy).toBe("server");
+    expect(MAP_COMPONENT.policy.switchName).toBe(MAP_PLACES_SKILL.name);
+    // P1: a general skill, so youth accounts have it (finance skills are the hidden ones).
+    expect(SKILL_CATALOGUE.find((e) => e.name === MAP_PLACES_SKILL.name)).toMatchObject({ finance: false });
+    expect(MAP_COMPONENT.message).toEqual({ kind: "optional-field", part: "table", field: "map" });
+  });
+
+  it("the tool description carries G2's four: when (and not), how many, whose values, what to say on failure", () => {
+    expect(MAP_PLACES_SKILL.description).toBe(MAP_PLACES_DESCRIPTION);
+    expect(MAP_PLACES_DESCRIPTION).toMatch(/Use it when .+; not for routes, distances or travel times\./);
+    expect(MAP_PLACES_DESCRIPTION).toContain(
+      `At most ${MAP_COMPONENT.policy.maxPerAnswer} searches per answer.`,
+    );
+    expect(MAP_PLACES_DESCRIPTION).toContain("do not write their coordinates or links");
+    expect(MAP_PLACES_DESCRIPTION).toContain("If the search fails or finds nothing, say so briefly.");
+  });
+
+  it("the document has the map's entry with every field F1–F11 filled", () => {
+    const doc = read("docs/decisions/answer-components.md");
+    const entry = doc.slice(doc.indexOf("## 지도 항목"));
+    expect(entry.length).toBeGreaterThan(0);
+    for (const f of ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11"]) {
+      const row = entry.split("\n").find((l) => l.startsWith(`| ${f} `));
+      expect(row, f).toBeDefined();
+      const value = row!.split("|")[2]!.trim();
+      expect(value.length, f).toBeGreaterThan(0);
+    }
+  });
+});
+
+/**
+ * #367 C8 (#362 C17): the instructions of the four earlier components are as they were at `726d6ef` — the text and the
+ * template version. Pinned here by their SHA-256: a later change to these sections bumps the template's version and
+ * notes it in docs/ops.md §14 (G3), and updates its pin here.
+ */
+const sha = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
+const versionOf = (t: string) => /^---\nid: ([a-z-]+)\nversion: (\d+)\n---\n/.exec(t)?.[2];
+function section(t: string, from: string, to: string): string {
+  const a = t.indexOf(`\n${from}\n`);
+  const b = t.indexOf(`\n${to}\n`, a + 1);
+  expect(a, from).toBeGreaterThan(-1);
+  expect(b, to).toBeGreaterThan(-1);
+  return t.slice(a + 1, b + 1);
+}
+function lineStarting(t: string, start: string): string {
+  const lines = t.split("\n").filter((l) => l.startsWith(start));
+  expect(lines, start).toHaveLength(1);
+  return lines[0]!;
+}
+
+describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — common@13", () => {
+    const t = read("apps/server/instructions/common.md");
+    expect(versionOf(t)).toBe("13");
+    expect(sha(section(t, "## 다이어그램", "## 출처"))).toBe(
+      "ae3ebd1719cd1c2c1ad8fce44ebc592429e40bb401a6613be415cbae845ec3c1",
+    );
+  });
+
+  it("finance.md: the two chart lines (the finance chart) — finance@8", () => {
+    const t = read("apps/server/instructions/finance.md");
+    expect(versionOf(t)).toBe("8");
+    const lines = [lineStarting(t, "- 주식·ETF의 기간·추세"), lineStarting(t, "- `finance_chart`의 가격 선")];
+    expect(sha(lines.join("\n"))).toBe("59ce5915bf1461f89a5d8ab7bf529ff0e18189234f49ae78564fd4c453ae5da5");
+  });
+
+  it("pictures.md: the whole file, its front matter too (answer pictures) — pictures@1", () => {
+    const t = read("apps/server/instructions/pictures.md");
+    expect(versionOf(t)).toBe("1");
+    expect(sha(t)).toBe("23a39d75bc306dbec22d9da612b2880cd9a27c47153586764e2c6fc837cb0a24");
+  });
+});

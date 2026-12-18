@@ -42,6 +42,7 @@ export * from "./visual/index.js";
 export * from "./visible.js";
 export * from "./web-images.js";
 export * from "./places.js";
+export * from "./answer-components.js";
 
 /** Response of `GET /api/health`. Shared by server and web so both sides agree on the shape. */
 export const HealthResponse = z.object({
