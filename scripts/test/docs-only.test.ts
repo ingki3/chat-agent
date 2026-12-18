@@ -8,9 +8,9 @@ import { describe, expect, it } from "vitest";
 // #219: the CI classifier that lets a documentation-only pull request skip the test and e2e shards.
 const CI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../ci");
 const SCRIPT = path.join(CI, "docs-only.sh");
-/** The `changes` job's script, run in `cwd`: its stdout (the verdict), stderr and exit status. */
-function changes(cwd: string, env: NodeJS.ProcessEnv = process.env) {
-  const r = spawnSync("bash", [path.join(CI, "changes.sh")], { cwd, env });
+/** The `changes` job's script, run in `cwd` for a pull request into `base`: its verdict, stderr and exit status. */
+function changes(cwd: string, env: NodeJS.ProcessEnv = process.env, base = "dev") {
+  const r = spawnSync("bash", [path.join(CI, "changes.sh"), base], { cwd, env });
   return { status: r.status, verdict: r.stdout.toString().trim(), stderr: r.stderr.toString() };
 }
 const classify = (input: Buffer | string) => execFileSync("bash", [SCRIPT], { input }).toString().trim();
@@ -21,6 +21,7 @@ const docsOnly = (paths: string[]) => classify(paths.map((p) => p + "\0").join("
 function inRepo(
   base: Record<string, string>,
   change: (git: (...args: string[]) => string, repo: string) => void,
+  into = "dev",
 ) {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "docs-only-"));
   try {
@@ -39,7 +40,7 @@ function inRepo(
     git("add", "-A");
     git("commit", "-qm", "change");
     // What the `changes` job in .github/workflows/ci.yml runs.
-    const r = changes(repo);
+    const r = changes(repo, process.env, into);
     expect(r.status).toBe(0);
     return { git, verdict: r.verdict };
   } finally {
@@ -75,6 +76,18 @@ describe("docs-only classifier (#219)", () => {
       expect(git("diff", "--name-only", "--cached").trim()).toBe("docs/trace-moved.md");
     });
     expect(verdict).toBe("false");
+  });
+
+  it("#377: documentation only into dev skips the shards; the same change in a release pull request (into main) does not", () => {
+    const docs = (repo: string) => {
+      fs.mkdirSync(path.join(repo, "docs"), { recursive: true });
+      fs.writeFileSync(path.join(repo, "docs/ops.md"), "# ops\nchanged\n");
+    };
+    // A normal documentation pull request (into dev): the shards are skipped (#219).
+    expect(inRepo({ "README.md": "x\n" }, (_git, repo) => docs(repo), "dev").verdict).toBe("true");
+    // A release pull request (dev → main) with the same documentation-only diff: never skipped as documentation — it
+    // runs everything (reusing a tree that already passed waits for #390).
+    expect(inRepo({ "README.md": "x\n" }, (_git, repo) => docs(repo), "main").verdict).toBe("false");
   });
 
   it("a Korean documentation path is not quoted away (core.quotepath=false, -z)", () => {

@@ -2884,7 +2884,7 @@ stopped: 최종 정비·회의록·다시 만들기 없음. ended: 더는 쓰지
   - 두 소스의 레벨을 확인하고, 올라간 조각을 페이지에서 디코딩해 각 톤의 세기(Goertzel)를 잰다. 조각 시작 시각은 `MediaRecorder.start`를 감싸 기록한다.
     - 탭+마이크: 탭 끊김을 본 **뒤에 시작한** 조각에 마이크 톤이 있고 탭 톤이 없어야 한다.
     - 탭만: 닫기 전에 보인 대본 한 줄과 그때 녹음 중이던 조각 번호를 잡아 둔다. 그 줄이 남아 있고, 그 번호를 넘는 조각이 없고, `/finish`가 그 번호로 1회, `/stop`이 0회여야 한다.
-  - 로컬 전체 실행에서는 desktop·mobile 뒤에 돈다(heavy와 같음). CI는 `e2e-shard`의 `meeting-tab` 행(정식 Chromium 설치, 전용 서버)에서 돈다. 단독 실행: `pnpm build && E2E_HEAVY_ALONE=1 pnpm e2e --project=meeting-tab`.
+  - 로컬 전체 실행에서는 desktop·mobile 뒤에 돈다(heavy와 같음). CI는 `e2e-shard`의 `meeting-tab` 행(정식 Chromium 설치, 전용 서버, `build` 작업이 만든 빌드를 받아 씀 — §57)에서 돈다. 단독 실행: `pnpm build && E2E_HEAVY_ALONE=1 pnpm e2e --project=meeting-tab`.
 
 ### 53.4 실시간 번역 (#287)
 
@@ -3000,10 +3000,10 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 원칙 S3. 셸에 실제 외부 서비스 키가 있어도 시험 코드를 돌리는 프로세스(vitest 워커, e2e 서버·워커, 그 자식)는 그 키 없이 시작한다.
 - **목록 한 곳:** `apps/server/src/external-keys.ts`의 `EXTERNAL_KEY_NAMES` — 설정이 읽는 런타임 자격 증명(`CLAUDE_API_KEY`·`CLAUDE_OAUTH_TOKEN`·`CODEX_API_KEY`)과 스킬 비밀(`SKILL_SECRET_NAMES`), SDK가 환경에서 직접 읽는 키(`ANTHROPIC_API_KEY`·`OPENAI_API_KEY`). 지금 11개. 다른 모듈을 읽지 않는 원본 그대로의 목록이라 두 시험 설정이 빌드 전에도 읽는다(`playwright test --list` 포함). `apps/server/test/no-external-keys.test.ts`가 이 목록이 설정이 읽는 키와 같은지 확인한다 — 스킬에 비밀을 더하거나 설정이 새 키를 읽으면 목록에 넣을 때까지 그 시험이 실패한다.
 - **시험 환경:** `apps/server/test/setup/no-external-keys.ts`의 `TEST_ENV` — 이 이름들을 빈 값(`""`)으로, 그리고 `DOTENV_OVERRIDE=false`. 지우지 않고 비우는 것은 dotenv가 이미 있는 변수를 건드리지 않기 때문이고(지우면 서버의 dotenv가 저장소 `.env`로 다시 채운다), `DOTENV_OVERRIDE=false`는 dotenv가 덮어쓰기 여부를 환경(`DOTENV_OVERRIDE`, 없으면 `DOTENV_CONFIG_OVERRIDE`)에서 읽기 때문이다 — 셸이 `true`면 `.env`가 빈 값을 다시 채운다. 설정은 빈 값을 '미설정'으로 읽는다.
-- **vitest:** `vitest.config.ts`가 읽히는 동안(모듈을 평가할 때) 본 프로세스 환경을 `TEST_ENV`로 덮는다. 리포터·준비 파일·워커가 모두 그 뒤에 이 환경에서 시작한다. 리포터는 Vitest가 그 환경에서 쓰는 기본 목록(`configDefaults.reporters` — GitHub Actions에서는 `github-actions`까지)에 `NoExternalKeys`를 더한 것이다. `NoExternalKeys`가 첫 단계(`onInit`)에서 러너를 다시 확인해, 키가 있거나 `DOTENV_OVERRIDE`가 `false`가 아니면 실행을 멈춘다(이름만 알림). 명령줄 `--reporter`로 리포터를 바꾸면 이 확인만 빠지고, 비우기는 그대로다.
+- **vitest:** `vitest.config.ts`가 읽히는 동안(모듈을 평가할 때) 본 프로세스 환경을 `TEST_ENV`로 덮는다. 리포터·준비 파일·워커가 모두 그 뒤에 이 환경에서 시작한다. 리포터는 Vitest가 그 환경에서 쓰는 기본 목록(`configDefaults.reporters` — GitHub Actions에서는 `github-actions`까지, 그 작업 요약은 끔)에 `NoExternalKeys`를 더하고, CI에서는 시험별 시간을 쓰는 `json`(`vitest-results.json`, §57)을 더한 것이다. `NoExternalKeys`가 첫 단계(`onInit`)에서 러너를 다시 확인해, 키가 있거나 `DOTENV_OVERRIDE`가 `false`가 아니면 실행을 멈춘다(이름만 알림). 명령줄 `--reporter`로 리포터를 바꾸면 이 확인만 빠지고, 비우기는 그대로다.
 - **e2e:** `playwright.config.ts`가 읽힐 때 러너 환경을 같은 `TEST_ENV`로 덮고(워커가 물려받는다), e2e 서버에도 `TEST_ENV`를 준다. e2e 실행 표시(`FAKE_RUNTIME_IN_PRODUCTION=e2e`)가 있으면 서버는 이 이름 중 하나라도 값이 있을 때 시작하지 않는다 — `loadConfig`에서, 데이터 폴더나 공급자를 열기 전에, 이름만 알린다.
 - **러너:** 셸이 띄운 vitest·Playwright 본 프로세스는 셸 환경을 받지만, 설정을 읽는 동안 비우고 시험 코드를 돌리지 않는다.
-- **CI:** `pnpm test`·`pnpm e2e` 단계 환경에 합성 값(`OPENROUTER_API_KEY`·`SERPER_API_KEY`·`GEMINI_API_KEY`)을 넣어 이 상황을 매번 재현한다.
+- **CI:** `pnpm test`·`pnpm e2e` 단계 환경에 `EXTERNAL_KEY_NAMES`의 이름 전부를 합성 값으로 넣어(`scripts/ci/synthetic-keys.ts`, #377) 이 상황을 매번 재현한다.
 - **범위:** 막는 것은 키가 필요한 외부 호출이다(키가 비어 열리지 않는다). 키 없는 바깥 호출 — 가짜 웹 작업자가 등록되지 않은 검색·가져오기를 실제 작업자로 넘기는 것, `SKILLS_LIVE=1` 실측의 키 없는 조회 — 은 #315에서 다룬다. 실측 시험은 모두 켜야만 돈다(`SKILLS_LIVE=1`·`AUDIO_LIVE=1`·`YTDLP_LIVE=1`·`E2E_NETWORK=1`). 평소 실행과 CI는 켜지 않는다.
 - **확인:** `apps/server/test/no-external-keys.test.ts`(목록, 시험 프로세스·자식 프로세스, `.env`가 채우지 못함 — 서버처럼 읽는 자식까지, 러너의 첫 단계 확인, e2e 실행 거부 — 실제 서버 시작 경로에서 데이터 폴더를 만들기 전), `e2e/no-external-keys.spec.ts`(워커, e2e 서버에 주는 환경), `e2e/media-admin.spec.ts`(셸에 합성 `OPENROUTER_API_KEY`가 있어도 '키 없음'으로 시작).
 
@@ -3068,3 +3068,70 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
   - 계측 확인: `e2e/thread-follow-probe.spec.ts`의 글 단위 경우(그대로·위아래 150px·첫 정지 프레임 밀었다 되돌림·같은 자리에 다시 그림·메시지 안에서 150px, 위쪽 끝에 걸친 줄만 움직임·그 아래 줄만 움직임 — 걸친 줄은 8px 위와 0.25px만 걸침), 카드 경우(정상·한 단계 80px 밖·보고서 없는 끝·요약 없는 끝·요약이 늦게·보고서가 먼저·#366 꼴의 끝(머리 글·plain 요약 미리보기·보고서)·plain 요약 미리보기만·단계 건너뜀·카드가 메시지보다 늦게), 청크 경우(JS만 옴·CSS가 먼저·JS가 먼저), 결과 링크 대상 경우(그대로·한 프레임 14px 이동 후 복귀·창 후반 이동·버튼 한 프레임 빠짐·버튼 빠짐과 다른 프레임 맨 아래 50px·맨 아래 50px에서 들어옴), 대화 모양(끝난 답 4개·마지막이 진행 중), 입력 시각(휠·터치), 판정 함수의 합성 기록(C5 대상, 창 끝 평문, 목록 응답 시각 없음·0·첫 표시 뒤, 대화 모양, plain 텍스트 조각 수), 손가락의 뗀 순간(페이지가 `touchend`에서 14px 옮김·그대로 — mobile), 버튼 추가 순서(답·스레드와 같은 묶음에서 뒤·앞, 이미 있던 버튼), 카드 아래 끝(스레드 아래 끝과 같음·0.75px 아래), 대상 위의 끝난 답(위 끝난 3개·진행 중 1개, 아래 끝난 2개 → 3).
 - **다른 시험 파일:** `e2e/thread-follow-scrollbar.spec.ts`(스크롤바 끌기)는 desktop만 돈다. headless의 `--hide-scrollbars`를 빼고 오버레이 스크롤바를 꺼서(`--disable-features=OverlayScrollbar,FluentOverlayScrollbar`) 폭이 있는 스크롤바를 실제로 끈다. `e2e/meeting.spec.ts`는 회의 대화 두 너비를, `e2e/chat.spec.ts`는 올려 읽기와 "↓ 맨 아래로"를 확인한다.
 - **시험에서의 사용자 스크롤:** 실제 입력(휠·키·스크롤바 끌기·CDP `Input.dispatchTouchEvent` 터치 획)으로 하고, 코드의 `scrollTo`·`scrollIntoViewIfNeeded`로 흉내 내지 않는다. CDP `Input.synthesizeScrollGesture`의 터치 제스처는 Linux headless Chromium에서 움직임 없이 누름·뗌만 보내 아무것도 스크롤하지 않는다(PR #352 CI, Playwright 1.65 이미지에서 확인). 그래서 쓰지 않는다.
+
+## 57. CI — PR에서만(병합 뒤 재시험 없음), 시간 예산, 느린 시험 따로, 재시도 없음 (#377)
+원칙 T4~T7(#317). 시험은 `.github/workflows/ci.yml`, 캐시 데우기는 `.github/workflows/cache.yml`, 두 워크플로가 함께 쓰는 설치 단계는 `.github/actions/setup/action.yml`이다.
+
+### 57.1 언제 도는가 (T4)
+- `ci`는 dev·main 대상 PR에서만 돈다. 병합 뒤(push)에는 돌지 않는다 — dev는 최신 dev 위의 PR만 병합되고(브랜치 보호 strict), main은 dev만 받으므로(`main-source`) 병합 결과는 PR이 시험한 트리와 같다.
+- **같은 트리 재사용은 아직 없다(#390)**: 이미 통과한 트리의 결과를 다시 쓰는 일(원칙 T4의 같은 트리 결과 재사용 규칙)은 #390에서 한다(2026-12-19 결정 — 실행 당시의 기준 커밋을 GitHub 기록으로 확정하는 문제가 남음). 그때까지 릴리즈 PR을 포함한 모든 PR이 test·e2e 묶음을 전부 돈다.
+- dev 대상의 문서만 바꾼 PR(#219)은 지금처럼 test·e2e 묶음을 건너뛰고, 필수 검사 `test`·`e2e`는 성공으로 보고된다(`scripts/ci/aggregate.sh`). lint·typecheck·build는 늘 돈다.
+- 릴리즈 PR(dev→main)은 문서만 바뀌었어도 '문서만'으로 건너뛰지 않고 전부 돈다(`scripts/ci/changes.sh`가 main 대상이면 언제나 `false`).
+- 필수 검사 이름(dev: lint·typecheck·test·build·e2e, main: 여기에 `main-source`)과 브랜치 보호는 바뀌지 않았다. 토큰 권한은 워크플로 전체가 `contents: read`이고, `summary`만 이 실행의 작업 기록을 읽는 `actions: read`(작업별 시간 표)를 더 갖는다. 쓰기 권한은 어디에도 없다.
+
+### 57.2 작업
+| 작업 | 하는 일 |
+|---|---|
+| `changes` | dev 대상의 문서만 바꾼 PR인지 |
+| `lint`·`typecheck` | 지금과 같음 |
+| `build` | `pnpm build` 한 번. 산출물 `e2e-build`(30일 — GitHub가 실패한 작업을 다시 돌릴 수 있는 기간)에 실행 번호와 커밋(`build-info.txt`)을 함께 둠 |
+| `test shard 1-of-3`~`3-of-3` | 태그 없는 vitest 시험(`--tags-filter '!slow && !browser'`), 파일 단위 3등분. 경로로 빼는 파일: `artifact-export.test.ts`(CI에서는 셸 없이 불러오기도 못 함 — tagged에서 돎), `file-tools.test.ts`(혼자 5~6분이라 따로 — T5) |
+| `test shard file-tools` | `apps/server/test/file-tools.test.ts` 하나(태그 없는 시험) |
+| `test shard tagged` | 태그 `slow`(20초 넘는 시험)와 `browser`(실제 Chrome Headless Shell이 필요한 시험 — `artifact-export.test.ts` 머리의 `// @module-tag browser`). 셸은 이 작업만 설치 |
+| `e2e shard <n>-of-6` | desktop·mobile의 `@slow`가 아닌 시험, 시험 개수로 6등분 |
+| `e2e shard slow` | desktop·mobile의 `@slow` 시험(시험마다 `test.setTimeout`) — 늘어 7:00을 넘으면 `--shard`로 나눔 |
+| `e2e shard heavy`·`meeting-tab` | 지금처럼 자기 서버에서(`@heavy` #150, 탭 녹음 #277) |
+| `test`·`e2e` | 필수 검사 — 묶음이 모두 통과했거나, 문서만 바꾼 PR이라 건너뛰었을 때 통과 |
+| `summary` | 시간 표·경고, 20초 넘은 시험, 시험 수 |
+
+- e2e 묶음은 빌드하지 않고 `build`의 산출물을 받아, 실행 번호와 커밋이 자기 것인지 확인한 뒤 시험한다. 실패한 작업만 다시 돌리면 같은 실행·같은 커밋의 빌드를 다시 쓴다.
+- **묶음을 더할 때**(예: #376의 `big-upload`): `test-shard`나 `e2e-shard` 행렬의 `include`에 `id`가 있는 줄을 하나 더한다(예: `id: big-upload`, `args: "…"`, `heavy_alone: "1"`). 작업 이름(`e2e shard big-upload`)·시간 표·경고(T5)·시험별 시간 로그·결과 올리기(`results-e2e-big-upload`)는 행렬을 따라 저절로 붙는다. 지킬 것:
+  - 한 시험은 한 묶음에서만 돈다 — 새 줄이 가져가는 시험은 원래 돌던 줄에서 뺀다(예: `heavy` 줄에 `--grep-invert @big-upload`). 아니면 요약의 '시험 수'가 '두 번 돎'으로 적는다.
+  - 20초 넘는 시험은 표시(`@slow`, 또는 따로 도는 `@heavy`)와 시험마다 시간 제한을 단다(T6). 재시도는 켜지 않는다(T7 — `retries: 0`·`--retries=0`은 써도 되고, 1 이상은 규칙 시험이 막는다).
+  - 묶음도 작업 7:00 안이다(T5). 작업의 멈춤 방지 상한(`timeout-minutes`)은 예산과 별개라 줄마다 둬도 된다.
+  - 요약은 `results-e2e-<id>`를 Playwright 결과로, `results-test-<id>`를 vitest 결과로 읽는다(vitest는 `tagged`가 아니면 일반 묶음으로 친다). e2e 줄에서 vitest도 돌리면(예: 500MB 서버 시험) 시험별 시간은 그 단계 뒤 `node scripts/ci/timing.mjs tests vitest vitest-results.json`으로 로그에만 찍고 `results-test-*`로 올리지 않는다 — 올리면 요약이 일반 묶음의 20초 넘음으로 적는다. 그 시험은 다른 vitest 묶음에서 조건(환경 변수)으로 건너뛰게 두면 시험 수에 '원래 건너뜀'으로 잡힌다.
+
+### 57.3 시간 예산과 실행 요약 (T5)
+- 작업마다 7:00, 실행 10:00이다. 작업 시간은 GitHub의 작업 시간(시작~끝, 러너를 기다린 시간 제외)이고, 실행 시간은 이번 시도의 첫 작업 시작~마지막 작업 끝이다(`summary` 작업은 뺌).
+- `summary`(`scripts/ci/timing.mjs summary`)가 실행 요약에 표 하나를 쓰고, 예산을 넘은 작업·실행에만 경고(`::warning`)를 낸다. 경고는 실행을 실패시키지 않는다. 20초 넘은 시험, 결과가 없는 묶음, 시험 수는 일반 진단으로 적는다.
+- 시험을 더한 PR이 예산을 넘기면 그 PR에서 묶음을 다시 나눈다(`ci.yml`의 행렬). 러너 시간 합은 목표가 아니라 요약에 기록만 한다.
+
+### 57.4 느린 시험 (T6)
+- 한 번에 20초를 넘는 시험은 표시를 붙여 따로 돈다. vitest는 시험 옵션 `{ tags: ["slow"], timeout: <ms> }`, e2e는 `{ tag: "@slow" }`와 `test.setTimeout(<ms>)`이다. 시간 제한은 시험마다 적는다(기본 제한에 기대지 않음).
+- 평소에는 빠르지만 한 번이라도 20초를 넘은 시험도 같다. 예: `e2e/optimistic-send.spec.ts`의 r11 "uncertain for life"는 평소 1초 안팎인데 mobile에서 30초 제한까지 멈춘 적이 있어(원인은 #325) `@slow`·자기 제한 30초로 slow 묶음에서 돈다.
+- 판정은 CI의 시험별 시간이다. 묶음마다 모든 시험의 이름·프로젝트·시간을 작업 로그에 찍고(`timing.mjs tests`), 요약이 20초 넘은 시험을 모은다. 일반 묶음에서 20초를 넘은 시험이 보이면 그 PR에서 표시와 제한을 붙이고 묶음 시간을 다시 본다. 결과 파일이 없는 묶음은 '결과 없음'으로 적고 초과 0건으로 치지 않는다.
+- `@heavy`(#150)는 서버를 붙잡는 시험의 표시로 그대로이고, 따로 도는 묶음이라 T6의 표시로도 친다.
+- 태그는 `vitest.config.ts`의 `tags`에 정의한 것만 쓸 수 있다(모르는 태그는 실패). 파일 전체에 붙이는 `// @module-tag <이름>` 주석은 Vitest가 파일 어디에서나 읽으므로, 시험 글이나 문자열에 그 모양을 그대로 쓰지 않는다(그 파일이 통째로 태그를 받음).
+
+### 57.5 재시도 없음 (T7)
+- Playwright(`retries: 0`)·vitest(`retry: 0`) 모두 자동 재시도가 없다. 첫 시도에 실패하면 같은 코드에서 실패한 작업만 1번 다시 돌린다(GitHub 'Re-run failed jobs'). 다시 나면 원인 이슈로 고친다. 부하로 시간 제한에 걸리는 시험은 #325에 실행 번호와 함께 모은다.
+- 설치 단계의 내려받기 재시도(apt 미러)는 시험 재시도가 아니다.
+
+### 57.6 시험 수 — 묶음이 시험을 빠뜨리거나 두 번 돌리지 않는지
+- 요약의 '시험 수' 표가 센다. vitest는 결과의 태그로 시험이 가야 할 묶음(일반·tagged)을 알고, 돎·원래 건너뜀·필터로 뺌·빠짐·두 번 돎·다른 묶음에서 돎을 가른다(tagged 묶음이 모든 파일을 불러오므로 시험 목록 전체가 결과에 있다). e2e는 setup을 따로 세고(묶음마다 돎), 빠짐은 `playwright test --list --reporter=json`과 대조한다.
+
+### 57.7 캐시 (`cache.yml`)
+- PR 실행이 저장한 캐시는 그 PR만 쓴다. 여러 PR이 함께 받는 캐시(pnpm 저장소·헤드리스 셸·정식 Chromium)는 `cache.yml`이 시험 없이 만든다.
+  - push: 키에 들어가는 파일(`pnpm-lock.yaml`·`package.json`·`.node-version`·설치 단계)이 바뀐 dev·main 병합 뒤, 그 브랜치의 키를 그 브랜치 범위에 저장한다.
+  - 매일 한 번(기본 브랜치 main에서 — GitHub는 정기 실행을 늦추거나 거를 수 있다)과 손으로: dev·main 각각의 키를 main 범위에 저장한다 — 모든 PR이 읽는다. 캐시는 실행이 속한 ref에 저장되고, 다른 브랜치를 체크아웃해도 바뀌지 않는다. 그래서 손으로 돌릴 때는 main을 고른다 — 다른 브랜치나 태그에서 돌리면 첫 단계에서 멈춘다. 그 단계는 `$GITHUB_REF`가 `refs/heads/main`과 글자 그대로 같은지 Bash로 본다(워크플로 식의 비교는 대소문자를 가리지 않아 `Main` 브랜치도 통과시키므로 쓰지 않는다).
+- 키: pnpm은 잠금 파일, 브라우저는 Playwright 판과 러너 OS 이미지(`.github/actions/setup/action.yml`). 보장(계획 승인 보충 ④): 그 키의 공용 캐시가 만들어진 뒤 처음 도는 PR부터 적중한다. 공용 캐시가 만들어지기까지 걸리는 시간은 보장하지 않는다.
+
+### 57.8 고정한 action (S7)
+- 모든 action을 나온 지 2주 지난 판의 커밋 SHA로 고정했다(지금의 `v4` 태그가 가리키는 커밋과 같음): `actions/checkout` v4.4.0, `pnpm/action-setup` v4.3.0, `actions/setup-node` v4.4.0, `actions/cache` v4.3.0, `actions/upload-artifact` v4.6.2, `actions/download-artifact` v4.3.0. 2주 규칙의 예외는 없다.
+
+### 57.9 시험
+- `scripts/test/ci-timing.test.ts`(시간 표·경계 6:59·7:00·7:01·9:59·10:00·10:01, 20초 넘은 시험, 시험 수), `ci-rules.test.ts`(워크플로·설정의 규칙: push 없음, 필수 검사 이름, 최소 권한(`summary`의 `actions: read`만 더함), 같은 트리 재사용 경로 없음(#390), SHA 고정, 빌드 한 번, 태그, `@slow` e2e 시험마다 제한, 재시도 0, 캐시 수동 실행의 첫 단계를 `main`·`Main`·`MAIN`·`dev`·태그로 실행, 필수 검사 판정 `aggregate.sh`), `docs-only.test.ts`(dev 대상 문서만 PR은 건너뜀, 같은 diff의 릴리즈 PR은 건너뛰지 않음).
+
+### 57.10 묶음 수의 근거 (2026-12-18, #377의 PR 실행)
+- 첫 측정(재시도 없음, e2e 5등분·vitest 4등분): e2e 일반 묶음 4:45~6:37, vitest 4-of-4 6:25(`file-tools.test.ts` 한 파일이 355초). 20초 넘은 e2e 시험은 회의 라이브 패널(52초)과 스레드 따라가기 C1·C2a·C3·스크롤바(20~25초)였다.
+- 지금 구성(e2e 6등분 + slow, vitest 3등분 + file-tools + tagged — 30초에서 한 번 멈춘 r11을 slow로 옮긴 뒤, dev `494db93` 위)의 판정 실행 3번(`374a7d4`·`c28c1fb`·`b405144`의 첫 시도): 가장 긴 작업 5:14~5:36, 실행 6:05~6:58(요약 작업 뺌), 러너 시간 합 54:39~56:31. 20초 넘은 시험은 모두 tagged·slow 묶음에 있었다(일반 묶음 0). 묶음이 7:00에 가까워지면 여기 숫자를 보고 묶음 수를 늘린다.

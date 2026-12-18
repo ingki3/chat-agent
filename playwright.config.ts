@@ -64,8 +64,12 @@ export default defineConfig({
   testDir: "e2e",
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
-  retries: process.env.CI ? 1 : 0,
-  reporter: process.env.CI ? [["github"], ["html", { open: "never" }]] : "list",
+  // Principle T7 (#377): no test is retried by itself — a failure shows; the failed job is re-run by hand, once.
+  retries: 0,
+  // In CI also every test's time, for the run summary and the shard's log (#377, principle T6).
+  reporter: process.env.CI
+    ? [["github"], ["html", { open: "never" }], ["json", { outputFile: "e2e-results.json" }]]
+    : "list",
   use: { baseURL: `http://127.0.0.1:${PORT}`, trace: "retain-on-failure" },
   projects: [
     // Creates the admin through the first-run screen and the family accounts; everything else depends on it.
