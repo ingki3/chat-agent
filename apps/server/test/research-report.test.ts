@@ -1232,6 +1232,10 @@ describe("#370: a raw U+FEFF at a line's start in the report, and lines with not
     r = clean(`${BOM}- 항목이에요[1].`);
     expect(r.body).toBe(`## 요약\n\n${BOM}- 항목이에요[1].\n\n## 다음\n\n본문[1].`);
     expect(r.removed).toBe(0);
+    // After a list marker and at a line's end: the line is trimmed of the #242 spaces only, its U+FEFF kept.
+    r = clean(`- ${BOM}항목이에요[1].\n- 둘째예요[1].${BOM}`);
+    expect(r.body).toBe(`## 요약\n\n- ${BOM}항목이에요[1].\n- 둘째예요[1].${BOM}\n\n## 다음\n\n본문[1].`);
+    expect(r.removed).toBe(0);
     r = clean(`${BOM}1. 첫째예요[1].\n2. 둘째예요[1].`);
     expect(r.body).toBe(`## 요약\n\n${BOM}1. 첫째예요[1].\n2. 둘째예요[1].\n\n## 다음\n\n본문[1].`);
     expect(r.removed).toBe(0);
