@@ -792,7 +792,7 @@ describe("C9 — a zip refused whole, with its reason", () => {
   });
 });
 
-describe("reviews 2–4: ZIP64 only where it is, one end record, split archives", () => {
+describe("reviews 2–5: ZIP64 only where it is, one end record, split archives", () => {
   /** A locator's signature and 16 bytes: what a ZIP64 locator would be, as the last bytes of the directory. */
   const LOCATOR_BYTES = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16)]);
   const LOCATOR_NAME = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16, 0x78)]);
@@ -960,6 +960,34 @@ describe("reviews 2–4: ZIP64 only where it is, one end record, split archives"
     expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unreadable"));
   });
 
+  it("a count the directory does not hold is damage, not too many entries (review 5): 5,000 entries declared as 5,001 or 4,999 — zip_unreadable, nothing stored; 5,000 as 5,000 is taken (the limit) and 5,001 as 5,001 is zip_too_large", async () => {
+    // One note and folder entries (left out without a word): a directory of 5,000 or 5,001 real entries.
+    const entries = (n: number): Entry[] => [
+      OK_ENTRY,
+      ...Array.from({ length: n - 1 }, (_, i): Entry => ({ name: `d${i}/`, method: 0 })),
+    ];
+    const out = await refusedAs([
+      ["5,000 declared as 5,001", makeZip(entries(5000), { count: 5001 })],
+      ["5,000 declared as 4,999", makeZip(entries(5000), { count: 4999 })],
+      ["5,001 declared as 5,001", makeZip(entries(5001))],
+    ]);
+    expect(out).toEqual({
+      "5,000 declared as 5,001": "422 zip_unreadable",
+      "5,000 declared as 4,999": "422 zip_unreadable",
+      "5,001 declared as 5,001": "422 zip_too_large",
+    });
+    expect(await posted([["5,000 declared as 5,000", makeZip(entries(5000))]])).toEqual({
+      "5,000 declared as 5,000": "201 메모.txt",
+    });
+    // The extractor and xlsx_fill read through the same reader: damaged (doc_file_invalid), not too large.
+    expect(() => openZip(makeZip(entries(5000), { count: 5001 }))).toThrow(
+      expect.objectContaining({ code: "extract_zip_invalid", reason: "damaged" }),
+    );
+    expect(() => openZip(makeZip(entries(5001)))).toThrow(
+      expect.objectContaining({ code: "extract_too_large", reason: "entries" }),
+    );
+  });
+
   it("a digital signature record closing the directory: taken (its length counted)", async () => {
     const one = makeZip([OK_ENTRY]);
     // The directory ends 22 bytes before the end; put the record there and count it in the directory's size.
@@ -1012,73 +1040,63 @@ describe("reviews 2–4: ZIP64 only where it is, one end record, split archives"
     expect(filled.report?.written).toHaveLength(1);
   });
 
-  it("a document and a workbook whose archive comment holds the end signatures: refused by the upload, the extractor and xlsx_fill alike, as before #372 — 415, extract_zip_invalid, doc_file_invalid (review 3)", async () => {
-    const comment = Buffer.from("see PK\x05\x06 and PK\x06\x07 in the comment", "latin1");
-    const docx = withArchiveComment(fs.readFileSync(path.join(EXTRACT_FIX, "sample.docx")), comment);
-    const xlsx = withArchiveComment(fs.readFileSync(path.join(XLSX_FIX, "fill-form.xlsx")), comment);
+  it("documents and workbooks whose archive comment holds end-record signatures, by the bytes from the signature to the end and by what the comment holds (reviews 3–5): what the upload, the extractor and xlsx_fill answer", async () => {
+    const SIGNATURE = Buffer.from("PK\x05\x06", "latin1");
+    const rows: [string, Buffer][] = [
+      ["4 bytes: the signature", SIGNATURE],
+      ["21 bytes: the signature and 17 x", Buffer.concat([SIGNATURE, Buffer.alloc(17, 0x78)])],
+      ["22 bytes: the signature and 18 x", Buffer.concat([SIGNATURE, Buffer.alloc(18, 0x78)])],
+      [
+        "28 bytes: words around both end signatures",
+        Buffer.from("see PK\x05\x06 and PK\x06\x07 in the comment", "latin1"),
+      ],
+      // Before #372 the extractor read this record's count (0x2020): too large there, damaged here.
+      [
+        "24 bytes: the signature, 4 zero bytes and 20 spaces",
+        Buffer.concat([SIGNATURE, Buffer.alloc(4), Buffer.alloc(20, 0x20)]),
+      ],
+      // The upload's detector takes the first (34 bytes to the end); the extractor the last (4 bytes to the end).
+      [
+        "two signatures, the last 4 bytes from the end",
+        Buffer.concat([SIGNATURE, Buffer.alloc(26, 0x78), SIGNATURE]),
+      ],
+    ];
     const { app, f } = await newApp();
-    const conv = app.conversations!.create(f.users.owner.id);
-    for (const [name, body] of [
-      ["문서.docx", docx],
-      ["표.xlsx", xlsx],
-    ] as const) {
-      const r = await upload(app, f.cookies.owner, conv.id, name, body);
-      expect(`${r.statusCode} ${r.json<{ error: string }>().error}`, name).toBe("415 file_type_mismatch");
-    }
-    expect(app.files!.list(conv.id)).toEqual([]);
     const dir = tmp();
-    fs.writeFileSync(path.join(dir, "c.docx"), docx);
-    fs.writeFileSync(path.join(dir, "c.xlsx"), xlsx);
-    await expect(extractRun({ path: path.join(dir, "c.docx"), kind: "docx" })).rejects.toMatchObject({
-      code: "extract_zip_invalid",
-    });
-    await expect(extractRun({ path: path.join(dir, "c.xlsx"), kind: "xlsx" })).rejects.toMatchObject({
-      code: "extract_zip_invalid",
-    });
-    const r = await inProcessDocRunner()({
-      kind: "xlsx_fill",
-      fill: {
-        file: xlsx.toString("base64"),
-        overwrite: false,
-        sheets: [{ sheet: 1, cells: [{ i: 0, ...parseCellRef("AB2")!, value: "채움" }] }],
-      },
-    } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
-    expect(r).toEqual({ ok: false, code: "doc_file_invalid" });
-  });
-
-  it("a document and a workbook whose comment ends in an end-record signature with fewer than 22 bytes after it (review 4): the upload stores them, as before #372 (its detector looks from 22 bytes before the end); the extractor refuses them (extract_zip_invalid) and xlsx_fill too (doc_file_invalid)", async () => {
-    const { app, f } = await newApp();
-    const conv = app.conversations!.create(f.users.owner.id);
-    const dir = tmp();
-    for (const [what, comment] of [
-      ["4 bytes", Buffer.from("PK\x05\x06", "latin1")],
-      ["21 bytes", Buffer.concat([Buffer.from("PK\x05\x06", "latin1"), Buffer.alloc(17, 0x78)])],
-    ] as const) {
+    const out: Record<string, string> = {};
+    for (const [what, comment] of rows) {
       const docx = withArchiveComment(fs.readFileSync(path.join(EXTRACT_FIX, "sample.docx")), comment);
       const xlsx = withArchiveComment(fs.readFileSync(path.join(XLSX_FIX, "fill-form.xlsx")), comment);
-      // The upload: stored (201), and read as a stored file is — refused by the extractor.
-      const ids: string[] = [];
+      const conv = app.conversations!.create(f.users.owner.id);
+      // The upload — and when it stores the file, what reading it as an upload gives.
+      const uploads: string[] = [];
       for (const [name, body] of [
         ["문서.docx", docx],
         ["표.xlsx", xlsx],
       ] as const) {
         const r = await upload(app, f.cookies.owner, conv.id, name, body);
-        expect(r.statusCode, `${what} ${name}`).toBe(201);
-        ids.push(r.json<UploadedFile>().id);
+        if (r.statusCode !== 201) {
+          uploads.push(`${r.statusCode} ${r.json<{ error: string }>().error}`);
+          continue;
+        }
+        await app.fileExtracts!.idle();
+        const e = app.fileExtracts!.get(r.json<UploadedFile>().id);
+        uploads.push(`201 ${e?.status} ${e?.code}`);
       }
-      await app.fileExtracts!.idle();
-      expect(
-        ids.map((id) => {
-          const e = app.fileExtracts!.get(id);
-          return `${e?.status} ${e?.code}`;
-        }),
-        what,
-      ).toEqual(["failed extract_zip_invalid", "failed extract_zip_invalid"]);
-      fs.writeFileSync(path.join(dir, "c.docx"), docx);
-      await expect(extractRun({ path: path.join(dir, "c.docx"), kind: "docx" })).rejects.toMatchObject({
-        code: "extract_zip_invalid",
-      });
-      const r = await inProcessDocRunner()({
+      const extracted: string[] = [];
+      for (const [file, body, kind] of [
+        ["c.docx", docx, "docx"],
+        ["c.xlsx", xlsx, "xlsx"],
+      ] as const) {
+        fs.writeFileSync(path.join(dir, file), body);
+        extracted.push(
+          await extractRun({ path: path.join(dir, file), kind }).then(
+            () => "read",
+            (e: { code?: string }) => String(e.code),
+          ),
+        );
+      }
+      const filled = await inProcessDocRunner()({
         kind: "xlsx_fill",
         fill: {
           file: xlsx.toString("base64"),
@@ -1086,8 +1104,21 @@ describe("reviews 2–4: ZIP64 only where it is, one end record, split archives"
           sheets: [{ sheet: 1, cells: [{ i: 0, ...parseCellRef("AB2")!, value: "채움" }] }],
         },
       } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
-      expect(r, what).toEqual({ ok: false, code: "doc_file_invalid" });
+      out[what] = `upload ${uploads.join(", ")} | extractor ${extracted.join(", ")} | xlsx_fill ${
+        filled.ok ? "ok" : filled.code
+      }`;
     }
+    const stored = "upload 201 failed extract_zip_invalid, 201 failed extract_zip_invalid";
+    const refused = "upload 415 file_type_mismatch, 415 file_type_mismatch";
+    const read = "extractor extract_zip_invalid, extract_zip_invalid | xlsx_fill doc_file_invalid";
+    expect(out).toEqual({
+      "4 bytes: the signature": `${stored} | ${read}`,
+      "21 bytes: the signature and 17 x": `${stored} | ${read}`,
+      "22 bytes: the signature and 18 x": `${refused} | ${read}`,
+      "28 bytes: words around both end signatures": `${refused} | ${read}`,
+      "24 bytes: the signature, 4 zero bytes and 20 spaces": `${refused} | ${read}`,
+      "two signatures, the last 4 bytes from the end": `${refused} | ${read}`,
+    });
   });
 
   it("documents with ZIP64 marks in their local headers only (as force_zip64 writes them) are refused by the extractor and xlsx_fill too — the change the decision record states", async () => {

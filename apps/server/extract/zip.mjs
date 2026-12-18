@@ -10,9 +10,9 @@
 // (the end record or an entry's own disk), encrypted entries, methods other than stored/deflate, duplicate paths (the
 // same name bytes whatever the UTF-8 flag says: review 3 — and, for the readers that look entries up by name, the same
 // read name), an end-record signature with no whole record after it (review 4), a central directory that is not as
-// long as the end record says, does not end right where the end record starts or is too short for the entries it
-// counts, entries whose local header or data lie outside the archive's data or overlap each other, sizes or CRC-32
-// that do not match. The structure is checked for every entry when the archive is opened, whether the entry is ever
+// long as the end record says, does not end right where the end record starts or does not hold as many entries as it
+// counts (walked by their lengths before the count is believed: review 5), entries whose local header or data lie
+// outside the archive's data or overlap each other, sizes or CRC-32 that do not match. The structure is checked for every entry when the archive is opened, whether the entry is ever
 // read or not; an entry's own CRC and size only when it is read.
 //
 // The zip receiver (#372, unzip.mjs) reads its archives through this same reader: every refusal carries one fixed
@@ -168,16 +168,23 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
     throw refuse("extract_zip_invalid", "zip64");
   if (disk !== 0 || cdDisk !== 0 || countHere !== count) throw refuse("extract_zip_invalid", "split");
   // The record holds before its count is believed (review 4: a comment's bytes read as a record were "too many
-  // entries"): its comment inside the bytes (review 1); the directory ending right where the record starts — nothing
-  // between them: a ZIP64 archive's own end record and locator are there, whatever they say (review 3); at least 46
-  // bytes for each entry it counts, and an entry header where it starts. Only then is the count a real one.
-  if (
-    eocd + 22 + commentLen > buf.length ||
-    cdOffset + cdSize !== eocd ||
-    cdSize < count * 46 ||
-    (count > 0 && buf.readUInt32LE(cdOffset) !== CEN)
-  )
+  // entries"): its comment inside the bytes (review 1), and the directory ending right where the record starts —
+  // nothing between them: a ZIP64 archive's own end record and locator are there, whatever they say (review 3).
+  if (eocd + 22 + commentLen > buf.length || cdOffset + cdSize !== eocd)
     throw refuse("extract_zip_invalid", "damaged");
+  // Then the directory's entries, walked by their own lengths: exactly as many as the record counts, the last one
+  // ending where the directory does (a digital signature record may close it). A count the directory does not hold —
+  // more or fewer — is damage; only entries that are really there past the limit are too many (review 5: 5,000
+  // entries with 5,001 declared were "too many").
+  let walked = 0;
+  let q = cdOffset;
+  while (walked < count && q + 46 <= cdOffset + cdSize && buf.readUInt32LE(q) === CEN) {
+    q += 46 + buf.readUInt16LE(q + 28) + buf.readUInt16LE(q + 30) + buf.readUInt16LE(q + 32);
+    walked++;
+  }
+  if (q + 6 <= cdOffset + cdSize && buf.readUInt32LE(q) === DIGITAL_SIGNATURE)
+    q += 6 + buf.readUInt16LE(q + 4);
+  if (walked !== count || q !== cdOffset + cdSize) throw refuse("extract_zip_invalid", "damaged");
   if (count > limits.maxEntries) throw refuse("extract_too_large", "entries");
 
   /** Every entry's record, by its place in the directory. */
