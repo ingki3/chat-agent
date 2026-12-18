@@ -345,7 +345,7 @@ export function skillSendGate(
     // it), no folded continuation line (obs-fold, a line starting with SP or HTAB — review #174 round 2: a fold
     // `X-Debug: x\r\n X-API-KEY: <key>` is the value of X-Debug to a parser, not a header of its own). Names are
     // compared as they are, without any trimming.
-    let headers = lines.slice(1);
+    const headers = lines.slice(1);
     const fields: { name: string; value: string }[] = [];
     for (const h of headers) {
       const f = HEADER_FIELD.exec(h);
@@ -360,6 +360,10 @@ export function skillSendGate(
     const announced = Number(length);
     if (announced > SKILL_BODY_MAX || inline.length > announced) return false;
     let target = m[2]!;
+    // The header lines of declared secrets, by their index in the head as sent (`fields`): taken out together, once
+    // every place has been looked at (#364 — a second header secret on the same host was taken out by an index that
+    // no longer matched once the first one was gone, so its line stayed and the request was refused).
+    const declared = new Set<number>();
     for (const p of places.filter((x) => x.host === host)) {
       if ("param" in p) {
         const removed = withoutParam(target, p.param, p.value);
@@ -370,10 +374,11 @@ export function skillSendGate(
         const named = fields.flatMap((f, j) => (f.name === name ? [j] : []));
         if (named.length > 1) return false;
         const i = named[0];
-        if (i !== undefined && fields[i]!.value === p.value) headers = headers.filter((_, j) => j !== i);
+        if (i !== undefined && fields[i]!.value === p.value) declared.add(i);
       }
     }
-    data = [`${m[1]} ${target} ${m[3]}`, ...headers].join("\r\n") + (eoh < 0 ? "" : "\r\n\r\n");
+    const rest = headers.filter((_, j) => !declared.has(j));
+    data = [`${m[1]} ${target} ${m[3]}`, ...rest].join("\r\n") + (eoh < 0 ? "" : "\r\n\r\n");
     if (carriesSecret([data], { config })) return false;
     if (inline.length === announced) return !inline || bodyOk(inline);
     // Part of a body here and the rest later: not how http.client sends one — refused.
