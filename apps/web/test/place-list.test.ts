@@ -1,7 +1,13 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { placeTablePart, REDACTED, type CheckedPlace, type PublicPart } from "@agentlee/shared";
+import {
+  placeTablePart,
+  REDACTED,
+  SKILL_REDACTED,
+  type CheckedPlace,
+  type PublicPart,
+} from "@agentlee/shared";
 import { Parts } from "../src/chat/Parts.js";
 
 /**
@@ -64,7 +70,7 @@ describe("the place list", () => {
 
   it("a link that is not the server's Google Maps link is not a link: masked, foreign, a script, empty (C9, C15)", () => {
     const part = placeTablePart(
-      [place(), place({ name: "둘" }), place({ name: "셋" }), place({ name: "넷" })],
+      [place(), place({ name: "둘" }), place({ name: "셋" }), place({ name: "넷" }), place({ name: "다섯" })],
       AS_OF,
     );
     const good = part.map.places[0]!.url;
@@ -72,12 +78,14 @@ describe("the place list", () => {
     part.map.places[1]!.url = "https://map.naver.com/p/search/x";
     part.map.places[2]!.url = "javascript:alert(1)";
     part.map.places[3]!.url = "";
+    // The skill runner's own mask (#362 round 1): no link either.
+    part.map.places[4]!.url = good.replace("query=", `query=${encodeURIComponent(SKILL_REDACTED)}`);
     const html = render([part]);
     expect(html).not.toContain('data-testid="place-link"');
     expect(html).not.toContain("map.naver.com");
     expect(html).not.toContain("javascript:");
     // The rows stay.
-    expect(html.match(/data-testid="place-row"/g)).toHaveLength(4);
+    expect(html.match(/data-testid="place-row"/g)).toHaveLength(5);
   });
 
   it("a masked name stays a row of the list (C15)", () => {

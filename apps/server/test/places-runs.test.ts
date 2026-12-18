@@ -12,8 +12,11 @@ import {
   Message,
   PLACE_SOURCE_LABEL,
   placeMapUrl,
+  placePins,
+  publicParts,
   ReasoningPart,
   REDACTED,
+  SKILL_REDACTED,
   ResearchPart,
   SharedView,
   TablePart,
@@ -23,11 +26,13 @@ import {
   type MessagePart,
   type Run,
 } from "@agentlee/shared";
-import { placeListOf, SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
+import { MAP_PLACES_SKILL, placeListOf, SELFTEST_SKILL, type BundledSkill } from "@agentlee/mcp-tools/skills";
+import { Writable } from "node:stream";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
-import type { SkillRunner } from "../src/mcp/service.js";
+import { PLACES_HIDDEN, sandboxedSkillRunner, type SkillRunner } from "../src/mcp/service.js";
+import type { RunIsolatedOptions, RunResult } from "../src/isolation/sandbox.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime, defaultScript, type FakeScript } from "../src/runtime/fake.js";
 import { fixturePlaceOutput, fixturePlacesSkill } from "../src/runtime/fake-places.js";
@@ -260,7 +265,7 @@ describe("a place search's list in the answer (#362)", () => {
     // A search whose result has not reached the run yet (its tool end never comes: the run is stopped).
     const found = placeListOf(fixturePlaceOutput("서울역 근처 카페"));
     if (found.kind !== "places") throw new Error(found.kind);
-    app.mcp!.placeLists.record(run.id, found.places, "2026-12-19 10:00 KST");
+    app.mcp!.placeLists.record(run.id, { asOf: "2026-12-19 10:00 KST", places: found.places });
     const stop = await app.inject({
       method: "POST",
       url: `/api/runs/${run.id}/interrupt`,
@@ -350,12 +355,188 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     expect(isPlaceMapUrl(list!.map!.places[1]!.url)).toBe(true);
   });
 
-  it("a masked coordinate changes the structure: the part becomes the mask, no list and no map", async () => {
+  it("a coordinate that reaches the answer unmasked and is a secret: the mask part, stored and streamed alike", async () => {
     knownSecrets.add(NUMBER, { fresh: true });
     const { app, f } = await start({ run: withSecret });
     const c = app.conversations!.create(f.users.owner.id);
     const a = await ask(app, f.cookies.owner, c.id, "/places 숫자");
-    expect(JSON.stringify(a.parts)).not.toContain(NUMBER);
+    expect(JSON.stringify([a.parts, a.events])).not.toContain(NUMBER);
     expect(tables(a.parts)).toEqual([]);
+    expectMaskPart(a);
+  });
+});
+
+/** The list's place holds the `[숨김]` text part — the same part in storage and in its one stream update (C15). */
+function expectMaskPart(a: { parts: MessagePart[]; events: unknown[] }) {
+  const shown = publicParts(a.parts);
+  const at = shown.findIndex((p) => p.type === "text" && p.text === REDACTED);
+  expect(at).toBeGreaterThan(-1);
+  const updates = a.events.filter((e) => (e as { type?: string }).type === "part_update");
+  expect(updates).toEqual([
+    expect.objectContaining({ partIndex: at, part: { type: "text", text: REDACTED } }),
+  ]);
+}
+
+/**
+ * The real skill runner (`sandboxedSkillRunner`: its checks, its secrets, its masking order — the skill's own secrets
+ * as `[redacted]`, then every known one as `[숨김]`) around a stand-in process that prints `doc` — no python, no
+ * network (#362 round 1: C8 and C15 through the real order).
+ */
+const NAVER_ID = "synthNaverIdQ7v2Lp9X";
+const NAVER_SECRET = "synthNaverSecretW3k8Zr1M";
+const PYTHON = { exe: "/opt/py/bin/python3.12", root: "/opt/py" };
+const REAL_SKILL: BundledSkill = {
+  ...MAP_PLACES_SKILL,
+  dir: "/fixture/map-places-skill",
+  entry: "/fixture/map-places-skill/scripts/map_places.py",
+};
+
+async function startReal(stdout: (query: string) => string) {
+  const log: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      log.push(String(chunk));
+      cb();
+    },
+  });
+  const config = loadConfig({
+    NODE_ENV: "test",
+    NAVER_CLIENT_ID: NAVER_ID,
+    NAVER_CLIENT_SECRET: NAVER_SECRET,
+  });
+  const exec = async (o: RunIsolatedOptions): Promise<RunResult> => {
+    const input = JSON.parse(String(o.stdin)) as { query?: unknown };
+    return { code: 0, signal: null, stdout: stdout(String(input.query)), stderr: "", killed: null };
+  };
+  const app = await buildApp(config, {
+    db: createTestDb(),
+    logStream: stream,
+    runtimes: fake(),
+    runs: { flushMs: 0, interruptGraceMs: 200 },
+    mcp: {
+      skills: [SELFTEST_SKILL, REAL_SKILL],
+      python: PYTHON,
+      secrets: config.skillSecrets,
+      runSkill: sandboxedSkillRunner({
+        python: PYTHON,
+        secrets: config.skillSecrets,
+        proxy: async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+        exec,
+      }),
+    },
+  });
+  closers.push(() => app.close());
+  closers.push(() => {
+    knownSecrets.remove(NAVER_ID);
+    knownSecrets.remove(NAVER_SECRET);
+  });
+  const f = await createFamily(app);
+  return { app, f, log };
+}
+
+describe("through the real runner's masking order (#362 round 1)", () => {
+  const NUMBER = "126.9707123";
+  afterEach(() => knownSecrets.remove(NUMBER));
+
+  it("C15: a coordinate the runner masked — the mask part, stored and streamed alike; the model is told", async () => {
+    knownSecrets.add(NUMBER, { fresh: true });
+    const { app, f } = await startReal((query) =>
+      JSON.stringify({
+        ok: true,
+        query,
+        places: [
+          { name: "합성 카페", address: "주소 1", lat: 37.5547, lng: 126.9707 },
+          { name: "합성 서점", address: "주소 2", lat: 37.55, lng: Number(NUMBER) },
+        ],
+      }),
+    );
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await ask(app, f.cookies.owner, c.id, "/places 숫자");
+    expect(JSON.stringify([a.parts, a.events])).not.toContain(NUMBER);
+    expect(tables(a.parts)).toEqual([]);
+    expectMaskPart(a);
+    expect(toolResult(a.parts)!.output).toEqual({ count: 0, places: [], shown: PLACES_HIDDEN });
+  });
+
+  it("C15: the skill's own secret in a row's words — shown as [숨김], that row without a link, stored and streamed alike", async () => {
+    const { app, f } = await startReal(() =>
+      JSON.stringify({
+        ok: true,
+        places: [
+          { name: `합성 ${NAVER_SECRET} 가게`, address: "서울특별시 중구 합성동 1-1" },
+          { name: "합성 서점", address: "주소 2", lat: 37.5512, lng: 126.9688 },
+        ],
+      }),
+    );
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await ask(app, f.cookies.owner, c.id, "/places 가림");
+    const [list] = tables(a.parts);
+    expect(list!.rows[0]!.name).toBe(`합성 ${REDACTED} 가게`);
+    expect(JSON.stringify([a.parts, a.events])).not.toContain(SKILL_REDACTED);
+    expect(list!.map!.places.map((p) => isPlaceMapUrl(p.url))).toEqual([false, true]);
+    expect(list!.map!.places[0]!.url).toBe("");
+    const updates = a.events.filter((e) => (e as { type?: string }).type === "part_update");
+    expect(updates).toEqual([expect.objectContaining({ part: list })]);
+  });
+
+  it("C8: the two search key values are nowhere — tool result, stored answer, stream, API, log, map frame, pins", async () => {
+    const leaky = (query: string) =>
+      JSON.stringify({
+        ok: true,
+        command: "search",
+        provider: "naver_local_search",
+        query,
+        places: [
+          {
+            name: `합성 ${NAVER_ID} 카페`,
+            category: NAVER_SECRET,
+            address: "서울특별시 중구 합성동 1-1",
+            roadAddress: "",
+            lat: 37.5547,
+            lng: 126.9707,
+            mapUrl: `https://map.naver.com/?k=${NAVER_SECRET}`,
+            link: `https://provider-home.example/${NAVER_ID}`,
+          },
+          { name: "합성 서점", category: "서점", address: `서울 ${NAVER_SECRET} 2-2`, roadAddress: "" },
+        ],
+        warnings: [`debug ${NAVER_ID}:${NAVER_SECRET}`],
+      })
+        // One of them spelled with a JSON escape: masked after decoding too.
+        .replace(`서울 ${NAVER_SECRET}`, `서울 \\u0073${NAVER_SECRET.slice(1)}`);
+    const { app, f, log } = await startReal(leaky);
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await ask(app, f.cookies.owner, c.id, "/places 서울역 근처 카페");
+    expect(a.run.status).toBe("done");
+    const [list] = tables(a.parts);
+    expect(list).toBeDefined();
+    const messages = await app.inject({
+      method: "GET",
+      url: `/api/conversations/${c.id}/messages`,
+      headers: { host: "localhost:3000", cookie: f.cookies.owner },
+    });
+    const run = await app.inject({
+      method: "GET",
+      url: `/api/runs/${a.run.id}`,
+      headers: { host: "localhost:3000", cookie: f.cookies.owner },
+    });
+    const frame = await app.inject({ method: "GET", url: "/map-frame" });
+    const everywhere = [
+      JSON.stringify(toolResult(a.parts)!.output),
+      JSON.stringify(a.parts),
+      JSON.stringify(a.events),
+      messages.body,
+      run.body,
+      log.join(""),
+      frame.body,
+      JSON.stringify(placePins(list!.map!)),
+    ];
+    for (const [i, text] of everywhere.entries()) {
+      expect(text, String(i)).not.toContain(NAVER_ID);
+      expect(text, String(i)).not.toContain(NAVER_SECRET);
+      expect(text, String(i)).not.toContain(NAVER_SECRET.slice(1));
+    }
+    // What the screen shows instead: the mask, one kind of it; the rows whose words held a key have no link.
+    expect(list!.rows.map((r) => r.name)).toEqual([`합성 ${REDACTED} 카페`, "합성 서점"]);
+    expect(list!.map!.places.map((p) => isPlaceMapUrl(p.url))).toEqual([true, false]);
   });
 });

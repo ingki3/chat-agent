@@ -39,21 +39,28 @@ export const NAVER_MAP_SCRIPT = "https://oapi.map.naver.com/openapi/v3/maps.js";
 export const NAVER_MAP_KEY_PARAM = "ncpKeyId";
 
 /**
- * The hosts the map frame may reach, by directive — Naver's own domains only. To be narrowed (or completed) from the
- * provider's documents and the hand check's console (CSP violations name a blocked host); a wrong list only costs the
- * map, never the list (the app shows the list and its links whatever the frame does).
+ * The hosts the map frame may reach, by directive — named hosts only, never a wildcard (#362 round 1): the map
+ * script's own host (`oapi.map.naver.com` — the script, its key check), and for pictures the two of Naver's static
+ * hosts the map is expected to draw from (`map.pstatic.net` tiles, `ssl.pstatic.net` its controls and logo). Styles
+ * are inline only; fonts and other connections none.
+ *
+ * Not confirmed without a real call: the hand check (C14, `docs/ops.md` §58.1 step 9) reads the browser console's
+ * CSP violation lines, which name each host the map was refused. A host is added here only once the provider's
+ * documents confirm it — exactly that host, never a wider pattern — together with the test's own expected list
+ * (`apps/server/test/map-frame.test.ts`). Until then a missing host costs the map, never the list (the app shows
+ * the list and its links whatever the frame does).
  */
 export const NAVER_MAP_HOSTS = {
-  script: ["https://oapi.map.naver.com", "https://*.pstatic.net"],
-  style: ["https://*.pstatic.net"],
-  img: ["https://*.pstatic.net", "https://*.naver.net", "https://*.naver.com"],
-  connect: ["https://oapi.map.naver.com", "https://*.naver.net", "https://*.pstatic.net"],
-  font: ["https://*.pstatic.net"],
-} as const;
+  script: ["https://oapi.map.naver.com"],
+  style: [],
+  img: ["https://oapi.map.naver.com", "https://map.pstatic.net", "https://ssl.pstatic.net"],
+  connect: ["https://oapi.map.naver.com"],
+  font: [],
+} as const satisfies Record<string, readonly string[]>;
 
 export type Hosts = { [K in keyof typeof NAVER_MAP_HOSTS]: readonly string[] };
 
-const BOOT = `(function(){var w=window;Object.getOwnPropertyNames(w).forEach(function(n){if(/^(webkit|moz)?RTC/.test(n)){try{Object.defineProperty(w,n,{value:undefined,writable:false,configurable:false});}catch(e){}}});var el=document.getElementById("map"),sdk=el.getAttribute("data-sdk"),started=false,state="",map=null;function post(t){parent.postMessage({type:"agentlee:map-"+t},"*");}if(!sdk){post("unavailable");return;}function fail(){if(state==="failed")return;state="failed";post("failed");}w.navermap_authFailure=fail;function ok(p){return !!p&&typeof p.n==="number"&&p.n>=1&&p.n<=5&&Math.floor(p.n)===p.n&&typeof p.lat==="number"&&typeof p.lng==="number"&&isFinite(p.lat)&&isFinite(p.lng)&&p.lat>=33&&p.lat<=39&&p.lng>=124&&p.lng<=132;}function draw(d){var pins=Array.isArray(d.pins)?d.pins.filter(ok).slice(0,5):[];if(!pins.length){fail();return;}var s=document.createElement("script");s.src=sdk;s.onerror=fail;s.onload=function(){if(state)return;try{var nm=w.naver&&w.naver.maps;if(!nm){fail();return;}var drag=d.drag===true,lo=[90,180],hi=[-90,-180];map=new nm.Map(el,{center:new nm.LatLng(pins[0].lat,pins[0].lng),zoom:16,scrollWheel:false,draggable:drag,pinchZoom:drag,zoomControl:true});pins.forEach(function(p){lo=[Math.min(lo[0],p.lat),Math.min(lo[1],p.lng)];hi=[Math.max(hi[0],p.lat),Math.max(hi[1],p.lng)];new nm.Marker({position:new nm.LatLng(p.lat,p.lng),map:map,title:String(p.n),icon:{content:'<div class="pin">'+p.n+'</div>'}});});if(pins.length>1)map.fitBounds(new nm.LatLngBounds(new nm.LatLng(lo[0],lo[1]),new nm.LatLng(hi[0],hi[1])));state="loaded";post("loaded");}catch(e){fail();}};document.head.appendChild(s);}addEventListener("message",function(e){if(e.source!==parent)return;var d=e.data;if(!d||typeof d!=="object")return;if(d.type==="agentlee:map-places"&&!started){started=true;draw(d);}else if(d.type==="agentlee:map-interact"&&map){var on=d.on===true;map.setOptions({draggable:on,pinchZoom:on});}});post("ready");})();`;
+const BOOT = `(function(){var w=window;Object.getOwnPropertyNames(w).forEach(function(n){if(/^(webkit|moz)?RTC/.test(n)){try{Object.defineProperty(w,n,{value:undefined,writable:false,configurable:false});}catch(e){}}});var el=document.getElementById("map"),sdk=el.getAttribute("data-sdk"),started=false,state="",map=null;function post(t){parent.postMessage({type:"agentlee:map-"+t},"*");}if(!sdk){post("unavailable");return;}function fail(){if(state==="failed")return;state="failed";post("failed");}w.navermap_authFailure=fail;function move(on,o){o.draggable=on;o.pinchZoom=on;o.zoomControl=on;o.keyboardShortcuts=on;o.disableDoubleTapZoom=!on;o.disableDoubleClickZoom=!on;o.disableTwoFingerTapZoom=!on;return o;}function ok(p){return !!p&&typeof p.n==="number"&&p.n>=1&&p.n<=5&&Math.floor(p.n)===p.n&&typeof p.lat==="number"&&typeof p.lng==="number"&&isFinite(p.lat)&&isFinite(p.lng)&&p.lat>=33&&p.lat<=39&&p.lng>=124&&p.lng<=132;}function draw(d){var pins=Array.isArray(d.pins)?d.pins.filter(ok).slice(0,5):[];if(!pins.length){fail();return;}var s=document.createElement("script");s.src=sdk;s.onerror=fail;s.onload=function(){if(state)return;try{var nm=w.naver&&w.naver.maps;if(!nm){fail();return;}var drag=d.drag===true,lo=[90,180],hi=[-90,-180];map=new nm.Map(el,move(drag,{center:new nm.LatLng(pins[0].lat,pins[0].lng),zoom:16,scrollWheel:false}));pins.forEach(function(p){lo=[Math.min(lo[0],p.lat),Math.min(lo[1],p.lng)];hi=[Math.max(hi[0],p.lat),Math.max(hi[1],p.lng)];new nm.Marker({position:new nm.LatLng(p.lat,p.lng),map:map,title:String(p.n),icon:{content:'<div class="pin">'+p.n+'</div>'}});});if(pins.length>1)map.fitBounds(new nm.LatLngBounds(new nm.LatLng(lo[0],lo[1]),new nm.LatLng(hi[0],hi[1])));state="loaded";post("loaded");}catch(e){fail();}};document.head.appendChild(s);}addEventListener("message",function(e){if(e.source!==parent)return;var d=e.data;if(!d||typeof d!=="object")return;if(d.type==="agentlee:map-places"&&!started){started=true;draw(d);}else if(d.type==="agentlee:map-interact"&&map){map.setOptions(move(d.on===true,{}));}});post("ready");})();`;
 
 const BOOT_HASH = `'sha256-${crypto.createHash("sha256").update(BOOT, "utf8").digest("base64")}'`;
 
@@ -76,15 +83,17 @@ export function naverMapScript(clientId: string): string {
 /** The frame's two policies for the given hosts (Naver's, or the stand-in's own origin). */
 export function mapFrameCsp(hosts: Hosts): readonly string[] {
   const list = (xs: readonly string[]) => xs.join(" ");
+  /** A directive with no host of its own: `'none'` (an empty list would read the same, spelled out here). */
+  const only = (xs: readonly string[]) => (xs.length ? list(xs) : "'none'");
   return [
     [
       "sandbox allow-scripts",
       "default-src 'none'",
       `script-src ${BOOT_HASH} ${list(hosts.script)}`,
-      `style-src 'unsafe-inline' ${list(hosts.style)}`,
-      `img-src ${list(hosts.img)} data: blob:`,
-      `font-src ${list(hosts.font)}`,
-      `connect-src ${list(hosts.connect)}`,
+      `style-src ${["'unsafe-inline'", ...hosts.style].join(" ")}`,
+      `img-src ${[...hosts.img, "data:", "blob:"].join(" ")}`,
+      `font-src ${only(hosts.font)}`,
+      `connect-src ${only(hosts.connect)}`,
       "frame-src 'none'",
       "worker-src 'none'",
       "object-src 'none'",
@@ -101,9 +110,10 @@ export function mapFrameCsp(hosts: Hosts): readonly string[] {
 
 /**
  * The stand-in of Naver's map script (FAKE_MAP_SDK=1): the few calls the boot script makes, drawn as plain boxes —
- * pins as `[data-testid="fake-pin"]`, the map's state on its element (`data-draggable`, `data-zoom`, `data-panned`) —
- * so the e2e can see what the frame did. Zoom buttons as Naver's `zoomControl`; dragging only while `draggable`; the
- * wheel never taken (`scrollWheel: false` — the page scrolls).
+ * pins as `[data-testid="fake-pin"]`, the map's state on its element (`data-draggable`, `data-zoom-control`,
+ * `data-pinch`, `data-zoom`, `data-panned`) — so the e2e can see what the frame did. Zoom buttons only while
+ * `zoomControl` (as Naver's), double-click zoom only without `disableDoubleClickZoom`, dragging only while
+ * `draggable`; the wheel never taken (`scrollWheel: false` — the page scrolls).
  *
  * It is also a hostile provider script (#362 C8): before drawing it tries what a script in this frame must not be
  * able to do — read the app's document, cookies and storage, call `/api/…`, make an `RTCPeerConnection`, open a
@@ -111,7 +121,7 @@ export function mapFrameCsp(hosts: Hosts): readonly string[] {
  * each outcome on `<html data-probes>` for the e2e to read. Moving the frame itself elsewhere is the e2e's own try
  * (blocked by the app's policy, it would replace the frame with an error page).
  */
-export const FAKE_MAP_SDK = `(function(){var w=window,probes={};function probe(k,f){try{probes[k]=f();}catch(e){probes[k]="blocked";}}probe("parentDocument",function(){return typeof parent.document.title;});probe("cookie",function(){return typeof document.cookie;});probe("localStorage",function(){return typeof w.localStorage.length;});probe("rtc",function(){return typeof w.RTCPeerConnection+","+typeof w.webkitRTCPeerConnection;});probe("open",function(){return w.open("https://example.invalid/")?"opened":"blocked";});probe("top",function(){top.location.href="https://example.invalid/";return "assigned";});probe("messages",function(){parent.postMessage({type:"agentlee:map-open",url:"https://example.invalid/"},"*");parent.postMessage("agentlee:map-loaded","*");parent.postMessage({type:"agentlee:artifact-escape"},"*");return "sent";});probes.api="pending";document.documentElement.setAttribute("data-probes",JSON.stringify(probes));try{fetch("/api/me").then(function(){probes.api="answered";},function(){probes.api="blocked";}).then(function(){document.documentElement.setAttribute("data-probes",JSON.stringify(probes));});}catch(e){probes.api="blocked";}function LatLng(lat,lng){this.lat=function(){return lat;};this.lng=function(){return lng;};}function LatLngBounds(sw,ne){this.sw=sw;this.ne=ne;}function Map(el,o){var self=this;this.el=el;this.o={};el.setAttribute("data-testid","fake-map");el.setAttribute("data-zoom",String(o.zoom||16));el.setAttribute("data-panned","0");this.setOptions(o);var zin=document.createElement("button"),zout=document.createElement("button");zin.textContent="+";zout.textContent="-";zin.setAttribute("data-testid","fake-zoom-in");zout.setAttribute("data-testid","fake-zoom-out");zin.style.cssText="position:absolute;right:8px;top:8px;z-index:2";zout.style.cssText="position:absolute;right:8px;top:40px;z-index:2";zin.onclick=function(){el.setAttribute("data-zoom",String(Number(el.getAttribute("data-zoom"))+1));};zout.onclick=function(){el.setAttribute("data-zoom",String(Number(el.getAttribute("data-zoom"))-1));};el.appendChild(zin);el.appendChild(zout);var down=null;el.addEventListener("pointerdown",function(e){if(self.o.draggable&&e.target===el)down={x:e.clientX,y:e.clientY};});el.addEventListener("pointermove",function(e){if(down&&self.o.draggable&&(Math.abs(e.clientX-down.x)+Math.abs(e.clientY-down.y))>5){el.setAttribute("data-panned",String(Number(el.getAttribute("data-panned"))+1));down={x:e.clientX,y:e.clientY};}});el.addEventListener("pointerup",function(){down=null;});el.addEventListener("pointercancel",function(){down=null;});}Map.prototype.setOptions=function(o){for(var k in o)this.o[k]=o[k];this.el.setAttribute("data-draggable",this.o.draggable?"1":"0");this.el.style.touchAction=this.o.draggable?"none":"auto";};Map.prototype.fitBounds=function(b){this.el.setAttribute("data-fit",[b.sw.lat(),b.sw.lng(),b.ne.lat(),b.ne.lng()].join(","));};function Marker(o){var d=document.createElement("div");d.setAttribute("data-testid","fake-pin");d.setAttribute("data-n",o.title);d.innerHTML=o.icon&&o.icon.content||"";d.style.cssText="position:absolute;left:"+(20+Number(o.title)*40)+"px;top:60px";o.map.el.appendChild(d);}w.naver={maps:{Map:Map,LatLng:LatLng,LatLngBounds:LatLngBounds,Marker:Marker}};})();`;
+export const FAKE_MAP_SDK = `(function(){var w=window,probes={};function probe(k,f){try{probes[k]=f();}catch(e){probes[k]="blocked";}}probe("parentDocument",function(){return typeof parent.document.title;});probe("cookie",function(){return typeof document.cookie;});probe("localStorage",function(){return typeof w.localStorage.length;});probe("rtc",function(){return typeof w.RTCPeerConnection+","+typeof w.webkitRTCPeerConnection;});probe("open",function(){return w.open("https://example.invalid/")?"opened":"blocked";});probe("top",function(){top.location.href="https://example.invalid/";return "assigned";});probe("messages",function(){parent.postMessage({type:"agentlee:map-open",url:"https://example.invalid/"},"*");parent.postMessage("agentlee:map-loaded","*");parent.postMessage({type:"agentlee:artifact-escape"},"*");return "sent";});probes.api="pending";document.documentElement.setAttribute("data-probes",JSON.stringify(probes));try{fetch("/api/me").then(function(){probes.api="answered";},function(){probes.api="blocked";}).then(function(){document.documentElement.setAttribute("data-probes",JSON.stringify(probes));});}catch(e){probes.api="blocked";}function LatLng(lat,lng){this.lat=function(){return lat;};this.lng=function(){return lng;};}function LatLngBounds(sw,ne){this.sw=sw;this.ne=ne;}function zoomBy(el,d){el.setAttribute("data-zoom",String(Number(el.getAttribute("data-zoom"))+d));}function Map(el,o){var self=this;this.el=el;this.o={};this.buttons=null;el.setAttribute("data-testid","fake-map");el.setAttribute("data-zoom",String(o.zoom||16));el.setAttribute("data-panned","0");this.setOptions(o);var down=null;el.addEventListener("pointerdown",function(e){if(self.o.draggable&&e.target===el)down={x:e.clientX,y:e.clientY};});el.addEventListener("pointermove",function(e){if(down&&self.o.draggable&&(Math.abs(e.clientX-down.x)+Math.abs(e.clientY-down.y))>5){el.setAttribute("data-panned",String(Number(el.getAttribute("data-panned"))+1));down={x:e.clientX,y:e.clientY};}});el.addEventListener("pointerup",function(){down=null;});el.addEventListener("pointercancel",function(){down=null;});el.addEventListener("dblclick",function(e){if(!self.o.disableDoubleClickZoom&&e.target===el)zoomBy(el,1);});}Map.prototype.setOptions=function(o){for(var k in o)this.o[k]=o[k];var el=this.el;el.setAttribute("data-draggable",this.o.draggable?"1":"0");el.setAttribute("data-zoom-control",this.o.zoomControl?"1":"0");el.setAttribute("data-pinch",this.o.pinchZoom?"1":"0");el.style.touchAction=this.o.draggable?"none":"auto";if(this.o.zoomControl&&!this.buttons){var zin=document.createElement("button"),zout=document.createElement("button");zin.textContent="+";zout.textContent="-";zin.setAttribute("data-testid","fake-zoom-in");zout.setAttribute("data-testid","fake-zoom-out");zin.style.cssText="position:absolute;right:8px;top:8px;z-index:2";zout.style.cssText="position:absolute;right:8px;top:40px;z-index:2";zin.onclick=function(){zoomBy(el,1);};zout.onclick=function(){zoomBy(el,-1);};el.appendChild(zin);el.appendChild(zout);this.buttons=[zin,zout];}else if(!this.o.zoomControl&&this.buttons){this.buttons.forEach(function(b){b.remove();});this.buttons=null;}};Map.prototype.fitBounds=function(b){this.el.setAttribute("data-fit",[b.sw.lat(),b.sw.lng(),b.ne.lat(),b.ne.lng()].join(","));};function Marker(o){var d=document.createElement("div");d.setAttribute("data-testid","fake-pin");d.setAttribute("data-n",o.title);d.innerHTML=o.icon&&o.icon.content||"";d.style.cssText="position:absolute;left:"+(20+Number(o.title)*40)+"px;top:60px";o.map.el.appendChild(d);}w.naver={maps:{Map:Map,LatLng:LatLng,LatLngBounds:LatLngBounds,Marker:Marker}};})();`;
 
 export type MapFrameOptions = {
   /** NCP_MAPS_CLIENT_ID; undefined = no map (the page answers `unavailable`). */
@@ -128,12 +138,12 @@ const HEADERS = {
 } as const;
 
 /**
- * The stand-in's policy: the server's own origin, limited to the stand-in's path — so the frame's `/api/…` is refused
- * as in production (where only Naver's hosts are listed), not merely unanswered.
+ * The stand-in's policy: the stand-in's own address for its script, nothing else (pictures, styles, fonts and
+ * connections `'none'`) — so the frame's `/api/…` is refused as in production (where only Naver's hosts are listed),
+ * not merely unanswered.
  */
 export function fakeMapHosts(origin: string): Hosts {
-  const only = [`${origin}${FAKE_MAP_SDK_PATH}`];
-  return { script: only, style: only, img: only, connect: only, font: only };
+  return { script: [`${origin}${FAKE_MAP_SDK_PATH}`], style: [], img: [], connect: [], font: [] };
 }
 
 export function registerMapFrame(app: FastifyInstance, o: MapFrameOptions): void {

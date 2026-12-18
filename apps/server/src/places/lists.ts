@@ -1,7 +1,10 @@
 import type { CheckedPlace } from "@agentlee/shared";
 
-/** One place search of a run, as the server checked it (`SkillSpec.placeList`), and when it was made. */
-export type PlaceRecord = { asOf: string; places: CheckedPlace[] };
+/**
+ * One place search of a run, as the server checked it (`SkillSpec.placeList`), and when it was made — or `masked`: a
+ * mask sat where a coordinate was, so the answer shows the mask in the list's place (#362 C15).
+ */
+export type PlaceRecord = { asOf: string; places: CheckedPlace[] } | { asOf: string; masked: true };
 
 /** Runs kept at most — the oldest goes first should a run's end never come (it always does: `release`). */
 const RUNS_MAX = 1000;
@@ -17,14 +20,14 @@ const RUNS_MAX = 1000;
 export class PlaceLists {
   private readonly runs = new Map<string, PlaceRecord[]>();
 
-  record(runId: string, places: CheckedPlace[], asOf: string): void {
+  record(runId: string, list: PlaceRecord): void {
     let lists = this.runs.get(runId);
     if (!lists) {
       lists = [];
       this.runs.set(runId, lists);
       if (this.runs.size > RUNS_MAX) this.runs.delete(this.runs.keys().next().value!);
     }
-    lists.push({ asOf, places });
+    lists.push(list);
   }
 
   /** The run's lists not handed out yet, in the order they were made — each only once. */

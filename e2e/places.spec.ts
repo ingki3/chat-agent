@@ -122,6 +122,42 @@ async function fingerDrag(page: Page, x: number, y: number, dy: number) {
 
 const threadTop = (page: Page) => page.getByTestId("thread").evaluate((el) => el.scrollTop);
 
+/**
+ * The tab hidden for `awayMs`, then shown again. Playwright's Chromium keeps every page visible whatever is done to it —
+ * another tab brought to the front, the window minimized, the page frozen through the protocol (all tried, #362
+ * round 1: `document.visibilityState` stays "visible", headless shell and full Chromium alike). So the page's own
+ * visibility is set as a hidden tab reports it — `document.visibilityState` "hidden" and `document.hidden` true for
+ * the app and all its code, with the events a tab switch sends (`visibilitychange`, `blur`) — and then given back
+ * ("visible", `visibilitychange`, `focus`). What the page reported at each event is checked.
+ */
+async function hideTabAndBack(page: Page, awayMs: number) {
+  await page.evaluate(() => {
+    const w = window as unknown as { __seen: string[] };
+    w.__seen = [];
+    document.addEventListener("visibilitychange", () => w.__seen.push(document.visibilityState));
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    window.dispatchEvent(new Event("blur"));
+  });
+  expect(await page.evaluate(() => [document.visibilityState, document.hidden])).toEqual(["hidden", true]);
+  await page.waitForTimeout(awayMs);
+  await page.evaluate(() => {
+    const d = document as unknown as Record<string, unknown>;
+    delete d.visibilityState;
+    delete d.hidden;
+    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(
+    await page.evaluate(() => [
+      document.visibilityState,
+      document.hidden,
+      (window as unknown as { __seen: string[] }).__seen,
+    ]),
+  ).toEqual(["visible", false, ["hidden", "visible"]]);
+}
+
 test("C1: a place list — numbered rows, the server's Google Maps links, the source line, pins 1 and 2 on the map", async ({
   page,
   baseURL,
@@ -178,13 +214,12 @@ test(
       await expect(list).toBeInViewport();
     }
     await page.emulateMedia({ colorScheme: "dark" });
-    // The tab hidden and back: what the app listens to (React Query's refetch, the focus checks).
-    await page.evaluate(() => {
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("focus"));
-    });
+    // The frame now on the page, marked: the same element must still be there at the end (no remount, no reload).
+    await list.getByTestId("place-map-frame").evaluate((el) => el.setAttribute("data-e2e-mark", "kept"));
+    await hideTabAndBack(page, 3_000);
+    expect(requests.loads(), "after the tab came back").toEqual({ frames: 1, scripts: 1 });
     await page.waitForTimeout(60_000);
+    await expect(list.getByTestId("place-map-frame")).toHaveAttribute("data-e2e-mark", "kept");
     await expect(list.getByTestId("place-map")).toHaveAttribute("data-state", "loaded");
     expect(requests.loads(), "after scrolling, dark mode, the tab and 60 s").toEqual({
       frames: 1,
@@ -211,13 +246,11 @@ test("C3: dragging and the zoom buttons move the map, the wheel scrolls the conv
     const b = (await box.boundingBox())!;
     return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height - 40) };
   };
-  // The zoom buttons work everywhere.
-  await frame.getByTestId("fake-zoom-in").click();
-  await expect(map).toHaveAttribute("data-zoom", "17");
-
   if (!isMobile) {
-    // Desktop: no switch; dragging moves the map.
+    // Desktop: no switch; the zoom buttons and dragging move the map from the start.
     await expect(list.getByTestId("place-map-move")).toHaveCount(0);
+    await frame.getByTestId("fake-zoom-in").click();
+    await expect(map).toHaveAttribute("data-zoom", "17");
     await expect(map).toHaveAttribute("data-draggable", "1");
     const at = await spot();
     await page.mouse.move(at.x, at.y);
@@ -235,11 +268,19 @@ test("C3: dragging and the zoom buttons move the map, the wheel scrolls the conv
     return;
   }
 
-  // Phone: the map takes no finger until '지도 움직이기' — a drag over it scrolls the conversation.
+  // Phone: the map takes no finger and no zoom until '지도 움직이기' — no zoom buttons, no pinch, no double tap; a drag
+  // over it scrolls the conversation.
   const move = list.getByTestId("place-map-move");
   await expect(move).toHaveAccessibleName("지도 움직이기");
   await expect(move).toHaveAttribute("aria-pressed", "false");
   await expect(map).toHaveAttribute("data-draggable", "0");
+  await expect(map).toHaveAttribute("data-zoom-control", "0");
+  await expect(map).toHaveAttribute("data-pinch", "0");
+  await expect(frame.getByTestId("fake-zoom-in")).toHaveCount(0);
+  const before = await spot();
+  await page.touchscreen.tap(before.x, before.y);
+  await page.touchscreen.tap(before.x, before.y);
+  await expect(map).toHaveAttribute("data-zoom", "16");
   const top = await threadTop(page);
   const at = await spot();
   await fingerDrag(page, at.x, at.y, 120);
@@ -252,15 +293,21 @@ test("C3: dragging and the zoom buttons move the map, the wheel scrolls the conv
   await page.keyboard.press("Enter");
   await expect(move).toHaveAttribute("aria-pressed", "true");
   await expect(map).toHaveAttribute("data-draggable", "1");
+  await expect(map).toHaveAttribute("data-pinch", "1");
+  // Now the zoom buttons are there and work.
+  await frame.getByTestId("fake-zoom-in").click();
+  await expect(map).toHaveAttribute("data-zoom", "17");
   const still = await threadTop(page);
   const on = await spot();
   await fingerDrag(page, on.x, on.y, 60);
   await expect.poll(async () => Number(await map.getAttribute("data-panned"))).toBeGreaterThan(0);
   expect(Math.abs((await threadTop(page)) - still)).toBeLessThanOrEqual(2);
-  // Off again (Space).
+  // Off again (Space): no zoom buttons again.
+  await move.focus();
   await page.keyboard.press("Space");
   await expect(move).toHaveAttribute("aria-pressed", "false");
   await expect(map).toHaveAttribute("data-draggable", "0");
+  await expect(frame.getByTestId("fake-zoom-in")).toHaveCount(0);
 });
 
 test("C4 (a)(b)(c)(e): no key, a missing script, a refused key, no coordinates — the list and its links stand alone", async ({
@@ -322,57 +369,75 @@ test("C4 (a)(b)(c)(e): no key, a missing script, a refused key, no coordinates �
   expect(requests.loads()).toEqual({ frames: 0, scripts: 0 });
 });
 
-test(
-  "C4 (d)(f): a map not drawn in 10 s gives way to the note; its late success changes nothing",
-  { tag: "@slow" },
-  async ({ page, baseURL, isMobile }) => {
-    // The app's 10 s clock and a late answer after it (#362 C4 (d)·(f)): over 20 s with a loaded runner (T6).
-    test.skip(isMobile, "the app's clock does not depend on the screen");
-    test.setTimeout(60_000);
-    // Every map message the app's window gets, with when it came (the app's own listener decides what it takes).
-    await page.addInitScript(() => {
-      if (location.pathname.startsWith("/map-frame")) return;
-      const w = window as unknown as { __mapMessages: { at: number; type: string }[] };
-      w.__mapMessages = [];
-      addEventListener("message", (e) => {
-        const type = (e.data as { type?: unknown } | null)?.type;
-        if (typeof type === "string" && type.startsWith("agentlee:map-"))
-          w.__mapMessages.push({ at: performance.now(), type });
-      });
+test("C4 (d)(f): the app's 10 s — still waiting at 9.999 s, the note at 10 s; the late success changes nothing", async ({
+  page,
+  baseURL,
+}) => {
+  // The app's own clock, under the test's control (#362 round 1): flowing as usual until the frame is made, then
+  // stepped to the boundary.
+  await page.clock.install();
+  await page.addInitScript(() => {
+    if (location.pathname.startsWith("/map-frame")) return;
+    const w = window as unknown as { __mapMessages: string[]; __timer: { at: number; ms: number } | null };
+    w.__mapMessages = [];
+    w.__timer = null;
+    // Every map message the app's window gets (the app's own listener decides what it takes).
+    addEventListener("message", (e) => {
+      const type = (e.data as { type?: unknown } | null)?.type;
+      if (typeof type === "string" && type.startsWith("agentlee:map-")) w.__mapMessages.push(type);
     });
-    let release: () => void = () => {};
-    const held = new Promise<void>((r) => (release = r));
-    await page.route(`**${SDK_PATH}*`, async (route) => {
-      const res = await route.fetch();
-      await held;
-      await route.fulfill({ response: res }).catch(() => {});
+    // When the frame appears, the app's next timer is its 10 s: note when it is set and for how long.
+    const seen = new MutationObserver(() => {
+      if (!document.querySelector('[data-testid="place-map-frame"]')) return;
+      seen.disconnect();
+      const set = window.setTimeout;
+      window.setTimeout = ((fn: TimerHandler, ms?: number, ...rest: unknown[]) => {
+        if (w.__timer === null && (ms ?? 0) >= 1_000) w.__timer = { at: Date.now(), ms: ms ?? 0 };
+        return set(fn, ms, ...rest);
+      }) as typeof window.setTimeout;
     });
-    await openNew(page, baseURL!);
-    await answer(page, "/places 서울역 근처 카페");
-    const list = page.getByTestId("place-list");
-    await showMapBox(page);
-    await expect(list.getByTestId("place-map-frame")).toHaveCount(1);
-    const made = Date.now();
-    await expect(list.getByTestId("place-map-failed")).toBeVisible({ timeout: 13_000 });
-    const waited = Date.now() - made;
-    expect(waited).toBeGreaterThan(9_000);
-    await expect(list.getByTestId("place-map-frame")).toHaveCount(0);
-    const failedAt = await page.evaluate(() => performance.now());
-    // (f) The script comes now: nothing changes, and no message of the frame reaches the app any more.
-    release();
-    await page.waitForTimeout(2_000);
-    await expect(list.getByTestId("place-map-failed")).toBeVisible();
-    await expect(list.getByTestId("place-map-frame")).toHaveCount(0);
-    await expectOrdinaryList(list);
-    const late = await page.evaluate(
-      (t) =>
-        (window as unknown as { __mapMessages: { at: number }[] }).__mapMessages.filter((m) => m.at > t)
-          .length,
-      failedAt,
-    );
-    expect(late).toBe(0);
-  },
-);
+    seen.observe(document, { childList: true, subtree: true });
+  });
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  await page.route(`**${SDK_PATH}*`, async (route) => {
+    const res = await route.fetch();
+    await held;
+    await route.fulfill({ response: res }).catch(() => {});
+  });
+  await openNew(page, baseURL!);
+  await answer(page, "/places 서울역 근처 카페");
+  const list = page.getByTestId("place-list");
+  await showMapBox(page);
+  await expect(list.getByTestId("place-map-frame")).toHaveCount(1);
+  const timer = await page.evaluate(
+    () => (window as unknown as { __timer: { at: number; ms: number } | null }).__timer,
+  );
+  expect(timer).not.toBeNull();
+  // (d) The spec's 10 s exactly: nothing at 9.999 s, the note at 10 s.
+  expect(timer!.ms).toBe(10_000);
+  await page.clock.pauseAt(timer!.at + 9_999);
+  await expect(list.getByTestId("place-map-frame")).toHaveCount(1);
+  await expect(list.getByTestId("place-map-failed")).toHaveCount(0);
+  await page.clock.runFor(1);
+  await expect(list.getByTestId("place-map-failed")).toHaveText(
+    "지도를 불러오지 못했어요. 목록의 링크로 열 수 있어요.",
+  );
+  await expect(list.getByTestId("place-map-frame")).toHaveCount(0);
+  const atFailure = await page.evaluate(
+    () => (window as unknown as { __mapMessages: string[] }).__mapMessages.length,
+  );
+  // (f) The script comes now: nothing changes, and no message of the frame reaches the app any more.
+  release();
+  await page.clock.runFor(5_000);
+  await page.waitForTimeout(1_000);
+  await expect(list.getByTestId("place-map-failed")).toBeVisible();
+  await expect(list.getByTestId("place-map-frame")).toHaveCount(0);
+  await expectOrdinaryList(list);
+  expect(
+    await page.evaluate(() => (window as unknown as { __mapMessages: string[] }).__mapMessages.length),
+  ).toBe(atFailure);
+});
 
 /** An owner's answer with the ordinary list, and a share of it (live, or a snapshot to that answer). */
 async function sharedAnswer(page: Page, browser: Browser, baseURL: string, viewers: { id: string }[]) {

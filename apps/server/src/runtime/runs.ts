@@ -6,6 +6,7 @@ import {
   MEMORY_TRIMMED_CODE,
   MEMORY_TRIMMED_TEXT,
   placeTablePart,
+  REDACTED,
   redactSecrets,
   SEND_TAG_PREFIX,
   utf8Bytes,
@@ -16,6 +17,7 @@ import {
   StreamEvent,
   TableData,
   type MessagePart,
+  type PublicPart,
   type Run,
   type RunChoice,
   type RuntimeId,
@@ -55,7 +57,7 @@ import {
   scrubParts,
   StreamScrubber,
 } from "../secrets/known.js";
-import { SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
+import { replacementPart, SECRET_BLOCKED, storedJson, storedParts } from "../secrets/serialized.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
@@ -209,9 +211,15 @@ function rescrub(ctx: StartContext): StartContext {
 }
 
 /** Appends text to the reply; returns the index among the *public* parts (what the message API shows). */
+/**
+ * Text parts the server put into the answer on its own (a place list shown as its mask, #362 C15): the model's next
+ * words never join one — they start a part of their own, as when storage replaces a part with the mask.
+ */
+const standalone = new WeakSet<MessagePart>();
+
 function appendText(parts: MessagePart[], type: "text" | "reasoning", text: string): number {
   const last = parts.at(-1);
-  if (last && last.type === type) last.text += text;
+  if (last && last.type === type && !standalone.has(last)) last.text += text;
   else parts.push({ type, text });
   return parts.filter((p) => p.type !== "reasoning").length - 1;
 }
@@ -1167,7 +1175,13 @@ export class RunManager {
       return;
     }
     for (const l of lists) {
-      const part: MessagePart = placeTablePart(l.places, l.asOf);
+      const made: MessagePart = "masked" in l ? replacementPart() : placeTablePart(l.places, l.asOf);
+      // Exactly as it will be stored (C15): masked value by value, or the `[숨김]` part when a mask would change its
+      // shape (a coordinate) — so the stream shows what storage keeps, never an event left out for its shape.
+      const stored = storedParts([made]);
+      const kept = stored.ok ? stored.value[0]! : replacementPart();
+      const part: PublicPart = kept.type === "reasoning" ? { type: "text", text: REDACTED } : kept;
+      if (part.type === "text") standalone.add(part);
       parts.push(part);
       const partIndex = parts.filter((p) => p.type !== "reasoning").length - 1;
       this.emit(row.id, { type: "part_update", messageId: row.assistantMessageId, partIndex, part });
