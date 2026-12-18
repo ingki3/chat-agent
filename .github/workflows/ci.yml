@@ -275,3 +275,5 @@ jobs:
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" > jobs.json || echo '{"jobs":[]}' > jobs.json
           node scripts/ci/timing.mjs summary jobs.json results
+          # The same summary in this job's log, which outlives the page and can be read back.
+          cat "$GITHUB_STEP_SUMMARY"
