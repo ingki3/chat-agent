@@ -939,8 +939,8 @@ const MESSAGES: Record<string, string> = {
   // Zips (#372 C9·C11): a zip refused whole.
   zip_path: "zip 안 파일 이름에 허용되지 않는 경로가 있어요",
   zip_encrypted: "암호가 걸린 zip은 받을 수 없어요",
-  zip_unsupported: "지원하지 않는 zip 형식이에요",
-  zip_damaged: "손상된 zip이에요",
+  // Every other problem of its structure — damaged, split, ZIP64, a duplicate path, another method: one reason (v3, W7).
+  zip_unreadable: "열 수 없는 zip이에요. 손상됐거나 지원하지 않는 형식이에요.",
   zip_too_large: "너무 크거나 복잡한 zip이에요",
   zip_empty: "zip에 받을 수 있는 파일이 없어요",
   zip_no_room: "자리가 모자라요. 새 대화에서 이어서 해 주세요.",

@@ -104,8 +104,9 @@ export type FileError = (typeof FILE_ERRORS)[number];
 
 /**
  * A zip refused whole (#372 C9·C11, `{ error }` of `POST /api/conversations/:id/zips`): 422 — a name that leaves the
- * archive (`zip_path`), an encrypted entry, ZIP64 / spanned / another method (`zip_unsupported`), a duplicate name /
- * CRC / broken directory (`zip_damaged`), past a size, ratio or count limit (`zip_too_large`), nothing to take
+ * archive (`zip_path`), an encrypted entry, any other problem of its structure — ZIP64, split or spanned, another
+ * method, a duplicate path, a CRC or directory that does not match: one reason, `zip_unreadable` (spec v3, W7) —, past a
+ * size, ratio or count limit (`zip_too_large`), nothing to take
  * (`zip_empty`, with `skipped`), unpacking past its time (`zip_timeout`); 409 `zip_no_room` with `remaining` (places
  * left) and `entries` (files it holds); 503 `zip_unavailable` when the server could not unpack it at all (no sandbox,
  * a run that failed — nothing about the zip). The upload codes (`FILE_ERRORS`) apply to the zip file itself.
@@ -113,8 +114,7 @@ export type FileError = (typeof FILE_ERRORS)[number];
 export const ZIP_ERRORS = [
   "zip_path",
   "zip_encrypted",
-  "zip_unsupported",
-  "zip_damaged",
+  "zip_unreadable",
   "zip_too_large",
   "zip_empty",
   "zip_no_room",

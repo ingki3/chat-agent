@@ -24,7 +24,7 @@ import { attachment } from "../artifacts/serve.js";
 import { RAW_HEADERS } from "../artifacts/routes.js";
 import type { ConversationStore } from "../conversations/store.js";
 import { logEvent } from "../logging.js";
-import { contentMatches, isZipArchive } from "./detect.js";
+import { contentMatches } from "./detect.js";
 import { toFileExtract, type FileExtracts } from "./extract.js";
 import { segmentLocator, unitAddressOf, unitHashOf } from "./text.js";
 import { resolveTarget, VIEW_LIMIT, VIEW_MAX, viewSegment, viewWindow } from "./viewer.js";
@@ -126,8 +126,7 @@ const ERROR_STATUS: Record<FileError | "invalid_request", number> = {
 const ZIP_STATUS: Record<ZipError, number> = {
   zip_path: 422,
   zip_encrypted: 422,
-  zip_unsupported: 422,
-  zip_damaged: 422,
+  zip_unreadable: 422,
   zip_too_large: 422,
   zip_empty: 422,
   zip_no_room: 409,
@@ -413,8 +412,8 @@ export function registerFileRoutes(
       },
     );
 
-    // A zip (#372): the same intake as an upload, then — the zip file being one — unpacked by `ZipIntake`: its entries
-    // become the conversation's files, all of them or none. 201 `ZipUploadResponse`.
+    // A zip (#372): the same intake as an upload, then `ZipIntake` — the zip file being one by its first bytes — unpacks
+    // it: its entries become the conversation's files, all of them or none. 201 `ZipUploadResponse`.
     scope.post<{ Params: { id: string } }>(
       "/api/conversations/:id/zips",
       { config: { resource: { kind: "conversation", action: "write" } } },
@@ -438,7 +437,8 @@ export function registerFileRoutes(
             return fail(reply, "invalid_request", true);
           },
           taken: async (u) => {
-            if (!isZipArchive(u.tmp)) return answer("file_type_mismatch");
+            // Its 60 seconds start now, right after the body is in: the format check is the intake's first step.
+            const receivedAt = zips.now();
             let r: ZipOutcome;
             try {
               r = await zips.take({
@@ -447,7 +447,7 @@ export function registerFileRoutes(
                 uploadId: u.uploadId,
                 zip: u.tmp,
                 bytes: u.bytes,
-                receivedAt: Date.now(),
+                receivedAt,
               });
             } catch (e) {
               // Nothing of the zip was stored.

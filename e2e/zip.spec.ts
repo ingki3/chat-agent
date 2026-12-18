@@ -6,7 +6,7 @@ import { SON, csrf, newConversation, useAccount } from "./helpers.js";
 import { dropLog, dropOn, fileCount, lastAt, pageNow, runCommand, tag } from "./file-drop-helpers.js";
 
 /**
- * Zips (#372, spec v2 C7–C12): a zip dropped, picked with 📎 or pasted is unpacked by the server — in the macOS
+ * Zips (#372, spec v3 C7–C12): a zip dropped, picked with 📎 or pasted is unpacked by the server — in the macOS
  * sandbox, as in production — and each file in it that the app takes becomes a chip and a file of the conversation,
  * in zip order; what it leaves out is said below the chips; a zip that cannot be taken fails on one chip with its
  * reason. The zips are fixtures/zip (made by make-fixtures.py with Python's zipfile). The drags are made in the page

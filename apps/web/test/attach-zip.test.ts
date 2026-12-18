@@ -369,12 +369,11 @@ describe("C8 · C9 — what a zip left out, said below the chips", () => {
     expect(now.notes).toEqual([]);
   });
 
-  it("each refusal of a whole zip has its words (C9)", () => {
+  it("each refusal of a whole zip has its words — every other problem of its structure one reason (C9, spec v3)", () => {
     const words: [string, string][] = [
       ["zip_path", "zip 안 파일 이름에 허용되지 않는 경로가 있어요"],
       ["zip_encrypted", "암호가 걸린 zip은 받을 수 없어요"],
-      ["zip_unsupported", "지원하지 않는 zip 형식이에요"],
-      ["zip_damaged", "손상된 zip이에요"],
+      ["zip_unreadable", "열 수 없는 zip이에요. 손상됐거나 지원하지 않는 형식이에요."],
       ["zip_too_large", "너무 크거나 복잡한 zip이에요"],
       ["zip_empty", "zip에 받을 수 있는 파일이 없어요"],
       ["zip_timeout", "시간이 너무 걸려 zip을 풀지 못했어요"],
@@ -406,7 +405,7 @@ describe("C10 — on screen, only names the server gave", () => {
     expect(text).toContain("[숨김].exe — 지원하지 않는 형식");
     expect(text).not.toContain(value);
     // Refused whole: the failed chip is still 'ZIP 파일'.
-    next = { refuse: new ApiError(422, "zip_damaged", { error: "zip_damaged" }) };
+    next = { refuse: new ApiError(422, "zip_unreadable", { error: "zip_unreadable" }) };
     now.add([new File(["PK"], `${value}-2.zip`)]);
     await settle();
     zips[1]!.back();

@@ -522,8 +522,8 @@ export type BuildOptions = {
    * language data, `ocrCapability`) and a clock.
    */
   extract?: FileExtractsOptions & { runner?: ExtractRunner; ocr?: () => OcrCapability };
-  /** Zips (#372): a test's own unpacking runner. */
-  zips?: { runner?: UnzipRunner };
+  /** Zips (#372): a test's own unpacking runner, clock and step hook (never set by a real server). */
+  zips?: { runner?: UnzipRunner; now?: () => number; onFormatChecked?: () => void };
 };
 
 /**
@@ -1029,6 +1029,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
         opts.zips?.runner ??
         (extractorKind(config) === "in-process" ? inProcessUnzipper() : sandboxedUnzipper()),
       onStored: (row) => fileExtracts.enqueue(row.id),
+      ...(opts.zips?.now ? { now: opts.zips.now } : {}),
+      ...(opts.zips?.onFormatChecked ? { onFormatChecked: opts.zips.onFormatChecked } : {}),
     });
     // A file the agent made (#340) is read like an upload once it is stored — documents, python outputs, transcripts,
     // media: one callback for every maker (`FileStore.addGenerated`).

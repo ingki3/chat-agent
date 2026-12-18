@@ -203,7 +203,8 @@ def main():
     out("zip64.zip", b.getvalue())
 
     # Review 2: a ZIP64 locator's signature that is a comment's bytes, not a locator — the C7 zip, a document, a
-    # workbook. And an archive comment holding both end signatures.
+    # workbook (all taken). And an archive comment holding both end signatures (refused since review 3: the end record
+    # is the last signature, as Python's zipfile reads it).
     out("comment-locator.zip", with_last_comment(c7))
     out("comment-locator.docx", with_last_comment(read("sample.docx")))
     with open(os.path.join(HERE, "..", "xlsx", "fill-form.xlsx"), "rb") as f:

@@ -75,7 +75,8 @@ export type ZipOutcome =
   | { ok: true; files: FileRow[]; skipped: ZipSkipped[] }
   | {
       ok: false;
-      error: ZipError | "upload_cancelled";
+      /** `file_type_mismatch`: its first bytes are not a ZIP's (#372 C9). */
+      error: ZipError | "upload_cancelled" | "file_type_mismatch";
       /** `zip_empty`: why each entry was left out. */
       skipped?: ZipSkipped[];
       /** `zip_no_room`: places left, and the files the zip holds. */
@@ -83,16 +84,16 @@ export type ZipOutcome =
       entries?: number;
     };
 
-/** The ZIP reader's refusal (`ExtractError` code and reason) as the zip's error (#372 C9). */
+/**
+ * The ZIP reader's refusal (`ExtractError` code and reason) as the zip's error (#372 C9): a name out of the archive, an
+ * encrypted entry and a size, ratio or count limit keep a reason of their own; every other problem of its structure —
+ * damaged, split, ZIP64, a duplicate path, another method — is one reason, `zip_unreadable` (spec v3, W7).
+ */
 export function zipErrorOf(code: string, reason: string | undefined): ZipError {
   if (code === "timeout") return "zip_timeout";
   if (code === "extract_path_escape") return "zip_path";
   if (code === "extract_too_large" || code === "limit") return "zip_too_large";
-  if (code === "extract_zip_invalid") {
-    if (reason === "encrypted") return "zip_encrypted";
-    if (reason === "zip64" || reason === "split" || reason === "method") return "zip_unsupported";
-    return "zip_damaged";
-  }
+  if (code === "extract_zip_invalid") return reason === "encrypted" ? "zip_encrypted" : "zip_unreadable";
   // No sandbox, a spawn failure, an answer that cannot be read: nothing about this zip.
   return "zip_unavailable";
 }
@@ -222,6 +223,19 @@ export function inProcessUnzipper(): UnzipRunner {
   };
 }
 
+/** A ZIP's first bytes: a local file header, or an empty archive's end record. */
+const ZIP_HEADS = [0x04034b50, 0x06054b50];
+/** Whether a received file starts as a ZIP (#372 C9): its first four bytes, nothing else (spec v3). */
+export function startsAsZip(file: string): boolean {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const head = Buffer.alloc(4);
+    return fs.readSync(fd, head, 0, 4, 0) === 4 && ZIP_HEADS.includes(head.readUInt32LE(0));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Turns for zips: `take` waits for one until `deadline` (false: the deadline came first). */
 class Turns {
   private free: number;
@@ -332,11 +346,14 @@ export type ZipIntakeOptions = {
   now?: () => number;
   /** Tests only (#372 review 2): called as each name left out is made ready to show (a test's clock moves there). */
   onLeftOutName?: () => void;
+  /** Tests only (#372 review 3): called once the zip's first bytes are checked (a test's clock moves there). */
+  onFormatChecked?: () => void;
 };
 
 export class ZipIntake {
   private readonly turns = new Turns(ZIP_INTAKE.concurrent);
-  private readonly now: () => number;
+  /** The intake's clock: the route reads a zip's `receivedAt` from it, right after the body is in (review 3). */
+  readonly now: () => number;
   constructor(private readonly o: ZipIntakeOptions) {
     this.now = o.now ?? Date.now;
   }
@@ -347,9 +364,10 @@ export class ZipIntake {
   }
 
   /**
-   * Unpacks the zip received at `zip` (moved into a working folder, which goes again whatever happens) and stores
-   * its entries. `receivedAt`: when the whole zip was in — the start of its 60 seconds, looked at after every step
-   * (#372 review 1: after each run, for each entry, before the outcome, and by the store once it holds the lock).
+   * Checks the zip received at `zip` is one (its first bytes), unpacks it (moved into a working folder, which goes
+   * again whatever happens) and stores its entries. `receivedAt`: when the whole zip was in (`now()` right after the
+   * body: review 3) — the start of its 60 seconds, looked at after every step: the format check, the turn, each run,
+   * each entry, the names left out, before the outcome, and by the store once it holds the lock (reviews 1–3).
    */
   async take(t: {
     userId: string;
@@ -370,6 +388,11 @@ export class ZipIntake {
     let stored = false;
     let watch: ReturnType<typeof setInterval> | undefined;
     try {
+      // A zip by its first bytes only (spec v3): anything else is not one, whatever its end holds.
+      const isZip = startsAsZip(t.zip);
+      this.o.onFormatChecked?.();
+      if (!isZip) return { ok: false, error: "file_type_mismatch" };
+      if (late()) return timedOut;
       if (cancelled()) return gone;
       if (!(await this.turns.take(deadline, this.now))) return timedOut;
       turn = true;

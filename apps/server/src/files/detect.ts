@@ -126,60 +126,19 @@ function isHwp(fd: number, size: number): boolean {
 const EOCD = 0x06054b50;
 const CENTRAL = 0x02014b50;
 const MAX_ENTRIES = 20_000;
-
-/**
- * The end-of-central-directory record in the last bytes of a ZIP (`tail`: the file's last 22 + 65,535 bytes at most):
- * the one whose comment reaches the end — a comment may hold the record's own signature (#372 review 2) — or else,
- * unless `exact`, the last one whose comment lies inside. -1 when there is none. The same rule as the extractor's
- * ZIP reader (`findEndRecord`, extract/zip.mjs).
- */
-function endRecordIn(tail: Buffer, exact = false): number {
-  let inside = -1;
-  for (let p = tail.length - 22; p >= 0; p--) {
-    if (tail.readUInt32LE(p) !== EOCD) continue;
-    const end = p + 22 + tail.readUInt16LE(p + 20);
-    if (end === tail.length) return p;
-    if (!exact && inside < 0 && end <= tail.length) inside = p;
-  }
-  return inside;
-}
-
-/** The last 22 + 65,535 bytes of a file (where its end-of-central-directory record is, if it is a ZIP). */
-function tailOf(fd: number, size: number): Buffer {
-  const tailLen = Math.min(size, 22 + 65_535);
-  const tail = Buffer.alloc(tailLen);
-  fs.readSync(fd, tail, 0, tailLen, size - tailLen);
-  return tail;
-}
-
-/** First bytes of a ZIP archive: a local header, an empty archive's end record, a split (or single "split mode") archive's signature, PKZIP's "PK00". */
-const ZIP_HEADS = [0x04034b50, 0x06054b50, 0x08074b50, 0x30304b50];
-
-/**
- * A zip (#372) as the route takes one: a ZIP's first bytes, or an end-of-central-directory record that closes the
- * file exactly — so the last volume of a split archive is one too (its own first bytes are data), and is refused as
- * such by the reader (`zip_unsupported`). Anything else is not a zip (`file_type_mismatch`).
- */
-export function isZipArchive(file: string): boolean {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    const size = fs.fstatSync(fd).size;
-    if (size < 4) return false;
-    const head = Buffer.alloc(4);
-    fs.readSync(fd, head, 0, 4, 0);
-    if (ZIP_HEADS.includes(head.readUInt32LE(0))) return true;
-    return size >= 22 && endRecordIn(tailOf(fd, size), true) >= 0;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 /** Names in a ZIP's central directory; undefined when it cannot be read (damaged, ZIP64, not a ZIP). */
 export function zipEntries(fd: number, size: number): Set<string> | undefined {
   if (size < 22) return undefined;
   // End of central directory: 22 bytes plus a comment of up to 65535.
-  const tail = tailOf(fd, size);
-  const e = endRecordIn(tail);
+  const tailLen = Math.min(size, 22 + 65_535);
+  const tail = Buffer.alloc(tailLen);
+  fs.readSync(fd, tail, 0, tailLen, size - tailLen);
+  let e = -1;
+  for (let p = tailLen - 22; p >= 0; p--)
+    if (tail.readUInt32LE(p) === EOCD) {
+      e = p;
+      break;
+    }
   if (e < 0) return undefined;
   const count = tail.readUInt16LE(e + 10);
   const cdSize = tail.readUInt32LE(e + 12);

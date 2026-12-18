@@ -5,17 +5,18 @@
 // disk, and an entry name that could point outside the archive (`../`, `/abs`, `C:`, `\`) refuses the whole file
 // (zip slip): an archive that holds one is not a document we read.
 //
-// Refused: ZIP64 (any of its marks — #372 review 1: the end records, a central entry, a local header, an extra
-// field; a locator only where one can be — after the directory, pointing to a ZIP64 end record: review 2),
-// multi-disk archives (the end record or an entry's own disk; a split archive's first volume), encrypted entries, methods other than
-// stored/deflate, duplicate names, a central directory other than as long as the end record says, entries whose
-// local header or data lie outside the archive's data or overlap each other, sizes or CRC-32 that do not match. The
-// structure is checked for every entry when the archive is opened, whether the entry is ever read or not; an
-// entry's own CRC and size only when it is read.
+// Refused: ZIP64 (any of its marks — #372 review 1: the end record, a central entry, a local header, an extra field;
+// its own end records, as anything between the central directory and the end record: review 3), multi-disk archives
+// (the end record or an entry's own disk), encrypted entries, methods other than stored/deflate, duplicate paths (the
+// same name, or the same name bytes whatever the UTF-8 flag says: review 3), a central directory that is not as long
+// as the end record says or does not end right where the end record starts, entries whose local header or data lie
+// outside the archive's data or overlap each other, sizes or CRC-32 that do not match. The structure is checked for
+// every entry when the archive is opened, whether the entry is ever read or not; an entry's own CRC and size only when
+// it is read.
 //
 // The zip receiver (#372, unzip.mjs) reads its archives through this same reader: every refusal carries one fixed
-// `reason` (below) so it can say which rule refused, and `entries` lists what the central directory says of each
-// entry (its name's own bytes too). Neither changes what the extractor and `xlsx_fill` get.
+// `reason` (below), and `entries` lists what the central directory says of each entry (its name's own bytes too). The
+// stricter structure checks apply to the extractor and `xlsx_fill` as well (docs/decisions/isolation.md #48 'ZIP').
 import zlib from "node:zlib";
 import { ExtractError } from "./errors.mjs";
 
@@ -51,42 +52,21 @@ export const ZIP_LIMITS = {
 const EOCD = 0x06054b50;
 const CEN = 0x02014b50;
 const LOC = 0x04034b50;
-/** The ZIP64 end of central directory locator, right before the end record of a ZIP64 archive. */
-const ZIP64_LOCATOR = 0x07064b50;
-/** The ZIP64 end of central directory record the locator points to. */
-const ZIP64_END = 0x06064b50;
 /** The ZIP64 extended information extra field. */
 const ZIP64_EXTRA = 0x0001;
-/** The first bytes of a split or spanned archive's first volume (APPNOTE 8.5.3). */
-const SPLIT = 0x08074b50;
 /** A digital signature record, which may close the central directory (APPNOTE 4.3.13). */
 const DIGITAL_SIGNATURE = 0x05054b50;
 
 /**
- * Where an archive's end record is (#372 review 2): the one whose comment reaches the end of the bytes — a comment
- * may hold the record's own signature — or else the last one whose comment lies inside them; -1 when there is none.
+ * Where an archive's end record is: the last end-record signature in the last 64 KiB + 22 bytes (its comment is at
+ * most 65535 bytes); -1 when there is none. One rule, as before #372 (review 3 took back review 2's other one): the
+ * upload detector (`detect.ts` `zipEntries`), Python's `zipfile` and JSZip (`xlsx_fill`'s writer) pick the same record —
+ * so an archive comment holding the signature is refused by each of them alike.
  */
-export function findEndRecord(buf) {
-  let inside = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--) {
-    if (buf.readUInt32LE(i) !== EOCD) continue;
-    const end = i + 22 + buf.readUInt16LE(i + 20);
-    if (end === buf.length) return i;
-    if (inside < 0 && end <= buf.length) inside = i;
-  }
-  return inside;
-}
-
-/**
- * A ZIP64 locator at `at` (#372 review 2): its signature, after the central directory (`cdEnd`) — not bytes of the
- * directory itself, as the last entry's name, extra field or comment may be — and pointing to a ZIP64 end record
- * before it.
- */
-function zip64LocatorAt(buf, at, cdEnd) {
-  if (at < cdEnd || buf.readUInt32LE(at) !== ZIP64_LOCATOR) return false;
-  const record = buf.readBigUInt64LE(at + 8);
-  if (record < BigInt(cdEnd) || record + 56n > BigInt(at)) return false;
-  return buf.readUInt32LE(Number(record)) === ZIP64_END;
+function findEndRecord(buf) {
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--)
+    if (buf.readUInt32LE(i) === EOCD) return i;
+  return -1;
 }
 
 /** Whether an extra field area holds a ZIP64 field (read as id/size pairs; an area that is not one stops the look). */
@@ -160,33 +140,36 @@ export function resolvePart(baseDir, target) {
  */
 export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
   if (buf.length < 22) throw refuse("extract_zip_invalid", "damaged");
-  // The end record is in the last 64 KiB + 22 bytes (its comment is at most 65535 bytes). None, and the split
-  // signature first: the first volume of an archive split in several (its end record is in the last one).
   const eocd = findEndRecord(buf);
-  if (eocd < 0) throw refuse("extract_zip_invalid", buf.readUInt32LE(0) === SPLIT ? "split" : "damaged");
+  if (eocd < 0) throw refuse("extract_zip_invalid", "damaged");
+  const commentLen = buf.readUInt16LE(eocd + 20);
   const disk = buf.readUInt16LE(eocd + 4);
   const cdDisk = buf.readUInt16LE(eocd + 6);
   const countHere = buf.readUInt16LE(eocd + 8);
   const count = buf.readUInt16LE(eocd + 10);
   const cdSize = buf.readUInt32LE(eocd + 12);
   const cdOffset = buf.readUInt32LE(eocd + 16);
-  // ZIP64 (its 0xFFFF / 0xFFFFFFFF markers, or its locator right before this record) and spanned archives are not read.
+  // ZIP64 (its 0xFFFF / 0xFFFFFFFF markers) and spanned archives are not read.
   if (
     count === 0xffff ||
     countHere === 0xffff ||
     disk === 0xffff ||
     cdDisk === 0xffff ||
     cdSize === 0xffffffff ||
-    cdOffset === 0xffffffff ||
-    (eocd >= 20 && zip64LocatorAt(buf, eocd - 20, cdOffset + cdSize))
+    cdOffset === 0xffffffff
   )
     throw refuse("extract_zip_invalid", "zip64");
   if (disk !== 0 || cdDisk !== 0 || countHere !== count) throw refuse("extract_zip_invalid", "split");
   if (count > limits.maxEntries) throw refuse("extract_too_large", "entries");
-  // The directory lies where the record says (and the record's comment inside the bytes: `findEndRecord`).
-  if (cdOffset + cdSize > eocd) throw refuse("extract_zip_invalid", "damaged");
+  // The directory ends right where the end record starts — nothing between them: a ZIP64 archive's own end record
+  // and locator are there, whatever they say (review 3: one whose locator pointed elsewhere was read as a plain zip) —
+  // and the record's comment lies inside the bytes (review 1).
+  if (cdOffset + cdSize !== eocd || eocd + 22 + commentLen > buf.length)
+    throw refuse("extract_zip_invalid", "damaged");
 
   const entries = new Map();
+  /** Names by their own bytes (review 3: the same bytes with and without the UTF-8 flag read as two names). */
+  const raws = new Set();
   const listed = [];
   let declared = 0;
   let p = cdOffset;
@@ -215,7 +198,9 @@ export function openZip(buf, limits = ZIP_LIMITS, opts = {}) {
       ? Array.from(opts.shown(raw, utf8, i)).length > MAX_NAME_CHARS
       : name.length > MAX_NAME_CHARS;
     if (!safeEntryPath(name) || tooLong) throw refuse("extract_path_escape", "path");
-    if (entries.has(name)) throw refuse("extract_zip_invalid", "duplicate");
+    const rawKey = raw.toString("latin1");
+    if (entries.has(name) || raws.has(rawKey)) throw refuse("extract_zip_invalid", "duplicate");
+    raws.add(rawKey);
     if (flags & 0x1) throw refuse("extract_zip_invalid", "encrypted");
     if (method !== 0 && method !== 8) throw refuse("extract_zip_invalid", "method");
     if (

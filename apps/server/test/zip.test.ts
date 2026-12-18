@@ -40,7 +40,7 @@ import { UPLOAD_TAKEN_SQL } from "../src/files/store.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 
 /**
- * Zips (#372, spec v2 C7–C12): a zip is unpacked by the server — in the sandbox in production, here by the same worker
+ * Zips (#372, spec v3 C7–C12): a zip is unpacked by the server — in the sandbox in production, here by the same worker
  * in this process (`ISOLATION_IN_PROCESS_FOR_TESTS`, as on the CI; the sandboxed run has its own test, macOS only) —
  * and each entry of a kind the app takes becomes a file of the conversation, all of them or none. The ordinary zips
  * come from a standard tool (fixtures/zip, made by make-fixtures.py with Python's `zipfile`); the hostile ones are
@@ -170,6 +170,58 @@ function storedFiles(app: App, userId: string, conversationId: string): string[]
   return dir && fs.existsSync(dir) ? fs.readdirSync(dir) : [];
 }
 
+/** Posts each zip to a fresh conversation: the answer's code — and nothing stored, no work folder left. */
+async function refusedAs(cases: [string, Buffer][]) {
+  const { app, f, dataDir } = await newApp();
+  const out: Record<string, string> = {};
+  for (const [what, body] of cases) {
+    const conv = app.conversations!.create(f.users.owner.id);
+    const r = await postZip(app, f.cookies.owner, conv.id, body);
+    out[what] = `${r.statusCode} ${r.json<{ error: string }>().error}`;
+    expect(app.files!.list(conv.id), what).toEqual([]);
+    expect(storedFiles(app, f.users.owner.id, conv.id), what).toEqual([]);
+  }
+  expect(workFolders(dataDir)).toEqual([]);
+  return out;
+}
+
+/** An archive's end record (the last one). */
+const endRecordOf = (buf: Buffer) => buf.lastIndexOf(Buffer.from("PK\x05\x06", "latin1"));
+
+/**
+ * A standard tool's archive with a ZIP64 end record and its locator put between its directory and its end record, as
+ * Python's zipfile writes them once an archive needs them (its end record keeping the plain values) — the locator
+ * saying where the record is, or `pointsAt` (review 3).
+ */
+function withZip64Records(buf: Buffer, pointsAt?: (record: number) => number): Buffer {
+  const eocd = endRecordOf(buf);
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  const record = Buffer.alloc(56);
+  record.writeUInt32LE(0x06064b50, 0);
+  record.writeBigUInt64LE(44n, 4);
+  record.writeUInt16LE(45, 12);
+  record.writeUInt16LE(45, 14);
+  record.writeBigUInt64LE(BigInt(count), 24);
+  record.writeBigUInt64LE(BigInt(count), 32);
+  record.writeBigUInt64LE(BigInt(cdSize), 40);
+  record.writeBigUInt64LE(BigInt(cdOffset), 48);
+  const locator = Buffer.alloc(20);
+  locator.writeUInt32LE(0x07064b50, 0);
+  locator.writeBigUInt64LE(BigInt(pointsAt ? pointsAt(eocd) : eocd), 8);
+  locator.writeUInt32LE(1, 16);
+  return Buffer.concat([buf.subarray(0, eocd), record, locator, buf.subarray(eocd)]);
+}
+
+/** An archive with `comment` as its archive comment (the end record's), in place of what it had. */
+function withArchiveComment(buf: Buffer, comment: Buffer): Buffer {
+  const eocd = endRecordOf(buf);
+  const record = Buffer.from(buf.subarray(eocd, eocd + 22));
+  record.writeUInt16LE(comment.length, 20);
+  return Buffer.concat([buf.subarray(0, eocd), record, comment]);
+}
+
 // ---- Zips written byte by byte ----
 
 type Entry = {
@@ -215,6 +267,8 @@ function makeZip(
      * archive has them (the end record itself plain here).
      */
     zip64?: boolean;
+    /** Where the locator says the ZIP64 end record is, from where it is. */
+    locatorPoints?: (record: number) => number;
     /** Bytes between the directory and the end record. */
     between?: Buffer;
     /** The end record's comment, written. */
@@ -276,7 +330,8 @@ function makeZip(
     record.writeBigUInt64LE(BigInt(offset), 48);
     const locator = Buffer.alloc(20);
     locator.writeUInt32LE(0x07064b50, 0);
-    locator.writeBigUInt64LE(BigInt(offset + cd.length), 8);
+    const at = offset + cd.length;
+    locator.writeBigUInt64LE(BigInt(end.locatorPoints ? end.locatorPoints(at) : at), 8);
     locator.writeUInt32LE(1, 16);
     records.push(record, locator);
   }
@@ -460,21 +515,6 @@ describe("C8 — entries left out, each with its reason; the ones an OS adds wit
 });
 
 describe("C9 — a zip refused whole, with its reason", () => {
-  /** Posts each zip to a fresh conversation: the answer's code, and no file stored. */
-  async function refusedAs(cases: [string, Buffer][]) {
-    const { app, f, dataDir } = await newApp();
-    const out: Record<string, string> = {};
-    for (const [what, body] of cases) {
-      const conv = app.conversations!.create(f.users.owner.id);
-      const r = await postZip(app, f.cookies.owner, conv.id, body);
-      out[what] = `${r.statusCode} ${r.json<{ error: string }>().error}`;
-      expect(app.files!.list(conv.id), what).toEqual([]);
-      expect(storedFiles(app, f.users.owner.id, conv.id), what).toEqual([]);
-    }
-    expect(workFolders(dataDir)).toEqual([]);
-    return out;
-  }
-
   it("a name out of the archive (checked on its bytes), or longer than 1,024 characters once read: zip_path", async () => {
     const bad = [
       "../x.txt",
@@ -497,7 +537,7 @@ describe("C9 — a zip refused whole, with its reason", () => {
     expect(Object.values(out)).toEqual(cases.map(() => "422 zip_path"));
   });
 
-  it("encrypted; ZIP64, several disks, another method; the same name twice, a CRC that does not match, a broken directory", async () => {
+  it("encrypted: its own reason; ZIP64, several disks, another method, the same name twice, a CRC that does not match, a broken directory: one reason, zip_unreadable (spec v3)", async () => {
     const good = makeZip([OK_ENTRY, { name: "b.txt", data: text("b") }]);
     const broken = Buffer.from(good);
     broken.writeUInt32LE(0x02014b51, broken.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])));
@@ -511,16 +551,61 @@ describe("C9 — a zip refused whole, with its reason", () => {
       ["crc", makeZip([OK_ENTRY, { name: "b.txt", data: text("b"), crc: 12345 }])],
       ["broken directory", broken],
     ]);
-    expect(out).toEqual({
-      encrypted: "422 zip_encrypted",
-      "zip64 end record": "422 zip_unsupported",
-      "zip64 entry": "422 zip_unsupported",
-      "several disks": "422 zip_unsupported",
-      bzip2: "422 zip_unsupported",
-      "same name twice": "422 zip_damaged",
-      crc: "422 zip_damaged",
-      "broken directory": "422 zip_damaged",
-    });
+    const { encrypted, ...structure } = out;
+    expect(encrypted).toBe("422 zip_encrypted");
+    expect(Object.keys(structure)).toHaveLength(7);
+    expect(Object.values(structure)).toEqual(Object.keys(structure).map(() => "422 zip_unreadable"));
+  });
+
+  it("the same path twice by its bytes, whatever the UTF-8 flag says (review 3): refused, nothing stored — the same name in two folders is still numbered", async () => {
+    const out = await refusedAs([
+      ["flag, then no flag", makeZip([OK_ENTRY, { ...OK_ENTRY, utf8: false, data: text("둘") }])],
+      [
+        "no flag, then flag",
+        makeZip([
+          { ...OK_ENTRY, utf8: false },
+          { ...OK_ENTRY, data: text("둘") },
+        ]),
+      ],
+      [
+        "in a folder",
+        makeZip([
+          OK_ENTRY,
+          { name: "가/메모.txt", data: text("하나") },
+          { name: "가/메모.txt", utf8: false, data: text("둘") },
+        ]),
+      ],
+    ]);
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unreadable"));
+    // Two folders, one name — read with and without the flag: both taken, the second numbered.
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const r = await postZip(
+      app,
+      f.cookies.owner,
+      conv.id,
+      makeZip([
+        { name: "가/메모.txt", data: text("하나") },
+        { name: "나/메모.txt", utf8: false, data: text("둘") },
+      ]),
+    );
+    expect(r.statusCode).toBe(201);
+    expect(r.json<ZipAnswer>().files.map((x) => x.name)).toEqual(["메모.txt", "메모 (2).txt"]);
+  });
+
+  it("a zip by its first bytes only (spec v3, review 3): a WAV or a PDF ending in an end record, text starting PK00 or with the split signature — 415, nothing stored", async () => {
+    const emptyEnd = Buffer.concat([Buffer.from("PK\x05\x06", "latin1"), Buffer.alloc(18)]);
+    const wav = Buffer.alloc(64);
+    wav.write("RIFF", 0, "latin1");
+    wav.writeUInt32LE(56 + emptyEnd.length, 4);
+    wav.write("WAVEfmt ", 8, "latin1");
+    const out = await refusedAs([
+      ["wav ending in an end record", Buffer.concat([wav, emptyEnd])],
+      ["pdf ending in an end record", Buffer.concat([PDF, emptyEnd])],
+      ["text starting PK00", Buffer.from("PK00 is how this note starts\n")],
+      ["text starting with the split signature", Buffer.from("PK\x07\x08 then words\n", "latin1")],
+    ]);
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "415 file_type_mismatch"));
   });
 
   it("ZIP64 wherever it shows (review 1): the standard tool's, a central or local ZIP64 field, local sizes, the locator, an entry's disk", async () => {
@@ -540,7 +625,7 @@ describe("C9 — a zip refused whole, with its reason", () => {
         makeZip([OK_ENTRY, { name: "d.exe", data: Buffer.from("MZ"), localExtra: ZIP64_FIELD }]),
       ],
     ]);
-    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unsupported"));
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unreadable"));
     // Any other extra field is fine.
     const { app, f } = await newApp();
     const conv = app.conversations!.create(f.users.owner.id);
@@ -571,7 +656,7 @@ describe("C9 — a zip refused whole, with its reason", () => {
         makeZip([OK_ENTRY, { name: "d.exe", data: Buffer.from("MZ"), localAt: 0 }]),
       ],
     ]);
-    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_damaged"));
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unreadable"));
   });
 
   it("too large or too complex: 256 MiB declared in all, a ratio of 401 above 1 MiB, a header that lies, 5,001 entries", async () => {
@@ -683,16 +768,16 @@ describe("C9 — a zip refused whole, with its reason", () => {
     expect(app.files!.list(conv.id)).toEqual([]);
   });
 
-  it("each reader refusal maps to its reason; a run that failed for nothing in the zip is zip_unavailable", () => {
+  it("each reader refusal maps to its reason — the structure's all to one (spec v3); a run that failed for nothing in the zip is zip_unavailable", () => {
     const table: [string, string | undefined, string][] = [
       ["extract_path_escape", "path", "zip_path"],
       ["extract_zip_invalid", "encrypted", "zip_encrypted"],
-      ["extract_zip_invalid", "zip64", "zip_unsupported"],
-      ["extract_zip_invalid", "split", "zip_unsupported"],
-      ["extract_zip_invalid", "method", "zip_unsupported"],
-      ["extract_zip_invalid", "duplicate", "zip_damaged"],
-      ["extract_zip_invalid", "crc", "zip_damaged"],
-      ["extract_zip_invalid", "damaged", "zip_damaged"],
+      ["extract_zip_invalid", "zip64", "zip_unreadable"],
+      ["extract_zip_invalid", "split", "zip_unreadable"],
+      ["extract_zip_invalid", "method", "zip_unreadable"],
+      ["extract_zip_invalid", "duplicate", "zip_unreadable"],
+      ["extract_zip_invalid", "crc", "zip_unreadable"],
+      ["extract_zip_invalid", "damaged", "zip_unreadable"],
       ["extract_too_large", "total", "zip_too_large"],
       ["extract_too_large", "bomb", "zip_too_large"],
       ["limit", undefined, "zip_too_large"],
@@ -707,7 +792,7 @@ describe("C9 — a zip refused whole, with its reason", () => {
   });
 });
 
-describe("review 2: ZIP64 only where it is, split archives as such", () => {
+describe("reviews 2–3: ZIP64 only where it is, one end record, split archives", () => {
   /** A locator's signature and 16 bytes: what a ZIP64 locator would be, as the last bytes of the directory. */
   const LOCATOR_BYTES = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16)]);
   const LOCATOR_NAME = Buffer.concat([Buffer.from("PK\x06\x07", "latin1"), Buffer.alloc(16, 0x78)]);
@@ -752,19 +837,42 @@ describe("review 2: ZIP64 only where it is, split archives as such", () => {
     expect(out["last name"]).toBe("201 메모.txt");
   });
 
-  it("an archive comment holding both end signatures, and locator-like bytes after the directory that point at no ZIP64 record: taken", async () => {
-    const out = await posted([
-      ["archive comment", fixture("comment-signatures.zip")],
-      ["bytes after the directory", makeZip([OK_ENTRY], { between: LOCATOR_BYTES })],
+  it("nothing between the directory and its end record (review 3): ZIP64 records — the locator pointing at its record, elsewhere or nowhere —, a locator alone, other bytes: refused, nothing stored", async () => {
+    const two = [OK_ENTRY, { name: "b.txt", data: text("b") }];
+    const out = await refusedAs([
+      // The standard tool's C7 zip with the records Python's zipfile writes for a ZIP64 archive (review 3's sample).
+      ["c7, ZIP64 records", withZip64Records(fixture("c7.zip"))],
       [
-        "an end-record signature in the comment",
+        "c7, ZIP64 records, the locator pointing elsewhere",
+        withZip64Records(fixture("c7.zip"), (at) => at - 8),
+      ],
+      ["ZIP64 records", makeZip(two, { zip64: true })],
+      [
+        "ZIP64 records, the locator pointing past the end",
+        makeZip(two, { zip64: true, locatorPoints: () => 2 ** 40 }),
+      ],
+      [
+        "ZIP64 records, the locator pointing at the directory",
+        makeZip(two, { zip64: true, locatorPoints: () => 0 }),
+      ],
+      ["a locator alone", makeZip(two, { between: LOCATOR_BYTES })],
+      ["other bytes", makeZip(two, { between: Buffer.from("between") })],
+    ]);
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "422 zip_unreadable"));
+  });
+
+  it("the end record is the last signature (review 3 — one rule, as before #372 and as the upload's detector, Python's zipfile and JSZip read it): an archive comment holding one is refused, nothing stored; other comments are taken", async () => {
+    const refused = await refusedAs([
+      ["both end signatures", fixture("comment-signatures.zip")],
+      [
+        "an end-record signature",
         makeZip([OK_ENTRY], {
           archiveComment: Buffer.concat([Buffer.from("PK\x05\x06", "latin1"), Buffer.alloc(30, 0x41)]),
         }),
       ],
       [
         // One that would fit: an empty archive's record (its own comment 2 bytes) with more of the comment after it.
-        "a whole end record in the comment",
+        "a whole end record",
         makeZip([OK_ENTRY], {
           archiveComment: Buffer.concat([
             Buffer.from("PK\x05\x06", "latin1"),
@@ -775,12 +883,13 @@ describe("review 2: ZIP64 only where it is, split archives as such", () => {
         }),
       ],
     ]);
-    expect(out).toEqual({
-      "archive comment": "201 메모.txt",
-      "bytes after the directory": "201 메모.txt",
-      "an end-record signature in the comment": "201 메모.txt",
-      "a whole end record in the comment": "201 메모.txt",
-    });
+    expect(Object.values(refused)).toEqual(Object.keys(refused).map(() => "422 zip_unreadable"));
+    expect(
+      await posted([
+        ["a locator's signature", makeZip([OK_ENTRY], { archiveComment: LOCATOR_BYTES })],
+        ["the longest comment", makeZip([OK_ENTRY], { archiveComment: Buffer.alloc(0xffff, 0x41) })],
+      ]),
+    ).toEqual({ "a locator's signature": "201 메모.txt", "the longest comment": "201 메모.txt" });
   });
 
   it("a digital signature record closing the directory: taken (its length counted)", async () => {
@@ -835,6 +944,40 @@ describe("review 2: ZIP64 only where it is, split archives as such", () => {
     expect(filled.report?.written).toHaveLength(1);
   });
 
+  it("a document and a workbook whose archive comment holds the end signatures: refused by the upload, the extractor and xlsx_fill alike, as before #372 — 415, extract_zip_invalid, doc_file_invalid (review 3)", async () => {
+    const comment = Buffer.from("see PK\x05\x06 and PK\x06\x07 in the comment", "latin1");
+    const docx = withArchiveComment(fs.readFileSync(path.join(EXTRACT_FIX, "sample.docx")), comment);
+    const xlsx = withArchiveComment(fs.readFileSync(path.join(XLSX_FIX, "fill-form.xlsx")), comment);
+    const { app, f } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    for (const [name, body] of [
+      ["문서.docx", docx],
+      ["표.xlsx", xlsx],
+    ] as const) {
+      const r = await upload(app, f.cookies.owner, conv.id, name, body);
+      expect(`${r.statusCode} ${r.json<{ error: string }>().error}`, name).toBe("415 file_type_mismatch");
+    }
+    expect(app.files!.list(conv.id)).toEqual([]);
+    const dir = tmp();
+    fs.writeFileSync(path.join(dir, "c.docx"), docx);
+    fs.writeFileSync(path.join(dir, "c.xlsx"), xlsx);
+    await expect(extractRun({ path: path.join(dir, "c.docx"), kind: "docx" })).rejects.toMatchObject({
+      code: "extract_zip_invalid",
+    });
+    await expect(extractRun({ path: path.join(dir, "c.xlsx"), kind: "xlsx" })).rejects.toMatchObject({
+      code: "extract_zip_invalid",
+    });
+    const r = await inProcessDocRunner()({
+      kind: "xlsx_fill",
+      fill: {
+        file: xlsx.toString("base64"),
+        overwrite: false,
+        sheets: [{ sheet: 1, cells: [{ i: 0, ...parseCellRef("AB2")!, value: "채움" }] }],
+      },
+    } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
+    expect(r).toEqual({ ok: false, code: "doc_file_invalid" });
+  });
+
   it("documents with ZIP64 marks in their local headers only (as force_zip64 writes them) are refused by the extractor and xlsx_fill too — the change the decision record states", async () => {
     // Rewritten here from the originals' entries with each local header in ZIP64 form (as make-fixtures.py's zip64.zip).
     const zip64Copy = (file: string) => {
@@ -859,23 +1002,38 @@ describe("review 2: ZIP64 only where it is, split archives as such", () => {
       },
     } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
     expect(r).toEqual({ ok: false, code: "doc_file_invalid" });
+    // Review 3: the ZIP64 records between the directory and its end record — whatever the locator says — as well.
+    for (const pointsAt of [undefined, (at: number) => at - 8]) {
+      fs.writeFileSync(
+        path.join(dir, "r.docx"),
+        withZip64Records(fs.readFileSync(path.join(EXTRACT_FIX, "sample.docx")), pointsAt),
+      );
+      await expect(extractRun({ path: path.join(dir, "r.docx"), kind: "docx" })).rejects.toMatchObject({
+        code: "extract_zip_invalid",
+      });
+      const filled = await inProcessDocRunner()({
+        kind: "xlsx_fill",
+        fill: {
+          file: withZip64Records(fs.readFileSync(path.join(XLSX_FIX, "fill-form.xlsx")), pointsAt).toString(
+            "base64",
+          ),
+          overwrite: false,
+          sheets: [{ sheet: 1, cells: [{ i: 0, ...parseCellRef("AB2")!, value: "채움" }] }],
+        },
+      } as unknown as Parameters<ReturnType<typeof inProcessDocRunner>>[0]);
+      expect(filled).toEqual({ ok: false, code: "doc_file_invalid" });
+    }
   });
 
-  it("Info-ZIP's split archive: its last volume (.zip) and its first (renamed .zip) are zip_unsupported; one made in split mode that fits one volume is taken", async () => {
-    expect(
-      await posted([
-        ["last volume", fixture("split.zip")],
-        ["first volume", fixture("split.z01")],
-        ["one volume", fixture("split-one.zip")],
-      ]),
-    ).toEqual({
-      "last volume": "422 zip_unsupported",
-      "first volume": "422 zip_unsupported",
-      "one volume": "201 memo.txt",
-    });
-    // Its middle volumes are data only: no zip at all.
-    const middle = fixture("split.z01").subarray(4 * 1024, 20 * 1024);
-    expect(await posted([["data only", middle]])).toEqual({ "data only": "415 file_type_mismatch" });
+  it("Info-ZIP's split archive (spec v3): its last volume (.zip), its first (renamed .zip), one made in split mode that fits one volume and a middle part start with no ZIP's first bytes — 415, nothing stored", async () => {
+    // Spec v3: a volume gets what the first bytes say (not a zip, or the one reason); either way nothing is stored.
+    const out = await refusedAs([
+      ["last volume", fixture("split.zip")],
+      ["first volume", fixture("split.z01")],
+      ["one volume", fixture("split-one.zip")],
+      ["data only", fixture("split.z01").subarray(4 * 1024, 20 * 1024)],
+    ]);
+    expect(Object.values(out)).toEqual(Object.keys(out).map(() => "415 file_type_mismatch"));
   });
 });
 
@@ -1302,6 +1460,35 @@ describe("the receiver's deadline, turns and failures", () => {
     expect(timeouts).toEqual([ZIP_INTAKE.timeoutMs]);
     expect(app.files!.list(conv.id)).toEqual([]);
     expect(workFolders(dataDir)).toEqual([]);
+  });
+
+  it("its 60 seconds start right after the body is in (review 3): the format check is the first step in them — past them there, zip_timeout, nothing stored", async () => {
+    let clock = Date.now();
+    let checks = 0;
+    const { app, f, dataDir } = await newApp({
+      zips: {
+        now: () => clock,
+        // The zip's first bytes looked at: the check took the whole 60 seconds and one millisecond.
+        onFormatChecked: () => {
+          checks++;
+          clock += ZIP_INTAKE.timeoutMs + 1;
+        },
+      },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const r = await postZip(app, f.cookies.owner, conv.id, fixture("c11-two.zip"));
+    expect(`${r.statusCode} ${r.json<{ error: string }>().error}`).toBe("422 zip_timeout");
+    expect(checks).toBe(1);
+    expect(app.files!.list(conv.id)).toEqual([]);
+    expect(storedFiles(app, f.users.owner.id, conv.id)).toEqual([]);
+    expect(workFolders(dataDir)).toEqual([]);
+    // Within them, the same zip goes.
+    clock = Date.now();
+    const { app: app2, f: f2 } = await newApp({
+      zips: { now: () => clock, onFormatChecked: () => (clock += 1) },
+    });
+    const conv2 = app2.conversations!.create(f2.users.owner.id);
+    expect((await postZip(app2, f2.cookies.owner, conv2.id, fixture("c11-two.zip"))).statusCode).toBe(201);
   });
 
   it("two at a time: a third waits for a turn, and gives up when its 60 seconds are over", async () => {
