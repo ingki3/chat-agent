@@ -28,6 +28,8 @@ import {
   MANY_PAGES,
   type CitationScenarioName,
 } from "../src/runtime/fake-citations.js";
+import { FETCH_CITE_HINT } from "../src/mcp/service.js";
+import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { RunManager } from "../src/runtime/runs.js";
 import { SourceStore } from "../src/web/sources.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -270,6 +272,21 @@ function expectScenario(name: CitationScenarioName | "reuse-fresh", r: Result, l
   }
 }
 
+/**
+ * The `hint` of each `web_fetch` result of a run, in order (#383: `undefined` where there is none). A call's name may
+ * carry our MCP server's prefix (the fake runtime's does).
+ */
+const fetchHints = (r: Result) => {
+  const fetches = new Set(
+    r.parts.flatMap((p) =>
+      p.type === "tool_call" && p.name.replace(OUR_TOOL_PREFIX, "") === "web_fetch" ? [p.id] : [],
+    ),
+  );
+  return r.parts.flatMap((p) =>
+    p.type === "tool_result" && fetches.has(p.callId) ? [(p.output as { hint?: unknown } | null)?.hint] : [],
+  );
+};
+
 /** The note of `uncited` (#383): numbers 1…11, each `unknown_source`. */
 const ELEVEN_UNKNOWN = Array.from(
   { length: 11 },
@@ -314,6 +331,7 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     const plain = await send(f.cookies.owner, c.id, "/cite uncited");
     expectScenario("uncited", plain);
     expect(results(plain).map((p) => p.isError ?? false)).toEqual([false, false, false]);
+    expect(fetchHints(plain)).toEqual([FETCH_CITE_HINT, FETCH_CITE_HINT, FETCH_CITE_HINT]);
     expect(rowsOf(plain.run.id)).toBe(0);
 
     // C6 (b): a follow-up with no tool writes the same numbers again — nothing to carry (every earlier entry is
@@ -825,6 +843,13 @@ describe("the same citation scenarios in both runtimes (#25 completion criterion
           if (name === "many") await send(f.cookies.owner, conv.id, "/cite fetchmany", rt);
           const r = await send(f.cookies.owner, conv.id, `/cite ${name}`, rt);
           expectScenario(name, r, `${rt} ${name}`);
+          if (name === "uncited")
+            // C8 (#383): each page the run read says how to cite it — the same fixed words in both runtimes.
+            expect(fetchHints(r), `${rt} uncited hints`).toEqual([
+              FETCH_CITE_HINT,
+              FETCH_CITE_HINT,
+              FETCH_CITE_HINT,
+            ]);
           rest.push(r);
         }
         // Source ids differ per conversation; everything else is the same in both runtimes.

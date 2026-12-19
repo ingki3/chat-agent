@@ -623,6 +623,14 @@ const CITE_HINT: Record<string, string> = {
     "Not a source of this conversation. Use a sourceId from web_fetch or sources_list; otherwise the user sees this citation with a warning.",
 };
 
+/**
+ * Said with every page `web_fetch` read in a run that may call `cite` (#383): a number written without a citation is
+ * shown with ⚠️. Fixed words — never the page's (no title, address, id or excerpt) — beside the page's
+ * external-content block, never in it; at most 200 characters.
+ */
+export const FETCH_CITE_HINT =
+  "To use this page as a source, call cite with its sourceId and a passage copied from it, then put only the marker cite returns at the sentence end. A [n] with no citation shows the user ⚠️.";
+
 /** What the model is told per file citation status (#48, fixed words). */
 const FILE_CITE_HINT: Record<string, string> = {
   verified:
@@ -2093,13 +2101,22 @@ export class McpService {
     const parsed = z.strictObject(tool.input).safeParse(input);
     if (!parsed.success) return { ok: false, code: "web_bad_input" };
     const data = parsed.data as Record<string, unknown>;
-    return (
-      (await this.withSlot(scope, () =>
-        tool.name === WEB_SEARCH_TOOL.name
-          ? web.search(data as { query: string; maxResults?: number }, scope)
-          : web.fetch(data as { url: string }, scope),
-      )) ?? { ok: false, code: "web_busy" }
-    );
+    const r = (await this.withSlot(scope, () =>
+      tool.name === WEB_SEARCH_TOOL.name
+        ? web.search(data as { query: string; maxResults?: number }, scope)
+        : web.fetch(data as { url: string }, scope),
+    )) ?? { ok: false, code: "web_busy" };
+    // #383: a page read in a run that may cite it says how (a 깊이 조사 step's token has no `cite`: nothing said).
+    if (
+      r.ok &&
+      tool.name === WEB_FETCH_TOOL.name &&
+      this.opts.web?.citations &&
+      this.tokens.permits(scope.runId, CITE_TOOL.name) &&
+      r.output &&
+      typeof r.output === "object"
+    )
+      return { ok: true, output: { ...r.output, hint: FETCH_CITE_HINT } };
+    return r;
   }
 
   /** Runs `fn` in a process slot (total and per run), or returns undefined at once when none is free. */
