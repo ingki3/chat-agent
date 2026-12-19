@@ -227,8 +227,8 @@ describe("checkVersion: the warning fields", () => {
         delimiters: "|-|\n".repeat(N / 4),
         dashes: `|x|\n|${"-".repeat(N - 8)}x`,
       };
-      // Round 4: the same inputs as a Markdown version (rendered by the server's renderer, as its page) and as an HTML
-      // version (read as markup), and markup made to be hard to read.
+      // Round 4: the same inputs as a Markdown version (read as the server's renderer reads it — `readMarkdown`, which
+      // never runs the renderer) and as an HTML version (read as markup), and markup made to be hard to read.
       const markup = {
         tags: "<a ".repeat(N / 3),
         attributes: `<a ${'href="x" '.repeat(N / 9)}>`,
