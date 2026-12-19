@@ -11,7 +11,7 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import type { BigUploadLimits } from "../src/files/big-upload.js";
 import { BIG_UPLOADS } from "../src/files/big-upload.js";
-import { FILE_CODES } from "../src/files/routes.js";
+import { FILE_CODES, receive } from "../src/files/routes.js";
 import { FILE_CODES as LOGGABLE_FILE_CODES } from "../src/observability/policy.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
@@ -2025,5 +2025,101 @@ describe("review 3 — the memory's bound with three under way; the id given bac
     expect(app.bigUploads!.size).toBe(0);
     expect(app.files!.reserveUpload(f.users.owner.id, uploadId)).toBe(true);
     app.files!.releaseUpload(f.users.owner.id, uploadId);
+  });
+});
+
+// ---- Review 4 of #376: the reviewers' reproductions (they failed on 20f3e57) ----
+
+describe("review 4 — a piece sent again, a piece cut back, a body whose file cannot be made", () => {
+  it("the last piece sent again (its answer lost) with the volume below the margin: 507 like a new piece — never 200 and a stored file", async () => {
+    let free = Number.MAX_SAFE_INTEGER;
+    const { app, f, dataDir } = await newApp({ free: () => free });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [a, b] = piecesOf(m4a(2 * PIECE));
+    expect(
+      (await start(app, f.cookies.owner, conv.id, { uploadId, name: "x.m4a", bytes: 2 * PIECE })).statusCode,
+    ).toBe(201);
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, a!)).statusCode).toBe(200);
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 2, b!)).statusCode).toBe(200);
+    free = 500;
+    const again = await put(app, f.cookies.owner, conv.id, uploadId, 2, b!);
+    expect([again.statusCode, again.json()]).toEqual([507, { error: "upload_disk_full" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect((await finish(app, f.cookies.owner, conv.id, uploadId)).statusCode).toBe(507);
+    expect(app.files!.list(conv.id)).toEqual([]);
+  });
+
+  it("control: the next piece with the volume below the margin is 507", async () => {
+    let free = Number.MAX_SAFE_INTEGER;
+    const { app, f, dataDir } = await newApp({ free: () => free });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [a, b] = piecesOf(m4a(2 * PIECE));
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "x.m4a", bytes: 2 * PIECE });
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, a!)).statusCode).toBe(200);
+    free = 500;
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 2, b!)).statusCode).toBe(507);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+
+  it("a piece cut off whose cutting back fails: the upload ends (its file gone, the space free) — never 5,096 bytes left to make a fitting resend 507", async () => {
+    let dataDir = "";
+    const made = await newApp({
+      free: () => 1000 + 2 * PIECE - onDisk(dataDir),
+      extra: {
+        bigUploads: {
+          writeAt: async (fh, buf, offset, length, position) => {
+            (fh as unknown as { truncate: () => Promise<void> }).truncate = async () => {
+              throw Object.assign(new Error("injected"), { code: "EIO" });
+            };
+            return (await fh.write(buf, offset, length, position)).bytesWritten;
+          },
+        },
+      },
+    });
+    dataDir = made.dataDir;
+    const { app, f } = made;
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [a, b] = piecesOf(m4a(2 * PIECE));
+    expect(
+      (await start(app, f.cookies.owner, conv.id, { uploadId, name: "x.m4a", bytes: 2 * PIECE })).statusCode,
+    ).toBe(201);
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, a!)).statusCode).toBe(200);
+    const { body } = slowBody(b!.subarray(0, 1000));
+    const cut = app.bigUploads!.piece({
+      userId: f.users.owner.id,
+      conversationId: conv.id,
+      uploadId,
+      seq: 2,
+      declared: PIECE,
+      sha: sha(b!),
+      body,
+    });
+    await vi.waitFor(() => expect(onDisk(dataDir)).toBe(PIECE + 1000));
+    body.destroy();
+    expect(await cut).toBe("aborted");
+    expect(onDisk(dataDir)).toBe(0);
+    expect(app.bigUploads!.size).toBe(0);
+    const again = await put(app, f.cookies.owner, conv.id, uploadId, 2, b!);
+    expect([again.statusCode, again.json()]).toEqual([500, { error: "upload_failed" }]);
+  });
+
+  it("a body whose temporary file cannot be made: the read ends at once (rejected) — not when the client sends more", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "r4-"));
+    const dest = path.join(dir, "missing", "in.part");
+    const src = new Readable({ read() {} });
+    try {
+      const job = receive(src, dest, 4096).then(
+        () => "completed",
+        () => "rejected",
+      );
+      const state = await Promise.race([job, sleep(300).then(() => "pending")]);
+      expect(state).toBe("rejected");
+    } finally {
+      src.destroy();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
