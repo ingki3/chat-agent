@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { and, count, desc, eq, gt, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
-import { PUBLIC_LINK_TOKEN, type PublicLinkStatus } from "@agentlee/shared";
+import { PUBLIC_LINK_TOKEN, type ArtifactKind, type PublicLinkStatus } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { artifacts, artifactVersions, conversations, publicLinks, users } from "../db/schema.js";
 
@@ -251,12 +251,19 @@ export class PublicLinkStore {
       .run();
   }
 
-  /** The version's stored text as written (not scrubbed on read) — for the pre-publish secret check only. */
-  storedVersion(artifactId: string, version: number): { title: string; content: string } | undefined {
+  /**
+   * The version's stored text as written (not scrubbed on read) — for the pre-publish check only — and its artifact's
+   * kind (#362 round 4: a version's links are counted as its page has them).
+   */
+  storedVersion(
+    artifactId: string,
+    version: number,
+  ): { title: string; content: string; kind: ArtifactKind } | undefined {
     return this.db
-      .select({ title: artifactVersions.title, content: artifactVersions.content })
+      .select({ title: artifactVersions.title, content: artifactVersions.content, kind: artifacts.kind })
       .from(artifactVersions)
+      .innerJoin(artifacts, eq(artifacts.id, artifactVersions.artifactId))
       .where(and(eq(artifactVersions.artifactId, artifactId), eq(artifactVersions.version, version)))
-      .get();
+      .get() as { title: string; content: string; kind: ArtifactKind } | undefined;
   }
 }

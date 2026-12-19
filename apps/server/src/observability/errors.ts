@@ -133,7 +133,8 @@ export class ErrorLog {
 
   /**
    * Failed skill calls of the retention period (#35, FR-10.4 "스킬 실행 실패"): the entries our MCP server records
-   * with a skill (`skill_*`) or finance tool (`finance_*`) outcome code, counted by tool and code, newest first.
+   * with a skill (`skill_*`), finance tool (`finance_*`) or place search (`place_*`, #362 C7) outcome code, counted
+   * by tool and code, newest first.
    */
   skillFailures(): { tool: string; code: string; count: number; lastAt: number }[] {
     return this.db
@@ -143,7 +144,11 @@ export class ErrorLog {
         and(
           gte(errorLog.at, this.now() - this.maxAgeMs),
           eq(errorLog.source, "tool"),
-          or(like(errorLog.code, "skill_%"), like(errorLog.code, "finance_%")),
+          or(
+            like(errorLog.code, "skill_%"),
+            like(errorLog.code, "finance_%"),
+            like(errorLog.code, "place_%"),
+          ),
         ),
       )
       .groupBy(errorLog.tool, errorLog.code)

@@ -5,6 +5,7 @@ import { FINANCE_NOTE_MAX_SOURCES, FinanceMissing, FinanceSource } from "./finan
 import { CitationNotePart } from "./citations.js";
 import { FILE_LIMITS } from "./files.js";
 import { FileFigure } from "./web-images.js";
+import { PlaceMap } from "./places.js";
 
 /**
  * Runtime-neutral message and stream formats (#11, PRD D8). Both runtime adapters (#15, #16) translate their
@@ -72,6 +73,13 @@ export const TablePart = z.object({
    * that chart version are the pair the tool stored; an edit of either one drops it.
    */
   chart: z.object({ artifactId: z.string().min(1), version: z.number().int().positive() }).optional(),
+  /**
+   * A place list (#362, `places.ts`): the rows are the places (number, name, category, address), this holds each row's
+   * coordinates and the server's Google Maps link — drawn as the list with links and numbered pins on a map. Set by
+   * the server only, from the list it checked; never ids, so a fork copies it as it is. A build without the field
+   * drops it and shows the table.
+   */
+  map: PlaceMap.optional(),
 });
 /** `── 여기부터 Codex · ○○ ──` and "앞부분은 요약해서 넘겼어요" markers. */
 export const DividerPart = z.object({

@@ -1,7 +1,16 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { WEB_IMAGE_LIMITS } from "@agentlee/shared";
+import {
+  cleanPlaceText,
+  hasMask,
+  inKorea,
+  oneMask,
+  PLACE_LIMITS,
+  placeQuery,
+  WEB_IMAGE_LIMITS,
+  type CheckedPlace,
+} from "@agentlee/shared";
 import type { SkillInfo } from "./index.js";
 
 /**
@@ -79,7 +88,26 @@ export type SkillSpec = SkillInfo & {
    * `description` in every run.
    */
   pictureDescription?: string;
+  /**
+   * A place search's output (#362, `map-places-skill`) as the server takes it — checked again, whatever the skill
+   * printed: `places` (strings cleaned, coordinates finite and inside Korea or none, at least a name or an address, at
+   * most `PLACE_LIMITS.perList`), `empty` (none found), or `error` (the skill's own failure as a fixed code — never a
+   * success). The host keeps the places for the answer's list and gives the model only what it may repeat.
+   */
+  placeList?(output: unknown): PlaceListResult;
 };
+
+/** What `SkillSpec.placeList` makes of a place search's output (#362). */
+/**
+ * A place search's output as the server takes it (#362): the checked places, none, a failure's code — or `masked`: a
+ * mask (the registry's or the runner's own) sits where a coordinate was, so the list is shown only as the mask, the
+ * same as storage does with a part whose shape a mask changed (C15).
+ */
+export type PlaceListResult =
+  | { kind: "places"; places: CheckedPlace[] }
+  | { kind: "empty" }
+  | { kind: "masked" }
+  | { kind: "error"; code: string };
 
 /**
  * One image search result (#307): its item, its index in the output's `images`, the picture's address and its
@@ -586,8 +614,142 @@ export const SEARCH_GOOGLE_SKILL: SkillSpec = {
   },
 };
 
+/** Naver's Open API host: the local search of `map-places-skill` (#362). */
+export const MAP_PLACES_HOST = "openapi.naver.com";
+
+/**
+ * When and how to use the place search (#362, guideline rule G2 of docs/decisions/answer-components.md): when, how
+ * many, whose values the screen shows, and what to say when it fails.
+ */
+export const MAP_PLACES_DESCRIPTION = `Find places in Korea with Naver Local Search: up to ${PLACE_LIMITS.perList} places with name, category and address. Use it when the user asks where something is or wants places to go (restaurants, cafés, stations, shops, sights); not for routes, distances or travel times. At most ${PLACE_LIMITS.perAnswer} searches per answer. The places are already shown to the user as a numbered list with map links and a map: do not write their coordinates or links, and do not list them again in full — refer to them by number or name. If the search fails or finds nothing, say so briefly.`;
+
+/**
+ * The skill's own failures (its `error`) as the codes the model and the log get (#362 plan review). A map, not an
+ * object: the skill's `error` never reaches `Object.prototype` (`toString`, `__proto__`).
+ */
+const PLACE_ERRORS: ReadonlyMap<string, string> = new Map([
+  ["missing_credentials", "skill_unconfigured"],
+  ["invalid_argument", "skill_bad_input"],
+  ["timeout", "place_unavailable"],
+  ["network_error", "place_unavailable"],
+  ["malformed_response", "place_bad_response"],
+]);
+
+function placeError(o: Record<string, unknown>): string {
+  if (o.error === "http_error") {
+    const status = typeof o.status === "number" ? o.status : 0;
+    if (status === 401 || status === 403) return "place_auth";
+    if (status === 429) return "place_quota";
+    if (status >= 500 && status <= 599) return "place_unavailable";
+    return "skill_failed";
+  }
+  return (typeof o.error === "string" && PLACE_ERRORS.get(o.error)) || "skill_failed";
+}
+
+/** `SkillSpec.placeList` of `map-places-skill` (see there). */
+export function placeListOf(output: unknown): PlaceListResult {
+  if (!output || typeof output !== "object" || Array.isArray(output))
+    return { kind: "error", code: "place_bad_response" };
+  const o = output as Record<string, unknown>;
+  if (o.ok !== true) return { kind: "error", code: placeError(o) };
+  if (!Array.isArray(o.places)) return { kind: "error", code: "place_bad_response" };
+  // A provider string as the screen shows it: one mask marker (the runner's own is shown as the registry's).
+  const plain = (v: unknown, max: number) => cleanPlaceText(typeof v === "string" ? oneMask(v) : v, max);
+  // The places that will be shown: those with a name or an address to show and search for (#362 보충 ②), the first
+  // five. Only these are looked at further — a place that is not shown changes nothing (round 2).
+  const shown = o.places
+    .flatMap((item: unknown) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const x = item as Record<string, unknown>;
+      const name = plain(x.name, PLACE_LIMITS.name);
+      const address = plain(x.address, PLACE_LIMITS.address);
+      const roadAddress = plain(x.roadAddress, PLACE_LIMITS.address);
+      return name || address || roadAddress ? [{ x, name, address, roadAddress }] : [];
+    })
+    .slice(0, PLACE_LIMITS.perList);
+  // A coordinate the runner masked (a number that was a secret's text) in a shown place: the whole list is the mask —
+  // as storage does with a part a mask would change the shape of (C15).
+  const maskedAt = (v: unknown) => typeof v === "string" && hasMask(v);
+  if (shown.some(({ x }) => maskedAt(x.lat) || maskedAt(x.lng))) return { kind: "masked" };
+  const places = shown.map(({ x, name, address, roadAddress }): CheckedPlace => {
+    const at = inKorea(x.lat, x.lng);
+    return {
+      name,
+      category: plain(x.category, PLACE_LIMITS.category),
+      address,
+      roadAddress,
+      lat: at ? (x.lat as number) : null,
+      lng: at ? (x.lng as number) : null,
+    };
+  });
+  return places.length ? { kind: "places", places } : { kind: "empty" };
+}
+
+/**
+ * `map-places-skill` — places for an answer's list and map (#362; the app's own skill, the user's decision 2026-12-14).
+ * `scripts/map_places.py` (standard library urllib): one GET of Naver Local Search on `openapi.naver.com`, the two keys
+ * in their two headers only (`X-Naver-Client-Id`, `X-Naver-Client-Secret`). It prints one JSON document — places with
+ * WGS84 coordinates (Naver's `mapx`/`mapy` are degrees × 10^7; anything else, or outside Korea, is no coordinate) — or
+ * an error document with exit code 1. The search words follow the skill's own rule here too (`placeQuery`): no
+ * control or format character, spaces folded, 1–100 characters.
+ */
+export const MAP_PLACES_SKILL: SkillSpec = {
+  name: "map-places-skill",
+  description: MAP_PLACES_DESCRIPTION,
+  input: {
+    // Any string here: the rules are `args`' (spaces folded first, then 1–100 characters, no control or format
+    // character, `SAFE_TEXT`) — a refusal is then `skill_bad_input` like every other, never the protocol's own
+    // invalid-arguments error (#362 C9). No length before folding: the MCP request's own size limit bounds it.
+    query: z
+      .string()
+      .describe(
+        `What and where, in the user's words (e.g. 서울역 근처 카페). 1–${PLACE_LIMITS.query} characters.`,
+      ),
+    count: z
+      .number()
+      .int()
+      .min(1)
+      .max(PLACE_LIMITS.perList)
+      .optional()
+      .describe(`Places to find, 1–${PLACE_LIMITS.perList} (default ${PLACE_LIMITS.perList}).`),
+    sort: z
+      .enum(["relevance", "reviews"])
+      .optional()
+      .describe("relevance (default) or reviews (most reviewed first)."),
+  },
+  finance: false,
+  kind: "python",
+  files: ["scripts/map_places.py"],
+  args: (i) => {
+    const query = placeQuery(i.query);
+    if (!query || !SAFE_TEXT.test(query)) return undefined;
+    return [
+      "search",
+      `--query=${query}`,
+      `--count=${Number(i.count ?? PLACE_LIMITS.perList)}`,
+      `--sort=${String(i.sort ?? "relevance")}`,
+      "--timeout=10",
+    ];
+  },
+  hosts: [MAP_PLACES_HOST],
+  secrets: [
+    { env: "NAVER_CLIENT_ID", place: { host: MAP_PLACES_HOST, header: "X-Naver-Client-Id" } },
+    { env: "NAVER_CLIENT_SECRET", place: { host: MAP_PLACES_HOST, header: "X-Naver-Client-Secret" } },
+  ],
+  // 1 = the skill's own failure, still one JSON document ({ ok: false, error }): `placeList` makes it a failure code.
+  okExitCodes: [0, 1],
+  timeoutMs: 30_000,
+  maxCallsPerRun: PLACE_LIMITS.perAnswer,
+  placeList: placeListOf,
+};
+
 /** Skills wrapped so far, installed from the admin's skill folders into the server's own (`pnpm skills:install`). */
-export const SKILL_SPECS: readonly SkillSpec[] = [GOOGLE_NEWS_SKILL, KR_STOCK_SKILL, SEARCH_GOOGLE_SKILL];
+export const SKILL_SPECS: readonly SkillSpec[] = [
+  GOOGLE_NEWS_SKILL,
+  KR_STOCK_SKILL,
+  SEARCH_GOOGLE_SKILL,
+  MAP_PLACES_SKILL,
+];
 
 /** Where each PRD §7 skill stands (docs/skills.md has the details). */
 export type CatalogueStatus =
@@ -663,6 +825,9 @@ export const SKILL_CATALOGUE: readonly CatalogueEntry[] = [
   // Not in PRD §7: the user's skill (#191). youtube_audio_fetch: a server tool — pinned yt-dlp + deno behind an egress
   // proxy for YouTube's hosts only, the audio saved as a conversation file for audio_transcribe. Youth: off by default.
   entry("youtube-audio-download", "tools", { issue: "#191", youthHidden: true }),
+  // Added to PRD §7 by #362 (the user's request, 2026-12-14). Naver Developers search keys in `.env`; a general skill
+  // (youth: on).
+  entry("map-places-skill", "implemented", { secrets: ["NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET"] }),
 ];
 
 /** Every secret env name any skill may get (the server reads exactly these from its environment). */

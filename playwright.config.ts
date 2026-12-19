@@ -147,6 +147,8 @@ export default defineConfig({
       FAKE_MEETING_HOLD: "1",
       // A `hold-…` file's extraction waits 30 s (#372 C7(b): a zip is unpacked without waiting for it).
       FAKE_EXTRACT_HOLD: "1",
+      // The map frame loads the scripted stand-in of Naver's map script from this server (#362) — never Naver.
+      FAKE_MAP_SDK: "1",
       // Production mode with the scripted runtimes is refused unless this says it is the e2e run.
       FAKE_RUNTIME_IN_PRODUCTION: "e2e",
       // Public artifact links (#204, e2e/public-links.spec.ts).

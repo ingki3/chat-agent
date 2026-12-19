@@ -58,6 +58,12 @@ const ConfigSchema = z.object({
    */
   FAKE_EXTRACT_HOLD: z.enum(["0", "1"]).default("0"),
   /**
+   * The e2e run and local tries only (#362, with FAKE_RUNTIME=1): the map frame loads a scripted stand-in of the Naver
+   * map script from this server (`/map-frame/fake-sdk.js`) instead of Naver's, with a synthetic client id — no request
+   * leaves for Naver. Off unless explicitly "1".
+   */
+  FAKE_MAP_SDK: z.enum(["0", "1"]).default("0"),
+  /**
    * The e2e run only (#53 review): the e2e server runs as production (export browser, schedule engine — as the family
    * server does) with the scripted runtimes. With NODE_ENV=production, FAKE_RUNTIME / FAKE_RUNTIME_CODEX are refused
    * unless this is exactly "e2e". Never in the family server's `.env`.
@@ -106,6 +112,14 @@ const ConfigSchema = z.object({
    * 3.12`, then `uv python find 3.12`). Unset = python skills are not offered. See mcp/python.ts.
    */
   SKILL_PYTHON: optional(z.string()),
+  /**
+   * The Naver Cloud Platform Maps client id of the answer's map (#362): a key the browser sees by design — Naver lets it
+   * work only from the service URLs registered with it. It goes into the map frame's page only (never a log, never the
+   * known-secret registry, which would mask it out of that page). Unset: lists without a map.
+   */
+  NCP_MAPS_CLIENT_ID: optional(
+    z.string().regex(/^[\x21-\x7e]{1,200}$/, { message: "NCP_MAPS_CLIENT_ID must be a key without spaces" }),
+  ),
   /**
    * audio_transcribe (#173): the ffmpeg that converts uploads to 16 kHz mono WAV (an absolute path; default
    * Homebrew's `/opt/homebrew/bin/ffmpeg`). See audio/packages.ts.
@@ -200,6 +214,10 @@ export type Config = {
   fakeMeetingHold: boolean;
   /** FAKE_EXTRACT_HOLD=1 (with FAKE_RUNTIME=1): a `hold-…` file's extraction waits 30 s (#372 e2e). */
   fakeExtractHold: boolean;
+  /** FAKE_MAP_SDK=1 (with FAKE_RUNTIME=1): the map frame loads the scripted stand-in of the map script (#362). */
+  fakeMapSdk: boolean;
+  /** NCP_MAPS_CLIENT_ID (#362): the browser key of the answer's map; undefined = no map (lists only). Never log it. */
+  mapsClientId?: string | undefined;
   /** `ISOLATION_IN_PROCESS_FOR_TESTS=1` (never in production — `loadConfig` refuses it). */
   isolationInProcessForTests: boolean;
   tempGateCode?: string | undefined;
@@ -328,6 +346,8 @@ export function loadConfig(
     fakeCodex: c.FAKE_RUNTIME === "1" && c.FAKE_RUNTIME_CODEX === "1",
     fakeMeetingHold: c.FAKE_RUNTIME === "1" && c.FAKE_MEETING_HOLD === "1",
     fakeExtractHold: c.FAKE_RUNTIME === "1" && c.FAKE_EXTRACT_HOLD === "1",
+    fakeMapSdk: c.FAKE_RUNTIME === "1" && c.FAKE_MAP_SDK === "1",
+    mapsClientId: c.NCP_MAPS_CLIENT_ID,
     isolationInProcessForTests: c.ISOLATION_IN_PROCESS_FOR_TESTS === "1" && c.NODE_ENV !== "production",
     tempGateCode: c.TEMP_GATE_CODE,
     publicHost: c.PUBLIC_HOST,
