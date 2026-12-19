@@ -6,6 +6,7 @@ import {
   isGoogleMap,
   MARKDOWN_LINKS,
   MARKDOWN_TEXT,
+  markdownDocuments,
   G,
 } from "./fixtures/map-link-inputs.js";
 import {
@@ -42,7 +43,7 @@ describe("map links: each link on its own, by its host and path", () => {
     // 2 Google /maps + goo.gl/maps + maps.google.co.kr + maps.app.goo.gl + 2 Naver + Kakao + OSM = 9.
     expect(countMapLinks(text)).toBe(9);
     expect(countMapLinks("https://map.naver.com/a https://map.naver.com/b")).toBe(2);
-    expect(countMapLinks("지도 없이 글만", "https://www.google.com/")).toBe(0);
+    expect(countMapLinks("지도 없이 글만") + countMapLinks("https://www.google.com/")).toBe(0);
     expect(MAP_LINK_HOSTS.has("map.naver.com")).toBe(true);
   });
 });
@@ -93,6 +94,19 @@ describe("a Markdown version: Google's /maps as the server's renderer links it (
   it.each(MARKDOWN_TEXT)("shown as text, not a link: %s → %d", (markdown, n) => {
     expect(renderedMaps(markdown)).toBe(0);
     expect(countMapLinks(markdown, "markdown")).toBe(n);
+  });
+
+  it("1,500 documents made of the pieces people write: the same count as the renderer's page of each", () => {
+    // The renderer's page read as a browser's parser reads it (`countMapLinks(…, "html")`, pinned by the HTML table
+    // to a real browser): its links and the addresses its text shows.
+    const differ = markdownDocuments(1500, 362)
+      .map((md) => ({
+        md,
+        page: countMapLinks(markdownHtml(md), "html"),
+        read: countMapLinks(md, "markdown"),
+      }))
+      .filter((d) => d.page !== d.read);
+    expect(differ).toEqual([]);
   });
 });
 
@@ -191,45 +205,50 @@ describe("checkVersion: the warning fields", () => {
     });
   });
 
-  it("stays linear on the largest version (512 KiB), adversarial input for the new patterns too", () => {
-    const N = 512 * 1024;
-    const inputs = {
-      hangul: "가".repeat(N),
-      roads: "가나로".repeat(N / 3),
-      lots: "가동 1-".repeat(N / 5),
-      digits: "1.2345 ".repeat(N / 7),
-      labelled: "lat=1.2345 ".repeat(N / 11),
-      slashes: "//maps.app.goo.gl".repeat(N / 17),
-      google: "https://www.google.com/".repeat(N / 23),
-      // Round 3: how an address ends — trails, quotes, table rows.
-      trails: `${G}${"*".repeat(60)}x `.repeat(N / 90),
-      entities: `${G}${"&amp;".repeat(12)}x `.repeat(N / 90),
-      quoted: `href="${G})" `.repeat(N / 40),
-      tables: `|a|b|\n|-|-|\n${`|${G}|x|\n`.repeat(N / 34)}`,
-      delimiters: "|-|\n".repeat(N / 4),
-      dashes: `|x|\n|${"-".repeat(N - 8)}x`,
-    };
-    // Round 4: the same inputs as a Markdown version (rendered by the server's renderer, as its page) and as an HTML
-    // version (read as markup), and markup made to be hard to read.
-    const markup = {
-      tags: "<a ".repeat(N / 3),
-      attributes: `<a ${'href="x" '.repeat(N / 9)}>`,
-      unclosed: `<a href="${"x".repeat(N - 10)}`,
-      comments: "<!--".repeat(N / 4),
-      references: "&#".repeat(N / 2),
-      scripts: "<script>".repeat(N / 8),
-      links: `<a href="${G}">x</a>`.repeat(N / 40),
-      brackets: "[".repeat(N),
-      emphasis: "*_".repeat(N / 2),
-      quotes: "> ".repeat(N / 2),
-    };
-    for (const kind of [undefined, "markdown", "html"] as const)
-      for (const [name, content] of Object.entries({ ...inputs, ...markup })) {
-        const t = performance.now();
-        checkVersion({ version: 1, title: "t", content, ...(kind ? { kind } : {}) });
-        const ms = performance.now() - t;
-        // A linear pass over 512 KiB takes a few ms; a quadratic one takes minutes. Generous for a loaded CI machine.
-        expect(ms, `${kind} ${name}`).toBeLessThan(1500);
-      }
-  });
+  // About 2 s here for every input as three kinds of version (a few ms to 0.2 s each): a limit of its own.
+  it(
+    "stays linear on the largest version (512 KiB), adversarial input for the new patterns too",
+    { timeout: 20_000 },
+    () => {
+      const N = 512 * 1024;
+      const inputs = {
+        hangul: "가".repeat(N),
+        roads: "가나로".repeat(N / 3),
+        lots: "가동 1-".repeat(N / 5),
+        digits: "1.2345 ".repeat(N / 7),
+        labelled: "lat=1.2345 ".repeat(N / 11),
+        slashes: "//maps.app.goo.gl".repeat(N / 17),
+        google: "https://www.google.com/".repeat(N / 23),
+        // Round 3: how an address ends — trails, quotes, table rows.
+        trails: `${G}${"*".repeat(60)}x `.repeat(N / 90),
+        entities: `${G}${"&amp;".repeat(12)}x `.repeat(N / 90),
+        quoted: `href="${G})" `.repeat(N / 40),
+        tables: `|a|b|\n|-|-|\n${`|${G}|x|\n`.repeat(N / 34)}`,
+        delimiters: "|-|\n".repeat(N / 4),
+        dashes: `|x|\n|${"-".repeat(N - 8)}x`,
+      };
+      // Round 4: the same inputs as a Markdown version (rendered by the server's renderer, as its page) and as an HTML
+      // version (read as markup), and markup made to be hard to read.
+      const markup = {
+        tags: "<a ".repeat(N / 3),
+        attributes: `<a ${'href="x" '.repeat(N / 9)}>`,
+        unclosed: `<a href="${"x".repeat(N - 10)}`,
+        comments: "<!--".repeat(N / 4),
+        references: "&#".repeat(N / 2),
+        scripts: "<script>".repeat(N / 8),
+        links: `<a href="${G}">x</a>`.repeat(N / 40),
+        brackets: "[".repeat(N),
+        emphasis: "*_".repeat(N / 2),
+        quotes: "> ".repeat(N / 2),
+      };
+      for (const kind of [undefined, "markdown", "html"] as const)
+        for (const [name, content] of Object.entries({ ...inputs, ...markup })) {
+          const t = performance.now();
+          checkVersion({ version: 1, title: "t", content, ...(kind ? { kind } : {}) });
+          const ms = performance.now() - t;
+          // A linear pass over 512 KiB takes a few ms; a quadratic one takes minutes. Generous for a loaded CI machine.
+          expect(ms, `${kind} ${name}`).toBeLessThan(1500);
+        }
+    },
+  );
 });

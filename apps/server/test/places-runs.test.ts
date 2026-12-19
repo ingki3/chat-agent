@@ -387,7 +387,7 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
   /**
    * #362 round 3 (C15): a value registered after the answer was stored, the run's first place at 37.55468 and the
    * given `NUMBER` — its link `…query=37.5546800%2C126.9707123`. Wherever it is read the list is what storage keeps
-   * (`placePartAsStored`, the one function): the coordinate as the runner gave it (round 2); the link's 7-decimal form
+   * (the one judgement, `judgePlaceLists`): the coordinate as the runner gave it (round 2); the link's 7-decimal form
    * of the other coordinate, which the stored rules mask at the end of the number's shorter text too; part of the
    * place's JSON text, held by no value — found only when the part's JSON text is checked.
    */

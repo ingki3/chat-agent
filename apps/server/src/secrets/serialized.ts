@@ -802,55 +802,6 @@ export function storedParts(
   return scrubArrayForJson(kept, replacementPart, { registry, spec: PART_SPEC });
 }
 
-/** A place list (#362): the `table` part with its `map`. */
-const isPlacePart = (p: unknown): p is MessagePart =>
-  !!p && typeof p === "object" && (p as { type?: unknown }).type === "table" && "map" in p;
-
-/** A run event that is a place list's update (#362) — its part is `placePartAsStored`'s (`placeEventAsStored`). */
-export const isPlaceUpdate = (e: unknown): boolean =>
-  !!e &&
-  typeof e === "object" &&
-  (e as { type?: unknown }).type === "part_update" &&
-  isPlacePart((e as { part?: unknown }).part);
-
-/**
- * A place list as it is stored — and as every reader gets it (#362 round 3): the one function the answer's update
- * (`RunManager`), the message read (`shownParts`), a replayed stream and the background rescrub of its update
- * (`placeEventAsStored`) all take it from. The part, as stored, judged as a new answer's parts are (`storedParts`):
- * masked by value with the stored rules (a value that ends in a secret's first characters too), its structure kept,
- * then its JSON text checked; what cannot be kept is the `[숨김]` text part (`replacementPart`). So a secret registered
- * after the answer was stored reads the same before and after the rescrub — in the message, in a share and in a
- * replayed stream — whether a value holds it or only the part's JSON text does.
- */
-export function placePartAsStored(part: MessagePart, registry: KnownSecrets = knownSecrets): MessagePart {
-  const r = storedParts([part], { registry });
-  return r.ok ? r.value[0]! : replacementPart();
-}
-
-/**
- * Parts as read (`toMessage`) and as a restart's partial answer is saved again (`RunManager.recover`): masked by
- * value (`scrubParts`), a place list by `placePartAsStored`.
- */
-export function shownParts<P>(parts: P[], registry: KnownSecrets = knownSecrets): (P | MessagePart)[] {
-  const masked = scrubParts(parts, { registry });
-  return parts.map((p, k) => (isPlacePart(p) ? placePartAsStored(p, registry) : masked[k]!));
-}
-
-/**
- * A run event as replayed and as the background rescrub stores it (#362 round 3): a place list's update
- * (`isPlaceUpdate`) carries `placePartAsStored` of its part as stored — the part its message holds — and the rest of
- * the event as `masked` (the event masked as one run's stream). Every other event as `masked`.
- */
-export function placeEventAsStored(
-  stored: unknown,
-  masked: unknown,
-  registry: KnownSecrets = knownSecrets,
-): unknown {
-  if (!isPlaceUpdate(stored)) return masked;
-  const part = placePartAsStored((stored as { part: MessagePart }).part, registry);
-  return part === (masked as { part?: unknown }).part ? masked : { ...(masked as object), part };
-}
-
 /**
  * A text column made from masked values (a message's search text, an automatic title): the final text checked as it is
  * stored (`scrubKnown`, which also masks what a mask made) — with `cache`, a text that grows is scanned from just before

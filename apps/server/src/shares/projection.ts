@@ -6,7 +6,6 @@ import {
   type IncomingShare,
   type Message,
   type SharedView,
-  type StreamEvent,
 } from "@agentlee/shared";
 import type { UserStore } from "../auth/users.js";
 import type { Db } from "../db/client.js";
@@ -21,6 +20,7 @@ import { toUploadedFile, type FileRow, type FileStore } from "../files/store.js"
 import { toSource, type SourceStore } from "../web/sources.js";
 import { scrubKnown } from "../secrets/known.js";
 import type { ShareRow, ShareStore, SnapshotItem } from "./store.js";
+import { projectPart } from "./views.js";
 
 /**
  * What one share lets one viewer see (#29). Everything a shared viewer is served — conversation, messages, files,
@@ -77,57 +77,9 @@ export function unionOf(ps: Projection[]): Projection | null {
 const sha = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
 const json = (xs: Iterable<string>) => JSON.stringify([...xs]);
 
-/**
- * A message part as a shared viewer gets it: reasoning never (as for every API answer, `toMessage`), and a tool's
- * raw result neither — the part stays (so part indexes match the owner's and the live stream's), its output is
- * gone. What tool was called, with what input, stays visible (FR-3.4).
- */
-export function projectPart(p: MessagePart, withheld?: (fileId: string) => boolean): MessagePart | null {
-  if (p.type === "reasoning") return null;
-  if (p.type === "tool_result") return { type: "tool_result", callId: p.callId, output: null };
-  // A web picture the viewer may not see (#307 확정 3): its caption and source link stay, the picture does not.
-  if (p.type === "file_ref" && p.figure && withheld?.(p.fileId))
-    return { ...p, figure: { ...p.figure, withheld: true } };
-  return p;
-}
-
-/**
- * 답변 안 출처 이미지 (#307 확정 3, replan RZ4): THE figure rule of a response — a message as `viewer` (the account as
- * it is now) gets it: for a youth account every web picture's `file_ref.figure` is `withheld` (caption and source
- * link kept); **nothing else** of the message changes (tool results, other parts stay as they are). Every response
- * that hands out a message's parts applies it (docs/ops.md §17.4 table).
- */
-export function withholdWebFigures<M extends { parts: MessagePart[] }>(
-  m: M,
-  viewer: { youth?: unknown } | undefined,
-): M {
-  if (viewer?.youth !== true || !m.parts.some((p) => p.type === "file_ref" && p.figure)) return m;
-  return {
-    ...m,
-    parts: m.parts.map((p) =>
-      p.type === "file_ref" && p.figure ? { ...p, figure: { ...p.figure, withheld: true as const } } : p,
-    ),
-  };
-}
-
-/** A stream event as a youth account gets it in its own conversation (#307): web pictures withheld. */
-export function withholdWebEvent(e: StreamEvent): StreamEvent {
-  if (e.type !== "part_update" || e.part.type !== "file_ref" || !e.part.figure) return e;
-  return { ...e, part: { ...e.part, figure: { ...e.part.figure, withheld: true } } } as StreamEvent;
-}
-
-/**
- * A stream event as a shared viewer gets it: no raw tool output, never a reasoning part. Null: not sent.
- * `withholdWebImages` (#307 확정 3): a youth viewer — every web picture of the stream is withheld.
- */
-export function projectEvent(e: StreamEvent, withholdWebImages = false): StreamEvent | null {
-  if (e.type === "tool_end") return { type: "tool_end", messageId: e.messageId, callId: e.callId };
-  if (e.type === "part_update") {
-    const part = projectPart(e.part, () => withholdWebImages);
-    return part ? ({ ...e, part } as StreamEvent) : null;
-  }
-  return e;
-}
+// The views of a message's parts and events (#362 round 4: in a module of their own, so the place-list judgement
+// reads every view without importing the share policy).
+export { projectEvent, projectPart, withholdWebEvent, withholdWebFigures } from "./views.js";
 
 /**
  * The share policy (#29, PRD FR-14, decision #3). `project(share, viewer)` is THE projection function: every read a

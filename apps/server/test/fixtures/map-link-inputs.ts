@@ -73,6 +73,16 @@ export const MARKDOWN_LINKS: readonly (readonly [string, number])[] = [
   [`|a|b|\n|-|-|\n|${G}|x|\n\n${G}|x`, 1], // after a blank line, no longer the table
   [`|a|b|\n|-|-|\n|x|y|\n${G}|x`, 1], // a line right after the rows is still one
   ["```\n" + `${G}\n` + "```", 0], // code: no link (its text: MARKDOWN_TEXT)
+  // A bare address is one link to its end: another address in it is its path, not a link of its own.
+  [`https://example.com/?u=${G}`, 0],
+  [`${G}*${G}`, 0],
+  [`(${G}) ${G}`, 2],
+  // A `www.` address is a link too (GFM: `http://www.…`).
+  ["www.google.com/maps", 1],
+  ["(www.google.com/maps)", 1],
+  ["www.google.com/maps/place/x.", 1],
+  ["www.google.com/maps*foo", 0],
+  ["xwww.google.com/maps", 0],
 ];
 
 /** Markdown versions whose map address the page shows as text, not a link: counted where it ends at `/maps`. */
@@ -138,3 +148,71 @@ export const HTML_TEXT: readonly (readonly [string, number])[] = [
   [`<script>const u = "${G}";</script>`, 1], // the page's code: a string
   [`<!-- ${G} -->`, 1], // in the page's source
 ];
+
+/**
+ * Pieces of Markdown documents as people write them (links of every form, references, tables in and out of quotes and
+ * lists, code, headings, breaks, HTML, emphasis), joined by spaces, line breaks and blank lines into documents for
+ * comparing the check with the renderer (`markdownDocuments`).
+ */
+const MARKDOWN_PIECES = [
+  `[지도](${G})`,
+  `[지도]( ${G})`,
+  `[지도](${G} "제목")`,
+  `[지도](<${G}>)`,
+  `[지도](${G}*)`,
+  `![그림](${G})`,
+  `<${G}>`,
+  G,
+  `${G}.`,
+  `${G},`,
+  `**${G}**`,
+  `(${G})`,
+  `"${G}"`,
+  `${G}/place/x`,
+  `${G}*foo`,
+  "www.google.com/maps",
+  "[x][r]",
+  "[r]",
+  `[r]: ${G}`,
+  `[r]: <${G}>`,
+  `\`${G}\``,
+  `<a href="${G}">x</a>`,
+  `<!-- ${G} -->`,
+  "|a|b|",
+  "|-|-|",
+  `|${G}|x|`,
+  `| ${G} | y |`,
+  "> 인용",
+  `> |${G}|x|`,
+  "- 항목",
+  "1. 항목",
+  "# 제목",
+  "---",
+  "```\n" + `코드 ${G}\n` + "```",
+  "~~~\n" + `${G}*x\n` + "~~~",
+  "    코드",
+  "글자",
+  "또 다른 글",
+  "<div>",
+  "</div>",
+  "**굵게**",
+  "_기울임_",
+  `[a [b](${G}) c](https://example.com)`,
+];
+
+/** `count` documents of the pieces above, the same ones for a seed (a small linear congruential generator). */
+export function markdownDocuments(count: number, seed: number): string[] {
+  let state = seed;
+  const next = () => (state = (state * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const out: string[] = [];
+  for (let d = 0; d < count; d++) {
+    let md = "";
+    for (let k = 2 + Math.floor(next() * 10); k > 0; k--) {
+      md += MARKDOWN_PIECES[Math.floor(next() * MARKDOWN_PIECES.length)];
+      const gap = next();
+      md += gap < 0.45 ? " " : gap < 0.85 ? "\n" : "\n\n";
+    }
+    out.push(md);
+  }
+  return out;
+}
