@@ -3567,6 +3567,8 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
       /** The plain part (the preview), or "" when there is none. */
       preview: at >= 0 ? texts[at]!.text : "",
       content: t.app.artifacts!.version(result.artifactId, 1)!.content,
+      /** The job's own count of the sentences the cleanup removed (#370 compares it on its own). */
+      removed: result.removed,
     };
   };
   const CHARS = "가나다라마바사아자차";
@@ -3757,7 +3759,7 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
     expect(q.text).toBe(`${q.head}\n\n${LEAD}\n\n${"가".repeat(1499)}.`);
   }, 20_000); // Three research runs end to end.
 
-  it("C1·C3·C6 · review round 6's counterexample T, as stored: U+FEFF is no space — kept and counted", async () => {
+  it("C1·C3·C6 · review round 6's counterexample T, as stored: no U+FEFF left since #370 (spec v5)", async () => {
     let summary = "";
     const t = await start({ script: writing(() => summary) });
     /** The card's plain part as the messages API hands it out ("" when there is none). */
@@ -3770,23 +3772,75 @@ describe("#242: the card's summary preview — whole sentences within 1,500 char
       return part?.type === "text" ? part.text : "";
     };
     // The reviewer's rows 1–3 and a reference before a marker: before a marker, at a line's end, at a line's start.
+    // #242 kept and counted each; the report's cleanup takes out those written, the preview what a reference stands for.
     summary = ["수출\uFEFF[c].", "수입\uFEFF[c]", "&#xFEFF;수출[c].", "수입&#xFEFF;[c]."].join("\n\n");
     const a = await done(t);
-    const lines = "수출\uFEFF.\n수입\uFEFF\n\uFEFF수출.\n수입\uFEFF.";
+    const lines = "수출.\n수입\n수출.\n수입.";
     expect(a.preview).toBe(lines);
     expect(await sent(a)).toBe(lines);
     expect(a.text).not.toContain(MORE);
-    // Row 4: U+FEFF, 1,499 characters and the period are 1,501 — the notice alone.
+    expect(a.content).toContain("\n\n수출[1].\n\n수입[1]\n\n&#xFEFF;수출[1].\n\n수입&#xFEFF;[1].");
+    expect(a.content.includes("\uFEFF")).toBe(false);
+    // Row 4: 1,499 characters and the period are 1,500 once the reference's U+FEFF is out — whole (it was 1,501).
     summary = `&#xFEFF;${"가".repeat(1499)}[c].`;
     const b = await done(t);
-    expect(b.text).toBe(`${b.head}\n\n${MORE}`);
-    expect(await sent(b)).toBe("");
-    // A cut after a line whose sentence ends in U+FEFF keeps it (that line is 1,000 characters, the next one 600).
+    expect(b.text).toBe(`${b.head}\n\n${LEAD}\n\n${"가".repeat(1499)}.`);
+    expect(await sent(b)).toBe(`${"가".repeat(1499)}.`);
+    // A cut after a line whose sentence ended in U+FEFF: that line without it (999 characters, the next one 600).
     summary = `${"가".repeat(999)}\uFEFF[c]\n\n${"나".repeat(599)}[c].`;
     const c = await done(t);
-    expect(c.preview).toBe(`${"가".repeat(999)}\uFEFF`);
-    expect(await sent(c)).toBe(`${"가".repeat(999)}\uFEFF`);
-    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(999)}\uFEFF\n\n${MORE}`);
+    expect(c.preview).toBe("가".repeat(999));
+    expect(await sent(c)).toBe("가".repeat(999));
+    expect(c.text).toBe(`${c.head}\n\n${LEAD}\n\n${"가".repeat(999)}\n\n${MORE}`);
+  }, 20_000); // Three research runs end to end.
+
+  /** The card's plain part as the messages API hands it out ("" when there is none). */
+  const sentPreview = async (t: Awaited<ReturnType<typeof start>>, r: Awaited<ReturnType<typeof done>>) => {
+    const api = await t.api(t.f.cookies.owner, "GET", `/api/conversations/${r.conversationId}/messages`);
+    const card = (api.json() as { items: { id: string; parts: MessagePart[] }[] }).items.find(
+      (m) => m.id === r.messageId,
+    );
+    const part = card?.parts.find((p) => p.type === "text" && p.plain);
+    return part?.type === "text" ? part.text : "";
+  };
+
+  it("#370 · C1 · a cited sentence begun with a raw U+FEFF stays without it — none removed in the result, the card or the report", async () => {
+    let summary = "";
+    const t = await start({ script: writing(() => summary) });
+    summary = "앞이에요[c].\n\n\uFEFF수입[c].";
+    const r = await done(t);
+    // Each count on its own: the job's result, the card's first line, the report's 한계.
+    expect(r.removed).toBe(0);
+    expect(r.text).toContain("확인하지 못해 뺀 문장 0개.");
+    expect(r.content).toContain("- 서버가 원문과 대조해 확인하지 못한 문장 0개를 보고서에서 뺐어요.");
+    // The sentence in the report, its U+FEFF taken out (#370 spec v5) — in the preview neither.
+    expect(r.content).toContain("\n\n수입[1].");
+    expect(r.content.includes("\uFEFF")).toBe(false);
+    expect(r.preview).toBe("앞이에요.\n수입.");
+    expect(await sentPreview(t, r)).toBe("앞이에요.\n수입.");
+  }, 20_000);
+
+  it("#370 · C4 · lines with nothing that shows are left out of the preview and not counted, as stored", async () => {
+    let summary = "";
+    const t = await start({ script: writing(() => summary) });
+    // ① 1,499 characters once the U+FEFF line is out: whole, no notice.
+    summary = `&#xFEFF;[c]\n\n${"나".repeat(1498)}[c].`;
+    const one = await done(t);
+    expect(one.preview).toBe(`${"나".repeat(1498)}.`);
+    expect(await sentPreview(t, one)).toBe(one.preview);
+    expect(one.text).not.toContain(MORE);
+    // ② the U+FEFF line between two sentences: out, no notice.
+    summary = `앞[c].\n\n&#xFEFF;[c]\n\n${"나".repeat(1495)}[c].`;
+    const two = await done(t);
+    expect(two.preview).toBe(`앞.\n${"나".repeat(1495)}.`);
+    expect(await sentPreview(t, two)).toBe(two.preview);
+    expect(two.text).not.toContain(MORE);
+    // ③ a U+200B line and ④ a U+FEFF line — a reference, or written — each before a short sentence: out.
+    summary =
+      "&#x200B;[c]\n\n짧은 문장이에요[c].\n\n&#xFEFF;[c]\n\n또 짧은 문장이에요[c].\n\n\uFEFF[c]\n\n셋째 문장이에요[c].";
+    const three = await done(t);
+    expect(three.preview).toBe("짧은 문장이에요.\n또 짧은 문장이에요.\n셋째 문장이에요.");
+    expect(await sentPreview(t, three)).toBe(three.preview);
   }, 20_000); // Three research runs end to end.
 
   it("C2·C6 · review round 3's counterexamples G–L, as stored: plain text, nothing of the markdown left", async () => {

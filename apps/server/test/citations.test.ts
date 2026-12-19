@@ -32,6 +32,7 @@ import { McpService } from "../src/mcp/service.js";
 import { sanitizeRecord } from "../src/logging.js";
 import { FIXTURE_PAGES, fixtureWebWorker } from "../src/runtime/fake-citations.js";
 import { SourceStore } from "../src/web/sources.js";
+import { expectSameWithBom } from "./fixtures/bom-contrast.js";
 import { callOurTool } from "./helpers/live-mcp.js";
 
 /**
@@ -1613,6 +1614,8 @@ describe("citationNote", () => {
       { type: "text", text: "$$\na=b\n$$" },
       { type: "text", text: "신청은 마감됐어요[1].\n\n다른 사실이에요." },
     ];
+    // #370 C8: the same parts with a raw U+FEFF at each one's start read the same (review 10).
+    expectSameWithBom(twoParts);
     const split = citationNote(f.run(f.c.id).runId, twoParts, store, carry)!;
     expect(split.citations.map((c) => [c.n, c.status])).toEqual([[1, "verified"]]);
     expect(asked.length).toBe(askedBefore + 1);
@@ -1745,6 +1748,8 @@ describe("citationNote", () => {
       { type: "tool_result", callId: "t", output: {}, isError: false },
     ];
     const missingOf = (parts: MessagePart[]) => {
+      // #370 C8: the same answer with a raw U+FEFF at each text part's start reads the same (review 9).
+      expectSameWithBom(parts);
       const t = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
       return citationNote(scope.runId, parts, f.cites)!.missing.map((r) => t.slice(r.start, r.end));
     };
@@ -1818,6 +1823,8 @@ describe("citationNote", () => {
       ...text(ANSWER),
     ];
     const missingOf = (ps: MessagePart[]) => {
+      // #370 C8: the same answer with a raw U+FEFF at each text part's start reads the same (review 9).
+      expectSameWithBom(ps);
       const t = ps.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
       return citationNote(crypto.randomUUID(), ps, f.cites)!.missing.map((r) => t.slice(r.start, r.end));
     };
@@ -1951,12 +1958,15 @@ describe("citationNote", () => {
       ];
       const offsetOfSecond = math.length + after.indexOf("[1]");
       // No tool (#185): the second part's [1] is a marker — an unbacked note flags it.
+      // #370 C8: every answer here, with a raw U+FEFF at each part's start, reads the same (review 10).
+      expectSameWithBom([...text(math), ...text(after)]);
       const none = citationNote(crypto.randomUUID(), [...text(math), ...text(after)], f.cites)!;
       expect(none.unbacked).toBe(true);
       expect(none.markers.map((m) => m.start)).toContain(offsetOfSecond);
       // A file read and a web fetch between the parts: the marker found, the next paragraph flagged.
       for (const tool of [read("r"), fetch]) {
         const ps = [...text(math), ...tool, ...text(after)];
+        expectSameWithBom(ps);
         const t = math + after;
         const note = citationNote(crypto.randomUUID(), ps, f.cites)!;
         expect(note.markers.map((m) => m.start)).toContain(offsetOfSecond);

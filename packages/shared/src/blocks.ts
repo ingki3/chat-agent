@@ -64,7 +64,9 @@ export function splitBlocks(text: string): string[] {
       math = !(t.length >= 4 && t.endsWith("$$"));
       continue;
     }
-    if (LIST_ITEM.test(line)) inList = true;
+    // A U+FEFF that begins the block is a byte order mark to the parser (#370): its first line is read without it.
+    // The block itself is the same slice of the text.
+    if (LIST_ITEM.test(at === blockStart && line.startsWith("\uFEFF") ? line.slice(1) : line)) inList = true;
   }
   out.push(text.slice(blockStart));
   return out;
