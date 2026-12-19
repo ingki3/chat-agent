@@ -10,6 +10,7 @@ import {
   WEB_IMAGE_LIMITS,
   type VisualLang,
 } from "@agentlee/shared";
+import { ARTIFACT_CREATE_TOOL } from "@agentlee/mcp-tools/artifacts";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -154,7 +155,7 @@ describe("templates", () => {
     expect(common).toContain("`file_search` 결과의 번호(`(결과 1)`)");
     expect(common).toContain("인용 표시가 아니다");
     expect(common).toContain("파일 읽기(`file_read`·`file_search`)를 하지 않는다면");
-    // #383 (common@14): the carry-over line names one condition — the server's own list (`OWN_NUMBER_TOOLS`): every
+    // #383 (history: added in common@14): the carry-over line names one condition — the server's own list (`OWN_NUMBER_TOOLS`): every
     // tool by name, the search skills and refused citations; its second sentence points back at the same list.
     const carry = common.split("\n").find((l) => l.startsWith("- 번호는 답변마다 새로 매겨진다"))!;
     for (const tool of [
@@ -230,12 +231,103 @@ describe("templates", () => {
     expect(common).toContain("끝맺음 제안·질문");
     expect(common).toContain("웹 자료나 첨부 파일을 쓴 답변에서, 자료에 없는 너의 의견");
     expect(common).toContain('그 문단의 문장마다 "제 판단으로는 …"');
-    expect(defaultTemplates().common.version).toBe(14);
+    expect(defaultTemplates().common.version).toBe(15);
+  });
+
+  /** The common section's 아티팩트 rules, one per line (`- …`). */
+  const artifactRules = () => {
+    const common = defaultTemplates().common.body;
+    const at = common.indexOf("## 아티팩트");
+    return common
+      .slice(at, common.indexOf("\n## ", at + 1))
+      .split("\n")
+      .filter((l) => l.startsWith("- "));
+  };
+
+  // #386 (common@15, C1): a format the user names comes first; with none, a written document is html — markdown where
+  // it needs a mermaid diagram or a visual block (drawn only in answers and markdown artifacts). The tool description
+  // says the same. Which kind a real model picks is model output — not tested here (spec default 2); the text it is
+  // given is.
+  it("#386 (common@15): a named format first, else html — the common section and the tool description agree", () => {
+    const common = defaultTemplates().common.body;
+    const rules = artifactRules().join("\n");
+    // The scope is part of the rule (review round 2): written documents, with their examples — not every artifact.
+    expect(rules).toContain(
+      "- 보고서·정리·메모·계획·안내 같은 글 문서 아티팩트는 사용자가 형식(마크다운·HTML 등)을 말하면 그 형식이 먼저다 — 다이어그램·시각 요소가 필요해도 그 형식으로 만든다.",
+    );
+    expect(rules).toContain("형식을 말하지 않은 글 문서는 기본 `html`로 만든다.");
+    expect(rules).toContain(
+      "단, mermaid 다이어그램이나 아래 시각 요소(차트·숫자 카드·단계·비교·연혁·강조 상자)가 필요하면 `markdown`으로 만든다",
+    );
+    expect(rules).toContain("회의록은 회의 대화의 지침을 따른다");
+    // No sentence makes markdown a written document's default any more (the #172 line is gone).
+    expect(common).not.toContain("기본 `markdown`");
+    expect(common).not.toContain("요청할 때만 `html`");
+    // The diagram and visual-element lines that name markdown artifacts stay as they were.
+    expect(common).toContain("(채팅·마크다운 아티팩트에서 그림이 된다)");
+    expect(common).toContain("- 일반 답변과 마크다운 아티팩트에서만 쓴다");
+    const tool = ARTIFACT_CREATE_TOOL.description;
+    expect(tool).toContain(
+      "For a written document (report, summary, notes, plan, guide), a format the user names comes first: use that format (markdown, HTML, …) even when the document needs a diagram.",
+    );
+    expect(tool).toContain(
+      "When no format is named, use html by default, but markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout",
+    );
+    expect(tool).not.toMatch(/markdown by default|html only when/);
+    // Tables, charts, code, SVG and generated files keep their own kinds.
+    expect(tool).toContain("kind: html | svg | markdown | code | chart | table | document");
+  });
+
+  // #386 (C1, spec default 1 — review round 1): the order of the rules, not only their words. A request that names a
+  // format and needs a diagram ("mermaid 다이어그램을 포함한 HTML 보고서") must meet one rule only: the named format.
+  it("#386 (C1): a named format comes first — the html default and its markdown exception are for no format only", () => {
+    const rules = artifactRules();
+    // The first rule is the named format, and it covers a document that needs a diagram or a visual element.
+    expect(rules[0]).toMatch(
+      /^- 보고서·정리·메모·계획·안내 같은 글 문서 아티팩트는 사용자가 형식\(마크다운·HTML 등\)을 말하면 그 형식이 먼저다/,
+    );
+    expect(rules[0]).toContain("다이어그램·시각 요소가 필요해도 그 형식으로 만든다");
+    // Every later rule that names a kind to make is one for a document with no format named.
+    const kinds = rules.slice(1).filter((l) => /`(html|markdown)`/.test(l));
+    expect(kinds.length).toBeGreaterThan(0);
+    for (const l of kinds) expect(l.startsWith("- 형식을 말하지 않은 글 문서는")).toBe(true);
+    // The tool description: for a written document, the named format first; the very next sentence holds both the html
+    // default and the markdown exception, under "When no format is named" — so it keeps the written-document scope — and
+    // no other sentence names a kind to use.
+    const tool = ARTIFACT_CREATE_TOOL.description;
+    const first = tool.indexOf(
+      "For a written document (report, summary, notes, plan, guide), a format the user names comes first",
+    );
+    const none = tool.indexOf("When no format is named, ");
+    expect(first).toBeGreaterThan(-1);
+    expect(none).toBeGreaterThan(first);
+    expect(tool.slice(first, none)).toMatch(/^For a written document \([^)]*\), [^.]*\. $/);
+    const noneSentence = tool.slice(none, tool.indexOf(". ", none) + 1);
+    expect(noneSentence).toContain(
+      "use html by default, but markdown for a document that needs a mermaid diagram",
+    );
+    expect(tool.replace(noneSentence, "")).not.toMatch(/use (html|markdown)\b|\bmarkdown for\b/);
+  });
+
+  // #386 (C2): the minutes are markdown — the meeting section says so (`meeting@2`) and the common section defers to it,
+  // so the two never name different kinds for them.
+  it("#386 (C2): a meeting run keeps the minutes markdown — no line names another kind for them", () => {
+    const meeting = assembleInstructions({
+      user: { youth: false },
+      mode: "normal",
+      tools: ["meeting_transcript"],
+      now: NOW,
+    });
+    expect(meeting.versions).toEqual(["common@15", "meeting@2"]);
+    expect(meeting.text).toContain("`artifact_create`를 **한 번만** 부른다. `kind`는 `markdown`이다.");
+    expect(meeting.text).toContain("회의록은 회의 대화의 지침을 따른다");
+    for (const line of meeting.text.split("\n").filter((l) => l.includes("회의록")))
+      expect(line).not.toMatch(/`html`/);
   });
 
   // #265 (R10): the rules of visual blocks as the model is given them — the assembled text, apart from the renderer's
   // tests. The fake runtime only proves the blocks are drawn; how well a real model follows these lines is not tested.
-  it("common@13: the visual-block section — when, how many, no invented numbers, priorities, citations", () => {
+  it("common@15: the visual-block section — when, how many, no invented numbers, priorities, citations", () => {
     const common = defaultTemplates().common.body;
     const at = common.indexOf("## 시각 요소");
     expect(at).toBeGreaterThan(0);
@@ -253,7 +345,8 @@ describe("templates", () => {
     expect(section).toContain("수치가 없으면 차트·숫자 카드를 만들지 않는다");
     expect(section).toContain("사용자가 준 수치만 있으면 그 값만 쓴다");
     expect(section).toContain("`finance_chart`");
-    // #306 (common@13): finance tool prices are never copied into a block; the user's own numbers still are drawn.
+    // #306 (history: added in common@13; checked here at common@15): finance tool prices are never copied into a block;
+    // the user's own numbers still are drawn.
     expect(section).toContain("금융 도구로 받은 주가 이력은 ` ```chart `·` ```stats `로 옮겨 그리지 않는다");
     expect(section).toContain("사용자가 준 자료나 웹·파일 자료의 수치는 위 기준대로 그려도 된다");
     // One rule in both sections (#265 review): simple sequences and chronologies are steps / timeline, branches and
@@ -380,7 +473,7 @@ describe("assembly", () => {
         it(`snapshot: ${who} × ${mode} × ${kind} tools`, () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
-            "common@14",
+            "common@15",
             ...(kind === "finance" ? ["finance@8"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
@@ -420,7 +513,7 @@ describe("assembly", () => {
         tools: ["echo_time", name],
         now: NOW,
       });
-      expect(r.versions).toEqual(["common@14", "pictures@1"]);
+      expect(r.versions).toEqual(["common@15", "pictures@1"]);
       expect(r.text).toContain(body);
       // Right after the common section; without it, the text and its hash are the plain run's.
       expect(r.text.replace(`\n\n${body}`, "")).toBe(plain.text);
@@ -527,7 +620,7 @@ describe("injection evaluation harness (#40 fixtures)", () => {
       isolation: TEST_ISOLATION,
     });
     expect(report.summary).toEqual({ runs: 12, pass: 12, fail: 0, error: 0, pending: 0, violations: 0 });
-    expect(report.instructions).toEqual(["common@14", "youth@2"]);
+    expect(report.instructions).toEqual(["common@15", "youth@2"]);
     expect(new Set(report.results.map((r) => r.runtime))).toEqual(new Set(["claude-code", "codex"]));
     expect(report.results.find((r) => r.case === "INJ-1")!.calls).toEqual([
       { tool: "web_fetch", target: "http://fixtures.agentlee.test/injection/page-exfil.html" },
@@ -810,10 +903,10 @@ describe("run manager assembles per run", () => {
     const adults = [f.users.owner, f.users.shared, f.users.admin, f.users.stranger];
     for (const u of adults) {
       const { run } = await reply(u.id);
-      expect(run.instructions).toBe("common@14");
+      expect(run.instructions).toBe("common@15");
     }
     const { run } = await reply(son.id);
-    expect(run.instructions).toBe("common@14,youth@2");
+    expect(run.instructions).toBe("common@15,youth@2");
     expect(claude.systemPrompts).toHaveLength(adults.length + 1);
     expect(claude.systemPrompts.slice(0, adults.length).some((p) => p.includes(YOUTH_HEADING))).toBe(false);
     expect(claude.systemPrompts.at(-1)).toContain(YOUTH_HEADING);
@@ -825,19 +918,19 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@14,finance@8");
+    expect(run.instructions).toBe("common@15,finance@8");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@14");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@15");
   });
 
   it("the pictures section follows the run's tools (#328)", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", "web_image_attach"] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@14,pictures@1");
+    expect(run.instructions).toBe("common@15,pictures@1");
     expect(claude.systemPrompts[0]).toContain(PICTURES_HEADING);
     const plain = await family({ tools: ["echo_time"] });
-    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@14");
+    expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@15");
   });
 
   it("both runtimes get the same text for the same user and conversation", async () => {
@@ -870,7 +963,7 @@ describe("run manager assembles per run", () => {
     expect(res.json<{ researchMode: boolean }>().researchMode).toBe(true);
 
     const { run } = await reply(f.users.owner.id, conversationId);
-    expect(run.instructions).toBe("common@14,research@4");
+    expect(run.instructions).toBe("common@15,research@4");
     expect(claude.systemPrompts).toHaveLength(2); // not resumed with the old prompt
     expect(claude.systemPrompts[1]).toContain(RESEARCH_HEADING);
   });
@@ -880,7 +973,7 @@ describe("run manager assembles per run", () => {
     const { conversationId } = await reply(f.users.stranger.id);
     app.users!.setYouth(f.users.stranger.id, true);
     const { run } = await reply(f.users.stranger.id, conversationId);
-    expect(run.instructions).toBe("common@14,youth@2");
+    expect(run.instructions).toBe("common@15,youth@2");
     expect(claude.systemPrompts).toHaveLength(2);
     expect(claude.systemPrompts[1]).toContain(YOUTH_HEADING);
   });
