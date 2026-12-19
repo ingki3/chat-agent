@@ -1156,4 +1156,339 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
       files.remove();
     }
   });
+
+  // ---- Review 3: one owner of a new chat's pair (NewChatTarget) — the reviewers' reproductions ----
+
+  const CHANGED = "그사이 대화가 바뀌었어요. 확인하고 다시 보내 주세요.";
+  /** The messages this page posts (their conversation and file ids). */
+  const posts = (page: Page) => {
+    const seen: { conversationId: string; fileIds: string[] }[] = [];
+    page.on("request", (r) => {
+      const m = /\/api\/conversations\/([^/]+)\/messages$/.exec(new URL(r.url()).pathname);
+      if (r.method() !== "POST" || !m) return;
+      const body = (r.postDataJSON() ?? {}) as { fileIds?: string[] };
+      seen.push({ conversationId: decodeURIComponent(m[1]!), fileIds: body.fileIds ?? [] });
+    });
+    return seen;
+  };
+  /** The one-request files this page posts, by conversation. */
+  const filePosts = (page: Page) => {
+    const seen: string[] = [];
+    page.on("request", (r) => {
+      const m = /\/api\/conversations\/([^/]+)\/files$/.exec(new URL(r.url()).pathname);
+      if (r.method() === "POST" && m) seen.push(decodeURIComponent(m[1]!));
+    });
+    return seen;
+  };
+  const conversationsOf = async (page: Page) =>
+    ((await (await page.request.get("/api/conversations")).json()) as { items: { id: string }[] }).items.map(
+      (x) => x.id,
+    );
+  /** A new chat's big file done in its conversation, then away and back: this screen goes on with it (its chip back). */
+  async function goneOnWith(page: Page, isMobile: boolean, name: string, files: ReturnType<typeof scratch>) {
+    await page.goto("/");
+    await page.getByTestId("file-input").setInputFiles(files.file(name, BIG, HEAD.m4a));
+    await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+    const [first] = await conversationsOf(page);
+    await sidebarTo(page, isMobile, /설정/);
+    await onSettings(page);
+    await page.goBack();
+    await expect(chips(page)).toHaveCount(1);
+    await expect(chips(page).first()).toHaveAttribute("data-status", "done");
+    const [stored] = await listed(page.request, first!);
+    return { first: first!, stored: stored! };
+  }
+
+  test("C1 (b)·C7 — its file sent or removed elsewhere, then Enter: nothing is sent with it — the text stays and the screen says so; Enter again: a conversation of its own, no file of the other (review 3)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 3)");
+    test.setTimeout(150_000);
+    await freshAccount(page, browser, baseURL!, "big-r3-w1");
+    const sent = posts(page);
+    const files = scratch();
+    try {
+      for (const how of ["sent", "removed"] as const) {
+        const { first, stored } = await goneOnWith(page, isMobile, `${how}.m4a`, files);
+        if (how === "sent") {
+          const r = await page.request.post(`/api/conversations/${first}/messages`, {
+            data: { text: "다른 곳에서 보냄", fileIds: [stored.id] },
+            headers: { ...csrf(baseURL!), "Idempotency-Key": `e2e-${crypto.randomUUID()}` },
+          });
+          expect(r.status()).toBe(201);
+        } else {
+          const r = await page.request.delete(`/api/uploads/${stored.uploadId}`, { headers: csrf(baseURL!) });
+          expect(r.status()).toBe(200);
+        }
+        const before = sent.length;
+        await page.getByLabel("메시지 입력").fill(`${how} 뒤의 글`);
+        await page.getByLabel("메시지 입력").press("Enter");
+        await expect(page.getByText(CHANGED)).toBeVisible({ timeout: 10_000 });
+        await expect(page.getByLabel("메시지 입력")).toHaveValue(`${how} 뒤의 글`);
+        await expect(chips(page)).toHaveCount(0);
+        expect(sent.slice(before)).toEqual([]);
+        // Again: its own conversation, the text alone.
+        await page.getByLabel("메시지 입력").press("Enter");
+        await expect(page).toHaveURL(/\/c\/[^/?]+$/, { timeout: 15_000 });
+        const id = new URL(page.url()).pathname.split("/").pop()!;
+        expect([how, id === first]).toEqual([how, false]);
+        expect(sent.slice(before)).toEqual([{ conversationId: id, fileIds: [] }]);
+      }
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C1 (b)·C7 — back on a new chat with a finished file, Enter before its list is read: nothing is sent, the text stays; once read its chip is there, and Enter sends the file with it (review 3)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 3)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-r3-w2");
+    const sent = posts(page);
+    const files = scratch();
+    try {
+      await page.goto("/");
+      await page.getByTestId("file-input").setInputFiles(files.file("먼저 끝난 녹음.m4a", BIG, HEAD.m4a));
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 60_000 });
+      const [first] = await conversationsOf(page);
+      // Its list's first read held.
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      let reads = 0;
+      await page.route(`**/api/conversations/${first}/files`, async (route) => {
+        if (route.request().method() === "GET" && ++reads === 1) await gate;
+        return route.continue();
+      });
+      await sidebarTo(page, isMobile, /설정/);
+      await onSettings(page);
+      await page.goBack();
+      await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
+      await expect.poll(() => reads).toBe(1);
+      await page.getByLabel("메시지 입력").fill("파일과 함께 갈 글");
+      await page.getByLabel("메시지 입력").press("Enter");
+      await expect(page.getByTestId("target-hint")).toBeVisible();
+      await page.waitForTimeout(500);
+      expect(sent).toEqual([]);
+      await expect(page.getByLabel("메시지 입력")).toHaveValue("파일과 함께 갈 글");
+      open();
+      await expect(chips(page)).toHaveCount(1);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done");
+      const [stored] = await listed(page.request, first!);
+      await page.getByLabel("메시지 입력").press("Enter");
+      await expect(page).toHaveURL(new RegExp(`/c/${first}$`), { timeout: 15_000 });
+      await expect(page.getByTestId("user-message").getByTestId("file-ref")).toHaveCount(1);
+      expect(sent).toEqual([{ conversationId: first, fileIds: [stored!.id] }]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C1 (b)·P8 — removed elsewhere seconds after this tab read its list (no message there): the next new chat reads it afresh — no chip of it, a conversation of its own (review 3)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 3)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-r3-removed");
+    const files = scratch();
+    try {
+      const { first, stored } = await goneOnWith(page, isMobile, "지워질 녹음.m4a", files);
+      // Away; within seconds the file is removed from elsewhere (its list still fresh in this tab's cache).
+      await sidebarTo(page, isMobile, /설정/);
+      await onSettings(page);
+      const r = await page.request.delete(`/api/uploads/${stored.uploadId}`, { headers: csrf(baseURL!) });
+      expect(r.status()).toBe(200);
+      await page.goBack();
+      await expect(page.locator(".empty h1")).toHaveText("무엇을 도와드릴까요?");
+      await page.waitForTimeout(1_000);
+      await expect(chips(page)).toHaveCount(0);
+      await page
+        .getByTestId("file-input")
+        .setInputFiles([
+          { name: "메모.txt", mimeType: "text/plain", buffer: Buffer.from("새 대화의 메모\n") },
+        ]);
+      await expect(chips(page).first()).toHaveAttribute("data-status", "done", { timeout: 15_000 });
+      const now = await conversationsOf(page);
+      expect(now).toHaveLength(2);
+      expect((await listed(page.request, first)).map((f) => f.name)).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C1 (b)·C7 — the first send's check on its way and the text changed meanwhile: nothing is sent — the composer keeps what it holds now (review 3)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 3)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-r3-edit");
+    const sent = posts(page);
+    const files = scratch();
+    try {
+      const { first } = await goneOnWith(page, isMobile, "고치는 중 녹음.m4a", files);
+      // The send's own read of the list held.
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      let reads = 0;
+      await page.route(`**/api/conversations/${first}/files`, async (route) => {
+        if (route.request().method() === "GET" && ++reads === 1) await gate;
+        return route.continue();
+      });
+      await page.getByLabel("메시지 입력").fill("처음 글");
+      await page.getByLabel("메시지 입력").press("Enter");
+      await expect.poll(() => reads).toBe(1);
+      await page.getByLabel("메시지 입력").fill("고친 글");
+      open();
+      await expect(
+        page.getByText("확인하는 동안 입력이 바뀌어 보내지 않았어요. 다시 보내 주세요."),
+      ).toBeVisible();
+      await expect(page.getByLabel("메시지 입력")).toHaveValue("고친 글");
+      await page.waitForTimeout(500);
+      expect(sent).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C9 (a)·C7 — back on a new chat whose conversation is full, a big file picked while its list is read: counted once it is — the places' words, no start (review 3)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 3)");
+    test.setTimeout(120_000);
+    await freshAccount(page, browser, baseURL!, "big-r3-w3");
+    const posted = filePosts(page);
+    const files = scratch();
+    try {
+      await page.goto("/");
+      await hold(page, `piece:${AT_33}`);
+      await page.getByTestId("file-input").setInputFiles(files.file("올라가는 녹음.m4a", BIG, HEAD.m4a));
+      await parked(page, `piece:${AT_33}`);
+      const [first] = await conversationsOf(page);
+      // 19 more there: with the one under way, no place left.
+      for (let i = 1; i <= 19; i++) await uploadText(page.request, baseURL!, first!, `메모-${i}.txt`);
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      let reads = 0;
+      await page.route(`**/api/conversations/${first}/files`, async (route) => {
+        if (route.request().method() === "GET" && ++reads === 1) await gate;
+        return route.continue();
+      });
+      await sidebarTo(page, isMobile, /설정/);
+      await onSettings(page);
+      await page.goBack();
+      await expect(chips(page)).toHaveCount(1);
+      await expect.poll(() => reads).toBe(1);
+      const starts = (await sentLog(page)).filter((x) => x.what === "start").length;
+      await page.getByTestId("file-input").setInputFiles(files.file("자리 없는 녹음.m4a", BIG, HEAD.m4a));
+      await page
+        .getByTestId("file-input")
+        .setInputFiles([
+          { name: "자리 없는 메모.txt", mimeType: "text/plain", buffer: Buffer.from("메모\n") },
+        ]);
+      await expect(chips(page)).toHaveCount(3);
+      open();
+      // Its 19 files restored, the one under way, and the two new ones refused.
+      await expect(chips(page)).toHaveCount(22, { timeout: 15_000 });
+      for (const k of [20, 21]) {
+        await expect(chips(page).nth(k)).toHaveAttribute("data-status", "failed");
+        await expect(chips(page).nth(k)).toHaveAttribute("title", TOO_MANY);
+      }
+      await page.waitForTimeout(500);
+      expect((await sentLog(page)).filter((x) => x.what === "start")).toHaveLength(starts);
+      expect(posted).toEqual([]);
+      await release(page, `piece:${AT_33}`);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C9 (a) — a conversation's list still on its way: a file picked then waits and is counted once it is here — 20: the places' words, no start (review 3)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 3)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-r3-c9");
+    const posted = filePosts(page);
+    const full = await newConversation(page.request, baseURL!, `가득 ${tag()}`);
+    for (let i = 1; i <= 20; i++) await uploadText(page.request, baseURL!, full.id, `메모-${i}.txt`);
+    const files = scratch();
+    try {
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      let reads = 0;
+      await page.route(`**/api/conversations/${full.id}/files`, async (route) => {
+        if (route.request().method() === "GET" && ++reads === 1) await gate;
+        return route.continue();
+      });
+      await page.goto(`/c/${full.id}`);
+      await expect(page.locator(".topbar .title")).toHaveText(full.title);
+      await expect.poll(() => reads).toBe(1);
+      await page.getByTestId("file-input").setInputFiles(files.file("기다린 녹음.m4a", BIG, HEAD.m4a));
+      await page
+        .getByTestId("file-input")
+        .setInputFiles([{ name: "기다린 메모.txt", mimeType: "text/plain", buffer: Buffer.from("메모\n") }]);
+      await expect(chips(page)).toHaveCount(2);
+      open();
+      await expect(chips(page)).toHaveCount(22, { timeout: 15_000 });
+      for (const k of [20, 21]) {
+        await expect(chips(page).nth(k)).toHaveAttribute("data-status", "failed");
+        await expect(chips(page).nth(k)).toHaveAttribute("title", TOO_MANY);
+      }
+      await page.waitForTimeout(500);
+      expect(await sentLog(page), "no request").toEqual([]);
+      expect(posted).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
+
+  test("C1 (b)·C7 — the first 🔬 question of a new chat going on with a conversation is checked as a send is: its file sent elsewhere — nothing asked, the text stays (review 3)", async ({
+    page,
+    browser,
+    baseURL,
+    isMobile,
+  }) => {
+    test.skip(isMobile, "desktop once (review 3)");
+    test.setTimeout(90_000);
+    await freshAccount(page, browser, baseURL!, "big-r3-research");
+    const asked: string[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "POST" && /\/research$/.test(new URL(r.url()).pathname)) asked.push(r.url());
+    });
+    const files = scratch();
+    try {
+      const { first, stored } = await goneOnWith(page, isMobile, "조사할 녹음.m4a", files);
+      const r = await page.request.post(`/api/conversations/${first}/messages`, {
+        data: { text: "다른 곳에서 보냄", fileIds: [stored.id] },
+        headers: { ...csrf(baseURL!), "Idempotency-Key": `e2e-${crypto.randomUUID()}` },
+      });
+      expect(r.status()).toBe(201);
+      await page.getByLabel("메시지 입력").fill("이 녹음을 깊이 조사해 줘");
+      await page.getByTestId("research-start").click();
+      await expect(page.getByText(CHANGED)).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByLabel("메시지 입력")).toHaveValue("이 녹음을 깊이 조사해 줘");
+      await page.waitForTimeout(500);
+      expect(asked).toEqual([]);
+    } finally {
+      files.remove();
+    }
+  });
 });
