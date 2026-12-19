@@ -256,11 +256,29 @@ describe("#383: unlinked numbers on the screen — while the answer is written, 
     const stored = citationNote("r1", [...fetched, { type: "text", text: answer }], store)!;
     const older: CitationNotePart = { ...stored };
     delete older.units;
-    const followUp = citationNote("r2", [{ type: "text", text: answer }], store, {
-      conversationId: "c",
-      userId: "u",
-      previous: () => stored.citations,
-    })!;
+    /**
+     * The follow-up's note as the server makes it, and how many times it read the earlier note. The store can look up
+     * an earlier row (`rowFor` — without it the carry-over stops before reading anything), but must never be asked:
+     * no earlier entry names a row (all unknown_source).
+     */
+    const followUpNote = () => {
+      let previousCalls = 0;
+      const withRows = {
+        forRun: () => [],
+        rowFor: () => {
+          throw new Error("rowFor asked: no earlier entry has a row to carry");
+        },
+      } as never;
+      const note = citationNote("r2", [{ type: "text", text: answer }], withRows, {
+        conversationId: "c",
+        userId: "u",
+        previous: () => {
+          previousCalls++;
+          return stored.citations;
+        },
+      })!;
+      return { note, previousCalls };
+    };
     const TWELVE = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "1", "11"].map((n) => `${n}⚠️`);
     const draw = async (n: CitationNotePart) => {
       await loadRenderer();
@@ -274,8 +292,12 @@ describe("#383: unlinked numbers on the screen — while the answer is written, 
       expect(stored.citations.map((c) => [c.n, c.status])).toEqual(
         Array.from({ length: 11 }, (_, i) => [i + 1, "unknown_source"]),
       );
-      expect(followUp.unbacked).toBe(true);
-      expect(followUp.markers).toEqual(stored.markers);
+      // C6 (b): the carry-over read the earlier note — once — and found nothing to carry.
+      const followUp = followUpNote();
+      expect(followUp.previousCalls).toBe(1);
+      expect(followUp.note.unbacked).toBe(true);
+      expect(followUp.note.markers).toEqual(stored.markers);
+      expect(followUp.note.citations).toEqual(stored.citations);
     });
 
     it("stored now (`units: 3`) and before (`units` absent): twelve ⚠️ chips and the one line, no notice", async () => {
@@ -294,7 +316,7 @@ describe("#383: unlinked numbers on the screen — while the answer is written, 
     });
 
     it("the tool-less follow-up: the same twelve ⚠️ chips, its one notice, no line and no source box", async () => {
-      const h = await draw(followUp);
+      const h = await draw(followUpNote().note);
       expect(chips(h)).toEqual(TWELVE);
       expect(count(h, "citation-unbacked")).toBe(1);
       expect(count(h, "citation-unlinked")).toBe(0);
