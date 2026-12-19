@@ -19,7 +19,7 @@ import { createTestDb } from "../src/db/client.js";
 import { RuntimeRegistry, type RuntimeAdapter } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
-import { FakeRuntime, type FakeScript, defaultScript } from "../src/runtime/fake.js";
+import { FakeRuntime, type FakeScript, type FakeStep, defaultScript } from "../src/runtime/fake.js";
 import {
   CITATION_SCENARIOS,
   FIXTURE_PAGES,
@@ -28,6 +28,8 @@ import {
   MANY_PAGES,
   type CitationScenarioName,
 } from "../src/runtime/fake-citations.js";
+import { FETCH_CITE_HINT } from "../src/mcp/service.js";
+import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { RunManager } from "../src/runtime/runs.js";
 import { SourceStore } from "../src/web/sources.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -255,8 +257,41 @@ function expectScenario(name: CitationScenarioName | "reuse-fresh", r: Result, l
         [3, "unknown_source"],
       ]);
       break;
+    case "uncited":
+      // #383: pages fetched, nothing cited — eleven numbers (one entry each, `[1]` written twice), none standing for a
+      // citation of this run; a source note (the run used web tools), never `unbacked`.
+      expect(statuses(r), label).toEqual(ELEVEN_UNKNOWN);
+      expect(
+        r.note!.citations.every((c) => c.citationId === undefined && c.sourceId === null),
+        label,
+      ).toBe(true);
+      expect(r.note!.unbacked, label).toBeUndefined();
+      expect(r.note!.markers, label).toHaveLength(12);
+      expect(r.note!.missing, label).toEqual([]);
+      break;
   }
 }
+
+/**
+ * The `hint` of each `web_fetch` result of a run, in order (#383: `undefined` where there is none). A call's name may
+ * carry our MCP server's prefix (the fake runtime's does).
+ */
+const fetchHints = (r: Result) => {
+  const fetches = new Set(
+    r.parts.flatMap((p) =>
+      p.type === "tool_call" && p.name.replace(OUR_TOOL_PREFIX, "") === "web_fetch" ? [p.id] : [],
+    ),
+  );
+  return r.parts.flatMap((p) =>
+    p.type === "tool_result" && fetches.has(p.callId) ? [(p.output as { hint?: unknown } | null)?.hint] : [],
+  );
+};
+
+/** The note of `uncited` (#383): numbers 1…11, each `unknown_source`. */
+const ELEVEN_UNKNOWN = Array.from(
+  { length: 11 },
+  (_, i) => [i + 1, "unknown_source"] as [number, CitationStatus],
+);
 
 describe("citation check under the run manager (#25, FakeRuntime)", () => {
   it("the four fixture scenarios: conflict, insufficient sources, partial missing, existing-source reuse", async () => {
@@ -270,6 +305,48 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     }
     const fresh = app.conversations!.create(f.users.owner.id);
     expectScenario("reuse-fresh", await send(f.cookies.owner, fresh.id, "/cite reuse"));
+  });
+
+  it("#383: pages fetched, numbers written, no citation registered — unknown_source each, and a refused cite is the same", async () => {
+    const uncitedCalls = CITATION_SCENARIOS.uncited.calls.map((c) => ({ call: c.tool, input: c.input }));
+    const script: FakeScript = (input, memory) =>
+      input.text === "/uncited-refused"
+        ? [
+            ...uncitedCalls,
+            // Refused before anything is registered (`cite_snippet_too_short`: seven characters once normalised).
+            { call: "cite", input: { sourceId: "x", snippet: "일곱글자구절다" } },
+            { text: CITATION_SCENARIOS.uncited.answer },
+          ]
+        : input.text === "/uncited-again"
+          ? [{ text: CITATION_SCENARIOS.uncited.answer }]
+          : defaultScript(input, memory);
+    const { app, db, f, send } = await start(fake(script));
+    const rowsOf = (runId: string) =>
+      (db.$client.prepare("select count(*) as c from citations where run_id = ?").get(runId) as { c: number })
+        .c;
+    const results = (r: Result) => r.parts.flatMap((p) => (p.type === "tool_result" ? [p] : []));
+
+    // C2 (a): three fetches that worked, no cite call, twelve markers — eleven numbers, each unknown_source.
+    const c = app.conversations!.create(f.users.owner.id);
+    const plain = await send(f.cookies.owner, c.id, "/cite uncited");
+    expectScenario("uncited", plain);
+    expect(results(plain).map((p) => p.isError ?? false)).toEqual([false, false, false]);
+    expect(fetchHints(plain)).toEqual([FETCH_CITE_HINT, FETCH_CITE_HINT, FETCH_CITE_HINT]);
+    expect(rowsOf(plain.run.id)).toBe(0);
+
+    // C6 (b): a follow-up with no tool writes the same numbers again — nothing to carry (every earlier entry is
+    // unknown_source), so the markers cite nothing: an `unbacked` note.
+    const again = await send(f.cookies.owner, c.id, "/uncited-again");
+    expect(again.note?.unbacked).toBe(true);
+    expect(statuses(again)).toEqual(ELEVEN_UNKNOWN);
+
+    // C2 (b): a refused cite registers no row — the same note as no call at all.
+    const c2 = app.conversations!.create(f.users.owner.id);
+    const refused = await send(f.cookies.owner, c2.id, "/uncited-refused");
+    expect(results(refused).map((p) => p.isError ?? false)).toEqual([false, false, false, true]);
+    expect(JSON.stringify(results(refused)[3]!.output)).toContain("cite_snippet_too_short");
+    expect(rowsOf(refused.run.id)).toBe(0);
+    expectScenario("uncited", refused, "uncited (refused cite)");
   });
 
   it("thirty sources in one answer: every number checked, the failing one kept apart (#150)", async () => {
@@ -529,11 +606,11 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     const c = app.conversations!.create(f.users.owner.id);
     // The owner has the finance tools too (finance@7): the research section is what is looked at.
     const sections = (r: Result) => r.run.instructions!.split(",").filter((s) => !s.startsWith("finance@"));
-    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@13"]);
+    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@14"]);
     const on = await api(f.cookies.owner, "PATCH", `/api/conversations/${c.id}`, { researchMode: true });
     expect(on.statusCode).toBe(200);
     expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual([
-      "common@13",
+      "common@14",
       "research@4",
     ]);
     const prompt = rt.systemPrompts.at(-1)!;
@@ -541,7 +618,7 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     expect(prompt).toContain("`cite`(첨부 파일은 `file_cite`)로 검증한 표시");
     expect(prompt).toContain("`sources_list`");
     await api(f.cookies.owner, "PATCH", `/api/conversations/${c.id}`, { researchMode: false });
-    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@13"]);
+    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@14"]);
     expect(rt.systemPrompts.at(-1)).not.toContain("# 자료 조사 모드");
   });
 
@@ -604,6 +681,65 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
       "업계는 내년에도 두 자릿수 증가를 예상해요.",
       "- 미국 수출 비중이 가장 컸어요",
     ]);
+  });
+
+  describe("#383 C7: two numbers written after the fetches, no citation — the answer cut short", () => {
+    const PARTIAL = "반도체 수출이 늘었다고 해요[1]. 증가율은 기관마다 달라요[2].";
+    // The fetches of `uncited`, then only the first paragraph, then a wait the test cuts short.
+    const cut =
+      (rest: FakeStep[]): FakeScript =>
+      () => [
+        ...CITATION_SCENARIOS.uncited.calls.map((c) => ({ call: c.tool, input: c.input })),
+        { text: PARTIAL },
+        ...rest,
+      ];
+    const begin = (app: App, f: Awaited<ReturnType<typeof start>>["f"]) => {
+      const c = app.conversations!.create(f.users.owner.id);
+      return app.runs!.begin({
+        conversationId: c.id,
+        userId: f.users.owner.id,
+        prepare: () => ({
+          user: app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "x" }] }),
+          assistant: app.conversations!.append(c.id, { role: "assistant", parts: [], status: "pending" }),
+        }),
+      });
+    };
+    const written = async (app: App, messageId: string) => {
+      for (let i = 0; i < 500; i++) {
+        const parts = app.conversations!.messageById(messageId)!.parts as MessagePart[];
+        if (parts.some((p) => p.type === "text" && p.text.includes("[2]."))) return;
+        await new Promise((res) => setTimeout(res, 10));
+      }
+      throw new Error("the first paragraph was never stored");
+    };
+    const expectTwo = (parts: MessagePart[]) => {
+      const notes = parts.filter((p): p is CitationNotePart => p.type === "citation_note");
+      expect(notes).toHaveLength(1);
+      expect(notes[0]!.citations.map((x) => [x.n, x.status])).toEqual([
+        [1, "unknown_source"],
+        [2, "unknown_source"],
+      ]);
+      expect(notes[0]!.unbacked).toBeUndefined();
+    };
+
+    it("(a) stopped by the user", async () => {
+      const { app, f } = await start(fake(cut([{ delayMs: 5000 }, { text: "끝" }])));
+      const r = begin(app, f);
+      await written(app, r.assistant.id);
+      await app.runs!.interrupt(r.run.id);
+      const done = await waitRun(app, r.run.id);
+      expect(done.run.status).toBe("interrupted");
+      expectTwo(done.parts);
+    });
+
+    it("(b) recovered after a restart", async () => {
+      const { app, db, f } = await start(fake(cut([{ delayMs: 60_000 }])));
+      const r = begin(app, f);
+      await written(app, r.assistant.id);
+      const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+      expect(manager.recover()).toBe(1);
+      expectTwo(app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[]);
+    });
   });
 });
 
@@ -702,11 +838,18 @@ describe("the same citation scenarios in both runtimes (#25 completion criterion
         const recap = await send(f.cookies.owner, recapConv.id, "/cite recap", rt);
         expectScenario("recap", recap, `${rt} recap`);
         const rest = [recap];
-        for (const name of ["insufficient", "partial", "advice", "many", "visual"] as const) {
+        for (const name of ["insufficient", "partial", "advice", "many", "visual", "uncited"] as const) {
           const conv = app.conversations!.create(f.users.owner.id);
           if (name === "many") await send(f.cookies.owner, conv.id, "/cite fetchmany", rt);
           const r = await send(f.cookies.owner, conv.id, `/cite ${name}`, rt);
           expectScenario(name, r, `${rt} ${name}`);
+          if (name === "uncited")
+            // C8 (#383): each page the run read says how to cite it — the same fixed words in both runtimes.
+            expect(fetchHints(r), `${rt} uncited hints`).toEqual([
+              FETCH_CITE_HINT,
+              FETCH_CITE_HINT,
+              FETCH_CITE_HINT,
+            ]);
           rest.push(r);
         }
         // Source ids differ per conversation; everything else is the same in both runtimes.

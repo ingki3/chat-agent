@@ -48,12 +48,26 @@ import {
 export const CitationStatus = z.enum(["verified", "snippet_not_found", "fetch_failed", "unknown_source"]);
 export type CitationStatus = z.infer<typeof CitationStatus>;
 
-/** What the screen says for each status (issue #25). Only `verified` reads as normal; every other has ⚠️. */
+/**
+ * What the screen says for each status (issue #25). Only `verified` reads as normal; every other has ⚠️.
+ * `unknown_source` has words of its own (#383): a number no citation of this answer stands for — written without
+ * `cite`, or citing another conversation's source or file, or one gone since — is not a page that failed to load.
+ * One wording for every cause: a stored note cannot tell them apart.
+ */
 export const CITATION_STATUS_TEXT: Record<CitationStatus, string> = {
   verified: "원문 구절 확인",
   snippet_not_found: "⚠️ 출처에서 이 내용을 찾지 못했어요",
   fetch_failed: "⚠️ 출처를 가져오지 못했어요",
-  unknown_source: "⚠️ 출처를 가져오지 못했어요",
+  unknown_source: "⚠️ 근거에 연결되지 않은 번호",
+};
+
+/**
+ * The one line under an answer for its `unknown_source` numbers (#383), instead of a line per number: how many and
+ * which, smallest first, each once (`1·3` as a chip writes numbers side by side).
+ */
+export const citationUnlinkedText = (numbers: readonly number[]) => {
+  const ns = [...new Set(numbers)].sort((a, b) => a - b);
+  return `⚠️ 근거에 연결되지 않은 번호 ${ns.length}개: ${ns.join("·")}`;
 };
 
 /**

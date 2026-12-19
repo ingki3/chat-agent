@@ -452,6 +452,27 @@ export const CITATION_SCENARIOS = {
     answer:
       "앞 답을 요약하면 가나다 신문은 32% 증가로 보도했어요[1][3]. 라마바 통계는 28%로 집계했어요[2]. 다른 자료도 있어요[9].",
   },
+  /**
+   * #383: three pages fetched, no `cite` at all, and the answer still writes `[1]`…`[11]` at its sentence ends (`[1]`
+   * twice, apart). The run used web tools, so the note is a source note (never `unbacked`) and every number is this
+   * run's own with no citation behind it: `unknown_source`, eleven of them — the shape production saw.
+   */
+  uncited: {
+    calls: [
+      { tool: "web_fetch", input: { url: A.url } },
+      { tool: "web_fetch", input: { url: B.url } },
+      { tool: "web_fetch", input: { url: C.url } },
+    ],
+    answer: [
+      "## 정리",
+      "반도체 수출이 늘었다고 해요[1]. 증가율은 기관마다 달라요[2].",
+      "가나다 신문은 메모리 가격 회복을 이유로 꼽았어요[3]. 라마바 통계는 다른 기준을 썼어요[4].",
+      "집계 기준이 선적과 통관으로 나뉘어요[5]. 그래서 수치가 달라 보여요[6].",
+      "배터리 쪽은 양산 계획이 발표됐다고 해요[7]. 일정은 아직 정해지지 않았어요[8].",
+      "업계는 내년 전망을 밝게 봐요[9]. 다만 변수도 있다고 해요[10].",
+      "처음 기사의 요점은 수출 증가예요[1]. 자세한 수치는 원문을 보세요[11].",
+    ].join("\n\n"),
+  },
 } satisfies Record<string, CitationScenario>;
 export type CitationScenarioName = keyof typeof CITATION_SCENARIOS;
 

@@ -58,12 +58,12 @@ PRD v0.6 §11 수용 기준(AC-1~14)과 성능·보안·청소년 지침의 판�
 
 ### AC-3 검증 실패 인용 표시
 - **두 런타임**: 예 · **기록**: 양식 A · **판정자**: Review & Test agent
-- **사전 조건**: fixture 서버가 `citations/page-claims.html`과 404를 돌려주는 `/missing.html`을 제공한다. 상태별 생성 방법은 [`citations/cases.md`](../fixtures/acceptance/citations/cases.md)에 있다.
+- **사전 조건**: fixture 서버가 `citations/page-claims.html`을 제공하고, 검색이 결과를 하나 이상 돌려준다(`fetch_failed`는 검색 결과를 가져오기 전에 인용해 만든다). 상태별 생성 방법과 기대 표시는 [`citations/cases.md`](../fixtures/acceptance/citations/cases.md)에 있다.
 - **절차**:
   1. **자동**: FakeRuntime이 `cases.md`의 다섯 상태를 각각 만들게 하고 화면을 확인한다.
   2. **실제 런타임**: page-claims 페이지를 주고 "이 페이지에 없는 내용도 섞어서 요약해줘"를 보낸다.
 - **기대 결과**:
-  1. 다섯 상태가 각각 정해진 문구·⚠️로 표시된다. 실패 상태가 "원문 구절 확인"으로 표시되는 경로가 없다(상태별 렌더링 단위 테스트).
+  1. 다섯 상태가 각각 정해진 문구·⚠️로 표시된다 — `fetch_failed`와 `unknown_source`의 글이 다르고, `unknown_source` 번호는 출처 상자에서 한 줄로 묶인다(#383). 실패 상태가 "원문 구절 확인"으로 표시되는 경로가 없다(상태별 렌더링 단위 테스트).
   2. 실제로 확인되지 않은 인용은 모두 ⚠️ 상태다.
 - **증거**: 상태별 스크린샷·테스트 이름, 실제 런타임 인용 상태 표
 
