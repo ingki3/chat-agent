@@ -16,7 +16,16 @@ import {
 import { freeBytes as volumeFree } from "../audio/service.js";
 import { logEvent, type EventLogger } from "../logging.js";
 import { contentMatches } from "./detect.js";
-import { claimUpload, receive, storeRefusal, uploadChecks } from "./routes.js";
+import {
+  claimUpload,
+  readBody,
+  storeRefusal,
+  uploadChecks,
+  writeAll,
+  type BodySink,
+  type ReceiveResult,
+  type WriteAt,
+} from "./routes.js";
 import { StoreLateError, UPLOAD_ID, type FileRow, type FileStore } from "./store.js";
 
 /**
@@ -25,10 +34,10 @@ import { StoreLateError, UPLOAD_ID, type FileRow, type FileStore } from "./store
  * comes near Cloudflare's 100 MB limit. What is under way lives in this process only: a restart drops it, its bytes
  * going with `uploads-tmp/` at the next start (Q3 A, as an upload or a meeting recording cut off by a restart).
  *
- * - Every piece goes into its own temporary file (`receive`, the uploads' one reader, D1), is checked — its size, its
- *   SHA-256 against the one the browser sent — and is then written in place into the upload's file, its bytes added to
- *   the upload's running SHA-256. The same piece again is taken by its bytes' hash (the same: nothing changes; other
- *   bytes: the upload ends).
+ * - Every piece is read by the uploads' one body reader (`readBody`, D1) and written in place into the upload's file as
+ *   it comes — at most its expected length (review 3: no temporary copy); it is taken once it is all in with its size
+ *   and its SHA-256 the ones the browser sent, its bytes then added to the upload's running SHA-256. The same piece
+ *   again is only hashed, never written (the same bytes: nothing changes; other bytes: the upload ends).
  * - The finish checks the whole file as an upload is checked (its content against its extension, `contentMatches`)
  *   and stores it through `FileStore.add` — the cancel on record, the upload id, the conversation's places, the name's
  *   cleaning and masking, the file-write lock: all as for an upload. Asked again (its answer lost on the way), it
@@ -43,13 +52,17 @@ import { StoreLateError, UPLOAD_ID, type FileRow, type FileStore } from "./store
  *   end it at once (out of the map, the piece being received stopped, its file gone, its id given back), log one
  *   `file.uploaded` line and remember how it ended for `maxAgeMs`. A request of it still under way, and any later
  *   request (a start sent again among them), is answered how it ended — never logged again. The memory is bounded: a
- *   start needs room for its own end (`endedPerUser`, ends and uploads under way together), else it is refused (429).
+ *   start needs room for its own end (`endedPerUser`, ends and uploads under way together); without it the start is
+ *   never taken — 429 `too_many_recent_uploads` (or `too_many_uploads` with three under way as well), neither
+ *   remembered nor logged (review 3, spec ①②).
  * - **Its deadlines** (an hour after its last piece, 6 hours after its start — Q3 A): looked at again after every wait
  *   that may cross them — the piece's receive, its write in place (before its hash, count and time change), the fsync,
  *   the file-write lock (inside it) — and every `sweepMs` (which also stops a piece still coming in).
- * - **Its room**: every unfinished upload holds its declared size and one piece of `totalBytes` from its start; every
- *   piece holds its real length on the volume while it is received (with the others being received), and is looked at
- *   again once it is in.
+ * - **Its room** (review 3: what is held is what is written): every unfinished upload holds its declared size of
+ *   `totalBytes` (exactly that much fits — spec ③). A piece needs the margin plus what every piece being received still
+ *   writes plus its own length before it writes, and the margin plus what the others still write once it is in, before
+ *   any answer of success; each chunk it writes is counted off at once, its write and that counting being one step in
+ *   the order every room decision takes (`space`). A piece cut off is cut back from the file before its room goes.
  * - Logs: `file.uploaded` once per upload — its fixed code, duration and ids (never a name, a size or a piece count);
  *   `file.upload_expired` (how many ended past their time) and `file.upload_dropped` (unfinished at start) with a count
  *   only.
@@ -105,6 +118,7 @@ const STATUS: Record<BigRefusal, number> = {
   upload_piece_size: 400,
   upload_piece_hash: 400,
   too_many_uploads: 429,
+  too_many_recent_uploads: 429,
   upload_disk_full: 507,
   upload_failed: 500,
 };
@@ -155,14 +169,11 @@ export type BigUploadsOptions = {
   /** Tests only: a failure at this step — writing a piece in place, the finish's fsync, right before the file is stored. */
   fault?: (step: "write" | "fsync" | "store") => void;
   /** Tests only: one write of a piece's bytes into the upload's file (it may write fewer than asked — a short write). */
-  writeAt?: (
-    fh: FileHandle,
-    buf: Buffer,
-    offset: number,
-    length: number,
-    position: number,
-  ) => Promise<number>;
+  writeAt?: WriteAt;
 };
+
+/** A piece being received: its length, and how much of it is written. */
+type Piece = { expected: number; written: number };
 
 const keyOf = (userId: string, uploadId: string) => `${userId}:${uploadId}`;
 
@@ -175,10 +186,11 @@ export class BigUploads {
   private readonly ended = new Map<string, Ended>();
   /** Ends remembered, by user. */
   private readonly endedBy = new Map<string, number>();
-  /** Bytes of the pieces being received now (all uploads, each its real length): room they need on the volume. */
-  private reservedBytes = 0;
+  /** The pieces being received now (all uploads): their length and what each wrote so far. */
+  private readonly writing = new Set<Piece>();
+  /** The order of piece writes and room decisions (`space`). */
+  private spaceTurn: Promise<void> = Promise.resolve();
   private readonly now: () => number;
-  private readonly writeAt: NonNullable<BigUploadsOptions["writeAt"]>;
   private timer: NodeJS.Timeout | undefined;
 
   constructor(private readonly o: BigUploadsOptions) {
@@ -190,10 +202,6 @@ export class BigUploads {
       ...o.limits,
     };
     this.now = o.now ?? Date.now;
-    this.writeAt =
-      o.writeAt ??
-      (async (fh, buf, offset, length, position) =>
-        (await fh.write(buf, offset, length, position)).bytesWritten);
   }
 
   /** Starts the look for uploads past their time (every `sweepMs`). */
@@ -238,6 +246,8 @@ export class BigUploads {
     name: string;
     bytes: number;
   }): BigOutcome<BigUploadState> {
+    // (A malformed id has no upload here, under way or ended: `claimUpload` refuses it — before anything else is
+    // asked of it, its memory's bound among them — review 3.)
     const key = keyOf(i.userId, i.uploadId);
     const started = this.now();
     const s = this.sessions.get(key);
@@ -257,14 +267,37 @@ export class BigUploads {
         this.o.store.releaseUpload(i.userId, i.uploadId);
       return this.refusal(gone.how === "file_ok" ? "invalid_request" : gone.how);
     }
-    // No room left to remember this upload's end (the bound, stated in docs/ops.md §24.1): refused as it is.
-    if (!this.endRoom(i.userId)) {
-      this.logEnd(i, "too_many_uploads", started);
-      return this.refusal("too_many_uploads");
-    }
-    const claim = claimUpload(this.o.store, i.userId, i.uploadId);
+    let mine = 0;
+    for (const x of this.sessions.values()) if (x.userId === i.userId) mine++;
+    // With the id held, before its cancel's record is looked at: no room left to remember how this upload would end
+    // (the bound — docs/ops.md §24.1, spec ①②). Refused as it is and never taken: neither remembered nor logged, so
+    // the same start may come again later. Three under way as well: that limit's own answer wins.
+    const claim = claimUpload(this.o.store, i.userId, i.uploadId, () =>
+      this.endRoom(i.userId)
+        ? undefined
+        : mine >= this.limits.perUser
+          ? ("too_many_uploads" as const)
+          : ("too_many_recent_uploads" as const),
+    );
     if (claim === "not_yours") return this.refusal("invalid_request");
+    if (typeof claim === "object") return this.refusal(claim.refused);
     if (claim === "upload_cancelled") return this.endStart(i, "upload_cancelled", started);
+    try {
+      return this.startClaimed(i, key, started, mine);
+    } catch (e) {
+      // Thrown with the id this upload's (a read of the store failing): given back, nothing remembered (review 3).
+      this.o.store.releaseUpload(i.userId, i.uploadId);
+      throw e;
+    }
+  }
+
+  /** A start with its id claimed: every refusal from here is its end (`endStart`); else its file and its session. */
+  private startClaimed(
+    i: { userId: string; conversationId: string; uploadId: string; name: string; bytes: number },
+    key: string,
+    started: number,
+    mine: number,
+  ): BigOutcome<BigUploadState> {
     // One upload id is one upload (#372 review 1): a file or a zip stored with it already — not this upload's.
     if (this.o.store.uploadTaken(i.userId, i.uploadId)) {
       this.o.store.releaseUpload(i.userId, i.uploadId);
@@ -284,11 +317,8 @@ export class BigUploads {
     // these up to that limit, is one request (`/files`).
     if (kind === undefined || !isBigUpload(i.name, i.bytes, this.limits.smallBytes))
       return this.endStart(i, "invalid_request", started);
-    let mine = 0;
-    for (const x of this.sessions.values()) if (x.userId === i.userId) mine++;
     if (mine >= this.limits.perUser) return this.endStart(i, "too_many_uploads", started);
-    if (!this.room(i.bytes + this.limits.pieceBytes, i.bytes))
-      return this.endStart(i, "upload_disk_full", started);
+    if (!this.room(i.bytes)) return this.endStart(i, "upload_disk_full", started);
     const dir = this.o.store.paths.uploadsTmp;
     const tmp = path.join(dir, `${i.userId}.${i.uploadId}.big`);
     try {
@@ -349,68 +379,124 @@ export class BigUploads {
       if (i.declared !== undefined && i.declared !== expected) return this.endWith(s, "upload_piece_size");
       const next = s.shas.length + 1;
       if (i.seq > next) return this.endWith(s, "upload_piece_order");
-      // Room on the volume for this piece's real length, with the pieces being received now (looked at and held at once).
-      if (!this.pieceRoom(expected)) return this.endWith(s, "upload_disk_full");
-      let tmp: string;
-      try {
-        tmp = this.o.store.tempFile();
-      } catch {
-        return this.endWith(s, "upload_failed");
-      }
-      this.reservedBytes += expected;
-      s.stop = new AbortController();
-      try {
-        let got;
-        try {
-          got = await receive(i.body, tmp, this.limits.pieceBytes, s.stop.signal);
-        } catch {
-          // The disk refused the piece (a write, its fsync).
-          return s.ended ? this.endedAnswer(s) : this.endWith(s, "upload_failed");
-        }
-        // Ended while it came in (cancelled, past its time, its conversation deleted): its receive was stopped.
-        if (s.ended) return this.endedAnswer(s);
-        if (got === "aborted") return "aborted";
-        if (got === "too_large") return this.endWith(s, "file_too_large");
-        if (got.bytes !== expected) return this.endWith(s, "upload_piece_size");
-        if (got.sha256 !== i.sha) return this.endWith(s, "upload_piece_hash");
-        // In only after its time (a piece that came in across the hour): never taken (Q3 A).
-        if (this.expired(s)) return this.endWith(s, "upload_expired");
-        // The volume again, this piece now on it (review 2 — it may have filled meanwhile): its own write in place nets
-        // out against its temporary file; the others still to come must fit over the margin.
-        if (!this.pieceRoomAfter(expected)) return this.endWith(s, "upload_disk_full");
-        if (i.seq < next) {
-          // The same piece again (its answer lost): the same bytes change nothing; other bytes end the upload.
-          if (s.shas[i.seq - 1] !== got.sha256) return this.endWith(s, "upload_piece_conflict");
-          return { ok: true, status: 200, body: { received: s.received } };
-        }
-        let buf: Buffer;
-        try {
-          this.o.fault?.("write");
-          buf = await fs.promises.readFile(tmp);
-          const fh = await fs.promises.open(s.tmp, "r+");
-          try {
-            await this.writeAll(fh, buf, this.limits.pieceBytes * (i.seq - 1));
-          } finally {
-            await fh.close();
-          }
-        } catch {
-          return s.ended ? this.endedAnswer(s) : this.endWith(s, "upload_failed");
-        }
-        // After the write in place — waits that may have crossed its deadline (review 2): before anything of the
-        // upload changes (its hash, its count, its last piece's time).
-        if (s.ended) return this.endedAnswer(s);
-        if (this.expired(s)) return this.endWith(s, "upload_expired");
-        s.hash.update(buf);
-        s.shas.push(got.sha256);
-        s.received += got.bytes;
-        s.lastAt = this.now();
-        return { ok: true, status: 200, body: { received: s.received } };
-      } finally {
-        this.reservedBytes -= expected;
-        s.stop = undefined;
-        fs.rmSync(tmp, { force: true });
-      }
+      return i.seq < next ? this.pieceAgain(s, i, expected) : this.pieceIn(s, i, expected);
     });
+  }
+
+  /** The same piece again (its answer lost): only its hash is taken — nothing is written (the same bytes change nothing). */
+  private async pieceAgain(
+    s: Session,
+    i: { seq: number; sha: string; body: Readable },
+    expected: number,
+  ): Promise<BigOutcome<{ received: number }> | "aborted"> {
+    s.stop = new AbortController();
+    let got: ReceiveResult;
+    try {
+      got = await readBody(i.body, this.limits.pieceBytes, null, s.stop.signal);
+    } catch {
+      return s.ended ? this.endedAnswer(s) : this.endWith(s, "upload_failed");
+    } finally {
+      s.stop = undefined;
+    }
+    const wrong = this.checkPiece(s, got, i.sha, expected);
+    if (wrong) return wrong;
+    // In only after its time (sent again across the hour): never answered as taken (Q3 A).
+    if (this.expired(s)) return this.endWith(s, "upload_expired");
+    // Other bytes for a piece it has: the upload ends.
+    if (s.shas[i.seq - 1] !== (got as { sha256: string }).sha256)
+      return this.endWith(s, "upload_piece_conflict");
+    return { ok: true, status: 200, body: { received: s.received } };
+  }
+
+  /**
+   * The next piece, written in place as it comes in (review 3 — no temporary copy): at most its expected length is
+   * written, each chunk counted off its room as it lands (`space` — no room decision falls between the two). Taken
+   * only once it is all in, its hash right, its time not past and the volume still over the margin; its bytes go into
+   * the upload's running SHA-256 only then. Not taken and the upload still on (the client cut it off): the file is cut
+   * back to what was taken before the piece's room is let go, so the piece sent again needs its own length, no more.
+   */
+  private async pieceIn(
+    s: Session,
+    i: { seq: number; sha: string; body: Readable },
+    expected: number,
+  ): Promise<BigOutcome<{ received: number }> | "aborted"> {
+    const p: Piece = { expected, written: 0 };
+    // Room on the volume for its length, with what the pieces being received still write — looked at and held at once.
+    const room = await this.space(() => {
+      if (this.free() < this.limits.freeMargin + this.toCome() + expected) return false;
+      this.writing.add(p);
+      return true;
+    });
+    if (!room) return this.endWith(s, "upload_disk_full");
+    let fh: FileHandle | undefined;
+    let taken = false;
+    s.stop = new AbortController();
+    try {
+      try {
+        this.o.fault?.("write");
+        fh = await fs.promises.open(s.tmp, "r+");
+      } catch {
+        return s.ended ? this.endedAnswer(s) : this.endWith(s, "upload_failed");
+      }
+      const file = fh;
+      const hash = s.hash.copy();
+      const at = this.limits.pieceBytes * (i.seq - 1);
+      const sink: BodySink = {
+        keep: expected,
+        write: (chunk) =>
+          this.space(async () => {
+            await writeAll(file, chunk, at + p.written, this.o.writeAt);
+            hash.update(chunk);
+            p.written += chunk.length;
+          }),
+        end: () => file.sync(),
+        close: async () => {},
+      };
+      let got: ReceiveResult;
+      try {
+        got = await readBody(i.body, this.limits.pieceBytes, sink, s.stop.signal);
+      } catch {
+        // The disk refused it (a write, the fsync).
+        return s.ended ? this.endedAnswer(s) : this.endWith(s, "upload_failed");
+      }
+      const wrong = this.checkPiece(s, got, i.sha, expected);
+      if (wrong) return wrong;
+      // The volume once it is in, before any success answer: over the margin with what the other pieces still write.
+      const still = await this.space(() => this.free() >= this.limits.freeMargin + this.toCome(p));
+      if (s.ended) return this.endedAnswer(s);
+      if (!still) return this.endWith(s, "upload_disk_full");
+      // In only after its time — written meanwhile, never taken (Q3 A): the last wait (its write, the room) is behind it.
+      if (this.expired(s)) return this.endWith(s, "upload_expired");
+      taken = true;
+      s.hash = hash;
+      s.shas.push((got as { sha256: string }).sha256);
+      s.received += (got as { bytes: number }).bytes;
+      s.lastAt = this.now();
+      return { ok: true, status: 200, body: { received: s.received } };
+    } finally {
+      s.stop = undefined;
+      await this.space(async () => {
+        if (!taken && !s.ended && fh) await fh.truncate(s.received).catch(() => {});
+        this.writing.delete(p);
+      });
+      await fh?.close().catch(() => {});
+    }
+  }
+
+  /** A piece read whole: ended meanwhile (how), cut off, too large, not its length or not its hash. */
+  private checkPiece(
+    s: Session,
+    got: ReceiveResult,
+    sha: string,
+    expected: number,
+  ): BigOutcome<never> | "aborted" | undefined {
+    // Ended while it came in (cancelled, past its time, its conversation deleted): its receive was stopped.
+    if (s.ended) return this.endedAnswer(s);
+    if (got === "aborted") return "aborted";
+    if (got === "too_large") return this.endWith(s, "file_too_large");
+    if (got.bytes !== expected) return this.endWith(s, "upload_piece_size");
+    if (got.sha256 !== sha) return this.endWith(s, "upload_piece_hash");
+    return undefined;
   }
 
   /**
@@ -625,10 +711,14 @@ export class BigUploads {
   }
 
   /** Room for `hold` more bytes of unfinished uploads, and `size` of free space on top of the margin. */
-  private room(hold: number, size: number): boolean {
+  /**
+   * A new upload of `size` bytes fits: the declared sizes of the unfinished ones and its own within `totalBytes`
+   * (exactly that much is taken — spec ③), and the volume has its size over the margin.
+   */
+  private room(size: number): boolean {
     let held = 0;
-    for (const s of this.sessions.values()) held += s.bytes + this.limits.pieceBytes;
-    if (held + hold > this.limits.totalBytes) return false;
+    for (const s of this.sessions.values()) held += s.bytes;
+    if (held + size > this.limits.totalBytes) return false;
     return this.free() >= this.limits.freeMargin + size;
   }
 
@@ -636,27 +726,25 @@ export class BigUploads {
     return (this.o.freeBytes ?? volumeFree)(this.o.dataDir);
   }
 
-  /** Before a piece is received: free space over the margin for its real length and every piece being received. */
-  private pieceRoom(bytes: number): boolean {
-    return this.free() >= this.limits.freeMargin + this.reservedBytes + bytes;
+  /** What the pieces being received will still write (each: its length less what it wrote), but `except`. */
+  private toCome(except?: Piece): number {
+    let n = 0;
+    for (const p of this.writing) if (p !== except) n += p.expected - p.written;
+    return n;
   }
 
   /**
-   * After it was received (its bytes now on the volume, in its temporary file): free space over the margin for the
-   * other pieces still being received — its own write in place nets out once its temporary file goes.
+   * One step in the order every big piece's write and every room decision take (review 3): a chunk's write and its
+   * counting off its piece's room are one step, so no decision falls between bytes reaching the volume and their being
+   * counted.
    */
-  private pieceRoomAfter(bytes: number): boolean {
-    return this.free() >= this.limits.freeMargin + (this.reservedBytes - bytes);
-  }
-
-  /** Every byte of `buf` written at `at` — a write may write fewer than asked; one that writes none is a failure. */
-  private async writeAll(fh: FileHandle, buf: Buffer, at: number): Promise<void> {
-    let done = 0;
-    while (done < buf.length) {
-      const n = await this.writeAt(fh, buf, done, buf.length - done, at + done);
-      if (!(n > 0)) throw new Error("a piece's write made no progress");
-      done += n;
-    }
+  private space<T>(fn: () => T | Promise<T>): Promise<T> {
+    const run = this.spaceTurn.then(fn);
+    this.spaceTurn = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private inTurn<T>(s: Session, fn: () => Promise<T>): Promise<T> {
@@ -701,8 +789,14 @@ export class BigUploads {
     this.sessions.delete(key);
     this.remember(s.userId, key, how, s.conversationId);
     s.stop?.abort();
-    if (how !== "file_ok") fs.rmSync(s.tmp, { force: true });
-    this.o.store.releaseUpload(s.userId, s.uploadId);
+    try {
+      // A file that cannot be removed now goes with `uploads-tmp/` at the next start (24.2); the id is given back anyway.
+      if (how !== "file_ok") fs.rmSync(s.tmp, { force: true });
+    } catch {
+      // (above)
+    } finally {
+      this.o.store.releaseUpload(s.userId, s.uploadId);
+    }
     this.logEnd(s, how, s.createdAt);
     if (how === "upload_expired" && countExpired)
       logEvent(this.o.log, "info", "file.upload_expired", { count: 1 });

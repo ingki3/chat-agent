@@ -964,6 +964,8 @@ const MESSAGES: Record<string, string> = {
   upload_piece_size: "파일을 보내다 오류가 났어요. 다시 올려 주세요.",
   upload_piece_hash: "파일을 보내다 오류가 났어요. 다시 올려 주세요.",
   too_many_uploads: "큰 파일은 한 번에 3개까지 올릴 수 있어요. 앞의 올리기가 끝난 뒤 다시 해 주세요.",
+  too_many_recent_uploads:
+    "큰 파일 올리기를 짧은 시간에 너무 많이 시작했어요. 몇 시간 뒤에 다시 올려 주세요.",
   upload_disk_full: "서버 저장 공간이 모자라 올리지 못했어요. 관리자에게 알려 주세요.",
   upload_failed: "올리지 못했어요. 다시 올려 주세요.",
   too_many_files: TOO_MANY_FILES_TEXT,
