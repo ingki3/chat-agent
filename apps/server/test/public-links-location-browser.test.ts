@@ -1,59 +1,138 @@
 // @module-tag browser
 // Every test here carries the tag `browser` (#377): in CI they run in the tagged shard, which installs the Chrome
 // Headless Shell (the other shards filter the tag out; loading this file needs no browser).
-import { chromium, type Browser } from "@playwright/test";
+import { chromium, type Browser, type Page } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { countMapLinks } from "../src/public-links/check.js";
-import { HTML_LINKS, isGoogleMap, URL_ATTRIBUTES } from "./fixtures/map-link-inputs.js";
+import {
+  HTML_LINKS,
+  HTML_TEXT,
+  htmlDocuments,
+  SVG_ROWS,
+  svgDocuments,
+  URL_ATTRIBUTES,
+} from "./fixtures/map-link-inputs.js";
 
 /**
- * #362 C11 (round 4): the HTML rows' numbers as a browser's HTML parser reads the markup — each URL attribute's value
- * (character references decoded, as the parser gives it), resolved as an address the way the public page would. The check
- * (`countMapLinks(html, "html")`, public-links-location.test.ts) must give the same numbers. No network: the markup is
- * set as the page's content and nothing it names is loaded.
+ * #362 C11 (rounds 4–5): an HTML or SVG version's map links as a browser reads it — the page a visitor gets. An HTML
+ * version is parsed as its page is (scripting on: the served original runs its scripts, so a `noscript` is text); an
+ * SVG version as the XML it is served as (`image/svg+xml`), up to its first error. What the browser has:
+ * - every URL attribute of every element (a template's content too), resolved as an address on the page;
+ * - every text, CDATA and comment node, counted as the check counts a text (`countMapLinks(text)`) — except a text
+ *   inside a link that is that link's own address (one link, as the check counts it).
+ * The check (`countMapLinks(…, "html" | "svg")`) must give the same number for the pinned rows and for generated
+ * documents. No network: the markup is written into the page and nothing it names is loaded.
  */
-describe("an HTML version's map links as a browser reads them (#362 C11)", () => {
+const BROWSER_COUNT = `(names) => {
+  function isMap(v) {
+    try {
+      const u = new URL(v, "https://artifact.invalid/");
+      return u.host === "www.google.com" && (u.pathname === "/maps" || u.pathname.startsWith("/maps/"));
+    } catch (e) {
+      return false;
+    }
+  }
+  function own(t, a) {
+    if (!a) return false;
+    const h = a.getAttribute("href");
+    if (h === null) return false;
+    const x = t.trim(), y = h.trim();
+    return x === y || "http://" + x === y;
+  }
+  return (root) => {
+    let attrs = 0;
+    const texts = [];
+    const walk = (node) => {
+      const w = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_CDATA_SECTION);
+      for (let n = w.nextNode(); n; n = w.nextNode()) {
+        if (n.nodeType === 1) {
+          for (const name of names) {
+            const v = n.getAttribute(name);
+            if (v !== null && isMap(v)) attrs++;
+          }
+          if (n.content && n.localName === "template") walk(n.content);
+        } else if (n.nodeType === 8 || !own(n.data, n.parentElement && n.parentElement.closest("a"))) texts.push(n.data);
+      }
+    };
+    walk(root);
+    return { attrs, texts };
+  };
+}`;
+
+describe("an HTML or SVG version's map links as a browser reads them (#362 C11)", () => {
   let browser: Browser;
+  let page: Page;
   beforeAll(async () => {
     browser = await chromium.launch();
+    const context = await browser.newContext({ javaScriptEnabled: true, offline: true });
+    page = await context.newPage();
+    // Nothing is fetched: every request the markup would make is refused before it leaves (a data: page is no request).
+    await page.route("**/*", (route) =>
+      route.request().url().startsWith("data:") ? route.continue() : route.abort(),
+    );
   });
   afterAll(async () => {
     await browser?.close();
   });
 
-  it("every row of the HTML table: the browser's count is the table's — and the check's", async () => {
-    const context = await browser.newContext({ javaScriptEnabled: false, offline: true });
-    const page = await context.newPage();
-    // Nothing is fetched: every request the markup would make is refused before it leaves.
-    await page.route("**/*", (route) => route.abort());
-    const found: [string, number, number][] = [];
-    try {
-      for (const [html] of HTML_LINKS) {
-        await page.setContent(`<!doctype html><html><body>${html}</body></html>`, { waitUntil: "commit" });
-        const values = await page.evaluate((names) => {
-          const out: string[] = [];
-          for (const el of Array.from(document.querySelectorAll("*")))
-            for (const name of names) {
-              const v = el.getAttribute(name);
-              if (v === null) continue;
-              try {
-                // Resolved as on the public page (an https page of its own: a relative address stays there).
-                out.push(new URL(v, "https://artifact.invalid/").href);
-              } catch {
-                // not an address
-              }
-            }
-          return out;
-        }, URL_ATTRIBUTES);
-        found.push([html, values.filter((v) => isGoogleMap(v)).length, countMapLinks(html, "html")]);
+  /** Each HTML document parsed as a page is (a document written with scripting on): what the browser has. */
+  const htmlCounts = async (docs: readonly string[]) => {
+    await page.setContent("<!doctype html><title>t</title>", { waitUntil: "commit" });
+    const found = (await page.evaluate(`(() => {
+      const count = (${BROWSER_COUNT})(${JSON.stringify(URL_ATTRIBUTES)});
+      const docs = ${JSON.stringify(docs)};
+      const out = [];
+      for (const html of docs) {
+        document.open();
+        document.write(html);
+        document.close();
+        out.push(count(document));
       }
-      // Every row at once: the browser's count is the table's, and the check's is the browser's.
-      expect(found.map(([html, browserCount]) => [html, browserCount])).toEqual(
-        HTML_LINKS.map(([h, n]) => [h, n]),
-      );
-      expect(found.map(([html, , checked]) => [html, checked])).toEqual(HTML_LINKS.map(([h, n]) => [h, n]));
-    } finally {
-      await context.close();
+      return out;
+    })()`)) as { attrs: number; texts: string[] }[];
+    return found.map((f) => f.attrs + f.texts.reduce((n, t) => n + countMapLinks(t), 0));
+  };
+
+  /** Each SVG document opened as a page is (`image/svg+xml`): what the browser shows, up to its first error. */
+  const svgCounts = async (docs: readonly string[]) => {
+    const out: number[] = [];
+    for (const svg of docs) {
+      await page.goto(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
+      const f = (await page.evaluate(`(() => {
+        const count = (${BROWSER_COUNT})(${JSON.stringify(URL_ATTRIBUTES)});
+        // After an error the browser shows its message, then the document up to the error: that document only.
+        const root = document.getElementsByTagNameNS("http://www.w3.org/2000/svg", "svg")[0];
+        return root ? count(root) : { attrs: 0, texts: [] };
+      })()`)) as { attrs: number; texts: string[] };
+      out.push(f.attrs + f.texts.reduce((n, t) => n + countMapLinks(t), 0));
     }
+    return out;
+  };
+
+  it("every row of the HTML tables: the browser's count is the table's — and the check's", async () => {
+    const rows = [...HTML_LINKS, ...HTML_TEXT];
+    const browserCounts = await htmlCounts(rows.map(([h]) => h));
+    expect(rows.map(([h], k) => [h, browserCounts[k]])).toEqual(rows.map(([h, n]) => [h, n]));
+    expect(rows.map(([h]) => [h, countMapLinks(h, "html")])).toEqual(rows.map(([h, n]) => [h, n]));
+  });
+
+  it("600 generated HTML documents (raw text, foreign content, CDATA, comments, references): the check's count is the browser's", async () => {
+    const docs = htmlDocuments(600, 362);
+    expect(new Set(docs).size).toBeGreaterThan(590);
+    const browserCounts = await htmlCounts(docs);
+    const differ = docs
+      .map((html, k) => ({ html, browser: browserCounts[k], check: countMapLinks(html, "html") }))
+      .filter((d) => d.browser !== d.check);
+    expect(differ).toEqual([]);
+  });
+
+  it("every SVG row and 200 generated SVG documents, opened as served: the check's count is the browser's", async () => {
+    expect(await svgCounts(SVG_ROWS.map(([s]) => s))).toEqual(SVG_ROWS.map(([, n]) => n));
+    const docs = svgDocuments(200, 362);
+    const browserCounts = await svgCounts(docs);
+    const differ = docs
+      .map((svg, k) => ({ svg, browser: browserCounts[k], check: countMapLinks(svg, "svg") }))
+      .filter((d) => d.browser !== d.check);
+    expect(differ).toEqual([]);
   });
 });

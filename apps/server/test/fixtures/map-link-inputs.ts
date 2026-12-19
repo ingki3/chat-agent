@@ -83,6 +83,44 @@ export const MARKDOWN_LINKS: readonly (readonly [string, number])[] = [
   ["www.google.com/maps/place/x.", 1],
   ["www.google.com/maps*foo", 0],
   ["xwww.google.com/maps", 0],
+  // Round 5: footnotes — a definition that is called is on the page with its links; one never called is not.
+  [`위치[^1]\n\n[^1]: [지도](${G})`, 1],
+  [`위치[^1]\n\n[^1]:\n    [지도](${G})`, 1],
+  [`위치[^1] 또 [^1]\n\n[^1]: [지도](${G})`, 1],
+  [`[^1]\n\n[^1]: [지도](${G})`, 1],
+  [`[^1]: [지도](${G})`, 0],
+  [`위치[^2]\n\n[^1]: [지도](${G})`, 0],
+  // A destination as the renderer normalizes it: white space inside angle brackets is the destination's.
+  [`[지도](< ${G}>)`, 0],
+  [`[지도](<${G} >)`, 0],
+  // A bare address runs on into what follows it — a link's `[` too (read from the left: the address first).
+  [`${G}[참고](https://example.com)`, 0],
+  [`${G}![a](b)`, 0],
+  [`**${G}**[a](b)`, 0],
+  ["www.google.com/maps[참고](https://example.com)", 0],
+  [`[a](https://example.com)${G}`, 1],
+  // A table of one column: its delimiter row has a `:` or a `|` (`---` alone underlines a heading).
+  [`|위치|\n:---:\n|${G}|`, 1],
+  [`|위치|\n:-\n|${G}|`, 1],
+  [`위치\n:---:\n${G}|x`, 1],
+  [`|위치|\n---\n|${G}|`, 0],
+];
+
+/**
+ * #362 round 5: an SVG version is served as XML (`image/svg+xml`, artifacts/serve.ts) — read as an XML parser reads it:
+ * an element may close itself anywhere (no title text after it), CDATA is text, the internal DTD's entities are
+ * expanded, and nothing after the first error is on the page. Pinned to a browser's XML parser by the browser test.
+ */
+export const SVG_ROWS: readonly (readonly [string, number])[] = [
+  [
+    `<svg xmlns="http://www.w3.org/2000/svg"><title/><a href="&#104;ttps:&#47;&#47;&#119;ww.google.com/maps"/></svg>`,
+    1,
+  ],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><text><![CDATA[${G}]]></text></svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY m "${G}">]><svg xmlns="http://www.w3.org/2000/svg"><a href="&m;"/></svg>`, 1],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"/><a href="x&nbsp;"/><a href="${G}"/></svg>`, 1],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><script>&lt;a href="${G}"&gt;</script></svg>`, 1],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"><text>${G}</text></a></svg>`, 1],
 ];
 
 /** Markdown versions whose map address the page shows as text, not a link: counted where it ends at `/maps`. */
@@ -135,6 +173,15 @@ export const HTML_LINKS: readonly (readonly [string, number])[] = [
   [`<a href="https://example.com/?u=${G}">예시</a>`, 0], // another site's address
   [`<svg><a xlink:href="${G}"><text>지도</text></a></svg>`, 1],
   [`<a href="${G}" href="https://example.com/">지도</a>`, 1], // the first of two: the parser keeps it
+  // Round 5: a numeric reference of any length; in an SVG an element closes itself (no title text after it).
+  [`<a href="&#00000000104;ttps://www.google.com/maps">서울</a>`, 1],
+  [`<a href="&#x0000068;ttps://www.google.com/maps">서울</a>`, 1],
+  [`<a href="&#1114112;${G}">서울</a>`, 0],
+  [`<svg><title/><a href="&#104;ttps:&#47;&#47;&#119;ww.google.com/maps"><text>x</text></a></svg>`, 1],
+  // Left out by the parser: a form in a form, a frame outside a frameset.
+  [`<form><form action="${G}"></form></form>`, 0],
+  [`<frame src="${G}">`, 0],
+  [`<frameset><frame src="${G}"></frameset>`, 1],
 ];
 
 /** HTML versions whose map address is text on the page: counted where it ends at `/maps`, as in a Markdown text. */
@@ -198,21 +245,275 @@ const MARKDOWN_PIECES = [
   "**굵게**",
   "_기울임_",
   `[a [b](${G}) c](https://example.com)`,
+  // Round 5: the reviewer's reproductions and their neighbours — footnotes, destinations in angle brackets with white
+  // space, bare addresses running into links, one-column tables, and the marks on their own.
+  "[^1]",
+  `[^1]: [지도](${G})`,
+  "[^1]:",
+  `    [지도](${G})`,
+  `[^a]: ${G}`,
+  "[^a]",
+  `[지도](< ${G}>)`,
+  `[지도](<${G} >)`,
+  `${G}[참고](https://example.com)`,
+  `${G}![a](b)`,
+  `**${G}**[a](b)`,
+  "www.google.com/maps[참고](https://example.com)",
+  "|위치|",
+  ":---:",
+  ":-",
+  "|위치",
+  "[",
+  "]",
+  "(",
+  ")",
+  "![",
+  "<",
+  ">",
+  "\\",
+  "`",
+  "*",
+  "_",
+  "~",
+  "$",
+  "&amp;",
+  "&#41;",
+  // An e-mail address (GFM links one too), spelled out in pieces.
+  ["a", "b.co"].join("@"),
+  "http://",
+  "www.",
+  `${G}&amp;`,
+  "\t",
 ];
 
-/** `count` documents of the pieces above, the same ones for a seed (a small linear congruential generator). */
+/** A small 32-bit generator (mulberry32): the same numbers for a seed, from 0 (inclusive) to 1. */
+export function random(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * `count` documents of the pieces above, the same ones for a seed: 2–13 pieces each, joined by nothing (pieces that
+ * run into each other), a space, a line break or a blank line.
+ */
 export function markdownDocuments(count: number, seed: number): string[] {
-  let state = seed;
-  const next = () => (state = (state * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const next = random(seed);
   const out: string[] = [];
   for (let d = 0; d < count; d++) {
     let md = "";
-    for (let k = 2 + Math.floor(next() * 10); k > 0; k--) {
+    for (let k = 2 + Math.floor(next() * 12); k > 0; k--) {
       md += MARKDOWN_PIECES[Math.floor(next() * MARKDOWN_PIECES.length)];
       const gap = next();
-      md += gap < 0.45 ? " " : gap < 0.85 ? "\n" : "\n\n";
+      md += gap < 0.2 ? "" : gap < 0.55 ? " " : gap < 0.85 ? "\n" : "\n\n";
     }
     out.push(md);
+  }
+  return out;
+}
+
+// ---- round 5: generated markup for comparing the check with a browser's parser ----
+
+/** Address values as an attribute may write them: plain, spaced, referenced (any length, named), cut, other sites. */
+const URL_VALUES = [
+  G,
+  ` ${G} `,
+  `${G}/place/x`,
+  `${G}?q=1&amp;z=2`,
+  `${G}*`,
+  `${G})`,
+  `${G}&#41;`,
+  `${G}&sol;place`,
+  "&#104;ttps://www.google.com/maps",
+  "&#00000000104;ttps://www.google.com/maps",
+  "&#x68;ttps://www.google.com/maps",
+  "&#X0068ttps://www.google.com/maps",
+  "htt&Tab;ps://www.google.com/maps",
+  "https&colon;//www.google.com/maps",
+  "//www.google.com/maps",
+  "https://www.google.com/maps&period;json",
+  "https://example.com/",
+  `https://example.com/?u=${G}`,
+  "maps",
+];
+/** Texts as a page writes them: addresses, cut ones, references, marks that look like markup. */
+const TEXT_PIECES = [
+  G,
+  `(${G})`,
+  `${G}.`,
+  `${G}*foo`,
+  `${G}&#41;`,
+  `${G}&#41;foo`,
+  `${G}&amp;x`,
+  "www.google.com/maps",
+  "글",
+  "&amp;",
+  "&lt;a href=&quot;x&quot;&gt;",
+  " ",
+  "\n",
+];
+const pick = <T>(next: () => number, xs: readonly T[]): T => xs[Math.floor(next() * xs.length)]!;
+const quoted = (next: () => number, v: string) => {
+  const q = pick(next, ['"', "'", ""]);
+  // An unquoted value ends at white space or `>`: written so only where it has neither.
+  return q === "" && /[\s"'=<>`]/.test(v) ? `"${v}"` : `${q}${v}${q}`;
+};
+
+/**
+ * `count` HTML documents, the same ones for a seed: text, elements with address attributes (quoted every way, written
+ * with references), elements whose content is raw text or escaped text, SVG and MathML (with their HTML integration
+ * points and self-closed elements), CDATA, comments of every form, templates and noscript. Elements are opened and
+ * closed in order (the parser's repairs of misnested markup are pinned as rows — `HTML_LINKS`).
+ */
+export function htmlDocuments(count: number, seed: number): string[] {
+  const next = random(seed);
+  const url = () => quoted(next, pick(next, URL_VALUES));
+  const text = () => pick(next, TEXT_PIECES);
+  const raw = () =>
+    pick(next, [
+      `<a href="${G}">x</a>`,
+      G,
+      `${G}*`,
+      "</notit>",
+      "<!--",
+      "-->",
+      "<script>",
+      "</script >",
+      "&amp;",
+      `${G}&#41;`,
+      "x",
+    ]);
+  const nodes = (depth: number, inA: boolean, foreign: boolean): string => {
+    let out = "";
+    for (let k = depth ? Math.floor(next() * 4) : 3 + Math.floor(next() * 8); k > 0; k--)
+      out += node(depth, inA, foreign);
+    return out;
+  };
+  const node = (depth: number, inA: boolean, foreign: boolean): string => {
+    const r = next();
+    if (r < 0.3 || depth > 3) return text();
+    if (foreign) {
+      if (r < 0.45)
+        return `<a ${pick(next, ["href", "xlink:href"])}=${url()}>${nodes(depth + 1, true, true)}</a>`;
+      if (r < 0.5) return pick(next, ["<title/>", "<style/>", "<script/>", "<desc/>"]);
+      if (r < 0.6) {
+        const tag = pick(next, ["title", "desc"]);
+        return `<${tag}>${nodes(depth + 1, inA, false)}</${tag}>`;
+      }
+      if (r < 0.65) return `<foreignObject>${nodes(depth + 1, inA, false)}</foreignObject>`;
+      if (r < 0.75) return `<![CDATA[${raw()}${text()}]]>`;
+      if (r < 0.85) {
+        const tag = pick(next, ["style", "script"]);
+        return `<${tag}>${raw()}${raw()}</${tag}>`;
+      }
+      return `<g>${nodes(depth + 1, inA, true)}</g>`;
+    }
+    if (r < 0.42 && !inA) return `<a href=${url()}>${nodes(depth + 1, true, false)}</a>`;
+    if (r < 0.5) {
+      const [tag, attr] = pick(next, [
+        ["img", "src"],
+        ["video", "poster"],
+        ["object", "data"],
+        ["blockquote", "cite"],
+        ["q", "cite"],
+        ["img", "alt"],
+        ["span", "title"],
+        ["embed", "src"],
+        ["source", "src"],
+        ["iframe", "src"],
+      ] as const);
+      // An iframe's content is raw text.
+      if (tag === "iframe") return `<iframe src=${url()}>${raw()}</iframe>`;
+      return tag === "img" || tag === "embed" || tag === "source"
+        ? `<${tag} ${attr}=${url()}>`
+        : `<${tag} ${attr}=${url()}>${nodes(depth + 1, inA, false)}</${tag}>`;
+    }
+    if (r < 0.55) return `<form action=${url()}><button formaction=${url()}>x</button></form>`;
+    if (r < 0.65) {
+      const tag = pick(next, [
+        "title",
+        "textarea",
+        "style",
+        "script",
+        "noscript",
+        "xmp",
+        "noembed",
+        "noframes",
+      ]);
+      return `<${tag}>${raw()}${raw()}${raw()}</${tag}>`;
+    }
+    if (r < 0.75)
+      return pick(next, [
+        `<!-- ${text()} -->`,
+        "<!---->",
+        "<!-->",
+        "<!--->",
+        `<!-- a --!> ${text()}`,
+        `<!x ${text()}>`,
+        `<?x ${text()}>`,
+        `</ ${text()}>`,
+        `<![CDATA[${text()}]]>`,
+      ]);
+    if (r < 0.85) return `<svg>${nodes(depth + 1, inA, true)}</svg>`;
+    if (r < 0.9) return `<math><mtext>${nodes(depth + 1, inA, false)}</mtext><mi>${text()}</mi></math>`;
+    if (r < 0.95) return `<template>${nodes(depth + 1, inA, false)}</template>`;
+    return `<div>${nodes(depth + 1, inA, false)}</div>`;
+  };
+  const out: string[] = [];
+  for (let d = 0; d < count; d++) out.push(nodes(0, false, false));
+  return out;
+}
+
+/**
+ * `count` SVG documents (well-formed XML, as an SVG version is served — `image/svg+xml`), the same ones for a seed:
+ * links by `href` and `xlink:href` (written with XML's references), pictures, text, CDATA, comments, scripts, and
+ * XHTML in a foreign object; some with an internal DTD whose entity holds the address.
+ */
+export function svgDocuments(count: number, seed: number): string[] {
+  const next = random(seed);
+  const value = () =>
+    pick(next, [
+      G,
+      ` ${G} `,
+      `${G}/place/x`,
+      `${G}*`,
+      "&#104;ttps://www.google.com/maps",
+      "&#x68;ttps://www.google.com/maps",
+      `${G}?a=1&amp;b=2`,
+      "//www.google.com/maps",
+      "https://example.com/",
+      "&m;",
+    ]);
+  const text = () => pick(next, [G, `(${G})`, `${G}*foo`, "&lt;a href=&quot;x&quot;&gt;", "글", "&m;", " "]);
+  const nodes = (depth: number): string => {
+    let out = "";
+    for (let k = depth ? Math.floor(next() * 3) : 2 + Math.floor(next() * 6); k > 0; k--) {
+      const r = next();
+      if (r < 0.25 || depth > 2) out += text();
+      else if (r < 0.45)
+        out += `<a ${pick(next, ["href", "xlink:href"])}="${value()}">${nodes(depth + 1)}</a>`;
+      else if (r < 0.55) out += `<${pick(next, ["image", "use"])} href="${value()}"/>`;
+      else if (r < 0.62) out += pick(next, ["<title/>", "<desc/>", `<title>${text()}</title>`]);
+      else if (r < 0.7) out += `<text>${text()}</text>`;
+      else if (r < 0.77) out += `<![CDATA[<a href="${G}">${G}]]>`;
+      else if (r < 0.84) out += `<!-- ${text()} -->`;
+      else if (r < 0.9) out += `<script>${text()}</script>`;
+      else
+        out += `<foreignObject><div xmlns="http://www.w3.org/1999/xhtml"><a href="${value()}">${text()}</a></div></foreignObject>`;
+    }
+    return out;
+  };
+  const out: string[] = [];
+  for (let d = 0; d < count; d++) {
+    const dtd = next() < 0.2 ? `<!DOCTYPE svg [<!ENTITY m "${G}">]>` : `<!DOCTYPE svg [<!ENTITY m "글">]>`;
+    out.push(
+      `${dtd}<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">${nodes(0)}</svg>`,
+    );
   }
   return out;
 }

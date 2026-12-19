@@ -8,7 +8,9 @@ import {
   MARKDOWN_TEXT,
   markdownDocuments,
   G,
+  SVG_ROWS,
 } from "./fixtures/map-link-inputs.js";
+import { expectLinear } from "./helpers/linear.js";
 import {
   checkVersion,
   countAddresses,
@@ -96,6 +98,12 @@ describe("a Markdown version: Google's /maps as the server's renderer links it (
     expect(countMapLinks(markdown, "markdown")).toBe(n);
   });
 
+  it("the generated documents are as many different documents as asked for (round 5: the old generator repeated itself)", () => {
+    const docs = markdownDocuments(1500, 362);
+    expect(new Set(docs).size).toBe(1500);
+    expect(new Set(markdownDocuments(5000, 7)).size).toBeGreaterThan(4990);
+  });
+
   it("1,500 documents made of the pieces people write: the same count as the renderer's page of each", () => {
     // The renderer's page read as a browser's parser reads it (`countMapLinks(…, "html")`, pinned by the HTML table
     // to a real browser): its links and the addresses its text shows.
@@ -120,12 +128,60 @@ describe("an HTML version: Google's /maps as a browser reads its markup (#362 ro
   });
 });
 
+describe("an SVG version: read as XML, as it is served (#362 round 5)", () => {
+  it.each(SVG_ROWS)("%s → %d", (svg, n) => {
+    expect(countMapLinks(svg, "svg")).toBe(n);
+    expect(checkVersion({ version: 1, title: "t", kind: "svg", content: svg }).mapLinks ?? 0).toBe(n);
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
     expect(countMapLinks(`const u = '${G}';`)).toBe(1);
     expect(countMapLinks(`{"url":"${G})x"}`)).toBe(0);
   });
+});
+
+/**
+ * #362 round 5: time in proportion to the version's size — the growth, not only one size (the reviewer's input: one
+ * reference with a long destination used again and again took 25·52·151·508·1,908 ms at 32·64·128·256·512 KiB).
+ * Each family from 32 KiB to 256 KiB (8×), the exponent over four sizes when that ratio is high (`expectLinear`).
+ */
+describe("in time linear in the version's size: the growth (#362 round 5)", () => {
+  const KB = 1024;
+  const fill = (unit: string, size: number) => unit.repeat(Math.max(1, Math.floor(size / unit.length)));
+  const families: Record<string, (size: number) => string> = {
+    sharedReference: (size) => `[r]: ${G}/${"a".repeat(size / 2)}\n\n${fill("[x][r] ", size / 2)}`,
+    sharedReferenceAngle: (size) => `[r]: <${G}/${"a".repeat(size / 2)}>\n\n${fill("[r] ", size / 2)}`,
+    footnoteCalls: (size) => `${fill("[^1] ", size / 2)}\n\n[^1]: [지도](${G})`,
+    footnoteDefinitions: (size) => fill(`[^a]: x\n    [지도](${G})\n`, size),
+    literalRuns: (size) => fill(`${G}[a](b)`, size),
+    unclosedLabels: (size) => fill(`[a ${G} `, size),
+    angleDestinations: (size) => fill(`[x](< ${G}>)`, size),
+    oneColumnTables: (size) => fill(`|위치|\n:---:\n|${G}|\n\n`, size),
+    brackets: (size) => fill("[", size),
+    parens: (size) => fill("[a](b", size),
+    numericReferences: (size) => fill(`<a href="&#${"0".repeat(64)}104;ttps://www.google.com/maps">`, size),
+    foreign: (size) => fill(`<svg><title/><a href="${G}"></a></svg>`, size),
+    unclosedForeign: (size) => fill("<svg><math><title>", size),
+    cdata: (size) => fill(`<svg><![CDATA[${G}`, size),
+    comments: (size) => fill("<!--", size),
+    scripts: (size) => fill("<script><!--<script>", size),
+    entities: (size) => `<!DOCTYPE svg [<!ENTITY m "${G}">]><svg>${fill('<a href="&m;"/>', size)}</svg>`,
+  };
+  for (const kind of ["markdown", "html", "svg", "text"] as const)
+    it(`${kind}: every family grows in proportion to the size`, { timeout: 60_000 }, () => {
+      for (const [name, make] of Object.entries(families))
+        expectLinear(
+          make,
+          (content) => checkVersion({ version: 1, title: "t", kind, content }),
+          32 * KB,
+          256 * KB,
+          `${kind} ${name}`,
+          1500,
+        );
+    });
 });
 
 describe("addresses: road names with a building number, lots with a hyphenated number or 번지", () => {

@@ -669,6 +669,177 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     },
   );
 
+  /**
+   * #362 round 5 (C15, the reviewer's reproductions): an update event is a unit only where one is really there to be
+   * replayed — a fork's copy has no run of its own, and a run's events expire an hour after it ended (the stream then
+   * answers 410) and are purged. A value at the event's boundary leaves such a list as it is: a list is replaced only
+   * by a value in a unit it is really in. And an answer is judged as it ends: a value registered before it was written
+   * gives what one registered after it gives — the interim form (the list last in the array) is not the answer.
+   */
+  const EVENT_ONLY = UNITS.filter((u) => (u.at as readonly string[]).join() === "event");
+  type Family = Awaited<ReturnType<typeof createFamily>>;
+  /** The share's fork: the copy's conversation and its answer — a copy, with no run. */
+  const forkedCopy = async (app: App, db: Db, f: Family, shareId: string) => {
+    const fork = await app.inject({
+      method: "POST",
+      url: `/api/shares/${shareId}/fork`,
+      headers: headers(f.cookies.shared),
+      payload: {},
+    });
+    expect(fork.statusCode, fork.body).toBe(201);
+    const copyId = (fork.json() as { conversation: { id: string } }).conversation.id;
+    const answer = app
+      .conversations!.messages(copyId, { limit: 100 })
+      .filter((m) => m.role === "assistant")
+      .at(-1)!;
+    expect(
+      db.$client.prepare("select count(*) as n from runs where assistant_message_id = ?").get(answer.id),
+    ).toEqual({ n: 0 });
+    return { copyId, answerId: answer.id };
+  };
+  /** The run ended two hours ago (its events expired); `purge`: and they were purged. */
+  const expire = (app: App, db: Db, runId: string, purge: boolean) => {
+    db.$client.prepare("update runs set ended_at = ? where id = ?").run(Date.now() - 2 * 3600_000, runId);
+    if (purge) expect(app.runs!.purgeEvents()).toBeGreaterThan(0);
+  };
+  const replayStatus = async (app: App, cookie: string, runId: string) =>
+    (
+      await app.inject({
+        method: "GET",
+        url: `/api/runs/${runId}/events`,
+        headers: { host: "localhost:3000", cookie },
+      })
+    ).statusCode;
+
+  describe.each(EVENT_ONLY)("C15 round 5: a value at $what, and no such event", ({ value }) => {
+    it("a fork's copy (no run): right after, the copy's list stays the table — the original's is the [숨김] part", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 600_000 });
+      const { app, f, db } = t;
+      const { c, shareId, list } = await unitAnswer(t);
+      const { copyId } = await forkedCopy(app, db, f, shareId);
+      knownSecrets.add(value);
+      expect(tables((await readBack(app, f.cookies.shared, copyId)).parts)).toEqual([list]);
+      expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual({ type: "text", text: REDACTED });
+    });
+
+    it("a fork's copy (no run): after the background rescrub, the copy is stored as it was", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 0 });
+      const { app, f, db } = t;
+      const { shareId, list } = await unitAnswer(t);
+      const { copyId, answerId } = await forkedCopy(app, db, f, shareId);
+      await app.storedRescrub!.idle();
+      const before = app.conversations!.messageById(answerId)!.parts;
+      knownSecrets.add(value);
+      await app.storedRescrub!.idle();
+      expect(app.conversations!.messageById(answerId)!.parts).toEqual(before);
+      expect(tables((await readBack(app, f.cookies.shared, copyId)).parts)).toEqual([list]);
+    });
+
+    it.each([{ purged: true }, { purged: false }])(
+      "events expired (purged: $purged): right after, the list stays the table — the stream answers 410",
+      async ({ purged }) => {
+        const t = await start({ run: later, rescrubDelayMs: 600_000 });
+        const { app, f, db } = t;
+        const { c, a, shareId, list } = await unitAnswer(t);
+        expire(app, db, a.run.id, purged);
+        knownSecrets.add(value);
+        expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual(list);
+        await expectShared(app, f.cookies.shared, shareId, list, value);
+        expect(await replayStatus(app, f.cookies.owner, a.run.id)).toBe(410);
+      },
+    );
+
+    it.each([{ purged: true }, { purged: false }])(
+      "events expired (purged: $purged): after the background rescrub, the message as it was; no stored event deleted or holding the value",
+      async ({ purged }) => {
+        const t = await start({ run: later, rescrubDelayMs: 0 });
+        const { app, f, db } = t;
+        const { c, a, list } = await unitAnswer(t);
+        expire(app, db, a.run.id, purged);
+        await app.storedRescrub!.idle();
+        const message = app.conversations!.messageById(a.run.assistantMessageId)!.parts;
+        const before = storedEvents(db, a.run.id);
+        expect(before.length > 0).toBe(!purged);
+        knownSecrets.add(value);
+        await app.storedRescrub!.idle();
+        expect(app.conversations!.messageById(a.run.assistantMessageId)!.parts).toEqual(message);
+        const after = storedEvents(db, a.run.id);
+        expect(after).toHaveLength(before.length);
+        expect(after.join("")).not.toContain(value);
+        expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual(list);
+      },
+    );
+  });
+
+  describe.each(VIRTUAL)("C15 round 5: $what, registered before the answer", ({ value }) => {
+    it("the finished answer is what one registered after it is: the table — read, replayed to `done`, stored, and in every stored update", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 600_000 });
+      const { app, f, db } = t;
+      knownSecrets.add(value);
+      const c = app.conversations!.create(f.users.owner.id);
+      const a = await ask(app, f.cookies.owner, c.id, "/places 나중");
+      const read = await readBack(app, f.cookies.owner, c.id);
+      const [list] = tables(read.parts);
+      expect(list).toBeDefined();
+      expect(read.parts[3]).toEqual(list);
+      expect(
+        publicParts(app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[])[3],
+      ).toEqual(list);
+      const replay = await replayed(app, f.cookies.owner, a.run.id);
+      expect(replay.events).toHaveLength(storedEvents(db, a.run.id).length);
+      expect(replay.events.at(-1)).toMatchObject({ type: "done", status: "complete" });
+      const updates = replay.events.filter((e) => e.type === "part_update");
+      expect(updates.length).toBeGreaterThan(0);
+      for (const u of updates) expect(u).toMatchObject({ partIndex: 3, part: list });
+      const stored = storedEvents(db, a.run.id)
+        .map((d) => JSON.parse(d) as StreamEvent)
+        .filter((e) => e.type === "part_update");
+      for (const u of stored) expect(u).toMatchObject({ partIndex: 3, part: list });
+    });
+  });
+
+  describe.each(UNITS)("C15 round 5: $what, registered before the answer", ({ value }) => {
+    it("the finished answer is what one registered after it is: the [숨김] part — read, replayed to `done`, stored", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 600_000 });
+      const { app, f, db } = t;
+      knownSecrets.add(value);
+      const c = app.conversations!.create(f.users.owner.id);
+      const a = await ask(app, f.cookies.owner, c.id, "/places 나중");
+      expect(tables((await readBack(app, f.cookies.owner, c.id)).parts)).toEqual([]);
+      expect(
+        publicParts(app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[])[3],
+      ).toEqual({
+        type: "text",
+        text: REDACTED,
+      });
+      const replay = await replayed(app, f.cookies.owner, a.run.id);
+      expect(replay.events).toHaveLength(storedEvents(db, a.run.id).length);
+      expect(replay.events.at(-1)).toMatchObject({ type: "done", status: "complete" });
+      expect([replay.body, ...storedEvents(db, a.run.id)].join("")).not.toContain(value);
+    });
+  });
+
+  it.each(UNITS.map((u) => ({ what: u.what, value: u.value })))(
+    "C15 round 5: a restart's partial answer with a value at $what — the run's stored update is the message's part too",
+    async ({ value }) => {
+      const { app, f, db } = await start({ run: later, rescrubDelayMs: 600_000 });
+      const c = app.conversations!.create(f.users.owner.id);
+      const a = await laterAnswer(app, f.cookies.owner, c.id, LIST_END);
+      db.$client.prepare("update runs set status = 'running', ended_at = null where id = ?").run(a.run.id);
+      const before = storedEvents(db, a.run.id);
+      knownSecrets.add(value);
+      const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+      expect(manager.recover()).toBe(1);
+      const after = storedEvents(db, a.run.id);
+      expect(after.length).toBeGreaterThanOrEqual(before.length);
+      expect(after.map((d) => JSON.parse(d) as StreamEvent).filter((e) => e.type === "part_update")).toEqual([
+        expect.objectContaining({ partIndex: 3, part: { type: "text", text: REDACTED } }),
+      ]);
+      expect(after.join("")).not.toContain(value);
+      expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual({ type: "text", text: REDACTED });
+    },
+  );
+
   it("C15 round 3: a restart's partial answer is saved again with its place list as it is read — never a coordinate turned into text", async () => {
     const { app, f, db } = await start({ run: later, rescrubDelayMs: 600_000 });
     const c = app.conversations!.create(f.users.owner.id);
