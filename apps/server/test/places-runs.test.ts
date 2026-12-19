@@ -35,6 +35,7 @@ import { createTestDb } from "../src/db/client.js";
 import { PLACES_HIDDEN, sandboxedSkillRunner, type SkillRunner } from "../src/mcp/service.js";
 import type { RunIsolatedOptions, RunResult } from "../src/isolation/sandbox.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
+import { RunManager } from "../src/runtime/runs.js";
 import { FakeRuntime, defaultScript, type FakeScript } from "../src/runtime/fake.js";
 import { fixturePlaceOutput, fixturePlacesSkill } from "../src/runtime/fake-places.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -48,6 +49,7 @@ import { createFamily } from "./helpers/permission-matrix.js";
  */
 
 type App = Awaited<ReturnType<typeof buildApp>>;
+type Db = ReturnType<typeof createTestDb>;
 const closers: (() => Promise<unknown> | unknown)[] = [];
 afterEach(async () => {
   while (closers.length) await closers.pop()!();
@@ -284,6 +286,42 @@ describe("a place search's list in the answer (#362)", () => {
   });
 });
 
+/** The answer's messages as the API answers them (200), read with the schema a page reads them with. */
+const readBack = async (app: App, cookie: string, conversationId: string) => {
+  const res = await app.inject({
+    method: "GET",
+    url: `/api/conversations/${conversationId}/messages`,
+    headers: { host: "localhost:3000", cookie },
+  });
+  expect(res.statusCode, res.body).toBe(200);
+  const items = z.object({ items: z.array(Message) }).parse(res.json()).items;
+  return { parts: items.at(-1)!.parts, body: res.body };
+};
+/**
+ * The ended run's stream as a page replays it over HTTP (`GET /api/runs/:id/events`), read with the stream's schema:
+ * every event, in order — a frame the server would not send ends the stream early (`secrets.payload_blocked`).
+ */
+const replayed = async (app: App, cookie: string, runId: string) => {
+  const res = await app.inject({
+    method: "GET",
+    url: `/api/runs/${runId}/events`,
+    headers: { host: "localhost:3000", cookie },
+  });
+  expect(res.statusCode).toBe(200);
+  const events = res.body.split("\n\n").flatMap((frame) => {
+    const data = frame.split("\n").find((l) => l.startsWith("data: "));
+    return data ? [StreamEvent.parse(JSON.parse(data.slice("data: ".length)))] : [];
+  });
+  return { events, body: res.body };
+};
+/** The run's events as stored, in order. */
+const storedEvents = (db: Db, runId: string) =>
+  (
+    db.$client.prepare("select data from run_events where run_id = ? order by seq").all(runId) as {
+      data: string;
+    }[]
+  ).map((r) => r.data);
+
 describe("masking (#362 C15): a known secret in a place's text, its link, its coordinates", () => {
   const SECRET = "synthPlaceSecret9Kq2Wx";
   const NUMBER = "126.9707123";
@@ -318,8 +356,8 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     },
   });
   afterEach(() => {
-    knownSecrets.remove(SECRET);
-    knownSecrets.remove(NUMBER);
+    for (const v of [SECRET, NUMBER, "37.5546800", `"lng":${NUMBER},"url"`, "synthFarSecret7Qw3Zp"])
+      knownSecrets.remove(v);
   });
 
   it("stored and streamed: text cells masked, a masked link is no link, the table stays", async () => {
@@ -339,68 +377,121 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     expect(isPlaceMapUrl(list!.map!.places[1]!.url)).toBe(true);
   });
 
-  /** The answer's messages as the API answers them, read with the schema a page reads them with. */
-  const readBack = async (app: App, cookie: string, conversationId: string) => {
-    const res = await app.inject({
-      method: "GET",
-      url: `/api/conversations/${conversationId}/messages`,
-      headers: { host: "localhost:3000", cookie },
-    });
-    expect(res.statusCode).toBe(200);
-    const items = z.object({ items: z.array(Message) }).parse(res.json()).items;
-    return items.at(-1)!.parts;
+  /**
+   * #362 round 3 (C15): a value registered after the answer was stored, the run's first place at 37.55468 and the
+   * given `NUMBER` — its link `…query=37.5546800%2C126.9707123`. Wherever it is read the list is what storage keeps
+   * (`placePartAsStored`, the one function): the coordinate as the runner gave it (round 2); the link's 7-decimal form
+   * of the other coordinate, which the stored rules mask at the end of the number's shorter text too; part of the
+   * place's JSON text, held by no value — found only when the part's JSON text is checked.
+   */
+  const LAT = 37.55468;
+  const LATER = [
+    { what: "a coordinate as the runner gave it", value: NUMBER },
+    { what: "a coordinate as its link writes it (7 decimals)", value: "37.5546800" },
+    { what: "part of the place's JSON text, in no value", value: `"lng":${NUMBER},"url"` },
+  ];
+  const later: SkillRunner = async () => ({
+    ok: true,
+    output: {
+      ok: true,
+      places: [
+        {
+          name: "합성 가게",
+          category: "카페",
+          address: "주소 1",
+          roadAddress: "",
+          lat: LAT,
+          lng: Number(NUMBER),
+        },
+        {
+          name: "합성 서점",
+          category: "서점",
+          address: "주소 2",
+          roadAddress: "",
+          lat: 37.5512,
+          lng: 126.9688,
+        },
+      ],
+    },
+  });
+  /** The answer, its place list stored as a table holding `value` in its JSON text. */
+  const laterAnswer = async (app: App, cookie: string, conversationId: string, value: string) => {
+    const a = await ask(app, cookie, conversationId, "/places 나중");
+    const [list] = tables(a.parts);
+    expect(list!.map!.places[0]!.url).toBe(
+      `https://www.google.com/maps/search/?api=1&query=37.5546800%2C${NUMBER}`,
+    );
+    expect(JSON.stringify(list)).toContain(value);
+    return a;
   };
-  /** The run's place-list update as a replay gives it, read with the stream's schema. */
-  const replayedUpdate = (app: App, runId: string) => {
-    const events = app.runs!.eventsAfter(runId, -1).map((e) => StreamEvent.parse(e.data));
-    const updates = events.filter((e) => e.type === "part_update");
-    expect(updates).toHaveLength(1);
-    return updates[0]!;
+  /** The `[숨김]` part where the list was: in the message, and in the replay's one update — the whole stream, to `done`. */
+  const expectHiddenEverywhere = async (
+    t: { app: App; db: Db },
+    cookie: string,
+    conversationId: string,
+    runId: string,
+    value: string,
+  ) => {
+    const { app, db } = t;
+    const read = await readBack(app, cookie, conversationId);
+    expect(tables(read.parts)).toEqual([]);
+    const at = read.parts.findIndex((p) => p.type === "text" && p.text === REDACTED);
+    expect(at).toBeGreaterThan(-1);
+    const replay = await replayed(app, cookie, runId);
+    expect(replay.events).toHaveLength(storedEvents(db, runId).length);
+    expect(replay.events.at(-1)).toMatchObject({ type: "done", status: "complete" });
+    expect(replay.events.filter((e) => e.type === "part_update")).toEqual([
+      expect.objectContaining({ partIndex: at, part: { type: "text", text: REDACTED } }),
+    ]);
+    expect(read.body).not.toContain(value);
+    expect(replay.body).not.toContain(value);
   };
 
-  it("C15 round 2: a coordinate's secret registered after the answer was stored — message and replay give the same [숨김] part before the rescrub", async () => {
-    const { app, f } = await start({ run: withSecret, rescrubDelayMs: 600_000 });
-    const c = app.conversations!.create(f.users.owner.id);
-    const a = await ask(app, f.cookies.owner, c.id, "/places 나중");
-    expect(tables(a.parts)).toHaveLength(1);
-    // Registered now; the background rescrub has not run (it waits 10 minutes here).
-    knownSecrets.add(NUMBER);
-    const parts = await readBack(app, f.cookies.owner, c.id);
-    expect(tables(parts)).toEqual([]);
-    const at = parts.findIndex((p) => p.type === "text" && p.text === REDACTED);
-    expect(at).toBeGreaterThan(-1);
-    const update = replayedUpdate(app, a.run.id);
-    expect(update).toMatchObject({ partIndex: at, part: { type: "text", text: REDACTED } });
-    expect(JSON.stringify([parts, app.runs!.eventsAfter(a.run.id, -1)])).not.toContain(NUMBER);
+  describe.each(LATER)("C15 round 3: $what, registered after the answer was stored", ({ value }) => {
+    it("right after (no rescrub yet): the messages API answers 200 and the stream replays whole over HTTP — both the [숨김] part", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 600_000 });
+      const { app, f } = t;
+      const c = app.conversations!.create(f.users.owner.id);
+      const a = await laterAnswer(app, f.cookies.owner, c.id, value);
+      // Registered now; the background rescrub has not run (it waits 10 minutes here).
+      knownSecrets.add(value);
+      await expectHiddenEverywhere(t, f.cookies.owner, c.id, a.run.id, value);
+    });
+
+    it("after the background rescrub: the stored message and the stored update are that part, no event deleted — read and replayed the same", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 0 });
+      const { app, f, db } = t;
+      const c = app.conversations!.create(f.users.owner.id);
+      const a = await laterAnswer(app, f.cookies.owner, c.id, value);
+      const before = storedEvents(db, a.run.id);
+      knownSecrets.add(value);
+      await app.storedRescrub!.idle();
+      const stored = app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[];
+      expect(tables(stored)).toEqual([]);
+      expect(JSON.stringify(stored)).not.toContain(value);
+      const after = storedEvents(db, a.run.id);
+      expect(after).toHaveLength(before.length);
+      expect(after.join("")).not.toContain(value);
+      expect(after.map((d) => JSON.parse(d) as StreamEvent).filter((e) => e.type === "part_update")).toEqual([
+        expect.objectContaining({ part: { type: "text", text: REDACTED } }),
+      ]);
+      await expectHiddenEverywhere(t, f.cookies.owner, c.id, a.run.id, value);
+    });
   });
 
-  it("C15 round 2: … and after the background rescrub — the stored message and the stored update hold that same part, nothing deleted", async () => {
-    const { app, f, db } = await start({ run: withSecret, rescrubDelayMs: 0 });
+  it("C15 round 3: a restart's partial answer is saved again with its place list as it is read — never a coordinate turned into text", async () => {
+    const { app, f, db } = await start({ run: later, rescrubDelayMs: 600_000 });
     const c = app.conversations!.create(f.users.owner.id);
-    const a = await ask(app, f.cookies.owner, c.id, "/places 나중");
-    const eventsBefore = app.runs!.eventsAfter(a.run.id, -1).length;
+    const a = await laterAnswer(app, f.cookies.owner, c.id, NUMBER);
+    // The process died mid-run (as stored), and the coordinate became a known secret meanwhile.
+    db.$client.prepare("update runs set status = 'running', ended_at = null where id = ?").run(a.run.id);
     knownSecrets.add(NUMBER);
-    await app.storedRescrub!.idle();
-    // As stored now: the message's place is the [숨김] part, and the run still has its update — holding that part.
+    const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+    expect(manager.recover()).toBe(1);
     const stored = app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[];
     expect(tables(stored)).toEqual([]);
+    expect(stored).toContainEqual({ type: "text", text: REDACTED });
     expect(JSON.stringify(stored)).not.toContain(NUMBER);
-    const raw = db.$client
-      .prepare("select data from run_events where run_id = ? order by seq")
-      .all(a.run.id) as { data: string }[];
-    expect(raw).toHaveLength(eventsBefore);
-    expect(raw.map((r) => r.data).join("")).not.toContain(NUMBER);
-    const storedUpdate = raw
-      .map((r) => JSON.parse(r.data) as StreamEvent)
-      .find((e) => e.type === "part_update");
-    expect(storedUpdate).toMatchObject({ part: { type: "text", text: REDACTED } });
-    // Read and replayed: the same part, where the message has it.
-    const parts = await readBack(app, f.cookies.owner, c.id);
-    const at = parts.findIndex((p) => p.type === "text" && p.text === REDACTED);
-    expect(replayedUpdate(app, a.run.id)).toMatchObject({
-      partIndex: at,
-      part: { type: "text", text: REDACTED },
-    });
   });
 
   it("read again after a later secret: masked the same way", async () => {
@@ -458,7 +549,7 @@ const REAL_SKILL: BundledSkill = {
   entry: "/fixture/map-places-skill/scripts/map_places.py",
 };
 
-async function startReal(stdout: (query: string) => string) {
+async function startReal(stdout: (query: string) => string, o: { rescrubDelayMs?: number } = {}) {
   const log: string[] = [];
   const stream = new Writable({
     write(chunk, _enc, cb) {
@@ -480,6 +571,7 @@ async function startReal(stdout: (query: string) => string) {
     logStream: stream,
     runtimes: fake(),
     runs: { flushMs: 0, interruptGraceMs: 200 },
+    ...(o.rescrubDelayMs === undefined ? {} : { rescrub: { delayMs: o.rescrubDelayMs } }),
     mcp: {
       skills: [SELFTEST_SKILL, REAL_SKILL],
       python: PYTHON,
@@ -606,4 +698,74 @@ describe("through the real runner's masking order (#362 round 1)", () => {
     expect(list!.rows.map((r) => r.name)).toEqual([`합성 ${REDACTED} 카페`, "합성 서점"]);
     expect(list!.map!.places.map((p) => isPlaceMapUrl(p.url))).toEqual([true, false]);
   });
+});
+
+/**
+ * #362 round 3: a row without coordinates links to the first 150 characters of its name and address. A secret past
+ * them is masked in its address cell and leaves the link — registered before the answer (masked as the skill's result
+ * comes in, the real runner's order) or after it (read, replayed, and stored by the rescrub): the same link. One that
+ * starts in them leaves no link either way.
+ */
+describe("the link's 150 characters (#362 round 3, C1·C15)", () => {
+  const FAR = "synthFarSecret7Qw3Zp";
+  afterEach(() => knownSecrets.remove(FAR));
+  const output = (address: string) => () =>
+    JSON.stringify({
+      ok: true,
+      places: [{ name: "합성 먼 가게", category: "카페", address, roadAddress: "" }],
+    });
+  /** Name (7) + space + "서울특별시 중구 " (9): the secret at 158 — past the link's 150 — or at 17. */
+  const PAST = `서울특별시 중구 ${"가".repeat(140)} ${FAR} 9-9`;
+  const INSIDE = `서울특별시 중구 ${FAR} ${"가".repeat(100)}`;
+  const linkOf = (parts: readonly MessagePart[]) => tables(parts)[0]!.map!.places[0]!.url;
+  const cellOf = (parts: readonly MessagePart[]) => tables(parts)[0]!.rows[0]!.address;
+
+  it.each([
+    { where: "past them: the same link", address: PAST, link: true },
+    { where: "in them: no link", address: INSIDE, link: false },
+  ])(
+    "a secret in a row's address $where — registered before or after the answer",
+    async ({ address, link }) => {
+      // Before the answer: masked as the skill's result comes in.
+      knownSecrets.add(FAR, { fresh: true });
+      const first = await startReal(output(address));
+      const c1 = first.app.conversations!.create(first.f.users.owner.id);
+      const a1 = await ask(first.app, first.f.cookies.owner, c1.id, "/places 먼 곳");
+      const masked = cellOf(a1.parts);
+      expect(masked).toBe(address.replace(FAR, REDACTED));
+      const shown = linkOf(a1.parts);
+      expect(isPlaceMapUrl(shown)).toBe(link);
+      if (link)
+        expect(new URL(shown).searchParams.get("query")).toBe(
+          [...`합성 먼 가게 ${address}`].slice(0, 150).join("").trim(),
+        );
+      knownSecrets.remove(FAR);
+      // After the answer: stored as it came, then registered — read and replayed before the rescrub.
+      const second = await startReal(output(address), { rescrubDelayMs: 600_000 });
+      const c2 = second.app.conversations!.create(second.f.users.owner.id);
+      const a2 = await ask(second.app, second.f.cookies.owner, c2.id, "/places 먼 곳");
+      expect(cellOf(a2.parts)).toBe(address);
+      if (link) expect(linkOf(a2.parts)).toBe(shown);
+      knownSecrets.add(FAR);
+      const read = await readBack(second.app, second.f.cookies.owner, c2.id);
+      const replay = await replayed(second.app, second.f.cookies.owner, a2.run.id);
+      const update = replay.events.find((e) => e.type === "part_update") as { part: MessagePart };
+      for (const parts of [read.parts, [update.part]]) {
+        expect(cellOf(parts)).toBe(masked);
+        if (link) expect(linkOf(parts)).toBe(shown);
+        else expect(isPlaceMapUrl(linkOf(parts))).toBe(false);
+      }
+      // And as the background rescrub stores it.
+      knownSecrets.remove(FAR);
+      const third = await startReal(output(address), { rescrubDelayMs: 0 });
+      const c3 = third.app.conversations!.create(third.f.users.owner.id);
+      const a3 = await ask(third.app, third.f.cookies.owner, c3.id, "/places 먼 곳");
+      knownSecrets.add(FAR);
+      await third.app.storedRescrub!.idle();
+      const stored = third.app.conversations!.messageById(a3.run.assistantMessageId)!.parts as MessagePart[];
+      expect(cellOf(stored)).toBe(masked);
+      if (link) expect(linkOf(stored)).toBe(shown);
+      else expect(isPlaceMapUrl(linkOf(stored))).toBe(false);
+    },
+  );
 });

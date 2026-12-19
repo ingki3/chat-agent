@@ -58,11 +58,12 @@ import {
   StreamScrubber,
 } from "../secrets/known.js";
 import {
-  eventAsShown,
+  placeEventAsStored,
+  placePartAsStored,
   replacementPart,
   SECRET_BLOCKED,
+  shownParts,
   storedJson,
-  storedParts,
 } from "../secrets/serialized.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
@@ -599,8 +600,9 @@ export class RunManager {
       // The partial answer kept from before the restart gets its source note (#185: finance #30, citations #25) too.
       const msg = this.conversations.messageById(r.assistantMessageId);
       if (msg) {
-        // Scrubbed again: a secret registered since it was stored (updateMessage scrubs too).
-        const parts = scrubParts(msg.parts as MessagePart[]);
+        // Scrubbed again: a secret registered since it was stored (updateMessage scrubs too) — a place list as it is
+        // read (#362 round 3: never a coordinate turned into the mask's text, which its schema refuses).
+        const parts = shownParts(msg.parts as MessagePart[]) as MessagePart[];
         this.attachNoteTo(r, parts);
         this.conversations.updateMessage(msg.id, { parts });
       }
@@ -922,9 +924,9 @@ export class RunManager {
       .orderBy(asc(runEvents.seq))
       .all()
       .map((e) => ({ seq: e.seq, data: e.data as StreamEvent }));
-    // A place list's update reads as its stored message does (#362 round 2: the `[숨김]` part where a mask changed it).
+    // A place list's update reads as its stored message does (#362 round 3: its part as stored, `placePartAsStored`).
     return scrubEventSequence(all)
-      .map((e, k) => ({ ...e, data: eventAsShown(all[k]!.data, e.data) as StreamEvent }))
+      .map((e, k) => ({ ...e, data: placeEventAsStored(all[k]!.data, e.data) as StreamEvent }))
       .filter((e) => e.seq > afterSeq);
   }
 
@@ -1178,10 +1180,10 @@ export class RunManager {
     }
     for (const l of lists) {
       const made: MessagePart = "masked" in l ? replacementPart() : placeTablePart(l.places, l.asOf);
-      // Exactly as it will be stored (C15): masked value by value, or the `[숨김]` part when a mask would change its
-      // shape (a coordinate) — so the stream shows what storage keeps, never an event left out for its shape.
-      const stored = storedParts([made]);
-      const kept = stored.ok ? stored.value[0]! : replacementPart();
+      // Exactly as it will be stored (C15), by the one function every reader takes it from (round 3): masked value by
+      // value, or the `[숨김]` part when a mask would change its shape (a coordinate) or its JSON text holds a value —
+      // so the stream shows what storage keeps, never an event left out for its shape.
+      const kept = placePartAsStored(made);
       const part: PublicPart = kept.type === "reasoning" ? { type: "text", text: REDACTED } : kept;
       if (part.type === "text") standalone.add(part);
       parts.push(part);

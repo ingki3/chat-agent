@@ -1,5 +1,6 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { expect, test, type Browser, type Frame, type Locator, type Page } from "@playwright/test";
+import { chromium, expect, test, type Browser, type Frame, type Locator, type Page } from "@playwright/test";
 import { MOM, csrf, newConversation, newMember, sendMessage as send, signIn, useAccount } from "./helpers.js";
 
 /**
@@ -132,24 +133,80 @@ async function fingerDrag(page: Page, x: number, y: number, dy: number) {
 const threadTop = (page: Page) => page.getByTestId("thread").evaluate((el) => el.scrollTop);
 
 /**
- * A tab's return, as the app hears it. Playwright's Chromium keeps every page visible whatever is done to it — another
- * tab brought to the front, the window minimized or the page frozen through the protocol (all tried, #362 rounds 1–2:
- * `document.visibilityState` stays "visible", headless shell and full Chromium alike) — and the page's own visibility
- * is not overwritten either (round 2: that would be the test's value, not the browser's). So what a tab switch sends is
- * sent as it is, the page staying visible: `blur`, then `visibilitychange` and `focus`. The app's answer to a return —
- * its stale data read again (`refetchOnWindowFocus`, 5 s) — is what shows it was heard: `reads` counts those requests.
+ * A browser of the test's own, whose tabs are hidden for real (#362 round 3, C2). Playwright keeps every page it drives
+ * "focused and active" (`Emulation.setFocusEmulationEnabled`), and so visible: another tab in front, a minimized or
+ * covered window, headless or headed — `document.visibilityState` stays "visible" (all tried, rounds 1–3). Attached
+ * with `connectOverCDP`'s documented `noDefaults` (Playwright 1.65), the browser's own context gets none of those
+ * overrides: a tab behind another is hidden as in any browser, with the browser's own `visibilitychange`. Playwright's
+ * Chromium build, headless, started here with Playwright's switches for a headless desktop page (no sandbox — its
+ * default —, no scrollbars, a mouse's hover and pointer, the desktop project's 1280×720) and no background traffic.
  */
-async function tabAwayAndBack(page: Page, reads: () => number) {
-  // The data the screen shows goes stale after 5 s: a return reads it again.
-  await page.waitForTimeout(6_000);
-  const before = reads();
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event("blur"));
-    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
-    window.dispatchEvent(new Event("focus"));
+async function ownBrowser(dir: string): Promise<{ browser: Browser; close: () => Promise<void> }> {
+  const proc = spawn(
+    chromium.executablePath(),
+    [
+      "--headless",
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--hide-scrollbars",
+      "--mute-audio",
+      "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+      "--window-size=1280,720",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-default-apps",
+      "--disable-extensions",
+      "--disable-sync",
+      "--password-store=basic",
+      "--use-mock-keychain",
+      `--user-data-dir=${dir}`,
+      "--remote-debugging-port=0",
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let said = "";
+  const endpoint = new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no DevTools endpoint: ${said}`)), 30_000);
+    proc.stderr!.on("data", (d: Buffer) => {
+      said = (said + String(d)).slice(-2_000);
+      const m = /DevTools listening on (ws:\/\/\S+)/.exec(said);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]!);
+      }
+    });
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`the browser ended (${code}): ${said}`));
+    });
+    proc.once("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
   });
-  await expect.poll(reads, { message: "the app read its data again on the return" }).toBeGreaterThan(before);
-  expect(await page.evaluate(() => document.visibilityState)).toBe("visible");
+  const exited = new Promise((r) => proc.once("exit", r));
+  const end = async () => {
+    // By the protocol first; only a browser that does not end on it is stopped.
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 10_000))]);
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+  };
+  let browser: Browser;
+  try {
+    browser = await chromium.connectOverCDP(await endpoint, { noDefaults: true });
+  } catch (e) {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    throw e;
+  }
+  return {
+    browser,
+    close: async () => {
+      await (await browser.newBrowserCDPSession()).send("Browser.close").catch(() => {});
+      await end();
+    },
+  };
 }
 
 test("C1: a place list — numbered rows, the server's Google Maps links, the source line, pins 1 and 2 on the map", async ({
@@ -186,43 +243,76 @@ test(
     await answer(page, "/places 서울역 근처 카페");
     // A long answer after it: opened again, the conversation shows its end — the list far above.
     await answer(page, "/burst 900");
-    const requests = record(page, baseURL!);
-    await page.goto(`/c/${id}`);
-    const list = page.getByTestId("place-list");
-    await expect(list).toHaveCount(1);
-    await expect(page.getByTestId("assistant").last()).toBeInViewport();
-    await expect(list).not.toBeInViewport();
-    await page.waitForTimeout(1_500);
-    expect(requests.loads(), "before the list is on screen").toEqual({ maps: 0, frames: 0, scripts: 0 });
-    await expect(list.getByTestId("place-map")).toHaveAttribute("data-state", "idle");
-
-    await list.scrollIntoViewIfNeeded();
-    await drawnMap(list);
-    expect(requests.loads(), "once on screen").toEqual({ maps: 1, frames: 1, scripts: 1 });
-
-    const thread = page.getByTestId("thread");
-    for (let i = 0; i < 3; i++) {
-      await thread.evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
+    // Opened again in a browser whose tabs are hidden for real (round 3): the same account and conversation.
+    const own = await ownBrowser(test.info().outputPath("own-browser"));
+    try {
+      const context = own.browser.contexts()[0]!;
+      const tab = context.pages()[0] ?? (await context.newPage());
+      await useAccount(tab, MOM);
+      const requests = record(tab, baseURL!);
+      await tab.goto(`${baseURL}/c/${id}`);
+      const list = tab.getByTestId("place-list");
+      await expect(list).toHaveCount(1);
+      await expect(tab.getByTestId("assistant").last()).toBeInViewport();
       await expect(list).not.toBeInViewport();
+      await tab.waitForTimeout(1_500);
+      expect(requests.loads(), "before the list is on screen").toEqual({ maps: 0, frames: 0, scripts: 0 });
+      await expect(list.getByTestId("place-map")).toHaveAttribute("data-state", "idle");
+
       await list.scrollIntoViewIfNeeded();
-      await expect(list).toBeInViewport();
+      await drawnMap(list);
+      expect(requests.loads(), "once on screen").toEqual({ maps: 1, frames: 1, scripts: 1 });
+
+      const thread = tab.getByTestId("thread");
+      for (let i = 0; i < 3; i++) {
+        await thread.evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
+        await expect(list).not.toBeInViewport();
+        await list.scrollIntoViewIfNeeded();
+        await expect(list).toBeInViewport();
+      }
+      await tab.emulateMedia({ colorScheme: "dark" });
+      // The frame now on the page, marked: the same element must still be there at the end (no remount, no reload).
+      await list.getByTestId("place-map-frame").evaluate((el) => el.setAttribute("data-e2e-mark", "kept"));
+
+      // Another tab in front: this one hidden, as the browser has it; then back in front. What the page heard is the
+      // browser's own events; the app's answer to a return — its stale data read again (`refetchOnWindowFocus`, 5 s)
+      // — shows the app heard it too.
+      await tab.evaluate(() => {
+        const w = window as unknown as { __seen: string[] };
+        w.__seen = [];
+        document.addEventListener("visibilitychange", () => w.__seen.push(document.visibilityState));
+      });
+      await tab.waitForTimeout(6_000);
+      const reads = () =>
+        requests.seen.filter((r) => r.ours && r.path.startsWith(`/api/conversations/${id}`)).length;
+      const before = reads();
+      const other = await context.newPage();
+      await other.bringToFront();
+      await expect.poll(() => tab.evaluate(() => document.visibilityState)).toBe("hidden");
+      await tab.waitForTimeout(2_000);
+      expect(requests.loads(), "while hidden").toEqual({ maps: 1, frames: 1, scripts: 1 });
+      await tab.bringToFront();
+      await expect.poll(() => tab.evaluate(() => document.visibilityState)).toBe("visible");
+      await expect
+        .poll(reads, { message: "the app read its data again on the return" })
+        .toBeGreaterThan(before);
+      expect(await tab.evaluate(() => (window as unknown as { __seen: string[] }).__seen)).toEqual([
+        "hidden",
+        "visible",
+      ]);
+      await other.close();
+      expect(requests.loads(), "after the tab came back").toEqual({ maps: 1, frames: 1, scripts: 1 });
+      await tab.waitForTimeout(60_000);
+      await expect(list.getByTestId("place-map-frame")).toHaveAttribute("data-e2e-mark", "kept");
+      await expect(list.getByTestId("place-map")).toHaveAttribute("data-state", "loaded");
+      expect(requests.loads(), "after scrolling, dark mode, the hidden tab and 60 s").toEqual({
+        maps: 1,
+        frames: 1,
+        scripts: 1,
+      });
+    } finally {
+      await own.close();
     }
-    await page.emulateMedia({ colorScheme: "dark" });
-    // The frame now on the page, marked: the same element must still be there at the end (no remount, no reload).
-    await list.getByTestId("place-map-frame").evaluate((el) => el.setAttribute("data-e2e-mark", "kept"));
-    await tabAwayAndBack(
-      page,
-      () => requests.seen.filter((r) => r.ours && r.path.startsWith(`/api/conversations/${id}`)).length,
-    );
-    expect(requests.loads(), "after the tab came back").toEqual({ maps: 1, frames: 1, scripts: 1 });
-    await page.waitForTimeout(60_000);
-    await expect(list.getByTestId("place-map-frame")).toHaveAttribute("data-e2e-mark", "kept");
-    await expect(list.getByTestId("place-map")).toHaveAttribute("data-state", "loaded");
-    expect(requests.loads(), "after scrolling, dark mode, the tab and 60 s").toEqual({
-      maps: 1,
-      frames: 1,
-      scripts: 1,
-    });
   },
 );
 

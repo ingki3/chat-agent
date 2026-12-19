@@ -28,9 +28,10 @@ import {
   scrubKnown,
 } from "./known.js";
 import {
-  eventAsShown,
   finalHits,
+  isPlaceUpdate,
   jsonHolds,
+  placeEventAsStored,
   REPLACED_COLUMNS,
   replacementOf,
   SEGMENT_NUMBERS,
@@ -146,11 +147,11 @@ function eventAsStored(before: unknown, data: unknown, registry: KnownSecrets): 
 }
 
 /**
- * #362 round 2: a place list's `part_update` whose part became the `[숨김]` part (`eventAsShown`) as stored — itself
- * checked as a new event is (`storedJson`: the schema, no known value left), so a replay shows what the message shows.
- * Null as `eventAsStored`: left out.
+ * #362 round 3: a place list's `part_update` as stored — its part `placePartAsStored`'s (`placeEventAsStored`, the part
+ * its message holds), the event itself checked as a new event is (`storedJson` as `RunManager.emit`: the schema, no
+ * known value left), so a replay shows what the message shows. Null as `eventAsStored`: left out.
  */
-function replacedEventAsStored(data: unknown, registry: KnownSecrets): string | null {
+function placeUpdateAsStored(data: unknown, registry: KnownSecrets): string | null {
   const fin = storedJson(data, { column: "run_events.data", tail: false, registry });
   return fin.ok ? JSON.stringify(fin.value) : null;
 }
@@ -873,12 +874,11 @@ export class StoredRescrub {
         sql.transaction(() => {
           markPending(sql);
           for (const [k, e] of scrubbed.entries()) {
-            // A place list's update keeps its place with the `[숨김]` part, as its message does (#362 round 2).
-            const shown = eventAsShown(events[k]!.data, e.data);
-            const next =
-              shown === e.data
-                ? eventAsStored(events[k]!.data, e.data, this.registry)
-                : replacedEventAsStored(shown, this.registry);
+            // A place list's update holds the part its message holds (#362 round 3: one function, `placePartAsStored`).
+            const before = events[k]!.data;
+            const next = isPlaceUpdate(before)
+              ? placeUpdateAsStored(placeEventAsStored(before, e.data, this.registry), this.registry)
+              : eventAsStored(before, e.data, this.registry);
             if (next === null)
               sql.prepare(`delete from run_events where run_id = ? and seq = ?`).run(run_id, e.seq);
             else if (next !== e.raw)

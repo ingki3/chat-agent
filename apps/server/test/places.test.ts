@@ -181,6 +181,22 @@ describe("links: the server's own (#362 C1·C9, 보충 ②)", () => {
     const far = placeMapUrl({ lat: 35.6, lng: 139.7, name: "먼 곳", address: "", roadAddress: "" })!;
     expect(new URL(far).searchParams.get("query")).toBe("먼 곳");
   });
+  it("round 3: the link's 150 characters are decided first — a mask that starts in them makes no link, one past them leaves it", () => {
+    const at = (k: number, mark: string) => {
+      // Name (2) + space + "주소 " (3): the mask at `k`.
+      const address = `주소 ${"가".repeat(k - 6)}${mark} 1-1`;
+      return placeMapUrl({ lat: null, lng: null, name: "가게", address, roadAddress: "" });
+    };
+    for (const mark of [REDACTED, SKILL_REDACTED]) {
+      expect(at(17, mark), mark).toBeNull();
+      // Its first character the last one of the 150: cut by their end, it still starts in them.
+      expect(at(149, mark), mark).toBeNull();
+      // Just past them: the link searches the 150 characters before it — as it would with the secret unmasked.
+      const url = at(150, mark);
+      expect(url, mark).toBe(at(150, "synthSecretValue"));
+      expect(new URL(url!).searchParams.get("query")).toBe(`가게 주소 ${"가".repeat(144)}`);
+    }
+  });
   it("the screen shows only that form as a link", () => {
     expect(isPlaceMapUrl("https://www.google.com/maps/search/?api=1&query=37.5%2C126.9")).toBe(true);
     for (const bad of [
