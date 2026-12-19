@@ -44,7 +44,7 @@ const body = {
 export const ARTIFACT_CREATE_TOOL: ServerToolInfo = {
   name: "artifact_create",
   description:
-    "Creates an artifact; the app then shows it on its artifact page /a/<id> (only the user can open it). kind: html | svg | markdown | code | chart | table | document; give exactly the matching field (content, chart, table or document). For a written document (report, summary, notes, plan, guide) use html by default. When the user names a format (markdown, HTML, …), use that format. Use markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout — those are drawn only in answers and markdown artifacts. Returns artifactId, version and url.",
+    "Creates an artifact; the app then shows it on its artifact page /a/<id> (only the user can open it). kind: html | svg | markdown | code | chart | table | document; give exactly the matching field (content, chart, table or document). For a written document (report, summary, notes, plan, guide), a format the user names comes first: use that format (markdown, HTML, …) even when the document needs a diagram. When no format is named, use html by default, but markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout — those are drawn only in answers and markdown artifacts. Returns artifactId, version and url.",
   input: { kind: ArtifactKind, title, ...body },
 };
 

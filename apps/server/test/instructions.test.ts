@@ -155,7 +155,7 @@ describe("templates", () => {
     expect(common).toContain("`file_search` 결과의 번호(`(결과 1)`)");
     expect(common).toContain("인용 표시가 아니다");
     expect(common).toContain("파일 읽기(`file_read`·`file_search`)를 하지 않는다면");
-    // #383 (common@14): the carry-over line names one condition — the server's own list (`OWN_NUMBER_TOOLS`): every
+    // #383 (history: added in common@14): the carry-over line names one condition — the server's own list (`OWN_NUMBER_TOOLS`): every
     // tool by name, the search skills and refused citations; its second sentence points back at the same list.
     const carry = common.split("\n").find((l) => l.startsWith("- 번호는 답변마다 새로 매겨진다"))!;
     for (const tool of [
@@ -234,19 +234,31 @@ describe("templates", () => {
     expect(defaultTemplates().common.version).toBe(15);
   });
 
-  // #386 (common@15, C1): a written document is html unless the user names a format; markdown where it needs a mermaid
-  // diagram or a visual block (drawn only in answers and markdown artifacts). The tool description says the same. Which
-  // kind a real model picks is model output — not tested here (spec default 2); the text it is given is.
-  it("#386 (common@15): a written document defaults to html — the common section and the tool description agree", () => {
+  /** The common section's 아티팩트 rules, one per line (`- …`). */
+  const artifactRules = () => {
     const common = defaultTemplates().common.body;
     const at = common.indexOf("## 아티팩트");
-    const section = common.slice(at, common.indexOf("\n## ", at + 1));
-    expect(section).toContain("글 문서 아티팩트는 사용자가 형식을 말하지 않으면 기본 `html`로 만든다");
-    expect(section).toContain("사용자가 형식(마크다운·HTML 등)을 말하면 그 형식으로 만든다");
-    expect(section).toContain(
-      "mermaid 다이어그램이나 아래 시각 요소(차트·숫자 카드·단계·비교·연혁·강조 상자)가 필요한 글 문서는 `markdown`으로 만든다",
+    return common
+      .slice(at, common.indexOf("\n## ", at + 1))
+      .split("\n")
+      .filter((l) => l.startsWith("- "));
+  };
+
+  // #386 (common@15, C1): a format the user names comes first; with none, a written document is html — markdown where
+  // it needs a mermaid diagram or a visual block (drawn only in answers and markdown artifacts). The tool description
+  // says the same. Which kind a real model picks is model output — not tested here (spec default 2); the text it is
+  // given is.
+  it("#386 (common@15): a named format first, else html — the common section and the tool description agree", () => {
+    const common = defaultTemplates().common.body;
+    const rules = artifactRules().join("\n");
+    expect(rules).toContain(
+      "글 문서 아티팩트는 사용자가 형식(마크다운·HTML 등)을 말하면 그 형식이 먼저다 — 다이어그램·시각 요소가 필요해도 그 형식으로 만든다.",
     );
-    expect(section).toContain("회의록은 회의 대화의 지침을 따른다");
+    expect(rules).toContain("형식을 말하지 않은 글 문서는 기본 `html`로 만든다.");
+    expect(rules).toContain(
+      "단, mermaid 다이어그램이나 아래 시각 요소(차트·숫자 카드·단계·비교·연혁·강조 상자)가 필요하면 `markdown`으로 만든다",
+    );
+    expect(rules).toContain("회의록은 회의 대화의 지침을 따른다");
     // No sentence makes markdown a written document's default any more (the #172 line is gone).
     expect(common).not.toContain("기본 `markdown`");
     expect(common).not.toContain("요청할 때만 `html`");
@@ -255,15 +267,39 @@ describe("templates", () => {
     expect(common).toContain("- 일반 답변과 마크다운 아티팩트에서만 쓴다");
     const tool = ARTIFACT_CREATE_TOOL.description;
     expect(tool).toContain(
-      "For a written document (report, summary, notes, plan, guide) use html by default.",
+      "a format the user names comes first: use that format (markdown, HTML, …) even when the document needs a diagram.",
     );
-    expect(tool).toContain("When the user names a format (markdown, HTML, …), use that format.");
     expect(tool).toContain(
-      "Use markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout",
+      "When no format is named, use html by default, but markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout",
     );
     expect(tool).not.toMatch(/markdown by default|html only when/);
     // Tables, charts, code, SVG and generated files keep their own kinds.
     expect(tool).toContain("kind: html | svg | markdown | code | chart | table | document");
+  });
+
+  // #386 (C1, spec default 1 — review round 1): the order of the rules, not only their words. A request that names a
+  // format and needs a diagram ("mermaid 다이어그램을 포함한 HTML 보고서") must meet one rule only: the named format.
+  it("#386 (C1): a named format comes first — the html default and its markdown exception are for no format only", () => {
+    const rules = artifactRules();
+    // The first rule is the named format, and it covers a document that needs a diagram or a visual element.
+    expect(rules[0]).toMatch(/^- .*사용자가 형식\(마크다운·HTML 등\)을 말하면 그 형식이 먼저다/);
+    expect(rules[0]).toContain("다이어그램·시각 요소가 필요해도 그 형식으로 만든다");
+    // Every later rule that names a kind to make is one for a document with no format named.
+    const kinds = rules.slice(1).filter((l) => /`(html|markdown)`/.test(l));
+    expect(kinds.length).toBeGreaterThan(0);
+    for (const l of kinds) expect(l.startsWith("- 형식을 말하지 않은 글 문서는")).toBe(true);
+    // The tool description: the named format first, then one sentence holds both the html default and the markdown
+    // exception, under "When no format is named" — no other sentence names a kind to use.
+    const tool = ARTIFACT_CREATE_TOOL.description;
+    const first = tool.indexOf("a format the user names comes first");
+    const none = tool.indexOf("When no format is named, ");
+    expect(first).toBeGreaterThan(-1);
+    expect(none).toBeGreaterThan(first);
+    const noneSentence = tool.slice(none, tool.indexOf(". ", none) + 1);
+    expect(noneSentence).toContain(
+      "use html by default, but markdown for a document that needs a mermaid diagram",
+    );
+    expect(tool.replace(noneSentence, "")).not.toMatch(/use (html|markdown)\b|\bmarkdown for\b/);
   });
 
   // #386 (C2): the minutes are markdown — the meeting section says so (`meeting@2`) and the common section defers to it,
@@ -284,7 +320,7 @@ describe("templates", () => {
 
   // #265 (R10): the rules of visual blocks as the model is given them — the assembled text, apart from the renderer's
   // tests. The fake runtime only proves the blocks are drawn; how well a real model follows these lines is not tested.
-  it("common@13: the visual-block section — when, how many, no invented numbers, priorities, citations", () => {
+  it("common@15: the visual-block section — when, how many, no invented numbers, priorities, citations", () => {
     const common = defaultTemplates().common.body;
     const at = common.indexOf("## 시각 요소");
     expect(at).toBeGreaterThan(0);
@@ -302,7 +338,8 @@ describe("templates", () => {
     expect(section).toContain("수치가 없으면 차트·숫자 카드를 만들지 않는다");
     expect(section).toContain("사용자가 준 수치만 있으면 그 값만 쓴다");
     expect(section).toContain("`finance_chart`");
-    // #306 (common@13): finance tool prices are never copied into a block; the user's own numbers still are drawn.
+    // #306 (history: added in common@13; checked here at common@15): finance tool prices are never copied into a block;
+    // the user's own numbers still are drawn.
     expect(section).toContain("금융 도구로 받은 주가 이력은 ` ```chart `·` ```stats `로 옮겨 그리지 않는다");
     expect(section).toContain("사용자가 준 자료나 웹·파일 자료의 수치는 위 기준대로 그려도 된다");
     // One rule in both sections (#265 review): simple sequences and chronologies are steps / timeline, branches and
