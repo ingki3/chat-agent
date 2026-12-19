@@ -1,0 +1,341 @@
+import { createElement as h } from "react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { UploadedFile } from "@agentlee/shared";
+import { NewChatPage } from "../src/pages/ChatPage.js";
+import { Outbox, OutboxContext } from "../src/chat/outbox.js";
+import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
+import { ChipChoice } from "../src/chat/chip.js";
+import { ApiError, conversations, files, settings, TOO_MANY_FILES_TEXT } from "../src/api.js";
+import { FakeElement, stage } from "./helpers/fake-page.js";
+
+// #376 review 4: the new-chat screen as it is wired — the real `NewChatPage`, `Outbox`, `BigUploads` and
+// `QueryClient`, the API answered by fakes. The reviewer's reproductions, each asserting what must happen (they
+// failed on 20f3e57), with their controls.
+
+vi.mock("../src/Shell.js", () => ({ TopBar: () => null }));
+vi.mock("../src/Sidebar.js", () => ({ CONVERSATIONS_KEY: ["convs"], ConvMenu: () => null }));
+vi.mock("../src/chat/RuntimeChip.js", () => ({ RuntimeChip: () => null }));
+vi.mock("../src/meeting/Meeting.js", () => ({ MeetingStart: () => null, MeetingPanel: () => null }));
+vi.mock("../src/chat/Parts.js", () => ({
+  Parts: () => null,
+  FileRef: () => null,
+  RUNTIME_LABEL: {},
+  textOf: () => "",
+}));
+
+/** The new chat's big file, done and unsent in its conversation CA. */
+const FA = {
+  id: "FA",
+  conversationId: "CA",
+  uploadId: "UA",
+  name: "a.m4a",
+  bytes: 60 * 1024 * 1024,
+  messageId: null,
+  kind: "m4a",
+  mediaType: "audio/mp4",
+  createdAt: 1,
+} as UploadedFile;
+const wait = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+const twenty = () =>
+  Array.from({ length: 20 }, (_, i) =>
+    i ? { ...FA, id: `x${i}`, uploadId: `u${i}` } : FA,
+  ) as UploadedFile[];
+const bigFile = (name = "more.m4a") => {
+  const f = new File(["a"], name);
+  Object.defineProperty(f, "size", { value: 120 * 1024 * 1024 });
+  return f;
+};
+
+type Node = FakeElement & { kids: Node[]; attrs: Map<string, string> };
+let page: ReturnType<typeof stage> | undefined;
+const opened: BigUploads[] = [];
+afterEach(() => {
+  page?.unmount();
+  page = undefined;
+  for (const b of opened.splice(0)) b.close();
+  vi.restoreAllMocks();
+});
+
+/** The screen, its conversation CA (one unsent file of the new chat's upload UA), the API's fakes. */
+async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]> } = {}) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 5000 } } });
+  const outbox = new Outbox("account");
+  const b = new BigUploads("account", { window: undefined });
+  opened.push(b);
+  (b as unknown as { track(c: string, u: string): void }).track("CA", "UA");
+  const db = { list: [FA] as UploadedFile[], used: false };
+  vi.spyOn(settings, "defaults").mockResolvedValue({} as never);
+  vi.spyOn(settings, "usableRuntimes").mockResolvedValue([] as never);
+  vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as never);
+  const list = vi.spyOn(files, "list").mockImplementation(async () => db.list);
+  if (o.first) list.mockImplementationOnce(() => o.first!);
+  const messages = vi
+    .spyOn(conversations, "messages")
+    .mockImplementation(async () => ({ items: db.used ? [{}] : [], nextBefore: null }) as never);
+  const sent = vi.spyOn(conversations, "send").mockImplementation(() => new Promise(() => {}));
+  const uploaded = vi
+    .spyOn(files, "upload")
+    .mockImplementation(
+      async (id: string, _file: File, uploadId: string) =>
+        ({ ...FA, id: "FB", conversationId: id, uploadId, name: "b.txt", kind: "txt" }) as UploadedFile,
+    );
+  vi.spyOn(conversations, "create").mockResolvedValue({ id: "CB" } as never);
+  Object.defineProperty(navigator, "onLine", { value: true, configurable: true });
+  (FakeElement.prototype as unknown as { focus: () => void }).focus = () => {};
+  let show = true;
+  page = stage(
+    () =>
+      !show
+        ? null
+        : h(
+            MemoryRouter,
+            null,
+            h(
+              QueryClientProvider,
+              { client: qc },
+              h(
+                OutboxContext.Provider,
+                { value: outbox },
+                h(BigUploadsContext.Provider, { value: b }, h(NewChatPage)),
+              ),
+            ),
+          ),
+    o.strict ?? false,
+  );
+  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (s: string) =>
+    Object.assign(new FakeElement("span", page!.win.document as never), { nodeType: 3, nodeValue: s });
+  Object.assign(page.win, { location: { pathname: "/other" } });
+  const tick = async () => {
+    for (let i = 0; i < 3; i++) {
+      await page!.caughtUp();
+      await wait();
+    }
+  };
+  const all = (n: Node): Node[] => [n, ...n.kids.flatMap(all)];
+  const props = (tag: string) => {
+    const el = all(page!.box as unknown as Node).find((x) => x.nodeName === tag)!;
+    return (el as unknown as Record<string, Record<string, (...a: unknown[]) => void> & { value?: string }>)[
+      Object.keys(el).find((k) => k.startsWith("__reactProps"))!
+    ]!;
+  };
+  const edit = async (value: string) => {
+    props("TEXTAREA").onChange!({ target: { value } });
+    await tick();
+  };
+  const pick = async (file: File = new File(["x"], "b.txt")) => {
+    props("INPUT").onChange!({ target: { files: [file] } });
+    await tick();
+  };
+  const enter = async () => {
+    props("TEXTAREA").onKeyDown!({ key: "Enter", nativeEvent: {}, preventDefault() {} });
+    await tick();
+  };
+  const chips = () =>
+    all(page!.box as unknown as Node).filter((x) => x.attrs.get("data-testid") === "attachment");
+  const route = async (on: boolean) => {
+    show = on;
+    await tick();
+  };
+  await tick();
+  return { qc, db, list, messages, sent, uploaded, edit, pick, enter, tick, props, chips, route, outbox, b };
+}
+const sentTo = (sent: { mock: { calls: unknown[][] } }) => sent.mock.calls.map((c) => [c[0], c[3]]);
+const held = <T>() => {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((r, j) => ((resolve = r), (reject = j)));
+  return { promise, resolve, reject };
+};
+
+describe("the first send: the target and its files checked when it is actually sent (#376 review 4)", () => {
+  it("control: restored, Enter — sent with its file", async () => {
+    const t = await scene();
+    expect(t.chips()).toHaveLength(1);
+    await t.edit("hello");
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FA"]]]);
+  });
+
+  it("a second file attached (the target fixed for files), then the first one removed elsewhere: Enter sends no removed id — it stops, then the next Enter sends the one left", async () => {
+    const t = await scene();
+    await t.pick();
+    expect(t.chips()).toHaveLength(2);
+    t.db.list = [(await t.uploaded.mock.results[0]!.value) as UploadedFile];
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("hello");
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FB"]]]);
+  });
+
+  it("a second file attached, then a text sent to that conversation from another tab: Enter never sends into it — it stops; the next Enter goes to a conversation of its own, with no file of that one", async () => {
+    const t = await scene();
+    await t.pick();
+    t.db.list = [FA, (await t.uploaded.mock.results[0]!.value) as UploadedFile];
+    t.db.used = true;
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.chips()).toHaveLength(0);
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CB", []]]);
+  });
+
+  it("the text edited while the first send was checked (it stopped), then the file removed elsewhere: the next Enter is checked again — nothing removed is sent", async () => {
+    const t = await scene();
+    await t.edit("first");
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.enter();
+    await t.edit("edited");
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.sent).not.toHaveBeenCalled();
+    t.db.list = [];
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("edited");
+  });
+
+  it("control: the file removed elsewhere with nothing else attached — the first send stops, the text stays", async () => {
+    const t = await scene();
+    await t.edit("hello");
+    t.db.list = [];
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("hello");
+    expect(t.chips()).toHaveLength(0);
+  });
+});
+
+describe("files picked while the target or its list is not known (#376 review 4)", () => {
+  it("a big file picked while the list is read survives leaving the screen: the account's uploads hold it from the pick, and it is back on return", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    await t.pick(bigFile());
+    expect(t.b.list()).toHaveLength(1);
+    await t.route(false);
+    first.resolve([FA]);
+    await wait();
+    await t.route(true);
+    expect(t.b.list()).toHaveLength(1);
+    expect(t.chips().length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("the restored conversation filled up to 20 since (1 when restored): a file then is counted on what it has now — no POST, the places' words", async () => {
+    const t = await scene();
+    t.db.list = twenty();
+    await t.pick();
+    expect(t.uploaded).not.toHaveBeenCalled();
+    const last = t.chips().at(-1)!;
+    expect([last.attrs.get("data-status"), last.attrs.get("title")]).toEqual(["failed", TOO_MANY_FILES_TEXT]);
+  });
+
+  it("the restored conversation full (20) and free since (another tab sent there — this screen's own conversation now): a big file is not refused on the old list — it is checked first and goes", async () => {
+    const t = await scene();
+    await t.route(false);
+    t.db.list = twenty();
+    await t.route(true);
+    expect(t.chips()).toHaveLength(20);
+    const reads = t.list.mock.calls.length;
+    t.db.list = [];
+    t.db.used = true;
+    await t.pick(bigFile());
+    expect(t.list.mock.calls.length).toBeGreaterThan(reads);
+    expect(t.b.list()).toHaveLength(1);
+  });
+
+  it("left while its first file's target is read (another tab wrote there): the file goes to this screen's own conversation all the same, never by the old answer", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    t.db.used = true;
+    await t.pick();
+    expect(t.uploaded).not.toHaveBeenCalled();
+    await t.route(false);
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+
+  it("control: on the screen the same — its own conversation", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    t.db.used = true;
+    await t.pick();
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+});
+
+describe("reads, lifetimes and a refused first send (#376 review 4, P2)", () => {
+  it("a page read of the list started after the check's read and answered first: the check's older answer does not overwrite it", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.edit("hello");
+    await t.enter();
+    t.db.list = [FA, { ...FA, id: "FC", uploadId: "UC" }];
+    const key = ["files", "CA"];
+    await t.qc.invalidateQueries({ queryKey: key });
+    await t.tick();
+    expect(t.qc.getQueryData(key)).toHaveLength(2);
+    read.resolve([FA]);
+    await t.tick();
+    expect(t.qc.getQueryData(key)).toHaveLength(2);
+  });
+
+  it("left while the first send's read fails: it is not read again (nothing was stored to send)", async () => {
+    const t = await scene();
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.edit("hello");
+    await t.enter();
+    const before = t.list.mock.calls.length;
+    await t.route(false);
+    read.reject(new TypeError("network"));
+    await wait(2200);
+    expect(t.list.mock.calls.length).toBe(before);
+    expect(t.sent).not.toHaveBeenCalled();
+  });
+
+  it("StrictMode (mounted, cleaned up, mounted again): its chip is restored and Enter sends", async () => {
+    const t = await scene({ strict: true });
+    expect(t.chips()).toHaveLength(1);
+    await t.edit("hello");
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FA"]]]);
+  });
+
+  it("a first send refused before its request (the chip's preview), the screen left and opened again: the next message is not blocked for ever", async () => {
+    const t = await scene();
+    vi.spyOn(ChipChoice.prototype, "settled").mockRejectedValueOnce(new ApiError(400, "invalid_request"));
+    await t.edit("first");
+    await t.enter();
+    await t.tick();
+    expect(t.outbox.snapshot()[0]!.state).toBe("refused");
+    await t.route(false);
+    await t.route(true);
+    await t.edit("second");
+    await t.enter();
+    expect(t.sent).toHaveBeenCalledTimes(1);
+    expect(t.sent.mock.calls[0]![0]).toBe("CA");
+  });
+
+  it("control: refused at the preview, sent again at once without leaving — with its file", async () => {
+    const t = await scene();
+    vi.spyOn(ChipChoice.prototype, "settled").mockRejectedValueOnce(new ApiError(400, "invalid_request"));
+    await t.edit("first");
+    await t.enter();
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CA", ["FA"]]]);
+  });
+});

@@ -783,3 +783,57 @@ describe("places: counted on a list that is read, and again right before a big u
     b.close();
   });
 });
+
+// ---- Review 4 of #376: the start's own read of the list, and the start's refusals as the page says them ----
+
+describe("a big upload's start (#376 review 4)", () => {
+  it("its read of the conversation's list stalled: offline cuts it (waiting), and ✕ lets the next file go", async () => {
+    let unblock!: (v: UploadedFile[]) => void;
+    const stalled = new Promise<UploadedFile[]>((r) => (unblock = r));
+    const startBig = vi.fn(() => new Promise<never>(() => {}));
+    const api = {
+      list: vi.fn().mockReturnValueOnce(stalled).mockResolvedValue([]),
+      startBig,
+    } as unknown as BigDeps["api"];
+    const win = new FakeWindow();
+    const b = new BigUploads("account", {
+      api,
+      window: win as unknown as BigDeps["window"],
+      timing: { ...BIG_TIMING, retryMs: 5, callMs: 5000, pieceMs: 5000, keepMs: 60_000 },
+    });
+    for (const uploadId of ["one", "two"])
+      b.add({ uploadId, file: audio(BIG), conversation: async () => "CA", fromNewChat: false });
+    await until(() => entry(b, "one")?.state === "sending");
+    win.dispatchEvent(new Event("offline"));
+    await until(() => entry(b, "one")?.waiting === true);
+    b.cancel("one");
+    await until(() => startBig.mock.calls.length === 1);
+    expect((startBig.mock.calls[0] as unknown[])[1]).toMatchObject({ uploadId: "two" });
+    b.close();
+    unblock([]);
+  });
+
+  it("refused at its start: each refusal in its own words, never sent again — three at a time, too many lately, the disk", async () => {
+    for (const [status, code, words] of [
+      [
+        429,
+        "too_many_uploads",
+        "큰 파일은 한 번에 3개까지 올릴 수 있어요. 앞의 올리기가 끝난 뒤 다시 해 주세요.",
+      ],
+      [
+        429,
+        "too_many_recent_uploads",
+        "큰 파일 올리기를 짧은 시간에 너무 많이 시작했어요. 몇 시간 뒤에 다시 올려 주세요.",
+      ],
+      [507, "upload_disk_full", "서버 저장 공간이 모자라 올리지 못했어요. 관리자에게 알려 주세요."],
+    ] as const) {
+      const startBig = vi.fn().mockRejectedValue(new ApiError(status, code, { error: code }));
+      const api = { list: async () => [], startBig } as unknown as BigDeps["api"];
+      const b = new BigUploads("account", { api, window: undefined });
+      b.add({ uploadId: "s", file: audio(BIG), conversation: async () => "CA", fromNewChat: false });
+      await until(() => entry(b, "s")?.state === "failed");
+      expect([code, entry(b, "s")?.error, startBig.mock.calls.length]).toEqual([code, words, 1]);
+      b.close();
+    }
+  });
+});
