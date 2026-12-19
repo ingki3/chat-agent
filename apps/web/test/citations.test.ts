@@ -5,6 +5,7 @@ import {
   CITATION_STATUS_TEXT,
   citationMissingText,
   citationMarkers,
+  citationUnlinkedText,
   type CitationEntry,
   type CitationNotePart,
 } from "@agentlee/shared";
@@ -75,9 +76,23 @@ describe("citation views", () => {
   it("the exact failure words", () => {
     expect(citationView(1, entry(1, "snippet_not_found")).label).toBe("⚠️ 출처에서 이 내용을 찾지 못했어요");
     expect(citationView(1, entry(1, "fetch_failed")).label).toBe("⚠️ 출처를 가져오지 못했어요");
-    expect(citationView(1, entry(1, "unknown_source")).label).toBe("⚠️ 출처를 가져오지 못했어요");
+    // #383: a number no citation stands for has words of its own — never "가져오지 못했어요".
+    expect(citationView(1, entry(1, "unknown_source")).label).toBe("⚠️ 근거에 연결되지 않은 번호");
     // A marker the note does not list at all.
-    expect(citationView(9, undefined)).toMatchObject({ ok: false, status: "unknown_source", href: null });
+    expect(citationView(9, undefined)).toMatchObject({
+      ok: false,
+      status: "unknown_source",
+      href: null,
+      label: "⚠️ 근거에 연결되지 않은 번호",
+    });
+  });
+
+  it("#383: the bundle line's words — how many and which, smallest first, each once", () => {
+    expect(citationUnlinkedText([9, 4, 6])).toBe("⚠️ 근거에 연결되지 않은 번호 3개: 4·6·9");
+    expect(citationUnlinkedText([1, 1, 2])).toBe("⚠️ 근거에 연결되지 않은 번호 2개: 1·2");
+    expect(citationUnlinkedText(Array.from({ length: 11 }, (_, i) => i + 1))).toBe(
+      "⚠️ 근거에 연결되지 않은 번호 11개: 1·2·3·4·5·6·7·8·9·10·11",
+    );
   });
 
   it("only http(s) links become links", () => {
