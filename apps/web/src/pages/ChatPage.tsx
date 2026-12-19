@@ -1528,7 +1528,7 @@ function Composer(props: {
   conversation: () => Promise<string>;
   /**
    * The conversation's files on the server (unsent ones are shown as chips); undefined while they are not read yet —
-   * picked files wait for them (#376 review 3).
+   * picked files are counted on a read of their own meanwhile (#376 reviews 3 and 4).
    */
   existingFiles: readonly UploadedFile[] | undefined;
   /** Its conversation when known: its big uploads (#376) come back here as chips when it mounts again. */

@@ -9,8 +9,8 @@ import type { Outgoing } from "./outbox.js";
  * pair (#376 review 3, plan `NewChatTarget`): a new chat's big upload made a conversation and something of it is left
  * there (plan v2 P8); this decides, from one fresh read, whether this screen goes on with it.
  * - `own`: a conversation of its own (no such conversation, or decided so) — as ever.
- * - `reading`: the first read is on its way — nothing is sent meanwhile, and picked files wait (their places are
- *   counted once it is known).
+ * - `reading`: the first read is on its way — nothing is sent meanwhile; picked files wait for where they go
+ *   (`forFiles`, review 4 — their places counted on its read).
  * - `goesOn`: that conversation, with its list as read.
  */
 export type TargetState =

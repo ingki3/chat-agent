@@ -402,7 +402,7 @@ const BIG = FILE_LIMITS.bytes + 1024;
 const PIECE32 = 32 * 1024 * 1024;
 const now: {
   items: Attachment[];
-  add: (p: Iterable<File>) => void;
+  add: (p: Iterable<File>, folders?: number) => void;
   remove: (k: string) => void;
   drop: (ids: readonly string[]) => void;
   settled: () => boolean;
@@ -417,8 +417,10 @@ const now: {
 let listed: UploadedFile[] | undefined = [];
 /** The conversation the composer shows (a new chat that stops going on with it: undefined). */
 let shown: string | undefined = "B";
+/** The new chat's fresh read of where its files go (#376 review 4) — none: the list given counts. */
+let fresh: (() => Promise<readonly UploadedFile[]> | undefined) | undefined;
 function Composer() {
-  const a = useAttachments(B, listed, undefined, undefined, { conversationId: shown });
+  const a = useAttachments(B, listed, undefined, undefined, { conversationId: shown, fresh });
   useLayoutEffect(() => {
     now.items = a.items;
     now.add = a.add;
@@ -813,6 +815,27 @@ describe("places: counted on a list that is read, and again right before a big u
     page!.win.dispatchEvent(after);
     expect(after.defaultPrevented).toBe(false);
     b.close();
+  });
+
+  it("the new chat's conversation still to be decided: a file is counted on its fresh read (one read for it); a folder dropped alone reads nothing", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    const read = vi.fn(async (): Promise<readonly UploadedFile[]> => many(20));
+    fresh = () => read();
+    const upload = vi.spyOn(files, "upload");
+    try {
+      await open(b);
+      now.add([], 1);
+      await settle();
+      expect([read.mock.calls.length, now.items.map((a) => a.status)]).toEqual([0, ["failed"]]);
+      now.add([new File(["x"], "a.txt")]);
+      await until(() => now.items.length === 2 && now.items[1]!.status === "failed");
+      expect([read.mock.calls.length, now.items[1]!.error]).toEqual([1, TOO_MANY_FILES_TEXT]);
+      expect(upload).not.toHaveBeenCalled();
+    } finally {
+      fresh = undefined;
+      b.close();
+    }
   });
 
   it("…taken out (✕) while it waits: never uploaded", async () => {

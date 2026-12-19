@@ -219,6 +219,32 @@ describe("the first send: the target and its files checked when it is actually s
     expect(sentTo(t.sent)).toEqual([["CB", []]]);
   });
 
+  it("files picked while the first send is checked, on their way there when the check finds a text from another tab: their chips go with the screen's turn to its own conversation (their uploads go on there) — the next Enter sends none of them", async () => {
+    const t = await scene();
+    await t.pick(new File(["x"], "first.txt"));
+    const first = (await t.uploaded.mock.results[0]!.value) as UploadedFile;
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    // Another tab writes there; this screen's check of its first send is on its way.
+    t.db.used = true;
+    await t.edit("hello");
+    await t.enter();
+    const upload = held<UploadedFile>();
+    t.uploaded.mockImplementationOnce(() => upload.promise);
+    await t.pick(new File(["y"], "second.txt"));
+    await t.pick(bigFile());
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA", "CA"]);
+    expect(t.b.list().map((e) => e.conversationId)).toEqual(["CA"]);
+    read.resolve([FA, first]);
+    await t.tick();
+    expect(t.chips()).toHaveLength(0);
+    upload.resolve({ ...FA, id: "FC", uploadId: "UC", name: "c.txt", kind: "txt" } as UploadedFile);
+    await t.tick();
+    expect(t.chips()).toHaveLength(0);
+    await t.enter();
+    expect(sentTo(t.sent)).toEqual([["CB", []]]);
+  });
+
   it("the text edited while the first send was checked (it stopped), then the file removed elsewhere: the next Enter is checked again — nothing removed is sent", async () => {
     const t = await scene();
     await t.edit("first");

@@ -187,9 +187,9 @@ function holdUnload(): () => void {
 /**
  * `conversation()`: the conversation to upload to (the new-chat screen makes one on the first file);
  * `known`: the conversation's files on the server (sent ones count towards the 20 too) — undefined while they are not
- * read yet (#376 review 3: never taken for an empty list — files picked meanwhile wait, shown as waiting chips, and
- * their places are counted once it is here). Unsent ones — uploaded before a reload or on another device — come back
- * as chips, so they can be sent or removed (review #102).
+ * read yet (#376 review 3: never taken for an empty list — files picked meanwhile are counted on a read of their own,
+ * big ones in the account's uploads from the pick: `add`, review 4). Unsent ones — uploaded before a reload or on
+ * another device — come back as chips, so they can be sent or removed (review #102).
  */
 export function useAttachments(
   conversation: () => Promise<string>,
@@ -265,6 +265,8 @@ export function useAttachments(
   }, [handed, watch]);
   /** This composer's uploads under way (#361 review 2): their files are those chips, whatever a list says first. */
   const underWay = useRef<UnderWay>(new Map());
+  /** The conversation each chip's upload went to, once known (by chip key). */
+  const uploadTo = useRef(new Map<string, string>());
   const register = useCallback((restored: Attachment[]) => {
     itemsRef.current = [...restored, ...itemsRef.current];
     setItems((xs) => [...restored, ...xs]);
@@ -363,6 +365,7 @@ export function useAttachments(
         void (async () => {
           try {
             const id = await conversation();
+            uploadTo.current.set(a.key, id);
             // Cancelled while the conversation was being made: never sent at all (review #102 7차).
             if (discarded.has(uploadId)) {
               underWay.current.delete(uploadId);
@@ -452,8 +455,10 @@ export function useAttachments(
   const add = useCallback(
     (picked: Iterable<File>, folders = 0) => {
       const files = [...picked];
-      const freshRead = freshRef.current?.();
-      if (freshRead === undefined && known !== undefined) return addNow(files, folders, existing);
+      // (Folders alone: nothing to decide.)
+      const freshRead = files.length ? freshRef.current?.() : undefined;
+      if (freshRead === undefined && (known !== undefined || !files.length))
+        return addNow(files, folders, existing);
       const now = big ? files.filter((f) => isBigUpload(f.name, f.size)) : [];
       if (now.length) addNow(now, 0, undefined);
       const later = files.filter((f) => !now.includes(f));
@@ -505,9 +510,20 @@ export function useAttachments(
     const was = shownHere.current;
     shownHere.current = conversationId;
     const keys = new Set([...broughtIn.current].filter(([, c]) => c !== conversationId).map(([k]) => k));
-    if (was !== undefined && was !== conversationId)
+    if (was !== undefined && was !== conversationId) {
+      // …and the chips of uploads that went there, under way too (#376 review 4: a file picked while the first send
+      // was checked) — never a file of that conversation sent from here.
+      const there = new Set(
+        (big?.list() ?? []).flatMap((e) => (e.conversationId === was ? [e.uploadId] : [])),
+      );
       for (const x of itemsRef.current)
-        if (x.status === "done" && x.file?.conversationId === was) keys.add(x.key);
+        if (
+          (x.status === "done" && x.file?.conversationId === was) ||
+          uploadTo.current.get(x.key) === was ||
+          (x.uploadId !== undefined && there.has(x.uploadId))
+        )
+          keys.add(x.key);
+    }
     if (keys.size) {
       for (const k of keys) broughtIn.current.delete(k);
       itemsRef.current = itemsRef.current.filter((x) => !keys.has(x.key));
