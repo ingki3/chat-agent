@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   ArtifactRefPart,
@@ -739,7 +739,10 @@ const REAL_SKILL: BundledSkill = {
   entry: "/fixture/map-places-skill/scripts/map_places.py",
 };
 
-async function startReal(stdout: (query: string) => string, o: { rescrubDelayMs?: number } = {}) {
+async function startReal(
+  stdout: (query: string) => string,
+  o: { rescrubDelayMs?: number; shared?: boolean } = {},
+) {
   const log: string[] = [];
   const stream = new Writable({
     write(chunk, _enc, cb) {
@@ -774,13 +777,15 @@ async function startReal(stdout: (query: string) => string, o: { rescrubDelayMs?
       }),
     },
   });
-  closers.push(() => app.close());
-  closers.push(() => {
+  const close = async () => {
+    await app.close();
     knownSecrets.remove(NAVER_ID);
     knownSecrets.remove(NAVER_SECRET);
-  });
+  };
+  // `shared`: one app for a whole describe — closed by its caller (`close`), not after each test.
+  if (!o.shared) closers.push(close);
   const f = await createFamily(app);
-  return { app, f, log };
+  return { app, f, log, close };
 }
 
 describe("through the real runner's masking order (#362 round 1)", () => {
@@ -897,64 +902,84 @@ describe("through the real runner's masking order (#362 round 1)", () => {
  * starts in them leaves no link either way.
  */
 describe("the link's 150 characters (#362 rounds 3–4, C1·C15)", () => {
-  const FAR = "synthFarSecret7Qw3Zp";
-  afterEach(() => knownSecrets.remove(FAR));
-  const output = (address: string) => () =>
-    JSON.stringify({
-      ok: true,
-      places: [{ name: "합성 먼 가게", category: "카페", address, roadAddress: "" }],
-    });
   /**
-   * Name (7) + space + "서울특별시 중구 " (9) + filler: the secret's first character at `at` (from 0) in the words the
-   * link searches — 17 and 142~149 in the link's 150 characters (142: 8 of them in it; 143~149: 1~7, fewer than a
-   * masked tail holds — #362 round 4), 150, 151 and 158 past them.
+   * A row without coordinates links to the first 150 characters of its name and address. A secret whose first
+   * character is at `at` (from 0) in those words: 17 and 142~149 in them (142: 8 of its characters in the link; 143~149:
+   * 1~7, fewer than a masked tail holds — round 4), 150, 151 and 158 past them. Registered before the answer (masked as
+   * the skill's result comes in, the real runner's order) and after it (read, replayed, and stored by the rescrub):
+   * the same cell, and the same link — or none. A secret of its own at each place (one registry for every app).
    */
-  const addressAt = (at: number) => `서울특별시 중구 ${"가".repeat(at - 17)}${FAR} 9-9`;
+  const AT = [17, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 158];
+  const secretAt = (at: number) => `synthFarSecret7Qw3Zp${at}`;
+  /** Name (7) + space + "서울특별시 중구 " (9) + filler: the secret at `at`. */
+  const addressAt = (at: number) => `서울특별시 중구 ${"가".repeat(at - 17)}${secretAt(at)} 9-9`;
+  // The search's words say where: "먼 곳 143".
+  const output = (query: string) => {
+    const at = Number(/(\d+)$/.exec(query)?.[1] ?? 17);
+    return JSON.stringify({
+      ok: true,
+      places: [{ name: "합성 먼 가게", category: "카페", address: addressAt(at), roadAddress: "" }],
+    });
+  };
   const linkOf = (parts: readonly MessagePart[]) => tables(parts)[0]!.map!.places[0]!.url;
   const cellOf = (parts: readonly MessagePart[]) => tables(parts)[0]!.rows[0]!.address;
+  type Real = Awaited<ReturnType<typeof startReal>>;
+  /** Registered before the answer; after it, read and replayed (its rescrub waits 10 minutes); after it, rescrubbed. */
+  let before: Real;
+  let after: Real;
+  let rescrubbed: Real;
+  beforeAll(async () => {
+    // Three apps (a few seconds on CI): a limit of their own.
+    before = await startReal(output, { shared: true });
+    after = await startReal(output, { rescrubDelayMs: 600_000, shared: true });
+    rescrubbed = await startReal(output, { rescrubDelayMs: 0, shared: true });
+  }, 30_000);
+  afterAll(async () => {
+    for (const r of [before, after, rescrubbed]) await r?.close();
+  });
+  afterEach(() => {
+    for (const at of AT) knownSecrets.remove(secretAt(at));
+  });
 
-  it.each([17, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 158])(
+  it.each(AT)(
     "a secret in a row's address from %i — the same link (or none) registered before or after the answer",
     async (at) => {
+      const secret = secretAt(at);
       const address = addressAt(at);
-      const link = at >= 150;
+      // Two answers stored as they came: one to read and replay, one to rescrub.
+      const c2 = after.app.conversations!.create(after.f.users.owner.id);
+      const a2 = await ask(after.app, after.f.cookies.owner, c2.id, `/places 먼 곳 ${at}`);
+      expect(cellOf(a2.parts)).toBe(address);
+      const c3 = rescrubbed.app.conversations!.create(rescrubbed.f.users.owner.id);
+      const a3 = await ask(rescrubbed.app, rescrubbed.f.cookies.owner, c3.id, `/places 먼 곳 ${at}`);
+      knownSecrets.add(secret);
       // Before the answer: masked as the skill's result comes in.
-      knownSecrets.add(FAR, { fresh: true });
-      const first = await startReal(output(address));
-      const c1 = first.app.conversations!.create(first.f.users.owner.id);
-      const a1 = await ask(first.app, first.f.cookies.owner, c1.id, "/places 먼 곳");
+      const c1 = before.app.conversations!.create(before.f.users.owner.id);
+      const a1 = await ask(before.app, before.f.cookies.owner, c1.id, `/places 먼 곳 ${at}`);
       const masked = cellOf(a1.parts);
-      expect(masked).toBe(address.replace(FAR, REDACTED));
+      expect(masked).toBe(address.replace(secret, REDACTED));
       const shown = linkOf(a1.parts);
-      if (link)
+      if (at >= 150)
         expect(new URL(shown).searchParams.get("query")).toBe(
           [...`합성 먼 가게 ${address}`].slice(0, 150).join("").trim(),
         );
       else expect(shown).toBe("");
-      knownSecrets.remove(FAR);
-      // After the answer: stored as it came, then registered — read and replayed before the rescrub.
-      const second = await startReal(output(address), { rescrubDelayMs: 600_000 });
-      const c2 = second.app.conversations!.create(second.f.users.owner.id);
-      const a2 = await ask(second.app, second.f.cookies.owner, c2.id, "/places 먼 곳");
-      expect(cellOf(a2.parts)).toBe(address);
-      knownSecrets.add(FAR);
-      const read = await readBack(second.app, second.f.cookies.owner, c2.id);
-      const replay = await replayed(second.app, second.f.cookies.owner, a2.run.id);
+      // After the answer: read and replayed before the rescrub.
+      const read = await readBack(after.app, after.f.cookies.owner, c2.id);
+      const replay = await replayed(after.app, after.f.cookies.owner, a2.run.id);
       const update = replay.events.find((e) => e.type === "part_update") as { part: MessagePart };
       for (const parts of [read.parts, [update.part]]) {
         expect(cellOf(parts)).toBe(masked);
         expect(linkOf(parts)).toBe(shown);
       }
       // And as the background rescrub stores it.
-      knownSecrets.remove(FAR);
-      const third = await startReal(output(address), { rescrubDelayMs: 0 });
-      const c3 = third.app.conversations!.create(third.f.users.owner.id);
-      const a3 = await ask(third.app, third.f.cookies.owner, c3.id, "/places 먼 곳");
-      knownSecrets.add(FAR);
-      await third.app.storedRescrub!.idle();
-      const stored = third.app.conversations!.messageById(a3.run.assistantMessageId)!.parts as MessagePart[];
+      await rescrubbed.app.storedRescrub!.idle();
+      const stored = rescrubbed.app.conversations!.messageById(a3.run.assistantMessageId)!
+        .parts as MessagePart[];
       expect(cellOf(stored)).toBe(masked);
       expect(linkOf(stored)).toBe(shown);
     },
+    // Three answers and a rescrub each (0.5–1.5 s here, a few times that on CI): a limit of its own.
+    20_000,
   );
 });
