@@ -680,6 +680,19 @@ describe("restored chips are matched by their upload (#376 review 2)", () => {
     expect(now.items).toEqual([]);
   });
 
+  it("a failed big upload brought in for a conversation the composer no longer shows: its chip goes too", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    server.fail.start = [() => new ApiError(507, "upload_disk_full")];
+    const { b } = uploads(server);
+    b.add({ uploadId: "f1", file: audio(BIG), conversation: B, fromNewChat: true });
+    await until(() => entry(b, "f1")?.state === "failed");
+    await open(b);
+    expect(now.items.map((a) => [a.status, a.file])).toEqual([["failed", undefined]]);
+    shown = undefined;
+    await settle();
+    expect(now.items).toEqual([]);
+  });
+
   it("chips brought in for a conversation the composer no longer shows (a new chat that does not go on): gone from it, their upload goes on", async () => {
     const server = fakeServer({ piece: PIECE32 });
     const { b } = uploads(server);

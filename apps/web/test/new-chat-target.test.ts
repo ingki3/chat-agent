@@ -176,6 +176,34 @@ describe("NewChatTarget — one read decides; breaks are read again; only the ne
     expect(qc.getQueryData(["files", C])).toEqual(sent);
   });
 
+  it("a first read answered after a newer one went on with the conversation (a real QueryClient): neither its list nor its verdict lands", async () => {
+    const qc = new QueryClient();
+    const f1 = file({ uploadId: "u1" });
+    const f2 = file({ uploadId: "u2", id: "f-u2" });
+    const old = held<readonly UploadedFile[]>([f1]);
+    const { t } = target({ files: [old.read, async () => [f1, f2]], mine: ["u1", "u2"], qc });
+    t.open();
+    expect(await t.forFiles()).toEqual({ goesOn: true, list: [f1, f2] });
+    old.go();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f1, f2] });
+    expect(qc.getQueryData(["files", C])).toEqual([f1, f2]);
+  });
+
+  it("a send's read answered after the screen is gone (it was not cut): the view, the cache and the new chat stay as they were", async () => {
+    const f1 = file({ uploadId: "u1" });
+    const r = held<readonly UploadedFile[]>([{ ...f1, messageId: "m1" }]);
+    const { t, forgot, written } = target({ files: [async () => [f1], r.read] });
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    const send = t.forSend([f1.id], [f1.id]);
+    t.close();
+    r.go();
+    expect(await send).toEqual({ drop: [f1.id] });
+    expect([t.state.kind, written.length]).toEqual(["goesOn", 1]);
+    expect(forgot).not.toHaveBeenCalled();
+  });
+
   it("a read that ends after the screen is gone changes nothing (and gives nothing up)", async () => {
     const r = held<readonly UploadedFile[]>([]);
     const { t, forgot, written } = target({ files: [r.read] });
