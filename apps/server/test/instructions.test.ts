@@ -251,8 +251,9 @@ describe("templates", () => {
   it("#386 (common@15): a named format first, else html — the common section and the tool description agree", () => {
     const common = defaultTemplates().common.body;
     const rules = artifactRules().join("\n");
+    // The scope is part of the rule (review round 2): written documents, with their examples — not every artifact.
     expect(rules).toContain(
-      "글 문서 아티팩트는 사용자가 형식(마크다운·HTML 등)을 말하면 그 형식이 먼저다 — 다이어그램·시각 요소가 필요해도 그 형식으로 만든다.",
+      "- 보고서·정리·메모·계획·안내 같은 글 문서 아티팩트는 사용자가 형식(마크다운·HTML 등)을 말하면 그 형식이 먼저다 — 다이어그램·시각 요소가 필요해도 그 형식으로 만든다.",
     );
     expect(rules).toContain("형식을 말하지 않은 글 문서는 기본 `html`로 만든다.");
     expect(rules).toContain(
@@ -267,7 +268,7 @@ describe("templates", () => {
     expect(common).toContain("- 일반 답변과 마크다운 아티팩트에서만 쓴다");
     const tool = ARTIFACT_CREATE_TOOL.description;
     expect(tool).toContain(
-      "a format the user names comes first: use that format (markdown, HTML, …) even when the document needs a diagram.",
+      "For a written document (report, summary, notes, plan, guide), a format the user names comes first: use that format (markdown, HTML, …) even when the document needs a diagram.",
     );
     expect(tool).toContain(
       "When no format is named, use html by default, but markdown for a document that needs a mermaid diagram or a chart, stats, steps, compare or timeline block or a callout",
@@ -282,19 +283,25 @@ describe("templates", () => {
   it("#386 (C1): a named format comes first — the html default and its markdown exception are for no format only", () => {
     const rules = artifactRules();
     // The first rule is the named format, and it covers a document that needs a diagram or a visual element.
-    expect(rules[0]).toMatch(/^- .*사용자가 형식\(마크다운·HTML 등\)을 말하면 그 형식이 먼저다/);
+    expect(rules[0]).toMatch(
+      /^- 보고서·정리·메모·계획·안내 같은 글 문서 아티팩트는 사용자가 형식\(마크다운·HTML 등\)을 말하면 그 형식이 먼저다/,
+    );
     expect(rules[0]).toContain("다이어그램·시각 요소가 필요해도 그 형식으로 만든다");
     // Every later rule that names a kind to make is one for a document with no format named.
     const kinds = rules.slice(1).filter((l) => /`(html|markdown)`/.test(l));
     expect(kinds.length).toBeGreaterThan(0);
     for (const l of kinds) expect(l.startsWith("- 형식을 말하지 않은 글 문서는")).toBe(true);
-    // The tool description: the named format first, then one sentence holds both the html default and the markdown
-    // exception, under "When no format is named" — no other sentence names a kind to use.
+    // The tool description: for a written document, the named format first; the very next sentence holds both the html
+    // default and the markdown exception, under "When no format is named" — so it keeps the written-document scope — and
+    // no other sentence names a kind to use.
     const tool = ARTIFACT_CREATE_TOOL.description;
-    const first = tool.indexOf("a format the user names comes first");
+    const first = tool.indexOf(
+      "For a written document (report, summary, notes, plan, guide), a format the user names comes first",
+    );
     const none = tool.indexOf("When no format is named, ");
     expect(first).toBeGreaterThan(-1);
     expect(none).toBeGreaterThan(first);
+    expect(tool.slice(first, none)).toMatch(/^For a written document \([^)]*\), [^.]*\. $/);
     const noneSentence = tool.slice(none, tool.indexOf(". ", none) + 1);
     expect(noneSentence).toContain(
       "use html by default, but markdown for a document that needs a mermaid diagram",
