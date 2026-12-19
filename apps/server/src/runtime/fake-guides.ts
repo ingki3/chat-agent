@@ -6,8 +6,8 @@ import { REPORT_PAGE12 } from "./fake-files.js";
  * run did ("…새로 만들었어요"), a line with only the link to the artifact it made, the report's features as a list, a
  * `[!NOTE]` box and a closing offer. Used by the FakeRuntime (`/guide-web`, `/guide-file`, FAKE_RUNTIME=1 — the e2e
  * run) and by the Claude and Codex replays, so the same answer goes through every runtime. The calls are real calls
- * of our tools; the answer's link is the address `artifact_create` returned (`{{$6.url}}`, the FakeRuntime's
- * `textRefs` — the replays fill it in the same way).
+ * of our tools; the answer's link is the address `artifact_create` returned (`{{$6.url}}`, filled in by `fillRefs` —
+ * the FakeRuntime's `textRefs` and the replays alike).
  *
  * - `web`: two fixture pages read and four of their passages cited (the e2e on every machine, the Linux CI too).
  * - `file`: the conversation's first upload (`fixtures/extract/report.pdf`) read and four of its passages cited

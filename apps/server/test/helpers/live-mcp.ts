@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { refValue, resolveRefs } from "../../src/runtime/fake-citations.js";
+import { fillRefs, resolveRefs } from "../../src/runtime/fake-citations.js";
 
 /**
  * A tool call the scripted runtimes (claude-replay / codex-replay) make for real against our MCP server, through
@@ -38,17 +38,14 @@ export const liveArgs = (args: unknown): unknown => resolveRefs(args, (id) => an
 
 /**
  * A recorded message with each `{{$<id>.<path>}}` in its strings filled in from earlier live calls' answers (#391: the
- * address of the artifact a live `artifact_create` made, written into the answer — the FakeRuntime's `textRefs`). A
- * message without one is the same message; a reference that does not resolve stays as written.
+ * address of the artifact a live `artifact_create` made, written into the answer). The rule is the FakeRuntime's
+ * `textRefs` — one function, `fillRefs` (D1); only the walk through a message is the replays'. A message without one
+ * is the same message.
  */
 export function liveText<T>(m: T): T {
   if (!JSON.stringify(m).includes("{{$")) return m;
   const fill = (v: unknown): unknown => {
-    if (typeof v === "string")
-      return v.replace(/\{\{(\$[\w-]+\.[\w.]+)\}\}/g, (all, ref: string) => {
-        const x = refValue(ref, (id) => answers.get(id));
-        return typeof x === "string" ? x : all;
-      });
+    if (typeof v === "string") return fillRefs(v, (id) => answers.get(id));
     if (Array.isArray(v)) return v.map(fill);
     if (v && typeof v === "object")
       return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)]));

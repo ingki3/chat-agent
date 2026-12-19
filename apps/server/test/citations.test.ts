@@ -2570,6 +2570,87 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
       "- 인쇄하기 좋게 꾸몄어요",
     ]);
   });
+
+  // Review 1 (PR #408): the boundary inputs the first review reproduced, each next to the form that already held.
+  const box = (type: string, ...lines: string[]) =>
+    [`> [!${type}]`, ...lines.map((l) => `> ${l}`)].join("\n");
+  const own = (type: string, ...lines: string[]) => box(type, ...lines).slice(2);
+
+  it("review 1 ③: in a box, a number on its first line is a fact — a list's own marker is where the parser says", () => {
+    // Right after the marker line, `2026.` and `3)` cannot begin a list (only `1.` interrupts a paragraph): the
+    // paragraph's words, and a number there is a fact.
+    for (const t of ["2026. 상반기 매출은 늘었어요.", "3) 표와 그래프를 넣었어요"])
+      expect(flagged(box("NOTE", t)), t).toEqual([own("NOTE", t)]);
+    // A real item with its number alone on the first line and its words on the next: the number is its marker.
+    expect(flagged(box("NOTE", "1. 첫 항목", "2.", "   다음 항목"))).toEqual([]);
+    expect(flagged(box("TIP", "- [ ] 표와 그래프를 넣었어요"))).toEqual([]);
+    // The same item with a number in its words: a fact, flagged as the screen draws it, from its marker.
+    expect(flagged(box("NOTE", "1. 첫 항목", "2.", "   3쪽으로 줄였어요"))).toEqual([
+      "2.\n>    3쪽으로 줄였어요",
+    ]);
+    // After a blank line `2026.` does begin a list: the screen numbers the item with it — its marker, not its words.
+    expect(flagged(box("NOTE", "", "2026. 상반기 매출은 늘었어요."))).toEqual([]);
+  });
+
+  it("review 1 ③: a box's 160 characters are code points — one outside the BMP is one; ranges stay UTF-16", () => {
+    const l1 = "안내".repeat(40);
+    const l160 = "문장".repeat(39) + "요📄";
+    const l161 = "문장".repeat(39) + "이요📄";
+    expect([...(l1 + l160)].length).toBe(160);
+    expect((l1 + l160).length).toBe(161);
+    expect(flagged(box("NOTE", l1, l160))).toEqual([]);
+    // Over the limit, flagged: the range is the unit's own UTF-16 offsets, and so is the next one's after it.
+    const after = "신청은 금요일에 마감돼요.";
+    expect(flagged(`${box("NOTE", l1, l161)}\n\n${after}`)).toEqual([own("NOTE", l1, l161), after]);
+  });
+
+  it("review 1 ④: a clause joined under emphasis is joined — read with the marks off too; unsure, flagged", () => {
+    for (const t of [
+      "신청은 *가능하나* 다시 확인해 드릴 수 있어요.",
+      "*표나* 그래프로 정리해 드릴 수 있어요.",
+      "신청은 _마감됐으나_ 다시 열어 드릴 수 있어요.",
+      "신청은 ~~마감됐지만~~ 다시 열어 드릴 수 있어요.",
+      "신청이 *마감됐다는* 점도 알려 드릴게요.",
+      "신청이 마*감됐다*는 점도 알려 드릴 수 있어요.",
+      // `*` right before `나`: the words say `PDF나`, the marks do not — unsure, so flagged as before (기본값 11).
+      "*PDF*나 Word로 드릴 수 있어요.",
+      // Any other mark where the ending's word ends: the ending all the same (unsure — flagged).
+      "신청은 가능하나… 다시 확인해 드릴 수 있어요.",
+      "신청은 마감됐으나—다시 열어 드릴 수 있어요.",
+      '신청이 "마감됐다는" 점도 알려 드릴 수 있어요.',
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // As before: `나` right after a Latin word, bold or not, and an offer with no clause.
+    for (const t of [
+      "PDF나 Word로 드릴 수 있어요.",
+      "**PDF**나 Word로 드릴 수 있어요.",
+      "원하시면 *요약본*으로도 만들어 드릴게요.",
+    ])
+      expect(flagged(t), t).toEqual([]);
+  });
+
+  it("review 1 ②: a link by reference is the link the screen draws — its definition's address, checked as any", () => {
+    const doc = (address: string) => `[보고서 열기][doc]\n\n[doc]: ${address}`;
+    // This conversation's artifact, by a full, a collapsed or a shortcut reference: a guide, after the one lookup.
+    const asked: string[] = [];
+    const counted: OwnArtifact = (id) => (asked.push(id), ours(id));
+    expect(flagged(doc(OWN), counted)).toEqual([]);
+    expect(asked).toEqual(["own-artifact"]);
+    expect(flagged(`[doc][]\n\n[doc]: ${OWN}`)).toEqual([]);
+    expect(flagged(`[Doc]\n\n[DOC]: <${OWN}> "보고서"`)).toEqual([]);
+    // Another conversation's, an address that is not exactly the artifact's, a failing lookup: flagged.
+    for (const address of [OTHER, `${OWN}/v/1/raw`, "https://example.com/report"])
+      expect(flagged(doc(address)), address).toEqual(["[보고서 열기][doc]"]);
+    const failing: OwnArtifact = () => {
+      throw new Error("artifact store unavailable");
+    };
+    expect(flagged(doc(OWN), failing)).toEqual(["[보고서 열기][doc]"]);
+    // The first definition of a label is the one the screen follows.
+    expect(flagged(`${doc(OTHER)}\n[doc]: ${OWN}`)).toEqual(["[보고서 열기][doc]"]);
+    expect(flagged(`${doc(OWN)}\n[doc]: ${OTHER}`)).toEqual([]);
+    // No definition: no link on the screen, only its words — flagged.
+    expect(flagged("[보고서 열기][nowhere]")).toEqual(["[보고서 열기][nowhere]"]);
+  });
 });
 
 describe("citations and known secrets (#78)", () => {

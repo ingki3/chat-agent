@@ -27,6 +27,7 @@ import { FakeRuntime, type FakeScript, type FakeStep, defaultScript } from "../s
 import {
   CITATION_SCENARIOS,
   FIXTURE_PAGES,
+  fillRefs,
   fixtureWebWorker,
   MANY_BAD,
   MANY_PAGES,
@@ -1006,6 +1007,33 @@ const guideCodexTurn = () => ({
   ],
 });
 
+/**
+ * #391 D1 (review 1): an answer with what `artifact_create` answered — its address (a string), its version (a count)
+ * and a path that leads nowhere — filled in by the one rule of the FakeRuntime and the replays (`fillRefs`).
+ */
+const REFS = "/guide-refs";
+const REFS_CALL = {
+  tool: "artifact_create",
+  input: { kind: "markdown", title: "참조 확인", content: "# 참조 확인" },
+} as const;
+const REFS_TEXT = "[열기]({{$0.url}}) · {{$0.version}}판 · {{$0.nowhere}}";
+const refsClaudeTurn = (): SDKMessage[] => [
+  sdk.init({ session: crypto.randomUUID() }),
+  liveCall("0", REFS_CALL.tool, REFS_CALL.input) as unknown as SDKMessage,
+  sdk.delta(REFS_TEXT),
+  sdk.result(),
+];
+const refsCodexTurn = () => ({
+  threadId: cx.threadId,
+  turnId: cx.turnId,
+  messages: [
+    liveCall("0", REFS_CALL.tool, REFS_CALL.input) as unknown as Record<string, unknown>,
+    cx.delta(REFS_TEXT),
+    cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
+    cx.completed("completed"),
+  ],
+});
+
 const unwired = (a: RuntimeAdapter): RuntimeAdapter => ({
   id: a.id,
   capabilities: () => ({ ...a.capabilities(), needsConnection: false }),
@@ -1023,7 +1051,11 @@ function claude(): RuntimeAdapter {
       auth: { kind: "api_key", apiKey: "sk-ant-api03-TESTKEY-" + "x".repeat(20) },
     }),
     query: replayQuery(
-      { ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, claudeTurn(n)])), [GUIDE]: guideClaudeTurn() },
+      {
+        ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, claudeTurn(n)])),
+        [GUIDE]: guideClaudeTurn(),
+        [REFS]: refsClaudeTurn(),
+      },
       log,
       1,
     ),
@@ -1042,7 +1074,11 @@ function codex(): RuntimeAdapter {
       auth: { kind: "api_key", apiKey: "sk-proj-TESTKEY" + "x".repeat(30) },
     }),
     spawn: replaySpawn(
-      { ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, codexTurn(n)])), [GUIDE]: guideCodexTurn() },
+      {
+        ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, codexTurn(n)])),
+        [GUIDE]: guideCodexTurn(),
+        [REFS]: refsCodexTurn(),
+      },
       newLog(),
       { delayMs: 1 },
     ),
@@ -1139,6 +1175,50 @@ describe("#391 C1: the case in both runtimes (수용 기준 11)", () => {
         );
       }
       expect(notes.codex).toEqual(notes["claude-code"]);
+    },
+  );
+
+  it("D1 (review 1): `fillRefs` — a string as it is, a finite count as its digits, anything else as written", () => {
+    const outputs: Record<string, unknown> = {
+      "0": { url: "/a/x", n: 3, empty: "", nan: Number.NaN, inf: Infinity, o: { k: 1 }, yes: true },
+    };
+    const refs =
+      "{{$0.url}}|{{$0.n}}|{{$0.empty}}|{{$0.nan}}|{{$0.inf}}|{{$0.o}}|{{$0.yes}}|{{$0.none}}|{{$1.url}}";
+    expect(fillRefs(refs, (id) => outputs[id])).toBe(
+      "/a/x|3||{{$0.nan}}|{{$0.inf}}|{{$0.o}}|{{$0.yes}}|{{$0.none}}|{{$1.url}}",
+    );
+    // A value is written as it is — no replacement patterns in it.
+    expect(fillRefs("{{$0.s}}", () => ({ s: "$& $1" }))).toBe("$& $1");
+  });
+
+  it(
+    "D1 (review 1): the FakeRuntime and both replays fill an answer's references alike — an address, a count",
+    { timeout: 30_000 },
+    async () => {
+      // The answer with the address the call made standing as `<url>` (it differs per run).
+      const written = (r: Result) => {
+        const card = r.parts.find((p) => p.type === "artifact_ref") as { artifactId: string } | undefined;
+        expect(card).toBeDefined();
+        return r.text.replace(artifactPath(card!.artifactId), "<url>");
+      };
+      const expected = "[열기](<url>) · 1판 · {{$0.nowhere}}";
+      const runtimes = new RuntimeRegistry();
+      runtimes.register(unwired(claude()));
+      runtimes.register(unwired(codex()));
+      const replays = await start(runtimes);
+      for (const rt of ["claude-code", "codex"]) {
+        const c = replays.app.conversations!.create(replays.f.users.owner.id);
+        const r = await replays.send(replays.f.cookies.owner, c.id, REFS, rt);
+        expect(r.run.runtime).toBe(rt);
+        expect(written(r), rt).toBe(expected);
+      }
+      const script: FakeScript = (input, memory) =>
+        input.text === REFS
+          ? [{ call: REFS_CALL.tool, input: { ...REFS_CALL.input } }, { textRefs: REFS_TEXT }]
+          : defaultScript(input, memory);
+      const faked = await start(fake(script));
+      const c = faked.app.conversations!.create(faked.f.users.owner.id);
+      expect(written(await faked.send(faked.f.cookies.owner, c.id, REFS)), "fake").toBe(expected);
     },
   );
 });

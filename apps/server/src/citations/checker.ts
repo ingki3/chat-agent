@@ -118,15 +118,17 @@ export function firstToolAt(parts: readonly MessagePart[]): number {
 /**
  * A clause joined to another ("…니", "…서", "…고", "…지만", "…는데", "since", "and" …). `나` after a Korean word joins
  * clauses ("마감됐으나", "가능하나") and cannot be told by its letters from one joining two nouns ("표나 그래프") — read as
- * a clause; right after a word of Latin letters it joins two nouns (`PDF나 Word`, #391 D3): no clause.
+ * a clause; right after a word of Latin letters it joins two nouns (`PDF나 Word`, #391 D3): no clause. An ending is
+ * where its word ends — a space or any mark that is no letter or digit after it (`가능하나…`, `"…다는"`, #391 review 1:
+ * unsure, read as the ending).
  */
 const CONNECTIVE =
-  /(?:니까?|서|고|지만|는데|은데|던데|으며|며|면서|므로|라|(?<![A-Za-z])나|만)[,]?\s|[,;:]|\b(?:and|because|since|so|but|as)\b/iu;
+  /(?:니까?|서|고|지만|는데|은데|던데|으며|며|면서|므로|라|(?<![A-Za-z])나|만)(?![\p{L}\p{N}])|[,;:]|\b(?:and|because|since|so|but|as)\b/iu;
 
 /** A complement clause that carries a fact ("양산이 확정됐음을 알려드리겠습니다", "…다는", "…라는"). */
-const COMPLEMENT = /(?:음을|함을|임을|다는|라는|냐는|다고|라고)\s/u;
+const COMPLEMENT = /(?:음을|함을|임을|다는|라는|냐는|다고|라고)(?![\p{L}\p{N}])/u;
 /** "…늘어난 것을 확인했어요" — what was found, said as the object of the step (#202): a statement. */
-const FOUND = /(?:것을|걸|점을|사실을|내용을)\s/u;
+const FOUND = /(?:것을|걸|점을|사실을|내용을)(?![\p{L}\p{N}])/u;
 
 /**
  * A progress note (#202, user decision 2026-11-19 — by position, not by wording): the text right before a tool call
@@ -184,6 +186,9 @@ const OFFER_END =
 const OFFER_IF =
   /^(?:혹시\s*)?(?:더\s*)?(?:원하시면|필요하시면|궁금하시면|괜찮으시면|말씀해\s*주시면|알려\s*주시면|궁금한\s*점이\s*있으면|필요한\s*게\s*있으면)\s*,?\s*/u;
 
+/** Something stated in a sentence: a joined clause, a complement clause, what was found. */
+const states = (s: string) => CONNECTIVE.test(s) || COMPLEMENT.test(s) || FOUND.test(s);
+
 /**
  * A closing offer or question after the last tool call (#202): short, no figure — no decimal digit of any script
  * (`\p{Nd}`, full-width `３` too — #391 정정 ④) — every sentence an offer or a question to the user, nothing stated in
@@ -200,7 +205,11 @@ export function isClosingOffer(text: string, u: TextRange, lastToolAt: number): 
     sentences.length <= 3 &&
     sentences.every((s) => {
       const bare = s.replace(OFFER_IF, "");
-      return OFFER_END.test(bare) && !CONNECTIVE.test(bare) && !COMPLEMENT.test(bare) && !FOUND.test(bare);
+      // Read as written and with the emphasis marks off (`*`, `_`, `~` — #391 review 1): a clause joined under them
+      // ("*가능하나* 다시", "*표나* 그래프") is still joined. Something stated in either reading is a statement — the two
+      // disagreeing ("*PDF*나") is unsure, and unsure is flagged (spec 기본값 11).
+      const plain = s.replace(/[*_~]+/gu, "").replace(OFFER_IF, "");
+      return OFFER_END.test(bare) && !states(bare) && !states(plain);
     })
   );
 }
