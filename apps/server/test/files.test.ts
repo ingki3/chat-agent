@@ -4,7 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { Writable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CSRF_HEADER,
@@ -30,6 +30,13 @@ import { TEXT_COLUMNS } from "../src/secrets/columns.js";
 import { RESCRUB_TABLES } from "../src/secrets/rescrub.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import {
+  addedRows,
+  expectMaskedName,
+  lockWaiters,
+  storedName,
+  syntheticSecret,
+} from "./helpers/stored-name.js";
 
 type App = Awaited<ReturnType<typeof buildApp>>;
 const closers: (() => Promise<unknown> | unknown)[] = [];
@@ -146,7 +153,7 @@ function upload(
   cookie: string,
   conversationId: string,
   name: string,
-  body: Buffer | string,
+  body: Buffer | string | Readable,
   headers: Record<string, string> = {},
 ) {
   return app.inject({
@@ -1268,4 +1275,91 @@ describe("review #102 round 7: cancel records persist, are bounded and expire", 
       "SEARCH upload_cancellations USING COVERING INDEX upload_cancellations_created_idx (created_at<?)",
     );
   });
+});
+
+describe("#376 U1: a known secret in an uploaded file's name, by when it was registered", () => {
+  // Looked at where the name is kept: the row `FileStore.add` returned and `files.name` as stored. The answer and the
+  // list mask the name again on the way out (`toUploadedFile`) — looked at too, but they cannot show what was stored.
+  const MARK = "U1NAMEMARK";
+  async function withSecret() {
+    const t = await newApp();
+    const conv = t.app.conversations!.create(t.f.users.owner.id);
+    const added = addedRows(t.app.files!);
+    closers.push(added.restore);
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    return { ...t, conv, added: added.rows, secret, name: `회의-${MARK}-${secret}.txt` };
+  }
+  /**
+   * Masked in the stored row; in the row `add` returned and the answer too unless the secret came only after the row
+   * went in (`returned: false` — the rescrub's then); in the list; and the log has no name at all.
+   */
+  async function expectMasked(
+    t: Awaited<ReturnType<typeof withSecret>>,
+    answer: Awaited<ReturnType<typeof upload>>,
+    o: { returned: boolean },
+  ) {
+    expect(answer.statusCode, answer.body).toBe(201);
+    const id = answer.json<UploadedFile>().id;
+    expect(t.added.map((r) => r.id)).toEqual([id]);
+    if (o.returned) expectMaskedName(t.added[0]?.name, t.secret, "the row add returned");
+    expectMaskedName(storedName(t.db, id), t.secret, "the stored row");
+    if (o.returned) expectMaskedName(answer.json<UploadedFile>().name, t.secret, "the answer");
+    const listed = await t.app.inject({
+      url: `/api/conversations/${t.conv.id}/files`,
+      headers: { ...LOCAL, cookie: t.f.cookies.owner },
+    });
+    expectMaskedName(listed.json<{ items: UploadedFile[] }>().items[0]?.name, t.secret, "the list");
+    const log = JSON.stringify(t.log);
+    expect.soft(log, "the log").not.toContain(MARK);
+    expect.soft(log, "the log").not.toContain(t.secret);
+  }
+
+  it("registered while its store waits for the file-write lock (a backup holds it): masked in the row add returned and the stored row", async () => {
+    const t = await withSecret();
+    // 1. A backup holds the file-write lock.
+    let release!: () => void;
+    const backup = t.app.fileWrites.exclusive(() => new Promise<void>((r) => (release = r)));
+    const waiting = lockWaiters(t.app.fileWrites);
+    // 2. The upload — its secret not registered yet.
+    const answer = upload(t.app, t.f.cookies.owner, t.conv.id, t.name, "메모\n");
+    // 3. Its store waits for the lock: the lock's own list, read only.
+    await vi.waitFor(() => expect(lockWaiters(t.app.fileWrites)).toBe(waiting + 1), { timeout: 5000 });
+    // 4. Registered the usual way (not `fresh`): a rescrub of the stored rows is scheduled.
+    knownSecrets.add(t.secret);
+    // 5. That rescrub is over — it ran while the row was not in yet.
+    await t.app.storedRescrub!.idle();
+    // 6. The backup lets go.
+    release();
+    await backup;
+    // 7. Looked at as soon as the answer is in: nothing else is waited for.
+    await expectMasked(t, await answer, { returned: true });
+  });
+
+  it.each(["before the upload", "while its body comes in", "after its row went in"] as const)(
+    "registered %s: masked where the name is kept (controls; after the row went in, the rescrub masks it)",
+    async (when) => {
+      const t = await withSecret();
+      if (when === "before the upload") knownSecrets.add(t.secret);
+      const body = new Readable({ read() {} });
+      body.push("메모 ");
+      const answer = upload(t.app, t.f.cookies.owner, t.conv.id, t.name, body);
+      if (when === "while its body comes in") {
+        // Its first bytes are in its temporary file.
+        await vi.waitFor(() => expect(fs.readdirSync(path.join(t.dataDir, "uploads-tmp"))).toHaveLength(1), {
+          timeout: 5000,
+        });
+        knownSecrets.add(t.secret);
+      }
+      body.push("끝\n");
+      body.push(null);
+      const r = await answer;
+      if (when === "after its row went in") {
+        expect(r.statusCode, r.body).toBe(201);
+        knownSecrets.add(t.secret);
+        await t.app.storedRescrub!.idle();
+      }
+      await expectMasked(t, r, { returned: when !== "after its row went in" });
+    },
+  );
 });

@@ -18,6 +18,13 @@ import { FakeRuntime } from "../src/runtime/fake.js";
 import { knownSecrets } from "../src/secrets/known.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 import { probeEvery } from "./helpers/probe.js";
+import {
+  addedRows,
+  expectMaskedName,
+  lockWaiters,
+  storedName,
+  syntheticSecret,
+} from "./helpers/stored-name.js";
 
 /**
  * Big audio and video uploads (#376, spec v2 C1–C10): a start, pieces in order, a finish — checked and stored as an
@@ -2122,4 +2129,111 @@ describe("review 4 — a piece sent again, a piece cut back, a body whose file c
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+// ---- Review 5 of #376, unit U1 (plan units-3): a secret registered while the finish waits for the file-write lock ----
+
+describe("U1 — a known secret in the name, by when it was registered: the finish", () => {
+  // Looked at where the name is kept: the row `FileStore.add` returned and `files.name` as stored. The finish's answer
+  // and the list mask the name again on the way out (`toUploadedFile`) — looked at too, but they cannot show what was
+  // stored.
+  const MARK = "U1NAMEMARK";
+  async function withSecret() {
+    const t = await newApp();
+    const conv = t.app.conversations!.create(t.f.users.owner.id);
+    const added = addedRows(t.app.files!);
+    closers.push(added.restore);
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    return { ...t, conv, added: added.rows, secret, name: `회의-${MARK}-${secret}.m4a`, file: m4a(10_000) };
+  }
+  /**
+   * Masked in the stored row; in the row `add` returned and the answer too unless the secret came only after the row
+   * went in (`returned: false` — the rescrub's then); in the list; and the log has no name at all.
+   */
+  async function expectMasked(
+    t: Awaited<ReturnType<typeof withSecret>>,
+    answer: Awaited<ReturnType<typeof finish>>,
+    o: { returned: boolean },
+  ) {
+    expect(answer.statusCode, answer.body).toBe(201);
+    const id = answer.json<UploadedFile>().id;
+    expect(t.added.map((r) => r.id)).toEqual([id]);
+    if (o.returned) expectMaskedName(t.added[0]?.name, t.secret, "the row add returned");
+    expectMaskedName(storedName(t.db, id), t.secret, "the stored row");
+    if (o.returned) expectMaskedName(answer.json<UploadedFile>().name, t.secret, "the answer");
+    const listed = await t.app.inject({
+      url: `/api/conversations/${t.conv.id}/files`,
+      headers: { ...LOCAL, cookie: t.f.cookies.owner },
+    });
+    expectMaskedName(listed.json<{ items: UploadedFile[] }>().items[0]?.name, t.secret, "the list");
+    const log = JSON.stringify(t.log);
+    expect.soft(log, "the log").not.toContain(MARK);
+    expect.soft(log, "the log").not.toContain(t.secret);
+  }
+
+  it("registered while the finish waits for the file-write lock (a backup holds it): masked in the row add returned and the stored row", async () => {
+    const t = await withSecret();
+    const uploadId = crypto.randomUUID();
+    const s = await start(t.app, t.f.cookies.owner, t.conv.id, {
+      uploadId,
+      name: t.name,
+      bytes: t.file.length,
+    });
+    expect(s.statusCode, s.body).toBe(201);
+    for (const [k, p] of piecesOf(t.file).entries())
+      expect((await put(t.app, t.f.cookies.owner, t.conv.id, uploadId, k + 1, p)).statusCode).toBe(200);
+    // 1. A backup holds the file-write lock.
+    const lock = holdLock(t.app);
+    const waiting = lockWaiters(t.app.fileWrites);
+    // 2. The finish — the secret in its name not registered yet.
+    const answer = finish(t.app, t.f.cookies.owner, t.conv.id, uploadId);
+    // 3. Its store waits for the lock: the lock's own list, read only.
+    await vi.waitFor(() => expect(lockWaiters(t.app.fileWrites)).toBe(waiting + 1), { timeout: 5000 });
+    // 4. Registered the usual way (not `fresh`): a rescrub of the stored rows is scheduled.
+    knownSecrets.add(t.secret);
+    // 5. That rescrub is over — it ran while the row was not in yet.
+    await t.app.storedRescrub!.idle();
+    // 6. The backup lets go.
+    await lock.release();
+    // 7. Looked at as soon as the answer is in: nothing else is waited for.
+    await expectMasked(t, await answer, { returned: true });
+  });
+
+  it.each(["before the start", "while a piece comes in", "after its row went in"] as const)(
+    "registered %s: masked where the name is kept (controls; after the row went in, the rescrub masks it)",
+    async (when) => {
+      const t = await withSecret();
+      if (when === "before the start") knownSecrets.add(t.secret);
+      const uploadId = crypto.randomUUID();
+      const s = await start(t.app, t.f.cookies.owner, t.conv.id, {
+        uploadId,
+        name: t.name,
+        bytes: t.file.length,
+      });
+      expect(s.statusCode, s.body).toBe(201);
+      const [first, ...others] = piecesOf(t.file);
+      const { body, rest } = slowBody(first!.subarray(0, 100));
+      const piece = put(t.app, t.f.cookies.owner, t.conv.id, uploadId, 1, body, {
+        sha: sha(first!),
+        headers: { "content-length": String(first!.length) },
+      });
+      if (when === "while a piece comes in") {
+        // Its first bytes written in place.
+        await vi.waitFor(() => expect(onDisk(t.dataDir)).toBe(100), { timeout: 5000 });
+        knownSecrets.add(t.secret);
+      }
+      rest(first!.subarray(100));
+      expect((await piece).statusCode).toBe(200);
+      for (const [k, p] of others.entries())
+        expect((await put(t.app, t.f.cookies.owner, t.conv.id, uploadId, k + 2, p)).statusCode).toBe(200);
+      const answer = await finish(t.app, t.f.cookies.owner, t.conv.id, uploadId);
+      if (when === "after its row went in") {
+        expect(answer.statusCode, answer.body).toBe(201);
+        knownSecrets.add(t.secret);
+        await t.app.storedRescrub!.idle();
+      }
+      await expectMasked(t, answer, { returned: when !== "after its row went in" });
+    },
+  );
 });
