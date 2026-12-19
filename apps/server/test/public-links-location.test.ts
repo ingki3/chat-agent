@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { markdownHtml } from "../src/artifacts/markdown.js";
 import {
+  HTML_LINKS,
+  HTML_TEXT,
+  isGoogleMap,
+  MARKDOWN_LINKS,
+  MARKDOWN_TEXT,
+  G,
+} from "./fixtures/map-link-inputs.js";
+import {
   checkVersion,
   countAddresses,
   countCoordinates,
@@ -65,104 +73,40 @@ describe("Google's /maps: wherever the address ends in its text (#362 round 1)",
 });
 
 /**
- * #362 round 3: whether `/maps` is the whole first segment is read from how the address is written. A Markdown text is
- * pinned to the server's own renderer (`markdownHtml`): its links are counted as it makes them — the address in its
- * `href` a Google map (`/maps`, `/maps/…`) or not — and `countMapLinks` must agree.
+ * #362 rounds 3–4: a map link is counted where its reader reads one. A Markdown version is pinned to the server's own
+ * renderer (`markdownHtml`, its public page): its links as it makes them — the address in each `href` a Google map or
+ * not. An HTML version is pinned to a browser's HTML parser (`public-links-location-browser.test.ts`, the same rows):
+ * its URL attributes as the browser reads them. Text that is not a link is counted where its address ends at `/maps`.
  */
-const G = "https://www.google.com/maps";
-const isGoogleMap = (href: string) => {
-  // Relative to an https page, as the public page resolves it.
-  const u = new URL(href, "https://artifact.invalid/");
-  return u.host === "www.google.com" && (u.pathname === "/maps" || u.pathname.startsWith("/maps/"));
-};
 const renderedMaps = (markdown: string) =>
   [...markdownHtml(markdown).matchAll(/href="([^"]*)"/g)].filter((m) =>
     isGoogleMap(m[1]!.replaceAll("&amp;", "&")),
   ).length;
 
-describe("Google's /maps as the server's Markdown renderer links it (#362 round 3)", () => {
-  it.each([
-    [`**${G}**`, 1], // bold: the closing ** is not the address's
-    [`*${G}*`, 1],
-    [`_${G}_`, 1],
-    [`~~${G}~~`, 1],
-    [`**${G}**, 다음`, 1],
-    [`|a|b|\n|-|-|\n|${G}|x|`, 1], // a table's cell ends at |
-    [`| a | b |\n|---|---|\n| ${G} | x |`, 1],
-    [`a | b\n--|--\n${G}|x`, 1], // a table without the outer pipes
-    [`(${G})`, 1], // an unmatched closing parenthesis is the sentence's
-    [`(see ${G}).`, 1],
-    [`"${G}"`, 1],
-    [`"${G})"`, 1],
-    [`${G}.`, 1],
-    [`${G}!`, 1],
-    [`${G};`, 1],
-    [`${G}&amp;`, 1],
-    [`${G}]`, 1],
-    [`${G}](x)`, 1],
-    [`[지도](${G})`, 1],
-    [`[지도](${G})뒤`, 1],
-    [`[지도](${G} "제목")`, 1],
-    [`[지도](<${G}>)`, 1],
-    [`<${G}>`, 1],
-    [`${G}<b>`, 1],
-    [`${G}/place/x`, 1],
-    // Characters the address keeps: another path.
-    [`${G})foo`, 0],
-    [`${G}).foo`, 0],
-    [`${G}]bar`, 0],
-    [`${G}*foo`, 0],
-    [`${G}_old`, 0],
-    [`${G}|x`, 0], // outside a table, | is the address's
-    [`|a|\n|-|\n|${G}\\|x|`, 0], // an escaped pipe too
-    [`**${G}**를 보세요`, 0], // a letter right after: the renderer keeps it all
-    [`(${G})를`, 0],
-    [`${G}.다음`, 0],
-    [`${G}&amp;x`, 0],
-    [`${G}"x`, 0],
-    [`${G}>`, 0],
-    [`${G}()`, 0],
-    [`[지도](${G}*x)`, 0],
-    [`<${G}*>`, 0],
-  ] as const)("%s → %d", (markdown, n) => {
+describe("a Markdown version: Google's /maps as the server's renderer links it (#362 rounds 3–4)", () => {
+  it.each(MARKDOWN_LINKS)("%s → %d", (markdown, n) => {
     expect(renderedMaps(markdown), "as the renderer links it").toBe(n);
-    expect(countMapLinks(markdown)).toBe(n);
+    // Each row as a version's text too: the renderer's links, and none counted twice.
+    if (!MARKDOWN_TEXT.some(([m]) => m === markdown)) expect(countMapLinks(markdown, "markdown")).toBe(n);
   });
 
-  it("an address the page shows as text, not as a link, is still counted where it ends at /maps", () => {
-    expect(renderedMaps(`\`${G}\``)).toBe(0);
-    expect(countMapLinks(`\`${G}\``)).toBe(1); // a code span
-    expect(renderedMaps(`[${G}]`)).toBe(0);
-    expect(countMapLinks(`[${G}]`)).toBe(1); // brackets with no link after them
-    expect(countMapLinks(`\`${G}*foo\``)).toBe(0);
+  it.each(MARKDOWN_TEXT)("shown as text, not a link: %s → %d", (markdown, n) => {
+    expect(renderedMaps(markdown)).toBe(0);
+    expect(countMapLinks(markdown, "markdown")).toBe(n);
   });
 });
 
-describe("Google's /maps in markup: an attribute's address ends only at its quote (#362 round 3)", () => {
-  /** The attribute's value as the browser reads it: a map when its path's first segment is `maps`. */
-  const parsed = (html: string) => {
-    const v = /(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))/.exec(html)!;
-    return isGoogleMap((v[1] ?? v[2] ?? v[3])!.trim()) ? 1 : 0;
-  };
-  it.each([
-    [`<a href="${G})foo">지도</a>`, 0],
-    [`<a href="${G}]bar">지도</a>`, 0],
-    [`<a href="${G})">지도</a>`, 0],
-    [`<a href="${G}*">지도</a>`, 0],
-    [`<a href='${G}|x'>지도</a>`, 0],
-    [`<a href = "${G}.json">지도</a>`, 0],
-    [`<a href="${G}">지도</a>`, 1],
-    [`<a href='${G}'>지도</a>`, 1],
-    [`<a href = "${G}">지도</a>`, 1],
-    [`<a href="${G}?q=1">지도</a>`, 1],
-    [`<a href="${G}/place/x">지도</a>`, 1],
-    [`<a href=${G}>지도</a>`, 1],
-    [`<img src="//www.google.com/maps">`, 1],
-  ] as const)("%s → %d", (html, n) => {
-    expect(parsed(html), "as the browser reads the attribute").toBe(n);
-    expect(countMapLinks(html)).toBe(n);
+describe("an HTML version: Google's /maps as a browser reads its markup (#362 rounds 3–4)", () => {
+  it.each(HTML_LINKS)("%s → %d", (html, n) => {
+    expect(countMapLinks(html, "html")).toBe(n);
   });
 
+  it.each(HTML_TEXT)("text on the page: %s → %d", (html, n) => {
+    expect(countMapLinks(html, "html")).toBe(n);
+  });
+});
+
+describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
     expect(countMapLinks(`const u = '${G}';`)).toBe(1);
@@ -222,6 +166,20 @@ describe("checkVersion: the warning fields", () => {
         "주소: 예시동 2-2\n위치: 37.5547, 126.9707\nhttps://map.naver.com/p/a https://map.naver.com/p/b https://www.google.com/search?q=x",
     });
     expect([c.addresses, c.coordinates, c.mapLinks]).toEqual([2, 1, 2]);
+    // By the version's kind (round 4): its links as its page has them.
+    expect(
+      checkVersion({ version: 1, title: "t", kind: "markdown", content: `[지도]( ${G})보기` }).mapLinks,
+    ).toBe(1);
+    expect(
+      checkVersion({ version: 1, title: "t", kind: "html", content: `<a href=" ${G}">지도</a>` }).mapLinks,
+    ).toBe(1);
+    expect(
+      checkVersion({ version: 1, title: "t", kind: "html", content: `<a href=${G}*>지도</a>` }),
+    ).not.toHaveProperty("mapLinks");
+    // The title is text whatever the kind.
+    expect(
+      checkVersion({ version: 1, title: `${G} 지도`, kind: "html", content: "<p>글</p>" }).mapLinks,
+    ).toBe(1);
     const none = checkVersion({ version: 1, title: "t", content: "주소 없는 글 https://example.com/" });
     expect(none).toEqual({
       version: 1,
@@ -251,12 +209,27 @@ describe("checkVersion: the warning fields", () => {
       delimiters: "|-|\n".repeat(N / 4),
       dashes: `|x|\n|${"-".repeat(N - 8)}x`,
     };
-    for (const [name, content] of Object.entries(inputs)) {
-      const t = performance.now();
-      checkVersion({ version: 1, title: "t", content });
-      const ms = performance.now() - t;
-      // A linear pass over 512 KiB takes a few ms; a quadratic one takes minutes. Generous for a loaded CI machine.
-      expect(ms, name).toBeLessThan(1500);
-    }
+    // Round 4: the same inputs as a Markdown version (rendered by the server's renderer, as its page) and as an HTML
+    // version (read as markup), and markup made to be hard to read.
+    const markup = {
+      tags: "<a ".repeat(N / 3),
+      attributes: `<a ${'href="x" '.repeat(N / 9)}>`,
+      unclosed: `<a href="${"x".repeat(N - 10)}`,
+      comments: "<!--".repeat(N / 4),
+      references: "&#".repeat(N / 2),
+      scripts: "<script>".repeat(N / 8),
+      links: `<a href="${G}">x</a>`.repeat(N / 40),
+      brackets: "[".repeat(N),
+      emphasis: "*_".repeat(N / 2),
+      quotes: "> ".repeat(N / 2),
+    };
+    for (const kind of [undefined, "markdown", "html"] as const)
+      for (const [name, content] of Object.entries({ ...inputs, ...markup })) {
+        const t = performance.now();
+        checkVersion({ version: 1, title: "t", content, ...(kind ? { kind } : {}) });
+        const ms = performance.now() - t;
+        // A linear pass over 512 KiB takes a few ms; a quadratic one takes minutes. Generous for a loaded CI machine.
+        expect(ms, `${kind} ${name}`).toBeLessThan(1500);
+      }
   });
 });

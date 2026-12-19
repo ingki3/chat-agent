@@ -356,7 +356,14 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     },
   });
   afterEach(() => {
-    for (const v of [SECRET, NUMBER, "37.5546800", `"lng":${NUMBER},"url"`, "synthFarSecret7Qw3Zp"])
+    for (const v of [
+      SECRET,
+      NUMBER,
+      "37.5546800",
+      `"lng":${NUMBER},"url"`,
+      "synthFarSecret7Qw3Zp",
+      ...UNIT_VALUES,
+    ])
       knownSecrets.remove(v);
   });
 
@@ -478,6 +485,189 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
       await expectHiddenEverywhere(t, f.cookies.owner, c.id, a.run.id, value);
     });
   });
+
+  /**
+   * #362 round 4 (C15, the reviewer's reproductions): values at the boundaries of the list's real units. The answer's
+   * parts are [text, tool call, tool result, the list, text]: in the message's parts array the list follows a part
+   * (`,{"type":"table"…`) and is followed by one (`…},{"type":"text"…`); in its update event it follows `"part":` and is
+   * followed by the event's `}`; in a share the tool result before it has no output (`"output":null},`). And two a
+   * unit that does not exist would hold — `[` before the list or `]` after it: it is neither the first part nor the last.
+   * Where each value is in the answer is checked first, on the rows and responses themselves.
+   */
+  // The list's last characters — from inside its last link, so that no value of it ends in 8 or more of them (else the
+  // masked tail of that value alone would hide the list: these values are only at the boundaries).
+  const LIST_END = `9688000"}]}}`;
+  const UNITS = [
+    {
+      what: "the message's parts before the list",
+      value: `,{"type":"table"`,
+      at: ["message", "api", "share"],
+    },
+    {
+      what: "the message's parts after the list",
+      value: `${LIST_END},{"type":"text"`,
+      at: ["message", "api", "share"],
+    },
+    { what: "the update event before the list", value: `"part":{"type":"table"`, at: ["event"] },
+    { what: "the update event after the list", value: `${LIST_END}}`, at: ["event"] },
+    { what: "a share's message before the list", value: `"output":null},{"type":"table"`, at: ["share"] },
+  ] as const;
+  const VIRTUAL = [
+    { what: "a `[` before the list, which no unit has", value: `[{"type":"table","columns":` },
+    { what: "a `]` after the list, which no unit has", value: `${LIST_END}]` },
+  ] as const;
+  const UNIT_VALUES = [...UNITS, ...VIRTUAL].map((u) => u.value);
+
+  /** The answer with a live share of it: the stored rows, the API's and the share's bodies — before any registration. */
+  const unitAnswer = async (t: { app: App; db: Db; f: Awaited<ReturnType<typeof createFamily>> }) => {
+    const { app, db, f } = t;
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await laterAnswer(app, f.cookies.owner, c.id, LIST_END);
+    const share = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${c.id}/shares`,
+      headers: headers(f.cookies.owner),
+      payload: { target: { audience: "users", userIds: [f.users.shared.id] }, mode: "live" },
+    });
+    expect(share.statusCode, share.body).toBe(201);
+    const shareId = (share.json() as { id: string }).id;
+    const units = {
+      message: (
+        db.$client.prepare("select parts from messages where id = ?").get(a.run.assistantMessageId) as {
+          parts: string;
+        }
+      ).parts,
+      event: storedEvents(db, a.run.id).find((d) => (JSON.parse(d) as StreamEvent).type === "part_update")!,
+      api: (await readBack(app, f.cookies.owner, c.id)).body,
+      share: (await sharedRead(app, f.cookies.shared, shareId)).body,
+    };
+    return { c, a, shareId, units, list: tables(a.parts)[0]! };
+  };
+  /** The share as its viewer reads it (200): the answer's parts. */
+  const sharedRead = async (app: App, cookie: string, shareId: string) => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/shares/${shareId}/view`,
+      headers: { host: "localhost:3000", cookie },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    const messages = (res.json() as { messages: { role: string; parts: MessagePart[] }[] }).messages;
+    return { parts: messages.filter((m) => m.role === "assistant").at(-1)!.parts, body: res.body };
+  };
+  /** The list as the share's viewer reads it: the same part, where the owner has it. */
+  const expectShared = async (
+    app: App,
+    cookie: string,
+    shareId: string,
+    part: MessagePart,
+    value: string,
+  ) => {
+    const shared = await sharedRead(app, cookie, shareId);
+    expect(shared.parts[3]).toEqual(part);
+    expect(shared.body).not.toContain(value);
+  };
+  /** The list kept everywhere: the message, the share and the whole replay — the table as stored. */
+  const expectKeptEverywhere = async (
+    t: { app: App; db: Db },
+    cookie: string,
+    conversationId: string,
+    runId: string,
+    list: MessagePart,
+  ) => {
+    const read = await readBack(t.app, cookie, conversationId);
+    expect(read.parts[3]).toEqual(list);
+    const replay = await replayed(t.app, cookie, runId);
+    expect(replay.events).toHaveLength(storedEvents(t.db, runId).length);
+    expect(replay.events.at(-1)).toMatchObject({ type: "done", status: "complete" });
+    expect(replay.events.filter((e) => e.type === "part_update")).toEqual([
+      expect.objectContaining({ partIndex: 3, part: list }),
+    ]);
+  };
+
+  describe.each(UNITS)(
+    "C15 round 4: a value at $what, registered after the answer was stored",
+    ({ value, at }) => {
+      it("is where it is said to be — and right after, the list is the [숨김] part in the message, the share and the whole replay", async () => {
+        const t = await start({ run: later, rescrubDelayMs: 600_000 });
+        const { app, f } = t;
+        const { c, a, shareId, units } = await unitAnswer(t);
+        for (const unit of ["message", "event", "api", "share"] as const)
+          expect(units[unit].includes(value), unit).toBe((at as readonly string[]).includes(unit));
+        knownSecrets.add(value);
+        await expectHiddenEverywhere(t, f.cookies.owner, c.id, a.run.id, value);
+        await expectShared(app, f.cookies.shared, shareId, { type: "text", text: REDACTED }, value);
+      });
+
+      it("after the background rescrub: the stored message and the stored update are that part, no event deleted", async () => {
+        const t = await start({ run: later, rescrubDelayMs: 0 });
+        const { app, f, db } = t;
+        const { c, a, shareId } = await unitAnswer(t);
+        const before = storedEvents(db, a.run.id);
+        knownSecrets.add(value);
+        await app.storedRescrub!.idle();
+        const stored = app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[];
+        expect(publicParts(stored)[3]).toEqual({ type: "text", text: REDACTED });
+        const after = storedEvents(db, a.run.id);
+        expect(after).toHaveLength(before.length);
+        expect(
+          after.map((d) => JSON.parse(d) as StreamEvent).filter((e) => e.type === "part_update"),
+        ).toEqual([expect.objectContaining({ partIndex: 3, part: { type: "text", text: REDACTED } })]);
+        expect([JSON.stringify(stored), ...after].join("")).not.toContain(value);
+        await expectHiddenEverywhere(t, f.cookies.owner, c.id, a.run.id, value);
+        await expectShared(app, f.cookies.shared, shareId, { type: "text", text: REDACTED }, value);
+      });
+    },
+  );
+
+  describe.each(VIRTUAL)("C15 round 4: $what, registered after the answer was stored", ({ value }) => {
+    it("is in no unit — and the list stays the table in the message, the share and the whole replay", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 600_000 });
+      const { app, f } = t;
+      const { c, a, shareId, units, list } = await unitAnswer(t);
+      for (const unit of ["message", "event", "api", "share"] as const)
+        expect(units[unit].includes(value), unit).toBe(false);
+      knownSecrets.add(value);
+      await expectKeptEverywhere(t, f.cookies.owner, c.id, a.run.id, list);
+      await expectShared(app, f.cookies.shared, shareId, list, value);
+    });
+
+    it("after the background rescrub: stored as it was, read and replayed the same", async () => {
+      const t = await start({ run: later, rescrubDelayMs: 0 });
+      const { app, f, db } = t;
+      const { c, a, shareId, list } = await unitAnswer(t);
+      const message = app.conversations!.messageById(a.run.assistantMessageId)!.parts;
+      const before = storedEvents(db, a.run.id);
+      knownSecrets.add(value);
+      await app.storedRescrub!.idle();
+      expect(app.conversations!.messageById(a.run.assistantMessageId)!.parts).toEqual(message);
+      expect(storedEvents(db, a.run.id)).toEqual(before);
+      await expectKeptEverywhere(t, f.cookies.owner, c.id, a.run.id, list);
+      await expectShared(app, f.cookies.shared, shareId, list, value);
+    });
+  });
+
+  it.each([
+    ...UNITS.map((u) => ({ what: u.what, value: u.value, hidden: true })),
+    ...VIRTUAL.map((u) => ({ what: u.what, value: u.value, hidden: false })),
+  ])(
+    "C15 round 4: a restart's partial answer with a value at $what — saved as it is read",
+    async ({ value, hidden }) => {
+      const { app, f, db } = await start({ run: later, rescrubDelayMs: 600_000 });
+      const c = app.conversations!.create(f.users.owner.id);
+      const a = await laterAnswer(app, f.cookies.owner, c.id, LIST_END);
+      const list = tables(a.parts)[0]!;
+      db.$client.prepare("update runs set status = 'running', ended_at = null where id = ?").run(a.run.id);
+      knownSecrets.add(value);
+      const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+      expect(manager.recover()).toBe(1);
+      const stored = app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[];
+      expect(publicParts(stored)[3]).toEqual(hidden ? { type: "text", text: REDACTED } : list);
+      // And read so.
+      expect((await readBack(app, f.cookies.owner, c.id)).parts[3]).toEqual(
+        hidden ? { type: "text", text: REDACTED } : list,
+      );
+    },
+  );
 
   it("C15 round 3: a restart's partial answer is saved again with its place list as it is read — never a coordinate turned into text", async () => {
     const { app, f, db } = await start({ run: later, rescrubDelayMs: 600_000 });
@@ -706,7 +896,7 @@ describe("through the real runner's masking order (#362 round 1)", () => {
  * comes in, the real runner's order) or after it (read, replayed, and stored by the rescrub): the same link. One that
  * starts in them leaves no link either way.
  */
-describe("the link's 150 characters (#362 round 3, C1·C15)", () => {
+describe("the link's 150 characters (#362 rounds 3–4, C1·C15)", () => {
   const FAR = "synthFarSecret7Qw3Zp";
   afterEach(() => knownSecrets.remove(FAR));
   const output = (address: string) => () =>
@@ -714,18 +904,20 @@ describe("the link's 150 characters (#362 round 3, C1·C15)", () => {
       ok: true,
       places: [{ name: "합성 먼 가게", category: "카페", address, roadAddress: "" }],
     });
-  /** Name (7) + space + "서울특별시 중구 " (9): the secret at 158 — past the link's 150 — or at 17. */
-  const PAST = `서울특별시 중구 ${"가".repeat(140)} ${FAR} 9-9`;
-  const INSIDE = `서울특별시 중구 ${FAR} ${"가".repeat(100)}`;
+  /**
+   * Name (7) + space + "서울특별시 중구 " (9) + filler: the secret's first character at `at` (from 0) in the words the
+   * link searches — 17 and 142~149 in the link's 150 characters (142: 8 of them in it; 143~149: 1~7, fewer than a
+   * masked tail holds — #362 round 4), 150, 151 and 158 past them.
+   */
+  const addressAt = (at: number) => `서울특별시 중구 ${"가".repeat(at - 17)}${FAR} 9-9`;
   const linkOf = (parts: readonly MessagePart[]) => tables(parts)[0]!.map!.places[0]!.url;
   const cellOf = (parts: readonly MessagePart[]) => tables(parts)[0]!.rows[0]!.address;
 
-  it.each([
-    { where: "past them: the same link", address: PAST, link: true },
-    { where: "in them: no link", address: INSIDE, link: false },
-  ])(
-    "a secret in a row's address $where — registered before or after the answer",
-    async ({ address, link }) => {
+  it.each([17, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 158])(
+    "a secret in a row's address from %i — the same link (or none) registered before or after the answer",
+    async (at) => {
+      const address = addressAt(at);
+      const link = at >= 150;
       // Before the answer: masked as the skill's result comes in.
       knownSecrets.add(FAR, { fresh: true });
       const first = await startReal(output(address));
@@ -734,26 +926,24 @@ describe("the link's 150 characters (#362 round 3, C1·C15)", () => {
       const masked = cellOf(a1.parts);
       expect(masked).toBe(address.replace(FAR, REDACTED));
       const shown = linkOf(a1.parts);
-      expect(isPlaceMapUrl(shown)).toBe(link);
       if (link)
         expect(new URL(shown).searchParams.get("query")).toBe(
           [...`합성 먼 가게 ${address}`].slice(0, 150).join("").trim(),
         );
+      else expect(shown).toBe("");
       knownSecrets.remove(FAR);
       // After the answer: stored as it came, then registered — read and replayed before the rescrub.
       const second = await startReal(output(address), { rescrubDelayMs: 600_000 });
       const c2 = second.app.conversations!.create(second.f.users.owner.id);
       const a2 = await ask(second.app, second.f.cookies.owner, c2.id, "/places 먼 곳");
       expect(cellOf(a2.parts)).toBe(address);
-      if (link) expect(linkOf(a2.parts)).toBe(shown);
       knownSecrets.add(FAR);
       const read = await readBack(second.app, second.f.cookies.owner, c2.id);
       const replay = await replayed(second.app, second.f.cookies.owner, a2.run.id);
       const update = replay.events.find((e) => e.type === "part_update") as { part: MessagePart };
       for (const parts of [read.parts, [update.part]]) {
         expect(cellOf(parts)).toBe(masked);
-        if (link) expect(linkOf(parts)).toBe(shown);
-        else expect(isPlaceMapUrl(linkOf(parts))).toBe(false);
+        expect(linkOf(parts)).toBe(shown);
       }
       // And as the background rescrub stores it.
       knownSecrets.remove(FAR);
@@ -764,8 +954,7 @@ describe("the link's 150 characters (#362 round 3, C1·C15)", () => {
       await third.app.storedRescrub!.idle();
       const stored = third.app.conversations!.messageById(a3.run.assistantMessageId)!.parts as MessagePart[];
       expect(cellOf(stored)).toBe(masked);
-      if (link) expect(linkOf(stored)).toBe(shown);
-      else expect(isPlaceMapUrl(linkOf(stored))).toBe(false);
+      expect(linkOf(stored)).toBe(shown);
     },
   );
 });
