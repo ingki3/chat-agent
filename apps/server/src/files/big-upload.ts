@@ -61,8 +61,9 @@ import { StoreLateError, UPLOAD_ID, type FileRow, type FileStore } from "./store
  * - **Its room** (review 3: what is held is what is written): every unfinished upload holds its declared size of
  *   `totalBytes` (exactly that much fits — spec ③). A piece needs the margin plus what every piece being received still
  *   writes plus its own length before it writes, and the margin plus what the others still write once it is in, before
- *   any answer of success; each chunk it writes is counted off at once, its write and that counting being one step in
- *   the order every room decision takes (`space`). A piece cut off is cut back from the file before its room goes.
+ *   any answer of success (a piece sent again too — review 4); each chunk it writes is counted off at once, its write
+ *   and that counting being one step in the order every room decision takes (`space`). A piece cut off is cut back from
+ *   the file before its room goes — when it cannot be, the upload ends (`upload_failed`, its file gone — review 4).
  * - Logs: `file.uploaded` once per upload — its fixed code, duration and ids (never a name, a size or a piece count);
  *   `file.upload_expired` (how many ended past their time) and `file.upload_dropped` (unfinished at start) with a count
  *   only.
@@ -74,7 +75,7 @@ export const BIG_UPLOADS = {
   maxAgeMs: 6 * 60 * 60_000,
   /** Unfinished big uploads one user may have at a time (tabs and devices together). */
   perUser: 3,
-  /** Room for every unfinished upload on the server: their declared sizes, and the piece each may be receiving. */
+  /** Room for every unfinished upload on the server: the sum of their declared sizes (exactly this much fits — ③). */
   totalBytes: 4 * 1024 * 1024 * 1024,
   /** Free space the data volume keeps: a start needs its size on top of it, a piece needs it. */
   freeMargin: 2 * 1024 * 1024 * 1024,
@@ -237,7 +238,8 @@ export class BigUploads {
    *   that goes in pieces (`isBigUpload`: audio or video over the one-request limit), three unfinished uploads a user,
    *   the server's room and the volume's free space. Then its file and its session (201).
    * - The memory of ends is bounded: a user whose ends within `maxAgeMs` and uploads under way already fill
-   *   `endedPerUser` gets 429 `too_many_uploads` (logged, not remembered) — every end that is remembered stays its time.
+   *   `endedPerUser` gets 429 `too_many_recent_uploads` (`too_many_uploads` when three are under way as well) — the
+   *   start never taken: neither remembered nor logged (spec ①②); every end that is remembered stays its time.
    */
   start(i: {
     userId: string;
@@ -405,6 +407,11 @@ export class BigUploads {
     // Other bytes for a piece it has: the upload ends.
     if (s.shas[i.seq - 1] !== (got as { sha256: string }).sha256)
       return this.endWith(s, "upload_piece_conflict");
+    // The volume before this answer of success too, as for a new piece (review 4: the last piece sent again was 200
+    // with the volume below the margin, and the finish then stored it).
+    const still = await this.space(() => this.free() >= this.limits.freeMargin + this.toCome());
+    if (s.ended) return this.endedAnswer(s);
+    if (!still) return this.endWith(s, "upload_disk_full");
     return { ok: true, status: 200, body: { received: s.received } };
   }
 
@@ -475,11 +482,19 @@ export class BigUploads {
       return { ok: true, status: 200, body: { received: s.received } };
     } finally {
       s.stop = undefined;
+      let cutFailed = false;
       await this.space(async () => {
-        if (!taken && !s.ended && fh) await fh.truncate(s.received).catch(() => {});
+        if (!taken && !s.ended && fh)
+          try {
+            await fh.truncate(s.received);
+          } catch {
+            cutFailed = true;
+          }
         this.writing.delete(p);
       });
       await fh?.close().catch(() => {});
+      // Not cut back (review 4): its bytes would stay, counted nowhere — the upload ends instead (its file goes).
+      if (cutFailed) this.endNow(s, "upload_failed");
     }
   }
 
@@ -710,7 +725,6 @@ export class BigUploads {
     return undefined;
   }
 
-  /** Room for `hold` more bytes of unfinished uploads, and `size` of free space on top of the margin. */
   /**
    * A new upload of `size` bytes fits: the declared sizes of the unfinished ones and its own within `totalBytes`
    * (exactly that much is taken — spec ③), and the volume has its size over the margin.

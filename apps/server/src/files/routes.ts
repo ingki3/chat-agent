@@ -161,6 +161,8 @@ export type BodySink = {
   write: (chunk: Buffer) => Promise<void>;
   end: () => Promise<void>;
   close: () => Promise<void>;
+  /** Fails by itself (its file could not be made): the read ends at once (review 4 — not when more of the body comes). */
+  failed?: Promise<Error>;
 };
 
 /**
@@ -243,6 +245,10 @@ export function readBody(
     };
     // Gone before it was read (the client left while the request waited its turn): its events have passed.
     if (signal?.aborted || (src.destroyed && !src.readableEnded)) return settle("aborted");
+    void sink?.failed?.then((e) => {
+      failed ??= e;
+      settle(e);
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
     src.on("data", onData);
     src.on("end", onEnd);
@@ -260,6 +266,7 @@ function newFileSink(dest: string): BodySink {
   out.on("error", (e) => (error ??= e));
   return {
     keep: Number.POSITIVE_INFINITY,
+    failed: new Promise<Error>((res) => out.once("error", res)),
     write: (chunk) =>
       new Promise((res, rej) => {
         if (error) return rej(error);
