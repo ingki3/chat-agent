@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
@@ -147,75 +148,101 @@ const ZIP_STATUS: Record<ZipError, number> = {
   zip_unavailable: 503,
 };
 
-type ReceiveResult = { bytes: number; sha256: string } | "too_large" | "aborted";
+export type ReceiveResult = { bytes: number; sha256: string } | "too_large" | "aborted";
 
 /**
- * Streams the request body into `dest` (created new, owner-only), counting and hashing as it goes — never more
- * than `max` bytes are written and the body is never held in memory. Over `max`: stops reading at once
- * ("too_large"); the caller answers and closes the connection, so the rest is never received. `signal` (a big
- * upload's cancel, #376): stops reading the same way ("aborted") — the connection stays to carry the answer.
+ * Where a body's bytes go while `readBody` reads it (#376 review 3). `write` stores one chunk — the reader holds the
+ * body until it is done; `end` makes it durable once the body is all in; `close` lets go of what it holds when the body
+ * stops early or fails. At most `keep` bytes are handed to it: past that the body is still counted and hashed (its
+ * size and hash answer for it), up to the reader's `max`.
  */
-export function receive(
+export type BodySink = {
+  keep: number;
+  write: (chunk: Buffer) => Promise<void>;
+  end: () => Promise<void>;
+  close: () => Promise<void>;
+};
+
+/**
+ * The uploads' one body reader (#22; a zip's, #372; a big upload's pieces, #376): counts and hashes the body as it
+ * comes — never holding it in memory — and hands at most `sink.keep` bytes to `sink` (no sink: only counted and hashed,
+ * a piece sent again). Over `max`: stops reading at once ("too_large"); the caller answers and closes the connection,
+ * so the rest is never received. `signal` (a big upload ended): stops the same way ("aborted") — the connection stays
+ * to carry the answer. Settles only once the sink is done with every write and has let go: a caller removing the file
+ * never races a write.
+ */
+export function readBody(
   src: Readable,
-  dest: string,
   max: number,
+  sink: BodySink | null,
   signal?: AbortSignal,
 ): Promise<ReceiveResult> {
   return new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(dest, { flags: "wx", mode: 0o600 });
     const hash = crypto.createHash("sha256");
     let bytes = 0;
+    let kept = 0;
     let settled = false;
-    const stop = (r: ReceiveResult | Error) => {
-      if (settled) return;
-      settled = true;
+    let failed: Error | undefined;
+    /** The sink's writes, one after the other. */
+    let writes: Promise<void> = Promise.resolve();
+    const detach = () => {
       signal?.removeEventListener("abort", onAbort);
       src.off("data", onData);
       src.off("end", onEnd);
       src.off("error", onAbort);
       src.off("aborted", onAbort);
       src.off("close", onClose);
-      if (typeof r === "object" && !(r instanceof Error)) return resolve(r);
+    };
+    const settle = (r: ReceiveResult | Error) => {
+      if (settled) return;
+      settled = true;
+      detach();
       if (typeof r === "string") src.pause();
-      // Settled only once the file is closed: the caller removes it, and nothing may be written after that.
-      if (out.closed) return r instanceof Error ? reject(r) : resolve(r);
-      out.once("close", () => (r instanceof Error ? reject(r) : resolve(r)));
-      out.destroy();
+      void (async () => {
+        await writes;
+        let out: ReceiveResult | Error = failed ?? r;
+        if (typeof out === "object" && !(out instanceof Error)) {
+          try {
+            await sink?.end();
+          } catch (e) {
+            out = e as Error;
+          }
+        }
+        if (typeof out === "string" || out instanceof Error) await sink?.close().catch(() => {});
+        if (out instanceof Error) reject(out);
+        else resolve(out);
+      })();
     };
     const onData = (chunk: Buffer) => {
       bytes += chunk.length;
-      // The limit is checked before the chunk is written: the file never holds more than `max` bytes.
-      if (bytes > max) return stop("too_large");
+      // The limit is checked before anything of the chunk is stored: never more than `max` bytes are read.
+      if (bytes > max) return settle("too_large");
       hash.update(chunk);
-      if (!out.write(chunk)) {
-        src.pause();
-        out.once("drain", () => src.resume());
-      }
+      if (!sink || kept >= sink.keep) return;
+      const part = kept + chunk.length <= sink.keep ? chunk : chunk.subarray(0, sink.keep - kept);
+      kept += part.length;
+      src.pause();
+      writes = writes
+        .then(() => sink.write(part))
+        .then(
+          () => {
+            if (!settled) src.resume();
+          },
+          (e: unknown) => {
+            failed ??= e as Error;
+            settle(e as Error);
+          },
+        );
     };
     const onEnd = () => {
-      src.off("data", onData);
-      out.end(() => {
-        try {
-          // Durable before it is renamed into the store and a row points at it. The descriptor is closed whatever
-          // fsync says (review #102: an ENOSPC left it open, holding the space of the removed temp file).
-          const fd = fs.openSync(dest, "r");
-          try {
-            fs.fsyncSync(fd);
-          } finally {
-            fs.closeSync(fd);
-          }
-        } catch (e) {
-          return stop(e as Error);
-        }
-        stop({ bytes, sha256: hash.digest("hex") });
-      });
+      void writes.then(() => settle({ bytes, sha256: hash.digest("hex") }));
     };
-    const onAbort = () => stop("aborted");
+    const onAbort = () => settle("aborted");
     const onClose = () => {
-      if (!src.readableEnded) stop("aborted");
+      if (!src.readableEnded) settle("aborted");
     };
-    out.on("error", (e) => stop(e));
-    if (signal?.aborted) return stop("aborted");
+    // Gone before it was read (the client left while the request waited its turn): its events have passed.
+    if (signal?.aborted || (src.destroyed && !src.readableEnded)) return settle("aborted");
     signal?.addEventListener("abort", onAbort, { once: true });
     src.on("data", onData);
     src.on("end", onEnd);
@@ -224,6 +251,89 @@ export function receive(
     src.on("close", onClose);
     src.resume();
   });
+}
+
+/** A body into `dest`, a new owner-only temporary file, made durable once it is all in (a one-request upload, a zip). */
+function newFileSink(dest: string): BodySink {
+  const out = fs.createWriteStream(dest, { flags: "wx", mode: 0o600 });
+  let error: Error | undefined;
+  out.on("error", (e) => (error ??= e));
+  return {
+    keep: Number.POSITIVE_INFINITY,
+    write: (chunk) =>
+      new Promise((res, rej) => {
+        if (error) return rej(error);
+        out.write(chunk, (e) => (e ? rej(e) : res()));
+      }),
+    end: () =>
+      new Promise((res, rej) => {
+        const done = () => {
+          if (error) return rej(error);
+          try {
+            // Durable before it is renamed into the store and a row points at it. The descriptor is closed whatever
+            // fsync says (review #102: an ENOSPC left it open, holding the space of the removed temp file).
+            const fd = fs.openSync(dest, "r");
+            try {
+              fs.fsyncSync(fd);
+            } finally {
+              fs.closeSync(fd);
+            }
+            res();
+          } catch (e) {
+            rej(e as Error);
+          }
+        };
+        if (out.closed) return done();
+        out.once("close", done);
+        out.end();
+      }),
+    close: () =>
+      new Promise((res) => {
+        if (out.closed) return res();
+        out.once("close", () => res());
+        out.destroy();
+      }),
+  };
+}
+
+/**
+ * Streams the request body into `dest` (created new, owner-only) — `readBody` with a new file as its sink: never more
+ * than `max` bytes are written ("too_large" past them) and the body is never held in memory.
+ */
+export function receive(
+  src: Readable,
+  dest: string,
+  max: number,
+  signal?: AbortSignal,
+): Promise<ReceiveResult> {
+  return readBody(src, max, newFileSink(dest), signal);
+}
+
+/** One write of `length` bytes of `buf` from `offset` at `position`: the bytes it wrote (it may write fewer). */
+export type WriteAt = (
+  fh: FileHandle,
+  buf: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+) => Promise<number>;
+
+const writeOnce: WriteAt = async (fh, buf, offset, length, position) =>
+  (await fh.write(buf, offset, length, position)).bytesWritten;
+
+/** Every byte of `buf` written at `at` (#376 review 1): a write may write fewer than asked; one that writes none fails. */
+export async function writeAll(
+  fh: FileHandle,
+  buf: Buffer,
+  at: number,
+  writeAt: WriteAt = writeOnce,
+): Promise<void> {
+  let done = 0;
+  while (done < buf.length) {
+    const n = await writeAt(fh, buf, done, buf.length - done, at + done);
+    if (!(n > 0)) throw new Error("a write made no progress");
+    done += n;
+  }
 }
 
 /** A body an upload route took in (#22; a zip's too, #372): who sent it where, and the temporary file it is in. */
@@ -239,21 +349,30 @@ type Refusal = FileError | "invalid_request";
  * - "not_yours": a malformed id, or one another upload is being received with right now (a file, a zip or a big
  *   upload — `FileStore.reserveUpload`). Nothing of that other upload is touched: least of all its cancel's record,
  *   which belongs to it.
+ * - `{ refused }`: `gate` (run with the id held, before its cancel's record is looked at — a big upload's memory of
+ *   ends being full, review 3) refused it; the claim is given back.
  * - "upload_cancelled": the id is now this upload's, and a cancel of it is on record — resolved by this, the upload it
  *   was for (the claim is already given back).
  * - "claimed": the id is this upload's until it is given back (`FileStore.releaseUpload`) when the upload ends.
+ * Whatever throws once the id is held gives it back (review 3: a failed read of the cancel's record left it held).
  */
-export function claimUpload(
+export function claimUpload<R extends string = never>(
   store: FileStore,
   userId: string,
   uploadId: string,
-): "not_yours" | "upload_cancelled" | "claimed" {
+  gate?: () => R | undefined,
+): "not_yours" | "upload_cancelled" | "claimed" | { refused: R } {
   if (!UPLOAD_ID.test(uploadId) || !store.reserveUpload(userId, uploadId)) return "not_yours";
-  if (store.takeCancel(userId, uploadId)) {
-    store.releaseUpload(userId, uploadId);
-    return "upload_cancelled";
+  let held = true;
+  try {
+    const refused = gate?.();
+    if (refused !== undefined) return { refused };
+    if (store.takeCancel(userId, uploadId)) return "upload_cancelled";
+    held = false;
+    return "claimed";
+  } finally {
+    if (held) store.releaseUpload(userId, uploadId);
   }
-  return "claimed";
 }
 
 /**
@@ -442,8 +561,12 @@ export function registerFileRoutes(
       if (got.bytes === 0) return o.refuse("file_empty", false);
       return await o.taken({ userId, conversationId, uploadId, name, tmp, ...got });
     } finally {
-      if (tmp) fs.rmSync(tmp, { force: true });
-      store.releaseUpload(userId, uploadId);
+      // The claim is given back even when its temporary file cannot be removed (review 3).
+      try {
+        if (tmp) fs.rmSync(tmp, { force: true });
+      } finally {
+        store.releaseUpload(userId, uploadId);
+      }
     }
   };
 

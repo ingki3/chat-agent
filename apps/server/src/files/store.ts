@@ -186,10 +186,10 @@ export type FileStoreOptions = {
   /** Tests only (#372): a zip's store fails at this step — moving entry `index` in, or the commit. */
   zipFault?: (step: "move" | "commit", index: number) => void;
   /**
-   * Tests only (#376): a failure at this step — making an upload's temporary file (`tempFile`), or in its store
-   * (`add`): moving the file in, inserting its row.
+   * Tests only (#376): a failure at this step — making an upload's temporary file (`tempFile`), resolving a cancel's
+   * record (`takeCancel`), or in its store (`add`): moving the file in, inserting its row.
    */
-  uploadFault?: (step: "temp" | "rename" | "insert") => void;
+  uploadFault?: (step: "temp" | "rename" | "insert" | "cancel") => void;
 };
 
 /**
@@ -855,6 +855,7 @@ export class FileStore {
    * (one lookup, one delete): an upload refused here is never stored.
    */
   takeCancel(userId: string, uploadId: string): boolean {
+    this.opts.uploadFault?.("cancel");
     if (!this.isCancelled(userId, uploadId)) return false;
     this.db.$client.prepare(CANCEL_SQL.drop).run(userId, uploadId);
     return true;

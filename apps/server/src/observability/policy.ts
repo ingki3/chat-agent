@@ -316,6 +316,8 @@ export const FILE_CODES = set([
   "upload_piece_size",
   "upload_piece_hash",
   "too_many_uploads",
+  // Answered, never logged (a start not taken, spec ②) — listed as the routes' list has it.
+  "too_many_recent_uploads",
   "upload_disk_full",
   "upload_failed",
 ]);
