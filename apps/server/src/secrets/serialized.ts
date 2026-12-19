@@ -802,6 +802,43 @@ export function storedParts(
   return scrubArrayForJson(kept, replacementPart, { registry, spec: PART_SPEC });
 }
 
+/** A place list (#362): the `table` part with its `map`. */
+const isPlacePart = (p: unknown): boolean =>
+  !!p && typeof p === "object" && (p as { type?: unknown }).type === "table" && "map" in p;
+
+/**
+ * A place list as every reader gets it (#362 round 2 — the storage rule of `storedParts` for this part, wherever it
+ * is read): masked value by value; if a mask changed more than its body text (a coordinate that is a secret's text —
+ * a number turned into the mask), the `[숨김]` text part (`replacementPart`) — what storage and the background rescrub
+ * make of it. So a secret registered after an answer was stored reads the same before and after the rescrub, in the
+ * message, in a share and in a replayed stream. `before`: the part as stored; `after`: it masked by value.
+ */
+export function placePartAsShown<P>(before: P, after: P): P | MessagePart {
+  return after === before || !isPlacePart(before) || keptStructure(before, after, PART_SPEC)
+    ? after
+    : replacementPart();
+}
+
+/** Parts as read (`toMessage`): masked by value (`scrubParts`), a place list by `placePartAsShown`. */
+export function shownParts<P>(parts: P[], registry: KnownSecrets = knownSecrets): (P | MessagePart)[] {
+  const masked = scrubParts(parts, { registry });
+  return masked === parts ? parts : masked.map((p, k) => placePartAsShown<P>(parts[k]!, p));
+}
+
+/**
+ * A run event as replayed and as the background rescrub stores it (#362 round 2): a `part_update` of a place list
+ * carries the part as `placePartAsShown` makes it — the `[숨김]` part where a mask changed the list's shape — the same
+ * part the stored message holds. `before`: the event as stored; `after`: it masked by value. Every other event as it
+ * was masked.
+ */
+export function eventAsShown(before: unknown, after: unknown): unknown {
+  const b = before as { type?: unknown; part?: unknown } | null;
+  const a = after as { type?: unknown; part?: unknown } | null;
+  if (!b || !a || b.type !== "part_update" || a.type !== "part_update" || a.part === b.part) return after;
+  const part = placePartAsShown(b.part, a.part);
+  return part === a.part ? after : { ...a, part };
+}
+
 /**
  * A text column made from masked values (a message's search text, an automatic title): the final text checked as it is
  * stored (`scrubKnown`, which also masks what a mask made) — with `cache`, a text that grows is scanned from just before

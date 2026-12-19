@@ -13,18 +13,27 @@ const ROWS = ["합성 카페 역앞점", "합성 서점", "합성 빵집"];
 const MAP_SEARCH = "https://www.google.com/maps/search/?api=1&query=";
 const SDK_PATH = "/map-frame/fake-sdk.js";
 
-/** Requests of the page and its frames, as they start: the path for ours, the whole address for anyone else's. */
+/**
+ * Requests of the page and its frames, as they start (the path for ours, the whole address for anyone else's), and
+ * the map objects made — the stand-in map says so on the console of its frame (#362 round 2: a map made again inside
+ * the same frame loads nothing and is counted all the same).
+ */
 function record(page: Page, baseURL: string) {
   const ours = new URL(baseURL).origin;
   const seen: { url: string; path: string; ours: boolean }[] = [];
+  let maps = 0;
   page.on("request", (r) => {
     const u = new URL(r.url());
     seen.push({ url: r.url(), path: u.pathname, ours: u.origin === ours || u.protocol === "data:" });
   });
+  page.on("console", (m) => {
+    if (m.text() === "agentlee-e2e:map-made") maps++;
+  });
   return {
     seen,
-    /** Map loads: the frame's page and the map script. */
+    /** Maps made, and the loads behind them: the frame's page and the map script. */
     loads: () => ({
+      maps,
       frames: seen.filter((s) => s.ours && s.path === "/map-frame").length,
       scripts: seen.filter((s) => s.ours && s.path === SDK_PATH).length,
     }),
@@ -123,39 +132,24 @@ async function fingerDrag(page: Page, x: number, y: number, dy: number) {
 const threadTop = (page: Page) => page.getByTestId("thread").evaluate((el) => el.scrollTop);
 
 /**
- * The tab hidden for `awayMs`, then shown again. Playwright's Chromium keeps every page visible whatever is done to it —
- * another tab brought to the front, the window minimized, the page frozen through the protocol (all tried, #362
- * round 1: `document.visibilityState` stays "visible", headless shell and full Chromium alike). So the page's own
- * visibility is set as a hidden tab reports it — `document.visibilityState` "hidden" and `document.hidden` true for
- * the app and all its code, with the events a tab switch sends (`visibilitychange`, `blur`) — and then given back
- * ("visible", `visibilitychange`, `focus`). What the page reported at each event is checked.
+ * A tab's return, as the app hears it. Playwright's Chromium keeps every page visible whatever is done to it — another
+ * tab brought to the front, the window minimized or the page frozen through the protocol (all tried, #362 rounds 1–2:
+ * `document.visibilityState` stays "visible", headless shell and full Chromium alike) — and the page's own visibility
+ * is not overwritten either (round 2: that would be the test's value, not the browser's). So what a tab switch sends is
+ * sent as it is, the page staying visible: `blur`, then `visibilitychange` and `focus`. The app's answer to a return —
+ * its stale data read again (`refetchOnWindowFocus`, 5 s) — is what shows it was heard: `reads` counts those requests.
  */
-async function hideTabAndBack(page: Page, awayMs: number) {
+async function tabAwayAndBack(page: Page, reads: () => number) {
+  // The data the screen shows goes stale after 5 s: a return reads it again.
+  await page.waitForTimeout(6_000);
+  const before = reads();
   await page.evaluate(() => {
-    const w = window as unknown as { __seen: string[] };
-    w.__seen = [];
-    document.addEventListener("visibilitychange", () => w.__seen.push(document.visibilityState));
-    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
-    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
-    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
     window.dispatchEvent(new Event("blur"));
-  });
-  expect(await page.evaluate(() => [document.visibilityState, document.hidden])).toEqual(["hidden", true]);
-  await page.waitForTimeout(awayMs);
-  await page.evaluate(() => {
-    const d = document as unknown as Record<string, unknown>;
-    delete d.visibilityState;
-    delete d.hidden;
     document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
     window.dispatchEvent(new Event("focus"));
   });
-  expect(
-    await page.evaluate(() => [
-      document.visibilityState,
-      document.hidden,
-      (window as unknown as { __seen: string[] }).__seen,
-    ]),
-  ).toEqual(["visible", false, ["hidden", "visible"]]);
+  await expect.poll(reads, { message: "the app read its data again on the return" }).toBeGreaterThan(before);
+  expect(await page.evaluate(() => document.visibilityState)).toBe("visible");
 }
 
 test("C1: a place list — numbered rows, the server's Google Maps links, the source line, pins 1 and 2 on the map", async ({
@@ -177,7 +171,7 @@ test("C1: a place list — numbered rows, the server's Google Maps links, the so
   await expect(list.getByTestId("place-map-frame")).toHaveAttribute("title", "지도: 장소 2곳");
   expect(await pins(frame)).toEqual(["1", "2"]);
   await expect(page.getByTestId("place-map-frame")).toHaveCount(1);
-  expect(requests.loads()).toEqual({ frames: 1, scripts: 1 });
+  expect(requests.loads()).toEqual({ maps: 1, frames: 1, scripts: 1 });
 });
 
 test(
@@ -199,12 +193,12 @@ test(
     await expect(page.getByTestId("assistant").last()).toBeInViewport();
     await expect(list).not.toBeInViewport();
     await page.waitForTimeout(1_500);
-    expect(requests.loads(), "before the list is on screen").toEqual({ frames: 0, scripts: 0 });
+    expect(requests.loads(), "before the list is on screen").toEqual({ maps: 0, frames: 0, scripts: 0 });
     await expect(list.getByTestId("place-map")).toHaveAttribute("data-state", "idle");
 
     await list.scrollIntoViewIfNeeded();
     await drawnMap(list);
-    expect(requests.loads(), "once on screen").toEqual({ frames: 1, scripts: 1 });
+    expect(requests.loads(), "once on screen").toEqual({ maps: 1, frames: 1, scripts: 1 });
 
     const thread = page.getByTestId("thread");
     for (let i = 0; i < 3; i++) {
@@ -216,12 +210,16 @@ test(
     await page.emulateMedia({ colorScheme: "dark" });
     // The frame now on the page, marked: the same element must still be there at the end (no remount, no reload).
     await list.getByTestId("place-map-frame").evaluate((el) => el.setAttribute("data-e2e-mark", "kept"));
-    await hideTabAndBack(page, 3_000);
-    expect(requests.loads(), "after the tab came back").toEqual({ frames: 1, scripts: 1 });
+    await tabAwayAndBack(
+      page,
+      () => requests.seen.filter((r) => r.ours && r.path.startsWith(`/api/conversations/${id}`)).length,
+    );
+    expect(requests.loads(), "after the tab came back").toEqual({ maps: 1, frames: 1, scripts: 1 });
     await page.waitForTimeout(60_000);
     await expect(list.getByTestId("place-map-frame")).toHaveAttribute("data-e2e-mark", "kept");
     await expect(list.getByTestId("place-map")).toHaveAttribute("data-state", "loaded");
     expect(requests.loads(), "after scrolling, dark mode, the tab and 60 s").toEqual({
+      maps: 1,
       frames: 1,
       scripts: 1,
     });
@@ -366,7 +364,7 @@ test("C4 (a)(b)(c)(e): no key, a missing script, a refused key, no coordinates �
   await expect(bare.getByTestId("place-link")).toHaveCount(2);
   await expect(bare.getByTestId("place-map")).toHaveCount(0);
   await page.waitForTimeout(1_000);
-  expect(requests.loads()).toEqual({ frames: 0, scripts: 0 });
+  expect(requests.loads()).toEqual({ maps: 0, frames: 0, scripts: 0 });
 });
 
 test("C4 (d)(f): the app's 10 s — still waiting at 9.999 s, the note at 10 s; the late success changes nothing", async ({
@@ -522,7 +520,7 @@ test("C7: a failed search and none found add no list and no map", async ({ page,
     await expect(reply.getByTestId("place-list")).toHaveCount(0);
   }
   await expect(page.getByTestId("place-map")).toHaveCount(0);
-  expect(requests.loads()).toEqual({ frames: 0, scripts: 0 });
+  expect(requests.loads()).toEqual({ maps: 0, frames: 0, scripts: 0 });
 });
 
 test("C8: a hostile map script reaches nothing — no request outside our origin, no app data, only numbers and coordinates in the frame", async ({

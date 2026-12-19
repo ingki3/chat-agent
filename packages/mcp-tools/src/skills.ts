@@ -653,41 +653,35 @@ export function placeListOf(output: unknown): PlaceListResult {
   const o = output as Record<string, unknown>;
   if (o.ok !== true) return { kind: "error", code: placeError(o) };
   if (!Array.isArray(o.places)) return { kind: "error", code: "place_bad_response" };
-  // A coordinate the runner masked (a number that was a secret's text): the whole list is the mask (C15).
-  const maskedAt = (v: unknown) => typeof v === "string" && hasMask(v);
-  if (
-    o.places.some(
-      (item: unknown) =>
-        !!item &&
-        typeof item === "object" &&
-        (maskedAt((item as Record<string, unknown>).lat) || maskedAt((item as Record<string, unknown>).lng)),
-    )
-  )
-    return { kind: "masked" };
   // A provider string as the screen shows it: one mask marker (the runner's own is shown as the registry's).
   const plain = (v: unknown, max: number) => cleanPlaceText(typeof v === "string" ? oneMask(v) : v, max);
-  const places = o.places
-    .flatMap((item: unknown): CheckedPlace[] => {
+  // The places that will be shown: those with a name or an address to show and search for (#362 보충 ②), the first
+  // five. Only these are looked at further — a place that is not shown changes nothing (round 2).
+  const shown = o.places
+    .flatMap((item: unknown) => {
       if (!item || typeof item !== "object" || Array.isArray(item)) return [];
       const x = item as Record<string, unknown>;
       const name = plain(x.name, PLACE_LIMITS.name);
       const address = plain(x.address, PLACE_LIMITS.address);
       const roadAddress = plain(x.roadAddress, PLACE_LIMITS.address);
-      // Nothing to show or search for: not listed (#362 보충 ②).
-      if (!name && !address && !roadAddress) return [];
-      const at = inKorea(x.lat, x.lng);
-      return [
-        {
-          name,
-          category: plain(x.category, PLACE_LIMITS.category),
-          address,
-          roadAddress,
-          lat: at ? (x.lat as number) : null,
-          lng: at ? (x.lng as number) : null,
-        },
-      ];
+      return name || address || roadAddress ? [{ x, name, address, roadAddress }] : [];
     })
     .slice(0, PLACE_LIMITS.perList);
+  // A coordinate the runner masked (a number that was a secret's text) in a shown place: the whole list is the mask —
+  // as storage does with a part a mask would change the shape of (C15).
+  const maskedAt = (v: unknown) => typeof v === "string" && hasMask(v);
+  if (shown.some(({ x }) => maskedAt(x.lat) || maskedAt(x.lng))) return { kind: "masked" };
+  const places = shown.map(({ x, name, address, roadAddress }): CheckedPlace => {
+    const at = inKorea(x.lat, x.lng);
+    return {
+      name,
+      category: plain(x.category, PLACE_LIMITS.category),
+      address,
+      roadAddress,
+      lat: at ? (x.lat as number) : null,
+      lng: at ? (x.lng as number) : null,
+    };
+  });
   return places.length ? { kind: "places", places } : { kind: "empty" };
 }
 
@@ -705,7 +699,7 @@ export const MAP_PLACES_SKILL: SkillSpec = {
   input: {
     // Any string here: the rules are `args`' (spaces folded first, then 1–100 characters, no control or format
     // character, `SAFE_TEXT`) — a refusal is then `skill_bad_input` like every other, never the protocol's own
-    // invalid-arguments error (#362 C9).
+    // invalid-arguments error (#362 C9). No length before folding: the MCP request's own size limit bounds it.
     query: z
       .string()
       .describe(

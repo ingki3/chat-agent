@@ -12,8 +12,8 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
-import { PartsScrubCache, scrubKnown, scrubParts } from "../secrets/known.js";
-import { finalText, SecretBlocked, storedParts } from "../secrets/serialized.js";
+import { PartsScrubCache, scrubKnown } from "../secrets/known.js";
+import { finalText, SecretBlocked, shownParts, storedParts } from "../secrets/serialized.js";
 import { SUMMARY_SWITCH_NOTE } from "../runtime/context.js";
 
 export type ConversationRow = typeof conversations.$inferSelect;
@@ -99,8 +99,9 @@ export function toMessage(m: MessageRow): Message {
     conversationId: m.conversationId,
     seq: m.seq,
     role: m.role,
-    // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26).
-    parts: scrubParts(publicParts(MessagePart.array().parse(m.parts))),
+    // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26). A place list a mask
+    // changed the shape of reads as the `[숨김]` part, as storage keeps it (#362 round 2).
+    parts: shownParts(publicParts(MessagePart.array().parse(m.parts))) as Message["parts"],
     runtime: (m.runtime as RuntimeId | null) ?? null,
     model: m.model ?? null,
     effort: m.effort ?? null,
