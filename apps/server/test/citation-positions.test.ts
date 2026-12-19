@@ -314,6 +314,21 @@ describe("#370: a raw U+FEFF at a block's start — the parser's byte order mark
     expect(uncitedUnits(t, undefined, undefined, starts)).toEqual(given);
     expect(uncitedUnits(`수치[1]${BOM}(추가)`, undefined, undefined, starts)).toEqual([]);
     expect(sentenceEndMarkers(t, undefined, starts)).toEqual(sentenceEndMarkers(t, units, starts));
+    // The default units alone (#370 review 11): a fence the first part opens is that part's — read as one text, it
+    // would take in the second part, its paragraphs and its `[1]`. The second part's `사실.` is flagged, its `[1]` ends
+    // a sentence; with a U+FEFF at the second part's start, each one later.
+    for (const [b, k] of [
+      ["", 0],
+      [BOM, 1],
+    ] as const) {
+      const fenced = `~~~\n${b}사실.\n\n추가[1].`;
+      expect(uncitedUnits(fenced, undefined, undefined, [0, 4]), `${k}`).toEqual([
+        { start: 4 + k, end: 7 + k },
+      ]);
+      expect(sentenceEndMarkers(fenced, undefined, [0, 4]), `${k}`).toEqual([
+        { start: 11 + k, end: 14 + k, n: 1 },
+      ]);
+    }
   });
 
   it(
