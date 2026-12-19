@@ -807,9 +807,11 @@ test("an answer with a cited paragraph, a [1] inside a diagram's source and an u
   const jump = reply.getByTestId("citation-missing-warning");
   await expect(jump).toHaveJSProperty("tagName", "BUTTON");
   const n = await marks.count();
+  // #391: the summary line opens the marks at the first one; "다음 ↓" moves on, round again after the last.
   for (let i = 0; i <= n; i++) {
-    if (isMobile) await jump.tap();
-    else await jump.click();
+    const press = i === 0 ? jump : reply.getByTestId("citation-missing-next");
+    if (isMobile) await press.tap();
+    else await press.click();
     await expect(marks.nth(i % n)).toBeFocused();
   }
   expect(problems).toEqual([]);

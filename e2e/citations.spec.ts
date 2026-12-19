@@ -136,10 +136,13 @@ test("failed citations are never shown as normal: ⚠️ in the marker, the list
 
 test("paragraphs without a citation are marked in the answer, counted in one line (#202)", async ({
   page,
+  isMobile,
 }) => {
   await useAccount(page, MOM);
   const { reply } = await newChat(page, "/cite partial");
   await expect(reply.getByTestId("citation-missing-warning")).toHaveText(/^⚠️ 출처 표시 없는 문단 2개/);
+  // #391: the marks show once the summary line is pressed.
+  await openMarks(reply, isMobile);
   // Marked where they are (a paragraph, a list item) — the note does not repeat them.
   await expect(reply.getByTestId("citation-missing")).toHaveText([
     "업계는 내년에도 두 자릿수 증가를 예상해요.⚠️",
@@ -216,6 +219,7 @@ test("#261: on a phone, a flagged item's bar stays outside its marker — 100., 
   await useAccount(page, MOM);
   await page.setViewportSize({ width: 390, height: 844 });
   const { reply } = await newChat(page, "/cite lists");
+  await openMarks(reply, isMobile);
   const marks = reply.getByTestId("citation-missing");
   await expect(marks).toHaveText([
     "업계는 내년에도 두 자릿수 증가를 예상해요⚠️",
@@ -432,17 +436,40 @@ test("#261: on a phone, the family share view keeps every citation preview insid
   await ctx.close();
 });
 
-/** The marked paragraphs of a reply and the summary line that moves to them (#202). */
+/**
+ * #391: the summary line pressed open (a button once the marks are drawn — plain text before: nowhere to move to yet),
+ * unless it is open already. Opening moves to the first marked paragraph.
+ */
+async function openMarks(reply: Locator, isMobile: boolean) {
+  const summary = reply.getByTestId("citation-missing-warning");
+  await expect(summary).toHaveJSProperty("tagName", "BUTTON");
+  if ((await summary.getAttribute("aria-expanded")) === "true") return;
+  if (isMobile) await summary.tap();
+  else await summary.click();
+  await expect(summary).toHaveAttribute("aria-expanded", "true");
+}
+
+/**
+ * The marked paragraphs of a reply and the summary line that moves to them (#202): opened (#391 — from closed, so the
+ * move starts at the first), then "다음 ↓" one by one — round again after the last; each brought into view.
+ */
 async function jumpThrough(reply: Locator, isMobile: boolean) {
   const marks = reply.getByTestId("citation-missing");
-  const jump = reply.getByTestId("citation-missing-warning");
-  // A button once the marks are drawn (plain text before: nowhere to move to yet).
-  await expect(jump).toHaveJSProperty("tagName", "BUTTON");
+  const summary = reply.getByTestId("citation-missing-warning");
+  await expect(summary).toHaveJSProperty("tagName", "BUTTON");
+  if ((await summary.getAttribute("aria-expanded")) === "true") {
+    if (isMobile) await summary.tap();
+    else await summary.click();
+    await expect(summary).toHaveAttribute("aria-expanded", "false");
+  }
   const n = await marks.count();
-  for (let i = 0; i <= n; i++) {
-    if (isMobile) await jump.tap();
-    else await jump.click();
-    // From the first, round again after the last; each one brought into view.
+  await openMarks(reply, isMobile);
+  await expect(marks.nth(0)).toBeFocused();
+  await expect(marks.nth(0)).toBeInViewport();
+  const next = reply.getByTestId("citation-missing-next");
+  for (let i = 1; i <= n; i++) {
+    if (isMobile) await next.tap();
+    else await next.click();
     await expect(marks.nth(i % n)).toBeFocused();
     await expect(marks.nth(i % n)).toBeInViewport();
   }
@@ -477,6 +504,8 @@ test("#202 production shape: progress notes, a cited table, an opinion said so a
   ])
     await expect(reply.locator('[data-testid="citation-missing"]', { hasText: t })).toHaveCount(0);
   await expect(reply.getByText("원하시면 품목별로 더 자세히 정리해 드릴게요.")).toBeVisible();
+  // #391: shown once the summary line is open.
+  await openMarks(reply, isMobile);
   // The bar (#261: drawn in the gutter, `::before`) is 3px of the theme's warning colour, light and dark; the
   // paragraph itself has no inset shadow or extra padding any more.
   for (const el of [marks.nth(0), marks.nth(1)]) {
@@ -568,7 +597,12 @@ test("#202: a shared view marks the same paragraphs and its summary line moves t
     "미국 수출 비중이 가장 컸어요⚠️",
   ]);
   await expect(view.getByTestId("citation-missing-warning")).toHaveText(/^⚠️ 출처 표시 없는 문단 2개/);
+  // #391 (C6): the same summary line, closed at first — no ⚠️ shows until it is pressed.
+  await expect(view.getByTestId("citation-missing-warning")).toHaveJSProperty("tagName", "BUTTON");
+  await expect(view.getByTestId("citation-missing-warning")).toHaveAttribute("aria-expanded", "false");
+  await expect(view.getByRole("img", { name: "출처 표시 없음" })).toHaveCount(0);
   await jumpThrough(view, isMobile);
+  await expect(view.getByRole("img", { name: "출처 표시 없음" })).toHaveCount(2);
   await ctx.close();
 });
 
