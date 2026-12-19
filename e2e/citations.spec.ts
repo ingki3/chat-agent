@@ -121,6 +121,17 @@ test("failed citations are never shown as normal: ⚠️ in the marker, the list
   await expect(preview).toContainText("인용하려던 구절");
   // "출처가 충분하지 않아요." is not a claim: no missing-citation warning here.
   await expect(reply.getByTestId("citation-missing-warning")).toHaveCount(0);
+  // #383 C1 (a)·C3 (b): a source that could not be read keeps its words — in its chip, its preview and its row; every
+  // number here has a source, so no line for unlinked numbers.
+  if (isMobile) await failed.tap();
+  else await page.mouse.move(0, 0);
+  await expect(preview).toHaveCount(0);
+  const unread = reply.getByTestId("citation-marker").nth(2);
+  await expect(unread).toHaveAttribute("aria-label", "출처 3: ⚠️ 출처를 가져오지 못했어요");
+  if (isMobile) await unread.tap();
+  else await unread.hover();
+  await expect(preview).toContainText("⚠️ 출처를 가져오지 못했어요");
+  await expect(reply.getByTestId("citation-unlinked")).toHaveCount(0);
 });
 
 test("paragraphs without a citation are marked in the answer, counted in one line (#202)", async ({
@@ -561,32 +572,64 @@ test("#202: a shared view marks the same paragraphs and its summary line moves t
   await ctx.close();
 });
 
+/** #383: the words of a number no citation of the answer stands for, in its chip, preview and the one line. */
+const UNLINKED = "⚠️ 근거에 연결되지 않은 번호";
+const UNREAD = "출처를 가져오지 못했어요";
+
+/** Opens a chip's preview (tap on a phone, hover on desktop) and returns it. */
+async function previewOf(reply: Locator, marker: Locator, isMobile: boolean) {
+  if (isMobile) await marker.tap();
+  else await marker.hover();
+  const preview = reply.getByTestId("citation-preview");
+  await expect(preview).toBeVisible();
+  return preview;
+}
+
 test("existing sources are reused in the same conversation; another conversation's or user's id is unknown", async ({
   page,
   browser,
   baseURL,
+  isMobile,
 }) => {
   await useAccount(page, MOM);
   const { id } = await newChat(page, "/cite conflict");
   const reuse = await ask(page, "/cite reuse");
   await expect(reuse.getByTestId("citation-marker")).toHaveText(["1", "2", "3⚠️"]);
-  await expect.poll(() => sourceStatuses(reuse)).toEqual(["verified", "verified", "unknown_source"]);
-  await expect(reuse.getByTestId("citation-status")).toHaveText(["⚠️ 출처를 가져오지 못했어요"]);
+  // #383 C1 (b): [3] stands for no citation of this answer — not a source that failed to load: no row of its own, not
+  // counted as a source, one line with its number; its chip and preview say so.
+  await expect(reuse.getByTestId("citation-summary")).toHaveText("출처 2개 · 모두 확인됨");
+  await expect(reuse.getByTestId("citation-unlinked")).toHaveText(`${UNLINKED} 1개: 3`);
+  await expect.poll(() => sourceStatuses(reuse)).toEqual(["verified", "verified"]);
+  await expect(reuse.getByTestId("citation-status")).toHaveCount(0);
+  const third = reuse.getByTestId("citation-marker").nth(2);
+  await expect(third).toHaveAttribute("aria-label", `출처 3: ${UNLINKED}`);
+  await expect(await previewOf(reuse, third, isMobile)).toContainText(UNLINKED);
+  await expect(reuse).not.toContainText(UNREAD);
 
   const list = await page.request.get(`/api/conversations/${id}/sources`);
   const sourceId = ((await list.json()) as { items: { id: string }[] }).items[0]!.id;
-  // Same user, another conversation.
+  // Same user, another conversation: the id is not this conversation's — nothing of that page shows.
   const other = await newChat(page, `/cite-id ${sourceId} ${SNIPPET}`);
-  await expect(other.reply.getByTestId("citation-marker")).toHaveText(["1⚠️"]);
-  await expect(other.reply.getByTestId("citation-status")).toHaveText(["⚠️ 출처를 가져오지 못했어요"]);
-  await expect(other.reply.getByTestId("citation-source")).not.toContainText(PAGE_A);
+  const chip = other.reply.getByTestId("citation-marker");
+  await expect(chip).toHaveText(["1⚠️"]);
+  await expect(chip).toHaveAttribute("aria-label", `출처 1: ${UNLINKED}`);
+  await expect(other.reply.getByTestId("citation-unlinked")).toHaveText(`${UNLINKED} 1개: 1`);
+  await expect(other.reply.getByTestId("citation-source")).toHaveCount(0);
+  const otherPreview = await previewOf(other.reply, chip, isMobile);
+  await expect(otherPreview).toContainText(UNLINKED);
+  for (const shown of [other.reply.getByTestId("source-note"), otherPreview])
+    for (const v of [PAGE_A, "10월 반도체 수출 32% 증가", "가나다 신문"])
+      await expect(shown).not.toContainText(v);
+  await expect(other.reply).not.toContainText(UNREAD);
 
   // Another user.
   const ctx = await browser.newContext({ baseURL: baseURL! });
   const son = await ctx.newPage();
   await useAccount(son, SON);
   const theirs = await newChat(son, `/cite-id ${sourceId} ${SNIPPET}`);
-  await expect(theirs.reply.getByTestId("citation-status")).toHaveText(["⚠️ 출처를 가져오지 못했어요"]);
+  await expect(theirs.reply.getByTestId("citation-unlinked")).toHaveText(`${UNLINKED} 1개: 1`);
+  await expect(theirs.reply.getByTestId("citation-source")).toHaveCount(0);
+  await expect(theirs.reply).not.toContainText(UNREAD);
   await ctx.close();
 });
 
@@ -667,14 +710,82 @@ test("a follow-up that reuses the previous answer's numbers shows them verified,
     "1",
     "3",
   ]);
-  await expect(recap.getByTestId("citation-summary")).toHaveText("출처 4개 · ⚠️ 확인 안 된 출처 1개");
-  await expect
-    .poll(() => sourceStatuses(recap))
-    .toEqual(["verified", "verified", "verified", "unknown_source"]);
+  // #383 C6 (a): the carried numbers are the sources; [9] stands for nothing — its one line, not a source.
+  await expect(recap.getByTestId("citation-summary")).toHaveText("출처 3개 · 모두 확인됨");
+  await expect(recap.getByTestId("citation-unlinked")).toHaveText("⚠️ 근거에 연결되지 않은 번호 1개: 9");
+  await expect.poll(() => sourceStatuses(recap)).toEqual(["verified", "verified", "verified"]);
   await expect(recap.getByTestId("citation-source").nth(0).getByTestId("citation-link")).toHaveAttribute(
     "href",
     PAGE_A,
   );
+});
+
+/** `uncited` (#383): its markers in order — eleven numbers, `[1]` written twice, none standing for a citation. */
+const UNCITED_CHIPS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "1", "11"].map((n) => `${n}⚠️`);
+const UNCITED_LINE = `${UNLINKED} 11개: 1·2·3·4·5·6·7·8·9·10·11`;
+
+test("#383: pages read and numbers written without a citation — every chip ⚠️, one line with the numbers, no rows", async ({
+  page,
+  isMobile,
+}) => {
+  await useAccount(page, MOM);
+  const { reply } = await newChat(page, "/cite uncited");
+  const markers = reply.getByTestId("citation-marker");
+  await expect(markers).toHaveText(UNCITED_CHIPS);
+  // One line instead of a row each — shown without unfolding anything: no list, no summary row, no toggle.
+  const line = reply.getByTestId("citation-unlinked");
+  await expect(line).toHaveText(UNCITED_LINE);
+  await expect(line).toBeVisible();
+  await expect(reply.getByTestId("citation-source")).toHaveCount(0);
+  await expect(reply.getByTestId("citation-summary")).toHaveCount(0);
+  await expect(reply.getByTestId("citation-toggle")).toHaveCount(0);
+  await expect(reply).not.toContainText(UNREAD);
+  // A chip says the same in its label and its preview.
+  const last = markers.nth(11);
+  await expect(last).toHaveAttribute("aria-label", `출처 11: ${UNLINKED}`);
+  await expect(await previewOf(reply, last, isMobile)).toContainText(UNLINKED);
+});
+
+test("#383: a family member's shared view of that answer shows the same line and chips", async ({
+  page,
+  browser,
+  baseURL,
+  isMobile,
+}) => {
+  test.skip(isMobile, "one window size is enough (the shared view draws the same parts on a phone)");
+  const owner = await newMember(browser, baseURL!, "cite383-owner");
+  const viewer = await newMember(browser, baseURL!, "cite383-viewer");
+  await signIn(page, baseURL!, owner);
+  const conv = await newConversation(page.request, baseURL!, `연결 안 된 번호 공유 ${Date.now()}`);
+  const sent = await page.request.post(`/api/conversations/${conv.id}/messages`, {
+    data: { text: "/cite uncited" },
+    headers: csrf(baseURL!),
+  });
+  expect(sent.status()).toBe(201);
+  const { run } = (await sent.json()) as { run: { id: string } };
+  await expect
+    .poll(
+      async () =>
+        ((await (await page.request.get(`/api/runs/${run.id}`)).json()) as { endedAt: unknown }).endedAt,
+      { timeout: 15_000 },
+    )
+    .not.toBeNull();
+  const share = await page.request.post(`/api/conversations/${conv.id}/shares`, {
+    data: { target: { audience: "users", userIds: [viewer.id] }, mode: "live" },
+    headers: csrf(baseURL!),
+  });
+  expect(share.status()).toBe(201);
+  const { id } = (await share.json()) as { id: string };
+  const ctx = await browser.newContext({ baseURL: baseURL! });
+  const vpage = await ctx.newPage();
+  await signIn(vpage, baseURL!, viewer);
+  await vpage.goto(`/shared/${id}`);
+  const view = vpage.getByTestId("shared-view");
+  await expect(view.getByTestId("citation-unlinked")).toHaveText(UNCITED_LINE);
+  await expect(view.getByTestId("citation-marker")).toHaveText(UNCITED_CHIPS);
+  await expect(view.getByTestId("citation-source")).toHaveCount(0);
+  await expect(view).not.toContainText(UNREAD);
+  await ctx.close();
 });
 
 test("research mode is a per-conversation toggle kept by the server", async ({ page, baseURL }) => {
