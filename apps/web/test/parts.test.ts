@@ -10,6 +10,7 @@ import {
 } from "@agentlee/shared";
 import { citationNote } from "../../server/src/citations/checker.js";
 import { CITATION_SCENARIOS } from "../../server/src/runtime/fake-citations.js";
+import { guideAnswer } from "../../server/src/runtime/fake-guides.js";
 import { Parts, segments, summarize, textOf } from "../src/chat/Parts.js";
 import { loadRenderer } from "../src/chat/RichText.js";
 import { applyEvent, emptyLive } from "../src/chat/stream.js";
@@ -156,9 +157,10 @@ describe("a text part marked plain (#242 round 4 — a 깊이 조사 card's summ
     expect(md).toContain('href="https://example.org"');
     expect(md).toContain("mailto:a@b.org");
     expect(md).toContain("<em>별</em>");
-    // Marked plain: one block of the text itself, in `.md.plain` (white-space: pre-wrap keeps its lines).
+    // Marked plain: one block of the text itself, in `.md.plain` (white-space: pre-wrap keeps its lines) — inside the
+    // answer's one wrapper (#391: the class that shows or hides its citation marks).
     expect(render([{ type: "text", text, plain: true }])).toBe(
-      `<div class="md plain">${escaped(text)}</div>`,
+      `<div class="cite-marks cite-marks-closed"><div class="md plain">${escaped(text)}</div></div>`,
     );
   });
 
@@ -322,5 +324,52 @@ describe("#383: unlinked numbers on the screen — while the answer is written, 
       expect(count(h, "citation-unlinked")).toBe(0);
       expect(count(h, "source-note")).toBe(0);
     });
+  });
+});
+
+describe("#391 (Q4 (b)): the answer's marks are drawn, and one class on the answer hides them until opened", () => {
+  // The case's answer (C1) with its report at `/a/report-1`, as the server checks it: five flagged.
+  const text = guideAnswer("web").replace("{{$6.url}}", "/a/report-1");
+  const read = { type: "tool_call", id: "r", name: "web_fetch", input: {} } as const;
+  const own = (id: string) => id === "report-1";
+  const note = citationNote(
+    "r1",
+    [read, { type: "text", text }],
+    { forRun: () => [] } as never,
+    undefined,
+    own,
+  )!;
+  const count = (h: string, s: string) => h.split(s).length - 1;
+
+  it("C1: the case's note flags five; drawn, the five are marked inside the closed answer", async () => {
+    expect(note.units).toBe(3);
+    expect(note.missing).toHaveLength(5);
+    await loadRenderer();
+    const h = render([{ type: "text", text }, note]);
+    // One wrapper around everything the answer shows, closed: the marks are in it, drawn as ever (CSS hides them).
+    expect(h.startsWith('<div class="cite-marks cite-marks-closed">')).toBe(true);
+    expect(h.endsWith("</div>")).toBe(true);
+    expect(count(h, 'class="cite-marks')).toBe(1);
+    expect(count(h, 'data-testid="citation-missing"')).toBe(5);
+    expect(count(h, 'class="cite-missing-badge"')).toBe(5);
+    // Drawn without the browser (no marks found yet): the count as text, no button.
+    expect(h).toContain('<span data-testid="citation-missing-warning">⚠️ 출처 표시 없는 문단 5개</span>');
+  });
+
+  it("C6: a note stored as `units` 2 or 3 is marked in the closed answer; one stored before is only counted", async () => {
+    await loadRenderer();
+    for (const units of [2, 3] as const) {
+      const h = render([
+        { type: "text", text },
+        { ...note, units },
+      ]);
+      expect(h.startsWith('<div class="cite-marks cite-marks-closed">'), String(units)).toBe(true);
+      expect(count(h, 'data-testid="citation-missing"'), String(units)).toBe(5);
+    }
+    const older: CitationNotePart = { ...note };
+    delete older.units;
+    const h = render([{ type: "text", text }, older]);
+    expect(count(h, 'data-testid="citation-missing"')).toBe(0);
+    expect(h).toContain("⚠️ 출처 표시 없는 문단 5개");
   });
 });
