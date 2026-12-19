@@ -137,21 +137,41 @@ export function toUploadedFile(f: FileRow): UploadedFile {
 }
 
 /**
- * The name shown for a file: the last path segment, NFC, without control or bidi-override characters, cut to
- * `FILE_LIMITS.nameChars` code points (keeping the extension). Never used in a path.
+ * The name shown for a file: the last path segment, NFC, without control characters or bidi controls (every
+ * `Bidi_Control` character — U+061C ALM too, #376 U1 review), cut to `FILE_LIMITS.nameChars` code points (keeping the
+ * extension). Never used in a path.
  */
 export function cleanName(raw: string): string {
-  const base = (raw.split(/[\\/]/).pop() ?? "")
+  return cutName(tidyName(raw));
+}
+
+/** `cleanName` before its cut: the last path segment, NFC, no control or bidi control characters, trimmed. */
+function tidyName(raw: string): string {
+  return (raw.split(/[\\/]/).pop() ?? "")
     .normalize("NFC")
-    // eslint-disable-next-line no-control-regex -- control and bidi-override characters are not part of a name
-    .replace(/[\0-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]/g, "")
+    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, "")
     .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "�")
     .trim();
+}
+
+/** A tidied name cut to `FILE_LIMITS.nameChars` code points, keeping its extension (at most 12 of them). */
+function cutName(base: string): string {
   const chars = Array.from(base);
   if (chars.length <= FILE_LIMITS.nameChars) return base;
   const dot = base.lastIndexOf(".");
   const ext = dot > 0 ? Array.from(base.slice(dot)).slice(0, 12).join("") : "";
   return chars.slice(0, FILE_LIMITS.nameChars - Array.from(ext).length).join("") + ext;
+}
+
+/**
+ * The name an uploaded file is stored under (#376 U1 review): `cleanName` with the known secrets masked in the whole
+ * name before it is cut — cut first, a secret across the cut kept all but its last characters before the extension,
+ * no whole value left to find — and in the name as cut (what the cut keeps can join the extension into a known value);
+ * `file` when nothing is left. It masks with the secrets known when it runs: `FileStore.add` calls it inside the
+ * file-write lock, in the step that inserts the row.
+ */
+function uploadName(raw: string): string {
+  return scrubKnown(cutName(scrubKnown(tidyName(raw)))) || "file";
 }
 
 /**
@@ -512,8 +532,9 @@ export class FileStore {
         messageId: null,
         uploadId: input.uploadId,
         // Known secrets never reach a stored row (round 26): masked here, with no wait before the insert below — a
-        // secret registered after it is the rescrub's (`files.name`), which its registration schedules.
-        name: scrubKnown(cleanName(input.name)) || "file",
+        // secret registered after it is the rescrub's (`files.name`), which its registration schedules. The whole name
+        // is masked before it is cut, and the name as cut again (`uploadName`, U1 review).
+        name: uploadName(input.name),
         kind: input.kind,
         mediaType: FILE_KINDS[input.kind].mediaType,
         bytes: input.bytes,
