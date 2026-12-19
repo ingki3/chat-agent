@@ -1362,7 +1362,7 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
     }
   });
 
-  test("C9 (a)·C7 — back on a new chat whose conversation is full, a big file picked while its list is read: counted once it is — the places' words, no start (review 3)", async ({
+  test("C9 (a)·C7 — back on a new chat whose conversation is full, files picked while its list is read: counted on a read of their own, not the screen's held one (review 4) — the places' words, no start", async ({
     page,
     browser,
     baseURL,
@@ -1400,15 +1400,18 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
         .setInputFiles([
           { name: "자리 없는 메모.txt", mimeType: "text/plain", buffer: Buffer.from("메모\n") },
         ]);
-      await expect(chips(page)).toHaveCount(3);
-      open();
-      // Its 19 files restored, the one under way, and the two new ones refused.
+      // Where they go is read for them at once (review 4), the screen's first read still held: its 19 files restored,
+      // the one under way, and the two new ones refused.
       await expect(chips(page)).toHaveCount(22, { timeout: 15_000 });
       for (const k of [20, 21]) {
         await expect(chips(page).nth(k)).toHaveAttribute("data-status", "failed");
         await expect(chips(page).nth(k)).toHaveAttribute("title", TOO_MANY);
       }
+      expect(reads).toBeGreaterThan(1);
+      // The held read answering late changes nothing.
+      open();
       await page.waitForTimeout(500);
+      await expect(chips(page)).toHaveCount(22);
       expect((await sentLog(page)).filter((x) => x.what === "start")).toHaveLength(starts);
       expect(posted).toEqual([]);
       await release(page, `piece:${AT_33}`);
@@ -1417,7 +1420,7 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
     }
   });
 
-  test("C9 (a) — a conversation's list still on its way: a file picked then waits and is counted once it is here — 20: the places' words, no start (review 3)", async ({
+  test("C9 (a) — a conversation's list still on its way: files picked then are counted on a read of their own (review 4: never on nothing) — 20: the places' words, no start", async ({
     page,
     browser,
     baseURL,

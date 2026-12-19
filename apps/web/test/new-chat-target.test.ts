@@ -63,6 +63,7 @@ function target(o: {
   mine?: string[];
   underWay?: () => string[];
   outgoing?: Outgoing[];
+  held?: string[];
   qc?: QueryClient;
 }) {
   const forgot = vi.fn();
@@ -80,11 +81,12 @@ function target(o: {
       forgetNewChat: forgot,
     },
     outgoing: () => o.outgoing ?? [],
+    held: () => new Set(o.held ?? []),
     isDeleted: () => false,
     closed: () => false,
-    writeList: (id, list) => {
+    writeList: (id, list, older) => {
       written.push(list);
-      if (o.qc) writeFilesList(o.qc, id, list);
+      if (o.qc) writeFilesList(o.qc, id, list, older);
     },
     retryMs: 5,
   };
@@ -164,7 +166,7 @@ describe("NewChatTarget — one read decides; breaks are read again; only the ne
     const page = held<readonly UploadedFile[]>([file({ uploadId: "u1" })]);
     void qc.fetchQuery({ queryKey: ["files", C], queryFn: page.read }).catch(() => {});
     // A newer read answers first (a file's, right before its upload): sent from another tab — this screen's own one.
-    expect(await t.forUpload()).toBe("own");
+    expect(await t.forFiles()).toEqual({ goesOn: false });
     expect(t.state.kind).toBe("own");
     expect(qc.getQueryData(["files", C])).toEqual(sent);
     old.go();
@@ -210,7 +212,6 @@ describe("NewChatTarget — the first send and the first file read it again", ()
       });
       expect(t.state.kind).toBe("goesOn");
       expect([what, await t.forSend([f1.id], [f1.id])]).toEqual([what, { drop: [f1.id] }]);
-      expect(t.fixed).toBe(false);
     }
   });
 
@@ -220,7 +221,6 @@ describe("NewChatTarget — the first send and the first file read it again", ()
     const { t } = await opened({ files: [async () => [f1, f2], async () => [f2]], mine: ["u1", "u2"] });
     expect(await t.forSend([f1.id, f2.id], [f1.id, f2.id])).toEqual({ drop: [f1.id] });
     expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f2] });
-    expect(t.fixed).toBe(false);
   });
 
   it("an unsent file there that the composer does not show: nothing is sent (no text alone while files are found)", async () => {
@@ -231,21 +231,168 @@ describe("NewChatTarget — the first send and the first file read it again", ()
     expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f1, f2] });
   });
 
-  it("the pair holding: 'go', fixed from then on (no further reads)", async () => {
+  it("the pair holding: 'go' — read again at every send until one is queued (`sent`), then fixed (no further reads); refused before its request, read again", async () => {
     const f1 = file({ uploadId: "u1" });
-    const { t } = await opened({ files: [async () => [f1], async () => [f1]] });
+    let reads = 0;
+    const { t } = await opened({
+      files: Array.from({ length: 4 }, () => async () => (reads++, [f1])),
+    });
+    reads = 0;
+    // Not queued (an edit meanwhile): the next send reads again.
     expect(await t.forSend([f1.id], [f1.id])).toBe("go");
-    expect(t.fixed).toBe(true);
     expect(await t.forSend([f1.id], [f1.id])).toBe("go");
+    expect(reads).toBe(2);
+    t.sent();
+    expect(await t.forSend([f1.id], [f1.id])).toBe("go");
+    expect(await t.forFiles()).toEqual({ goesOn: true, list: [f1] });
+    expect(reads).toBe(2);
+    t.sendRefused();
+    expect(await t.forSend([f1.id], [f1.id])).toBe("go");
+    expect(reads).toBe(3);
   });
 
-  it("the first file: the same conversation if it still holds (fixed), its own if it changed", async () => {
+  it("files of a message on its way (a refused one in the tray) are not missing from a send — and never sent by it", async () => {
+    const f1 = file({ uploadId: "u1" });
+    const { t } = await opened({
+      files: [async () => [f1], async () => [f1], async () => []],
+      held: [f1.id],
+    });
+    expect(await t.forSend([], [])).toBe("go");
+    // Removed elsewhere meanwhile: it is not sent (it is no longer unsent there) — a send that has it stops.
+    expect(await t.forSend([f1.id], [])).toEqual({ drop: [f1.id] });
+  });
+
+  it("the first file: the same conversation if it still holds (decided: no further reads), its own if it changed", async () => {
     const f1 = file({ uploadId: "u1" });
     const same = await opened({ files: [async () => [f1], async () => [f1]] });
-    expect(await same.t.forUpload()).toBe("goesOn");
-    expect(same.t.fixed).toBe(true);
+    expect(same.t.unsettled).toBe(true);
+    expect(await same.t.forFiles()).toEqual({ goesOn: true, list: [f1] });
+    expect(same.t.unsettled).toBe(false);
+    expect(await same.t.forFiles()).toEqual({ goesOn: true, list: [f1] });
     const changed = await opened({ files: [async () => [f1], async () => [{ ...f1, messageId: "m1" }]] });
-    expect(await changed.t.forUpload()).toBe("own");
+    expect(await changed.t.forFiles()).toEqual({ goesOn: false });
     expect(changed.t.state.kind).toBe("own");
+  });
+});
+
+describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
+  it("files picked together: one read decides for all of them", async () => {
+    const f1 = file({ uploadId: "u1" });
+    let reads = 0;
+    const r = held<readonly UploadedFile[]>([f1]);
+    const { t } = target({ files: [async () => [f1], async () => (reads++, r.read())] });
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    const all = [t.forFiles(), t.forFiles(), t.forFiles()];
+    r.go();
+    expect(await Promise.all(all)).toEqual(Array(3).fill({ goesOn: true, list: [f1] }));
+    expect(reads).toBe(1);
+  });
+
+  it("pinned (this screen's file went there): the first send still reads — goes on without anything else of the new chat left, but never after a message from another tab", async () => {
+    const f1 = file({ uploadId: "u1" });
+    const mine = file({ uploadId: "mine", id: "f-mine" });
+    const { t } = await (async () => {
+      const made = target({
+        files: [async () => [f1], async () => [f1], async () => [mine], async () => [mine]],
+        messages: (() => {
+          let k = 0;
+          return async () => k++ >= 3;
+        })(),
+      });
+      made.t.open();
+      await until(() => made.t.state.kind !== "reading");
+      return made;
+    })();
+    expect(await t.forFiles()).toEqual({ goesOn: true, list: [f1] });
+    // Its big upload's file removed elsewhere, nothing else of the new chat left: still this screen's conversation.
+    expect(await t.forSend([mine.id], [mine.id])).toBe("go");
+    // A text sent there from another tab: its own conversation — nothing of that one is sent.
+    expect(await t.forSend([mine.id], [mine.id])).toEqual({ drop: [] });
+    expect(t.state.kind).toBe("own");
+    expect(await t.forFiles()).toEqual({ goesOn: false });
+  });
+
+  it("a file's read answered after the screen is gone: decided by that read (another tab wrote there: its own) — never by the view as it was", async () => {
+    const f1 = file({ uploadId: "u1" });
+    const r = held<readonly UploadedFile[]>([f1]);
+    const { t } = target({
+      files: [async () => [f1], r.read],
+      messages: (() => {
+        let k = 0;
+        return async () => k++ > 0;
+      })(),
+    });
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    const where = t.forFiles();
+    t.close();
+    r.go();
+    expect(await where).toEqual({ goesOn: false });
+    expect(t.state.kind).toBe("goesOn");
+  });
+
+  it("a file's read answered after a newer one applied (a send's check: a message there now): the newer view decides — its own", async () => {
+    const f1 = file({ uploadId: "u1" });
+    const r = held<readonly UploadedFile[]>([f1]);
+    let k = 0;
+    const { t } = target({
+      files: [async () => [f1], r.read, async () => [f1]],
+      messages: async () => k++ >= 2,
+    });
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    const where = t.forFiles();
+    expect(await t.forSend([f1.id], [f1.id])).toEqual({ drop: [] });
+    expect(t.state.kind).toBe("own");
+    r.go();
+    expect(await where).toEqual({ goesOn: false });
+  });
+
+  it("a send's read failing for a break after the screen is gone is not read again (nothing was stored); a file's goes on", async () => {
+    const f1 = file({ uploadId: "u1" });
+    let reads = 0;
+    const fail = async (): Promise<readonly UploadedFile[]> => {
+      reads++;
+      throw new TypeError("Failed to fetch");
+    };
+    const { t } = target({ files: [async () => [f1], fail, fail, async () => (reads++, [f1])] });
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    const send = t.forSend([f1.id], [f1.id]);
+    t.close();
+    expect(await send).toEqual({ drop: [] });
+    expect(reads).toBe(1);
+    expect(await t.forFiles()).toEqual({ goesOn: true, list: [f1] });
+    expect(reads).toBe(3);
+  });
+
+  it("closed and opened again (React's StrictMode): the new lifetime's read is applied", async () => {
+    const f1 = file({ uploadId: "u1" });
+    const first = held<readonly UploadedFile[]>([]);
+    const { t } = target({ files: [first.read, async () => [f1]] });
+    t.open();
+    t.close();
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    first.go();
+    await new Promise((x) => setTimeout(x, 20));
+    expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f1] });
+  });
+
+  it("the page's read started after the target's and answered first stays in the cache (a real QueryClient)", async () => {
+    const qc = new QueryClient();
+    const f1 = file({ uploadId: "u1" });
+    const f2 = file({ uploadId: "u2", id: "f-u2" });
+    const older = held<readonly UploadedFile[]>([f1]);
+    const { t } = target({ files: [async () => [f1], older.read, async () => [f1, f2]], qc });
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    const send = t.forSend([f1.id], [f1.id]);
+    await qc.fetchQuery({ queryKey: ["files", C], queryFn: ({ signal }) => t.pageRead(C, signal) });
+    expect(qc.getQueryData(["files", C])).toEqual([f1, f2]);
+    older.go();
+    await send;
+    expect(qc.getQueryData(["files", C])).toEqual([f1, f2]);
   });
 });

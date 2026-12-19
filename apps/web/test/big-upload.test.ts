@@ -732,36 +732,126 @@ describe("places: counted on a list that is read, and again right before a big u
     b.close();
   });
 
-  it("files picked before the list is read wait (a waiting chip, no request); then counted on it — full: the places' text, still no request", async () => {
+  it("a big file waiting its turn (another under way there) in a conversation with no place left: refused at once — the places' words, nothing of it sent (#376 review 4)", async () => {
     const server = fakeServer({ piece: PIECE32 });
+    server.listed.set("B", many(19));
+    const { b } = uploads(server);
+    b.add({ uploadId: "w1", file: audio(BIG), conversation: B, fromNewChat: false });
+    const go = server.hold("w1", 2);
+    await until(() => seqs(server, "w1").includes(2));
+    b.add({ uploadId: "w2", file: audio(BIG), conversation: B, fromNewChat: false });
+    await until(() => entry(b, "w2")?.state === "failed");
+    expect([entry(b, "w2")?.error, entry(b, "w1")?.state]).toEqual([TOO_MANY_FILES_TEXT, "sending"]);
+    go();
+    await until(() => entry(b, "w1")?.state === "done");
+    expect(server.calls.filter((c) => c.what === "start").map((c) => c.uploadId)).toEqual(["w1"]);
+    b.close();
+  });
+
+  it("control: one place left for it — it waits its turn and goes", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    server.listed.set("B", many(18));
+    const { b } = uploads(server);
+    b.add({ uploadId: "w1", file: audio(BIG), conversation: B, fromNewChat: false });
+    const go = server.hold("w1", 2);
+    await until(() => seqs(server, "w1").includes(2));
+    b.add({ uploadId: "w2", file: audio(BIG), conversation: B, fromNewChat: false });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(entry(b, "w2")?.state).toBe("queued");
+    go();
+    await until(() => entry(b, "w2")?.state === "done");
+    b.close();
+  });
+
+  it("a big file picked before the list is read: the account's uploads hold it from the pick (#376 review 4) — its places counted right before its start: full, the places' text, nothing of it sent", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    server.listed.set("B", many(20));
     const { b } = uploads(server);
     listed = undefined;
     await open(b);
     expect(now.settled()).toBe(false);
     now.add([audio(BIG)]);
-    await settle();
-    expect(now.items.map((a) => a.status)).toEqual(["uploading"]);
-    expect(b.list()).toEqual([]);
-    // The list: full.
-    listed = many(20);
+    expect(b.list()).toHaveLength(1);
+    await until(() => now.items[0]?.status === "failed");
     await settle();
     expect(now.items.map((a) => [a.status, a.error])).toEqual([["failed", TOO_MANY_FILES_TEXT]]);
-    expect(server.calls).toEqual([]);
-    expect(b.list()).toEqual([]);
+    expect(server.calls.filter((c) => c.what === "start")).toEqual([]);
     b.close();
   });
 
-  it("files picked before the list is read, the list then with room: they go as any upload does — a big one to the account's uploads", async () => {
+  it("a big file picked before the list is read, room there: it goes as any big upload does — whatever the list then says", async () => {
     const server = fakeServer({ piece: PIECE32 });
     const { b } = uploads(server);
     listed = undefined;
     await open(b);
     now.add([audio(BIG)]);
+    await until(() => now.items[0]?.status === "done");
+    expect(server.calls.filter((c) => c.what === "start")).toHaveLength(1);
+    b.close();
+  });
+
+  it("another file picked before the list is read waits for a read of it (a waiting chip, no upload; leaving the page meanwhile, the browser asks) — counted on it: full, the places' text (#376 review 4)", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    let give!: (v: UploadedFile[]) => void;
+    const read = vi.spyOn(files, "list").mockReturnValue(new Promise((r) => (give = r)));
+    const upload = vi.spyOn(files, "upload");
+    listed = undefined;
+    await open(b);
+    now.add([new File(["x"], "a.txt")]);
     await settle();
-    listed = [];
+    expect(now.items.map((a) => a.status)).toEqual(["uploading"]);
+    const leave = new Event("beforeunload", { cancelable: true });
+    page!.win.dispatchEvent(leave);
+    expect(leave.defaultPrevented).toBe(true);
+    give(many(20));
+    await until(() => now.items[0]?.status === "failed");
+    expect(now.items.map((a) => [a.status, a.error])).toEqual([["failed", TOO_MANY_FILES_TEXT]]);
+    expect(read.mock.calls).toEqual([["B"]]);
+    expect(upload).not.toHaveBeenCalled();
+    const after = new Event("beforeunload", { cancelable: true });
+    page!.win.dispatchEvent(after);
+    expect(after.defaultPrevented).toBe(false);
+    b.close();
+  });
+
+  it("…taken out (✕) while it waits: never uploaded", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    let give!: (v: UploadedFile[]) => void;
+    vi.spyOn(files, "list").mockReturnValue(new Promise((r) => (give = r)));
+    const upload = vi.spyOn(files, "upload");
+    listed = undefined;
+    await open(b);
+    now.add([new File(["x"], "a.txt")]);
     await settle();
-    await until(() => b.list().length === 1);
-    expect(now.settled()).toBe(true);
+    now.remove(now.items[0]!.key);
+    await settle();
+    give([]);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(upload).not.toHaveBeenCalled();
+    expect(now.items).toEqual([]);
+    b.close();
+  });
+
+  it("…room there: it is uploaded — the composer gone meanwhile or not (#376 review 4)", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    let give!: (v: UploadedFile[]) => void;
+    vi.spyOn(files, "list").mockReturnValue(new Promise((r) => (give = r)));
+    const upload = vi
+      .spyOn(files, "upload")
+      .mockImplementation(async (id: string, _f: File, uploadId: string) =>
+        row({ uploadId, id: "f-small", conversationId: id, name: "a.txt", kind: "txt" }),
+      );
+    listed = undefined;
+    await open(b);
+    now.add([new File(["x"], "a.txt")]);
+    await settle();
+    page!.unmount();
+    give([]);
+    await until(() => upload.mock.calls.length === 1);
+    expect(upload.mock.calls[0]![0]).toBe("B");
     b.close();
   });
 
@@ -787,30 +877,54 @@ describe("places: counted on a list that is read, and again right before a big u
 // ---- Review 4 of #376: the start's own read of the list, and the start's refusals as the page says them ----
 
 describe("a big upload's start (#376 review 4)", () => {
-  it("its read of the conversation's list stalled: offline cuts it (waiting), and ✕ lets the next file go", async () => {
-    let unblock!: (v: UploadedFile[]) => void;
-    const stalled = new Promise<UploadedFile[]>((r) => (unblock = r));
+  /**
+   * The read of the list right before a start (the one given a signal) that never answers, whatever its signal says
+   * (#376 review 4) — the first one only; every other read answers at once.
+   */
+  const stalledList = () => {
+    let stalled = false;
+    return vi.fn<(conversationId: string, signal?: AbortSignal) => Promise<UploadedFile[]>>((...args) => {
+      if (!args[1] || stalled) return Promise.resolve([]);
+      stalled = true;
+      return new Promise(() => {});
+    });
+  };
+  const signalOf = (list: ReturnType<typeof stalledList>) =>
+    list.mock.calls.find((c) => c[1] instanceof AbortSignal)?.[1];
+
+  it("its read of the conversation's list stalled: its deadline cuts it (waiting to send again)", async () => {
+    const list = stalledList();
+    const api = { list, startBig: vi.fn(() => new Promise<never>(() => {})) } as unknown as BigDeps["api"];
+    const b = new BigUploads("account", {
+      api,
+      window: undefined,
+      timing: { ...BIG_TIMING, retryMs: 60_000, callMs: 20, pieceMs: 60_000, keepMs: 60 * 60_000 },
+    });
+    b.add({ uploadId: "one", file: audio(BIG), conversation: async () => "CA", fromNewChat: false });
+    await until(() => entry(b, "one")?.waiting === true);
+    b.close();
+  });
+
+  it("…offline cuts it (its signal too), and ✕ then lets the next file go at once", async () => {
+    const list = stalledList();
     const startBig = vi.fn(() => new Promise<never>(() => {}));
-    const api = {
-      list: vi.fn().mockReturnValueOnce(stalled).mockResolvedValue([]),
-      startBig,
-    } as unknown as BigDeps["api"];
+    const api = { list, startBig } as unknown as BigDeps["api"];
     const win = new FakeWindow();
     const b = new BigUploads("account", {
       api,
       window: win as unknown as BigDeps["window"],
-      timing: { ...BIG_TIMING, retryMs: 5, callMs: 5000, pieceMs: 5000, keepMs: 60_000 },
+      timing: { ...BIG_TIMING, retryMs: 60_000, callMs: 60_000, pieceMs: 60_000, keepMs: 60 * 60_000 },
     });
     for (const uploadId of ["one", "two"])
       b.add({ uploadId, file: audio(BIG), conversation: async () => "CA", fromNewChat: false });
-    await until(() => entry(b, "one")?.state === "sending");
+    await until(() => signalOf(list) !== undefined);
     win.dispatchEvent(new Event("offline"));
     await until(() => entry(b, "one")?.waiting === true);
+    expect(signalOf(list)?.aborted).toBe(true);
     b.cancel("one");
     await until(() => startBig.mock.calls.length === 1);
     expect((startBig.mock.calls[0] as unknown[])[1]).toMatchObject({ uploadId: "two" });
     b.close();
-    unblock([]);
   });
 
   it("refused at its start: each refusal in its own words, never sent again — three at a time, too many lately, the disk", async () => {
