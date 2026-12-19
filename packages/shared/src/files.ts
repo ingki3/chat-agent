@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AUDIO_FILE_KINDS } from "./audio.js";
 
 /**
  * File uploads (#22, PRD FR-4.1·4.2·4.6). The client checks these before it sends anything (FR-4.6: "업로드 전에
@@ -6,8 +7,16 @@ import { z } from "zod";
  * same statement that adds the row, and the type by extension *and* content.
  */
 export const FILE_LIMITS = {
-  /** Per file (FR-4.6 초안: 50MB — inside Cloudflare's 100MB request limit). */
+  /** Per file (FR-4.6 초안: 50MB — inside Cloudflare's 100MB request limit, one request per file). */
   bytes: 50 * 1024 * 1024,
+  /**
+   * Per audio or video file (#376 Q1 A): sent in pieces of `pieceBytes`, so no request comes near Cloudflare's 100MB
+   * limit. A 2-hour recording of up to 320 kbit/s fits, and so does `audio_transcribe`'s 1 GB working folder (this
+   * input + the 2-hour WAV + the fallback's MP3 pieces ≈ 775 MB).
+   */
+  bigBytes: 500 * 1024 * 1024,
+  /** One piece of such an upload (#376): a request's whole body — the meeting recorder's piece size (`MEETING_LIMITS`). */
+  pieceBytes: 8 * 1024 * 1024,
   /**
    * Per conversation (FR-4.6 초안: 20개): every file of it — uploads (sent or not), files the agent made (#340) and
    * fork copies, a regenerated answer's too — and the places held by video and composition jobs (`placesTaken`).
@@ -69,6 +78,23 @@ export const FILE_ACCEPT = [
 
 /** A zip by its name (#372): sent to `POST /api/conversations/:id/zips`, never stored as a file of its own. */
 export const isZipName = (name: string) => fileExtension(name) === "zip";
+
+/** The kinds a file may be `FILE_LIMITS.bigBytes` of (#376 Q1 A): audio and video — what `audio_transcribe` takes. */
+export const BIG_FILE_KINDS: ReadonlySet<string> = new Set(AUDIO_FILE_KINDS);
+
+/** The largest file of this kind (#376): 500 MB for audio and video, 50 MB for every other kind. */
+export const fileLimitOf = (kind: FileKind | undefined): number =>
+  kind !== undefined && BIG_FILE_KINDS.has(kind) ? FILE_LIMITS.bigBytes : FILE_LIMITS.bytes;
+
+/**
+ * Whether a file goes in pieces (#376): audio or video over the one-request limit (50 MB — `oneRequest`, which the
+ * server's tests make small). Every other file — and these up to that limit — goes as before, one request. The page
+ * decides with it; the server refuses a start in pieces that it does not say (one rule, D1).
+ */
+export const isBigUpload = (name: string, size: number, oneRequest: number = FILE_LIMITS.bytes): boolean => {
+  const kind = fileKindOf(name);
+  return kind !== undefined && BIG_FILE_KINDS.has(kind) && size > oneRequest;
+};
 
 /** Lower-cased extension of a name (after the last dot), or "" when it has none. */
 export function fileExtension(name: string): string {
@@ -133,6 +159,61 @@ export type ZipSkipReason = (typeof ZIP_SKIP_REASONS)[number];
 /** An entry left out: its name as the server shows names (cleaned, known secrets masked) and why. */
 export const ZipSkipped = z.object({ name: z.string(), reason: z.enum(ZIP_SKIP_REASONS) });
 export type ZipSkipped = z.infer<typeof ZipSkipped>;
+
+/**
+ * Why a big upload (#376) was refused (`{ error }`), beyond the upload codes (`FILE_ERRORS`, which apply to it too):
+ * 404 `upload_not_found` — no such unfinished upload here (the server restarted, or it was never started; the answer
+ * carries this server's `boot`), 410 `upload_expired` — kept past its time (an hour without a piece, 6 hours in all),
+ * 409 `upload_incomplete` (finished before every piece), `upload_piece_order` (a piece after a missing one),
+ * `upload_piece_conflict` (a piece again with other bytes), 400 `upload_piece_size`, `upload_piece_hash` (the bytes
+ * are not what the piece's SHA-256 says), 429 `too_many_uploads` (three unfinished big uploads already), 507
+ * `upload_disk_full` (the server's room for unfinished uploads, or its disk, is short), 500 `upload_failed` (storing
+ * it failed on the server). Every one of them is final: it ends the upload — the server keeps none of its pieces —
+ * and a later request of that upload gets the same answer (the server remembers how it ended for 6 hours). One start
+ * refusal is not an end: 429 `too_many_recent_uploads` — the server's memory of how this user's uploads ended (a
+ * thousand within 6 hours) is full, so nothing was taken: it is neither remembered nor logged, and the same start
+ * may be sent again later (review 3, spec ①②; with three unfinished as well, `too_many_uploads` is the answer).
+ */
+export const BIG_UPLOAD_ERRORS = [
+  "upload_not_found",
+  "upload_expired",
+  "upload_incomplete",
+  "upload_piece_order",
+  "upload_piece_conflict",
+  "upload_piece_size",
+  "upload_piece_hash",
+  "too_many_uploads",
+  "too_many_recent_uploads",
+  "upload_disk_full",
+  "upload_failed",
+] as const;
+export type BigUploadError = (typeof BIG_UPLOAD_ERRORS)[number];
+
+/** A big upload's start (#376, `POST /api/conversations/:id/uploads`): its upload id, the file's name and size. */
+export const BigUploadStart = z
+  .object({
+    uploadId: z.string().max(64),
+    name: z.string().min(1).max(4096),
+    bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  })
+  .strict();
+export type BigUploadStart = z.infer<typeof BigUploadStart>;
+/**
+ * Where a big upload stands (#376): the piece size and count, the bytes the server holds, and this server process's
+ * `boot` (a later `upload_not_found` with another one means the server restarted meanwhile).
+ */
+export const BigUploadState = z.object({
+  pieceBytes: z.number().int().positive(),
+  pieces: z.number().int().positive(),
+  received: z.number().int().nonnegative(),
+  boot: z.string(),
+});
+export type BigUploadState = z.infer<typeof BigUploadState>;
+/** A piece taken (or the same piece again): the bytes the server holds now. */
+export const BigPieceAck = z.object({ received: z.number().int().nonnegative() });
+export type BigPieceAck = z.infer<typeof BigPieceAck>;
+/** Header of a big upload's piece (#376): its SHA-256 as the browser computed it (hex) — checked against what came. */
+export const PIECE_SHA_HEADER = "x-piece-sha256";
 
 /** Header that carries the file name of an upload, percent-encoded UTF-8 (the body is the raw bytes). */
 export const FILE_NAME_HEADER = "x-file-name";

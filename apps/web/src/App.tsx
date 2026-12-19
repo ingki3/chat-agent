@@ -18,6 +18,7 @@ import { Shell } from "./Shell.js";
 import { FileViewerPage } from "./files/FileViewer.js";
 import { legacyPanelTarget, type ArtifactFrom } from "./artifacts/ArtifactCard.js";
 import { clearAfter } from "./chat/after-run.js";
+import { BigUploads, BigUploadsContext } from "./chat/big-upload.js";
 import { Outbox, OutboxContext } from "./chat/outbox.js";
 import { SendTray } from "./chat/SendTray.js";
 import { watchVisibleBuild } from "./build-version.js";
@@ -210,6 +211,12 @@ function AccountData({
   // Messages on their way (#308): this account's only — the text typed is dropped with it, and a late answer of one of
   // its sends starts nothing more.
   const [outbox] = useState(() => new Outbox(account));
+  // Big audio and video uploads (#376): this account's only — a sign-out or another account stops them.
+  const [bigUploads] = useState(() => new BigUploads(account));
+  useEffect(() => {
+    bigUploads.open();
+    return () => bigUploads.close();
+  }, [bigUploads]);
   useEffect(() => {
     outbox.open();
     return () => {
@@ -269,13 +276,15 @@ function AccountData({
   return (
     <QueryClientProvider client={client}>
       <OutboxContext.Provider value={outbox}>
-        {/* Locked: the screens stay mounted (their messages on their way are kept) but cannot be reached — no focus,
+        <BigUploadsContext.Provider value={bigUploads}>
+          {/* Locked: the screens stay mounted (their messages on their way are kept) but cannot be reached — no focus,
             no clicks, nothing read out; only the lock screen can. */}
-        <div className="account-frame" inert={shut} aria-hidden={shut || undefined}>
-          {children}
-          <SendTray />
-        </div>
-        {shut && lockScreen}
+          <div className="account-frame" inert={shut} aria-hidden={shut || undefined}>
+            {children}
+            <SendTray />
+          </div>
+          {shut && lockScreen}
+        </BigUploadsContext.Provider>
       </OutboxContext.Provider>
     </QueryClientProvider>
   );

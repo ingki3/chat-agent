@@ -395,6 +395,24 @@ export const APP_MATRIX: MatrixRow[] = [
     expect: { ...OWNER_ONLY, owner: 400 },
     fixture: conversation,
   },
+  // Big uploads (#376): the same write check at every step — the start (the matrix's JSON body is not a start: 400),
+  // a piece (not `application/octet-stream`: 400), the finish (no such upload: 404); real ones in big-upload.test.ts.
+  {
+    route: "POST /api/conversations/:id/uploads",
+    expect: { ...OWNER_ONLY, owner: 400 },
+    fixture: conversation,
+  },
+  {
+    route: "PUT /api/conversations/:id/uploads/:uploadId/pieces/:seq",
+    expect: { ...OWNER_ONLY, owner: 400 },
+    fixture: (f: Family) => ({ id: conversation(f).id, params: { uploadId: crypto.randomUUID(), seq: "1" } }),
+  },
+  {
+    route: "POST /api/conversations/:id/uploads/:uploadId/finish",
+    expect: { ...OWNER_ONLY, owner: 404 },
+    fixture: (f: Family) => ({ id: conversation(f).id, params: { uploadId: crypto.randomUUID() } }),
+    errors: { owner: "upload_not_found" },
+  },
   { route: "GET /api/conversations/:id/files", expect: READ, fixture: conversation },
   { route: "GET /api/files/:id", expect: READ, fixture: sentFile },
   { route: "GET /api/files/:id/content", expect: READ, fixture: sentFile },

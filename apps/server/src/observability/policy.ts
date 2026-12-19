@@ -307,6 +307,19 @@ export const FILE_CODES = set([
   "file_attached",
   "upload_cancelled",
   "too_many_cancels",
+  // Big uploads (#376).
+  "upload_not_found",
+  "upload_expired",
+  "upload_incomplete",
+  "upload_piece_order",
+  "upload_piece_conflict",
+  "upload_piece_size",
+  "upload_piece_hash",
+  "too_many_uploads",
+  // Answered, never logged (a start not taken, spec ②) — listed as the routes' list has it.
+  "too_many_recent_uploads",
+  "upload_disk_full",
+  "upload_failed",
 ]);
 export const isFileCode = member(FILE_CODES);
 

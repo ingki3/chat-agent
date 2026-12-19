@@ -185,6 +185,11 @@ export type FileStoreOptions = {
   beforeCommit?: () => Promise<void>;
   /** Tests only (#372): a zip's store fails at this step — moving entry `index` in, or the commit. */
   zipFault?: (step: "move" | "commit", index: number) => void;
+  /**
+   * Tests only (#376): a failure at this step — making an upload's temporary file (`tempFile`), resolving a cancel's
+   * record (`takeCancel`), or in its store (`add`): moving the file in, inserting its row.
+   */
+  uploadFault?: (step: "temp" | "rename" | "insert" | "cancel") => void;
 };
 
 /**
@@ -202,6 +207,8 @@ export class FileStore {
   private readonly now: () => number;
   /** Called with every made file once its row is committed (`onGenerated`). */
   private generated: ((row: FileRow) => void) | undefined;
+  /** Upload ids being received now, by user (#376): a file's, a zip's or a big upload's — one upload at a time each. */
+  private readonly receiving = new Set<string>();
 
   constructor(
     private readonly db: Db,
@@ -388,6 +395,7 @@ export class FileStore {
 
   /** A fresh temp file name for an upload being received (in `uploads-tmp/`, created owner-only). */
   tempFile(): string {
+    this.opts.uploadFault?.("temp");
     fs.mkdirSync(this.paths.uploadsTmp, { recursive: true, mode: 0o700 });
     return path.join(this.paths.uploadsTmp, `${crypto.randomUUID()}.part`);
   }
@@ -488,6 +496,8 @@ export class FileStore {
     bytes: number;
     sha256: string;
     tmp: string;
+    /** Checked inside the lock right before the file is moved in: true — nothing is stored (`StoreLateError`). */
+    late?: () => boolean;
   }): Promise<FileRow> {
     await this.opts.beforeCommit?.();
     const row: FileRow = {
@@ -516,12 +526,16 @@ export class FileStore {
         fs.rmSync(input.tmp, { force: true });
         throw new UploadIdTakenError();
       }
+      // Its time ran out, or it ended, while it waited for the lock (#376 — a backup may hold it).
+      if (input.late?.()) throw new StoreLateError();
       const dir = this.storeDir(row.userId, row.conversationId, true);
       if (!dir) throw new StoreLinkError();
       const dest = path.join(dir, row.id);
+      this.opts.uploadFault?.("rename");
       fs.renameSync(input.tmp, dest);
       let added = false;
       try {
+        this.opts.uploadFault?.("insert");
         // The count check and the insert are one statement: concurrent uploads cannot both take the last place.
         added =
           this.db.$client
@@ -841,6 +855,7 @@ export class FileStore {
    * (one lookup, one delete): an upload refused here is never stored.
    */
   takeCancel(userId: string, uploadId: string): boolean {
+    this.opts.uploadFault?.("cancel");
     if (!this.isCancelled(userId, uploadId)) return false;
     this.db.$client.prepare(CANCEL_SQL.drop).run(userId, uploadId);
     return true;
@@ -849,6 +864,35 @@ export class FileStore {
   /** Some file of this user already came with this upload id — its own (`<id>`) or a zip's (`<id>:<n>`, #372). */
   uploadTaken(userId: string, uploadId: string): boolean {
     return !!this.db.$client.prepare(UPLOAD_TAKEN_SQL).get(...uploadTakenArgs(userId, uploadId));
+  }
+
+  /**
+   * The file one upload id of this user stored on its own (`<id>` — never a zip's entries), or undefined. A big upload
+   * (#376) asked to finish again — its first answer lost on the way — answers with it.
+   */
+  byUpload(userId: string, uploadId: string): FileRow | undefined {
+    return this.db
+      .select()
+      .from(files)
+      .where(and(eq(files.userId, userId), eq(files.uploadId, uploadId)))
+      .get();
+  }
+
+  /**
+   * Holds an upload id while its upload comes in (#376 review 1): a one-request upload, a zip and a big upload in
+   * pieces take it the same way, so two uploads of one id can never be under way together — whichever comes second is
+   * refused (`invalid_request`), in either order. False when it is held already. Released with `releaseUpload` when
+   * that upload ends, however it ends; a stored one is then known by its row (`uploadTaken`).
+   */
+  reserveUpload(userId: string, uploadId: string): boolean {
+    const key = `${userId}:${uploadId}`;
+    if (this.receiving.has(key)) return false;
+    this.receiving.add(key);
+    return true;
+  }
+
+  releaseUpload(userId: string, uploadId: string): void {
+    this.receiving.delete(`${userId}:${uploadId}`);
   }
 
   /** Removes cancels older than `CANCEL_TTL_MS` (start-up and a timer, not only when someone cancels). */

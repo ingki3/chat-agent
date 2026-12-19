@@ -144,6 +144,8 @@ jobs:
     needs: [changes, build]
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
+    # A row's own stop limit where it sets one (big-upload: 15 min, #376) — apart from the budget (T5, docs/ops.md §57.2).
+    timeout-minutes: ${{ matrix.minutes || 360 }}
     strategy:
       fail-fast: false
       # A new row: docs/ops.md §57.2.
@@ -159,7 +161,20 @@ jobs:
           # desktop and mobile, the tests over 20 s (T6, tag `@slow`, each with its own time limit).
           - { id: "slow", args: "--project=desktop --project=mobile --grep @slow" }
           # The @heavy tests on a server of their own (they never share it with the timing-sensitive specs, #150).
-          - { id: "heavy", args: "--project=desktop-heavy --project=mobile-heavy", heavy_alone: "1" }
+          - {
+              id: "heavy",
+              args: "--project=desktop-heavy --project=mobile-heavy --grep-invert @big-upload",
+              heavy_alone: "1",
+            }
+          # Big uploads (#376): the outages of 30 s and 2 min and the 500 MB uploads (e2e, tag @big-upload) and the
+          # server test at real sizes (vitest, BIG_UPLOAD_SIZE=1 — skipped in the test shards), a server of their own.
+          - {
+              id: "big-upload",
+              args: "--project=desktop-heavy --project=mobile-heavy --grep @big-upload --retries=0",
+              heavy_alone: "1",
+              vitest: "apps/server/test/big-upload-size.test.ts",
+              minutes: 15,
+            }
           # 회의록 모드's meeting-tab capture (#277): the full Chromium this job installs, a server of its own.
           - { id: "meeting-tab", args: "--project=meeting-tab", heavy_alone: "1" }
     steps:
@@ -177,6 +192,14 @@ jobs:
           fi
       # #312 (S3): every external key name in the environment, synthetic — the e2e server would refuse to start with one.
       - run: pnpm exec tsx scripts/ci/synthetic-keys.ts >> "$GITHUB_ENV"
+      # A row's server test (#376: 500 MB at its real size). Its times in this log only — uploaded as results-test-*, the
+      # summary would read it as a plain shard's (docs/ops.md §57.2).
+      - if: matrix.vitest
+        run: pnpm vitest run ${{ matrix.vitest }}
+        env:
+          BIG_UPLOAD_SIZE: "1"
+      - if: always() && matrix.vitest
+        run: node scripts/ci/timing.mjs tests vitest vitest-results.json
       - run: pnpm e2e ${{ matrix.args }}
         env:
           E2E_HEAVY_ALONE: ${{ matrix.heavy_alone || '0' }}
