@@ -615,11 +615,15 @@ test("existing sources are reused in the same conversation; another conversation
   await expect(chip).toHaveAttribute("aria-label", `출처 1: ${UNLINKED}`);
   await expect(other.reply.getByTestId("citation-unlinked")).toHaveText(`${UNLINKED} 1개: 1`);
   await expect(other.reply.getByTestId("citation-source")).toHaveCount(0);
+  await expect(other.reply.getByTestId("citation-summary")).toHaveCount(0);
   const otherPreview = await previewOf(other.reply, chip, isMobile);
   await expect(otherPreview).toContainText(UNLINKED);
-  for (const shown of [other.reply.getByTestId("source-note"), otherPreview])
+  // Nothing of that page — not in the words, and no link at all (its address would be a link's href: 원문 열기).
+  for (const shown of [other.reply.getByTestId("source-note"), otherPreview]) {
+    await expect(shown.locator("a[href]")).toHaveCount(0);
     for (const v of [PAGE_A, "10월 반도체 수출 32% 증가", "가나다 신문"])
       await expect(shown).not.toContainText(v);
+  }
   await expect(other.reply).not.toContainText(UNREAD);
 
   // Another user.
@@ -629,6 +633,8 @@ test("existing sources are reused in the same conversation; another conversation
   const theirs = await newChat(son, `/cite-id ${sourceId} ${SNIPPET}`);
   await expect(theirs.reply.getByTestId("citation-unlinked")).toHaveText(`${UNLINKED} 1개: 1`);
   await expect(theirs.reply.getByTestId("citation-source")).toHaveCount(0);
+  await expect(theirs.reply.getByTestId("citation-summary")).toHaveCount(0);
+  await expect(theirs.reply.getByTestId("source-note").locator("a[href]")).toHaveCount(0);
   await expect(theirs.reply).not.toContainText(UNREAD);
   await ctx.close();
 });

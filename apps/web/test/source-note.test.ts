@@ -195,7 +195,8 @@ describe("the answer's source note (#185)", () => {
     expect(html).toContain(`data-testid="citation-unbacked">${CITATION_UNBACKED_TEXT}<`);
     expect(count(html, "citation-unlinked")).toBe(0);
     expect(count(html, "source-note")).toBe(0);
-    // Its chips (drawn from these views once the markdown chunk is there) read the new words.
+    // Its chips (drawn from these views once the markdown chunk is there) read the new words. The eleven-number
+    // follow-up (C6 (b)) is drawn whole through `Parts` in parts.test.ts.
     for (const c of unbacked.citations)
       expect(citationView(c.n, c)).toMatchObject({ ok: false, label: "⚠️ 근거에 연결되지 않은 번호" });
   });

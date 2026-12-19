@@ -276,7 +276,8 @@ describe("rendering", () => {
         expect(lineOf(h)).toBe("⚠️ 근거에 연결되지 않은 번호 2개: 1·2");
         expect(rowsOf(h)).toHaveLength(0);
       }
-      // Their chips read the new words (the chip is drawn from the same view).
+      // Their chips read the new words (the chip is drawn from the same view). Drawn whole through `Parts` — the
+      // `uncited` answer's twelve chips with both kinds of note — in parts.test.ts.
       expect(citationView(1, unknown(1)).label).toBe("⚠️ 근거에 연결되지 않은 번호");
     });
 

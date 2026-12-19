@@ -1,8 +1,17 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { REDACTED, type PublicPart, type StreamEvent } from "@agentlee/shared";
+import {
+  citationMarkers,
+  REDACTED,
+  type CitationNotePart,
+  type PublicPart,
+  type StreamEvent,
+} from "@agentlee/shared";
+import { citationNote } from "../../server/src/citations/checker.js";
+import { CITATION_SCENARIOS } from "../../server/src/runtime/fake-citations.js";
 import { Parts, segments, summarize, textOf } from "../src/chat/Parts.js";
+import { loadRenderer } from "../src/chat/RichText.js";
 import { applyEvent, emptyLive } from "../src/chat/stream.js";
 
 const render = (parts: PublicPart[], streaming = false) =>
@@ -163,7 +172,7 @@ describe("a text part marked plain (#242 round 4 — a 깊이 조사 card's summ
   });
 });
 
-describe("#383: while the answer is still being written, its unlinked numbers wait for the end", () => {
+describe("#383: unlinked numbers on the screen — while the answer is written, and in a whole answer", () => {
   const unknown = (n: number) => ({
     n,
     status: "unknown_source" as const,
@@ -174,15 +183,14 @@ describe("#383: while the answer is still being written, its unlinked numbers wa
     publishedAt: null,
     quote: null,
   });
-  // The note can come before `done` (it is pushed at the run's end, then `done` goes out).
+  const TEXT = "수출이 늘었어요 [1]. 수입도 늘었어요[2].";
+  // The note can come before `done` (it is pushed at the run's end, then `done` goes out). Its markers are where the
+  // server finds them: the same shared function.
   const note: PublicPart = {
     type: "citation_note",
     citations: [unknown(1), unknown(2)],
     missing: [],
-    markers: [
-      { n: 1, start: 9, end: 12 },
-      { n: 2, start: 20, end: 23 },
-    ],
+    markers: citationMarkers(TEXT),
   };
   const finance: PublicPart = {
     type: "finance_note",
@@ -199,19 +207,98 @@ describe("#383: while the answer is still being written, its unlinked numbers wa
     missing: [],
     disclaimer: "",
   };
-  const text: PublicPart = { type: "text", text: "수출이 늘었어요 [1]. 수입도 늘었어요[2]." };
-  const lines = (h: string) => h.split('data-testid="citation-unlinked"').length - 1;
+  const text: PublicPart = { type: "text", text: TEXT };
+  const count = (h: string, id: string) => h.split(`data-testid="${id}"`).length - 1;
+  /** The chips drawn, each number as shown (`1⚠️`). */
+  const chips = (h: string) =>
+    [...h.matchAll(/data-testid="citation-marker"[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+
+  it("the note's markers are where the text has them", () => {
+    expect(citationMarkers(TEXT).map((m) => [m.n, TEXT.slice(m.start, m.end)])).toEqual([
+      [1, "[1]"],
+      [2, "[2]"],
+    ]);
+  });
 
   it("no line while streaming — even with the note there — and one line once the answer is done", () => {
-    expect(lines(render([text, note], true))).toBe(0);
-    expect(lines(render([text, note], false))).toBe(1);
+    expect(count(render([text, note], true), "citation-unlinked")).toBe(0);
+    expect(count(render([text, note], false), "citation-unlinked")).toBe(1);
     // Without a note there is nothing to wait for.
-    expect(lines(render([text], true))).toBe(0);
+    expect(count(render([text], true), "citation-unlinked")).toBe(0);
   });
 
   it("the rest of the box shows as before while streaming (a finance part keeps its rows)", () => {
     const h = render([text, finance, note], true);
-    expect(lines(h)).toBe(0);
+    expect(count(h, "citation-unlinked")).toBe(0);
     expect(h).toContain('data-testid="source-data"');
+  });
+
+  it("with the renderer here: no chip and no line while it is written, two ⚠️ chips and the line once done", async () => {
+    await loadRenderer();
+    const writing = render([text, note], true);
+    expect(chips(writing)).toEqual([]);
+    expect(count(writing, "citation-unlinked")).toBe(0);
+    expect(writing).toContain("[2]");
+    const done = render([text, note], false);
+    expect(chips(done)).toEqual(["1⚠️", "2⚠️"]);
+    expect(count(done, "citation-unlinked")).toBe(1);
+    expect(done).not.toContain("[2]");
+  });
+
+  describe("the `uncited` answer drawn whole, its note as the server makes it (C4 (c), C6 (b))", () => {
+    const answer = CITATION_SCENARIOS.uncited.answer;
+    // Pages read, nothing cited: the server's note for the answer (no citation rows), then a follow-up with no tool
+    // that writes the same numbers again — nothing to carry (every earlier entry is unknown_source).
+    const fetched = [0, 1, 2].map(
+      (i) => ({ type: "tool_call", id: `f${i}`, name: "web_fetch", input: {} }) as const,
+    );
+    const store = { forRun: () => [] } as never;
+    const stored = citationNote("r1", [...fetched, { type: "text", text: answer }], store)!;
+    const older: CitationNotePart = { ...stored };
+    delete older.units;
+    const followUp = citationNote("r2", [{ type: "text", text: answer }], store, {
+      conversationId: "c",
+      userId: "u",
+      previous: () => stored.citations,
+    })!;
+    const TWELVE = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "1", "11"].map((n) => `${n}⚠️`);
+    const draw = async (n: CitationNotePart) => {
+      await loadRenderer();
+      return render([{ type: "text", text: answer }, n]);
+    };
+
+    it("the server's notes: eleven numbers at twelve places; the follow-up's has no source", () => {
+      expect(stored.units).toBe(3);
+      expect(stored.unbacked).toBeUndefined();
+      expect(stored.markers).toHaveLength(12);
+      expect(stored.citations.map((c) => [c.n, c.status])).toEqual(
+        Array.from({ length: 11 }, (_, i) => [i + 1, "unknown_source"]),
+      );
+      expect(followUp.unbacked).toBe(true);
+      expect(followUp.markers).toEqual(stored.markers);
+    });
+
+    it("stored now (`units: 3`) and before (`units` absent): twelve ⚠️ chips and the one line, no notice", async () => {
+      for (const n of [stored, older]) {
+        const h = await draw(n);
+        expect(chips(h)).toEqual(TWELVE);
+        expect(count(h, "citation-unlinked")).toBe(1);
+        expect(h).toContain(
+          'data-testid="citation-unlinked">⚠️ 근거에 연결되지 않은 번호 11개: 1·2·3·4·5·6·7·8·9·10·11<',
+        );
+        expect(count(h, "citation-unbacked")).toBe(0);
+        expect(count(h, "citation-source")).toBe(0);
+        expect(count(h, "citation-summary")).toBe(0);
+        expect(h).not.toContain("가져오지 못했어요");
+      }
+    });
+
+    it("the tool-less follow-up: the same twelve ⚠️ chips, its one notice, no line and no source box", async () => {
+      const h = await draw(followUp);
+      expect(chips(h)).toEqual(TWELVE);
+      expect(count(h, "citation-unbacked")).toBe(1);
+      expect(count(h, "citation-unlinked")).toBe(0);
+      expect(count(h, "source-note")).toBe(0);
+    });
   });
 });
