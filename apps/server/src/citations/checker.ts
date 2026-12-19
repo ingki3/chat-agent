@@ -17,6 +17,7 @@ import {
   sentenceEndMarkers,
   citationUnits,
   figureNumber,
+  readText,
   uncitedUnits,
   unitSentences,
   type CitationUnit,
@@ -205,9 +206,15 @@ export function missingUnits(
   // The markers part by part, as the screen draws its chips (#265 review 11).
   markers: readonly CitationMarker[] = citationMarkers(text, units, textPartStarts(parts)),
 ): TextRange[] {
-  const last = toolCallsAt(parts).at(-1) ?? Number.NEGATIVE_INFINITY;
-  const ends = progressNoteEnds(parts);
-  const flagged = new Set(uncitedUnits(text, units, markers).map((r) => `${r.start}:${r.end}`));
+  const starts = textPartStarts(parts);
+  // Every judgement on the words below reads them as the parser does — a U+FEFF it skips as a byte order mark at a
+  // block's or a part's start is no character of them (`readText`, #370 review 9); the ranges stay the answer text's.
+  const read = readText(text, starts);
+  const at = read.index;
+  const span = <T extends TextRange>(u: T): T => ({ ...u, start: at(u.start), end: at(u.end) });
+  const last = at(toolCallsAt(parts).at(-1) ?? Number.NEGATIVE_INFINITY);
+  const ends = progressNoteEnds(parts).map(at);
+  const flagged = new Set(uncitedUnits(text, units, markers, starts).map((r) => `${r.start}:${r.end}`));
   // The answer's web pictures (#307): a paragraph that is only one's marker (`[그림 N]`, a figure of this answer)
   // is the picture, not a claim — never flagged, and nothing after an offer.
   const figures = new Set(parts.flatMap((p) => (p.type === "file_ref" && p.figure ? [p.figure.n] : [])));
@@ -219,8 +226,8 @@ export function missingUnits(
     (u) =>
       !u.inline &&
       flagged.has(`${u.start}:${u.end}`) &&
-      !isProgressNote(text, u, ends) &&
-      !isFigure(text.slice(u.start, u.end)),
+      !isProgressNote(read.text, span(u), ends) &&
+      !isFigure(read.text.slice(at(u.start), at(u.end))),
   );
   const onlyFigures = (t: string) =>
     !t
@@ -233,7 +240,8 @@ export function missingUnits(
   let tail = text.length;
   while (end > 0) {
     const u = uncited[end - 1]!;
-    if (!onlyFigures(text.slice(u.end, tail)) || !isClosingOffer(text, u, last)) break;
+    if (!onlyFigures(read.text.slice(at(u.end), at(tail))) || !isClosingOffer(read.text, span(u), last))
+      break;
     tail = u.start;
     end--;
   }

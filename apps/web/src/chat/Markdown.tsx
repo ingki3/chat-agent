@@ -19,7 +19,7 @@ import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
 import type { CalloutType, TextRange } from "@agentlee/shared";
-import { CITATION_MISSING_MARK, figureNumber, isVisualLang } from "@agentlee/shared";
+import { CITATION_MISSING_MARK, figureNumber, isVisualLang, keepSourcePositions } from "@agentlee/shared";
 import { AnswerFigures, FigurePending, WebFigure } from "./WebFigure.js";
 import { remarkCallouts } from "./visual/callout.js";
 import { Callout, CalloutTitle, VisualFence } from "./visual/VisualBlock.js";
@@ -131,7 +131,9 @@ export function rehypeFenceContainers() {
             // The item's content column as markdown counts it (#265 review 9: a task item's `[x] ` is content, not
             // indentation): its marker and the 1–4 spaces after it (one when the line goes on with more, or ends),
             // from where its parents' content begins on its line.
-            const lineStart = Math.max(src.lastIndexOf("\n", at - 1), src.lastIndexOf("\r", at - 1)) + 1;
+            let lineStart = Math.max(src.lastIndexOf("\n", at - 1), src.lastIndexOf("\r", at - 1)) + 1;
+            // The block's first line: a U+FEFF that begins it is the parser's byte order mark — no column (#370).
+            if (lineStart === 0 && src.charCodeAt(0) === 0xfeff) lineStart = 1;
             const before = src.slice(lineStart, at);
             const parent = consumed(stack, before, false);
             const m = /^([-*+]|\d{1,9}[.)])([ \t]*)/.exec(src.slice(at));
@@ -437,7 +439,18 @@ const components: Components = {
   },
 };
 
+/**
+ * remark plugin (#370): a block that begins with U+FEFF — which the parser skips as a byte order mark — keeps its
+ * source's positions, by the rule the server's citation check uses (`keepSourcePositions`): its chips, marked
+ * paragraphs, code blocks and callouts are found where they are written. First, before anything reads a position.
+ */
+function remarkSourcePositions() {
+  return (tree: Parameters<typeof keepSourcePositions>[0], file: { value?: unknown }) =>
+    keepSourcePositions(tree, typeof file.value === "string" ? file.value : "");
+}
+
 const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  remarkSourcePositions,
   remarkGfm,
   remarkMath,
   remarkHtmlAsText,

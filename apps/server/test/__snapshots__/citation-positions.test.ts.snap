@@ -1,0 +1,5772 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`results kept from before #370's change: the same, byte for byte (C5, C7) > every line's inline leaves (the report cleanup reads each line so) 1`] = `
+[
+  {
+    "leaves": [
+      [
+        {
+          "end": 23,
+          "start": 0,
+          "top": 0,
+          "topEnd": 23,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      [
+        {
+          "end": 16,
+          "start": 0,
+          "top": 0,
+          "topEnd": 16,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이 늘었다[1]. 근거 없는 문장이다.
+
+두 번째 문단이다[2][3].",
+  },
+  {
+    "leaves": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ],
+    "t": "## 요약
+
+- 항목이다[1]
+- 근거 없는 항목
+
+> 인용문이다[2].
+> 이어진다.",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 10,
+          "start": 0,
+          "top": 0,
+          "topEnd": 10,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      [
+        {
+          "end": 9,
+          "start": 0,
+          "top": 0,
+          "topEnd": 9,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      [
+        {
+          "end": 14,
+          "start": 0,
+          "top": 0,
+          "topEnd": 14,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      [
+        {
+          "end": 11,
+          "start": 0,
+          "top": 0,
+          "topEnd": 11,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      [
+        {
+          "end": 10,
+          "start": 0,
+          "top": 0,
+          "topEnd": 10,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "| 자료 | 값 |
+|---|---|
+| 가 | 32%[1] |
+| 나 | 28% |
+
+출처: 통계청[2]",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 9,
+          "start": 0,
+          "top": 0,
+          "topEnd": 9,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      [
+        {
+          "end": 9,
+          "start": 0,
+          "top": 0,
+          "topEnd": 9,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      [
+        {
+          "end": 18,
+          "start": 0,
+          "top": 0,
+          "topEnd": 18,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "| 가 | 나 |
+|---|---|
+| 값 | 사실 | 숨은[1] |",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 3,
+          "start": 0,
+          "top": 0,
+          "topEnd": 3,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 9,
+          "start": 3,
+          "top": 1,
+          "topEnd": 9,
+          "topStart": 3,
+          "topType": "inlineCode",
+        },
+        {
+          "end": 14,
+          "start": 9,
+          "top": 2,
+          "topEnd": 14,
+          "topStart": 9,
+          "topType": "text",
+        },
+        {
+          "end": 16,
+          "start": 15,
+          "top": 3,
+          "topEnd": 33,
+          "topStart": 14,
+          "topType": "link",
+        },
+        {
+          "end": 38,
+          "start": 33,
+          "top": 4,
+          "topEnd": 38,
+          "topStart": 33,
+          "topType": "text",
+        },
+        {
+          "end": 57,
+          "start": 39,
+          "top": 5,
+          "topEnd": 58,
+          "topStart": 38,
+          "topType": "link",
+        },
+        {
+          "end": 66,
+          "start": 58,
+          "top": 6,
+          "topEnd": 66,
+          "topStart": 58,
+          "topType": "text",
+        },
+      ],
+      null,
+      null,
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+    ],
+    "t": "코드 \`a[1]\`와 링크 [1](https://x.test), 자동 <https://x.test/[2]>도 있다[3].
+
+\`\`\`
+b[4]
+\`\`\`",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 21,
+          "start": 0,
+          "top": 0,
+          "topEnd": 21,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      null,
+    ],
+    "t": "각주가 있다[^1] 그리고 표시[2].
+
+[^1]: 각주 본문이다[3].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 45,
+          "start": 35,
+          "top": 1,
+          "topEnd": 45,
+          "topStart": 35,
+          "topType": "text",
+        },
+      ],
+      [
+        {
+          "end": 10,
+          "start": 0,
+          "top": 0,
+          "topEnd": 10,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "![그림 **99%**](https://x.test/a.png) 설명이다[1].\\
+강제 줄바꿈 뒤다.",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 6,
+          "start": 3,
+          "top": 1,
+          "topEnd": 6,
+          "topStart": 3,
+          "topType": "text",
+        },
+        {
+          "end": 19,
+          "start": 10,
+          "top": 3,
+          "topEnd": 19,
+          "topStart": 10,
+          "topType": "text",
+        },
+      ],
+      null,
+      null,
+      null,
+      [
+        {
+          "end": 11,
+          "start": 0,
+          "top": 0,
+          "topEnd": 11,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "<b>99%</b> 원문이다[1].
+
+<div>블록 HTML[2]</div>
+
+※ 출처가 부족해요.",
+  },
+  {
+    "leaves": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ],
+    "t": "10. 비교
+
+    | 지역 | 값 |
+    |---|---|
+    | 서울 | 40%[1] |
+
+> 💡 분석
+> 해석이다[2].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 17,
+          "start": 0,
+          "top": 0,
+          "topEnd": 17,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      null,
+      null,
+      null,
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      null,
+      [
+        {
+          "end": 3,
+          "start": 0,
+          "top": 0,
+          "topEnd": 3,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 9,
+          "start": 3,
+          "top": 1,
+          "topEnd": 9,
+          "topStart": 3,
+          "topType": "inlineMath",
+        },
+        {
+          "end": 14,
+          "start": 9,
+          "top": 2,
+          "topEnd": 14,
+          "topStart": 9,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "[정책][ref]을 봤다[1].
+
+[ref]: https://x.test
+
+$$
+x[2]
+$$
+
+수식 $a[3]$도 있다.",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 7,
+          "start": 0,
+          "top": 0,
+          "topEnd": 7,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 12,
+          "start": 7,
+          "top": 1,
+          "topEnd": 12,
+          "topStart": 7,
+          "topType": "inlineCode",
+        },
+        {
+          "end": 1511,
+          "start": 12,
+          "top": 2,
+          "topEnd": 1511,
+          "topStart": 12,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "결과는[1] \`완료.\` ⟦나×1494⟧[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 8,
+          "start": 0,
+          "top": 0,
+          "topEnd": 8,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 13,
+          "start": 10,
+          "top": 1,
+          "topEnd": 15,
+          "topStart": 8,
+          "topType": "strong",
+        },
+        {
+          "end": 16,
+          "start": 15,
+          "top": 2,
+          "topEnd": 16,
+          "topStart": 15,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이 늘었다 **[1]**.",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 1483,
+          "start": 0,
+          "top": 0,
+          "topEnd": 1483,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      null,
+      null,
+      [
+        {
+          "end": 12,
+          "start": 0,
+          "top": 0,
+          "topEnd": 12,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "⟦가×1479⟧[1].
+
+### 수출이 늘었다[1]. 수입도 계속해서 늘었다[1].
+
+본문은 이어져요[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 8,
+          "start": 0,
+          "top": 0,
+          "topEnd": 8,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 12,
+          "start": 10,
+          "top": 1,
+          "topEnd": 14,
+          "topStart": 8,
+          "topType": "strong",
+        },
+        {
+          "end": 15,
+          "start": 14,
+          "top": 2,
+          "topEnd": 15,
+          "topStart": 14,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출은 [1] __증가__.",
+  },
+  {
+    "leaves": [
+      null,
+    ],
+    "t": "- [1] **수출** 증가.",
+  },
+  {
+    "leaves": [
+      null,
+      null,
+      [
+        {
+          "end": 9,
+          "start": 0,
+          "top": 0,
+          "topEnd": 9,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "### [1] **수출** 증가.
+
+본문이에요[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 13,
+          "start": 0,
+          "top": 0,
+          "topEnd": 13,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 17,
+          "start": 15,
+          "top": 1,
+          "topEnd": 19,
+          "topStart": 13,
+          "topType": "strong",
+        },
+        {
+          "end": 28,
+          "start": 19,
+          "top": 2,
+          "topEnd": 28,
+          "topStart": 19,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이 늘었다. [1] **수입**도 늘었다[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 10,
+          "start": 6,
+          "top": 1,
+          "topEnd": 17,
+          "topStart": 4,
+          "topType": "strong",
+        },
+        {
+          "end": 14,
+          "start": 11,
+          "top": 1,
+          "topEnd": 17,
+          "topStart": 4,
+          "topType": "strong",
+        },
+        {
+          "end": 18,
+          "start": 17,
+          "top": 2,
+          "topEnd": 18,
+          "topStart": 17,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이 **늘었다 *[1]***.",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 7,
+          "start": 0,
+          "top": 0,
+          "topEnd": 7,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 14,
+          "start": 7,
+          "top": 1,
+          "topEnd": 14,
+          "topStart": 7,
+          "topType": "inlineCode",
+        },
+        {
+          "end": 1513,
+          "start": 14,
+          "top": 2,
+          "topEnd": 1513,
+          "topStart": 14,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "결과는[1] \` 완료. \` ⟦나×1494⟧[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 12,
+          "start": 6,
+          "top": 1,
+          "topEnd": 14,
+          "topStart": 4,
+          "topType": "strong",
+        },
+        {
+          "end": 15,
+          "start": 14,
+          "top": 2,
+          "topEnd": 15,
+          "topStart": 14,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출은 **[1] 증가**.",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 1514,
+          "start": 6,
+          "top": 1,
+          "topEnd": 1516,
+          "topStart": 4,
+          "topType": "strong",
+        },
+      ],
+    ],
+    "t": "수출은 **[1] 증가했다. ⟦나×1494⟧[1].**",
+  },
+  {
+    "leaves": [
+      null,
+    ],
+    "t": "- [1]수출 증가.",
+  },
+  {
+    "leaves": [
+      null,
+      null,
+      [
+        {
+          "end": 9,
+          "start": 0,
+          "top": 0,
+          "topEnd": 9,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "### [1]수출 증가.
+
+본문이에요[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 44,
+          "start": 37,
+          "top": 2,
+          "topEnd": 44,
+          "topStart": 37,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출은 **![](https://example.org/a[1])** 증가[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 14,
+          "start": 6,
+          "top": 1,
+          "topEnd": 16,
+          "topStart": 4,
+          "topType": "strong",
+        },
+        {
+          "end": 21,
+          "start": 16,
+          "top": 2,
+          "topEnd": 21,
+          "topStart": 16,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이 **[1]&#32;** 늘었다.",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 7,
+          "start": 0,
+          "top": 0,
+          "topEnd": 7,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 15,
+          "start": 8,
+          "top": 1,
+          "topEnd": 37,
+          "topStart": 7,
+          "topType": "link",
+        },
+        {
+          "end": 1536,
+          "start": 37,
+          "top": 2,
+          "topEnd": 1536,
+          "topStart": 37,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "결과는[1] [완료&#46;](https://example.org) ⟦나×1494⟧[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 7,
+          "start": 0,
+          "top": 0,
+          "topEnd": 7,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 16,
+          "start": 7,
+          "top": 1,
+          "topEnd": 16,
+          "topStart": 7,
+          "topType": "inlineCode",
+        },
+        {
+          "end": 1515,
+          "start": 16,
+          "top": 2,
+          "topEnd": 1515,
+          "topStart": 16,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "결과는[1] \`  완료.  \` ⟦나×1494⟧[1].",
+  },
+  {
+    "leaves": [
+      null,
+    ],
+    "t": "수출은 www&#46;example.org 참고 **증가**[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 4,
+          "start": 0,
+          "top": 0,
+          "topEnd": 4,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 25,
+          "start": 4,
+          "top": 1,
+          "topEnd": 25,
+          "topStart": 4,
+          "topType": "inlineCode",
+        },
+        {
+          "end": 33,
+          "start": 25,
+          "top": 2,
+          "topEnd": 33,
+          "topStart": 25,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "출처는 \`https://example.org\` 입니다[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 5,
+          "start": 0,
+          "top": 0,
+          "topEnd": 5,
+          "topStart": 0,
+          "topType": "text",
+        },
+        {
+          "end": 14,
+          "start": 5,
+          "top": 1,
+          "topEnd": 14,
+          "topStart": 5,
+          "topType": "inlineCode",
+        },
+        {
+          "end": 22,
+          "start": 14,
+          "top": 2,
+          "topEnd": 22,
+          "topStart": 14,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "연락처는 \`a@b.org\` 입니다[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 17,
+          "start": 0,
+          "top": 0,
+          "topEnd": 17,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이 늘었다&nbsp;[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 1509,
+          "start": 0,
+          "top": 0,
+          "topEnd": 1509,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "⟦가×1499⟧&nbsp;[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 49,
+          "start": 0,
+          "top": 0,
+          "topEnd": 49,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이&#x2003;늘었다&#x3000;[1]. 수입도&nbsp;&nbsp;늘었다[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 15,
+          "start": 0,
+          "top": 0,
+          "topEnd": 15,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "금액&#13;다음 줄[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 20,
+          "start": 0,
+          "top": 0,
+          "topEnd": 20,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "금액&#13;&#10;다음 줄[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 12,
+          "start": 0,
+          "top": 0,
+          "topEnd": 12,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출이 늘었다⟨U+0085⟩[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 10,
+          "start": 0,
+          "top": 0,
+          "topEnd": 10,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수입⟨U+0085⟩⟨U+0085⟩증가[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 1504,
+          "start": 0,
+          "top": 0,
+          "topEnd": 1504,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "⟦가×1499⟧⟨U+0085⟩[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 7,
+          "start": 0,
+          "top": 0,
+          "topEnd": 7,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출⟨U+FEFF⟩[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 6,
+          "start": 0,
+          "top": 0,
+          "topEnd": 6,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수출⟨U+FEFF⟩[1]",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 14,
+          "start": 0,
+          "top": 0,
+          "topEnd": 14,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "&#xFEFF;수출[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 6,
+          "start": 0,
+          "top": 0,
+          "topEnd": 6,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      [
+        {
+          "end": 14,
+          "start": 0,
+          "top": 0,
+          "topEnd": 14,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "수입⟨U+FEFF⟩[1]
+
+수입&#xFEFF;[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 1511,
+          "start": 0,
+          "top": 0,
+          "topEnd": 1511,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "&#xFEFF;⟦가×1499⟧[1].",
+  },
+  {
+    "leaves": [
+      [
+        {
+          "end": 1003,
+          "start": 0,
+          "top": 0,
+          "topEnd": 1003,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+      null,
+      [
+        {
+          "end": 603,
+          "start": 0,
+          "top": 0,
+          "topEnd": 603,
+          "topStart": 0,
+          "topType": "text",
+        },
+      ],
+    ],
+    "t": "⟦가×999⟧⟨U+FEFF⟩[1]
+
+⟦나×599⟧[1].",
+  },
+]
+`;
+
+exports[`results kept from before #370's change: the same, byte for byte (C5, C7) > the chat's citation check and what the screen reads: blocks, units, markers, missing, pieces 1`] = `
+[
+  {
+    "blocks": [
+      25,
+      16,
+    ],
+    "ends": [
+      {
+        "end": 10,
+        "n": 1,
+        "start": 7,
+      },
+      {
+        "end": 37,
+        "n": 2,
+        "start": 34,
+      },
+      {
+        "end": 40,
+        "n": 3,
+        "start": 37,
+      },
+    ],
+    "markers": [
+      {
+        "end": 10,
+        "n": 1,
+        "start": 7,
+      },
+      {
+        "end": 37,
+        "n": 2,
+        "start": 34,
+      },
+      {
+        "end": 40,
+        "n": 3,
+        "start": 37,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 23,
+        "link": false,
+        "start": 0,
+        "value": "수출이 늘었다[1]. 근거 없는 문장이다.",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 25,
+        "link": true,
+        "start": 25,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 41,
+        "link": false,
+        "start": 25,
+        "value": "두 번째 문단이다[2][3].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 23,
+        "start": 0,
+      },
+      {
+        "end": 41,
+        "start": 25,
+      },
+    ],
+    "shown": [
+      {
+        "end": 10,
+        "n": 1,
+        "start": 7,
+      },
+      {
+        "end": 37,
+        "n": 2,
+        "start": 34,
+      },
+      {
+        "end": 40,
+        "n": 3,
+        "start": 37,
+      },
+    ],
+    "t": "수출이 늘었다[1]. 근거 없는 문장이다.
+
+두 번째 문단이다[2][3].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 23,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 41,
+        "kind": "body",
+        "start": 25,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      7,
+      22,
+      19,
+    ],
+    "ends": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+      {
+        "end": 39,
+        "n": 2,
+        "start": 36,
+      },
+    ],
+    "markers": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+      {
+        "end": 39,
+        "n": 2,
+        "start": 36,
+      },
+    ],
+    "missing": [
+      {
+        "end": 27,
+        "start": 17,
+      },
+    ],
+    "pieces": [
+      {
+        "code": false,
+        "end": 5,
+        "link": false,
+        "start": 3,
+        "value": "요약",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 7,
+        "link": true,
+        "start": 7,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 16,
+        "link": false,
+        "start": 9,
+        "value": "항목이다[1]",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 17,
+        "link": true,
+        "start": 17,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 19,
+        "link": true,
+        "start": 19,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 27,
+        "link": false,
+        "start": 19,
+        "value": "근거 없는 항목",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 29,
+        "link": true,
+        "start": 29,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 48,
+        "link": false,
+        "start": 31,
+        "value": "인용문이다[2].
+이어진다.",
+      },
+    ],
+    "plain": [
+      {
+        "end": 5,
+        "start": 3,
+      },
+      {
+        "end": 16,
+        "start": 9,
+      },
+      {
+        "end": 27,
+        "start": 19,
+      },
+      {
+        "end": 48,
+        "start": 31,
+      },
+    ],
+    "shown": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+      {
+        "end": 39,
+        "n": 2,
+        "start": 36,
+      },
+    ],
+    "t": "## 요약
+
+- 항목이다[1]
+- 근거 없는 항목
+
+> 인용문이다[2].
+> 이어진다.",
+    "uncited": [
+      {
+        "end": 27,
+        "start": 17,
+      },
+    ],
+    "units": [
+      {
+        "end": 5,
+        "kind": "heading",
+        "start": 0,
+      },
+      {
+        "end": 16,
+        "kind": "body",
+        "start": 7,
+      },
+      {
+        "end": 27,
+        "kind": "body",
+        "start": 17,
+      },
+      {
+        "end": 48,
+        "kind": "body",
+        "start": 31,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      49,
+      10,
+    ],
+    "ends": [
+      {
+        "end": 33,
+        "n": 1,
+        "start": 30,
+      },
+      {
+        "end": 59,
+        "n": 2,
+        "start": 56,
+      },
+    ],
+    "markers": [
+      {
+        "end": 33,
+        "n": 1,
+        "start": 30,
+      },
+      {
+        "end": 59,
+        "n": 2,
+        "start": 56,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 4,
+        "link": false,
+        "start": 2,
+        "value": "자료",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 5,
+        "link": true,
+        "start": 5,
+        "synthetic": true,
+        "value": " ",
+      },
+      {
+        "code": false,
+        "end": 8,
+        "link": false,
+        "start": 7,
+        "value": "값",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 21,
+        "link": true,
+        "row": true,
+        "start": 21,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 24,
+        "link": false,
+        "start": 23,
+        "value": "가",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 25,
+        "link": true,
+        "start": 25,
+        "synthetic": true,
+        "value": " ",
+      },
+      {
+        "code": false,
+        "end": 33,
+        "link": false,
+        "start": 27,
+        "value": "32%[1]",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 36,
+        "link": true,
+        "row": true,
+        "start": 36,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 39,
+        "link": false,
+        "start": 38,
+        "value": "나",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 40,
+        "link": true,
+        "start": 40,
+        "synthetic": true,
+        "value": " ",
+      },
+      {
+        "code": false,
+        "end": 45,
+        "link": false,
+        "start": 42,
+        "value": "28%",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 49,
+        "link": true,
+        "start": 49,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 59,
+        "link": false,
+        "start": 49,
+        "value": "출처: 통계청[2]",
+      },
+    ],
+    "plain": [
+      {
+        "end": 4,
+        "start": 2,
+      },
+      {
+        "end": 8,
+        "start": 7,
+      },
+      {
+        "end": 24,
+        "start": 23,
+      },
+      {
+        "end": 33,
+        "start": 27,
+      },
+      {
+        "end": 39,
+        "start": 38,
+      },
+      {
+        "end": 45,
+        "start": 42,
+      },
+      {
+        "end": 59,
+        "start": 49,
+      },
+    ],
+    "shown": [
+      {
+        "end": 33,
+        "n": 1,
+        "start": 30,
+      },
+      {
+        "end": 59,
+        "n": 2,
+        "start": 56,
+      },
+    ],
+    "t": "| 자료 | 값 |
+|---|---|
+| 가 | 32%[1] |
+| 나 | 28% |
+
+출처: 통계청[2]",
+    "uncited": [],
+    "units": [
+      {
+        "after": {
+          "end": 59,
+          "start": 49,
+        },
+        "end": 47,
+        "kind": "body",
+        "start": 0,
+        "table": true,
+      },
+      {
+        "end": 59,
+        "kind": "body",
+        "start": 49,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      38,
+    ],
+    "ends": [],
+    "markers": [],
+    "missing": [
+      {
+        "end": 38,
+        "start": 0,
+      },
+    ],
+    "pieces": [
+      {
+        "code": false,
+        "end": 3,
+        "link": false,
+        "start": 2,
+        "value": "가",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 4,
+        "link": true,
+        "start": 4,
+        "synthetic": true,
+        "value": " ",
+      },
+      {
+        "code": false,
+        "end": 7,
+        "link": false,
+        "start": 6,
+        "value": "나",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 20,
+        "link": true,
+        "row": true,
+        "start": 20,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 23,
+        "link": false,
+        "start": 22,
+        "value": "값",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 24,
+        "link": true,
+        "start": 24,
+        "synthetic": true,
+        "value": " ",
+      },
+      {
+        "code": false,
+        "end": 28,
+        "link": false,
+        "start": 26,
+        "value": "사실",
+      },
+    ],
+    "plain": [
+      {
+        "end": 3,
+        "start": 2,
+      },
+      {
+        "end": 7,
+        "start": 6,
+      },
+      {
+        "end": 23,
+        "start": 22,
+      },
+      {
+        "end": 28,
+        "start": 26,
+      },
+      {
+        "end": 36,
+        "start": 31,
+      },
+    ],
+    "shown": [],
+    "t": "| 가 | 나 |
+|---|---|
+| 값 | 사실 | 숨은[1] |",
+    "uncited": [
+      {
+        "end": 38,
+        "start": 0,
+      },
+    ],
+    "units": [
+      {
+        "end": 38,
+        "kind": "body",
+        "start": 0,
+        "table": true,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      68,
+      12,
+    ],
+    "ends": [
+      {
+        "end": 65,
+        "n": 3,
+        "start": 62,
+      },
+    ],
+    "markers": [
+      {
+        "end": 65,
+        "n": 3,
+        "start": 62,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 3,
+        "link": false,
+        "start": 0,
+        "value": "코드 ",
+      },
+      {
+        "code": true,
+        "end": 9,
+        "link": false,
+        "start": 3,
+        "value": "a[1]",
+      },
+      {
+        "code": false,
+        "end": 14,
+        "link": false,
+        "start": 9,
+        "value": "와 링크 ",
+      },
+      {
+        "code": false,
+        "end": 16,
+        "link": true,
+        "start": 15,
+        "value": "1",
+      },
+      {
+        "code": false,
+        "end": 38,
+        "link": false,
+        "start": 33,
+        "value": ", 자동 ",
+      },
+      {
+        "code": false,
+        "end": 57,
+        "link": true,
+        "start": 39,
+        "url": true,
+        "value": "https://x.test/[2]",
+      },
+      {
+        "code": false,
+        "end": 66,
+        "link": false,
+        "start": 58,
+        "value": "도 있다[3].",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 68,
+        "link": true,
+        "start": 68,
+        "synthetic": true,
+        "value": "
+",
+      },
+    ],
+    "plain": [
+      {
+        "end": 3,
+        "start": 0,
+      },
+      {
+        "end": 14,
+        "start": 9,
+      },
+      {
+        "end": 38,
+        "start": 33,
+      },
+      {
+        "end": 66,
+        "start": 58,
+      },
+    ],
+    "shown": [
+      {
+        "end": 65,
+        "n": 3,
+        "start": 62,
+      },
+    ],
+    "t": "코드 \`a[1]\`와 링크 [1](https://x.test), 자동 <https://x.test/[2]>도 있다[3].
+
+\`\`\`
+b[4]
+\`\`\`",
+    "uncited": [],
+    "units": [
+      {
+        "end": 66,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 9,
+        "inline": true,
+        "kind": "code",
+        "start": 3,
+      },
+      {
+        "end": 80,
+        "kind": "code",
+        "start": 68,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      40,
+    ],
+    "ends": [
+      {
+        "end": 20,
+        "n": 2,
+        "start": 17,
+      },
+      {
+        "end": 39,
+        "n": 3,
+        "start": 36,
+      },
+    ],
+    "markers": [
+      {
+        "end": 20,
+        "n": 2,
+        "start": 17,
+      },
+      {
+        "end": 39,
+        "n": 3,
+        "start": 36,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 6,
+        "link": false,
+        "start": 0,
+        "value": "각주가 있다",
+      },
+      {
+        "code": false,
+        "end": 21,
+        "link": false,
+        "start": 10,
+        "value": " 그리고 표시[2].",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 29,
+        "link": true,
+        "start": 29,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 40,
+        "link": false,
+        "start": 29,
+        "value": "각주 본문이다[3].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 6,
+        "start": 0,
+      },
+      {
+        "end": 21,
+        "start": 10,
+      },
+      {
+        "end": 40,
+        "start": 29,
+      },
+    ],
+    "shown": [
+      {
+        "end": 20,
+        "n": 2,
+        "start": 17,
+      },
+      {
+        "end": 39,
+        "n": 3,
+        "start": 36,
+      },
+    ],
+    "t": "각주가 있다[^1] 그리고 표시[2].
+
+[^1]: 각주 본문이다[3].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 21,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 40,
+        "footnote": true,
+        "kind": "body",
+        "start": 29,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      56,
+    ],
+    "ends": [
+      {
+        "end": 43,
+        "n": 1,
+        "start": 40,
+      },
+    ],
+    "markers": [
+      {
+        "end": 43,
+        "n": 1,
+        "start": 40,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": true,
+        "end": 0,
+        "link": true,
+        "start": 0,
+        "synthetic": true,
+        "value": "🖼 그림 99%",
+      },
+      {
+        "code": false,
+        "end": 44,
+        "link": false,
+        "start": 35,
+        "value": " 설명이다[1].",
+      },
+      {
+        "code": true,
+        "end": 46,
+        "link": false,
+        "start": 44,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 56,
+        "link": false,
+        "start": 46,
+        "value": "강제 줄바꿈 뒤다.",
+      },
+    ],
+    "plain": [
+      {
+        "end": 44,
+        "start": 35,
+      },
+      {
+        "end": 56,
+        "start": 46,
+      },
+    ],
+    "shown": [
+      {
+        "end": 43,
+        "n": 1,
+        "start": 40,
+      },
+    ],
+    "t": "![그림 **99%**](https://x.test/a.png) 설명이다[1].\\
+강제 줄바꿈 뒤다.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 56,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      21,
+      23,
+      11,
+    ],
+    "ends": [
+      {
+        "end": 18,
+        "n": 1,
+        "start": 15,
+      },
+    ],
+    "markers": [
+      {
+        "end": 18,
+        "n": 1,
+        "start": 15,
+      },
+      {
+        "end": 36,
+        "n": 2,
+        "start": 33,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 3,
+        "link": false,
+        "raw": true,
+        "start": 0,
+        "value": "<b>",
+      },
+      {
+        "code": false,
+        "end": 6,
+        "link": false,
+        "start": 3,
+        "value": "99%",
+      },
+      {
+        "code": false,
+        "end": 10,
+        "link": false,
+        "raw": true,
+        "start": 6,
+        "value": "</b>",
+      },
+      {
+        "code": false,
+        "end": 19,
+        "link": false,
+        "start": 10,
+        "value": " 원문이다[1].",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 21,
+        "link": true,
+        "start": 21,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 42,
+        "link": false,
+        "raw": true,
+        "start": 21,
+        "value": "<div>블록 HTML[2]</div>",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 44,
+        "link": true,
+        "start": 44,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 55,
+        "link": false,
+        "start": 44,
+        "value": "※ 출처가 부족해요.",
+      },
+    ],
+    "plain": [
+      {
+        "end": 6,
+        "start": 3,
+      },
+      {
+        "end": 19,
+        "start": 10,
+      },
+      {
+        "end": 55,
+        "start": 44,
+      },
+    ],
+    "shown": [
+      {
+        "end": 18,
+        "n": 1,
+        "start": 15,
+      },
+      {
+        "end": 36,
+        "n": 2,
+        "start": 33,
+      },
+    ],
+    "t": "<b>99%</b> 원문이다[1].
+
+<div>블록 HTML[2]</div>
+
+※ 출처가 부족해요.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 19,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 42,
+        "kind": "body",
+        "start": 21,
+      },
+      {
+        "end": 55,
+        "kind": "disclaimer",
+        "start": 44,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      58,
+      18,
+    ],
+    "ends": [
+      {
+        "end": 54,
+        "n": 1,
+        "start": 51,
+      },
+      {
+        "end": 75,
+        "n": 2,
+        "start": 72,
+      },
+    ],
+    "markers": [
+      {
+        "end": 54,
+        "n": 1,
+        "start": 51,
+      },
+      {
+        "end": 75,
+        "n": 2,
+        "start": 72,
+      },
+    ],
+    "missing": [
+      {
+        "end": 6,
+        "start": 0,
+      },
+    ],
+    "pieces": [
+      {
+        "code": false,
+        "end": 6,
+        "link": false,
+        "start": 4,
+        "value": "비교",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 12,
+        "link": true,
+        "start": 12,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 16,
+        "link": false,
+        "start": 14,
+        "value": "지역",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 17,
+        "link": true,
+        "start": 17,
+        "synthetic": true,
+        "value": " ",
+      },
+      {
+        "code": false,
+        "end": 20,
+        "link": false,
+        "start": 19,
+        "value": "값",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 41,
+        "link": true,
+        "row": true,
+        "start": 41,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 45,
+        "link": false,
+        "start": 43,
+        "value": "서울",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 46,
+        "link": true,
+        "start": 46,
+        "synthetic": true,
+        "value": " ",
+      },
+      {
+        "code": false,
+        "end": 54,
+        "link": false,
+        "start": 48,
+        "value": "40%[1]",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 58,
+        "link": true,
+        "start": 58,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 76,
+        "link": false,
+        "start": 60,
+        "value": "💡 분석
+해석이다[2].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 6,
+        "start": 4,
+      },
+      {
+        "end": 16,
+        "start": 14,
+      },
+      {
+        "end": 20,
+        "start": 19,
+      },
+      {
+        "end": 45,
+        "start": 43,
+      },
+      {
+        "end": 54,
+        "start": 48,
+      },
+      {
+        "end": 76,
+        "start": 60,
+      },
+    ],
+    "shown": [
+      {
+        "end": 54,
+        "n": 1,
+        "start": 51,
+      },
+      {
+        "end": 75,
+        "n": 2,
+        "start": 72,
+      },
+    ],
+    "t": "10. 비교
+
+    | 지역 | 값 |
+    |---|---|
+    | 서울 | 40%[1] |
+
+> 💡 분석
+> 해석이다[2].",
+    "uncited": [
+      {
+        "end": 6,
+        "start": 0,
+      },
+    ],
+    "units": [
+      {
+        "end": 6,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "after": {
+          "end": 76,
+          "start": 60,
+        },
+        "before": {
+          "end": 6,
+          "start": 4,
+        },
+        "end": 56,
+        "kind": "body",
+        "start": 12,
+        "table": true,
+      },
+      {
+        "end": 76,
+        "kind": "body",
+        "start": 60,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      68,
+    ],
+    "ends": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+    ],
+    "markers": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+    ],
+    "missing": [
+      {
+        "end": 68,
+        "start": 54,
+      },
+    ],
+    "pieces": [
+      {
+        "code": false,
+        "end": 3,
+        "link": true,
+        "start": 1,
+        "value": "정책",
+      },
+      {
+        "code": false,
+        "end": 17,
+        "link": false,
+        "start": 9,
+        "value": "을 봤다[1].",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 54,
+        "link": true,
+        "start": 54,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 57,
+        "link": false,
+        "start": 54,
+        "value": "수식 ",
+      },
+      {
+        "code": true,
+        "end": 63,
+        "link": false,
+        "start": 57,
+        "value": "a[3]",
+      },
+      {
+        "code": false,
+        "end": 68,
+        "link": false,
+        "start": 63,
+        "value": "도 있다.",
+      },
+    ],
+    "plain": [
+      {
+        "end": 17,
+        "start": 9,
+      },
+      {
+        "end": 57,
+        "start": 54,
+      },
+      {
+        "end": 68,
+        "start": 63,
+      },
+    ],
+    "shown": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+    ],
+    "t": "[정책][ref]을 봤다[1].
+
+[ref]: https://x.test
+
+$$
+x[2]
+$$
+
+수식 $a[3]$도 있다.",
+    "uncited": [
+      {
+        "end": 68,
+        "start": 54,
+      },
+    ],
+    "units": [
+      {
+        "end": 17,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 52,
+        "kind": "code",
+        "start": 42,
+      },
+      {
+        "end": 68,
+        "kind": "body",
+        "start": 54,
+      },
+      {
+        "end": 63,
+        "inline": true,
+        "kind": "code",
+        "start": 57,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1511,
+    ],
+    "ends": [
+      {
+        "end": 1510,
+        "n": 1,
+        "start": 1507,
+      },
+    ],
+    "markers": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1510,
+        "n": 1,
+        "start": 1507,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 7,
+        "link": false,
+        "start": 0,
+        "value": "결과는[1] ",
+      },
+      {
+        "code": true,
+        "end": 12,
+        "link": false,
+        "start": 7,
+        "value": "완료.",
+      },
+      {
+        "code": false,
+        "end": 1511,
+        "link": false,
+        "start": 12,
+        "value": " ⟦나×1494⟧[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 7,
+        "start": 0,
+      },
+      {
+        "end": 1511,
+        "start": 12,
+      },
+    ],
+    "shown": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1510,
+        "n": 1,
+        "start": 1507,
+      },
+    ],
+    "t": "결과는[1] \`완료.\` ⟦나×1494⟧[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1511,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 12,
+        "inline": true,
+        "kind": "code",
+        "start": 7,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      16,
+    ],
+    "ends": [
+      {
+        "end": 13,
+        "n": 1,
+        "start": 10,
+      },
+    ],
+    "markers": [
+      {
+        "end": 13,
+        "n": 1,
+        "start": 10,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 8,
+        "link": false,
+        "start": 0,
+        "value": "수출이 늘었다 ",
+      },
+      {
+        "code": false,
+        "end": 13,
+        "link": false,
+        "start": 10,
+        "value": "[1]",
+      },
+      {
+        "code": false,
+        "end": 16,
+        "link": false,
+        "start": 15,
+        "value": ".",
+      },
+    ],
+    "plain": [
+      {
+        "end": 8,
+        "start": 0,
+      },
+      {
+        "end": 13,
+        "start": 10,
+      },
+      {
+        "end": 16,
+        "start": 15,
+      },
+    ],
+    "shown": [
+      {
+        "end": 13,
+        "n": 1,
+        "start": 10,
+      },
+    ],
+    "t": "수출이 늘었다 **[1]**.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 16,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1485,
+      34,
+      12,
+    ],
+    "ends": [
+      {
+        "end": 1482,
+        "n": 1,
+        "start": 1479,
+      },
+      {
+        "end": 1499,
+        "n": 1,
+        "start": 1496,
+      },
+      {
+        "end": 1516,
+        "n": 1,
+        "start": 1513,
+      },
+      {
+        "end": 1530,
+        "n": 1,
+        "start": 1527,
+      },
+    ],
+    "markers": [
+      {
+        "end": 1482,
+        "n": 1,
+        "start": 1479,
+      },
+      {
+        "end": 1499,
+        "n": 1,
+        "start": 1496,
+      },
+      {
+        "end": 1516,
+        "n": 1,
+        "start": 1513,
+      },
+      {
+        "end": 1530,
+        "n": 1,
+        "start": 1527,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 1483,
+        "link": false,
+        "start": 0,
+        "value": "⟦가×1479⟧[1].",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 1485,
+        "link": true,
+        "start": 1485,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 1517,
+        "link": false,
+        "start": 1489,
+        "value": "수출이 늘었다[1]. 수입도 계속해서 늘었다[1].",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 1519,
+        "link": true,
+        "start": 1519,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 1531,
+        "link": false,
+        "start": 1519,
+        "value": "본문은 이어져요[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 1483,
+        "start": 0,
+      },
+      {
+        "end": 1517,
+        "start": 1489,
+      },
+      {
+        "end": 1531,
+        "start": 1519,
+      },
+    ],
+    "shown": [
+      {
+        "end": 1482,
+        "n": 1,
+        "start": 1479,
+      },
+      {
+        "end": 1499,
+        "n": 1,
+        "start": 1496,
+      },
+      {
+        "end": 1516,
+        "n": 1,
+        "start": 1513,
+      },
+      {
+        "end": 1530,
+        "n": 1,
+        "start": 1527,
+      },
+    ],
+    "t": "⟦가×1479⟧[1].
+
+### 수출이 늘었다[1]. 수입도 계속해서 늘었다[1].
+
+본문은 이어져요[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1483,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 1517,
+        "kind": "heading",
+        "start": 1485,
+      },
+      {
+        "end": 1531,
+        "kind": "body",
+        "start": 1519,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      15,
+    ],
+    "ends": [],
+    "markers": [
+      {
+        "end": 7,
+        "n": 1,
+        "start": 4,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 8,
+        "link": false,
+        "start": 0,
+        "value": "수출은 [1] ",
+      },
+      {
+        "code": false,
+        "end": 12,
+        "link": false,
+        "start": 10,
+        "value": "증가",
+      },
+      {
+        "code": false,
+        "end": 15,
+        "link": false,
+        "start": 14,
+        "value": ".",
+      },
+    ],
+    "plain": [
+      {
+        "end": 8,
+        "start": 0,
+      },
+      {
+        "end": 12,
+        "start": 10,
+      },
+      {
+        "end": 15,
+        "start": 14,
+      },
+    ],
+    "shown": [
+      {
+        "end": 7,
+        "n": 1,
+        "start": 4,
+      },
+    ],
+    "t": "수출은 [1] __증가__.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 15,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      16,
+    ],
+    "ends": [],
+    "markers": [
+      {
+        "end": 5,
+        "n": 1,
+        "start": 2,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 6,
+        "link": false,
+        "start": 2,
+        "value": "[1] ",
+      },
+      {
+        "code": false,
+        "end": 10,
+        "link": false,
+        "start": 8,
+        "value": "수출",
+      },
+      {
+        "code": false,
+        "end": 16,
+        "link": false,
+        "start": 12,
+        "value": " 증가.",
+      },
+    ],
+    "plain": [
+      {
+        "end": 6,
+        "start": 2,
+      },
+      {
+        "end": 10,
+        "start": 8,
+      },
+      {
+        "end": 16,
+        "start": 12,
+      },
+    ],
+    "shown": [
+      {
+        "end": 5,
+        "n": 1,
+        "start": 2,
+      },
+    ],
+    "t": "- [1] **수출** 증가.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 16,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      20,
+      9,
+    ],
+    "ends": [
+      {
+        "end": 28,
+        "n": 1,
+        "start": 25,
+      },
+    ],
+    "markers": [
+      {
+        "end": 7,
+        "n": 1,
+        "start": 4,
+      },
+      {
+        "end": 28,
+        "n": 1,
+        "start": 25,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 8,
+        "link": false,
+        "start": 4,
+        "value": "[1] ",
+      },
+      {
+        "code": false,
+        "end": 12,
+        "link": false,
+        "start": 10,
+        "value": "수출",
+      },
+      {
+        "code": false,
+        "end": 18,
+        "link": false,
+        "start": 14,
+        "value": " 증가.",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 20,
+        "link": true,
+        "start": 20,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 29,
+        "link": false,
+        "start": 20,
+        "value": "본문이에요[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 8,
+        "start": 4,
+      },
+      {
+        "end": 12,
+        "start": 10,
+      },
+      {
+        "end": 18,
+        "start": 14,
+      },
+      {
+        "end": 29,
+        "start": 20,
+      },
+    ],
+    "shown": [
+      {
+        "end": 7,
+        "n": 1,
+        "start": 4,
+      },
+      {
+        "end": 28,
+        "n": 1,
+        "start": 25,
+      },
+    ],
+    "t": "### [1] **수출** 증가.
+
+본문이에요[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 18,
+        "kind": "heading",
+        "start": 0,
+      },
+      {
+        "end": 29,
+        "kind": "body",
+        "start": 20,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      28,
+    ],
+    "ends": [
+      {
+        "end": 27,
+        "n": 1,
+        "start": 24,
+      },
+    ],
+    "markers": [
+      {
+        "end": 12,
+        "n": 1,
+        "start": 9,
+      },
+      {
+        "end": 27,
+        "n": 1,
+        "start": 24,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 13,
+        "link": false,
+        "start": 0,
+        "value": "수출이 늘었다. [1] ",
+      },
+      {
+        "code": false,
+        "end": 17,
+        "link": false,
+        "start": 15,
+        "value": "수입",
+      },
+      {
+        "code": false,
+        "end": 28,
+        "link": false,
+        "start": 19,
+        "value": "도 늘었다[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 13,
+        "start": 0,
+      },
+      {
+        "end": 17,
+        "start": 15,
+      },
+      {
+        "end": 28,
+        "start": 19,
+      },
+    ],
+    "shown": [
+      {
+        "end": 12,
+        "n": 1,
+        "start": 9,
+      },
+      {
+        "end": 27,
+        "n": 1,
+        "start": 24,
+      },
+    ],
+    "t": "수출이 늘었다. [1] **수입**도 늘었다[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 28,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      18,
+    ],
+    "ends": [
+      {
+        "end": 14,
+        "n": 1,
+        "start": 11,
+      },
+    ],
+    "markers": [
+      {
+        "end": 14,
+        "n": 1,
+        "start": 11,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 4,
+        "link": false,
+        "start": 0,
+        "value": "수출이 ",
+      },
+      {
+        "code": false,
+        "end": 10,
+        "link": false,
+        "start": 6,
+        "value": "늘었다 ",
+      },
+      {
+        "code": false,
+        "end": 14,
+        "link": false,
+        "start": 11,
+        "value": "[1]",
+      },
+      {
+        "code": false,
+        "end": 18,
+        "link": false,
+        "start": 17,
+        "value": ".",
+      },
+    ],
+    "plain": [
+      {
+        "end": 4,
+        "start": 0,
+      },
+      {
+        "end": 10,
+        "start": 6,
+      },
+      {
+        "end": 14,
+        "start": 11,
+      },
+      {
+        "end": 18,
+        "start": 17,
+      },
+    ],
+    "shown": [
+      {
+        "end": 14,
+        "n": 1,
+        "start": 11,
+      },
+    ],
+    "t": "수출이 **늘었다 *[1]***.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 18,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1513,
+    ],
+    "ends": [
+      {
+        "end": 1512,
+        "n": 1,
+        "start": 1509,
+      },
+    ],
+    "markers": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1512,
+        "n": 1,
+        "start": 1509,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 7,
+        "link": false,
+        "start": 0,
+        "value": "결과는[1] ",
+      },
+      {
+        "code": true,
+        "end": 14,
+        "link": false,
+        "start": 7,
+        "value": "완료.",
+      },
+      {
+        "code": false,
+        "end": 1513,
+        "link": false,
+        "start": 14,
+        "value": " ⟦나×1494⟧[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 7,
+        "start": 0,
+      },
+      {
+        "end": 1513,
+        "start": 14,
+      },
+    ],
+    "shown": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1512,
+        "n": 1,
+        "start": 1509,
+      },
+    ],
+    "t": "결과는[1] \` 완료. \` ⟦나×1494⟧[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1513,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 14,
+        "inline": true,
+        "kind": "code",
+        "start": 7,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      15,
+    ],
+    "ends": [],
+    "markers": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 4,
+        "link": false,
+        "start": 0,
+        "value": "수출은 ",
+      },
+      {
+        "code": false,
+        "end": 12,
+        "link": false,
+        "start": 6,
+        "value": "[1] 증가",
+      },
+      {
+        "code": false,
+        "end": 15,
+        "link": false,
+        "start": 14,
+        "value": ".",
+      },
+    ],
+    "plain": [
+      {
+        "end": 4,
+        "start": 0,
+      },
+      {
+        "end": 12,
+        "start": 6,
+      },
+      {
+        "end": 15,
+        "start": 14,
+      },
+    ],
+    "shown": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+    ],
+    "t": "수출은 **[1] 증가**.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 15,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1516,
+    ],
+    "ends": [
+      {
+        "end": 1513,
+        "n": 1,
+        "start": 1510,
+      },
+    ],
+    "markers": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+      {
+        "end": 1513,
+        "n": 1,
+        "start": 1510,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 4,
+        "link": false,
+        "start": 0,
+        "value": "수출은 ",
+      },
+      {
+        "code": false,
+        "end": 1514,
+        "link": false,
+        "start": 6,
+        "value": "[1] 증가했다. ⟦나×1494⟧[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 4,
+        "start": 0,
+      },
+      {
+        "end": 1514,
+        "start": 6,
+      },
+    ],
+    "shown": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+      {
+        "end": 1513,
+        "n": 1,
+        "start": 1510,
+      },
+    ],
+    "t": "수출은 **[1] 증가했다. ⟦나×1494⟧[1].**",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1516,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      11,
+    ],
+    "ends": [],
+    "markers": [
+      {
+        "end": 5,
+        "n": 1,
+        "start": 2,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 11,
+        "link": false,
+        "start": 2,
+        "value": "[1]수출 증가.",
+      },
+    ],
+    "plain": [
+      {
+        "end": 11,
+        "start": 2,
+      },
+    ],
+    "shown": [
+      {
+        "end": 5,
+        "n": 1,
+        "start": 2,
+      },
+    ],
+    "t": "- [1]수출 증가.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 11,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      15,
+      9,
+    ],
+    "ends": [
+      {
+        "end": 23,
+        "n": 1,
+        "start": 20,
+      },
+    ],
+    "markers": [
+      {
+        "end": 7,
+        "n": 1,
+        "start": 4,
+      },
+      {
+        "end": 23,
+        "n": 1,
+        "start": 20,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 13,
+        "link": false,
+        "start": 4,
+        "value": "[1]수출 증가.",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 15,
+        "link": true,
+        "start": 15,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 24,
+        "link": false,
+        "start": 15,
+        "value": "본문이에요[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 13,
+        "start": 4,
+      },
+      {
+        "end": 24,
+        "start": 15,
+      },
+    ],
+    "shown": [
+      {
+        "end": 7,
+        "n": 1,
+        "start": 4,
+      },
+      {
+        "end": 23,
+        "n": 1,
+        "start": 20,
+      },
+    ],
+    "t": "### [1]수출 증가.
+
+본문이에요[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 13,
+        "kind": "heading",
+        "start": 0,
+      },
+      {
+        "end": 24,
+        "kind": "body",
+        "start": 15,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      44,
+    ],
+    "ends": [
+      {
+        "end": 43,
+        "n": 1,
+        "start": 40,
+      },
+    ],
+    "markers": [
+      {
+        "end": 43,
+        "n": 1,
+        "start": 40,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 4,
+        "link": false,
+        "start": 0,
+        "value": "수출은 ",
+      },
+      {
+        "code": true,
+        "end": 6,
+        "link": true,
+        "start": 6,
+        "synthetic": true,
+        "value": "🖼 그림",
+      },
+      {
+        "code": false,
+        "end": 44,
+        "link": false,
+        "start": 37,
+        "value": " 증가[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 4,
+        "start": 0,
+      },
+      {
+        "end": 44,
+        "start": 37,
+      },
+    ],
+    "shown": [
+      {
+        "end": 43,
+        "n": 1,
+        "start": 40,
+      },
+    ],
+    "t": "수출은 **![](https://example.org/a[1])** 증가[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 44,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      21,
+    ],
+    "ends": [],
+    "markers": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 4,
+        "link": false,
+        "start": 0,
+        "value": "수출이 ",
+      },
+      {
+        "code": false,
+        "end": 14,
+        "link": false,
+        "start": 6,
+        "value": "[1] ",
+      },
+      {
+        "code": false,
+        "end": 21,
+        "link": false,
+        "start": 16,
+        "value": " 늘었다.",
+      },
+    ],
+    "plain": [
+      {
+        "end": 4,
+        "start": 0,
+      },
+      {
+        "end": 14,
+        "start": 6,
+      },
+      {
+        "end": 21,
+        "start": 16,
+      },
+    ],
+    "shown": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+    ],
+    "t": "수출이 **[1]&#32;** 늘었다.",
+    "uncited": [],
+    "units": [
+      {
+        "end": 21,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1536,
+    ],
+    "ends": [
+      {
+        "end": 1535,
+        "n": 1,
+        "start": 1532,
+      },
+    ],
+    "markers": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1535,
+        "n": 1,
+        "start": 1532,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 7,
+        "link": false,
+        "start": 0,
+        "value": "결과는[1] ",
+      },
+      {
+        "code": false,
+        "end": 15,
+        "link": true,
+        "start": 8,
+        "value": "완료.",
+      },
+      {
+        "code": false,
+        "end": 1536,
+        "link": false,
+        "start": 37,
+        "value": " ⟦나×1494⟧[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 7,
+        "start": 0,
+      },
+      {
+        "end": 1536,
+        "start": 37,
+      },
+    ],
+    "shown": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1535,
+        "n": 1,
+        "start": 1532,
+      },
+    ],
+    "t": "결과는[1] [완료&#46;](https://example.org) ⟦나×1494⟧[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1536,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1515,
+    ],
+    "ends": [
+      {
+        "end": 1514,
+        "n": 1,
+        "start": 1511,
+      },
+    ],
+    "markers": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1514,
+        "n": 1,
+        "start": 1511,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 7,
+        "link": false,
+        "start": 0,
+        "value": "결과는[1] ",
+      },
+      {
+        "code": true,
+        "end": 16,
+        "link": false,
+        "start": 7,
+        "value": " 완료. ",
+      },
+      {
+        "code": false,
+        "end": 1515,
+        "link": false,
+        "start": 16,
+        "value": " ⟦나×1494⟧[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 7,
+        "start": 0,
+      },
+      {
+        "end": 1515,
+        "start": 16,
+      },
+    ],
+    "shown": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 1514,
+        "n": 1,
+        "start": 1511,
+      },
+    ],
+    "t": "결과는[1] \`  완료.  \` ⟦나×1494⟧[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1515,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 16,
+        "inline": true,
+        "kind": "code",
+        "start": 7,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      37,
+    ],
+    "ends": [
+      {
+        "end": 36,
+        "n": 1,
+        "start": 33,
+      },
+    ],
+    "markers": [
+      {
+        "end": 36,
+        "n": 1,
+        "start": 33,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 0,
+        "link": false,
+        "start": 0,
+        "value": "수출은 ",
+      },
+      {
+        "code": false,
+        "end": 0,
+        "link": true,
+        "start": 0,
+        "url": true,
+        "value": "www.example.org",
+      },
+      {
+        "code": false,
+        "end": 0,
+        "link": false,
+        "start": 0,
+        "value": " 참고 ",
+      },
+      {
+        "code": false,
+        "end": 31,
+        "link": false,
+        "start": 29,
+        "value": "증가",
+      },
+      {
+        "code": false,
+        "end": 37,
+        "link": false,
+        "start": 33,
+        "value": "[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 31,
+        "start": 29,
+      },
+      {
+        "end": 37,
+        "start": 33,
+      },
+    ],
+    "shown": [
+      {
+        "end": 36,
+        "n": 1,
+        "start": 33,
+      },
+    ],
+    "t": "수출은 www&#46;example.org 참고 **증가**[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 37,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      33,
+    ],
+    "ends": [
+      {
+        "end": 32,
+        "n": 1,
+        "start": 29,
+      },
+    ],
+    "markers": [
+      {
+        "end": 32,
+        "n": 1,
+        "start": 29,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 4,
+        "link": false,
+        "start": 0,
+        "value": "출처는 ",
+      },
+      {
+        "code": true,
+        "end": 25,
+        "link": false,
+        "start": 4,
+        "value": "https://example.org",
+      },
+      {
+        "code": false,
+        "end": 33,
+        "link": false,
+        "start": 25,
+        "value": " 입니다[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 4,
+        "start": 0,
+      },
+      {
+        "end": 33,
+        "start": 25,
+      },
+    ],
+    "shown": [
+      {
+        "end": 32,
+        "n": 1,
+        "start": 29,
+      },
+    ],
+    "t": "출처는 \`https://example.org\` 입니다[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 33,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 25,
+        "inline": true,
+        "kind": "code",
+        "start": 4,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      22,
+    ],
+    "ends": [
+      {
+        "end": 21,
+        "n": 1,
+        "start": 18,
+      },
+    ],
+    "markers": [
+      {
+        "end": 21,
+        "n": 1,
+        "start": 18,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 5,
+        "link": false,
+        "start": 0,
+        "value": "연락처는 ",
+      },
+      {
+        "code": true,
+        "end": 14,
+        "link": false,
+        "start": 5,
+        "value": "a@b.org",
+      },
+      {
+        "code": false,
+        "end": 22,
+        "link": false,
+        "start": 14,
+        "value": " 입니다[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 5,
+        "start": 0,
+      },
+      {
+        "end": 22,
+        "start": 14,
+      },
+    ],
+    "shown": [
+      {
+        "end": 21,
+        "n": 1,
+        "start": 18,
+      },
+    ],
+    "t": "연락처는 \`a@b.org\` 입니다[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 22,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 14,
+        "inline": true,
+        "kind": "code",
+        "start": 5,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      17,
+    ],
+    "ends": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+    ],
+    "markers": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 17,
+        "link": false,
+        "start": 0,
+        "value": "수출이 늘었다⟨U+00A0⟩[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 17,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 16,
+        "n": 1,
+        "start": 13,
+      },
+    ],
+    "t": "수출이 늘었다&nbsp;[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 17,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1509,
+    ],
+    "ends": [
+      {
+        "end": 1508,
+        "n": 1,
+        "start": 1505,
+      },
+    ],
+    "markers": [
+      {
+        "end": 1508,
+        "n": 1,
+        "start": 1505,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 1509,
+        "link": false,
+        "start": 0,
+        "value": "⟦가×1499⟧⟨U+00A0⟩[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 1509,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 1508,
+        "n": 1,
+        "start": 1505,
+      },
+    ],
+    "t": "⟦가×1499⟧&nbsp;[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1509,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      49,
+    ],
+    "ends": [
+      {
+        "end": 25,
+        "n": 1,
+        "start": 22,
+      },
+      {
+        "end": 48,
+        "n": 1,
+        "start": 45,
+      },
+    ],
+    "markers": [
+      {
+        "end": 25,
+        "n": 1,
+        "start": 22,
+      },
+      {
+        "end": 48,
+        "n": 1,
+        "start": 45,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 49,
+        "link": false,
+        "start": 0,
+        "value": "수출이⟨U+2003⟩늘었다⟨U+3000⟩[1]. 수입도⟨U+00A0⟩⟨U+00A0⟩늘었다[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 49,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 25,
+        "n": 1,
+        "start": 22,
+      },
+      {
+        "end": 48,
+        "n": 1,
+        "start": 45,
+      },
+    ],
+    "t": "수출이&#x2003;늘었다&#x3000;[1]. 수입도&nbsp;&nbsp;늘었다[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 49,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      15,
+    ],
+    "ends": [
+      {
+        "end": 14,
+        "n": 1,
+        "start": 11,
+      },
+    ],
+    "markers": [
+      {
+        "end": 14,
+        "n": 1,
+        "start": 11,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 15,
+        "link": false,
+        "start": 0,
+        "value": "금액⟨U+000D⟩다음 줄[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 15,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 14,
+        "n": 1,
+        "start": 11,
+      },
+    ],
+    "t": "금액&#13;다음 줄[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 15,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      20,
+    ],
+    "ends": [
+      {
+        "end": 19,
+        "n": 1,
+        "start": 16,
+      },
+    ],
+    "markers": [
+      {
+        "end": 19,
+        "n": 1,
+        "start": 16,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 20,
+        "link": false,
+        "start": 0,
+        "value": "금액⟨U+000D⟩
+다음 줄[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 20,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 19,
+        "n": 1,
+        "start": 16,
+      },
+    ],
+    "t": "금액&#13;&#10;다음 줄[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 20,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      12,
+    ],
+    "ends": [
+      {
+        "end": 11,
+        "n": 1,
+        "start": 8,
+      },
+    ],
+    "markers": [
+      {
+        "end": 11,
+        "n": 1,
+        "start": 8,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 12,
+        "link": false,
+        "start": 0,
+        "value": "수출이 늘었다⟨U+0085⟩[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 12,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 11,
+        "n": 1,
+        "start": 8,
+      },
+    ],
+    "t": "수출이 늘었다⟨U+0085⟩[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 12,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      10,
+    ],
+    "ends": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+    ],
+    "markers": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 10,
+        "link": false,
+        "start": 0,
+        "value": "수입⟨U+0085⟩⟨U+0085⟩증가[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 10,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 9,
+        "n": 1,
+        "start": 6,
+      },
+    ],
+    "t": "수입⟨U+0085⟩⟨U+0085⟩증가[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 10,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1504,
+    ],
+    "ends": [
+      {
+        "end": 1503,
+        "n": 1,
+        "start": 1500,
+      },
+    ],
+    "markers": [
+      {
+        "end": 1503,
+        "n": 1,
+        "start": 1500,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 1504,
+        "link": false,
+        "start": 0,
+        "value": "⟦가×1499⟧⟨U+0085⟩[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 1504,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 1503,
+        "n": 1,
+        "start": 1500,
+      },
+    ],
+    "t": "⟦가×1499⟧⟨U+0085⟩[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1504,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      7,
+    ],
+    "ends": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+    ],
+    "markers": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 7,
+        "link": false,
+        "start": 0,
+        "value": "수출⟨U+FEFF⟩[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 7,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+    ],
+    "t": "수출⟨U+FEFF⟩[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 7,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      6,
+    ],
+    "ends": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+    ],
+    "markers": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 6,
+        "link": false,
+        "start": 0,
+        "value": "수출⟨U+FEFF⟩[1]",
+      },
+    ],
+    "plain": [
+      {
+        "end": 6,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+    ],
+    "t": "수출⟨U+FEFF⟩[1]",
+    "uncited": [],
+    "units": [
+      {
+        "end": 6,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      14,
+    ],
+    "ends": [
+      {
+        "end": 13,
+        "n": 1,
+        "start": 10,
+      },
+    ],
+    "markers": [
+      {
+        "end": 13,
+        "n": 1,
+        "start": 10,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 14,
+        "link": false,
+        "start": 0,
+        "value": "⟨U+FEFF⟩수출[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 14,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 13,
+        "n": 1,
+        "start": 10,
+      },
+    ],
+    "t": "&#xFEFF;수출[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 14,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      8,
+      14,
+    ],
+    "ends": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 21,
+        "n": 1,
+        "start": 18,
+      },
+    ],
+    "markers": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 21,
+        "n": 1,
+        "start": 18,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 6,
+        "link": false,
+        "start": 0,
+        "value": "수입⟨U+FEFF⟩[1]",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 8,
+        "link": true,
+        "start": 8,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 22,
+        "link": false,
+        "start": 8,
+        "value": "수입⟨U+FEFF⟩[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 6,
+        "start": 0,
+      },
+      {
+        "end": 22,
+        "start": 8,
+      },
+    ],
+    "shown": [
+      {
+        "end": 6,
+        "n": 1,
+        "start": 3,
+      },
+      {
+        "end": 21,
+        "n": 1,
+        "start": 18,
+      },
+    ],
+    "t": "수입⟨U+FEFF⟩[1]
+
+수입&#xFEFF;[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 6,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 22,
+        "kind": "body",
+        "start": 8,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1511,
+    ],
+    "ends": [
+      {
+        "end": 1510,
+        "n": 1,
+        "start": 1507,
+      },
+    ],
+    "markers": [
+      {
+        "end": 1510,
+        "n": 1,
+        "start": 1507,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 1511,
+        "link": false,
+        "start": 0,
+        "value": "⟨U+FEFF⟩⟦가×1499⟧[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 1511,
+        "start": 0,
+      },
+    ],
+    "shown": [
+      {
+        "end": 1510,
+        "n": 1,
+        "start": 1507,
+      },
+    ],
+    "t": "&#xFEFF;⟦가×1499⟧[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1511,
+        "kind": "body",
+        "start": 0,
+      },
+    ],
+  },
+  {
+    "blocks": [
+      1005,
+      603,
+    ],
+    "ends": [
+      {
+        "end": 1003,
+        "n": 1,
+        "start": 1000,
+      },
+      {
+        "end": 1607,
+        "n": 1,
+        "start": 1604,
+      },
+    ],
+    "markers": [
+      {
+        "end": 1003,
+        "n": 1,
+        "start": 1000,
+      },
+      {
+        "end": 1607,
+        "n": 1,
+        "start": 1604,
+      },
+    ],
+    "missing": [],
+    "pieces": [
+      {
+        "code": false,
+        "end": 1003,
+        "link": false,
+        "start": 0,
+        "value": "⟦가×999⟧⟨U+FEFF⟩[1]",
+      },
+      {
+        "boundary": true,
+        "code": true,
+        "end": 1005,
+        "link": true,
+        "start": 1005,
+        "synthetic": true,
+        "value": "
+",
+      },
+      {
+        "code": false,
+        "end": 1608,
+        "link": false,
+        "start": 1005,
+        "value": "⟦나×599⟧[1].",
+      },
+    ],
+    "plain": [
+      {
+        "end": 1003,
+        "start": 0,
+      },
+      {
+        "end": 1608,
+        "start": 1005,
+      },
+    ],
+    "shown": [
+      {
+        "end": 1003,
+        "n": 1,
+        "start": 1000,
+      },
+      {
+        "end": 1607,
+        "n": 1,
+        "start": 1604,
+      },
+    ],
+    "t": "⟦가×999⟧⟨U+FEFF⟩[1]
+
+⟦나×599⟧[1].",
+    "uncited": [],
+    "units": [
+      {
+        "end": 1003,
+        "kind": "body",
+        "start": 0,
+      },
+      {
+        "end": 1608,
+        "kind": "body",
+        "start": 1005,
+      },
+    ],
+  },
+]
+`;
+
+exports[`results kept from before #370's change: the same, byte for byte (C5, C7) > the report cleanup and the card's preview of the #242 summaries 1`] = `
+[
+  {
+    "body": "## 요약
+
+결과는[1] \`완료.\` ⟦나×1494⟧[1].
+
+## 다음
+
+본문[1].",
+    "name": "A",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "결과는 완료. ⟦나×1494⟧.",
+    "preview": {
+      "cut": true,
+      "text": "결과는 완료.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출이 늘었다 **[1]**.
+
+## 다음
+
+본문[1].",
+    "name": "B",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출이 늘었다.",
+    "preview": {
+      "cut": false,
+      "text": "수출이 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+⟦가×1479⟧[1].
+
+### 수출이 늘었다[1]. 수입도 계속해서 늘었다[1].
+
+본문은 이어져요[1].
+
+## 다음
+
+본문[1].",
+    "name": "C",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "⟦가×1479⟧.
+수출이 늘었다. 수입도 계속해서 늘었다.
+본문은 이어져요.",
+    "preview": {
+      "cut": true,
+      "text": "⟦가×1479⟧.
+수출이 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출은 [1] __증가__.
+
+## 다음
+
+본문[1].",
+    "name": "D-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출은 증가.",
+    "preview": {
+      "cut": false,
+      "text": "수출은 증가.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+- [1] **수출** 증가.
+
+## 다음
+
+본문[1].",
+    "name": "D-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출 증가.",
+    "preview": {
+      "cut": false,
+      "text": "수출 증가.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+### [1] **수출** 증가.
+
+본문이에요[1].
+
+## 다음
+
+본문[1].",
+    "name": "D-3",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출 증가.
+본문이에요.",
+    "preview": {
+      "cut": false,
+      "text": "수출 증가.
+본문이에요.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출이 늘었다. [1] **수입**도 늘었다[1].
+
+## 다음
+
+본문[1].",
+    "name": "D-4",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출이 늘었다. 수입도 늘었다.",
+    "preview": {
+      "cut": false,
+      "text": "수출이 늘었다. 수입도 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출이 **늘었다 *[1]***.
+
+## 다음
+
+본문[1].",
+    "name": "E",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출이 늘었다.",
+    "preview": {
+      "cut": false,
+      "text": "수출이 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+결과는[1] \` 완료. \` ⟦나×1494⟧[1].
+
+## 다음
+
+본문[1].",
+    "name": "F",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "결과는 완료. ⟦나×1494⟧.",
+    "preview": {
+      "cut": true,
+      "text": "결과는 완료.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출은 **[1] 증가**.
+
+## 다음
+
+본문[1].",
+    "name": "G-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출은 증가.",
+    "preview": {
+      "cut": false,
+      "text": "수출은 증가.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출은 **[1] 증가했다. ⟦나×1494⟧[1].**
+
+## 다음
+
+본문[1].",
+    "name": "G-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출은 증가했다. ⟦나×1494⟧.",
+    "preview": {
+      "cut": true,
+      "text": "수출은 증가했다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+- [1]수출 증가.
+
+## 다음
+
+본문[1].",
+    "name": "H-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출 증가.",
+    "preview": {
+      "cut": false,
+      "text": "수출 증가.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+### [1]수출 증가.
+
+본문이에요[1].
+
+## 다음
+
+본문[1].",
+    "name": "H-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출 증가.
+본문이에요.",
+    "preview": {
+      "cut": false,
+      "text": "수출 증가.
+본문이에요.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출은 **![](https://example.org/a[1])** 증가[1].
+
+## 다음
+
+본문[1].",
+    "name": "I",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출은 🖼 그림 증가.",
+    "preview": {
+      "cut": false,
+      "text": "수출은 🖼 그림 증가.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출이 **[1]&#32;** 늘었다.
+
+## 다음
+
+본문[1].",
+    "name": "J",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출이 늘었다.",
+    "preview": {
+      "cut": false,
+      "text": "수출이 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+결과는[1] [완료&#46;](https://example.org) ⟦나×1494⟧.
+
+## 다음
+
+본문[1].",
+    "name": "K",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "결과는 완료. ⟦나×1494⟧.",
+    "preview": {
+      "cut": true,
+      "text": "결과는 완료.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+결과는[1] \`  완료.  \` ⟦나×1494⟧[1].
+
+## 다음
+
+본문[1].",
+    "name": "L",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "결과는 완료. ⟦나×1494⟧.",
+    "preview": {
+      "cut": true,
+      "text": "결과는 완료.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출은 www&#46;example.org 참고 **증가**[1].
+
+## 다음
+
+본문[1].",
+    "name": "M",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출은 www.example.org 참고 증가.",
+    "preview": {
+      "cut": false,
+      "text": "수출은 www.example.org 참고 증가.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+출처는 \`https://example.org\` 입니다[1].
+
+## 다음
+
+본문[1].",
+    "name": "N-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "출처는 https://example.org 입니다.",
+    "preview": {
+      "cut": false,
+      "text": "출처는 https://example.org 입니다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+연락처는 \`a@b.org\` 입니다[1].
+
+## 다음
+
+본문[1].",
+    "name": "N-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "연락처는 a@b.org 입니다.",
+    "preview": {
+      "cut": false,
+      "text": "연락처는 a@b.org 입니다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출이 늘었다&nbsp;[1].
+
+## 다음
+
+본문[1].",
+    "name": "O-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출이 늘었다.",
+    "preview": {
+      "cut": false,
+      "text": "수출이 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+⟦가×1499⟧&nbsp;[1].
+
+## 다음
+
+본문[1].",
+    "name": "O-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "⟦가×1499⟧.",
+    "preview": {
+      "cut": false,
+      "text": "⟦가×1499⟧.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출이&#x2003;늘었다&#x3000;[1]. 수입도&nbsp;&nbsp;늘었다[1].
+
+## 다음
+
+본문[1].",
+    "name": "O-3",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출이 늘었다. 수입도 늘었다.",
+    "preview": {
+      "cut": false,
+      "text": "수출이 늘었다. 수입도 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+금액&#13;다음 줄[1].
+
+## 다음
+
+본문[1].",
+    "name": "P-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "금액
+다음 줄.",
+    "preview": {
+      "cut": false,
+      "text": "금액
+다음 줄.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+금액&#13;&#10;다음 줄[1].
+
+## 다음
+
+본문[1].",
+    "name": "P-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "금액
+다음 줄.",
+    "preview": {
+      "cut": false,
+      "text": "금액
+다음 줄.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출이 늘었다⟨U+0085⟩[1].
+
+## 다음
+
+본문[1].",
+    "name": "Q-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출이 늘었다.",
+    "preview": {
+      "cut": false,
+      "text": "수출이 늘었다.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수입⟨U+0085⟩⟨U+0085⟩증가[1].
+
+## 다음
+
+본문[1].",
+    "name": "Q-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수입 증가.",
+    "preview": {
+      "cut": false,
+      "text": "수입 증가.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+⟦가×1499⟧⟨U+0085⟩[1].
+
+## 다음
+
+본문[1].",
+    "name": "Q-3",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "⟦가×1499⟧.",
+    "preview": {
+      "cut": false,
+      "text": "⟦가×1499⟧.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출[1].
+
+## 다음
+
+본문[1].",
+    "name": "T-1",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출.",
+    "preview": {
+      "cut": false,
+      "text": "수출.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수출[1]
+
+## 다음
+
+본문[1].",
+    "name": "T-2",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출",
+    "preview": {
+      "cut": false,
+      "text": "수출",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+&#xFEFF;수출[1].
+
+## 다음
+
+본문[1].",
+    "name": "T-3",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수출.",
+    "preview": {
+      "cut": false,
+      "text": "수출.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+수입[1]
+
+수입&#xFEFF;[1].
+
+## 다음
+
+본문[1].",
+    "name": "T-4",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "수입
+수입.",
+    "preview": {
+      "cut": false,
+      "text": "수입
+수입.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+&#xFEFF;⟦가×1499⟧[1].
+
+## 다음
+
+본문[1].",
+    "name": "T-5",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "⟦가×1499⟧.",
+    "preview": {
+      "cut": false,
+      "text": "⟦가×1499⟧.",
+    },
+    "removed": 0,
+  },
+  {
+    "body": "## 요약
+
+⟦가×999⟧[1]
+
+⟦나×599⟧[1].
+
+## 다음
+
+본문[1].",
+    "name": "T-6",
+    "numbering": [
+      {
+        "from": 1,
+        "to": 1,
+      },
+    ],
+    "plain": "⟦가×999⟧
+⟦나×599⟧.",
+    "preview": {
+      "cut": true,
+      "text": "⟦가×999⟧",
+    },
+    "removed": 0,
+  },
+]
+`;
