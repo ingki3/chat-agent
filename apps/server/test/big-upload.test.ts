@@ -15,11 +15,13 @@ import { FILE_CODES, receive } from "../src/files/routes.js";
 import { FILE_CODES as LOGGABLE_FILE_CODES } from "../src/observability/policy.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
-import { knownSecrets } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 import { probeEvery } from "./helpers/probe.js";
 import {
+  acrossTheCut,
   addedRows,
+  BIDI_CONTROLS,
   expectMaskedName,
   lockWaiters,
   storedName,
@@ -2236,4 +2238,76 @@ describe("U1 — a known secret in the name, by when it was registered: the fini
       await expectMasked(t, answer, { returned: when !== "after its row went in" });
     },
   );
+});
+
+describe("U1 review — a name cut to its 200 characters, and bidi controls: the finish", () => {
+  // Looked at where the name is kept (the row `FileStore.add` returned, `files.name` as stored) and where it is shown
+  // (the finish's answer, the list): exactly the name expected — not one character of the secret left anywhere.
+  async function withApp() {
+    const t = await newApp();
+    const conv = t.app.conversations!.create(t.f.users.owner.id);
+    const added = addedRows(t.app.files!);
+    closers.push(added.restore);
+    return { ...t, conv, added: added.rows, file: m4a(10_000) };
+  }
+  /** Started under `name`, every piece in: its upload id. */
+  async function allIn(t: Awaited<ReturnType<typeof withApp>>, name: string) {
+    const uploadId = crypto.randomUUID();
+    const s = await start(t.app, t.f.cookies.owner, t.conv.id, { uploadId, name, bytes: t.file.length });
+    expect(s.statusCode, s.body).toBe(201);
+    for (const [k, p] of piecesOf(t.file).entries())
+      expect((await put(t.app, t.f.cookies.owner, t.conv.id, uploadId, k + 1, p)).statusCode).toBe(200);
+    return uploadId;
+  }
+  async function expectName(
+    t: Awaited<ReturnType<typeof withApp>>,
+    answer: Awaited<ReturnType<typeof finish>>,
+    want: string,
+  ) {
+    expect(answer.statusCode, answer.body).toBe(201);
+    const id = answer.json<UploadedFile>().id;
+    expect(t.added.map((r) => r.id)).toEqual([id]);
+    expect.soft(t.added[0]?.name, "the row add returned").toBe(want);
+    expect.soft(storedName(t.db, id), "the stored row").toBe(want);
+    expect.soft(answer.json<UploadedFile>().name, "the answer").toBe(want);
+    const listed = await t.app.inject({
+      url: `/api/conversations/${t.conv.id}/files`,
+      headers: { ...LOCAL, cookie: t.f.cookies.owner },
+    });
+    expect.soft(listed.json<{ items: UploadedFile[] }>().items[0]?.name, "the list").toBe(want);
+  }
+
+  it.each(["before the start", "while the finish waits for the file-write lock"] as const)(
+    "a known secret across the cut, registered %s: none of it is left — the whole name is masked before it is cut",
+    async (when) => {
+      const t = await withApp();
+      const secret = syntheticSecret();
+      closers.push(() => knownSecrets.remove(secret));
+      const name = acrossTheCut(secret, ".m4a");
+      expect(Array.from(name)).toHaveLength(FILE_LIMITS.nameChars + 1);
+      if (when === "before the start") knownSecrets.add(secret);
+      const uploadId = await allIn(t, name);
+      // U1's order: a backup holds the lock, the finish waits, the secret is registered the usual way, its rescrub
+      // ends, the backup lets go.
+      const lock = when === "before the start" ? undefined : holdLock(t.app);
+      const waiting = lockWaiters(t.app.fileWrites);
+      const finishing = finish(t.app, t.f.cookies.owner, t.conv.id, uploadId);
+      if (lock) {
+        await vi.waitFor(() => expect(lockWaiters(t.app.fileWrites)).toBe(waiting + 1), { timeout: 5000 });
+        knownSecrets.add(secret);
+        await t.app.storedRescrub!.idle();
+        await lock.release();
+      }
+      // The `가`s, the placeholder, the extension: shorter than the limit once masked — nothing is cut.
+      await expectName(t, await finishing, name.replace(secret, KNOWN_PLACEHOLDER));
+      // What a cut made before the mask kept: not in the log either.
+      expect.soft(JSON.stringify(t.log), "the log").not.toContain(secret.slice(0, -1));
+    },
+  );
+
+  it("bidi controls: every Bidi_Control character (U+061C ALM too) is dropped where the name is kept and shown", async () => {
+    const t = await withApp();
+    const uploadId = await allIn(t, `폴더/2시간${BIDI_CONTROLS.join("")} 녹음.m4a`);
+    await expectName(t, await finish(t.app, t.f.cookies.owner, t.conv.id, uploadId), "2시간 녹음.m4a");
+  });
 });

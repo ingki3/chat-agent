@@ -28,10 +28,12 @@ import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { TEXT_COLUMNS } from "../src/secrets/columns.js";
 import { RESCRUB_TABLES } from "../src/secrets/rescrub.js";
-import { knownSecrets } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import {
+  acrossTheCut,
   addedRows,
+  BIDI_CONTROLS,
   expectMaskedName,
   lockWaiters,
   storedName,
@@ -357,6 +359,17 @@ describe("supported formats (FR-4.2) and type detection — extension and conten
     const long = cleanName(`${"가".repeat(300)}.hwpx`);
     expect(Array.from(long).length).toBe(FILE_LIMITS.nameChars);
     expect(long.endsWith(".hwpx")).toBe(true);
+  });
+
+  it("file names: every Bidi_Control character goes, U+061C (ALM) too (#376 U1 review)", () => {
+    // The list is Unicode's whole Bidi_Control set, as this runtime knows it.
+    const bidi = /\p{Bidi_Control}/u;
+    const all: string[] = [];
+    for (let c = 0; c <= 0x10ffff; c++)
+      if (bidi.test(String.fromCodePoint(c))) all.push(String.fromCodePoint(c));
+    expect(all).toEqual(BIDI_CONTROLS);
+    for (const c of BIDI_CONTROLS)
+      expect(cleanName(`보고${c}서.txt`), `U+${c.codePointAt(0)!.toString(16)}`).toBe("보고서.txt");
   });
 });
 
@@ -1362,4 +1375,100 @@ describe("#376 U1: a known secret in an uploaded file's name, by when it was reg
       await expectMasked(t, r, { returned: when !== "after its row went in" });
     },
   );
+});
+
+describe("#376 U1 review: a name cut to its 200 characters, and bidi controls — the upload", () => {
+  // Looked at where the name is kept (the row `FileStore.add` returned, `files.name` as stored) and where it is shown
+  // (the answer, the list): exactly the name expected — not one character of the secret left anywhere.
+  async function withApp() {
+    const t = await newApp();
+    const conv = t.app.conversations!.create(t.f.users.owner.id);
+    const added = addedRows(t.app.files!);
+    closers.push(added.restore);
+    return { ...t, conv, added: added.rows };
+  }
+  async function expectName(
+    t: Awaited<ReturnType<typeof withApp>>,
+    answer: Awaited<ReturnType<typeof upload>>,
+    want: string,
+  ) {
+    expect(answer.statusCode, answer.body).toBe(201);
+    const id = answer.json<UploadedFile>().id;
+    expect(t.added.map((r) => r.id)).toEqual([id]);
+    expect.soft(t.added[0]?.name, "the row add returned").toBe(want);
+    expect.soft(storedName(t.db, id), "the stored row").toBe(want);
+    expect.soft(answer.json<UploadedFile>().name, "the answer").toBe(want);
+    const listed = await t.app.inject({
+      url: `/api/conversations/${t.conv.id}/files`,
+      headers: { ...LOCAL, cookie: t.f.cookies.owner },
+    });
+    expect.soft(listed.json<{ items: UploadedFile[] }>().items[0]?.name, "the list").toBe(want);
+  }
+  /**
+   * Uploads `name` with `secret` registered before it, or while its store waits for the file-write lock — U1's order:
+   * a backup holds the lock, the store waits, the secret is registered the usual way, its rescrub ends, the backup
+   * lets go.
+   */
+  async function uploadWith(
+    t: Awaited<ReturnType<typeof withApp>>,
+    name: string,
+    secret: string,
+    when: "before the upload" | "while its store waits for the file-write lock",
+  ) {
+    if (when === "before the upload") {
+      knownSecrets.add(secret);
+      return await upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n");
+    }
+    let release!: () => void;
+    const backup = t.app.fileWrites.exclusive(() => new Promise<void>((r) => (release = r)));
+    const waiting = lockWaiters(t.app.fileWrites);
+    const answer = upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n");
+    await vi.waitFor(() => expect(lockWaiters(t.app.fileWrites)).toBe(waiting + 1), { timeout: 5000 });
+    knownSecrets.add(secret);
+    await t.app.storedRescrub!.idle();
+    release();
+    await backup;
+    return await answer;
+  }
+
+  it.each(["before the upload", "while its store waits for the file-write lock"] as const)(
+    "a known secret across the cut, registered %s: none of it is left — the whole name is masked before it is cut",
+    async (when) => {
+      const t = await withApp();
+      const secret = syntheticSecret();
+      closers.push(() => knownSecrets.remove(secret));
+      const name = acrossTheCut(secret, ".txt");
+      expect(Array.from(name)).toHaveLength(FILE_LIMITS.nameChars + 1);
+      const answer = await uploadWith(t, name, secret, when);
+      // The `가`s, the placeholder, the extension: shorter than the limit once masked — nothing is cut.
+      await expectName(t, answer, name.replace(secret, KNOWN_PLACEHOLDER));
+      // What a cut made before the mask kept: not in the log either.
+      expect.soft(JSON.stringify(t.log), "the log").not.toContain(secret.slice(0, -1));
+    },
+  );
+
+  it("the name as cut is masked again: the cut joins what it keeps to the extension into a known value — masked", async () => {
+    const t = await withApp();
+    // A value that ends in the extension. The name holds it whole but for one character before the extension — the
+    // one character the cut takes away.
+    const value = `${syntheticSecret()}.txt`;
+    knownSecrets.add(value);
+    closers.push(() => knownSecrets.remove(value));
+    const kept = value.slice(0, -".txt".length);
+    const lead = "가".repeat(FILE_LIMITS.nameChars - ".txt".length - kept.length);
+    const name = `${lead}${kept}-.txt`;
+    expect(Array.from(name)).toHaveLength(FILE_LIMITS.nameChars + 1);
+    expect(name).not.toContain(value);
+    await expectName(
+      t,
+      await upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n"),
+      lead + KNOWN_PLACEHOLDER,
+    );
+  });
+
+  it("bidi controls: every Bidi_Control character (U+061C ALM too) is dropped where the name is kept and shown", async () => {
+    const t = await withApp();
+    const name = `폴더/보고${BIDI_CONTROLS.join("")}서.txt`;
+    await expectName(t, await upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n"), "보고서.txt");
+  });
 });
