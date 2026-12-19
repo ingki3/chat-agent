@@ -16,6 +16,7 @@ import {
 } from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../src/app.js";
+import { ArtifactStore } from "../src/artifacts/store.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
@@ -31,7 +32,7 @@ import {
   MANY_PAGES,
   type CitationScenarioName,
 } from "../src/runtime/fake-citations.js";
-import { GUIDE_UNITS } from "../src/runtime/fake-guides.js";
+import { GUIDE_UNITS, guideAnswer, guideCalls, guideCommand } from "../src/runtime/fake-guides.js";
 import { FETCH_CITE_HINT } from "../src/mcp/service.js";
 import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { RunManager } from "../src/runtime/runs.js";
@@ -349,16 +350,13 @@ function expectGuide(r: Result, flagged: readonly string[], label: string) {
 }
 const G = GUIDE_UNITS;
 const FEATURES = G.features.map((t) => `- ${t}`);
-/** The case as it was written: what the run did, the link line, the features, the box and the offer. */
-const CASE_FLAGGED = [G.report, "[보고서 열기]({{url}})", ...FEATURES, `[!NOTE]\n> ${G.note}`, G.offer];
-/** As the instructions ask: what the run did and the features in a note box. */
-const BOXED_FLAGGED = [
-  `[!NOTE]\n> ${G.report}`,
-  ...FEATURES,
-  "[보고서 열기]({{url}})",
-  `[!NOTE]\n> ${G.note}`,
-  G.offer,
-];
+/**
+ * The case as it was written: what the run did and its features (① — outside a box, flagged as ever). Its link line
+ * (②), its note box (③) and its closing offer (④) are not: five, where it was eight.
+ */
+const CASE_FLAGGED = [G.report, ...FEATURES];
+/** As the instructions ask (`common@16`): what the run did and the features in a note box — nothing flagged. */
+const BOXED_FLAGGED: string[] = [];
 
 describe("citation check under the run manager (#25, FakeRuntime)", () => {
   it("the four fixture scenarios: conflict, insufficient sources, partial missing, existing-source reuse", async () => {
@@ -832,6 +830,131 @@ describe("#391 C1: the case — a report made from four cited passages, then its
     const boxed = app.conversations!.create(f.users.owner.id);
     expectGuide(await send(f.cookies.owner, boxed.id, "/guide-web boxed"), BOXED_FLAGGED, "web boxed");
   });
+
+  it("C2 through the run manager: an earlier report of this conversation, another conversation's, the store failing (e)", async () => {
+    // A web page read, then a line with only the link the test gives.
+    let link = "";
+    const script: FakeScript = (input, memory) =>
+      input.text === "/link"
+        ? [
+            { call: "web_fetch", input: { url: FIXTURE_PAGES[0]!.url } },
+            { text: `수출이 늘었어요[1].\n\n[보고서 열기](${link})` },
+          ]
+        : defaultScript(input, memory);
+    const { app, f, send } = await start(fake(script));
+    const c = app.conversations!.create(f.users.owner.id);
+    const first = await send(f.cookies.owner, c.id, "/guide-web");
+    const made = (first.parts.find((p) => p.type === "artifact_ref") as { artifactId: string }).artifactId;
+    link = artifactPath(made);
+    // (a) An earlier answer's report, of this conversation: not only this answer's own (spec 기본값 5).
+    expect(missingText(await send(f.cookies.owner, c.id, "/link"))).toEqual([]);
+    // (b) Another conversation's report: flagged.
+    const other = app.conversations!.create(f.users.owner.id);
+    expect(missingText(await send(f.cookies.owner, other.id, "/link"))).toEqual([`[보고서 열기](${link})`]);
+    // (e) The artifact store failing for it: that line flagged, the answer's one note still there (`runs.ts` never
+    // reaches its catch).
+    const real = ArtifactStore.prototype.get;
+    const spy = vi.spyOn(ArtifactStore.prototype, "get").mockImplementation(function (
+      this: ArtifactStore,
+      id,
+    ) {
+      if (id === made) throw new Error("artifact store unavailable");
+      return real.call(this, id);
+    });
+    try {
+      const r = await send(f.cookies.owner, c.id, "/link");
+      expect(r.parts.filter((p) => p.type === "citation_note")).toHaveLength(1);
+      expect(missingText(r)).toEqual([`[보고서 열기](${link})`]);
+      expect(spy).toHaveBeenCalledWith(made);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  describe("C7: the case regenerated, stopped before its offer, recovered after a restart", () => {
+    it("(a) regenerated through the real route: a new run, the same five, one note — read back as stored", async () => {
+      const { app, f, send, api } = await start(fake());
+      const c = app.conversations!.create(f.users.owner.id);
+      const first = await send(f.cookies.owner, c.id, "/guide-web");
+      expectGuide(first, CASE_FLAGGED, "first");
+      const res = await api(
+        f.cookies.owner,
+        "POST",
+        `/api/conversations/${c.id}/messages/${first.run.assistantMessageId}/regenerate`,
+      );
+      expect(res.statusCode, res.body).toBe(200);
+      const body = res.json() as { run: Run; assistant: { id: string; replaces?: string } };
+      expect(body.assistant.replaces).toBe(first.run.assistantMessageId);
+      const again = await waitRun(app, body.run.id);
+      expectGuide(again, CASE_FLAGGED, "regenerated");
+      const stored = app.conversations!.messageById(body.assistant.id)!.parts as MessagePart[];
+      expect(stored.filter((p) => p.type === "citation_note")).toEqual([again.note]);
+    });
+
+    // The case's calls and its answer up to the offer, then `rest` (a wait the test cuts short).
+    const cut =
+      (rest: FakeStep[]): FakeScript =>
+      () => {
+        const g = guideCommand("/guide-web")!;
+        return [
+          ...g.calls.map((c) => ({ call: c.tool, input: c.input })),
+          { textRefs: g.answer.slice(0, g.answer.lastIndexOf(G.offer)) },
+          ...rest,
+        ];
+      };
+    const begin = (app: App, f: Awaited<ReturnType<typeof start>>["f"]) => {
+      const c = app.conversations!.create(f.users.owner.id);
+      return app.runs!.begin({
+        conversationId: c.id,
+        userId: f.users.owner.id,
+        prepare: () => ({
+          user: app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "x" }] }),
+          assistant: app.conversations!.append(c.id, { role: "assistant", parts: [], status: "pending" }),
+        }),
+      });
+    };
+    const written = async (app: App, messageId: string) => {
+      for (let i = 0; i < 1000; i++) {
+        const parts = app.conversations!.messageById(messageId)!.parts as MessagePart[];
+        if (parts.some((p) => p.type === "text" && p.text.includes(G.note))) return;
+        await new Promise((res) => setTimeout(res, 10));
+      }
+      throw new Error("the answer up to its offer was never stored");
+    };
+    /** The stored answer: one note, and what it flags — the same rules on the text written so far. */
+    const flaggedOf = (parts: MessagePart[]) => {
+      const notes = parts.filter((p): p is CitationNotePart => p.type === "citation_note");
+      expect(notes).toHaveLength(1);
+      const text = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+      expect(text).not.toContain(G.offer);
+      return notes[0]!.missing.map((m) => text.slice(m.start, m.end));
+    };
+
+    it("(b) stopped before the offer", async () => {
+      const { app, f } = await start(fake(cut([{ delayMs: 5000 }, { text: G.offer }])));
+      const r = begin(app, f);
+      await written(app, r.assistant.id);
+      await app.runs!.interrupt(r.run.id);
+      const done = await waitRun(app, r.run.id);
+      expect(done.run.status).toBe("interrupted");
+      expect(flaggedOf(done.parts)).toEqual(CASE_FLAGGED);
+    });
+
+    it("(c) recovered after a restart", async () => {
+      const { app, db, f } = await start(fake(cut([{ delayMs: 60_000 }])));
+      const r = begin(app, f);
+      await written(app, r.assistant.id);
+      const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+      expect(manager.recover()).toBe(1);
+      const parts = app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[];
+      expect(flaggedOf(parts)).toEqual(CASE_FLAGGED);
+      // Recovering again (another restart) adds no second note.
+      expect(new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents).recover()).toBe(0);
+      expect(flaggedOf(app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[])).toEqual(
+        CASE_FLAGGED,
+      );
+    });
+  });
 });
 
 // ---- both runtimes ------------------------------------------------------------------------------------------
@@ -859,6 +982,30 @@ const codexTurn = (name: CitationScenarioName) => ({
 });
 const NAMES = Object.keys(CITATION_SCENARIOS) as CitationScenarioName[];
 
+/**
+ * #391 C1: the case's turn in each runtime — the upload read and four of its passages cited live, the report made
+ * live, and the answer with the address that `artifact_create` gave (`{{$6.url}}`, filled in as the replay plays it).
+ */
+const GUIDE = "/guide-file";
+const guideClaudeTurn = (): SDKMessage[] => [
+  sdk.init({ session: crypto.randomUUID() }),
+  ...guideCalls("file").map((c, i) => liveCall(String(i), c.tool, c.input) as unknown as SDKMessage),
+  sdk.delta(guideAnswer("file")),
+  sdk.result(),
+];
+const guideCodexTurn = () => ({
+  threadId: cx.threadId,
+  turnId: cx.turnId,
+  messages: [
+    ...guideCalls("file").map(
+      (c, i) => liveCall(String(i), c.tool, c.input) as unknown as Record<string, unknown>,
+    ),
+    cx.delta(guideAnswer("file")),
+    cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
+    cx.completed("completed"),
+  ],
+});
+
 const unwired = (a: RuntimeAdapter): RuntimeAdapter => ({
   id: a.id,
   capabilities: () => ({ ...a.capabilities(), needsConnection: false }),
@@ -875,7 +1022,11 @@ function claude(): RuntimeAdapter {
       dir: path.join(root, "conn"),
       auth: { kind: "api_key", apiKey: "sk-ant-api03-TESTKEY-" + "x".repeat(20) },
     }),
-    query: replayQuery(Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, claudeTurn(n)])), log, 1),
+    query: replayQuery(
+      { ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, claudeTurn(n)])), [GUIDE]: guideClaudeTurn() },
+      log,
+      1,
+    ),
     spawn: () => {
       throw new Error("not spawned in replay");
     },
@@ -890,9 +1041,11 @@ function codex(): RuntimeAdapter {
       dir: path.join(root, "conn"),
       auth: { kind: "api_key", apiKey: "sk-proj-TESTKEY" + "x".repeat(30) },
     }),
-    spawn: replaySpawn(Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, codexTurn(n)])), newLog(), {
-      delayMs: 1,
-    }),
+    spawn: replaySpawn(
+      { ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, codexTurn(n)])), [GUIDE]: guideCodexTurn() },
+      newLog(),
+      { delayMs: 1 },
+    ),
     bundledCatalog: async () => ({
       models: CODEX_MODELS.map((m) => ({ slug: m.id, tool_mode: "code_mode_only", base_instructions: "x" })),
     }),
@@ -949,6 +1102,39 @@ describe("the same citation scenarios in both runtimes (#25 completion criterion
             JSON.stringify(r.note, (k, v: unknown) =>
               (k === "sourceId" || k === "citationId") && v ? "<id>" : v,
             ),
+          ),
+        );
+      }
+      expect(notes.codex).toEqual(notes["claude-code"]);
+    },
+  );
+});
+
+describe("#391 C1: the case in both runtimes (수용 기준 11)", () => {
+  it(
+    "Claude Code and Codex: the upload read and cited live, the report's real address in the answer — the same note",
+    { timeout: 30_000 },
+    async () => {
+      const runtimes = new RuntimeRegistry();
+      runtimes.register(unwired(claude()));
+      runtimes.register(unwired(codex()));
+      const { app, f, send, upload } = await start(runtimes, { files: true });
+      const notes: Record<string, unknown> = {};
+      for (const rt of ["claude-code", "codex"]) {
+        const c = app.conversations!.create(f.users.owner.id);
+        const file = await upload(f.cookies.owner, c.id, "report.pdf");
+        const r = await send(f.cookies.owner, c.id, GUIDE, rt, [file.id]);
+        expect(r.run.runtime).toBe(rt);
+        // Every call answered through our MCP server: the list, the read, four citations and the report.
+        expect(
+          r.parts.flatMap((p) => (p.type === "tool_result" ? [p.isError ?? false] : [])),
+          rt,
+        ).toEqual(Array.from({ length: 7 }, () => false));
+        expectGuide(r, CASE_FLAGGED, rt);
+        // The upload's and the rows' ids differ per run; everything else is the same in both runtimes.
+        notes[rt] = JSON.parse(
+          JSON.stringify(r.note, (k, v: unknown) =>
+            (k === "fileId" || k === "fileRevision" || k === "citationId") && v ? "<id>" : v,
           ),
         );
       }

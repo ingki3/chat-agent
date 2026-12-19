@@ -19,7 +19,7 @@ import { CITE_TOOL } from "@agentlee/mcp-tools/web";
 import { FILE_CITE_TOOL } from "@agentlee/mcp-tools/files";
 import { z } from "zod";
 import { UserStore } from "../src/auth/users.js";
-import { citationNote, type CitationCarry } from "../src/citations/checker.js";
+import { citationNote, type CitationCarry, type OwnArtifact } from "../src/citations/checker.js";
 import { CitationStore, CiteRefused, snippetKey } from "../src/citations/store.js";
 import { findSnippet, normalizeSnippet, normalizeWithMap, verifyStats } from "../src/citations/verify.js";
 import { ConversationStore } from "../src/conversations/store.js";
@@ -2416,19 +2416,27 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
     { type: "tool_call", id, name: "mcp__agentlee__file_read", input: { fileId: "f1" } },
     { type: "tool_result", callId: id, output: {}, isError: false },
   ];
-  /** The flagged units of an answer's parts. */
-  const flaggedIn = (parts: MessagePart[]) => {
+  /** Whose an artifact is, as the run manager asks the artifact store: only `own-artifact` is this conversation's. */
+  const ours: OwnArtifact = (id) => id === "own-artifact";
+  /** The flagged units of an answer's parts (`null`: asked without a lookup). */
+  const flaggedIn = (parts: MessagePart[], own: OwnArtifact | null = ours) => {
     const t = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
-    return citationNote(crypto.randomUUID(), parts, f.cites)!.missing.map((r) => t.slice(r.start, r.end));
+    const note = citationNote(crypto.randomUUID(), parts, f.cites, undefined, own ?? undefined);
+    expect(note).toBeDefined();
+    return note!.missing.map((r) => t.slice(r.start, r.end));
   };
   /** A cited fact, then `rest`, after one read. */
   const FACT = "반도체 수출이 늘었어요[1].";
-  const flagged = (rest: string) => flaggedIn([...read("r"), ...text(`${FACT}\n\n${rest}`)]);
+  const flagged = (rest: string, own?: OwnArtifact | null) =>
+    flaggedIn([...read("r"), ...text(`${FACT}\n\n${rest}`)], own);
   const OWN = "/a/own-artifact";
   const OTHER = "/a/other-artifact";
 
   it("C2 ② a line with only a link — this conversation's artifact, another's, an outside address, words beside it", () => {
-    expect(flagged(`[보고서 열기](${OWN})`)).toEqual([`[보고서 열기](${OWN})`]);
+    // (a) The artifact of this conversation, at its own address: a guide.
+    expect(flagged(`[보고서 열기](${OWN})`)).toEqual([]);
+    expect(flagged(`[보고서 열기](${OWN})\n\n> [!NOTE]\n> 보고서는 목록에서도 열 수 있어요.`)).toEqual([]);
+    // (b) another conversation's, (c) an outside address, (d) words beside the link.
     expect(flagged(`[보고서 열기](${OTHER})`)).toEqual([`[보고서 열기](${OTHER})`]);
     expect(flagged("[원문 보기](https://example.com/report)")).toEqual([
       "[원문 보기](https://example.com/report)",
@@ -2436,7 +2444,23 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
     expect(flagged(`보고서를 만들었어요. [보고서 열기](${OWN})`)).toEqual([
       `보고서를 만들었어요. [보고서 열기](${OWN})`,
     ]);
-    // (f) a tool call that cuts a paragraph joins the link to a fact: one unit, either way round.
+    // Not exactly the artifact's own address, or not a paragraph of its own (a list item, emphasis): flagged (D3).
+    for (const t of [
+      `[보고서 열기](${OWN}/v/1/raw)`,
+      `[보고서 열기](${OWN}?v=1)`,
+      `[보고서 열기](https://agentlee.example${OWN})`,
+      `- [보고서 열기](${OWN})`,
+      `*[보고서 열기](${OWN})*`,
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // (e) Not known whose it is — no lookup, or a lookup that fails: flagged; the note is still there, the rest as ever.
+    const failing: OwnArtifact = () => {
+      throw new Error("artifact store unavailable");
+    };
+    const both = `[보고서 열기](${OWN})\n\n신청은 금요일에 마감돼요.`;
+    expect(flagged(both, failing)).toEqual([`[보고서 열기](${OWN})`, "신청은 금요일에 마감돼요."]);
+    expect(flagged(both, null)).toEqual([`[보고서 열기](${OWN})`, "신청은 금요일에 마감돼요."]);
+    // (f) a tool call that cuts a paragraph joins the link to a fact: one unit, either way round — flagged.
     const forward = [
       ...read("r"),
       ...text(`${FACT}\n\n[보고서 열기](${OWN})`),
@@ -2458,26 +2482,32 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
       [`> [!${type}]`, ...lines.map((l) => `> ${l}`)].join("\n");
     const own = (type: string, ...lines: string[]) => box(type, ...lines).slice(2);
     const GUIDE = "보고서는 이 대화의 아티팩트 목록에서도 다시 열 수 있어요.";
-    for (const type of ["NOTE", "TIP"]) expect(flagged(box(type, GUIDE)), type).toEqual([own(type, GUIDE)]);
+    // (a)·(b) a note or a tip, short, no digit: a guide.
+    for (const type of ["NOTE", "TIP", "note"]) expect(flagged(box(type, GUIDE)), type).toEqual([]);
+    expect(flagged(`> [!TIP]\n>\n> ${GUIDE}`)).toEqual([]);
     // (c) a digit, ASCII or full-width.
     for (const t of ["보고서는 3쪽이에요.", "보고서는 ３쪽이에요."])
       expect(flagged(box("NOTE", t)), t).toEqual([own("NOTE", t)]);
     // (d) the other kinds.
     for (const type of ["IMPORTANT", "WARNING", "CAUTION"])
       expect(flagged(box(type, GUIDE)), type).toEqual([own(type, GUIDE)]);
-    // (e) 161 characters of its sentences; (h) exactly 160, on two lines each with its `> `.
+    // (e) 161 characters of its sentences: flagged; (h) exactly 160, on two lines each with its `> `: not.
     const l1 = "안내".repeat(40);
-    for (const l2 of ["문장".repeat(39) + "요.", "문장".repeat(39) + "이요."])
-      expect(flagged(box("NOTE", l1, l2)), String(l1.length + l2.length)).toEqual([own("NOTE", l1, l2)]);
-    // (f) a short fact without a digit.
-    expect(flagged(box("NOTE", "신청은 금요일에 마감돼요."))).toEqual([
-      own("NOTE", "신청은 금요일에 마감돼요."),
-    ]);
-    // (g) two list items.
-    expect(flagged(box("NOTE", "- 표와 그래프를 넣었어요", "- 인쇄하기 좋게 꾸몄어요"))).toEqual([
-      "- 표와 그래프를 넣었어요",
-      "- 인쇄하기 좋게 꾸몄어요",
-    ]);
+    const l160 = "문장".repeat(39) + "요.";
+    const l161 = "문장".repeat(39) + "이요.";
+    expect(l1.length + l160.length).toBe(160);
+    expect(flagged(box("NOTE", l1, l160))).toEqual([]);
+    expect(flagged(box("NOTE", l1, l161))).toEqual([own("NOTE", l1, l161)]);
+    // (f) a short fact without a digit: not flagged — the accepted residual risk (Q2 (a)), fixed here as it is.
+    expect(flagged(box("NOTE", "신청은 금요일에 마감돼요."))).toEqual([]);
+    // (g) two list items, each counted without its marker; an ordered item too.
+    expect(flagged(box("NOTE", "- 표와 그래프를 넣었어요", "- 인쇄하기 좋게 꾸몄어요"))).toEqual([]);
+    expect(flagged(box("TIP", "1. 표와 그래프를 넣었어요"))).toEqual([]);
+    const longItem = `- ${"항목".repeat(80)}이에요`;
+    expect(flagged(box("NOTE", longItem))).toEqual([longItem]);
+    // A list item's later line beginning with `2.` is its words, not a marker: the digit flags it.
+    const wrapped = "- 표와 그래프를 넣었어요\n>   2. 장에 있어요";
+    expect(flagged(box("NOTE", wrapped))).toEqual([wrapped]);
     // (i) nested: a note around a warning, a warning around a note, a note around a tip, a note around a plain quote.
     const nested = (outer: string, inner: string | null, t: string) =>
       [`> [!${outer}]`, ...(inner ? [`> > [!${inner}]`] : []), `> > ${t}`].join("\n");
@@ -2487,9 +2517,7 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
     expect(flagged(nested("WARNING", "NOTE", "보고서를 만들었어요."))).toEqual([
       "[!NOTE]\n> > 보고서를 만들었어요.",
     ]);
-    expect(flagged(nested("NOTE", "TIP", "보고서를 만들었어요."))).toEqual([
-      "[!TIP]\n> > 보고서를 만들었어요.",
-    ]);
+    expect(flagged(nested("NOTE", "TIP", "보고서를 만들었어요."))).toEqual([]);
     expect(flagged(nested("NOTE", null, "그냥 인용 안의 안내예요."))).toEqual(["그냥 인용 안의 안내예요."]);
     // (j) a table and a drawn card in a note box: the table and visual rule — no figure, no marker — comes first.
     const table = "| 항목 | 내용 |\n> |---|---|\n> | 표 | 그래프 |";
@@ -2499,20 +2527,24 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
   });
 
   it("C4 ④ a closing offer — the new ending, `PDF나 Word`, not at the end, digits, a fact beside it, joined clauses", () => {
+    // (a)·(b) at the end: an offer.
     for (const t of [
       "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
       "PDF나 Word로도 뽑아 드릴 수 있습니다.",
       "요약본으로도 만들어 드릴 수 있어요.",
     ])
-      expect(flagged(t), t).toEqual([t]);
+      expect(flagged(t), t).toEqual([]);
     // (c) not the end: a cited fact after it.
     expect(flagged("PDF나 Word 파일로도 뽑아 드릴 수 있어요.\n\n이 수치는 확정치예요[1].")).toEqual([
       "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
     ]);
-    // (d) a digit, ASCII or full-width (an offer the old rule took for one too).
-    for (const t of ["3쪽짜리로 줄여 드릴 수 있어요.", "３쪽짜리로 줄여 드릴 수 있어요."])
+    // (d) a digit, ASCII or full-width — the old rule's offer with a full-width digit too (정정 ④).
+    for (const t of [
+      "3쪽짜리로 줄여 드릴 수 있어요.",
+      "３쪽짜리로 줄여 드릴 수 있어요.",
+      "원하시면 ３쪽으로 줄여 드릴게요.",
+    ])
       expect(flagged(t), t).toEqual([t]);
-    expect(flagged("원하시면 ３쪽으로 줄여 드릴게요.")).toEqual([]);
     // (e) an offer as before.
     expect(flagged("원하시면 PDF로도 뽑아 드릴게요.")).toEqual([]);
     // (f) a fact beside it; (g) clauses joined by -나 / -으나; (h) `나` after a Korean word.

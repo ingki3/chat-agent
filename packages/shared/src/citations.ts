@@ -1,4 +1,4 @@
-import type { Nodes, Parents, RootContent } from "mdast";
+import type { Nodes, Paragraph, Parents, RootContent } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { mathFromMarkdown } from "mdast-util-math";
@@ -17,7 +17,7 @@ import {
   type Piece,
   type ShownMarker,
 } from "./visible.js";
-import { calloutMarkerLength, calloutType } from "./visual/callout.js";
+import { calloutMarkerLength, calloutType, type CalloutType } from "./visual/callout.js";
 import { figureNumber } from "./web-images.js";
 import {
   fenceClosed,
@@ -222,6 +222,17 @@ export type CitationUnit = TextRange & {
   shown?: string;
   /** A callout's first paragraph (R6): the characters of its marker line (`[!NOTE]`), not shown, at its start. */
   lead?: number;
+  /**
+   * A paragraph whose only shown content is one link (#391 ②, a link line): its address as the parser reads it. Never
+   * on a list item, a callout's first paragraph or a paragraph a tool call cut and joined to another.
+   */
+  link?: string;
+  /**
+   * A paragraph or list item in a `[!NOTE]` or `[!TIP]` box (#391 ③): the innermost box's type, only while every quote
+   * around it is one of these two callouts — a plain quote or any other kind around it, and it is not in a box here.
+   * Never on a table, raw HTML or a drawn chart or card.
+   */
+  callout?: "note" | "tip";
   footnote?: true;
   inline?: true;
   before?: TextRange;
@@ -361,6 +372,21 @@ const endOf = (n: Nodes) => n.position?.end.offset;
  */
 type Unit = CitationUnit & { para?: true; item?: true; leadIn?: true; note?: string; prev?: TextRange };
 
+/**
+ * The quotes around a unit (#391 ③): `note` or `tip` while every one is a callout of these two (the innermost's type),
+ * `null` once any is not (a plain quote, another kind), undefined outside every quote.
+ */
+type Box = "note" | "tip" | null | undefined;
+const inBox = (box: Box, type: CalloutType | null): Box =>
+  box !== null && (type === "note" || type === "tip") ? type : null;
+
+/** The address of a paragraph whose only shown content is one link — whitespace aside (#391 ②). */
+function onlyLink(p: Paragraph): string | undefined {
+  const shown = p.children.filter((c) => !(c.type === "text" && !c.value.trim()));
+  const one = shown[0];
+  return shown.length === 1 && one?.type === "link" ? one.url : undefined;
+}
+
 /** A fenced block the screen draws as a chart or card (#265): closed, a visual language, a valid spec. */
 function drawnVisual(block: string, n: Nodes & { type: "code" }): { lang: VisualLang; shown: string } | null {
   const s = startOf(n);
@@ -402,6 +428,8 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
       leadIn?: boolean;
       visual?: { lang: VisualLang; shown: string };
       lead?: number;
+      link?: string | undefined;
+      callout?: "note" | "tip" | undefined;
     } = {},
   ) => {
     if (start === undefined || end === undefined || end <= start) return;
@@ -416,27 +444,43 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
       ...(o.leadIn ? { leadIn: true as const } : {}),
       ...(o.visual ? { visual: o.visual.lang, ...(o.visual.shown ? { shown: o.visual.shown } : {}) } : {}),
       ...(o.lead ? { lead: o.lead } : {}),
+      ...(o.link !== undefined ? { link: o.link } : {}),
+      ...(o.callout ? { callout: o.callout } : {}),
     });
   };
   const paragraph = (
     start: number | undefined,
     end: number | undefined,
-    o: { para?: boolean; note?: string | undefined; item?: boolean; lead?: number },
+    o: {
+      para?: boolean;
+      note?: string | undefined;
+      item?: boolean;
+      lead?: number;
+      link?: string | undefined;
+      box?: Box;
+    },
   ) => {
     if (start === undefined || end === undefined) return;
+    // A link line's address and a box's type go on body units only (#391).
+    const { link, box, ...rest } = o;
     const t = block.slice(start + (o.lead ?? 0), end).trim();
-    if (!/[\r\n]/.test(t) && BOLD_LINE.test(t)) return add("heading", start, end, o);
-    if (isDisclaimer(t)) return add("disclaimer", start, end, o);
+    if (!/[\r\n]/.test(t) && BOLD_LINE.test(t)) return add("heading", start, end, rest);
+    if (isDisclaimer(t)) return add("disclaimer", start, end, rest);
     const leadIn = LEAD_IN.test(t) && !/[\r\n]/.test(t) && t.length <= 120;
-    add("body", start, end, { ...o, leadIn });
+    add("body", start, end, { ...rest, leadIn, link, callout: box ?? undefined });
   };
-  const blocks = (parent: Parents, note: string | undefined) => {
+  const blocks = (parent: Parents, note: string | undefined, box: Box) => {
     const kids = parent.children as RootContent[];
     kids.forEach((n) => {
       const o = { note };
       switch (n.type) {
         case "paragraph":
-          return paragraph(startOf(n), endOf(n), { ...o, para: parent.type === "root" });
+          return paragraph(startOf(n), endOf(n), {
+            ...o,
+            para: parent.type === "root",
+            link: onlyLink(n),
+            box,
+          });
         case "heading":
           return add("heading", startOf(n), endOf(n), o);
         case "thematicBreak":
@@ -456,9 +500,9 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
             const [first, ...rest] = item.children;
             if (first?.type === "paragraph") {
               // The item's own text: from its marker, so the screen's list item starts inside it.
-              paragraph(startOf(item), endOf(first), { ...o, item: true });
-              blocks({ ...item, children: rest } as Parents, note);
-            } else blocks(item, note);
+              paragraph(startOf(item), endOf(first), { ...o, item: true, box });
+              blocks({ ...item, children: rest } as Parents, note, box);
+            } else blocks(item, note, box);
           }
           return;
         case "blockquote": {
@@ -467,23 +511,21 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
           const at = startOf(n);
           const first = n.children[0];
           // The marker must be text: with a `[!NOTE]: …` definition it is a link, and no callout (#265 review).
-          if (
-            visual &&
-            at !== undefined &&
-            calloutType(block.slice(at)) &&
-            first?.type === "paragraph" &&
-            first.children[0]?.type === "text"
-          ) {
-            const markEnd = at + calloutMarkerLength(block.slice(at));
+          const type = visual && at !== undefined ? calloutType(block.slice(at)) : null;
+          if (type && first?.type === "paragraph" && first.children[0]?.type === "text") {
+            const markEnd = at! + calloutMarkerLength(block.slice(at));
             const ps = startOf(first);
             const pe = endOf(first);
+            // What is inside: in a note or tip box while every quote around is one (#391 ③).
+            const inner = inBox(box, type);
             if (ps !== undefined && pe !== undefined) {
               if (pe <= markEnd || !block.slice(markEnd, pe).trim()) add("heading", ps, pe, o);
-              else paragraph(ps, pe, { ...o, para: false, lead: markEnd - ps });
-              return blocks({ ...n, children: n.children.slice(1) } as Parents, note);
+              else paragraph(ps, pe, { ...o, para: false, lead: markEnd - ps, box: inner });
+              return blocks({ ...n, children: n.children.slice(1) } as Parents, note, inner);
             }
           }
-          return blocks(n, note);
+          // A plain quote (or a callout drawn as one): nothing in it is in a box.
+          return blocks(n, note, null);
         }
         case "footnoteDefinition":
           return; // checked below, once, if the screen shows it — never where it is written
@@ -493,9 +535,9 @@ function blockUnits(block: string, base: number, visual = true, pieces?: Piece[]
       }
     });
   };
-  blocks(tree, undefined);
+  blocks(tree, undefined, undefined);
   // The footnotes the screen shows (at the end of the answer, each one apart from the rest).
-  for (const { id, def } of shown) blocks(def, id);
+  for (const { id, def } of shown) blocks(def, id, undefined);
   return out;
 }
 
@@ -533,7 +575,9 @@ export function figureMarkers(text: string): number[] {
  * - a table is one `body` unit (`table: true`), whatever its rows look like;
  * - raw HTML (shown as text) is `body`; headings are `heading`, rules `rule`, code blocks (fenced or indented) and
  *   math blocks `code`; quotes are looked into; footnotes only when referred to (`footnote: true`); link
- *   definitions are nothing.
+ *   definitions are nothing;
+ * - #391: a paragraph whose only shown content is one link carries its address (`link`), a paragraph or list item of
+ *   a `[!NOTE]` or `[!TIP]` box its type (`callout`) — what the server's check reads, never the units themselves.
  */
 export function citationUnits(
   text: string,
@@ -584,6 +628,8 @@ export function citationUnits(
       const lead = first.kind === "lead_in" && !/[\r\n]/.test(joined) && joined.length <= 120;
       prev.end = first.end;
       prev.kind = lead ? "lead_in" : "body";
+      // Joined to the words of another part, a link line is no longer only its link (#391 C2 (f)).
+      delete prev.link;
       units.splice(units.indexOf(first), 1);
     }
     out.push(...units);
@@ -601,6 +647,8 @@ export function citationUnits(
     ...(u.visual ? { visual: u.visual } : {}),
     ...(u.shown ? { shown: u.shown } : {}),
     ...(u.lead ? { lead: u.lead } : {}),
+    ...(u.link !== undefined ? { link: u.link } : {}),
+    ...(u.callout ? { callout: u.callout } : {}),
   }));
 }
 
@@ -1054,10 +1102,31 @@ function lastSentence(text: string, u: TextRange): TextRange {
 }
 
 /**
+ * A unit of a `[!NOTE]` or `[!TIP]` box that guides rather than states (#391 ③, spec 정정 ②·④): at most 160 characters
+ * of its sentences — not counting the quote marks (`>`), the box's marker, the item's own list marker and each line's
+ * leading and trailing spaces — and no decimal digit of any script (`\p{Nd}`, full-width too). Accepted residual risk
+ * (Q2 (a)): a short fact with no figure written in such a box is not flagged either — the kind of a progress note's.
+ */
+export function isBoxGuide(t: string): boolean {
+  const chars = t
+    .split(/\r\n|\r|\n/u)
+    .map((line, i) => {
+      const quoted = line.replace(/^[\s>]+/u, "");
+      // Only the first line can begin with the item's marker: a later line beginning with `2.` is its words.
+      const item = i === 0 ? LIST_MARKER.exec(quoted) : null;
+      return (item ? quoted.slice(item[0].length) : quoted).trim();
+    })
+    .join("");
+  return chars.length <= 160 && !/\p{Nd}/u.test(chars);
+}
+
+/**
  * Body units that contain no marker: what the note marks as missing a citation. Not flagged (#202):
  * - a table — one unit — with a marker in it, in its caption (a short `출처: …` line right after it) or in the
  *   sentence right before it (the lead-in, a heading, the last sentence of the paragraph before);
- * - a paragraph of the assistant's opinion that says so in every sentence (`isFramedOpinion`).
+ * - a paragraph of the assistant's opinion that says so in every sentence (`isFramedOpinion`);
+ * - a paragraph or list item of a `[!NOTE]` or `[!TIP]` box, short and with no figure (`isBoxGuide`, #391 ③) — a
+ *   table, a drawn chart or card in such a box keeps its own rule first.
  */
 export function uncitedUnits(
   text: string,
@@ -1097,6 +1166,7 @@ export function uncitedUnits(
       if (u.kind !== "body" || cited(u)) return false;
       const t = words({ start: u.start + (u.lead ?? 0), end: u.end });
       if (u.table) return !tableCited(u);
+      if (u.callout && isBoxGuide(t)) return false;
       return !isFramedOpinion(t);
     })
     .map(({ start, end }) => ({ start, end }));

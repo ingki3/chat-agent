@@ -1039,12 +1039,19 @@ export class RunManager {
     }
     if (!parts.some((p) => p.type === "citation_note")) {
       try {
-        const note = citationNote(row.id, parts, this.citations, {
-          conversationId: row.conversationId,
-          userId: row.userId,
-          previous: () => this.previousCitations(row),
-          ...(this.opts.fileRecheck ? { recheckFile: this.opts.fileRecheck } : {}),
-        });
+        const note = citationNote(
+          row.id,
+          parts,
+          this.citations,
+          {
+            conversationId: row.conversationId,
+            userId: row.userId,
+            previous: () => this.previousCitations(row),
+            ...(this.opts.fileRecheck ? { recheckFile: this.opts.fileRecheck } : {}),
+          },
+          // #391 ②: a line with only the link to an artifact of this conversation — whose it is, by our own rows.
+          (id) => this.artifacts.get(id)?.conversationId === row.conversationId,
+        );
         if (note) this.pushNote(row, parts, note);
       } catch {
         // no note rather than no reply

@@ -9,6 +9,7 @@ import {
 } from "@agentlee/mcp-tools/web";
 import { FILE_CITE_TOOL, FILE_LIST_TOOL, FILE_READ_TOOL, FILE_SEARCH_TOOL } from "@agentlee/mcp-tools/files";
 import {
+  artifactPath,
   boundText,
   CITATION_LIMITS,
   FileLocator,
@@ -46,8 +47,9 @@ import type { CitationStore } from "./store.js";
  * - every `[n]` of the answer, with the status the server gave that citation when the model registered it —
  *   a marker no `cite` produced is `unknown_source`;
  * - the body paragraphs without any marker (headings, list lead-ins, disclaimers excluded; a table is one unit, and
- *   progress notes, closing offers and opinions said so are not flagged — #202, `missingUnits`) — marked in the
- *   answer on the screen, with one line "출처 표시 없는 문단 N개".
+ *   progress notes, closing offers and opinions said so are not flagged — #202, `missingUnits`; nor a line with only
+ *   the link to an artifact of this conversation, a short note or tip box — #391) — counted in one line
+ *   "출처 표시 없는 문단 N개" under the answer, which marks them in its text when pressed.
  * The note is the server's, after the runtime's text. It is built from the server's own citation rows, not from
  * the tool results a runtime reports.
  */
@@ -113,9 +115,13 @@ export function firstToolAt(parts: readonly MessagePart[]): number {
   return toolCallsAt(parts)[0] ?? Number.POSITIVE_INFINITY;
 }
 
-/** A clause joined to another ("…니", "…서", "…고", "…지만", "…는데", "since", "and" …). */
+/**
+ * A clause joined to another ("…니", "…서", "…고", "…지만", "…는데", "since", "and" …). `나` after a Korean word joins
+ * clauses ("마감됐으나", "가능하나") and cannot be told by its letters from one joining two nouns ("표나 그래프") — read as
+ * a clause; right after a word of Latin letters it joins two nouns (`PDF나 Word`, #391 D3): no clause.
+ */
 const CONNECTIVE =
-  /(?:니까?|서|고|지만|는데|은데|던데|으며|며|면서|므로|라|나|만)[,]?\s|[,;:]|\b(?:and|because|since|so|but|as)\b/iu;
+  /(?:니까?|서|고|지만|는데|은데|던데|으며|며|면서|므로|라|(?<![A-Za-z])나|만)[,]?\s|[,;:]|\b(?:and|because|since|so|but|as)\b/iu;
 
 /** A complement clause that carries a fact ("양산이 확정됐음을 알려드리겠습니다", "…다는", "…라는"). */
 const COMPLEMENT = /(?:음을|함을|임을|다는|라는|냐는|다고|라고)\s/u;
@@ -168,21 +174,25 @@ export function progressNoteEnds(parts: readonly MessagePart[]): number[] {
   return out;
 }
 
-/** A closing offer or question (#202): "원하시면 노선별로 비교해 드릴게요.", "어느 노선이 더 궁금하세요?" */
+/**
+ * A closing offer or question (#202): "원하시면 노선별로 비교해 드릴게요.", "어느 노선이 더 궁금하세요?", "PDF나 Word 파일로도
+ * 뽑아 드릴 수 있어요." (#391 ④).
+ */
 const OFFER_END =
-  /(?:드릴까요|할까요|볼까요|드릴게요|드리겠습니다|해\s*드릴게요|말씀해\s*주세요|말씀해주세요|알려\s*주세요|알려주세요|물어보세요|물어봐\s*주세요|궁금하세요|궁금하신가요|원하세요|원하시나요|필요하세요|필요하신가요|있으세요|있으신가요|괜찮으세요|어떠세요|어떨까요)[.!?？…~]*$/u;
+  /(?:드릴까요|할까요|볼까요|드릴게요|드리겠습니다|드릴\s*수\s*있어요|드릴\s*수\s*있습니다|해\s*드릴게요|말씀해\s*주세요|말씀해주세요|알려\s*주세요|알려주세요|물어보세요|물어봐\s*주세요|궁금하세요|궁금하신가요|원하세요|원하시나요|필요하세요|필요하신가요|있으세요|있으신가요|괜찮으세요|어떠세요|어떨까요)[.!?？…~]*$/u;
 /** The conditional an offer starts with ("원하시면", "필요하시면", "더 궁금한 점이 있으면"). */
 const OFFER_IF =
   /^(?:혹시\s*)?(?:더\s*)?(?:원하시면|필요하시면|궁금하시면|괜찮으시면|말씀해\s*주시면|알려\s*주시면|궁금한\s*점이\s*있으면|필요한\s*게\s*있으면)\s*,?\s*/u;
 
 /**
- * A closing offer or question after the last tool call (#202): short, no figure, every sentence an offer or a question
- * to the user — nothing stated in it (no joined clause, no "…다는").
+ * A closing offer or question after the last tool call (#202): short, no figure — no decimal digit of any script
+ * (`\p{Nd}`, full-width `３` too — #391 정정 ④) — every sentence an offer or a question to the user, nothing stated in
+ * it (no joined clause, no "…다는").
  */
 export function isClosingOffer(text: string, u: TextRange, lastToolAt: number): boolean {
   if (u.start < lastToolAt) return false;
   const t = text.slice(u.start, u.end).trim();
-  if (t.length > 200 || /\d/.test(t)) return false;
+  if (t.length > 200 || /\p{Nd}/u.test(t)) return false;
   // Sentences cut with or without a space: "마감되었습니다.더 볼까요?" is a statement and a question (review 1차).
   const sentences = unitSentences(t);
   return (
@@ -195,9 +205,28 @@ export function isClosingOffer(text: string, u: TextRange, lastToolAt: number): 
   );
 }
 
+/** The artifact an in-app address names when it is exactly that artifact's `artifactPath` (`/a/<id>`), or undefined. */
+function artifactOfPath(url: string): string | undefined {
+  const m = /^\/a\/([^/?#]+)$/.exec(url);
+  if (!m) return undefined;
+  try {
+    const id = decodeURIComponent(m[1]!);
+    return artifactPath(id) === url ? id : undefined;
+  } catch {
+    return undefined; // a malformed escape names nothing
+  }
+}
+
+/**
+ * Whether an artifact is this conversation's (#391 ②) — the server's own artifact rows, never the answer's words.
+ * May throw (a store that fails): the line it was asked for is then flagged, as when it is not given.
+ */
+export type OwnArtifact = (artifactId: string) => boolean;
+
 /**
  * The paragraphs the note flags (#25, #202): body units without a marker (`uncitedUnits` — tables as one unit,
- * opinions said so excluded), less progress notes and, at the end of the answer, closing offers and questions.
+ * opinions said so and short note or tip boxes excluded), less progress notes, lines with only the link to an
+ * artifact of this conversation (#391 ②) and, at the end of the answer, closing offers and questions.
  */
 export function missingUnits(
   text: string,
@@ -205,6 +234,7 @@ export function missingUnits(
   units: readonly CitationUnit[] = citationUnits(text, textPartStarts(parts), shownBetweenParts(parts)),
   // The markers part by part, as the screen draws its chips (#265 review 11).
   markers: readonly CitationMarker[] = citationMarkers(text, units, textPartStarts(parts)),
+  ownArtifact?: OwnArtifact,
 ): TextRange[] {
   const starts = textPartStarts(parts);
   // Every judgement on the words below reads them as the parser does — a U+FEFF it skips as a byte order mark at a
@@ -222,12 +252,25 @@ export function missingUnits(
     const n = figureNumber(t);
     return n !== undefined && figures.has(n);
   };
+  // #391 ②: a line with only the link to an artifact of this conversation guides to it and states nothing — its
+  // address exactly the artifact's `/a/<id>`, whose it is by the server's own rows. Asked for such lines only; unsure
+  // (no lookup, or one that fails) is flagged (spec 기본값 11), and a failure never costs the answer its note.
+  const ownLink = (u: CitationUnit) => {
+    const id = u.link === undefined || !ownArtifact ? undefined : artifactOfPath(u.link);
+    if (id === undefined) return false;
+    try {
+      return ownArtifact!(id) === true;
+    } catch {
+      return false;
+    }
+  };
   const uncited = units.filter(
     (u) =>
       !u.inline &&
       flagged.has(`${u.start}:${u.end}`) &&
       !isProgressNote(read.text, span(u), ends) &&
-      !isFigure(read.text.slice(at(u.start), at(u.end))),
+      !isFigure(read.text.slice(at(u.start), at(u.end))) &&
+      !ownLink(u),
   );
   const onlyFigures = (t: string) =>
     !t
@@ -347,12 +390,16 @@ export type CitationCarry = {
     | undefined;
 };
 
-/** The note for one run's answer, or undefined when the check does not apply (or there is nothing to say). */
+/**
+ * The note for one run's answer, or undefined when the check does not apply (or there is nothing to say).
+ * `ownArtifact` (#391 ②): whose an artifact a link line names is — without it every link line is flagged.
+ */
 export function citationNote(
   runId: string,
   parts: readonly MessagePart[],
   store: Pick<CitationStore, "forRun"> & Partial<Pick<CitationStore, "recheck" | "rowFor">>,
   carry?: CitationCarry,
+  ownArtifact?: OwnArtifact,
 ): CitationNotePart | undefined {
   const rows = store.forRun(runId);
   const kinds = usedSourceKinds(parts);
@@ -490,7 +537,7 @@ export function citationNote(
   const missing =
     used || carriedAny
       ? // The markers this branch found (review 6차): a carried answer's `[n]` that is no marker covers nothing.
-        missingUnits(text, parts, units, allMarkers).slice(0, CITATION_LIMITS.missing)
+        missingUnits(text, parts, units, allMarkers, ownArtifact).slice(0, CITATION_LIMITS.missing)
       : [];
   return {
     type: "citation_note",
