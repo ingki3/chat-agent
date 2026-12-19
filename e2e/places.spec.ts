@@ -373,26 +373,26 @@ test("C4 (d)(f): the app's 10 s — still waiting at 9.999 s, the note at 10 s; 
   page,
   baseURL,
 }) => {
-  // The app's own clock, under the test's control (#362 round 1): flowing as usual until the frame is made, then
-  // stepped to the boundary.
+  // The app's own clock under the test's control (#362 round 1). It flows as usual while the answer comes; it is
+  // paused before the map's box is first on screen, so the map's timer is set at a known instant — then stepped.
   await page.clock.install();
   await page.addInitScript(() => {
     if (location.pathname.startsWith("/map-frame")) return;
-    const w = window as unknown as { __mapMessages: string[]; __timer: { at: number; ms: number } | null };
+    const w = window as unknown as { __mapMessages: string[]; __timers: { at: number; ms: number }[] };
     w.__mapMessages = [];
-    w.__timer = null;
+    w.__timers = [];
     // Every map message the app's window gets (the app's own listener decides what it takes).
     addEventListener("message", (e) => {
       const type = (e.data as { type?: unknown } | null)?.type;
       if (typeof type === "string" && type.startsWith("agentlee:map-")) w.__mapMessages.push(type);
     });
-    // When the frame appears, the app's next timer is its 10 s: note when it is set and for how long.
+    // From when the frame appears: every timer of a second or more the page sets, when and for how long.
     const seen = new MutationObserver(() => {
       if (!document.querySelector('[data-testid="place-map-frame"]')) return;
       seen.disconnect();
       const set = window.setTimeout;
       window.setTimeout = ((fn: TimerHandler, ms?: number, ...rest: unknown[]) => {
-        if (w.__timer === null && (ms ?? 0) >= 1_000) w.__timer = { at: Date.now(), ms: ms ?? 0 };
+        if ((ms ?? 0) >= 1_000) w.__timers.push({ at: Date.now(), ms: ms ?? 0 });
         return set(fn, ms, ...rest);
       }) as typeof window.setTimeout;
     });
@@ -400,23 +400,30 @@ test("C4 (d)(f): the app's 10 s — still waiting at 9.999 s, the note at 10 s; 
   });
   let release: () => void = () => {};
   const held = new Promise<void>((r) => (release = r));
+  const id = await openNew(page, baseURL!);
+  await answer(page, "/places 서울역 근처 카페");
+  // A long answer after it: opened again, the list is far above the end — its map not made yet.
+  await answer(page, "/burst 900");
   await page.route(`**${SDK_PATH}*`, async (route) => {
     const res = await route.fetch();
     await held;
     await route.fulfill({ response: res }).catch(() => {});
   });
-  await openNew(page, baseURL!);
-  await answer(page, "/places 서울역 근처 카페");
+  await page.goto(`/c/${id}`);
   const list = page.getByTestId("place-list");
+  await expect(list).toHaveCount(1);
+  await expect(list).not.toBeInViewport();
+  await expect(list.getByTestId("place-map-frame")).toHaveCount(0);
+  const paused = (await page.evaluate(() => Date.now())) + 100;
+  await page.clock.pauseAt(paused);
   await showMapBox(page);
   await expect(list.getByTestId("place-map-frame")).toHaveCount(1);
-  const timer = await page.evaluate(
-    () => (window as unknown as { __timer: { at: number; ms: number } | null }).__timer,
+  // (d) The map's timer, set at the paused instant: the spec's 10,000 ms — nothing at 9.999 s, the note at 10 s.
+  const timers = await page.evaluate(
+    () => (window as unknown as { __timers: { at: number; ms: number }[] }).__timers,
   );
-  expect(timer).not.toBeNull();
-  // (d) The spec's 10 s exactly: nothing at 9.999 s, the note at 10 s.
-  expect(timer!.ms).toBe(10_000);
-  await page.clock.pauseAt(timer!.at + 9_999);
+  expect(timers, JSON.stringify(timers)).toContainEqual({ at: paused, ms: 10_000 });
+  await page.clock.runFor(9_999);
   await expect(list.getByTestId("place-map-frame")).toHaveCount(1);
   await expect(list.getByTestId("place-map-failed")).toHaveCount(0);
   await page.clock.runFor(1);
