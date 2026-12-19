@@ -104,6 +104,9 @@ export const MARKDOWN_LINKS: readonly (readonly [string, number])[] = [
   [`|위치|\n:-\n|${G}|`, 1],
   [`위치\n:---:\n${G}|x`, 1],
   [`|위치|\n---\n|${G}|`, 0],
+  // #362 round 5, found against the renderer: a line that only looks like a fence goes on in a footnote's text (a
+  // footnote never called is not on the page).
+  ["[^1]: 각주\n``` x`y\n" + `${G} `, 0],
 ];
 
 /**
@@ -130,6 +133,11 @@ export const MARKDOWN_TEXT: readonly (readonly [string, number])[] = [
   [`\`${G}*foo\``, 0],
   ["```\n" + `${G}\n` + "```", 1], // a code block
   ["```\n" + `${G}|x\n` + "```", 0],
+  // #362 round 5, found against the renderer: a math block ends a quote's, a list's or a footnote's paragraph — its
+  // text is on the page.
+  [`> 인용\n$$\n[지도](<${G} >)`, 1],
+  [`- 항목\n$$x\n[지도](<${G} >)`, 1],
+  [`[^1]: 각주\n$$\n[지도](<${G} >)`, 1],
 ];
 
 /** The attributes a page's addresses are in (an element's link or its loaded resource). */
@@ -205,6 +213,12 @@ export const HTML_TEXT: readonly (readonly [string, number])[] = [
   [`<a href="https://example.com/">${G}</a>`, 1], // a map address as another link's text
   [`<script>const u = "${G}";</script>`, 1], // the page's code: a string
   [`<!-- ${G} -->`, 1], // in the page's source
+  // #362 round 5, found against a browser: an end tag `p` or `br` at an SVG or MathML integration point is read as
+  // HTML there, an end tag does not reach past one, and a new `a` takes the open one out (what follows is not in it).
+  [`<math><mtext></p>${G}</mtext></math>`, 1],
+  [`<svg><foreignObject></br>${G}</foreignObject></svg>`, 1],
+  ["<span><math><mtext></span>&amp;<![CDATA[www.google.com/maps]]>&amp;x</mtext></math></span>", 0],
+  [`<a href="${G}"><a href="https://example.com/">x</a>${G}</a>`, 2],
 ];
 
 /**
