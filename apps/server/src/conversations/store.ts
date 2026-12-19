@@ -13,7 +13,8 @@ import {
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
 import { PartsScrubCache, scrubKnown } from "../secrets/known.js";
-import { finalText, SecretBlocked, shownParts, storedParts } from "../secrets/serialized.js";
+import { finalText, SecretBlocked, storedParts } from "../secrets/serialized.js";
+import { judgePlaceLists, type MessageShell } from "./place-lists.js";
 import { SUMMARY_SWITCH_NOTE } from "../runtime/context.js";
 
 export type ConversationRow = typeof conversations.$inferSelect;
@@ -92,24 +93,44 @@ export function toConversation(c: ConversationRow, owned = true): Conversation {
   };
 }
 
+/** A message as the API sends it, around its parts (`toMessage`'s fields, in its order — #362 `judgePlaceLists`). */
+export function messageShell(
+  m: Pick<
+    MessageRow,
+    | "id"
+    | "conversationId"
+    | "seq"
+    | "role"
+    | "runtime"
+    | "model"
+    | "effort"
+    | "status"
+    | "revision"
+    | "replaces"
+    | "createdAt"
+  >,
+): MessageShell {
+  return {
+    before: { id: m.id, conversationId: m.conversationId, seq: m.seq, role: m.role },
+    after: {
+      runtime: (m.runtime as RuntimeId | null) ?? null,
+      model: m.model ?? null,
+      effort: m.effort ?? null,
+      status: m.status,
+      revision: m.revision,
+      replaces: m.replaces ?? null,
+      createdAt: m.createdAt,
+    },
+  };
+}
+
 /** Public form of a message: internal parts (reasoning) are removed here, for every API response. */
 export function toMessage(m: MessageRow): Message {
-  return {
-    id: m.id,
-    conversationId: m.conversationId,
-    seq: m.seq,
-    role: m.role,
-    // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26). A place list reads
-    // as storage keeps it (#362 round 3: `placePartAsStored`, the one function its stream and the rescrub use too).
-    parts: shownParts(publicParts(MessagePart.array().parse(m.parts))) as Message["parts"],
-    runtime: (m.runtime as RuntimeId | null) ?? null,
-    model: m.model ?? null,
-    effort: m.effort ?? null,
-    status: m.status,
-    revision: m.revision,
-    replaces: m.replaces ?? null,
-    createdAt: m.createdAt,
-  };
+  const shell = messageShell(m);
+  // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26). A place list as its
+  // one judgement makes it in every unit it is written in (#362 round 4, `judgePlaceLists`).
+  const parts = judgePlaceLists(MessagePart.array().parse(m.parts), shell).served;
+  return { ...shell.before, parts, ...shell.after } as Message;
 }
 
 const searchTextOf = (parts: MessagePart[]) =>
@@ -456,30 +477,36 @@ export class ConversationStore {
     return this.db.$client.transaction(() => {
       const conv = this.get(conversationId);
       if (!conv) throw new Error("conversation not found");
-      // Known secrets are never stored (review round 23): not in a message, not in the title made from it — and not in
-      // the parts' JSON text as stored (#297); one that cannot be taken out is not written.
-      const fin = storedParts(MessagePart.array().parse(m.parts));
-      if (!fin.ok) throw new SecretBlocked();
-      const parts = fin.value;
       const t = this.now();
-      const row: MessageRow = {
+      const draft = {
         id: crypto.randomUUID(),
         conversationId,
         seq: conv.nextSeq,
         role: m.role,
-        parts,
-        searchText: finalText(searchTextOf(parts)),
         runtime: m.runtime ?? null,
         model: m.model ?? null,
         effort: m.effort ?? null,
-        connectionId: m.connectionId ?? null,
         status: m.status ?? "complete",
         revision: conv.revision,
-        active: true,
         replaces: m.replaces ?? null,
+        createdAt: t,
+      };
+      // Known secrets are never stored (review round 23): not in a message, not in the title made from it — and not in
+      // the parts' JSON text as stored (#297); one that cannot be taken out is not written. Its place lists (a fork's
+      // copy) as their one judgement makes them (#362 round 4).
+      const fin = storedParts(
+        judgePlaceLists(MessagePart.array().parse(m.parts), messageShell(draft)).stored,
+      );
+      if (!fin.ok) throw new SecretBlocked();
+      const parts = fin.value;
+      const row: MessageRow = {
+        ...draft,
+        parts,
+        searchText: finalText(searchTextOf(parts)),
+        connectionId: m.connectionId ?? null,
+        active: true,
         supersededBy: null,
         archivedAtRevision: null,
-        createdAt: t,
       };
       this.db.insert(messages).values(row).run();
       const firstUserText =

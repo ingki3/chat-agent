@@ -129,9 +129,10 @@ function lineStarting(t: string, start: string): string {
 }
 
 describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)", () => {
-  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — common@13", () => {
+  it("common.md: '다이어그램' and '시각 요소' (mermaid, visual blocks) — the section as at common@13", () => {
     const t = read("apps/server/instructions/common.md");
-    expect(versionOf(t)).toBe("13");
+    // common@14 (#383) changed the '출처' section only: this section is as it was.
+    expect(versionOf(t)).toBe("14");
     expect(sha(section(t, "## 다이어그램", "## 출처"))).toBe(
       "ae3ebd1719cd1c2c1ad8fce44ebc592429e40bb401a6613be415cbae845ec3c1",
     );

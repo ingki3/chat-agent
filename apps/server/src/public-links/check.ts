@@ -1,5 +1,7 @@
-import type { PublicLinkCheck } from "@agentlee/shared";
+import type { ArtifactKind, PublicLinkCheck } from "@agentlee/shared";
 import { domainToASCII } from "node:url";
+import { readMarkdown } from "./markdown-links.js";
+import { decodeReferences } from "./references.js";
 import { knownMasks, type KnownSecrets } from "../secrets/known.js";
 
 const LOCAL_CHAR = /[A-Za-z0-9._%+-]/;
@@ -185,17 +187,17 @@ export const MAP_LINK_HOSTS: ReadonlySet<string> = new Set([
 const GOOGLE_HOST = /^(?:www\.)?google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
 const GOOGLE_MAPS_HOST = /^maps\.google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
 /**
- * Where an address ends in its text (#362 round 3, C11) — read from how it is written, not from a fixed set of
- * characters, so that `/maps` counts only when it is the whole first segment of the address a reader gets:
+ * Where an address ends in a text (#362 rounds 3–4, C11): a version's text that is not a page's markup (code, a table's
+ * or chart's data, a title) and the text of a page (`pageMapLinks`). Read from how it is written, not from a fixed set
+ * of characters, so that `/maps` counts only when it is the whole first segment of the address a reader gets:
  * - in an attribute's quotes (`href="…"`, `='…'`): at that quote or white space — every other character is the
  *   address's (`href="…/maps)foo"` is the path `/maps)foo`);
  * - a Markdown link's destination `](…)`: at `)` or white space; in angle brackets (`<…>`, `](<…>)`): at `>`;
- * - anywhere else, as the server's Markdown renderer links a bare address (`markdownHtml`, micromark's GFM autolink
- *   literal): it runs to white space, `<` or the text's end — in a table row (`tableRows`) also to the cell's `|` — and
- *   a trail of punctuation there is not part of it (`! " ' ) * , . : ; ? _ ~`, a `]` before an end, `(` or `[`, and
- *   `&name;`). So `**…/maps**` and `|…/maps|` end at `/maps`; `…/maps*foo`, `…/maps)foo` and `…/maps|x` outside a
- *   table do not. Also ending it: a backtick (a code span shows the address as text), the quote it was opened with
- *   (`"…"`, `'…'` — prose, or a string in code) and, after an unquoted `=`, the tag's `>`.
+ * - anywhere else, as a bare address is read by micromark's GFM autolink literal (the server's Markdown renderer): to
+ *   white space, `<` or the text's end, and a trail of punctuation there is not part of it (`! " ' ) * , . : ; ? _ ~`,
+ *   a `]` before an end, `(` or `[`, and `&name;`). So `**…/maps**` ends at `/maps`; `…/maps*foo` and `…/maps)foo` do
+ *   not. Also ending it: a backtick (a code span), the quote it was opened with (`"…"`, `'…'` — prose, or a string in
+ *   code) and, after an unquoted `=`, the tag's `>`.
  */
 const TRAIL = new Set(["!", '"', "'", ")", "*", ",", ".", ":", ";", "?", "_", "~"]);
 const ENTITY = /^&[A-Za-z]+;/;
@@ -226,18 +228,21 @@ function writtenAs(text: string, at: number): Written {
   return { closer: "", bare: true };
 }
 
+/** A bare address in a Markdown version's text, as micromark's GFM autolink literal reads it: no context. */
+const LITERAL: Written = { closer: "", bare: true };
+
 /**
  * Whether the address ends right where `rest` begins — what follows `/maps`, at most `PATH_MAX` characters — or the
- * segment does (`/ ? #`).
+ * segment does (`/ ? #`). `literal`: a GFM autolink literal (a backtick is its address's, not an end).
  */
-function endsHere(rest: string, w: Written, inTable: boolean): boolean {
+function endsHere(rest: string, w: Written, literal = false): boolean {
   const textEnd = (i: number) => i >= rest.length && rest.length < PATH_MAX;
   if (textEnd(0) || /^[/?#\s]/.test(rest)) return true;
   if (!w.bare) return rest[0] === w.closer;
   for (let i = 0; ;) {
     if (i >= rest.length) return textEnd(i);
     const c = rest[i]!;
-    if (/\s/.test(c) || c === "<" || c === "`" || c === w.closer || (inTable && c === "|")) return true;
+    if (/\s/.test(c) || c === "<" || (c === "`" && !literal) || c === w.closer) return true;
     if (TRAIL.has(c)) i++;
     else if (c === "]") {
       const next = rest[i + 1];
@@ -251,66 +256,283 @@ function endsHere(rest: string, w: Written, inTable: boolean): boolean {
   }
 }
 
-/** A GFM table's delimiter row: cells of `-` (with optional `:`), at least one `|`. */
-function isDelimiterRow(line: string): boolean {
-  if (!line.includes("|") || !line.includes("-")) return false;
-  let t = line.trim();
-  if (t.startsWith("|")) t = t.slice(1);
-  if (t.endsWith("|")) t = t.slice(0, -1);
-  return t.split("|").every((cell) => /^[ \t]*:?-+:?[ \t]*$/.test(cell));
-}
-
 /**
- * The rows of a text's GFM tables, as `[start, end)` ranges in order (one pass): a delimiter row, the header line
- * before it (with a `|`) and the lines after it up to a blank one. In them `|` ends a cell, so it ends an address.
+ * Every `www.` address of a text that no `//` leads (#362 round 4: GFM links `www.…` as `http://www.…`): its span (as
+ * `forEachUrlSpan` reads one) and where it starts. Linear.
  */
-function tableRows(text: string): [number, number][] {
-  const out: [number, number][] = [];
-  if (!text.includes("|")) return out;
-  let open: [number, number] | undefined;
-  let prev: [number, number] | undefined;
-  for (let i = 0; ;) {
-    const nl = text.indexOf("\n", i);
-    const end = nl === -1 ? text.length : nl;
-    const line = text.slice(i, end);
-    if (open) {
-      if (line.trim()) open[1] = end;
-      else {
-        out.push(open);
-        open = undefined;
-      }
-    } else if (prev && text.slice(prev[0], prev[1]).includes("|") && isDelimiterRow(line))
-      open = [prev[0], end];
-    prev = [i, end];
-    if (nl === -1) break;
-    i = nl + 1;
+function forEachWww(text: string, each: (span: string, end: number, at: number) => void): void {
+  const re = /www\./gi;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const at = m.index;
+    if (at > 0 && /[A-Za-z0-9./@:_+-]/.test(text[at - 1]!)) continue;
+    let i = at;
+    while (i < text.length && i - at < AUTHORITY_MAX && !SPAN_END.test(text[i]!)) i++;
+    each(text.slice(at, i), i, at);
+    re.lastIndex = Math.max(i, at + 4);
   }
-  if (open) out.push(open);
-  return out;
 }
 
 /**
- * Map links in a text (#362 Q4 B): every link — each occurrence on its own — whose host is a map service's, or a
- * Google host with a `/maps` path. Read with the same scan as `mentionedHosts` (reading (a): the host right after
- * `//`), so it stays linear.
+ * Map addresses in a text, each occurrence: the host right after `//` (`mentionedHosts`' reading (a)) or a `www.` —
+ * linear. `literal`: bare addresses of a Markdown version's text (GFM autolink literals: no context, `endsHere`).
  */
-export function countMapLinks(...texts: string[]): number {
+function textMapLinks(text: string, literal = false): number {
   let n = 0;
-  for (const text of texts) {
-    const rows = tableRows(text);
-    let row = 0;
-    forEachUrlSpan(text, (span, end, at) => {
-      const host = asHost(hostRun(span))?.toLowerCase();
-      if (!host) return;
-      if (MAP_LINK_HOSTS.has(host) || GOOGLE_MAPS_HOST.test(host)) n++;
-      else if ((GOOGLE_HOST.test(host) || host === "goo.gl") && text.startsWith("/maps", end)) {
-        // The addresses come in order: the table rows before this one are behind.
-        while (row < rows.length && rows[row]![1] < at) row++;
-        const inTable = row < rows.length && rows[row]![0] <= at;
-        n += endsHere(text.slice(end + 5, end + 5 + PATH_MAX), writtenAs(text, at), inTable) ? 1 : 0;
-      }
-    });
+  const judge = (span: string, end: number, at: number) => {
+    const host = asHost(hostRun(span))?.toLowerCase();
+    if (!host) return;
+    if (MAP_LINK_HOSTS.has(host) || GOOGLE_MAPS_HOST.test(host)) n++;
+    else if ((GOOGLE_HOST.test(host) || host === "goo.gl") && text.startsWith("/maps", end))
+      n += endsHere(text.slice(end + 5, end + 5 + PATH_MAX), literal ? LITERAL : writtenAs(text, at), literal)
+        ? 1
+        : 0;
+  };
+  forEachUrlSpan(text, judge);
+  forEachWww(text, judge);
+  return n;
+}
+
+/** Whether a link's text is the link's own address (a GFM `www.` link's text lacks the `http://` its address has). */
+function isOwnAddress(text: string, href: string): boolean {
+  const t = text.trim();
+  const h = href.trim();
+  return t === h || `http://${t}` === h;
+}
+
+/** Punctuation at a bare address's end that is not its own (micromark's GFM autolink literal "trail"). */
+const LITERAL_TRAIL = new Set(["!", '"', "'", ")", "*", ",", ".", ":", ";", "?", "_", "~", "]"]);
+
+/**
+ * A Markdown version's plain text as its page has it (#362 round 4): each bare address a link of its own, where
+ * micromark's GFM autolink literal reads one — from `http://`, `https://` (no ASCII letter before it) or `www.` (at the
+ * start, after white space or one of `( * _ [ ] ~`) to white space, `<`, or a `]` before `(`, `[` or white space; its
+ * trail of punctuation not its own (a `)` only while unbalanced, and `&name;`). The text between is shown text.
+ */
+function plainMapLinks(text: string): number {
+  let n = 0;
+  let from = 0;
+  const re = /https?:\/\/|www\./gi;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const at = m.index;
+    const before = at > 0 ? text[at - 1]! : "";
+    const www = m[0].length === 4;
+    if (www ? before !== "" && !/[\s(*_[\]~]/.test(before) : /[A-Za-z]/.test(before)) continue;
+    let end = at + m[0].length;
+    while (end < text.length) {
+      const c = text[end]!;
+      if (/\s/.test(c) || c === "<") break;
+      if (c === "]" && (end + 1 >= text.length || /[\s([]/.test(text[end + 1]!))) break;
+      end++;
+    }
+    // The trail: punctuation at the end, a `)` only while there are more `)` than `(`, and `&name;` — read back once.
+    const min = at + m[0].length;
+    let opens = 0;
+    let closes = 0;
+    for (let k = at; k < end; k++) {
+      if (text[k] === "(") opens++;
+      else if (text[k] === ")") closes++;
+    }
+    while (end > min) {
+      const last = text[end - 1]!;
+      if (last === ";") {
+        let k = end - 2;
+        while (k > min && /[A-Za-z]/.test(text[k]!)) k--;
+        end = text[k] === "&" && k < end - 2 ? k : end - 1;
+      } else if (last === ")") {
+        if (closes <= opens) break;
+        closes--;
+        end--;
+      } else if (LITERAL_TRAIL.has(last)) end--;
+      else break;
+    }
+    if (end <= min) continue;
+    if (at > from) n += textMapLinks(text.slice(from, at));
+    const href = www ? `http://${text.slice(at, end)}` : text.slice(at, end);
+    if (isMapAddress(href)) n++;
+    from = end;
+    re.lastIndex = end;
   }
+  if (from < text.length) n += textMapLinks(text.slice(from));
+  return n;
+}
+
+/** A page's own placeholder origin: a relative address resolves there (never a map). */
+const PAGE_BASE = `https://${PAGE_HOST}/`;
+
+/** Whether an address, as the address parser reads it on the public page, is a map's (the rule of `textMapLinks`). */
+function isMapAddress(value: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(value, PAGE_BASE);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+  const host = u.hostname.toLowerCase();
+  return (
+    MAP_LINK_HOSTS.has(host) ||
+    GOOGLE_MAPS_HOST.test(host) ||
+    ((GOOGLE_HOST.test(host) || host === "goo.gl") &&
+      (u.pathname === "/maps" || u.pathname.startsWith("/maps/")))
+  );
+}
+
+/** The attributes a page's addresses are in: an element's link, or a resource it loads. */
+const URL_ATTRIBUTES: ReadonlySet<string> = new Set([
+  "href",
+  "src",
+  "action",
+  "formaction",
+  "poster",
+  "data",
+  "cite",
+  "xlink:href",
+]);
+/** Elements whose content is text up to their end tag, not markup (`RCDATA`: with character references). */
+const RAW_TEXT: ReadonlySet<string> = new Set([
+  "script",
+  "style",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+  "noscript",
+]);
+const RCDATA: ReadonlySet<string> = new Set(["textarea", "title"]);
+const isSpace = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\f" || c === "\r";
+const isLetter = (c: string | undefined) => !!c && /^[A-Za-z]$/.test(c);
+
+/**
+ * A start tag from `at` (its name's first letter), as the HTML parser's tokenizer reads it: its name, its attributes
+ * (the first of a name kept; a value quoted to its quote, unquoted to white space or `>`, none when there is no `=`)
+ * and where it ends. Undefined: the input ends inside it — no tag, as at the parser's end of input.
+ */
+function startTag(
+  html: string,
+  at: number,
+): { name: string; attributes: Map<string, string>; end: number } | undefined {
+  let i = at;
+  while (i < html.length && !isSpace(html[i]) && html[i] !== "/" && html[i] !== ">") i++;
+  const name = html.slice(at, i).toLowerCase();
+  const attributes = new Map<string, string>();
+  for (;;) {
+    while (i < html.length && (isSpace(html[i]) || html[i] === "/")) i++;
+    if (i >= html.length) return undefined;
+    if (html[i] === ">") return { name, attributes, end: i + 1 };
+    // An attribute's name: its first character whatever it is (an "=" too), then up to white space, "/", ">" or "=".
+    const a = i++;
+    while (i < html.length && !isSpace(html[i]) && html[i] !== "/" && html[i] !== ">" && html[i] !== "=") i++;
+    const attribute = html.slice(a, i).toLowerCase();
+    while (i < html.length && isSpace(html[i])) i++;
+    let value = "";
+    if (html[i] === "=") {
+      i++;
+      while (i < html.length && isSpace(html[i])) i++;
+      const q = html[i];
+      if (q === '"' || q === "'") {
+        const close = html.indexOf(q, i + 1);
+        if (close === -1) return undefined;
+        value = html.slice(i + 1, close);
+        i = close + 1;
+      } else {
+        const v = i;
+        while (i < html.length && !isSpace(html[i]) && html[i] !== ">") i++;
+        value = html.slice(v, i);
+      }
+    }
+    if (!attributes.has(attribute)) attributes.set(attribute, value);
+  }
+}
+
+/** Where the end tag of a raw-text element `name` starts, from `from` (`</name` and white space, "/" or ">"). */
+function endTagAt(html: string, name: string, from: number): number {
+  for (let j = html.indexOf("</", from); j !== -1; j = html.indexOf("</", j + 2)) {
+    if (html.slice(j + 2, j + 2 + name.length).toLowerCase() !== name) continue;
+    const after = html[j + 2 + name.length];
+    if (after === undefined || isSpace(after) || after === "/" || after === ">") return j;
+  }
+  return html.length;
+}
+
+/** Just past the `>` that ends the tag starting at `at` (the input's end when none). */
+function pastTag(html: string, at: number): number {
+  const end = html.indexOf(">", at + 1);
+  return end === -1 ? html.length : end + 1;
+}
+
+/**
+ * Map links of a page's markup (#362 round 4: an HTML or SVG version, and the server's page of a Markdown version), as
+ * a browser's HTML parser reads it — one pass: each start tag's URL attributes (`URL_ATTRIBUTES`, the value as the
+ * parser gives it, references decoded) read by the address parser (white space around it dropped), and the page's
+ * text — a text, a comment, a script's or a style's code — read as a text (`textMapLinks`; a link's text that is its
+ * own address is the link, not counted again). A tag the input ends inside is no tag.
+ */
+function pageMapLinks(html: string): number {
+  let n = 0;
+  // The address of the link the text is in: its text that is that very address is the link itself, counted with it.
+  let link: string | undefined;
+  const text = (t: string) => {
+    if (!t) return;
+    const plain = decodeReferences(t, false);
+    if (link === undefined || !isOwnAddress(plain, link)) n += textMapLinks(plain);
+  };
+  for (let i = 0; i < html.length;) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) {
+      text(html.slice(i));
+      break;
+    }
+    text(html.slice(i, lt));
+    const c = html[lt + 1];
+    if (html.startsWith("<!--", lt)) {
+      // A comment: not shown, but in the page's source.
+      const end = html.indexOf("-->", lt + 4);
+      n += textMapLinks(html.slice(lt + 4, end === -1 ? html.length : end));
+      i = end === -1 ? html.length : end + 3;
+    } else if (c === "!" || c === "?") i = pastTag(html, lt);
+    else if (c === "/" && isLetter(html[lt + 2])) {
+      if (startTag(html, lt + 2)?.name === "a") link = undefined;
+      i = pastTag(html, lt);
+    } else if (!isLetter(c)) {
+      // A "<" that starts no tag is text.
+      text("<");
+      i = lt + 1;
+    } else {
+      const tag = startTag(html, lt + 1);
+      if (!tag) break;
+      for (const [name, value] of tag.attributes)
+        if (URL_ATTRIBUTES.has(name) && isMapAddress(decodeReferences(value, true))) n++;
+      if (tag.name === "a") {
+        const href = tag.attributes.get("href");
+        link = href === undefined ? undefined : decodeReferences(href, true).trim();
+      }
+      i = tag.end;
+      if (RAW_TEXT.has(tag.name) || RCDATA.has(tag.name)) {
+        const close = endTagAt(html, tag.name, i);
+        const body = html.slice(i, close);
+        n += textMapLinks(RCDATA.has(tag.name) ? decodeReferences(body, false) : body);
+        i = close >= html.length ? html.length : pastTag(html, close);
+      }
+    }
+  }
+  return n;
+}
+
+/**
+ * Map links (#362 Q4 B, rounds 3–4): each link to a map — a map service's host, or a Google host whose path's first
+ * segment is `maps` — counted as the version's reader gets it: a Markdown version as the server's page of it has it
+ * (`readMarkdown`: the renderer's grammar, read in linear time), an HTML or SVG version as a browser's HTML parser reads
+ * it (`pageMapLinks`), any other text (code, a table's or chart's data, a title) as a text (`textMapLinks`). Linear.
+ */
+export function countMapLinks(text: string, as: "text" | "markdown" | "html" = "text"): number {
+  if (as === "html") return pageMapLinks(text);
+  if (as === "text") return textMapLinks(text);
+  let n = 0;
+  readMarkdown(text, {
+    link: (href) => (n += isMapAddress(href) ? 1 : 0),
+    text: (t) => (n += textMapLinks(t)),
+    plain: (t) => (n += plainMapLinks(t)),
+  });
   return n;
 }
 
@@ -365,11 +587,12 @@ const countOf = (re: RegExp, text: string) => text.match(re)?.length ?? 0;
  *   public page may load from any of them (in fact only allow-listed CDN scripts load; the sandbox CSP blocks the
  *   rest), and a visitor's browser then tells that site it was there.
  * - `addresses`, `coordinates`, `mapLinks` (#362 Q4 B): how many Korean addresses, coordinate pairs and map links it
- *   shows — a warning only, best effort like the emails and phone numbers. Left out when none (an answer for a
- *   version without them is exactly what it was before).
+ *   shows — a warning only, best effort like the emails and phone numbers; its map links as its page has them, by
+ *   `kind` (`countMapLinks`, #362 round 4 — a version of no given kind is read as a text). Left out when none (an
+ *   answer for a version without them is exactly what it was before).
  */
 export function checkVersion(
-  v: { version: number; title: string; content: string },
+  v: { version: number; title: string; content: string; kind?: ArtifactKind },
   registry?: KnownSecrets,
 ): PublicLinkCheck {
   const opts = registry ? { registry } : {};
@@ -391,7 +614,13 @@ export function checkVersion(
       const found = {
         addresses: countAddresses(v.title, v.content),
         coordinates: countCoordinates(v.title, v.content),
-        mapLinks: countMapLinks(v.title, v.content),
+        // The title as a text; the content as its page has it (#362 round 4: by the version's kind).
+        mapLinks:
+          countMapLinks(v.title) +
+          countMapLinks(
+            v.content,
+            v.kind === "markdown" ? "markdown" : v.kind === "html" || v.kind === "svg" ? "html" : "text",
+          ),
       };
       return Object.fromEntries(Object.entries(found).filter(([, n]) => n > 0));
     })(),
