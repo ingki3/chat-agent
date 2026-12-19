@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { UploadedFile } from "@agentlee/shared";
+import { FILE_LIMITS, type UploadedFile } from "@agentlee/shared";
 import {
   ApiError,
   BIG_EXPIRED_TEXT,
@@ -45,7 +45,7 @@ export const BIG_TIMING = { pieceMs: 120_000, callMs: 60_000, retryMs: 5000, kee
 
 /** What the uploads use of the page (tests give their own). */
 export type BigDeps = {
-  api: Pick<typeof filesApi, "startBig" | "putPiece" | "finishBig">;
+  api: Pick<typeof filesApi, "startBig" | "putPiece" | "finishBig" | "list">;
   digest: (data: ArrayBuffer) => Promise<ArrayBuffer>;
   now: () => number;
   /** The page's window: `online`/`offline`/`beforeunload` (none outside a browser). */
@@ -308,6 +308,14 @@ export class BigUploads {
     try {
       const id = await job.where;
       if (job.stopped) return;
+      // Room for it in its conversation, read right before its start (#376 review 3 — it may have waited its turn
+      // while the places filled): the files there and the big uploads of this tab started there before it; it is
+      // not one of them yet. None: it fails as the slot check says, and nothing of it is sent.
+      const listed = await this.again(job, () => api.list(id), timing.callMs);
+      const ahead = [...this.jobs.values()].filter(
+        (j) => j !== job && j.conversationId === id && (j.state === "sending" || j.state === "finishing"),
+      ).length;
+      if (listed.length + ahead >= FILE_LIMITS.perConversation) throw new ApiError(409, "too_many_files");
       const st = await this.again(
         job,
         (signal) =>
@@ -417,52 +425,6 @@ export class BigUploads {
         : BIG_EXPIRED_TEXT;
     }
     return errorText(e);
-  }
-}
-
-const UNDER_WAY: ReadonlySet<BigEntry["state"]> = new Set(["queued", "sending", "finishing"]);
-
-/**
- * Whether a new-chat screen goes on with the conversation a new chat's big upload made (#376 plan v2 P8, review 2) —
- * read from the server afresh (`read`: never a cached list; another tab may have sent or removed its file meanwhile):
- * - no: it is gone (404 or 403, or another refusal), or anything was sent to it (it is no new chat's any more), or none
- *   of that new chat's big uploads is left — none under way here, and none of their files unsent in the list;
- * - yes otherwise. One under way when the list was asked for and still that new chat's once it came (not failed, not
- *   taken out, not sent) counts as left even if it finished meanwhile — its file may be newer than the list.
- * A read that fails for a break (`isBreak`: the network, the server busy or restarting — 408, 429 and 5xx too) is not
- * an answer: read again after `retryMs` while the screen is there (`stopped`: then `stopped: true`, decided nothing).
- * The screen's send waits for the answer meanwhile, and its chips under way are shown at once.
- */
-export async function goesOn(o: {
-  conversationId: string;
-  uploads: Pick<BigUploads, "newChatUploads" | "list">;
-  read: () => Promise<readonly UploadedFile[]>;
-  retryMs?: number;
-  stopped?: () => boolean;
-}): Promise<{ goesOn: boolean; list?: readonly UploadedFile[]; stopped?: true }> {
-  const underWay = () =>
-    new Set(o.uploads.list().flatMap((e) => (UNDER_WAY.has(e.state) ? [e.uploadId] : [])));
-  for (;;) {
-    const wasUnderWay = underWay();
-    let list: readonly UploadedFile[];
-    try {
-      list = await o.read();
-    } catch (e) {
-      const brief =
-        isBreak(e) || (e instanceof ApiError && (e.status === 408 || e.status === 429 || e.status >= 500));
-      if (!brief) return { goesOn: false };
-      if (o.stopped?.()) return { goesOn: false, stopped: true };
-      await new Promise((r) => setTimeout(r, o.retryMs ?? 2000));
-      if (o.stopped?.()) return { goesOn: false, stopped: true };
-      continue;
-    }
-    if (list.some((f) => f.messageId !== null)) return { goesOn: false, list };
-    // Its uploads now: one failed, taken out or sent meanwhile is no longer that new chat's.
-    const mine = o.uploads.newChatUploads(o.conversationId);
-    const now = underWay();
-    const unsent = list.some((f) => f.uploadId !== null && mine.has(f.uploadId.split(":")[0]!));
-    const left = [...mine].some((id) => wasUnderWay.has(id) || now.has(id));
-    return { goesOn: unsent || left, list };
   }
 }
 
