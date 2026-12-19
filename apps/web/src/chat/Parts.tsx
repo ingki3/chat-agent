@@ -222,6 +222,7 @@ const PartView = memo(function PartView({
   sources,
   visual,
   live,
+  streaming = false,
   placed = false,
 }: {
   part: PublicPart;
@@ -237,6 +238,8 @@ const PartView = memo(function PartView({
   offset: number;
   /** The answer's source note parts (#185): drawn once, as one box, where the first of them is. */
   sources?: SourceNoteParts | undefined;
+  /** The whole answer is still being written (#383: its note may come before `done` — the box waits with its lines). */
+  streaming?: boolean;
 }) {
   switch (part.type) {
     case "text":
@@ -250,7 +253,13 @@ const PartView = memo(function PartView({
     case "citation_note":
     case "finance_note":
       return sources ? (
-        <SourceNote citation={sources.citation} finance={sources.finance} text={text} markId={cite?.markId} />
+        <SourceNote
+          citation={sources.citation}
+          finance={sources.finance}
+          text={text}
+          markId={cite?.markId}
+          streaming={streaming}
+        />
       ) : null;
     // A finance table with the chart made from the same numbers (#306): the chart above, the table one switch away.
     case "table":
@@ -459,6 +468,7 @@ export function Parts({
             text={answer}
             offset={offsets.get(s.index) ?? 0}
             sources={sources && s.index === sources.at ? sources : undefined}
+            streaming={streaming}
             visual={visual}
             live={streaming && s.index === parts.length - 1 && s.part.type === "text"}
             placed={visual && s.part.type === "file_ref" && !!s.part.figure && placed.has(s.part.figure.n)}

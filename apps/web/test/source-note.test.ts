@@ -168,6 +168,38 @@ describe("the answer's source note (#185)", () => {
     expect(both).toContain('data-testid="citation-summary">출처 2개<');
   });
 
+  it("#383 C5: an unbacked answer with two numbers — its one notice as before, no line for unlinked numbers", () => {
+    const text = "최신 수출은 32% 증가했다[1]. 수입도 늘었다[2].";
+    const unknown = (n: number) => ({
+      n,
+      status: "unknown_source" as const,
+      sourceId: null,
+      title: null,
+      site: null,
+      url: null,
+      publishedAt: null,
+      quote: null,
+    });
+    const unbacked: CitationNotePart = {
+      type: "citation_note",
+      citations: [unknown(1), unknown(2)],
+      missing: [],
+      markers: [
+        { n: 1, start: 15, end: 18 },
+        { n: 2, start: 27, end: 30 },
+      ],
+      unbacked: true,
+    };
+    const html = render([{ type: "text", text }, unbacked]);
+    expect(count(html, "citation-unbacked")).toBe(1);
+    expect(html).toContain(`data-testid="citation-unbacked">${CITATION_UNBACKED_TEXT}<`);
+    expect(count(html, "citation-unlinked")).toBe(0);
+    expect(count(html, "source-note")).toBe(0);
+    // Its chips (drawn from these views once the markdown chunk is there) read the new words.
+    for (const c of unbacked.citations)
+      expect(citationView(c.n, c)).toMatchObject({ ok: false, label: "⚠️ 근거에 연결되지 않은 번호" });
+  });
+
   it("#256 review 1: a finance note with nothing to show and an unbacked [1] — the notice once, no disclaimer", () => {
     const text = "환율을 가져오지 못했어요[1].";
     const unbacked: CitationNotePart = {

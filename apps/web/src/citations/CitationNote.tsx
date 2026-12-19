@@ -4,6 +4,7 @@ import {
   CITATION_MISSING_MARK,
   CITATION_UNBACKED_TEXT,
   citationMissingText,
+  citationUnlinkedText,
   type CitationNotePart,
   type FinanceNotePart,
 } from "@agentlee/shared";
@@ -187,12 +188,18 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
  * source: its markers are flagged ⚠️ in the text, and here it is one short notice, never a source box (unless the
  * answer has a finance part with something to show, whose box then carries the notice — #256: an exchange-rate note
  * may have nothing, and then the notice stands alone).
+ *
+ * Numbers no citation of the answer stands for (`unknown_source`, #383) have no source to list: one line with the
+ * warnings, right after the paragraphs' line — "⚠️ 근거에 연결되지 않은 번호 N개: 1·2·…" — never folded, never a row
+ * each, and not counted as sources in the summary row. Their chips in the text keep their ⚠️. While the answer is still
+ * being written (its note can come before `done`) the line waits, as the chips do.
  */
 export function SourceNote({
   citation,
   finance,
   text,
   markId,
+  streaming = false,
   defaultExpanded = false,
 }: {
   citation?: CitationNotePart | undefined;
@@ -200,11 +207,22 @@ export function SourceNote({
   text?: string | undefined;
   /** The answer's marked paragraphs (`data-cite-missing`): the summary line moves to them. */
   markId?: string | undefined;
+  /** The answer is still being written (#383): no line for its unlinked numbers yet. */
+  streaming?: boolean;
   /** Starts unfolded (tests; the chat screen starts folded). */
   defaultExpanded?: boolean;
 }) {
   const unbacked = citation?.unbacked === true;
-  const views = citation && !unbacked ? sourceViews(citation) : [];
+  // One pass over the note's entries (already by number, statuses already read as the screen reads them): the ones
+  // with a source are listed and counted; the unlinked numbers go to their one line.
+  const all = citation && !unbacked ? sourceViews(citation) : [];
+  const views = all.filter((v) => v.status !== "unknown_source");
+  const unlinked = all.filter((v) => v.status === "unknown_source").map((v) => v.n);
+  const unlinkedLine = !streaming && unlinked.length > 0 && (
+    <div className="notice warn" data-testid="citation-unlinked">
+      {citationUnlinkedText(unlinked)}
+    </div>
+  );
   const data = dataSourceViews(finance);
   const unbackedNotice = unbacked && (
     <div className="notice warn" data-testid="citation-unbacked">
@@ -222,7 +240,7 @@ export function SourceNote({
   const disclaimer = finance?.disclaimer;
   // Nothing for a box (#256 review 1: an exchange-rate note can have no source, no warning and no disclaimer — a
   // refused call under an answer without figures): the unbacked notice alone, as without a finance part.
-  if (!views.length && !data.length && !missingCount && !financeMissing && !disclaimer)
+  if (!views.length && !data.length && !missingCount && !financeMissing && !disclaimer && !unlinkedLine)
     return unbacked ? unbackedNotice : null;
   const summary = sourceSummary(views);
   const total = views.length + data.length;
@@ -236,6 +254,7 @@ export function SourceNote({
     <div className="cite-note source-note" data-testid="source-note">
       {unbackedNotice}
       {missingCount > 0 && <MissingSummary count={missingCount} markId={markId} />}
+      {unlinkedLine}
       {financeMissing && (
         <div className="notice warn" data-testid="finance-missing">
           {financeMissing}

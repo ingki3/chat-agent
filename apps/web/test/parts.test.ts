@@ -162,3 +162,56 @@ describe("a text part marked plain (#242 round 4 — a 깊이 조사 card's summ
     ).toBe("**깊이 조사 보고서**를 만들었어요.\n\n3.5% Node.js 1,234원 2026-01-01");
   });
 });
+
+describe("#383: while the answer is still being written, its unlinked numbers wait for the end", () => {
+  const unknown = (n: number) => ({
+    n,
+    status: "unknown_source" as const,
+    sourceId: null,
+    title: null,
+    site: null,
+    url: null,
+    publishedAt: null,
+    quote: null,
+  });
+  // The note can come before `done` (it is pushed at the run's end, then `done` goes out).
+  const note: PublicPart = {
+    type: "citation_note",
+    citations: [unknown(1), unknown(2)],
+    missing: [],
+    markers: [
+      { n: 1, start: 9, end: 12 },
+      { n: 2, start: 20, end: 23 },
+    ],
+  };
+  const finance: PublicPart = {
+    type: "finance_note",
+    sources: [
+      {
+        source: "Yahoo Finance",
+        asOf: "2026-11-13T16:00:00-05:00",
+        timeZone: "America/New_York",
+        delayed: false,
+        kind: "close",
+        label: "Yahoo Finance · 2026-11-13 16:00 ET 종가",
+      },
+    ],
+    missing: [],
+    disclaimer: "",
+  };
+  const text: PublicPart = { type: "text", text: "수출이 늘었어요 [1]. 수입도 늘었어요[2]." };
+  const lines = (h: string) => h.split('data-testid="citation-unlinked"').length - 1;
+
+  it("no line while streaming — even with the note there — and one line once the answer is done", () => {
+    expect(lines(render([text, note], true))).toBe(0);
+    expect(lines(render([text, note], false))).toBe(1);
+    // Without a note there is nothing to wait for.
+    expect(lines(render([text], true))).toBe(0);
+  });
+
+  it("the rest of the box shows as before while streaming (a finance part keeps its rows)", () => {
+    const h = render([text, finance, note], true);
+    expect(lines(h)).toBe(0);
+    expect(h).toContain('data-testid="source-data"');
+  });
+});
