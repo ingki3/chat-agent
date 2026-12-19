@@ -64,6 +64,27 @@ const BREAKOUT: ReadonlySet<string> = new Set(
     "nobr ol p pre ruby s small span strong strike sub sup table tt u ul var"
   ).split(" "),
 );
+/**
+ * SVG and MathML elements an HTML end tag does not reach past (they are special and bound every scope, so the parser
+ * ignores the end tag there — #362 round 5).
+ */
+const END_STOPS: ReadonlySet<string> = new Set(
+  ["math mi", "math mo", "math mn", "math ms", "math mtext", "math annotation-xml"].concat([
+    "svg foreignobject",
+    "svg desc",
+    "svg title",
+  ]),
+);
+/** Where the list of active formatting elements has a marker: an `a` before one is not the open `a` (below). */
+const MARKERS: ReadonlySet<string> = new Set([
+  "applet",
+  "caption",
+  "marquee",
+  "object",
+  "td",
+  "template",
+  "th",
+]);
 /** Elements of the head: before any of the body's content they keep a frameset document possible. */
 const HEAD: ReadonlySet<string> = new Set([
   "html",
@@ -379,34 +400,39 @@ export function readHtml(html: string, sink: HtmlSink): void {
       }
       return;
     }
-    // In SVG or MathML: the nearest element of that name, unless an HTML one comes first.
+    // In SVG or MathML: the nearest element of that name, unless an HTML one comes first. `br` and `p` leave the
+    // SVG or MathML (not past an integration point) and are read as HTML there (#362 round 5: no reading them again).
     if (inForeign()) {
-      if (name === "br" || name === "p") {
-        breakout();
-        return endTag(name);
-      }
-      for (let k = stack.length - 1; k >= 0; k--) {
-        const o = stack[k]!;
-        if (o.ns === "html") break;
-        if (o.name === name) {
-          flushNode();
-          stack.length = k;
-          return;
+      if (name === "br" || name === "p") breakout();
+      else
+        for (let k = stack.length - 1; k >= 0; k--) {
+          const o = stack[k]!;
+          if (o.ns === "html") break;
+          if (o.name === name) {
+            flushNode();
+            stack.length = k;
+            return;
+          }
         }
-      }
     }
     if (name === "br") {
       flushNode();
       return;
     }
     if (name === "form" && !template) formOpen = 0;
-    if (name === "p" && !stack.some((o) => o.name === "p" && o.ns === "html")) {
-      // An empty paragraph is made: a node between.
-      flushNode();
-      return;
+    let k = -1;
+    for (let j = stack.length - 1; j >= 0; j--) {
+      const o = stack[j]!;
+      if (o.ns === "html" && o.name === name) {
+        k = j;
+        break;
+      }
+      if (name !== "template" && END_STOPS.has(`${o.ns} ${o.name}`)) break; // a template's end tag closes it anywhere
     }
-    const k = stack.map((o) => (o.ns === "html" ? o.name : "")).lastIndexOf(name);
-    if (k === -1) return; // ignored: the text on both sides is one node
+    if (k === -1) {
+      if (name === "p") flushNode(); // no paragraph in scope: an empty one is made, a node between
+      return; // ignored: the text on both sides is one node
+    }
     flushNode();
     if (name === "template") template = Math.max(0, template - 1);
     stack.length = k;
@@ -475,6 +501,17 @@ export function readHtml(html: string, sink: HtmlSink): void {
     }
     if (VOID.has(name)) return at;
     if (name === "template") template++;
+    if (name === "a")
+      // An `a` while one is open (since the last marker): the parser takes the open one out first (the adoption
+      // agency), so what follows is not in it. The copies the adoption agency makes are not counted (the limit above).
+      for (let k = stack.length - 1; k >= 0; k--) {
+        const o = stack[k]!;
+        if (o.ns === "html" && MARKERS.has(o.name)) break;
+        if (o.ns === "html" && o.name === "a") {
+          stack.splice(k, 1);
+          break;
+        }
+      }
     const href = name === "a" ? tag.attributes.get("href") : undefined;
     if (name === "plaintext") {
       stack.push({ name, ns: "html" });

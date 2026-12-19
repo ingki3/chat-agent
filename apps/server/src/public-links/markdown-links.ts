@@ -223,6 +223,16 @@ const BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const SETEXT = /^ {0,3}(?:=+|-+)[ \t]*$/;
 const FENCE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const MATH_FENCE = /^( {0,3})(\${2,})(.*)$/;
+/** A line that opens fenced code (a backtick fence's info has no backtick), and its fence. */
+const fenceOf = (line: string) => {
+  const f = FENCE.exec(line);
+  return f && !(f[2]![0] === "`" && f[3]!.includes("`")) ? f : null;
+};
+/** A line that opens a math block (its meta has no `$`), and its fence. */
+const mathOf = (line: string) => {
+  const m = MATH_FENCE.exec(line);
+  return m && !m[3]!.includes("$") ? m : null;
+};
 const QUOTE = /^ {0,3}>/;
 const LIST = /^( {0,3})([-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
 /** A footnote definition's start (GFM): `[^label]:`, the label without white space or `[`. */
@@ -401,7 +411,11 @@ function blocksOf(md: string): Blocks {
       matched < stack.length &&
       leaf?.kind === "paragraph" &&
       !isBlank(rest) &&
-      ![QUOTE, LIST, ATX, BREAK, FENCE, HTML_START].some((re) => re.test(rest)) &&
+      ![QUOTE, LIST, ATX, BREAK, HTML_START].some((re) => re.test(rest)) &&
+      // A fence of code or math interrupts the paragraph (#362 round 5: math too); a line that only looks like one
+      // goes on in it.
+      !fenceOf(rest) &&
+      !mathOf(rest) &&
       !NOTE.test(rest)
     ) {
       leaf.indents.push(spacesAt(rest));
@@ -523,8 +537,8 @@ function blocksOf(md: string): Blocks {
       continue;
     }
     if (leaf?.kind === "code") closeLeaf();
-    const fence = FENCE.exec(rest);
-    if (fence && !(fence[2]![0] === "`" && fence[3]!.includes("`"))) {
+    const fence = fenceOf(rest);
+    if (fence) {
       closeLeaf();
       const info = unescape(fence[3]!.trim()).split(/[ \t]/)[0] ?? "";
       open({
@@ -537,8 +551,8 @@ function blocksOf(md: string): Blocks {
       });
       continue;
     }
-    const math = MATH_FENCE.exec(rest);
-    if (math && !math[3]!.includes("$")) {
+    const math = mathOf(rest);
+    if (math) {
       closeLeaf();
       open({ kind: "math", length: math[2]!.length, indent: math[1]!.length, lines: [] });
       continue;
