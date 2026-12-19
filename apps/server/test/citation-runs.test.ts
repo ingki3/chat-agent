@@ -5,17 +5,20 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
+  artifactPath,
   CSRF_HEADER,
   CitationNotePart,
   type CitationStatus,
   type MessagePart,
   type Run,
   type StreamEvent,
+  type UploadedFile,
 } from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
+import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
 import { RuntimeRegistry, type RuntimeAdapter } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
@@ -28,6 +31,7 @@ import {
   MANY_PAGES,
   type CitationScenarioName,
 } from "../src/runtime/fake-citations.js";
+import { GUIDE_UNITS } from "../src/runtime/fake-guides.js";
 import { FETCH_CITE_HINT } from "../src/mcp/service.js";
 import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { RunManager } from "../src/runtime/runs.js";
@@ -63,17 +67,25 @@ const stubProxy = {
   close: async () => {},
 };
 
-async function start(runtimes: RuntimeRegistry) {
+/** Uploads extracted in this process (#391: file citations on every machine, as `file-tools.test.ts` does). */
+const IN_PROCESS = inProcessExtractor(() => ocrCapability(path.join(os.tmpdir(), "agentlee-test-ocr-lang")));
+const FIX = path.resolve(import.meta.dirname, "../../../fixtures/extract");
+
+async function start(runtimes: RuntimeRegistry, o: { files?: boolean } = {}) {
   const db = createTestDb();
-  const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
-    db,
-    logger: false,
-    runtimes,
-    runs: { flushMs: 0 },
-    // No network: the fixture pages and searches are answered in-process; the providers' proxies are stubs.
-    web: { worker: fixtureWebWorker(), fetchProxy: stubProxy as never, providers: ["duckduckgo"] },
-    mcp: { skills: [SELFTEST_SKILL], egress: () => stubProxy },
-  });
+  const app = await buildApp(
+    loadConfig({ NODE_ENV: "test", ...(o.files ? { DATA_DIR: path.join(tmp(), "data") } : {}) }),
+    {
+      db,
+      logger: false,
+      runtimes,
+      runs: { flushMs: 0 },
+      // No network: the fixture pages and searches are answered in-process; the providers' proxies are stubs.
+      web: { worker: fixtureWebWorker(), fetchProxy: stubProxy as never, providers: ["duckduckgo"] },
+      mcp: { skills: [SELFTEST_SKILL], egress: () => stubProxy },
+      ...(o.files ? { extract: { runner: IN_PROCESS } } : {}),
+    },
+  );
   closers.push(() => app.close());
   const f = await createFamily(app);
   const api = (cookie: string, method: "POST" | "PATCH" | "GET", url: string, payload?: unknown) =>
@@ -89,15 +101,42 @@ async function start(runtimes: RuntimeRegistry) {
       },
       ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }),
     });
-  const send = async (cookie: string, conversationId: string, text: string, runtime?: string) => {
+  /** Sends a message (with `fileIds` attached: a run reads the files of active messages only). */
+  const send = async (
+    cookie: string,
+    conversationId: string,
+    text: string,
+    runtime?: string,
+    fileIds?: string[],
+  ) => {
     const res = await api(cookie, "POST", `/api/conversations/${conversationId}/messages`, {
       text,
       ...(runtime ? { runtime } : {}),
+      ...(fileIds ? { fileIds } : {}),
     });
     expect(res.statusCode, res.body).toBe(201);
     return waitRun(app, (res.json() as { run: Run }).run.id);
   };
-  return { app, db, f, send, api };
+  /** A fixture of `fixtures/extract` uploaded to the conversation (`start(…, { files: true })`). */
+  const upload = async (cookie: string, conversationId: string, name: string) => {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${conversationId}/files`,
+      headers: {
+        host: "localhost:3000",
+        cookie,
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+        "content-type": "application/octet-stream",
+        "x-file-name": encodeURIComponent(name),
+        "x-upload-id": crypto.randomUUID(),
+      },
+      payload: fs.readFileSync(path.join(FIX, name)),
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    return res.json() as UploadedFile;
+  };
+  return { app, db, f, send, api, upload };
 }
 
 async function waitRun(app: App, id: string) {
@@ -292,6 +331,34 @@ const ELEVEN_UNKNOWN = Array.from(
   { length: 11 },
   (_, i) => [i + 1, "unknown_source"] as [number, CitationStatus],
 );
+
+/**
+ * #391 C1: an answer of `fake-guides.ts` — its four citations verified, the report it made linked by its real address
+ * (`artifactPath` of the card's artifact) — and the units flagged, `{{url}}` standing for that address.
+ */
+function expectGuide(r: Result, flagged: readonly string[], label: string) {
+  expect(r.run.status, label).toBe("done");
+  expect(CitationNotePart.parse(r.note), label).toEqual(r.note);
+  expect(statuses(r), label).toEqual([1, 2, 3, 4].map((n) => [n, "verified"]));
+  const card = r.parts.find((p) => p.type === "artifact_ref");
+  expect(card, label).toBeDefined();
+  const url = artifactPath((card as { artifactId: string }).artifactId);
+  expect(r.text, label).toContain(`[보고서 열기](${url})`);
+  expect(missingText(r), label).toEqual(flagged.map((t) => t.replace("{{url}}", url)));
+  expect(r.note!.units, label).toBe(3);
+}
+const G = GUIDE_UNITS;
+const FEATURES = G.features.map((t) => `- ${t}`);
+/** The case as it was written: what the run did, the link line, the features, the box and the offer. */
+const CASE_FLAGGED = [G.report, "[보고서 열기]({{url}})", ...FEATURES, `[!NOTE]\n> ${G.note}`, G.offer];
+/** As the instructions ask: what the run did and the features in a note box. */
+const BOXED_FLAGGED = [
+  `[!NOTE]\n> ${G.report}`,
+  ...FEATURES,
+  "[보고서 열기]({{url}})",
+  `[!NOTE]\n> ${G.note}`,
+  G.offer,
+];
 
 describe("citation check under the run manager (#25, FakeRuntime)", () => {
   it("the four fixture scenarios: conflict, insufficient sources, partial missing, existing-source reuse", async () => {
@@ -740,6 +807,30 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
       expect(manager.recover()).toBe(1);
       expectTwo(app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[]);
     });
+  });
+});
+
+describe("#391 C1: the case — a report made from four cited passages, then its guide units (FakeRuntime)", () => {
+  it("file form: an upload read, four of its passages cited, the report made — as written and as instructed", async () => {
+    const { app, f, send, upload } = await start(fake(), { files: true });
+    const c = app.conversations!.create(f.users.owner.id);
+    const file = await upload(f.cookies.owner, c.id, "report.pdf");
+    expectGuide(await send(f.cookies.owner, c.id, "/guide-file", undefined, [file.id]), CASE_FLAGGED, "file");
+    const boxed = app.conversations!.create(f.users.owner.id);
+    const again = await upload(f.cookies.owner, boxed.id, "report.pdf");
+    expectGuide(
+      await send(f.cookies.owner, boxed.id, "/guide-file boxed", undefined, [again.id]),
+      BOXED_FLAGGED,
+      "file boxed",
+    );
+  });
+
+  it("web form (the e2e's on Linux): two pages read, four passages cited, the report made", async () => {
+    const { app, f, send } = await start(fake());
+    const c = app.conversations!.create(f.users.owner.id);
+    expectGuide(await send(f.cookies.owner, c.id, "/guide-web"), CASE_FLAGGED, "web");
+    const boxed = app.conversations!.create(f.users.owner.id);
+    expectGuide(await send(f.cookies.owner, boxed.id, "/guide-web boxed"), BOXED_FLAGGED, "web boxed");
   });
 });
 

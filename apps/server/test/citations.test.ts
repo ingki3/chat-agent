@@ -2404,6 +2404,142 @@ describe("citationNote", () => {
   });
 });
 
+/**
+ * #391: the units an answer that used sources writes around its facts — a line with only the link to an artifact of
+ * this conversation (②), a `[!NOTE]` or `[!TIP]` box (③), a closing offer (④) — each next to the shape of the same unit
+ * that states something (the spec's 판정표, C2–C5). Each answer comes after one `file_read`; what is flagged is listed.
+ */
+describe("#391: guide units next to the facts — link lines, boxes, closing offers (C2–C5)", () => {
+  const f = family();
+  const text = (t: string): MessagePart[] => [{ type: "text", text: t }];
+  const read = (id: string): MessagePart[] => [
+    { type: "tool_call", id, name: "mcp__agentlee__file_read", input: { fileId: "f1" } },
+    { type: "tool_result", callId: id, output: {}, isError: false },
+  ];
+  /** The flagged units of an answer's parts. */
+  const flaggedIn = (parts: MessagePart[]) => {
+    const t = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+    return citationNote(crypto.randomUUID(), parts, f.cites)!.missing.map((r) => t.slice(r.start, r.end));
+  };
+  /** A cited fact, then `rest`, after one read. */
+  const FACT = "반도체 수출이 늘었어요[1].";
+  const flagged = (rest: string) => flaggedIn([...read("r"), ...text(`${FACT}\n\n${rest}`)]);
+  const OWN = "/a/own-artifact";
+  const OTHER = "/a/other-artifact";
+
+  it("C2 ② a line with only a link — this conversation's artifact, another's, an outside address, words beside it", () => {
+    expect(flagged(`[보고서 열기](${OWN})`)).toEqual([`[보고서 열기](${OWN})`]);
+    expect(flagged(`[보고서 열기](${OTHER})`)).toEqual([`[보고서 열기](${OTHER})`]);
+    expect(flagged("[원문 보기](https://example.com/report)")).toEqual([
+      "[원문 보기](https://example.com/report)",
+    ]);
+    expect(flagged(`보고서를 만들었어요. [보고서 열기](${OWN})`)).toEqual([
+      `보고서를 만들었어요. [보고서 열기](${OWN})`,
+    ]);
+    // (f) a tool call that cuts a paragraph joins the link to a fact: one unit, either way round.
+    const forward = [
+      ...read("r"),
+      ...text(`${FACT}\n\n[보고서 열기](${OWN})`),
+      ...read("s"),
+      ...text("신청은 금요일에 마감돼요."),
+    ];
+    expect(flaggedIn(forward)).toEqual([`[보고서 열기](${OWN})신청은 금요일에 마감돼요.`]);
+    const back = [
+      ...read("r"),
+      ...text(`${FACT}\n\n신청은 금요일에 마감되고`),
+      ...read("s"),
+      ...text(`[보고서 열기](${OWN})`),
+    ];
+    expect(flaggedIn(back)).toEqual([`신청은 금요일에 마감되고[보고서 열기](${OWN})`]);
+  });
+
+  it("C3 ③ a box — note and tip, digits, other kinds, length, a fact, a list, nested boxes, a table and a card", () => {
+    const box = (type: string, ...lines: string[]) =>
+      [`> [!${type}]`, ...lines.map((l) => `> ${l}`)].join("\n");
+    const own = (type: string, ...lines: string[]) => box(type, ...lines).slice(2);
+    const GUIDE = "보고서는 이 대화의 아티팩트 목록에서도 다시 열 수 있어요.";
+    for (const type of ["NOTE", "TIP"]) expect(flagged(box(type, GUIDE)), type).toEqual([own(type, GUIDE)]);
+    // (c) a digit, ASCII or full-width.
+    for (const t of ["보고서는 3쪽이에요.", "보고서는 ３쪽이에요."])
+      expect(flagged(box("NOTE", t)), t).toEqual([own("NOTE", t)]);
+    // (d) the other kinds.
+    for (const type of ["IMPORTANT", "WARNING", "CAUTION"])
+      expect(flagged(box(type, GUIDE)), type).toEqual([own(type, GUIDE)]);
+    // (e) 161 characters of its sentences; (h) exactly 160, on two lines each with its `> `.
+    const l1 = "안내".repeat(40);
+    for (const l2 of ["문장".repeat(39) + "요.", "문장".repeat(39) + "이요."])
+      expect(flagged(box("NOTE", l1, l2)), String(l1.length + l2.length)).toEqual([own("NOTE", l1, l2)]);
+    // (f) a short fact without a digit.
+    expect(flagged(box("NOTE", "신청은 금요일에 마감돼요."))).toEqual([
+      own("NOTE", "신청은 금요일에 마감돼요."),
+    ]);
+    // (g) two list items.
+    expect(flagged(box("NOTE", "- 표와 그래프를 넣었어요", "- 인쇄하기 좋게 꾸몄어요"))).toEqual([
+      "- 표와 그래프를 넣었어요",
+      "- 인쇄하기 좋게 꾸몄어요",
+    ]);
+    // (i) nested: a note around a warning, a warning around a note, a note around a tip, a note around a plain quote.
+    const nested = (outer: string, inner: string | null, t: string) =>
+      [`> [!${outer}]`, ...(inner ? [`> > [!${inner}]`] : []), `> > ${t}`].join("\n");
+    expect(flagged(nested("NOTE", "WARNING", "마감은 금요일이에요."))).toEqual([
+      "[!WARNING]\n> > 마감은 금요일이에요.",
+    ]);
+    expect(flagged(nested("WARNING", "NOTE", "보고서를 만들었어요."))).toEqual([
+      "[!NOTE]\n> > 보고서를 만들었어요.",
+    ]);
+    expect(flagged(nested("NOTE", "TIP", "보고서를 만들었어요."))).toEqual([
+      "[!TIP]\n> > 보고서를 만들었어요.",
+    ]);
+    expect(flagged(nested("NOTE", null, "그냥 인용 안의 안내예요."))).toEqual(["그냥 인용 안의 안내예요."]);
+    // (j) a table and a drawn card in a note box: the table and visual rule — no figure, no marker — comes first.
+    const table = "| 항목 | 내용 |\n> |---|---|\n> | 표 | 그래프 |";
+    expect(flagged(`> [!NOTE]\n>\n> ${table}`)).toEqual([table]);
+    const steps = '```steps\n> {"steps":[{"title":"앱 받기"},{"title":"로그인"}]}\n> ```';
+    expect(flagged(`> [!NOTE]\n>\n> ${steps}`)).toEqual([steps]);
+  });
+
+  it("C4 ④ a closing offer — the new ending, `PDF나 Word`, not at the end, digits, a fact beside it, joined clauses", () => {
+    for (const t of [
+      "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
+      "PDF나 Word로도 뽑아 드릴 수 있습니다.",
+      "요약본으로도 만들어 드릴 수 있어요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // (c) not the end: a cited fact after it.
+    expect(flagged("PDF나 Word 파일로도 뽑아 드릴 수 있어요.\n\n이 수치는 확정치예요[1].")).toEqual([
+      "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
+    ]);
+    // (d) a digit, ASCII or full-width (an offer the old rule took for one too).
+    for (const t of ["3쪽짜리로 줄여 드릴 수 있어요.", "３쪽짜리로 줄여 드릴 수 있어요."])
+      expect(flagged(t), t).toEqual([t]);
+    expect(flagged("원하시면 ３쪽으로 줄여 드릴게요.")).toEqual([]);
+    // (e) an offer as before.
+    expect(flagged("원하시면 PDF로도 뽑아 드릴게요.")).toEqual([]);
+    // (f) a fact beside it; (g) clauses joined by -나 / -으나; (h) `나` after a Korean word.
+    for (const t of [
+      "원하시면 정리해 드릴게요. 신청은 금요일에 마감돼요.",
+      "신청은 마감됐으나 다시 열어 드릴 수 있어요.",
+      "신청은 가능하나 다시 확인해 드릴 수 있어요.",
+      "표나 그래프로 정리해 드릴 수 있어요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+  });
+
+  it("C5 facts stay flagged: a paragraph with or without a figure, a plain quote, what the run did, its features", () => {
+    for (const t of [
+      "반도체 수출은 32% 늘었어요.",
+      "반도체 수출이 늘었어요.",
+      "HTML 보고서를 새로 만들었어요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    expect(flagged("> 그냥 인용 속 사실이에요.")).toEqual(["그냥 인용 속 사실이에요."]);
+    expect(flagged("- 표와 그래프를 함께 넣었어요\n- 인쇄하기 좋게 꾸몄어요")).toEqual([
+      "- 표와 그래프를 함께 넣었어요",
+      "- 인쇄하기 좋게 꾸몄어요",
+    ]);
+  });
+});
+
 describe("citations and known secrets (#78)", () => {
   it("a snippet holding a known secret is stored scrubbed, and the rescrub cleans a late one with its key", async () => {
     const f = family();

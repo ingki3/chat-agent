@@ -23,6 +23,7 @@ import { docScenario } from "./fake-docs.js";
 import { xlsxFillScenario } from "./fake-xlsx.js";
 import { pythonScenario, type PythonScenario } from "./fake-python.js";
 import { FILE_SCENARIOS, type FileScenarioName } from "./fake-files.js";
+import { guideCommand } from "./fake-guides.js";
 import { readReferences, switchSteps, type ReadReferences } from "./fake-switch.js";
 import { memorySteps } from "./fake-memory.js";
 import { dreamingSteps } from "./fake-dreaming.js";
@@ -100,6 +101,10 @@ import {
  *   /file-<scenario>   real calls of our file tools on the conversation's first upload (`fake-files.ts`: page12,
  *                     missing) and the scenario's answer with `[n]` markers (#48)
  *   /file-cite <fileId> <snippet>   one real `file_cite` of that id (e.g. another user's file) and a cited sentence
+ *   /guide-web [boxed|unlinked], /guide-file [boxed|unlinked]   the case of #391 (`fake-guides.ts`): real calls that
+ *                     read and cite four passages (two fixture pages, or the conversation's first upload) and make an
+ *                     HTML report, then an answer with the report's real address in its link line, its features as a
+ *                     list, a `[!NOTE]` box and a closing offer
  *   "기억해줘: …", "나에 대해 기억해줘: …", "기억 <n>번 잊어줘", "기억 <n>번 고쳐줘: …", /memory-inject, /memory-raw <json>
  *                     real calls of our `memory_list` / `memory_propose` (#145, `fake-memory.ts`)
  *   "회의가 끝났어요. 회의록을 작성해 주세요." (the server's minutes request, #273 stage ④)   real calls of our
@@ -560,6 +565,9 @@ export const defaultScript: FakeScript = (input, memory) => {
   if (remembered) return remembered;
   const cite = citationSteps(t);
   if (cite) return cite;
+  const guide = guideCommand(t);
+  if (guide)
+    return [...guide.calls.map((c) => ({ call: c.tool, input: c.input })), { textRefs: guide.answer }];
   const fin = /^\/finance(\s+fx)?(\s+cited)?$/.exec(t);
   if (fin) return fin[1] ? financeFxSteps(!!fin[2]) : financeSteps(!!fin[2]);
   const artifact = artifactSteps(t);
