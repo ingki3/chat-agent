@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { markdownHtml } from "../src/artifacts/markdown.js";
 import {
   checkVersion,
   countAddresses,
@@ -60,6 +61,112 @@ describe("Google's /maps: wherever the address ends in its text (#362 round 1)",
     ["https://www.google.com/maps&x https://www.google.com/maps!x", 0],
   ] as const)("%s → %d", (text, n) => {
     expect(countMapLinks(text)).toBe(n);
+  });
+});
+
+/**
+ * #362 round 3: whether `/maps` is the whole first segment is read from how the address is written. A Markdown text is
+ * pinned to the server's own renderer (`markdownHtml`): its links are counted as it makes them — the address in its
+ * `href` a Google map (`/maps`, `/maps/…`) or not — and `countMapLinks` must agree.
+ */
+const G = "https://www.google.com/maps";
+const isGoogleMap = (href: string) => {
+  // Relative to an https page, as the public page resolves it.
+  const u = new URL(href, "https://artifact.invalid/");
+  return u.host === "www.google.com" && (u.pathname === "/maps" || u.pathname.startsWith("/maps/"));
+};
+const renderedMaps = (markdown: string) =>
+  [...markdownHtml(markdown).matchAll(/href="([^"]*)"/g)].filter((m) =>
+    isGoogleMap(m[1]!.replaceAll("&amp;", "&")),
+  ).length;
+
+describe("Google's /maps as the server's Markdown renderer links it (#362 round 3)", () => {
+  it.each([
+    [`**${G}**`, 1], // bold: the closing ** is not the address's
+    [`*${G}*`, 1],
+    [`_${G}_`, 1],
+    [`~~${G}~~`, 1],
+    [`**${G}**, 다음`, 1],
+    [`|a|b|\n|-|-|\n|${G}|x|`, 1], // a table's cell ends at |
+    [`| a | b |\n|---|---|\n| ${G} | x |`, 1],
+    [`a | b\n--|--\n${G}|x`, 1], // a table without the outer pipes
+    [`(${G})`, 1], // an unmatched closing parenthesis is the sentence's
+    [`(see ${G}).`, 1],
+    [`"${G}"`, 1],
+    [`"${G})"`, 1],
+    [`${G}.`, 1],
+    [`${G}!`, 1],
+    [`${G};`, 1],
+    [`${G}&amp;`, 1],
+    [`${G}]`, 1],
+    [`${G}](x)`, 1],
+    [`[지도](${G})`, 1],
+    [`[지도](${G})뒤`, 1],
+    [`[지도](${G} "제목")`, 1],
+    [`[지도](<${G}>)`, 1],
+    [`<${G}>`, 1],
+    [`${G}<b>`, 1],
+    [`${G}/place/x`, 1],
+    // Characters the address keeps: another path.
+    [`${G})foo`, 0],
+    [`${G}).foo`, 0],
+    [`${G}]bar`, 0],
+    [`${G}*foo`, 0],
+    [`${G}_old`, 0],
+    [`${G}|x`, 0], // outside a table, | is the address's
+    [`|a|\n|-|\n|${G}\\|x|`, 0], // an escaped pipe too
+    [`**${G}**를 보세요`, 0], // a letter right after: the renderer keeps it all
+    [`(${G})를`, 0],
+    [`${G}.다음`, 0],
+    [`${G}&amp;x`, 0],
+    [`${G}"x`, 0],
+    [`${G}>`, 0],
+    [`${G}()`, 0],
+    [`[지도](${G}*x)`, 0],
+    [`<${G}*>`, 0],
+  ] as const)("%s → %d", (markdown, n) => {
+    expect(renderedMaps(markdown), "as the renderer links it").toBe(n);
+    expect(countMapLinks(markdown)).toBe(n);
+  });
+
+  it("an address the page shows as text, not as a link, is still counted where it ends at /maps", () => {
+    expect(renderedMaps(`\`${G}\``)).toBe(0);
+    expect(countMapLinks(`\`${G}\``)).toBe(1); // a code span
+    expect(renderedMaps(`[${G}]`)).toBe(0);
+    expect(countMapLinks(`[${G}]`)).toBe(1); // brackets with no link after them
+    expect(countMapLinks(`\`${G}*foo\``)).toBe(0);
+  });
+});
+
+describe("Google's /maps in markup: an attribute's address ends only at its quote (#362 round 3)", () => {
+  /** The attribute's value as the browser reads it: a map when its path's first segment is `maps`. */
+  const parsed = (html: string) => {
+    const v = /(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))/.exec(html)!;
+    return isGoogleMap((v[1] ?? v[2] ?? v[3])!.trim()) ? 1 : 0;
+  };
+  it.each([
+    [`<a href="${G})foo">지도</a>`, 0],
+    [`<a href="${G}]bar">지도</a>`, 0],
+    [`<a href="${G})">지도</a>`, 0],
+    [`<a href="${G}*">지도</a>`, 0],
+    [`<a href='${G}|x'>지도</a>`, 0],
+    [`<a href = "${G}.json">지도</a>`, 0],
+    [`<a href="${G}">지도</a>`, 1],
+    [`<a href='${G}'>지도</a>`, 1],
+    [`<a href = "${G}">지도</a>`, 1],
+    [`<a href="${G}?q=1">지도</a>`, 1],
+    [`<a href="${G}/place/x">지도</a>`, 1],
+    [`<a href=${G}>지도</a>`, 1],
+    [`<img src="//www.google.com/maps">`, 1],
+  ] as const)("%s → %d", (html, n) => {
+    expect(parsed(html), "as the browser reads the attribute").toBe(n);
+    expect(countMapLinks(html)).toBe(n);
+  });
+
+  it("a string in code: the address ends at its quote", () => {
+    expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
+    expect(countMapLinks(`const u = '${G}';`)).toBe(1);
+    expect(countMapLinks(`{"url":"${G})x"}`)).toBe(0);
   });
 });
 
@@ -136,6 +243,13 @@ describe("checkVersion: the warning fields", () => {
       labelled: "lat=1.2345 ".repeat(N / 11),
       slashes: "//maps.app.goo.gl".repeat(N / 17),
       google: "https://www.google.com/".repeat(N / 23),
+      // Round 3: how an address ends — trails, quotes, table rows.
+      trails: `${G}${"*".repeat(60)}x `.repeat(N / 90),
+      entities: `${G}${"&amp;".repeat(12)}x `.repeat(N / 90),
+      quoted: `href="${G})" `.repeat(N / 40),
+      tables: `|a|b|\n|-|-|\n${`|${G}|x|\n`.repeat(N / 34)}`,
+      delimiters: "|-|\n".repeat(N / 4),
+      dashes: `|x|\n|${"-".repeat(N - 8)}x`,
     };
     for (const [name, content] of Object.entries(inputs)) {
       const t = performance.now();

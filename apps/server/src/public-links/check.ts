@@ -152,7 +152,7 @@ export function mentionedHosts(...texts: string[]): string[] {
  * resumes after the span, so no stretch of the text is read twice — linear (review #209). `mentionedHosts` and
  * `countMapLinks` both read addresses this one way.
  */
-function forEachUrlSpan(text: string, each: (span: string, end: number) => void): void {
+function forEachUrlSpan(text: string, each: (span: string, end: number, at: number) => void): void {
   let from = 0;
   for (;;) {
     const at = text.indexOf("//", from);
@@ -161,7 +161,7 @@ function forEachUrlSpan(text: string, each: (span: string, end: number) => void)
     while (i < text.length && (text[i] === "/" || text[i] === "\\")) i++;
     const start = i;
     while (i < text.length && i - start < AUTHORITY_MAX && !SPAN_END.test(text[i]!)) i++;
-    each(text.slice(start, i), i);
+    each(text.slice(start, i), i, at);
     from = Math.max(i, at + 2);
   }
 }
@@ -185,13 +185,109 @@ export const MAP_LINK_HOSTS: ReadonlySet<string> = new Set([
 const GOOGLE_HOST = /^(?:www\.)?google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
 const GOOGLE_MAPS_HOST = /^maps\.google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
 /**
- * The path segment `maps` right after a Google host, and only that segment (#362 rounds 1–2): after it comes what
- * ends a segment — `/`, `?`, `#` — or what ends the address in its text: the text's end, white space, a quote or
- * angle bracket of markup, a backtick, a closing bracket of Markdown, or a sentence's punctuation (`.` `,` `;` `:` `!`)
- * followed by white space or the end. Anything else continues the segment (`/maps+news`, `/maps한글`, `/maps=x`,
- * `/maps.json`, `/maps-old`): another path, not the map.
+ * Where an address ends in its text (#362 round 3, C11) — read from how it is written, not from a fixed set of
+ * characters, so that `/maps` counts only when it is the whole first segment of the address a reader gets:
+ * - in an attribute's quotes (`href="…"`, `='…'`): at that quote or white space — every other character is the
+ *   address's (`href="…/maps)foo"` is the path `/maps)foo`);
+ * - a Markdown link's destination `](…)`: at `)` or white space; in angle brackets (`<…>`, `](<…>)`): at `>`;
+ * - anywhere else, as the server's Markdown renderer links a bare address (`markdownHtml`, micromark's GFM autolink
+ *   literal): it runs to white space, `<` or the text's end — in a table row (`tableRows`) also to the cell's `|` — and
+ *   a trail of punctuation there is not part of it (`! " ' ) * , . : ; ? _ ~`, a `]` before an end, `(` or `[`, and
+ *   `&name;`). So `**…/maps**` and `|…/maps|` end at `/maps`; `…/maps*foo`, `…/maps)foo` and `…/maps|x` outside a
+ *   table do not. Also ending it: a backtick (a code span shows the address as text), the quote it was opened with
+ *   (`"…"`, `'…'` — prose, or a string in code) and, after an unquoted `=`, the tag's `>`.
  */
-const GOOGLE_MAPS_PATH = /^\/maps(?:$|[/?#\s"'<>`)\]]|[.,;:!](?:$|\s))/;
+const TRAIL = new Set(["!", '"', "'", ")", "*", ",", ".", ":", ";", "?", "_", "~"]);
+const ENTITY = /^&[A-Za-z]+;/;
+const SCHEME_CHAR = /^[A-Za-z0-9+.-]$/;
+
+/** How an address is written: what closes it, and whether it is read as a bare address (its trail not its own). */
+type Written = { closer: string; bare: boolean };
+
+/** How the address whose `//` is at `at` is written: the characters before it (and its scheme), read back a few. */
+function writtenAs(text: string, at: number): Written {
+  let start = at;
+  if (text[at - 1] === ":") {
+    let k = at - 1;
+    while (k > 0 && at - k <= 16 && SCHEME_CHAR.test(text[k - 1]!)) k--;
+    if (/^[A-Za-z]$/.test(text[k] ?? "")) start = k;
+  }
+  const b = text[start - 1] ?? "";
+  if (b === '"' || b === "'") {
+    let k = start - 2;
+    while (k >= 0 && start - k <= 10 && (text[k] === " " || text[k] === "\t")) k--;
+    // An attribute's value: the quote alone closes it. Otherwise a quoted address (prose, a string in code).
+    return { closer: b, bare: text[k] !== "=" };
+  }
+  if (b === "<") return { closer: ">", bare: false };
+  if (b === "(" && text[start - 2] === "]") return { closer: ")", bare: false };
+  if (b === "`") return { closer: "`", bare: true };
+  if (b === "=") return { closer: ">", bare: true };
+  return { closer: "", bare: true };
+}
+
+/**
+ * Whether the address ends right where `rest` begins — what follows `/maps`, at most `PATH_MAX` characters — or the
+ * segment does (`/ ? #`).
+ */
+function endsHere(rest: string, w: Written, inTable: boolean): boolean {
+  const textEnd = (i: number) => i >= rest.length && rest.length < PATH_MAX;
+  if (textEnd(0) || /^[/?#\s]/.test(rest)) return true;
+  if (!w.bare) return rest[0] === w.closer;
+  for (let i = 0; ;) {
+    if (i >= rest.length) return textEnd(i);
+    const c = rest[i]!;
+    if (/\s/.test(c) || c === "<" || c === "`" || c === w.closer || (inTable && c === "|")) return true;
+    if (TRAIL.has(c)) i++;
+    else if (c === "]") {
+      const next = rest[i + 1];
+      if (next === undefined ? textEnd(i + 1) : next === "(" || next === "[" || /\s/.test(next)) return true;
+      i++;
+    } else {
+      const entity = ENTITY.exec(rest.slice(i, i + 40));
+      if (!entity) return false;
+      i += entity[0].length;
+    }
+  }
+}
+
+/** A GFM table's delimiter row: cells of `-` (with optional `:`), at least one `|`. */
+function isDelimiterRow(line: string): boolean {
+  if (!line.includes("|") || !line.includes("-")) return false;
+  let t = line.trim();
+  if (t.startsWith("|")) t = t.slice(1);
+  if (t.endsWith("|")) t = t.slice(0, -1);
+  return t.split("|").every((cell) => /^[ \t]*:?-+:?[ \t]*$/.test(cell));
+}
+
+/**
+ * The rows of a text's GFM tables, as `[start, end)` ranges in order (one pass): a delimiter row, the header line
+ * before it (with a `|`) and the lines after it up to a blank one. In them `|` ends a cell, so it ends an address.
+ */
+function tableRows(text: string): [number, number][] {
+  const out: [number, number][] = [];
+  if (!text.includes("|")) return out;
+  let open: [number, number] | undefined;
+  let prev: [number, number] | undefined;
+  for (let i = 0; ;) {
+    const nl = text.indexOf("\n", i);
+    const end = nl === -1 ? text.length : nl;
+    const line = text.slice(i, end);
+    if (open) {
+      if (line.trim()) open[1] = end;
+      else {
+        out.push(open);
+        open = undefined;
+      }
+    } else if (prev && text.slice(prev[0], prev[1]).includes("|") && isDelimiterRow(line))
+      open = [prev[0], end];
+    prev = [i, end];
+    if (nl === -1) break;
+    i = nl + 1;
+  }
+  if (open) out.push(open);
+  return out;
+}
 
 /**
  * Map links in a text (#362 Q4 B): every link — each occurrence on its own — whose host is a map service's, or a
@@ -200,14 +296,21 @@ const GOOGLE_MAPS_PATH = /^\/maps(?:$|[/?#\s"'<>`)\]]|[.,;:!](?:$|\s))/;
  */
 export function countMapLinks(...texts: string[]): number {
   let n = 0;
-  for (const text of texts)
-    forEachUrlSpan(text, (span, end) => {
+  for (const text of texts) {
+    const rows = tableRows(text);
+    let row = 0;
+    forEachUrlSpan(text, (span, end, at) => {
       const host = asHost(hostRun(span))?.toLowerCase();
       if (!host) return;
       if (MAP_LINK_HOSTS.has(host) || GOOGLE_MAPS_HOST.test(host)) n++;
-      else if (GOOGLE_HOST.test(host) || host === "goo.gl")
-        n += GOOGLE_MAPS_PATH.test(text.slice(end, end + PATH_MAX)) ? 1 : 0;
+      else if ((GOOGLE_HOST.test(host) || host === "goo.gl") && text.startsWith("/maps", end)) {
+        // The addresses come in order: the table rows before this one are behind.
+        while (row < rows.length && rows[row]![1] < at) row++;
+        const inTable = row < rows.length && rows[row]![0] <= at;
+        n += endsHere(text.slice(end + 5, end + 5 + PATH_MAX), writtenAs(text, at), inTable) ? 1 : 0;
+      }
     });
+  }
   return n;
 }
 

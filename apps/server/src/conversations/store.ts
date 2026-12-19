@@ -99,8 +99,8 @@ export function toMessage(m: MessageRow): Message {
     conversationId: m.conversationId,
     seq: m.seq,
     role: m.role,
-    // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26). A place list a mask
-    // changed the shape of reads as the `[숨김]` part, as storage keeps it (#362 round 2).
+    // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26). A place list reads
+    // as storage keeps it (#362 round 3: `placePartAsStored`, the one function its stream and the rescrub use too).
     parts: shownParts(publicParts(MessagePart.array().parse(m.parts))) as Message["parts"],
     runtime: (m.runtime as RuntimeId | null) ?? null,
     model: m.model ?? null,

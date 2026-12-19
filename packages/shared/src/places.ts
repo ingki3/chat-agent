@@ -133,6 +133,12 @@ export const oneMask = (t: string) => t.split(SKILL_REDACTED).join(REDACTED);
 
 const degrees = (v: number) => v.toFixed(7);
 
+/** Where the first mask in `t` starts (`hasMask`'s two markers), or Infinity: none. */
+function firstMask(t: string): number {
+  const at = [t.indexOf(REDACTED), t.indexOf(SKILL_REDACTED)].filter((k) => k >= 0);
+  return at.length ? Math.min(...at) : Infinity;
+}
+
 /**
  * The server's link for a place (`placeMapUrl`): its coordinates when it has them, else its name and address — the
  * same rule whether or not any place of the list has coordinates. Null: nothing to search for (such a place is not
@@ -146,9 +152,12 @@ export function placeMapUrl(
     query = `${degrees(p.lat)},${degrees(p.lng)}`;
   else {
     const words = [p.name, p.roadAddress || p.address].filter(Boolean).join(" ");
-    // Masked words make no link (#362 C15): the mask is not something to search for, and a link must never carry it.
-    if (hasMask(words)) return null;
-    query = [...words].slice(0, PLACE_LIMITS.mapQuery).join("").trim();
+    // The words the link searches for — the first 150 characters — decided first (#362 round 3). A mask that starts
+    // in them makes no link (C15: the mask is nothing to search for, and a link never carries it); one past them
+    // leaves the link, as a secret registered after the answer leaves it (its stored link never held those words).
+    const used = [...words].slice(0, PLACE_LIMITS.mapQuery).join("");
+    if (firstMask(words) < used.length) return null;
+    query = used.trim();
     if (!query) return null;
   }
   return `${MAP_SEARCH}?${new URLSearchParams({ api: "1", query }).toString()}`;

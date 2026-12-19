@@ -803,40 +803,52 @@ export function storedParts(
 }
 
 /** A place list (#362): the `table` part with its `map`. */
-const isPlacePart = (p: unknown): boolean =>
+const isPlacePart = (p: unknown): p is MessagePart =>
   !!p && typeof p === "object" && (p as { type?: unknown }).type === "table" && "map" in p;
 
+/** A run event that is a place list's update (#362) — its part is `placePartAsStored`'s (`placeEventAsStored`). */
+export const isPlaceUpdate = (e: unknown): boolean =>
+  !!e &&
+  typeof e === "object" &&
+  (e as { type?: unknown }).type === "part_update" &&
+  isPlacePart((e as { part?: unknown }).part);
+
 /**
- * A place list as every reader gets it (#362 round 2 — the storage rule of `storedParts` for this part, wherever it
- * is read): masked value by value; if a mask changed more than its body text (a coordinate that is a secret's text —
- * a number turned into the mask), the `[숨김]` text part (`replacementPart`) — what storage and the background rescrub
- * make of it. So a secret registered after an answer was stored reads the same before and after the rescrub, in the
- * message, in a share and in a replayed stream. `before`: the part as stored; `after`: it masked by value.
+ * A place list as it is stored — and as every reader gets it (#362 round 3): the one function the answer's update
+ * (`RunManager`), the message read (`shownParts`), a replayed stream and the background rescrub of its update
+ * (`placeEventAsStored`) all take it from. The part, as stored, judged as a new answer's parts are (`storedParts`):
+ * masked by value with the stored rules (a value that ends in a secret's first characters too), its structure kept,
+ * then its JSON text checked; what cannot be kept is the `[숨김]` text part (`replacementPart`). So a secret registered
+ * after the answer was stored reads the same before and after the rescrub — in the message, in a share and in a
+ * replayed stream — whether a value holds it or only the part's JSON text does.
  */
-export function placePartAsShown<P>(before: P, after: P): P | MessagePart {
-  return after === before || !isPlacePart(before) || keptStructure(before, after, PART_SPEC)
-    ? after
-    : replacementPart();
+export function placePartAsStored(part: MessagePart, registry: KnownSecrets = knownSecrets): MessagePart {
+  const r = storedParts([part], { registry });
+  return r.ok ? r.value[0]! : replacementPart();
 }
 
-/** Parts as read (`toMessage`): masked by value (`scrubParts`), a place list by `placePartAsShown`. */
+/**
+ * Parts as read (`toMessage`) and as a restart's partial answer is saved again (`RunManager.recover`): masked by
+ * value (`scrubParts`), a place list by `placePartAsStored`.
+ */
 export function shownParts<P>(parts: P[], registry: KnownSecrets = knownSecrets): (P | MessagePart)[] {
   const masked = scrubParts(parts, { registry });
-  return masked === parts ? parts : masked.map((p, k) => placePartAsShown<P>(parts[k]!, p));
+  return parts.map((p, k) => (isPlacePart(p) ? placePartAsStored(p, registry) : masked[k]!));
 }
 
 /**
- * A run event as replayed and as the background rescrub stores it (#362 round 2): a `part_update` of a place list
- * carries the part as `placePartAsShown` makes it — the `[숨김]` part where a mask changed the list's shape — the same
- * part the stored message holds. `before`: the event as stored; `after`: it masked by value. Every other event as it
- * was masked.
+ * A run event as replayed and as the background rescrub stores it (#362 round 3): a place list's update
+ * (`isPlaceUpdate`) carries `placePartAsStored` of its part as stored — the part its message holds — and the rest of
+ * the event as `masked` (the event masked as one run's stream). Every other event as `masked`.
  */
-export function eventAsShown(before: unknown, after: unknown): unknown {
-  const b = before as { type?: unknown; part?: unknown } | null;
-  const a = after as { type?: unknown; part?: unknown } | null;
-  if (!b || !a || b.type !== "part_update" || a.type !== "part_update" || a.part === b.part) return after;
-  const part = placePartAsShown(b.part, a.part);
-  return part === a.part ? after : { ...a, part };
+export function placeEventAsStored(
+  stored: unknown,
+  masked: unknown,
+  registry: KnownSecrets = knownSecrets,
+): unknown {
+  if (!isPlaceUpdate(stored)) return masked;
+  const part = placePartAsStored((stored as { part: MessagePart }).part, registry);
+  return part === (masked as { part?: unknown }).part ? masked : { ...(masked as object), part };
 }
 
 /**
