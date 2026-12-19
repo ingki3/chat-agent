@@ -105,11 +105,25 @@ export function expectSameWithBom(parts: readonly MessagePart[]): void {
       pos += q.text.length;
       return q;
     });
+    const name = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join(" / ");
+    const label = `${JSON.stringify(name.slice(0, 80))} @ parts ${places.join(",")}`;
+    const raw = checked(withBom);
+    // Before any position is moved back (#370 review 10): no unit, marker or flagged range starts on a U+FEFF put in —
+    // the U+FEFF is in none, and a start one early, on it, would read as the start right after it once moved back —
+    // and each marker is where its `[n]` is written.
+    const notes = [raw.carried, raw.unbacked].filter((n) => n !== null);
+    const markers = [...raw.markers, ...raw.ends, ...notes.flatMap((n) => n.markers)];
+    const ranges = [...raw.units, ...raw.missing, ...notes.flatMap((n) => n.missing), ...markers];
+    expect(
+      ranges.filter((r) => at.includes(r.start)),
+      label,
+    ).toEqual([]);
+    const all = withBom.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+    for (const m of markers) expect(all.slice(m.start, m.end), label).toMatch(new RegExp(`^\\[0*${m.n}\\]$`));
     // Every position after a U+FEFF one earlier: the answer read as without them.
-    const got: unknown = JSON.parse(JSON.stringify(checked(withBom)), (key, x: unknown) =>
+    const got: unknown = JSON.parse(JSON.stringify(raw), (key, x: unknown) =>
       (key === "start" || key === "end") && typeof x === "number" ? x - at.filter((s) => s < x).length : x,
     );
-    const name = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join(" / ");
-    expect(got, `${JSON.stringify(name.slice(0, 80))} @ parts ${places.join(",")}`).toEqual(want);
+    expect(got, label).toEqual(want);
   }
 }

@@ -12,7 +12,7 @@ import {
   splitBlocks,
   uncitedUnits,
 } from "@agentlee/shared";
-import { citationNote, missingUnits } from "../src/citations/checker.js";
+import { citationNote, missingUnits, textPartStarts } from "../src/citations/checker.js";
 import { summaryOf } from "../src/research/engine.js";
 import { cleanReport, previewOf, type ReportCitation } from "../src/research/report.js";
 import { carry, checked, expectSameWithBom, noSources } from "./fixtures/bom-contrast.js";
@@ -124,6 +124,27 @@ const positions = (t: string) => {
   };
 };
 
+/**
+ * Before a result is moved back (#370 review 10): what of it starts on the U+FEFF put in at `at` — nothing may (it is
+ * in no range, and a start one early, on it, would read as the right start once moved back) — and every marker that is
+ * not where its `[n]` is written. A block's start is the U+FEFF's own place, not a range.
+ */
+const misplaced = (t: string, value: Record<string, unknown>, at: number): unknown[] => {
+  const out: unknown[] = [];
+  for (const [key, v] of Object.entries(value)) {
+    if (key === "blocks") continue;
+    JSON.parse(JSON.stringify(v ?? null), (k, x: unknown) => {
+      if (k === "start" && x === at) out.push(key);
+      if (x && typeof x === "object" && "n" in x && "start" in x && "end" in x) {
+        const m = x as { n: number; start: number; end: number };
+        if (!new RegExp(`^\\[0*${m.n}\\]$`).test(t.slice(m.start, m.end))) out.push([key, m]);
+      }
+      return x;
+    });
+  }
+  return out;
+};
+
 /** Every position after `at` one earlier: a result with one character put in at `at`, read as without it. */
 const without = (value: unknown, at: number): unknown =>
   JSON.parse(JSON.stringify(value), (key, x: unknown) =>
@@ -140,7 +161,9 @@ describe("#370: a raw U+FEFF at a block's start — the parser's byte order mark
       let at = 0;
       for (const block of splitBlocks(t)) {
         const t2 = `${t.slice(0, at)}${BOM}${t.slice(at)}`;
-        expect(without(positions(t2), at), `${JSON.stringify(t.slice(0, 30))} @ ${at}`).toEqual(before);
+        const got = positions(t2);
+        expect(misplaced(t2, got, at), `${JSON.stringify(t.slice(0, 30))} @ ${at}`).toEqual([]);
+        expect(without(got, at), `${JSON.stringify(t.slice(0, 30))} @ ${at}`).toEqual(before);
         at += block.length;
         tried++;
       }
@@ -279,6 +302,51 @@ describe("#370: a raw U+FEFF at a block's start — the parser's byte order mark
       expectSameWithBom(parts);
     }
   });
+
+  it("C8 · uncitedUnits and sentenceEndMarkers by default read the units and markers part by part", () => {
+    // #370 review 10: by default `수치[1]` / `(추가)` were read as one text — `[1](추가)` a link, the paragraph flagged
+    // — and with a U+FEFF at the second part's start not: the same parts for the defaults as for the words.
+    const t = "수치[1](추가)";
+    const starts = [0, 5];
+    const units = citationUnits(t, starts);
+    const given = uncitedUnits(t, units, citationMarkers(t, units, starts), starts);
+    expect(given).toEqual([]);
+    expect(uncitedUnits(t, undefined, undefined, starts)).toEqual(given);
+    expect(uncitedUnits(`수치[1]${BOM}(추가)`, undefined, undefined, starts)).toEqual([]);
+    expect(sentenceEndMarkers(t, undefined, starts)).toEqual(sentenceEndMarkers(t, units, starts));
+  });
+
+  it(
+    "C8 · many blocks begun with U+FEFF: the check reads them in time linear in them",
+    { timeout: 60000 },
+    () => {
+      // #370 review 10: each position was taken to the text the parser reads by counting every U+FEFF before it — the
+      // check of 6,000 such paragraphs took 311 ms where it took 4 without them. Now about the same as without.
+      const n = 6000;
+      const best = (t: string) => {
+        const parts: MessagePart[] = [
+          { type: "tool_call", id: "w", name: "mcp__agentlee__web_fetch", input: {} },
+          { type: "tool_result", callId: "w", output: {}, isError: false },
+          { type: "text", text: t },
+        ];
+        const starts = textPartStarts(parts);
+        const units = citationUnits(t, starts);
+        const markers = citationMarkers(t, units, starts);
+        let ms = Infinity;
+        let flagged = 0;
+        for (let i = 0; i < 3; i++) {
+          const t0 = performance.now();
+          flagged = missingUnits(t, parts, units, markers).length;
+          ms = Math.min(ms, performance.now() - t0);
+        }
+        return { ms, flagged };
+      };
+      const plain = best("가.\n\n".repeat(n));
+      const marked = best(`${BOM}가.\n\n`.repeat(n));
+      expect([plain.flagged, marked.flagged]).toEqual([n, n]);
+      expect(marked.ms).toBeLessThan(4 * plain.ms + 100);
+    },
+  );
 });
 
 describe("#370 (spec v5): the report's cleanup and its preview take every U+FEFF out — the result is the one without them", () => {

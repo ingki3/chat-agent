@@ -323,10 +323,18 @@ export function readText(text: string, partStarts: readonly number[] = [0]): Rea
     read += text.slice(from, at);
     from = at + 1;
   }
-  return {
-    text: read + text.slice(from),
-    index: (at) => at - skipped.filter((s) => s < at).length,
+  // How many of them stand before `at`: a binary search of `skipped`, which is in order (#370 review 10 — counted one
+  // by one for each position, a check of many such blocks took time quadratic in them).
+  const before = (at: number) => {
+    let lo = 0;
+    for (let hi = skipped.length; lo < hi;) {
+      const mid = (lo + hi) >> 1;
+      if (skipped[mid]! < at) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   };
+  return { text: read + text.slice(from), index: (at) => at - before(at) };
 }
 
 const startOf = (n: Nodes) => n.position?.start.offset;
@@ -834,10 +842,11 @@ function inExpression(text: string, start: number): boolean {
  */
 export function sentenceEndMarkers(
   text: string,
-  units: readonly CitationUnit[] = citationUnits(text),
+  /** By default the answer's units part by part (`citationUnits(text, partStarts)`). */
+  units?: readonly CitationUnit[],
   partStarts: readonly number[] = [0],
 ): CitationMarker[] {
-  const all = citationMarkers(text, units, partStarts);
+  const all = citationMarkers(text, units ?? citationUnits(text, partStarts), partStarts);
   // Each text part as the screen shows it (#265 reviews 12–13): its visible text — emphasis marks are not what
   // follows a marker (`**출처: 보고서 [1]**`) — and its end is a line end; markers side by side never join across
   // parts, and the next part's first characters are not what follows a marker.
@@ -1038,16 +1047,21 @@ function lastSentence(text: string, u: TextRange): TextRange {
  */
 export function uncitedUnits(
   text: string,
-  units: readonly CitationUnit[] = citationUnits(text),
-  /** The answer's markers (`citationMarkers(text, units, partStarts)` — the chips, part by part). */
-  markers: readonly CitationMarker[] = citationMarkers(text, units),
-  /** Where each text part starts: the words are read as the parser reads them (`readText`). */
+  /** By default the answer's units part by part (`citationUnits(text, partStarts)`). */
+  units?: readonly CitationUnit[],
+  /** The answer's markers — by default `citationMarkers(text, units, partStarts)`: the chips, part by part. */
+  markers?: readonly CitationMarker[],
+  /** Where each text part starts: the default units and markers are read part by part, the words as parsed. */
   partStarts: readonly number[] = [0],
 ): TextRange[] {
-  const cited = (r: TextRange) => markers.some((m) => m.start >= r.start && m.end <= r.end);
+  // One set of parts for all of it (#370 review 10: the default markers were the whole text's — a part's last `[1]`
+  // before the next part's `(` read as a link).
+  const all = units ?? citationUnits(text, partStarts);
+  const chips = markers ?? citationMarkers(text, all, partStarts);
+  const cited = (r: TextRange) => chips.some((m) => m.start >= r.start && m.end <= r.end);
   const read = readText(text, partStarts);
   const words = (r: TextRange) => read.text.slice(read.index(r.start), read.index(r.end));
-  const blocks = units.filter((u) => !u.inline);
+  const blocks = all.filter((u) => !u.inline);
   const tableCited = (u: CitationUnit) => {
     // A drawn chart or card (#265 replan 2): its sentence before and its `출처:` line after, both found on the
     // visible text (`shownNeighbours`).
