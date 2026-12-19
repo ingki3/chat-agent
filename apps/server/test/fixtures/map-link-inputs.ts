@@ -184,6 +184,17 @@ export const HTML_LINKS: readonly (readonly [string, number])[] = [
   [`<frameset><frame src="${G}"></frameset>`, 1],
 ];
 
+/**
+ * Round 5: the parser's repairs of misnested markup the check does not follow (the documented limit): a link the parser
+ * repeats (the adoption agency, the reconstruction of formatting elements) is counted once, as written. Each row: the
+ * markup, the browser's count, the check's.
+ */
+export const HTML_REPAIRS: readonly (readonly [string, number, number])[] = [
+  [`<p><a href="${G}">x</p>y`, 2, 1],
+  [`<a href="${G}"><div>x</a>y</div>`, 2, 1],
+  [`<b><a href="${G}">x</b>y`, 2, 1],
+];
+
 /** HTML versions whose map address is text on the page: counted where it ends at `/maps`, as in a Markdown text. */
 export const HTML_TEXT: readonly (readonly [string, number])[] = [
   [`<p>${G}</p>`, 1],
@@ -284,6 +295,20 @@ const MARKDOWN_PIECES = [
   "www.",
   `${G}&amp;`,
   "\t",
+  // A link's text holding an address (its own or not), a picture's description, addresses the page writes encoded
+  // (not their own text then), math, a footnote calling itself, items and fences inside items.
+  `[${G}](https://example.com)`,
+  `[**${G}**](${G})`,
+  `![${G}](x)`,
+  `[${G}](${G})`,
+  `${G}/한글`,
+  `<${G}/한글>`,
+  `x${G}`,
+  `1${G}`,
+  "$" + G + "$",
+  "[^1]:[^1]",
+  "    - 항목",
+  "  ```",
 ];
 
 /** A small 32-bit generator (mulberry32): the same numbers for a seed, from 0 (inclusive) to 1. */
@@ -400,16 +425,17 @@ export function htmlDocuments(count: number, seed: number): string[] {
     if (foreign) {
       if (r < 0.45)
         return `<a ${pick(next, ["href", "xlink:href"])}=${url()}>${nodes(depth + 1, true, true)}</a>`;
-      if (r < 0.5) return pick(next, ["<title/>", "<style/>", "<script/>", "<desc/>"]);
+      if (r < 0.5) return pick(next, ["<title/>", "<desc/>", "<g/>"]);
       if (r < 0.6) {
         const tag = pick(next, ["title", "desc"]);
         return `<${tag}>${nodes(depth + 1, inA, false)}</${tag}>`;
       }
       if (r < 0.65) return `<foreignObject>${nodes(depth + 1, inA, false)}</foreignObject>`;
       if (r < 0.75) return `<![CDATA[${raw()}${text()}]]>`;
+      // In SVG a style or a script holds markup (not raw text): only text here, so the elements stay as written.
       if (r < 0.85) {
         const tag = pick(next, ["style", "script"]);
-        return `<${tag}>${raw()}${raw()}</${tag}>`;
+        return `<${tag}>${text()}${text()}</${tag}>`;
       }
       return `<g>${nodes(depth + 1, inA, true)}</g>`;
     }

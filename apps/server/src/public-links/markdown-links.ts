@@ -1,58 +1,146 @@
-import { decodeReferences } from "./references.js";
+import { isVisualLang, parseVisualBlock, UNCLOSED_REASON, visualFailText } from "@agentlee/shared";
+import { visualBlockHtml } from "../artifacts/visual.js";
+import { decodeMarkdownReferences } from "./references.js";
 
 /**
- * The addresses of a Markdown version as its page has them (#362 C11, round 4): the server's renderer
- * (`markdownHtml`: micromark with GFM) read without running it — its own cost grows faster than its input on some texts
- * (nested brackets, unclosed comments, runs of emphasis). This reader follows its grammar where the grammar decides an
- * address — the blocks (block quotes and list items, fenced and indented code, headings, breaks, HTML blocks, GFM
- * tables, reference definitions, paragraphs) and the inlines (code spans, autolinks, raw HTML, links and pictures with
- * their destinations or references) — in time linear in the text, and hands out:
- * - `link(href)`: each link the page has — an inline link's or a picture's destination, a used reference's, an
- *   autolink's (the server's page makes a picture a link too);
- * - `text(t)`: text the page shows as it is written — code, raw HTML;
- * - `plain(t)`: the rest of the text, where a bare address is a link (GFM autolink literal) — a link's text that is
- *   its own address is the link, not handed out again.
- * An unused reference definition is not on the page.
+ * The page of a Markdown version (#362 C11, rounds 4–5): what the server's renderer (`markdownHtml` — micromark with
+ * GFM and math) makes of it, read without running it — its own cost grows faster than its input on some texts. This
+ * reader follows its grammar in time linear in the text and hands out what its page has:
+ * - `link(href)`: each link — a link's or a picture's destination, a reference's, an autolink's or a bare address's
+ *   (GFM), as the renderer writes it (`normalizeUri`, unsafe protocols empty; the page makes a picture a link);
+ * - `text(t, link)`: each text node of the page — split where the page has an element (emphasis, code, a link, a
+ *   break…), its character references read — with the address of the link it is in;
+ * - `html(h)`: a visual block's markup (#265: drawn as its page draws it).
+ * Footnotes (GFM) are on the page when called — from anywhere, a definition no one sees included. Text inside math is
+ * its source (the page's annotation; a `\text{…}` inside it is counted once, as written).
  */
-export type MarkdownSinks = {
+export type PageSink = {
   link: (href: string) => void;
-  text: (t: string) => void;
-  plain: (t: string) => void;
+  text: (t: string, link: string | undefined) => void;
+  html: (h: string) => void;
 };
 
-const PUNCT = /^[!-/:-@[-`{-~]$/;
+const PUNCT_ASCII = /^[!-/:-@[-`{-~]$/;
 const isBlank = (s: string) => /^[ \t]*$/.test(s);
 const spacesAt = (s: string, from = 0) => {
   let i = from;
   while (s[i] === " ") i++;
   return i - from;
 };
+const isAsciiAlpha = (c: string | undefined) => !!c && /^[A-Za-z]$/.test(c);
+const isAsciiAlnum = (c: string | undefined) => !!c && /^[A-Za-z0-9]$/.test(c);
+const isWhitespace = (c: string | undefined) => c === undefined || /\s/.test(c);
+const isPunctuation = (c: string | undefined) => !!c && /^[\p{P}\p{S}]$/u.test(c);
 
-/** A destination or label as the renderer reads it: backslash escapes and character references. */
-const unescape = (s: string) => decodeReferences(s.replace(/\\([!-/:-@[-`{-~])/g, "$1"), true);
+/** Whether a text holds white space or an ASCII control character (an autolink holds none). */
+const hasSpaceOrControl = (t: string) => {
+  for (let k = 0; k < t.length; k++) {
+    const code = t.charCodeAt(k);
+    if (code <= 32 || code === 127 || /\s/.test(t[k]!)) return true;
+  }
+  return false;
+};
 
-/** A reference label as the renderer matches it: case folded, white space collapsed. */
-const normalize = (label: string) => label.trim().replace(/\s+/g, " ").toLowerCase().toUpperCase();
+/**
+ * The text nodes math has on the page besides its source (KaTeX's MathML keeps the source as its annotation): the
+ * arguments of the commands it writes as text (`\\text{…}` and its kin, `\\operatorname{…}`).
+ */
+const mathTexts = (source: string): string[] =>
+  [
+    ...source.matchAll(/\\(?:text(?:rm|tt|bf|it|sf|normal|up|md)?|mbox|hbox|operatorname)\s*\{([^{}]*)\}/g),
+  ].map((m) => m[1]!);
+
+/** A label as micromark matches labels: white space collapsed, case folded. */
+const normalize = (label: string) =>
+  label
+    .replace(/[\t\n\r ]+/g, " ")
+    .replace(/^ | $/g, "")
+    .toLowerCase()
+    .toUpperCase();
+
+/** Backslash escapes and character references read (a destination, a title, a label, text). */
+const unescape = (s: string) => decodeMarkdownReferences(s.replace(/\\([!-/:-@[-`{-~])/g, "$1"));
+
+/** micromark's `normalizeUri`: what is not allowed in an address percent-encoded (a valid `%XX` kept). */
+function normalizeUri(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 37 && isAsciiAlnum(value[i + 1]) && isAsciiAlnum(value[i + 2])) {
+      out += value.slice(i, i + 3);
+      i += 2;
+    } else if (code < 128) {
+      const ch = value[i]!;
+      out += /[!#$&-;=?-Z_a-z~]/.test(ch) ? ch : encodeURIComponent(ch);
+    } else if (code > 55_295 && code < 57_344) {
+      const next = value.charCodeAt(i + 1);
+      if (code < 56_320 && next > 56_319 && next < 57_344) {
+        out += encodeURIComponent(value.slice(i, i + 2));
+        i++;
+      } else out += encodeURIComponent("\ufffd");
+    } else out += encodeURIComponent(value[i]!);
+  }
+  return out;
+}
+const PROTOCOL_HREF = /^(https?|ircs?|mailto|xmpp)$/i;
+const PROTOCOL_SOURCE = /^https?$/i;
+/** micromark's `sanitizeUri`: normalized, and empty when its protocol is not one of `protocol`. */
+function sanitizeUri(url: string, protocol?: RegExp): string {
+  const value = normalizeUri(url);
+  if (!protocol) return value;
+  const colon = value.indexOf(":");
+  const q = value.indexOf("?");
+  const hash = value.indexOf("#");
+  const slash = value.indexOf("/");
+  if (
+    colon < 0 ||
+    (slash > -1 && colon > slash) ||
+    (q > -1 && colon > q) ||
+    (hash > -1 && colon > hash) ||
+    protocol.test(value.slice(0, colon))
+  )
+    return value;
+  return "";
+}
 
 // ---- blocks ----
 
-type Container = { kind: "quote" } | { kind: "item"; indent: number };
+/** A list (its items in a row with the same marker): loose when blank lines are between its items or blocks. */
+type List = { marker: string; loose: boolean };
+type Container =
+  | { kind: "quote" }
+  | { kind: "item"; indent: number; list: List; empty: boolean }
+  | { kind: "note"; label: string; items: Item[] };
 type Leaf =
-  | { kind: "paragraph"; lines: string[] }
+  | { kind: "paragraph"; lines: string[]; indents: number[] }
   | { kind: "table"; cells: number }
-  | { kind: "fence"; char: string; length: number; indent: number }
-  | { kind: "html"; end: RegExp | undefined }
-  | { kind: "code" };
+  | { kind: "fence"; char: string; length: number; indent: number; lang: string; lines: string[] }
+  | { kind: "math"; length: number; indent: number; lines: string[] }
+  | { kind: "html"; end: RegExp | undefined; lines: string[] }
+  | { kind: "code"; lines: string[] };
 
-/** A table row's cells (GFM): split at a `|` not escaped, the outer pipes optional; `\|` is a `|` of the cell. */
+/** What the page shows of one block: inline content, a text as it is, or a visual block's markup. */
+type Item =
+  | { kind: "inline"; text: string }
+  | { kind: "text"; text: string }
+  | { kind: "lines"; lines: string[]; slurp: Slurp; math?: boolean }
+  | { kind: "html"; html: string };
+/**
+ * Whether the renderer drops the line endings of a code, HTML or math block (micromark's `slurpAllLineEndings`, still
+ * set from what came before it: definitions with no paragraph, a paragraph of a tight list's item) — a list's known
+ * only when it ends: then from its looseness.
+ */
+type Slurp = boolean | List;
+const slurps = (x: Slurp) => (typeof x === "boolean" ? x : !x.loose);
+
+/** A table row's cells as GFM splits them: at a `|` not escaped (in code too), the outer pipes optional, trimmed. */
 function cellsOf(row: string): string[] {
-  const t = row.trim();
   const out: string[] = [];
   let cur = "";
-  for (let i = 0; i < t.length; i++) {
-    const c = t[i]!;
-    if (c === "\\" && t[i + 1] === "|") {
-      cur += "|";
+  for (let i = 0; i < row.length; i++) {
+    const c = row[i]!;
+    if (c === "\\" && (row[i + 1] === "|" || row[i + 1] === "\\")) {
+      cur += c + row[i + 1];
       i++;
     } else if (c === "|") {
       out.push(cur);
@@ -60,21 +148,85 @@ function cellsOf(row: string): string[] {
     } else cur += c;
   }
   out.push(cur);
+  const t = row.trim();
   if (t.startsWith("|")) out.shift();
-  if (t.endsWith("|") && !t.endsWith("\\|") && out.length) out.pop();
-  return out;
+  if (out.length > 1 && /\|[ \t]*$/.test(row) && !/\\\|[ \t]*$/.test(row) && !out.at(-1)!.trim()) out.pop();
+  return out.map((c) => c.trim());
 }
-const DELIMITER_CELL = /^[ \t]*:?-+:?[ \t]*$/;
-/** A table's delimiter row: cells of `-` (with optional `:`), and a `|`. */
-const isDelimiterRow = (line: string) =>
-  line.includes("|") && cellsOf(line).length > 0 && cellsOf(line).every((c) => DELIMITER_CELL.test(c));
+
+/** A table's header row as micromark counts it (its `size`), or -1 when it cannot head a table. */
+function headSize(line: string): number {
+  let size = 0;
+  let sizeB = 0;
+  let seen = false;
+  let i = 0;
+  if (line[0] !== "|") {
+    seen = true;
+    sizeB = 1;
+  }
+  while (i < line.length) {
+    const c = line[i]!;
+    if (c === " " || c === "\t") {
+      i++;
+      continue;
+    }
+    sizeB++;
+    if (seen) {
+      seen = false;
+      size++;
+    }
+    if (c === "|") {
+      seen = true;
+      i++;
+      continue;
+    }
+    while (i < line.length && line[i] !== "|" && line[i] !== " " && line[i] !== "\t")
+      i += line[i] === "\\" && (line[i + 1] === "\\" || line[i + 1] === "|") ? 2 : 1;
+  }
+  return sizeB > 1 ? size : -1;
+}
+
+/** A delimiter row (micromark): its cell count when it is one for a header of `size` cells, else -1. */
+function delimiterCells(line: string, size: number): number {
+  if (spacesAt(line) > 3) return -1;
+  let i = spacesAt(line);
+  let seen = false;
+  let cells = 0;
+  for (;;) {
+    if (line[i] === "|") {
+      seen = true;
+      i++;
+      while (line[i] === " " || line[i] === "\t") i++;
+      if (i >= line.length) break;
+    }
+    if (line[i] !== ":" && line[i] !== "-") return -1;
+    cells++;
+    if (line[i] === ":") {
+      seen = true;
+      i++;
+    }
+    if (line[i] !== "-") return -1;
+    while (line[i] === "-") i++;
+    if (line[i] === ":") {
+      seen = true;
+      i++;
+    }
+    while (line[i] === " " || line[i] === "\t") i++;
+    if (i >= line.length) break;
+    if (line[i] !== "|") return -1;
+  }
+  return seen && cells === size ? cells : -1;
+}
 
 const ATX = /^ {0,3}#{1,6}(?:[ \t]|$)/;
 const BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const SETEXT = /^ {0,3}(?:=+|-+)[ \t]*$/;
 const FENCE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
+const MATH_FENCE = /^( {0,3})(\${2,})(.*)$/;
 const QUOTE = /^ {0,3}>/;
 const LIST = /^( {0,3})([-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
+/** A footnote definition's start (GFM): `[^label]:`, the label without white space or `[`. */
+const NOTE = /^ {0,3}\[\^((?:[^\s[\]\\]|\\[[\\\]]|\\(?![[\\\]]))+)\]:[ \t]*/;
 const HTML_TAGS =
   "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|" +
   "fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|" +
@@ -91,8 +243,6 @@ function htmlBlockEnd(line: string): RegExp | undefined {
   if (/^<![a-z]/.test(t)) return />/;
   return undefined;
 }
-
-/** An HTML block's start that may interrupt a paragraph (kinds 1–6) — and kind 7, which may not. */
 const HTML_START = new RegExp(
   `^ {0,3}(?:<(?:script|pre|style|textarea)(?:[ \\t>]|$)|<!--|<\\?|<![A-Za-z]|<!\\[CDATA\\[|</?(?:${HTML_TAGS})(?:[ \\t/>]|$))`,
   "i",
@@ -101,7 +251,7 @@ const HTML_START_7 =
   /^ {0,3}<\/?[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>[ \t]*$/;
 /** A reference definition at the start of a paragraph's text (the destination may be on the next line). */
 const DEFINITION =
-  /^ {0,3}\[((?:[^\\[\]]|\\.){1,999})\]:[ \t]*\n?[ \t]*(?:<([^<>\n]*)>|([^\s<]\S*))(?:(?:[ \t]*\n[ \t]*|[ \t]+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*(?:\n|$)/;
+  /^ {0,3}\[((?:[^\\[\]]|\\.){1,999})\]:[ \t]*\n?[ \t]*(?:<((?:[^<>\n\\]|\\.)*)>|([^\s<]\S*))(?:(?:[ \t]*\n[ \t]*|[ \t]+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\)))?[ \t]*(?:\n|$)/;
 
 /** A paragraph's reference definitions taken into `defs` (the first of a label kept); what is left of it. */
 function definitionsOf(text: string, defs: Map<string, string>): string {
@@ -109,32 +259,124 @@ function definitionsOf(text: string, defs: Map<string, string>): string {
   for (;;) {
     const m = DEFINITION.exec(rest);
     if (!m || !m[1]!.trim()) return rest;
+    // A raw destination's parentheses must balance.
+    if (m[3] !== undefined && !balanced(m[3])) return rest;
     const label = normalize(m[1]!);
     if (!defs.has(label)) defs.set(label, unescape(m[2] ?? m[3]!));
     rest = rest.slice(m[0].length);
   }
 }
+function balanced(s: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\") i++;
+    else if (s[i] === "(") {
+      if (++depth > 32) return false;
+    } else if (s[i] === ")" && --depth < 0) return false;
+  }
+  return depth === 0;
+}
 
-type Segment = { inline: boolean; text: string };
+type Blocks = {
+  /** The document's own blocks. */
+  body: Item[];
+  /** Each footnote's blocks (its first definition), by label. */
+  notes: Map<string, Item[]>;
+  /** The blocks of footnotes defined again (read for their calls only). */
+  again: Item[];
+  defs: Map<string, string>;
+};
 
-/** A Markdown text's blocks (one pass over its lines): its inline contents and shown texts, its definitions. */
-function blocksOf(md: string): { segments: Segment[]; defs: Map<string, string> } {
-  const lines = md.replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n");
-  const segments: Segment[] = [];
+/** A Markdown text's blocks, one pass over its lines. */
+function blocksOf(md: string): Blocks {
+  // Tabs as the columns they reach (stops of four), as the renderer counts indentation.
+  const lines = md
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\t")) return line;
+      let out = "";
+      for (const c of line) out += c === "\t" ? " ".repeat(4 - (out.length % 4)) : c;
+      return out;
+    });
+  const body: Item[] = [];
+  const notes = new Map<string, Item[]>();
+  /** Footnotes defined again: read for their calls, never on the page. */
+  const again: Item[] = [];
   const defs = new Map<string, string>();
   const stack: Container[] = [];
   let leaf: Leaf | undefined;
   let leafDepth = 0;
+  let slurp: Slurp = false;
+  /** The list each depth's last item was in, while that list may go on (a new item there with its marker). */
+  const lastList: (List | undefined)[] = [];
+  /** Blank lines since the last line with content. */
+  let blank = false;
+  const target = (): Item[] => {
+    for (let k = stack.length - 1; k >= 0; k--) {
+      const c = stack[k]!;
+      if (c.kind === "note") return c.items;
+    }
+    return body;
+  };
+  const emit = (item: Item) => target().push(item);
   const open = (l: Leaf) => {
     leaf = l;
     leafDepth = stack.length;
   };
-  const closeLeaf = () => {
-    if (leaf?.kind === "paragraph") {
-      const rest = definitionsOf(leaf.lines.join("\n"), defs);
-      if (rest.trim()) segments.push({ inline: true, text: rest });
+  const emitFence = (f: Extract<Leaf, { kind: "fence" }>, closed: boolean) => {
+    if (!isVisualLang(f.lang)) {
+      emit({ kind: "lines", lines: f.lines, slurp });
+      return;
     }
+    if (closed) {
+      const r = parseVisualBlock(f.lang, f.lines.join("\n"));
+      if (r.ok) {
+        emit({ kind: "html", html: visualBlockHtml(r.block) });
+        return;
+      }
+      emit({ kind: "lines", lines: f.lines, slurp });
+      emit({ kind: "text", text: visualFailText(f.lang, r.reason) });
+      return;
+    }
+    emit({ kind: "lines", lines: f.lines, slurp });
+    emit({ kind: "text", text: visualFailText(f.lang, UNCLOSED_REASON) });
+  };
+  const closeLeaf = (setext = false) => {
+    const l = leaf;
     leaf = undefined;
+    if (!l) return;
+    if (l.kind === "paragraph") {
+      const rest = definitionsOf(l.lines.join("\n"), defs);
+      if (rest.trim()) {
+        emit({ kind: "inline", text: rest });
+        // After a paragraph: a tight list item's keeps dropping line endings (as its list turns out); else none.
+        const top = stack[leafDepth - 1];
+        slurp = !setext && top?.kind === "item" && leafDepth === stack.length ? top.list : false;
+      } else slurp = !setext;
+      return;
+    }
+    if (l.kind === "table") {
+      slurp = false;
+      return;
+    }
+    if (l.kind === "fence") return emitFence(l, false);
+    const block = l.kind === "code" ? trimBlankEnd(l.lines) : l.lines;
+    if (block.length || l.kind === "math")
+      emit({ kind: "lines", lines: block, slurp, math: l.kind === "math" });
+  };
+  /** Containers from `depth` on are closed: a quote's or an item's end lets line endings through again. */
+  const closeTo = (depth: number) => {
+    for (let k = stack.length - 1; k >= depth; k--) {
+      const c = stack[k]!;
+      if (c.kind === "quote" || c.kind === "item") slurp = false;
+      if (c.kind === "item") lastList[k] = c.list;
+      if (c.kind === "note") {
+        if (notes.has(c.label)) again.push(...c.items);
+        else notes.set(c.label, c.items);
+      }
+    }
+    stack.length = depth;
   };
   for (const line of lines) {
     // The open containers this line goes on in.
@@ -147,9 +389,10 @@ function blocksOf(md: string): { segments: Segment[]; defs: Map<string, string> 
         p += m[0].length;
         if (line[p] === " ") p++;
       } else if (!isBlank(line.slice(p))) {
-        if (spacesAt(line, p) < c.indent) break;
-        p += c.indent;
-      }
+        const need = c.kind === "item" ? c.indent : 4;
+        if (spacesAt(line, p) < need) break;
+        p += need;
+      } else if (c.kind === "item" && c.empty) break; // an item begins with at most one blank line
       matched++;
     }
     let rest = line.slice(p);
@@ -158,17 +401,32 @@ function blocksOf(md: string): { segments: Segment[]; defs: Map<string, string> 
       matched < stack.length &&
       leaf?.kind === "paragraph" &&
       !isBlank(rest) &&
-      ![QUOTE, LIST, ATX, BREAK, FENCE, HTML_START].some((re) => re.test(rest))
+      ![QUOTE, LIST, ATX, BREAK, FENCE, HTML_START].some((re) => re.test(rest)) &&
+      !NOTE.test(rest)
     ) {
-      leaf.lines.push(rest);
+      leaf.indents.push(spacesAt(rest));
+      leaf.lines.push(rest.trimStart());
+      blank = false;
       continue;
     }
     if (matched < stack.length) {
-      stack.length = matched;
       if (leafDepth > matched || leaf?.kind === "table") closeLeaf();
+      closeTo(matched);
     }
-    // New containers where the line begins (not inside fenced code or an HTML block).
-    if (leaf?.kind !== "fence" && leaf?.kind !== "html") {
+    // Lists deeper than this line goes are over.
+    if (lastList.length > matched + 1) lastList.length = matched + 1;
+    if (isBlank(rest) && leaf?.kind !== "fence" && leaf?.kind !== "math" && leaf?.kind !== "html") {
+      if (leaf?.kind === "code") leaf.lines.push("");
+      else closeLeaf();
+      blank = true;
+      continue;
+    }
+    let startedItem = false;
+    // A line that goes on in an open paragraph's containers interrupts it: so do all containers it starts (an empty
+    // item or an ordered one not from 1 cannot).
+    const interrupting = leaf?.kind === "paragraph" && leafDepth <= matched;
+    // New containers where the line begins (not inside fenced code, math or an HTML block).
+    if (leaf?.kind !== "fence" && leaf?.kind !== "math" && leaf?.kind !== "html") {
       for (;;) {
         const q = QUOTE.exec(rest);
         if (q) {
@@ -178,35 +436,77 @@ function blocksOf(md: string): { segments: Segment[]; defs: Map<string, string> 
           if (rest[0] === " ") rest = rest.slice(1);
           continue;
         }
+        const n = NOTE.exec(rest);
+        if (n && n[1]!.length <= 999) {
+          closeLeaf();
+          // Its blocks are the footnote's if it is the first definition of its label to end (an inner one first).
+          stack.push({ kind: "note", label: normalize(n[1]!), items: [] });
+          rest = rest.slice(n[0].length);
+          continue;
+        }
         const l = LIST.exec(rest);
         if (l && !BREAK.test(rest)) {
           const after = rest.slice(l[0].length);
-          // An empty item does not interrupt a paragraph.
-          if (leaf?.kind === "paragraph" && leafDepth === stack.length && isBlank(after)) break;
+          // An empty item does not interrupt a paragraph; an ordered one starts one only from 1.
+          if (interrupting) {
+            if (isBlank(after)) break;
+            if (/^\d/.test(l[2]!) && Number(l[2]!.slice(0, -1)) !== 1) break;
+          }
           const gap = spacesAt(after);
           const width = l[0].length + (isBlank(after) || gap >= 5 ? 1 : gap);
           closeLeaf();
-          stack.push({ kind: "item", indent: width });
+          const marker = /^\d/.test(l[2]!) ? l[2]!.slice(-1) : l[2]!;
+          const depth = stack.length;
+          const prev = lastList[depth];
+          // A new item of the list there: blank lines between items make it loose.
+          const list = prev && prev.marker === marker ? prev : { marker, loose: false };
+          if (list === prev && blank) list.loose = true;
+          lastList.length = depth;
+          stack.push({ kind: "item", indent: width, list, empty: isBlank(after) });
+          startedItem = true;
           rest = isBlank(after) ? "" : rest.slice(gap >= 5 ? l[0].length + 1 : width);
           continue;
         }
         break;
       }
     }
+    if (blank && !startedItem) {
+      // Content going on after blank lines in the deepest item it continues: that item's list is loose.
+      for (let k = Math.min(matched, stack.length) - 1; k >= 0; k--) {
+        const c = stack[k]!;
+        if (c.kind === "item") {
+          c.list.loose = true;
+          break;
+        }
+        if (c.kind === "quote") break;
+      }
+    }
+    blank = false;
+    if (!isBlank(rest)) for (const c of stack) if (c.kind === "item") c.empty = false;
     const depth = stack.length;
-    if (leaf && leaf.kind !== "fence" && leafDepth !== depth) closeLeaf();
+    if (leaf && leaf.kind !== "fence" && leaf.kind !== "math" && leafDepth !== depth) closeLeaf();
     if (leaf?.kind === "fence") {
       const f = leaf;
-      if (new RegExp(`^ {0,3}${f.char === "`" ? "`" : "~"}{${f.length},}[ \\t]*$`).test(rest))
+      if (new RegExp(`^ {0,3}${f.char === "`" ? "`" : "~"}{${f.length},}[ \\t]*$`).test(rest)) {
         leaf = undefined;
-      else segments.push({ inline: false, text: rest.slice(Math.min(f.indent, spacesAt(rest))) });
+        emitFence(f, true);
+      } else f.lines.push(rest.slice(Math.min(f.indent, spacesAt(rest))));
+      continue;
+    }
+    if (leaf?.kind === "math") {
+      const m = leaf;
+      if (new RegExp(`^ {0,3}\\\${${m.length},}[ \\t]*$`).test(rest)) {
+        leaf = undefined;
+        emit({ kind: "lines", lines: m.lines, slurp, math: true });
+      } else m.lines.push(rest.slice(Math.min(m.indent, spacesAt(rest))));
       continue;
     }
     if (leaf?.kind === "html") {
-      if (leaf.end ? false : isBlank(rest)) leaf = undefined;
+      const h = leaf;
+      if (h.end ? false : isBlank(rest)) closeLeaf();
       else {
-        segments.push({ inline: false, text: rest });
-        if (leaf.end?.test(rest)) leaf = undefined;
+        h.lines.push(rest);
+        if (h.end?.test(rest)) closeLeaf();
       }
       continue;
     }
@@ -217,24 +517,46 @@ function blocksOf(md: string): { segments: Segment[]; defs: Map<string, string> 
     if (spacesAt(rest) >= 4 && leaf?.kind !== "paragraph") {
       if (leaf?.kind !== "code") {
         closeLeaf();
-        open({ kind: "code" });
+        open({ kind: "code", lines: [] });
       }
-      segments.push({ inline: false, text: rest.slice(4) });
+      (leaf as Extract<Leaf, { kind: "code" }>).lines.push(rest.slice(4));
       continue;
     }
+    if (leaf?.kind === "code") closeLeaf();
     const fence = FENCE.exec(rest);
     if (fence && !(fence[2]![0] === "`" && fence[3]!.includes("`"))) {
       closeLeaf();
-      open({ kind: "fence", char: fence[2]![0]!, length: fence[2]!.length, indent: fence[1]!.length });
+      const info = unescape(fence[3]!.trim()).split(/[ \t]/)[0] ?? "";
+      open({
+        kind: "fence",
+        char: fence[2]![0]!,
+        length: fence[2]!.length,
+        indent: fence[1]!.length,
+        lang: info,
+        lines: [],
+      });
+      continue;
+    }
+    const math = MATH_FENCE.exec(rest);
+    if (math && !math[3]!.includes("$")) {
+      closeLeaf();
+      open({ kind: "math", length: math[2]!.length, indent: math[1]!.length, lines: [] });
       continue;
     }
     if (ATX.test(rest)) {
       closeLeaf();
-      segments.push({ inline: true, text: rest.replace(/^ {0,3}#{1,6}/, "").replace(/[ \t]+#+[ \t]*$/, "") });
+      emit({
+        kind: "inline",
+        text: rest
+          .replace(/^ {0,3}#{1,6}/, "")
+          .replace(/(?:^|[ \t]+)#+[ \t]*$/, "")
+          .trim(),
+      });
       continue;
     }
     if (leaf?.kind === "paragraph" && SETEXT.test(rest)) {
-      closeLeaf();
+      // A heading: the paragraph's text is its content (its definitions taken first).
+      closeLeaf(true);
       continue;
     }
     if (BREAK.test(rest)) {
@@ -244,34 +566,43 @@ function blocksOf(md: string): { segments: Segment[]; defs: Map<string, string> 
     if (HTML_START.test(rest) || (leaf?.kind !== "paragraph" && HTML_START_7.test(rest))) {
       closeLeaf();
       const end = htmlBlockEnd(rest);
-      segments.push({ inline: false, text: rest });
+      open({ kind: "html", end, lines: [rest] });
       // A block of kinds 1–5 may end on its first line.
-      if (!end?.test(rest.replace(/^ *<!--/, "").replace(/^ *<\?/, ""))) open({ kind: "html", end });
+      if (end?.test(rest.replace(/^ *<!--/, "").replace(/^ *<\?/, ""))) closeLeaf();
       continue;
     }
     if (leaf?.kind === "table") {
-      for (const c of cellsOf(rest).slice(0, leaf.cells)) segments.push({ inline: true, text: c });
+      for (const c of cellsOf(rest).slice(0, leaf.cells)) emit({ kind: "inline", text: c });
       continue;
     }
     if (leaf?.kind === "paragraph") {
       const header = leaf.lines.at(-1)!;
-      if (isDelimiterRow(rest) && cellsOf(header).length === cellsOf(rest).length) {
+      const size = leaf.lines.length > 1 && leaf.indents.at(-1)! >= 4 ? -1 : headSize(header);
+      const cells = size > 0 ? delimiterCells(rest, size) : -1;
+      if (cells > 0) {
         leaf.lines.pop();
-        const cells = cellsOf(rest).length;
         closeLeaf();
-        for (const c of cellsOf(header)) segments.push({ inline: true, text: c });
+        for (const c of cellsOf(header).slice(0, cells)) emit({ kind: "inline", text: c });
         open({ kind: "table", cells });
         continue;
       }
-      leaf.lines.push(rest);
+      leaf.indents.push(spacesAt(rest));
+      leaf.lines.push(rest.trimStart());
       continue;
     }
     closeLeaf();
-    open({ kind: "paragraph", lines: [rest] });
+    open({ kind: "paragraph", lines: [rest], indents: [spacesAt(rest)] });
   }
   closeLeaf();
-  return { segments, defs };
+  closeTo(0);
+  return { body, notes, again, defs };
 }
+
+const trimBlankEnd = (ls: string[]) => {
+  let n = ls.length;
+  while (n && isBlank(ls[n - 1]!)) n--;
+  return ls.slice(0, n);
+};
 
 // ---- inlines ----
 
@@ -284,177 +615,831 @@ function nextWhere(s: string, pred: (i: number) => boolean): Int32Array {
 }
 
 /**
- * One inline content: its links, shown texts and plain text, in one pass — every look ahead it needs (where a
- * destination, a label, a title or a comment ends) made in advance, so that a failed attempt never reads again.
+ * Runs of one character (backticks, dollars): for each place an opening run may start (its first character not
+ * escaped), the next run of the same length — any run (inside code and math a backslash is a backslash). One pass.
  */
-function inlines(s: string, defs: ReadonlyMap<string, string>, out: MarkdownSinks): void {
+function closersOf(s: string, ch: string, esc: Uint8Array): Map<number, number> {
+  const runs: [number, number][] = [];
+  for (let i = 0; i < s.length;) {
+    if (s[i] === ch) {
+      let j = i;
+      while (s[j] === ch) j++;
+      runs.push([i, j - i]);
+      i = j;
+    } else i++;
+  }
+  const out = new Map<number, number>();
+  const next = new Map<number, number>();
+  for (let k = runs.length - 1; k >= 0; k--) {
+    const [at, length] = runs[k]!;
+    const from = esc[at] ? at + 1 : at;
+    const len = length - (from - at);
+    if (len > 0) {
+      const other = next.get(len);
+      if (other !== undefined) out.set(from, other);
+    }
+    next.set(length, at);
+  }
+  return out;
+}
+
+type Delim = {
+  t: "delim";
+  c: string;
+  /** Characters left (not used by emphasis). */
+  n: number;
+  orig: number;
+  open: boolean;
+  close: boolean;
+  /** Used to close / to open an element (its boundary is before / after what is left). */
+  closed?: boolean;
+  opened?: boolean;
+};
+type Tok =
+  | { t: "text"; s: string; opener?: boolean }
+  | Delim
+  | { t: "atom"; href?: string; s: string; more?: string[] }
+  | { t: "break" }
+  | { t: "openLink"; href: string; image: boolean }
+  | { t: "closeLink" };
+
+type Opener = { tok: number; at: number; image: boolean; active: boolean; delims: number };
+
+const TRAIL = "!\"')*,.:;?_~";
+
+/**
+ * One inline content as the renderer tokenizes it — from the left, each construct where micromark tries it first (a
+ * bare address takes the characters after it, a `[` among them; none while a `[` is open), every look ahead made in
+ * advance (where a destination, a title, a code span, a comment or a bare address ends) — its links made where their
+ * `]` is, emphasis and strikethrough resolved by their own algorithms (linear), and handed out as the page's links and
+ * text nodes. `notes`: the footnotes defined (a call to one is recorded in `called`).
+ */
+function inlines(
+  s: string,
+  defs: ReadonlyMap<string, string>,
+  notes: ReadonlySet<string>,
+  called: Set<string>,
+  out: PageSink,
+  hrefs: Map<string, string>,
+  sources: Map<string, string>,
+): void {
   const n = s.length;
   const esc = new Uint8Array(n);
   for (let i = 1, run = 0; i <= n; i++) {
     run = s[i - 1] === "\\" ? run + 1 : 0;
-    if (i < n && run % 2 === 1 && PUNCT.test(s[i]!)) esc[i] = 1;
+    if (i < n && run % 2 === 1 && PUNCT_ASCII.test(s[i]!)) esc[i] = 1;
   }
-  const is = (c: string) => (i: number) => s[i] === c && !esc[i];
-  const nextSpace = nextWhere(s, (i) => s[i] === " " || s[i] === "\n");
   const nextGt = nextWhere(s, (i) => s[i] === ">");
-  const nextLt = nextWhere(s, (i) => s[i] === "<");
   const nextNl = nextWhere(s, (i) => s[i] === "\n");
-  const nextClose = nextWhere(s, is("]"));
-  const nextOpen = nextWhere(s, is("["));
-  const nextDq = nextWhere(s, is('"'));
-  const nextSq = nextWhere(s, is("'"));
-  const nextRp = nextWhere(s, is(")"));
+  const nextLt = nextWhere(s, (i) => s[i] === "<");
+  const nextSpace = nextWhere(s, (i) => s.charCodeAt(i) <= 32 || s.charCodeAt(i) === 127);
+  const nextClose = nextWhere(s, (i) => s[i] === "]" && !esc[i]);
+  const nextOpen = nextWhere(s, (i) => s[i] === "[" && !esc[i]);
+  const nextDq = nextWhere(s, (i) => s[i] === '"' && !esc[i]);
+  const nextSq = nextWhere(s, (i) => s[i] === "'" && !esc[i]);
+  const nextRp = nextWhere(s, (i) => s[i] === ")" && !esc[i]);
   const nextComment = nextWhere(s, (i) => s.startsWith("-->", i));
-  // A raw destination from k ends at white space, or at the first `)` that takes the parentheses below their level at
-  // k: the next smaller level (levels: unescaped "(" up, ")" down), found for every k in one pass with a stack.
+  const nextPi = nextWhere(s, (i) => s.startsWith("?>", i));
+  const nextCdata = nextWhere(s, (i) => s.startsWith("]]>", i));
+  const nextNotAlpha = nextWhere(s, (i) => !isAsciiAlpha(s[i]));
+  // A raw destination from k ends at white space or a control, at the first `)` that takes the parentheses below their
+  // level at k (`belowAt`); it fails where they go more than 32 above it (`up`, the next place one higher).
   const level = new Int32Array(n + 1);
   for (let i = 0; i < n; i++)
     level[i + 1] = level[i]! + (esc[i] ? 0 : s[i] === "(" ? 1 : s[i] === ")" ? -1 : 0);
   const belowAt = new Int32Array(n + 1).fill(n);
+  const up = new Int32Array(n + 2).fill(n + 1);
   {
-    const stack: number[] = [];
+    const below: number[] = [];
+    const above: number[] = [];
     for (let t = n; t >= 0; t--) {
-      while (stack.length && level[stack.at(-1)!]! >= level[t]!) stack.pop();
-      // The `)` just before position stack.top is where the level first drops below level[t].
-      if (stack.length) belowAt[t] = stack.at(-1)! - 1;
-      stack.push(t);
+      while (below.length && level[below.at(-1)!]! >= level[t]!) below.pop();
+      if (below.length) belowAt[t] = below.at(-1)! - 1;
+      below.push(t);
+      while (above.length && level[above.at(-1)!]! <= level[t]!) above.pop();
+      if (above.length) up[t] = above.at(-1)!;
+      above.push(t);
     }
   }
-  // Code spans: each backtick run and the next run of the same length.
-  const closer = new Map<number, number>();
-  {
-    const runs: [number, number][] = [];
-    for (let i = 0; i < n;) {
-      if (s[i] === "`" && !esc[i]) {
-        let j = i;
-        while (s[j] === "`") j++;
-        runs.push([i, j - i]);
-        i = j;
-      } else i++;
-    }
-    const nextByLength = new Map<number, number>();
-    for (let k = runs.length - 1; k >= 0; k--) {
-      const [at, length] = runs[k]!;
-      const other = nextByLength.get(length);
-      if (other !== undefined) closer.set(at, other);
-      nextByLength.set(length, at);
-    }
+  // GFM's trail of a bare address: from each place, whether its punctuation runs to the address's end (micromark's
+  // `trail`: `! " ' ) * , . : ; ? _ ~`, `&name;`, a `]` before an end, `(` or `[`; ended by white space, `<`, the end).
+  const ends = new Uint8Array(n + 1);
+  ends[n] = 1;
+  for (let k = n - 1; k >= 0; k--) {
+    const c = s[k]!;
+    if (c === "<" || isWhitespace(c)) ends[k] = 1;
+    else if (TRAIL.includes(c)) ends[k] = ends[k + 1]!;
+    else if (c === "&") {
+      const m = nextNotAlpha[k + 1]!;
+      ends[k] = m > k + 1 && s[m] === ";" ? ends[m + 1]! : 0;
+    } else if (c === "]") {
+      const d = s[k + 1];
+      ends[k] = d === undefined || d === "(" || d === "[" || isWhitespace(d) ? 1 : ends[k + 1]!;
+    } else ends[k] = 0;
   }
+  const codeCloser = closersOf(s, "`", esc);
+  const mathCloser = closersOf(s, "$", esc);
+
+  const toks: Tok[] = [];
+  const text = (t: string) => {
+    if (!t) return;
+    const last = toks.at(-1);
+    // An opener's `[` stays a token of its own (it becomes the link's start).
+    if (last?.t === "text" && !last.opener) last.s += t;
+    else toks.push({ t: "text", s: t });
+  };
+  const openers: Opener[] = [];
+  /** The delimiter runs (indices into `toks`) not inside a link made so far. */
+  const delims: number[] = [];
+  /** Which of emphasis (`*`) and strikethrough (`~`) was used first: resolved first at the top (micromark). */
+  let first: "*" | "~" | undefined;
+
   /** `(dest "title")` from `i` (its `(`): the destination as read and where it ends; undefined when it is none. */
-  const resource = (i: number): { href: string; end: number } | undefined => {
+  const resource = (i: number): { dest: string; end: number } | undefined => {
     let k = i + 1;
     const skip = () => {
       let lines = 0;
-      while (s[k] === " " || s[k] === "\n") if (s[k++] === "\n" && ++lines > 1) return false;
+      while (s[k] === " " || s[k] === "\t" || s[k] === "\n") if (s[k++] === "\n" && ++lines > 1) return false;
       return true;
     };
     if (!skip()) return undefined;
-    let href = "";
+    let dest = "";
     if (s[k] === "<") {
-      const gt = nextGt[k + 1]!;
-      if (gt >= n || nextLt[k + 1]! < gt || nextNl[k + 1]! < gt || esc[gt]) return undefined;
-      href = s.slice(k + 1, gt);
+      let gt = k + 1;
+      for (;;) {
+        gt = Math.min(nextGt[gt]!, nextLt[gt]!, nextNl[gt]!);
+        if (gt >= n || s[gt] === "\n") return undefined;
+        if (!esc[gt]) break;
+        gt++;
+      }
+      if (s[gt] === "<") return undefined;
+      dest = s.slice(k + 1, gt);
       k = gt + 1;
     } else if (s[k] !== ")") {
       const end = Math.min(nextSpace[k]!, belowAt[k]!);
-      href = s.slice(k, end);
+      // Ended by white space or the end, its parentheses must be balanced; more than 32 open: none.
+      if (end === k || (end === nextSpace[k] && level[end] !== level[k])) return undefined;
+      let deep = k;
+      for (let d = 0; d < 33 && deep <= n; d++) deep = up[deep]!;
+      if (deep <= end) return undefined;
+      dest = s.slice(k, end);
       k = end;
     }
     const before = k;
     if (!skip()) return undefined;
     if (k > before && (s[k] === '"' || s[k] === "'" || s[k] === "(")) {
-      const close = s[k] === '"' ? nextDq[k + 1]! : s[k] === "'" ? nextSq[k + 1]! : nextRp[k + 1]!;
+      let close: number;
+      if (s[k] === "(") close = nextRp[k + 1]!;
+      else close = s[k] === '"' ? nextDq[k + 1]! : nextSq[k + 1]!;
       if (close >= n) return undefined;
       k = close + 1;
       if (!skip()) return undefined;
     }
-    return s[k] === ")" ? { href: unescape(href), end: k + 1 } : undefined;
+    return s[k] === ")" ? { dest: unescape(dest), end: k + 1 } : undefined;
   };
-  type Opener = { at: number; from: number; image: boolean; active: boolean };
-  const openers: Opener[] = [];
-  let plainFrom = 0;
-  const plain = (to: number) => {
-    if (to > plainFrom) out.plain(s.slice(plainFrom, to));
-    plainFrom = Math.max(plainFrom, to);
-  };
-  for (let i = 0; i < n;) {
-    const c = s[i]!;
-    if (esc[i]) {
-      i++;
-    } else if (c === "`") {
-      let j = i;
-      while (s[j] === "`") j++;
-      const other = closer.get(i);
-      if (other === undefined) i = j;
-      else {
-        plain(i);
-        if (other > j) out.text(s.slice(j, other));
-        i = other;
-        while (s[i] === "`") i++;
-        plainFrom = i;
+
+  /** A domain from `j` (micromark: up to white space or punctuation but `-`; `.`/`_` not trailing; no `_` in the last two segments). */
+  const domainAt = (j: number): number => {
+    let k = j;
+    let seen = false;
+    let under = false;
+    let underBefore = false;
+    for (;;) {
+      const c = s[k];
+      if (c === "." || c === "_") {
+        if (ends[k]) break;
+        if (c === "_") under = true;
+        else {
+          underBefore = under;
+          under = false;
+        }
+        k++;
+        continue;
       }
-    } else if (c === "<") {
-      // An autolink, else raw HTML (shown as written), else a "<".
-      const gt = nextGt[i + 1]!;
-      const inner = gt < n && nextLt[i + 1]! > gt ? s.slice(i + 1, gt) : undefined;
-      if (inner !== undefined && /^[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*$/.test(inner)) {
-        plain(i);
-        out.link(inner);
-        i = plainFrom = gt + 1;
-      } else if (s.startsWith("<!--", i) && nextComment[i + 4]! < n) {
-        const end = nextComment[i + 4]! + 3;
-        plain(i);
-        out.text(s.slice(i, end));
-        i = plainFrom = end;
-      } else if (inner !== undefined && /^\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?$/.test(inner)) {
-        plain(i);
-        out.text(s.slice(i, gt + 1));
-        i = plainFrom = gt + 1;
-      } else i++;
-    } else if (c === "!" && s[i + 1] === "[" && !esc[i + 1]) {
-      openers.push({ at: i, from: i + 2, image: true, active: true });
-      i += 2;
-    } else if (c === "[") {
-      openers.push({ at: i, from: i + 1, image: false, active: true });
-      i++;
-    } else if (c === "]" && openers.length) {
-      const o = openers.pop()!;
-      let link: { href: string; end: number } | undefined;
-      if (o.active) {
-        link = s[i + 1] === "(" ? resource(i + 1) : undefined;
-        if (!link) {
-          // A full reference `[text][label]`, a collapsed `[text][]` or a shortcut `[text]`.
-          const close = s[i + 1] === "[" ? nextClose[i + 2]! : n;
-          const full = close < n && close - i - 2 <= 999 && nextOpen[i + 2]! >= close;
-          const label = full && close > i + 2 ? s.slice(i + 2, close) : s.slice(o.from, i);
-          const href = label.length <= 999 ? defs.get(normalize(label)) : undefined;
-          if (href !== undefined) link = { href, end: full ? close + 1 : i + 1 };
+      if (c === undefined || isWhitespace(c) || (c !== "-" && isPunctuation(c))) break;
+      seen = true;
+      k++;
+    }
+    return under || underBefore || !seen ? -1 : k;
+  };
+  /** A path from `j`: to white space or its trail (`)` its own only while unbalanced). */
+  const pathAt = (j: number): number => {
+    let k = j;
+    let open = 0;
+    let close = 0;
+    for (;;) {
+      const c = s[k];
+      if (c === undefined || isWhitespace(c)) return k;
+      if (c === "(") {
+        open++;
+        k++;
+        continue;
+      }
+      if (c === ")" && close < open) {
+        close++;
+        k++;
+        continue;
+      }
+      if (TRAIL.includes(c) || c === "&" || c === "<" || c === "]") {
+        if (ends[k]) return k;
+        if (c === ")") close++;
+        k++;
+        continue;
+      }
+      k++;
+    }
+  };
+  /** An e-mail address from `j` (GFM): its end, or -1. */
+  const emailAt = (j: number): number => {
+    let k = j;
+    while (k < n && /[A-Za-z0-9+\-._]/.test(s[k]!)) k++;
+    if (s[k] !== "@" || k === j) return -1;
+    k++;
+    let dot = false;
+    let data = false;
+    for (;;) {
+      const c = s[k];
+      if (c === ".") {
+        if (!isAsciiAlnum(s[k + 1])) break;
+        dot = true;
+        k++;
+        continue;
+      }
+      if (c === "-" || c === "_" || isAsciiAlnum(c)) {
+        data = true;
+        k++;
+        continue;
+      }
+      break;
+    }
+    return data && dot && isAsciiAlpha(s[k - 1]) ? k : -1;
+  };
+  /** A bare address (GFM autolink literal) from `i`: none while a `[` is open; an e-mail first, then http(s), www. */
+  const literalAt = (i: number, prev: string | undefined): { end: number; href: string } | undefined => {
+    if (openers.length) return undefined;
+    const c = s[i]!;
+    if (/[A-Za-z0-9+\-._]/.test(c) && !(prev === "/" || /[A-Za-z0-9+\-._]/.test(prev ?? ""))) {
+      const e = emailAt(i);
+      if (e > 0) return { end: e, href: `mailto:${s.slice(i, e)}` };
+    }
+    if ((c === "h" || c === "H") && !isAsciiAlpha(prev)) {
+      const m = /^https?:\/\//i.exec(s.slice(i, i + 8));
+      const first = m ? s[i + m[0].length] : undefined;
+      if (
+        m &&
+        first !== undefined &&
+        !isWhitespace(first) &&
+        !isPunctuation(first) &&
+        first.charCodeAt(0) >= 32
+      ) {
+        const d = domainAt(i + m[0].length);
+        if (d > 0) {
+          const end = pathAt(d);
+          return { end, href: s.slice(i, end) };
         }
       }
-      if (!link) {
+    }
+    if (
+      (c === "w" || c === "W") &&
+      (prev === undefined || /[\s(*_[\]~]/.test(prev)) &&
+      /^www\./i.test(s.slice(i, i + 4)) &&
+      i + 4 < n
+    ) {
+      const d = domainAt(i);
+      if (d > 0) {
+        const end = pathAt(d);
+        return { end, href: `http://${s.slice(i, end)}` };
+      }
+    }
+    return undefined;
+  };
+
+  /** A reference label `[label]` from `at` (its `[`): where its `]` is, or -1. */
+  const labelEnd = (at: number): number => {
+    const close = nextClose[at + 1]!;
+    if (close >= n || close - at - 1 > 999 || nextOpen[at + 1]! < close) return -1;
+    return /\S/.test(s.slice(at + 1, close)) ? close : -1;
+  };
+
+  /** Inline HTML from `at` (its `<`): its end, or -1 (CommonMark's forms; comments, instructions, CDATA closed). */
+  const inlineHtml = (at: number): number => {
+    if (s.startsWith("<!--", at)) {
+      if (s.startsWith("<!-->", at)) return at + 5;
+      if (s.startsWith("<!--->", at)) return at + 6;
+      const end = nextComment[at + 4]!;
+      return end < n ? end + 3 : -1;
+    }
+    if (s.startsWith("<![CDATA[", at)) {
+      const end = nextCdata[at + 9]!;
+      return end < n ? end + 3 : -1;
+    }
+    if (s[at + 1] === "?") {
+      const end = nextPi[at + 2]!;
+      return end < n ? end + 2 : -1;
+    }
+    if (s[at + 1] === "!") {
+      if (!isAsciiAlpha(s[at + 2])) return -1;
+      const end = nextGt[at + 2]!;
+      return end < n ? end + 1 : -1;
+    }
+    let k = at + 1;
+    const closing = s[k] === "/";
+    if (closing) k++;
+    if (!isAsciiAlpha(s[k])) return -1;
+    while (isAsciiAlnum(s[k]) || s[k] === "-") k++;
+    const ws = () => {
+      const from = k;
+      while (s[k] === " " || s[k] === "\t" || s[k] === "\n") k++;
+      return k - from;
+    };
+    if (closing) {
+      ws();
+      return s[k] === ">" ? k + 1 : -1;
+    }
+    for (;;) {
+      const gap = ws();
+      if (s[k] === "/" && s[k + 1] === ">") return k + 2;
+      if (s[k] === ">") return k + 1;
+      if (!gap || !(isAsciiAlpha(s[k]) || s[k] === "_" || s[k] === ":")) return -1;
+      k++;
+      while (s[k] !== undefined && /[A-Za-z0-9_.:-]/.test(s[k]!)) k++;
+      const save = k;
+      ws();
+      if (s[k] !== "=") {
+        k = save;
+        continue;
+      }
+      k++;
+      ws();
+      const q = s[k];
+      if (q === '"' || q === "'") {
+        const close = s.indexOf(q, k + 1);
+        if (close === -1) return -1;
+        k = close + 1;
+      } else {
+        const from = k;
+        while (s[k] !== undefined && !/[\s"'=<>`]/.test(s[k]!)) k++;
+        if (k === from) return -1;
+      }
+    }
+  };
+
+  /** A footnote call `[^label]` from `at` (its `[`), when the label is a footnote's. */
+  const noteCallAt = (at: number): { label: string; end: number } | undefined => {
+    if (s[at + 1] !== "^") return undefined;
+    let k = at + 2;
+    let size = 0;
+    for (;;) {
+      if (size > 999) return undefined;
+      const ch = s[k];
+      if (ch === undefined || ch === "[" || /\s/.test(ch)) return undefined;
+      if (ch === "]") {
+        if (k === at + 2) return undefined;
+        break;
+      }
+      if (ch === "\\" && (s[k + 1] === "[" || s[k + 1] === "\\" || s[k + 1] === "]")) {
+        k += 2;
+        size += 2;
+        continue;
+      }
+      k++;
+      size++;
+    }
+    const label = normalize(s.slice(at + 2, k));
+    return notes.has(label) ? { label, end: k + 1 } : undefined;
+  };
+
+  let i = 0;
+  while (i < n) {
+    const c = s[i]!;
+    const prev = i > 0 ? s[i - 1] : undefined;
+    if (c === "\\") {
+      if (s[i + 1] === "\n") {
+        toks.push({ t: "break" });
+        i += 2;
+        while (s[i] === " ") i++;
+        continue;
+      }
+      if (esc[i + 1]) {
+        text(s[i + 1]!);
+        i += 2;
+        continue;
+      }
+      text("\\");
+      i++;
+      continue;
+    }
+    if (c === "\n") {
+      // A hard break: two or more spaces before the line ending; otherwise its trailing spaces go.
+      const t = toks.at(-1);
+      if (t?.t === "text" && / {2,}$/.test(t.s)) {
+        t.s = t.s.replace(/ +$/, "");
+        toks.push({ t: "break" });
+      } else {
+        if (t?.t === "text") t.s = t.s.replace(/ +$/, "");
+        text("\n");
+      }
+      i++;
+      while (s[i] === " ") i++;
+      continue;
+    }
+    if (c === "`" && !(prev === "`" && !esc[i - 1])) {
+      let j = i;
+      while (s[j] === "`") j++;
+      const other = codeCloser.get(i);
+      if (other === undefined) {
+        text(s.slice(i, j));
+        i = j;
+        continue;
+      }
+      let body = s.slice(j, other).replace(/\n/g, " ");
+      if (body.length > 2 && body[0] === " " && body.at(-1) === " " && /[^ ]/.test(body))
+        body = body.slice(1, -1);
+      toks.push({ t: "atom", s: body });
+      i = other;
+      while (s[i] === "`") i++;
+      continue;
+    }
+    if (c === "$" && !(prev === "$" && !esc[i - 1])) {
+      let j = i;
+      while (s[j] === "$") j++;
+      const other = mathCloser.get(i);
+      if (other === undefined) {
+        text(s.slice(i, j));
+        i = j;
+        continue;
+      }
+      const source = s.slice(j, other).replace(/\n/g, " ");
+      toks.push({ t: "atom", s: source, more: mathTexts(source) });
+      i = other;
+      while (s[i] === "$") i++;
+      continue;
+    }
+    if (c === "&") {
+      const m = /^&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{0,31});/.exec(s.slice(i, i + 40));
+      const decoded = m ? decodeMarkdownReferences(m[0]) : undefined;
+      if (m && decoded !== m[0]) {
+        text(decoded!);
+        i += m[0].length;
+        continue;
+      }
+      text("&");
+      i++;
+      continue;
+    }
+    if (c === "<") {
+      const gt = nextGt[i + 1]!;
+      const inner = gt < n && nextLt[i + 1]! > gt ? s.slice(i + 1, gt) : undefined;
+      // An autolink (a URI or an e-mail address), else inline HTML (shown as written), else a "<".
+      if (inner !== undefined && /^[A-Za-z][A-Za-z0-9+.-]{1,31}:/.test(inner) && !hasSpaceOrControl(inner)) {
+        toks.push({ t: "atom", href: sanitizeUri(inner, PROTOCOL_HREF), s: inner });
+        i = gt + 1;
+        continue;
+      }
+      if (
+        inner !== undefined &&
+        /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*$/.test(
+          inner,
+        )
+      ) {
+        toks.push({ t: "atom", href: sanitizeUri(`mailto:${inner}`, PROTOCOL_HREF), s: inner });
+        i = gt + 1;
+        continue;
+      }
+      const end = inlineHtml(i);
+      if (end > 0) {
+        text(s.slice(i, end));
+        i = end;
+        continue;
+      }
+      text("<");
+      i++;
+      continue;
+    }
+    if (c === "!" && s[i + 1] === "[" && !esc[i + 1] && s[i + 2] !== "^") {
+      openers.push({ tok: toks.length, at: i, image: true, active: true, delims: delims.length });
+      toks.push({ t: "text", s: "![", opener: true });
+      i += 2;
+      continue;
+    }
+    if (c === "[") {
+      const call = noteCallAt(i);
+      if (call) {
+        called.add(call.label);
+        toks.push({ t: "break" });
+        i = call.end;
+        continue;
+      }
+      openers.push({ tok: toks.length, at: i, image: false, active: true, delims: delims.length });
+      toks.push({ t: "text", s: "[", opener: true });
+      i++;
+      continue;
+    }
+    if (c === "]") {
+      const o = openers.pop();
+      let link: { href: string; end: number } | undefined;
+      if (o?.active) {
+        const labelText = s.slice(o.at + (o.image ? 2 : 1), i);
+        const defined = defs.get(normalize(labelText));
+        if (s[i + 1] === "(") {
+          const r = resource(i + 1);
+          if (r) link = { href: r.dest, end: r.end };
+          else if (defined !== undefined) link = { href: defined, end: i + 1 };
+        } else if (s[i + 1] === "[") {
+          const close = labelEnd(i + 1);
+          const ref = close > 0 ? defs.get(normalize(s.slice(i + 2, close))) : undefined;
+          if (ref !== undefined) link = { href: ref, end: close + 1 };
+          else if (defined !== undefined && s[i + 2] === "]") link = { href: defined, end: i + 3 };
+        } else if (defined !== undefined) link = { href: defined, end: i + 1 };
+      }
+      if (!o || !link) {
+        text("]");
         i++;
         continue;
       }
-      // Its text: plain text (a bare address in it shown, not a link) — unless it is the link's own address.
-      if (plainFrom <= o.at) plain(o.at);
-      if (s.slice(o.from, i).trim() !== link.href.trim()) {
-        const from = Math.max(plainFrom, o.from);
-        if (i > from) out.text(s.slice(from, i));
+      // A reference's address is one string, written once per protocol however often it is used (linear).
+      const cache = o.image ? sources : hrefs;
+      let href = cache.get(link.href);
+      if (href === undefined)
+        cache.set(link.href, (href = sanitizeUri(link.href, o.image ? PROTOCOL_SOURCE : PROTOCOL_HREF)));
+      // The opener becomes the link's start; the delimiters inside are resolved now (strikethrough, then emphasis).
+      toks[o.tok] = { t: "openLink", href, image: o.image };
+      resolveGroup(toks, delims.slice(o.delims), "~");
+      delims.length = o.delims;
+      toks.push({ t: "closeLink" });
+      // No link inside a link: the `[` before are inactive (a picture's are not).
+      if (!o.image) for (const other of openers) if (!other.image) other.active = false;
+      i = link.end;
+      continue;
+    }
+    if (c === "_") {
+      // An e-mail address may start at `_` (GFM), before emphasis.
+      const lit = literalAt(i, prev);
+      if (lit) {
+        toks.push({ t: "atom", href: sanitizeUri(lit.href), s: s.slice(i, lit.end) });
+        i = lit.end;
+        continue;
       }
-      out.link(link.href);
-      // No link inside a link (a picture's text may hold one).
-      if (!o.image) for (const other of openers) other.active = false;
-      i = plainFrom = link.end;
-    } else i++;
+    }
+    if (c === "*" || c === "_" || c === "~") {
+      let j = i;
+      while (s[j] === c) j++;
+      const len = j - i;
+      if (c === "~" && len > 2) {
+        text(s.slice(i, j));
+        i = j;
+        continue;
+      }
+      const before = prev === undefined || isWhitespace(prev) ? 1 : isPunctuation(prev) ? 2 : 0;
+      const after = j >= n || isWhitespace(s[j]) ? 1 : isPunctuation(s[j]) ? 2 : 0;
+      const left = !after || (after === 2 && !!before);
+      const right = !before || (before === 2 && !!after);
+      const open = c === "_" ? left && (!!before || !right) : left;
+      const close = c === "_" ? right && (!!after || !left) : right;
+      first ??= c === "~" ? "~" : "*";
+      delims.push(toks.length);
+      toks.push({ t: "delim", c, n: len, orig: len, open, close });
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z0-9+\-.]/.test(c)) {
+      const lit = literalAt(i, prev);
+      if (lit) {
+        toks.push({ t: "atom", href: sanitizeUri(lit.href), s: s.slice(i, lit.end) });
+        i = lit.end;
+        continue;
+      }
+      // Where no bare address can start: a letter or digit after a letter or digit — but an `h` after a digit.
+      let j = i + 1;
+      while (
+        j < n &&
+        isAsciiAlnum(s[j]) &&
+        isAsciiAlnum(s[j - 1]) &&
+        !(/[hH]/.test(s[j]!) && /[0-9]/.test(s[j - 1]!))
+      )
+        j++;
+      text(s.slice(i, j));
+      i = j;
+      continue;
+    }
+    // Plain characters up to the next one that may start something.
+    let j = i + 1;
+    while (j < n && !/[\\\n`$&<![\]*_~A-Za-z0-9+\-.]/.test(s[j]!)) j++;
+    text(s.slice(i, j));
+    i = j;
   }
-  plain(n);
+  resolveGroup(toks, delims, first ?? "*");
+
+  // The page: links and text nodes (a picture: a link whose text is its description's text — `markdownHtml`).
+  const links: (string | undefined)[] = [];
+  let node = "";
+  const flush = () => {
+    if (node) out.text(node, links.at(-1));
+    node = "";
+  };
+  let image = 0;
+  let alt = "";
+  let source = "";
+  for (const t of toks) {
+    if (image) {
+      if (t.t === "openLink") image++;
+      else if (t.t === "closeLink") {
+        if (--image === 0) {
+          const shown = `🖼 ${alt || "그림"}`;
+          if (source) {
+            out.link(source);
+            out.text(shown, source);
+          } else out.text(shown, links.at(-1));
+        }
+      } else if (t.t === "text" || t.t === "atom") alt += t.s;
+      else if (t.t === "delim") alt += t.c.repeat(t.n);
+      continue;
+    }
+    switch (t.t) {
+      case "text":
+        node += t.s;
+        break;
+      case "delim":
+        if (t.closed) flush();
+        node += t.c.repeat(t.n);
+        if (t.opened) flush();
+        break;
+      case "break":
+        flush();
+        break;
+      case "atom":
+        flush();
+        if (t.href !== undefined) {
+          out.link(t.href);
+          if (t.s) out.text(t.s, t.href);
+        } else if (t.s) out.text(t.s, links.at(-1));
+        for (const m of t.more ?? []) out.text(m, links.at(-1));
+        break;
+      case "openLink":
+        flush();
+        if (t.image) {
+          image = 1;
+          alt = "";
+          source = t.href;
+        } else {
+          out.link(t.href);
+          links.push(t.href);
+        }
+        break;
+      case "closeLink":
+        flush();
+        links.pop();
+        break;
+    }
+  }
+  flush();
 }
 
-/** A Markdown text's addresses as its page has them (above), handed to `sinks`. Linear. */
-export function readMarkdown(md: string, sinks: MarkdownSinks): void {
-  const { segments, defs } = blocksOf(md);
-  for (const seg of segments) {
-    if (seg.inline) inlines(seg.text, defs, sinks);
-    else sinks.text(seg.text);
+/**
+ * The delimiters of one span resolved as micromark resolves them: one kind first (`first`), then the other inside each
+ * element that made and outside them. Emphasis (`*`, `_`): CommonMark's algorithm with its bottoms (each closer looks
+ * back to the nearest opener, the rule of three; linear). Strikethrough (`~`): a closer with the nearest opener of its
+ * length, the openers between no longer available (linear). A run used to close or to open is a boundary of the page's
+ * elements; what is left of it is text.
+ */
+function resolveGroup(toks: Tok[], group: readonly number[], first: "*" | "~"): void {
+  if (!group.length) return;
+  const isFirst = (k: number) => ((toks[k] as Delim).c === "~") === (first === "~");
+  const pairs =
+    first === "~" ? strikethrough(toks, group.filter(isFirst)) : emphasis(toks, group.filter(isFirst));
+  const others = group.filter((k) => !isFirst(k));
+  if (!others.length) return;
+  // Each of the other kind belongs to the innermost element it is in (or to none): resolved there, inside first.
+  const byPair = new Map<number, number[]>();
+  const top: number[] = [];
+  const spans = [...pairs].sort((x, y) => x[0] - y[0] || y[1] - x[1]);
+  const open: [number, number][] = [];
+  let p = 0;
+  for (const k of others) {
+    while (p < spans.length && spans[p]![0] < k) {
+      while (open.length && open.at(-1)![1] < spans[p]![0]) open.pop();
+      open.push(spans[p]!);
+      p++;
+    }
+    while (open.length && open.at(-1)![1] < k) open.pop();
+    const inner = open.at(-1);
+    if (inner)
+      (
+        byPair.get(inner[0] * 1e7 + inner[1]) ??
+        byPair.set(inner[0] * 1e7 + inner[1], []).get(inner[0] * 1e7 + inner[1])!
+      ).push(k);
+    else top.push(k);
   }
+  for (const ks of byPair.values()) resolveGroup(toks, ks, first === "~" ? "*" : "~");
+  resolveGroup(toks, top, first === "~" ? "*" : "~");
+}
+
+/** GFM strikethrough over `list` (all `~` runs of one span): the pairs made (opener, closer). */
+function strikethrough(toks: Tok[], list: readonly number[]): [number, number][] {
+  const pairs: [number, number][] = [];
+  const stacks: Record<number, number[]> = { 1: [], 2: [] };
+  for (const k of list) {
+    const d = toks[k] as Delim;
+    if (d.close) {
+      const same = stacks[d.n]!;
+      const o = same.pop();
+      if (o !== undefined) {
+        const other = stacks[d.n === 1 ? 2 : 1]!;
+        while (other.length && other.at(-1)! > o) other.pop();
+        (toks[o] as Delim).n = 0;
+        (toks[o] as Delim).opened = true;
+        d.n = 0;
+        d.closed = true;
+        pairs.push([o, k]);
+        continue;
+      }
+    }
+    if (d.open) stacks[d.n]!.push(k);
+  }
+  return pairs;
+}
+
+/** CommonMark's emphasis over `list` (the `*` and `_` runs of one span): the pairs made (opener, closer). */
+function emphasis(toks: Tok[], list: readonly number[]): [number, number][] {
+  const pairs: [number, number][] = [];
+  const m = list.length;
+  // The delimiter stack as a linked list (by place in `list`).
+  const prev = new Int32Array(m);
+  const next = new Int32Array(m);
+  for (let x = 0; x < m; x++) {
+    prev[x] = x - 1;
+    next[x] = x + 1;
+  }
+  const unlink = (y: number) => {
+    if (prev[y]! >= 0) next[prev[y]!] = next[y]!;
+    if (next[y]! < m) prev[next[y]!] = prev[y]!;
+  };
+  const bottoms = new Map<string, number>();
+  for (let x = 0; x < m; x++) {
+    const d = toks[list[x]!] as Delim;
+    if (!d.close) continue;
+    const key = `${d.c}${d.open ? 1 : 0}${d.orig % 3}`;
+    for (;;) {
+      const low = bottoms.get(key) ?? -1;
+      let y = prev[x]!;
+      while (y > low) {
+        const o = toks[list[y]!] as Delim;
+        if (
+          o.c === d.c &&
+          o.open &&
+          !((o.close || d.open) && (o.orig + d.orig) % 3 === 0 && !(o.orig % 3 === 0 && d.orig % 3 === 0))
+        )
+          break;
+        y = prev[y]!;
+      }
+      if (y <= low) {
+        bottoms.set(key, prev[x]!);
+        if (!d.open) unlink(x);
+        break;
+      }
+      const o = toks[list[y]!] as Delim;
+      const use = o.n >= 2 && d.n >= 2 ? 2 : 1;
+      o.n -= use;
+      d.n -= use;
+      o.opened = true;
+      d.closed = true;
+      pairs.push([list[y]!, list[x]!]);
+      // The delimiters between are gone; a run used up goes too.
+      next[y] = x;
+      prev[x] = y;
+      if (o.n === 0) unlink(y);
+      if (d.n === 0) {
+        unlink(x);
+        break;
+      }
+    }
+  }
+  return pairs;
+}
+
+/** A Markdown text's page (above), handed to `sink`. Linear. */
+export function readMarkdown(md: string, sink: PageSink): void {
+  const { body, notes, again, defs } = blocksOf(md);
+  const labels = new Set(notes.keys());
+  const called = new Set<string>();
+  // Every block is read (a call in a footnote no one calls still puts its footnote on the page); what is on the page
+  // is handed out: the document, then each called footnote.
+  const quiet: PageSink = { link: () => {}, text: () => {}, html: () => {} };
+  const hrefs = new Map<string, string>();
+  const sources = new Map<string, string>();
+  const read = (items: Item[], to: PageSink) => {
+    for (const item of items) {
+      if (item.kind === "inline") inlines(item.text, defs, labels, called, to, hrefs, sources);
+      else if (item.kind === "text") to.text(item.text, undefined);
+      else if (item.kind === "lines") {
+        const text = item.lines.join(slurps(item.slurp) ? "" : "\n");
+        to.text(text, undefined);
+        if (item.math) for (const m of mathTexts(text)) to.text(m, undefined);
+      } else to.html(item.html);
+    }
+  };
+  read(body, sink);
+  read(again, quiet);
+  for (const items of notes.values()) read(items, quiet);
+  for (const [label, items] of notes) if (called.has(label)) read(items, sink);
 }

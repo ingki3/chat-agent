@@ -8,7 +8,7 @@ import {
   type StreamEvent,
 } from "@agentlee/shared";
 import { knownSecrets, scrubKnownDeep, scrubParts, type KnownSecrets } from "../secrets/known.js";
-import { finalHits, keptStructure, PART_SPEC, replacementPart } from "../secrets/serialized.js";
+import { finalHits, keptStructure, PART_SPEC, replacementPart, storedJson } from "../secrets/serialized.js";
 import { projectPart, withheldFigure } from "../shares/views.js";
 
 /**
@@ -16,16 +16,21 @@ import { projectPart, withheldFigure } from "../shares/views.js";
  * a list is judged once, in every unit it is really written in, and that one result is what each of them holds.
  *
  * The units, each written as it really is (the list where it is in the array, its real neighbours, the real key
- * order — never a boundary no unit has):
+ * order — never a boundary no unit has), and only the units that are really there:
  *   1. the message's parts as stored (`messages.parts`, reasoning parts too);
  *   2. the message as the API sends it, in each view it is sent in — its owner, a youth account (web pictures
  *      withheld), a share (no tool output) and a youth viewer of a share (`shares/views.ts`);
- *   3. the list's update event (`part_update` — stored and replayed as the same text).
+ *   3. the list's update event (`part_update` — stored and replayed as the same text) — only where its message has
+ *      one a replay can still send (round 5: a fork's copy has none, nor an answer whose run's events expired).
  *
  * The judgement: the list masked as storage masks a part (by value, a value that ends in a secret's first characters
  * too, keys as they are); its links by the link rule (`linksOf`); the `[숨김]` part (`replacementPart`) when a mask
  * breaks its shape. Then each unit's text is checked for known values: one that touches the list's text makes it the
  * `[숨김]` part — in every unit. Until nothing more changes (a list that became the part changes its neighbours').
+ *
+ * Stored lists are judged already (every writer judges: a new message, an answer as it ends, a restart, the background
+ * rescrub). So a reader looks only for the values not yet applied to every row (`look`, round 5 — the rescrub's
+ * pending values): nothing changes with those, the stored parts are the judgement; else everything is judged again.
  */
 
 /** What a place list is: the `table` part with its `map`. */
@@ -123,19 +128,45 @@ const eventUnit = (id: string, at: number, part: unknown) => {
 const touches = (hits: readonly [number, number][], [a, b]: [number, number]) =>
   hits.some(([x, y]) => x < b && y > a);
 
+/** What a judgement is told about the message: its update events, and the values to look for first. */
+export type PlaceJudging = {
+  /** The public indices of the message's parts that have an update event a replay can still send (round 5). */
+  events: ReadonlySet<number>;
+  /** Every value known (default: the registry). */
+  registry?: KnownSecrets;
+  /**
+   * The values not yet applied to every stored row: judged with these first, and with every value only when that
+   * changes something (the stored lists are judged already). Absent: judged with every value.
+   */
+  look?: KnownSecrets;
+};
+
 /**
  * The judgement (above): `parts` as stored, `shell` the message around them as the API sends it. `stored`: the parts
  * with each place list as judged (every other part as given — its own rules are `storedParts` and the reads');
- * `served`: the public parts as the owner is sent them — the others masked as read (`scrubParts`), the lists as judged.
+ * `served`: the public parts as the owner is sent them — the others masked as read (`scrubParts`), the lists as judged;
+ * `changed`: whether a list was changed (masked, a link taken away, or made the `[숨김]` part).
  */
 export function judgePlaceLists(
   parts: readonly MessagePart[],
   shell: MessageShell,
-  registry: KnownSecrets = knownSecrets,
-): { stored: MessagePart[]; served: PublicPart[] } {
+  o: PlaceJudging,
+): { stored: MessagePart[]; served: PublicPart[]; changed: boolean } {
+  const registry = o.registry ?? knownSecrets;
+  if (o.look && o.look !== registry && !judge(parts, shell, o.look, o.events).changed)
+    return { stored: [...parts], served: scrubParts(publicParts(parts), { registry }), changed: false };
+  return judge(parts, shell, registry, o.events);
+}
+
+function judge(
+  parts: readonly MessagePart[],
+  shell: MessageShell,
+  registry: KnownSecrets,
+  events: ReadonlySet<number>,
+): { stored: MessagePart[]; served: PublicPart[]; changed: boolean } {
   const read = scrubParts(publicParts(parts), { registry });
   const lists = parts.flatMap((p, k) => (isPlaceList(p) ? [k] : []));
-  if (!lists.length || !registry.matcher()) return { stored: [...parts], served: read };
+  if (!lists.length || !registry.matcher()) return { stored: [...parts], served: read, changed: false };
   // Each part's index among the public ones (a list is never a reasoning part).
   const publicAt: number[] = [];
   let n = 0;
@@ -166,14 +197,39 @@ export function judgePlaceLists(
       for (const k of open) if (touches(hits, u.spans[publicAt[k]!]!)) hidden.add(k);
     }
     for (const k of open) {
+      // Only an update the message really has (round 5): none in a fork's copy, none once its run's events expired.
+      if (!events.has(publicAt[k]!)) continue;
       const e = eventUnit(shell.before.id, publicAt[k]!, stored[k]);
       if (touches(finalHits(e.text, registry), e.span)) hidden.add(k);
     }
     if (!hidden.size) break;
     for (const k of hidden) set(k, replacementPart());
   }
-  return { stored, served };
+  return { stored, served, changed: lists.some((k) => stored[k] !== parts[k]) };
 }
+
+/**
+ * A place list's `part_update` as stored (#362 rounds 4–5): its part the one its message holds (`part`), the event
+ * checked as a new event is (`storedJson` as `RunManager.emit`: the schema, no known value left). An event whose text
+ * holds a value with that part (one no replay sends any more — its run's events expired) holds the `[숨김]` part;
+ * null only when not even that is clean (the event's own fields hold the value) — then it is left out.
+ */
+export function placeUpdateAsStored(
+  data: Extract<StreamEvent, { type: "part_update" }>,
+  part: MessagePart,
+  registry: KnownSecrets = knownSecrets,
+): string | null {
+  for (const p of [part, replacementPart()]) {
+    const fin = storedJson({ ...data, part: p }, { column: "run_events.data", tail: false, registry });
+    if (fin.ok) return JSON.stringify(fin.value);
+  }
+  return null;
+}
+
+/** Whether a stored update's part is the one a place list's update holds: the list, or the `[숨김]` part it became. */
+export const isPlacePart = (p: MessagePart | undefined): boolean =>
+  !!p && (isPlaceList(p) || (p.type === "text" && p.text === replacementPartText));
+const replacementPartText = (replacementPart() as { text: string }).text;
 
 /**
  * A place list's update event judged on its own (#362 round 4): when its message does not hold the list (yet — a

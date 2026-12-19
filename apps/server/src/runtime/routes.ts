@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { watchAccess } from "../authz/resources.js";
-import { toMessage, type ConversationStore } from "../conversations/store.js";
+import type { ConversationStore } from "../conversations/store.js";
 import { RunAccessDenied } from "../connections/access.js";
 import { AttachmentError } from "../files/store.js";
 import { openSse } from "../sse.js";
@@ -46,8 +46,8 @@ export function startRun(
   try {
     const r = runs.begin(input);
     return reply.code(r.reused ? 200 : created).send({
-      message: r.user ? withholdWebFigures(toMessage(r.user), viewer) : null,
-      assistant: withholdWebFigures(toMessage(conversations.messageById(r.assistant.id)!), viewer),
+      message: r.user ? withholdWebFigures(conversations.read(r.user), viewer) : null,
+      assistant: withholdWebFigures(conversations.read(conversations.messageById(r.assistant.id)!), viewer),
       run: toRun(r.run),
       revision: conversations.get(input.conversationId)!.revision,
     });

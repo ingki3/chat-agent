@@ -673,6 +673,8 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       ...opts.rescrub,
     });
     app.decorate("storedRescrub", storedRescrub);
+    // #362 round 5: a message's place lists are read as stored once every registered value was applied to every row.
+    app.conversations?.settlePlacesBy(() => storedRescrub.unsettled());
     app.addHook("onClose", async () => {
       storedRescrub.close();
       await storedRescrub.idle();

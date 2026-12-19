@@ -17,6 +17,7 @@ import {
   StreamEvent,
   TableData,
   type MessagePart,
+  publicParts,
   type PublicPart,
   type Run,
   type RunChoice,
@@ -26,8 +27,8 @@ import type { RunSettings, RunSettingsInput } from "../connections/access.js";
 import { RUNTIME_LABEL } from "../connections/store.js";
 import {
   messageShell,
+  replayableUpdates,
   settingsOf,
-  toMessage,
   type ConversationStore,
   type MessageRow,
   type SessionRow,
@@ -62,10 +63,13 @@ import {
 import { replacementPart, SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
 import {
   isPlaceList,
+  isPlacePart,
   isPlaceUpdate,
   judgedUpdatePart,
   judgePlaceLists,
+  placeUpdateAsStored,
 } from "../conversations/place-lists.js";
+import { EVENT_RETENTION_MS } from "./retention.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
@@ -137,6 +141,13 @@ type Live = {
   turn?: RuntimeTurn | undefined;
   /** The reply so far (internal parts included) — saved when the run ends, however it ends. */
   parts: MessagePart[];
+  /**
+   * #362 round 5: each place list of the reply as it was made (by its index in `parts`) — `parts` holds it as judged in
+   * the reply so far, which may hide it (its neighbours so far); the reply as it ends is judged from these.
+   */
+  placeRaw: Map<number, MessagePart>;
+  /** #362 round 5: the public indices of the reply whose place list update was stored (a replay can send it). */
+  placeEvents: Set<number>;
   interruptRequested: boolean;
   /** Ended (finished, force-stopped or its conversation deleted): later runtime events are ignored. */
   settled: boolean;
@@ -281,7 +292,9 @@ function usageTotals(live: Live): { inputTokens: number; outputTokens: number; c
   return { inputTokens, outputTokens, ...(costUsd === undefined ? {} : { costUsd }) };
 }
 
-export const EVENT_RETENTION_MS = 3600_000;
+export { EVENT_RETENTION_MS };
+/** A run's outcome as its answer's status. */
+const MESSAGE_STATUS = { done: "complete", interrupted: "stopped", failed: "error" } as const;
 /** `docVersionsKey` of no documents: what a session from before #144 (no recorded versions) counts as. */
 const NO_DOCS = "{}";
 export const DEFAULT_RUNTIME: RuntimeId = "claude-code";
@@ -602,10 +615,12 @@ export class RunManager {
       const msg = this.conversations.messageById(r.assistantMessageId);
       if (msg) {
         // Scrubbed again: a secret registered since it was stored (updateMessage scrubs too) — a place list by its one
-        // judgement (#362 round 4: never a coordinate turned into the mask's text, which its schema refuses).
-        const parts = this.judgedParts(msg, msg.parts as MessagePart[]);
+        // judgement (#362 round 4: never a coordinate turned into the mask's text, which its schema refuses), as the
+        // answer it now is (round 5: its real updates, its status "error"); the run's stored updates follow it.
+        const parts = this.judgedParts({ ...msg, status: "error" }, msg.parts as MessagePart[]);
         this.attachNoteTo(r, parts);
         this.conversations.updateMessage(msg.id, { parts });
+        this.storePlaceUpdates(r);
       }
       this.finish(r, "failed", "server_restart");
     }
@@ -791,6 +806,8 @@ export class RunManager {
         done: new Promise<void>((r) => (executed = r)),
         emitter: new EventEmitter(),
         parts: [],
+        placeRaw: new Map(),
+        placeEvents: new Set(),
         interruptRequested: false,
         settled: false,
         attempt: 0,
@@ -993,7 +1010,7 @@ export class RunManager {
 
   // ---- internals ----
 
-  private emit(runId: string, event: StreamEvent): void {
+  private emit(runId: string, event: StreamEvent): boolean {
     // Last net for every event stored and streamed (review round 23): no known secret, whatever produced it.
     // Text deltas were scrubbed with their holdback already; `tail: false` keeps them as they are. #297: and none in the
     // event's JSON text as it is stored and streamed — one that cannot be taken out leaves the event out.
@@ -1001,7 +1018,7 @@ export class RunManager {
     const checked = storedJson(StreamEvent.parse(event), { column: "run_events.data", tail: false });
     if (!checked.ok) {
       logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
-      return;
+      return false;
     }
     const data = checked.value;
     const seq = this.db.$client
@@ -1019,6 +1036,7 @@ export class RunManager {
       })
       .immediate();
     if (seq !== undefined) this.live.get(runId)?.emitter.emit("event", seq, data);
+    return seq !== undefined;
   }
 
   /** Ends a live run exactly once: saves the reply so far and records the outcome. Later calls do nothing. */
@@ -1033,16 +1051,18 @@ export class RunManager {
     if (!row) return this.drop(runId, live);
     this.releaseHeld(row, live);
     this.attachNoteTo(row, live.parts);
-    // #362 round 4: its place lists judged once more in the answer as it ends (its last neighbours) — a list that
-    // changes is streamed again before `done`, so the stream, the stored answer and its update agree.
-    this.judgeLiveLists(row, live.parts, new Set());
+    // #362 rounds 4–5: its place lists judged once more in the answer as it ends — from the lists as they were made, with
+    // its last neighbours and the status it ends with (a value that only the reply so far held — the list then last —
+    // hides nothing now). A list that changes is streamed again before `done`, so the stream, the stored answer and
+    // its updates agree.
+    this.judgeLiveLists(row, live.parts, new Set(), MESSAGE_STATUS[status]);
     // #297: an answer a known value could not be taken out of is not stored — then the run did not succeed (whatever
     // part of it was stored before stays as it was): failed, the cause logged with its fixed code.
     if (!this.conversations.updateMessage(row.assistantMessageId, { parts: live.parts })) {
       logEvent(this.opts.log, "warn", "secrets.payload_blocked", { runId, errorCode: SECRET_BLOCKED });
       status = "failed";
       code = "runtime_error";
-    }
+    } else this.storePlaceUpdates(row);
     this.finish(row, status, code);
     void closeSession(live);
   }
@@ -1195,9 +1215,13 @@ export class RunManager {
     }
     if (!lists.length) return;
     const added = new Set<number>();
+    const live = this.live.get(row.id);
     for (const l of lists) {
-      parts.push("masked" in l ? replacementPart() : placeTablePart(l.places, l.asOf));
+      const part = "masked" in l ? replacementPart() : placeTablePart(l.places, l.asOf);
+      parts.push(part);
       added.add(parts.length - 1);
+      // The list as made (round 5): what the answer as it ends is judged from.
+      if (live?.parts === parts && isPlaceList(part)) live.placeRaw.set(parts.length - 1, part);
     }
     // Exactly as they will be stored (C15), by the one judgement every reader takes them from (#362 round 4) — in the
     // answer as it is now: the stream shows what storage keeps, never an event left out for its shape.
@@ -1205,16 +1229,26 @@ export class RunManager {
   }
 
   /**
-   * #362 round 4: the place lists of a live answer by their one judgement (`judgePlaceLists`, the answer as it is
-   * now): a list just added, or one the judgement changes (a neighbour added since — at the answer's end), is put in
-   * place and streamed (`part_update`). `added`: the lists just added (streamed whatever the judgement).
+   * #362 rounds 4–5: the place lists of a live answer by their one judgement (`judgePlaceLists`) in the answer as it is
+   * now — each from the list as it was made (`placeRaw`), so a list the reply so far hid comes back when the answer no
+   * longer holds the value; its update events the ones really stored (`placeEvents`) and the ones about to be. A list
+   * just added, or one whose part the judgement changes, is put in place and streamed (`part_update`). `added`: the
+   * lists just added (streamed whatever the judgement); `status`: the status the answer ends with (at its end).
    */
-  private judgeLiveLists(row: RunRow, parts: MessagePart[], added: ReadonlySet<number>): void {
-    if (!added.size && !parts.some(isPlaceList)) return;
+  private judgeLiveLists(
+    row: RunRow,
+    parts: MessagePart[],
+    added: ReadonlySet<number>,
+    status?: MessageRow["status"],
+  ): void {
+    const live = this.live.get(row.id);
+    const raw = live?.parts === parts ? live.placeRaw : new Map<number, MessagePart>();
+    const made = parts.map((p, k) => raw.get(k) ?? p);
+    if (!added.size && !made.some(isPlaceList)) return;
     // The answer as the API sends it (its row; one always exists while it runs — else its id and conversation).
     const msg = this.conversations.messageById(row.assistantMessageId);
-    const shell = messageShell(
-      msg ?? {
+    const shell = messageShell({
+      ...(msg ?? {
         id: row.assistantMessageId,
         conversationId: row.conversationId,
         seq: 0,
@@ -1226,25 +1260,64 @@ export class RunManager {
         revision: 0,
         replaces: null,
         createdAt: 0,
-      },
-    );
-    const { stored } = judgePlaceLists(parts, shell);
+      }),
+      ...(status ? { status } : {}),
+    });
+    const publicAt: number[] = [];
     let at = 0;
+    for (const p of parts) publicAt.push(p.type === "reasoning" ? -1 : at++);
+    const events = new Set(
+      live?.parts === parts
+        ? live.placeEvents
+        : replayableUpdates(
+            this.db,
+            { id: row.assistantMessageId, conversationId: row.conversationId },
+            this.now(),
+          ),
+    );
+    for (const k of added) events.add(publicAt[k]!);
+    const { stored } = judgePlaceLists(made, shell, { events });
     parts.forEach((p, k) => {
-      const publicIndex = p.type === "reasoning" ? -1 : at++;
+      if (!added.has(k) && !isPlaceList(made[k])) return;
       const next = stored[k]!;
-      if (next === p && !added.has(k)) return;
-      if (!added.has(k) && !isPlaceList(p)) return;
+      if (!added.has(k) && JSON.stringify(next) === JSON.stringify(p)) return;
       const part: PublicPart = next.type === "reasoning" ? { type: "text", text: REDACTED } : next;
       if (part.type === "text") standalone.add(part);
       parts[k] = part;
-      this.emit(row.id, {
+      const sent = this.emit(row.id, {
         type: "part_update",
         messageId: row.assistantMessageId,
-        partIndex: publicIndex,
+        partIndex: publicAt[k]!,
         part,
       });
+      if (sent && live?.parts === parts) live.placeEvents.add(publicAt[k]!);
     });
+  }
+
+  /**
+   * #362 round 5: the run's stored place list updates made what its message holds now (as stored: judged) — at the
+   * answer's end and after a restart. A replay sends the message's part anyway (`eventsAfter`); this keeps the rows the
+   * same (an update stored while the reply so far hid the list, or before a restart hid it). Never one left out.
+   */
+  private storePlaceUpdates(r: RunRow): void {
+    const msg = this.conversations.messageById(r.assistantMessageId);
+    if (!msg) return;
+    const shown = publicParts(msg.parts as MessagePart[]);
+    const rows = this.db.$client
+      .prepare(
+        `select seq, data from run_events where run_id = ? and json_extract(data, '$.type') = 'part_update'`,
+      )
+      .all(r.id) as { seq: number; data: string }[];
+    for (const e of rows) {
+      const data = JSON.parse(e.data) as Extract<StreamEvent, { type: "part_update" }>;
+      const part = shown[data.partIndex];
+      if (data.messageId !== msg.id || !part || !isPlacePart(part) || !isPlacePart(data.part)) continue;
+      const next = placeUpdateAsStored(data, part);
+      if (next !== null && next !== e.data)
+        this.db.$client
+          .prepare("update run_events set data = ? where run_id = ? and seq = ?")
+          .run(next, r.id, e.seq);
+    }
   }
 
   /**
@@ -1252,14 +1325,15 @@ export class RunManager {
    * as read (a restart's partial answer: `recover`).
    */
   private judgedParts(msg: MessageRow, parts: MessagePart[]): MessagePart[] {
-    const judged = judgePlaceLists(parts, messageShell(msg)).stored;
+    const events = replayableUpdates(this.db, msg, this.now());
+    const judged = judgePlaceLists(parts, messageShell(msg), { events }).stored;
     const read = scrubParts(judged);
     return judged.map((p, k) => (isPlaceList(parts[k]) ? p : read[k]!));
   }
 
   /**
    * The part a place list's update replays with (#362 round 4): the part its message holds at that index as read
-   * (`toMessage` — the one judgement), when it holds that list or what the list became; else (a stream replayed before
+   * (`ConversationStore.read` — the one judgement), when it holds that list or what the list became; else (a stream replayed before
    * the answer was saved) the list judged in its update alone. One message read per replay.
    */
   private placeListsShown(): (e: Extract<StreamEvent, { type: "part_update" }>) => MessagePart {
@@ -1267,7 +1341,7 @@ export class RunManager {
     return (e) => {
       if (!read.has(e.messageId)) {
         const m = this.conversations.messageById(e.messageId);
-        read.set(e.messageId, m ? toMessage(m).parts : undefined);
+        read.set(e.messageId, m ? this.conversations.read(m).parts : undefined);
       }
       const p = read.get(e.messageId)?.[e.partIndex];
       return p && (isPlaceList(p) || (p.type === "text" && p.text === REDACTED)) ? p : judgedUpdatePart(e);
@@ -1425,7 +1499,7 @@ export class RunManager {
     // summary divider whose summary was never stored leaves the history (#45).
     if (r.summaryDividerId && !this.summaries.ofRun(r.conversationId, r.id))
       this.conversations.deactivate(r.conversationId, r.summaryDividerId);
-    const messageStatus = status === "done" ? "complete" : status === "interrupted" ? "stopped" : "error";
+    const messageStatus = MESSAGE_STATUS[status];
     this.conversations.updateMessage(r.assistantMessageId, { status: messageStatus });
     if (status === "failed") {
       const code = errorCode ?? "runtime_error";

@@ -12,10 +12,17 @@ import {
 } from "@agentlee/shared";
 import type { Db } from "../db/client.js";
 import { conversations, messages, runtimeSessions } from "../db/schema.js";
-import { PartsScrubCache, scrubKnown } from "../secrets/known.js";
+import {
+  knownSecrets,
+  PartsScrubCache,
+  scrubKnown,
+  scrubParts,
+  type KnownSecrets,
+} from "../secrets/known.js";
 import { finalText, SecretBlocked, storedParts } from "../secrets/serialized.js";
-import { judgePlaceLists, type MessageShell } from "./place-lists.js";
+import { isPlaceList, judgePlaceLists, type MessageShell } from "./place-lists.js";
 import { SUMMARY_SWITCH_NOTE } from "../runtime/context.js";
+import { EVENT_RETENTION_MS } from "../runtime/retention.js";
 
 export type ConversationRow = typeof conversations.$inferSelect;
 export type MessageRow = typeof messages.$inferSelect;
@@ -124,13 +131,24 @@ export function messageShell(
   };
 }
 
-/** Public form of a message: internal parts (reasoning) are removed here, for every API response. */
-export function toMessage(m: MessageRow): Message {
-  const shell = messageShell(m);
-  // Text parts scrubbed as one text: a secret split around a tool call is found too (round 26). A place list as its
-  // one judgement makes it in every unit it is written in (#362 round 4, `judgePlaceLists`).
-  const parts = judgePlaceLists(MessagePart.array().parse(m.parts), shell).served;
-  return { ...shell.before, parts, ...shell.after } as Message;
+/**
+ * The public part indices of a stored message that have a place list's update a replay can still send (#362 round 5):
+ * a `part_update` of that message stored for a run of it whose events have not expired (`RunManager.eventsExpired` —
+ * the stream answers 410 after that — and `purgeEvents`). None for a fork's copy (no run of its own).
+ */
+export function replayableUpdates(
+  db: Db,
+  m: Pick<MessageRow, "id" | "conversationId">,
+  now: number,
+): Set<number> {
+  const rows = db.$client
+    .prepare(
+      `select json_extract(e.data, '$.partIndex') as i from run_events e join runs r on r.id = e.run_id
+       where r.conversation_id = ? and r.assistant_message_id = ? and (r.ended_at is null or r.ended_at >= ?)
+         and json_extract(e.data, '$.type') = 'part_update' and json_extract(e.data, '$.messageId') = ?`,
+    )
+    .all(m.conversationId, m.id, now - EVENT_RETENTION_MS, m.id) as { i: unknown }[];
+  return new Set(rows.flatMap((r) => (typeof r.i === "number" ? [r.i] : [])));
 }
 
 const searchTextOf = (parts: MessagePart[]) =>
@@ -162,11 +180,38 @@ export class ConversationStore {
    * #155): its next save scans only what changed. Gone with the array.
    */
   private readonly partsScrub = new WeakMap<object, PartsScrubCache>();
+  /**
+   * #362 round 5: the values not yet applied to every stored row — the background rescrub's (`settlePlacesBy`);
+   * undefined when none. Without one every value may be new to a row.
+   */
+  private unsettled: () => KnownSecrets | undefined = () => knownSecrets;
 
   constructor(
     private readonly db: Db,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /** #362 round 5: where the values not yet applied to every stored row come from (`StoredRescrub.unsettled`). */
+  settlePlacesBy(unsettled: () => KnownSecrets | undefined): void {
+    this.unsettled = unsettled;
+  }
+
+  /**
+   * Public form of a message — for every API response: internal parts (reasoning) removed, text parts scrubbed as one
+   * text (a secret split around a tool call is found too, round 26). Its place lists (#362) are stored as their one
+   * judgement makes them (`judgePlaceLists`: every writer judges); while some values are not yet applied to every
+   * stored row they are judged with those first (round 5 — the reads in between give what the rescrub will store), and
+   * otherwise read as stored.
+   */
+  read(m: MessageRow): Message {
+    const shell = messageShell(m);
+    const parts = MessagePart.array().parse(m.parts);
+    const look = parts.some(isPlaceList) ? this.unsettled() : undefined;
+    const served = look
+      ? judgePlaceLists(parts, shell, { events: replayableUpdates(this.db, m, this.now()), look }).served
+      : scrubParts(publicParts(parts));
+    return { ...shell.before, parts: served, ...shell.after } as Message;
+  }
 
   onDelete(hook: DeleteHook): void {
     this.deleteHooks.push(hook);
@@ -493,9 +538,10 @@ export class ConversationStore {
       };
       // Known secrets are never stored (review round 23): not in a message, not in the title made from it — and not in
       // the parts' JSON text as stored (#297); one that cannot be taken out is not written. Its place lists (a fork's
-      // copy) as their one judgement makes them (#362 round 4).
+      // copy) as their one judgement makes them (#362 rounds 4–5: a new message has no update event of its own).
       const fin = storedParts(
-        judgePlaceLists(MessagePart.array().parse(m.parts), messageShell(draft)).stored,
+        judgePlaceLists(MessagePart.array().parse(m.parts), messageShell(draft), { events: new Set() })
+          .stored,
       );
       if (!fin.ok) throw new SecretBlocked();
       const parts = fin.value;

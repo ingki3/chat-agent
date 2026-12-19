@@ -19,7 +19,7 @@ import type { DefaultsService } from "../users/defaults.js";
 import { idempotencyKey, MessageNotFoundError, startRun } from "../runtime/routes.js";
 import type { RunManager } from "../runtime/runs.js";
 import { AttachmentError, type FileStore } from "../files/store.js";
-import { settingsOf, toConversation, toMessage, type ConversationStore } from "./store.js";
+import { settingsOf, toConversation, type ConversationStore } from "./store.js";
 import { sharedWith, viewOf, withholdWebFigures } from "../shares/projection.js";
 
 const KIND = "conversation";
@@ -256,7 +256,7 @@ export function registerConversationRoutes(
       // A youth account's own conversation (#307 확정 3, a fork made while it was an adult one): web pictures withheld.
       return reply.header("Cache-Control", "no-store").send({
         items: page.items.map((m) => {
-          const out: Message = withholdWebFigures(toMessage(m), req.ctx.user);
+          const out: Message = withholdWebFigures(store.read(m), req.ctx.user);
           if (m.role !== "user") return out;
           const tag = tags.get(m.id);
           const replaced = (replacedIds.get(m.id) ?? []).flatMap((r) => {
@@ -404,7 +404,7 @@ export function registerConversationRoutes(
       }
       if (!versions.length) return notFound(reply);
       return reply.header("Cache-Control", "no-store").send({
-        items: versions.map((m) => withholdWebFigures(toMessage(m), req.ctx.user)),
+        items: versions.map((m) => withholdWebFigures(store.read(m), req.ctx.user)),
       });
     },
   );

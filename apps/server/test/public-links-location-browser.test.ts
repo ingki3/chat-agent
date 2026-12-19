@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { countMapLinks } from "../src/public-links/check.js";
 import {
   HTML_LINKS,
+  HTML_REPAIRS,
   HTML_TEXT,
   htmlDocuments,
   SVG_ROWS,
@@ -18,7 +19,7 @@ import {
  * version is parsed as its page is (scripting on: the served original runs its scripts, so a `noscript` is text); an
  * SVG version as the XML it is served as (`image/svg+xml`), up to its first error. What the browser has:
  * - every URL attribute of every element (a template's content too), resolved as an address on the page;
- * - every text, CDATA and comment node, counted as the check counts a text (`countMapLinks(text)`) — except a text
+ * - every text, CDATA, comment and processing instruction node, counted as the check counts a text (`countMapLinks(text)`) — except a text
  *   inside a link that is that link's own address (one link, as the check counts it).
  * The check (`countMapLinks(…, "html" | "svg")`) must give the same number for the pinned rows and for generated
  * documents. No network: the markup is written into the page and nothing it names is loaded.
@@ -43,15 +44,16 @@ const BROWSER_COUNT = `(names) => {
     let attrs = 0;
     const texts = [];
     const walk = (node) => {
-      const w = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_CDATA_SECTION);
-      for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const w = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_CDATA_SECTION | NodeFilter.SHOW_PROCESSING_INSTRUCTION);
+      // An element as the root (an SVG document's) is looked at too.
+      for (let n = node.nodeType === 1 ? w.currentNode : w.nextNode(); n; n = w.nextNode()) {
         if (n.nodeType === 1) {
           for (const name of names) {
             const v = n.getAttribute(name);
             if (v !== null && isMap(v)) attrs++;
           }
           if (n.content && n.localName === "template") walk(n.content);
-        } else if (n.nodeType === 8 || !own(n.data, n.parentElement && n.parentElement.closest("a"))) texts.push(n.data);
+        } else if (n.nodeType === 8 || n.nodeType === 7 || !own(n.data, n.parentElement && n.parentElement.closest("a"))) texts.push(n.data);
       }
     };
     walk(root);
@@ -116,9 +118,18 @@ describe("an HTML or SVG version's map links as a browser reads them (#362 C11)"
     expect(rows.map(([h]) => [h, countMapLinks(h, "html")])).toEqual(rows.map(([h, n]) => [h, n]));
   });
 
-  it("600 generated HTML documents (raw text, foreign content, CDATA, comments, references): the check's count is the browser's", async () => {
-    const docs = htmlDocuments(600, 362);
-    expect(new Set(docs).size).toBeGreaterThan(590);
+  it("the documented limit: a link the parser repeats in misnested markup — the browser counts each, the check once", async () => {
+    expect(await htmlCounts(HTML_REPAIRS.map(([h]) => h))).toEqual(
+      HTML_REPAIRS.map(([, browser]) => browser),
+    );
+    expect(HTML_REPAIRS.map(([h]) => countMapLinks(h, "html"))).toEqual(
+      HTML_REPAIRS.map(([, , check]) => check),
+    );
+  });
+
+  it("1,500 generated HTML documents (raw text, foreign content, CDATA, comments, references): the check's count is the browser's", async () => {
+    const docs = htmlDocuments(1500, 362);
+    expect(new Set(docs).size).toBeGreaterThan(1485);
     const browserCounts = await htmlCounts(docs);
     const differ = docs
       .map((html, k) => ({ html, browser: browserCounts[k], check: countMapLinks(html, "html") }))

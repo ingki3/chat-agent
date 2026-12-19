@@ -9,7 +9,7 @@ import {
 } from "@agentlee/shared";
 import type { UserStore } from "../auth/users.js";
 import type { Db } from "../db/client.js";
-import { toMessage, type ConversationStore, type MessageRow } from "../conversations/store.js";
+import type { ConversationStore, MessageRow } from "../conversations/store.js";
 import {
   toArtifact,
   type ArtifactRow,
@@ -418,7 +418,7 @@ export class SharePolicy {
 
   /** A message as a shared viewer gets it (`projectPart`); links to versions outside the projection are cut. */
   message(row: MessageRow, p: Projection): Message {
-    const m = toMessage(row);
+    const m = this.conversations.read(row);
     // A web picture outside the viewer's files (a youth viewer, #307 확정 3; or not in the snapshot) is withheld.
     const parts = MessagePart.array()
       .parse(m.parts)
