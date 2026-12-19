@@ -1618,6 +1618,36 @@ describe("fork — remapParts (#52)", () => {
     expect(note.type === "citation_note" && note.citations.map((c) => c.sourceId)).toEqual(["S1", null]);
   });
 
+  it("#383 C4 (b): numbers that stand for no citation (unknown_source) come to the copy as they are", () => {
+    const ids = {
+      message: new Map<string, string>(),
+      file: new Map<string, string>(),
+      artifact: new Map<string, { id: string; versions: Map<number, number> }>(),
+      source: new Map<string, string>(),
+    };
+    const unknown = (n: number) => ({
+      n,
+      status: "unknown_source" as const,
+      sourceId: null,
+      title: null,
+      site: null,
+      url: null,
+      publishedAt: null,
+      quote: null,
+    });
+    const note = {
+      type: "citation_note" as const,
+      missing: [],
+      markers: [
+        { n: 1, start: 0, end: 3 },
+        { n: 2, start: 5, end: 8 },
+      ],
+      citations: [unknown(1), unknown(2)],
+    };
+    // Nothing of another conversation to move (no source, file, place or row): the screen draws the same bundle line.
+    expect(remapParts([note], ids)).toEqual([note]);
+  });
+
   it("#306: a finance table's chart moves to the copy's chart version; without the copy's table or chart it is cut", () => {
     const ids = {
       message: new Map<string, string>(),
