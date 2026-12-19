@@ -28,9 +28,9 @@ import { citations, sources } from "../src/db/schema.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { KnownSecrets, knownSecrets } from "../src/secrets/known.js";
 import { StoredRescrub } from "../src/secrets/rescrub.js";
-import { McpService } from "../src/mcp/service.js";
+import { FETCH_CITE_HINT, McpService } from "../src/mcp/service.js";
 import { sanitizeRecord } from "../src/logging.js";
-import { FIXTURE_PAGES, fixtureWebWorker } from "../src/runtime/fake-citations.js";
+import { FIXTURE_HOST, FIXTURE_PAGES, fixtureWebWorker } from "../src/runtime/fake-citations.js";
 import { SourceStore } from "../src/web/sources.js";
 import { expectSameWithBom } from "./fixtures/bom-contrast.js";
 import { callOurTool } from "./helpers/live-mcp.js";
@@ -1112,9 +1112,11 @@ describe("cite and sources_list on our MCP server (#25)", () => {
       scope: { userId: string; conversationId: string; runId: string },
       tool: string,
       args: unknown,
+      /** The token's tool limit (a 깊이 조사 step's, #273). */
+      limits?: { tools: readonly string[] },
     ) => {
       const { url } = await svc.endpoint();
-      const r = await callOurTool(url, tokens.issue(scope), tool, args);
+      const r = await callOurTool(url, tokens.issue(scope, undefined, limits), tool, args);
       let body: Record<string, unknown>;
       try {
         body = JSON.parse(r.content[0]!.text!) as Record<string, unknown>;
@@ -1199,6 +1201,43 @@ describe("cite and sources_list on our MCP server (#25)", () => {
     expect(JSON.stringify(r.body.items)).not.toContain("반도체 수출 32% 증가"); // titles only inside the block
     const dad = await call(f.run(f.c.id, f.dad.id), "sources_list", {});
     expect(dad).toEqual({ isError: true, body: { error: "cite_not_allowed" } });
+  });
+
+  it("#383 C9: a page read in a run that may cite says how — fixed words beside the page, never the page's", async () => {
+    const f = family();
+    const { call } = service(f);
+    const p = FIXTURE_PAGES[0]!;
+    // (a) A chat run (its token limits no tool): one hint, beside the page's external-content block.
+    const page = await call(f.run(f.c.id), "web_fetch", { url: p.url });
+    expect(page.isError).toBe(false);
+    const hint = page.body.hint as string;
+    expect(hint).toBe(FETCH_CITE_HINT);
+    expect(hint.length).toBeLessThanOrEqual(200);
+    expect(Object.keys(page.body).filter((k) => k === "hint")).toHaveLength(1);
+    expect(page.body.content as string).toContain("<external_content");
+    expect(page.body.content as string).not.toContain(hint);
+    // What it says: register with cite, write only the marker it returns, a number without a citation shows ⚠️.
+    expect(hint).toContain("call cite");
+    expect(hint).toContain("only the marker cite returns");
+    expect(hint).toContain("no citation shows the user ⚠️");
+    // Nothing of the page: no title, address, host, id or words of it.
+    for (const v of [p.title, p.url, FIXTURE_HOST, page.body.sourceId as string, p.site, p.text.slice(0, 20)])
+      expect(hint).not.toContain(v);
+    // (b) A fetch that failed: its error as today, no hint.
+    const failed = await call(f.run(f.c.id), "web_fetch", { url: `https://${FIXTURE_HOST}/none.html` });
+    expect(failed.isError).toBe(true);
+    expect(failed.body).not.toHaveProperty("hint");
+    expect(Object.keys(failed.body)).toEqual(["error"]);
+    // (c) A 깊이 조사 step's token (web_search, web_fetch and web_find only — no cite): the page, no hint.
+    const step = await call(
+      f.run(f.c.id),
+      "web_fetch",
+      { url: p.url },
+      { tools: ["web_search", "web_fetch", "web_find"] },
+    );
+    expect(step.isError).toBe(false);
+    expect(step.body.sourceId).toEqual(expect.any(String));
+    expect(step.body).not.toHaveProperty("hint");
   });
 });
 
@@ -1408,6 +1447,40 @@ describe("citationNote", () => {
     expect(CITATION_STATUS_TEXT.verified).not.toContain("⚠️");
     for (const s of ["snippet_not_found", "fetch_failed", "unknown_source"] as const)
       expect(CITATION_STATUS_TEXT[s].startsWith("⚠️ ")).toBe(true);
+  });
+
+  it("#383 C3 (a): a note mixing every status — numbers come in registration order, unregistered ones are unknown", () => {
+    const g = family();
+    const run = g.run(g.c.id);
+    const a = g.page(run, 0);
+    const b = g.page(run, 1);
+    const result = g.sources.addSearchResult(run, {
+      provider: "duckduckgo",
+      url: "https://example.com/result",
+      title: "검색 결과",
+      site: "example.com",
+      snippet: "검색 결과의 요약이에요",
+    })!;
+    // Five rows: two verified, one not in its page, one made-up id (U2), one search result without page text.
+    g.cites.cite(run, { sourceId: a.id, snippet: SNIP });
+    g.cites.cite(run, { sourceId: b.id, snippet: "이는 선적 기준과 통관 기준의 차이 때문이다." });
+    g.cites.cite(run, { sourceId: a.id, snippet: "없는 구절을 인용했어요" });
+    g.cites.cite(run, { sourceId: "made-up", snippet: "아무 구절이나 적었어요" });
+    g.cites.cite(run, { sourceId: result.id, snippet: "검색 결과의 요약이에요" });
+    // `[6]` and `[9]` were never registered (U1).
+    const note = citationNote(run.runId, text("가[1]. 나[2]. 다[3]. 라[4]. 마[5]. 바[6]. 사[9]."), g.cites)!;
+    expect(note.citations.map((c) => [c.n, c.status])).toEqual([
+      [1, "verified"],
+      [2, "verified"],
+      [3, "snippet_not_found"],
+      [4, "unknown_source"],
+      [5, "fetch_failed"],
+      [6, "unknown_source"],
+      [9, "unknown_source"],
+    ]);
+    // A made-up id and an unregistered number are stored alike: nothing tells them apart (spec, U1–U4).
+    expect({ ...note.citations[3], n: 0 }).toEqual({ ...note.citations[5], n: 0 });
+    expect(note.unbacked).toBeUndefined();
   });
 
   it("carry-over (#150): only for a run without citations of its own, checked again, never a file or another scope", () => {
