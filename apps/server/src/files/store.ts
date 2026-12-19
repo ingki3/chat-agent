@@ -485,7 +485,9 @@ export class FileStore {
 
   /**
    * Moves a received and checked upload (`tmp`) into the store and adds its row. Throws `FileLimitError` when the
-   * conversation already has the maximum (the file is not kept). `tmp` is gone afterwards either way.
+   * conversation already has the maximum (the file is not kept). `tmp` is gone afterwards either way. The row is made
+   * inside the file-write lock, in the same synchronous step as its insert (#376 U1): the name is masked with the
+   * secrets known then — one registered while this waited for the lock (a backup holds it) included.
    */
   async add(input: {
     userId: string;
@@ -500,21 +502,24 @@ export class FileStore {
     late?: () => boolean;
   }): Promise<FileRow> {
     await this.opts.beforeCommit?.();
-    const row: FileRow = {
-      id: crypto.randomUUID(),
-      userId: input.userId,
-      conversationId: input.conversationId,
-      messageId: null,
-      uploadId: input.uploadId,
-      // Known secrets never reach a stored row (round 26); the rescrub covers ones registered later.
-      name: scrubKnown(cleanName(input.name)) || "file",
-      kind: input.kind,
-      mediaType: FILE_KINDS[input.kind].mediaType,
-      bytes: input.bytes,
-      sha256: input.sha256,
-      createdAt: this.now(),
-    };
+    // When it came (the list's order), not when a backup let it in.
+    const createdAt = this.now();
     return this.lock.write(() => {
+      const row: FileRow = {
+        id: crypto.randomUUID(),
+        userId: input.userId,
+        conversationId: input.conversationId,
+        messageId: null,
+        uploadId: input.uploadId,
+        // Known secrets never reach a stored row (round 26): masked here, with no wait before the insert below — a
+        // secret registered after it is the rescrub's (`files.name`), which its registration schedules.
+        name: scrubKnown(cleanName(input.name)) || "file",
+        kind: input.kind,
+        mediaType: FILE_KINDS[input.kind].mediaType,
+        bytes: input.bytes,
+        sha256: input.sha256,
+        createdAt,
+      };
       // Cancelled while it came in: discarded here, in the same synchronous step that would store it — a cancel
       // either finds the row (and deletes it) or is found here.
       // Resolved too: the one upload this cancel was for has come and been refused (`takeCancel`).
