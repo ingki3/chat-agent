@@ -185,12 +185,13 @@ export const MAP_LINK_HOSTS: ReadonlySet<string> = new Set([
 const GOOGLE_HOST = /^(?:www\.)?google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
 const GOOGLE_MAPS_HOST = /^maps\.google\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
 /**
- * A `/maps` path right after a Google host: the segment `maps` and then anything that is not more of the same segment
- * (a letter, digit, `-`, `_`, `~`, `%`, or a `.` with more of them after it) — `/`, `?`, `#`, the text's end, or
- * whatever ends the address in its text: a quote of an attribute, a closing bracket of Markdown, a space before the
- * next link, a sentence's full stop (#362 round 1).
+ * The path segment `maps` right after a Google host, and only that segment (#362 rounds 1–2): after it comes what
+ * ends a segment — `/`, `?`, `#` — or what ends the address in its text: the text's end, white space, a quote or
+ * angle bracket of markup, a backtick, a closing bracket of Markdown, or a sentence's punctuation (`.` `,` `;` `:` `!`)
+ * followed by white space or the end. Anything else continues the segment (`/maps+news`, `/maps한글`, `/maps=x`,
+ * `/maps.json`, `/maps-old`): another path, not the map.
  */
-const GOOGLE_MAPS_PATH = /^\/maps(?![A-Za-z0-9_~%-]|\.[A-Za-z0-9_~%.-])/;
+const GOOGLE_MAPS_PATH = /^\/maps(?:$|[/?#\s"'<>`)\]]|[.,;:!](?:$|\s))/;
 
 /**
  * Map links in a text (#362 Q4 B): every link — each occurrence on its own — whose host is a map service's, or a

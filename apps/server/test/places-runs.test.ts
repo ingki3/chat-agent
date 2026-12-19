@@ -19,6 +19,7 @@ import {
   SKILL_REDACTED,
   ResearchPart,
   SharedView,
+  StreamEvent,
   TablePart,
   TextPart,
   ToolCallPart,
@@ -58,13 +59,15 @@ const fake = (script: FakeScript = defaultScript) => {
   return r;
 };
 
-async function start(o: { run?: SkillRunner; script?: FakeScript } = {}) {
+async function start(o: { run?: SkillRunner; script?: FakeScript; rescrubDelayMs?: number } = {}) {
   const places = fixturePlacesSkill();
+  const db = createTestDb();
   const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
-    db: createTestDb(),
+    db,
     logger: false,
     runtimes: fake(o.script),
     runs: { flushMs: 0, interruptGraceMs: 200 },
+    ...(o.rescrubDelayMs === undefined ? {} : { rescrub: { delayMs: o.rescrubDelayMs } }),
     mcp: {
       skills: [SELFTEST_SKILL, places.skill],
       fixtureSkills: { names: new Set([places.skill.name]), run: o.run ?? places.run },
@@ -72,7 +75,7 @@ async function start(o: { run?: SkillRunner; script?: FakeScript } = {}) {
   });
   closers.push(() => app.close());
   const f = await createFamily(app);
-  return { app, f };
+  return { app, f, db };
 }
 
 const headers = (cookie: string) => ({
@@ -334,6 +337,70 @@ describe("masking (#362 C15): a known secret in a place's text, its link, its co
     expect(isPlaceMapUrl(list!.map!.places[0]!.url)).toBe(false);
     // The second place's link is its coordinates: untouched.
     expect(isPlaceMapUrl(list!.map!.places[1]!.url)).toBe(true);
+  });
+
+  /** The answer's messages as the API answers them, read with the schema a page reads them with. */
+  const readBack = async (app: App, cookie: string, conversationId: string) => {
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/conversations/${conversationId}/messages`,
+      headers: { host: "localhost:3000", cookie },
+    });
+    expect(res.statusCode).toBe(200);
+    const items = z.object({ items: z.array(Message) }).parse(res.json()).items;
+    return items.at(-1)!.parts;
+  };
+  /** The run's place-list update as a replay gives it, read with the stream's schema. */
+  const replayedUpdate = (app: App, runId: string) => {
+    const events = app.runs!.eventsAfter(runId, -1).map((e) => StreamEvent.parse(e.data));
+    const updates = events.filter((e) => e.type === "part_update");
+    expect(updates).toHaveLength(1);
+    return updates[0]!;
+  };
+
+  it("C15 round 2: a coordinate's secret registered after the answer was stored — message and replay give the same [숨김] part before the rescrub", async () => {
+    const { app, f } = await start({ run: withSecret, rescrubDelayMs: 600_000 });
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await ask(app, f.cookies.owner, c.id, "/places 나중");
+    expect(tables(a.parts)).toHaveLength(1);
+    // Registered now; the background rescrub has not run (it waits 10 minutes here).
+    knownSecrets.add(NUMBER);
+    const parts = await readBack(app, f.cookies.owner, c.id);
+    expect(tables(parts)).toEqual([]);
+    const at = parts.findIndex((p) => p.type === "text" && p.text === REDACTED);
+    expect(at).toBeGreaterThan(-1);
+    const update = replayedUpdate(app, a.run.id);
+    expect(update).toMatchObject({ partIndex: at, part: { type: "text", text: REDACTED } });
+    expect(JSON.stringify([parts, app.runs!.eventsAfter(a.run.id, -1)])).not.toContain(NUMBER);
+  });
+
+  it("C15 round 2: … and after the background rescrub — the stored message and the stored update hold that same part, nothing deleted", async () => {
+    const { app, f, db } = await start({ run: withSecret, rescrubDelayMs: 0 });
+    const c = app.conversations!.create(f.users.owner.id);
+    const a = await ask(app, f.cookies.owner, c.id, "/places 나중");
+    const eventsBefore = app.runs!.eventsAfter(a.run.id, -1).length;
+    knownSecrets.add(NUMBER);
+    await app.storedRescrub!.idle();
+    // As stored now: the message's place is the [숨김] part, and the run still has its update — holding that part.
+    const stored = app.conversations!.messageById(a.run.assistantMessageId)!.parts as MessagePart[];
+    expect(tables(stored)).toEqual([]);
+    expect(JSON.stringify(stored)).not.toContain(NUMBER);
+    const raw = db.$client
+      .prepare("select data from run_events where run_id = ? order by seq")
+      .all(a.run.id) as { data: string }[];
+    expect(raw).toHaveLength(eventsBefore);
+    expect(raw.map((r) => r.data).join("")).not.toContain(NUMBER);
+    const storedUpdate = raw
+      .map((r) => JSON.parse(r.data) as StreamEvent)
+      .find((e) => e.type === "part_update");
+    expect(storedUpdate).toMatchObject({ part: { type: "text", text: REDACTED } });
+    // Read and replayed: the same part, where the message has it.
+    const parts = await readBack(app, f.cookies.owner, c.id);
+    const at = parts.findIndex((p) => p.type === "text" && p.text === REDACTED);
+    expect(replayedUpdate(app, a.run.id)).toMatchObject({
+      partIndex: at,
+      part: { type: "text", text: REDACTED },
+    });
   });
 
   it("read again after a later secret: masked the same way", async () => {

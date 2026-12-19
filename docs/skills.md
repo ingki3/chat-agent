@@ -90,13 +90,13 @@ PRD §7 목록에는 없고 관리자 요청으로 더했다(관리자 스킬 �
 
   | 필드 | 형식 | 인자 |
   |---|---|---|
-  | `query` | 공백을 접은 뒤 1–100자, 제어(Cc)·서식(Cf) 문자 거부 — 스킬 자신의 규칙과 같음(`placeQuery`) — 그리고 `SAFE_TEXT`(셸 문자·`-`로 시작 거부), 접기 전 4,000자까지. 도구 스키마는 아무 글이나 받고 이 규칙은 인자 빌더가 본다 — 어기면 스킬을 띄우기 전에 `skill_bad_input`(MCP의 인자 오류가 아님) | `--query=<값>` |
+  | `query` | 공백을 접은 뒤 1–100자, 제어(Cc)·서식(Cf) 문자 거부 — 스킬 자신의 규칙과 같음(`placeQuery`) — 그리고 `SAFE_TEXT`(셸 문자·`-`로 시작 거부). 접기 전 길이의 상한은 따로 없다(MCP 요청 크기 한도 안). 도구 스키마는 아무 글이나 받고 이 규칙은 인자 빌더가 본다 — 어기면 스킬을 띄우기 전에 `skill_bad_input`(MCP의 인자 오류가 아님) | `--query=<값>` |
   | `count` | 정수 1–5 (기본 5) | `--count=<n>` |
   | `sort` | `relevance`(기본) · `reviews` | `--sort=<값>` |
 
   항상 `search`와 `--timeout=10`을 붙인다. 종료 코드 0(0건 포함)·1(실패 문서)을 결과로 읽는다.
 - **출력:** JSON 한 문서 — 성공 `{ok:true, provider:"naver_local_search", query, sort, total, count, places[], warnings[]}`, 장소마다 `name`·`category`·`address`·`roadAddress`·`lat`·`lng`·`mapUrl`·`link`(좌표는 네이버 `mapx`·`mapy`(WGS84 × 10^7)를 도로 바꾼 것, 알아볼 수 없거나 한국 밖이면 `null`). 실패 `{ok:false, error, status?}`.
-- **서버가 다시 검사한다(`placeListOf`):** 결과는 모든 스킬처럼 먼저 가려진다(자기 비밀 `[redacted]` → 서버가 아는 비밀 `[숨김]`, `maskSkillOutput`). 좌표 자리에 가림이 있으면 목록 전체를 `[숨김]`으로, 글의 가림 표시는 `[숨김]` 하나로 보이고 가려진 글로는 링크를 만들지 않는다. 좌표는 유한·한국 범위만, 글은 태그·문자 참조 정리·제어 문자 제거·길이(이름·분류 100자, 주소 200자), 이름·주소가 모두 빈 장소는 뺌, 5곳까지. 공급자의 `mapUrl`·`link`는 버리고 링크는 서버가 새로 만든다(Google 지도 `search?api=1` — 좌표, 없으면 이름·주소). 실패는 고정 코드로 실패가 된다: 401·403 `place_auth`, 429 `place_quota`, 5xx·시간 초과·연결 `place_unavailable`, 형식 `place_bad_response`, 키 없음 `skill_unconfigured`, 그 밖 `skill_failed`(로그 `skill.finished`·관리자 실패 목록). 0건은 서버가 만든 빈 결과.
+- **서버가 다시 검사한다(`placeListOf`):** 결과는 모든 스킬처럼 먼저 가려진다(자기 비밀 `[redacted]` → 서버가 아는 비밀 `[숨김]`, `maskSkillOutput`). 보이는 장소(이름·주소가 있는 처음 다섯 곳)의 좌표 자리에 가림이 있으면 목록 전체를 `[숨김]`으로 보인다. 글의 가림 표시는 `[숨김]` 하나이고, 가려진 글로는 링크를 만들지 않는다(좌표 링크는 그대로 — 가린 글이 들어가지 않는다). 좌표는 유한·한국 범위만, 글은 태그·문자 참조 정리·제어 문자 제거·길이(이름·분류 100자, 주소 200자), 이름·주소가 모두 빈 장소는 뺌, 5곳까지. 공급자의 `mapUrl`·`link`는 버리고 링크는 서버가 새로 만든다(Google 지도 `search?api=1` — 좌표, 없으면 이름·주소). 실패는 고정 코드로 실패가 된다: 401·403 `place_auth`, 429 `place_quota`, 5xx·시간 초과·연결 `place_unavailable`, 형식 `place_bad_response`, 키 없음 `skill_unconfigured`, 그 밖 `skill_failed`(로그 `skill.finished`·관리자 실패 목록). 0건은 서버가 만든 빈 결과.
 - **모델에게 가는 것:** `{count, places:[{n, name, category, address}], shown}` — 좌표·링크 없음. 목록·지도는 서버가 답에 붙이므로(`shown`) 모델은 번호·이름으로 가리킨다. 도구 설명(`MAP_PLACES_DESCRIPTION`)에 언제 쓰고(장소·가게·역) 쓰지 않나(경로·거리·이동 시간), 한 답 3번, 좌표·링크를 다시 쓰지 않음, 실패하면 짧게 알림.
 - **비밀:** `NAVER_CLIENT_ID`·`NAVER_CLIENT_SECRET` — `.env`에서, 이 스킬 프로세스 환경에만. 송신 승인(`docs/ops.md` §42)이 `openapi.naver.com`의 두 헤더 줄에서만 허용한다(한 호스트에 헤더 비밀 둘 — #364). 없으면 `skill_unconfigured`.
 - **네트워크:** `openapi.naver.com:443`만(이 스킬 전용 송신 프록시).

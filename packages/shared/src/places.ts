@@ -24,8 +24,6 @@ export const PLACE_LIMITS = {
   address: 200,
   /** The name and address a link without coordinates searches for. */
   mapQuery: 150,
-  /** The search words as the model may send them, before spaces are folded (longer: refused as `skill_bad_input`). */
-  queryRaw: 4_000,
 } as const;
 
 /** Korea, in degrees (edges included): the only coordinates a pin is drawn at. */
@@ -122,8 +120,7 @@ export function cleanPlaceText(v: unknown, max: number): string {
  * spaces folded, 1–`PLACE_LIMITS.query` characters. Undefined: refused.
  */
 export function placeQuery(v: unknown): string | undefined {
-  if (typeof v !== "string" || v.length > PLACE_LIMITS.queryRaw || CONTROL_OR_FORMAT.test(v))
-    return undefined;
+  if (typeof v !== "string" || CONTROL_OR_FORMAT.test(v)) return undefined;
   const q = v.split(/\s+/).join(" ").trim();
   return q && [...q].length <= PLACE_LIMITS.query ? q : undefined;
 }

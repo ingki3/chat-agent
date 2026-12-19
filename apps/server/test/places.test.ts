@@ -375,7 +375,6 @@ describe("McpService: the place search tool (#362)", () => {
       "카페; 서울역",
       "카페 | 역",
       "-서울역",
-      " ".repeat(PLACE_LIMITS.queryRaw) + "카페",
     ]) {
       const r = await call({ query }, { ...scope, runId: crypto.randomUUID() });
       expect(r, JSON.stringify(query).slice(0, 40)).toEqual({
@@ -386,7 +385,7 @@ describe("McpService: the place search tool (#362)", () => {
     expect(calls).toEqual([]);
   });
 
-  it("C9 through MCP: long words that fold to 1–100 characters run, folded", async () => {
+  it("C9 through MCP: long words that fold to 1–100 characters run, folded — whatever their length before folding", async () => {
     const { call, calls, scope } = setup();
     const r = await call({ query: `  서울역${" ".repeat(400)}근처   카페  ` });
     expect(r.isError).toBe(false);
@@ -395,10 +394,54 @@ describe("McpService: the place search tool (#362)", () => {
       { ...scope, runId: crypto.randomUUID() },
     );
     expect(edge.isError).toBe(false);
+    // No length before folding (the approved rule is the folded words'): 20,000 spaces and two words run.
+    const wide = await call(
+      { query: `서울역${" ".repeat(20_000)}카페` },
+      { ...scope, runId: crypto.randomUUID() },
+    );
+    expect(wide.isError).toBe(false);
     // The skill gets the input as given; its argument (`--query=`) is the folded words.
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
     expect(MAP_PLACES_SKILL.args(calls[0]!)).toContain("--query=서울역 근처 카페");
     expect(MAP_PLACES_SKILL.args(calls[1]!)).toContain(`--query=${"가".repeat(60)} ${"나".repeat(39)}`);
+    expect(MAP_PLACES_SKILL.args(calls[2]!)).toContain("--query=서울역 카페");
+  });
+
+  it("C9 / C15 round 2: only the places that are shown decide — a masked coordinate in a nameless or sixth place masks nothing", () => {
+    const place = (name: string, lat: unknown = 37.55, lng: unknown = 126.97) => ({
+      name,
+      address: "주소",
+      lat,
+      lng,
+    });
+    // A place with neither a name nor an address is never shown: its masked coordinate changes nothing.
+    const nameless = placeListOf({
+      ok: true,
+      places: [place("가"), { name: "", address: "", roadAddress: "", lat: REDACTED, lng: 126.97 }],
+    });
+    expect(nameless.kind).toBe("places");
+    if (nameless.kind === "places") expect(nameless.places.map((p) => p.name)).toEqual(["가"]);
+    // Nor does one after the fifth shown place.
+    const sixth = placeListOf({
+      ok: true,
+      places: [place("1"), place("2"), place("3"), place("4"), place("5"), place("6", REDACTED)],
+    });
+    expect(sixth.kind).toBe("places");
+    if (sixth.kind === "places") expect(sixth.places).toHaveLength(5);
+    // The fifth shown place counts — even after a nameless one was dropped before it.
+    expect(
+      placeListOf({
+        ok: true,
+        places: [
+          { name: "", address: "" },
+          place("1"),
+          place("2"),
+          place("3"),
+          place("4"),
+          place("5", 37.5, SKILL_REDACTED),
+        ],
+      }),
+    ).toEqual({ kind: "masked" });
   });
 
   it("C7: every failure is logged as a failure by its code alone, and counted in the admin's failure list", async () => {

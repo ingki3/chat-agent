@@ -49,9 +49,15 @@ describe("Google's /maps: wherever the address ends in its text (#362 round 1)",
     ["https://www.google.com/maps?q=1", 1],
     ["https://www.google.com/maps#x", 1],
     ["https://www.google.com/maps/", 1],
+    ["지도는 https://www.google.com/maps, 그리고 끝", 1],
     ["https://www.google.com/mapsx", 0], // another segment
     ["https://www.google.com/maps-old", 0],
     ["https://www.google.com/maps.json", 0],
+    // Round 2: a segment that only begins with "maps" is another path — in markup too.
+    ['<a href="https://www.google.com/maps+news">뉴스</a>', 0],
+    ['<a href="https://www.google.com/maps한글">한글</a>', 0],
+    ['<a href="https://www.google.com/maps=x">x</a>', 0],
+    ["https://www.google.com/maps&x https://www.google.com/maps!x", 0],
   ] as const)("%s → %d", (text, n) => {
     expect(countMapLinks(text)).toBe(n);
   });

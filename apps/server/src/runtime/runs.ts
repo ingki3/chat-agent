@@ -57,7 +57,13 @@ import {
   scrubParts,
   StreamScrubber,
 } from "../secrets/known.js";
-import { replacementPart, SECRET_BLOCKED, storedJson, storedParts } from "../secrets/serialized.js";
+import {
+  eventAsShown,
+  replacementPart,
+  SECRET_BLOCKED,
+  storedJson,
+  storedParts,
+} from "../secrets/serialized.js";
 import { classifyError, runFailureCategory, type ErrorLog } from "../observability/errors.js";
 import { registerToolNames, toolLabel } from "../observability/policy.js";
 import { OUR_TOOL_PREFIX } from "./lockdown.js";
@@ -916,7 +922,10 @@ export class RunManager {
       .orderBy(asc(runEvents.seq))
       .all()
       .map((e) => ({ seq: e.seq, data: e.data as StreamEvent }));
-    return scrubEventSequence(all).filter((e) => e.seq > afterSeq);
+    // A place list's update reads as its stored message does (#362 round 2: the `[숨김]` part where a mask changed it).
+    return scrubEventSequence(all)
+      .map((e, k) => ({ ...e, data: eventAsShown(all[k]!.data, e.data) as StreamEvent }))
+      .filter((e) => e.seq > afterSeq);
   }
 
   /** Live event feed of a running run (undefined once it has ended). */
