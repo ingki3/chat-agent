@@ -147,6 +147,7 @@ export class BigUploads {
         job.conversationId = id;
         if (job.fromNewChat) this.track(id, job.uploadId);
         this.changed();
+        void this.precount(job, id);
       },
       // Its failure is the run's: said on its chip when its turn comes.
       () => {},
@@ -156,13 +157,17 @@ export class BigUploads {
     void this.pump();
   }
 
-  /** ✕ on its chip: nothing more of it is sent (the request under way is cut); the composer cancels it on the server. */
+  /**
+   * ✕ on its chip: nothing more of it is sent (the request under way is cut, a wait to send again ends — the next file's
+   * turn comes at once, review 4); the composer cancels it on the server.
+   */
   cancel(uploadId: string): void {
     this.untrack(uploadId);
     const job = this.jobs.get(uploadId);
     if (!job) return;
     job.stopped = true;
     job.abort?.abort();
+    if (job.state === "sending" || job.state === "finishing") this.wake?.();
     this.jobs.delete(uploadId);
     this.changed();
   }
@@ -311,7 +316,8 @@ export class BigUploads {
       // Room for it in its conversation, read right before its start (#376 review 3 — it may have waited its turn
       // while the places filled): the files there and the big uploads of this tab started there before it; it is
       // not one of them yet. None: it fails as the slot check says, and nothing of it is sent.
-      const listed = await this.again(job, () => api.list(id), timing.callMs);
+      // Cut like every request of it (its deadline, offline, ✕: review 4).
+      const listed = await this.again(job, (signal) => api.list(id, signal), timing.callMs);
       const ahead = [...this.jobs.values()].filter(
         (j) => j !== job && j.conversationId === id && (j.state === "sending" || j.state === "finishing"),
       ).length;
@@ -364,6 +370,32 @@ export class BigUploads {
     }
   }
 
+  /**
+   * A file waiting its turn (#376 review 4 — the account holds it from the pick): its places counted as soon as its
+   * conversation is known, the big uploads of this tab there before it among them — none left, it fails at once with
+   * the places' words, nothing of it sent (as a file picked on a list that is read). Counted again right before its
+   * start (`run`). A read that fails decides nothing.
+   */
+  private async precount(job: Job, id: string): Promise<void> {
+    if (job.state !== "queued") return;
+    const listed = await this.deps.api.list(id).catch(() => undefined);
+    if (!listed || job.stopped || this.closed || job.state !== "queued") return;
+    let ahead = 0;
+    for (const j of this.jobs.values()) {
+      if (j === job) break;
+      if (
+        j.conversationId === id &&
+        (j.state === "queued" || j.state === "sending" || j.state === "finishing")
+      )
+        ahead++;
+    }
+    if (listed.length + ahead < FILE_LIMITS.perConversation) return;
+    job.state = "failed";
+    job.error = errorText(new ApiError(409, "too_many_files"));
+    this.newChat?.uploads.delete(job.uploadId);
+    this.changed();
+  }
+
   private took(job: Job, received: number): void {
     job.received = received;
     job.lastTaken = this.deps.now();
@@ -371,7 +403,10 @@ export class BigUploads {
     this.changed();
   }
 
-  /** One request, sent again after every break until it is answered (or the upload stops, or its keep time is over). */
+  /**
+   * One request, sent again after every break until it is answered (or the upload stops, or its keep time is over).
+   * Cut (its deadline, offline, ✕), it is over at once — whether the request itself stops or not (review 4).
+   */
   private async again<T>(job: Job, call: (signal: AbortSignal) => Promise<T>, deadline: number): Promise<T> {
     const { now, timing } = this.deps;
     for (;;) {
@@ -379,8 +414,13 @@ export class BigUploads {
       const ctl = new AbortController();
       job.abort = ctl;
       const timer = setTimeout(() => ctl.abort(), deadline);
+      const cut = new Promise<never>((_, reject) =>
+        ctl.signal.addEventListener("abort", () => reject(new DOMException("cut", "AbortError")), {
+          once: true,
+        }),
+      );
       try {
-        const r = await call(ctl.signal);
+        const r = await Promise.race([call(ctl.signal), cut]);
         if (job.waiting) {
           job.waiting = false;
           this.changed();

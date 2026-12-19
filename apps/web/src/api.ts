@@ -1147,8 +1147,12 @@ export const files = {
    */
   cancelUpload: async (uploadId: string, account?: string) =>
     call("DELETE", `/api/uploads/${enc(uploadId)}`, undefined, accountHeader(account)),
-  list: async (conversationId: string) =>
-    read(FileListResponse, await ask("GET", `/api/conversations/${enc(conversationId)}/files`)).items,
+  /** `signal`: cut by its caller (a big upload's read before its start — its deadline, offline, ✕: #376 review 4). */
+  list: async (conversationId: string, signal?: AbortSignal) =>
+    read(
+      FileListResponse,
+      await ask("GET", `/api/conversations/${enc(conversationId)}/files`, undefined, {}, signal),
+    ).items,
   remove: async (id: string) => call("DELETE", `/api/files/${enc(id)}`),
   /** Its extraction's state (#48·#23): `pending`, `ok` or `failed` with a fixed code. */
   extract: async (id: string) =>

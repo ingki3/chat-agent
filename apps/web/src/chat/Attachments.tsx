@@ -170,6 +170,21 @@ export function restoreChips(
 const NO_LIST: readonly UploadedFile[] = [];
 
 /**
+ * Leaving the page while picked files wait for their list (#376 review 4): the browser asks first — as it does while a
+ * big upload is under way (`BigUploads`). Released once they are on their way (or failed).
+ */
+function holdUnload(): () => void {
+  const win = typeof window === "undefined" ? undefined : window;
+  if (!win) return () => {};
+  const ask = (e: Event) => {
+    e.preventDefault();
+    (e as BeforeUnloadEvent).returnValue = "";
+  };
+  win.addEventListener("beforeunload", ask);
+  return () => win.removeEventListener("beforeunload", ask);
+}
+
+/**
  * `conversation()`: the conversation to upload to (the new-chat screen makes one on the first file);
  * `known`: the conversation's files on the server (sent ones count towards the 20 too) — undefined while they are not
  * read yet (#376 review 3: never taken for an empty list — files picked meanwhile wait, shown as waiting chips, and
@@ -187,11 +202,23 @@ export function useAttachments(
    * Big uploads (#376): `conversationId` — this composer's conversation when known (its big uploads come back here as
    * chips when it mounts again, Q5 A); `fromNewChat` — the new-chat screen's (its next screen picks them up again).
    */
-  opts: { conversationId?: string | undefined; fromNewChat?: boolean } = {},
+  opts: {
+    conversationId?: string | undefined;
+    fromNewChat?: boolean;
+    /**
+     * The new chat's conversation still to be decided (#376 review 4): a fresh read of where its files go — its list —
+     * or undefined once decided (the list given counts then, as for any conversation).
+     */
+    fresh?: (() => Promise<readonly UploadedFile[]> | undefined) | undefined;
+  } = {},
 ) {
   const qc = useQueryClient();
   const big = useBigUploads();
-  const { conversationId, fromNewChat = false } = opts;
+  const { conversationId, fromNewChat = false, fresh } = opts;
+  const freshRef = useRef(fresh);
+  useEffect(() => {
+    freshRef.current = fresh;
+  }, [fresh]);
   const existing = known ?? NO_LIST;
   const [items, setItems] = useState<Attachment[]>(() => [...(initial ?? [])]);
   const itemsRef = useRef(items);
@@ -272,24 +299,13 @@ export function useAttachments(
     }
   }, [big, known, register, watch]);
 
-  /** Files picked before the list was read: waiting chips, added for real once it is (their places counted then). */
-  const waiting = useRef<{ key: string; file: File }[]>([]);
-  const add = useCallback(
-    (picked: Iterable<File>, folders = 0) => {
-      if (known === undefined) {
-        const files = [...picked];
-        const placeholders = files.map((file): Attachment => ({
-          key: `a${++seq}`,
-          name: file.name,
-          bytes: file.size,
-          status: "uploading",
-        }));
-        waiting.current.push(...placeholders.map((a, k) => ({ key: a.key, file: files[k]! })));
-        const refused = Array.from({ length: folders }, folderChip);
-        itemsRef.current = [...itemsRef.current, ...placeholders, ...refused];
-        setItems((xs) => [...xs, ...placeholders, ...refused]);
-        return;
-      }
+  /**
+   * Files go in: their places counted on `list` — the conversation's files as last read (undefined: not known — only
+   * big ones come so: the account's uploads count their places right before their start, #376 review 3).
+   */
+  const addNow = useCallback(
+    (picked: readonly File[], folders: number, list: readonly UploadedFile[] | undefined) => {
+      const at = list ?? NO_LIST;
       const mine = new Set(itemsRef.current.flatMap((x) => (x.file ? [x.file.id] : [])));
       // A listed file of an upload still on its chip here is counted as that chip, not again (#361 review 2). A
       // chip taken out no longer counts: its file does, until its cancel is done (review 3).
@@ -301,7 +317,7 @@ export function useAttachments(
       // A zip being unpacked (#372) holds as many places as the list already shows of it — one at least; its files
       // sent meanwhile from another tab among them (review 1).
       const listedOf = (uploadId: string) =>
-        existing.filter((f) => uploadOf(f.uploadId) === uploadId && !gone.current.has(f.id)).length;
+        at.filter((f) => uploadOf(f.uploadId) === uploadId && !gone.current.has(f.id)).length;
       const places = (x: Attachment) =>
         x.status === "failed"
           ? 0
@@ -309,11 +325,12 @@ export function useAttachments(
             ? Math.max(1, listedOf(x.uploadId!))
             : 1;
       let taken =
-        existing.filter((f) => !ours(f) && !gone.current.has(f.id)).length +
+        at.filter((f) => !ours(f) && !gone.current.has(f.id)).length +
         itemsRef.current.reduce((n, x) => n + places(x), 0);
       const next: { a: Attachment; file: File }[] = [];
       for (const file of picked) {
-        const error = precheck(file, taken);
+        // Its places not counted here (`list` unknown: a big one — the account's uploads count them at its start).
+        const error = precheck(file, list === undefined ? 0 : taken);
         const a: Attachment = {
           key: `a${++seq}`,
           name: file.name,
@@ -422,19 +439,57 @@ export function useAttachments(
         })();
       }
     },
-    [big, conversation, existing, fromNewChat, known, qc, register, watch],
+    [big, conversation, fromNewChat, qc, register, watch],
   );
-  // The list here: the files picked while it was read go in now, those still on view (✕ meanwhile: never sent).
-  useEffect(() => {
-    if (known === undefined || !waiting.current.length) return;
-    const w = waiting.current;
-    waiting.current = [];
-    const keys = new Set(w.map((x) => x.key));
-    const still = w.filter((x) => itemsRef.current.some((i) => i.key === x.key));
-    itemsRef.current = itemsRef.current.filter((x) => !keys.has(x.key));
-    setItems((xs) => xs.filter((x) => !keys.has(x.key)));
-    if (still.length) add(still.map((x) => x.file));
-  }, [known, add]);
+  /**
+   * Picked files. Their places counted on the list given — unless it is not known for sure (#376 review 4): not read
+   * yet, or the new chat's conversation still to be decided (`fresh`). Then big ones go to the account's uploads at
+   * once — they hold them from the pick (another screen and back, the page asking before it is left) and count their
+   * places right before their start — and the others wait for a fresh read, shown as waiting chips, their places
+   * counted on it: whether this composer is still there or not, as an upload goes on (leaving the page meanwhile, the
+   * browser asks first).
+   */
+  const add = useCallback(
+    (picked: Iterable<File>, folders = 0) => {
+      const files = [...picked];
+      const freshRead = freshRef.current?.();
+      if (freshRead === undefined && known !== undefined) return addNow(files, folders, existing);
+      const now = big ? files.filter((f) => isBigUpload(f.name, f.size)) : [];
+      if (now.length) addNow(now, 0, undefined);
+      const later = files.filter((f) => !now.includes(f));
+      const placeholders = later.map((file): Attachment => ({
+        key: `a${++seq}`,
+        name: file.name,
+        bytes: file.size,
+        status: "uploading",
+      }));
+      const refused = Array.from({ length: folders }, folderChip);
+      itemsRef.current = [...itemsRef.current, ...placeholders, ...refused];
+      setItems((xs) => [...xs, ...placeholders, ...refused]);
+      // (Big ones only: their uploads read it — the same read.)
+      if (!later.length) return void freshRead?.catch(() => {});
+      const release = holdUnload();
+      const read = freshRead ?? (async () => filesApi.list(await conversation()))();
+      void read
+        .then(
+          (listed) => {
+            const keys = new Set(placeholders.map((a) => a.key));
+            // Taken out meanwhile (✕): never sent.
+            const still = later.filter((_, k) =>
+              itemsRef.current.some((x) => x.key === placeholders[k]!.key),
+            );
+            itemsRef.current = itemsRef.current.filter((x) => !keys.has(x.key));
+            setItems((xs) => xs.filter((x) => !keys.has(x.key)));
+            if (still.length) addNow(still, 0, listed);
+          },
+          (e: unknown) => {
+            for (const a of placeholders) patch(a.key, { status: "failed", error: errorText(e) });
+          },
+        )
+        .finally(release);
+    },
+    [addNow, big, conversation, existing, known],
+  );
 
   // Big uploads (#376): their chips follow the account's uploads — the ones added here, and (Q5 A) this conversation's
   // under way or finished while this composer was not mounted. A finished one becomes a chip like an upload's (its file

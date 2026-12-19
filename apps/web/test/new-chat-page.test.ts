@@ -7,7 +7,7 @@ import { NewChatPage } from "../src/pages/ChatPage.js";
 import { Outbox, OutboxContext } from "../src/chat/outbox.js";
 import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
 import { ChipChoice } from "../src/chat/chip.js";
-import { ApiError, conversations, files, settings, TOO_MANY_FILES_TEXT } from "../src/api.js";
+import { ApiError, conversations, files, research, settings, TOO_MANY_FILES_TEXT } from "../src/api.js";
 import { FakeElement, stage } from "./helpers/fake-page.js";
 
 // #376 review 4: the new-chat screen as it is wired — the real `NewChatPage`, `Outbox`, `BigUploads` and
@@ -135,12 +135,46 @@ async function scene(o: { strict?: boolean; first?: Promise<UploadedFile[]> } = 
   };
   const chips = () =>
     all(page!.box as unknown as Node).filter((x) => x.attrs.get("data-testid") === "attachment");
+  /** 🔬 깊이 조사. */
+  const ask = async () => {
+    const button = all(page!.box as unknown as Node).find(
+      (x) => x.attrs.get("data-testid") === "research-start",
+    )!;
+    const key = Object.keys(button).find((k) => k.startsWith("__reactProps"))!;
+    (button as unknown as Record<string, { onClick: () => void }>)[key]!.onClick();
+    await tick();
+  };
+  /** ✕ on the last chip. */
+  const removeLast = async () => {
+    const button = all(chips().at(-1)!).find((x) => x.nodeName === "BUTTON")!;
+    const key = Object.keys(button).find((k) => k.startsWith("__reactProps"))!;
+    (button as unknown as Record<string, { onClick: () => void }>)[key]!.onClick();
+    await tick();
+  };
   const route = async (on: boolean) => {
     show = on;
     await tick();
   };
   await tick();
-  return { qc, db, list, messages, sent, uploaded, edit, pick, enter, tick, props, chips, route, outbox, b };
+  return {
+    qc,
+    db,
+    list,
+    messages,
+    sent,
+    uploaded,
+    edit,
+    pick,
+    enter,
+    tick,
+    props,
+    chips,
+    removeLast,
+    ask,
+    route,
+    outbox,
+    b,
+  };
 }
 const sentTo = (sent: { mock: { calls: unknown[][] } }) => sent.mock.calls.map((c) => [c[0], c[3]]);
 const held = <T>() => {
@@ -226,6 +260,34 @@ describe("files picked while the target or its list is not known (#376 review 4)
     expect(t.chips().length).toBeGreaterThanOrEqual(2);
   });
 
+  it("…and ✕ on it meanwhile: nothing more of it is sent — the account's uploads let it go, it is cancelled on the server", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    const cancel = vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined as never);
+    await t.pick(bigFile());
+    expect(t.b.list()).toHaveLength(1);
+    await t.removeLast();
+    expect(t.b.list()).toHaveLength(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    first.resolve([FA]);
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+  });
+
+  it("another file picked while the list is read, the screen left meanwhile: uploaded all the same — where its own read decides", async () => {
+    const first = held<UploadedFile[]>();
+    const t = await scene({ first: first.promise });
+    const read = held<UploadedFile[]>();
+    t.list.mockImplementationOnce(() => read.promise);
+    await t.pick();
+    expect(t.uploaded).not.toHaveBeenCalled();
+    await t.route(false);
+    read.resolve([FA]);
+    first.resolve([FA]);
+    await t.tick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+  });
+
   it("the restored conversation filled up to 20 since (1 when restored): a file then is counted on what it has now — no POST, the places' words", async () => {
     const t = await scene();
     t.db.list = twenty();
@@ -271,6 +333,22 @@ describe("files picked while the target or its list is not known (#376 review 4)
     read.resolve([FA]);
     await t.tick();
     expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+  });
+});
+
+describe("the first 🔬 question (#376 review 4)", () => {
+  it("its answer lost (it may be asked there — a message there now): the next send goes to the same conversation, never elsewhere", async () => {
+    const t = await scene();
+    const asked = vi.spyOn(research, "start").mockImplementation(async () => {
+      t.db.used = true;
+      throw new TypeError("Failed to fetch");
+    });
+    await t.edit("조사해 줘");
+    await t.ask();
+    expect(asked.mock.calls.map((c) => c[0])).toEqual(["CA"]);
+    await t.edit("그다음 질문");
+    await t.enter();
+    expect(t.sent.mock.calls.map((c) => c[0])).toEqual(["CA"]);
   });
 });
 
@@ -326,6 +404,19 @@ describe("reads, lifetimes and a refused first send (#376 review 4, P2)", () => 
     await t.enter();
     expect(t.sent).toHaveBeenCalledTimes(1);
     expect(t.sent.mock.calls[0]![0]).toBe("CA");
+  });
+
+  it("refused at the preview, then its file removed elsewhere: the next Enter is checked again — nothing removed is sent", async () => {
+    const t = await scene();
+    vi.spyOn(ChipChoice.prototype, "settled").mockRejectedValueOnce(new ApiError(400, "invalid_request"));
+    await t.edit("first");
+    await t.enter();
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+    t.db.list = [];
+    await t.enter();
+    expect(t.sent).not.toHaveBeenCalled();
+    expect(t.props("TEXTAREA").value).toBe("first");
   });
 
   it("control: refused at the preview, sent again at once without leaving — with its file", async () => {
