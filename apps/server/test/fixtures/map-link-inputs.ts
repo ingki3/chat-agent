@@ -109,6 +109,25 @@ export const MARKDOWN_LINKS: readonly (readonly [string, number])[] = [
   ["[^1]: 각주\n``` x`y\n" + `${G} `, 0],
 ];
 
+const S = `xmlns="http://www.w3.org/2000/svg"`;
+const LONG = "x".repeat(2048);
+/** #362 U5: rows read by Chromium's XML parser (xml-rs 1.4.0 — `xml_document_parser_rs.cc`): a text with the map. */
+const T = `<text>${G}</text>`;
+/** An entity `e{n}` whose replacement text reaches the map through `n` entities, one inside the other. */
+const nestedEntities = (n: number) => {
+  let dtd = `<!ENTITY e0 "${G}">`;
+  for (let i = 1; i <= n; i++) dtd += `<!ENTITY e${i} "a&e${i - 1};">`;
+  return `<!DOCTYPE svg [${dtd}]><svg ${S}>${T}<text>&e${n};</text>${T}</svg>`;
+};
+/** An entity of `n` references to another, in a text or in an attribute. */
+const entityRefs = (n: number, where: "text" | "attribute") =>
+  `<!DOCTYPE svg [<!ENTITY m "x"><!ENTITY f "${"&m;".repeat(n)}">]><svg ${S}>${
+    where === "attribute" ? `<a href="&f;"/>` : "<text>&f;</text>"
+  }${T}</svg>`;
+/** An entity of 1,000 × `n` + `extra` characters (made of a parameter entity) after one reference. */
+const longEntity = (n: number, extra: string) =>
+  `<!DOCTYPE svg [<!ENTITY m "y"><!ENTITY % p "${"x".repeat(1000)}"><!ENTITY f "&m;${"%p;".repeat(n)}${extra}">]><svg ${S}>${T}<text>&f;</text>${T}</svg>`;
+
 /**
  * #362 round 5: an SVG version is served as XML (`image/svg+xml`, artifacts/serve.ts) — read as an XML parser reads it:
  * an element may close itself anywhere (no title text after it), CDATA is text, the internal DTD's entities are
@@ -166,6 +185,32 @@ export const SVG_ROWS: readonly (readonly [string, number])[] = [
   [`<svg xmlns="http://www.w3.org/2000/svg"><a href="https://www.goo gle.com/maps"/></svg>`, 0],
   [`<svg xmlns="http://www.w3.org/2000/svg"><a href=" ${G} "/></svg>`, 1],
   [`<svg xmlns="http://www.w3.org/2000/svg"><a href="&#9;${G}&#10;"/></svg>`, 1],
+  // #362 U5 (design v3–v5 rows 14–16, 29, 37): Chromium reads an SVG with xml-rs 1.4.0 — an entity in a text is read
+  // again as markup where it is (its replacement text in place of the reference), one in an attribute is put in as
+  // it is; at most 10 entities read inside one another, and none while 1,000,000 characters wait to be read.
+  [`<!DOCTYPE svg [<!ENTITY c "<!-- x">]><svg ${S}>${T}&c; ${G} -->${T}</svg>`, 3],
+  [`<!DOCTYPE svg [<!ENTITY c "&lt;text>">]><svg ${S}>&c;${T}</svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY c "&#60;text>${G}&#60;/text>">]><svg ${S}>&c;</svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY m "${G}"><!ENTITY m "x">]><svg ${S}><text>&m;</text></svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY % p "<!ENTITY m '${G}'>"> %p; %p;]><svg ${S}><text>&m;</text></svg>`, 1],
+  [entityRefs(9, "text"), 1],
+  [entityRefs(11, "attribute"), 1],
+  [longEntity(1000, ""), 2],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "x"><!ATTLIST a href CDATA "${G}">]><svg ${S}><a/></svg>`, 0],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}">]><svg ${S}><a href="x"/></svg>`, 0],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}">]><svg ${S}><a>${G}</a></svg>`, 1],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "https://www.goo\tgle.com/maps">]><svg ${S}><a/></svg>`, 0],
+  [
+    `<!DOCTYPE svg [<!ENTITY m "${G}">]><svg ${S}><text><![CDATA[&m;]]></text><!-- &m; --><?p &m; ?></svg>`,
+    0,
+  ],
+  [`<!DOCTYPE svg [<!ENTITY q "'">]><svg ${S}><a href='${G}&q;'/></svg>`, 0],
+  // Declarations it skips; an entity a default uses before it is declared (the reader's error).
+  [
+    `<!DOCTYPE svg [<!ATTLIST a href (x|y) #IMPLIED><!ELEMENT a ANY><!NOTATION n SYSTEM "x>y">]><svg ${S}>${T}</svg>`,
+    1,
+  ],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "&m;"><!ENTITY m "${G}">]><svg ${S}><a/></svg>`, 0],
 ];
 
 /**
@@ -174,8 +219,6 @@ export const SVG_ROWS: readonly (readonly [string, number])[] = [
  * and the renderer here — the check gives another number before part 2's units U5–U7). Part 2 moves each row into its
  * table as the unit that fixes it lands.
  */
-const S = `xmlns="http://www.w3.org/2000/svg"`;
-const LONG = "x".repeat(2048);
 
 /** HTML rows the check does not count as a browser does yet: [markup, the browser's count]. */
 export const HTML_PENDING: readonly (readonly [string, number])[] = [
@@ -205,6 +248,58 @@ export const SVG_PENDING: readonly (readonly [string, number])[] = [
   // 16, 29: an ATTLIST default address — on every element that takes it, however long.
   [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}">]><svg ${S}><a/></svg>`, 1],
   [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${LONG}">]><svg ${S}>${"<a/>".repeat(20)}</svg>`, 20],
+  // U5 (found against Chromium's xml-rs): an entity's markup read where it is used — a tag, CDATA or an attribute it
+  // opens and the document closes, a reference it begins.
+  [`<!DOCTYPE svg [<!ENTITY c "<te">]><svg ${S}>${T}&c;xt>${G}</text>${T}</svg>`, 3],
+  [`<!DOCTYPE svg [<!ENTITY c "<![CDATA[x">]><svg ${S}>${T}&c;]]>${T}</svg>`, 2],
+  [`<!DOCTYPE svg [<!ENTITY o "<text a='${G}'">]><svg ${S}>&o;/></svg>`, 0],
+  [`<!DOCTYPE svg [<!ENTITY o "<text>${G}">]><svg ${S}>&o;</text>${T}</svg>`, 2],
+  [`<!DOCTYPE svg [<!ENTITY a "&b"><!ENTITY bc "${G}">]><svg ${S}><text>&a;c;</text></svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY c "&m;"><!ENTITY m "${G}">]><svg ${S}><text>&c;</text></svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY u SYSTEM "x.dtd">]><svg ${S}><text>&u;${G}</text></svg>`, 1],
+  // Characters a DTD may not hold; entities read inside one another past the limit (10) — the reader's error, the
+  // text before it in the same node lost; 1,000,000 characters waiting; an entity that uses itself.
+  [`<!DOCTYPE svg [<!ENTITY c "&#0;">]><svg ${S}>${T}</svg>`, 0],
+  [`<!DOCTYPE svg [<!ENTITY c "&#xFFFE;">]><svg ${S}>${T}</svg>`, 0],
+  [`<!DOCTYPE svg [<!ENTITY a "&b;"><!ENTITY b "&a;">]><svg ${S}>${T}<text>&a;</text>${T}</svg>`, 1],
+  [nestedEntities(9), 3],
+  [nestedEntities(10), 1],
+  [entityRefs(10, "text"), 0],
+  [
+    `<!DOCTYPE svg [<!ENTITY m "x"><!ENTITY f "${"&m;".repeat(10)}">]><svg ${S}><text>${G} &f;</text></svg>`,
+    0,
+  ],
+  [longEntity(1000, "x"), 1],
+  [`<!DOCTYPE svg [<!ENTITY m "<a href='${G}'>&#38;m;</a>">]><svg ${S}>&m;</svg>`, 10],
+  // Comments and processing instructions outside the root are not on the page.
+  [`<!-- ${G} --><?p ${G} ?><svg ${S}>${T}</svg>`, 1],
+  [`<svg ${S}>${T}</svg><!-- ${G} --><?p ${G} ?>`, 1],
+  // ATTLIST defaults: the first for a name, #FIXED, a prefixed element, a namespace they declare, one whose prefix is
+  // not declared (the reader's error), an entity in one (declared before it), several, on the root, a reference tab.
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}"><!ATTLIST a href CDATA "x">]><svg ${S}><a/></svg>`, 1],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA #FIXED "${G}">]><svg ${S}><a/></svg>`, 1],
+  [
+    `<!DOCTYPE svg [<!ATTLIST x:a href CDATA "${G}">]><svg ${S} xmlns:x="http://www.w3.org/2000/svg"><x:a/></svg>`,
+    1,
+  ],
+  [
+    `<!DOCTYPE svg [<!ATTLIST svg xmlns:x CDATA "http://www.w3.org/2000/svg">]><svg ${S}><x:a href="${G}"/></svg>`,
+    1,
+  ],
+  [
+    `<!DOCTYPE svg [<!ATTLIST a xlink:href CDATA "${G}">]><svg ${S} xmlns:xlink="http://www.w3.org/1999/xlink"><a/></svg>`,
+    1,
+  ],
+  [`<!DOCTYPE svg [<!ATTLIST a xlink:href CDATA "${G}">]><svg ${S}>${T}<a/>${T}</svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY m "${G}"><!ATTLIST a href CDATA "&m;">]><svg ${S}><a/></svg>`, 1],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}" src CDATA "${G}">]><svg ${S}><a/></svg>`, 2],
+  [`<!DOCTYPE svg [<!ATTLIST svg href CDATA "${G}">]><svg ${S}></svg>`, 1],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "https://www.goo&#9;gle.com/maps">]><svg ${S}><a/></svg>`, 1],
+  // Markup in the DTD's comments and processing instructions.
+  [
+    `<!DOCTYPE svg [<!-- <!ENTITY m "x"> --><?p <!ENTITY m "x"> ?><!ENTITY m "${G}">]><svg ${S}><text>&m;</text></svg>`,
+    1,
+  ],
 ];
 
 /** Markdown rows the check does not count as the renderer's page does yet: [Markdown, the page's count]. */
