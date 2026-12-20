@@ -407,6 +407,7 @@ const now: {
   drop: (ids: readonly string[]) => void;
   settled: () => boolean;
   restore: (back: readonly Attachment[]) => void;
+  reconcile: () => Promise<void>;
 } = {
   items: [],
   add: () => {},
@@ -414,6 +415,7 @@ const now: {
   drop: () => {},
   settled: () => false,
   restore: () => {},
+  reconcile: async () => {},
 };
 /** The composer's list: undefined while not read yet (#376 review 3). */
 let listed: UploadedFile[] | undefined = [];
@@ -421,6 +423,11 @@ let listed: UploadedFile[] | undefined = [];
 let shown: string | undefined = "B";
 /** The new chat's fresh read of where its files go (#376 review 4) — none: the list given counts. */
 let fresh: (() => Promise<readonly UploadedFile[]> | undefined) | undefined;
+/** The page's list of B read again — as the page reads it, through the account's lists (#376 U3 I3-4). */
+async function reread(b: BigUploads, list: UploadedFile[]) {
+  listed = list;
+  await b.lists.read("B", undefined, async () => list);
+}
 function Composer() {
   const a = useAttachments(B, listed, undefined, undefined, { conversationId: shown, fresh });
   useLayoutEffect(() => {
@@ -430,6 +437,7 @@ function Composer() {
     now.drop = a.drop;
     now.settled = a.settled;
     now.restore = a.restore;
+    now.reconcile = a.reconcile;
   });
   return null;
 }
@@ -562,10 +570,11 @@ describe("the composer's chip follows its big upload (#376 Q5 A)", () => {
       await until(() => entry(b, uploadId)?.state === "done");
       const sentThere = { ...entry(b, uploadId)!.file!, messageId: "m-other-tab" };
       // The list as this composer has it when it mounts: already read again (now), or from before the send.
-      listed = when === "now" ? [sentThere] : [];
+      if (when === "now") await reread(b, [sentThere]);
+      else listed = [];
       await open(b);
       if (when === "read again") {
-        listed = [sentThere];
+        await reread(b, [sentThere]);
         await settle();
       }
       expect([when, now.items]).toEqual([when, []]);
@@ -663,7 +672,7 @@ describe("restored chips are matched by their upload (#376 review 2)", () => {
     listed = [stored];
     await open(b);
     expect(now.items.map((a) => [a.status, a.file?.uploadId, a.big])).toEqual([["done", "r1", undefined]]);
-    listed = [{ ...stored, messageId: "m-other-tab" }];
+    await reread(b, [{ ...stored, messageId: "m-other-tab" }]);
     await settle();
     expect(now.items).toEqual([]);
     expect(b.newChatConversation()).toBeUndefined();
@@ -1271,13 +1280,13 @@ describe("U3 — names follow the newest list; the server's answers on the chips
     now.add([zipFile(), audio(BIG)]);
     await until(() => now.items.length === 2 && now.items.every((a) => a.status === "done"));
     const big = now.items.find((a) => a.big)!.file!;
-    listed = [stored("f-z", "z:1", "B1.txt"), { ...big, name: "B2.m4a" }];
+    await reread(b, [stored("f-z", "z:1", "B1.txt"), { ...big, name: "B2.m4a" }]);
     await settle();
     expect(now.items.map(chipName).sort()).toEqual(["B1.txt", "B2.m4a"]);
     now.restore([
       { key: "back-1", name: "A3.txt", bytes: 1, status: "done", file: stored("f-back", "u-back", "A3.txt") },
     ]);
-    listed = [...listed, stored("f-back", "u-back", "B3.txt")];
+    await reread(b, [...listed!, stored("f-back", "u-back", "B3.txt")]);
     await settle();
     expect(now.items.map(chipName).sort()).toEqual(["B1.txt", "B2.m4a", "B3.txt"]);
     b.close();
@@ -1328,5 +1337,157 @@ describe("U3 — names follow the newest list; the server's answers on the chips
     await until(() => entry(b, "c2")?.state === "done");
     expect(entry(b, "c1")).toBeUndefined();
     b.close();
+  });
+});
+
+describe("U3 ⑮(b) — `reconcile` reads through the account's lists (I3-4)", () => {
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it("U3 ⑮(b) a read of the list started before `reconcile`'s, answered after it: the newer list stays — the file it shows sent never comes back unsent, and no chip for it", async () => {
+    const { b } = uploads(fakeServer({ piece: PIECE32 }));
+    vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
+    shown = "B";
+    fresh = undefined;
+    const f = stored("f-r", "u-r");
+    await reread(b, [f]);
+    await open(b);
+    expect(now.items.map((a) => a.file?.id)).toEqual(["f-r"]);
+    // Another read of it on its way from before (the page's, say).
+    const old = gate<UploadedFile[]>();
+    const before = b.lists.read("B", undefined, () => old.p);
+    // Sent from another tab meanwhile; a send refused for its files reconciles with the list as it is now.
+    vi.spyOn(files, "list").mockResolvedValue([{ ...f, messageId: "m-r" }]);
+    await now.reconcile();
+    old.open([f]);
+    await before;
+    await settle();
+    const r = [b.lists.latest("B")?.map((x) => x.messageId), now.items];
+    b.close();
+    expect(r).toEqual([["m-r"], []]);
+  });
+});
+
+// #376 U3 review (r10): the reviewer's reproductions — what a conversation holds is the account's list's, from any
+// composer (they failed on 605ccfb).
+describe("U3 review — the account's list decides stored, removed, cancelled and sent", () => {
+  beforeEach(() => {
+    listed = [];
+    shown = "B";
+    fresh = undefined;
+    vi.spyOn(files, "extract").mockResolvedValue({
+      status: "ok",
+      code: null,
+    } as never);
+  });
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+  it("U3r P2-2 a zip's entry removed alone in another composer before the zip's answer: the answer brings it back neither to the list nor as a chip", async () => {
+    const { b } = uploads(fakeServer());
+    const gate1 = gate<void>();
+    vi.spyOn(files, "remove").mockResolvedValue(undefined);
+    vi.spyOn(files, "uploadZip").mockImplementation(async (_c, _f, u) => {
+      await gate1.p;
+      return {
+        files: [stored("z1", u + ":1"), stored("z2", u + ":2")],
+        skipped: [],
+      } as never;
+    });
+    const client = new QueryClient();
+    page = stage(() =>
+      h(QueryClientProvider, { client }, h(BigUploadsContext.Provider, { value: b }, h(Composer), h(Other))),
+    );
+    await settle();
+    now.add([zipFile()]);
+    await settle();
+    const u = now.items[0]!.uploadId!;
+    listed = [stored("z1", u + ":1"), stored("z2", u + ":2")];
+    await b.lists.read("B", undefined, async () => listed!);
+    await settle();
+    other.remove(other.items[0]!.key);
+    await settle();
+    expect(b.lists.latest("B")?.map((f) => f.id)).toEqual(["z2"]);
+    listed = listed.slice(1);
+    gate1.open();
+    await new Promise((r) => setTimeout(r, 20));
+    await settle();
+    const result = [b.lists.latest("B")?.map((f) => f.id), now.items.map((x) => x.file?.id)];
+    b.close();
+    expect(result).toEqual([["z2"], ["z2"]]);
+  });
+  it("U3r P2-3 a finish asked again answers 200 with its message after the list had it unsent: the list has it sent", async () => {
+    const s = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(s);
+    const f = s.api.finishBig;
+    s.api.finishBig = async (...args) => {
+      const old = await f(...args);
+      await b.lists.read("B", undefined, async () => [old]);
+      return { ...old, messageId: "sent" };
+    };
+    b.add({
+      uploadId: "repeated",
+      file: audio(1),
+      conversation: B,
+      fromNewChat: true,
+    });
+    await until(() => entry(b, "repeated")?.state === "done");
+    const r = [entry(b, "repeated")?.file?.messageId, b.lists.latest("B")?.[0]?.messageId];
+    b.close();
+    expect(r).toEqual(["sent", "sent"]);
+  });
+  it("U3r P2-4 ✕ on a text, its cancel refused, then its upload's answer: it is stored — counted, the next one on 19 is refused", async () => {
+    const { b } = uploads(fakeServer());
+    const z = gate<void>();
+    vi.spyOn(files, "cancelUpload").mockRejectedValue(new ApiError(409, "file_attached"));
+    const up = vi.spyOn(files, "upload").mockImplementation(async (_c, _f, u) => (await z.p, stored("s", u)));
+    listed = many(19);
+    await b.lists.read("B", undefined, async () => listed!);
+    await open(b);
+    now.add([txt()]);
+    await settle();
+    now.remove(now.items[0]!.key);
+    await settle();
+    z.open();
+    await new Promise((r) => setTimeout(r, 20));
+    await settle();
+    now.add([txt()]);
+    await settle();
+    b.close();
+    expect(up).toHaveBeenCalledTimes(1);
+  });
+
+  it("U3r P1-8 a text picked while its known conversation's list is read, then a big file: the text keeps the last place (picked first) — the big file is refused, no start", async () => {
+    const s = fakeServer({ piece: PIECE32 });
+    s.listed.set("B", many(19));
+    const { b } = uploads(s);
+    listed = undefined;
+    shown = "B";
+    fresh = undefined;
+    const read = gate<UploadedFile[]>();
+    vi.spyOn(files, "list").mockImplementation(() => read.p);
+    vi.spyOn(files, "upload").mockImplementation(() => new Promise(() => {}));
+    const start = vi.spyOn(s.api, "startBig").mockImplementation(() => new Promise(() => {}));
+    try {
+      await open(b);
+      now.add([txt()]);
+      await settle();
+      now.add([audio(BIG)]);
+      await settle();
+      read.open(many(19));
+      await settle();
+      await new Promise((r) => setTimeout(r, 20));
+      expect([start.mock.calls.length, vi.mocked(files.upload).mock.calls.length]).toEqual([0, 1]);
+    } finally {
+      b.close();
+      page?.unmount();
+      page = undefined;
+      vi.restoreAllMocks();
+    }
   });
 });
