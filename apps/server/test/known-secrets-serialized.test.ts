@@ -2496,6 +2496,41 @@ describe("storedParts stores a fixed point (#362 C15 v5)", () => {
     },
   );
 
+  it("a match across a place list and its neighbour replaces the list only — the neighbour as storage masks it", () => {
+    // Storage alone (no judgement before it): the list is never masked in part, and replaced before anything else.
+    const registry = new KnownSecrets();
+    const a = list("합성 가게");
+    // From the list's last closing characters (no value of it ends in them) into the text after it.
+    registry.add(`"}]}},{"type":"text","text":"이웃 글`, { fresh: true });
+    const s = once([{ type: "text", text: "앞 글" }, a, { type: "text", text: "이웃 글 끝" }], registry);
+    expect(s).toEqual([
+      { type: "text", text: "앞 글" },
+      { type: "text", text: KNOWN_PLACEHOLDER },
+      { type: "text", text: "이웃 글 끝" },
+    ]);
+    expect(once(s, registry)).toEqual(s);
+  });
+
+  it("a part replaced whole that makes a value with the text after it: checked once more, stored as a fixed point", () => {
+    // The tool call's input holds a value only its JSON text spells (replaced by the `[숨김]` text part); that part
+    // and the text after it then join into another value — found only when the result is stored again.
+    const registry = new KnownSecrets();
+    registry.add(`"input":{"q":"zzqq7`, { fresh: true });
+    registry.add(`${KNOWN_PLACEHOLDER}abcd합성`, { fresh: true });
+    const s = once(
+      [
+        { type: "tool_call", id: "c1", name: "t", input: { q: "zzqq7 x" } },
+        { type: "text", text: "abcd합성 글" },
+      ],
+      registry,
+    );
+    expect(s[0]).toEqual({ type: "text", text: KNOWN_PLACEHOLDER });
+    expect(s.map((p) => (p.type === "text" ? p.text : "")).join("")).not.toContain(
+      `${KNOWN_PLACEHOLDER}abcd합성`,
+    );
+    expect(once(s, registry)).toEqual(s);
+  });
+
   it("random parts and values (the mask's own text among them): stored twice is stored once", () => {
     const rand = rng(297362);
     const bits = ["ab", "cd", KNOWN_PLACEHOLDER, "가"];

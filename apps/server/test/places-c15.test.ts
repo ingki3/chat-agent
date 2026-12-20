@@ -101,8 +101,8 @@ const later: SkillRunner = async () => ({
     ],
   },
 });
-/** A coordinate the runner masks (registered first): the list a masked record (`PLACES_HIDDEN`). */
-const MASKED_NUMBER = "126.9707123";
+/** A coordinate as the real runner hands it when it masked it: the list a masked record (`PLACES_HIDDEN`, ④ only). */
+const MASKED_COORDINATE = REDACTED;
 const LIST_END = `9688000"}]}}`;
 
 async function start(o: { run?: SkillRunner; rescrubDelayMs?: number } = {}): Promise<T> {
@@ -888,13 +888,12 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
               address: "주소 1",
               roadAddress: "",
               lat: 37.55,
-              lng: Number(MASKED_NUMBER),
+              lng: MASKED_COORDINATE,
             },
           ],
         },
       }),
     });
-    register(MASKED_NUMBER);
     const g1 = gateName("1");
     const r = await begin(t, [
       { text: "장소를 찾아볼게요. " },
@@ -942,7 +941,7 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
                       address: "주소 1",
                       roadAddress: "",
                       lat: 37.55,
-                      lng: Number(MASKED_NUMBER),
+                      lng: MASKED_COORDINATE,
                     },
                   ],
                 },
@@ -950,7 +949,6 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
             }
           : {},
       );
-      if (masked) register(MASKED_NUMBER);
       // (가): hidden while it was last, then text after it (the answer as it ends would bring it back — it never ends).
       if (hidden && !masked) register(`${LIST_END}]`);
       const [g1, g2] = [gateName("1"), gateName("2")];
