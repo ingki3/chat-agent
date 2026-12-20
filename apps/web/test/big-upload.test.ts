@@ -1491,3 +1491,34 @@ describe("U3 review — the account's list decides stored, removed, cancelled an
     }
   });
 });
+describe("U3 review 2 — a mixed pick counted in the order picked", () => {
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+  for (const first of ["big", "text"])
+    it(`U3r2 P2-1 a big file and a text picked together on 19 while the list is read, ${first} first: the one picked first takes the last place`, async () => {
+      const s = fakeServer({ piece: PIECE32 });
+      s.listed.set("B", many(19));
+      const { b } = uploads(s);
+      listed = undefined;
+      shown = "B";
+      fresh = undefined;
+      const read = gate<UploadedFile[]>();
+      vi.spyOn(files, "list").mockImplementation(() => read.p);
+      const up = vi.spyOn(files, "upload").mockImplementation(() => new Promise(() => {}));
+      const start = vi.spyOn(s.api, "startBig").mockImplementation(() => new Promise(() => {}));
+      try {
+        await open(b);
+        now.add(first === "big" ? [audio(BIG), txt()] : [txt(), audio(BIG)]);
+        await settle();
+        read.open(many(19));
+        await settle();
+        await new Promise((r) => setTimeout(r, 30));
+        expect([start.mock.calls.length, up.mock.calls.length]).toEqual(first === "big" ? [1, 0] : [0, 1]);
+      } finally {
+        b.close();
+      }
+    });
+});
