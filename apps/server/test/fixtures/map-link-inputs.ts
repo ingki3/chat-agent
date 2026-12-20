@@ -292,6 +292,12 @@ export const MARKDOWN_PENDING: readonly (readonly [string, number])[] = [
   ["$\\text{https://www.google.com/ma}\\text{ps}$", 1],
   [`$\\verb|${G}|$`, 1],
   ["$\\def\\m{www.google.com/ma}\\text{\\m ps}$", 1],
+  // U7 (the renderer's page): math whose text a macro with arguments, \let or \newcommand makes; a reference in \text.
+  [`$\\def\\f#1{\\text{#1}}\\f{${G}}$`, 1],
+  ["$\\def\\f#1#2{\\text{#2#1}}\\f{ps}{https://www.google.com/ma}$", 1],
+  [`$\\let\\t\\text\\t{${G}}$`, 1],
+  [`$\\newcommand{\\m}{${G}}\\text{\\m}$`, 1],
+  [`$\\text{${G}&lt;}$`, 0],
 ];
 
 /** Markdown versions whose map address the page shows as text, not a link: counted where it ends at `/maps`. */
@@ -313,6 +319,14 @@ export const MARKDOWN_TEXT: readonly (readonly [string, number])[] = [
   ["$\\operatorname{https://www.google.com/ma}\\text{ps}$", 0],
   [`$$x\\tag{${G}}$$`, 0],
   [`$\\def\\m{${G}}\\m$`, 0],
+  // #362 U7: math the renderer draws as text — a colour, a doubled placeholder, fonts, a ligature, a display block.
+  [`$\\color{red}{\\text{${G}}}$`, 1],
+  [`$\\def\\f#1{\\text{#1##}}\\f{${G}}$`, 0],
+  [`$\\mathrm{${G}}$`, 0],
+  [`$\\texttt{${G}}$`, 1],
+  [`$\\text{--- ${G}}$`, 1],
+  [`$$\n\\text{${G}}\n$$`, 1],
+  [`$\\url{${G}}$`, 0],
 ];
 
 /** The attributes a page's addresses are in (an element's link or its loaded resource). */
