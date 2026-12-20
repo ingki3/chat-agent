@@ -11,7 +11,7 @@ import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
 import type { BigUploadLimits } from "../src/files/big-upload.js";
 import { BIG_UPLOADS } from "../src/files/big-upload.js";
-import { FILE_CODES, receive } from "../src/files/routes.js";
+import { FILE_CODES, receive, type WriteAt } from "../src/files/routes.js";
 import { FILE_CODES as LOGGABLE_FILE_CODES } from "../src/observability/policy.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
@@ -2350,5 +2350,329 @@ describe("U1 review — a name cut to its 200 characters, and bidi controls: the
     const shown = listed.json<{ items: UploadedFile[] }>().items.find((f) => f.id === id)?.name;
     expect.soft(shown, "the list").toBe(want);
     expect.soft(JSON.stringify(t.log), "the log").not.toContain(secret.slice(0, -1));
+  });
+});
+
+// ---- #376 unit U2 (plan units-5): one verdict after every wait — ended, past its time (410), room (507) ----
+
+/**
+ * Calls of the service's room order (`space`, private), counted — the method itself left as it is. A request that
+ * called it while another's write holds the order is waiting there (U2: a clock moved, or a cancel, only after that).
+ */
+function spaceCalls(app: App) {
+  const bu = app.bigUploads as unknown as { space: (fn: () => unknown) => Promise<unknown> };
+  const own = bu.space.bind(bu);
+  const calls = { n: 0, own };
+  vi.spyOn(bu, "space").mockImplementation((fn) => {
+    calls.n++;
+    return own(fn);
+  });
+  return calls;
+}
+
+/**
+ * A `writeAt` that, once armed, holds the next write (inside `space`, so the room order waits behind it) until
+ * `release`; the position of every write is kept (a piece's writes start at `pieceBytes × (seq − 1)`).
+ */
+function writeGate() {
+  const positions: number[] = [];
+  let armed: { holds: () => void; go: Promise<void> } | undefined;
+  let go = () => {};
+  const writeAt: WriteAt = async (fh, buf, offset, length, position) => {
+    positions.push(position);
+    const a = armed;
+    if (a) {
+      armed = undefined;
+      a.holds();
+      await a.go;
+    }
+    return (await fh.write(buf, offset, length, position)).bytesWritten;
+  };
+  return {
+    writeAt,
+    positions,
+    /** Resolves once the next write holds. */
+    arm(): Promise<void> {
+      let holds!: () => void;
+      const there = new Promise<void>((r) => (holds = r));
+      armed = { holds, go: new Promise<void>((r) => (go = r)) };
+      return there;
+    },
+    release: () => go(),
+  };
+}
+
+describe("U2 — one verdict after every wait: ended, then past its time (410), then room (507)", () => {
+  /** Upload A with piece 1 in (or both), 59 minutes on; upload B started then — its piece 1's write held in `space`. */
+  async function aWaitsBehindB(o: { bothIn: boolean }) {
+    const clock = { t: 1_000_000 };
+    let free = Number.MAX_SAFE_INTEGER;
+    const gate = writeGate();
+    const t = await newApp({ clock, free: () => free, extra: { bigUploads: { writeAt: gate.writeAt } } });
+    const { app, f } = t;
+    const conv = app.conversations!.create(f.users.owner.id);
+    const a = crypto.randomUUID();
+    const pieces = piecesOf(m4a(2 * PIECE, 9));
+    expect(
+      (await start(app, f.cookies.owner, conv.id, { uploadId: a, name: "a.m4a", bytes: 2 * PIECE }))
+        .statusCode,
+    ).toBe(201);
+    expect((await put(app, f.cookies.owner, conv.id, a, 1, pieces[0]!)).statusCode).toBe(200);
+    if (o.bothIn) expect((await put(app, f.cookies.owner, conv.id, a, 2, pieces[1]!)).statusCode).toBe(200);
+    clock.t += 59 * 60_000;
+    const b = crypto.randomUUID();
+    expect(
+      (await start(app, f.cookies.owner, conv.id, { uploadId: b, name: "b.m4a", bytes: 2 * PIECE }))
+        .statusCode,
+    ).toBe(201);
+    const holds = gate.arm();
+    const bPiece = put(app, f.cookies.owner, conv.id, b, 1, piecesOf(m4a(2 * PIECE))[0]!);
+    await holds;
+    const calls = spaceCalls(app);
+    return {
+      ...t,
+      conv,
+      clock,
+      gate,
+      calls,
+      a,
+      pieces,
+      setFree: (n: number) => (free = n),
+      bPiece,
+      /** A's writes: piece 2's positions (B's piece 1 writes below `PIECE`). */
+      aWrites: () => gate.positions.filter((p) => p >= PIECE).length,
+    };
+  }
+
+  it.each(["past the hour after its last piece", "within its time (control)"] as const)(
+    "a piece sent again waits for another upload's write (`space`), %s: past it 410 and the upload ends (it was 200), within it 200",
+    async (when) => {
+      const t = await aWaitsBehindB({ bothIn: true });
+      const again = put(t.app, t.f.cookies.owner, t.conv.id, t.a, 2, t.pieces[1]!);
+      // It is in the room order, waiting behind B's write — only then does the time go on.
+      await vi.waitFor(() => expect(t.calls.n).toBe(1), { timeout: 5000 });
+      if (when === "past the hour after its last piece") t.clock.t += 2 * 60_000;
+      t.gate.release();
+      const r = await again;
+      expect((await t.bPiece).statusCode).toBe(200);
+      if (when === "within its time (control)") {
+        expect([r.statusCode, r.json()]).toEqual([200, { received: 2 * PIECE }]);
+        expect(t.app.bigUploads!.size).toBe(2);
+        return;
+      }
+      expect([r.statusCode, r.json()]).toEqual([410, { error: "upload_expired" }]);
+      // Ended: its file gone, a later request answered how it ended.
+      expect(bigFiles(t.dataDir)).toHaveLength(1);
+      expect(t.app.bigUploads!.size).toBe(1);
+      const fin = await finish(t.app, t.f.cookies.owner, t.conv.id, t.a);
+      expect([fin.statusCode, fin.json()]).toEqual([410, { error: "upload_expired" }]);
+      expect(t.app.files!.list(t.conv.id)).toEqual([]);
+    },
+  );
+
+  it("a piece sent again with other bytes (their own hash right) that comes in past the hour: 410, not 409 upload_piece_conflict", async () => {
+    const clock = { t: 1_000_000 };
+    const { app, f, dataDir } = await newApp({ clock });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [p1, p2] = piecesOf(m4a(2 * PIECE));
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 2 * PIECE });
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!)).statusCode).toBe(200);
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 2, p2!)).statusCode).toBe(200);
+    clock.t += 59 * 60_000;
+    const other = Buffer.from(p2!);
+    other[PIECE - 1] ^= 0xff;
+    // Past the request's first look (the cancel's record, its time) before the time goes on.
+    const looked = vi.spyOn(app.files!, "isCancelled");
+    const { body, rest } = slowBody(other.subarray(0, 100));
+    const again = put(app, f.cookies.owner, conv.id, uploadId, 2, body, {
+      sha: sha(other),
+      headers: { "content-length": String(PIECE) },
+    });
+    await vi.waitFor(() => expect(looked).toHaveBeenCalled(), { timeout: 5000 });
+    clock.t += 2 * 60_000;
+    rest(other.subarray(100));
+    const r = await again;
+    expect([r.statusCode, r.json()]).toEqual([410, { error: "upload_expired" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+  });
+
+  it.each([
+    ["(a) past the hour, the volume short", { late: true, short: true, want: [410, "upload_expired"] }],
+    ["(b) past the hour, room enough", { late: true, short: false, want: [410, "upload_expired"] }],
+    [
+      "(c) within its time, the volume short (control)",
+      { late: false, short: true, want: [507, "upload_disk_full"] },
+    ],
+    [
+      "(d) cancelled while it waits (control)",
+      { late: false, short: false, want: [409, "upload_cancelled"] },
+    ],
+  ] as const)(
+    "a new piece's first hold of room, waiting for another upload's write (`space`): %s — and nothing of it written",
+    async (name, c) => {
+      const t = await aWaitsBehindB({ bothIn: false });
+      const next = put(t.app, t.f.cookies.owner, t.conv.id, t.a, 2, t.pieces[1]!);
+      await vi.waitFor(() => expect(t.calls.n).toBe(1), { timeout: 5000 });
+      if (c.late) t.clock.t += 2 * 60_000;
+      if (c.short) t.setFree(0);
+      if (name.startsWith("(d)")) expect((await cancel(t.app, t.f.cookies.owner, t.a)).statusCode).toBe(200);
+      t.gate.release();
+      const r = await next;
+      await t.bPiece;
+      expect([name, r.statusCode, r.json()]).toEqual([name, c.want[0], { error: c.want[1] }]);
+      // Refused at the hold: not one byte of piece 2 reached A's file.
+      expect([name, t.aWrites()]).toEqual([name, 0]);
+      const fin = await finish(t.app, t.f.cookies.owner, t.conv.id, t.a);
+      expect([name, fin.statusCode, fin.json()]).toEqual([name, c.want[0], { error: c.want[1] }]);
+      expect(t.app.files!.list(t.conv.id)).toEqual([]);
+    },
+  );
+
+  it("a new piece written in place across the hour while the volume fills: 410, past its time first (it was 507)", async () => {
+    const clock = { t: 1_000_000 };
+    let free = Number.MAX_SAFE_INTEGER;
+    let during: (() => void) | undefined;
+    const { app, f, dataDir } = await newApp({
+      clock,
+      free: () => free,
+      extra: {
+        bigUploads: {
+          writeAt: async (fh, buf, offset, length, position) => {
+            during?.();
+            return (await fh.write(buf, offset, length, position)).bytesWritten;
+          },
+        },
+      },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [p1, p2] = piecesOf(m4a(2 * PIECE));
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 2 * PIECE });
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!)).statusCode).toBe(200);
+    clock.t += 60 * 60_000 - 1;
+    during = () => {
+      clock.t += 2;
+      free = 0;
+      during = undefined;
+    };
+    const r = await put(app, f.cookies.owner, conv.id, uploadId, 2, p2!);
+    expect([r.statusCode, r.json()]).toEqual([410, { error: "upload_expired" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect(app.bigUploads!.size).toBe(0);
+  });
+
+  it("a piece taken, then waiting to let its room go while 6 hours since the start pass: that piece is 200, the next request 410", async () => {
+    const clock = { t: 1_000_000 };
+    let onFree: (() => void) | undefined;
+    let frees = 0;
+    const { app, f, dataDir } = await newApp({
+      clock,
+      free: () => {
+        frees++;
+        onFree?.();
+        return Number.MAX_SAFE_INTEGER;
+      },
+      // The hour after the last piece out of the way: only the 6 hours since the start.
+      extra: { bigUploads: { limits: { ...LIMITS, idleMs: 7 * 60 * 60_000 } } },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [p1, p2] = piecesOf(m4a(2 * PIECE));
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 2 * PIECE });
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!)).statusCode).toBe(200);
+    clock.t += 6 * 60 * 60_000 - 30 * 60_000;
+    const calls = spaceCalls(app);
+    // The piece's second look at the volume (once it is in, the one that takes it): another step queued in the room
+    // order right then — so the piece's own last step (letting its room go) waits behind it.
+    let free!: () => void;
+    const held = new Promise<void>((r) => (free = r));
+    let queued!: () => void;
+    const there = new Promise<void>((r) => (queued = r));
+    let behind = 0;
+    const startAt = frees;
+    onFree = () => {
+      if (frees !== startAt + 2) return;
+      onFree = undefined;
+      void calls.own(() => held);
+      behind = calls.n;
+      queued();
+    };
+    const pending = put(app, f.cookies.owner, conv.id, uploadId, 2, p2!);
+    await there;
+    // Taken; its last step is in the room order, behind the one held.
+    await vi.waitFor(() => expect(calls.n).toBe(behind + 1), { timeout: 5000 });
+    clock.t += 31 * 60_000;
+    free();
+    const r = await pending;
+    expect([r.statusCode, r.json()]).toEqual([200, { received: 2 * PIECE }]);
+    const fin = await finish(app, f.cookies.owner, conv.id, uploadId);
+    expect([fin.statusCode, fin.json()]).toEqual([410, { error: "upload_expired" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect(app.files!.list(conv.id)).toEqual([]);
+  });
+
+  it.each(["past its time", "within its time", "cancelled"] as const)(
+    "the finish waiting for the file-write lock (seen in the lock's list), %s: 410 / 201 / 409 — nothing left over",
+    async (when) => {
+      const clock = { t: 1_000_000 };
+      const { app, f, dataDir } = await newApp({ clock });
+      const conv = app.conversations!.create(f.users.owner.id);
+      const uploadId = crypto.randomUUID();
+      const file = m4a(10_000);
+      await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: file.length });
+      for (const [k, p] of piecesOf(file).entries())
+        expect((await put(app, f.cookies.owner, conv.id, uploadId, k + 1, p)).statusCode).toBe(200);
+      clock.t += 59 * 60_000;
+      const lock = holdLock(app);
+      const waiting = lockWaiters(app.fileWrites);
+      const fin = finish(app, f.cookies.owner, conv.id, uploadId);
+      await vi.waitFor(() => expect(lockWaiters(app.fileWrites)).toBe(waiting + 1), { timeout: 5000 });
+      let cancelled: ReturnType<typeof cancel> | undefined;
+      if (when === "past its time") clock.t += 2 * 60_000;
+      if (when === "cancelled") {
+        cancelled = cancel(app, f.cookies.owner, uploadId);
+        // Ended at once, before the cancel's route waits for the lock in its turn.
+        await vi.waitFor(() => expect(app.bigUploads!.size).toBe(0), { timeout: 5000 });
+      }
+      await lock.release();
+      const r = await fin;
+      if (cancelled) await cancelled;
+      expect(bigFiles(dataDir)).toEqual([]);
+      expect(app.bigUploads!.size).toBe(0);
+      if (when === "within its time") {
+        expect(r.statusCode, r.body).toBe(201);
+        expect(app.files!.list(conv.id).map((x) => x.id)).toEqual([r.json<UploadedFile>().id]);
+        return;
+      }
+      expect([r.statusCode, r.json()]).toEqual(
+        when === "past its time" ? [410, { error: "upload_expired" }] : [409, { error: "upload_cancelled" }],
+      );
+      expect(app.files!.list(conv.id)).toEqual([]);
+    },
+  );
+
+  it("a stored finish asked again (200): its name is the list's — masked by a value known only now (`fresh`: no rescrub), the stored row as it was", async () => {
+    const { app, f, db } = await newApp();
+    const conv = app.conversations!.create(f.users.owner.id);
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    const name = `회의-${secret}.m4a`;
+    const { uploadId, answer } = await sendAll(app, f.cookies.owner, conv.id, m4a(10_000), name);
+    expect(answer.statusCode, answer.body).toBe(201);
+    const id = answer.json<UploadedFile>().id;
+    knownSecrets.add(secret, { fresh: true });
+    const again = await finish(app, f.cookies.owner, conv.id, uploadId);
+    expect(again.statusCode, again.body).toBe(200);
+    const want = name.replace(secret, KNOWN_PLACEHOLDER);
+    expect.soft(again.json<UploadedFile>().name, "the 200 answer").toBe(want);
+    const listed = await app.inject({
+      url: `/api/conversations/${conv.id}/files`,
+      headers: { ...LOCAL, cookie: f.cookies.owner },
+    });
+    expect
+      .soft(listed.json<{ items: UploadedFile[] }>().items.find((x) => x.id === id)?.name, "the list")
+      .toBe(want);
+    expect.soft(storedName(db, id), "the stored row").toBe(name);
   });
 });
