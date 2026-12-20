@@ -2604,7 +2604,7 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
     expect(flagged(`${box("NOTE", l1, l161)}\n\n${after}`)).toEqual([own("NOTE", l1, l161), after]);
   });
 
-  it("review 1 ④: a clause joined under emphasis is joined — read with the marks off too; unsure, flagged", () => {
+  it("review 1 ④: a clause joined under emphasis is joined; a word with an emphasis mark is no word of an offer", () => {
     for (const t of [
       "신청은 *가능하나* 다시 확인해 드릴 수 있어요.",
       "*표나* 그래프로 정리해 드릴 수 있어요.",
@@ -2612,20 +2612,18 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
       "신청은 ~~마감됐지만~~ 다시 열어 드릴 수 있어요.",
       "신청이 *마감됐다는* 점도 알려 드릴게요.",
       "신청이 마*감됐다*는 점도 알려 드릴 수 있어요.",
-      // `*` right before `나`: the words say `PDF나`, the marks do not — unsure, so flagged as before (기본값 11).
+      // A mark left in a word (`*`, `_`, `~` — bold is read off): no word of the shapes (review 2), flagged — `*PDF*나`
+      // as before, and since review 2 also an offer with no clause (the accepted cost, decision A).
       "*PDF*나 Word로 드릴 수 있어요.",
+      "원하시면 *요약본*으로도 만들어 드릴게요.",
       // Any other mark where the ending's word ends: the ending all the same (unsure — flagged).
       "신청은 가능하나… 다시 확인해 드릴 수 있어요.",
       "신청은 마감됐으나—다시 열어 드릴 수 있어요.",
       '신청이 "마감됐다는" 점도 알려 드릴 수 있어요.',
     ])
       expect(flagged(t), t).toEqual([t]);
-    // As before: `나` right after a Latin word, bold or not, and an offer with no clause.
-    for (const t of [
-      "PDF나 Word로 드릴 수 있어요.",
-      "**PDF**나 Word로 드릴 수 있어요.",
-      "원하시면 *요약본*으로도 만들어 드릴게요.",
-    ])
+    // As before: `나` right after a Latin word, bold or not.
+    for (const t of ["PDF나 Word로 드릴 수 있어요.", "**PDF**나 Word로 드릴 수 있어요."])
       expect(flagged(t), t).toEqual([]);
   });
 
@@ -2650,6 +2648,101 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
     expect(flagged(`${doc(OWN)}\n[doc]: ${OTHER}`)).toEqual([]);
     // No definition: no link on the screen, only its words — flagged.
     expect(flagged("[보고서 열기][nowhere]")).toEqual(["[보고서 열기][nowhere]"]);
+  });
+
+  // Review 2 (PR #408, decision A 2026-12-20): a closing offer is one of a few whole shapes — an allowlist (the spec's
+  // 판정표 ④), not a sentence with an offer's ending less the clauses a list of endings knows. Anything else is flagged.
+  it("review 2 ④: the round's reproductions — a fact joined by `-기에` or `-어도`, a fact before `…`", () => {
+    const cases: [string, number][] = [
+      ["신청은 마감됐기에 대기 명단에 올려 드릴 수 있어요.", 1],
+      ["신청은 마감됐어도 다시 열어 드릴 수 있어요.", 1],
+      ["신청은 마감됐어요… 다른 방법을 알려 드릴 수 있어요.", 1],
+      ["신청은 마감됐어요. 다른 방법을 알려 드릴 수 있어요.", 1],
+      ["신청은 마감됐으나 다시 열어 드릴 수 있어요.", 1],
+      ["요약본으로도 만들어 드릴 수 있어요.", 0],
+    ];
+    for (const [t, n] of cases) expect(flagged(t), t).toEqual(n ? [t] : []);
+  });
+
+  it("review 2 ④: a fact joined to an offer by any connective is flagged — whatever the ending, subject or not", () => {
+    const joined = [
+      "마감됐기에|마감됐어도|마감돼도|마감돼서|마감되어|마감됐으니까|마감됐으니|마감됐는데|마감됐지만|마감됐고",
+      "마감됐으며|마감되면서|마감됐으므로|마감되자|마감됐더니|마감됐거든|마감됐다가|마감됐거나|마감됐든지",
+      "마감됐다면|마감됐길래|마감됐기 때문에|마감된 김에|가능하나|가능해|가능해서|가능하므로|가능한데",
+      "가능하기에|가능하더라도|충분해|남아",
+    ]
+      .join("|")
+      .split("|");
+    expect(joined).toHaveLength(32);
+    for (const c of joined)
+      for (const t of [
+        `신청은 ${c} 다시 열어 드릴 수 있어요.`,
+        `${c} 다시 열어 드릴게요.`,
+        `원하시면 ${c} 바로 알려 드릴까요?`,
+        // Right before the predicate, where the offer's own verb goes: a connective is no verb of the list.
+        `${c} 드릴 수 있어요.`,
+        `${c} 어느 노선이 더 궁금하세요?`,
+      ])
+        expect(flagged(t), t).toEqual([t]);
+  });
+
+  it("review 2 ④: a fact and an offer joined by `…` or another mark that ends no sentence — flagged, either way", () => {
+    for (const mark of ["…", "⋯", "~", " —", ";", ":", ",", "..."])
+      for (const t of [
+        `신청은 마감됐어요${mark} 다른 방법을 알려 드릴 수 있어요.`,
+        `마감됐어요${mark} 원하시면 더 정리해 드릴게요.`,
+        `마감이에요${mark} 어느 노선이 더 궁금하세요?`,
+        `원하시면 더 정리해 드릴게요${mark} 신청은 마감됐어요.`,
+      ])
+        expect(flagged(t), t).toEqual([t]);
+  });
+
+  it("review 2 ④: the allowed shapes slot by slot — and normal offers outside them flagged (the accepted cost)", () => {
+    for (const t of [
+      // The spec's offers (C1, C4 (a)·(b)·(e)) and #202's.
+      "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
+      "요약본으로도 만들어 드릴 수 있어요.",
+      "원하시면 PDF로도 뽑아 드릴게요.",
+      "원하시면 노선별로 더 자세히 비교해 드릴게요. 어느 노선이 더 궁금하세요?",
+      "원하시면 품목별로 더 자세히 정리해 드릴게요.",
+      "원하시면 더 정리해 드릴게요.",
+      // One of each slot: an opening with its comma, a determiner, a Latin name before its noun, a Latin word with `-와`,
+      // `드리겠습니다`, `볼까요`, `…할까요`, a request, a question to the user, bold read off.
+      "필요하시면, 다른 형식으로도 바꿔 드릴까요?",
+      "HTML 보고서로도 만들어 드리겠습니다.",
+      "PDF와 Word로 보내 드릴까요?",
+      "노선별로 비교해 볼까요?",
+      "더 정리할까요?",
+      "더 궁금한 점이 있으면 언제든 말씀해 주세요.",
+      "어떤 형식이 필요하세요?",
+      "**PDF**나 Word로 드릴 수 있어요.",
+    ])
+      expect(flagged(t), t).toEqual([]);
+    for (const t of [
+      // A Hangul word ending in `-로`, `-를`, `-도`, `-에` (spelt as `-므로`, `-음을`, `-어도`, `-기에` end a clause).
+      "표로 정리해 드릴까요?",
+      "보고서를 PDF로 바꿔 드릴게요.",
+      "다른 자료도 찾아 드릴게요.",
+      "대기 명단에 올려 드릴게요.",
+      // A verb outside the list, `-서`, a subject without its determiner, a Hangul word with `나`, a bare Hangul word.
+      "원하시면 다듬어 드릴게요.",
+      "원하시면 정리해서 드릴게요.",
+      "노선이 더 궁금하세요?",
+      "표나 그래프로 정리해 드릴 수 있어요.",
+      "원하시면 요약 보고서로도 만들어 드릴게요.",
+      // A list item, three sentences, five words before the verb, an English clause before the name.
+      "- 원하시면 더 정리해 드릴게요.",
+      "원하시면 더 정리해 드릴게요. 어느 노선이 궁금하세요? 더 볼까요?",
+      "원하시면 다른 PDF나 Word 파일로도 더 자세히 정리해 드릴게요.",
+      "Applications closed PDF로도 뽑아 드릴게요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // At most 100 characters: two allowed sentences of 100 are an offer, of 101 not.
+    const two = (name: string) =>
+      `원하시면 Presentations나 ${name} 파일로도 정리해 드릴 수 있어요. 필요하시면 Spreadsheets나 Documents 파일로도 바꿔 드릴게요.`;
+    expect([two("OpenDocumentTexts").length, two("OpenDocumentFormat").length]).toEqual([100, 101]);
+    expect(flagged(two("OpenDocumentTexts"))).toEqual([]);
+    expect(flagged(two("OpenDocumentFormat"))).toEqual([two("OpenDocumentFormat")]);
   });
 });
 
