@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { resolveRefs } from "../../src/runtime/fake-citations.js";
+import { fillRefs, resolveRefs } from "../../src/runtime/fake-citations.js";
 
 /**
  * A tool call the scripted runtimes (claude-replay / codex-replay) make for real against our MCP server, through
@@ -35,6 +35,24 @@ const answers = new Map<string, unknown>();
  * a web_fetch returned, cited by the next call — fake-citations.ts `resolveRefs`).
  */
 export const liveArgs = (args: unknown): unknown => resolveRefs(args, (id) => answers.get(id));
+
+/**
+ * A recorded message with each `{{$<id>.<path>}}` in its strings filled in from earlier live calls' answers (#391: the
+ * address of the artifact a live `artifact_create` made, written into the answer). The rule is the FakeRuntime's
+ * `textRefs` — one function, `fillRefs` (D1); only the walk through a message is the replays'. A message without one
+ * is the same message.
+ */
+export function liveText<T>(m: T): T {
+  if (!JSON.stringify(m).includes("{{$")) return m;
+  const fill = (v: unknown): unknown => {
+    if (typeof v === "string") return fillRefs(v, (id) => answers.get(id));
+    if (Array.isArray(v)) return v.map(fill);
+    if (v && typeof v === "object")
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)]));
+    return v;
+  };
+  return fill(m) as T;
+}
 
 export type ToolAnswer = { content: { type: string; text?: string }[]; isError: boolean };
 

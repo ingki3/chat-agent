@@ -6,7 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { SpawnIsolatedOptions } from "../../src/isolation/sandbox.js";
 import type { CodexChild } from "../../src/runtime/codex.js";
 import { recordedPrompt } from "./claude-replay.js";
-import { callOurTool, isLiveCall, liveArgs } from "./live-mcp.js";
+import { callOurTool, isLiveCall, liveArgs, liveText } from "./live-mcp.js";
 
 /**
  * Recorded `codex app-server` conversations, replayed in CI instead of the real binary (#16, like #15: CI replays,
@@ -170,7 +170,7 @@ export function replaySpawn(
         void liveToolCall(raw.id, raw.tool, raw.args, p.turnId).then(() => setTimeout(play, o.delayMs ?? 2));
         return;
       }
-      const m = rewrite(raw, p.turn, p.turnId);
+      const m = rewrite(liveText(raw), p.turn, p.turnId);
       send(m);
       setTimeout(play, o.delayMs ?? 2);
     };

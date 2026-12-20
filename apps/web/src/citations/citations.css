@@ -217,7 +217,8 @@ a.cite-title:hover {
   }
 }
 @media not screen {
-  .md .cite-missing-block {
+  /* Printed as shown (#391): only an answer whose marks are open prints them. */
+  .md .cite-missing-block:not(.cite-marks-closed *) {
     box-shadow: inset 3px 0 0 var(--warn);
     padding-left: 10px;
   }
@@ -238,10 +239,23 @@ a.cite-title:hover {
   display: block;
   margin: 0 0 2px;
 }
-.cite-missing-jump {
+/*
+ * The summary line (#391, Q4 (b)): the button that shows or hides the answer's marks, and "다음 ↓" beside it while they
+ * show — each at least 24×24 CSS px (WCAG 2.2 2.5.8), on one line when they fit.
+ */
+.cite-missing-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.cite-missing-jump,
+.cite-missing-next {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 24px;
+  min-height: 24px;
   border: 0;
   background: none;
   padding: 2px 0;
@@ -250,8 +264,31 @@ a.cite-title:hover {
   text-align: left;
   cursor: pointer;
 }
-.cite-missing-jump:hover {
+.cite-missing-next {
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.cite-missing-jump:hover,
+.cite-missing-next:hover {
   text-decoration: underline;
+}
+/*
+ * Closed (#391 — the default, each answer apart, never stored): nothing of the marks shows — no bar, no ⚠️ (gone from
+ * the accessibility tree too: `display: none`), no warning-coloured list marker. The marked elements stay where they
+ * are (the summary line is a button once they exist, `marks.ts`); one class on the answer, nothing drawn again.
+ */
+.cite-marks {
+  display: contents;
+}
+.cite-marks-closed .md .cite-missing-badge {
+  display: none;
+}
+.cite-marks-closed .md .cite-missing-block::before {
+  content: none;
+}
+.cite-marks-closed .md li.cite-missing-block::marker {
+  color: inherit;
 }
 
 /* Reference export (#26): the top-bar button and its dialog. */

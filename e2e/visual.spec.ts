@@ -599,11 +599,12 @@ test("citations: a drawing without one is marked as a whole — summary count, b
   await expect(reply.locator("[data-chart=bar]")).not.toHaveAttribute("data-cite-missing", /./);
   await expect(reply.locator("[data-kind=stats]")).not.toHaveAttribute("data-cite-missing", /./);
   await expect(reply.getByTestId("callout")).toHaveCount(1);
-  // Moving through the targets.
+  // Moving through the targets: the summary line opens the marks at the first (#391), "다음 ↓" moves on.
   await expect(summary).toHaveJSProperty("tagName", "BUTTON");
   for (let i = 0; i <= 2; i++) {
-    if (isMobile) await summary.tap();
-    else await summary.click();
+    const press = i === 0 ? summary : reply.getByTestId("citation-missing-next");
+    if (isMobile) await press.tap();
+    else await press.click();
     await expect(marks.nth(i % 2)).toBeFocused();
   }
   // The table view: the same wrapper is the target.

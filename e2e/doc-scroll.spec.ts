@@ -79,9 +79,11 @@ for (const vp of VIEWPORTS)
       const jump = cited.getByTestId("citation-missing-warning");
       await expect(jump).toHaveJSProperty("tagName", "BUTTON");
       const marks = cited.getByTestId("citation-missing");
+      // #391: the summary line opens the marks and moves to the first; "다음 ↓" to the next.
       for (let i = 0; i < 2; i++) {
-        if (isMobile) await jump.tap();
-        else await jump.click();
+        const press = i === 0 ? jump : cited.getByTestId("citation-missing-next");
+        if (isMobile) await press.tap();
+        else await press.click();
         await expect(marks.nth(i)).toBeFocused();
         await expect(marks.nth(i)).toBeInViewport();
         await expectDocumentFixed(page, `citation jump ${i + 1}`);

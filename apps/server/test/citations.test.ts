@@ -19,7 +19,7 @@ import { CITE_TOOL } from "@agentlee/mcp-tools/web";
 import { FILE_CITE_TOOL } from "@agentlee/mcp-tools/files";
 import { z } from "zod";
 import { UserStore } from "../src/auth/users.js";
-import { citationNote, type CitationCarry } from "../src/citations/checker.js";
+import { citationNote, type CitationCarry, type OwnArtifact } from "../src/citations/checker.js";
 import { CitationStore, CiteRefused, snippetKey } from "../src/citations/store.js";
 import { findSnippet, normalizeSnippet, normalizeWithMap, verifyStats } from "../src/citations/verify.js";
 import { ConversationStore } from "../src/conversations/store.js";
@@ -2401,6 +2401,384 @@ describe("citationNote", () => {
     ).toBeDefined();
     // Nothing written: nothing to note.
     expect(citationNote(scope.runId, [], f.cites)).toBeUndefined();
+  });
+});
+
+/**
+ * #391: the units an answer that used sources writes around its facts — a line with only the link to an artifact of
+ * this conversation (②), a `[!NOTE]` or `[!TIP]` box (③), a closing offer (④) — each next to the shape of the same unit
+ * that states something (the spec's 판정표, C2–C5). Each answer comes after one `file_read`; what is flagged is listed.
+ */
+describe("#391: guide units next to the facts — link lines, boxes, closing offers (C2–C5)", () => {
+  const f = family();
+  const text = (t: string): MessagePart[] => [{ type: "text", text: t }];
+  const read = (id: string): MessagePart[] => [
+    { type: "tool_call", id, name: "mcp__agentlee__file_read", input: { fileId: "f1" } },
+    { type: "tool_result", callId: id, output: {}, isError: false },
+  ];
+  /** Whose an artifact is, as the run manager asks the artifact store: only `own-artifact` is this conversation's. */
+  const ours: OwnArtifact = (id) => id === "own-artifact";
+  /** The flagged units of an answer's parts (`null`: asked without a lookup). */
+  const flaggedIn = (parts: MessagePart[], own: OwnArtifact | null = ours) => {
+    const t = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+    const note = citationNote(crypto.randomUUID(), parts, f.cites, undefined, own ?? undefined);
+    expect(note).toBeDefined();
+    return note!.missing.map((r) => t.slice(r.start, r.end));
+  };
+  /** A cited fact, then `rest`, after one read. */
+  const FACT = "반도체 수출이 늘었어요[1].";
+  const flagged = (rest: string, own?: OwnArtifact | null) =>
+    flaggedIn([...read("r"), ...text(`${FACT}\n\n${rest}`)], own);
+  const OWN = "/a/own-artifact";
+  const OTHER = "/a/other-artifact";
+
+  it("C2 ② a line with only a link — this conversation's artifact, another's, an outside address, words beside it", () => {
+    // (a) The artifact of this conversation, at its own address: a guide.
+    expect(flagged(`[보고서 열기](${OWN})`)).toEqual([]);
+    expect(flagged(`[보고서 열기](${OWN})\n\n> [!NOTE]\n> 보고서는 목록에서도 열 수 있어요.`)).toEqual([]);
+    // (b) another conversation's, (c) an outside address, (d) words beside the link.
+    expect(flagged(`[보고서 열기](${OTHER})`)).toEqual([`[보고서 열기](${OTHER})`]);
+    expect(flagged("[원문 보기](https://example.com/report)")).toEqual([
+      "[원문 보기](https://example.com/report)",
+    ]);
+    expect(flagged(`보고서를 만들었어요. [보고서 열기](${OWN})`)).toEqual([
+      `보고서를 만들었어요. [보고서 열기](${OWN})`,
+    ]);
+    // Not exactly the artifact's own address, or not a paragraph of its own (a list item, emphasis): flagged (D3).
+    for (const t of [
+      `[보고서 열기](${OWN}/v/1/raw)`,
+      `[보고서 열기](${OWN}?v=1)`,
+      `[보고서 열기](https://agentlee.example${OWN})`,
+      `- [보고서 열기](${OWN})`,
+      `*[보고서 열기](${OWN})*`,
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // (e) Not known whose it is — no lookup, or a lookup that fails: flagged; the note is still there, the rest as ever.
+    const failing: OwnArtifact = () => {
+      throw new Error("artifact store unavailable");
+    };
+    const both = `[보고서 열기](${OWN})\n\n신청은 금요일에 마감돼요.`;
+    expect(flagged(both, failing)).toEqual([`[보고서 열기](${OWN})`, "신청은 금요일에 마감돼요."]);
+    expect(flagged(both, null)).toEqual([`[보고서 열기](${OWN})`, "신청은 금요일에 마감돼요."]);
+    // (f) a tool call that cuts a paragraph joins the link to a fact: one unit, either way round — flagged.
+    const forward = [
+      ...read("r"),
+      ...text(`${FACT}\n\n[보고서 열기](${OWN})`),
+      ...read("s"),
+      ...text("신청은 금요일에 마감돼요."),
+    ];
+    expect(flaggedIn(forward)).toEqual([`[보고서 열기](${OWN})신청은 금요일에 마감돼요.`]);
+    const back = [
+      ...read("r"),
+      ...text(`${FACT}\n\n신청은 금요일에 마감되고`),
+      ...read("s"),
+      ...text(`[보고서 열기](${OWN})`),
+    ];
+    expect(flaggedIn(back)).toEqual([`신청은 금요일에 마감되고[보고서 열기](${OWN})`]);
+  });
+
+  it("C3 ③ a box — note and tip, digits, other kinds, length, a fact, a list, nested boxes, a table and a card", () => {
+    const box = (type: string, ...lines: string[]) =>
+      [`> [!${type}]`, ...lines.map((l) => `> ${l}`)].join("\n");
+    const own = (type: string, ...lines: string[]) => box(type, ...lines).slice(2);
+    const GUIDE = "보고서는 이 대화의 아티팩트 목록에서도 다시 열 수 있어요.";
+    // (a)·(b) a note or a tip, short, no digit: a guide.
+    for (const type of ["NOTE", "TIP", "note"]) expect(flagged(box(type, GUIDE)), type).toEqual([]);
+    expect(flagged(`> [!TIP]\n>\n> ${GUIDE}`)).toEqual([]);
+    // (c) a digit, ASCII or full-width.
+    for (const t of ["보고서는 3쪽이에요.", "보고서는 ３쪽이에요."])
+      expect(flagged(box("NOTE", t)), t).toEqual([own("NOTE", t)]);
+    // (d) the other kinds.
+    for (const type of ["IMPORTANT", "WARNING", "CAUTION"])
+      expect(flagged(box(type, GUIDE)), type).toEqual([own(type, GUIDE)]);
+    // (e) 161 characters of its sentences: flagged; (h) exactly 160, on two lines each with its `> `: not.
+    const l1 = "안내".repeat(40);
+    const l160 = "문장".repeat(39) + "요.";
+    const l161 = "문장".repeat(39) + "이요.";
+    expect(l1.length + l160.length).toBe(160);
+    expect(flagged(box("NOTE", l1, l160))).toEqual([]);
+    expect(flagged(box("NOTE", l1, l161))).toEqual([own("NOTE", l1, l161)]);
+    // (f) a short fact without a digit: not flagged — the accepted residual risk (Q2 (a)), fixed here as it is.
+    expect(flagged(box("NOTE", "신청은 금요일에 마감돼요."))).toEqual([]);
+    // (g) two list items, each counted without its marker; an ordered item too.
+    expect(flagged(box("NOTE", "- 표와 그래프를 넣었어요", "- 인쇄하기 좋게 꾸몄어요"))).toEqual([]);
+    expect(flagged(box("TIP", "1. 표와 그래프를 넣었어요"))).toEqual([]);
+    const longItem = `- ${"항목".repeat(80)}이에요`;
+    expect(flagged(box("NOTE", longItem))).toEqual([longItem]);
+    // A list item's later line beginning with `2.` is its words, not a marker: the digit flags it.
+    const wrapped = "- 표와 그래프를 넣었어요\n>   2. 장에 있어요";
+    expect(flagged(box("NOTE", wrapped))).toEqual([wrapped]);
+    // (i) nested: a note around a warning, a warning around a note, a note around a tip, a note around a plain quote.
+    const nested = (outer: string, inner: string | null, t: string) =>
+      [`> [!${outer}]`, ...(inner ? [`> > [!${inner}]`] : []), `> > ${t}`].join("\n");
+    expect(flagged(nested("NOTE", "WARNING", "마감은 금요일이에요."))).toEqual([
+      "[!WARNING]\n> > 마감은 금요일이에요.",
+    ]);
+    expect(flagged(nested("WARNING", "NOTE", "보고서를 만들었어요."))).toEqual([
+      "[!NOTE]\n> > 보고서를 만들었어요.",
+    ]);
+    expect(flagged(nested("NOTE", "TIP", "보고서를 만들었어요."))).toEqual([]);
+    expect(flagged(nested("NOTE", null, "그냥 인용 안의 안내예요."))).toEqual(["그냥 인용 안의 안내예요."]);
+    // (j) a table and a drawn card in a note box: the table and visual rule — no figure, no marker — comes first.
+    const table = "| 항목 | 내용 |\n> |---|---|\n> | 표 | 그래프 |";
+    expect(flagged(`> [!NOTE]\n>\n> ${table}`)).toEqual([table]);
+    const steps = '```steps\n> {"steps":[{"title":"앱 받기"},{"title":"로그인"}]}\n> ```';
+    expect(flagged(`> [!NOTE]\n>\n> ${steps}`)).toEqual([steps]);
+  });
+
+  it("C4 ④ a closing offer — the new ending, `PDF나 Word`, not at the end, digits, a fact beside it, joined clauses", () => {
+    // (a)·(b) at the end: an offer.
+    for (const t of [
+      "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
+      "PDF나 Word로도 뽑아 드릴 수 있습니다.",
+      "요약본으로도 만들어 드릴 수 있어요.",
+    ])
+      expect(flagged(t), t).toEqual([]);
+    // (c) not the end: a cited fact after it.
+    expect(flagged("PDF나 Word 파일로도 뽑아 드릴 수 있어요.\n\n이 수치는 확정치예요[1].")).toEqual([
+      "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
+    ]);
+    // (d) a digit, ASCII or full-width — the old rule's offer with a full-width digit too (정정 ④).
+    for (const t of [
+      "3쪽짜리로 줄여 드릴 수 있어요.",
+      "３쪽짜리로 줄여 드릴 수 있어요.",
+      "원하시면 ３쪽으로 줄여 드릴게요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // (e) an offer as before.
+    expect(flagged("원하시면 PDF로도 뽑아 드릴게요.")).toEqual([]);
+    // (f) a fact beside it; (g) clauses joined by -나 / -으나; (h) `나` after a Korean word.
+    for (const t of [
+      "원하시면 정리해 드릴게요. 신청은 금요일에 마감돼요.",
+      "신청은 마감됐으나 다시 열어 드릴 수 있어요.",
+      "신청은 가능하나 다시 확인해 드릴 수 있어요.",
+      "표나 그래프로 정리해 드릴 수 있어요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+  });
+
+  it("C5 facts stay flagged: a paragraph with or without a figure, a plain quote, what the run did, its features", () => {
+    for (const t of [
+      "반도체 수출은 32% 늘었어요.",
+      "반도체 수출이 늘었어요.",
+      "HTML 보고서를 새로 만들었어요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    expect(flagged("> 그냥 인용 속 사실이에요.")).toEqual(["그냥 인용 속 사실이에요."]);
+    expect(flagged("- 표와 그래프를 함께 넣었어요\n- 인쇄하기 좋게 꾸몄어요")).toEqual([
+      "- 표와 그래프를 함께 넣었어요",
+      "- 인쇄하기 좋게 꾸몄어요",
+    ]);
+  });
+
+  // Review 1 (PR #408): the boundary inputs the first review reproduced, each next to the form that already held.
+  const box = (type: string, ...lines: string[]) =>
+    [`> [!${type}]`, ...lines.map((l) => `> ${l}`)].join("\n");
+  const own = (type: string, ...lines: string[]) => box(type, ...lines).slice(2);
+
+  it("review 1 ③: in a box, a number on its first line is a fact — a list's own marker is where the parser says", () => {
+    // Right after the marker line, `2026.` and `3)` cannot begin a list (only `1.` interrupts a paragraph): the
+    // paragraph's words, and a number there is a fact.
+    for (const t of ["2026. 상반기 매출은 늘었어요.", "3) 표와 그래프를 넣었어요"])
+      expect(flagged(box("NOTE", t)), t).toEqual([own("NOTE", t)]);
+    // A real item with its number alone on the first line and its words on the next: the number is its marker.
+    expect(flagged(box("NOTE", "1. 첫 항목", "2.", "   다음 항목"))).toEqual([]);
+    expect(flagged(box("TIP", "- [ ] 표와 그래프를 넣었어요"))).toEqual([]);
+    // The same item with a number in its words: a fact, flagged as the screen draws it, from its marker.
+    expect(flagged(box("NOTE", "1. 첫 항목", "2.", "   3쪽으로 줄였어요"))).toEqual([
+      "2.\n>    3쪽으로 줄였어요",
+    ]);
+    // After a blank line `2026.` does begin a list: the screen numbers the item with it — its marker, not its words.
+    expect(flagged(box("NOTE", "", "2026. 상반기 매출은 늘었어요."))).toEqual([]);
+  });
+
+  it("review 1 ③: a box's 160 characters are code points — one outside the BMP is one; ranges stay UTF-16", () => {
+    const l1 = "안내".repeat(40);
+    const l160 = "문장".repeat(39) + "요📄";
+    const l161 = "문장".repeat(39) + "이요📄";
+    expect([...(l1 + l160)].length).toBe(160);
+    expect((l1 + l160).length).toBe(161);
+    expect(flagged(box("NOTE", l1, l160))).toEqual([]);
+    // Over the limit, flagged: the range is the unit's own UTF-16 offsets, and so is the next one's after it.
+    const after = "신청은 금요일에 마감돼요.";
+    expect(flagged(`${box("NOTE", l1, l161)}\n\n${after}`)).toEqual([own("NOTE", l1, l161), after]);
+  });
+
+  it("review 1 ④: a clause joined under emphasis is joined; a word with an emphasis mark is no word of an offer", () => {
+    for (const t of [
+      "신청은 *가능하나* 다시 확인해 드릴 수 있어요.",
+      "*표나* 그래프로 정리해 드릴 수 있어요.",
+      "신청은 _마감됐으나_ 다시 열어 드릴 수 있어요.",
+      "신청은 ~~마감됐지만~~ 다시 열어 드릴 수 있어요.",
+      "신청이 *마감됐다는* 점도 알려 드릴게요.",
+      "신청이 마*감됐다*는 점도 알려 드릴 수 있어요.",
+      // A mark left in a word (`*`, `_`, `~` — bold is read off): no word of the shapes (review 2), flagged — `*PDF*나`
+      // as before, and since review 2 also an offer with no clause (the accepted cost, decision A).
+      "*PDF*나 Word로 드릴 수 있어요.",
+      "원하시면 *요약본*으로도 만들어 드릴게요.",
+      // Any other mark where the ending's word ends: the ending all the same (unsure — flagged).
+      "신청은 가능하나… 다시 확인해 드릴 수 있어요.",
+      "신청은 마감됐으나—다시 열어 드릴 수 있어요.",
+      '신청이 "마감됐다는" 점도 알려 드릴 수 있어요.',
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // As before: `나` right after a Latin word, bold or not.
+    for (const t of ["PDF나 Word로 드릴 수 있어요.", "**PDF**나 Word로 드릴 수 있어요."])
+      expect(flagged(t), t).toEqual([]);
+  });
+
+  it("review 1 ②: a link by reference is the link the screen draws — its definition's address, checked as any", () => {
+    const doc = (address: string) => `[보고서 열기][doc]\n\n[doc]: ${address}`;
+    // This conversation's artifact, by a full, a collapsed or a shortcut reference: a guide, after the one lookup.
+    const asked: string[] = [];
+    const counted: OwnArtifact = (id) => (asked.push(id), ours(id));
+    expect(flagged(doc(OWN), counted)).toEqual([]);
+    expect(asked).toEqual(["own-artifact"]);
+    expect(flagged(`[doc][]\n\n[doc]: ${OWN}`)).toEqual([]);
+    expect(flagged(`[Doc]\n\n[DOC]: <${OWN}> "보고서"`)).toEqual([]);
+    // Another conversation's, an address that is not exactly the artifact's, a failing lookup: flagged.
+    for (const address of [OTHER, `${OWN}/v/1/raw`, "https://example.com/report"])
+      expect(flagged(doc(address)), address).toEqual(["[보고서 열기][doc]"]);
+    const failing: OwnArtifact = () => {
+      throw new Error("artifact store unavailable");
+    };
+    expect(flagged(doc(OWN), failing)).toEqual(["[보고서 열기][doc]"]);
+    // The first definition of a label is the one the screen follows.
+    expect(flagged(`${doc(OTHER)}\n[doc]: ${OWN}`)).toEqual(["[보고서 열기][doc]"]);
+    expect(flagged(`${doc(OWN)}\n[doc]: ${OTHER}`)).toEqual([]);
+    // No definition: no link on the screen, only its words — flagged.
+    expect(flagged("[보고서 열기][nowhere]")).toEqual(["[보고서 열기][nowhere]"]);
+  });
+
+  // Review 2 (PR #408, decision A 2026-12-20): a closing offer is one of a few whole shapes — an allowlist (the spec's
+  // 판정표 ④), not a sentence with an offer's ending less the clauses a list of endings knows. Anything else is flagged.
+  it("review 2 ④: the round's reproductions — a fact joined by `-기에` or `-어도`, a fact before `…`", () => {
+    const cases: [string, number][] = [
+      ["신청은 마감됐기에 대기 명단에 올려 드릴 수 있어요.", 1],
+      ["신청은 마감됐어도 다시 열어 드릴 수 있어요.", 1],
+      ["신청은 마감됐어요… 다른 방법을 알려 드릴 수 있어요.", 1],
+      ["신청은 마감됐어요. 다른 방법을 알려 드릴 수 있어요.", 1],
+      ["신청은 마감됐으나 다시 열어 드릴 수 있어요.", 1],
+      ["요약본으로도 만들어 드릴 수 있어요.", 0],
+    ];
+    for (const [t, n] of cases) expect(flagged(t), t).toEqual(n ? [t] : []);
+  });
+
+  it("review 2 ④: a fact joined to an offer by any connective is flagged — whatever the ending, subject or not", () => {
+    const joined = [
+      "마감됐기에|마감됐어도|마감돼도|마감돼서|마감되어|마감됐으니까|마감됐으니|마감됐는데|마감됐지만|마감됐고",
+      "마감됐으며|마감되면서|마감됐으므로|마감되자|마감됐더니|마감됐거든|마감됐다가|마감됐거나|마감됐든지",
+      "마감됐다면|마감됐길래|마감됐기 때문에|마감된 김에|가능하나|가능해|가능해서|가능하므로|가능한데",
+      "가능하기에|가능하더라도|충분해|남아",
+    ]
+      .join("|")
+      .split("|");
+    expect(joined).toHaveLength(32);
+    for (const c of joined)
+      for (const t of [
+        `신청은 ${c} 다시 열어 드릴 수 있어요.`,
+        `${c} 다시 열어 드릴게요.`,
+        `원하시면 ${c} 바로 알려 드릴까요?`,
+        // Right before the predicate, where the offer's own verb goes: a connective is no verb of the list.
+        `${c} 드릴 수 있어요.`,
+        `${c} 어느 노선이 더 궁금하세요?`,
+      ])
+        expect(flagged(t), t).toEqual([t]);
+  });
+
+  it("review 2 ④: a fact and an offer joined by `…` or another mark that ends no sentence — flagged, either way", () => {
+    for (const mark of ["…", "⋯", "~", " —", ";", ":", ",", "..."])
+      for (const t of [
+        `신청은 마감됐어요${mark} 다른 방법을 알려 드릴 수 있어요.`,
+        `마감됐어요${mark} 원하시면 더 정리해 드릴게요.`,
+        `마감이에요${mark} 어느 노선이 더 궁금하세요?`,
+        `원하시면 더 정리해 드릴게요${mark} 신청은 마감됐어요.`,
+      ])
+        expect(flagged(t), t).toEqual([t]);
+  });
+
+  it("review 2 ④: the allowed shapes slot by slot — and normal offers outside them flagged (the accepted cost)", () => {
+    for (const t of [
+      // The spec's offers (C1, C4 (a)·(b)·(e)) and #202's.
+      "PDF나 Word 파일로도 뽑아 드릴 수 있어요.",
+      "요약본으로도 만들어 드릴 수 있어요.",
+      "원하시면 PDF로도 뽑아 드릴게요.",
+      "원하시면 노선별로 더 자세히 비교해 드릴게요. 어느 노선이 더 궁금하세요?",
+      "원하시면 품목별로 더 자세히 정리해 드릴게요.",
+      "원하시면 더 정리해 드릴게요.",
+      // One of each slot: an opening with its comma, a determiner, a Latin name before its noun, a Latin word with `-와`,
+      // `드리겠습니다`, `볼까요`, `…할까요`, a request, a question to the user, bold read off.
+      "필요하시면, 다른 형식으로도 바꿔 드릴까요?",
+      "HTML 보고서로도 만들어 드리겠습니다.",
+      "PDF와 Word로 보내 드릴까요?",
+      "노선별로 비교해 볼까요?",
+      "더 정리할까요?",
+      "더 궁금한 점이 있으면 언제든 말씀해 주세요.",
+      "어떤 형식이 필요하세요?",
+      "**PDF**나 Word로 드릴 수 있어요.",
+    ])
+      expect(flagged(t), t).toEqual([]);
+    for (const t of [
+      // A Hangul word ending in `-로`, `-를`, `-도`, `-에` (spelt as `-므로`, `-음을`, `-어도`, `-기에` end a clause).
+      "표로 정리해 드릴까요?",
+      "보고서를 PDF로 바꿔 드릴게요.",
+      "다른 자료도 찾아 드릴게요.",
+      "대기 명단에 올려 드릴게요.",
+      // A verb outside the list, `-서`, a subject without its determiner, a Hangul word with `나`, a bare Hangul word.
+      "원하시면 다듬어 드릴게요.",
+      "원하시면 정리해서 드릴게요.",
+      "노선이 더 궁금하세요?",
+      "표나 그래프로 정리해 드릴 수 있어요.",
+      "원하시면 요약 보고서로도 만들어 드릴게요.",
+      // A list item, three sentences, five words before the verb, an English clause before the name.
+      "- 원하시면 더 정리해 드릴게요.",
+      "원하시면 더 정리해 드릴게요. 어느 노선이 궁금하세요? 더 볼까요?",
+      "원하시면 다른 PDF나 Word 파일로도 더 자세히 정리해 드릴게요.",
+      "Applications closed PDF로도 뽑아 드릴게요.",
+    ])
+      expect(flagged(t), t).toEqual([t]);
+    // At most 100 characters: two allowed sentences of 100 are an offer, of 101 not.
+    const two = (name: string) =>
+      `원하시면 Presentations나 ${name} 파일로도 정리해 드릴 수 있어요. 필요하시면 Spreadsheets나 Documents 파일로도 바꿔 드릴게요.`;
+    expect([two("OpenDocumentTexts").length, two("OpenDocumentFormat").length]).toEqual([100, 101]);
+    expect(flagged(two("OpenDocumentTexts"))).toEqual([]);
+    expect(flagged(two("OpenDocumentFormat"))).toEqual([two("OpenDocumentFormat")]);
+  });
+
+  // Review 3 (PR #408, decision A 2026-12-20): only the last paragraph — the last unit with nothing but the answer's
+  // pictures after it — is checked as a closing offer, once; an offer paragraph with another paragraph after it, even
+  // another offer, is flagged. One paragraph of two sentences is still one offer. Same on the file and the web path.
+  it("review 3 ④: only the very last paragraph is an offer — one paragraph of two sentences, not two paragraphs", () => {
+    const A = "PDF나 Word 파일로도 뽑아 드릴 수 있어요.";
+    const B = "어떤 형식이 필요하세요?";
+    const C = "원하시면 더 정리해 드릴게요.";
+    const fetch = (id: string): MessagePart[] => [
+      {
+        type: "tool_call",
+        id,
+        name: "mcp__agentlee__web_fetch",
+        input: { url: "https://example.com/report" },
+      },
+      { type: "tool_result", callId: id, output: {}, isError: false },
+    ];
+    const picture: MessagePart = {
+      type: "file_ref",
+      fileId: "f",
+      figure: { n: 1, caption: "c", site: "s", pageUrl: "https://s/" },
+    };
+    const cases: [string, string[], MessagePart[]][] = [
+      // The review's four rows: A and B in one paragraph, apart, three offer paragraphs, A before a cited fact.
+      [`${A} ${B}`, [], []],
+      [`${A}\n\n${B}`, [A], []],
+      [`${C}\n\n${A}\n\n${B}`, [C, A], []],
+      [`${A}\n\n이 수치는 확정치예요[1].`, [A], []],
+      // The pictures-only tail is still the end; it does not make the paragraph before the last one the last.
+      [`${A}\n\n[그림 1]`, [], [picture]],
+      [`${A}\n\n${B}\n\n[그림 1]`, [A], [picture]],
+    ];
+    for (const source of [read, fetch])
+      for (const [rest, expected, after] of cases)
+        expect(flaggedIn([...source("r"), ...text(`${FACT}\n\n${rest}`), ...after]), rest).toEqual(expected);
   });
 });
 

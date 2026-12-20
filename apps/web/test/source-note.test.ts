@@ -11,6 +11,7 @@ import {
   type PublicPart,
 } from "@agentlee/shared";
 import { markedRanges, Parts } from "../src/chat/Parts.js";
+import { MissingToggle } from "../src/citations/CitationNote.js";
 import { markEffect, marksReady, subscribeMarks } from "../src/citations/marks.js";
 import { markerNumbers } from "../src/citations/markdown.js";
 import { citationView } from "../src/citations/segments.js";
@@ -282,6 +283,62 @@ describe("paragraphs without a citation (#202): one summary line, the paragraphs
 
   it("no ranges, or an unbacked note: no summary line", () => {
     expect(render(parts([], [TEXT]))).not.toContain("citation-missing-warning");
+  });
+});
+
+describe("#391 (Q4 (b)): the summary line shows or hides the marks — closed at first", () => {
+  const toggle = (open: boolean) =>
+    renderToStaticMarkup(createElement(MissingToggle, { text: "⚠️ 출처 표시 없는 문단 5개", open }));
+
+  it("closed: a button that shows them — its state, its name, ▸ — and no 다음 button", () => {
+    const h = toggle(false);
+    expect(h).toContain('aria-expanded="false"');
+    expect(h).toContain('aria-label="⚠️ 출처 표시 없는 문단 5개 — 눌러서 본문에 표시"');
+    expect(h).toMatch(
+      /data-testid="citation-missing-warning"[^>]*>⚠️ 출처 표시 없는 문단 5개<span[^>]*>▸<\/span><\/button>/,
+    );
+    expect(count(h, "citation-missing-next")).toBe(0);
+  });
+
+  it("open: the same button hides them — ▾ — and 다음 ↓ beside it", () => {
+    const h = toggle(true);
+    expect(h).toContain('aria-expanded="true"');
+    expect(h).toContain('aria-label="⚠️ 출처 표시 없는 문단 5개 — 눌러서 본문 표시 숨기기"');
+    expect(h).toMatch(/>⚠️ 출처 표시 없는 문단 5개<span[^>]*>▾<\/span><\/button>/);
+    expect(count(h, "citation-missing-next")).toBe(1);
+    expect(h).toMatch(
+      /<button type="button" class="cite-missing-next" data-testid="citation-missing-next" aria-label="다음 출처 표시 없는 문단으로 이동">다음<span class="cite-caret" aria-hidden="true">↓<\/span><\/button>/,
+    );
+    // The two buttons in the one summary line, in that order.
+    expect(h.indexOf("citation-missing-warning")).toBeLessThan(h.indexOf("citation-missing-next"));
+  });
+
+  it("in the box: the summary line, then #383's line, the finance warning, the summary row and the list", () => {
+    const text = "수출이 늘었어요[1]. 수입도 늘었어요[2].\n\n미국 비중이 가장 컸어요.";
+    const note: CitationNotePart = {
+      ...citation,
+      citations: [
+        { ...citation.citations[0]!, n: 1 },
+        { ...citation.citations[0]!, n: 2, status: "unknown_source", sourceId: null, title: null, url: null },
+      ],
+      missing: [{ start: text.indexOf("미국"), end: text.length }],
+      markers: [
+        { n: 1, start: text.indexOf("[1]"), end: text.indexOf("[1]") + 3 },
+        { n: 2, start: text.indexOf("[2]"), end: text.indexOf("[2]") + 3 },
+      ],
+      units: 3,
+    };
+    const html = render([{ type: "text", text }, note, finance(["source"])]);
+    const at = (id: string) => html.indexOf(`data-testid="${id}"`);
+    const order = [
+      "citation-missing-warning",
+      "citation-unlinked",
+      "finance-missing",
+      "citation-summary",
+      "source-data",
+    ];
+    for (const id of order) expect(at(id), id).toBeGreaterThan(-1);
+    expect(order.map(at)).toEqual(order.map(at).sort((a, b) => a - b));
   });
 });
 

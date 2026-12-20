@@ -156,6 +156,19 @@ describe("missing citations on a drawing (#265 R2, R6)", () => {
     expect(html).toMatch(/<div class="vz vz-stats cite-missing-block" data-cite-missing="m1"/);
   });
 
+  it("#391 C3: a box's unit that is flagged is marked in the box, its ⚠️ at its end; a note box's guide is not", () => {
+    const text = "> [!NOTE]\n> 보고서는 3쪽이에요.\n\n> [!TIP]\n> 보고서는 목록에서도 열 수 있어요.";
+    const html = cite(text);
+    expect(html.match(/data-cite-missing="m1"/g)).toHaveLength(1);
+    expect(html.match(/cite-missing-badge/g)).toHaveLength(1);
+    // In the note box, after its title: the paragraph itself is the target, the ⚠️ at the end of its words.
+    expect(html).toMatch(
+      /callout-note[\s\S]*?<p class="cite-missing-block" data-cite-missing="m1"[^>]*>보고서는 3쪽이에요\.<span class="cite-missing-badge"[^>]*>⚠️<\/span><\/p>/,
+    );
+    expect(html).not.toMatch(/callout-title[^>]*cite-missing-block/);
+    expect(html).toMatch(/callout-tip[\s\S]*<p>보고서는 목록에서도 열 수 있어요\.<\/p>/);
+  });
+
   it("a cited drawing is not marked", () => {
     const html = cite(`매출은 이래요[1].\n\n${fence("chart", BAR)}`);
     expect(html).not.toContain("data-cite-missing");

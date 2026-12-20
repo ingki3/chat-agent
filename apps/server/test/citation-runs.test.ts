@@ -5,17 +5,21 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
+  artifactPath,
   CSRF_HEADER,
   CitationNotePart,
   type CitationStatus,
   type MessagePart,
   type Run,
   type StreamEvent,
+  type UploadedFile,
 } from "@agentlee/shared";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../src/app.js";
+import { ArtifactStore } from "../src/artifacts/store.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
+import { inProcessExtractor, ocrCapability } from "../src/files/extract.js";
 import { RuntimeRegistry, type RuntimeAdapter } from "../src/runtime/adapter.js";
 import { ClaudeAdapter } from "../src/runtime/claude.js";
 import { CODEX_MODELS, CodexAdapter } from "../src/runtime/codex.js";
@@ -23,11 +27,13 @@ import { FakeRuntime, type FakeScript, type FakeStep, defaultScript } from "../s
 import {
   CITATION_SCENARIOS,
   FIXTURE_PAGES,
+  fillRefs,
   fixtureWebWorker,
   MANY_BAD,
   MANY_PAGES,
   type CitationScenarioName,
 } from "../src/runtime/fake-citations.js";
+import { GUIDE_UNITS, guideAnswer, guideCalls, guideCommand } from "../src/runtime/fake-guides.js";
 import { FETCH_CITE_HINT } from "../src/mcp/service.js";
 import { OUR_TOOL_PREFIX } from "../src/runtime/lockdown.js";
 import { RunManager } from "../src/runtime/runs.js";
@@ -63,17 +69,25 @@ const stubProxy = {
   close: async () => {},
 };
 
-async function start(runtimes: RuntimeRegistry) {
+/** Uploads extracted in this process (#391: file citations on every machine, as `file-tools.test.ts` does). */
+const IN_PROCESS = inProcessExtractor(() => ocrCapability(path.join(os.tmpdir(), "agentlee-test-ocr-lang")));
+const FIX = path.resolve(import.meta.dirname, "../../../fixtures/extract");
+
+async function start(runtimes: RuntimeRegistry, o: { files?: boolean } = {}) {
   const db = createTestDb();
-  const app = await buildApp(loadConfig({ NODE_ENV: "test" }), {
-    db,
-    logger: false,
-    runtimes,
-    runs: { flushMs: 0 },
-    // No network: the fixture pages and searches are answered in-process; the providers' proxies are stubs.
-    web: { worker: fixtureWebWorker(), fetchProxy: stubProxy as never, providers: ["duckduckgo"] },
-    mcp: { skills: [SELFTEST_SKILL], egress: () => stubProxy },
-  });
+  const app = await buildApp(
+    loadConfig({ NODE_ENV: "test", ...(o.files ? { DATA_DIR: path.join(tmp(), "data") } : {}) }),
+    {
+      db,
+      logger: false,
+      runtimes,
+      runs: { flushMs: 0 },
+      // No network: the fixture pages and searches are answered in-process; the providers' proxies are stubs.
+      web: { worker: fixtureWebWorker(), fetchProxy: stubProxy as never, providers: ["duckduckgo"] },
+      mcp: { skills: [SELFTEST_SKILL], egress: () => stubProxy },
+      ...(o.files ? { extract: { runner: IN_PROCESS } } : {}),
+    },
+  );
   closers.push(() => app.close());
   const f = await createFamily(app);
   const api = (cookie: string, method: "POST" | "PATCH" | "GET", url: string, payload?: unknown) =>
@@ -89,15 +103,42 @@ async function start(runtimes: RuntimeRegistry) {
       },
       ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }),
     });
-  const send = async (cookie: string, conversationId: string, text: string, runtime?: string) => {
+  /** Sends a message (with `fileIds` attached: a run reads the files of active messages only). */
+  const send = async (
+    cookie: string,
+    conversationId: string,
+    text: string,
+    runtime?: string,
+    fileIds?: string[],
+  ) => {
     const res = await api(cookie, "POST", `/api/conversations/${conversationId}/messages`, {
       text,
       ...(runtime ? { runtime } : {}),
+      ...(fileIds ? { fileIds } : {}),
     });
     expect(res.statusCode, res.body).toBe(201);
     return waitRun(app, (res.json() as { run: Run }).run.id);
   };
-  return { app, db, f, send, api };
+  /** A fixture of `fixtures/extract` uploaded to the conversation (`start(…, { files: true })`). */
+  const upload = async (cookie: string, conversationId: string, name: string) => {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/conversations/${conversationId}/files`,
+      headers: {
+        host: "localhost:3000",
+        cookie,
+        origin: "http://localhost:3000",
+        [CSRF_HEADER]: "1",
+        "content-type": "application/octet-stream",
+        "x-file-name": encodeURIComponent(name),
+        "x-upload-id": crypto.randomUUID(),
+      },
+      payload: fs.readFileSync(path.join(FIX, name)),
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    return res.json() as UploadedFile;
+  };
+  return { app, db, f, send, api, upload };
 }
 
 async function waitRun(app: App, id: string) {
@@ -292,6 +333,31 @@ const ELEVEN_UNKNOWN = Array.from(
   { length: 11 },
   (_, i) => [i + 1, "unknown_source"] as [number, CitationStatus],
 );
+
+/**
+ * #391 C1: an answer of `fake-guides.ts` — its four citations verified, the report it made linked by its real address
+ * (`artifactPath` of the card's artifact) — and the units flagged, `{{url}}` standing for that address.
+ */
+function expectGuide(r: Result, flagged: readonly string[], label: string) {
+  expect(r.run.status, label).toBe("done");
+  expect(CitationNotePart.parse(r.note), label).toEqual(r.note);
+  expect(statuses(r), label).toEqual([1, 2, 3, 4].map((n) => [n, "verified"]));
+  const card = r.parts.find((p) => p.type === "artifact_ref");
+  expect(card, label).toBeDefined();
+  const url = artifactPath((card as { artifactId: string }).artifactId);
+  expect(r.text, label).toContain(`[보고서 열기](${url})`);
+  expect(missingText(r), label).toEqual(flagged.map((t) => t.replace("{{url}}", url)));
+  expect(r.note!.units, label).toBe(3);
+}
+const G = GUIDE_UNITS;
+const FEATURES = G.features.map((t) => `- ${t}`);
+/**
+ * The case as it was written: what the run did and its features (① — outside a box, flagged as ever). Its link line
+ * (②), its note box (③) and its closing offer (④) are not: five, where it was eight.
+ */
+const CASE_FLAGGED = [G.report, ...FEATURES];
+/** As the instructions ask (`common@16`): what the run did and the features in a note box — nothing flagged. */
+const BOXED_FLAGGED: string[] = [];
 
 describe("citation check under the run manager (#25, FakeRuntime)", () => {
   it("the four fixture scenarios: conflict, insufficient sources, partial missing, existing-source reuse", async () => {
@@ -606,11 +672,11 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     const c = app.conversations!.create(f.users.owner.id);
     // The owner has the finance tools too (finance@7): the research section is what is looked at.
     const sections = (r: Result) => r.run.instructions!.split(",").filter((s) => !s.startsWith("finance@"));
-    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@15"]);
+    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@16"]);
     const on = await api(f.cookies.owner, "PATCH", `/api/conversations/${c.id}`, { researchMode: true });
     expect(on.statusCode).toBe(200);
     expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual([
-      "common@15",
+      "common@16",
       "research@4",
     ]);
     const prompt = rt.systemPrompts.at(-1)!;
@@ -618,7 +684,7 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
     expect(prompt).toContain("`cite`(첨부 파일은 `file_cite`)로 검증한 표시");
     expect(prompt).toContain("`sources_list`");
     await api(f.cookies.owner, "PATCH", `/api/conversations/${c.id}`, { researchMode: false });
-    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@15"]);
+    expect(sections(await send(f.cookies.owner, c.id, "/cite insufficient"))).toEqual(["common@16"]);
     expect(rt.systemPrompts.at(-1)).not.toContain("# 자료 조사 모드");
   });
 
@@ -743,6 +809,155 @@ describe("citation check under the run manager (#25, FakeRuntime)", () => {
   });
 });
 
+describe("#391 C1: the case — a report made from four cited passages, then its guide units (FakeRuntime)", () => {
+  it("file form: an upload read, four of its passages cited, the report made — as written and as instructed", async () => {
+    const { app, f, send, upload } = await start(fake(), { files: true });
+    const c = app.conversations!.create(f.users.owner.id);
+    const file = await upload(f.cookies.owner, c.id, "report.pdf");
+    expectGuide(await send(f.cookies.owner, c.id, "/guide-file", undefined, [file.id]), CASE_FLAGGED, "file");
+    const boxed = app.conversations!.create(f.users.owner.id);
+    const again = await upload(f.cookies.owner, boxed.id, "report.pdf");
+    expectGuide(
+      await send(f.cookies.owner, boxed.id, "/guide-file boxed", undefined, [again.id]),
+      BOXED_FLAGGED,
+      "file boxed",
+    );
+  });
+
+  it("web form (the e2e's on Linux): two pages read, four passages cited, the report made", async () => {
+    const { app, f, send } = await start(fake());
+    const c = app.conversations!.create(f.users.owner.id);
+    expectGuide(await send(f.cookies.owner, c.id, "/guide-web"), CASE_FLAGGED, "web");
+    const boxed = app.conversations!.create(f.users.owner.id);
+    expectGuide(await send(f.cookies.owner, boxed.id, "/guide-web boxed"), BOXED_FLAGGED, "web boxed");
+  });
+
+  it("C2 through the run manager: an earlier report of this conversation, another conversation's, the store failing (e)", async () => {
+    // A web page read, then a line with only the link the test gives.
+    let link = "";
+    const script: FakeScript = (input, memory) =>
+      input.text === "/link"
+        ? [
+            { call: "web_fetch", input: { url: FIXTURE_PAGES[0]!.url } },
+            { text: `수출이 늘었어요[1].\n\n[보고서 열기](${link})` },
+          ]
+        : defaultScript(input, memory);
+    const { app, f, send } = await start(fake(script));
+    const c = app.conversations!.create(f.users.owner.id);
+    const first = await send(f.cookies.owner, c.id, "/guide-web");
+    const made = (first.parts.find((p) => p.type === "artifact_ref") as { artifactId: string }).artifactId;
+    link = artifactPath(made);
+    // (a) An earlier answer's report, of this conversation: not only this answer's own (spec 기본값 5).
+    expect(missingText(await send(f.cookies.owner, c.id, "/link"))).toEqual([]);
+    // (b) Another conversation's report: flagged.
+    const other = app.conversations!.create(f.users.owner.id);
+    expect(missingText(await send(f.cookies.owner, other.id, "/link"))).toEqual([`[보고서 열기](${link})`]);
+    // (e) The artifact store failing for it: that line flagged, the answer's one note still there (`runs.ts` never
+    // reaches its catch).
+    const real = ArtifactStore.prototype.get;
+    const spy = vi.spyOn(ArtifactStore.prototype, "get").mockImplementation(function (
+      this: ArtifactStore,
+      id,
+    ) {
+      if (id === made) throw new Error("artifact store unavailable");
+      return real.call(this, id);
+    });
+    try {
+      const r = await send(f.cookies.owner, c.id, "/link");
+      expect(r.parts.filter((p) => p.type === "citation_note")).toHaveLength(1);
+      expect(missingText(r)).toEqual([`[보고서 열기](${link})`]);
+      expect(spy).toHaveBeenCalledWith(made);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  describe("C7: the case regenerated, stopped before its offer, recovered after a restart", () => {
+    it("(a) regenerated through the real route: a new run, the same five, one note — read back as stored", async () => {
+      const { app, f, send, api } = await start(fake());
+      const c = app.conversations!.create(f.users.owner.id);
+      const first = await send(f.cookies.owner, c.id, "/guide-web");
+      expectGuide(first, CASE_FLAGGED, "first");
+      const res = await api(
+        f.cookies.owner,
+        "POST",
+        `/api/conversations/${c.id}/messages/${first.run.assistantMessageId}/regenerate`,
+      );
+      expect(res.statusCode, res.body).toBe(200);
+      const body = res.json() as { run: Run; assistant: { id: string; replaces?: string } };
+      expect(body.assistant.replaces).toBe(first.run.assistantMessageId);
+      const again = await waitRun(app, body.run.id);
+      expectGuide(again, CASE_FLAGGED, "regenerated");
+      const stored = app.conversations!.messageById(body.assistant.id)!.parts as MessagePart[];
+      expect(stored.filter((p) => p.type === "citation_note")).toEqual([again.note]);
+    });
+
+    // The case's calls and its answer up to the offer, then `rest` (a wait the test cuts short).
+    const cut =
+      (rest: FakeStep[]): FakeScript =>
+      () => {
+        const g = guideCommand("/guide-web")!;
+        return [
+          ...g.calls.map((c) => ({ call: c.tool, input: c.input })),
+          { textRefs: g.answer.slice(0, g.answer.lastIndexOf(G.offer)) },
+          ...rest,
+        ];
+      };
+    const begin = (app: App, f: Awaited<ReturnType<typeof start>>["f"]) => {
+      const c = app.conversations!.create(f.users.owner.id);
+      return app.runs!.begin({
+        conversationId: c.id,
+        userId: f.users.owner.id,
+        prepare: () => ({
+          user: app.conversations!.append(c.id, { role: "user", parts: [{ type: "text", text: "x" }] }),
+          assistant: app.conversations!.append(c.id, { role: "assistant", parts: [], status: "pending" }),
+        }),
+      });
+    };
+    const written = async (app: App, messageId: string) => {
+      for (let i = 0; i < 1000; i++) {
+        const parts = app.conversations!.messageById(messageId)!.parts as MessagePart[];
+        if (parts.some((p) => p.type === "text" && p.text.includes(G.note))) return;
+        await new Promise((res) => setTimeout(res, 10));
+      }
+      throw new Error("the answer up to its offer was never stored");
+    };
+    /** The stored answer: one note, and what it flags — the same rules on the text written so far. */
+    const flaggedOf = (parts: MessagePart[]) => {
+      const notes = parts.filter((p): p is CitationNotePart => p.type === "citation_note");
+      expect(notes).toHaveLength(1);
+      const text = parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+      expect(text).not.toContain(G.offer);
+      return notes[0]!.missing.map((m) => text.slice(m.start, m.end));
+    };
+
+    it("(b) stopped before the offer", async () => {
+      const { app, f } = await start(fake(cut([{ delayMs: 5000 }, { text: G.offer }])));
+      const r = begin(app, f);
+      await written(app, r.assistant.id);
+      await app.runs!.interrupt(r.run.id);
+      const done = await waitRun(app, r.run.id);
+      expect(done.run.status).toBe("interrupted");
+      expect(flaggedOf(done.parts)).toEqual(CASE_FLAGGED);
+    });
+
+    it("(c) recovered after a restart", async () => {
+      const { app, db, f } = await start(fake(cut([{ delayMs: 60_000 }])));
+      const r = begin(app, f);
+      await written(app, r.assistant.id);
+      const manager = new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents);
+      expect(manager.recover()).toBe(1);
+      const parts = app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[];
+      expect(flaggedOf(parts)).toEqual(CASE_FLAGGED);
+      // Recovering again (another restart) adds no second note.
+      expect(new RunManager(db, app.conversations!, new RuntimeRegistry(), app.appEvents).recover()).toBe(0);
+      expect(flaggedOf(app.conversations!.messageById(r.assistant.id)!.parts as MessagePart[])).toEqual(
+        CASE_FLAGGED,
+      );
+    });
+  });
+});
+
 // ---- both runtimes ------------------------------------------------------------------------------------------
 
 /** One scenario as the runtime's recorded protocol: real calls of our tools, then the answer. */
@@ -768,6 +983,57 @@ const codexTurn = (name: CitationScenarioName) => ({
 });
 const NAMES = Object.keys(CITATION_SCENARIOS) as CitationScenarioName[];
 
+/**
+ * #391 C1: the case's turn in each runtime — the upload read and four of its passages cited live, the report made
+ * live, and the answer with the address that `artifact_create` gave (`{{$6.url}}`, filled in as the replay plays it).
+ */
+const GUIDE = "/guide-file";
+const guideClaudeTurn = (): SDKMessage[] => [
+  sdk.init({ session: crypto.randomUUID() }),
+  ...guideCalls("file").map((c, i) => liveCall(String(i), c.tool, c.input) as unknown as SDKMessage),
+  sdk.delta(guideAnswer("file")),
+  sdk.result(),
+];
+const guideCodexTurn = () => ({
+  threadId: cx.threadId,
+  turnId: cx.turnId,
+  messages: [
+    ...guideCalls("file").map(
+      (c, i) => liveCall(String(i), c.tool, c.input) as unknown as Record<string, unknown>,
+    ),
+    cx.delta(guideAnswer("file")),
+    cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
+    cx.completed("completed"),
+  ],
+});
+
+/**
+ * #391 D1 (review 1): an answer with what `artifact_create` answered — its address (a string), its version (a count)
+ * and a path that leads nowhere — filled in by the one rule of the FakeRuntime and the replays (`fillRefs`).
+ */
+const REFS = "/guide-refs";
+const REFS_CALL = {
+  tool: "artifact_create",
+  input: { kind: "markdown", title: "참조 확인", content: "# 참조 확인" },
+} as const;
+const REFS_TEXT = "[열기]({{$0.url}}) · {{$0.version}}판 · {{$0.nowhere}}";
+const refsClaudeTurn = (): SDKMessage[] => [
+  sdk.init({ session: crypto.randomUUID() }),
+  liveCall("0", REFS_CALL.tool, REFS_CALL.input) as unknown as SDKMessage,
+  sdk.delta(REFS_TEXT),
+  sdk.result(),
+];
+const refsCodexTurn = () => ({
+  threadId: cx.threadId,
+  turnId: cx.turnId,
+  messages: [
+    liveCall("0", REFS_CALL.tool, REFS_CALL.input) as unknown as Record<string, unknown>,
+    cx.delta(REFS_TEXT),
+    cx.usage(cx.tokens(10, 0, 2), cx.tokens(10, 0, 2)),
+    cx.completed("completed"),
+  ],
+});
+
 const unwired = (a: RuntimeAdapter): RuntimeAdapter => ({
   id: a.id,
   capabilities: () => ({ ...a.capabilities(), needsConnection: false }),
@@ -784,7 +1050,15 @@ function claude(): RuntimeAdapter {
       dir: path.join(root, "conn"),
       auth: { kind: "api_key", apiKey: "sk-ant-api03-TESTKEY-" + "x".repeat(20) },
     }),
-    query: replayQuery(Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, claudeTurn(n)])), log, 1),
+    query: replayQuery(
+      {
+        ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, claudeTurn(n)])),
+        [GUIDE]: guideClaudeTurn(),
+        [REFS]: refsClaudeTurn(),
+      },
+      log,
+      1,
+    ),
     spawn: () => {
       throw new Error("not spawned in replay");
     },
@@ -799,9 +1073,15 @@ function codex(): RuntimeAdapter {
       dir: path.join(root, "conn"),
       auth: { kind: "api_key", apiKey: "sk-proj-TESTKEY" + "x".repeat(30) },
     }),
-    spawn: replaySpawn(Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, codexTurn(n)])), newLog(), {
-      delayMs: 1,
-    }),
+    spawn: replaySpawn(
+      {
+        ...Object.fromEntries(NAMES.map((n) => [`/cite ${n}`, codexTurn(n)])),
+        [GUIDE]: guideCodexTurn(),
+        [REFS]: refsCodexTurn(),
+      },
+      newLog(),
+      { delayMs: 1 },
+    ),
     bundledCatalog: async () => ({
       models: CODEX_MODELS.map((m) => ({ slug: m.id, tool_mode: "code_mode_only", base_instructions: "x" })),
     }),
@@ -862,6 +1142,83 @@ describe("the same citation scenarios in both runtimes (#25 completion criterion
         );
       }
       expect(notes.codex).toEqual(notes["claude-code"]);
+    },
+  );
+});
+
+describe("#391 C1: the case in both runtimes (수용 기준 11)", () => {
+  it(
+    "Claude Code and Codex: the upload read and cited live, the report's real address in the answer — the same note",
+    { timeout: 30_000 },
+    async () => {
+      const runtimes = new RuntimeRegistry();
+      runtimes.register(unwired(claude()));
+      runtimes.register(unwired(codex()));
+      const { app, f, send, upload } = await start(runtimes, { files: true });
+      const notes: Record<string, unknown> = {};
+      for (const rt of ["claude-code", "codex"]) {
+        const c = app.conversations!.create(f.users.owner.id);
+        const file = await upload(f.cookies.owner, c.id, "report.pdf");
+        const r = await send(f.cookies.owner, c.id, GUIDE, rt, [file.id]);
+        expect(r.run.runtime).toBe(rt);
+        // Every call answered through our MCP server: the list, the read, four citations and the report.
+        expect(
+          r.parts.flatMap((p) => (p.type === "tool_result" ? [p.isError ?? false] : [])),
+          rt,
+        ).toEqual(Array.from({ length: 7 }, () => false));
+        expectGuide(r, CASE_FLAGGED, rt);
+        // The upload's and the rows' ids differ per run; everything else is the same in both runtimes.
+        notes[rt] = JSON.parse(
+          JSON.stringify(r.note, (k, v: unknown) =>
+            (k === "fileId" || k === "fileRevision" || k === "citationId") && v ? "<id>" : v,
+          ),
+        );
+      }
+      expect(notes.codex).toEqual(notes["claude-code"]);
+    },
+  );
+
+  it("D1 (review 1): `fillRefs` — a string as it is, a finite count as its digits, anything else as written", () => {
+    const outputs: Record<string, unknown> = {
+      "0": { url: "/a/x", n: 3, empty: "", nan: Number.NaN, inf: Infinity, o: { k: 1 }, yes: true },
+    };
+    const refs =
+      "{{$0.url}}|{{$0.n}}|{{$0.empty}}|{{$0.nan}}|{{$0.inf}}|{{$0.o}}|{{$0.yes}}|{{$0.none}}|{{$1.url}}";
+    expect(fillRefs(refs, (id) => outputs[id])).toBe(
+      "/a/x|3||{{$0.nan}}|{{$0.inf}}|{{$0.o}}|{{$0.yes}}|{{$0.none}}|{{$1.url}}",
+    );
+    // A value is written as it is — no replacement patterns in it.
+    expect(fillRefs("{{$0.s}}", () => ({ s: "$& $1" }))).toBe("$& $1");
+  });
+
+  it(
+    "D1 (review 1): the FakeRuntime and both replays fill an answer's references alike — an address, a count",
+    { timeout: 30_000 },
+    async () => {
+      // The answer with the address the call made standing as `<url>` (it differs per run).
+      const written = (r: Result) => {
+        const card = r.parts.find((p) => p.type === "artifact_ref") as { artifactId: string } | undefined;
+        expect(card).toBeDefined();
+        return r.text.replace(artifactPath(card!.artifactId), "<url>");
+      };
+      const expected = "[열기](<url>) · 1판 · {{$0.nowhere}}";
+      const runtimes = new RuntimeRegistry();
+      runtimes.register(unwired(claude()));
+      runtimes.register(unwired(codex()));
+      const replays = await start(runtimes);
+      for (const rt of ["claude-code", "codex"]) {
+        const c = replays.app.conversations!.create(replays.f.users.owner.id);
+        const r = await replays.send(replays.f.cookies.owner, c.id, REFS, rt);
+        expect(r.run.runtime).toBe(rt);
+        expect(written(r), rt).toBe(expected);
+      }
+      const script: FakeScript = (input, memory) =>
+        input.text === REFS
+          ? [{ call: REFS_CALL.tool, input: { ...REFS_CALL.input } }, { textRefs: REFS_TEXT }]
+          : defaultScript(input, memory);
+      const faked = await start(fake(script));
+      const c = faked.app.conversations!.create(faked.f.users.owner.id);
+      expect(written(await faked.send(faked.f.cookies.owner, c.id, REFS)), "fake").toBe(expected);
     },
   );
 });

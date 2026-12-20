@@ -1,4 +1,13 @@
-import { useCallback, useContext, useId, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Ref,
+} from "react";
 import { Link } from "react-router";
 import {
   CITATION_MISSING_MARK,
@@ -110,12 +119,80 @@ function DataSourceRow({ d }: { d: DataSourceView }) {
 }
 
 /**
- * "⚠️ 출처 표시 없는 문단 N개" (#202): one line — the paragraphs are marked where they are in the answer. Once the
- * marks are drawn it is a button: a press moves to the next marked paragraph (from the first, round again after the
- * last) and focuses it. Until then (the renderer still loading, or failed: plain text) it is the count as text.
+ * The summary line as a button (#391, Q4 (b)) — how it looks, apart from what it does (`MissingSummary`), so it can be
+ * drawn on its own: closed, "⚠️ 출처 표시 없는 문단 N개 ▸" that shows the marks in the answer; open, "… ▾" that hides
+ * them, and "다음 ↓" beside it that moves to the next marked paragraph. Each at least 24×24 CSS px (WCAG 2.2 2.5.8).
  */
-function MissingSummary({ count, markId }: { count: number; markId: string | undefined }) {
+export function MissingToggle({
+  text,
+  open,
+  onToggle,
+  onNext,
+  toggleRef,
+}: {
+  text: string;
+  open: boolean;
+  onToggle?: () => void;
+  onNext?: () => void;
+  toggleRef?: Ref<HTMLButtonElement>;
+}) {
+  return (
+    <div className="notice warn cite-missing-summary">
+      <button
+        ref={toggleRef}
+        type="button"
+        className="cite-missing-jump"
+        data-testid="citation-missing-warning"
+        aria-expanded={open}
+        aria-label={`${text} — ${open ? "눌러서 본문 표시 숨기기" : "눌러서 본문에 표시"}`}
+        onClick={onToggle}
+      >
+        {text}
+        <span className="cite-caret" aria-hidden="true">
+          {open ? "▾" : "▸"}
+        </span>
+      </button>
+      {open && (
+        <button
+          type="button"
+          className="cite-missing-next"
+          data-testid="citation-missing-next"
+          aria-label="다음 출처 표시 없는 문단으로 이동"
+          onClick={onNext}
+        >
+          다음
+          <span className="cite-caret" aria-hidden="true">
+            ↓
+          </span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * "⚠️ 출처 표시 없는 문단 N개" (#202): one line under the answer. Its paragraphs are marked where they are in the answer
+ * — shown only while this line is open (#391, Q4 (b): closed at first, each answer apart, never stored; `Parts` keeps
+ * the state). Once the marks are drawn it is a button (`MissingToggle`): opening moves to the first marked paragraph
+ * and focuses it — every time it opens — "다음 ↓" to the next (round again after the last), closing hides them and
+ * keeps the focus here. Until the marks are drawn (the renderer still loading, or failed), and for an answer still
+ * being written or a note stored before #202, it is the count as text.
+ */
+function MissingSummary({
+  count,
+  markId,
+  open = false,
+  onOpenChange,
+}: {
+  count: number;
+  markId: string | undefined;
+  open?: boolean;
+  onOpenChange?: ((open: boolean) => void) | undefined;
+}) {
   const next = useRef(0);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  // Opened by a press: move once the answer is drawn open (its ⚠️ take room in the lines again).
+  const moveOnOpen = useRef(false);
   // In a conversation's thread: the jump stops its following, so a reply still growing never pulls it back (#279).
   const release = useContext(ThreadFollow);
   const text = citationMissingText(count);
@@ -124,14 +201,8 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
     useCallback(() => marksReady(markId), [markId]),
     () => false,
   );
-  if (!markId || !ready)
-    return (
-      <div className="notice warn cite-missing-summary">
-        <span data-testid="citation-missing-warning">{text}</span>
-      </div>
-    );
-  const jump = () => {
-    const marks = missingMarks(markId);
+  const jump = useCallback(() => {
+    const marks = markId ? missingMarks(markId) : [];
     if (!marks.length) return;
     const el = marks[next.current % marks.length]!;
     next.current = (next.current + 1) % marks.length;
@@ -153,23 +224,31 @@ function MissingSummary({ count, markId }: { count: number; markId: string | und
     );
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.focus({ preventScroll: true });
+  }, [markId, release]);
+  useEffect(() => {
+    if (!open || !moveOnOpen.current) return;
+    moveOnOpen.current = false;
+    jump();
+  }, [open, jump]);
+  if (!markId || !ready || !onOpenChange)
+    return (
+      <div className="notice warn cite-missing-summary">
+        <span data-testid="citation-missing-warning">{text}</span>
+      </div>
+    );
+  const toggle = () => {
+    if (open) {
+      onOpenChange(false);
+      // The focus stays on this line — also where a press does not focus a button (Safari).
+      toggleRef.current?.focus();
+      return;
+    }
+    // From the first marked paragraph again, every time it opens (spec 기본값 12).
+    next.current = 0;
+    moveOnOpen.current = true;
+    onOpenChange(true);
   };
-  return (
-    <div className="notice warn cite-missing-summary">
-      <button
-        type="button"
-        className="cite-missing-jump"
-        data-testid="citation-missing-warning"
-        aria-label={`${text} — 눌러서 해당 문단으로 이동`}
-        onClick={jump}
-      >
-        {text}
-        <span className="cite-caret" aria-hidden="true">
-          ↓
-        </span>
-      </button>
-    </div>
-  );
+  return <MissingToggle text={text} open={open} onToggle={toggle} onNext={jump} toggleRef={toggleRef} />;
 }
 
 /**
@@ -199,6 +278,8 @@ export function SourceNote({
   finance,
   text,
   markId,
+  marksOpen = false,
+  onMarksOpen,
   streaming = false,
   defaultExpanded = false,
 }: {
@@ -207,6 +288,9 @@ export function SourceNote({
   text?: string | undefined;
   /** The answer's marked paragraphs (`data-cite-missing`): the summary line moves to them. */
   markId?: string | undefined;
+  /** #391: whether the answer shows its marks, and how the summary line opens or closes them (`Parts`' state). */
+  marksOpen?: boolean | undefined;
+  onMarksOpen?: ((open: boolean) => void) | undefined;
   /** The answer is still being written (#383): no line for its unlinked numbers yet. */
   streaming?: boolean;
   /** Starts unfolded (tests; the chat screen starts folded). */
@@ -253,7 +337,9 @@ export function SourceNote({
   return (
     <div className="cite-note source-note" data-testid="source-note">
       {unbackedNotice}
-      {missingCount > 0 && <MissingSummary count={missingCount} markId={markId} />}
+      {missingCount > 0 && (
+        <MissingSummary count={missingCount} markId={markId} open={marksOpen} onOpenChange={onMarksOpen} />
+      )}
       {unlinkedLine}
       {financeMissing && (
         <div className="notice warn" data-testid="finance-missing">

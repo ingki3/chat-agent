@@ -573,6 +573,65 @@ describe("citation units of visual blocks (#265 R1, R6)", () => {
     expect(missing("> 그냥 인용이에요.")).toEqual(["그냥 인용이에요."]);
   });
 
+  it("#391: the units `citationUnits` returns keep a link line's address and a note or tip box's type", () => {
+    const t = [
+      "[보고서 열기](/a/x1)",
+      "> [!TIP]\n> 짧은 안내예요.\n>\n> - 항목이에요",
+      "> [!WARNING]\n> 주의예요.",
+      "- [목록 속 링크](/a/x2)",
+      "> 그냥 인용이에요.",
+    ].join("\n\n");
+    const body = units(t).filter((u) => u.kind === "body");
+    expect(body.map((u) => [t.slice(u.start, u.end), u.link, u.callout])).toEqual([
+      ["[보고서 열기](/a/x1)", "/a/x1", undefined],
+      ["[!TIP]\n> 짧은 안내예요.", undefined, "tip"],
+      ["- 항목이에요", undefined, "tip"],
+      ["[!WARNING]\n> 주의예요.", undefined, undefined],
+      ["- [목록 속 링크](/a/x2)", undefined, undefined],
+      ["그냥 인용이에요.", undefined, undefined],
+    ]);
+    // A report's cleanup reads no callout (R4): no box there.
+    expect(citationUnits(t, [0], new Set(), { visual: false }).some((u) => u.callout)).toBe(false);
+    // The tip's two are not flagged; a link line is the server's to judge (whose its artifact is) — flagged here.
+    expect(missing(t)).toEqual([
+      "[보고서 열기](/a/x1)",
+      "[!WARNING]\n> 주의예요.",
+      "- [목록 속 링크](/a/x2)",
+      "그냥 인용이에요.",
+    ]);
+    // Joined across a tool call to another part's words, a link line keeps no address (C2 (f)).
+    const joined = "[보고서 열기](/a/x1)신청은 금요일에 마감돼요.";
+    const cut = citationUnits(joined, [0, "[보고서 열기](/a/x1)".length]);
+    expect(cut.map((u) => [joined.slice(u.start, u.end), u.link])).toEqual([[joined, undefined]]);
+    expect(citationUnits("[보고서 열기](/a/x1)").map((u) => u.link)).toEqual(["/a/x1"]);
+  });
+
+  it("#391 review 1: a link by reference keeps its definition's address; a boxed item where its words begin", () => {
+    // The first definition of a label, as the screen follows it; none, no link (its words only).
+    const ref = "[보고서 열기][doc]\n\n[DOC]: /a/x1\n[doc]: /a/x2";
+    expect(units(ref).map((u) => [ref.slice(u.start, u.end), u.link])).toEqual([
+      ["[보고서 열기][doc]", "/a/x1"],
+    ]);
+    expect(units("[보고서 열기][none]").map((u) => u.link)).toEqual([undefined]);
+    // `bullet`: a boxed item's marker to where the parser starts its words — a marker alone on its first line with
+    // the line break after it, a task box too; never on an item outside a note or tip box.
+    const t = "> [!NOTE]\n> 1. 첫 항목\n> 2.\n>    다음 항목\n> - [ ] 할 일\n\n- 밖의 항목";
+    expect(
+      units(t)
+        .filter((u) => u.kind === "body")
+        .map((u) => [t.slice(u.start, u.end), t.slice(u.start, u.start + (u.bullet ?? 0)), u.callout]),
+    ).toEqual([
+      ["1. 첫 항목", "1. ", "note"],
+      ["2.\n>    다음 항목", "2.\n>    ", "note"],
+      ["- [ ] 할 일", "- [ ] ", "note"],
+      ["- 밖의 항목", "", undefined],
+    ]);
+    // A number on the first line of a box's paragraph is its words (`2026.` cannot begin a list there): flagged.
+    expect(missing("> [!NOTE]\n> 2026. 상반기 매출은 늘었어요.")).toEqual([
+      "[!NOTE]\n> 2026. 상반기 매출은 늘었어요.",
+    ]);
+  });
+
   it("a lead-in right before a drawn block is a lead-in (not flagged) and cites it", () => {
     const block = fence("timeline", { events: [{ date: "2026", title: "출시" }] });
     expect(missing(`연혁은 이래요[1]:\n\n${block}`)).toEqual([]);
