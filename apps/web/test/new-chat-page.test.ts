@@ -817,8 +817,16 @@ describe("U3 review — the new chat decides on the account's newest list, from 
     expect(create).toHaveBeenCalledTimes(1);
     await t.route(false);
     await t.route(true);
-    t.db.list = twenty().map((f) => ({ ...f, conversationId: "CB" }));
+    // 19 there once made (#376 U3 review 2: the first text waits for the conversation itself, then is counted on its
+    // list — the 20th place is its own); the server's list has it then: the next one finds 20.
+    const nineteen = twenty()
+      .slice(0, 19)
+      .map((f) => ({ ...f, conversationId: "CB" }));
+    t.db.list = nineteen;
     made.resolve({ id: "CB" } as never);
+    await t.tick();
+    t.db.list = [...nineteen, (await t.uploaded.mock.results[0]!.value) as UploadedFile];
+    await t.qc.invalidateQueries({ queryKey: ["files", "CB"] });
     await t.tick();
     await t.pick();
     expect([create.mock.calls.length, t.uploaded.mock.calls.map((c) => c[0])]).toEqual([1, ["CB"]]);

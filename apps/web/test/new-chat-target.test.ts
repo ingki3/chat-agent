@@ -342,7 +342,7 @@ describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
     expect(await t.forFiles()).toEqual({ goesOn: false });
   });
 
-  it("a file's read answered after the screen is gone: decided by that read (another tab wrote there: its own) — never by the view as it was", async () => {
+  it("a file's read answered after the screen is gone: decided by that read (another tab wrote there: its own) — never by the view as it was; the state is that decision (#376 U3 review 2: a screen back starts from it)", async () => {
     const f1 = file({ uploadId: "u1" });
     const r = held<readonly UploadedFile[]>([f1]);
     const { t } = target({
@@ -358,7 +358,7 @@ describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
     t.close();
     r.go();
     expect(await where).toEqual({ goesOn: false });
-    expect(t.state.kind).toBe("goesOn");
+    expect(t.state.kind).toBe("own");
   });
 
   it("a file's read answered after a newer one applied (a send's check: a message there now): the newer view decides — its own", async () => {

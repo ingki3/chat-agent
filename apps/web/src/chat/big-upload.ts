@@ -134,6 +134,9 @@ type Change = { seq: number } & ({ saved: UploadedFile } | { sent: ReadonlySet<s
  * the changes since in it), so whatever decides on it — a send's check, where files go, the places, a chip's name —
  * never goes by an older one; and that list is the only one written to the cache. A file named again in a newer list
  * (its name masked since) keeps the list's name; one stored again with a message (a finish asked again) is sent.
+ * A file's name on screen is one, kept here (`nameOf`, #376 U3 review 2): the newest list's that had it — the server
+ * masks names again on every list — or, none had it, the answer that stored it. Never an older one: a file gone from
+ * a later list (removed elsewhere) keeps the newest name it had, never the one a chip or a message was given first.
  */
 export class FileLists {
   private clock = 0;
@@ -145,6 +148,8 @@ export class FileLists {
   private readonly gone = new Set<string>();
   /** Uploads cancelled on the server: none of their files is there (U1), whatever answer names one later. */
   private readonly cancelledIds = new Set<string>();
+  /** Each file's newest name: by the list that had it (its read's number), above any answer (`list: false`). */
+  private readonly names = new Map<string, { seq: number; list: boolean; name: string }>();
   private readonly listeners = new Set<() => void>();
   private ver = 0;
 
@@ -177,6 +182,10 @@ export class FileLists {
   ): Promise<readonly UploadedFile[]> {
     const seq = this.tick();
     const got = await via(conversationId, signal);
+    for (const f of got) {
+      const was = this.names.get(f.id);
+      if (!was || !was.list || was.seq < seq) this.names.set(f.id, { seq, list: true, name: f.name });
+    }
     const at = this.at(conversationId);
     if (seq > at.seq) {
       at.seq = seq;
@@ -190,6 +199,15 @@ export class FileLists {
   /** The newest list of the conversation (undefined: none read yet). */
   latest(conversationId: string): readonly UploadedFile[] | undefined {
     return this.view(conversationId);
+  }
+
+  /**
+   * The newest list of the conversation if it is from a read started after `seq` (a number of this clock) — undefined
+   * otherwise: whoever needs a list as fresh as that reads one.
+   */
+  since(conversationId: string, seq: number): readonly UploadedFile[] | undefined {
+    const at = this.held.get(conversationId);
+    return at && at.seq > seq ? this.view(conversationId) : undefined;
   }
 
   /**
@@ -217,19 +235,31 @@ export class FileLists {
 
   /**
    * A file as the newest list of its conversation has it (its name, whether it is sent) — undefined once removed or
-   * its upload cancelled. `fallback`: as for `view`.
+   * its upload cancelled. Not in that list: as given, by its newest name (`nameOf`). `fallback`: as for `view`.
    */
   now(file: UploadedFile, fallback?: readonly UploadedFile[]): UploadedFile | undefined {
     if (!this.stands(file)) return undefined;
     const row = this.view(file.conversationId, fallback)?.find((f) => f.id === file.id);
-    if (!row) return file;
+    if (!row) return { ...file, name: this.nameOf(file.id) ?? file.name };
     return row.messageId === null && file.messageId !== null ? { ...row, messageId: file.messageId } : row;
+  }
+
+  /**
+   * The file's name to show (#376 U3 review 2): the newest list's that had it, else the answer that stored it —
+   * undefined when this account never had either (nothing to name it by).
+   */
+  nameOf(fileId: string): string | undefined {
+    return this.names.get(fileId)?.name;
   }
 
   /** Stored (an upload's answer, a zip's entries, a big file's finish) — never one removed or cancelled since. */
   saved(files: readonly UploadedFile[]): void {
     const kept = files.filter((f) => this.stands(f));
-    for (const f of kept) this.at(f.conversationId).changes.push({ seq: this.tick(), saved: f });
+    for (const f of kept) {
+      const seq = this.tick();
+      if (!this.names.has(f.id)) this.names.set(f.id, { seq, list: false, name: f.name });
+      this.at(f.conversationId).changes.push({ seq, saved: f });
+    }
     for (const c of new Set(kept.map((f) => f.conversationId))) this.publish(c);
   }
 
@@ -260,6 +290,7 @@ export class FileLists {
     this.held.clear();
     this.gone.clear();
     this.cancelledIds.clear();
+    this.names.clear();
     this.ver++;
   }
 
@@ -314,7 +345,7 @@ export class BigUploads {
    * Uploads under way by conversation (#376 U3 I3-3) — big ones and the composers' others, zips too — numbered on the
    * account's clock when their conversation is known; out once stored, failed or cancelled.
    */
-  private readonly work = new Map<string, { conversationId: string; seq: number }>();
+  private readonly work = new Map<string, { conversationId: string | undefined; seq: number }>();
   private chat: ChatSlot | undefined;
 
   constructor(
@@ -443,11 +474,14 @@ export class BigUploads {
   /**
    * An upload whose conversation is known — from the pick, when it is (#376 U3 ⑬): under way there until stored,
    * failed or cancelled, in the order picked (another conversation after all — its own made anew — keeps its turn).
+   * Its conversation not known yet (`undefined`: a new chat's still to be decided, a list not read yet): its turn is
+   * taken at the pick all the same — every file of a pick in the order picked, big or not (#376 U3 review 2) — and it
+   * is counted once its conversation is known.
    */
-  enlist(uploadId: string, conversationId: string): void {
+  enlist(uploadId: string, conversationId: string | undefined): void {
     if (this.closed) return;
     const w = this.work.get(uploadId);
-    if (w) w.conversationId = conversationId;
+    if (w) w.conversationId = conversationId ?? w.conversationId;
     else this.work.set(uploadId, { conversationId, seq: this.lists.tick() });
   }
 

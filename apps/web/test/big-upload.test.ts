@@ -408,6 +408,8 @@ const now: {
   settled: () => boolean;
   restore: (back: readonly Attachment[]) => void;
   reconcile: () => Promise<void>;
+  /** The file ids a send would carry. */
+  ready: readonly string[];
 } = {
   items: [],
   add: () => {},
@@ -416,20 +418,24 @@ const now: {
   settled: () => false,
   restore: () => {},
   reconcile: async () => {},
+  ready: [],
 };
 /** The composer's list: undefined while not read yet (#376 review 3). */
 let listed: UploadedFile[] | undefined = [];
 /** The conversation the composer shows (a new chat that stops going on with it: undefined). */
 let shown: string | undefined = "B";
-/** The new chat's fresh read of where its files go (#376 review 4) — none: the list given counts. */
-let fresh: (() => Promise<readonly UploadedFile[]> | undefined) | undefined;
+/**
+ * The new chat's conversation still to be decided (#376 review 4): files wait for `conversation` and a fresh read of
+ * its list — none: the list given counts.
+ */
+let undecided: (() => boolean) | undefined;
 /** The page's list of B read again — as the page reads it, through the account's lists (#376 U3 I3-4). */
 async function reread(b: BigUploads, list: UploadedFile[]) {
   listed = list;
   await b.lists.read("B", undefined, async () => list);
 }
 function Composer() {
-  const a = useAttachments(B, listed, undefined, undefined, { conversationId: shown, fresh });
+  const a = useAttachments(B, listed, undefined, undefined, { conversationId: shown, undecided });
   useLayoutEffect(() => {
     now.items = a.items;
     now.add = a.add;
@@ -438,6 +444,7 @@ function Composer() {
     now.settled = a.settled;
     now.restore = a.restore;
     now.reconcile = a.reconcile;
+    now.ready = a.ready;
   });
   return null;
 }
@@ -845,8 +852,8 @@ describe("places: counted on a list that is read, and again right before a big u
   it("the new chat's conversation still to be decided: a file is counted on its fresh read (one read for it); a folder dropped alone reads nothing", async () => {
     const server = fakeServer({ piece: PIECE32 });
     const { b } = uploads(server);
-    const read = vi.fn(async (): Promise<readonly UploadedFile[]> => many(20));
-    fresh = () => read();
+    const read = vi.spyOn(files, "list").mockImplementation(async () => many(20));
+    undecided = () => true;
     const upload = vi.spyOn(files, "upload");
     try {
       await open(b);
@@ -858,7 +865,7 @@ describe("places: counted on a list that is read, and again right before a big u
       expect([read.mock.calls.length, now.items[1]!.error]).toEqual([1, TOO_MANY_FILES_TEXT]);
       expect(upload).not.toHaveBeenCalled();
     } finally {
-      fresh = undefined;
+      undecided = undefined;
       b.close();
     }
   });
@@ -1351,7 +1358,7 @@ describe("U3 ⑮(b) — `reconcile` reads through the account's lists (I3-4)", (
     const { b } = uploads(fakeServer({ piece: PIECE32 }));
     vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
     shown = "B";
-    fresh = undefined;
+    undecided = undefined;
     const f = stored("f-r", "u-r");
     await reread(b, [f]);
     await open(b);
@@ -1377,7 +1384,7 @@ describe("U3 review — the account's list decides stored, removed, cancelled an
   beforeEach(() => {
     listed = [];
     shown = "B";
-    fresh = undefined;
+    undecided = undefined;
     vi.spyOn(files, "extract").mockResolvedValue({
       status: "ok",
       code: null,
@@ -1468,7 +1475,7 @@ describe("U3 review — the account's list decides stored, removed, cancelled an
     const { b } = uploads(s);
     listed = undefined;
     shown = "B";
-    fresh = undefined;
+    undecided = undefined;
     const read = gate<UploadedFile[]>();
     vi.spyOn(files, "list").mockImplementation(() => read.p);
     vi.spyOn(files, "upload").mockImplementation(() => new Promise(() => {}));
@@ -1504,7 +1511,7 @@ describe("U3 review 2 — a mixed pick counted in the order picked", () => {
       const { b } = uploads(s);
       listed = undefined;
       shown = "B";
-      fresh = undefined;
+      undecided = undefined;
       const read = gate<UploadedFile[]>();
       vi.spyOn(files, "list").mockImplementation(() => read.p);
       const up = vi.spyOn(files, "upload").mockImplementation(() => new Promise(() => {}));

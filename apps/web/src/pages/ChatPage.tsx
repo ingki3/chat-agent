@@ -1306,10 +1306,7 @@ export function NewChatPage() {
                 reading: targetState.kind === "reading",
                 check: (fileIds, shown) => target.forSend(fileIds, shown),
                 sent: () => target.sent(),
-                fresh: (signal) =>
-                  target.unsettled
-                    ? target.forFiles(signal).then((d) => (d.goesOn ? d.list : NO_FILES))
-                    : undefined,
+                undecided: () => target.unsettled,
               }
         }
         fromNewChat
@@ -1658,8 +1655,9 @@ function Composer(props: {
    * The new chat's target while it may go on with a conversation (#376 reviews 3 and 4, `NewChatTarget`): nothing is
    * sent while it is `reading` (or its chips are not in yet); the first send — or 🔬 question — waits for `check` right
    * before it is queued: "go", or nothing is sent (`drop`: chips whose files are no longer unsent there), its text
-   * kept; queued, it says so (`sent` — not before: an edit meanwhile leaves the next one to be checked again). `fresh`:
-   * while where files go is not decided, a fresh read of it (their places are counted on its list).
+   * kept; queued, it says so (`sent` — not before: an edit meanwhile leaves the next one to be checked again).
+   * `undecided`: where files go is not decided yet — files picked wait for it (`conversation`, the decision every file
+   * of the new chat waits for), their places counted on a fresh read there.
    */
   target?:
     | {
@@ -1669,7 +1667,7 @@ function Composer(props: {
           shown: readonly string[],
         ) => Promise<"go" | { drop: readonly string[] }>;
         sent: () => void;
-        fresh: (signal?: AbortSignal) => Promise<readonly UploadedFile[]> | undefined;
+        undecided: () => boolean;
       }
     | undefined;
 }) {
@@ -1728,11 +1726,25 @@ function Composer(props: {
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const held = useCallback(() => outbox.heldFiles(), [outbox]);
+  /**
+   * Files of a send that are not put back, named (#376 U3 review 2, S4): each by its newest name — the list just read
+   * (`listed`), else the newest list (or answer) of the account that had it — never by the name it was sent with (the
+   * server may have masked it since); none known, it is counted, not named.
+   */
+  const namedNote = (what: string, chips: readonly Attachment[], listed: ReadonlyMap<string, string>) => {
+    const names = chips.flatMap((a) => {
+      const n = a.file ? (listed.get(a.file.id) ?? big?.lists.nameOf(a.file.id)) : undefined;
+      return n === undefined ? [] : [n];
+    });
+    const rest = chips.length - names.length;
+    if (!names.length) return ` (${what} ${rest}개)`;
+    return ` (${what}: ${names.join(", ")}${rest ? ` 외 ${rest}개` : ""})`;
+  };
   const [initialChips] = useState(() => props.initial?.chips);
   const attach = useAttachments(props.conversation, props.existingFiles, held, initialChips, {
     conversationId: props.bigConversation,
     fromNewChat: props.fromNewChat ?? false,
-    fresh: props.target?.fresh,
+    undecided: props.target?.undecided,
   });
   const { onDraft } = props;
   const restoredHere = useSyncExternalStore(outbox.subscribe, outbox.snapshot)
@@ -1947,7 +1959,7 @@ function Composer(props: {
       const filesFit =
         !e.gone && (e.composer === composerId || (!!out && out.draft === null && out.target === e.target));
       if (chips.length && !filesFit) {
-        note += ` (다시 붙일 수 없는 파일: ${chips.map((a) => a.name).join(", ")})`;
+        note += namedNote("다시 붙일 수 없는 파일", chips, new Map());
         chips = [];
       }
       // Refused for its files: only those still unsent here come back; the others are named. The files could not be
@@ -1964,7 +1976,7 @@ function Composer(props: {
         const unsent = new Map(list.flatMap((f) => (f.messageId === null ? [[f.id, f] as const] : [])));
         const kept = chips.filter((a) => !!a.file && unsent.has(a.file.id));
         const lost = chips.filter((a) => !kept.includes(a));
-        if (lost.length) note += ` (빠진 파일: ${lost.map((a) => a.name).join(", ")})`;
+        if (lost.length) note += namedNote("빠진 파일", lost, new Map(list.map((f) => [f.id, f.name])));
         chips = kept.map((a) => {
           const row = unsent.get(a.file!.id)!;
           return { ...a, name: row.name, file: row };

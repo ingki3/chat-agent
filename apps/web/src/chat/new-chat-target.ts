@@ -129,12 +129,13 @@ export class NewChatTarget {
 
   /**
    * The screen is there (again): its first read. Its answer is the first decision — unless a newer one came first. A
-   * decision under way (a screen back before it came, #376 U3): that one is the read — it lands on this screen.
+   * decision under way (a screen back before it came, #376 U3): that one is the read — it lands on this screen. One
+   * made already (while every screen was away — #376 U3 review 2): the state is it, nothing is read again.
    */
   open(): void {
     this.isClosed = false;
     ++this.life;
-    if (this.candidate === undefined || this.deciding) return;
+    if (this.candidate === undefined || this.deciding || this.decided !== undefined || this.isSent) return;
     this.look();
   }
 
@@ -286,13 +287,20 @@ export class NewChatTarget {
     const a = await this.read(c, () => this.d.closed() || signal.aborted, signal);
     // Cut, or the account gone: nothing decided — nothing goes anywhere.
     if (!a) return { goesOn: false };
-    // The screen gone: its view stays as it was — this read decides.
-    if (this.isClosed) this.decided = { goesOn: a.goesOn };
-    else {
-      // The screen there: the view decides — this read's, or a newer one's applied meanwhile (a send's check).
-      this.apply(c, a);
-      this.decided = { goesOn: this.state.kind === "goesOn" };
-    }
+    // The screen there: the view decides — this read's, or a newer one's applied meanwhile (a send's check). The
+    // screen gone: this read decides.
+    if (!this.isClosed) this.apply(c, a);
+    const goes = this.isClosed ? a.goesOn : this.state.kind === "goesOn";
+    this.decided = { goesOn: goes };
+    // The state is the decision from now on (#376 U3 review 2), the screen there or not: a screen back meanwhile shows
+    // where its files go — never the conversation it no longer goes on with, never read again.
+    if (!this.isSent)
+      if (goes) {
+        if (this.state.kind !== "goesOn") this.set({ kind: "goesOn", conversationId: c });
+      } else if (this.state.kind !== "own") {
+        this.d.uploads.forgetNewChat(c);
+        this.set({ kind: "own" });
+      }
     return this.where();
   }
 
