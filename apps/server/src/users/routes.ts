@@ -99,7 +99,7 @@ export function registerUserAdmin(app: FastifyInstance, users: UserStore, opts: 
     },
   );
 
-  // Youth account (the son, PRD NFR 청소년): his runs get the youth instructions (#20). The full admin screen is #35.
+  // Youth account (PRD NFR 청소년): its runs get the youth instructions (#20). The full admin screen is #35.
   app.put<{ Params: { id: string } }>("/api/admin/users/:id/youth", { config: byId }, async (req, reply) => {
     const r = SetYouthRequest.safeParse(req.body);
     if (!r.success) return deny(reply, 400, "invalid_request");
@@ -110,7 +110,7 @@ export function registerUserAdmin(app: FastifyInstance, users: UserStore, opts: 
     return reply.header("Cache-Control", "no-store").send({ user: toAdminUser(users.byId(target.id)!) });
   });
 
-  // Which skills a user may use (FR-1.6, #21): "all" or PRD §7 names — e.g. the son without the finance skills.
+  // Which skills a user may use (FR-1.6, #21): "all" or PRD §7 names — e.g. a youth account without the finance skills.
   // Unknown names are refused. The full admin screen is #35.
   const catalogue = new Set(SKILL_CATALOGUE.map((e) => e.name));
   app.put<{ Params: { id: string } }>("/api/admin/users/:id/skills", { config: byId }, async (req, reply) => {

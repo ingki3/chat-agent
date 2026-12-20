@@ -1,6 +1,6 @@
 # 구독 로그인 실제 계정 확인 (#18 완료 기준)
 
-관리자가 실제 계정으로 한 번 확인하고 결과를 적는다. 자동 시험(`pnpm test`의 `subscription.test.ts`·`codex.test.ts`·`claude.test.ts`, `pnpm e2e`)은 가짜 토큰과 재생한 app-server로 흐름·권한·암호화·원문 비노출을 확인한다. 여기에는 실제 계정이 있어야만 되는 것 — 실제 로그인 완료, 실제 응답, 실제 만료·갱신 — 만 남긴다. **토큰·1회용 코드·쿠키는 적지 않는다.** 계정은 "관리자", "엄마"처럼 적고 이메일도 적지 않는다.
+관리자가 실제 계정으로 한 번 확인하고 결과를 적는다. 자동 시험(`pnpm test`의 `subscription.test.ts`·`codex.test.ts`·`claude.test.ts`, `pnpm e2e`)은 가짜 토큰과 재생한 app-server로 흐름·권한·암호화·원문 비노출을 확인한다. 여기에는 실제 계정이 있어야만 되는 것 — 실제 로그인 완료, 실제 응답, 실제 만료·갱신 — 만 남긴다. **토큰·1회용 코드·쿠키는 적지 않는다.** 계정은 "관리자", "어른 계정", "청소년 계정"처럼 역할 이름으로 적고 이메일도 적지 않는다.
 
 **사전 조건**
 
@@ -20,7 +20,7 @@
 2. [ ] 관리자로 설정 → 내 런타임 연결 → "Claude Code · 관리자 본인 구독 (claude setup-token)" → "본인 구독만 연결하세요…"와 `claude setup-token` 안내가 보인다 → 토큰 붙여 넣기 → "연결 추가".
 3. [ ] 목록에 `구독 · ••••xxxx`만 보인다(토큰 전체 없음). "테스트" → `사용 가능`, 테스트 결과 "통과".
 4. [ ] 새 대화에서 Claude Code로 메시지 → 스트리밍 응답이 온다. 관리자 화면·DB의 사용량 행은 토큰만 있고 `cost_usd`가 비어 있다(`sqlite3 data/agentlee.db "select runtime, input_tokens, output_tokens, cost_usd from usage_records order by id desc limit 1"`).
-5. [ ] 아내·아들 계정의 설정 화면에는 Claude 구독 항목이 없다. 그 계정의 선택기(`/api/runtimes`)에 관리자 구독 연결이 없다.
+5. [ ] 어른 계정·청소년 계정(둘 다 관리자가 아님 — Claude 구독 연결은 관리자 계정만)의 설정 화면에는 Claude 구독 항목이 없다. 그 계정의 선택기(`/api/runtimes`)에 관리자 구독 연결이 없다.
 6. [ ] **만료**: claude.ai → 설정에서 그 토큰을 취소(또는 만료까지 기다림) → 관리자 대화에서 메시지 → 오류로 끝나고 "Claude 구독 토큰이 만료됐어요 — `claude setup-token`으로…" 안내, 연결 상태 "다시 로그인 필요". 로그에 `connection.expired`(id·런타임만).
 7. [ ] 새 토큰을 만들어 같은 연결의 키를 바꾸거나 새로 추가 → 테스트 → 다시 응답이 온다.
 8. [ ] 연결 폴더(`data/runtimes/<연결 id>/`)와 로그에 토큰 원문이 없다: `grep -rF "<토큰 앞 12자>" data/runtimes /Library/Logs/agentlee/` → 결과 없음(검색 뒤 셸 기록에서 지운다).

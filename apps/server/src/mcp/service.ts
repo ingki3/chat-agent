@@ -136,7 +136,7 @@ export const isYouthHiddenSkill = (skill: string) => YOUTH_HIDDEN_SKILLS.has(ski
 /**
  * Whether a user's own permissions allow `skill` (FR-1.6) — not whether it is offered now (`McpService.allows`
  * adds the account being active and the server allow-list). "all" = every skill except the youth-hidden ones for a
- * youth account (the son: the finance skills, #30, and `youtube-audio-download`, #191): hidden by default; only an
+ * youth account (the finance skills, #30, and `youtube-audio-download`, #191): hidden by default; only an
  * explicit list that names them turns them on.
  */
 export function skillPermitted(user: { permissions?: unknown; youth?: unknown }, skill: string): boolean {

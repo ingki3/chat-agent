@@ -163,7 +163,7 @@ export const AdminUser = AuthUser.extend({
   defaultRuntime: RuntimeId.nullable(),
   /** The admin's initial defaults for this user (FR-12.4); null = the service default. */
   initialDefaults: RuntimeDefaults.nullable(),
-  /** Youth account (the son): gets the youth safety and learning-support instructions (#20). */
+  /** Youth account: gets the youth safety and learning-support instructions (#20). */
   youth: z.boolean(),
   createdAt: z.number(),
 });
@@ -197,7 +197,7 @@ export const ResetPasswordResponse = z.object({ temporaryPassword: z.string() })
 
 // ---- Skills (#21, PRD §7, FR-1.6, FR-10.3; the admin screen is #35) ----
 
-/** Which skills one user may use: all of them, or only these (PRD §7 names; e.g. the son without finance). */
+/** Which skills one user may use: all of them, or only these (PRD §7 names; e.g. a youth account without finance). */
 export const SetUserSkillsRequest = z.object({
   skills: z.union([z.literal("all"), z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/)).max(64)]),
 });
