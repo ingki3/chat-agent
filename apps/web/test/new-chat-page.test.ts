@@ -842,7 +842,7 @@ describe("U3 review — the new chat decides on the account's newest list, from 
     const p = t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
     await t.tick();
     await t.removeLast();
-    expect(t.b.isCancelled(u)).toBe(true);
+    expect(t.b.lists.isCancelled(u)).toBe(true);
     read.resolve([FA, { ...FA, id: "FB", uploadId: u, kind: "txt", bytes: 1, name: "b.txt" }]);
     await p;
     await t.tick();

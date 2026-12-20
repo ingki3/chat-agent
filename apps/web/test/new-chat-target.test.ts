@@ -2,14 +2,8 @@ import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import type { UploadedFile } from "@agentlee/shared";
 import { ApiError } from "../src/api.js";
-import type { BigEntry } from "../src/chat/big-upload.js";
-import {
-  goesOnWith,
-  NewChatTarget,
-  writeFilesList,
-  type TargetDeps,
-  type TargetRead,
-} from "../src/chat/new-chat-target.js";
+import { FileLists, type BigEntry } from "../src/chat/big-upload.js";
+import { goesOnWith, NewChatTarget, type TargetDeps, type TargetRead } from "../src/chat/new-chat-target.js";
 import type { Outgoing } from "../src/chat/outbox.js";
 
 // #376 review 3: one owner of a new chat's pair — what it goes on with, and what of it the composer sends.
@@ -56,6 +50,8 @@ describe("the rule: files of this new chat left, and no message at all (spec ⑤
   });
 });
 
+/** The account's lists of the last target made (#376 U3 I3-4: its reads go there; the cache is theirs). */
+let lists: FileLists;
 /** A target over fakes: `files`/`messages` answer each read in turn (a function may hold or throw). */
 function target(o: {
   files: (() => Promise<readonly UploadedFile[]>)[];
@@ -68,12 +64,19 @@ function target(o: {
 }) {
   const forgot = vi.fn();
   const written: (readonly UploadedFile[])[] = [];
-  const deps: TargetDeps = {
-    readFiles: async () => {
+  lists = new FileLists({
+    read: async () => {
       const next = o.files.shift();
       if (!next) throw new Error("no more reads");
       return next();
     },
+    write: (id, list) => {
+      written.push(list);
+      o.qc?.setQueryData(["files", id], list);
+    },
+  });
+  const deps: TargetDeps = {
+    lists,
     readHasMessages: o.messages ?? (async () => false),
     uploads: {
       newChatUploads: () => new Set(o.mine ?? ["u1"]),
@@ -84,10 +87,6 @@ function target(o: {
     held: () => new Set(o.held ?? []),
     isDeleted: () => false,
     closed: () => false,
-    writeList: (id, list, older) => {
-      written.push(list);
-      if (o.qc) writeFilesList(o.qc, id, list, older);
-    },
     retryMs: 5,
   };
   return { t: new NewChatTarget(C, deps), forgot, written };
@@ -164,7 +163,9 @@ describe("NewChatTarget — one read decides; breaks are read again; only the ne
     t.open();
     // The page's own read of the list, started before (it would bring the old list).
     const page = held<readonly UploadedFile[]>([file({ uploadId: "u1" })]);
-    void qc.fetchQuery({ queryKey: ["files", C], queryFn: page.read }).catch(() => {});
+    void qc
+      .fetchQuery({ queryKey: ["files", C], queryFn: ({ signal }) => lists.read(C, signal, page.read) })
+      .catch(() => {});
     // A newer read answers first (a file's, right before its upload): sent from another tab — this screen's own one.
     expect(await t.forFiles()).toEqual({ goesOn: false });
     expect(t.state.kind).toBe("own");
@@ -186,11 +187,11 @@ describe("NewChatTarget — one read decides; breaks are read again; only the ne
     expect(await t.forFiles()).toEqual({ goesOn: true, list: [f1, f2] });
     old.go();
     await new Promise((r) => setTimeout(r, 20));
-    expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f1, f2] });
+    expect([t.state, lists.latest(C)]).toEqual([{ kind: "goesOn", conversationId: C }, [f1, f2]]);
     expect(qc.getQueryData(["files", C])).toEqual([f1, f2]);
   });
 
-  it("a send's read answered after the screen is gone (it was not cut): the view, the cache and the new chat stay as they were", async () => {
+  it("a send's read answered after the screen is gone (it was not cut): the view and the new chat stay as they were — the account's list takes the newer read", async () => {
     const f1 = file({ uploadId: "u1" });
     const r = held<readonly UploadedFile[]>([{ ...f1, messageId: "m1" }]);
     const { t, forgot, written } = target({ files: [async () => [f1], r.read] });
@@ -200,11 +201,11 @@ describe("NewChatTarget — one read decides; breaks are read again; only the ne
     t.close();
     r.go();
     expect(await send).toEqual({ drop: [f1.id] });
-    expect([t.state.kind, written.length]).toEqual(["goesOn", 1]);
+    expect([t.state.kind, written.length]).toEqual(["goesOn", 2]);
     expect(forgot).not.toHaveBeenCalled();
   });
 
-  it("a read that ends after the screen is gone changes nothing (and gives nothing up)", async () => {
+  it("a read that ends after the screen is gone changes nothing of the view (and gives nothing up) — the account's list takes it", async () => {
     const r = held<readonly UploadedFile[]>([]);
     const { t, forgot, written } = target({ files: [r.read] });
     t.open();
@@ -213,7 +214,7 @@ describe("NewChatTarget — one read decides; breaks are read again; only the ne
     await new Promise((x) => setTimeout(x, 20));
     expect(t.state.kind).toBe("reading");
     expect(forgot).not.toHaveBeenCalled();
-    expect(written).toEqual([]);
+    expect(written).toEqual([[]]);
   });
 });
 
@@ -248,7 +249,7 @@ describe("NewChatTarget — the first send and the first file read it again", ()
     const f2 = file({ uploadId: "u2", id: "f-u2" });
     const { t } = await opened({ files: [async () => [f1, f2], async () => [f2]], mine: ["u1", "u2"] });
     expect(await t.forSend([f1.id, f2.id], [f1.id, f2.id])).toEqual({ drop: [f1.id] });
-    expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f2] });
+    expect([t.state, lists.latest(C)]).toEqual([{ kind: "goesOn", conversationId: C }, [f2]]);
   });
 
   it("an unsent file there that the composer does not show: nothing is sent (no text alone while files are found)", async () => {
@@ -256,7 +257,7 @@ describe("NewChatTarget — the first send and the first file read it again", ()
     const f2 = file({ uploadId: "u2", id: "f-other" });
     const { t } = await opened({ files: [async () => [f1], async () => [f1, f2]] });
     expect(await t.forSend([f1.id], [f1.id])).toEqual({ drop: [] });
-    expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f1, f2] });
+    expect([t.state, lists.latest(C)]).toEqual([{ kind: "goesOn", conversationId: C }, [f1, f2]]);
   });
 
   it("the pair holding: 'go' — read again at every send until one is queued (`sent`), then fixed (no further reads); refused before its request, read again", async () => {
@@ -405,7 +406,7 @@ describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
     await until(() => t.state.kind === "goesOn");
     first.go();
     await new Promise((x) => setTimeout(x, 20));
-    expect(t.state).toEqual({ kind: "goesOn", conversationId: C, list: [f1] });
+    expect([t.state, lists.latest(C)]).toEqual([{ kind: "goesOn", conversationId: C }, [f1]]);
   });
 
   it("the page's read started after the target's and answered first stays in the cache (a real QueryClient)", async () => {
@@ -417,7 +418,7 @@ describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
     t.open();
     await until(() => t.state.kind === "goesOn");
     const send = t.forSend([f1.id], [f1.id]);
-    await qc.fetchQuery({ queryKey: ["files", C], queryFn: ({ signal }) => t.pageRead(C, signal) });
+    await qc.fetchQuery({ queryKey: ["files", C], queryFn: ({ signal }) => lists.read(C, signal) });
     expect(qc.getQueryData(["files", C])).toEqual([f1, f2]);
     older.go();
     await send;
@@ -433,7 +434,7 @@ describe("U3 — the newest list decides (#376 U3 I3-4)", () => {
     t.open();
     await until(() => t.state.kind === "goesOn");
     const send = t.forSend([f1.id], [f1.id]);
-    await t.pageRead(C);
+    await lists.read(C);
     old.go();
     expect(await send).toEqual({ drop: [f1.id] });
   });

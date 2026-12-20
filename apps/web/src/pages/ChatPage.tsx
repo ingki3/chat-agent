@@ -45,7 +45,7 @@ import {
   ZipNotes,
   type Attachment,
 } from "../chat/Attachments.js";
-import { useBigUploads, type ChatSlot } from "../chat/big-upload.js";
+import { FileLists, useBigUploads, type ChatSlot } from "../chat/big-upload.js";
 import { NewChatTarget } from "../chat/new-chat-target.js";
 import { ChipChoice, differs, noticeText, takeFallbackNotice, withoutNotice } from "../chat/chip.js";
 import { CopyButton } from "../chat/CopyButton.js";
@@ -891,13 +891,48 @@ const SystemMessage = memo(function SystemMessage({ m }: { m: Message }) {
  * defaults after the FR-12.6 fallback, by the server); changing it here is sent along when the conversation is made.
  * Nothing usable at all: a screen saying so instead of a composer that cannot work.
  */
-/** The new chat's slot the account holds (#376 U3 I3-1): its target and the conversation it is making. */
+/**
+ * The new chat's slot the account holds (#376 U3 I3-1): its target and the conversation it is making — under way from
+ * a file's decision through that conversation's making (one run: a screen back meanwhile joins it, never a second).
+ */
 type NewChatSlot = ChatSlot & {
   candidate: string | undefined;
   target: NewChatTarget;
   created: Promise<{ id: string; with: ChatSettings | null }> | null;
   creating: boolean;
+  /** Files (and sends) between their decision and the conversation they are made in. */
+  making: number;
+  /** The conversation made, once answered (while it is the one kept): its list is the composer's. */
+  made: string | undefined;
+  changed: Set<() => void>;
 };
+
+const slotChanged = (s: NewChatSlot) => {
+  for (const fn of [...s.changed]) fn();
+};
+
+/** The conversation being made is this one from now on. */
+function keepCreated(s: NewChatSlot, p: NonNullable<NewChatSlot["created"]>): void {
+  s.created = p;
+  s.made = undefined;
+  slotChanged(s);
+  p.then(
+    (c) => {
+      if (s.created !== p) return;
+      s.made = c.id;
+      slotChanged(s);
+    },
+    () => {},
+  );
+}
+
+/** …no longer (failed, or deleted): the next file or send makes another. `p`: only if it is still that one. */
+function dropCreated(s: NewChatSlot, p?: NewChatSlot["created"]): void {
+  if (p !== undefined && s.created !== p) return;
+  s.created = null;
+  s.made = undefined;
+  slotChanged(s);
+}
 
 export function NewChatPage() {
   const navigate = useNavigate();
@@ -949,14 +984,16 @@ export function NewChatPage() {
         candidate,
         created: null,
         creating: false,
-        busy: () => s.target.busy || s.creating,
+        making: 0,
+        made: undefined,
+        changed: new Set(),
+        busy: () => s.target.busy || s.creating || s.making > 0,
         target: new NewChatTarget(big ? candidate : undefined, {
-          // The account's reads (#376 U3 I3-4): numbered with every other, answering with the newest list — the one
-          // written to the cache.
-          readFiles: (id, signal) =>
-            big ? big.lists.read(id, signal, filesApi.list) : filesApi.list(id, signal),
-          latest: (id) => big?.lists.latest(id),
-          readHasMessages: async (id) => (await conversations.messages(id)).items.length > 0,
+          // The account's lists (#376 U3 I3-4): its reads numbered with every other, answering with the newest list —
+          // the one written to the cache, the one decided on.
+          lists: big?.lists ?? new FileLists({ read: filesApi.list }),
+          readHasMessages: async (id, signal) =>
+            (await conversations.messages(id, undefined, signal)).items.length > 0,
           uploads: big ?? { newChatUploads: () => new Set(), list: () => [], forgetNewChat: () => {} },
           outgoing: () => outbox.snapshot(),
           held: () => outbox.heldFiles(),
@@ -971,6 +1008,16 @@ export function NewChatPage() {
   });
   const { candidate, target } = slot;
   const targetState = useSyncExternalStore(target.subscribe, target.snapshot);
+  const made = useSyncExternalStore(
+    useCallback(
+      (fn: () => void) => {
+        slot.changed.add(fn);
+        return () => slot.changed.delete(fn);
+      },
+      [slot],
+    ),
+    () => slot.made,
+  );
   useEffect(() => {
     big?.openChat(slot);
     target.open();
@@ -979,56 +1026,69 @@ export function NewChatPage() {
       big?.closeChat(slot);
     };
   }, [big, slot, target]);
-  const goesOnId = targetState.kind === "goesOn" ? targetState.conversationId : undefined;
-  const goesOnFiles = useQuery({
-    queryKey: ["files", goesOnId],
-    // Numbered with the target's reads: the newer of the two stays in the cache, whichever answers first (review 4).
-    queryFn: ({ signal }) => target.pageRead(goesOnId!, signal),
-    enabled: goesOnId !== undefined,
+  // The conversation whose files the composer shows and counts (#376 U3): the one it goes on with, or the one made
+  // here once it is — the account's list of it (its reads numbered with every other; the newest one lands).
+  const listId =
+    targetState.kind === "goesOn"
+      ? targetState.conversationId
+      : targetState.kind === "own"
+        ? made
+        : undefined;
+  const listed = useQuery({
+    queryKey: ["files", listId],
+    queryFn: ({ signal }) =>
+      big ? big.lists.read(listId!, signal, filesApi.list) : filesApi.list(listId!, signal),
+    enabled: listId !== undefined,
   });
   const make = useCallback(
-    async (signal?: AbortSignal) => {
-      // Going on with a new chat's conversation of a big upload (#376, reviews 3 and 4): where this screen's files and
-      // its first send go is its target's — decided by a fresh read before the first file (a file has no id yet: nothing
-      // goes astray), the first send checked by its own read right before it was queued. Never kept here: this screen's
-      // own conversation is the only one made and kept below.
-      if (candidate !== undefined && (await target.forFiles(signal)).goesOn && !outbox.isDeleted(candidate))
-        return { id: candidate, with: null };
-      // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made, never
-      // a move to (or a send into) the deleted one (r14).
-      const before = slot.created;
-      if (before) {
-        const was = await before.catch(() => null);
-        // Failed: as before (its error to this caller; the next file or send tries again). Still there: that one.
-        if (!was || !outbox.isDeleted(was.id)) return before;
-        if (slot.created === before) slot.created = null;
+    async (signal?: AbortSignal): Promise<{ id: string; with: ChatSettings | null }> => {
+      // From its decision through its conversation's making, one run (#376 U3): the slot is kept meanwhile — a screen
+      // back joins it, never a second decision or a second conversation.
+      slot.making++;
+      try {
+        // Going on with a new chat's conversation of a big upload (#376, reviews 3 and 4): where this screen's files
+        // and its first send go is its target's — decided by a fresh read before the first file (a file has no id yet:
+        // nothing goes astray), the first send checked by its own read right before it was queued. Never kept here:
+        // this screen's own conversation is the only one made and kept below.
+        if (candidate !== undefined && (await target.forFiles(signal)).goesOn && !outbox.isDeleted(candidate))
+          return { id: candidate, with: null };
+        // The one made here deleted since (its menu here — even with nothing sent to it yet): another one is made,
+        // never a move to (or a send into) the deleted one (r14).
+        const before = slot.created;
+        if (before) {
+          const was = await before.catch(() => null);
+          // Failed: as before (its error to this caller; the next file or send tries again). Still there: that one.
+          if (!was || !outbox.isDeleted(was.id)) return before;
+          dropCreated(slot, before);
+        }
+        if (!slot.created) {
+          const p = (async () => {
+            const settled = await choice.settled();
+            // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the
+            // sign-in being checked again: waits for it (#308).
+            if (!(await outbox.ready())) throw new Error("signed out");
+            const c: Conversation = await conversations.create(asRequest(settled), outbox.account);
+            qc.setQueryData(["conversation", c.id], c);
+            // Listed at once (#308): a message refused before it moves there is found there (with its files).
+            void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
+            return { id: c.id, with: settled };
+          })();
+          p.catch(() => dropCreated(slot, p));
+          // Its making under way keeps the account's slot for a screen back meanwhile (#376 U3).
+          slot.creating = true;
+          void p
+            .catch(() => null)
+            .finally(() => {
+              slot.creating = false;
+              big?.settleChat(slot);
+            });
+          keepCreated(slot, p);
+        }
+        return slot.created!;
+      } finally {
+        slot.making--;
+        big?.settleChat(slot);
       }
-      if (!slot.created) {
-        const p = (async () => {
-          const settled = await choice.settled();
-          // Signed out (another account) while the chip's choice was on its way: nothing is made for it; the sign-in
-          // being checked again: waits for it (#308).
-          if (!(await outbox.ready())) throw new Error("signed out");
-          const c: Conversation = await conversations.create(asRequest(settled), outbox.account);
-          qc.setQueryData(["conversation", c.id], c);
-          // Listed at once (#308): a message refused before it moves there is found there (with its files).
-          void qc.invalidateQueries({ queryKey: CONVERSATIONS_KEY });
-          return { id: c.id, with: settled };
-        })();
-        p.catch(() => {
-          if (slot.created === p) slot.created = null;
-        });
-        // Its making under way keeps the account's slot for a screen back meanwhile (#376 U3).
-        slot.creating = true;
-        void p
-          .catch(() => null)
-          .finally(() => {
-            slot.creating = false;
-            big?.settleChat(slot);
-          });
-        slot.created = p;
-      }
-      return slot.created;
     },
     [big, candidate, choice, qc, outbox, slot, target],
   );
@@ -1088,7 +1148,7 @@ export function NewChatPage() {
       if (outbox.closed) return;
       // Its conversation was deleted meanwhile (the server says so): the next send makes a new one.
       const gone = isGone(err);
-      if (gone) slot.created = null;
+      if (gone) dropCreated(slot);
       // Nothing of it reached the server: the next send of a new chat going on is checked again (#376 review 4).
       target.sendRefused();
       // Nothing was sent: back to the composer — here; with this screen gone, in its conversation (its files are
@@ -1102,7 +1162,7 @@ export function NewChatPage() {
     // comes back (the tray: 입력창으로), never a move to a deleted address; the next send makes a new one (r13).
     // Possibly stored already (uncertain): it keeps its key and stays so (복사·버리기).
     if (now.gone) {
-      slot.created = null;
+      dropCreated(slot);
       target.sendRefused();
       outbox.fail(key, "refused", "", null, true);
       return;
@@ -1122,7 +1182,7 @@ export function NewChatPage() {
     if (!goneTarget || !slot.created) return;
     const p = slot.created;
     void p.then((c) => {
-      if (c.id === goneTarget && slot.created === p) slot.created = null;
+      if (c.id === goneTarget) dropCreated(slot, p);
     });
   }, [goneTarget, slot]);
   /** 🔬 깊이 조사 as the first question (#211): the same conversation creation and chip choice as a send. */
@@ -1230,13 +1290,15 @@ export function NewChatPage() {
         chip={<RuntimeChip settings={shown} options={usable.data} onChange={change} />}
         conversation={conversation}
         existingFiles={
-          targetState.kind === "goesOn"
-            ? (goesOnFiles.data ?? targetState.list)
-            : targetState.kind === "reading"
-              ? undefined
-              : NO_FILES
+          targetState.kind === "reading"
+            ? undefined
+            : listId === undefined
+              ? NO_FILES
+              : (listed.data ??
+                big?.lists.latest(listId) ??
+                (targetState.kind === "own" ? NO_FILES : undefined))
         }
-        bigConversation={targetState.kind === "own" ? undefined : candidate}
+        bigConversation={targetState.kind === "own" ? made : candidate}
         target={
           targetState.kind === "own"
             ? undefined

@@ -103,41 +103,37 @@ const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16)
 export const progressOf = (received: number, bytes: number): number =>
   bytes > 0 ? Math.floor((received * 100) / bytes) : 0;
 
-/** The upload a listed file came with (a zip's entry `<zip>:<n>`: the zip's). */
-const uploadOfRow = (uploadId: string | null): string | undefined =>
+/**
+ * The upload a file came with: its upload id — or, for an entry of a zip (`<the zip's upload id>:<n>`, #372), the
+ * zip's. One upload may so hold several files; the zip's upload id stands for all of them. The one rule for every
+ * check by upload (#376 U3 D1).
+ */
+export const uploadOf = (uploadId: string | null | undefined): string | undefined =>
   uploadId ? uploadId.split(":")[0] : undefined;
 
 /**
  * The places a conversation's files hold (#376 U3 I3-3), one rule for the composer and the account: every file of the
- * list by its id — sent, made by the agent, a zip's entry alike — with what was confirmed after that list was read
- * (stored: in, cancelled or removed: out), then each upload under way that has no file in it yet (a zip with one
- * entry there holds as many as are there). A failed one holds none (it is not under way).
+ * list by its id — sent, made by the agent, a zip's entry alike — then each upload under way that has no file in it
+ * yet (a zip with one entry there holds as many as are there). A failed one holds none (it is not under way).
  */
-export function placesTaken(o: {
-  list: readonly UploadedFile[];
-  changes?: { saved?: Iterable<UploadedFile>; removed?: ReadonlySet<string> } | undefined;
-  underWay: Iterable<string>;
-}): number {
-  const rows = new Map(o.list.map((f) => [f.id, f]));
-  for (const f of o.changes?.saved ?? []) if (!rows.has(f.id)) rows.set(f.id, f);
-  for (const id of o.changes?.removed ?? []) rows.delete(id);
-  const stored = new Set([...rows.values()].flatMap((f) => uploadOfRow(f.uploadId) ?? []));
-  let n = rows.size;
+export function placesTaken(o: { list: readonly UploadedFile[]; underWay: Iterable<string> }): number {
+  const stored = new Set(o.list.flatMap((f) => uploadOf(f.uploadId) ?? []));
+  let n = new Set(o.list.map((f) => f.id)).size;
   for (const u of new Set(o.underWay)) if (!stored.has(u)) n++;
   return n;
 }
 
-type Change = { seq: number } & (
-  { saved: UploadedFile } | { removed: string } | { sent: ReadonlySet<string>; messageId: string }
-);
+type Change = { seq: number } & ({ saved: UploadedFile } | { sent: ReadonlySet<string>; messageId: string });
 
 /**
- * The account's list of each conversation (#376 U3 I3-4, moved up from `NewChatTarget`): numbered on one clock — a
- * read when it starts, a change (stored, cancelled or removed, sent) when it is confirmed. Only a read started after
- * the one held replaces it, and the changes before it go (that read has them). Every read answers with the newest
- * list (its own or newer, the changes since in it), so whatever decides on it — a send's check, where files go, the
- * places — never goes by an older one; and that list is the only one written to the cache. A file named again in a
- * newer list (its name masked since, `messageId` set) is the list's.
+ * The account's list of each conversation (#376 U3 I3-4) — the one owner of what a conversation holds, for every
+ * screen and the account's uploads alike: numbered on one clock — a read when it starts, a change (stored, sent) when
+ * it is confirmed. Only a read started after the one held replaces it, and the changes before it go (that read has
+ * them). Files removed and uploads cancelled on the server are out for the account's life, whatever list or answer
+ * names them later (a read started before, a late answer). Every read answers with the newest list (its own or newer,
+ * the changes since in it), so whatever decides on it — a send's check, where files go, the places, a chip's name —
+ * never goes by an older one; and that list is the only one written to the cache. A file named again in a newer list
+ * (its name masked since) keeps the list's name; one stored again with a message (a finish asked again) is sent.
  */
 export class FileLists {
   private clock = 0;
@@ -145,6 +141,12 @@ export class FileLists {
     string,
     { seq: number; list: readonly UploadedFile[] | undefined; changes: Change[] }
   >();
+  /** Files removed (their delete or their upload's cancel confirmed). */
+  private readonly gone = new Set<string>();
+  /** Uploads cancelled on the server: none of their files is there (U1), whatever answer names one later. */
+  private readonly cancelledIds = new Set<string>();
+  private readonly listeners = new Set<() => void>();
+  private ver = 0;
 
   constructor(
     private readonly d: {
@@ -155,6 +157,14 @@ export class FileLists {
 
   /** The account's clock: the next number. */
   tick = (): number => ++this.clock;
+
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+
+  /** Changes on every change of any list (`useSyncExternalStore`). */
+  version = (): number => this.ver;
 
   /**
    * A read of the conversation's list: the newest list once it is in (never older than this read). `via`: the page's
@@ -174,36 +184,69 @@ export class FileLists {
       at.changes = at.changes.filter((c) => c.seq > seq);
       this.publish(conversationId);
     }
-    return this.latest(conversationId) ?? got;
+    return this.view(conversationId) ?? got;
   }
 
   /** The newest list of the conversation (undefined: none read yet). */
   latest(conversationId: string): readonly UploadedFile[] | undefined {
+    return this.view(conversationId);
+  }
+
+  /**
+   * The newest list of the conversation — or, none read here yet, `fallback` (a screen's list of its own: a composer
+   * outside an account) with what was confirmed since.
+   */
+  view(conversationId: string, fallback?: readonly UploadedFile[]): readonly UploadedFile[] | undefined {
     const at = this.held.get(conversationId);
-    if (!at?.list) return undefined;
-    let out = [...at.list];
-    for (const c of at.changes) {
+    const base = at?.list ?? fallback;
+    if (!base) return undefined;
+    let out = base.filter((f) => this.stands(f));
+    for (const c of at?.changes ?? []) {
       if ("saved" in c) {
-        if (!out.some((f) => f.id === c.saved.id)) out.push(c.saved);
-      } else if ("removed" in c) out = out.filter((f) => f.id !== c.removed);
-      else
+        const i = out.findIndex((f) => f.id === c.saved.id);
+        if (i < 0) out.push(c.saved);
+        else if (c.saved.messageId !== null && out[i]!.messageId === null)
+          out[i] = { ...out[i]!, messageId: c.saved.messageId };
+      } else
         out = out.map((f) =>
           c.sent.has(f.id) && f.messageId === null ? { ...f, messageId: c.messageId } : f,
         );
     }
-    return out;
+    return out.filter((f) => this.stands(f));
   }
 
-  /** Stored (an upload's answer, a zip's entries, a big file's finish). */
+  /**
+   * A file as the newest list of its conversation has it (its name, whether it is sent) — undefined once removed or
+   * its upload cancelled. `fallback`: as for `view`.
+   */
+  now(file: UploadedFile, fallback?: readonly UploadedFile[]): UploadedFile | undefined {
+    if (!this.stands(file)) return undefined;
+    const row = this.view(file.conversationId, fallback)?.find((f) => f.id === file.id);
+    if (!row) return file;
+    return row.messageId === null && file.messageId !== null ? { ...row, messageId: file.messageId } : row;
+  }
+
+  /** Stored (an upload's answer, a zip's entries, a big file's finish) — never one removed or cancelled since. */
   saved(files: readonly UploadedFile[]): void {
-    for (const f of files) this.at(f.conversationId).changes.push({ seq: this.tick(), saved: f });
+    const kept = files.filter((f) => this.stands(f));
+    for (const f of kept) this.at(f.conversationId).changes.push({ seq: this.tick(), saved: f });
+    for (const c of new Set(kept.map((f) => f.conversationId))) this.publish(c);
+  }
+
+  /** Removed: no longer there, for good. */
+  removed(files: readonly { id: string; conversationId: string }[]): void {
+    for (const f of files) this.gone.add(f.id);
     for (const c of new Set(files.map((f) => f.conversationId))) this.publish(c);
   }
 
-  /** Cancelled or removed: no longer there. */
-  removed(files: readonly { id: string; conversationId: string }[]): void {
-    for (const f of files) this.at(f.conversationId).changes.push({ seq: this.tick(), removed: f.id });
-    for (const c of new Set(files.map((f) => f.conversationId))) this.publish(c);
+  /** An upload cancelled on the server: none of its files is there, for good (its late answer never taken). */
+  cancel(uploadId: string): void {
+    this.cancelledIds.add(uploadId);
+    for (const c of this.held.keys()) this.publish(c);
+  }
+
+  isCancelled(uploadId: string): boolean {
+    return this.cancelledIds.has(uploadId);
   }
 
   /** A message took these files (a send's answer, a 🔬 question's): sent. */
@@ -215,6 +258,14 @@ export class FileLists {
 
   clear(): void {
     this.held.clear();
+    this.gone.clear();
+    this.cancelledIds.clear();
+    this.ver++;
+  }
+
+  private stands(f: UploadedFile): boolean {
+    const u = uploadOf(f.uploadId);
+    return !this.gone.has(f.id) && (u === undefined || !this.cancelledIds.has(u));
   }
 
   private at(conversationId: string) {
@@ -224,8 +275,10 @@ export class FileLists {
   }
 
   private publish(conversationId: string): void {
-    const list = this.latest(conversationId);
+    this.ver++;
+    const list = this.view(conversationId);
     if (list) this.d.write?.(conversationId, list);
+    for (const fn of [...this.listeners]) fn();
   }
 }
 
@@ -262,8 +315,6 @@ export class BigUploads {
    * account's clock when their conversation is known; out once stored, failed or cancelled.
    */
   private readonly work = new Map<string, { conversationId: string; seq: number }>();
-  /** Uploads cancelled on the server (#376 U3): their late answers are never taken, whichever screen they reach. */
-  private readonly cancelledIds = new Set<string>();
   private chat: ChatSlot | undefined;
 
   constructor(
@@ -389,10 +440,20 @@ export class BigUploads {
     this.changed();
   }
 
-  /** An upload of a composer whose conversation is known: under way there until stored, failed or cancelled. */
+  /**
+   * An upload whose conversation is known — from the pick, when it is (#376 U3 ⑬): under way there until stored,
+   * failed or cancelled, in the order picked (another conversation after all — its own made anew — keeps its turn).
+   */
   enlist(uploadId: string, conversationId: string): void {
-    if (this.closed || this.work.has(uploadId)) return;
-    this.work.set(uploadId, { conversationId, seq: this.lists.tick() });
+    if (this.closed) return;
+    const w = this.work.get(uploadId);
+    if (w) w.conversationId = conversationId;
+    else this.work.set(uploadId, { conversationId, seq: this.lists.tick() });
+  }
+
+  /** Its turn among what is under way (undefined: not under way in a known conversation). */
+  order(uploadId: string): number | undefined {
+    return this.work.get(uploadId)?.seq;
   }
 
   delist(uploadId: string): void {
@@ -407,19 +468,6 @@ export class BigUploads {
         w.conversationId === conversationId && u !== me && (mine === undefined || w.seq < mine) ? [u] : [],
       ),
     );
-  }
-
-  /** Its cancel done on the server: out of what is under way, its files out of their lists, its answers never taken. */
-  cancelled(uploadId: string | undefined, files: readonly { id: string; conversationId: string }[]): void {
-    if (uploadId !== undefined) {
-      this.cancelledIds.add(uploadId);
-      this.delist(uploadId);
-    }
-    if (files.length) this.lists.removed(files);
-  }
-
-  isCancelled(uploadId: string): boolean {
-    return this.cancelledIds.has(uploadId);
   }
 
   /** The new chat's slot (#376 U3): the one held — or a new one when none is. */
@@ -471,7 +519,6 @@ export class BigUploads {
     }
     this.jobs.clear();
     this.work.clear();
-    this.cancelledIds.clear();
     this.lists.clear();
     this.wake?.();
     this.deps.window?.removeEventListener("online", this.onOnline);
