@@ -297,6 +297,8 @@ export const HTML_PENDING: readonly (readonly [string, number])[] = [
   [`<p><b title="${LONG}"><a href="${G}">x</p><p>y</p><p>z</p>`, 3],
   [`<b title="${LONG}"><p><a href="${G}">x</b>y</p>`, 2],
   [`<a href="${G}" title="${LONG}">${"<div>x</a>".repeat(4)}`, 2],
+  // U6 (found against Chromium): text the parser moves before a table joins the text there.
+  ["<table>https://www.google.com/ma<tr><td>y</td></tr>ps</table>", 1],
 ];
 
 /** Markdown rows the check does not count as the renderer's page does yet: [Markdown, the page's count]. */
@@ -399,6 +401,13 @@ export const HTML_LINKS: readonly (readonly [string, number])[] = [
   [`<select><input><a href="${G}">x</a></select>`, 1],
   [`<select><textarea><a href="${G}">x</a></textarea></select>`, 1],
   [`<select><b><a href="${G}">x</b></a></select><a href="${G}">y</a>`, 2],
+  // #362 U6: a select in a select, a select in a template and in a table in a select, the adoption agency with a
+  // nested link, attributes the parser merges into html and body.
+  [`<select><select><a href="${G}">x</a></select><a href="${G}">x</a>`, 2],
+  [`<template><select><a href="${G}">x</a><option><a href="${G}">x</a></template><a href="${G}">x</a>`, 3],
+  [`<select><table><a href="${G}">x</a><select><a href="${G}">x</a></table></select>`, 2],
+  [`<a href="${G}"><b><a href="${G}">y</a>`, 2],
+  [`<html foo="${G}"><body src="${G}"><html href="${G}"><body cite="${G}">`, 3],
   [`<b title="${"x".repeat(2048)}">${"<div>".repeat(8)}<a href="${G}">x</a>${"</b>".repeat(8)}`, 1],
   [
     `<b ${Array.from({ length: 16 }, (_, i) => `data-${"p".repeat(200)}${i}="v"`).join(" ")}><div><a href="${G}">x</b></div>`,
@@ -437,6 +446,13 @@ export const HTML_TEXT: readonly (readonly [string, number])[] = [
   [`<tİtle>${G}</tİtle><a href="${G}">y</a>`, 2],
   [`<math><mtext><![CDATA[${G}]]></mtext></math>`, 1],
   [`<svg><foreignObject><![CDATA[${G} x]]></foreignObject></svg>`, 1],
+  // #362 U6: CDATA at each kind of integration point; an end tag select closes what it holds (Chromium), so the text
+  // after it is another node.
+  [`<svg><desc><![CDATA[${G}]]></desc></svg>`, 1],
+  [`<math><annotation-xml encoding="text/html"><![CDATA[${G}]]></annotation-xml></math>`, 1],
+  [`<math><mi><![CDATA[${G}]]></mi></math>`, 1],
+  [`<p>${G}<!-- ${G} --><![CDATA[${G}]]>`, 3],
+  ["<select><div>https://www.google.com/ma</select>ps", 0],
 ];
 
 /**
