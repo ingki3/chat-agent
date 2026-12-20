@@ -1529,3 +1529,34 @@ describe("U3 review 2 — a mixed pick counted in the order picked", () => {
       }
     });
 });
+describe("U3 review 2 — a send carries files of the composer's conversation only", () => {
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+  it("U3r2 P2-4 chips handed back with a file of another conversation (beside one of its own): a send carries its own only", async () => {
+    const s = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(s);
+    listed = [];
+    shown = "B";
+    try {
+      await open(b);
+      const mine = stored("f-b", "u-b");
+      const other = { ...stored("f-c", "u-c"), conversationId: "C" };
+      now.restore(
+        [mine, other].map((file, i): Attachment => ({
+          key: `back${i}`,
+          name: file.name,
+          bytes: 1,
+          status: "done",
+          file,
+        })),
+      );
+      await settle();
+      expect([now.items.length, now.ready]).toEqual([2, ["f-b"]]);
+    } finally {
+      b.close();
+    }
+  });
+});
