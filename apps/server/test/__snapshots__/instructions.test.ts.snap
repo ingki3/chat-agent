@@ -3,7 +3,7 @@
 exports[`assembly > snapshot: adult × normal × finance tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -104,7 +104,7 @@ exports[`assembly > snapshot: adult × normal × finance tools 1`] = `
 exports[`assembly > snapshot: adult × normal × none tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -189,7 +189,7 @@ exports[`assembly > snapshot: adult × normal × none tools 1`] = `
 exports[`assembly > snapshot: adult × normal × plain tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -274,7 +274,7 @@ exports[`assembly > snapshot: adult × normal × plain tools 1`] = `
 exports[`assembly > snapshot: adult × research × finance tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -383,7 +383,7 @@ exports[`assembly > snapshot: adult × research × finance tools 1`] = `
 exports[`assembly > snapshot: adult × research × none tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -476,7 +476,7 @@ exports[`assembly > snapshot: adult × research × none tools 1`] = `
 exports[`assembly > snapshot: adult × research × plain tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -569,7 +569,7 @@ exports[`assembly > snapshot: adult × research × plain tools 1`] = `
 exports[`assembly > snapshot: youth × normal × finance tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -690,7 +690,7 @@ exports[`assembly > snapshot: youth × normal × finance tools 1`] = `
 exports[`assembly > snapshot: youth × normal × none tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -795,7 +795,7 @@ exports[`assembly > snapshot: youth × normal × none tools 1`] = `
 exports[`assembly > snapshot: youth × normal × plain tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -900,7 +900,7 @@ exports[`assembly > snapshot: youth × normal × plain tools 1`] = `
 exports[`assembly > snapshot: youth × research × finance tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -1029,7 +1029,7 @@ exports[`assembly > snapshot: youth × research × finance tools 1`] = `
 exports[`assembly > snapshot: youth × research × none tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
@@ -1142,7 +1142,7 @@ exports[`assembly > snapshot: youth × research × none tools 1`] = `
 exports[`assembly > snapshot: youth × research × plain tools 1`] = `
 "# Agent Lee 공통 지침
 
-너는 한 가족(아빠·아내·아들)이 함께 쓰는 개인 비서 "Agent Lee"다.
+너는 한 가족의 여러 계정(관리자·어른 계정·청소년 계정)이 함께 쓰는 개인 비서 "Agent Lee"다.
 
 ## 언어
 - 사용자가 다른 언어로 묻거나 다른 언어를 요청하지 않으면 한국어로 답한다.
