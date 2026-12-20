@@ -211,32 +211,7 @@ export const SVG_ROWS: readonly (readonly [string, number])[] = [
     1,
   ],
   [`<!DOCTYPE svg [<!ATTLIST a href CDATA "&m;"><!ENTITY m "${G}">]><svg ${S}><a/></svg>`, 0],
-];
-
-/**
- * #362 design v2–v5 table (rows 8–31, 37 — part 1, U4): the rows the check counts as the page does already, put with
- * the tables below; and the rows it does not count so yet (`*_PENDING`: the page's count, pinned by the browser test
- * and the renderer here — the check gives another number before part 2's units U5–U7). Part 2 moves each row into its
- * table as the unit that fixes it lands.
- */
-
-/** HTML rows the check does not count as a browser does yet: [markup, the browser's count]. */
-export const HTML_PENDING: readonly (readonly [string, number])[] = [
-  // 8, 9: a title with U+0130 (İ) before the link — its lowercase is longer.
-  [`<title>İstanbul</title><a href="https://www.google.com/tr/../maps">지도</a>`, 1],
-  [`<title>İstanbul</title><a href="${G}">${G}</a>`, 1],
-  // 19: the parser's repairs, the limit made a row (`HTML_REPAIRS`): the browser counts each copy.
-  [`<p><a href="${G}">x</p>y`, 2],
-  [`<a href="${G}"><div>x</a>y</div>`, 2],
-  [`<b><a href="${G}">x</b>y`, 2],
-  // 30, 38: a formatting element with a long attribute, reconstructed and adopted.
-  [`<p><b title="${LONG}"><a href="${G}">x</p><p>y</p><p>z</p>`, 3],
-  [`<b title="${LONG}"><p><a href="${G}">x</b>y</p>`, 2],
-  [`<a href="${G}" title="${LONG}">${"<div>x</a>".repeat(4)}`, 2],
-];
-
-/** SVG rows the check does not read as a browser's XML parser does yet: [document, the browser's count]. */
-export const SVG_PENDING: readonly (readonly [string, number])[] = [
+  // #362 U5: rows part 1 recorded before the fix (SVG_PENDING) — read now as the browser reads them.
   // 14: an invalid character reference in the DTD — no exception.
   [`<!DOCTYPE svg [<!ENTITY e "&#x110000;">]><svg ${S}><a href="${G}"/></svg>`, 0],
   // 15: an address two entities make; a processing instruction's text.
@@ -300,6 +275,28 @@ export const SVG_PENDING: readonly (readonly [string, number])[] = [
     `<!DOCTYPE svg [<!-- <!ENTITY m "x"> --><?p <!ENTITY m "x"> ?><!ENTITY m "${G}">]><svg ${S}><text>&m;</text></svg>`,
     1,
   ],
+];
+
+/**
+ * #362 design v2–v5 table (rows 8–31, 37 — part 1, U4): the rows the check counts as the page does already, put with
+ * the tables below; and the rows it does not count so yet (`*_PENDING`: the page's count, pinned by the browser test
+ * and the renderer here — the check gives another number before part 2's units U6–U7). Part 2 moves each row into its
+ * table as the unit that fixes it lands (U5: the SVG rows, now in `SVG_ROWS`).
+ */
+
+/** HTML rows the check does not count as a browser does yet: [markup, the browser's count]. */
+export const HTML_PENDING: readonly (readonly [string, number])[] = [
+  // 8, 9: a title with U+0130 (İ) before the link — its lowercase is longer.
+  [`<title>İstanbul</title><a href="https://www.google.com/tr/../maps">지도</a>`, 1],
+  [`<title>İstanbul</title><a href="${G}">${G}</a>`, 1],
+  // 19: the parser's repairs, the limit made a row (`HTML_REPAIRS`): the browser counts each copy.
+  [`<p><a href="${G}">x</p>y`, 2],
+  [`<a href="${G}"><div>x</a>y</div>`, 2],
+  [`<b><a href="${G}">x</b>y`, 2],
+  // 30, 38: a formatting element with a long attribute, reconstructed and adopted.
+  [`<p><b title="${LONG}"><a href="${G}">x</p><p>y</p><p>z</p>`, 3],
+  [`<b title="${LONG}"><p><a href="${G}">x</b>y</p>`, 2],
+  [`<a href="${G}" title="${LONG}">${"<div>x</a>".repeat(4)}`, 2],
 ];
 
 /** Markdown rows the check does not count as the renderer's page does yet: [Markdown, the page's count]. */

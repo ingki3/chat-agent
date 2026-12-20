@@ -10,7 +10,6 @@ import {
   MARKDOWN_TEXT,
   markdownDocuments,
   G,
-  SVG_PENDING,
   SVG_ROWS,
 } from "./fixtures/map-link-inputs.js";
 import { expectLinear } from "./helpers/linear.js";
@@ -21,6 +20,7 @@ import {
   countMapLinks,
   MAP_LINK_HOSTS,
 } from "../src/public-links/check.js";
+import { EXPANSION } from "../src/public-links/svg-links.js";
 
 /**
  * #362 Q4 B (C11): the public link's pre-check also warns about where something is — Korean addresses, coordinate pairs
@@ -138,6 +138,24 @@ describe("an SVG version: read as XML, as it is served (#362 round 5)", () => {
   });
 });
 
+describe("an SVG's DTD as Chromium's XML parser reads it (#362 U5)", () => {
+  // Row 14: an invalid character reference in an SVG's DTD — counted, never an exception (the check answers 200).
+  it("an SVG whose DTD holds an invalid character reference is read without an exception", () => {
+    const svg = `<!DOCTYPE svg [<!ENTITY e "&#x110000;">]><svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"/></svg>`;
+    expect(() => checkVersion({ version: 1, title: "t", kind: "svg", content: svg })).not.toThrow();
+    expect(countMapLinks(svg, "svg")).toBe(0);
+  });
+
+  it("the entities' characters are metered: past the meter the count is the one before it", () => {
+    // One long entity used again and again: the browser expands it at each reference (no limit of its own there).
+    const long = `${G}/${"x".repeat(60_000)}`;
+    const svg = `<!DOCTYPE svg [<!ENTITY f "${long}">]><svg xmlns="http://www.w3.org/2000/svg">${'<a href="&f;"/>'.repeat(2_000)}</svg>`;
+    const before = Math.floor(EXPANSION(svg.length) / long.length);
+    expect(countMapLinks(svg, "svg")).toBe(before);
+    expect(before).toBeLessThan(2_000);
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
@@ -196,9 +214,24 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     defaultHrefShared: (size) =>
       `<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${"x".repeat(size / 2)}">]><svg>${fill("<a/>", size / 2)}</svg>`,
   };
+  // #362 U5: an SVG's own — nested elements and their text, entities used again and again in a text and in an
+  // attribute (the meter), parameter entities in a value, many namespace defaults on many elements.
+  const own: Partial<Record<"markdown" | "html" | "svg" | "text", typeof families>> = {
+    svg: {
+      nestedElements: (size) => `<svg xmlns="http://www.w3.org/2000/svg">${fill("<g>x", size)}`,
+      entityText: (size) =>
+        `<!DOCTYPE svg [<!ENTITY f "${G}/${"x".repeat(size / 2)}">]><svg xmlns="http://www.w3.org/2000/svg">${fill("<text>&f;</text>", size / 2)}</svg>`,
+      entityAttribute: (size) =>
+        `<!DOCTYPE svg [<!ENTITY f "${G}/${"x".repeat(size / 2)}">]><svg xmlns="http://www.w3.org/2000/svg">${fill('<a href="&f;"/>', size / 2)}</svg>`,
+      parameterValues: (size) =>
+        `<!DOCTYPE svg [<!ENTITY % p "${"x".repeat(size / 2)}"><!ENTITY f "${fill("%p;", size / 2)}">]><svg xmlns="http://www.w3.org/2000/svg"><text>&f;</text></svg>`,
+      namespaceDefaults: (size) =>
+        `<!DOCTYPE svg [<!ATTLIST a ${Array.from({ length: size / 64 }, (_, i) => `xmlns:p${i} CDATA 'u' p${i}:y CDATA 'v'`).join(" ")}>]><svg xmlns="http://www.w3.org/2000/svg">${fill("<a/>", size / 2)}</svg>`,
+    },
+  };
   for (const kind of ["markdown", "html", "svg", "text"] as const)
     it(`${kind}: every family grows in proportion to the size`, { timeout: 60_000 }, () => {
-      for (const [name, make] of Object.entries(families))
+      for (const [name, make] of Object.entries({ ...families, ...own[kind] }))
         expectLinear(
           make,
           (content) => checkVersion({ version: 1, title: "t", kind, content }),
@@ -345,9 +378,6 @@ describe("not yet as the page counts (#362 part 1: recorded before the fix)", ()
   it.fails.each(HTML_PENDING)("HTML %s → %d", (html, n) => {
     expect(countMapLinks(html, "html")).toBe(n);
   });
-  it.fails.each(SVG_PENDING)("SVG %s → %d", (svg, n) => {
-    expect(countMapLinks(svg, "svg")).toBe(n);
-  });
   it.fails.each(MARKDOWN_PENDING)("Markdown %s → %d", (markdown, n) => {
     expect(countMapLinks(markdown, "markdown")).toBe(n);
   });
@@ -363,7 +393,6 @@ describe("not yet as the page counts (#362 part 1: recorded before the fix)", ()
   const fill = (unit: string, size: number) => unit.repeat(Math.max(1, Math.floor(size / unit.length)));
   const QUADRATIC: [string, "html" | "svg" | "markdown", (size: number) => string, number][] = [
     ["nestedElements", "html", (size) => fill("<span>x", size), 128 * KB],
-    ["nestedElements", "svg", (size) => fill("<span>x", size), 256 * KB],
     ["reconstructions", "html", (size) => fill("<b><i><u><s>x<p>", size), 128 * KB],
     ["nestedBracketsText", "markdown", (size) => "[".repeat(size / 2) + G + "]".repeat(size / 2), 64 * KB],
   ];
@@ -377,12 +406,6 @@ describe("not yet as the page counts (#362 part 1: recorded before the fix)", ()
     const a = time(make(large / 8));
     const b = time(make(large));
     expect(b / Math.max(a, 10)).toBeLessThan(20);
-  });
-
-  // Row 14: an invalid character reference in an SVG's DTD — counted, never an exception (the check answers 200).
-  it.fails("an SVG whose DTD holds an invalid character reference is read without an exception", () => {
-    const svg = `<!DOCTYPE svg [<!ENTITY e "&#x110000;">]><svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"/></svg>`;
-    expect(() => checkVersion({ version: 1, title: "t", kind: "svg", content: svg })).not.toThrow();
   });
 });
 
