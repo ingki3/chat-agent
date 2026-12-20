@@ -19,8 +19,10 @@ import {
   BIG_TIMING,
   BigUploads,
   BigUploadsContext,
+  FileLists,
   isBreak,
   progressOf,
+  saferName,
   type BigDeps,
 } from "../src/chat/big-upload.js";
 import { FakeWindow, stage } from "./helpers/fake-page.js";
@@ -1558,5 +1560,51 @@ describe("U3 review 2 — a send carries files of the composer's conversation on
     } finally {
       b.close();
     }
+  });
+});
+
+describe("U3r4 — one name rule for a file, whichever name comes first (#376 U3 review 4)", () => {
+  // Plain made-up names: the server's mask `[숨김]` stands where a secret was.
+  const raw = "보고서-원래.m4a";
+  const masked = "보고서-[숨김].m4a";
+  const f = (name: string) => row({ uploadId: "u1", id: "F1", conversationId: "C", name });
+  const lists = () => new FileLists({ read: async () => [] });
+
+  it("the more masked of two names is shown, in either order; as masked yet not the same — neither", () => {
+    expect([saferName(raw, masked), saferName(masked, raw), saferName(raw, raw)]).toEqual([
+      masked,
+      masked,
+      raw,
+    ]);
+    expect(saferName("가-[숨김]-1.m4a", "가-[숨김]-2.m4a")).toBeUndefined();
+  });
+
+  it("an answer masked further than the list that named the file (a finish asked again): its name, at once", async () => {
+    const l = lists();
+    await l.read("C", undefined, async () => [f(raw)]);
+    l.saved([f(masked)]);
+    expect([l.nameOf("F1"), l.latest("C")!.map((x) => x.name)]).toEqual([masked, [masked]]);
+    // A message that still names it the old way: the account's (masked) name.
+    expect(l.nameWith("F1", raw)).toBe(masked);
+    // A list read after it that names it less masked: never back to a name a secret was masked out of.
+    await l.read("C", undefined, async () => [f(raw)]);
+    expect(l.nameOf("F1")).toBe(masked);
+  });
+
+  it("two names as masked, not the same, from an answer and a list: none shown until a list read after both", async () => {
+    const l = lists();
+    await l.read("C", undefined, async () => [f("가-[숨김]-1.m4a")]);
+    l.saved([f("가-[숨김]-2.m4a")]);
+    expect([l.nameOf("F1"), l.nameWith("F1", "가-[숨김]-1.m4a"), l.latest("C")!.map((x) => x.name)]).toEqual([
+      undefined,
+      undefined,
+      ["M4A 파일"],
+    ]);
+    await l.read("C", undefined, async () => [f("가-[숨김]-2.m4a")]);
+    expect(l.nameOf("F1")).toBe("가-[숨김]-2.m4a");
+  });
+
+  it("a message's file the account never had: the message's own name", () => {
+    expect(lists().nameWith("F9", raw)).toBe(raw);
   });
 });
