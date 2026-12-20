@@ -277,6 +277,8 @@ export const SVG_ROWS: readonly (readonly [string, number])[] = [
     `<!DOCTYPE svg [<!-- <!ENTITY m "x"> --><?p <!ENTITY m "x"> ?><!ENTITY m "${G}">]><svg ${S}><text>&m;</text></svg>`,
     1,
   ],
+  // #362 U9 (a guard the final reversal did not catch): a text in an `a` without an address is no link's own.
+  [`<svg ${S}><a href="${G}"><a><text>${G}</text></a></a></svg>`, 2],
 ];
 
 /**
@@ -461,6 +463,10 @@ export const HTML_TEXT: readonly (readonly [string, number])[] = [
   // table joins the text there.
   [`<title>İstanbul</title><a href="${G}">${G}</a>`, 1],
   ["<table>https://www.google.com/ma<tr><td>y</td></tr>ps</table>", 1],
+  // #362 U9 (guards the final reversal did not catch): a text in an `a` without an address is no link's own, even
+  // inside an `a` with one; a `noscript` is text (scripting on), so a link written in it is text there.
+  [`<a href="${G}"><svg><a><text>${G}</text></a></svg></a>`, 2],
+  [`<noscript><a href="${G}">${G}</a></noscript>`, 2],
 ];
 
 /**
