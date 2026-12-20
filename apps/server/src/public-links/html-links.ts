@@ -29,7 +29,13 @@ export type HtmlSink = {
 };
 
 /** How a page was read: whether the meter stopped it, the work counted, and its `a` elements made and reached. */
-export type HtmlRead = { capped: boolean; work: number; anchors: { made: number; reached: number } };
+export type HtmlRead = {
+  capped: boolean;
+  work: number;
+  /** The tokens whose handling ran (a stop comes before the next one's). */
+  tokens: number;
+  anchors: { made: number; reached: number };
+};
 
 /** The attributes a page's addresses are in (an element's link or the resource it loads). */
 export const URL_ATTRIBUTES: ReadonlySet<string> = new Set([
@@ -236,6 +242,8 @@ const BODY_RULES: ReadonlySet<InsertionMode> = new Set([
 class ChromiumParser extends Parser<Map5> {
   /** Token handlers running: the meter is looked at only when none is (between two tokens). */
   private depth = 0;
+  /** The tokens whose handling began. */
+  tokens = 0;
   constructor(
     options: ParserOptions<Map5>,
     private readonly meter: Meter,
@@ -283,7 +291,10 @@ class ChromiumParser extends Parser<Map5> {
 
   /** Runs one token's handling; before a token the parser begins (not one it hands itself again), the meter. */
   private token(run: () => void) {
-    if (this.depth === 0 && this.meter.over) throw STOP;
+    if (this.depth === 0) {
+      if (this.meter.over) throw STOP;
+      this.tokens++;
+    }
     this.depth++;
     try {
       run();
@@ -387,7 +398,12 @@ export function readHtml(markup: string, sink: HtmlSink, limit = HTML_WORK_LIMIT
     if (e !== STOP) throw e;
     capped = true;
   }
-  return { capped, work: meter.work, anchors: { made: made.anchors, reached: walk(parser.document, sink) } };
+  return {
+    capped,
+    work: meter.work,
+    tokens: parser.tokens,
+    anchors: { made: made.anchors, reached: walk(parser.document, sink) },
+  };
 }
 
 /** An element's URL attributes' values and its `href`, kept by its attribute list (the copies the parser makes share it). */

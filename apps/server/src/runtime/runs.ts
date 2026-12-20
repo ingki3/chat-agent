@@ -6,7 +6,6 @@ import {
   MEMORY_TRIMMED_CODE,
   MEMORY_TRIMMED_TEXT,
   placeTablePart,
-  REDACTED,
   redactSecrets,
   SEND_TAG_PREFIX,
   utf8Bytes,
@@ -17,6 +16,7 @@ import {
   StreamEvent,
   TableData,
   type MessagePart,
+  INTERNAL_PART_TYPES,
   publicParts,
   type PublicPart,
   type Run,
@@ -1300,19 +1300,21 @@ export class RunManager {
       }),
       ...(status ? { status } : {}),
     });
+    // Each part's public index — the one it was streamed with, and (storage never adds nor takes away a public part,
+    // `storedParts`) the one the stored message has it at: one index for every reader (review round 7).
     const publicAt: number[] = [];
     let n = 0;
-    for (const p of parts) publicAt.push(p.type === "reasoning" ? -1 : n++);
+    for (const p of parts) publicAt.push(INTERNAL_PART_TYPES.has(p.type) ? -1 : n++);
     const events = new Set<number>(live.placeEvents);
     for (const k of added) events.add(publicAt[k]!);
     const fin = placesStored(start, shell, { events, scan: live.placeScan });
     if (fin.capped) logEvent(this.opts.log, "warn", "places.judge_capped", { runId: row.id });
     if (!fin.ok) return false;
+    const shown = publicParts(fin.value);
     this.conversations.writeStoredParts(row.assistantMessageId, fin.value, live.placeScan.stored);
     const changed: number[] = [];
     for (const k of [...live.placeSlots].sort((x, y) => x - y)) {
-      const next = fin.value[k]!;
-      const part: PublicPart = next.type === "reasoning" ? { type: "text", text: REDACTED } : next;
+      const part = shown[publicAt[k]!]!;
       if (part.type === "text") standalone.add(part);
       parts[k] = part;
       const json = JSON.stringify(part);

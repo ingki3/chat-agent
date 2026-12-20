@@ -1,4 +1,11 @@
-import { ComposeTimeline, FileLocator, MessagePart, ResearchPlan, StreamEvent } from "@agentlee/shared";
+import {
+  ComposeTimeline,
+  FileLocator,
+  INTERNAL_PART_TYPES,
+  MessagePart,
+  ResearchPlan,
+  StreamEvent,
+} from "@agentlee/shared";
 import { z } from "zod";
 import { maskTexts } from "../meetings/redact.js";
 import {
@@ -834,6 +841,10 @@ export function toolResultFinal(
  * its schema (`keptStructure` with `PART_SPEC`) replaced by a `[숨김]` text part, then their JSON text checked whole — with `cache` only from just
  * before where it grew. A value there: masked field by field, a part it still touches replaced the same way
  * (`scrubArrayForJson`). `{ ok: false }`: not even that is clean.
+ *
+ * An internal part (reasoning, never sent) is never replaced by that public part: one that cannot be kept is left out
+ * (#362 review round 7). So storage never adds nor takes away a public part, and each public part's index — the one
+ * the answer was streamed with — is the stored message's: one public index for every reader.
  */
 export function storedParts(
   parts: MessagePart[],
@@ -865,27 +876,52 @@ export function storedParts(
 export function storedValues(
   parts: MessagePart[],
   opts: { cache?: PartsScrubCache; registry?: KnownSecrets } = {},
-): MessagePart[] {
+): (MessagePart | undefined)[] {
   const registry = opts.registry ?? knownSecrets;
   const masked = scrubParts(parts, { registry, keys: false, ...(opts.cache ? { cache: opts.cache } : {}) });
   return masked === parts
     ? parts
-    : masked.map((p, k) => (p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : replacementPart()));
+    : masked.map((p, k) =>
+        p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : partReplaced(parts[k]),
+      );
 }
 
-/** One pass of `storedParts`: `storedValues`, then their JSON text checked whole (B) — a place list replaced first. */
+/** Whether a part is internal (never sent: `publicParts` leaves it out). */
+const isInternal = (p: unknown): boolean =>
+  !!p && typeof p === "object" && INTERNAL_PART_TYPES.has((p as MessagePart).type);
+
+/**
+ * What a part a value touches becomes as stored (#362 review round 7): a public part the `[숨김]` text part, in its
+ * place; an internal one nothing — left out (undefined here: `storedOnce` takes it out), never a public part.
+ */
+const partReplaced = (p: MessagePart | undefined): MessagePart | undefined =>
+  p === undefined || isInternal(p) ? undefined : replacementPart();
+
+/** The parts there are (`storedValues` and `partReplaced` leave an internal part they cannot keep undefined). */
+const present = (parts: readonly (MessagePart | undefined)[]): MessagePart[] =>
+  parts.every((p) => p !== undefined) ? (parts as MessagePart[]) : parts.filter((p) => p !== undefined);
+
+/**
+ * One pass of `storedParts`: `storedValues`, then their JSON text checked whole (B) — a place list replaced first, an
+ * internal part left out. A part left out changes what is next to what: `storedParts` checks the result again.
+ */
 function storedOnce(
   parts: MessagePart[],
   opts: { cache?: PartsScrubCache; registry: KnownSecrets },
 ): JsonCheck<MessagePart[]> {
   const { registry } = opts;
-  const kept = storedValues(parts, opts);
+  const kept = present(storedValues(parts, opts));
   const json = JSON.stringify(kept);
   const masks = opts.cache
     ? opts.cache.grownMasks("parts", json, registry, false)
     : finalHits(json, registry);
   if (!masks.length) return { ok: true, value: kept };
-  return scrubArrayForJson(kept, replacementPart, { registry, spec: PART_SPEC, first: isPlaceList });
+  const fin = scrubArrayForJson<MessagePart | undefined>(kept, partReplaced, {
+    registry,
+    spec: PART_SPEC,
+    first: isPlaceList,
+  });
+  return fin.ok ? { ok: true, value: present(fin.value) } : fin;
 }
 
 /** What a place list is (#362): the `table` part with its `map` — kept as it is or replaced whole, never in part. */

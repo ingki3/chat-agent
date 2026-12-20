@@ -106,7 +106,10 @@ function maskedList(p: MessagePart, registry: KnownSecrets): MessagePart {
   return isPlaceList(masked) ? linksOf(masked) : replacementPart();
 }
 
-/** A unit's text and the span `[start, end)` each element of `items` has in it: `head` + the array + `tail`. */
+/**
+ * A unit's text and the span `[start, end)` each element of `items` has in it: `head` + the array + `tail`. An
+ * undefined element is not in it (an internal part storage leaves out, `storedValues`): an empty span where it was.
+ */
 function arrayUnit(
   items: readonly unknown[],
   head = "",
@@ -114,8 +117,14 @@ function arrayUnit(
 ): { text: string; spans: [number, number][] } {
   let text = `${head}[`;
   const spans: [number, number][] = [];
-  items.forEach((x, k) => {
-    if (k) text += ",";
+  let first = true;
+  items.forEach((x) => {
+    if (x === undefined) {
+      spans.push([text.length, text.length]);
+      return;
+    }
+    if (!first) text += ",";
+    first = false;
     const json = JSON.stringify(x) ?? "null";
     spans.push([text.length, text.length + json.length]);
     text += json;

@@ -11,10 +11,13 @@ import { createRequire } from "node:module";
  * work through five of KaTeX's own methods, wrapped once on its prototype and passing straight through unless a check is
  * running (`active`, set only for the check's own synchronous calls — the renderer's calls are never metered or
  * changed):
- * - `_getExpansion` / `consumeArgs`: the expansion a macro is about to paste is kept (a slot of one: emptied when
- *   `_getExpansion` begins, set when it returns, so a function macro's own `consumeArgs` is not charged), and when its
- *   arguments are taken its pasting is charged before it happens — the copy, and each `splice` as KaTeX does them, from
- *   the last token back (`##` and `#n` alike, `substitutionCost`);
+ * - `_getExpansion` / `consumeArgs`: the expansion a macro is about to paste is kept (a slot of one, set when
+ *   `_getExpansion` returns one with arguments), and when its arguments are taken its pasting is charged before it
+ *   happens — the copy, and each `splice` as KaTeX does them, from the last token back (`##` and `#n` alike,
+ *   `substitutionCost`) — and the slot emptied. In 0.16.47 `expandOnce` is the one caller of `_getExpansion`, and it
+ *   calls `consumeArgs` right after (nothing in between but its expansion count, whose error ends the call — and each
+ *   call starts with the slot empty): so the slot is empty whenever `_getExpansion` begins, and a function macro's own
+ *   `consumeArgs`, inside its `_getExpansion`, is not charged;
  * - `pushTokens` / `pushToken`: every token put back to be read (an expansion's growth);
  * - `expandNextToken`: every token the parser reads, and in text mode its ligature characters (`-`, `'`, `` ` ``):
  *   joining them costs at most as many `splice`s as there are such characters, each over at most the text's tokens.
@@ -93,7 +96,6 @@ const katex = ((): Katex | undefined => {
   p._getExpansion = function (name) {
     if (!active) return _getExpansion.call(this, name);
     const meter = active;
-    meter.pending = null;
     const expansion = _getExpansion.call(this, name);
     const e = expansion as Partial<Expansion> | undefined;
     meter.pending = e && Array.isArray(e.tokens) && (e.numArgs ?? 0) > 0 ? (e as Expansion) : null;
@@ -167,6 +169,19 @@ const ESCAPED: Record<string, string> = {
   "&#x27;": "'",
 };
 const CONSOLE = ["log", "error", "warn", "info", "debug", "trace", "dir"] as const;
+
+/**
+ * What the renderer hands KaTeX for an inline math (#362 review round 7, micromark-extension-math's `mathText`): its
+ * text between the dollar runs as written — its line ends kept (KaTeX ends a `%` comment there) — less one space or line
+ * end at each end when both ends are one and something else is between (its padding). A math block's text is its
+ * lines with their line ends, the last one's dropped.
+ */
+export function inlineMathSource(between: string): string {
+  const pad = (c: string | undefined) => c === " " || c === "\n";
+  return between.length > 2 && pad(between[0]) && pad(between.at(-1)) && /[^ \n]/.test(between)
+    ? between.slice(1, -1)
+    : between;
+}
 
 /**
  * The text nodes of one math on the page (its MathML's texts, its annotation — the source — among them), counted on

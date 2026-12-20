@@ -1,6 +1,6 @@
 import { isVisualLang, parseVisualBlock, UNCLOSED_REASON, visualFailText } from "@agentlee/shared";
 import { visualBlockHtml } from "../artifacts/visual.js";
-import { MathCapped, MathMeter, mathTexts } from "./math-texts.js";
+import { inlineMathSource, MathCapped, MathMeter, mathTexts } from "./math-texts.js";
 import { decodeMarkdownReferences } from "./references.js";
 
 /**
@@ -49,6 +49,93 @@ const normalize = (label: string) =>
     .replace(/^ | $/g, "")
     .toLowerCase()
     .toUpperCase();
+
+/**
+ * The labels a document defines, looked up as the renderer looks them up (#362 review round 7): micromark matches a
+ * link's or a picture's text against the definitions whatever its length (only a full reference's own `[label]` holds
+ * at most 999 characters). Each inline content is folded once as `normalize` folds a label (`folded`: white-space runs
+ * one space, each character case-folded — per character is the same as per label: JavaScript's case mapping has one
+ * context, the final sigma, which the upper case undoes) with where each of its places is in it and its prefix hashes.
+ * A label is then looked up in constant time (its folded length and hash; the text compared only when they match a
+ * definition's) — never folded again for each bracket around it, so nested brackets stay linear.
+ */
+const MOD = 2_147_483_647;
+/** `a · b` modulo `MOD` (a < MOD, b < 2³¹) in exact double arithmetic. */
+const mulMod = (a: number, b: number) => (((a * (b >>> 16)) % MOD) * 65_536 + a * (b & 0xffff)) % MOD;
+/** The hash's base: chosen when the server starts (no text is made to collide with what it does not know). */
+const BASE = 65_537 + Math.floor(Math.random() * 900_000);
+const FOLD = new Map<number, string>();
+const fold = (cp: number) => {
+  let f = FOLD.get(cp);
+  if (f === undefined) FOLD.set(cp, (f = String.fromCodePoint(cp).toLowerCase().toUpperCase()));
+  return f;
+};
+
+class Labels {
+  /** Definitions' labels (`normalize`d) by their length, then their hash. */
+  private readonly keys = new Map<number, Map<number, string[]>>();
+  private readonly pow: number[] = [1];
+  constructor(readonly defs: ReadonlyMap<string, string>) {
+    let longest = 0;
+    for (const key of defs.keys()) {
+      let h = 0;
+      for (let k = 0; k < key.length; k++) h = (mulMod(h, BASE) + key.charCodeAt(k)) % MOD;
+      let byHash = this.keys.get(key.length);
+      if (!byHash) this.keys.set(key.length, (byHash = new Map()));
+      const same = byHash.get(h);
+      if (same) same.push(key);
+      else byHash.set(h, [key]);
+      longest = Math.max(longest, key.length);
+    }
+    for (let k = 1; k <= longest; k++) this.pow.push(mulMod(this.pow[k - 1]!, BASE));
+  }
+
+  /** An inline content `s` folded (above): a lookup of the label between two of its places. */
+  in(s: string): (from: number, to: number) => string | undefined {
+    if (!this.defs.size) return () => undefined;
+    const n = s.length;
+    const at = new Int32Array(n + 1);
+    const pieces: string[] = [];
+    let len = 0;
+    for (let i = 0; i < n;) {
+      at[i] = len;
+      const c = s.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) {
+        const p = s.charCodeAt(i - 1);
+        if (i === 0 || !(p === 32 || p === 9 || p === 10 || p === 13)) {
+          pieces.push(" ");
+          len++;
+        }
+        i++;
+        continue;
+      }
+      const cp = s.codePointAt(i)!;
+      const f = fold(cp);
+      pieces.push(f);
+      len += f.length;
+      if (cp > 0xffff) at[i + 1] = len;
+      i += cp > 0xffff ? 2 : 1;
+    }
+    at[n] = len;
+    const text = pieces.join("");
+    const hash = new Float64Array(len + 1);
+    for (let k = 0; k < len; k++) hash[k + 1] = (mulMod(hash[k]!, BASE) + text.charCodeAt(k)) % MOD;
+    // `from` follows a `[` and `to` is a `]`: a white-space run at either end is the label's, whole.
+    return (from, to) => {
+      let x = at[from]!;
+      let y = at[to]!;
+      if (x < y && text.charCodeAt(x) === 32) x++;
+      if (x < y && text.charCodeAt(y - 1) === 32) y--;
+      const byHash = this.keys.get(y - x);
+      if (!byHash) return undefined;
+      const h = (hash[y]! - mulMod(hash[x]!, this.pow[y - x]!) + MOD) % MOD;
+      const same = byHash.get(h);
+      if (!same) return undefined;
+      const label = text.slice(x, y);
+      return same.includes(label) ? this.defs.get(label) : undefined;
+    };
+  }
+}
 
 /**
  * Backslash escapes and character references read (a destination, a title, a label, text), from the left in one pass:
@@ -291,8 +378,8 @@ type Blocks = {
   body: Item[];
   /** Each footnote's blocks (its first definition), by label. */
   notes: Map<string, Item[]>;
-  /** The blocks of footnotes defined again (read for their calls only). */
-  again: Item[];
+  /** Every block in the document's order — the document's own and its footnotes' (each definition, where it is). */
+  all: Item[];
   defs: Map<string, string>;
 };
 
@@ -310,8 +397,7 @@ function blocksOf(md: string): Blocks {
     });
   const body: Item[] = [];
   const notes = new Map<string, Item[]>();
-  /** Footnotes defined again: read for their calls, never on the page. */
-  const again: Item[] = [];
+  const all: Item[] = [];
   const defs = new Map<string, string>();
   const stack: Container[] = [];
   let leaf: Leaf | undefined;
@@ -328,7 +414,10 @@ function blocksOf(md: string): Blocks {
     }
     return body;
   };
-  const emit = (item: Item) => target().push(item);
+  const emit = (item: Item) => {
+    target().push(item);
+    all.push(item);
+  };
   const open = (l: Leaf) => {
     leaf = l;
     leafDepth = stack.length;
@@ -381,8 +470,8 @@ function blocksOf(md: string): Blocks {
       if (c.kind === "quote" || c.kind === "item") slurp = false;
       if (c.kind === "item") lastList[k] = c.list;
       if (c.kind === "note") {
-        if (notes.has(c.label)) again.push(...c.items);
-        else notes.set(c.label, c.items);
+        // A footnote defined again: its calls are read (`all`), it is never on the page.
+        if (!notes.has(c.label)) notes.set(c.label, c.items);
       }
     }
     stack.length = depth;
@@ -608,7 +697,7 @@ function blocksOf(md: string): Blocks {
   }
   closeLeaf();
   closeTo(0);
-  return { body, notes, again, defs };
+  return { body, notes, all, defs };
 }
 
 const trimBlankEnd = (ls: string[]) => {
@@ -689,7 +778,7 @@ const TRAIL = "!\"')*,.:;?_~";
  */
 function inlines(
   s: string,
-  defs: ReadonlyMap<string, string>,
+  labels: Labels,
   notes: ReadonlySet<string>,
   called: Set<string>,
   out: PageSink,
@@ -698,6 +787,7 @@ function inlines(
   meter: MathMeter | undefined,
 ): void {
   const n = s.length;
+  const defined = labels.in(s);
   const esc = new Uint8Array(n);
   for (let i = 1, run = 0; i <= n; i++) {
     run = s[i - 1] === "\\" ? run + 1 : 0;
@@ -1083,8 +1173,7 @@ function inlines(
         i = j;
         continue;
       }
-      const source = s.slice(j, other).replace(/\n/g, " ");
-      toks.push({ t: "atom", s: source, math: true });
+      toks.push({ t: "atom", s: inlineMathSource(s.slice(j, other)), math: true });
       i = other;
       while (s[i] === "$") i++;
       continue;
@@ -1153,19 +1242,18 @@ function inlines(
       const o = openers.pop();
       let link: { href: string; end: number } | undefined;
       if (o?.active) {
-        const labelText = s.slice(o.at + (o.image ? 2 : 1), i);
-        // A label holds at most 999 characters (longer text is not looked up: nested brackets stay linear, U7).
-        const defined = labelText.length <= 999 && defs.size ? defs.get(normalize(labelText)) : undefined;
+        // The text as a label, of any length (round 7: as the renderer looks it up), in constant time (`Labels`).
+        const own = defined(o.at + (o.image ? 2 : 1), i);
         if (s[i + 1] === "(") {
           const r = resource(i + 1);
           if (r) link = { href: r.dest, end: r.end };
-          else if (defined !== undefined) link = { href: defined, end: i + 1 };
+          else if (own !== undefined) link = { href: own, end: i + 1 };
         } else if (s[i + 1] === "[") {
           const close = labelEnd(i + 1);
-          const ref = close > 0 ? defs.get(normalize(s.slice(i + 2, close))) : undefined;
+          const ref = close > 0 ? defined(i + 2, close) : undefined;
           if (ref !== undefined) link = { href: ref, end: close + 1 };
-          else if (defined !== undefined && s[i + 2] === "]") link = { href: defined, end: i + 3 };
-        } else if (defined !== undefined) link = { href: defined, end: i + 1 };
+          else if (own !== undefined && s[i + 2] === "]") link = { href: own, end: i + 3 };
+        } else if (own !== undefined) link = { href: own, end: i + 1 };
       }
       if (!o || !link) {
         text("]");
@@ -1441,21 +1529,25 @@ function emphasis(toks: Tok[], list: readonly number[]): [number, number][] {
  * A Markdown text's page (above), handed to `sink`. Linear: the math on the page is drawn with the renderer's KaTeX
  * under a meter (`math-texts.ts`, `limit` — a test may set another); past it the reading stops where it is, in the
  * page's order, and `capped` is true (what was handed out is the page before that point).
+ *
+ * The page's order is the renderer's (#362 review round 7): the document, then each footnote called — in the order of
+ * its first call, a call counted where it is in the document (in a footnote's definition too, where that definition
+ * is: micromark numbers the calls as it writes the document). So every block is read once without a page for its
+ * calls, in the document's order; then the page is read.
  */
 export function readMarkdown(md: string, sink: PageSink, limit?: number): { capped: boolean } {
-  const { body, notes, again, defs } = blocksOf(md);
-  const labels = new Set(notes.keys());
+  const { body, notes, all, defs } = blocksOf(md);
+  const ids = new Set(notes.keys());
+  const labels = new Labels(defs);
   const called = new Set<string>();
   const meter = new MathMeter(limit);
-  // Every block is read (a call in a footnote no one calls still puts its footnote on the page); what is on the page
-  // is handed out: the document, then each called footnote.
   const quiet: PageSink = { link: () => {}, text: () => {}, html: () => {} };
   const hrefs = new Map<string, string>();
   const sources = new Map<string, string>();
   const read = (items: Item[], to: PageSink) => {
     const drawn = to === quiet ? undefined : meter;
     for (const item of items) {
-      if (item.kind === "inline") inlines(item.text, defs, labels, called, to, hrefs, sources, drawn);
+      if (item.kind === "inline") inlines(item.text, labels, ids, called, to, hrefs, sources, drawn);
       else if (item.kind === "text") to.text(item.text, undefined);
       else if (item.kind === "lines") {
         const text = item.lines.join(slurps(item.slurp) ? "" : "\n");
@@ -1463,11 +1555,10 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
       } else to.html(item.html);
     }
   };
+  if (notes.size) read(all, quiet);
   try {
     read(body, sink);
-    read(again, quiet);
-    for (const items of notes.values()) read(items, quiet);
-    for (const [label, items] of notes) if (called.has(label)) read(items, sink);
+    for (const label of called) read(notes.get(label)!, sink);
   } catch (e) {
     if (!(e instanceof MathCapped)) throw e;
     return { capped: true };

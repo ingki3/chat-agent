@@ -19,7 +19,8 @@ import { URL_ATTRIBUTES, type HtmlSink } from "./html-links.js";
  *   them; a namespace a default declares is declared there. At most 8 URL attributes: a constant per element.
  * - Its own limit (a meter, not the browser's): the characters entities put in and the defaults applied (16 each,
  *   `DEFAULT_COST`; `EXPANSION`, in proportion to the version's size) — the browser expands an entity at each reference, which grows faster than the document. Reading
- *   stops there; `readSvg` then answers `true` (the count is the one before that point).
+ *   stops there; `readSvg` then answers `true` (the count is the one before that point — a text's characters before a
+ *   reference that passed it included, with their link; an element whose attribute it passed is not read).
  */
 export function readSvg(svg: string, sink: HtmlSink): boolean {
   // Namespaces are checked here (saxes' own checking grows faster than the nesting: not used).
@@ -99,7 +100,14 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
   });
   try {
     const end = readFront(svg, dtd, meter, parser, () => rooted);
-    if (end === "capped") capped = true;
+    if (end === "capped" || end === "cappedInText") capped = true;
+    // #362 review round 7: stopped by the meter in a text — the browser reads on (its parser has no such meter), so
+    // what the text holds so far is on the page, with the link it is in (saxes keeps it until the text ends). An XML
+    // error is the browser's own stop: that text is not on the page (above).
+    if (end === "cappedInText" && links.length) {
+      const pending = (parser as unknown as { text: string }).text;
+      if (pending) sink.text(pending, link());
+    }
     if (end === "done") parser.close();
   } catch (e) {
     if (e !== stop) throw e;
@@ -249,7 +257,8 @@ const enum St {
 /**
  * The front: reads the document as xml-rs' lexer does and writes saxes what it reads — but the DOCTYPE (read into
  * `dtd`) and the references to the DTD's entities (expanded). Answers how it ended: the document read (`done`), the
- * parser's error (`error`, saxes not closed), or the meter (`capped`).
+ * parser's error (`error`, saxes not closed), or the meter (`capped`; `cappedInText` where a text's reference passed
+ * it — the text before it is saxes' own, not yet handed out).
  */
 function readFront(
   doc: string,
@@ -257,7 +266,7 @@ function readFront(
   meter: Meter,
   parser: SaxesParser,
   started: () => boolean,
-): "done" | "error" | "capped" {
+): "done" | "error" | "capped" | "cappedInText" {
   const src = new Source(doc);
   const buf = new Uint16Array(8192);
   let n = 0;
@@ -272,7 +281,7 @@ function readFront(
   const putAll = (s: string) => {
     for (let k = 0; k < s.length; k++) put(s.charCodeAt(k));
   };
-  const end = (how: "done" | "error" | "capped") => {
+  const end = (how: "done" | "error" | "capped" | "cappedInText") => {
     flush();
     return how;
   };
@@ -377,7 +386,7 @@ function readFront(
             putAll(`&${name};`);
           } else {
             meter.left -= value.length;
-            if (meter.left < 0) return end("capped");
+            if (meter.left < 0) return end(inAttribute ? "capped" : "cappedInText");
             if (inAttribute) putAll(escapeAttribute(value));
             else if (!src.reparse(value)) return end("error");
           }
