@@ -356,8 +356,9 @@ describe("not yet as the page counts (#362 part 1: recorded before the fix)", ()
   });
 
   // Row 17 (round 6 P1): nested elements and their text, repeated formatting reconstruction, nested brackets — at
-  // head 35–58× the time for 8× the size (32 → 256 KiB). Smaller sizes here, so the recording stays short (nested
-  // brackets: 64 KiB in half the limit): part 2 puts them with the families above, at their sizes.
+  // head 35–58× the time for 8× the size (32 → 256 KiB). Recorded cheaply here (one run at each of two sizes, the
+  // shards' time budget): 8× the size in under 20× the time, as `expectLinear`'s first stage. Part 2 puts them with
+  // the families above, at their sizes.
   const KB = 1024;
   const fill = (unit: string, size: number) => unit.repeat(Math.max(1, Math.floor(size / unit.length)));
   const QUADRATIC: [string, "html" | "svg" | "markdown", (size: number) => string, number][] = [
@@ -366,20 +367,17 @@ describe("not yet as the page counts (#362 part 1: recorded before the fix)", ()
     ["reconstructions", "html", (size) => fill("<b><i><u><s>x<p>", size), 128 * KB],
     ["nestedBracketsText", "markdown", (size) => "[".repeat(size / 2) + G + "]".repeat(size / 2), 64 * KB],
   ];
-  it.fails.each(QUADRATIC)(
-    "%s (%s) grows in proportion to the size",
-    { timeout: 60_000 },
-    (name, kind, make, large) => {
-      expectLinear(
-        make,
-        (content) => checkVersion({ version: 1, title: "t", kind, content }),
-        large / 8,
-        large,
-        `${kind} ${name}`,
-        large === 64 * KB ? 750 : 1500,
-      );
-    },
-  );
+  it.fails.each(QUADRATIC)("%s (%s): 8× the size in under 20× the time", (_name, kind, make, large) => {
+    const time = (content: string) => {
+      const t0 = performance.now();
+      checkVersion({ version: 1, title: "t", kind, content });
+      return performance.now() - t0;
+    };
+    time(make(large / 16)); // warm up
+    const a = time(make(large / 8));
+    const b = time(make(large));
+    expect(b / Math.max(a, 10)).toBeLessThan(20);
+  });
 
   // Row 14: an invalid character reference in an SVG's DTD — counted, never an exception (the check answers 200).
   it.fails("an SVG whose DTD holds an invalid character reference is read without an exception", () => {
