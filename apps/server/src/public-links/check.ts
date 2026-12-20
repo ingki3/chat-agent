@@ -233,8 +233,9 @@ function writtenAs(text: string, at: number): Written {
  * Whether the address ends right where `rest` begins — what follows `/maps`, at most `PATH_MAX` characters — or the
  * segment does (`/ ? #`).
  */
-function endsHere(rest: string, w: Written): boolean {
-  const textEnd = (i: number) => i >= rest.length && rest.length < PATH_MAX;
+function endsHere(rest: string, w: Written, cut = false): boolean {
+  // The text's end ends it — not a text cut short (`textMapLinks`): what comes next there is not read.
+  const textEnd = (i: number) => !cut && i >= rest.length && rest.length < PATH_MAX;
   if (textEnd(0) || /^[/?#\s]/.test(rest)) return true;
   if (!w.bare) return rest[0] === w.closer;
   for (let i = 0; ;) {
@@ -272,16 +273,18 @@ function forEachWww(text: string, each: (span: string, end: number, at: number) 
 
 /**
  * Map addresses in a text, each occurrence: the host right after `//` (`mentionedHosts`' reading (a)) or a `www.` —
- * linear.
+ * linear. `cut` (#362 review round 8, an SVG text a meter stopped in — `HtmlSink`): the text goes on past its end on the
+ * page, so only an address whose end is read counts — one whose host or path reaches the end may go on there.
  */
-function textMapLinks(text: string): number {
+function textMapLinks(text: string, cut = false): number {
   let n = 0;
   const judge = (span: string, end: number, at: number) => {
+    if (cut && end >= text.length) return;
     const host = asHost(hostRun(span))?.toLowerCase();
     if (!host) return;
     if (MAP_LINK_HOSTS.has(host) || GOOGLE_MAPS_HOST.test(host)) n++;
     else if ((GOOGLE_HOST.test(host) || host === "goo.gl") && text.startsWith("/maps", end))
-      n += endsHere(text.slice(end + 5, end + 5 + PATH_MAX), writtenAs(text, at)) ? 1 : 0;
+      n += endsHere(text.slice(end + 5, end + 5 + PATH_MAX), writtenAs(text, at), cut) ? 1 : 0;
   };
   forEachUrlSpan(text, judge);
   forEachWww(text, judge);
@@ -348,7 +351,7 @@ export function mapLinksOf(
   };
   const page: HtmlSink = {
     attribute: (value) => (n += isMap(value) ? 1 : 0),
-    text: (t, link) => (n += link !== undefined && own(t, link) ? 0 : textMapLinks(t)),
+    text: (t, link, cut) => (n += link !== undefined && own(t, link) ? 0 : textMapLinks(t, cut)),
   };
   if (as === "html") capped = readHtml(text, page).capped;
   else if (as === "svg") capped = readSvg(text, page);

@@ -24,8 +24,11 @@ import { html, InsertionMode, Parser, type ParserOptions, type Token, type TreeA
 export type HtmlSink = {
   /** A URL attribute's value, its references read. */
   attribute: (value: string) => void;
-  /** A text node, with the `href` of the `a` it is in. */
-  text: (t: string, link: string | undefined) => void;
+  /**
+   * A text node, with the `href` of the `a` it is in. `cut` (an SVG text a meter stopped in, #362 review round 8): the
+   * node goes on past `t` on the page — an address reaching its end is not known to end there.
+   */
+  text: (t: string, link: string | undefined, cut?: boolean) => void;
 };
 
 /** How a page was read: whether the meter stopped it, the work counted, and its `a` elements made and reached. */

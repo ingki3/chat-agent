@@ -197,19 +197,26 @@ type Container =
   | { kind: "quote" }
   | { kind: "item"; indent: number; list: List; empty: boolean }
   | { kind: "note"; label: string; items: Item[] };
+/**
+ * #362 review round 8: each line's own line end (`\n`, `\r` or `\r\n`; the last line's none). The blocks are read with
+ * every line end as one (micromark's), but the renderer hands a math's text to KaTeX with its line ends as written —
+ * and KaTeX ends a `%` comment at `\n` only. A paragraph and a math block keep theirs (`ends`) for their math.
+ */
 type Leaf =
-  | { kind: "paragraph"; lines: string[]; indents: number[] }
+  | { kind: "paragraph"; lines: string[]; indents: number[]; ends: string[] }
   | { kind: "table"; cells: number }
   | { kind: "fence"; char: string; length: number; indent: number; lang: string; lines: string[] }
-  | { kind: "math"; length: number; indent: number; lines: string[] }
+  | { kind: "math"; length: number; indent: number; lines: string[]; ends: string[] }
   | { kind: "html"; end: RegExp | undefined; lines: string[] }
   | { kind: "code"; lines: string[] };
 
 /** What the page shows of one block: inline content, a text as it is, or a visual block's markup. */
 type Item =
-  | { kind: "inline"; text: string }
+  /** `ends`: where `text` has a `\n` that was another line end, that line end (`Leaf`). */
+  | { kind: "inline"; text: string; ends?: ReadonlyMap<number, string> }
   | { kind: "text"; text: string }
-  | { kind: "lines"; lines: string[]; slurp: Slurp; math?: boolean }
+  /** `ends`: a math block's line ends as written (`Leaf`). */
+  | { kind: "lines"; lines: string[]; slurp: Slurp; math?: boolean; ends?: string[] }
   | { kind: "html"; html: string };
 /**
  * Whether the renderer drops the line endings of a code, HTML or math block (micromark's `slurpAllLineEndings`, still
@@ -385,10 +392,13 @@ type Blocks = {
 
 /** A Markdown text's blocks, one pass over its lines. */
 function blocksOf(md: string): Blocks {
-  // Tabs as the columns they reach (stops of four), as the renderer counts indentation.
-  const lines = md
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
+  // Tabs as the columns they reach (stops of four), as the renderer counts indentation. Each line's own line end kept
+  // apart (`Leaf`).
+  const split = md.split(/(\r\n|\r|\n)/);
+  const ends = split.filter((_, k) => k % 2 === 1);
+  ends.push("");
+  const lines = split
+    .filter((_, k) => k % 2 === 0)
     .map((line) => {
       if (!line.includes("\t")) return line;
       let out = "";
@@ -445,9 +455,18 @@ function blocksOf(md: string): Blocks {
     leaf = undefined;
     if (!l) return;
     if (l.kind === "paragraph") {
-      const rest = definitionsOf(l.lines.join("\n"), defs);
+      const text = l.lines.join("\n");
+      const rest = definitionsOf(text, defs);
       if (rest.trim()) {
-        emit({ kind: "inline", text: rest });
+        // Where a line end of `rest` was not `\n` (its definitions taken from the start).
+        const from = text.length - rest.length;
+        const other = new Map<number, string>();
+        for (let k = 0, at = 0; k < l.lines.length - 1; k++) {
+          at += l.lines[k]!.length;
+          if (l.ends[k] !== "\n" && at >= from) other.set(at - from, l.ends[k]!);
+          at++;
+        }
+        emit({ kind: "inline", text: rest, ...(other.size ? { ends: other } : {}) });
         // After a paragraph: a tight list item's keeps dropping line endings (as its list turns out); else none.
         const top = stack[leafDepth - 1];
         slurp = !setext && top?.kind === "item" && leafDepth === stack.length ? top.list : false;
@@ -460,8 +479,8 @@ function blocksOf(md: string): Blocks {
     }
     if (l.kind === "fence") return emitFence(l, false);
     const block = l.kind === "code" ? trimBlankEnd(l.lines) : l.lines;
-    if (block.length || l.kind === "math")
-      emit({ kind: "lines", lines: block, slurp, math: l.kind === "math" });
+    if (l.kind === "math") emit({ kind: "lines", lines: block, slurp, math: true, ends: l.ends });
+    else if (block.length) emit({ kind: "lines", lines: block, slurp });
   };
   /** Containers from `depth` on are closed: a quote's or an item's end lets line endings through again. */
   const closeTo = (depth: number) => {
@@ -476,7 +495,9 @@ function blocksOf(md: string): Blocks {
     }
     stack.length = depth;
   };
-  for (const line of lines) {
+  for (let ln = 0; ln < lines.length; ln++) {
+    const line = lines[ln]!;
+    const end = ends[ln]!;
     // The open containers this line goes on in.
     let p = 0;
     let matched = 0;
@@ -508,6 +529,7 @@ function blocksOf(md: string): Blocks {
     ) {
       leaf.indents.push(spacesAt(rest));
       leaf.lines.push(rest.trimStart());
+      leaf.ends.push(end);
       blank = false;
       continue;
     }
@@ -599,8 +621,11 @@ function blocksOf(md: string): Blocks {
       const m = leaf;
       if (new RegExp(`^ {0,3}\\\${${m.length},}[ \\t]*$`).test(rest)) {
         leaf = undefined;
-        emit({ kind: "lines", lines: m.lines, slurp, math: true });
-      } else m.lines.push(rest.slice(Math.min(m.indent, spacesAt(rest))));
+        emit({ kind: "lines", lines: m.lines, slurp, math: true, ends: m.ends });
+      } else {
+        m.lines.push(rest.slice(Math.min(m.indent, spacesAt(rest))));
+        m.ends.push(end);
+      }
       continue;
     }
     if (leaf?.kind === "html") {
@@ -642,7 +667,7 @@ function blocksOf(md: string): Blocks {
     const math = mathOf(rest);
     if (math) {
       closeLeaf();
-      open({ kind: "math", length: math[2]!.length, indent: math[1]!.length, lines: [] });
+      open({ kind: "math", length: math[2]!.length, indent: math[1]!.length, lines: [], ends: [] });
       continue;
     }
     if (ATX.test(rest)) {
@@ -683,6 +708,7 @@ function blocksOf(md: string): Blocks {
       const cells = size > 0 ? delimiterCells(rest, size) : -1;
       if (cells > 0) {
         leaf.lines.pop();
+        leaf.ends.pop();
         closeLeaf();
         for (const c of cellsOf(header).slice(0, cells)) emit({ kind: "inline", text: c });
         open({ kind: "table", cells });
@@ -690,14 +716,26 @@ function blocksOf(md: string): Blocks {
       }
       leaf.indents.push(spacesAt(rest));
       leaf.lines.push(rest.trimStart());
+      leaf.ends.push(end);
       continue;
     }
     closeLeaf();
-    open({ kind: "paragraph", lines: [rest], indents: [spacesAt(rest)] });
+    open({ kind: "paragraph", lines: [rest], indents: [spacesAt(rest)], ends: [end] });
   }
   closeLeaf();
   closeTo(0);
   return { body, notes, all, defs };
+}
+
+/** `s` from `from` to `to` with each `\n` that `ends` has put back as that line end (`Leaf`). Linear in the span. */
+function asWritten(s: string, from: number, to: number, ends: ReadonlyMap<number, string>): string {
+  let out = "";
+  let k = from;
+  for (let nl = s.indexOf("\n", k); nl !== -1 && nl < to; nl = s.indexOf("\n", k)) {
+    out += s.slice(k, nl) + (ends.get(nl) ?? "\n");
+    k = nl + 1;
+  }
+  return out + s.slice(k, to);
 }
 
 const trimBlankEnd = (ls: string[]) => {
@@ -765,7 +803,12 @@ type Tok =
   | { t: "openLink"; href: string; image: boolean }
   | { t: "closeLink" };
 
-type Opener = { tok: number; at: number; image: boolean; active: boolean; delims: number };
+/**
+ * An open `[` or `![`. `made`: how many links were made before it was opened — a `[` opened before the last link is
+ * inactive (no link inside a link), one opened after it is active (#362 review round 8: the bound, not a flag set again
+ * on every opener at every link); a picture's `![` always is.
+ */
+type Opener = { tok: number; at: number; image: boolean; made: number; delims: number };
 
 const TRAIL = "!\"')*,.:;?_~";
 
@@ -785,6 +828,7 @@ function inlines(
   hrefs: Map<string, string>,
   sources: Map<string, string>,
   meter: MathMeter | undefined,
+  lineEnds?: ReadonlyMap<number, string>,
 ): void {
   const n = s.length;
   const defined = labels.in(s);
@@ -853,6 +897,8 @@ function inlines(
     else toks.push({ t: "text", s: t });
   };
   const openers: Opener[] = [];
+  /** Links made so far (not pictures): an opener from before the last one is inactive (`Opener`). */
+  let made = 0;
   /** The delimiter runs (indices into `toks`) not inside a link made so far. */
   const delims: number[] = [];
   /** Which of emphasis (`*`) and strikethrough (`~`) was used first: resolved first at the top (micromark). */
@@ -1173,7 +1219,14 @@ function inlines(
         i = j;
         continue;
       }
-      toks.push({ t: "atom", s: inlineMathSource(s.slice(j, other)), math: true });
+      // Its line ends as written (`Leaf`): the padding taken off as one, the others put back.
+      const source = inlineMathSource(s.slice(j, other));
+      const from = source.length === other - j ? j : j + 1;
+      toks.push({
+        t: "atom",
+        s: lineEnds ? asWritten(s, from, from + source.length, lineEnds) : source,
+        math: true,
+      });
       i = other;
       while (s[i] === "$") i++;
       continue;
@@ -1220,7 +1273,7 @@ function inlines(
       continue;
     }
     if (c === "!" && s[i + 1] === "[" && !esc[i + 1] && s[i + 2] !== "^") {
-      openers.push({ tok: toks.length, at: i, image: true, active: true, delims: delims.length });
+      openers.push({ tok: toks.length, at: i, image: true, made, delims: delims.length });
       toks.push({ t: "text", s: "![", opener: true });
       i += 2;
       continue;
@@ -1233,7 +1286,7 @@ function inlines(
         i = call.end;
         continue;
       }
-      openers.push({ tok: toks.length, at: i, image: false, active: true, delims: delims.length });
+      openers.push({ tok: toks.length, at: i, image: false, made, delims: delims.length });
       toks.push({ t: "text", s: "[", opener: true });
       i++;
       continue;
@@ -1241,7 +1294,7 @@ function inlines(
     if (c === "]") {
       const o = openers.pop();
       let link: { href: string; end: number } | undefined;
-      if (o?.active) {
+      if (o && (o.image || o.made === made)) {
         // The text as a label, of any length (round 7: as the renderer looks it up), in constant time (`Labels`).
         const own = defined(o.at + (o.image ? 2 : 1), i);
         if (s[i + 1] === "(") {
@@ -1270,8 +1323,8 @@ function inlines(
       resolveGroup(toks, delims.slice(o.delims), "~");
       delims.length = o.delims;
       toks.push({ t: "closeLink" });
-      // No link inside a link: the `[` before are inactive (a picture's are not).
-      if (!o.image) for (const other of openers) if (!other.image) other.active = false;
+      // No link inside a link: every `[` open now is inactive (a picture's is not) — in constant time (`Opener`).
+      if (!o.image) made++;
       i = link.end;
       continue;
     }
@@ -1547,10 +1600,15 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
   const read = (items: Item[], to: PageSink) => {
     const drawn = to === quiet ? undefined : meter;
     for (const item of items) {
-      if (item.kind === "inline") inlines(item.text, labels, ids, called, to, hrefs, sources, drawn);
+      if (item.kind === "inline")
+        inlines(item.text, labels, ids, called, to, hrefs, sources, drawn, item.ends);
       else if (item.kind === "text") to.text(item.text, undefined);
       else if (item.kind === "lines") {
-        const text = item.lines.join(slurps(item.slurp) ? "" : "\n");
+        const text = slurps(item.slurp)
+          ? item.lines.join("")
+          : item.ends
+            ? item.lines.map((l, k) => (k < item.lines.length - 1 ? l + item.ends![k]! : l)).join("")
+            : item.lines.join("\n");
         for (const t of item.math && drawn ? mathTexts(text, true, drawn) : [text]) to.text(t, undefined);
       } else to.html(item.html);
     }

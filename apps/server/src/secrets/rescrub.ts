@@ -47,6 +47,7 @@ import {
   SEGMENT_NUMBERS,
   storedJson,
   storedOrReplaced,
+  isPlaceList,
   storedParts,
   storedSegments,
   type ReplacedColumn,
@@ -278,6 +279,19 @@ const isReplaced = (column: string | undefined): column is ReplacedColumn =>
   column !== undefined && (REPLACED_COLUMNS as readonly string[]).includes(column);
 
 /** Whether a value as it is stored still holds a known value (the final string — #297). */
+/**
+ * A message's place lists as its parts' JSON text has them: each with its public index (#362 review round 8 — what its
+ * run's updates follow). Unreadable: none.
+ */
+function placeListsIn(json: string | null): string {
+  try {
+    const shown = publicParts(MessagePart.array().parse(JSON.parse(json ?? "[]")));
+    return JSON.stringify(shown.flatMap((p, k) => (isPlaceList(p) ? [[k, p]] : [])));
+  } catch {
+    return "[]";
+  }
+}
+
 function storedHolds(v: string | null, kind: RescrubKind, registry: KnownSecrets): boolean {
   if (v === null) return false;
   return kind === "text" || kind === "name" || kind === "content"
@@ -889,6 +903,16 @@ export class StoredRescrub {
             if (!found && !joined.some((j) => typeof j === "string" && hit(j)) && !place?.changed) continue;
             if (place?.changed) placeChanged.add(place.id);
             const next = rescrubValue(v, c.kind, this.registry, `${t.table}.${c.name}`, place?.parts);
+            // #362 review round 8: the lists as stored — one storing changed (not only one the judgement changed) has
+            // its run's updates follow it too.
+            if (
+              place &&
+              !place.changed &&
+              next.fixed &&
+              next.value !== v &&
+              placeListsIn(v) !== placeListsIn(next.value)
+            )
+              placeChanged.add(place.id);
             if (!next.fixed) unfixed++;
             else if (next.value !== v) set[c.name] = next.value;
           }

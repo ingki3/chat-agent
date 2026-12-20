@@ -172,9 +172,11 @@ const CONSOLE = ["log", "error", "warn", "info", "debug", "trace", "dir"] as con
 
 /**
  * What the renderer hands KaTeX for an inline math (#362 review round 7, micromark-extension-math's `mathText`): its
- * text between the dollar runs as written — its line ends kept (KaTeX ends a `%` comment there) — less one space or line
- * end at each end when both ends are one and something else is between (its padding). A math block's text is its
- * lines with their line ends, the last one's dropped.
+ * text between the dollar runs as written — its line ends kept (KaTeX ends a `%` comment at `\n` only, so a lone `\r`
+ * goes on in the comment) — less one space or line end at each end when both ends are one and something else is
+ * between (its padding). A math block's text is its lines with their line ends, the last one's dropped. Here `between`
+ * has every line end as `\n` (a line end of any kind is one to the padding); `markdown-links.ts` puts each back as it
+ * was written (#362 review round 8, `asWritten`).
  */
 export function inlineMathSource(between: string): string {
   const pad = (c: string | undefined) => c === " " || c === "\n";

@@ -103,10 +103,11 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
     if (end === "capped" || end === "cappedInText") capped = true;
     // #362 review round 7: stopped by the meter in a text — the browser reads on (its parser has no such meter), so
     // what the text holds so far is on the page, with the link it is in (saxes keeps it until the text ends). An XML
-    // error is the browser's own stop: that text is not on the page (above).
+    // error is the browser's own stop: that text is not on the page (above). Round 8: the text goes on past it (the
+    // reference's text and more) — handed as cut, so only an address whose end is read there counts.
     if (end === "cappedInText" && links.length) {
       const pending = (parser as unknown as { text: string }).text;
-      if (pending) sink.text(pending, link());
+      if (pending) sink.text(pending, link(), true);
     }
     if (end === "done") parser.close();
   } catch (e) {

@@ -722,6 +722,10 @@ export function itemsTouched(
   return out;
 }
 
+/** The items a fallback left out (`undefined`) taken out: the array as it is stored (`scrubArrayForJson`). */
+const leftOut = <T>(xs: T[]): T[] =>
+  xs.some((x) => x === undefined) ? xs.filter((x) => x !== undefined) : xs;
+
 /**
  * An array column made safe (`scrubForJson`), and when that is refused, each item masked on its own (with `spec`, the
  * spec of one item) and each item a match still touches replaced by `fallback(item)` — the column's approved
@@ -732,6 +736,10 @@ export function itemsTouched(
  * replaced, and replaced before anything else — a round whose matches touch one replaces only those (a list a mask
  * changes, too), and checks again; only a round that touches none of them replaces the other items it touches. An
  * array with no such item: as without it.
+ *
+ * A `fallback` that gives `undefined` leaves the item out (#362 review round 8 — a message's internal part): the array
+ * each later round checks, and the one given back, are without it — never a `null` in its place, a seam no stored text
+ * has.
  */
 export function scrubArrayForJson<T>(
   items: readonly T[],
@@ -762,8 +770,8 @@ export function scrubArrayForJson<T>(
   for (let round = 0; round < SETTLE_ROUNDS; round++) {
     const touched = itemsTouched(cur, registry, opts.serverNumbers);
     if (!touched.size) break;
-    const next = cur.map((x, k) => (touched.has(k) ? fallback(x) : x));
-    if (next.every((x, k) => x === cur[k])) break;
+    const next = leftOut(cur.map((x, k) => (touched.has(k) ? fallback(x) : x)));
+    if (next.length === cur.length && next.every((x, k) => x === cur[k])) break;
     cur = next;
   }
   const json = JSON.stringify(cur);
@@ -788,7 +796,7 @@ function firstReplaced<T>(
   serverNumbers: ReadonlySet<string> | undefined,
 ): JsonCheck<T[]> {
   let cur = [...items];
-  const replaced = (at: readonly number[]) => cur.map((x, k) => (at.includes(k) ? fallback(x) : x));
+  const replaced = (at: readonly number[]) => leftOut(cur.map((x, k) => (at.includes(k) ? fallback(x) : x)));
   for (let round = 0; round < SETTLE_ROUNDS + items.length; round++) {
     const whole = scrubForJson(cur, wholeCheck);
     if (whole.ok) {
@@ -903,7 +911,8 @@ const present = (parts: readonly (MessagePart | undefined)[]): MessagePart[] =>
 
 /**
  * One pass of `storedParts`: `storedValues`, then their JSON text checked whole (B) — a place list replaced first, an
- * internal part left out. A part left out changes what is next to what: `storedParts` checks the result again.
+ * internal part left out (each round checks the array without it, #362 review round 8). A part left out changes what is
+ * next to what: `storedParts` checks the result again.
  */
 function storedOnce(
   parts: MessagePart[],
