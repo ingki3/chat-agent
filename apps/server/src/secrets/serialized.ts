@@ -720,29 +720,38 @@ export function itemsTouched(
  * spec of one item) and each item a match still touches replaced by `fallback(item)` — the column's approved
  * replacement — again while that changes something (at most `SETTLE_ROUNDS` rounds), the result checked as it will be
  * written. `{ ok: false }`: not even that is clean (the caller refuses the write, or keeps the row for another pass).
+ *
+ * `first` (#362 C15, design v5 2.0 — a message's place lists): items that are never masked in part, only kept or
+ * replaced, and replaced before anything else — a round whose matches touch one replaces only those (a list a mask
+ * changes, too), and checks again; only a round that touches none of them replaces the other items it touches. An
+ * array with no such item: as without it.
  */
 export function scrubArrayForJson<T>(
   items: readonly T[],
   fallback: (item: T) => T,
-  opts: CheckOptions = {},
+  opts: CheckOptions & { first?: (item: T) => boolean } = {},
 ): JsonCheck<T[]> {
   const registry = opts.registry ?? knownSecrets;
   const numbers = opts.serverNumbers ? { serverNumbers: opts.serverNumbers } : {};
   const item = opts.spec ?? {};
-  const whole = scrubForJson(items as T[], {
+  const wholeCheck: CheckOptions = {
     registry,
     ...numbers,
     spec: {
       ...(item.schema ? { schema: arrayOf(item.schema) } : {}),
       ...(item.free !== undefined ? { free: [item.free] as const } : {}),
     },
-  });
-  if (whole.ok) return whole;
-  // Each item masked where it can be (keeping its structure), then the items still touched replaced.
-  let cur = items.map((x) => {
+  };
+  const eachOne = (x: T) => {
     const one = scrubForJson(x, { registry, ...numbers, spec: item });
     return one.ok ? one.value : x;
-  });
+  };
+  if (opts.first && items.some(opts.first))
+    return firstReplaced(items, fallback, opts.first, wholeCheck, eachOne, registry, opts.serverNumbers);
+  const whole = scrubForJson(items as T[], wholeCheck);
+  if (whole.ok) return whole;
+  // Each item masked where it can be (keeping its structure), then the items still touched replaced.
+  let cur = items.map(eachOne);
   for (let round = 0; round < SETTLE_ROUNDS; round++) {
     const touched = itemsTouched(cur, registry, opts.serverNumbers);
     if (!touched.size) break;
@@ -752,6 +761,51 @@ export function scrubArrayForJson<T>(
   }
   const json = JSON.stringify(cur);
   return json === undefined || jsonHolds(json, registry, opts.serverNumbers)
+    ? { ok: false }
+    : { ok: true, value: cur };
+}
+
+/**
+ * `scrubArrayForJson` with `first` items in the array: each round masks the array as it does, but a `first` item it
+ * would change (masked as a whole array, on its own, or touched by a match left) is replaced instead — and only those
+ * that round; the other items a match touches are replaced only in a round that touches no `first` item. Each round
+ * replaces at least one item (none is brought back), so it ends.
+ */
+function firstReplaced<T>(
+  items: readonly T[],
+  fallback: (item: T) => T,
+  first: (item: T) => boolean,
+  wholeCheck: CheckOptions,
+  eachOne: (x: T) => T,
+  registry: KnownSecrets,
+  serverNumbers: ReadonlySet<string> | undefined,
+): JsonCheck<T[]> {
+  let cur = [...items];
+  const replaced = (at: readonly number[]) => cur.map((x, k) => (at.includes(k) ? fallback(x) : x));
+  for (let round = 0; round < SETTLE_ROUNDS + items.length; round++) {
+    const whole = scrubForJson(cur, wholeCheck);
+    if (whole.ok) {
+      const changed = cur.flatMap((x, k) =>
+        first(x) && JSON.stringify(whole.value[k]) !== JSON.stringify(x) ? [k] : [],
+      );
+      if (!changed.length) return whole;
+      cur = replaced(changed);
+      continue;
+    }
+    const each = cur.map(eachOne);
+    const changed = cur.flatMap((x, k) => (first(x) && each[k] !== x ? [k] : []));
+    if (changed.length) {
+      cur = replaced(changed);
+      continue;
+    }
+    cur = each;
+    const touched = [...itemsTouched(cur, registry, serverNumbers)];
+    if (!touched.length) break;
+    const lists = touched.filter((k) => first(cur[k]!));
+    cur = replaced(lists.length ? lists : touched);
+  }
+  const json = JSON.stringify(cur);
+  return json === undefined || jsonHolds(json, registry, serverNumbers)
     ? { ok: false }
     : { ok: true, value: cur };
 }
@@ -787,20 +841,56 @@ export function storedParts(
 ): JsonCheck<MessagePart[]> {
   const registry = opts.registry ?? knownSecrets;
   if (!registry.matcher()) return { ok: true, value: parts };
+  const once = storedOnce(parts, { ...opts, registry });
+  // #362 C15 (design v5 2.0): what is stored is what storing it again gives — a result that changed is checked once
+  // more (without the cache: its state follows the text that grows, not this one), until it changes nothing. Parts
+  // that changed nothing are given back as they are: no round more.
+  if (!once.ok || once.value === parts) return once;
+  let cur = once.value;
+  for (let round = 0; round < SETTLE_ROUNDS; round++) {
+    const again = storedOnce(cur, { registry });
+    if (!again.ok) return again;
+    if (again.value === cur || JSON.stringify(again.value) === JSON.stringify(cur))
+      return { ok: true, value: cur };
+    cur = again.value;
+  }
+  return { ok: false };
+}
+
+/**
+ * A message's parts masked value by value as `storedParts` masks them (design v5 2.0, A): `scrubParts` with keys
+ * kept (with `cache` only what changed since the last save), a part whose masking changed more than its body text or
+ * broke its schema replaced by the `[숨김]` text part. What the parts' JSON text is then checked as.
+ */
+export function storedValues(
+  parts: MessagePart[],
+  opts: { cache?: PartsScrubCache; registry?: KnownSecrets } = {},
+): MessagePart[] {
+  const registry = opts.registry ?? knownSecrets;
   const masked = scrubParts(parts, { registry, keys: false, ...(opts.cache ? { cache: opts.cache } : {}) });
-  const kept =
-    masked === parts
-      ? parts
-      : masked.map((p, k) =>
-          p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : replacementPart(),
-        );
+  return masked === parts
+    ? parts
+    : masked.map((p, k) => (p === parts[k] || keptStructure(parts[k], p, PART_SPEC) ? p : replacementPart()));
+}
+
+/** One pass of `storedParts`: `storedValues`, then their JSON text checked whole (B) — a place list replaced first. */
+function storedOnce(
+  parts: MessagePart[],
+  opts: { cache?: PartsScrubCache; registry: KnownSecrets },
+): JsonCheck<MessagePart[]> {
+  const { registry } = opts;
+  const kept = storedValues(parts, opts);
   const json = JSON.stringify(kept);
   const masks = opts.cache
     ? opts.cache.grownMasks("parts", json, registry, false)
     : finalHits(json, registry);
   if (!masks.length) return { ok: true, value: kept };
-  return scrubArrayForJson(kept, replacementPart, { registry, spec: PART_SPEC });
+  return scrubArrayForJson(kept, replacementPart, { registry, spec: PART_SPEC, first: isPlaceList });
 }
+
+/** What a place list is (#362): the `table` part with its `map` — kept as it is or replaced whole, never in part. */
+export const isPlaceList = (p: unknown): p is Extract<MessagePart, { type: "table" }> =>
+  !!p && typeof p === "object" && (p as { type?: unknown }).type === "table" && "map" in p;
 
 /**
  * A text column made from masked values (a message's search text, an automatic title): the final text checked as it is

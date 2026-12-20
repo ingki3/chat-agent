@@ -8,7 +8,14 @@ import {
   type StreamEvent,
 } from "@agentlee/shared";
 import { knownSecrets, scrubKnownDeep, scrubParts, type KnownSecrets } from "../secrets/known.js";
-import { finalHits, keptStructure, PART_SPEC, replacementPart, storedJson } from "../secrets/serialized.js";
+import {
+  finalHits,
+  isPlaceList,
+  keptStructure,
+  PART_SPEC,
+  replacementPart,
+  storedJson,
+} from "../secrets/serialized.js";
 import { projectPart, withheldFigure } from "../shares/views.js";
 
 /**
@@ -33,9 +40,8 @@ import { projectPart, withheldFigure } from "../shares/views.js";
  * pending values): nothing changes with those, the stored parts are the judgement; else everything is judged again.
  */
 
-/** What a place list is: the `table` part with its `map`. */
-export const isPlaceList = (p: unknown): p is Extract<MessagePart, { type: "table" }> =>
-  !!p && typeof p === "object" && (p as { type?: unknown }).type === "table" && "map" in p;
+/** What a place list is: the `table` part with its `map` (`secrets/serialized.ts`, which replaces it first). */
+export { isPlaceList };
 
 /** A stream event that is a place list's update. */
 export const isPlaceUpdate = (e: unknown): e is Extract<StreamEvent, { type: "part_update" }> =>
