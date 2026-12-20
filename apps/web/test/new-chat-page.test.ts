@@ -1069,3 +1069,160 @@ describe("U3 review 2 — one decision, one target, one name (decision A)", () =
     expect(sentTo(t.sent)).toEqual([["CB", []]]);
   });
 });
+
+// #376 U3 review 3. Only synthetic values are checked, always by boolean.
+async function reviewName(ext = ".m4a") {
+  const { KnownSecrets } = await import("../../server/src/secrets/known.js");
+  const { scrubName } = await import("../../server/src/files/store.js");
+  const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+  const registry = new KnownSecrets();
+  const s = syntheticSecret();
+  const raw = s + ext;
+  const before = scrubName(raw, { registry });
+  expect(before.includes(s)).toBe(true);
+  return {
+    s,
+    before,
+    mask: () => {
+      registry.add(s);
+      const name = scrubName(raw, { registry });
+      expect(name.includes(s)).toBe(false);
+      return name;
+    },
+  };
+}
+function reviewNodes(n: Node): Node[] {
+  return [n, ...n.kids.flatMap(reviewNodes)];
+}
+const reviewShown = (test: string, secret: string) =>
+  reviewNodes(page!.box as unknown as Node)
+    .filter((n) => n.attrs.get("data-testid") === test || n.attrs.get("role") === test)
+    .some((n) =>
+      reviewNodes(n).some((k) =>
+        [k.textContent, (k as unknown as { nodeValue?: string }).nodeValue].some((x) => x?.includes(secret)),
+      ),
+    );
+it("review3 pending follows masked list", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+  await t.edit("hello");
+  await t.enter();
+  expect(t.sent).toHaveBeenCalledTimes(1);
+  expect(reviewShown("pending-file", n.s)).toBe(true);
+  t.db.list = [{ ...row, name: n.mask() }];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(reviewShown("pending-file", n.s)).toBe(false);
+});
+it("review3 missing alert follows masked list", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+  const send = held<never>();
+  t.sent.mockImplementation(() => send.promise);
+  await t.edit("hello");
+  await t.enter();
+  t.db.list = [{ ...row, messageId: "M" }];
+  send.reject(new ApiError(400, "invalid_attachment"));
+  await t.tick();
+  expect(reviewShown("alert", n.s)).toBe(true);
+  t.db.list = [{ ...row, messageId: "M", name: n.mask() }];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(reviewShown("alert", n.s)).toBe(false);
+});
+it("review3 masked then missing then old upload reply", async () => {
+  const n = await reviewName(".txt");
+  const t = await scene({ chat: "CA" });
+  const up = held<UploadedFile>();
+  t.uploaded.mockImplementation(() => up.promise);
+  await t.pick();
+  const f = {
+    ...FA,
+    id: "FB",
+    kind: "txt" as const,
+    bytes: 1,
+    uploadId: t.uploaded.mock.calls[0]![2],
+    name: n.before,
+  };
+  t.db.list = [FA, { ...f, name: n.mask() }];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  t.db.list = [FA];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  const next = held<UploadedFile[]>();
+  t.list.mockImplementationOnce(() => next.promise);
+  up.resolve(f);
+  await t.tick();
+  expect(t.b.lists.nameOf("FB")?.includes(n.s)).toBe(false);
+  expect([
+    t.chips().some((c) => c.attrs.get("title")?.includes(n.s)),
+    t.b.lists.latest("CA")?.some((x) => x.name.includes(n.s)),
+  ]).toEqual([false, false]);
+});
+it("review3 back with twenty on first read", async () => {
+  const t = await scene();
+  t.db.used = true;
+  const made = held<never>();
+  const create = vi.mocked(conversations.create).mockImplementation(() => made.promise);
+  await t.pick();
+  await t.route(false);
+  await t.route(true);
+  t.db.list = twenty().map((f) => ({ ...f, conversationId: "CB" }));
+  made.resolve({ id: "CB" } as never);
+  await t.tick();
+  await t.pick();
+  expect([create.mock.calls.length, t.uploaded.mock.calls.length]).toEqual([1, 0]);
+});
+// Hold one of the list reads. The first is for the decision, then the text and the big upload each read.
+for (const delay of [0, 1, 2])
+  it("review3 mixed TXT first new chat delayed read " + delay, async () => {
+    const t = await scene();
+    t.db.list = twenty().slice(0, 19);
+    const start = vi.spyOn(files, "startBig").mockImplementation(() => new Promise(() => {}));
+    t.uploaded.mockImplementation(() => new Promise(() => {}));
+    const hold = held<UploadedFile[]>();
+    let calls = 0;
+    t.list.mockImplementation(async () => (++calls === delay + 1 ? hold.promise : t.db.list));
+    t.props("INPUT").onChange!({ target: { files: [new File(["x"], "b.txt"), bigFile()] } });
+    await t.tick();
+    hold.resolve(t.db.list);
+    await t.tick();
+    expect([t.uploaded.mock.calls.length, start.mock.calls.length]).toEqual([1, 0]);
+  });
+it("review3 newest name lands after the empty list", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+  const slow = held<UploadedFile[]>();
+  const masked = { ...row, name: n.mask() };
+  const read = t.b.lists.read("CA", undefined, () => slow.promise);
+  t.db.list = [];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  slow.resolve([masked]);
+  await read;
+  await t.tick();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(t.chips().some((c) => c.attrs.get("title")?.includes(n.s))).toBe(false);
+});
+it("review3 new chat fresh check masks before send", async () => {
+  const n = await reviewName();
+  const row = { ...FA, name: n.before };
+  const t = await scene({ first: Promise.resolve([row]) });
+  expect(t.chips().some((c) => c.attrs.get("title")?.includes(n.s))).toBe(true);
+  await t.edit("hello");
+  t.db.list = [{ ...row, name: n.mask() }];
+  const block = held<never>();
+  vi.spyOn(ChipChoice.prototype, "settled").mockImplementation(() => block.promise);
+  await t.enter();
+  expect(t.b.lists.nameOf("FA")?.includes(n.s)).toBe(false);
+  expect(
+    reviewNodes(page!.box as unknown as Node).some((n) => n.attrs.get("data-testid") === "pending-file"),
+  ).toBe(true);
+  expect(reviewShown("pending-file", n.s)).toBe(false);
+});
