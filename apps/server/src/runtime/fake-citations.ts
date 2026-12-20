@@ -478,7 +478,7 @@ export type CitationScenarioName = keyof typeof CITATION_SCENARIOS;
 
 /**
  * The value a `"$<i>.<path>"` reference names in earlier outputs — the one lookup of every reference (`resolveRefs`,
- * the FakeRuntime's `textRefs`); `undefined` when it is not a reference or the path leads nowhere.
+ * `fillRefs`); `undefined` when it is not a reference or the path leads nowhere.
  */
 export function refValue(ref: string, outputs: (id: string) => unknown): unknown {
   const m = /^\$([\w-]+)\.([\w.]+)$/.exec(ref);
@@ -489,6 +489,20 @@ export function refValue(ref: string, outputs: (id: string) => unknown): unknown
     v = (v as Record<string, unknown>)[k];
   }
   return v;
+}
+
+/**
+ * A text with each `{{$<i>.<path>}}` in it filled in from earlier outputs — the one rule of an answer's references
+ * (#391 D1): the FakeRuntime's `textRefs` and the replays' recorded messages (`test/helpers/live-mcp.ts` `liveText`),
+ * which differ only in how they look an output up. A string is written as it is and a finite number as its digits
+ * (#329: how many cells `xlsx_fill` wrote); anything else, or a path that leads nowhere, stays as written.
+ */
+export function fillRefs(text: string, outputs: (id: string) => unknown): string {
+  return text.replace(/\{\{(\$[\w-]+\.[\w.]+)\}\}/g, (all, ref: string) => {
+    const v = refValue(ref, outputs);
+    if (typeof v === "string") return v;
+    return typeof v === "number" && Number.isFinite(v) ? String(v) : all;
+  });
 }
 
 /** Resolves `"$<i>.<path>"` strings of an input against earlier outputs (see the header comment): strings only. */

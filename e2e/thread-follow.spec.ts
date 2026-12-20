@@ -535,7 +535,9 @@ test("C4b: 답이 자라는 중 앞 답의 '출처 표시 없는 문단'으로 �
   // The reading place: where the jump's smooth scroll ended (the first frame at its highest point), through 50 more words.
   const place = await readingPlace(page, await reply.getAttribute("id"));
   await place.move(() => (isMobile ? warn.tap() : warn.click()), "scrolls");
-  // The first uncited paragraph, focused and brought into view (CitationNote's jump, a smooth scroll).
+  // The first uncited paragraph, focused and brought into view (CitationNote's jump, a smooth scroll) — the press
+  // opened the marks (#391), and opening moves like the jump did, stopping the thread's following too.
+  await expect(warn).toHaveAttribute("aria-expanded", "true");
   const mark = cited.getByTestId("citation-missing").first();
   await expect(mark).toBeFocused();
   await expect(mark).toBeInViewport();

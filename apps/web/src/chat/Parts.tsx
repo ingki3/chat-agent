@@ -224,6 +224,8 @@ const PartView = memo(function PartView({
   live,
   streaming = false,
   placed = false,
+  marksOpen,
+  onMarksOpen,
 }: {
   part: PublicPart;
   /** Charts, cards and callouts drawn (#265 R7: an assistant's answer). */
@@ -240,6 +242,9 @@ const PartView = memo(function PartView({
   sources?: SourceNoteParts | undefined;
   /** The whole answer is still being written (#383: its note may come before `done` — the box waits with its lines). */
   streaming?: boolean;
+  /** #391: the source note's part only — whether the answer shows its marks, and how its summary line sets it. */
+  marksOpen?: boolean | undefined;
+  onMarksOpen?: ((open: boolean) => void) | undefined;
 }) {
   switch (part.type) {
     case "text":
@@ -258,6 +263,8 @@ const PartView = memo(function PartView({
           finance={sources.finance}
           text={text}
           markId={cite?.markId}
+          marksOpen={marksOpen}
+          onMarksOpen={onMarksOpen}
           streaming={streaming}
         />
       ) : null;
@@ -388,6 +395,9 @@ export function Parts({
   // The answer's paragraphs without a citation are marked in its text with this id (#202): the note's summary
   // line moves to them.
   const markId = useId();
+  // #391 (Q4 (b)): the marks show only while the summary line is open — this answer's own state, closed at first and
+  // never stored (a new screen starts closed; the next answer streaming leaves it as it is).
+  const [marksOpen, setMarksOpen] = useState(false);
   const cite = useMemo<MarkdownCite | undefined>(() => {
     if (!note) return undefined;
     const byN = new Map(note.citations.map((c) => [c.n, c]));
@@ -427,54 +437,58 @@ export function Parts({
   );
   return (
     <AnswerFigures.Provider value={figureCtx}>
-      {segments(parts).map((s) =>
-        s.kind === "tools" ? (
-          <Fragment key={`t${s.index}`}>
-            <Tools calls={s.calls} results={s.results} streaming={streaming} />
-            {/* `schedule_create` (#55): its proposal's confirmation card, under the tool line. */}
-            {proposalIds([
-              ...s.calls,
-              ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
-            ]).map((id) => (
-              <ScheduleCard key={id} id={id} />
-            ))}
-            {/* `memory_propose` (#145): its bundle's card — the owner's only. */}
-            {memoryProposalIds([
-              ...s.calls,
-              ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
-            ]).map((id) => (
-              <MemoryCard key={id} id={id} />
-            ))}
-            {/* `video_generate` (#238 stage 3): its confirmation card, then its progress and the video. */}
-            {videoJobIds([
-              ...s.calls,
-              ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
-            ]).map((id) => (
-              <VideoCard key={id} jobId={id} />
-            ))}
-            {/* `compose_video` (#238 stage 4, review R10): its job's card — linked by the call's id to its result. */}
-            {composeJobIds([
-              ...s.calls,
-              ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
-            ]).map((id) => (
-              <ComposeCard key={id} jobId={id} />
-            ))}
-          </Fragment>
-        ) : (
-          <PartView
-            key={s.index}
-            part={s.part}
-            cite={cite}
-            text={answer}
-            offset={offsets.get(s.index) ?? 0}
-            sources={sources && s.index === sources.at ? sources : undefined}
-            streaming={streaming}
-            visual={visual}
-            live={streaming && s.index === parts.length - 1 && s.part.type === "text"}
-            placed={visual && s.part.type === "file_ref" && !!s.part.figure && placed.has(s.part.figure.n)}
-          />
-        ),
-      )}
+      {/* #391: one class shows or hides the answer's marks (CSS only — nothing is parsed or drawn again). */}
+      <div className={marksOpen ? "cite-marks" : "cite-marks cite-marks-closed"}>
+        {segments(parts).map((s) =>
+          s.kind === "tools" ? (
+            <Fragment key={`t${s.index}`}>
+              <Tools calls={s.calls} results={s.results} streaming={streaming} />
+              {/* `schedule_create` (#55): its proposal's confirmation card, under the tool line. */}
+              {proposalIds([
+                ...s.calls,
+                ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
+              ]).map((id) => (
+                <ScheduleCard key={id} id={id} />
+              ))}
+              {/* `memory_propose` (#145): its bundle's card — the owner's only. */}
+              {memoryProposalIds([
+                ...s.calls,
+                ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
+              ]).map((id) => (
+                <MemoryCard key={id} id={id} />
+              ))}
+              {/* `video_generate` (#238 stage 3): its confirmation card, then its progress and the video. */}
+              {videoJobIds([
+                ...s.calls,
+                ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
+              ]).map((id) => (
+                <VideoCard key={id} jobId={id} />
+              ))}
+              {/* `compose_video` (#238 stage 4, review R10): its job's card — linked by the call's id to its result. */}
+              {composeJobIds([
+                ...s.calls,
+                ...s.calls.flatMap((c) => (s.results.has(c.id) ? [s.results.get(c.id)!] : [])),
+              ]).map((id) => (
+                <ComposeCard key={id} jobId={id} />
+              ))}
+            </Fragment>
+          ) : (
+            <PartView
+              key={s.index}
+              part={s.part}
+              cite={cite}
+              text={answer}
+              offset={offsets.get(s.index) ?? 0}
+              sources={sources && s.index === sources.at ? sources : undefined}
+              streaming={streaming}
+              visual={visual}
+              live={streaming && s.index === parts.length - 1 && s.part.type === "text"}
+              placed={visual && s.part.type === "file_ref" && !!s.part.figure && placed.has(s.part.figure.n)}
+              {...(sources && s.index === sources.at ? { marksOpen, onMarksOpen: setMarksOpen } : {})}
+            />
+          ),
+        )}
+      </div>
     </AnswerFigures.Provider>
   );
 }

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Options, Query, SDKMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
-import { callOurTool, isLiveCall, liveArgs } from "./live-mcp.js";
+import { callOurTool, isLiveCall, liveArgs, liveText } from "./live-mcp.js";
 
 /**
  * Recorded Claude Agent SDK conversations, replayed in CI instead of the real CLI (#15: "CI는 녹화 이벤트
@@ -79,7 +79,7 @@ export function replayQuery(rec: Recording, log: ReplayLog, delayMs = 5): typeof
           yield* liveToolCall(options, next.id, next.tool, next.args);
           continue;
         }
-        yield next;
+        yield liveText(next);
       }
       if (turn.thrown) throw new Error(turn.thrown);
     }

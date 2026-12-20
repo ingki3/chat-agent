@@ -9,6 +9,7 @@ import {
 } from "@agentlee/mcp-tools/web";
 import { FILE_CITE_TOOL, FILE_LIST_TOOL, FILE_READ_TOOL, FILE_SEARCH_TOOL } from "@agentlee/mcp-tools/files";
 import {
+  artifactPath,
   boundText,
   CITATION_LIMITS,
   FileLocator,
@@ -46,8 +47,10 @@ import type { CitationStore } from "./store.js";
  * - every `[n]` of the answer, with the status the server gave that citation when the model registered it —
  *   a marker no `cite` produced is `unknown_source`;
  * - the body paragraphs without any marker (headings, list lead-ins, disclaimers excluded; a table is one unit, and
- *   progress notes, closing offers and opinions said so are not flagged — #202, `missingUnits`) — marked in the
- *   answer on the screen, with one line "출처 표시 없는 문단 N개".
+ *   progress notes, closing offers of a few whole shapes and opinions said so are not flagged — #202, `missingUnits`,
+ *   the shapes since #391 review 2; nor a line with only the link to an artifact of this conversation, a short note
+ *   or tip box — #391) — counted in one line "출처 표시 없는 문단 N개" under the answer, which marks them in its text
+ *   when pressed.
  * The note is the server's, after the runtime's text. It is built from the server's own citation rows, not from
  * the tool results a runtime reports.
  */
@@ -113,15 +116,6 @@ export function firstToolAt(parts: readonly MessagePart[]): number {
   return toolCallsAt(parts)[0] ?? Number.POSITIVE_INFINITY;
 }
 
-/** A clause joined to another ("…니", "…서", "…고", "…지만", "…는데", "since", "and" …). */
-const CONNECTIVE =
-  /(?:니까?|서|고|지만|는데|은데|던데|으며|며|면서|므로|라|나|만)[,]?\s|[,;:]|\b(?:and|because|since|so|but|as)\b/iu;
-
-/** A complement clause that carries a fact ("양산이 확정됐음을 알려드리겠습니다", "…다는", "…라는"). */
-const COMPLEMENT = /(?:음을|함을|임을|다는|라는|냐는|다고|라고)\s/u;
-/** "…늘어난 것을 확인했어요" — what was found, said as the object of the step (#202): a statement. */
-const FOUND = /(?:것을|걸|점을|사실을|내용을)\s/u;
-
 /**
  * A progress note (#202, user decision 2026-11-19 — by position, not by wording): the text right before a tool call
  * — a unit that ends where a tool call comes, only blank space between — of at most 160 characters, with no digit
@@ -168,36 +162,117 @@ export function progressNoteEnds(parts: readonly MessagePart[]): number[] {
   return out;
 }
 
-/** A closing offer or question (#202): "원하시면 노선별로 비교해 드릴게요.", "어느 노선이 더 궁금하세요?" */
-const OFFER_END =
-  /(?:드릴까요|할까요|볼까요|드릴게요|드리겠습니다|해\s*드릴게요|말씀해\s*주세요|말씀해주세요|알려\s*주세요|알려주세요|물어보세요|물어봐\s*주세요|궁금하세요|궁금하신가요|원하세요|원하시나요|필요하세요|필요하신가요|있으세요|있으신가요|괜찮으세요|어떠세요|어떨까요)[.!?？…~]*$/u;
-/** The conditional an offer starts with ("원하시면", "필요하시면", "더 궁금한 점이 있으면"). */
+/*
+ * A closing offer or question (#202) is one of a few whole shapes — an allowlist (#391 review 2, user decision A
+ * 2026-12-20, the spec's 판정표 ④): "원하시면 노선별로 더 자세히 비교해 드릴게요.", "어느 노선이 더 궁금하세요?", "PDF나
+ * Word 파일로도 뽑아 드릴 수 있어요.". Each word of a sentence takes a slot, in order: an opening (`OFFER_IF`), at most
+ * four words of the kinds below (`offerWord`), then the predicate (`OFFER_PREDICATE`). A word of no slot — a clause
+ * joined by any ending, a fact before `…`, a mark left in a word — makes the sentence no offer: what is read is the
+ * offer's words, never a list of the endings that can join a fact to it (that list grew each round — review 1, 2).
+ */
+
+/** The conditional an offer may start with ("원하시면", "필요하시면", "더 궁금한 점이 있으면"), and its comma. */
 const OFFER_IF =
   /^(?:혹시\s*)?(?:더\s*)?(?:원하시면|필요하시면|궁금하시면|괜찮으시면|말씀해\s*주시면|알려\s*주시면|궁금한\s*점이\s*있으면|필요한\s*게\s*있으면)\s*,?\s*/u;
+/** A closed list of words, given as lines of words split by spaces. */
+const wordSet = (...lines: string[]): ReadonlySet<string> => new Set(lines.join(" ").split(" "));
+/** How the offer is made ("더 자세히", "바로", "다시") — adverbs that say nothing of the matter. */
+const OFFER_ADVERBS = wordSet(
+  "더 좀 조금 다시 바로 따로 함께 같이 또 한번 혹시 모두 전부 마저",
+  "자세히 간단히 간략히 짧게 쉽게 새로 추가로 직접 언제든 언제든지 편하게",
+);
+/** A word that only picks out the next one ("다른 형식으로도", "어느 노선이"). */
+const OFFER_DETERMINERS = wordSet("다른 어느 어떤 이 그 각 모든 새");
+/**
+ * What the offer is made in or by: a word of Latin letters with a particle (`PDF로도`, `Word로`, `PDF를`, `PDF와`,
+ * `PDF나` — no Korean ending follows Latin letters, D3), or a Hangul word ending in `-(으)로도` or `-별로` ("요약본으로도",
+ * "노선별로"). A Hangul word with `-로`, `-을/를`, `-도`, `-에`, `-나` is not: the endings of a clause are spelt the same
+ * (`-므로`, `-음을`, `-어도`, `-기에`, `-으나`).
+ */
+const OFFER_NOUN = /^(?:[A-Za-z]{1,20}(?:으로도|로도|으로|로|을|를|와|과|도|나)|[가-힣]{1,6}(?:로도|별로))$/u;
+/** A Latin word without a particle: a name, only right before its noun ("Word 파일로도", "HTML 보고서로도"). */
+const LATIN_NAME = /^[A-Za-z]{1,20}$/u;
+/** A question's subject, only right after its determiner ("어느 노선이 더 궁금하세요?"). */
+const OFFER_SUBJECT = /^[가-힣]{1,6}[이가]$/u;
+/**
+ * The action offered, in the `-아/-어` form `드리다` and `보다` take: a closed list. A clause spelt the same way
+ * ("충분해 드릴 수 있어요" — enough, so given) is no action of the list: that word is read as one of the words before.
+ */
+const OFFER_VERBS = wordSet(
+  "해 정리해 비교해 요약해 확인해 분석해 번역해 작성해 설명해 추천해 검토해 조사해",
+  "계산해 변환해 추가해 수정해 편집해 준비해",
+  "뽑아 만들어 찾아 열어 읽어 넣어 담아 모아 묶어 적어 풀어",
+  "알려 올려 늘려 줄여 붙여 보여 바꿔 맞춰 나눠 보내 그려 꾸며 옮겨 고쳐 골라 써",
+);
+/**
+ * What a sentence of an offer ends with, then only `.`, `!`, `?`, `？`, `…`, `~`: `드리다` or `보다` as offered
+ * (`…드릴게요`, `…드릴까요`, `…드리겠습니다`, `…드릴 수 있어요/있습니다`, `…볼까요`) after the action (`verb`) or not,
+ * `…할까요`, a request ("말씀해 주세요", "알려 주세요", "물어보세요") or a question to the user ("궁금하세요", "필요하신가요",
+ * "어떠세요" …).
+ */
+const OFFER_PREDICATE = new RegExp(
+  "(?:^|\\s)(?:(?:(?<verb>[가-힣]{1,6})\\s*)?(?:드릴까요|드릴게요|드리겠습니다|드릴\\s*수\\s*있어요|드릴\\s*수\\s*있습니다|볼까요)" +
+    "|[가-힣]{0,4}할까요|말씀해\\s*주세요|알려\\s*주세요|물어보세요|물어봐\\s*주세요|궁금하세요|궁금하신가요|원하세요" +
+    "|원하시나요|필요하세요|필요하신가요|있으세요|있으신가요|괜찮으세요|어떠세요|어떨까요)[.!?？…~]*$",
+  "u",
+);
+
+/** A word before the predicate: an adverb, a determiner, a noun, a name before its noun, a subject after its determiner. */
+const offerWord = (words: readonly string[], i: number): boolean => {
+  const w = words[i]!;
+  if (OFFER_ADVERBS.has(w) || OFFER_DETERMINERS.has(w) || OFFER_NOUN.test(w)) return true;
+  if (LATIN_NAME.test(w)) return OFFER_NOUN.test(words[i + 1] ?? "");
+  return OFFER_SUBJECT.test(w) && OFFER_DETERMINERS.has(words[i - 1] ?? "");
+};
+
+/** A sentence of an offer's whole shape: an opening or not, at most four words of `offerWord`, the predicate. */
+function isOfferSentence(s: string): boolean {
+  const rest = s.replace(OFFER_IF, "");
+  const m = OFFER_PREDICATE.exec(rest);
+  if (!m) return false;
+  const words = rest.slice(0, m.index).split(/\s+/u).filter(Boolean);
+  const verb = m.groups?.verb;
+  if (verb !== undefined && !OFFER_VERBS.has(verb)) words.push(verb);
+  return words.length <= 4 && words.every((_, i) => offerWord(words, i));
+}
 
 /**
- * A closing offer or question after the last tool call (#202): short, no figure, every sentence an offer or a question
- * to the user — nothing stated in it (no joined clause, no "…다는").
+ * A closing offer or question after the last tool call (#202): a paragraph of its own — no list item — of at most 100
+ * characters, no decimal digit of any script (`\p{Nd}`, full-width `３` too — #391 정정 ④), one or two sentences each
+ * of an offer's whole shape (`isOfferSentence`). Bold is read off as in every sentence check (`unitSentences`); any
+ * other mark left in a word (`*`, `_`, `~`) makes it no word of the shapes (#391 review 1·2).
  */
 export function isClosingOffer(text: string, u: TextRange, lastToolAt: number): boolean {
   if (u.start < lastToolAt) return false;
   const t = text.slice(u.start, u.end).trim();
-  if (t.length > 200 || /\d/.test(t)) return false;
+  if (t.length > 100 || /\p{Nd}/u.test(t) || /^[\s>]*[-*+]\s/mu.test(t)) return false;
   // Sentences cut with or without a space: "마감되었습니다.더 볼까요?" is a statement and a question (review 1차).
   const sentences = unitSentences(t);
-  return (
-    sentences.length > 0 &&
-    sentences.length <= 3 &&
-    sentences.every((s) => {
-      const bare = s.replace(OFFER_IF, "");
-      return OFFER_END.test(bare) && !CONNECTIVE.test(bare) && !COMPLEMENT.test(bare) && !FOUND.test(bare);
-    })
-  );
+  return sentences.length > 0 && sentences.length <= 2 && sentences.every(isOfferSentence);
+}
+
+/** The artifact an in-app address names when it is exactly that artifact's `artifactPath` (`/a/<id>`), or undefined. */
+function artifactOfPath(url: string): string | undefined {
+  const m = /^\/a\/([^/?#]+)$/.exec(url);
+  if (!m) return undefined;
+  try {
+    const id = decodeURIComponent(m[1]!);
+    return artifactPath(id) === url ? id : undefined;
+  } catch {
+    return undefined; // a malformed escape names nothing
+  }
 }
 
 /**
+ * Whether an artifact is this conversation's (#391 ②) — the server's own artifact rows, never the answer's words.
+ * May throw (a store that fails): the line it was asked for is then flagged, as when it is not given.
+ */
+export type OwnArtifact = (artifactId: string) => boolean;
+
+/**
  * The paragraphs the note flags (#25, #202): body units without a marker (`uncitedUnits` — tables as one unit,
- * opinions said so excluded), less progress notes and, at the end of the answer, closing offers and questions.
+ * opinions said so and short note or tip boxes excluded), less progress notes, lines with only the link to an
+ * artifact of this conversation (#391 ②) and, at the end of the answer, closing offers and questions.
  */
 export function missingUnits(
   text: string,
@@ -205,6 +280,7 @@ export function missingUnits(
   units: readonly CitationUnit[] = citationUnits(text, textPartStarts(parts), shownBetweenParts(parts)),
   // The markers part by part, as the screen draws its chips (#265 review 11).
   markers: readonly CitationMarker[] = citationMarkers(text, units, textPartStarts(parts)),
+  ownArtifact?: OwnArtifact,
 ): TextRange[] {
   const starts = textPartStarts(parts);
   // Every judgement on the words below reads them as the parser does — a U+FEFF it skips as a byte order mark at a
@@ -222,12 +298,25 @@ export function missingUnits(
     const n = figureNumber(t);
     return n !== undefined && figures.has(n);
   };
+  // #391 ②: a line with only the link to an artifact of this conversation guides to it and states nothing — its
+  // address exactly the artifact's `/a/<id>`, whose it is by the server's own rows. Asked for such lines only; unsure
+  // (no lookup, or one that fails) is flagged (spec 기본값 11), and a failure never costs the answer its note.
+  const ownLink = (u: CitationUnit) => {
+    const id = u.link === undefined || !ownArtifact ? undefined : artifactOfPath(u.link);
+    if (id === undefined) return false;
+    try {
+      return ownArtifact!(id) === true;
+    } catch {
+      return false;
+    }
+  };
   const uncited = units.filter(
     (u) =>
       !u.inline &&
       flagged.has(`${u.start}:${u.end}`) &&
       !isProgressNote(read.text, span(u), ends) &&
-      !isFigure(read.text.slice(at(u.start), at(u.end))),
+      !isFigure(read.text.slice(at(u.start), at(u.end))) &&
+      !ownLink(u),
   );
   const onlyFigures = (t: string) =>
     !t
@@ -235,17 +324,15 @@ export function missingUnits(
       .filter((l) => l.trim() && !isFigure(l))
       .join("")
       .trim();
-  // Only at the very end: an offer is how an answer ends — nothing else (cited or not) may come after it.
-  let end = uncited.length;
-  let tail = text.length;
-  while (end > 0) {
-    const u = uncited[end - 1]!;
-    if (!onlyFigures(read.text.slice(at(u.end), at(tail))) || !isClosingOffer(read.text, span(u), last))
-      break;
-    tail = u.start;
-    end--;
-  }
-  return uncited.slice(0, end).map(({ start, end }) => ({ start, end }));
+  // Only at the very end: an offer is how an answer ends — nothing else (cited or not, another offer too) may come after
+  // it but the answer's pictures. One candidate, checked once against the answer's own end (#391 review 3): an offer
+  // paragraph with another paragraph after it is flagged.
+  const u = uncited.at(-1);
+  const offer =
+    u !== undefined &&
+    onlyFigures(read.text.slice(at(u.end), at(text.length))) &&
+    isClosingOffer(read.text, span(u), last);
+  return uncited.slice(0, offer ? -1 : undefined).map(({ start, end }) => ({ start, end }));
 }
 
 const bound = (s: string | null | undefined, n: number) => (s ? boundText(s, n) : null);
@@ -347,12 +434,16 @@ export type CitationCarry = {
     | undefined;
 };
 
-/** The note for one run's answer, or undefined when the check does not apply (or there is nothing to say). */
+/**
+ * The note for one run's answer, or undefined when the check does not apply (or there is nothing to say).
+ * `ownArtifact` (#391 ②): whose an artifact a link line names is — without it every link line is flagged.
+ */
 export function citationNote(
   runId: string,
   parts: readonly MessagePart[],
   store: Pick<CitationStore, "forRun"> & Partial<Pick<CitationStore, "recheck" | "rowFor">>,
   carry?: CitationCarry,
+  ownArtifact?: OwnArtifact,
 ): CitationNotePart | undefined {
   const rows = store.forRun(runId);
   const kinds = usedSourceKinds(parts);
@@ -490,7 +581,7 @@ export function citationNote(
   const missing =
     used || carriedAny
       ? // The markers this branch found (review 6차): a carried answer's `[n]` that is no marker covers nothing.
-        missingUnits(text, parts, units, allMarkers).slice(0, CITATION_LIMITS.missing)
+        missingUnits(text, parts, units, allMarkers, ownArtifact).slice(0, CITATION_LIMITS.missing)
       : [];
   return {
     type: "citation_note",
