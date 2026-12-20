@@ -2470,6 +2470,24 @@ describe("U2 — one verdict after every wait: ended, then past its time (410), 
     },
   );
 
+  it("a piece sent again, cancelled while it waits for another upload's write (`space`): 409 upload_cancelled (it was 200) — the upload ended", async () => {
+    const t = await aWaitsBehindB({ bothIn: true });
+    const again = put(t.app, t.f.cookies.owner, t.conv.id, t.a, 2, t.pieces[1]!);
+    // It is in the room order, waiting behind B's write — only then is it cancelled.
+    await vi.waitFor(() => expect(t.calls.n).toBe(1), { timeout: 5000 });
+    expect((await cancel(t.app, t.f.cookies.owner, t.a)).statusCode).toBe(200);
+    t.gate.release();
+    const r = await again;
+    expect((await t.bPiece).statusCode).toBe(200);
+    expect([r.statusCode, r.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    // A's file gone (B's only left); a later request answered how it ended.
+    expect(bigFiles(t.dataDir)).toHaveLength(1);
+    expect(t.app.bigUploads!.size).toBe(1);
+    const fin = await finish(t.app, t.f.cookies.owner, t.conv.id, t.a);
+    expect([fin.statusCode, fin.json()]).toEqual([409, { error: "upload_cancelled" }]);
+    expect(t.app.files!.list(t.conv.id)).toEqual([]);
+  });
+
   it("a piece sent again with other bytes (their own hash right) that comes in past the hour: 410, not 409 upload_piece_conflict", async () => {
     const clock = { t: 1_000_000 };
     const { app, f, dataDir } = await newApp({ clock });
@@ -2560,6 +2578,58 @@ describe("U2 — one verdict after every wait: ended, then past its time (410), 
     expect([r.statusCode, r.json()]).toEqual([410, { error: "upload_expired" }]);
     expect(bigFiles(dataDir)).toEqual([]);
     expect(app.bigUploads!.size).toBe(0);
+  });
+
+  it("a new piece all written, its last verdict waiting in the room order (`space`) while the hour passes: 410 — never taken, nothing of it left (review: the verdict before the wait went unseen)", async () => {
+    const clock = { t: 1_000_000 };
+    let lastWrite: (() => void) | undefined;
+    const { app, f, dataDir } = await newApp({
+      clock,
+      extra: {
+        bigUploads: {
+          writeAt: async (fh, buf, offset, length, position) => {
+            const n = (await fh.write(buf, offset, length, position)).bytesWritten;
+            // Piece 2's last chunk (it ends at 2 × PIECE), still inside its own step of the room order.
+            if (position + n === 2 * PIECE) lastWrite?.();
+            return n;
+          },
+        },
+      },
+    });
+    const conv = app.conversations!.create(f.users.owner.id);
+    const uploadId = crypto.randomUUID();
+    const [p1, p2] = piecesOf(m4a(2 * PIECE));
+    await start(app, f.cookies.owner, conv.id, { uploadId, name: "a.m4a", bytes: 2 * PIECE });
+    expect((await put(app, f.cookies.owner, conv.id, uploadId, 1, p1!)).statusCode).toBe(200);
+    clock.t += 59 * 60_000;
+    const calls = spaceCalls(app);
+    let free!: () => void;
+    const held = new Promise<void>((r) => (free = r));
+    let behind = 0;
+    lastWrite = () => {
+      lastWrite = undefined;
+      // Another step queued in the room order right after the piece's last write: its last verdict waits behind it.
+      void calls.own(() => held);
+      behind = calls.n;
+    };
+    const pending = put(app, f.cookies.owner, conv.id, uploadId, 2, p2!);
+    // All of it written (and synced); its last verdict is in the room order, behind the one held.
+    await vi.waitFor(
+      () => {
+        expect(behind).toBeGreaterThan(0);
+        expect(calls.n).toBe(behind + 1);
+      },
+      { timeout: 5000 },
+    );
+    clock.t += 2 * 60_000;
+    free();
+    const r = await pending;
+    expect([r.statusCode, r.json()]).toEqual([410, { error: "upload_expired" }]);
+    expect(bigFiles(dataDir)).toEqual([]);
+    expect(app.bigUploads!.size).toBe(0);
+    const fin = await finish(app, f.cookies.owner, conv.id, uploadId);
+    expect([fin.statusCode, fin.json()]).toEqual([410, { error: "upload_expired" }]);
+    expect(app.files!.list(conv.id)).toEqual([]);
   });
 
   it("a piece taken, then waiting to let its room go while 6 hours since the start pass: that piece is 200, the next request 410", async () => {
