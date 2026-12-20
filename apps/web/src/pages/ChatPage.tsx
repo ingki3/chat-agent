@@ -1470,7 +1470,7 @@ const noVersion = () => 0;
  */
 function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boolean; onRetry: () => void }) {
   const lists = useBigUploads()?.lists;
-  useSyncExternalStore(lists?.subscribe ?? noLists, lists?.version ?? noVersion);
+  useSyncExternalStore(lists?.subscribe ?? noLists, lists?.version ?? noVersion, lists?.version ?? noVersion);
   if (e.confirmed)
     return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" sendTag={e.tag} />;
   return (

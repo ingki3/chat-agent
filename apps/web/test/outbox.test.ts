@@ -750,7 +750,7 @@ describe("the tray (#308 RY6)", () => {
 });
 
 describe("rows", () => {
-  it("restored chips carry the server's file name", () => {
+  it("restored chips carry no file name of their own — not the one picked, not the server's (#376 U3 review 4)", () => {
     const chips = sentChips(
       [
         {
@@ -758,7 +758,7 @@ describe("rows", () => {
           name: "로컬-sk-secret.txt",
           bytes: 1,
           status: "done",
-          file: { id: "f1", name: "로컬-[숨김].txt" } as never,
+          file: { id: "f1", name: "로컬-[숨김].txt", kind: "txt" } as never,
         },
         {
           key: "a2",
@@ -770,7 +770,8 @@ describe("rows", () => {
       ],
       ["f1"],
     );
-    expect(chips.map((c) => c.name)).toEqual(["로컬-[숨김].txt"]);
+    // Named by its id when drawn (the account's one name): the chip keeps only its kind.
+    expect(chips.map((c) => c.name)).toEqual(["TXT 파일"]);
   });
 
   it("a send whose answer was lost, edited in another tab: the server's replaced tag settles it — never without", async () => {

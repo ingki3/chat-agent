@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import type { QueryClient } from "@tanstack/react-query";
-import { FILE_LIMITS, type UploadedFile } from "@agentlee/shared";
+import { FILE_LIMITS, REDACTED, type UploadedFile } from "@agentlee/shared";
 import {
   ApiError,
   BIG_EXPIRED_TEXT,
@@ -123,6 +123,35 @@ export function placesTaken(o: { list: readonly UploadedFile[]; underWay: Iterab
   return n;
 }
 
+/** A file by its kind alone ('M4A 파일'): what is said where its name is not known (#376 U3 review 3). */
+export const kindName = (kind: string | null | undefined): string =>
+  kind ? `${kind.toUpperCase()} 파일` : "파일";
+
+/** The masks a name carries (the server's `[숨김]`). */
+const masksIn = (name: string): number => name.split(REDACTED).length - 1;
+
+/**
+ * Of two names the server gave one file, the one to show (#376 U3 review 4) — the one rule for every pair, whichever
+ * came first: the server only ever masks a file's name further (a secret registered later, on every list and answer),
+ * never back, so the more masked is the later one, and the safe one. The same: it. As masked, yet not the same: which
+ * is later is not known — undefined, shown by neither (its kind, or counted) until a list read after both names it.
+ */
+export function saferName(a: string, b: string): string | undefined {
+  if (a === b) return a;
+  const ma = masksIn(a);
+  const mb = masksIn(b);
+  return ma === mb ? undefined : ma > mb ? a : b;
+}
+
+type Named = {
+  /** The read that named it (its number), or the clock when an answer did (`list: false`). */
+  seq: number;
+  list: boolean;
+  name: string;
+  /** Two names as masked and not the same, heard since this number: none shown until a list read started after it. */
+  doubt?: number;
+};
+
 type Change = { seq: number } & ({ saved: UploadedFile } | { sent: ReadonlySet<string>; messageId: string });
 
 /**
@@ -151,8 +180,11 @@ export class FileLists {
   private readonly gone = new Set<string>();
   /** Uploads cancelled on the server: none of their files is there (U1), whatever answer names one later. */
   private readonly cancelledIds = new Set<string>();
-  /** Each file's newest name: by the list that had it (its read's number), above any answer (`list: false`). */
-  private readonly names = new Map<string, { seq: number; list: boolean; name: string }>();
+  /**
+   * Each file's one name (#376 U3 reviews 2–4): the newest list's that had it (its read's number) — an older list or an
+   * answer (a stored file's, a finish asked again) taken only when it is masked further (`saferName`).
+   */
+  private readonly names = new Map<string, Named>();
   private readonly listeners = new Set<() => void>();
   private ver = 0;
 
@@ -186,12 +218,7 @@ export class FileLists {
     const seq = this.tick();
     const got = await via(conversationId, signal);
     let renamed = false;
-    for (const f of got) {
-      const was = this.names.get(f.id);
-      if (was && was.list && was.seq >= seq) continue;
-      renamed ||= was?.name !== f.name;
-      this.names.set(f.id, { seq, list: true, name: f.name });
-    }
+    for (const f of got) renamed = this.hear(f.id, f.name, seq, true) || renamed;
     const at = this.at(conversationId);
     if (seq > at.seq) {
       at.seq = seq;
@@ -243,7 +270,7 @@ export class FileLists {
     return out
       .filter((f) => this.stands(f))
       .map((f) => {
-        const name = this.nameFor(f.id, conversationId, given) ?? f.name;
+        const name = this.nameFor(f.id, conversationId, given) ?? kindName(f.kind);
         return name === f.name ? f : { ...f, name };
       });
   }
@@ -255,7 +282,7 @@ export class FileLists {
   now(file: UploadedFile, fallback?: readonly UploadedFile[]): UploadedFile | undefined {
     if (!this.stands(file)) return undefined;
     const row = this.view(file.conversationId, fallback)?.find((f) => f.id === file.id);
-    if (!row) return { ...file, name: this.nameFor(file.id) ?? file.name };
+    if (!row) return { ...file, name: this.nameFor(file.id) ?? kindName(file.kind) };
     return row.messageId === null && file.messageId !== null ? { ...row, messageId: file.messageId } : row;
   }
 
@@ -267,9 +294,22 @@ export class FileLists {
    */
   nameFor(fileId: string, conversationId?: string, fallback?: readonly UploadedFile[]): string | undefined {
     const n = this.names.get(fileId);
+    if (n?.doubt !== undefined) return undefined;
     if (n?.list || conversationId === undefined || !fallback || this.held.get(conversationId)?.list)
       return n?.name;
     return fallback.find((f) => f.id === fileId)?.name ?? n?.name;
+  }
+
+  /**
+   * A file named somewhere else too (#376 U3 review 4) — a message's file, as the server gave it with the message: the
+   * name to show by the same rule (`saferName`) with the account's — its own when the account never had the file;
+   * undefined when which is later is not known.
+   */
+  nameWith(fileId: string, given: string | null | undefined): string | undefined {
+    const n = this.names.get(fileId);
+    if (!n) return given ?? undefined;
+    if (n.doubt !== undefined) return undefined;
+    return given == null ? n.name : saferName(n.name, given);
   }
 
   /** `nameFor` by the account alone (its lists and answers). */
@@ -282,7 +322,7 @@ export class FileLists {
     const kept = files.filter((f) => this.stands(f));
     for (const f of kept) {
       const seq = this.tick();
-      if (!this.names.has(f.id)) this.names.set(f.id, { seq, list: false, name: f.name });
+      this.hear(f.id, f.name, seq, false);
       this.at(f.conversationId).changes.push({ seq, saved: f });
     }
     for (const c of new Set(kept.map((f) => f.conversationId))) this.publish(c);
@@ -317,6 +357,37 @@ export class FileLists {
     this.cancelledIds.clear();
     this.names.clear();
     this.ver++;
+  }
+
+  /**
+   * A name the server gave the file (#376 U3 review 4): a list read's (`list`, numbered by its start) or an answer's
+   * (numbered when it came). A list read started after every name heard so far is the newest word — taken, unless it is
+   * masked less than the one held (never back to a name a secret was masked out of); anything else is taken only when
+   * it is masked further. As masked yet not the same: an older list gives way to the newer one; with an answer, none is
+   * shown until such a read. True when what is shown changed.
+   */
+  private hear(fileId: string, name: string, seq: number, list: boolean): boolean {
+    const was = this.names.get(fileId);
+    let next: Named;
+    if (!was) next = { seq, list, name };
+    else if (list && seq > was.seq && seq > (was.doubt ?? 0))
+      next = {
+        seq,
+        list,
+        name: saferName(was.name, name) === was.name && was.name !== name ? was.name : name,
+      };
+    else {
+      const pick = saferName(was.name, name);
+      // (An older list than the one that named it, as masked: the newer list's word stands.)
+      if (pick === was.name || (pick === undefined && list && was.list && was.doubt === undefined))
+        return false;
+      next =
+        pick === undefined
+          ? { ...was, doubt: was.doubt ?? this.tick() }
+          : { seq: was.seq, list: was.list, name };
+    }
+    this.names.set(fileId, next);
+    return next.name !== was?.name || (next.doubt === undefined) !== (was?.doubt === undefined);
   }
 
   private stands(f: UploadedFile): boolean {

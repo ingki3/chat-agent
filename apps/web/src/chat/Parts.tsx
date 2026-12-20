@@ -1,4 +1,4 @@
-import { Fragment, memo, useId, useMemo, useState } from "react";
+import { Fragment, memo, useId, useMemo, useState, useSyncExternalStore } from "react";
 import {
   exactNumber,
   figureMarkers,
@@ -10,6 +10,7 @@ import {
 import { Link } from "react-router";
 import { files } from "../api.js";
 import { useFileViewHref } from "../files/context.js";
+import { kindName, useBigUploads } from "./big-upload.js";
 import { PlainText, RichText } from "./RichText.js";
 import type { MarkdownCite } from "./Markdown.js";
 import { CitationMarkers } from "../citations/CitationMarker.js";
@@ -296,6 +297,10 @@ const PartView = memo(function PartView({
   }
 });
 
+/** No account (a shared page, a screen alone): nothing to hear of. */
+const noLists = () => () => {};
+const noVersion = () => 0;
+
 /**
  * A file of the conversation (#22, #49): a download link to the original, and — where the conversation is known —
  * "보기", the viewer of its extracted text (#24; a link: click or tap, nothing needs hover).
@@ -312,14 +317,23 @@ export function FileRef({
   preview?: boolean;
 }) {
   const view = useFileViewHref()(part.fileId);
-  const kind = preview ? fileKindOf(part.name ?? "") : undefined;
+  // Its name as the account names it now (#376 U3 review 4): the message's own, unless the account has the file named
+  // further since — the same name for the link, the image's text and every label; not known which, by its kind.
+  const lists = useBigUploads()?.lists;
+  useSyncExternalStore(lists?.subscribe ?? noLists, lists?.version ?? noVersion, lists?.version ?? noVersion);
+  const given = part.name ?? undefined;
+  const named = lists ? lists.nameWith(part.fileId, given) : given;
+  const kind = fileKindOf(given ?? "");
+  const name = named ?? (given === undefined ? undefined : kindName(kind));
+  const shown = { ...part, name };
+  if (!preview) return <FileChip part={shown} view={view} />;
   const media =
     kind === "png" || kind === "jpg" || kind === "webp"
       ? "image"
       : kind === "mp3" || kind === "m4a" || kind === "wav"
         ? "audio"
         : undefined;
-  const chip = <FileChip part={part} view={view} />;
+  const chip = <FileChip part={shown} view={view} />;
   if (!media) return chip;
   return (
     <span className="fileref-media" data-testid="file-ref-media">
@@ -328,7 +342,7 @@ export function FileRef({
           <img
             className="fileref-image"
             src={files.url(part.fileId, true)}
-            alt={part.name ?? "이미지"}
+            alt={name ?? "이미지"}
             loading="lazy"
             data-testid="file-ref-image"
           />
@@ -339,7 +353,7 @@ export function FileRef({
           controls
           preload="metadata"
           src={files.url(part.fileId, true)}
-          aria-label={`${part.name ?? "음성"} 재생`}
+          aria-label={`${name ?? "음성"} 재생`}
           data-testid="file-ref-audio"
         />
       )}

@@ -25,7 +25,9 @@ import {
   zipRefusalText,
   zipSkippedOf,
 } from "../api.js";
-import { FileLists, placesTaken, progressOf, uploadOf, useBigUploads } from "./big-upload.js";
+import { FileLists, kindName, placesTaken, progressOf, uploadOf, useBigUploads } from "./big-upload.js";
+
+export { kindName };
 import { watchExtract } from "./extract-watch.js";
 
 /**
@@ -909,9 +911,6 @@ export function chipName(a: Attachment): string {
   if (a.zip) return "ZIP 파일";
   return kindName(fileKindOf(a.name));
 }
-
-/** A file by its kind alone ('M4A 파일'): what is said where its name is not known (#376 U3 review 3). */
-export const kindName = (kind: string | undefined): string => (kind ? `${kind.toUpperCase()} 파일` : "파일");
 
 export function AttachmentChips({
   items,
