@@ -416,6 +416,17 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
           1500,
         );
     });
+
+  // #362 U5: an SVG's own families at the largest version (512 KiB, UTF-8 bytes) — each within its meter.
+  it("svg: its own families at 512 KiB within 1,500 ms", { timeout: 20_000 }, () => {
+    for (const [name, make] of Object.entries(own.svg!)) {
+      const content = make(512 * KB);
+      expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);
+      const t = performance.now();
+      checkVersion({ version: 1, title: "t", kind: "svg", content });
+      expect(performance.now() - t, name).toBeLessThan(1500);
+    }
+  });
 });
 
 describe("addresses: road names with a building number, lots with a hyphenated number or 번지", () => {

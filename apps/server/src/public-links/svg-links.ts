@@ -17,8 +17,8 @@ import { URL_ATTRIBUTES, type HtmlSink } from "./html-links.js";
  *   not on the page).
  * - ATTLIST defaults (the first for a name; `#FIXED` too) are added to each element of that name written without
  *   them; a namespace a default declares is declared there. At most 8 URL attributes: a constant per element.
- * - Its own limit (a meter, not the browser's): the characters entities put in (`EXPANSION`, in proportion to the
- *   version's size) — the browser expands an entity at each reference, which grows faster than the document. Reading
+ * - Its own limit (a meter, not the browser's): the characters entities put in and the defaults applied (16 each,
+ *   `DEFAULT_COST`; `EXPANSION`, in proportion to the version's size) — the browser expands an entity at each reference, which grows faster than the document. Reading
  *   stops there; `readSvg` then answers `true` (the count is the one before that point).
  */
 export function readSvg(svg: string, sink: HtmlSink): boolean {
@@ -29,7 +29,7 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
     throw stop;
   });
   const meter = { left: EXPANSION(svg.length) };
-  const dtd: Dtd = { entities: new Map(), defaults: new Map() };
+  const dtd: Dtd = { entities: new Map(), defaults: new Map(), named: new Map() };
   /** The prefixes declared around the current element (each declaration counted), and each open element's own. */
   const bound = new Map<string, number>([["xml", 1]]);
   const declared: string[][] = [];
@@ -55,7 +55,7 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
     const defaults = dtd.defaults.get(tag.name);
     const added: [string, string][] = [];
     if (defaults) {
-      meter.left -= defaults.length;
+      meter.left -= DEFAULT_COST * defaults.length;
       if (meter.left < 0) {
         capped = true;
         throw stop;
@@ -110,6 +110,8 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
 /** xml-rs' `DEFAULT_MAX_ENTITY_EXPANSION_DEPTH` and `…_LENGTH` (characters waiting to be read). */
 const MAX_DEPTH = 10;
 const MAX_WAITING = 1_000_000;
+/** What a default applied to an element costs on the meter (a namespace it declares, a prefix checked: 16 characters). */
+const DEFAULT_COST = 16;
 /** The meter: characters entities may put in a version of `length` (UTF-16 units), and defaults applied. */
 export const EXPANSION = (length: number) => 4_000_000 + 8 * length;
 
@@ -118,6 +120,8 @@ type Dtd = {
   entities: Map<string, string>;
   /** ATTLIST defaults by the element's name as written: [the attribute's name as written, its value]. */
   defaults: Map<string, [string, string][]>;
+  /** The names `defaults` holds for each element. */
+  named: Map<string, Set<string>>;
 };
 type Meter = { left: number };
 
@@ -649,7 +653,13 @@ function attlistDecl(src: Source, dtd: Dtd, meter: Meter): "ok" | "error" | "cap
     if (value !== undefined) {
       let list = dtd.defaults.get(element);
       if (!list) dtd.defaults.set(element, (list = []));
-      if (!list.some(([n]) => n === attribute)) list.push([attribute, value]);
+      // The first default for a name is kept (a set of the names: one step each).
+      let names = dtd.named.get(element);
+      if (!names) dtd.named.set(element, (names = new Set()));
+      if (!names.has(attribute)) {
+        names.add(attribute);
+        list.push([attribute, value]);
+      }
     }
   }
 }
