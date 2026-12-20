@@ -29,7 +29,7 @@ export const users = sqliteTable("users", {
   initialDefaults: text("initial_defaults", { mode: "json" }).$type<unknown>(),
   /** The user's own defaults (FR-12.1·12.3), saved from settings; null = none saved yet. */
   defaults: text("defaults", { mode: "json" }).$type<unknown>(),
-  /** Youth account (PRD NFR 청소년 — the son, 고2): its runs get the youth safety and learning-support instructions. */
+  /** Youth account (PRD NFR 청소년): its runs get the youth safety and learning-support instructions. */
   youth: integer("youth", { mode: "boolean" }).notNull().default(false),
   createdAt: integer("created_at").notNull().default(now),
   updatedAt: integer("updated_at").notNull().default(now),
