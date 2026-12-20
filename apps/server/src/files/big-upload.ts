@@ -58,6 +58,12 @@ import { StoreLateError, UPLOAD_ID, type FileRow, type FileStore } from "./store
  * - **Its deadlines** (an hour after its last piece, 6 hours after its start — Q3 A): looked at again after every wait
  *   that may cross them — the piece's receive, its write in place (before its hash, count and time change), the fsync,
  *   the file-write lock (inside it) — and every `sweepMs` (which also stops a piece still coming in).
+ * - **Its verdict** (U2 — one, `verdict`): ended meanwhile (how it ended), then past its time (410), then — a piece —
+ *   the volume short (507); else it goes on. Given right after the last wait before each success, inside it: a new
+ *   piece's hold of room and its taking (each in the room order, `space`, where the hold or the taking happens in the
+ *   same step), a piece sent again (in the room order too), the finish (inside the file-write lock, as `store.add`'s
+ *   `late` — only kept there; the upload is ended outside the lock). After that the answer stands: a wait still to
+ *   come (letting a piece's room go) changes nothing — what ends the upload meanwhile shows at its next request.
  * - **Its room** (review 3: what is held is what is written): every unfinished upload holds its declared size of
  *   `totalBytes` (exactly that much fits — spec ③). A piece needs the margin plus what every piece being received still
  *   writes plus its own length before it writes, and the margin plus what the others still write once it is in, before
@@ -175,6 +181,9 @@ export type BigUploadsOptions = {
 
 /** A piece being received: its length, and how much of it is written. */
 type Piece = { expected: number; written: number };
+
+/** What the one verdict found (U2): the upload ended meanwhile, its time past (410), the volume short (507). */
+type Verdict = "ended" | "upload_expired" | "upload_disk_full";
 
 const keyOf = (userId: string, uploadId: string) => `${userId}:${uploadId}`;
 
@@ -402,16 +411,18 @@ export class BigUploads {
     }
     const wrong = this.checkPiece(s, got, i.sha, expected);
     if (wrong) return wrong;
-    // In only after its time (sent again across the hour): never answered as taken (Q3 A).
+    // In only after its time (sent again across the hour): never answered as taken (Q3 A) — looked at before its bytes
+    // are told apart, so a late piece is 410 whatever it holds.
     if (this.expired(s)) return this.endWith(s, "upload_expired");
     // Other bytes for a piece it has: the upload ends.
     if (s.shas[i.seq - 1] !== (got as { sha256: string }).sha256)
       return this.endWith(s, "upload_piece_conflict");
-    // The volume before this answer of success too, as for a new piece (review 4: the last piece sent again was 200
-    // with the volume below the margin, and the finish then stored it).
-    const still = await this.space(() => this.free() >= this.limits.freeMargin + this.toCome());
-    if (s.ended) return this.endedAnswer(s);
-    if (!still) return this.endWith(s, "upload_disk_full");
+    // Its verdict after its wait in the room order (U2: its time was looked at only before it): ended, its time, the
+    // volume — as for a new piece (review 4: the last piece sent again was 200 with the volume below the margin).
+    const no = await this.space(() =>
+      this.verdict(s, () => this.free() >= this.limits.freeMargin + this.toCome()),
+    );
+    if (no) return this.answerOf(s, no);
     return { ok: true, status: 200, body: { received: s.received } };
   }
 
@@ -428,13 +439,14 @@ export class BigUploads {
     expected: number,
   ): Promise<BigOutcome<{ received: number }> | "aborted"> {
     const p: Piece = { expected, written: 0 };
-    // Room on the volume for its length, with what the pieces being received still write — looked at and held at once.
-    const room = await this.space(() => {
-      if (this.free() < this.limits.freeMargin + this.toCome() + expected) return false;
-      this.writing.add(p);
-      return true;
+    // Its verdict after its wait in the room order (U2) — ended, its time, room on the volume for its length with what
+    // the pieces being received still write — and its room held in that same step: nothing written past its time.
+    const first = await this.space(() => {
+      const no = this.verdict(s, () => this.free() >= this.limits.freeMargin + this.toCome() + expected);
+      if (!no) this.writing.add(p);
+      return no;
     });
-    if (!room) return this.endWith(s, "upload_disk_full");
+    if (first) return this.answerOf(s, first);
     let fh: FileHandle | undefined;
     let taken = false;
     s.stop = new AbortController();
@@ -468,17 +480,21 @@ export class BigUploads {
       }
       const wrong = this.checkPiece(s, got, i.sha, expected);
       if (wrong) return wrong;
-      // The volume once it is in, before any success answer: over the margin with what the other pieces still write.
-      const still = await this.space(() => this.free() >= this.limits.freeMargin + this.toCome(p));
-      if (s.ended) return this.endedAnswer(s);
-      if (!still) return this.endWith(s, "upload_disk_full");
-      // In only after its time — written meanwhile, never taken (Q3 A): the last wait (its write, the room) is behind it.
-      if (this.expired(s)) return this.endWith(s, "upload_expired");
-      taken = true;
-      s.hash = hash;
-      s.shas.push((got as { sha256: string }).sha256);
-      s.received += (got as { bytes: number }).bytes;
-      s.lastAt = this.now();
+      // Once it is in, its verdict after its last wait (the room order — U2): ended, its time (in only after it: written
+      // meanwhile, never taken — Q3 A), the volume over the margin with what the other pieces still write. Taken in that
+      // same step: its hash, count and time.
+      const done = got as { sha256: string; bytes: number };
+      const no = await this.space(() => {
+        const v = this.verdict(s, () => this.free() >= this.limits.freeMargin + this.toCome(p));
+        if (v) return v;
+        taken = true;
+        s.hash = hash;
+        s.shas.push(done.sha256);
+        s.received += done.bytes;
+        s.lastAt = this.now();
+        return undefined;
+      });
+      if (no) return this.answerOf(s, no);
       return { ok: true, status: 200, body: { received: s.received } };
     } finally {
       s.stop = undefined;
@@ -555,6 +571,9 @@ export class BigUploads {
       }
       if (!matches) return this.endWith(s, "file_type_mismatch");
       let row: FileRow;
+      // Its verdict inside the file-write lock (U2): only kept there — the upload is ended outside it (U1: nothing else
+      // in that step).
+      const late: { no?: Verdict | undefined } = {};
       try {
         this.o.fault?.("store");
         row = await this.o.store.add({
@@ -566,12 +585,16 @@ export class BigUploads {
           bytes: s.bytes,
           sha256: s.hash.copy().digest("hex"),
           tmp: s.tmp,
-          // Ended, or past its time, while it waited for the file-write lock (a backup): nothing is stored.
-          late: () => s.ended !== undefined || this.expired(s),
+          // Ended, or past its time, while it waited for the file-write lock (a backup): nothing is stored. True only
+          // with a refusal (kept); its success is false.
+          late: () => {
+            late.no = this.verdict(s);
+            return late.no !== undefined;
+          },
         });
       } catch (e) {
+        if (e instanceof StoreLateError && late.no) return this.answerOf(s, late.no);
         if (s.ended) return this.endedAnswer(s);
-        if (e instanceof StoreLateError) return this.endWith(s, "upload_expired");
         return this.endWith(s, storeRefusal(e) ?? "upload_failed");
       }
       this.endNow(s, "file_ok");
@@ -715,6 +738,23 @@ export class BigUploads {
   /** A request of an upload that ended while it waited: how it ended (stored: it is no longer one under way). */
   private endedAnswer(s: Session) {
     return this.refusal(s.ended === undefined || s.ended === "file_ok" ? "upload_not_found" : s.ended);
+  }
+
+  /**
+   * The one verdict after a wait (U2 — docs/ops.md §24.1): ended meanwhile, then past its time (410), then — a piece,
+   * given its `room` — the volume short (507); `undefined`: it goes on. Synchronous, and it ends nothing (`answerOf`
+   * does, at the finish outside the file-write lock).
+   */
+  private verdict(s: Session, room?: () => boolean): Verdict | undefined {
+    if (s.ended) return "ended";
+    if (this.expired(s)) return "upload_expired";
+    if (room && !room()) return "upload_disk_full";
+    return undefined;
+  }
+
+  /** A verdict's answer: how the upload ended, or its end now. */
+  private answerOf(s: Session, no: Verdict) {
+    return no === "ended" ? this.endedAnswer(s) : this.endWith(s, no);
   }
 
   /** Before a piece or the finish changes anything: ended meanwhile (how), a cancel of it on record, past its time. */
