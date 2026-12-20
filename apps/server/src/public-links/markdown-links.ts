@@ -1,5 +1,6 @@
 import { isVisualLang, parseVisualBlock, UNCLOSED_REASON, visualFailText } from "@agentlee/shared";
 import { visualBlockHtml } from "../artifacts/visual.js";
+import { MathCapped, MathMeter, mathTexts } from "./math-texts.js";
 import { decodeMarkdownReferences } from "./references.js";
 
 /**
@@ -11,8 +12,8 @@ import { decodeMarkdownReferences } from "./references.js";
  * - `text(t, link)`: each text node of the page — split where the page has an element (emphasis, code, a link, a
  *   break…), its character references read — with the address of the link it is in;
  * - `html(h)`: a visual block's markup (#265: drawn as its page draws it).
- * Footnotes (GFM) are on the page when called — from anywhere, a definition no one sees included. Text inside math is
- * its source (the page's annotation; a `\text{…}` inside it is counted once, as written).
+ * Footnotes (GFM) are on the page when called — from anywhere, a definition no one sees included. Math is drawn as
+ * the renderer draws it (`math-texts.ts`: its MathML's texts, its source among them).
  */
 export type PageSink = {
   link: (href: string) => void;
@@ -41,15 +42,6 @@ const hasSpaceOrControl = (t: string) => {
   return false;
 };
 
-/**
- * The text nodes math has on the page besides its source (KaTeX's MathML keeps the source as its annotation): the
- * arguments of the commands it writes as text (`\\text{…}` and its kin, `\\operatorname{…}`).
- */
-const mathTexts = (source: string): string[] =>
-  [
-    ...source.matchAll(/\\(?:text(?:rm|tt|bf|it|sf|normal|up|md)?|mbox|hbox|operatorname)\s*\{([^{}]*)\}/g),
-  ].map((m) => m[1]!);
-
 /** A label as micromark matches labels: white space collapsed, case folded. */
 const normalize = (label: string) =>
   label
@@ -58,8 +50,15 @@ const normalize = (label: string) =>
     .toLowerCase()
     .toUpperCase();
 
-/** Backslash escapes and character references read (a destination, a title, a label, text). */
-const unescape = (s: string) => decodeMarkdownReferences(s.replace(/\\([!-/:-@[-`{-~])/g, "$1"));
+/**
+ * Backslash escapes and character references read (a destination, a title, a label, text), from the left in one pass:
+ * an escaped `&` is a character, never the start of a reference (#362 U7, row 11).
+ */
+const unescape = (s: string) =>
+  s.replace(
+    /\\([!-/:-@[-`{-~])|&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{0,31});/g,
+    (m, c?: string) => c ?? decodeMarkdownReferences(m),
+  );
 
 /** micromark's `normalizeUri`: what is not allowed in an address percent-encoded (a valid `%XX` kept). */
 function normalizeUri(value: string): string {
@@ -672,7 +671,7 @@ type Delim = {
 type Tok =
   | { t: "text"; s: string; opener?: boolean }
   | Delim
-  | { t: "atom"; href?: string; s: string; more?: string[] }
+  | { t: "atom"; href?: string; s: string; math?: boolean }
   | { t: "break" }
   | { t: "openLink"; href: string; image: boolean }
   | { t: "closeLink" };
@@ -696,6 +695,7 @@ function inlines(
   out: PageSink,
   hrefs: Map<string, string>,
   sources: Map<string, string>,
+  meter: MathMeter | undefined,
 ): void {
   const n = s.length;
   const esc = new Uint8Array(n);
@@ -1084,7 +1084,7 @@ function inlines(
         continue;
       }
       const source = s.slice(j, other).replace(/\n/g, " ");
-      toks.push({ t: "atom", s: source, more: mathTexts(source) });
+      toks.push({ t: "atom", s: source, math: true });
       i = other;
       while (s[i] === "$") i++;
       continue;
@@ -1154,7 +1154,8 @@ function inlines(
       let link: { href: string; end: number } | undefined;
       if (o?.active) {
         const labelText = s.slice(o.at + (o.image ? 2 : 1), i);
-        const defined = defs.get(normalize(labelText));
+        // A label holds at most 999 characters (longer text is not looked up: nested brackets stay linear, U7).
+        const defined = labelText.length <= 999 && defs.size ? defs.get(normalize(labelText)) : undefined;
         if (s[i + 1] === "(") {
           const r = resource(i + 1);
           if (r) link = { href: r.dest, end: r.end };
@@ -1283,11 +1284,16 @@ function inlines(
         break;
       case "atom":
         flush();
+        if (t.math) {
+          // Math is drawn here, in the page's order (a link before it in the paragraph is counted first): its text
+          // nodes as the renderer's KaTeX makes them, metered (a document no one sees is not drawn).
+          for (const m of meter ? mathTexts(t.s, false, meter) : [t.s]) out.text(m, links.at(-1));
+          break;
+        }
         if (t.href !== undefined) {
           out.link(t.href);
           if (t.s) out.text(t.s, t.href);
         } else if (t.s) out.text(t.s, links.at(-1));
-        for (const m of t.more ?? []) out.text(m, links.at(-1));
         break;
       case "openLink":
         flush();
@@ -1431,29 +1437,40 @@ function emphasis(toks: Tok[], list: readonly number[]): [number, number][] {
   return pairs;
 }
 
-/** A Markdown text's page (above), handed to `sink`. Linear. */
-export function readMarkdown(md: string, sink: PageSink): void {
+/**
+ * A Markdown text's page (above), handed to `sink`. Linear: the math on the page is drawn with the renderer's KaTeX
+ * under a meter (`math-texts.ts`, `limit` — a test may set another); past it the reading stops where it is, in the
+ * page's order, and `capped` is true (what was handed out is the page before that point).
+ */
+export function readMarkdown(md: string, sink: PageSink, limit?: number): { capped: boolean } {
   const { body, notes, again, defs } = blocksOf(md);
   const labels = new Set(notes.keys());
   const called = new Set<string>();
+  const meter = new MathMeter(limit);
   // Every block is read (a call in a footnote no one calls still puts its footnote on the page); what is on the page
   // is handed out: the document, then each called footnote.
   const quiet: PageSink = { link: () => {}, text: () => {}, html: () => {} };
   const hrefs = new Map<string, string>();
   const sources = new Map<string, string>();
   const read = (items: Item[], to: PageSink) => {
+    const drawn = to === quiet ? undefined : meter;
     for (const item of items) {
-      if (item.kind === "inline") inlines(item.text, defs, labels, called, to, hrefs, sources);
+      if (item.kind === "inline") inlines(item.text, defs, labels, called, to, hrefs, sources, drawn);
       else if (item.kind === "text") to.text(item.text, undefined);
       else if (item.kind === "lines") {
         const text = item.lines.join(slurps(item.slurp) ? "" : "\n");
-        to.text(text, undefined);
-        if (item.math) for (const m of mathTexts(text)) to.text(m, undefined);
+        for (const t of item.math && drawn ? mathTexts(text, true, drawn) : [text]) to.text(t, undefined);
       } else to.html(item.html);
     }
   };
-  read(body, sink);
-  read(again, quiet);
-  for (const items of notes.values()) read(items, quiet);
-  for (const [label, items] of notes) if (called.has(label)) read(items, sink);
+  try {
+    read(body, sink);
+    read(again, quiet);
+    for (const items of notes.values()) read(items, quiet);
+    for (const [label, items] of notes) if (called.has(label)) read(items, sink);
+  } catch (e) {
+    if (!(e instanceof MathCapped)) throw e;
+    return { capped: true };
+  }
+  return { capped: false };
 }

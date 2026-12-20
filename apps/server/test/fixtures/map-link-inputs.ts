@@ -107,6 +107,8 @@ export const MARKDOWN_LINKS: readonly (readonly [string, number])[] = [
   // #362 round 5, found against the renderer: a line that only looks like a fence goes on in a footnote's text (a
   // footnote never called is not on the page).
   ["[^1]: 각주\n``` x`y\n" + `${G} `, 0],
+  // #362 U7 (part 1's MARKDOWN_PENDING, row 11): a reference after a backslash in a destination is not read.
+  ["[지도](https://www.google.com/ma\\&#112;s)", 0],
 ];
 
 const S = `xmlns="http://www.w3.org/2000/svg"`;
@@ -280,25 +282,9 @@ export const SVG_ROWS: readonly (readonly [string, number])[] = [
 /**
  * #362 design v2–v5 table (rows 8–31, 37 — part 1, U4): the rows the check counts as the page does already, put with
  * the tables below; and the rows it does not count so yet (`*_PENDING`: the page's count, pinned by the browser test
- * and the renderer here — the check gives another number before part 2's unit U7). Part 2 moves each row into its table as
- * the unit that fixes it lands (U5: the SVG rows, now in `SVG_ROWS`; U6: the HTML rows, in `HTML_LINKS`, `HTML_TEXT`).
+ * and the renderer here — the check gave another number before part 2's units). Part 2 moved each row into its table as the
+ * unit that fixed it landed (U5: `SVG_ROWS`; U6: `HTML_LINKS`, `HTML_TEXT`; U7: `MARKDOWN_LINKS`, `MARKDOWN_TEXT`).
  */
-
-/** Markdown rows the check does not count as the renderer's page does yet: [Markdown, the page's count]. */
-export const MARKDOWN_PENDING: readonly (readonly [string, number])[] = [
-  // 11: a reference in a destination is not decoded after a backslash — no map link.
-  ["[지도](https://www.google.com/ma\\&#112;s)", 0],
-  // 12, 13: math whose page text is the address.
-  ["$\\text{https://www.google.com/ma}\\text{ps}$", 1],
-  [`$\\verb|${G}|$`, 1],
-  ["$\\def\\m{www.google.com/ma}\\text{\\m ps}$", 1],
-  // U7 (the renderer's page): math whose text a macro with arguments, \let or \newcommand makes; a reference in \text.
-  [`$\\def\\f#1{\\text{#1}}\\f{${G}}$`, 1],
-  ["$\\def\\f#1#2{\\text{#2#1}}\\f{ps}{https://www.google.com/ma}$", 1],
-  [`$\\let\\t\\text\\t{${G}}$`, 1],
-  [`$\\newcommand{\\m}{${G}}\\text{\\m}$`, 1],
-  [`$\\text{${G}&lt;}$`, 0],
-];
 
 /** Markdown versions whose map address the page shows as text, not a link: counted where it ends at `/maps`. */
 export const MARKDOWN_TEXT: readonly (readonly [string, number])[] = [
@@ -327,6 +313,16 @@ export const MARKDOWN_TEXT: readonly (readonly [string, number])[] = [
   [`$\\text{--- ${G}}$`, 1],
   [`$$\n\\text{${G}}\n$$`, 1],
   [`$\\url{${G}}$`, 0],
+  // #362 U7 (part 1's MARKDOWN_PENDING, rows 12–13 and more): math whose text on the page is the address — drawn
+  // with the renderer's KaTeX.
+  ["$\\text{https://www.google.com/ma}\\text{ps}$", 1],
+  [`$\\verb|${G}|$`, 1],
+  ["$\\def\\m{www.google.com/ma}\\text{\\m ps}$", 1],
+  [`$\\def\\f#1{\\text{#1}}\\f{${G}}$`, 1],
+  ["$\\def\\f#1#2{\\text{#2#1}}\\f{ps}{https://www.google.com/ma}$", 1],
+  [`$\\let\\t\\text\\t{${G}}$`, 1],
+  [`$\\newcommand{\\m}{${G}}\\text{\\m}$`, 1],
+  [`$\\text{${G}&lt;}$`, 0],
 ];
 
 /** The attributes a page's addresses are in (an element's link or its loaded resource). */

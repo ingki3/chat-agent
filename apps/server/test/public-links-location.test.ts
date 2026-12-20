@@ -6,10 +6,10 @@ import {
   METERED_AFTER,
   METERED_BEFORE,
   METERED_HEAVY,
+  random,
   HTML_TEXT,
   isGoogleMap,
   MARKDOWN_LINKS,
-  MARKDOWN_PENDING,
   MARKDOWN_TEXT,
   markdownDocuments,
   G,
@@ -25,6 +25,8 @@ import {
 } from "../src/public-links/check.js";
 import { EXPANSION } from "../src/public-links/svg-links.js";
 import { HTML_WORK_LIMIT, readHtml } from "../src/public-links/html-links.js";
+import { readMarkdown } from "../src/public-links/markdown-links.js";
+import { MATH_WORK_LIMIT, substitutionCost } from "../src/public-links/math-texts.js";
 
 /**
  * #362 Q4 B (C11): the public link's pre-check also warns about where something is — Korean addresses, coordinate pairs
@@ -209,6 +211,83 @@ describe("the HTML meter: reading stops between two tokens (#362 U6, design rows
   });
 });
 
+describe("the math meter: KaTeX's own work, counted before it happens (#362 U7, design rows 39, 42, 45)", () => {
+  const read = (md: string, limit?: number) => {
+    let n = 0;
+    const r = readMarkdown(
+      md,
+      {
+        link: (h) => (n += isGoogleMap(h) ? 1 : 0),
+        text: (t) => (n += countMapLinks(t)),
+        html: () => {},
+      },
+      limit,
+    );
+    return { n, ...r };
+  };
+
+  it("row 42: what pasting arguments costs is what KaTeX's splices move and put in, from the last token back", () => {
+    // KaTeX's own pasting (`expandOnce`), counting each splice's moved and inserted elements.
+    const reference = (tokens: { text: string }[], args: { text: string }[][]) => {
+      const t = tokens.slice();
+      let cost = t.length;
+      for (let i = t.length - 1; i >= 0; --i) {
+        if (t[i]!.text !== "#") continue;
+        if (i === 0) break;
+        const next = t[--i]!.text;
+        if (next === "#") {
+          cost += t.length - (i + 2);
+          t.splice(i + 1, 1);
+        } else if (/^[1-9]$/.test(next)) {
+          const arg = args[+next - 1] ?? [];
+          cost += t.length - (i + 2) + arg.length;
+          t.splice(i, 2, ...arg);
+        } else break;
+      }
+      return cost;
+    };
+    const next = random(362);
+    const pick = () => ["#", "#", "1", "2", "9", "a", "b", "#"][Math.floor(next() * 8)]!;
+    for (let k = 0; k < 2_000; k++) {
+      const tokens = Array.from({ length: Math.floor(next() * 40) }, () => ({ text: pick() }));
+      const args = Array.from({ length: 9 }, () =>
+        Array.from({ length: Math.floor(next() * 6) }, () => ({ text: "x" })),
+      );
+      expect(substitutionCost(tokens, args)).toBe(reference(tokens, args));
+    }
+  });
+
+  it("row 42: a body of `##` pasted again and again — the renderer's count under the meter, stopped before pasting past it", () => {
+    // The pasted `#`s are KaTeX's error then: the page shows the source (its address before a space: 1).
+    const md = `$\\def\\f#1{${"##".repeat(60)}\\text{#1}}\\f{${G} }$`;
+    expect(countMapLinks(markdownHtml(md), "html")).toBe(1);
+    expect(read(md)).toMatchObject({ n: 1, capped: false });
+    expect(read(md, 100)).toMatchObject({ n: 0, capped: true });
+    expect(MATH_WORK_LIMIT).toBe(4_000_000);
+  });
+
+  it("row 45: past the meter the links before the math in the page's order are counted — those after it are not", () => {
+    const heavy = `$\\def\\m{${"x".repeat(200)}}\\text{${"\\m".repeat(50)}}$`;
+    // Two links, then math past a small limit: 2; math first: none before it.
+    expect(read(`[가](${G}) [나](${G}/b) ${heavy} [다](${G}/c)`, 5_000)).toMatchObject({
+      n: 2,
+      capped: true,
+    });
+    expect(read(`${heavy} [가](${G}) [나](${G}/b)`, 5_000)).toMatchObject({ n: 0, capped: true });
+    // Under the limit: the whole page.
+    expect(read(`[가](${G}) [나](${G}/b) ${heavy} [다](${G}/c)`)).toMatchObject({ n: 3, capped: false });
+  });
+
+  it("row 39: a function macro taking its own arguments and a macro inside a macro's argument are drawn as the renderer draws them", () => {
+    for (const md of [
+      `$\\text{\\@ifnextchar[{${G}}{x}[}$`,
+      `$\\def\\g#1{#1}\\def\\f#1{\\text{\\g{#1}}}\\f{${G}}$`,
+      `$\\def\\f#1#2#3#4#5#6#7#8#9{\\text{#9#8#7#6#5#4#3#2#1}}\\f{ps}{ma}{m/}{co}{e.}{gl}{oo}{.g}{www}$`,
+    ])
+      expect(read(md).n, md).toBe(countMapLinks(markdownHtml(md), "html"));
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
@@ -264,10 +343,12 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     hashHash: (size) => `$\\def\\f#1{${"##".repeat(size / 2)}}\\f{x}$`,
     entitySpaces: (size) =>
       `<!DOCTYPE svg [<!ENTITY t "&#9;">]><svg>${fill(`<a href="&t;${G}"/>`, size)}</svg>`,
-    // #362 U6 (part 1's quadratic rows, and the meter's): nested elements and their text, repeated reconstruction,
+    // #362 U6–U7 (part 1's quadratic rows, and the meter's): nested elements and their text, nested brackets (U7),
+    // repeated reconstruction,
     // formatting elements with distinct attributes reconstructed after each paragraph (the browser's own work grows
     // with the square: the meter stops it), many attributes with long names adopted.
     nestedElements: (size) => fill("<span>x", size),
+    nestedBracketsText: (size) => "[".repeat(size / 2) + G + "]".repeat(size / 2),
     reconstructions: (size) => fill("<b><i><u><s>x<p>", size),
     distinctFormatting: (size) =>
       `<p>${Array.from({ length: Math.floor(size / 20) }, (_, i) => `<b id=${i}>`).join("")}</p>${fill("<p>x</p>", size / 2)}`,
@@ -431,41 +512,6 @@ describe("checkVersion: the warning fields", () => {
         }
     },
   );
-});
-
-/**
- * #362 design v2–v5 (part 1, U4): rows and families the check does not yet count as the page does, or not in linear
- * time — recorded before part 2's units (U5 SVG, U6 HTML, U7 Markdown and math) fix them; `fails` until then. The
- * page's own count is pinned here (the renderer) and in the browser test (HTML, SVG). Part 2 moves each into its table
- * or family as the unit that fixes it lands.
- */
-describe("not yet as the page counts (#362 part 1: recorded before the fix)", () => {
-  it.fails.each(MARKDOWN_PENDING)("Markdown %s → %d", (markdown, n) => {
-    expect(countMapLinks(markdown, "markdown")).toBe(n);
-  });
-  it.each(MARKDOWN_PENDING)("the renderer's page of %s → %d", (markdown, n) => {
-    expect(countMapLinks(markdownHtml(markdown), "html")).toBe(n);
-  });
-
-  // Row 17 (round 6 P1): nested brackets — at head 35–58× the time for 8× the size (32 → 256 KiB). Recorded cheaply
-  // here (one run at each of two sizes, the shards' time budget): 8× the size in under 20× the time, as
-  // `expectLinear`'s first stage. Part 2 puts it with the families above, at their sizes (nested elements and repeated
-  // reconstruction are there since U5–U6).
-  const KB = 1024;
-  const QUADRATIC: [string, "html" | "svg" | "markdown", (size: number) => string, number][] = [
-    ["nestedBracketsText", "markdown", (size) => "[".repeat(size / 2) + G + "]".repeat(size / 2), 64 * KB],
-  ];
-  it.fails.each(QUADRATIC)("%s (%s): 8× the size in under 20× the time", (_name, kind, make, large) => {
-    const time = (content: string) => {
-      const t0 = performance.now();
-      checkVersion({ version: 1, title: "t", kind, content });
-      return performance.now() - t0;
-    };
-    time(make(large / 16)); // warm up
-    const a = time(make(large / 8));
-    const b = time(make(large));
-    expect(b / Math.max(a, 10)).toBeLessThan(20);
-  });
 });
 
 describe("math the renderer cannot draw, and what math writes (#362 rows 31, 40)", () => {
