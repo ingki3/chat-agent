@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BIG_FILE_KINDS,
   FILE_ACCEPT,
   FILE_LIMITS,
   fileKindOf,
@@ -24,7 +25,7 @@ import {
   zipRefusalText,
   zipSkippedOf,
 } from "../api.js";
-import { progressOf, useBigUploads } from "./big-upload.js";
+import { placesTaken, progressOf, useBigUploads } from "./big-upload.js";
 import { watchExtract } from "./extract-watch.js";
 
 /**
@@ -170,21 +171,6 @@ export function restoreChips(
 const NO_LIST: readonly UploadedFile[] = [];
 
 /**
- * Leaving the page while picked files wait for their list (#376 review 4): the browser asks first — as it does while a
- * big upload is under way (`BigUploads`). Released once they are on their way (or failed).
- */
-function holdUnload(): () => void {
-  const win = typeof window === "undefined" ? undefined : window;
-  if (!win) return () => {};
-  const ask = (e: Event) => {
-    e.preventDefault();
-    (e as BeforeUnloadEvent).returnValue = "";
-  };
-  win.addEventListener("beforeunload", ask);
-  return () => win.removeEventListener("beforeunload", ask);
-}
-
-/**
  * `conversation()`: the conversation to upload to (the new-chat screen makes one on the first file);
  * `known`: the conversation's files on the server (sent ones count towards the 20 too) — undefined while they are not
  * read yet (#376 review 3: never taken for an empty list — files picked meanwhile are counted on a read of their own,
@@ -192,7 +178,8 @@ function holdUnload(): () => void {
  * another device — come back as chips, so they can be sent or removed (review #102).
  */
 export function useAttachments(
-  conversation: () => Promise<string>,
+  /** `signal`: the caller no longer waits (#376 U3 — a new chat's decision is cut once nothing waits for it). */
+  conversation: (signal?: AbortSignal) => Promise<string>,
   known: readonly UploadedFile[] | undefined,
   /** #308: the files of messages on their way (`Outbox.heldFiles`). */
   held?: () => ReadonlySet<string>,
@@ -209,7 +196,7 @@ export function useAttachments(
      * The new chat's conversation still to be decided (#376 review 4): a fresh read of where its files go — its list —
      * or undefined once decided (the list given counts then, as for any conversation).
      */
-    fresh?: (() => Promise<readonly UploadedFile[]> | undefined) | undefined;
+    fresh?: ((signal?: AbortSignal) => Promise<readonly UploadedFile[]> | undefined) | undefined;
   } = {},
 ) {
   const qc = useQueryClient();
@@ -229,6 +216,13 @@ export function useAttachments(
   const seen = useRef(new Set<string>((initial ?? []).flatMap((a) => (a.file ? [a.file.id] : []))));
   /** Server files deleted from here: no longer counted, even before the server list is fetched again. */
   const gone = useRef(new Set<string>());
+  /**
+   * Files stored from here (#376 U3 I3-3 — an upload's answer, a zip's, a big file's finish) not in the list given yet:
+   * counted with it — until it has them.
+   */
+  const savedHere = useRef(new Map<string, UploadedFile>());
+  /** Chips waiting for where they go, by the pick they came with: that pick's wait ends once none of them is left. */
+  const waits = useRef(new Map<string, { keys: Set<string>; cut: AbortController }>());
   /** Chips removed while their upload was still under way, with their cancel request (true: cancelled). */
   const cancelled = useRef(new Map<string, Promise<boolean>>());
   /** Zips' entries left out (#372 C8), below the chips. */
@@ -277,6 +271,7 @@ export function useAttachments(
   useEffect(() => {
     if (known === undefined) return;
     latest.current = known;
+    for (const f of known) savedHere.current.delete(f.id);
     restoreChips(known, seen.current, register, watch, heldRef.current?.(), underWay.current);
     // A finished file the list now shows as sent — from another tab — is never offered to be sent again (#376 review
     // 2, the zip's rule): its chip goes, whichever way it came (restored from a list, added here, brought back from the
@@ -308,27 +303,18 @@ export function useAttachments(
   const addNow = useCallback(
     (picked: readonly File[], folders: number, list: readonly UploadedFile[] | undefined) => {
       const at = list ?? NO_LIST;
-      const mine = new Set(itemsRef.current.flatMap((x) => (x.file ? [x.file.id] : [])));
-      // A listed file of an upload still on its chip here is counted as that chip, not again (#361 review 2). A
-      // chip taken out no longer counts: its file does, until its cancel is done (review 3).
-      const uploading = new Set(
-        itemsRef.current.flatMap((x) => (x.status === "uploading" && x.uploadId ? [x.uploadId] : [])),
+      // The places rule (#376 U3 I3-3, the account's too): the list's files by id — with the ones stored from here
+      // since and without the ones cancelled or removed — then each upload under way with no file there yet: this
+      // composer's (a chip's) and, its conversation known, every composer's and big upload's there. A chip whose file
+      // is no longer in the list (removed elsewhere) holds nothing; a failed one nothing.
+      const mine = itemsRef.current.flatMap((x) =>
+        x.status === "uploading" && x.uploadId ? [x.uploadId] : [],
       );
-      const ours = (f: UploadedFile) =>
-        mine.has(f.id) || (f.uploadId !== null && uploading.has(uploadOf(f.uploadId)!));
-      // A zip being unpacked (#372) holds as many places as the list already shows of it — one at least; its files
-      // sent meanwhile from another tab among them (review 1).
-      const listedOf = (uploadId: string) =>
-        at.filter((f) => uploadOf(f.uploadId) === uploadId && !gone.current.has(f.id)).length;
-      const places = (x: Attachment) =>
-        x.status === "failed"
-          ? 0
-          : x.zip && x.status === "uploading"
-            ? Math.max(1, listedOf(x.uploadId!))
-            : 1;
-      let taken =
-        at.filter((f) => !ours(f) && !gone.current.has(f.id)).length +
-        itemsRef.current.reduce((n, x) => n + places(x), 0);
+      let taken = placesTaken({
+        list: at,
+        changes: { saved: savedHere.current.values(), removed: gone.current },
+        underWay: [...mine, ...(big && conversationId !== undefined ? big.underWay(conversationId) : [])],
+      });
       const next: { a: Attachment; file: File }[] = [];
       for (const file of picked) {
         // Its places not counted here (`list` unknown: a big one — the account's uploads count them at its start).
@@ -372,6 +358,8 @@ export function useAttachments(
               cancelled.current.delete(a.key);
               return;
             }
+            // Under way there (#376 U3 I3-3): every composer's places count it until it is stored, failed or cancelled.
+            big?.enlist(uploadId, id);
             if (a.zip) {
               const got = await filesApi.uploadZip(id, file, uploadId);
               for (const f of got.files) seen.current.add(f.id);
@@ -380,9 +368,15 @@ export function useAttachments(
               if (cancel) {
                 cancelled.current.delete(a.key);
                 if (await cancel) for (const f of got.files) gone.current.add(f.id);
+                big?.delist(uploadId);
                 void qc.invalidateQueries({ queryKey: ["files", id] });
                 return;
               }
+              big?.delist(uploadId);
+              // Cancelled on the server (its answer late — from any screen, #376 U3): never taken.
+              if (big?.isCancelled(uploadId)) return;
+              for (const f of got.files) savedHere.current.set(f.id, f);
+              big?.lists.saved(got.files);
               void qc.invalidateQueries({ queryKey: ["files", id] });
               // Its entries take the zip's chip's place, in zip order, each watched like an upload — but none the
               // latest list shows as sent already (from another tab, say: review 1), never offered to be sent again.
@@ -414,9 +408,15 @@ export function useAttachments(
               cancelled.current.delete(a.key);
               // Cancelled: its place is free at once (review 3), before the list is read again.
               if (await cancel) gone.current.add(uploaded.id);
+              big?.delist(uploadId);
               void qc.invalidateQueries({ queryKey: ["files", id] });
               return;
             }
+            big?.delist(uploadId);
+            // Cancelled on the server (its answer late — from any screen, #376 U3): never taken.
+            if (big?.isCancelled(uploadId)) return;
+            savedHere.current.set(uploaded.id, uploaded);
+            big?.lists.saved([uploaded]);
             // The conversation's list is fetched again: if this composer is gone meanwhile (the new chat moved to
             // its conversation while this upload ran), the composer there shows the file as an unsent chip
             // (review #102 4차). This one has it in `seen` and does not add it twice.
@@ -427,6 +427,7 @@ export function useAttachments(
           } catch (e) {
             const listed = underWay.current.get(uploadId) ?? [];
             underWay.current.delete(uploadId);
+            big?.delist(uploadId);
             // Cancelled (the server answers `upload_cancelled`) or failed after the chip went: nothing to show.
             if (cancelled.current.delete(a.key)) return;
             patch(a.key, { status: "failed", error: a.zip ? zipRefusalText(e) : errorText(e) });
@@ -442,7 +443,7 @@ export function useAttachments(
         })();
       }
     },
-    [big, conversation, fromNewChat, qc, register, watch],
+    [big, conversation, conversationId, fromNewChat, qc, register, watch],
   );
   /**
    * Picked files. Their places counted on the list given — unless it is not known for sure (#376 review 4): not read
@@ -450,31 +451,47 @@ export function useAttachments(
    * once — they hold them from the pick (another screen and back, the page asking before it is left) and count their
    * places right before their start — and the others wait for a fresh read, shown as waiting chips, their places
    * counted on it: whether this composer is still there or not, as an upload goes on (leaving the page meanwhile, the
-   * browser asks first).
+   * browser does not ask — only a big upload under way makes it ask, #376 U3 I3-5).
    */
   const add = useCallback(
     (picked: Iterable<File>, folders = 0) => {
       const files = [...picked];
-      // (Folders alone: nothing to decide.)
-      const freshRead = files.length ? freshRef.current?.() : undefined;
-      if (freshRead === undefined && (known !== undefined || !files.length))
+      // Only files that can go at all ask where they go (#376 U3 I3-2: a type, a size or an empty file refused here
+      // decides nothing — refused at once, as ever).
+      const goes = files.filter((f) => precheck(f, 0) === undefined);
+      const refusedNow = files.filter((f) => !goes.includes(f));
+      const cut = new AbortController();
+      const freshRead = goes.length ? freshRef.current?.(cut.signal) : undefined;
+      if (freshRead === undefined && (known !== undefined || !goes.length))
         return addNow(files, folders, existing);
-      const now = big ? files.filter((f) => isBigUpload(f.name, f.size)) : [];
-      if (now.length) addNow(now, 0, undefined);
-      const later = files.filter((f) => !now.includes(f));
+      // Big ones go to the account's uploads at once — each waits for where it goes itself (its ✕ ends that wait).
+      const bigs = big ? goes.filter((f) => isBigUpload(f.name, f.size)) : [];
+      const later = goes.filter((f) => !bigs.includes(f));
+      if (bigs.length) addNow(bigs, 0, undefined);
+      if (refusedNow.length || folders) addNow(refusedNow, folders, NO_LIST);
+      if (!later.length) {
+        // (This pick's own wait is not needed: its big ones wait on their own.)
+        void freshRead?.catch(() => {});
+        cut.abort();
+        return;
+      }
       const placeholders = later.map((file): Attachment => ({
         key: `a${++seq}`,
         name: file.name,
         bytes: file.size,
         status: "uploading",
       }));
-      const refused = Array.from({ length: folders }, folderChip);
-      itemsRef.current = [...itemsRef.current, ...placeholders, ...refused];
-      setItems((xs) => [...xs, ...placeholders, ...refused]);
-      // (Big ones only: their uploads read it — the same read.)
-      if (!later.length) return void freshRead?.catch(() => {});
-      const release = holdUnload();
-      const read = freshRead ?? (async () => filesApi.list(await conversation()))();
+      itemsRef.current = [...itemsRef.current, ...placeholders];
+      setItems((xs) => [...xs, ...placeholders]);
+      // Their wait — no leaving-the-page question for it (#376 U3 I3-5): ✕ on the last of them ends it.
+      const group = { keys: new Set(placeholders.map((a) => a.key)), cut };
+      for (const a of placeholders) waits.current.set(a.key, group);
+      const read =
+        freshRead ??
+        (async () => {
+          const id = await conversation(cut.signal);
+          return big ? big.lists.read(id, undefined, (c) => filesApi.list(c)) : filesApi.list(id);
+        })();
       void read
         .then(
           (listed) => {
@@ -488,10 +505,13 @@ export function useAttachments(
             if (still.length) addNow(still, 0, listed);
           },
           (e: unknown) => {
+            if (cut.signal.aborted) return;
             for (const a of placeholders) patch(a.key, { status: "failed", error: errorText(e) });
           },
         )
-        .finally(release);
+        .finally(() => {
+          for (const a of placeholders) waits.current.delete(a.key);
+        });
     },
     [addNow, big, conversation, existing, known],
   );
@@ -534,11 +554,12 @@ export function useAttachments(
       if (!alive.current) return;
       for (const e of big.list()) {
         let chip = itemsRef.current.find((x) => x.uploadId === e.uploadId || x.file?.uploadId === e.uploadId);
-        if (
-          !chip &&
-          (conversationId === undefined || e.conversationId !== conversationId || discarded.has(e.uploadId))
-        )
-          continue;
+        // Brought in: this conversation's — or, on a new-chat screen, the new chat's still waiting to know where it
+        // goes (#376 U3 I3-1: a screen back before it was decided shows it at once).
+        const ours =
+          (conversationId !== undefined && e.conversationId === conversationId) ||
+          (fromNewChat && e.fromNewChat && e.conversationId === undefined);
+        if (!chip && (!ours || discarded.has(e.uploadId))) continue;
         // Taken first: the news its taking sends finds it gone (and so does any composer after this one).
         if ((e.state === "done" || e.state === "failed") && !big.take(e.uploadId)) continue;
         if (e.state === "done" && e.file) {
@@ -546,8 +567,10 @@ export function useAttachments(
           seen.current.add(file.id);
           underWay.current.delete(e.uploadId);
           void qc.invalidateQueries({ queryKey: ["files", file.conversationId] });
-          // Sent meanwhile from another tab, as the latest list shows (#376 review 1): never offered again — no chip.
-          if (sentIn(latest.current).has(file.id)) {
+          savedHere.current.set(file.id, file);
+          // Sent meanwhile from another tab, as the latest list shows (#376 review 1) — or as its finish said, asked
+          // again after a lost answer (U2): never offered again — no chip.
+          if (sentIn(latest.current).has(file.id) || file.messageId !== null) {
             big.discard(e.uploadId);
             if (chip) {
               const gone = chip.key;
@@ -605,21 +628,31 @@ export function useAttachments(
     };
     sync();
     return big.subscribe(sync);
-  }, [big, conversationId, qc, watch]);
+  }, [big, conversationId, fromNewChat, qc, watch]);
 
   const remove = useCallback(
     (key: string) => {
       const a = itemsRef.current.find((x) => x.key === key);
       setItems((xs) => xs.filter((x) => x.key !== key));
       setNotes((ns) => ns.filter((n) => n.key !== key));
+      // A chip waiting for where it goes: the last of its pick gone, that wait ends (#376 U3 I3-2).
+      const wait = waits.current.get(key);
+      if (wait) {
+        waits.current.delete(key);
+        wait.keys.delete(key);
+        if (!wait.keys.size) wait.cut.abort();
+      }
       if (!a || a.status === "failed") return;
       // A big upload (#376): under way — nothing more of it is sent, the server's cancel below ends it there; finished —
       // its file is no longer an unsent attachment (a new chat no longer goes on with its conversation for it).
       const own = a.uploadId ?? uploadOf(a.file?.uploadId);
       if (own && a.status === "uploading") big?.cancel(own);
       else if (own) big?.discard(own);
-      // Its cancel says the account that started it (another session's is refused — #308).
-      const bigOne = a.big === true || (a.file !== undefined && isBigUpload(a.file.name, a.file.bytes));
+      // Its cancel says the account that started it (another session's is refused — #308). A file restored from a list:
+      // by its kind and size, never by its name (the server's, masked — #376 U3).
+      const bigOne =
+        a.big === true ||
+        (a.file !== undefined && BIG_FILE_KINDS.has(a.file.kind) && a.file.bytes > FILE_LIMITS.bytes);
       // Cancelled on the server by upload id, whether the upload is under way, stored or not yet arrived (review #102
       // 6차) — a zip with all its entries (#372); a file from before upload ids, and one entry of a zip taken out alone,
       // by its file id. A failed cancel just leaves the file in the conversation (it comes back as a chip on the next
@@ -643,6 +676,8 @@ export function useAttachments(
           // Their places are free at once: its file, or the ones the latest list shows for its upload (review 3).
           const listed = uploadId ? (underWay.current.get(uploadId) ?? []) : [];
           for (const id of [fileId, ...listed.map((f) => f.id)]) if (id) gone.current.add(id);
+          // The account knows (#376 U3): out of what is under way, out of its lists, its late answer never taken.
+          big?.cancelled(uploadId, [...(a.file ? [a.file] : []), ...listed]);
           done();
           return true;
         },
@@ -698,11 +733,27 @@ export function useAttachments(
    */
   const reconcile = useCallback(async () => {
     const id = await conversation();
-    const list = await filesApi.list(id);
-    void qc.invalidateQueries({ queryKey: ["files", id] });
+    // The account's read (#376 U3 I3-4): numbered with every other — an older one never lands after it.
+    const list = big ? await big.lists.read(id, undefined, (c) => filesApi.list(c)) : await filesApi.list(id);
+    if (!big) void qc.invalidateQueries({ queryKey: ["files", id] });
     const unsent = new Set(list.flatMap((f) => (f.messageId === null ? [f.id] : [])));
     setItems((xs) => xs.filter((x) => !x.file || unsent.has(x.file.id)));
-  }, [conversation, qc]);
+  }, [big, conversation, qc]);
+  /**
+   * The chips as shown (#376 U3): a file's name is the newest list's for the same id when it has it — the server masks
+   * names again on every list — whichever came first, the list or the answer that stored it.
+   */
+  const named = useMemo(() => {
+    const byId = new Map(existing.map((f) => [f.id, f]));
+    let renamed = false;
+    const out = items.map((x) => {
+      const row = x.file && byId.get(x.file.id);
+      if (!row || !x.file || row.name === x.file.name) return x;
+      renamed = true;
+      return { ...x, name: row.name, file: { ...x.file, name: row.name } };
+    });
+    return renamed ? out : items;
+  }, [items, existing]);
   const uploading = items.some((x) => x.status === "uploading");
   // Never a file this session has discarded (a chip restored from a list read before its delete finished).
   const ready = items.flatMap((x) =>
@@ -731,7 +782,7 @@ export function useAttachments(
   /** The latest list is read and its chips are in (a send of a new chat waits for that — #376 review 3). */
   const settled = useCallback(() => known !== undefined && latest.current === known, [known]);
   return {
-    items,
+    items: named,
     add,
     remove,
     sent,

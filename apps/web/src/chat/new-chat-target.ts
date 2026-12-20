@@ -39,9 +39,16 @@ export type TargetDeps = {
   closed: () => boolean;
   /**
    * The one write of the conversation's list to the page's cache (`["files", id]`), newest read only — `older`: the
-   * page's read on its way started before it (`writeFilesList`).
+   * page's read on its way started before it (`writeFilesList`). None: the account's lists write it (#376 U3).
    */
-  writeList: (conversationId: string, list: readonly UploadedFile[], older: boolean) => void;
+  writeList?: (conversationId: string, list: readonly UploadedFile[], older: boolean) => void;
+  /**
+   * The account's newest list of the conversation (#376 U3 I3-4: its reads, and what was confirmed since — stored,
+   * removed, sent): what a send's check and where files go are decided on. None: this target's newest read.
+   */
+  latest?: (conversationId: string) => readonly UploadedFile[] | undefined;
+  /** Its decision is no longer under way (the account may let the new chat's slot go). */
+  idle?: () => void;
   /** Pause before a read that failed for a break is read again. */
   retryMs?: number;
 };
@@ -98,7 +105,9 @@ type Answer = { seq: number; read: TargetRead; goesOn: boolean };
 export type FilesTo = { goesOn: true; list: readonly UploadedFile[] } | { goesOn: false };
 
 /**
- * The owner (one per new-chat screen). Three states, each with one lifetime (review 4):
+ * The owner (one per new chat, held by the account while its decision or its conversation's making is under way —
+ * #376 U3: a screen back meanwhile goes on with the same; once both are over and no screen is open, it goes, and the
+ * next screen decides afresh). Three states, each with one lifetime (review 4):
  * - the screen's view (`state`, its listeners, the page's cache): from `open` to `close` — only a read newer than the
  *   last applied changes it, and none after `close` (`open` again — React's StrictMode — starts a new lifetime: a read
  *   of an earlier one changes nothing);
@@ -123,6 +132,12 @@ export class NewChatTarget {
   /** Where its files go, once decided (with the list it was decided on). */
   private decided: FilesTo | undefined;
   private deciding: Promise<FilesTo> | undefined;
+  /** Cuts the decision's read once nothing waits for it any more (#376 U3 I3-2). */
+  private cut: AbortController | undefined;
+  /** What waits for the decision under way: files on their way somewhere (each one's ✕ lets go). */
+  private waiters = 0;
+  /** The newest list read (by when its read started): this target's or the page's. */
+  private newest: { seq: number; list: readonly UploadedFile[] } | undefined;
   private isSent = false;
   private readonly listeners = new Set<() => void>();
 
@@ -140,12 +155,15 @@ export class NewChatTarget {
 
   snapshot = (): TargetState => this.state;
 
-  /** The screen is there (again): its first read. Its answer is the first decision — unless a newer read came first. */
+  /**
+   * The screen is there (again): its first read. Its answer is the first decision — unless a newer read came first. A
+   * decision under way (a screen back before it came, #376 U3): that one is the read — it lands on this screen.
+   */
   open(): void {
     this.isClosed = false;
     const life = ++this.life;
     const c = this.candidate;
-    if (c === undefined) return;
+    if (c === undefined || this.deciding) return;
     const gone = () => this.isClosed || life !== this.life;
     void this.read(c, () => gone() || this.d.closed()).then((a) => {
       if (a && !gone()) this.apply(c, a);
@@ -162,6 +180,11 @@ export class NewChatTarget {
     return (
       this.candidate !== undefined && !this.isSent && this.decided === undefined && this.state.kind !== "own"
     );
+  }
+
+  /** Its decision is under way (the new chat's slot is kept for a screen back meanwhile — #376 U3). */
+  get busy(): boolean {
+    return this.deciding !== undefined;
   }
 
   /**
@@ -183,8 +206,14 @@ export class NewChatTarget {
     const a = await this.read(c, () => this.isClosed || life !== this.life || this.d.closed());
     if (!a) return { drop: [] };
     this.apply(c, a);
+    // On the newest list (#376 U3: a page read started after this one and answered first — a file removed or sent
+    // there — or a send confirmed meanwhile), never on this read's own if it is older.
     const unsent = new Set(
-      a.read.gone ? [] : a.read.list.filter((f) => f.messageId === null).map((f) => f.id),
+      a.read.gone
+        ? []
+        : this.listNow(c, a.read.list)
+            .filter((f) => f.messageId === null)
+            .map((f) => f.id),
     );
     const accounted = new Set([...fileIds, ...shown, ...this.d.held()]);
     const holds =
@@ -211,12 +240,47 @@ export class NewChatTarget {
    * screen's own conversation. Decided by that read itself, whether the screen is there or not (review 4: never by an
    * older view). The first message queued: where it went.
    */
-  forFiles(): Promise<FilesTo> {
+  forFiles(signal?: AbortSignal): Promise<FilesTo> {
     const c = this.candidate;
     if (c === undefined) return Promise.resolve({ goesOn: false });
     if (this.isSent || this.decided !== undefined || this.state.kind === "own")
       return Promise.resolve(this.where());
-    return (this.deciding ??= this.decide(c).finally(() => (this.deciding = undefined)));
+    if (!this.deciding) {
+      const cut = new AbortController();
+      this.cut = cut;
+      this.waiters = 0;
+      this.deciding = this.decide(c, cut.signal).finally(() => {
+        if (this.cut === cut) {
+          this.deciding = undefined;
+          this.cut = undefined;
+        }
+        this.d.idle?.();
+      });
+    }
+    // Each file waiting for it (#376 U3 I3-2): ✕ ends its wait at once; the last one gone, the read is cut (and not
+    // read again) — nothing decided, the next file reads afresh.
+    const deciding = this.deciding;
+    const cut = this.cut;
+    this.waiters++;
+    return new Promise<FilesTo>((resolve, reject) => {
+      let done = false;
+      const leave = (cancelled: boolean) => {
+        if (done) return false;
+        done = true;
+        signal?.removeEventListener("abort", onAbort);
+        if (--this.waiters === 0 && cancelled && this.cut === cut) cut?.abort();
+        return true;
+      };
+      const onAbort = () => {
+        if (leave(true)) reject(new DOMException("cut", "AbortError"));
+      };
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      deciding.then(
+        (v) => leave(false) && resolve(v),
+        (e: unknown) => leave(false) && reject(e),
+      );
+    });
   }
 
   /**
@@ -230,22 +294,36 @@ export class NewChatTarget {
       const list = await this.d.readFiles(c, signal);
       // Cancelled (a newer write of the target's): it is not in the cache.
       if (!signal?.aborted) this.landed = Math.max(this.landed, seq);
+      this.noteNewest(seq, list);
       return list;
     } finally {
       if (this.pageSeq === seq) this.pageSeq = undefined;
     }
   }
 
-  /** As decided (or, its first message queued, as the screen showed it): its list the newest the screen has. */
+  /**
+   * As decided (or, its first message queued, as the screen showed it) — with the newest list there is (#376 U3: a read
+   * that decided after the screen was gone is newer than what the screen showed).
+   */
   private where(): FilesTo {
     const s = this.state;
-    if (this.isSent) return s.kind === "goesOn" ? { goesOn: true, list: s.list } : { goesOn: false };
-    if (this.decided?.goesOn !== true) return { goesOn: false };
-    return s.kind === "goesOn" ? { goesOn: true, list: s.list } : this.decided;
+    const goes = this.isSent ? s.kind === "goesOn" : this.decided?.goesOn === true;
+    if (!goes) return { goesOn: false };
+    const shown = s.kind === "goesOn" ? s.list : this.decided?.goesOn === true ? this.decided.list : [];
+    return { goesOn: true, list: this.listNow(this.candidate!, shown) };
   }
 
-  private async decide(c: string): Promise<FilesTo> {
-    const a = await this.read(c, () => this.d.closed());
+  /** The newest list of the conversation: the account's, else this target's newest read — else `fallback`. */
+  private listNow(c: string, fallback: readonly UploadedFile[]): readonly UploadedFile[] {
+    return this.d.latest?.(c) ?? this.newest?.list ?? fallback;
+  }
+
+  private noteNewest(seq: number, list: readonly UploadedFile[]): void {
+    if (!this.newest || seq > this.newest.seq) this.newest = { seq, list };
+  }
+
+  private async decide(c: string, signal?: AbortSignal): Promise<FilesTo> {
+    const a = await this.read(c, () => this.d.closed() || signal?.aborted === true, signal);
     // The account gone: nothing goes anywhere.
     if (!a) return { goesOn: false };
     // The screen gone: its view stays as it was — this read decides.
@@ -260,15 +338,21 @@ export class NewChatTarget {
     return this.where();
   }
 
-  private async read(c: string, stopped: () => boolean): Promise<Answer | undefined> {
+  private async read(c: string, stopped: () => boolean, signal?: AbortSignal): Promise<Answer | undefined> {
     const seq = ++this.seq;
     for (;;) {
       const asked = this.underWay();
       let read: TargetRead;
       try {
-        const [list, hasMessages] = await Promise.all([this.d.readFiles(c), this.d.readHasMessages(c)]);
+        const [list, hasMessages] = await Promise.all([
+          this.d.readFiles(c, signal),
+          this.d.readHasMessages(c),
+        ]);
         read = { gone: false, list, hasMessages };
+        this.noteNewest(seq, list);
       } catch (e) {
+        // Cut (nothing waits for it any more): no answer, not read again.
+        if (signal?.aborted) return undefined;
         const brief =
           isBreak(e) || (e instanceof ApiError && (e.status === 408 || e.status === 429 || e.status >= 500));
         if (!brief) read = { gone: true };
@@ -305,7 +389,7 @@ export class NewChatTarget {
     if (!a.read.gone && a.seq > this.landed) {
       this.landed = a.seq;
       // The page's read on its way is cancelled first unless it is known to be newer (started after this one).
-      this.d.writeList(c, a.read.list, !(this.pageSeq !== undefined && this.pageSeq > a.seq));
+      this.d.writeList?.(c, a.read.list, !(this.pageSeq !== undefined && this.pageSeq > a.seq));
     }
     // Its first message went there: it stays the pair whatever a later read says (its list only).
     if (this.isSent) {

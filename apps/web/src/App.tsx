@@ -212,7 +212,8 @@ function AccountData({
   // its sends starts nothing more.
   const [outbox] = useState(() => new Outbox(account));
   // Big audio and video uploads (#376): this account's only — a sign-out or another account stops them.
-  const [bigUploads] = useState(() => new BigUploads(account));
+  // Its lists of conversations' files are written to this account's cache — one writer (#376 U3).
+  const [bigUploads] = useState(() => new BigUploads(account, { cache: client }));
   useEffect(() => {
     bigUploads.open();
     return () => bigUploads.close();

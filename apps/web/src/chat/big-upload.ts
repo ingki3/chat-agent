@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { QueryClient } from "@tanstack/react-query";
 import { FILE_LIMITS, type UploadedFile } from "@agentlee/shared";
 import {
   ApiError,
@@ -51,6 +52,8 @@ export type BigDeps = {
   /** The page's window: `online`/`offline`/`beforeunload` (none outside a browser). */
   window: Pick<Window, "addEventListener" | "removeEventListener"> | undefined;
   timing: typeof BIG_TIMING;
+  /** The account's query cache (`AccountData`): its lists are written there (`["files", id]`) — one writer. */
+  cache?: QueryClient | undefined;
 };
 
 const pageDeps = (): BigDeps => ({
@@ -80,6 +83,8 @@ class Stopped extends Error {}
 
 type Job = BigEntry & {
   blob: File;
+  /** Cut on ✕: its wait for where it goes ends at once (#376 U3). */
+  cut: AbortController;
   /** Its conversation, asked for as it is added (the new chat makes it on the first file, as for every upload). */
   where: Promise<string>;
   abort?: AbortController | undefined;
@@ -98,6 +103,143 @@ const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16)
 export const progressOf = (received: number, bytes: number): number =>
   bytes > 0 ? Math.floor((received * 100) / bytes) : 0;
 
+/** The upload a listed file came with (a zip's entry `<zip>:<n>`: the zip's). */
+const uploadOfRow = (uploadId: string | null): string | undefined =>
+  uploadId ? uploadId.split(":")[0] : undefined;
+
+/**
+ * The places a conversation's files hold (#376 U3 I3-3), one rule for the composer and the account: every file of the
+ * list by its id — sent, made by the agent, a zip's entry alike — with what was confirmed after that list was read
+ * (stored: in, cancelled or removed: out), then each upload under way that has no file in it yet (a zip with one
+ * entry there holds as many as are there). A failed one holds none (it is not under way).
+ */
+export function placesTaken(o: {
+  list: readonly UploadedFile[];
+  changes?: { saved?: Iterable<UploadedFile>; removed?: ReadonlySet<string> } | undefined;
+  underWay: Iterable<string>;
+}): number {
+  const rows = new Map(o.list.map((f) => [f.id, f]));
+  for (const f of o.changes?.saved ?? []) if (!rows.has(f.id)) rows.set(f.id, f);
+  for (const id of o.changes?.removed ?? []) rows.delete(id);
+  const stored = new Set([...rows.values()].flatMap((f) => uploadOfRow(f.uploadId) ?? []));
+  let n = rows.size;
+  for (const u of new Set(o.underWay)) if (!stored.has(u)) n++;
+  return n;
+}
+
+type Change = { seq: number } & (
+  { saved: UploadedFile } | { removed: string } | { sent: ReadonlySet<string>; messageId: string }
+);
+
+/**
+ * The account's list of each conversation (#376 U3 I3-4, moved up from `NewChatTarget`): numbered on one clock — a
+ * read when it starts, a change (stored, cancelled or removed, sent) when it is confirmed. Only a read started after
+ * the one held replaces it, and the changes before it go (that read has them). Every read answers with the newest
+ * list (its own or newer, the changes since in it), so whatever decides on it — a send's check, where files go, the
+ * places — never goes by an older one; and that list is the only one written to the cache. A file named again in a
+ * newer list (its name masked since, `messageId` set) is the list's.
+ */
+export class FileLists {
+  private clock = 0;
+  private readonly held = new Map<
+    string,
+    { seq: number; list: readonly UploadedFile[] | undefined; changes: Change[] }
+  >();
+
+  constructor(
+    private readonly d: {
+      read: (conversationId: string, signal?: AbortSignal) => Promise<readonly UploadedFile[]>;
+      write?: ((conversationId: string, list: readonly UploadedFile[]) => void) | undefined;
+    },
+  ) {}
+
+  /** The account's clock: the next number. */
+  tick = (): number => ++this.clock;
+
+  /**
+   * A read of the conversation's list: the newest list once it is in (never older than this read). `via`: the page's
+   * own call of it (a composer's — the same server read, numbered here all the same).
+   */
+  async read(
+    conversationId: string,
+    signal?: AbortSignal,
+    via: (conversationId: string, signal?: AbortSignal) => Promise<readonly UploadedFile[]> = this.d.read,
+  ): Promise<readonly UploadedFile[]> {
+    const seq = this.tick();
+    const got = await via(conversationId, signal);
+    const at = this.at(conversationId);
+    if (seq > at.seq) {
+      at.seq = seq;
+      at.list = got;
+      at.changes = at.changes.filter((c) => c.seq > seq);
+      this.publish(conversationId);
+    }
+    return this.latest(conversationId) ?? got;
+  }
+
+  /** The newest list of the conversation (undefined: none read yet). */
+  latest(conversationId: string): readonly UploadedFile[] | undefined {
+    const at = this.held.get(conversationId);
+    if (!at?.list) return undefined;
+    let out = [...at.list];
+    for (const c of at.changes) {
+      if ("saved" in c) {
+        if (!out.some((f) => f.id === c.saved.id)) out.push(c.saved);
+      } else if ("removed" in c) out = out.filter((f) => f.id !== c.removed);
+      else
+        out = out.map((f) =>
+          c.sent.has(f.id) && f.messageId === null ? { ...f, messageId: c.messageId } : f,
+        );
+    }
+    return out;
+  }
+
+  /** Stored (an upload's answer, a zip's entries, a big file's finish). */
+  saved(files: readonly UploadedFile[]): void {
+    for (const f of files) this.at(f.conversationId).changes.push({ seq: this.tick(), saved: f });
+    for (const c of new Set(files.map((f) => f.conversationId))) this.publish(c);
+  }
+
+  /** Cancelled or removed: no longer there. */
+  removed(files: readonly { id: string; conversationId: string }[]): void {
+    for (const f of files) this.at(f.conversationId).changes.push({ seq: this.tick(), removed: f.id });
+    for (const c of new Set(files.map((f) => f.conversationId))) this.publish(c);
+  }
+
+  /** A message took these files (a send's answer, a 🔬 question's): sent. */
+  sent(conversationId: string, fileIds: readonly string[], messageId: string): void {
+    if (!fileIds.length) return;
+    this.at(conversationId).changes.push({ seq: this.tick(), sent: new Set(fileIds), messageId });
+    this.publish(conversationId);
+  }
+
+  clear(): void {
+    this.held.clear();
+  }
+
+  private at(conversationId: string) {
+    let at = this.held.get(conversationId);
+    if (!at) this.held.set(conversationId, (at = { seq: 0, list: undefined, changes: [] }));
+    return at;
+  }
+
+  private publish(conversationId: string): void {
+    const list = this.latest(conversationId);
+    if (list) this.d.write?.(conversationId, list);
+  }
+}
+
+/** The account's lists by its query cache (`markFilesSent` reaches them so — #376 U3). */
+const byCache = new WeakMap<QueryClient, FileLists>();
+export const listsOf = (qc: QueryClient): FileLists | undefined => byCache.get(qc);
+
+/**
+ * The new chat's screen state the account holds (#376 U3 I3-1): its target and the conversation it is making, shared
+ * by the new-chat screens while either is under way — a screen back meanwhile goes on with the same; let go once both
+ * are over and no screen is open, or once its first message is queued.
+ */
+export type ChatSlot = { screens: number; released: boolean; busy: () => boolean };
+
 export class BigUploads {
   private readonly jobs = new Map<string, Job>();
   private readonly listeners = new Set<() => void>();
@@ -106,12 +248,23 @@ export class BigUploads {
   private closed = false;
   /**
    * The new-chat screen's conversation and its big uploads that are under way or whose file is still unsent there
-   * (plan v2 P8): the next new-chat screen goes on with that conversation only while one of them is left.
+   * (plan v2 P8): the next new-chat screen goes on with that conversation only while one of them is left — a candidate
+   * only; whether it does is its slot's decision (`chatSlot`, #376 U3).
    */
   private newChat: { conversationId: string; uploads: Set<string> } | undefined;
   private wake: (() => void) | undefined;
   private leaving = false;
   private readonly deps: BigDeps;
+  /** The conversations' lists (#376 U3 I3-4). */
+  readonly lists: FileLists;
+  /**
+   * Uploads under way by conversation (#376 U3 I3-3) — big ones and the composers' others, zips too — numbered on the
+   * account's clock when their conversation is known; out once stored, failed or cancelled.
+   */
+  private readonly work = new Map<string, { conversationId: string; seq: number }>();
+  /** Uploads cancelled on the server (#376 U3): their late answers are never taken, whichever screen they reach. */
+  private readonly cancelledIds = new Set<string>();
+  private chat: ChatSlot | undefined;
 
   constructor(
     /** The signed-in account (#308): its requests say so. */
@@ -119,13 +272,25 @@ export class BigUploads {
     deps: Partial<BigDeps> = {},
   ) {
     this.deps = { ...pageDeps(), ...deps };
+    const cache = this.deps.cache;
+    this.lists = new FileLists({
+      read: (c, signal) => this.deps.api.list(c, signal),
+      write: cache ? (c, list) => cache.setQueryData(["files", c], list) : undefined,
+    });
+    if (cache) byCache.set(cache, this.lists);
     this.deps.window?.addEventListener("online", this.onOnline);
     this.deps.window?.addEventListener("offline", this.onOffline);
   }
 
   /** A file over 50 MB picked, dropped or pasted: it goes when its turn comes. */
-  add(o: { uploadId: string; file: File; conversation: () => Promise<string>; fromNewChat: boolean }): void {
+  add(o: {
+    uploadId: string;
+    file: File;
+    conversation: (signal?: AbortSignal) => Promise<string>;
+    fromNewChat: boolean;
+  }): void {
     if (this.closed) return;
+    const cut = new AbortController();
     const job: Job = {
       uploadId: o.uploadId,
       conversationId: undefined,
@@ -136,7 +301,8 @@ export class BigUploads {
       waiting: false,
       fromNewChat: o.fromNewChat,
       blob: o.file,
-      where: o.conversation(),
+      cut,
+      where: o.conversation(cut.signal),
       lastTaken: this.deps.now(),
       stopped: false,
     };
@@ -145,6 +311,7 @@ export class BigUploads {
       (id) => {
         if (job.stopped || this.closed) return;
         job.conversationId = id;
+        this.enlist(job.uploadId, id);
         if (job.fromNewChat) this.track(id, job.uploadId);
         this.changed();
         void this.precount(job, id);
@@ -167,6 +334,9 @@ export class BigUploads {
     if (!job) return;
     job.stopped = true;
     job.abort?.abort();
+    job.cut.abort();
+    // Nothing more of it is stored from here (the composer cancels it on the server).
+    this.delist(uploadId);
     if (job.state === "sending" || job.state === "finishing") this.wake?.();
     this.jobs.delete(uploadId);
     this.changed();
@@ -219,6 +389,68 @@ export class BigUploads {
     this.changed();
   }
 
+  /** An upload of a composer whose conversation is known: under way there until stored, failed or cancelled. */
+  enlist(uploadId: string, conversationId: string): void {
+    if (this.closed || this.work.has(uploadId)) return;
+    this.work.set(uploadId, { conversationId, seq: this.lists.tick() });
+  }
+
+  delist(uploadId: string): void {
+    this.work.delete(uploadId);
+  }
+
+  /** The uploads under way in the conversation — those before `me` only (none given: all of them). */
+  underWay(conversationId: string, me?: string): Set<string> {
+    const mine = me === undefined ? undefined : this.work.get(me)?.seq;
+    return new Set(
+      [...this.work].flatMap(([u, w]) =>
+        w.conversationId === conversationId && u !== me && (mine === undefined || w.seq < mine) ? [u] : [],
+      ),
+    );
+  }
+
+  /** Its cancel done on the server: out of what is under way, its files out of their lists, its answers never taken. */
+  cancelled(uploadId: string | undefined, files: readonly { id: string; conversationId: string }[]): void {
+    if (uploadId !== undefined) {
+      this.cancelledIds.add(uploadId);
+      this.delist(uploadId);
+    }
+    if (files.length) this.lists.removed(files);
+  }
+
+  isCancelled(uploadId: string): boolean {
+    return this.cancelledIds.has(uploadId);
+  }
+
+  /** The new chat's slot (#376 U3): the one held — or a new one when none is. */
+  chatSlot<T extends ChatSlot>(make: () => T): T {
+    if (!this.chat || this.closed) this.chat = make();
+    return this.chat as T;
+  }
+
+  /** A new-chat screen with this slot is there (again). */
+  openChat(s: ChatSlot): void {
+    s.screens++;
+    if (!this.chat && !s.released && !this.closed) this.chat = s;
+  }
+
+  /** …gone. */
+  closeChat(s: ChatSlot): void {
+    s.screens--;
+    this.settleChat(s);
+  }
+
+  /** Its decision or its conversation's making over: let go once no screen is open either. */
+  settleChat(s: ChatSlot): void {
+    if (this.chat === s && s.screens <= 0 && !s.busy()) this.chat = undefined;
+  }
+
+  /** Its first message queued: the next new chat starts afresh. */
+  releaseChat(s: ChatSlot): void {
+    s.released = true;
+    if (this.chat === s) this.chat = undefined;
+  }
+
   /** Open again after a `close` (React's StrictMode runs an effect's cleanup once before running it again). */
   open(): void {
     if (!this.closed) return;
@@ -231,11 +463,16 @@ export class BigUploads {
   close(): void {
     this.closed = true;
     this.newChat = undefined;
+    this.chat = undefined;
     for (const job of this.jobs.values()) {
       job.stopped = true;
       job.abort?.abort();
+      job.cut.abort();
     }
     this.jobs.clear();
+    this.work.clear();
+    this.cancelledIds.clear();
+    this.lists.clear();
     this.wake?.();
     this.deps.window?.removeEventListener("online", this.onOnline);
     this.deps.window?.removeEventListener("offline", this.onOffline);
@@ -311,17 +548,21 @@ export class BigUploads {
     job.state = "sending";
     this.changed();
     try {
-      const id = await job.where;
+      // Where it goes — ✕ ends this wait at once too (#376 U3 I3-2): the next file's turn comes.
+      const id = await Promise.race([
+        job.where,
+        new Promise<never>((_, reject) =>
+          job.cut.signal.addEventListener("abort", () => reject(new Stopped()), { once: true }),
+        ),
+      ]);
       if (job.stopped) return;
       // Room for it in its conversation, read right before its start (#376 review 3 — it may have waited its turn
-      // while the places filled): the files there and the big uploads of this tab started there before it; it is
-      // not one of them yet. None: it fails as the slot check says, and nothing of it is sent.
-      // Cut like every request of it (its deadline, offline, ✕: review 4).
-      const listed = await this.again(job, (signal) => api.list(id, signal), timing.callMs);
-      const ahead = [...this.jobs.values()].filter(
-        (j) => j !== job && j.conversationId === id && (j.state === "sending" || j.state === "finishing"),
-      ).length;
-      if (listed.length + ahead >= FILE_LIMITS.perConversation) throw new ApiError(409, "too_many_files");
+      // while the places filled): the places rule (U3 I3-3) on the newest list, with the uploads there under way
+      // before it — never itself, never one whose file is in the list already. None: it fails as the slot check says,
+      // and nothing of it is sent. Cut like every request of it (its deadline, offline, ✕: review 4).
+      const listed = await this.again(job, (signal) => this.lists.read(id, signal), timing.callMs);
+      const taken = placesTaken({ list: listed, underWay: this.underWay(id, job.uploadId) });
+      if (taken >= FILE_LIMITS.perConversation) throw new ApiError(409, "too_many_files");
       const st = await this.again(
         job,
         (signal) =>
@@ -356,12 +597,16 @@ export class BigUploads {
       job.state = "done";
       job.file = file;
       job.received = job.bytes;
+      // Stored (the first answer, or the same file again after a lost one — U2): once in its list.
+      this.delist(job.uploadId);
+      this.lists.saved([file]);
       this.changed();
     } catch (e) {
       if (job.stopped || this.closed || e instanceof Stopped) return;
       job.state = "failed";
       job.waiting = false;
       job.error = this.failure(job, e);
+      this.delist(job.uploadId);
       // Nothing of it was stored: no reason for a new chat to go on with its conversation.
       this.newChat?.uploads.delete(job.uploadId);
       this.changed();
@@ -372,25 +617,18 @@ export class BigUploads {
 
   /**
    * A file waiting its turn (#376 review 4 — the account holds it from the pick): its places counted as soon as its
-   * conversation is known, the big uploads of this tab there before it among them — none left, it fails at once with
-   * the places' words, nothing of it sent (as a file picked on a list that is read). Counted again right before its
-   * start (`run`). A read that fails decides nothing.
+   * conversation is known — the places rule (U3 I3-3) on the newest list, with the uploads there under way before it
+   * (big or not, from any composer) — none left, it fails at once with the places' words, nothing of it sent (as a file
+   * picked on a list that is read). Counted again right before its start (`run`). A read that fails decides nothing.
    */
   private async precount(job: Job, id: string): Promise<void> {
     if (job.state !== "queued") return;
-    const listed = await this.deps.api.list(id).catch(() => undefined);
+    const listed = await this.lists.read(id).catch(() => undefined);
     if (!listed || job.stopped || this.closed || job.state !== "queued") return;
-    let ahead = 0;
-    for (const j of this.jobs.values()) {
-      if (j === job) break;
-      if (
-        j.conversationId === id &&
-        (j.state === "queued" || j.state === "sending" || j.state === "finishing")
-      )
-        ahead++;
-    }
-    if (listed.length + ahead < FILE_LIMITS.perConversation) return;
+    const taken = placesTaken({ list: listed, underWay: this.underWay(id, job.uploadId) });
+    if (taken < FILE_LIMITS.perConversation) return;
     job.state = "failed";
+    this.delist(job.uploadId);
     job.error = errorText(new ApiError(409, "too_many_files"));
     this.newChat?.uploads.delete(job.uploadId);
     this.changed();

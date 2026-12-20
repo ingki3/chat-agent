@@ -1448,7 +1448,8 @@ test.describe("big uploads", { tag: ["@heavy", "@big-upload"] }, () => {
       await page
         .getByTestId("file-input")
         .setInputFiles([{ name: "기다린 메모.txt", mimeType: "text/plain", buffer: Buffer.from("메모\n") }]);
-      await expect(chips(page)).toHaveCount(2);
+      // (The page's own read held: the files' reads of their own are the account's — the newest of them may show the
+      // conversation's list before it, #376 U3 I3-4.)
       open();
       await expect(chips(page)).toHaveCount(22, { timeout: 15_000 });
       for (const k of [20, 21]) {
