@@ -303,7 +303,7 @@ describe("past a meter: the links before the point it stopped, and 1 when none (
     ["svg", "svg", svgPast(""), svgPast(`<a href="${G}"/><a href="${G}/b"/>`)],
     ["markdown", "markdown", `${mathPast} [다](${G}/c)`, `[가](${G}) [나](${G}/b) ${mathPast} [다](${G}/c)`],
   ];
-  it.fails.each(cases)(
+  it.each(cases)(
     "%s: none before → 1 (the warning's minimum, not a lower bound); two before → 2",
     (_n, kind, none, two) => {
       expect(checkVersion({ version: 1, title: "t", kind, content: none }).mapLinks).toBe(1);

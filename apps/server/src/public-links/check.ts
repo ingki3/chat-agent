@@ -318,8 +318,20 @@ function isMapAddress(value: string): boolean {
  * addresses (`textMapLinks`) — but a link's text that is its own address (one link). Linear.
  */
 export function countMapLinks(text: string, as: "text" | "markdown" | "html" | "svg" = "text"): number {
-  if (as === "text") return textMapLinks(text);
+  return mapLinksOf(text, as).n;
+}
+
+/**
+ * `countMapLinks`, and whether a meter stopped the reading (#362 C11, U5–U7: an HTML page's tree, an SVG's entities, a
+ * Markdown page's math) — then `n` is the links before the point it stopped, in the page's order.
+ */
+export function mapLinksOf(
+  text: string,
+  as: "text" | "markdown" | "html" | "svg" = "text",
+): { n: number; capped: boolean } {
+  if (as === "text") return { n: textMapLinks(text), capped: false };
   let n = 0;
+  let capped = false;
   // One address may be handed out again and again (a Markdown reference): judged once (its string's hash is kept).
   const maps = new Map<string, boolean>();
   const trimmed = new Map<string, string>();
@@ -338,15 +350,16 @@ export function countMapLinks(text: string, as: "text" | "markdown" | "html" | "
     attribute: (value) => (n += isMap(value) ? 1 : 0),
     text: (t, link) => (n += link !== undefined && own(t, link) ? 0 : textMapLinks(t)),
   };
-  if (as === "html") readHtml(text, page);
-  else if (as === "svg") readSvg(text, page);
+  if (as === "html") capped = readHtml(text, page).capped;
+  else if (as === "svg") capped = readSvg(text, page);
   else
-    readMarkdown(text, {
-      link: (href) => page.attribute(href),
-      text: (t, link) => page.text(t, link),
-      html: (h) => readHtml(h, page),
-    });
-  return n;
+    capped =
+      readMarkdown(text, {
+        link: (href) => page.attribute(href),
+        text: (t, link) => page.text(t, link),
+        html: (h) => void (capped = readHtml(h, page).capped || capped),
+      }).capped || capped;
+  return { n, capped };
 }
 
 /**
@@ -427,10 +440,11 @@ export function checkVersion(
       const found = {
         addresses: countAddresses(v.title, v.content),
         coordinates: countCoordinates(v.title, v.content),
-        // The title as a text; the content as its page has it (#362 round 4: by the version's kind).
-        mapLinks:
-          countMapLinks(v.title) +
-          countMapLinks(
+        // The title as a text; the content as its page has it (#362 round 4: by the version's kind). Past a meter
+        // (#362 Q1 (가)): the links before the point it stopped — at least 1, the warning's minimum (not a lower
+        // bound then: the page may have none), so a version too costly to read whole is never answered with none.
+        mapLinks: (() => {
+          const body = mapLinksOf(
             v.content,
             v.kind === "markdown"
               ? "markdown"
@@ -439,7 +453,10 @@ export function checkVersion(
                 : v.kind === "svg"
                   ? "svg"
                   : "text",
-          ),
+          );
+          const n = countMapLinks(v.title) + body.n;
+          return body.capped ? Math.max(n, 1) : n;
+        })(),
       };
       return Object.fromEntries(Object.entries(found).filter(([, n]) => n > 0));
     })(),
