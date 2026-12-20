@@ -127,13 +127,21 @@ describe("an HTML or SVG version's map links as a browser reads them (#362 C11)"
     expect(differ).toEqual([]);
   });
 
-  it("every SVG row and 200 generated SVG documents, opened as served: the check's count is the browser's", async () => {
+  // One page load per document (#362 U5: 60 rows): a limit of their own.
+  it("every SVG row, opened as served: the browser's count is the table's", { timeout: 15_000 }, async () => {
     expect(await svgCounts(SVG_ROWS.map(([s]) => s))).toEqual(SVG_ROWS.map(([, n]) => n));
-    const docs = svgDocuments(200, 362);
-    const browserCounts = await svgCounts(docs);
-    const differ = docs
-      .map((svg, k) => ({ svg, browser: browserCounts[k], check: countMapLinks(svg, "svg") }))
-      .filter((d) => d.browser !== d.check);
-    expect(differ).toEqual([]);
   });
+
+  it(
+    "200 generated SVG documents, opened as served: the check's count is the browser's",
+    { timeout: 15_000 },
+    async () => {
+      const docs = svgDocuments(200, 362);
+      const browserCounts = await svgCounts(docs);
+      const differ = docs
+        .map((svg, k) => ({ svg, browser: browserCounts[k], check: countMapLinks(svg, "svg") }))
+        .filter((d) => d.browser !== d.check);
+      expect(differ).toEqual([]);
+    },
+  );
 });

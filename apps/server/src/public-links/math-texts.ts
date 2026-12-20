@@ -30,7 +30,7 @@ type Katex = { version: string; renderToString: (source: string, options: object
 type Expander = { mode: string };
 
 /** The meter's limit (units of work, above), per document — see docs/decisions/isolation.md for how it was set. */
-export const MATH_WORK_LIMIT = 4_000_000;
+export const MATH_WORK_LIMIT = 2_000_000;
 /** What a KaTeX call costs besides its tokens: its source's length and this. */
 const CALL = 64;
 /** Array elements a `splice` moves per unit (a move takes a small part of what reading a token does). */

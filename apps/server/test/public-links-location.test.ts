@@ -198,7 +198,7 @@ describe("the HTML meter: reading stops between two tokens (#362 U6, design rows
   });
 
   it("row 43: the meter's limit, and the worst markup measured at 512 KiB within it", () => {
-    expect(HTML_WORK_LIMIT).toBe(4_000_000);
+    expect(HTML_WORK_LIMIT).toBe(2_500_000);
     const page = `${METERED_BEFORE}${METERED_HEAVY(25_000)}`;
     expect(Buffer.byteLength(page)).toBeGreaterThan(512 * 1024 * 0.9);
     const t = performance.now();
@@ -263,7 +263,7 @@ describe("the math meter: KaTeX's own work, counted before it happens (#362 U7, 
     expect(countMapLinks(markdownHtml(md), "html")).toBe(1);
     expect(read(md)).toMatchObject({ n: 1, capped: false });
     expect(read(md, 100)).toMatchObject({ n: 0, capped: true });
-    expect(MATH_WORK_LIMIT).toBe(4_000_000);
+    expect(MATH_WORK_LIMIT).toBe(2_000_000);
   });
 
   it("row 45: past the meter the links before the math in the page's order are counted — those after it are not", () => {
@@ -303,8 +303,10 @@ describe("past a meter: the links before the point it stopped, and 1 when none (
     ["svg", "svg", svgPast(""), svgPast(`<a href="${G}"/><a href="${G}/b"/>`)],
     ["markdown", "markdown", `${mathPast} [다](${G}/c)`, `[가](${G}) [나](${G}/b) ${mathPast} [다](${G}/c)`],
   ];
+  // Each version read to its meter four times (about a second each on a CI machine): a limit of their own.
   it.each(cases)(
     "%s: none before → 1 (the warning's minimum, not a lower bound); two before → 2",
+    { timeout: 15_000 },
     (_n, kind, none, two) => {
       expect(checkVersion({ version: 1, title: "t", kind, content: none }).mapLinks).toBe(1);
       expect(checkVersion({ version: 1, title: "t", kind, content: two }).mapLinks).toBe(2);
