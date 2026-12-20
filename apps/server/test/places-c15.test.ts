@@ -676,49 +676,54 @@ describe("C15 v3 (#362): what is around the list", () => {
 // Rows 32–36, 46 (designs v4–v5).
 
 describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
-  it.each([
+  // The escaped case took 14–31 s on CI's runners (its JSON escapes are read at every save): over 20 s, it runs in the
+  // tagged shard with a time limit of its own (principle T6); the percent-encoded case stays well under.
+  for (const { what, encode, options } of [
     {
       what: "percent-encoded",
       encode: (s: string) => [...s].map((c) => `%${c.charCodeAt(0).toString(16)}`).join(""),
+      options: { timeout: 30_000 },
     },
     {
       what: "escaped",
       encode: (s: string) =>
         [...s].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""),
+      options: { tags: ["slow"], timeout: 120_000 },
     },
-  ])(
-    "C15 v4: a value spread past 16,384 characters by its encoding still reaches the list ($what)",
-    async ({ encode }) => {
-      const t = await start();
-      // From the list's end into the text after it: that text the value's rest, encoded — over 16,384 characters.
-      const rest = "Q".repeat(5_600);
-      const value = `${LIST_END},{"type":"text","text":"${rest}`;
-      register(value);
-      const encoded = encode(rest);
-      expect(encoded.length).toBeGreaterThan(16_384);
-      const gates = [gateName("1"), gateName("2"), gateName("3")];
-      const quarter = Math.ceil(encoded.length / 4);
-      const r = await begin(t, [
-        { text: "장소를 찾아볼게요. " },
-        PLACES,
-        { gate: gates[0]! },
-        { text: encoded.slice(0, quarter) },
-        { gate: gates[1]! },
-        { text: encoded.slice(quarter, 2 * quarter) },
-        { gate: gates[2]! },
-        { text: encoded.slice(2 * quarter) },
-      ]);
-      await parked(r);
-      expect(isList(await agree(r))).toBe(true);
-      for (const g of gates) {
-        await next(r, g);
-        await agree(r);
-      }
-      await ended(t, r.run.id);
-      expect(await agree(r)).toEqual(HIDDEN);
-    },
-    30_000,
-  );
+  ])
+    it(
+      `C15 v4: a value spread past 16,384 characters by its encoding still reaches the list (${what})`,
+      options,
+      async () => {
+        const t = await start();
+        // From the list's end into the text after it: that text the value's rest, encoded — over 16,384 characters.
+        const rest = "Q".repeat(5_600);
+        const value = `${LIST_END},{"type":"text","text":"${rest}`;
+        register(value);
+        const encoded = encode(rest);
+        expect(encoded.length).toBeGreaterThan(16_384);
+        const gates = [gateName("1"), gateName("2"), gateName("3")];
+        const quarter = Math.ceil(encoded.length / 4);
+        const r = await begin(t, [
+          { text: "장소를 찾아볼게요. " },
+          PLACES,
+          { gate: gates[0]! },
+          { text: encoded.slice(0, quarter) },
+          { gate: gates[1]! },
+          { text: encoded.slice(quarter, 2 * quarter) },
+          { gate: gates[2]! },
+          { text: encoded.slice(2 * quarter) },
+        ]);
+        await parked(r);
+        expect(isList(await agree(r))).toBe(true);
+        for (const g of gates) {
+          await next(r, g);
+          await agree(r);
+        }
+        await ended(t, r.run.id);
+        expect(await agree(r)).toEqual(HIDDEN);
+      },
+    );
 
   it("C15 v4: random steps — at every save the stored list is the one judgement of the stored answer, everywhere", async () => {
     // A seeded sequence of steps (text, a list, a value registered, the rescrub, the end) — after each, every reader
