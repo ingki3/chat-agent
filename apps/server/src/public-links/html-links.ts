@@ -47,7 +47,7 @@ export const URL_ATTRIBUTES: ReadonlySet<string> = new Set([
  * The meter's limit (units of work, above). A version of 512 KiB of the worst markup measured stays within 1.5 s at
  * it; a page the renderer makes of 512 KiB of Markdown does far less (docs/decisions/isolation.md).
  */
-export const HTML_WORK_LIMIT = 2_500_000;
+export const HTML_WORK_LIMIT = 1_500_000;
 
 const $ = html.TAG_ID;
 const NS = html.NS;

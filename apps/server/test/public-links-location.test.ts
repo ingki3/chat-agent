@@ -198,7 +198,7 @@ describe("the HTML meter: reading stops between two tokens (#362 U6, design rows
   });
 
   it("row 43: the meter's limit, and the worst markup measured at 512 KiB within it", () => {
-    expect(HTML_WORK_LIMIT).toBe(2_500_000);
+    expect(HTML_WORK_LIMIT).toBe(1_500_000);
     const page = `${METERED_BEFORE}${METERED_HEAVY(25_000)}`;
     expect(Buffer.byteLength(page)).toBeGreaterThan(512 * 1024 * 0.9);
     const t = performance.now();
@@ -263,7 +263,7 @@ describe("the math meter: KaTeX's own work, counted before it happens (#362 U7, 
     expect(countMapLinks(markdownHtml(md), "html")).toBe(1);
     expect(read(md)).toMatchObject({ n: 1, capped: false });
     expect(read(md, 100)).toMatchObject({ n: 0, capped: true });
-    expect(MATH_WORK_LIMIT).toBe(2_000_000);
+    expect(MATH_WORK_LIMIT).toBe(1_200_000);
   });
 
   it("row 45: past the meter the links before the math in the page's order are counted — those after it are not", () => {
