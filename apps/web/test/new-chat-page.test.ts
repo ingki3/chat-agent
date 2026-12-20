@@ -808,6 +808,22 @@ describe("U3 review — the new chat decides on the account's newest list, from 
     await t.pick();
     expect(t.uploaded).toHaveBeenCalledTimes(1);
   });
+  it("U3r P1-2 back while the conversation its first file makes is answered (its slot joined): once made, this screen counts on that conversation's list — 20 there: refused, no POST", async () => {
+    const t = await scene();
+    t.db.used = true;
+    const made = held<never>();
+    const create = vi.mocked(conversations.create).mockImplementation(() => made.promise);
+    await t.pick();
+    expect(create).toHaveBeenCalledTimes(1);
+    await t.route(false);
+    await t.route(true);
+    t.db.list = twenty().map((f) => ({ ...f, conversationId: "CB" }));
+    made.resolve({ id: "CB" } as never);
+    await t.tick();
+    await t.pick();
+    expect([create.mock.calls.length, t.uploaded.mock.calls.map((c) => c[0])]).toEqual([1, ["CB"]]);
+  });
+
   it("U3r P1-7 a text's file sent from another tab, the list saying so before its upload's answer: no chip for it — the list keeps it sent", async () => {
     const t = await scene();
     const slow = held<never>();
