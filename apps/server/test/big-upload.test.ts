@@ -2310,4 +2310,27 @@ describe("U1 review — a name cut to its 200 characters, and bidi controls: the
     const uploadId = await allIn(t, `폴더/2시간${BIDI_CONTROLS.join("")} 녹음.m4a`);
     await expectName(t, await finish(t.app, t.f.cookies.owner, t.conv.id, uploadId), "2시간 녹음.m4a");
   });
+
+  it("a known secret across the cut, registered after its row went in: the rescrub masks what the cut kept — none of it in the stored row or the list", async () => {
+    const t = await withApp();
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    const name = acrossTheCut(secret, ".m4a");
+    const answer = await finish(t.app, t.f.cookies.owner, t.conv.id, await allIn(t, name));
+    expect(answer.statusCode, answer.body).toBe(201);
+    const id = answer.json<UploadedFile>().id;
+    // Not known at the finish: cut as it came, all of the secret but its last character kept before the extension.
+    expect(storedName(t.db, id)).toBe(name.replace(secret, secret.slice(0, -1)));
+    knownSecrets.add(secret);
+    await t.app.storedRescrub!.idle();
+    const want = name.replace(secret, KNOWN_PLACEHOLDER);
+    expect.soft(storedName(t.db, id), "the stored row").toBe(want);
+    const listed = await t.app.inject({
+      url: `/api/conversations/${t.conv.id}/files`,
+      headers: { ...LOCAL, cookie: t.f.cookies.owner },
+    });
+    const shown = listed.json<{ items: UploadedFile[] }>().items.find((f) => f.id === id)?.name;
+    expect.soft(shown, "the list").toBe(want);
+    expect.soft(JSON.stringify(t.log), "the log").not.toContain(secret.slice(0, -1));
+  });
 });

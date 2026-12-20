@@ -28,7 +28,7 @@ import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
 import { TEXT_COLUMNS } from "../src/secrets/columns.js";
 import { RESCRUB_TABLES } from "../src/secrets/rescrub.js";
-import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownSecrets, TAIL_MIN } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 import {
   acrossTheCut,
@@ -643,9 +643,10 @@ describe("upload (FR-4.1·4.6, #22 완료 기준)", () => {
     const row = app.files!.get(r.json<UploadedFile>().id)!;
     expect(row.name).not.toContain(secret);
     expect(r.body).not.toContain(secret);
-    expect(TEXT_COLUMNS["files.name"]).toMatchObject({ rescrub: "text" });
+    // A name's own kind (#376 U1 review): masked as `scrubName` masks it — at the end of its stem too, where a cut falls.
+    expect(TEXT_COLUMNS["files.name"]).toMatchObject({ rescrub: "name" });
     expect(RESCRUB_TABLES.find((t) => t.table === "files")?.columns).toEqual([
-      { name: "name", kind: "text" },
+      { name: "name", kind: "name" },
     ]);
   });
 });
@@ -1354,14 +1355,22 @@ describe("#376 U1: a known secret in an uploaded file's name, by when it was reg
     async (when) => {
       const t = await withSecret();
       if (when === "before the upload") knownSecrets.add(t.secret);
+      const first = "메모 ";
       const body = new Readable({ read() {} });
-      body.push("메모 ");
+      body.push(first);
       const answer = upload(t.app, t.f.cookies.owner, t.conv.id, t.name, body);
       if (when === "while its body comes in") {
-        // Its first bytes are in its temporary file.
-        await vi.waitFor(() => expect(fs.readdirSync(path.join(t.dataDir, "uploads-tmp"))).toHaveLength(1), {
-          timeout: 5000,
-        });
+        // Its first bytes are in its temporary file: the one file there, as long as the first chunk (U1 review P3 —
+        // not only made).
+        const tmpDir = path.join(t.dataDir, "uploads-tmp");
+        await vi.waitFor(
+          () => {
+            const parts = fs.readdirSync(tmpDir);
+            expect(parts).toHaveLength(1);
+            expect(fs.statSync(path.join(tmpDir, parts[0]!)).size).toBe(Buffer.byteLength(first));
+          },
+          { timeout: 5000 },
+        );
         knownSecrets.add(t.secret);
       }
       body.push("끝\n");
@@ -1470,5 +1479,96 @@ describe("#376 U1 review: a name cut to its 200 characters, and bidi controls �
     const t = await withApp();
     const name = `폴더/보고${BIDI_CONTROLS.join("")}서.txt`;
     await expectName(t, await upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n"), "보고서.txt");
+  });
+
+  // Registered after the row went in (U1 review, the repro table's third row): the stored name was cut with nothing
+  // known in it, so it may hold the start of a value and not the value — the rescrub and the list find that start where
+  // a cut leaves it, at the end of the name's stem (right before its extension).
+  /** A file's name as the list shows it. */
+  async function listedName(t: Awaited<ReturnType<typeof withApp>>, id: string) {
+    const listed = await t.app.inject({
+      url: `/api/conversations/${t.conv.id}/files`,
+      headers: { ...LOCAL, cookie: t.f.cookies.owner },
+    });
+    return listed.json<{ items: UploadedFile[] }>().items.find((f) => f.id === id)?.name;
+  }
+  /** Uploads `name`, nothing known in it yet: its id, once its stored row is checked to be `stored` (the name as cut). */
+  async function storedAs(t: Awaited<ReturnType<typeof withApp>>, name: string, stored: string) {
+    const answer = await upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n");
+    expect(answer.statusCode, answer.body).toBe(201);
+    const id = answer.json<UploadedFile>().id;
+    expect(storedName(t.db, id)).toBe(stored);
+    return id;
+  }
+
+  it("a known secret across the cut, registered after its row went in: the rescrub masks what the cut kept — none of it in the stored row or the list", async () => {
+    const t = await withApp();
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    const name = acrossTheCut(secret, ".txt");
+    // Not known at the upload: cut as it came, all of the secret but its last character kept before the extension.
+    const id = await storedAs(t, name, name.replace(secret, secret.slice(0, -1)));
+    knownSecrets.add(secret);
+    await t.app.storedRescrub!.idle();
+    const want = name.replace(secret, KNOWN_PLACEHOLDER);
+    expect.soft(storedName(t.db, id), "the stored row").toBe(want);
+    expect.soft(await listedName(t, id), "the list").toBe(want);
+    expect.soft(JSON.stringify(t.log), "the log").not.toContain(secret.slice(0, -1));
+  });
+
+  it(`controls, registered after the rows went in: a long name with none of the value, and a cut keeping ${TAIL_MIN - 1} of its characters, stay as stored; ${TAIL_MIN} kept (TAIL_MIN): masked`, async () => {
+    const t = await withApp();
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    const lead = "회의록 ";
+    const long = `${lead}${"가".repeat(FILE_LIMITS.nameChars)}.txt`;
+    const longCut = `${lead}${"가".repeat(FILE_LIMITS.nameChars - lead.length - ".txt".length)}.txt`;
+    // The value's first n + 1 characters across the cut: it keeps n of them, right before the extension.
+    const across = (n: number) => acrossTheCut(secret.slice(0, n + 1), ".txt");
+    const cut = (n: number) => across(n).replace(secret.slice(0, n + 1), secret.slice(0, n));
+    const ids = {
+      long: await storedAs(t, long, longCut),
+      short: await storedAs(t, across(TAIL_MIN - 1), cut(TAIL_MIN - 1)),
+      enough: await storedAs(t, across(TAIL_MIN), cut(TAIL_MIN)),
+    };
+    knownSecrets.add(secret);
+    await t.app.storedRescrub!.idle();
+    const want = {
+      long: longCut,
+      short: cut(TAIL_MIN - 1),
+      enough: across(TAIL_MIN).replace(secret.slice(0, TAIL_MIN + 1), KNOWN_PLACEHOLDER),
+    };
+    for (const k of ["long", "short", "enough"] as const) {
+      expect.soft(storedName(t.db, ids[k]), `${k}: the stored row`).toBe(want[k]);
+      expect.soft(await listedName(t, ids[k]), `${k}: the list`).toBe(want[k]);
+    }
+  });
+
+  it("the list masks what the cut kept as soon as the value is known — before any rescrub of the stored row", async () => {
+    const t = await withApp();
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    const name = acrossTheCut(secret, ".txt");
+    const cut = name.replace(secret, secret.slice(0, -1));
+    const id = await storedAs(t, name, cut);
+    // `fresh`: no rescrub is scheduled — the stored row keeps what the cut kept, and only the way out can mask it.
+    knownSecrets.add(secret, { fresh: true });
+    expect(await listedName(t, id)).toBe(name.replace(secret, KNOWN_PLACEHOLDER));
+    expect(storedName(t.db, id)).toBe(cut);
+  });
+
+  it(`a value known before the upload whose start ends the name's stem (${TAIL_MIN} characters or more): masked where the name is kept and shown — the store's rule is the rescrub's and the list's`, async () => {
+    const t = await withApp();
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    knownSecrets.add(secret);
+    // Its first 21 characters across the cut: the name never held the value; the cut keeps 20 of them.
+    const name = acrossTheCut(secret.slice(0, 21), ".txt");
+    expect(name).not.toContain(secret);
+    await expectName(
+      t,
+      await upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n"),
+      name.replace(secret.slice(0, 21), KNOWN_PLACEHOLDER),
+    );
   });
 });
