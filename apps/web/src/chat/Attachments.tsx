@@ -229,6 +229,10 @@ export function useAttachments(
   const [notes, setNotes] = useState<ZipNote[]>([]);
   const patch = (key: string, p: Partial<Attachment>) =>
     setItems((xs) => xs.map((x) => (x.key === key ? { ...x, ...p } : x)));
+  const dropChip = (key: string) => {
+    itemsRef.current = itemsRef.current.filter((x) => x.key !== key);
+    setItems((xs) => xs.filter((x) => x.key !== key));
+  };
   /** False once the composer is gone: its watches stop. */
   const alive = useRef(true);
   useEffect(() => {
@@ -373,8 +377,8 @@ export function useAttachments(
                 return;
               }
               big?.delist(uploadId);
-              // Cancelled on the server (its answer late — from any screen, #376 U3): never taken.
-              if (big?.isCancelled(uploadId)) return;
+              // Cancelled on the server (its answer late — from any screen, #376 U3): never taken, its chip goes.
+              if (big?.isCancelled(uploadId)) return dropChip(a.key);
               for (const f of got.files) savedHere.current.set(f.id, f);
               big?.lists.saved(got.files);
               void qc.invalidateQueries({ queryKey: ["files", id] });
@@ -413,8 +417,8 @@ export function useAttachments(
               return;
             }
             big?.delist(uploadId);
-            // Cancelled on the server (its answer late — from any screen, #376 U3): never taken.
-            if (big?.isCancelled(uploadId)) return;
+            // Cancelled on the server (its answer late — from any screen, #376 U3): never taken, its chip goes.
+            if (big?.isCancelled(uploadId)) return dropChip(a.key);
             savedHere.current.set(uploaded.id, uploaded);
             big?.lists.saved([uploaded]);
             // The conversation's list is fetched again: if this composer is gone meanwhile (the new chat moved to
