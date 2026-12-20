@@ -40,12 +40,6 @@ vi.mock("../src/chat/first-display.js", async (orig) => ({
 }));
 vi.mock("../src/citations/ResearchToggle.js", () => ({ ResearchToggle: () => null }));
 vi.mock("../src/citations/ReferencesExport.js", () => ({ ReferencesButton: () => null }));
-vi.mock("../src/chat/Parts.js", () => ({
-  Parts: () => null,
-  FileRef: () => null,
-  RUNTIME_LABEL: {},
-  textOf: () => "",
-}));
 
 /** The new chat's big file, done and unsent in its conversation CA. */
 const FA = {
@@ -1225,4 +1219,123 @@ it("review3 new chat fresh check masks before send", async () => {
     reviewNodes(page!.box as unknown as Node).some((n) => n.attrs.get("data-testid") === "pending-file"),
   ).toBe(true);
   expect(reviewShown("pending-file", n.s)).toBe(false);
+});
+
+// #376 U3 review 4. A user's file chip after the answer, before and after the message list catches up.
+// Keep the real FileRef. The response and list are snapshots made before the name was masked.
+for (const phase of ["confirmed", "listed"])
+  it("review4 user file after send: " + phase, async () => {
+    const n = await reviewName();
+    const row = { ...FA, name: n.before };
+    const t = await scene({ chat: "CA", first: Promise.resolve([row]) });
+    const msg = {
+      id: "M",
+      conversationId: "CA",
+      role: "user",
+      seq: 1,
+      revision: 0,
+      replaces: null,
+      createdAt: 1,
+      runtime: null,
+      model: null,
+      effort: null,
+      status: "complete",
+      parts: [
+        { type: "text", text: "hello" },
+        { type: "file_ref", fileId: "FA", name: row.name },
+      ],
+    };
+    const answer = held<never>();
+    t.sent.mockImplementation(() => answer.promise);
+    await t.edit("hello");
+    await t.enter();
+    expect(t.sent).toHaveBeenCalledTimes(1);
+    const read = held<never>();
+    t.messages.mockImplementation(() => read.promise);
+    const current = held<UploadedFile[]>();
+    t.list.mockImplementation(() => current.promise);
+    answer.resolve({
+      message: msg,
+      revision: 0,
+      assistant: { ...msg, id: "MA", role: "assistant", seq: 2, parts: [], status: "pending" },
+      run: {
+        id: "R",
+        endedAt: null,
+        conversationId: "CA",
+        assistantMessageId: "MA",
+        status: "running",
+        errorCode: null,
+        runtime: "claude-code",
+        model: "fake",
+        effort: null,
+        connectionId: null,
+        createdAt: 1,
+      },
+    } as never);
+    await t.tick();
+    if (phase === "listed") {
+      read.resolve({ items: [msg], nextBefore: null } as never);
+      await t.tick();
+    }
+    expect(t.outbox.snapshot().some((e) => e.confirmed?.id === "M")).toBe(phase === "confirmed");
+    expect(reviewShown("file-ref", n.s)).toBe(true);
+    const masked = n.mask();
+    current.resolve([{ ...row, messageId: "M", name: masked }]);
+    await t.tick();
+    expect(t.b.lists.nameOf("FA") === masked).toBe(true);
+    const label = reviewNodes(page!.box as unknown as Node).some((node) =>
+      node.attrs.get("aria-label")?.includes(n.s),
+    );
+    expect([reviewShown("file-ref", n.s), label]).toEqual([false, false]);
+  });
+
+it("review4 masked finish retry after a list from before registration", { timeout: 10000 }, async () => {
+  const n = await reviewName();
+  const t = await scene({ chat: "CA" });
+  const start = vi.spyOn(files, "startBig").mockResolvedValue({
+    boot: "1",
+    pieceBytes: 8 * 1024 * 1024,
+    pieces: 15,
+    received: 0,
+  });
+  vi.spyOn(files, "putPiece").mockImplementation(async (_c, _u, i) => ({
+    received: i * 8 * 1024 * 1024,
+  }));
+  const first = held<UploadedFile>();
+  const retry = held<UploadedFile>();
+  const finish = vi
+    .spyOn(files, "finishBig")
+    .mockImplementationOnce(() => first.promise)
+    .mockImplementation(() => retry.promise);
+  await t.pick(bigFile(n.before));
+  expect(finish).toHaveBeenCalledTimes(1);
+  const row = {
+    ...FA,
+    id: "FB",
+    name: n.before,
+    bytes: 120 * 1024 * 1024,
+    uploadId: start.mock.calls[0]![1].uploadId,
+  };
+  t.db.list = [FA, row];
+  await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+  await t.tick();
+  expect(t.b.lists.nameOf("FB") === n.before).toBe(true);
+  first.reject(new TypeError("failed to fetch"));
+  const masked = { ...row, name: n.mask() };
+  const next = held<UploadedFile[]>();
+  t.list.mockImplementation(() => next.promise);
+  await vi.waitFor(() => expect(finish.mock.calls.length).toBe(2), { timeout: 7000 });
+  retry.resolve(masked);
+  await t.tick();
+  expect(t.chips().filter((c) => c.attrs.get("data-status") === "done")).toHaveLength(2);
+  const visible = () => [
+    reviewShown("attachment", n.s),
+    t.chips().some((c) => c.attrs.get("title")?.includes(n.s)),
+    cacheOf(t, "CA").some((f) => f.name.includes(n.s)),
+  ];
+  const afterFinish = visible();
+  next.resolve([FA, masked]);
+  await t.tick();
+  expect(visible()).toEqual([false, false, false]);
+  expect(afterFinish).toEqual([false, false, false]);
 });
