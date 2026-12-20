@@ -2744,6 +2744,42 @@ describe("#391: guide units next to the facts — link lines, boxes, closing off
     expect(flagged(two("OpenDocumentTexts"))).toEqual([]);
     expect(flagged(two("OpenDocumentFormat"))).toEqual([two("OpenDocumentFormat")]);
   });
+
+  // Review 3 (PR #408, decision A 2026-12-20): only the last paragraph — the last unit with nothing but the answer's
+  // pictures after it — is checked as a closing offer, once; an offer paragraph with another paragraph after it, even
+  // another offer, is flagged. One paragraph of two sentences is still one offer. Same on the file and the web path.
+  it("review 3 ④: only the very last paragraph is an offer — one paragraph of two sentences, not two paragraphs", () => {
+    const A = "PDF나 Word 파일로도 뽑아 드릴 수 있어요.";
+    const B = "어떤 형식이 필요하세요?";
+    const C = "원하시면 더 정리해 드릴게요.";
+    const fetch = (id: string): MessagePart[] => [
+      {
+        type: "tool_call",
+        id,
+        name: "mcp__agentlee__web_fetch",
+        input: { url: "https://example.com/report" },
+      },
+      { type: "tool_result", callId: id, output: {}, isError: false },
+    ];
+    const picture: MessagePart = {
+      type: "file_ref",
+      fileId: "f",
+      figure: { n: 1, caption: "c", site: "s", pageUrl: "https://s/" },
+    };
+    const cases: [string, string[], MessagePart[]][] = [
+      // The review's four rows: A and B in one paragraph, apart, three offer paragraphs, A before a cited fact.
+      [`${A} ${B}`, [], []],
+      [`${A}\n\n${B}`, [A], []],
+      [`${C}\n\n${A}\n\n${B}`, [C, A], []],
+      [`${A}\n\n이 수치는 확정치예요[1].`, [A], []],
+      // The pictures-only tail is still the end; it does not make the paragraph before the last one the last.
+      [`${A}\n\n[그림 1]`, [], [picture]],
+      [`${A}\n\n${B}\n\n[그림 1]`, [A], [picture]],
+    ];
+    for (const source of [read, fetch])
+      for (const [rest, expected, after] of cases)
+        expect(flaggedIn([...source("r"), ...text(`${FACT}\n\n${rest}`), ...after]), rest).toEqual(expected);
+  });
 });
 
 describe("citations and known secrets (#78)", () => {
