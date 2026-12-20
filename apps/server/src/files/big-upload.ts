@@ -50,10 +50,11 @@ import { StoreLateError, UPLOAD_ID, type FileRow, type FileStore } from "./store
  * - **Its end**: one path for every final outcome — stored, cancelled, past its time, its conversation deleted,
  *   refused at its start (once the id is its own), refused later: `endNow` (under way) and `endStart` (at the start)
  *   end it at once (out of the map, the piece being received stopped, its file gone, its id given back), log one
- *   `file.uploaded` line and remember how it ended for `maxAgeMs`. A request of it still under way, and any later
- *   request (a start sent again among them), is answered how it ended — never logged again. The memory is bounded: a
- *   start needs room for its own end (`endedPerUser`, ends and uploads under way together); without it the start is
- *   never taken — 429 `too_many_recent_uploads` (or `too_many_uploads` with three under way as well), neither
+ *   `file.uploaded` line and remember how it ended for `maxAgeMs`. A request of it still under way short of its
+ *   point of no return (its verdict's success — below), and any later request (a start sent again among them), is
+ *   answered how it ended — never logged again; one past that point keeps the answer it was given. The memory is
+ *   bounded: a start needs room for its own end (`endedPerUser`, ends and uploads under way together); without it the
+ *   start is never taken — 429 `too_many_recent_uploads` (or `too_many_uploads` with three under way as well), neither
  *   remembered nor logged (review 3, spec ①②).
  * - **Its deadlines** (an hour after its last piece, 6 hours after its start — Q3 A): looked at again after every wait
  *   that may cross them — the piece's receive, its write in place (before its hash, count and time change), the fsync,
