@@ -288,6 +288,33 @@ describe("the math meter: KaTeX's own work, counted before it happens (#362 U7, 
   });
 });
 
+describe("past a meter: the links before the point it stopped, and 1 when none (#362 Q1 (가), U7b — design rows 41, 44, 45)", () => {
+  // One version of each kind past its meter (the default limits): with no map link before the point, and with two.
+  const svgPast = (before: string) =>
+    `<!DOCTYPE svg [<!ENTITY f "${"x".repeat(60_000)}">]><svg xmlns="http://www.w3.org/2000/svg">${before}${'<a href="&f;"/>'.repeat(2_000)}<a href="${G}/after"/></svg>`;
+  const mathPast = `$\\def\\f#1{${"##".repeat(20_000)}}\\f{x}$`;
+  const cases: [string, "html" | "svg" | "markdown", string, string][] = [
+    [
+      "html",
+      "html",
+      METERED_HEAVY(25_000) + METERED_AFTER,
+      METERED_BEFORE + METERED_HEAVY(25_000) + METERED_AFTER,
+    ],
+    ["svg", "svg", svgPast(""), svgPast(`<a href="${G}"/><a href="${G}/b"/>`)],
+    ["markdown", "markdown", `${mathPast} [다](${G}/c)`, `[가](${G}) [나](${G}/b) ${mathPast} [다](${G}/c)`],
+  ];
+  it.fails.each(cases)(
+    "%s: none before → 1 (the warning's minimum, not a lower bound); two before → 2",
+    (_n, kind, none, two) => {
+      expect(checkVersion({ version: 1, title: "t", kind, content: none }).mapLinks).toBe(1);
+      expect(checkVersion({ version: 1, title: "t", kind, content: two }).mapLinks).toBe(2);
+      // The title's links are counted with the ones before the point.
+      expect(checkVersion({ version: 1, title: `${G} 지도`, kind, content: none }).mapLinks).toBe(1);
+      expect(checkVersion({ version: 1, title: `${G} 지도`, kind, content: two }).mapLinks).toBe(3);
+    },
+  );
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
