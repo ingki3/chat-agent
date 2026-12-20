@@ -7,7 +7,7 @@ import type { FileWriteLock } from "../backup/lock.js";
 import type { ConversationStore } from "../conversations/store.js";
 import type { Db } from "../db/client.js";
 import { files } from "../db/schema.js";
-import { scrubKnown } from "../secrets/known.js";
+import { scrubKnown, type KnownSecrets } from "../secrets/known.js";
 import { storagePaths, type StoragePaths } from "../storage/paths.js";
 
 export type FileRow = typeof files.$inferSelect;
@@ -127,8 +127,8 @@ export function toUploadedFile(f: FileRow): UploadedFile {
     conversationId: f.conversationId,
     messageId: f.messageId ?? null,
     uploadId: f.uploadId ?? null,
-    // Stored scrubbed; scrubbed again for secrets registered since (round 25).
-    name: scrubKnown(f.name),
+    // Stored scrubbed; scrubbed again for secrets registered since (round 25) — by the name's own rule (`scrubName`).
+    name: scrubName(f.name),
     kind: f.kind,
     mediaType: f.mediaType,
     bytes: f.bytes,
@@ -164,14 +164,33 @@ function cutName(base: string): string {
 }
 
 /**
+ * A file name with the known secrets masked (#376 U1 review): `scrubKnown`, with the end of its stem — the name before
+ * its extension (its last dot after the first character, as `cutName` reads it) — masked as an end too. That is where
+ * `cutName` cuts: a secret registered after a name was stored cut there is in it only as far as the cut kept it — its
+ * start right before the extension, no whole value — and is found as the start of a value a text ends inside:
+ * `scrubKnown`'s tail rule, `TAIL_MIN` characters of it or more (fewer stay — they can be any word's). A stored name does
+ * not say whether it was cut (a mask after the cut changes its length), so every name is masked so. The one rule of a
+ * file name: the store's (`uploadName`; a zip's numbered names, `zipFileNames`), the answers' and the list's
+ * (`toUploadedFile`), and the rescrub's (`secrets/columns.ts`, `files.name` — kind `name`).
+ */
+export function scrubName(name: string, opts: { registry?: KnownSecrets } = {}): string {
+  const whole = scrubKnown(name, opts);
+  const dot = whole.lastIndexOf(".");
+  if (dot <= 0) return whole;
+  const stem = whole.slice(0, dot);
+  const masked = scrubKnown(stem, opts);
+  return masked === stem ? whole : scrubKnown(masked + whole.slice(dot), opts);
+}
+
+/**
  * The name an uploaded file is stored under (#376 U1 review): `cleanName` with the known secrets masked in the whole
  * name before it is cut — cut first, a secret across the cut kept all but its last characters before the extension,
- * no whole value left to find — and in the name as cut (what the cut keeps can join the extension into a known value);
- * `file` when nothing is left. It masks with the secrets known when it runs: `FileStore.add` calls it inside the
- * file-write lock, in the step that inserts the row.
+ * no whole value left to find — and in the name as cut, by the name's rule (`scrubName`: what the cut keeps can join
+ * the extension into a known value, and the start of one can end its stem); `file` when nothing is left. It masks with
+ * the secrets known when it runs: `FileStore.add` calls it inside the file-write lock, in the step that inserts the row.
  */
 function uploadName(raw: string): string {
-  return scrubKnown(cutName(scrubKnown(tidyName(raw)))) || "file";
+  return scrubName(cutName(scrubKnown(tidyName(raw)))) || "file";
 }
 
 /**

@@ -1475,6 +1475,23 @@ describe("#376 U1 review: a name cut to its 200 characters, and bidi controls �
     );
   });
 
+  it(`a known secret across the cut that a cut made first would leave only ${TAIL_MIN - 1} characters of — too few for the name rule to find: masked before the cut, none of it left`, async () => {
+    // The name as cut is masked again by the name's rule, which finds a secret's start before the extension from
+    // `TAIL_MIN` characters on: with 44 kept the cases above pass even if the cut came first — this one does not.
+    const t = await withApp();
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    knownSecrets.add(secret);
+    const lead = "가".repeat(FILE_LIMITS.nameChars - ".txt".length - (TAIL_MIN - 1));
+    const name = `${lead}${secret}.txt`;
+    expect(Array.from(name).length).toBeGreaterThan(FILE_LIMITS.nameChars);
+    await expectName(
+      t,
+      await upload(t.app, t.f.cookies.owner, t.conv.id, name, "메모\n"),
+      `${lead}${KNOWN_PLACEHOLDER}.txt`,
+    );
+  });
+
   it("bidi controls: every Bidi_Control character (U+061C ALM too) is dropped where the name is kept and shown", async () => {
     const t = await withApp();
     const name = `폴더/보고${BIDI_CONTROLS.join("")}서.txt`;

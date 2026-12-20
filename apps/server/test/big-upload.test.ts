@@ -15,7 +15,7 @@ import { FILE_CODES, receive } from "../src/files/routes.js";
 import { FILE_CODES as LOGGABLE_FILE_CODES } from "../src/observability/policy.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { FakeRuntime } from "../src/runtime/fake.js";
-import { KNOWN_PLACEHOLDER, knownSecrets } from "../src/secrets/known.js";
+import { KNOWN_PLACEHOLDER, knownSecrets, TAIL_MIN } from "../src/secrets/known.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 import { probeEvery } from "./helpers/probe.js";
 import {
@@ -2304,6 +2304,24 @@ describe("U1 review — a name cut to its 200 characters, and bidi controls: the
       expect.soft(JSON.stringify(t.log), "the log").not.toContain(secret.slice(0, -1));
     },
   );
+
+  it(`a known secret across the cut that a cut made first would leave only ${TAIL_MIN - 1} characters of — too few for the name rule to find: masked before the cut, none of it left`, async () => {
+    // The name as cut is masked again by the name's rule, which finds a secret's start before the extension from
+    // `TAIL_MIN` characters on: with 44 kept the cases above pass even if the cut came first — this one does not.
+    const t = await withApp();
+    const secret = syntheticSecret();
+    closers.push(() => knownSecrets.remove(secret));
+    knownSecrets.add(secret);
+    const lead = "가".repeat(FILE_LIMITS.nameChars - ".m4a".length - (TAIL_MIN - 1));
+    const name = `${lead}${secret}.m4a`;
+    expect(Array.from(name).length).toBeGreaterThan(FILE_LIMITS.nameChars);
+    const uploadId = await allIn(t, name);
+    await expectName(
+      t,
+      await finish(t.app, t.f.cookies.owner, t.conv.id, uploadId),
+      `${lead}${KNOWN_PLACEHOLDER}.m4a`,
+    );
+  });
 
   it("bidi controls: every Bidi_Control character (U+061C ALM too) is dropped where the name is kept and shown", async () => {
     const t = await withApp();
