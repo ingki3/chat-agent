@@ -324,17 +324,15 @@ export function missingUnits(
       .filter((l) => l.trim() && !isFigure(l))
       .join("")
       .trim();
-  // Only at the very end: an offer is how an answer ends — nothing else (cited or not) may come after it.
-  let end = uncited.length;
-  let tail = text.length;
-  while (end > 0) {
-    const u = uncited[end - 1]!;
-    if (!onlyFigures(read.text.slice(at(u.end), at(tail))) || !isClosingOffer(read.text, span(u), last))
-      break;
-    tail = u.start;
-    end--;
-  }
-  return uncited.slice(0, end).map(({ start, end }) => ({ start, end }));
+  // Only at the very end: an offer is how an answer ends — nothing else (cited or not, another offer too) may come after
+  // it but the answer's pictures. One candidate, checked once against the answer's own end (#391 review 3): an offer
+  // paragraph with another paragraph after it is flagged.
+  const u = uncited.at(-1);
+  const offer =
+    u !== undefined &&
+    onlyFigures(read.text.slice(at(u.end), at(text.length))) &&
+    isClosingOffer(read.text, span(u), last);
+  return uncited.slice(0, offer ? -1 : undefined).map(({ start, end }) => ({ start, end }));
 }
 
 const bound = (s: string | null | undefined, n: number) => (s ? boundText(s, n) : null);
