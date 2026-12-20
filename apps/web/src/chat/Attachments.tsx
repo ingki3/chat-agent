@@ -330,6 +330,8 @@ export function useAttachments(
       list: readonly UploadedFile[] | undefined,
       cid?: string,
       ids?: readonly (string | undefined)[],
+      /** The pick's upload ids in the order picked, its conversation not known yet (#376 U3 review 3). */
+      pick?: readonly string[],
     ) => {
       const at = (cid !== undefined && list !== undefined ? lists.view(cid, list) : list) ?? NO_LIST;
       // The places rule (#376 U3 I3-3, the account's too): the list's files by id, then each upload under way with no
@@ -387,7 +389,7 @@ export function useAttachments(
         underWay.current.set(uploadId, []);
         // Audio or video over 50 MB (#376): the account's uploads send it in pieces; its chip follows them (below).
         if (a.big && big) {
-          big.add({ uploadId, file, conversation, fromNewChat });
+          big.add({ uploadId, file, conversation, fromNewChat, ...(pick ? { pick } : {}) });
           continue;
         }
         void (async () => {
@@ -521,6 +523,9 @@ export function useAttachments(
       const bigs = big ? all.filter((k) => goes[k] && isBigUpload(files[k]!.name, files[k]!.size)) : [];
       const later = all.filter((k) => goes[k] && !bigs.includes(k));
       const refusedNow = all.filter((k) => !goes[k]);
+      // The pick's uploads, in the order picked: where it goes known — by whichever of it hears first — all of them are
+      // under way there at once, before any of them is counted (#376 U3 review 3).
+      const pick = ids.flatMap((id) => (id === undefined ? [] : [id]));
       // Big ones go to the account's uploads at once — each waits for where it goes itself (its ✕ ends that wait).
       if (bigs.length)
         addNow(
@@ -529,6 +534,7 @@ export function useAttachments(
           undefined,
           undefined,
           bigs.map((k) => ids[k]),
+          pick,
         );
       if (refusedNow.length || folders) addNow(pickedOf(refusedNow), folders, NO_LIST);
       if (!later.length) return;
@@ -550,6 +556,7 @@ export function useAttachments(
       const picking = lists.tick();
       void (async () => {
         const cid = await conversation(cut.signal);
+        big?.settle(pick, cid);
         const list = big
           ? (lists.since(cid, picking) ?? (await lists.read(cid, undefined, (c) => filesApi.list(c))))
           : await filesApi.list(cid);
@@ -819,19 +826,21 @@ export function useAttachments(
     setItems((xs) => xs.filter((x) => !x.file || unsent.has(x.file.id)));
   }, [big, conversation, lists, qc]);
   /**
-   * The chips as shown (#376 U3): a file's name is the newest list's for the same id when it has it — the server masks
-   * names again on every list — whichever came first, the list or the answer that stored it.
+   * The chips as shown (#376 U3): a file's name is the account's for its id (`nameFor`) — the newest list's that had it
+   * (the server masks names again on every list), else the answer that stored it — asked again whenever the lists
+   * change (a new name from any read, in whatever order the reads come back: `version`), never the one the chip came
+   * with (#376 U3 review 3).
    */
   const named = useMemo(() => {
     let renamed = false;
     const out = items.map((x) => {
       if (!x.file) return x;
-      // One name (#376 U3 review 2): the newest list's — a file gone from it since (removed elsewhere) keeps the newest
-      // name it had there, never the one it came with.
       const name =
-        lists.now(x.file, x.file.conversationId === listId ? existing : undefined)?.name ??
-        lists.nameOf(x.file.id) ??
-        x.file.name;
+        lists.nameFor(
+          x.file.id,
+          x.file.conversationId,
+          x.file.conversationId === listId ? known : undefined,
+        ) ?? kindName(x.file.kind);
       if (name === x.file.name && name === x.name) return x;
       renamed = true;
       return { ...x, name, file: { ...x.file, name } };
@@ -839,7 +848,7 @@ export function useAttachments(
     return renamed ? out : items;
     // `version`: the lists changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, existing, lists, listId, version]);
+  }, [items, known, lists, listId, version]);
   const uploading = items.some((x) => x.status === "uploading");
   // Never a file this session has discarded (a chip restored from a list read before its delete finished), and, for a
   // composer given its conversation (a conversation's, the new chat's), only files of it (#376 U3 review 2: never one
@@ -898,9 +907,11 @@ export function chipName(a: Attachment): string {
   if (a.folder) return "폴더";
   if (a.file) return a.file.name;
   if (a.zip) return "ZIP 파일";
-  const kind = fileKindOf(a.name);
-  return kind ? `${kind.toUpperCase()} 파일` : "파일";
+  return kindName(fileKindOf(a.name));
 }
+
+/** A file by its kind alone ('M4A 파일'): what is said where its name is not known (#376 U3 review 3). */
+export const kindName = (kind: string | undefined): string => (kind ? `${kind.toUpperCase()} 파일` : "파일");
 
 export function AttachmentChips({
   items,

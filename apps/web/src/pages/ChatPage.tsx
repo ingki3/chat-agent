@@ -41,6 +41,7 @@ import {
 import {
   AttachButton,
   AttachmentChips,
+  kindName,
   useAttachments,
   ZipNotes,
   type Attachment,
@@ -1449,12 +1450,27 @@ const UserMessage = memo(function UserMessage({
 
 const noEdit = async () => {};
 
+/** Files of a send said beside the composer (#376 U3 review 3): what they are, and their ids — never their names. */
+type FileNote = { what: string; ids: readonly (string | undefined)[] };
+const fileNote = (what: string, chips: readonly Attachment[]): FileNote => ({
+  what,
+  ids: chips.map((a) => a.file?.id),
+});
+
+/** No account (a screen alone): nothing to hear of. */
+const noLists = () => () => {};
+const noVersion = () => 0;
+
 /**
  * #308: a message on its way, after the list — the text as typed (this tab only) and the server's file names, then the
  * server's own message once the send is answered (secrets masked as stored). No answer either way: said so, with
- * "다시 보내기" (the same send: the server writes it once).
+ * "다시 보내기" (the same send: the server writes it once). Each file by its id, as the account names it now — a name
+ * masked since (a newer list, the first send's check) is the one shown, never the one it was attached with; not known
+ * there, by its kind (#376 U3 review 3).
  */
 function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boolean; onRetry: () => void }) {
+  const lists = useBigUploads()?.lists;
+  useSyncExternalStore(lists?.subscribe ?? noLists, lists?.version ?? noVersion);
   if (e.confirmed)
     return <UserMessage m={e.confirmed} canEdit={false} onEdit={noEdit} pending="sent" sendTag={e.tag} />;
   return (
@@ -1470,7 +1486,7 @@ function PendingMessage({ e, canRetry, onRetry }: { e: Outgoing; canRetry: boole
         <div className="files row">
           {e.attachments.map((a) => (
             <span key={a.key} className="chip small fileref" data-testid="pending-file">
-              📎 {a.file?.name ?? a.name}
+              📎 {(a.file && lists?.nameOf(a.file.id)) ?? kindName(a.file?.kind)}
             </span>
           ))}
         </div>
@@ -1724,19 +1740,25 @@ function Composer(props: {
   const [holding, setHolding] = useState(false);
   /** The legacy send's guard (an Enter and a click in the same instant send once). */
   const inFlight = useRef(false);
-  const [error, setError] = useState<string | null>(null);
+  /**
+   * What is said beside the composer: its words, then the files of a send that are not put back (#376 U3 review 3) —
+   * kept by their ids and what they are (`what`), each named when it is drawn (`namedNote`), never by a name kept here.
+   */
+  const [error, setSaid] = useState<{ text: string; files: readonly FileNote[] } | null>(null);
+  const setError = (text: string | null, files: readonly FileNote[] = []) =>
+    setSaid(text || files.length ? { text: text ?? "", files } : null);
   const held = useCallback(() => outbox.heldFiles(), [outbox]);
   /**
-   * Files of a send that are not put back, named (#376 U3 review 2, S4): each by its newest name — the list just read
-   * (`listed`), else the newest list (or answer) of the account that had it — never by the name it was sent with (the
-   * server may have masked it since); none known, it is counted, not named.
+   * Files of a send that are not put back, named when drawn (#376 U3 reviews 2 and 3, S4): each by its id, as the
+   * account names it now — the list just read, or one read after it (masked since) — never by the name it was sent
+   * with; none known, it is counted, not named. The composer is drawn again on every change of the account's lists.
    */
-  const namedNote = (what: string, chips: readonly Attachment[], listed: ReadonlyMap<string, string>) => {
-    const names = chips.flatMap((a) => {
-      const n = a.file ? (listed.get(a.file.id) ?? big?.lists.nameOf(a.file.id)) : undefined;
+  const namedNote = ({ what, ids }: FileNote) => {
+    const names = ids.flatMap((id) => {
+      const n = id === undefined ? undefined : big?.lists.nameOf(id);
       return n === undefined ? [] : [n];
     });
-    const rest = chips.length - names.length;
+    const rest = ids.length - names.length;
     if (!names.length) return ` (${what} ${rest}개)`;
     return ` (${what}: ${names.join(", ")}${rest ? ` 외 ${rest}개` : ""})`;
   };
@@ -1953,13 +1975,14 @@ function Composer(props: {
     restoring.current = e.key;
     try {
       let chips = e.attachments;
-      let note = e.error ?? "";
+      const note = e.error ?? "";
+      const notes: FileNote[] = [];
       // Files fit only where they were uploaded: this composer's own send, or the conversation this composer is for.
       // Elsewhere (another screen, a deleted conversation) they are named, never attached here.
       const filesFit =
         !e.gone && (e.composer === composerId || (!!out && out.draft === null && out.target === e.target));
       if (chips.length && !filesFit) {
-        note += namedNote("다시 붙일 수 없는 파일", chips, new Map());
+        notes.push(fileNote("다시 붙일 수 없는 파일", chips));
         chips = [];
       }
       // Refused for its files: only those still unsent here come back; the others are named. The files could not be
@@ -1976,11 +1999,8 @@ function Composer(props: {
         const unsent = new Map(list.flatMap((f) => (f.messageId === null ? [[f.id, f] as const] : [])));
         const kept = chips.filter((a) => !!a.file && unsent.has(a.file.id));
         const lost = chips.filter((a) => !kept.includes(a));
-        if (lost.length) note += namedNote("빠진 파일", lost, new Map(list.map((f) => [f.id, f.name])));
-        chips = kept.map((a) => {
-          const row = unsent.get(a.file!.id)!;
-          return { ...a, name: row.name, file: row };
-        });
+        if (lost.length) notes.push(fileNote("빠진 파일", lost));
+        chips = kept.map((a) => ({ ...a, file: unsent.get(a.file!.id)! }));
       }
       // Something typed or attached meanwhile (the file look-up took a while): offered by "입력창으로" instead.
       if (!eligibleNow() || !restorable(outbox.get(e.key))) return false;
@@ -1990,7 +2010,7 @@ function Composer(props: {
       setDeferred(IDLE);
       setText(e.input);
       attach.restore(chips);
-      setError(note || null);
+      setError(note || null, notes);
       return true;
     } finally {
       restoring.current = null;
@@ -2149,7 +2169,7 @@ function Composer(props: {
           <AttachButton onPick={addFiles} />
           {error && (
             <span className="error small" role="alert">
-              {error}
+              {error.text + error.files.map(namedNote).join("")}
             </span>
           )}
           {deferred.queued && (

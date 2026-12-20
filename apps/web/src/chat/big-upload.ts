@@ -134,9 +134,12 @@ type Change = { seq: number } & ({ saved: UploadedFile } | { sent: ReadonlySet<s
  * the changes since in it), so whatever decides on it — a send's check, where files go, the places, a chip's name —
  * never goes by an older one; and that list is the only one written to the cache. A file named again in a newer list
  * (its name masked since) keeps the list's name; one stored again with a message (a finish asked again) is sent.
- * A file's name on screen is one, kept here (`nameOf`, #376 U3 review 2): the newest list's that had it — the server
- * masks names again on every list — or, none had it, the answer that stored it. Never an older one: a file gone from
- * a later list (removed elsewhere) keeps the newest name it had, never the one a chip or a message was given first.
+ * A file's name on screen is one, kept here by its id (`nameFor`, #376 U3 reviews 2 and 3): the newest list's that had
+ * it — the server masks names again on every list — or, none had it, the answer that stored it. Never an older one: a
+ * file gone from a later list (removed elsewhere) keeps the newest name it had, never the one a chip or a message was
+ * given first; an answer taken after (a late one) never names it again. Every place that names a file — the lists here
+ * (and the cache), a chip, a message on its way, a note — asks by its id when it is drawn, and hears of a new name
+ * (`subscribe`): none keeps a name of its own.
  */
 export class FileLists {
   private clock = 0;
@@ -182,17 +185,22 @@ export class FileLists {
   ): Promise<readonly UploadedFile[]> {
     const seq = this.tick();
     const got = await via(conversationId, signal);
+    let renamed = false;
     for (const f of got) {
       const was = this.names.get(f.id);
-      if (!was || !was.list || was.seq < seq) this.names.set(f.id, { seq, list: true, name: f.name });
+      if (was && was.list && was.seq >= seq) continue;
+      renamed ||= was?.name !== f.name;
+      this.names.set(f.id, { seq, list: true, name: f.name });
     }
     const at = this.at(conversationId);
     if (seq > at.seq) {
       at.seq = seq;
       at.list = got;
       at.changes = at.changes.filter((c) => c.seq > seq);
-      this.publish(conversationId);
     }
+    // A new list, or a newer name from an older read (its list held already — a later read came in first, #376 U3
+    // review 3): every place that names one of its files hears of it.
+    if (at.seq === seq || renamed) this.publish(conversationId);
     return this.view(conversationId) ?? got;
   }
 
@@ -216,6 +224,7 @@ export class FileLists {
    */
   view(conversationId: string, fallback?: readonly UploadedFile[]): readonly UploadedFile[] | undefined {
     const at = this.held.get(conversationId);
+    const given = at?.list ? undefined : fallback;
     const base = at?.list ?? fallback;
     if (!base) return undefined;
     let out = base.filter((f) => this.stands(f));
@@ -230,7 +239,13 @@ export class FileLists {
           c.sent.has(f.id) && f.messageId === null ? { ...f, messageId: c.messageId } : f,
         );
     }
-    return out.filter((f) => this.stands(f));
+    // Each by its one name (#376 U3 review 3): an answer stored late never names a file again in the list.
+    return out
+      .filter((f) => this.stands(f))
+      .map((f) => {
+        const name = this.nameFor(f.id, conversationId, given) ?? f.name;
+        return name === f.name ? f : { ...f, name };
+      });
   }
 
   /**
@@ -240,16 +255,26 @@ export class FileLists {
   now(file: UploadedFile, fallback?: readonly UploadedFile[]): UploadedFile | undefined {
     if (!this.stands(file)) return undefined;
     const row = this.view(file.conversationId, fallback)?.find((f) => f.id === file.id);
-    if (!row) return { ...file, name: this.nameOf(file.id) ?? file.name };
+    if (!row) return { ...file, name: this.nameFor(file.id) ?? file.name };
     return row.messageId === null && file.messageId !== null ? { ...row, messageId: file.messageId } : row;
   }
 
   /**
-   * The file's name to show (#376 U3 review 2): the newest list's that had it, else the answer that stored it —
-   * undefined when this account never had either (nothing to name it by).
+   * The file's name to show (#376 U3 reviews 2 and 3) — the one rule for every place that names a file: by its id, the
+   * newest list's that had it, else the answer that stored it. A screen alone (no account: its own list given,
+   * `fallback` for `conversationId` when none was read here) — that list's before an answer's. Undefined: never had
+   * here — the caller names its kind, or counts it, never a name kept elsewhere.
    */
+  nameFor(fileId: string, conversationId?: string, fallback?: readonly UploadedFile[]): string | undefined {
+    const n = this.names.get(fileId);
+    if (n?.list || conversationId === undefined || !fallback || this.held.get(conversationId)?.list)
+      return n?.name;
+    return fallback.find((f) => f.id === fileId)?.name ?? n?.name;
+  }
+
+  /** `nameFor` by the account alone (its lists and answers). */
   nameOf(fileId: string): string | undefined {
-    return this.names.get(fileId)?.name;
+    return this.nameFor(fileId);
   }
 
   /** Stored (an upload's answer, a zip's entries, a big file's finish) — never one removed or cancelled since. */
@@ -370,6 +395,11 @@ export class BigUploads {
     file: File;
     conversation: (signal?: AbortSignal) => Promise<string>;
     fromNewChat: boolean;
+    /**
+     * The upload ids of the pick it came with, in the order picked (itself among them; #376 U3 review 3): where it goes
+     * known, all of them are under way there at once — before any of them is counted.
+     */
+    pick?: readonly string[];
   }): void {
     if (this.closed) return;
     const cut = new AbortController();
@@ -394,6 +424,7 @@ export class BigUploads {
         if (job.stopped || this.closed) return;
         job.conversationId = id;
         this.enlist(job.uploadId, id);
+        this.settle(o.pick ?? [], id);
         if (job.fromNewChat) this.track(id, job.uploadId);
         this.changed();
         void this.precount(job, id);
@@ -483,6 +514,18 @@ export class BigUploads {
     const w = this.work.get(uploadId);
     if (w) w.conversationId = conversationId ?? w.conversationId;
     else this.work.set(uploadId, { conversationId, seq: this.lists.tick() });
+  }
+
+  /**
+   * A pick's conversation decided (#376 U3 review 3): each of its uploads still under way and still waiting for it is
+   * under way there from now, in the order picked — the whole pick at once, whichever of it hears first, so none is
+   * counted without the ones picked before it. One taken out meanwhile (delisted) stays out.
+   */
+  settle(uploadIds: readonly string[], conversationId: string): void {
+    for (const u of uploadIds) {
+      const w = this.work.get(u);
+      if (w && w.conversationId === undefined) w.conversationId = conversationId;
+    }
   }
 
   /** Its turn among what is under way (undefined: not under way in a known conversation). */
