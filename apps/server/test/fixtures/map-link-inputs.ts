@@ -280,26 +280,9 @@ export const SVG_ROWS: readonly (readonly [string, number])[] = [
 /**
  * #362 design v2–v5 table (rows 8–31, 37 — part 1, U4): the rows the check counts as the page does already, put with
  * the tables below; and the rows it does not count so yet (`*_PENDING`: the page's count, pinned by the browser test
- * and the renderer here — the check gives another number before part 2's units U6–U7). Part 2 moves each row into its
- * table as the unit that fixes it lands (U5: the SVG rows, now in `SVG_ROWS`).
+ * and the renderer here — the check gives another number before part 2's unit U7). Part 2 moves each row into its table as
+ * the unit that fixes it lands (U5: the SVG rows, now in `SVG_ROWS`; U6: the HTML rows, in `HTML_LINKS`, `HTML_TEXT`).
  */
-
-/** HTML rows the check does not count as a browser does yet: [markup, the browser's count]. */
-export const HTML_PENDING: readonly (readonly [string, number])[] = [
-  // 8, 9: a title with U+0130 (İ) before the link — its lowercase is longer.
-  [`<title>İstanbul</title><a href="https://www.google.com/tr/../maps">지도</a>`, 1],
-  [`<title>İstanbul</title><a href="${G}">${G}</a>`, 1],
-  // 19: the parser's repairs, the limit made a row (`HTML_REPAIRS`): the browser counts each copy.
-  [`<p><a href="${G}">x</p>y`, 2],
-  [`<a href="${G}"><div>x</a>y</div>`, 2],
-  [`<b><a href="${G}">x</b>y`, 2],
-  // 30, 38: a formatting element with a long attribute, reconstructed and adopted.
-  [`<p><b title="${LONG}"><a href="${G}">x</p><p>y</p><p>z</p>`, 3],
-  [`<b title="${LONG}"><p><a href="${G}">x</b>y</p>`, 2],
-  [`<a href="${G}" title="${LONG}">${"<div>x</a>".repeat(4)}`, 2],
-  // U6 (found against Chromium): text the parser moves before a table joins the text there.
-  ["<table>https://www.google.com/ma<tr><td>y</td></tr>ps</table>", 1],
-];
 
 /** Markdown rows the check does not count as the renderer's page does yet: [Markdown, the page's count]. */
 export const MARKDOWN_PENDING: readonly (readonly [string, number])[] = [
@@ -334,6 +317,14 @@ export const MARKDOWN_TEXT: readonly (readonly [string, number])[] = [
 
 /** The attributes a page's addresses are in (an element's link or its loaded resource). */
 export const URL_ATTRIBUTES = ["href", "src", "action", "formaction", "poster", "data", "cite", "xlink:href"];
+
+/** #362 U6: two links the adoption agency moves (in its furthest block). */
+export const ADOPTED_LINKS = `<b><div><a href="${G}">1</a><a href="${G}/2">2</a></b>z</div>`;
+/** #362 U6: two links, then `n` formatting elements reconstructed after each of `n` paragraphs, then one link. */
+export const METERED_BEFORE = `<a href="${G}">a</a><a href="${G}/b">b</a>`;
+export const METERED_HEAVY = (n: number) =>
+  `<p>${Array.from({ length: n }, (_, i) => `<b id=${i}>`).join("")}</p>${"<p>x</p>".repeat(n)}`;
+export const METERED_AFTER = `<a href="${G}/c">c</a>`;
 
 /**
  * HTML versions and how many of their URL attributes a browser reads as a Google map — no map address in their text,
@@ -413,17 +404,20 @@ export const HTML_LINKS: readonly (readonly [string, number])[] = [
     `<b ${Array.from({ length: 16 }, (_, i) => `data-${"p".repeat(200)}${i}="v"`).join(" ")}><div><a href="${G}">x</b></div>`,
     1,
   ],
-];
-
-/**
- * Round 5: the parser's repairs of misnested markup the check does not follow (the documented limit): a link the parser
- * repeats (the adoption agency, the reconstruction of formatting elements) is counted once, as written. Each row: the
- * markup, the browser's count, the check's.
- */
-export const HTML_REPAIRS: readonly (readonly [string, number, number])[] = [
-  [`<p><a href="${G}">x</p>y`, 2, 1],
-  [`<a href="${G}"><div>x</a>y</div>`, 2, 1],
-  [`<b><a href="${G}">x</b>y`, 2, 1],
+  // #362 U6 (part 1's HTML_PENDING, now read by parse5 as Chromium reads them): a title with U+0130 (İ) before the
+  // link (its lowercase is longer); the parser's repairs of misnested markup — each copy of a link counted, as the
+  // browser has it; a formatting element with a long attribute, reconstructed and adopted.
+  [`<title>İstanbul</title><a href="https://www.google.com/tr/../maps">지도</a>`, 1],
+  [`<p><a href="${G}">x</p>y`, 2],
+  [`<a href="${G}"><div>x</a>y</div>`, 2],
+  [`<b><a href="${G}">x</b>y`, 2],
+  [`<p><b title="${LONG}"><a href="${G}">x</p><p>y</p><p>z</p>`, 3],
+  [`<b title="${LONG}"><p><a href="${G}">x</b>y</p>`, 2],
+  [`<a href="${G}" title="${LONG}">${"<div>x</a>".repeat(4)}`, 2],
+  // #362 U6, the meter's rows (design rows 41, 44): links in the furthest block the adoption agency moves; links
+  // before and after formatting elements reconstructed after each paragraph.
+  [ADOPTED_LINKS, 2],
+  [`${METERED_BEFORE}${METERED_HEAVY(40)}${METERED_AFTER}`, 3],
 ];
 
 /** HTML versions whose map address is text on the page: counted where it ends at `/maps`, as in a Markdown text. */
@@ -453,6 +447,10 @@ export const HTML_TEXT: readonly (readonly [string, number])[] = [
   [`<math><mi><![CDATA[${G}]]></mi></math>`, 1],
   [`<p>${G}<!-- ${G} --><![CDATA[${G}]]>`, 3],
   ["<select><div>https://www.google.com/ma</select>ps", 0],
+  // #362 U6 (part 1's HTML_PENDING): a link's own address after a title with U+0130; text the parser moves before a
+  // table joins the text there.
+  [`<title>İstanbul</title><a href="${G}">${G}</a>`, 1],
+  ["<table>https://www.google.com/ma<tr><td>y</td></tr>ps</table>", 1],
 ];
 
 /**

@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { markdownHtml } from "../src/artifacts/markdown.js";
 import {
+  ADOPTED_LINKS,
   HTML_LINKS,
-  HTML_PENDING,
+  METERED_AFTER,
+  METERED_BEFORE,
+  METERED_HEAVY,
   HTML_TEXT,
   isGoogleMap,
   MARKDOWN_LINKS,
@@ -21,6 +24,7 @@ import {
   MAP_LINK_HOSTS,
 } from "../src/public-links/check.js";
 import { EXPANSION } from "../src/public-links/svg-links.js";
+import { HTML_WORK_LIMIT, readHtml } from "../src/public-links/html-links.js";
 
 /**
  * #362 Q4 B (C11): the public link's pre-check also warns about where something is — Korean addresses, coordinate pairs
@@ -156,6 +160,55 @@ describe("an SVG's DTD as Chromium's XML parser reads it (#362 U5)", () => {
   });
 });
 
+describe("the HTML meter: reading stops between two tokens (#362 U6, design rows 41, 43, 44)", () => {
+  const read = (markup: string, limit?: number) => {
+    let n = 0;
+    const r = readHtml(markup, { attribute: (v) => (n += isGoogleMap(v) ? 1 : 0), text: () => {} }, limit);
+    return { n, ...r };
+  };
+
+  it("row 44: at every limit the tree is the one the tokens before made — no link the adoption agency moves is lost", () => {
+    const full = read(ADOPTED_LINKS, Infinity);
+    expect([full.n, full.capped]).toEqual([2, false]);
+    let last = 0;
+    for (let limit = 0; limit <= full.work; limit++) {
+      const r = read(ADOPTED_LINKS, limit);
+      // Every `a` made is in the tree (none left half-way through a move), and the count only grows with the limit.
+      expect(r.anchors.reached, `limit ${limit}`).toBe(r.anchors.made);
+      expect(r.n, `limit ${limit}`).toBeGreaterThanOrEqual(last);
+      last = r.n;
+    }
+    expect(read(ADOPTED_LINKS, full.work)).toMatchObject({ n: 2, capped: false });
+  });
+
+  it("row 41: at the work a page takes it is read whole; past the meter, the links before the point it stopped", () => {
+    const page = `${METERED_BEFORE}${METERED_HEAVY(400)}${METERED_AFTER}`;
+    const full = read(page, Infinity);
+    expect([full.n, full.capped]).toEqual([3, false]);
+    expect(read(page, full.work)).toMatchObject({ n: 3, capped: false });
+    const cut = read(page, full.work / 2);
+    expect([cut.n, cut.capped]).toEqual([2, true]);
+    // Nothing before the point: none counted (the check answers its warning minimum then — U7b).
+    expect(read(`${METERED_HEAVY(400)}${METERED_AFTER}`, full.work / 2)).toMatchObject({
+      n: 0,
+      capped: true,
+    });
+  });
+
+  it("row 43: the meter's limit, and the worst markup measured at 512 KiB within it", () => {
+    expect(HTML_WORK_LIMIT).toBe(4_000_000);
+    const page = `${METERED_BEFORE}${METERED_HEAVY(25_000)}`;
+    expect(Buffer.byteLength(page)).toBeGreaterThan(512 * 1024 * 0.9);
+    const t = performance.now();
+    const r = read(page);
+    expect(r.capped).toBe(true);
+    expect(r.n).toBe(2);
+    // The work past the limit is one token's (a paragraph's reconstruction): at most the formatting elements open.
+    expect(r.work - HTML_WORK_LIMIT).toBeLessThan(25_000 * 8);
+    expect(performance.now() - t).toBeLessThan(1500);
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
@@ -211,6 +264,18 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     hashHash: (size) => `$\\def\\f#1{${"##".repeat(size / 2)}}\\f{x}$`,
     entitySpaces: (size) =>
       `<!DOCTYPE svg [<!ENTITY t "&#9;">]><svg>${fill(`<a href="&t;${G}"/>`, size)}</svg>`,
+    // #362 U6 (part 1's quadratic rows, and the meter's): nested elements and their text, repeated reconstruction,
+    // formatting elements with distinct attributes reconstructed after each paragraph (the browser's own work grows
+    // with the square: the meter stops it), many attributes with long names adopted.
+    nestedElements: (size) => fill("<span>x", size),
+    reconstructions: (size) => fill("<b><i><u><s>x<p>", size),
+    distinctFormatting: (size) =>
+      `<p>${Array.from({ length: Math.floor(size / 20) }, (_, i) => `<b id=${i}>`).join("")}</p>${fill("<p>x</p>", size / 2)}`,
+    longNamesAdoption: (size) => {
+      const names = Array.from({ length: 64 }, (_, i) => `d${"p".repeat(4090)}${i}="v"`).join(" ");
+      const k = Math.max(1, Math.floor((size - names.length) / 9));
+      return `<b ${names}>${"<div>".repeat(k)}${"</b>".repeat(k)}`;
+    },
     defaultHrefShared: (size) =>
       `<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${"x".repeat(size / 2)}">]><svg>${fill("<a/>", size / 2)}</svg>`,
   };
@@ -375,9 +440,6 @@ describe("checkVersion: the warning fields", () => {
  * or family as the unit that fixes it lands.
  */
 describe("not yet as the page counts (#362 part 1: recorded before the fix)", () => {
-  it.fails.each(HTML_PENDING)("HTML %s → %d", (html, n) => {
-    expect(countMapLinks(html, "html")).toBe(n);
-  });
   it.fails.each(MARKDOWN_PENDING)("Markdown %s → %d", (markdown, n) => {
     expect(countMapLinks(markdown, "markdown")).toBe(n);
   });
@@ -385,15 +447,12 @@ describe("not yet as the page counts (#362 part 1: recorded before the fix)", ()
     expect(countMapLinks(markdownHtml(markdown), "html")).toBe(n);
   });
 
-  // Row 17 (round 6 P1): nested elements and their text, repeated formatting reconstruction, nested brackets — at
-  // head 35–58× the time for 8× the size (32 → 256 KiB). Recorded cheaply here (one run at each of two sizes, the
-  // shards' time budget): 8× the size in under 20× the time, as `expectLinear`'s first stage. Part 2 puts them with
-  // the families above, at their sizes.
+  // Row 17 (round 6 P1): nested brackets — at head 35–58× the time for 8× the size (32 → 256 KiB). Recorded cheaply
+  // here (one run at each of two sizes, the shards' time budget): 8× the size in under 20× the time, as
+  // `expectLinear`'s first stage. Part 2 puts it with the families above, at their sizes (nested elements and repeated
+  // reconstruction are there since U5–U6).
   const KB = 1024;
-  const fill = (unit: string, size: number) => unit.repeat(Math.max(1, Math.floor(size / unit.length)));
   const QUADRATIC: [string, "html" | "svg" | "markdown", (size: number) => string, number][] = [
-    ["nestedElements", "html", (size) => fill("<span>x", size), 128 * KB],
-    ["reconstructions", "html", (size) => fill("<b><i><u><s>x<p>", size), 128 * KB],
     ["nestedBracketsText", "markdown", (size) => "[".repeat(size / 2) + G + "]".repeat(size / 2), 64 * KB],
   ];
   it.fails.each(QUADRATIC)("%s (%s): 8× the size in under 20× the time", (_name, kind, make, large) => {

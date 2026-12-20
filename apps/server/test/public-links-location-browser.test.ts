@@ -6,8 +6,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { countMapLinks } from "../src/public-links/check.js";
 import {
   HTML_LINKS,
-  HTML_PENDING,
-  HTML_REPAIRS,
   HTML_TEXT,
   htmlDocuments,
   SVG_ROWS,
@@ -119,15 +117,6 @@ describe("an HTML or SVG version's map links as a browser reads them (#362 C11)"
     expect(rows.map(([h]) => [h, countMapLinks(h, "html")])).toEqual(rows.map(([h, n]) => [h, n]));
   });
 
-  it("the documented limit: a link the parser repeats in misnested markup — the browser counts each, the check once", async () => {
-    expect(await htmlCounts(HTML_REPAIRS.map(([h]) => h))).toEqual(
-      HTML_REPAIRS.map(([, browser]) => browser),
-    );
-    expect(HTML_REPAIRS.map(([h]) => countMapLinks(h, "html"))).toEqual(
-      HTML_REPAIRS.map(([, , check]) => check),
-    );
-  });
-
   it("1,500 generated HTML documents (raw text, foreign content, CDATA, comments, references): the check's count is the browser's", async () => {
     const docs = htmlDocuments(1500, 362);
     expect(new Set(docs).size).toBeGreaterThan(1485);
@@ -146,11 +135,5 @@ describe("an HTML or SVG version's map links as a browser reads them (#362 C11)"
       .map((svg, k) => ({ svg, browser: browserCounts[k], check: countMapLinks(svg, "svg") }))
       .filter((d) => d.browser !== d.check);
     expect(differ).toEqual([]);
-  });
-
-  it("#362 part 1: the rows the check does not count so yet — the browser's count is the one pinned for them", async () => {
-    // After the SVG rows the page is an XML document: an HTML one again first (the HTML rows write into it).
-    await page.goto("about:blank");
-    expect(await htmlCounts(HTML_PENDING.map(([h]) => h))).toEqual(HTML_PENDING.map(([, n]) => n));
   });
 });
