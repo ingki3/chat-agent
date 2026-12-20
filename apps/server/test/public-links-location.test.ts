@@ -26,7 +26,13 @@ import {
 import { EXPANSION } from "../src/public-links/svg-links.js";
 import { HTML_WORK_LIMIT, readHtml } from "../src/public-links/html-links.js";
 import { readMarkdown } from "../src/public-links/markdown-links.js";
-import { MATH_WORK_LIMIT, substitutionCost } from "../src/public-links/math-texts.js";
+import {
+  MathCapped,
+  MathMeter,
+  MATH_WORK_LIMIT,
+  mathTexts,
+  substitutionCost,
+} from "../src/public-links/math-texts.js";
 
 /**
  * #362 Q4 B (C11): the public link's pre-check also warns about where something is — Korean addresses, coordinate pairs
@@ -317,6 +323,210 @@ describe("past a meter: the links before the point it stopped, and 1 when none (
   );
 });
 
+// ---------------------------------------------------------------------------------------------------------------
+// #362 review round 7 (PR #395): the renderer's reference lookup, the math it hands KaTeX, its footnotes' order and
+// the SVG meter's stop — the review's four inputs as they were, and the meters' units pinned on small inputs.
+
+describe("round 7 (#362): what the renderer looks up, draws and orders, and where a meter stops", () => {
+  const md = (content: string) => ({
+    check: checkVersion({ version: 1, title: "t", kind: "markdown", content }).mapLinks ?? 0,
+    page: countMapLinks(markdownHtml(content), "html"),
+  });
+  const heavyMath = `$\\text{${"-".repeat(6_300)}}$`;
+  const two = `[one](${G}) [two](${G})`;
+
+  it("the review's inputs: a long shortcut label, a comment in multi-line math, footnotes called out of order, an SVG text past its meter", () => {
+    expect(md(`[a${" ".repeat(998)}b]\n\n[a b]: ${G}`)).toEqual({ check: 1, page: 1 });
+    expect(md(`$x % comment\n\\text{${G}}$`)).toEqual({ check: 1, page: 1 });
+    expect(
+      checkVersion({
+        version: 1,
+        title: "t",
+        kind: "markdown",
+        content: `[^b] [^a]\n\n[^a]: ${heavyMath}\n\n[^b]: ${two}`,
+      }).mapLinks,
+    ).toBe(2);
+    const svg = `<!DOCTYPE svg [<!ENTITY f "${"x".repeat(60_000)}">]><svg xmlns="http://www.w3.org/2000/svg"><text>${G} ${G} ${"&f;".repeat(100)}</text></svg>`;
+    expect(checkVersion({ version: 1, title: "t", kind: "svg", content: svg }).mapLinks).toBe(2);
+  });
+
+  it.each([
+    ["a shortcut", `[a${" ".repeat(998)}b]\n\n[a b]: ${G}`, 1],
+    ["a collapsed reference", `[a${" ".repeat(998)}b][]\n\n[a b]: ${G}`, 1],
+    ["tabs and a line end folded", `[a${"\t ".repeat(400)}\n${" \t".repeat(400)}b]\n\n[a b]: ${G}`, 1],
+    ["case folded (ß, final sigma)", `[Straße${" ".repeat(1_200)}ΟΔΟΣ]\n\n[STRASSE οδος]: ${G}`, 1],
+    ["a picture", `![a${" ".repeat(1_500)}b]\n\n[a b]: ${G}`, 1],
+    [
+      "a full reference's label past 999 is none — its brackets a shortcut",
+      `[x][a${" ".repeat(998)}b]\n\n[a b]: ${G}`,
+      1,
+    ],
+    ["a long label no definition has", `[a${" ".repeat(998)}c]\n\n[a b]: ${G}`, 0],
+    ["nested brackets around a defined label", `[[[a${" ".repeat(1_200)}b]]]\n\n[a b]: ${G}`, 1],
+  ])("a label longer than 999 characters as the renderer looks it up: %s", (_w, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["a comment ends at its line's end", `$x % comment\n\\text{${G}}$`],
+    ["a comment at the end", `$\\text{${G}} % comment\n$`],
+    ["padding: a line end and a space", `$\n\\text{${G}} $`],
+    ["CR LF in the math", `$x % c\r\n\\text{${G}}$`],
+    ["a math block", `$$\nx % comment\n\\text{${G}}\n$$`],
+    ["code keeps its line ends as spaces", `\`x\n${G}\``],
+  ])("math as the renderer hands it to KaTeX: %s", (_w, content) => {
+    expect(md(content)).toEqual({ check: 1, page: 1 });
+  });
+
+  it("footnotes in the renderer's order: by their first call, where the call is in the document", () => {
+    const hrefs = (content: string) => {
+      const out: string[] = [];
+      readMarkdown(content, { link: (h) => out.push(h), text: () => {}, html: () => {} });
+      return out;
+    };
+    const page = (content: string) =>
+      [...markdownHtml(content).matchAll(/<a href="([^"]+)"/g)]
+        .map((m) => m[1]!)
+        .filter((h) => !h.startsWith("#"));
+    for (const content of [
+      `[^b] [^a]\n\n[^a]: [a](${G}/a)\n\n[^b]: [b](${G}/b)`,
+      `[^a]: [a](${G}/a) [^c]\n\n[^c]: [c](${G}/c)\n\ntext [^b] [^a]\n\n[^b]: [b](${G}/b)`,
+      `[^x]: [^c] [^a]\n\n[^a]: [a](${G}/a)\n\n[^c]: [c](${G}/c)\n\n[^b] [^a] [^b]\n\n[^b]: [b](${G}/b)`,
+      `- [^b]\n\n  [^a]: [a](${G}/a)\n\n> [^a] [^b]\n\n[^b]: [b](${G}/b) [^a]`,
+    ]) {
+      expect(page(content).length, content).toBeGreaterThan(1);
+      expect(hrefs(content), content).toEqual(page(content));
+    }
+  });
+
+  it("past the math meter in a footnote: the footnotes the page shows before it are counted", () => {
+    const content = (calls: string) => `${calls}\n\n[^a]: ${heavyMath}\n\n[^b]: ${two}`;
+    // b's links come before a's math on the page: 2. a first: none before the point — the warning's minimum.
+    expect(
+      checkVersion({ version: 1, title: "t", kind: "markdown", content: content("[^b] [^a]") }).mapLinks,
+    ).toBe(2);
+    expect(
+      checkVersion({ version: 1, title: "t", kind: "markdown", content: content("[^a] [^b]") }).mapLinks,
+    ).toBe(1);
+  });
+
+  it("an SVG text past the meter keeps what it read before; one the XML parser stops in is not on the page", () => {
+    const entity = `<!DOCTYPE svg [<!ENTITY f "${"x".repeat(60_000)}">]>`;
+    const svg = (text: string) =>
+      `${entity}<svg xmlns="http://www.w3.org/2000/svg"><a href="${G}/x"><text>${text}</text></a></svg>`;
+    // Past the meter: the text before the point, with the link it is in (its own href and the two addresses).
+    expect(countMapLinks(svg(`${G} ${G} ${"&f;".repeat(100)}`), "svg")).toBe(3);
+    // Under the meter: all of it.
+    expect(countMapLinks(svg(`${G} ${G} &f;`), "svg")).toBe(3);
+    // An XML error (an undefined entity): the browser shows nothing of that text — the a's href only.
+    expect(countMapLinks(svg(`${G} ${G} &nope;`), "svg")).toBe(1);
+    // A meter stop in an attribute: the element is not read — what came before it is.
+    const attr = `${entity}<svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"/><a href="${"&f;".repeat(100)}"/></svg>`;
+    expect(countMapLinks(attr, "svg")).toBe(1);
+  });
+});
+
+describe("round 7 (#362): the meters' units on small inputs (design rows 39, 43–45; reversal rows H9, H10, M1, M8)", () => {
+  const sink = { attribute: () => {}, text: () => {} };
+  const work = (markup: string) => readHtml(markup, sink, Infinity).work;
+  const mathWork = (source: string, limit?: number) => {
+    const meter = new MathMeter(limit);
+    mathTexts(source, false, meter);
+    return meter.work;
+  };
+
+  it("H9·H10: four formatting elements — each node made, each one put in, each key of the formatting list", () => {
+    // html, head, body: 3 made + 3 put in; four b: 4 + 4; the text: 1; the fourth b makes the list's index: its four
+    // keys, 1 each (no attribute) — 19. Without the keys' cost: 15; without the puts': 12.
+    expect(work("<b><b><b><b>x")).toBe(19);
+    expect(work("<b><b><b>x")).toBe(13);
+  });
+
+  it("row 43: a formatting key's cost is 1 + k + ⌈pairs/64⌉ + ⌈k·⌈log₂k⌉·(longest name + 2)/64⌉", () => {
+    const k = 16;
+    const names = Array.from({ length: k }, (_, i) => `data-${"p".repeat(94)}${String(i).padStart(2, "0")}`);
+    const tag = `<b ${names.map((n) => `${n}="vv"`).join(" ")}>`;
+    const pairs = names.reduce((s, n) => s + n.length + 2 + 2, 0);
+    const key = 1 + k + Math.ceil(pairs / 64) + Math.ceil((k * Math.ceil(Math.log2(k)) * (101 + 2)) / 64);
+    expect(work(`${tag.repeat(4)}x`)).toBe(15 + 4 * key);
+  });
+
+  it("row 43: each unit's time — the worst families at 512 KiB take at most 1 µs a unit (1,500,000 units in 1,500 ms)", () => {
+    const families = [
+      `<b title="${"x".repeat(4096)}">${"<div>".repeat(57_000)}${"</b>".repeat(57_000)}`,
+      `<b ${Array.from({ length: 64 }, (_, i) => `data-${"p".repeat(64)}${i}="v"`).join(" ")}>${"<div>".repeat(57_000)}${"</b>".repeat(57_000)}`,
+      `<p>${Array.from({ length: 25_000 }, (_, i) => `<b id=${i}>`).join("")}</p>${"<p>x</p>".repeat(25_000)}`,
+      "<b><i><u><s>x<p>".repeat(32_000),
+    ];
+    for (const markup of families) {
+      expect(Buffer.byteLength(markup)).toBeGreaterThan(400 * 1024);
+      const t = performance.now();
+      const r = readHtml(markup, sink);
+      const ns = ((performance.now() - t) * 1e6) / r.work;
+      expect(r.work).toBeGreaterThan(HTML_WORK_LIMIT / 4);
+      expect(ns, markup.slice(0, 40)).toBeLessThan(1_000);
+    }
+  });
+
+  it("row 44: at every limit, exactly the links of the tokens read before it stopped", () => {
+    // ADOPTED_LINKS' tokens: <b> <div> <a> 1 </a> <a> 2 </a> </b> z </div> EOF — the a's are the 3rd and 6th.
+    const full = readHtml(ADOPTED_LINKS, sink, Infinity);
+    expect(full.tokens).toBe(12);
+    for (let limit = 0; limit <= full.work; limit++) {
+      let n = 0;
+      const r = readHtml(
+        ADOPTED_LINKS,
+        { attribute: (v) => (n += isGoogleMap(v) ? 1 : 0), text: () => {} },
+        limit,
+      );
+      expect(n, `limit ${limit}`).toBe((r.tokens >= 3 ? 1 : 0) + (r.tokens >= 6 ? 1 : 0));
+      expect(r.capped, `limit ${limit}`).toBe(r.tokens < 12);
+    }
+  });
+
+  it("row 45: at every limit the math's work spans, the links before it in the paragraph — and the whole page at its end", () => {
+    const heavy = `$\\def\\m{${"x".repeat(200)}}\\text{${"\\m".repeat(50)}}$`;
+    const total = mathWork(heavy.slice(1, -1));
+    const read = (content: string, limit: number) => {
+      let n = 0;
+      const r = readMarkdown(
+        content,
+        { link: (h) => (n += isGoogleMap(h) ? 1 : 0), text: (t) => (n += countMapLinks(t)), html: () => {} },
+        limit,
+      );
+      return { n, capped: r.capped };
+    };
+    const after = `[가](${G}) [나](${G}/b) ${heavy} [다](${G}/c)`;
+    const before = `${heavy} [가](${G}) [나](${G}/b)`;
+    const step = Math.max(1, Math.floor(total / 97));
+    for (let limit = 0; limit < total; limit += step) {
+      expect(read(after, limit), `limit ${limit}`).toEqual({ n: 2, capped: true });
+      expect(read(before, limit), `limit ${limit}`).toEqual({ n: 0, capped: true });
+    }
+    expect(read(after, total - 1)).toEqual({ n: 2, capped: true });
+    expect(read(after, total)).toEqual({ n: 3, capped: false });
+    expect(read(before, total)).toEqual({ n: 2, capped: false });
+  });
+
+  it("row 39 and M1: a function macro's own arguments carry no pasting cost — the units of each piece", () => {
+    // A call costs 64 and its source's length; each token read or put back 1; a pasting its copy and moves, /32 up.
+    const g = "\\def\\g#1{#1}\\g{a}";
+    const ifnext = "\\text{\\@ifnextchar[{G}{x}[}";
+    expect(mathWork(ifnext)).toBe(125);
+    expect(mathWork(g + ifnext)).toBe(160);
+    expect(mathWork(`\\def\\g#1{#1}\\g{\\@ifnextchar[{a}{b}[}`)).toBe(140);
+    expect(mathWork(`\\def\\g#1{#1}\\def\\f#1{\\text{\\g{#1}}}\\f{G}`)).toBe(158);
+    // The same function macro charged as a pasting (the slot not empty when its arguments are taken) would add more.
+    expect(mathWork(`\\def\\g#1#2#3{#1#2#3}\\g{\\@ifstar{a}{b}*}{x}{y}`)).toBe(179);
+  });
+
+  it("M8: text-mode ligatures are metered — 200 hyphens cost 1,082 plus ⌊200·201/32⌋, and stop under a limit of 1,500", () => {
+    const source = `\\text{${"-".repeat(200)}}`;
+    expect(mathWork(source)).toBe(1_082 + Math.floor((200 * 201) / 32));
+    expect(() => mathWork(source, 1_500)).toThrow(MathCapped);
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
@@ -386,6 +596,12 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
       const k = Math.max(1, Math.floor((size - names.length) / 9));
       return `<b ${names}>${"<div>".repeat(k)}${"</b>".repeat(k)}`;
     },
+    // #362 review round 7: labels past 999 characters looked up as the renderer looks them up (a shortcut, a collapsed
+    // reference), and brackets nested around long white space — no label folded again for each bracket around it.
+    longShortcutLabels: (size) => `[a b]: ${G}\n\n${fill(`[a${" ".repeat(1_200)}b] `, size)}`,
+    longCollapsedLabels: (size) => `[a b]: ${G}\n\n${fill(`[a${"\t".repeat(1_200)}c][] `, size)}`,
+    nestedSpacedBrackets: (size) =>
+      `[a b]: ${G}\n\n${fill(`[${" ".repeat(31)}`, size / 2)}${"]".repeat(size / 64)}`,
     defaultHrefShared: (size) =>
       `<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${"x".repeat(size / 2)}">]><svg>${fill("<a/>", size / 2)}</svg>`,
   };

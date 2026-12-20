@@ -369,6 +369,38 @@ async function readers(
     replay: replay.filter((e) => isUpdate(e, 3)).map((e) => (e as { part: MessagePart }).part),
   };
 }
+/**
+ * Each reader of an ended answer whose stored JSON text still holds a value (until the rescrub stores it replaced): its
+ * status — and none of them, nor the replay, sends the value.
+ */
+async function refusals(
+  t: T,
+  a: { conversationId: string; run: Run },
+  shares: { live: string; snapshot: string },
+  values: readonly string[],
+) {
+  const get = async (url: string, cookie: string) => {
+    const res = await t.app.inject({ method: "GET", url, headers: { host: "localhost:3000", cookie } });
+    for (const v of values) expect(res.body).not.toContain(v);
+    return res.statusCode;
+  };
+  const { owner, shared } = t.f.cookies;
+  const replay = await t.app.inject({
+    method: "GET",
+    url: `/api/runs/${a.run.id}/events`,
+    headers: { host: "localhost:3000", cookie: owner },
+  });
+  for (const v of values) expect(replay.body).not.toContain(v);
+  return {
+    api: await get(`/api/conversations/${a.conversationId}/messages`, owner),
+    versions: await get(
+      `/api/conversations/${a.conversationId}/messages/${a.run.assistantMessageId}/versions`,
+      owner,
+    ),
+    live: await get(`/api/shares/${shares.live}/view`, shared),
+    snapshot: await get(`/api/shares/${shares.snapshot}/view`, shared),
+  };
+}
 const sameEverywhere = (seen: Awaited<ReturnType<typeof readers>>, part: MessagePart) =>
   expect(seen).toEqual({
     api: part,
@@ -870,6 +902,14 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
         const a = { conversationId: c.id, run };
         for (const v of values) register(v);
         if (!("unread" in c15)) sameEverywhere(await readers(t, a, shares), HIDDEN);
+        // Its value in its JSON text only: each reader refuses (500) rather than send it — none sends the value.
+        else
+          expect(await refusals(t, a, shares, values)).toEqual({
+            api: 500,
+            versions: 500,
+            live: 500,
+            snapshot: 500,
+          });
         await rescrubNow(t.app);
         const stored = t.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[];
         const at = stored.findIndex((p) => p.type === "text" && p.text === REDACTED);
@@ -980,6 +1020,96 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
         .map((e) => (e as { part: MessagePart }).part);
       expect(updates).toEqual(updates.map(() => before));
       expect((await readBack(t, t.f.cookies.owner, r.conversationId)).parts[3]).toEqual(before);
+    },
+    20_000,
+  );
+});
+
+describe("C15 round 7 (#362): an internal part masked whole stays internal — one public index everywhere", () => {
+  // The review's run: reasoning, a text, the place search, a text — a value that takes the reasoning part whole. Its
+  // list was streamed at public index 3 (the reasoning is never public): every reader has it there, as a list.
+  const STEPS: FakeStep[] = [
+    { reasoning: "예시추론합성" },
+    { text: "목록을 확인합니다." },
+    PLACES,
+    { text: "마칩니다." },
+  ];
+  const VALUES = [
+    { what: "its type's name", value: "reasoning", texts: ["목록을 확인합니다.", "마칩니다."] },
+    {
+      what: "across it and the next part",
+      value: `"text":"예시추론합성"},{"type":"text`,
+      texts: [REDACTED, "마칩니다."],
+    },
+  ];
+  /** The public indices and part types of a stream's updates; each delta's index with its text. */
+  const slots = (es: readonly unknown[]) =>
+    (es as { type: string; partIndex: number; part: MessagePart }[])
+      .filter((e) => e.type === "part_update")
+      .map((e) => [e.partIndex, e.part.type]);
+  const deltas = (es: readonly unknown[]) => {
+    const out = new Map<number, string>();
+    for (const e of es as { type: string; partIndex: number; text: string }[])
+      if (e.type === "delta") out.set(e.partIndex, (out.get(e.partIndex) ?? "") + e.text);
+    return out;
+  };
+
+  it.each(VALUES)(
+    "registered before the answer: $what",
+    async ({ value, texts }) => {
+      const t = await start();
+      register(value);
+      const r = await begin(t, STEPS);
+      await ended(t, r.run.id);
+      await r.sse.upTo(lastSeq(t.db, r.run.id));
+      const api = (await readBack(t, t.f.cookies.owner, r.conversationId)).parts;
+      expect(api.map((p) => p.type)).toEqual(["text", "tool_call", "tool_result", "table", "text"]);
+      expect(api.filter((p) => p.type === "text").map((p) => (p as { text: string }).text)).toEqual(texts);
+      const live = r.sse.frames.map((f) => f.data);
+      expect({
+        stored: slots(storedEvents(t.db, r.run.id).map((d) => JSON.parse(d) as unknown)),
+        live: slots(live),
+        replay: slots(await replayed(t, r.run.id)),
+      }).toEqual({ stored: [[3, "table"]], live: [[3, "table"]], replay: [[3, "table"]] });
+      // The words after it were streamed at the index the message has them.
+      expect(deltas(live).get(4)).toBe("마칩니다.");
+      expect(isList(await agree(r))).toBe(true);
+      // Stored as it is read: no public part where the reasoning was.
+      const stored = t.app.conversations!.messageById(r.run.assistantMessageId)!.parts as MessagePart[];
+      expect(publicParts(stored)).toEqual(api);
+      const again = storedParts(stored);
+      expect(again.ok && again.value).toEqual(stored);
+    },
+    20_000,
+  );
+
+  it.each(VALUES)(
+    "registered after the answer, then the rescrub: $what",
+    async ({ value }) => {
+      const t = await start();
+      const c = t.app.conversations!.create(t.f.users.owner.id);
+      const shares = { live: await share(t, c.id, "live"), snapshot: "" };
+      const run = await post(t, c.id, plan(STEPS));
+      await ended(t, run.id);
+      shares.snapshot = await share(t, c.id, "snapshot", run.assistantMessageId);
+      const a = { conversationId: c.id, run };
+      const list = publicParts(
+        t.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[],
+      )[3]!;
+      expect(isList(list)).toBe(true);
+      register(value);
+      sameEverywhere(await readers(t, a, shares), list);
+      await rescrubNow(t.app);
+      sameEverywhere(await readers(t, a, shares), list);
+      const stored = t.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[];
+      expect(publicParts(stored).map((p) => p.type)).toEqual([
+        "text",
+        "tool_call",
+        "tool_result",
+        "table",
+        "text",
+      ]);
+      expect(slots(storedEvents(t.db, run.id).map((d) => JSON.parse(d) as unknown))).toEqual([[3, "table"]]);
     },
     20_000,
   );
