@@ -7,7 +7,13 @@ import {
   type PublicPart,
   type StreamEvent,
 } from "@agentlee/shared";
-import { knownSecrets, scrubKnownDeep, scrubParts, type KnownSecrets } from "../secrets/known.js";
+import {
+  knownSecrets,
+  PartsScrubCache,
+  scrubKnownDeep,
+  scrubParts,
+  type KnownSecrets,
+} from "../secrets/known.js";
 import {
   finalHits,
   isPlaceList,
@@ -15,6 +21,9 @@ import {
   PART_SPEC,
   replacementPart,
   storedJson,
+  storedParts,
+  storedValues,
+  type JsonCheck,
 } from "../secrets/serialized.js";
 import { projectPart, withheldFigure } from "../shares/views.js";
 
@@ -149,7 +158,21 @@ export type PlaceJudging = {
    * them matches anything of the message (the stored lists are judged already). Absent: judged with every value.
    */
   look?: KnownSecrets | undefined;
+  /**
+   * A live answer's scans (design v4–v5 2.4), saved again and again: each unit scanned from where it grew — the same
+   * result as a whole scan (`knownMasksFrom`'s contract: none found there is none found by `finalHits`; one found, the
+   * unit is read whole by `finalHits`). Absent: every unit scanned whole.
+   */
+  scan?: PlaceScan;
 };
+
+/**
+ * #362 design v5 2.4: what a live answer's judgement keeps from one save to the next — `stored`: the stored form's
+ * (`storedParts` uses it too, so the stored array's text is scanned once a save, as the judgement's unit and as
+ * storage's check); `read`: the read form's and the views'.
+ */
+export type PlaceScan = { stored: PartsScrubCache; read: PartsScrubCache };
+export const newPlaceScan = (): PlaceScan => ({ stored: new PartsScrubCache(), read: new PartsScrubCache() });
 
 type Judged = {
   stored: MessagePart[];
@@ -178,7 +201,7 @@ export function judgePlaceLists(
   const registry = o.registry ?? knownSecrets;
   if (o.look && o.look !== registry && !judge(parts, shell, o.look, o.events).hit)
     return { stored: [...parts], served: scrubParts(publicParts(parts), { registry }), changed: false };
-  return judge(parts, shell, registry, o.events);
+  return judge(parts, shell, registry, o.events, o.scan);
 }
 
 /**
@@ -214,9 +237,10 @@ function judge(
   shell: MessageShell,
   registry: KnownSecrets,
   eventsOf: PlaceJudging["events"],
+  scan?: PlaceScan,
 ): Judged {
   const shown = publicParts(parts);
-  const read = scrubParts(shown, { registry });
+  const read = scrubParts(shown, { registry, ...(scan ? { cache: scan.read } : {}) });
   const lists = parts.flatMap((p, k) => (isPlaceList(p) ? [k] : []));
   if (!lists.length || !registry.matcher())
     return { stored: [...parts], served: read, changed: false, hit: read !== shown };
@@ -239,21 +263,32 @@ function judge(
   }
   const head = `{${members(shell.before)},"parts":`;
   const tail = `,${members(shell.after)}}`;
+  // A unit's matches: as `finalHits` finds them — with a live answer's scans, none when none is found from where the
+  // unit grew (`grownMasks`, its fixed end after the parts not part of the prefix it keeps).
+  const hitsOf = (cache: PartsScrubCache | undefined, name: string, text: string, fixedTail: number) =>
+    cache && !cache.grownMasks(name, text, registry, false, fixedTail).length
+      ? []
+      : finalHits(text, registry);
+  // Design v5 2.1: the stored array as storage writes it — every other part masked as storage masks it (a reasoning
+  // part with the reasoning before and after it too), the lists as judged: a value a neighbour's mask makes at a
+  // list's edge is found here, before storage would find it.
+  const base = storedValues([...parts], { registry, ...(scan ? { cache: scan.stored } : {}) });
   // A list made the `[숨김]` part is final; the others are looked at again with their new neighbours.
   for (let round = 0; round <= lists.length; round++) {
     const open = lists.filter((k) => isPlaceList(stored[k]));
     if (!open.length) break;
     const hidden = new Set<number>();
-    const unit = arrayUnit(stored);
-    const storedHits = finalHits(unit.text, registry);
+    const unit = arrayUnit(base.map((p, k) => (lists.includes(k) ? stored[k]! : p)));
+    // The name storage's own check uses (`storedParts`): the same text, scanned once.
+    const storedHits = hitsOf(scan?.stored, "parts", unit.text, 0);
     if (storedHits.length) hit = true;
     for (const k of open) if (touches(storedHits, unit.spans[k]!)) hidden.add(k);
     const texts = new Set<string>();
-    for (const view of VIEWS) {
+    for (const [v, view] of VIEWS.entries()) {
       const u = arrayUnit(view(served), head, tail);
       if (texts.has(u.text)) continue;
       texts.add(u.text);
-      const hits = finalHits(u.text, registry);
+      const hits = hitsOf(scan?.read, `view${v}`, u.text, tail.length + 1);
       if (hits.length) hit = true;
       for (const k of open) if (touches(hits, u.spans[publicAt[k]!]!)) hidden.add(k);
     }
@@ -270,6 +305,37 @@ function judge(
     for (const k of hidden) set(k, replacementPart());
   }
   return { stored, served, changed: lists.some((k) => stored[k] !== parts[k]), hit };
+}
+
+/**
+ * #362 design v5 2.4 (steps 1–3): a message's parts as committed — the judgement (`judgePlaceLists`, which changes
+ * only its place lists) and storage (`storedParts`, computed: nothing written) together, again while either changes
+ * something: their common fixed point, so what is stored is what every reader's judgement gives. It ends within
+ * h + 2 rounds (h: the lists open at the start): neither opens a list (the judgement only hides one; storage keeps it
+ * or replaces it whole, `scrubArrayForJson`'s `first`), and a round that hides none is storage's result, which stored
+ * again is itself (`storedParts`, by its own check) — the judgement then changes nothing either. `{ ok: false }`:
+ * storage could not make them clean (nothing to write), or — never, by the above — the rounds ran out (`capped`).
+ */
+export function placesStored(
+  parts: MessagePart[],
+  shell: MessageShell,
+  o: { events: PlaceJudging["events"]; registry?: KnownSecrets; scan?: PlaceScan },
+): JsonCheck<MessagePart[]> & { capped?: true } {
+  const registry = o.registry ?? knownSecrets;
+  const opts = { events: o.events, registry, ...(o.scan ? { scan: o.scan } : {}) };
+  const open = parts.filter(isPlaceList).length;
+  let cur = parts;
+  for (let round = 0; round < open + 2; round++) {
+    const judged = judgePlaceLists(cur, shell, opts).stored;
+    // Storage's own result that the judgement leaves as it is: stored again, it is itself.
+    if (round && judged.every((p, k) => p === cur[k])) return { ok: true, value: cur };
+    const s = storedParts(judged, { registry, ...(o.scan ? { cache: o.scan.stored } : {}) });
+    if (!s.ok) return s;
+    if (s.value === judged || JSON.stringify(s.value) === JSON.stringify(judged))
+      return { ok: true, value: s.value };
+    cur = s.value;
+  }
+  return { ok: false, capped: true };
 }
 
 /**

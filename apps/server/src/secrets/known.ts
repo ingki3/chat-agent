@@ -1497,13 +1497,21 @@ export class PartsScrubCache {
    * one: the longest prefix of this text whose end is stable (`stableTail`), at most `RESCAN_BACK` before its end — a
    * text written again with its end changed (a JSON text's closing brackets after a grown text part, a part added)
    * still starts with it. Only for a text where nothing was found (the state of one with a hit is not kept).
+   * `fixedTail` (#362 design v4 2.4): that many characters at its end are not part of the prefix either — a text that
+   * grows before a fixed end (a message as the API sends it: its fields after its parts). 0: none.
    */
-  grownMasks(name: string, text: string, registry: KnownSecrets, tail: boolean): [number, number][] {
+  grownMasks(
+    name: string,
+    text: string,
+    registry: KnownSecrets,
+    tail: boolean,
+    fixedTail = 0,
+  ): [number, number][] {
     this.reset(registry);
     const prev = this.finals.get(name);
     // Not the closing brackets and quotes at its end: they move when the text before them grows (a JSON array's `]`
     // becomes `,{…}]`, a grown last string's `"}]` moves on).
-    let cut = text.length;
+    let cut = Math.max(0, text.length - fixedTail);
     while (cut > 0 && /["\]}]/.test(text[cut - 1]!)) cut--;
     const floor = Math.max(0, cut - RESCAN_BACK);
     while (cut > floor && !stableTail(text.slice(0, cut))) cut--;

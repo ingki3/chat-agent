@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   CSRF_HEADER,
   Message,
+  placeTablePart,
   publicParts,
   REDACTED,
   SharedView,
@@ -14,7 +15,7 @@ import {
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
-import { judgePlaceLists } from "../src/conversations/place-lists.js";
+import { judgePlaceLists, newPlaceScan, placesStored } from "../src/conversations/place-lists.js";
 import { messageShell } from "../src/conversations/store.js";
 import { createTestDb } from "../src/db/client.js";
 import type { SkillRunner } from "../src/mcp/service.js";
@@ -29,7 +30,7 @@ import {
 } from "../src/runtime/fake.js";
 import { fixturePlacesSkill } from "../src/runtime/fake-places.js";
 import { RunManager } from "../src/runtime/runs.js";
-import { knownSecrets } from "../src/secrets/known.js";
+import { KnownSecrets, knownSecrets } from "../src/secrets/known.js";
 import { storedParts } from "../src/secrets/serialized.js";
 import { createFamily } from "./helpers/permission-matrix.js";
 
@@ -979,6 +980,86 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
     },
     20_000,
   );
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Row 33's unit half (design v4–v5 2.4): the live judgement's scans, from where each unit grew, give what whole scans
+// give — save after save, as a run saves its answer.
+
+describe("C15 v4 (#362): the live judgement's scans give what whole scans give, save after save", () => {
+  const LIST = placeTablePart(
+    [
+      {
+        name: "합성 가게",
+        category: "카페",
+        address: "주소 1",
+        roadAddress: "",
+        lat: 37.55468,
+        lng: 126.9707123,
+      },
+      {
+        name: "합성 서점",
+        category: "서점",
+        address: "주소 2",
+        roadAddress: "",
+        lat: 37.5512,
+        lng: 126.9688,
+      },
+    ],
+    "2026-12-20 12:00 KST",
+  ) as MessagePart;
+  const shell = messageShell({
+    id: "m-c15",
+    conversationId: "c-c15",
+    seq: 1,
+    role: "assistant",
+    runtime: null,
+    model: null,
+    effort: null,
+    status: "streaming",
+    revision: 0,
+    replaces: null,
+    createdAt: 0,
+  });
+  // Values at the units' boundaries, in the text and around the mask — and words of the texts.
+  const VALUES = [
+    `${LIST_END}]`,
+    `${LIST_END},{"type":"text","text":"글`,
+    `${LIST_END},{"type":"reasoning","text":"${REDACTED}`,
+    `${LIST_END}],"runtime"`,
+    `"part":{"type":"table"`,
+    `,{"type":"table"`,
+    "글조각합성값9",
+    `abcd${REDACTED}wxyz`,
+  ];
+  const WORDS = ["글", "조각", "합성", "값9 ", "abcd", "wxyz", REDACTED, "%41", "\\", " "];
+
+  it.each([1, 2, 3, 4, 5, 6])("seed %i", (seed) => {
+    const rand = rng(seed);
+    const registry = new KnownSecrets();
+    const scan = newPlaceScan();
+    const parts: MessagePart[] = [{ type: "text", text: "장소를 찾아볼게요. " }];
+    const events = new Set<number>();
+    for (let step = 0; step < 40; step++) {
+      const op = rand(10);
+      const last = parts.at(-1)!;
+      if (op < 5) {
+        const w = WORDS[rand(WORDS.length)]!;
+        if (last.type === "text") last.text += w;
+        else parts.push({ type: "text", text: w });
+      } else if (op === 5) parts.push({ type: "reasoning", text: WORDS[rand(WORDS.length)]! });
+      else if (op === 6 && parts.filter((p) => p.type === "table").length < 3) {
+        parts.push({ ...LIST });
+        events.add(publicParts(parts).length - 1);
+      } else if (op === 7) registry.add(VALUES[rand(VALUES.length)]!, { fresh: true });
+      else if (op === 8 && registry.list().length) registry.remove(registry.list()[0]!);
+      const live = placesStored(parts, shell, { events, registry, scan });
+      const whole = placesStored(parts, shell, { events, registry });
+      expect(live, JSON.stringify({ step, parts, values: registry.list() })).toEqual(whole);
+      // Committed: the lists as judged (a hidden one stays hidden), the rest as it came.
+      if (live.ok) parts.forEach((p, k) => p.type === "table" && (parts[k] = live.value[k]!));
+    }
+  });
 });
 
 /** A seeded generator of integers below `n` (mulberry32, as the incremental scan's random tests). */

@@ -225,6 +225,9 @@ export const LOG_EVENTS = [
   "secrets.payload_blocked",
   // #297: stored rows the rescrub could not clean even with a safe replacement — their values stay pending (count only).
   "secrets.rescrub_unfixed",
+  // #362 (design v5 2.4): a place list judgement that did not reach its fixed point in its rounds — never, by its proof;
+  // the answer is then not saved, as when it cannot be made clean (fixed code, IDs only).
+  "places.judge_capped",
   // The one-time compaction for secure_delete ran at start-up (#111): duration only.
   "storage.compacted",
   // The compaction did not run (most likely no free space for the rewrite): error class only; retried next start.

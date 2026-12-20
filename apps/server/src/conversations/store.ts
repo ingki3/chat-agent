@@ -617,6 +617,16 @@ export class ConversationStore {
     return !patch.parts || parts !== undefined;
   }
 
+  /**
+   * #362 design v5 2.4 (step 4): a message's parts already as storage writes them — a fixed point of `storedParts`
+   * (`placesStored` made them so: checked again, they would be given back as they are) — written as they are, with
+   * their search text (`finalText`; with `cache`, from where it grew).
+   */
+  writeStoredParts(id: string, parts: MessagePart[], cache?: PartsScrubCache): void {
+    const searchText = finalText(searchTextOf(parts), cache ? { cache, name: "search" } : {});
+    this.db.update(messages).set({ parts, searchText }).where(eq(messages.id, id)).run();
+  }
+
   messageById(id: string): MessageRow | undefined {
     return this.db.select().from(messages).where(eq(messages.id, id)).get();
   }
