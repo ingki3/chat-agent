@@ -406,12 +406,14 @@ const now: {
   remove: (k: string) => void;
   drop: (ids: readonly string[]) => void;
   settled: () => boolean;
+  restore: (back: readonly Attachment[]) => void;
 } = {
   items: [],
   add: () => {},
   remove: () => {},
   drop: () => {},
   settled: () => false,
+  restore: () => {},
 };
 /** The composer's list: undefined while not read yet (#376 review 3). */
 let listed: UploadedFile[] | undefined = [];
@@ -427,6 +429,7 @@ function Composer() {
     now.remove = a.remove;
     now.drop = a.drop;
     now.settled = a.settled;
+    now.restore = a.restore;
   });
   return null;
 }
@@ -805,7 +808,7 @@ describe("places: counted on a list that is read, and again right before a big u
     b.close();
   });
 
-  it("another file picked before the list is read waits for a read of it (a waiting chip, no upload; leaving the page meanwhile, the browser asks) — counted on it: full, the places' text (#376 review 4)", async () => {
+  it("another file picked before the list is read waits for a read of it (a waiting chip, no upload; leaving the page meanwhile, the browser does not ask — #376 U3 ⑥) — counted on it: full, the places' text (#376 review 4)", async () => {
     const server = fakeServer({ piece: PIECE32 });
     const { b } = uploads(server);
     let give!: (v: UploadedFile[]) => void;
@@ -818,7 +821,7 @@ describe("places: counted on a list that is read, and again right before a big u
     expect(now.items.map((a) => a.status)).toEqual(["uploading"]);
     const leave = new Event("beforeunload", { cancelable: true });
     page!.win.dispatchEvent(leave);
-    expect(leave.defaultPrevented).toBe(true);
+    expect(leave.defaultPrevented).toBe(false);
     give(many(20));
     await until(() => now.items[0]?.status === "failed");
     expect(now.items.map((a) => [a.status, a.error])).toEqual([["failed", TOO_MANY_FILES_TEXT]]);
@@ -985,5 +988,283 @@ describe("a big upload's start (#376 review 4)", () => {
       expect([code, entry(b, "s")?.error, startBig.mock.calls.length]).toEqual([code, words, 1]);
       b.close();
     }
+  });
+});
+
+// ---- #376 U3 (screen state, units-7): places, late answers, names, the account's cancel ----
+
+const txt = (name = "a.txt") => new File(["x"], name);
+const zipFile = () => new File(["PK"], "묶음.zip");
+const stored = (id: string, uploadId: string, name = "a.txt") =>
+  row({ id, uploadId, conversationId: "B", name, kind: "txt", mediaType: "text/plain", bytes: 1 });
+function gate<T>() {
+  let open!: (v: T) => void;
+  const p = new Promise<T>((r) => (open = r));
+  return { p, open };
+}
+
+describe("U3 — places counted once, by file id and by what is under way (I3-3)", () => {
+  beforeEach(() => {
+    listed = [];
+    shown = "B";
+    Object.assign(now, { items: [], add: () => {}, remove: () => {}, drop: () => {}, settled: () => false });
+    vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it("U3 ⑤ the first file stored (its row in the list of 19) while its finish is answered: the next big file goes — counted once", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    server.listed.set("B", many(18));
+    const fin = gate<void>();
+    const finish = server.api.finishBig;
+    server.api.finishBig = async (...a) => (await fin.p, finish(...a));
+    const { b } = uploads(server);
+    b.add({ uploadId: "s1", file: audio(BIG), conversation: B, fromNewChat: false });
+    await until(() => entry(b, "s1")?.state === "finishing");
+    server.listed.set("B", [...many(18), row({ uploadId: "s1", id: "file-s1", conversationId: "B" })]);
+    b.add({ uploadId: "s2", file: audio(BIG), conversation: B, fromNewChat: false });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(entry(b, "s2")?.state).toBe("queued");
+    fin.open();
+    await until(() => entry(b, "s2")?.state === "done");
+    b.close();
+  });
+
+  it("U3 ⑨ the list read (19), then a file stored from here: the next is refused with the places' words — no POST", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    const upload = vi
+      .spyOn(files, "upload")
+      .mockImplementation(async (_c: string, _f: File, uploadId: string) => stored("f-new", uploadId));
+    listed = many(19);
+    await open(b);
+    now.add([txt()]);
+    await until(() => now.items[0]?.status === "done");
+    now.add([txt("b.txt")]);
+    await settle();
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(now.items.map((a) => a.error)).toEqual([undefined, TOO_MANY_FILES_TEXT]);
+    b.close();
+  });
+
+  it("U3 ⑩ rows counted by file id: a file the agent made (no upload id) and each entry of a zip are one place each", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    const upload = vi
+      .spyOn(files, "upload")
+      .mockImplementation(async (_c: string, _f: File, uploadId: string) => stored("f-new", uploadId));
+    listed = [
+      ...many(16),
+      stored("f-made", null as unknown as string),
+      stored("f-z1", "z1:1"),
+      stored("f-z2", "z1:2"),
+    ];
+    await open(b);
+    now.add([txt()]);
+    await until(() => now.items.some((a) => a.status === "done" && a.file?.id === "f-new"));
+    now.add([txt("b.txt")]);
+    await settle();
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(now.items.at(-1)?.error).toBe(TOO_MANY_FILES_TEXT);
+    b.close();
+  });
+
+  for (const what of ["zip", "text"] as const)
+    it(`U3 ⑬ list 19, a ${what} of the same conversation under way (no row yet) from a composer left meanwhile: a big file picked in another is refused — the places' words, no start`, async () => {
+      const server = fakeServer({ piece: PIECE32 });
+      const { b } = uploads(server);
+      const hold = gate<never>();
+      vi.spyOn(files, "uploadZip").mockImplementation(() => hold.p);
+      vi.spyOn(files, "upload").mockImplementation(() => hold.p);
+      listed = many(19);
+      await open(b);
+      now.add([what === "zip" ? zipFile() : txt()]);
+      await settle();
+      expect(now.items.map((a) => a.status)).toEqual(["uploading"]);
+      page!.unmount();
+      await open(b);
+      now.add([audio(BIG)]);
+      await new Promise((r) => setTimeout(r, 50));
+      await settle();
+      expect(server.calls.filter((c) => c.what === "start")).toEqual([]);
+      expect(now.items.map((a) => a.error)).toEqual([TOO_MANY_FILES_TEXT]);
+      b.close();
+    });
+});
+
+describe("U3 — a cancelled upload's late answer is never taken (I3-3, the account's record)", () => {
+  beforeEach(() => {
+    listed = [];
+    shown = "B";
+    Object.assign(now, { items: [], add: () => {}, remove: () => {}, drop: () => {}, settled: () => false });
+    vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
+  });
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+
+  for (const c of [
+    { what: "text", first: "cancel", away: false },
+    { what: "text", first: "answer", away: false },
+    { what: "zip", first: "cancel", away: false },
+    { what: "zip", first: "answer", away: false },
+    { what: "text", first: "cancel", away: true },
+    { what: "zip", first: "cancel", away: true },
+  ] as const)
+    it(`U3 ⑭ ${c.what} ✕, its cancel done, its stored answer late (${c.first} first${c.away ? ", the screen left and back" : ""}): no chip, its place free — the next file is sent`, async () => {
+      const server = fakeServer({ piece: PIECE32 });
+      const { b } = uploads(server);
+      const answer = gate<void>();
+      const cancel = gate<void>();
+      vi.spyOn(files, "cancelUpload").mockImplementation(() => cancel.p);
+      const zipped = vi.spyOn(files, "uploadZip").mockImplementation(async (_c, _f, uploadId) => {
+        await answer.p;
+        return { files: [stored("f-z", `${uploadId}:1`, "e.txt")], skipped: [] } as never;
+      });
+      const upload = vi.spyOn(files, "upload").mockImplementation(async (_c, _f, uploadId) => {
+        await answer.p;
+        return stored(`f-${upload.mock.calls.length}`, uploadId);
+      });
+      listed = many(19);
+      await open(b);
+      now.add([c.what === "zip" ? zipFile() : txt()]);
+      await settle();
+      now.remove(now.items[0]!.key);
+      await settle();
+      if (c.away) page!.unmount();
+      if (c.first === "cancel") {
+        cancel.open();
+        await new Promise((r) => setTimeout(r, 10));
+        answer.open();
+      } else {
+        answer.open();
+        await new Promise((r) => setTimeout(r, 10));
+        cancel.open();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      if (c.away) await open(b);
+      await settle();
+      expect(now.items).toEqual([]);
+      now.add([txt("next.txt")]);
+      await until(() => upload.mock.calls.length === (c.what === "zip" ? 1 : 2));
+      expect(zipped.mock.calls.length).toBe(c.what === "zip" ? 1 : 0);
+      b.close();
+    });
+});
+
+describe("U3 — names follow the newest list; the server's answers on the chips (I3-4, ⑰, ⑱)", () => {
+  beforeEach(() => {
+    listed = [];
+    shown = "B";
+    Object.assign(now, { items: [], add: () => {}, remove: () => {}, drop: () => {}, settled: () => false });
+    vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    page?.unmount();
+    page = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it("U3 ⑯ a text: stored as A, the newer list names it B (masked since) → B; the list first (B), the stored answer late (A) → still B", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    const answer = gate<void>();
+    vi.spyOn(files, "upload").mockImplementation(
+      async (_c, _f, uploadId) => (await answer.p, stored("f-n", uploadId, "A.txt")),
+    );
+    await open(b);
+    now.add([txt()]);
+    await settle();
+    const uploadId = now.items[0]!.uploadId!;
+    // The list read meanwhile holds it (the server stores before it answers), masked since: B.
+    listed = [stored("f-n", uploadId, "B.txt")];
+    await settle();
+    answer.open();
+    await until(() => now.items[0]?.status === "done");
+    await settle();
+    expect(now.items.map(chipName)).toEqual(["B.txt"]);
+    // …and the other way round: answered A, then a newer list names it C.
+    listed = [stored("f-n", uploadId, "C.txt")];
+    await settle();
+    expect(now.items.map(chipName)).toEqual(["C.txt"]);
+    b.close();
+  });
+
+  it("U3 ⑯ a zip's entry, a big file, and chips given back after a refusal: the newest list's name for the same id", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    vi.spyOn(files, "uploadZip").mockImplementation(
+      async (_c, _f, uploadId) =>
+        ({ files: [stored("f-z", `${uploadId}:1`, "A1.txt")], skipped: [] }) as never,
+    );
+    await open(b);
+    now.add([zipFile(), audio(BIG)]);
+    await until(() => now.items.length === 2 && now.items.every((a) => a.status === "done"));
+    const big = now.items.find((a) => a.big)!.file!;
+    listed = [stored("f-z", "z:1", "B1.txt"), { ...big, name: "B2.m4a" }];
+    await settle();
+    expect(now.items.map(chipName).sort()).toEqual(["B1.txt", "B2.m4a"]);
+    now.restore([
+      { key: "back-1", name: "A3.txt", bytes: 1, status: "done", file: stored("f-back", "u-back", "A3.txt") },
+    ]);
+    listed = [...listed, stored("f-back", "u-back", "B3.txt")];
+    await settle();
+    expect(now.items.map(chipName).sort()).toEqual(["B1.txt", "B2.m4a", "B3.txt"]);
+    b.close();
+  });
+
+  it("U3 ⑰ a big file's row restored from the list (audio over 50 MB, its name without an extension): ✕ cancels it with the account", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    listed = [
+      row({ uploadId: "ub", id: "f-ub", conversationId: "B", name: "녹음", kind: "m4a", bytes: BIG }),
+    ];
+    await open(b);
+    expect(now.items.map((a) => a.file?.id)).toEqual(["f-ub"]);
+    now.remove(now.items[0]!.key);
+    await settle();
+    expect(vi.mocked(files.cancelUpload).mock.calls).toEqual([["ub", "user-1"]]);
+    b.close();
+  });
+
+  it("U3 ⑱ a piece answered 410 (sent again after its keep time, or a first piece over it): the chip says '오래 멈춰서…', it is not sent again, the next file goes", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    server.fail.piece = [() => new ApiError(410, "upload_expired")];
+    const { b } = uploads(server);
+    b.add({ uploadId: "e1", file: audio(BIG), conversation: B, fromNewChat: false });
+    b.add({ uploadId: "e2", file: audio(BIG), conversation: B, fromNewChat: false });
+    await until(() => entry(b, "e2")?.state === "done");
+    expect([entry(b, "e1")?.state, entry(b, "e1")?.error]).toEqual(["failed", BIG_EXPIRED_TEXT]);
+    expect(seqs(server, "e1")).toEqual([1]);
+    b.close();
+  });
+
+  it("U3 ⑱ ✕, then its piece answered 409 upload_cancelled: no failed chip, no words — the next file goes", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const late = gate<void>();
+    const put = server.api.putPiece;
+    server.api.putPiece = async (c, u, seq, blob, sha, account, signal) => {
+      if (u !== "c1") return put(c, u, seq, blob, sha, account, signal);
+      await late.p;
+      throw new ApiError(409, "upload_cancelled");
+    };
+    const { b } = uploads(server);
+    b.add({ uploadId: "c1", file: audio(BIG), conversation: B, fromNewChat: false });
+    b.add({ uploadId: "c2", file: audio(BIG), conversation: B, fromNewChat: false });
+    await until(() => server.calls.some((c) => c.what === "start" && c.uploadId === "c1"));
+    await new Promise((r) => setTimeout(r, 10));
+    b.cancel("c1");
+    late.open();
+    await until(() => entry(b, "c2")?.state === "done");
+    expect(entry(b, "c1")).toBeUndefined();
+    b.close();
   });
 });
