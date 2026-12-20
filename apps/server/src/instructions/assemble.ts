@@ -122,7 +122,7 @@ export function seoulDate(now: Date): string {
  * - pictures: only when the run has `web_image_attach` (#328: an active adult account, no skill scope, the decoder
  *   ready) — when to add web pictures and what to say when a wanted one could not be added; a run without the tool
  *   keeps its text and hash
- * - youth: only for a youth account (the son)
+ * - youth: only for a youth account
  * - research: only in 자료 조사 모드
  * - meeting: only when the run has `meeting_transcript` (#273 stage ③: its owner's meeting conversation) — fixed
  *   words only; the meeting's state goes in each turn's note, so a session is resumed as the transcript grows

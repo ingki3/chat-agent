@@ -130,7 +130,7 @@
 | Anthropic | 불명확 — 가족 여러 명 사용은 금지 쪽에 가까움 | Agent SDK 개요: "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK. Use the API key authentication methods…" (https://code.claude.com/docs/en/agent-sdk/overview). 지원 문서는 SDK가 구독 한도에서 차감된다고만 함 (https://support.claude.com/en/articles/15036540). 소비자 약관은 계정·로그인 정보 공유와 API 키 외 자동화 접근을 제한 (https://www.anthropic.com/legal/consumer-terms). 본인이 본인 앱에서 쓰는 경우는 명시 없음 |
 | OpenAI | 조건부 허용 | 헤드리스는 디바이스 코드 로그인 권장, 자동화는 API 키 권장 (https://learn.chatgpt.com/docs/auth). "ChatGPT plan usage for open-source and locally hosted apps" 경로 문서화, 유료·원격 호스팅은 별도 신청 (https://developers.openai.com/siwc/token-sharing-open-source) |
 
-**사용자 결정 (2026-11-09)**: Claude 구독 로그인은 **관리자 본인 계정을 관리자 본인 대화에만**. 아내·아들의 Claude Code는 API 키. ChatGPT(Codex) 로그인은 가족 각자 본인 계정. → PRD v0.5 D2·FR-11.
+**사용자 결정 (2026-11-09)**: Claude 구독 로그인은 **관리자 본인 계정을 관리자 본인 대화에만**. 어른 계정·청소년 계정(둘 다 관리자가 아님)의 Claude Code는 API 키. ChatGPT(Codex) 로그인은 가족 각자 본인 계정. → PRD v0.5 D2·FR-11.
 
 ## 4. 이슈 반영
 

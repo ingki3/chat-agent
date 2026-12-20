@@ -9,7 +9,7 @@
 
 **사전 조건**
 - macOS에서 운영 빌드(`pnpm build && pnpm start`), 실제 런타임 연결(§11): 관리자 본인 Claude 연결과 Codex(API 키 또는 ChatGPT 로그인).
-- 웹 도구 켜짐(§17.1). 아들 계정(`youth: true`)과 어른 계정 하나.
+- 웹 도구 켜짐(§17.1). 청소년 계정(`youth: true`)과 어른 계정 하나.
 
 ## 기록 양식
 
