@@ -6,9 +6,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { countMapLinks } from "../src/public-links/check.js";
 import {
   HTML_LINKS,
+  HTML_PENDING,
   HTML_REPAIRS,
   HTML_TEXT,
   htmlDocuments,
+  SVG_PENDING,
   SVG_ROWS,
   svgDocuments,
   URL_ATTRIBUTES,
@@ -145,5 +147,12 @@ describe("an HTML or SVG version's map links as a browser reads them (#362 C11)"
       .map((svg, k) => ({ svg, browser: browserCounts[k], check: countMapLinks(svg, "svg") }))
       .filter((d) => d.browser !== d.check);
     expect(differ).toEqual([]);
+  });
+
+  it("#362 part 1: the rows the check does not count so yet — the browser's count is the one pinned for them", async () => {
+    // After the SVG rows the page is an XML document: an HTML one again first (the HTML rows write into it).
+    await page.goto("about:blank");
+    expect(await htmlCounts(HTML_PENDING.map(([h]) => h))).toEqual(HTML_PENDING.map(([, n]) => n));
+    expect(await svgCounts(SVG_PENDING.map(([s]) => s))).toEqual(SVG_PENDING.map(([, n]) => n));
   });
 });

@@ -1,13 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { markdownHtml } from "../src/artifacts/markdown.js";
 import {
   HTML_LINKS,
+  HTML_PENDING,
   HTML_TEXT,
   isGoogleMap,
   MARKDOWN_LINKS,
+  MARKDOWN_PENDING,
   MARKDOWN_TEXT,
   markdownDocuments,
   G,
+  SVG_PENDING,
   SVG_ROWS,
 } from "./fixtures/map-link-inputs.js";
 import { expectLinear } from "./helpers/linear.js";
@@ -169,6 +172,29 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     comments: (size) => fill("<!--", size),
     scripts: (size) => fill("<script><!--<script>", size),
     entities: (size) => `<!DOCTYPE svg [<!ENTITY m "${G}">]><svg>${fill('<a href="&m;"/>', size)}</svg>`,
+    // #362 design v3–v5 rows 28–30, 37–39, 42–43 (U4): a long-attribute formatting element adopted and reconstructed,
+    // many attributes with a long common prefix, runs of hyphens and quotes in math, macros with many placeholders
+    // and with `##`, entity white space in attributes, one long default address on many elements.
+    longAttrAdoption: (size) => {
+      const k = Math.floor((size - 4200) / 9);
+      return `<b title="${"x".repeat(4096)}">${"<div>".repeat(k)}${"</b>".repeat(k)}`;
+    },
+    longAttrReconstruction: (size) => fill(`<p><b title="${"x".repeat(2048)}"><a href="${G}">x</p>`, size),
+    prefixAttrAdoption: (size) => {
+      const k = Math.floor(size / 20);
+      const names = Array.from({ length: 64 }, (_, i) => `data-${"p".repeat(64)}${i}="v"`).join(" ");
+      return `<b ${names}>${"<div>".repeat(k)}${"</b>".repeat(k)}`;
+    },
+    textHyphens: (size) => `$\\text{${"-".repeat(size)}}$`,
+    textQuotes: (size) => `$\\text{${"'".repeat(size)}}$`,
+    macroHyphens: (size) => `$\\def\\h{--}\\text{${"\\h".repeat(size / 2)}}$`,
+    placeholderMacro: (size) =>
+      `$\\def\\f#1#2#3#4#5#6#7#8#9{#1#2#3#4#5#6#7#8#9}${fill(`\\f{${"a".repeat(64)}}{b}{c}{d}{e}{f}{g}{h}{i}`, size)}$`,
+    hashHash: (size) => `$\\def\\f#1{${"##".repeat(size / 2)}}\\f{x}$`,
+    entitySpaces: (size) =>
+      `<!DOCTYPE svg [<!ENTITY t "&#9;">]><svg>${fill(`<a href="&t;${G}"/>`, size)}</svg>`,
+    defaultHrefShared: (size) =>
+      `<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${"x".repeat(size / 2)}">]><svg>${fill("<a/>", size / 2)}</svg>`,
   };
   for (const kind of ["markdown", "html", "svg", "text"] as const)
     it(`${kind}: every family grows in proportion to the size`, { timeout: 60_000 }, () => {
@@ -307,4 +333,93 @@ describe("checkVersion: the warning fields", () => {
         }
     },
   );
+});
+
+/**
+ * #362 design v2–v5 (part 1, U4): rows and families the check does not yet count as the page does, or not in linear
+ * time — recorded before part 2's units (U5 SVG, U6 HTML, U7 Markdown and math) fix them; `fails` until then. The
+ * page's own count is pinned here (the renderer) and in the browser test (HTML, SVG). Part 2 moves each into its table
+ * or family as the unit that fixes it lands.
+ */
+describe("not yet as the page counts (#362 part 1: recorded before the fix)", () => {
+  it.fails.each(HTML_PENDING)("HTML %s → %d", (html, n) => {
+    expect(countMapLinks(html, "html")).toBe(n);
+  });
+  it.fails.each(SVG_PENDING)("SVG %s → %d", (svg, n) => {
+    expect(countMapLinks(svg, "svg")).toBe(n);
+  });
+  it.fails.each(MARKDOWN_PENDING)("Markdown %s → %d", (markdown, n) => {
+    expect(countMapLinks(markdown, "markdown")).toBe(n);
+  });
+  it.each(MARKDOWN_PENDING)("the renderer's page of %s → %d", (markdown, n) => {
+    expect(countMapLinks(markdownHtml(markdown), "html")).toBe(n);
+  });
+
+  // Row 17 (round 6 P1): nested elements and their text, repeated formatting reconstruction, nested brackets — at
+  // head 35–58× the time for 8× the size (32 → 256 KiB). Smaller sizes here, so the recording stays short (nested
+  // brackets: 64 KiB in half the limit): part 2 puts them with the families above, at their sizes.
+  const KB = 1024;
+  const fill = (unit: string, size: number) => unit.repeat(Math.max(1, Math.floor(size / unit.length)));
+  const QUADRATIC: [string, "html" | "svg" | "markdown", (size: number) => string, number][] = [
+    ["nestedElements", "html", (size) => fill("<span>x", size), 128 * KB],
+    ["nestedElements", "svg", (size) => fill("<span>x", size), 256 * KB],
+    ["reconstructions", "html", (size) => fill("<b><i><u><s>x<p>", size), 128 * KB],
+    ["nestedBracketsText", "markdown", (size) => "[".repeat(size / 2) + G + "]".repeat(size / 2), 64 * KB],
+  ];
+  it.fails.each(QUADRATIC)(
+    "%s (%s) grows in proportion to the size",
+    { timeout: 60_000 },
+    (name, kind, make, large) => {
+      expectLinear(
+        make,
+        (content) => checkVersion({ version: 1, title: "t", kind, content }),
+        large / 8,
+        large,
+        `${kind} ${name}`,
+        large === 64 * KB ? 750 : 1500,
+      );
+    },
+  );
+
+  // Row 14: an invalid character reference in an SVG's DTD — counted, never an exception (the check answers 200).
+  it.fails("an SVG whose DTD holds an invalid character reference is read without an exception", () => {
+    const svg = `<!DOCTYPE svg [<!ENTITY e "&#x110000;">]><svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"/></svg>`;
+    expect(() => checkVersion({ version: 1, title: "t", kind: "svg", content: svg })).not.toThrow();
+  });
+});
+
+describe("math the renderer cannot draw, and what math writes (#362 rows 31, 40)", () => {
+  it("row 31: a math the renderer throws on (a long \\text argument) is counted as its source", () => {
+    const md = `$\\text{${"가".repeat(20_000)}}$ [지도](${G})`;
+    expect(countMapLinks(md, "markdown")).toBe(1);
+    expect(checkVersion({ version: 1, title: "t", kind: "markdown", content: md }).mapLinks).toBe(1);
+  });
+
+  it("row 40: checking math writes nothing — no console line, nothing to standard output or error", () => {
+    const writes: unknown[] = [];
+    const spies = [
+      ...(["log", "error", "warn", "info", "debug", "trace", "dir"] as const).map((m) =>
+        vi.spyOn(console, m).mockImplementation((...a: unknown[]) => void writes.push([m, ...a])),
+      ),
+      vi
+        .spyOn(process.stdout, "write")
+        .mockImplementation((c: unknown) => (writes.push(["stdout", c]), true)),
+      vi
+        .spyOn(process.stderr, "write")
+        .mockImplementation((c: unknown) => (writes.push(["stderr", c]), true)),
+    ];
+    try {
+      for (const md of [
+        "$\\message{synthetic}$",
+        "$\\errmessage{synthetic}$",
+        "$\\show\\alpha$",
+        "$\\def\\m{\\message{made}}\\m$",
+        "$é$",
+      ])
+        checkVersion({ version: 1, title: "t", kind: "markdown", content: `${md} [지도](${G})` });
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+    expect(writes).toEqual([]);
+  });
 });

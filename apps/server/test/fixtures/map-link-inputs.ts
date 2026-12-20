@@ -124,6 +124,97 @@ export const SVG_ROWS: readonly (readonly [string, number])[] = [
   [`<svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"/><a href="x&nbsp;"/><a href="${G}"/></svg>`, 1],
   [`<svg xmlns="http://www.w3.org/2000/svg"><script>&lt;a href="${G}"&gt;</script></svg>`, 1],
   [`<svg xmlns="http://www.w3.org/2000/svg"><a href="${G}"><text>${G}</text></a></svg>`, 1],
+  // #362 design v2–v4 rows 14, 16, 37 (U4): invalid references, entities that open or close markup, white space in an
+  // attribute — directly, by a character reference, by an entity (Chromium's values).
+  [`<svg xmlns="http://www.w3.org/2000/svg"><text>&#99999999;</text><a href="${G}"/></svg>`, 0],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="${G}&#0;"/></svg>`, 0],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="&#xD800;${G}"/></svg>`, 0],
+  [`<!DOCTYPE svg [<!ENTITY q '"'>]><svg xmlns="http://www.w3.org/2000/svg"><a href="${G}&q;"/></svg>`, 0],
+  [
+    `<!DOCTYPE svg [<!ENTITY o "<text>"><!ENTITY c "</text>">]><svg xmlns="http://www.w3.org/2000/svg">&o;${G}&c;</svg>`,
+    1,
+  ],
+  [`<!DOCTYPE svg SYSTEM "x.dtd"><svg xmlns="http://www.w3.org/2000/svg"><text>&u;${G}</text></svg>`, 0],
+  [
+    `<!DOCTYPE svg [<!ENTITY % p "<!ENTITY m '${G}'>"> %p;]><svg xmlns="http://www.w3.org/2000/svg"><text>&m;</text></svg>`,
+    1,
+  ],
+  [`<!DOCTYPE svg [<!ENTITY o "<a href='${G}'>">]><svg xmlns="http://www.w3.org/2000/svg">&o;</a></svg>`, 1],
+  [`<!DOCTYPE svg [<!ENTITY c "</text>">]><svg xmlns="http://www.w3.org/2000/svg"><text>${G}&c;</svg>`, 1],
+  [
+    `<!DOCTYPE svg [<!ENTITY t "&#9;">]><svg xmlns="http://www.w3.org/2000/svg"><a href="https://www.goo&t;gle.com/maps"/></svg>`,
+    1,
+  ],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="https://www.goo&#9;gle.com/maps"/></svg>`, 1],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="https://www.goo&#10;gle.com/maps"/></svg>`, 1],
+  [
+    `<!DOCTYPE svg [<!ENTITY t "&#38;#9;">]><svg xmlns="http://www.w3.org/2000/svg"><a href="https://www.goo&t;gle.com/maps"/></svg>`,
+    0,
+  ],
+  [
+    `<!DOCTYPE svg [<!ENTITY n "&#10;">]><svg xmlns="http://www.w3.org/2000/svg"><a href="https://www.goo&n;gle.com/maps"/></svg>`,
+    1,
+  ],
+  [
+    `<!DOCTYPE svg [<!ATTLIST a href NMTOKEN #IMPLIED>]><svg xmlns="http://www.w3.org/2000/svg"><a href="  ${G}  "/></svg>`,
+    1,
+  ],
+  [
+    `<!DOCTYPE svg [<!ATTLIST a href CDATA #IMPLIED>]><svg xmlns="http://www.w3.org/2000/svg"><a href="  ${G}  "/></svg>`,
+    1,
+  ],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="https://www.goo gle.com/maps"/></svg>`, 0],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href=" ${G} "/></svg>`, 1],
+  [`<svg xmlns="http://www.w3.org/2000/svg"><a href="&#9;${G}&#10;"/></svg>`, 1],
+];
+
+/**
+ * #362 design v2–v5 table (rows 8–31, 37 — part 1, U4): the rows the check counts as the page does already, put with
+ * the tables below; and the rows it does not count so yet (`*_PENDING`: the page's count, pinned by the browser test
+ * and the renderer here — the check gives another number before part 2's units U5–U7). Part 2 moves each row into its
+ * table as the unit that fixes it lands.
+ */
+const S = `xmlns="http://www.w3.org/2000/svg"`;
+const LONG = "x".repeat(2048);
+
+/** HTML rows the check does not count as a browser does yet: [markup, the browser's count]. */
+export const HTML_PENDING: readonly (readonly [string, number])[] = [
+  // 8, 9: a title with U+0130 (İ) before the link — its lowercase is longer.
+  [`<title>İstanbul</title><a href="https://www.google.com/tr/../maps">지도</a>`, 1],
+  [`<title>İstanbul</title><a href="${G}">${G}</a>`, 1],
+  // 19: the parser's repairs, the limit made a row (`HTML_REPAIRS`): the browser counts each copy.
+  [`<p><a href="${G}">x</p>y`, 2],
+  [`<a href="${G}"><div>x</a>y</div>`, 2],
+  [`<b><a href="${G}">x</b>y`, 2],
+  // 30, 38: a formatting element with a long attribute, reconstructed and adopted.
+  [`<p><b title="${LONG}"><a href="${G}">x</p><p>y</p><p>z</p>`, 3],
+  [`<b title="${LONG}"><p><a href="${G}">x</b>y</p>`, 2],
+  [`<a href="${G}" title="${LONG}">${"<div>x</a>".repeat(4)}`, 2],
+];
+
+/** SVG rows the check does not read as a browser's XML parser does yet: [document, the browser's count]. */
+export const SVG_PENDING: readonly (readonly [string, number])[] = [
+  // 14: an invalid character reference in the DTD — no exception.
+  [`<!DOCTYPE svg [<!ENTITY e "&#x110000;">]><svg ${S}><a href="${G}"/></svg>`, 0],
+  // 15: an address two entities make; a processing instruction's text.
+  [
+    `<!DOCTYPE svg [<!ENTITY a "https://www.google.com/"><!ENTITY b "&a;maps">]><svg ${S}><text>&b;</text></svg>`,
+    1,
+  ],
+  [`<svg ${S}><?test ${G} ?></svg>`, 1],
+  // 16, 29: an ATTLIST default address — on every element that takes it, however long.
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}">]><svg ${S}><a/></svg>`, 1],
+  [`<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${LONG}">]><svg ${S}>${"<a/>".repeat(20)}</svg>`, 20],
+];
+
+/** Markdown rows the check does not count as the renderer's page does yet: [Markdown, the page's count]. */
+export const MARKDOWN_PENDING: readonly (readonly [string, number])[] = [
+  // 11: a reference in a destination is not decoded after a backslash — no map link.
+  ["[지도](https://www.google.com/ma\\&#112;s)", 0],
+  // 12, 13: math whose page text is the address.
+  ["$\\text{https://www.google.com/ma}\\text{ps}$", 1],
+  [`$\\verb|${G}|$`, 1],
+  ["$\\def\\m{www.google.com/ma}\\text{\\m ps}$", 1],
 ];
 
 /** Markdown versions whose map address the page shows as text, not a link: counted where it ends at `/maps`. */
@@ -138,6 +229,13 @@ export const MARKDOWN_TEXT: readonly (readonly [string, number])[] = [
   [`> 인용\n$$\n[지도](<${G} >)`, 1],
   [`- 항목\n$$x\n[지도](<${G} >)`, 1],
   [`[^1]: 각주\n$$\n[지도](<${G} >)`, 1],
+  // #362 design v2 row 13 (U4): math the renderer shows as other text — not the address.
+  [`$\\href{${G}}{x}$`, 0],
+  ["$\\text{https://www.google.com/ma}\\,\\text{ps}$", 0],
+  ["$\\textbf{https://www.google.com/ma}\\text{ps}$", 0],
+  ["$\\operatorname{https://www.google.com/ma}\\text{ps}$", 0],
+  [`$$x\\tag{${G}}$$`, 0],
+  [`$\\def\\m{${G}}\\m$`, 0],
 ];
 
 /** The attributes a page's addresses are in (an element's link or its loaded resource). */
@@ -190,6 +288,30 @@ export const HTML_LINKS: readonly (readonly [string, number])[] = [
   [`<form><form action="${G}"></form></form>`, 0],
   [`<frame src="${G}">`, 0],
   [`<frameset><frame src="${G}"></frameset>`, 1],
+  // #362 design v2–v4 rows 10, 20, 38, 43 (U4): look-alike letters in tag names, a select and where it is re-entered,
+  // a long-attribute formatting element adopted, many attributes with a long common prefix (raw text: its markup is
+  // the page's text).
+  [`<scrİpt><a href="${G}">x</a></scrİpt>`, 1],
+  [`<ſcript><a href="${G}">x</a></ſcript>`, 1],
+  [`<textarea><a href="${G}">x</a></textarea>`, 1],
+  [`<Kbd><a href="${G}">x</a></Kbd>`, 1],
+  [`<title>x</tİtle><a href="${G}">y</a></title>`, 1],
+  [`<select><a href="${G}">x</a></select>`, 1],
+  [`<select><div><a href="${G}">x</a></div></select>`, 1],
+  [`<table><select><a href="${G}">x</a></select></table>`, 1],
+  [`<table><tr><td><select><a href="${G}">x</a></select></td></tr></table>`, 1],
+  [`<template><select><a href="${G}">x</a></select></template>`, 1],
+  [`<select><svg><a href="${G}"></a></svg></select>`, 1],
+  [`<select><option><a href="${G}">x</a></option></select>`, 1],
+  [`<select><optgroup><a href="${G}">x</a></optgroup></select>`, 1],
+  [`<select><input><a href="${G}">x</a></select>`, 1],
+  [`<select><textarea><a href="${G}">x</a></textarea></select>`, 1],
+  [`<select><b><a href="${G}">x</b></a></select><a href="${G}">y</a>`, 2],
+  [`<b title="${"x".repeat(2048)}">${"<div>".repeat(8)}<a href="${G}">x</a>${"</b>".repeat(8)}`, 1],
+  [
+    `<b ${Array.from({ length: 16 }, (_, i) => `data-${"p".repeat(200)}${i}="v"`).join(" ")}><div><a href="${G}">x</b></div>`,
+    1,
+  ],
 ];
 
 /**
@@ -219,6 +341,10 @@ export const HTML_TEXT: readonly (readonly [string, number])[] = [
   [`<svg><foreignObject></br>${G}</foreignObject></svg>`, 1],
   ["<span><math><mtext></span>&amp;<![CDATA[www.google.com/maps]]>&amp;x</mtext></math></span>", 0],
   [`<a href="${G}"><a href="https://example.com/">x</a>${G}</a>`, 2],
+  // #362 design v2 rows 10, 20 (U4): U+0130·U+017F·U+212A in tag names and raw text; CDATA at an integration point.
+  [`<tİtle>${G}</tİtle><a href="${G}">y</a>`, 2],
+  [`<math><mtext><![CDATA[${G}]]></mtext></math>`, 1],
+  [`<svg><foreignObject><![CDATA[${G} x]]></foreignObject></svg>`, 1],
 ];
 
 /**
