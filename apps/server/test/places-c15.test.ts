@@ -900,16 +900,26 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
         await ended(t, run.id);
         shares.snapshot = await share(t, c.id, "snapshot", run.assistantMessageId);
         const a = { conversationId: c.id, run };
+        const list = publicParts(
+          t.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[],
+        )[3]!;
         for (const v of values) register(v);
         if (!("unread" in c15)) sameEverywhere(await readers(t, a, shares), HIDDEN);
         // Its value in its JSON text only: each reader refuses (500) rather than send it — none sends the value.
-        else
+        else {
           expect(await refusals(t, a, shares, values)).toEqual({
             api: 500,
             versions: 500,
             live: 500,
             snapshot: 500,
           });
+          // #362 review round 8: the replay right after is its updates as stored — the list, whole (the value is in
+          // its neighbour's JSON text, not in an update); after the rescrub it is the hidden part (below).
+          const replay = (await replayed(t, run.id)).filter((e) => isUpdate(e, 3));
+          expect(isList(list)).toBe(true);
+          expect(replay.length).toBeGreaterThan(0);
+          expect(replay.map((e) => (e as { part: MessagePart }).part)).toEqual(replay.map(() => list));
+        }
         await rescrubNow(t.app);
         const stored = t.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[];
         const at = stored.findIndex((p) => p.type === "text" && p.text === REDACTED);
@@ -1113,6 +1123,98 @@ describe("C15 round 7 (#362): an internal part masked whole stays internal — o
     },
     20_000,
   );
+});
+
+describe("C15 round 8 (#362): an internal part left out is checked as left out — no list hidden by a seam", () => {
+  // The review's answer: a text, the place search, then reasoning last. One value is in the reasoning part's JSON text
+  // only (it is left out); the other is the list's end, a comma and `null` — what an array with that part only blanked
+  // (not taken out) serializes to. The stored array has the list last: nothing there matches, the list stays a list.
+  const STEPS: FakeStep[] = [{ text: "장소를 찾아볼게요. " }, PLACES, { reasoning: "추론전용합성R8" }];
+  const VALUES = [`"reasoning","text":"추론전용합성R8`, `${LIST_END},null`];
+  const slots = (es: readonly unknown[]) =>
+    (es as { type: string; partIndex: number; part: MessagePart }[])
+      .filter((e) => e.type === "part_update")
+      .map((e) => [e.partIndex, e.part.type]);
+  const PUBLIC = ["text", "tool_call", "tool_result", "table"];
+
+  it("unit: storage takes the reasoning out and keeps the list", () => {
+    const registry = new KnownSecrets();
+    const list = placeTablePart(
+      [
+        {
+          name: "합성 가게",
+          category: "카페",
+          address: "주소 1",
+          roadAddress: "",
+          lat: 37.5546,
+          lng: 126.9707,
+        },
+        {
+          name: "합성 서점",
+          category: "서점",
+          address: "주소 2",
+          roadAddress: "",
+          lat: 37.5512,
+          lng: 126.9688,
+        },
+      ],
+      "2026-12-21",
+    ) as MessagePart;
+    const parts: MessagePart[] = [
+      { type: "text", text: "장소를 찾아볼게요. " },
+      list,
+      { type: "reasoning", text: "추론전용합성R8" },
+    ];
+    registry.add(`"reasoning","text":"추론전용합성R8`);
+    // The list's last characters, a comma and null: in no stored text (the reasoning is taken out, not blanked).
+    registry.add(`${JSON.stringify(list).slice(-12)},null`);
+    const r = storedParts(parts, { registry });
+    expect(r.ok && r.value).toEqual(parts.slice(0, 2));
+  });
+
+  it("registered before the answer: every reader has the list at 3", async () => {
+    const t = await start();
+    for (const v of VALUES) register(v);
+    const r = await begin(t, STEPS);
+    await ended(t, r.run.id);
+    await r.sse.upTo(lastSeq(t.db, r.run.id));
+    const api = (await readBack(t, t.f.cookies.owner, r.conversationId)).parts;
+    expect(api.map((p) => p.type)).toEqual(PUBLIC);
+    expect(isList(await agree(r))).toBe(true);
+    const stored = t.app.conversations!.messageById(r.run.assistantMessageId)!.parts as MessagePart[];
+    expect(stored.some((p) => p.type === "reasoning")).toBe(false);
+    expect(publicParts(stored)).toEqual(api);
+    expect({
+      stored: slots(storedEvents(t.db, r.run.id).map((d) => JSON.parse(d) as unknown)),
+      replay: slots(await replayed(t, r.run.id)),
+    }).toEqual({ stored: [[3, "table"]], replay: [[3, "table"]] });
+  }, 20_000);
+
+  it("registered after the answer, then the rescrub: the message, its updates and the replay keep the list", async () => {
+    const t = await start();
+    const c = t.app.conversations!.create(t.f.users.owner.id);
+    const shares = { live: await share(t, c.id, "live"), snapshot: "" };
+    const run = await post(t, c.id, plan(STEPS));
+    await ended(t, run.id);
+    shares.snapshot = await share(t, c.id, "snapshot", run.assistantMessageId);
+    const a = { conversationId: c.id, run };
+    const list = publicParts(
+      t.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[],
+    )[3]!;
+    expect(isList(list)).toBe(true);
+    for (const v of VALUES) register(v);
+    sameEverywhere(await readers(t, a, shares), list);
+    await rescrubNow(t.app);
+    sameEverywhere(await readers(t, a, shares), list);
+    const stored = t.app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[];
+    expect(stored.map((p) => p.type)).toEqual(PUBLIC);
+    const updates = storedEvents(t.db, run.id)
+      .map((d) => JSON.parse(d) as unknown)
+      .filter((e) => isUpdate(e, 3))
+      .map((e) => (e as { part: MessagePart }).part);
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates).toEqual(updates.map(() => list));
+  }, 20_000);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -451,7 +451,9 @@ describe("round 7 (#362): the meters' units on small inputs (design rows 39, 43�
     expect(work(`${tag.repeat(4)}x`)).toBe(15 + 4 * key);
   });
 
-  it("row 43: each unit's time — the worst families at 512 KiB take at most 1 µs a unit (1,500,000 units in 1,500 ms)", () => {
+  // Row 43's rule (design v5 3.2): the worst family's time a unit × the limit within 1,500 ms. The design's 310 ns was
+  // that rule at the first limit (4,000,000 units — 1.25 s); the limit set by it (1,500,000) gives 1,500 ms / limit.
+  it("row 43: each unit's time — the worst families at 512 KiB take at most 1,500 ms / HTML_WORK_LIMIT a unit", () => {
     const families = [
       `<b title="${"x".repeat(4096)}">${"<div>".repeat(57_000)}${"</b>".repeat(57_000)}`,
       `<b ${Array.from({ length: 64 }, (_, i) => `data-${"p".repeat(64)}${i}="v"`).join(" ")}>${"<div>".repeat(57_000)}${"</b>".repeat(57_000)}`,
@@ -464,7 +466,8 @@ describe("round 7 (#362): the meters' units on small inputs (design rows 39, 43�
       const r = readHtml(markup, sink);
       const ns = ((performance.now() - t) * 1e6) / r.work;
       expect(r.work).toBeGreaterThan(HTML_WORK_LIMIT / 4);
-      expect(ns, markup.slice(0, 40)).toBeLessThan(1_000);
+      expect(HTML_WORK_LIMIT).toBe(1_500_000);
+      expect(ns, markup.slice(0, 40)).toBeLessThan(1_500e6 / HTML_WORK_LIMIT);
     }
   });
 
@@ -524,6 +527,80 @@ describe("round 7 (#362): the meters' units on small inputs (design rows 39, 43�
     const source = `\\text{${"-".repeat(200)}}`;
     expect(mathWork(source)).toBe(1_082 + Math.floor((200 * 201) / 32));
     expect(() => mathWork(source, 1_500)).toThrow(MathCapped);
+  });
+});
+
+describe("round 8 (#362): links among open brackets, math's own line ends, and an SVG text cut by its meter", () => {
+  const md = (content: string) => ({
+    check: checkVersion({ version: 1, title: "t", kind: "markdown", content }).mapLinks ?? 0,
+    page: countMapLinks(markdownHtml(content), "html"),
+  });
+
+  it.each([
+    ["many open brackets before links", `${"[".repeat(200)}[a](${G}) [b](${G}/b)`],
+    ["a link inside a link's text: the outer bracket inactive", `[a [b](${G}) c](${G}/x)`],
+    ["a picture's bracket stays active around a link", `![a [b](${G}) c](${G}/x)`],
+    ["a picture inside a link: the outer one goes on", `[a ![b](${G}) c](${G}/x)`],
+    ["brackets opened after a link are active", `[x [y](${G}) [z](${G}/z)] [w](${G}/w)`],
+    ["a link right after a link's own brackets", `[[a](${G})](${G}/x) [[b](${G}/b)]`],
+    ["references around a link", `[a [b][r] c][r]\n\n[r]: ${G}`],
+  ])("brackets as the renderer reads them: %s", (_w, content) => {
+    const r = md(content);
+    expect(r.check).toBe(r.page);
+    expect(r.page).toBeGreaterThan(0);
+  });
+
+  // A lone CR is a line end to the renderer's blocks, but to KaTeX only white space: a `%` comment runs past it.
+  it("the review's inputs: a comment before a lone CR", () => {
+    expect(md(`$x % comment\r\\text{${G}}$`)).toEqual({ check: 0, page: 0 });
+    expect(md(`$\\text{${G}} % comment\r{z$`)).toEqual({ check: 1, page: 1 });
+  });
+
+  const ENDS = [
+    ["LF", "\n"],
+    ["CR", "\r"],
+    ["CR LF", "\r\n"],
+  ] as const;
+  const SHAPES: [string, (e: string) => string][] = [
+    ["a comment, then the address", (e) => `$x % comment${e}\\text{${G}}$`],
+    ["the address, then a comment over a brace", (e) => `$\\text{${G}} % comment${e}{z$`],
+    ["padding of line ends", (e) => `a $${e}\\text{${G}}${e}$ b`],
+    ["two line ends in a math", (e) => `$x % c${e}y % d${e}\\text{${G}}$`],
+    ["a math block", (e) => `$$${e}x % comment${e}\\text{${G}}${e}$$`],
+    ["a math block's comment over a brace", (e) => `$$${e}\\text{${G}} % c${e}{z${e}$$`],
+    ["in a quote", (e) => `> $\\text{${G}} % c${e}> {z$`],
+    ["in a list item", (e) => `- $x % c${e}  \\text{${G}}$`],
+    ["a definition before the math", (e) => `[r]: ${G}/r${e}$x % c${e}\\text{${G}}$ [r]`],
+    ["code keeps its line ends as spaces", (e) => `\`x${e}${G}\``],
+    ["a hard break and a link", (e) => `a  ${e}[b](${G})${e}c\\${e}${G}`],
+  ];
+  it.each(SHAPES.flatMap(([w, f]) => ENDS.map(([name, e]) => [`${w} (${name})`, f(e)] as const)))(
+    "line ends as the renderer keeps them: %s",
+    (_w, content) => {
+      const r = md(content);
+      expect(r.check).toBe(r.page);
+    },
+  );
+
+  it("an SVG text cut by the meter: only the addresses whose end is read are counted", () => {
+    const entity = `<!DOCTYPE svg [<!ENTITY f "${"x".repeat(60_000)}">]>`;
+    const svg = (text: string) =>
+      `${entity}<svg xmlns="http://www.w3.org/2000/svg"><text>${text}</text></svg>`;
+    const refs = "&f;".repeat(74);
+    const check = (text: string) =>
+      checkVersion({ version: 1, title: "t", kind: "svg", content: svg(text) }).mapLinks;
+    // The review's input: the last address goes on with the next reference's text (`/mapsx…`) — not a map.
+    expect(check(`${refs} ${G} ${G}&f;`)).toBe(1);
+    // Its end read (white space, a `/`): counted.
+    expect(countMapLinks(svg(`${refs} ${G} ${G} &f;`), "svg")).toBe(2);
+    expect(countMapLinks(svg(`${refs} ${G} ${G}/&f;`), "svg")).toBe(2);
+    // A map host whose name the next reference may go on: not counted; with its end read, counted.
+    expect(countMapLinks(svg(`${refs} https://maps.app.goo.gl&f;`), "svg")).toBe(0);
+    expect(countMapLinks(svg(`${refs} https://maps.app.goo.gl/a &f;`), "svg")).toBe(1);
+    // Past the meter with nothing counted: the warning's minimum.
+    expect(check(`${refs} ${G}&f;`)).toBe(1);
+    // Under the meter the text is read to its end: there the end of the text ends the address.
+    expect(countMapLinks(svg(`${"&f;".repeat(10)} ${G} ${G}`), "svg")).toBe(2);
   });
 });
 
@@ -602,6 +679,10 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     longCollapsedLabels: (size) => `[a b]: ${G}\n\n${fill(`[a${"\t".repeat(1_200)}c][] `, size)}`,
     nestedSpacedBrackets: (size) =>
       `[a b]: ${G}\n\n${fill(`[${" ".repeat(31)}`, size / 2)}${"]".repeat(size / 64)}`,
+    // #362 review round 8: links among many open brackets — no bracket visited again for each link after it.
+    openBracketsThenLinks: (size) =>
+      `${"[".repeat(size / 4)}${"[x](v)".repeat(size / 32)}${"a ".repeat((size - size / 4 - (6 * size) / 32) / 2)}`,
+    openBracketsBetweenLinks: (size) => fill("[[[[x](v)", size),
     defaultHrefShared: (size) =>
       `<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${"x".repeat(size / 2)}">]><svg>${fill("<a/>", size / 2)}</svg>`,
   };
@@ -632,6 +713,21 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
           1500,
         );
     });
+
+  // #362 review round 8: its input at the largest version (512 KiB) — 4,035 ms before.
+  it("markdown: links among open brackets at 512 KiB within 1,500 ms", { timeout: 20_000 }, () => {
+    for (const name of ["openBracketsThenLinks", "openBracketsBetweenLinks"]) {
+      const content = families[name]!(512 * KB);
+      expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);
+      let best = Infinity;
+      for (let k = 0; k < 3 && best >= 1500; k++) {
+        const t = performance.now();
+        checkVersion({ version: 1, title: "t", kind: "markdown", content });
+        best = Math.min(best, performance.now() - t);
+      }
+      expect(best, name).toBeLessThan(1500);
+    }
+  });
 
   // #362 U5: an SVG's own families at the largest version (512 KiB, UTF-8 bytes) — each within its meter.
   it("svg: its own families at 512 KiB within 1,500 ms", { timeout: 20_000 }, () => {
