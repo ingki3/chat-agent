@@ -424,3 +424,17 @@ describe("NewChatTarget — each state's lifetime (#376 review 4)", () => {
     expect(qc.getQueryData(["files", C])).toEqual([f1, f2]);
   });
 });
+
+describe("U3 — the newest list decides (#376 U3 I3-4)", () => {
+  it("U3 ⑦ a send's read answered after a newer page read that shows its file removed: decided on the newer list — that file is dropped, nothing goes", async () => {
+    const f1 = file({ uploadId: "u1" });
+    const old = held<readonly UploadedFile[]>([f1]);
+    const { t } = target({ files: [async () => [f1], old.read, async () => []] });
+    t.open();
+    await until(() => t.state.kind === "goesOn");
+    const send = t.forSend([f1.id], [f1.id]);
+    await t.pageRead(C);
+    old.go();
+    expect(await send).toEqual({ drop: [f1.id] });
+  });
+});

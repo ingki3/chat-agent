@@ -1097,7 +1097,69 @@ describe("U3 — places counted once, by file id and by what is under way (I3-3)
     });
 });
 
+describe("U3 — a big file's wait for where it goes ends on ✕ (I3-2)", () => {
+  it("U3 ② its conversation never told (a wait that does not stop by itself): ✕ ends it at once — the next file goes", async () => {
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    b.add({ uploadId: "h1", file: audio(BIG), conversation: () => new Promise(() => {}), fromNewChat: true });
+    b.add({ uploadId: "h2", file: audio(BIG), conversation: B, fromNewChat: false });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(entry(b, "h2")?.state).toBe("queued");
+    b.cancel("h1");
+    await until(() => entry(b, "h2")?.state === "done");
+    b.close();
+  });
+});
+
+/** A second composer of conversation B on the same page (its own chips), beside `Composer`. */
+const other: { items: Attachment[]; remove: (k: string) => void } = { items: [], remove: () => {} };
+function Other() {
+  const a = useAttachments(B, listed, undefined, undefined, { conversationId: shown });
+  useLayoutEffect(() => {
+    other.items = a.items;
+    other.remove = a.remove;
+  });
+  return null;
+}
+
 describe("U3 — a cancelled upload's late answer is never taken (I3-3, the account's record)", () => {
+  it("U3 ⑭ cancelled from another composer (its file restored there from a list) before its answer came: the composer that sent it shows no chip for it", async () => {
+    vi.spyOn(files, "extract").mockResolvedValue({ status: "ok", code: null } as unknown as FileExtract);
+    vi.spyOn(files, "cancelUpload").mockResolvedValue(undefined);
+    const server = fakeServer({ piece: PIECE32 });
+    const { b } = uploads(server);
+    const answer = gate<void>();
+    vi.spyOn(files, "upload").mockImplementation(
+      async (_c, _f, uploadId) => (await answer.p, stored("f-x", uploadId)),
+    );
+    listed = [];
+    shown = "B";
+    const client = new QueryClient();
+    page = stage(() =>
+      h(QueryClientProvider, { client }, h(BigUploadsContext.Provider, { value: b }, h(Composer), h(Other))),
+    );
+    await settle();
+    now.add([txt()]);
+    await settle();
+    const uploadId = now.items[0]!.uploadId!;
+    // Stored before its answer: another composer's list has it — restored there, and taken out (✕) there.
+    listed = [stored("f-x", uploadId)];
+    await settle();
+    expect(other.items.map((a) => a.file?.id)).toEqual(["f-x"]);
+    other.remove(other.items[0]!.key);
+    await new Promise((r) => setTimeout(r, 10));
+    listed = [];
+    answer.open();
+    await new Promise((r) => setTimeout(r, 20));
+    await settle();
+    expect(now.items).toEqual([]);
+    expect(other.items).toEqual([]);
+    page?.unmount();
+    page = undefined;
+    b.close();
+    vi.restoreAllMocks();
+  });
+
   beforeEach(() => {
     listed = [];
     shown = "B";

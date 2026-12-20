@@ -564,6 +564,25 @@ describe("U3 — the new chat's decision belongs to the account (I3-1·I3-2)", (
   });
 });
 
+describe("U3 — the new chat's slot is let go once nothing of it is under way (I3-1)", () => {
+  it("U3 ⑫ a conversation made for its first file, the screen left after it was made, then back: the next text makes a new one (the old one is not this screen's)", async () => {
+    const t = await scene();
+    const create = vi
+      .spyOn(conversations, "create")
+      .mockResolvedValueOnce({ id: "CB" } as never)
+      .mockResolvedValueOnce({ id: "CC" } as never);
+    t.db.used = true;
+    await t.pick();
+    expect(t.uploaded.mock.calls.map((c) => c[0])).toEqual(["CB"]);
+    await t.route(false);
+    await t.route(true);
+    await t.edit("hello");
+    await t.enter();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(t.sent.mock.calls.map((c) => c[0])).toEqual(["CC"]);
+  });
+});
+
 describe("U3 — one list of the conversation, its newest (I3-3·I3-4)", () => {
   it("U3 ④ the conversation's 20 unsent files on chips, one removed elsewhere: a text goes — counted on the list as it is now (19), not on the chips", async () => {
     const t = await scene();
