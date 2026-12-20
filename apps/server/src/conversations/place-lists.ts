@@ -43,12 +43,13 @@ import { projectPart, withheldFigure } from "../shares/views.js";
 /** What a place list is: the `table` part with its `map` (`secrets/serialized.ts`, which replaces it first). */
 export { isPlaceList };
 
-/** A stream event that is a place list's update. */
-export const isPlaceUpdate = (e: unknown): e is Extract<StreamEvent, { type: "part_update" }> =>
+/** A stream event that is an update of a part (`part_update`) — of a place list's slot or another's (`isPlaceSlot`). */
+export const isPartUpdate = (e: unknown): e is Extract<StreamEvent, { type: "part_update" }> =>
   !!e &&
   typeof e === "object" &&
   (e as { type?: unknown }).type === "part_update" &&
-  isPlaceList((e as { part?: unknown }).part);
+  typeof (e as { partIndex?: unknown }).partIndex === "number" &&
+  !!(e as { part?: unknown }).part;
 
 /** Whether a stored part's text may be a place list: what the background rescrub looks for in a raw row. */
 export const PLACE_LIST_MARK = '"map":{"provider":';
@@ -136,15 +137,31 @@ const touches = (hits: readonly [number, number][], [a, b]: [number, number]) =>
 
 /** What a judgement is told about the message: its update events, and the values to look for first. */
 export type PlaceJudging = {
-  /** The public indices of the message's parts that have an update event a replay can still send (round 5). */
-  events: ReadonlySet<number>;
+  /**
+   * The public indices of the message's parts that have an update event a replay can still send (round 5) — or how to
+   * find them (asked only when a list is judged).
+   */
+  events: ReadonlySet<number> | (() => ReadonlySet<number>);
   /** Every value known (default: the registry). */
   registry?: KnownSecrets;
   /**
-   * The values not yet applied to every stored row: judged with these first, and with every value only when that
-   * changes something (the stored lists are judged already). Absent: judged with every value.
+   * The values not yet applied to every stored row: judged with these first, and with every value only when one of
+   * them matches anything of the message (the stored lists are judged already). Absent: judged with every value.
    */
-  look?: KnownSecrets;
+  look?: KnownSecrets | undefined;
+};
+
+type Judged = {
+  stored: MessagePart[];
+  served: PublicPart[];
+  /** Whether a list was changed (masked, a link taken away, or made the `[숨김]` part). */
+  changed: boolean;
+  /**
+   * Whether the registry matched anything of the message (design v3 2.3): a part its read masking changed (a list's
+   * neighbour too), a list its stored masking changed, or a value in a unit — the stored array, a view, an event —
+   * wherever it is, the list's text or not.
+   */
+  hit: boolean;
 };
 
 /**
@@ -159,20 +176,52 @@ export function judgePlaceLists(
   o: PlaceJudging,
 ): { stored: MessagePart[]; served: PublicPart[]; changed: boolean } {
   const registry = o.registry ?? knownSecrets;
-  if (o.look && o.look !== registry && !judge(parts, shell, o.look, o.events).changed)
+  if (o.look && o.look !== registry && !judge(parts, shell, o.look, o.events).hit)
     return { stored: [...parts], served: scrubParts(publicParts(parts), { registry }), changed: false };
   return judge(parts, shell, registry, o.events);
+}
+
+/**
+ * #362 design v3 2.3 — a stored message's public parts as every reader is sent them (`ConversationStore.read`: the
+ * API, a message's versions, a run's start, a share, the replay): each part masked as read (`scrubParts`) and each
+ * place list (① — stored as a list) as stored: stored lists are the judgement (every writer judges). Only when a value
+ * not yet applied to every stored row (`look`) matches anything of the message is it judged again, with every value
+ * (`judgePlaceLists`). A `[숨김]` text where a list was is any other part: as read.
+ */
+export function servedParts(
+  parts: readonly MessagePart[],
+  shell: MessageShell,
+  o: PlaceJudging,
+): PublicPart[] {
+  const registry = o.registry ?? knownSecrets;
+  const shown = publicParts(parts);
+  const read = scrubParts(shown, { registry });
+  if (!parts.some(isPlaceList)) return read;
+  if (o.look && (o.look === registry || judge(parts, shell, o.look, o.events).hit))
+    return judge(parts, shell, registry, o.events).served;
+  const out = read === shown ? [...shown] : [...read];
+  let at = 0;
+  for (const p of parts) {
+    if (p.type === "reasoning") continue;
+    if (isPlaceList(p)) out[at] = p;
+    at++;
+  }
+  return out;
 }
 
 function judge(
   parts: readonly MessagePart[],
   shell: MessageShell,
   registry: KnownSecrets,
-  events: ReadonlySet<number>,
-): { stored: MessagePart[]; served: PublicPart[]; changed: boolean } {
-  const read = scrubParts(publicParts(parts), { registry });
+  eventsOf: PlaceJudging["events"],
+): Judged {
+  const shown = publicParts(parts);
+  const read = scrubParts(shown, { registry });
   const lists = parts.flatMap((p, k) => (isPlaceList(p) ? [k] : []));
-  if (!lists.length || !registry.matcher()) return { stored: [...parts], served: read, changed: false };
+  if (!lists.length || !registry.matcher())
+    return { stored: [...parts], served: read, changed: false, hit: read !== shown };
+  let hit = read !== shown;
+  let events: ReadonlySet<number> | undefined;
   // Each part's index among the public ones (a list is never a reasoning part).
   const publicAt: number[] = [];
   let n = 0;
@@ -183,7 +232,11 @@ function judge(
     stored[k] = part;
     served[publicAt[k]!] = part as PublicPart;
   };
-  for (const k of lists) set(k, maskedList(parts[k]!, registry));
+  for (const k of lists) {
+    const masked = maskedList(parts[k]!, registry);
+    if (masked !== parts[k]) hit = true;
+    set(k, masked);
+  }
   const head = `{${members(shell.before)},"parts":`;
   const tail = `,${members(shell.after)}}`;
   // A list made the `[숨김]` part is final; the others are looked at again with their new neighbours.
@@ -193,6 +246,7 @@ function judge(
     const hidden = new Set<number>();
     const unit = arrayUnit(stored);
     const storedHits = finalHits(unit.text, registry);
+    if (storedHits.length) hit = true;
     for (const k of open) if (touches(storedHits, unit.spans[k]!)) hidden.add(k);
     const texts = new Set<string>();
     for (const view of VIEWS) {
@@ -200,18 +254,22 @@ function judge(
       if (texts.has(u.text)) continue;
       texts.add(u.text);
       const hits = finalHits(u.text, registry);
+      if (hits.length) hit = true;
       for (const k of open) if (touches(hits, u.spans[publicAt[k]!]!)) hidden.add(k);
     }
+    events ??= typeof eventsOf === "function" ? eventsOf() : eventsOf;
     for (const k of open) {
       // Only an update the message really has (round 5): none in a fork's copy, none once its run's events expired.
       if (!events.has(publicAt[k]!)) continue;
       const e = eventUnit(shell.before.id, publicAt[k]!, stored[k]);
-      if (touches(finalHits(e.text, registry), e.span)) hidden.add(k);
+      const hits = finalHits(e.text, registry);
+      if (hits.length) hit = true;
+      if (touches(hits, e.span)) hidden.add(k);
     }
     if (!hidden.size) break;
     for (const k of hidden) set(k, replacementPart());
   }
-  return { stored, served, changed: lists.some((k) => stored[k] !== parts[k]) };
+  return { stored, served, changed: lists.some((k) => stored[k] !== parts[k]), hit };
 }
 
 /**
@@ -232,10 +290,15 @@ export function placeUpdateAsStored(
   return null;
 }
 
-/** Whether a stored update's part is the one a place list's update holds: the list, or the `[숨김]` part it became. */
-export const isPlacePart = (p: MessagePart | undefined): boolean =>
-  !!p && (isPlaceList(p) || (p.type === "text" && p.text === replacementPartText));
-const replacementPartText = (replacementPart() as { text: string }).text;
+/**
+ * #362 design v3 2.2: whether a stored update event is of a place list's slot — by what the slot was, never by what
+ * its part looks like now: its own part is a list (②), or its message's part there, as stored, is (①). A `[숨김]` text
+ * is neither (any part masked whole is one).
+ */
+export const isPlaceSlot = (
+  e: Extract<StreamEvent, { type: "part_update" }>,
+  stored: readonly PublicPart[] | undefined,
+): boolean => isPlaceList(e.part) || isPlaceList(stored?.[e.partIndex]);
 
 /**
  * A place list's update event judged on its own (#362 round 4): when its message does not hold the list (yet — a

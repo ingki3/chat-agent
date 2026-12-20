@@ -63,8 +63,7 @@ import {
 import { replacementPart, SECRET_BLOCKED, storedJson } from "../secrets/serialized.js";
 import {
   isPlaceList,
-  isPlacePart,
-  isPlaceUpdate,
+  isPlaceSlot,
   judgedUpdatePart,
   judgePlaceLists,
   placeUpdateAsStored,
@@ -947,7 +946,8 @@ export class RunManager {
     return scrubEventSequence(all)
       .map((e, k) => {
         const stored = all[k]!.data;
-        return isPlaceUpdate(stored) ? { ...e, data: { ...e.data, part: shown(stored) } as StreamEvent } : e;
+        const part = stored.type === "part_update" ? shown(stored) : undefined;
+        return part ? { ...e, data: { ...e.data, part } as StreamEvent } : e;
       })
       .filter((e) => e.seq > afterSeq);
   }
@@ -1311,7 +1311,8 @@ export class RunManager {
     for (const e of rows) {
       const data = JSON.parse(e.data) as Extract<StreamEvent, { type: "part_update" }>;
       const part = shown[data.partIndex];
-      if (data.messageId !== msg.id || !part || !isPlacePart(part) || !isPlacePart(data.part)) continue;
+      // Only a place list's slot (design v3 2.2: ① or ②) — an update of any other part is left as it is.
+      if (data.messageId !== msg.id || !part || !isPlaceSlot(data, shown)) continue;
       const next = placeUpdateAsStored(data, part);
       if (next !== null && next !== e.data)
         this.db.$client
@@ -1332,19 +1333,27 @@ export class RunManager {
   }
 
   /**
-   * The part a place list's update replays with (#362 round 4): the part its message holds at that index as read
-   * (`ConversationStore.read` — the one judgement), when it holds that list or what the list became; else (a stream replayed before
-   * the answer was saved) the list judged in its update alone. One message read per replay.
+   * The part a place list's update replays with (#362 round 4, design v3 2.2): for an update of a place list's slot
+   * (`isPlaceSlot`: its part a list, or its message's part there as stored), the part its message holds at that index
+   * as read (`ConversationStore.read` — the one judgement); a list's update whose message does not hold that index
+   * yet (a stream replayed before the answer was saved): the list judged in its update alone. Undefined: an update of
+   * another part (replayed as it is). One message read per replay.
    */
-  private placeListsShown(): (e: Extract<StreamEvent, { type: "part_update" }>) => MessagePart {
-    const read = new Map<string, MessagePart[] | undefined>();
+  private placeListsShown(): (e: Extract<StreamEvent, { type: "part_update" }>) => MessagePart | undefined {
+    const msgs = new Map<string, { stored: PublicPart[]; read: MessagePart[] } | undefined>();
     return (e) => {
-      if (!read.has(e.messageId)) {
+      if (!msgs.has(e.messageId)) {
         const m = this.conversations.messageById(e.messageId);
-        read.set(e.messageId, m ? this.conversations.read(m).parts : undefined);
+        msgs.set(
+          e.messageId,
+          m
+            ? { stored: publicParts(m.parts as MessagePart[]), read: this.conversations.read(m).parts }
+            : undefined,
+        );
       }
-      const p = read.get(e.messageId)?.[e.partIndex];
-      return p && (isPlaceList(p) || (p.type === "text" && p.text === REDACTED)) ? p : judgedUpdatePart(e);
+      const m = msgs.get(e.messageId);
+      if (!isPlaceSlot(e, m?.stored)) return undefined;
+      return m?.read[e.partIndex] ?? judgedUpdatePart(e);
     };
   }
 

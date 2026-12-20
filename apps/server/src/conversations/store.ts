@@ -20,7 +20,7 @@ import {
   type KnownSecrets,
 } from "../secrets/known.js";
 import { finalText, SecretBlocked, storedParts } from "../secrets/serialized.js";
-import { isPlaceList, judgePlaceLists, type MessageShell } from "./place-lists.js";
+import { isPlaceList, judgePlaceLists, servedParts, type MessageShell } from "./place-lists.js";
 import { SUMMARY_SWITCH_NOTE } from "../runtime/context.js";
 import { EVENT_RETENTION_MS } from "../runtime/retention.js";
 
@@ -199,16 +199,18 @@ export class ConversationStore {
   /**
    * Public form of a message — for every API response: internal parts (reasoning) removed, text parts scrubbed as one
    * text (a secret split around a tool call is found too, round 26). Its place lists (#362) are stored as their one
-   * judgement makes them (`judgePlaceLists`: every writer judges); while some values are not yet applied to every
-   * stored row they are judged with those first (round 5 — the reads in between give what the rescrub will store), and
-   * otherwise read as stored.
+   * judgement makes them (`judgePlaceLists`: every writer judges) and sent as stored (`servedParts`); while some values
+   * are not yet applied to every stored row and one of them matches anything of the message, judged again with every
+   * value (round 5, design v3 2.3 — the reads in between give what the rescrub will store).
    */
   read(m: MessageRow): Message {
     const shell = messageShell(m);
     const parts = MessagePart.array().parse(m.parts);
-    const look = parts.some(isPlaceList) ? this.unsettled() : undefined;
-    const served = look
-      ? judgePlaceLists(parts, shell, { events: replayableUpdates(this.db, m, this.now()), look }).served
+    const served = parts.some(isPlaceList)
+      ? servedParts(parts, shell, {
+          events: () => replayableUpdates(this.db, m, this.now()),
+          look: this.unsettled(),
+        })
       : scrubParts(publicParts(parts));
     return { ...shell.before, parts: served, ...shell.after } as Message;
   }

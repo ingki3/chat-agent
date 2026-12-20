@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import { eq, sql as dsql } from "drizzle-orm";
-import { MessagePart, publicParts, type StreamEvent } from "@agentlee/shared";
+import { MessagePart, publicParts, type PublicPart, type StreamEvent } from "@agentlee/shared";
 import { messageShell, replayableUpdates } from "../conversations/store.js";
 import {
-  isPlacePart,
-  isPlaceUpdate,
+  isPartUpdate,
+  isPlaceSlot,
   judgedUpdatePart,
   judgePlaceLists,
   PLACE_LIST_MARK,
@@ -806,16 +806,17 @@ export class StoredRescrub {
   }
 
   /**
-   * The part a place list's update is stored with (#362 rounds 4–5): the part its message holds at that index — as
-   * stored, judged (the pass above stored it so) — when that is the list or what it became; else the list judged in
-   * its update alone. One message read per message.
+   * The part a place list's update is stored with (#362 rounds 4–5, design v3 2.2): for an update of a place list's
+   * slot (`isPlaceSlot`: its part a list, or its message's part there as stored), the part its message holds at that
+   * index — as stored, judged (the pass above stored it so); a list's update whose message does not hold that index:
+   * the list judged in its update alone. Undefined: an update of another part. One message read per message.
    */
-  private placeListShown(): (e: Extract<StreamEvent, { type: "part_update" }>) => MessagePart {
-    const read = new Map<string, MessagePart[] | undefined>();
+  private placeListShown(): (e: Extract<StreamEvent, { type: "part_update" }>) => MessagePart | undefined {
+    const read = new Map<string, PublicPart[] | undefined>();
     return (e) => {
       if (!read.has(e.messageId)) {
         const m = this.db.select().from(messages).where(eq(messages.id, e.messageId)).get();
-        let shown: MessagePart[] | undefined;
+        let shown: PublicPart[] | undefined;
         try {
           shown = m ? publicParts(MessagePart.array().parse(m.parts)) : undefined;
         } catch {
@@ -823,8 +824,9 @@ export class StoredRescrub {
         }
         read.set(e.messageId, shown);
       }
-      const p = read.get(e.messageId)?.[e.partIndex];
-      return p && isPlacePart(p) ? p : judgedUpdatePart(e, this.registry);
+      const shown = read.get(e.messageId);
+      if (!isPlaceSlot(e, shown)) return undefined;
+      return shown?.[e.partIndex] ?? judgedUpdatePart(e, this.registry);
     };
   }
 
@@ -992,10 +994,11 @@ export class StoredRescrub {
           for (const [k, e] of scrubbed.entries()) {
             // A place list's update holds the part its message holds as read (#362 round 4: the one judgement).
             const before = events[k]!.data;
-            const next = isPlaceUpdate(before)
+            const place = isPartUpdate(before) ? shown(before) : undefined;
+            const next = place
               ? placeUpdateAsStored(
                   e.data as Extract<StreamEvent, { type: "part_update" }>,
-                  shown(before),
+                  place,
                   this.registry,
                 )
               : eventAsStored(before, e.data, this.registry);
