@@ -30,7 +30,7 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
     throw stop;
   });
   const meter = { left: EXPANSION(svg.length) };
-  const dtd: Dtd = { entities: new Map(), defaults: new Map(), named: new Map() };
+  const dtd: Dtd = { entities: new Map(), defaults: new Map(), named: new Map(), prefixes: new Map() };
   /** The prefixes declared around the current element (each declaration counted), and each open element's own. */
   const bound = new Map<string, number>([["xml", 1]]);
   const declared: string[][] = [];
@@ -54,26 +54,36 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
     for (const name of Object.keys(attributes)) if (name.startsWith("xmlns:")) bind(name.slice(6));
     // The DTD's defaults for an element of this name written without them (xml-rs: before the prefixes are checked).
     const defaults = dtd.defaults.get(tag.name);
-    const added: [string, string][] = [];
+    const added: Default[] = [];
     if (defaults) {
       meter.left -= DEFAULT_COST * defaults.length;
       if (meter.left < 0) {
         capped = true;
         throw stop;
       }
-      for (const [name, value] of defaults) {
-        if (Object.hasOwn(attributes, name)) continue;
-        if (name.startsWith("xmlns:")) bind(name.slice(6));
-        else if (name !== "xmlns") added.push([name, value]);
+      // Each default's prefixes were taken when it was declared (the same strings for every element: never sliced or
+      // searched again — #362 round 11's sweep).
+      // The names written, as a set: a default's name is looked up by its own hash, kept with it (not made a property
+      // key again for each element).
+      const written = new Set(Object.keys(attributes));
+      for (const d of defaults) {
+        if (written.has(d.name)) continue;
+        if (d.declares !== undefined) bind(d.declares);
+        else if (d.name !== "xmlns") added.push(d);
       }
     }
     // A prefix without its namespace: the browser's parser stops there.
-    for (const name of [tag.name, ...Object.keys(attributes), ...added.map(([n]) => n)]) {
+    for (const name of [tag.name, ...Object.keys(attributes)]) {
       const p = prefixOf(name);
       if (p !== undefined && p !== "xmlns" && !bound.get(p)) throw stop;
     }
+    for (const d of added)
+      if (d.prefix !== undefined && d.prefix !== "xmlns" && !bound.get(d.prefix)) throw stop;
     let href: string | undefined;
-    for (const [name, value] of [...Object.entries(attributes), ...added]) {
+    for (const [name, value] of [
+      ...Object.entries(attributes),
+      ...added.map((d) => [d.name, d.value] as const),
+    ]) {
       if (URL_ATTRIBUTES.has(name)) sink.attribute(value);
       if (name === "href") href = value;
     }
@@ -127,12 +137,19 @@ export const EXPANSION = (length: number) => 4_000_000 + 8 * length;
 type Dtd = {
   /** General entities by name, parameter entities by `%name`: their replacement text. */
   entities: Map<string, string>;
-  /** ATTLIST defaults by the element's name as written: [the attribute's name as written, its value]. */
-  defaults: Map<string, [string, string][]>;
+  /** ATTLIST defaults by the element's name as written. */
+  defaults: Map<string, Default[]>;
   /** The names `defaults` holds for each element. */
   named: Map<string, Set<string>>;
+  /** Each prefix the defaults name, one string for each (a prefix looked up for every element is the same string). */
+  prefixes: Map<string, string>;
 };
 type Meter = { left: number };
+/**
+ * An ATTLIST default: the attribute's name as written, its value, and — taken once, when it is declared — the prefix it
+ * declares (`xmlns:p`) and its own prefix (`p:y`).
+ */
+type Default = { name: string; value: string; declares?: string; prefix?: string };
 
 /** Code points in `s` (xml-rs counts characters). */
 function codePoints(s: string): number {
@@ -668,7 +685,14 @@ function attlistDecl(src: Source, dtd: Dtd, meter: Meter): "ok" | "error" | "cap
       if (!names) dtd.named.set(element, (names = new Set()));
       if (!names.has(attribute)) {
         names.add(attribute);
-        list.push([attribute, value]);
+        const colon = attribute.indexOf(":");
+        const one = (p: string) => dtd.prefixes.get(p) ?? (dtd.prefixes.set(p, p), p);
+        list.push({
+          name: attribute,
+          value,
+          ...(attribute.startsWith("xmlns:") ? { declares: one(attribute.slice(6)) } : {}),
+          ...(colon === -1 ? {} : { prefix: one(attribute.slice(0, colon)) }),
+        });
       }
     }
   }

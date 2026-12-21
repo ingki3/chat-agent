@@ -23,9 +23,14 @@ export type PageSink = {
 
 const PUNCT_ASCII = /^[!-/:-@[-`{-~]$/;
 const isBlank = (s: string) => /^[ \t]*$/.test(s);
-const spacesAt = (s: string, from = 0) => {
+/**
+ * The spaces at `from`, counted up to `cap` — every reader asks only whether there are so many (an item's indent, a
+ * code block's four, a fence's own): a long run is not read again for each container or mark it is tried for.
+ */
+const spacesAt = (s: string, from: number, cap: number) => {
   let i = from;
-  while (s[i] === " ") i++;
+  const end = from + cap;
+  while (i < end && s[i] === " ") i++;
   return i - from;
 };
 const isAsciiAlpha = (c: string | undefined) => !!c && /^[A-Za-z]$/.test(c);
@@ -205,8 +210,8 @@ type Container =
 type Leaf =
   | { kind: "paragraph"; lines: string[]; indents: number[]; ends: string[] }
   | { kind: "table"; cells: number }
-  | { kind: "fence"; char: string; length: number; indent: number; lang: string; lines: string[] }
-  | { kind: "math"; length: number; indent: number; lines: string[]; ends: string[] }
+  | { kind: "fence"; close: RegExp; indent: number; lang: string; lines: string[] }
+  | { kind: "math"; close: RegExp; indent: number; lines: string[]; ends: string[] }
   | { kind: "html"; end: RegExp | undefined; lines: string[] }
   | { kind: "code"; lines: string[] };
 
@@ -281,8 +286,8 @@ function headSize(line: string): number {
 
 /** A delimiter row (micromark): its cell count when it is one for a header of `size` cells, else -1. */
 function delimiterCells(line: string, size: number): number {
-  if (spacesAt(line) > 3) return -1;
-  let i = spacesAt(line);
+  let i = spacesAt(line, 0, 4);
+  if (i > 3) return -1;
   let seen = false;
   let cells = 0;
   for (;;) {
@@ -312,7 +317,60 @@ function delimiterCells(line: string, size: number): number {
 }
 
 const ATX = /^ {0,3}#{1,6}(?:[ \t]|$)/;
-const BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+/** An ATX heading's text (#362 review round 10): its closing `#`s found from the line's end — once, not at each space. */
+function atxText(line: string): string {
+  const open = /^ {0,3}#{1,6}/.exec(line)![0].length;
+  let end = line.length;
+  while (end > open && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+  let h = end;
+  while (h > open && line[h - 1] === "#") h--;
+  // A closing sequence: right after the opening one, or after a space or tab.
+  if (h < end && (h === open || line[h - 1] === " " || line[h - 1] === "\t")) end = h;
+  return line.slice(open, end).trim();
+}
+const BREAK_MARKS = "-*_";
+/**
+ * #362 review round 10: what each suffix of one line is, worked out once for the line — a line is read for each of its
+ * containers and each list mark on it, and none of them reads the rest of the line again.
+ * - `blankFrom(p)`: only spaces from `p` (tabs are columns by then);
+ * - `breakFrom(p)`: a thematic break from `p` (` {0,3}` then three or more of one of `-*_`, spaces between) — from
+ *   where the line has only that mark and spaces, and where its last three of them begin (one pass, when first asked).
+ */
+class LineFacts {
+  readonly last: number;
+  private only?: Int32Array;
+  private third?: Int32Array;
+  constructor(readonly line: string) {
+    let k = line.length - 1;
+    while (k >= 0 && (line[k] === " " || line[k] === "\t")) k--;
+    this.last = k;
+  }
+  blankFrom(p: number): boolean {
+    return p > this.last;
+  }
+  breakFrom(p: number): boolean {
+    const q = p + spacesAt(this.line, p, 4);
+    const m = BREAK_MARKS.indexOf(this.line[q] ?? "x");
+    if (q - p > 3 || m < 0) return false;
+    if (!this.only || !this.third) {
+      // Per mark: the last place holding something else (a break starts after it), and where its third from the end is.
+      const only = (this.only = new Int32Array(3).fill(-1));
+      const third = (this.third = new Int32Array(3).fill(-1));
+      const seen = [0, 0, 0];
+      for (let j = this.line.length - 1; j >= 0; j--) {
+        const c = this.line[j]!;
+        if (c === " " || c === "\t") continue;
+        for (let k = 0; k < 3; k++) {
+          if (c !== BREAK_MARKS[k]) {
+            if (only[k] === -1) only[k] = j + 1;
+          } else if (only[k] === -1 && ++seen[k]! === 3) third[k] = j;
+        }
+      }
+      for (let k = 0; k < 3; k++) if (only[k] === -1) only[k] = 0;
+    }
+    return q >= this.only[m]! && q <= this.third[m]!;
+  }
+}
 const SETEXT = /^ {0,3}(?:=+|-+)[ \t]*$/;
 const FENCE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const MATH_FENCE = /^( {0,3})(\${2,})(.*)$/;
@@ -410,6 +468,31 @@ function blocksOf(md: string): Blocks {
   const all: Item[] = [];
   const defs = new Map<string, string>();
   const stack: Container[] = [];
+  /**
+   * #362 review round 10: where in `stack` its quotes, its items begun empty and its footnotes are (ascending) — what a
+   * blank line goes on in and where a block belongs are looked up, not walked for each line or block.
+   */
+  const quotes: number[] = [];
+  const empties: number[] = [];
+  const noteAt: number[] = [];
+  const push = (c: Container) => {
+    const k = stack.length;
+    stack.push(c);
+    if (c.kind === "quote") quotes.push(k);
+    else if (c.kind === "note") noteAt.push(k);
+    else if (c.empty) empties.push(k);
+  };
+  /** The first of `at` (ascending) from `k` on, or `stack.length`. */
+  const firstFrom = (at: number[], k: number) => {
+    let lo = 0;
+    let hi = at.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (at[mid]! < k) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < at.length ? at[lo]! : stack.length;
+  };
   let leaf: Leaf | undefined;
   let leafDepth = 0;
   let slurp: Slurp = false;
@@ -417,13 +500,8 @@ function blocksOf(md: string): Blocks {
   const lastList: (List | undefined)[] = [];
   /** Blank lines since the last line with content. */
   let blank = false;
-  const target = (): Item[] => {
-    for (let k = stack.length - 1; k >= 0; k--) {
-      const c = stack[k]!;
-      if (c.kind === "note") return c.items;
-    }
-    return body;
-  };
+  const target = (): Item[] =>
+    noteAt.length ? (stack[noteAt.at(-1)!] as Extract<Container, { kind: "note" }>).items : body;
   const emit = (item: Item) => {
     target().push(item);
     all.push(item);
@@ -494,40 +572,52 @@ function blocksOf(md: string): Blocks {
       }
     }
     stack.length = depth;
+    for (const at of [quotes, empties, noteAt]) while (at.length && at.at(-1)! >= depth) at.pop();
   };
   for (let ln = 0; ln < lines.length; ln++) {
     const line = lines[ln]!;
     const end = ends[ln]!;
+    const facts = new LineFacts(line);
     // The open containers this line goes on in.
     let p = 0;
     let matched = 0;
-    for (const c of stack) {
+    while (matched < stack.length) {
+      if (facts.blankFrom(p)) {
+        // The rest blank: every container goes on up to the first quote or item begun empty (an item begins with at most
+        // one blank line) — looked up (round 10: a blank line after deep containers walked them all).
+        matched = Math.min(firstFrom(quotes, matched), firstFrom(empties, matched));
+        break;
+      }
+      const c = stack[matched]!;
       if (c.kind === "quote") {
         const m = QUOTE.exec(line.slice(p));
         if (!m) break;
         p += m[0].length;
         if (line[p] === " ") p++;
-      } else if (!isBlank(line.slice(p))) {
+      } else {
         const need = c.kind === "item" ? c.indent : 4;
-        if (spacesAt(line, p) < need) break;
+        if (spacesAt(line, p, need) < need) break;
         p += need;
-      } else if (c.kind === "item" && c.empty) break; // an item begins with at most one blank line
+      }
       matched++;
     }
-    let rest = line.slice(p);
+    /** Where `rest` starts in `line` (`rest` is always the line from there). */
+    let r = p;
+    let rest = line.slice(r);
     // A lazy line: a paragraph's text going on without its containers' markers.
     if (
       matched < stack.length &&
       leaf?.kind === "paragraph" &&
-      !isBlank(rest) &&
-      ![QUOTE, LIST, ATX, BREAK, HTML_START].some((re) => re.test(rest)) &&
+      !facts.blankFrom(r) &&
+      ![QUOTE, LIST, ATX, HTML_START].some((re) => re.test(rest)) &&
+      !facts.breakFrom(r) &&
       // A fence of code or math interrupts the paragraph (#362 round 5: math too); a line that only looks like one
       // goes on in it.
       !fenceOf(rest) &&
       !mathOf(rest) &&
       !NOTE.test(rest)
     ) {
-      leaf.indents.push(spacesAt(rest));
+      leaf.indents.push(spacesAt(rest, 0, 4));
       leaf.lines.push(rest.trimStart());
       leaf.ends.push(end);
       blank = false;
@@ -539,7 +629,7 @@ function blocksOf(md: string): Blocks {
     }
     // Lists deeper than this line goes are over.
     if (lastList.length > matched + 1) lastList.length = matched + 1;
-    if (isBlank(rest) && leaf?.kind !== "fence" && leaf?.kind !== "math" && leaf?.kind !== "html") {
+    if (facts.blankFrom(r) && leaf?.kind !== "fence" && leaf?.kind !== "math" && leaf?.kind !== "html") {
       if (leaf?.kind === "code") leaf.lines.push("");
       else closeLeaf();
       blank = true;
@@ -555,29 +645,33 @@ function blocksOf(md: string): Blocks {
         const q = QUOTE.exec(rest);
         if (q) {
           closeLeaf();
-          stack.push({ kind: "quote" });
-          rest = rest.slice(q[0].length);
-          if (rest[0] === " ") rest = rest.slice(1);
+          push({ kind: "quote" });
+          r += q[0].length;
+          if (line[r] === " ") r++;
+          rest = line.slice(r);
           continue;
         }
         const n = NOTE.exec(rest);
         if (n && n[1]!.length <= 999) {
           closeLeaf();
           // Its blocks are the footnote's if it is the first definition of its label to end (an inner one first).
-          stack.push({ kind: "note", label: normalize(n[1]!), items: [] });
-          rest = rest.slice(n[0].length);
+          push({ kind: "note", label: normalize(n[1]!), items: [] });
+          r += n[0].length;
+          rest = line.slice(r);
           continue;
         }
         const l = LIST.exec(rest);
-        if (l && !BREAK.test(rest)) {
-          const after = rest.slice(l[0].length);
+        // Round 10: whether the rest is a break, and whether what follows the mark is blank, from the line's facts.
+        if (l && !facts.breakFrom(r)) {
+          const after = r + l[0].length;
+          const empty = facts.blankFrom(after);
           // An empty item does not interrupt a paragraph; an ordered one starts one only from 1.
           if (interrupting) {
-            if (isBlank(after)) break;
+            if (empty) break;
             if (/^\d/.test(l[2]!) && Number(l[2]!.slice(0, -1)) !== 1) break;
           }
-          const gap = spacesAt(after);
-          const width = l[0].length + (isBlank(after) || gap >= 5 ? 1 : gap);
+          const gap = spacesAt(line, after, 5);
+          const width = l[0].length + (empty || gap >= 5 ? 1 : gap);
           closeLeaf();
           const marker = /^\d/.test(l[2]!) ? l[2]!.slice(-1) : l[2]!;
           const depth = stack.length;
@@ -586,9 +680,10 @@ function blocksOf(md: string): Blocks {
           const list = prev && prev.marker === marker ? prev : { marker, loose: false };
           if (list === prev && blank) list.loose = true;
           lastList.length = depth;
-          stack.push({ kind: "item", indent: width, list, empty: isBlank(after) });
+          push({ kind: "item", indent: width, list, empty });
           startedItem = true;
-          rest = isBlank(after) ? "" : rest.slice(gap >= 5 ? l[0].length + 1 : width);
+          r = empty ? line.length : r + (gap >= 5 ? l[0].length + 1 : width);
+          rest = line.slice(r);
           continue;
         }
         break;
@@ -606,42 +701,46 @@ function blocksOf(md: string): Blocks {
       }
     }
     blank = false;
-    if (!isBlank(rest)) for (const c of stack) if (c.kind === "item") c.empty = false;
+    if (!facts.blankFrom(r)) {
+      // Content: no item open is empty any more (the ones begun empty are listed — round 10: not every item walked).
+      for (const k of empties) (stack[k] as Extract<Container, { kind: "item" }>).empty = false;
+      empties.length = 0;
+    }
     const depth = stack.length;
     if (leaf && leaf.kind !== "fence" && leaf.kind !== "math" && leafDepth !== depth) closeLeaf();
     if (leaf?.kind === "fence") {
       const f = leaf;
-      if (new RegExp(`^ {0,3}${f.char === "`" ? "`" : "~"}{${f.length},}[ \\t]*$`).test(rest)) {
+      if (f.close.test(rest)) {
         leaf = undefined;
         emitFence(f, true);
-      } else f.lines.push(rest.slice(Math.min(f.indent, spacesAt(rest))));
+      } else f.lines.push(rest.slice(spacesAt(rest, 0, f.indent)));
       continue;
     }
     if (leaf?.kind === "math") {
       const m = leaf;
-      if (new RegExp(`^ {0,3}\\\${${m.length},}[ \\t]*$`).test(rest)) {
+      if (m.close.test(rest)) {
         leaf = undefined;
         emit({ kind: "lines", lines: m.lines, slurp, math: true, ends: m.ends });
       } else {
-        m.lines.push(rest.slice(Math.min(m.indent, spacesAt(rest))));
+        m.lines.push(rest.slice(spacesAt(rest, 0, m.indent)));
         m.ends.push(end);
       }
       continue;
     }
     if (leaf?.kind === "html") {
       const h = leaf;
-      if (h.end ? false : isBlank(rest)) closeLeaf();
+      if (h.end ? false : facts.blankFrom(r)) closeLeaf();
       else {
         h.lines.push(rest);
         if (h.end?.test(rest)) closeLeaf();
       }
       continue;
     }
-    if (isBlank(rest)) {
+    if (facts.blankFrom(r)) {
       closeLeaf();
       continue;
     }
-    if (spacesAt(rest) >= 4 && leaf?.kind !== "paragraph") {
+    if (spacesAt(rest, 0, 4) >= 4 && leaf?.kind !== "paragraph") {
       if (leaf?.kind !== "code") {
         closeLeaf();
         open({ kind: "code", lines: [] });
@@ -654,10 +753,10 @@ function blocksOf(md: string): Blocks {
     if (fence) {
       closeLeaf();
       const info = unescape(fence[3]!.trim()).split(/[ \t]/)[0] ?? "";
+      // Its closing line's pattern made once (round 10: not again for each line inside it).
       open({
         kind: "fence",
-        char: fence[2]![0]!,
-        length: fence[2]!.length,
+        close: new RegExp(`^ {0,3}${fence[2]![0] === "`" ? "`" : "~"}{${fence[2]!.length},}[ \\t]*$`),
         indent: fence[1]!.length,
         lang: info,
         lines: [],
@@ -667,18 +766,18 @@ function blocksOf(md: string): Blocks {
     const math = mathOf(rest);
     if (math) {
       closeLeaf();
-      open({ kind: "math", length: math[2]!.length, indent: math[1]!.length, lines: [], ends: [] });
+      open({
+        kind: "math",
+        close: new RegExp(`^ {0,3}\\\${${math[2]!.length},}[ \\t]*$`),
+        indent: math[1]!.length,
+        lines: [],
+        ends: [],
+      });
       continue;
     }
     if (ATX.test(rest)) {
       closeLeaf();
-      emit({
-        kind: "inline",
-        text: rest
-          .replace(/^ {0,3}#{1,6}/, "")
-          .replace(/(?:^|[ \t]+)#+[ \t]*$/, "")
-          .trim(),
-      });
+      emit({ kind: "inline", text: atxText(rest) });
       continue;
     }
     if (leaf?.kind === "paragraph" && SETEXT.test(rest)) {
@@ -686,7 +785,7 @@ function blocksOf(md: string): Blocks {
       closeLeaf(true);
       continue;
     }
-    if (BREAK.test(rest)) {
+    if (facts.breakFrom(r)) {
       closeLeaf();
       continue;
     }
@@ -714,13 +813,13 @@ function blocksOf(md: string): Blocks {
         open({ kind: "table", cells });
         continue;
       }
-      leaf.indents.push(spacesAt(rest));
+      leaf.indents.push(spacesAt(rest, 0, 4));
       leaf.lines.push(rest.trimStart());
       leaf.ends.push(end);
       continue;
     }
     closeLeaf();
-    open({ kind: "paragraph", lines: [rest], indents: [spacesAt(rest)], ends: [end] });
+    open({ kind: "paragraph", lines: [rest], indents: [spacesAt(rest, 0, 4)], ends: [end] });
   }
   closeLeaf();
   closeTo(0);
@@ -806,7 +905,11 @@ type Delim = {
   opened?: boolean;
 };
 type Tok =
-  | { t: "text"; s: string; opener?: boolean }
+  /**
+   * `sp`: the spaces that end the text, kept apart from `s` (#362 review round 10: a line end looks at them, not at the
+   * whole text before it, and drops them without cutting that text).
+   */
+  | { t: "text"; s: string; opener?: boolean; sp?: number }
   | Delim
   | { t: "atom"; href?: string; s: string; math?: boolean }
   | { t: "break" }
@@ -860,6 +963,11 @@ function inlines(
   const nextPi = nextWhere(s, (i) => s.startsWith("?>", i));
   const nextCdata = nextWhere(s, (i) => s.startsWith("]]>", i));
   const nextNotAlpha = nextWhere(s, (i) => !isAsciiAlpha(s[i]));
+  // White space a destination's or a title's sides may hold: where it ends from each place, and how many line ends
+  // are before each place (round 10: skipped in one step).
+  const nextNotSpace = nextWhere(s, (i) => s[i] !== " " && s[i] !== "\t" && s[i] !== "\n");
+  const lineEndsBefore = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) lineEndsBefore[i + 1] = lineEndsBefore[i]! + (s[i] === "\n" ? 1 : 0);
   // A raw destination from k ends at white space or a control, at the first `)` that takes the parentheses below their
   // level at k (`belowAt`); it fails where they go more than 32 above it (`up`, the next place one higher).
   const level = new Int32Array(n + 1);
@@ -902,9 +1010,16 @@ function inlines(
   const text = (t: string) => {
     if (!t) return;
     const last = toks.at(-1);
-    // An opener's `[` stays a token of its own (it becomes the link's start).
-    if (last?.t === "text" && !last.opener) last.s += t;
-    else toks.push({ t: "text", s: t });
+    let k = t.length;
+    while (k > 0 && t.charCodeAt(k - 1) === 32) k--;
+    // An opener's `[` stays a token of its own (it becomes the link's start). The spaces that end it are its `sp`.
+    if (last?.t === "text" && !last.opener) {
+      if (k === 0) last.sp = (last.sp ?? 0) + t.length;
+      else {
+        last.s += (last.sp ? " ".repeat(last.sp) : "") + t.slice(0, k);
+        last.sp = t.length - k;
+      }
+    } else toks.push({ t: "text", s: t.slice(0, k), sp: t.length - k });
   };
   const openers: Opener[] = [];
   /** Links made so far (not pictures): an opener from before the last one is inactive (`Opener`). */
@@ -918,8 +1033,9 @@ function inlines(
   const resource = (i: number): { dest: string; end: number } | undefined => {
     let k = i + 1;
     const skip = () => {
-      let lines = 0;
-      while (s[k] === " " || s[k] === "\t" || s[k] === "\n") if (s[k++] === "\n" && ++lines > 1) return false;
+      const to = nextNotSpace[k]!;
+      if (lineEndsBefore[to]! - lineEndsBefore[k]! > 1) return false;
+      k = to;
       return true;
     };
     if (!skip()) return undefined;
@@ -958,29 +1074,41 @@ function inlines(
     return s[k] === ")" ? { dest: unescape(dest), end: k + 1 } : undefined;
   };
 
-  /** A domain from `j` (micromark: up to white space or punctuation but `-`; `.`/`_` not trailing; no `_` in the last two segments). */
+  /**
+   * A domain from `j` (micromark: up to white space or punctuation but `-`; `.`/`_` not trailing; something but them;
+   * no `_` in the last two segments). #362 round 11's sweep: a domain may be tried from each `_` of a long one (`www.`
+   * after `_`), so it is read from tables made once, when first asked — where it ends from each place, the `.`s and
+   * `_`s before each place, the `.` before each place.
+   */
+  let domain: { end: Int32Array; marks: Int32Array; unders: Int32Array; dot: Int32Array } | undefined;
   const domainAt = (j: number): number => {
-    let k = j;
-    let seen = false;
-    let under = false;
-    let underBefore = false;
-    for (;;) {
-      const c = s[k];
-      if (c === "." || c === "_") {
-        if (ends[k]) break;
-        if (c === "_") under = true;
-        else {
-          underBefore = under;
-          under = false;
-        }
-        k++;
-        continue;
+    if (!domain) {
+      const end = new Int32Array(n + 1);
+      end[n] = n;
+      for (let k = n - 1; k >= 0; k--) {
+        const c = s[k]!;
+        const stop = c === "." || c === "_" ? !!ends[k] : isWhitespace(c) || (c !== "-" && isPunctuation(c));
+        end[k] = stop ? k : end[k + 1]!;
       }
-      if (c === undefined || isWhitespace(c) || (c !== "-" && isPunctuation(c))) break;
-      seen = true;
-      k++;
+      const marks = new Int32Array(n + 1);
+      const unders = new Int32Array(n + 1);
+      const dot = new Int32Array(n + 1);
+      dot[0] = -1;
+      for (let k = 0; k < n; k++) {
+        marks[k + 1] = marks[k]! + (s[k] === "." || s[k] === "_" ? 1 : 0);
+        unders[k + 1] = unders[k]! + (s[k] === "_" ? 1 : 0);
+        dot[k + 1] = s[k] === "." ? k : dot[k]!;
+      }
+      domain = { end, marks, unders, dot };
     }
-    return under || underBefore || !seen ? -1 : k;
+    const { end, marks, unders, dot } = domain;
+    const t = end[j]!;
+    if (t - j === marks[t]! - marks[j]!) return -1;
+    // Its last segment (after its last `.`, or from `j`) and the one before (between its last two `.`s, or from `j`).
+    const last = dot[t]!;
+    if (last < j) return unders[t]! - unders[j]! > 0 ? -1 : t;
+    const before = Math.max(dot[last]! + 1, j);
+    return unders[t]! - unders[last + 1]! > 0 || unders[last]! - unders[before]! > 0 ? -1 : t;
   };
   /** A path from `j`: to white space or its trail (`)` its own only while unbalanced). */
   const pathAt = (j: number): number => {
@@ -1144,6 +1272,17 @@ function inlines(
     }
   };
 
+  /**
+   * #362 review round 10: a picture's description where no picture was made (micromark's potential footnote call): a
+   * call when it is `^` and a footnote's label (normalized as a label) with no bracket inside — its label, or none. A
+   * picture is decided first (its destination or reference), the call only then.
+   */
+  const pictureCall = (from: number, to: number): string | undefined => {
+    if (nextOpen[from]! < to || nextClose[from]! < to) return undefined;
+    const label = normalize(s.slice(from, to));
+    return label[0] === "^" && notes.has(label.slice(1)) ? label.slice(1) : undefined;
+  };
+
   /** A footnote call `[^label]` from `at` (its `[`), when the label is a footnote's. */
   const noteCallAt = (at: number): { label: string; end: number } | undefined => {
     if (s[at + 1] !== "^") return undefined;
@@ -1190,13 +1329,13 @@ function inlines(
       continue;
     }
     if (c === "\n") {
-      // A hard break: two or more spaces before the line ending; otherwise its trailing spaces go.
+      // A hard break: two or more spaces before the line ending; otherwise its trailing spaces go (the text's `sp`).
       const t = toks.at(-1);
-      if (t?.t === "text" && / {2,}$/.test(t.s)) {
-        t.s = t.s.replace(/ +$/, "");
+      if (t?.t === "text" && (t.sp ?? 0) >= 2) {
+        t.sp = 0;
         toks.push({ t: "break" });
       } else {
-        if (t?.t === "text") t.s = t.s.replace(/ +$/, "");
+        if (t?.t === "text") t.sp = 0;
         text("\n");
       }
       i++;
@@ -1282,7 +1421,8 @@ function inlines(
       i++;
       continue;
     }
-    if (c === "!" && s[i + 1] === "[" && !esc[i + 1] && s[i + 2] !== "^") {
+    // A picture's `![` — before a footnote call (round 10: `![^x](x)` is a picture; `pictureCall` where none is made).
+    if (c === "!" && s[i + 1] === "[" && !esc[i + 1]) {
       openers.push({ tok: toks.length, at: i, image: true, made, delims: delims.length });
       toks.push({ t: "text", s: "![", opener: true });
       i += 2;
@@ -1317,6 +1457,17 @@ function inlines(
           if (ref !== undefined) link = { href: ref, end: close + 1 };
           else if (own !== undefined && s[i + 2] === "]") link = { href: own, end: i + 3 };
         } else if (own !== undefined) link = { href: own, end: i + 1 };
+      }
+      const call = o?.image && !link ? pictureCall(o.at + 2, i) : undefined;
+      if (o && call !== undefined) {
+        // `!`, then the call: what the description held is the call's label (no bracket in it), not on the page.
+        called.add(call);
+        toks[o.tok] = { t: "text", s: "!" };
+        toks.length = o.tok + 1;
+        delims.length = o.delims;
+        toks.push({ t: "break" });
+        i++;
+        continue;
       }
       if (!o || !link) {
         text("]");
@@ -1417,13 +1568,14 @@ function inlines(
             out.text(shown, source);
           } else out.text(shown, links.at(-1));
         }
-      } else if (t.t === "text" || t.t === "atom") alt += t.s;
+      } else if (t.t === "text") alt += t.sp ? t.s + " ".repeat(t.sp) : t.s;
+      else if (t.t === "atom") alt += t.s;
       else if (t.t === "delim") alt += t.c.repeat(t.n);
       continue;
     }
     switch (t.t) {
       case "text":
-        node += t.s;
+        node += t.sp ? t.s + " ".repeat(t.sp) : t.s;
         break;
       case "delim":
         if (t.closed) flush();
