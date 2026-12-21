@@ -607,6 +607,15 @@ describe("round 8 (#362): links among open brackets, math's own line ends, and a
     expect(countMapLinks(svg(`${refs} https://maps.app.goo.gl/a &f;`), "svg")).toBe(1);
     // Past the meter with nothing counted: the warning's minimum.
     expect(check(`${refs} ${G}&f;`)).toBe(1);
+    // Round 9: a host ended by a line end, a tab or a space before the cut is read whole — counted (its span goes on
+    // through tabs and line ends, its host does not).
+    const H = "https://map.naver.com";
+    expect(check(`${refs} ${G} ${H}\n&f;`)).toBe(2);
+    expect(check(`${refs} ${G} ${H}\t&f;`)).toBe(2);
+    expect(check(`${refs} ${G} ${H} &f;`)).toBe(2);
+    expect(check(`${refs} ${G} ${H}\r\n\t&f;`)).toBe(2);
+    expect(check(`${refs} ${G} ${H}&f;`)).toBe(1);
+    expect(check(`${refs} ${G} ${G}\n&f;`)).toBe(2);
     // Under the meter the text is read to its end: there the end of the text ends the address.
     expect(countMapLinks(svg(`${"&f;".repeat(10)} ${G} ${G}`), "svg")).toBe(2);
   });
@@ -691,6 +700,10 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     openBracketsThenLinks: (size) =>
       `${"[".repeat(size / 4)}${"[x](v)".repeat(size / 32)}${"a ".repeat((size - size / 4 - (6 * size) / 32) / 2)}`,
     openBracketsBetweenLinks: (size) => fill("[[[[x](v)", size),
+    // #362 review round 9: a paragraph with a lone CR and many short inline maths — each math's line ends looked for
+    // in its own span only.
+    crMaths: (size) => `한\r${"$x$ ".repeat((size - 4) / 4)}`,
+    crMathsWithEnds: (size) => `한\r${fill("$x$ \r", size)}`,
     defaultHrefShared: (size) =>
       `<!DOCTYPE svg [<!ATTLIST a href CDATA "${G}/${"x".repeat(size / 2)}">]><svg>${fill("<a/>", size / 2)}</svg>`,
   };
@@ -724,7 +737,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
 
   // #362 review round 8: its input at the largest version (512 KiB) — 4,035 ms before.
   it("markdown: links among open brackets at 512 KiB within 1,500 ms", { timeout: 20_000 }, () => {
-    for (const name of ["openBracketsThenLinks", "openBracketsBetweenLinks"]) {
+    for (const name of ["openBracketsThenLinks", "openBracketsBetweenLinks", "crMaths", "crMathsWithEnds"]) {
       const content = families[name]!(512 * KB);
       expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);
       let best = Infinity;

@@ -925,6 +925,14 @@ describe("C15 v4–v5 (#362): the one judgement while the answer runs", () => {
         const at = stored.findIndex((p) => p.type === "text" && p.text === REDACTED);
         expect(stored[at + 1]).toEqual(neighbour);
         sameEverywhere(await readers(t, a, shares), HIDDEN);
+        // #362 review round 9: the run's stored updates (`run_events.data` as written) follow the message the rescrub
+        // stored — each update of the list's slot there, the hidden part (the replay above reads them through the run).
+        const updates = storedEvents(t.db, run.id)
+          .map((d) => JSON.parse(d) as unknown)
+          .filter((e) => isUpdate(e, 3))
+          .map((e) => (e as { part: MessagePart }).part);
+        expect(updates.length).toBeGreaterThan(0);
+        expect(updates).toEqual(updates.map(() => HIDDEN));
       },
       20_000,
     );
