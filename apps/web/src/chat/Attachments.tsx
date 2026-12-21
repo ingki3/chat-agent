@@ -407,6 +407,8 @@ export function useAttachments(
             }
             // Under way there (#376 U3 I3-3): every composer's places count it until it is stored, failed or cancelled.
             big?.enlist(uploadId, id);
+            // Its answer names the files as the server does while it is under way (#376 U3 review 5: numbered).
+            const from = lists.tick();
             if (a.zip) {
               const got = await filesApi.uploadZip(id, file, uploadId);
               for (const f of got.files) seen.current.add(f.id);
@@ -415,7 +417,7 @@ export function useAttachments(
               if (cancel) {
                 cancelled.current.delete(a.key);
                 // Its cancel refused: stored after all — its files are there, counted (#376 U3).
-                if (!(await cancel)) lists.saved(got.files);
+                if (!(await cancel)) lists.saved(got.files, from);
                 big?.delist(uploadId);
                 void qc.invalidateQueries({ queryKey: ["files", id] });
                 return;
@@ -423,7 +425,7 @@ export function useAttachments(
               big?.delist(uploadId);
               // Cancelled on the server (its answer late — from any screen, #376 U3): never taken, its chip goes.
               if (lists.isCancelled(uploadId)) return dropChip(a.key);
-              lists.saved(got.files);
+              lists.saved(got.files, from);
               void qc.invalidateQueries({ queryKey: ["files", id] });
               // Its entries take the zip's chip's place, in zip order, each watched like an upload — each as the newest
               // list has it: none removed since (one taken out in another composer, #376 U3), none it shows as sent
@@ -458,7 +460,7 @@ export function useAttachments(
               cancelled.current.delete(a.key);
               // Cancelled: its place is free at once (review 3 — the account's lists have it out). Its cancel refused:
               // stored after all — it is there, counted (#376 U3).
-              if (!(await cancel)) lists.saved([uploaded]);
+              if (!(await cancel)) lists.saved([uploaded], from);
               big?.delist(uploadId);
               void qc.invalidateQueries({ queryKey: ["files", id] });
               return;
@@ -466,7 +468,7 @@ export function useAttachments(
             big?.delist(uploadId);
             // Cancelled on the server (its answer late — from any screen, #376 U3): never taken, its chip goes.
             if (lists.isCancelled(uploadId)) return dropChip(a.key);
-            lists.saved([uploaded]);
+            lists.saved([uploaded], from);
             // The conversation's list is fetched again: if this composer is gone meanwhile (the new chat moved to
             // its conversation while this upload ran), the composer there shows the file as an unsent chip
             // (review #102 4차). This one has it in `seen` and does not add it twice.
@@ -828,10 +830,10 @@ export function useAttachments(
     setItems((xs) => xs.filter((x) => !x.file || unsent.has(x.file.id)));
   }, [big, conversation, lists, qc]);
   /**
-   * The chips as shown (#376 U3): a file's name is the account's for its id (`nameFor`) — the newest list's that had it
-   * (the server masks names again on every list), else the answer that stored it — asked again whenever the lists
-   * change (a new name from any read, in whatever order the reads come back: `version`), never the one the chip came
-   * with (#376 U3 review 3).
+   * The chips as shown (#376 U3): a file's name is the account's for its id (`nameFor`) — the newest the server gave it,
+   * by the one rule (`laterName`, #376 U3 review 5; the server masks names again on every list and answer) — asked
+   * again whenever the lists change (a new name from any read, in whatever order the reads come back: `version`), never
+   * the one the chip came with (#376 U3 review 3).
    */
   const named = useMemo(() => {
     let renamed = false;

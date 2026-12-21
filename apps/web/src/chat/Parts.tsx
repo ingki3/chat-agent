@@ -1,4 +1,4 @@
-import { Fragment, memo, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
 import {
   exactNumber,
   figureMarkers,
@@ -317,11 +317,15 @@ export function FileRef({
   preview?: boolean;
 }) {
   const view = useFileViewHref()(part.fileId);
-  // Its name as the account names it now (#376 U3 review 4): the message's own, unless the account has the file named
-  // further since — the same name for the link, the image's text and every label; not known which, by its kind.
+  // Its name as the account names it now (#376 U3 reviews 4 and 5): the newest the server gave it — the message's or
+  // the account's, by the one rule (`laterName`) — the same name for the link, the image's text and every label; which
+  // is the newest not known, by its kind. The message's name is heard by the account too: a list read after it decides.
   const lists = useBigUploads()?.lists;
   useSyncExternalStore(lists?.subscribe ?? noLists, lists?.version ?? noVersion, lists?.version ?? noVersion);
   const given = part.name ?? undefined;
+  useEffect(() => {
+    lists?.heardIn(part.fileId, given);
+  }, [lists, part.fileId, given]);
   const named = lists ? lists.nameWith(part.fileId, given) : given;
   const kind = fileKindOf(given ?? "");
   const name = named ?? (given === undefined ? undefined : kindName(kind));

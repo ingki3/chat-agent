@@ -22,7 +22,6 @@ import {
   FileLists,
   isBreak,
   progressOf,
-  saferName,
   type BigDeps,
 } from "../src/chat/big-upload.js";
 import { FakeWindow, stage } from "./helpers/fake-page.js";
@@ -1253,28 +1252,30 @@ describe("U3 — names follow the newest list; the server's answers on the chips
     vi.restoreAllMocks();
   });
 
+  // The names as the server masks them (#376 U3 review 5): B masks what A does and more, C more again.
   it("U3 ⑯ a text: stored as A, the newer list names it B (masked since) → B; the list first (B), the stored answer late (A) → still B", async () => {
+    const [A, B, C] = ["기록-원래-값.txt", "기록-[숨김]-값.txt", "기록-[숨김].txt"];
     const server = fakeServer({ piece: PIECE32 });
     const { b } = uploads(server);
     const answer = gate<void>();
     vi.spyOn(files, "upload").mockImplementation(
-      async (_c, _f, uploadId) => (await answer.p, stored("f-n", uploadId, "A.txt")),
+      async (_c, _f, uploadId) => (await answer.p, stored("f-n", uploadId, A)),
     );
     await open(b);
     now.add([txt()]);
     await settle();
     const uploadId = now.items[0]!.uploadId!;
     // The list read meanwhile holds it (the server stores before it answers), masked since: B.
-    listed = [stored("f-n", uploadId, "B.txt")];
+    listed = [stored("f-n", uploadId, B)];
     await settle();
     answer.open();
     await until(() => now.items[0]?.status === "done");
     await settle();
-    expect(now.items.map(chipName)).toEqual(["B.txt"]);
+    expect(now.items.map(chipName)).toEqual([B]);
     // …and the other way round: answered A, then a newer list names it C.
-    listed = [stored("f-n", uploadId, "C.txt")];
+    listed = [stored("f-n", uploadId, C)];
     await settle();
-    expect(now.items.map(chipName)).toEqual(["C.txt"]);
+    expect(now.items.map(chipName)).toEqual([C]);
     b.close();
   });
 
@@ -1563,21 +1564,12 @@ describe("U3 review 2 — a send carries files of the composer's conversation on
   });
 });
 
-describe("U3r4 — one name rule for a file, whichever name comes first (#376 U3 review 4)", () => {
+describe("U3r4·r5 — one name rule for a file, whichever name comes first (#376 U3 reviews 4 and 5)", () => {
   // Plain made-up names: the server's mask `[숨김]` stands where a secret was.
   const raw = "보고서-원래.m4a";
   const masked = "보고서-[숨김].m4a";
   const f = (name: string) => row({ uploadId: "u1", id: "F1", conversationId: "C", name });
   const lists = () => new FileLists({ read: async () => [] });
-
-  it("the more masked of two names is shown, in either order; as masked yet not the same — neither", () => {
-    expect([saferName(raw, masked), saferName(masked, raw), saferName(raw, raw)]).toEqual([
-      masked,
-      masked,
-      raw,
-    ]);
-    expect(saferName("가-[숨김]-1.m4a", "가-[숨김]-2.m4a")).toBeUndefined();
-  });
 
   it("an answer masked further than the list that named the file (a finish asked again): its name, at once", async () => {
     const l = lists();
@@ -1586,9 +1578,10 @@ describe("U3r4 — one name rule for a file, whichever name comes first (#376 U3
     expect([l.nameOf("F1"), l.latest("C")!.map((x) => x.name)]).toEqual([masked, [masked]]);
     // A message that still names it the old way: the account's (masked) name.
     expect(l.nameWith("F1", raw)).toBe(masked);
-    // A list read after it that names it less masked: never back to a name a secret was masked out of.
+    // A list read started after that answer came is the server's word then (#376 U3 review 5: by time) — even one
+    // named less masked (a registered value taken out since): never decided by what an older name masked.
     await l.read("C", undefined, async () => [f(raw)]);
-    expect(l.nameOf("F1")).toBe(masked);
+    expect(l.nameOf("F1")).toBe(raw);
   });
 
   it("two names as masked, not the same, from an answer and a list: none shown until a list read after both", async () => {

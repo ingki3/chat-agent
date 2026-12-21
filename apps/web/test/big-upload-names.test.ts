@@ -131,10 +131,13 @@ it("same count: the earlier request reaches the server last", async () => {
   expect([!!l.nameOf("F")?.includes(s), !!l.latest("C")?.[0]?.name.includes(s)]).toEqual([false, false]);
 });
 it("same count: recover message name on a list started after conflict", async () => {
-  const { before, after } = sample(1);
+  const { s, before, after } = sample(1);
   const { l, read, show } = account();
   await read(after);
-  expect(show(before).includes("M4A 파일")).toBe(true);
+  // The account's name masks all the message's does and more (the server's own masks): it, at once — never the
+  // message's. A message name the account's cannot be put before or after (by its kind until a list read after it):
+  // big-upload.test.ts, U3r5.
+  expect([show(before).includes(s), show(before).split(after).length - 1]).toEqual([false, 3]);
   await read(after);
   expect(l.nameOf("F") === after).toBe(true);
   expect(show(before).split(after).length - 1).toBe(3);
