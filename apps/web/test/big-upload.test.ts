@@ -21,7 +21,11 @@ import {
   BigUploadsContext,
   FileLists,
   isBreak,
+  heardName,
+  laterName,
+  masksFurther,
   progressOf,
+  shownName,
   type BigDeps,
 } from "../src/chat/big-upload.js";
 import { FakeWindow, stage } from "./helpers/fake-page.js";
@@ -1599,5 +1603,176 @@ describe("U3r4·r5 — one name rule for a file, whichever name comes first (#37
 
   it("a message's file the account never had: the message's own name", () => {
     expect(lists().nameWith("F9", raw)).toBe(raw);
+  });
+});
+
+describe("U3r5 — the order of two names of a file: by time, else by what they mask (#376 U3 review 5)", () => {
+  // Made-up names as the server writes them: A, B, C were three values side by side; `[숨김]` where it masked.
+  const R = "[숨김]";
+  const chain = ["ABC.m4a", `${R}B${R}.m4a`, `${R}.m4a`]; // A and C registered, then B: two masks join into one.
+  const onePlus = ["AB.m4a", `${R}B.m4a`, `${R}.m4a`]; // A registered, then B: one mask both times.
+  const at = (name: string, from: number, to: number) => ({ name, from, to });
+  const f = (name: string) => row({ uploadId: "u1", id: "F1", conversationId: "C", name });
+
+  it("what masks further: never by how many masks, or how long", () => {
+    // Fewer masks, masking more (joined); as many masks, masking more; more masks, masking more.
+    expect([
+      masksFurther(chain[2]!, chain[1]!),
+      masksFurther(onePlus[2]!, onePlus[1]!),
+      masksFurther(chain[1]!, chain[0]!),
+      masksFurther(`a${R}c${R}.m4a`, "abc-d.m4a"),
+    ]).toEqual([true, true, true, true]);
+    // The other way round, the same name, a name with no mask, two names neither of which masks all the other does.
+    expect([
+      masksFurther(chain[1]!, chain[2]!),
+      masksFurther(chain[2]!, chain[2]!),
+      masksFurther("ABC.m4a", "AB.m4a"),
+      masksFurther(`가-${R}-1.m4a`, `가-${R}-2.m4a`),
+      masksFurther(`가-${R}-2.m4a`, `가-${R}-1.m4a`),
+      masksFurther(`${R}.png`, "AB.m4a"),
+      // Text the other shows nowhere: not a further mask of it, however short.
+      masksFurther(`${R}x`, "AB"),
+    ]).toEqual([false, false, false, false, false, false, false]);
+  });
+
+  it("laterName: by time when one request started after the other's answer came, in both orders", () => {
+    // Started after: the later, whatever it masks (the server's word then).
+    expect(laterName(at(chain[0]!, 5, 6), at(chain[2]!, 1, 2))).toBe("a");
+    expect(laterName(at(chain[2]!, 1, 2), at(chain[0]!, 5, 6))).toBe("b");
+    expect(laterName(at(chain[1]!, 3, 9), at(chain[1]!, 1, 2))).toBe("same");
+  });
+
+  // Every pair of the two chains, the times overlapping (or one not known: 0), in both orders: the one that masks
+  // further is the later.
+  for (const names of [chain, onePlus])
+    for (const [i, j] of [
+      [0, 1],
+      [1, 2],
+      [0, 2],
+    ] as const)
+      for (const [fa, ta, fb, tb] of [
+        [1, 4, 2, 3],
+        [2, 3, 1, 4],
+        [0, 5, 1, 2],
+        [1, 2, 0, 5],
+      ] as const)
+        it(`laterName: overlapping ${names[i]} / ${names[j]} (${fa}-${ta}, ${fb}-${tb})`, () => {
+          expect(laterName(at(names[i]!, fa, ta), at(names[j]!, fb, tb))).toBe("b");
+          expect(laterName(at(names[j]!, fb, tb), at(names[i]!, fa, ta))).toBe("a");
+        });
+
+  it("laterName: overlapping, neither masks all the other does — not known; heardName holds both, shownName none", () => {
+    const x = at(`가-${R}-1.m4a`, 1, 4);
+    const y = at(`가-${R}-2.m4a`, 2, 3);
+    expect([laterName(x, y), laterName(y, x)]).toEqual([undefined, undefined]);
+    const both = heardName([x], y);
+    expect([both.map((n) => n.name), shownName(both)]).toEqual([[x.name, y.name], undefined]);
+    // A name later than one of them only: still not known. Later than both: its own.
+    expect(shownName(heardName(both, at(`가-${R}-3.m4a`, 4, 6)))).toBeUndefined();
+    expect(shownName(heardName(both, at(`가-${R}-1.m4a`, 5, 6)))).toBe(`가-${R}-1.m4a`);
+  });
+
+  // Every order in which three list reads started together come back, with every order of the names: the one that
+  // masks most, every time.
+  const perms = <T>(xs: readonly T[]): T[][] =>
+    xs.length <= 1
+      ? [[...xs]]
+      : xs.flatMap((x, i) => perms(xs.filter((_, k) => k !== i)).map((p) => [x, ...p]));
+  for (const names of [chain, onePlus])
+    for (const arrival of perms([0, 1, 2]))
+      it(`three reads started together, names ${names.join(" ")} come back in the order ${arrival.join("")}`, async () => {
+        const l = new FileLists({ read: async () => [] });
+        const gates = names.map(() => {
+          let open!: () => void;
+          const p = new Promise<void>((r) => (open = r));
+          return { open, p };
+        });
+        const reads = names.map((n, k) =>
+          l.read("C", undefined, async () => {
+            await gates[k]!.p;
+            return [f(n)];
+          }),
+        );
+        for (const k of arrival) {
+          gates[k]!.open();
+          await reads[k];
+        }
+        expect([l.nameOf("F1"), l.latest("C")!.map((x) => x.name)]).toEqual([names[2], [names[2]]]);
+        expect(names.map((n) => l.nameWith("F1", n))).toEqual([names[2], names[2], names[2]]);
+      });
+
+  // A list, an answer (its start not known) and a message's name, every order, two of the chain's names: the more
+  // masked one wherever it is shown. A list read is started before anything came (its time overlapping the others').
+  const sources = ["list", "answer", "message"] as const;
+  for (const names of [chain, onePlus])
+    for (const [p, q] of sources.flatMap((a) => sources.filter((b) => b !== a).map((b) => [a, b] as const)))
+      for (const first of [names[1]!, names[2]!])
+        it(`${p} named ${first}, then ${q} the other (${names[0]})`, async () => {
+          const l = new FileLists({ read: async () => [] });
+          const second = first === names[1] ? names[2]! : names[1]!;
+          let open!: (name: string) => void;
+          const gate = new Promise<string>((r) => (open = r));
+          const read =
+            p === "list" || q === "list" ? l.read("C", undefined, async () => [f(await gate)]) : undefined;
+          for (const [s, name] of [
+            [p, first],
+            [q, second],
+          ] as const) {
+            if (s === "list") {
+              open(name);
+              await read;
+            } else if (s === "answer") l.saved([f(name)]);
+            else l.heardIn("F1", name);
+          }
+          expect([l.nameOf("F1"), l.nameWith("F1", names[1]), l.nameWith("F1", names[0])]).toEqual([
+            names[2],
+            names[2],
+            names[2],
+          ]);
+        });
+
+  it("a message's name that the account's cannot be put before or after: none, everywhere, until a list read after it", async () => {
+    const l = new FileLists({ read: async () => [] });
+    await l.read("C", undefined, async () => [f(`가-${R}-1.m4a`)]);
+    expect(l.nameWith("F1", `가-${R}-2.m4a`)).toBeUndefined();
+    let heard = 0;
+    l.subscribe(() => heard++);
+    l.heardIn("F1", `가-${R}-2.m4a`);
+    // Taken in: the chips and the list too (by its kind), and heard of.
+    expect([l.nameOf("F1"), l.latest("C")!.map((x) => x.name), heard > 0]).toEqual([
+      undefined,
+      ["M4A 파일"],
+      true,
+    ]);
+    await l.read("C", undefined, async () => [f(`가-${R}-2.m4a`)]);
+    expect([l.nameOf("F1"), l.nameWith("F1", `가-${R}-2.m4a`), l.nameWith("F1", `가-${R}-1.m4a`)]).toEqual([
+      `가-${R}-2.m4a`,
+      `가-${R}-2.m4a`,
+      `가-${R}-2.m4a`,
+    ]);
+  });
+
+  it("a list read started before a conflict came does not settle it", async () => {
+    const l = new FileLists({ read: async () => [] });
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const early = l.read("C", undefined, async () => {
+      await gate;
+      return [f(`가-${R}-1.m4a`)];
+    });
+    await l.read("C", undefined, async () => [f(`가-${R}-1.m4a`)]);
+    l.saved([f(`가-${R}-2.m4a`)]);
+    open();
+    await early;
+    expect(l.nameOf("F1")).toBeUndefined();
+  });
+
+  it("an answer numbered by the start of the request that answered (a big file's finish): later than a list that came before", async () => {
+    const numbered = new FileLists({ read: async () => [] });
+    const unnumbered = new FileLists({ read: async () => [] });
+    for (const l of [numbered, unnumbered]) await l.read("C", undefined, async () => [f(`가-${R}-1.m4a`)]);
+    numbered.saved([f(`가-${R}-2.m4a`)], numbered.tick());
+    unnumbered.saved([f(`가-${R}-2.m4a`)]);
+    expect([numbered.nameOf("F1"), unnumbered.nameOf("F1")]).toEqual([`가-${R}-2.m4a`, undefined]);
   });
 });

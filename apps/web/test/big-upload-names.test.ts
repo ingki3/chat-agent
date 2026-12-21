@@ -142,3 +142,54 @@ it("same count: recover message name on a list started after conflict", async ()
   expect(l.nameOf("F") === after).toBe(true);
   expect(show(before).split(after).length - 1).toBe(3);
 });
+
+// #376 U3 review 5 P2, on a page with its effects: a message's name the account's cannot be put before or after is
+// heard by the account — the message and the account both by its kind — and a list read started after it settles both.
+it("a message's name heard by the account: by its kind everywhere, then the name of a list read after it", async () => {
+  const { FakeElement, stage } = await import("./helpers/fake-page.js");
+  const { l, read } = account();
+  const b = { lists: l } as unknown as BigUploads;
+  const one = "가-" + REDACTED + "-1.m4a";
+  const two = "가-" + REDACTED + "-2.m4a";
+  await read(one);
+  const page = stage(() =>
+    h(
+      MemoryRouter,
+      null,
+      h(
+        BigUploadsContext.Provider,
+        { value: b },
+        h(
+          FileViewContext.Provider,
+          { value: "C" },
+          h(FileRef, { part: { fileId: "F", type: "file_ref", name: two }, preview: true }),
+        ),
+      ),
+    ),
+  );
+  // Text beside other nodes: a node of text (the fake page makes elements only).
+  const doc = page.win.document as unknown as { createTextNode: (s: string) => unknown };
+  doc.createTextNode = (s: string) =>
+    Object.assign(new FakeElement("span", page.win.document as never), { nodeType: 3, nodeValue: s });
+  type El = { kids: El[]; textContent?: string; nodeValue?: string; attrs?: Map<string, string> };
+  const all = (n: El): El[] => [n, ...(n.kids ?? []).flatMap(all)];
+  const text = () =>
+    all(page.box as unknown as El)
+      .flatMap((k) => [k.textContent ?? "", k.nodeValue ?? "", ...(k.attrs ? [...k.attrs.values()] : [])])
+      .join("|");
+  try {
+    await page.caughtUp();
+    await page.caughtUp();
+    expect([text().includes(one), text().includes(two), text().includes("M4A 파일"), l.nameOf("F")]).toEqual([
+      false,
+      false,
+      true,
+      undefined,
+    ]);
+    await read(two);
+    await page.caughtUp();
+    expect([text().includes(two), text().includes("M4A 파일"), l.nameOf("F")]).toEqual([true, false, two]);
+  } finally {
+    page.unmount();
+  }
+});
