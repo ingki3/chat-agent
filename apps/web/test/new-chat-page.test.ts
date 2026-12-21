@@ -1339,3 +1339,54 @@ it("review4 masked finish retry after a list from before registration", { timeou
   expect(visible()).toEqual([false, false, false]);
   expect(afterFinish).toEqual([false, false, false]);
 });
+
+// #376 U3 review 5. Adjacent registered values are one range for the server.
+// Only synthetic values, and only boolean assertions about their presence.
+for (const order of ["joining", "pending list", "reordered reads"]) {
+  it("review5 chip, title and query cache after " + order, async () => {
+    const { KnownSecrets } = await import("../../server/src/secrets/known.js");
+    const { scrubName } = await import("../../server/src/files/store.js");
+    const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+    const registry = new KnownSecrets();
+    const left = syntheticSecret(),
+      s = syntheticSecret(),
+      right = order === "joining" ? syntheticSecret() : "";
+    const raw = left + s + right + ".m4a";
+    const row = () => ({ ...FA, name: scrubName(raw, { registry }) });
+    registry.add(left);
+    if (right) registry.add(right);
+    const before = row();
+    expect(before.name.includes(s)).toBe(true);
+    const t = await scene({
+      chat: "CA",
+      first: Promise.resolve([order === "joining" ? before : { ...FA, name: raw }]),
+    });
+    const shown = () => [
+      reviewShown("attachment", s),
+      t.chips().some((c) => c.attrs.get("title")?.includes(s)),
+      cacheOf(t).some((f) => f.name.includes(s)),
+    ];
+    expect(shown()).toEqual([true, true, true]);
+    const heldList = held<UploadedFile[]>();
+    const earlier = order === "joining" ? undefined : t.b.lists.read("CA", undefined, () => heldList.promise);
+    if (order === "reordered reads") await t.b.lists.read("CA", undefined, async () => [before]);
+    registry.add(s);
+    const after = row();
+    expect(after.name.includes(s)).toBe(false);
+    if (order === "joining") {
+      t.db.list = [after];
+      await t.qc.invalidateQueries({ queryKey: ["files", "CA"] });
+    } else {
+      if (order === "pending list") {
+        t.b.lists.saved([after]);
+        await t.tick();
+        expect(shown()).toEqual([false, false, false]);
+      }
+      heldList.resolve([order === "pending list" ? before : after]);
+      await earlier;
+    }
+    await t.tick();
+    expect(t.chips()).toHaveLength(1);
+    expect(shown()).toEqual([false, false, false]);
+  });
+}
