@@ -727,11 +727,21 @@ function blocksOf(md: string): Blocks {
   return { body, notes, all, defs };
 }
 
-/** `s` from `from` to `to` with each `\n` that `ends` has put back as that line end (`Leaf`). Linear in the span. */
-function asWritten(s: string, from: number, to: number, ends: ReadonlyMap<number, string>): string {
+/**
+ * `s` from `from` to `to` with each `\n` that `ends` has put back as that line end (`Leaf`). `nextNl`: where the next
+ * `\n` is from each position (`inlines`) — only the span's own line ends are visited (#362 review round 9: a search
+ * from the span on could read the rest of the text for every math), so linear in the span.
+ */
+function asWritten(
+  s: string,
+  from: number,
+  to: number,
+  ends: ReadonlyMap<number, string>,
+  nextNl: Int32Array,
+): string {
   let out = "";
   let k = from;
-  for (let nl = s.indexOf("\n", k); nl !== -1 && nl < to; nl = s.indexOf("\n", k)) {
+  for (let nl = nextNl[k]!; nl < to; nl = nextNl[k]!) {
     out += s.slice(k, nl) + (ends.get(nl) ?? "\n");
     k = nl + 1;
   }
@@ -1224,7 +1234,7 @@ function inlines(
       const from = source.length === other - j ? j : j + 1;
       toks.push({
         t: "atom",
-        s: lineEnds ? asWritten(s, from, from + source.length, lineEnds) : source,
+        s: lineEnds ? asWritten(s, from, from + source.length, lineEnds, nextNl) : source,
         math: true,
       });
       i = other;

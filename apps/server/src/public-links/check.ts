@@ -274,13 +274,16 @@ function forEachWww(text: string, each: (span: string, end: number, at: number) 
 /**
  * Map addresses in a text, each occurrence: the host right after `//` (`mentionedHosts`' reading (a)) or a `www.` —
  * linear. `cut` (#362 review round 8, an SVG text a meter stopped in — `HtmlSink`): the text goes on past its end on the
- * page, so only an address whose end is read counts — one whose host or path reaches the end may go on there.
+ * page, so only an address whose end is read counts — one whose host or path reaches the end may go on there. Round 9:
+ * the host's own end, not its span's (a span goes on through tabs and line ends, a host does not): a host a line end, a
+ * tab or a space ended before the cut is read whole.
  */
 function textMapLinks(text: string, cut = false): number {
   let n = 0;
   const judge = (span: string, end: number, at: number) => {
-    if (cut && end >= text.length) return;
-    const host = asHost(hostRun(span))?.toLowerCase();
+    const run = hostRun(span);
+    if (cut && end - span.length + run.length >= text.length) return;
+    const host = asHost(run)?.toLowerCase();
     if (!host) return;
     if (MAP_LINK_HOSTS.has(host) || GOOGLE_MAPS_HOST.test(host)) n++;
     else if ((GOOGLE_HOST.test(host) || host === "goo.gl") && text.startsWith("/maps", end))
