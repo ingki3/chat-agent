@@ -16,6 +16,7 @@ import {
   SVG_ROWS,
 } from "./fixtures/map-link-inputs.js";
 import { expectLinear } from "./helpers/linear.js";
+import { markdownGrowthFamilies, REVIEW_ROUND_10, SWEEP_ROUND_11 } from "./fixtures/markdown-growth.js";
 import {
   checkVersion,
   countAddresses,
@@ -621,6 +622,66 @@ describe("round 8 (#362): links among open brackets, math's own line ends, and a
   });
 });
 
+/**
+ * #362 review round 10: a picture's brackets come first — `![^x](x)` is a picture, never a footnote call; only where no
+ * picture is made (no destination, no reference) does a description `^x` of a footnote call the footnote (`!` then the
+ * call). Pinned to the renderer with the review's rows and with small documents made of the pieces around it (the
+ * renderer only ever reads small documents here).
+ */
+describe("round 10 (#362): a picture or a footnote call, as the renderer decides", () => {
+  const md = (content: string) => ({
+    check: checkVersion({ version: 1, title: "t", kind: "markdown", content }).mapLinks ?? 0,
+    page: countMapLinks(markdownHtml(content), "html"),
+  });
+  const NOTE = `[^x]: [지도](${G})`;
+
+  it("the review's rows: a picture with a destination calls no footnote; without one the footnote is called", () => {
+    expect(md(`![^x](x)\n\n${NOTE}`)).toEqual({ check: 0, page: 0 });
+    expect(md(`![^x]\n\n${NOTE}`)).toEqual({ check: 1, page: 1 });
+    expect(md(`![^x](x) [^x]\n\n${NOTE}`)).toEqual({ check: 1, page: 1 });
+    // A reference picture: a picture too.
+    expect(md(`![^x][r]\n\n[r]: x\n\n${NOTE}`)).toEqual({ check: 0, page: 0 });
+    // The picture's own address a map: one link either way.
+    expect(md(`![^x](${G})\n\n${NOTE}`)).toEqual({ check: 1, page: 1 });
+  });
+
+  /** Small documents: brackets, descriptions, ends and definitions in every order (seeded). */
+  const documents = (count: number, seed: number) => {
+    const next = random(seed);
+    const pick = <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)]!;
+    const OPEN = ["![", "[", "! [", "!["];
+    // (Not ` ^x ` — white space around a called footnote's label: the renderer itself throws on it.)
+    const LABEL = ["^x", "^x", "^y", "^X", "^x_y", "^`x`", "x", "^x *a*", "^"];
+    const CLOSE = ["]", "](x)", `](${G})`, "][r]", "][]", "][^x]", "]()", "] (x)", "]\n(x)", "]]"];
+    const INLINE = ["", " ", "a ", "*", "\\", "[^x]", "!"];
+    const DEFS = [
+      NOTE,
+      `[^y]: [가](${G}/y)`,
+      `[^x_y]: ${G}/z`,
+      `[^\`x\`]: [나](${G}/c)`,
+      `[r]: ${G}/r`,
+      "[r]: x",
+      `[x]: ${G}/x`,
+    ];
+    const out: string[] = [];
+    for (let d = 0; d < count; d++) {
+      let doc = "";
+      for (let k = 1 + Math.floor(next() * 3); k > 0; k--)
+        doc += pick(INLINE) + pick(OPEN) + pick(LABEL) + pick(CLOSE);
+      for (let k = Math.floor(next() * 3); k > 0; k--) doc += `\n\n${pick(DEFS)}`;
+      out.push(doc);
+    }
+    return out;
+  };
+
+  it("2,000 small documents of pictures, links, footnote calls and definitions: the renderer's count", () => {
+    const differ = documents(2000, 395)
+      .map((content) => ({ content, ...md(content) }))
+      .filter((r) => r.check !== r.page);
+    expect(differ).toEqual([]);
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
@@ -710,6 +771,10 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
   // #362 U5: an SVG's own — nested elements and their text, entities used again and again in a text and in an
   // attribute (the meter), parameter entities in a value, many namespace defaults on many elements.
   const own: Partial<Record<"markdown" | "html" | "svg" | "text", typeof families>> = {
+    // #362 review round 10: the review's six inputs (nested list marks, blank lines and a deep indent after them, a
+    // heading's long spaces, short lines, long spaces before a line end) — `fixtures/markdown-growth.ts`.
+    // The round 11 sweep: a bare address's domain tried from each `_` of a long one.
+    markdown: { ...REVIEW_ROUND_10, ...SWEEP_ROUND_11 },
     svg: {
       nestedElements: (size) => `<svg xmlns="http://www.w3.org/2000/svg">${fill("<g>x", size)}`,
       entityText: (size) =>
@@ -718,6 +783,10 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         `<!DOCTYPE svg [<!ENTITY f "${G}/${"x".repeat(size / 2)}">]><svg xmlns="http://www.w3.org/2000/svg">${fill('<a href="&f;"/>', size / 2)}</svg>`,
       parameterValues: (size) =>
         `<!DOCTYPE svg [<!ENTITY % p "${"x".repeat(size / 2)}"><!ENTITY f "${fill("%p;", size / 2)}">]><svg xmlns="http://www.w3.org/2000/svg"><text>&f;</text></svg>`,
+      // #362 round 11 (a sweep of every loop of the readers): defaults with long names applied to many elements — each
+      // name's prefix and namespace prefix taken once, not again for every element.
+      longDefaultNames: (size) =>
+        `<!DOCTYPE svg [<!ATTLIST g xmlns:${"p".repeat(16_000)} CDATA 'u' ${"p".repeat(16_000)}:y CDATA 'v'>]><svg xmlns="http://www.w3.org/2000/svg">${fill("<g/>", size - 32_200)}</svg>`,
       namespaceDefaults: (size) =>
         `<!DOCTYPE svg [<!ATTLIST a ${Array.from({ length: size / 64 }, (_, i) => `xmlns:p${i} CDATA 'u' p${i}:y CDATA 'v'`).join(" ")}>]><svg xmlns="http://www.w3.org/2000/svg">${fill("<a/>", size / 2)}</svg>`,
     },
@@ -735,20 +804,56 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         );
     });
 
-  // #362 review round 8: its input at the largest version (512 KiB) — 4,035 ms before.
-  it("markdown: links among open brackets at 512 KiB within 1,500 ms", { timeout: 20_000 }, () => {
-    for (const name of ["openBracketsThenLinks", "openBracketsBetweenLinks", "crMaths", "crMathsWithEnds"]) {
-      const content = families[name]!(512 * KB);
-      expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);
-      let best = Infinity;
-      for (let k = 0; k < 3 && best >= 1500; k++) {
-        const t = performance.now();
-        checkVersion({ version: 1, title: "t", kind: "markdown", content });
-        best = Math.min(best, performance.now() - t);
+  // #362 review round 8: its input at the largest version (512 KiB) — 4,035 ms before. Round 10: the review's six
+  // (1,707·1,668·715·7,074·9,812·3,157 ms before).
+  it(
+    "markdown: links among open brackets and the review's round 10 inputs at 512 KiB within 1,500 ms",
+    { timeout: 60_000 },
+    () => {
+      const large: Record<string, (size: number) => string> = {
+        ...families,
+        ...REVIEW_ROUND_10,
+        ...SWEEP_ROUND_11,
+      };
+      for (const name of [
+        "openBracketsThenLinks",
+        "openBracketsBetweenLinks",
+        "crMaths",
+        "crMathsWithEnds",
+        ...Object.keys(REVIEW_ROUND_10),
+        ...Object.keys(SWEEP_ROUND_11),
+      ]) {
+        const content = large[name]!(512 * KB);
+        expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);
+        let best = Infinity;
+        for (let k = 0; k < 3 && best >= 1500; k++) {
+          const t = performance.now();
+          checkVersion({ version: 1, title: "t", kind: "markdown", content });
+          best = Math.min(best, performance.now() - t);
+        }
+        expect(best, name).toBeLessThan(1500);
       }
-      expect(best, name).toBeLessThan(1500);
-    }
-  });
+    },
+  );
+
+  // #362 review round 10: every mark of a block and of an inline construct, repeated, nested, spaced and broken in
+  // every way the generator knows (`fixtures/markdown-growth.ts`) — not only the inputs a review found. Over 20 s in all
+  // (T6): CI's tagged shard.
+  it(
+    "markdown: every generated family (block and inline marks, repeated, nested, spaced, broken) grows in proportion to the size",
+    { tags: ["slow"], timeout: 900_000 },
+    () => {
+      for (const [name, make] of Object.entries(markdownGrowthFamilies()))
+        expectLinear(
+          make,
+          (content) => checkVersion({ version: 1, title: "t", kind: "markdown", content }),
+          32 * KB,
+          256 * KB,
+          `markdown ${name}`,
+          1500,
+        );
+    },
+  );
 
   // #362 U5: an SVG's own families at the largest version (512 KiB, UTF-8 bytes) — each within its meter.
   it("svg: its own families at 512 KiB within 1,500 ms", { timeout: 20_000 }, () => {
