@@ -550,6 +550,14 @@ describe("round 8 (#362): links among open brackets, math's own line ends, and a
     expect(r.page).toBeGreaterThan(0);
   });
 
+  it("a link inside a link's text: the outer brackets are no link — its address is text, counted where it is", () => {
+    // As a link, the outer one would be 1 (its text its own address); as the renderer has it: two texts, 2.
+    expect(md(`[${G} [b](y)](${G})`)).toEqual({ check: 2, page: 2 });
+    expect(md(`${"[".repeat(300)}${G} [b](y)](${G})`)).toEqual({ check: 2, page: 2 });
+    // A picture's brackets stay active: the outer one is a picture link.
+    expect(md(`![${G} [b](y)](${G})`).check).toBe(md(`![${G} [b](y)](${G})`).page);
+  });
+
   // A lone CR is a line end to the renderer's blocks, but to KaTeX only white space: a `%` comment runs past it.
   it("the review's inputs: a comment before a lone CR", () => {
     expect(md(`$x % comment\r\\text{${G}}$`)).toEqual({ check: 0, page: 0 });
