@@ -23,6 +23,31 @@ export type PageSink = {
 
 const PUNCT_ASCII = /^[!-/:-@[-`{-~]$/;
 const isBlank = (s: string) => /^[ \t]*$/.test(s);
+
+/**
+ * #362 review round 11: micromark's character classes (`micromark-util-character`) — every grammar here classifies a
+ * character as the renderer does, on one UTF-16 code unit (`charCodeAt`; NaN past the end, micromark's `null`), never
+ * with JavaScript's `\s` or `\S` (which hold U+00A0, U+3000, U+2028 and U+000C and leave U+007F out). Its line endings
+ * are `\n` and `\r` here (each line's own is kept apart, a paragraph's text joins its lines with `\n`), its tabs columns
+ * of spaces (`blocksOf`). `unicodeWhitespace` and `unicodePunctuation` are micromark's own tests on the code unit.
+ */
+const markdownSpace = (c: number) => c === 9 || c === 32;
+const markdownLineEnding = (c: number) => c === 10 || c === 13;
+const markdownLineEndingOrSpace = (c: number) => markdownSpace(c) || markdownLineEnding(c);
+const asciiControl = (c: number) => c < 32 || c === 127;
+const unicodeWhitespace = (c: number) => c === c && /\s/.test(String.fromCharCode(c));
+const unicodePunctuation = (c: number) => c === c && /\p{P}|\p{S}/u.test(String.fromCharCode(c));
+/** `s` without the Markdown spaces at its start (`trimSpace`: at both ends) — micromark trims no other white space. */
+const trimSpaceStart = (s: string) => {
+  let a = 0;
+  while (a < s.length && markdownSpace(s.charCodeAt(a))) a++;
+  return s.slice(a);
+};
+const trimSpace = (s: string) => {
+  let b = s.length;
+  while (b > 0 && markdownSpace(s.charCodeAt(b - 1))) b--;
+  return trimSpaceStart(s.slice(0, b));
+};
 /**
  * The spaces at `from`, counted up to `cap` — every reader asks only whether there are so many (an item's indent, a
  * code block's four, a fence's own): a long run is not read again for each container or mark it is tried for.
@@ -35,14 +60,15 @@ const spacesAt = (s: string, from: number, cap: number) => {
 };
 const isAsciiAlpha = (c: string | undefined) => !!c && /^[A-Za-z]$/.test(c);
 const isAsciiAlnum = (c: string | undefined) => !!c && /^[A-Za-z0-9]$/.test(c);
-const isWhitespace = (c: string | undefined) => c === undefined || /\s/.test(c);
-const isPunctuation = (c: string | undefined) => !!c && /^[\p{P}\p{S}]$/u.test(c);
+/** micromark's white space of a character's group (`classifyCharacter`): the end, or Unicode white space. */
+const isWhitespace = (c: string | undefined) => c === undefined || unicodeWhitespace(c.charCodeAt(0));
+const isPunctuation = (c: string | undefined) => !!c && unicodePunctuation(c.charCodeAt(0));
 
-/** Whether a text holds white space or an ASCII control character (an autolink holds none). */
+/** Whether a text holds a space or an ASCII control character (an autolink holds none: U+00A0 it may — micromark). */
 const hasSpaceOrControl = (t: string) => {
   for (let k = 0; k < t.length; k++) {
     const code = t.charCodeAt(k);
-    if (code <= 32 || code === 127 || /\s/.test(t[k]!)) return true;
+    if (code === 32 || asciiControl(code)) return true;
   }
   return false;
 };
@@ -210,9 +236,10 @@ type Container =
 type Leaf =
   | { kind: "paragraph"; lines: string[]; indents: number[]; ends: string[] }
   | { kind: "table"; cells: number }
-  | { kind: "fence"; close: RegExp; indent: number; lang: string; lines: string[] }
-  | { kind: "math"; close: RegExp; indent: number; lines: string[]; ends: string[] }
-  | { kind: "html"; end: RegExp | undefined; lines: string[] }
+  | { kind: "fence"; open: Fence; lang: string; lines: string[] }
+  | { kind: "math"; open: Fence; lines: string[]; ends: string[] }
+  /** `html`: its kind (1–7, `htmlStart`) — kinds 1–5 end on a line (`htmlEnds`), 6 and 7 at a blank line. */
+  | { kind: "html"; html: number; lines: string[] }
   | { kind: "code"; lines: string[] };
 
 /** What the page shows of one block: inline content, a text as it is, or a visual block's markup. */
@@ -246,10 +273,12 @@ function cellsOf(row: string): string[] {
     } else cur += c;
   }
   out.push(cur);
-  const t = row.trim();
-  if (t.startsWith("|")) out.shift();
-  if (out.length > 1 && /\|[ \t]*$/.test(row) && !/\\\|[ \t]*$/.test(row) && !out.at(-1)!.trim()) out.pop();
-  return out.map((c) => c.trim());
+  // Round 11: Markdown spaces only around a row and its cells (U+3000 before a pipe is a cell's).
+  if (trimSpaceStart(row).startsWith("|")) out.shift();
+  let e = row.length;
+  while (e > 0 && markdownSpace(row.charCodeAt(e - 1))) e--;
+  if (out.length > 1 && row[e - 1] === "|" && row[e - 2] !== "\\" && !trimSpace(out.at(-1)!)) out.pop();
+  return out.map(trimSpace);
 }
 
 /** A table's header row as micromark counts it (its `size`), or -1 when it cannot head a table. */
@@ -326,7 +355,7 @@ function atxText(line: string): string {
   while (h > open && line[h - 1] === "#") h--;
   // A closing sequence: right after the opening one, or after a space or tab.
   if (h < end && (h === open || line[h - 1] === " " || line[h - 1] === "\t")) end = h;
-  return line.slice(open, end).trim();
+  return trimSpace(line.slice(open, end));
 }
 const BREAK_MARKS = "-*_";
 /**
@@ -372,70 +401,304 @@ class LineFacts {
   }
 }
 const SETEXT = /^ {0,3}(?:=+|-+)[ \t]*$/;
-const FENCE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
-const MATH_FENCE = /^( {0,3})(\${2,})(.*)$/;
+/**
+ * An opening fence: up to 3 spaces, `least` or more of one of `marks`, the rest of the line (its info). #362 review
+ * round 11: read once from the left — a pattern's `(.*)$` failed at U+2028 (no `.` for it) and gave the run back one
+ * mark at a time, each time reading the rest again; micromark's info holds any character but its line end.
+ */
+type Fence = { indent: number; mark: string; size: number; rest: string };
+function openingFence(line: string, marks: string, least: number): Fence | null {
+  const indent = spacesAt(line, 0, 4);
+  const mark = line[indent];
+  if (indent > 3 || mark === undefined || !marks.includes(mark)) return null;
+  let k = indent;
+  while (line[k] === mark) k++;
+  return k - indent < least ? null : { indent, mark, size: k - indent, rest: line.slice(k) };
+}
 /** A line that opens fenced code (a backtick fence's info has no backtick), and its fence. */
 const fenceOf = (line: string) => {
-  const f = FENCE.exec(line);
-  return f && !(f[2]![0] === "`" && f[3]!.includes("`")) ? f : null;
+  const f = openingFence(line, "`~", 3);
+  return f && !(f.mark === "`" && f.rest.includes("`")) ? f : null;
 };
 /** A line that opens a math block (its meta has no `$`), and its fence. */
 const mathOf = (line: string) => {
-  const m = MATH_FENCE.exec(line);
-  return m && !m[3]!.includes("$") ? m : null;
+  const m = openingFence(line, "$", 2);
+  return m && !m.rest.includes("$") ? m : null;
 };
+/** Whether `line` closes the fence `f`: up to 3 spaces, as many of its marks or more, then Markdown spaces only. */
+function closesFence(line: string, f: Fence): boolean {
+  const indent = spacesAt(line, 0, 4);
+  if (indent > 3) return false;
+  let k = indent;
+  while (line[k] === f.mark) k++;
+  if (k - indent < f.size) return false;
+  while (k < line.length && markdownSpace(line.charCodeAt(k))) k++;
+  return k === line.length;
+}
 const QUOTE = /^ {0,3}>/;
 const LIST = /^( {0,3})([-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
-/** A footnote definition's start (GFM): `[^label]:`, the label without white space or `[`. */
-const NOTE = /^ {0,3}\[\^((?:[^\s[\]\\]|\\[[\\\]]|\\(?![[\\\]]))+)\]:[ \t]*/;
+/**
+ * A footnote's label from `k` (after its `[^`) as micromark's GFM footnotes read one, a definition's and a call's alike:
+ * up to its `]`, no `[`, no Markdown space or line end (#362 review round 11: U+00A0 and U+3000 are a label's own),
+ * at most 999 code units, a backslash taking a bracket or a backslash after it. Where its `]` is, or -1.
+ */
+function footnoteLabelEnd(s: string, k: number): number {
+  const from = k;
+  for (;;) {
+    const c = s.charCodeAt(k);
+    if (k - from > 999 || c !== c || c === 91 || markdownLineEndingOrSpace(c)) return -1;
+    if (c === 93) return k === from ? -1 : k;
+    k += c === 92 && (s[k + 1] === "[" || s[k + 1] === "\\" || s[k + 1] === "]") ? 2 : 1;
+  }
+}
+/** A footnote definition's start (GFM): `[^label]:` and the spaces after it — its label and its length. */
+function noteStart(line: string): { label: string; length: number } | null {
+  const indent = spacesAt(line, 0, 4);
+  if (indent > 3 || line[indent] !== "[" || line[indent + 1] !== "^") return null;
+  const end = footnoteLabelEnd(line, indent + 2);
+  if (end < 0 || line[end + 1] !== ":") return null;
+  let k = end + 2;
+  while (k < line.length && markdownSpace(line.charCodeAt(k))) k++;
+  return { label: normalize(line.slice(indent + 2, end)), length: k };
+}
 const HTML_TAGS =
   "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|" +
   "fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|" +
   "main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|" +
   "title|tr|track|ul";
-/** Where an HTML block of kinds 1–5 ends: the line holding its closing text (kinds 6 and 7: a blank line). */
-function htmlBlockEnd(line: string): RegExp | undefined {
-  const t = line.trimStart().toLowerCase();
-  const raw = /^<(script|pre|style|textarea)(?:[ \t>]|$)/.exec(t);
-  if (raw) return new RegExp(`</${raw[1]}>`, "i");
-  if (t.startsWith("<!--")) return /-->/;
-  if (t.startsWith("<?")) return /\?>/;
-  if (t.startsWith("<![cdata[")) return /\]\]>/;
-  if (/^<![a-z]/.test(t)) return />/;
-  return undefined;
+const HTML_BLOCK_NAMES = new Set(HTML_TAGS.split("|"));
+const HTML_RAW_NAMES = ["pre", "script", "style", "textarea"];
+const ATTRIBUTE_NAME = /^[A-Za-z0-9_.:-]$/;
+/**
+ * Where `line` starts an HTML block, its kind (1–7) and where its opening ends (`at`) — micromark's `htmlFlow` read from
+ * the left once (#362 review round 11: its own states, no pattern over the attributes — a value ends at a space or a
+ * tab, not at U+00A0; an unquoted value ends at `/`; a closing tag has no attribute; a block tag's `/` needs its `>`).
+ */
+function htmlStart(line: string): { kind: number; at: number } {
+  const none = { kind: 0, at: 0 };
+  let k = spacesAt(line, 0, 4);
+  if (k > 3 || line[k] !== "<") return none;
+  k++;
+  if (line[k] === "!") {
+    if (line[k + 1] === "-") return line[k + 2] === "-" ? { kind: 2, at: k + 3 } : none;
+    if (line.startsWith("[CDATA[", k + 1)) return { kind: 5, at: k + 8 };
+    return isAsciiAlpha(line[k + 1]) ? { kind: 4, at: k + 2 } : none;
+  }
+  if (line[k] === "?") return { kind: 3, at: k + 1 };
+  const closing = line[k] === "/";
+  if (closing) k++;
+  if (!isAsciiAlpha(line[k])) return none;
+  const from = k;
+  while (isAsciiAlnum(line[k]) || line[k] === "-") k++;
+  const c = line.charCodeAt(k);
+  if (!(c !== c || c === 47 || c === 62 || markdownLineEndingOrSpace(c))) return none;
+  const name = line.slice(from, k).toLowerCase();
+  if (c !== 47 && !closing && HTML_RAW_NAMES.includes(name)) return { kind: 1, at: k };
+  if (HTML_BLOCK_NAMES.has(name)) return c === 47 && line[k + 1] !== ">" ? none : { kind: 6, at: k };
+  return completeTag(line, k, closing) ? { kind: 7, at: line.length } : none;
 }
-const HTML_START = new RegExp(
-  `^ {0,3}(?:<(?:script|pre|style|textarea)(?:[ \\t>]|$)|<!--|<\\?|<![A-Za-z]|<!\\[CDATA\\[|</?(?:${HTML_TAGS})(?:[ \\t/>]|$))`,
-  "i",
-);
-const HTML_START_7 =
-  /^ {0,3}<\/?[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>[ \t]*$/;
-/** A reference definition at the start of a paragraph's text (the destination may be on the next line). */
-const DEFINITION =
-  /^ {0,3}\[((?:[^\\[\]]|\\.){1,999})\]:[ \t]*\n?[ \t]*(?:<((?:[^<>\n\\]|\\.)*)>|([^\s<]\S*))(?:(?:[ \t]*\n[ \t]*|[ \t]+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\)))?[ \t]*(?:\n|$)/;
+/** A complete tag's rest from `k` (after its name), alone on its line (an HTML block of kind 7) — micromark's states. */
+function completeTag(line: string, k: number, closing: boolean): boolean {
+  const n = line.length;
+  const spaces = () => {
+    while (k < n && markdownSpace(line.charCodeAt(k))) k++;
+  };
+  /** At the tag's end: `>`, then Markdown spaces to the line's end. */
+  const end = () => {
+    if (line[k] !== ">") return false;
+    k++;
+    spaces();
+    return k === n;
+  };
+  if (closing) {
+    spaces();
+    return end();
+  }
+  for (;;) {
+    // Before an attribute's name: spaces, then `/` (the end), a name, or the end.
+    spaces();
+    const c = line[k];
+    if (c === "/") {
+      k++;
+      return end();
+    }
+    if (!(c === ":" || c === "_" || isAsciiAlpha(c))) return end();
+    k++;
+    while (k < n && ATTRIBUTE_NAME.test(line[k]!)) k++;
+    // After its name: spaces, then its value after `=` — none, and it is the next name's place again.
+    spaces();
+    while (line[k] === "=") {
+      k++;
+      spaces();
+      const q = line[k];
+      if (q === undefined || "<=>`".includes(q)) return false;
+      if (q === '"' || q === "'") {
+        const close = line.indexOf(q, k + 1);
+        if (close < 0) return false;
+        k = close + 1;
+        const after = line[k];
+        if (!(after === "/" || after === ">" || (after !== undefined && markdownSpace(after.charCodeAt(0)))))
+          return false;
+        break;
+      }
+      // Unquoted: to a quote, `/`, `<`, `=`, `>`, a backtick or a space — then as after a name (another `=` too).
+      while (k < n && !`"'/<=>\``.includes(line[k]!) && !markdownSpace(line.charCodeAt(k))) k++;
+      spaces();
+    }
+  }
+}
+/** Whether `line` starts an HTML block that interrupts a paragraph (kinds 1–6). */
+const interruptingHtml = (line: string) => {
+  const kind = htmlStart(line).kind;
+  return kind >= 1 && kind <= 6;
+};
+/**
+ * Whether an HTML block of kind 1–5 ends on `line` from `k` — micromark's continuation states, one pass (`decl`: right
+ * after a comment's, an instruction's or a declaration's opening, where a `>` ends it at once — `<!-->`, `<?>`). Kind 1
+ * ends at the end tag of any of the raw names.
+ */
+function htmlEnds(line: string, kind: number, k: number, decl: boolean): boolean {
+  const GO = 0;
+  const DASH = 1;
+  const DECL = 2;
+  const LT = 3;
+  const END_TAG = 4;
+  const BRACKET = 5;
+  let state = decl ? DECL : GO;
+  let name = "";
+  while (k < line.length) {
+    const c = line[k]!;
+    // Each state either takes `c` or hands it to GO (`continue` without a step): each character read at most twice.
+    if (state === DECL) {
+      if (c === ">") return true;
+      if (c === "-" && kind === 2) {
+        k++;
+        continue;
+      }
+    } else if (state === DASH && c === "-") {
+      state = DECL;
+      k++;
+      continue;
+    } else if (state === LT && c === "/") {
+      state = END_TAG;
+      name = "";
+      k++;
+      continue;
+    } else if (state === END_TAG) {
+      if (c === ">" && HTML_RAW_NAMES.includes(name.toLowerCase())) return true;
+      if (isAsciiAlpha(c) && name.length < 8) {
+        name += c;
+        k++;
+        continue;
+      }
+    } else if (state === BRACKET && c === "]") {
+      state = DECL;
+      k++;
+      continue;
+    }
+    if (state !== GO) {
+      state = GO;
+      continue;
+    }
+    k++;
+    if (c === "-" && kind === 2) state = DASH;
+    else if (c === "<" && kind === 1) state = LT;
+    else if (c === ">" && kind === 4) return true;
+    else if (c === "?" && kind === 3) state = DECL;
+    else if (c === "]" && kind === 5) state = BRACKET;
+  }
+  return false;
+}
+/**
+ * A reference definition at `from` in a paragraph's text (its lines joined with `\n`), read as micromark reads one — from
+ * the left, each character once (#362 review round 11: a pattern's `[ \t]*\n?[ \t]*` split one run of spaces in every
+ * way before a destination that was not there; its `\S*` let ASCII controls in and kept U+00A0 out). Up to 3 spaces; a
+ * label (no unescaped bracket, at most 999 code units besides its line ends, something besides spaces and line ends);
+ * `:`; spaces and line ends; a destination — `<…>` within its line, or raw: no space or ASCII control, its parentheses
+ * balanced at any depth (the inline link's limit of 32 is that link's own); a title after spaces or a line end, else
+ * none; Markdown spaces, then the line's end. Its label, its destination as written and where it ends (after that line
+ * end), or undefined.
+ */
+function definitionAt(t: string, from: number): { label: string; dest: string; end: number } | undefined {
+  const n = t.length;
+  let k = from + spacesAt(t, from, 4);
+  if (k - from > 3 || t[k] !== "[") return undefined;
+  const open = k + 1;
+  let size = 0;
+  let seen = false;
+  for (k = open; ;) {
+    const c = t.charCodeAt(k);
+    if (size > 999 || c !== c || c === 91) return undefined;
+    if (c === 93) break;
+    if (markdownLineEnding(c)) {
+      k++;
+      continue;
+    }
+    if (!markdownSpace(c)) seen = true;
+    const escaped = c === 92 && (t[k + 1] === "[" || t[k + 1] === "\\" || t[k + 1] === "]");
+    k += escaped ? 2 : 1;
+    size += escaped ? 2 : 1;
+  }
+  if (!seen || t[k + 1] !== ":") return undefined;
+  const label = t.slice(open, k);
+  k += 2;
+  while (k < n && markdownLineEndingOrSpace(t.charCodeAt(k))) k++;
+  let dest: string;
+  if (t[k] === "<") {
+    const start = k + 1;
+    for (k = start; ; k++) {
+      const c = t.charCodeAt(k);
+      if (c !== c || c === 60 || markdownLineEnding(c)) return undefined;
+      if (c === 62) break;
+      if (c === 92 && (t[k + 1] === "<" || t[k + 1] === ">" || t[k + 1] === "\\")) k++;
+    }
+    dest = t.slice(start, k);
+    k++;
+  } else {
+    const start = k;
+    let balance = 0;
+    for (;;) {
+      const c = t.charCodeAt(k);
+      if (!balance && (c !== c || c === 41 || markdownLineEndingOrSpace(c))) break;
+      if (c === 40) balance++;
+      else if (c === 41) balance--;
+      else if (c !== c || c === 32 || asciiControl(c)) return undefined;
+      else if (c === 92 && (t[k + 1] === "(" || t[k + 1] === ")" || t[k + 1] === "\\")) k++;
+      k++;
+    }
+    if (k === start) return undefined;
+    dest = t.slice(start, k);
+  }
+  /** Markdown spaces from `j`, then the line's end (or the text's): where the definition ends, or -1. */
+  const lineEnd = (j: number) => {
+    while (j < n && markdownSpace(t.charCodeAt(j))) j++;
+    return j >= n ? n : markdownLineEnding(t.charCodeAt(j)) ? j + 1 : -1;
+  };
+  // A title: after spaces or a line end — and only then the line's end. One that fails is none (the definition ends
+  // after its destination, the title's line is the paragraph's): definitions after it are not read, so no title is
+  // read twice.
+  let j = k;
+  while (j < n && markdownLineEndingOrSpace(t.charCodeAt(j))) j++;
+  const close = j > k ? ({ '"': '"', "'": "'", "(": ")" } as Record<string, string>)[t[j]!] : undefined;
+  if (close) {
+    let m = j + 1;
+    while (m < n && t[m] !== close) m += t[m] === "\\" && (t[m + 1] === close || t[m + 1] === "\\") ? 2 : 1;
+    const end = m < n ? lineEnd(m + 1) : -1;
+    if (end >= 0) return { label, dest, end };
+  }
+  const end = lineEnd(k);
+  return end >= 0 ? { label, dest, end } : undefined;
+}
 
 /** A paragraph's reference definitions taken into `defs` (the first of a label kept); what is left of it. */
 function definitionsOf(text: string, defs: Map<string, string>): string {
-  let rest = text;
-  for (;;) {
-    const m = DEFINITION.exec(rest);
-    if (!m || !m[1]!.trim()) return rest;
-    // A raw destination's parentheses must balance.
-    if (m[3] !== undefined && !balanced(m[3])) return rest;
-    const label = normalize(m[1]!);
-    if (!defs.has(label)) defs.set(label, unescape(m[2] ?? m[3]!));
-    rest = rest.slice(m[0].length);
+  let at = 0;
+  for (let d = definitionAt(text, 0); d; d = definitionAt(text, at)) {
+    const label = normalize(d.label);
+    if (!defs.has(label)) defs.set(label, unescape(d.dest));
+    at = d.end;
   }
-}
-function balanced(s: string): boolean {
-  let depth = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === "\\") i++;
-    else if (s[i] === "(") {
-      if (++depth > 32) return false;
-    } else if (s[i] === ")" && --depth < 0) return false;
-  }
-  return depth === 0;
+  return text.slice(at);
 }
 
 type Blocks = {
@@ -535,7 +798,8 @@ function blocksOf(md: string): Blocks {
     if (l.kind === "paragraph") {
       const text = l.lines.join("\n");
       const rest = definitionsOf(text, defs);
-      if (rest.trim()) {
+      // Round 11: content is anything but Markdown spaces and line ends (a line of U+00A0 is a paragraph's).
+      if (/[^ \t\n]/.test(rest)) {
         // Where a line end of `rest` was not `\n` (its definitions taken from the start).
         const from = text.length - rest.length;
         const other = new Map<number, string>();
@@ -609,16 +873,17 @@ function blocksOf(md: string): Blocks {
       matched < stack.length &&
       leaf?.kind === "paragraph" &&
       !facts.blankFrom(r) &&
-      ![QUOTE, LIST, ATX, HTML_START].some((re) => re.test(rest)) &&
+      ![QUOTE, LIST, ATX].some((re) => re.test(rest)) &&
+      !interruptingHtml(rest) &&
       !facts.breakFrom(r) &&
       // A fence of code or math interrupts the paragraph (#362 round 5: math too); a line that only looks like one
       // goes on in it.
       !fenceOf(rest) &&
       !mathOf(rest) &&
-      !NOTE.test(rest)
+      !noteStart(rest)
     ) {
       leaf.indents.push(spacesAt(rest, 0, 4));
-      leaf.lines.push(rest.trimStart());
+      leaf.lines.push(trimSpaceStart(rest));
       leaf.ends.push(end);
       blank = false;
       continue;
@@ -651,12 +916,12 @@ function blocksOf(md: string): Blocks {
           rest = line.slice(r);
           continue;
         }
-        const n = NOTE.exec(rest);
-        if (n && n[1]!.length <= 999) {
+        const n = noteStart(rest);
+        if (n) {
           closeLeaf();
           // Its blocks are the footnote's if it is the first definition of its label to end (an inner one first).
-          push({ kind: "note", label: normalize(n[1]!), items: [] });
-          r += n[0].length;
+          push({ kind: "note", label: n.label, items: [] });
+          r += n.length;
           rest = line.slice(r);
           continue;
         }
@@ -710,29 +975,29 @@ function blocksOf(md: string): Blocks {
     if (leaf && leaf.kind !== "fence" && leaf.kind !== "math" && leafDepth !== depth) closeLeaf();
     if (leaf?.kind === "fence") {
       const f = leaf;
-      if (f.close.test(rest)) {
+      if (closesFence(rest, f.open)) {
         leaf = undefined;
         emitFence(f, true);
-      } else f.lines.push(rest.slice(spacesAt(rest, 0, f.indent)));
+      } else f.lines.push(rest.slice(spacesAt(rest, 0, f.open.indent)));
       continue;
     }
     if (leaf?.kind === "math") {
       const m = leaf;
-      if (m.close.test(rest)) {
+      if (closesFence(rest, m.open)) {
         leaf = undefined;
         emit({ kind: "lines", lines: m.lines, slurp, math: true, ends: m.ends });
       } else {
-        m.lines.push(rest.slice(spacesAt(rest, 0, m.indent)));
+        m.lines.push(rest.slice(spacesAt(rest, 0, m.open.indent)));
         m.ends.push(end);
       }
       continue;
     }
     if (leaf?.kind === "html") {
       const h = leaf;
-      if (h.end ? false : facts.blankFrom(r)) closeLeaf();
+      if (h.html >= 6 && facts.blankFrom(r)) closeLeaf();
       else {
         h.lines.push(rest);
-        if (h.end?.test(rest)) closeLeaf();
+        if (h.html <= 5 && htmlEnds(rest, h.html, 0, false)) closeLeaf();
       }
       continue;
     }
@@ -752,27 +1017,15 @@ function blocksOf(md: string): Blocks {
     const fence = fenceOf(rest);
     if (fence) {
       closeLeaf();
-      const info = unescape(fence[3]!.trim()).split(/[ \t]/)[0] ?? "";
-      // Its closing line's pattern made once (round 10: not again for each line inside it).
-      open({
-        kind: "fence",
-        close: new RegExp(`^ {0,3}${fence[2]![0] === "`" ? "`" : "~"}{${fence[2]!.length},}[ \\t]*$`),
-        indent: fence[1]!.length,
-        lang: info,
-        lines: [],
-      });
+      // Its info: up to a Markdown space, then read (micromark's order: split, then its escapes and references).
+      const info = unescape(trimSpace(fence.rest).split(/[ \t]/)[0] ?? "");
+      open({ kind: "fence", open: fence, lang: info, lines: [] });
       continue;
     }
     const math = mathOf(rest);
     if (math) {
       closeLeaf();
-      open({
-        kind: "math",
-        close: new RegExp(`^ {0,3}\\\${${math[2]!.length},}[ \\t]*$`),
-        indent: math[1]!.length,
-        lines: [],
-        ends: [],
-      });
+      open({ kind: "math", open: math, lines: [], ends: [] });
       continue;
     }
     if (ATX.test(rest)) {
@@ -780,8 +1033,14 @@ function blocksOf(md: string): Blocks {
       emit({ kind: "inline", text: atxText(rest) });
       continue;
     }
-    if (leaf?.kind === "paragraph" && SETEXT.test(rest)) {
-      // A heading: the paragraph's text is its content (its definitions taken first).
+    // A heading: the paragraph's text is its content (its definitions taken first) — only when it has some besides its
+    // definitions (round 11's random documents: after definitions alone `---` is a break, `===` the paragraph's text).
+    // At most twice for a paragraph: one with content closes here, `===` gives one without content some.
+    if (
+      leaf?.kind === "paragraph" &&
+      SETEXT.test(rest) &&
+      /[^ \t\n]/.test(definitionsOf(leaf.lines.join("\n"), new Map()))
+    ) {
       closeLeaf(true);
       continue;
     }
@@ -789,12 +1048,13 @@ function blocksOf(md: string): Blocks {
       closeLeaf();
       continue;
     }
-    if (HTML_START.test(rest) || (leaf?.kind !== "paragraph" && HTML_START_7.test(rest))) {
+    const html = htmlStart(rest);
+    // Kind 7 does not interrupt a paragraph.
+    if (html.kind && (html.kind < 7 || leaf?.kind !== "paragraph")) {
       closeLeaf();
-      const end = htmlBlockEnd(rest);
-      open({ kind: "html", end, lines: [rest] });
-      // A block of kinds 1–5 may end on its first line.
-      if (end?.test(rest.replace(/^ *<!--/, "").replace(/^ *<\?/, ""))) closeLeaf();
+      open({ kind: "html", html: html.kind, lines: [rest] });
+      // A block of kinds 1–5 may end on its first line (after its opening: `<!-->` and `<?>` end at once).
+      if (html.kind <= 5 && htmlEnds(rest, html.kind, html.at, html.kind >= 2 && html.kind <= 4)) closeLeaf();
       continue;
     }
     if (leaf?.kind === "table") {
@@ -814,7 +1074,7 @@ function blocksOf(md: string): Blocks {
         continue;
       }
       leaf.indents.push(spacesAt(rest, 0, 4));
-      leaf.lines.push(rest.trimStart());
+      leaf.lines.push(trimSpaceStart(rest));
       leaf.ends.push(end);
       continue;
     }
@@ -1178,7 +1438,7 @@ function inlines(
         first !== undefined &&
         !isWhitespace(first) &&
         !isPunctuation(first) &&
-        first.charCodeAt(0) >= 32
+        !asciiControl(first.charCodeAt(0))
       ) {
         const d = domainAt(i + m[0].length);
         if (d > 0) {
@@ -1189,7 +1449,8 @@ function inlines(
     }
     if (
       (c === "w" || c === "W") &&
-      (prev === undefined || /[\s(*_[\]~]/.test(prev)) &&
+      // micromark's `previousWww`: the start, `(*_[]~`, a Markdown space or line end (not other white space).
+      (prev === undefined || "(*_[]~".includes(prev) || markdownLineEndingOrSpace(prev.charCodeAt(0))) &&
       /^www\./i.test(s.slice(i, i + 4)) &&
       i + 4 < n
     ) {
@@ -1206,7 +1467,8 @@ function inlines(
   const labelEnd = (at: number): number => {
     const close = nextClose[at + 1]!;
     if (close >= n || close - at - 1 > 999 || nextOpen[at + 1]! < close) return -1;
-    return /\S/.test(s.slice(at + 1, close)) ? close : -1;
+    // Something besides spaces and line ends (micromark's `seen`: U+00A0 is something).
+    return nextNotSpace[at + 1]! < close ? close : -1;
   };
 
   /** Inline HTML from `at` (its `<`): its end, or -1 (CommonMark's forms; comments, instructions, CDATA closed). */
@@ -1265,9 +1527,14 @@ function inlines(
         if (close === -1) return -1;
         k = close + 1;
       } else {
-        const from = k;
-        while (s[k] !== undefined && !/[\s"'=<>`]/.test(s[k]!)) k++;
-        if (k === from) return -1;
+        // micromark's unquoted value: its first character any but the end and `<=>` and a backtick, then up to `/`, `>`,
+        // a space or a line end (round 11: U+00A0 is a value's) — a quote, `<`, `=` or a backtick on the way is no tag.
+        if (q === undefined || "<=>`".includes(q)) return -1;
+        for (k++; ; k++) {
+          const c = s[k];
+          if (c === undefined || `"'<=\``.includes(c)) return -1;
+          if (c === "/" || c === ">" || markdownLineEndingOrSpace(c.charCodeAt(0))) break;
+        }
       }
     }
   };
@@ -1283,27 +1550,11 @@ function inlines(
     return label[0] === "^" && notes.has(label.slice(1)) ? label.slice(1) : undefined;
   };
 
-  /** A footnote call `[^label]` from `at` (its `[`), when the label is a footnote's. */
+  /** A footnote call `[^label]` from `at` (its `[`), when the label is a footnote's (`footnoteLabelEnd`). */
   const noteCallAt = (at: number): { label: string; end: number } | undefined => {
     if (s[at + 1] !== "^") return undefined;
-    let k = at + 2;
-    let size = 0;
-    for (;;) {
-      if (size > 999) return undefined;
-      const ch = s[k];
-      if (ch === undefined || ch === "[" || /\s/.test(ch)) return undefined;
-      if (ch === "]") {
-        if (k === at + 2) return undefined;
-        break;
-      }
-      if (ch === "\\" && (s[k + 1] === "[" || s[k + 1] === "\\" || s[k + 1] === "]")) {
-        k += 2;
-        size += 2;
-        continue;
-      }
-      k++;
-      size++;
-    }
+    const k = footnoteLabelEnd(s, at + 2);
+    if (k < 0) return undefined;
     const label = normalize(s.slice(at + 2, k));
     return notes.has(label) ? { label, end: k + 1 } : undefined;
   };

@@ -755,6 +755,13 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
     ["an autolink with U+00A0", `<http://x.com${NB}${G}>`, 1],
     ["inline HTML: an unquoted value ends at `/`", R + `x <a href=http://x b="[y][r]">`, 1],
     ["inline HTML: an unquoted value holds U+00A0", R + `x <a b=c${NB}d e="[y][r]">`, 0],
+    // The random documents' one (before this round too): definitions alone are no heading's text.
+    [
+      "a break after definitions alone, then code whose line ends are dropped",
+      `[r]: x\n---\n~~~\n${G}\nx\n~~~`,
+      0,
+    ],
+    ["`===` after definitions alone: the paragraph's text", `[r]: ${G}\n===\n[a][r]`, 1],
   ])("found besides: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });
@@ -874,11 +881,16 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
       .map((l, k) => (k === 0 || box !== "- " ? box : "  ") + l)
       .join("\n");
 
-  /** Documents made of each grammar's boundary values, every value of a dimension with every other of the next. */
-  const documents = (): string[] => {
-    const out: string[] = [];
+  /**
+   * Documents made of each grammar's boundary values, every value of a dimension with every other of the next — by
+   * grammar (each part a few seconds: under T6's 20 s in CI too).
+   */
+  const documents = (): Record<string, string[]> => {
+    const groups: Record<string, string[]> = {};
+    let out: string[] = [];
     // Reference definitions: label × destination × title, the space before the destination, the use and the container
     // turned with them; then destination × space × container × use, the label and the title turned.
+    groups["reference definitions: label × destination × title"] = out;
     let t = 0;
     for (const label of LABELS)
       for (const dest of DESTS)
@@ -889,6 +901,7 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
           out.push(`${call}${use}\n\n${quoted(box, `[${label}]:${sp}${dest}${title}`)}`);
           t++;
         }
+    groups["reference definitions: destination × space × container × use"] = out = [];
     for (const dest of DESTS)
       for (const sp of SPACES)
         for (const [box, call] of BOXES)
@@ -899,12 +912,14 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
             t++;
           }
     // Footnotes: label × call × container × the reference a picture may use.
+    groups["footnotes: label × call × container × a picture's reference"] = out = [];
     const REFS = ["", "[r]: x", ...KINDS.map((k) => `[r]: x${k}y`)];
     for (const label of FN_LABELS)
       for (const call of CALLS(label))
         for (const box of ["", "> ", "- "])
           for (const ref of REFS) out.push(`${call}\n\n${ref}\n\n${quoted(box, NOTE(label))}`);
     // Fences: opening × what follows it × container × closing.
+    groups["fences, HTML blocks, inline HTML and addresses"] = out = [];
     for (const fence of FENCES)
       for (const after of AFTER)
         for (const box of ["", "> ", "- "])
@@ -928,19 +943,27 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
         `https://${k}www.google.com/maps`,
         `[y](${G}/a${k}b) [z](<${G}/a${k}b>)`,
       );
-    return out;
+    return groups;
   };
+  const groups = documents();
 
-  it("documents made of each grammar's boundary values: the same count as the renderer's page of each", () => {
-    const docs = documents();
-    expect(docs.length).toBeGreaterThan(10_000);
-    const differ: { content: string; check: number; page: number }[] = [];
-    for (const content of docs) {
-      const r = md(content);
-      if (r.check !== r.page) differ.push({ content, ...r });
-    }
-    expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
+  it("the boundary documents: over 15,000 different ones", () => {
+    // (The two turns of the definitions meet now and then: a few hundred are made twice.)
+    expect(new Set(Object.values(groups).flat()).size).toBeGreaterThan(15_000);
   });
+
+  it.each(Object.keys(groups))(
+    "documents of each grammar's boundary values (%s): the same count as the renderer's page of each",
+    { timeout: 60_000 },
+    (group) => {
+      const differ: { content: string; check: number; page: number }[] = [];
+      for (const content of groups[group]!) {
+        const r = md(content);
+        if (r.check !== r.page) differ.push({ content, ...r });
+      }
+      expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
+    },
+  );
 
   // The growth generator's own families (`fixtures/markdown-growth.ts`): each mark is the construct it is named for —
   // checked on small texts with the renderer.
