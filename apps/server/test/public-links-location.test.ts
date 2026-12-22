@@ -16,7 +16,17 @@ import {
   SVG_ROWS,
 } from "./fixtures/map-link-inputs.js";
 import { expectLinear } from "./helpers/linear.js";
-import { markdownGrowthFamilies, REVIEW_ROUND_10, SWEEP_ROUND_11 } from "./fixtures/markdown-growth.js";
+import {
+  BLOCK_MARKS,
+  BLOCK_SIGNS,
+  CONTEXTS,
+  INLINE_MARKS,
+  markdownGrowthFamilies,
+  REVIEW_ROUND_10,
+  REVIEW_ROUND_11,
+  SIGNED_SHAPES,
+  SWEEP_ROUND_11,
+} from "./fixtures/markdown-growth.js";
 import {
   checkVersion,
   countAddresses,
@@ -682,6 +692,278 @@ describe("round 10 (#362): a picture or a footnote call, as the renderer decides
   });
 });
 
+/**
+ * #362 review round 11: the reader's grammar is the renderer's, character class by character class — micromark's own
+ * (`markdownSpace`, `markdownLineEndingOrSpace`, `asciiControl`, `unicodeWhitespace`), never JavaScript's `\s`: a
+ * footnote's label holds U+00A0 or U+3000, a reference's raw destination holds U+00A0 and no ASCII control, and its
+ * parentheses nest without the inline link's limit of 32. Fences and HTML blocks open as micromark opens them. Pinned
+ * to the renderer with the review's rows, the rows found besides, and documents made from each grammar's boundary
+ * values combined (`documents` below — the renderer reads only small documents here).
+ */
+describe("round 11 (#362): the renderer's character classes in every grammar", () => {
+  const md = (content: string) => ({
+    check: checkVersion({ version: 1, title: "t", kind: "markdown", content }).mapLinks ?? 0,
+    page: countMapLinks(markdownHtml(content), "html"),
+  });
+  const ch = (c: number) => String.fromCharCode(c);
+  const NB = ch(0xa0);
+  const IDEO = ch(0x3000);
+  const DEL = ch(0x7f);
+  const LS = ch(0x2028);
+  const D = (depth: number) => `${G}/${"(".repeat(depth)}a${")".repeat(depth)}`;
+  const NOTE = (label: string) => `[^${label}]: [지도](${G})`;
+  /** The reference the rows use, defined first: an HTML block or a fence that runs on never hides it. */
+  const R = `[r]: ${G}\n\n`;
+
+  it.each([
+    ["a footnote's label with U+00A0", `[^a${NB}b]\n\n${NOTE(`a${NB}b`)}`, 1],
+    [
+      "a picture's description calling a footnote whose label has U+3000",
+      `![^a${IDEO}b]\n\n${NOTE(`a${IDEO}b`)}`,
+      1,
+    ],
+    ["a definition whose parentheses nest 33 deep, unused", `[r]: ${D(33)}`, 0],
+    ["a definition whose parentheses nest 33 deep, used twice", `[r] [r]\n\n[r]: ${D(33)}`, 2],
+    [
+      "a reference picture whose definition holds U+007F: the footnote call",
+      `![^x][r]\n\n[r]: x${DEL}y\n\n${NOTE("x")}`,
+      1,
+    ],
+    ["a raw destination with U+00A0", `[r]: ${G}/a${NB}b`, 0],
+    ["a raw destination with U+007F", `[r]: ${G}/a${DEL}b`, 2],
+  ])("the review's row: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["a definition's label of U+00A0 only", `[${NB}] [${NB}]\n\n[${NB}]: ${G}`, 2],
+    ["a title's escape before a line end", `[r] [r]\n\n[r]: ${G} "a\\\nb"`, 2],
+    ["a label's escape before a line end", `[a\\\nb] [a\\\nb]\n\n[a\\\nb]: ${G}`, 2],
+    ["a destination after U+00A0 on the next line", `[r] [r]\n\n[r]:\n${NB}${G}`, 0],
+    ["a code fence's info with U+2028", R + "```js" + LS + "x\n[a][r]\n```", 0],
+    ["a math fence's meta with U+2028", R + "$$" + LS + "x\n[a][r]\n$$", 0],
+    ["an HTML block's unquoted value with U+00A0", R + `<a b=c${NB}d>\n[x][r]`, 0],
+    ["an HTML closing tag with an attribute: no block", R + `</a b>\n[x][r]`, 1],
+    ["a block tag's slash with no `>`: no block", R + `<div/x\n[x][r]`, 1],
+    ["an unquoted value then `=` and another", R + `<a b=c=d>\n[x][r]`, 0],
+    ["an unquoted value ending at `/`: no block", R + `<a b=c/d>\n[x][r]`, 1],
+    ["a comment ended by its own `-->`", R + `<!-->\n[x][r]`, 1],
+    ["a comment ended by `--->`", R + `<!--->\n[x][r]`, 1],
+    ["an instruction ended by its own `?>`", R + `<?>\n[x][r]`, 1],
+    ["a raw block ended by another raw tag's end", R + `<pre>\n</script>\n\n[x][r]`, 1],
+    ["a table row after U+3000 and a pipe", R + `| a |\n| - |\n${IDEO}| [x][r]`, 0],
+    ["an autolink with U+00A0", `<http://x.com${NB}${G}>`, 1],
+    ["inline HTML: an unquoted value ends at `/`", R + `x <a href=http://x b="[y][r]">`, 1],
+    ["inline HTML: an unquoted value holds U+00A0", R + `x <a b=c${NB}d e="[y][r]">`, 0],
+  ])("found besides: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  /** Characters each grammar's classes tell apart: micromark's spaces, line ends, controls, Unicode white space. */
+  const KINDS = ["a", " ", "\t", NB, IDEO, LS, ch(0x0c), DEL, ch(0x85), ch(0x01), "\\", "("];
+  const LABELS = [
+    ...KINDS.map((k) => `a${k}b`),
+    NB,
+    " ",
+    "a\\\nb",
+    "a\nb",
+    "a\\]b",
+    "x".repeat(999),
+    "x".repeat(1000),
+  ];
+  const DESTS = [
+    G,
+    `<${G}>`,
+    ...KINDS.map((k) => `${G}/a${k}b`),
+    ...KINDS.map((k) => `<${G}/a${k}b>`),
+    D(32),
+    D(33),
+    `${G}/(a`,
+    `${G}/a)`,
+    `${G}/\\(a`,
+    `<${G}\\>>`,
+    "",
+  ];
+  const TITLES = [
+    "",
+    ` "t"`,
+    ` 't'`,
+    " (t)",
+    `\n"t"`,
+    ` "t${LS}"`,
+    ` "t" x`,
+    `\n"t" x`,
+    ` "t\\\n"`,
+    " (t(u)",
+  ];
+  const SPACES = [" ", "\n", "", " \n "];
+  const USES = (l: string) => [
+    `[x][${l}]`,
+    `[${l}][]`,
+    `[${l}]`,
+    `![x][${l}]`,
+    `![^x][${l}]`,
+    `[${l}][${l}]`,
+  ];
+  /** A definition's container (and what calls it, for a footnote). */
+  const BOXES: [string, string][] = [
+    ["", ""],
+    ["> ", ""],
+    ["- ", ""],
+    ["[^n]: ", "[^n] "],
+  ];
+  const FN_LABELS = [
+    ...KINDS.map((k) => `a${k}b`),
+    "a\\]b",
+    "a\\b",
+    "a[b",
+    "x".repeat(999),
+    "x".repeat(1000),
+  ];
+  const CALLS = (l: string) => [
+    `[^${l}]`,
+    `![^${l}]`,
+    `![^${l}][r]`,
+    `![^${l}](x)`,
+    `[^${l}][r]`,
+    `![^${l}][]`,
+  ];
+  const FENCES = ["```", "~~~", "$$", "````", "~~~~", "$$$"];
+  const AFTER = [...KINDS, "`", "~", "$", "js", " js", "js`"];
+  const CLOSES = ["```", "~~~", "$$", "", "````", "~~~~"];
+  const TAGS = ["div", "x", "script", "pre", "DIV", "x-y", "textarea"];
+  const ATTRS = [
+    "",
+    " b",
+    " b=c",
+    ' b="c"',
+    " b='c'",
+    ...KINDS.map((k) => ` b=c${k}d`),
+    " b=c=d",
+    " b=c/d",
+    ' b="c"d',
+    " b=/",
+    "/",
+    " /",
+    "  b = c ",
+  ];
+  const FORMS = (t: string, a: string) => [
+    `<${t}${a}>`,
+    `</${t}${a}>`,
+    `<${t}${a}`,
+    `<${t}${a}/>`,
+    `<${t}${a}> x`,
+  ];
+  const OPENERS = [
+    "<!-->",
+    "<!--->",
+    "<!-- x -->",
+    "<!--",
+    "<?>",
+    "<? x ?>",
+    "<?",
+    "<!A>",
+    "<!A",
+    "<![CDATA[]]>",
+  ];
+  const ENDS = ["", "-->", "?>", ">", "]]>", "</script>", "</pre >", "</style>"];
+  const PREFIXES = ["", "p\n", "> p\n"];
+  const quoted = (box: string, text: string) =>
+    text
+      .split("\n")
+      .map((l, k) => (k === 0 || box !== "- " ? box : "  ") + l)
+      .join("\n");
+
+  /** Documents made of each grammar's boundary values, every value of a dimension with every other of the next. */
+  const documents = (): string[] => {
+    const out: string[] = [];
+    // Reference definitions: label × destination × title, the space before the destination, the use and the container
+    // turned with them; then destination × space × container × use, the label and the title turned.
+    let t = 0;
+    for (const label of LABELS)
+      for (const dest of DESTS)
+        for (const title of TITLES) {
+          const sp = SPACES[t % SPACES.length]!;
+          const use = USES(label)[t % 6]!;
+          const [box, call] = BOXES[t % BOXES.length]!;
+          out.push(`${call}${use}\n\n${quoted(box, `[${label}]:${sp}${dest}${title}`)}`);
+          t++;
+        }
+    for (const dest of DESTS)
+      for (const sp of SPACES)
+        for (const [box, call] of BOXES)
+          for (let u = 0; u < 6; u++) {
+            const label = LABELS[t % LABELS.length]!;
+            const title = TITLES[t % TITLES.length]!;
+            out.push(`${call}${USES(label)[u]}\n\n${quoted(box, `[${label}]:${sp}${dest}${title}`)}`);
+            t++;
+          }
+    // Footnotes: label × call × container × the reference a picture may use.
+    const REFS = ["", "[r]: x", ...KINDS.map((k) => `[r]: x${k}y`)];
+    for (const label of FN_LABELS)
+      for (const call of CALLS(label))
+        for (const box of ["", "> ", "- "])
+          for (const ref of REFS) out.push(`${call}\n\n${ref}\n\n${quoted(box, NOTE(label))}`);
+    // Fences: opening × what follows it × container × closing.
+    for (const fence of FENCES)
+      for (const after of AFTER)
+        for (const box of ["", "> ", "- "])
+          for (const close of CLOSES) out.push(R + quoted(box, `${fence}${after}\n[a][r]\n${close}`));
+    // HTML blocks: tag × attributes × form, alone, interrupting a paragraph, lazy in a quote.
+    for (const tag of TAGS)
+      for (const attrs of ATTRS)
+        for (const form of FORMS(tag, attrs))
+          for (const prefix of PREFIXES) out.push(`${R}${prefix}${form}\n[x][r]`);
+    for (const opener of OPENERS)
+      for (const end of ENDS)
+        for (const prefix of PREFIXES) out.push(`${R}${prefix}${opener}${end}\n[x][r]\n\n[y][r]`);
+    // Inline: autolinks, inline HTML's values, bare addresses — after and around each kind of character.
+    for (const k of KINDS)
+      out.push(
+        `<${G}/a${k}b>`,
+        `<http://x.com${k}${G}>`,
+        R + `x <a b=c${k}d e="[y][r]">`,
+        R + `x <a b=c${k}d>[y][r]`,
+        R + `a${k}www.google.com/maps [y][r]`,
+        `https://${k}www.google.com/maps`,
+        `[y](${G}/a${k}b) [z](<${G}/a${k}b>)`,
+      );
+    return out;
+  };
+
+  it("documents made of each grammar's boundary values: the same count as the renderer's page of each", () => {
+    const docs = documents();
+    expect(docs.length).toBeGreaterThan(10_000);
+    const differ: { content: string; check: number; page: number }[] = [];
+    for (const content of docs) {
+      const r = md(content);
+      if (r.check !== r.page) differ.push({ content, ...r });
+    }
+    expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
+  });
+
+  // The growth generator's own families (`fixtures/markdown-growth.ts`): each mark is the construct it is named for —
+  // checked on small texts with the renderer.
+  it("the growth generator writes each block mark where the renderer makes its construct", () => {
+    const families = markdownGrowthFamilies();
+    const missing: string[] = [];
+    for (const mark of BLOCK_MARKS)
+      for (const shape of SIGNED_SHAPES) {
+        const name = `${shape} ${JSON.stringify(mark)}`;
+        // A definition's long spaces then another mark: a definition that fails after its spaces, as meant.
+        if (name === `long spaces ${JSON.stringify("[a]: ")}`) continue;
+        if (!BLOCK_SIGNS[mark]!(markdownHtml(families[name]!(512)))) missing.push(name);
+      }
+    for (const ctx of CONTEXTS)
+      for (const mark of INLINE_MARKS)
+        for (const shape of ["in a container, one per line", "in a container, long spaces"]) {
+          const name = `${shape} ${JSON.stringify(ctx.line + mark)}`;
+          if (!ctx.sign(markdownHtml(families[name]!(512)))) missing.push(name);
+        }
+    expect(missing).toEqual([]);
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
@@ -774,7 +1056,8 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     // #362 review round 10: the review's six inputs (nested list marks, blank lines and a deep indent after them, a
     // heading's long spaces, short lines, long spaces before a line end) — `fixtures/markdown-growth.ts`.
     // The round 11 sweep: a bare address's domain tried from each `_` of a long one.
-    markdown: { ...REVIEW_ROUND_10, ...SWEEP_ROUND_11 },
+    // Round 11's review: a definition with no destination before long spaces, long fences before U+2028.
+    markdown: { ...REVIEW_ROUND_10, ...SWEEP_ROUND_11, ...REVIEW_ROUND_11 },
     svg: {
       nestedElements: (size) => `<svg xmlns="http://www.w3.org/2000/svg">${fill("<g>x", size)}`,
       entityText: (size) =>
@@ -805,7 +1088,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     });
 
   // #362 review round 8: its input at the largest version (512 KiB) — 4,035 ms before. Round 10: the review's six
-  // (1,707·1,668·715·7,074·9,812·3,157 ms before).
+  // (1,707·1,668·715·7,074·9,812·3,157 ms before). Round 11: the review's three (1,910·1,733·1,728 ms before).
   it(
     "markdown: links among open brackets and the review's round 10 inputs at 512 KiB within 1,500 ms",
     { timeout: 60_000 },
@@ -814,6 +1097,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         ...families,
         ...REVIEW_ROUND_10,
         ...SWEEP_ROUND_11,
+        ...REVIEW_ROUND_11,
       };
       for (const name of [
         "openBracketsThenLinks",
@@ -822,6 +1106,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         "crMathsWithEnds",
         ...Object.keys(REVIEW_ROUND_10),
         ...Object.keys(SWEEP_ROUND_11),
+        ...Object.keys(REVIEW_ROUND_11),
       ]) {
         const content = large[name]!(512 * KB);
         expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);

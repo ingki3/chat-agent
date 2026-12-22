@@ -13,6 +13,13 @@
  *   footnote). About 800 families: a minute or two (CI's tagged shard, T6).
  * - What the round 11 sweep of every loop found besides (`SWEEP_ROUND_11`): a bare `www.` address tried again from each
  *   `_` of a long domain.
+ * - Round 11's review (`REVIEW_ROUND_11`): a definition with no destination before long spaces, a long fence of `~` or
+ *   `$` before a line separator (U+2028) — one regular expression's own backtracking, not the number of its calls.
+ *   Round 12 (the generator's own review): each block mark is written where its construct forms (a table's head and
+ *   delimiter rows first, a heading or a definition at the line's start, a break or an underline on its own line) and
+ *   `BLOCK_SIGNS` says what the renderer makes of it — checked on small texts (`public-links-location.test.ts`); each
+ *   mark also before long spaces and repeated before a character JavaScript's classes and micromark's disagree on
+ *   (`ODD`).
  */
 
 export type Family = (size: number) => string;
@@ -38,7 +45,26 @@ export const SWEEP_ROUND_11: Record<string, Family> = {
   wwwAfterUnderscores: (n) => padded("www._".repeat(n / 40), n),
 };
 
-/** The marks a block starts with (container, leaf, its closing too). */
+/** U+2028 LINE SEPARATOR: written as its code (no such character in the source). */
+const LS = String.fromCharCode(0x2028);
+/** Round 11's review: its three inputs (`[a]:` and `n / 8` spaces; `n / 8` of `~` or `$`, then U+2028), padded. */
+export const REVIEW_ROUND_11: Record<string, Family> = {
+  definitionThenSpaces: (n) => padded(`[a]:${" ".repeat(n / 8)}`, n),
+  tildesThenLineSeparator: (n) => padded(`${"~".repeat(n / 8)}${LS}`, n),
+  dollarsThenLineSeparator: (n) => padded(`${"$".repeat(n / 8)}${LS}`, n),
+};
+
+/**
+ * Characters JavaScript's classes and micromark's tell apart (round 11): U+2028 (no `.`, a `\s`, a `$` with `m`), U+00A0
+ * (a `\s`, not micromark's space), U+000C (a `\s` and an ASCII control), U+007F (an ASCII control, no `\s`).
+ */
+export const ODD = [0x2028, 0xa0, 0x0c, 0x7f].map((c) => String.fromCharCode(c));
+
+/**
+ * The marks a block starts with (container, leaf, its closing too), each written where its construct forms when `a`
+ * follows it on its line (round 12: a table's head and delimiter rows first, a break or an underline on its own line,
+ * an HTML block of kind 7 alone on its line).
+ */
 export const BLOCK_MARKS = [
   "- ",
   "+ ",
@@ -54,25 +80,65 @@ export const BLOCK_MARKS = [
   "```",
   "~~~",
   "$$",
-  "| ",
-  "|-",
-  ":-|",
+  "| h |\n| - |\n| ",
+  "a\n|-\n",
+  "a|\n:-|\n",
   "<div>",
   "<!-- ",
   "<?",
   "<![CDATA[",
-  "<x a=1> ",
+  "<x a=1>\n",
   "[^a]: ",
   "[a]: ",
-  "---",
-  "***",
-  "_ _ _",
-  "===",
+  "---\n",
+  "***\n",
+  "_ _ _\n",
+  "a\n===\n",
   "- > ",
   "> - ",
   "1. > ",
   "[^a]: - ",
 ];
+
+/**
+ * What the renderer makes of each block mark followed by `a` (round 12): a test of the generator itself, on small texts
+ * — a family's mark is the construct it is named for. A definition and a footnote no one calls are on no page: their
+ * text is not either.
+ */
+export const BLOCK_SIGNS: Record<string, (html: string) => boolean> = {
+  "- ": (h) => h.includes("<ul>"),
+  "+ ": (h) => h.includes("<ul>"),
+  "* ": (h) => h.includes("<ul>"),
+  "1. ": (h) => h.includes("<ol>"),
+  "2) ": (h) => h.includes('<ol start="2">'),
+  "> ": (h) => h.includes("<blockquote>"),
+  ">": (h) => h.includes("<blockquote>"),
+  "# ": (h) => h.includes("<h1>"),
+  "###### ": (h) => h.includes("<h6>"),
+  "    ": (h) => h.includes("<pre><code>"),
+  "\t": (h) => h.includes("<pre><code>"),
+  "```": (h) => h.includes("<pre><code"),
+  "~~~": (h) => h.includes("<pre><code"),
+  $$: (h) => h.includes("math-display"),
+  "| h |\n| - |\n| ": (h) => h.includes("<td>"),
+  "a\n|-\n": (h) => h.includes("<table>"),
+  "a|\n:-|\n": (h) => h.includes("<table>"),
+  "<div>": (h) => /(^|\n)&lt;div&gt;/.test(h),
+  "<!-- ": (h) => /(^|\n)&lt;!--/.test(h),
+  "<?": (h) => /(^|\n)&lt;\?/.test(h),
+  "<![CDATA[": (h) => /(^|\n)&lt;!\[CDATA\[/.test(h),
+  "<x a=1>\n": (h) => /(^|\n)&lt;x a=1&gt;/.test(h),
+  "[^a]: ": (h) => !h.includes("[^a]:"),
+  "[a]: ": (h) => !h.includes("[a]:"),
+  "---\n": (h) => h.includes("<hr />"),
+  "***\n": (h) => h.includes("<hr />"),
+  "_ _ _\n": (h) => h.includes("<hr />"),
+  "a\n===\n": (h) => h.includes("<h1>"),
+  "- > ": (h) => h.includes("<li>\n<blockquote>"),
+  "> - ": (h) => h.includes("<blockquote>\n<ul>"),
+  "1. > ": (h) => h.includes("<li>\n<blockquote>"),
+  "[^a]: - ": (h) => !h.includes("[^a]:"),
+};
 
 /** The marks of inline constructs (their openers, their closers, whole ones). */
 export const INLINE_MARKS = [
@@ -115,8 +181,19 @@ export const INLINE_MARKS = [
   ")",
 ];
 
-/** The containers an inline mark is tried in (each line's own). */
-const CONTEXTS = ["- ", "> ", "| ", "[^a]: "];
+/**
+ * The containers an inline mark is tried in (each line's own), with what goes before them (round 12: a table's head and
+ * delimiter rows, so its lines are its cells; a call, so the footnote is on the page) and what the renderer makes of it.
+ */
+export const CONTEXTS: { line: string; head: string; sign: (html: string) => boolean }[] = [
+  { line: "- ", head: "", sign: (h) => h.includes("<li>") },
+  { line: "> ", head: "", sign: (h) => h.includes("<blockquote>") },
+  { line: "| ", head: "| h |\n| - |\n", sign: (h) => h.includes("<td>") },
+  { line: "[^a]: ", head: "[^a]\n\n", sign: (h) => h.includes("data-footnotes") },
+];
+
+/** The shapes of a block mark's families checked against `BLOCK_SIGNS` (each line of them starts with the mark). */
+export const SIGNED_SHAPES = ["one per line", "one per paragraph", "trailing spaces", "long spaces"];
 
 /** Each mark's families (above), named `shape: mark`. */
 export function markdownGrowthFamilies(): Record<string, Family> {
@@ -134,13 +211,25 @@ export function markdownGrowthFamilies(): Record<string, Family> {
     add(`one per line ${m}`, (n) => `${x}a\n`.repeat(per(`${x}a\n`, n / 2)));
     add(`one per paragraph ${m}`, (n) => `${x}a\n\n`.repeat(per(`${x}a\n\n`, n / 2)));
     add(`trailing spaces ${m}`, (n) => `${x}a \n`.repeat(per(`${x}a \n`, n / 2)));
-    add(`long spaces ${m}`, (n) => `a${x}${" ".repeat(n / 4)}${x}b\n${x}c`);
+    // Round 12: the mark first on its line (a heading, a definition, a table's row are what they are named).
+    add(`long spaces ${m}`, (n) => `${x}a${" ".repeat(n / 4)}${x}b\n${x}c`);
+    // Round 12: long spaces right after the mark (a definition with no destination yet, an empty item…).
+    add(`spaces after the mark ${m}`, (n) => `${x}${" ".repeat(n / 4)}`);
+    ODD.forEach((c, k) =>
+      add(`repeated, then odd character ${k} ${m}`, (n) => `${x.repeat(per(x, n / 8))}${c}`),
+    );
   }
   for (const ctx of CONTEXTS)
     for (const x of INLINE_MARKS) {
-      const m = JSON.stringify(ctx + x);
-      add(`in a container, one per line ${m}`, (n) => `${ctx}${x}a\n`.repeat(per(`${ctx}${x}a\n`, n / 2)));
-      add(`in a container, long spaces ${m}`, (n) => `${ctx}a${x}${" ".repeat(n / 4)}${x}b\n${ctx}c`);
+      const m = JSON.stringify(ctx.line + x);
+      add(
+        `in a container, one per line ${m}`,
+        (n) => ctx.head + `${ctx.line}${x}a\n`.repeat(per(`${ctx.line}${x}a\n`, n / 2)),
+      );
+      add(
+        `in a container, long spaces ${m}`,
+        (n) => `${ctx.head}${ctx.line}a${x}${" ".repeat(n / 4)}${x}b\n${ctx.line}c`,
+      );
     }
   return out;
 }
