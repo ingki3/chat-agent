@@ -831,7 +831,7 @@ export function useAttachments(
   }, [big, conversation, lists, qc]);
   /**
    * The chips as shown (#376 U3): a file's name is the account's for its id (`nameFor`) — the newest the server gave it,
-   * by the one rule (`laterName`, #376 U3 review 5; the server masks names again on every list and answer) — asked
+   * by the one rule (`hearName`, #376 U3 review 6: by time alone; the server names it again on every list and answer) — asked
    * again whenever the lists change (a new name from any read, in whatever order the reads come back: `version`), never
    * the one the chip came with (#376 U3 review 3).
    */

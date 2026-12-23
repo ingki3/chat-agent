@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, useContext, useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
 import {
   exactNumber,
   figureMarkers,
@@ -9,7 +9,7 @@ import {
 } from "@agentlee/shared";
 import { Link } from "react-router";
 import { files } from "../api.js";
-import { useFileViewHref } from "../files/context.js";
+import { FileViewContext, useFileViewHref } from "../files/context.js";
 import { kindName, useBigUploads } from "./big-upload.js";
 import { PlainText, RichText } from "./RichText.js";
 import type { MarkdownCite } from "./Markdown.js";
@@ -317,15 +317,17 @@ export function FileRef({
   preview?: boolean;
 }) {
   const view = useFileViewHref()(part.fileId);
-  // Its name as the account names it now (#376 U3 reviews 4 and 5): the newest the server gave it — the message's or
-  // the account's, by the one rule (`laterName`) — the same name for the link, the image's text and every label; which
-  // is the newest not known, by its kind. The message's name is heard by the account too: a list read after it decides.
+  // Its name as the account names it now (#376 U3 reviews 4–6): the newest the server gave it — the message's or the
+  // account's, by the one rule (`hearName`, by time alone) — the same name for the link, the image's text and every
+  // label. The message's name (its time not known) is heard by the account too: not the account's settled name, nor one
+  // settled against, by its kind here and everywhere, and the conversation's list is read again — its name settles it.
   const lists = useBigUploads()?.lists;
+  const conversationId = useContext(FileViewContext) ?? undefined;
   useSyncExternalStore(lists?.subscribe ?? noLists, lists?.version ?? noVersion, lists?.version ?? noVersion);
   const given = part.name ?? undefined;
   useEffect(() => {
-    lists?.heardIn(part.fileId, given);
-  }, [lists, part.fileId, given]);
+    lists?.heardIn(part.fileId, given, conversationId);
+  }, [lists, part.fileId, given, conversationId]);
   const named = lists ? lists.nameWith(part.fileId, given) : given;
   const kind = fileKindOf(given ?? "");
   const name = named ?? (given === undefined ? undefined : kindName(kind));

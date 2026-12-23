@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import type { QueryClient } from "@tanstack/react-query";
-import { FILE_LIMITS, REDACTED, type UploadedFile } from "@agentlee/shared";
+import { FILE_LIMITS, type UploadedFile } from "@agentlee/shared";
 import {
   ApiError,
   BIG_EXPIRED_TEXT,
@@ -128,78 +128,69 @@ export const kindName = (kind: string | null | undefined): string =>
   kind ? `${kind.toUpperCase()} 파일` : "파일";
 
 /**
- * Whether `a` masks all that `b` masks, and more (#376 U3 review 5): `b` is `a` with one or more of its masks
- * (`[숨김]`) standing for text of its own — each mask of `a` one stretch of `b` (a mask of `b` too, or text, or both:
- * the server joins masks that touch into one), everything else the same. Then `a` shows only text `b` shows, never
- * the other way round. Not by how many masks either has, or how long it is: masking more can join masks into fewer.
+ * A name the server gave a file (#376 U3 review 6), on the account's clock (`FileLists.tick`): `from`, the number
+ * taken as its request started (0: not known — a message's name, an answer numbered nowhere); `to`, the number taken
+ * as it came. The server named it somewhere in between.
  */
-export function masksFurther(a: string, b: string): boolean {
-  return a !== b && covers(a, b) && !covers(b, a);
-}
-
-/** `b` is `a` with each of its masks one stretch (not empty) of `b` (`a` the same as `b` too, when it has a mask). */
-function covers(a: string, b: string): boolean {
-  const parts = a.split(REDACTED);
-  if (parts.length < 2) return false;
-  const first = parts[0]!;
-  const last = parts.at(-1)!;
-  if (!b.startsWith(first) || !b.endsWith(last)) return false;
-  // Each text between two masks found at its first place after one character at least (the first place leaves the
-  // most room for the rest).
-  let at = first.length;
-  for (const part of parts.slice(1, -1)) {
-    const i = b.indexOf(part, at + 1);
-    if (i < 0) return false;
-    at = i + part.length;
-  }
-  return b.length - last.length >= at + 1;
-}
+export type NameHeard = { name: string; from: number; to: number };
 
 /**
- * A name the server gave a file, and when (#376 U3 review 5), on the account's clock (`FileLists.tick`): `from`, the
- * number taken as its request started (0: not known — an answer of a message, a request numbered nowhere), `to`, the
- * number taken as its answer came. The server named it somewhere in between.
+ * What the account knows of one file's name (#376 U3 review 6) — by time alone, never by what a name says (the server
+ * may mask a name more or less, a chain of masks may join or split: no comparison of two names tells which is newer).
  */
-export type NameSeen = { name: string; from: number; to: number };
-
-/**
- * Of two names the server gave one file, the later (#376 U3 review 5) — the one rule for every name of a file (a
- * list's, an answer's, a message's), whichever came first: "a" or "b"; "same" (one name); undefined — not known.
- * First by time: a request started after the other's answer came was named after it (the server's word then is the
- * newest). Their times overlapping (or one not known): the server only ever masks a file's name further (a secret
- * registered later, on every list and answer), never back — so a name that masks all the other masks, and more
- * (`masksFurther`), is the later. Neither: not known — none of the two is shown until a later name.
- */
-export function laterName(a: NameSeen, b: NameSeen): "a" | "b" | "same" | undefined {
-  if (a.name === b.name) return "same";
-  if (a.from > b.to) return "a";
-  if (b.from > a.to) return "b";
-  if (masksFurther(a.name, b.name)) return "a";
-  if (masksFurther(b.name, a.name)) return "b";
-  return undefined;
-}
-
-/**
- * The names a file may have now once `heard` is heard too (#376 U3 review 5): each held that `heard` is not later than,
- * and `heard` unless one held is as late or later. One: its name. More: which is the newest is not known — none shown
- * (its kind) until a name later than all of them (a list read started after they came).
- */
-export function heardName(held: readonly NameSeen[], heard: NameSeen): NameSeen[] {
-  const order = held.map((c) => laterName(heard, c));
-  const kept = held.filter((_, i) => order[i] !== "a");
-  return order.some((o) => o === "b" || o === "same") ? kept : [...kept, heard];
-}
-
-/** The name the names held say (#376 U3 review 5): the one, or undefined (none, or which is the newest not known). */
-export const shownName = (held: readonly NameSeen[]): string | undefined =>
-  held.length === 1 ? held[0]!.name : undefined;
-
-type Named = {
-  /** The names it may have now (`heardName`): one, or more while which is the newest is not known. */
-  held: NameSeen[];
-  /** Every name heard for it: one heard is in `held`, or older than a name held. */
-  seen: Set<string>;
+export type NameState = {
+  /** The name settled: the one shown (unless `unsure`). */
+  name: string;
+  /**
+   * When it was settled: the number its request started at (0: a first name whose time is not known). A request started
+   * after every name taken in had come settles a name; one started before is never newer than it by proof.
+   */
+  at: number;
+  /** When the last name taken in came. */
+  last: number;
+  /** A name other than the settled one whose time proves nothing: none shown (its kind) until a new list settles it. */
+  unsure: boolean;
+  /** The names settled against (heard before the request that settled `name` started): older — they never reopen it. */
+  old: ReadonlySet<string>;
+  /** Every name heard. */
+  seen: ReadonlySet<string>;
 };
+
+/**
+ * The one rule for every name of a file (#376 U3 review 6) — a list's, a stored answer's, a finish asked again, a
+ * message's: what is known once `h` is heard too, and whether a new list must be asked for (`recheck`).
+ * - A request started after every name taken in had come (`from` > `last`): the server's newest word — it settles,
+ *   the names before it are old.
+ * - The settled name again, from a request overlapping it: still settled (its time taken in).
+ * - A request started before the one that settled (`from` < `at`), or of a time not known, with a name settled against
+ *   (or, of a time not known, one heard already): dropped — an old list never reopens what a newer one settled.
+ * - Anything else — another name whose time proves nothing (a message's, an answer numbered nowhere, a request
+ *   overlapping another): which is newest is not known — none shown (its kind), and a new list is asked for; its name
+ *   settles it.
+ */
+export function hearName(s: NameState | undefined, h: NameHeard): { state: NameState; recheck: boolean } {
+  if (!s)
+    return {
+      state: { name: h.name, at: h.from, last: h.to, unsure: false, old: new Set(), seen: new Set([h.name]) },
+      recheck: false,
+    };
+  const seen = s.seen.has(h.name) ? s.seen : new Set([...s.seen, h.name]);
+  if (h.from > s.last) {
+    const old = new Set(s.seen);
+    old.delete(h.name);
+    return { state: { name: h.name, at: h.from, last: h.to, unsure: false, old, seen }, recheck: false };
+  }
+  const earlier = h.from < s.at || h.from === 0;
+  if (earlier && (h.name === s.name || s.old.has(h.name) || (h.from === 0 && s.seen.has(h.name))))
+    return { state: s, recheck: false };
+  const last = Math.max(s.last, h.to);
+  if (h.name === s.name && !s.unsure) return { state: { ...s, last }, recheck: false };
+  return { state: { ...s, last, unsure: true, seen }, recheck: true };
+}
+
+/** The name to show by what is known (#376 U3 review 6): the settled one — undefined while it is not sure (its kind). */
+export const shownName = (s: NameState | undefined): string | undefined =>
+  s && !s.unsure ? s.name : undefined;
 
 type Change = { seq: number } & ({ saved: UploadedFile } | { sent: ReadonlySet<string>; messageId: string });
 
@@ -212,12 +203,13 @@ type Change = { seq: number } & ({ saved: UploadedFile } | { sent: ReadonlySet<s
  * the changes since in it), so whatever decides on it — a send's check, where files go, the places, a chip's name —
  * never goes by an older one; and that list is the only one written to the cache. A file named again in a newer list
  * (its name masked since) keeps the list's name; one stored again with a message (a finish asked again) is sent.
- * A file's name on screen is one, kept here by its id (`nameFor`, #376 U3 reviews 2–5): the newest the server gave it —
- * every name heard (a list's, an answer's, a message's) by one rule (`laterName`: by when its request started and its
- * answer came, else by what it masks), never back to an older one; which is the newest not known, none (its kind) until
- * a later name. A file gone from a later list (removed elsewhere) keeps the newest name it had, never the one a chip or
- * a message was given first. Every place that names a file — the lists here (and the cache), a chip, a message, a
- * note — asks by its id when it is drawn, and hears of a new name (`subscribe`): none keeps a name of its own.
+ * A file's name on screen is one, kept here by its id (`nameFor`, #376 U3 reviews 2–6): the newest the server gave it —
+ * every name heard (a list's, an answer's, a message's) by one rule (`hearName`: by when its request started and its
+ * answer came, never by what a name says), never back to an older one; another name whose time proves nothing, none
+ * (its kind) and the list read again (`recheck`) — its name settles it. A file gone from a later list (removed
+ * elsewhere) keeps the newest name it had, never the one a chip or a message was given first. Every place that names
+ * a file — the lists here (and the cache), a chip, a message, a note — asks by its id when it is drawn, and hears of a
+ * new name (`subscribe`): none keeps a name of its own.
  */
 export class FileLists {
   private clock = 0;
@@ -229,8 +221,14 @@ export class FileLists {
   private readonly gone = new Set<string>();
   /** Uploads cancelled on the server: none of their files is there (U1), whatever answer names one later. */
   private readonly cancelledIds = new Set<string>();
-  /** Each file's names (#376 U3 reviews 2–5): the newest the server gave it, by `laterName`. */
-  private readonly names = new Map<string, Named>();
+  /** Each file's name (#376 U3 reviews 2–6): what is known of the newest the server gave it, by `hearName`. */
+  private readonly names = new Map<string, NameState>();
+  /** Each named file's conversation: where its list is read again when its name is not sure (#376 U3 review 6). */
+  private readonly where = new Map<string, string>();
+  /** The lists read again for a name not sure (#376 U3 review 6), by conversation: one at a time, `again` once more. */
+  private readonly rechecks = new Map<string, { again: boolean }>();
+  /** Counted up by `clear`: a read again asked for before it never starts after. */
+  private generation = 0;
   private readonly listeners = new Set<() => void>();
   private ver = 0;
 
@@ -265,7 +263,8 @@ export class FileLists {
     const got = await via(conversationId, signal);
     const came = this.tick();
     let renamed = false;
-    for (const f of got) renamed = this.hear(f.id, { name: f.name, from: seq, to: came }) || renamed;
+    for (const f of got)
+      renamed = this.hear(f.id, { name: f.name, from: seq, to: came }, conversationId) || renamed;
     const at = this.at(conversationId);
     if (seq > at.seq) {
       at.seq = seq;
@@ -334,8 +333,8 @@ export class FileLists {
   }
 
   /**
-   * The file's name to show (#376 U3 reviews 2–5) — the one rule for every place that names a file: by its id, the
-   * newest the server gave it (`laterName`). A screen alone (no account list of `conversationId` read here): its own
+   * The file's name to show (#376 U3 reviews 2–6) — the one rule for every place that names a file: by its id, the
+   * newest the server gave it (`hearName`). A screen alone (no account list of `conversationId` read here): its own
    * list (`fallback`) by the same rule. Undefined: never had here, or which is the newest not known — the caller names
    * its kind, or counts it, never a name kept elsewhere.
    */
@@ -348,25 +347,27 @@ export class FileLists {
   }
 
   /**
-   * A file named somewhere else too (#376 U3 reviews 4 and 5) — a message's file, as the server gave it with the
-   * message (`heardIn` takes that name in): the name to show by the same rule (`laterName`, its time not known) with
-   * the account's — its own when the account never had the file; undefined when which is the newest is not known.
+   * A file named somewhere else too (#376 U3 reviews 4–6) — a message's file, as the server gave it with the message
+   * (`heardIn` takes that name in): the name to show by the same rule (`hearName`, its time not known) with the
+   * account's — its own when the account never had the file; undefined when it is not the settled name and not one
+   * settled against (its kind, until the list read again settles it).
    */
   nameWith(fileId: string, given: string | null | undefined): string | undefined {
     const n = this.names.get(fileId);
     if (!n) return given ?? undefined;
-    if (given == null || n.seen.has(given)) return shownName(n.held);
-    return shownName(heardName(n.held, { name: given, from: 0, to: Infinity }));
+    if (given == null) return shownName(n);
+    return shownName(hearName(n, { name: given, from: 0, to: Infinity }).state);
   }
 
   /**
-   * A message's file as the server named it with the message (#376 U3 review 5): heard like every other name (its
-   * request's start not known), once — two names whose order is not known are shown by neither, here and everywhere,
-   * until a list read started after both names it.
+   * A message's file as the server named it with the message (#376 U3 reviews 5 and 6): heard like every other name
+   * (its request's start not known), once. Not the settled name and not one settled against: neither is shown, here and
+   * everywhere, and its conversation's list (`conversationId`, else the one it was listed in) is read again — that
+   * list's name settles it.
    */
-  heardIn(fileId: string, name: string | null | undefined): void {
+  heardIn(fileId: string, name: string | null | undefined, conversationId?: string): void {
     if (name == null || this.names.get(fileId)?.seen.has(name)) return;
-    if (this.hear(fileId, { name, from: 0, to: this.tick() })) this.renamed(fileId);
+    if (this.hear(fileId, { name, from: 0, to: this.tick() }, conversationId)) this.renamed(fileId);
   }
 
   /** `nameFor` by the account alone (its lists and answers). */
@@ -382,7 +383,7 @@ export class FileLists {
     const kept = files.filter((f) => this.stands(f));
     for (const f of kept) {
       const seq = this.tick();
-      this.hear(f.id, { name: f.name, from, to: seq });
+      this.hear(f.id, { name: f.name, from, to: seq }, f.conversationId);
       this.at(f.conversationId).changes.push({ seq, saved: f });
     }
     for (const c of new Set(kept.map((f) => f.conversationId))) this.publish(c);
@@ -416,20 +417,51 @@ export class FileLists {
     this.gone.clear();
     this.cancelledIds.clear();
     this.names.clear();
+    this.where.clear();
+    this.rechecks.clear();
+    this.generation++;
     this.ver++;
   }
 
-  /** A name the server gave the file (#376 U3 review 5), by the one rule (`heardName`). True when what is shown changed. */
-  private hear(fileId: string, heard: NameSeen): boolean {
+  /**
+   * A name the server gave the file (#376 U3 review 6), by the one rule (`hearName`): not sure, its conversation's list
+   * is read again. True when what is shown changed.
+   */
+  private hear(fileId: string, heard: NameHeard, conversationId?: string): boolean {
+    if (conversationId !== undefined) this.where.set(fileId, conversationId);
     const was = this.names.get(fileId);
-    if (!was) {
-      this.names.set(fileId, { held: [heard], seen: new Set([heard.name]) });
-      return true;
+    const { state, recheck } = hearName(was, heard);
+    this.names.set(fileId, state);
+    if (recheck) this.recheck(conversationId ?? this.where.get(fileId));
+    return !was || shownName(state) !== shownName(was);
+  }
+
+  /**
+   * The conversation's list read again (#376 U3 review 6) — started after the name that made one not sure came, so its
+   * names settle (`hearName`). One at a time by conversation; asked again meanwhile, once more after it. A read that
+   * fails settles nothing (its kind until a later list).
+   */
+  private recheck(conversationId: string | undefined): void {
+    if (conversationId === undefined) return;
+    const on = this.rechecks.get(conversationId);
+    if (on) {
+      on.again = true;
+      return;
     }
-    was.seen.add(heard.name);
-    const before = shownName(was.held);
-    was.held = heardName(was.held, heard);
-    return shownName(was.held) !== before;
+    const run = { again: false };
+    const generation = this.generation;
+    this.rechecks.set(conversationId, run);
+    void (async () => {
+      do {
+        run.again = false;
+        // After the answer that asked for it is taken in (its read goes on first).
+        await Promise.resolve();
+        if (generation !== this.generation) return;
+        await this.read(conversationId).catch(() => undefined);
+      } while (run.again && generation === this.generation);
+    })().finally(() => {
+      if (this.rechecks.get(conversationId) === run) this.rechecks.delete(conversationId);
+    });
   }
 
   /** A file named anew outside a read (a message's name): every list that has it, and everyone, hears of it. */

@@ -8,7 +8,7 @@ import { syntheticSecret } from "../../server/test/helpers/stored-name.js";
 import { scrubName } from "../../server/src/files/store.js";
 import { FileRef } from "../src/chat/Parts.js";
 import { FileViewContext } from "../src/files/context.js";
-import { BigUploads, BigUploadsContext } from "../src/chat/big-upload.js";
+import { BigUploads, BigUploadsContext, type BigDeps } from "../src/chat/big-upload.js";
 
 // #376 U3 review 5. Only synthetic values. Mask counts can decrease as covered ranges grow.
 const f = (name: string) =>
@@ -43,7 +43,9 @@ function sample(count: number, ext = ".m4a") {
   return { raw, s, before, after };
 }
 function account() {
-  const b = new BigUploads("account", { window: undefined });
+  // A list read again (#376 U3 review 6: a name not sure) never answers here: the tests read the lists themselves.
+  const api = { list: () => new Promise<never>(() => {}) } as unknown as BigDeps["api"];
+  const b = new BigUploads("account", { window: undefined, api });
   const l = b.lists;
   const read = (name: string) => l.read("C", undefined, async () => [f(name)]);
   const show = (name: string, preview = true) =>
@@ -118,7 +120,8 @@ it("same count: previous read returns across a masked answer", async () => {
   await read(raw);
   const resolve = late();
   l.saved([f(after)]);
-  expect(l.nameOf("F") === after).toBe(true);
+  // An answer of a time not known, named otherwise (#376 U3 review 6): not sure — its kind.
+  expect(l.nameOf("F")).toBeUndefined();
   await resolve(before);
   expect([!!l.nameOf("F")?.includes(s), !!l.latest("C")?.[0]?.name.includes(s)]).toEqual([false, false]);
 });
@@ -134,10 +137,17 @@ it("same count: recover message name on a list started after conflict", async ()
   const { s, before, after } = sample(1);
   const { l, read, show } = account();
   await read(after);
-  // The account's name masks all the message's does and more (the server's own masks): it, at once — never the
-  // message's. A message name the account's cannot be put before or after (by its kind until a list read after it):
-  // big-upload.test.ts, U3r5.
-  expect([show(before).includes(s), show(before).split(after).length - 1]).toEqual([false, 3]);
+  // A message's name other than the account's, its time not known (#376 U3 review 6 — never by what either masks): by
+  // its kind, never the message's.
+  expect([
+    show(before).includes(s),
+    show(before).split(after).length - 1,
+    show(before).includes("M4A 파일"),
+  ]).toEqual([false, 0, true]);
+  // Heard by the account (the page's effect): not sure until a list read after it — that list's name, the message's
+  // settled against.
+  l.heardIn("F", before, "C");
+  expect(l.nameOf("F")).toBeUndefined();
   await read(after);
   expect(l.nameOf("F") === after).toBe(true);
   expect(show(before).split(after).length - 1).toBe(3);

@@ -1152,7 +1152,9 @@ it("review3 masked then missing then old upload reply", async () => {
   t.list.mockImplementationOnce(() => next.promise);
   up.resolve(f);
   await t.tick();
-  expect(t.b.lists.nameOf("FB")?.includes(n.s)).toBe(false);
+  // The answer's name (its request started before the lists that named it masked) proves nothing by time (#376 U3
+  // review 6): by its kind until the list read again (held here) settles it.
+  expect(t.b.lists.nameOf("FB")).toBeUndefined();
   expect([
     t.chips().some((c) => c.attrs.get("title")?.includes(n.s)),
     t.b.lists.latest("CA")?.some((x) => x.name.includes(n.s)),
@@ -1411,9 +1413,22 @@ async function review6Names(suffix = "") {
   return { initial, first, second };
 }
 it("review6 a chain followed by a merged range does not make the first label newer", async () => {
-  const { masksFurther } = await import("../src/chat/big-upload.js");
+  // `masksFurther` is gone (decision A): two names whose time proves nothing — overlapping, or one of a time not
+  // known — in either order, never the first by what it says; the list is read again.
+  const { hearName, shownName } = await import("../src/chat/big-upload.js");
   const { first, second } = await review6Names();
-  expect(masksFurther(first.name, second.name)).toBe(false);
+  for (const [a, b] of [
+    [first.name, second.name],
+    [second.name, first.name],
+  ])
+    for (const from of [2, 0]) {
+      const got = hearName(hearName(undefined, { name: a!, from: 1, to: 4 }).state, {
+        name: b!,
+        from,
+        to: 3,
+      });
+      expect([shownName(got.state) === first.name, got.recheck]).toEqual([false, true]);
+    }
 });
 for (const reverse of [false, true])
   it("review6 overlapping lists must not pick the earlier label, reverse=" + reverse, async () => {
@@ -1461,10 +1476,15 @@ it("review6 an old duplicate after the list that resolved a conflict", async () 
   const p = l.read("CA", undefined, () => old.promise);
   const q = l.read("CA", undefined, () => current.promise);
   await l.read("CA", undefined, async () => [first]);
+  // Decision A: the conflict asks for the list again (held here, to see the kind meanwhile).
+  const again = held<UploadedFile[]>();
+  t.list.mockImplementationOnce(() => again.promise);
   current.resolve([second]);
   await q;
   await t.tick();
   expect(l.nameOf("FA")).toBeUndefined();
+  again.resolve([second]);
+  await t.tick();
   t.db.list = [second];
   await l.read("CA", undefined, async () => [second]);
   await t.tick();
