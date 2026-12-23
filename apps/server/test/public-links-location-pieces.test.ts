@@ -4,6 +4,9 @@ import { markdownHtml } from "../src/artifacts/markdown.js";
 import { checkVersion, countMapLinks } from "../src/public-links/check.js";
 import { readMarkdown } from "../src/public-links/markdown-links.js";
 import {
+  BLOCK_LINES,
+  blockLineDocuments,
+  type BlockLines,
   manyLineDocuments,
   MORE_LINES,
   MORE_MARKS,
@@ -27,6 +30,10 @@ import {
 const SPACED_PARTS = 3;
 const MANY = [362, 363, 364, 365].map((seed) => [seed, 10_000] as const);
 const PIECED = [362, 363, 364, 365].map((seed) => [seed, 20_000] as const);
+
+const BLOCKED = (["listed", "tabled"] satisfies BlockLines[]).flatMap((of) =>
+  [362, 363].map((seed) => [of, seed, 20_000] as const),
+);
 
 const counts = (content: string) => {
   const html = markdownHtml(content);
@@ -110,6 +117,22 @@ const sameText = (text: string, blocks: string[]): boolean => {
 const comparable = (content: string, html: string) =>
   !content.includes("$") && !/<a href="[^"]*"(?: title="[^"]*")?>(?:(?!<\/a>)[^])*<sup/.test(html);
 
+const textDifferences = (documents: string[]) => {
+  const differ: object[] = [];
+  let compared = 0;
+  for (const content of documents) {
+    const { html, check, page } = counts(content);
+    if (check !== page) differ.push({ content, check, page });
+    else if (comparable(content, html)) {
+      compared++;
+      const read = readText(content);
+      const shown = pageText(html);
+      if (!sameText(read, shown)) differ.push({ content, read, shown });
+    }
+  }
+  return { differ, compared };
+};
+
 describe("rounds 12 and 13 (#362): documents drawn at random — the renderer's count and text of each", () => {
   it("the generators: their lines and documents, as many as they say", () => {
     expect([MORE_TEXTS.length, MORE_MARKS.length, MORE_LINES.length, MORE_TAILS.length]).toEqual([
@@ -119,6 +142,10 @@ describe("rounds 12 and 13 (#362): documents drawn at random — the renderer's 
       26, 7, 182, 4,
     ]);
     expect(PIECES.length).toBe(79);
+    expect(Object.values(BLOCK_LINES).map((l) => [l.texts.length, l.marks.length])).toEqual([
+      [31, 23],
+      [29, 18],
+    ]);
     const spaced = Array.from({ length: SPACED_PARTS }, (_, k) => spacedDocuments(k, SPACED_PARTS)).flat();
     const many = MANY.flatMap(([seed, n]) => manyLineDocuments(n, seed));
     expect(spaced.length).toBe(182 * 182);
@@ -148,18 +175,17 @@ describe("rounds 12 and 13 (#362): documents drawn at random — the renderer's 
     "round 13: short pieces one after another, their text too — seed %i, %i documents",
     { timeout: 60_000 },
     (seed, n) => {
-      const differ: object[] = [];
-      let compared = 0;
-      for (const content of piecedDocuments(n, seed)) {
-        const { html, check, page } = counts(content);
-        if (check !== page) differ.push({ content, check, page });
-        else if (comparable(content, html)) {
-          compared++;
-          const read = readText(content);
-          const shown = pageText(html);
-          if (!sameText(read, shown)) differ.push({ content, read, shown });
-        }
-      }
+      const { differ, compared } = textDifferences(piecedDocuments(n, seed));
+      expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
+      expect(compared).toBeGreaterThan(n / 2);
+    },
+  );
+
+  it.each(BLOCKED)(
+    "round 13: two to eight short lines of blocks (%s), their text too — seed %i, %i documents",
+    { timeout: 60_000 },
+    (of, seed, n) => {
+      const { differ, compared } = textDifferences(blockLineDocuments(of, n, seed));
       expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
       expect(compared).toBeGreaterThan(n / 2);
     },

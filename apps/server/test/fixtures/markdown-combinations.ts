@@ -318,3 +318,60 @@ export function piecedDocuments(count: number, seed: number): string[] {
   }
   return out;
 }
+
+/**
+ * #362 review round 13: up to eight short lines of blocks — lists, items' ends and HTML blocks (`listed`), tables and
+ * the lines after them (`tabled`). Few words, so the same containers go on and end next to each other often.
+ */
+export const BLOCK_LINES = {
+  listed: {
+    texts: [
+      ...["", "", "a", "a  ", "\ta", "    a", H, "/maps", `<!A>${H}`, `--> ${H}`],
+      ...[
+        "<div>",
+        "<div>\t",
+        "</div>a",
+        "<x>",
+        "<!A>",
+        "<!-- a",
+        "-->",
+        "<pre>",
+        "</pre>",
+        "<?a",
+        "?>",
+        "a <b>",
+      ],
+      ...["# h", "***", "===", "~~~", "[r]: x", "[^n]", "a|b", "|-|", "-|-"],
+    ],
+    marks: [
+      ...["", "", "- ", "- ", "  ", "  ", "  ", "    ", "- - ", "  - ", "> ", "> - ", ">   "],
+      ...["[^n]: ", "- [^m]: ", "      ", "1. ", "   ", "-", "+ ", "- > ", "  > ", "  >"],
+    ],
+  },
+  tabled: {
+    texts: [
+      ...["", "a", "b|c", "|-|", "-|-", "|-|-|", "- | -", ":-", "|", "||", `${H}/maps|a`, `${H}/maps|a|b`],
+      ...[`[r]: ${G}`, "[x][r]|x", "|[n^", "x|[^n]", "x|y|[^n]", "<x>", "<x>|a", `<!-- ${H}|`, "x|-->"],
+      ...["# h", "***", "~~~", "    a", "a|`b", "c`|d", "a\\|b", "---"],
+    ],
+    marks: [
+      ...["", "", "", "> ", "> ", "- ", "  ", "  ", "1. ", "[^n]: ", "    ", "> - ", ">   ", "- > "],
+      ...["  > ", "   ", ">", "\t"],
+    ],
+  },
+} as const;
+export type BlockLines = keyof typeof BLOCK_LINES;
+
+export function blockLineDocuments(of: BlockLines, count: number, seed: number): string[] {
+  const next = draws(seed);
+  const { texts, marks } = BLOCK_LINES[of];
+  const out: string[] = [];
+  for (let k = 0; k < count; k++) {
+    const lines = Array.from(
+      { length: 2 + next(7) },
+      () => marks[next(marks.length)]! + texts[next(texts.length)]!,
+    );
+    out.push(lines.join("\n") + MORE_TAILS[next(MORE_TAILS.length)]!);
+  }
+  return out;
+}

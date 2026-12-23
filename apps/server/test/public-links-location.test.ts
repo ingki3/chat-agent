@@ -1260,6 +1260,8 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
     ["…in an item: none is", `- [^m]: x\n    - ${H}/maps\n  y`, 1],
     ["a quote ended there: its line ending is written", `[^n]: [r]: x\n- > 1.\n- ${H}/maps\ny`, 1],
     ["…an empty item alone: none is", `[^n]: [r]: x\n-\n- ${H}/maps\ny`, 0],
+    ["a blank line after an empty item, the list going on: none", `[^n]: [r]: x\n-\n\n- ${H}/maps\ny`, 0],
+    ["…another list: written", `[^n]: [r]: x\n-\n\n+ ${H}/maps\ny`, 1],
   ])("the line ending where a container ends: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });
@@ -1280,8 +1282,45 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
     ["an inner list that is loose, the outer not", `- <!A>${H}\n  /maps\n  - a\n\n    b`, 1],
     ["a heading between them", `- <!A>${H}\n  # x\n  /maps`, 0],
     ["the list loose", `- <!A>${H}\n  /maps\n\n- a`, 0],
+    ["…by the blank line that ends an HTML block (kind 6)", `- <div>\n\n  <!A>${H}\n  /maps`, 0],
+    ["…(kind 7, begun on a lazy line)", `- a\n<x>\n\n  <!A>${H}\n  /maps`, 0],
+    ["…in the item before", `- <div>\n\n- <!A>${H}\n  /maps`, 0],
+    ["…a blank line inside an HTML block does not make it so", `- <!-- a\n\n  --><!A>${H}\n  /maps`, 1],
     ["no item", `<!A>${H}\n/maps`, 0],
   ])("one text in a tight list's item: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  /** Which list is loose: seen in whether a tight item's texts are one (above). */
+  it.each([
+    ["a paragraph between two lists: each its own", `- <!A>${H}\n  /maps\n\nc\n\n- d`, 1],
+    ["…a definition", `- <!A>${H}\n  /maps\n\n[r]: x\n\n- d`, 1],
+    ["…a quote", `- <!A>${H}\n  /maps\n\n> c\n\n- d`, 1],
+    ["…a footnote", `- <!A>${H}\n  /maps\n\n[^n]: c\n\n- d`, 1],
+    ["a list begun in the item after a blank line: loose", `- <!A>${H}\n  /maps\n\n  - d`, 0],
+    ["…in a quote there", `- <!A>${H}\n  /maps\n\n  > - d`, 0],
+    ["…with another mark", `- <!A>${H}\n  /maps\n  - b\n\n  + c`, 0],
+    ["the inner list's next item: that list only", `- <!A>${H}\n  /maps\n  - b\n\n  - c`, 1],
+    ["…which begins with a list", `- <!A>${H}\n  /maps\n  - b\n\n  - - c`, 1],
+    ["a quote's blank line is no blank line of the item's", `- > a\n  >\n  b\n  <!-- ${H}/maps\n  y`, 0],
+    ["…a quote of a heading", `- > # a\n  >\n  b\n  <!-- ${H}/maps\n  y`, 0],
+    ["…nor one between two items", `- > a\n  >\n- b\n  <!-- ${H}/maps\n  y`, 0],
+    ["…with one after the quote it is", `- > a\n  >\n\n  b\n  <!-- ${H}/maps\n  y`, 1],
+    ["…or before it", `- > a\n\n  >\n  b\n  <!-- ${H}/maps\n  y`, 1],
+    ["…a list in the quote is loose", `> - a\n>\n>   b\n>   <!-- ${H}/maps\n>   y`, 1],
+  ])("a loose list: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  /** Right after a table a lazy line is tried as its next row only (micromark's GFM table), so it heads no new one. */
+  it.each([
+    ["a quote's table", `> h\n> |-|\n${H}/maps|a\n|-|-|`, 0],
+    ["…an item's", `- h\n  |-|\n${H}/maps|a\n|-|-|`, 0],
+    ["…a footnote's", `[^n]: h\n    |-|\n${H}/maps|a\n|-|-|\n\n[^n]`, 0],
+    ["the paragraph's second line does", `> h\n> |-|\nz\n${H}/maps|a\n|-|-|`, 1],
+    ["after a blank line in the quote it does", `> h\n> |-|\n>\n${H}/maps|a\n|-|-|`, 1],
+    ["in a new item it does", `> h\n> |-|\n- ${H}/maps|a\n  |-|-|`, 1],
+  ])("a lazy line right after a table: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });
 
