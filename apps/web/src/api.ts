@@ -275,6 +275,8 @@ async function ask(
   body?: unknown,
   headers: Record<string, string> = {},
   signal?: AbortSignal,
+  /** Refusals whose status alone gives their code (the caller knows its route has one reason for it). */
+  byStatus?: Readonly<Record<number, string>>,
 ): Promise<Answer> {
   let res: Response;
   try {
@@ -312,6 +314,13 @@ async function ask(
     void res.body?.cancel().catch(() => {});
     if (res.status === 401 || res.status === 403) reauthenticateOuter();
     throw new ApiError(res.status, "unknown", {});
+  }
+  // Settled as the status comes: nothing that happens to its body — cut off, never ending, the request given up on
+  // meanwhile — changes it (#376 integration review 2).
+  const settled = byStatus?.[res.status];
+  if (settled) {
+    void res.body?.cancel().catch(() => {});
+    throw new ApiError(res.status, settled, {});
   }
   let text = "";
   try {
@@ -908,6 +917,8 @@ export const overLimitText = (limit: number) => `${limit / MB}MB를 넘어서 �
 export const BIG_PROGRESS_TEXT = (percent: number) => `나눠 보내는 중 ${percent}%`;
 export const BIG_WAITING_TEXT = "연결을 기다리는 중이에요. 연결되면 이어서 보낼게요.";
 export const BIG_QUEUED_TEXT = "차례를 기다리는 중";
+/** What the server refuses a big upload's start, piece or finish for with these statuses — one reason each. */
+const BIG_BY_STATUS: Readonly<Record<number, string>> = { 410: "upload_expired", 507: "upload_disk_full" };
 /** A big upload that the server dropped for its time (#376 Q3 A — the same server, `boot` unchanged). */
 export const BIG_EXPIRED_TEXT = "오래 멈춰서 올리지 못했어요. 처음부터 다시 올려 주세요.";
 /** …and one a restart cut off (another `boot`). */
@@ -1112,6 +1123,7 @@ export const files = {
         body,
         accountHeader(account),
         signal,
+        BIG_BY_STATUS,
       ),
     ),
   putPiece: async (
@@ -1131,6 +1143,7 @@ export const files = {
         piece,
         { [PIECE_SHA_HEADER]: sha256, ...accountHeader(account) },
         signal,
+        BIG_BY_STATUS,
       ),
     ),
   finishBig: async (
@@ -1147,6 +1160,7 @@ export const files = {
         undefined,
         accountHeader(account),
         signal,
+        BIG_BY_STATUS,
       ),
     ),
   /**

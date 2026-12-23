@@ -20,9 +20,9 @@ import {
  * The same page carries on after a break (Q2 A): a request the network lost (or that took past its deadline, or
  * answered by something in front of the server) is sent again — at once when the browser says it is online again,
  * else every 5 s — from where the server is (a piece it already has is taken again by its bytes, a finish asked again
- * answers with the file). A refusal of the server is not sent again — unless its body was lost on the way: then its
- * status says it (410, 507), or the same request asks for it again. An hour without any piece taken, and the server
- * dropped it too (Q3 A).
+ * answers with the file). A refusal of the server is not sent again — 410 and 507 are said by their status as it comes
+ * (`api.ts`), and any other whose body was lost on the way is asked for again by the same request. An hour without any
+ * piece taken since its turn came, and the server dropped it too (Q3 A): looked at right before every request.
  */
 export type BigEntry = {
   uploadId: string;
@@ -79,13 +79,6 @@ export function isBreak(e: unknown): boolean {
   if (e instanceof ResponseReadError) return e.build !== "mismatch";
   return true;
 }
-
-/**
- * What a refusal says by its status alone, its body lost on the way (#376 integration review): a big upload's requests
- * get these two for one reason each. Every other one is asked for again — the server answers a request sent again the
- * same way (or as things are by then), nothing done twice.
- */
-const SAID_BY_STATUS: Readonly<Record<number, string>> = { 410: "upload_expired", 507: "upload_disk_full" };
 
 class Stopped extends Error {}
 
@@ -857,6 +850,8 @@ export class BigUploads {
         ),
       ]);
       if (job.stopped) return;
+      // Its hour starts with its turn: waiting behind another file is no break.
+      job.lastTaken = this.deps.now();
       // Room for it in its conversation, read right before its start (#376 review 3 — it may have waited its turn
       // while the places filled): the places rule (U3 I3-3) on the newest list, with the uploads there under way
       // before it — never itself, never one whose file is in the list already. None: it fails as the slot check says,
@@ -899,6 +894,7 @@ export class BigUploads {
           return api.finishBig(id, job.uploadId, this.account, signal);
         },
         timing.callMs,
+        true,
       );
       job.state = "done";
       job.file = file;
@@ -950,11 +946,24 @@ export class BigUploads {
   /**
    * One request, sent again after every break until it is answered (or the upload stops, or its keep time is over).
    * Cut (its deadline, offline, ✕), it is over at once — whether the request itself stops or not (review 4).
+   * `once`: sent one more time after the keep time — a finish, whose file may be stored already (its answer lost); if
+   * not, the server refuses it as expired.
    */
-  private async again<T>(job: Job, call: (signal: AbortSignal) => Promise<T>, deadline: number): Promise<T> {
+  private async again<T>(
+    job: Job,
+    call: (signal: AbortSignal) => Promise<T>,
+    deadline: number,
+    once = false,
+  ): Promise<T> {
     const { now, timing } = this.deps;
     for (;;) {
       if (job.stopped || this.closed) throw new Stopped();
+      // Nothing taken for the server's keep time: it dropped the upload too (Q3 A). Here, so that every way to a
+      // request — the wait's end, `online` — passes it.
+      if (now() - job.lastTaken > timing.keepMs) {
+        if (!once) throw new ApiError(410, "upload_expired");
+        once = false;
+      }
       const ctl = new AbortController();
       job.abort = ctl;
       const timer = setTimeout(() => ctl.abort(), deadline);
@@ -972,12 +981,9 @@ export class BigUploads {
         return r;
       } catch (e) {
         if (job.stopped || this.closed) throw new Stopped();
-        const unread = e instanceof ApiError && e.unread ? e.status : undefined;
-        const said = unread && SAID_BY_STATUS[unread];
-        if (said) throw new ApiError(unread, said);
-        if (unread === undefined && !isBreak(e)) throw e;
-        // Nothing taken for the server's keep time: it dropped the upload too (Q3 A).
-        if (now() - job.lastTaken > timing.keepMs) throw new ApiError(410, "upload_expired");
+        // A refusal whose body was lost: the server answers the same request the same way (or as things are by then),
+        // nothing done twice.
+        if (!(e instanceof ApiError && e.unread) && !isBreak(e)) throw e;
         if (!job.waiting) {
           job.waiting = true;
           this.changed();
