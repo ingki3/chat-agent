@@ -118,10 +118,7 @@ const audio = (bytes: number, name = "녹음.m4a") =>
   new File([new Uint8Array(bytes)], name, { type: "audio/mp4" });
 const clock = { t: 1_000_000 };
 const QUICK = { ...BIG_TIMING, retryMs: 20 };
-function uploads(
-  server: ReturnType<typeof fakeServer>,
-  o: { win?: FakeWindow; timing?: typeof BIG_TIMING } = {},
-) {
+function uploads(server: { api: BigDeps["api"] }, o: { win?: FakeWindow; timing?: typeof BIG_TIMING } = {}) {
   const win = o.win ?? new FakeWindow();
   const b = new BigUploads("user-1", {
     api: server.api,
@@ -1867,5 +1864,105 @@ describe("U3r6 — a file's name by time alone; another name whose time proves n
     numbered.saved([f(`가-${R}-2.m4a`)], numbered.tick());
     unnumbered.saved([f(`가-${R}-2.m4a`)]);
     expect([numbered.nameOf("F1"), unnumbered.nameOf("F1")]).toEqual([`가-${R}-2.m4a`, undefined]);
+  });
+});
+
+// ---- a refusal whose status came and whose body did not (integration review of PR #389, P1) ----
+
+describe("a refusal whose body is lost on the way — read by the real api.ts (#376 integration review)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const answer = (status: number, body: BodyInit, type = "application/json; charset=utf-8") =>
+    new Response(body, { status, headers: { "content-type": type } });
+  const told = (status: number, body: unknown) => () => answer(status, JSON.stringify(body));
+  /** The status and the content type arrive; reading the body fails. */
+  const lost = (status: number) => () =>
+    answer(status, new ReadableStream({ start: (c) => c.error(new TypeError("terminated")) }));
+
+  /** The page's own requests over a scripted `fetch`: what `what` gets, in turn (the last one again after that). */
+  function wired(what: "uploads" | "pieces" | "finish", answers: (() => Response)[]) {
+    const asked: string[] = [];
+    const reload = vi.fn();
+    vi.stubGlobal("window", { location: { reload } });
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.endsWith("/files")) return told(200, { items: [] })();
+      const kind = url.endsWith("/uploads") ? "uploads" : url.includes("/pieces/") ? "pieces" : "finish";
+      if (kind === what) {
+        asked.push(url);
+        return (answers.length > 1 ? answers.shift()! : answers[0]!)();
+      }
+      return kind === "uploads"
+        ? told(201, { pieceBytes: 100, pieces: 1, received: 0, boot: "boot-1" })()
+        : told(200, { received: 25 })();
+    });
+    const { b } = uploads({ api: files });
+    b.add({ uploadId: "u1", file: audio(25), conversation: B, fromNewChat: false });
+    return { b, asked, reload, failed: () => until(() => entry(b, "u1")?.state === "failed") };
+  }
+
+  it.each([
+    ["a piece past its time", "pieces", 410, "upload_expired"],
+    ["a start without room", "uploads", 507, "upload_disk_full"],
+    ["a piece without room", "pieces", 507, "upload_disk_full"],
+  ] as const)("%s (%s, %i): its status says it all — final at once", async (_n, what, status, code) => {
+    const t = wired(what, [lost(status)]);
+    await t.failed();
+    expect(entry(t.b, "u1")?.error).toBe(errorText(new ApiError(status, code)));
+    expect(t.asked).toHaveLength(1);
+  });
+
+  it.each([
+    ["too_many_uploads", lost(429)],
+    ["too_many_recent_uploads", lost(429)],
+    ["too_many_uploads", () => answer(429, '{"error":"too_ma')],
+    ["too_many_uploads", () => answer(429, "")],
+  ] as const)("a start refused with %s: asked again, then its own words", async (code, first) => {
+    const t = wired("uploads", [first, told(429, { error: code })]);
+    await t.failed();
+    expect(entry(t.b, "u1")?.error).toBe(errorText(new ApiError(429, code)));
+    expect(t.asked).toHaveLength(2);
+  });
+
+  it.each([
+    ["the same server", "boot-1", BIG_EXPIRED_TEXT],
+    ["another server", "boot-2", BIG_RESTARTED_TEXT],
+  ])("an unknown upload (404), %s: asked again for its `boot`", async (_n, boot, words) => {
+    const t = wired("finish", [lost(404), told(404, { error: "upload_not_found", boot })]);
+    await t.failed();
+    expect(entry(t.b, "u1")?.error).toBe(words);
+    expect(t.asked).toHaveLength(2);
+  });
+
+  it("lost every time: waiting, and over with the server's keep time", async () => {
+    const t = wired("pieces", [lost(429)]);
+    await until(() => entry(t.b, "u1")?.waiting === true && t.asked.length > 2);
+    clock.t += BIG_TIMING.keepMs + 1;
+    await t.failed();
+    expect(entry(t.b, "u1")?.error).toBe(BIG_EXPIRED_TEXT);
+  });
+
+  it("✕ while it is asked again: nothing more of it is sent", async () => {
+    const t = wired("pieces", [lost(429)]);
+    await until(() => entry(t.b, "u1")?.waiting === true);
+    t.b.cancel("u1");
+    const asked = t.asked.length;
+    await new Promise((r) => setTimeout(r, QUICK.retryMs * 4));
+    expect([t.b.list(), t.asked.length]).toEqual([[], asked]);
+  });
+
+  // Controls: unchanged by the fix.
+  it.each([401, 403, 404, 410, 429])(
+    "a %i page that is not JSON: final at once, as before",
+    async (status) => {
+      const t = wired("pieces", [() => answer(status, "<html>", "text/html")]);
+      await t.failed();
+      expect(entry(t.b, "u1")?.error).toBe(errorText(new ApiError(status, "unknown")));
+      expect(t.asked).toHaveLength(1);
+    },
+  );
+
+  it("any other request keeps its error: the status, `unknown`, an empty body", async () => {
+    vi.stubGlobal("fetch", async () => lost(410)());
+    await expect(files.extract("F1")).rejects.toMatchObject({ status: 410, code: "unknown", body: {} });
   });
 });
