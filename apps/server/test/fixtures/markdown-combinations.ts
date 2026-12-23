@@ -7,10 +7,12 @@ import { G } from "./map-link-inputs.js";
  * one grammar, and documents are lines joined:
  * - `twoLineDocuments`: every line followed by every line (`LINES`: 7 marks × 68 lines = 476 lines, 226,576 documents),
  *   each with a start (a byte order mark on every seventh) and an ending that uses what was defined (`TAILS`, in turn);
- * - `manyLineDocuments`: three to six lines drawn from more of each (`MORE_LINES`: 20 marks × 137 lines), with the
+ * - `manyLineDocuments`: three to six lines drawn from more of each (`MORE_LINES`: 22 marks × 164 lines), with the
  *   same starts and more endings — a fixed seed, so the same documents every run.
  * - `spacedDocuments` (review round 13): every line followed by every line again, of lines where a space, a tab or a line
  *   ending decides — an address in two parts (`SPACED_TEXTS`), GFM tasks, a tag alone before a delimiter row.
+ * - `piecedDocuments` (round 13): three to sixteen short pieces (`PIECES`: marks, delimiters, halves of an address, spaces,
+ *   line endings) one after another, wherever a line ends — lines made of what no list of lines has.
  * Each is small: the renderer reads them all (`public-links-location-combos.test.ts`).
  */
 
@@ -108,6 +110,18 @@ export function twoLineDocuments(part: number, parts: number): string[] {
       out.push(`${t % 7 === 0 ? BOM : ""}${LINES[x]}\n${LINES[y]}${TAILS[t % TAILS.length]}`);
     }
   return out;
+}
+
+/** mulberry32 (32-bit integer steps: exact, unlike a product past 2^53 in doubles): integers under `n`, from a seed. */
+function draws(seed: number): (n: number) => number {
+  let state = seed >>> 0;
+  return (n) => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let z = state;
+    z = Math.imul(z ^ (z >>> 15), z | 1);
+    z ^= z + Math.imul(z ^ (z >>> 7), z | 61);
+    return Math.floor((((z ^ (z >>> 14)) >>> 0) / 4_294_967_296) * n);
+  };
 }
 
 /** An address without its protocol: with `/maps` after it, one — a tab or a line ending between them, not a space. */
@@ -259,20 +273,48 @@ export const MORE_TAILS = [...TAILS, "\n\n[^n] [^m]", `\n\n[r]: ${G}`, "\n", "\n
 
 /** `count` documents of three to six lines drawn from `MORE_LINES` (seeded: the same every run). */
 export function manyLineDocuments(count: number, seed: number): string[] {
-  // mulberry32 (32-bit integer steps: exact, unlike a product past 2^53 in doubles).
-  let state = seed >>> 0;
-  const next = (n: number) => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let z = state;
-    z = Math.imul(z ^ (z >>> 15), z | 1);
-    z ^= z + Math.imul(z ^ (z >>> 7), z | 61);
-    return Math.floor((((z ^ (z >>> 14)) >>> 0) / 4_294_967_296) * n);
-  };
+  const next = draws(seed);
   const out: string[] = [];
   for (let k = 0; k < count; k++) {
     const lines: string[] = [];
     for (let j = 3 + next(4); j > 0; j--) lines.push(MORE_LINES[next(MORE_LINES.length)]!);
     out.push(`${next(7) === 0 ? BOM : ""}${lines.join("\n")}${MORE_TAILS[next(MORE_TAILS.length)]}`);
+  }
+  return out;
+}
+
+/** Review round 13: short pieces — an address's halves the most, so that what joins them decides. */
+export const PIECES = [
+  ...[H, H, H, "/maps", "/maps", "/maps", G, "a", "b"],
+  ...["\t", "\t", " ", " ", "  ", "    ", "\n", "\n", "\n", "\n", "\n", "\n\n", "\r", "\r\n"],
+  ...["> ", ">", "- ", "-", "-\t", "1. ", "[^n]: ", "[^n]: ", "[^n]: ~~~\n", "[^n]: a\n", "[^n]"],
+  ...[
+    "[x]",
+    "[x] ",
+    "[ ]",
+    "[r]: x\n",
+    "[",
+    "[",
+    "](x)",
+    "](x)",
+    `](${G})`,
+    "![",
+    "![b](y)",
+    "![](javascript:x)",
+  ],
+  ...["`", "`", "$", "$", "$$\n", "~~~\n", "*", "**", "_", "~", "~~", "~~", "\\", "&#32;", "&#9;"],
+  ...['<a b="', '">', "<x>", "<!-- ", "-->", "<div>", "<style>", "</style>", "<http://a>", "<http://a> "],
+  ...["|", "|-|\n", "-|-\n", "# ", "===\n", "---\n", "***\n", "[a](x\n't')"],
+];
+export const PIECES_TAILS = ["", "", `\n\n[x]: ${G}`, "\n\n[^n]"];
+
+export function piecedDocuments(count: number, seed: number): string[] {
+  const next = draws(seed);
+  const out: string[] = [];
+  for (let k = 0; k < count; k++) {
+    let s = "";
+    for (let j = 3 + next(14); j > 0; j--) s += PIECES[next(PIECES.length)]!;
+    out.push(s + PIECES_TAILS[next(PIECES_TAILS.length)]);
   }
   return out;
 }

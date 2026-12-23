@@ -10,6 +10,8 @@ import {
   MORE_MARKS,
   MORE_TAILS,
   MORE_TEXTS,
+  piecedDocuments,
+  PIECES,
   SPACED_LINES,
   SPACED_MARKS,
   SPACED_TAILS,
@@ -28,6 +30,7 @@ import {
 const TWO_PARTS = 16;
 const SPACED_PARTS = 3;
 const MANY = [362, 363, 364, 365].map((seed) => [seed, 10_000] as const);
+const PIECED = [362, 363, 364, 365].map((seed) => [seed, 30_000] as const);
 
 const differences = (documents: string[]) => {
   const differ: { content: string; check: number; page: number }[] = [];
@@ -48,6 +51,7 @@ describe("round 12 (#362): grammars joined — the renderer's count of each docu
     expect([SPACED_TEXTS.length, SPACED_MARKS.length, SPACED_LINES.length, SPACED_TAILS.length]).toEqual([
       26, 7, 182, 4,
     ]);
+    expect(PIECES.length).toBe(79);
     const two = Array.from({ length: TWO_PARTS }, (_, k) => twoLineDocuments(k, TWO_PARTS)).flat();
     const spaced = Array.from({ length: SPACED_PARTS }, (_, k) => spacedDocuments(k, SPACED_PARTS)).flat();
     const many = MANY.flatMap(([seed, n]) => manyLineDocuments(n, seed));
@@ -83,6 +87,15 @@ describe("round 12 (#362): grammars joined — the renderer's count of each docu
     { timeout: 60_000 },
     (seed, n) => {
       const differ = differences(manyLineDocuments(n, seed));
+      expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
+    },
+  );
+
+  it.each(PIECED)(
+    "round 13: short pieces one after another — seed %i, %i documents",
+    { timeout: 60_000 },
+    (seed, n) => {
+      const differ = differences(piecedDocuments(n, seed));
       expect(differ.length, JSON.stringify(differ.slice(0, 8))).toBe(0);
     },
   );

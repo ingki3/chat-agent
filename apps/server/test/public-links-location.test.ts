@@ -1204,6 +1204,36 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
   ])("a blank line's spaces where line endings are slurped, %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });
+
+  /** An `a` inside an `a` ends the outer one (HTML's parser): what follows is no link's text, one text with the rest. */
+  it.each([
+    ["a picture: its own address after it is an address again", `[![b](y)${G}](${G})`, 2],
+    ["a footnote's call", `[[^n]${G}](${G})\n\n[^n]: x`, 2],
+    ["an address in angle brackets", `[<http://a> ${G}](${G})`, 2],
+    ["no link inside: the link's own address, one", `[**${G}**](${G})`, 1],
+    ["a picture with no address is no link", `[![b](javascript:x)${G}](${G})`, 1],
+    ["what comes after the link is the same text", `[![b](y) ${H}](x)/maps`, 1],
+    ["…strikethrough begun before the inner link has no end", `[~a ![b](y) ${H}~/maps](x)`, 1],
+    ["…but ends one around the link", `~~[~a ![b](y) ${H}~/maps](x)~~`, 0],
+    ["…emphasis goes on after it", `[*a ![b](y) ${H}*/maps](x)`, 0],
+  ])("a link in a link's text: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["emphasis opens before a `~` (micromark's attention markers)", `${H}*~/maps***`, 0],
+    ["…and closes after one", `***${H}~*/maps`, 0],
+    ["math in a picture's description is not written", `![$${H}$/maps](x)`, 0],
+    ["a hard break in a picture's description leaves its line ending", `![${H}  \n/maps](x)`, 1],
+    ["…a backslash's too", `![${G}\\\n|](${G})`, 2],
+    ["an empty item with a quote's mark alone is not empty any more", `-\n  >\n\n    s\n[x]:${H}/maps`, 1],
+    ["indented code after an empty item that blank lines ended is one line", `-\n\n    ${H}\n    /maps`, 0],
+    ["…and interrupts no list", `-\n\n    a\n2. [r]:${H}/maps`, 0],
+    ["…a quote that a blank line ended: it goes on", `> -\n>\n\n    ${H}\n    /maps`, 1],
+    ["a task's check on the line after an empty item, not in it", `-\n[x] a${X}`, 0],
+  ])("found by the wider comparison: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
 });
 
 describe("a text version and a title: an address in its text", () => {
