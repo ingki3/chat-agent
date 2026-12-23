@@ -28,6 +28,7 @@ import {
   SIGNED_SHAPES,
   SWEEP_ROUND_11,
   SWEEP_ROUND_12,
+  SWEEP_ROUND_13,
 } from "./fixtures/markdown-growth.js";
 import {
   checkVersion,
@@ -1330,7 +1331,13 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     // The round 11 sweep: a bare address's domain tried from each `_` of a long one.
     // Round 11's review: a definition with no destination before long spaces, long fences before U+2028.
     // Round 12: what this round reads anew — footnote chains, labels over continuation lines, lazy HTML, U+0000.
-    markdown: { ...REVIEW_ROUND_10, ...SWEEP_ROUND_11, ...REVIEW_ROUND_11, ...SWEEP_ROUND_12 },
+    markdown: {
+      ...REVIEW_ROUND_10,
+      ...SWEEP_ROUND_11,
+      ...REVIEW_ROUND_11,
+      ...SWEEP_ROUND_12,
+      ...SWEEP_ROUND_13,
+    },
     svg: {
       nestedElements: (size) => `<svg xmlns="http://www.w3.org/2000/svg">${fill("<g>x", size)}`,
       entityText: (size) =>
@@ -1372,6 +1379,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         ...SWEEP_ROUND_11,
         ...REVIEW_ROUND_11,
         ...SWEEP_ROUND_12,
+        ...SWEEP_ROUND_13,
       };
       for (const name of [
         "openBracketsThenLinks",
@@ -1382,6 +1390,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         ...Object.keys(SWEEP_ROUND_11),
         ...Object.keys(REVIEW_ROUND_11),
         ...Object.keys(SWEEP_ROUND_12),
+        ...Object.keys(SWEEP_ROUND_13),
       ]) {
         const content = large[name]!(512 * KB);
         expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);

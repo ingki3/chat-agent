@@ -76,6 +76,34 @@ export const SWEEP_ROUND_12: Record<string, Family> = {
 };
 
 /**
+ * Round 13: what this round keeps or reads anew — tabs with their virtual spaces (in one line, in a text's spaces, after
+ * marks), a tag alone as a table's head, footnotes whose dropped line ending is worked out after the blocks, the
+ * padding of code spans over line endings, tasks' checks, empty items that blank lines end, links inside a link's text,
+ * emphasis beside `~`, blank lines in deep items.
+ */
+export const SWEEP_ROUND_13: Record<string, Family> = {
+  tabsInALine: (n) => padded(`a${"\t".repeat(n / 8)}b`, n),
+  tabbedWords: (n) => padded("a\t".repeat(n / 8), n),
+  tabsAfterMarks: (n) => padded("-\ta\n\t\tb\n".repeat(n / 24), n),
+  tabsInHtml: (n) => padded(`x <a b="${"\n\t\tc".repeat(n / 16)}">`, n),
+  tagsThatAreTableHeads: (n) => padded("a\n<x>\n|-|\n".repeat(n / 24), n),
+  tagsOnLazyLines: (n) => padded("> a\n<x>\n|-|\n".repeat(n / 24), n),
+  notesThatDrop: (n) => padded(`${"[^a]: ~~~\n".repeat(n / 24)}x`, n),
+  notesThenSlurped: (n) => padded(`${"- [^a]: b\n- [r]: x\n".repeat(n / 40)}\n[^a]`, n),
+  paddedCodeSpans: (n) => padded("`\na\n` ".repeat(n / 16), n),
+  paddedMath: (n) => padded("$\na\n$ ".repeat(n / 512), n),
+  tasks: (n) => padded("- [x] a\n".repeat(n / 16), n),
+  nestedTask: (n) => padded(`${"- ".repeat(n / 32)}[x] a`, n),
+  emptyItemsThenCode: (n) => padded("-\n\n    a\n".repeat(n / 20), n),
+  nestedEmptyQuotes: (n) => padded(`${"> ".repeat(n / 64)}-\n${`${">".repeat(16)}\n`.repeat(n / 64)}`, n),
+  linksInALink: (n) => padded(`[${"![b](y) ~a ".repeat(n / 24)}](x)`, n),
+  linksInLinks: (n) => padded("[![b](y) a](x) b ".repeat(n / 40), n),
+  emphasisBesideTildes: (n) => padded("*~a".repeat(n / 8), n),
+  blankLinesInDeepItems: (n) => padded(`${"- ".repeat(64)}a\n${`${" ".repeat(130)}\n`.repeat(n / 512)}`, n),
+  codeWithBlankLines: (n) => padded(`- a\n\n${`      b\n${" ".repeat(12)}\n`.repeat(n / 48)}`, n),
+};
+
+/**
  * Characters JavaScript's classes and micromark's tell apart (round 11): U+2028 (no `.`, a `\s`, a `$` with `m`), U+00A0
  * (a `\s`, not micromark's space), U+000C (a `\s` and an ASCII control), U+007F (an ASCII control, no `\s`).
  */
