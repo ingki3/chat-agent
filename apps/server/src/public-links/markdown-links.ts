@@ -16,16 +16,18 @@ import { decodeMarkdownReferences } from "./references.js";
  * the renderer draws it (`math-texts.ts`: its MathML's texts, its source among them).
  *
  * #362 review round 12: read in micromark's own stages, in its order, each one where micromark has it —
- * 1. `preprocess` (micromark's `preprocess`): the first byte order mark gone, U+0000 as U+FFFD, tabs as the columns
- *    they reach, lines and their line endings;
+ * 1. `preprocess` (micromark's `preprocess`): the first byte order mark gone, U+0000 as U+FFFD, a tab as
+ *    itself and the virtual spaces to the column it reaches (`VIRTUAL`, written back by `show`), lines and their line
+ *    endings;
  * 2. `blocksOf`, containers (`initialize/document.js`): each open container goes on (`blockQuote`, `list` and the
  *    footnote definition's continuation), then new ones (`containerStarts`, under `interrupt`), a lazy line where a
- *    paragraph goes on without its containers (`parser.lazy`, `flowInterrupts`);
+ *    paragraph goes on without its containers (`parser.lazy`, `flowAt`);
  * 3. `blocksOf`, flow (`initialize/flow.js`): blank lines, indented code (`flowInitial`), then headings, breaks, setext
- *    underlines, HTML, fences, math and tables, else content — what interrupts a paragraph is `flowInterrupts`;
+ *    underlines, HTML, fences, math and tables, else content — what starts on a line, one that goes
+ *    on in a paragraph and a lazy one alike, is `flowAt`'s one judgment (round 13);
  * 4. `definitionsOf`, content (`initialize/content.js`): definitions, then the paragraph — the content's lines as
  *    micromark has them (its first line after its indent, the lines after it whole: `labelClose` counts their spaces);
- * 5. `inlines`, text (`initialize/text.js`): the inline constructs, then the resolvers (labels, attention,
+ * 5. `inlines`, text (`initialize/text.js`): a task's check (GFM), the inline constructs, then the resolvers (labels, attention,
  *    strikethrough), and the footnotes in the order of their calls (`readMarkdown`).
  */
 export type PageSink = {
@@ -35,21 +37,32 @@ export type PageSink = {
 };
 
 const PUNCT_ASCII = /^[!-/:-@[-`{-~]$/;
-const isBlank = (s: string) => /^[ \t]*$/.test(s);
+const isBlank = (s: string) => /^[ \t\0]*$/.test(s);
 
 /**
  * #362 review round 11: micromark's character classes (`micromark-util-character`) — every grammar here classifies a
  * character as the renderer does, on one UTF-16 code unit (`charCodeAt`; NaN past the end, micromark's `null`), never
  * with JavaScript's `\s` or `\S` (which hold U+00A0, U+3000, U+2028 and U+000C and leave U+007F out). Its line endings
- * are `\n` and `\r` here (each line's own is kept apart, a paragraph's text joins its lines with `\n`), its tabs columns
- * of spaces (`blocksOf`). `unicodeWhitespace` and `unicodePunctuation` are micromark's own tests on the code unit.
+ * are `\n` and `\r` here (each line's own is kept apart, a paragraph's text joins its lines with `\n`), its tabs a tab and
+ * the virtual spaces after it (`VIRTUAL`). `unicodeWhitespace` and `unicodePunctuation` are micromark's own tests on the code unit.
  */
-const markdownSpace = (c: number) => c === 9 || c === 32;
+const markdownSpace = (c: number) => c === 32 || c === 9 || c === 0;
 const markdownLineEnding = (c: number) => c === 10 || c === 13;
 const markdownLineEndingOrSpace = (c: number) => markdownSpace(c) || markdownLineEnding(c);
 const asciiControl = (c: number) => c < 32 || c === 127;
 const unicodeWhitespace = (c: number) => c === c && /\s/.test(String.fromCharCode(c));
 const unicodePunctuation = (c: number) => c === c && /\p{P}|\p{S}/u.test(String.fromCharCode(c));
+/**
+ * #362 review round 13: a tab is read as columns and written as a tab. A line keeps it (`preprocess`) as micromark does:
+ * the tab, then a virtual space (U+0000 here, which no text holds after `preprocess`) for each further column up to its
+ * stop — so a place in a line is its column, and what the page has is still known.
+ */
+const VIRTUAL = String.fromCharCode(0);
+/**
+ * A part of a line as the renderer writes it (micromark's `serializeChunks`): a tab with its virtual spaces is the tab;
+ * the virtual spaces of a tab begun before the part (a container's mark took its first column) are spaces.
+ */
+const show = (t: string) => (t.includes(VIRTUAL) ? t.replace(/\t\0+/g, "\t").replaceAll(VIRTUAL, " ") : t);
 /** `s` without the Markdown spaces at its start (`trimSpace`: at both ends) — micromark trims no other white space. */
 const trimSpaceStart = (s: string) => {
   let a = 0;
@@ -68,13 +81,14 @@ const trimSpace = (s: string) => {
 const spacesAt = (s: string, from: number, cap: number) => {
   let i = from;
   const end = from + cap;
-  while (i < end && s[i] === " ") i++;
+  while (i < end && markdownSpace(s.charCodeAt(i))) i++;
   return i - from;
 };
 const isAsciiAlpha = (c: string | undefined) => !!c && /^[A-Za-z]$/.test(c);
 const isAsciiAlnum = (c: string | undefined) => !!c && /^[A-Za-z0-9]$/.test(c);
-/** micromark's white space of a character's group (`classifyCharacter`): the end, or Unicode white space. */
-const isWhitespace = (c: string | undefined) => c === undefined || unicodeWhitespace(c.charCodeAt(0));
+/** micromark's white space of a character's group (`classifyCharacter`): the end, a Markdown space or Unicode's. */
+const isWhitespace = (c: string | undefined) =>
+  c === undefined || markdownSpace(c.charCodeAt(0)) || unicodeWhitespace(c.charCodeAt(0));
 const isPunctuation = (c: string | undefined) => !!c && unicodePunctuation(c.charCodeAt(0));
 
 /** Whether a text holds a space or an ASCII control character (an autolink holds none: U+00A0 it may — micromark). */
@@ -89,7 +103,7 @@ const hasSpaceOrControl = (t: string) => {
 /** A label as micromark matches labels: white space collapsed, case folded. */
 const normalize = (label: string) =>
   label
-    .replace(/[\t\n\r ]+/g, " ")
+    .replace(/[\t\n\r \0]+/g, " ")
     .replace(/^ | $/g, "")
     .toLowerCase()
     .toUpperCase();
@@ -144,9 +158,8 @@ class Labels {
     for (let i = 0; i < n;) {
       at[i] = len;
       const c = s.charCodeAt(i);
-      if (c === 32 || c === 9 || c === 10 || c === 13) {
-        const p = s.charCodeAt(i - 1);
-        if (i === 0 || !(p === 32 || p === 9 || p === 10 || p === 13)) {
+      if (markdownLineEndingOrSpace(c)) {
+        if (i === 0 || !markdownLineEndingOrSpace(s.charCodeAt(i - 1))) {
           pieces.push(" ");
           len++;
         }
@@ -247,7 +260,8 @@ type Container =
  * and KaTeX ends a `%` comment at `\n` only. A paragraph and a math block keep theirs (`ends`) for their math.
  */
 type Leaf =
-  | { kind: "paragraph"; lines: string[]; indents: number[]; ends: string[] }
+  /** `task`: its text may begin with a GFM task's check (`Item`). */
+  | { kind: "paragraph"; lines: string[]; indents: number[]; ends: string[]; task: boolean }
   | { kind: "table"; cells: number }
   | { kind: "fence"; open: Fence; lang: string; lines: string[] }
   | { kind: "math"; open: Fence; lines: string[]; ends: string[] }
@@ -258,15 +272,29 @@ type Leaf =
 /**
  * What the page shows of one block: inline content, a text as it is, or a visual block's markup. `drop` (#362 review
  * round 12): its first line ending is not on the page — micromark's `slurpOneLineEnding`, which a footnote's end sets
- * to take the line ending after it, left for the next block when that one is not written (`blocksOf`'s `dropEnd`).
+ * to take the line ending after it, left for the next block when that one is not written (`Drop`). `passes`: where line
+ * endings are slurped, the one after the block does not take it.
  */
-type Item =
-  /** `ends`: where `text` has a `\n` that was another line end, that line end (`Leaf`). */
-  | { kind: "inline"; text: string; ends?: ReadonlyMap<number, string>; drop?: boolean }
-  | { kind: "text"; text: string }
-  /** `ends`: a math block's line ends as written (`Leaf`). */
-  | { kind: "lines"; lines: string[]; slurp: Slurp; math?: boolean; ends?: string[]; drop?: boolean }
-  | { kind: "html"; html: string };
+type Item = { passes?: Slurp } &
+  /**
+   * `ends`: where `text` has a `\n` that was another line end, that line end (`Leaf`). `task`: it is the paragraph a list
+   * item begins with — a check at its start (`[x]`) is GFM's, no reference (#362 review round 13).
+   */
+  (
+    | { kind: "inline"; text: string; ends?: ReadonlyMap<number, string>; drop?: boolean; task?: boolean }
+    | { kind: "text"; text: string }
+    /** `ends`: a math block's line ends as written (`Leaf`). */
+    | { kind: "lines"; lines: string[]; slurp: Slurp; math?: boolean; ends?: string[]; drop?: boolean }
+    | { kind: "html"; html: string }
+  );
+/**
+ * Whether the next line ending written is dropped (micromark's `slurpOneLineEnding`), as the blocks and the footnotes'
+ * ends between them (steps) change it in the document's order. #362 review round 13: worked out after the blocks are read
+ * (`readMarkdown`) — a list is loose or not only when it has ended, and which line ending of an inline content is written
+ * only when that content is read.
+ */
+type Drop = { on: boolean };
+type Step = Item | ((drop: Drop) => void);
 /**
  * Whether the renderer drops the line endings of a code, HTML or math block (micromark's `slurpAllLineEndings`, still
  * set from what came before it: definitions with no paragraph, a paragraph of a tight list's item) — a list's known
@@ -314,7 +342,7 @@ function headSize(line: string): number {
   }
   while (i < line.length) {
     const c = line[i]!;
-    if (c === " " || c === "\t") {
+    if (markdownSpace(line.charCodeAt(i))) {
       i++;
       continue;
     }
@@ -328,7 +356,7 @@ function headSize(line: string): number {
       i++;
       continue;
     }
-    while (i < line.length && line[i] !== "|" && line[i] !== " " && line[i] !== "\t")
+    while (i < line.length && line[i] !== "|" && !markdownSpace(line.charCodeAt(i)))
       i += line[i] === "\\" && (line[i + 1] === "\\" || line[i + 1] === "|") ? 2 : 1;
   }
   return sizeB > 1 ? size : -1;
@@ -344,7 +372,7 @@ function delimiterCells(line: string, size: number): number {
     if (line[i] === "|") {
       seen = true;
       i++;
-      while (line[i] === " " || line[i] === "\t") i++;
+      while (markdownSpace(line.charCodeAt(i))) i++;
       if (i >= line.length) break;
     }
     if (line[i] !== ":" && line[i] !== "-") return -1;
@@ -359,30 +387,30 @@ function delimiterCells(line: string, size: number): number {
       seen = true;
       i++;
     }
-    while (line[i] === " " || line[i] === "\t") i++;
+    while (markdownSpace(line.charCodeAt(i))) i++;
     if (i >= line.length) break;
     if (line[i] !== "|") return -1;
   }
   return seen && cells === size ? cells : -1;
 }
 
-const ATX = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const ATX = /^[ \t\0]{0,3}#{1,6}(?:[ \t]|$)/;
 /** An ATX heading's text (#362 review round 10): its closing `#`s found from the line's end — once, not at each space. */
 function atxText(line: string): string {
-  const open = /^ {0,3}#{1,6}/.exec(line)![0].length;
+  const open = /^[ \t\0]{0,3}#{1,6}/.exec(line)![0].length;
   let end = line.length;
-  while (end > open && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+  while (end > open && markdownSpace(line.charCodeAt(end - 1))) end--;
   let h = end;
   while (h > open && line[h - 1] === "#") h--;
   // A closing sequence: right after the opening one, or after a space or tab.
-  if (h < end && (h === open || line[h - 1] === " " || line[h - 1] === "\t")) end = h;
+  if (h < end && (h === open || markdownSpace(line.charCodeAt(h - 1)))) end = h;
   return trimSpace(line.slice(open, end));
 }
 const BREAK_MARKS = "-*_";
 /**
  * #362 review round 10: what each suffix of one line is, worked out once for the line — a line is read for each of its
  * containers and each list mark on it, and none of them reads the rest of the line again.
- * - `blankFrom(p)`: only spaces from `p` (tabs are columns by then);
+ * - `blankFrom(p)`: only Markdown spaces from `p`;
  * - `breakFrom(p)`: a thematic break from `p` (` {0,3}` then three or more of one of `-*_`, spaces between) — from
  *   where the line has only that mark and spaces, and where its last three of them begin (one pass, when first asked).
  */
@@ -392,7 +420,7 @@ class LineFacts {
   private third?: Int32Array;
   constructor(readonly line: string) {
     let k = line.length - 1;
-    while (k >= 0 && (line[k] === " " || line[k] === "\t")) k--;
+    while (k >= 0 && markdownSpace(line.charCodeAt(k))) k--;
     this.last = k;
   }
   blankFrom(p: number): boolean {
@@ -409,7 +437,7 @@ class LineFacts {
       const seen = [0, 0, 0];
       for (let j = this.line.length - 1; j >= 0; j--) {
         const c = this.line[j]!;
-        if (c === " " || c === "\t") continue;
+        if (markdownSpace(this.line.charCodeAt(j))) continue;
         for (let k = 0; k < 3; k++) {
           if (c !== BREAK_MARKS[k]) {
             if (only[k] === -1) only[k] = j + 1;
@@ -421,7 +449,7 @@ class LineFacts {
     return q >= this.only[m]! && q <= this.third[m]!;
   }
 }
-const SETEXT = /^ {0,3}(?:=+|-+)[ \t]*$/;
+const SETEXT = /^[ \t\0]{0,3}(?:=+|-+)[ \t\0]*$/;
 /**
  * An opening fence: up to 3 spaces, `least` or more of one of `marks`, the rest of the line (its info). #362 review
  * round 11: read once from the left — a pattern's `(.*)$` failed at U+2028 (no `.` for it) and gave the run back one
@@ -456,8 +484,8 @@ function closesFence(line: string, f: Fence): boolean {
   while (k < line.length && markdownSpace(line.charCodeAt(k))) k++;
   return k === line.length;
 }
-const QUOTE = /^ {0,3}>/;
-const LIST = /^( {0,3})([-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
+const QUOTE = /^[ \t\0]{0,3}>/;
+const LIST = /^([ \t\0]{0,3})([-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
 /**
  * A list item's start at `r` in a line (micromark's `list` start): its mark (`LIST`), not a thematic break; under
  * `interrupt` (micromark's `self.interrupt`, below) not empty, and ordered only as `1.` or `1)` (one digit: `01.` is
@@ -483,18 +511,63 @@ const containerStarts = (line: string, r: number, facts: LineFacts, interrupt: b
   const rest = line.slice(r);
   return QUOTE.test(rest) || !!noteStart(rest) || !!listItemAt(line, r, facts, interrupt);
 };
+/** Content is anything but Markdown spaces and line ends (round 11: a line of U+00A0 is a paragraph's). */
+const hasContent = (text: string) => /[^ \t\n\0]/.test(text);
+type Paragraph = Extract<Leaf, { kind: "paragraph" }>;
 /**
- * Stage 3 — whether a line interrupts an open paragraph (micromark's content continuation: `effects.interrupt(flow)`),
- * one judgment for a line that goes on in the paragraph's containers and for one that may be lazy: a blank line, an
- * ATX heading, a thematic break, a fence of code or math, an HTML block of kinds 1–6 — and of kind 7 on a lazy line
- * (#362 review round 12: `htmlFlow` refuses a complete tag only when interrupting a line that is not lazy). Setext
- * underlines and a table's delimiter row are no interruption: they are read on a line that is not lazy only, below.
+ * What starts on a line, or nothing: the line is text. `head`: a table's delimiter row under the paragraph's last line,
+ * its cells — with `html`, that line alone is a complete tag.
  */
-function flowInterrupts(rest: string, r: number, facts: LineFacts, lazy: boolean): boolean {
-  if (facts.blankFrom(r) || ATX.test(rest) || facts.breakFrom(r) || fenceOf(rest) || mathOf(rest))
-    return true;
-  const kind = htmlStart(rest).kind;
-  return kind >= 1 && (kind <= 6 || lazy);
+type FlowStart =
+  | { kind: "blank" | "atx" | "setext" | "break" }
+  | { kind: "fence" | "math"; fence: Fence }
+  | { kind: "html"; html: number; at: number }
+  | { kind: "table"; cells: number; html: boolean };
+/**
+ * Stage 3 — what starts on a line at `r` (`rest`: the line from there; micromark's flow constructs, in its order), one
+ * judgment for every line (#362 review round 13: a lazy line had its own, and the two disagreed on what comes first):
+ * - no `paragraph`: a blank line, a heading, a break, a fence of code or math, HTML of kinds 1–7;
+ * - an open `paragraph` — micromark's content continuation (`effects.interrupt(flow)`): the same, but HTML of kind 7
+ *   does not interrupt it, a setext underline ends it when it has something besides definitions, and a table does where
+ *   the line is the delimiter row of its last line. micromark looks that far ahead at the table's head already: the
+ *   paragraph ends before the head, and the head's line is read again as a line with no paragraph — a complete tag alone
+ *   (kind 7) starts an HTML block there, before a table is tried;
+ * - the paragraph on a `lazy` line: HTML of kind 7 interrupts it (round 12: `htmlFlow` refuses it only on a line that is
+ *   not lazy); no setext underline and no delimiter row is read on one.
+ */
+function flowAt(
+  rest: string,
+  r: number,
+  facts: LineFacts,
+  paragraph: Paragraph | undefined,
+  lazy: boolean,
+): FlowStart | undefined {
+  if (facts.blankFrom(r)) return { kind: "blank" };
+  const fence = fenceOf(rest);
+  if (fence) return { kind: "fence", fence };
+  const math = mathOf(rest);
+  if (math) return { kind: "math", fence: math };
+  if (ATX.test(rest)) return { kind: "atx" };
+  // Only when the paragraph has some besides its definitions (round 11's random documents: after definitions alone
+  // `---` is a break, `===` the paragraph's text). At most twice for a paragraph: one with content closes here, `===`
+  // gives one without content some.
+  if (
+    paragraph &&
+    !lazy &&
+    SETEXT.test(rest) &&
+    hasContent(definitionsOf(paragraph.lines.join("\n"), new Map()))
+  )
+    return { kind: "setext" };
+  if (facts.breakFrom(r)) return { kind: "break" };
+  const html = htmlStart(rest);
+  if (html.kind && (html.kind < 7 || !paragraph || lazy))
+    return { kind: "html", html: html.kind, at: html.at };
+  if (!paragraph || lazy) return undefined;
+  const head = paragraph.lines.at(-1)!;
+  const further = paragraph.lines.length > 1;
+  const size = further && paragraph.indents.at(-1)! >= 4 ? -1 : headSize(head);
+  const cells = size > 0 ? delimiterCells(rest, size) : -1;
+  return cells > 0 ? { kind: "table", cells, html: further && htmlStart(head).kind === 7 } : undefined;
 }
 /**
  * A footnote's label from `k` (after its `[^`) as micromark's GFM footnotes read one, a definition's and a call's alike:
@@ -764,7 +837,7 @@ function definitionsOf(text: string, defs: Map<string, string>): string {
   let at = 0;
   for (let d = definitionAt(text, 0); d; d = definitionAt(text, at)) {
     const label = normalize(d.label);
-    if (!defs.has(label)) defs.set(label, unescape(d.dest));
+    if (!defs.has(label)) defs.set(label, unescape(show(d.dest)));
     at = d.end;
   }
   while (markdownSpace(text.charCodeAt(at))) at++;
@@ -776,24 +849,24 @@ type Blocks = {
   body: Item[];
   /** Each footnote's blocks (its first definition), by label. */
   notes: Map<string, Item[]>;
-  /** Every block in the document's order — the document's own and its footnotes' (each definition, where it is). */
-  all: Item[];
+  /**
+   * Every block in the document's order — the document's own and its footnotes' (each definition, where it is) — and,
+   * once there is a footnote, what happens to a line ending to drop between them (`Drop`).
+   */
+  all: Step[];
   defs: Map<string, string>;
 };
 
 /**
  * Stage 1 — micromark's `preprocess` (#362 review round 12: the reader read the text as written, the renderer reads it
- * after this): a byte order mark at the text's start is dropped (only there), each U+0000 is U+FFFD, a tab is the spaces
- * to the column it reaches (stops of four, counted in UTF-16 code units from the line's start — micromark's virtual
- * spaces, each one a character of what it counts), and the lines are split at `\r\n`, `\r` and `\n`, each line's own
+ * after this): a byte order mark at the text's start is dropped (only there), each U+0000 is U+FFFD, a tab is itself and
+ * virtual spaces to the column it reaches (`VIRTUAL`; stops of four, counted in UTF-16 code units from the line's start,
+ * each one a character of what micromark counts), and the lines are split at `\r\n`, `\r` and `\n`, each line's own
  * line ending kept apart (`Leaf`).
  */
 const REPLACEMENT = String.fromCharCode(0xfffd);
 function preprocess(md: string): { lines: string[]; ends: string[] } {
-  const value = (md.charCodeAt(0) === 0xfeff ? md.slice(1) : md).replaceAll(
-    String.fromCharCode(0),
-    REPLACEMENT,
-  );
+  const value = (md.charCodeAt(0) === 0xfeff ? md.slice(1) : md).replaceAll(VIRTUAL, REPLACEMENT);
   const split = value.split(/(\r\n|\r|\n)/);
   const ends = split.filter((_, k) => k % 2 === 1);
   ends.push("");
@@ -802,7 +875,7 @@ function preprocess(md: string): { lines: string[]; ends: string[] } {
     .map((line) => {
       if (!line.includes("\t")) return line;
       let out = "";
-      for (const c of line) out += c === "\t" ? " ".repeat(4 - (out.length % 4)) : c;
+      for (const c of line) out += c === "\t" ? c + VIRTUAL.repeat(3 - (out.length % 4)) : c;
       return out;
     });
   return { lines, ends };
@@ -813,9 +886,11 @@ function blocksOf(md: string): Blocks {
   const { lines, ends } = preprocess(md);
   const body: Item[] = [];
   const notes = new Map<string, Item[]>();
-  const all: Item[] = [];
+  const all: Step[] = [];
   const defs = new Map<string, string>();
   const stack: Container[] = [];
+  /** The indents of the items among the first k containers together: what a blank line's spaces are theirs of. */
+  const indentBefore: number[] = [0];
   /**
    * #362 review round 10: where in `stack` its quotes, its items begun empty and its footnotes are (ascending) — what a
    * blank line goes on in and where a block belongs are looked up, not walked for each line or block.
@@ -829,6 +904,7 @@ function blocksOf(md: string): Blocks {
   const push = (c: Container) => {
     const k = stack.length;
     stack.push(c);
+    indentBefore[k + 1] = indentBefore[k]! + (c.kind === "item" ? c.indent : 0);
     if (c.kind === "note") noteAt.push(k);
     else {
       notNotes.push(k);
@@ -875,13 +951,22 @@ function blocksOf(md: string): Blocks {
    * footnote ends, and taken by the first line ending after it that the renderer writes at all (`slurp` lets none
    * through: those pass it on). The one right after the footnote takes it, unless line endings are slurped there (a
    * footnote ending in definitions alone) or its last block took that line ending (an unclosed fence, math block or HTML
-   * block of kinds 1–5, when the next line starts a container). A block takes it with its first line ending; `takes`:
-   * whether it does when it has none (the line ending after it is written).
+   * block of kinds 1–5, when the next line starts a container). A block takes it with its first line ending, or with the
+   * one after it (unless `passes`). Round 13: written down here, worked out when every list has ended (`Drop`).
    */
-  let dropEnd = false;
-  const emit = (item: Item, takes = true) => {
-    if (dropEnd && (item.kind === "inline" || item.kind === "lines")) item.drop = true;
-    if (takes || (item.kind === "inline" && item.text.includes("\n"))) dropEnd = false;
+  let noted = false;
+  const step = (f: (drop: Drop) => void) => {
+    if (noted) all.push(f);
+  };
+  const take = (drop: Drop) => {
+    drop.on = false;
+  };
+  /** A line ending written here, unless line endings are slurped (`by`), takes it. */
+  const takeUnless = (by: Slurp) =>
+    step((drop) => {
+      if (!slurps(by)) drop.on = false;
+    });
+  const emit = (item: Item) => {
     target().push(item);
     all.push(item);
   };
@@ -891,7 +976,7 @@ function blocksOf(md: string): Blocks {
   };
   const emitFence = (f: Extract<Leaf, { kind: "fence" }>, closed: boolean) => {
     // The line ending after its opening fence is taken by the fence's own `slurpOneLineEnding`.
-    dropEnd = false;
+    step(take);
     if (!isVisualLang(f.lang)) {
       emit({ kind: "lines", lines: f.lines, slurp });
       return;
@@ -916,8 +1001,7 @@ function blocksOf(md: string): Blocks {
     if (l.kind === "paragraph") {
       const text = l.lines.join("\n");
       const rest = definitionsOf(text, defs);
-      // Round 11: content is anything but Markdown spaces and line ends (a line of U+00A0 is a paragraph's).
-      if (/[^ \t\n]/.test(rest)) {
+      if (hasContent(rest)) {
         // Where a line end of `rest` was not `\n` (its definitions taken from the start).
         const from = text.length - rest.length;
         const other = new Map<number, string>();
@@ -928,9 +1012,14 @@ function blocksOf(md: string): Blocks {
         }
         // After a paragraph: a tight list item's keeps dropping line endings (as its list turns out); else none.
         const top = stack[leafDepth - 1];
-        const tight = !setext && top?.kind === "item" && leafDepth === stack.length && !top.list.loose;
-        emit({ kind: "inline", text: rest, ...(other.size ? { ends: other } : {}) }, !tight);
         slurp = !setext && top?.kind === "item" && leafDepth === stack.length ? top.list : false;
+        emit({
+          kind: "inline",
+          text: rest,
+          passes: slurp,
+          ...(other.size ? { ends: other } : {}),
+          ...(l.task && !setext ? { task: true } : {}),
+        });
       } else slurp = !setext;
       return;
     }
@@ -942,9 +1031,9 @@ function blocksOf(md: string): Blocks {
     const block = l.kind === "code" ? trimBlankEnd(l.lines) : l.lines;
     if (l.kind === "math") {
       // Its opening fence's own `slurpOneLineEnding` takes a line ending to drop, as a code fence's does.
-      dropEnd = false;
+      step(take);
       emit({ kind: "lines", lines: block, slurp, math: true, ends: l.ends });
-    } else if (block.length) emit({ kind: "lines", lines: block, slurp }, !slurps(slurp));
+    } else if (block.length) emit({ kind: "lines", lines: block, slurp, passes: slurp });
   };
   /** Containers from `depth` on are closed: a quote's or an item's end lets line endings through again. */
   const closeTo = (depth: number, took = false) => {
@@ -959,15 +1048,26 @@ function blocksOf(md: string): Blocks {
         note = true;
       }
     }
-    // A footnote's end sets a line ending to drop (`dropEnd`): the one right after it takes it, if there is one and
-    // line endings go through there.
-    if (note) dropEnd = took || slurps(slurp);
+    // A footnote's end sets a line ending to drop: the one right after it takes it, if there is one and line endings go
+    // through there.
+    const by = slurp;
+    if (note)
+      step((drop) => {
+        drop.on = took || slurps(by);
+      });
     stack.length = depth;
     for (const at of [quotes, empties, noteAt, items, notNotes])
       while (at.length && at.at(-1)! >= depth) at.pop();
   };
   /** Whether the last line had nothing after its containers' marks (its line ending is a blank line's). */
   let lastBlank = false;
+  /** The last line an item's mark ended: what is on the next one is the first content after that mark. */
+  let bare = -2;
+  /**
+   * Whether an item begun empty ended with the blank lines before: micromark keeps it open until the next line, which
+   * then does not go on in it — a lazy line, where indented code is one line (below).
+   */
+  let lapsed = false;
   for (let ln = 0; ln < lines.length; ln++) {
     const prevBlank = lastBlank;
     const line = lines[ln]!;
@@ -985,7 +1085,10 @@ function blocksOf(md: string): Blocks {
       if (facts.blankFrom(p)) {
         // The rest blank: every container goes on up to the first quote or item begun empty (an item begins with at most
         // one blank line) — looked up (round 10: a blank line after deep containers walked them all).
-        matched = Math.min(firstFrom(quotes, matched), firstFrom(empties, matched));
+        const to = Math.min(firstFrom(quotes, matched), firstFrom(empties, matched));
+        // Its spaces: each item's own indent first (a footnote takes none of a blank line), the rest the block's.
+        p = Math.min(line.length, p + indentBefore[to]! - indentBefore[matched]!);
+        matched = to;
         break;
       }
       const c = stack[matched]!;
@@ -993,12 +1096,18 @@ function blocksOf(md: string): Blocks {
         const m = QUOTE.exec(line.slice(p));
         if (!m) break;
         p += m[0].length;
-        if (line[p] === " ") p++;
+        if (markdownSpace(line.charCodeAt(p))) p++;
         noteIndent = false;
       } else if (c.kind === "item") {
         if (spacesAt(line, p, c.indent) < c.indent) break;
         p += c.indent;
         noteIndent = false;
+        // Something on the line: the item is not empty any more, whatever it is (a quote's mark alone too) — the first
+        // of `empties`, those before it went the same way.
+        if (c.empty) {
+          c.empty = false;
+          empties.shift();
+        }
       } else {
         const own = spacesAt(line, p, 4);
         if (own === 4) {
@@ -1018,11 +1127,11 @@ function blocksOf(md: string): Blocks {
     let rest = line.slice(r);
     lastBlank = facts.blankFrom(r);
     // A lazy line (micromark's `parser.lazy`): a paragraph's text going on without its containers' markers — unless
-    // a container starts there (not under `interrupt`: micromark sets it only when every container went on) or the
-    // line interrupts the paragraph as a lazy line does (`flowInterrupts`: an HTML block of kind 7 too). Its text whole
-    // (stage 4: a continuation line keeps its spaces).
+    // a container starts there (not under `interrupt`: micromark sets it only when every container went on) or something
+    // interrupts the paragraph on a lazy line (`flowAt`). Its text whole (stage 4: a continuation line keeps its spaces).
     if (matched < stack.length && leaf?.kind === "paragraph" && !containerStarts(line, r, facts, false)) {
-      if (!flowInterrupts(rest, r, facts, true)) {
+      const flow = flowAt(rest, r, facts, leaf, true);
+      if (!flow) {
         leaf.indents.push(spacesAt(rest, 0, 4));
         leaf.lines.push(rest);
         leaf.ends.push(end);
@@ -1033,21 +1142,24 @@ function blocksOf(md: string): Blocks {
       // interruption is decided on the next line (micromark's `htmlFlow` waits there for a blank or lazy line), so the
       // containers are still open when it starts: it is theirs, and it ends where the next line does not go on in them.
       // On the text's last line (no line ending after it) it is decided at once, after the containers, as any other.
-      if (htmlStart(rest).kind === 7 && end !== "") {
+      if (flow.kind === "html" && flow.html === 7 && end !== "") {
         closeLeaf();
-        open({ kind: "html", html: 7, lines: [rest] });
+        open({ kind: "html", html: 7, lines: [show(rest)] });
         blank = false;
         continue;
       }
     }
     /** Whether the line did not go on in every open container (with no new one, micromark's `parser.lazy[line]`). */
     const unmatched = matched < stack.length;
+    const lazy = unmatched || lapsed;
+    if (!facts.blankFrom(r)) lapsed = false;
+    else if (unmatched) lapsed = stack[matched]!.kind === "item";
     if (unmatched) {
       const l = leafDepth > matched ? leaf : undefined;
       const took = l?.kind === "fence" || l?.kind === "math" || (l?.kind === "html" && l.html <= 5);
       if (leafDepth > matched || leaf?.kind === "table") closeLeaf();
       // When a container starts on the line (not a lazy one), the line ending after a footnote's last line is not
-      // after the footnote's end (`dropEnd`): its last block took it, or a block quote goes on around it (micromark
+      // after the footnote's end (`Drop`): its last block took it, or a block quote goes on around it (micromark
       // ends the containers after that quote's prefix on the new line).
       const inQuote = quotes.length > 0 && quotes[0]! < matched;
       const starts = containerStarts(line, r, facts, false);
@@ -1066,13 +1178,17 @@ function blocksOf(md: string): Blocks {
       closeTo(matched, starts && (took || inQuote));
       // Otherwise that line ending comes after the containers' ends (a quote's or an item's lets line endings through
       // again) and takes a line ending to drop — unless they are slurped there.
-      if (!(starts && (took || inQuote)) && !(sibling && (prevBlank || slurps(inItem))) && !slurps(slurp))
-        dropEnd = false;
+      const by = slurp;
+      if (!(starts && (took || inQuote)) && !(sibling && prevBlank))
+        step((drop) => {
+          if (!(sibling && slurps(inItem)) && !slurps(by)) drop.on = false;
+        });
     }
     // Lists deeper than this line goes are over.
     if (lastList.length > matched + 1) lastList.length = matched + 1;
     if (facts.blankFrom(r) && leaf?.kind !== "fence" && leaf?.kind !== "math" && leaf?.kind !== "html") {
-      if (leaf?.kind === "code") leaf.lines.push("");
+      // Its spaces after the code's four are the code's (round 13).
+      if (leaf?.kind === "code") leaf.lines.push(show(rest.slice(4)));
       else closeLeaf();
       blank = true;
       continue;
@@ -1093,7 +1209,7 @@ function blocksOf(md: string): Blocks {
           push({ kind: "quote" });
           started = true;
           r += q[0].length;
-          if (line[r] === " ") r++;
+          if (markdownSpace(line.charCodeAt(r))) r++;
           rest = line.slice(r);
           lastBlank = facts.blankFrom(r);
           continue;
@@ -1103,6 +1219,7 @@ function blocksOf(md: string): Blocks {
           closeLeaf();
           // Its blocks are the footnote's if it is the first definition of its label to end (an inner one first).
           push({ kind: "note", label: n.label, items: [] });
+          noted = true;
           started = true;
           r += n.length;
           rest = line.slice(r);
@@ -1126,6 +1243,7 @@ function blocksOf(md: string): Blocks {
           lastList.length = depth;
           push({ kind: "item", indent: width, list, empty });
           startedItem = started = true;
+          if (after === line.length) bare = ln;
           r = empty ? line.length : r + (gap >= 5 ? l[0].length + 1 : width);
           rest = line.slice(r);
           lastBlank = facts.blankFrom(r);
@@ -1142,11 +1260,6 @@ function blocksOf(md: string): Blocks {
         (stack[k] as Extract<Container, { kind: "item" }>).list.loose = true;
     }
     blank = false;
-    if (!facts.blankFrom(r)) {
-      // Content: no item open is empty any more (the ones begun empty are listed — round 10: not every item walked).
-      for (const k of empties) (stack[k] as Extract<Container, { kind: "item" }>).empty = false;
-      empties.length = 0;
-    }
     const depth = stack.length;
     if (leaf && leaf.kind !== "fence" && leaf.kind !== "math" && leafDepth !== depth) closeLeaf();
     if (leaf?.kind === "fence") {
@@ -1154,17 +1267,17 @@ function blocksOf(md: string): Blocks {
       if (closesFence(rest, f.open)) {
         leaf = undefined;
         emitFence(f, true);
-      } else f.lines.push(rest.slice(spacesAt(rest, 0, f.open.indent)));
+      } else f.lines.push(show(rest.slice(spacesAt(rest, 0, f.open.indent))));
       continue;
     }
     if (leaf?.kind === "math") {
       const m = leaf;
       if (closesFence(rest, m.open)) {
         leaf = undefined;
-        dropEnd = false;
+        step(take);
         emit({ kind: "lines", lines: m.lines, slurp, math: true, ends: m.ends });
       } else {
-        m.lines.push(rest.slice(spacesAt(rest, 0, m.open.indent)));
+        m.lines.push(show(rest.slice(spacesAt(rest, 0, m.open.indent))));
         m.ends.push(end);
       }
       continue;
@@ -1173,7 +1286,7 @@ function blocksOf(md: string): Blocks {
       const h = leaf;
       if (h.html >= 6 && facts.blankFrom(r)) closeLeaf();
       else {
-        h.lines.push(rest);
+        h.lines.push(show(rest));
         if (h.html <= 5 && htmlEnds(rest, h.html, 0, false)) closeLeaf();
       }
       continue;
@@ -1187,82 +1300,61 @@ function blocksOf(md: string): Blocks {
         closeLeaf();
         open({ kind: "code", lines: [] });
       }
-      (leaf as Extract<Leaf, { kind: "code" }>).lines.push(rest.slice(4));
+      (leaf as Extract<Leaf, { kind: "code" }>).lines.push(show(rest.slice(4)));
       // #362 review round 12: begun on a lazy line (it went on in not every container and started none), it ends with
       // that line — micromark's `furtherStart` looks first at the line it is on, and refuses a lazy one — so it is not
       // open for the next line's `interrupt` either.
-      if (unmatched && !started) closeLeaf();
+      if (lazy && !started) closeLeaf();
       continue;
     }
     if (leaf?.kind === "code") closeLeaf();
-    const fence = fenceOf(rest);
-    if (fence) {
+    const flow = flowAt(rest, r, facts, leaf?.kind === "paragraph" ? leaf : undefined, false);
+    if (flow?.kind === "table" && leaf?.kind === "paragraph") {
+      const head = leaf.lines.pop()!;
+      leaf.ends.pop();
       closeLeaf();
-      // Its info: up to a Markdown space, then read (micromark's order: split, then its escapes and references).
-      const info = unescape(trimSpace(fence.rest).split(/[ \t]/)[0] ?? "");
-      open({ kind: "fence", open: fence, lang: info, lines: [] });
+      if (flow.html) open({ kind: "html", html: 7, lines: [show(head), show(rest)] });
+      else {
+        for (const c of cellsOf(head).slice(0, flow.cells)) emit({ kind: "inline", text: c });
+        open({ kind: "table", cells: flow.cells });
+      }
       continue;
     }
-    const math = mathOf(rest);
-    if (math) {
-      closeLeaf();
-      open({ kind: "math", open: math, lines: [], ends: [] });
-      continue;
-    }
-    if (ATX.test(rest)) {
-      closeLeaf();
-      emit({ kind: "inline", text: atxText(rest) }, !slurps(slurp));
-      continue;
-    }
-    // A heading: the paragraph's text is its content (its definitions taken first) — only when it has some besides its
-    // definitions (round 11's random documents: after definitions alone `---` is a break, `===` the paragraph's text).
-    // At most twice for a paragraph: one with content closes here, `===` gives one without content some.
-    if (
-      leaf?.kind === "paragraph" &&
-      SETEXT.test(rest) &&
-      /[^ \t\n]/.test(definitionsOf(leaf.lines.join("\n"), new Map()))
-    ) {
-      closeLeaf(true);
-      continue;
-    }
-    if (facts.breakFrom(r)) {
-      closeLeaf();
-      if (!slurps(slurp)) dropEnd = false;
-      continue;
-    }
-    const html = htmlStart(rest);
-    // Kind 7 does not interrupt a paragraph.
-    if (html.kind && (html.kind < 7 || leaf?.kind !== "paragraph")) {
-      closeLeaf();
-      open({ kind: "html", html: html.kind, lines: [rest] });
-      // A block of kinds 1–5 may end on its first line (after its opening: `<!-->` and `<?>` end at once).
-      if (html.kind <= 5 && htmlEnds(rest, html.kind, html.at, html.kind >= 2 && html.kind <= 4)) closeLeaf();
+    if (flow) {
+      closeLeaf(flow.kind === "setext");
+      if (flow.kind === "fence") {
+        // Its info: up to a Markdown space, then read (micromark's order: split, then its escapes and references).
+        const info = unescape(trimSpace(flow.fence.rest).split(/[ \t]/)[0] ?? "");
+        open({ kind: "fence", open: flow.fence, lang: info, lines: [] });
+      } else if (flow.kind === "math") open({ kind: "math", open: flow.fence, lines: [], ends: [] });
+      else if (flow.kind === "atx") emit({ kind: "inline", text: atxText(rest), passes: slurp });
+      else if (flow.kind === "break") takeUnless(slurp);
+      else if (flow.kind === "html") {
+        const { html, at } = flow;
+        open({ kind: "html", html, lines: [show(rest)] });
+        // A block of kinds 1–5 may end on its first line (after its opening: `<!-->` and `<?>` end at once).
+        if (html <= 5 && htmlEnds(rest, html, at, html >= 2 && html <= 4)) closeLeaf();
+      }
       continue;
     }
     if (leaf?.kind === "table") {
       for (const c of cellsOf(rest).slice(0, leaf.cells)) emit({ kind: "inline", text: c });
       continue;
     }
+    const indent = spacesAt(rest, 0, 4);
     if (leaf?.kind === "paragraph") {
-      const header = leaf.lines.at(-1)!;
-      const size = leaf.lines.length > 1 && leaf.indents.at(-1)! >= 4 ? -1 : headSize(header);
-      const cells = size > 0 ? delimiterCells(rest, size) : -1;
-      if (cells > 0) {
-        leaf.lines.pop();
-        leaf.ends.pop();
-        closeLeaf();
-        for (const c of cellsOf(header).slice(0, cells)) emit({ kind: "inline", text: c });
-        open({ kind: "table", cells });
-        continue;
-      }
-      leaf.indents.push(spacesAt(rest, 0, 4));
+      leaf.indents.push(indent);
       leaf.lines.push(rest);
       leaf.ends.push(end);
       continue;
     }
     closeLeaf();
+    // GFM's task (micromark's `_gfmTasklistFirstContentOfListItem`): the content right after an item's mark — on its
+    // line, or on the next one when the mark ended its line (even where that line is not the item's any more: with no new
+    // container micromark reads it in the same flow) — with no space of its own before it.
+    const task = indent === 0 && (started ? stack.at(-1)!.kind === "item" : bare === ln - 1);
     // Stage 4's lines: the first after its indent (the flow's `linePrefix`), the lines after it whole (above).
-    open({ kind: "paragraph", lines: [trimSpaceStart(rest)], indents: [spacesAt(rest, 0, 4)], ends: [end] });
+    open({ kind: "paragraph", lines: [trimSpaceStart(rest)], indents: [indent], ends: [end], task });
   }
   closeLeaf();
   closeTo(0);
@@ -1271,20 +1363,21 @@ function blocksOf(md: string): Blocks {
 
 /**
  * `s` from `from` to `to` with each `\n` that `ends` has put back as that line end (`Leaf`). `nextNl`: where the next
- * `\n` is from each position (`inlines`) — only the span's own line ends are visited (#362 review round 9: a search
+ * `\n` is from each position (`inlines`; the one at `skip` is left out) — only the span's own line ends are visited (#362 review round 9: a search
  * from the span on could read the rest of the text for every math), so linear in the span.
  */
 function asWritten(
   s: string,
   from: number,
   to: number,
-  ends: ReadonlyMap<number, string>,
+  ends: ReadonlyMap<number, string> | undefined,
   nextNl: Int32Array,
+  skip: number,
 ): string {
   let out = "";
   let k = from;
   for (let nl = nextNl[k]!; nl < to; nl = nextNl[k]!) {
-    out += s.slice(k, nl) + (ends.get(nl) ?? "\n");
+    out += s.slice(k, nl) + (nl === skip ? "" : (ends?.get(nl) ?? "\n"));
     k = nl + 1;
   }
   return out + s.slice(k, to);
@@ -1349,13 +1442,14 @@ type Delim = {
 };
 type Tok =
   /**
-   * `sp`: the spaces that end the text, kept apart from `s` (#362 review round 10: a line end looks at them, not at the
-   * whole text before it, and drops them without cutting that text).
+   * `sp`: the spaces and tabs that end the text, kept apart from `s` (#362 review round 10: a line end looks at them, not
+   * at the whole text before it, and drops them without cutting that text). A break: whether a footnote's call, or a hard
+   * break whose line ending is written (after its element: only a picture's description has it with no element).
    */
-  | { t: "text"; s: string; opener?: boolean; sp?: number }
+  | { t: "text"; s: string; opener?: boolean; sp?: string }
   | Delim
   | { t: "atom"; href?: string; s: string; math?: boolean }
-  | { t: "break" }
+  | { t: "break"; call?: boolean; nl?: boolean }
   | { t: "openLink"; href: string; image: boolean }
   | { t: "closeLink" };
 
@@ -1373,7 +1467,8 @@ const TRAIL = "!\"')*,.:;?_~";
  * bare address takes the characters after it, a `[` among them; none while a `[` is open), every look ahead made in
  * advance (where a destination, a title, a code span, a comment or a bare address ends) — its links made where their
  * `]` is, emphasis and strikethrough resolved by their own algorithms (linear), and handed out as the page's links and
- * text nodes. `notes`: the footnotes defined (a call to one is recorded in `called`).
+ * text nodes. `notes`: the footnotes defined (a call to one is recorded in `called`). `drop`, `task`: `Item`'s. Whether a
+ * line ending to drop was taken by one of its own.
  */
 function inlines(
   s: string,
@@ -1386,7 +1481,8 @@ function inlines(
   meter: MathMeter | undefined,
   lineEnds?: ReadonlyMap<number, string>,
   drop?: boolean,
-): void {
+  task?: boolean,
+): boolean {
   const n = s.length;
   const defined = labels.in(s);
   const esc = new Uint8Array(n);
@@ -1396,11 +1492,22 @@ function inlines(
   }
   const nextGt = nextWhere(s, (i) => s[i] === ">");
   const nextNl = nextWhere(s, (i) => s[i] === "\n");
-  /** The line ending not on the page (`Item`'s `drop`), or -1: in text, code, math or inline HTML, it is left out. */
-  const dropped = drop ? nextNl[0]! : -1;
-  /** `s` from `from` to `to` without the dropped line ending. */
-  const shown = (from: number, to: number) =>
-    dropped >= from && dropped < to ? s.slice(from, dropped) + s.slice(dropped + 1, to) : s.slice(from, to);
+  /**
+   * The line ending not on the page (`Item`'s `drop`; -1: none, `n`: none left here): in text, code, math or inline HTML
+   * it is left out. The renderer drops the first it would write: one that is a code span's or a math's padding, or in a
+   * task's check, is never written, and the next takes its place (#362 review round 13).
+   */
+  let dropped = drop ? nextNl[0]! : -1;
+  const unwritten = (at: number) => {
+    if (dropped === at) dropped = nextNl[at + 1]!;
+  };
+  /** The content of a code span or a math between `from` and `to`: its padding (`inlineMathSource`) taken off. */
+  const unpadded = (from: number, to: number): [number, number] => {
+    if (inlineMathSource(s.slice(from, to)).length === to - from) return [from, to];
+    unwritten(from);
+    unwritten(to - 1);
+    return [from + 1, to - 1];
+  };
   const nextLt = nextWhere(s, (i) => s[i] === "<");
   const nextSpace = nextWhere(s, (i) => s.charCodeAt(i) <= 32 || s.charCodeAt(i) === 127);
   const nextClose = nextWhere(s, (i) => s[i] === "]" && !esc[i]);
@@ -1414,7 +1521,7 @@ function inlines(
   const nextNotAlpha = nextWhere(s, (i) => !isAsciiAlpha(s[i]));
   // White space a destination's or a title's sides may hold: where it ends from each place, and how many line ends
   // are before each place (round 10: skipped in one step).
-  const nextNotSpace = nextWhere(s, (i) => s[i] !== " " && s[i] !== "\t" && s[i] !== "\n");
+  const nextNotSpace = nextWhere(s, (i) => !markdownLineEndingOrSpace(s.charCodeAt(i)));
   const lineEndsBefore = new Int32Array(n + 1);
   for (let i = 0; i < n; i++) lineEndsBefore[i + 1] = lineEndsBefore[i]! + (s[i] === "\n" ? 1 : 0);
   // A raw destination from k ends at white space or a control, at the first `)` that takes the parentheses below their
@@ -1456,19 +1563,21 @@ function inlines(
   const mathCloser = closersOf(s, "$", esc);
 
   const toks: Tok[] = [];
-  const text = (t: string) => {
-    if (!t) return;
+  /** A text as written. `read`: a character reference's, whose spaces are no line's end's (round 13). */
+  const text = (written: string, read = false) => {
+    if (!written) return;
+    const t = show(written);
     const last = toks.at(-1);
     let k = t.length;
-    while (k > 0 && t.charCodeAt(k - 1) === 32) k--;
+    while (!read && k > 0 && markdownSpace(t.charCodeAt(k - 1))) k--;
     // An opener's `[` stays a token of its own (it becomes the link's start). The spaces that end it are its `sp`.
     if (last?.t === "text" && !last.opener) {
-      if (k === 0) last.sp = (last.sp ?? 0) + t.length;
+      if (k === 0) last.sp = (last.sp ?? "") + t;
       else {
-        last.s += (last.sp ? " ".repeat(last.sp) : "") + t.slice(0, k);
-        last.sp = t.length - k;
+        last.s += (last.sp ?? "") + t.slice(0, k);
+        last.sp = t.slice(k);
       }
-    } else toks.push({ t: "text", s: t.slice(0, k), sp: t.length - k });
+    } else toks.push({ t: "text", s: t.slice(0, k), sp: t.slice(k) });
   };
   const openers: Opener[] = [];
   /** Links made so far (not pictures): an opener from before the last one is inactive (`Opener`). */
@@ -1520,7 +1629,7 @@ function inlines(
       k = close + 1;
       if (!skip()) return undefined;
     }
-    return s[k] === ")" ? { dest: unescape(dest), end: k + 1 } : undefined;
+    return s[k] === ")" ? { dest: unescape(show(dest)), end: k + 1 } : undefined;
   };
 
   /**
@@ -1680,7 +1789,7 @@ function inlines(
     while (isAsciiAlnum(s[k]) || s[k] === "-") k++;
     const ws = () => {
       const from = k;
-      while (s[k] === " " || s[k] === "\t" || s[k] === "\n") k++;
+      while (markdownLineEndingOrSpace(s.charCodeAt(k))) k++;
       return k - from;
     };
     if (closing) {
@@ -1740,15 +1849,35 @@ function inlines(
     return notes.has(label) ? { label, end: k + 1 } : undefined;
   };
 
+  /**
+   * Inline HTML from `from` to `to` as the renderer writes it: after each line ending, up to three spaces are not the
+   * page's (micromark's `htmlText`: a `linePrefix` under the four of indented code — round 13: not all of them).
+   */
+  const htmlWritten = (from: number, to: number): string => {
+    let html = "";
+    let k = from;
+    for (let nl = nextNl[k]!; nl < to; nl = nextNl[k]!) {
+      html += show(s.slice(k, nl)) + (nl === dropped ? "" : "\n");
+      k = nl + 1 + spacesAt(s, nl + 1, 3);
+    }
+    return html + show(s.slice(k, to));
+  };
+
   let i = 0;
+  // A GFM task's check: `[`, one of a space, a tab, a line end, `x` and `X`, `]` — then a line end, or spaces and more.
+  if (task && /^\[[ \t\nxX]\](?:\n|[ \t\0]+[^ \t\0])/.test(s)) {
+    unwritten(1);
+    toks.push({ t: "break" });
+    i = 3;
+  }
   while (i < n) {
     const c = s[i]!;
     const prev = i > 0 ? s[i - 1] : undefined;
     if (c === "\\") {
       if (s[i + 1] === "\n") {
-        toks.push({ t: "break" });
+        toks.push({ t: "break", nl: i + 1 !== dropped });
         i += 2;
-        while (s[i] === " ") i++;
+        while (markdownSpace(s.charCodeAt(i))) i++;
         continue;
       }
       if (esc[i + 1]) {
@@ -1761,17 +1890,17 @@ function inlines(
       continue;
     }
     if (c === "\n") {
-      // A hard break: two or more spaces before the line ending; otherwise its trailing spaces go (the text's `sp`).
+      // A hard break: two or more spaces before the line ending, no tab; otherwise the spaces go (the text's `sp`).
       const t = toks.at(-1);
-      if (t?.t === "text" && (t.sp ?? 0) >= 2) {
-        t.sp = 0;
-        toks.push({ t: "break" });
+      if (t?.t === "text" && (t.sp ?? "").length >= 2 && !t.sp!.includes("\t")) {
+        t.sp = "";
+        toks.push({ t: "break", nl: i !== dropped });
       } else {
-        if (t?.t === "text") t.sp = 0;
+        if (t?.t === "text") t.sp = "";
         if (i !== dropped) text("\n");
       }
       i++;
-      while (s[i] === " ") i++;
+      while (markdownSpace(s.charCodeAt(i))) i++;
       continue;
     }
     if (c === "`" && !(prev === "`" && !esc[i - 1])) {
@@ -1783,10 +1912,9 @@ function inlines(
         i = j;
         continue;
       }
-      let body = shown(j, other).replace(/\n/g, " ");
-      if (body.length > 2 && body[0] === " " && body.at(-1) === " " && /[^ ]/.test(body))
-        body = body.slice(1, -1);
-      toks.push({ t: "atom", s: body });
+      const [from, to] = unpadded(j, other);
+      const body = asWritten(s, from, to, undefined, nextNl, dropped);
+      toks.push({ t: "atom", s: show(body).replace(/\n/g, " ") });
       i = other;
       while (s[i] === "`") i++;
       continue;
@@ -1800,14 +1928,9 @@ function inlines(
         i = j;
         continue;
       }
-      // Its line ends as written (`Leaf`): the padding taken off as one, the others put back.
-      const source = inlineMathSource(s.slice(j, other));
-      const from = source.length === other - j ? j : j + 1;
-      const value = lineEnds ? asWritten(s, from, from + source.length, lineEnds, nextNl) : source;
-      // The dropped line ending (`drop`) is a `\n` of its source — unless written otherwise (`lineEnds`), then kept.
-      const at = dropped - from;
-      const cut = at >= 0 && at < source.length && value === source;
-      toks.push({ t: "atom", s: cut ? value.slice(0, at) + value.slice(at + 1) : value, math: true });
+      // Its line ends as written (`Leaf`), without the dropped one.
+      const [from, to] = unpadded(j, other);
+      toks.push({ t: "atom", s: show(asWritten(s, from, to, lineEnds, nextNl, dropped)), math: true });
       i = other;
       while (s[i] === "$") i++;
       continue;
@@ -1816,7 +1939,7 @@ function inlines(
       const m = /^&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{0,31});/.exec(s.slice(i, i + 40));
       const decoded = m ? decodeMarkdownReferences(m[0]) : undefined;
       if (m && decoded !== m[0]) {
-        text(decoded!);
+        text(decoded!, true);
         i += m[0].length;
         continue;
       }
@@ -1845,16 +1968,7 @@ function inlines(
       }
       const end = inlineHtml(i);
       if (end > 0) {
-        // Shown as written — but the spaces that begin its lines (micromark's `htmlText` takes a line ending with the
-        // `linePrefix` after it; a code span keeps them: #362 review round 12, the content's lines whole).
-        // The dropped line ending (`drop`) goes with the spaces after it, as the others' do.
-        let html = s.slice(i, end);
-        if (dropped >= i && dropped < end) {
-          let after = dropped + 1;
-          while (s[after] === " " || s[after] === "\t") after++;
-          html = s.slice(i, dropped) + s.slice(after, end);
-        }
-        text(html.replace(/\n[ \t]+/g, "\n"));
+        text(htmlWritten(i, end));
         i = end;
         continue;
       }
@@ -1873,7 +1987,7 @@ function inlines(
       const call = noteCallAt(i);
       if (call) {
         called.add(call.label);
-        toks.push({ t: "break" });
+        toks.push({ t: "break", call: true });
         i = call.end;
         continue;
       }
@@ -1907,7 +2021,7 @@ function inlines(
         toks[o.tok] = { t: "text", s: "!" };
         toks.length = o.tok + 1;
         delims.length = o.delims;
-        toks.push({ t: "break" });
+        toks.push({ t: "break", call: true });
         i++;
         continue;
       }
@@ -1953,8 +2067,11 @@ function inlines(
       const after = j >= n || isWhitespace(s[j]) ? 1 : isPunctuation(s[j]) ? 2 : 0;
       const left = !after || (after === 2 && !!before);
       const right = !before || (before === 2 && !!after);
-      const open = c === "_" ? left && (!!before || !right) : left;
-      const close = c === "_" ? right && (!!after || !left) : right;
+      // Beside a `~` emphasis opens or closes whatever is on its other side (micromark's `attentionMarkers`).
+      const opens = left || (c !== "~" && s[j] === "~");
+      const closes = right || (c !== "~" && prev === "~");
+      const open = c === "_" ? opens && (!!before || !closes) : opens;
+      const close = c === "_" ? closes && (!!after || !opens) : closes;
       first ??= c === "~" ? "~" : "*";
       delims.push(toks.length);
       toks.push({ t: "delim", c, n: len, orig: len, open, close });
@@ -1990,11 +2107,20 @@ function inlines(
   resolveGroup(toks, delims, first ?? "*");
 
   // The page: links and text nodes (a picture: a link whose text is its description's text — `markdownHtml`).
-  const links: (string | undefined)[] = [];
+  // Links do not nest in Markdown, but a picture, a `<…>` address and a footnote's call are links too: on the page an
+  // `a` inside an `a` ends the outer one there, with the `del`s open in it (HTML's parser; emphasis goes on) — their own
+  // ends then end nothing: what follows is no link's text, and one text with what comes after the outer link.
+  let link: string | undefined;
+  let dels = 0;
+  let linkDels = 0;
   let node = "";
   const flush = () => {
-    if (node) out.text(node, links.at(-1));
+    if (node) out.text(node, link);
     node = "";
+  };
+  const inner = () => {
+    if (link !== undefined) dels = linkDels;
+    link = undefined;
   };
   let image = 0;
   let alt = "";
@@ -2006,39 +2132,51 @@ function inlines(
         if (--image === 0) {
           const shown = `🖼 ${alt || "그림"}`;
           if (source) {
+            inner();
             out.link(source);
             out.text(shown, source);
-          } else out.text(shown, links.at(-1));
+          } else out.text(shown, link);
         }
-      } else if (t.t === "text") alt += t.sp ? t.s + " ".repeat(t.sp) : t.s;
-      else if (t.t === "atom") alt += t.s;
+      } else if (t.t === "text") alt += t.s + (t.sp ?? "");
+      else if (t.t === "atom")
+        alt += t.math ? "" : t.s; // math is markup, and a description has none
       else if (t.t === "delim") alt += t.c.repeat(t.n);
+      else if (t.t === "break" && t.nl) alt += "\n"; // a hard break: its element is not in a description, its line ending is
       continue;
     }
     switch (t.t) {
       case "text":
-        node += t.sp ? t.s + " ".repeat(t.sp) : t.s;
+        node += t.s + (t.sp ?? "");
         break;
       case "delim":
-        if (t.closed) flush();
+        // A `del` the outer link's end took closes one before it, if any is open.
+        if (t.closed && (t.c !== "~" || dels > 0)) {
+          flush();
+          if (t.c === "~") dels--;
+        }
         node += t.c.repeat(t.n);
-        if (t.opened) flush();
+        if (t.opened) {
+          flush();
+          if (t.c === "~") dels++;
+        }
         break;
       case "break":
         flush();
+        if (t.call) inner();
         break;
       case "atom":
         flush();
         if (t.math) {
           // Math is drawn here, in the page's order (a link before it in the paragraph is counted first): its text
           // nodes as the renderer's KaTeX makes them, metered (a document no one sees is not drawn).
-          for (const m of meter ? mathTexts(t.s, false, meter) : [t.s]) out.text(m, links.at(-1));
+          for (const m of meter ? mathTexts(t.s, false, meter) : [t.s]) out.text(m, link);
           break;
         }
         if (t.href !== undefined) {
+          inner();
           out.link(t.href);
           if (t.s) out.text(t.s, t.href);
-        } else if (t.s) out.text(t.s, links.at(-1));
+        } else if (t.s) out.text(t.s, link);
         break;
       case "openLink":
         flush();
@@ -2048,16 +2186,18 @@ function inlines(
           source = t.href;
         } else {
           out.link(t.href);
-          links.push(t.href);
+          link = t.href;
+          linkDels = dels;
         }
         break;
       case "closeLink":
-        flush();
-        links.pop();
+        if (link !== undefined) flush();
+        link = undefined;
         break;
     }
   }
   flush();
+  return !!drop && dropped < n;
 }
 
 /**
@@ -2201,29 +2341,53 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
   const quiet: PageSink = { link: () => {}, text: () => {}, html: () => {} };
   const hrefs = new Map<string, string>();
   const sources = new Map<string, string>();
-  const read = (items: Item[], to: PageSink) => {
+  /** A block's page. Whether its inline content took a line ending to drop (`inlines`). */
+  const read = (item: Item, to: PageSink): boolean => {
     const drawn = to === quiet ? undefined : meter;
-    for (const item of items) {
-      if (item.kind === "inline")
-        inlines(item.text, labels, ids, called, to, hrefs, sources, drawn, item.ends, item.drop);
-      else if (item.kind === "text") to.text(item.text, undefined);
-      else if (item.kind === "lines") {
-        // Its first line ending dropped (`drop`), the others as written or `\n` — or none (`slurp`).
-        const text = slurps(item.slurp)
-          ? item.lines.join("")
-          : item.lines
-              .map((l, k) =>
-                k === item.lines.length - 1 ? l : l + (item.drop && k === 0 ? "" : (item.ends?.[k] ?? "\n")),
-              )
-              .join("");
-        for (const t of item.math && drawn ? mathTexts(text, true, drawn) : [text]) to.text(t, undefined);
-      } else to.html(item.html);
-    }
+    if (item.kind === "inline")
+      return inlines(
+        item.text,
+        labels,
+        ids,
+        called,
+        to,
+        hrefs,
+        sources,
+        drawn,
+        item.ends,
+        item.drop,
+        item.task,
+      );
+    if (item.kind === "text") to.text(item.text, undefined);
+    else if (item.kind === "lines") {
+      // Its first line ending dropped (`drop`), the others as written or `\n` — or none (`slurp`).
+      const text = slurps(item.slurp)
+        ? item.lines.join("")
+        : item.lines
+            .map((l, k) =>
+              k === item.lines.length - 1 ? l : l + (item.drop && k === 0 ? "" : (item.ends?.[k] ?? "\n")),
+            )
+            .join("");
+      for (const t of item.math && drawn ? mathTexts(text, true, drawn) : [text]) to.text(t, undefined);
+    } else to.html(item.html);
+    return false;
   };
-  if (notes.size) read(all, quiet);
+  if (notes.size) {
+    // The calls in the document's order, and with them the line endings to drop (`Drop`): every list has ended now.
+    const drop: Drop = { on: false };
+    for (const x of all) {
+      if (typeof x === "function") {
+        x(drop);
+        continue;
+      }
+      if (drop.on && (x.kind === "inline" || x.kind === "lines")) x.drop = true;
+      const took = read(x, quiet);
+      if (took || !slurps(x.passes ?? false)) drop.on = false;
+    }
+  }
   try {
-    read(body, sink);
-    for (const label of called) read(notes.get(label)!, sink);
+    for (const item of body) read(item, sink);
+    for (const label of called) for (const item of notes.get(label)!) read(item, sink);
   } catch (e) {
     if (!(e instanceof MathCapped)) throw e;
     return { capped: true };
