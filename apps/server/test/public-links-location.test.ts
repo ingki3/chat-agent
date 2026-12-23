@@ -1322,6 +1322,33 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
     ["…an empty item", `> - -\n>\n> - b\n>   <!-- ${H}/maps\n>   y`, 0],
     ["…a quote ends before it", `> - > a\n>\n> - b\n>   <!-- ${H}/maps\n>   y`, 1],
     ["…without a quote around no list does", `- - a\n\n- b\n  <!-- ${H}/maps\n  y`, 1],
+    [
+      "a list that ends before another container, a quote's mark there: its blank line stays",
+      `> - b\n>   <!A>${H}/maps\n>   y\n>\n> 1. c`,
+      1,
+    ],
+    ["…a quote there", `> - b\n>   <!A>${H}/maps\n>   y\n>\n> > c`, 1],
+    ["…a footnote's indent there", `[^n]: - b\n      <!A>${H}/maps\n      y\n\n    1. c\n\n[^n]`, 1],
+    ["…only the innermost list's", `> - b\n>   <!A>${H}/maps\n>   y\n>   - c\n>\n> 1. d`, 0],
+    ["…before a paragraph it does not", `> - b\n>   <!A>${H}/maps\n>   y\n>\n> c`, 0],
+    ["…with no quote around it does not", `- b\n  <!A>${H}/maps\n  y\n\n1. c`, 0],
+    ["two of a quote's blank lines: the first stays", `> - b\n>   <!A>${H}/maps\n>   y\n>\n>\n> c`, 1],
+    ["…at the text's end", `> - b\n>   <!A>${H}/maps\n>   y\n>\n>`, 1],
+    ["…before a line out of the quote", `> - b\n>   <!A>${H}/maps\n>   y\n>\n>\n1. c`, 1],
+    ["…after indented code", `> - b\n>   <!A>${H}/maps\n>   y\n>   # h\n>       x\n>\n>\n> c`, 1],
+    ["…at the text's end after it", `> - b\n>   <!A>${H}/maps\n>   y\n>   # h\n>       x\n>\n>`, 1],
+    ["…in indented code going on", `> - b\n>   <!A>${H}/maps\n>   y\n>   # h\n>       x\n>\n>\n>       z`, 0],
+    [
+      "an empty item before another list, in a quote: no line ending written",
+      `[^n]: [r]: x\n    ***\n> -\n>\n> 1. ${H}/maps\ny`,
+      0,
+    ],
+    ["…before a paragraph one is", `[^n]: [r]: x\n    ***\n> -\n>\n> ${H}/maps\ny`, 1],
+    [
+      "a loose list's paragraph before another list takes the drop",
+      `[^n]: [r]: x\n    ***\n> - a\n>\n> 1. ${H}/maps\ny`,
+      1,
+    ],
   ])("a loose list: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });

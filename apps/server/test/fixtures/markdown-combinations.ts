@@ -393,21 +393,35 @@ export const BLOCK_LINES = {
       }),
       `\n  b\n  <!A>${H}/maps\n  y\n\n[^n][^m]`,
     ],
+    // …or before them, ended by them (every other document; its own end then the mark of a quote, or none).
+    heads: ["- ", "> - ", "> - - ", "> > - ", "- > - ", "> - a\n>   - ", "[^n]: - ", "> [^n]: - "].map(
+      (mark) => {
+        const next = mark
+          .slice(mark.lastIndexOf("\n") + 1)
+          .replace("[^n]:", "    ")
+          .replaceAll("-", " ");
+        return `[^m]: [r]: x\n${mark}b\n${next}<!A>${H}/maps\n${next}y\n`;
+      },
+    ),
   },
-} satisfies Record<string, { texts: string[]; marks: string[]; tails?: string[] }>;
+} satisfies Record<string, { texts: string[]; marks: string[]; tails?: string[]; heads?: string[] }>;
 export type BlockLines = keyof typeof BLOCK_LINES;
 
 export function blockLineDocuments(of: BlockLines, count: number, seed: number): string[] {
   const next = draws(seed);
-  const lines: { texts: string[]; marks: string[]; tails?: readonly string[] } = BLOCK_LINES[of];
-  const { texts, marks, tails = MORE_TAILS } = lines;
+  const lines: { texts: string[]; marks: string[]; tails?: readonly string[]; heads?: readonly string[] } =
+    BLOCK_LINES[of];
+  const { texts, marks, tails = MORE_TAILS, heads } = lines;
   const out: string[] = [];
   for (let k = 0; k < count; k++) {
     const drawn = Array.from(
       { length: 2 + next(7) },
       () => marks[next(marks.length)]! + texts[next(texts.length)]!,
     );
-    out.push(drawn.join("\n") + tails[next(tails.length)]!);
+    const text = drawn.join("\n");
+    if (heads && k % 2)
+      out.push(heads[next(heads.length)]! + (next(2) ? ">\n" : "") + text + ["", "\n>", "\n>\n>"][next(3)]!);
+    else out.push(text + tails[next(tails.length)]!);
   }
   return out;
 }
