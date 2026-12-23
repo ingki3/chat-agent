@@ -9,6 +9,8 @@ import { G } from "./map-link-inputs.js";
  *   each with a start (a byte order mark on every seventh) and an ending that uses what was defined (`TAILS`, in turn);
  * - `manyLineDocuments`: three to six lines drawn from more of each (`MORE_LINES`: 20 marks × 137 lines), with the
  *   same starts and more endings — a fixed seed, so the same documents every run.
+ * - `spacedDocuments` (review round 13): every line followed by every line again, of lines where a space, a tab or a line
+ *   ending decides — an address in two parts (`SPACED_TEXTS`), GFM tasks, a tag alone before a delimiter row.
  * Each is small: the renderer reads them all (`public-links-location-combos.test.ts`).
  */
 
@@ -108,6 +110,55 @@ export function twoLineDocuments(part: number, parts: number): string[] {
   return out;
 }
 
+/** An address without its protocol: with `/maps` after it, one — a tab or a line ending between them, not a space. */
+const H = "//www.google.com";
+/** Review round 13: lines whose spaces, tabs and line endings decide what the page has. */
+export const SPACED_TEXTS = [
+  "a",
+  "",
+  "\t",
+  H,
+  "/maps",
+  "\t/maps",
+  "    /maps",
+  `${H}\t/maps`,
+  `<a b="${H}`,
+  '/maps">',
+  '    /maps">',
+  '\t/maps">',
+  "[x] a",
+  "[x]\ta",
+  "[x]",
+  "[ ] [x]",
+  "~~~",
+  "[r]: x",
+  "<x>",
+  "|-|",
+  `x|${G}`,
+  `\`${H}`,
+  "/maps`",
+  `\` ${H}`,
+  "===",
+  "h | i",
+];
+export const SPACED_MARKS = ["", "> ", "- ", "-\t", "  ", "\t", "[^n]: "];
+export const SPACED_LINES = SPACED_MARKS.flatMap((m) => SPACED_TEXTS.map((t) => m + t));
+export const SPACED_TAILS = ["", `\n\n[x]: ${G}`, "\n/maps", "\n  /maps\n\n[^n]"];
+
+/** The `part`-th of `parts` (in order) of the two-line documents of `SPACED_LINES`. */
+export function spacedDocuments(part: number, parts: number): string[] {
+  const n = SPACED_LINES.length;
+  const from = Math.floor((n * part) / parts);
+  const to = Math.floor((n * (part + 1)) / parts);
+  const out: string[] = [];
+  for (let x = from; x < to; x++)
+    for (let y = 0; y < n; y++)
+      out.push(
+        `${SPACED_LINES[x]}\n${SPACED_LINES[y]}${SPACED_TAILS[(x * n + y + x) % SPACED_TAILS.length]}`,
+      );
+  return out;
+}
+
 /** More lines of each grammar: inline constructs over two lines, more HTML, fences, tables, breaks and definitions. */
 export const MORE_TEXTS = [
   ...LINE_TEXTS,
@@ -180,6 +231,10 @@ export const MORE_TEXTS = [
   "<x y=z/>",
   `[b](<${G}>)`,
   `[b](${G} "t")`,
+  ...SPACED_TEXTS.slice(2),
+  `[x]: ${G}`,
+  `$${H}`,
+  "/maps$",
 ];
 export const MORE_MARKS = [
   ...LINE_MARKS,
@@ -196,6 +251,8 @@ export const MORE_MARKS = [
   "[^n]: > ",
   "> [^n]: ",
   "   ",
+  "-\t",
+  ">\t",
 ];
 export const MORE_LINES = MORE_MARKS.flatMap((m) => MORE_TEXTS.map((t) => m + t));
 export const MORE_TAILS = [...TAILS, "\n\n[^n] [^m]", `\n\n[r]: ${G}`, "\n", "\n\n[^m]\n\n[a]"];

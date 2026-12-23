@@ -1079,6 +1079,133 @@ describe("round 12 (#362): micromark's stages — preprocessing, a content's lin
   });
 });
 
+/**
+ * #362 review round 13: what the reader had rewritten before it read it — a tab made spaces for good, every space after
+ * an inline tag's line ending dropped, a list's looseness asked before the list ended — and what it judged in two places
+ * (what starts on a line, for a lazy line and for the others). The text is kept as written now, beside its columns; a
+ * GFM task's check is no reference; one judgment says what starts on a line (`flowAt`).
+ */
+describe("round 13 (#362): the text as written, a task's check, one judgment of a line", () => {
+  const md = (content: string) => ({
+    check: checkVersion({ version: 1, title: "t", kind: "markdown", content }).mapLinks ?? 0,
+    page: countMapLinks(markdownHtml(content), "html"),
+  });
+  /** An address without its protocol, its path apart: what is written between them decides whether it is one. */
+  const H = "//www.google.com";
+  const X = `\n\n[x]: ${G}`;
+
+  it.each([
+    ["a tab in a text is a tab", `${H}\t/maps`, 1],
+    [
+      "inline HTML's next line loses three spaces, not the fourth",
+      `<a href="https://www.google.com\n    /maps">`,
+      0,
+    ],
+    ["a task's check is no reference", `- [x] a${X}`, 0],
+    [
+      "a table's head that is a tag alone: the paragraph ends and the tag starts an HTML block",
+      `a\n<x>\n|-|\nx|${G}`,
+      1,
+    ],
+    ["the line ending an uncalled footnote drops, in inline HTML", `[^n]: ~~~\n> <a b="\n    ${G}">`, 0],
+    ["…in a list that a later line makes loose", `[^n]: ~~~\n- a\n\n      ${G}\n      y`, 1],
+  ])("the review's row: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["inline HTML's next line, three spaces", `<a href="https://www.google.com\n   /maps">`, 1],
+    ["…three after a dropped line ending", `[^n]: ~~~\n> <a b="\n   ${G}">`, 1],
+    [
+      "…three between an address's parts after a dropped line ending",
+      `[^n]: ~~~\n> <a b="${H}\n   /maps">`,
+      1,
+    ],
+    ["…four", `[^n]: ~~~\n> <a b="${H}\n    /maps">`, 0],
+    ["…a tab (four columns, the fourth a space)", `<a b="${H}\n\t/maps">`, 0],
+    ["…one space and a tab (the rest of its columns)", `- <a b="${H}\n \t /maps">`, 1],
+    [
+      "…in a quote in a footnote, after an unclosed HTML block",
+      `[^n]: > <style>\n > <a b="\n      ${G}">\n> >     ${G}\n\n[r]: ${G}`,
+      1,
+    ],
+    [
+      "a heading while line endings are slurped passes the dropped one on",
+      `[^n]: [r]: x\n# h\n${H}/maps\ny`,
+      0,
+    ],
+    ["…to a code span after it", `[^n]: [r]: x\n# h\n\`${H}\n/maps\``, 1],
+    ["a code span's padding takes no dropped line ending", `[^n]: ~~~\n> \`\n> a \` \`${H}\n> /maps\``, 1],
+    ["a space written as a reference stays before a line ending", `[^n]: ~~~\n> ${H}&#32;\n> /maps`, 0],
+  ])("line endings and the spaces beside them: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["in a heading", `# ${H}\t/maps`, 1],
+    ["in a setext heading", `${H}\t/maps\n===`, 1],
+    ["in a table's cell", `| ${H}\t/maps |\n|-|`, 1],
+    ["in a code span", `\`${H}\t/maps\``, 1],
+    ["in math", `$${H}\t/maps$`, 1],
+    ["in a math block", `$$\n${H}\t/maps\n$$`, 1],
+    ["in a comment", `<!-- ${H}\t/maps -->`, 1],
+    ["in an HTML block", `<div>\n${H}\t/maps`, 1],
+    ["in a picture's description", `![${H}\t/maps](x)`, 1],
+    ["in a fence whose line endings are slurped", `[r]: x\n~~~\n${H}\n\t/maps`, 1],
+    ["in a label (its white space is one)", `[a\tb]\n\n[a b]: ${G}`, 1],
+    ["in a destination (percent-encoded)", `[a](<https://www.google.com/\tmaps>)`, 0],
+    ["before a line ending: no hard break", `${H}  \t\n/maps`, 1],
+    ["after an item's mark: what is left of it are spaces", `-\t\t${H}\t/maps`, 1],
+    ["after a quote's mark, twice", `[r]: x\n>\t\t${H}\n>\t\t/maps`, 0],
+  ])("a tab %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["a tab after it", `- [x]\ta${X}`, 0],
+    ["a line ending after it", `- [x]\n  a${X}`, 0],
+    ["`X`, in an ordered item in another", `- 1. [X] a${X}`, 0],
+    ["the item begun empty", `-\n  [x] a${X}`, 0],
+    ["after a definition", `- [r]: x\n  [x] a${X}`, 0],
+    ["a table after it", `- [x] a\n  h | i\n  -|-${X}`, 0],
+    ["two items, the list loose", `- [x] a\n\n- [x] b${X}`, 0],
+    ["what follows it is read as ever", `- [ ] [x]${X}`, 1],
+    ["none: nothing after it", `- [x]${X}`, 1],
+    ["none: only spaces after it", `[x]: ${G}\n\n- [x]  `, 1],
+    ["none: a letter right after it", `- [x]a${X}`, 1],
+    ["none: no item", `[x] a${X}`, 1],
+    ["none: a quote in the item", `- > [x] a${X}`, 1],
+    ["none: a footnote in the item", `- [^n]: [x] a${X}\n\n[^n]`, 1],
+    ["none: a space after an empty item's mark", `- \n  [x] a${X}`, 1],
+    ["none: the line after an empty item indented once more", `-\n   [x] a${X}`, 1],
+    ["none: the item's second paragraph", `- a\n\n  [x] a${X}`, 1],
+    ["none: a heading", `- # [x] a${X}`, 1],
+    ["none: a setext heading", `- [x] a\n  ===${X}`, 1],
+    ["none: a table's cell", `- [x] a | b\n  -|-${X}`, 1],
+  ])("a task's check (GFM): %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["after a definition", `[r]: x\n<x>\n|-|\nx|${G}`, 1],
+    ["in a list item", `- a\n  <x>\n  |-|\n  x|${G}`, 1],
+    ["its head indented four: the paragraph goes on", `a\n    <x>\n|-|\nx|${G}`, 1],
+    ["a head that is no tag: a table", `a\n<x\n|-|\nx|${G}`, 0],
+    ["the delimiter row lazy: no table", `> a\n> <x>\n|-|\nx|${G}`, 1],
+    ["the head lazy", `> a\n<x>\n> |-|\n> x|${G}`, 1],
+  ])("a table that interrupts a paragraph at a tag alone: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    ["in indented code", `[r]: x\n\n    ${H}\n      \n    /maps`, 0],
+    ["in an item's fence: the item's indent is not its own", `- [r]: x\n  ~~~\n  ${H}\n  \n  /maps`, 1],
+    ["…two more are", `- [r]: x\n  ~~~\n  ${H}\n    \n  /maps`, 0],
+  ])("a blank line's spaces where line endings are slurped, %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+});
+
 describe("a text version and a title: an address in its text", () => {
   it("a string in code: the address ends at its quote", () => {
     expect(countMapLinks(`{"url":"${G}"}`)).toBe(1);
