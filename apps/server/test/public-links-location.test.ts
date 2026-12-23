@@ -1051,6 +1051,8 @@ describe("round 12 (#362): micromark's stages — preprocessing, a content's lin
       0,
     ],
     ["a definition after another, its line indented five", `[r]: ${G}\n     [s]: ${G}\n\n[x][s]`, 1],
+    ["a continuation line's indented table head is no first cell", `a\n | h |\n| - |\nx|${G}`, 0],
+    ["U+00A0 before a definition's first line: no definition", `${ch(0xa0)}[r]: ${G}`, 1],
   ])("found besides: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });

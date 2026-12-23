@@ -64,7 +64,7 @@ export const REVIEW_ROUND_11: Record<string, Family> = {
 export const SWEEP_ROUND_12: Record<string, Family> = {
   noteChainThenIndentedLines: (n) => padded(`${"[^a]: ".repeat(n / 32)}x\n${"    y\n".repeat(n / 16)}`, n),
   noteChainThenBlankAndLines: (n) =>
-    padded(`- ${"[^a]: ".repeat(n / 32)}x\n${"\n    y\n".repeat(n / 16)}`, n),
+    padded(`- ${"[^a]: ".repeat(n / 24)}x\n${"\n      y\n".repeat(n / 32)}`, n),
   labelOverContinuations: (n) => padded(`[x${"\n   a".repeat(n / 16)}]: ${"a".repeat(8)}`, n),
   definitionsOverContinuations: (n) => padded(`${"[a\n   b]: x\n".repeat(n / 24)}[a\n b]`, n),
   fullReferencesOverContinuations: (n) => padded(`${"[x][a\n   b] ".repeat(n / 32)}\n\n[a b]: x`, n),
