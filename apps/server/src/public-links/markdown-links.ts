@@ -912,8 +912,7 @@ function blocksOf(md: string): Blocks {
   const quotes: number[] = [];
   const empties: number[] = [];
   const noteAt: number[] = [];
-  /** Round 12: where its items are, and its quotes and items together (what ends a run of footnotes). */
-  const items: number[] = [];
+  /** Round 12: where its quotes and items are, together (what ends a run of footnotes). */
   const notNotes: number[] = [];
   /** A table's row: the cells past its head's are not on the page, a footnote they call is (`Item`'s `cut`). */
   const cells = (row: string, count: number) => {
@@ -943,10 +942,7 @@ function blocksOf(md: string): Blocks {
     else {
       notNotes.push(k);
       if (c.kind === "quote") quotes.push(k);
-      else {
-        items.push(k);
-        if (c.empty) empties.push(k);
-      }
+      else if (c.empty) empties.push(k);
     }
   };
   /** The first of `at` (ascending) from `k` on, or `stack.length`. */
@@ -986,6 +982,13 @@ function blocksOf(md: string): Blocks {
     blankIn = blank ? Math.min(blankIn, quote) : quote;
     blank = true;
   };
+  /**
+   * Whether those blank lines make the list of the item at `k` in `stack` loose, `open` containers having been open:
+   * not when they are in a quote inside it, nor when they have the mark of a quote around it and a container in the item
+   * ends after them (micromark ends that one before the lines, but not over such a mark — `subtokenize`).
+   */
+  const loosens = (k: number, open: number): boolean =>
+    blank && k > blankIn && (blankIn < 0 || open <= k + 1);
   const target = (): Item[] =>
     noteAt.length ? (stack[noteAt.at(-1)!] as Extract<Container, { kind: "note" }>).items : body;
   /**
@@ -1106,8 +1109,7 @@ function blocksOf(md: string): Blocks {
         drop.on = took || slurps(by);
       });
     stack.length = depth;
-    for (const at of [quotes, empties, noteAt, items, notNotes])
-      while (at.length && at.at(-1)! >= depth) at.pop();
+    for (const at of [quotes, empties, noteAt, notNotes]) while (at.length && at.at(-1)! >= depth) at.pop();
   };
   /** Whether the last line had nothing after its containers' marks (its line ending is a blank line's). */
   let lastBlank = false;
@@ -1118,6 +1120,8 @@ function blocksOf(md: string): Blocks {
    * then does not go on in it — a lazy line, where indented code is one line (below).
    */
   let lapsed = false;
+  /** How many containers were open then: that item (and what it is in) counts as open over the blank lines. */
+  let lapsedOpen = 0;
   /** Such an item's end: when the next line is the list's next item no line ending is written there, as below. */
   let lapse: { list: List; goesOn: boolean } | undefined;
   for (let ln = 0; ln < lines.length; ln++) {
@@ -1126,6 +1130,7 @@ function blocksOf(md: string): Blocks {
     const end = ends[ln]!;
     const facts = new LineFacts(line);
     // The open containers this line goes on in (micromark's `start`: each container's `continuation`, in order).
+    const wereOpen = Math.max(stack.length, lapsedOpen);
     let p = 0;
     let matched = 0;
     /**
@@ -1205,8 +1210,13 @@ function blocksOf(md: string): Blocks {
     const unmatched = matched < stack.length;
     const lazy = unmatched || lapsed;
     let noHead = false;
-    if (!facts.blankFrom(r)) lapsed = false;
-    else if (unmatched) lapsed = stack[matched]!.kind === "item";
+    if (!facts.blankFrom(r)) {
+      lapsed = false;
+      lapsedOpen = 0;
+    } else if (unmatched) {
+      lapsed = stack[matched]!.kind === "item";
+      lapsedOpen = lapsed ? stack.length : 0;
+    }
     if (unmatched) {
       const l = leafDepth > matched ? leaf : undefined;
       const took = l?.kind === "fence" || l?.kind === "math" || (l?.kind === "html" && l.html <= 5);
@@ -1250,7 +1260,9 @@ function blocksOf(md: string): Blocks {
       // Its spaces after the code's four are the code's (round 13).
       if (leaf?.kind === "code") leaf.lines.push(show(rest.slice(4)));
       else closeLeaf();
-      blankLine();
+      // …and with four the line goes on with the code, so it and the blank lines before are not between blocks.
+      if (leaf?.kind === "code" && spacesAt(rest, 0, 4) >= 4) blank = false;
+      else blankLine();
       continue;
     }
     let nextItem = false;
@@ -1301,7 +1313,7 @@ function blocksOf(md: string): Blocks {
           const prev = lastList[depth];
           // A new item of the list there: blank lines between items make it loose.
           const list = prev && prev.marker === marker ? prev : { marker, loose: false };
-          if (list === prev && blank && depth > blankIn) list.loose = true;
+          if (list === prev && loosens(depth, wereOpen)) list.loose = true;
           lastList.length = depth;
           push({ kind: "item", indent: width, list, empty });
           nextItem ||= list === prev;
@@ -1318,12 +1330,15 @@ function blocksOf(md: string): Blocks {
     }
     // Something on the line that is no next item of the list there ends it (round 13): an item after is another list's.
     if (lastList.length > stack.length) lastList.length = stack.length;
-    if (blank && !nextItem) {
-      // Content going on after blank lines in the deepest item it continues (no quote between), a new list too (round
-      // 13): that item's list is loose — looked up (round 12: the footnotes between are not walked).
-      const k = lastBelow(items, Math.min(matched, stack.length));
-      if (k > blankIn && k > lastBelow(quotes, Math.min(matched, stack.length)))
-        (stack[k] as Extract<Container, { kind: "item" }>).list.loose = true;
+    // Indented code going on: the blank lines before are the code's, not between blocks (round 13).
+    const codeOn =
+      leaf?.kind === "code" && !started && leafDepth === stack.length && spacesAt(rest, 0, 4) >= 4;
+    if (!nextItem && !codeOn) {
+      // Content going on after blank lines, a new list too: loose is the list of the item it is right in — the deepest
+      // container it goes on in (blank lines in a block quote, a footnote or an inner item there are that one's).
+      const deep = Math.min(matched, stack.length) - 1;
+      const item = stack[deep];
+      if (item?.kind === "item" && loosens(deep, wereOpen)) item.list.loose = true;
     }
     blank = false;
     const depth = stack.length;
