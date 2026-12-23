@@ -1122,6 +1122,8 @@ function blocksOf(md: string): Blocks {
   let lapsed = false;
   /** How many containers were open then: that item (and what it is in) counts as open over the blank lines. */
   let lapsedOpen = 0;
+  /** The list the blank lines after indented code make loose, unless the code goes on. */
+  let codeKeeps: List | undefined;
   /** Such an item's end: when the next line is the list's next item no line ending is written there, as below. */
   let lapse: { list: List; goesOn: boolean } | undefined;
   for (let ln = 0; ln < lines.length; ln++) {
@@ -1210,6 +1212,29 @@ function blocksOf(md: string): Blocks {
     const unmatched = matched < stack.length;
     const lazy = unmatched || lapsed;
     let noHead = false;
+    const starts = lazy && containerStarts(line, r, facts, false);
+    // The list here whose item does not go on, and whether it goes on itself, with a new item.
+    const next = stack[matched];
+    const ending = next?.kind === "item" ? next.list : !next && lapsed ? lapse?.list : undefined;
+    const mark = ending && starts ? LIST.exec(line.slice(r, r + 14)) : null;
+    const sibling = !!mark && (/^\d/.test(mark[2]!) ? mark[2]!.slice(-1) : mark[2]!) === ending!.marker;
+    const inQuote = (quotes[0] ?? matched) < matched;
+    const inPrefixed = inQuote || (noteAt[0] ?? matched) < matched;
+    // The mark of a quote going on is one the containers inside do not end before: the blank lines over it are the
+    // innermost one's and make its list loose (indented code's, if it goes on). So is a footnote's indent, and then
+    // another container starts (a line with none is read before they end).
+    if (blank && (facts.blankFrom(r) ? inQuote : starts && inPrefixed && !sibling)) {
+      const top = stack.at(-1);
+      const list =
+        lapsed && lapse
+          ? lapse.list
+          : top?.kind === "item" && stack.length - 1 > blankIn
+            ? top.list
+            : undefined;
+      if (lapsed && lapse && starts) lapse.goesOn = true;
+      if (list && leaf?.kind === "code" && !starts) codeKeeps = list;
+      else if (list) list.loose = true;
+    }
     if (!facts.blankFrom(r)) {
       lapsed = false;
       lapsedOpen = 0;
@@ -1222,21 +1247,13 @@ function blocksOf(md: string): Blocks {
       const took = l?.kind === "fence" || l?.kind === "math" || (l?.kind === "html" && l.html <= 5);
       const afterTable = leaf?.kind === "table";
       if (leafDepth > matched || afterTable) closeLeaf();
-      // When a container starts on the line (not a lazy one), the line ending after a footnote's last line is not
-      // after the footnote's end (`Drop`): its last block took it, or a block quote or a footnote goes on around it
-      // (micromark ends the containers after that one's prefix on the new line; an item's indent it passes over).
-      const inPrefixed = (quotes[0] ?? matched) < matched || (noteAt[0] ?? matched) < matched;
-      const starts = containerStarts(line, r, facts, false);
       noHead = afterTable && !starts;
       // Or the list goes on with a new item (micromark's list container goes on): the line ending before it is a
       // blank line's when that line had nothing and no container in that item ends there (`subtokenize` makes the line
       // ending after a container's end a written one) — no line ending written, none taken.
-      const next = stack[matched];
-      const mark = next?.kind === "item" && starts ? LIST.exec(line.slice(r, r + 14)) : null;
-      const sibling =
-        !!mark &&
-        next?.kind === "item" &&
-        (/^\d/.test(mark[2]!) ? mark[2]!.slice(-1) : mark[2]!) === next.list.marker;
+      // When a container starts on the line (not a lazy one), the line ending after a footnote's last line is not
+      // after the footnote's end (`Drop`): its last block took it, or a block quote or a footnote goes on around it
+      // (micromark ends the containers after that one's prefix on the new line; an item's indent it passes over).
       // A new item of the list there closes the item after the line ending (the footnotes in it before, such a one
       // around the list or not): slurped there as the item's last block left it.
       const taken = starts && (took || (inPrefixed && !sibling));
@@ -1261,8 +1278,10 @@ function blocksOf(md: string): Blocks {
       if (leaf?.kind === "code") leaf.lines.push(show(rest.slice(4)));
       else closeLeaf();
       // …and with four the line goes on with the code, so it and the blank lines before are not between blocks.
-      if (leaf?.kind === "code" && spacesAt(rest, 0, 4) >= 4) blank = false;
-      else blankLine();
+      if (leaf?.kind === "code" && spacesAt(rest, 0, 4) >= 4) {
+        blank = false;
+        codeKeeps = undefined;
+      } else blankLine();
       continue;
     }
     let nextItem = false;
@@ -1333,6 +1352,8 @@ function blocksOf(md: string): Blocks {
     // Indented code going on: the blank lines before are the code's, not between blocks (round 13).
     const codeOn =
       leaf?.kind === "code" && !started && leafDepth === stack.length && spacesAt(rest, 0, 4) >= 4;
+    if (codeKeeps && !codeOn) codeKeeps.loose = true;
+    codeKeeps = undefined;
     if (!nextItem && !codeOn) {
       // Content going on after blank lines, a new list too: loose is the list of the item it is right in — the deepest
       // container it goes on in (blank lines in a block quote, a footnote or an inner item there are that one's).
@@ -1443,6 +1464,7 @@ function blocksOf(md: string): Blocks {
     // Stage 4's lines: the first after its indent (the flow's `linePrefix`), the lines after it whole (above).
     open({ kind: "paragraph", lines: [trimSpaceStart(rest)], indents: [indent], ends: [end], task, noHead });
   }
+  if (codeKeeps) codeKeeps.loose = true;
   closeLeaf();
   closeTo(0);
   return { body, notes, all, defs };
