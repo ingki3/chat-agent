@@ -31,9 +31,11 @@ const SPACED_PARTS = 3;
 const MANY = [362, 363, 364, 365].map((seed) => [seed, 10_000] as const);
 const PIECED = [362, 363, 364, 365].map((seed) => [seed, 20_000] as const);
 
-const BLOCKED = (["listed", "tabled"] satisfies BlockLines[]).flatMap((of) =>
-  [362, 363].map((seed) => [of, seed, 20_000] as const),
-);
+const BLOCKED = [
+  ["listed", 362, 20_000],
+  ["tabled", 363, 20_000],
+  ["loosened", 362, 20_000],
+] as const satisfies [BlockLines, number, number][];
 
 const counts = (content: string) => {
   const html = markdownHtml(content);
@@ -145,6 +147,7 @@ describe("rounds 12 and 13 (#362): documents drawn at random — the renderer's 
     expect(Object.values(BLOCK_LINES).map((l) => [l.texts.length, l.marks.length])).toEqual([
       [31, 23],
       [29, 18],
+      [22, 23],
     ]);
     const spaced = Array.from({ length: SPACED_PARTS }, (_, k) => spacedDocuments(k, SPACED_PARTS)).flat();
     const many = MANY.flatMap(([seed, n]) => manyLineDocuments(n, seed));

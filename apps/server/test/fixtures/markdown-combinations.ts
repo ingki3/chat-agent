@@ -359,19 +359,55 @@ export const BLOCK_LINES = {
       ...["  > ", "   ", ">", "\t"],
     ],
   },
-} as const;
+  /** Blank lines in and between the blocks of items, then an item whose text tells whether its list is loose. */
+  loosened: {
+    texts: [
+      ...[
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "a",
+        "a",
+        "    a",
+        "    a",
+        "      a",
+        "# h",
+        "***",
+        "~~~",
+        "[r]: x",
+        "[^n]",
+      ],
+      ...["<div>", "<!-- a", "-->", `<!A>${H}`, "a|b", "|-|"],
+    ],
+    marks: [
+      ...["", "", "- ", "- ", "- ", "  ", "  ", "  ", "    ", "      ", "- - ", "  - ", "> ", "> - ", ">   "],
+      ...["[^n]: ", "- [^m]: ", "1. ", "-", "- > ", "  > ", "  >", "> - - "],
+    ],
+    tails: [
+      ...["- ", "  - ", "    - ", "> - ", ">   - ", "  > - "].map((mark) => {
+        const next = mark.replace("-", " ");
+        return `\n${mark}b\n${next}<!A>${H}/maps\n${next}y`;
+      }),
+      `\n  b\n  <!A>${H}/maps\n  y\n\n[^n][^m]`,
+    ],
+  },
+} satisfies Record<string, { texts: string[]; marks: string[]; tails?: string[] }>;
 export type BlockLines = keyof typeof BLOCK_LINES;
 
 export function blockLineDocuments(of: BlockLines, count: number, seed: number): string[] {
   const next = draws(seed);
-  const { texts, marks } = BLOCK_LINES[of];
+  const lines: { texts: string[]; marks: string[]; tails?: readonly string[] } = BLOCK_LINES[of];
+  const { texts, marks, tails = MORE_TAILS } = lines;
   const out: string[] = [];
   for (let k = 0; k < count; k++) {
-    const lines = Array.from(
+    const drawn = Array.from(
       { length: 2 + next(7) },
       () => marks[next(marks.length)]! + texts[next(texts.length)]!,
     );
-    out.push(lines.join("\n") + MORE_TAILS[next(MORE_TAILS.length)]!);
+    out.push(drawn.join("\n") + tails[next(tails.length)]!);
   }
   return out;
 }

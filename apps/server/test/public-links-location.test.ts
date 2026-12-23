@@ -1308,6 +1308,20 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
     ["…with one after the quote it is", `- > a\n  >\n\n  b\n  <!-- ${H}/maps\n  y`, 1],
     ["…or before it", `- > a\n\n  >\n  b\n  <!-- ${H}/maps\n  y`, 1],
     ["…a list in the quote is loose", `> - a\n>\n>   b\n>   <!-- ${H}/maps\n>   y`, 1],
+    ["a blank line in indented code is the code's", `-     a\n\n      z\n- b\n  <!-- ${H}/maps\n  y`, 0],
+    ["…after it, with four spaces, too", `-     a\n\n      \n- b\n  <!-- ${H}/maps\n  y`, 0],
+    ["…with fewer it is not", `-     a\n     \n- b\n  <!-- ${H}/maps\n  y`, 1],
+    ["a blank line in a footnote is the footnote's", `- [^n]: a\n\n      z\n- b\n  <!-- ${H}/maps\n  y`, 0],
+    ["…after the footnote it is not", `- [^n]: a\n\n  z\n- b\n  <!-- ${H}/maps\n  y`, 1],
+    [
+      "a list ending after a quote's blank line takes it in",
+      `> - - a\n>\n> - b\n>   <!-- ${H}/maps\n>   y`,
+      0,
+    ],
+    ["…a footnote", `> - [^n]: a\n>\n> - b\n>   <!-- ${H}/maps\n>   y`, 0],
+    ["…an empty item", `> - -\n>\n> - b\n>   <!-- ${H}/maps\n>   y`, 0],
+    ["…a quote ends before it", `> - > a\n>\n> - b\n>   <!-- ${H}/maps\n>   y`, 1],
+    ["…without a quote around no list does", `- - a\n\n- b\n  <!-- ${H}/maps\n  y`, 1],
   ])("a loose list: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });
