@@ -1499,3 +1499,74 @@ it("review6 an old duplicate after the list that resolved a conflict", async () 
   await t.tick();
   expect(check()).toEqual([true, true, true]);
 });
+
+for (const gap of [1, 2, 3]) {
+  it("review7 a first-seen candidate arrives as the recheck finishes, gap=" + gap, async () => {
+    const { initial, first, second } = await review6Names("-1");
+    const t = await scene({ chat: "CA", first: Promise.resolve([initial]) });
+    const l = t.b.lists;
+    const old = held<UploadedFile[]>(),
+      current = held<UploadedFile[]>(),
+      query = held<UploadedFile[]>();
+    const p = l.read("CA", undefined, () => old.promise);
+    const q = l.read("CA", undefined, () => current.promise);
+    await l.read("CA", undefined, async () => [initial]);
+    const n = t.list.mock.calls.length;
+    t.db.list = [second];
+    t.list.mockImplementationOnce(() => query.promise);
+    current.resolve([second]);
+    await q;
+    await t.tick();
+    expect([t.list.mock.calls.length - n, l.nameOf("FA")]).toEqual([1, undefined]);
+    query.resolve([second]);
+    for (let i = 0; i < gap; i++) await Promise.resolve();
+    old.resolve([first]);
+    await p;
+    await t.tick();
+    expect([
+      t.list.mock.calls.length - n,
+      l.nameOf("FA") === second.name,
+      t.chips().some((ch) => ch.attrs.get("title") === second.name),
+      cacheOf(t).some((f) => f.name === second.name),
+      reviewShown("attachment", "M4A 파일"),
+    ]).toEqual([2, true, true, true, false]);
+  });
+}
+
+it("review7 a recheck in flight cannot repopulate a closed account", async () => {
+  const { first, second } = await review6Names();
+  const t = await scene({ chat: "CA", first: Promise.resolve([first]) });
+  const l = t.b.lists;
+  const gate = held<UploadedFile[]>();
+  const count = t.list.mock.calls.length;
+  t.list.mockImplementationOnce(() => gate.promise);
+  l.heardIn("FA", second.name, "CA");
+  await t.tick();
+  expect(t.list.mock.calls.length - count).toBe(1);
+  await t.route(false);
+  t.b.close();
+  t.qc.clear();
+  gate.resolve([second]);
+  await t.tick();
+  expect([!!l.latest("CA"), !!l.nameOf("FA"), cacheOf(t).length]).toEqual([false, false, 0]);
+});
+
+it("review7 two conflicts in one list before the recheck starts require only one read", async () => {
+  const { first, second } = await review6Names();
+  const pair = (row: UploadedFile) => [row, { ...row, id: "FB", uploadId: "UB" }];
+  const t = await scene({ chat: "CA", first: Promise.resolve(pair(first)) });
+  const l = t.b.lists;
+  const gate = held<UploadedFile[]>();
+  const p = l.read("CA", undefined, () => gate.promise);
+  await l.read("CA", undefined, async () => pair(first));
+  const count = t.list.mock.calls.length;
+  t.db.list = pair(second);
+  gate.resolve(pair(second));
+  await p;
+  await t.tick();
+  expect([
+    t.list.mock.calls.length - count,
+    l.nameOf("FA") === second.name,
+    l.nameOf("FB") === second.name,
+  ]).toEqual([1, true, true]);
+});
