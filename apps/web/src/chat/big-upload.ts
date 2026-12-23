@@ -260,7 +260,11 @@ export class FileLists {
     via: (conversationId: string, signal?: AbortSignal) => Promise<readonly UploadedFile[]> = this.d.read,
   ): Promise<readonly UploadedFile[]> {
     const seq = this.tick();
+    const generation = this.generation;
     const got = await via(conversationId, signal);
+    // The account closed meanwhile (`clear`, #376 U3 review 7): its answer is given back, never taken in — the lists,
+    // the names and the cache it emptied stay empty.
+    if (generation !== this.generation) return got;
     const came = this.tick();
     let renamed = false;
     for (const f of got)
@@ -438,8 +442,9 @@ export class FileLists {
 
   /**
    * The conversation's list read again (#376 U3 review 6) — started after the name that made one not sure came, so its
-   * names settle (`hearName`). One at a time by conversation; asked again meanwhile, once more after it. A read that
-   * fails settles nothing (its kind until a later list).
+   * names settle (`hearName`). One at a time by conversation; asked again meanwhile, once more after it — asked by
+   * the same answer before it starts, the one read. A read that fails settles nothing (its kind until a later list);
+   * one whose account closed meanwhile is dropped (`read`).
    */
   private recheck(conversationId: string | undefined): void {
     if (conversationId === undefined) return;
@@ -452,16 +457,22 @@ export class FileLists {
     const generation = this.generation;
     this.rechecks.set(conversationId, run);
     void (async () => {
-      do {
-        run.again = false;
-        // After the answer that asked for it is taken in (its read goes on first).
-        await Promise.resolve();
-        if (generation !== this.generation) return;
-        await this.read(conversationId).catch(() => undefined);
-      } while (run.again && generation === this.generation);
-    })().finally(() => {
-      if (this.rechecks.get(conversationId) === run) this.rechecks.delete(conversationId);
-    });
+      try {
+        for (;;) {
+          // After the answer that asked for it is taken in (its read goes on first); asked again by that same answer
+          // (another of its files not sure) — this read is for them all (#376 U3 review 7).
+          await Promise.resolve();
+          run.again = false;
+          if (generation !== this.generation) return;
+          await this.read(conversationId).catch(() => undefined);
+          if (!run.again || generation !== this.generation) return;
+        }
+      } finally {
+        // Let go in the same step as the last `again` was looked at: one asked for after it starts a read of its own
+        // (#376 U3 review 7).
+        if (this.rechecks.get(conversationId) === run) this.rechecks.delete(conversationId);
+      }
+    })();
   }
 
   /** A file named anew outside a read (a message's name): every list that has it, and everyone, hears of it. */
