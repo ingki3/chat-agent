@@ -261,8 +261,18 @@ type Container =
  * and KaTeX ends a `%` comment at `\n` only. A paragraph and a math block keep theirs (`ends`) for their math.
  */
 type Leaf =
-  /** `task`: its text may begin with a GFM task's check (`Item`). */
-  | { kind: "paragraph"; lines: string[]; indents: number[]; ends: string[]; task: boolean }
+  /**
+   * `task`: its text may begin with a GFM task's check (`Item`). `noHead`: its first line heads no table — it is the lazy
+   * line right after a table, which micromark's GFM table tries as that table's next row only, and refuses as lazy.
+   */
+  | {
+      kind: "paragraph";
+      lines: string[];
+      indents: number[];
+      ends: string[];
+      task: boolean;
+      noHead: boolean;
+    }
   | { kind: "table"; cells: number }
   | { kind: "fence"; open: Fence; lang: string; lines: string[] }
   | { kind: "math"; open: Fence; lines: string[]; ends: string[] }
@@ -568,6 +578,7 @@ function flowAt(
   if (!paragraph || lazy) return undefined;
   const head = paragraph.lines.at(-1)!;
   const further = paragraph.lines.length > 1;
+  if (!further && paragraph.noHead) return undefined;
   const size = further && paragraph.indents.at(-1)! >= 4 ? -1 : headSize(head);
   const cells = size > 0 ? delimiterCells(rest, size) : -1;
   return cells > 0 ? { kind: "table", cells, html: further && htmlStart(head).kind === 7 } : undefined;
@@ -967,6 +978,14 @@ function blocksOf(md: string): Blocks {
   const lastList: (List | undefined)[] = [];
   /** Blank lines since the last line with content. */
   let blank = false;
+  /** Where the outermost of those blank lines is: the deepest quote it goes on in (its place in `stack`, or -1). */
+  let blankIn = -1;
+  /** A blank line: one that goes on in a quote is not between the blocks of the items around that quote (round 13). */
+  const blankLine = (): void => {
+    const quote = lastBelow(quotes, stack.length);
+    blankIn = blank ? Math.min(blankIn, quote) : quote;
+    blank = true;
+  };
   const target = (): Item[] =>
     noteAt.length ? (stack[noteAt.at(-1)!] as Extract<Container, { kind: "note" }>).items : body;
   /**
@@ -1099,6 +1118,8 @@ function blocksOf(md: string): Blocks {
    * then does not go on in it — a lazy line, where indented code is one line (below).
    */
   let lapsed = false;
+  /** Such an item's end: when the next line is the list's next item no line ending is written there, as below. */
+  let lapse: { list: List; goesOn: boolean } | undefined;
   for (let ln = 0; ln < lines.length; ln++) {
     const prevBlank = lastBlank;
     const line = lines[ln]!;
@@ -1183,17 +1204,20 @@ function blocksOf(md: string): Blocks {
     /** Whether the line did not go on in every open container (with no new one, micromark's `parser.lazy[line]`). */
     const unmatched = matched < stack.length;
     const lazy = unmatched || lapsed;
+    let noHead = false;
     if (!facts.blankFrom(r)) lapsed = false;
     else if (unmatched) lapsed = stack[matched]!.kind === "item";
     if (unmatched) {
       const l = leafDepth > matched ? leaf : undefined;
       const took = l?.kind === "fence" || l?.kind === "math" || (l?.kind === "html" && l.html <= 5);
-      if (leafDepth > matched || leaf?.kind === "table") closeLeaf();
+      const afterTable = leaf?.kind === "table";
+      if (leafDepth > matched || afterTable) closeLeaf();
       // When a container starts on the line (not a lazy one), the line ending after a footnote's last line is not
       // after the footnote's end (`Drop`): its last block took it, or a block quote or a footnote goes on around it
       // (micromark ends the containers after that one's prefix on the new line; an item's indent it passes over).
       const inPrefixed = (quotes[0] ?? matched) < matched || (noteAt[0] ?? matched) < matched;
       const starts = containerStarts(line, r, facts, false);
+      noHead = afterTable && !starts;
       // Or the list goes on with a new item (micromark's list container goes on): the line ending before it is a
       // blank line's when that line had nothing and no container in that item ends there (`subtokenize` makes the line
       // ending after a container's end a written one) — no line ending written, none taken.
@@ -1213,9 +1237,11 @@ function blocksOf(md: string): Blocks {
       // Otherwise that line ending comes after the containers' ends (a quote's or an item's lets line endings through
       // again) and takes a line ending to drop — unless they are slurped there.
       const by = slurp;
+      const over = lapsed && next?.kind === "item" ? { list: next.list, goesOn: false } : undefined;
+      if (over) lapse = over;
       if (!taken && !unwrittenEnd)
         step((drop) => {
-          if (!(sibling && slurps(inItem)) && !slurps(by)) drop.on = false;
+          if (!over?.goesOn && !(sibling && slurps(inItem)) && !slurps(by)) drop.on = false;
         });
     }
     // Lists deeper than this line goes are over.
@@ -1224,10 +1250,10 @@ function blocksOf(md: string): Blocks {
       // Its spaces after the code's four are the code's (round 13).
       if (leaf?.kind === "code") leaf.lines.push(show(rest.slice(4)));
       else closeLeaf();
-      blank = true;
+      blankLine();
       continue;
     }
-    let startedItem = false;
+    let nextItem = false;
     let started = false;
     // micromark's `self.interrupt` (`checkNewContainers`): every container went on (a leaf open now is in the deepest)
     // and the flow has a construct open that is not concrete — content (a paragraph, definitions) or indented code,
@@ -1241,6 +1267,7 @@ function blocksOf(md: string): Blocks {
         if (q) {
           closeLeaf();
           push({ kind: "quote" });
+          if (lastList.length >= stack.length) lastList.length = stack.length - 1;
           started = true;
           r += q[0].length;
           if (markdownSpace(line.charCodeAt(r))) r++;
@@ -1253,6 +1280,7 @@ function blocksOf(md: string): Blocks {
           closeLeaf();
           // Its blocks are the footnote's if it is the first definition of its label to end (an inner one first).
           push({ kind: "note", label: n.label, items: [] });
+          if (lastList.length >= stack.length) lastList.length = stack.length - 1;
           noted = true;
           started = true;
           r += n.length;
@@ -1273,10 +1301,12 @@ function blocksOf(md: string): Blocks {
           const prev = lastList[depth];
           // A new item of the list there: blank lines between items make it loose.
           const list = prev && prev.marker === marker ? prev : { marker, loose: false };
-          if (list === prev && blank) list.loose = true;
+          if (list === prev && blank && depth > blankIn) list.loose = true;
           lastList.length = depth;
           push({ kind: "item", indent: width, list, empty });
-          startedItem = started = true;
+          nextItem ||= list === prev;
+          if (lapse && lapse.list === list) lapse.goesOn = true;
+          started = true;
           if (after === line.length) bare = ln;
           r = empty ? line.length : r + (gap >= 5 ? l[0].length + 1 : width);
           rest = line.slice(r);
@@ -1286,11 +1316,13 @@ function blocksOf(md: string): Blocks {
         break;
       }
     }
-    if (blank && !startedItem) {
-      // Content going on after blank lines in the deepest item it continues (no quote between): that item's list is
-      // loose — looked up (round 12: the footnotes between are not walked).
+    // Something on the line that is no next item of the list there ends it (round 13): an item after is another list's.
+    if (lastList.length > stack.length) lastList.length = stack.length;
+    if (blank && !nextItem) {
+      // Content going on after blank lines in the deepest item it continues (no quote between), a new list too (round
+      // 13): that item's list is loose — looked up (round 12: the footnotes between are not walked).
       const k = lastBelow(items, Math.min(matched, stack.length));
-      if (k >= 0 && k > lastBelow(quotes, Math.min(matched, stack.length)))
+      if (k > blankIn && k > lastBelow(quotes, Math.min(matched, stack.length)))
         (stack[k] as Extract<Container, { kind: "item" }>).list.loose = true;
     }
     blank = false;
@@ -1318,8 +1350,11 @@ function blocksOf(md: string): Blocks {
     }
     if (leaf?.kind === "html") {
       const h = leaf;
-      if (h.html >= 6 && facts.blankFrom(r)) closeLeaf();
-      else {
+      if (h.html >= 6 && facts.blankFrom(r)) {
+        closeLeaf();
+        // Not the block's: a blank line of the item it is in, as any other (round 13: the list is loose).
+        blankLine();
+      } else {
         h.lines.push(show(rest));
         if (h.html <= 5 && htmlEnds(rest, h.html, 0, false)) closeLeaf();
       }
@@ -1391,7 +1426,7 @@ function blocksOf(md: string): Blocks {
     // container micromark reads it in the same flow) — with no space of its own before it.
     const task = indent === 0 && (started ? stack.at(-1)!.kind === "item" : bare === ln - 1);
     // Stage 4's lines: the first after its indent (the flow's `linePrefix`), the lines after it whole (above).
-    open({ kind: "paragraph", lines: [trimSpaceStart(rest)], indents: [indent], ends: [end], task });
+    open({ kind: "paragraph", lines: [trimSpaceStart(rest)], indents: [indent], ends: [end], task, noHead });
   }
   closeLeaf();
   closeTo(0);
