@@ -73,8 +73,22 @@ export const CLAUDE_MODELS: ModelCapability[] = [
     contextWindow: 200_000,
   },
   {
+    id: "claude-opus-5-6",
+    label: "Claude Opus 5.6",
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "high",
+    contextWindow: 200_000,
+  },
+  {
     id: "claude-sonnet-5-5",
     label: "Claude Sonnet 5.5",
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "medium",
+    contextWindow: 200_000,
+  },
+  {
+    id: "claude-sonnet-5-6",
+    label: "Claude Sonnet 5.6",
     efforts: ["low", "medium", "high", "xhigh", "max"],
     defaultEffort: "medium",
     contextWindow: 200_000,
