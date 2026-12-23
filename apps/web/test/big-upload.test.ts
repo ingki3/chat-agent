@@ -21,7 +21,9 @@ import {
   BigUploadsContext,
   FileLists,
   isBreak,
+  hearName,
   progressOf,
+  shownName,
   type BigDeps,
 } from "../src/chat/big-upload.js";
 import { FakeWindow, stage } from "./helpers/fake-page.js";
@@ -1612,5 +1614,258 @@ describe("U3r4–r6 — one name rule for a file, whichever name comes first (#3
 
   it("a message's file the account never had: the message's own name", () => {
     expect(lists().nameWith("F9", raw)).toBe(raw);
+  });
+});
+
+describe("U3r6 — a file's name by time alone; another name whose time proves nothing: its kind, the list read again (#376 U3 review 6)", () => {
+  // Made-up names as the server writes them: A, B, C were three values side by side; `[숨김]` where it masked. The
+  // server may name a file more masked or less (a chain of masks, a value taken out): no name says which is newer.
+  const R = "[숨김]";
+  const chain = ["ABC.m4a", `${R}B${R}.m4a`, `${R}.m4a`];
+  const onePlus = ["AB.m4a", `${R}B.m4a`, `Kc${R}.m4a`];
+  const at = (name: string, from: number, to: number) => ({ name, from, to });
+  const f = (name: string) => row({ uploadId: "u1", id: "F1", conversationId: "C", name });
+  const settle = (name: string, from = 1, to = 2) => hearName(undefined, at(name, from, to)).state;
+  /** The lists of conversation C: a list read again answers once `now` gives the server's name (never before). */
+  const account = () => {
+    const asked: string[] = [];
+    let now!: (name: string) => void;
+    const answer = new Promise<string>((r) => (now = r));
+    const l = new FileLists({
+      read: async (c) => {
+        asked.push(c);
+        return [f(await answer)];
+      },
+    });
+    return { l, asked, now };
+  };
+  const flush = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+
+  it("a first name: settled and shown, whatever its time (a message's too)", () => {
+    expect([shownName(settle(chain[1]!)), shownName(settle(chain[1]!, 0, 3)), shownName(undefined)]).toEqual([
+      chain[1],
+      chain[1],
+      undefined,
+    ]);
+  });
+
+  // Every ordered pair of two names of each set, every time the second may have: the same rule whatever they say.
+  const pairs = [
+    [0, 1],
+    [1, 0],
+    [1, 2],
+    [2, 1],
+    [0, 2],
+    [2, 0],
+  ] as const;
+  const times = [
+    // Started after the first name came: the server's newest word — it settles.
+    { when: "started after the first came", from: 3, to: 4, shown: "b", recheck: false },
+    // Started before the first came (after its request started): which is newer is not known.
+    { when: "overlapping the first", from: 2, to: 4, shown: undefined, recheck: true },
+    // Started before the request of the first: a name never heard — not known either (it may have reached the server last).
+    { when: "started before the first's request", from: 1, to: 4, shown: undefined, recheck: true },
+    // A message's name, an answer numbered nowhere.
+    { when: "of a time not known", from: 0, to: 4, shown: undefined, recheck: true },
+  ] as const;
+  for (const names of [chain, onePlus])
+    for (const [i, j] of pairs)
+      for (const t of times)
+        it(`hearName: ${names[i]} settled, then ${names[j]} ${t.when}`, () => {
+          const first = settle(names[i]!, 1.5, 2.5);
+          const { state, recheck } = hearName(first, at(names[j]!, t.from, t.to));
+          expect([shownName(state), recheck, state.unsure]).toEqual([
+            t.shown === "b" ? names[j] : undefined,
+            t.recheck,
+            t.recheck,
+          ]);
+          // Settled: the first is old (never reopens it); not sure: both kept, the first still the one settled.
+          if (t.shown === "b") expect([state.old.has(names[i]!), state.at]).toEqual([true, t.from]);
+          else expect([state.name, state.at, state.old.size]).toEqual([names[i], 1.5, 0]);
+        });
+
+  it("hearName: an old request, a name settled against or the settled one — dropped; the same name overlapping — taken in", () => {
+    // A settled, then B by a list started after it: A is old.
+    const s = hearName(settle(chain[0]!, 1, 2), at(chain[1]!, 5, 6)).state;
+    for (const h of [at(chain[0]!, 3, 7), at(chain[1]!, 3, 7), at(chain[0]!, 0, 7), at(chain[1]!, 0, 7)])
+      expect(hearName(s, h)).toEqual({ state: s, recheck: false });
+    // The settled name from a request overlapping its own: still settled, its time taken in (a later list must start
+    // after it to settle another name).
+    const same = hearName(s, at(chain[1]!, 5.5, 8));
+    expect([shownName(same.state), same.recheck, same.state.last]).toEqual([chain[1], false, 8]);
+    expect(shownName(hearName(same.state, at(chain[2]!, 7, 9)).state)).toBeUndefined();
+    expect(shownName(hearName(same.state, at(chain[2]!, 9, 10)).state)).toBe(chain[2]);
+  });
+
+  it("hearName: not sure until a request started after every name came; then the names before are old", () => {
+    const unsure = hearName(settle(chain[0]!, 1, 2), at(chain[1]!, 0, 3)).state;
+    // The same message's name heard again while not sure: dropped — its time not taken in, no list read again.
+    expect(hearName(unsure, at(chain[1]!, 0, 3.5))).toEqual({ state: unsure, recheck: false });
+    // While not sure: the settled name again overlapping, or a third name — still not sure, the list asked for again.
+    for (const h of [at(chain[0]!, 2.5, 4), at(chain[2]!, 2.5, 4)])
+      expect([shownName(hearName(unsure, h).state), hearName(unsure, h).recheck]).toEqual([undefined, true]);
+    // A request started before the message's name came does not settle it; one started after does.
+    expect(shownName(hearName(unsure, at(chain[1]!, 2.5, 4)).state)).toBeUndefined();
+    const settled = hearName(unsure, at(chain[0]!, 4, 5)).state;
+    expect([shownName(settled), [...settled.old], settled.unsure]).toEqual([chain[0], [chain[1]], false]);
+    // The message's name heard again (the same message drawn again): dropped.
+    expect(hearName(settled, at(chain[1]!, 0, 6))).toEqual({ state: settled, recheck: false });
+  });
+
+  // Every order in which three list reads started together come back: none of their names shown (their times overlap),
+  // the list read again — its name, the server's now, settles it.
+  const perms = <T>(xs: readonly T[]): T[][] =>
+    xs.length <= 1
+      ? [[...xs]]
+      : xs.flatMap((x, i) => perms(xs.filter((_, k) => k !== i)).map((p) => [x, ...p]));
+  for (const names of [chain, onePlus])
+    for (const arrival of perms([0, 1, 2]))
+      it(`three reads started together, names ${names.join(" ")} come back in the order ${arrival.join("")}`, async () => {
+        const { l, asked, now } = account();
+        const gates = names.map(() => {
+          let open!: () => void;
+          const p = new Promise<void>((r) => (open = r));
+          return { open, p };
+        });
+        const reads = names.map((n, k) =>
+          l.read("C", undefined, async () => {
+            await gates[k]!.p;
+            return [f(n)];
+          }),
+        );
+        gates[arrival[0]!]!.open();
+        await reads[arrival[0]!];
+        expect(l.nameOf("F1")).toBe(names[arrival[0]!]);
+        for (const k of arrival.slice(1)) {
+          gates[k]!.open();
+          await reads[k];
+        }
+        expect([l.nameOf("F1"), l.latest("C")!.map((x) => x.name)]).toEqual([undefined, ["M4A 파일"]]);
+        expect(names.map((n) => l.nameWith("F1", n))).toEqual([undefined, undefined, undefined]);
+        // The list read again (asked once at least, for C): the server's name now — any of the three — settles it.
+        now(names[arrival[0]!]!);
+        await flush();
+        expect([asked.length > 0, asked.every((c) => c === "C"), l.nameOf("F1")]).toEqual([
+          true,
+          true,
+          names[arrival[0]!],
+        ]);
+        expect(names.map((n) => l.nameWith("F1", n))).toEqual([
+          names[arrival[0]!],
+          names[arrival[0]!],
+          names[arrival[0]!],
+        ]);
+      });
+
+  // A list, an answer (its start not known) and a message's name, every order, two names of each set: neither shown
+  // wherever it is shown, the list read again — its name settles it. The list read was started before anything came.
+  const sources = ["list", "answer", "message"] as const;
+  for (const names of [chain, onePlus])
+    for (const [p, q] of sources.flatMap((a) => sources.filter((b) => b !== a).map((b) => [a, b] as const)))
+      for (const first of [names[1]!, names[2]!])
+        it(`${p} named ${first}, then ${q} the other (${names[0]})`, async () => {
+          const { l, asked, now } = account();
+          const second = first === names[1] ? names[2]! : names[1]!;
+          let open!: (name: string) => void;
+          const gate = new Promise<string>((r) => (open = r));
+          const read =
+            p === "list" || q === "list" ? l.read("C", undefined, async () => [f(await gate)]) : undefined;
+          for (const [s, name] of [
+            [p, first],
+            [q, second],
+          ] as const) {
+            if (s === "list") {
+              open(name);
+              await read;
+            } else if (s === "answer") l.saved([f(name)]);
+            else l.heardIn("F1", name, "C");
+          }
+          expect([l.nameOf("F1"), l.nameWith("F1", first), l.nameWith("F1", second)]).toEqual([
+            undefined,
+            undefined,
+            undefined,
+          ]);
+          now(second);
+          await flush();
+          expect([
+            asked.includes("C"),
+            l.nameOf("F1"),
+            l.nameWith("F1", first),
+            l.nameWith("F1", second),
+          ]).toEqual([true, second, second, second]);
+        });
+
+  it("a message's name the account never settled against: none, everywhere, and the list read again — its name", async () => {
+    const { l, asked, now } = account();
+    await l.read("C", undefined, async () => [f(`가-${R}-1.m4a`)]);
+    expect(l.nameWith("F1", `가-${R}-2.m4a`)).toBeUndefined();
+    let heard = 0;
+    l.subscribe(() => heard++);
+    // Its conversation not given: the one it was listed in.
+    l.heardIn("F1", `가-${R}-2.m4a`);
+    // Taken in: the chips and the list too (by its kind), and heard of.
+    expect([l.nameOf("F1"), l.latest("C")!.map((x) => x.name), heard > 0]).toEqual([
+      undefined,
+      ["M4A 파일"],
+      true,
+    ]);
+    now(`가-${R}-1.m4a`);
+    await flush();
+    // The server still names it as the account had it: that name, and the message's — settled against — never again.
+    expect([
+      asked,
+      l.nameOf("F1"),
+      l.nameWith("F1", `가-${R}-2.m4a`),
+      l.nameWith("F1", `가-${R}-1.m4a`),
+    ]).toEqual([["C"], `가-${R}-1.m4a`, `가-${R}-1.m4a`, `가-${R}-1.m4a`]);
+    l.heardIn("F1", `가-${R}-2.m4a`);
+    await flush();
+    expect([asked.length, l.nameOf("F1")]).toEqual([1, `가-${R}-1.m4a`]);
+  });
+
+  it("a list read started before a conflict came does not settle it", async () => {
+    const { l } = account();
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const early = l.read("C", undefined, async () => {
+      await gate;
+      return [f(`가-${R}-1.m4a`)];
+    });
+    await l.read("C", undefined, async () => [f(`가-${R}-1.m4a`)]);
+    l.saved([f(`가-${R}-2.m4a`)]);
+    open();
+    await early;
+    expect(l.nameOf("F1")).toBeUndefined();
+  });
+
+  // The review's P2: a conflict settled by a list started after it; an older list (started before that one) that comes
+  // back last with a name settled against never reopens it.
+  it("an old list with a name settled against, back after the list that settled: the settled name stays", async () => {
+    const { l, now } = account();
+    await l.read("C", undefined, async () => [f(chain[0]!)]);
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const old = l.read("C", undefined, async () => (await gate, [f(chain[1]!)]));
+    l.heardIn("F1", chain[1]!, "C");
+    expect(l.nameOf("F1")).toBeUndefined();
+    await l.read("C", undefined, async () => [f(chain[2]!)]);
+    expect(l.nameOf("F1")).toBe(chain[2]);
+    // The list read again (started before that one) answers too — the server's name the same.
+    now(chain[2]!);
+    await flush();
+    open();
+    await old;
+    expect([l.nameOf("F1"), l.latest("C")!.map((x) => x.name)]).toEqual([chain[2], [chain[2]]]);
+  });
+
+  it("an answer numbered by the start of the request that answered (a big file's finish): later than a list that came before", async () => {
+    const numbered = new FileLists({ read: async () => [] });
+    const unnumbered = new FileLists({ read: async () => [] });
+    for (const l of [numbered, unnumbered]) await l.read("C", undefined, async () => [f(`가-${R}-1.m4a`)]);
+    numbered.saved([f(`가-${R}-2.m4a`)], numbered.tick());
+    unnumbered.saved([f(`가-${R}-2.m4a`)]);
+    expect([numbered.nameOf("F1"), unnumbered.nameOf("F1")]).toEqual([`가-${R}-2.m4a`, undefined]);
   });
 });
