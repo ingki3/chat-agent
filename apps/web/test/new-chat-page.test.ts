@@ -1390,3 +1390,92 @@ for (const order of ["joining", "pending list", "reordered reads"]) {
     expect(shown()).toEqual([false, false, false]);
   });
 }
+
+// #376 U3 review 6. The chain in #297 ㉯, with the server's range merging.
+// The same stored row is read twice before the background rewrite reaches it.
+async function review6Names(suffix = "") {
+  const { KnownSecrets, KNOWN_PLACEHOLDER: r } = await import("../../server/src/secrets/known.js");
+  const { scrubName } = await import("../../server/src/files/store.js");
+  const { syntheticSecret } = await import("../../server/test/helpers/stored-name.js");
+  const registry = new KnownSecrets();
+  const a = syntheticSecret();
+  const raw = "Kc" + a + "Rd" + suffix + ".m4a";
+  const row = () => ({ ...FA, name: scrubName(raw, { registry }) });
+  const initial = row();
+  registry.add(a);
+  registry.add("Kc" + r + "Rd");
+  const first = row();
+  registry.add(a + "Rd" + suffix);
+  const second = row();
+  expect([first.name === r + suffix + ".m4a", second.name === "Kc" + r + ".m4a"]).toEqual([true, true]);
+  return { initial, first, second };
+}
+it("review6 a chain followed by a merged range does not make the first label newer", async () => {
+  const { masksFurther } = await import("../src/chat/big-upload.js");
+  const { first, second } = await review6Names();
+  expect(masksFurther(first.name, second.name)).toBe(false);
+});
+for (const reverse of [false, true])
+  it("review6 overlapping lists must not pick the earlier label, reverse=" + reverse, async () => {
+    const { initial, first, second } = await review6Names();
+    const t = await scene({ chat: "CA", first: Promise.resolve([initial]) });
+    const lists = t.b.lists;
+    const read = (file: UploadedFile) => {
+      const gate = held<UploadedFile[]>();
+      const p = lists.read("CA", undefined, () => gate.promise);
+      return async () => {
+        gate.resolve([file]);
+        await p;
+        await t.tick();
+      };
+    };
+    const old = read(first),
+      current = read(second);
+    await (reverse ? current : old)();
+    await (reverse ? old : current)();
+    expect(t.chips()).toHaveLength(1);
+    const shown = (name: string) => [
+      lists.nameOf("FA") === name,
+      t.chips().some((c) => c.attrs.get("title") === name),
+      cacheOf(t).some((f) => f.name === name),
+    ];
+    expect.soft(shown(first.name)).toEqual([false, false, false]);
+    await lists.read("CA", undefined, async () => [second]);
+    await t.tick();
+    expect(shown(second.name)).toEqual([true, true, true]);
+  });
+it("review6 a delayed message must not replace a later list with the earlier label", async () => {
+  const { first, second } = await review6Names();
+  const t = await scene({ chat: "CA", first: Promise.resolve([second]) });
+  const l = t.b.lists;
+  expect.soft(l.nameWith("FA", first.name) === first.name).toBe(false);
+  l.heardIn("FA", first.name);
+  expect(l.nameOf("FA") === first.name).toBe(false);
+});
+it("review6 an old duplicate after the list that resolved a conflict", async () => {
+  const { initial, first, second } = await review6Names("-1");
+  const t = await scene({ chat: "CA", first: Promise.resolve([initial]) });
+  const l = t.b.lists;
+  const old = held<UploadedFile[]>(),
+    current = held<UploadedFile[]>();
+  const p = l.read("CA", undefined, () => old.promise);
+  const q = l.read("CA", undefined, () => current.promise);
+  await l.read("CA", undefined, async () => [first]);
+  current.resolve([second]);
+  await q;
+  await t.tick();
+  expect(l.nameOf("FA")).toBeUndefined();
+  t.db.list = [second];
+  await l.read("CA", undefined, async () => [second]);
+  await t.tick();
+  const check = () => [
+    reviewShown("attachment", "Kc"),
+    t.chips().some((c) => c.attrs.get("title") === second.name),
+    cacheOf(t).some((f) => f.name === second.name),
+  ];
+  expect(check()).toEqual([true, true, true]);
+  old.resolve([first]);
+  await p;
+  await t.tick();
+  expect(check()).toEqual([true, true, true]);
+});
