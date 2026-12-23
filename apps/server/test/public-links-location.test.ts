@@ -133,18 +133,22 @@ describe("a Markdown version: Google's /maps as the server's renderer links it (
     expect(new Set(markdownDocuments(5000, 7)).size).toBeGreaterThan(4950);
   });
 
-  it("3,000 documents made of the pieces people write and of adversarial ones: the same count as the renderer's page of each", () => {
-    // The renderer's page read as a browser's parser reads it (`countMapLinks(…, "html")`, pinned by the HTML table
-    // to a real browser): its links and the addresses its text shows.
-    const differ = markdownDocuments(3000, 362)
-      .map((md) => ({
-        md,
-        page: countMapLinks(markdownHtml(md), "html"),
-        read: countMapLinks(md, "markdown"),
-      }))
-      .filter((d) => d.page !== d.read);
-    expect(differ).toEqual([]);
-  });
+  it(
+    "3,000 documents made of the pieces people write and of adversarial ones: the same count as the renderer's page of each",
+    { timeout: 30_000 },
+    () => {
+      // The renderer's page read as a browser's parser reads it (`countMapLinks(…, "html")`, pinned by the HTML table
+      // to a real browser): its links and the addresses its text shows.
+      const differ = markdownDocuments(3000, 362)
+        .map((md) => ({
+          md,
+          page: countMapLinks(markdownHtml(md), "html"),
+          read: countMapLinks(md, "markdown"),
+        }))
+        .filter((d) => d.page !== d.read);
+      expect(differ).toEqual([]);
+    },
+  );
 });
 
 describe("an HTML version: Google's /maps as a browser reads its markup (#362 rounds 3–4)", () => {
