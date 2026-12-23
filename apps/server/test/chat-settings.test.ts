@@ -224,6 +224,33 @@ describe("new conversations start on the defaults without a picking step (FR-3.5
     expect(r.statusCode).toBe(200);
     expect((await t.newConversation()).settings).toMatchObject({ model: "claude-sonnet-5-5", effort: "low" });
   });
+
+  it.each([
+    ["claude-opus-5-6", "high"],
+    ["claude-sonnet-5-6", "medium"],
+  ])(
+    "%s can be saved as the default and starts new conversations while allowed (#413)",
+    async (model, effort) => {
+      const t = await start();
+      t.connect("claude-code", null);
+      // Offering it changes nothing for a user who saved nothing: still Opus 5.5.
+      expect((await t.newConversation()).settings).toMatchObject({
+        model: "claude-opus-5-5",
+        effort: "high",
+      });
+      const saved = { runtime: "claude-code", models: { "claude-code": { model, effort: null } } };
+      expect((await t.setDefaults(saved)).statusCode).toBe(200);
+      const c = await t.newConversation();
+      expect(c.settings).toMatchObject({ runtime: "claude-code", model, effort });
+      expect(c.fallbackNotice).toBeNull();
+      expect(await t.send(c.id)).toMatchObject({ status: "done", runtime: "claude-code", model, effort });
+      // An allow list without it: the first allowed model instead, with the notice.
+      t.policy("claude-code", { models: ["claude-opus-5-5", "claude-sonnet-5-5"] });
+      const f = await t.newConversation();
+      expect(f.settings).toMatchObject({ runtime: "claude-code", model: "claude-opus-5-5" });
+      expect(f.fallbackNotice).toEqual({ runtime: "claude-code", model: "claude-opus-5-5" });
+    },
+  );
 });
 
 describe("FR-12.6 fallback order when the default cannot be used", () => {
@@ -821,12 +848,13 @@ describe("a usage limit is an FR-12.6 fallback condition (reviews #101 1·2)", (
     expect(l!.scope).toBe("model:claude-opus-5-5");
     expect(l!.until).toBeGreaterThanOrEqual(before + API_KEY_COOLDOWN_MS);
     expect(l!.until).toBeLessThanOrEqual(Date.now() + API_KEY_COOLDOWN_MS);
-    // Mom (same shared key, nothing set → Opus): Claude stays, on its next usable model; the notice names the cause.
+    // Mom (same shared key, nothing set → Opus 5.5): Claude stays, on its next usable model (Opus 5.6, #413); the
+    // notice names the cause.
     const mom = await newAs(t, "shared");
-    expect(mom.settings).toMatchObject({ runtime: "claude-code", model: "claude-sonnet-5-5" });
+    expect(mom.settings).toMatchObject({ runtime: "claude-code", model: "claude-opus-5-6" });
     expect(mom.fallbackNotice).toEqual({
       runtime: "claude-code",
-      model: "claude-sonnet-5-5",
+      model: "claude-opus-5-6",
       limitedUntil: l!.until,
     });
     // The provider's retry-after is used instead when it gave one.
