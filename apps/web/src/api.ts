@@ -165,6 +165,8 @@ export class ApiError extends Error {
     readonly code: string,
     /** The whole error answer (e.g. `proposal_changed` carries the card as it is now). */
     readonly body: unknown = undefined,
+    /** A refusal said to be JSON whose body could not be read (cut off, broken, empty): `unknown`, its status only. */
+    readonly unread: boolean = false,
   ) {
     super(code);
   }
@@ -345,7 +347,13 @@ async function ask(
       onAccountMismatch(headers[ACCOUNT_HEADER]);
       onUnauthenticated();
     }
-    throw new ApiError(res.status, error ?? "unknown", unreadable ? {} : json);
+    // Only JSON gets here (above): a body that never came whole is told apart from one that says nothing we know.
+    throw new ApiError(
+      res.status,
+      error ?? "unknown",
+      unreadable ? {} : json,
+      text === "" || unreadable !== null,
+    );
   }
   if (unreadable) throw new ResponseReadError("json", build, { cause: unreadable });
   return { body: json, build };

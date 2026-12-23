@@ -20,7 +20,8 @@ import {
  * The same page carries on after a break (Q2 A): a request the network lost (or that took past its deadline, or
  * answered by something in front of the server) is sent again — at once when the browser says it is online again,
  * else every 5 s — from where the server is (a piece it already has is taken again by its bytes, a finish asked again
- * answers with the file). A refusal of the server is not sent again. An hour without any piece taken, and the server
+ * answers with the file). A refusal of the server is not sent again — unless its body was lost on the way: then its
+ * status says it (410, 507), or the same request asks for it again. An hour without any piece taken, and the server
  * dropped it too (Q3 A).
  */
 export type BigEntry = {
@@ -78,6 +79,13 @@ export function isBreak(e: unknown): boolean {
   if (e instanceof ResponseReadError) return e.build !== "mismatch";
   return true;
 }
+
+/**
+ * What a refusal says by its status alone, its body lost on the way (#376 integration review): a big upload's requests
+ * get these two for one reason each. Every other one is asked for again — the server answers a request sent again the
+ * same way (or as things are by then), nothing done twice.
+ */
+const SAID_BY_STATUS: Readonly<Record<number, string>> = { 410: "upload_expired", 507: "upload_disk_full" };
 
 class Stopped extends Error {}
 
@@ -964,7 +972,10 @@ export class BigUploads {
         return r;
       } catch (e) {
         if (job.stopped || this.closed) throw new Stopped();
-        if (!isBreak(e)) throw e;
+        const unread = e instanceof ApiError && e.unread ? e.status : undefined;
+        const said = unread && SAID_BY_STATUS[unread];
+        if (said) throw new ApiError(unread, said);
+        if (unread === undefined && !isBreak(e)) throw e;
         // Nothing taken for the server's keep time: it dropped the upload too (Q3 A).
         if (now() - job.lastTaken > timing.keepMs) throw new ApiError(410, "upload_expired");
         if (!job.waiting) {
