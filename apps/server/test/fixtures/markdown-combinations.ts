@@ -1,0 +1,221 @@
+import { G } from "./map-link-inputs.js";
+
+/**
+ * #362 review round 12: Markdown documents made of grammars joined — the review's 28,151 documents of joined blocks,
+ * containers left out, tables, inline HTML, footnotes and code found 140 the reader counted otherwise, where each
+ * grammar's own boundary values (round 11) had found none. Here every line is a container's mark (or none) and a line of
+ * one grammar, and documents are lines joined:
+ * - `twoLineDocuments`: every line followed by every line (`LINES`: 7 marks × 68 lines = 476 lines, 226,576 documents),
+ *   each with a start (a byte order mark on every seventh) and an ending that uses what was defined (`TAILS`, in turn);
+ * - `manyLineDocuments`: three to six lines drawn from more of each (`MORE_LINES`: 20 marks × 137 lines), with the
+ *   same starts and more endings — a fixed seed, so the same documents every run.
+ * Each is small: the renderer reads them all (`public-links-location-combos.test.ts`).
+ */
+
+const ch = (c: number) => String.fromCharCode(c);
+/** A label's 998 characters: with a line ending and one more, the longest label (999 besides its line endings). */
+const A = "a".repeat(998);
+
+/** Lines of each grammar, with a map link or a reference where one makes a difference. */
+export const LINE_TEXTS = [
+  "a",
+  G,
+  "[x][r]",
+  "[r]",
+  `[r]: ${G}`,
+  "[r]:",
+  `2. [r]: ${G}`,
+  `1. ${G}`,
+  `2. ${G}`,
+  `- ${G}`,
+  "-",
+  "1.",
+  "2.",
+  `> ${G}`,
+  ">",
+  `[^n]: ${G}`,
+  "[^n]: a",
+  "[^n]",
+  "| h |",
+  " | h |",
+  "h | i",
+  "| - |",
+  "-|-",
+  "- | -",
+  "|-|-|",
+  `x|${G}`,
+  `${ch(0x3000)}|x|${G}`,
+  `| ${G} |`,
+  `    ${G}`,
+  "    a",
+  "```",
+  "~~~",
+  "$$",
+  "```js",
+  "<div>",
+  "<x>",
+  `<x> ${G}`,
+  "</x>",
+  "<!-- a",
+  "-->",
+  "<pre>",
+  "</pre>",
+  '<a b="',
+  `${G}">`,
+  `# ${G}`,
+  "===",
+  "---",
+  "***",
+  `x <a b="c">${G}`,
+  "`a",
+  "b`",
+  "",
+  `a${ch(0)}b`,
+  `${G}/a${ch(0)}b`,
+  `[${A}`,
+  ` b]: ${G}`,
+  `b]: ${G}`,
+  `[x][${A}`,
+  "b](z)",
+  " b](z)",
+  `\t${G}`,
+  `  ${G}`,
+  `*${G}*`,
+  "  - a",
+  "     a",
+  `a${ch(0xa0)}www.google.com/other/../maps`,
+  "01. a",
+  "[^m]",
+];
+/** A container's mark before a line (or none). */
+export const LINE_MARKS = ["", "> ", "  ", "    ", "- ", "1. ", "[^n]: "];
+export const LINES = LINE_MARKS.flatMap((m) => LINE_TEXTS.map((t) => m + t));
+/** What a document ends with: nothing, a use of the reference `r`, a call of the footnote `n`. */
+export const TAILS = ["", "\n\n[x][r]", "\n\n[^n]", "\n[x][r]"];
+const BOM = ch(0xfeff);
+
+/** The `part`-th of `parts` (in order) of the two-line documents. */
+export function twoLineDocuments(part: number, parts: number): string[] {
+  const n = LINES.length;
+  const from = Math.floor((n * part) / parts);
+  const to = Math.floor((n * (part + 1)) / parts);
+  const out: string[] = [];
+  for (let x = from; x < to; x++)
+    for (let y = 0; y < n; y++) {
+      const t = x * n + y;
+      out.push(`${t % 7 === 0 ? BOM : ""}${LINES[x]}\n${LINES[y]}${TAILS[t % TAILS.length]}`);
+    }
+  return out;
+}
+
+/** More lines of each grammar: inline constructs over two lines, more HTML, fences, tables, breaks and definitions. */
+export const MORE_TEXTS = [
+  ...LINE_TEXTS,
+  "[^m]: a",
+  `[^m]: ${G}`,
+  "| a | b |",
+  "|:-|-:|",
+  "| [x][r] |",
+  "      a",
+  "````",
+  "  ```",
+  "~~~ a",
+  "</div>",
+  '<x y="z">',
+  "<!-- a -->",
+  "<?a?>",
+  "<!A>",
+  "<![CDATA[",
+  "]]>",
+  "<script>",
+  "</script>",
+  "<style>",
+  "<textarea>",
+  `<a href="${G}">`,
+  "## a [x][r]",
+  "- - -",
+  "___",
+  "* * *",
+  "$a",
+  "b$",
+  "*a",
+  "b*",
+  "_a",
+  "b_",
+  "~~a",
+  "b~~",
+  "[a",
+  `b](${G})`,
+  `](${G})`,
+  `<${G}>`,
+  `![i](${G})`,
+  "![i][r]",
+  "&amp;",
+  "\\",
+  `[r]: ${G} "t"`,
+  `[r]: <${G}>`,
+  `[r]:\t${G}`,
+  '"t"',
+  "www.google.com/maps",
+  `[a]: ${G}`,
+  "[a]",
+  "a  ",
+  "a\\",
+  `[^n]: <x> ${G}`,
+  "- <x>",
+  "> <x>",
+  `- [r]: ${G}`,
+  "1) a",
+  "+ a",
+  " <x>",
+  `<x>${G}`,
+  "[x][a b]",
+  "[a\\]b]",
+  `[a\\]b]: ${G}`,
+  "` a `",
+  "$$ a",
+  "<div",
+  "<x/>",
+  "</x y>",
+  "<x y=z/>",
+  `[b](<${G}>)`,
+  `[b](${G} "t")`,
+];
+export const MORE_MARKS = [
+  ...LINE_MARKS,
+  "> > ",
+  "- - ",
+  "      ",
+  "[^n]: [^m]: ",
+  "> - ",
+  "- > ",
+  "\t",
+  ">",
+  "-   ",
+  " > ",
+  "[^n]: > ",
+  "> [^n]: ",
+  "   ",
+];
+export const MORE_LINES = MORE_MARKS.flatMap((m) => MORE_TEXTS.map((t) => m + t));
+export const MORE_TAILS = [...TAILS, "\n\n[^n] [^m]", `\n\n[r]: ${G}`, "\n", "\n\n[^m]\n\n[a]"];
+
+/** `count` documents of three to six lines drawn from `MORE_LINES` (seeded: the same every run). */
+export function manyLineDocuments(count: number, seed: number): string[] {
+  // mulberry32 (32-bit integer steps: exact, unlike a product past 2^53 in doubles).
+  let state = seed >>> 0;
+  const next = (n: number) => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let z = state;
+    z = Math.imul(z ^ (z >>> 15), z | 1);
+    z ^= z + Math.imul(z ^ (z >>> 7), z | 61);
+    return Math.floor((((z ^ (z >>> 14)) >>> 0) / 4_294_967_296) * n);
+  };
+  const out: string[] = [];
+  for (let k = 0; k < count; k++) {
+    const lines: string[] = [];
+    for (let j = 3 + next(4); j > 0; j--) lines.push(MORE_LINES[next(MORE_LINES.length)]!);
+    out.push(`${next(7) === 0 ? BOM : ""}${lines.join("\n")}${MORE_TAILS[next(MORE_TAILS.length)]}`);
+  }
+  return out;
+}

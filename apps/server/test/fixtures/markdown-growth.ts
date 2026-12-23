@@ -55,6 +55,27 @@ export const REVIEW_ROUND_11: Record<string, Family> = {
 };
 
 /**
+ * Round 12: what this round reads anew, each where it could be read again for every line or every container — a
+ * footnote right inside a footnote goes on with the indent they share (a chain of them on every short line, with blank
+ * lines between: the loose item looked for above them), a label over many continuation lines with their spaces (a
+ * definition's and a full reference's), an HTML block of kind 7 on a lazy line, ordered items after indented code, inline
+ * HTML over continuation lines, U+0000 and a byte order mark.
+ */
+export const SWEEP_ROUND_12: Record<string, Family> = {
+  noteChainThenIndentedLines: (n) => padded(`${"[^a]: ".repeat(n / 32)}x\n${"    y\n".repeat(n / 16)}`, n),
+  noteChainThenBlankAndLines: (n) =>
+    padded(`- ${"[^a]: ".repeat(n / 32)}x\n${"\n    y\n".repeat(n / 16)}`, n),
+  labelOverContinuations: (n) => padded(`[x${"\n   a".repeat(n / 16)}]: ${"a".repeat(8)}`, n),
+  definitionsOverContinuations: (n) => padded(`${"[a\n   b]: x\n".repeat(n / 24)}[a\n b]`, n),
+  fullReferencesOverContinuations: (n) => padded(`${"[x][a\n   b] ".repeat(n / 32)}\n\n[a b]: x`, n),
+  lazyHtmlInQuote: (n) => padded(`${"> a\n<x>\n".repeat(n / 16)}`, n),
+  orderedAfterCode: (n) => padded(`${"    a\n2. b\n".repeat(n / 24)}`, n),
+  inlineHtmlOverContinuations: (n) => padded(`x ${'<a b="\n   c" '.repeat(n / 32)}>`, n),
+  nulsAfterMark: (n) =>
+    padded(`${String.fromCharCode(0xfeff)}${`a${String.fromCharCode(0)}`.repeat(n / 8)}`, n),
+};
+
+/**
  * Characters JavaScript's classes and micromark's tell apart (round 11): U+2028 (no `.`, a `\s`, a `$` with `m`), U+00A0
  * (a `\s`, not micromark's space), U+000C (a `\s` and an ASCII control), U+007F (an ASCII control, no `\s`).
  */

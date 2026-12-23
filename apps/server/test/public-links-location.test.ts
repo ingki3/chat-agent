@@ -27,6 +27,7 @@ import {
   REVIEW_ROUND_11,
   SIGNED_SHAPES,
   SWEEP_ROUND_11,
+  SWEEP_ROUND_12,
 } from "./fixtures/markdown-growth.js";
 import {
   checkVersion,
@@ -941,6 +942,8 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
         R + `x <a b=c${k}d e="[y][r]">`,
         R + `x <a b=c${k}d>[y][r]`,
         R + `a${k}www.google.com/maps [y][r]`,
+        // Round 12 (the review's U15 row): a path the URL parser shortens, so the text and a link differ.
+        `a${k}www.google.com/other/../maps`,
         `https://${k}www.google.com/maps`,
         `[y](${G}/a${k}b) [z](<${G}/a${k}b>)`,
       );
@@ -985,6 +988,71 @@ describe("round 11 (#362): the renderer's character classes in every grammar", (
           if (!ctx.sign(markdownHtml(families[name]!(512)))) missing.push(name);
         }
     expect(missing).toEqual([]);
+  });
+});
+
+/**
+ * #362 review round 12: the reader reads in micromark's stages and order (`markdown-links.ts`): the text preprocessed
+ * first (the first byte order mark gone, U+0000 as U+FFFD), a content's lines as micromark has them (a continuation line
+ * keeps its spaces: a label counts them, a definition and a full reference alike), a table's head from after its indent,
+ * and one judgment of what interrupts a paragraph and under which `interrupt` a container starts (after indented code
+ * too; an HTML block of kind 7 on a lazy line). The review's eight rows, then what joined grammars found besides
+ * (`public-links-location-combos.test.ts` holds the documents themselves).
+ */
+describe("round 12 (#362): micromark's stages — preprocessing, a content's lines, interruptions", () => {
+  const md = (content: string) => ({
+    check: checkVersion({ version: 1, title: "t", kind: "markdown", content }).mapLinks ?? 0,
+    page: countMapLinks(markdownHtml(content), "html"),
+  });
+  const ch = (c: number) => String.fromCharCode(c);
+  /** A label's 998 characters (with a line ending and one more, 999 besides its line endings: the longest). */
+  const A = "a".repeat(998);
+
+  it.each([
+    ["U+0000 in an unused definition's destination", `[r]: ${G}/a${ch(0)}b`, 0],
+    ["a byte order mark before the first definition", `${ch(0xfeff)}[r]: ${G}`, 0],
+    ["a label over two lines: the second line's space counts", `[${A}\n b]: ${G}`, 1],
+    ["an indented table head is no first cell", ` | h |\n| - |\nx|${G}`, 0],
+    ["an HTML block of kind 7 on a lazy line after a footnote", `[^n]: a\n<x>\n${G}`, 1],
+    ["`2.` right after indented code is no list item", `    a\n2. [r]: ${G}`, 1],
+    [
+      "an indented head, a delimiter row of another size, then U+3000",
+      ` | h |\n-|-\n${ch(0x3000)}|x|${G}`,
+      1,
+    ],
+    ["a full reference's label counts no line ending", `[x][${A}\nb](z)\n\n[${A}\nb]: ${G}`, 1],
+  ])("the review's row: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    [
+      "a footnote right inside a footnote goes on with their one indent",
+      `[^n]: [^n]: ${G}\n    2. ${G}\n\n[^n]`,
+      2,
+    ],
+    [
+      "an HTML block of kind 7 on a lazy line is its containers' (an uncalled footnote's)",
+      `[^n]: a\n<x>\n    ${G}`,
+      0,
+    ],
+    ["…and the lazy line after it ends it", `- [r]: ${G}\n<x>\n[x][r]`, 1],
+    [
+      "…but on the text's last line it comes after its containers",
+      `> [^n]: 2. ${G}\n      [r]: ${G}\n<a href="${G}">`,
+      1,
+    ],
+    ["indented code begun on a lazy line ends with it", `>\n    ${G}\n    ${G}/x\n2. [r]: ${G}\n\n[x][r]`, 3],
+    ["indented code and a blank line, then `2.`", `    a\n\n2. [r]: ${G}`, 1],
+    ["`01.` interrupts no paragraph", `a\n01. [r]: ${G}`, 1],
+    [
+      "a footnote's unclosed fence takes the line ending the next block loses",
+      `[^n]: ~~~\n-     ${G}\n      y`,
+      0,
+    ],
+    ["a definition after another, its line indented five", `[r]: ${G}\n     [s]: ${G}\n\n[x][s]`, 1],
+  ])("found besides: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
   });
 });
 
@@ -1081,7 +1149,8 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
     // heading's long spaces, short lines, long spaces before a line end) — `fixtures/markdown-growth.ts`.
     // The round 11 sweep: a bare address's domain tried from each `_` of a long one.
     // Round 11's review: a definition with no destination before long spaces, long fences before U+2028.
-    markdown: { ...REVIEW_ROUND_10, ...SWEEP_ROUND_11, ...REVIEW_ROUND_11 },
+    // Round 12: what this round reads anew — footnote chains, labels over continuation lines, lazy HTML, U+0000.
+    markdown: { ...REVIEW_ROUND_10, ...SWEEP_ROUND_11, ...REVIEW_ROUND_11, ...SWEEP_ROUND_12 },
     svg: {
       nestedElements: (size) => `<svg xmlns="http://www.w3.org/2000/svg">${fill("<g>x", size)}`,
       entityText: (size) =>
@@ -1122,6 +1191,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         ...REVIEW_ROUND_10,
         ...SWEEP_ROUND_11,
         ...REVIEW_ROUND_11,
+        ...SWEEP_ROUND_12,
       };
       for (const name of [
         "openBracketsThenLinks",
@@ -1131,6 +1201,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         ...Object.keys(REVIEW_ROUND_10),
         ...Object.keys(SWEEP_ROUND_11),
         ...Object.keys(REVIEW_ROUND_11),
+        ...Object.keys(SWEEP_ROUND_12),
       ]) {
         const content = large[name]!(512 * KB);
         expect(Buffer.byteLength(content), name).toBeGreaterThan(512 * KB * 0.9);
