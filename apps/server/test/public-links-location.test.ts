@@ -1053,6 +1053,27 @@ describe("round 12 (#362): micromark's stages — preprocessing, a content's lin
     ["a definition after another, its line indented five", `[r]: ${G}\n     [s]: ${G}\n\n[x][s]`, 1],
     ["a continuation line's indented table head is no first cell", `a\n | h |\n| - |\nx|${G}`, 0],
     ["U+00A0 before a definition's first line: no definition", `${ch(0xa0)}[r]: ${G}`, 1],
+    // Where a footnote's end leaves its line ending to drop (micromark's `slurpOneLineEnding`) and what takes it.
+    [
+      "…after definitions alone, line endings slurped there pass it on",
+      `[^n]: [r]: x\n-     ${G}\n      y`,
+      0,
+    ],
+    ["…a block quote going on around the footnote keeps it", `> [^n]: a\n> -     ${G}\n>       y`, 0],
+    ["…the line ending after a closed quote takes it", `[^n]: ~~~\n>\n-     ${G}\n      y`, 1],
+    ["…an empty item's blank line ending does not", `[^n]: ~~~\n-\n-     ${G}\n      y`, 0],
+    ["…nor a heading's while slurped", `[^n]: [r]: x\n# h\n${G}\ny`, 1],
+    ["…an item in a quote, closed by the next item", `[^n]: ~~~\n > -\n-     ${G}\n      1. ${G}`, 2],
+    [
+      "…a tight item's line ending before the next item passes it on",
+      `[^n]: ~~~\n- x\n-     ${G}\n      z`,
+      0,
+    ],
+    [
+      "…inline HTML loses it with the spaces after it",
+      `[^n]: [^m]: <![CDATA[\n-   <a b="\n   ${G}">\n\twww.google.com/maps\n- > *a`,
+      2,
+    ],
   ])("found besides: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
   });
