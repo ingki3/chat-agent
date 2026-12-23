@@ -101,6 +101,10 @@ export const SWEEP_ROUND_13: Record<string, Family> = {
   emphasisBesideTildes: (n) => padded("*~a".repeat(n / 8), n),
   blankLinesInDeepItems: (n) => padded(`${"- ".repeat(64)}a\n${`${" ".repeat(130)}\n`.repeat(n / 512)}`, n),
   codeWithBlankLines: (n) => padded(`- a\n\n${`      b\n${" ".repeat(12)}\n`.repeat(n / 48)}`, n),
+  textsInAnItem: (n) => padded(`- a\n${"  <!A>b\n  c\n".repeat(n / 16)}`, n),
+  notesInAnItem: (n) => padded(`- a\n${"  b\n  [^m]: # x\n".repeat(n / 24)}`, n),
+  runsWithMarksLeft: (n) => padded("***a*b**c* ".repeat(n / 16), n),
+  oneLongRunLeft: (n) => padded(`${"*".repeat(n / 4)}a${"b* c** ".repeat(n / 16)}`, n),
 };
 
 /**

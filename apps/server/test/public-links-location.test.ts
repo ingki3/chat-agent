@@ -1236,8 +1236,65 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
     ["…and interrupts no list", `-\n\n    a\n2. [r]:${H}/maps`, 0],
     ["…a quote that a blank line ended: it goes on", `> -\n>\n\n    ${H}\n    /maps`, 1],
     ["a task's check on the line after an empty item, not in it", `-\n[x] a${X}`, 0],
+    [
+      "a footnote called in a cell past the table's head: the cell is not written, the footnote is",
+      `a\n|-|\nb|[^n]\n\n[^n]: ${G}`,
+      1,
+    ],
+    ["indented code's end leaves no line ending to drop", `[^n]: [r]: x\n***\n\ta\n${H}/maps\ny`, 1],
   ])("found by the wider comparison: %s", (_, content, n) => {
     expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  it.each([
+    [
+      "a footnote ended by its item's sibling in a quote: the line ending stays",
+      `> - [^n]: a\n> - ${H}\t/maps\n > | [x][r] |\n/maps\n\n[x]: ${G}`,
+      1,
+    ],
+    [
+      "a footnote in a footnote, a container after it: the next line ending is dropped",
+      `[^n]: [^m]: x\n      - ${H}/maps\n    y\n\n[^n]`,
+      0,
+    ],
+    ["…in an item: none is", `- [^m]: x\n    - ${H}/maps\n  y`, 1],
+    ["a quote ended there: its line ending is written", `[^n]: [r]: x\n- > 1.\n- ${H}/maps\ny`, 1],
+    ["…an empty item alone: none is", `[^n]: [r]: x\n-\n- ${H}/maps\ny`, 0],
+  ])("the line ending where a container ends: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  /** A tight item's paragraph is no element, nor is an HTML block: what they show side by side is one text. */
+  it.each([
+    ["a paragraph after a comment", `- <!-- a -->${H}\n  /maps`, 1],
+    ["…after a declaration", `- a\n  <!A>${H}\n  /maps`, 1],
+    ["…after a script", `- <script></script>${H}\n  /maps`, 1],
+    ["…after an element that ends on its last line", `- <pre>\n  </pre>${H}\n  /maps`, 1],
+    ["a definition between them", `- <!A>${H}\n  [r]: x\n  /maps`, 1],
+    ["a footnote between two paragraphs", `- ${H}\n  [^m]: # x\n  /maps`, 1],
+    ["…two spaces before it: no hard break", `- ${H}  \n  [^m]: # x\n  /maps`, 1],
+    ["…a tab before it", `- ${H}\t\n  [^m]: # x\n  /maps`, 1],
+    ["…a space as a reference", `- ${H}&#32;\n  [^m]: # x\n  /maps`, 0],
+    ["a footnote whose fence drops the line ending", `- <!A>${H}\n  [^m]: ~~~\n  /maps`, 1],
+    ["after an inner list", `- a\n  - b\n  <!A>${H}\n  /maps`, 1],
+    ["an inner list that is loose, the outer not", `- <!A>${H}\n  /maps\n  - a\n\n    b`, 1],
+    ["a heading between them", `- <!A>${H}\n  # x\n  /maps`, 0],
+    ["the list loose", `- <!A>${H}\n  /maps\n\n- a`, 0],
+    ["no item", `<!A>${H}\n/maps`, 0],
+  ])("one text in a tight list's item: %s", (_, content, n) => {
+    expect(md(content)).toEqual({ check: n, page: n });
+  });
+
+  /** Emphasis: the rule of three looks at the marks left, not at the runs as written (micromark). */
+  it.each([
+    ["the closer's marks left", `a**b **c***`],
+    ["the opener's: looked at again with fewer marks", `a__*****_*_~__**~~***~a`],
+    ["both, an opener used three times", `a*.*******~**.a****a__a`],
+  ])("the rule of three: %s", (_, content) => {
+    const written = markdownHtml(content).replace(/<[^>]*>/g, "");
+    let text = "";
+    readMarkdown(content, { link: () => {}, html: () => {}, text: (t) => (text += t) });
+    expect(text.trim()).toBe(written.trim());
   });
 });
 
