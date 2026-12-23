@@ -22,6 +22,7 @@ import {
   CONTEXTS,
   INLINE_MARKS,
   markdownGrowthFamilies,
+  markdownGrowthHalf,
   REVIEW_ROUND_10,
   REVIEW_ROUND_11,
   SIGNED_SHAPES,
@@ -1146,12 +1147,12 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
 
   // #362 review round 10: every mark of a block and of an inline construct, repeated, nested, spaced and broken in
   // every way the generator knows (`fixtures/markdown-growth.ts`) — not only the inputs a review found. Over 20 s in all
-  // (T6): CI's tagged shard.
+  // (T6): CI's tagged shard. Round 12: half of them here, the other half in `public-links-location-growth.test.ts` (T5).
   it(
-    "markdown: every generated family (block and inline marks, repeated, nested, spaced, broken) grows in proportion to the size",
+    "markdown: every generated family (block and inline marks, repeated, nested, spaced, broken) grows in proportion to the size — first half",
     { tags: ["slow"], timeout: 900_000 },
     () => {
-      for (const [name, make] of Object.entries(markdownGrowthFamilies()))
+      for (const [name, make] of markdownGrowthHalf(0))
         expectLinear(
           make,
           (content) => checkVersion({ version: 1, title: "t", kind: "markdown", content }),

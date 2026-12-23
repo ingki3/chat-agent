@@ -233,3 +233,10 @@ export function markdownGrowthFamilies(): Record<string, Family> {
     }
   return out;
 }
+
+/**
+ * Half of the families (every other one, `half` 0 or 1) — two test files share them, so CI's tagged shard runs them in
+ * two workers at once (T5: the shard within 7:00; all of them in one test took 5:25 there).
+ */
+export const markdownGrowthHalf = (half: 0 | 1): [string, Family][] =>
+  Object.entries(markdownGrowthFamilies()).filter((_, k) => k % 2 === half);
