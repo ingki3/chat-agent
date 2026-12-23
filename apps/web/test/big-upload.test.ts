@@ -1966,3 +1966,258 @@ describe("a refusal whose body is lost on the way — read by the real api.ts (#
     await expect(files.extract("F1")).rejects.toMatchObject({ status: 410, code: "unknown", body: {} });
   });
 });
+
+/**
+ * What a big upload makes of each answer when something happens on its way (integration review 2 of PR #389): request ×
+ * answer × moment × event, over the real api.ts. The table is in the pull request; the rules are `outcome` below.
+ */
+describe("an answer and what happens on its way, as a table (#376 integration review 2)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  type Kind = "files" | "uploads" | "pieces" | "finish"; // the list, the start, a piece, the finish
+  type When = "before the headers" | "while the body is read";
+  type What = "offline" | "lost" | "deadline" | "✕" | "account closed" | "the hour over";
+  const DONE = {
+    files: { items: [] },
+    uploads: { pieceBytes: 100, pieces: 1, received: 0, boot: "boot-1" },
+    pieces: { received: 25 },
+    finish: {
+      id: "F1",
+      conversationId: "B",
+      messageId: null,
+      uploadId: "u1",
+      name: "녹음.m4a",
+      kind: "m4a",
+      mediaType: "audio/mp4",
+      bytes: 25,
+      createdAt: 1,
+    },
+  };
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  /** The page over a scripted `fetch`: `reply` answers the `n`th request (from 1) of each kind; all else succeeds. */
+  function page(
+    reply: (kind: Kind, n: number, signal: AbortSignal) => Promise<Response> | undefined,
+    timing: Partial<typeof BIG_TIMING> = {},
+  ) {
+    const asked = { files: 0, uploads: 0, pieces: 0, finish: 0 };
+    vi.stubGlobal("window", { location: { reload: vi.fn() } });
+    vi.stubGlobal("fetch", async (url: string, init: { signal: AbortSignal }) => {
+      // (Any other path: the look for the outer login after a failed request.)
+      const kind = /\/(files|uploads|pieces|finish)(\/\d+)?$/.exec(url)?.[1] as Kind | undefined;
+      if (!kind) return json(200, {});
+      return (await reply(kind, ++asked[kind], init.signal)) ?? json(200, DONE[kind]);
+    });
+    const { b, win } = uploads({ api: files }, { timing: { ...BIG_TIMING, retryMs: 1, ...timing } });
+    const add = (uploadId = "u1") =>
+      b.add({ uploadId, file: audio(25), conversation: B, fromNewChat: false });
+    const over = () => until(() => ["done", "failed"].includes(entry(b, "u1")?.state ?? ""));
+    return { b, win, asked, add, over };
+  }
+
+  const ANSWERS: [string, number, Record<string, unknown>][] = [
+    ["410", 410, { error: "upload_expired" }],
+    ["507", 507, { error: "upload_disk_full" }],
+    ["429 three at a time", 429, { error: "too_many_uploads" }],
+    ["429 too many lately", 429, { error: "too_many_recent_uploads" }],
+    ["404 the same server", 404, { error: "upload_not_found", boot: "boot-1" }],
+    ["404 another server", 404, { error: "upload_not_found", boot: "boot-2" }],
+    ["409", 409, { error: "too_many_files" }],
+    ["500", 500, { error: "upload_failed" }],
+    ["503 stopping, then stored", 503, { error: "shutting_down" }],
+    ["success", 200, {}],
+  ];
+  const KINDS: Kind[] = ["files", "uploads", "pieces", "finish"];
+  const WHENS: When[] = ["before the headers", "while the body is read"];
+  const EVENTS: What[] = ["offline", "lost", "deadline", "✕", "account closed", "the hour over"];
+
+  /** The chip's words for the answer read whole (undefined: the file is stored). */
+  const wordsOf = (kind: Kind, status: number, body: Record<string, unknown>) =>
+    status === 200 || status === 503
+      ? undefined
+      : body.error === "upload_not_found"
+        ? // (Another `boot` than its start's: only once the start has said it.)
+          body.boot === "boot-2" && (kind === "pieces" || kind === "finish")
+          ? BIG_RESTARTED_TEXT
+          : BIG_EXPIRED_TEXT
+        : errorText(new ApiError(status, body.error as string));
+
+  const outcome = (kind: Kind, status: number, body: Record<string, unknown>, when: When, what: What) => {
+    if (what === "✕" || what === "account closed") return { asked: 1, gone: true };
+    // C5(a)·C6: these two are said by the status, which has come (the list never gets them from the server).
+    const settled =
+      kind !== "files" && when === "while the body is read" && (status === 410 || status === 507);
+    if (settled) return { asked: 1, words: wordsOf(kind, status, body) };
+    // C5(a): not sent again after the hour — a finish once: its file may be stored (C3(d)).
+    if (what === "the hour over" && kind !== "finish") return { asked: 1, words: BIG_EXPIRED_TEXT };
+    // C3: a break — the same request again, answered as it was.
+    return { asked: 2, words: wordsOf(kind, status, body) };
+  };
+
+  const cells = KINDS.flatMap((kind) =>
+    WHENS.flatMap((when) => EVENTS.map((what) => [kind, when, what] as const)),
+  );
+  it.each(cells)("%s, %s: %s — every answer", async (kind, when, what) => {
+    for (const [name, status, body] of ANSWERS) {
+      const answer = () => json(status, status === 200 ? DONE[kind] : body);
+      const event = (lose: (e: Error) => void) => {
+        if (what === "offline") t.win.dispatchEvent(new Event("offline"));
+        else if (what === "✕") t.b.cancel("u1");
+        else if (what === "account closed") t.b.close();
+        else if (what === "lost") lose(new TypeError("terminated"));
+        else if (what === "the hour over") {
+          clock.t += BIG_TIMING.keepMs + 1;
+          lose(new TypeError("terminated"));
+        }
+      };
+      const first = (signal: AbortSignal) => {
+        if (when === "before the headers")
+          return new Promise<Response>((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason as Error));
+            setTimeout(() => event(reject));
+          });
+        // The status is here; the event comes once the body is being read (or was let go).
+        let c!: ReadableStreamDefaultController;
+        const lose = (e: unknown) => {
+          try {
+            c.error(e);
+          } catch {
+            // let go already
+          }
+        };
+        signal.addEventListener("abort", () => lose(signal.reason));
+        const read = () => void setTimeout(() => event(lose));
+        const stream = new ReadableStream(
+          { start: (x) => void (c = x), pull: () => (read(), new Promise(() => {})), cancel: read },
+          { highWaterMark: 0 },
+        );
+        return Promise.resolve(
+          new Response(stream, { status, headers: { "content-type": "application/json" } }),
+        );
+      };
+      const t = page(
+        (k, n, signal) =>
+          k !== kind
+            ? undefined
+            : n === 1
+              ? first(signal)
+              : Promise.resolve(status === 503 ? json(200, DONE[kind]) : answer()),
+        what === "deadline" ? { callMs: 40, pieceMs: 40 } : {},
+      );
+      t.add();
+      const want = outcome(kind, status, body, when, what);
+      if ("gone" in want) {
+        await until(() => t.asked[kind] === 1 && t.b.list().length === 0);
+        await new Promise((r) => setTimeout(r, 10));
+        expect.soft([name, t.asked[kind], t.b.list()]).toEqual([name, want.asked, []]);
+      } else {
+        await t.over();
+        await new Promise((r) => setTimeout(r, 5));
+        const e = entry(t.b, "u1");
+        expect
+          .soft([name, t.asked[kind], e?.state, e?.error])
+          .toEqual([name, want.asked, want.words === undefined ? "done" : "failed", want.words]);
+      }
+      t.b.close();
+    }
+  });
+
+  it.each([
+    ["a start without room", "uploads", 507],
+    ["a piece without room", "pieces", 507],
+    ["a piece past its time", "pieces", 410],
+  ] as const)(
+    "%s, offline while its body is read and offline ever after: its own words",
+    async (_n, kind, status) => {
+      const [, , body] = ANSWERS.find((a) => a[1] === status)!;
+      const offline = () => Promise.reject(new TypeError("Failed to fetch"));
+      const t = page((k, n) => {
+        if (k !== kind) return undefined;
+        if (n > 1) return offline();
+        setTimeout(() => t.win.dispatchEvent(new Event("offline")), 5);
+        const open = new ReadableStream({});
+        return Promise.resolve(
+          new Response(open, { status, headers: { "content-type": "application/json" } }),
+        );
+      });
+      t.add();
+      await until(() => entry(t.b, "u1")?.state === "failed" || t.asked[kind] > 2);
+      clock.t += BIG_TIMING.keepMs + 1;
+      await t.over();
+      expect([entry(t.b, "u1")?.error, t.asked[kind]]).toEqual([wordsOf(kind, status, body), 1]);
+    },
+  );
+
+  // The memory's bound (429) with its body lost, and room again just before or just after the hour.
+  it.each([
+    ["just before the hour: stored, once", 3_597_000, 3_598_000, undefined, 3],
+    ["just after it: over, not sent again", 3_599_000, 3_604_000, BIG_EXPIRED_TEXT, 2],
+  ] as const)("room in the server's memory again %s", async (_n, asked, at, words, starts) => {
+    const from = clock.t;
+    const t = page(
+      (k, n) => {
+        if (k !== "uploads" || clock.t - from >= at) return undefined;
+        if (n === 2) {
+          clock.t = from + asked;
+          setTimeout(() => (clock.t = from + at), 5); // while it waits to ask again
+        }
+        return Promise.resolve(
+          new Response("", { status: 429, headers: { "content-type": "application/json" } }),
+        );
+      },
+      { retryMs: 50 },
+    );
+    t.add();
+    await t.over();
+    expect([entry(t.b, "u1")?.error, t.asked]).toMatchObject([
+      words,
+      { uploads: starts, pieces: words ? 0 : 1, finish: words ? 0 : 1 },
+    ]);
+  });
+
+  it.each(KINDS)("online again after the hour (%s): not sent again — but a finish, once", async (kind) => {
+    const t = page(
+      (k, n) => (k === kind && n === 1 ? Promise.reject(new TypeError("Failed to fetch")) : undefined),
+      { retryMs: 60_000 },
+    );
+    t.add();
+    await until(() => entry(t.b, "u1")?.waiting === true);
+    clock.t += BIG_TIMING.keepMs + 1;
+    t.win.dispatchEvent(new Event("online"));
+    await t.over();
+    expect([entry(t.b, "u1")?.error, t.asked[kind]]).toEqual(
+      kind === "finish" ? [undefined, 2] : [BIG_EXPIRED_TEXT, 1],
+    );
+  });
+
+  it("a finish that breaks again after the hour: over", async () => {
+    const t = page((k) => (k === "finish" ? Promise.reject(new TypeError("Failed to fetch")) : undefined), {
+      retryMs: 20,
+    });
+    t.add();
+    await until(() => t.asked.finish > 0 && entry(t.b, "u1")?.waiting === true);
+    clock.t += BIG_TIMING.keepMs + 1;
+    const asked = t.asked.finish;
+    await t.over();
+    expect([entry(t.b, "u1")?.error, t.asked.finish - asked]).toEqual([BIG_EXPIRED_TEXT, 1]);
+  });
+
+  it("a file that waited its turn for more than an hour: its hour starts with its turn", async () => {
+    let go!: (r: Response) => void;
+    const t = page((k, n) =>
+      k === "finish" && n === 1
+        ? new Promise((r) => (go = r))
+        : k === "uploads" && n === 2
+          ? Promise.reject(new TypeError("Failed to fetch"))
+          : undefined,
+    );
+    t.add("u0");
+    t.add("u1");
+    await until(() => t.asked.finish === 1);
+    clock.t += BIG_TIMING.keepMs + 1;
+    go(json(200, { ...DONE.finish, id: "F0", uploadId: "u0" }));
+    await t.over();
+    expect([entry(t.b, "u1")?.state, t.asked.uploads]).toEqual(["done", 3]);
+  });
+});
