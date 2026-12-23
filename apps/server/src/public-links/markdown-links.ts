@@ -252,7 +252,8 @@ function sanitizeUri(url: string, protocol?: RegExp): string {
 type List = { marker: string; loose: boolean };
 type Container =
   | { kind: "quote" }
-  | { kind: "item"; indent: number; list: List; empty: boolean }
+  /** `text`: the last thing in it the page shows is a paragraph or an HTML block (`Item`'s `joins`). */
+  | { kind: "item"; indent: number; list: List; empty: boolean; text?: boolean }
   | { kind: "note"; label: string; items: Item[] };
 /**
  * #362 review round 8: each line's own line end (`\n`, `\r` or `\r\n`; the last line's none). The blocks are read with
@@ -273,9 +274,11 @@ type Leaf =
  * What the page shows of one block: inline content, a text as it is, or a visual block's markup. `drop` (#362 review
  * round 12): its first line ending is not on the page — micromark's `slurpOneLineEnding`, which a footnote's end sets
  * to take the line ending after it, left for the next block when that one is not written (`Drop`). `passes`: where line
- * endings are slurped, the one after the block does not take it.
+ * endings are slurped, the one after the block does not take it. `within`: the list of the item a paragraph or an HTML
+ * block is directly in; `joins`: nothing the page shows is between it and the paragraph or HTML block before it there
+ * (round 13: in a tight list's item neither is an element — one text on the page, `readMarkdown`). `cut`: read for its footnotes' calls only.
  */
-type Item = { passes?: Slurp } &
+type Item = { passes?: Slurp; within?: List; joins?: boolean; cut?: boolean } &
   /**
    * `ends`: where `text` has a `\n` that was another line end, that line end (`Leaf`). `task`: it is the paragraph a list
    * item begins with — a check at its start (`[x]`) is GFM's, no reference (#362 review round 13).
@@ -901,7 +904,27 @@ function blocksOf(md: string): Blocks {
   /** Round 12: where its items are, and its quotes and items together (what ends a run of footnotes). */
   const items: number[] = [];
   const notNotes: number[] = [];
+  /** A table's row: the cells past its head's are not on the page, a footnote they call is (`Item`'s `cut`). */
+  const cells = (row: string, count: number) => {
+    for (const [k, text] of cellsOf(row).entries())
+      emit({ kind: "inline", text, ...(k < count ? {} : { cut: true }) });
+  };
+  /** What follows in the innermost container is an element on the page: no text goes on over it (`Item`'s `joins`). */
+  const apart = () => {
+    const c = stack.at(-1);
+    if (c?.kind === "item") c.text = false;
+  };
+  /** A paragraph's or an HTML block's place in the item it is directly in (`Item`'s `within`, `joins`). */
+  const placed = (): Pick<Item, "within" | "joins"> => {
+    const c = stack[leafDepth - 1];
+    if (c?.kind !== "item") return {};
+    const joins = c.text === true;
+    c.text = true;
+    return { within: c.list, joins };
+  };
   const push = (c: Container) => {
+    // A footnote is not on the page where it is defined.
+    if (c.kind !== "note") apart();
     const k = stack.length;
     stack.push(c);
     indentBefore[k + 1] = indentBefore[k]! + (c.kind === "item" ? c.indent : 0);
@@ -1017,6 +1040,7 @@ function blocksOf(md: string): Blocks {
           kind: "inline",
           text: rest,
           passes: slurp,
+          ...(setext ? {} : placed()),
           ...(other.size ? { ends: other } : {}),
           ...(l.task && !setext ? { task: true } : {}),
         });
@@ -1033,7 +1057,14 @@ function blocksOf(md: string): Blocks {
       // Its opening fence's own `slurpOneLineEnding` takes a line ending to drop, as a code fence's does.
       step(take);
       emit({ kind: "lines", lines: block, slurp, math: true, ends: l.ends });
-    } else if (block.length) emit({ kind: "lines", lines: block, slurp, passes: slurp });
+    } else if (block.length)
+      // Indented code's end leaves no line ending to drop (micromark's `onexitflowcode`), slurped there or not.
+      emit({
+        kind: "lines",
+        lines: block,
+        slurp,
+        ...(l.kind === "html" ? { passes: slurp, ...placed() } : {}),
+      });
   };
   /** Containers from `depth` on are closed: a quote's or an item's end lets line endings through again. */
   const closeTo = (depth: number, took = false) => {
@@ -1159,27 +1190,30 @@ function blocksOf(md: string): Blocks {
       const took = l?.kind === "fence" || l?.kind === "math" || (l?.kind === "html" && l.html <= 5);
       if (leafDepth > matched || leaf?.kind === "table") closeLeaf();
       // When a container starts on the line (not a lazy one), the line ending after a footnote's last line is not
-      // after the footnote's end (`Drop`): its last block took it, or a block quote goes on around it (micromark
-      // ends the containers after that quote's prefix on the new line).
-      const inQuote = quotes.length > 0 && quotes[0]! < matched;
+      // after the footnote's end (`Drop`): its last block took it, or a block quote or a footnote goes on around it
+      // (micromark ends the containers after that one's prefix on the new line; an item's indent it passes over).
+      const inPrefixed = (quotes[0] ?? matched) < matched || (noteAt[0] ?? matched) < matched;
       const starts = containerStarts(line, r, facts, false);
       // Or the list goes on with a new item (micromark's list container goes on): the line ending before it is a
-      // blank line's when that line had nothing — no line ending written, none taken.
+      // blank line's when that line had nothing and no container in that item ends there (`subtokenize` makes the line
+      // ending after a container's end a written one) — no line ending written, none taken.
       const next = stack[matched];
       const mark = next?.kind === "item" && starts ? LIST.exec(line.slice(r, r + 14)) : null;
       const sibling =
         !!mark &&
         next?.kind === "item" &&
         (/^\d/.test(mark[2]!) ? mark[2]!.slice(-1) : mark[2]!) === next.list.marker;
-      // A new item of the list there closes the item after the line ending (the footnotes in it before): slurped there
-      // as the item's last block left it.
-      if (sibling) closeTo(matched + 1, starts && (took || inQuote));
+      // A new item of the list there closes the item after the line ending (the footnotes in it before, such a one
+      // around the list or not): slurped there as the item's last block left it.
+      const taken = starts && (took || (inPrefixed && !sibling));
+      const unwrittenEnd = sibling && prevBlank && stack.length === matched + 1;
+      if (sibling) closeTo(matched + 1, taken);
       const inItem = slurp;
-      closeTo(matched, starts && (took || inQuote));
+      closeTo(matched, taken);
       // Otherwise that line ending comes after the containers' ends (a quote's or an item's lets line endings through
       // again) and takes a line ending to drop — unless they are slurped there.
       const by = slurp;
-      if (!(starts && (took || inQuote)) && !(sibling && prevBlank))
+      if (!taken && !unwrittenEnd)
         step((drop) => {
           if (!(sibling && slurps(inItem)) && !slurps(by)) drop.on = false;
         });
@@ -1298,6 +1332,7 @@ function blocksOf(md: string): Blocks {
     if (spacesAt(rest, 0, 4) >= 4 && leaf?.kind !== "paragraph") {
       if (leaf?.kind !== "code") {
         closeLeaf();
+        apart();
         open({ kind: "code", lines: [] });
       }
       (leaf as Extract<Leaf, { kind: "code" }>).lines.push(show(rest.slice(4)));
@@ -1315,13 +1350,15 @@ function blocksOf(md: string): Blocks {
       closeLeaf();
       if (flow.html) open({ kind: "html", html: 7, lines: [show(head), show(rest)] });
       else {
-        for (const c of cellsOf(head).slice(0, flow.cells)) emit({ kind: "inline", text: c });
+        apart();
+        cells(head, flow.cells);
         open({ kind: "table", cells: flow.cells });
       }
       continue;
     }
     if (flow) {
       closeLeaf(flow.kind === "setext");
+      if (flow.kind !== "html") apart();
       if (flow.kind === "fence") {
         // Its info: up to a Markdown space, then read (micromark's order: split, then its escapes and references).
         const info = unescape(trimSpace(flow.fence.rest).split(/[ \t]/)[0] ?? "");
@@ -1338,7 +1375,7 @@ function blocksOf(md: string): Blocks {
       continue;
     }
     if (leaf?.kind === "table") {
-      for (const c of cellsOf(rest).slice(0, leaf.cells)) emit({ kind: "inline", text: c });
+      cells(rest, leaf.cells);
       continue;
     }
     const indent = spacesAt(rest, 0, 4);
@@ -1433,7 +1470,6 @@ type Delim = {
   c: string;
   /** Characters left (not used by emphasis). */
   n: number;
-  orig: number;
   open: boolean;
   close: boolean;
   /** Used to close / to open an element (its boundary is before / after what is left). */
@@ -1468,7 +1504,8 @@ const TRAIL = "!\"')*,.:;?_~";
  * advance (where a destination, a title, a code span, a comment or a bare address ends) — its links made where their
  * `]` is, emphasis and strikethrough resolved by their own algorithms (linear), and handed out as the page's links and
  * text nodes. `notes`: the footnotes defined (a call to one is recorded in `called`). `drop`, `task`: `Item`'s. Whether a
- * line ending to drop was taken by one of its own.
+ * line ending to drop was taken by one of its own (`took`). `before`: the text of the page it goes on from; `rest`: its
+ * own last text, not handed out — what follows may go on from it (`Item`'s `joins`).
  */
 function inlines(
   s: string,
@@ -1482,7 +1519,8 @@ function inlines(
   lineEnds?: ReadonlyMap<number, string>,
   drop?: boolean,
   task?: boolean,
-): boolean {
+  before = "",
+): { took: boolean; rest: string } {
   const n = s.length;
   const defined = labels.in(s);
   const esc = new Uint8Array(n);
@@ -2074,7 +2112,7 @@ function inlines(
       const close = c === "_" ? closes && (!!after || !opens) : closes;
       first ??= c === "~" ? "~" : "*";
       delims.push(toks.length);
-      toks.push({ t: "delim", c, n: len, orig: len, open, close });
+      toks.push({ t: "delim", c, n: len, open, close });
       i = j;
       continue;
     }
@@ -2105,6 +2143,9 @@ function inlines(
     i = j;
   }
   resolveGroup(toks, delims, first ?? "*");
+  // The spaces that end the content are not on the page.
+  const end = toks.at(-1);
+  if (end?.t === "text") end.sp = "";
 
   // The page: links and text nodes (a picture: a link whose text is its description's text — `markdownHtml`).
   // Links do not nest in Markdown, but a picture, a `<…>` address and a footnote's call are links too: on the page an
@@ -2113,7 +2154,7 @@ function inlines(
   let link: string | undefined;
   let dels = 0;
   let linkDels = 0;
-  let node = "";
+  let node = before;
   const flush = () => {
     if (node) out.text(node, link);
     node = "";
@@ -2196,8 +2237,8 @@ function inlines(
         break;
     }
   }
-  flush();
-  return !!drop && dropped < n;
+  if (link !== undefined) flush();
+  return { took: !!drop && dropped < n, rest: node };
 }
 
 /**
@@ -2264,7 +2305,10 @@ function strikethrough(toks: Tok[], list: readonly number[]): [number, number][]
   return pairs;
 }
 
-/** CommonMark's emphasis over `list` (the `*` and `_` runs of one span): the pairs made (opener, closer). */
+/**
+ * CommonMark's emphasis over `list` (the `*` and `_` runs of one span): the pairs made (opener, closer). Its rule of
+ * three looks at the marks the two runs have left (micromark's; CommonMark's text: at the runs as written — round 13).
+ */
 function emphasis(toks: Tok[], list: readonly number[]): [number, number][] {
   const pairs: [number, number][] = [];
   const m = list.length;
@@ -2279,22 +2323,18 @@ function emphasis(toks: Tok[], list: readonly number[]): [number, number][] {
     if (prev[y]! >= 0) next[prev[y]!] = next[y]!;
     if (next[y]! < m) prev[next[y]!] = prev[y]!;
   };
+  /** Up to where no run opens for a closer like this one (its mark, whether it opens too, its marks left by three). */
   const bottoms = new Map<string, number>();
   for (let x = 0; x < m; x++) {
     const d = toks[list[x]!] as Delim;
     if (!d.close) continue;
-    const key = `${d.c}${d.open ? 1 : 0}${d.orig % 3}`;
     for (;;) {
+      const key = `${d.c}${d.open ? 1 : 0}${d.n % 3}`;
       const low = bottoms.get(key) ?? -1;
       let y = prev[x]!;
       while (y > low) {
         const o = toks[list[y]!] as Delim;
-        if (
-          o.c === d.c &&
-          o.open &&
-          !((o.close || d.open) && (o.orig + d.orig) % 3 === 0 && !(o.orig % 3 === 0 && d.orig % 3 === 0))
-        )
-          break;
+        if (o.c === d.c && o.open && !((o.close || d.open) && d.n % 3 !== 0 && (o.n + d.n) % 3 === 0)) break;
         y = prev[y]!;
       }
       if (y <= low) {
@@ -2313,6 +2353,8 @@ function emphasis(toks: Tok[], list: readonly number[]): [number, number][] {
       next[y] = x;
       prev[x] = y;
       if (o.n === 0) unlink(y);
+      // With fewer marks left it may open for a closer it did not open for: looked at again, it alone.
+      else for (const [k, low] of bottoms) if (low >= y) bottoms.set(k, y - 1);
       if (d.n === 0) {
         unlink(x);
         break;
@@ -2341,11 +2383,32 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
   const quiet: PageSink = { link: () => {}, text: () => {}, html: () => {} };
   const hrefs = new Map<string, string>();
   const sources = new Map<string, string>();
+  /**
+   * The page's text not handed out yet: a paragraph's or an HTML block's last one, directly in a list's item, which the
+   * next one there may go on (`Item`'s `joins`; round 13). A tight list's paragraph is no element, nor is an HTML block
+   * (its tags are text): what they show side by side is one text. The renderer writes a line ending before an HTML
+   * block always, and after one unless it is slurped or dropped; none after such a paragraph.
+   */
+  let held = "";
+  /** Whether what was read last may be gone on from, and whether `held` ends with a line ending after its block. */
+  let goesOn = false;
+  let ended = false;
+  const hand = (to: PageSink) => {
+    if (held) to.text(held, undefined);
+    held = "";
+  };
   /** A block's page. Whether its inline content took a line ending to drop (`inlines`). */
   const read = (item: Item, to: PageSink): boolean => {
+    if (item.cut && to !== quiet) return false;
     const drawn = to === quiet ? undefined : meter;
-    if (item.kind === "inline")
-      return inlines(
+    // Directly in an item: an HTML block, or a paragraph that is no element.
+    const bare = !!item.within && (item.kind === "lines" || slurps(item.within));
+    if (!(bare && item.joins && goesOn)) hand(to);
+    goesOn = bare;
+    if (item.kind === "inline") {
+      const before = held;
+      held = "";
+      const { took, rest } = inlines(
         item.text,
         labels,
         ids,
@@ -2357,7 +2420,13 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
         item.ends,
         item.drop,
         item.task,
+        before,
       );
+      held = rest;
+      ended = false;
+      if (!bare) hand(to);
+      return took;
+    }
     if (item.kind === "text") to.text(item.text, undefined);
     else if (item.kind === "lines") {
       // Its first line ending dropped (`drop`), the others as written or `\n` — or none (`slurp`).
@@ -2368,7 +2437,13 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
               k === item.lines.length - 1 ? l : l + (item.drop && k === 0 ? "" : (item.ends?.[k] ?? "\n")),
             )
             .join("");
-      for (const t of item.math && drawn ? mathTexts(text, true, drawn) : [text]) to.text(t, undefined);
+      if (bare) {
+        // The line ending after it takes the one to drop when it has none of its own.
+        const after = !slurps(item.passes ?? false) && !(item.drop && item.lines.length === 1);
+        held += (held && !ended ? "\n" : "") + text + (after ? "\n" : "");
+        ended = after;
+      } else
+        for (const t of item.math && drawn ? mathTexts(text, true, drawn) : [text]) to.text(t, undefined);
     } else to.html(item.html);
     return false;
   };
@@ -2384,10 +2459,13 @@ export function readMarkdown(md: string, sink: PageSink, limit?: number): { capp
       const took = read(x, quiet);
       if (took || !slurps(x.passes ?? false)) drop.on = false;
     }
+    held = "";
+    goesOn = false;
   }
   try {
     for (const item of body) read(item, sink);
     for (const label of called) for (const item of notes.get(label)!) read(item, sink);
+    hand(sink);
   } catch (e) {
     if (!(e instanceof MathCapped)) throw e;
     return { capped: true };
