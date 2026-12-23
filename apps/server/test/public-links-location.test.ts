@@ -1228,6 +1228,7 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
   it.each([
     ["emphasis opens before a `~` (micromark's attention markers)", `${H}*~/maps***`, 0],
     ["…and closes after one", `***${H}~*/maps`, 0],
+    ["…a `~` before other marks makes no emphasis of its own", `*${H}/maps~*b`, 1],
     ["math in a picture's description is not written", `![$${H}$/maps](x)`, 0],
     ["a hard break in a picture's description leaves its line ending", `![${H}  \n/maps](x)`, 1],
     ["…a backslash's too", `![${G}\\\n|](${G})`, 2],
@@ -1281,6 +1282,9 @@ describe("round 13 (#362): the text as written, a task's check, one judgment of 
     ["after an inner list", `- a\n  - b\n  <!A>${H}\n  /maps`, 1],
     ["an inner list that is loose, the outer not", `- <!A>${H}\n  /maps\n  - a\n\n    b`, 1],
     ["a heading between them", `- <!A>${H}\n  # x\n  /maps`, 0],
+    ["…a break, which writes no text", `- <!A>${H}\n  ***\n  /maps`, 0],
+    ["…an empty quote", `- <!A>${H}\n  >\n  /maps`, 0],
+    ["…an empty item", `- <!A>${H}\n  -\n  /maps`, 0],
     ["the list loose", `- <!A>${H}\n  /maps\n\n- a`, 0],
     ["…by the blank line that ends an HTML block (kind 6)", `- <div>\n\n  <!A>${H}\n  /maps`, 0],
     ["…(kind 7, begun on a lazy line)", `- a\n<x>\n\n  <!A>${H}\n  /maps`, 0],

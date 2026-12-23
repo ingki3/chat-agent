@@ -82,6 +82,7 @@ export const SWEEP_ROUND_12: Record<string, Family> = {
  * emphasis beside `~`, blank lines in deep items.
  */
 export const SWEEP_ROUND_13: Record<string, Family> = {
+  deepItemsThenLongIndent: (n) => padded(`${"+ ".repeat(n / 16)}ok\n${" ".repeat(n / 4)}x`, n),
   tabsInALine: (n) => padded(`a${"\t".repeat(n / 8)}b`, n),
   tabbedWords: (n) => padded("a\t".repeat(n / 8), n),
   tabsAfterMarks: (n) => padded("-\ta\n\t\tb\n".repeat(n / 24), n),
