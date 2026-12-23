@@ -11,7 +11,7 @@ import {
   type RuntimeEvent,
   type StartContext,
 } from "../src/runtime/adapter.js";
-import { ClaudeAdapter, claudeEnv, type ClaudeAuth } from "../src/runtime/claude.js";
+import { CLAUDE_MODELS, ClaudeAdapter, claudeEnv, type ClaudeAuth } from "../src/runtime/claude.js";
 import { LinkedFolderError, startedHere } from "../src/runtime/forget.js";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -89,6 +89,20 @@ runtimeContract("Claude Code (recorded)", () => adapter(contract.recording).a, {
   remember: contract.prompts.remember!,
   recall: contract.prompts.recall!,
   recallCheck: (answer) => /토마토/.test(answer),
+});
+
+describe("Claude models offered (#413)", () => {
+  const all = ["low", "medium", "high", "xhigh", "max"];
+  it("Opus 5.6 and Sonnet 5.6 take the efforts and default of their 5.5; Opus 5.5 stays first (the fallback)", () => {
+    expect(CLAUDE_MODELS[0]!.id).toBe("claude-opus-5-5");
+    expect(CLAUDE_MODELS.map((m) => [m.id, m.label, m.efforts, m.defaultEffort, m.contextWindow])).toEqual([
+      ["claude-opus-5-5", "Claude Opus 5.5", all, "high", 200_000],
+      ["claude-opus-5-6", "Claude Opus 5.6", all, "high", 200_000],
+      ["claude-sonnet-5-5", "Claude Sonnet 5.5", all, "medium", 200_000],
+      ["claude-sonnet-5-6", "Claude Sonnet 5.6", all, "medium", 200_000],
+      ["claude-haiku-5-5", "Claude Haiku 5.5", ["low", "medium", "high"], "low", 200_000],
+    ]);
+  });
 });
 
 describe("Claude adapter (#15): event translation", () => {

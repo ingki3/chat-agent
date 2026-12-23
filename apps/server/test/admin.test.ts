@@ -417,10 +417,12 @@ describe("runtimes tab (#35): model list, shared and on-behalf connections, neve
     expect(claude.registered).toBe(true);
     expect(claude.models.map((m) => m.id)).toEqual([
       "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-haiku-5-5",
     ]);
-    expect(claude.models[2]).toMatchObject({ efforts: ["low", "medium", "high"], defaultEffort: "low" });
+    expect(claude.models[4]).toMatchObject({ efforts: ["low", "medium", "high"], defaultEffort: "low" });
     expect(Object.keys(claude.capabilities).sort()).toEqual([
       "canResume",
       "canSwitchModelInSession",
