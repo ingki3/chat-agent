@@ -258,8 +258,7 @@ type Leaf =
 /**
  * What the page shows of one block: inline content, a text as it is, or a visual block's markup. `drop` (#362 review
  * round 12): its first line ending is not on the page — micromark's `slurpOneLineEnding`, which a footnote's end sets
- * to take the line ending after it, left for the next one when the footnote's last block took that line ending itself
- * (`blocksOf`).
+ * to take the line ending after it, left for the next block when that one is not written (`blocksOf`'s `dropEnd`).
  */
 type Item =
   /** `ends`: where `text` has a `\n` that was another line end, that line end (`Leaf`). */
@@ -872,14 +871,17 @@ function blocksOf(md: string): Blocks {
   const target = (): Item[] =>
     noteAt.length ? (stack[noteAt.at(-1)!] as Extract<Container, { kind: "note" }>).items : body;
   /**
-   * #362 review round 12: a line ending to drop (`Item`'s `drop`) — set where a footnote ends whose last block was an
-   * unclosed fence, math block or HTML block of kinds 1–5 (they take the line ending after their last line when the
-   * line after it starts a container) — taken by the next block: its first line ending, or the one after it.
+   * #362 review round 12: a line ending to drop (`Item`'s `drop`, micromark's `slurpOneLineEnding`) — set where a
+   * footnote ends, and taken by the first line ending after it that the renderer writes at all (`slurp` lets none
+   * through: those pass it on). The one right after the footnote takes it, unless line endings are slurped there (a
+   * footnote ending in definitions alone) or its last block took that line ending (an unclosed fence, math block or HTML
+   * block of kinds 1–5, when the next line starts a container). A block takes it with its first line ending; `takes`:
+   * whether it does when it has none (the line ending after it is written).
    */
   let dropEnd = false;
-  const emit = (item: Item) => {
+  const emit = (item: Item, takes = true) => {
     if (dropEnd && (item.kind === "inline" || item.kind === "lines")) item.drop = true;
-    dropEnd = false;
+    if (takes || (item.kind === "inline" && item.text.includes("\n"))) dropEnd = false;
     target().push(item);
     all.push(item);
   };
@@ -914,8 +916,6 @@ function blocksOf(md: string): Blocks {
     if (l.kind === "paragraph") {
       const text = l.lines.join("\n");
       const rest = definitionsOf(text, defs);
-      // A definition's line ending takes a line ending to drop (`dropEnd`).
-      if (rest.length < text.length) dropEnd = false;
       // Round 11: content is anything but Markdown spaces and line ends (a line of U+00A0 is a paragraph's).
       if (/[^ \t\n]/.test(rest)) {
         // Where a line end of `rest` was not `\n` (its definitions taken from the start).
@@ -926,9 +926,10 @@ function blocksOf(md: string): Blocks {
           if (l.ends[k] !== "\n" && at >= from) other.set(at - from, l.ends[k]!);
           at++;
         }
-        emit({ kind: "inline", text: rest, ...(other.size ? { ends: other } : {}) });
         // After a paragraph: a tight list item's keeps dropping line endings (as its list turns out); else none.
         const top = stack[leafDepth - 1];
+        const tight = !setext && top?.kind === "item" && leafDepth === stack.length && !top.list.loose;
+        emit({ kind: "inline", text: rest, ...(other.size ? { ends: other } : {}) }, !tight);
         slurp = !setext && top?.kind === "item" && leafDepth === stack.length ? top.list : false;
       } else slurp = !setext;
       return;
@@ -943,10 +944,11 @@ function blocksOf(md: string): Blocks {
       // Its opening fence's own `slurpOneLineEnding` takes a line ending to drop, as a code fence's does.
       dropEnd = false;
       emit({ kind: "lines", lines: block, slurp, math: true, ends: l.ends });
-    } else if (block.length) emit({ kind: "lines", lines: block, slurp });
+    } else if (block.length) emit({ kind: "lines", lines: block, slurp }, !slurps(slurp));
   };
   /** Containers from `depth` on are closed: a quote's or an item's end lets line endings through again. */
-  const closeTo = (depth: number) => {
+  const closeTo = (depth: number, took = false) => {
+    let note = false;
     for (let k = stack.length - 1; k >= depth; k--) {
       const c = stack[k]!;
       if (c.kind === "quote" || c.kind === "item") slurp = false;
@@ -954,13 +956,20 @@ function blocksOf(md: string): Blocks {
       if (c.kind === "note") {
         // A footnote defined again: its calls are read (`all`), it is never on the page.
         if (!notes.has(c.label)) notes.set(c.label, c.items);
+        note = true;
       }
     }
+    // A footnote's end sets a line ending to drop (`dropEnd`): the one right after it takes it, if there is one and
+    // line endings go through there.
+    if (note) dropEnd = took || slurps(slurp);
     stack.length = depth;
     for (const at of [quotes, empties, noteAt, items, notNotes])
       while (at.length && at.at(-1)! >= depth) at.pop();
   };
+  /** Whether the last line had nothing after its containers' marks (its line ending is a blank line's). */
+  let lastBlank = false;
   for (let ln = 0; ln < lines.length; ln++) {
+    const prevBlank = lastBlank;
     const line = lines[ln]!;
     const end = ends[ln]!;
     const facts = new LineFacts(line);
@@ -1007,6 +1016,7 @@ function blocksOf(md: string): Blocks {
     /** Where `rest` starts in `line` (`rest` is always the line from there). */
     let r = p;
     let rest = line.slice(r);
+    lastBlank = facts.blankFrom(r);
     // A lazy line (micromark's `parser.lazy`): a paragraph's text going on without its containers' markers — unless
     // a container starts there (not under `interrupt`: micromark sets it only when every container went on) or the
     // line interrupts the paragraph as a lazy line does (`flowInterrupts`: an HTML block of kind 7 too). Its text whole
@@ -1036,10 +1046,28 @@ function blocksOf(md: string): Blocks {
       const l = leafDepth > matched ? leaf : undefined;
       const took = l?.kind === "fence" || l?.kind === "math" || (l?.kind === "html" && l.html <= 5);
       if (leafDepth > matched || leaf?.kind === "table") closeLeaf();
-      // `dropEnd`: a footnote among the containers closed here, and a container starting on the line (not a lazy one).
-      if (took && firstFrom(noteAt, matched) < stack.length && containerStarts(line, r, facts, false))
-        dropEnd = true;
-      closeTo(matched);
+      // When a container starts on the line (not a lazy one), the line ending after a footnote's last line is not
+      // after the footnote's end (`dropEnd`): its last block took it, or a block quote goes on around it (micromark
+      // ends the containers after that quote's prefix on the new line).
+      const inQuote = quotes.length > 0 && quotes[0]! < matched;
+      const starts = containerStarts(line, r, facts, false);
+      // Or the list goes on with a new item (micromark's list container goes on): the line ending before it is a
+      // blank line's when that line had nothing — no line ending written, none taken.
+      const next = stack[matched];
+      const mark = next?.kind === "item" && starts ? LIST.exec(line.slice(r, r + 14)) : null;
+      const sibling =
+        !!mark &&
+        next?.kind === "item" &&
+        (/^\d/.test(mark[2]!) ? mark[2]!.slice(-1) : mark[2]!) === next.list.marker;
+      // A new item of the list there closes the item after the line ending (the footnotes in it before): slurped there
+      // as the item's last block left it.
+      if (sibling) closeTo(matched + 1, starts && (took || inQuote));
+      const inItem = slurp;
+      closeTo(matched, starts && (took || inQuote));
+      // Otherwise that line ending comes after the containers' ends (a quote's or an item's lets line endings through
+      // again) and takes a line ending to drop — unless they are slurped there.
+      if (!(starts && (took || inQuote)) && !(sibling && (prevBlank || slurps(inItem))) && !slurps(slurp))
+        dropEnd = false;
     }
     // Lists deeper than this line goes are over.
     if (lastList.length > matched + 1) lastList.length = matched + 1;
@@ -1067,6 +1095,7 @@ function blocksOf(md: string): Blocks {
           r += q[0].length;
           if (line[r] === " ") r++;
           rest = line.slice(r);
+          lastBlank = facts.blankFrom(r);
           continue;
         }
         const n = noteStart(rest);
@@ -1077,6 +1106,7 @@ function blocksOf(md: string): Blocks {
           started = true;
           r += n.length;
           rest = line.slice(r);
+          lastBlank = facts.blankFrom(r);
           continue;
         }
         // Round 10: whether the rest is a break, and whether what follows the mark is blank, from the line's facts.
@@ -1098,6 +1128,7 @@ function blocksOf(md: string): Blocks {
           startedItem = started = true;
           r = empty ? line.length : r + (gap >= 5 ? l[0].length + 1 : width);
           rest = line.slice(r);
+          lastBlank = facts.blankFrom(r);
           continue;
         }
         break;
@@ -1180,7 +1211,7 @@ function blocksOf(md: string): Blocks {
     }
     if (ATX.test(rest)) {
       closeLeaf();
-      emit({ kind: "inline", text: atxText(rest) });
+      emit({ kind: "inline", text: atxText(rest) }, !slurps(slurp));
       continue;
     }
     // A heading: the paragraph's text is its content (its definitions taken first) — only when it has some besides its
@@ -1196,7 +1227,7 @@ function blocksOf(md: string): Blocks {
     }
     if (facts.breakFrom(r)) {
       closeLeaf();
-      dropEnd = false;
+      if (!slurps(slurp)) dropEnd = false;
       continue;
     }
     const html = htmlStart(rest);
@@ -1816,7 +1847,14 @@ function inlines(
       if (end > 0) {
         // Shown as written — but the spaces that begin its lines (micromark's `htmlText` takes a line ending with the
         // `linePrefix` after it; a code span keeps them: #362 review round 12, the content's lines whole).
-        text(shown(i, end).replace(/\n[ \t]+/g, "\n"));
+        // The dropped line ending (`drop`) goes with the spaces after it, as the others' do.
+        let html = s.slice(i, end);
+        if (dropped >= i && dropped < end) {
+          let after = dropped + 1;
+          while (s[after] === " " || s[after] === "\t") after++;
+          html = s.slice(i, dropped) + s.slice(after, end);
+        }
+        text(html.replace(/\n[ \t]+/g, "\n"));
         i = end;
         continue;
       }
