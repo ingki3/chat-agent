@@ -243,7 +243,7 @@ describe("other calls of the document tools (#423)", () => {
     expect(r.call.input).toEqual(input);
   });
 
-  it("the store's other writers are as before: a report, a revert and a copy keep what they had", async () => {
+  it("the store's own functions are as before: what a report, a revert and a fork's copy write is kept", async () => {
     const w = await world();
     const scope = { userId: w.f.users.owner.id, conversationId: w.c.id, runId: "research:x" };
     const content = `# 보고서\n\n${refs(secret)}`;
@@ -251,5 +251,9 @@ describe("other calls of the document tools (#423)", () => {
     const { artifact } = store.create(scope, { kind: "markdown", title: "보고서", content });
     store.update(scope, artifact.id, { content: "둘째" });
     expect(store.revert(artifact.id, 1).version).toMatchObject({ version: 3, content });
+    // A fork's copy: into another conversation of the same person.
+    const to = { userId: scope.userId, conversationId: w.app.conversations!.create(scope.userId).id };
+    const copy = store.copyInto(to, artifact, [{ title: "보고서", language: null, content }]);
+    expect(store.version(copy.id, 1)!.content).toBe(content);
   });
 });
