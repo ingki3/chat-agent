@@ -80,7 +80,7 @@ import {
   FILE_SEARCH_TOOL,
   FILE_TOOLS,
 } from "@agentlee/mcp-tools/files";
-import { hasDisplayMarks, type FileTools } from "../files/text.js";
+import type { FileTools } from "../files/text.js";
 import { CiteRefused, type CitationStore } from "../citations/store.js";
 import { ArtifactError, type ArtifactBody, type ArtifactStore } from "../artifacts/store.js";
 import type { ServerToolInfo } from "@agentlee/mcp-tools";
@@ -1918,12 +1918,15 @@ export class McpService {
       return files.tools.search(scope, { query: d.query!, fileId: d.fileId, maxResults: d.maxResults });
     if (tool.name !== FILE_CITE_TOOL.name || !files.citations) return { ok: false, code: "file_not_allowed" };
     const file = files.tools.fileFor(scope, d.fileId!);
-    // Looked for before the citation is numbered (an extraction still running is waited for, bounded).
-    const found = file ? await files.tools.check(file, d.snippet!, d.page) : undefined;
+    // Looked for before the citation is numbered: an extraction still running is waited for (bounded), and only that.
+    if (file) await files.tools.ready(file);
+    // No `await` from here to the stored row (#337): the passage is checked as it is stored, so a secret registered in
+    // between would leave a status that is not the stored passage's.
+    const found = file ? files.tools.checkNow(file, d.snippet!, d.page) : undefined;
     // What the file tools draw for an XLSX file — a cell address `⟦B2⟧`, a ⟦ ⟧ of the file doubled (#329 C12) — is not
     // the file's text: a passage holding it that the file does not have as sent is refused and nothing is registered,
     // so the model cites the cell's own text. Every other passage is checked and stored as before.
-    if (file && found?.status === "snippet_not_found" && hasDisplayMarks(file, d.snippet!))
+    if (file && found && files.tools.citesAddress(file, d.snippet!, d.page, found))
       return { ok: false, code: "cite_cell_address" };
     try {
       const r = files.citations.citeFile(
