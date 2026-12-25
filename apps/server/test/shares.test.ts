@@ -1948,6 +1948,8 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
         expect(await preview(frozen)).toEqual(before.map(at).sort());
         const live = await shareTo(w, "shared", url, "stranger");
         expect(await preview(live)).toEqual([chipped, chippedVideo].map(at).sort());
+        // Not left for the next check: a viewer sees every live share of the conversation together.
+        await unshare(w, "shared", live);
       });
     });
 
