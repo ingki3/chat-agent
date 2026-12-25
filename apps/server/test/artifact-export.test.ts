@@ -69,6 +69,7 @@ import { EXPORT_CODES as LOGGABLE_EXPORT_CODES } from "../src/observability/poli
 import { buildProfile, runIsolated, snapshot } from "../src/isolation/sandbox.js";
 import { REPO_ROOT } from "../src/config.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { readPdf } from "./helpers/doc-parse.js";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { buildFinanceArtifacts, fetchDataset } from "../src/finance/chart.js";
 import { FinanceService } from "../src/finance/service.js";
@@ -193,16 +194,7 @@ function syntheticSecret() {
   return value;
 }
 /** The text of a PDF, without white space (a line may be broken anywhere). */
-async function pdfText(pdf: Buffer) {
-  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const task = pdfjs.getDocument({ data: new Uint8Array(pdf), isEvalSupported: false, verbosity: 0 });
-  const doc = await task.promise;
-  let text = "";
-  for (let n = 1; n <= doc.numPages; n++)
-    for (const i of (await (await doc.getPage(n)).getTextContent()).items) if ("str" in i) text += i.str;
-  await task.destroy();
-  return text.replace(/\s+/g, "");
-}
+const pdfText = async (pdf: Buffer) => (await readPdf(pdf)).text.replace(/\s+/g, "");
 
 /**
  * Every way a document can ask for the app (loopback), the home network, metadata or another host. `outside: false`
