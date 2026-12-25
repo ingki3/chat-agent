@@ -41,6 +41,7 @@ import {
   plainDir,
   removeMeta,
   removeNamed,
+  writeMeta,
   rolloutName,
   SESSION_ID,
 } from "./forget.js";
@@ -253,12 +254,6 @@ function readMeta(dir: string, id: string): ThreadMeta | undefined {
   } catch {
     return undefined;
   }
-}
-function writeMeta(dir: string, id: string, m: ThreadMeta) {
-  fs.mkdirSync(metaDir(dir), { recursive: true, mode: 0o700 });
-  const f = metaFile(dir, id);
-  fs.writeFileSync(`${f}.tmp`, JSON.stringify(m), { mode: 0o600 });
-  fs.renameSync(`${f}.tmp`, f);
 }
 
 /** What a fresh thread knows of the conversation (#45: summary, recent messages, references). Developer instructions. */
