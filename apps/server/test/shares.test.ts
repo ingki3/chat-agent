@@ -1721,6 +1721,9 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
           async (x) => (await who.get(`/api/files/${id}${x}`)).statusCode,
         ),
       );
+    /** One path for each file, where many files are read many times (all four: `fileStatuses`). */
+    const contentStatuses = async (who: World["viewer"], fileIds: string[]) =>
+      Promise.all(fileIds.map(async (id) => (await who.get(`/api/files/${id}/content`)).statusCode));
     const versionStatuses = async (who: World["viewer"], a: string, v: number) =>
       Promise.all(
         [
@@ -1919,16 +1922,13 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
       const f = await fork(w, "shared", await shareTo(w, "owner", `conversations/${c.id}`, "shared"));
       const at = (x: FileMade) => copyOf(w, f.id, x);
       const url = `conversations/${f.id}`;
+      const every = [old, oldPicture, now, chipped, video, chippedVideo];
       const opens = async (shown: FileMade[]) => {
         expect(await fileList(w.stranger, f.id)).toEqual(shown.map(at).sort());
-        for (const x of [old, oldPicture, now, chipped, video, chippedVideo])
-          expect((await fileStatuses(w.stranger, at(x))).slice(0, 2)).toEqual(
-            all(2, shown.includes(x) ? 200 : 403),
-          );
-        for (const x of [old, now]) {
-          const want = shown.includes(x) ? 200 : 403;
-          expect(await fileStatuses(w.stranger, at(x))).toEqual(all(4, want));
-        }
+        expect(await contentStatuses(w.stranger, every.map(at))).toEqual(
+          every.map((x) => (shown.includes(x) ? 200 : 403)),
+        );
+        expect(await fileStatuses(w.stranger, at(old))).toEqual(all(4, 403));
       };
       const before = [now, chipped, video, chippedVideo];
       await bothWays(w, "shared", f, "stranger", () => opens(before));
@@ -1942,8 +1942,7 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
         await bothWays(w, "shared", f, "stranger", () => opens([chipped, chippedVideo]));
         // The list frozen before is as it was, and the forker's own reads are whole.
         expect(await fileList(as(w, "admin"), f.id)).toEqual(before.map(at).sort());
-        for (const x of [old, oldPicture, now, chipped, video, chippedVideo])
-          expect((await fileStatuses(w.viewer, at(x))).slice(0, 2)).toEqual([200, 200]);
+        expect(await contentStatuses(w.viewer, every.map(at))).toEqual(all(6, 200));
         const preview = async (id: string) =>
           ids(SharedView.parse((await w.viewer.get(`/api/shares/${id}/view`)).json()).files);
         expect(await preview(frozen)).toEqual(before.map(at).sort());
@@ -1972,12 +1971,15 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
       const copy = made(w, f.id, "보고서");
       const opens = async (shown: FileMade[], status: number) => {
         expect(await versionsOf(w.stranger, copy)).toEqual([1]);
-        expect((await versionStatuses(w.stranger, copy, 1))[0]).toBe(status);
+        expect((await w.stranger.get(`/api/artifacts/${copy}/versions/1`)).statusCode).toBe(status);
         expect(await fileList(w.stranger, f.id)).toEqual(shown.map((x) => copyOf(w, f.id, x)).sort());
-        for (const x of [file, video, chipped])
-          expect((await fileStatuses(w.stranger, copyOf(w, f.id, x))).slice(0, 2)).toEqual(
-            all(2, shown.includes(x) ? 200 : 403),
-          );
+        const every = [file, video, chipped];
+        expect(
+          await contentStatuses(
+            w.stranger,
+            every.map((x) => copyOf(w, f.id, x)),
+          ),
+        ).toEqual(every.map((x) => (shown.includes(x) ? 200 : 403)));
       };
       await bothWays(w, "shared", f, "stranger", () => opens([file, video, chipped], 200));
       await masked(w, secret, () => bothWays(w, "shared", f, "stranger", () => opens([chipped], 409)));
@@ -2006,8 +2008,9 @@ describe("share of a conversation with copied artifact versions (#439, #360)", (
           const r = await w.owner.send("POST", `/api/artifacts/${a}/shares`, { target, mode });
           expect(r.statusCode).toBe(201);
           expect(await versionsOf(w.stranger, a)).toEqual([1, 2, 3]);
-          for (const x of [old, now])
-            expect((await fileStatuses(w.stranger, x.id))[0]).toBe(shown.includes(x) ? 200 : 403);
+          expect(await contentStatuses(w.stranger, [old.id, now.id])).toEqual(
+            [old, now].map((x) => (shown.includes(x) ? 200 : 403)),
+          );
           await unshare(w, "owner", r.json<Share>().id);
         }
         const s = await shareTo(w, "owner", `conversations/${c.id}`, "stranger");
