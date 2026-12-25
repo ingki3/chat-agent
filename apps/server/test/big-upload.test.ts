@@ -23,6 +23,7 @@ import {
   addedRows,
   BIDI_CONTROLS,
   expectMaskedName,
+  holdsPart,
   lockWaiters,
   storedName,
   syntheticSecret,
@@ -2328,6 +2329,27 @@ describe("U1 review — a name cut to its 200 characters, and bidi controls: the
     const uploadId = await allIn(t, `폴더/2시간${BIDI_CONTROLS.join("")} 녹음.m4a`);
     await expectName(t, await finish(t.app, t.f.cookies.owner, t.conv.id, uploadId), "2시간 녹음.m4a");
   });
+
+  it.each(["/", "\\", "\u0001"])(
+    "a value whose shape cleaning a name changes (%j in it, #406): none of it in the row, the finish's answer, the list or the finish asked again",
+    async (odd) => {
+      const t = await withApp();
+      const secret = `${syntheticSecret()}${odd}${syntheticSecret()}`;
+      closers.push(() => knownSecrets.remove(secret));
+      knownSecrets.add(secret, { fresh: true });
+      const uploadId = await allIn(t, `회의-${secret}.m4a`);
+      const answer = await finish(t.app, t.f.cookies.owner, t.conv.id, uploadId);
+      await expectName(t, answer, `회의-${KNOWN_PLACEHOLDER}.m4a`);
+      const again = await finish(t.app, t.f.cookies.owner, t.conv.id, uploadId);
+      expect(again.statusCode).toBe(200);
+      const names = [answer, again].map((r) => r.json<UploadedFile>().name);
+      expect([...names, storedName(t.db, t.added[0]!.id)!].map((n) => holdsPart(n, secret))).toEqual([
+        false,
+        false,
+        false,
+      ]);
+    },
+  );
 
   it("a known secret across the cut, registered after its row went in: the rescrub masks what the cut kept — none of it in the stored row or the list", async () => {
     const t = await withApp();

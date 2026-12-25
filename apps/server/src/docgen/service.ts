@@ -233,7 +233,7 @@ export class DocGenService {
       store,
       scope,
       messageId,
-      fileNameOf(req.fileName ?? doc.title, kind),
+      { raw: req.fileName ?? req.title, shape: (n) => fileNameOf(n, kind) },
       kind,
       made.data,
     );
@@ -253,12 +253,13 @@ export class DocGenService {
    * A made file stored as a file of the conversation, linked to the run's reply (#49): within the output limit, not
    * empty, re-opened the way an upload is checked (`contentMatches`), one of the conversation's places. `guard`: asked
    * inside the file-write lock right before the insert (`addGenerated`) — false stores nothing (`doc_failed`).
+   * `name`: the name it is made from as it came, and what this service makes of it — the store masks around both (#406).
    */
   private async storeGenerated(
     store: FileStore,
     scope: ToolScope,
     messageId: string,
-    name: string,
+    name: { raw: string; shape: (masked: string) => string },
     kind: DocKind,
     data: Buffer,
     guard?: () => boolean,
@@ -281,7 +282,8 @@ export class DocGenService {
           userId: scope.userId,
           conversationId: scope.conversationId,
           messageId,
-          name,
+          name: name.raw,
+          shape: name.shape,
           kind,
           bytes: data.length,
           sha256: crypto.createHash("sha256").update(data).digest("hex"),
@@ -385,7 +387,7 @@ export class DocGenService {
             store,
             scope,
             messageId,
-            fillNameOf(f.name),
+            { raw: f.name, shape: fillNameOf },
             "xlsx",
             made.data,
             () => {
