@@ -423,10 +423,14 @@ const CHART_KINDS: Record<string, ChartKind> = {
   비교: "compare",
   재무: "financials",
 };
+const AVERAGES = ["sma20", "sma50", "sma200"];
 const CHART_INDICATORS: Record<string, string[]> = {
   RSI: ["rsi14"],
   "RSI(14)": ["rsi14"],
-  이동평균: ["sma20", "sma50", "sma200"],
+  MACD: ["macd"],
+  이동평균: AVERAGES,
+  "보조 지표": [...AVERAGES, "rsi14", "macd"],
+  "지표 모두": [...AVERAGES, "rsi14", "macd"],
   ...Object.fromEntries(
     [20, 50, 200].flatMap((n) => [`${n}일선`, `${n}일 이동평균`].map((word) => [word, [`sma${n}`]])),
   ),
@@ -434,7 +438,7 @@ const CHART_INDICATORS: Record<string, string[]> = {
 const oneOf = (words: object) => `(?:${Object.keys(words).join("|").replace(/[()]/g, "\\$&")})`;
 const JOIN = "(?:과|와|이랑|랑|,) ";
 const INDICATORS = `${oneOf(CHART_INDICATORS)}(?:${JOIN}${oneOf(CHART_INDICATORS)})*`;
-const SYMBOL = "(?!(?:RSI|MACD)\\b)(?:\\d{6}|[A-Z][A-Z0-9.-]{0,9})";
+const SYMBOL = "(?!(?:RSI|MACD)\\d*(?![A-Z0-9.-]))(?:\\d{6}|[A-Z][A-Z0-9.-]{0,9})";
 const RANGE = oneOf(CHART_RANGES);
 /** "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 봉 차트에 이동평균과 RSI 원화 기준". */
 const NEW_CHART = new RegExp(
@@ -483,10 +487,11 @@ function financeChartSteps(t: string, last: LastChart | undefined): FakeStep[] |
       },
     ];
   const asksNew = /차트/.test(t) && /\b(\d{6}|[A-Z][A-Z0-9.-]{0,9})\b/.test(t);
-  if (!asksNew && !(/추가해/.test(t) && /RSI|이동평균|일선|MACD|볼린저/.test(t))) return undefined;
+  const names = /RSI|이동평균|일선|MACD|볼린저|보조 지표|지표 모두/.test(t); // an indicator: of a stock, or to add
+  if (!asksNew && !(/차트|추가해/.test(t) && names)) return undefined;
   return [
     {
-      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균과 RSI(14)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.",
+      text: "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.",
     },
   ];
 }

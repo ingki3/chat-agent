@@ -92,25 +92,44 @@ export const ChartSpec = z.strictObject({
 });
 export type ChartSpec = z.infer<typeof ChartSpec>;
 
+/** As a price series': the as-of label of a value that is not that day's final close. */
+const paneAsOf = z.array(label(100).nullable()).max(ARTIFACT_LIMITS.chartLabels).optional();
 /**
- * A panel under the price of a finance chart (#402): RSI on its own 0–100 axis, over the chart's labels — null where
- * the history is too short for a value (and where a known secret was masked). The same in every basis.
+ * A panel under the price of a finance chart (#402), over the chart's labels — null where the history is too short for
+ * a value (and where a known secret was masked). The same in every basis: RSI on its own 0–100 axis, a line a symbol;
+ * MACD in the symbol's own currency (`unit`), its line, signal line and bars, each `name`d and drawn in its `style`.
  */
-export const ChartPane = z.strictObject({
-  kind: z.literal("rsi"),
-  label: label(40).min(1),
-  series: z
-    .array(
-      z.strictObject({
-        name: label(100),
-        values: z.array(z.number().min(0).max(100).nullable()).max(ARTIFACT_LIMITS.chartLabels),
-        /** As a price series': the as-of label of a value that is not that day's final close. */
-        asOf: z.array(label(100).nullable()).max(ARTIFACT_LIMITS.chartLabels).optional(),
-      }),
-    )
-    .min(1)
-    .max(ARTIFACT_LIMITS.chartSeries),
-});
+export const ChartPane = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("rsi"),
+    label: label(40).min(1),
+    series: z
+      .array(
+        z.strictObject({
+          name: label(100),
+          values: z.array(z.number().min(0).max(100).nullable()).max(ARTIFACT_LIMITS.chartLabels),
+          asOf: paneAsOf,
+        }),
+      )
+      .min(1)
+      .max(ARTIFACT_LIMITS.chartSeries),
+  }),
+  z.strictObject({
+    kind: z.literal("macd"),
+    label: label(40).min(1),
+    unit: label(20).min(1),
+    series: z
+      .array(
+        z.strictObject({
+          name: label(40).min(1),
+          style: z.enum(["solid", "dash", "bar"]),
+          values: z.array(z.number().finite().nullable()).max(ARTIFACT_LIMITS.chartLabels),
+          asOf: paneAsOf,
+        }),
+      )
+      .length(3),
+  }),
+]);
 export type ChartPane = z.infer<typeof ChartPane>;
 /** Height of one panel in the drawing's units (the price drawing is 760×420): the server draws it, the app's frame adds it. */
 export const CHART_PANE_HEIGHT = 140;
@@ -138,7 +157,7 @@ export type FinanceChartView = z.infer<typeof FinanceChartView>;
 export const FinanceChartSpec = ChartSpec.extend({
   overlays,
   views: z.array(FinanceChartView).max(ARTIFACT_LIMITS.chartViews).optional(),
-  panes: z.array(ChartPane).min(1).max(1).optional(),
+  panes: z.array(ChartPane).min(1).max(2).optional(),
 });
 export type FinanceChartSpec = z.infer<typeof FinanceChartSpec>;
 

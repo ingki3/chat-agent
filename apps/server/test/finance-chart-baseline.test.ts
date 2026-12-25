@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ChartSpec } from "@agentlee/shared";
+import { type ChartSpec, FinanceChartSpec } from "@agentlee/shared";
 import { FINANCE_TOOLS } from "@agentlee/mcp-tools/finance";
 import { SELFTEST_SKILL } from "@agentlee/mcp-tools/skills";
 import { buildApp } from "../src/app.js";
@@ -189,6 +189,41 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
     await expect(JSON.stringify(still, null, 1) + "\n").toMatchFileSnapshot(
       `${DIR}/rsi-402-without-hover-hashes.json`,
     );
+  });
+
+  it("the charts of #402 with moving averages and RSI as they were before MACD: result, table, chart and every drawing by hash", async () => {
+    const make = await charts();
+    const FOUR = ["sma20", "sma50", "sma200", "rsi14"];
+    const hashes: Record<string, Record<string, string>> = {};
+    for (const [name, input] of Object.entries({
+      "kr candle 1y": { symbols: ["005930"], chart: "candle", range: "1y", indicators: FOUR },
+      "us line 1mo": { symbols: ["AAPL"], range: "1mo", indicators: ["rsi14", "sma20"] },
+      "us candle 6mo krw": { symbols: ["AAPL"], chart: "candle", currency: "KRW", indicators: FOUR },
+      "kr line 3mo usd": { symbols: ["005930"], range: "3mo", currency: "USD", indicators: ["sma200"] },
+    }))
+      hashes[name] = Object.fromEntries(
+        Object.entries(await make(input)).map(([file, text]) => [
+          file,
+          crypto.createHash("sha256").update(text).digest("hex"),
+        ]),
+      );
+    await expect(JSON.stringify(hashes, null, 1) + "\n").toMatchFileSnapshot(
+      `${DIR}/before-macd-hashes.json`,
+    );
+  });
+
+  it("the MACD charts of #402's third PR: a stored one is read as it is and drawn the same, byte for byte", async () => {
+    const make = await charts();
+    const files = await make({
+      symbols: ["AAPL"],
+      chart: "candle",
+      range: "1mo",
+      currency: "KRW",
+      indicators: ["rsi14", "macd"],
+    });
+    for (const file of ["chart.json", "table.json", "page.html", "download.svg"] as const)
+      await expect(files[file] + "\n", file).toMatchFileSnapshot(`${DIR}/macd-402-us-krw-${file}`);
+    expect(FinanceChartSpec.safeParse(JSON.parse(files["chart.json"])).success).toBe(true);
   });
 
   it("the public histories keep their own rows and their 260-row limit (C3)", async () => {

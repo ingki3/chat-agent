@@ -185,9 +185,31 @@ describe("the chart above the finance table (#306)", () => {
       );
     expect(chartOf(JSON.stringify(pane([61.2])))).toBeUndefined();
     expect(chartOf(JSON.stringify(pane([null, 101])))).toBeUndefined();
+    // The MACD panel under it: read with its three values, and as much taller again.
+    const values = [0.5, -0.25];
+    const macd = {
+      kind: "macd",
+      label: "MACD(12, 26, 9)",
+      unit: "USD",
+      series: [
+        { name: "선", style: "solid", values },
+        { name: "신호선", style: "dash", values },
+        { name: "막대", style: "bar", values },
+      ],
+    };
+    const both = { ...pane([null, 61.2]), panes: [...pane([null, 61.2]).panes, macd] };
+    const two = chartOf(JSON.stringify(both))!;
+    expect(two.panes![1]).toEqual(macd);
+    for (const width of [360, 760])
+      expect(chartFrameHeight(two, width) - chartFrameHeight(spec, width)).toBeGreaterThanOrEqual(
+        Math.floor(((width - 32) * CHART_PANE_HEIGHT) / 760),
+      );
+    expect(
+      chartOf(JSON.stringify({ ...both, panes: [{ ...macd, series: macd.series.slice(1) }] })),
+    ).toBeUndefined();
     // A panel of a later build: the whole chart is a notice, never a chart without it.
     expect(
-      chartOf(JSON.stringify({ ...plain, panes: [{ kind: "macd", label: "MACD", series: [] }] })),
+      chartOf(JSON.stringify({ ...plain, panes: [{ kind: "later", label: "MACD", series: [] }] })),
     ).toBeUndefined();
   });
 });

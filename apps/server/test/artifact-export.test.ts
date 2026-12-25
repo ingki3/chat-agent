@@ -312,7 +312,7 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(await pdfText(ok(await r.render(job("html", html, "pdf"))))).toContain("drawnbyscript");
   });
 
-  it("#402 C18: the largest chart (one year of candles, two bases, four indicators): stored under the limit, PNG and PDF within the product's time and height", async () => {
+  it("#402 C18: the largest chart (one year of candles, two bases, five indicators): stored under the limit, PNG and PDF within the product's time and height", async () => {
     const now = Date.parse("2026-11-14T10:00:00+09:00");
     const svc = new FinanceService(
       fixtureFinanceWorker(() => now),
@@ -326,7 +326,7 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
           chart: "candle",
           range: "1y",
           currency,
-          indicators: ["sma20", "sma50", "sma200", "rsi14"],
+          indicators: ["sma20", "sma50", "sma200", "rsi14", "macd"],
         },
         (tool, input) =>
           svc.run(
@@ -343,6 +343,7 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
       for (const text of [stored, table]) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512 * 1024);
       expect(b.chart.spec.overlays).toHaveLength(3);
       expect(b.chart.spec.views![0]!.overlays).toHaveLength(3);
+      expect(b.chart.spec.panes).toHaveLength(2);
       return { b, stored };
     };
     const kr = await build("005930", "USD");
@@ -354,12 +355,17 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     // The test's own budget is wider (#207); the product's 20 s is what it is measured against.
     expect(Date.now() - t0).toBeLessThan(RENDER_LIMITS.timeoutMs);
     expect(pngSize(png).height).toBeLessThanOrEqual(6000);
-    // Taller than the same chart without the panel: the panel is in the picture.
+    // Taller than the same chart without the panels: both are in the picture.
     const plain = { ...b.chart.spec };
     delete plain.panes;
     const without = ok(await r.render(job("chart", JSON.stringify(plain), "png")));
-    expect(pngSize(png).height - pngSize(without).height).toBeGreaterThan(200);
-    expect(isPdf(ok(await r.render(job("chart", stored, "pdf"))))).toBe(true);
+    expect(pngSize(png).height - pngSize(without).height).toBeGreaterThan(400);
+    const t1 = Date.now();
+    const pdf = ok(await r.render(job("chart", stored, "pdf")));
+    expect(Date.now() - t1).toBeLessThan(RENDER_LIMITS.timeoutMs);
+    expect(isPdf(pdf)).toBe(true);
+    const text = await pdfText(pdf);
+    for (const name of ["RSI(14)", "MACD(12,26,9)", "신호선", "막대"]) expect(text).toContain(name);
   });
 
   it("an artifact asking for the app (127.0.0.1:<port>/api/…), private IPs, metadata or other hosts gets nothing", async () => {
