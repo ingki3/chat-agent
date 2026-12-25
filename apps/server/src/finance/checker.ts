@@ -3,11 +3,12 @@ import {
   FINANCE_NOTE_MAX_SOURCES,
   FX_DISPLAY_TIME_ZONE,
   FinanceMeta,
+  FinanceNotePart,
   FinanceSource,
   financeLabel,
+  financeSourceLines,
   isoLocal,
   type FinanceMissing,
-  type FinanceNotePart,
   type MessagePart,
 } from "@agentlee/shared";
 import { isInvestmentTool } from "../instructions/assemble.js";
@@ -44,7 +45,10 @@ export type FinanceEvidence = {
   used: boolean;
   /** An investment finance tool was called (#256: any but the exchange rate — a failed or refused call counts). */
   investment: boolean;
+  /** In the order the results ended — what the answer check reads. */
   sources: FinanceSource[];
+  /** The same sources in the order their tools were called (#400) — what the note shows. */
+  noteSources: FinanceSource[];
   values: FinanceValue[];
   /** Codes, tickers, names and other identifiers in the calls and results: not figures in the answer. */
   identifiers: string[];
@@ -114,13 +118,14 @@ function walkResult(x: unknown, values: FinanceValue[], ids: Set<string>, depth 
 }
 
 export function financeEvidence(parts: readonly MessagePart[]): FinanceEvidence {
-  const calls = new Map<string, string>();
+  /** The finance calls in the order they were made, each with the labels its result returned. */
+  const calls = new Map<string, string[]>();
   const ids = new Set<string>();
   // By the calls, never their results: a call that failed was still made (as for `used`).
   let investment = false;
   for (const p of parts)
     if (p.type === "tool_call" && sourceKindOf(p.name) === "finance") {
-      calls.set(p.id, p.name);
+      calls.set(p.id, []);
       if (isInvestmentTool(p.name)) investment = true;
       for (const v of Object.values(asObject(p.input) ?? {})) if (typeof v === "string") ids.add(v);
     }
@@ -128,7 +133,9 @@ export function financeEvidence(parts: readonly MessagePart[]): FinanceEvidence 
   const values: FinanceValue[] = [];
   let toolMetaMissing = false;
   for (const p of parts) {
-    if (p.type !== "tool_result" || !calls.has(p.callId) || p.isError) continue;
+    if (p.type !== "tool_result" || p.isError) continue;
+    const labels = calls.get(p.callId);
+    if (!labels) continue;
     const o = asObject(p.output);
     // An error answer carries no numbers.
     if (!o || typeof o.error === "string") continue;
@@ -140,8 +147,10 @@ export function financeEvidence(parts: readonly MessagePart[]): FinanceEvidence 
     }
     for (const s of o.sources) {
       const r = FinanceSource.safeParse(s);
-      if (r.success) sources.set(r.data.label, r.data);
-      else toolMetaMissing = true;
+      if (r.success) {
+        sources.set(r.data.label, r.data);
+        labels.push(r.data.label);
+      } else toolMetaMissing = true;
     }
     if (Array.isArray(o.warnings) && o.warnings.includes("finance_meta_missing")) toolMetaMissing = true;
   }
@@ -149,6 +158,7 @@ export function financeEvidence(parts: readonly MessagePart[]): FinanceEvidence 
     used: calls.size > 0,
     investment,
     sources: [...sources.values()],
+    noteSources: [...new Set([...calls.values()].flat())].map((label) => sources.get(label)!),
     values,
     identifiers: [...ids],
     toolMetaMissing,
@@ -512,6 +522,9 @@ export const answerText = (parts: readonly MessagePart[]): string =>
  * something). The figures it states are then checked against what *this* answer's finance tools returned. The
  * investment disclaimer only when it called an investment tool (#256); otherwise `""` — an empty string, not a
  * missing field: every web build already open reads it with the schema it has and shows no disclaimer.
+ * Its sources are all of them, in the order the tools were called, the same source of many dates as one line (#400):
+ * merged over the whole list first, then split into `sources` and `more`. Throws for a note its schema refuses (the
+ * run manager then keeps the answer without one).
  */
 export function financeNote(parts: readonly MessagePart[]): FinanceNotePart | undefined {
   const text = answerText(parts);
@@ -520,10 +533,13 @@ export function financeNote(parts: readonly MessagePart[]): FinanceNotePart | un
   if (!ev.used) return undefined;
   const missing = checkAnswer(text, ev);
   if (ev.toolMetaMissing) missing.push("tool_meta");
-  return {
+  const lines = financeSourceLines(ev.noteSources);
+  const more = lines.slice(FINANCE_NOTE_MAX_SOURCES);
+  return FinanceNotePart.parse({
     type: "finance_note",
-    sources: ev.sources.slice(0, FINANCE_NOTE_MAX_SOURCES),
+    sources: lines.slice(0, FINANCE_NOTE_MAX_SOURCES),
+    ...(more.length ? { more } : {}),
     missing,
     disclaimer: ev.investment ? FINANCE_DISCLAIMER : "",
-  };
+  });
 }

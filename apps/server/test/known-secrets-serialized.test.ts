@@ -457,6 +457,63 @@ describe("hand-serialized JSON columns, held to their structure (C1, C6, P1-1)",
   });
 });
 
+describe("a finance note's later lines (`more`, #400): a value registered after the answer was stored", () => {
+  it("only its characters are masked, in the stored message and the stored update — every line stays", async () => {
+    const [NAME, LABEL] = ["SYN400name", "SYN400label"];
+    /** Fourteen lines (two days of seven providers): the thirteenth and fourteenth are in `more`. */
+    const sources = ["가", "나", "다", "라", "마", "바", `사 ${NAME}`].flatMap((source) =>
+      ["2026-12-18", "2026-12-17"].map((day) => ({
+        source,
+        asOf: `${day}T16:00:00-05:00`,
+        timeZone: "America/New_York",
+        delayed: false,
+        kind: "close",
+        label: `${source} · ${day} 16:00 ET 종가`,
+      })),
+    );
+    sources[13]!.label += ` ${LABEL} 끝`;
+    const { app, db, send, waitRun } = await runApp(
+      () => [{ tool: "us_quote", ms: 0, input: {}, output: { sources } }, { text: "3달러예요." }],
+      { rescrub: { delayMs: 0 } },
+    );
+    const { run } = await send("go");
+    expect((await waitRun(run.id)).status).toBe("done");
+    /** The note as the message holds it, and as its update event does. */
+    const stored = () => {
+      const message = app.conversations!.messageById(run.assistantMessageId)!.parts as MessagePart[];
+      const events = db.$client.prepare("select data from run_events where run_id = ?").all(run.id) as {
+        data: string;
+      }[];
+      return {
+        raw: [JSON.stringify(message), ...events.map((e) => e.data)],
+        notes: [
+          ...message,
+          ...events
+            .map((e) => JSON.parse(e.data) as StreamEvent)
+            .flatMap((e) => (e.type === "part_update" ? [e.part] : [])),
+        ].filter((p) => p.type === "finance_note"),
+      };
+    };
+    const before = stored().notes;
+    expect(before.map((n) => [n.sources, n.more])).toEqual(
+      Array(2).fill([sources.slice(0, 12), sources.slice(12)]),
+    );
+
+    register(NAME, LABEL);
+    await app.storedRescrub!.idle();
+    const after = stored();
+    for (const text of after.raw) expect(holds(text)).toBe(false);
+    const masked = (text: string) =>
+      text.replaceAll(NAME, KNOWN_PLACEHOLDER).replaceAll(LABEL, KNOWN_PLACEHOLDER);
+    expect(after.notes).toEqual(
+      before.map((n) => ({
+        ...n,
+        more: n.more!.map((s) => ({ ...s, source: masked(s.source), label: masked(s.label) })),
+      })),
+    );
+  });
+});
+
 describe("ids and structure fields stay byte for byte — only body text is masked (C1, C6, PR #346 r2)", () => {
   /** Registered inside ids only: a value a string schema would take masked. */
   const ID = "SYNID297x";

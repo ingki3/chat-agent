@@ -48,7 +48,7 @@ export type DataSourceView = {
 
 /** One view per line: the same source three times or more is one (#400) — stored notes too, as they are drawn. */
 export function dataSourceViews(finance: FinanceNotePart | undefined): DataSourceView[] {
-  return financeSourceLines(finance?.sources ?? []).map((s) => {
+  return financeSourceLines([...(finance?.sources ?? []), ...(finance?.more ?? [])]).map((s) => {
     const asOf = financeSourceAsOf(s);
     // Read from the text, so a line merged before it was stored is one too: only a merged line has a period.
     return {
