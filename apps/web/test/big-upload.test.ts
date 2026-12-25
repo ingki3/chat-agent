@@ -236,13 +236,17 @@ describe("the uploads of an account (#376)", () => {
     }
   });
 
-  it("breaks for longer than the server keeps an upload (an hour): failed, with the time's words", async () => {
+  it("a piece's breaks that never end: asked for past the hour (the server may have it), failed after two, with the time's words", async () => {
     const server = fakeServer();
     server.fail.piece = Array.from({ length: 10_000 }, () => () => new TypeError("Failed to fetch"));
     const { b } = uploads(server);
     b.add({ uploadId: "u1", file: audio(25), conversation: B, fromNewChat: false });
     await until(() => entry(b, "u1")?.waiting === true);
-    clock.t += BIG_TIMING.keepMs + 1;
+    clock.t += BIG_TIMING.keepMs * 2;
+    const asked = seqs(server, "u1").length;
+    await until(() => seqs(server, "u1").length > asked + 1 || entry(b, "u1")?.state === "failed");
+    expect(entry(b, "u1")).toMatchObject({ state: "sending", waiting: true });
+    clock.t += 1;
     await until(() => entry(b, "u1")?.state === "failed");
     expect(entry(b, "u1")?.error).toBe(BIG_EXPIRED_TEXT);
   });
@@ -1933,10 +1937,10 @@ describe("a refusal whose body is lost on the way — read by the real api.ts (#
     expect(t.asked).toHaveLength(2);
   });
 
-  it("lost every time: waiting, and over with the server's keep time", async () => {
+  it("lost every time: waiting, and over after two hours", async () => {
     const t = wired("pieces", [lost(429)]);
     await until(() => entry(t.b, "u1")?.waiting === true && t.asked.length > 2);
-    clock.t += BIG_TIMING.keepMs + 1;
+    clock.t += BIG_TIMING.keepMs * 2 + 1;
     await t.failed();
     expect(entry(t.b, "u1")?.error).toBe(BIG_EXPIRED_TEXT);
   });
@@ -2016,7 +2020,10 @@ describe("an answer and what happens on its way, as a table (#376 integration re
     return { b, win, asked, add, over };
   }
 
-  const ANSWERS: [string, number, Record<string, unknown>][] = [
+  const EXPIRED: [number, Record<string, unknown>] = [410, { error: "upload_expired" }];
+  /** What the answer is, and — another one — what the server says to the same request after the hour. */
+  type Answers = [string, number, Record<string, unknown>, ...([] | typeof EXPIRED)];
+  const ANSWERS: Answers[] = [
     ["410", 410, { error: "upload_expired" }],
     ["507", 507, { error: "upload_disk_full" }],
     ["429 three at a time", 429, { error: "too_many_uploads" }],
@@ -2025,8 +2032,13 @@ describe("an answer and what happens on its way, as a table (#376 integration re
     ["404 another server", 404, { error: "upload_not_found", boot: "boot-2" }],
     ["409", 409, { error: "too_many_files" }],
     ["500", 500, { error: "upload_failed" }],
-    ["503 stopping, then stored", 503, { error: "shutting_down" }],
+    // It took nothing: gone after the hour (against the real server: apps/server/test/big-upload-page.test.ts).
+    ["503 stopping", 503, { error: "shutting_down" }, ...EXPIRED],
+    // Taken, only its answer lost: a finish's file is stored for good, a piece is kept an hour from when it was taken —
+    // not from the last answer the page has.
     ["success", 200, {}],
+    // The same request lost on its way there, or a piece taken over an hour ago.
+    ["success, gone after the hour", 200, {}, ...EXPIRED],
   ];
   const KINDS: Kind[] = ["files", "uploads", "pieces", "finish"];
   const WHENS: When[] = ["before the headers", "while the body is read"];
@@ -2043,14 +2055,18 @@ describe("an answer and what happens on its way, as a table (#376 integration re
           : BIG_EXPIRED_TEXT
         : errorText(new ApiError(status, body.error as string));
 
-  const outcome = (kind: Kind, status: number, body: Record<string, unknown>, when: When, what: What) => {
+  const outcome = (kind: Kind, [, status, body, ...later]: Answers, when: When, what: What) => {
     if (what === "✕" || what === "account closed") return { asked: 1, gone: true };
     // C5(a)·C6: these two are said by the status, which has come (the list never gets them from the server).
     const settled =
       kind !== "files" && when === "while the body is read" && (status === 410 || status === 507);
     if (settled) return { asked: 1, words: wordsOf(kind, status, body) };
-    // C5(a): not sent again after the hour — a finish once: its file may be stored (C3(d)).
-    if (what === "the hour over" && kind !== "finish") return { asked: 1, words: BIG_EXPIRED_TEXT };
+    if (what === "the hour over") {
+      // C5(a): before the start is taken, not sent again after the hour.
+      if (kind === "files" || kind === "uploads") return { asked: 1, words: BIG_EXPIRED_TEXT };
+      // C3(b)(d): after it, the server says whether it has the piece or the file.
+      if (later.length) return { asked: 2, words: BIG_EXPIRED_TEXT };
+    }
     // C3: a break — the same request again, answered as it was.
     return { asked: 2, words: wordsOf(kind, status, body) };
   };
@@ -2059,8 +2075,14 @@ describe("an answer and what happens on its way, as a table (#376 integration re
     WHENS.flatMap((when) => EVENTS.map((what) => [kind, when, what] as const)),
   );
   it.each(cells)("%s, %s: %s — every answer", async (kind, when, what) => {
-    for (const [name, status, body] of ANSWERS) {
-      const answer = () => json(status, status === 200 ? DONE[kind] : body);
+    for (const row of ANSWERS) {
+      const [name, status, body, ...later] = row;
+      const again = () =>
+        what === "the hour over" && later.length
+          ? json(...later)
+          : status === 200 || status === 503
+            ? json(200, DONE[kind])
+            : json(status, body);
       const event = (lose: (e: Error) => void) => {
         if (what === "offline") t.win.dispatchEvent(new Event("offline"));
         else if (what === "✕") t.b.cancel("u1");
@@ -2097,16 +2119,11 @@ describe("an answer and what happens on its way, as a table (#376 integration re
         );
       };
       const t = page(
-        (k, n, signal) =>
-          k !== kind
-            ? undefined
-            : n === 1
-              ? first(signal)
-              : Promise.resolve(status === 503 ? json(200, DONE[kind]) : answer()),
+        (k, n, signal) => (k !== kind ? undefined : n === 1 ? first(signal) : Promise.resolve(again())),
         what === "deadline" ? { callMs: 40, pieceMs: 40 } : {},
       );
       t.add();
-      const want = outcome(kind, status, body, when, what);
+      const want = outcome(kind, row, when, what);
       if ("gone" in want) {
         await until(() => t.asked[kind] === 1 && t.b.list().length === 0);
         await new Promise((r) => setTimeout(r, 10));
@@ -2143,7 +2160,7 @@ describe("an answer and what happens on its way, as a table (#376 integration re
       });
       t.add();
       await until(() => entry(t.b, "u1")?.state === "failed" || t.asked[kind] > 2);
-      clock.t += BIG_TIMING.keepMs + 1;
+      clock.t += BIG_TIMING.keepMs * 2 + 1;
       await t.over();
       expect([entry(t.b, "u1")?.error, t.asked[kind]]).toEqual([wordsOf(kind, status, body), 1]);
     },
@@ -2176,28 +2193,71 @@ describe("an answer and what happens on its way, as a table (#376 integration re
     ]);
   });
 
-  it.each(KINDS)("online again after the hour (%s): not sent again — but a finish, once", async (kind) => {
+  it.each(KINDS)(
+    "online again after the hour (%s): asked again only once the start was taken",
+    async (kind) => {
+      const t = page(
+        (k, n) => (k === kind && n === 1 ? Promise.reject(new TypeError("Failed to fetch")) : undefined),
+        { retryMs: 60_000 },
+      );
+      t.add();
+      await until(() => entry(t.b, "u1")?.waiting === true);
+      clock.t += BIG_TIMING.keepMs + 1;
+      t.win.dispatchEvent(new Event("online"));
+      await t.over();
+      expect([entry(t.b, "u1")?.error, t.asked[kind]]).toEqual(
+        kind === "pieces" || kind === "finish" ? [undefined, 2] : [BIG_EXPIRED_TEXT, 1],
+      );
+    },
+  );
+
+  // Asleep for longer than the server can keep a piece: only a stored file is still there.
+  it.each(["pieces", "finish"] as const)(
+    "online again after two hours (%s): a finish only, once",
+    async (kind) => {
+      const t = page(
+        (k, n) => (k === kind && n === 1 ? Promise.reject(new TypeError("Failed to fetch")) : undefined),
+        { retryMs: 60_000 },
+      );
+      t.add();
+      await until(() => entry(t.b, "u1")?.waiting === true);
+      clock.t += BIG_TIMING.keepMs * 2 + 1;
+      t.win.dispatchEvent(new Event("online"));
+      await t.over();
+      expect([entry(t.b, "u1")?.error, t.asked[kind]]).toEqual(
+        kind === "finish" ? [undefined, 2] : [BIG_EXPIRED_TEXT, 1],
+      );
+    },
+  );
+
+  it.each(KINDS)("✕ during a request (%s): the next file starts at once, not after the 5 s", async (kind) => {
+    let held = false;
     const t = page(
-      (k, n) => (k === kind && n === 1 ? Promise.reject(new TypeError("Failed to fetch")) : undefined),
-      { retryMs: 60_000 },
+      (k, _n, signal: AbortSignal | undefined) => {
+        // (A list read without a signal is the look at the places as a file is picked, not `u1`'s own.)
+        if (k !== kind || held || !signal) return undefined;
+        held = true;
+        return new Promise((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason as Error), { once: true }),
+        );
+      },
+      { retryMs: 60_000 }, // far over the test's time: a wait would show
     );
-    t.add();
-    await until(() => entry(t.b, "u1")?.waiting === true);
-    clock.t += BIG_TIMING.keepMs + 1;
-    t.win.dispatchEvent(new Event("online"));
-    await t.over();
-    expect([entry(t.b, "u1")?.error, t.asked[kind]]).toEqual(
-      kind === "finish" ? [undefined, 2] : [BIG_EXPIRED_TEXT, 1],
-    );
+    t.add("u1");
+    t.add("u2");
+    await until(() => held);
+    t.b.cancel("u1");
+    await until(() => entry(t.b, "u2")?.state === "done");
+    expect(entry(t.b, "u1")).toBeUndefined();
   });
 
-  it("a finish that breaks again after the hour: over", async () => {
+  it("a finish that breaks again after two hours: over", async () => {
     const t = page((k) => (k === "finish" ? Promise.reject(new TypeError("Failed to fetch")) : undefined), {
       retryMs: 20,
     });
     t.add();
     await until(() => t.asked.finish > 0 && entry(t.b, "u1")?.waiting === true);
-    clock.t += BIG_TIMING.keepMs + 1;
+    clock.t += BIG_TIMING.keepMs * 2 + 1;
     const asked = t.asked.finish;
     await t.over();
     expect([entry(t.b, "u1")?.error, t.asked.finish - asked]).toEqual([BIG_EXPIRED_TEXT, 1]);
