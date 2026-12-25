@@ -54,10 +54,13 @@ export async function extractAsAccount(
       fd = fs.openSync(job.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
       const st = fs.fstatSync(fd);
       if (!st.isFile() || st.nlink !== 1) return { ok: false, code: "extract_unavailable" };
-      if (!writeInputCopy(fd, input, file.bytes, file.sha256)) return { ok: false, code: "extract_changed" };
+      if (!(await writeInputCopy(fd, input, file.bytes, file.sha256)))
+        return { ok: false, code: "extract_changed" };
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
     }
+    // Stopped while the input was copied: the worker is not started (#382) — the answer a stopped worker gives.
+    if (job.signal.aborted) return { ok: false, code: "extract_limit" };
     const useOcr = OCR_KINDS.has(file.kind) && ocr().available;
     const limits = useOcr ? EXTRACT_LIMITS.ocr : EXTRACT_LIMITS.text;
     // No library path and no limit override travel with the job: under the account the worker takes its library

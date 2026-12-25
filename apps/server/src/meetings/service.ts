@@ -3565,8 +3565,10 @@ export class MeetingService {
       return this.failPiece(row, "meeting_decode_failed", {});
     }
     try {
-      if (!writeInputCopy(fd, input, row.bytes ?? -1, row.sha256 ?? ""))
-        return this.failPiece(row, "meeting_decode_failed", {});
+      const same = await writeInputCopy(fd, input, row.bytes ?? -1, row.sha256 ?? "");
+      // Stopped while the piece was copied (#382): its end is decided already — nothing decoded, no failure added.
+      if (!this.stillOn(meetingId, signal)) return;
+      if (!same) return this.failPiece(row, "meeting_decode_failed", {});
     } finally {
       fs.closeSync(fd);
     }
