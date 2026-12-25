@@ -764,6 +764,8 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
 
 ### 18.4 PNG·PDF 내보내기 (#51)
 방식과 근거는 `docs/decisions/isolation.md` "아티팩트 내보내기 (#51)"에 있다. 아티팩트 화면의 **PNG**(차트·SVG·HTML)·**PDF**(HTML·차트·표·마크다운·코드) 버튼, 주소는 `/a/<id>/v/<버전>/png`·`/pdf`(만든 사람만).
+- **파일 이름(#292):** 서버는 완성된 이름(정리하고 자르고 확장자를 붙인 것)과 영문 대체 이름, 부호로 적힌 이름을 등록된 비밀과 맞춰 본다(`attachment` — 아티팩트 내려받기 전부, 공개 링크, 24.3절의 파일). 하나라도 비밀이 들어 있으면 `artifact.<확장자>`로, 그 이름도 걸리면 이름 없이 보낸다. 파일은 언제나 그대로 받는다. 앱의 PNG·PDF는 서버가 준 이름으로 저장하고, 차트 PNG는 서버가 준 SVG 이름에서 확장자만 바꾼다(이름을 읽지 못하면 `artifact.<형식>`).
+  - 알려진 한계: 이름과 헤더의 고정 문구(`attachment; filename=` 등)가 이어져야만 비밀과 같아지는 경우와 고정 문구 자체가 등록된 경우는 보지 않는다. 화면에 그려진 차트를 브라우저가 바로 저장하는 이름(답변·공유 화면·마크다운 문서 안)은 화면에 보이는 제목으로 만들며 다시 맞춰 보지 않는다. 이미 받은 파일의 이름은 바뀌지 않는다.
 - **브라우저 설치:** 서버가 쓰는 것은 Playwright의 Chrome Headless Shell이다(새 패키지 없음). 저장소에서 한 번:
   ```bash
   pnpm exec playwright install --only-shell chromium
@@ -1133,7 +1135,7 @@ PRD FR-4.1·4.2·4.6. 방식과 근거는 `docs/decisions/isolation.md` "파일 
 - **런타임에게 첨부 알리기(#149)**: 사용자 메시지의 첨부(`file_ref`)는 이번 턴 입력과 대화 기록(새 세션의 `<earlier_conversation>`) 모두에서 글 뒤에 한 줄씩 `[첨부 파일: <이름> (file:<파일 id>)]`로 런타임에 간다 — 두 런타임 같은 꼴(`runtime/context.ts` `attachmentLines`). 이어 쓰는 세션은 새 세션 시작 맥락의 파일 목록을 받지 못하므로 이 줄이 없으면 "내용 요약해줘."가 앞 답을 요약했다. 이름은 데이터로만: 줄바꿈·제어·서식 문자는 공백, `[` `]` `<` `>`는 비슷한 전각 문자로 바꾸고, 120자에서 자르고, 알려진 비밀은 가린다. id는 서버 id 꼴일 때만 넣는다(파일 도구의 `fileId`). 답변이 만든 파일 칩(#49)은 첨부가 아니라 넣지 않는다. 맥락 토큰 추정(요약 판단)에도 들어간다 — 보낼 때(`begin`)는 아직 메시지가 없어 글만 세고, 실행이 진짜 입력으로 다시 판단한다. 공통 지침(`common@4`): 첨부가 있으면 대상을 말하지 않은 요청은 그 파일에 대한 것으로 보고 파일 도구로 먼저 읽는다. 시험: `context.test.ts`·`context-replay.test.ts`(두 런타임 녹화 재생, 이어 쓰는 세션 입력에 표시).
 
 ### 24.3 내려주기
-- `GET /api/files/:id/content` — 올린 사람만(관리자도 403, 로그인 전 401, 권한 행렬). 항상 `Content-Disposition: attachment`(ASCII 대체 이름 + RFC 5987 `filename*`, 아티팩트 내려받기와 같은 이름 정리), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'; …`, `Cache-Control: no-store`, `Cross-Origin-Resource-Policy: same-origin`. MIME은 서버가 판별한 형식의 것이다(브라우저가 보낸 값은 쓰지 않음).
+- `GET /api/files/:id/content` — 올린 사람만(관리자도 403, 로그인 전 401, 권한 행렬). 항상 `Content-Disposition: attachment`(ASCII 대체 이름 + RFC 5987 `filename*`, 아티팩트 내려받기와 같은 이름 정리와 비밀 검사 — `?inline=1`도 같다, 18.4절 #292), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'; …`, `Cache-Control: no-store`, `Cross-Origin-Resource-Policy: same-origin`. MIME은 서버가 판별한 형식의 것이다(브라우저가 보낸 값은 쓰지 않음).
 - `?inline=1`은 PNG·JPG만 화면에 보이게 한다. 그 밖은 붙여도 내려받기다. SVG·HTML·XML은 받는 형식이 아니고, 위장한 것도 판별이 대부분 거르지만, 거르지 못한 것이 있어도 인라인으로 나가지 않는다.
 - 저장소 파일이나 그 위의 사용자·대화 폴더가 링크로 바뀌었거나 크기가 행과 다르면 404(링크를 따라가지 않는다).
 

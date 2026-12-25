@@ -1348,6 +1348,16 @@ export const schedules = {
     read(ScheduleProposal, await ask("POST", `/api/schedule-proposals/${enc(id)}/dismiss`, {})),
 };
 
+/** The name the server gave a download (`filename*` of `Content-Disposition`); undefined when there is none to read. */
+export function servedName(res: Response): string | undefined {
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(res.headers.get("content-disposition") ?? "")?.[1];
+  try {
+    return star && decodeURIComponent(star);
+  } catch {
+    return undefined;
+  }
+}
+
 /** 참고문헌 내보내기 (#26): the list in one style, and a download (`.txt` / `.docx`) as a file the page saves. */
 export const references = {
   url: (id: string, style: ReferenceStyle, includeUnverified: boolean, format?: ReferenceFormat) =>
@@ -1382,14 +1392,7 @@ export const references = {
       if (res.status === 401) onUnauthenticated();
       throw new ApiError(res.status, errorField(json) ?? "unknown", json);
     }
-    const cd = res.headers.get("content-disposition") ?? "";
-    const star = /filename\*=UTF-8''([^;]+)/i.exec(cd)?.[1];
-    let name = `참고문헌.${format}`;
-    try {
-      if (star) name = decodeURIComponent(star);
-    } catch {
-      // keep the plain name
-    }
+    const name = servedName(res) ?? `참고문헌.${format}`;
     return { blob: await res.blob(), name };
   },
 };
