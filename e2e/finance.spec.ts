@@ -351,68 +351,66 @@ test("#400 C4 (b): web citations and a stored history in one answer — all of t
   await page.unrouteAll({ behavior: "wait" });
 });
 
-test(
-  "#400 C4 (g)·(h): each answer's box apart — opened while it is written, it stays open after",
-  { tag: "@slow" },
-  async ({ page }) => {
-    test.setTimeout(60_000);
-    await useAccount(page, MOM);
-    await page.goto("/");
-    await send(page, "/finance");
-    const answers = page.getByTestId("assistant");
-    const [first, second] = [answers.nth(0), answers.nth(1)];
-    await openSources(first);
-    await expect(first.getByTestId("source-data")).toHaveCount(2);
+test("#400 C4 (g)·(h): each answer's box apart — opened while it is written, it stays open after", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await useAccount(page, MOM);
+  await page.goto("/");
+  await send(page, "/finance");
+  const answers = page.getByTestId("assistant");
+  const [first, second] = [answers.nth(0), answers.nth(1)];
+  await openSources(first);
+  await expect(first.getByTestId("source-data")).toHaveCount(2);
 
-    // The next answer's stream stops right after its note: `done` waits, and so does the read that would settle it.
-    const stream = gate();
-    const run = gate();
-    let cut = false;
-    await page.route("**/api/runs/*/events*", async (route) => {
-      if (cut) {
-        await stream.passed;
-        return route.continue();
-      }
-      cut = true;
-      const body = await streamThrough(
-        route.request().url(),
-        await route.request().allHeaders(),
-        '"type":"finance_note"',
-      );
-      await route.fulfill({
-        status: 200,
-        headers: { "content-type": "text/event-stream", "cache-control": "no-store" },
-        body,
-      });
-    });
-    await page.route("**/api/conversations/*/active-run", async (route) => {
-      await run.passed;
-      await route.continue();
-    });
-    await page.getByLabel("메시지 입력").fill("/finance");
-    await page.getByRole("button", { name: "보내기" }).click();
-    await expect(second).toHaveAttribute("aria-busy", "true");
-    await foldedThenOpen(second);
-    await expect(second.getByTestId("source-data")).toHaveCount(2);
-    await expect(second).toHaveAttribute("aria-busy", "true");
-    await expect(first.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
-
-    // The stream first — `done` arrives while the answer is still the one followed — then the run's read.
-    stream.open();
-    await expect(second).toHaveAttribute("data-status", "complete", { timeout: 15_000 });
-    await expect(second).toHaveAttribute("aria-busy", "true");
-    run.open();
-    await settled(second);
-    for (const answer of [first, second]) {
-      await expect(answer.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
-      await expect(answer.getByTestId("source-data")).toHaveCount(2);
+  // The next answer's stream stops right after its note: `done` waits, and so does the read that would settle it.
+  const stream = gate();
+  const run = gate();
+  let cut = false;
+  await page.route("**/api/runs/*/events*", async (route) => {
+    if (cut) {
+      await stream.passed;
+      return route.continue();
     }
-    await page.unrouteAll({ behavior: "wait" });
+    cut = true;
+    const body = await streamThrough(
+      route.request().url(),
+      await route.request().allHeaders(),
+      '"type":"finance_note"',
+    );
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "text/event-stream", "cache-control": "no-store" },
+      body,
+    });
+  });
+  await page.route("**/api/conversations/*/active-run", async (route) => {
+    await run.passed;
+    await route.continue();
+  });
+  await page.getByLabel("메시지 입력").fill("/finance");
+  await page.getByRole("button", { name: "보내기" }).click();
+  await expect(second).toHaveAttribute("aria-busy", "true");
+  await foldedThenOpen(second);
+  await expect(second.getByTestId("source-data")).toHaveCount(2);
+  await expect(second).toHaveAttribute("aria-busy", "true");
+  await expect(first.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
 
-    await page.reload();
-    for (const answer of [first, second]) {
-      await expect(answer.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "false");
-      await expect(answer.getByTestId("source-data")).toHaveCount(0);
-    }
-  },
-);
+  // The stream first — `done` arrives while the answer is still the one followed — then the run's read.
+  stream.open();
+  await expect(second).toHaveAttribute("data-status", "complete", { timeout: 15_000 });
+  await expect(second).toHaveAttribute("aria-busy", "true");
+  run.open();
+  await settled(second);
+  for (const answer of [first, second]) {
+    await expect(answer.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
+    await expect(answer.getByTestId("source-data")).toHaveCount(2);
+  }
+  await page.unrouteAll({ behavior: "wait" });
+
+  await page.reload();
+  for (const answer of [first, second]) {
+    await expect(answer.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "false");
+    await expect(answer.getByTestId("source-data")).toHaveCount(0);
+  }
+});
