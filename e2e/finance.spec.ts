@@ -339,7 +339,8 @@ test("#400 C4 (b): web citations and a stored history in one answer — all of t
 }) => {
   await useAccount(page, MOM);
   await storedAs(page, (parts) =>
-    parts.some((p) => p.type === "citation_note") ? [...parts, HISTORY_NOTE] : parts,
+    // The server stores the finance note first, then the citation note.
+    parts.flatMap((p) => (p.type === "citation_note" ? [HISTORY_NOTE, p] : [p])),
   );
   await page.goto("/");
   await send(page, "/cite conflict");
@@ -359,11 +360,11 @@ test("#400 C4 (g)·(h): each answer's box apart — opened while it is written, 
   test.setTimeout(60_000);
   await useAccount(page, MOM);
   await page.goto("/");
-  await send(page, "/finance");
+  await send(page, "/finance history");
   const answers = page.getByTestId("assistant");
   const [first, second] = [answers.nth(0), answers.nth(1)];
-  await openSources(first);
-  await expect(first.getByTestId("source-data")).toHaveCount(2);
+  await foldedThenOpen(first);
+  expect(await rowTexts(first.getByTestId("source-data"))).toEqual([HISTORY_LINE]);
 
   // The next answer's stream stops right after its note: `done` waits, and so does the read that would settle it.
   const stream = gate();
@@ -404,13 +405,15 @@ test("#400 C4 (g)·(h): each answer's box apart — opened while it is written, 
   await expect(second).toHaveAttribute("aria-busy", "true");
   run.open();
   await settled(second);
-  for (const [answer, lines] of [
-    [first, 2],
-    [second, 1],
-  ] as const) {
+  for (const answer of [first, second]) {
     await expect(answer.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
-    await expect(answer.getByTestId("source-data")).toHaveCount(lines);
+    await expect(answer.getByTestId("source-data")).toHaveCount(1);
   }
+  // Folding one of two alike answers leaves the other open.
+  await first.getByTestId("citation-toggle").click();
+  await expect(first.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "false");
+  await expect(second.getByTestId("citation-toggle")).toHaveAttribute("aria-expanded", "true");
+  await expect(second.getByTestId("source-data")).toHaveCount(1);
   await page.unrouteAll({ behavior: "wait" });
 
   await page.reload();
