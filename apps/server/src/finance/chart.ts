@@ -15,7 +15,7 @@ import type { SkillResult } from "@agentlee/mcp-tools";
 import { z } from "zod";
 import { localDate } from "./calendar.js";
 import { round, val, type Stamp } from "./records.js";
-import { HISTORY_ROWS, macd, MACD_ROWS, rsi, sma, type FinanceCode } from "./providers.js";
+import { deviation, HISTORY_ROWS, macd, MACD_ROWS, rsi, sma, type FinanceCode } from "./providers.js";
 
 /**
  * Finance table and chart from one data set (#31, PRD FR-7.5·7.6, 수용 기준 4). `finance_chart` fetches the prices
@@ -416,6 +416,8 @@ type IndicatorLine = {
   /** The value of every day of `closes` (oldest first), null where there are too few before it. */
   values: (closes: number[]) => (number | null)[];
 };
+/** A band over the price: its upper, middle and lower value. */
+type BandLines = [IndicatorLine, IndicatorLine, IndicatorLine];
 /**
  * An indicator (#402 C21): adding one is one entry here — and a new way to draw when it needs one. `place`: over the
  * price (in the price's unit and basis) or in a panel under it. However many values a day it has (`lines`), it is one
@@ -429,7 +431,7 @@ type Indicator = {
   name: string;
   method: string;
 } & (
-  | { place: "price"; style: ChartOverlay["style"]; lines: [IndicatorLine] }
+  | { place: "price"; style: ChartOverlay["style"]; lines: [IndicatorLine] | BandLines }
   | { place: "rsi"; lines: [IndicatorLine] }
   /** `part`: what the panel calls the value beside its label. */
   | { place: "macd"; lines: (IndicatorLine & { part: string; style: MacdSeries["style"] })[] }
@@ -445,11 +447,32 @@ const movingAverage = (n: number, style: ChartOverlay["style"]): Indicator => ({
   style,
   lines: [{ key: `sma${n}`, label: `${n}일 이동평균`, values: daily((closes) => round(sma(closes, n))) }],
 });
+/** The 20-day average and `side` × 2 deviations of the same 20 closes. */
+const bollinger = (side: 1 | -1) =>
+  daily((closes) => {
+    const mean = sma(closes, 20);
+    return mean === null ? null : round(mean + side * 2 * deviation(closes, 20)!);
+  });
 /** One of MACD's three values: from the first close on when there are `MACD_ROWS`, else none (`us_technicals`' rule). */
 const macdOf = (of: keyof ReturnType<typeof macd>) => (closes: number[]) =>
   closes.length < MACD_ROWS ? closes.map(() => null) : macd(closes)[of].map((v) => round(v));
 /** In the order they are drawn, whatever order they are asked in. */
 const INDICATORS: readonly Indicator[] = [
+  // First, so the averages are drawn over it: its middle line is where the 20-day one is.
+  {
+    id: "bollinger",
+    label: "볼린저(20, 2σ)",
+    name: "볼린저",
+    method: "20일 단순 평균 ± 2 × 모표준편차, 소수점 아래 4자리",
+    place: "price",
+    style: "solid",
+    lines: [
+      { key: "bollingerUpper", label: "볼린저 위", values: bollinger(1) },
+      // The average itself, as `sma20` has it.
+      { key: "bollingerMiddle", label: "볼린저 가운데", values: daily((closes) => round(sma(closes, 20))) },
+      { key: "bollingerLower", label: "볼린저 아래", values: bollinger(-1) },
+    ],
+  },
   movingAverage(20, "solid"),
   movingAverage(50, "dash"),
   movingAverage(200, "dot"),
@@ -492,6 +515,25 @@ function dayIndicators(d: SymbolData, asked: readonly string[] = []): DayIndicat
     const values = x.lines.map((l) => l.values(closes).slice(earlier.length));
     return { ...x, byDate: new Map([...shown.keys()].map((k, i) => [k, values.map((v) => v[i]!)])) };
   });
+}
+
+/**
+ * What the model is told the chart has of the indicators asked for (#402): the ones drawn, in any basis — one with too
+ * few closes is not, its values are null and the chart's note says so. "" when none is. A call with neither the bands
+ * nor MACD keeps the words it has always had.
+ */
+export function indicatorsTold(asked: readonly string[], spec: FinanceChartSpec): string {
+  if (!asked.includes("bollinger") && !asked.includes("macd"))
+    return "moving averages over the price, RSI(14) under it";
+  const lines = [spec, ...(spec.views ?? [])].flatMap((v) => v.overlays ?? []);
+  const over = [
+    ...(lines.some((o) => !o.band) ? ["moving averages"] : []),
+    ...(lines.some((o) => o.band) ? ["Bollinger bands (20, 2σ)"] : []),
+  ].join(" and ");
+  const under = (spec.panes ?? []).map((p) => p.label).join(" and ");
+  return [over && `${over} over the price`, under && `${under} under ${over ? "it" : "the price"}`]
+    .filter(Boolean)
+    .join(", ");
 }
 
 export type BuiltArtifacts = {
@@ -556,11 +598,11 @@ function buildPrices(
       "수익률 달러 기준(%)",
       "환율 출처·기준 시각",
     );
-  // An indicator's column, and for one in the price's unit another in each basis it is converted to (#402): the same
+  // An indicator's columns, and for one in the price's unit another in each basis it is converted to (#402): the same
   // conversion as the day's close.
   const converted = (["KRW", "USD"] as const).filter((c) => fx && c !== one.currency);
-  const inBasis = (x: DayIndicator, c: Computed | undefined, b: string) =>
-    c && convert(valueOn(x, c.date), one.currency, b as Currency, c.fx?.close);
+  const inBasis = (x: DayIndicator, c: Computed | undefined, b: string, i: number) =>
+    c && convert(valueOn(x, c.date, i), one.currency, b as Currency, c.fx?.close);
   for (const x of indicators)
     for (const l of x.lines)
       columns.push(l.label, ...(x.place === "price" ? converted.map((b) => `${l.label}(${b})`) : []));
@@ -598,8 +640,10 @@ function buildPrices(
       );
     for (const x of indicators)
       cells.push(
-        ...x.lines.map((_, i) => valueOn(x, c.date, i)),
-        ...(x.place === "price" ? converted.map((b) => inBasis(x, c, b) ?? null) : []),
+        ...x.lines.flatMap((_, i) => [
+          valueOn(x, c.date, i),
+          ...(x.place === "price" ? converted.map((b) => inBasis(x, c, b, i) ?? null) : []),
+        ]),
       );
     cells.push(r.meta.source, whenOf(r.meta));
     rows.push(cells);
@@ -641,8 +685,13 @@ function buildPrices(
     const byDate = new Map(computed[0]!.rows.map((c) => [c.date, c]));
     const overlays = indicators.flatMap((x): ChartOverlay[] => {
       if (x.place !== "price") return [];
-      const values = labels.map((d) => inBasis(x, byDate.get(d), basis ?? one.currency) ?? null);
-      return values.some((v) => v !== null) ? [{ name: x.label, style: x.style, values }] : [];
+      const line = (i: number) =>
+        labels.map((d) => inBasis(x, byDate.get(d), basis ?? one.currency, i) ?? null);
+      const banded = x.lines.length === 3;
+      const values = line(banded ? 1 : 0);
+      if (values.every((v) => v === null)) return [];
+      const band = banded ? { band: { upper: line(0), lower: line(2) } } : {};
+      return [{ name: x.label, style: x.style, values, ...band }];
     });
     return overlays.length ? { overlays } : {};
   };

@@ -312,7 +312,7 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(await pdfText(ok(await r.render(job("html", html, "pdf"))))).toContain("drawnbyscript");
   });
 
-  it("#402 C18: the largest chart (one year of candles, two bases, five indicators): stored under the limit, PNG and PDF within the product's time and height", async () => {
+  it("#402 C18: the largest chart (one year of candles, two bases, six indicators): stored under the limit, PNG and PDF within the product's time and height", async () => {
     const now = Date.parse("2026-11-14T10:00:00+09:00");
     const svc = new FinanceService(
       fixtureFinanceWorker(() => now),
@@ -326,7 +326,7 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
           chart: "candle",
           range: "1y",
           currency,
-          indicators: ["sma20", "sma50", "sma200", "rsi14", "macd"],
+          indicators: ["bollinger", "sma20", "sma50", "sma200", "rsi14", "macd"],
         },
         (tool, input) =>
           svc.run(
@@ -341,8 +341,8 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
       const stored = encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec).content;
       const table = encodeBody("table", { table: b.table.data }).content;
       for (const text of [stored, table]) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512 * 1024);
-      expect(b.chart.spec.overlays).toHaveLength(3);
-      expect(b.chart.spec.views![0]!.overlays).toHaveLength(3);
+      for (const set of [b.chart.spec, b.chart.spec.views![0]!])
+        expect(set.overlays!.map((o) => !!o.band)).toEqual([true, false, false, false]);
       expect(b.chart.spec.panes).toHaveLength(2);
       return { b, stored };
     };
@@ -366,6 +366,8 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     expect(isPdf(pdf)).toBe(true);
     const text = await pdfText(pdf);
     for (const name of ["RSI(14)", "MACD(12,26,9)", "신호선", "막대"]) expect(text).toContain(name);
+    // The band's name: its button, its legend and the notes' line.
+    expect(text.split("볼린저(20,2σ)").length - 1).toBeGreaterThanOrEqual(3);
   });
 
   it("an artifact asking for the app (127.0.0.1:<port>/api/…), private IPs, metadata or other hosts gets nothing", async () => {
