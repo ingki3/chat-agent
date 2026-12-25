@@ -16,6 +16,7 @@ import {
 import { createTestDb, openDb, runMigrations } from "../src/db/client.js";
 import { SettingsStore } from "../src/db/settings-store.js";
 import { assertSafeId, ensureLayout, storagePaths } from "../src/storage/paths.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-st-"));
 const key = () => Buffer.alloc(KEY_LEN, 7);
@@ -233,6 +234,7 @@ describe("bootstrap", () => {
     s.db.$client.close();
     const prod = loadConfig({
       NODE_ENV: "production",
+      ...PRODUCTION_SETTINGS,
       DATA_DIR: path.join(dir, "data2"),
       MASTER_KEY_PATH: path.join(dir, "k2", "master.key"),
     });

@@ -409,7 +409,7 @@ describe("leak fixtures end to end", () => {
 
   it("never logs the temporary gate code or edge headers", async () => {
     const { app, log } = await start({ TEMP_GATE_CODE: SECRETS.gateCode });
-    const edge = { host: "chat.2prostream.com", "cf-connecting-ip": "203.0.113.9" };
+    const edge = { host: "chat.example.com", "cf-connecting-ip": "203.0.113.9" };
     for (const code of [SECRETS.gateCode, `${SECRETS.gateCode}x`])
       await app.inject({
         method: "POST",
@@ -844,7 +844,7 @@ describe("log file failures", () => {
 
 describe("Access service token (uptime check)", () => {
   it("reaches /api/health and nothing else", async () => {
-    const TEAM = "family.cloudflareaccess.com";
+    const TEAM = "example-team.cloudflareaccess.com";
     const AUD = "b".repeat(64);
     const kp = await generateKeyPair("RS256");
     const jwk: JWK = { ...(await exportJWK(kp.publicKey)), kid: "k1", alg: "RS256" };
@@ -864,7 +864,7 @@ describe("Access service token (uptime check)", () => {
       .setIssuedAt()
       .setExpirationTime("5m")
       .sign(kp.privateKey);
-    const h = { host: "chat.2prostream.com", "cf-access-jwt-assertion": token };
+    const h = { host: "chat.example.com", "cf-access-jwt-assertion": token };
     expect((await app.inject({ url: "/api/health", headers: h })).statusCode).toBe(200);
     expect((await app.inject({ url: "/api/health?x=1", headers: h })).statusCode).toBe(200);
     for (const url of ["/", "/api/auth/me", "/api/admin/errors", "/api/%68ealth/../conversations"])

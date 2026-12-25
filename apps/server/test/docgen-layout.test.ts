@@ -28,6 +28,7 @@ import {
   zipFiles,
 } from "./helpers/doc-parse.js";
 import { emOf, graphemesOf, overflows, tableColumns } from "./helpers/pptx-fit.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 // Documents are made for real (fonts, layout, zip) and re-read: generous under a busy machine.
 vi.setConfig({ testTimeout: 60_000 });
@@ -692,6 +693,7 @@ describe("only XML-safe text, and every XML part parsed after making", () => {
 
 describe("the in-process runner is never a production path (#49 review 1)", () => {
   const base = {
+    ...PRODUCTION_SETTINGS,
     DATA_DIR: "/tmp/agentlee-x/data",
     MASTER_KEY_PATH: "/tmp/agentlee-x/master.key",
     BACKUP_DIR: "/tmp/agentlee-bk",

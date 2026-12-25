@@ -71,7 +71,7 @@ describe("user management (admin)", () => {
       AdminUser.array()
         .parse(list.json().users)
         .map((u) => u.email),
-    ).toEqual(["ingki3@gmail.com", "mom@example.com"]);
+    ).toEqual(["admin@example.com", "mom@example.com"]);
 
     const first = await login("mom@example.com", temp);
     expect(first.json<AuthState>().user?.mustChangePassword).toBe(true);
@@ -121,7 +121,7 @@ describe("user management (admin)", () => {
     expect((await son.get("/api/admin/users")).statusCode).toBe(403);
     expect((await son.post("/api/admin/users", { name: "x", email: "x@example.com" })).statusCode).toBe(403);
     expect((await son.post(`/api/admin/users/${user.id}/reset-password`)).statusCode).toBe(403);
-    const adminId = app.users!.byEmail("ingki3@gmail.com")!.id;
+    const adminId = app.users!.byEmail("admin@example.com")!.id;
     expect((await son.post(`/api/admin/users/${adminId}/deactivate`)).statusCode).toBe(403);
     expect((await as("").get("/api/admin/users")).statusCode).toBe(401);
   });
@@ -140,7 +140,7 @@ describe("user management (admin)", () => {
     expect(seen).toEqual([{ userId: user.id, reason: "deactivated" }]);
     expect((await son.get("/api/auth/state")).json<AuthState>().user).toBeNull();
     expect((await login("son@example.com", temp)).statusCode).toBe(401);
-    const adminId = app.users!.byEmail("ingki3@gmail.com")!.id;
+    const adminId = app.users!.byEmail("admin@example.com")!.id;
     expect((await admin.post(`/api/admin/users/${adminId}/deactivate`)).statusCode).toBe(400);
     expect((await admin.post(`/api/admin/users/nope/deactivate`)).statusCode).toBe(404);
   });
@@ -162,7 +162,7 @@ describe("user management (admin)", () => {
     expect((await login("mom@example.com", "moms-own-password")).statusCode).toBe(401);
     const again = await login("mom@example.com", fresh);
     expect(again.json<AuthState>().user?.mustChangePassword).toBe(true);
-    const adminId = app.users!.byEmail("ingki3@gmail.com")!.id;
+    const adminId = app.users!.byEmail("admin@example.com")!.id;
     expect((await admin.post(`/api/admin/users/${adminId}/reset-password`)).statusCode).toBe(400);
     expect((await admin.post(`/api/admin/users/nope/reset-password`)).statusCode).toBe(404);
   });
@@ -200,7 +200,7 @@ describe("user management (admin)", () => {
       await ctx
         .as(momCookie)
         .post("/api/auth/password", { currentPassword: temp, newPassword: "moms-own-password" });
-      const dadId = ctx.app.users!.byEmail("ingki3@gmail.com")!.id;
+      const dadId = ctx.app.users!.byEmail("admin@example.com")!.id;
       return { ...ctx, mom: ctx.as(momCookie), momId: user.id, dadId };
     }
 

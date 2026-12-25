@@ -2,19 +2,22 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { safeFetch } from "../../apps/server/src/isolation/net.js";
 import {
   computeUptime,
   formatReport,
   INTERVAL_MS,
-  probeHealth,
+  main,
+  probeExternal,
+  probeLocal,
   readRecords,
   readTokenFile,
-  runCheck,
   type CheckRecord,
+  type ExternalRequest,
   type UptimeRecord,
 } from "../uptime.js";
 
@@ -205,73 +208,264 @@ async function serve(handler: http.RequestListener) {
 }
 const health = JSON.stringify({ status: "ok", service: "agent-lee", version: "0", uptimeSec: 1 });
 
+/** An answer from the test's own server: `safeFetch` itself, its address and only then its options changed. */
+const via =
+  (url: string, seen: string[] = []): ExternalRequest =>
+  (asked, o) => {
+    seen.push(asked);
+    return safeFetch(url, { ...o, allow: () => true });
+  };
+const HOST = "chat.app.invalid";
+const SECRET = "svc-secret-NEVER-LOGGED-1234";
+const TOKEN = { "CF-Access-Client-Id": "abc.access", "CF-Access-Client-Secret": SECRET };
+
+const dirs: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+function tmp(): string {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-uptime-")));
+  dirs.push(d);
+  return d;
+}
+/** A folder with a token file and, unless `env` is undefined, a `.env` of that text. */
+function setup(env: string | undefined) {
+  const dir = tmp();
+  const tokenFile = path.join(dir, "uptime-token");
+  fs.writeFileSync(tokenFile, `CF-Access-Client-Id: abc.access\nCF-Access-Client-Secret: ${SECRET}\n`, {
+    mode: 0o600,
+  });
+  const envFile = path.join(dir, ".env");
+  if (env !== undefined) fs.writeFileSync(envFile, env);
+  return { dir, tokenFile, envFile, file: path.join(dir, "uptime.jsonl") };
+}
+
 describe("health probe", () => {
   it("succeeds only on our 200 health response within the timeout", async () => {
-    expect(await probeHealth(await serve((_q, s) => s.end(health)))).toMatchObject({ ok: true, status: 200 });
+    expect(await probeLocal(await serve((_q, s) => s.end(health)))).toMatchObject({ ok: true, status: 200 });
     // An Access login page, a redirect, a 5xx and a hang are all failures.
-    const page = await probeHealth(await serve((_q, s) => s.end("<html>login</html>")));
+    const page = await probeLocal(await serve((_q, s) => s.end("<html>login</html>")));
     expect(page).toMatchObject({ ok: false, status: 200, error: "not_health" });
-    const redirect = await probeHealth(await serve((_q, s) => s.writeHead(302, { location: "/x" }).end()));
+    const redirect = await probeLocal(await serve((_q, s) => s.writeHead(302, { location: "/x" }).end()));
     expect(redirect).toMatchObject({ ok: false, status: 302 });
-    expect(await probeHealth(await serve((_q, s) => s.writeHead(502).end()))).toMatchObject({
+    expect(await probeLocal(await serve((_q, s) => s.writeHead(502).end()))).toMatchObject({
       ok: false,
       status: 502,
     });
-    const hang = await probeHealth(await serve(() => {}), {}, 100);
+    const hang = await probeLocal(await serve(() => {}), 100);
     expect(hang).toMatchObject({ ok: false, status: 0, error: "timeout" });
     const closed = await serve(() => {});
     servers.pop()!.close();
     await new Promise((r) => setTimeout(r, 20));
-    expect(await probeHealth(closed)).toMatchObject({ ok: false, status: 0, error: "refused" });
+    expect(await probeLocal(closed)).toMatchObject({ ok: false, status: 0, error: "refused" });
   });
 
-  it("sends the service token but never records it", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentlee-uptime-"));
-    const tokenFile = path.join(dir, "uptime-token");
-    const SECRET = "svc-secret-NEVER-LOGGED-1234";
-    fs.writeFileSync(tokenFile, `CF-Access-Client-Id: abc.access\nCF-Access-Client-Secret: ${SECRET}\n`, {
-      mode: 0o600,
+  it("judges the external answer the same way", async () => {
+    const ask = async (handler: http.RequestListener) =>
+      probeExternal(HOST, TOKEN, { request: via(await serve(handler)) });
+    expect(await ask((_q, s) => s.end(health))).toMatchObject({ ok: true, status: 200 });
+    expect(await ask((_q, s) => s.end("<html>login</html>"))).toMatchObject({
+      ok: false,
+      status: 200,
+      error: "not_health",
     });
-    let seen: string | undefined;
-    const external = await serve((q, s) => {
-      seen = String(q.headers["cf-access-client-secret"]);
-      s.end(health);
+    expect(await ask((_q, s) => s.writeHead(502).end())).toMatchObject({ ok: false, status: 502 });
+    const closed = await serve(() => {});
+    servers.pop()!.close();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await probeExternal(HOST, TOKEN, { request: via(closed) })).toMatchObject({
+      ok: false,
+      status: 0,
+      error: "refused",
     });
-    const local = await serve((_q, s) => s.end(health));
-    const rec = await runCheck({ local, external, token: readTokenFile(tokenFile) });
-    expect(seen).toBe(SECRET);
-    expect(rec.external).toMatchObject({ ok: true });
-    expect(JSON.stringify(rec)).not.toContain(SECRET);
+  });
 
-    // Through the CLI: output and the records file never contain it either.
-    const file = path.join(dir, "uptime.jsonl");
-    // Async: the test's own servers must keep answering while the CLI runs.
-    const cli = await new Promise<{ status: number; stdout: string; stderr: string }>((resolve) =>
-      execFile(
-        process.execPath,
-        [
-          path.join(root, "node_modules/tsx/dist/cli.mjs"),
-          path.join(root, "scripts/uptime.ts"),
-          "check",
-          "--file",
-          file,
-          "--token-file",
-          tokenFile,
-          "--local",
-          local,
-          "--external",
-          external,
-        ],
-        { encoding: "utf8" },
-        (err, stdout, stderr) => resolve({ status: err ? Number(err.code ?? 1) : 0, stdout, stderr }),
-      ),
+  it("never takes the service token to a redirect's address (#401 C6)", async () => {
+    let next = 0;
+    const other = await serve((_q, s) => (next++, s.end(health)));
+    const first = await serve((_q, s) => s.writeHead(302, { location: other }).end());
+    expect(await probeExternal(HOST, TOKEN, { request: via(first) })).toMatchObject({
+      ok: false,
+      status: 0,
+      error: "redirect",
+    });
+    expect(next).toBe(0);
+  });
+
+  it("never connects to an internal address, whatever the public name resolves to (#401 C6, S5)", async () => {
+    let asked = 0;
+    const url = new URL(await serve((_q, s) => (asked++, s.end(health))));
+    url.hostname = HOST;
+    const r = await probeExternal(HOST, TOKEN, {
+      request: (_url, o) => safeFetch(url.href, { ...o, resolve: async () => ["127.0.0.1"] }),
+    });
+    expect(r).toMatchObject({ ok: false, status: 0, error: "blocked" });
+    expect(asked).toBe(0);
+  });
+
+  it("limits the whole external request, also when the answer keeps dripping (#401 C6)", async () => {
+    const drip = await serve((_q, s) => {
+      const t = setInterval(() => s.write(" "), 20);
+      s.on("close", () => clearInterval(t));
+    });
+    const t0 = performance.now();
+    const r = await probeExternal(HOST, TOKEN, { request: via(drip), timeoutMs: 300 });
+    expect(r).toMatchObject({ ok: false, status: 0, error: "timeout" });
+    expect(performance.now() - t0).toBeLessThan(5_000);
+    for (const s of servers) s.closeAllConnections();
+  });
+});
+
+describe("uptime check (#401 C6)", () => {
+  it("asks PUBLIC_HOST of .env, the token to it alone, and never writes the token down", async () => {
+    const { tokenFile, envFile, file } = setup(`OTHER=1\nPUBLIC_HOST=${HOST}\n`);
+    const tokens: Record<string, unknown> = {};
+    const note = (who: string): http.RequestListener => {
+      return (q, s) => {
+        tokens[who] = q.headers["cf-access-client-secret"];
+        s.end(health);
+      };
+    };
+    const local = await serve(note("local"));
+    const asked: string[] = [];
+    const out = vi.spyOn(console, "log").mockImplementation(() => {});
+    const args = ["check", "--file", file, "--token-file", tokenFile, "--local", local];
+    const request = via(await serve(note("external")), asked);
+    vi.stubEnv("PUBLIC_HOST", "elsewhere.app.invalid"); // the shell's own: not used
+    try {
+      expect(await main(args, { envFile, request })).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(asked).toEqual([`https://${HOST}/api/health`]);
+    expect(tokens).toEqual({ local: undefined, external: SECRET });
+    expect(readRecords(file)).toMatchObject([{ local: { ok: true }, external: { ok: true } }]);
+    // A failure (here: dripping past the limit) is written down the same way.
+    const drip = await serve((_q, s) => {
+      const t = setInterval(() => s.write(" "), 20);
+      s.on("close", () => clearInterval(t));
+    });
+    expect(await main(args, { envFile, request: via(drip), timeoutMs: 300 })).toBe(0);
+    expect(readRecords(file)[1]).toMatchObject({ external: { ok: false, status: 0, error: "timeout" } });
+    expect(JSON.stringify(out.mock.calls) + fs.readFileSync(file, "utf8")).not.toMatch(
+      new RegExp(`${SECRET}|${HOST}`),
     );
-    expect(cli.status, cli.stderr).toBe(0);
-    expect(cli.stdout + cli.stderr + fs.readFileSync(file, "utf8")).not.toContain(SECRET);
-    expect(readRecords(file)).toHaveLength(1);
+    for (const s of servers) s.closeAllConnections();
+  });
 
+  it.each([
+    ["no .env", undefined, []],
+    ["not set", "OTHER=1\n", []],
+    ["empty", "PUBLIC_HOST=\n", []],
+    ["an example", "PUBLIC_HOST=chat.example.com\n", []],
+    ["a test domain", "PUBLIC_HOST=chat.app.test\n", []],
+    ["not a hostname", `PUBLIC_HOST=https://${HOST}\n`, []],
+    ["--external given", `PUBLIC_HOST=${HOST}\n`, ["--external", `https://${HOST}/api/health`]],
+    ["--external=… given", `PUBLIC_HOST=${HOST}\n`, [`--external=https://${HOST}/api/health`]],
+  ])("stops before any request or record: %s", async (_case, env, extra) => {
+    const { tokenFile, envFile, file } = setup(env);
+    let hits = 0;
+    const local = await serve((_q, s) => (hits++, s.end(health)));
+    const asked: string[] = [];
+    vi.stubEnv("PUBLIC_HOST", HOST); // only in the shell: still not set
+    const run = main(["check", "--file", file, "--token-file", tokenFile, "--local", local, ...extra], {
+      envFile,
+      request: via(local, asked),
+    });
+    await expect(run.finally(() => vi.unstubAllEnvs())).rejects.toThrow(
+      extra.length ? /^--external/ : /^PUBLIC_HOST/,
+    );
+    expect([hits, asked, fs.existsSync(file)]).toEqual([0, [], false]);
+  });
+
+  it("the token file: mode 600 only, none is fine", () => {
+    const { dir, tokenFile } = setup(undefined);
+    expect(readTokenFile(tokenFile)).toEqual(TOKEN);
     fs.chmodSync(tokenFile, 0o644);
     expect(() => readTokenFile(tokenFile)).toThrow(/mode 600/);
     expect(readTokenFile(path.join(dir, "missing"))).toBeUndefined();
   });
+
+  /**
+   * The daemon as installed once: its plist's own command, run as launchd does, against a release layout
+   * (`current` → `releases/…`, `.env` → `shared/.env`). Nothing leaves this Mac: `localhost` is refused before a
+   * connection, and `fetch` (the local check, 127.0.0.1:3000 in the plist) is replaced in the process.
+   */
+  it("a daemon installed once follows a new release and the setting of the moment, and exits 2 without one", () => {
+    const { dir: home, tokenFile } = setup(undefined);
+    fs.mkdirSync(path.join(home, ".agentlee"), { mode: 0o700 });
+    fs.renameSync(tokenFile, path.join(home, ".agentlee", "uptime-token"));
+    const logs = path.join(home, "logs");
+    fs.mkdirSync(path.join(home, "shared"));
+    const env = (v: string) => fs.writeFileSync(path.join(home, "shared", ".env"), v, { mode: 0o600 });
+    const release = (name: string) => {
+      const dir = path.join(home, "releases", name);
+      for (const f of [
+        "package.json",
+        "scripts/uptime.ts",
+        "scripts/sse-probe.ts",
+        "apps/server/package.json",
+        "apps/server/src/public-host.ts",
+        "apps/server/src/isolation/net.ts",
+      ]) {
+        fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+        fs.copyFileSync(path.join(root, f), path.join(dir, f));
+      }
+      for (const d of ["node_modules", "apps/server/node_modules"])
+        fs.symlinkSync(path.join(root, d), path.join(dir, d));
+      fs.symlinkSync("../../shared/.env", path.join(dir, ".env"));
+      fs.rmSync(path.join(home, "current"), { force: true });
+      fs.symlinkSync(`releases/${name}`, path.join(home, "current"));
+      return dir;
+    };
+    release("r1");
+
+    const plist = execFileSync(
+      process.execPath,
+      [path.join(root, "scripts/launchd-helper.mjs"), "render", "uptime"],
+      {
+        env: {
+          AL_USER: "someone",
+          AL_HOME: home,
+          AL_NODE: process.execPath,
+          AL_LOGDIR: logs,
+          AL_APP: path.join(home, "current"),
+        },
+        encoding: "utf8",
+      },
+    );
+    const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
+    const [node, ...command] = [...args.matchAll(/<string>(.*?)<\/string>/g)].map((m) => m[1]!);
+    const noFetch = path.join(home, "no-fetch.mjs");
+    fs.writeFileSync(noFetch, `globalThis.fetch = async () => new Response("{}", { status: 503 });\n`);
+    const run = () =>
+      spawnSync(node!, command, {
+        cwd: path.join(home, "current"),
+        env: { HOME: home, PATH: "/usr/bin:/bin", NODE_OPTIONS: `--import=${noFetch}`, PUBLIC_HOST: HOST },
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+    const records = () => readRecords(path.join(logs, "uptime.jsonl"));
+    const blocked = { local: { status: 503 }, external: { ok: false, status: 0, error: "blocked" } };
+
+    env("PUBLIC_HOST=localhost\n");
+    const r1 = run();
+    expect(r1.status, r1.stderr).toBe(0);
+    expect(records()).toMatchObject([blocked]);
+
+    // A new release (its script says so) and the setting taken away: the same command sees both.
+    const r2Dir = release("r2");
+    const script = path.join(r2Dir, "scripts/uptime.ts");
+    fs.writeFileSync(script, fs.readFileSync(script, "utf8").replace("`uptime: ", "`uptime r2: "));
+    const r2 = run();
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(records()).toMatchObject([blocked, blocked]);
+    env("PUBLIC_HOST=chat.example.com\n");
+    const refused = run();
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toMatch(/^uptime r2: PUBLIC_HOST /);
+    expect(records()).toHaveLength(2);
+    for (const r of [r1, r2, refused]) expect(r.stdout + r.stderr).not.toContain(SECRET);
+  }, 180_000);
 });

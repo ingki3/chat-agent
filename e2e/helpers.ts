@@ -2,8 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, type APIRequestContext, type Browser, type Locator, type Page } from "@playwright/test";
+import { PRODUCTION_SETTINGS } from "../apps/server/test/setup/production-settings.js";
 
-export const ADMIN = { email: "ingki3@gmail.com", password: "e2e-admin-password", name: "관리자" };
+export const ADMIN = {
+  email: PRODUCTION_SETTINGS.ADMIN_EMAIL,
+  password: "e2e-admin-password",
+  name: "관리자",
+};
 export const MOM = { email: "mom@example.com", password: "e2e-mom-password", name: "엄마" };
 export const SON = { email: "son@example.com", password: "e2e-son-password", name: "아들" };
 

@@ -20,10 +20,10 @@ import { CloudflareMock } from "./helpers/cloudflare-mock.js";
  * Cloudflare Access sync (#36, PRD FR-15.2–15.7, acceptance 13 automated part) against a loopback mock of the
  * Cloudflare API — never the real one. Synthetic token, ids and emails only.
  */
-const TEAM = "family.cloudflareaccess.com";
+const TEAM = "example-team.cloudflareaccess.com";
 const AUD = "a".repeat(64);
-const HOST = "chat.2prostream.com";
-const ADMIN = "ingki3@gmail.com";
+const HOST = "chat.example.com";
+const ADMIN = "admin@example.com";
 const NEW_ADMIN = "dad.new@example.com";
 const MOM = "mom@example.com";
 const SON = "son@example.com";

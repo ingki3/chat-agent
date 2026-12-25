@@ -6,6 +6,7 @@ import { SKILL_SECRET_NAMES } from "@agentlee/mcp-tools/skills";
 import { EXTERNAL_KEY_NAMES } from "./external-keys.js";
 import { isInside } from "./fs-safety.js";
 import { parseMetricsAddress, type MetricsAddress } from "./observability/tunnel.js";
+import { EXAMPLE_ADMIN_EMAIL, EXAMPLE_PUBLIC_HOST, HOST_SHAPE, isExampleDomain } from "./public-host.js";
 
 /** Repository root, resolved from apps/server/{src,dist}. `.env` and relative paths are anchored here. */
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -75,11 +76,14 @@ const ConfigSchema = z.object({
    * server never runs untrusted-input work outside the sandbox and its time and memory limits.
    */
   ISOLATION_IN_PROCESS_FOR_TESTS: z.enum(["0", "1"]).default("0"),
-  /** Public hostname served through Cloudflare Tunnel. Requests with this Host need a valid Access JWT. */
+  /**
+   * Public hostname served through Cloudflare Tunnel. Requests with this Host need a valid Access JWT. The default is
+   * an example: with NODE_ENV=production this and ADMIN_EMAIL must be set (`loadConfig`, #401).
+   */
   PUBLIC_HOST: z
     .string()
-    .regex(/^[a-z0-9.-]+$/, { message: "PUBLIC_HOST must be a lower-case hostname without port" })
-    .default("chat.2prostream.com"),
+    .regex(HOST_SHAPE, { message: "PUBLIC_HOST must be a lower-case hostname without port" })
+    .default(EXAMPLE_PUBLIC_HOST),
   /** Cloudflare Access team domain (`<team>.cloudflareaccess.com`) and application AUD tag. Set both or neither. */
   CF_ACCESS_TEAM_DOMAIN: optional(
     z.string().regex(/^[a-z0-9-]+\.cloudflareaccess\.com$/, {
@@ -90,7 +94,7 @@ const ConfigSchema = z.object({
     z.string().regex(/^[a-f0-9]{64}$/, { message: "CF_ACCESS_AUD must be the 64-character AUD tag" }),
   ),
   /** Admin account email, created on the first-run screen (PRD FR-1.1). */
-  ADMIN_EMAIL: z.email().default("ingki3@gmail.com"),
+  ADMIN_EMAIL: z.email().default(EXAMPLE_ADMIN_EMAIL),
   /**
    * Log file written by the service itself, size-rotated (#46). Unset = stdout (development). The LaunchDaemon
    * sets it to /Library/Logs/agentlee/server.log.
@@ -310,6 +314,18 @@ export function loadConfig(
     const keys = EXTERNAL_KEY_NAMES.filter((name) => !!source[name]);
     if (keys.length)
       throw new Error(`Invalid configuration — the e2e run takes no external keys; set: ${keys.join(", ")}`);
+  }
+  // A production server never runs on an example address or admin (#401): unset falls back to the example, so this
+  // catches both. By name only, never the value.
+  if (c.NODE_ENV === "production") {
+    const names = [
+      ...(isExampleDomain(c.PUBLIC_HOST) ? ["PUBLIC_HOST"] : []),
+      ...(isExampleDomain(c.ADMIN_EMAIL.slice(c.ADMIN_EMAIL.lastIndexOf("@") + 1)) ? ["ADMIN_EMAIL"] : []),
+    ];
+    if (names.length)
+      throw new Error(
+        `설정 오류 — 운영 모드에는 실제 값이 필요해요. .env에서 고칠 설정: ${names.join(", ")} (없거나 예시 값이에요. docs/ops.md §43.4)`,
+      );
   }
   const dataDir = path.resolve(baseDir, c.DATA_DIR);
   const masterKeyPath = path.resolve(baseDir, c.MASTER_KEY_PATH);

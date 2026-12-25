@@ -326,6 +326,22 @@ describe.skipIf(process.platform === "win32")("release.sh", () => {
     expect(fx.envState()).toBe(env0); // shared/.env never written
   }, 120_000);
 
+  it("stops before the switch when the new release refuses the configuration: the old server keeps serving (#401 C4)", async () => {
+    const fx = await fixture();
+    ok(fx.run("install"));
+    const v1 = fx.current();
+    fs.appendFileSync(fx.envFile, "PREFLIGHT_FAIL=1\n");
+    fx.commit({ "version.txt": "v2\n" }, "v2");
+    const r = fx.run("install");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/check failed: fixture/);
+    expect(r.stderr).toMatch(/configuration or master key check failed .* nothing switched/);
+    expect(r.stdout).not.toMatch(/pre-deploy backup|backup_id/);
+    expect(fx.current()).toBe(v1);
+    expect(fx.releases()).toEqual([v1]);
+    expect(await fx.served()).toBe("v1");
+  }, 120_000);
+
   it(
     "switches back to the previous release when the new one fails health or serves stale assets",
     { tags: ["slow"], timeout: 120_000 },

@@ -1250,21 +1250,21 @@ describe("round 26: writes, rescrub retry, headers, structured content", () => {
     expect(echo.headers["x-echo"]).toBeDefined();
     expect(String(echo.headers["x-echo"])).not.toContain(code);
     expect(String(echo.headers.location)).not.toContain(code);
-    const res = await app.inject({ url: `/c/view?key=${code}`, headers: { host: "chat.2prostream.com" } });
+    const res = await app.inject({ url: `/c/view?key=${code}`, headers: { host: "chat.example.com" } });
     expect(res.statusCode).toBe(302);
     expect(String(res.headers.location)).toMatch(/^\/gate\?next=/);
     expect(String(res.headers.location)).not.toContain(code);
     // The gate's own form never carries it on either.
     const page = await app.inject({
       url: `/gate?next=${encodeURIComponent(`/c/view?key=${code}`)}`,
-      headers: { host: "chat.2prostream.com" },
+      headers: { host: "chat.example.com" },
     });
     expect(page.body).not.toContain(code);
     // A cookie for a session created right now is sent as it is.
     const login = await app.inject({
       method: "POST",
       url: "/gate",
-      headers: { host: "chat.2prostream.com", "content-type": "application/x-www-form-urlencoded" },
+      headers: { host: "chat.example.com", "content-type": "application/x-www-form-urlencoded" },
       payload: new URLSearchParams({ code }).toString(),
     });
     expect(String(login.headers["set-cookie"])).toMatch(/\d+\.[A-Za-z0-9_-]{43}/);
@@ -1617,10 +1617,10 @@ describe("round 27", () => {
 describe("round 28", () => {
   it("a verified Cloudflare Access token is a known secret: pasted and echoed, it reaches no row, API, stream, replay or turn", async () => {
     const { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet } = await import("jose");
-    const TEAM = "family.cloudflareaccess.com";
+    const TEAM = "example-team.cloudflareaccess.com";
     const AUD = "b".repeat(64);
-    const HOST = "chat.2prostream.com";
-    const ADMIN = "ingki3@gmail.com";
+    const HOST = "chat.example.com";
+    const ADMIN = "admin@example.com";
     const PW = "correct horse battery";
     const kp = await generateKeyPair("RS256");
     const jwks = createLocalJWKSet({

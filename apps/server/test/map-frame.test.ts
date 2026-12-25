@@ -19,6 +19,7 @@ import {
   NAVER_MAP_KEY_PARAM,
   naverMapScript,
 } from "../src/map-frame.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 /**
  * 지도 프레임 (#362 C8, C4 (a)·(c)·(f) on the frame's side): the page the app's sandboxed iframe loads — its two
@@ -74,10 +75,13 @@ const bootOf = (html: string) => {
 describe("the frame's page (C8)", () => {
   it("production: two policies with exactly the decided Naver hosts, the headers, the key only in the page", async () => {
     const log = logCapture();
-    const app = await buildApp(loadConfig({ NODE_ENV: "production", NCP_MAPS_CLIENT_ID: SYNTHETIC_ID }), {
-      webDist: fakeWebDist(),
-      logStream: log.stream,
-    });
+    const app = await buildApp(
+      loadConfig({ NODE_ENV: "production", ...PRODUCTION_SETTINGS, NCP_MAPS_CLIENT_ID: SYNTHETIC_ID }),
+      {
+        webDist: fakeWebDist(),
+        logStream: log.stream,
+      },
+    );
     apps.push(app);
     const res = await app.inject({ method: "GET", url: MAP_FRAME_PATH });
     expect(res.statusCode).toBe(200);
@@ -148,7 +152,7 @@ describe("the frame's page (C8)", () => {
   });
 
   it("no key: the page has no map script — its boot says `unavailable` (C4 (a))", async () => {
-    const app = await buildApp(loadConfig({ NODE_ENV: "production" }), {
+    const app = await buildApp(loadConfig({ NODE_ENV: "production", ...PRODUCTION_SETTINGS }), {
       webDist: fakeWebDist(),
       logger: false,
     });

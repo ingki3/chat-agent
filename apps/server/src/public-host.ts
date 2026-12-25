@@ -1,0 +1,35 @@
+import fs from "node:fs";
+import dotenv from "dotenv";
+
+/**
+ * The rules of the public address (`PUBLIC_HOST`), one place for the config loader (config.ts) and the uptime check
+ * (scripts/uptime.ts) (#401): the example values the code falls back to, and what counts as an example.
+ */
+export const EXAMPLE_PUBLIC_HOST = "chat.example.com";
+export const EXAMPLE_ADMIN_EMAIL = "admin@example.com";
+
+/** A lower-case hostname without scheme or port. */
+export const HOST_SHAPE = /^[a-z0-9.-]+$/;
+
+/** A domain reserved for documentation (RFC 2606): example.com/.net/.org, `.example`, and anything below them. */
+export const isExampleDomain = (domain: string): boolean =>
+  /(^|\.)example(\.(com|net|org))?\.*$/i.test(domain);
+
+/**
+ * `PUBLIC_HOST` for the uptime check, from the `.env` file only — never the shell's environment, and no other name of
+ * the file is taken out. Throws, naming the setting and not its value, unless it is a real address: the check sends the
+ * Access service token there. `.test` is refused too (the server takes it: the e2e run is a production one).
+ */
+export function readPublicHost(envFile: string): string {
+  let host = "";
+  try {
+    host = dotenv.parse(fs.readFileSync(envFile)).PUBLIC_HOST ?? "";
+  } catch {
+    // no readable file: not set
+  }
+  if (!HOST_SHAPE.test(host) || isExampleDomain(host) || /(^|\.)test\.*$/.test(host))
+    throw new Error(
+      "PUBLIC_HOST 설정 오류 — .env에 실제 공개 주소가 있어야 측정해요 (지금은 없거나, 예시·시험용 주소이거나, 모양이 틀려요. docs/ops.md §9.3)",
+    );
+  return host;
+}

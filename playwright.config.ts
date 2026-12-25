@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { defineConfig, devices } from "@playwright/test";
 import { TEST_ENV, noExternalKeys } from "./apps/server/test/setup/no-external-keys.js";
+import { PRODUCTION_SETTINGS } from "./apps/server/test/setup/production-settings.js";
 
 // No external key reaches the e2e run (#312, S3): emptied as this config loads — the workers start without them — and
 // given empty to the server below (dotenv told not to override them), which refuses to start with one (`loadConfig`).
@@ -135,6 +136,8 @@ export default defineConfig({
     env: {
       ...TEST_ENV,
       NODE_ENV: "production",
+      // Production mode is refused without a public address and an admin email of its own (#401).
+      ...PRODUCTION_SETTINGS,
       PORT: String(PORT),
       DATA_DIR: "./.e2e/data",
       MASTER_KEY_PATH: "./.e2e/master.key",

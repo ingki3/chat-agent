@@ -8,6 +8,7 @@ import { SKILL_SECRET_NAMES } from "@agentlee/mcp-tools/skills";
 import { loadConfig, REPO_ROOT } from "../src/config.js";
 import { EXTERNAL_KEY_NAMES } from "../src/external-keys.js";
 import { NoExternalKeys, TEST_ENV, assertNoExternalKeys, keysIn } from "./setup/no-external-keys.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 /**
  * #312 (principle S3): even with external keys in the shell, a test process — and every process a test starts — gets
@@ -30,6 +31,7 @@ function tmp(): string {
 /** The e2e run's own settings (playwright.config.ts), its folders in `dir`. */
 const e2eRun = (dir: string) => ({
   NODE_ENV: "production",
+  ...PRODUCTION_SETTINGS,
   FAKE_RUNTIME: "1",
   FAKE_RUNTIME_IN_PRODUCTION: "e2e",
   DATA_DIR: path.join(dir, "data"),
