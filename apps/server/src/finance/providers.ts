@@ -1,9 +1,8 @@
 import { frameExternal, isoInstant, isSourceDate, isSourceTime } from "@agentlee/shared";
 import type { RawResponse, RawStep } from "../web/service.js";
 import {
-  closeInstant,
   FX_TIME_ZONE,
-  isTradingDay,
+  isClosedDay,
   latestTradingDay,
   localDate,
   previousTradingDay,
@@ -409,7 +408,7 @@ function previousClose(c: Chart, day: string | undefined): { value: number | nul
 function usClosedDay(t: number | undefined, now: number): string | undefined {
   if (t === undefined) return undefined;
   const day = localDate(t, SESSIONS.US.timeZone);
-  return isTradingDay("US", day) && closeInstant("US", day) <= now ? day : undefined;
+  return isClosedDay("US", day, now) ? day : undefined;
 }
 
 /**

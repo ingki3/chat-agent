@@ -180,7 +180,7 @@ describe("templates", () => {
     expect(common).toContain("시간에 따라 바뀌는 자료(시세·환율, 뉴스·최신 사실)에는 기준 시각(날짜");
     expect(common).toContain("다시 조회하거나 앞 답변의 출처 번호를 붙인다");
     const finance = defaultTemplates().finance;
-    expect(finance.version).toBe(10);
+    expect(finance.version).toBe(11);
     // #310·#324 (finance@8): on a weekend the latest trading day's value is its close only when a trade after the close
     // confirms it; "조회 기준" is the time asked; the last value of a chart is a close only when its label says so.
     expect(finance.body).toContain(
@@ -218,6 +218,12 @@ describe("templates", () => {
     expect(finance.body).toContain("주식·ETF의 기간·추세·흐름");
     expect(finance.body).toContain('"봉"·"캔들"이라는 말이 있으면 `candle`(한 종목)');
     expect(finance.body).toContain("가격 선·수익률 비교·봉 차트는 서버가 답변 안 표 위에 그린다");
+    // #369 (finance@11, C1): a row without an as-of is no close, whatever its `kind` — the tools say it too.
+    expect(finance.body).toContain("`asOf`가 없으면(`null`) `kind`가 `close`여도 종가라고 하지 않는다");
+    for (const name of ["kr_history", "us_history"])
+      expect(FINANCE_TOOLS.find((t) => t.name === name)!.description).toContain(
+        "A value whose asOf is null is not a confirmed close, even with kind close: do not call it one.",
+      );
     // #402 (finance@10, C10, C19, C20): the server draws the indicators, all asked in one call; one is added to the
     // chart of the answer just before only when there is exactly one; what cannot be drawn yet is said, never computed.
     for (const said of [
@@ -504,7 +510,7 @@ describe("assembly", () => {
           const r = assembleInstructions({ user, mode, tools, now: NOW });
           expect(r.versions).toEqual([
             "common@17",
-            ...(kind === "finance" ? ["finance@10"] : []),
+            ...(kind === "finance" ? ["finance@11"] : []),
             ...(user.youth ? ["youth@2"] : []),
             ...(mode === "research" ? ["research@4"] : []),
           ]);
@@ -948,7 +954,7 @@ describe("run manager assembles per run", () => {
   it("the finance section follows the run's tools", async () => {
     const { f, claude, reply } = await family({ tools: ["echo_time", FAKE_FINANCE_TOOL] });
     const { run } = await reply(f.users.owner.id);
-    expect(run.instructions).toBe("common@17,finance@10");
+    expect(run.instructions).toBe("common@17,finance@11");
     expect(claude.systemPrompts[0]).toContain(FINANCE_HEADING);
     const plain = await family({ tools: ["echo_time"] });
     expect((await plain.reply(plain.f.users.owner.id)).run.instructions).toBe("common@17");
