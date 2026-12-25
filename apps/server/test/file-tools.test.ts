@@ -3875,7 +3875,9 @@ describe("#186 review 1차: list numbers, the whole snippet, the earlier place",
         url: `/api/files/${fileId}/view?loc=${encodeURIComponent(JSON.stringify(loc))}${cite ? `&cite=${cite}` : ""}`,
         headers: { ...LOCAL, cookie },
       })
-    ).json() as { target: { status: string; start?: true } | null };
+    ).json() as {
+      target: { status: string; start?: true; seqs: number[]; range?: object; focus?: object } | null;
+    };
   /** A stored unit, by a piece of its text. */
   const unitWith = (db: { $client: import("better-sqlite3").Database }, fileId: string, has: string) =>
     db.$client
@@ -4235,4 +4237,128 @@ describe("#186 review 1차: list numbers, the whole snippet, the earlier place",
       "exact",
     );
   }, 30_000);
+
+  /**
+   * #334: a workbook extracted before Excel's `_xHHHH_` notation was read. `old` answers what the extractor of then
+   * did — the notation as it is written, i.e. the text of the same workbook with every one made literal.
+   */
+  const notation = () => {
+    const state = { old: true };
+    const dir = tmp();
+    const twins = new Map<string, { path: string; bytes: number }>();
+    const runner: ExtractRunner = async (job) => {
+      const twin = state.old && twins.get(job.file.sha256);
+      if (!twin) return IN_PROCESS(job);
+      const r = await IN_PROCESS({ ...job, path: twin.path, file: { ...job.file, bytes: twin.bytes } });
+      return r.ok ? { ...r, sha256: job.file.sha256 } : r;
+    };
+    const workbook = (rows: string[][]) => {
+      const body = xlsxOf([["표", rows]]);
+      const twin = xlsxOf([["표", rows.map((r) => r.map((c) => c.replaceAll("_x", "_x005F_x")))]]);
+      const file = path.join(dir, `${twins.size}.xlsx`);
+      fs.writeFileSync(file, twin);
+      twins.set(crypto.createHash("sha256").update(body).digest("hex"), { path: file, bytes: twin.length });
+      return body;
+    };
+    return { state, runner, workbook };
+  };
+  /** A row over the display cap: its file is extracted again at every start and new secret (`reextractCut`). */
+  const LONG_ROW = Array.from({ length: 7 }, () => "가".repeat(30_000));
+  const textOf = (db: { $client: import("better-sqlite3").Database }, fileId: string) =>
+    db.$client
+      .prepare("SELECT text FROM file_segments WHERE file_id = ? ORDER BY seq LIMIT 1")
+      .pluck()
+      .get(fileId);
+
+  it("#334: a start does not extract finished workbooks again for the new reading — only one with a cut unit, as ever", async () => {
+    const { state, runner, workbook } = notation();
+    const { app, db, f, upload } = await start(fake(), { extract: { runner } });
+    const c = app.conversations!.create(f.users.owner.id);
+    const plain = await upload(f.cookies.owner, c.id, "plain.xlsx", workbook([["서울_x000D_"]]));
+    const cut = await upload(f.cookies.owner, c.id, "cut.xlsx", workbook([["부산_x000D_"], LONG_ROW]));
+    await app.fileExtracts!.idle();
+    expect([textOf(db, plain.id), textOf(db, cut.id)]).toEqual(["서울_x000D_", "부산_x000D_"]);
+    state.old = false;
+    expect(app.fileExtracts!.resume()).toBe(1);
+    expect([plain, cut].map((x) => app.fileExtracts!.get(x.id)!.status)).toEqual(["ok", "pending"]);
+    await app.fileExtracts!.idle();
+    expect([textOf(db, plain.id), textOf(db, cut.id)]).toEqual(["서울_x000D_", "부산"]);
+    // A new upload of it is read the new way.
+    const again = await upload(f.cookies.owner, c.id, "again.xlsx", workbook([["서울_x000D_"]]));
+    await app.fileExtracts!.idle();
+    expect(textOf(db, again.id)).toBe("서울");
+  }, 30_000); // several extractions in a row
+
+  it("#334: an old workbook extracted again: a citation of an unchanged row still holds; of a changed or vanished row it does not", async () => {
+    const KEPT = "글이 그대로인 행의 문장입니다";
+    const CHANGED = "글이 바뀌는 행의 문장입니다";
+    const GONE = "_x0007__x0001__x0002_";
+    const CELL = "인용한 칸의_x000D_ 글이 바뀝니다";
+    const cites: FakeScript = (input) => {
+      const fileId = /^\/cite4 (\S+)$/.exec(input.text)?.[1];
+      const calls = [KEPT, CHANGED, GONE, CELL].map((snippet) => ({
+        call: "file_cite",
+        input: { fileId, snippet },
+      }));
+      return [...(fileId ? calls : []), { text: "첫째예요[1]. 둘째예요[2]. 셋째예요[3]. 넷째예요[4]." }];
+    };
+    const { state, runner, workbook } = notation();
+    const { app, db, f, upload, send } = await start(fake(cites), { extract: { runner } });
+    const c = app.conversations!.create(f.users.owner.id);
+    const file = await upload(
+      f.cookies.owner,
+      c.id,
+      "old.xlsx",
+      workbook([[KEPT, "값"], [CHANGED, "서울_x000D_\n종로"], [GONE], [CELL, "끝"], LONG_ROW]),
+    );
+    await app.fileExtracts!.idle();
+    const old = (await send(f.cookies.owner, c.id, `/cite4 ${file.id}`, undefined, [file.id])).note!
+      .citations;
+    expect(old.map((x) => [x.status, x.locator?.range])).toEqual([
+      ["verified", "A1"],
+      ["verified", "A2"],
+      ["verified", "A3"],
+      ["verified", "A4"],
+    ]);
+    // What the old answer's links open: the unit, and whether the passage and the cell in it are highlighted.
+    const links = () =>
+      Promise.all(
+        old.map(async (x) => {
+          const { target } = await viewAt(app, f.cookies.owner, file.id, x.locator!, x.citationId);
+          return [target!.status, target!.seqs, !!target!.range, !!target!.focus];
+        }),
+      );
+    expect(await links()).toEqual([0, 1, 2, 3].map((seq) => ["exact", [seq], true, true]));
+
+    // A secret registered now: a file with a cut unit is extracted again (not for this change — as before it).
+    state.old = false;
+    const late = `sk-ant-late${crypto.randomUUID().replaceAll("-", "")}`;
+    knownSecrets.add(late);
+    closers.push(() => knownSecrets.remove(late));
+    await app.fileExtracts!.settled(file.id, 10_000);
+    await app.fileExtracts!.idle();
+    expect(unitWith(db, file.id, "문장입니다").map((s) => s.text)).toEqual([
+      `${KEPT} | 값`,
+      `${CHANGED} | 서울\n종로`,
+    ]);
+    expect(
+      (await send(f.cookies.owner, c.id, "이어서")).note!.citations.map((x) => [x.status, x.locator?.range]),
+    ).toEqual([
+      ["verified", "A1"],
+      ["snippet_not_found", undefined],
+      ["snippet_not_found", undefined],
+      ["snippet_not_found", undefined],
+    ]);
+    // A changed row — another cell of it, or the cited one: the row only, no cell of it.
+    expect(await links()).toEqual([
+      ["exact", [0], true, true],
+      ["unit", [1], false, false],
+      ["not_found", [], false, false],
+      ["unit", [2], false, false],
+    ]);
+    // An older citation, stored without its unit's hash: nothing to hold it to — the row only, not carried.
+    db.$client.prepare("UPDATE citations SET unit_hash = NULL WHERE file_id = ?").run(file.id);
+    expect((await links())[0]).toEqual(["unit", [0], false, false]);
+    expect((await send(f.cookies.owner, c.id, "다시")).note!.citations[0]!.status).toBe("snippet_not_found");
+  }, 30_000); // several runs and extractions in a row
 });
