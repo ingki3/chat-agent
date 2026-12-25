@@ -1562,8 +1562,15 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
         `<!DOCTYPE svg [<!ATTLIST a ${Array.from({ length: size / 64 }, (_, i) => `xmlns:p${i} CDATA 'u' p${i}:y CDATA 'v'`).join(" ")}>]><svg xmlns="http://www.w3.org/2000/svg">${fill("<a/>", size / 2)}</svg>`,
     },
   };
+  // Markdown's takes about 20 s in CI (T6); the other kinds' a few.
+  const growth = {
+    markdown: { tags: ["slow"], timeout: 60_000 },
+    html: { timeout: 60_000 },
+    svg: { timeout: 60_000 },
+    text: { timeout: 60_000 },
+  };
   for (const kind of ["markdown", "html", "svg", "text"] as const)
-    it(`${kind}: every family grows in proportion to the size`, { timeout: 60_000 }, () => {
+    it(`${kind}: every family grows in proportion to the size`, growth[kind], () => {
       for (const [name, make] of Object.entries({ ...families, ...own[kind] }))
         expectLinear(
           make,

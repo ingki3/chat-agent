@@ -407,6 +407,12 @@ describe("the test configs (#377)", () => {
     const c15 = read("apps/server/test/places-c15.test.ts").match(/^ +options: .*$/gm) ?? [];
     expect(c15).toHaveLength(2);
     for (const line of c15) expect(line).toMatch(/options: \{ tags: \["slow"\], timeout: [\d_]+ \},$/);
+    // The reader's growth, one test a kind (#362): Markdown's is the slow one.
+    const growth = read("apps/server/test/public-links-location.test.ts");
+    expect(growth).toMatch(/^ {4}markdown: \{ tags: \["slow"\], timeout: [\d_]+ \},$/m);
+    expect(growth).toContain(
+      "it(`${kind}: every family grows in proportion to the size`, growth[kind], () => {",
+    );
     // Spelled out in pieces: Vitest reads that pragma anywhere in a test file, so the whole of it here would tag this
     // file `browser` too.
     expect(read("apps/server/test/artifact-export.test.ts").split("\n")[0]).toBe(
