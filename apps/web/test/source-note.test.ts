@@ -8,10 +8,11 @@ import {
   type CitationNotePart,
   type FinanceMeta,
   type FinanceNotePart,
+  type FinanceSource,
   type PublicPart,
 } from "@agentlee/shared";
 import { markedRanges, Parts } from "../src/chat/Parts.js";
-import { MissingToggle } from "../src/citations/CitationNote.js";
+import { MissingToggle, SourceNote } from "../src/citations/CitationNote.js";
 import { markEffect, marksReady, subscribeMarks } from "../src/citations/marks.js";
 import { markerNumbers } from "../src/citations/markdown.js";
 import { citationView } from "../src/citations/segments.js";
@@ -57,6 +58,9 @@ const citation: CitationNotePart = {
 };
 const render = (parts: PublicPart[]) => renderToStaticMarkup(createElement(Parts, { parts }));
 const count = (html: string, id: string) => html.split(`data-testid="${id}"`).length - 1;
+/** The box alone, unfolded (#400: the data rows are drawn only then; `Parts` always starts it folded). */
+const unfolded = (props: { finance: FinanceNotePart; citation?: CitationNotePart }) =>
+  renderToStaticMarkup(createElement(SourceNote, { ...props, defaultExpanded: true }));
 
 describe("the answer's source note (#185)", () => {
   it("finance sources: each name with its as-of time next to it (delayed said), and the disclaimer", () => {
@@ -70,8 +74,11 @@ describe("the answer's source note (#185)", () => {
     ]);
     const html = render([{ type: "text", text: "AAPL 349.8달러" }, finance()]);
     expect(count(html, "source-note")).toBe(1);
-    expect(count(html, "source-data")).toBe(2);
-    expect(html).toContain('data-testid="source-as-of">2026-11-13 10:12 KST 장중 (지연)<');
+    // Folded at first (#400), the rows behind the summary.
+    expect(count(html, "source-data")).toBe(0);
+    const open = unfolded({ finance: finance() });
+    expect(count(open, "source-data")).toBe(2);
+    expect(open).toContain('data-testid="source-as-of">2026-11-13 10:12 KST 장중 (지연)<');
     expect(html).toContain('data-testid="citation-summary">출처 2개<');
     expect(html).toContain(FINANCE_DISCLAIMER);
     expect(html).not.toContain('data-testid="finance-missing"');
@@ -98,16 +105,17 @@ describe("the answer's source note (#185)", () => {
     const html = render(parts);
     expect(count(html, "source-note")).toBe(1);
     expect(html).toContain('data-testid="citation-summary">출처 3개 · 모두 확인됨<');
-    // Folded: the verified citation is behind the summary, the time-sensitive data sources stay listed.
+    // Folded: the verified citation and the data sources are behind the summary (#400).
     expect(count(html, "citation-source")).toBe(0);
-    expect(count(html, "source-data")).toBe(2);
+    expect(count(html, "source-data")).toBe(0);
+    expect(count(unfolded({ finance: finance(), citation }), "source-data")).toBe(2);
     expect(html).toContain(FINANCE_DISCLAIMER);
   });
 
   it("an old finance note under an answer without tools (pre-#185 carry-over) still renders as stored", () => {
     const html = render([{ type: "text", text: "최대 2시간이에요." }, finance(["source", "as_of"])]);
     expect(count(html, "source-note")).toBe(1);
-    expect(html).toContain("Yahoo Finance");
+    expect(unfolded({ finance: finance(["source", "as_of"]) })).toContain("Yahoo Finance");
     expect(html).toContain(FINANCE_DISCLAIMER);
   });
 
@@ -115,15 +123,15 @@ describe("the answer's source note (#185)", () => {
     const fx: FinanceNotePart = { ...finance(["source", "as_of"]), disclaimer: "" };
     const alone = render([{ type: "text", text: "GPU 서버 한 달 비용 1,000달러는 약 146만 원이에요." }, fx]);
     expect(count(alone, "source-note")).toBe(1);
-    expect(count(alone, "source-data")).toBe(2);
-    expect(count(alone, "source-as-of")).toBe(2);
+    expect(count(unfolded({ finance: fx }), "source-data")).toBe(2);
+    expect(count(unfolded({ finance: fx }), "source-as-of")).toBe(2);
     expect(count(alone, "finance-missing")).toBe(1);
     expect(count(alone, "source-disclaimer")).toBe(0);
     expect(alone).not.toContain(FINANCE_DISCLAIMER);
     // A numbered citation in the same box changes nothing about it.
     const both = render([{ type: "text", text: TEXT }, fx, citation]);
     expect(count(both, "source-note")).toBe(1);
-    expect(count(both, "source-data")).toBe(2);
+    expect(count(unfolded({ finance: fx, citation }), "source-data")).toBe(2);
     expect(count(both, "source-disclaimer")).toBe(0);
     // No source, no warning and no disclaimer (a failed exchange-rate call, an answer without figures): no box.
     const none = render([
@@ -330,15 +338,12 @@ describe("#391 (Q4 (b)): the summary line shows or hides the marks — closed at
     };
     const html = render([{ type: "text", text }, note, finance(["source"])]);
     const at = (id: string) => html.indexOf(`data-testid="${id}"`);
-    const order = [
-      "citation-missing-warning",
-      "citation-unlinked",
-      "finance-missing",
-      "citation-summary",
-      "source-data",
-    ];
+    const order = ["citation-missing-warning", "citation-unlinked", "finance-missing", "citation-summary"];
     for (const id of order) expect(at(id), id).toBeGreaterThan(-1);
-    expect(order.map(at)).toEqual(order.map(at).sort((a, b) => a - b));
+    // The data list comes last — folded (#400), so found by its name, not by a row.
+    const places = [...order.map(at), html.indexOf('aria-label="데이터 출처·기준 시각"')];
+    expect(places.at(-1)).toBeGreaterThan(-1);
+    expect(places).toEqual([...places].sort((a, b) => a - b));
   });
 });
 
@@ -382,5 +387,199 @@ describe("older notes are counted, not marked (#202 review 4차)", () => {
     const html = render([{ type: "text", text: "가나다 라" }, base]);
     expect(html).toContain('<span data-testid="citation-missing-warning">⚠️ 출처 표시 없는 문단 1개</span>');
     expect(html).not.toContain("cite-missing-jump");
+  });
+});
+
+describe("#400: the same source merged into one line, the data list folded", () => {
+  const src = (over: Partial<FinanceMeta> & { asOf: string }): FinanceSource => {
+    const m: FinanceMeta = { ...yahoo, ...over };
+    return { ...m, label: financeLabel(m) };
+  };
+  const close = (d: string, over: Partial<FinanceMeta> = {}) =>
+    src({ asOf: `2026-12-${d}T16:00:00-05:00`, ...over });
+  const DAYS = ["18", "17", "16", "15", "14", "11", "10", "09", "08", "07", "04", "03"];
+  /** A note stored before this change: the newest twelve rows of a daily history. */
+  const TWELVE = DAYS.map((d) => close(d));
+  const MERGED = "2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)";
+  const note = (sources: FinanceSource[], over: Partial<FinanceNotePart> = {}): FinanceNotePart => ({
+    type: "finance_note",
+    sources,
+    missing: ["source", "as_of"],
+    disclaimer: FINANCE_DISCLAIMER,
+    ...over,
+  });
+  const web = (n: number, status: CitationNotePart["citations"][number]["status"] = "verified") => ({
+    ...citation.citations[0]!,
+    n,
+    status,
+  });
+  const cites = (...citations: CitationNotePart["citations"]): CitationNotePart => ({
+    ...citation,
+    citations,
+    markers: [],
+  });
+  const box = (finance: FinanceNotePart, citation?: CitationNotePart, defaultExpanded = false) =>
+    renderToStaticMarkup(createElement(SourceNote, { finance, citation, defaultExpanded }));
+  const both = (finance: FinanceNotePart, citation?: CitationNotePart) =>
+    [box(finance, citation), box(finance, citation, true)] as const;
+  const summary = (h: string) => /data-testid="citation-summary">([^<]*)</.exec(h)?.[1];
+  /** The data rows as read: "name · as-of". */
+  const rows = (h: string) =>
+    [
+      ...h.matchAll(
+        /class="cite-title">([^<]*)<\/span><span class="cite-meta" data-testid="source-as-of">([^<]*)</g,
+      ),
+    ].map((m) => `${m[1]} · ${m[2]}`);
+  const dataRows = (sources: FinanceSource[]) => rows(box(note(sources), undefined, true));
+  const toggle = (h: string) => /<button[^>]*data-testid="citation-toggle"[^>]*>/.exec(h)?.[0] ?? "";
+  const dataListId = (h: string) => /<ul id="([^"]+)" class="cite-sources source-data"/.exec(h)?.[1];
+
+  it("C4 (a)·C1·C5 (a): a stored history — folded: the warning, 출처 1개, no row; unfolded: the one line", () => {
+    const stored = note(TWELVE);
+    const before = structuredClone(stored);
+    const [folded, open] = both(stored);
+    for (const h of [folded, open]) {
+      expect(summary(h)).toBe("출처 1개");
+      expect(count(h, "finance-missing")).toBe(1);
+      expect(count(h, "source-disclaimer")).toBe(1);
+      // The button names the list it opens, which is there either way.
+      expect(dataListId(h)).toBeDefined();
+      expect(toggle(h)).toContain(`aria-controls="${dataListId(h)}"`);
+    }
+    expect(toggle(folded)).toContain('aria-expanded="false"');
+    expect(folded).toContain(">▸<");
+    expect(count(folded, "source-data")).toBe(0);
+    expect(folded).toMatch(/<ul [^>]*hidden=""/);
+    expect(toggle(open)).toContain('aria-expanded="true"');
+    expect(rows(open)).toEqual([`Yahoo Finance · ${MERGED}`]);
+    expect(open).not.toMatch(/<ul [^>]*hidden=""/);
+    expect(stored).toEqual(before);
+  });
+
+  it("C4 (b)·(d): with verified web citations everything folds; no finance warning when nothing is missing", () => {
+    const [folded, open] = both(note(TWELVE, { missing: [] }), cites(web(1), web(2)));
+    expect(summary(folded)).toBe("출처 3개 · 모두 확인됨");
+    expect(count(folded, "citation-source")).toBe(0);
+    expect(count(folded, "source-data")).toBe(0);
+    expect(count(open, "citation-source")).toBe(2);
+    expect(count(open, "source-data")).toBe(1);
+    expect(count(folded, "finance-missing")).toBe(0);
+    // Both drawn lists, the citations' first.
+    const ids = /aria-controls="([^"]*)"/.exec(toggle(folded))![1]!.split(" ");
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(dataListId(folded));
+    expect(folded).toContain(`<ol id="${ids[0]}"`);
+  });
+
+  it("C4 (c): an unverified citation stays in sight, the rest folds", () => {
+    const [folded, open] = both(note(TWELVE), cites(web(1), web(2, "snippet_not_found")));
+    expect(summary(folded)).toBe("출처 3개 · ⚠️ 확인 안 된 출처 1개");
+    expect(count(folded, "citation-source")).toBe(1);
+    expect(folded).toContain('data-status="snippet_not_found"');
+    expect(count(folded, "source-data")).toBe(0);
+    expect(count(open, "citation-source")).toBe(2);
+    expect(count(open, "source-data")).toBe(1);
+  });
+
+  it("C4 (i): every citation failed, with a data source — still a button, the failed row in sight", () => {
+    const [folded, open] = both(note(TWELVE), cites(web(1, "snippet_not_found")));
+    expect(summary(folded)).toBe("출처 2개 · ⚠️ 확인 안 된 출처 1개");
+    expect(toggle(folded)).toContain('aria-expanded="false"');
+    expect(count(folded, "citation-source")).toBe(1);
+    expect(count(folded, "source-data")).toBe(0);
+    expect(count(open, "citation-source")).toBe(1);
+    expect(count(open, "source-data")).toBe(1);
+  });
+
+  it("citations alone: as before — the button names their list only, all failed has no button", () => {
+    const alone = (c: CitationNotePart) => renderToStaticMarkup(createElement(SourceNote, { citation: c }));
+    const ok = alone(cites(web(1)));
+    expect(ok).toContain(`<ol id="${/aria-controls="([^"]*)"/.exec(toggle(ok))![1]}"`);
+    expect(ok).not.toContain("source-data");
+    expect(count(alone(cites(web(1, "snippet_not_found"))), "citation-toggle")).toBe(0);
+  });
+
+  it("C4 (f)·C5 (d): no source, the warning only — no summary row, no list, either way", () => {
+    const [folded, open] = both(note([], { missing: ["tool_meta"], disclaimer: "" }));
+    expect(folded).toBe(open);
+    expect(count(folded, "finance-missing")).toBe(1);
+    expect(count(folded, "citation-summary")).toBe(0);
+    expect(count(folded, "citation-toggle")).toBe(0);
+    expect(folded).not.toContain("cite-sources");
+  });
+
+  it("C4 (g): two answers' buttons name different lists", () => {
+    const h = renderToStaticMarkup(
+      createElement(
+        "div",
+        null,
+        createElement(SourceNote, { finance: note(TWELVE) }),
+        createElement(SourceNote, { finance: note(TWELVE) }),
+      ),
+    );
+    const ids = [...h.matchAll(/aria-controls="([^"]*)"/g)].map((m) => m[1]);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+  });
+
+  it("C5 (b)·(c): two sources stay two; an exchange rate stored before #324 keeps its label", () => {
+    expect(rows(box(finance(), undefined, true))).toEqual([
+      "Yahoo Finance · 2026-11-13 16:00 ET 종가",
+      "네이버 증권 · 2026-11-13 10:12 KST 장중 (지연)",
+    ]);
+    const old = { ...yahoo, asOf: "2026-11-13T16:59:00-05:00" };
+    expect(dataRows([{ ...old, label: "Yahoo Finance · 2026-11-13 16:59 ET 종가" }])).toEqual([
+      "Yahoo Finance · 2026-11-13 16:59 ET 종가",
+    ]);
+  });
+
+  const naver = (d: string) =>
+    src({ asOf: `2026-12-${d}T15:30:00+09:00`, source: "네이버 증권", timeZone: "Asia/Seoul" });
+
+  it("C2 (b)·(d)·(e): every stored label is in exactly one line", () => {
+    expect(dataRows([naver("18"), ...TWELVE.slice(0, 11)])).toEqual([
+      naver("18").label,
+      "Yahoo Finance · 2026-12-04 ~ 2026-12-18 16:00 ET 종가 (11개)",
+    ]);
+    expect(dataRows([close("18"), close("17")])).toEqual([close("18").label, close("17").label]);
+    expect(dataRows([naver("18"), naver("17"), naver("16")])).toEqual([
+      "네이버 증권 · 2026-12-16 ~ 2026-12-18 15:30 KST 종가 (3개)",
+    ]);
+  });
+
+  it("C3 (a)·(b): the latest day still trading, or only asked about, is a line of its own", () => {
+    const live = src({ asOf: "2026-12-18T10:12:00-05:00", kind: "intraday", delayed: true });
+    for (const latest of [live, src({ ...live, queried: true })])
+      expect(dataRows([latest, ...TWELVE.slice(1)])).toEqual([
+        latest.label,
+        "Yahoo Finance · 2026-12-03 ~ 2026-12-17 16:00 ET 종가 (11개)",
+      ]);
+  });
+
+  const rate = (d: string) => src({ asOf: `2026-12-${d}T17:00:00-05:00`, market: "FX" });
+
+  it("C3 (c): an exchange rate's closes end on the latest close's KST text, the live value apart", () => {
+    const live = src({ asOf: "2026-12-17T20:00:00-05:00", kind: "intraday", delayed: true, market: "FX" });
+    expect(dataRows([live, rate("17"), rate("16"), rate("15")])).toEqual([
+      "Yahoo Finance · 2026-12-18 10:00 KST 장중 (지연)",
+      "Yahoo Finance · 2026-12-15 ~ 2026-12-17 종가 (12-18 07:00 KST) (3개)",
+    ]);
+  });
+
+  it("C3 (d)·(e): another provider name, or an exchange rate next to a stock, is another line", () => {
+    const computed = close("18", { source: "Yahoo Finance (Agent Lee 계산)", kind: "computed" });
+    expect(dataRows([close("18"), computed])).toEqual([close("18").label, computed.label]);
+    // Only the key is under test: the server's own answer for (a)+(c) is the second PR's.
+    expect(dataRows([...TWELVE.slice(0, 3), rate("17"), rate("16"), rate("15")])).toEqual([
+      "Yahoo Finance · 2026-12-16 ~ 2026-12-18 16:00 ET 종가 (3개)",
+      "Yahoo Finance · 2026-12-15 ~ 2026-12-17 종가 (12-18 07:00 KST) (3개)",
+    ]);
+  });
+
+  it("C3 (f): a row without an as-of time is no source — the tool_meta warning, one merged line", () => {
+    const h = box(note(TWELVE.slice(0, 4), { missing: ["tool_meta"] }), undefined, true);
+    expect(h).toContain("⚠️ 일부 숫자는 출처·기준 시각을 확인하지 못했어요.");
+    expect(count(h, "finance-missing")).toBe(1);
+    expect(rows(h)).toEqual(["Yahoo Finance · 2026-12-15 ~ 2026-12-18 16:00 ET 종가 (4개)"]);
   });
 });

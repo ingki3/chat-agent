@@ -1,8 +1,8 @@
 import {
-  financeAsOfLabel,
+  financeSourceAsOf,
+  financeSourceLines,
   type CitationNotePart,
   type FinanceNotePart,
-  type FinanceSource,
   type MessagePart,
 } from "@agentlee/shared";
 
@@ -44,18 +44,13 @@ export type DataSourceView = {
   delayed: boolean;
 };
 
-/** The as-of part of a stored label (what the server wrote), or the same text made from the fields. */
-function asOfOf(s: FinanceSource): string {
-  const prefix = `${s.source} · `;
-  return s.label.startsWith(prefix) ? s.label.slice(prefix.length) : financeAsOfLabel(s);
-}
-
+/** One view per line: the same source three times or more is one (#400) — stored notes too, as they are drawn. */
 export function dataSourceViews(finance: FinanceNotePart | undefined): DataSourceView[] {
-  return (finance?.sources ?? []).map((s) => ({
+  return financeSourceLines(finance?.sources ?? []).map((s) => ({
     key: s.label,
     kind: "finance",
     name: s.source,
-    asOf: asOfOf(s),
+    asOf: financeSourceAsOf(s),
     delayed: s.delayed,
   }));
 }

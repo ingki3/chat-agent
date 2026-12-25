@@ -7,6 +7,7 @@ import {
   csrf,
   newConversation,
   newMember,
+  openSources,
   sendMessage as send,
   signIn,
   useAccount,
@@ -126,8 +127,9 @@ test('"AAPL, 005930 6개월 비교 차트": the chart in the answer, the table p
   await reply.getByTestId("finance-chart-table-toggle").click();
   await expect(reply.getByTestId("finance-chart")).toBeVisible();
 
-  // The source note (#185): each source with its as-of time next to it, the disclaimer.
+  // The source note (#185): each source with its as-of time next to it (folded, #400), the disclaimer.
   const note = reply.getByTestId("source-note");
+  await openSources(reply);
   // A source row whose as-of time (next to its name) reads `at` — the chart may list one source more than once.
   const row = (source: string, at: RegExp) =>
     note
