@@ -171,7 +171,11 @@ describe("P1-5 (RC3): a restart that cut a translation halts it, whatever the mi
     gateOn = true;
     await upload(t, m, [1, 2]);
     expect((await t.finish(m, 2)).statusCode).toBe(200);
-    await vi.waitFor(() => expect(gated).toBe(true));
+    await vi.waitFor(() => {
+      // The next batch goes on the next pass: driven here, no timer does (#382).
+      t.app.meetings!.wake();
+      expect(gated).toBe(true);
+    });
     await ended(t, id);
     expect(t.app.meetings!.get(id)!.status).toBe("done");
     expect(halted(t, id)).toBeNull();

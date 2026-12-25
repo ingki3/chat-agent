@@ -267,6 +267,8 @@ export class AudioTranscriber {
     const onShutdown = () => halt("audio_unavailable");
     const onCaller = () => halt("audio_cancelled");
     this.stop.signal.addEventListener("abort", onShutdown, { once: true });
+    // A call that comes after the shutdown's signal is stopped by it too (an abort already past fires no event).
+    if (this.stop.signal.aborted) onShutdown();
     o.signal?.addEventListener("abort", onCaller, { once: true });
     let fallbackOn: (() => boolean) | undefined;
     // The working folder: over its size or entry budget — or not measurable at all (a folder made unreadable) —
@@ -304,7 +306,9 @@ export class AudioTranscriber {
     };
     try {
       workdir = makeAudioWorkdir(this.opts.dataDir);
-      const input = this.copyInput(store, f, workdir);
+      const input = await this.copyInput(store, f, workdir);
+      // Stopped while the input was copied: ffmpeg is not started (#382).
+      ctx.check();
       return await this.transcribe(store, scope, messageId, f, req, ready.env, workdir, input, ctx);
     } catch (e) {
       // A step that failed because it was stopped answers with why it was stopped.
@@ -324,13 +328,13 @@ export class AudioTranscriber {
     }
   }
 
-  private copyInput(store: FileStore, f: FileRow, workdir: string): string {
+  private async copyInput(store: FileStore, f: FileRow, workdir: string): Promise<string> {
     const ext = f.kind === "mp4" ? "mp4" : f.kind;
     const dest = path.join(workFolders(workdir).in, `input.${ext}`);
     const fd = store.open(f);
     if (fd === undefined) throw new AudioError("audio_file_not_found");
     try {
-      if (!writeInputCopy(fd, dest, f.bytes, f.sha256)) throw new AudioError("audio_file_not_found");
+      if (!(await writeInputCopy(fd, dest, f.bytes, f.sha256))) throw new AudioError("audio_file_not_found");
     } finally {
       fs.closeSync(fd);
     }
