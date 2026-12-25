@@ -24,6 +24,8 @@ import { html, InsertionMode, Parser, type ParserOptions, type Token, type TreeA
 export type HtmlSink = {
   /** A URL attribute's value, its references read. */
   attribute: (value: string) => void;
+  /** Every attribute's value, its references read (#423); an HTML list of attributes the parser repeats, once. */
+  value?: (value: string) => void;
   /**
    * A text node, with the `href` of the `a` it is in. `cut` (an SVG text a meter stopped in, #362 review round 8): the
    * node goes on past `t` on the page — an address reaching its end is not known to end there.
@@ -433,6 +435,7 @@ function judge(attrs: Attr[]) {
  */
 function walk(root: Doc, sink: HtmlSink): number {
   let reached = 0;
+  const seen = new Set<Attr[]>();
   const pending: { node: Item | null; link: { href: string | undefined } | undefined }[] = [
     { node: root.first, link: undefined },
   ];
@@ -449,6 +452,10 @@ function walk(root: Doc, sink: HtmlSink): number {
     else if (node.kind === "element") {
       const j = judge(node.attrs);
       for (const v of j.urls) sink.attribute(v);
+      if (sink.value && !seen.has(node.attrs)) {
+        seen.add(node.attrs);
+        for (const a of node.attrs) sink.value(a.value);
+      }
       const isA = node.tagName === "a";
       if (isA) reached++;
       if (node.content) pending.push({ node: node.content.first, link: undefined });

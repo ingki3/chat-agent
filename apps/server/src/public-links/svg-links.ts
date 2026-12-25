@@ -85,6 +85,7 @@ export function readSvg(svg: string, sink: HtmlSink): boolean {
       ...added.map((d) => [d.name, d.value] as const),
     ]) {
       if (URL_ATTRIBUTES.has(name)) sink.attribute(value);
+      sink.value?.(value);
       if (name === "href") href = value;
     }
     const local = tag.name.slice(tag.name.indexOf(":") + 1);
