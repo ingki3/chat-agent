@@ -8,7 +8,6 @@ import {
   financeLabel,
   financeSourceLines,
   isoLocal,
-  shownPieces,
   type FinanceMissing,
   type MessagePart,
 } from "@agentlee/shared";
@@ -294,29 +293,42 @@ const NOT_FIGURES: RegExp[] = [
   new RegExp(String.raw`${NUM_START}0\d{5}${NUM_END}`, "g"),
 ];
 
+const ANY_MARKS = "[*_~`]*";
 /**
  * The indicators' names as the user settled them (#369 C4), and no other spelling or setting: a wider pattern would
- * take a real value for a name.
+ * take a real value for a name. Only unbroken, as written: a mark inside one (`RSI(1*4)`, `**20일** 이동평균`) breaks
+ * it, whatever the screen makes of the mark. What stands before a name is read through the marks around it — `1**20일
+ * 이동평균**` is 120일 — and a comma there is a list's (`RSI(14),20일 이동평균`), or after a digit the number's own.
  */
-const INDICATOR_NAMES =
-  // A comma before a name is a list's (`RSI(14),20일 이동평균`), after a digit the number's own (`1,020일`).
-  /\bRSI\(14\)|\bMACD\(12, ?26, ?9\)|볼린저(?: ?밴드)?\(20, ?2σ?\)|(?<![\d.$₩]|\d,)(?:20·50·200|20일·50일·200|20|50|200)일 ?이동평균/g;
+const INDICATOR_NAMES = new RegExp(
+  [
+    String.raw`(?=RSI|MACD)(?<![A-Za-z0-9]${ANY_MARKS})(?:RSI\(14\)|MACD\(12, ?26, ?9\))`,
+    String.raw`볼린저(?: ?밴드)?\(20, ?2σ?\)`,
+    String.raw`(?=[25])(?<!(?:[\d.$₩]|\d${ANY_MARKS},)${ANY_MARKS})(?:20·50·200|20일·50일·200|20|50|200)일 ?이동평균`,
+  ].join("|"),
+  "g",
+);
+
+/** What stands between two whole names joined by a "+"; and a sign before what follows, marks or not. */
+const JOINED = new RegExp(String.raw`^${ANY_MARKS}\+${ANY_MARKS}$`);
+const SIGNED = new RegExp(String.raw`[+-]${ANY_MARKS}$`);
 
 /**
- * The indicators' names in a sentence as it is written, in order: before anything is taken out of it (a ticker may be
- * spelled `RSI`). Emphasis in a name is dropped, but only what the screen drops: `RSI(1*4)` shows its `*` and is no name.
+ * The names' places in a sentence as written, in order: a ticker spelled `RSI` is still in it. `left` is the sentence
+ * with what is no figure blanked: a name whose first number went with a date (`11월 20일·50일·200일 이동평균`) is none.
  */
-function indicatorNames(text: string) {
-  const names = readMatches(text, INDICATOR_NAMES);
-  if (!names.some((n) => /[*_~`]/.test(text.slice(n.start, n.end)))) return names;
-  // The places of the marks shown as written. Parsed after a word, so as a line of a paragraph — alone it could read
-  // as a definition or a block, whose text is no piece.
-  const lead = "가 ";
-  const written: number[] = [];
-  for (const p of shownPieces(lead + text))
-    for (let i = p.start - lead.length; i < p.end - lead.length; i++)
-      if (/[*_~`]/.test(text[i] ?? "") && p.value.includes(text[i]!)) written.push(i);
-  return names.filter((n) => !written.some((i) => n.start <= i && i < n.end));
+function indicatorNames(text: string, left: string) {
+  const names: { start: number; end: number }[] = [];
+  let [at, isName] = [0, false]; // where the last match ended, and whether it was a name
+  for (const m of text.matchAll(INDICATOR_NAMES)) {
+    // A "+" right after a whole name joins the next one to it (`RSI(14)+20일 이동평균`); any other is the number's sign.
+    const before = text.slice(at, m.index);
+    const joined = isName && JOINED.test(before);
+    isName = !/^\d/.test(m[0]) || (left[m.index] !== " " && (joined || !SIGNED.test(before)));
+    at = m.index + m[0].length;
+    if (isName) names.push({ start: m.index - (joined ? 1 : 0), end: at });
+  }
+  return names;
 }
 
 /**
@@ -383,7 +395,7 @@ export function figuresOf(text: string, identifiers: readonly string[] = []): Fi
     ];
   });
   // Marked, not blanked: the other figures stay exactly as they are read without the names.
-  const names = parts.length ? indicatorNames(text) : [];
+  const names = parts.length ? indicatorNames(text, t) : [];
   let k = 0;
   // Korean compound amounts: 조 → 억 → 만 → (천) → units, each part a smaller unit, only spaces between.
   const out: Figure[] = [];
