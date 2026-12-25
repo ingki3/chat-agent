@@ -541,6 +541,20 @@ describe("automatic summary (#45, FR-3.6)", () => {
     expect(t.usage(r3.id).map((u) => u.purpose)).toEqual(["chat"]);
   });
 
+  it("the summary's one-off session is ephemeral (no record kept, #290); the reply's own session is not", async () => {
+    const t = await start({ window: WINDOW, context: OPTS });
+    t.connect("claude-code");
+    const c = await t.newConversation();
+    for (let i = 1; i <= 12 && !t.summaries(c).length; i++) await t.send(c, long(i));
+    expect(t.summaries(c)).toHaveLength(1);
+    // The last run: the summary's session, then the reply's.
+    expect(t.claude.contexts.slice(-2).map((x) => [x.model, x.ephemeral ?? false])).toEqual([
+      ["claude-haiku-5-5", true],
+      ["claude-opus-5-5", false],
+    ]);
+    expect(t.claude.contexts.filter((x) => x.ephemeral)).toHaveLength(1);
+  });
+
   it("a summary is replaced once the context reaches the ratio again (folding the old one in); an edit before it makes it stale", async () => {
     const t = await start({ window: WINDOW, context: OPTS });
     t.connect("claude-code");

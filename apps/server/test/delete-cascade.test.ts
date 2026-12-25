@@ -621,6 +621,51 @@ describe("deleting a conversation (#54)", () => {
     expect(b.app.purge!.pendingFor()).toBe(0);
   });
 
+  it("an ephemeral session (#290) keeps no record but our note: the reconciliation finds it by that and forgets it", async () => {
+    const dataDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-delete-"));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const db = openDb(path.join(dataDir, "agentlee.db"));
+    runMigrations(db);
+    cleanups.push(() => db.$client.close());
+    const a = await world({ dataDir, db });
+    const userId = a.f.users.owner.id;
+    await a.app.close();
+    // A one-off session as the adapter opens it — and the server died before its deletion job was written.
+    const dir = path.join(dataDir, "runtimes", "conn-1", userId);
+    const claude = new ClaudeAdapter({
+      connection: () => ({ id: "conn-1", dir, auth: { kind: "api_key", apiKey: "sk-ant-api03-TESTKEY" } }),
+    });
+    const marker = tag("ONE-OFF-CONTEXT");
+    const session = await claude.start({
+      conversationId: "",
+      userId,
+      history: [],
+      systemPrompt: marker,
+      model: "claude-haiku-5-5",
+      tools: [],
+      ephemeral: true,
+    });
+    await session.close();
+    expect(filesWith(dataDir, marker)).toEqual([
+      path.join("runtimes", "conn-1", `${userId}-meta`, `${session.externalSessionId}.json`),
+    ]);
+    expect(claude.storedSessions(dir)).toEqual([session.externalSessionId]);
+    // The next start: found by its note, forgotten without an error, no job left.
+    const runtimes = new RuntimeRegistry();
+    runtimes.register(claude);
+    const b = await buildApp(loadConfig({ NODE_ENV: "test", DATA_DIR: dataDir }), {
+      db,
+      logger: false,
+      runtimes,
+    });
+    cleanups.push(() => b.close());
+    await b.ready();
+    await b.purge!.idle();
+    expect(claude.storedSessions(dir)).toEqual([]);
+    expect(filesWith(dataDir, marker)).toEqual([]);
+    expect(b.purge!.pendingFor()).toBe(0);
+  });
+
   it("reconciliation: an unreadable folder skips only itself; the pass is marked incomplete and retried until whole", async () => {
     const dataDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "agentlee-delete-"));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));

@@ -397,6 +397,17 @@ describe("깊이 조사: plan → approve → research → verified report", () 
     });
   });
 
+  it("every step's one-off session is ephemeral: no record kept (#290)", async () => {
+    const t = await start({ script: noPlanWait(defaultScript) });
+    const { job } = await begin(t);
+    await statusIs(t.app, job.id, "awaiting_approval");
+    await t.api(t.f.cookies.owner, "POST", `/api/research/${job.id}/approve`, {});
+    await statusIs(t.app, job.id, "done");
+    // The plan, the two sub-researchers, the outline and the writer at least.
+    expect(t.fake.contexts.length).toBeGreaterThanOrEqual(5);
+    expect(new Set(t.fake.contexts.map((c) => c.ephemeral))).toEqual(new Set([true]));
+  });
+
   it("streams the job live while it runs (server-sent events), ending with the end", async () => {
     const t = await start();
     const { job } = await begin(t, "느린 조사: 10월 반도체 수출");
