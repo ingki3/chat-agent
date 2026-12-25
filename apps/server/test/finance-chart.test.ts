@@ -1603,40 +1603,42 @@ describe("indicators on the price line and the candles (#402)", () => {
       }
   });
 
-  it("#369 (C2): a weekend row among the days shown or before them changes nothing — the chart of the same days without it", async () => {
-    const built = async (input: ChartInput, extra: readonly string[]) => {
-      const fixture = fixtureFinanceWorker(() => SATURDAY);
-      let added = 0;
-      const svc = new FinanceService(
-        async (job, proxy) => {
-          const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
-          job.steps.forEach((step, k) => {
-            if (!step.url.includes("/chart/AAPL")) return;
-            const body = JSON.parse(r.responses[k]!.body) as {
-              chart: {
-                result: { timestamp: number[]; indicators: { quote: Record<string, number[]>[] } }[];
-              };
+  /** AAPL's (and any other symbol's) artifacts when AAPL's history also has a row dated on each of `extra` (#369). */
+  const built = async (input: ChartInput, extra: readonly string[]) => {
+    const fixture = fixtureFinanceWorker(() => SATURDAY);
+    let added = 0;
+    const svc = new FinanceService(
+      async (job, proxy) => {
+        const r = (await fixture(job, proxy)) as unknown as { responses: { body: string }[] };
+        job.steps.forEach((step, k) => {
+          if (!step.url.includes("/chart/AAPL")) return;
+          const body = JSON.parse(r.responses[k]!.body) as {
+            chart: {
+              result: { timestamp: number[]; indicators: { quote: Record<string, number[]>[] } }[];
             };
-            const c = body.chart.result[0]!;
-            for (const day of extra) {
-              const t = Date.parse(`${day}T09:30:00-05:00`) / 1000;
-              const at = c.timestamp.findIndex((x) => x > t);
-              if (at < 1) continue; // before this answer's first day
-              c.timestamp.splice(at, 0, t);
-              for (const col of Object.values(c.indicators.quote[0]!)) col.splice(at, 0, 1);
-              added++;
-            }
-            r.responses[k]!.body = JSON.stringify(body);
-          });
-          return r as never;
-        },
-        async () => ({ url: "http://127.0.0.1:9", port: 9 }),
-        { now: () => SATURDAY },
-      );
-      const r = await fetchDataset(input, run(svc), () => true, SATURDAY);
-      if (!r.ok) throw new Error(r.code);
-      return { b: buildFinanceArtifacts(r.data), added };
-    };
+          };
+          const c = body.chart.result[0]!;
+          for (const day of extra) {
+            const t = Date.parse(`${day}T09:30:00-05:00`) / 1000;
+            const at = c.timestamp.findIndex((x) => x > t);
+            if (at < 1) continue; // before this answer's first day
+            c.timestamp.splice(at, 0, t);
+            for (const col of Object.values(c.indicators.quote[0]!)) col.splice(at, 0, 1);
+            added++;
+          }
+          r.responses[k]!.body = JSON.stringify(body);
+        });
+        return r as never;
+      },
+      async () => ({ url: "http://127.0.0.1:9", port: 9 }),
+      { now: () => SATURDAY },
+    );
+    const r = await fetchDataset(input, run(svc), () => true, SATURDAY);
+    if (!r.ok) throw new Error(r.code);
+    return { b: buildFinanceArtifacts(r.data), added };
+  };
+
+  it("#369 (C2): a weekend row among the days shown or before them changes nothing — the chart of the same days without it", async () => {
     // 2026-11-07 is shown; 2026-08-08 is before the first day of one month, in the RSI's own history.
     const days = ["2026-08-08", "2026-11-07"];
     for (const [input, added] of [
@@ -1659,6 +1661,20 @@ describe("indicators on the price line and the candles (#402)", () => {
       return paged(add(add(all, "2026-08-08"), "2026-11-08"));
     })({ range: "1mo", ...RSI });
     expect(kr).toEqual(clean);
+  });
+
+  it("#369 (C2), #402: weekend rows among the days shown and before them change no moving average, on the line or the candles", async () => {
+    const days = ["2026-08-08", "2026-11-07"];
+    for (const chart of ["line", "candle"] as const) {
+      const input: ChartInput = { symbols: ["AAPL"], range: "1mo", chart, indicators: FOUR };
+      const mixed = await built(input, days);
+      expect(mixed.added).toBe(3); // the day shown in both answers, the earlier one in the longer history
+      const clean = await built(input, []);
+      expect(mixed.b).toEqual(clean.b);
+      // Every day shown has all four, so the 200 days before it are really in use.
+      for (const id of FOUR)
+        expect(column(clean.b, LABEL[id]!).every((v) => typeof v === "number")).toBe(true);
+    }
   });
 
   it("#369 (C2): in a comparison only that symbol's value of the day is left out — the other keeps the date", async () => {
