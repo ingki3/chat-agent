@@ -512,11 +512,14 @@ export async function writeInputCopy(
       );
       if (n <= 0) break;
       hash.update(buf.subarray(0, n));
-      // A write may take fewer bytes than asked: the rest follows.
-      for (let off = 0; off < n;)
-        off += await new Promise<number>((resolve, reject) =>
-          fs.write(wfd, buf, off, n - off, null, (e, put) => (e ? reject(e) : resolve(put))),
+      // A write may take fewer bytes than asked: the rest follows. One that takes none is a failure, never a loop.
+      for (let off = 0; off < n;) {
+        const put = await new Promise<number>((resolve, reject) =>
+          fs.write(wfd, buf, off, n - off, null, (e, got) => (e ? reject(e) : resolve(got))),
         );
+        if (put <= 0) throw new Error("a write made no progress");
+        off += put;
+      }
       at += n;
     }
     return at === bytes && hash.digest("hex") === sha256;

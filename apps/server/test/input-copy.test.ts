@@ -317,6 +317,19 @@ describe("writeInputCopy (#382)", () => {
     expect(spy).toHaveBeenCalledTimes(5);
   });
 
+  it("a write that takes no bytes: an error, not asked again", async () => {
+    const real = fs.write as unknown as AnyFn;
+    let asked = 0;
+    vi.spyOn(fs, "write").mockImplementation(((...args: unknown[]) => {
+      if (!ofCopy(args)) return real(...args);
+      const done = args.at(-1) as (e: Error | null, put: number) => void;
+      const again = ++asked > 1 ? new Error("asked again") : null;
+      setImmediate(() => done(again, 0));
+    }) as unknown as typeof fs.write);
+    await expect(copy(crypto.randomBytes(10))).rejects.toThrow(/no progress/);
+    expect(asked).toBe(1);
+  });
+
   it("other bytes or another size are refused; a file already there is an error and stays as it is", async () => {
     const data = Buffer.from("hello");
     expect((await copy(data, Buffer.from("hellO"))).ok).toBe(false);
