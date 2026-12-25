@@ -611,16 +611,20 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     });
   });
 
-  it("C3, C15: a Korean price page that fails, whichever it is, stores no table, chart or pair", async () => {
+  it("C3, C15: a price request that fails, whichever it is, stores no table, chart or pair", async () => {
     const fixture = fixtureFinanceWorker(() => SATURDAY);
     type Page = { status: number; contentType: string; body: string };
     let change: (page: Page, n: number) => Page = (p) => p;
+    let slow = "-"; // the address whose request times out
     const { app, f } = await start(new RuntimeRegistry(), {
       worker: async (job, proxy) => {
+        if (job.steps.some((s) => s.url.includes(slow))) return { ok: false, code: "web_timeout" } as never;
         const r = (await fixture(job, proxy)) as unknown as { responses: Page[] };
         const responses = r.responses.map((p, k) => {
           const n = /&page=(\d+)$/.exec(job.steps[k]!.url)?.[1];
-          return n ? change(p, Number(n)) : p;
+          if (n) return change(p, Number(n));
+          const us = ["range=1mo&", "range=1y&"].findIndex((x) => job.steps[k]!.url.includes(x));
+          return us < 0 ? p : change(p, us + 1);
         });
         return { ...r, responses } as never;
       },
@@ -628,14 +632,14 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const host = (
       app.mcp! as unknown as { host(): { runTool(n: string, i: unknown, s: unknown): Promise<unknown> } }
     ).host();
-    const stored = async () => {
+    const stored = async (symbol = "005930") => {
       const c = app.conversations!.create(f.users.owner.id);
       const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
       const input = {
-        symbols: ["005930"],
+        symbols: [symbol],
         range: "1mo",
         chart: "candle",
-        indicators: ["sma200", "rsi14", "macd"],
+        indicators: ["sma20", "sma50", "sma200", "rsi14", "macd"],
       };
       const r = (await host.runTool("finance_chart", input, scope)) as { ok: boolean; code?: string };
       return [
@@ -660,7 +664,23 @@ describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_00
       expect(await stored()).toEqual([code, 0, 0]);
       change = (p, n) => (n === 4 ? bad(p) : p); // only the last one, after full pages
       expect(await stored()).toEqual([code, 0, 0]);
+      for (const range of [1, 2]) {
+        change = (p, n) => (n === range ? bad(p) : p); // a US stock: the month shown, or the year behind it
+        expect(await stored("AAPL")).toEqual([code, 0, 0]);
+      }
     }
+    change = (p) => p;
+    for (const [symbol, address] of [
+      ["005930", "&page=1"],
+      ["005930", "&page=4"],
+      ["AAPL", "range=1mo"],
+      ["AAPL", "range=1y"],
+    ] as const) {
+      slow = address;
+      expect(await stored(symbol), address).toEqual(["finance_timeout", 0, 0]);
+    }
+    slow = "-";
+    expect(await stored("AAPL")).toEqual(["ok", 2, 1]);
     // #369 (C2): only a weekend's row — a history, but nothing to draw.
     change = (p, n) => {
       const [row] = JSON.parse(p.body) as object[];
@@ -861,6 +881,9 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ["AAPL 1년 봉 차트에 지표 모두", chart("candle", "1y", ...ALL)],
     ["AAPL,NVDA 차트", { symbols: ["AAPL", "NVDA"], chart: "compare", range: "6mo" }],
     ["AAPL 재무 차트", { symbols: ["AAPL"], chart: "financials" }],
+    // A ticker that only begins like an indicator's name is a stock.
+    ["RSIX 차트", { ...chart("line", "6mo"), symbols: ["RSIX"] }],
+    ["MACDX 3개월 차트", { ...chart("line", "3mo"), symbols: ["MACDX"] }],
   ])("the shape of a new chart: %s", (text, input) => {
     expect(said(text, LAST)).toEqual([input]); // nothing of the last chart is taken over
   });
@@ -893,6 +916,7 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     "AAPL, NVDA 3개월 MACD 비교 차트",
     // An indicator's word with a number is no stock, and a stock by its Korean name is asked about, not repeated.
     "RSI20 차트",
+    "RSI 차트",
     "MACD9 3개월 차트",
     "삼성전자 3개월 이동평균 차트",
     "삼성전자 지표 모두 차트",

@@ -438,7 +438,7 @@ const CHART_INDICATORS: Record<string, string[]> = {
 const oneOf = (words: object) => `(?:${Object.keys(words).join("|").replace(/[()]/g, "\\$&")})`;
 const JOIN = "(?:과|와|이랑|랑|,) ";
 const INDICATORS = `${oneOf(CHART_INDICATORS)}(?:${JOIN}${oneOf(CHART_INDICATORS)})*`;
-const SYMBOL = "(?!RSI|MACD)(?:\\d{6}|[A-Z][A-Z0-9.-]{0,9})";
+const SYMBOL = "(?!(?:RSI|MACD)\\d*(?![A-Z0-9.-]))(?:\\d{6}|[A-Z][A-Z0-9.-]{0,9})";
 const RANGE = oneOf(CHART_RANGES);
 /** "AAPL, 005930 6개월 비교 차트", "NVDA 캔들 차트 3개월", "AAPL 1년 봉 차트에 이동평균과 RSI 원화 기준". */
 const NEW_CHART = new RegExp(

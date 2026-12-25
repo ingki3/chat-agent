@@ -2006,7 +2006,8 @@ describe("indicators on the price line and the candles (#402)", () => {
           async () => ({ url: "http://127.0.0.1:9", port: 9 }),
           { now: () => SATURDAY },
         );
-        const r = await fetchDataset({ symbols: ["AAPL"], ...RSI }, run(svc), () => true, SATURDAY);
+        const all = { indicators: ["sma20", "sma50", "sma200", "rsi14", "macd"] };
+        const r = await fetchDataset({ symbols: ["AAPL"], ...all }, run(svc), () => true, SATURDAY);
         expect(r, `${code} ${range}`).toEqual({ ok: false, code });
       }
     const rows = [out(back(1), 1), out(back(0), 2)];

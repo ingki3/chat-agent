@@ -360,7 +360,12 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
     delete plain.panes;
     const without = ok(await r.render(job("chart", JSON.stringify(plain), "png")));
     expect(pngSize(png).height - pngSize(without).height).toBeGreaterThan(400);
-    expect(isPdf(ok(await r.render(job("chart", stored, "pdf"))))).toBe(true);
+    const t1 = Date.now();
+    const pdf = ok(await r.render(job("chart", stored, "pdf")));
+    expect(Date.now() - t1).toBeLessThan(RENDER_LIMITS.timeoutMs);
+    expect(isPdf(pdf)).toBe(true);
+    const text = await pdfText(pdf);
+    for (const name of ["RSI(14)", "MACD(12,26,9)", "신호선", "막대"]) expect(text).toContain(name);
   });
 
   it("an artifact asking for the app (127.0.0.1:<port>/api/…), private IPs, metadata or other hosts gets nothing", async () => {

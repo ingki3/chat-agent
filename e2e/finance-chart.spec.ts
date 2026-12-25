@@ -842,9 +842,13 @@ test("#402: 지표 단추 — an indicator off and on by pointer and keyboard, k
   for (const name of names) await expect(again.getByRole("checkbox", { name, exact: true })).toBeChecked();
 
   // C7: a tab of the build before the buttons gives the frame their row less; its end is read by scrolling in it.
-  const row = await again.locator(".ind").evaluate((e) => e.getBoundingClientRect().height + 8);
-  expect([44, 88, 132]).toContain(row);
-  await inLowerFrame(reply, again, row);
+  // Averages and RSI: with a MACD panel that build refuses the chart.
+  const four = await askNext(page, "AAPL 6개월 봉 차트에 이동평균과 RSI 원화 기준");
+  const older = await answerChart(four);
+  await expect(older.getByRole("checkbox")).toHaveCount(4);
+  const row = await older.locator(".ind").evaluate((e) => e.getBoundingClientRect().height + 8);
+  expect([44, 88]).toContain(row);
+  await inLowerFrame(four, older, row);
   const rsi = await askNext(page, "AAPL 1개월 RSI 차트");
   const alone = await answerChart(rsi);
   await expect(alone.getByRole("checkbox")).toHaveCount(1); // one month: no other switch, a button still
