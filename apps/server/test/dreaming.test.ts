@@ -462,6 +462,16 @@ describe("failures and restarts (spec §6)", () => {
   });
 });
 
+describe("the run's session (#290)", () => {
+  it("is ephemeral: a one-off session, no record kept", async () => {
+    const s = await start();
+    s.say("기억: 토마토");
+    await s.run();
+    expect(s.t.requests).toHaveLength(1);
+    expect(s.fake.contexts.map((c) => [c.systemTask, c.ephemeral])).toEqual([["dreaming", true]]);
+  });
+});
+
 describe("the processing-sequence cursor (spec §6)", () => {
   it("several conversations at the same instant, in order, none twice — edited revisions get a new number", async () => {
     const s = await start();

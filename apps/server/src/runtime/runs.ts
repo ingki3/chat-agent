@@ -1946,6 +1946,7 @@ export class RunManager {
       model,
       effort: effort ?? undefined,
       tools: [],
+      ephemeral: true, // one question, never resumed (#290)
     });
     if (live.settled || live.interruptRequested || this.stopping) throw new RunEndedError();
     const session = await this.startTracked(adapter, ctx, run, live);
