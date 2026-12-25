@@ -139,11 +139,30 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
     );
   });
 
-  it("the RSI charts of #402's first PR: stored content, table and drawing; only the hover text of a day may change", async () => {
+  it("the RSI charts of #402's first PR: stored content, table and drawing; only the hover text of a day and the row of indicator buttons may change", async () => {
     const make = await charts();
     const sha = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
     /** The drawing without what a day says when pointed at. */
     const noTips = (text: string) => text.replace(/(<rect class="hit"[^>]*>)<title>[^<]*<\/title>/g, "$1");
+    /**
+     * The page without its indicator buttons (#402): their inputs, row, rules and marks taken out — and, where there
+     * was no switch at all before them, the switches' frame around the drawing too. What is left is the page as the
+     * PR before drew it, byte for byte.
+     */
+    const noButtons = (page: string) => {
+      const some = page
+        .replace(/\.ind\{.*?(?=#cv0:checked~#cz0:checked~\.views)/, "")
+        .replace(/<input type="checkbox"[^>]*>/g, "")
+        .replace(/<div class="seg ind".*?<\/div>/, "")
+        .replace(/(<input type="radio"[^>]*) hidden>/g, "$1>")
+        .replace(/<g class="pane i\d+">/g, '<g class="pane">');
+      return /id="c[vz]1"/.test(some)
+        ? some
+        : some
+            .replace(/#cv0:checked~\.controls.*?(?=<\/style>)/, "")
+            .replace(/<div class="chart">.*?<div class="cv v0 z0">/, "")
+            .replace("</svg></div></div></div>", "</svg>");
+    };
     const still: Record<string, Record<string, string>> = {};
     for (const [name, input] of Object.entries({
       kr: { symbols: ["005930"], indicators: ["rsi14"] },
@@ -154,16 +173,19 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
         still[`${name} ${range}`] = {
           "chart.json": sha(files["chart.json"]),
           "table.json": sha(files["table.json"]),
-          "page.html": sha(noTips(files["page.html"])),
+          "page.html": sha(noTips(noButtons(files["page.html"]))),
           "download.svg": sha(noTips(files["download.svg"])),
         };
+        expect(files["page.html"].match(/<input type="checkbox"/g), name).toHaveLength(1);
+        expect(files["download.svg"]).not.toMatch(/<input|<label|class="(pane )?i\d/);
         if (range === "1mo")
           for (const file of ["chart.json", "page.html", "download.svg"] as const)
             await expect(files[file] + "\n", `${name} ${file}`).toMatchFileSnapshot(
               `${DIR}/rsi-402-${name}-${file}`,
             );
       }
-    // Never regenerated for the later indicators; the pages above were once, for the shared hover text.
+    // Never regenerated for the later indicators; the pages above were, for the shared hover text and for
+    // the buttons.
     await expect(JSON.stringify(still, null, 1) + "\n").toMatchFileSnapshot(
       `${DIR}/rsi-402-without-hover-hashes.json`,
     );

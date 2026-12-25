@@ -11,6 +11,7 @@ import {
   type ChartOverlay,
   type ChartSeries,
   CHART_PANE_HEIGHT,
+  chartIndicators,
   type ChartPane,
   type ChartSpec,
   type FinanceChartSpec,
@@ -235,6 +236,8 @@ type Drawing = {
   overlays?: readonly ChartOverlay[] | undefined;
   /** Panels under the price drawing (#402), over the same labels. */
   panes?: readonly ChartPane[] | undefined;
+  /** The page's indicator names (#402): each one's drawing is in a group of class `i<its index>`, to hide it by. */
+  marks?: readonly string[] | undefined;
   /** Text lines under the plot (the download carries the sources this way); long ones wrap. */
   footer?: readonly string[];
 };
@@ -288,7 +291,14 @@ const hoverBands = (tips: readonly string[], x: (i: number) => number, band: num
  * One panel (#402: RSI) from `top` down, `CHART_PANE_HEIGHT` tall: its own 0–100 axis with the 30 and 70 guides, one
  * line per series, and the days' hover bands (the same text as over the price).
  */
-function drawPane(p: ChartPane, tips: readonly string[], left: number, pw: number, top: number): string[] {
+function drawPane(
+  p: ChartPane,
+  tips: readonly string[],
+  left: number,
+  pw: number,
+  top: number,
+  mark = "",
+): string[] {
   const y0 = top + 20;
   const ph = CHART_PANE_HEIGHT - 40;
   const y = (v: number) => (y0 + ph - (v / 100) * ph).toFixed(2);
@@ -306,7 +316,7 @@ function drawPane(p: ChartPane, tips: readonly string[], left: number, pw: numbe
     ),
   );
   parts.push(...hoverBands(tips, x, band, y0, ph));
-  return [`<g class="pane">${parts.join("")}</g>`];
+  return [`<g class="pane${mark}">${parts.join("")}</g>`];
 }
 
 /**
@@ -461,10 +471,13 @@ function drawSvg(d: Drawing): string {
   overlays.forEach((o, oi) => {
     const { colour, dash } = OVERLAY_STYLE[o.style];
     const at = m.left + (k + oi) * 130;
+    const [open, close] = d.marks ? [`<g class="i${d.marks.indexOf(o.name)}">`, "</g>"] : ["", ""];
     parts.push(
+      open,
       ...indicatorLine(o.values, x, (v) => y(v).toFixed(2), { cls: "overlay", colour, width: 1.5, dash }),
       `<line class="key" x1="${at}" x2="${at + 24}" y1="${DH - 16}" y2="${DH - 16}" stroke="${colour}" stroke-width="2"${dash}/>`,
       `<text x="${at + 28}" y="${DH - 12}" font-size="12">${escapeHtml(o.name.slice(0, 16))}</text>`,
+      close,
     );
   });
   if (lo <= 0 && hi >= 0)
@@ -518,7 +531,10 @@ function drawSvg(d: Drawing): string {
     parts.push(
       `<text x="${m.left + pw / 2}" y="${m.top + ph + 38}" text-anchor="middle" font-size="12">${escapeHtml(d.xLabel)}</text>`,
     );
-  panes.forEach((p, i) => parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT)));
+  panes.forEach((p, i) => {
+    const mark = d.marks ? ` i${d.marks.indexOf(p.label)}` : "";
+    parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT, mark));
+  });
   footer.forEach((l, i) =>
     parts.push(
       `<text x="8" y="${H - 6 - (footer.length - 1 - i) * 16}" font-size="${FOOTER_FONT}">${escapeHtml(l)}</text>`,
@@ -533,7 +549,10 @@ const footerOf = (spec: ChartSpec) => [
   ...(spec.notes ?? []),
 ];
 
-/** The chart's own series as one SVG (the download and the PNG/PDF), with its sources and notes under it. */
+/**
+ * The chart's own series as one SVG, with its sources and notes under it: the SVG download, and the PNG the browser
+ * draws from it. The server's PNG and PDF are made from the page (`chartPage`), its buttons included.
+ */
 export function chartSvg(spec: FinanceChartSpec): string {
   return drawSvg({ ...spec, footer: footerOf(spec) });
 }
@@ -602,15 +621,22 @@ const CHART_STYLE =
   ".seg span{font-size:12px;opacity:.7;margin-right:2px}.seg label{border:1px solid #8886;border-radius:999px;padding:2px 10px;font-size:13px;cursor:pointer;user-select:none}" +
   ".cv{display:none}.hit:hover{fill-opacity:.14}" +
   ".src{margin:8px 0 0;padding-left:18px;font-size:12px}.note{margin:4px 0 0;font-size:12px;opacity:.85}";
+/** The indicators' own row (#402; its height is counted in the app's `chartFrameHeight`). The ✓ always has its place. */
+const INDICATOR_STYLE =
+  ".ind{flex:0 0 100%;flex-wrap:wrap;gap:8px 4px}" +
+  ".ind label{box-sizing:border-box;min-height:36px;display:inline-flex;align-items:center}" +
+  '.ind label::before{content:"✓";width:16px;visibility:hidden}';
 
 /**
- * The chart page (served original, HTML download, exports): the drawing, a 기준 switch over the series sets and a
- * zoom switch (#31) — radio buttons and CSS only, so it needs no script (the artifact's CSP allows none but the
- * Escape bridge) and a PNG/PDF export shows the first set over the whole range — then the sources and notes.
+ * The chart page (served original, HTML download, exports): the drawing, a 기준 switch over the series sets, a zoom
+ * switch (#31) and a button per drawn indicator (#402) — radio buttons, checkboxes and CSS only, so it needs no
+ * script (the artifact's CSP allows none but the Escape bridge) and a PNG/PDF export shows the first set over the
+ * whole range with every indicator — then the sources and notes.
  */
 export function chartPage(title: string, spec: FinanceChartSpec): string {
   const sets = seriesSets(spec);
   const zooms = zoomWindows(spec);
+  const indicators = chartIndicators(spec);
   const draw = (si: number, zi: number) => {
     const set = sets[si]!;
     const start = zooms[zi]!.start;
@@ -639,16 +665,19 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
           ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
         })),
       })),
+      marks: indicators.length ? indicators : undefined,
     });
   };
   const notes =
     (spec.sources?.length
       ? `<ul class="src" aria-label="출처·기준 시각">${spec.sources.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>`
       : "") + (spec.notes ?? []).map((n) => `<p class="note">${escapeHtml(n)}</p>`).join("");
-  if (sets.length === 1 && zooms.length === 1) return `<style>${CHART_STYLE}</style>${draw(0, 0)}${notes}`;
-  // Radios first (siblings of .controls and .views, so `:checked ~` selects), labels in .controls.
-  const radio = (g: string, i: number) =>
-    `<input type="radio" name="${g}" id="${g}${i}"${i === 0 ? " checked" : ""}>`;
+  if (sets.length === 1 && zooms.length === 1 && !indicators.length)
+    return `<style>${CHART_STYLE}</style>${draw(0, 0)}${notes}`;
+  // Inputs first (siblings of .controls and .views, so `:checked ~` selects), labels in .controls. With indicators
+  // a switch of one choice has no label: its radio is `hidden`, so the keyboard does not stop at it.
+  const radio = (g: string, i: number, of: readonly unknown[]) =>
+    `<input type="radio" name="${g}" id="${g}${i}"${i === 0 ? " checked" : ""}${indicators.length && of.length === 1 ? " hidden" : ""}>`;
   const seg = (g: string, aria: string, items: readonly { label: string }[]) =>
     items.length > 1
       ? `<div class="seg" role="radiogroup" aria-label="${aria}"><span>${aria}</span>${items.map((it, i) => `<label for="${g}${i}">${escapeHtml(it.label)}</label>`).join("")}</div>`
@@ -657,13 +686,22 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
   for (const [g, items] of [
     ["cv", sets],
     ["cz", zooms],
-  ] as const)
+    ["ci", indicators],
+  ] as const) {
+    if (g === "ci" && items.length) css.push(INDICATOR_STYLE);
     items.forEach((_, i) =>
       css.push(
         `#${g}${i}:checked~.controls label[for=${g}${i}]{background:#2f6fb0;border-color:#2f6fb0;color:#fff}`,
         `#${g}${i}:focus-visible~.controls label[for=${g}${i}]{outline:2px solid #d9822b;outline-offset:1px}`,
+        ...(g === "ci"
+          ? [
+              `#ci${i}:checked~.controls label[for=ci${i}]::before{visibility:visible}`,
+              `#ci${i}:not(:checked)~.views .i${i}{display:none}`,
+            ]
+          : []),
       ),
     );
+  }
   const views: string[] = [];
   sets.forEach((_, si) =>
     zooms.forEach((__, zi) => {
@@ -673,9 +711,20 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
   );
   return (
     `<style>${css.join("")}</style><div class="chart">` +
-    sets.map((_, i) => radio("cv", i)).join("") +
-    zooms.map((_, i) => radio("cz", i)).join("") +
-    `<div class="controls">${seg("cv", "기준", sets)}${seg("cz", "확대", zooms)}</div>` +
+    sets.map((_, i) => radio("cv", i, sets)).join("") +
+    zooms.map((_, i) => radio("cz", i, zooms)).join("") +
+    // `autocomplete="off"`: a page loaded again starts with all of them on (the browser does not restore them).
+    indicators
+      .map(
+        (name, i) =>
+          `<input type="checkbox" id="ci${i}" aria-label="${escapeHtml(name)}" autocomplete="off" checked>`,
+      )
+      .join("") +
+    `<div class="controls">${seg("cv", "기준", sets)}${seg("cz", "확대", zooms)}` +
+    (indicators.length
+      ? `<div class="seg ind" role="group" aria-label="지표"><span>지표</span>${indicators.map((name, i) => `<label for="ci${i}">${escapeHtml(name)}</label>`).join("")}</div>`
+      : "") +
+    "</div>" +
     `<div class="views">${views.join("")}</div></div>${notes}`
   );
 }

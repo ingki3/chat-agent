@@ -337,6 +337,13 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
   }
   const AVERAGES = ["20일 이동평균", "50일 이동평균", "200일 이동평균"];
   const all = (html: string) => {
+    // Every page has the four buttons, all on (#402 C23), whoever reads it.
+    const boxes = [...html.matchAll(/<input type="checkbox"[^>]*>/g)].map((m) => m[0]);
+    expect(boxes.map((b) => /aria-label="([^"]*)"/.exec(b)![1])).toEqual([...AVERAGES, "RSI(14)"]);
+    for (const b of boxes) expect(b).toMatch(/ checked>$/);
+    drawn(html);
+  };
+  const drawn = (html: string) => {
     expect(html).toContain('<rect class="candle"');
     for (const name of AVERAGES) expect(html).toContain(`>${name}</text>`); // the legend
     expect(html).toMatch(/class="line overlay" points="\d/);
@@ -349,7 +356,10 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const chart = part.chart!;
     const raw = `/a/${chart.artifactId}/v/${chart.version}/raw`;
     all((await get("owner", raw)).body);
-    all((await get("owner", raw.replace("/raw", "/download"))).body);
+    const download = (await get("owner", raw.replace("/raw", "/download"))).body;
+    drawn(download);
+    expect(download).not.toMatch(/<input|<label|<g class="(pane )?i\d/); // the SVG: no button, every indicator
+    all((await get("owner", raw.replace("/raw", "/download?format=html"))).body);
     const csv = (await get("owner", `/a/${part.artifactId}/v/1/download`)).body.split("\r\n");
     const columns = AVERAGES.flatMap((name) => [name, `${name}(KRW)`]).concat("RSI(14)", "출처", "기준 시각");
     expect(csv[0]!.split(",").slice(-columns.length)).toEqual(columns);

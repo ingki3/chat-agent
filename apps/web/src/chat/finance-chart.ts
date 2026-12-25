@@ -1,6 +1,7 @@
 import {
   ARTIFACT_CHART_READY_MESSAGE,
   CHART_PANE_HEIGHT,
+  chartIndicators,
   chartShapeOk,
   FinanceChartSpec,
   textWidth,
@@ -52,7 +53,26 @@ const lines = (s: string, size: number, width: number) =>
   Math.max(1, Math.ceil((textWidth(s, size) * 1.08) / Math.max(40, width)));
 
 /**
- * The frame's height for the chart page at `width` px (`serve.ts` `chartPage`: 16px padding, the 기준·확대 switches,
+ * Height of the chart page's row of indicator buttons (#402, `serve.ts` `INDICATOR_STYLE`) at `inner` px: lines of
+ * 36px, 8px under each. A button is its name at 13px and 38px of ✓, padding and border, 4px after what is before it.
+ */
+function indicatorRows(names: readonly string[], inner: number): number {
+  if (!names.length) return 0;
+  let rows = 1;
+  let used = 28; // "지표"
+  for (const name of names) {
+    const button = 38 + textWidth(name, 13) * 1.08;
+    if (used + 4 + button > inner) {
+      rows++;
+      used = button;
+    } else used += 4 + button;
+  }
+  return rows * 44;
+}
+
+/**
+ * The frame's height for the chart page at `width` px (`serve.ts` `chartPage`: 16px padding, the 기준·확대 switches and the
+ * indicator buttons,
  * the 760×420 drawing and its panels (#402) scaled to the width, the sources list and the notes). Estimated from the spec — the frame's
  * document is sandboxed and cannot be measured — and rounded up rather than down.
  */
@@ -66,5 +86,5 @@ export function chartFrameHeight(spec: FinanceChartSpec, width: number): number 
     ? 8 + spec.sources.reduce((n, s) => n + lines(s, 12, inner - 18) * 18, 0)
     : 0;
   const notes = (spec.notes ?? []).reduce((n, s) => n + 4 + lines(s, 12, inner) * 18, 0);
-  return 32 + controls + drawing + sources + notes + 12;
+  return 32 + controls + indicatorRows(chartIndicators(spec), inner) + drawing + sources + notes + 12;
 }

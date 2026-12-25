@@ -48,6 +48,10 @@ async function answerChart(reply: Locator): Promise<Frame> {
       frame!.evaluate(() => document.documentElement.scrollHeight - document.documentElement.clientHeight),
     )
     .toBeLessThanOrEqual(1);
+  // Nor to the side.
+  expect(
+    await frame!.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+  ).toBeLessThanOrEqual(0);
   return frame!;
 }
 
@@ -632,7 +636,7 @@ for (const [who, what, symbol, unit] of [
       const all = frame.locator(".v0.z0");
       await expect(all.locator("svg > polyline.line:not(.overlay)")).toHaveCount(kind === "line" ? 1 : 0);
       if (kind === "candle") expect(await all.locator("rect.candle").count()).toBeGreaterThan(100);
-      await expect(all.locator("svg > polyline.overlay")).toHaveCount(3);
+      await expect(all.locator("svg > g > polyline.overlay")).toHaveCount(3);
       await expect(all.locator("line.key")).toHaveCount(3);
       await expect(all.locator("g.pane polyline.rsi")).toHaveCount(1);
       await expect(all.locator("g.pane line.guide")).toHaveCount(2);
@@ -665,7 +669,7 @@ for (const [who, what, symbol, unit] of [
       const points = (at: string) => frame.locator(`${at}`).first().getAttribute("points");
       await frame.locator("label[for=cz2]").click();
       await expect(frame.locator(".v0.z2 g.pane")).toBeVisible();
-      await expect(frame.locator(".v0.z2 svg > polyline.overlay")).toHaveCount(3);
+      await expect(frame.locator(".v0.z2 svg > g > polyline.overlay")).toHaveCount(3);
       await expect(frame.locator(".v0.z0 g.pane")).toBeHidden();
       if (basis) {
         await frame.locator("label[for=cv1]").click(); // 달러 기준
@@ -691,6 +695,130 @@ for (const [who, what, symbol, unit] of [
         await expect(table.getByRole("columnheader", { name, exact: true })).toBeVisible();
     }
   });
+
+/** The chart page as an earlier build's screen shows it: a frame `px` lower, scrolled inside to its end. */
+async function inLowerFrame(reply: Locator, frame: Frame, px: number) {
+  const el = reply.getByTestId("finance-chart");
+  const before = await el.evaluate((e, by) => {
+    const style = (e as HTMLElement).style.height;
+    (e as HTMLElement).style.height = `${e.getBoundingClientRect().height - by}px`;
+    return style;
+  }, px);
+  await expect(frame.locator("svg").first()).toBeVisible();
+  const bottom = () =>
+    frame.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      const last = [...document.querySelectorAll(".note, .src li")].at(-1)!.getBoundingClientRect();
+      return last.bottom - document.documentElement.clientHeight;
+    });
+  await expect.poll(bottom).toBeLessThanOrEqual(0);
+  await frame.evaluate(() => window.scrollTo(0, 0));
+  await el.evaluate((e, height) => ((e as HTMLElement).style.height = height), before);
+}
+
+test("#402: 지표 단추 — an indicator off and on by pointer and keyboard, kept over basis and zoom; nothing else moves", async ({
+  page,
+  baseURL,
+}) => {
+  const reply = await ask(page, baseURL!, "AAPL 6개월 봉 차트에 이동평균과 RSI 원화 기준");
+  const frame = await answerChart(reply);
+  const box = (name: string) => frame.getByRole("checkbox", { name, exact: true });
+  const button = (i: number) => frame.locator(`label[for=ci${i}]`);
+  const names = [...AVERAGES, "RSI(14)"];
+  await expect(frame.getByRole("checkbox")).toHaveCount(4);
+  for (const [i, name] of names.entries()) {
+    await expect(box(name)).toBeChecked();
+    expect((await button(i).boundingBox())!.height).toBeGreaterThanOrEqual(36);
+  }
+  /** Where the buttons and everything drawn but the 200-day line and the RSI are. */
+  const places = () =>
+    frame.evaluate(() =>
+      [
+        ...document.querySelectorAll(
+          ".ind, .ind label, .v0.z0 > svg, .v0.z0 > svg > *:not(g), .v0.z0 .i0 > *, .v0.z0 .i1 > *",
+        ),
+      ].map((e) => {
+        const r = e.getBoundingClientRect();
+        return [r.x, r.y, r.width, r.height].map((v) => v.toFixed(2)).join();
+      }),
+    );
+  const before = await places();
+  expect(before.length).toBeGreaterThan(300);
+
+  // What a switch adds: no request of the chart's page, no message to the screen, nothing stored. (The screen's own
+  // regular re-reads may fall in between: without a message they are not the switch's.)
+  await page.evaluate(() => {
+    const w = window as unknown as { said: unknown[] };
+    w.said = [];
+    window.addEventListener("message", (e) => w.said.push(e.data));
+  });
+  const requests: string[] = [];
+  page.on("request", (r) => {
+    if (r.frame() === frame || r.method() !== "GET")
+      requests.push(`${r.method()} ${new URL(r.url()).pathname}`);
+  });
+
+  await button(2).click();
+  await button(3).click();
+  await expect(box(names[2]!)).not.toBeChecked();
+  await expect(box(names[3]!)).not.toBeChecked();
+  const at = (view: string, i: number) => frame.locator(`${view} g.i${i}`);
+  await expect(at(".v0.z0", 2)).toBeHidden();
+  await expect(at(".v0.z0", 3)).toBeHidden();
+  await expect(at(".v0.z0", 0)).toBeVisible();
+  await expect(at(".v0.z0", 1)).toBeVisible();
+  expect(await places()).toEqual(before);
+
+  // Another zoom and basis: the same two are off.
+  await frame.locator("label[for=cz2]").click();
+  await frame.locator("label[for=cv1]").click();
+  await expect(at(".v1.z2", 0)).toBeVisible();
+  await expect(at(".v1.z2", 2)).toBeHidden();
+  await expect(at(".v1.z2", 3)).toBeHidden();
+  await button(3).click();
+  await expect(at(".v1.z2", 3)).toBeVisible();
+  await frame.locator("label[for=cv0]").click();
+  await frame.locator("label[for=cz0]").click();
+  await expect(at(".v0.z0", 3)).toBeVisible();
+  await expect(at(".v0.z0", 2)).toBeHidden();
+
+  // The keyboard: Tab from one button to the next shows where it is, the space bar switches it.
+  await box(names[1]!).focus();
+  await page.keyboard.press("Tab");
+  await expect(box(names[2]!)).toBeFocused();
+  await expect(button(2)).toHaveCSS("outline-style", "solid");
+  await expect(button(1)).toHaveCSS("outline-style", "none");
+  await page.keyboard.press("Space");
+  await expect(box(names[2]!)).toBeChecked();
+  await expect(at(".v0.z0", 2)).toBeVisible();
+  expect(await places()).toEqual(before);
+
+  expect(requests).toEqual([]);
+  expect(await page.evaluate(() => (window as unknown as { said: unknown[] }).said)).toEqual([]);
+
+  // The table keeps an indicator that is off; the chart shown again is a new page, all of them on.
+  await button(0).click();
+  await expect(box(names[0]!)).not.toBeChecked();
+  const toggle = reply.getByTestId("finance-chart-table-toggle");
+  await toggle.click();
+  for (const name of names)
+    await expect(
+      reply.getByTestId("table-part").getByRole("columnheader", { name, exact: true }),
+    ).toBeVisible();
+  await toggle.click();
+  const again = await answerChart(reply);
+  for (const name of names) await expect(again.getByRole("checkbox", { name, exact: true })).toBeChecked();
+
+  // C7: a tab of the build before the buttons gives the frame their row less; its end is read by scrolling in it.
+  const row = await again.locator(".ind").evaluate((e) => e.getBoundingClientRect().height + 8);
+  expect([44, 88]).toContain(row);
+  await inLowerFrame(reply, again, row);
+  const rsi = await askNext(page, "AAPL 1개월 RSI 차트");
+  const alone = await answerChart(rsi);
+  await expect(alone.getByRole("checkbox")).toHaveCount(1); // one month: no other switch, a button still
+  await expect(alone.getByRole("radio")).toHaveCount(0);
+  await inLowerFrame(rsi, alone, 44);
+});
 
 test("#402: '추가해줘' adds to the chart of the answer just before — in a new chart; without one it asks", async ({
   page,

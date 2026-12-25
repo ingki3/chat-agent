@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ARTIFACT_CHART_READY_MESSAGE,
   ChartSpec,
+  chartIndicators,
   chartShapeOk,
   FinanceChartSpec,
   TableData,
@@ -1306,6 +1307,100 @@ describe("indicators on the price line and the candles (#402)", () => {
     }
   });
 
+  /** What the page of a chart says of its indicator buttons. */
+  const buttonsOf = (html: string) => ({
+    inputs: [
+      ...html.matchAll(
+        /<input type="checkbox" id="(ci\d+)" aria-label="([^"]*)" autocomplete="off" checked>/g,
+      ),
+    ].map((m) => [m[1], m[2]]),
+    labels: [...html.matchAll(/<label for="(ci\d+)">([^<]*)<\/label>/g)].map((m) => [m[1], m[2]]),
+  });
+
+  it("C22, C23, C19: a button per drawn indicator, all on, in every combination; none for one that is not drawn", () => {
+    const closes = [...Array(230)].map((_, i) => 100 + ((i * 7) % 13));
+    for (let bits = 0; bits < 16; bits++) {
+      const ids = FOUR.filter((_, i) => bits & (1 << i));
+      const { spec } = buildFinanceArtifacts(lineOf(closes, 200, ids, bits % 2 ? "candle" : "line")).chart;
+      const want = ids.map((x, i) => [`ci${i}`, LABEL[x]!]);
+      const html = chartPage("t", spec);
+      expect(buttonsOf(html), ids.join()).toEqual({ inputs: want, labels: want });
+      expect(html.match(/type="checkbox"/g) ?? []).toHaveLength(ids.length);
+      expect(html).not.toMatch(/<script/i);
+    }
+    // One month, one basis: no other switch — a button still, and no radio the keyboard would stop at.
+    const month = chartPage("t", buildFinanceArtifacts(lineOf(closes.slice(0, 220), 200, FOUR)).chart.spec);
+    expect(buttonsOf(month).inputs).toHaveLength(4);
+    expect(month).not.toContain('role="radiogroup"');
+    expect(month.match(/<input type="radio"[^>]*>/g)).toEqual([
+      '<input type="radio" name="cv" id="cv0" checked hidden>',
+      '<input type="radio" name="cz" id="cz0" checked hidden>',
+    ]);
+    // C15: a line without enough history is not drawn and has no button.
+    const short = chartPage("t", buildFinanceArtifacts(lineOf(closes.slice(0, 60), 0, FOUR)).chart.spec);
+    expect(buttonsOf(short).inputs.map((x) => x[1])).toEqual(["20일 이동평균", "50일 이동평균", "RSI(14)"]);
+    // Without indicators nothing of it is there.
+    const plain = chartPage("t", buildFinanceArtifacts(lineOf(closes, 200, [])).chart.spec);
+    expect(plain).not.toMatch(/checkbox|\.ind|hidden|class="i\d/);
+  });
+
+  it("C22: each button has the rules of the other switches — on, keyboard focus — and hides its own drawing only", () => {
+    const closes = [...Array(260)].map((_, i) => 100 + ((i * 7) % 13));
+    const html = chartPage("t", buildFinanceArtifacts(lineOf(closes, 200, FOUR, "candle")).chart.spec);
+    const rule = (s: string) => /<style>(.*?)<\/style>/.exec(html)![1]!.split(s).length - 1;
+    for (const i of [0, 1, 2, 3]) {
+      const label = `.controls label[for=ci${i}]`;
+      expect(rule(`#ci${i}:not(:checked)~.views .i${i}{display:none}`)).toBe(1);
+      expect(rule(`#ci${i}:checked~${label}{background:#2f6fb0;`)).toBe(1);
+      expect(rule(`#ci${i}:checked~${label}::before{visibility:visible}`)).toBe(1);
+      expect(rule(`#ci${i}:focus-visible~${label}{outline:2px solid #d9822b;`)).toBe(1);
+    }
+    // The inputs come before the switches and the drawings (`~` selects what follows).
+    expect(html.lastIndexOf("<input")).toBeLessThan(html.indexOf('<div class="controls">'));
+    // A line's group is the line and its legend; a panel's the whole panel.
+    const view = html.split('<div class="cv ')[1]!;
+    for (const [i, name] of ["20일 이동평균", "50일 이동평균", "200일 이동평균"].entries())
+      expect(view).toMatch(
+        new RegExp(
+          `<g class="i${i}"><polyline class="line overlay"[^>]*/><line class="key"[^>]*/><text[^>]*>${name}</text></g>`,
+        ),
+      );
+    expect(view).toMatch(/<g class="pane i3"><text[^>]*>RSI\(14\)<\/text>/);
+    expect(view.match(/class="(pane )?i\d"/g)).toHaveLength(4);
+  });
+
+  it("C22: the lines are matched by name — a basis without one of them still hides the right ones; names are escaped", () => {
+    const line = (name: string, style: "solid" | "dash" | "dot") => ({ name, style, values: [1, 2] });
+    const [a, b, c] = [line(`<b>"20"`, "solid"), line("50일", "dash"), line("200일", "dot")];
+    const series = [{ name: "TEST", values: [1, 2] }];
+    const spec: FinanceChartSpec = {
+      type: "line",
+      labels: ["a", "b"],
+      series,
+      overlays: [b],
+      views: [{ label: "달러 기준", series, overlays: [a, b, c] }],
+    };
+    expect(chartIndicators(spec)).toEqual(["50일", `<b>"20"`, "200일"]);
+    const html = chartPage("t", spec);
+    expect(buttonsOf(html).inputs).toEqual([
+      ["ci0", "50일"],
+      ["ci1", "&lt;b&gt;&quot;20&quot;"],
+      ["ci2", "200일"],
+    ]);
+    expect(html).not.toContain("<b>");
+    const marks = (view: string) =>
+      [...view.matchAll(/<g class="(i\d)">.*?font-size="12">([^<]*)<\/text><\/g>/g)].map((m) => [m[1], m[2]]);
+    const [, won, dollar] = html.split('<div class="cv ');
+    expect(marks(won!)).toEqual([["i0", "50일"]]);
+    expect(marks(dollar!)).toEqual([
+      ["i1", "&lt;b&gt;&quot;20&quot;"],
+      ["i0", "50일"],
+      ["i2", "200일"],
+    ]);
+    // The download has the lines, no groups to hide.
+    expect(chartSvg(spec)).not.toMatch(/<g|<input/);
+  });
+
   it("C2, C3: four ranges, Korean and US: the requests, a value from the first day shown, the rest of the chart unchanged", async () => {
     const byDate: Record<string, Map<string, number>> = { AAPL: new Map(), "005930": new Map() };
     const longer = { "1mo": "1y", "3mo": "2y", "6mo": "2y", "1y": "2y" };
@@ -1875,7 +1970,7 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(html).not.toMatch(/<script/i);
     const view = (si: number, zi: number) =>
       html.slice(html.indexOf(`class="cv v${si} z${zi}"`)).split('<div class="cv ')[0]!;
-    const panel = (v: string) => /<g class="pane">[^]*?<\/g>/.exec(v)![0];
+    const panel = (v: string) => /<g class="pane[^"]*">[^]*?<\/g>/.exec(v)![0].replace("pane i0", "pane");
     for (const [zi, z] of zoomWindows(spec).entries()) {
       const n = spec.labels.length - z.start;
       expect(panel(view(0, zi)).match(/class="hit"/g), z.label).toHaveLength(n);

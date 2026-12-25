@@ -143,6 +143,17 @@ export const FinanceChartSpec = ChartSpec.extend({
 export type FinanceChartSpec = z.infer<typeof FinanceChartSpec>;
 
 /**
+ * The indicators a chart draws, by name, each once (#402): the lines over the price, then the panels — one button
+ * each on the chart page. From every basis: a line without any value in one is not stored there.
+ */
+export const chartIndicators = (c: FinanceChartSpec): string[] => [
+  ...new Set([
+    ...[c, ...(c.views ?? [])].flatMap((v) => (v.overlays ?? []).map((o) => o.name)),
+    ...(c.panes ?? []).map((p) => p.label),
+  ]),
+];
+
+/**
  * Every series of a chart (its own and its views') has one value per label, a candle chart's an OHLC per label —
  * what the schema cannot say on its own. Volumes (#306) belong to candles only, one per label; as-of labels one per
  * label. A panel's series and the lines over the price (#402) likewise.
