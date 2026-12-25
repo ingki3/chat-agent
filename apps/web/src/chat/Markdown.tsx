@@ -18,7 +18,7 @@ import { rehypeListMarkers } from "./list-markers.js";
 import { CopyButton } from "./CopyButton.js";
 import { fenceClosed } from "./mermaid.js";
 import { MermaidBlock } from "./MermaidBlock.js";
-import type { CalloutType, TextRange } from "@agentlee/shared";
+import { GFM_OPTIONS, type CalloutType, type TextRange } from "@agentlee/shared";
 import { CITATION_MISSING_MARK, figureNumber, isVisualLang, keepSourcePositions } from "@agentlee/shared";
 import { AnswerFigures, FigurePending, WebFigure } from "./WebFigure.js";
 import { remarkCallouts } from "./visual/callout.js";
@@ -451,7 +451,7 @@ function remarkSourcePositions() {
 
 const remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
   remarkSourcePositions,
-  remarkGfm,
+  [remarkGfm, GFM_OPTIONS],
   remarkMath,
   remarkHtmlAsText,
 ];
