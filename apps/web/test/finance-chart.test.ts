@@ -142,6 +142,31 @@ describe("the chart above the finance table (#306)", () => {
     expect(chartFrameHeight(more, 360)).toBeGreaterThan(narrow + 18 * 3);
   });
 
+  it("lines over the price (#402) are read and take no height; one that does not fit is a notice", () => {
+    const plain: ChartSpec = {
+      ...SPEC,
+      type: "line",
+      series: [{ name: SPEC.series[0]!.name, values: SPEC.series[0]!.values }],
+    };
+    const over = (o: object) =>
+      chartOf(
+        JSON.stringify({
+          ...plain,
+          overlays: [{ name: "20일 이동평균", style: "solid", values: [null, 5], ...o }],
+        }),
+      );
+    for (const width of [360, 760])
+      expect(chartFrameHeight(over({})!, width)).toBe(chartFrameHeight(plain, width));
+    // The note under four indicators on a phone: three lines as estimated, four with a slightly wider system font.
+    const note =
+      "20일 이동평균·50일 이동평균·200일 이동평균·RSI(14): 서버가 일봉 종가로 계산(이동평균: 단순 평균, 소수점 아래 4자리; RSI: 와일더 방식, 소수점 아래 2자리) — 계산에 쓴 이력 2025-09-08부터.";
+    expect(
+      chartFrameHeight({ ...plain, notes: [note] }, 386) - chartFrameHeight({ ...plain, notes: [] }, 386),
+    ).toBe(4 + 4 * 18);
+    expect(over({ values: [5] })).toBeUndefined();
+    expect(over({ style: "later" })).toBeUndefined();
+  });
+
   it("a chart with an RSI panel (#402) is read, its frame taller by the panel; one that does not fit is a notice", () => {
     const line = { name: SPEC.series[0]!.name, values: SPEC.series[0]!.values };
     const plain: ChartSpec = { ...SPEC, type: "line", series: [line] };

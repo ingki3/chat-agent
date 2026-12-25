@@ -8,6 +8,7 @@ import {
   niceTicks,
   wrapText,
   type ArtifactKind,
+  type ChartOverlay,
   type ChartSeries,
   CHART_PANE_HEIGHT,
   type ChartPane,
@@ -230,6 +231,8 @@ type Drawing = {
   unit?: string | undefined;
   labels: readonly string[];
   series: readonly ChartSeries[];
+  /** Lines over the price (#402: moving averages), over the same labels. */
+  overlays?: readonly ChartOverlay[] | undefined;
   /** Panels under the price drawing (#402), over the same labels. */
   panes?: readonly ChartPane[] | undefined;
   /** Text lines under the plot (the download carries the sources this way); long ones wrap. */
@@ -243,16 +246,53 @@ function volumeTicks(max: number): [number, string][] {
   return t.ticks.map((v, i) => [v, labels[i]!] as [number, string]);
 }
 
+/** How each line over the price looks (#402): told apart by its dash as well as its colour. */
+const OVERLAY_STYLE: Record<ChartOverlay["style"], { colour: string; dash: string }> = {
+  solid: { colour: COLOURS[1]!, dash: "" },
+  dash: { colour: COLOURS[2]!, dash: ' stroke-dasharray="7 3"' },
+  dot: { colour: "currentColor", dash: ' stroke-dasharray="2 3"' },
+};
+
+/**
+ * An indicator's line (#402): a day without a value is skipped, as in the price line; a value with none on either side
+ * is also a dot — alone it has no line.
+ */
+function indicatorLine(
+  values: readonly (number | null)[],
+  x: (i: number) => number,
+  y: (v: number) => string,
+  o: { cls: string; colour: string; width: number; dash?: string },
+): string[] {
+  const pts = values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`])).join(" ");
+  return [
+    `<polyline class="line ${o.cls}" points="${pts}" fill="none" stroke="${o.colour}" stroke-width="${o.width}"${o.dash ?? ""}/>`,
+    ...values.flatMap((v, i) =>
+      v === null || (values[i - 1] ?? values[i + 1] ?? null) !== null
+        ? []
+        : [`<circle class="dot ${o.cls}" cx="${x(i).toFixed(2)}" cy="${y(v)}" r="2.5" fill="${o.colour}"/>`],
+    ),
+  ];
+}
+
+/** What a day says when pointed at (`tips`, one per label, escaped; "" for none), over `[y, y + h]`. */
+const hoverBands = (tips: readonly string[], x: (i: number) => number, band: number, y: number, h: number) =>
+  tips.flatMap((t, i) =>
+    t
+      ? [
+          `<rect class="hit" x="${(x(i) - band / 2).toFixed(2)}" y="${y}" width="${band.toFixed(2)}" height="${h}" fill="#888" fill-opacity="0"><title>${t}</title></rect>`,
+        ]
+      : [],
+  );
+
 /**
  * One panel (#402: RSI) from `top` down, `CHART_PANE_HEIGHT` tall: its own 0–100 axis with the 30 and 70 guides, one
- * line per series (a day without a value is skipped, as in the price line; a value with none on either side is also a
- * dot — alone it has no line) and its own hover bands.
+ * line per series, and the days' hover bands (the same text as over the price).
  */
-function drawPane(p: ChartPane, labels: readonly string[], left: number, pw: number, top: number): string[] {
+function drawPane(p: ChartPane, tips: readonly string[], left: number, pw: number, top: number): string[] {
   const y0 = top + 20;
   const ph = CHART_PANE_HEIGHT - 40;
   const y = (v: number) => (y0 + ph - (v / 100) * ph).toFixed(2);
-  const band = pw / labels.length;
+  const band = pw / tips.length;
   const x = (i: number) => left + band * (i + 0.5);
   const parts = [`<text x="${left}" y="${top + 12}" font-size="12">${escapeHtml(p.label)}</text>`];
   for (const v of [0, 30, 70, 100])
@@ -260,37 +300,19 @@ function drawPane(p: ChartPane, labels: readonly string[], left: number, pw: num
       `<line${v % 100 ? ' class="guide" stroke-dasharray="4 3"' : ""} x1="${left}" x2="${left + pw}" y1="${y(v)}" y2="${y(v)}" stroke="${v % 100 ? "#888" : "#8884"}" stroke-width="1"/>`,
       `<text x="${left - 6}" y="${Number(y(v)) + 4}" text-anchor="end" font-size="11">${v}</text>`,
     );
-  p.series.forEach((s, si) => {
-    const pts = s.values.flatMap((v, i) => (v === null ? [] : [`${x(i).toFixed(2)},${y(v)}`])).join(" ");
-    const colour = COLOURS[(si + 4) % COLOURS.length];
+  p.series.forEach((s, si) =>
     parts.push(
-      `<polyline class="line rsi" points="${pts}" fill="none" stroke="${colour}" stroke-width="2"/>`,
-      ...s.values.flatMap((v, i) =>
-        v === null || (s.values[i - 1] ?? s.values[i + 1] ?? null) !== null
-          ? []
-          : [`<circle class="dot rsi" cx="${x(i).toFixed(2)}" cy="${y(v)}" r="2.5" fill="${colour}"/>`],
-      ),
-    );
-  });
-  labels.forEach((l, i) => {
-    const lines = p.series.flatMap((s) => {
-      const v = s.values[i];
-      return v === null || v === undefined
-        ? []
-        : [`${s.name} ${p.label}: ${tip.format(v)}${s.asOf?.[i] ? ` · ${s.asOf[i]}` : ""}`];
-    });
-    if (lines.length)
-      parts.push(
-        `<rect class="hit" x="${(x(i) - band / 2).toFixed(2)}" y="${y0}" width="${band.toFixed(2)}" height="${ph}" fill="#888" fill-opacity="0"><title>${escapeHtml([l, ...lines].join("\n"))}</title></rect>`,
-      );
-  });
+      ...indicatorLine(s.values, x, y, { cls: "rsi", colour: COLOURS[(si + 4) % COLOURS.length]!, width: 2 }),
+    ),
+  );
+  parts.push(...hoverBands(tips, x, band, y0, ph));
   return [`<g class="pane">${parts.join("")}</g>`];
 }
 
 /**
  * Draws one chart as an SVG document fragment (no script). Every text — title, labels, series names, tooltips,
  * footer — comes from the spec and is escaped. Tooltips are SVG `<title>`s: one hover band per label naming every
- * series' value there.
+ * value of that day — the series', the lines' over them and the panels' (#402).
  */
 function drawSvg(d: Drawing): string {
   const W = 760;
@@ -299,22 +321,27 @@ function drawSvg(d: Drawing): string {
   // The drawing itself, then the panels (#402), then the footer: the drawing is the same with and without them.
   const DH = 420;
   const panes = d.panes ?? [];
+  const overlays = d.overlays ?? [];
   const H = DH + panes.length * CHART_PANE_HEIGHT + footer.length * 16;
   const m = { top: d.title ? 40 : 16, right: 16, bottom: 64, left: 72 };
   const pw = W - m.left - m.right;
   const ph = DH - m.top - m.bottom;
-  // Candles with volumes (#306): the volume panel takes the plot's lower quarter, on its own axis from 0.
+  // Candles with volumes (#306): the volume panel takes the plot's lower quarter, on its own axis from 0 — a little
+  // more with indicators (#402 C8: 40px or more on a phone; a chart without them stays as it was).
   const volumes =
     d.type === "candle"
       ? d.series.flatMap((s) => (s.volume ?? []).filter((v): v is number => v !== null))
       : [];
-  const volH = volumes.length ? Math.round(ph * 0.25) : 0;
+  const volH = volumes.length ? Math.round(ph * (overlays.length || panes.length ? 0.3 : 0.25)) : 0;
   const gap = volumes.length ? 18 : 0;
   const priceH = ph - volH - gap;
-  const vals = d.series.flatMap((s) => [
-    ...s.values.filter((v): v is number => v !== null),
-    ...(d.type === "candle" ? (s.ohlc ?? []).flatMap((q) => (q ? [q[1], q[2]] : [])) : []),
-  ]);
+  const vals = [
+    ...d.series.flatMap((s) => [
+      ...s.values,
+      ...(d.type === "candle" ? (s.ohlc ?? []).flatMap((q) => (q ? [q[1], q[2]] : [])) : []),
+    ]),
+    ...overlays.flatMap((o) => o.values),
+  ].filter((v): v is number => v !== null);
   let lo: number;
   let hi: number;
   if (d.type === "bar" || !vals.length) {
@@ -430,39 +457,59 @@ function drawSvg(d: Drawing): string {
       `<text x="${m.left + si * 130 + 16}" y="${DH - 12}" font-size="12">${escapeHtml(s.name.slice(0, 16))}</text>`,
     );
   });
+  // The lines over the price (#402), each with its own dash in the legend too.
+  overlays.forEach((o, oi) => {
+    const { colour, dash } = OVERLAY_STYLE[o.style];
+    const at = m.left + (k + oi) * 130;
+    parts.push(
+      ...indicatorLine(o.values, x, (v) => y(v).toFixed(2), { cls: "overlay", colour, width: 1.5, dash }),
+      `<line class="key" x1="${at}" x2="${at + 24}" y1="${DH - 16}" y2="${DH - 16}" stroke="${colour}" stroke-width="2"${dash}/>`,
+      `<text x="${at + 28}" y="${DH - 12}" font-size="12">${escapeHtml(o.name.slice(0, 16))}</text>`,
+    );
+  });
   if (lo <= 0 && hi >= 0)
     parts.push(
       `<line x1="${m.left}" x2="${W - m.right}" y1="${y(0)}" y2="${y(0)}" stroke="#888" stroke-width="1"/>`,
     );
-  // Hover bands (line and candle): the date and every series' value there — exact (#306), with the volume and,
-  // for a value that is not the day's final close, its as-of (장중 · 지연).
-  if (d.type !== "bar")
-    d.labels.forEach((l, i) => {
-      const lines = d.series.flatMap((s) => {
-        const vol = s.volume
-          ? ` · 거래량 ${s.volume[i] === null || s.volume[i] === undefined ? "없음" : tip.format(s.volume[i])}`
-          : "";
-        const asOf = s.asOf?.[i] ? ` · ${s.asOf[i]}` : "";
-        const q = d.type === "candle" ? s.ohlc?.[i] : undefined;
-        if (q)
-          return [
-            `${s.name}: 시가 ${tip.format(q[0])} · 고가 ${tip.format(q[1])} · 저가 ${tip.format(q[2])} · 종가 ${tip.format(q[3])}${unit}${vol}${asOf}`,
-          ];
-        const v = s.values[i];
-        if (v === null || v === undefined)
-          // No price in this basis (a date before the first exchange rate): its volume is still read (#306).
-          return s.volume?.[i] !== null && s.volume?.[i] !== undefined
-            ? [`${s.name}: 환산 가격 없음 · 거래량 ${tip.format(s.volume[i])}${asOf}`]
-            : [];
-        // A candle day with a close but no open/high/low: no candle is drawn — say why (review #111).
-        const none = d.type === "candle" ? " (시가·고가·저가 없음)" : "";
-        return [`${s.name}: ${tip.format(v)}${unit}${none}${vol}${asOf}`];
-      });
-      if (!lines.length) return;
-      parts.push(
-        `<rect class="hit" x="${(x(i) - band / 2).toFixed(2)}" y="${m.top}" width="${band.toFixed(2)}" height="${ph}" fill="#888" fill-opacity="0"><title>${escapeHtml([l, ...lines].join("\n"))}</title></rect>`,
-      );
+  // Hover bands (line and candle): the date and every value there — exact (#306), with the volume and, for a value
+  // that is not the day's final close, its as-of (장중 · 지연); then the indicators' values of that day (#402). The
+  // price and the panels say the same.
+  const tips = d.labels.map((l, i) => {
+    if (d.type === "bar") return "";
+    const lines = d.series.flatMap((s) => {
+      const vol = s.volume
+        ? ` · 거래량 ${s.volume[i] === null || s.volume[i] === undefined ? "없음" : tip.format(s.volume[i])}`
+        : "";
+      const asOf = s.asOf?.[i] ? ` · ${s.asOf[i]}` : "";
+      const q = d.type === "candle" ? s.ohlc?.[i] : undefined;
+      if (q)
+        return [
+          `${s.name}: 시가 ${tip.format(q[0])} · 고가 ${tip.format(q[1])} · 저가 ${tip.format(q[2])} · 종가 ${tip.format(q[3])}${unit}${vol}${asOf}`,
+        ];
+      const v = s.values[i];
+      if (v === null || v === undefined)
+        // No price in this basis (a date before the first exchange rate): its volume is still read (#306).
+        return s.volume?.[i] !== null && s.volume?.[i] !== undefined
+          ? [`${s.name}: 환산 가격 없음 · 거래량 ${tip.format(s.volume[i])}${asOf}`]
+          : [];
+      // A candle day with a close but no open/high/low: no candle is drawn — say why (review #111).
+      const none = d.type === "candle" ? " (시가·고가·저가 없음)" : "";
+      return [`${s.name}: ${tip.format(v)}${unit}${none}${vol}${asOf}`];
     });
+    const stamp = d.series[0]?.asOf?.[i] ? ` · ${d.series[0].asOf[i]}` : "";
+    for (const o of overlays) {
+      const v = o.values[i] ?? null;
+      if (v !== null) lines.push(`${o.name}: ${tip.format(v)}${unit}${stamp}`);
+    }
+    for (const p of panes)
+      for (const s of p.series) {
+        const v = s.values[i] ?? null;
+        if (v !== null)
+          lines.push(`${s.name} ${p.label}: ${tip.format(v)}${s.asOf?.[i] ? ` · ${s.asOf[i]}` : ""}`);
+      }
+    return lines.length ? escapeHtml([l, ...lines].join("\n")) : "";
+  });
+  parts.push(...hoverBands(tips, x, band, m.top, ph));
   if (d.yLabel)
     parts.push(
       `<text transform="translate(14 ${m.top + ph / 2}) rotate(-90)" text-anchor="middle" font-size="12">${escapeHtml(d.yLabel)}</text>`,
@@ -471,7 +518,7 @@ function drawSvg(d: Drawing): string {
     parts.push(
       `<text x="${m.left + pw / 2}" y="${m.top + ph + 38}" text-anchor="middle" font-size="12">${escapeHtml(d.xLabel)}</text>`,
     );
-  panes.forEach((p, i) => parts.push(...drawPane(p, d.labels, m.left, pw, DH + i * CHART_PANE_HEIGHT)));
+  panes.forEach((p, i) => parts.push(...drawPane(p, tips, m.left, pw, DH + i * CHART_PANE_HEIGHT)));
   footer.forEach((l, i) =>
     parts.push(
       `<text x="8" y="${H - 6 - (footer.length - 1 - i) * 16}" font-size="${FOOTER_FONT}">${escapeHtml(l)}</text>`,
@@ -492,14 +539,21 @@ export function chartSvg(spec: FinanceChartSpec): string {
 }
 
 /** One series set to switch to: the chart's own (first) and its views (원화·달러 기준, #31). */
-function seriesSets(spec: ChartSpec) {
+function seriesSets(spec: FinanceChartSpec) {
   return [
-    { label: spec.seriesLabel ?? "기본", yLabel: spec.yLabel, unit: spec.unit, series: spec.series },
+    {
+      label: spec.seriesLabel ?? "기본",
+      yLabel: spec.yLabel,
+      unit: spec.unit,
+      series: spec.series,
+      overlays: spec.overlays,
+    },
     ...(spec.views ?? []).map((v) => ({
       label: v.label,
       yLabel: v.yLabel ?? spec.yLabel,
       unit: v.unit ?? spec.unit,
       series: v.series,
+      overlays: v.overlays,
     })),
   ];
 }
@@ -575,7 +629,8 @@ export function chartPage(title: string, spec: FinanceChartSpec): string {
         ...(s.volume ? { volume: s.volume.slice(start) } : {}),
         ...(s.asOf ? { asOf: s.asOf.slice(start) } : {}),
       })),
-      // The panels (#402): the same window, the same values in every basis.
+      // The indicators (#402): the same window — the lines over the price in this basis, the panels the same in every.
+      overlays: set.overlays?.map((o) => ({ ...o, values: o.values.slice(start) })),
       panes: spec.panes?.map((p) => ({
         ...p,
         series: p.series.map((s) => ({

@@ -44,9 +44,12 @@ export function chartOf(content: string): FinanceChartSpec | undefined {
   }
 }
 
-/** Lines a text takes at `size` px in `width` px (estimated, generous). */
+/**
+ * Lines a text takes at `size` px in `width` px (estimated, generous): 8% wider than the estimate, as the system font
+ * of another device may be — a long note (#402: how four indicators were computed) took one line more on Linux.
+ */
 const lines = (s: string, size: number, width: number) =>
-  Math.max(1, Math.ceil(textWidth(s, size) / Math.max(40, width)));
+  Math.max(1, Math.ceil((textWidth(s, size) * 1.08) / Math.max(40, width)));
 
 /**
  * The frame's height for the chart page at `width` px (`serve.ts` `chartPage`: 16px padding, the 기준·확대 switches,

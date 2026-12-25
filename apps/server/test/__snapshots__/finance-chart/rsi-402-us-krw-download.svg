@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 624" width="100%" role="img" aria-label="AAPL 1개월 가격·RSI" font-family="system-ui,sans-serif" fill="currentColor"><text x="380" y="24" text-anchor="middle" font-size="16" font-weight="600">AAPL 1개월 가격·RSI</text><line x1="72" x2="744" y1="356" y2="356" stroke="#8884" stroke-width="1"/><text x="66" y="360" text-anchor="end" font-size="11">503,009</text><line x1="72" x2="744" y1="276.9999999999999" y2="276.9999999999999" stroke="#8884" stroke-width="1"/><text x="66" y="280.9999999999999" text-anchor="end" font-size="11">512,527</text><line x1="72" x2="744" y1="198.00000000000026" y2="198.00000000000026" stroke="#8884" stroke-width="1"/><text x="66" y="202.00000000000026" text-anchor="end" font-size="11">522,046</text><line x1="72" x2="744" y1="119.00000000000011" y2="119.00000000000011" stroke="#8884" stroke-width="1"/><text x="66" y="123.00000000000011" text-anchor="end" font-size="11">531,564</text><line x1="72" x2="744" y1="40" y2="40" stroke="#8884" stroke-width="1"/><text x="66" y="44" text-anchor="end" font-size="11">541,082</text><text x="86.6086956521739" y="374" text-anchor="middle" font-size="11">2026-10-14</text><text x="174.26086956521738" y="374" text-anchor="middle" font-size="11">2026-10-19</text><text x="261.9130434782609" y="374" text-anchor="middle" font-size="11">2026-10-22</text><text x="349.5652173913043" y="374" text-anchor="middle" font-size="11">2026-10-27</text><text x="437.2173913043478" y="374" text-anchor="middle" font-size="11">2026-10-30</text><text x="524.8695652173913" y="374" text-anchor="middle" font-size="11">2026-11-04</text><text x="612.5217391304348" y="374" text-anchor="middle" font-size="11">2026-11-09</text><text x="700.1739130434783" y="374" text-anchor="middle" font-size="11">2026-11-12</text><polyline class="line" points="86.61,294.96 115.83,341.64 145.04,329.40 174.26,310.10 203.48,270.54 232.70,314.23 261.91,225.79 291.13,218.46 320.35,213.47 349.57,254.72 378.78,214.06 408.00,169.48 437.22,158.50 466.43,133.19 495.65,159.16 524.87,123.49 554.09,54.36 583.30,79.73 612.52,135.27 641.74,91.12 670.96,65.75 700.17,81.32 729.39,125.27" fill="none" stroke="#2f6fb0" stroke-width="2"/><rect x="72" y="398" width="12" height="12" fill="#2f6fb0"/><text x="88" y="408" font-size="12">AAPL</text><rect class="hit" x="72.00" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-14
+AAPL: 510,364 KRW
+AAPL RSI(14): 56.59</title></rect><rect class="hit" x="101.22" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-15
+AAPL: 504,740 KRW
+AAPL RSI(14): 51.33</title></rect><rect class="hit" x="130.43" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-16
+AAPL: 506,214 KRW
+AAPL RSI(14): 50.99</title></rect><rect class="hit" x="159.65" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-19
+AAPL: 508,539 KRW
+AAPL RSI(14): 53.01</title></rect><rect class="hit" x="188.87" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-20
+AAPL: 513,306 KRW
+AAPL RSI(14): 55.6</title></rect><rect class="hit" x="218.09" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-21
+AAPL: 508,042 KRW
+AAPL RSI(14): 51.63</title></rect><rect class="hit" x="247.30" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-22
+AAPL: 518,697 KRW
+AAPL RSI(14): 58.26</title></rect><rect class="hit" x="276.52" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-23
+AAPL: 519,580 KRW
+AAPL RSI(14): 60.11</title></rect><rect class="hit" x="305.74" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-26
+AAPL: 520,182 KRW
+AAPL RSI(14): 59.73</title></rect><rect class="hit" x="334.96" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-27
+AAPL: 515,212 KRW
+AAPL RSI(14): 55.03</title></rect><rect class="hit" x="364.17" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-28
+AAPL: 520,111 KRW
+AAPL RSI(14): 57.49</title></rect><rect class="hit" x="393.39" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-29
+AAPL: 525,482 KRW
+AAPL RSI(14): 60.96</title></rect><rect class="hit" x="422.61" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-10-30
+AAPL: 526,804 KRW
+AAPL RSI(14): 63.09</title></rect><rect class="hit" x="451.83" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-02
+AAPL: 529,854 KRW
+AAPL RSI(14): 65.05</title></rect><rect class="hit" x="481.04" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-03
+AAPL: 526,725 KRW
+AAPL RSI(14): 61.67</title></rect><rect class="hit" x="510.26" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-04
+AAPL: 531,022 KRW
+AAPL RSI(14): 64.27</title></rect><rect class="hit" x="539.48" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-05
+AAPL: 539,351 KRW
+AAPL RSI(14): 68.23</title></rect><rect class="hit" x="568.70" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-06
+AAPL: 536,295 KRW
+AAPL RSI(14): 62.96</title></rect><rect class="hit" x="597.91" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-09
+AAPL: 529,603 KRW
+AAPL RSI(14): 54.87</title></rect><rect class="hit" x="627.13" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-10
+AAPL: 534,923 KRW
+AAPL RSI(14): 59.52</title></rect><rect class="hit" x="656.35" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-11
+AAPL: 537,979 KRW
+AAPL RSI(14): 61.33</title></rect><rect class="hit" x="685.57" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-12
+AAPL: 536,103 KRW
+AAPL RSI(14): 61.24</title></rect><rect class="hit" x="714.78" y="40" width="29.22" height="316" fill="#888" fill-opacity="0"><title>2026-11-13
+AAPL: 530,808 KRW
+AAPL RSI(14): 57.12</title></rect><text transform="translate(14 198) rotate(-90)" text-anchor="middle" font-size="12">가격 (KRW)</text><text x="408" y="394" text-anchor="middle" font-size="12">날짜</text><g class="pane"><text x="72" y="432" font-size="12">RSI(14)</text><line x1="72" x2="744" y1="540.00" y2="540.00" stroke="#8884" stroke-width="1"/><text x="66" y="544" text-anchor="end" font-size="11">0</text><line class="guide" stroke-dasharray="4 3" x1="72" x2="744" y1="510.00" y2="510.00" stroke="#888" stroke-width="1"/><text x="66" y="514" text-anchor="end" font-size="11">30</text><line class="guide" stroke-dasharray="4 3" x1="72" x2="744" y1="470.00" y2="470.00" stroke="#888" stroke-width="1"/><text x="66" y="474" text-anchor="end" font-size="11">70</text><line x1="72" x2="744" y1="440.00" y2="440.00" stroke="#8884" stroke-width="1"/><text x="66" y="444" text-anchor="end" font-size="11">100</text><polyline class="line rsi" points="86.61,483.41 115.83,488.67 145.04,489.01 174.26,486.99 203.48,484.40 232.70,488.37 261.91,481.74 291.13,479.89 320.35,480.27 349.57,484.97 378.78,482.51 408.00,479.04 437.22,476.91 466.43,474.95 495.65,478.33 524.87,475.73 554.09,471.77 583.30,477.04 612.52,485.13 641.74,480.48 670.96,478.67 700.17,478.76 729.39,482.88" fill="none" stroke="#7b5ea7" stroke-width="2"/><rect class="hit" x="72.00" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-14
+AAPL: 510,364 KRW
+AAPL RSI(14): 56.59</title></rect><rect class="hit" x="101.22" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-15
+AAPL: 504,740 KRW
+AAPL RSI(14): 51.33</title></rect><rect class="hit" x="130.43" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-16
+AAPL: 506,214 KRW
+AAPL RSI(14): 50.99</title></rect><rect class="hit" x="159.65" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-19
+AAPL: 508,539 KRW
+AAPL RSI(14): 53.01</title></rect><rect class="hit" x="188.87" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-20
+AAPL: 513,306 KRW
+AAPL RSI(14): 55.6</title></rect><rect class="hit" x="218.09" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-21
+AAPL: 508,042 KRW
+AAPL RSI(14): 51.63</title></rect><rect class="hit" x="247.30" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-22
+AAPL: 518,697 KRW
+AAPL RSI(14): 58.26</title></rect><rect class="hit" x="276.52" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-23
+AAPL: 519,580 KRW
+AAPL RSI(14): 60.11</title></rect><rect class="hit" x="305.74" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-26
+AAPL: 520,182 KRW
+AAPL RSI(14): 59.73</title></rect><rect class="hit" x="334.96" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-27
+AAPL: 515,212 KRW
+AAPL RSI(14): 55.03</title></rect><rect class="hit" x="364.17" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-28
+AAPL: 520,111 KRW
+AAPL RSI(14): 57.49</title></rect><rect class="hit" x="393.39" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-29
+AAPL: 525,482 KRW
+AAPL RSI(14): 60.96</title></rect><rect class="hit" x="422.61" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-10-30
+AAPL: 526,804 KRW
+AAPL RSI(14): 63.09</title></rect><rect class="hit" x="451.83" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-02
+AAPL: 529,854 KRW
+AAPL RSI(14): 65.05</title></rect><rect class="hit" x="481.04" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-03
+AAPL: 526,725 KRW
+AAPL RSI(14): 61.67</title></rect><rect class="hit" x="510.26" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-04
+AAPL: 531,022 KRW
+AAPL RSI(14): 64.27</title></rect><rect class="hit" x="539.48" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-05
+AAPL: 539,351 KRW
+AAPL RSI(14): 68.23</title></rect><rect class="hit" x="568.70" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-06
+AAPL: 536,295 KRW
+AAPL RSI(14): 62.96</title></rect><rect class="hit" x="597.91" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-09
+AAPL: 529,603 KRW
+AAPL RSI(14): 54.87</title></rect><rect class="hit" x="627.13" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-10
+AAPL: 534,923 KRW
+AAPL RSI(14): 59.52</title></rect><rect class="hit" x="656.35" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-11
+AAPL: 537,979 KRW
+AAPL RSI(14): 61.33</title></rect><rect class="hit" x="685.57" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-12
+AAPL: 536,103 KRW
+AAPL RSI(14): 61.24</title></rect><rect class="hit" x="714.78" y="440" width="29.22" height="100" fill="#888" fill-opacity="0"><title>2026-11-13
+AAPL: 530,808 KRW
+AAPL RSI(14): 57.12</title></rect></g><text x="8" y="570" font-size="11">출처 AAPL: Yahoo Finance · 2026-10-14 ~ 2026-11-13 16:00 ET 종가</text><text x="8" y="586" font-size="11">환율: Yahoo Finance USD/KRW 일별 환율 — 각 날짜의 값을 그날(현지 날짜) 이하의 가장 최근 환율로 환산. 최근 환율 1411.76 (2026-11-13 종가 (11-14</text><text x="8" y="602" font-size="11">07:00 KST))</text><text x="8" y="618" font-size="11">RSI(14): 서버가 일봉 종가로 계산(와일더 방식, 소수점 아래 2자리) — 계산에 쓴 이력 2025-12-26부터.</text></svg>

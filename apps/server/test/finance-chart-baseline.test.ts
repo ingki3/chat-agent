@@ -139,6 +139,36 @@ describe("the finance charts of before #402 are unchanged (C5, C7)", () => {
     );
   });
 
+  it("the RSI charts of #402's first PR: stored content, table and drawing; only the hover text of a day may change", async () => {
+    const make = await charts();
+    const sha = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+    /** The drawing without what a day says when pointed at. */
+    const noTips = (text: string) => text.replace(/(<rect class="hit"[^>]*>)<title>[^<]*<\/title>/g, "$1");
+    const still: Record<string, Record<string, string>> = {};
+    for (const [name, input] of Object.entries({
+      kr: { symbols: ["005930"], indicators: ["rsi14"] },
+      "us-krw": { symbols: ["AAPL"], currency: "KRW", indicators: ["rsi14"] },
+    }))
+      for (const range of ["1mo", "6mo"]) {
+        const files = await make({ ...input, range });
+        still[`${name} ${range}`] = {
+          "chart.json": sha(files["chart.json"]),
+          "table.json": sha(files["table.json"]),
+          "page.html": sha(noTips(files["page.html"])),
+          "download.svg": sha(noTips(files["download.svg"])),
+        };
+        if (range === "1mo")
+          for (const file of ["chart.json", "page.html", "download.svg"] as const)
+            await expect(files[file] + "\n", `${name} ${file}`).toMatchFileSnapshot(
+              `${DIR}/rsi-402-${name}-${file}`,
+            );
+      }
+    // Never regenerated for the later indicators; the pages above were once, for the shared hover text.
+    await expect(JSON.stringify(still, null, 1) + "\n").toMatchFileSnapshot(
+      `${DIR}/rsi-402-without-hover-hashes.json`,
+    );
+  });
+
   it("the public histories keep their own rows and their 260-row limit (C3)", async () => {
     const svc = new FinanceService(worker, async () => ({ url: "http://127.0.0.1:9", port: 9 }), {
       now: () => SATURDAY,

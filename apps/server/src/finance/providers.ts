@@ -682,7 +682,8 @@ const usHistory: ToolImpl = {
 };
 
 // Technical indicators, computed here from the daily closes (oldest first).
-const sma = (xs: number[], n: number) =>
+/** Simple moving average of the last `n` — also the lines over the chart's price, day by day (#402). */
+export const sma = (xs: number[], n: number) =>
   xs.length >= n ? xs.slice(-n).reduce((a, b) => a + b, 0) / n : null;
 function emaSeries(xs: number[], n: number): number[] {
   const k = 2 / (n + 1);
