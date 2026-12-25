@@ -1223,7 +1223,11 @@ function blocksOf(md: string): Blocks {
     // The mark of a quote going on is one the containers inside do not end before: the blank lines over it are the
     // innermost one's and make its list loose (indented code's, if it goes on). So is a footnote's indent, and then
     // another container starts (a line with none is read before they end).
-    if (blank && (facts.blankFrom(r) ? inQuote : starts && inPrefixed && !sibling)) {
+    // Review round 14: a blank line in fewer quotes is a lazy one: micromark ends what it leaves after the line before,
+    // so before its marks (`document.js`) — unless it is the text's last with nothing after them: no line is read there,
+    // and the containers end after those marks, at the text's end.
+    const marksInside = inQuote && (stack[matched]?.kind !== "quote" || (end === "" && r === line.length));
+    if (blank && (facts.blankFrom(r) ? marksInside : starts && inPrefixed && !sibling)) {
       const top = stack.at(-1);
       const list =
         lapsed && lapse
