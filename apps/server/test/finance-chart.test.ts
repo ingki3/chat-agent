@@ -4,6 +4,7 @@ import {
   ChartSpec,
   chartIndicators,
   chartShapeOk,
+  exactNumber,
   FinanceChartSpec,
   TableData,
   type FinanceMeta,
@@ -966,13 +967,19 @@ describe("tooltips and sources are never cut (#306)", () => {
 
 describe("indicators on the price line and the candles (#402)", () => {
   const RSI = { indicators: ["rsi14"] };
-  const FOUR = ["sma20", "sma50", "sma200", "rsi14"];
+  /** Every indicator, in the order of the drawing. */
+  const ALL = ["sma20", "sma50", "sma200", "rsi14", "macd"];
   const LABEL: Record<string, string> = {
     sma20: "20일 이동평균",
     sma50: "50일 이동평균",
     sma200: "200일 이동평균",
     rsi14: "RSI(14)",
+    macd: "MACD(12, 26, 9)",
   };
+  /** The table columns and the summary's names of an indicator: one of each a value. */
+  const MACD = ["MACD", "MACD 신호선", "MACD 막대"];
+  const columnsOf = (id: string) => (id === "macd" ? MACD : [LABEL[id]!]);
+  const keysOf = (id: string) => (id === "macd" ? ["macd", "macdSignal", "macdHistogram"] : [id]);
   /** The drawing without what a day says when pointed at. */
   const noTips = (svg: string) => svg.replace(/<title>[^<]*<\/title>/g, "");
   const day = (i: number) => new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
@@ -1014,6 +1021,15 @@ describe("indicators on the price line and the candles (#402)", () => {
     b.table.data.rows.map((r) => r[b.table.data.columns.indexOf(name)]);
   const rsiOf = (b: BuiltArtifacts) => column(b, "RSI(14)") as (number | null)[];
   const paneOf = (b: BuiltArtifacts) => b.chart.spec.panes![0]!.series[0]!;
+  /** The MACD panel's line, signal line and bars, by day. */
+  const macdPane = (b: BuiltArtifacts) => {
+    const pane = b.chart.spec.panes?.find((p) => p.kind === "macd");
+    return pane && b.chart.spec.labels.map((_, i) => pane.series.map((x) => x.values[i]));
+  };
+  const macdCells = (b: BuiltArtifacts) => {
+    const cells = MACD.map((name) => column(b, name));
+    return b.table.data.rows.map((_, i) => cells.map((c) => c[i]));
+  };
   /** Every URL a call asks, in order. */
   async function asked(input: ChartInput, now = SATURDAY) {
     const urls: string[] = [];
@@ -1055,7 +1071,7 @@ describe("indicators on the price line and the candles (#402)", () => {
       52.52,
       55.01,
     ];
-    const b = buildFinanceArtifacts(lineOf(closes, 0, FOUR));
+    const b = buildFinanceArtifacts(lineOf(closes, 0, ALL));
     expect(rsiOf(b)).toEqual(expected);
     // 20-day sums 2101, 2108, 2116, … over 20.
     expect(column(b, LABEL.sma20!)).toEqual([
@@ -1073,6 +1089,64 @@ describe("indicators on the price line and the candles (#402)", () => {
       107.4,
     ]);
     expect(column(b, LABEL.sma50!)).toEqual(Array(30).fill(null));
+    // MACD in exact fractions, from the first close on: EMA 12 is 100, then 2/13 of the new close and 11/13 of it
+    // (100.3077 on day 2), EMA 26 with 2/27 (100.1481); the signal 1/5 of their difference and 4/5 of itself. The bars
+    // are the difference before rounding: 0.2030 and 0.0661 on day 3, but 0.1368.
+    const macd = [
+      [0, 0, 0],
+      [0.1595, 0.0319, 0.1276],
+      [0.203, 0.0661, 0.1368],
+      [0.3942, 0.1317, 0.2625],
+      [0.4598, 0.1973, 0.2624],
+      [0.6654, 0.291, 0.3745],
+      [0.7392, 0.3806, 0.3586],
+      [0.9482, 0.4941, 0.454],
+      [1.0213, 0.5996, 0.4217],
+      [1.2265, 0.7249, 0.5015],
+      [1.2935, 0.8386, 0.4548],
+      [1.4908, 0.9691, 0.5217],
+      [1.5486, 1.085, 0.4636],
+      [1.7358, 1.2151, 0.5207],
+      [1.7829, 1.3287, 0.4542],
+      [1.7995, 1.4229, 0.3767],
+      [1.8718, 1.5126, 0.3591],
+      [1.9868, 1.6075, 0.3794],
+      [1.8948, 1.6649, 0.2299],
+      [1.8011, 1.6922, 0.1089],
+      [1.7071, 1.6952, 0.012],
+      [1.8534, 1.7268, 0.1266],
+      [1.8671, 1.7549, 0.1122],
+      [1.7768, 1.7593, 0.0175],
+      [1.606, 1.7286, -0.1226],
+      [1.6135, 1.7056, -0.0921],
+      [1.6009, 1.6846, -0.0837],
+      [1.2537, 1.5985, -0.3447],
+      [1.0472, 1.4882, -0.441],
+      [0.9532, 1.3812, -0.428],
+    ];
+    expect(macdCells(b)).toEqual(macd);
+    expect(macdPane(b)).toEqual(macd);
+  });
+
+  it("C2, C15: 29 and 30 days of closes, those before the first day counted: no MACD, then every day of it", () => {
+    const closes = [...Array(30)].map((_, i) => 100 + ((i * 3) % 7));
+    const missing = "MACD(12, 26, 9)를 계산할 이력이 모자라요.";
+    for (const before of [0, 12]) {
+      const short = buildFinanceArtifacts(lineOf(closes.slice(1), before, ["macd"]));
+      expect(short.chart.spec.panes).toBeUndefined();
+      expect(short.chart.spec.notes).toEqual([missing]); // one line for the three values
+      expect(macdCells(short)).toEqual(Array(29 - before).fill([null, null, null]));
+      const b = buildFinanceArtifacts(lineOf(closes, before, ["macd"]));
+      expect(
+        macdPane(b)!
+          .flat()
+          .every((v) => typeof v === "number"),
+      ).toBe(true);
+      expect(macdPane(b)).toEqual(macdCells(b));
+      expect(b.chart.spec.notes).toEqual([
+        "MACD(12, 26, 9): 서버가 일봉 종가로 계산(EMA는 첫 종가부터, 소수점 아래 4자리) — 계산에 쓴 이력 2026-01-01부터.",
+      ]);
+    }
   });
 
   /** An independent reference: each mean written out as a weighted sum (13/14 per day), not updated day by day. */
@@ -1108,14 +1182,31 @@ describe("indicators on the price line and the candles (#402)", () => {
       const sum = units.slice(at - n + 1, at + 1).reduce((a, b) => a + b, 0n);
       return Number((2n * sum + BigInt(n)) / (2n * BigInt(n))) / 10_000; // half up
     };
-    const whole = buildFinanceArtifacts(lineOf(closes, 0, FOUR));
-    const shown = buildFinanceArtifacts(lineOf(closes, 200, FOUR));
+    const whole = buildFinanceArtifacts(lineOf(closes, 0, ALL));
+    const shown = buildFinanceArtifacts(lineOf(closes, 200, ALL));
     for (const n of [20, 50, 200]) {
       const means = closes.map((_, i) => mean(i, n));
       expect(column(whole, LABEL[`sma${n}`]!), `${n}`).toEqual(means);
       expect(column(shown, LABEL[`sma${n}`]!), `${n} shown`).toEqual(means.slice(200));
     }
     expect(rsiOf(shown)).toEqual(all.slice(200)); // asked with the averages: the same RSI
+    // MACD, against each mean written out as a weighted sum of all the closes, not updated day by day.
+    const ema = (xs: number[], n: number, at: number) => {
+      const keep = 1 - 2 / (n + 1);
+      let sum = xs[0]! * keep ** at;
+      for (let i = 1; i <= at; i++) sum += (1 - keep) * keep ** (at - i) * xs[i]!;
+      return sum;
+    };
+    const line = closes.map((_, i) => ema(closes, 12, i) - ema(closes, 26, i));
+    const macd = line.map((v, i) => {
+      const signal = ema(line, 9, i);
+      return [v, signal, v - signal].map((x) => Number(x.toFixed(4)));
+    });
+    expect(macdCells(whole)).toEqual(macd);
+    expect(macdPane(whole)).toEqual(macd);
+    expect(macdCells(shown)).toEqual(macd.slice(200));
+    expect(macdPane(shown)).toEqual(macd.slice(200));
+    expect(new Set(macd.map(String)).size).toBeGreaterThan(200);
   });
 
   it("C2: a mean exactly between two of four decimals is the product's own rounding (toFixed), as us_technicals'", () => {
@@ -1124,7 +1215,7 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(column(b, LABEL.sma200!).at(-1)).toBe(100);
   });
 
-  it("C1, C3, C8, C19: four indicators over four ranges, Korean and US, line and candles: the RSI chart's requests, values from the first day, drawn = the table", async () => {
+  it("C1, C3, C8, C19: every indicator over four ranges, Korean and US, line and candles: the RSI chart's requests, values from the first day, drawn = the table", async () => {
     let compared = 0;
     for (const symbol of ["AAPL", "005930"]) {
       const seen = new Map<string, number>();
@@ -1132,20 +1223,24 @@ describe("indicators on the price line and the candles (#402)", () => {
         for (const chart of ["line", "candle"] as const) {
           const what = `${symbol} ${range} ${chart}`;
           const rsi = await asked({ symbols: [symbol], range, ...RSI });
-          const { r, urls } = await asked({ symbols: [symbol], range, chart, indicators: FOUR });
+          const { r, urls } = await asked({ symbols: [symbol], range, chart, indicators: ALL });
           if (!r.ok || !rsi.r.ok) throw new Error("no data");
           expect(urls, what).toEqual(rsi.urls);
           const b = buildFinanceArtifacts(r.data);
           const spec = b.chart.spec;
           expect(rsiOf(b), what).toEqual(rsiOf(buildFinanceArtifacts(rsi.r.data)));
-          expect(spec.panes).toHaveLength(1);
+          expect(spec.panes!.map((p) => [p.kind, p.label])).toEqual([
+            ["rsi", "RSI(14)"],
+            ["macd", "MACD(12, 26, 9)"],
+          ]);
           expect(spec.overlays!.map((o) => [o.name, o.style])).toEqual([
             ["20일 이동평균", "solid"],
             ["50일 이동평균", "dash"],
             ["200일 이동평균", "dot"],
           ]);
           const dates = column(b, "날짜");
-          for (const o of spec.overlays!) {
+          const macd = spec.panes![1]!.series.map((x, i) => ({ name: MACD[i]!, values: x.values }));
+          for (const o of [...spec.overlays!, ...macd]) {
             expect(o.values.every((v) => typeof v === "number")).toBe(true);
             const cells = column(b, o.name);
             expect(spec.labels.map((d) => cells[dates.indexOf(d)])).toEqual(o.values);
@@ -1167,13 +1262,13 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(compared).toBeGreaterThan(1000);
   });
 
-  it("C19: every combination of the four, line and candles, in any order: one chart with what was asked and nothing else", () => {
+  it("C19: every combination of the five, line and candles, in any order: one chart with what was asked and nothing else", () => {
     const closes = [...Array(230)].map((_, i) => 100 + ((i * 7) % 13));
     const styles: Record<string, string> = {};
     for (const kind of ["line", "candle"] as const) {
       const plain = buildFinanceArtifacts(lineOf(closes, 200, [], kind));
-      for (let bits = 1; bits < 16; bits++) {
-        const ids = FOUR.filter((_, i) => bits & (1 << i));
+      for (let bits = 1; bits < 32; bits++) {
+        const ids = ALL.filter((_, i) => bits & (1 << i));
         const b = buildFinanceArtifacts(lineOf(closes, 200, ids, kind));
         const what = `${kind} ${ids.join()}`;
         expect(
@@ -1182,29 +1277,35 @@ describe("indicators on the price line and the candles (#402)", () => {
         ).toEqual(b);
         const { columns } = b.table.data;
         const at = plain.table.data.columns.indexOf("출처");
-        expect(columns, what).toEqual(
-          plain.table.data.columns.toSpliced(at, 0, ...ids.map((x) => LABEL[x]!)),
-        );
-        const averages = ids.filter((x) => x !== "rsi14");
+        expect(columns, what).toEqual(plain.table.data.columns.toSpliced(at, 0, ...ids.flatMap(columnsOf)));
+        const averages = ids.filter((x) => x.startsWith("sma"));
+        const under = ids.filter((x) => !averages.includes(x)); // RSI, then MACD
         const spec = b.chart.spec;
         expect(spec.overlays?.map((o) => o.name) ?? [], what).toEqual(averages.map((x) => LABEL[x]));
-        expect(spec.panes?.map((p) => p.label) ?? [], what).toEqual(ids.includes("rsi14") ? ["RSI(14)"] : []);
-        const names = [...(averages.length ? ["이동평균"] : []), ...(ids.includes("rsi14") ? ["RSI"] : [])];
+        expect(spec.panes?.map((p) => p.label) ?? [], what).toEqual(under.map((x) => LABEL[x]));
+        const names = [
+          ...(averages.length ? ["이동평균"] : []),
+          ...under.map((x) => (x === "macd" ? "MACD" : "RSI")),
+        ];
         expect(b.chart.title).toBe(`TEST 6개월 ${[kind === "line" ? "가격" : "캔들", ...names].join("·")}`);
         const how = [
           ...(averages.length ? ["이동평균: 단순 평균, 소수점 아래 4자리"] : []),
           ...(ids.includes("rsi14") ? ["RSI: 와일더 방식, 소수점 아래 2자리"] : []),
+          ...(ids.includes("macd") ? ["MACD: EMA는 첫 종가부터, 소수점 아래 4자리"] : []),
         ];
         expect(spec.notes, what).toEqual([
           `${ids.map((x) => LABEL[x]).join("·")}: 서버가 일봉 종가로 계산(${how.length > 1 ? how.join("; ") : how[0]!.replace(/^[^:]*: /, "")}) — 계산에 쓴 이력 2026-01-01부터.`,
         ]);
         const item = (b.summary as { items: Record<string, unknown>[] }).items[0]!;
         const before = (plain.summary as { items: Record<string, unknown>[] }).items[0]!;
-        expect(Object.keys(item)).toEqual([...Object.keys(before), ...ids]);
+        expect(Object.keys(item)).toEqual([...Object.keys(before), ...ids.flatMap(keysOf)]);
         const svg = chartSvg(spec);
         expect(svg.match(/<polyline class="line overlay"/g) ?? []).toHaveLength(averages.length);
-        expect(svg.match(/class="key"/g) ?? []).toHaveLength(averages.length); // the legend
-        expect(svg.match(/<g class="pane">/g) ?? []).toHaveLength(ids.includes("rsi14") ? 1 : 0);
+        const price = svg.replace(/<g class="pane">.*<\/g>/s, "");
+        expect(price.match(/class="key"/g) ?? []).toHaveLength(averages.length); // the legend
+        expect(svg.match(/<g class="pane">/g) ?? []).toHaveLength(under.length);
+        expect(svg.match(/class="line rsi"/g) ?? []).toHaveLength(ids.includes("rsi14") ? 1 : 0);
+        expect(svg.match(/class="line macd"/g) ?? []).toHaveLength(ids.includes("macd") ? 2 : 0);
         // One look for one average, whatever is drawn with it — in the legend too.
         averages.forEach((x, i) => {
           const look = (el: string) =>
@@ -1213,9 +1314,9 @@ describe("indicators on the price line and the candles (#402)", () => {
           expect(look(svg.match(/<line class="key"[^>]*>/g)![i]!)).toBe(line);
           expect((styles[x] ??= line), what).toBe(line);
         });
-        // The height grows by the panel only.
+        // The height grows by the panels only.
         expect(/viewBox="0 0 760 (\d+)"/.exec(chartPage("t", { ...spec, sources: [], notes: [] }))![1]).toBe(
-          ids.includes("rsi14") ? "560" : "420",
+          String(420 + 140 * under.length),
         );
       }
     }
@@ -1224,14 +1325,15 @@ describe("indicators on the price line and the candles (#402)", () => {
 
   it("C4: all the values of a day are in one box, over the price and over the panel alike — the price axis holds every line", () => {
     const closes = [...Array(230)].map((_, i) => 1000 - i); // the 200-day mean far above the last closes
-    const b = buildFinanceArtifacts(lineOf(closes, 200, FOUR, "candle"));
+    const b = buildFinanceArtifacts(lineOf(closes, 200, ALL, "candle"));
     const svg = chartSvg(b.chart.spec);
     const last = b.chart.spec.labels.at(-1)!;
     const title =
       `${last}\nTEST: 시가 771 · 고가 771 · 저가 771 · 종가 771 USD · 거래량 1\n` +
-      "20일 이동평균: 780.5 USD\n50일 이동평균: 795.5 USD\n200일 이동평균: 870.5 USD\nTEST RSI(14): 0</title>";
-    expect(svg.split(title)).toHaveLength(3);
-    expect(/<g class="pane">[^]*<\/g>/.exec(svg)![0]).toContain(title);
+      "20일 이동평균: 780.5 USD\n50일 이동평균: 795.5 USD\n200일 이동평균: 870.5 USD\nTEST RSI(14): 0\n" +
+      "MACD(12, 26, 9): 선 -7 · 신호선 -7 · 막대 0 USD</title>";
+    expect(svg.split(title)).toHaveLength(4);
+    for (const pane of svg.match(/<g class="pane">[^]*?<\/g>/g)!) expect(pane).toContain(title);
     const ys = [...svg.matchAll(/<polyline class="line overlay" points="([^"]*)"/g)].flatMap((m) =>
       m[1]!.split(" ").map((p) => Number(p.split(",")[1])),
     );
@@ -1248,7 +1350,7 @@ describe("indicators on the price line and the candles (#402)", () => {
     };
     const plain = top([], 30);
     expect(top(["sma200"], 30)).toBe(plain);
-    for (const drawn of [["sma20"], ["rsi14"], ["sma20", "sma200"]])
+    for (const drawn of [["sma20"], ["rsi14"], ["macd"], ["sma20", "sma200"]])
       expect(top(drawn, 30)).toBeLessThan(plain);
   });
 
@@ -1277,7 +1379,7 @@ describe("indicators on the price line and the candles (#402)", () => {
       ["005930", "USD", "KRW"],
     ] as const) {
       const b = buildFinanceArtifacts(
-        await dataset({ symbols: [symbol], chart: "candle", currency, indicators: FOUR }),
+        await dataset({ symbols: [symbol], chart: "candle", currency, indicators: ALL }),
       );
       const spec = b.chart.spec;
       const view = spec.views![0]!;
@@ -1319,8 +1421,8 @@ describe("indicators on the price line and the candles (#402)", () => {
 
   it("C22, C23, C19: a button per drawn indicator, all on, in every combination; none for one that is not drawn", () => {
     const closes = [...Array(230)].map((_, i) => 100 + ((i * 7) % 13));
-    for (let bits = 0; bits < 16; bits++) {
-      const ids = FOUR.filter((_, i) => bits & (1 << i));
+    for (let bits = 0; bits < 32; bits++) {
+      const ids = ALL.filter((_, i) => bits & (1 << i));
       const { spec } = buildFinanceArtifacts(lineOf(closes, 200, ids, bits % 2 ? "candle" : "line")).chart;
       const want = ids.map((x, i) => [`ci${i}`, LABEL[x]!]);
       const html = chartPage("t", spec);
@@ -1329,16 +1431,21 @@ describe("indicators on the price line and the candles (#402)", () => {
       expect(html).not.toMatch(/<script/i);
     }
     // One month, one basis: no other switch — a button still, and no radio the keyboard would stop at.
-    const month = chartPage("t", buildFinanceArtifacts(lineOf(closes.slice(0, 220), 200, FOUR)).chart.spec);
-    expect(buttonsOf(month).inputs).toHaveLength(4);
+    const month = chartPage("t", buildFinanceArtifacts(lineOf(closes.slice(0, 220), 200, ALL)).chart.spec);
+    expect(buttonsOf(month).inputs).toHaveLength(5);
     expect(month).not.toContain('role="radiogroup"');
     expect(month.match(/<input type="radio"[^>]*>/g)).toEqual([
       '<input type="radio" name="cv" id="cv0" checked hidden>',
       '<input type="radio" name="cz" id="cz0" checked hidden>',
     ]);
     // C15: a line without enough history is not drawn and has no button.
-    const short = chartPage("t", buildFinanceArtifacts(lineOf(closes.slice(0, 60), 0, FOUR)).chart.spec);
-    expect(buttonsOf(short).inputs.map((x) => x[1])).toEqual(["20일 이동평균", "50일 이동평균", "RSI(14)"]);
+    const short = chartPage("t", buildFinanceArtifacts(lineOf(closes.slice(0, 60), 0, ALL)).chart.spec);
+    expect(buttonsOf(short).inputs.map((x) => x[1])).toEqual([
+      "20일 이동평균",
+      "50일 이동평균",
+      "RSI(14)",
+      "MACD(12, 26, 9)",
+    ]);
     // Without indicators nothing of it is there.
     const plain = chartPage("t", buildFinanceArtifacts(lineOf(closes, 200, [])).chart.spec);
     expect(plain).not.toMatch(/checkbox|\.ind|hidden|class="i\d/);
@@ -1346,9 +1453,9 @@ describe("indicators on the price line and the candles (#402)", () => {
 
   it("C22: each button has the rules of the other switches — on, keyboard focus — and hides its own drawing only", () => {
     const closes = [...Array(260)].map((_, i) => 100 + ((i * 7) % 13));
-    const html = chartPage("t", buildFinanceArtifacts(lineOf(closes, 200, FOUR, "candle")).chart.spec);
+    const html = chartPage("t", buildFinanceArtifacts(lineOf(closes, 200, ALL, "candle")).chart.spec);
     const rule = (s: string) => /<style>(.*?)<\/style>/.exec(html)![1]!.split(s).length - 1;
-    for (const i of [0, 1, 2, 3]) {
+    for (const i of [0, 1, 2, 3, 4]) {
       const label = `.controls label[for=ci${i}]`;
       expect(rule(`#ci${i}:not(:checked)~.views .i${i}{display:none}`)).toBe(1);
       expect(rule(`#ci${i}:checked~${label}{background:#2f6fb0;`)).toBe(1);
@@ -1366,7 +1473,8 @@ describe("indicators on the price line and the candles (#402)", () => {
         ),
       );
     expect(view).toMatch(/<g class="pane i3"><text[^>]*>RSI\(14\)<\/text>/);
-    expect(view.match(/class="(pane )?i\d"/g)).toHaveLength(4);
+    expect(view).toMatch(/<g class="pane i4"><text[^>]*>MACD\(12, 26, 9\) · USD<\/text>/);
+    expect(view.match(/class="(pane )?i\d"/g)).toHaveLength(5);
   });
 
   it("C22: the lines are matched by name — a basis without one of them still hides the right ones; names are escaped", () => {
@@ -1467,17 +1575,23 @@ describe("indicators on the price line and the candles (#402)", () => {
   });
 
   it("C2: the last value is us_technicals' own (0.01 at most), stamped as computed", async () => {
-    const b = buildFinanceArtifacts(await dataset({ symbols: ["AAPL"], range: "1y", indicators: FOUR }));
+    const b = buildFinanceArtifacts(await dataset({ symbols: ["AAPL"], range: "1y", indicators: ALL }));
     const t = await run(service())("us_technicals", { symbol: "AAPL" });
     if (!t.ok) throw new Error(t.code);
-    for (const id of FOUR) {
-      const own = (t.output as unknown as Record<string, { value: number }>)[id]!;
-      const mine = (b.summary as { items: Record<string, { value: number }>[] }).items[0]![id]!;
-      expect(tenThousandths(mine.value, own.value), id).toBeLessThanOrEqual(100);
-      expect({ ...mine, value: 0 }).toEqual({ ...own, value: 0 });
-      expect(mine).toMatchObject({ source: "Yahoo Finance (Agent Lee 계산)", kind: "computed" });
-      expect(mine.value).toBe(lastCell(b.table.data, "AAPL", LABEL[id]!));
-    }
+    for (const id of ALL)
+      for (const [i, key] of keysOf(id).entries()) {
+        const own = (t.output as unknown as Record<string, { value: number }>)[key]!;
+        const mine = (b.summary as { items: Record<string, { value: number }>[] }).items[0]![key]!;
+        expect(tenThousandths(mine.value, own.value), key).toBeLessThanOrEqual(100);
+        // The chart's MACD says its currency; `us_technicals` never did, and stays as it was.
+        expect({ ...mine, value: 0 }).toEqual({
+          ...own,
+          ...(id === "macd" ? { unit: "USD" } : {}),
+          value: 0,
+        });
+        expect(mine).toMatchObject({ source: "Yahoo Finance (Agent Lee 계산)", kind: "computed" });
+        expect(mine.value).toBe(lastCell(b.table.data, "AAPL", columnsOf(id)[i]!));
+      }
   });
 
   /** US answers made up here: the shown rows (oldest first), then the longer ones. */
@@ -1663,17 +1777,17 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(kr).toEqual(clean);
   });
 
-  it("#369 (C2), #402: weekend rows among the days shown and before them change no moving average, on the line or the candles", async () => {
+  it("#369 (C2), #402: weekend rows among the days shown and before them change no indicator, on the line or the candles", async () => {
     const days = ["2026-08-08", "2026-11-07"];
     for (const chart of ["line", "candle"] as const) {
-      const input: ChartInput = { symbols: ["AAPL"], range: "1mo", chart, indicators: FOUR };
+      const input: ChartInput = { symbols: ["AAPL"], range: "1mo", chart, indicators: ALL };
       const mixed = await built(input, days);
       expect(mixed.added).toBe(3); // the day shown in both answers, the earlier one in the longer history
       const clean = await built(input, []);
       expect(mixed.b).toEqual(clean.b);
-      // Every day shown has all four, so the 200 days before it are really in use.
-      for (const id of FOUR)
-        expect(column(clean.b, LABEL[id]!).every((v) => typeof v === "number")).toBe(true);
+      // Every day shown has all of them, so the 200 days before it are really in use.
+      for (const name of ALL.flatMap(columnsOf))
+        expect(column(clean.b, name).every((v) => typeof v === "number")).toBe(true);
     }
   });
 
@@ -1774,9 +1888,9 @@ describe("indicators on the price line and the candles (#402)", () => {
 
   it("C4: one day in two rows is one step of the calculation — the row the line draws — and both table rows show it", () => {
     const ds = lineOf(
-      [...Array(22)].map((_, i) => 100 + ((i * 3) % 7)),
+      [...Array(32)].map((_, i) => 100 + ((i * 3) % 7)),
       0,
-      ["sma20", "rsi14"],
+      ["sma20", "rsi14", "macd"],
     );
     if (ds.kind === "financials") throw new Error("kind");
     const rows = ds.symbols[0]!.rows;
@@ -1787,14 +1901,16 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(paneOf(twice)).toEqual(paneOf(same));
     expect(rsiOf(twice)).toEqual([...rsiOf(same).slice(0, 18), ...rsiOf(same).slice(17)]);
     expect(twice.chart.spec.overlays).toEqual(same.chart.spec.overlays);
+    expect(macdPane(twice)).toEqual(macdPane(same));
+    expect(macdCells(twice)).toEqual([...macdCells(same).slice(0, 18), ...macdCells(same).slice(17)]);
     expect(column(twice, LABEL.sma20!).slice(-3)).toEqual(column(same, LABEL.sma20!).slice(-3));
   });
 
   it("C4: a running last day is computed and named in the panel's tooltip as in its row", () => {
     const ds = lineOf(
-      [...Array(21)].map((_, i) => 100 + ((i * 3) % 7)),
+      [...Array(31)].map((_, i) => 100 + ((i * 3) % 7)),
       0,
-      ["sma20", "rsi14"],
+      ["sma20", "rsi14", "macd"],
     );
     if (ds.kind === "financials") throw new Error("kind");
     const last = ds.symbols[0]!.rows.at(-1)!;
@@ -1811,12 +1927,16 @@ describe("indicators on the price line and the candles (#402)", () => {
     const svg = chartSvg(b.chart.spec);
     const now = ` · ${last.date} 10:12 ET 장중 (지연)`;
     const [mean, before] = [column(b, LABEL.sma20!).at(-1), column(b, LABEL.sma20!).at(-2)];
+    const macd = (at: number) => {
+      const [line, signal, bar] = macdCells(b).at(at)!;
+      return `MACD(12, 26, 9): 선 ${line} · 신호선 ${signal} · 막대 ${bar} USD`;
+    };
     expect(svg).toContain(
-      `${last.date}\nTEST: ${last.close} USD${now}\n20일 이동평균: ${mean} USD${now}\nTEST RSI(14): ${v}${now}</title>`,
+      `${last.date}\nTEST: ${last.close} USD${now}\n20일 이동평균: ${mean} USD${now}\nTEST RSI(14): ${v}${now}\n${macd(-1)}${now}</title>`,
     );
     const prev = ds.symbols[0]!.rows.at(-2)!;
     expect(svg).toContain(
-      `${prev.date}\nTEST: ${prev.close} USD\n20일 이동평균: ${before} USD\nTEST RSI(14): ${rsiOf(b).at(-2)}</title>`,
+      `${prev.date}\nTEST: ${prev.close} USD\n20일 이동평균: ${before} USD\nTEST RSI(14): ${rsiOf(b).at(-2)}\n${macd(-2)}</title>`,
     );
   });
 
@@ -1828,7 +1948,7 @@ describe("indicators on the price line and the candles (#402)", () => {
     // 59.375 exactly: computed again each day, float noise crosses the rounding edge (59.38, 59.37, 59.38).
     const edge = [1000, 1015, ...Array<number>(13).fill(1004), ...Array<number>(22).fill(1005)];
     const held = rsiOf(buildFinanceArtifacts(lineOf(edge)));
-    expect(rsiOf(buildFinanceArtifacts(lineOf(edge, 0, FOUR)))).toEqual(held);
+    expect(rsiOf(buildFinanceArtifacts(lineOf(edge, 0, ALL)))).toEqual(held);
     expect(held.slice(15)).toEqual(Array(22).fill(held[15]));
     // The same when the stretch began before the first day shown; the next move is Wilder's own step over every day.
     expect(rsiOf(buildFinanceArtifacts(lineOf(edge, 20)))).toEqual(held.slice(20));
@@ -1842,7 +1962,11 @@ describe("indicators on the price line and the candles (#402)", () => {
   it("C5, C14: what it does not support is refused before any request — after the permission", async () => {
     for (const input of [
       { symbols: ["AAPL"], indicators: ["sma60"] },
-      { symbols: ["AAPL"], indicators: ["rsi14", "macd"] },
+      { symbols: ["AAPL"], indicators: ["rsi14", "MACD"] },
+      { symbols: ["AAPL"], indicators: ["macd", "macdSignal"] },
+      { symbols: ["AAPL"], indicators: ["bollinger"] },
+      { symbols: ["AAPL", "NVDA"], indicators: ["macd"] },
+      { symbols: ["AAPL"], chart: "financials", indicators: ["macd"] },
       { symbols: ["AAPL"], chart: "candle", indicators: ["sma20", "SMA50"] },
       { symbols: ["AAPL", "005930"], indicators: ["sma20"] },
       { symbols: ["AAPL", "NVDA"], chart: "candle", ...RSI },
@@ -1991,39 +2115,68 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(encodeBody("chart", { chart: b.chart.spec }).content).not.toContain("panes");
   });
 
-  it("C15: 10 and 150 trading days with all four: what can be computed is drawn, one line for each that is short", () => {
+  it("C15: 10 and 150 trading days with every one: what can be computed is drawn, one line for each that is short", () => {
     const at = (n: number) => {
       const closes = [...Array(n)].map((_, i) => 100 + ((i * 3) % 7));
-      const b = buildFinanceArtifacts(lineOf(closes, 0, FOUR, "candle"));
+      const b = buildFinanceArtifacts(lineOf(closes, 0, ALL, "candle"));
       encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec);
       return {
         lines: b.chart.spec.overlays?.map((o) => o.name) ?? [],
         panes: b.chart.spec.panes?.length ?? 0,
         notes: b.chart.spec.notes!,
-        last: FOUR.map(
-          (id) => (b.summary as { items: Record<string, { value: unknown }>[] }).items[0]![id]!.value,
+        last: ALL.flatMap(keysOf).map(
+          (key) => (b.summary as { items: Record<string, { value: unknown }>[] }).items[0]![key]!.value,
         ),
       };
     };
     const short = (id: string, blank?: number) =>
-      `${LABEL[id]}${id === "rsi14" ? "를" : "을"} 계산할 이력이 모자라요.${blank ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`;
+      `${LABEL[id]}${id.startsWith("sma") ? "을" : "를"} 계산할 이력이 모자라요.${blank ? ` 앞쪽 ${blank}거래일은 빈칸이에요.` : ""}`;
     expect(at(10)).toEqual({
       lines: [],
       panes: 0,
-      notes: FOUR.map((id) => short(id)),
-      last: Array(4).fill(null),
+      notes: ALL.map((id) => short(id)),
+      last: Array(7).fill(null),
     });
     const some = at(150);
     expect(some.lines).toEqual([LABEL.sma20, LABEL.sma50]);
-    expect(some.panes).toBe(1);
+    expect(some.panes).toBe(2);
     expect(some.notes).toEqual([
-      expect.stringMatching(/^20일 이동평균·50일 이동평균·RSI\(14\): 서버가 /),
+      expect.stringMatching(/^20일 이동평균·50일 이동평균·RSI\(14\)·MACD\(12, 26, 9\): 서버가 /),
       short("sma20", 19),
       short("sma50", 49),
       short("sma200"),
       short("rsi14", 14),
     ]);
-    expect(some.last.map((v) => typeof v)).toEqual(["number", "number", "object", "number"]);
+    expect(some.last.map((v) => typeof v)).toEqual([
+      "number",
+      "number",
+      "object",
+      ...Array<string>(4).fill("number"),
+    ]);
+  });
+
+  it("C15: 25 days, every indicator, a conversion and a candle without its open: one line an indicator, stored", async () => {
+    const rows = Array.from({ length: 25 }, (_, i) => ({
+      ...out(back(24 - i), 100 + ((i * 3) % 7)),
+      ...(i === 12 ? { open: null } : {}),
+    }));
+    const r = await fetchDataset(
+      { symbols: ["TEST"], range: "1mo", chart: "candle", currency: "KRW", indicators: ALL },
+      async (tool, input) =>
+        tool === "fx_usdkrw" ? run(service())(tool, input) : usRun(rows, rows)(tool, input),
+      () => true,
+      NOW,
+    );
+    if (!r.ok) throw new Error(r.code);
+    const { spec } = buildFinanceArtifacts(r.data).chart;
+    expect(spec.notes!.map((n) => n.replace(/(:|을|를) .*/s, ""))).toEqual([
+      "환율",
+      "시가·고가·저가가 없는 날은 캔들 없이 종가만 있어요(툴팁에 표시).",
+      "20일 이동평균·RSI(14)",
+      ...ALL.map((id) => LABEL[id]),
+    ]);
+    expect(spec.panes!.map((p) => p.kind)).toEqual(["rsi"]);
+    expect(() => encodeBody("chart", { chart: spec }, FinanceChartSpec)).not.toThrow();
   });
 
   it("C15, C7: no history before the first day: 14 empty days in the table and the panel, stored and drawn", () => {
@@ -2075,9 +2228,125 @@ describe("indicators on the price line and the candles (#402)", () => {
     expect(values(s.values.map(() => -1))).toThrow();
     expect(values(s.values.map(() => "50"))).toThrow();
     expect(bad([{ ...pane, series: [{ ...s, asOf: [null] }] }])).toThrow();
-    expect(bad([{ ...pane, kind: "macd" }])).toThrow();
+    expect(bad([{ ...pane, kind: "later" }])).toThrow();
     expect(bad([])).toThrow();
     expect(values(s.values.map(() => null))).not.toThrow(); // every number masked: still a chart
+    // The MACD panel: its currency and its three values in their own looks; RSI's shape under its name is refused, and
+    // so is the other way round.
+    const macd = buildFinanceArtifacts(lineOf(closes, 0, ["macd"])).chart.spec.panes![0]!;
+    const three = (change: (x: object, i: number) => object) =>
+      bad([{ ...macd, series: macd.series.map(change) }]);
+    expect(bad([macd])).not.toThrow();
+    expect(bad([pane, macd])).not.toThrow();
+    expect(bad([pane, macd, macd])).toThrow();
+    expect(bad([{ ...pane, kind: "macd" }])).toThrow();
+    expect(bad([{ ...macd, kind: "rsi" }])).toThrow();
+    expect(bad([{ ...macd, unit: undefined }])).toThrow();
+    expect(bad([{ ...macd, series: macd.series.slice(1) }])).toThrow();
+    expect(three((x) => ({ ...x, style: "dot" }))).toThrow();
+    expect(three((x, i) => (i === 2 ? { ...x, values: [1] } : x))).toThrow();
+    expect(three((x, i) => (i === 1 ? { ...x, asOf: [null] } : x))).toThrow();
+    expect(three((x) => ({ ...x, values: closes.map(() => null) }))).not.toThrow();
+    expect(ChartSpec.safeParse({ ...spec, panes: [macd] }).success).toBe(false);
+  });
+
+  it("C1, C6: the MACD panel: two lines and grey bars from a darker zero line, its axis with 0, one name for each in its legend", () => {
+    type Pane = NonNullable<FinanceChartSpec["panes"]>[number];
+    const drawn = (closes: number[]) => {
+      const b = buildFinanceArtifacts(lineOf(closes, 0, ["macd"]));
+      const pane = b.chart.spec.panes![0] as Extract<Pane, { kind: "macd" }>;
+      const svg = /<g class="pane">.*<\/g>/s.exec(chartSvg(b.chart.spec))![0];
+      const num = (el: string, name: string) => Number(new RegExp(` ${name}="([^"]*)"`).exec(el)![1]);
+      const lines = svg.match(/<line x1[^>]*>/g)!; // the grid, the darker line last
+      const zero = num(svg.match(/<line class="zero"[^>]*>/)![0], "y1");
+      const ticks = [...svg.matchAll(/<text x="66" y="([\d.]+)"[^>]*>([^<]*)<\/text>/g)].map((m) => ({
+        y: Number(m[1]) - 4,
+        v: Number(m[2]!.replace(/,/g, "")),
+      }));
+      return { pane, svg, num, lines, zero, ticks };
+    };
+    const up = [...Array(40)].map((_, i) => 100 + i * i); // every value above 0
+    const down = up.map((v) => 3000 - v); // below it
+    const both = [...Array(60)].map((_, i) => 100 + 10 * Math.sin(i / 5));
+    for (const closes of [up, down, both]) {
+      const { pane, svg, num, lines, zero, ticks } = drawn(closes);
+      expect(ticks.length).toBeGreaterThanOrEqual(3);
+      expect(ticks.find((t) => t.v === 0)!.y).toBeCloseTo(zero, 1);
+      // Every value at its height, between the first and the last tick: the axis is a straight one.
+      const [a, z] = [ticks[0]!, ticks.at(-1)!];
+      const y = (v: number) => a.y + ((v - a.v) / (z.v - a.v)) * (z.y - a.y);
+      const [top, bottom] = [Math.min(a.y, z.y), Math.max(a.y, z.y)];
+      expect([top, bottom]).toEqual([440, 540]);
+      const polylines = svg.match(/<polyline class="line macd"[^>]*>/g)!;
+      pane.series.slice(0, 2).forEach((s, i) => {
+        const points = /points="([^"]*)"/.exec(polylines[i]!)![1]!.split(" ");
+        expect(points).toHaveLength(closes.length);
+        points.forEach((p, at) => {
+          const got = Number(p.split(",")[1]);
+          expect(Math.abs(got - y(s.values[at]!))).toBeLessThan(0.02);
+          expect(got).toBeGreaterThanOrEqual(top);
+          expect(got).toBeLessThanOrEqual(bottom);
+        });
+      });
+      const bars = svg.match(/<rect class="macd-bar"[^>]*>/g)!;
+      expect(bars).toHaveLength(closes.length);
+      bars.forEach((bar, at) => {
+        const v = pane.series[2]!.values[at]!;
+        const [from, to] = [num(bar, "y"), num(bar, "y") + num(bar, "height")];
+        // A value above 0 stands on the zero line, one below hangs from it.
+        expect(Math.abs((v >= 0 ? to : from) - zero)).toBeLessThan(0.02);
+        expect(Math.abs((v >= 0 ? from : to) - y(v))).toBeLessThan(0.02);
+      });
+      // Told apart without colour: the line is whole, the signal dashed, the bars filled in neither candle colour.
+      expect(polylines.map((p) => p.includes("stroke-dasharray"))).toEqual([false, true]);
+      expect(new Set(polylines.map((p) => /stroke="([^"]*)"/.exec(p)![1])).size).toBe(2);
+      for (const bar of bars) expect(bar).toContain('fill="#888"');
+      expect(lines.every((l) => l.includes('stroke="#8884"'))).toBe(true);
+      expect(svg).not.toContain("#d9443a");
+      // The legend: right of the panel's name, each with its look, inside the drawing.
+      const legend = [...svg.matchAll(/<text x="([\d.]+)" y="432" font-size="12">([^<]*)<\/text>/g)];
+      expect(legend.map((m) => m[2])).toEqual(["MACD(12, 26, 9) · USD", "선", "신호선", "막대"]);
+      expect(svg.match(/<line class="key"[^>]*>/g)!.map((k) => k.includes("stroke-dasharray"))).toEqual([
+        false,
+        true,
+      ]);
+      expect(Number(legend.at(-1)![1])).toBeLessThan(744 - 24);
+      expect(Number(legend[1]![1])).toBeGreaterThan(300);
+    }
+  });
+
+  it("C1, C6, C22: in every basis the MACD panel is the same, in the stock's own currency, and follows the zoom", async () => {
+    for (const [symbol, currency, own] of [
+      ["AAPL", "KRW", "USD"],
+      ["005930", "USD", "KRW"],
+    ] as const) {
+      const b = buildFinanceArtifacts(
+        await dataset({ symbols: [symbol], currency, indicators: ["macd", "rsi14"] }),
+      );
+      const spec = b.chart.spec;
+      expect(b.table.data.columns.filter((c) => c.startsWith("MACD"))).toEqual(MACD); // no converted column
+      const html = chartPage(b.chart.title, spec);
+      const view = (si: number, zi: number) =>
+        html.slice(html.indexOf(`class="cv v${si} z${zi}"`)).split('<div class="cv ')[0]!;
+      const panel = (v: string) => /<g class="pane i1">.*?<\/g>/s.exec(v)![0];
+      for (const [zi, z] of zoomWindows(spec).entries()) {
+        expect(noTips(panel(view(1, zi)))).toBe(noTips(panel(view(0, zi))));
+        expect(panel(view(0, zi))).toContain(`>MACD(12, 26, 9) · ${own}</text>`);
+        const days = spec.labels.length - z.start;
+        expect(panel(view(0, zi)).match(/class="macd-bar"/g)).toHaveLength(days);
+        for (const si of [0, 1]) {
+          // What the first day of the window says: that day's cells, with their own currency in both bases.
+          const row = b.table.data.rows.findIndex((r) => r[0] === spec.labels[z.start]);
+          const [line, signal, bar] = macdCells(b)[row]!.map((v) => exactNumber(v as number));
+          expect(
+            /<title>([^<]*)<\/title>/
+              .exec(panel(view(si, zi)))![1]!
+              .split("\n")
+              .at(-1),
+          ).toMatch(`MACD(12, 26, 9): 선 ${line} · 신호선 ${signal} · 막대 ${bar} ${own}`);
+        }
+      }
+    }
   });
 
   it("C1, C6: the panel follows the zoom, is the same in every basis, and the download has both drawings", async () => {
@@ -2117,7 +2386,9 @@ describe("indicators on the price line and the candles (#402)", () => {
   });
 
   it("C9: the value with its computed label passes the source check; a figure without one is flagged", async () => {
-    const b = buildFinanceArtifacts(await dataset({ symbols: ["AAPL"], indicators: ["sma20", "rsi14"] }));
+    const b = buildFinanceArtifacts(
+      await dataset({ symbols: ["AAPL"], indicators: ["sma20", "rsi14", "macd"] }),
+    );
     const output = finalize(FINANCE_CHART_TOOL.name, b.summary);
     const label = "Yahoo Finance (Agent Lee 계산) · 2026-11-13 16:00 ET 계산값";
     expect((output.sources as { label: string }[]).filter((s) => s.label === label)).toHaveLength(1);
@@ -2130,9 +2401,14 @@ describe("indicators on the price line and the candles (#402)", () => {
         ] as MessagePart[],
         undefined,
       );
-    const item = (b.summary as { items: Record<"rsi14" | "sma20", { value: number }>[] }).items[0]!;
+    const item = (
+      b.summary as { items: Record<"rsi14" | "sma20" | "macd" | "macdSignal", { value: number }>[] }
+    ).items[0]!;
     expect(note(`AAPL의 RSI(14)는 ${item.rsi14.value}예요 (${label}).`)!.missing).toEqual([]);
     expect(note(`AAPL의 20일 이동평균은 ${item.sma20.value}달러예요 (${label}).`)!.missing).toEqual([]);
+    const macd = `MACD는 ${item.macd.value}달러, 신호선은 ${item.macdSignal.value}달러예요`;
+    expect(note(`AAPL의 ${macd} (${label}).`)!.missing).toEqual([]);
+    expect(note(`AAPL의 ${macd}.`)!.missing).toEqual(["source", "as_of"]);
     expect(note(`AAPL의 20일 이동평균은 ${item.sma20.value}달러예요.`)!.missing).toEqual(["source", "as_of"]);
     expect(note("AAPL은 RSI가 70을 넘으면 과매수예요.")!.missing).toEqual(["source", "as_of"]);
   });

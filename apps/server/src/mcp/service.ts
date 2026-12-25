@@ -2141,7 +2141,7 @@ export class McpService {
             shown:
               "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last value and the return with the labels of sources (the last value is a close only when its label says 종가)." +
               (data.indicators?.length
-                ? " The indicators in the chart (moving averages over the price, RSI(14) under it) are the server's own computation: do not compute or draw them again, and quote their values with their 계산값 label (null: the history is too short — say so)."
+                ? ` The indicators in the chart (moving averages over the price, RSI(14)${data.indicators.includes("macd") ? " and MACD(12, 26, 9)" : ""} under it) are the server's own computation: do not compute or draw them again, and quote their values with their 계산값 label (null: the history is too short — say so).`
                 : ""),
           }),
         ),

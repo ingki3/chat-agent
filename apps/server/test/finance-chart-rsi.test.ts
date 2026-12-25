@@ -25,6 +25,7 @@ import { buildApp } from "../src/app.js";
 import { checkStructured } from "../src/artifacts/store.js";
 import { loadConfig } from "../src/config.js";
 import { createTestDb } from "../src/db/client.js";
+import { buildFinanceArtifacts } from "../src/finance/chart.js";
 import type { FinanceWorker } from "../src/finance/service.js";
 import { RuntimeRegistry } from "../src/runtime/adapter.js";
 import { defaultScript, FakeRuntime, type FakeScript } from "../src/runtime/fake.js";
@@ -282,6 +283,25 @@ const FirstRsiChartSpec = BeforeChartSpec.extend({
     .max(1)
     .optional(),
 });
+/** A finance chart as #402's second PR and its buttons read it: that, and the lines over the price. */
+const beforeOverlays = z
+  .array(
+    z.strictObject({
+      name: label402(40).min(1),
+      style: z.enum(["solid", "dash", "dot"]),
+      values: z.array(z.number().finite().nullable()).max(500),
+    }),
+  )
+  .min(1)
+  .max(10)
+  .optional();
+const SecondChartSpec = FirstRsiChartSpec.extend({
+  overlays: beforeOverlays,
+  views: z
+    .array(BeforeChartSpec.shape.views.unwrap().element.extend({ overlays: beforeOverlays }))
+    .max(4)
+    .optional(),
+});
 /** That build's table part (strict here, so a field it does not know fails the test instead of being dropped). */
 const BeforeTablePart = z.strictObject({
   type: z.literal("table"),
@@ -315,13 +335,13 @@ const BeforeMessage = Message.extend({
 });
 const BeforeSharedView = SharedView.extend({ messages: z.array(BeforeMessage) });
 
-describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_000 }, () => {
+describe("every indicator on every surface (#402 C6, C7, C14)", { timeout: 20_000 }, () => {
   async function asked() {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true }));
     const s = await start(runtimes);
     const c = s.app.conversations!.create(s.f.users.owner.id);
-    const r = await s.send(s.f.cookies.owner, c.id, "AAPL 6개월 봉 차트에 이동평균과 RSI 원화 기준");
+    const r = await s.send(s.f.cookies.owner, c.id, "AAPL 6개월 봉 차트에 지표 모두 원화 기준");
     expect(r.run.status).toBe("done");
     const tables = r.parts.flatMap((p) => (p.type === "table" ? [p] : []));
     expect(tables).toHaveLength(1);
@@ -336,10 +356,12 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     return { ...s, c, r, part: tables[0]!, get, post };
   }
   const AVERAGES = ["20일 이동평균", "50일 이동평균", "200일 이동평균"];
+  const UNDER = ["RSI(14)", "MACD(12, 26, 9)"];
+  const MACD = ["MACD", "MACD 신호선", "MACD 막대"];
   const all = (html: string) => {
-    // Every page has the four buttons, all on (#402 C23), whoever reads it.
+    // Every page has the five buttons, all on (#402 C23), whoever reads it.
     const boxes = [...html.matchAll(/<input type="checkbox"[^>]*>/g)].map((m) => m[0]);
-    expect(boxes.map((b) => /aria-label="([^"]*)"/.exec(b)![1])).toEqual([...AVERAGES, "RSI(14)"]);
+    expect(boxes.map((b) => /aria-label="([^"]*)"/.exec(b)![1])).toEqual([...AVERAGES, ...UNDER]);
     for (const b of boxes) expect(b).toMatch(/ checked>$/);
     drawn(html);
   };
@@ -349,9 +371,12 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(html).toMatch(/class="line overlay" points="\d/);
     expect(html).toContain('class="line rsi" points="');
     expect(html).toContain(">RSI(14)</text>");
+    expect(html.match(/class="line macd" points="\d/g)!.length).toBeGreaterThanOrEqual(2);
+    expect(html).toContain('<rect class="macd-bar"');
+    expect(html).toContain(">MACD(12, 26, 9) · USD</text>");
   };
 
-  it("the original, the public link, a share, a fork copy, the SVG and the CSV all have the four; a revoke takes it back", async () => {
+  it("the original, the public link, a share, a fork copy, the SVG and the CSV all have the five; a revoke takes it back", async () => {
     const { app, c, part, get, post } = await asked();
     const chart = part.chart!;
     const raw = `/a/${chart.artifactId}/v/${chart.version}/raw`;
@@ -361,9 +386,14 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(download).not.toMatch(/<input|<label|<g class="(pane )?i\d/); // the SVG: no button, every indicator
     all((await get("owner", raw.replace("/raw", "/download?format=html"))).body);
     const csv = (await get("owner", `/a/${part.artifactId}/v/1/download`)).body.split("\r\n");
-    const columns = AVERAGES.flatMap((name) => [name, `${name}(KRW)`]).concat("RSI(14)", "출처", "기준 시각");
+    const columns = AVERAGES.flatMap((name) => [name, `${name}(KRW)`]).concat(
+      "RSI(14)",
+      MACD,
+      "출처",
+      "기준 시각",
+    );
     expect(csv[0]!.split(",").slice(-columns.length)).toEqual(columns);
-    expect(csv.at(-2)).toMatch(/(,\d+(\.\d+)?){7},Yahoo Finance,/);
+    expect(csv.at(-2)).toMatch(/(,\d+(\.\d+)?){7}(,-?\d+(\.\d+)?){3},Yahoo Finance,/);
 
     // A live share: the viewer reads the same page, until it is revoked.
     expect((await get("shared", raw)).statusCode).toBe(403);
@@ -410,7 +440,7 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     all((await app.inject({ url: `${open}/raw`, headers: { host: "localhost:3000" } })).body);
   });
 
-  it("C6, C7: a snapshot share has the four and is read by an earlier build; a later answer is not in it", async () => {
+  it("C6, C7: a snapshot share has the five and is read by an earlier build; a later answer is not in it", async () => {
     const { f, c, r, part, send, get, post } = await asked();
     const chart = part.chart!;
     const raw = `/a/${chart.artifactId}/v/${chart.version}/raw`;
@@ -431,7 +461,9 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
       .filter((p) => p.type === "table");
     expect(tables).toHaveLength(1);
     expect(tables[0]!.chart).toEqual(chart);
-    expect(tables[0]!.columns.map((x) => x.label)).toEqual(expect.arrayContaining([...AVERAGES, "RSI(14)"]));
+    expect(tables[0]!.columns.map((x) => x.label)).toEqual(
+      expect.arrayContaining([...AVERAGES, "RSI(14)", ...MACD]),
+    );
     all((await get("shared", raw)).body);
     expect((await get("shared", `/a/${other.chart!.artifactId}/v/1/raw`)).statusCode).toBe(403);
     expect((await post("owner", `/api/shares/${id}`, {}, "DELETE")).statusCode).toBeLessThan(300);
@@ -444,6 +476,12 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     expect(FinanceChartSpec.safeParse(JSON.parse(content)).success).toBe(true);
     expect(BeforeChartSpec.safeParse(JSON.parse(content)).success).toBe(false);
     expect(FirstRsiChartSpec.safeParse(JSON.parse(content)).success).toBe(false);
+    expect(SecondChartSpec.safeParse(JSON.parse(content)).success).toBe(false);
+    // Without the MACD panel it is the chart that build made: read there, and not by the one before it.
+    const { panes, ...rest } = JSON.parse(content) as FinanceChartSpec;
+    const four = { ...rest, panes: panes!.slice(0, 1) };
+    expect(SecondChartSpec.safeParse(four).success).toBe(true);
+    expect(FirstRsiChartSpec.safeParse(four).success).toBe(false);
     // An RSI chart is still read by the build that first drew one, and by nothing before it.
     const rsi = await send(f.cookies.owner, c.id, "AAPL 6개월 RSI 차트");
     const q = rsi.parts.find((x) => x.type === "table");
@@ -457,6 +495,37 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     if (p?.type !== "table") throw new Error("no table");
     const before = app.artifacts!.version(p.chart!.artifactId, 1)!.content;
     expect(BeforeChartSpec.safeParse(JSON.parse(before)).success).toBe(true);
+  });
+
+  it("C7: 25 days with RSI and MACD asked are read by the build that first drew RSI (no MACD panel is stored), 40 are not", () => {
+    const spec = (days: number) => {
+      const rows = [...Array(days)].map((_, i) => {
+        const date = new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10);
+        const close = 100 + ((i * 3) % 7);
+        const meta = {
+          source: "Yahoo Finance",
+          asOf: `${date}T21:00:00.000Z`,
+          timeZone: "America/New_York",
+          delayed: false,
+          kind: "close" as const,
+          label: `Yahoo Finance · ${date} 16:00 ET 종가`,
+        };
+        return { date, open: close, high: close, low: close, close, volume: 1, meta };
+      });
+      return buildFinanceArtifacts({
+        kind: "line",
+        indicators: ["rsi14", "macd"],
+        range: "6mo",
+        currency: undefined,
+        fx: undefined,
+        symbols: [{ symbol: "TEST", market: "US", currency: "USD", rows }],
+      }).chart.spec;
+    };
+    expect(FirstRsiChartSpec.safeParse(spec(25)).success).toBe(true);
+    expect(spec(25).notes!.at(-1)).toBe("MACD(12, 26, 9)를 계산할 이력이 모자라요.");
+    for (const schema of [FirstRsiChartSpec, SecondChartSpec])
+      expect(schema.safeParse(spec(40)).success).toBe(false);
+    expect(FinanceChartSpec.safeParse(spec(40)).success).toBe(true);
   });
 
   it("a known secret found in the chart later is masked and the chart is still read, its indicators too (P4)", async () => {
@@ -481,10 +550,12 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
       knownSecrets.remove(secret);
     }
     // A masked number is null (`scrubContent`): a panel with one is a gap, not an unreadable chart.
-    const pane = spec.panes![0]!;
     const gap = JSON.stringify({
       ...spec,
-      panes: [{ ...pane, series: [{ ...pane.series[0]!, values: pane.series[0]!.values.map(() => null) }] }],
+      panes: spec.panes!.map((p) => ({
+        ...p,
+        series: p.series.map((x) => ({ ...x, values: x.values.map(() => null) })),
+      })),
       overlays: spec.overlays!.map((o) => ({ ...o, values: o.values.map(() => null) })),
     });
     expect(checkStructured("chart", gap)).toBe(gap);
@@ -512,7 +583,7 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const call = async (userId: string, input: object) => {
       const c = app.conversations!.create(userId);
       const scope = { userId, conversationId: c.id, runId: crypto.randomUUID() };
-      const r = (await host.runTool("finance_chart", { ...FOUR, ...input }, scope)) as {
+      const r = (await host.runTool("finance_chart", { ...ALL, ...input }, scope)) as {
         ok: boolean;
         code?: string;
       };
@@ -520,7 +591,7 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
       expect(app.artifacts!.financePairs(scope.runId)).toHaveLength(r.ok ? 1 : 0);
       return r.code ?? "ok";
     };
-    const FOUR = { chart: "candle", indicators: ["sma20", "sma50", "sma200", "rsi14"] };
+    const ALL = { chart: "candle", indicators: ["sma20", "sma50", "sma200", "rsi14", "macd"] };
     const owner = f.users.owner.id;
     expect(await call(kid.id, { symbols: ["AAPL"] })).toBe("finance_not_allowed");
     app.users!.setSkills(kid.id, ["us-stock-skill"]);
@@ -560,7 +631,12 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const stored = async () => {
       const c = app.conversations!.create(f.users.owner.id);
       const scope = { userId: f.users.owner.id, conversationId: c.id, runId: crypto.randomUUID() };
-      const input = { symbols: ["005930"], range: "1mo", chart: "candle", indicators: ["sma200", "rsi14"] };
+      const input = {
+        symbols: ["005930"],
+        range: "1mo",
+        chart: "candle",
+        indicators: ["sma200", "rsi14", "macd"],
+      };
       const r = (await host.runTool("finance_chart", input, scope)) as { ok: boolean; code?: string };
       return [
         r.code ?? "ok",
@@ -600,15 +676,17 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
     const shown = (parts: MessagePart[]) =>
       parts.flatMap((p) => (p.type === "tool_result" ? [(p.output as { shown: string }).shown] : []))[0]!;
     const plain = shown((await send(f.cookies.owner, c.id, "AAPL 6개월 차트")).parts);
-    expect(plain).not.toMatch(/RSI|moving average/);
+    expect(plain).not.toMatch(/RSI|MACD|moving average/);
     expect(shown(r.parts).startsWith(plain)).toBe(true);
     expect(shown(r.parts)).toContain("do not compute or draw them again");
+    expect(shown(r.parts)).toContain("RSI(14) and MACD(12, 26, 9) under it");
+    expect(shown((await send(f.cookies.owner, c.id, "AAPL 1개월 RSI 차트")).parts)).not.toContain("MACD");
   });
 });
 
 describe("adding an indicator to the chart of the answer before (#402 C20)", { timeout: 20_000 }, () => {
   const ASK =
-    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균과 RSI(14)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.";
+    "어떤 차트인지 알 수 없어 그리지 않았어요. 종목과 기간을 알려 주세요. 지표는 20일·50일·200일 이동평균, RSI(14), MACD(12, 26, 9)만, 한 종목의 가격 선이나 봉 차트에 그릴 수 있어요.";
   async function talk(o: { worker?: FinanceWorker; script?: FakeScript } = {}) {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true, ...(o.script ? { script: o.script } : {}) }));
@@ -646,9 +724,11 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     expect([spec!.labels, spec!.series, spec!.panes]).toEqual([old!.labels, old!.series, old!.panes]);
     expect(stored(before.charts[0]!)).toBe(content);
     // On to the next: the chart just made is the last one now, and one it already has is not asked twice.
-    expect((await say("200일선이랑 RSI도 추가해줘")).calls).toEqual([
-      { ...input, indicators: ["rsi14", "sma20", "sma200"] },
-    ]);
+    const more = await say("200일선이랑 RSI랑 MACD도 추가해줘");
+    expect(more.calls).toEqual([{ ...input, indicators: ["rsi14", "sma20", "sma200", "macd"] }]);
+    const last = FinanceChartSpec.parse(JSON.parse(stored(more.charts[0]!)));
+    expect(last.panes!.map((p) => p.label)).toEqual(["RSI(14)", "MACD(12, 26, 9)"]);
+    expect([last.labels, last.series, last.panes![0]]).toEqual([old!.labels, old!.series, old!.panes![0]]);
   });
 
   it("no chart, a failed one or two of them in the answer just before: no call, and it asks which — the symbol named again or not", async () => {
@@ -737,6 +817,7 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     return calls.length ? calls : steps.flatMap((s) => ("text" in s ? [s.text] : [])).join("");
   };
   const AVERAGES = ["sma20", "sma50", "sma200"];
+  const ALL = [...AVERAGES, "rsi14", "macd"];
   const chart = (kind: string, range: string, ...indicators: string[]) => ({
     symbols: ["AAPL"],
     chart: kind,
@@ -752,6 +833,10 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ["앞 차트에 20일선이랑 200일선도 추가해줘", ["sma20", "sma200"]],
     ["앞 AAPL 차트에 20일선도 추가해줘", ["sma20"]],
     ["AAPL 차트에 20일선도 추가해줘", ["sma20"]],
+    ["MACD도 추가해줘", ["macd"]],
+    ["앞 차트에 MACD랑 20일선도 추가해줘", ["macd", "sma20"]],
+    ["지표 모두 추가해줘", [...AVERAGES, "macd"]],
+    ["보조 지표도 추가해줘", [...AVERAGES, "macd"]],
   ])("the shape that adds: %s", (text, more) => {
     expect(said(text, LAST)).toEqual([{ ...LAST, indicators: ["rsi14", ...more] }]);
     expect(said(text, { ...LAST, currency: "KRW" })).toEqual([
@@ -769,6 +854,11 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     ["AAPL 3개월 RSI 봉 차트 원화 기준", { ...chart("candle", "3mo", "rsi14"), currency: "KRW" }],
     ["AAPL 봉 차트에 이동평균과 RSI", chart("candle", "6mo", ...AVERAGES, "rsi14")],
     ["AAPL 20일선, 200일 이동평균 차트에 RSI(14)", chart("line", "6mo", "sma20", "sma200", "rsi14")],
+    ["AAPL 6개월 MACD 차트", chart("line", "6mo", "macd")],
+    ["AAPL 3개월 RSI와 MACD 봉 차트", chart("candle", "3mo", "rsi14", "macd")],
+    ["AAPL 지표 모두 차트", chart("line", "6mo", ...ALL)],
+    ["AAPL 1년 보조 지표 봉 차트", chart("candle", "1y", ...ALL)],
+    ["AAPL 1년 봉 차트에 지표 모두", chart("candle", "1y", ...ALL)],
     ["AAPL,NVDA 차트", { symbols: ["AAPL", "NVDA"], chart: "compare", range: "6mo" }],
     ["AAPL 재무 차트", { symbols: ["AAPL"], chart: "financials" }],
   ])("the shape of a new chart: %s", (text, input) => {
@@ -795,12 +885,17 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     "20일선이랑 60일선도 추가해줘",
     "20주 이동평균도 추가해줘",
     "앞 차트에 60일선도 추가해줘",
-    "MACD도 추가해줘",
+    "MACD(5, 35, 5)도 추가해줘",
     "볼린저 밴드랑 20일선도 추가해줘",
     "AAPL 3개월 RSI(20)와 50일선 차트",
     "AAPL 3개월 RSI 20일선 차트",
     "AAPL 3개월 5·20일선 봉 차트",
-    "AAPL 3개월 MACD 차트",
+    "AAPL, NVDA 3개월 MACD 비교 차트",
+    // An indicator's word with a number is no stock, and a stock by its Korean name is asked about, not repeated.
+    "RSI20 차트",
+    "MACD9 3개월 차트",
+    "삼성전자 3개월 이동평균 차트",
+    "삼성전자 지표 모두 차트",
     // A new chart that no shape has, or that takes no indicator.
     "AAPL 5년 RSI 차트",
     "AAPL 1년 차트 3개월",
@@ -811,7 +906,7 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
   });
 
   it("a text that is not about a chart is left to the other scripts", () => {
-    for (const text of ["우유를 장보기에 추가해줘", "RSI가 뭐야?", "차트가 뭐야?"])
+    for (const text of ["우유를 장보기에 추가해줘", "RSI가 뭐야?", "MACD가 뭐야?", "차트가 뭐야?"])
       expect(said(text, LAST), text).not.toBe(ASK);
   });
 });

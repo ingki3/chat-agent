@@ -615,18 +615,20 @@ async function chartCalls(page: Page): Promise<Record<string, unknown>[][]> {
 }
 
 const AVERAGES = ["20일 이동평균", "50일 이동평균", "200일 이동평균"];
+/** Every indicator there is, by the name of its button (#402). */
+const INDICATORS = [...AVERAGES, "RSI(14)", "MACD(12, 26, 9)"];
 for (const [who, what, symbol, unit] of [
   ["a US stock in won", "AAPL 6개월", "AAPL", "KRW"],
   ["a Korean stock", "005930 1년", "005930", "KRW"],
 ] as const)
-  test(`#402: ${who} — line, then candles, with three moving averages and RSI(14) in one chart, switches and table`, async ({
+  test(`#402: ${who} — line, then candles, with every indicator in one chart, switches and table`, async ({
     page,
     baseURL,
     hasTouch,
   }) => {
     const basis = symbol === "AAPL" ? " 원화 기준" : "";
     for (const kind of ["line", "candle"] as const) {
-      const text = `${what} ${kind === "line" ? "" : "봉 "}차트에 이동평균과 RSI${basis}`;
+      const text = `${what} ${kind === "line" ? "" : "봉 "}차트에 지표 모두${basis}`;
       const reply = kind === "line" ? await ask(page, baseURL!, text) : await askNext(page, text);
       // One call, one table, one chart — and the chat stayed.
       expect((await chartCalls(page)).at(-1)).toHaveLength(1);
@@ -637,20 +639,31 @@ for (const [who, what, symbol, unit] of [
       await expect(all.locator("svg > polyline.line:not(.overlay)")).toHaveCount(kind === "line" ? 1 : 0);
       if (kind === "candle") expect(await all.locator("rect.candle").count()).toBeGreaterThan(100);
       await expect(all.locator("svg > g > polyline.overlay")).toHaveCount(3);
-      await expect(all.locator("line.key")).toHaveCount(3);
-      await expect(all.locator("g.pane polyline.rsi")).toHaveCount(1);
-      await expect(all.locator("g.pane line.guide")).toHaveCount(2);
-      // One day's values together, over the price and over the panel.
-      const day = await all.locator("g.pane rect.hit title").last().textContent();
-      expect(day).toBe(await all.locator("svg > rect.hit title").last().textContent());
+      await expect(all.locator("svg > g:not(.pane) > line.key")).toHaveCount(3);
+      const panes = all.locator("g.pane");
+      await expect(panes).toHaveCount(2);
+      await expect(panes.nth(0).locator("polyline.rsi")).toHaveCount(1);
+      await expect(panes.nth(0).locator("line.guide")).toHaveCount(2);
+      const own = symbol === "AAPL" ? "USD" : "KRW"; // the MACD's currency, whatever the basis
+      await expect(panes.nth(1).locator("text").first()).toHaveText(`MACD(12, 26, 9) · ${own}`);
+      await expect(panes.nth(1).locator("polyline.macd")).toHaveCount(2);
+      expect(await panes.nth(1).locator("rect.macd-bar").count()).toBeGreaterThan(100);
+      // One day's values together, over the price and over each panel.
+      const day = await all.locator("svg > rect.hit title").last().textContent();
+      for (const pane of [panes.nth(0), panes.nth(1)])
+        expect(await pane.locator("rect.hit title").last().textContent()).toBe(day);
       expect(day!.split("\n").map((l) => l.split(":")[0])).toEqual([
         expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
         symbol,
         ...AVERAGES,
         `${symbol} RSI(14)`,
+        "MACD(12, 26, 9)",
       ]);
+      expect(day).toMatch(
+        new RegExp(`\\nMACD\\(12, 26, 9\\): 선 -?[\\d,.]+ · 신호선 -?[\\d,.]+ · 막대 -?[\\d,.]+ ${own}`),
+      );
       expect(day).toMatch(new RegExp(`\\n200일 이동평균: [\\d,.]+ ${unit}\\n`));
-      // Every panel is tall enough to read, on a phone too: the price, the volumes and the RSI's drawn area.
+      // Every panel is tall enough to read, on a phone too: the price, the volumes, the RSI's and the MACD's drawn area.
       const heights = await all.locator("svg").evaluate((svg) => {
         const scale = svg.getBoundingClientRect().width / 760;
         const at = (e: Element, name: string) => Number(e.getAttribute(name));
@@ -658,23 +671,41 @@ for (const [who, what, symbol, unit] of [
         const [top, bottom] = [at(hit, "y"), at(hit, "y") + at(hit, "height")];
         const sep = svg.querySelector("line.vol-sep"); // in the middle of the 18 units between the two
         const plots = sep ? [at(sep, "y1") - 9 - top, bottom - at(sep, "y1") - 9] : [bottom - top];
-        return [...plots, at(svg.querySelector("g.pane rect.hit")!, "height")].map((h) => h * scale);
+        const under = [...svg.querySelectorAll("g.pane")].map((g) =>
+          at(g.querySelector("rect.hit")!, "height"),
+        );
+        return [...plots, ...under].map((h) => h * scale);
       });
-      expect(heights).toHaveLength(kind === "line" ? 2 : 3);
+      expect(heights).toHaveLength(kind === "line" ? 3 : 4);
       for (const h of heights) expect(h).toBeGreaterThanOrEqual(40);
-      await expect(frame.locator(".note").last()).toContainText(
-        "20일 이동평균·50일 이동평균·200일 이동평균·RSI(14): 서버가 일봉 종가로 계산",
+      // The panels' texts are inside the drawing, and the MACD's name and its legend side by side.
+      const texts = await all.locator("svg").evaluate((svg) => {
+        const box = svg.getBoundingClientRect();
+        return [...svg.querySelectorAll("g.pane text")].map((t) => {
+          const r = t.getBoundingClientRect();
+          const inside = r.left >= box.left && r.right <= box.right && r.bottom <= box.bottom;
+          return { text: t.textContent, left: r.left, right: r.right, inside };
+        });
+      });
+      expect(texts.filter((t) => !t.inside)).toEqual([]);
+      const row = [`MACD(12, 26, 9) · ${own}`, "선", "신호선", "막대"].map((name) =>
+        texts.find((t) => t.text === name)!,
       );
-      // Zoom and basis act on every line; the RSI is the same in every basis, the averages are not.
+      for (const [i, t] of row.entries()) if (i) expect(t.left).toBeGreaterThan(row[i - 1]!.right);
+      await expect(frame.locator(".note").last()).toContainText(
+        `${INDICATORS.join("·")}: 서버가 일봉 종가로 계산`,
+      );
+      // Zoom and basis act on every line; the RSI and the MACD are the same in every basis, the averages are not.
       const points = (at: string) => frame.locator(`${at}`).first().getAttribute("points");
       await frame.locator("label[for=cz2]").click();
-      await expect(frame.locator(".v0.z2 g.pane")).toBeVisible();
+      for (const i of [0, 1]) await expect(frame.locator(".v0.z2 g.pane").nth(i)).toBeVisible();
       await expect(frame.locator(".v0.z2 svg > g > polyline.overlay")).toHaveCount(3);
-      await expect(frame.locator(".v0.z0 g.pane")).toBeHidden();
+      for (const i of [0, 1]) await expect(frame.locator(".v0.z0 g.pane").nth(i)).toBeHidden();
       if (basis) {
         await frame.locator("label[for=cv1]").click(); // 달러 기준
-        await expect(frame.locator(".v1.z2 g.pane")).toBeVisible();
-        expect(await points(".v1.z2 polyline.rsi")).toBe(await points(".v0.z2 polyline.rsi"));
+        for (const i of [0, 1]) await expect(frame.locator(".v1.z2 g.pane").nth(i)).toBeVisible();
+        for (const line of ["rsi", "macd"])
+          expect(await points(`.v1.z2 polyline.${line}`)).toBe(await points(`.v0.z2 polyline.${line}`));
         await expect(frame.locator(".v1.z2 svg > rect.hit title").last()).toContainText(
           /200일 이동평균: [\d,.]+ USD/,
         );
@@ -691,7 +722,7 @@ for (const [who, what, symbol, unit] of [
       // "표로 보기": the values in the table.
       await reply.getByTestId("finance-chart-table-toggle").click();
       const table = reply.getByTestId("table-part");
-      for (const name of [...AVERAGES, "RSI(14)"])
+      for (const name of [...AVERAGES, "RSI(14)", "MACD", "MACD 신호선", "MACD 막대"])
         await expect(table.getByRole("columnheader", { name, exact: true })).toBeVisible();
     }
   });
@@ -720,17 +751,17 @@ test("#402: 지표 단추 — an indicator off and on by pointer and keyboard, k
   page,
   baseURL,
 }) => {
-  const reply = await ask(page, baseURL!, "AAPL 6개월 봉 차트에 이동평균과 RSI 원화 기준");
+  const reply = await ask(page, baseURL!, "AAPL 6개월 봉 차트에 지표 모두 원화 기준");
   const frame = await answerChart(reply);
   const box = (name: string) => frame.getByRole("checkbox", { name, exact: true });
   const button = (i: number) => frame.locator(`label[for=ci${i}]`);
-  const names = [...AVERAGES, "RSI(14)"];
-  await expect(frame.getByRole("checkbox")).toHaveCount(4);
+  const names = INDICATORS;
+  await expect(frame.getByRole("checkbox")).toHaveCount(5);
   for (const [i, name] of names.entries()) {
     await expect(box(name)).toBeChecked();
     expect((await button(i).boundingBox())!.height).toBeGreaterThanOrEqual(36);
   }
-  /** Where the buttons and everything drawn but the 200-day line and the RSI are. */
+  /** Where the buttons and everything drawn but the 200-day line and the two panels are. */
   const places = () =>
     frame.evaluate(() =>
       [
@@ -760,26 +791,27 @@ test("#402: 지표 단추 — an indicator off and on by pointer and keyboard, k
 
   await button(2).click();
   await button(3).click();
-  await expect(box(names[2]!)).not.toBeChecked();
-  await expect(box(names[3]!)).not.toBeChecked();
+  await button(4).click();
+  for (const i of [2, 3, 4]) await expect(box(names[i]!)).not.toBeChecked();
   const at = (view: string, i: number) => frame.locator(`${view} g.i${i}`);
-  await expect(at(".v0.z0", 2)).toBeHidden();
-  await expect(at(".v0.z0", 3)).toBeHidden();
+  for (const i of [2, 3, 4]) await expect(at(".v0.z0", i)).toBeHidden();
   await expect(at(".v0.z0", 0)).toBeVisible();
   await expect(at(".v0.z0", 1)).toBeVisible();
   expect(await places()).toEqual(before);
 
-  // Another zoom and basis: the same two are off.
+  // Another zoom and basis: the same three are off.
   await frame.locator("label[for=cz2]").click();
   await frame.locator("label[for=cv1]").click();
   await expect(at(".v1.z2", 0)).toBeVisible();
-  await expect(at(".v1.z2", 2)).toBeHidden();
-  await expect(at(".v1.z2", 3)).toBeHidden();
+  for (const i of [2, 3, 4]) await expect(at(".v1.z2", i)).toBeHidden();
+  await button(4).click();
+  await expect(at(".v1.z2", 4)).toBeVisible();
+  await expect(at(".v1.z2", 3)).toBeHidden(); // each panel by its own button
   await button(3).click();
   await expect(at(".v1.z2", 3)).toBeVisible();
   await frame.locator("label[for=cv0]").click();
   await frame.locator("label[for=cz0]").click();
-  await expect(at(".v0.z0", 3)).toBeVisible();
+  for (const i of [3, 4]) await expect(at(".v0.z0", i)).toBeVisible();
   await expect(at(".v0.z0", 2)).toBeHidden();
 
   // The keyboard: Tab from one button to the next shows where it is, the space bar switches it.
@@ -801,7 +833,7 @@ test("#402: 지표 단추 — an indicator off and on by pointer and keyboard, k
   await expect(box(names[0]!)).not.toBeChecked();
   const toggle = reply.getByTestId("finance-chart-table-toggle");
   await toggle.click();
-  for (const name of names)
+  for (const name of [...names.slice(0, 4), "MACD", "MACD 신호선", "MACD 막대"])
     await expect(
       reply.getByTestId("table-part").getByRole("columnheader", { name, exact: true }),
     ).toBeVisible();
@@ -811,7 +843,7 @@ test("#402: 지표 단추 — an indicator off and on by pointer and keyboard, k
 
   // C7: a tab of the build before the buttons gives the frame their row less; its end is read by scrolling in it.
   const row = await again.locator(".ind").evaluate((e) => e.getBoundingClientRect().height + 8);
-  expect([44, 88]).toContain(row);
+  expect([44, 88, 132]).toContain(row);
   await inLowerFrame(reply, again, row);
   const rsi = await askNext(page, "AAPL 1개월 RSI 차트");
   const alone = await answerChart(rsi);
@@ -830,21 +862,22 @@ test("#402: '추가해줘' adds to the chart of the answer just before — in a 
   await askNext(page, "AAPL 1년 RSI 차트"); // another chart, further back
   const before = await askNext(page, "AAPL 3개월 RSI 봉 차트");
   const src = await before.getByTestId("finance-chart").getAttribute("src");
-  const reply = await askNext(page, "20일 이동평균도 추가해줘");
+  const reply = await askNext(page, "20일 이동평균이랑 MACD도 추가해줘");
   await expect(reply.getByTestId("finance-chart-part")).toHaveCount(1);
   const all = (await answerChart(reply)).locator("svg").first();
-  await expect(all).toHaveAttribute("aria-label", "AAPL 3개월 캔들·이동평균·RSI");
+  await expect(all).toHaveAttribute("aria-label", "AAPL 3개월 캔들·이동평균·RSI·MACD");
   await expect(all.locator("polyline.overlay")).toHaveCount(1);
   await expect(all.locator("g.pane polyline.rsi")).toHaveCount(1);
+  await expect(all.locator("g.pane polyline.macd")).toHaveCount(2);
   const made = { symbols: ["AAPL"], chart: "candle", range: "3mo" };
   expect((await chartCalls(page)).slice(-2)).toEqual([
     [{ ...made, indicators: ["rsi14"] }],
-    [{ ...made, indicators: ["rsi14", "sma20"] }],
+    [{ ...made, indicators: ["rsi14", "sma20", "macd"] }],
   ]);
   // The earlier answer keeps its own chart.
   await before.getByTestId("finance-chart-part").scrollIntoViewIfNeeded();
   await expect(before.getByTestId("finance-chart")).toHaveAttribute("src", src!);
-  await expect((await answerChart(before)).locator("polyline.overlay")).toHaveCount(0);
+  await expect((await answerChart(before)).locator("polyline.overlay, polyline.macd")).toHaveCount(0);
 });
 
 test("#402: a panel this build does not know (an earlier build and RSI): one notice line and the table, never a cut chart", async ({

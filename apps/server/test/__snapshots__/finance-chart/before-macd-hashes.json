@@ -1,0 +1,34 @@
+{
+ "kr candle 1y": {
+  "result.json": "7d6c21b0f46b3839c5b08be6032f01ecf2b089d8fde28eea5f3da14304d4cff0",
+  "table.json": "f80306f453346cb96892713bd4b0dc6ef1386680373c5de3b7db0682ecfbf40a",
+  "chart.json": "b4ac4b24d46d185155d8fcf92acb5464cc59146151ffed54baec63395f04e4e0",
+  "page.html": "22f90074b6ff0d9d1c3e4c5ff3c0fb036591957824f81f74805a290ac62925fe",
+  "served.html": "0a31e925c34068624fb41907cf1a9b71bcb643af2c34d4921bacd59bd62c4d7d",
+  "download.svg": "9129c0a493038dd0a926b359f3560eeb9d9ac4b606e55adcbe617aae7d09ab6a"
+ },
+ "us line 1mo": {
+  "result.json": "9cb97577654f88fc5d68cf4ca1af3cceaee2dc0a1cbd8f4e894e66453640882f",
+  "table.json": "d189241ee38561380f37ea81bd341096ab66bceb65ba8aceeaf9e42759f38cb6",
+  "chart.json": "c4017b65137704648bbff05c5892bc0c1cb5d4a30739a74baabdc4cef27b8da9",
+  "page.html": "3542c143b5e409490b36a1b1bf4d640d5992e057e5da6f89eba284ccfcfc1e02",
+  "served.html": "6da73e69aa0e67e162a9576a7840c6b6d27864663364bdad73c9d301f264c383",
+  "download.svg": "b61026523b3590f89f846e47daa77918f6b09c9f75ceb921c0aaafe61f636e11"
+ },
+ "us candle 6mo krw": {
+  "result.json": "ea827bbd8d91c2b8cb5898ac789f3f776b5bb83dece4c8a0c5be511a94fcb605",
+  "table.json": "af0ae71fe22cb7e6608b75703f5e678cd62e8b2bf8638be278b7575a6b7cf4d3",
+  "chart.json": "af57e4c8f18cd585d04d3489b82813610d4642e2ffcda905e99cf75d163d7e30",
+  "page.html": "97e2238a64e1d00b88255578a00281df235d5802cbd79aded3b1ba1437605524",
+  "served.html": "5bde1683b8f505dafb7a5f40621535ddf559bcdcf23ecd08db7a001e5d4ff57f",
+  "download.svg": "082030dd483c6fce001a2bc46c15f9b93e27afc723fd5b05341cde65074a59bb"
+ },
+ "kr line 3mo usd": {
+  "result.json": "ac4a78a31234503cfdac8507268f4ffb37dcffc69a14f5b27180bd0ed59b32f3",
+  "table.json": "bf8df95e663e596d67d85cc6fbaa4fd7a9fdc5ee11bc1c86f4d93a112a73fd8c",
+  "chart.json": "7cdfbf2d9094b5e37144fd650b8307a9d161263cbbb650fe172fb3f9334afebb",
+  "page.html": "01af5562e0bd279c8339c0fa2b974535c8cc4b87ebf69b6ef8d51f73b0465ade",
+  "served.html": "175e56851aaee3403c463ef8895bc2f521d9d74bc3326dd7509ca8bb1202a031",
+  "download.svg": "af2f245a88004ec6d28cb4fc5f6f6704030a9ed39314b4862798824166bf9e1e"
+ }
+}
