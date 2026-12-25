@@ -628,7 +628,8 @@ const usHistory: ToolImpl = {
       const start = localDate(t, tz);
       let stamp: Stamp;
       if (interval === "1d")
-        // The latest trading day's row by the last trade, like the quote (#310); the others as before.
+        // The latest trading day's row by the last trade, like the quote (#310); another day's is its close, or has no
+        // as-of when that day has no close (#369).
         stamp = historyRowStamp({
           market: "US",
           day: start,

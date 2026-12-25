@@ -409,9 +409,17 @@ function namesDate(text: string, asOf: string): boolean {
   return pats.some((p) => new RegExp(p).test(text));
 }
 
+/**
+ * What may follow the 시간·시각 of a zone name (#369): 대 (시간대), a particle or 기준, then no more of the word — so
+ * "시간외", "시간당", "시각화" name no zone, nor those words and a few others written apart ("시간 외 거래", "시각 효과").
+ */
+const ZONE_END =
+  "대?(?:기준|입니다|이었|(?:은|을|의|과|도|만|인|임|인데|에(?:는|도|서|서는)?|으로(?:는|도)?|보다|부터|까지|이(?:며|고|라|나|다|에요|지만)?)?(?![가-힣A-Za-z]))" +
+  "(?![^\\S\\n]+(?:외(?:거래|단일가)?(?![가-힣])|당(?![가-힣])|효과|장애|디자인))";
+
 const ZONE_WORDS: Record<string, RegExp> = {
-  "Asia/Seoul": /KST|한국\s*시[간각]|서울/,
-  "America/New_York": /\bE[SD]?T\b|뉴욕|미\s*동부|미국\s*동부\s*시[간각]/,
+  "Asia/Seoul": new RegExp(`KST|한국\\s*시간|한국\\s*시각${ZONE_END}|서울`),
+  "America/New_York": new RegExp(`\\bE[SD]?T\\b|뉴욕|미\\s*동부|미국\\s*동부\\s*시[간각]${ZONE_END}`),
 };
 
 /** The as-of time (HH:MM) with its zone — required for an intraday value, whose time is part of the fact. */

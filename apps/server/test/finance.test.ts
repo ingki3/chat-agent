@@ -2617,8 +2617,8 @@ describe("#369: only a trading day whose session is over has a close; the zone w
   const US = "Yahoo Finance";
   const KR = "네이버 증권";
 
-  // Each case: the days (oldest first), the one without a close, the prices' source and the labels of the others.
-  const cases: [string, () => ReturnType<typeof replay>, string, string, string[]][] = [
+  // Each case: the days (oldest first), the one without a close, its price, the source and the labels of the others.
+  const cases: [string, () => ReturnType<typeof replay>, string, number, string, string[]][] = [
     [
       "US, a Saturday (asked on Sunday)",
       () =>
@@ -2628,6 +2628,7 @@ describe("#369: only a trading day whose session is over has a close; the zone w
           "2026-12-11T16:00:00-05:00",
         ),
       "2026-12-12",
+      342,
       US,
       ["2026-12-11 16:00 ET 종가", "2026-12-10 16:00 ET 종가"],
     ],
@@ -2640,6 +2641,7 @@ describe("#369: only a trading day whose session is over has a close; the zone w
           "2026-11-30T16:00:00-05:00",
         ),
       "2026-11-26",
+      341,
       US,
       ["2026-11-30 16:00 ET 종가", "2026-11-27 13:00 ET 종가", "2026-11-25 16:00 ET 종가"],
     ],
@@ -2652,6 +2654,7 @@ describe("#369: only a trading day whose session is over has a close; the zone w
           "2026-12-11T16:00:00-05:00",
         ),
       "2026-12-14",
+      342,
       US,
       ["2026-12-11 16:00 ET 종가", "2026-12-10 16:00 ET 종가"],
     ],
@@ -2659,6 +2662,7 @@ describe("#369: only a trading day whose session is over has a close; the zone w
       "Korea, a Sunday",
       () => krRows(["2026-12-10", "2026-12-11", "2026-12-13", "2026-12-14"], "2026-12-14T16:00:00+09:00"),
       "2026-12-13",
+      202000,
       KR,
       [
         "2026-12-14 16:00 KST 조회 기준 장중 (지연)",
@@ -2670,6 +2674,7 @@ describe("#369: only a trading day whose session is over has a close; the zone w
       "Korea, Hangeul Day",
       () => krRows(["2026-10-08", "2026-10-09", "2026-10-12", "2026-10-13"], "2026-10-13T16:00:00+09:00"),
       "2026-10-09",
+      201000,
       KR,
       [
         "2026-10-13 16:00 KST 조회 기준 장중 (지연)",
@@ -2681,19 +2686,25 @@ describe("#369: only a trading day whose session is over has a close; the zone w
       "Korea, today before the open",
       () => krRows(["2026-12-10", "2026-12-11", "2026-12-14"], "2026-12-14T08:00:00+09:00"),
       "2026-12-14",
+      202000,
       KR,
       ["2026-12-14 08:00 KST 조회 기준 장중 (지연)", "2026-12-10 15:30 KST 종가"],
     ],
   ];
-  for (const [what, call, day, source, labels] of cases)
+  for (const [what, call, day, price, source, labels] of cases)
     it(`C1: ${what} — the price stays, no as-of, no source line, the warning; the days around it as before`, async () => {
       const { result } = await call();
       if (!result.ok) throw new Error(result.code);
       const out = result.output as Record<string, unknown>;
       const rows = out.rows as Record<string, unknown>[];
       const row = rows.find((r) => r.date === day)!;
-      expect(typeof row.close).toBe("number");
-      expect(row).toMatchObject({ asOf: null, kind: "close", delayed: false, metaMissing: ["asOf"] });
+      expect(row).toMatchObject({
+        close: price,
+        asOf: null,
+        kind: "close",
+        delayed: false,
+        metaMissing: ["asOf"],
+      });
       expect(rows.filter((r) => r.metaMissing)).toEqual([row]);
       expect((out.sources as { label: string }[]).map((s) => s.label)).toEqual(
         labels.map((l) => `${source} · ${l}`),
@@ -2742,6 +2753,77 @@ describe("#369: only a trading day whose session is over has a close; the zone w
       ["Yahoo Finance 12월 14일 19:58 기준 미국 동부 출장비는 환율 1,462.35원으로 계산했어요.", fx],
     ] as const)
       expect(check(text, s), text).toEqual(["as_of"]);
+
+    // The words end there: what may follow them, and the other words they begin ("시간외", "시각화" — review round 1).
+    const zones = [
+      ["한국 시각", kr, "네이버 증권 12월 15일 10:14"],
+      ["한국 시각", fx, "Yahoo Finance 환율 12월 15일 9:58"],
+      ["미국 동부 시간", us, "Yahoo Finance 12월 15일 10:14"],
+      ["미국 동부 시각", us, "Yahoo Finance 12월 15일 10:14"],
+      ["미국 동부 시간", fx, "Yahoo Finance 환율 12월 14일 19:58"],
+      ["미국 동부 시각", fx, "Yahoo Finance 환율 12월 14일 19:58"],
+    ] as const;
+    for (const [zone, s, when] of zones) {
+      for (const after of [
+        ...[
+          "",
+          " 기준",
+          "기준",
+          "으로",
+          "으로는",
+          "에",
+          "에는",
+          "의",
+          "은",
+          "이며",
+          "이고",
+          "인",
+          "입니다.",
+          "이었습니다.",
+          "대 기준",
+        ],
+        ...[")", "(현지)", ",", "·", " · 장중", "/", ":", "**", "\n", " 12월", "12월", " 오전", " 현재"],
+        ...[" 외국인 순매수", " 당일", " 삼성전자"],
+      ]) {
+        const text = `${when} ${zone}${after} 1,462.35`;
+        expect(check(text, s), text).toEqual([]);
+      }
+      for (const after of [
+        ...[
+          "외 거래",
+          "외",
+          "외거래",
+          " 외 거래",
+          " 외거래",
+          "당 임금",
+          " 당 임금",
+          "제 근로",
+          "표",
+          "차",
+          "대별 거래량",
+        ],
+        ...[
+          "화 솔루션",
+          "적 효과",
+          "장애인",
+          " 장애인",
+          "효과",
+          " 효과 업체",
+          "디자인",
+          " 디자인",
+          "인식",
+          "AI 업체",
+        ],
+      ]) {
+        const text = `${when} ${zone}${after} 1,462.35`;
+        expect(check(text, s), text).toEqual(["as_of"]);
+      }
+    }
+    // The words read before #369 are as they were, whatever follows.
+    for (const after of ["", " 기준", "이었고", "외 거래"]) {
+      expect(check(`네이버 증권 12월 15일 10:14 한국 시간${after} 1,462.35`, kr), after).toEqual([]);
+      expect(check(`Yahoo Finance 12월 15일 10:14 미 동부 시간${after} 1,462.35`, us), after).toEqual([]);
+    }
   });
 });
 
