@@ -34,18 +34,16 @@ function gate() {
  * The page's next reads of conversation `id` — its list and its run — answered in full. To be called before what starts
  * them. An answer tells the server as it was when it answered: one still on its way while a run starts may name that
  * run, and the page then follows it (다시 보내기 disabled) in a test that means it not to know (#325). Only a read that
- * succeeded counts: a failed one is asked again.
+ * succeeded counts: a failed one, or one cut off in its body, is asked again.
  */
 async function readsOf(page: Page, id: string) {
-  const read = async (what: "messages" | "active-run") => {
-    const r = await page.waitForResponse(
-      (r) =>
-        r.request().method() === "GET" &&
+  const read = (what: "messages" | "active-run") =>
+    page.waitForEvent("requestfinished", {
+      predicate: async (r) =>
+        r.method() === "GET" &&
         new URL(r.url()).pathname === `/api/conversations/${id}/${what}` &&
-        r.ok(),
-    );
-    await r.finished();
-  };
+        ((await r.response())?.ok() ?? false),
+    });
   await Promise.all([read("messages"), read("active-run")]);
 }
 
