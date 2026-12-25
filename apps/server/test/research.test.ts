@@ -17,7 +17,7 @@ import { ManualClock } from "../src/research/clock.js";
 import { RETRY_MARK, TURN_MARK } from "../src/research/prompts.js";
 import { FIXTURE_PAGES, type FixturePage } from "../src/runtime/fake-citations.js";
 import { RESEARCH_FIXTURE, researchSteps } from "../src/runtime/fake-research.js";
-import { releaseGate, type FakeStep } from "../src/runtime/fake.js";
+import { defaultScript, releaseGate, type FakeStep } from "../src/runtime/fake.js";
 import { shareWithShared } from "./helpers/permission-matrix.js";
 import { expectInert, HOSTILE, shownOf } from "./helpers/report-page.js";
 import { xlsxOf } from "./helpers/xlsx.js";
@@ -35,6 +35,7 @@ import {
   sourcesOf,
   expectNoReport,
   slowNotes,
+  noPlanWait,
 } from "./helpers/research.js";
 
 /**

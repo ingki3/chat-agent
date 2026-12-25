@@ -20,7 +20,7 @@ import { SourceStore } from "../src/web/sources.js";
 import { RESEARCH_FIXTURE, researchSteps } from "../src/runtime/fake-research.js";
 import { ResearchStore } from "../src/research/store.js";
 import { summaryOf } from "../src/research/engine.js";
-import { FakeRuntime, releaseGate, type FakeScript, type FakeStep } from "../src/runtime/fake.js";
+import { FakeRuntime, releaseGate, type FakeStep } from "../src/runtime/fake.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -40,6 +40,7 @@ import {
   sourcesOf,
   failingWrites,
   slowNotes,
+  noPlanWait,
 } from "./helpers/research.js";
 
 /**
@@ -47,14 +48,6 @@ import {
  * A file of its own (#325): each app a file makes leaves values in the process's known-secret registry, and every text a
  * job stores is scanned for all of them — the later a test in its file, the slower.
  */
-
-/** `script` without the planning turn's fixed wait, for a test that only waits for the plan. */
-const noPlanWait =
-  (script: FakeScript): FakeScript =>
-  (input, memory) => {
-    const steps = script(input, memory);
-    return input.text.trim().startsWith(TURN_MARK.plan) ? steps.filter((s) => !("delayMs" in s)) : steps;
-  };
 
 /** The app's log lines (JSON), for the events a test counts. */
 function logCapture() {

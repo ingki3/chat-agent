@@ -248,6 +248,14 @@ export const failingWrites = () => {
   return f;
 };
 
+/** `script` without the planning turn's fixed wait, for a test that only waits for the plan. */
+export const noPlanWait =
+  (script: FakeScript): FakeScript =>
+  (input, memory) => {
+    const steps = script(input, memory);
+    return input.text.trim().startsWith(TURN_MARK.plan) ? steps.filter((s) => !("delayMs" in s)) : steps;
+  };
+
 /** A sub-researcher that takes a moment, then writes one verified note. */
 export function slowNotes(): FakeStep[] {
   return [
