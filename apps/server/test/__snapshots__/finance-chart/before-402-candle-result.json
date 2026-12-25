@@ -1,0 +1,137 @@
+{
+ "ok": true,
+ "output": {
+  "tool": "finance_chart",
+  "chart": "candle",
+  "range": "1mo",
+  "currency": "KRW",
+  "items": [
+   {
+    "symbol": "NVDA",
+    "market": "US",
+    "currency": "USD",
+    "firstDate": "2026-10-14",
+    "lastDate": "2026-11-13",
+    "firstClose": {
+     "value": 173.03,
+     "unit": "USD",
+     "source": "Yahoo Finance",
+     "asOf": "2026-10-14T16:00:00-04:00",
+     "timeZone": "America/New_York",
+     "delayed": false,
+     "kind": "close"
+    },
+    "lastClose": {
+     "value": 187.71,
+     "unit": "USD",
+     "source": "Yahoo Finance",
+     "asOf": "2026-11-13T16:00:00-05:00",
+     "timeZone": "America/New_York",
+     "delayed": false,
+     "kind": "close"
+    },
+    "returnPercent": {
+     "value": 8.48,
+     "unit": "%",
+     "source": "Yahoo Finance",
+     "asOf": "2026-11-13T16:00:00-05:00",
+     "timeZone": "America/New_York",
+     "delayed": false,
+     "kind": "close"
+    },
+    "lastCloseKrw": {
+     "value": 265001,
+     "unit": "KRW",
+     "source": "Yahoo Finance",
+     "asOf": "2026-11-13T16:00:00-05:00",
+     "timeZone": "America/New_York",
+     "delayed": false,
+     "kind": "close"
+    },
+    "lastCloseUsd": {
+     "value": 187.71,
+     "unit": "USD",
+     "source": "Yahoo Finance",
+     "asOf": "2026-11-13T16:00:00-05:00",
+     "timeZone": "America/New_York",
+     "delayed": false,
+     "kind": "close"
+    },
+    "returnPercentKrw": {
+     "value": 9.5,
+     "unit": "%",
+     "source": "Yahoo Finance",
+     "asOf": "2026-11-13T16:00:00-05:00",
+     "timeZone": "America/New_York",
+     "delayed": false,
+     "kind": "close"
+    },
+    "returnPercentUsd": {
+     "value": 8.48,
+     "unit": "%",
+     "source": "Yahoo Finance",
+     "asOf": "2026-11-13T16:00:00-05:00",
+     "timeZone": "America/New_York",
+     "delayed": false,
+     "kind": "close"
+    }
+   }
+  ],
+  "fx": {
+   "pair": "USD/KRW",
+   "latest": {
+    "value": 1411.76,
+    "unit": "KRW per USD",
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-13T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX"
+   }
+  },
+  "table": {
+   "artifactId": "<id>",
+   "version": 1,
+   "url": "/a/<id>",
+   "title": "NVDA 1개월 가격 표",
+   "rows": 23
+  },
+  "chartArtifact": {
+   "artifactId": "<id>",
+   "version": 1,
+   "url": "/a/<id>",
+   "title": "NVDA 1개월 캔들 차트"
+  },
+  "shown": "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last value and the return with the labels of sources (the last value is a close only when its label says 종가).",
+  "sources": [
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-10-14T16:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "label": "Yahoo Finance · 2026-10-14 16:00 ET 종가"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-13T16:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "label": "Yahoo Finance · 2026-11-13 16:00 ET 종가"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2026-11-13T17:00:00-05:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "close",
+    "market": "FX",
+    "label": "Yahoo Finance · 2026-11-13 종가 (11-14 07:00 KST)"
+   }
+  ],
+  "warnings": [],
+  "disclaimer": "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다."
+ }
+}

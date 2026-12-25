@@ -1,0 +1,95 @@
+{
+ "ok": true,
+ "output": {
+  "tool": "finance_chart",
+  "chart": "financials",
+  "metric": "dilutedEps",
+  "period": "annual",
+  "items": [
+   {
+    "symbol": "AAPL",
+    "currency": "USD",
+    "periods": [
+     {
+      "period": "2023-09-30",
+      "value": {
+       "value": -1.2,
+       "unit": "USD",
+       "source": "Yahoo Finance",
+       "asOf": "2023-09-30T00:00:00-04:00",
+       "timeZone": "America/New_York",
+       "delayed": false,
+       "kind": "reported"
+      }
+     },
+     {
+      "period": "2024-09-28",
+      "value": {
+       "value": 6.1,
+       "unit": "USD",
+       "source": "Yahoo Finance",
+       "asOf": "2024-09-28T00:00:00-04:00",
+       "timeZone": "America/New_York",
+       "delayed": false,
+       "kind": "reported"
+      }
+     },
+     {
+      "period": "2025-09-27",
+      "value": {
+       "value": 7.5,
+       "unit": "USD",
+       "source": "Yahoo Finance",
+       "asOf": "2025-09-27T00:00:00-04:00",
+       "timeZone": "America/New_York",
+       "delayed": false,
+       "kind": "reported"
+      }
+     }
+    ]
+   }
+  ],
+  "table": {
+   "artifactId": "<id>",
+   "version": 1,
+   "url": "/a/<id>",
+   "title": "AAPL 연간 희석 EPS 표",
+   "rows": 3
+  },
+  "chartArtifact": {
+   "artifactId": "<id>",
+   "version": 1,
+   "url": "/a/<id>",
+   "title": "AAPL 연간 희석 EPS"
+  },
+  "shown": "The chart and the table are already shown to the user (a price, comparison or candle chart is drawn above the table in the answer; the artifact cards are there too). Do not draw them again (no ```chart or ```stats of these prices) and do not repeat the rows; summarise the first and last value and the return with the labels of sources (the last value is a close only when its label says 종가).",
+  "sources": [
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2023-09-30T00:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "reported",
+    "label": "Yahoo Finance · 2023-09-30 보고치"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2024-09-28T00:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "reported",
+    "label": "Yahoo Finance · 2024-09-28 보고치"
+   },
+   {
+    "source": "Yahoo Finance",
+    "asOf": "2025-09-27T00:00:00-04:00",
+    "timeZone": "America/New_York",
+    "delayed": false,
+    "kind": "reported",
+    "label": "Yahoo Finance · 2025-09-27 보고치"
+   }
+  ],
+  "warnings": [],
+  "disclaimer": "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. Agent Lee는 매수·매도 같은 거래를 하지 않습니다."
+ }
+}
