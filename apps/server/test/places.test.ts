@@ -677,6 +677,18 @@ describe("McpService: the place search tool (#362)", () => {
     expect(lists.take(scope.runId)).toHaveLength(1);
   });
 
+  it("#429 C5: stopped during its search, then 2,000 other runs stopped — the late result leaves no record", async () => {
+    let stop = () => {};
+    const { call, tokens, lists, scope } = setup({ before: async () => stop() });
+    stop = () => {
+      tokens.revokeRun(scope.runId);
+      for (let i = 0; i < 2000; i++) tokens.revokeRun(`other-${i}`);
+    };
+    await call({ query: "서울역" });
+    expect(tokens.wasRevoked(scope.runId)).toBe(false); // forgotten: only the missing token tells
+    expect(lists.size).toBe(0);
+  });
+
   it("#429: a connection test's run keeps no places once it is over (no run manager ends it)", async () => {
     const { svc, search, lists, scope } = setup();
     const watch = svc.watch(scope.runId);

@@ -2215,7 +2215,9 @@ export class McpService {
         },
       };
     };
-    if (res.kind === "empty" || this.tokens.wasRevoked(scope.runId)) return output([]);
+    // Stopped: `wasRevoked` forgets the oldest of many stopped runs, and a run without a token has ended for sure.
+    if (res.kind === "empty" || this.tokens.wasRevoked(scope.runId) || !this.tokens.hasRun(scope.runId))
+      return output([]);
     // A mask where a coordinate was (C15): no candidates, and the model is told so.
     if (res.kind === "masked") return output([], PLACES_HIDDEN);
     const asOf = placeAsOf((this.opts.now?.() ?? new Date()).getTime());
