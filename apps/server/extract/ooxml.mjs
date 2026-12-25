@@ -130,6 +130,43 @@ export function docx(zip, out) {
 
 // ---- XLSX ------------------------------------------------------------------------------------------------------
 
+/**
+ * A cell's text as Excel shows it (#334). Excel writes a character a cell's XML cannot hold as `_xHHHH_` (ECMA-376
+ * Part 1 §22.9.2.19) and a literal one as `_x005F_xHHHH_`. `pieces`: the text of each `<t>` of the cell — a notation
+ * is read within one piece only (never made by joining two), once, left to right. A written CR is a line break, one
+ * with the LF right after it in the cell — even in the next piece. Other control characters, U+FFFE and U+FFFF
+ * written this way are left out; half a surrogate pair stays as written. Characters not written this way are kept.
+ */
+export function cellText(pieces) {
+  let out = "";
+  // `out` ends with the line break of a written CR: an LF next is part of it.
+  let afterCr = false;
+  const add = (s) => {
+    if (!s) return;
+    out += afterCr && s[0] === "\n" ? s.slice(1) : s;
+    afterCr = false;
+  };
+  for (const piece of pieces) {
+    let at = 0;
+    for (const m of piece.matchAll(/_x([0-9A-Fa-f]{4})_/g)) {
+      add(piece.slice(at, m.index));
+      at = m.index + m[0].length;
+      const code = parseInt(m[1], 16);
+      if (code === 0x0d) {
+        out += "\n";
+        afterCr = true;
+      } else if (code >= 0xd800 && code <= 0xdfff) add(m[0]);
+      else if (!dropped(code)) add(String.fromCharCode(code));
+    }
+    add(piece.slice(at));
+  }
+  return out;
+}
+
+/** Control characters (C0, DEL, C1) but tab and line feed, and the two noncharacters. */
+const dropped = (code) =>
+  (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f) || code >= 0xfffe;
+
 function sharedStrings(zip, rels) {
   const name = [...rels.values()].find((p) => /sharedStrings\.xml$/i.test(p)) ?? "xl/sharedStrings.xml";
   const xml = optionalPart(zip, name);
@@ -140,19 +177,22 @@ function sharedStrings(zip, rels) {
   let phonetic = 0;
   parseXml(xml, {
     open(n) {
-      if (n === "si") cur = "";
+      if (n === "si") cur = [];
       else if (n === "rPh") phonetic++;
-      else if (n === "t") inT = true;
+      else if (n === "t") {
+        inT = true;
+        cur?.push("");
+      }
     },
     close(n) {
       if (n === "si") {
-        out.push(cur ?? "");
+        out.push(cellText(cur ?? []));
         cur = null;
       } else if (n === "rPh") phonetic--;
       else if (n === "t") inT = false;
     },
     text(t) {
-      if (inT && cur !== null && !phonetic) cur += t;
+      if (inT && cur?.length && !phonetic) cur[cur.length - 1] += t;
     },
   });
   return out;
@@ -161,7 +201,7 @@ function sharedStrings(zip, rels) {
 /**
  * Every sheet in workbook order, one segment per row with a value: `cell_range` with the sheet's name, the row and
  * its range (`A2:C2`); each cell a mark with its column and reference (`B2`). Values as stored (shared and inline
- * strings, numbers, booleans, cached formula results), not formatted.
+ * strings, numbers, booleans, cached formula results), not formatted; text by `cellText`.
  */
 export function xlsx(zip, out) {
   const wbName = mainPart(zip, "xl/workbook.xml");
@@ -199,11 +239,14 @@ export function xlsx(zip, out) {
           nextCol = 1;
         } else if (n === "c") {
           const ref = /^[A-Z]{1,3}[0-9]{1,7}$/.test(a.r ?? "") ? a.r : `${colName(nextCol)}${rowNo}`;
-          cell = { ref, type: a.t ?? "n", v: "", is: "" };
+          cell = { ref, type: a.t ?? "n", v: "", is: [] };
           nextCol = colNumber(ref) + 1;
         } else if (n === "v") inV = true;
         else if (n === "is") inIs++;
-        else if (n === "t" && inIs) inT = true;
+        else if (n === "t" && inIs) {
+          inT = true;
+          cell?.is.push("");
+        }
       },
       close(n) {
         if (n === "v") inV = false;
@@ -212,7 +255,8 @@ export function xlsx(zip, out) {
         else if (n === "c" && cell) {
           let value;
           if (cell.type === "s") value = strings[Number(cell.v)] ?? "";
-          else if (cell.type === "inlineStr") value = cell.is;
+          else if (cell.type === "inlineStr") value = cellText(cell.is);
+          else if (cell.type === "str") value = cellText([cell.v]);
           else if (cell.type === "b") value = cell.v === "1" ? "TRUE" : cell.v === "0" ? "FALSE" : cell.v;
           else value = cell.v;
           value = value.trim();
@@ -235,7 +279,7 @@ export function xlsx(zip, out) {
       text(t) {
         if (!cell) return;
         if (inV) cell.v += t;
-        else if (inT) cell.is += t;
+        else if (inT && cell.is.length) cell.is[cell.is.length - 1] += t;
       },
     });
   }
