@@ -3,8 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   citationMarkers,
+  publicParts,
   REDACTED,
   type CitationNotePart,
+  type MessagePart,
   type PublicPart,
   type StreamEvent,
 } from "@agentlee/shared";
@@ -14,6 +16,7 @@ import { guideAnswer } from "../../server/src/runtime/fake-guides.js";
 import { Parts, segments, summarize, textOf } from "../src/chat/Parts.js";
 import { loadRenderer } from "../src/chat/RichText.js";
 import { applyEvent, emptyLive } from "../src/chat/stream.js";
+import { sourceNoteOf } from "../src/citations/source-note.js";
 
 const render = (parts: PublicPart[], streaming = false) =>
   renderToStaticMarkup(createElement(Parts, { parts, streaming }));
@@ -229,10 +232,33 @@ describe("#383: unlinked numbers on the screen — while the answer is written, 
     expect(count(render([text], true), "citation-unlinked")).toBe(0);
   });
 
-  it("the rest of the box shows as before while streaming (a finance part keeps its rows)", () => {
+  it("#400 C4 (e): while streaming the box is there, its data rows folded as when done", () => {
     const h = render([text, finance, note], true);
     expect(count(h, "citation-unlinked")).toBe(0);
-    expect(h).toContain('data-testid="source-data"');
+    expect(count(h, "source-note")).toBe(1);
+    expect(h).toMatch(/aria-expanded="false"[^>]*data-testid="citation-toggle"/);
+    expect(h).toContain('aria-label="데이터 출처·기준 시각"');
+    expect(count(h, "source-data")).toBe(0);
+  });
+
+  it("#400 C4 (h): the box stays at its part — while written, after done, as stored — so it stays open", () => {
+    if (finance.type !== "finance_note") throw new Error("a finance note");
+    // As the server keeps the parts: its reasoning part is not counted in the public index it streams.
+    const stored: MessagePart[] = [
+      { type: "reasoning", text: "…" },
+      { type: "tool_call", id: "c1", name: "us_history", input: {} },
+      { type: "tool_result", callId: "c1", output: {} },
+      { type: "text", text: TEXT },
+      finance,
+    ];
+    let live = emptyLive("r", "m");
+    for (const [partIndex, part] of publicParts(stored).entries())
+      live = applyEvent(live, { type: "part_update", messageId: "m", partIndex, part });
+    const written = live.parts;
+    live = applyEvent(live, { type: "done", messageId: "m", status: "complete" } as StreamEvent);
+    expect(live.parts).toEqual(written);
+    expect(sourceNoteOf(written)?.at).toBe(3);
+    expect(sourceNoteOf(publicParts(stored))?.at).toBe(3);
   });
 
   it("with the renderer here: no chip and no line while it is written, two ⚠️ chips and the line once done", async () => {

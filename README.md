@@ -17,7 +17,7 @@ pnpm dev               # 개발: http://localhost:3000 (UI + API 한 포트, Vit
 pnpm build && pnpm start   # 운영 빌드 실행: http://localhost:3000
 ```
 
-외부 접속은 Cloudflare Tunnel(`https://chat.2prostream.com`)로만 한다. 서버는 `127.0.0.1`에만 바인딩하며, 루프백이 아닌 `HOST`는 시작할 때 거부된다.
+외부 접속은 Cloudflare Tunnel(`https://chat.example.com`)로만 한다. 서버는 `127.0.0.1`에만 바인딩하며, 루프백이 아닌 `HOST`는 시작할 때 거부된다.
 
 ## 구조
 

@@ -1,6 +1,6 @@
 # 운영 문서
 
-집 Mac에서 Agent Lee를 운영하는 절차. 이 문서에는 인증 정보 값(API 토큰, 터널 토큰, AUD 태그 등)을 적지 않는다.
+집 Mac에서 Agent Lee를 운영하는 절차. 이 문서에는 인증 정보 값(API 토큰, 터널 토큰, AUD 태그 등)을 적지 않는다. **예시 값:** 이 문서의 `chat.example.com`은 서비스의 공개 주소(`PUBLIC_HOST`)로, `admin@example.com`은 관리자 이메일(`ADMIN_EMAIL`)로 바꿔 읽는다. 명령 속 `<PUBLIC_HOST>`는 공개 주소로 바꾼 뒤 실행한다 — 바꾸지 않으면 요청을 보내기 전에 실패한다.
 
 구성: `브라우저 → Cloudflare(Access) → Tunnel(cloudflared, LaunchDaemon) → 127.0.0.1:3000 Agent Lee(LaunchDaemon)`. 앱은 루프백에만 바인딩하고(`HOST`가 루프백이 아니면 시작 거부) 밖에서는 Tunnel로만 들어온다(PRD D4).
 
@@ -112,7 +112,7 @@ pmset -g | grep -E ' sleep|disksleep|autorestart'
 
 ### 5.2 앱 데몬 설치
 
-**전제: Access 애플리케이션이 `chat.2prostream.com`을 보호하고 있어야 한다**(설치하는 순간 앱이 터널을 통해 인터넷에 열린다). 2026-11-15에 Access를 켰고 `TEMP_GATE_CODE`는 운영 `.env`에서 지웠다 — 이 전제는 충족됐다. LaunchDaemon 자동 시작은 승인됐고(사용자), 43.4절 이전 때 설치한다 — 그 전까지 운영 서버는 지금처럼 serve worktree에서 수동(nohup)으로 돈다.
+**전제: Access 애플리케이션이 `chat.example.com`을 보호하고 있어야 한다**(설치하는 순간 앱이 터널을 통해 인터넷에 열린다). 2026-11-15에 Access를 켰고 `TEMP_GATE_CODE`는 운영 `.env`에서 지웠다 — 이 전제는 충족됐다. LaunchDaemon 자동 시작은 승인됐고(사용자), 43.4절 이전 때 설치한다 — 그 전까지 운영 서버는 지금처럼 serve worktree에서 수동(nohup)으로 돈다.
 
 데몬은 **설치된 배포본에서** 설치한다(43절). 먼저 `pnpm -s release install`로 배포본이 있어야 한다.
 
@@ -160,9 +160,9 @@ pnpm -s release status
 
 ## 6. Cloudflare Tunnel
 
-- `cloudflared`는 이미 `com.cloudflare.cloudflared` LaunchDaemon(토큰 방식, 대시보드에서 관리하는 터널)으로 돌고 있다. 같은 터널에 다른 서비스(`dart`, `ssh` 등)도 있으므로 터널을 새로 만들지 않고 **Public Hostname만 추가**한다.
-- Public Hostname: `chat.2prostream.com` → `HTTP` `127.0.0.1:3000`.
-  - Additional settings → HTTP Settings → **HTTP Host Header: `chat.2prostream.com`** (#9가 Host로 신뢰 경계를 구분한다).
+- `cloudflared`는 이미 `com.cloudflare.cloudflared` LaunchDaemon(토큰 방식, 대시보드에서 관리하는 터널)으로 돌고 있다. 같은 터널에 다른 서비스도 있으므로 터널을 새로 만들지 않고 **Public Hostname만 추가**한다.
+- Public Hostname: `chat.example.com` → `HTTP` `127.0.0.1:3000`.
+  - Additional settings → HTTP Settings → **HTTP Host Header: `chat.example.com`** (#9가 Host로 신뢰 경계를 구분한다).
   - `localhost` 대신 `127.0.0.1`을 쓴다(IPv6 `::1`로 가는 것을 막음).
 - `~/.cloudflared/config.yaml`은 토큰 방식 데몬이 읽지 않는다. 대시보드 설정이 기준이다.
 - 데몬 로그: `/Library/Logs/com.cloudflare.cloudflared.err.log`.
@@ -172,12 +172,12 @@ pnpm -s release status
 
 앱 데몬 설치(5.2)의 전제. **2026-11-15에 켰다**(`TEMP_GATE_CODE`는 운영 `.env`에서 지움). 아래는 다시 설정하거나 확인할 때의 절차다.
 
-1. Zero Trust → Access controls → Applications → Add an application → Self-hosted. 도메인 `chat.2prostream.com`(경로 비움 = 전체).
+1. Zero Trust → Access controls → Applications → Add an application → Self-hosted. 도메인 `chat.example.com`(경로 비움 = 전체).
 2. 로그인 방식: **One-time PIN**(이메일 코드).
-3. 정책: Allow · Include · Emails → `ingki3@gmail.com`만. 가족은 계정을 만들 때 앱이 반영한다(10절, 45절).
+3. 정책: Allow · Include · Emails → `admin@example.com`만. 가족은 계정을 만들 때 앱이 반영한다(10절, 45절).
 4. 세션 기간은 기본값(24시간)으로 둔다.
 5. **AUD 태그**: Zero Trust → Access controls → Applications → 그 앱의 **Edit** → **Additional settings** → **Application Audience (AUD) Tag**(64자)를 `~/.chat-agent/shared/.env`의 `CF_ACCESS_AUD`에 넣는다. **팀 도메인**: Zero Trust → **Settings**에 보이는 팀 이름(Team name)으로 `<팀 이름>.cloudflareaccess.com`을 `CF_ACCESS_TEAM_DOMAIN`에 넣는다. 그다음 `pnpm -s release restart`(데몬이면 `sudo launchctl kickstart -k system/com.agentlee.server`). 저장소·메신저에는 넣지 않는다.
-   - 서버는 `chat.2prostream.com`으로 온 모든 요청(페이지·정적 파일·API)에서 `Cf-Access-Jwt-Assertion`을 검증한다(서명·`iss`·`aud`·만료, 키는 팀 JWKS에서 받아 캐시). 실패하면 403.
+   - 서버는 `chat.example.com`으로 온 모든 요청(페이지·정적 파일·API)에서 `Cf-Access-Jwt-Assertion`을 검증한다(서명·`iss`·`aud`·만료, 키는 팀 JWKS에서 받아 캐시). 실패하면 403.
    - 두 값이 없으면 공개 도메인 요청은 모두 403(`access_not_configured`)이다. 7.1의 임시 접속 코드를 켠 경우만 예외.
    - Access로 들어온 이메일과 다른 앱 계정으로는 로그인할 수 없고, 기존 세션도 거부된다.
    - 이메일이 없는 서비스 토큰 JWT는 `GET /api/health`(가동률 측정, 9.3절)에만 통과하고 나머지는 403이다.
@@ -207,7 +207,7 @@ pnpm -s sse-probe "http://127.0.0.1:3000/api/diag/stream?seconds=10"            
 # Access 쿠키는 명령줄이 아니라 파일로 넘긴다 (권한 600, 측정 후 삭제).
 # 파일 내용 한 줄: Cookie: CF_Authorization=<브라우저에서 복사>  — 편집기로 넣는다(셸 기록에 남지 않게).
 install -m 600 /dev/null ~/.agentlee/probe-headers.txt && open -e ~/.agentlee/probe-headers.txt
-pnpm -s sse-probe "https://chat.2prostream.com/api/diag/stream?seconds=180" \
+pnpm -s sse-probe "https://<PUBLIC_HOST>/api/diag/stream?seconds=180" \
   --header-file ~/.agentlee/probe-headers.txt --json sse-probe-result.json
 rm ~/.agentlee/probe-headers.txt
 ```
@@ -240,7 +240,7 @@ rm ~/.agentlee/probe-headers.txt
 
 ### 9.3 가동률 측정 (목표 99%)
 
-판정 규칙(PRD NFR 가용성): 7일 동안 5분 간격 체크. **성공 = 외부 주소 `https://chat.2prostream.com/api/health`가 10초 안에 200**(그리고 응답이 Agent Lee 헬스 JSON — Access 로그인 페이지는 실패). 실패는 같은 순간의 로컬 체크(`http://127.0.0.1:3000/api/health`)로 나눈다: 로컬도 실패 → **앱**, 로컬 성공·외부 실패 → **터널**(Cloudflare·cloudflared·집 회선). 체크는 직전 체크 시작 뒤 5분마다 돌므로, 두 기록 사이 간격이 5분 + 허용 지연 1분을 넘으면 그 사이 예정 체크가 빠진 것이다 — **기록 없음**(Mac·측정기 정지, 정전)으로 실패에 넣는다. 몇 초 흔들림이나 늦은 시작은 누락이 아니다. 2분 30초 안에 연달아 기록된 체크(재시작 때 바로 한 번 더 도는 것)는 한 번으로 치고, 나쁜 쪽 결과를 쓴다. 이후 일정은 나중 체크부터 다시 5분씩 센다(launchd는 마지막 실행 기준으로 간격을 잰다). **계획 정지** 구간(FileVault 잠금 해제 대기, 계획된 재시작)은 분모에서 빼고 따로 표시한다.
+판정 규칙(PRD NFR 가용성): 7일 동안 5분 간격 체크. **성공 = 외부 주소 `https://chat.example.com/api/health`가 10초 안에 200**(그리고 응답이 Agent Lee 헬스 JSON — Access 로그인 페이지는 실패). 실패는 같은 순간의 로컬 체크(`http://127.0.0.1:3000/api/health`)로 나눈다: 로컬도 실패 → **앱**, 로컬 성공·외부 실패 → **터널**(Cloudflare·cloudflared·집 회선). 체크는 직전 체크 시작 뒤 5분마다 돌므로, 두 기록 사이 간격이 5분 + 허용 지연 1분을 넘으면 그 사이 예정 체크가 빠진 것이다 — **기록 없음**(Mac·측정기 정지, 정전)으로 실패에 넣는다. 몇 초 흔들림이나 늦은 시작은 누락이 아니다. 2분 30초 안에 연달아 기록된 체크(재시작 때 바로 한 번 더 도는 것)는 한 번으로 치고, 나쁜 쪽 결과를 쓴다. 이후 일정은 나중 체크부터 다시 5분씩 센다(launchd는 마지막 실행 기준으로 간격을 잰다). **계획 정지** 구간(FileVault 잠금 해제 대기, 계획된 재시작)은 분모에서 빼고 따로 표시한다.
 
 측정기는 집 Mac에서 도는 LaunchDaemon(`com.agentlee.uptime`, 5분마다)이다. 외부 체크는 인터넷으로 나가 Cloudflare 엣지 → Access → 터널 → 앱을 거쳐 돌아오므로 가족이 밖에서 쓰는 경로 전체를 잰다. Mac이 꺼지면 기록이 없으므로 그 시간은 "기록 없음"으로 실패 처리된다.
 
@@ -415,7 +415,7 @@ rm ~/.agentlee/probe-headers.txt
 
 - 자동: `pnpm test`(`apps/server/test/notifications.test.ts` — 가짜 푸시 서비스·가짜 시계로 방해 금지 묶음, 재시작 복구, 권한 재검사, 404/410, 로그아웃·비활성화, 엔드포인트 검사, 로그 비노출), `pnpm e2e`(`e2e/notifications.spec.ts` — 권한 요청은 버튼에서만, 차단 상태, 기기 등록·로그아웃 해제, 알림함·배지, 딥링크).
 - 수동(PC): 운영 빌드(`pnpm build && pnpm start`)를 `http://localhost:3000`으로 열고 로그인 → 설정 → 알림 → "이 기기에서 알림 켜기" → 허용 → "테스트 알림". 개발 모드(`pnpm dev`)는 서비스 워커를 등록하지 않아 "지원 안 됨"으로 보인다.
-- 실기기(Android Chrome, iPhone 홈 화면 앱): `docs/evidence/push/checklist.md`를 따라 하고 결과를 그 파일에 적는다. 휴대폰은 HTTPS가 필요하므로 `https://chat.2prostream.com`으로 접속한다.
+- 실기기(Android Chrome, iPhone 홈 화면 앱): `docs/evidence/push/checklist.md`를 따라 하고 결과를 그 파일에 적는다. 휴대폰은 HTTPS가 필요하므로 `https://chat.example.com`으로 접속한다.
 - 문제 확인: `jq -c 'select(.msg|startswith("push."))' /Library/Logs/agentlee/server.log` — 보낸 수, 받은 기기 수, 실패 상태 코드만 나온다.
 
 ## 13. Codex 실행 (#16)
@@ -848,7 +848,7 @@ pnpm skills:status                        # 설치 상태·python·설정된 비
   - `missing`: 금융 도구를 부른 답변 안에서만, 그 답변의 도구 값으로 **숫자마다** 검사한다(주석을 붙일지는 도구 호출만으로 정하고, 이 검사는 경고 내용만 정한다). 숫자의 맥락은 그 문장과, 같은 문단에서 숫자가 없는 문장(머리말 "네이버 증권 · 11월 13일 종가 기준"이나 각주)이다. 도구 값과 같은 숫자는 **그 값의 출처**와 그 출처의 기준 날짜가, 장중 값이면 시각과 시간대(10:14 KST)까지 맥락에 있어야 한다. 도구 값이 아닌 숫자(합계·환산)는 답변이 쓴 출처 중 하나와 그 날짜가 있어야 한다. 숫자의 단위(천·만·억·조와 천만·백억 같은 묶음, K·M·B·T)를 풀어 쓴 정밀도 안에서 도구 값과 맞춘다(20.6만 = 206,000 ± 500). 한국식 복합 금액(`20만 6000원`, `20만6000원`, `1억 2,300만 4,000원`)은 하나의 숫자로 합치고, 정밀도는 마지막으로 쓴 단위의 것이다(리뷰 #93 3차). 하나라도 빠지면 `source`(출처 이름 `네이버`·`Yahoo`·`DART`·`SEC` 등 없음) 또는 `as_of`(2026-11-13, 2026.11.13, 11월 13일, 11/13 없음)이다. 날짜 판독은 운영 버전 그대로다(리뷰 5차 결정): 다른 연도를 쓴 날짜("2025년 12월 12일", "2025년 12/12")도 월일이 맞으면 인정되고, 두 자리 연도("26년 12월 12일 기준")는 숫자로 세어 그 문장이 머리말이 되지 않는다 — 알려진 빈틈(#369). 금융 결과에 표시가 빠졌으면 `tool_meta`. 환율 값(#324)은 같은 순간을 KST로 쓰든 뉴욕 시각(ET)으로 쓰든 인정한다(날짜와 시각은 한 시간대의 것), 라벨 괄호 안의 KST 순간 "(11-26 07:00 KST)"는 숫자로 세지 않는다 — 라벨을 문단 머리말로 옮겨 써도 머리말이 된다. 환율 종가는 같은 순간의 뉴욕 날짜나 KST 날짜가 있으면, 장중 값은 한 시간대의 날짜·시각과 그 시간대 단어(문장 어디든 — `KST`·`한국 시간`·`서울`, `ET`·`뉴욕`·`미 동부`)가 있으면 기준 시각이 있는 것이다. 종가 라벨 모양("2026-12-11 종가 (12-12 06:59 KST)", 구분자 `-`·`.`·`/`)은 앞 날짜와 괄호 날짜를 **한 쌍으로** 검사하고, 맞지 않는 라벨의 날짜는 일반 날짜 검사에 다시 쓰지 않는다(리뷰 2차 — 금요일 라벨이 목요일 `previous`를 덮지 않는다). 라벨 안팎의 Markdown 표시(`**`·`__`·`*`·`_`·`~~`·`` ` ``)는 빼고 읽는다 — 괄호 안 KST 순간을 숫자에서 빼는 것과 라벨 한 쌍 검사가 같은 판독(`reading`)을 써서, 시각이나 날짜를 강조한 라벨도 그냥 라벨과 같은 판정이다(리뷰 7차). 시간대 단어를 그 날짜·시각과 짝지어 보지는 않는다(W7 결정, 2026-12-14) — 다른 시간대의 날짜·시각에 붙여 쓴 표기(토요일 06:59 KST인 종가를 "12월 12일 16:59 ET"로 쓰는 것)를 받아들이는 것은 **알려진 빈틈**이다(#369).
   - 숫자로 세지 않는 것: 날짜·시각·연도·분기, 공시 양식(8-K, 10-Q, Form 4, 13F-HR, S-1, item 2.02), 지수·ETF 이름(S&P 500, KOSPI 200, KODEX 200), 서수·목록 번호, 0으로 시작하는 6자리 코드, 도구 입력·결과의 코드·티커·이름 — 모두 통째 토큰일 때만, 그리고 바로 뒤에 단위(원·달러·%·pt·주·만·억…)나 앞에 `$`·`₩`가 있으면 금액으로 본다(373220원, 4달러, 나스닥 10000pt는 숫자). ETF 이름은 브랜드·알려진 단어(미국·S&P·선물·인버스·레버리지…)·숫자만 이름으로 보고, 숫자 바로 뒤에 단위가 있으면 가격이다(`KODEX 84540원`).
   - `disclaimer`: **투자용 금융 도구**를 부른 답변에만 "투자 판단의 참고 자료일 뿐이며 투자 권유가 아닙니다. …"(#256). 투자용 금융 도구는 환율 `fx_usdkrw`가 아닌 금융 도구다 — 금융 도구 18개, `finance_*`(`finance_chart`), 금융 스킬 4종 직접 호출(무엇을 조회했든). 실패한 호출도 부른 것이다. 판정은 `apps/server/src/instructions/assemble.ts`의 `isInvestmentTool` 한 곳이고, 서버가 기록한 도구 호출 이름만 본다(답 글자는 보지 않음). 금융 도구 가운데 환율만 부른 답변(예: 클라우드 GPU 비용의 원화 환산)은 출처·기준 시각·누락 경고는 그대로이고 `disclaimer`는 `""`(빈 문자열 = 면책 없음)이다. 필드를 빼지 않고 빈 문자열로 두는 이유: 이미 열려 있는 이전 빌드 화면도 메시지 목록·공유 화면을 같은 스키마로 읽고, #185부터 모든 화면이 빈 면책을 그리지 않는다. #256 전에 저장된 답변은 저장된 그대로다(데이터 이전 없음).
-- 화면: 답변의 **출처 주석 하나**(22.2절, `data-testid="source-note"`) 안에 출처마다 이름과 그 옆의 기준 시각(`source-data`·`source-as-of`, "2026-11-13 15:30 KST 종가", 환율은 "2026-11-13 종가 (11-14 06:59 KST)"(#324), 지연이면 "(지연)" — 접히지 않음. #324 전에 저장된 답은 저장된 라벨 그대로 "… 16:59 ET 종가"), 빠진 것이 있으면 ⚠️ 안내(`finance-missing`), 면책(`source-disclaimer` — 저장된 `disclaimer`가 빈 문자열이 아닐 때만, #256). 같은 답에 인용 주석이 있으면 같은 상자다.
+- 화면: 답변의 **출처 주석 하나**(22.2절, `data-testid="source-note"`) 안에 출처마다 이름과 그 옆의 기준 시각(`source-data`·`source-as-of`, "2026-11-13 15:30 KST 종가", 환율은 "2026-11-13 종가 (11-14 06:59 KST)"(#324), 지연이면 "(지연)". #324 전에 저장된 답은 저장된 라벨 그대로 "… 16:59 ET 종가"). 데이터 출처 목록은 출처 요약 행 뒤에 **접힌 채 시작**하고, 같은 출처(공급자·종류·지연·시간대·환율 여부·조회 기준이 같음) 3개 이상은 한 줄 "Yahoo Finance · 2026-12-03 ~ 2026-12-18 16:00 ET 종가 (12개)"로 합친다(#400 — 예전 답도 그릴 때 합친다. 노트에 저장되는 출처는 아직 12개까지라, 긴 이력도 저장된 기간과 "(12개)"로 나온다). 빠진 것이 있으면 ⚠️ 안내(`finance-missing`), 면책(`source-disclaimer` — 저장된 `disclaimer`가 빈 문자열이 아닐 때만, #256). 같은 답에 인용 주석이 있으면 같은 상자다.
 - 런타임이 이 부분을 지우거나 바꿀 수 없다(서버가 답변 끝에 붙임). 다음 런타임에게 넘어가는 맥락에는 글 부분만 간다.
 
 ### 19.4 사용자별 허용 (청소년 계정 기본 숨김)
@@ -1028,9 +1028,9 @@ PRD FR-5.1–5.5, G2, 수용 기준 3·11. 방식과 근거는 `docs/decisions/i
 
 ### 22.2 화면
 - 문장 끝 `[n]`(#150 간소화): 붙어 있는 표시(`[1][3]`, 사이에 공백만 있어도)는 **작은 위첨자 칩 하나**(`1·3`)로 그린다. 칩 안의 번호마다 따로 버튼이고 미리보기·링크가 따로다(`aria-label` "출처 1: 원문 구절 확인", 칩은 `role=group` "출처 1, 3"). 확인됨은 보통 번호, 그 밖은 `n⚠️`이고 그런 번호가 든 칩은 경고색이다. 근거에 연결되지 않은 번호(`unknown_source`)의 미리보기·`aria-label` 상태 글은 "⚠️ 근거에 연결되지 않은 번호"다(#383). 번호는 작아도 누르는 영역은 넓다(모바일). 데스크톱은 마우스를 올리면, 모바일은 누르면 미리보기(상태, 제목, 사이트·날짜, 인용 구절, **원문 열기** — http(s) 주소만 링크). 누르면 고정, Esc·바깥 누르기로 닫힘.
-- 답변 아래 출처 목록(#150): **기본 접힘**, 요약 줄 "출처 N개 · 모두 확인됨 ▸"(누르면 펼침/접힘, `aria-expanded`). 펼친 줄은 번호, **제목(원문 링크)**, 사이트·날짜뿐 — URL 문자열과 "원문 구절 확인" 같은 정상 상태 글은 보이지 않는다(제목이 없으면 사이트, 그다음 호스트 이름). 파일 인용은 "파일 이름 · 위치"가 뷰어 링크. **확인 안 된 출처는 접혀 있어도 항상 보인다**(FR-5.2·수용 기준 3): 요약 줄이 "출처 N개 · ⚠️ 확인 안 된 출처 M개"(경고색)가 되고 그 줄들만 펼친 채로 상태 글("⚠️ 출처에서 이 내용을 찾지 못했어요"(`snippet_not_found`) / "⚠️ 출처를 가져오지 못했어요"(`fetch_failed`))과 함께 나온다. 모두 실패면 접을 것이 없어 단추 없이 다 보인다. **근거에 연결되지 않은 번호**(`unknown_source` — 그 답의 인용이 없는 번호: `cite` 없이 적은 번호, 다른 대화·사용자의 id, 그 사이 사라진 출처·파일)는 출처가 없으므로 번호마다 줄을 두지 않고, 상자 안 한 줄 "⚠️ 근거에 연결되지 않은 번호 N개: 1·2·…"(`citation-unlinked`, 번호는 작은 것부터 한 번씩, 접히지 않음)로 모은다(#383). 요약 줄의 N·M은 이런 번호를 세지 않는다 — 이런 번호만 있는 답은 요약 줄 없이 그 한 줄만 보인다. 답을 쓰는 동안은 노트가 먼저 와 있어도 그 줄을 그리지 않는다(칩처럼 답이 끝난 뒤). 화면이 모르는 상태 값도 `unknown_source`로 보아 ⚠️이고 그 줄에 든다(정상 표시 경로 없음). 공유 화면(`SharesPage`)도 같은 `Parts`라 똑같다. 참고문헌 내보내기(§31)는 노트를 그대로 읽으므로 바뀌지 않는다.
+- 답변 아래 출처 목록(#150): **기본 접힘**, 요약 줄 "출처 N개 · 모두 확인됨 ▸"(누르면 펼침/접힘, `aria-expanded`). 펼친 줄은 번호, **제목(원문 링크)**, 사이트·날짜뿐 — URL 문자열과 "원문 구절 확인" 같은 정상 상태 글은 보이지 않는다(제목이 없으면 사이트, 그다음 호스트 이름). 파일 인용은 "파일 이름 · 위치"가 뷰어 링크. **확인 안 된 출처는 접혀 있어도 항상 보인다**(FR-5.2·수용 기준 3): 요약 줄이 "출처 N개 · ⚠️ 확인 안 된 출처 M개"(경고색)가 되고 그 줄들만 펼친 채로 상태 글("⚠️ 출처에서 이 내용을 찾지 못했어요"(`snippet_not_found`) / "⚠️ 출처를 가져오지 못했어요"(`fetch_failed`))과 함께 나온다. 모두 실패이고 데이터 출처도 없으면 접을 것이 없어 단추 없이 다 보인다. **근거에 연결되지 않은 번호**(`unknown_source` — 그 답의 인용이 없는 번호: `cite` 없이 적은 번호, 다른 대화·사용자의 id, 그 사이 사라진 출처·파일)는 출처가 없으므로 번호마다 줄을 두지 않고, 상자 안 한 줄 "⚠️ 근거에 연결되지 않은 번호 N개: 1·2·…"(`citation-unlinked`, 번호는 작은 것부터 한 번씩, 접히지 않음)로 모은다(#383). 요약 줄의 N·M은 이런 번호를 세지 않는다 — 이런 번호만 있는 답은 요약 줄 없이 그 한 줄만 보인다. 답을 쓰는 동안은 노트가 먼저 와 있어도 그 줄을 그리지 않는다(칩처럼 답이 끝난 뒤). 화면이 모르는 상태 값도 `unknown_source`로 보아 ⚠️이고 그 줄에 든다(정상 표시 경로 없음). 공유 화면(`SharesPage`)도 같은 `Parts`라 똑같다. 참고문헌 내보내기(§31)는 노트를 그대로 읽으므로 바뀌지 않는다.
 - 인용 없는 문단(#202): 출처 상자에는 "⚠️ 출처 표시 없는 문단 N개" 한 줄만 있고 문단 글자를 상자에 다시 쓰지 않는다. 본문 표시(그 문단·목록 항목·표의 왼쪽 경고색 막대와 작은 ⚠️, 경고색 목록 기호, 표·차트·카드의 ⚠️)는 #391부터 **그 요약 줄을 눌렀을 때만** 보인다: 요약 줄은 열고 닫는 버튼이고(`aria-expanded`, "… ▸"/"… ▾", 접근성 이름 "… — 눌러서 본문에 표시"/"… — 눌러서 본문 표시 숨기기") 닫힘이 기본이다. 닫힌 동안 본문 표시는 보이지 않고 ⚠️는 화면 읽기 프로그램도 읽지 않는다(`display: none`). 누르면 열리며 첫 문단으로 이동해 초점을 주고(열 때마다 처음부터), 열린 동안 옆의 "다음 ↓"(`citation-missing-next`, "다음 출처 표시 없는 문단으로 이동")가 차례로 이동한다(마지막 다음은 처음). 다시 누르면 닫히고 초점은 요약 줄에 남는다. 두 버튼은 각각 24×24 CSS px 이상. 열림 상태는 답마다 따로이고 저장하지 않는다(새로고침·다른 대화에 갔다 오면 닫힘, 다음 답을 쓰는 동안에는 그대로). 인쇄는 그때 상태를 따른다. 공유 화면·포크 사본도 같다. 칩·#383 묶음 줄·출처 줄은 토글과 관계없다. 진행 안내(도구 호출 바로 앞의 짧고 숫자 없는 글 — 위치로 판정), 답 끝의 제안·질문, 문장마다 "제 판단으로는/…제 추정이에요"로 밝힌 의견 문단은 대상이 아니고, 표는 표 하나가 한 단위(같은 파트의 앞 문장·표 안·`출처:` 캡션의 표시로 충족). #391부터 이 대화의 아티팩트 링크만 있는 줄, 짧고 숫자 없는 참고·팁 상자 안 단위, '…드릴 수 있어요' 같은 답 끝 제안도 대상이 아니다(§22.1). 예전 메시지(`units` 없는 노트)는 본문 표시 없이 개수 한 줄만 보인다. 결정 `docs/decisions/sources.md` 7절·12절.
-- 한 상자(#185, `SourceNote`): 같은 답의 금융 부분도 이 상자 안이다 — 경고(인용 없는 문단의 요약 줄(#391부터 열린 동안 "다음 ↓" 포함), 근거에 연결되지 않은 번호의 묶음 줄(#383), 출처·기준 시각이 빠진 숫자 `finance-missing` — 이 순서), 요약 줄(N은 `unknown_source`가 아닌 번호형 인용 + 데이터 출처, 인용이 없으면 "출처 N개"만), 번호형 인용 목록(확인된 것만 접힘), 데이터 출처 목록(이름과 그 옆 기준 시각 `source-as-of`, 지연이면 "(지연)" — 접히지 않음), 면책(`source-disclaimer`, 금융 부분의 `disclaimer`가 있을 때만 — 곧 투자용 금융 도구를 부른 답만, 환율만 쓴 답은 없음, #256).
+- 한 상자(#185, `SourceNote`): 같은 답의 금융 부분도 이 상자 안이다 — 경고(인용 없는 문단의 요약 줄(#391부터 열린 동안 "다음 ↓" 포함), 근거에 연결되지 않은 번호의 묶음 줄(#383), 출처·기준 시각이 빠진 숫자 `finance-missing` — 이 순서), 요약 줄(N은 `unknown_source`가 아닌 번호형 인용 + 데이터 출처 줄 — 펼쳤을 때 보이는 줄 수이고 합친 줄은 1, 인용이 없으면 "출처 N개"만. 접을 것이 있으면 24×24 CSS px 이상의 단추), 번호형 인용 목록(확인된 것만 접힘), 데이터 출처 목록(이름과 그 옆 기준 시각 `source-as-of`, 지연이면 "(지연)" — 접힘으로 시작, 같은 출처 3개 이상은 합친 줄 하나, #400), 면책(`source-disclaimer`, 금융 부분의 `disclaimer`가 있을 때만 — 곧 투자용 금융 도구를 부른 답만, 환율만 쓴 답은 없음, #256).
 - 페이지 제목·구절은 글자로만 그린다(HTML로 해석하지 않음).
 - 코드: `apps/web/src/citations/`(새 파일), `ChatPage.tsx`에는 연결 지점 셋뿐(본문 `CitedText`, 출처 목록 `CitationSources` — #185부터 `Parts`의 `SourceNote`(`citations/source-note.ts`가 두 파트를 모음), 위쪽 막대 `ResearchToggle`). 데이터 형식은 `@agentlee/shared`의 `CitationNotePart`·`CITATION_STATUS_TEXT`·`citationUnits`.
 
@@ -2381,7 +2381,7 @@ PRD FR-15.2~15.8, FR-1.3, 수용 기준 13. 관리자 → **Access** 탭(`/admin
 
 1. **변경 요청** → `pending`. 새 이메일은 다른 계정에 쓸 수 없게 잡아 둔다.
 2. **새 이메일 Access 추가**: 비교하기 → 반영(수동 모드면 대시보드에 추가하고 "대시보드에 반영했어요"). 새 이메일이 든 목록이 반영되면 `added`. 이 사이 다른 반영도 이전·새 이메일을 둘 다 유지한다.
-3. **확인**: 같은 브라우저에서 `https://chat.2prostream.com/cdn-cgi/access/logout`으로 Access에서만 로그아웃 → `https://chat.2prostream.com`에 **새 이메일**로 Access 로그인. 앱 세션 쿠키는 그대로라 앱이 "관리자 이메일 전환" 화면을 보여준다(이 조합은 다른 모든 API에서 `access_email_mismatch`로 거부된다). 외부 주소로만 된다(로컬 `localhost`는 `admin_email_verify_edge`).
+3. **확인**: 같은 브라우저에서 `https://chat.example.com/cdn-cgi/access/logout`으로 Access에서만 로그아웃 → `https://chat.example.com`에 **새 이메일**로 Access 로그인. 앱 세션 쿠키는 그대로라 앱이 "관리자 이메일 전환" 화면을 보여준다(이 조합은 다른 모든 API에서 `access_email_mismatch`로 거부된다). 외부 주소로만 된다(로컬 `localhost`는 `admin_email_verify_edge`).
 4. **새 이메일로 전환**: 계정 이메일 변경·기존 세션 전부 삭제·단계 기록이 한 트랜잭션이고, 이 브라우저에 새 세션을 준다 → `switched`.
 5. **이전 이메일 제거**: 비교하기 → 반영. 이전 이메일이 빠진 목록이 반영되면 `done`. 실패해도 `switched`로 남아 다시 시도한다.
 - `pending`·`added`에서는 **변경 취소** 가능(새 이메일은 다음 반영에서 빠진다).
@@ -2533,11 +2533,11 @@ YouTube가 바뀌면 오래된 yt-dlp는 자주 깨진다(봇 확인·`n` 값·�
 
 ## 49. 아티팩트 공개 링크 — `/artifact/<토큰>` (#204)
 
-아티팩트의 **한 버전**을 가족 밖 사람에게 로그인 없이 보여 주는 링크(PRD FR-14.7 v0.7 개정, 설계는 `docs/decisions/isolation.md` "공개 링크"). 주소는 앱과 **같은 호스트** `https://chat.2prostream.com/artifact/<토큰>`이다. Cloudflare Access는 `/artifact/` 경로만 건너뛰게(Bypass) 하고, 나머지 모든 경로(앱 목록 화면 `/artifacts`, `/a/:id`, `/api/*` …)는 지금 Access 정책 그대로 둔다. 기본은 **꺼짐**.
+아티팩트의 **한 버전**을 가족 밖 사람에게 로그인 없이 보여 주는 링크(PRD FR-14.7 v0.7 개정, 설계는 `docs/decisions/isolation.md` "공개 링크"). 주소는 앱과 **같은 호스트** `https://chat.example.com/artifact/<토큰>`이다. Cloudflare Access는 `/artifact/` 경로만 건너뛰게(Bypass) 하고, 나머지 모든 경로(앱 목록 화면 `/artifacts`, `/a/:id`, `/api/*` …)는 지금 Access 정책 그대로 둔다. 기본은 **꺼짐**.
 
 ### 49.1 켜기 (관리자, 한 번)
 1. **Access Bypass 애플리케이션** (Zero Trust → Access controls → Applications → Add an application → Self-hosted):
-   - 이름: `Agent Lee 공개 링크`. 도메인 `chat.2prostream.com`, **경로 `artifact/`**(끝의 `/`까지 — `artifacts`와 겹치지 않게).
+   - 이름: `Agent Lee 공개 링크`. 도메인 `chat.example.com`, **경로 `artifact/`**(끝의 `/`까지 — `artifacts`와 겹치지 않게).
    - 정책: **Bypass** · Include · **Everyone**. 다른 규칙(이메일·국가 등)은 넣지 않는다. 세션·쿠키 설정은 기본값(Bypass는 로그인 화면도 쿠키도 만들지 않는다).
    - 기존 앱 전체 애플리케이션(7절, 경로 비움)은 **건드리지 않는다**. Cloudflare는 더 구체적인 경로의 애플리케이션을 먼저 적용한다.
 2. `~/.chat-agent/shared/.env`에 `PUBLIC_LINKS_ENABLED=1`을 넣고 서버를 재시작한다(5절). **비상시 끄기**: 이 값을 `0`으로 바꾸고 재시작하거나, Bypass 애플리케이션을 지운다(둘 중 하나로 충분 — 둘 다 하면 더 확실). 그때 `/artifact/<토큰>`의 기대값:
@@ -2551,7 +2551,7 @@ YouTube가 바뀌면 오래된 yt-dlp는 자주 깨진다(봇 확인·`n` 값·�
    | 어느 경우든 localhost(집 안) | — | 켬이면 200, 끔이면 404 |
 3. **수동 확인 (로그인 안 된 상태 — 시크릿 창이나 새 터미널, 쿠키 없음).** 먼저 앱에서 시험용 아티팩트로 링크를 하나 만든다(아래 49.2). 토큰은 **화면에 찍히지 않게** 입력으로 받고, 출력에는 시험 이름과 판정만 남긴다(주소·리디렉션 URL·토큰은 출력하지 않음).
    ```bash
-   H=https://chat.2prostream.com
+   H='https://<PUBLIC_HOST>'
    read -rs -p '토큰(링크 끝 43자): ' T; echo
    # 판정: access-login = Cloudflare Access 로그인으로 302(원본까지 오지 않음) · origin-denied = 원본 서버의 403 access_denied
    # (Bypass가 그 경로를 넘겼다는 뜻) · open = 200 · 그 밖은 상태 코드 그대로.

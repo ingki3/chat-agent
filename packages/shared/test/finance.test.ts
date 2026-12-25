@@ -3,6 +3,9 @@ import {
   financeAsOfLabel,
   financeLabel,
   FinanceMeta,
+  FinanceSource,
+  financeSourceAsOf,
+  financeSourceLines,
   isCalendarDate,
   isoInstant,
   isoLocal,
@@ -167,5 +170,91 @@ describe("source times (#310 review round 1)", () => {
       "2026-1-01",
     ])
       expect(isCalendarDate(bad), bad).toBe(false);
+  });
+});
+
+describe("finance source lines (#400): the same source three times or more reads as one line", () => {
+  const source = (asOf: string, over: Partial<FinanceMeta> = {}): FinanceSource => {
+    const meta = FinanceMeta.parse({
+      source: "Yahoo Finance",
+      asOf,
+      timeZone: "America/New_York",
+      delayed: false,
+      kind: "close",
+      ...over,
+    });
+    return { ...meta, label: financeLabel(meta) };
+  };
+  const day = (d: number, over: Partial<FinanceMeta> = {}) => source(`2026-12-${d}T16:00:00-05:00`, over);
+  const labels = (s: readonly FinanceSource[]) => financeSourceLines(s).map((l) => l.label);
+
+  it("three merge, two do not: the first and last as-of and the count, whatever order they came in", () => {
+    const two = [day(18), day(17)];
+    expect(financeSourceLines(two)).toEqual(two);
+    // Newest first, as a history tool returns them.
+    expect(labels([day(18), day(17), day(16)])).toEqual([
+      "Yahoo Finance · 2026-12-16 ~ 2026-12-18 16:00 ET 종가 (3개)",
+    ]);
+    expect(financeSourceLines([day(16), day(18), day(17)])).toEqual([
+      { ...day(18), label: "Yahoo Finance · 2026-12-16 ~ 2026-12-18 16:00 ET 종가 (3개)" },
+    ]);
+  });
+
+  it("any one of the six fields apart — name, kind, delayed, zone, exchange rate, queried — is another line", () => {
+    const three = [day(18), day(17), day(16)];
+    const others: Partial<FinanceMeta>[] = [
+      { source: "네이버 증권" },
+      { kind: "intraday" },
+      { delayed: true },
+      { timeZone: "Asia/Seoul" },
+      { market: "FX" },
+      { queried: true },
+    ];
+    for (const over of others) {
+      const other = day(15, over);
+      const lines = financeSourceLines([...three, other]);
+      expect(lines, JSON.stringify(over)).toHaveLength(2);
+      expect(lines[0]!.label).toContain("(3개)");
+      expect(lines[1]).toEqual(other);
+    }
+  });
+
+  it("a merged line stands where its first source did; the others keep their places", () => {
+    const kr = (d: number) =>
+      source(`2026-12-${d}T15:30:00+09:00`, { source: "네이버 증권", timeZone: "Asia/Seoul" });
+    expect(labels([kr(18), day(18), kr(17), day(17), day(16)])).toEqual([
+      kr(18).label,
+      "Yahoo Finance · 2026-12-16 ~ 2026-12-18 16:00 ET 종가 (3개)",
+      kr(17).label,
+    ]);
+  });
+
+  it("an early close in the middle counts as one of them; the same instant: the one that came first", () => {
+    const early = source("2026-11-27T13:00:00-05:00");
+    expect(labels([source("2026-11-30T16:00:00-05:00"), early, source("2026-11-25T16:00:00-05:00")])).toEqual(
+      ["Yahoo Finance · 2026-11-25 ~ 2026-11-30 16:00 ET 종가 (3개)"],
+    );
+    const tied = { ...day(18), label: "Yahoo Finance · 2026-12-18 먼저" };
+    expect(labels([tied, day(18), day(17)])).toEqual(["Yahoo Finance · 2026-12-17 ~ 2026-12-18 먼저 (3개)"]);
+  });
+
+  it("an exchange rate's closes: the last as-of is the latest close's KST text", () => {
+    const fx = (d: number) => source(`2026-12-${d}T17:00:00-05:00`, { market: "FX" });
+    expect(labels([fx(17), fx(16), fx(15)])).toEqual([
+      "Yahoo Finance · 2026-12-15 ~ 2026-12-17 종가 (12-18 07:00 KST) (3개)",
+    ]);
+  });
+
+  it("merging again changes nothing, and the input is not touched", () => {
+    const input = [day(18), day(17), day(16), day(15, { kind: "intraday", delayed: true })];
+    const before = structuredClone(input);
+    const once = financeSourceLines(input);
+    expect(financeSourceLines(once)).toEqual(once);
+    expect(input).toEqual(before);
+  });
+
+  it("financeSourceAsOf: the stored label's text after the name, else the same text made from the fields", () => {
+    expect(financeSourceAsOf({ ...day(18), label: "Yahoo Finance · 저장된 글" })).toBe("저장된 글");
+    expect(financeSourceAsOf({ ...day(18), label: "다른 꼴" })).toBe("2026-12-18 16:00 ET 종가");
   });
 });

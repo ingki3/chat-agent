@@ -101,15 +101,19 @@ function SourceRow({ v }: { v: CitationView }) {
   );
 }
 
-/** A recorded data source (#185): its name and, next to it, the as-of time (time-sensitive data). Never folded. */
+/**
+ * A recorded data source (#185): its name and, under it, the as-of time (time-sensitive data). A merged line (#400)
+ * reads on as one text, "Yahoo Finance · 2026-12-03 ~ … (12개)"; where it wraps, the "·" stays with the name.
+ */
 function DataSourceRow({ d }: { d: DataSourceView }) {
   return (
     <li data-testid="source-data" data-kind={d.kind}>
       <span className="cite-n" aria-hidden="true">
         ·
       </span>
-      <span className="cite-body">
+      <span className={d.merged ? "cite-body merged" : "cite-body"}>
         <span className="cite-title">{d.name}</span>
+        {d.merged && "\u00a0· "}
         <span className="cite-meta" data-testid="source-as-of">
           {d.asOf}
         </span>
@@ -258,9 +262,9 @@ function MissingSummary({
  * only finance tool was the exchange rate has `""` — nothing to show).
  * - The warnings come first: paragraphs without a citation (#202: one line with the count — the paragraphs are
  *   marked in the answer, never repeated here), figures without their source and as-of time.
- * - The list is folded behind a summary row ("출처 N개 · 모두 확인됨 ▸"). Only verified citations fold: a source
- *   that is not verified is never folded away ("⚠️ 확인 안 된 출처 N개", PRD FR-5.2, 수용 기준 3), and a data source
- *   stays listed with its as-of time (FR-7.6: the time is part of the figure).
+ * - The list is folded behind a summary row ("출처 N개 · 모두 확인됨 ▸"): the verified citations and the data
+ *   sources (#400 — each with its as-of time, FR-7.6; the same source three times or more is one line). A citation
+ *   that is not verified is never folded away ("⚠️ 확인 안 된 출처 N개", PRD FR-5.2, 수용 기준 3).
  * Nothing when there is nothing to show (no source, no warning, no disclaimer).
  *
  * A citation note without sources (`unbacked`, #185 — the answer used no source, its `[n]` cite nothing) is no
@@ -315,6 +319,7 @@ export function SourceNote({
   );
   const [expanded, setExpanded] = useState(defaultExpanded);
   const listId = useId();
+  const dataListId = useId();
   if (unbacked && !finance) return unbackedNotice;
   // The paragraphs without a citation: the ranges that fit the text (old notes' ranges too — #202 keeps them).
   const missingCount = (unbacked ? [] : (citation?.missing ?? [])).filter(
@@ -331,9 +336,11 @@ export function SourceNote({
   const summaryText = views.length
     ? `출처 ${total}개 · ${summary.failed ? `⚠️ 확인 안 된 출처 ${summary.failed}개` : "모두 확인됨"}`
     : `출처 ${total}개`;
-  // Folding hides only verified citations: with none of those there is nothing to fold.
-  const foldable = summary.failed < summary.total;
+  // Folding hides verified citations and data sources: with neither there is nothing to fold.
+  const foldable = summary.failed < summary.total || data.length > 0;
   const shown = expanded || !foldable ? views : views.filter((v) => !v.ok);
+  // The lists the button opens — those that are drawn.
+  const listIds = [views.length > 0 && listId, data.length > 0 && dataListId].filter(Boolean).join(" ");
   return (
     <div className="cite-note source-note" data-testid="source-note">
       {unbackedNotice}
@@ -353,7 +360,7 @@ export function SourceNote({
               type="button"
               className="cite-toggle"
               aria-expanded={expanded}
-              aria-controls={listId}
+              aria-controls={listIds}
               data-testid="citation-toggle"
               onClick={() => setExpanded((e) => !e)}
             >
@@ -375,10 +382,13 @@ export function SourceNote({
         </ol>
       )}
       {data.length > 0 && (
-        <ul className="cite-sources source-data" aria-label="데이터 출처·기준 시각">
-          {data.map((d) => (
-            <DataSourceRow key={d.key} d={d} />
-          ))}
+        <ul
+          id={dataListId}
+          className="cite-sources source-data"
+          aria-label="데이터 출처·기준 시각"
+          hidden={!expanded}
+        >
+          {expanded && data.map((d) => <DataSourceRow key={d.key} d={d} />)}
         </ul>
       )}
       {disclaimer && (

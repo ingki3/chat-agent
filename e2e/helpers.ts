@@ -60,8 +60,9 @@ export async function signIn(page: Page, baseURL: string, who: { email: string; 
 }
 
 /**
- * Unfolds an answer's source list (#150: folded behind its summary by default — only unverified rows show). A
- * list with nothing to fold (every source failed) has no toggle and is left as it is.
+ * Unfolds an answer's source list (#150: folded behind its summary by default — only unverified rows show; #400:
+ * the data sources fold with it). A list with nothing to fold (citations alone, every one failed) has no toggle
+ * and is left as it is.
  */
 export async function openSources(reply: Locator) {
   const toggle = reply.getByTestId("citation-toggle");
