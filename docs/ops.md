@@ -3112,7 +3112,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - e2e 묶음은 빌드하지 않고 `build`의 산출물을 받아, 실행 번호와 커밋이 자기 것인지 확인한 뒤 시험한다. 실패한 작업만 다시 돌리면 같은 실행·같은 커밋의 빌드를 다시 쓴다.
 - **묶음을 더할 때**(예: #376의 `big-upload`): `test-shard`나 `e2e-shard` 행렬의 `include`에 `id`가 있는 줄을 하나 더한다(예: `id: big-upload`, `args: "…"`, `heavy_alone: "1"`). 작업 이름(`e2e shard big-upload`)·시간 표·경고(T5)·시험별 시간 로그·결과 올리기(`results-e2e-big-upload`)는 행렬을 따라 저절로 붙는다. 지킬 것:
   - 한 시험은 한 묶음에서만 돈다 — 새 줄이 가져가는 시험은 원래 돌던 줄에서 뺀다(예: `heavy` 줄에 `--grep-invert @big-upload`). 아니면 요약의 '시험 수'가 '두 번 돎'으로 적는다.
-    vitest 파일을 자기 줄로 옮길 때는 태그 없는 시험이면 `n-of-4` 네 줄 모두에, `slow`·`browser` 시험이면 `tagged` 줄에 `--exclude <경로>`를 더한다(`ci-rules.test.ts`가 짝을 맞춘다).
+    vitest 파일을 자기 줄로 옮길 때는 태그 없는 시험이면 `n-of-4` 네 줄 모두에, `slow`·`browser` 시험이면 `tagged` 줄에 `--exclude <경로>`를 더한다(`ci-rules.test.ts`가 짝을 맞춘다). 이 규칙 시험은 vitest 줄을 통째로 읽어 지금 쓰는 꼴(`--shard=k/N` 또는 파일 경로들, `--tags-filter`, `--exclude <경로>`들, `browser: shell`)만 통과시킨다 — 없는 파일, 모르는 인자, 빠지거나 겹친 분할 번호, 다른 분모는 실패다. 줄이나 등분 수를 바꾸면 시험의 줄 목록과 `SPLIT`(지금 4)도 함께 바꾼다.
   - 20초 넘는 시험은 표시(`@slow`, 또는 따로 도는 `@heavy`)와 시험마다 시간 제한을 단다(T6). 재시도는 켜지 않는다(T7 — `retries: 0`·`--retries=0`은 써도 되고, 1 이상은 규칙 시험이 막는다).
   - 묶음도 작업 7:00 안이다(T5). 작업의 멈춤 방지 상한(`timeout-minutes`)은 예산과 별개라 줄마다 둬도 된다.
   - 요약은 `results-e2e-<id>`를 Playwright 결과로, `results-test-<id>`를 vitest 결과로 읽는다(vitest는 `id`가 `tagged`이거나 `tagged-`로 시작하면 태그 묶음, 아니면 일반 묶음으로 친다 — `timing.mjs`의 `shardKind`. 그래서 `slow`·`browser` 시험만 도는 새 줄의 이름은 `tagged-`로 시작한다). e2e 줄에서 vitest도 돌리면(예: 500MB 서버 시험) 시험별 시간은 그 단계 뒤 `node scripts/ci/timing.mjs tests vitest vitest-results.json`으로 로그에만 찍고 `results-test-*`로 올리지 않는다 — 올리면 요약이 일반 묶음의 20초 넘음으로 적는다. 그 시험은 다른 vitest 묶음에서 조건(환경 변수)으로 건너뛰게 두면 시험 수에 '원래 건너뜀'으로 잡힌다.
@@ -3146,7 +3146,7 @@ Enter(또는 보내기)를 누르면 입력창이 **바로** 비고, 메시지�
 - 모든 action을 나온 지 2주 지난 판의 커밋 SHA로 고정했다(지금의 `v4` 태그가 가리키는 커밋과 같음): `actions/checkout` v4.4.0, `pnpm/action-setup` v4.3.0, `actions/setup-node` v4.4.0, `actions/cache` v4.3.0, `actions/upload-artifact` v4.6.2, `actions/download-artifact` v4.3.0. 2주 규칙의 예외는 없다.
 
 ### 57.9 시험
-- `scripts/test/ci-timing.test.ts`(시간 표·경계 6:59·7:00·7:01·9:59·10:00·10:01, 20초 넘은 시험, 시험 수), `ci-rules.test.ts`(워크플로·설정의 규칙: push 없음, 필수 검사 이름, 최소 권한(`summary`의 `actions: read`만 더함), 같은 트리 재사용 경로 없음(#390), SHA 고정, 빌드 한 번, 태그, `@slow` e2e 시험마다 제한, 재시도 0, 캐시 수동 실행의 첫 단계를 `main`·`Main`·`MAIN`·`dev`·태그로 실행, 필수 검사 판정 `aggregate.sh`), `docs-only.test.ts`(dev 대상 문서만 PR은 건너뜀, 같은 diff의 릴리즈 PR은 건너뛰지 않음).
+- `scripts/test/ci-timing.test.ts`(시간 표·경계 6:59·7:00·7:01·9:59·10:00·10:01, 20초 넘은 시험, 시험 수), `ci-rules.test.ts`(워크플로·설정의 규칙: push 없음, 필수 검사 이름, 최소 권한(`summary`의 `actions: read`만 더함), 같은 트리 재사용 경로 없음(#390), SHA 고정, 빌드 한 번, vitest 묶음의 분할·경로·태그(설정을 틀리게 바꾼 꼴마다 걸리는지도), `@slow` e2e 시험마다 제한, 재시도 0, 캐시 수동 실행의 첫 단계를 `main`·`Main`·`MAIN`·`dev`·태그로 실행, 필수 검사 판정 `aggregate.sh`), `docs-only.test.ts`(dev 대상 문서만 PR은 건너뜀, 같은 diff의 릴리즈 PR은 건너뛰지 않음).
 
 ### 57.10 묶음 수의 근거 (2026-12-18, #377의 PR 실행)
 - 첫 측정(재시도 없음, e2e 5등분·vitest 4등분): e2e 일반 묶음 4:45~6:37, vitest 4-of-4 6:25(`file-tools.test.ts` 한 파일이 355초). 20초 넘은 e2e 시험은 회의 라이브 패널(52초)과 스레드 따라가기 C1·C2a·C3·스크롤바(20~25초)였다.
