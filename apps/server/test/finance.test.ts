@@ -1161,8 +1161,9 @@ describe("#324·#310(1): exchange-rate labels in KST, the latest trading day's h
     return r.result.output as Record<string, unknown>;
   };
 
-  it("C14·C17: weekly and monthly rows, and a daily row other than the latest trading day's, keep their stamps", async () => {
-    // Fixed from the code before #310(1) (8edcef0): the snapshot file was written from it and is not regenerated.
+  it("C14·C17: weekly and monthly rows, and a past trading day's daily row, keep their stamps", async () => {
+    // Fixed from the code before #310(1) (8edcef0). One row was changed since, on purpose (#369): today's before the
+    // open has no as-of — it was labelled as a close that had not come yet.
     const weeks = [
       { t: "2026-11-16T09:30:00-05:00", close: 340 },
       { t: "2026-11-23T09:30:00-05:00", close: 342 },
@@ -2565,6 +2566,212 @@ describe("#363: a US quote's and index's previous close is the close of the day 
     expect(missing("Yahoo Finance · 2026-11-13 11:14 ET 장중 (지연) 기준 지금 값은 350.40달러예요.")).toEqual(
       [],
     );
+  });
+});
+
+// ---- #369 (#379): a daily row of a day that has no close; the zone words ----------------------------------------
+
+describe("#369: only a trading day whose session is over has a close; the zone words of a right answer", () => {
+  const usRows = (days: string[], now: string, trade: string) =>
+    replay(
+      "us_history",
+      [
+        chartExchange(
+          "AAPL",
+          "1mo",
+          "1d",
+          yahooChart(
+            "AAPL",
+            days.map((d, i) => ({
+              t: isoLocal(zonedInstant(d, "09:30", "America/New_York"), "America/New_York"),
+              close: 340 + i,
+            })),
+            trade,
+          ),
+        ),
+      ],
+      { symbol: "AAPL", range: "1mo", interval: "1d" },
+      now,
+    );
+  /** A Korean history of these days (oldest first); no quote answer, so the latest trading day's row is 조회 기준. */
+  const krRows = (days: string[], now: string) =>
+    replay(
+      "kr_history",
+      [
+        {
+          url: `https://m.stock.naver.com/api/stock/005930/price?pageSize=${days.length}&page=1`,
+          status: 200,
+          contentType: "application/json",
+          body: days
+            .map((d, i) => ({
+              localTradedAt: d,
+              closePrice: `${200 + i},000`,
+              accumulatedTradingVolume: 1000,
+            }))
+            .reverse(),
+        },
+      ],
+      { code: "005930", days: days.length },
+      now,
+    );
+  const US = "Yahoo Finance";
+  const KR = "네이버 증권";
+
+  // Each case: the days (oldest first), the one without a close, its price, the source and the labels of the others.
+  const cases: [string, () => ReturnType<typeof replay>, string, number, string, string[]][] = [
+    [
+      "US, a Saturday (asked on Sunday)",
+      () =>
+        usRows(
+          ["2026-12-10", "2026-12-11", "2026-12-12"],
+          "2026-12-13T12:00:00-05:00",
+          "2026-12-11T16:00:00-05:00",
+        ),
+      "2026-12-12",
+      342,
+      US,
+      ["2026-12-11 16:00 ET 종가", "2026-12-10 16:00 ET 종가"],
+    ],
+    [
+      "US, Thanksgiving between a trading day and an early close",
+      () =>
+        usRows(
+          ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"],
+          "2026-11-30T17:00:00-05:00",
+          "2026-11-30T16:00:00-05:00",
+        ),
+      "2026-11-26",
+      341,
+      US,
+      ["2026-11-30 16:00 ET 종가", "2026-11-27 13:00 ET 종가", "2026-11-25 16:00 ET 종가"],
+    ],
+    [
+      "US, today before the open",
+      () =>
+        usRows(
+          ["2026-12-10", "2026-12-11", "2026-12-14"],
+          "2026-12-14T08:00:00-05:00",
+          "2026-12-11T16:00:00-05:00",
+        ),
+      "2026-12-14",
+      342,
+      US,
+      ["2026-12-11 16:00 ET 종가", "2026-12-10 16:00 ET 종가"],
+    ],
+    [
+      "Korea, a Sunday",
+      () => krRows(["2026-12-10", "2026-12-11", "2026-12-13", "2026-12-14"], "2026-12-14T16:00:00+09:00"),
+      "2026-12-13",
+      202000,
+      KR,
+      [
+        "2026-12-14 16:00 KST 조회 기준 장중 (지연)",
+        "2026-12-11 15:30 KST 종가",
+        "2026-12-10 15:30 KST 종가",
+      ],
+    ],
+    [
+      "Korea, Hangeul Day",
+      () => krRows(["2026-10-08", "2026-10-09", "2026-10-12", "2026-10-13"], "2026-10-13T16:00:00+09:00"),
+      "2026-10-09",
+      201000,
+      KR,
+      [
+        "2026-10-13 16:00 KST 조회 기준 장중 (지연)",
+        "2026-10-12 15:30 KST 종가",
+        "2026-10-08 15:30 KST 종가",
+      ],
+    ],
+    [
+      "Korea, today before the open",
+      () => krRows(["2026-12-10", "2026-12-11", "2026-12-14"], "2026-12-14T08:00:00+09:00"),
+      "2026-12-14",
+      202000,
+      KR,
+      ["2026-12-14 08:00 KST 조회 기준 장중 (지연)", "2026-12-10 15:30 KST 종가"],
+    ],
+  ];
+  for (const [what, call, day, price, source, labels] of cases)
+    it(`C1: ${what} — the price stays, no as-of, no source line, the warning; the days around it as before`, async () => {
+      const { result } = await call();
+      if (!result.ok) throw new Error(result.code);
+      const out = result.output as Record<string, unknown>;
+      const rows = out.rows as Record<string, unknown>[];
+      const row = rows.find((r) => r.date === day)!;
+      expect(row).toMatchObject({
+        close: price,
+        asOf: null,
+        kind: "close",
+        delayed: false,
+        metaMissing: ["asOf"],
+      });
+      expect(rows.filter((r) => r.metaMissing)).toEqual([row]);
+      expect((out.sources as { label: string }[]).map((s) => s.label)).toEqual(
+        labels.map((l) => `${source} · ${l}`),
+      );
+      expect(out.warnings).toEqual(["finance_meta_missing"]);
+      const name = String(out.tool);
+      const note = financeNote([
+        { type: "tool_call", id: "h", name, input: {} },
+        { type: "tool_result", callId: "h", output: out },
+        { type: "text", text: "조회했어요." },
+      ])!;
+      expect(note.missing).toContain("tool_meta");
+    });
+
+  const now = T("2026-12-15T10:15:00+09:00");
+  const usNow = T("2026-12-15T10:15:00-05:00");
+  const stamp = (market: "KRX" | "US" | "FX", t: string, at: number, source: string) =>
+    marketStamp({ market, t: T(t), now: at, source });
+  const kr = stamp("KRX", "2026-12-15T10:14:00+09:00", now, KR);
+  const us = stamp("US", "2026-12-15T10:14:00-05:00", usNow, US);
+  const fx = stamp("FX", "2026-12-15T09:58:00+09:00", now, US);
+  const check = (text: string, s: typeof kr) =>
+    checkAnswer(
+      text,
+      financeEvidence([
+        { type: "tool_call", id: "x", name: "us_quote", input: {} },
+        { type: "tool_result", callId: "x", output: finalize("us_quote", { price: val(1462.35, s) }) },
+      ]),
+    );
+
+  it("C3: 한국 시각 and 미국 동부 시간·시각 name the zone — for a stock and the exchange rate; a place alone does not", () => {
+    for (const [text, s] of [
+      ["네이버 증권 한국 시각 12월 15일 10:14 기준 1,462.35원", kr],
+      ["Yahoo Finance 미국 동부 시간 12월 15일 10:14 기준 1,462.35달러", us],
+      ["Yahoo Finance 미국 동부 시각 12월 15일 10:14 기준 1,462.35달러", us],
+      ["Yahoo Finance 한국 시각 12월 15일 9:58 기준 환율 1,462.35원", fx],
+      ["Yahoo Finance 미국 동부 시간 12월 14일 19:58 기준 환율 1,462.35원", fx],
+      ["Yahoo Finance 미국 동부 시각 12월 14일 19:58 기준 환율 1,462.35원", fx],
+      // Whatever follows the words (the user's decision, as for 한국 시간): any particle.
+      ["시각은 한국 시각으로만 표시합니다. 네이버 증권 12월 15일 10:14 기준 주가는 1,462.35원입니다.", kr],
+      ["Yahoo Finance에 따르면 미국 동부 시간으론 12월 15일 10:14 기준 주가는 1,462.35달러입니다.", us],
+      ["Yahoo Finance에 따르면 미국 동부 시각으론 12월 15일 10:14 기준 주가는 1,462.35달러입니다.", us],
+      ["시각은 한국 시각으로만 표시합니다. Yahoo Finance 12월 15일 9:58 기준 환율은 1,462.35원입니다.", fx],
+      ["Yahoo Finance에 따르면 미국 동부 시간으론 12월 14일 19:58 기준 환율은 1,462.35원입니다.", fx],
+      ["Yahoo Finance에 따르면 미국 동부 시각으론 12월 14일 19:58 기준 환율은 1,462.35원입니다.", fx],
+    ] as const)
+      expect(check(text, s), text).toEqual([]);
+    for (const [text, s] of [
+      ["네이버 증권 12월 15일 10:14 기준 1,462.35원", kr],
+      ["네이버 증권 한국 시각 12월 15일 기준 1,462.35원", kr],
+      ["Yahoo Finance 12월 15일 10:14 기준 1,462.35달러", us],
+      ["Yahoo Finance 12월 15일 10:14 기준 미국 동부 출장비는 1,462.35달러", us],
+      ["Yahoo Finance 12월 14일 19:58 기준 환율 1,462.35원", fx],
+      ["Yahoo Finance 12월 14일 19:58 기준 미국 동부 출장비는 환율 1,462.35원으로 계산했어요.", fx],
+    ] as const)
+      expect(check(text, s), text).toEqual(["as_of"]);
+
+    // The words read before #369 are as they were, whatever follows.
+    for (const after of ["", " 기준", "이었고", "외 거래"]) {
+      expect(check(`네이버 증권 12월 15일 10:14 한국 시간${after} 1,462.35`, kr), after).toEqual([]);
+      expect(check(`Yahoo Finance 12월 15일 10:14 미 동부 시간${after} 1,462.35`, us), after).toEqual([]);
+    }
+  });
+
+  it("C3 알려진 한계: 미국 동부 시간외 거래 is read as the zone — an answer without its zone gets no warning", () => {
+    expect(check("Yahoo Finance 12월 15일 10:14 미국 동부 시간외 거래 1,462.35달러", us)).toEqual([]);
+    expect(check("Yahoo Finance 환율 12월 14일 19:58 미국 동부 시간외 거래 1,462.35원", fx)).toEqual([]);
   });
 });
 

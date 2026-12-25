@@ -146,9 +146,10 @@ describe("the earlier components' instructions are unchanged (#367 C8, #362 C17)
     );
   });
 
-  it("finance.md: the chart lines (the finance chart; #402 added its indicators, adding to the last chart, and what cannot be drawn yet) — finance@10", () => {
+  it("finance.md: the chart lines (the finance chart; #402 added its indicators, adding to the last chart, and what cannot be drawn yet) — as at finance@10", () => {
     const t = read("apps/server/instructions/finance.md");
-    expect(versionOf(t)).toBe("10");
+    // finance@11 (#369) changed the `kind` line only.
+    expect(versionOf(t)).toBe("11");
     const lines = [
       lineStarting(t, "- 주식·ETF의 기간·추세"),
       lineStarting(t, "- 이동평균이나 RSI를 차트로"),

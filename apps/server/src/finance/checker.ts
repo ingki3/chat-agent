@@ -410,8 +410,8 @@ function namesDate(text: string, asOf: string): boolean {
 }
 
 const ZONE_WORDS: Record<string, RegExp> = {
-  "Asia/Seoul": /KST|한국\s*시간|서울/,
-  "America/New_York": /\bE[SD]?T\b|뉴욕|미\s*동부/,
+  "Asia/Seoul": /KST|한국\s*시[간각]|서울/,
+  "America/New_York": /\bE[SD]?T\b|뉴욕|미\s*동부|미국\s*동부\s*시[간각]/,
 };
 
 /** The as-of time (HH:MM) with its zone — required for an intraday value, whose time is part of the fact. */
