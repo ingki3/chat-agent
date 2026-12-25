@@ -172,6 +172,18 @@ function earlierRows(raw: Record<string, unknown>[], firstShown: string): PriceR
 
 export type ToolRun = (tool: string, input: Record<string, unknown>) => Promise<SkillResult>;
 
+/** What a request that names no kind or no range gets (#31), its symbols one each — the only place with the defaults. */
+export function chartDefaults(input: {
+  symbols: string[];
+  chart?: ChartKind | undefined;
+  range?: Range | undefined;
+}) {
+  const symbols = [...new Set(input.symbols)];
+  const chart: ChartKind = input.chart ?? (symbols.length > 1 ? "compare" : "line");
+  const range: Range = input.range ?? "6mo";
+  return { symbols, chart, range };
+}
+
 /**
  * Fetches what `input` needs through the finance tools (`run`, each with its own permission and egress), or a
  * fixed code. `allows(skill)`: the caller may use that finance skill now — a Korean symbol needs kr-stock-skill
@@ -183,12 +195,11 @@ export async function fetchDataset(
   allows: (skill: "kr-stock-skill" | "us-stock-skill") => boolean,
   now: number,
 ): Promise<{ ok: true; data: FinanceDataset } | { ok: false; code: FinanceCode }> {
-  const symbols = [...new Set(input.symbols)];
+  const { symbols, chart: kind, range } = chartDefaults(input);
   const markets = symbols.map((s) => marketOf(s));
   if (!symbols.length || markets.some((m) => !m)) return fail("finance_bad_input");
   const skillOf = (m: StockMarket) => (m === "KR" ? "kr-stock-skill" : "us-stock-skill");
   if (markets.some((m) => !allows(skillOf(m!)))) return fail("finance_not_allowed");
-  const kind: ChartKind = input.chart ?? (symbols.length > 1 ? "compare" : "line");
   // Indicators (#402): the price line or the candles of one symbol only, and only the known ones — before any
   // provider request.
   const indicators = !!input.indicators?.length;
@@ -229,7 +240,6 @@ export async function fetchDataset(
   }
 
   if (kind === "candle" && symbols.length !== 1) return fail("finance_bad_input");
-  const range = input.range ?? "6mo";
   const start = rangeStart(range, now);
   const data: SymbolData[] = [];
   for (const [i, symbol] of symbols.entries()) {

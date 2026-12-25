@@ -64,6 +64,9 @@ async function dataset(input: ChartInput, now = SATURDAY): Promise<FinanceDatase
   return r.data;
 }
 
+/** How far two values of four decimals are apart, in whole 0.0001 (0.01 = 100): no rounding of the difference itself. */
+const tenThousandths = (a: number, b: number) => Math.abs(Math.round(a * 10_000) - Math.round(b * 10_000));
+
 /** The table cell of a column for a symbol's last row. */
 function lastCell(t: TableData, symbol: string, column: string) {
   const col = t.columns.indexOf(column);
@@ -1150,7 +1153,9 @@ describe("indicators on the price line and the candles (#402)", () => {
               const before = seen.get(`${o.name} ${d}`);
               if (before !== undefined) {
                 compared++;
-                expect(Math.abs(before - o.values[i]!), `${what} ${o.name} ${d}`).toBeLessThanOrEqual(0.0101);
+                expect(tenThousandths(before, o.values[i]!), `${what} ${o.name} ${d}`).toBeLessThanOrEqual(
+                  100,
+                );
               }
               seen.set(`${o.name} ${d}`, o.values[i]!);
             });
@@ -1358,7 +1363,7 @@ describe("indicators on the price line and the candles (#402)", () => {
           const v = rsiOf(after)[i]!;
           if (seen !== undefined) {
             compared++;
-            expect(Math.abs(seen - v), `${symbol} ${range} ${String(d)}`).toBeLessThanOrEqual(0.0101);
+            expect(tenThousandths(seen, v), `${symbol} ${range} ${String(d)}`).toBeLessThanOrEqual(100);
           }
           byDate[symbol]!.set(String(d), v);
         });
@@ -1373,7 +1378,7 @@ describe("indicators on the price line and the candles (#402)", () => {
     for (const id of FOUR) {
       const own = (t.output as unknown as Record<string, { value: number }>)[id]!;
       const mine = (b.summary as { items: Record<string, { value: number }>[] }).items[0]![id]!;
-      expect(Math.abs(mine.value - own.value), id).toBeLessThanOrEqual(0.0101);
+      expect(tenThousandths(mine.value, own.value), id).toBeLessThanOrEqual(100);
       expect({ ...mine, value: 0 }).toEqual({ ...own, value: 0 });
       expect(mine).toMatchObject({ source: "Yahoo Finance (Agent Lee 계산)", kind: "computed" });
       expect(mine.value).toBe(lastCell(b.table.data, "AAPL", LABEL[id]!));

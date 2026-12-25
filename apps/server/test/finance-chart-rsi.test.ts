@@ -592,6 +592,8 @@ describe("four indicators on every surface (#402 C6, C7, C14)", { timeout: 20_00
 
 describe("adding an indicator to the chart of the answer before (#402 C20)", { timeout: 20_000 }, () => {
   const ASK = "어느 차트에 더할지 알 수 없어요. 종목과 기간을 알려 주세요.";
+  const CANNOT = "아직 그릴 수 없는 지표예요. 차트에는 20일·50일·200일 이동평균과 RSI(14)만 그릴 수 있어요.";
+  const ONE = "지표는 한 종목의 가격 선이나 봉 차트에만 그릴 수 있어요.";
   async function talk(o: { worker?: FinanceWorker; script?: FakeScript } = {}) {
     const runtimes = new RuntimeRegistry();
     runtimes.register(new FakeRuntime({ runTools: true, ...(o.script ? { script: o.script } : {}) }));
@@ -666,5 +668,100 @@ describe("adding an indicator to the chart of the answer before (#402 C20)", { t
     await asks("two charts");
     expect((await say("AAPL, NVDA 1개월 비교 차트")).charts).toHaveLength(1);
     await asks("a comparison takes no indicator");
+  });
+
+  it("another range or an average that is not drawn: nothing of the last chart is drawn with it", async () => {
+    const { say } = await talk();
+    const nothing = async (text: string, answer: string) => {
+      expect((await say("AAPL 3개월 RSI 봉 차트")).charts).toHaveLength(1);
+      const r = await say(text);
+      expect([r.calls, r.pairs, r.text], text).toEqual([[], 0, answer]);
+    };
+    await nothing("1년으로 바꿔서 20일선도 추가해줘", ASK);
+    await nothing("60일선도 추가해줘", CANNOT);
+    await nothing("AAPL 3개월 RSI 차트에 60일 이동평균", CANNOT);
+  });
+
+  it("a chart that named no kind or range is kept with the server's own: line, 6 months", async () => {
+    const inputs: Record<string, object> = {
+      하나: { symbols: ["AAPL"], indicators: ["rsi14"] },
+      "여러 선": { symbols: ["AAPL", "NVDA"], chart: "line", range: "1mo" },
+      "여러 기본": { symbols: ["AAPL", "NVDA"], range: "1mo" },
+    };
+    const { say, stored } = await talk({
+      script: (input, memory, last) =>
+        inputs[input.text]
+          ? [{ call: "finance_chart", input: inputs[input.text] as Record<string, unknown> }]
+          : defaultScript(input, memory, last),
+    });
+    const before = await say("하나");
+    const r = await say("20일선만 추가해줘");
+    expect(r.calls).toEqual([
+      { symbols: ["AAPL"], chart: "line", range: "6mo", indicators: ["rsi14", "sma20"] },
+    ]);
+    const [old, spec] = [before, r].map((x) => FinanceChartSpec.parse(JSON.parse(stored(x.charts[0]!))));
+    expect([spec!.labels, spec!.series, spec!.panes]).toEqual([old!.labels, old!.series, old!.panes]);
+    for (const several of ["여러 선", "여러 기본"]) {
+      expect((await say(several)).charts, several).toHaveLength(1);
+      const none = await say("20일선만 추가해줘");
+      expect([none.calls, none.text], several).toEqual([[], ASK]);
+    }
+  });
+
+  const LAST = { symbols: ["AAPL"], chart: "candle", range: "3mo", indicators: ["rsi14"] } as const;
+  const said = (text: string, last: object | undefined = LAST) => {
+    const steps = defaultScript({ text } as Parameters<FakeScript>[0], [], last as Parameters<FakeScript>[2]);
+    const calls = steps.flatMap((s) => ("call" in s ? [s.input] : []));
+    return calls.length ? calls : steps.flatMap((s) => ("text" in s ? [s.text] : [])).join("");
+  };
+  const added = (...more: string[]) => [{ ...LAST, indicators: ["rsi14", ...more] }];
+  it.each<[string, unknown]>([
+    // It names what that chart has, or nothing but the indicators: added to it.
+    ["20일선도 추가해 주세요.", added("sma20")],
+    ["이동평균선도 추가해줘", added("sma20", "sma50", "sma200")],
+    ["RSI(14)랑 20·50일선 추가해줘", added("sma20", "sma50")],
+    ["앞 AAPL 3개월 봉 차트에 달러 기준 200일선도 추가해줘", added("sma200")],
+    ["3개월로 바꿔서 50일 이동평균선 추가해줘", added("sma50")],
+    // Another range, kind, basis or symbol, without the symbol of the new request: asked.
+    ["1년으로 바꿔서 20일선도 추가해줘", ASK],
+    ["12개월 20일선도 추가해줘", ASK],
+    ["5년으로 바꿔서 20일선도 추가해줘", ASK],
+    ["3개월 1년 20일선도 추가해줘", ASK],
+    ["선 차트로 바꿔서 20일선도 추가해줘", ASK],
+    ["비교 차트에 20일선도 추가해줘", ASK],
+    ["원화 기준으로 바꿔서 20일선도 추가해줘", ASK],
+    // Words that are not read: not guessed at.
+    ["올해로 바꿔서 20일선도 추가해줘", ASK],
+    ["RSI 빼고 20일선만 추가해줘", ASK],
+    ["삼성전자에도 20일선 추가해줘", ASK],
+    ["AAPL RSI 빼고 20일선만 추가해줘", ASK],
+    ["NVDA 5년 20일선도 추가해줘", ASK],
+    // A new request with its symbol: nothing of that chart is taken over.
+    ["NVDA 20일선도 추가해줘", [{ symbols: ["NVDA"], chart: "line", range: "6mo", indicators: ["sma20"] }]],
+    [
+      "AAPL 1년으로 바꿔서 20일선도 추가해줘",
+      [{ symbols: ["AAPL"], chart: "line", range: "1y", indicators: ["sma20"] }],
+    ],
+    ["AAPL이랑 NVDA에 20일선 추가해줘", ONE],
+    ["AAPL, NVDA 3개월 RSI 비교 차트", ONE],
+    // Indicators that are not drawn yet: said, whatever else is named.
+    ["20일선이랑 60일선도 추가해줘", CANNOT],
+    ["20주 이동평균도 추가해줘", CANNOT],
+    ["RSI(9)도 추가해줘", CANNOT],
+    ["MACD도 추가해줘", CANNOT],
+    ["볼린저 밴드랑 20일선도 추가해줘", CANNOT],
+    ["AAPL 3개월 5·20일선 봉 차트", CANNOT],
+    ["AAPL 3개월 MACD 차트", CANNOT],
+  ])("%s", (text, expected) => {
+    expect(said(text)).toEqual(expected);
+  });
+
+  it("the basis of a chart that named none is its market's own", () => {
+    const kr = { symbols: ["005930"], chart: "line", range: "6mo" };
+    expect(said("원화 기준 20일선도 추가해줘", kr)).toEqual([{ ...kr, indicators: ["sma20"] }]);
+    expect(said("달러 기준 20일선도 추가해줘", kr)).toBe(ASK);
+    expect(said("원화 기준 20일선도 추가해줘", { ...LAST, currency: "KRW" })).toEqual([
+      { ...LAST, currency: "KRW", indicators: ["rsi14", "sma20"] },
+    ]);
   });
 });

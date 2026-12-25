@@ -297,29 +297,35 @@ describe.skipIf(!BROWSER)("isolated renderer (real headless shell)", SLOW, () =>
       async () => ({ url: "http://127.0.0.1:9", port: 9 }),
       { now: () => now },
     );
-    const ds = await fetchDataset(
-      {
-        symbols: ["005930"],
-        chart: "candle",
-        range: "1y",
-        currency: "USD",
-        indicators: ["sma20", "sma50", "sma200", "rsi14"],
-      },
-      (tool, input) =>
-        svc.run(
-          FINANCE_TOOLS.find((t) => t.name === tool)!,
-          input,
-        ),
-      () => true,
-      now,
-    );
-    if (!ds.ok) throw new Error(ds.code);
-    const b = buildFinanceArtifacts(ds.data);
-    const stored = encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec).content;
-    const table = encodeBody("table", { table: b.table.data }).content;
-    for (const text of [stored, table]) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512 * 1024);
-    expect(b.chart.spec.overlays).toHaveLength(3);
-    expect(b.chart.spec.views![0]!.overlays).toHaveLength(3);
+    const build = async (symbol: string, currency: "KRW" | "USD") => {
+      const ds = await fetchDataset(
+        {
+          symbols: [symbol],
+          chart: "candle",
+          range: "1y",
+          currency,
+          indicators: ["sma20", "sma50", "sma200", "rsi14"],
+        },
+        (tool, input) =>
+          svc.run(
+            FINANCE_TOOLS.find((t) => t.name === tool)!,
+            input,
+          ),
+        () => true,
+        now,
+      );
+      if (!ds.ok) throw new Error(ds.code);
+      const b = buildFinanceArtifacts(ds.data);
+      const stored = encodeBody("chart", { chart: b.chart.spec }, FinanceChartSpec).content;
+      const table = encodeBody("table", { table: b.table.data }).content;
+      for (const text of [stored, table]) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512 * 1024);
+      expect(b.chart.spec.overlays).toHaveLength(3);
+      expect(b.chart.spec.views![0]!.overlays).toHaveLength(3);
+      return { b, stored };
+    };
+    const kr = await build("005930", "USD");
+    const { b, stored } = await build("AAPL", "KRW"); // the larger of the two is the one drawn
+    expect(stored.length).toBeGreaterThan(kr.stored.length);
     const { r } = renderer();
     const t0 = Date.now();
     const png = ok(await r.render(job("chart", stored, "png")));
