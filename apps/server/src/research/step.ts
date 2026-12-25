@@ -157,6 +157,7 @@ export async function runStep(spec: StepSpec, deps: StepDeps): Promise<StepResul
         effort: spec.effort ?? undefined,
         tools: mcp ? spec.tools : [],
         ...(mcp ? { mcp } : {}),
+        ephemeral: true, // one question, never resumed (#290)
         sessionStarted: (id) => {
           startedId = id;
         },

@@ -567,6 +567,7 @@ export class DreamingRunner {
         model: a.model,
         effort: a.effort,
         tools: [],
+        ephemeral: true, // one question, never resumed (#290)
         // Known as soon as it exists: a start that fails after this still left state to forget (review #160).
         sessionStarted: (id) => {
           startedId = id;
