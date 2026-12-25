@@ -25,6 +25,38 @@ export const codesOf = (html: string) =>
     .filter((e) => e.tagName === "code")
     .map(text);
 
+/**
+ * What a report's page shows at each place outside text goes to, taken by where it stands: the title, the writer's
+ * body, each source's name (its words, whether they are a link), site, address and passages, the questions left
+ * unanswered. Exactly as the page has it — no white space changed.
+ */
+export function shownOf(html: string) {
+  const top = read(html)
+    .find((e) => e.tagName === "article")!
+    .childNodes.filter(isElement);
+  const heading = (words: string) => top.findLastIndex((e) => e.tagName === "h2" && text(e) === words);
+  const [sources, limits] = [heading("출처"), heading("한계")];
+  const codes = (n: Node) => elements(n).filter((e) => e.tagName === "code");
+  const itemsOf = (list: Element) => list.childNodes.filter(isElement).filter((e) => e.tagName === "li");
+  return {
+    title: codes(top[0]!).map(text),
+    body: top.slice(2, sources).map(text),
+    sources: itemsOf(top[sources + 1]!).map((li) => {
+      const nested = li.childNodes.filter(isElement).find((e) => e.tagName === "ul")!;
+      const inNested = new Set(codes(nested));
+      const link = elements(li).find((e) => e.tagName === "a");
+      return {
+        link: link && attr(link, "href"),
+        head: codes(li)
+          .filter((c) => !inNested.has(c))
+          .map(text),
+        passages: itemsOf(nested).map((p) => codes(p).map(text)),
+      };
+    }),
+    unanswered: codes(top[limits + 1]!).map(text),
+  };
+}
+
 /** Text from outside that would be markup, an address or a mark of Markdown (#386 C6). */
 export const HOSTILE = [
   "<script>window.pwned=1</script>",

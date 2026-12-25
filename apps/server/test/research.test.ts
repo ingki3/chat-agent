@@ -63,7 +63,7 @@ import {
   type FakeStep,
 } from "../src/runtime/fake.js";
 import { createFamily, shareWithShared } from "./helpers/permission-matrix.js";
-import { codesOf, expectInert, HOSTILE } from "./helpers/report-page.js";
+import { expectInert, HOSTILE, shownOf } from "./helpers/report-page.js";
 import { xlsxOf } from "./helpers/xlsx.js";
 import { McpTokens } from "../src/isolation/tokens.js";
 import { knownSecrets } from "../src/secrets/known.js";
@@ -619,102 +619,191 @@ const planOf = (title: string, questions: [question: string, scope: string][]): 
 ];
 
 /**
- * Text from outside through a whole job (#386 C6): each kind at once in every place a job takes it from — the page's
- * title, site, address and passage, the file's name and sheet (its place), a question left unanswered, the report's
- * title and the writer's words. `report-frame.test.ts` has each place by itself on `renderReport` (72). What a job
- * cannot have, only there: a title with a line break (no artifact is stored under one), a file name with what is
- * before its last `/`, and an address as it was written (it is stored as the URL parser writes it).
+ * Text from outside through a whole job (#386 C6): each of the 8 kinds in each place a job takes it from, one job a
+ * case and everything else in it plain, so a failure names its place. What the page shows is compared as it is, place
+ * by place (`shownOf`) — the text as it was written, but for what the job's stores change in it (`stored`).
+ * `report-frame.test.ts` has the same kinds and places on `renderReport`, unchanged by any store — and there only: a
+ * report's title with a line break (no artifact is stored under one).
  */
-it("깊이 조사: outside text of 8 kinds in every place of a job's report stays text (#386 C6)", async () => {
-  const squash = (x: string) => x.replace(/\s+/g, " ").trim();
+describe("깊이 조사: outside text in a job's report stays text (#386 C6)", () => {
+  const ADDRESS = "https://fixture.agentlee.test/c6?q=";
+  /** `HOSTILE` in an address, in its order, as the URL parser writes it: what is stored. */
+  const ENCODED = [
+    "%3Cscript%3Ewindow.pwned=1%3C/script%3E",
+    "%22%3E%3Cimg%20src=x%20onerror=window.pwned=1%3E",
+    "%3C/a%3E%3Ca%20href=%22javascript:window.pwned=1%22%3Ex",
+    "%3Cstyle%3Ebody{display:none}%3C/style%3E",
+    "%3C!--%20%EC%A3%BC%EC%84%9D",
+    "&lt;b&gt;%20&amp;%20&#x41;",
+    "a%20``%20b%20```%20c%20`",
+    "%EC%A4%84%EB%B0%94%EA%BF%88%E2%80%A8%EB%81%9D",
+  ];
+  /** The stored addresses Markdown would read differently: shown as code, not linked. */
+  const UNLINKED = [3, 5, 6];
   const quoteOf = (x: string) => `앞 문장이에요 ${x} 뒤 문장이에요`;
-  const pages = HOSTILE.map((x, i) => ({
-    url: new URL(`https://fixture.agentlee.test/c6/${i}?q=${x}`).href,
-    title: x,
-    site: x,
-    text: quoteOf(x),
-  }));
-  let i = 0;
-  const script = scripted((turn) => {
-    const x = HOSTILE[i]!;
-    if (turn.startsWith(TURN_MARK.plan))
-      return planOf(x.replace("\n", " "), [
-        ["웹의 근거", "web"],
-        ["첨부의 근거", "files"],
-        [x, "web"],
-      ]);
-    if (turn.startsWith(TURN_MARK.subagent)) {
-      if (turn.includes(RETRY_MARK)) return [{ text: "DONE" }];
-      const quote = quoteOf(x);
-      // A NOTE is one line: U+2028 as JSON's escape of it.
-      const json = (v: object) => JSON.stringify(v).replaceAll("\u2028", "\\u2028");
-      const note = (from: object) => `NOTE ${json({ claim: "근거", quote, ...from })}\nDONE`;
-      if (turn.includes("웹의 근거"))
-        return [
-          { call: "web_fetch", input: { url: pages[i]!.url } },
-          { textRefs: note({ sourceId: "{{$0.sourceId}}" }) },
-        ];
-      if (turn.includes("첨부의 근거")) {
-        const fileId = /\(fileId: ([^)]+)\)/.exec(turn)![1]!;
-        return [{ call: "file_read", input: { fileId } }, { text: note({ fileId }) }];
-      }
-      return [{ text: "DONE" }];
-    }
-    if (turn.startsWith(TURN_MARK.writer))
-      return [
-        ...notesOf(turn).map(citeOf),
-        { text: `## 요약\n\n웹에서 확인했어요[1]. 첨부에서 확인했어요[2].\n\n${x} 글이에요[1].` },
-      ];
-    return undefined;
-  });
-  const t = await start({ script, pages, dataDir: path.join(tmp(), "data"), publicLinks: true });
-  const get = async (url: string) => {
-    const r = await t.api(t.f.cookies.owner, "GET", url);
-    expect(r.statusCode, url).toBe(200);
-    return r.body;
+  const PLAIN = {
+    title: "보고서 제목",
+    name: "페이지 제목",
+    site: "사이트",
+    address: `${ADDRESS}1`,
+    quote: quoteOf("구절"),
+    /** A file's name without its extension: the source is that file then, not the page. */
+    file: "",
+    sheet: "시트",
+    question: "답 없는 질문",
+    words: "작성자의",
   };
-  for (; i < HOSTILE.length; i++) {
-    const x = HOSTILE[i]!;
-    const c = t.app.conversations!.create(t.f.users.owner.id).id;
-    const up = await t.app.inject({
-      method: "POST",
-      url: `/api/conversations/${c}/files`,
-      headers: {
-        host: "localhost:3000",
-        origin: "http://localhost:3000",
-        [CSRF_HEADER]: "1",
-        cookie: t.f.cookies.owner,
-        "content-type": "application/octet-stream",
-        "x-file-name": encodeURIComponent(`${x}.xlsx`),
-        "x-upload-id": crypto.randomUUID(),
-      },
-      payload: xlsxOf([[x, [[quoteOf(x)]]]]),
-    });
-    expect(up.statusCode, up.body).toBe(201);
-    const file = up.json() as { id: string; name: string };
-    await t.app.fileExtracts!.idle();
-    const { job } = await begin(t, "사례를 조사해 줘", { fileIds: [file.id] }, c);
-    const { id, open, title, content } = await reportOf(t, job);
+  type Case = typeof PLAIN;
+  /** `x`, or `line` for the kind with a line break and U+2028 (the last). */
+  const lined = (x: string, line: string) => (x === HOSTILE.at(-1) ? line : x);
+  /** A place, `x` put there, and what the job's stores make of it where they change it. */
+  const PLACES: [
+    string,
+    (x: string) => Partial<Case>,
+    stored?: (x: string, kind: number) => Partial<Case>,
+  ][] = [
+    ["the report's title", (x) => ({ title: lined(x, "줄 바꿈\u2028끝") })],
+    // A source's title and site, and a passage as cited: white space as one space, U+2028 too.
+    ["a page's title", (x) => ({ name: x }), (x) => ({ name: lined(x, "줄 바꿈 끝") })],
+    ["a page's site", (x) => ({ site: x }), (x) => ({ site: lined(x, "줄 바꿈 끝") })],
+    ["a page's address", (x) => ({ address: ADDRESS + x }), (_, k) => ({ address: ADDRESS + ENCODED[k]! })],
+    ["a page's passage", (x) => ({ quote: quoteOf(x) }), (x) => ({ quote: quoteOf(lined(x, "줄 바꿈 끝")) })],
+    // A file's name: what is after its last slash, without control characters.
+    ["a file's name", (x) => ({ file: x }), (x) => ({ file: lined(x, "줄바꿈\u2028끝").split("/").at(-1)! })],
+    // A line break is one space on the page (`oneLine`), U+2028 stays.
+    [
+      "a file's sheet",
+      (x) => ({ file: "자료", sheet: x }),
+      (x) => ({ file: "자료", sheet: lined(x, "줄 바꿈\u2028끝") }),
+    ],
+    [
+      "a file's passage",
+      (x) => ({ file: "자료", quote: quoteOf(x) }),
+      (x) => ({ file: "자료", quote: quoteOf(lined(x, "줄 바꿈 끝")) }),
+    ],
+    [
+      "a question without an answer",
+      (x) => ({ question: x }),
+      (x) => ({ question: lined(x, "줄 바꿈\u2028끝") }),
+    ],
+  ];
+  /** The page of a report with one source, everything in its place. */
+  const pageOf = (c: Case, linked = true): ReturnType<typeof shownOf> => ({
+    title: [c.title],
+    body: ["요약", `${c.words} 글이에요[1].`],
+    sources: [
+      c.file
+        ? { link: undefined, head: [`${c.file}.xlsx`], passages: [[`${c.sheet} · A1`, c.quote]] }
+        : {
+            link: linked ? c.address : undefined,
+            head: [c.name, c.site, ...(linked ? [] : [c.address])],
+            passages: [[c.quote]],
+          },
+    ],
+    unanswered: [c.question],
+  });
 
-    // What was stored of it, each as code: the text as it was written, white space as one space.
-    const source = t.db.$client
-      .prepare("select title, site, coalesce(final_url, url) as url from sources where conversation_id = ?")
-      .get(c) as { title: string; site: string; url: string };
-    expect(source).toEqual({ title: squash(x), site: squash(x), url: pages[i]!.url });
-    expect(file.name).toBe(`${x.split("/").at(-1)}.xlsx`.replace("\n", ""));
-    const page = await get(`/a/${id}/v/1/download?format=html`);
-    const codes = codesOf(page).map(squash);
-    expect(codes, x).toEqual(
-      expect.arrayContaining([x, x, quoteOf(x), quoteOf(x), file.name, `${x} · A1`, x].map(squash)),
-    );
-    expect(codes.filter((code) => code === squash(x)).length, `${x}: title, page, site, question`).toBe(4);
-    // The writer's own words as Markdown reads them; the address as a link of http(s) or as text.
-    const served = { title, content };
-    expect(page).toBe(serveVersion("markdown", title, content, { report: true })!.body);
-    expectInert(page, { ...served, escapeBridge: false, at: `the HTML file: ${x}` });
-    expectInert(await get(`${open}/raw`), { ...served, escapeBridge: false, at: `the public page: ${x}` });
-    expectInert(await get(`/a/${id}/v/1/raw`), { ...served, escapeBridge: true, at: `the app's: ${x}` });
+  /** An app whose jobs each take their outside text from the case given: the report's page, inert wherever it is sent. */
+  async function jobs() {
+    let now = PLAIN;
+    const pages: FixturePage[] = [];
+    const script = scripted((turn) => {
+      if (turn.startsWith(TURN_MARK.plan))
+        return planOf(now.title, [
+          ["근거의 자리", now.file ? "files" : "web"],
+          [now.question, "web"],
+        ]);
+      if (turn.startsWith(TURN_MARK.subagent)) {
+        if (turn.includes(RETRY_MARK) || !turn.includes("근거의 자리")) return [{ text: "DONE" }];
+        // A NOTE is one line: U+2028 as JSON's escape of it.
+        const json = (v: object) => JSON.stringify(v).replaceAll("\u2028", "\\u2028");
+        const note = (from: object) => `NOTE ${json({ claim: "근거", quote: now.quote, ...from })}\nDONE`;
+        const fileId = /\(fileId: ([^)]+)\)/.exec(turn)?.[1];
+        return fileId
+          ? [{ call: "file_read", input: { fileId } }, { text: note({ fileId }) }]
+          : [
+              // The address as it was written: the tool's own input.
+              { call: "web_fetch", input: { url: now.address } },
+              { textRefs: note({ sourceId: "{{$0.sourceId}}" }) },
+            ];
+      }
+      if (turn.startsWith(TURN_MARK.writer))
+        return [...notesOf(turn).map(citeOf), { text: `## 요약\n\n${now.words} 글이에요[1].` }];
+      return undefined;
+    });
+    const t = await start({ script, pages, dataDir: path.join(tmp(), "data"), publicLinks: true });
+    const get = async (url: string) => {
+      const r = await t.api(t.f.cookies.owner, "GET", url);
+      expect(r.statusCode, url).toBe(200);
+      return r.body;
+    };
+    const upload = async (conversationId: string) => {
+      const up = await t.app.inject({
+        method: "POST",
+        url: `/api/conversations/${conversationId}/files`,
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+          [CSRF_HEADER]: "1",
+          cookie: t.f.cookies.owner,
+          "content-type": "application/octet-stream",
+          "x-file-name": encodeURIComponent(`${now.file}.xlsx`),
+          "x-upload-id": crypto.randomUUID(),
+        },
+        payload: xlsxOf([[now.sheet, [[now.quote]]]]),
+      });
+      expect(up.statusCode, up.body).toBe(201);
+      await t.app.fileExtracts!.idle();
+      return (up.json() as { id: string }).id;
+    };
+    /** `put` through a job whose page is fetched at `stored.address`: what is stored of it, and what its page shows. */
+    return async (put: Case, stored: Case, at: string) => {
+      now = put;
+      pages.splice(0, 1, { url: stored.address, title: put.name, site: put.site, text: put.quote });
+      const c = t.app.conversations!.create(t.f.users.owner.id).id;
+      const fileIds = put.file ? [await upload(c)] : [];
+      const { job } = await begin(t, "사례를 조사해 줘", { fileIds }, c);
+      const { id, open, title, content } = await reportOf(t, job);
+      const page = await get(`/a/${id}/v/1/download?format=html`);
+      expect(page, at).toBe(serveVersion("markdown", title, content, { report: true })!.body);
+      expectInert(page, { title, content, escapeBridge: false, at: `${at}, the HTML file` });
+      const visitor = await get(`${open}/raw`);
+      expectInert(visitor, { title, content, escapeBridge: false, at: `${at}, the public page` });
+      const app = await get(`/a/${id}/v/1/raw`);
+      expectInert(app, { title, content, escapeBridge: true, at: `${at}, the app's` });
+      const shown = shownOf(page);
+      expect([shownOf(visitor), shownOf(app)], at).toEqual([shown, shown]);
+      const source = t.db.$client
+        .prepare("select title, site, url, final_url from sources where conversation_id = ?")
+        .get(c);
+      return { shown, source };
+    };
   }
+
+  it.each(PLACES)("%s", { timeout: 20_000 }, async (place, make, change = make) => {
+    const run = await jobs();
+    for (const [kind, x] of HOSTILE.entries()) {
+      const at = `${place}: ${x}`;
+      const stored = { ...PLAIN, ...change(x, kind) };
+      const { shown, source } = await run({ ...PLAIN, ...make(x) }, stored, at);
+      expect(shown, at).toEqual(pageOf(stored, place !== "a page's address" || !UNLINKED.includes(kind)));
+      const { name: title, site, address: url } = stored;
+      expect(source, at).toEqual(stored.file ? undefined : { title, site, url, final_url: url });
+    }
+  });
+
+  it("the writer's words", { timeout: 20_000 }, async () => {
+    // As the report's own rules leave them: a character reference is what it stands for, and a line or a sentence
+    // without a citation goes (`!` ends one).
+    const changed: Record<number, string> = { 4: "-- 주석", 5: "안의 <b> & A", 7: "바꿈\u2028끝" };
+    const run = await jobs();
+    for (const [kind, x] of HOSTILE.entries()) {
+      const put = { ...PLAIN, words: `안의 ${x}` };
+      const stored = { ...PLAIN, words: changed[kind] ?? put.words };
+      const { shown } = await run(put, stored, `the writer's words: ${x}`);
+      expect(shown, x).toEqual(pageOf(stored));
+    }
+  });
 });
 
 describe("깊이 조사: a job's report as a real PDF (#386 C10 · C17)", () => {

@@ -252,6 +252,56 @@ describe("which version is a report", () => {
       expect((await mine(`/a/${other}/v/1/download?format=html`)).body).toBe(body);
     }
   });
+
+  it("a value registered later that is also part of a run's id: the same versions are reports before, right after and after the rescrub", async () => {
+    // In the text of every version, and what the id of a job's run starts with.
+    const secret = "research";
+    const { app, db, scope, report, mine, post } = await setup({ rescrub: { delayMs: 2_000 } });
+    const md = renderReport({ ...base, body: `## 요약\n\n${secret} 자료를 봤어요[1].` });
+    const id = report(md);
+    app.artifacts!.update(scope(crypto.randomUUID()), id, { content: `${md}\n고침` }); // v2: a model's edit
+    const revert = async () => {
+      const r = await post(`/api/artifacts/${id}/revert`, { version: 1 });
+      expect(r.statusCode, r.body).toBe(200);
+      return r.json() as ArtifactDetail;
+    };
+    const marks = (d: ArtifactDetail) => d.versions.map((v) => v.report === true);
+    /** Each version as the detail, its page and its HTML file have it; the newest as the list does. */
+    const expectReports = async (expected: boolean[], at: string) => {
+      expect(marks((await mine(`/api/artifacts/${id}`)).json() as ArtifactDetail), `${at}: detail`).toEqual(
+        expected,
+      );
+      for (const url of ["raw", "download?format=html"]) {
+        const framed = [];
+        for (const v of expected.keys())
+          framed.push(
+            (await mine(`/a/${id}/v/${v + 1}/${url}`)).body.includes('<article class="md report">'),
+          );
+        expect(framed, `${at}: ${url}`).toEqual(expected);
+      }
+      const { items } = (await mine("/api/artifacts")).json() as MyArtifactsResponse;
+      expect(items.find((a) => a.id === id)!.report === true, `${at}: list`).toBe(expected.at(-1));
+    };
+    const stored = () =>
+      (
+        db.$client.prepare("select content from artifact_versions where artifact_id = ?").all(id) as {
+          content: string;
+        }[]
+      ).map((v) => v.content.includes(secret));
+
+    expect(marks(await revert()), "restored before").toEqual([true, false, true]); // v3
+    await expectReports([true, false, true], "before");
+    knownSecrets.add(secret);
+    closers.push(() => knownSecrets.remove(secret));
+    await expectReports([true, false, true], "right after");
+    expect(marks(await revert()), "restored right after").toEqual([true, false, true, true]); // v4
+    await expectReports([true, false, true, true], "right after, restored");
+    expect(stored().slice(0, 3)).toEqual([true, true, true]); // the rescrub has not run
+    await app.storedRescrub!.idle();
+    expect(stored()).toEqual([false, false, false, false]);
+    await expectReports([true, false, true, true], "after the rescrub");
+    expect(marks(await revert()), "restored after").toEqual([true, false, true, true, true]); // v5
+  });
 });
 
 describe("the report's files and its public link", () => {
