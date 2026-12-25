@@ -197,9 +197,11 @@ describe("P1-4, P2-3 (RD4): the start's judgment", () => {
     await upload(t, m, [1, 2]);
     expect((await t.finish(m, 2)).statusCode).toBe(200);
     if (gateOn)
-      await vi.waitFor(() =>
-        expect(turns(t).some((x) => body(x.input).lines.some((l) => l.id === "2.1"))).toBe(true),
-      );
+      await vi.waitFor(() => {
+        // The next batch goes on the next pass: driven here, no timer does (#382).
+        t.app.meetings!.wake();
+        expect(turns(t).some((x) => body(x.input).lines.some((l) => l.id === "2.1"))).toBe(true);
+      });
     await ended(t, id);
     if (!gateOn)
       for (let i = 0; i < 6; i++) {
