@@ -13,10 +13,10 @@ import { hashPassword } from "../src/auth/passwords.js";
  * JWKS), never the real Cloudflare.
  */
 
-const TEAM = "family.cloudflareaccess.com";
+const TEAM = "example-team.cloudflareaccess.com";
 const AUD = "c".repeat(64);
-const HOST = "chat.2prostream.com";
-const ADMIN = "ingki3@gmail.com";
+const HOST = "chat.example.com";
+const ADMIN = "admin@example.com";
 const MOM = "mom@example.com";
 const PW = "correct horse battery";
 

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { GATE_COOKIE } from "../src/gate.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 const CODE = "12345678";
 const apps: { close: () => Promise<unknown> }[] = [];
@@ -27,14 +28,14 @@ function webDist(): string {
 async function start(env: Record<string, string> = { TEMP_GATE_CODE: CODE }, gate = {}) {
   let t = 1_000_000;
   const clock = { advance: (ms: number) => (t += ms) };
-  const config = loadConfig({ NODE_ENV: "production", ...env });
+  const config = loadConfig({ NODE_ENV: "production", ...PRODUCTION_SETTINGS, ...env });
   const app = await buildApp(config, { webDist: webDist(), logger: false, gate: { now: () => t, ...gate } });
   apps.push(app);
   return { app: throughTunnel(app), clock };
 }
 
 /** The gate covers tunnel requests only: make every injected request arrive with the public Host. */
-const EDGE = { host: "chat.2prostream.com" };
+const EDGE = { host: PRODUCTION_SETTINGS.PUBLIC_HOST };
 function throughTunnel<T extends Awaited<ReturnType<typeof buildApp>>>(app: T): T {
   const inject = app.inject.bind(app) as (o: object) => ReturnType<T["inject"]>;
   app.inject = ((o: string | { headers?: object }) =>
@@ -221,7 +222,10 @@ describe("temporary access-code gate", () => {
   });
 
   it("works in dev mode (Vite) and refuses Vite's WebSocket upgrade, which bypasses Fastify hooks", async () => {
-    const config = { ...loadConfig({ NODE_ENV: "test", TEMP_GATE_CODE: CODE }), port: 0 };
+    const config = {
+      ...loadConfig({ NODE_ENV: "test", ...PRODUCTION_SETTINGS, TEMP_GATE_CODE: CODE }),
+      port: 0,
+    };
     const app = throughTunnel(await buildApp(config, { vite: true, logger: false }));
     apps.push(app);
     expect((await app.inject("/")).statusCode).toBe(302);

@@ -7,10 +7,10 @@ import { createTestDb } from "../src/db/client.js";
 import { hashPassword } from "../src/auth/passwords.js";
 import type { UserAccessChanged } from "../src/events.js";
 
-const TEAM = "family.cloudflareaccess.com";
+const TEAM = "example-team.cloudflareaccess.com";
 const AUD = "a".repeat(64);
-const HOST = "chat.2prostream.com";
-const ADMIN = "ingki3@gmail.com";
+const HOST = "chat.example.com";
+const ADMIN = "admin@example.com";
 const PW = "correct horse battery";
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -103,7 +103,7 @@ describe("trust boundary (Host)", () => {
     const { app } = await start();
     for (const host of [
       "evil.example",
-      "chat.2prostream.com.evil.example",
+      "chat.example.com.evil.example",
       "localhost.evil:3000",
       "127.0.0.2:3000",
     ])
@@ -229,7 +229,7 @@ describe("login and sessions", () => {
     const bad = await login(app, ADMIN, "wrong password!");
     expect(bad.statusCode).toBe(401);
     expect(bad.json()).toEqual({ error: "invalid_credentials" });
-    const ok = await login(app, " INGKI3@gmail.com ", PW);
+    const ok = await login(app, " ADMIN@example.com ", PW);
     expect(ok.statusCode).toBe(200);
     const cookie = cookieOf(ok.headers["set-cookie"]);
     expect((await app.inject({ url: "/api/test/user", headers: { ...local, cookie } })).statusCode).toBe(200);
@@ -490,7 +490,7 @@ describe("CSRF", () => {
       { ...local, origin: "http://127.0.0.1:3000", [CSRF_HEADER]: "1" },
       { ...local, origin: "http://localhost:3000" },
       { ...local, origin: "null", [CSRF_HEADER]: "1" },
-      { ...(await edge()), origin: "http://chat.2prostream.com", [CSRF_HEADER]: "1" },
+      { ...(await edge()), origin: "http://chat.example.com", [CSRF_HEADER]: "1" },
       { ...(await edge()), origin: "http://localhost:3000", [CSRF_HEADER]: "1" },
     ];
     for (const headers of tries) {

@@ -57,6 +57,7 @@ import {
   xsub,
 } from "./helpers/hwp-docs.js";
 import { FIXTURES_DIR, INJECTION_CASES, turnText } from "../src/instructions/injection-eval.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 /**
  * Extraction in the app and the file tools (#48): an upload is extracted in the background (the real sandboxed
@@ -1535,6 +1536,7 @@ describe("review #107 4차: a secret cut by the unit length cap; linear distribu
       extractorKind(
         loadConfig({
           ...base,
+          ...PRODUCTION_SETTINGS,
           NODE_ENV: "production",
           FAKE_RUNTIME: "1",
           FAKE_RUNTIME_IN_PRODUCTION: "e2e",

@@ -201,7 +201,7 @@ describe("common MCP server (#43)", () => {
     expect((await raw(url, { headers: { ...base, host: `localhost:${port}` }, body: INIT })).status).toBe(
       200,
     );
-    for (const host of [`evil.example:${port}`, `127.0.0.1:${port + 1}`, "127.0.0.1", `chat.2prostream.com`])
+    for (const host of [`evil.example:${port}`, `127.0.0.1:${port + 1}`, "127.0.0.1", `chat.example.com`])
       expect((await raw(url, { headers: { ...base, host }, body: INIT })).status, host).toBe(403);
     expect(
       (

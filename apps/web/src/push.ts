@@ -39,6 +39,13 @@ export function browserState(): Exclude<DeviceState, "on"> {
   return "off";
 }
 
+/**
+ * The address to open on an iPhone (설정 → 알림): the one this page is open at when it is the outside one (https); at home
+ * (http) only words, since the page does not know the outside address.
+ */
+export const installAddress = ({ protocol, host }: Pick<Location, "protocol" | "host">): string =>
+  protocol === "https:" ? host : "밖에서 쓰는 https 주소";
+
 /** A short name for the device list, e.g. "iPhone · 홈 화면 앱", "Android · Chrome". */
 export function deviceLabel(): string {
   const ua = navigator.userAgent;

@@ -38,6 +38,7 @@ import { RAW_HEADERS } from "../src/artifacts/routes.js";
 import { EXPORT_FORMATS } from "../src/artifacts/export.js";
 import { knownSecrets, KNOWN_PLACEHOLDER, REDACTED_CONTENT } from "../src/secrets/known.js";
 import { createFamily } from "./helpers/permission-matrix.js";
+import { PRODUCTION_SETTINGS } from "./setup/production-settings.js";
 
 type App = Awaited<ReturnType<typeof buildApp>>;
 const closers: (() => Promise<unknown>)[] = [];
@@ -858,7 +859,7 @@ describe("artifact routes (#27)", () => {
 
   it("the original: sandboxing CSP with the script's hash, and the isolation headers; production too", async () => {
     for (const NODE_ENV of ["test", "production"]) {
-      const { app, f, id } = await withArtifact({ NODE_ENV });
+      const { app, f, id } = await withArtifact({ NODE_ENV, ...PRODUCTION_SETTINGS });
       const r = await get(app, `/a/${id}/v/1/raw`, f.cookies.owner);
       expect(r.statusCode).toBe(200);
       expect(r.headers["content-type"]).toBe("text/html; charset=utf-8");

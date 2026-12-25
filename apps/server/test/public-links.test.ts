@@ -25,9 +25,9 @@ import HOSTS_PRIOR from "./fixtures/public-links/hosts-prior.json" with { type: 
  * JWKS); never the real Cloudflare.
  */
 
-const TEAM = "family.cloudflareaccess.com";
+const TEAM = "example-team.cloudflareaccess.com";
 const AUD = "d".repeat(64);
-const HOST = "chat.2prostream.com";
+const HOST = "chat.example.com";
 const DAY = 86_400_000;
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -92,7 +92,7 @@ async function start(env: Record<string, string> = {}, opts: Partial<BuildOption
     if (youth) users.setYouth(u.id, true);
     return { ...u, cookie: `al_session=${users.createSession(u.id)}` };
   };
-  const admin = mk("ingki3@gmail.com", "아빠", "admin");
+  const admin = mk("admin@example.com", "아빠", "admin");
   const mom = mk("mom@example.com", "엄마", "member");
   const son = mk("son@example.com", "아들", "member", true);
   const artifact = (

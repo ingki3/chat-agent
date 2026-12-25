@@ -1,15 +1,18 @@
 /**
  * Uptime measurement (#46, PRD NFR 가용성: 99% = 7일간 5분 간격 외부 헬스 체크 성공 비율). docs/ops.md §9.
  *
- *   pnpm -s uptime check  [--file F] [--token-file T] [--local URL] [--external URL]   one check, appended to F
+ *   pnpm -s uptime check  [--file F] [--token-file T] [--local URL]                    one check, appended to F
  *   pnpm -s uptime planned start|end [--note CODE] [--file F]                           mark a planned stop
  *   pnpm -s uptime planned add <from ISO> <to ISO> [--note CODE] [--file F]             mark one afterwards
  *   pnpm -s uptime report [--days 7] [--file F] [--json]                                verdict (exit 0 = pass)
  *
  * A check calls the health endpoint twice at the same moment: locally (127.0.0.1:3000) and through Cloudflare
- * (chat.2prostream.com, with an Access service token). Success = external 200 within 10 s. A failure is "app"
- * when the local call failed too, otherwise "tunnel". The LaunchDaemon com.agentlee.uptime runs `check` every
- * 5 minutes.
+ * (with an Access service token). Success = external 200 within 10 s. A failure is "app" when the local call failed
+ * too, otherwise "tunnel". The LaunchDaemon com.agentlee.uptime runs `check` every 5 minutes.
+ *
+ * The external address is only ever `PUBLIC_HOST` of this release's `.env`, the server's own setting (#401): not an
+ * option, not the shell's environment. Without a real one nothing is sent or recorded (exit 2). `--local` takes this
+ * Mac's own addresses only (127.x.x.x, [::1], localhost), refused the same way.
  *
  * The service token lives in a file (mode 600) as two header lines, `CF-Access-Client-Id: …` and
  * `CF-Access-Client-Secret: …`. Header values never appear in the output or the records — only status codes,
@@ -19,13 +22,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { BlockedRequestError, safeFetch } from "../apps/server/src/isolation/net.js";
+import { isLoopbackIp } from "../apps/server/src/observability/tunnel.js";
+import { readPublicHost } from "../apps/server/src/public-host.js";
 import { parseHeaderLines } from "./sse-probe.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULT_FILE = process.env.AGENTLEE_UPTIME_FILE ?? path.join(REPO, "data", "uptime.jsonl");
 export const DEFAULT_TOKEN_FILE = path.join(os.homedir(), ".agentlee", "uptime-token");
 export const DEFAULT_LOCAL = "http://127.0.0.1:3000/api/health";
-export const DEFAULT_EXTERNAL = "https://chat.2prostream.com/api/health";
 export const INTERVAL_MS = 5 * 60_000;
 /** How late a scheduled check may start and still count as on time (launchd start delay, clock jitter). */
 export const TOLERANCE_MS = 60_000;
@@ -48,25 +53,27 @@ export type UptimeRecord = CheckRecord | PlannedRecord;
 function errorClass(e: unknown): string {
   const name = (e as { name?: string })?.name;
   if (name === "TimeoutError" || name === "AbortError") return "timeout";
-  const code = (e as { cause?: { code?: string } })?.cause?.code;
+  if (e instanceof BlockedRequestError)
+    return e.reason === "timeout" ? "timeout" : e.reason === "too many redirects" ? "redirect" : "blocked";
+  // `fetch` puts the socket's error in `cause`; `safeFetch` rejects with it.
+  const err = e as { code?: string; cause?: { code?: string } } | undefined;
+  const code = err?.cause?.code ?? err?.code;
   if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "dns";
   if (code === "ECONNREFUSED") return "refused";
   if (code && /^[A-Z_]{2,40}$/.test(code)) return code.toLowerCase();
   return "network";
 }
 
+type Answer = { status: number; body: string };
+
 /** One health request: ok = 200 within the timeout and the body is our health response (not an Access page). */
-export async function probeHealth(
-  url: string,
-  headers: Record<string, string> = {},
-  timeoutMs = TIMEOUT_MS,
-): Promise<Probe> {
+async function probe(ask: () => Promise<Answer>, timeoutMs: number): Promise<Probe> {
   const t0 = performance.now();
   try {
-    const res = await fetch(url, { headers, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    const res = await ask();
     let body: unknown = undefined;
     try {
-      body = await res.json();
+      body = JSON.parse(res.body);
     } catch {
       // not JSON — e.g. a login page
     }
@@ -82,6 +89,57 @@ export async function probeHealth(
   } catch (e) {
     return { ok: false, status: 0, ms: Math.round(performance.now() - t0), error: errorClass(e) };
   }
+}
+
+/** The local health request: this Mac only, never with the service token. */
+export function probeLocal(url: string, timeoutMs = TIMEOUT_MS): Promise<Probe> {
+  return probe(async () => {
+    const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    return { status: res.status, body: await res.text().catch(() => "") };
+  }, timeoutMs);
+}
+
+/** `--local` as given, or an error: it is asked without the public-address check, so it must be a loopback address. */
+function localUrl(value: string): string {
+  let host = "";
+  try {
+    host = new URL(value).hostname.replace(/^\[(.*)\]$/, "$1");
+  } catch {
+    // not a URL
+  }
+  if (host !== "localhost" && !isLoopbackIp(host))
+    throw new Error("--local은 이 컴퓨터의 주소(127.x.x.x, [::1], localhost)만 받아요 (docs/ops.md §9.3)");
+  return value;
+}
+
+/** How the external request is sent (tests pass their own server). */
+export type ExternalRequest = typeof safeFetch;
+
+/**
+ * The external health request, the only one that carries the service token: through `safeFetch` (principle S5 — never
+ * to a private or internal address, whatever the name resolves to), and no redirect is followed. Its own time limit is
+ * about silence, so the whole request gets one here.
+ */
+export function probeExternal(
+  publicHost: string,
+  token: Record<string, string>,
+  { request = safeFetch as ExternalRequest, timeoutMs = TIMEOUT_MS } = {},
+): Promise<Probe> {
+  return probe(async () => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new BlockedRequestError("timeout")), timeoutMs);
+    });
+    try {
+      const res = await Promise.race([
+        request(`https://${publicHost}/api/health`, { headers: token, maxRedirects: 0, timeoutMs }),
+        late,
+      ]);
+      return { status: res.status, body: res.body.toString("utf8") };
+    } finally {
+      clearTimeout(timer);
+    }
+  }, timeoutMs);
 }
 
 /** Reads the service-token header file; refuses one that others can read. Undefined when it does not exist. */
@@ -104,14 +162,18 @@ export function readTokenFile(file: string): Record<string, string> | undefined 
 
 export async function runCheck(opts: {
   local: string;
-  external: string;
+  publicHost: string;
   token: Record<string, string> | undefined;
+  request?: ExternalRequest | undefined;
+  timeoutMs?: number | undefined;
   now?: () => number;
 }): Promise<CheckRecord> {
   const at = (opts.now ?? Date.now)();
   const [local, external] = await Promise.all([
-    probeHealth(opts.local),
-    opts.token ? probeHealth(opts.external, opts.token) : Promise.resolve({ skipped: true } as const),
+    probeLocal(opts.local),
+    opts.token
+      ? probeExternal(opts.publicHost, opts.token, opts)
+      : Promise.resolve({ skipped: true } as const),
   ]);
   return { kind: "check", at, local, external };
 }
@@ -332,7 +394,11 @@ function isMainModule(): boolean {
   }
 }
 
-async function main(argv: string[]): Promise<number> {
+/** `deps`: tests only — another `.env`, their own server behind the external request, a shorter time limit. */
+export async function main(
+  argv: string[],
+  deps: { envFile?: string; request?: ExternalRequest; timeoutMs?: number } = {},
+): Promise<number> {
   const { flags, pos } = parseArgs(argv);
   const str = (k: string, d: string) => (typeof flags[k] === "string" ? (flags[k] as string) : d);
   const file = str("file", DEFAULT_FILE);
@@ -342,11 +408,19 @@ async function main(argv: string[]): Promise<number> {
   const withNote = note ? { note } : {};
   switch (pos[0]) {
     case "check": {
+      if (argv.some((a) => a === "--external" || a.startsWith("--external=")))
+        throw new Error(
+          "--external은 쓸 수 없어요 — 외부 주소는 .env의 PUBLIC_HOST만 써요 (docs/ops.md §9.3)",
+        );
+      const publicHost = readPublicHost(deps.envFile ?? path.join(REPO, ".env"));
+      const local = localUrl(str("local", DEFAULT_LOCAL));
       const token = readTokenFile(str("token-file", DEFAULT_TOKEN_FILE));
       const rec = await runCheck({
-        local: str("local", DEFAULT_LOCAL),
-        external: str("external", DEFAULT_EXTERNAL),
+        local,
+        publicHost,
         token,
+        request: deps.request,
+        timeoutMs: deps.timeoutMs,
       });
       appendRecord(file, rec);
       console.log(JSON.stringify(rec));
@@ -391,7 +465,7 @@ if (isMainModule()) {
   } catch (e) {
     // Our own messages name files and rules only; anything else is reduced to its class.
     console.error(
-      `uptime: ${e instanceof Error && /^(token file|--|planned)/.test(e.message) ? e.message : "failed"}`,
+      `uptime: ${e instanceof Error && /^(token file|--|planned|PUBLIC_HOST)/.test(e.message) ? e.message : "failed"}`,
     );
     process.exit(2);
   }

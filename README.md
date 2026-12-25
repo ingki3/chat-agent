@@ -14,7 +14,7 @@ cp .env.example .env   # 필요하면 값 수정 (HOST는 루프백 주소만 �
 pnpm keygen            # 운영 전 1회: 인증 정보 암호화 마스터 키 생성 (docs/ops.md)
 
 pnpm dev               # 개발: http://localhost:3000 (UI + API 한 포트, Vite HMR)
-pnpm build && pnpm start   # 운영 빌드 실행: http://localhost:3000
+pnpm build && pnpm start   # 운영 빌드 실행: http://localhost:3000 (.env에 PUBLIC_HOST·ADMIN_EMAIL 필요, docs/ops.md 2절)
 ```
 
 외부 접속은 Cloudflare Tunnel(`https://chat.example.com`)로만 한다. 서버는 `127.0.0.1`에만 바인딩하며, 루프백이 아닌 `HOST`는 시작할 때 거부된다.
