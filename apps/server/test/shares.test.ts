@@ -1550,6 +1550,14 @@ describe("live share of a conversation with copied artifact versions (#439)", ()
       const kept = w.app.artifacts!.versions(copy);
       expect(kept.map((v) => v.version)).toEqual([1, 2]);
       if (kind === "html") expect(kept.map((v) => v.content)).toEqual(["<p>v1</p>", "<p>v3</p>"]);
+      else {
+        // The two files those versions point at, and no other.
+        const sums = new Map(w.app.files!.list(fork).map((f) => [f.id, f.sha256]));
+        const sum = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+        const at = kept.map((v) => sums.get((JSON.parse(v.content) as { fileId: string }).fileId));
+        expect(at).toEqual([sum("보고서 1"), sum("보고서 3")]);
+        expect(sums.size).toBe(2);
+      }
       const t = await w.say(fork, "넷", undefined, w.viewer);
       const scope = { userId: w.f.users.shared.id, conversationId: fork, runId: t.run.id };
       const own = w.app.files!.list(fork)[0];
