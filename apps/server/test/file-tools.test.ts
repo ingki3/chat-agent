@@ -3771,6 +3771,18 @@ describe("#337: a file citation is checked with the passage that is stored", () 
     );
   });
 
+  it("[C1] a known value with a lone surrogate: masked first, then written as U+FFFD — checked in that order", async () => {
+    const value = "합성-비밀-\uD83D-값-337-abcdef";
+    register(value);
+    const t = await holding({
+      "both.txt": `첫 줄\n접속에 쓰는 값은 ${value.replace("\uD83D", "\uFFFD")} 입니다.\n끝 줄\n`,
+    });
+    const answer = await t.cite("both.txt", `접속에 쓰는 값은 ${value} 입니다.`);
+    const [row] = t.rows();
+    expect(row!.snippet).toBe("접속에 쓰는 값은 [숨김] 입니다.");
+    expect([answer.status, row!.status]).toEqual(Array(2).fill(t.again("both.txt", row!.snippet)));
+  }, 20_000);
+
   it("[C1] a passage with a whole known value is verified as stored — the value masked in the file and the passage", async () => {
     register(WHOLE);
     const t = await holding({ "whole.txt": `첫 줄\n접속에 쓰는 값은 ${WHOLE} 입니다.\n끝 줄\n` });
