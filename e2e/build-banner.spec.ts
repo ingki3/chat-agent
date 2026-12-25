@@ -328,20 +328,19 @@ test.describe("what stays as it was", () => {
     await useAccount(page, SON);
     const c = await newConversation(page.request, baseURL!, `401 ${Date.now()}`);
     // The sidebar's first list read finds the session gone (as the server would answer it, its build named).
+    // Only the first; the rest go on. Not `{ times: 1 }` (#325): Playwright then turns the interception off, and a
+    // call leaving at that moment — the login check right after this 401 — can get no `request` event.
     let refused = 0;
-    await page.route(
-      /\/api\/conversations\?/,
-      async (r) => {
-        refused++;
-        const res = await r.fetch();
-        await r.fulfill({
-          status: 401,
-          headers: { "content-type": "application/json", "x-app-build": res.headers()["x-app-build"] ?? "" },
-          json: { error: "unauthenticated" },
-        });
-      },
-      { times: 1 },
-    );
+    await page.route(/\/api\/conversations\?/, async (r) => {
+      if (refused > 0) return r.fallback();
+      refused++;
+      const res = await r.fetch();
+      await r.fulfill({
+        status: 401,
+        headers: { "content-type": "application/json", "x-app-build": res.headers()["x-app-build"] ?? "" },
+        json: { error: "unauthenticated" },
+      });
+    });
     await page.goto(`/c/${c.id}`);
     await expect.poll(() => refused).toBe(1);
     // The login is asked again (it is still valid: the screen stays).
@@ -357,16 +356,17 @@ test.describe("what stays as it was", () => {
   }) => {
     await useAccount(page, SON);
     const loads = countLoads(page);
-    await page.route(
-      "**/api/auth/state",
-      (r) =>
-        r.fulfill({
-          status: 401,
-          headers: { "content-type": "application/json", "x-app-build": OLD },
-          json: { error: "access_denied" },
-        }),
-      { times: 1 },
-    );
+    // Only the first; the reload's own goes to the server (no `{ times: 1 }` — see above).
+    let refused = false;
+    await page.route("**/api/auth/state", (r) => {
+      if (refused) return r.fallback();
+      refused = true;
+      return r.fulfill({
+        status: 401,
+        headers: { "content-type": "application/json", "x-app-build": OLD },
+        json: { error: "access_denied" },
+      });
+    });
     await page.goto("/");
     await expect.poll(() => loads.count).toBe(2);
     await expect(composer(page)).toBeVisible();
