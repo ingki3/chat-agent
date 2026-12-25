@@ -16,7 +16,13 @@ import {
 import type { Db } from "../db/client.js";
 import type { SettingsStore } from "../db/settings-store.js";
 import { conversations, messages, runs } from "../db/schema.js";
-import { FileAddCancelledError, FileLimitError, type FileRow, type FileStore } from "../files/store.js";
+import {
+  FileAddCancelledError,
+  FileLimitError,
+  type FileRow,
+  type FileStore,
+  scrubName,
+} from "../files/store.js";
 import { removeTree, writeInputCopy } from "../python/service.js";
 import { scrubKnown, scrubKnownDeep } from "../secrets/known.js";
 import { storagePaths } from "../storage/paths.js";
@@ -498,7 +504,9 @@ export class AudioTranscriber {
     meta: { durationSeconds: number; speakers: number; external: boolean; notice: string },
     ctx: CallContext,
   ): Promise<(AudioFileOut & { truncated: boolean }) | undefined> {
-    const base = f.name.replace(/\.[^.]*$/, "") || "audio";
+    const stem = (name: string) => name.replace(/\.[^.]*$/, "") || "audio";
+    // The title inside the file, by the file name's rule; the stored name is the store's (`shape` below, #406).
+    const base = stem(scrubName(f.name));
     let text = transcriptMarkdown(base, segments, meta);
     // Over the size (a very long recording): whole segments are left off the end, and the file says so. The words
     // were scrubbed whole before this.
@@ -519,7 +527,8 @@ export class AudioTranscriber {
         userId: scope.userId,
         conversationId: scope.conversationId,
         messageId,
-        name: `${base}-대본.md`,
+        name: f.name,
+        shape: (n) => `${stem(n)}-대본.md`,
         kind: "md",
         bytes: data.length,
         sha256: crypto.createHash("sha256").update(data).digest("hex"),

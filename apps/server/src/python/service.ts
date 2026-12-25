@@ -396,8 +396,9 @@ export class PythonScratchpad {
       if (out.skipped.length < PYTHON_LIMITS.skippedListed)
         out.skipped.push({ name: scrubKnown(name.split("/").map(cleanName).join("/")) || "file", reason });
     };
+    // `rel`: the output's path in the work folder, whole — the store masks it before it takes the last segment (#406).
     const register = async (
-      name: string,
+      rel: string,
       kind: FileKind,
       text: string,
     ): Promise<PythonFileOut | undefined> => {
@@ -406,14 +407,14 @@ export class PythonScratchpad {
       try {
         fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
         if (!contentMatches(tmp, kind)) {
-          skip(name, "not_text");
+          skip(path.basename(rel), "not_text");
           return undefined;
         }
         const row = await store.addGenerated({
           userId: scope.userId,
           conversationId: scope.conversationId,
           messageId,
-          name,
+          name: rel,
           kind,
           bytes: data.length,
           sha256: crypto.createHash("sha256").update(data).digest("hex"),
@@ -429,7 +430,7 @@ export class PythonScratchpad {
       } catch (e) {
         if (e instanceof FileLimitError) {
           full = true;
-          skip(name, "conversation_full");
+          skip(path.basename(rel), "conversation_full");
           return undefined;
         }
         // The reply or the conversation went while the code ran (their foreign keys).
@@ -454,7 +455,7 @@ export class PythonScratchpad {
         skip(c.rel, "too_many");
         continue;
       }
-      const f = await register(path.basename(c.rel), c.kind, clean(c.text));
+      const f = await register(c.rel, c.kind, clean(c.text));
       if (f) out.files.push(f);
     }
     if (out.stdoutTruncated && stdoutAll && !full) {
