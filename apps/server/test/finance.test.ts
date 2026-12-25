@@ -2719,22 +2719,23 @@ describe("#369: only a trading day whose session is over has a close; the zone w
       expect(note.missing).toContain("tool_meta");
     });
 
+  const now = T("2026-12-15T10:15:00+09:00");
+  const usNow = T("2026-12-15T10:15:00-05:00");
+  const stamp = (market: "KRX" | "US" | "FX", t: string, at: number, source: string) =>
+    marketStamp({ market, t: T(t), now: at, source });
+  const kr = stamp("KRX", "2026-12-15T10:14:00+09:00", now, KR);
+  const us = stamp("US", "2026-12-15T10:14:00-05:00", usNow, US);
+  const fx = stamp("FX", "2026-12-15T09:58:00+09:00", now, US);
+  const check = (text: string, s: typeof kr) =>
+    checkAnswer(
+      text,
+      financeEvidence([
+        { type: "tool_call", id: "x", name: "us_quote", input: {} },
+        { type: "tool_result", callId: "x", output: finalize("us_quote", { price: val(1462.35, s) }) },
+      ]),
+    );
+
   it("C3: 한국 시각 and 미국 동부 시간·시각 name the zone — for a stock and the exchange rate; a place alone does not", () => {
-    const now = T("2026-12-15T10:15:00+09:00");
-    const usNow = T("2026-12-15T10:15:00-05:00");
-    const stamp = (market: "KRX" | "US" | "FX", t: string, at: number, source: string) =>
-      marketStamp({ market, t: T(t), now: at, source });
-    const kr = stamp("KRX", "2026-12-15T10:14:00+09:00", now, KR);
-    const us = stamp("US", "2026-12-15T10:14:00-05:00", usNow, US);
-    const fx = stamp("FX", "2026-12-15T09:58:00+09:00", now, US);
-    const check = (text: string, s: typeof kr) =>
-      checkAnswer(
-        text,
-        financeEvidence([
-          { type: "tool_call", id: "x", name: "us_quote", input: {} },
-          { type: "tool_result", callId: "x", output: finalize("us_quote", { price: val(1462.35, s) }) },
-        ]),
-      );
     for (const [text, s] of [
       ["네이버 증권 한국 시각 12월 15일 10:14 기준 1,462.35원", kr],
       ["Yahoo Finance 미국 동부 시간 12월 15일 10:14 기준 1,462.35달러", us],
@@ -2742,6 +2743,13 @@ describe("#369: only a trading day whose session is over has a close; the zone w
       ["Yahoo Finance 한국 시각 12월 15일 9:58 기준 환율 1,462.35원", fx],
       ["Yahoo Finance 미국 동부 시간 12월 14일 19:58 기준 환율 1,462.35원", fx],
       ["Yahoo Finance 미국 동부 시각 12월 14일 19:58 기준 환율 1,462.35원", fx],
+      // Whatever follows the words (the user's decision, as for 한국 시간): any particle.
+      ["시각은 한국 시각으로만 표시합니다. 네이버 증권 12월 15일 10:14 기준 주가는 1,462.35원입니다.", kr],
+      ["Yahoo Finance에 따르면 미국 동부 시간으론 12월 15일 10:14 기준 주가는 1,462.35달러입니다.", us],
+      ["Yahoo Finance에 따르면 미국 동부 시각으론 12월 15일 10:14 기준 주가는 1,462.35달러입니다.", us],
+      ["시각은 한국 시각으로만 표시합니다. Yahoo Finance 12월 15일 9:58 기준 환율은 1,462.35원입니다.", fx],
+      ["Yahoo Finance에 따르면 미국 동부 시간으론 12월 14일 19:58 기준 환율은 1,462.35원입니다.", fx],
+      ["Yahoo Finance에 따르면 미국 동부 시각으론 12월 14일 19:58 기준 환율은 1,462.35원입니다.", fx],
     ] as const)
       expect(check(text, s), text).toEqual([]);
     for (const [text, s] of [
@@ -2754,76 +2762,16 @@ describe("#369: only a trading day whose session is over has a close; the zone w
     ] as const)
       expect(check(text, s), text).toEqual(["as_of"]);
 
-    // The words end there: what may follow them, and the other words they begin ("시간외", "시각화" — review round 1).
-    const zones = [
-      ["한국 시각", kr, "네이버 증권 12월 15일 10:14"],
-      ["한국 시각", fx, "Yahoo Finance 환율 12월 15일 9:58"],
-      ["미국 동부 시간", us, "Yahoo Finance 12월 15일 10:14"],
-      ["미국 동부 시각", us, "Yahoo Finance 12월 15일 10:14"],
-      ["미국 동부 시간", fx, "Yahoo Finance 환율 12월 14일 19:58"],
-      ["미국 동부 시각", fx, "Yahoo Finance 환율 12월 14일 19:58"],
-    ] as const;
-    for (const [zone, s, when] of zones) {
-      for (const after of [
-        ...[
-          "",
-          " 기준",
-          "기준",
-          "으로",
-          "으로는",
-          "에",
-          "에는",
-          "의",
-          "은",
-          "이며",
-          "이고",
-          "인",
-          "입니다.",
-          "이었습니다.",
-          "대 기준",
-        ],
-        ...[")", "(현지)", ",", "·", " · 장중", "/", ":", "**", "\n", " 12월", "12월", " 오전", " 현재"],
-        ...[" 외국인 순매수", " 당일", " 삼성전자"],
-      ]) {
-        const text = `${when} ${zone}${after} 1,462.35`;
-        expect(check(text, s), text).toEqual([]);
-      }
-      for (const after of [
-        ...[
-          "외 거래",
-          "외",
-          "외거래",
-          " 외 거래",
-          " 외거래",
-          "당 임금",
-          " 당 임금",
-          "제 근로",
-          "표",
-          "차",
-          "대별 거래량",
-        ],
-        ...[
-          "화 솔루션",
-          "적 효과",
-          "장애인",
-          " 장애인",
-          "효과",
-          " 효과 업체",
-          "디자인",
-          " 디자인",
-          "인식",
-          "AI 업체",
-        ],
-      ]) {
-        const text = `${when} ${zone}${after} 1,462.35`;
-        expect(check(text, s), text).toEqual(["as_of"]);
-      }
-    }
     // The words read before #369 are as they were, whatever follows.
     for (const after of ["", " 기준", "이었고", "외 거래"]) {
       expect(check(`네이버 증권 12월 15일 10:14 한국 시간${after} 1,462.35`, kr), after).toEqual([]);
       expect(check(`Yahoo Finance 12월 15일 10:14 미 동부 시간${after} 1,462.35`, us), after).toEqual([]);
     }
+  });
+
+  it("C3 알려진 한계: 미국 동부 시간외 거래 is read as the zone — an answer without its zone gets no warning", () => {
+    expect(check("Yahoo Finance 12월 15일 10:14 미국 동부 시간외 거래 1,462.35달러", us)).toEqual([]);
+    expect(check("Yahoo Finance 환율 12월 14일 19:58 미국 동부 시간외 거래 1,462.35원", fx)).toEqual([]);
   });
 });
 
