@@ -396,6 +396,10 @@ describe("the test configs (#377)", () => {
         "apps/server/test/public-links-location-growth.test.ts",
         "markdown: every generated family (block and inline marks, repeated, nested, spaced, broken) grows in proportion to the size — second half",
       ],
+      [
+        "apps/server/test/public-links-location.test.ts",
+        "markdown: links among open brackets and the review's round 10 inputs at 512 KiB within 1,500 ms",
+      ],
     ];
     for (const [file, title] of slow)
       expect(read(file)).toMatch(

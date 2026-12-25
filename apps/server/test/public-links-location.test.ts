@@ -1586,7 +1586,7 @@ describe("in time linear in the version's size: the growth (#362 round 5)", () =
   // (1,707·1,668·715·7,074·9,812·3,157 ms before). Round 11: the review's three (1,910·1,733·1,728 ms before).
   it(
     "markdown: links among open brackets and the review's round 10 inputs at 512 KiB within 1,500 ms",
-    { timeout: 60_000 },
+    { tags: ["slow"], timeout: 60_000 },
     () => {
       const large: Record<string, (size: number) => string> = {
         ...families,
