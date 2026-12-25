@@ -363,6 +363,8 @@ const BAD_NAMES: [string, string][] = [
   ["a 64-character label", `${"a".repeat(64)}.app.invalid`],
   ["a wrong international label", `${"a".repeat(63)}.xn--app-x.invalid`],
   ["a number as the last label", "chat.app.1"],
+  ["numbers the parser reads as another address", "1.2.3"],
+  ["a hexadecimal address", "0x7f.1"],
 ];
 
 describe("uptime check (#401 C6)", () => {
