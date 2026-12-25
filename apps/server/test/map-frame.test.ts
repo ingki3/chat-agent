@@ -88,13 +88,14 @@ describe("the frame's page (C8)", () => {
     const boot = bootOf(res.body);
     const hash = `'sha256-${crypto.createHash("sha256").update(boot, "utf8").digest("base64")}'`;
     // The hosts as decided — written out here, not read from the constant (#362 round 1): named hosts only, the map
-    // script's own and two static hosts for pictures; no style, font or other connection host. A host is added only
-    // after the hand check names it and the provider's documents confirm it (map-frame.ts `NAVER_MAP_HOSTS`).
-    expect(d.get("script-src")).toEqual([hash, "https://oapi.map.naver.com"]);
+    // script's own, the one of its style and tiles (script and pictures, #419 C1) and two static hosts for pictures; no
+    // style, font or other connection host. How a host is added: map-frame.ts `NAVER_MAP_HOSTS`.
+    expect(d.get("script-src")).toEqual([hash, "https://oapi.map.naver.com", "https://nrbe.pstatic.net"]);
     expect(d.get("img-src")).toEqual([
       "https://oapi.map.naver.com",
       "https://map.pstatic.net",
       "https://ssl.pstatic.net",
+      "https://nrbe.pstatic.net",
       "data:",
       "blob:",
     ]);
@@ -123,7 +124,7 @@ describe("the frame's page (C8)", () => {
       expect(d.get(name), name).toEqual(value);
     expect(a).not.toContain("allow-same-origin");
     // Policy B: no external script but the map script's hosts (a hash alone would admit one by its integrity).
-    expect(b).toBe("script-src 'unsafe-inline' https://oapi.map.naver.com");
+    expect(b).toBe("script-src 'unsafe-inline' https://oapi.map.naver.com https://nrbe.pstatic.net");
     expect(res.headers["x-dns-prefetch-control"]).toBe("off");
     expect(res.headers["cross-origin-resource-policy"]).toBe("same-origin");
     expect(res.headers["permissions-policy"]).toContain("geolocation=()");
@@ -211,7 +212,14 @@ function runFrame(sdk: string | null) {
   const listeners: ((e: Sent) => void)[] = [];
   const scripts: ScriptStub[] = [];
   const parent = { postMessage: (m: unknown, target: string) => posted.push({ m, target }) };
-  const el = { getAttribute: (n: string) => (n === "data-sdk" ? sdk : null) };
+  const loads: ((e: { target: unknown }) => void)[] = [];
+  const el = {
+    getAttribute: (n: string) => (n === "data-sdk" ? sdk : null),
+    // A picture's `load` does not bubble: the map's box hears it in the capture phase only.
+    addEventListener: (type: string, fn: (e: { target: unknown }) => void, capture?: boolean) => {
+      if (type === "load" && capture === true) loads.push(fn);
+    },
+  };
   const g: Record<string, unknown> = {
     RTCPeerConnection: function RTCPeerConnection() {},
     webkitRTCPeerConnection: function webkitRTCPeerConnection() {},
@@ -247,6 +255,9 @@ function runFrame(sdk: string | null) {
         return String((p.m as { type: string }).type).replace("agentlee:map-", "");
       }),
     send: (data: unknown, source: unknown = parent) => listeners.forEach((f) => f({ source, data })),
+    /** A picture arrived inside the map's box (its own size). */
+    picture: (width: number, height: number) =>
+      loads.forEach((fn) => fn({ target: { naturalWidth: width, naturalHeight: height } })),
     /** Naver's script as a stand-in: what the boot script calls. */
     naver: () => {
       g.naver = {
@@ -332,6 +343,22 @@ describe("the frame's boot script (C4, C8)", () => {
       pinchZoom: true,
       zoomControl: true,
     });
+    f.picture(256, 256);
+    expect(f.said()).toEqual(["ready", "loaded"]);
+  });
+
+  it("`loaded` only when a background tile arrived, once — not for the map object, the logo or a failed tile (#419 C2)", () => {
+    const f = runFrame("/sdk.js?k=1");
+    f.send({ type: MAP_MESSAGES.places, pins: PINS, drag: true });
+    f.naver();
+    f.scripts[0]!.onload!();
+    expect(f.made.maps).toHaveLength(1);
+    expect(f.said(), "the object made").toEqual(["ready"]);
+    f.picture(1, 1);
+    f.picture(90, 20);
+    expect(f.said(), "the 1 px stand-in of a failed tile, the logo").toEqual(["ready"]);
+    f.picture(512, 512);
+    f.picture(512, 512);
     expect(f.said()).toEqual(["ready", "loaded"]);
   });
 
@@ -365,9 +392,19 @@ describe("the frame's boot script (C4, C8)", () => {
     after.send({ type: MAP_MESSAGES.places, pins: PINS });
     after.naver();
     after.scripts[0]!.onload!();
+    after.picture(256, 256);
     (after.g.navermap_authFailure as () => void)();
     (after.g.navermap_authFailure as () => void)();
     expect(after.said()).toEqual(["ready", "loaded", "failed"]);
+
+    // Refused between the object and its first tile: a tile that still comes changes nothing.
+    const between = runFrame("/sdk.js?k=1");
+    between.send({ type: MAP_MESSAGES.places, pins: PINS });
+    between.naver();
+    between.scripts[0]!.onload!();
+    (between.g.navermap_authFailure as () => void)();
+    between.picture(256, 256);
+    expect(between.said()).toEqual(["ready", "failed"]);
   });
 
   it("the script loads but has no map API: `failed`", () => {
